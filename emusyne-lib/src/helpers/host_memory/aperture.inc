@@ -38,11 +38,11 @@ static u32 dispatch_page_index(u8 bank, u32 physical_page) {
 }
 
 static u32 dispatch_linear_key(u8 bank, u32 linear_page) {
-    return (static_cast<u32>(bank) << 20) | linear_page;
+    return (static_cast<u32>(bank) << KEY_BANK_SHIFT) | linear_page;
 }
 
-static u8 dispatch_key_bank(u32 key) { return static_cast<u8>(key >> 20); }
-static u32 dispatch_key_linear(u32 key) { return key & ((1u << 20) - 1); }
+static u8 dispatch_key_bank(u32 key) { return static_cast<u8>(key >> KEY_BANK_SHIFT); }
+static u32 dispatch_key_linear(u32 key) { return key & ((1u << KEY_BANK_SHIFT) - 1); }
 
 static void clear_dispatch_alias_publications(window_context::dispatch_alias_page &alias) {
     if (alias.published.empty()) return;
@@ -588,7 +588,7 @@ void *host_dispatch_publish(u8 bank, u32 linear, u32 physical,
     if (straddles && (byte_span <= first_room || byte_span - first_room > 0x1000u))
         return nullptr;
     const dispatch_source_span second{second_physical_page,
-        ((linear >> 12) + 1) & 0xfffffu, 0, straddles ? byte_span - first_room : 0};
+        ((linear >> 12) + 1) & (LINEAR_PAGES - 1), 0, straddles ? byte_span - first_room : 0};
     return host_dispatch_publish_sources(bank, linear, physical, entry, fallback, validation,
         byte_span, owner_version, owner_rearm, &second, straddles ? 1 : 0, validations);
 }
@@ -611,7 +611,7 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
     if (straddles && (!validation || !sources)) return nullptr;
     for (u32 n = 0; n < source_count; ++n)
         if (sources[n].physical_page >= dispatch_ram_pages() ||
-            sources[n].linear_page >= (1u << 20) ||
+            sources[n].linear_page >= LINEAR_PAGES ||
             sources[n].begin >= sources[n].end || sources[n].end > 0x1000u)
             return nullptr;
     policy_publication_noted(linear_page);
@@ -691,7 +691,7 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
     }
 
     g_counters.dispatch_publish_requests++;
-    const u16 offset = static_cast<u16>(physical & 0xFFFu);
+    const publication_offset offset = static_cast<publication_offset>(physical & 0xFFFu);
     const bool quarantined = physical_page < g_dispatch.code_write_quarantine.size() &&
                              g_dispatch.code_write_quarantine[physical_page] != 0;
     if (!quarantined) {

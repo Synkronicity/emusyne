@@ -55,12 +55,12 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     g_backing.ram_bytes = ram_size;
     g_backing.lfb_bytes = machine.lfb_bytes;
     g_backing.lfb_file_offset = g_backing.ram_bytes;
-    g_geometry.window_bytes = 0x1'0000'0000ull;
+    g_geometry.window_bytes = u64{1} << LINEAR_BITS;
     g_geometry.window_span = g_geometry.window_bytes + host_page_size;
     g_geometry.window_pool_bytes = policy_pool_bytes(g_geometry.window_span);
     if (WINDOW_LEADING_GUARD) g_geometry.window_leading_guard = host_page_size;
     g_dispatch.file_offset = g_backing.ram_bytes + g_backing.lfb_bytes;
-    g_dispatch.bytes = static_cast<u64>(ram_size) * sizeof(void *);
+    g_dispatch.bytes = static_cast<u64>(ram_size) << SLOT_SHIFT;
     g_dispatch.fallback_file_offset = g_dispatch.file_offset +
         g_dispatch.bytes * HOST_DISPATCH_BACKING_BANKS;
 
@@ -161,10 +161,10 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
             return false;
         }
     }
-    auto *physical_page = static_cast<u32 *>(calloc(1u << 20, sizeof(u32)));
-    auto *mapped_linear_page = static_cast<u32 *>(malloc((1u << 20) * sizeof(u32)));
-    auto *mapping_flags = static_cast<u8 *>(calloc(1u << 20, sizeof(u8)));
-    auto *listed_page = static_cast<u8 *>(calloc(1u << 20, sizeof(u8)));
+    auto *physical_page = static_cast<u32 *>(calloc(LINEAR_PAGES, sizeof(u32)));
+    auto *mapped_linear_page = static_cast<u32 *>(malloc(LINEAR_PAGES * sizeof(u32)));
+    auto *mapping_flags = static_cast<u8 *>(calloc(LINEAR_PAGES, sizeof(u8)));
+    auto *listed_page = static_cast<u8 *>(calloc(LINEAR_PAGES, sizeof(u8)));
     auto *initial_context = new window_context();
     const bool policy_arrays = policy_setup_arrays(*initial_context);
     if (!physical_page || !mapped_linear_page || !mapping_flags || !listed_page || !policy_arrays) {

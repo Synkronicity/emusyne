@@ -1,19 +1,19 @@
 #pragma once
 
-static constexpr u64 HOST_DISPATCH_APERTURE_BYTES = 1ull << 35;
+static constexpr u64 HOST_DISPATCH_APERTURE_BYTES = (u64{1} << LINEAR_BITS) << SLOT_SHIFT;
 
 static constexpr u32 HOST_DISPATCH_BANKS = HOST_DISPATCH_JIT_BANKS + 1;
 static constexpr u32 HOST_DISPATCH_BACKING_BANKS = HOST_DISPATCH_JIT_BANKS;
 static constexpr u32 HOST_DISPATCH_FALLBACK_PAGES = 1;
 static constexpr u64 HOST_DISPATCH_TOTAL_BYTES =
     HOST_DISPATCH_APERTURE_BYTES * HOST_DISPATCH_BACKING_BANKS;
-static constexpr size_t HOST_DISPATCH_GUEST_PAGE_BYTES = 4096 * sizeof(void *);
+static constexpr size_t HOST_DISPATCH_GUEST_PAGE_BYTES = size_t{4096} << SLOT_SHIFT;
 
 struct window_context;
 struct dispatch_suffix_dependency;
 
 struct dispatch_publication {
-    u16 offset{};
+    publication_offset offset{};
     u32 end{};
     void *entry{};
     void *validation{};

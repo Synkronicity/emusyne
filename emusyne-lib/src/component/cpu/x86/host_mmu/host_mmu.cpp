@@ -69,6 +69,11 @@ static constexpr u32 PARA_VIEWS = 0;
 static constexpr u8 write_probe_alias = 0x20u;
 static_assert(WINDOW_VIEWS <= 5, "write_probe_alias sits above the window-view bits");
 
+static constexpr u32 LINEAR_BITS = 32;
+static constexpr u32 LINEAR_PAGES = 1u << (LINEAR_BITS - 12);
+static constexpr u32 KEY_BANK_SHIFT = LINEAR_BITS - 12;
+static constexpr u32 SLOT_SHIFT = 3;
+using publication_offset = u16;
 static constexpr u32 HOST_DISPATCH_JIT_BANKS = X86::NATIVE_HOST_DISPATCH_BANKS;
 
 static constexpr u8 HOST_DISPATCH_SLOW_BANK = X86::NATIVE_HOST_DISPATCH_SLOW_BANK;

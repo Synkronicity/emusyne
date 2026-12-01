@@ -89,14 +89,14 @@ static window_context *allocate_context(u64 key) {
     context->pool = static_cast<u8 *>(pool);
     context->read = context->write = context->pool + policy_first_view(g_geometry.window_span);
     context->dispatch = g_dispatch.enabled ? static_cast<u8 *>(dispatch) : nullptr;
-    context->physical_page = static_cast<u32 *>(calloc(1u << 20, sizeof(u32)));
-    context->mapped_linear_page = static_cast<u32 *>(malloc((1u << 20) * sizeof(u32)));
-    context->mapping_flags = static_cast<u8 *>(calloc(1u << 20, sizeof(u8)));
-    context->listed_page = static_cast<u8 *>(calloc(1u << 20, sizeof(u8)));
+    context->physical_page = static_cast<u32 *>(calloc(LINEAR_PAGES, sizeof(u32)));
+    context->mapped_linear_page = static_cast<u32 *>(malloc(LINEAR_PAGES * sizeof(u32)));
+    context->mapping_flags = static_cast<u8 *>(calloc(LINEAR_PAGES, sizeof(u8)));
+    context->listed_page = static_cast<u8 *>(calloc(LINEAR_PAGES, sizeof(u8)));
     context->alias_head = static_cast<u32 *>(calloc(ram_page_count(), sizeof(u32)));
-    context->alias_next = static_cast<u32 *>(calloc(1u << 20, sizeof(u32)));
-    context->alias_prev = static_cast<u32 *>(calloc(1u << 20, sizeof(u32)));
-    context->alias_listed = static_cast<u32 *>(calloc(1u << 20, sizeof(u32)));
+    context->alias_next = static_cast<u32 *>(calloc(LINEAR_PAGES, sizeof(u32)));
+    context->alias_prev = static_cast<u32 *>(calloc(LINEAR_PAGES, sizeof(u32)));
+    context->alias_listed = static_cast<u32 *>(calloc(LINEAR_PAGES, sizeof(u32)));
     const bool policy_arrays = policy_allocate_arrays(*context);
     if (!policy_arrays || !context->physical_page || !context->mapped_linear_page || !context->mapping_flags ||
         !context->listed_page ||
@@ -379,7 +379,7 @@ static void publish_mapped_page(u32 linear_page, u32 mapped_physical_page, u8 al
 
 bool map_pages(u32 linear, u32 physical, u32 count, bool write) {
     if (!g_context_set.window_pool || !g_backing.ram) return false;
-    if (!count || count > (1u << 20) || (linear & 0xFFFu) || (physical & 0xFFFu))
+    if (!count || count > LINEAR_PAGES || (linear & 0xFFFu) || (physical & 0xFFFu))
         return false;
     const bool lfb = physical >= g_backing.machine->lfb_base &&
                      physical - g_backing.machine->lfb_base < g_backing.lfb_bytes;
