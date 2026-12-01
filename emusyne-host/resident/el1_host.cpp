@@ -14,12 +14,16 @@ uint64_t timer_registers::get(unsigned) const { return 0; }
 void timer_registers::set(unsigned, uint64_t) const {}
 void set_timer_handler(timer_handler, void *) {}
 bool timer_registers::protect_checkpoint() const { return false; }
+bool timer_registers::protect_guard(unsigned) const { return false; }
 bool timer_registers::enter_in_place() const { return false; }
 void set_in_place_service(in_place_service, void *) {}
 bool set_checkpoint_page(void *, checkpoint_handler, void *) { return false; }
 void unprotect_checkpoint() {}
 bool set_checkpoint_page(unsigned, void *, checkpoint_handler, void *) { return false; }
 bool protect_checkpoint() { return false; }
+bool set_guard_page(unsigned, unsigned, void *, checkpoint_handler, void *) { return false; }
+bool protect_guard(unsigned) { return false; }
+void unprotect_guard(unsigned) {}
 void set_kick_handler(kick_handler, void *) {}
 bool kick(unsigned) { return false; }
 unsigned current_vcpu() { return 0; }
@@ -95,12 +99,16 @@ uint64_t timer_registers::get(unsigned) const { return 0; }
 void timer_registers::set(unsigned, uint64_t) const {}
 void set_timer_handler(timer_handler, void *) {}
 bool timer_registers::protect_checkpoint() const { return false; }
+bool timer_registers::protect_guard(unsigned) const { return false; }
 bool timer_registers::enter_in_place() const { return false; }
 void set_in_place_service(in_place_service, void *) {}
 bool set_checkpoint_page(void *, checkpoint_handler, void *) { return false; }
 void unprotect_checkpoint() {}
 bool set_checkpoint_page(unsigned, void *, checkpoint_handler, void *) { return false; }
 bool protect_checkpoint() { return false; }
+bool set_guard_page(unsigned, unsigned, void *, checkpoint_handler, void *) { return false; }
+bool protect_guard(unsigned) { return false; }
+void unprotect_guard(unsigned) {}
 void set_kick_handler(kick_handler, void *) {}
 bool kick(unsigned) { return false; }
 unsigned current_vcpu() { return 0; }
@@ -169,12 +177,16 @@ uint64_t timer_registers::get(unsigned) const { return 0; }
 void timer_registers::set(unsigned, uint64_t) const {}
 void set_timer_handler(timer_handler, void *) {}
 bool timer_registers::protect_checkpoint() const { return false; }
+bool timer_registers::protect_guard(unsigned) const { return false; }
 bool timer_registers::enter_in_place() const { return false; }
 void set_in_place_service(in_place_service, void *) {}
 bool set_checkpoint_page(void *, checkpoint_handler, void *) { return false; }
 void unprotect_checkpoint() {}
 bool set_checkpoint_page(unsigned, void *, checkpoint_handler, void *) { return false; }
 bool protect_checkpoint() { return false; }
+bool set_guard_page(unsigned, unsigned, void *, checkpoint_handler, void *) { return false; }
+bool protect_guard(unsigned) { return false; }
+void unprotect_guard(unsigned) {}
 void set_kick_handler(kick_handler, void *) {}
 bool kick(unsigned) { return false; }
 unsigned current_vcpu() { return 0; }

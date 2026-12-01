@@ -90,9 +90,9 @@ static void precise_wait_until(uint64_t deadline) {
 struct vcpu_signals;
 static void sleep_until_wake(vcpu_signals &s, uint64_t deadline);
 
-// TLB invalidation must run in the guest. It borrows x9 below the Darwin red zone. TPIDR_EL1
-// holds the vCPU's checkpoint record, whose first word is its page's VPN; the second form
-// broadcasts, for several vCPUs.
+// TLB invalidation must run in the guest. It borrows x9 below the Darwin red zone, and leaves the
+// flags alone. TPIDR_EL1 holds the vCPU's guard record, whose first word is the VPN to invalidate
+// (0: all of EL1); the second form broadcasts, for several vCPUs.
 extern "C" void el1_checkpoint_tlbi();
 extern "C" void el1_checkpoint_tlbi_is();
 asm(".globl _el1_checkpoint_tlbi, _el1_checkpoint_tlbi_is\n"
@@ -103,7 +103,12 @@ asm(".globl _el1_checkpoint_tlbi, _el1_checkpoint_tlbi_is\n"
     "  mrs  x9, TPIDR_EL1\n"
     "  ldr  x9, [x9]\n"
     "  dsb  ishst\n"
+    "  cbz  x9, 1f\n"
     "  tlbi vae1, x9\n"
+    "  b    2f\n"
+    "1:\n"
+    "  tlbi vmalle1\n"
+    "2:\n"
     "  dsb  ish\n"
     "  isb\n"
     "  ldr  x9, [sp]\n"
@@ -115,7 +120,12 @@ asm(".globl _el1_checkpoint_tlbi, _el1_checkpoint_tlbi_is\n"
     "  mrs  x9, TPIDR_EL1\n"
     "  ldr  x9, [x9]\n"
     "  dsb  ishst\n"
+    "  cbz  x9, 1f\n"
     "  tlbi vae1is, x9\n"
+    "  b    2f\n"
+    "1:\n"
+    "  tlbi vmalle1is\n"
+    "2:\n"
     "  dsb  ish\n"
     "  isb\n"
     "  ldr  x9, [sp]\n"
@@ -234,16 +244,27 @@ struct vcpu_lease {
 };
 static thread_local vcpu_lease lease;
 
-// A vCPU's checkpoint. TPIDR_EL1 points at it; the TLBI stub reads the VPN, its first word.
-struct checkpoint_state {
-    uint64_t vpn{};
+// A vCPU's guard pages. TPIDR_EL1 points at its record; the TLBI stub reads the first word, the
+// VPN to invalidate, set as a page is armed (0, all of EL1, when one stop armed two).
+struct guard_state {
     uint64_t page{};
     checkpoint_handler handler{};
     void *opaque{};
     std::atomic<bool> armed{};
 };
-static_assert(offsetof(checkpoint_state, vpn) == 0);
-static checkpoint_state checkpoints[max_vcpus];
+struct vcpu_guards {
+    uint64_t tlbi_vpn{};
+    guard_state pages[guard_pages];
+};
+static_assert(offsetof(vcpu_guards, tlbi_vpn) == 0);
+static vcpu_guards guards[max_vcpus];
+
+// The calling vCPU's registered guard page, or none.
+static guard_state *own_guard(unsigned index) {
+    if (!this_vcpu || index >= guard_pages) return nullptr;
+    guard_state &guard = guards[this_vcpu - vcpu_records].pages[index];
+    return guard.page ? &guard : nullptr;
+}
 // What other threads signal to a vCPU (kept up above one vCPU only).
 struct vcpu_signals {
     // A kick its handler has not yet taken; a kick held while the vCPU was in an asm stub.
@@ -269,24 +290,28 @@ static bool running_guest_code() {
 
 extern "C" void el1_resident_abort_entry();
 extern "C" void (*el1_abort_handler)();
-static bool prepare_checkpoint_leaf(uint64_t page);
-bool set_checkpoint_page(unsigned vcpu, void *page, checkpoint_handler handler, void *opaque) {
-    if (vcpu >= max_vcpus || (reinterpret_cast<uintptr_t>(page) & 4095)) return false;
-    // Once the VM exists its abort entry is fixed; checkpoints need the resident one.
+static bool prepare_guard_leaf(uint64_t page);
+bool set_guard_page(unsigned vcpu, unsigned index, void *page, checkpoint_handler handler, void *opaque) {
+    if (vcpu >= max_vcpus || index >= guard_pages || (reinterpret_cast<uintptr_t>(page) & 4095))
+        return false;
+    // Once the VM exists its abort entry is fixed; guard pages need the resident one.
     if (vm_ever_created && el1_abort_handler != &el1_resident_abort_entry) return false;
     const runtime_guard held;
-    if (!prepare_checkpoint_leaf(reinterpret_cast<uintptr_t>(page))) return false;
-    checkpoint_state &cp = checkpoints[vcpu];
-    cp.page = reinterpret_cast<uintptr_t>(page);
-    cp.handler = handler;
-    cp.opaque = opaque;
-    cp.armed = false;
-    cp.vpn = cp.page >> 12;
+    if (!prepare_guard_leaf(reinterpret_cast<uintptr_t>(page))) return false;
+    guard_state &guard = guards[vcpu].pages[index];
+    guard.page = reinterpret_cast<uintptr_t>(page);
+    guard.handler = handler;
+    guard.opaque = opaque;
+    guard.armed = false;
     return true;
 }
 
+bool set_checkpoint_page(unsigned vcpu, void *page, checkpoint_handler handler, void *opaque) {
+    return set_guard_page(vcpu, 0, page, handler, opaque);
+}
+
 bool set_checkpoint_page(void *page, checkpoint_handler handler, void *opaque) {
-    return set_checkpoint_page(0, page, handler, opaque);
+    return set_guard_page(0, 0, page, handler, opaque);
 }
 
 void wake(unsigned vcpu) {
@@ -514,40 +539,55 @@ static void redirect_to_checkpoint_tlbi(hv_vcpu_t cpu, uint64_t pc) {
                                                    : reinterpret_cast<uint64_t>(&el1_checkpoint_tlbi));
 }
 
-bool timer_registers::protect_checkpoint() const {
-    if (!this_vcpu || !tables_ready) return false;
-    checkpoint_state &cp = checkpoints[this_vcpu - vcpu_records];
-    if (!cp.page) return false;
+// From the timer or kick handler, the vCPU stopped: arm one of its own pages, then the vCPU runs
+// the TLBI stub before the interrupted instruction. Above one vCPU a second page armed in the
+// same stop finds the stub already on its way, and widens it to all of EL1.
+bool timer_registers::protect_guard(unsigned index) const {
+    guard_state *const guard = own_guard(index);
+    if (!guard || !tables_ready) return false;
     const hv_vcpu_t cpu = *static_cast<hv_vcpu_t *>(vcpu);
     uint64_t pc{};
     hv_vcpu_get_reg(cpu, HV_REG_PC, &pc);
-    if (in_exception_stub(pc)) return false;
+    const bool redirected = vcpu_count > 1 && (pc == reinterpret_cast<uint64_t>(&el1_checkpoint_tlbi) ||
+                                               pc == reinterpret_cast<uint64_t>(&el1_checkpoint_tlbi_is));
+    if (!redirected && in_exception_stub(pc)) return false;
     const runtime_guard held;
-    if (!cp.armed.load(std::memory_order_relaxed) &&
-        !resident_tables.protect(cp.page, 4096, true, false, false))
+    if (!guard->armed.load(std::memory_order_relaxed) &&
+        !resident_tables.protect(guard->page, 4096, true, false, false))
         return false;
-    cp.armed.store(true, std::memory_order_relaxed);
-    redirect_to_checkpoint_tlbi(cpu, pc);
+    guard->armed.store(true, std::memory_order_relaxed);
+    vcpu_guards &own = guards[this_vcpu - vcpu_records];
+    if (redirected) {
+        own.tlbi_vpn = 0;
+    } else {
+        own.tlbi_vpn = guard->page >> 12;
+        redirect_to_checkpoint_tlbi(cpu, pc);
+    }
     return true;
 }
 
+bool timer_registers::protect_checkpoint() const { return protect_guard(0); }
+
 // A page registered once the VM exists, above one vCPU, gets its own leaf at once (see enter()).
-static bool prepare_checkpoint_leaf(uint64_t page) {
+static bool prepare_guard_leaf(uint64_t page) {
     return !tables_ready || vcpu_count < 2 || resident_tables.prepare_leaf(page, running_guest_code());
 }
 
-// From guest code, the calling vCPU's own page: the edit and its invalidation, done on return.
-bool protect_checkpoint() {
+// From guest code, one of the calling vCPU's own pages: the edit and its invalidation, done on
+// return.
+bool protect_guard(unsigned index) {
     if (!running_guest_code() || !tables_ready) return false;
-    checkpoint_state &cp = checkpoints[this_vcpu - vcpu_records];
-    if (!cp.page) return false;
+    guard_state *const guard = own_guard(index);
+    if (!guard) return false;
     const runtime_guard held;
-    if (!cp.armed.load(std::memory_order_relaxed) &&
-        !resident_tables.protect(cp.page, 4096, true, false, true))
+    if (!guard->armed.load(std::memory_order_relaxed) &&
+        !resident_tables.protect(guard->page, 4096, true, false, true))
         return false;
-    cp.armed.store(true, std::memory_order_relaxed);
+    guard->armed.store(true, std::memory_order_relaxed);
     return true;
 }
+
+bool protect_checkpoint() { return protect_guard(0); }
 
 static kick_handler kick_hook{};
 static void *kick_opaque{};
@@ -595,14 +635,15 @@ static void take_kick(hv_vcpu_t &cpu, unsigned index) {
     if (kick_hook) kick_hook(kick_opaque, pc, timer_registers{&cpu});
 }
 
-void unprotect_checkpoint() {
-    if (!this_vcpu) return;
-    checkpoint_state &cp = checkpoints[this_vcpu - vcpu_records];
-    if (!cp.armed.load(std::memory_order_relaxed)) return;
+void unprotect_guard(unsigned index) {
+    guard_state *const guard = own_guard(index);
+    if (!guard || !guard->armed.load(std::memory_order_relaxed)) return;
     const runtime_guard held;
-    if (!resident_tables.protect(cp.page, 4096, true, true, true)) __builtin_trap();
-    cp.armed.store(false, std::memory_order_relaxed);
+    if (!resident_tables.protect(guard->page, 4096, true, true, true)) __builtin_trap();
+    guard->armed.store(false, std::memory_order_relaxed);
 }
+
+void unprotect_checkpoint() { unprotect_guard(0); }
 
 resident_memory_stats get_resident_memory_stats() {
     auto stats = resident_stats;
@@ -613,13 +654,14 @@ resident_memory_stats get_resident_memory_stats() {
 extern "C" bool el1_resident_data_abort(fault_context *context, uint64_t address,
                                        uint64_t syndrome) {
     __atomic_fetch_add(&resident_stats.faults, 1, __ATOMIC_RELAXED);
-    const checkpoint_state *cp;
-    asm volatile("mrs %0, TPIDR_EL1" : "=r"(cp));
-    if (cp->handler && address - cp->page < 4096) {
-        // What the protecting thread wrote first.
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        return cp->handler(cp->opaque, address, *context) && context->sp && !(context->sp & 15);
-    }
+    const vcpu_guards *own;
+    asm volatile("mrs %0, TPIDR_EL1" : "=r"(own));
+    for (const guard_state &guard : own->pages)
+        if (guard.handler && address - guard.page < 4096) {
+            // What the kicking thread wrote first.
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            return guard.handler(guard.opaque, address, *context) && context->sp && !(context->sp & 15);
+        }
     return resident_backend.fault &&
            resident_backend.fault(resident_backend.opaque, address, syndrome, *context) &&
            context->sp && !(context->sp & 15);
@@ -919,11 +961,14 @@ static void release_session() {
     service_timer_opaque = nullptr;
     in_place_handler = nullptr;
     in_place_opaque = nullptr;
-    for (checkpoint_state &cp : checkpoints) {
-        cp.vpn = cp.page = 0;
-        cp.handler = nullptr;
-        cp.opaque = nullptr;
-        cp.armed = false;
+    for (vcpu_guards &own : guards) {
+        own.tlbi_vpn = 0;
+        for (guard_state &guard : own.pages) {
+            guard.page = 0;
+            guard.handler = nullptr;
+            guard.opaque = nullptr;
+            guard.armed = false;
+        }
     }
     for (vcpu_signals &s : signals) {
         s.kicked = false;
@@ -1061,11 +1106,11 @@ int enter(int (*fn)(void *), void *arg) {
         if (!mapping_audit::checkpoint("before-vm-create")) return -1;
 #endif
         const bool memory_backend = linear_backend.fault || resident_backend.fault;
-        const bool any_checkpoint =
-            std::any_of(std::begin(checkpoints), std::end(checkpoints),
-                        [](const checkpoint_state &cp) { return cp.handler != nullptr; });
-        el1_abort_handler = resident_backend.fault || any_checkpoint ? &el1_resident_abort_entry
-                                                                     : &el1_host_abort_entry;
+        bool any_guard = false;
+        for (const vcpu_guards &own : guards)
+            for (const guard_state &guard : own.pages) any_guard |= guard.handler != nullptr;
+        el1_abort_handler = resident_backend.fault || any_guard ? &el1_resident_abort_entry
+                                                                : &el1_host_abort_entry;
         hv_vm_config_t cfg = hv_vm_config_create();
         EL1_CHECK(hv_vm_config_set_ipa_size(cfg, 40)); // identity of a real process needs 1 TB
         if (memory_backend)
@@ -1143,11 +1188,12 @@ int enter(int (*fn)(void *), void *arg) {
         EL1_CHECK(mapping_audit::map(table_pool, reinterpret_cast<uint64_t>(table_pool), TABLE_POOL_BYTES,
                             HV_MEMORY_READ | HV_MEMORY_WRITE, "stage1-table-pool"));
         tables_ready = true;
-        // Above one vCPU each checkpoint page gets its own leaf now: arming it is then one entry's
+        // Above one vCPU each guard page gets its own leaf now: arming it is then one entry's
         // permission, never a split while other vCPUs run.
         if (vcpu_count > 1)
-            for (const checkpoint_state &cp : checkpoints)
-                if (cp.page && !resident_tables.prepare_leaf(cp.page, false)) return -1;
+            for (const vcpu_guards &own : guards)
+                for (const guard_state &guard : own.pages)
+                    if (guard.page && !resident_tables.prepare_leaf(guard.page, false)) return -1;
         fprintf(stderr, "[el1] 4K stage-1: %zu windows, %zu KiB tables used / 32 MiB reserved\n",
                 resident_windows.size(), resident_tables.used_bytes() / 1024);
         EL1_CHECK(mapping_audit::map(l1, (uint64_t)l1, 16384, HV_MEMORY_READ | HV_MEMORY_WRITE, "stage1-root"));
@@ -1208,7 +1254,7 @@ int enter(int (*fn)(void *), void *arg) {
             EL1_CHECK(hv_vcpu_set_vtimer_offset(self.vcpu, vcpu_vtimer_offset.load(std::memory_order_relaxed)));
         }
         EL1_CHECK(hv_vcpu_set_sys_reg(self.vcpu, HV_SYS_REG_TPIDR_EL1,
-                                      reinterpret_cast<uint64_t>(&checkpoints[index])));
+                                      reinterpret_cast<uint64_t>(&guards[index])));
         if (signals[index].queue < 0 && (signals[index].queue = make_wake_queue()) < 0) return -1;
         self.owner = pthread_self();
         self.live = true;

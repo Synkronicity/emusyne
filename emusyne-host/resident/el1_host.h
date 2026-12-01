@@ -100,22 +100,29 @@ struct timer_registers {
     uint64_t get(unsigned n) const;
     void set(unsigned n, uint64_t value) const;
     bool protect_checkpoint() const;
+    bool protect_guard(unsigned index) const;
     bool enter_in_place() const;
 };
 using timer_handler = uint64_t (*)(void *opaque, uint64_t pc, uint64_t counter,
                                    const timer_registers &registers);
 void set_timer_handler(timer_handler handler, void *opaque);
 using checkpoint_handler = bool (*)(void *opaque, uint64_t address, fault_context &context);
+// A vCPU's guard pages: up to guard_pages, each with its own handler and opaque; index 0 is its
+// checkpoint, and the calls named for the checkpoint are index 0's. A store to one, once
+// protected, faults to that page's handler on that vCPU, given the fault address and a context
+// it may change (to step over the store, say, or resume elsewhere).
+constexpr unsigned guard_pages = 4;
+bool set_guard_page(unsigned vcpu, unsigned index, void *page, checkpoint_handler handler, void *opaque);
+bool set_checkpoint_page(unsigned vcpu, void *page, checkpoint_handler handler, void *opaque);
 // vCPU 0's checkpoint page.
 bool set_checkpoint_page(void *page, checkpoint_handler handler, void *opaque);
-// A checkpoint page per vCPU, with its own handler and opaque. A store to it, once protected,
-// faults to that vCPU's handler on that vCPU.
-bool set_checkpoint_page(unsigned vcpu, void *page, checkpoint_handler handler, void *opaque);
-// Only a vCPU arms its own page: from guest code (this call), or from its timer or kick handler
-// on its own thread (timer_registers::protect_checkpoint). Another thread that wants it stopped
-// writes its request, then kicks it.
+// Only a vCPU arms its own pages: from guest code (these calls), or from its timer or kick
+// handler on its own thread (timer_registers::protect_guard). Another thread that wants it
+// stopped writes its request, then kicks it.
+bool protect_guard(unsigned index);
 bool protect_checkpoint();
-// The calling vCPU's own page.
+// The calling vCPU's own pages.
+void unprotect_guard(unsigned index);
 void unprotect_checkpoint();
 // Above one vCPU: kick(vcpu), from any thread, stops that vCPU out of guest code; before it runs
 // guest code again, on its own thread, the kick handler runs (one per process; current_vcpu()

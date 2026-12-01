@@ -6,6 +6,9 @@
 // - B sleeps in WFI with no timer until a wake (a kick does not end it): from H, from A; a wake
 //   sent while B runs ends its next WFI at once; then a timed WFI sleeps its whole time. Short
 //   timed WFIs end close to their deadlines.
+// - A second guard page of B's (index 1): armed from guest code, its handler steps over the store
+//   (the store does not land); armed by the kick handler in the same stop as the checkpoint, it
+//   faults too (the stub widens its invalidation to all of EL1).
 // - A's and B's counters agree, and B's thread keeps the QoS its caller set.
 #include "el1_host.h"
 #include <algorithm>
@@ -18,6 +21,7 @@
 
 namespace {
 alignas(4096) unsigned char page_b[4096];
+alignas(4096) unsigned char page_g[4096];
 constexpr unsigned abandoned = 99;
 constexpr unsigned storm_kicks = 20000;
 constexpr unsigned timed_sleeps = 40;
@@ -31,6 +35,8 @@ struct shared {
     std::atomic<uint64_t> wake_counter{}, woke_counter{};
     std::atomic<uint64_t> ping{}, pong{};
     std::atomic<unsigned> counter_backwards{};
+    std::atomic<unsigned> guard_hits{};
+    std::atomic<bool> arm_guard_too{};
 };
 shared s;
 uint64_t frequency = 0;
@@ -80,12 +86,35 @@ bool on_b_checkpoint(void *, uint64_t address, el1::fault_context &) {
     return true;
 }
 
+// B's second guard page: step over the store, as x86's exit checkpoint does; it stays armed.
+bool on_b_guard(void *, uint64_t address, el1::fault_context &context) {
+    if (address - reinterpret_cast<uint64_t>(page_g) >= 4096) return false;
+    s.guard_hits.fetch_add(1, std::memory_order_relaxed);
+    context.pc += 4;
+    return true;
+}
+
+// A store to B's second guard page that must fault and be stepped over, then the page let go.
+void guard_store_steps_over(const char *what) {
+    auto *const word = reinterpret_cast<volatile uint64_t *>(page_g + 8);
+    const uint64_t kept = *word;
+    const unsigned before = s.guard_hits.load(std::memory_order_relaxed);
+    *word = kept + 1;
+    expect(s.guard_hits.load(std::memory_order_relaxed) == before + 1 && *word == kept, what);
+    el1::unprotect_guard(1);
+    *word = kept + 2;
+    expect(s.guard_hits.load(std::memory_order_relaxed) == before + 1 && *word == kept + 2,
+           "a guard page let go takes stores");
+}
+
 // On B's own thread, B stopped: arm B's page; its next store faults.
 void on_kick(void *, uint64_t, const el1::timer_registers &registers) {
     if (el1::current_vcpu() != 1) return;
     s.kicks.fetch_add(1);
     if (registers.protect_checkpoint()) s.armed.store(true, std::memory_order_release);
     else expect(false, "a kick handler arms its own page");
+    if (s.arm_guard_too.exchange(false))
+        expect(registers.protect_guard(1), "a kick handler arms a second page in the same stop");
 }
 
 uint64_t on_timer(void *, uint64_t, uint64_t, const el1::timer_registers &) { return 0; }
@@ -128,9 +157,13 @@ int vcpu_b(void *) {
     expect(el1::protect_checkpoint(), "B arms its own page from guest code");
     s.armed.store(true, std::memory_order_release);
     store_until(1);
+    // B's second guard page, armed from guest code; its last store, let go, leaves a warm entry.
+    expect(el1::protect_guard(1), "B arms its second guard page from guest code");
+    guard_store_steps_over("a guard page's handler steps over the store");
     s.phase.store(2);
-    // 2: H kicks it. 3: A kicks it.
+    // 2: H kicks it, and its handler arms both pages. 3: A kicks it.
     store_until(2);
+    guard_store_steps_over("the second page armed in the same stop faults");
     wait_phase(3, guest_now);
     store_until(3);
     // 4: H kicks it while it sleeps, then wakes it: the handler runs before B re-enters.
@@ -242,6 +275,7 @@ void host_thread() {
     // 2: kick B while it stores.
     expect(spin_until(host_now, [] { return s.storing.load(); }), "B never stored (2)");
     s.note.store(202, std::memory_order_relaxed);
+    s.arm_guard_too.store(true);
     const uint64_t sent = el1::host_thread_counter();
     expect(el1::kick(1), "a host thread kicks a vCPU");
     expect(spin_until(host_now, [] { return s.hits.load() >= 2; }), "fault after a host thread's kick");
@@ -283,7 +317,8 @@ int main() {
         return 0;
     }
     frequency = el1::guest_counter_frequency();
-    if (!el1::set_vcpu_count(2) || !el1::set_checkpoint_page(1, page_b, &on_b_checkpoint, nullptr)) {
+    if (!el1::set_vcpu_count(2) || !el1::set_checkpoint_page(1, page_b, &on_b_checkpoint, nullptr) ||
+        !el1::set_guard_page(1, 1, page_g, &on_b_guard, nullptr)) {
         std::fprintf(stderr, "el1 vCPU wake: set-up refused\n");
         return 1;
     }
@@ -312,11 +347,11 @@ int main() {
     expect(s.counter_backwards.load() == 0, "the vCPUs' counters agree");
     expect(qos_before == QOS_CLASS_USER_INTERACTIVE && qos_after == qos_before, "B's thread keeps its QoS");
     const unsigned failures = s.failures.load();
-    std::printf("el1 vCPU wake: A=%d B=%d closed=%d hits=%u kicks-handled=%u strays=%u "
+    std::printf("el1 vCPU wake: A=%d B=%d closed=%d hits=%u guard-hits=%u kicks-handled=%u strays=%u "
                 "kick-to-fault host=%.1fus vcpu=%.1fus (its call %.1fus; self-kicks first %.1fus, last %.1fus) wake host=%.1fus vcpu=%.1fus latched=%.1fus "
                 "timed=%.2fms 50us-sleeps late median=%.1fus worst=%.1fus counter-backwards=%u qos=%#x/%#x "
                 "failures=%u\n",
-                a_rc, b_rc, closed, s.hits.load(), s.kicks.load(), s.strays.load(), host_kick_us, vcpu_kick_us, vcpu_kick_call_us, self_kick_us[0], self_kick_us[19],
+                a_rc, b_rc, closed, s.hits.load(), s.guard_hits.load(), s.kicks.load(), s.strays.load(), host_kick_us, vcpu_kick_us, vcpu_kick_call_us, self_kick_us[0], self_kick_us[19],
                 host_wake_us, vcpu_wake_us, latched_us, timed_ms, median, worst, s.counter_backwards.load(),
                 qos_before, qos_after, failures);
     return a_rc || b_rc || !closed || failures ? 1 : 0;
