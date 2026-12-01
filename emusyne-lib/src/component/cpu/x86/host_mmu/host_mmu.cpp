@@ -367,6 +367,42 @@ struct window_context {
     };
     std::unordered_map<u32, dispatch_alias_page> dispatch_alias_pages;
 };
+static constexpr u32 PHYSICAL_PAGE_BIAS = 1;
+static constexpr u8 MAPPING_FLAG_READ_VIEW = 1;
+static constexpr u8 MAPPING_FLAG_WRITE_VIEW = 2;
+static_assert(std::is_same_v<decltype(window_context::physical_page), u32 *> && PHYSICAL_PAGE_BIAS == 1,
+              "the AArch64 validator loads physical_page[] with ldar w and subtracts 1");
+static_assert(std::is_same_v<decltype(window_context::mapping_flags), u8 *>,
+              "the MIR miss path loads mapping_flags[] as a byte");
+static_assert((ALL_VIEWS & ~WRITE_VIEWS & MAPPING_FLAG_READ_VIEW) != 0 &&
+                  (WRITE_VIEWS & MAPPING_FLAG_WRITE_VIEW) != 0 &&
+                  (write_probe_alias & (MAPPING_FLAG_READ_VIEW | MAPPING_FLAG_WRITE_VIEW)) == 0,
+              "the MIR miss path tests mapping_flags bit 1 for a load and bit 2 for a store");
+#if defined(PC_PARA_VIEWS)
+static_assert(para_read_bit[0] == MAPPING_FLAG_READ_VIEW && para_write_bit[0] == MAPPING_FLAG_WRITE_VIEW,
+              "the first para view's flags are the read and write view's");
+#endif
+static_assert(HOST_DISPATCH_APERTURE_BYTES == X86::NATIVE_HOST_DISPATCH_BANK_BYTES,
+              "the CPU selects a bank at context aperture + bank * NATIVE_HOST_DISPATCH_BANK_BYTES");
+static_assert(sizeof(void *) == 8 && HOST_DISPATCH_GUEST_PAGE_BYTES == 4096 * 8 &&
+                  HOST_DISPATCH_APERTURE_BYTES == (1ull << 32) * 8,
+              "emitted dispatch loads the slot at aperture + linear * 8 for every 32-bit linear address");
+static_assert(HOST_DISPATCH_BANKS <= 8 * sizeof(decltype(g_dispatch_live_banks)::value_type),
+              "the live-bank mask holds a bit per bank");
+static_assert(X86::NATIVE_HOST_DISPATCH_SLOW_BANK < HOST_DISPATCH_BANKS,
+              "the slow aperture has a fallback slot");
+static_assert(offsetof(X86::host_dispatch_validation_state, next) == 0 &&
+                  offsetof(X86::host_dispatch_validation_state, chain) == 8 &&
+                  offsetof(X86::host_dispatch_validation_state, slot) == 16 &&
+                  offsetof(X86::host_dispatch_validation_state, entry) == 24 &&
+                  offsetof(X86::host_dispatch_validation_state, context) == 32 &&
+                  offsetof(X86::host_dispatch_validation_state, linear) == 40 &&
+                  offsetof(X86::host_dispatch_validation_state, bank) == 44 &&
+                  offsetof(X86::host_dispatch_validation_state, primary_invalid) == 45 &&
+                  offsetof(X86::host_dispatch_validation_state, suffix_invalid) == 46 &&
+                  offsetof(X86::host_dispatch_validation_state, rearm) == 47 &&
+                  sizeof(X86::host_dispatch_validation_state) == 48,
+              "the AArch64 validator walks validation records at these offsets");
 static std::vector<window_context *> g_contexts;
 static window_context *g_current_context{};
 static void note_region_structure(window_context::region_structures &region, u32 structure_page) {
