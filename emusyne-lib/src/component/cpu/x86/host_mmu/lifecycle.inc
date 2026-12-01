@@ -136,29 +136,24 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
         }
     }
     auto *physical_page = static_cast<u32 *>(calloc(1u << 20, sizeof(u32)));
-    auto *pte_address = static_cast<u32 *>(calloc(1u << 20, sizeof(u32)));
     auto *mapped_linear_page = static_cast<u32 *>(malloc((1u << 20) * sizeof(u32)));
     auto *mapping_flags = static_cast<u8 *>(calloc(1u << 20, sizeof(u8)));
-    auto *translation_permissions = static_cast<u8 *>(calloc(1u << 20, sizeof(u8)));
     auto *listed_page = static_cast<u8 *>(calloc(1u << 20, sizeof(u8)));
-    auto *context_table_page = static_cast<u8 *>(calloc(ram_page_count(), sizeof(u8)));
-    auto *context_table_list = static_cast<u32 *>(malloc(ram_page_count() * sizeof(u32)));
+    u32 *pte_address{}, *context_table_list{};
+    u8 *translation_permissions{}, *context_table_page{};
+    const bool policy_arrays = policy_allocate_arrays(pte_address, translation_permissions, context_table_page,
+                                                      context_table_list);
     auto *cached_table_refs = static_cast<u16 *>(calloc(ram_page_count(), sizeof(u16)));
     auto *fetch_a_page = static_cast<u8 *>(calloc(ram_page_count(), sizeof(u8)));
     if (!physical_page || !mapped_linear_page || !mapping_flags || !listed_page ||
-        !pte_address || !translation_permissions ||
-        !context_table_page ||
-        !context_table_list || !cached_table_refs || !fetch_a_page
+        !policy_arrays || !cached_table_refs || !fetch_a_page
         ) {
         free(fetch_a_page);
         free(cached_table_refs);
-        free(context_table_list);
-        free(context_table_page);
+        policy_free_arrays(pte_address, translation_permissions, context_table_page, context_table_list);
         free(listed_page);
-        free(translation_permissions);
         free(mapping_flags);
         free(mapped_linear_page);
-        free(pte_address);
         free(physical_page);
         release_window_pool(window_pool);
         if (g_dispatch.enabled) {
@@ -529,17 +524,15 @@ void teardown() {
         release_window_pool(context->pool);
         if (context->dispatch) unmap_memory(context->dispatch, HOST_DISPATCH_TOTAL_BYTES);
         free(context->physical_page);
-        free(context->pte_address);
         free(context->mapped_linear_page);
         free(context->mapping_flags);
-        free(context->translation_permissions);
         free(context->listed_page);
         free(context->alias_head);
         free(context->alias_next);
         free(context->alias_prev);
         free(context->alias_listed);
-        free(context->table_page);
-        free(context->table_list);
+        policy_free_arrays(context->pte_address, context->translation_permissions, context->table_page,
+                           context->table_list);
         delete context;
     }
     g_context_set.all.clear();

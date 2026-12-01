@@ -68,32 +68,27 @@ static window_context *allocate_context(u64 key) {
 #endif
     context->dispatch = g_dispatch.enabled ? static_cast<u8 *>(dispatch) : nullptr;
     context->physical_page = static_cast<u32 *>(calloc(1u << 20, sizeof(u32)));
-    context->pte_address = static_cast<u32 *>(calloc(1u << 20, sizeof(u32)));
     context->mapped_linear_page = static_cast<u32 *>(malloc((1u << 20) * sizeof(u32)));
     context->mapping_flags = static_cast<u8 *>(calloc(1u << 20, sizeof(u8)));
-    context->translation_permissions = static_cast<u8 *>(calloc(1u << 20, sizeof(u8)));
     context->listed_page = static_cast<u8 *>(calloc(1u << 20, sizeof(u8)));
-    context->table_page = static_cast<u8 *>(calloc(ram_page_count(), sizeof(u8)));
     context->alias_head = static_cast<u32 *>(calloc(ram_page_count(), sizeof(u32)));
     context->alias_next = static_cast<u32 *>(calloc(1u << 20, sizeof(u32)));
     context->alias_prev = static_cast<u32 *>(calloc(1u << 20, sizeof(u32)));
     context->alias_listed = static_cast<u32 *>(calloc(1u << 20, sizeof(u32)));
-    context->table_list = static_cast<u32 *>(malloc(ram_page_count() * sizeof(u32)));
-    if (!context->physical_page || !context->mapped_linear_page || !context->mapping_flags ||
-        !context->pte_address || !context->translation_permissions ||
-        !context->listed_page || !context->table_page || !context->table_list ||
+    const bool policy_arrays = policy_allocate_arrays(context->pte_address, context->translation_permissions,
+                                                      context->table_page, context->table_list);
+    if (!policy_arrays || !context->physical_page || !context->mapped_linear_page || !context->mapping_flags ||
+        !context->listed_page ||
         !context->alias_head || !context->alias_next || !context->alias_prev || !context->alias_listed) {
-        free(context->table_list);
-        free(context->table_page);
+        policy_free_arrays(context->pte_address, context->translation_permissions, context->table_page,
+                           context->table_list);
         free(context->listed_page);
         free(context->alias_head);
         free(context->alias_next);
         free(context->alias_prev);
         free(context->alias_listed);
-        free(context->translation_permissions);
         free(context->mapping_flags);
         free(context->mapped_linear_page);
-        free(context->pte_address);
         free(context->physical_page);
         release_window_pool(context->pool);
         if (context->dispatch) unmap_memory(context->dispatch, HOST_DISPATCH_TOTAL_BYTES);

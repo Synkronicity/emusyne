@@ -459,6 +459,23 @@ static bool region_names(const window_context::region_structures &region, u32 st
     return false;
 }
 static void untrack_context_tables(window_context *context);
+static u32 ram_page_count();
+
+static bool policy_allocate_arrays(u32 *&pte_address, u8 *&translation_permissions, u8 *&table_page,
+                                   u32 *&table_list) {
+    pte_address = static_cast<u32 *>(calloc(1u << 20, sizeof(u32)));
+    translation_permissions = static_cast<u8 *>(calloc(1u << 20, sizeof(u8)));
+    table_page = static_cast<u8 *>(calloc(ram_page_count(), sizeof(u8)));
+    table_list = static_cast<u32 *>(malloc(ram_page_count() * sizeof(u32)));
+    return pte_address && translation_permissions && table_page && table_list;
+}
+
+static void policy_free_arrays(u32 *pte_address, u8 *translation_permissions, u8 *table_page, u32 *table_list) {
+    free(table_list);
+    free(table_page);
+    free(translation_permissions);
+    free(pte_address);
+}
 
 static void policy_page_cleared(window_context *context, u32 linear_page) {
     if (context->translation_permissions) context->translation_permissions[linear_page] = 0;
