@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <deque>
 #include <functional>
 #include <map>
@@ -243,10 +244,10 @@ private:
     enum class topology : u8 { triangles, points, lines, line_quads };
     struct prepared_draw {
         const NVxx::graphics::draw_capture_t *command{};
-        u32 first_index{}, index_count{}, state_index{}, vertex_state{}, vertex_base{}, element_base{0xffffffffu};
+        u32 first_index{}, index_count{}, state_index{}, vertex_state{}, vertex_base{};
         u32 first_part{}, part_count{};
         topology assembly{};
-        bool alone{}; // not for one draw with the next: element_base, or back faces' vertices
+        bool alone{}; // not for one draw with the next: back faces' vertices
         u32 back_records{}; // that many after the front ones'
     };
     using finish_step = void (NVxx_renderer::*)(NVxx::render_batch &batch, VkCommandBuffer command);
@@ -473,7 +474,7 @@ private:
         f32 size[2];
         u32 state;
         f32 depth_scale;
-        u32 vertex_base, element_base;
+        u32 vertex_base;
         f32 depth_bias, clip_min, clip_max, depth_factor;
         u32 flags;
         f32 point_size;
@@ -481,12 +482,14 @@ private:
         u32 target_key;
         f32 eye_shift, convergence;
         f32 depth_rcp; // 1 / depth_scale, rounded once, for the vertex stage's exact depth quotient
-        f32 unused; // viewport is a vec2 in nvxx.frag, 8-byte aligned
         f32 viewport[2];
+        f32 unused[2]; // edges is a vec4 in nvxx.frag, 16-byte aligned
         // Above 1x, the clip's edges in the image's pixels and half a sample at 1x (nvxx_stage.glsl texture_stage).
         f32 edges[4];
         f32 edge_half;
     };
+    // nvxx.vert's and nvxx.frag's explicit offsets.
+    static_assert(offsetof(draw_push, depth_rcp) == 60 && offsetof(draw_push, viewport) == 64 && offsetof(draw_push, edges) == 80);
     void set_depth(draw_push &push, const NVxx::graphics::draw_capture_t &draw,
                    const NVxx::graphics::render_state_t &state, VkCommandBuffer command);
     VkDescriptorSetLayout descriptor_layout{};
@@ -601,7 +604,6 @@ private:
         std::map<std::pair<u32, u32>, std::vector<std::array<u32, 4>>> grouping;
         std::vector<u32> indices;
         std::vector<std::array<u32, 2>> segments;
-        std::vector<u32> element_records; // TEMP experiment
         std::vector<u32> parts;
         NVxx::raw_layout raw;
 #if defined(NVXX_KEPT_VERTICES)
@@ -674,13 +676,13 @@ private:
     f32 fog_carry{};
     vertex_batch batch;
     host_buffer vertex_inputs, vertex_states, vertex_programs, vertex_constants, fixed_states, vertex_chunks,
-        transformed, index_buffer, element_buffer, segment_buffer, vertex_raw, vertex_of, index_record_buffer,
+        transformed, index_buffer, segment_buffer, vertex_raw, vertex_of, index_record_buffer,
         index_element_buffer, decode_chunk_buffer;
     static constexpr VkBufferUsageFlags raw_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 #if defined(NVXX_KEPT_VERTICES)
-    static constexpr size_t vertex_set_buffers = 16;
-#else
     static constexpr size_t vertex_set_buffers = 15;
+#else
+    static constexpr size_t vertex_set_buffers = 14;
 #endif
     VkDescriptorSetLayout vertex_layout{};
     VkDescriptorPool vertex_pool{};
@@ -1053,7 +1055,7 @@ private:
     void finish_render();
     struct frame_set {
         host_buffer vertex_inputs, vertex_states, vertex_programs, vertex_constants, fixed_states, vertex_chunks,
-            transformed, index_buffer, element_buffer, segment_buffer, vertex_raw, vertex_of, index_record_buffer,
+            transformed, index_buffer, segment_buffer, vertex_raw, vertex_of, index_record_buffer,
         index_element_buffer, decode_chunk_buffer;
         VkDescriptorPool vertex_pool{};
         std::vector<VkDescriptorPool> descriptor_pools;

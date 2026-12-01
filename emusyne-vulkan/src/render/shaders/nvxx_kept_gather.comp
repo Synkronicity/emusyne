@@ -2,9 +2,9 @@
 
 layout(local_size_x = 64) in;
 layout(push_constant) uniform GatherPush { uint first_region; } gather_push;
-layout(set=1,binding=9) buffer VertexRaw { uint vertex_raw[]; };
-layout(set=1,binding=14) readonly buffer Regions { uvec4 regions[]; };
-layout(set=1,binding=15) readonly buffer KeptRing { uint ring[]; };
+layout(set=1,binding=8) buffer VertexRaw { uint vertex_raw[]; };
+layout(set=1,binding=13) readonly buffer Regions { uvec4 regions[]; };
+layout(set=1,binding=14) readonly buffer KeptRing { uint ring[]; };
 
 uint ring_byte(uint at) { return (ring[at >> 2] >> ((at & 3u) * 8u)) & 255u; }
 

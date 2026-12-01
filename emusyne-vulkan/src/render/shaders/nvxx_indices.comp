@@ -11,9 +11,9 @@ struct IndexRecord {
     uvec4 place;
     uvec4 source;
 };
-layout(set=1,binding=11) readonly buffer IndexRecords { IndexRecord index_records[]; };
-layout(set=1,binding=12) readonly buffer Elements { uint elements[]; };
-layout(set=1,binding=13) writeonly buffer Indices { uint indices[]; };
+layout(set=1,binding=10) readonly buffer IndexRecords { IndexRecord index_records[]; };
+layout(set=1,binding=11) readonly buffer Elements { uint elements[]; };
+layout(set=1,binding=12) writeonly buffer Indices { uint indices[]; };
 
 void main() {
     const uint g = index_push.first_triangle + gl_GlobalInvocationID.x;
