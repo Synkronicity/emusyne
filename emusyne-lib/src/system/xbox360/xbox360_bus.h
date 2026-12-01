@@ -4,6 +4,8 @@
 #include <memory>
 #include <span>
 #include <vector>
+#include <unordered_map>
+#include "component/cpu/ppc/ci/ppc_ci.h"
 
 #include "component/cpu/ppc/ppc.h"
 #include "helpers/int.h"
@@ -103,6 +105,14 @@ struct core final : jsm_system {
     u8 *layer_window{}, *layer_aperture{}, *layer_slow_aperture{};
     u32 layer_token{};
     bool take_ram_into_layer();
+    // The cached interpreter (component/cpu/ppc/ci): on wherever RAM is in the host memory layer,
+    // unless XBOX360_NO_CI=1. XBOX360_CI_VERIFY=1 checks each block's code at every entry.
+    PPC::ci::engine ci;
+    bool ci_enabled{};
+    void setup_ci();
+    // XBOX360_CENSUS=1: every thread counts its instructions by table entry, printed at the stop.
+    std::unordered_map<const PPC::op_entry *, u64> census;
+    void print_census() const;
     ~core() override;
     std::array<u8, SRAM_SIZE> sram{};
     // The boot ROM as far as it is known, read at ROM_BASE: a whole image (1bl.bin), or the

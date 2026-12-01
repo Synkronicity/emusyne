@@ -550,6 +550,12 @@ void op_stdcx(core &c, u32 op) { store_conditional(c, op, 8); }
 void op_unmodelled_nop(core &, u32 op) {
     report_unmodelled("ppc instruction run as a no-op (no caches are modelled)", decode(op)->name);
 }
+// No instruction cache is modelled; the machine hears of the block so a cached interpreter drops
+// what it built from it.
+void op_icbi(core &c, u32 op) {
+    report_unmodelled("ppc instruction run as a no-op (no caches are modelled)", decode(op)->name);
+    if (c.mem.code_invalidated) c.mem.code_invalidated(c.mem.ctx, ea_mode(c, base(c, ra(op)) + gpr(c, rb(op))));
+}
 // Bit 10 (the RT field's low bit) set is dcbz128.
 void op_dcbz(core &c, u32 op) {
     const u64 size = (op & (1u << 21)) ? 128 : 32;
@@ -826,7 +832,7 @@ constexpr op_entry table[] = {
     {M_X, X(31, 278), "dcbt", form::x_cache, op_unmodelled_nop},
     {M_X, X(31, 246), "dcbtst", form::x_cache, op_unmodelled_nop},
     {M_X, X(31, 470), "dcbi", form::x_cache, op_unmodelled_nop},
-    {M_X, X(31, 982), "icbi", form::x_cache, op_unmodelled_nop},
+    {M_X, X(31, 982), "icbi", form::x_cache, op_icbi},
     {M_X, X(31, 1014), "dcbz", form::x_cache, op_dcbz},
     // Storage management.
     {M_X, X(31, 274), "tlbiel", form::tlb_inval, op_tlbiel},

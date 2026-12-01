@@ -84,6 +84,7 @@ u64 core::run(u64 budget) {
             stop("unknown instruction %08x at %016llx", op, static_cast<unsigned long long>(cia));
             break;
         }
+        if (census) ++(*census)[e];
         if (trace) {
             --trace;
             char text[80];

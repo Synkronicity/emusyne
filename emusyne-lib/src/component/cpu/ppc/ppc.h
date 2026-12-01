@@ -1,4 +1,5 @@
 #pragma once
+#include <unordered_map>
 #include <cstddef>
 
 #include "helpers/int.h"
@@ -92,6 +93,9 @@ struct bus {
     u32 (*fetch)(void *ctx, u64 ea){};
     // A translation the machine may have cached stopped holding (see mapping_change).
     void (*mapping_changed)(void *ctx, const mapping_change &change){};
+    // icbi: the instruction cache block holding ea is invalidated (a cached interpreter's blocks
+    // built from it are stale). Optional.
+    void (*code_invalidated)(void *ctx, u64 ea){};
     // A CTRL write (SPR 152) by thread `who`: the machine suspends and resumes threads. Without one,
     // the write is kept and reported.
     void (*ctrl_written)(void *ctx, struct core &who, u32 value){};
@@ -234,6 +238,8 @@ struct core {
     u64 cycles{};
     // Instructions to print as they run (a count), for following a boot.
     u64 trace{};
+    // Instructions run, by table entry, where the machine asks for a census (nullptr: none).
+    std::unordered_map<const op_entry *, u64> *census{};
 
     // Set when the CPU meets something it does not model: no instruction runs until reset.
     bool stopped{};

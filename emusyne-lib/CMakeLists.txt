@@ -363,6 +363,8 @@ set(SOURCE_LIST
         "src/component/cpu/ppc/ppc_disassembler.cpp"
         "src/component/cpu/ppc/host_mmu/ppc_host_mmu.h"
         "src/component/cpu/ppc/host_mmu/ppc_host_mmu.cpp"
+        "src/component/cpu/ppc/ci/ppc_ci.h"
+        "src/component/cpu/ppc/ci/ppc_ci.cpp"
         "src/system/xbox360/xbox360.h"
         "src/system/xbox360/xbox360.cpp"
         "src/system/xbox360/xbox360_bus.h"

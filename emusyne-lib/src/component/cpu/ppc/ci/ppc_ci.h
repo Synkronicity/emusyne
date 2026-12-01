@@ -1,0 +1,116 @@
+#pragma once
+// The PowerPC cached interpreter (2026-12-01; design: notes_recipes design-docs/X360_PPC_CI_DESIGN.md).
+//
+// A block is a page-bounded run of pre-decoded 16-byte cells, each a specialised handler and its
+// operands. Every decision the instruction's bits fix is made when the block is built; a handler is
+// straight-line work, then a tail call to the next cell. Blocks are found through the host memory
+// layer's dispatch aperture: the slot for an effective address holds P, with the first cell at
+// [P-16] and the CI's entry at [P-8].
+//
+// This first version runs the reference mode: one host thread, exact slices, its runs identical to
+// the interpreter's. An instruction it has no handler for ends its block, and the interpreter runs
+// it (core::run(1)), so every instruction runs from the start.
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+#include "component/cpu/ppc/ppc.h"
+
+#if defined(__clang__) && !defined(__apple_build_version__) && __clang_major__ >= 21
+#define PPC_CI_CC [[clang::preserve_none]]
+#define PPC_CI_THREADED 1
+#else
+#define PPC_CI_CC
+#define PPC_CI_THREADED 0
+#endif
+
+namespace PPC::ci {
+
+struct cell;
+struct run_state;
+typedef void (*handler)(core *cpu, const cell *c, run_state *rs) PPC_CI_CC;
+
+// 16 bytes: the handler and 8 bytes of operands, a layout per form. Four to a 64-byte line.
+struct alignas(16) cell {
+    handler fn{};
+    union payload {
+        u64 raw;
+        struct { u8 rd, ra, rb, crf_shift; i32 imm; } r;      // register and immediate forms
+        struct { u8 rs, ra, sh, rb; u32 mask; } m;            // rotates: the low word of the mask
+        struct { u32 n, unused; } entry;                      // a block's first cell: its length
+        struct { u32 next, refund; } exit;                    // an exit: where, and the cells not run
+        struct { u32 target, next; } jump;                    // a branch's extension cell
+        struct { u8 bi_shift, unused[3]; u32 unused2; } bc;   // a conditional branch's CR bit
+    } p{};
+};
+static_assert(sizeof(cell) == 16, "a cell is 16 bytes");
+
+enum class exit_kind : u8 { none, miss, budget, interp, pc64, stale };
+
+struct run_state {
+    i64 budget{};
+    u8 *aperture{};
+    const u8 *ram{};
+    exit_kind exit{};
+    const cell *at{};
+};
+
+// What the CI asks of the machine.
+struct machine {
+    void *opaque{};
+    // ea's code page in RAM: its RAM offset. False where it is not RAM or does not translate.
+    bool (*code_page)(void *opaque, core &c, u64 ea, u32 &physical){};
+    const u8 *(*ram)(void *opaque){};
+    // The thread's translation regime, and making its context current (returns its aperture).
+    u64 (*key)(void *opaque, const core &c){};
+    u8 *(*select)(void *opaque, u64 key){};
+    // Publishing a block's P for ea (whose page is physical's). False where the layer refuses.
+    bool (*publish)(void *opaque, u32 ea, u32 physical, void *p){};
+};
+
+struct block {
+    // The P record: [cells][entry][P]. The CI never jumps to P; a JIT's code would live there.
+    struct alignas(16) p_record {
+        const cell *cells{};
+        handler entry{};
+        u64 p[2]{};
+    } rec;
+    u64 ea{};
+    u32 physical{};
+    u32 n{};
+    bool sf{};
+    std::vector<u32> words;
+    std::unique_ptr<cell[]> cells;
+    void *P() { return &rec.p[0]; }
+};
+
+struct counters {
+    u64 blocks_built{}, cells_built{}, interp_cells{}, misses{}, budget_exits{}, interp_exits{},
+        pc64_exits{}, chain_instructions{}, interpreted{}, invalidated_blocks{}, contexts{};
+};
+
+struct engine {
+    machine m{};
+    bool verify{};
+    counters stats{};
+
+    // Runs c for up to budget instructions, as core::run(budget) would; returns those run.
+    u64 run(core &c, u64 budget);
+    // The blocks built from a physical page are gone (icbi, or RAM rewritten).
+    void invalidate_page(u32 physical_page);
+    void invalidate_all();
+    void print_stats() const;
+    // What an empty aperture slot holds: the miss record's P.
+    static void *miss_p();
+
+  private:
+    std::unordered_map<u64, std::unique_ptr<block>> blocks;
+    std::unordered_map<u32, std::vector<block *>> by_page;
+    std::vector<std::unique_ptr<block>> graveyard;
+    u64 current_key{~0ull};
+    u8 *aperture{};
+    block *build(core &c, u64 ea, u32 physical, bool sf);
+    u64 step(core &c, run_state &rs);
+};
+
+} // namespace PPC::ci

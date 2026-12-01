@@ -33,6 +33,16 @@ core::core() {
         c.second_thread = t & 1;
         c.own_time = false;
     }
+    for (auto &c : threads)
+        c.mem.code_invalidated = [](void *ctx, u64 ea) {
+            auto *m = static_cast<core *>(ctx);
+            const translation t = m->translate(ea, access::read);
+            if (t.what != translation::kind::ram) return;
+            const u32 page = static_cast<u32>(t.physical >> 12);
+            m->ci.invalidate_page(page);
+            if (m->ram_in_layer) PPC::host_mmu::invalidate_code(page);
+        };
+    setup_ci();
     soc.fuses = &fuses;
     // A first-board Xenon's CPU: DD3 or older by libxenon's board table. Whether launch units read
     // 0x710200 (DD2) instead is not settled; CB 8192 only asks whether it is below 0x710700.
@@ -120,6 +130,12 @@ void core::reset() {
     // XBOX360_TRACE=N prints the first N instructions as they run.
     if (const char *trace = test_env("XBOX360_TRACE")) threads[0].trace = std::strtoull(trace, nullptr, 0);
     mmu_trace = test_env("XBOX360_MMU_TRACE") != nullptr;
+    census.clear();
+    ci.invalidate_all();
+    ci.stats = {};
+    ci_enabled = ram_in_layer && !test_env("XBOX360_NO_CI");
+    ci.verify = test_env("XBOX360_CI_VERIFY") != nullptr;
+    for (auto &c : threads) c.census = test_env("XBOX360_CENSUS") ? &census : nullptr;
     xlat_enabled = test_env("XBOX360_NO_XLAT_CACHE") == nullptr;
     xlat = {};
     ++xlat_epoch;
@@ -148,8 +164,8 @@ bool core::take_ram_into_layer() {
         m->layer_slow_aperture = slow;
     };
     c.windows = [](void *opaque, u8 *window) { static_cast<core *>(opaque)->layer_window = window; };
-    // No blocks yet, so nothing is published and no window is used: neither is asked for.
-    c.fallback = [](void *, u8) -> void * { return nullptr; };
+    // No window is used yet: a fault in one is not this machine's.
+    c.fallback = [](void *, u8) -> void * { return PPC::ci::engine::miss_p(); };
     c.fault = [](void *, u32, bool, bool, const u64 *, u64, u64 *) { return false; };
     // The layer copies the RAM it is given; fresh RAM is zero.
     std::unique_ptr<u8[], free_deleter> zero(static_cast<u8 *>(std::calloc(RAM_SIZE, 1)));
@@ -158,6 +174,55 @@ bool core::take_ram_into_layer() {
     ram = layer_ram;
     ram_in_layer = true;
     return true;
+}
+
+void core::print_census() const {
+    std::vector<std::pair<u64, const PPC::op_entry *>> rows;
+    u64 total = 0;
+    for (const auto &[e, n] : census) {
+        rows.push_back({n, e});
+        total += n;
+    }
+    std::sort(rows.begin(), rows.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+    std::fprintf(stderr, "[xbox360 census] %llu instructions, %zu kinds\n", static_cast<unsigned long long>(total),
+                 rows.size());
+    u64 running = 0;
+    for (const auto &[n, e] : rows) {
+        running += n;
+        std::fprintf(stderr, "[xbox360 census] %-10s %12llu %6.2f%% %6.2f%%\n", e->name, static_cast<unsigned long long>(n),
+                     100.0 * static_cast<double>(n) / static_cast<double>(total),
+                     100.0 * static_cast<double>(running) / static_cast<double>(total));
+    }
+}
+
+void core::setup_ci() {
+    PPC::ci::machine m{};
+    m.opaque = this;
+    m.code_page = [](void *opaque, PPC::core &, u64 ea, u32 &physical) {
+        auto *self = static_cast<core *>(opaque);
+        const translation t = self->translate(ea, access::fetch);
+        if (t.what != translation::kind::ram || t.physical + 4 > RAM_SIZE) return false;
+        physical = static_cast<u32>(t.physical);
+        return true;
+    };
+    m.ram = [](void *opaque) -> const u8 * { return static_cast<core *>(opaque)->ram; };
+    // The regime: what decides an effective address's code. Every translation change is a new
+    // generation (they are rare: about 265 in the 4532 boot); the thread's own SLB is in it by its
+    // number; and the MSR bits the blocks depend on.
+    m.key = [](void *opaque, const PPC::core &c) -> u64 {
+        const u64 msr = c.regs.msr;
+        const u64 bits = ((msr & PPC::MSR_SF) ? 16 : 0) | ((msr & PPC::MSR_HV) ? 8 : 0) | ((msr & PPC::MSR_PR) ? 4 : 0) |
+                         ((msr & PPC::MSR_IR) ? 2 : 0) | ((msr & PPC::MSR_DR) ? 1 : 0);
+        return (static_cast<core *>(opaque)->mapping_changes << 16) | (static_cast<u64>(c.regs.pir) << 8) | bits;
+    };
+    m.select = [](void *opaque, u64 key) -> u8 * {
+        auto *self = static_cast<core *>(opaque);
+        return PPC::host_mmu::select_context(key) ? self->layer_aperture : nullptr;
+    };
+    m.publish = [](void *, u32 ea, u32 physical, void *p) {
+        return PPC::host_mmu::publish(PPC::host_mmu::HOT_BANK, ea, physical, p) != nullptr;
+    };
+    ci.m = m;
 }
 
 PPC::core *core::stopped_thread() {
@@ -179,7 +244,8 @@ void core::run_cpu(u64 budget) {
             if (c.suspended) continue;
             any = true;
             running = &c;
-            c.run(slice);
+            if (ci_enabled) ci.run(c, slice);
+            else c.run(slice);
             if (c.stopped) break;
             // An interrupt the thread would take: none are modelled yet.
             if ((c.regs.msr & PPC::MSR_EE) && iic.deliverable(c.regs.pir) != IIC::VECTOR_NONE)
@@ -242,6 +308,8 @@ void core::wake_thread(u32 t, u32 reason) {
 // Where the CPU stopped and why: its registers, the last POST code and the instruction it stopped at.
 void core::report_stop() {
     stop_reported = true;
+    if (!census.empty()) print_census();
+    if (ci_enabled) ci.print_stats();
     const auto &r = cpu().regs;
     std::fprintf(stderr, "[xbox360] thread %u stopped after %llu of its instructions (%llu cycles in all): %s\n", r.pir,
                  static_cast<unsigned long long>(cpu().cycles), static_cast<unsigned long long>(machine_cycles),
