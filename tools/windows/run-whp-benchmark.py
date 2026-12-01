@@ -29,7 +29,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--recording", type=Path, default=Path("C:/dev/deus-ex-intro.zip"))
     parser.add_argument("--kit", type=Path, default=Path("C:/dev/emusyne-notes/pc-host-kit"))
-    parser.add_argument("--exe", type=Path, default=root / "cmake-build-windows-clang-mingw-release/emusyne-gui/emusyne-gui.exe")
+    parser.add_argument("--exe", type=Path, default=root / "cmake-build-windows-whp-release/emusyne-gui/emusyne-gui.exe")
     parser.add_argument("--run-dir", type=Path, default=root / "cmake-build-whp-benchmark")
     parser.add_argument("--tier", choices=("ci", "native"), default="ci")
     parser.add_argument("--native-backend", choices=("mir", "hybrid"), default="mir")

@@ -35,7 +35,7 @@ fi
 if [[ -n "${EMUSYNE_SDL3_LIBRARY:-}" ]]; then
     CMAKE_DEP_ARGS+=("-DEMUSYNE_SDL3_LIBRARY=${EMUSYNE_SDL3_LIBRARY}")
 fi
-# Extra configure arguments, space-separated; the release workflow passes -DEMUSYNE_TEST_ENV=OFF here.
+# Extra configure arguments, space-separated (the release presets already set EMUSYNE_TEST_ENV=OFF).
 if [[ -n "${EMUSYNE_CMAKE_ARGS:-}" ]]; then
     read -r -a extra_args <<< "${EMUSYNE_CMAKE_ARGS}"
     CMAKE_DEP_ARGS+=("${extra_args[@]}")
