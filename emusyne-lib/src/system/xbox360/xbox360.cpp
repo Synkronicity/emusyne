@@ -6,6 +6,7 @@
 #include "helpers/test_env.h"
 #include "xbox360.h"
 #include "xbox360_bus.h"
+#include "component/cpu/ppc/host_mmu/ppc_host_mmu.h"
 
 jsm_system *xbox360_new() {
     return new XBOX360::core();
@@ -104,7 +105,14 @@ void core::reset() {
         return;
     }
     // Fresh zero pages each power-on, which the system maps as they are touched.
-    ram.reset(static_cast<u8 *>(std::calloc(RAM_SIZE, 1)));
+    if (ram_in_layer) {
+        std::memset(ram, 0, RAM_SIZE);
+        PPC::host_mmu::invalidate_all();
+        PPC::host_mmu::invalidate_all_code();
+    } else if (!take_ram_into_layer()) {
+        ram_owned.reset(static_cast<u8 *>(std::calloc(RAM_SIZE, 1)));
+        ram = ram_owned.get();
+    }
     if (!ram) {
         threads[0].stop("cannot allocate %llu MB of RAM", static_cast<unsigned long long>(RAM_SIZE >> 20));
         return;
@@ -116,9 +124,40 @@ void core::reset() {
     xlat = {};
     ++xlat_epoch;
     mapping_changes = 0;
-    xenos_gpu.ram = ram.get();
+    xenos_gpu.ram = ram;
     xenos_gpu.ram_size = RAM_SIZE;
     boot_stand_in();
+}
+
+core::~core() {
+    if (ram_in_layer) PPC::host_mmu::teardown();
+}
+
+// The host memory layer takes RAM when it can: on EL1, where the adapter prepared its windows
+// (el1::prepare_x360_memory), or in a process with 4 KB pages. It refuses elsewhere (16 KB pages
+// in process), and RAM is an allocation of the machine's own.
+bool core::take_ram_into_layer() {
+    if (test_env("XBOX360_NO_HOST_LAYER")) return false;
+    PPC::host_mmu::client c{};
+    c.host_dispatch = true;
+    c.opaque = this;
+    c.context = [](void *opaque, u32 token, u64, u8 *dispatch, u8 *slow) {
+        auto *m = static_cast<core *>(opaque);
+        m->layer_token = token;
+        m->layer_aperture = dispatch;
+        m->layer_slow_aperture = slow;
+    };
+    c.windows = [](void *opaque, u8 *window) { static_cast<core *>(opaque)->layer_window = window; };
+    // No blocks yet, so nothing is published and no window is used: neither is asked for.
+    c.fallback = [](void *, u8) -> void * { return nullptr; };
+    c.fault = [](void *, u32, bool, bool, const u64 *, u64, u64 *) { return false; };
+    // The layer copies the RAM it is given; fresh RAM is zero.
+    std::unique_ptr<u8[], free_deleter> zero(static_cast<u8 *>(std::calloc(RAM_SIZE, 1)));
+    u8 *layer_ram{};
+    if (!zero || !PPC::host_mmu::setup(c, zero.get(), static_cast<u32>(RAM_SIZE), &layer_ram)) return false;
+    ram = layer_ram;
+    ram_in_layer = true;
+    return true;
 }
 
 PPC::core *core::stopped_thread() {
@@ -232,7 +271,7 @@ void core::report_stop() {
         u64 bytes = RAM_SIZE;
         if (const char *limit = test_env("XBOX360_RAM_DUMP_BYTES")) bytes = std::min<u64>(RAM_SIZE, std::strtoull(limit, nullptr, 0));
         if (FILE *f = std::fopen(path, "wb")) {
-            const size_t written = std::fwrite(ram.get(), 1, bytes, f);
+            const size_t written = std::fwrite(ram, 1, bytes, f);
             const bool closed = std::fclose(f) == 0;
             if (written == bytes && closed) {
                 std::fprintf(stderr, "[xbox360]   RAM written to %s\n", path);

@@ -94,7 +94,16 @@ struct core final : jsm_system {
 
     struct free_deleter { void operator()(u8 *p) const { std::free(p); } };
     // Allocated at the first power-on: a machine that is only constructed holds none.
-    std::unique_ptr<u8[], free_deleter> ram{};
+    // RAM: the host memory layer's backing where it can take it (EL1, or a host with 4 KB pages),
+    // so the cached interpreter's windows and the bus see one copy; else an allocation of its own.
+    u8 *ram{};
+    std::unique_ptr<u8[], free_deleter> ram_owned{};
+    bool ram_in_layer{};
+    // The layer's current context, as it publishes it: the data window and the aperture.
+    u8 *layer_window{}, *layer_aperture{}, *layer_slow_aperture{};
+    u32 layer_token{};
+    bool take_ram_into_layer();
+    ~core() override;
     std::array<u8, SRAM_SIZE> sram{};
     // The boot ROM as far as it is known, read at ROM_BASE: a whole image (1bl.bin), or the
     // stand-in's few bytes built from the keys. Only the known spans can be read.

@@ -1,0 +1,262 @@
+// The PowerPC binding of the host memory layer: the types, constants and policy hooks the layer's
+// fragments need (STEP2-DESIGN.md, "The binding a guest supplies"), then the fragments, in this
+// namespace. See ppc_host_mmu.h.
+#include "ppc_host_mmu.h"
+
+#if !defined(_WIN32)
+#include "helpers/console_diagnostics.h"
+#include "helpers/host_memory/runs.h"
+#include "helpers/host_memory/protection.h"
+#include <sys/mman.h>
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <sys/uio.h>
+#include <pthread.h>
+#include <signal.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bitset>
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+#if defined(__APPLE__)
+#include <sys/ucontext.h>
+#else
+#include <ucontext.h>
+#include <sys/syscall.h>
+#endif
+
+namespace PPC::host_mmu {
+
+// The binding's types.
+struct validation_chain {};
+struct validation_state {
+    validation_state *next{};
+    validation_chain *chain{};
+    void **slot{};
+    void *entry{};
+    void *context{};
+    u32 linear{};
+    u8 bank{};
+    u8 primary_invalid{}, suffix_invalid{}, rearm{};
+    void attach(validation_chain *owner) { chain = owner; }
+};
+struct dispatch_source_span {
+    u32 physical_page{}, linear_page{}, begin{}, end{};
+};
+using checkpoint_handler = bool (*)(void *opaque, u64 address, u64 *gprs, u64 &pc);
+using mapping_backend = host_memory::mapping_backend;
+
+// The binding's constants: one read/write view; 32-bit linear addresses; a slot per word.
+static constexpr u32 WINDOW_VIEWS = 2;
+static constexpr u8 WRITE_VIEWS = 2;
+static constexpr u8 ALL_VIEWS = (1u << WINDOW_VIEWS) - 1;
+static constexpr u8 write_probe_alias = 0x20u;
+static constexpr u32 LINEAR_BITS = 32;
+static constexpr u32 LINEAR_PAGES = 1u << (LINEAR_BITS - 12);
+static constexpr u32 KEY_BANK_SHIFT = LINEAR_BITS - 12;
+static constexpr u32 SLOT_SHIFT = 1;
+using publication_offset = u16;
+static constexpr u32 HOST_DISPATCH_JIT_BANKS = 1;
+static constexpr u8 HOST_DISPATCH_SLOW_BANK = SLOW_BANK;
+static constexpr u8 CODE_WRITE_BEGIN = 1, CODE_WRITE_CANCEL = 2, CODE_WRITE_REARM = 3;
+// Contexts share an address space only with their own key.
+static constexpr u64 CONTEXT_SPACE_MASK = ~0ull;
+static constexpr bool WINDOW_LEADING_GUARD = false;
+static constexpr bool DISPATCH_PROOF_ENTRY = false;
+static std::atomic<u64> handler_thread{};
+static constexpr std::atomic<u64> &fault_handler_thread = handler_thread;
+// At most this many contexts at once (each holds about 22 MB of per-page arrays).
+static constexpr size_t MAX_CONTEXTS = 16;
+struct policy_context {};
+struct policy_context_set {};
+struct policy_counters {};
+struct policy_geometry {};
+
+#include "helpers/host_memory/backing.h"
+#include "helpers/host_memory/counters.h"
+#include "helpers/host_memory/aperture.h"
+#include "helpers/host_memory/window_set.h"
+
+static_assert(HOST_DISPATCH_GUEST_PAGE_BYTES == 8192 && HOST_DISPATCH_SLOTS_PER_PAGE == 1024,
+              "a 4 KB guest page's 1024 instructions have an 8-byte slot each");
+static_assert(HOST_DISPATCH_SLOW_BANK == HOST_DISPATCH_JIT_BANKS, "the slow bank follows the hot banks");
+
+// The policy: the client's callbacks; everything else as the layer does it by default.
+static bool policy_allocate_arrays(policy_context &) { return true; }
+static void policy_free_arrays(policy_context &) {}
+static void policy_page_cleared(window_context *, u32) {}
+static void policy_dispatch_page_dropped(window_context *, u32) {}
+static void policy_dispatch_dropped(window_context *) {}
+static void policy_mappings_dropped(window_context *) {}
+static void policy_context_dropped(window_context *) {}
+static void policy_page_mapped(u32) {}
+static void policy_code_page_protecting(u32) {}
+static void policy_context_published(u32 token, u64 key, u8 *dispatch, u8 *slow) {
+    const client *c = g_backing.machine;
+    if (c && c->context) c->context(c->opaque, token, key, dispatch, slow);
+}
+static void policy_windows_published() {
+    const client *c = g_backing.machine;
+    if (c && c->windows) c->windows(c->opaque, g_context_set.read_window);
+}
+static void *policy_dispatch_fallback(u8 bank) {
+    const client *c = g_backing.machine;
+    return c && c->fallback ? c->fallback(c->opaque, bank) : nullptr;
+}
+static void policy_lfb_attached(u8 *) {}
+static bool policy_fault(u32 linear, bool write, const u64 *gprs, u64 pc, const u64 *, u64 *resume_pc, bool outside,
+                         const u64 *, const void *) {
+    const client *c = g_backing.machine;
+    return c && c->fault && c->fault(c->opaque, linear, write, outside, gprs, pc, resume_pc);
+}
+static i32 policy_view_for(bool) { return -1; }
+static u8 policy_view_alias(u32, bool) { return 0; }
+static bool policy_map_views(u32, u32, u64, u32) { return true; }
+static bool policy_revoke_views(u8 *, u64, size_t, u8) { return false; }
+static i32 policy_classify_resident(u8 *, u32 &, bool &, u64, bool, u64, const u64 *) { return -1; }
+// The window's upper half, where a 64-bit address lands, is never mapped.
+static i32 policy_classify_view(u8 *address, u32 &linear, bool &write, u64 error) {
+    const u8 *upper = g_context_set.window_pool + g_geometry.window_bytes;
+    if (address < upper || address >= upper + g_geometry.window_bytes) return -1;
+    linear = UINT32_MAX;
+    write = error != ~0ull && (error & 2) != 0;
+    return 3;
+}
+static u64 policy_pool_bytes(u64) { return 2 * g_geometry.window_bytes; }
+static u64 policy_first_view(u64) { return 0; }
+static void policy_context_activated(window_context *) {}
+static bool policy_setup_arrays(policy_context &) { return true; }
+static void policy_setup_failed(policy_context &) {}
+static void policy_setup_done(policy_context &) {}
+static void policy_teardown_begin() {}
+static void policy_teardown_end() {}
+static bool policy_ram_write_fault(u32) { return false; }
+static void policy_publication_noted(u32) {}
+static bool policy_write_alias_requires_fault(u32) { return false; }
+
+void *host_dispatch_publish(u8 bank, u32 linear, u32 physical, void *entry, void *fallback,
+                            void *validation = nullptr, u32 byte_span = 0, u32 *owner_version = nullptr,
+                            u8 *owner_rearm = nullptr, u32 second_physical_page = UINT32_MAX,
+                            validation_chain *validations = nullptr);
+void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical, void *entry, void *fallback, void *validation,
+                                   u32 byte_span, u32 *owner_version, u8 *owner_rearm,
+                                   const dispatch_source_span *sources, u32 source_count,
+                                   validation_chain *validations);
+
+#include "helpers/host_memory/backing.inc"
+#include "helpers/host_memory/aperture.inc"
+#include "helpers/host_memory/window_set.inc"
+#include "helpers/host_memory/fault.inc"
+#include "helpers/host_memory/lifecycle.inc"
+
+bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out) {
+    u8 *read{}, *write{};
+    u32 *physical{};
+    return setup(machine, old_ram, ram_size, ram_out, &read, &write, &physical);
+}
+
+bool active() { return g_backing.machine != nullptr; }
+
+bool select_context(u64 key) {
+    if (!g_backing.machine) return false;
+    if (g_context_set.current && g_context_set.current->key == key) return true;
+    for (window_context *context : g_context_set.all)
+        if (context->key == key) {
+            activate_context(context);
+            return true;
+        }
+    window_context *context = nullptr;
+    if (g_context_set.all.size() < MAX_CONTEXTS) context = allocate_context(key);
+    if (!context) {
+        // Reuse the least recently used context that is not current.
+        for (window_context *candidate : g_context_set.all)
+            if (candidate != g_context_set.current && (!context || candidate->last_use < context->last_use))
+                context = candidate;
+        if (!context) return false;
+        invalidate_context(context);
+        context->key = key;
+    }
+    activate_context(context);
+    return true;
+}
+
+u8 *window() { return g_context_set.read_window; }
+u8 *aperture() { return g_context_set.current ? g_context_set.current->dispatch : nullptr; }
+u8 *slow_aperture() { return g_dispatch.slow_aperture; }
+
+void revoke_physical(u32 physical_page) {
+    const u32 begin = physical_page << 12;
+    revoke_pending_ram(begin, begin + 4096, {}, nullptr);
+}
+
+void invalidate_all() {
+    for (window_context *context : g_context_set.all) {
+        if (context == g_context_set.current) sync_current_context();
+        invalidate_context(context);
+    }
+    if (g_context_set.current) g_context_set.mapped_linear_pages = 0;
+}
+
+void *publish(u8 bank, u32 linear, u32 physical, void *entry) {
+    return host_dispatch_publish(bank, linear, physical, entry, policy_dispatch_fallback(bank));
+}
+
+void invalidate_code(u32 physical_page) { host_dispatch_invalidate(physical_page); }
+void invalidate_all_code() { host_dispatch_invalidate_all(); }
+
+bool handle_resident_fault(u64 address, const u64 *gprs, u64 pc, u64 *resume_pc, u64 error) {
+    return handle_resident_fault(address, gprs, pc, nullptr, resume_pc, nullptr, nullptr, error);
+}
+
+void print_counters() {
+    std::fprintf(stderr,
+                 "[ppc-hostmmu] faults=%llu read-maps=%llu write-maps=%llu invalidations=%llu revokes=%llu "
+                 "contexts=%zu publishes=%llu slot-updates=%llu dispatch-faults=%llu code-invalidates=%llu\n",
+                 static_cast<unsigned long long>(g_counters.faults),
+                 static_cast<unsigned long long>(g_counters.read_maps),
+                 static_cast<unsigned long long>(g_counters.write_maps),
+                 static_cast<unsigned long long>(g_counters.invlpgs),
+                 static_cast<unsigned long long>(g_counters.pending_revokes),
+                 g_context_set.all.size(),
+                 static_cast<unsigned long long>(g_counters.dispatch_publish_completions),
+                 static_cast<unsigned long long>(g_counters.dispatch_slot_updates),
+                 static_cast<unsigned long long>(g_counters.dispatch_fault_maps),
+                 static_cast<unsigned long long>(g_counters.dispatch_invalidates));
+}
+
+} // namespace PPC::host_mmu
+
+#else
+
+namespace PPC::host_mmu {
+bool prepare_resident_layout(void *(*)(size_t)) { return false; }
+bool setup(const client &, const u8 *, u32, u8 **) { return false; }
+bool install_mapping_backend(const host_memory::mapping_backend &) { return false; }
+void remove_mapping_backend() {}
+void teardown() {}
+bool active() { return false; }
+bool select_context(u64) { return false; }
+u8 *window() { return nullptr; }
+u8 *aperture() { return nullptr; }
+u8 *slow_aperture() { return nullptr; }
+bool map_page(u32, u32, bool) { return false; }
+void invalidate(u32) {}
+void revoke_physical(u32) {}
+void invalidate_all() {}
+void *publish(u8, u32, u32, void *) { return nullptr; }
+void invalidate_code(u32) {}
+void invalidate_all_code() {}
+bool handle_resident_fault(u64, const u64 *, u64, u64 *, u64) { return false; }
+void print_counters() {}
+}
+
+#endif

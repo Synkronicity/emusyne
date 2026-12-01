@@ -166,7 +166,7 @@ void core::mapping_changed(const PPC::mapping_change &c) {
 
 // The bytes of a plain-memory region, or nullptr for registers and unmapped space.
 u8 *core::bytes_at(const translation &t, u32 size, bool writing) {
-    if (t.what == translation::kind::ram) return ram && t.physical + size <= RAM_SIZE ? ram.get() + t.physical : nullptr;
+    if (t.what == translation::kind::ram) return ram && t.physical + size <= RAM_SIZE ? ram + t.physical : nullptr;
     if (t.what != translation::kind::other) return nullptr;
     const u64 physical = t.physical;
     if (physical >= SRAM_BASE && physical + size <= SRAM_BASE + SRAM_SIZE) return sram.data() + (physical - SRAM_BASE);
@@ -196,13 +196,13 @@ bool core::sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, 
         [](void *ctx, u64 address, u8 *out, u32 bytes) {
             auto *m = static_cast<core *>(ctx);
             if (!m->ram || address + bytes > RAM_SIZE) return false;
-            std::memcpy(out, m->ram.get() + address, bytes);
+            std::memcpy(out, m->ram + address, bytes);
             return true;
         },
         [](void *ctx, u64 address, const u8 *in, u32 bytes) {
             auto *m = static_cast<core *>(ctx);
             if (!m->ram || address + bytes > RAM_SIZE) return false;
-            std::memcpy(m->ram.get() + address, in, bytes);
+            std::memcpy(m->ram + address, in, bytes);
             return true;
         }};
     port.run_dma(mem);
@@ -384,7 +384,7 @@ void core::xlat_fill(u64 ea, access a, const translation &t) {
     e.vpage = ea >> 12;
     e.msr = cpu().regs.msr & XLAT_MSR;
     e.epoch = xlat_epoch;
-    e.host = ram.get() + page;
+    e.host = ram + page;
 }
 
 static inline u64 load_be(const u8 *p, u32 size) {
