@@ -23,15 +23,15 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     g_backing.ram_bytes = ram_size;
     g_backing.lfb_bytes = machine.lfb_bytes;
     g_backing.lfb_file_offset = g_backing.ram_bytes;
-    g_window_bytes = 0x1'0000'0000ull;
-    g_window_span = g_window_bytes + host_page_size;
+    g_geometry.window_bytes = 0x1'0000'0000ull;
+    g_geometry.window_span = g_geometry.window_bytes + host_page_size;
 #if defined(PC_PARA_VIEWS)
-    g_window_pool_bytes = X86::host_mmu_pool_bytes(g_window_span);
+    g_geometry.window_pool_bytes = X86::host_mmu_pool_bytes(g_geometry.window_span);
 #else
-    g_window_pool_bytes = g_window_span;
+    g_geometry.window_pool_bytes = g_geometry.window_span;
 #endif
 #if defined(EMUSYNE_X64_PARA)
-    g_window_leading_guard = host_page_size;
+    g_geometry.window_leading_guard = host_page_size;
 #endif
     g_dispatch_file_offset = g_backing.ram_bytes + g_backing.lfb_bytes;
     g_dispatch_bytes = static_cast<u64>(ram_size) * sizeof(void *);
@@ -178,8 +178,8 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
 
     g_backing.bound_client = machine;
 #if defined(PC_PARA_VIEWS)
-    g_zero_view = X86::host_zero_base;
-    g_zero_para = ~0u;
+    g_geometry.zero_view = X86::host_zero_base;
+    g_geometry.zero_para = ~0u;
 #endif
     g_backing.machine = &g_backing.bound_client;
 #if defined(PC_CODE_WRITE_PROFILE)
@@ -199,7 +199,7 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     if (machine.attach_lfb) machine.attach_lfb(machine.board, g_backing.lfb);
     g_window_pool = static_cast<u8 *>(window_pool);
 #if defined(PC_PARA_VIEWS)
-    g_read_window = g_write_window = g_window_pool + X86::host_mmu_para_view_offset(g_window_span, 0);
+    g_read_window = g_write_window = g_window_pool + X86::host_mmu_para_view_offset(g_geometry.window_span, 0);
 #else
     g_read_window = g_window_pool;
     g_write_window = g_window_pool;
@@ -316,7 +316,7 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
             ", host dispatch %s"
             "\n",
             g_read_window, g_write_window,
-            static_cast<unsigned long long>(g_window_bytes >> 30),
+            static_cast<unsigned long long>(g_geometry.window_bytes >> 30),
             static_cast<f64>(g_backing.ram_bytes) / 1048576.0,
             static_cast<f64>(g_backing.lfb_bytes) / 1048576.0
             , g_host_dispatch ? "on" : "off"
@@ -479,7 +479,7 @@ void teardown() {
     print_counters();
 #if defined(PC_PARA_VIEWS)
     if (zero_active()) zero_flush();
-    g_zero_view = false;
+    g_geometry.zero_view = false;
 #endif
 #if defined(PC_CODE_WRITE_PROFILE)
     if (!g_code_fault_frames.empty()) {
@@ -576,8 +576,8 @@ void teardown() {
     g_current_context = nullptr;
     g_mapped_linear_pages = 0;
     g_backing.ram_bytes = g_backing.lfb_bytes = g_backing.lfb_file_offset = 0;
-    g_window_bytes = g_window_span = g_window_pool_bytes = 0;
-    g_window_leading_guard = 0;
+    g_geometry.window_bytes = g_geometry.window_span = g_geometry.window_pool_bytes = 0;
+    g_geometry.window_leading_guard = 0;
     g_dispatch_physical = g_dispatch_fallback_page = nullptr;
     g_dispatch_slow_aperture = nullptr;
     for (u8 bank = 0; bank < HOST_DISPATCH_BANKS; bank++)

@@ -32,14 +32,14 @@ static void activate_context(window_context *context) {
 #if defined(PC_PARA_VIEWS)
     if (zero_active()) {
         zero_flush();
-        g_zero_para = current_para_view();
+        g_geometry.zero_para = current_para_view();
     }
 #endif
     if (g_backing.machine->board_windows)
         g_backing.machine->board_windows(g_backing.machine->board, g_read_window, g_write_window, g_physical_page);
     g_backing.machine->windows(g_backing.machine->cpu, g_read_window, g_write_window, g_physical_page,
                        g_mapping_flags, g_pte_address, g_translation_permissions,
-                       WINDOW_VIEWS > 2 ? g_window_span : 0);
+                       WINDOW_VIEWS > 2 ? g_geometry.window_span : 0);
     publish_context_token(context);
 }
 
@@ -61,7 +61,7 @@ static window_context *allocate_context(u64 key) {
     context->token = next_context_token();
     context->pool = static_cast<u8 *>(pool);
 #if defined(PC_PARA_VIEWS)
-    context->read = context->write = context->pool + X86::host_mmu_para_view_offset(g_window_span, 0);
+    context->read = context->write = context->pool + X86::host_mmu_para_view_offset(g_geometry.window_span, 0);
 #else
     context->read = context->pool;
     context->write = context->pool;

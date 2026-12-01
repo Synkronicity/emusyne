@@ -31,17 +31,17 @@ static i32 classify_fault(u8 *address, u32 &linear, bool &write, u64 error = ~0u
         }
     }
 #endif
-    if (g_backing.machine && g_window_leading_guard && address >= g_window_pool - g_window_leading_guard &&
+    if (g_backing.machine && g_geometry.window_leading_guard && address >= g_window_pool - g_geometry.window_leading_guard &&
        address < g_window_pool) {
         linear = UINT32_MAX; write = false;
         return 3;
     }
     if (!g_backing.machine || address < g_window_pool ||
-        address >= g_window_pool + g_window_pool_bytes)
+        address >= g_window_pool + g_geometry.window_pool_bytes)
         return false;
 #if defined(PC_PARA_VIEWS)
     // In a view the error code tells a read from a write (W, bit 1).
-    if (const u64 first = X86::host_mmu_para_view_offset(g_window_span, 0);
+    if (const u64 first = X86::host_mmu_para_view_offset(g_geometry.window_span, 0);
         static_cast<u64>(address - g_window_pool) >= first - X86::host_mmu_para_guard) {
         if (error == ~0ull) return false;
         write = (error & 2) != 0;
@@ -55,12 +55,12 @@ static i32 classify_fault(u8 *address, u32 &linear, bool &write, u64 error = ~0u
         return 2;
     }
 #endif
-    const u32 view = static_cast<u32>((address - g_window_pool) / g_window_span);
+    const u32 view = static_cast<u32>((address - g_window_pool) / g_geometry.window_span);
     if (error == ~0ull) return false;
     write = (error & 2) != 0;
-    u8 *window = g_window_pool + view * g_window_span;
+    u8 *window = g_window_pool + view * g_geometry.window_span;
     const u64 offset = static_cast<u64>(address - window);
-    if (offset >= g_window_bytes) {
+    if (offset >= g_geometry.window_bytes) {
         linear = UINT32_MAX;
         return 3;
     }

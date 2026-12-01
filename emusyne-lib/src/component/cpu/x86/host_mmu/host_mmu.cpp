@@ -145,19 +145,26 @@ static u64 g_pressure_new_live_maps{};
 #endif
 static u8 *g_fetch_a_page{};
 static std::vector<std::vector<u32>> g_fetch_a_dependents;
-static u64 g_window_bytes{};
-static u64 g_window_span{};
-static u64 g_window_pool_bytes{};
-static size_t g_window_leading_guard{};
+struct window_geometry {
+    u64 window_bytes{};
+    u64 window_span{};
+    u64 window_pool_bytes{};
+    size_t window_leading_guard{};
+#if defined(PC_PARA_VIEWS)
+    bool zero_view{};
+    u32 zero_para{~0u};
+#endif
+};
+static window_geometry g_geometry;
 static void *reserve_window_pool() {
-    void *allocation = map_memory(nullptr, g_window_pool_bytes + g_window_leading_guard,
+    void *allocation = map_memory(nullptr, g_geometry.window_pool_bytes + g_geometry.window_leading_guard,
                                PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    return allocation == MAP_FAILED ? allocation : static_cast<u8 *>(allocation) + g_window_leading_guard;
+    return allocation == MAP_FAILED ? allocation : static_cast<u8 *>(allocation) + g_geometry.window_leading_guard;
 }
 
 static void release_window_pool(void *pool) {
-    unmap_memory(static_cast<u8 *>(pool) - g_window_leading_guard,
-                 g_window_pool_bytes + g_window_leading_guard);
+    unmap_memory(static_cast<u8 *>(pool) - g_geometry.window_leading_guard,
+                 g_geometry.window_pool_bytes + g_geometry.window_leading_guard);
 }
 
 #if !defined(_WIN32)
@@ -524,8 +531,8 @@ bool install_mapping_backend(const mapping_backend &backend) {
         !backend.window(backend.opaque, g_dispatch_slow_aperture, HOST_DISPATCH_APERTURE_BYTES))
         return false;
     for (auto *context : g_contexts) {
-        if (!backend.window(backend.opaque, context->pool - g_window_leading_guard,
-                            g_window_pool_bytes + g_window_leading_guard)) return false;
+        if (!backend.window(backend.opaque, context->pool - g_geometry.window_leading_guard,
+                            g_geometry.window_pool_bytes + g_geometry.window_leading_guard)) return false;
         if (context->dispatch &&
             !backend.window(backend.opaque, context->dispatch, HOST_DISPATCH_TOTAL_BYTES)) return false;
     }
@@ -572,11 +579,9 @@ static void revoke(void *address, size_t length) {
 
 #if defined(PC_PARA_VIEWS)
 // the host's shared user and hypervisor pages: 0x7FFE0000, 0x7FFE8000
-static bool g_zero_view{};
-static u32 g_zero_para{~0u};
 static constexpr u64 zero_view_bytes = 1ull << 32;
 static bool zero_excluded(u64 page) { return page == 0x7ffe0 || page == 0x7ffe8; }
-static bool zero_active() { return g_zero_view && g_backing.backend.map; }
+static bool zero_active() { return g_geometry.zero_view && g_backing.backend.map; }
 
 template<class F> static void zero_ranges(u64 offset, u64 length, F &&fn) {
     const u64 end = std::min(offset + length, zero_view_bytes);
@@ -602,9 +607,9 @@ static void zero_flush() {
 void zero_reproject() {
     if (!zero_active()) return;
     const u32 current = current_para_view();
-    if (current == g_zero_para) return;
+    if (current == g_geometry.zero_para) return;
     zero_flush();
-    g_zero_para = current;
+    g_geometry.zero_para = current;
 }
 #endif
 static void revoke_views(u8 *pool, u64 offset, size_t length, u8 flags) {
@@ -615,14 +620,14 @@ static void revoke_views(u8 *pool, u64 offset, size_t length, u8 flags) {
 #endif
 #if defined(PC_PARA_VIEWS)
     for (u32 view = 0; !zero_active() && view < PARA_VIEWS; ++view) {
-        u8 *const para = pool + X86::host_mmu_para_view_offset(g_window_span, view) + offset;
+        u8 *const para = pool + X86::host_mmu_para_view_offset(g_geometry.window_span, view) + offset;
         if (flags & para_read_bit[view]) revoke(para, length);
         else if ((flags & para_write_bit[view]) && protect_memory(para, length, PROT_READ)) std::abort();
     }
-    if (zero_active() && pool == g_window_pool && g_zero_para < PARA_VIEWS) {
-        if (flags & para_read_bit[g_zero_para])
+    if (zero_active() && pool == g_window_pool && g_geometry.zero_para < PARA_VIEWS) {
+        if (flags & para_read_bit[g_geometry.zero_para])
             zero_ranges(offset, length, [](u64 at, u64 bytes) { revoke(reinterpret_cast<void *>(at), bytes); });
-        else if (flags & para_write_bit[g_zero_para])
+        else if (flags & para_write_bit[g_geometry.zero_para])
             zero_ranges(offset, length, [](u64 at, u64 bytes) {
                 if (protect_memory(reinterpret_cast<void *>(at), bytes, PROT_READ)) std::abort();
             });
@@ -638,8 +643,8 @@ static bool map_para_views(u32 view, u32 linear, u64 offset, u32 count) {
         if (!(((1u << view) & (read | write)))) continue;
         if (para && view == 2 && para != supervisor) continue;
         const bool zero = zero_active();
-        if (zero && para != g_zero_para) continue;
-        u8 *const base = g_window_pool + X86::host_mmu_para_view_offset(g_window_span, para);
+        if (zero && para != g_geometry.zero_para) continue;
+        u8 *const base = g_window_pool + X86::host_mmu_para_view_offset(g_geometry.window_span, para);
         for (u32 n = 0; n < count;) {
             const bool rw = g_mapping_flags[(linear >> 12) + n] & write;
             u32 run = 1;
