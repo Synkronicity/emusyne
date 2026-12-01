@@ -38,7 +38,6 @@ layout(push_constant) uniform Push {
     uint state_index;
     float depth_scale;
     uint vertex_base;
-    uint element_base; // TEMP experiment: the draw's first element record, or ~0
     float depth_bias, clip_min, clip_max, depth_factor;
     uint flags;
     float point_size, line_width;
@@ -46,21 +45,18 @@ layout(push_constant) uniform Push {
     uint target_key;
     float eye_shift, convergence;
 #endif
-    layout(offset = 64) float depth_rcp; // 1 / depth_scale, rounded once
+    layout(offset = 60) float depth_rcp; // 1 / depth_scale, rounded once
 } pc;
 
 layout(set=1,binding=6) readonly buffer Transformed { vec4 transformed[]; };
-layout(set=1,binding=7) readonly buffer ElementRecords { uint element_records[]; };
-layout(set=1,binding=8) readonly buffer LineSegments { uvec2 segments[]; };
+layout(set=1,binding=7) readonly buffer LineSegments { uvec2 segments[]; };
 
 void main() {
     const bool widened = (pc.flags & 64u) != 0u;
     const uint corner = uint(gl_VertexIndex) % 6u;
     const uvec2 segment = widened ? segments[uint(gl_VertexIndex) / 6u] : uvec2(0u);
     const bool far_end = corner == 2u || corner == 4u || corner == 5u;
-    const uint record = widened ? (far_end ? segment.y : segment.x)
-                      : pc.element_base == 0xffffffffu ? uint(gl_VertexIndex)
-                      : element_records[pc.element_base + uint(gl_VertexIndex)];
+    const uint record = widened ? (far_end ? segment.y : segment.x) : uint(gl_VertexIndex);
     const uint at = (pc.vertex_base + record) * 9u;
     // Kelvin positions are in surface pixels (x, y) and depth units (z), divided; w restores the
     // clip-space position so the interpolation stays perspective-correct.

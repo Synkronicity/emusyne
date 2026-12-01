@@ -2657,7 +2657,7 @@ void NVxx_renderer::exchange_frame(frame_set &saved) {
              {&vertex_programs, &saved.vertex_programs}, {&vertex_constants, &saved.vertex_constants},
              {&fixed_states, &saved.fixed_states}, {&vertex_chunks, &saved.vertex_chunks},
              {&transformed, &saved.transformed}, {&index_buffer, &saved.index_buffer},
-             {&element_buffer, &saved.element_buffer}, {&segment_buffer, &saved.segment_buffer},
+             {&segment_buffer, &saved.segment_buffer},
              {&vertex_raw, &saved.vertex_raw}, {&vertex_of, &saved.vertex_of},
              {&index_record_buffer, &saved.index_record_buffer}, {&index_element_buffer, &saved.index_element_buffer},
              {&decode_chunk_buffer, &saved.decode_chunk_buffer}})
@@ -2681,7 +2681,7 @@ void NVxx_renderer::preallocate_frame() {
         {&vertex_inputs, static_cast<size_t>(16) << 20, storage}, {&vertex_states, static_cast<size_t>(2) << 20, storage},
         {&vertex_programs, static_cast<size_t>(1) << 20, storage}, {&vertex_constants, static_cast<size_t>(8) << 20, storage},
         {&fixed_states, static_cast<size_t>(2) << 20, storage}, {&vertex_chunks, static_cast<size_t>(2) << 20, storage},
-        {&element_buffer, static_cast<size_t>(64) << 10, storage}, {&segment_buffer, static_cast<size_t>(1) << 20, storage},
+        {&segment_buffer, static_cast<size_t>(1) << 20, storage},
         {&index_buffer, static_cast<size_t>(8) << 20, VK_BUFFER_USAGE_INDEX_BUFFER_BIT | storage}, {&vertex_raw, static_cast<size_t>(8) << 20, raw_usage},
         {&vertex_of, static_cast<size_t>(1) << 20, storage}, {&index_record_buffer, static_cast<size_t>(1) << 20, storage},
         {&index_element_buffer, static_cast<size_t>(4) << 20, storage}, {&decode_chunk_buffer, static_cast<size_t>(1) << 20, storage}};
@@ -2721,7 +2721,7 @@ void NVxx_renderer::begin_frame() {
 
 void NVxx_renderer::destroy_frame_resources() {
     for (host_buffer *buffer : {&vertex_inputs, &vertex_states, &vertex_programs, &vertex_constants, &fixed_states,
-                                &vertex_chunks, &transformed, &index_buffer, &element_buffer, &segment_buffer,
+                                &vertex_chunks, &transformed, &index_buffer, &segment_buffer,
                                 &vertex_raw, &vertex_of, &index_record_buffer, &index_element_buffer,
                                 &decode_chunk_buffer})
         destroy_buffer(*buffer);
@@ -3269,7 +3269,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         VkDescriptorSet descriptor = make_descriptor(views, volumes, signed_views, samplers);
         // Triangle strips' records in order (nvxx.vert: a vertex's triangles are its neighbours'), found once a draw.
         // An indexed draw's records are its distinct vertices, not the strip's: its neighbours are other triangles'.
-        const bool strip_records = draw.assembly == topology::triangles && draw.element_base == ~0u && command.elements.empty() &&
+        const bool strip_records = draw.assembly == topology::triangles && command.elements.empty() &&
                                    strips_only(command);
         const auto record_draw = [&]<bool odd>() {
             passes[0].rs = command.rs;
@@ -3291,7 +3291,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
             const auto back_vertices = [&](draw_pass &pass) {
                 const bool back = pass.rs.cull_face == 0x0404;
                 pass.vertex_base = back ? draw.back_records : 0;
-                pass.first_vertex = back && draw.element_base == ~0u ? static_cast<i32>(draw.back_records) : 0;
+                pass.first_vertex = back ? static_cast<i32>(draw.back_records) : 0;
             };
             if (two_sided) back_vertices(passes[pass_count - 1]);
             const bool signed_blend = odd && (command.rs.blend_equation & signed_equation);
@@ -3364,9 +3364,8 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                                             pipeline_layout, 0, 1, &descriptor, 1, &state_offset);
                     draw_push push{{static_cast<f32>(target->width * sixths / across), static_cast<f32>(target->height * sixths / down)}, draw.state_index,
                                    NVxx::zeta_most[(command.surface_state.format >> 4) & 0xf],
-                                   draw.assembly == topology::line_quads || (odd && draw.element_base != ~0u)
-                                       ? draw.vertex_base + (odd ? passes[pass].vertex_base : 0) : 0,
-                                   draw.element_base};
+                                   draw.assembly == topology::line_quads
+                                       ? draw.vertex_base + (odd ? passes[pass].vertex_base : 0) : 0};
                     set_depth(push, command, passes[pass].rs, command_buffer);
                     if constexpr (odd) push.flags |= passes[pass].flags;
                     // Points: SET_POINT_SIZE in eighths of a pixel; a point sprite's texture coordinate 3
