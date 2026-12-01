@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include "../resident/host_service_ids.h"
 #include <psapi.h>
 #include <winhvplatform.h>
 #include "whp_runtime.h"
@@ -236,7 +237,7 @@ void gate(unsigned vector, const void *handler, uint8_t ist = 1) {
 }
 
 // MONITORX/MWAITX: the store itself wakes the waiter, with no VM exit.
-constexpr unsigned dynamic_service = 18;
+constexpr unsigned dynamic_service = host_memory::service_id::dynamic;
 struct dynamic_timer_state {
     alignas(64) volatile uint64_t target{};
     alignas(64) volatile LONG fired{};
@@ -794,7 +795,7 @@ bool add_memory(void *pointer, size_t bytes, bool writable, bool executable) {
 }
 
 namespace {
-constexpr unsigned fill_service = 19;
+constexpr unsigned fill_service = host_memory::service_id::fill;
 struct fill_request { uint64_t address; };
 int host_fill(void *, void *request) noexcept {
     const uintptr_t address = static_cast<fill_request *>(request)->address & ~uintptr_t{4095};
@@ -831,7 +832,7 @@ bool fill_memory(uint64_t address) {
 
 namespace {
 constexpr size_t commit_chunk = 2ull << 20;
-constexpr unsigned commit_service = 20;
+constexpr unsigned commit_service = host_memory::service_id::commit;
 struct lazy_region {
     uintptr_t base{};
     size_t bytes{};
@@ -1007,7 +1008,7 @@ size_t release_memory(void *address, size_t bytes) {
 extern "C" uint32_t whp_commit_memory(void *address, size_t bytes) { return commit_memory(address, bytes); }
 extern "C" size_t whp_release_memory(void *address, size_t bytes) { return release_memory(address, bytes); }
 namespace {
-constexpr unsigned host_commit_service = 22;
+constexpr unsigned host_commit_service = host_memory::service_id::host_commit;
 uint32_t commit_host(uintptr_t address, size_t bytes) noexcept {
     if (VirtualAlloc(reinterpret_cast<void *>(address), bytes, MEM_COMMIT, PAGE_READWRITE)) return 0;
     const DWORD error = GetLastError();

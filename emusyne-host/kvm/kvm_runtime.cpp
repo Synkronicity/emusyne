@@ -1,4 +1,5 @@
 #include "kvm_runtime.h"
+#include "../resident/host_service_ids.h"
 #include "kvm_code_memory.h"
 #include "sysv_unwind.h"
 #include <algorithm>
@@ -65,7 +66,7 @@ constexpr size_t pool_bytes = 128ull << 20;
 constexpr uint64_t pool_physical = 0x100000;
 constexpr size_t arena_bytes = 2ull << 20;
 constexpr size_t stack_bytes = 8ull << 20;
-constexpr unsigned fill_service = 19, commit_service = 20;
+constexpr unsigned fill_service = host_memory::service_id::fill, commit_service = host_memory::service_id::commit;
 constexpr unsigned apic_timer_vector = 0xF0, apic_wake_vector = 0xF1, apic_spurious_vector = 0xFF;
 constexpr uint32_t msr_apic_base = 0x1B, msr_tsc_deadline = 0x6E0, msr_x2apic_eoi = 0x80B,
                    msr_x2apic_svr = 0x80F, msr_x2apic_lvt_timer = 0x832;
@@ -134,7 +135,7 @@ struct tables_guard {
     ~tables_guard() { asm volatile("" ::: "memory"); __atomic_sub_fetch(&tables_busy, 1, __ATOMIC_RELAXED); }
 };
 // KVM_RUN returns at once: immediate_exit, then a signal to the vCPU thread.
-constexpr unsigned dynamic_service = 18;
+constexpr unsigned dynamic_service = host_memory::service_id::dynamic;
 struct dynamic_timer_state {
     alignas(64) volatile uint64_t target{};
     alignas(64) volatile int fired{};

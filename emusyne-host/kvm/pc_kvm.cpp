@@ -1,4 +1,5 @@
 #include "emusyne_build_config.h"
+#include "../resident/host_service_ids.h"
 #include <thread>
 #include <vector>
 #include <algorithm>
@@ -60,7 +61,7 @@ bool adapter::add_file(const file_span &f) {
 bool ram_write_log_attached{};
 
 struct reserve_request { size_t bytes; void *result; void *at{}; };
-constexpr unsigned reserve_service = 15;
+constexpr unsigned reserve_service = host_memory::service_id::reserve;
 int host_reserve(void *, void *request) noexcept {
     auto &r = *static_cast<reserve_request *>(request);
     void *got = mmap(r.at, r.bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE |

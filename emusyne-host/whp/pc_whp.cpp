@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include "../resident/host_service_ids.h"
 #ifdef interface
 #undef interface
 #endif
@@ -63,7 +64,7 @@ bool ram_write_log_attached{};
 uint64_t ram_write_log_entries{};
 
 struct reserve_request { size_t bytes; void *result; void *at{}; };
-constexpr unsigned reserve_service = 15;
+constexpr unsigned reserve_service = host_memory::service_id::reserve;
 int host_reserve(void *, void *request) noexcept {
     auto &r = *static_cast<reserve_request *>(request);
     r.result = VirtualAlloc(r.at, r.bytes, MEM_RESERVE, PAGE_NOACCESS);
@@ -82,7 +83,7 @@ void *reserve_window_at(size_t bytes, void *at) {
 void *reserve_window(size_t bytes) { return reserve_window_at(bytes, nullptr); }
 
 struct backing_commit_request { void *address; size_t bytes; };
-constexpr unsigned backing_commit_service = 21;
+constexpr unsigned backing_commit_service = host_memory::service_id::backing_commit;
 int host_commit_backing(void *, void *request) noexcept {
     const auto &r = *static_cast<backing_commit_request *>(request);
     return X86::host_mmu::win32::commit(r.address, r.bytes);

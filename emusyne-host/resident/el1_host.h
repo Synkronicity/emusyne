@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include "fault_contexts.h"
+#include "host_service_ids.h"
 
 namespace host_memory { struct capabilities; }
 
@@ -12,7 +13,13 @@ namespace el1 {
 const host_memory::capabilities &host_capabilities();
 // shot_png: writing a file allocates and frees through the host's malloc zones, whose free walks
 // every zone's own metadata.
-enum class host_service : uint32_t { glide_lfb, nvxx_flush, shot_png, host_call, count };
+enum class host_service : uint32_t {
+    glide_lfb = host_memory::service_id::glide_lfb,
+    nvxx_flush = host_memory::service_id::nvxx_flush,
+    shot_png = host_memory::service_id::shot_png,
+    host_call = host_memory::service_id::host_call,
+    count = host_memory::service_id::machine_count
+};
 struct host_call_request {
     int (*fn)(void *context){};
     void *context{};

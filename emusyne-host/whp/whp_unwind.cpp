@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include "../resident/host_service_ids.h"
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -10,7 +11,7 @@
 #include "component/cpu/x86/native/common/recovery_unwind.h"
 #include "helpers/test_env.h"
 namespace {
-constexpr unsigned unwind_service = 17;
+constexpr unsigned unwind_service = host_memory::service_id::unwind;
 struct request { std::array<uint64_t, 17> regs{}; uint64_t result{}; };
 extern "C" void whp_capture_unwind_context(uint64_t *);
 int invoke(void *, void *opaque) noexcept {

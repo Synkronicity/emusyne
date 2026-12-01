@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include "../resident/host_service_ids.h"
 #include <immintrin.h>
 #include <array>
 #include <atomic>
@@ -14,7 +15,7 @@
 namespace whp::code_memory {
 namespace {
 constexpr size_t maximum_capacity = 4ull << 30, granule = 4096;
-constexpr unsigned publish_service = 13;
+constexpr unsigned publish_service = host_memory::service_id::code_publish;
 std::array<uint64_t, maximum_capacity / granule / 64> used{};
 std::atomic_flag lock = ATOMIC_FLAG_INIT;
 uintptr_t base{};
