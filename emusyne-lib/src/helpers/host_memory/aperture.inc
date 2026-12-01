@@ -1,3 +1,182 @@
+#if defined(_WIN32)
+static constexpr u64 DISPATCH_COMMIT_CHUNK = 2ull << 20;
+enum : u8 { dispatch_chunk_reserved, dispatch_chunk_committed, dispatch_chunk_refused };
+static bool commit_dispatch_page(u32 index) {
+    const u64 begin = static_cast<u64>(index) * HOST_DISPATCH_GUEST_PAGE_BYTES;
+    const u64 chunk = begin / DISPATCH_COMMIT_CHUNK;
+    if (chunk >= g_dispatch.chunk_committed.size()) return false;
+    if (g_dispatch.chunk_committed[chunk] != dispatch_chunk_reserved)
+        return g_dispatch.chunk_committed[chunk] == dispatch_chunk_committed;
+    const u64 start = chunk * DISPATCH_COMMIT_CHUNK;
+    void *const at = g_dispatch.physical + start;
+    const auto bytes = static_cast<size_t>(
+        std::min(DISPATCH_COMMIT_CHUNK, g_dispatch.bytes * HOST_DISPATCH_BACKING_BANKS - start));
+    const i32 error = g_backing.backend.commit
+        ? g_backing.backend.commit(g_backing.backend.opaque, at, bytes) : win32::commit(at, bytes);
+    if (error) {
+        if (!g_dispatch.commit_reported) win32::report_commit_failure(at, bytes, error);
+        g_dispatch.commit_reported = true;
+        g_dispatch.chunk_committed[chunk] = dispatch_chunk_refused;
+        return false;
+    }
+    g_dispatch.chunk_committed[chunk] = dispatch_chunk_committed;
+    return true;
+}
+#else
+static bool commit_dispatch_page(u32) { return true; }
+#endif
+
+static void host_dispatch_park_fetch_a(u32 physical_page, u32 structure_page);
+static void host_dispatch_unpark_fetch_a(u32 physical_page, u32 structure_page);
+static constexpr u32 DISPATCH_UNBOUND = 0xFFFF'FFFFu;
+static u32 dispatch_ram_pages() {
+    return static_cast<u32>(g_dispatch.bytes / HOST_DISPATCH_GUEST_PAGE_BYTES);
+}
+
+static u32 dispatch_page_index(u8 bank, u32 physical_page) {
+    return static_cast<u32>(bank) * dispatch_ram_pages() + physical_page;
+}
+
+static u32 dispatch_linear_key(u8 bank, u32 linear_page) {
+    return (static_cast<u32>(bank) << 20) | linear_page;
+}
+
+static u8 dispatch_key_bank(u32 key) { return static_cast<u8>(key >> 20); }
+static u32 dispatch_key_linear(u32 key) { return key & ((1u << 20) - 1); }
+
+static void clear_dispatch_alias_publications(window_context::dispatch_alias_page &alias) {
+    if (alias.published.empty()) return;
+    alias.published.clear();
+    assert(alias.physical_page < g_dispatch.alias_live_pages.size() &&
+           g_dispatch.alias_live_pages[alias.physical_page]);
+    --g_dispatch.alias_live_pages[alias.physical_page];
+}
+
+static void erase_dispatch_alias_page(window_context *context, u32 key) {
+    auto found = context->dispatch_alias_pages.find(key);
+    if (found == context->dispatch_alias_pages.end()) return;
+    clear_dispatch_alias_publications(found->second);
+    context->dispatch_alias_pages.erase(found);
+}
+
+static void clear_dispatch_alias_pages(window_context *context) {
+    for (auto &[key, alias] : context->dispatch_alias_pages) {
+        clear_dispatch_alias_publications(alias);
+    }
+    context->dispatch_alias_pages.clear();
+}
+
+static void reset_host_dispatch_mappings() {
+    if (!g_dispatch.enabled) return;
+    for (window_context *context : g_context_set.all) {
+        if (!context || !context->dispatch) continue;
+        for (const auto &[key, physical_page] : context->dispatch_pages) {
+            revoke(context->dispatch +
+                       static_cast<u64>(dispatch_key_bank(key)) *
+                           HOST_DISPATCH_APERTURE_BYTES +
+                       static_cast<u64>(dispatch_key_linear(key)) *
+                           HOST_DISPATCH_GUEST_PAGE_BYTES,
+                   HOST_DISPATCH_GUEST_PAGE_BYTES);
+        }
+        context->dispatch_pages.clear();
+        clear_dispatch_alias_pages(context);
+        revoke(context->dispatch, HOST_DISPATCH_TOTAL_BYTES);
+    }
+    if (g_dispatch.slow_aperture)
+        revoke(g_dispatch.slow_aperture, HOST_DISPATCH_APERTURE_BYTES);
+    if (++g_dispatch.generation == 0) {
+        g_dispatch.generation = 1;
+        std::fill(g_dispatch.page_generation.begin(),
+                  g_dispatch.page_generation.end(), 0u);
+    }
+    std::fill(g_dispatch.linear_binding.begin(), g_dispatch.linear_binding.end(),
+              DISPATCH_UNBOUND);
+    std::fill(g_dispatch.live_banks.begin(), g_dispatch.live_banks.end(), 0u);
+    std::fill(g_dispatch.code_write_quarantine.begin(),
+              g_dispatch.code_write_quarantine.end(), 0u);
+    g_dispatch.published_slots.clear();
+    g_dispatch.parked.clear();
+    g_counters.dispatch_hard_resets++;
+}
+
+static void invalidate_all_host_dispatch_targets() {
+    if (!g_dispatch.enabled) return;
+    for (auto &[page_index, slots] : g_dispatch.published_slots) {
+        if (page_index >= g_dispatch.page_generation.size() ||
+            g_dispatch.page_generation[page_index] != g_dispatch.generation)
+            continue;
+        const u8 bank = static_cast<u8>(page_index / dispatch_ram_pages());
+        if (bank >= HOST_DISPATCH_BACKING_BANKS) continue;
+        void *fallback = load_dispatch_fallback(bank);
+        if (!fallback) continue;
+        auto **page = reinterpret_cast<void **>(
+            g_dispatch.physical + static_cast<u64>(page_index) *
+                                      HOST_DISPATCH_GUEST_PAGE_BYTES);
+        for (const dispatch_publication &slot : slots)
+            __atomic_store_n(&page[slot.offset], fallback, __ATOMIC_RELEASE);
+    }
+    for (window_context *context : g_context_set.all) {
+        if (!context || !context->dispatch) continue;
+        for (auto &[key, alias] : context->dispatch_alias_pages) {
+            const u8 bank = dispatch_key_bank(key);
+            void *fallback = load_dispatch_fallback(bank);
+            if (!fallback) continue;
+            auto **page = reinterpret_cast<void **>(
+                context->dispatch + static_cast<u64>(bank) * HOST_DISPATCH_APERTURE_BYTES +
+                static_cast<u64>(dispatch_key_linear(key)) *
+                    HOST_DISPATCH_GUEST_PAGE_BYTES);
+            for (const dispatch_publication &slot : alias.published)
+                __atomic_store_n(&page[slot.offset], fallback, __ATOMIC_RELEASE);
+            clear_dispatch_alias_publications(alias);
+        }
+    }
+    g_dispatch.published_slots.clear();
+    g_dispatch.parked.clear();
+    std::fill(g_dispatch.live_banks.begin(), g_dispatch.live_banks.end(), 0u);
+    std::fill(g_dispatch.code_write_quarantine.begin(),
+              g_dispatch.code_write_quarantine.end(), 0u);
+    g_counters.dispatch_global_invalidates++;
+}
+
+static bool refresh_dispatch_fallback(u8 bank, void *fallback) {
+    if (!g_dispatch.enabled || bank >= HOST_DISPATCH_BANKS || !fallback ||
+        !g_dispatch.fallback_page)
+        return false;
+    if (fallback == load_dispatch_fallback(bank)) return true;
+    auto **slots = reinterpret_cast<void **>(g_dispatch.fallback_page
+    );
+    for (size_t n = 0; n < 4096 / sizeof(void *); n++) slots[n] = fallback;
+    for (u8 n = 0; n < HOST_DISPATCH_BANKS; n++) store_dispatch_fallback(n, fallback);
+    return true;
+}
+
+static bool handle_host_dispatch_fault(u8 *address) {
+    if (!g_dispatch.enabled) return false;
+    const uintptr_t fault = reinterpret_cast<uintptr_t>(address);
+    const uintptr_t slow_begin = reinterpret_cast<uintptr_t>(g_dispatch.slow_aperture);
+    const bool slow = g_dispatch.slow_aperture &&
+        fault >= slow_begin && fault < slow_begin + HOST_DISPATCH_APERTURE_BYTES;
+    u8 *const dispatch_base = slow ? g_dispatch.slow_aperture
+                                   : g_context_set.current        ? g_context_set.current->dispatch : nullptr;
+    const uintptr_t aperture = reinterpret_cast<uintptr_t>(dispatch_base);
+    if (!dispatch_base || fault < aperture ||
+        fault >= aperture + HOST_DISPATCH_TOTAL_BYTES)
+        return false;
+    const u8 bank = slow ? HOST_DISPATCH_SLOW_BANK
+                         : static_cast<u8>((fault - aperture) / HOST_DISPATCH_APERTURE_BYTES);
+    void *fallback = policy_dispatch_fallback(bank);
+    if (!refresh_dispatch_fallback(bank, fallback)) return false;
+    void *destination = reinterpret_cast<void *>(fault & ~(4096 - 1));
+    constexpr u64 fallback_bank_offset = 0;
+    void *mapped = map_memory(destination, 4096, PROT_READ,
+                        MAP_FIXED | MAP_SHARED, g_backing.ram_fd,
+                        static_cast<u64>(g_dispatch.fallback_file_offset +
+                                           fallback_bank_offset));
+    if (mapped == MAP_FAILED) return false;
+    g_counters.dispatch_fault_maps++;
+    return true;
+}
+
 static bool invalidate_host_dispatch_bank_page(u8 bank, u32 physical_page) {
     if (!g_dispatch.enabled || bank >= HOST_DISPATCH_BACKING_BANKS ||
         physical_page >= dispatch_ram_pages())
@@ -414,22 +593,6 @@ void *host_dispatch_publish(u8 bank, u32 linear, u32 physical,
         byte_span, owner_version, owner_rearm, &second, straddles ? 1 : 0, validations);
 }
 
-static void record_dispatch_fetch_table(u32 linear_page) {
-    u32 table{};
-    auto &tables = g_context_set.current->dispatch_fetch_table;
-    if (g_backing.machine->fetch_table && g_backing.machine->fetch_table(g_backing.machine->cpu, linear_page << 12, table) &&
-        track_page_table(table)) {
-        tables[linear_page] = table >> 12;
-        note_region_structure(g_context_set.current->fetch_regions[linear_page >> 10], table >> 12);
-    }
-    else {
-        tables.erase(linear_page);
-        g_context_set.current->unknown_fetch_tables = true;
-    }
-}
-
-static void policy_publication_noted(u32 linear_page) { record_dispatch_fetch_table(linear_page); }
-
 void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
                                    void *entry, void *fallback, void *validation,
                                    u32 byte_span, u32 *owner_version, u8 *owner_rearm,
@@ -620,4 +783,3 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
     g_counters.dispatch_publish_completions++;
     return g_context_set.current->dispatch;
 }
-

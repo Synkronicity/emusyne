@@ -1,3 +1,13 @@
+struct fault_hooks {
+#if !defined(_WIN32)
+    struct sigaction old_segv{}, old_bus{};
+#endif
+    std::atomic<const u8 *> checkpoint_page{};
+    std::atomic<checkpoint_handler> checkpoint_callback{};
+    std::atomic<void *> checkpoint_opaque{};
+};
+static fault_hooks g_fault_hooks;
+
 static i32 classify_fault(u8 *address, u32 &linear, bool &write, u64 error = ~0ull, bool resident = false, u64 pc = 0,
                           const u64 *gprs = nullptr) {
     if (g_backing.machine && handle_host_dispatch_fault(address)) return true;
@@ -30,37 +40,6 @@ static i32 classify_fault(u8 *address, u32 &linear, bool &write, u64 error = ~0u
     linear = static_cast<u32>(offset);
     return 2;
 }
-
-#if defined(EMUSYNE_X64_PARA)
-bool handle_resident_alignment_error(u64 pc, const u64 *gprs, const u64 *simd_low,
-                                     const u64 *flags, const void *fxsave) {
-    if (!g_backing.machine || !g_backing.machine->alignment_error) return false;
-    return g_backing.machine->alignment_error(g_backing.machine->cpu, pc, gprs, simd_low, flags, fxsave);
-}
-
-bool handle_resident_divide_error(u64 pc, const u64 *gprs, const u64 *simd_low,
-                                  const u64 *flags, const void *fxsave) {
-    if (!g_backing.machine || !g_backing.machine->divide_error) return false;
-    return g_backing.machine->divide_error(g_backing.machine->cpu, pc, gprs, simd_low, flags, fxsave);
-}
-
-bool handle_resident_device_unavailable(u64 pc, const u64 *gprs, const u64 *simd_low,
-                                        const u64 *flags, const void *fxsave) {
-    if (!g_backing.machine || !g_backing.machine->device_unavailable) return false;
-    return g_backing.machine->device_unavailable(g_backing.machine->cpu, pc, gprs, simd_low, flags, fxsave);
-}
-
-bool handle_resident_fp_error(u8 vector, u64 pc, const u64 *gprs, const u64 *simd_low,
-                              const u64 *flags, const void *fxsave) {
-    if (!g_backing.machine || !g_backing.machine->fp_error) return false;
-    return g_backing.machine->fp_error(g_backing.machine->cpu, vector, pc, gprs, simd_low, flags, fxsave);
-}
-
-bool handle_resident_debug_trap(u64 pc, u64 *gprs, u64 *resume_pc) {
-    if (!g_backing.machine || !g_backing.machine->debug_trap) return false;
-    return g_backing.machine->debug_trap(g_backing.machine->cpu, pc, gprs, resume_pc);
-}
-#endif
 
 bool handle_resident_fault(u64 address, const u64 *gprs, u64 pc,
                            const u64 *simd_low, u64 *resume_pc, const u64 *host_flags,
@@ -295,3 +274,13 @@ static void on_signal(i32 signal, siginfo_t *info, void *context) {
 }
 #endif
 
+void unblock_fault_signals() {
+    if (g_backing.backend.map) return;
+#if !defined(_WIN32)
+    sigset_t signals;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGSEGV);
+    sigaddset(&signals, SIGBUS);
+    sigprocmask(SIG_UNBLOCK, &signals, nullptr);
+#endif
+}

@@ -1,3 +1,35 @@
+bool install_mapping_backend(const mapping_backend &backend) {
+    if (!g_backing.machine || g_backing.backend.map || !backend.backing || !backend.window ||
+        !backend.map || !backend.protect || !backend.unmap || g_context_set.mapped_linear_pages)
+        return false;
+    for (auto *context : g_context_set.all) {
+        if (context->mapped_linear_pages) return false;
+        if (!context->dispatch_pages.empty()) return false;
+    }
+    if (!backend.backing(backend.opaque, g_backing.ram_fd, 0, g_backing.ram, g_backing.ram_bytes) ||
+        (g_backing.lfb_bytes && !backend.backing(backend.opaque, g_backing.ram_fd, g_backing.lfb_file_offset, g_backing.lfb, g_backing.lfb_bytes)))
+        return false;
+    if (g_dispatch.enabled &&
+        (!backend.backing(backend.opaque, g_backing.ram_fd, g_dispatch.file_offset,
+                          g_dispatch.physical, g_dispatch.bytes * HOST_DISPATCH_BACKING_BANKS) ||
+         !backend.backing(backend.opaque, g_backing.ram_fd, g_dispatch.fallback_file_offset,
+                          g_dispatch.fallback_page, g_dispatch.fallback_bytes)))
+        return false;
+    if (g_dispatch.slow_aperture &&
+        !backend.window(backend.opaque, g_dispatch.slow_aperture, HOST_DISPATCH_APERTURE_BYTES))
+        return false;
+    for (auto *context : g_context_set.all) {
+        if (!backend.window(backend.opaque, context->pool - g_geometry.window_leading_guard,
+                            g_geometry.window_pool_bytes + g_geometry.window_leading_guard)) return false;
+        if (context->dispatch &&
+            !backend.window(backend.opaque, context->dispatch, HOST_DISPATCH_TOTAL_BYTES)) return false;
+    }
+    g_backing.backend = backend;
+    return true;
+}
+
+void remove_mapping_backend() { g_backing.backend = {}; }
+
 bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
            u8 **read_window_out, u8 **write_window_out, u32 **physical_page_out) {
     if (g_backing.machine) return false;
@@ -271,152 +303,6 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     *write_window_out = g_context_set.write_window;
     *physical_page_out = g_context_set.physical_page;
     return true;
-}
-
-void print_counters() {
-    if (!g_backing.machine || !console_diagnostics) return;
-    fprintf(stderr,
-            "[pc-hostmmu] read-maps=%llu write-maps=%llu flushes=%llu ranges=%llu "
-            "code-revokes=%llu mprotect-fallbacks=%llu software-block bails=%llu\n",
-            static_cast<unsigned long long>(g_counters.read_maps),
-            static_cast<unsigned long long>(g_counters.write_maps),
-            static_cast<unsigned long long>(g_counters.flushes),
-            static_cast<unsigned long long>(g_counters.flush_ranges),
-            static_cast<unsigned long long>(g_counters.code_revokes),
-            static_cast<unsigned long long>(g_counters.mprotect_fallbacks),
-            static_cast<unsigned long long>(g_counters.bails));
-    fprintf(stderr,
-            "[pc-hostmmu] faults=%llu map-syscalls=%llu prefetched-pages=%llu max-batch=%u invlpg=%llu\n",
-            static_cast<unsigned long long>(g_counters.faults),
-            static_cast<unsigned long long>(g_counters.map_calls),
-            static_cast<unsigned long long>(g_counters.batched_pages), g_counters.largest_batch,
-            static_cast<unsigned long long>(g_counters.invlpgs));
-    fprintf(stderr,
-            "[pc-hostmmu-tables] pt-write-releases=%llu internal-ad-releases=%llu "
-            "fetch-A-watches=%llu fetch-A-write-faults=%llu\n",
-            static_cast<unsigned long long>(g_counters.page_table_write_faults),
-            static_cast<unsigned long long>(g_counters.internal_ad_releases),
-            static_cast<unsigned long long>(g_counters.fetch_a_watches),
-            static_cast<unsigned long long>(g_counters.fetch_a_write_faults));
-    if (g_counters.write_log_protections)
-        fprintf(stderr, "[pc-hostmmu-write-log] arms=%llu first-stores=%llu\n",
-                static_cast<unsigned long long>(g_counters.write_log_protections),
-                static_cast<unsigned long long>(g_counters.write_log_stores));
-    fprintf(stderr,
-            "[pc-hostmmu-context] contexts=%zu switches=%llu hits=%llu misses=%llu "
-            "directory-invalidations=%llu idle-table-writes=%llu mutation-invalidations=%llu "
-            "mutation-pages=%llu suffix-invalidations=%llu\n",
-            g_context_set.all.size(), static_cast<unsigned long long>(g_counters.context_switches),
-            static_cast<unsigned long long>(g_counters.context_hits),
-            static_cast<unsigned long long>(g_counters.context_misses),
-            static_cast<unsigned long long>(g_counters.context_directory_invalidations),
-            static_cast<unsigned long long>(g_counters.context_table_invalidations),
-            static_cast<unsigned long long>(g_counters.context_mutation_invalidations),
-            static_cast<unsigned long long>(g_counters.context_mutation_pages),
-            static_cast<unsigned long long>(g_counters.context_suffix_invalidations));
-    if (g_dispatch.enabled)
-        fprintf(stderr,
-                "[pc-host-dispatch] requests=%llu "
-                "completions=%llu slot-updates=%llu "
-                "same-target=%llu page-maps=%llu fault-page-maps=%llu "
-                "invalidates=%llu global-invalidates=%llu hard-resets=%llu "
-                "bank-invalidates=%llu bank-pages=%llu bank-slots=%llu "
-                "alias-page-maps=%llu explicit-invalidates=%llu "
-                "code-invalidates=%llu/%llu/%llu/%llu fetch-a-retires=%llu fetch-a-parks=%llu fetch-a-unparks=%llu\n",
-                static_cast<unsigned long long>(
-                    g_counters.dispatch_publish_requests),
-                static_cast<unsigned long long>(
-                    g_counters.dispatch_publish_completions),
-                static_cast<unsigned long long>(
-                    g_counters.dispatch_slot_updates),
-                static_cast<unsigned long long>(
-                    g_counters.dispatch_same_target),
-                static_cast<unsigned long long>(g_counters.dispatch_page_maps),
-                static_cast<unsigned long long>(g_counters.dispatch_fault_maps),
-                static_cast<unsigned long long>(g_counters.dispatch_invalidates),
-                static_cast<unsigned long long>(g_counters.dispatch_global_invalidates),
-                static_cast<unsigned long long>(g_counters.dispatch_hard_resets),
-                static_cast<unsigned long long>(g_counters.dispatch_bank_invalidates),
-                static_cast<unsigned long long>(g_counters.dispatch_bank_pages),
-                static_cast<unsigned long long>(g_counters.dispatch_bank_slots),
-                static_cast<unsigned long long>(g_counters.dispatch_alias_page_maps),
-                static_cast<unsigned long long>(g_counters.dispatch_explicit_invalidates),
-                static_cast<unsigned long long>(g_counters.dispatch_code_invalidates[0]),
-                static_cast<unsigned long long>(g_counters.dispatch_code_invalidates[1]),
-                static_cast<unsigned long long>(g_counters.dispatch_code_invalidates[2]),
-                static_cast<unsigned long long>(g_counters.dispatch_code_invalidates[3]),
-                static_cast<unsigned long long>(g_counters.dispatch_fetch_a_retires),
-                static_cast<unsigned long long>(g_counters.dispatch_fetch_a_parks),
-                static_cast<unsigned long long>(g_counters.dispatch_fetch_a_unparks));
-    fprintf(stderr,
-            "[pc-hostmmu] bail-kind: translation=%llu physical-range=%llu legacy-hole=%llu "
-            "code-page=%llu host-map=%llu segment-tail=%llu pending-ram=%llu\n",
-            static_cast<unsigned long long>(g_counters.bail_kinds[0]),
-            static_cast<unsigned long long>(g_counters.bail_kinds[1]),
-            static_cast<unsigned long long>(g_counters.bail_kinds[2]),
-            static_cast<unsigned long long>(g_counters.bail_kinds[3]),
-            static_cast<unsigned long long>(g_counters.bail_kinds[4]),
-            static_cast<unsigned long long>(g_counters.bail_kinds[5]),
-            static_cast<unsigned long long>(g_counters.bail_kinds[6]));
-    {
-        u32 top[12]{};
-        u8 top_write[12]{};
-        u32 found{};
-        for (u8 write = 0; write < 2; ++write)
-            for (u32 granule = 0; granule < 0x10000; ++granule) {
-                const u32 count = g_counters.device_bails[write][granule];
-                if (!count) continue;
-                u32 at = found < 12 ? found++ : 12;
-                while (at && g_counters.device_bails[top_write[at - 1]][top[at - 1]] < count) {
-                    if (at < 12) top[at] = top[at - 1], top_write[at] = top_write[at - 1];
-                    --at;
-                }
-                if (at < 12) top[at] = granule, top_write[at] = write;
-            }
-        if (found) {
-            fprintf(stderr, "[pc-hostmmu] device-bails:");
-            for (u32 n = 0; n < found; ++n)
-                fprintf(stderr, " %c%08x=%u", top_write[n] ? 'W' : 'R', top[n] << 16,
-                        g_counters.device_bails[top_write[n]][top[n]]);
-            fprintf(stderr, "\n");
-        }
-    }
-    fprintf(stderr, "[pc-hostmmu] pending-ram: alias-revokes=%llu write-revokes=%llu fault-settles=%llu\n",
-            static_cast<unsigned long long>(g_counters.pending_revokes),
-            static_cast<unsigned long long>(g_counters.pending_write_revokes),
-            static_cast<unsigned long long>(g_counters.pending_settles));
-    fprintf(stderr,
-            "[pc-hostmmu] fault-outcome: validation-redirect=%llu write-probe=%llu "
-            "code-unchanged=%llu code-offsource-commit=%llu code-source=%llu "
-            "map-read=%llu map-write=%llu code-string-release=%llu code-string-early=%llu\n",
-            static_cast<unsigned long long>(g_counters.fault_outcomes[0]),
-            static_cast<unsigned long long>(g_counters.fault_outcomes[1]),
-            static_cast<unsigned long long>(g_counters.fault_outcomes[2]),
-            static_cast<unsigned long long>(g_counters.fault_outcomes[3]),
-            static_cast<unsigned long long>(g_counters.fault_outcomes[4]),
-            static_cast<unsigned long long>(g_counters.fault_outcomes[5]),
-            static_cast<unsigned long long>(g_counters.fault_outcomes[6]),
-            static_cast<unsigned long long>(g_counters.fault_outcomes[7]),
-            static_cast<unsigned long long>(g_counters.fault_outcomes[8]));
-    fprintf(stderr,
-            "[pc-hostmmu] code-store: unchanged=%llu released=%llu offsource=%llu source=%llu "
-            "load=%llu undescribed=%llu",
-            static_cast<unsigned long long>(g_counters.code_stores[0]),
-            static_cast<unsigned long long>(g_counters.code_stores[1]),
-            static_cast<unsigned long long>(g_counters.code_stores[2]),
-            static_cast<unsigned long long>(g_counters.code_stores[3]),
-            static_cast<unsigned long long>(g_counters.code_stores[5]),
-            static_cast<unsigned long long>(g_counters.code_stores[4]));
-    fprintf(stderr, " origin gen=%llu helper=%llu ci=%llu other=%llu",
-            static_cast<unsigned long long>(g_counters.code_store_undescribed_origin[0]),
-            static_cast<unsigned long long>(g_counters.code_store_undescribed_origin[1]),
-            static_cast<unsigned long long>(g_counters.code_store_undescribed_origin[2]),
-            static_cast<unsigned long long>(g_counters.code_store_undescribed_origin[3]));
-    for (u32 op = 0; op < 0x200; op++)
-        if (g_counters.code_store_undescribed_op[op])
-            fprintf(stderr, " %s%02x=%llu", op >= 0x100 ? "0f" : "", op & 0xffu,
-                    static_cast<unsigned long long>(g_counters.code_store_undescribed_op[op]));
-    fprintf(stderr, "\n");
 }
 
 void teardown() {
