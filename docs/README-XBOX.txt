@@ -7,6 +7,13 @@ Emusyne's XBox core is LLE, which means that unlike HLE emulators such as HakuX,
 
 One note, the HLE-hybrid timing model is default, because it's fastest and has great compatibility. It takes a powerful machine to run the LLE fully without any sound breaks. However, timing is the only aspect of it that runs in any way HLE. Picture it as an xbox which has a more modern CPU that can run faster (and sometimes slower) but is in every other way still an xbox. Why HLE-hybrid uncapped or paced modes? Well, this makes CPU emulation a bit easier (and thus faster), and ALSO, makes it so there's no sound hitches. Some games like Thief 3 or Riddick also benefit from increased FPS over what the console could provide.
 
+But why another XBox Emulator?
+------------------------------
+Two reasons!
+
+1. Because I wanted to. Every emulator in emusyne has been made for my own learning and enjoyment, same as XBox.
+2. To bring XBox emulation forward. Forks of xemu like hakuX are cool, but trade accuracy for speed. I had a vision for how a PC and XBox could be emulated, low-level, faster, and I realized it.
+
 Minimum system requiements
 --------------------------
 Steam Deck: 100%+ speed for all tested games.
@@ -16,7 +23,7 @@ Apple-Silicon MacOS: 150+% speed for all tested games on M4, I expect M1 and up 
 Android: Still working on this port some, it's getting there. I only have a Quest 3 to test with, it might run fine on modern Android chipsets, I have no real way to tell yet though.
 
 Windows:
-We've tested on a Kaby Lake dual-core with built-in iGPU and gotten some good results (DSP off for dual core). It takes a bit of tinkering and may not be perfect on all games.
+We've tested on a Kaby Lake dual-core with built-in iGPU and gotten some good results (DSP off due to dual core). It takes a bit of tinkering and may not be perfect on all games.
 
 We've tested on my Ryzen PRO 4650U 15W laptop chip from 2020 with iGPU, everything runs 100+% speed.
 
