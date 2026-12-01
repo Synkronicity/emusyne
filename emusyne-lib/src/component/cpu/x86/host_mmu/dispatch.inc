@@ -252,11 +252,7 @@ void host_dispatch_code_write(u32 physical, u32 size, u32 version, u8 phase) {
                 __atomic_store_n(&page[slot.offset],
                                  slot.requires_validation() && slot.validation
                                      ? slot.validation :
-#if defined(EMUSYNE_X64_PARA)
-                                       slot.proof->entry,
-#else
-                                       slot.entry,
-#endif
+                                       DISPATCH_PROOF_ENTRY ? slot.proof->entry : slot.entry,
                                  __ATOMIC_RELEASE);
                 ++kept;
                 changed = true;

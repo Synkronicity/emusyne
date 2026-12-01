@@ -17,16 +17,15 @@ static void activate_context(window_context *context) {
     g_context_set.read_window = context->read;
     g_context_set.write_window = context->write;
     g_context_set.physical_page = context->physical_page;
-    g_context_set.pte_address = context->pte_address;
     g_context_set.mapped_linear_page = context->mapped_linear_page;
     g_context_set.mapping_flags = context->mapping_flags;
-    g_context_set.translation_permissions = context->translation_permissions;
     g_context_set.listed_page = context->listed_page;
     g_context_set.alias_head = context->alias_head;
     g_context_set.alias_next = context->alias_next;
     g_context_set.alias_prev = context->alias_prev;
     g_context_set.alias_listed = context->alias_listed;
     g_context_set.mapped_linear_pages = context->mapped_linear_pages;
+    policy_context_activated(context);
     context->last_use = ++g_context_set.clock;
     if (!g_backing.machine) return;
     policy_windows_published();
@@ -50,12 +49,7 @@ static window_context *allocate_context(u64 key) {
     context->key = key;
     context->token = next_context_token();
     context->pool = static_cast<u8 *>(pool);
-#if defined(PC_PARA_VIEWS)
-    context->read = context->write = context->pool + X86::host_mmu_para_view_offset(g_geometry.window_span, 0);
-#else
-    context->read = context->pool;
-    context->write = context->pool;
-#endif
+    context->read = context->write = context->pool + policy_first_view(g_geometry.window_span);
     context->dispatch = g_dispatch.enabled ? static_cast<u8 *>(dispatch) : nullptr;
     context->physical_page = static_cast<u32 *>(calloc(1u << 20, sizeof(u32)));
     context->mapped_linear_page = static_cast<u32 *>(malloc((1u << 20) * sizeof(u32)));
@@ -65,13 +59,11 @@ static window_context *allocate_context(u64 key) {
     context->alias_next = static_cast<u32 *>(calloc(1u << 20, sizeof(u32)));
     context->alias_prev = static_cast<u32 *>(calloc(1u << 20, sizeof(u32)));
     context->alias_listed = static_cast<u32 *>(calloc(1u << 20, sizeof(u32)));
-    const bool policy_arrays = policy_allocate_arrays(context->pte_address, context->translation_permissions,
-                                                      context->table_page, context->table_list);
+    const bool policy_arrays = policy_allocate_arrays(*context);
     if (!policy_arrays || !context->physical_page || !context->mapped_linear_page || !context->mapping_flags ||
         !context->listed_page ||
         !context->alias_head || !context->alias_next || !context->alias_prev || !context->alias_listed) {
-        policy_free_arrays(context->pte_address, context->translation_permissions, context->table_page,
-                           context->table_list);
+        policy_free_arrays(*context);
         free(context->listed_page);
         free(context->alias_head);
         free(context->alias_next);

@@ -115,7 +115,11 @@ static void close_backing(i32 fd) {
 }
 
 struct window_context;
-struct context_set {
+struct policy_context_set {
+    u32 *pte_address{};
+    u8 *translation_permissions{};
+};
+struct context_set : policy_context_set {
     std::vector<window_context *> all;
     window_context *current{};
     u32 token_clock{};
@@ -124,10 +128,8 @@ struct context_set {
     u8 *read_window{};
     u8 *write_window{};
     u32 *physical_page{};
-    u32 *pte_address{};
     u32 *mapped_linear_page{};
     u8 *mapping_flags{};
-    u8 *translation_permissions{};
     u8 *listed_page{};
     u32 mapped_linear_pages{};
     u32 *alias_head{}, *alias_next{}, *alias_prev{}, *alias_listed{};
@@ -150,24 +152,32 @@ static constexpr u32 PARA_VIEWS = 0;
 #endif
 static constexpr u8 write_probe_alias = 0x20u;
 static_assert(WINDOW_VIEWS <= 5, "write_probe_alias sits above the window-view bits");
-struct host_mmu_counters {
-    u64 pending_revokes{}, pending_settles{}, pending_write_revokes{};
-#if defined(PC_MEMORY_TIMING)
-    u64 pressure_new_live_maps{};
-#endif
-    u64 read_maps{}, write_maps{}, flushes{}, flush_ranges{}, bails{};
-    u64 faults{}, map_calls{}, batched_pages{};
-    u64 invlpgs{};
+struct policy_counters {
+    u64 flushes{}, bails{};
     u64 page_table_write_faults{}, internal_ad_releases{};
     u64 fetch_a_watches{}, fetch_a_write_faults{};
-    u32 largest_batch{};
-    u64 mprotect_fallbacks{}, code_revokes{};
     u64 bail_kinds[7]{};
     u32 device_bails[2][0x10000]{};
     u64 fault_outcomes[static_cast<u8>(fault_outcome::count)]{};
     u64 code_stores[6]{};
     u64 code_store_undescribed_op[0x200]{};
     u64 code_store_undescribed_origin[4]{};
+    u64 dispatch_fetch_a_retires{};
+    u64 context_switches{}, context_hits{}, context_misses{};
+    u64 context_directory_invalidations{}, context_table_invalidations{};
+    u64 context_mutation_invalidations{}, context_mutation_pages{};
+    u64 context_suffix_invalidations{};
+};
+struct host_mmu_counters : policy_counters {
+    u64 pending_revokes{}, pending_settles{}, pending_write_revokes{};
+#if defined(PC_MEMORY_TIMING)
+    u64 pressure_new_live_maps{};
+#endif
+    u64 read_maps{}, write_maps{}, flush_ranges{};
+    u64 faults{}, map_calls{}, batched_pages{};
+    u64 invlpgs{};
+    u32 largest_batch{};
+    u64 mprotect_fallbacks{}, code_revokes{};
     u64 dispatch_fetch_a_parks{}, dispatch_fetch_a_unparks{};
     u64 dispatch_fault_maps{}, dispatch_page_maps{};
     u64 dispatch_publish_requests{};
@@ -176,14 +186,9 @@ struct host_mmu_counters {
     u64 dispatch_same_target{};
     u64 dispatch_invalidates{}, dispatch_alias_page_maps{};
     u64 dispatch_explicit_invalidates{}, dispatch_code_invalidates[4]{};
-    u64 dispatch_fetch_a_retires{};
     u64 dispatch_global_invalidates{}, dispatch_hard_resets{};
     u64 dispatch_bank_invalidates{}, dispatch_bank_pages{}, dispatch_bank_slots{};
     u64 write_log_protections{}, write_log_stores{};
-    u64 context_switches{}, context_hits{}, context_misses{};
-    u64 context_directory_invalidations{}, context_table_invalidations{};
-    u64 context_mutation_invalidations{}, context_mutation_pages{};
-    u64 context_suffix_invalidations{};
 };
 static host_mmu_counters g_counters;
 struct fetch_a_watch {
@@ -191,15 +196,17 @@ struct fetch_a_watch {
     std::vector<std::vector<u32>> dependents;
 };
 static fetch_a_watch g_fetch_a;
-struct window_geometry {
-    u64 window_bytes{};
-    u64 window_span{};
-    u64 window_pool_bytes{};
-    size_t window_leading_guard{};
+struct policy_geometry {
 #if defined(PC_PARA_VIEWS)
     bool zero_view{};
     u32 zero_para{~0u};
 #endif
+};
+struct window_geometry : policy_geometry {
+    u64 window_bytes{};
+    u64 window_span{};
+    u64 window_pool_bytes{};
+    size_t window_leading_guard{};
 };
 static window_geometry g_geometry;
 static void *reserve_window_pool() {
@@ -245,6 +252,13 @@ static constexpr u8 CODE_WRITE_BEGIN = X86::HOST_DISPATCH_CODE_WRITE_BEGIN;
 static constexpr u8 CODE_WRITE_CANCEL = X86::HOST_DISPATCH_CODE_WRITE_CANCEL;
 static constexpr u8 CODE_WRITE_REARM = X86::HOST_DISPATCH_CODE_WRITE_REARM;
 static constexpr u64 CONTEXT_SPACE_MASK = ~client::permission_view_mask;
+#if defined(EMUSYNE_X64_PARA)
+static constexpr bool WINDOW_LEADING_GUARD = true;
+static constexpr bool DISPATCH_PROOF_ENTRY = true;
+#else
+static constexpr bool WINDOW_LEADING_GUARD = false;
+static constexpr bool DISPATCH_PROOF_ENTRY = false;
+#endif
 using validation_state = X86::host_dispatch_validation_state;
 using validation_chain = X86::host_dispatch_validation_chain;
 #if !defined(_WIN32)
@@ -386,20 +400,14 @@ static u32 dispatch_linear_key(u8 bank, u32 linear_page) {
 
 static u8 dispatch_key_bank(u32 key) { return static_cast<u8>(key >> 20); }
 static u32 dispatch_key_linear(u32 key) { return key & ((1u << 20) - 1); }
-struct window_context {
-    u64 key{~0ull};
-    u32 token{};
-    u8 *pool{}, *read{}, *write{};
-    u32 *physical_page{}, *pte_address{}, *mapped_linear_page{};
-    u8 *mapping_flags{}, *translation_permissions{}, *listed_page{};
-    u32 *alias_head{}, *alias_next{}, *alias_prev{}, *alias_listed{};
-    u32 mapped_linear_pages{};
+struct policy_context {
+    u32 *pte_address{};
+    u8 *translation_permissions{};
     u32 pde[1024]{};
     bool pde_valid{};
     u8 *table_page{};
     u32 *table_list{};
     u32 table_pages{};
-    u64 last_use{};
     struct region_structures {
         u32 page[2]{};
         u8 count{};
@@ -407,11 +415,21 @@ struct window_context {
     std::array<region_structures, 1024> regions{};
     bool page_tables_mutated{};
     std::vector<u32> mutated_tables;
-    u8 *dispatch{};
-    std::unordered_map<u32, u32> dispatch_pages;
     std::unordered_map<u32, u32> dispatch_fetch_table;
     bool unknown_fetch_tables{};
     std::array<region_structures, 1024> fetch_regions{};
+};
+struct window_context : policy_context {
+    u64 key{~0ull};
+    u32 token{};
+    u8 *pool{}, *read{}, *write{};
+    u32 *physical_page{}, *mapped_linear_page{};
+    u8 *mapping_flags{}, *listed_page{};
+    u32 *alias_head{}, *alias_next{}, *alias_prev{}, *alias_listed{};
+    u32 mapped_linear_pages{};
+    u64 last_use{};
+    u8 *dispatch{};
+    std::unordered_map<u32, u32> dispatch_pages;
     struct dispatch_alias_page {
         u32 physical_page{};
         std::vector<dispatch_publication> published;
@@ -471,20 +489,19 @@ static bool region_names(const window_context::region_structures &region, u32 st
 static void untrack_context_tables(window_context *context);
 static u32 ram_page_count();
 
-static bool policy_allocate_arrays(u32 *&pte_address, u8 *&translation_permissions, u8 *&table_page,
-                                   u32 *&table_list) {
-    pte_address = static_cast<u32 *>(calloc(1u << 20, sizeof(u32)));
-    translation_permissions = static_cast<u8 *>(calloc(1u << 20, sizeof(u8)));
-    table_page = static_cast<u8 *>(calloc(ram_page_count(), sizeof(u8)));
-    table_list = static_cast<u32 *>(malloc(ram_page_count() * sizeof(u32)));
-    return pte_address && translation_permissions && table_page && table_list;
+static bool policy_allocate_arrays(policy_context &context) {
+    context.pte_address = static_cast<u32 *>(calloc(1u << 20, sizeof(u32)));
+    context.translation_permissions = static_cast<u8 *>(calloc(1u << 20, sizeof(u8)));
+    context.table_page = static_cast<u8 *>(calloc(ram_page_count(), sizeof(u8)));
+    context.table_list = static_cast<u32 *>(malloc(ram_page_count() * sizeof(u32)));
+    return context.pte_address && context.translation_permissions && context.table_page && context.table_list;
 }
 
-static void policy_free_arrays(u32 *pte_address, u8 *translation_permissions, u8 *table_page, u32 *table_list) {
-    free(table_list);
-    free(table_page);
-    free(translation_permissions);
-    free(pte_address);
+static void policy_free_arrays(policy_context &context) {
+    free(context.table_list);
+    free(context.table_page);
+    free(context.translation_permissions);
+    free(context.pte_address);
 }
 
 static void policy_context_published(u32 token, u64 key, u8 *dispatch, u8 *slow);
@@ -1011,6 +1028,126 @@ static i32 policy_classify_view([[maybe_unused]] u8 *address, [[maybe_unused]] u
     }
 #endif
     return -1;
+}
+
+static u64 policy_pool_bytes(u64 window_span) {
+#if defined(PC_PARA_VIEWS)
+    return X86::host_mmu_pool_bytes(window_span);
+#else
+    return window_span;
+#endif
+}
+
+static u64 policy_first_view([[maybe_unused]] u64 window_span) {
+#if defined(PC_PARA_VIEWS)
+    return X86::host_mmu_para_view_offset(window_span, 0);
+#else
+    return 0;
+#endif
+}
+
+static void policy_context_activated(window_context *context) {
+    g_context_set.pte_address = context->pte_address;
+    g_context_set.translation_permissions = context->translation_permissions;
+}
+
+static bool policy_setup_arrays(policy_context &initial) {
+    const bool arrays = policy_allocate_arrays(initial);
+    g_tables.cached_table_refs = static_cast<u16 *>(calloc(ram_page_count(), sizeof(u16)));
+    g_fetch_a.page = static_cast<u8 *>(calloc(ram_page_count(), sizeof(u8)));
+    return arrays && g_tables.cached_table_refs && g_fetch_a.page;
+}
+
+static void policy_setup_failed(policy_context &initial) {
+    free(g_fetch_a.page);
+    free(g_tables.cached_table_refs);
+    g_fetch_a.page = nullptr;
+    g_tables.cached_table_refs = nullptr;
+    policy_free_arrays(initial);
+}
+
+static void policy_setup_done(policy_context &initial) {
+#if defined(PC_PARA_VIEWS)
+    g_geometry.zero_view = X86::host_zero_base;
+    g_geometry.zero_para = ~0u;
+#endif
+#if defined(PC_CODE_WRITE_PROFILE)
+    g_code_fault_frame_current = {};
+    g_code_fault_frames.clear();
+    g_code_fault_frame_stamp.assign(ram_page_count(), 0);
+    g_code_fault_frame_epoch = 1;
+#endif
+    g_context_set.pte_address = initial.pte_address;
+    g_context_set.translation_permissions = initial.translation_permissions;
+    g_fetch_a.dependents.clear();
+    g_fetch_a.dependents.resize(ram_page_count());
+    g_counters.flushes = g_counters.bails = 0;
+    g_counters.page_table_write_faults = g_counters.internal_ad_releases = 0;
+    g_counters.fetch_a_watches = g_counters.fetch_a_write_faults = 0;
+    g_counters.dispatch_fetch_a_retires = 0;
+    g_counters.context_switches = g_counters.context_hits = g_counters.context_misses = 0;
+    g_counters.context_directory_invalidations = g_counters.context_table_invalidations = 0;
+    g_counters.context_mutation_invalidations = g_counters.context_mutation_pages = 0;
+    g_counters.context_suffix_invalidations = 0;
+    memset(g_counters.bail_kinds, 0, sizeof g_counters.bail_kinds);
+    memset(g_counters.fault_outcomes, 0, sizeof g_counters.fault_outcomes);
+    memset(g_counters.code_stores, 0, sizeof g_counters.code_stores);
+    memset(g_counters.code_store_undescribed_op, 0, sizeof g_counters.code_store_undescribed_op);
+    memset(g_counters.code_store_undescribed_origin, 0, sizeof g_counters.code_store_undescribed_origin);
+    g_string_runs = {};
+}
+
+static void policy_teardown_begin() {
+    print_counters();
+#if defined(PC_PARA_VIEWS)
+    if (zero_active()) zero_flush();
+    g_geometry.zero_view = false;
+#endif
+#if defined(PC_CODE_WRITE_PROFILE)
+    if (!g_code_fault_frames.empty()) {
+        fprintf(stderr, "[pc-hostmmu-code-fault-frame] samples=%zu\n",
+                g_code_fault_frames.size());
+        const auto report = [&](const char *name, auto member) {
+            std::vector<u64> sorted;
+            sorted.reserve(g_code_fault_frames.size());
+            u64 total = 0, maximum = 0, zero = 0;
+            size_t max_frame = 0;
+            for (size_t n = 0; n < g_code_fault_frames.size(); n++) {
+                const u64 value = g_code_fault_frames[n].*member;
+                sorted.push_back(value);
+                total += value;
+                zero += value == 0;
+                if (value > maximum) { maximum = value; max_frame = n + 1; }
+            }
+            std::sort(sorted.begin(), sorted.end());
+            const auto pct = [&](u32 p) { return sorted[((sorted.size() - 1) * p) / 100]; };
+            fprintf(stderr,
+                    "[pc-hostmmu-code-fault-frame] %-12s total=%llu mean=%.3f p50=%llu "
+                    "p95=%llu p99=%llu max=%llu@frame%zu zero=%llu\n",
+                    name, static_cast<unsigned long long>(total),
+                    static_cast<f64>(total) / sorted.size(),
+                    static_cast<unsigned long long>(pct(50)),
+                    static_cast<unsigned long long>(pct(95)),
+                    static_cast<unsigned long long>(pct(99)),
+                    static_cast<unsigned long long>(maximum), max_frame,
+                    static_cast<unsigned long long>(zero));
+        };
+        report("faults", &code_fault_frame_sample::faults);
+        report("unique-pages", &code_fault_frame_sample::unique_pages);
+        report("decoded-span", &code_fault_frame_sample::decoded_span);
+        report("offspan", &code_fault_frame_sample::offspan);
+    }
+#endif
+}
+
+static void policy_teardown_end() {
+    free(g_tables.cached_table_refs);
+    free(g_fetch_a.page);
+    g_fetch_a.dependents.clear();
+    g_context_set.pte_address = nullptr;
+    g_context_set.translation_permissions = nullptr;
+    g_tables.cached_table_refs = nullptr;
+    g_fetch_a.page = nullptr;
 }
 
 #include "contexts.inc"

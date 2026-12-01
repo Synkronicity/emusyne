@@ -25,14 +25,8 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     g_backing.lfb_file_offset = g_backing.ram_bytes;
     g_geometry.window_bytes = 0x1'0000'0000ull;
     g_geometry.window_span = g_geometry.window_bytes + host_page_size;
-#if defined(PC_PARA_VIEWS)
-    g_geometry.window_pool_bytes = X86::host_mmu_pool_bytes(g_geometry.window_span);
-#else
-    g_geometry.window_pool_bytes = g_geometry.window_span;
-#endif
-#if defined(EMUSYNE_X64_PARA)
-    g_geometry.window_leading_guard = host_page_size;
-#endif
+    g_geometry.window_pool_bytes = policy_pool_bytes(g_geometry.window_span);
+    if (WINDOW_LEADING_GUARD) g_geometry.window_leading_guard = host_page_size;
     g_dispatch.file_offset = g_backing.ram_bytes + g_backing.lfb_bytes;
     g_dispatch.bytes = static_cast<u64>(ram_size) * sizeof(void *);
     g_dispatch.fallback_file_offset = g_dispatch.file_offset +
@@ -139,18 +133,11 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     auto *mapped_linear_page = static_cast<u32 *>(malloc((1u << 20) * sizeof(u32)));
     auto *mapping_flags = static_cast<u8 *>(calloc(1u << 20, sizeof(u8)));
     auto *listed_page = static_cast<u8 *>(calloc(1u << 20, sizeof(u8)));
-    u32 *pte_address{}, *context_table_list{};
-    u8 *translation_permissions{}, *context_table_page{};
-    const bool policy_arrays = policy_allocate_arrays(pte_address, translation_permissions, context_table_page,
-                                                      context_table_list);
-    auto *cached_table_refs = static_cast<u16 *>(calloc(ram_page_count(), sizeof(u16)));
-    auto *fetch_a_page = static_cast<u8 *>(calloc(ram_page_count(), sizeof(u8)));
-    if (!physical_page || !mapped_linear_page || !mapping_flags || !listed_page ||
-        !policy_arrays || !cached_table_refs || !fetch_a_page
-        ) {
-        free(fetch_a_page);
-        free(cached_table_refs);
-        policy_free_arrays(pte_address, translation_permissions, context_table_page, context_table_list);
+    auto *initial_context = new window_context();
+    const bool policy_arrays = policy_setup_arrays(*initial_context);
+    if (!physical_page || !mapped_linear_page || !mapping_flags || !listed_page || !policy_arrays) {
+        policy_setup_failed(*initial_context);
+        delete initial_context;
         free(listed_page);
         free(mapping_flags);
         free(mapped_linear_page);
@@ -172,17 +159,7 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     memcpy(ram, old_ram, ram_size);
 
     g_backing.bound_client = machine;
-#if defined(PC_PARA_VIEWS)
-    g_geometry.zero_view = X86::host_zero_base;
-    g_geometry.zero_para = ~0u;
-#endif
     g_backing.machine = &g_backing.bound_client;
-#if defined(PC_CODE_WRITE_PROFILE)
-    g_code_fault_frame_current = {};
-    g_code_fault_frames.clear();
-    g_code_fault_frame_stamp.assign(ram_size >> 12, 0);
-    g_code_fault_frame_epoch = 1;
-#endif
     g_backing.ram = static_cast<u8 *>(ram);
 #if !defined(_WIN32)
     if (!g_backing.window_reserver) {
@@ -193,22 +170,11 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     g_backing.lfb = static_cast<u8 *>(lfb);
     policy_lfb_attached(g_backing.lfb);
     g_context_set.window_pool = static_cast<u8 *>(window_pool);
-#if defined(PC_PARA_VIEWS)
-    g_context_set.read_window = g_context_set.write_window = g_context_set.window_pool + X86::host_mmu_para_view_offset(g_geometry.window_span, 0);
-#else
-    g_context_set.read_window = g_context_set.window_pool;
-    g_context_set.write_window = g_context_set.window_pool;
-#endif
+    g_context_set.read_window = g_context_set.write_window = g_context_set.window_pool + policy_first_view(g_geometry.window_span);
     g_context_set.physical_page = physical_page;
-    g_context_set.pte_address = pte_address;
     g_context_set.mapped_linear_page = mapped_linear_page;
     g_context_set.mapping_flags = mapping_flags;
-    g_context_set.translation_permissions = translation_permissions;
     g_context_set.listed_page = listed_page;
-    g_tables.cached_table_refs = cached_table_refs;
-    g_fetch_a.page = fetch_a_page;
-    g_fetch_a.dependents.clear();
-    g_fetch_a.dependents.resize(ram_size >> 12);
     g_context_set.write_alias_possible.assign(ram_size >> 12, 0);
     g_write_log.protected_page.assign(ram_size >> 12, 0);
     g_backing.protection.reasons.assign(ram_size >> 12, 0);
@@ -250,13 +216,11 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     g_counters.dispatch_same_target = 0;
     g_counters.dispatch_invalidates = g_counters.dispatch_alias_page_maps = 0;
     g_counters.dispatch_explicit_invalidates = 0;
-    g_counters.dispatch_fetch_a_retires = 0;
     std::fill(std::begin(g_counters.dispatch_code_invalidates), std::end(g_counters.dispatch_code_invalidates), 0);
     g_counters.dispatch_global_invalidates = g_counters.dispatch_hard_resets = 0;
     g_counters.dispatch_bank_invalidates = g_counters.dispatch_bank_pages = g_counters.dispatch_bank_slots = 0;
     g_context_set.mapped_linear_pages = 0;
     g_context_set.all.clear();
-    auto *initial_context = new window_context();
     g_context_set.token_clock = 0;
     initial_context->token = next_context_token();
     initial_context->pool = g_context_set.window_pool;
@@ -265,36 +229,21 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     initial_context->dispatch =
         g_dispatch.enabled ? static_cast<u8 *>(dispatch_aperture) : nullptr;
     initial_context->physical_page = g_context_set.physical_page;
-    initial_context->pte_address = g_context_set.pte_address;
     initial_context->mapped_linear_page = g_context_set.mapped_linear_page;
     initial_context->mapping_flags = g_context_set.mapping_flags;
-    initial_context->translation_permissions = g_context_set.translation_permissions;
     initial_context->listed_page = g_context_set.listed_page;
-    initial_context->table_page = context_table_page;
-    initial_context->table_list = context_table_list;
     initial_context->last_use = 1;
     g_context_set.all.push_back(initial_context);
     g_context_set.current = initial_context;
     g_context_set.clock = 1;
     g_backing.ram_fd = fd;
-    g_counters.read_maps = g_counters.write_maps = g_counters.flushes = g_counters.flush_ranges = g_counters.bails = 0;
+    g_counters.read_maps = g_counters.write_maps = g_counters.flush_ranges = 0;
     g_counters.faults = g_counters.map_calls = g_counters.batched_pages = 0;
     g_counters.invlpgs = 0;
-    g_counters.page_table_write_faults = g_counters.internal_ad_releases = 0;
-    g_counters.fetch_a_watches = g_counters.fetch_a_write_faults = 0;
     g_counters.write_log_protections = g_counters.write_log_stores = 0;
-    g_counters.context_switches = g_counters.context_hits = g_counters.context_misses = 0;
-    g_counters.context_directory_invalidations = g_counters.context_table_invalidations = 0;
-    g_counters.context_mutation_invalidations = g_counters.context_mutation_pages = 0;
-    g_counters.context_suffix_invalidations = 0;
     g_counters.largest_batch = 0;
-    memset(g_counters.bail_kinds, 0, sizeof g_counters.bail_kinds);
-    memset(g_counters.fault_outcomes, 0, sizeof g_counters.fault_outcomes);
-    memset(g_counters.code_stores, 0, sizeof g_counters.code_stores);
-    memset(g_counters.code_store_undescribed_op, 0, sizeof g_counters.code_store_undescribed_op);
-    memset(g_counters.code_store_undescribed_origin, 0, sizeof g_counters.code_store_undescribed_origin);
-    g_string_runs = {};
     g_counters.mprotect_fallbacks = g_counters.code_revokes = 0;
+    policy_setup_done(*initial_context);
     publish_context_token(g_context_set.current);
 #if !defined(_WIN32)
     struct sigaction action{};
@@ -472,46 +421,7 @@ void print_counters() {
 
 void teardown() {
     if (!g_backing.machine) return;
-    print_counters();
-#if defined(PC_PARA_VIEWS)
-    if (zero_active()) zero_flush();
-    g_geometry.zero_view = false;
-#endif
-#if defined(PC_CODE_WRITE_PROFILE)
-    if (!g_code_fault_frames.empty()) {
-        fprintf(stderr, "[pc-hostmmu-code-fault-frame] samples=%zu\n",
-                g_code_fault_frames.size());
-        const auto report = [&](const char *name, auto member) {
-            std::vector<u64> sorted;
-            sorted.reserve(g_code_fault_frames.size());
-            u64 total = 0, maximum = 0, zero = 0;
-            size_t max_frame = 0;
-            for (size_t n = 0; n < g_code_fault_frames.size(); n++) {
-                const u64 value = g_code_fault_frames[n].*member;
-                sorted.push_back(value);
-                total += value;
-                zero += value == 0;
-                if (value > maximum) { maximum = value; max_frame = n + 1; }
-            }
-            std::sort(sorted.begin(), sorted.end());
-            const auto pct = [&](u32 p) { return sorted[((sorted.size() - 1) * p) / 100]; };
-            fprintf(stderr,
-                    "[pc-hostmmu-code-fault-frame] %-12s total=%llu mean=%.3f p50=%llu "
-                    "p95=%llu p99=%llu max=%llu@frame%zu zero=%llu\n",
-                    name, static_cast<unsigned long long>(total),
-                    static_cast<f64>(total) / sorted.size(),
-                    static_cast<unsigned long long>(pct(50)),
-                    static_cast<unsigned long long>(pct(95)),
-                    static_cast<unsigned long long>(pct(99)),
-                    static_cast<unsigned long long>(maximum), max_frame,
-                    static_cast<unsigned long long>(zero));
-        };
-        report("faults", &code_fault_frame_sample::faults);
-        report("unique-pages", &code_fault_frame_sample::unique_pages);
-        report("decoded-span", &code_fault_frame_sample::decoded_span);
-        report("offspan", &code_fault_frame_sample::offspan);
-    }
-#endif
+    policy_teardown_begin();
     publish_context_token(nullptr);
     if (g_backing.machine)
         policy_context_published(0, 0, nullptr, nullptr);
@@ -531,8 +441,7 @@ void teardown() {
         free(context->alias_next);
         free(context->alias_prev);
         free(context->alias_listed);
-        policy_free_arrays(context->pte_address, context->translation_permissions, context->table_page,
-                           context->table_list);
+        policy_free_arrays(*context);
         delete context;
     }
     g_context_set.all.clear();
@@ -546,8 +455,7 @@ void teardown() {
                g_dispatch.fallback_bytes);
     if (g_dispatch.slow_aperture)
         unmap_memory(g_dispatch.slow_aperture, HOST_DISPATCH_APERTURE_BYTES);
-    free(g_tables.cached_table_refs);
-    free(g_fetch_a.page);
+    policy_teardown_end();
     g_context_set.write_alias_possible.clear();
     g_write_log.protected_page.clear();
     g_backing.protection.reasons.clear();
@@ -557,17 +465,12 @@ void teardown() {
     g_write_log.foreign_any.store(false);
     g_write_log.thread = 0;
 #endif
-    g_fetch_a.dependents.clear();
     close_backing(g_backing.ram_fd);
     g_backing.machine = nullptr;
     g_backing.ram = g_backing.host_ram = g_backing.lfb = g_context_set.read_window = g_context_set.write_window = g_context_set.window_pool = nullptr;
     g_context_set.physical_page = nullptr;
-    g_context_set.pte_address = nullptr;
     g_context_set.mapped_linear_page = nullptr;
     g_context_set.mapping_flags = g_context_set.listed_page = nullptr;
-    g_context_set.translation_permissions = nullptr;
-    g_tables.cached_table_refs = nullptr;
-    g_fetch_a.page = nullptr;
     g_context_set.current = nullptr;
     g_context_set.mapped_linear_pages = 0;
     g_backing.ram_bytes = g_backing.lfb_bytes = g_backing.lfb_file_offset = 0;
