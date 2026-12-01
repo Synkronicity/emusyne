@@ -723,6 +723,7 @@ private:
         void *colour_allocation{};
         VkImageLayout colour_layout{VK_IMAGE_LAYOUT_UNDEFINED};
         u64 colour_written{};
+        u32 colour_x{}, colour_y{}; // the colour image holds the words from there on: a texture inside the buffer
         // Its words as a linear Y16 texture twice as wide, two 16-bit halves each.
         VkImage y16{};
         VkImageView y16_view{}, y16_sample_view{};
@@ -808,11 +809,12 @@ private:
     void copy_blit(VkCommandBuffer command, gpu_surface &target, const NVxx::graphics::blit_capture_t &blit);
     bool draw_blit(VkCommandBuffer command, gpu_surface &source, gpu_surface &target, const VkRect2D &from,
                    const VkRect2D &to, u32 beta, u32 alpha);
-    depth_target *zeta_read_as_colour(const NVxx::graphics::tex_stage_t &stage);
-    bool zeta_as_colour(VkCommandBuffer command, depth_target &depth);
+    // x, y: where in the zeta buffer the texture starts, in its pixels; left out, only a texture at its start.
+    depth_target *zeta_read_as_colour(const NVxx::graphics::tex_stage_t &stage, u32 *x = nullptr, u32 *y = nullptr);
+    bool zeta_as_colour(VkCommandBuffer command, depth_target &depth, u32 x = 0, u32 y = 0);
     bool zeta_as_y16(VkCommandBuffer command, depth_target &depth);
     bool draw_zeta_words(VkCommandBuffer command, depth_target &depth, VkImage into, VkImageLayout &layout,
-                         VkImageView view, VkExtent2D extent, bool argb, bool y16 = false);
+                         VkImageView view, VkExtent2D extent, bool argb, bool y16 = false, u32 x = 0, u32 y = 0);
     void take_zeta_colour(VkCommandBuffer command, gpu_surface &target);
     void find_zeta_pairs();
     VkImageView zeta_colour_view(depth_target &depth, u32 color);

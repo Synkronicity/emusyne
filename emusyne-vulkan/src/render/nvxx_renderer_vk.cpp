@@ -3159,16 +3159,18 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
 
         for (u32 stage = 0; stage < 4; ++stage) {
             if (!((sampled >> stage) & 1) || !(command.stages[stage].control0 & (1u << 30))) continue;
-            depth_target *zeta = zeta_read_as_colour(command.stages[stage]);
+            u32 x = 0, y = 0;
+            depth_target *zeta = zeta_read_as_colour(command.stages[stage], &x, &y);
             const bool y16 = ((command.stages[stage].format >> 8) & 0xff) == 0x35;
             if (!zeta || (y16 ? zeta->y16 && zeta->y16_written == zeta->written
-                              : zeta->colour && zeta->colour_written == zeta->written))
+                              : zeta->colour && zeta->colour_written == zeta->written && zeta->colour_x == x &&
+                                    zeta->colour_y == y))
                 continue;
             if (const gpu_surface *drawn = sampled_surface(command.stages[stage]); drawn && drawn->drawn > zeta->written)
                 continue;
             end_pass();
             if (y16) zeta_as_y16(command_buffer, *zeta);
-            else zeta_as_colour(command_buffer, *zeta);
+            else zeta_as_colour(command_buffer, *zeta, x, y);
         }
         std::array<VkImageView, 4> views{}, volumes{}, signed_views{};
         std::array<VkSampler, 4> samplers{};
