@@ -4,13 +4,6 @@
 #include <cstdio>
 
 namespace el1 {
-inline constexpr bool default_execution_el1 =
-#if defined(__APPLE__) || defined(EMUSYNE_HAS_WHP) || defined(EMUSYNE_HAS_KVM)
-    true;
-#else
-    false;
-#endif
-
 inline constexpr const char *unavailable_reason =
 #if defined(EMUSYNE_HAS_WHP)
     "The Windows Hypervisor Platform is not running.\n\n"
@@ -30,20 +23,6 @@ inline constexpr const char *unavailable_reason =
 #else
     "EL1 execution is required but unavailable in this build. "
     "Legacy process execution requires an explicit --legacy override.";
-#endif
-
-inline constexpr bool x86_machines_unavailable =
-#if defined(_WIN32) && !defined(EMUSYNE_HAS_WHP)
-    true;
-#else
-    false;
-#endif
-
-inline constexpr bool dc_resident_ready =
-#if defined(__APPLE__)
-    true;
-#else
-    false;
 #endif
 
 inline bool default_resident() { return host_capabilities().resident; }
