@@ -576,6 +576,75 @@ void communicator() {
     require(voice.headset.pop(heard, 64) == 32 && heard[0] == 0.5f, "then the host gets them");
 }
 
+// The Steel Battalion controller straight on the internal hub's port 3: its identity, its own XID type, the rest
+// report, buttons, a toggle switch, the tuner and gear lever, the axes, and its lamps.
+void steel_battalion() {
+    host h;
+    USB::hub internal{0x045e, 0x0287, 4, 0, false};
+    XBOX::USB::steel_battalion sbc{0};
+    h.hc.attach(0, &internal);
+    internal.attach(3, &sbc);
+    h.start();
+    h.reg(0x54, 0x10);
+    h.frames(10);
+    require(h.control(0, 8, setup(0, 5, 1, 0, 0)).status_code == 0, "hub SET_ADDRESS");
+    require(h.control(1, 8, setup(0, 9, 1, 0, 0)).status_code == 0, "hub SET_CONFIGURATION");
+    for (u16 port = 1; port <= 4; ++port)
+        require(h.control(1, 8, setup(0x23, 3, 8, port, 0)).status_code == 0, "SET_FEATURE(PORT_POWER)");
+    require(h.control(1, 8, setup(0x23, 3, 4, 3, 0)).status_code == 0, "SET_FEATURE(PORT_RESET)");
+    h.frames(10);
+    auto d = h.control(0, 8, setup(0x80, 6, 0x0100, 0, 18), {}, 18);
+    require(d.data.size() == 18 && d.data[7] == 8 && d.data[8] == 0x7b && d.data[9] == 0x0a && d.data[10] == 0x00 &&
+            d.data[11] == 0xd0, "the controller is 0A7B:D000 with an 8-byte EP0, no hub before it");
+    require(h.control(0, 8, setup(0, 5, 3, 0, 0)).status_code == 0, "controller SET_ADDRESS");
+    d = h.control(3, 8, setup(0x80, 6, 0x0200, 0, 80), {}, 80);
+    require(d.data.size() == 32 && d.data[14] == 0x58 && d.data[20] == 0x82 && d.data[27] == 0x01,
+            "one XID interface, input on 82h, lamps on 01h");
+    require(h.control(3, 8, setup(0, 9, 1, 0, 0)).status_code == 0, "controller SET_CONFIGURATION");
+    d = h.control(3, 8, setup(0xc1, 6, 0x4200, 0, 16), {}, 16);
+    require(d.data.size() == 16 && d.data[4] == 0x80 && d.data[5] == 0x01 && d.data[6] == 26 && d.data[7] == 22,
+            "XID type 80h, subtype 01h, 26-byte input and 22-byte output reports");
+    const auto report = [&] {
+        sbc.frame();
+        d = h.control(3, 8, setup(0xa1, 1, 0x0100, 0, 26), {}, 26);
+        require(d.data.size() == 26, "GET_REPORT gives the 26-byte report");
+        return d.data;
+    };
+    auto r = report();
+    require(r[1] == 26 && r[2] == 0 && r[6] == 0 && r[9] == 0x80 && r[11] == 0x80 && r[12] == 0 && r[13] == 0 &&
+            r[18] == 0 && r[24] == 0 && r[25] == 0xff, "at rest: aim centered, levers centered, pedals up, gear N");
+    auto &c = sbc.hid.controller;
+    c.digital_buttons[3].state = 1; // eject
+    c.digital_buttons[XBOX::USB::steel_battalion::momentary_buttons].state = 1; // filter control
+    r = report();
+    require(r[2] == 0x08 && r[6] == 0x04, "eject is byte 2 bit 3; a toggle press switches it on (byte 6 bit 2)");
+    c.digital_buttons[XBOX::USB::steel_battalion::momentary_buttons].state = 0;
+    c.digital_buttons[3].state = 0;
+    r = report();
+    require(r[2] == 0 && r[6] == 0x04, "the toggle stays on after the press");
+    c.digital_buttons[XBOX::USB::steel_battalion::tuner_left].state = 1;
+    c.digital_buttons[XBOX::USB::steel_battalion::gear_down].state = 1;
+    r = report();
+    require(r[24] == 15 && r[25] == 0xfe, "the tuner turns past 0 to 15; the gear lever goes from N to R");
+    c.digital_buttons[XBOX::USB::steel_battalion::tuner_left].state = 0;
+    c.digital_buttons[XBOX::USB::steel_battalion::gear_down].state = 0;
+    auto &gear = c.analog_axes[XBOX::USB::steel_battalion::gear_axis];
+    gear.virtual_active = 1; gear.virtual_value = 6; gear.value = 6;
+    c.analog_axes[XBOX::USB::steel_battalion::rotation].value = 0;
+    c.analog_axes[XBOX::USB::steel_battalion::pedal_right].value = 65535;
+    r = report();
+    require(r[25] == 5, "a panel puts the gear lever in fifth");
+    require(i16(r[12] | r[13] << 8) == -32767 && (r[22] | r[23] << 8) == 0xff00, "rotation full left, accelerator floored");
+    std::vector<u8> lamps(22, 0);
+    lamps[1] = 22;
+    lamps[2] = 0x0f; // lamp 4, eject, full; lamp 5 off
+    lamps[20] = 0xa0; // lamp 41, fifth gear, at 10
+    require(h.control(3, 8, setup(0x21, 9, 0x0200, 0, 22), lamps).status_code == 0, "SET_REPORT lights lamps");
+    require(c.indicators[4] == 15 && c.indicators[5] == 0 && c.indicators[41] == 10, "each lamp takes its nibble");
+    require(c.indicators[XBOX::USB::steel_battalion::toggle_indicator] == 1 &&
+            c.indicators[XBOX::USB::steel_battalion::gear_indicator] == 6, "the panel can read the toggles and gear");
+}
+
 int main() {
     root_hub();
     gamepad_reports();
@@ -583,6 +652,7 @@ int main() {
     memory_units();
     light_gun();
     communicator();
+    steel_battalion();
     std::puts("usb: all checks passed");
     return 0;
 }
