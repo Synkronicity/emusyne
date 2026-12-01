@@ -324,7 +324,7 @@ void NVxx_host_renderer::flush(NVxx::core &gpu) {
         const bool writes = draw ? (draw->rs.depth_test_enable && draw->rs.depth_mask) ||
                                        (draw->rs.stencil_test_enable && draw->rs.stencil_write_mask)
                                  : std::holds_alternative<NVxx::graphics::clear_capture_t>(command) && (state.clear_flags & 3);
-        if (!writes || !(state.format >> 4 & 3) || gpu.pfb.tiles.compressed_zeta(state.zeta_offset)) return;
+        if (!writes || !gpu.zeta_stores.load(std::memory_order_relaxed) || !(state.format >> 4 & 3) || gpu.pfb.tiles.compressed_zeta(state.zeta_offset)) return;
         if (state.type != 1) {
             static bool reported = false;
             if (!reported) std::fprintf(stderr, "[nvxx] a swizzled zeta's memory does not get its depths (unmodelled)\n");
