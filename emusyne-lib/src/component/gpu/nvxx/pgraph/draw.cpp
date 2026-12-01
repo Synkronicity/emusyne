@@ -717,7 +717,8 @@ void core::submit_draw(graphics::draw_capture_t &&s) {
         host.same_state_at = host.render_commands.size();
         return;
     }
-    note_recorded(s.surface_state, s.rs.color_mask != 0, s.stages, 4);
+    note_recorded(s.surface_state, s.rs.color_mask != 0, s.stages, 4, false,
+                  (s.rs.depth_test_enable && s.rs.depth_mask) || (s.rs.stencil_test_enable && s.rs.stencil_write_mask));
     if (!host.render_commands.empty())
         if (const auto *last = std::get_if<graphics::draw_capture_t>(&host.render_commands.back()))
             s.alike_last = scan_alike(s, *last);

@@ -24,6 +24,12 @@ bool tile_bank::read(u32 offset, u32 &value) const {
 }
 
 bool tile_bank::write(u32 offset, u32 value) {
+    if (!write_register(offset, value)) return false;
+    ++changes;
+    return true;
+}
+
+bool tile_bank::write_register(u32 offset, u32 value) {
     if (offset & 3) return false;
     if (offset < 0x80) {
         auto &r = regions[offset / 16];
@@ -53,5 +59,14 @@ bool tile_bank::compressed(u32 address) const {
         if ((r.base & 1) && address >= (r.base & ~0x3fffu) && address <= r.limit && (compression[i] & 0x80000000u)) return true;
     }
     return false;
+}
+
+bool tile_bank::compressed_zeta(u32 address) const {
+    if (address != zeta_address || changes != zeta_changes) {
+        zeta_address = address;
+        zeta_changes = changes;
+        zeta_compressed = compressed(address);
+    }
+    return zeta_compressed;
 }
 }

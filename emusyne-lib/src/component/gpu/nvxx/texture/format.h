@@ -29,6 +29,8 @@ inline constexpr std::array<f32, 16> zeta_most = [] {
 }();
 // A CLEAR_SURFACE's depth, of that greatest one.
 f32 clear_depth(u32 format, u32 zstencil);
+// What a zeta's memory holds for a depth of that greatest one: Z16's 16 bits, or Z24S8's 24 above the stencil byte.
+u32 stored_depth(u32 format, f32 depth);
 
 // The 32-bit colour formats, swizzled and linear: which byte of the little-endian texel word holds red,
 // green, blue and alpha. Their names give the channels from the most significant byte down, as

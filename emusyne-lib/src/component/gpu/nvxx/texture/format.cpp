@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <vector>
 
@@ -65,6 +66,18 @@ f32 clear_depth(u32 format, u32 zstencil) {
     if (z16) return raw ? std::bit_cast<f32>((raw << 11) + 0x3c000000) / most : 0.f;
     // 1e30 lies between two of Z24's floats. Depths drop to the one below, which is the buffer's greatest.
     return raw >= std::bit_cast<u32>(most) >> 7 ? 1.f : std::bit_cast<f32>(raw << 7) / most;
+}
+
+u32 stored_depth(u32 format, f32 depth) {
+    const u32 zeta = (format >> 4) & 0xf;
+    const bool z16 = (zeta & 3) == 1;
+    const u32 greatest = z16 ? 0xffff : 0xffffff;
+    const f32 value = std::clamp(depth, 0.f, 1.f) * zeta_most[zeta];
+    if (!(format & graphics::float_zeta)) return static_cast<u32>(std::lround(value));
+    if (value <= 0.f) return 0;
+    const u32 bits = std::bit_cast<u32>(value);
+    if (z16) return bits < 0x3c000000 ? 0 : std::min((bits - 0x3c000000) >> 11, greatest);
+    return std::min(bits >> 7, greatest);
 }
 
 size_t texture_layout::level_bytes(u32 level) const {

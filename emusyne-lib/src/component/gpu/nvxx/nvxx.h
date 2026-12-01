@@ -302,7 +302,7 @@ struct core {
             completion->job = job;
     }
     void note_recorded(const graphics::surface_t &surface, bool writes_colour,
-                       const graphics::tex_stage_t *stages, u32 stage_count, bool clear = false);
+                       const graphics::tex_stage_t *stages, u32 stage_count, bool clear = false, bool writes_zeta = false);
     // The recorded commands go to the renderer before the CPU reaches memory they write, or writes memory
     // they read: a bus access when its own bytes do; a page fault when anything on its page does, since the
     // CPU then reaches the whole page directly.
