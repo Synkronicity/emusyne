@@ -27,7 +27,7 @@ void core::set_dynamic_pacing(bool paced) {
     DYNAMIC::restart_pacer(dynamic, paced);
     cpu.set_dynamic_timing(true, paced);
     apply_fence_policy();
-    apu_set_async(!paced && !(test_env("XBOX_APU_ASYNC") && !std::strcmp(test_env("XBOX_APU_ASYNC"), "0")));
+    apu_set_async(apu_async_wanted(paced));
     // The pull job is uncapped's (start_pull_job).
     if (host_call && apu_host.thread.enabled)
         host_call([](void *opaque) {
