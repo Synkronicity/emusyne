@@ -141,7 +141,7 @@ static void invalidate_context(window_context *context) {
         clear_dispatch_alias_pages(context);
         policy_dispatch_dropped(context);
     }
-    detail::protection_runs(context->mapped_linear_page, context->mapped_linear_pages,
+    host_memory::protection_runs(context->mapped_linear_page, context->mapped_linear_pages,
                             context->mapping_flags,
         [&](u64 first, u64 count, u8 flags) {
             const u64 offset = first << 12;

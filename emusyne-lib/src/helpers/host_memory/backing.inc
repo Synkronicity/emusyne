@@ -70,7 +70,7 @@ static u64 this_thread_id() {
 static bool foreign_protected_store(u32 page) {
     if (!g_backing.host_ram || !g_write_log.thread || !g_write_log.foreign || page >= g_write_log.protected_page.size() ||
         this_thread_id() == g_write_log.thread ||
-        g_backing.protection.held(page, detail::ram_protection::table | detail::ram_protection::fetch_a))
+        g_backing.protection.held(page, host_memory::ram_protection::table | host_memory::ram_protection::fetch_a))
         return false;
     if (protect_memory(g_backing.ram + (static_cast<u64>(page) << 12), static_cast<size_t>(1) << 12,
                        PROT_READ | PROT_WRITE) != 0)
@@ -87,7 +87,7 @@ static bool foreign_protected_store(u32 page) {
 #endif
 static void write_log_store(u32 page, bool open_primary) {
     g_write_log.protected_page[page] = 0;
-    const bool last = g_backing.protection.release(page, detail::ram_protection::write_log);
+    const bool last = g_backing.protection.release(page, host_memory::ram_protection::write_log);
     g_write_log.written[page >> 6] |= u64{1} << (page & 63);
     g_counters.write_log_stores++;
     if (open_primary && last)
@@ -120,7 +120,7 @@ bool write_log_reprotect(const u64 *bits, size_t pages) {
             return false;
         for (u32 page = run; page < run + run_pages; ++page) {
             g_write_log.protected_page[page] = 1;
-            g_backing.protection.hold(page, detail::ram_protection::write_log);
+            g_backing.protection.hold(page, host_memory::ram_protection::write_log);
             revoke_write_aliases(page);
             g_counters.write_log_protections++;
         }
@@ -158,7 +158,7 @@ bool write_log_take_foreign() {
         for (u64 left = g_write_log.foreign[w].exchange(0, std::memory_order_acq_rel); left; left &= left - 1) {
             const u32 page = static_cast<u32>(w * 64 + static_cast<size_t>(__builtin_ctzll(left)));
             g_write_log.protected_page[page] = 0;
-            g_backing.protection.drop(page, detail::ram_protection::write_log);
+            g_backing.protection.drop(page, host_memory::ram_protection::write_log);
             g_write_log.written[w] |= u64{1} << (page & 63);
         }
     return true;

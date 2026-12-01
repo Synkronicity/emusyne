@@ -1,11 +1,11 @@
-#ifndef EMUSYNE_X86_HOST_MMU_PROTECTION_H
-#define EMUSYNE_X86_HOST_MMU_PROTECTION_H
+#ifndef EMUSYNE_HOST_MEMORY_PROTECTION_H
+#define EMUSYNE_HOST_MEMORY_PROTECTION_H
 
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
-namespace X86::host_mmu::detail {
+namespace host_memory {
 
 struct ram_protection {
     enum : uint8_t { table = 1, fetch_a = 2, write_log = 4 };

@@ -1,8 +1,8 @@
 #include "host_mmu.h"
 #include "helpers/console_diagnostics.h"
 
-#include "runs.h"
-#include "protection.h"
+#include "helpers/host_memory/runs.h"
+#include "helpers/host_memory/protection.h"
 #include "backend.h"
 
 #include "client.h"
@@ -672,7 +672,7 @@ static void untrack_context_tables(window_context *context) {
         const u32 page = context->table_list[n];
         context->table_page[page] = 0;
         if (g_tables.cached_table_refs[page] && --g_tables.cached_table_refs[page] == 0 &&
-            g_backing.protection.release(page, detail::ram_protection::table))
+            g_backing.protection.release(page, host_memory::ram_protection::table))
             (void)protect_memory(g_backing.ram + (static_cast<u64>(page) << 12),
                            static_cast<size_t>(1) << 12,
                            PROT_READ | PROT_WRITE);
@@ -691,7 +691,7 @@ static void untrack_context_table(window_context *context, u32 page) {
         break;
     }
     if (g_tables.cached_table_refs[page]) --g_tables.cached_table_refs[page];
-    if (!g_tables.cached_table_refs[page] && g_backing.protection.release(page, detail::ram_protection::table))
+    if (!g_tables.cached_table_refs[page] && g_backing.protection.release(page, host_memory::ram_protection::table))
         (void)protect_memory(g_backing.ram + (static_cast<u64>(page) << 12),
                        static_cast<size_t>(1) << 12,
                        PROT_READ | PROT_WRITE);
@@ -1112,11 +1112,11 @@ static bool policy_ram_write_fault(u32 page) {
     bool handled = invalidate_table_dependents(page);
     if (g_fetch_a.page && page < ram_page_count() && g_fetch_a.page[page]) {
         g_fetch_a.page[page] = 0;
-        g_backing.protection.drop(page, detail::ram_protection::fetch_a);
+        g_backing.protection.drop(page, host_memory::ram_protection::fetch_a);
         if (g_backing.machine) {
             g_backing.machine->fetch_table_written(g_backing.machine->cpu);
         }
-        if (!g_backing.protection.held(page, detail::ram_protection::table | detail::ram_protection::write_log))
+        if (!g_backing.protection.held(page, host_memory::ram_protection::table | host_memory::ram_protection::write_log))
             (void)protect_memory(g_backing.ram + (static_cast<u64>(page) << 12),
                            static_cast<size_t>(1) << 12,
                            PROT_READ | PROT_WRITE);
@@ -1150,7 +1150,7 @@ void prepare_internal_write(u32 physical, bool before) {
         }
         g_fetch_a.dependents[page].clear();
         g_fetch_a.page[page] = 0;
-        g_backing.protection.drop(page, detail::ram_protection::fetch_a);
+        g_backing.protection.drop(page, host_memory::ram_protection::fetch_a);
         if (g_backing.machine)
             g_backing.machine->fetch_table_written(g_backing.machine->cpu);
     }
@@ -1251,7 +1251,7 @@ bool track_page_table(u32 physical_page) {
     g_context_set.current->table_page[page] = 1;
     g_context_set.current->table_list[g_context_set.current->table_pages++] = page;
     g_tables.cached_table_refs[page]++;
-    g_backing.protection.hold(page, detail::ram_protection::table);
+    g_backing.protection.hold(page, host_memory::ram_protection::table);
 
     revoke_write_aliases(page);
     return true;
@@ -1276,7 +1276,7 @@ bool watch_fetch_a_page(u32 structure_physical, u32 code_physical_page) {
                  static_cast<size_t>(1) << 12, PROT_READ) != 0)
         return false;
     g_fetch_a.page[page] = 1;
-    g_backing.protection.hold(page, detail::ram_protection::fetch_a);
+    g_backing.protection.hold(page, host_memory::ram_protection::fetch_a);
     auto &dependents = g_fetch_a.dependents[page];
     dependents.clear();
     dependents.push_back(code_physical_page);

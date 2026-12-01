@@ -1,4 +1,4 @@
-#include "component/cpu/x86/host_mmu/protection.h"
+#include "helpers/host_memory/protection.h"
 #include <array>
 #include <cstdio>
 #include <random>
@@ -7,7 +7,7 @@
 
 namespace {
 
-using X86::host_mmu::detail::ram_protection;
+using host_memory::ram_protection;
 constexpr uint32_t pages = 48;
 constexpr uint32_t contexts = 3;
 constexpr int read_only = 1, read_write = 3;

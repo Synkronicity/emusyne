@@ -12,7 +12,7 @@ struct backing_state {
     u64 lfb_bytes{};
     u64 lfb_file_offset{};
     i32 ram_fd{-1};
-    detail::ram_protection protection;
+    host_memory::ram_protection protection;
 };
 static backing_state g_backing;
 
