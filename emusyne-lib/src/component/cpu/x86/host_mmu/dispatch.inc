@@ -30,7 +30,7 @@ static bool invalidate_host_dispatch_aliases(u8 bank, u32 physical_page) {
     void *const fallback = load_dispatch_fallback(bank);
     if (!fallback) return false;
     bool any = false;
-    for (window_context *context : g_contexts) {
+    for (window_context *context : g_context_set.all) {
         if (!context || !context->dispatch) continue;
         for (auto &[key, alias] : context->dispatch_alias_pages) {
             if (dispatch_key_bank(key) != bank || alias.physical_page != physical_page ||
@@ -319,7 +319,7 @@ void host_dispatch_code_write(u32 physical, u32 size, u32 version, u8 phase) {
             g_dispatch_live_banks[physical_page] &= static_cast<u8>(~bank_bit);
     }
     if (g_dispatch_alias_live_pages[physical_page]) {
-        for (window_context *context : g_contexts) {
+        for (window_context *context : g_context_set.all) {
             if (!context || !context->dispatch) continue;
             for (auto &[key, alias] : context->dispatch_alias_pages) {
                 const u8 bank = dispatch_key_bank(key);
@@ -368,7 +368,7 @@ bool host_dispatch_invalidate_bank(u8 bank) {
         if (invalidate_host_dispatch_bank_page(bank, physical_page)) pages++;
         if (g_dispatch_live_banks[physical_page] & bank_bit) complete = false;
     }
-    for (window_context *context : g_contexts) {
+    for (window_context *context : g_context_set.all) {
         if (!context || !context->dispatch) continue;
         for (auto &[key, alias] : context->dispatch_alias_pages) {
             if (dispatch_key_bank(key) != bank || alias.published.empty()) continue;
@@ -420,15 +420,15 @@ void *host_dispatch_publish(u8 bank, u32 linear, u32 physical,
 
 static void record_dispatch_fetch_table(u32 linear_page) {
     u32 table{};
-    auto &tables = g_current_context->dispatch_fetch_table;
+    auto &tables = g_context_set.current->dispatch_fetch_table;
     if (g_backing.machine->fetch_table && g_backing.machine->fetch_table(g_backing.machine->cpu, linear_page << 12, table) &&
         track_page_table(table)) {
         tables[linear_page] = table >> 12;
-        note_region_structure(g_current_context->fetch_regions[linear_page >> 10], table >> 12);
+        note_region_structure(g_context_set.current->fetch_regions[linear_page >> 10], table >> 12);
     }
     else {
         tables.erase(linear_page);
-        g_current_context->unknown_fetch_tables = true;
+        g_context_set.current->unknown_fetch_tables = true;
     }
 }
 
@@ -438,7 +438,7 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
                                    const dispatch_source_span *sources, u32 source_count,
                                    X86::host_dispatch_validation_chain *validations) {
     if (bank >= HOST_DISPATCH_BACKING_BANKS) return nullptr;
-    if (!g_host_dispatch || !g_current_context || !g_current_context->dispatch || !entry ||
+    if (!g_host_dispatch || !g_context_set.current || !g_context_set.current->dispatch || !entry ||
         bank >= HOST_DISPATCH_BACKING_BANKS ||
         (physical >> 12) >= dispatch_ram_pages() ||
         (linear & 0xFFFu) != (physical & 0xFFFu) ||
@@ -465,7 +465,7 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
         cross_page |= sources[n].physical_page != physical_page ||
             sources[n].linear_page != linear_page;
     const bool alias = binding != linear_page || cross_page ||
-        g_current_context->dispatch_alias_pages.contains(dispatch_linear_key(bank, linear_page));
+        g_context_set.current->dispatch_alias_pages.contains(dispatch_linear_key(bank, linear_page));
     auto **physical_slots = reinterpret_cast<void **>(
         g_dispatch_physical + static_cast<u64>(index) * HOST_DISPATCH_GUEST_PAGE_BYTES);
     void *published_fallback = load_dispatch_fallback(bank);
@@ -482,50 +482,50 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
                 static_cast<u8>(~(1u << bank));
     }
     const u32 map_key = dispatch_linear_key(bank, linear_page);
-    void *const destination = g_current_context->dispatch +
+    void *const destination = g_context_set.current->dispatch +
         static_cast<u64>(bank) * HOST_DISPATCH_APERTURE_BYTES +
         static_cast<u64>(linear_page) * HOST_DISPATCH_GUEST_PAGE_BYTES;
-    auto mapped_page = g_current_context->dispatch_pages.find(map_key);
-    auto alias_page = g_current_context->dispatch_alias_pages.find(map_key);
+    auto mapped_page = g_context_set.current->dispatch_pages.find(map_key);
+    auto alias_page = g_context_set.current->dispatch_alias_pages.find(map_key);
     if (alias) {
-        if (mapped_page == g_current_context->dispatch_pages.end() ||
+        if (mapped_page == g_context_set.current->dispatch_pages.end() ||
             mapped_page->second != physical_page ||
-            alias_page == g_current_context->dispatch_alias_pages.end() ||
+            alias_page == g_context_set.current->dispatch_alias_pages.end() ||
             alias_page->second.physical_page != physical_page) {
             void *const mapped = map_memory(destination, HOST_DISPATCH_GUEST_PAGE_BYTES,
                                       PROT_READ | PROT_WRITE,
                                       MAP_FIXED | MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
             if (mapped == MAP_FAILED) {
                 revoke(destination, HOST_DISPATCH_GUEST_PAGE_BYTES);
-                g_current_context->dispatch_pages.erase(map_key);
-                erase_dispatch_alias_page(g_current_context, map_key);
+                g_context_set.current->dispatch_pages.erase(map_key);
+                erase_dispatch_alias_page(g_context_set.current, map_key);
                 return nullptr;
             }
             auto **const slots = static_cast<void **>(mapped);
             for (u32 n = 0; n < 4096; n++) slots[n] = published_fallback;
-            g_current_context->dispatch_pages[map_key] = physical_page;
-            auto &page = g_current_context->dispatch_alias_pages[map_key];
+            g_context_set.current->dispatch_pages[map_key] = physical_page;
+            auto &page = g_context_set.current->dispatch_alias_pages[map_key];
             clear_dispatch_alias_publications(page);
             page.physical_page = physical_page;
-            alias_page = g_current_context->dispatch_alias_pages.find(map_key);
+            alias_page = g_context_set.current->dispatch_alias_pages.find(map_key);
             g_dispatch_page_maps++;
             g_dispatch_alias_page_maps++;
         }
-    } else if (mapped_page == g_current_context->dispatch_pages.end() ||
+    } else if (mapped_page == g_context_set.current->dispatch_pages.end() ||
                mapped_page->second != physical_page ||
-               alias_page != g_current_context->dispatch_alias_pages.end()) {
+               alias_page != g_context_set.current->dispatch_alias_pages.end()) {
         const u64 file_offset = g_dispatch_file_offset +
             static_cast<u64>(index) * HOST_DISPATCH_GUEST_PAGE_BYTES;
         void *mapped = map_memory(destination, HOST_DISPATCH_GUEST_PAGE_BYTES, PROT_READ,
                             MAP_FIXED | MAP_SHARED, g_backing.ram_fd, file_offset);
         if (mapped == MAP_FAILED) {
             revoke(destination, HOST_DISPATCH_GUEST_PAGE_BYTES);
-            g_current_context->dispatch_pages.erase(map_key);
-            erase_dispatch_alias_page(g_current_context, map_key);
+            g_context_set.current->dispatch_pages.erase(map_key);
+            erase_dispatch_alias_page(g_context_set.current, map_key);
             return nullptr;
         }
-        g_current_context->dispatch_pages[map_key] = physical_page;
-        erase_dispatch_alias_page(g_current_context, map_key);
+        g_context_set.current->dispatch_pages[map_key] = physical_page;
+        erase_dispatch_alias_page(g_context_set.current, map_key);
         g_dispatch_page_maps++;
     }
 
@@ -552,7 +552,7 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
             proof.primary_invalid = proof.suffix_invalid = proof.rearm = 0;
             proof.slot = &(alias ? static_cast<void **>(destination) : physical_slots)[offset];
             proof.entry = entry;
-            proof.context = alias ? g_current_context->dispatch : nullptr;
+            proof.context = alias ? g_context_set.current->dispatch : nullptr;
             proof.linear = linear;
             proof.bank = bank;
             proof.attach(validations);
@@ -575,7 +575,7 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
                         dependency->linear = source.linear_page;
                         dependency->begin = source.begin;
                         dependency->end = source.end;
-                        dependency->context = g_current_context;
+                        dependency->context = g_context_set.current;
                         dependency->slot = proof.slot;
                         dependency->register_indices();
                         if (n + 1 < source_count) {
@@ -620,6 +620,6 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
         }
     }
     g_dispatch_publish_completions++;
-    return g_current_context->dispatch;
+    return g_context_set.current->dispatch;
 }
 

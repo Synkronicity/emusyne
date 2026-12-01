@@ -1,33 +1,33 @@
 static u32 ram_page_count();
 
 static void sync_current_context() {
-    if (g_current_context)
-        g_current_context->mapped_linear_pages = g_mapped_linear_pages;
+    if (g_context_set.current)
+        g_context_set.current->mapped_linear_pages = g_context_set.mapped_linear_pages;
 }
 
 static void activate_context(window_context *context) {
     if (!context) return;
-    if (context == g_current_context) {
+    if (context == g_context_set.current) {
         publish_context_token(context);
         return;
     }
     sync_current_context();
-    g_current_context = context;
-    g_window_pool = context->pool;
-    g_read_window = context->read;
-    g_write_window = context->write;
-    g_physical_page = context->physical_page;
-    g_pte_address = context->pte_address;
-    g_mapped_linear_page = context->mapped_linear_page;
-    g_mapping_flags = context->mapping_flags;
-    g_translation_permissions = context->translation_permissions;
-    g_listed_page = context->listed_page;
-    g_alias_head = context->alias_head;
-    g_alias_next = context->alias_next;
-    g_alias_prev = context->alias_prev;
-    g_alias_listed = context->alias_listed;
-    g_mapped_linear_pages = context->mapped_linear_pages;
-    context->last_use = ++g_context_clock;
+    g_context_set.current = context;
+    g_context_set.window_pool = context->pool;
+    g_context_set.read_window = context->read;
+    g_context_set.write_window = context->write;
+    g_context_set.physical_page = context->physical_page;
+    g_context_set.pte_address = context->pte_address;
+    g_context_set.mapped_linear_page = context->mapped_linear_page;
+    g_context_set.mapping_flags = context->mapping_flags;
+    g_context_set.translation_permissions = context->translation_permissions;
+    g_context_set.listed_page = context->listed_page;
+    g_context_set.alias_head = context->alias_head;
+    g_context_set.alias_next = context->alias_next;
+    g_context_set.alias_prev = context->alias_prev;
+    g_context_set.alias_listed = context->alias_listed;
+    g_context_set.mapped_linear_pages = context->mapped_linear_pages;
+    context->last_use = ++g_context_set.clock;
     if (!g_backing.machine) return;
 #if defined(PC_PARA_VIEWS)
     if (zero_active()) {
@@ -36,15 +36,15 @@ static void activate_context(window_context *context) {
     }
 #endif
     if (g_backing.machine->board_windows)
-        g_backing.machine->board_windows(g_backing.machine->board, g_read_window, g_write_window, g_physical_page);
-    g_backing.machine->windows(g_backing.machine->cpu, g_read_window, g_write_window, g_physical_page,
-                       g_mapping_flags, g_pte_address, g_translation_permissions,
+        g_backing.machine->board_windows(g_backing.machine->board, g_context_set.read_window, g_context_set.write_window, g_context_set.physical_page);
+    g_backing.machine->windows(g_backing.machine->cpu, g_context_set.read_window, g_context_set.write_window, g_context_set.physical_page,
+                       g_context_set.mapping_flags, g_context_set.pte_address, g_context_set.translation_permissions,
                        WINDOW_VIEWS > 2 ? g_geometry.window_span : 0);
     publish_context_token(context);
 }
 
 static window_context *allocate_context(u64 key) {
-    if (g_contexts.size() >= 64) return nullptr;
+    if (g_context_set.all.size() >= 64) return nullptr;
     void *pool = reserve_window_pool();
     if (pool == MAP_FAILED) return nullptr;
     void *dispatch = nullptr;
@@ -100,7 +100,7 @@ static window_context *allocate_context(u64 key) {
         delete context;
         return nullptr;
     }
-    g_contexts.push_back(context);
+    g_context_set.all.push_back(context);
     return context;
 }
 
@@ -184,8 +184,8 @@ static void invalidate_context(window_context *context) {
     context->mapped_linear_pages = 0;
     context->regions.fill({});
     context->token = next_context_token();
-    if (context == g_current_context) {
-        g_mapped_linear_pages = 0;
+    if (context == g_context_set.current) {
+        g_context_set.mapped_linear_pages = 0;
         publish_context_token(context);
     }
     untrack_context_tables(context);
@@ -266,17 +266,17 @@ static void retire_mutated_tables(window_context *context) {
         if (table < pages) written[table] = 0;
     context->mutated_tables.clear();
     context->mapped_linear_pages = kept;
-    if (context == g_current_context) g_mapped_linear_pages = kept;
+    if (context == g_context_set.current) g_context_set.mapped_linear_pages = kept;
     context->token = next_context_token();
-    if (context == g_current_context) publish_context_token(context);
+    if (context == g_context_set.current) publish_context_token(context);
 }
 
 static bool invalidate_table_dependents(u32 page) {
     if (!g_cached_table_refs || page >= ram_page_count() ||
         !g_cached_table_refs[page]) return false;
-    for (window_context *context : g_contexts) {
+    for (window_context *context : g_context_set.all) {
         if (!context->table_page[page]) continue;
-        if (context == g_current_context) {
+        if (context == g_context_set.current) {
             // A guest PTE/PDE store does not evict real Pentium TLB entries.
             for (u32 region = 0; region < 1024; ++region) {
               if (!region_names(context->regions[region], page)) continue;

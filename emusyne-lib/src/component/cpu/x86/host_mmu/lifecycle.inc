@@ -197,24 +197,24 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
 #endif
     g_backing.lfb = static_cast<u8 *>(lfb);
     if (machine.attach_lfb) machine.attach_lfb(machine.board, g_backing.lfb);
-    g_window_pool = static_cast<u8 *>(window_pool);
+    g_context_set.window_pool = static_cast<u8 *>(window_pool);
 #if defined(PC_PARA_VIEWS)
-    g_read_window = g_write_window = g_window_pool + X86::host_mmu_para_view_offset(g_geometry.window_span, 0);
+    g_context_set.read_window = g_context_set.write_window = g_context_set.window_pool + X86::host_mmu_para_view_offset(g_geometry.window_span, 0);
 #else
-    g_read_window = g_window_pool;
-    g_write_window = g_window_pool;
+    g_context_set.read_window = g_context_set.window_pool;
+    g_context_set.write_window = g_context_set.window_pool;
 #endif
-    g_physical_page = physical_page;
-    g_pte_address = pte_address;
-    g_mapped_linear_page = mapped_linear_page;
-    g_mapping_flags = mapping_flags;
-    g_translation_permissions = translation_permissions;
-    g_listed_page = listed_page;
+    g_context_set.physical_page = physical_page;
+    g_context_set.pte_address = pte_address;
+    g_context_set.mapped_linear_page = mapped_linear_page;
+    g_context_set.mapping_flags = mapping_flags;
+    g_context_set.translation_permissions = translation_permissions;
+    g_context_set.listed_page = listed_page;
     g_cached_table_refs = cached_table_refs;
     g_fetch_a_page = fetch_a_page;
     g_fetch_a_dependents.clear();
     g_fetch_a_dependents.resize(ram_size >> 12);
-    g_write_alias_possible.assign(ram_size >> 12, 0);
+    g_context_set.write_alias_possible.assign(ram_size >> 12, 0);
     g_write_log_protected.assign(ram_size >> 12, 0);
     g_write_log_written.assign(((ram_size >> 12) + 63) / 64, 0);
 #if !defined(_WIN32)
@@ -258,28 +258,28 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     std::fill(std::begin(g_dispatch_code_invalidates), std::end(g_dispatch_code_invalidates), 0);
     g_dispatch_global_invalidates = g_dispatch_hard_resets = 0;
     g_dispatch_bank_invalidates = g_dispatch_bank_pages = g_dispatch_bank_slots = 0;
-    g_mapped_linear_pages = 0;
-    g_contexts.clear();
+    g_context_set.mapped_linear_pages = 0;
+    g_context_set.all.clear();
     auto *initial_context = new window_context();
-    g_context_token_clock = 0;
+    g_context_set.token_clock = 0;
     initial_context->token = next_context_token();
-    initial_context->pool = g_window_pool;
-    initial_context->read = g_read_window;
-    initial_context->write = g_write_window;
+    initial_context->pool = g_context_set.window_pool;
+    initial_context->read = g_context_set.read_window;
+    initial_context->write = g_context_set.write_window;
     initial_context->dispatch =
         g_host_dispatch ? static_cast<u8 *>(dispatch_aperture) : nullptr;
-    initial_context->physical_page = g_physical_page;
-    initial_context->pte_address = g_pte_address;
-    initial_context->mapped_linear_page = g_mapped_linear_page;
-    initial_context->mapping_flags = g_mapping_flags;
-    initial_context->translation_permissions = g_translation_permissions;
-    initial_context->listed_page = g_listed_page;
+    initial_context->physical_page = g_context_set.physical_page;
+    initial_context->pte_address = g_context_set.pte_address;
+    initial_context->mapped_linear_page = g_context_set.mapped_linear_page;
+    initial_context->mapping_flags = g_context_set.mapping_flags;
+    initial_context->translation_permissions = g_context_set.translation_permissions;
+    initial_context->listed_page = g_context_set.listed_page;
     initial_context->table_page = context_table_page;
     initial_context->table_list = context_table_list;
     initial_context->last_use = 1;
-    g_contexts.push_back(initial_context);
-    g_current_context = initial_context;
-    g_context_clock = 1;
+    g_context_set.all.push_back(initial_context);
+    g_context_set.current = initial_context;
+    g_context_set.clock = 1;
     g_backing.ram_fd = fd;
     g_read_maps = g_write_maps = g_flushes = g_flush_ranges = g_bails = 0;
     g_faults = g_map_calls = g_batched_pages = 0;
@@ -299,7 +299,7 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     memset(g_code_store_undescribed_origin, 0, sizeof g_code_store_undescribed_origin);
     g_string_runs = {};
     g_mprotect_fallbacks = g_code_revokes = 0;
-    publish_context_token(g_current_context);
+    publish_context_token(g_context_set.current);
 #if !defined(_WIN32)
     struct sigaction action{};
     action.sa_sigaction = on_signal;
@@ -315,16 +315,16 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
             "direct LFB backing %.0f MB"
             ", host dispatch %s"
             "\n",
-            g_read_window, g_write_window,
+            g_context_set.read_window, g_context_set.write_window,
             static_cast<unsigned long long>(g_geometry.window_bytes >> 30),
             static_cast<f64>(g_backing.ram_bytes) / 1048576.0,
             static_cast<f64>(g_backing.lfb_bytes) / 1048576.0
             , g_host_dispatch ? "on" : "off"
             );
     *ram_out = g_backing.ram;
-    *read_window_out = g_read_window;
-    *write_window_out = g_write_window;
-    *physical_page_out = g_physical_page;
+    *read_window_out = g_context_set.read_window;
+    *write_window_out = g_context_set.write_window;
+    *physical_page_out = g_context_set.physical_page;
     return true;
 }
 
@@ -361,7 +361,7 @@ void print_counters() {
             "[pc-hostmmu-context] contexts=%zu switches=%llu hits=%llu misses=%llu "
             "directory-invalidations=%llu idle-table-writes=%llu mutation-invalidations=%llu "
             "mutation-pages=%llu suffix-invalidations=%llu\n",
-            g_contexts.size(), static_cast<unsigned long long>(g_context_switches),
+            g_context_set.all.size(), static_cast<unsigned long long>(g_context_switches),
             static_cast<unsigned long long>(g_context_hits),
             static_cast<unsigned long long>(g_context_misses),
             static_cast<unsigned long long>(g_context_directory_invalidations),
@@ -524,7 +524,7 @@ void teardown() {
     sigaction(SIGBUS, &g_old_bus, nullptr);
 #endif
     if (g_backing.machine->attach_lfb) g_backing.machine->attach_lfb(g_backing.machine->board, nullptr);
-    for (window_context *context : g_contexts) {
+    for (window_context *context : g_context_set.all) {
         release_window_pool(context->pool);
         if (context->dispatch) unmap_memory(context->dispatch, HOST_DISPATCH_TOTAL_BYTES);
         free(context->physical_page);
@@ -541,7 +541,7 @@ void teardown() {
         free(context->table_list);
         delete context;
     }
-    g_contexts.clear();
+    g_context_set.all.clear();
     if (g_backing.lfb) unmap_memory(g_backing.lfb, g_backing.lfb_bytes);
     unmap_memory(g_backing.ram, g_backing.ram_bytes);
     if (g_backing.host_ram) unmap_memory(g_backing.host_ram, g_backing.ram_bytes);
@@ -554,7 +554,7 @@ void teardown() {
         unmap_memory(g_dispatch_slow_aperture, HOST_DISPATCH_APERTURE_BYTES);
     free(g_cached_table_refs);
     free(g_fetch_a_page);
-    g_write_alias_possible.clear();
+    g_context_set.write_alias_possible.clear();
     g_write_log_protected.clear();
     g_write_log_written.clear();
 #if !defined(_WIN32)
@@ -565,16 +565,16 @@ void teardown() {
     g_fetch_a_dependents.clear();
     close_backing(g_backing.ram_fd);
     g_backing.machine = nullptr;
-    g_backing.ram = g_backing.host_ram = g_backing.lfb = g_read_window = g_write_window = g_window_pool = nullptr;
-    g_physical_page = nullptr;
-    g_pte_address = nullptr;
-    g_mapped_linear_page = nullptr;
-    g_mapping_flags = g_listed_page = nullptr;
-    g_translation_permissions = nullptr;
+    g_backing.ram = g_backing.host_ram = g_backing.lfb = g_context_set.read_window = g_context_set.write_window = g_context_set.window_pool = nullptr;
+    g_context_set.physical_page = nullptr;
+    g_context_set.pte_address = nullptr;
+    g_context_set.mapped_linear_page = nullptr;
+    g_context_set.mapping_flags = g_context_set.listed_page = nullptr;
+    g_context_set.translation_permissions = nullptr;
     g_cached_table_refs = nullptr;
     g_fetch_a_page = nullptr;
-    g_current_context = nullptr;
-    g_mapped_linear_pages = 0;
+    g_context_set.current = nullptr;
+    g_context_set.mapped_linear_pages = 0;
     g_backing.ram_bytes = g_backing.lfb_bytes = g_backing.lfb_file_offset = 0;
     g_geometry.window_bytes = g_geometry.window_span = g_geometry.window_pool_bytes = 0;
     g_geometry.window_leading_guard = 0;

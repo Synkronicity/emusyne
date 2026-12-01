@@ -31,22 +31,22 @@ static i32 classify_fault(u8 *address, u32 &linear, bool &write, u64 error = ~0u
         }
     }
 #endif
-    if (g_backing.machine && g_geometry.window_leading_guard && address >= g_window_pool - g_geometry.window_leading_guard &&
-       address < g_window_pool) {
+    if (g_backing.machine && g_geometry.window_leading_guard && address >= g_context_set.window_pool - g_geometry.window_leading_guard &&
+       address < g_context_set.window_pool) {
         linear = UINT32_MAX; write = false;
         return 3;
     }
-    if (!g_backing.machine || address < g_window_pool ||
-        address >= g_window_pool + g_geometry.window_pool_bytes)
+    if (!g_backing.machine || address < g_context_set.window_pool ||
+        address >= g_context_set.window_pool + g_geometry.window_pool_bytes)
         return false;
 #if defined(PC_PARA_VIEWS)
     // In a view the error code tells a read from a write (W, bit 1).
     if (const u64 first = X86::host_mmu_para_view_offset(g_geometry.window_span, 0);
-        static_cast<u64>(address - g_window_pool) >= first - X86::host_mmu_para_guard) {
+        static_cast<u64>(address - g_context_set.window_pool) >= first - X86::host_mmu_para_guard) {
         if (error == ~0ull) return false;
         write = (error & 2) != 0;
         const u64 slot = (1ull << 32) + X86::host_mmu_para_guard;
-        const u64 at = static_cast<u64>(address - g_window_pool) - (first - X86::host_mmu_para_guard);
+        const u64 at = static_cast<u64>(address - g_context_set.window_pool) - (first - X86::host_mmu_para_guard);
         if (at % slot < X86::host_mmu_para_guard) {
             linear = UINT32_MAX;
             return 3;
@@ -55,10 +55,10 @@ static i32 classify_fault(u8 *address, u32 &linear, bool &write, u64 error = ~0u
         return 2;
     }
 #endif
-    const u32 view = static_cast<u32>((address - g_window_pool) / g_geometry.window_span);
+    const u32 view = static_cast<u32>((address - g_context_set.window_pool) / g_geometry.window_span);
     if (error == ~0ull) return false;
     write = (error & 2) != 0;
-    u8 *window = g_window_pool + view * g_geometry.window_span;
+    u8 *window = g_context_set.window_pool + view * g_geometry.window_span;
     const u64 offset = static_cast<u64>(address - window);
     if (offset >= g_geometry.window_bytes) {
         linear = UINT32_MAX;
