@@ -702,8 +702,10 @@ NVxx_renderer::gpu_texture *NVxx_renderer::get_texture(const NVxx::graphics::tex
             return &rendered;
         }
     }
-    if (depth_target *zeta = sampled ? zeta_read_as_colour(stage) : nullptr;
-        zeta && zeta->colour && zeta->colour_written == zeta->written) {
+    u32 zeta_x = 0, zeta_y = 0;
+    if (depth_target *zeta = sampled ? zeta_read_as_colour(stage, &zeta_x, &zeta_y) : nullptr;
+        zeta && zeta->colour && zeta->colour_written == zeta->written && zeta->colour_x == zeta_x &&
+        zeta->colour_y == zeta_y) {
         const gpu_surface *drawn = sampled_surface(stage);
         const VkImageView view = zeta_colour_view(*zeta, color);
         if (view && (!drawn || zeta->written > drawn->drawn)) {

@@ -657,9 +657,23 @@ void NVxx_host_renderer::resolve_sampled_targets(NVxx::core &gpu, NVxx::render_b
             owner = last->second;
         if (owner && NVxx::texture_reads_target(color, owner->format)) return true;
         if (region_owner(stage)) return true;
-        const auto zeta = zeta_buffers.find(stage.offset);
+        const NVxx::texture_layout layout = NVxx::layout_of(stage);
+        // The zeta buffer the texture reads: from its start, or from a word of a row at its pitch, the texture's
+        // rows inside it (Breakdown's flares read the depths of the clip, 16 rows into the buffer).
+        auto zeta = zeta_buffers.find(stage.offset);
+        if (zeta == zeta_buffers.end())
+            for (auto at = zeta_buffers.begin(); at != zeta_buffers.end(); ++at) {
+                const zeta_buffer &z = at->second;
+                if (stage.offset <= at->first || !z.pitch || layout.pitch != z.pitch) continue;
+                const u32 within = stage.offset - at->first, column = within % z.pitch;
+                if (column % 4 == 0 && column + static_cast<u64>(layout.width) * NVxx::texel_bytes(color) <= z.pitch &&
+                    (static_cast<u64>(within / z.pitch) + layout.height) * z.pitch <= z.length) {
+                    zeta = at;
+                    break;
+                }
+            }
         if (zeta == zeta_buffers.end() || !zeta->second.drawn) return false;
-        if (!zeta_current.count(stage.offset)) {
+        if (!zeta_current.count(zeta->first)) {
             zeta_buffer &z = zeta->second;
             if (!coherence::source_check::unchanged(memory, gpu.memory_size, z.base, z.length, z.stamp, z.hash,
                                                     "zeta read")) {
@@ -667,9 +681,8 @@ void NVxx_host_renderer::resolve_sampled_targets(NVxx::core &gpu, NVxx::render_b
                 ++zeta_epoch;
                 return false;
             }
-            zeta_current.insert(stage.offset);
+            zeta_current.insert(zeta->first);
         }
-        const NVxx::texture_layout layout = NVxx::layout_of(stage);
         // A 32-bit color format reads its words; linear Y16 (35h) reads their halves.
         return layout.linear && !layout.cube && (NVxx::texel_bytes(color) == 4 || color == 0x35) &&
                layout.pitch == zeta->second.pitch;
