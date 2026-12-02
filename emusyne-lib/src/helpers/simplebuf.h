@@ -18,6 +18,9 @@ struct simplebuf8 {
     void release();
     void steal(simplebuf8 &o);
     [[nodiscard]] bool is_mapped() const { return map_base != nullptr; }
+    // Told after a file mapping goes, with its address and length: a resident VM that mapped the
+    // memory lets it go too (EL1 sets it).
+    static inline void (*after_unmap)(void *address, size_t bytes) = nullptr;
     u8 *ptr{};
     size_t sz{};
     u32 mask{};

@@ -148,6 +148,8 @@ if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND BUILD_TESTIN
         add_executable(el1-vcpus-wake-smoke src/el1_vcpus_wake_smoke.cpp)
         emusyne_enable_el1(el1-vcpus-wake-smoke)
         add_executable(el1-unowned-memory-smoke src/el1_unowned_memory_smoke.cpp)
+        target_link_libraries(el1-unowned-memory-smoke PRIVATE emusyne-lib)
+        target_include_directories(el1-unowned-memory-smoke PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
         emusyne_enable_el1(el1-unowned-memory-smoke)
         if(BUILD_TESTING)
             add_test(NAME el1-vcpus COMMAND el1-vcpus-smoke)

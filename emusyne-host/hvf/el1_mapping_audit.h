@@ -18,6 +18,9 @@ bool shared_identity_range(uint64_t address, size_t bytes, bool writable);
 bool bound(uint64_t ipa, size_t bytes, hv_memory_flags_t needed);
 // The VM destroyed: its stage-2 bindings go.
 void reset();
+// Memory left the process: the identity views of it (the memory, or a copy of it) leave the VM.
+// From any thread. Returns the bytes unmapped.
+size_t unmap_identity(uint64_t address, size_t bytes);
 hv_return_t map(void *host, uint64_t ipa, size_t bytes, hv_memory_flags_t flags,
                 const char *purpose, bool *policy_rejected = nullptr);
 }

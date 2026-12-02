@@ -15,6 +15,7 @@
 #endif
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <mutex>
 
 namespace el1::mapping_audit {
 namespace {
@@ -25,8 +26,12 @@ FILE *journal{};
 bool failed{};
 bool run_checkpoint_current{};
 #endif
-struct binding { uintptr_t host; uint64_t ipa; size_t bytes; hv_memory_flags_t flags; };
+// identity: the binding is the identity view of host memory at its own address (ipa), the memory
+// itself or a copy of it (identity-copy); it goes when that memory leaves the process.
+struct binding { uintptr_t host; uint64_t ipa; size_t bytes; hv_memory_flags_t flags; bool identity; };
 std::vector<binding> bindings;
+// Bindings change from the vCPUs' threads and from any thread that unmaps memory (unmap_identity).
+std::recursive_mutex bindings_lock;
 const char *backing_rejection(uintptr_t host, size_t bytes, hv_memory_flags_t flags) {
     const uintptr_t end = host + bytes;
     while (host < end) {
@@ -213,10 +218,34 @@ bool inventory_safe_for_vm() {
     return initialized && inventory_safe;
 }
 
-void reset() { bindings.clear(); }
+void reset() {
+    const std::lock_guard held(bindings_lock);
+    bindings.clear();
+}
+
+size_t unmap_identity(uint64_t address, size_t bytes) {
+    if (!bytes || address + bytes < address) return 0;
+    const uint64_t end = address + bytes;
+    const std::lock_guard held(bindings_lock);
+    size_t unmapped = 0;
+    std::vector<binding> kept;
+    kept.reserve(bindings.size() + 2);
+    for (const binding &b : bindings) {
+        const uint64_t b_end = b.ipa + b.bytes;
+        if (!b.identity || b_end <= address || b.ipa >= end) { kept.push_back(b); continue; }
+        const uint64_t lo = std::max<uint64_t>(address, b.ipa), hi = std::min<uint64_t>(end, b_end);
+        if (hv_vm_unmap(lo, hi - lo) != HV_SUCCESS) { kept.push_back(b); continue; }
+        unmapped += hi - lo;
+        if (b.ipa < lo) kept.push_back({b.host, b.ipa, lo - b.ipa, b.flags, true});
+        if (hi < b_end) kept.push_back({b.host + (hi - b.ipa), hi, b_end - hi, b.flags, true});
+    }
+    bindings = std::move(kept);
+    return unmapped;
+}
 
 bool shared_identity_range(uint64_t address, size_t bytes, bool writable) {
     if (!bytes || address + bytes < address) return false;
+    const std::lock_guard held(bindings_lock);
     const uint64_t end = address + bytes;
     while (address < end) {
         bool found = false;
@@ -234,6 +263,7 @@ bool shared_identity_range(uint64_t address, size_t bytes, bool writable) {
 
 bool bound(uint64_t ipa, size_t bytes, hv_memory_flags_t needed) {
     if (!bytes || ipa + bytes < ipa) return false;
+    const std::lock_guard held(bindings_lock);
     const uint64_t end = ipa + bytes;
     while (ipa < end) {
         bool found = false;
@@ -268,6 +298,7 @@ hv_return_t map(void *pointer, uint64_t ipa, size_t bytes, hv_memory_flags_t fla
     else if (!(flags & HV_MEMORY_READ) || (flags & ~(HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC)))
         reason = "permissions";
     if (!reason) reason = backing_rejection(host, bytes, flags);
+    const std::lock_guard held(bindings_lock);
     for (const auto &b : bindings) {
         if (reason) break;
         if (ipa >= b.ipa && bytes <= b.bytes && ipa - b.ipa <= b.bytes - bytes &&
@@ -287,7 +318,8 @@ hv_return_t map(void *pointer, uint64_t ipa, size_t bytes, hv_memory_flags_t fla
     if (!record("map-result", host, ipa, bytes, result)) return HV_ERROR;
 #endif
     if (policy_rejected) *policy_rejected = false;
-    if (result == HV_SUCCESS) bindings.push_back({host, ipa, bytes, flags});
+    if (result == HV_SUCCESS)
+        bindings.push_back({host, ipa, bytes, flags, std::strncmp(purpose, "identity", 8) == 0});
     return result;
 }
 }

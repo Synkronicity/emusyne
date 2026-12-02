@@ -11,10 +11,15 @@ bool capture_images_and_files();
 bool capture_thread();
 bool capture_environment();
 bool add(void *address, size_t bytes);
-// Memory made after the inventory that its rules would have owned, adopted at a guest's first
-// touch: a regular file's mapping (the whole region, as at startup), or one page of the system
-// allocator's (an ordinary read-write region libmalloc tagged as one it keeps).
+// A file mapped after the inventory, adopted at a guest's first touch: a regular file's mapping, the
+// whole region, as at startup (its vnode's, so a temporary file unlinked at once counts). Every way a
+// file mapping leaves the process is seen (forget): the process's own through simplebuf8, the
+// guest's as its system calls. The system allocator's memory is not adopted: libmalloc can give a
+// region back where no one sees it, and the VM would keep the old pages.
 bool adopt(uint64_t address);
+// The range left the process (unmapped, or mapped over): it is no longer the VM's. True when any of
+// it was.
+bool forget(uint64_t address, size_t bytes);
 void *reserve(size_t bytes, uint64_t preferred);
 std::vector<span> intersections(uint64_t address, size_t bytes);
 bool contains(uint64_t address, size_t bytes);

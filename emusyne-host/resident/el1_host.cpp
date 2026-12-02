@@ -260,4 +260,5 @@ const char *abandoned_reason() { return nullptr; }
     std::fflush(stdout);
     std::_Exit(status);
 }
+void forget_memory(void *, size_t) {}
 } // namespace el1

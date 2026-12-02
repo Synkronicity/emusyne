@@ -190,6 +190,7 @@ void simplebuf8::release()
         if (map_h0) CloseHandle(static_cast<HANDLE>(map_h0));
 #else
         munmap(map_base, map_len);
+        if (after_unmap) after_unmap(map_base, map_len);
         if (map_fd >= 0) {
             if (map_locked) flock(map_fd, LOCK_UN);
             close(map_fd);

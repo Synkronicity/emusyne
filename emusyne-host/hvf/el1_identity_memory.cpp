@@ -203,21 +203,33 @@ bool adopt(uint64_t address) {
     if (!(info.protection & VM_PROT_READ) ||
         info.flags & (VM_REGION_FLAG_JIT_ENABLED | VM_REGION_FLAG_TPRO_ENABLED)) return false;
     if (info.external_pager) {
-        char path[PROC_PIDPATHINFO_MAXSIZE]{};
-        struct stat st{};
-        if (proc_regionfilename(getpid(), address, path, sizeof path) <= 0 || stat(path, &st) ||
-            !S_ISREG(st.st_mode)) return false;
+        // The region's own vnode: a disc image's temporary file is unlinked as soon as it is mapped.
+        proc_regionwithpathinfo region{};
+        if (proc_pidinfo(getpid(), PROC_PIDREGIONPATHINFO, address, &region, sizeof region) != sizeof region ||
+            region.prp_prinfo.pri_address > address ||
+            address - region.prp_prinfo.pri_address >= region.prp_prinfo.pri_size ||
+            !S_ISREG(region.prp_vip.vip_vi.vi_stat.vst_mode)) return false;
         return add(reinterpret_cast<void *>(start), bytes);
     }
-    // Large blocks have a region each, returned when freed: those stay out.
-    switch (info.user_tag) {
-    case VM_MEMORY_MALLOC: case VM_MEMORY_MALLOC_SMALL: case VM_MEMORY_MALLOC_TINY:
-    case VM_MEMORY_MALLOC_NANO: case VM_MEMORY_MALLOC_MEDIUM: break;
-    default: return false;
+    return false;
+}
+
+bool forget(uint64_t address, size_t bytes) {
+    if (!bytes || address + bytes < address) return false;
+    const uint64_t end = address + bytes;
+    std::lock_guard lock(owned_lock);
+    bool any = false;
+    std::vector<span> kept;
+    kept.reserve(owned.size() + 1);
+    for (const span s : owned) {
+        const uint64_t s_end = s.address + s.bytes;
+        if (s_end <= address || s.address >= end) { kept.push_back(s); continue; }
+        any = true;
+        if (s.address < address) kept.push_back({s.address, address - s.address});
+        if (s_end > end) kept.push_back({end, s_end - end});
     }
-    if (info.protection != (VM_PROT_READ | VM_PROT_WRITE)) return false;
-    const auto granule = static_cast<uint64_t>(getpagesize());
-    return add(reinterpret_cast<void *>(address & ~(granule - 1)), granule);
+    if (any) owned = std::move(kept);
+    return any;
 }
 
 bool capture_startup() {
@@ -315,6 +327,7 @@ bool capture_thread() { return false; }
 bool capture_environment() { return false; }
 bool add(void *, size_t) { return false; }
 bool adopt(uint64_t) { return false; }
+bool forget(uint64_t, size_t) { return false; }
 void *reserve(size_t, uint64_t) { return nullptr; }
 std::vector<span> snapshot() { return {}; }
 void restore(std::vector<span>) {}
