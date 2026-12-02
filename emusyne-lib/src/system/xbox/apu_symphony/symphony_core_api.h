@@ -40,6 +40,7 @@ bool symphony_apu_mmio_write(SymphonyCoreState *s, uint32_t offset, uint8_t widt
 bool symphony_apu_irq_level(const SymphonyCoreState *s);
 uint32_t symphony_apu_ists(const SymphonyCoreState *s);
 bool symphony_apu_se_running(const SymphonyCoreState *s);
+bool symphony_apu_fe_halted(const SymphonyCoreState *s);
 uint32_t symphony_apu_xcntmode(const SymphonyCoreState *s);
 void symphony_apu_advance_xgscnt(SymphonyCoreState *s, uint32_t samples);
 bool symphony_apu_get_fifo0_ranges(const SymphonyCoreState *s,

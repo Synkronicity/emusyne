@@ -177,7 +177,9 @@ bool adapter::read_fast(u32 offset, u8 width, u32 &value) const noexcept {
 }
 
 bool adapter::write_fast(u32 offset, u8 width, u32 value) noexcept {
-    if (!core_ || offset < 0x20000u || offset >= 0x22000u) return false;
+    // Route FE_CONTROL PIO methods (0x20000..0x20007) through the locked path
+    // so FECTL HALTED -> FREE_RUNNING transitions wake apu_thread immediately.
+    if (!core_ || offset < 0x20008u || offset >= 0x22000u) return false;
     if (width != 1u && width != 2u && width != 4u) return false;
     if (fe_write_ring_.push(offset, width, value)) {
         perf_fe_queued_.fetch_add(1u, std::memory_order_relaxed);
@@ -256,6 +258,7 @@ bool adapter::read(u32 offset, u8 width, u32 &value) {
 bool adapter::write(u32 offset, u8 width, u32 value) {
     if (!core_) return false;
     ++perf_lock_writes_;
+    const bool was_fe_halted = symphony_apu_fe_halted(core_);
     drain_fe_writes();
     const bool was_running = symphony_apu_se_running(core_);
     const bool ok = symphony_apu_mmio_write(core_, offset, width, value);
@@ -270,6 +273,7 @@ bool adapter::write(u32 offset, u8 width, u32 value) {
         irq_level_ = now_irq;
         if (board_) board_->apu_irq_changed();
     }
+    const bool unhalted_fe = was_fe_halted && !symphony_apu_fe_halted(core_);
     if (!was_running && symphony_apu_se_running(core_) && board_) {
         const u64 now = board_->now();
         sample_ticks_ = now;
@@ -288,6 +292,9 @@ bool adapter::write(u32 offset, u8 width, u32 value) {
             board_->schedule_deadline(board_->apu_deadline());
             board_->cpu.refresh_scheduler_deadline();
         }
+    } else if (unhalted_fe && board_ && board_->apu_host.thread.enabled) {
+        board_->apu_publish_horizon(board_->now());
+        board_->apu_kick();
     }
     return ok;
 }

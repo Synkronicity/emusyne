@@ -354,6 +354,17 @@ bool symphony_apu_se_running(const SymphonyCoreState *s)
     return xcntmode != NV_PAPU_SECTL_XCNTMODE_OFF;
 }
 
+bool symphony_apu_fe_halted(const SymphonyCoreState *s)
+{
+    if (!s) {
+        return false;
+    }
+
+    uint32_t fectl = qatomic_read(&s->apu.regs[NV_PAPU_FECTL]);
+    return GET_MASK(fectl, NV_PAPU_FECTL_FEMETHMODE) ==
+           NV_PAPU_FECTL_FEMETHMODE_HALTED;
+}
+
 uint32_t symphony_apu_xcntmode(const SymphonyCoreState *s)
 {
     if (!s) {
@@ -459,9 +470,8 @@ void symphony_apu_step_subframe(SymphonyCoreState *s, float out_ch6[32][6])
     float (*dst_ch6)[6] = out_ch6 ? out_ch6 : local_ch6;
 
     /* Voices render normally in FREE_RUNNING and TRAPPED modes; only HALTED
-     * holds the VP while the SE clock and GP/EP DSPs keep running. */
-    if ((s->apu.regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE) !=
-        NV_PAPU_FECTL_FEMETHMODE_HALTED) {
+     * (after apu_hold_frame() expires) holds the VP while SE and GP/EP run. */
+    if (!symphony_apu_fe_halted(s)) {
         mcpx_apu_vp_frame(&s->apu, mixbins);
     }
     mcpx_apu_dsp_frame_f32(&s->apu, mixbins, dst_ch6);

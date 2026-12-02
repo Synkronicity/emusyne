@@ -878,10 +878,14 @@ static void mcpx_apu_dsp_frame_internal(MCPXAPUState *d,
 #ifdef EMUSYNE_SYMPHONY_BUILD
     if (use_boot_fifo0) {
         /* During the BIOS boot animation (before any game unresets EP), GP
-         * synthesizes the complete stereo master output into GP Output FIFO 0. */
+         * synthesizes the complete stereo master output into GP Output FIFO 0.
+         * Only pop when a full 32-sample subframe is buffered so partial startup
+         * bursts never inject mid-subframe zero-padding or shift phase. */
         float fifo_peak = 0.0f;
+        bool has_full_subframe =
+            (uint16_t)(d->gp_fifo0_w - d->gp_fifo0_r) >= NUM_SAMPLES_PER_FRAME;
         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-            if (d->gp_fifo0_r != d->gp_fifo0_w) {
+            if (has_full_subframe) {
                 uint16_t src = d->gp_fifo0_r & 511u;
                 float sl = d->gp_fifo0_tap[src][0];
                 float sr = d->gp_fifo0_tap[src][1];

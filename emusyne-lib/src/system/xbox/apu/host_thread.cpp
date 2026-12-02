@@ -283,11 +283,14 @@ void core::apu_thread_main() {
 // A driver halts the front end to edit the voice lists, which holds the voices.
 // On hardware that is microseconds of the CPU's time.
 bool core::apu_hold_frame(u64 step) {
-    if (use_symphony_apu) return false;
     auto &apu_thread = apu_host.thread;
     auto &hold = apu_thread.hold;
     // Not a trap: a driver can take many milliseconds to answer one, and the voices render on through it.
-    const bool halted = (__atomic_load_n(&apu.front_end.control, __ATOMIC_ACQUIRE) & APU::reg::fe_method_mode) == APU::reg::fe_halted;
+    u32 sym_fectl = 0;
+    const bool halted = use_symphony_apu
+        ? (symphony_apu.read(0x1100u, 4u, sym_fectl) &&
+           (sym_fectl & APU::reg::fe_method_mode) == APU::reg::fe_halted)
+        : (__atomic_load_n(&apu.front_end.control, __ATOMIC_ACQUIRE) & APU::reg::fe_method_mode) == APU::reg::fe_halted;
     const auto end_hold = [&] {
         if (!hold.began) return;
         hold.holding.store(false, std::memory_order_relaxed);
@@ -298,11 +301,13 @@ bool core::apu_hold_frame(u64 step) {
         hold.spent = false;
         return false;
     }
-    if (!hold.limit_ms || hold.spent || !dynamic.enabled || apu.se_control != 0x0f) {
+    const u64 frame_due = apu_frame_deadline();
+    const bool se_off = use_symphony_apu ? (frame_due >= 0x7fffffffffffffffULL) : (apu.se_control != 0x0f);
+    if (!hold.limit_ms || hold.spent || !dynamic.enabled || !dynamic.host.counter || se_off) {
         end_hold();
         return false;
     }
-    if (step < apu_frame_deadline()) return false;
+    if (step < frame_due) return false;
     const u64 now = dynamic.host.counter();
     if (!hold.began) {
         hold.began = now;
