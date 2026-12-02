@@ -144,6 +144,24 @@ bool core::handle(const message &m, char *why, size_t why_size) {
             queue_reply(reply);
             return true;
         }
+        case 0x07: {
+            // "query temperature sensors" (the Xenon emulator's SMC_QUERY_TEMP_SENS): four readings,
+            // CPU, GPU, eDRAM and chassis (its order), each 8.8 fixed point in degrees, little-endian as
+            // libxenon's xenon_smc_query_sensors reads them (buf[1] | buf[2] << 8, over 256). The
+            // readings are the Xenon emulator's, from Free60's wiki, which it logs as 241Bh, 2FA4h,
+            // 2C24h, 262Ch: about 36, 48, 44 and 38 degrees (owner's decision, 2026-12-02). No
+            // sensor is modelled: they never change.
+            static constexpr u16 readings[4] = {0x241b, 0x2fa4, 0x2c24, 0x262c};
+            message reply{0x07};
+            for (u32 i = 0; i < 4; ++i) {
+                reply[1 + 2 * i] = static_cast<u8>(readings[i]);
+                reply[2 + 2 * i] = static_cast<u8>(readings[i] >> 8);
+            }
+            report_unmodelled("xbox360 SMC", "temperatures (07h): fixed readings, the Xenon emulator's (about 36, 48, 44, 38 degrees)");
+            print_message("->", reply);
+            queue_reply(reply);
+            return true;
+        }
         case 0x0a: {
             // "request tray state" (Free60's SMC page; its example reply 0A 60). The Xenon
             // emulator (documentation only) names the states: 60h open, 61h open requested, 62h
