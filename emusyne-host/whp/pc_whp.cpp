@@ -29,7 +29,7 @@
 #include <cstring>
 #include "helpers/test_env.h"
 
-// The x86 board is x86_resident_board.inc; this file is WHP's own part of it.
+// The x86 board is x86_board.inc (its x86-64 section); this file is WHP's own part of it.
 namespace whp {
 bool install_unwind_service();
 bool prepare_vm();
@@ -104,7 +104,7 @@ inline void note_nm_from_para() {}
 inline void note_nm_own(uint64_t) {}
 }
 
-#include "x86_resident_board.inc"
+#include "x86_board.inc"
 
 namespace {
 uint64_t ram_write_log_entries{};

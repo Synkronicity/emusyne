@@ -27,7 +27,7 @@
 #include <sys/mman.h>
 #include "helpers/test_env.h"
 
-// The x86 board is x86_resident_board.inc; this file is KVM's own part of it.
+// The x86 board is x86_board.inc (its x86-64 section); this file is KVM's own part of it.
 namespace kvm {
 bool prepare_vm();
 namespace {
@@ -115,7 +115,7 @@ inline void note_nm_from_para() { nm_from_para++; } // TEMP: less nm_own below, 
 }
 }
 
-#include "x86_resident_board.inc"
+#include "x86_board.inc"
 
 namespace {
 void report_xbox_timing() {
