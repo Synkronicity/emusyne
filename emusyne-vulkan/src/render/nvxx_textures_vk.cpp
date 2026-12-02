@@ -383,6 +383,7 @@ void NVxx_renderer::make_texture_decode() {
     };
     y16_words = samples(VK_FORMAT_R16_UNORM) && samples(VK_FORMAT_R16_SNORM) && test_env("NVXX_Y16_BYTES") == nullptr;
     if (const char *value = test_env("NVXX_TEXTURE_GPU"); value && std::atoi(value) == 0) texture_gpu = false;
+    decode_blocks = test_env("NVXX_DECODE_BLOCKS") != nullptr;
     if (!staging_ring.buffer || !decode_ring.buffer) return;
     decode_shader = load_shader(nvxx_texture_spv, sizeof nvxx_texture_spv);
     std::array<VkDescriptorSetLayoutBinding, 2> bindings{};
@@ -579,7 +580,8 @@ void NVxx_renderer::stage_textures(const NVxx::render_batch &batch) {
         const auto found = textures.find(image.key);
         if (found == textures.end()) continue;
         gpu_texture &texture = found->second;
-        if (texture.view || texture.undecodable || texture.source.empty() || texture.staged_bytes) continue;
+        if (texture.view || texture.undecodable || texture.source.empty() || texture.staged_bytes || texture.uncomposed)
+            continue;
         NVxx::graphics::tex_stage_t stage{};
         stage.offset = image.key.offset;
         stage.format = image.key.format;
@@ -664,6 +666,7 @@ void NVxx_renderer::apply_textures(NVxx::render_batch &batch) {
             continue;
         }
         texture.source = std::move(image.bytes);
+        texture.uncomposed = std::find(composing.unread.begin(), composing.unread.end(), image.key) != composing.unread.end();
     }
 }
 
@@ -678,9 +681,8 @@ NVxx_renderer::gpu_texture *NVxx_renderer::get_texture(const NVxx::graphics::tex
             (depth_bits && ((stage.filter >> 24) & 15) != 1 ? 128u : 0u) | // a shadow map's MAG filter is not nearest
             (layout.volume ? 16u | (stage.format >> 28) << 16 : 0u), // a volume's log2 depth
         color};
-    if (!(stage.control0 & (1u << 30)) || !width || !height ||
-        width > 4096 || height > 4096)
-        return &white_texture;
+    // find_unread_textures foresees which stages come to memory below; the two choose alike.
+    if (samples_white(stage, layout)) return &white_texture;
 
     if (depth_bits) {
         depth_target *depth = find_depth_target(stage.offset, width, height);
@@ -772,7 +774,6 @@ NVxx_renderer::gpu_texture *NVxx_renderer::get_texture(const NVxx::graphics::tex
         report_unmodelled("NVxx renderer", "texture memory shorter than its layout (colour format)", color);
         return fail();
     }
-    static const bool decode_blocks = test_env("NVXX_DECODE_BLOCKS") != nullptr;
     if (layout.block && ctx->texture_compression_bc && !signed_channels && !decode_blocks) {
         gpu_texture made = make_block_texture(layout, texture.source.data());
         if (!made.view) return fail();

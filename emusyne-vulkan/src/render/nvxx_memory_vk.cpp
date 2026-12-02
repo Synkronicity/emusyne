@@ -232,12 +232,23 @@ void NVxx_renderer::apply_overlays(NVxx::render_batch &batch) {
             if (hidden) overlays.erase(overlays.begin() + static_cast<std::ptrdiff_t>(i));
         }
     };
-    for (auto &target : batch.targets)
+    for (auto &target : batch.targets) {
+        // A target with no memory read has nothing to compose into.
+        if (target.memory.empty()) target.overlays.clear();
         if (!target.overlays.empty()) uncovered(target.overlays, target.memory_base, target.memory.size());
+    }
     for (auto &image : batch.textures)
         if (!image.overlays.empty()) uncovered(image.overlays, image.base, image.bytes.size());
+    // The textures no draw reads from memory keep memory as it is (with overlay_check, composed only to be compared).
+    std::vector<u8> unread(batch.textures.size()), signed_reads(batch.textures.size());
+    find_unread_textures(batch, unread, signed_reads);
+    for (size_t i = 0; i < batch.textures.size(); ++i) {
+        if (!unread[i]) continue;
+        composing.unread.push_back(batch.textures[i].key);
+        if (!overlay_check) batch.textures[i].overlays.clear();
+    }
     std::vector<u8> target_on_gpu(batch.targets.size()), texture_on_gpu(batch.textures.size());
-    if (overlay_gpu && overlay_pipeline) compose_overlays(batch, target_on_gpu, texture_on_gpu);
+    if (overlay_gpu && overlay_pipeline) compose_overlays(batch, target_on_gpu, texture_on_gpu, signed_reads);
     std::vector<std::vector<u8>> cpu_targets(overlay_check ? batch.targets.size() : 0),
         cpu_textures(overlay_check ? batch.textures.size() : 0);
     struct cpu_memory {
@@ -255,8 +266,20 @@ void NVxx_renderer::apply_overlays(NVxx::render_batch &batch) {
     for (size_t i = 0; i < batch.textures.size(); ++i) {
         auto &image = batch.textures[i];
         if (image.overlays.empty()) continue;
-        if (!texture_on_gpu[i]) on_cpu.push_back({&image.bytes, image.base, &image.overlays});
-        else if (overlay_check) on_cpu.push_back({&(cpu_textures[i] = image.bytes), image.base, &image.overlays});
+        if (!texture_on_gpu[i]) {
+            // A texture whose image does not depend on its memory, or one no draw reads, takes no targets' pixels.
+            NVxx::graphics::tex_stage_t stage{};
+            stage.offset = image.key.offset;
+            stage.format = image.key.format;
+            stage.control1 = image.key.control1;
+            stage.image_rect = image.key.image_rect;
+            if (unread[i] || composed_image_of(NVxx::layout_of(stage), image.bytes.size(), signed_reads[i]) ==
+                                 composed_image::none)
+                continue;
+            on_cpu.push_back({&image.bytes, image.base, &image.overlays});
+        } else if (overlay_check) {
+            on_cpu.push_back({&(cpu_textures[i] = image.bytes), image.base, &image.overlays});
+        }
     }
     NVxx::render_batch read{};
     for (const auto &memory : on_cpu)
@@ -308,6 +331,15 @@ void NVxx_renderer::apply_overlays(NVxx::render_batch &batch) {
     };
     for (const auto &memory : on_cpu) store_over(*memory.bytes, memory.at, *memory.overlays);
     if (overlay_check && composing.made.buffer) check_composed(batch, cpu_targets, cpu_textures);
+    // Checked, an unread texture's image goes: the batch takes its memory as it is.
+    for (size_t i = 0; i < batch.textures.size() && overlay_check; ++i) {
+        if (!unread[i] || !texture_on_gpu[i]) continue;
+        const auto made = std::find_if(composing.textures.begin(), composing.textures.end(),
+                                       [&](const auto &composed) { return composed.first == batch.textures[i].key; });
+        if (made == composing.textures.end()) continue;
+        if (made->second.image || made->second.view) defer_destroy([this, old = made->second]() mutable { destroy_texture(old); });
+        composing.textures.erase(made);
+    }
     for (size_t i = 0; i < batch.targets.size(); ++i) {
         auto &target = batch.targets[i];
         target.overlays.clear();
@@ -334,6 +366,12 @@ void NVxx_renderer::dispatch_overlay(VkCommandBuffer command, const overlay_push
     vkCmdDispatch(command, (width + 63) / 64, height, 1);
 }
 
+// push.count words, 65536 to a row of the dispatch (nvxx_overlay.comp invocation()).
+void NVxx_renderer::dispatch_overlay_words(VkCommandBuffer command, const overlay_push &push) {
+    vkCmdPushConstants(command, overlay_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+    vkCmdDispatch(command, (std::min(push.count, 65536u) + 63) / 64, (push.count + 65535) / 65536, 1);
+}
+
 static void overlay_barrier(VkCommandBuffer command, VkPipelineStageFlags from, VkAccessFlags written,
                             VkPipelineStageFlags to, VkAccessFlags used) {
     VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -342,28 +380,117 @@ static void overlay_barrier(VkCommandBuffer command, VkPipelineStageFlags from, 
     vkCmdPipelineBarrier(command, from, to, 0, 1, &barrier, 0, nullptr, 0, nullptr);
 }
 
-bool NVxx_renderer::compose_overlays(NVxx::render_batch &batch, std::vector<u8> &target_on_gpu,
-                                     std::vector<u8> &texture_on_gpu) {
-    using source_t = NVxx::render_batch::overlay_source;
-    const auto read_surface = [&](const NVxx::graphics::surface_t &state) -> gpu_surface * {
-        gpu_surface *surface = find_surface(state);
-        return surface ? latest_alias(surface) : nullptr;
-    };
-    const auto storable = [&](const std::vector<source_t> &overlays, u64 at) {
-        for (const auto &source : overlays) {
-            const gpu_surface *held = find_surface(source.state);
-            const gpu_surface *read = held ? latest_alias(const_cast<gpu_surface *>(held)) : nullptr;
-            if (!read || !read->color) return false;
-            // B8 and G8B8 targets compose on the CPU.
-            const u32 bytes = surface_pixel_bytes(held->format);
-            if ((bytes != 2 && bytes != 4) || NVxx::narrow_target(held->format) ||
-                NVxx::surface_bytes(source.state.format) != bytes)
-                return false;
-            if (((source.base - at) & 3) != 0) return false;
-            if (source.state.type == 2 ? bytes == 2 && read->width < 2 : (source.state.pitch & 3) != 0) return false;
+// A draw stage reads its texture from memory (get_texture) unless it is switched off, of no size or larger than 4096
+// texels a side, of a depth format, or samples the image of the target drawn last at its offset (sampled_surface).
+// Ahead of the draws that target is known only when a target is drawn there already, none of its layout is made anew
+// larger for the batch (its image then undrawn), and it and every target the batch may load, draw or clear there
+// before the stage are targets the texture's format reads (Group S Challenge reads its B8 shadow masks as 13h and 1Fh
+// textures). signed_reads gives the textures some stage reads from memory with signed channels (FILTER bits 31:28).
+void NVxx_renderer::find_unread_textures(const NVxx::render_batch &batch, std::vector<u8> &unread,
+                                         std::vector<u8> &signed_reads) {
+    std::unordered_map<NVxx::texture_key, size_t, NVxx::texture_key_hash> overlaid;
+    for (size_t i = 0; i < batch.textures.size(); ++i)
+        if (!batch.textures[i].overlays.empty()) {
+            unread[i] = 1;
+            overlaid.emplace(batch.textures[i].key, i);
         }
-        return true;
+    if (overlaid.empty()) return;
+    // The targets' formats (SET_SURFACE_FORMAT bits 3:0) at each offset: all the batch may hold there, and those that
+    // may be the newest there when a stage reads.
+    struct targets_at {
+        bool sure{};
+        u16 every{}, newest{};
     };
+    const auto bit = [](u32 format) { return static_cast<u16>(1u << (format & 0xf)); };
+    std::unordered_map<u32, targets_at> at;
+    for (const auto &[key, index] : overlaid) at.try_emplace(key.offset);
+    for (const auto &[key, surface] : surfaces)
+        if (const auto found = at.find(surface.color_offset); found != at.end()) found->second.every |= bit(surface.format);
+    std::vector<const NVxx::graphics::surface_t *> states;
+    for (const auto &target : batch.targets) {
+        if (const auto found = at.find(target.state.color_offset); found != at.end()) {
+            found->second.every |= bit(target.state.format);
+            found->second.newest |= bit(target.state.format);
+        }
+        states.push_back(&target.state);
+    }
+    for (const auto &command : batch.commands) {
+        if (std::holds_alternative<NVxx::graphics::report_capture_t>(command)) continue;
+        const auto &state = NVxx::command_surface(command);
+        if (const auto found = at.find(state.color_offset); found != at.end()) found->second.every |= bit(state.format);
+        states.push_back(&state);
+    }
+    for (auto &[offset, there] : at) {
+        const gpu_surface *latest = latest_drawn(offset);
+        if (!latest) continue;
+        there.newest |= bit(latest->format);
+        there.sure = std::none_of(states.begin(), states.end(), [&](const NVxx::graphics::surface_t *state) {
+            return state->color_offset == offset && state->pitch == latest->pitch &&
+                   NVxx::target_format(state->format) == NVxx::target_format(latest->format) &&
+                   (NVxx::surface_width(*state) > latest->width || NVxx::surface_height(*state) > latest->height);
+        });
+    }
+    for (size_t i = 0; i < batch.commands.size(); ++i) {
+        const auto &command = batch.commands[i];
+        if (std::holds_alternative<NVxx::graphics::report_capture_t>(command)) continue;
+        if (const auto *draw = std::get_if<NVxx::graphics::draw_capture_t>(&command)) {
+            const u8 sampled = batch.sampled_targets.empty() ? 0xff : batch.sampled_targets[i];
+            for (u32 n = 0; n < 4; ++n) {
+                const auto &stage = draw->stages[n];
+                const auto found = overlaid.find(NVxx::texture_key_of(stage));
+                if (found == overlaid.end()) continue;
+                const NVxx::texture_layout layout = NVxx::layout_of(stage);
+                if (samples_white(stage, layout) || NVxx::depth_texture_bits(layout.color)) continue;
+                const targets_at &there = at[stage.offset];
+                bool target = ((sampled >> n) & 1) && there.sure;
+                for (u32 format = 0; format < 16 && target; ++format)
+                    if (((there.newest >> format) & 1) && !NVxx::texture_reads_target(layout.color, format)) target = false;
+                if (target) continue;
+                unread[found->second] = 0;
+                if (stage.filter >> 28) signed_reads[found->second] = 1;
+            }
+        }
+        // The command's own target, and with a clear the targets of other formats over its bytes.
+        const auto &state = NVxx::command_surface(command);
+        if (const auto found = at.find(state.color_offset); found != at.end()) {
+            found->second.newest |= bit(state.format);
+            if (std::holds_alternative<NVxx::graphics::clear_capture_t>(command)) found->second.newest |= found->second.every;
+        }
+    }
+}
+
+NVxx_renderer::composed_image NVxx_renderer::composed_image_of(const NVxx::texture_layout &layout, size_t bytes,
+                                                               bool signed_read) const {
+    const u32 color = layout.color;
+    if (NVxx::depth_texture_bits(color) || !layout.width || !layout.height || layout.width > 4096 || layout.height > 4096)
+        return composed_image::none;
+    if (layout.volume ? !layout.depth || layout.depth > 512 || bytes < layout.face_bytes
+                      : bytes < layout.face_bytes * layout.faces)
+        return composed_image::none;
+    switch (color) {
+        case 0x0b:
+            return composed_image::cpu;
+        case 0x0c: case 0x0e: case 0x0f:
+            // Read with signed channels, S3TC is decoded (get_texture).
+            return !layout.volume && ctx->texture_compression_bc && !signed_read && !decode_blocks ? composed_image::blocks
+                                                                                                   : composed_image::texels;
+        case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07: case 0x10: case 0x11:
+        case 0x12: case 0x13: case 0x17: case 0x19: case 0x1a: case 0x1b: case 0x1c: case 0x1d: case 0x1e: case 0x1f:
+        case 0x20: case 0x24: case 0x25: case 0x27: case 0x28: case 0x29: case 0x32: case 0x35: case 0x3a: case 0x3b:
+        case 0x3c: case 0x3f: case 0x40: case 0x41:
+            break;
+        default:
+            return composed_image::none;
+    }
+    // A linear texture's rows hold its texels, 4:2:2 its pairs.
+    const u32 width = color == 0x24 || color == 0x25 ? (layout.width + 1) & ~1u : layout.width;
+    if (layout.linear && layout.pitch < width * NVxx::texel_bytes(color)) return composed_image::none;
+    return !layout.volume && texel_words(color) ? composed_image::words : composed_image::texels;
+}
+
+bool NVxx_renderer::compose_overlays(NVxx::render_batch &batch, std::vector<u8> &target_on_gpu,
+                                     std::vector<u8> &texture_on_gpu, const std::vector<u8> &signed_reads) {
+    using source_t = NVxx::render_batch::overlay_source;
     struct consumer {
         bool texture{};
         size_t index{};
@@ -372,68 +499,78 @@ bool NVxx_renderer::compose_overlays(NVxx::render_batch &batch, std::vector<u8> 
         const std::vector<source_t> *overlays{};
         u32 memory_word{}, output_word{}, order{};
         NVxx::texture_layout layout{};
+        composed_image image{};
         gpu_texture made{};
     };
     std::vector<consumer> consumers;
     for (size_t i = 0; i < batch.targets.size(); ++i) {
         const auto &target = batch.targets[i];
-        const u32 bytes = NVxx::surface_bytes(target.state.format);
-        if (target.overlays.empty() || target.memory.empty() || (bytes != 2 && bytes != 4) ||
-            NVxx::narrow_target(target.state.format) || !storable(target.overlays, target.memory_base))
-            continue;
+        if (target.overlays.empty() || target.memory.empty()) continue;
         consumers.push_back({false, i, target.memory_base, &target.memory, &target.overlays});
     }
     for (size_t i = 0; i < batch.textures.size(); ++i) {
         const auto &image = batch.textures[i];
-        if (image.overlays.empty() || !storable(image.overlays, image.base)) continue;
+        if (image.overlays.empty()) continue;
         NVxx::graphics::tex_stage_t stage{};
         stage.offset = image.key.offset;
         stage.format = image.key.format;
         stage.control1 = image.key.control1;
         stage.image_rect = image.key.image_rect;
         const NVxx::texture_layout layout = NVxx::layout_of(stage);
-        if (layout.volume || !layout.width || !layout.height || layout.width > 4096 || layout.height > 4096 ||
-            image.bytes.size() < layout.face_bytes * layout.faces ||
-            (layout.linear && layout.pitch < layout.width * layout.texel))
-            continue;
+        const composed_image kind = composed_image_of(layout, image.bytes.size(), signed_reads[i]);
+        if (kind == composed_image::none || kind == composed_image::cpu) continue;
         u8 byte_of[4]{};
-        switch (layout.color) {
-            case 0x06: case 0x07: case 0x3a: case 0x3b: case 0x3c:
-            case 0x12: case 0x1e: case 0x3f: case 0x40: case 0x41:
-                if (!NVxx::texel_byte_order(layout.color, byte_of)) continue;
-                break;
-            case 0x02: case 0x03: case 0x04: case 0x05: case 0x10: case 0x11: case 0x1c: case 0x1d:
-                break;
-            default:
-                continue;
-        }
+        NVxx::texel_byte_order(layout.color, byte_of);
         consumer made{true, i, image.base, &image.bytes, &image.overlays};
         made.layout = layout;
-        made.order = static_cast<u32>(byte_of[0]) | static_cast<u32>(byte_of[1]) << 8 | static_cast<u32>(byte_of[2]) << 16 | static_cast<u32>(byte_of[3]) << 24;
-        made.made = make_texture_image(layout.width, layout.height, layout.faces, layout.levels, 0);
+        made.image = kind;
+        made.order = static_cast<u32>(byte_of[0]) | static_cast<u32>(byte_of[1]) << 8 | static_cast<u32>(byte_of[2]) << 16 |
+                     static_cast<u32>(byte_of[3]) << 24;
+        const VkFormat format = kind == composed_image::words ? VK_FORMAT_R16_UNORM
+                                : kind != composed_image::blocks ? VK_FORMAT_R8G8B8A8_UNORM
+                                : layout.color == 0x0c ? VK_FORMAT_BC1_RGBA_UNORM_BLOCK
+                                : layout.color == 0x0e ? VK_FORMAT_BC2_UNORM_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
+        made.made = layout.volume ? make_texture_image(layout.width, layout.height, 1, layout.levels, layout.depth)
+                                  : make_texture_image(layout.width, layout.height, layout.faces, layout.levels, 0, format);
         if (!made.made.image) continue;
+        made.made.blocks = kind == composed_image::blocks;
         consumers.push_back(std::move(made));
     }
     if (consumers.empty()) return false;
+    // The targets read as read_targets reads them: one the renderer does not hold is made, its image blank.
+    for (size_t c = 0; c < consumers.size(); ++c)
+        for (const auto &source : *consumers[c].overlays)
+            if (!find_surface(source.state)) get_surface(source.state);
+    const auto read_surface = [&](const NVxx::graphics::surface_t &state) -> gpu_surface * {
+        gpu_surface *surface = find_surface(state);
+        return surface && surface->color ? latest_alias(surface) : nullptr;
+    };
+    // Each memory starts at 16 bytes, S3TC's blocks copied from it to their image.
     u64 words = 0;
     for (auto &c : consumers) {
         c.memory_word = static_cast<u32>(words);
-        words += (c.bytes->size() + 3) / 4;
+        words += ((c.bytes->size() + 15) & ~static_cast<size_t>(15)) / 4;
     }
     std::vector<std::pair<gpu_surface *, u32>> images;
     for (const auto &c : consumers)
         for (const auto &source : *c.overlays) {
             gpu_surface *read = read_surface(source.state);
-            if (std::none_of(images.begin(), images.end(), [&](const auto &image) { return image.first == read; })) {
+            if (read && std::none_of(images.begin(), images.end(), [&](const auto &image) { return image.first == read; })) {
                 images.push_back({read, static_cast<u32>(words)});
                 words += static_cast<u64>(read->width) * read->height;
             }
         }
+    const auto texels_of = [](const NVxx::texture_layout &layout) {
+        u64 texels = 0;
+        for (u32 level = 0; level < layout.levels; ++level)
+            texels += static_cast<u64>(std::max(layout.width >> level, 1u)) * std::max(layout.height >> level, 1u) *
+                      std::max(layout.depth >> level, 1u);
+        return texels * layout.faces;
+    };
     for (auto &c : consumers) {
-        if (!c.texture) continue;
+        if (!c.texture || c.image == composed_image::blocks) continue;
         c.output_word = static_cast<u32>(words);
-        for (u32 level = 0; level < c.layout.levels; ++level)
-            words += static_cast<u64>(std::max(c.layout.width >> level, 1u)) * std::max(c.layout.height >> level, 1u) * c.layout.faces;
+        words += c.image == composed_image::words ? (texels_of(c.layout) + 1) / 2 : texels_of(c.layout);
     }
     const auto drop_textures = [&] {
         for (auto &c : consumers)
@@ -482,7 +619,7 @@ bool NVxx_renderer::compose_overlays(NVxx::render_batch &batch, std::vector<u8> 
     for (const auto &c : consumers) {
         const size_t length = c.bytes->size();
         std::memcpy(mapped + static_cast<size_t>(c.memory_word) * 4, c.bytes->data(), length);
-        std::memset(mapped + static_cast<size_t>(c.memory_word) * 4 + length, 0, ((length + 3) & ~static_cast<size_t>(3)) - length);
+        std::memset(mapped + static_cast<size_t>(c.memory_word) * 4 + length, 0, ((length + 15) & ~static_cast<size_t>(15)) - length);
     }
     vmaFlushAllocation(allocator, static_cast<VmaAllocation>(made_buffer.allocation), 0, size);
 
@@ -516,12 +653,11 @@ bool NVxx_renderer::compose_overlays(NVxx::render_batch &batch, std::vector<u8> 
             const gpu_surface *read = read_surface(source.state);
             const size_t n = static_cast<size_t>(std::find_if(images.begin(), images.end(),
                                                  [&](const auto &image) { return image.first == read; }) - images.begin());
-            if (!copied[n]) continue;
+            if (!read || !copied[n]) continue;
             const u64 length = NVxx::surface_span(source.state, read->width, read->height);
-            if (!length || source.base + length > source.memory_size || source.base >= c.at + bytes ||
-                source.base + length <= c.at)
-                continue;
-            const u32 pixel_bytes = NVxx::surface_bytes(source.state.format);
+            if (!length || source.base + length > source.memory_size) continue;
+            const u64 from = std::max(source.base, c.at), to = std::min(source.base + length, c.at + bytes);
+            if (from >= to) continue;
             overlay_push push{};
             push.mode = 0;
             push.memory = c.memory_word;
@@ -539,50 +675,62 @@ bool NVxx_renderer::compose_overlays(NVxx::render_batch &batch, std::vector<u8> 
                 push.mask_x = masks.x;
                 push.mask_y = masks.y;
             }
-            push.groups = pixel_bytes == 4 ? read->width : (read->width + 1) / 2;
-            dispatch_overlay(command, push, push.groups, push.height);
+            push.first = static_cast<u32>((from - c.at) / 4);
+            push.count = static_cast<u32>((to - c.at + 3) / 4) - push.first;
+            dispatch_overlay_words(command, push);
             after_compute();
         }
     }
     bool decoded = false;
     for (auto &c : consumers) {
         if (!c.texture) continue;
-        u32 out = c.output_word;
-        for (u32 face = 0; face < c.layout.faces; ++face) {
-            u32 read = static_cast<u32>(c.layout.face_bytes * face);
-            for (u32 level = 0; level < c.layout.levels; ++level) {
-                const u32 w = std::max(c.layout.width >> level, 1u), h = std::max(c.layout.height >> level, 1u);
-                overlay_push push{};
-                push.mode = 2;
-                push.memory = c.memory_word;
-                push.memory_bytes = static_cast<u32>(c.bytes->size());
-                push.base = static_cast<i32>(read);
-                push.pixels = out;
-                push.width = w;
-                push.height = h;
-                push.pitch = c.layout.pitch;
-                push.format = c.layout.color;
-                push.flags = c.layout.linear ? 0u : 2u;
-                const NVxx::swizzle_masks masks = NVxx::swizzle_for(w, h);
-                push.mask_x = masks.x;
-                push.mask_y = masks.y;
-                push.order = c.order;
-                dispatch_overlay(command, push, w, h);
-                read += static_cast<u32>(c.layout.level_bytes(level));
-                out += w * h;
-            }
-        }
         decoded = true;
+        if (c.image == composed_image::blocks) continue;
+        overlay_push push{};
+        push.mode = 2;
+        push.memory = c.memory_word;
+        push.memory_bytes = static_cast<u32>(c.bytes->size());
+        push.pixels = c.output_word;
+        push.width = c.layout.width;
+        push.height = c.layout.height;
+        push.depth = c.layout.volume ? c.layout.depth : 1;
+        push.levels = c.layout.levels;
+        push.faces = c.layout.faces;
+        push.face_bytes = static_cast<u32>(c.layout.face_bytes);
+        push.pitch = c.layout.pitch;
+        push.format = c.layout.color;
+        push.flags = (c.layout.linear ? 1u : 0u) | (c.layout.volume ? 2u : 0u) | (c.image == composed_image::words ? 4u : 0u);
+        push.order = c.order;
+        const u64 texels = texels_of(c.layout);
+        push.count = static_cast<u32>(c.image == composed_image::words ? (texels + 1) / 2 : texels);
+        dispatch_overlay_words(command, push);
     }
     if (decoded) {
         overlay_barrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
         for (auto &c : consumers) {
             if (!c.texture) continue;
+            std::vector<VkBufferImageCopy> copies;
+            if (c.image == composed_image::blocks) {
+                for (u32 face = 0; face < c.layout.faces; ++face) {
+                    VkDeviceSize offset = static_cast<VkDeviceSize>(c.memory_word) * 4 + c.layout.face_bytes * face;
+                    for (u32 level = 0; level < c.layout.levels; ++level) {
+                        VkBufferImageCopy copy{};
+                        copy.bufferOffset = offset;
+                        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, face, 1};
+                        copy.imageExtent = {std::max(c.layout.width >> level, 1u), std::max(c.layout.height >> level, 1u), 1};
+                        copies.push_back(copy);
+                        offset += c.layout.level_bytes(level);
+                    }
+                }
+            } else {
+                copies = texture_copies(c.layout.width, c.layout.height, c.layout.volume ? 1 : c.layout.faces,
+                                        c.layout.levels, c.layout.volume ? c.layout.depth : 0,
+                                        static_cast<VkDeviceSize>(c.output_word) * 4,
+                                        c.image == composed_image::words ? 2 : 4);
+            }
             image_barrier(command, c.made.image, VK_IMAGE_ASPECT_COLOR_BIT, c.made.layout,
                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-            const std::vector<VkBufferImageCopy> copies = texture_copies(
-                c.layout.width, c.layout.height, c.layout.faces, c.layout.levels, 0, static_cast<VkDeviceSize>(c.output_word) * 4);
             vkCmdCopyBufferToImage(command, buffer, c.made.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                    static_cast<u32>(copies.size()), copies.data());
             image_barrier(command, c.made.image, VK_IMAGE_ASPECT_COLOR_BIT, c.made.layout,
@@ -596,7 +744,7 @@ bool NVxx_renderer::compose_overlays(NVxx::render_batch &batch, std::vector<u8> 
     for (auto &c : consumers) {
         if (c.texture) {
             texture_on_gpu[c.index] = 1;
-            composing.texture_words.push_back({c.index, c.memory_word, c.output_word});
+            composing.texture_words.push_back({c.index, c.memory_word, c.output_word, c.image});
             composing.textures.push_back({batch.textures[c.index].key, std::exchange(c.made, gpu_texture{})});
         } else {
             target_on_gpu[c.index] = 1;
@@ -750,14 +898,18 @@ void NVxx_renderer::release_compose() {
     for (const auto &composed : composing.targets) release_set(composed.set);
     for (const auto &load : composing.loads) release_buffer(load.made);
     auto textures = std::move(composing.textures);
+    auto unread = std::move(composing.unread);
     composing = {};
     composing.textures = std::move(textures);
+    composing.unread = std::move(unread);
 }
 
 void NVxx_renderer::drop_composed_textures() {
     for (auto &[key, texture] : composing.textures)
         if (texture.image || texture.view) defer_destroy([this, old = texture]() mutable { destroy_texture(old); });
     composing.textures.clear();
+    if (overlay_check) check_unread_textures();
+    composing.unread.clear();
 }
 
 static void overlay_compare(const char *what, u32 address, const u8 *cpu, const u8 *gpu, size_t bytes, u64 &checked,
@@ -796,20 +948,41 @@ void NVxx_renderer::check_composed(NVxx::render_batch &batch, std::vector<std::v
         stage.control1 = image.key.control1;
         stage.image_rect = image.key.image_rect;
         const NVxx::texture_layout layout = NVxx::layout_of(stage);
+        // S3TC's blocks go to their image as memory holds them.
+        if (composed.image == composed_image::blocks) continue;
+        const u32 texel = composed.image == composed_image::words ? 2 : 4;
         size_t out = static_cast<size_t>(composed.output_word) * 4;
         for (u32 face = 0; face < layout.faces; ++face) {
             size_t read = layout.face_bytes * face;
             for (u32 level = 0; level < layout.levels; ++level) {
                 const u32 w = std::max(layout.width >> level, 1u), h = std::max(layout.height >> level, 1u);
-                std::vector<u8> pixels(static_cast<size_t>(w) * h * 4);
-                if (NVxx::decode_texels(layout.color, layout.linear, layout.pitch, bytes.data() + read, w, h, nullptr, 0,
-                                        pixels.data()))
+                const u32 d = layout.volume ? std::max(layout.depth >> level, 1u) : 1;
+                std::vector<u8> pixels(static_cast<size_t>(w) * h * d * texel);
+                const u8 *const from = bytes.data() + read;
+                const bool decoded =
+                    layout.volume ? NVxx::decode_volume_texels(layout.color, from, w, h, d, nullptr, 0, pixels.data())
+                    : texel == 2  ? NVxx::decode_y16_words(layout.linear, layout.pitch, from, w, h, pixels.data())
+                                  : NVxx::decode_texels(layout.color, layout.linear, layout.pitch, from, w, h, nullptr, 0,
+                                                        pixels.data());
+                if (decoded)
                     overlay_compare("texture texels", image.key.offset, pixels.data(), gpu + out, pixels.size(), overlay_checked,
                                     overlay_mismatches);
                 read += layout.level_bytes(level);
                 out += pixels.size();
             }
         }
+    }
+}
+
+// The textures the batch was not to read from memory: a draw that did made an image of the memory (get_texture).
+void NVxx_renderer::check_unread_textures() {
+    for (const NVxx::texture_key &key : composing.unread) {
+        ++overlay_checked;
+        const auto found = textures.find(key);
+        if (found == textures.end() || (!found->second.view && !found->second.undecodable)) continue;
+        if (++overlay_mismatches <= 32)
+            std::fprintf(stderr, "\n[overlay-check] texture %08x (format %02x) read from memory, its targets not composed in\n",
+                         key.offset, (key.format >> 8) & 0xff);
     }
 }
 

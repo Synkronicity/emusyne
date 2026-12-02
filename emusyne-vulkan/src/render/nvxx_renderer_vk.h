@@ -901,6 +901,7 @@ private:
     static u32 rgba_from_surface(u32 format, u32 value);
     static u32 surface_pixel_bytes(u32 format);
     gpu_surface *find_color_surface(u32 address, u32 width = 0, u32 height = 0);
+    gpu_surface *latest_drawn(u32 offset);
     gpu_surface *sampled_surface(const NVxx::graphics::tex_stage_t &stage);
     void mark_brought(const NVxx::render_batch &batch, gpu_surface &surface);
     u64 draw_serial{};
@@ -932,7 +933,14 @@ private:
         bool staged_on_gpu{};
         bool undecodable{};
         bool blocks{};
+        // Memory without the targets drawn over it composed in: no draw of its batch reads it (find_unread_textures).
+        bool uncomposed{};
     };
+    // A stage switched off (CONTROL0 bit 30), of no size or larger than 4096 texels a side samples white.
+    static bool samples_white(const NVxx::graphics::tex_stage_t &stage, const NVxx::texture_layout &layout) {
+        return !(stage.control0 & (1u << 30)) || !layout.width || !layout.height || layout.width > 4096 ||
+               layout.height > 4096;
+    }
     gpu_texture *get_texture(const NVxx::graphics::tex_stage_t &stage, draw_state_gpu &state, u32 slot,
                              bool sampled);
     gpu_texture *decode_volume(gpu_texture &texture, const NVxx::texture_layout &layout,
@@ -958,6 +966,8 @@ private:
     // Y16 (32h, 35h) as R16 images of its words, where the device has them (make_texture_decode).
     bool y16_words{};
     bool texel_words(u32 color) const { return y16_words && (color == 0x32 || color == 0x35); }
+    // S3TC decoded to R8G8B8A8 where the device samples BC images too (test_env NVXX_DECODE_BLOCKS).
+    bool decode_blocks{};
     // The sampler a texture stage's WRAP, FILTER and CONTROL0 LOD clamps describe.
     VkSampler get_sampler(const NVxx::graphics::tex_stage_t &stage);
     // A border colour the device's samplers cannot give: all but transparent black, opaque black
@@ -1196,8 +1206,14 @@ private:
     struct overlay_push {
         u32 mode, memory, memory_bytes;
         i32 base;
-        u32 pixels, width, height, pitch, format, flags, mask_x, mask_y, groups, rows, order;
+        u32 pixels, width, height, pitch, format, flags, mask_x, mask_y, first, count, rows, order, depth, levels, faces,
+            face_bytes;
     };
+    // How a texture's image is made from its composed memory, as get_texture makes it from the bytes: none when it
+    // samples white whatever the memory holds, an I8 texture's palette looked up on the CPU, R8G8B8A8 texels, Y16's
+    // words, or S3TC's blocks as they are.
+    enum class composed_image : u8 { none, cpu, texels, words, blocks };
+    composed_image composed_image_of(const NVxx::texture_layout &layout, size_t bytes, bool signed_read) const;
     struct composed_target {
         size_t target{};
         u32 memory_word{}, memory_bytes{};
@@ -1211,6 +1227,7 @@ private:
     struct composed_texture {
         size_t texture{};
         u32 memory_word{}, output_word{};
+        composed_image image{};
     };
     struct overlay_compose {
         compose_buffer made;
@@ -1219,6 +1236,7 @@ private:
         std::vector<composed_load> loads;
         std::vector<composed_texture> texture_words;
         std::vector<std::pair<NVxx::texture_key, gpu_texture>> textures;
+        std::vector<NVxx::texture_key> unread;
     } composing;
     // A driver allocates and frees a buffer this large in the kernel, a millisecond and more.
     static constexpr VkDeviceSize spare_compose_bytes = static_cast<VkDeviceSize>(96) << 20;
@@ -1226,14 +1244,18 @@ private:
     bool take_compose_buffer(VkDeviceSize bytes, bool load, compose_buffer &made);
     void keep_compose_buffer(const compose_buffer &made);
     gpu_surface *find_surface(const NVxx::graphics::surface_t &state);
-    bool compose_overlays(NVxx::render_batch &batch, std::vector<u8> &target_on_gpu, std::vector<u8> &texture_on_gpu);
+    void find_unread_textures(const NVxx::render_batch &batch, std::vector<u8> &unread, std::vector<u8> &signed_reads);
+    bool compose_overlays(NVxx::render_batch &batch, std::vector<u8> &target_on_gpu, std::vector<u8> &texture_on_gpu,
+                          const std::vector<u8> &signed_reads);
     bool load_composed_target(size_t index, const NVxx::render_batch::target &target, gpu_surface &surface,
                               composed_target &composed, VkCommandBuffer &loads);
     void check_composed(NVxx::render_batch &batch, std::vector<std::vector<u8>> &cpu_targets,
                         const std::vector<std::vector<u8>> &cpu_textures);
     void check_composed_loads(NVxx::render_batch &batch);
+    void check_unread_textures();
     void release_compose();
     void drop_composed_textures();
     void dispatch_overlay(VkCommandBuffer command, const overlay_push &push, u32 width, u32 height);
+    void dispatch_overlay_words(VkCommandBuffer command, const overlay_push &push);
 };
 #endif
