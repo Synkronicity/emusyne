@@ -28,14 +28,29 @@ static i32 protect_memory(void *address, size_t bytes, i32 prot) {
 #endif
 }
 
-static i32 unmap_memory(void *address, size_t bytes) {
-    if (g_backing.backend.unmap)
-        return g_backing.backend.unmap(g_backing.backend.opaque, address, bytes);
+// The host's own unmap: the mapping and its address space go back to the host.
+static i32 unmap_host(void *address, size_t bytes) {
 #if defined(_WIN32)
     return win32::unmap(address, bytes);
 #else
     return ::munmap(address, bytes);
 #endif
+}
+
+static i32 unmap_memory(void *address, size_t bytes) {
+    if (g_backing.backend.unmap)
+        return g_backing.backend.unmap(g_backing.backend.opaque, address, bytes);
+    return unmap_host(address, bytes);
+}
+
+// What setup and allocate_context mapped or reserved, given back for good: a backend still installed
+// unmaps the VM's view of it (a resident backend keeps the host's reservation), then the host's own
+// unmap returns the memory and the address space. Frontends remove the backend before a machine's
+// teardown; this makes the teardown give everything back either way.
+static i32 release_memory(void *address, size_t bytes) {
+    if (!g_backing.backend.unmap) return unmap_host(address, bytes);
+    const i32 vm = g_backing.backend.unmap(g_backing.backend.opaque, address, bytes);
+    return unmap_host(address, bytes) | vm;
 }
 
 static void close_backing(i32 fd) {
