@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Lay out the files a first Xbox 360 boot needs, from J-Runner with Extras' package.
 
-usage: x360_inputs.py PACKAGE.zip OUT [--board xenon] [--any-version]
+usage: x360_inputs.py PACKAGE.zip OUT [--board xenon] [--dash 1888] [--any-version]
 
 PACKAGE.zip is J-Runner-with-Extras.zip, release V3.4.0 r8, downloaded by hand (the notes give
 the address). Nothing in it is run. Into OUT go:
 
   package/...      the board's XeLL boot images, XeLL itself, its SMC image and SMC config
   nand.bin         a whole 16 MB flash as xeBuild lays one out: the board's zero-paired JTAG image,
-                   then xeBuild's donor smc_config in the config blocks (x360_nand.py full)
+                   then xeBuild's donor smc_config in the config blocks (x360_nand.py full). With
+                   --dash 1888, a launch console's flash instead: CB, CD and CE 1888 (CE from the
+                   JTAG image, its own salt and padding kept), no update slot, the JTAG image's SMC
+                   and keyvault, the donor smc_config, and xeBuild's 1888 file system (fsdata, but
+                   for launch.xex, a homebrew DashLaunch stand-in) in the flash file system
   key_1bl.bin      the 1BL key, read out of the package's xeBuild/options.ini
   pubkey_1bl.bin   the boot ROM's RSA public key, found from the signatures of the package's CFs
   cpu_key.txt      the fixed, well-formed CPU key every image built here shares
@@ -43,13 +47,47 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def wanted(board, names):
+def wanted(board, names, dash=None):
     upper, title = board.upper(), board.capitalize()
     fixed = [f'common/xell-images/glitch2/{upper}.ecc', f'common/xell-images/jtag/{board}.bin',
              f'xeBuild/data/{upper}_CLEAN.bin', f'xeBuild/Donor Files/smc_config/{title}.bin',
              'xeBuild/data/xell-1f.bin', 'xeBuild/data/xell-2f.bin', 'xeBuild/data/xell-gggggg.bin',
              'common/cdxell/CD', 'common/cdxell/CDjasper', 'common/cdxell/CDRGH2']
+    if dash:
+        fixed += [f'xeBuild/common/cb_{dash}.bin', f'xeBuild/common/cd_{dash}.bin']
+        fixed += sorted(n for n in names if n.startswith(f'xeBuild/{dash}/fsdata/') and not n.endswith('/'))
     return [name for name in fixed if name in names]
+
+
+# A launch dashboard's files that are not Microsoft's: xeBuild's DashLaunch stand-in.
+NOT_SYSTEM_FILES = ('launch.xex',)
+
+
+def launch_flash(out, board, dash, jtag, donor):
+    """nand.bin as a launch console's: CB, CD and CE of `dash`, no update slot, and its file system."""
+    parts = os.path.join(out, 'jtag')
+    code, report = run(['extract', jtag, parts, '--key-1bl', '@' + os.path.join(out, 'key_1bl.bin')])
+    if code:
+        print(report, end='')
+        return code
+    common = os.path.join(out, 'package', 'xeBuild', 'common')
+    boot = os.path.join(out, f'boot{dash}.bin')
+    # CE as the JTAG image stores it: CD's hash of CE covers its salt and its padding to 16 bytes.
+    code, report = run(['build', boot, '--key-1bl', '@' + os.path.join(out, 'key_1bl.bin'),
+                        '--cb', os.path.join(common, f'cb_{dash}.bin'), '--cd', os.path.join(common, f'cd_{dash}.bin'),
+                        '--ce', os.path.join(parts, 'ce.dec.bin'), '--smc', os.path.join(parts, 'smc.dec.bin'),
+                        '--kv', os.path.join(parts, 'kv.enc.bin'), '--meta', '0'])
+    if code:
+        print(report, end='')
+        return code
+    argv = ['full', os.path.join(out, 'nand.bin'), boot, '--smc-config', donor,
+            '--fs', os.path.join(out, 'package', 'xeBuild', dash, 'fsdata')]
+    for name in NOT_SYSTEM_FILES:
+        argv += ['--skip', name]
+    code, report = run(argv)
+    print(report, end='')
+    os.remove(boot)
+    return code
 
 
 def key_1bl(package):
@@ -105,6 +143,8 @@ def main(argv=None):
     parser.add_argument('package')
     parser.add_argument('out')
     parser.add_argument('--board', default='xenon', choices=BOARDS)
+    parser.add_argument('--dash', choices=('1888',),
+                        help="a launch console's flash: the base kernel and xeBuild's file system of that version")
     parser.add_argument('--any-version', action='store_true',
                         help='go on even if the package is not the release this was written against')
     args = parser.parse_args(argv)
@@ -118,7 +158,7 @@ def main(argv=None):
     os.makedirs(out, exist_ok=True)
     with zipfile.ZipFile(args.package) as package:
         names = set(package.namelist())
-        files = wanted(args.board, names)
+        files = wanted(args.board, names, args.dash)
         for name in files:
             package.extract(name, os.path.join(out, 'package'))
         with open(os.path.join(out, 'key_1bl.bin'), 'wb') as f:
@@ -141,7 +181,11 @@ def main(argv=None):
     # The JTAG image's chain is stock and zero-paired, so it boots as it is with the CPU key unused.
     jtag = os.path.join(out, 'package', 'common', 'xell-images', 'jtag', args.board + '.bin')
     donor = os.path.join(out, 'package', 'xeBuild', 'Donor Files', 'smc_config', args.board.capitalize() + '.bin')
-    if os.path.exists(jtag) and os.path.exists(donor):
+    if args.dash and os.path.exists(jtag) and os.path.exists(donor):
+        code = launch_flash(out, args.board, args.dash, jtag, donor)
+        if code:
+            return code
+    elif os.path.exists(jtag) and os.path.exists(donor):
         code, report = run(['full', os.path.join(out, 'nand.bin'), jtag, '--smc-config', donor])
         if code:
             print(report, end='')

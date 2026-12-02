@@ -84,13 +84,14 @@ struct core {
         // kernel reads its whole configuration space (0x801093D8), checks the IDs, and keeps the
         // revision as the GPU's (0x80109444): alone for a 5811, device << 16 | revision otherwise.
         // Its every use compares that word with 0x58200000 or 0x58200002, so on a 5811 no
-        // revision is told from another. The Xenon emulator's table gives revision 0x02 on a Xenon
-        // board, and its dump of a Jasper's space class 0x038000 (a display controller); its Xenon
-        // entry's device, 5801, is not the one the kernel checks for, so the table is unchecked there.
-        // Its other registers: the Jasper's space (XENOS_JASPER_SPACE); the 4532 kernel reads them all
-        // there and uses none.
-        {0, 2, 0, "Xenos GPU", {0x1414, 0x5811, true}, false, false, 0x03800002,
-         "the Xenon emulator's table (revision) and its Jasper dump (class): unchecked on a Xenon; the 4532 kernel tells no 5811 revision from another",
+        // revision is told from another. The 1888 kernel reads the whole space too (0x800DE5F8) and
+        // takes fatal error E78, an unsupported GPU, on a revision below 0x11 (0x800DE6A4). No source
+        // gives a Xenon's: 0x11, the lowest 1888 takes, is assumed (a decision, 2026-12-02). (The
+        // Xenon emulator's table gave 0x02, unchecked, which 1888 refuses.) The class, 0x038000 (a
+        // display controller), is the Xenon emulator's dump of a Jasper's space. Its other registers:
+        // that Jasper's space (XENOS_JASPER_SPACE); the 4532 kernel reads them all there and uses none.
+        {0, 2, 0, "Xenos GPU", {0x1414, 0x5811, true}, false, false, 0x03800011,
+         "revision 0x11 assumed (the lowest the 1888 kernel takes; no source gives a Xenon's), the class from a Jasper dump",
          &XENOS_JASPER_SPACE, "a Jasper's Xenos, read at 0xD0010000 (quoted by the Xenon emulator): unchecked on a Xenon"},
         // libxenon's addresses (ata.c, usbmain.c); pci.ids' IDs.
         {1, 1, 0, "SATA (DVD)", {0x1414, 0x5802, true}},
