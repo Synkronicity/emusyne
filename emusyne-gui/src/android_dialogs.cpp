@@ -6,6 +6,11 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <dlfcn.h>
+#include <signal.h>
+#include <ucontext.h>
+#include <unistd.h>
+#include <unwind.h>
 #include "tinyfiledialogs.h"
 
 namespace {
@@ -47,6 +52,64 @@ std::string file_name(const char *path) {
     const char *slash = std::strrchr(path, '/');
     return slash ? slash + 1 : path;
 }
+}
+
+namespace {
+// A fatal signal's report goes straight to the log file: stderr reaches it through a pipe and a thread that
+// die with the process.
+int crash_fd = -1;
+struct sigaction crash_old[32];
+
+void crash_put(const char *text) {
+    if (crash_fd >= 0) (void)!write(crash_fd, text, std::strlen(text));
+}
+
+void crash_frame(uintptr_t pc) {
+    char line[320];
+    Dl_info info{};
+    if (pc && dladdr(reinterpret_cast<void *>(pc), &info) && info.dli_fname) {
+        const char *slash = std::strrchr(info.dli_fname, '/');
+        std::snprintf(line, sizeof line, "  %s+0x%zx %s\n",
+                      slash ? slash + 1 : info.dli_fname, static_cast<size_t>(pc - reinterpret_cast<uintptr_t>(info.dli_fbase)),
+                      info.dli_sname ? info.dli_sname : "");
+    } else {
+        std::snprintf(line, sizeof line, "  0x%zx\n", static_cast<size_t>(pc));
+    }
+    crash_put(line);
+}
+
+_Unwind_Reason_Code crash_unwind(_Unwind_Context *context, void *count) {
+    crash_frame(_Unwind_GetIP(context));
+    return ++*static_cast<int *>(count) < 40 ? _URC_NO_REASON : _URC_END_OF_STACK;
+}
+
+void on_fatal_signal(int signal, siginfo_t *info, void *context) {
+    char line[200];
+    std::snprintf(line, sizeof line, "\n[crash] signal %d (code %d) at %p in thread %d\n", signal, info->si_code,
+                  info->si_addr, static_cast<int>(gettid()));
+    crash_put(line);
+    const auto *uc = static_cast<const ucontext_t *>(context);
+    crash_put("[crash] pc, lr:\n");
+    crash_frame(static_cast<uintptr_t>(uc->uc_mcontext.pc));
+    crash_frame(static_cast<uintptr_t>(uc->uc_mcontext.regs[30]));
+    crash_put("[crash] stack:\n");
+    int count = 0;
+    _Unwind_Backtrace(crash_unwind, &count);
+    sigaction(signal, &crash_old[signal], nullptr);
+    // A fault returns to its instruction, which faults again under the old handler (the system's report);
+    // a signal sent (abort, kill) is sent again.
+    if (info->si_code <= 0) raise(signal);
+}
+}
+
+void android_crash_reporter(int log_fd) {
+    if (crash_fd >= 0 || log_fd < 0) return;
+    crash_fd = log_fd;
+    struct sigaction action{};
+    action.sa_sigaction = on_fatal_signal;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&action.sa_mask);
+    for (int signal : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP}) sigaction(signal, &action, &crash_old[signal]);
 }
 
 bool android_headset() {

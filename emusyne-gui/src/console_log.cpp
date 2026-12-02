@@ -26,6 +26,9 @@
 #include <unistd.h>
 #endif
 
+#if defined(__ANDROID__)
+void android_crash_reporter(int log_fd);
+#endif
 namespace fs = std::filesystem;
 
 namespace {
@@ -375,6 +378,9 @@ void console_log::open(const std::string &folder) {
         }
         s.file = open_log_file(now);
         if (s.file) std::setvbuf(s.file, nullptr, _IONBF, 0);
+#if defined(__ANDROID__)
+        if (s.file) android_crash_reporter(dup(fileno(s.file)));
+#endif
         if (!s.file) {
             message = "[log] cannot write " + now.string();
         } else {
