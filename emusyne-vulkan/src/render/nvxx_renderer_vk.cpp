@@ -3249,7 +3249,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
             }
             samplers[stage] = get_sampler(command.stages[stage]);
             if (NVxx::depth_texture_bits((command.stages[stage].format >> 8) & 0xff)) {
-                if (depth_target *source = find_depth_target(command.stages[stage].offset))
+                // The image get_texture samples: the one of the texture's size when the address has several.
+                const NVxx::texture_layout depth_layout = NVxx::layout_of(command.stages[stage]);
+                if (depth_target *source = find_depth_target(command.stages[stage].offset, depth_layout.width,
+                                                             depth_layout.height))
                     if (source->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                         end_pass();
                         image_barrier(command_buffer, source->image, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
