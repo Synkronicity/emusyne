@@ -309,6 +309,13 @@ void populate_core_options(jsm::systems which, std::vector<jsm_core_option> &out
             description.label.data());
         switch (description.kind) {
             case COK_boolean: option.kind = jsm_core_option::OPTION_BOOL; break;
+            case COK_integer:
+                option.kind = jsm_core_option::OPTION_INT;
+                if (description.has_integer_range) {
+                    option.min_value = static_cast<i32>(description.minimum_integer);
+                    option.max_value = static_cast<i32>(description.maximum_integer);
+                }
+                break;
             case COK_choice: option.kind = jsm_core_option::OPTION_ENUM; break;
             case COK_action: option.kind = jsm_core_option::OPTION_BUTTON; break;
         }

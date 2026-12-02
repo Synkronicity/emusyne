@@ -210,19 +210,25 @@ void DIAGNOSTICS::report_stuck_guest() {
     bus->gpu.read(0x600100, 4, crtc);
     fprintf(stderr, "[xbox-stuck]   GPU: PMC intr %08x enable %x; PFIFO %08x PGRAPH %08x PCRTC %08x\n", intr,
             intr_enable, fifo, graph, crtc);
-    fprintf(stderr, "[xbox-stuck]   APU: status %08x enable %08x, SE control %x, front end control %08x, samples %u; "
-            "SMBus status %02x pending %u\n", bus->apu.interrupt_status, bus->apu.interrupt_enable, bus->apu.se_control,
-            bus->apu.front_end.control, bus->apu.sample_counter, bus->smbus.io.status, static_cast<u32>(bus->smbus.io.pending));
-    for (const auto *dsp : {&bus->apu.gp, &bus->apu.ep}) {
-        const auto &cpu = dsp->cpu;
-        fprintf(stderr, "[xbox-stuck]   %s: reset %x, %s, pc %06x sr %06x sp %x, %s%s, stopped %u (word %06x), "
-                "instructions %llu, runs %llu, booted %.3f s ago, "
-                "observed %.3f s behind, bootstrap pending %u\n", dsp == &bus->apu.gp ? "GP" : "EP", dsp->reset_control,
-                cpu.booted ? "booted" : "not booted", cpu.pc, cpu.sr, cpu.sp, cpu.halted ? "halted" : "running",
-                cpu.frame_wait ? " (frame wait)" : "", static_cast<u32>(cpu.stopped), cpu.fault_word,
-                static_cast<unsigned long long>(cpu.instructions), static_cast<unsigned long long>(dsp->run_calls),
-                static_cast<f64>(static_cast<i64>(bus->now() - cpu.booted_at)) / static_cast<f64>(core::timing_hz),
-                static_cast<f64>(static_cast<i64>(bus->now() - cpu.observed_ticks)) / static_cast<f64>(core::timing_hz), static_cast<u32>(cpu.bootstrap_pending));
+    if (bus->use_symphony_apu) {
+        fprintf(stderr, "[xbox] APU backend: Symphony (IRQ %u); SMBus status %02x pending %u\n",
+                static_cast<u32>(bus->symphony_apu.irq()), bus->smbus.io.status,
+                static_cast<u32>(bus->smbus.io.pending));
+    } else {
+        fprintf(stderr, "[xbox-stuck]   APU: status %08x enable %08x, SE control %x, front end control %08x, samples %u; "
+                "SMBus status %02x pending %u\n", bus->apu.interrupt_status, bus->apu.interrupt_enable, bus->apu.se_control,
+                bus->apu.front_end.control, bus->apu.sample_counter, bus->smbus.io.status, static_cast<u32>(bus->smbus.io.pending));
+        for (const auto *dsp : {&bus->apu.gp, &bus->apu.ep}) {
+            const auto &cpu = dsp->cpu;
+            fprintf(stderr, "[xbox-stuck]   %s: reset %x, %s, pc %06x sr %06x sp %x, %s%s, stopped %u (word %06x), "
+                    "instructions %llu, runs %llu, booted %.3f s ago, "
+                    "observed %.3f s behind, bootstrap pending %u\n", dsp == &bus->apu.gp ? "GP" : "EP", dsp->reset_control,
+                    cpu.booted ? "booted" : "not booted", cpu.pc, cpu.sr, cpu.sp, cpu.halted ? "halted" : "running",
+                    cpu.frame_wait ? " (frame wait)" : "", static_cast<u32>(cpu.stopped), cpu.fault_word,
+                    static_cast<unsigned long long>(cpu.instructions), static_cast<unsigned long long>(dsp->run_calls),
+                    static_cast<f64>(static_cast<i64>(bus->now() - cpu.booted_at)) / static_cast<f64>(core::timing_hz),
+                    static_cast<f64>(static_cast<i64>(bus->now() - cpu.observed_ticks)) / static_cast<f64>(core::timing_hz), static_cast<u32>(cpu.bootstrap_pending));
+        }
     }
     for (u32 n = 0; n < bus->usb.size(); ++n)
         fprintf(stderr, "[xbox-stuck]   USB%u: control %08x status %08x enable %08x\n", n, bus->usb[n].control,

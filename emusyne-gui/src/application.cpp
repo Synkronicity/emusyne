@@ -6933,6 +6933,16 @@ static void render_core_option_row(jsm_core_option& opt, full_system* fsys,
             if (live && opt.consumer == COC_core && !opt.construct_only && fsys && fsys->sys)
                 fsys->sys->option_changed(opt.key, opt.value);
         }
+    } else if (opt.kind == jsm_core_option::OPTION_INT) {
+        float slider_w = ImGui::GetContentRegionAvail().x * 0.5f;
+        ImGui::SetNextItemWidth(slider_w > 80.0f ? slider_w : 80.0f);
+        int val = opt.value;
+        if (ImGui::SliderInt(opt.label, &val, opt.min_value, opt.max_value)) {
+            opt.value = std::clamp(val, opt.min_value, opt.max_value);
+            if (!opt.runtime_only) settings.set_core_option(ck, opt.key, opt.value);
+            if (live && opt.consumer == COC_core && !opt.construct_only && fsys && fsys->sys)
+                fsys->sys->option_changed(opt.key, opt.value);
+        }
     } else if (opt.kind == jsm_core_option::OPTION_STRING) {
         float input_w = ImGui::GetContentRegionAvail().x * 0.5f;
         ImGui::SetNextItemWidth(input_w > 80.0f ? input_w : 80.0f);

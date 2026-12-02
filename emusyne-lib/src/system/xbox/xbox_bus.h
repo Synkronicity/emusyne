@@ -39,6 +39,7 @@
 #include "apu/host.h"
 #include "apu/xbox_aci.h"
 #include "apu/xbox_apu.h"
+#include "apu_symphony/symphony_adapter.h"
 #include "gpu/xbox_gpu.h"
 #include "xbox_agp.h"
 #include "usb/xbox_controller.h"
@@ -143,6 +144,9 @@ struct core final : jsm_system {
     AUDIO::aci_pci_config aci_pci;
     AUDIO::apu_pci_config apu_pci;
     APU::core apu;
+    bool use_symphony_apu{false};
+    SYMPHONY::adapter symphony_apu;
+    void sync_symphony_eeprom();
     ACI::core aci;
     bool aci_memory_offset(u32 address, u32 width, u32 &offset) const;
     bool aci_io_offset(u16 port, u32 width, u32 &offset) const;
@@ -435,10 +439,11 @@ struct core final : jsm_system {
     void set_audio_ring(audio_output_ring *ring) override { audio_ring = ring; }
     void audio_rings_ready() override {
         audio_ring = pios.audio.audio_channel.ring;
-        attach_surround_tap();
+        if (!use_symphony_apu) attach_surround_tap();
     }
 
     void push_audio(f32 left, f32 right) {
+        if (use_symphony_apu || !audio_ring) return;
         if (audio_ring->channels == 2) {
             audio_ring->push(left, right);
             return;

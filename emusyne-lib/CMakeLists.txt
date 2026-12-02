@@ -77,6 +77,8 @@ set(SOURCE_LIST
         "src/system/xbox/apu/aci_dma.cpp"
         "src/system/xbox/apu/dsp_worker.cpp"
         "src/system/xbox/apu/xbox_apu.cpp"
+        "src/system/xbox/apu_symphony/symphony_adapter.h"
+        "src/system/xbox/apu_symphony/symphony_adapter.cpp"
         "src/system/xbox/apu/dsp/dsp_census.cpp"
         "src/system/xbox/apu/voice/voice_frame.cpp"
         "src/system/xbox/apu/dsp/dsp_dma_memory.cpp"
@@ -1356,7 +1358,7 @@ if(NOT (EMUSYNE_DREAMCAST OR CMAKE_SYSTEM_NAME STREQUAL "Dreamcast"))
     target_link_libraries(emusyne-lib PRIVATE emusyne-mir)
 endif()
 
-# --- Xemu Symphony MCPX APU (standalone pure-C11 static library: apu_symphony/) ------------------
+# --- Symphony MCPX APU (standalone pure-C11 static library: apu_symphony/) -----------------------
 if(EMUSYNE_XBOX_SELECTED AND NOT (EMUSYNE_DREAMCAST OR CMAKE_SYSTEM_NAME STREQUAL "Dreamcast"))
     add_library(emusyne-symphony-apu STATIC
             src/system/xbox/apu_symphony/symphony_core_entry.c

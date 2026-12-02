@@ -458,6 +458,11 @@
     {.id = {option_id}, .label = option_label, .kind = COK_boolean, \
         .default_integer = default_value, __VA_ARGS__}
 
+#define CT_CORE_OPTION_INTEGER(option_id, option_label, default_value, min_value, max_value, ...) \
+    {.id = {option_id}, .label = option_label, .kind = COK_integer, \
+        .default_integer = default_value, .has_integer_range = true, \
+        .minimum_integer = min_value, .maximum_integer = max_value, __VA_ARGS__}
+
 #define CT_CORE_OPTION_ACTION(option_id, option_label, ...) \
     {.id = {option_id}, .label = option_label, .kind = COK_action, \
         .persistent = false, .record = false, __VA_ARGS__}

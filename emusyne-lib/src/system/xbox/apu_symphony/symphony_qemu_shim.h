@@ -1,5 +1,5 @@
 /*
- * Emusyne - Pure ISO C99/C11 Compatibility Shim for Xemu Symphony MCPX Core
+ * Emusyne - Pure ISO C99/C11 Compatibility Shim for Symphony MCPX Core
  *
  * Replaces upstream host primitives with self-contained inline C99 helpers
  * under EMUSYNE_SYMPHONY_BUILD.

@@ -7,7 +7,7 @@
 namespace XBOX {
 namespace {
 constexpr u64 word_rate = 96'000;
-struct transfer { core &board; u8 stream; };
+struct transfer { core &board; u8 stream; bool suppress_symphony_aci{false}; };
 bool memory_read(void *opaque, u64 address, u8 *out, u32 size) {
     auto &t = *static_cast<transfer *>(opaque);
     auto &b = t.board;
@@ -17,7 +17,7 @@ bool memory_read(void *opaque, u64 address, u8 *out, u32 size) {
         const u32 physical = b.ram_backing_address(static_cast<u32>(address));
         const u32 count = std::min(size, 4096 - (static_cast<u32>(address) & 4095));
         if (physical > core::ram_size - count) return false;
-        if (samples && b.dsp_output_unread(t.stream, physical, count)) std::memset(out, 0, count);
+        if (samples && !b.use_symphony_apu && b.dsp_output_unread(t.stream, physical, count)) std::memset(out, 0, count);
         else {
             b.apu_settle(physical, count, false);
             std::memcpy(out, b.ram_data() + physical, count);
@@ -44,8 +44,14 @@ void output_words(void *opaque, const i16 *samples, u32 count) {
             out.left = samples[n];
             out.have_left = true;
         } else {
-            if (t.stream == ACI::core::pcm_out && b.audio_ring && !b.apu_host.aci_apu_fed && !b.dsps_off)
-                b.push_audio(static_cast<f32>(out.left) / 32768.0f, static_cast<f32>(samples[n]) / 32768.0f);
+            if (t.stream == ACI::core::pcm_out) {
+                const f32 l = static_cast<f32>(out.left) / 32768.0f;
+                const f32 r = static_cast<f32>(samples[n]) / 32768.0f;
+                if (b.use_symphony_apu) {
+                    if (!t.suppress_symphony_aci) b.symphony_apu.push_aci_pcm(l, r);
+                }
+                else if (b.audio_ring && !b.apu_host.aci_apu_fed && !b.dsps_off) b.push_audio(l, r);
+            }
             out.have_left = false;
         }
     }
@@ -71,7 +77,7 @@ bool core::aci_pcm_ring_contains(u32 physical, u32 bytes) const {
 }
 
 void core::aci_tap(u32 physical, const u8 *bytes, u32 count) {
-    if (!aci_pcm_ring_contains(physical, count)) return;
+    if (use_symphony_apu || !aci_pcm_ring_contains(physical, count)) return;
     apu_host.aci_apu_fed = true;
     push_dsp_output(bytes, count);
 }
@@ -91,7 +97,7 @@ void core::push_dsp_output(const u8 *bytes, u32 count) {
 }
 
 bool core::service_aci() {
-    dsp_join();
+    if (!use_symphony_apu) dsp_join();
     if (!(aci.streams[ACI::core::pcm_out].control & 1)) {
         apu_host.dsps.fed = false;
         apu_host.aci_apu_fed = false;
@@ -130,7 +136,7 @@ u64 core::aci_event() const {
 }
 
 void core::advance_aci(u64 now) {
-    if (auto &w = apu_host.dsps; w.enabled && !apu_host.aci_apu_fed) {
+    if (auto &w = apu_host.dsps; !use_symphony_apu && w.enabled && !apu_host.aci_apu_fed) {
         dsp_join();
         if (w.fed) {
             advance_aci_streams(std::min(now, w.fed_at));
@@ -152,7 +158,9 @@ void core::advance_aci_streams(u64 now) {
         if (!(stream.control & 1) || !(aci_pci.command & 4) || !aci.link.ready()) continue;
         auto [words, fraction] = scaled(elapsed, word_rate, clock.fraction, timing_hz);
         clock.fraction = fraction;
-        transfer context{*this, n};
+        const bool suppress_symphony_aci =
+            n == ACI::core::pcm_out && use_symphony_apu && symphony_apu.should_suppress_aci_pcm();
+        transfer context{*this, n, suppress_symphony_aci};
         while (words) {
             const u32 count = static_cast<u32>(std::min(words, static_cast<u64>(0x10000)));
             // MCPX feeds ACI from a hardware-owned APU FIFO ring.  The Xbox

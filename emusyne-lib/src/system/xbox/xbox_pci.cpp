@@ -125,11 +125,11 @@ bool core::pci_write(u8 offset, u32 value, u32 mask) {
         return true;
     }
     if (function == apu_function) {
-        dsp_join();
+        if (!use_symphony_apu) dsp_join();
         const u32 old_command = apu_pci.command, old_bar = apu_pci.memory_bar;
         if (!apu_pci.write(offset, value, mask)) return false;
         if (((old_command ^ apu_pci.command) & 2) || old_bar != apu_pci.memory_bar) cpu.physical_decode_changed();
-        return service_apu();
+        return use_symphony_apu || service_apu();
     }
     if (function == dram_function) {
         if (offset == 0x00 || offset == 0x08 || offset == 0x0c) return true;

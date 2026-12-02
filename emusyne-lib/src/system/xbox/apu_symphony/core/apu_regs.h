@@ -37,6 +37,7 @@
 #       define NV_PAPU_FECTL_FEMETHMODE_TRAPPED                 0x000000E0
 #   define NV_PAPU_FECTL_FETRAPREASON                       0x00000F00
 #       define NV_PAPU_FECTL_FETRAPREASON_REQUESTED             0x00000F00
+#   define NV_PAPU_FECTL_ONES                               0x00070000u
 #define NV_PAPU_FECV                                     0x00001110
 #define NV_PAPU_FEAV                                     0x00001118
 #   define NV_PAPU_FEAV_VALUE                               0x0000FFFF
@@ -126,6 +127,8 @@
 
 /* audio processor object / front-end messages */
 #define NV1BA0_PIO_FREE                                  0x00000010
+#define NV1BA0_PIO_FE_CONTROL_0                          0x00000104
+#define NV1BA0_PIO_FE_CONTROL_1                          0x0000010C
 #define NV1BA0_PIO_SET_ANTECEDENT_VOICE                  0x00000120
 #   define NV1BA0_PIO_SET_ANTECEDENT_VOICE_HANDLE           0x0000FFFF
 #   define NV1BA0_PIO_SET_ANTECEDENT_VOICE_LIST             0x00030000
@@ -157,6 +160,11 @@
 #   define NV1BA0_PIO_SET_SUBMIX_HEADROOM_AMOUNT            0x7
 #define NV1BA0_PIO_SET_HRTF_HEADROOM                     0x00000280
 #   define NV1BA0_PIO_SET_HRTF_HEADROOM_AMOUNT              0x7
+#define NV1BA0_PIO_BIOS_SETUP_0                          0x000002A0
+#define NV1BA0_PIO_BIOS_SETUP_1                          0x000002A4
+#define NV1BA0_PIO_BIOS_SETUP_2                          0x000002A8
+#define NV1BA0_PIO_BIOS_SETUP_3                          0x000002AC
+#define NV1BA0_PIO_BIOS_SETUP_4                          0x000002B0
 #define NV1BA0_PIO_SET_HRTF_SUBMIXES                     0x000002C0
 #define NV1BA0_PIO_SET_CURRENT_VOICE                     0x000002F8
 #define NV1BA0_PIO_VOICE_LOCK                            0x000002FC
@@ -172,11 +180,13 @@
 #define NV1BA0_PIO_SET_VOICE_SSL_A                       0x00000320
 #   define NV1BA0_PIO_SET_VOICE_SSL_A_COUNT                 0x000000FF
 #   define NV1BA0_PIO_SET_VOICE_SSL_A_BASE                  0xFFFFFF00
+#define NV1BA0_PIO_SET_VOICE_CFG_LFODLY                  0x00000350
 #define NV1BA0_PIO_SET_VOICE_SSL_B                       0x0000035C
 #define NV1BA0_PIO_SET_VOICE_TAR_VOLA                    0x00000360
 #define NV1BA0_PIO_SET_VOICE_TAR_VOLB                    0x00000364
 #define NV1BA0_PIO_SET_VOICE_TAR_VOLC                    0x00000368
 #define NV1BA0_PIO_SET_VOICE_LFO_ENV                     0x0000036C
+#define NV1BA0_PIO_SET_VOICE_TAR_LFODEPTH                0x00000370
 #define NV1BA0_PIO_SET_VOICE_TAR_FCA                     0x00000374
 #define NV1BA0_PIO_SET_VOICE_TAR_FCB                     0x00000378
 #define NV1BA0_PIO_SET_VOICE_TAR_PITCH                   0x0000037C
@@ -273,6 +283,7 @@
 #   define NV_PAVS_VOICE_CUR_ECNT_EACOUNT                   0x0000FFFF
 #   define NV_PAVS_VOICE_CUR_ECNT_EFCOUNT                   0xFFFF0000
 
+#define NV_PAVS_VOICE_CFG_LFODLY                         0x00000050
 #define NV_PAVS_VOICE_PAR_STATE                          0x00000054
 #   define NV_PAVS_VOICE_PAR_STATE_PAUSED                   (1 << 18)
 #   define NV_PAVS_VOICE_PAR_STATE_NEW_VOICE                (1 << 20)
@@ -310,6 +321,7 @@
 #   define NV_PAVS_VOICE_TAR_VOLC_VOLUME5                   0xFFF00000
 #define NV_PAVS_VOICE_TAR_LFO_ENV                        0x0000006C
 #   define NV_PAVS_VOICE_TAR_LFO_ENV_EA_RELEASERATE         (0xFFF << 0)
+#define NV_PAVS_VOICE_TAR_LFODEPTH                       0x00000070
 #define NV_PAVS_VOICE_TAR_FCA                            0x00000074
 #   define NV_PAVS_VOICE_TAR_FCA_FC0                        0x0000FFFF
 #   define NV_PAVS_VOICE_TAR_FCA_FC1                        0xFFFF0000

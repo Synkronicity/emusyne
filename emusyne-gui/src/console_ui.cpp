@@ -1805,6 +1805,8 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
             return;
         }
         if (opt->kind == jsm_core_option::OPTION_BOOL) opt->value = opt->value ? 0 : 1;
+        else if (opt->kind == jsm_core_option::OPTION_INT)
+            opt->value = std::clamp(opt->value + (step ? step : 1) * 5, opt->min_value, opt->max_value);
         else if (opt->num_choices > 0) {
             const int n = opt->num_choices;
             opt->value = opt->choices[((opt->choice_index() + (step ? step : 1)) % n + n) % n].value;
@@ -1961,6 +1963,7 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
         if (!opt) return "";
         if (opt->kind == jsm_core_option::OPTION_BUTTON) return "";
         if (opt->kind == jsm_core_option::OPTION_BOOL) return opt->value ? "On" : "Off";
+        if (opt->kind == jsm_core_option::OPTION_INT) return std::to_string(opt->value);
         return opt->num_choices ? opt->choices[opt->choice_index()].label : "";
     }
     case console_ui::settings_row::fast_forward: {

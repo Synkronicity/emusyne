@@ -38,6 +38,11 @@ static void set_notify_status(MCPXAPUState *d, uint32_t v, int notifier,
                               int status)
 {
     hwaddr notify_offset = d->regs[NV_PAPU_FENADDR];
+#ifdef EMUSYNE_SYMPHONY_BUILD
+    if (notify_offset == 0) {
+        return;
+    }
+#endif
     notify_offset += 16 * (MCPX_HW_NOTIFIER_BASE_OFFSET +
                            v * MCPX_HW_NOTIFIER_COUNT + notifier);
     notify_offset += 15; // Final byte is status, same for all notifiers
@@ -195,7 +200,16 @@ static void set_hrir_coeff_tar(MCPXAPUState *d, int channel, int coeff_idx,
                                int8_t value)
 {
     int entry = d->vp.hrtf.current_entry;
+#ifdef EMUSYNE_SYMPHONY_BUILD
+    uint8_t tap = (uint8_t)value;
+    uint32_t e = (tap >> 4u) & 7u;
+    uint32_t m = tap & 15u;
+    float mag = (float)(e ? ((16u + m) << (e - 1u)) : m) * (1.0f / 2048.0f);
+    d->vp.hrtf.entries[entry].hrir[channel][coeff_idx] =
+        (tap & 0x80u) ? -mag : mag;
+#else
     d->vp.hrtf.entries[entry].hrir[channel][coeff_idx] = int8_to_float(value);
+#endif
 }
 
 static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
@@ -210,6 +224,14 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
     d->regs[NV_PAPU_FEDECPARAM] = argument;
     unsigned int selected_handle, list;
     switch (method) {
+    case NV1BA0_PIO_FE_CONTROL_0:
+    case NV1BA0_PIO_FE_CONTROL_1:
+    case NV1BA0_PIO_BIOS_SETUP_0:
+    case NV1BA0_PIO_BIOS_SETUP_1:
+    case NV1BA0_PIO_BIOS_SETUP_2:
+    case NV1BA0_PIO_BIOS_SETUP_3:
+    case NV1BA0_PIO_BIOS_SETUP_4:
+        break;
     case NV1BA0_PIO_VOICE_LOCK:
         voice_lock(d, (uint16_t)d->regs[NV_PAPU_FECV], (argument & 1) != 0);
         break;
@@ -353,7 +375,18 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         break;
     }
     case NV1BA0_PIO_VOICE_OFF:
+#ifdef EMUSYNE_SYMPHONY_BUILD
+        /* Hardware VOICE_OFF clears ACTIVE_VOICE only; it does not write an
+         * SSL-done notifier or assert FEVINTSTS/FENINTSTS. DirectSound retires
+         * the voice via the SE2FE_IDLE_VOICE walk. */
+        selected_handle = argument & NV1BA0_PIO_VOICE_OFF_HANDLE;
+        if (selected_handle < MCPX_HW_MAX_VOICES) {
+            voice_set_mask(d, (uint16_t)selected_handle, NV_PAVS_VOICE_PAR_STATE,
+                           NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE, 0);
+        }
+#else
         voice_off(d, argument & NV1BA0_PIO_VOICE_OFF_HANDLE);
+#endif
         break;
     case NV1BA0_PIO_VOICE_PAUSE:
         if ((argument & NV1BA0_PIO_VOICE_PAUSE_HANDLE) < MCPX_HW_MAX_VOICES) {
@@ -429,6 +462,12 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         }
         break;
     }
+    case NV1BA0_PIO_SET_VOICE_CFG_LFODLY:
+        if (d->regs[NV_PAPU_FECV] < MCPX_HW_MAX_VOICES) {
+            voice_set_mask(d, (uint16_t)d->regs[NV_PAPU_FECV],
+                           NV_PAVS_VOICE_CFG_LFODLY, 0xFFFFFFFFu, argument);
+        }
+        break;
     case NV1BA0_PIO_SET_VOICE_TAR_VOLA:
         if (d->regs[NV_PAPU_FECV] < MCPX_HW_MAX_VOICES) {
             voice_set_mask(d, (uint16_t)d->regs[NV_PAPU_FECV], NV_PAVS_VOICE_TAR_VOLA,
@@ -451,6 +490,12 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         if (d->regs[NV_PAPU_FECV] < MCPX_HW_MAX_VOICES) {
             voice_set_mask(d, (uint16_t)d->regs[NV_PAPU_FECV], NV_PAVS_VOICE_TAR_LFO_ENV,
                            0xFFFFFFFF, argument);
+        }
+        break;
+    case NV1BA0_PIO_SET_VOICE_TAR_LFODEPTH:
+        if (d->regs[NV_PAPU_FECV] < MCPX_HW_MAX_VOICES) {
+            voice_set_mask(d, (uint16_t)d->regs[NV_PAPU_FECV],
+                           NV_PAVS_VOICE_TAR_LFODEPTH, 0xFFFFFFFFu, argument);
         }
         break;
     case NV1BA0_PIO_SET_VOICE_TAR_FCA:
@@ -608,6 +653,9 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
             d->regs[NV_PAPU_FECTL] |= NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
             d->regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FETRAPREASON;
             d->regs[NV_PAPU_FECTL] |= NV_PAPU_FECTL_FETRAPREASON_REQUESTED;
+#ifdef EMUSYNE_SYMPHONY_BUILD
+            qatomic_or(&d->regs[NV_PAPU_ISTS], NV_PAPU_ISTS_FETINTSTS);
+#endif
             DPRINTF("idle voice %d\n", argument);
             d->set_irq = true;
         } else {
@@ -696,6 +744,8 @@ static void vp_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
             get_method_str(addr), val);
 
     switch (addr) {
+    case NV1BA0_PIO_FE_CONTROL_0:
+    case NV1BA0_PIO_FE_CONTROL_1:
     case NV1BA0_PIO_SET_ANTECEDENT_VOICE:
     case NV1BA0_PIO_VOICE_LOCK:
     case NV1BA0_PIO_VOICE_ON:
@@ -703,6 +753,11 @@ static void vp_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
     case NV1BA0_PIO_VOICE_OFF:
     case NV1BA0_PIO_VOICE_PAUSE:
     case NV1BA0_PIO_SET_CURRENT_HRTF_ENTRY:
+    case NV1BA0_PIO_BIOS_SETUP_0:
+    case NV1BA0_PIO_BIOS_SETUP_1:
+    case NV1BA0_PIO_BIOS_SETUP_2:
+    case NV1BA0_PIO_BIOS_SETUP_3:
+    case NV1BA0_PIO_BIOS_SETUP_4:
     case NV1BA0_PIO_SET_CURRENT_VOICE:
     case NV1BA0_PIO_SET_VOICE_CFG_VBIN:
     case NV1BA0_PIO_SET_VOICE_CFG_FMT:
@@ -712,10 +767,12 @@ static void vp_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
     case NV1BA0_PIO_SET_VOICE_CFG_ENVF:
     case NV1BA0_PIO_SET_VOICE_CFG_MISC:
     case NV1BA0_PIO_SET_VOICE_TAR_HRTF:
+    case NV1BA0_PIO_SET_VOICE_CFG_LFODLY:
     case NV1BA0_PIO_SET_VOICE_TAR_VOLA:
     case NV1BA0_PIO_SET_VOICE_TAR_VOLB:
     case NV1BA0_PIO_SET_VOICE_TAR_VOLC:
     case NV1BA0_PIO_SET_VOICE_LFO_ENV:
+    case NV1BA0_PIO_SET_VOICE_TAR_LFODEPTH:
     case NV1BA0_PIO_SET_VOICE_TAR_FCA:
     case NV1BA0_PIO_SET_VOICE_TAR_FCB:
     case NV1BA0_PIO_SET_VOICE_TAR_PITCH:
@@ -739,9 +796,14 @@ static void vp_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
         fe_method(d, (uint32_t)addr, (uint32_t)val);
         break;
 
-    case NV1BA0_PIO_GET_VOICE_POSITION:
     case NV1BA0_PIO_SET_CONTEXT_DMA_NOTIFY:
     case NV1BA0_PIO_SET_CURRENT_SSL_CONTEXT_DMA:
+#ifdef EMUSYNE_SYMPHONY_BUILD
+        d->regs[NV_PAPU_FEDECMETH] = (uint32_t)addr;
+        d->regs[NV_PAPU_FEDECPARAM] = (uint32_t)val;
+        break;
+#endif
+    case NV1BA0_PIO_GET_VOICE_POSITION:
         DPRINTF("unhandled method: %" HWADDR_PRIx " = %" HWADDR_PRIx "\n", addr,
                 val);
 #ifdef EMUSYNE_SYMPHONY_BUILD
@@ -1478,10 +1540,21 @@ static void get_multipass_samples(MCPXAPUState *d,
     dbg->multipass_bin = mp_bin;
 #endif
 
+#ifdef EMUSYNE_SYMPHONY_BUILD
+    uint32_t fmt_hr = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
+                                     NV_PAVS_VOICE_CFG_FMT_HEADROOM);
+    float mp_scale = (float)(1u << (fmt_hr & 7u));
+    for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+        float s = clampf(mixbins[mp_bin][i], -1.0f, 1.0f) * mp_scale;
+        samples[i][0] = s;
+        samples[i][1] = s;
+    }
+#else
     for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
         samples[i][0] = mixbins[mp_bin][i];
         samples[i][1] = mixbins[mp_bin][i];
     }
+#endif
 
     // DirectSound sets clear mix to true
     bool clear_mix = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
@@ -1597,11 +1670,27 @@ static void voice_process(MCPXAPUState *d,
                             NV_PAVS_VOICE_CFG_FMT_V7BIN);
 
     uint16_t hrtf_handle = HRTF_NULL_HANDLE;
-    if (allow_3d && v < MCPX_HW_MAX_3D_VOICES) {
+    bool is_3d_voice = allow_3d && (v < MCPX_HW_MAX_3D_VOICES);
+    if (is_3d_voice) {
         hrtf_handle = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_HRTF_TARGET,
                                      NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE);
     }
-    bool use_hrtf = allow_3d && (v < MCPX_HW_MAX_3D_VOICES) && !stereo &&
+#ifdef EMUSYNE_SYMPHONY_BUILD
+    if (is_3d_voice && stereo) {
+        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+            samples[i][1] = samples[i][0];
+        }
+        channels = 1;
+    }
+    bool use_hrtf = is_3d_voice && (hrtf_handle != HRTF_NULL_HANDLE);
+    if (is_3d_voice) {
+        bin[0] = d->vp.hrtf_submix[0];
+        bin[1] = d->vp.hrtf_submix[1];
+        bin[2] = d->vp.hrtf_submix[2];
+        bin[3] = d->vp.hrtf_submix[3];
+    }
+#else
+    bool use_hrtf = is_3d_voice && !stereo &&
                     (hrtf_handle != HRTF_NULL_HANDLE);
 
     if (use_hrtf) {
@@ -1610,6 +1699,7 @@ static void voice_process(MCPXAPUState *d,
         bin[2] = d->vp.hrtf_submix[2];
         bin[3] = d->vp.hrtf_submix[3];
     }
+#endif
 
     uint16_t vol[8];
     vol[0] = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLA,
@@ -1686,6 +1776,30 @@ static void voice_process(MCPXAPUState *d,
         }
     }
 
+#ifdef EMUSYNE_SYMPHONY_BUILD
+    float hrtf_ears[NUM_SAMPLES_PER_FRAME][2];
+    if (use_hrtf) {
+        hrtf_filter_process(&d->vp.filters[v].hrtf, samples, hrtf_ears);
+    }
+
+    // FIXME: ParaEQ
+
+    for (int b = 0; b < 8; b++) {
+        if (is_3d_voice && (b < 4) && !use_hrtf) {
+            continue;
+        }
+        int dst_bin = bin[b] & 31;
+        float g = ea_value;
+        float hr = (float)(1u << (d->vp.submix_headroom[dst_bin] & 7u));
+        g *= attenuate(vol[b]) / hr;
+        const float (*src_buf)[2] = (use_hrtf && (b < 4)) ? hrtf_ears : samples;
+        unsigned int sample_ch =
+            (use_hrtf && (b < 4)) ? (unsigned int)(b >> 1) : ((unsigned int)b % channels);
+        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+            mixbins[dst_bin][i] += g * src_buf[i][sample_ch];
+        }
+    }
+#else
     if (use_hrtf) {
         hrtf_filter_process(&d->vp.filters[v].hrtf, samples, samples);
     }
@@ -1703,6 +1817,7 @@ static void voice_process(MCPXAPUState *d,
             mixbins[bin[b]][i] += g * samples[i][sample_ch];
         }
     }
+#endif
 
 #ifndef EMUSYNE_SYMPHONY_BUILD
     if (d->monitor.point == MCPX_APU_DEBUG_MON_VP) {
@@ -2031,10 +2146,115 @@ static void voice_work_finalize(MCPXAPUState *d)
 }
 #endif
 
+#ifdef EMUSYNE_SYMPHONY_BUILD
+static void vp_walk_idle_voices(MCPXAPUState *d, bool fresh)
+{
+    uint32_t list = fresh ? 0u : (uint32_t)d->vp.idle_list;
+    if (list >= 3u) {
+        d->vp.idle_walk = false;
+        return;
+    }
+
+    uint32_t handle = fresh ? (d->regs[voice_list_regs[0].top] & 0xFFFFu)
+                            : (d->regs[voice_list_regs[list].next] & 0xFFFFu);
+    if (fresh) {
+        memset(d->vp.idle_seen, 0, sizeof(d->vp.idle_seen));
+    }
+    d->vp.idle_walk = false;
+
+    for (;;) {
+        while (handle < MCPX_HW_MAX_VOICES) {
+            uint64_t bit = 1ULL << (handle & 63u);
+            if (d->vp.idle_seen[handle >> 6u] & bit) {
+                break;
+            }
+            d->vp.idle_seen[handle >> 6u] |= bit;
+
+            uint16_t v = (uint16_t)handle;
+            uint32_t link = voice_get_mask(
+                                d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                                NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE) &
+                            0xFFFFu;
+            if (!voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
+                                NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE)) {
+                d->regs[voice_list_regs[list].current] = v;
+                d->regs[voice_list_regs[list].next] = link;
+                d->vp.idle_list = (uint8_t)list;
+                d->vp.idle_walk = true;
+                fe_method(d, SE2FE_IDLE_VOICE, v);
+                return;
+            }
+            handle = link;
+        }
+        d->regs[voice_list_regs[list].current] = 0xFFFFu;
+        d->regs[voice_list_regs[list].next] = 0xFFFFu;
+        if (++list >= 3u) {
+            return;
+        }
+        handle = d->regs[voice_list_regs[list].top] & 0xFFFFu;
+    }
+}
+
+void mcpx_apu_vp_fe_control_written(MCPXAPUState *d)
+{
+    if (d->vp.idle_walk &&
+        (d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE) ==
+            NV_PAPU_FECTL_FEMETHMODE_FREE_RUNNING) {
+        if (!(d->regs[NV_PAPU_FETFORCE1] & NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE)) {
+            d->vp.idle_walk = false;
+        } else {
+            vp_walk_idle_voices(d, false);
+        }
+    }
+}
+#endif
+
 void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
 {
     memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
 
+#ifdef EMUSYNE_SYMPHONY_BUILD
+    /* Render all active, unlocked voices in list order without clobbering
+     * CVL/NVL across a pending SE2FE_IDLE_VOICE trap. */
+    for (int list = 0; list < 3; list++) {
+        uint64_t seen[4] = { 0, 0, 0, 0 };
+        uint32_t raw_v = d->regs[voice_list_regs[list].top] & 0xFFFFu;
+        while (raw_v < MCPX_HW_MAX_VOICES) {
+            uint64_t bit = 1ULL << (raw_v & 63u);
+            if (seen[raw_v >> 6u] & bit) {
+                break;
+            }
+            seen[raw_v >> 6u] |= bit;
+
+            uint16_t v = (uint16_t)raw_v;
+            uint32_t next_v = voice_get_mask(
+                                  d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                                  NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE) &
+                              0xFFFFu;
+            if (voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
+                               NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE) &&
+                !is_voice_locked(d, v)) {
+                voice_process(d, mixbins, d->vp.sample_buf, v, list,
+                              voice_list_regs[list].allow_3d);
+            }
+            raw_v = next_v;
+        }
+    }
+
+    /* Hardware 24-bit Q23 mixbin saturation */
+    for (int b = 0; b < NUM_MIXBINS; b++) {
+        for (int s = 0; s < NUM_SAMPLES_PER_FRAME; s++) {
+            mixbins[b][s] = clampf(mixbins[b][s], -1.0f, 1.0f);
+        }
+    }
+
+    if (!d->vp.idle_walk &&
+        (d->regs[NV_PAPU_FETFORCE1] & NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE) &&
+        (d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE) ==
+            NV_PAPU_FECTL_FEMETHMODE_FREE_RUNNING) {
+        vp_walk_idle_voices(d, true);
+    }
+#else
     /* Process all voices, mixing each into the affected MIXBINs */
     for (int list = 0; list < 3; list++) {
         hwaddr top, current, next;
@@ -2064,19 +2284,12 @@ void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_P
                                 NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE)) {
                 fe_method(d, SE2FE_IDLE_VOICE, v);
             } else {
-#ifdef EMUSYNE_SYMPHONY_BUILD
-                if (!is_voice_locked(d, v)) {
-                    voice_process(d, mixbins, d->vp.sample_buf, v, list,
-                                  voice_list_regs[list].allow_3d);
-                }
-#else
                 voice_work_enqueue(d, v, list, voice_list_regs[list].allow_3d);
-#endif
             }
             d->regs[current] = d->regs[next];
         }
     }
-#ifndef EMUSYNE_SYMPHONY_BUILD
+
     voice_work_dispatch(d, mixbins);
 
     if (d->monitor.point == MCPX_APU_DEBUG_MON_VP) {
@@ -2138,6 +2351,11 @@ void mcpx_apu_vp_reset(MCPXAPUState *d)
     d->vp.hrtf_submix[3] = 3;
     memset(d->vp.submix_headroom, 0, sizeof(d->vp.submix_headroom));
     memset(d->vp.voice_locked, 0, sizeof(d->vp.voice_locked));
+#ifdef EMUSYNE_SYMPHONY_BUILD
+    d->vp.idle_walk = false;
+    d->vp.idle_list = 0;
+    memset(d->vp.idle_seen, 0, sizeof(d->vp.idle_seen));
+#endif
     for (size_t v = 0; v < ARRAY_SIZE(d->vp.filters); v++) {
         voice_resample_reset(&d->vp.filters[v]);
         mcpx_apu_adpcm_cache_reset(&d->vp.filters[v].adpcm_cache);

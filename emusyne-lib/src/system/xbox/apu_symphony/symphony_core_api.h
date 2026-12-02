@@ -1,5 +1,5 @@
 /*
- * Emusyne - Xemu Symphony MCPX APU Standalone Core Public C99/C++23 ABI
+ * Emusyne - Symphony MCPX APU Standalone Core Public C99/C++23 ABI
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -38,7 +38,16 @@ void symphony_apu_set_mode(SymphonyCoreState *s,
 bool symphony_apu_mmio_read(SymphonyCoreState *s, uint32_t offset, uint8_t width, uint32_t *out);
 bool symphony_apu_mmio_write(SymphonyCoreState *s, uint32_t offset, uint8_t width, uint32_t value);
 bool symphony_apu_irq_level(const SymphonyCoreState *s);
+uint32_t symphony_apu_ists(const SymphonyCoreState *s);
 bool symphony_apu_se_running(const SymphonyCoreState *s);
+uint32_t symphony_apu_xcntmode(const SymphonyCoreState *s);
+void symphony_apu_advance_xgscnt(SymphonyCoreState *s, uint32_t samples);
+bool symphony_apu_get_fifo0_ranges(const SymphonyCoreState *s,
+                                   uint32_t *gp_phys, uint32_t *gp_len,
+                                   uint32_t *ep_phys, uint32_t *ep_len);
+void symphony_apu_get_gp_perf(const SymphonyCoreState *s,
+                              uint64_t *gp_cycles_sum,
+                              uint64_t *gp_cap_hits);
 void symphony_apu_step_subframe(SymphonyCoreState *s, float out_ch6[32][6]);
 
 void symphony_binaural_downmix_f32(SymphonyCoreState *s, const float ch6[32][6], float out_stereo[32][2]);

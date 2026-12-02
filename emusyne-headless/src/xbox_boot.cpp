@@ -304,77 +304,81 @@ void dump(const XBOX::core &b) {
             b.aci_pci.control4c, b.apu_pci.command, b.apu_pci.memory_bar, b.apu_pci.interrupt_line);
         std::puts("PROVISIONAL audio config reset profiles: ACI4C=00010106, APU4C=050A/tail=00020001; reset unmeasured, engines pending");
     }
-    std::printf("APU voice context: selected=%u locked=%zu writes=%llu activations=%llu rendered-frames=%llu", b.apu.front_end.voices.selected, b.apu.front_end.voices.locked.count(), static_cast<unsigned long long>(b.apu.front_end.voices.writes), static_cast<unsigned long long>(b.apu.front_end.voices.activations), static_cast<unsigned long long>(b.apu.front_end.voices.rendered_frames));
+    if (!b.use_symphony_apu) {
+        std::printf("APU voice context: selected=%u locked=%zu writes=%llu activations=%llu rendered-frames=%llu", b.apu.front_end.voices.selected, b.apu.front_end.voices.locked.count(), static_cast<unsigned long long>(b.apu.front_end.voices.writes), static_cast<unsigned long long>(b.apu.front_end.voices.activations), static_cast<unsigned long long>(b.apu.front_end.voices.rendered_frames));
 #if XBOX_BOOT_DIAG
-    std::printf(" mix-frames=%llu nonzero-frames=%llu nonzero-words=%llu peak=%u", static_cast<unsigned long long>(b.apu.voice_stats.frames), static_cast<unsigned long long>(b.apu.voice_stats.nonzero_frames), static_cast<unsigned long long>(b.apu.voice_stats.nonzero_words), b.apu.voice_stats.peak);
+        std::printf(" mix-frames=%llu nonzero-frames=%llu nonzero-words=%llu peak=%u", static_cast<unsigned long long>(b.apu.voice_stats.frames), static_cast<unsigned long long>(b.apu.voice_stats.nonzero_frames), static_cast<unsigned long long>(b.apu.voice_stats.nonzero_words), b.apu.voice_stats.peak);
 #endif
-    std::puts("");
-    std::printf("APU FE: control=%08x method=%04x param=%08x pending=%08x ists=%08x ien=%08x femem=%07x\n",
-        b.apu.front_end.control, b.apu.front_end.decoded_method, b.apu.front_end.decoded_parameter,
-        b.apu.front_end.pending_events, b.apu.interrupt_status, b.apu.interrupt_enable, b.apu.femem_address);
+        std::puts("");
+        std::printf("APU FE: control=%08x method=%04x param=%08x pending=%08x ists=%08x ien=%08x femem=%07x\n",
+            b.apu.front_end.control, b.apu.front_end.decoded_method, b.apu.front_end.decoded_parameter,
+            b.apu.front_end.pending_events, b.apu.interrupt_status, b.apu.interrupt_enable, b.apu.femem_address);
+    }
     std::printf("IRQ source asserts(gpu,usb0,usb1,nic,apu,aci,ide,sci,smbus):");
     for (u8 s = 0; s < static_cast<u8>(XBOX::irq_source::count); ++s) std::printf(" %llu", static_cast<unsigned long long>(b.lpc.irq_source_asserts[s]));
     std::puts("");
-    if (b.apu.voice_tables[0]) {
-        const u64 address = static_cast<u64>(b.apu.voice_tables[0]) + static_cast<u64>(b.apu.front_end.voices.selected) * 128;
-        if (address + 128 <= 0x100000000ull) {
-            const u32 physical = b.ram_backing_address(static_cast<u32>(address));
-            if (physical <= XBOX::core::ram_size - 128) {
-                std::printf("APU selected voice record at=%08x:", physical);
-                for (u32 offset = 0; offset < 128; offset += 4) {
-                    u32 value;
-                    std::memcpy(&value, b.ram_data() + physical + offset, 4);
-                    std::printf(" %08x", value);
+    if (!b.use_symphony_apu) {
+        if (b.apu.voice_tables[0]) {
+            const u64 address = static_cast<u64>(b.apu.voice_tables[0]) + static_cast<u64>(b.apu.front_end.voices.selected) * 128;
+            if (address + 128 <= 0x100000000ull) {
+                const u32 physical = b.ram_backing_address(static_cast<u32>(address));
+                if (physical <= XBOX::core::ram_size - 128) {
+                    std::printf("APU selected voice record at=%08x:", physical);
+                    for (u32 offset = 0; offset < 128; offset += 4) {
+                        u32 value;
+                        std::memcpy(&value, b.ram_data() + physical + offset, 4);
+                        std::printf(" %08x", value);
+                    }
+                    std::puts("");
                 }
-                std::puts("");
             }
         }
-    }
-    if (b.apu.front_end.boot_methods_written) std::printf("PROVISIONAL APU method setup: initialized mask=%02x; effects unmeasured\n", b.apu.front_end.boot_methods_written);
-    if (b.apu.front_end.setup_1148_written) std::printf("PROVISIONAL APU output mapping: pages=%08x/%08x initialized=%x; internal backing unmeasured\n", b.apu.front_end.output_pages[0], b.apu.front_end.output_pages[1], b.apu.front_end.output_pages_written);
-    std::printf("APU tables: voiceSGE=%08x GP scratch/FIFO=%08x/%08x max=%x/%x EP scratch/FIFO=%08x/%08x max=%x/%x reset=%x/%x program-revision=%llu/%llu\n", b.apu.voice_tables[1], b.apu.gp.scratch_table, b.apu.gp.fifo_table, b.apu.gp.scratch_max_sge, b.apu.gp.fifo_max_sge, b.apu.ep.scratch_table, b.apu.ep.fifo_table, b.apu.ep.scratch_max_sge, b.apu.ep.fifo_max_sge, b.apu.gp.reset_control, b.apu.ep.reset_control, static_cast<unsigned long long>(b.apu.gp.program_revision), static_cast<unsigned long long>(b.apu.ep.program_revision));
-    for (const auto *dsp : {&b.apu.gp, &b.apu.ep}) if (dsp->cpu.booted || dsp->cpu.bootstrap_pending) {
-        std::printf("DSP %s execution: booted=%u pending=%u PC=%06x SR=%06x SP=%u instructions=%llu fault=%u word=%06x; timing provisional\n", dsp == &b.apu.gp ? "GP" : "EP", dsp->cpu.booted, dsp->cpu.bootstrap_pending, dsp->cpu.pc, dsp->cpu.sr, dsp->cpu.sp, static_cast<unsigned long long>(dsp->cpu.instructions), static_cast<u32>(dsp->cpu.stopped), dsp->cpu.fault_word);
-        std::printf("DSP %s decode cache: hits=%llu misses=%llu replacements=%llu\n", dsp == &b.apu.gp ? "GP" : "EP", static_cast<unsigned long long>(dsp->decode_cache_stats.hits), static_cast<unsigned long long>(dsp->decode_cache_stats.misses), static_cast<unsigned long long>(dsp->decode_cache_stats.replacements));
-        const u32 first = dsp->cpu.pc > 8 ? dsp->cpu.pc - 8 : 0;
-        std::printf("DSP %s code @%06x:", dsp == &b.apu.gp ? "GP" : "EP", first);
-        for (u32 address = first; address <= dsp->cpu.pc + 8; ++address) {
-            u32 word{};
-            if (dsp->read_program(address, word)) std::printf(" %06x", word);
-            else std::printf(" ??????");
-        }
-        std::puts("");
-        std::printf("DSP %s stack:", dsp == &b.apu.gp ? "GP" : "EP");
-        for (u32 index = 0; index < dsp->cpu.sp; ++index)
-            std::printf(" [%u]=%06x/%06x", index, dsp->cpu.stack[index].ssh, dsp->cpu.stack[index].ssl);
-        std::puts("");
-        std::printf("DSP %s FIFOs:", dsp == &b.apu.gp ? "GP" : "EP");
-        for (u32 index = 0; index < dsp->fifos.size(); ++index) {
-            const auto &fifo = dsp->fifos[index];
-            if (fifo.base || fifo.end || fifo.current)
-                std::printf(" [%u]=%06x/%06x/%06x", index, fifo.base, fifo.end, fifo.current);
-        }
-        std::puts("");
-        std::printf("DSP %s FIFO SGEs:", dsp == &b.apu.gp ? "GP" : "EP");
-        if (dsp->fifo_table) for (u32 index = 0; index <= dsp->fifo_max_sge; ++index) {
-            const u32 physical = b.ram_backing_address(dsp->fifo_table + index * 8);
-            if (physical > XBOX::core::ram_size - 4) break;
-            u32 page{};
-            std::memcpy(&page, b.ram_data() + physical, 4);
-            std::printf(" [%u]=%08x", index, page);
-        }
-        std::puts("");
-#if XBOX_BOOT_DIAG
-        const auto &dma_stats = b.diagnostics.dsp_dma_stats[dsp == &b.apu.ep];
-        for (u32 direction = 0; direction < 2; ++direction) {
-            std::printf("DSP %s DMA lifetime %s:", dsp == &b.apu.gp ? "GP" : "EP", direction ? "out" : "in");
-            for (u32 buffer = 0; buffer < 16; ++buffer) if (dma_stats.words[direction][buffer])
-                std::printf(" b%u=%llu/%llu", buffer,
-                    static_cast<unsigned long long>(dma_stats.nonzero[direction][buffer]),
-                    static_cast<unsigned long long>(dma_stats.words[direction][buffer]));
+        if (b.apu.front_end.boot_methods_written) std::printf("PROVISIONAL APU method setup: initialized mask=%02x; effects unmeasured\n", b.apu.front_end.boot_methods_written);
+        if (b.apu.front_end.setup_1148_written) std::printf("PROVISIONAL APU output mapping: pages=%08x/%08x initialized=%x; internal backing unmeasured\n", b.apu.front_end.output_pages[0], b.apu.front_end.output_pages[1], b.apu.front_end.output_pages_written);
+        std::printf("APU tables: voiceSGE=%08x GP scratch/FIFO=%08x/%08x max=%x/%x EP scratch/FIFO=%08x/%08x max=%x/%x reset=%x/%x program-revision=%llu/%llu\n", b.apu.voice_tables[1], b.apu.gp.scratch_table, b.apu.gp.fifo_table, b.apu.gp.scratch_max_sge, b.apu.gp.fifo_max_sge, b.apu.ep.scratch_table, b.apu.ep.fifo_table, b.apu.ep.scratch_max_sge, b.apu.ep.fifo_max_sge, b.apu.gp.reset_control, b.apu.ep.reset_control, static_cast<unsigned long long>(b.apu.gp.program_revision), static_cast<unsigned long long>(b.apu.ep.program_revision));
+        for (const auto *dsp : {&b.apu.gp, &b.apu.ep}) if (dsp->cpu.booted || dsp->cpu.bootstrap_pending) {
+            std::printf("DSP %s execution: booted=%u pending=%u PC=%06x SR=%06x SP=%u instructions=%llu fault=%u word=%06x; timing provisional\n", dsp == &b.apu.gp ? "GP" : "EP", dsp->cpu.booted, dsp->cpu.bootstrap_pending, dsp->cpu.pc, dsp->cpu.sr, dsp->cpu.sp, static_cast<unsigned long long>(dsp->cpu.instructions), static_cast<u32>(dsp->cpu.stopped), dsp->cpu.fault_word);
+            std::printf("DSP %s decode cache: hits=%llu misses=%llu replacements=%llu\n", dsp == &b.apu.gp ? "GP" : "EP", static_cast<unsigned long long>(dsp->decode_cache_stats.hits), static_cast<unsigned long long>(dsp->decode_cache_stats.misses), static_cast<unsigned long long>(dsp->decode_cache_stats.replacements));
+            const u32 first = dsp->cpu.pc > 8 ? dsp->cpu.pc - 8 : 0;
+            std::printf("DSP %s code @%06x:", dsp == &b.apu.gp ? "GP" : "EP", first);
+            for (u32 address = first; address <= dsp->cpu.pc + 8; ++address) {
+                u32 word{};
+                if (dsp->read_program(address, word)) std::printf(" %06x", word);
+                else std::printf(" ??????");
+            }
             std::puts("");
-        }
+            std::printf("DSP %s stack:", dsp == &b.apu.gp ? "GP" : "EP");
+            for (u32 index = 0; index < dsp->cpu.sp; ++index)
+                std::printf(" [%u]=%06x/%06x", index, dsp->cpu.stack[index].ssh, dsp->cpu.stack[index].ssl);
+            std::puts("");
+            std::printf("DSP %s FIFOs:", dsp == &b.apu.gp ? "GP" : "EP");
+            for (u32 index = 0; index < dsp->fifos.size(); ++index) {
+                const auto &fifo = dsp->fifos[index];
+                if (fifo.base || fifo.end || fifo.current)
+                    std::printf(" [%u]=%06x/%06x/%06x", index, fifo.base, fifo.end, fifo.current);
+            }
+            std::puts("");
+            std::printf("DSP %s FIFO SGEs:", dsp == &b.apu.gp ? "GP" : "EP");
+            if (dsp->fifo_table) for (u32 index = 0; index <= dsp->fifo_max_sge; ++index) {
+                const u32 physical = b.ram_backing_address(dsp->fifo_table + index * 8);
+                if (physical > XBOX::core::ram_size - 4) break;
+                u32 page{};
+                std::memcpy(&page, b.ram_data() + physical, 4);
+                std::printf(" [%u]=%08x", index, page);
+            }
+            std::puts("");
+#if XBOX_BOOT_DIAG
+            const auto &dma_stats = b.diagnostics.dsp_dma_stats[dsp == &b.apu.ep];
+            for (u32 direction = 0; direction < 2; ++direction) {
+                std::printf("DSP %s DMA lifetime %s:", dsp == &b.apu.gp ? "GP" : "EP", direction ? "out" : "in");
+                for (u32 buffer = 0; buffer < 16; ++buffer) if (dma_stats.words[direction][buffer])
+                    std::printf(" b%u=%llu/%llu", buffer,
+                        static_cast<unsigned long long>(dma_stats.nonzero[direction][buffer]),
+                        static_cast<unsigned long long>(dma_stats.words[direction][buffer]));
+                std::puts("");
+            }
 #endif
+        }
     }
     for (u8 n : {static_cast<u8>(XBOX::ACI::core::pcm_out), static_cast<u8>(XBOX::ACI::core::spdif_out)}) {
         const auto &stream = b.aci.streams[n];
@@ -594,7 +598,7 @@ void dump(const XBOX::core &b) {
         std::memcpy(&v, memory + at, 4);
         return v;
     };
-    for (const auto *dsp : {&b.apu.gp, &b.apu.ep}) {
+    if (!b.use_symphony_apu) for (const auto *dsp : {&b.apu.gp, &b.apu.ep}) {
         const char *name = dsp == &b.apu.gp ? "GP" : "EP";
         for (const auto table : {dsp->scratch_table, dsp->fifo_table}) {
             if (!table) continue;

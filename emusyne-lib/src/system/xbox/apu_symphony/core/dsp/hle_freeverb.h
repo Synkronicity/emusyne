@@ -1,5 +1,5 @@
 /*
- * Xemu Symphony - MCPX APU High-Level Emulation (HLE) Freeverb Reverb Engine
+ * Symphony - MCPX APU High-Level Emulation (HLE) Freeverb Reverb Engine
  *
  * Copyright (c) 2026 Will Bonnett
  *

@@ -149,6 +149,15 @@ CT_OPTION_CHOICES(head_tracking_choices,
 CT_OPTION_CHOICES(dsp_emulation_choices,
     CT_CHOICE("emulated", "On (accurate)", 1),
     CT_CHOICE("off", "Off (performance)", 0));
+CT_OPTION_CHOICES(apu_backend_choices,
+    CT_CHOICE("native", "Emusyne Native", 0),
+    CT_CHOICE("symphony", "Symphony", 1));
+CT_OPTION_CHOICES(symphony_endpoint_choices,
+    CT_CHOICE("headphones", "Headphones (Binaural 3D)", 0),
+    CT_CHOICE("speakers", "Speakers / AVR / 5.1", 1));
+CT_OPTION_CHOICES(symphony_legacy_choices,
+    CT_CHOICE("off", "Off (Lossless / Binaural)", 0),
+    CT_CHOICE("dpl2", "Dolby Pro Logic II (Lt/Rt)", 1));
 CT_OPTION_CHOICES(disc_loading_choices,
     CT_CHOICE("auto", "Automatic", 5),
     CT_CHOICE("async", "Into memory in the background", 0),
@@ -266,7 +275,7 @@ CT_OPTIONS(options,
                        "blurs) keep their colours. About 10% more GPU time. Applies when "
                        "Emusyne next starts.")),
     CT_FRONTEND_OPTION_CHOICE("spatial_audio", "Spatial audio (5.1)", 2, spatial_audio_choices,
-        CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
+        CT_OPTION_POWER_ON, CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
         CT_OPTION_HELP("Play the console's 5.1 around you. Automatic: on when, as Emusyne starts, the sound "
                        "output has more than two channels (a 5.1 or 7.1 output, or headphones with Windows "
                        "Sonic or Dolby Atmos on) or, on macOS, is headphones. macOS: headphones as virtual "
@@ -283,6 +292,11 @@ CT_OPTIONS(options,
                        "the system tracks and recentres. Emusyne: Emusyne tracks (it asks for "
                        "Motion access; Recenter Head Tracking sets the front)."),
         CT_OPTION_REQUIRES("frontend.head_tracking")),
+    CT_CORE_OPTION_CHOICE("xbox_apu_backend", "APU backend", 0, apu_backend_choices,
+        CT_OPTION_POWER_ON, CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
+        CT_OPTION_HELP("Selects the Xbox MCPX APU implementation. Emusyne Native: the built-in "
+                       "APU and DSP56300 JIT. Symphony: the standalone pure-C99 MCPX APU "
+                       "with 5.1, binaural HRTF, and Pro Logic II downmix. Applies at the next start.")),
     CT_CORE_OPTION_CHOICE("xbox_dsp_emulation", "Audio DSPs", 1, dsp_emulation_choices,
         CT_OPTION_CATEGORY("Audio"),
         CT_OPTION_HELP("The console's two audio DSPs. On: the game's effects (reverb, filters) "
@@ -290,6 +304,24 @@ CT_OPTIONS(options,
                        "plays, without those effects. Switches at once; effects a game set while "
                        "off return when it sets them again."),
         CT_OPTION_LEGACY_VALUE(1)),
+    CT_CORE_OPTION_CHOICE("xbox_symphony_endpoint", "Symphony output endpoint", 0, symphony_endpoint_choices,
+        CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
+        CT_OPTION_HELP("Target listening endpoint for Symphony when the console mixes 5.1. "
+                       "Headphones: binaural 3D HRTF virtualization. Speakers / AVR / 5.1: discrete "
+                       "5.1 when Spatial audio is active, or stereo/matrix downmix otherwise. Switches at once.")),
+    CT_CORE_OPTION_CHOICE("xbox_symphony_legacy", "Symphony legacy surround", 0, symphony_legacy_choices,
+        CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
+        CT_OPTION_HELP("Optional Dolby Pro Logic II Lt/Rt matrix encoding for Symphony speaker output. "
+                       "Switches at once.")),
+    CT_CORE_OPTION_INTEGER("xbox_hle_room", "HLE reverb room size", 55, 0, 100,
+        CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
+        CT_OPTION_HELP("Room size (%) for Symphony's HLE reverb when Audio DSPs are Off. Switches at once.")),
+    CT_CORE_OPTION_INTEGER("xbox_hle_damping", "HLE reverb damping", 28, 0, 100,
+        CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
+        CT_OPTION_HELP("High-frequency damping (%) for Symphony's HLE reverb when Audio DSPs are Off. Switches at once.")),
+    CT_CORE_OPTION_INTEGER("xbox_hle_wet", "HLE reverb wet mix", 35, 0, 100,
+        CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
+        CT_OPTION_HELP("Wet reverb level (%) for Symphony's HLE reverb when Audio DSPs are Off. Switches at once.")),
     CT_CORE_OPTION_CHOICE("xbox_region", "Console region", 4, region_choices,
         CT_OPTION_CATEGORY("Console"),
         CT_OPTION_HELP("The console's region and TV standard. Automatic: the region the game "
@@ -298,7 +330,7 @@ CT_OPTIONS(options,
                        "refuse to start or restart itself. Applies at the next restart."),
         CT_OPTION_LEGACY_VALUE(0)),
     CT_CORE_OPTION_CHOICE("xbox_av_pack", "AV pack", 0, av_pack_choices,
-        CT_OPTION_CATEGORY("Console"),
+        CT_OPTION_POWER_ON, CT_OPTION_CATEGORY("Console"),
         CT_OPTION_HELP("The AV cable the console has. Digital audio needs the Advanced or "
                        "HDTV pack, 480p and HD modes the HDTV pack. Applies at the next "
                        "restart.")),
@@ -321,12 +353,12 @@ CT_OPTIONS(options,
                        "the HDTV pack). Applies at the next restart."),
         CT_OPTION_LEGACY_VALUE(0)),
     CT_CORE_OPTION_CHOICE("xbox_audio_mode", "Audio mode", 1, audio_mode_choices,
-        CT_OPTION_CATEGORY("Dashboard Overrides"),
+        CT_OPTION_POWER_ON, CT_OPTION_CATEGORY("Dashboard Overrides"),
         CT_OPTION_HELP("The dashboard's audio mode. Dolby Surround: surround mixed into the "
                        "stereo (Pro Logic). Applies at the next restart."),
         CT_OPTION_LEGACY_VALUE(0)),
     CT_CORE_OPTION_CHOICE("xbox_digital_audio", "Digital audio", 1, digital_audio_choices,
-        CT_OPTION_CATEGORY("Dashboard Overrides"),
+        CT_OPTION_POWER_ON, CT_OPTION_CATEGORY("Dashboard Overrides"),
         CT_OPTION_HELP("Dolby Digital and DTS on the optical output (needs an AV pack with "
                        "one). Applies at the next restart."),
         CT_OPTION_LEGACY_VALUE(0)),

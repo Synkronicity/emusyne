@@ -133,6 +133,19 @@ u32 core::read_memory(u32 address, u8 width) {
                 advance_for_audio_access(now());
                 if (stopped.valid) return 0xffffffff;
             }
+            if (use_symphony_apu) {
+                const bool front_end = offset >= 0x20000 && offset < 0x22000;
+                if (!front_end) apu_poll_sync();
+                if (!symphony_apu.read_fast(offset, width, value)) {
+                    apu_lock held(*this);
+                    if (!symphony_apu.read(offset, width, value)) {
+                        fail(access_kind::memory_read, address, 0, width);
+                        return 0xffffffff;
+                    }
+                }
+                if (!front_end) apu_poll_note(offset, value);
+                return value;
+            }
             if (apu_offset_of_dsps(offset)) dsp_join();
             if (apu_async()) {
                 if (offset == 0x20010 && width == 4 && apu_host.thread.native_getter)
@@ -234,6 +247,18 @@ void core::write_memory(u32 address, u32 value, u8 width) {
         if (apu_memory_offset(address, width, offset)) {
             advance_for_audio_access(now());
             if (stopped.valid) return;
+            if (use_symphony_apu) {
+                if (symphony_apu.write_fast(offset, width, value)) {
+                    return;
+                }
+                apu_lock held(*this);
+                if (!symphony_apu.write(offset, width, value)) {
+                    fail(access_kind::memory_write, address, value, width);
+                } else {
+                    lpc.set_device_irq(irq_source::apu, symphony_apu.irq());
+                }
+                return;
+            }
             if (apu_offset_of_dsps(offset)) {
                 dsp_join();
                 if (offset < 0x3000) apu_host.dsps.stale = true;

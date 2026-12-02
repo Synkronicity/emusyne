@@ -22,7 +22,6 @@ static u32 init_already = 0;
 void dbg_init()
 {
     if (init_already) {
-        printf("\nINIT ALREADY!");
         return;
     }
     init_already = 1;

@@ -1,5 +1,5 @@
 /*
- * Xemu Symphony - MCPX APU 5.1-to-2.0 Binaural HRTF & Pure Stereo Downmixer
+ * Symphony - MCPX APU 5.1-to-2.0 Binaural HRTF & Pure Stereo Downmixer
  *
  * Copyright (c) 2026 Will Bonnett
  *
@@ -328,9 +328,9 @@ static inline void hle_binaural_downmix_subframe_f32(HleBinauralState *b,
         /* 4. LFE (Subwoofer): 1-pole LPF at 120 Hz (alpha = 0.0155f), gain 0.45f */
         float lfe_out = binaural_onepole_step(&b->lfe_lpf, lfe, 0.0155f) * 0.45f;
 
-        /* 5. Master Stereo Summation (native f32, no s16 quantization) */
-        out_stereo[i][0] = fl_ipsi + fr_contra + fc_out + rl_ipsi + rr_contra + lfe_out;
-        out_stereo[i][1] = fr_ipsi + fl_contra + fc_out + rr_ipsi + rl_contra + lfe_out;
+        /* 5. Master Stereo Summation (native f32, normalized to match ITU stereo fold loudness) */
+        out_stereo[i][0] = (fl_ipsi + fr_contra + fc_out + rl_ipsi + rr_contra + lfe_out) * 0.78f;
+        out_stereo[i][1] = (fr_ipsi + fl_contra + fc_out + rr_ipsi + rl_contra + lfe_out) * 0.78f;
     }
 }
 
@@ -359,9 +359,9 @@ static inline void hle_prologic_ltrt_downmix_subframe_f32(HleBinauralState *b,
         float surr_r = ltrt_allpass_step(&b->ltrt_ap_rr, rr);
         float surr = (surr_l + surr_r) * 0.7071f;
 
-        /* Dolby Surround Pro Logic (native f32, no s16 quantization) */
-        out_stereo[i][0] = fl + mono_center - surr;
-        out_stereo[i][1] = fr + mono_center + surr;
+        /* Dolby Surround Pro Logic (native f32, -3 dB Lt/Rt matrix headroom) */
+        out_stereo[i][0] = (fl + mono_center - surr) * 0.70710678f;
+        out_stereo[i][1] = (fr + mono_center + surr) * 0.70710678f;
     }
 }
 

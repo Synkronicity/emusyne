@@ -66,6 +66,7 @@ hrtf_filter_set_target_params(HrtfFilter *f, float hrir_coeff[2][HRTF_NUM_TAPS],
         float *coeff = f->ch[ch].hrir_coeff_tar;
         memcpy(coeff, hrir_coeff[ch], sizeof(f->ch[ch].hrir_coeff_tar));
 
+#ifndef EMUSYNE_SYMPHONY_BUILD
         // Normalize coefficients for unity filter gain
         float s = 0.0f;
         for (int k = 0; k < HRTF_NUM_TAPS; k++) {
@@ -77,6 +78,7 @@ hrtf_filter_set_target_params(HrtfFilter *f, float hrir_coeff[2][HRTF_NUM_TAPS],
         for (int k = 0; k < HRTF_NUM_TAPS; k++) {
             coeff[k] /= s;
         }
+#endif
     }
 }
 

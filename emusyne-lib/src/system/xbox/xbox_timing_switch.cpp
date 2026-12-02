@@ -56,8 +56,10 @@ bool core::enter_dynamic_timing(bool paced) {
     if (host_call)
         host_call([](void *opaque) {
             auto &board = *static_cast<core *>(opaque);
-            board.stop_dsp_worker();
-            board.reset_dsp_code();
+            if (!board.use_symphony_apu) {
+                board.stop_dsp_worker();
+                board.reset_dsp_code();
+            }
             board.start_apu_thread();
             return 0;
         }, this);
@@ -76,7 +78,7 @@ void core::leave_dynamic_timing() {
             host_call([](void *opaque) {
                 auto &board = *static_cast<core *>(opaque);
                 board.stop_apu_thread();
-                board.reset_dsp_code();
+                if (!board.use_symphony_apu) board.reset_dsp_code();
                 return 0;
             }, this);
     }
@@ -86,7 +88,7 @@ void core::leave_dynamic_timing() {
     dynamic.enabled = dynamic.live = dynamic.slice_active = false;
     frame_event_at = master_cycles + frame_cycles;
     gpu.hand_over_by_progress = false;
-    if (host_call)
+    if (host_call && !use_symphony_apu)
         host_call([](void *opaque) {
             static_cast<core *>(opaque)->start_dsp_worker();
             return 0;

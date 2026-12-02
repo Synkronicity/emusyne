@@ -24,7 +24,7 @@ struct jsm_core_option {
     char key[64]{}; // ini storage key,  e.g. "arm7_mode"
     char label[64]{}; // display label,    e.g. "ARM7 CPU Mode"
 
-    enum Kind { OPTION_ENUM, OPTION_BOOL, OPTION_STRING, OPTION_BUTTON } kind = OPTION_ENUM;
+    enum Kind { OPTION_ENUM, OPTION_BOOL, OPTION_INT, OPTION_STRING, OPTION_BUTTON } kind = OPTION_ENUM;
 
     bool runtime_only = false;
     bool construct_only = false;
@@ -37,6 +37,8 @@ struct jsm_core_option {
     jsm_core_option_choice choices[MAX_CHOICES]{};
     i32 num_choices = 0;
     i32 value = 0;
+    i32 min_value = 0;
+    i32 max_value = 100;
     char str_value[256]{}; // current value for OPTION_STRING
 
     void add_choice(const char *lbl, i32 val) {

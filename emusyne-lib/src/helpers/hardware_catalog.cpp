@@ -514,6 +514,18 @@ static bool validate_core_options(std::span<const core_option_description> optio
         if (option.kind == COK_boolean && option.default_integer != 0 && option.default_integer != 1)
             return fail(error, CEK_invalid_value, owner_id, option.id,
                 "boolean core option default is not zero or one");
+        if (option.kind != COK_integer && option.has_integer_range)
+            return fail(error, CEK_invalid_value, owner_id, option.id,
+                "non-integer core option has an integer range");
+        if (option.kind == COK_integer && option.has_integer_range) {
+            if (option.maximum_integer < option.minimum_integer)
+                return fail(error, CEK_invalid_value, owner_id, option.id,
+                    "core option integer range is reversed");
+            if (option.default_integer < option.minimum_integer
+                || option.default_integer > option.maximum_integer)
+                return fail(error, CEK_invalid_value, owner_id, option.id,
+                    "core option integer default is outside the option range");
+        }
         if (option.kind == COK_action && (option.persistent || option.record))
             return fail(error, CEK_invalid_value, owner_id, option.id,
                 "action core option cannot be persistent or recorded");

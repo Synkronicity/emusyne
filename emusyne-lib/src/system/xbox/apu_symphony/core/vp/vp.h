@@ -101,6 +101,11 @@ typedef struct {
 
     uint32_t inbuf_sge_handle; //FIXME: Where is this stored?
     uint32_t outbuf_sge_handle; //FIXME: Where is this stored?
+#ifdef EMUSYNE_SYMPHONY_BUILD
+    bool idle_walk;
+    uint8_t idle_list;
+    uint64_t idle_seen[4];
+#endif
 } MCPXAPUVPState;
 
 #ifndef EMUSYNE_SYMPHONY_BUILD
@@ -108,6 +113,7 @@ extern const MemoryRegionOps vp_ops;
 #else
 uint64_t mcpx_apu_vp_read(MCPXAPUState *d, hwaddr addr, unsigned int size);
 void mcpx_apu_vp_write(MCPXAPUState *d, hwaddr addr, uint64_t val, unsigned int size);
+void mcpx_apu_vp_fe_control_written(MCPXAPUState *d);
 #endif
 
 void mcpx_apu_vp_init(MCPXAPUState *d);

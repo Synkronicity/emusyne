@@ -5,10 +5,61 @@
 #include <string>
 
 namespace XBOX {
+void core::sync_symphony_eeprom() {
+    if (!smbus.eeprom.loaded) return;
+    const u8 *const p = &smbus.eeprom.bytes[0x98];
+    const u32 flags = static_cast<u32>(p[0]) |
+                      (static_cast<u32>(p[1]) << 8) |
+                      (static_cast<u32>(p[2]) << 16) |
+                      (static_cast<u32>(p[3]) << 24);
+    const bool surround_51 = ((flags & 0x00010000u) != 0u) || ((flags & 0x00000002u) != 0u);
+    if (!before_first_frame() && use_symphony_apu) {
+        apu_lock held(*this);
+        auto cfg = symphony_apu.current_config();
+        cfg.eeprom_surround_51 = surround_51;
+        symphony_apu.apply_config(cfg);
+    } else {
+        auto cfg = symphony_apu.current_config();
+        cfg.eeprom_surround_51 = surround_51;
+        symphony_apu.apply_config(cfg);
+    }
+}
+
 void core::option_changed(const char *key, i32 value) {
     if (std::string replacement(key); core_option_replace_deprecated(replacement, value, true, "a core option")) {
         option_changed(replacement.c_str(), value);
         return;
+    }
+    const auto update_symphony_cfg = [&](auto &&mutate) {
+        if (!before_first_frame() && use_symphony_apu) {
+            apu_lock held(*this);
+            auto cfg = symphony_apu.current_config();
+            mutate(cfg);
+            symphony_apu.apply_config(cfg);
+        } else {
+            auto cfg = symphony_apu.current_config();
+            mutate(cfg);
+            symphony_apu.apply_config(cfg);
+        }
+    };
+    if (!std::strcmp(key, "xbox_apu_backend") && value >= 0 && value <= 1 && before_first_frame()) {
+        use_symphony_apu = (value == 1);
+        if (use_symphony_apu) {
+            stop_dsp_worker();
+            apu.gp.observer = {};
+            apu_host.surround = {};
+            apu_host.thread.async.store(false, std::memory_order_relaxed);
+            auto cfg = symphony_apu.current_config();
+            cfg.dsp = dsp_off_request.load(std::memory_order_relaxed)
+                          ? SYMPHONY::config::dsp_mode::hle
+                          : SYMPHONY::config::dsp_mode::lle;
+            symphony_apu.apply_config(cfg);
+            sync_symphony_eeprom();
+            symphony_apu.attach(this);
+            symphony_apu.reset();
+        } else if (audio_ring) {
+            attach_surround_tap();
+        }
     }
     if (!std::strcmp(key, "xbox_timing") && value >= 0 && value <= 2)
         timing_request.store(value, std::memory_order_release);
@@ -24,6 +75,36 @@ void core::option_changed(const char *key, i32 value) {
     if (!std::strcmp(key, "xbox_dsp_emulation") && value >= 0 && value <= 1) {
         dsp_off_request.store(value == 0, std::memory_order_relaxed);
         if (before_first_frame()) dsps_off = value == 0;
+        update_symphony_cfg([&](SYMPHONY::config &cfg) {
+            cfg.dsp = value == 1 ? SYMPHONY::config::dsp_mode::lle : SYMPHONY::config::dsp_mode::hle;
+        });
+    }
+    if (!std::strcmp(key, "xbox_symphony_endpoint") && value >= 0 && value <= 1) {
+        update_symphony_cfg([&](SYMPHONY::config &cfg) {
+            cfg.endpoint = value == 1 ? SYMPHONY::config::endpoint_mode::speakers
+                                      : SYMPHONY::config::endpoint_mode::headphones;
+        });
+    }
+    if (!std::strcmp(key, "xbox_symphony_legacy") && value >= 0 && value <= 1) {
+        update_symphony_cfg([&](SYMPHONY::config &cfg) {
+            cfg.legacy = value == 1 ? SYMPHONY::config::legacy_mode::pro_logic_ii
+                                    : SYMPHONY::config::legacy_mode::none;
+        });
+    }
+    if (!std::strcmp(key, "xbox_hle_room") && value >= 0 && value <= 100) {
+        update_symphony_cfg([&](SYMPHONY::config &cfg) {
+            cfg.hle_room_size = static_cast<f32>(value) / 100.0f;
+        });
+    }
+    if (!std::strcmp(key, "xbox_hle_damping") && value >= 0 && value <= 100) {
+        update_symphony_cfg([&](SYMPHONY::config &cfg) {
+            cfg.hle_damping = static_cast<f32>(value) / 100.0f;
+        });
+    }
+    if (!std::strcmp(key, "xbox_hle_wet") && value >= 0 && value <= 100) {
+        update_symphony_cfg([&](SYMPHONY::config &cfg) {
+            cfg.hle_wet_level = static_cast<f32>(value) / 100.0f;
+        });
     }
     if (!std::strcmp(key, "xbox_network") && value >= 0 && value <= 2)
         network_request.store(value, std::memory_order_release);
@@ -78,8 +159,10 @@ void core::apply_console_options() {
         const u32 allowed = disc_regions.load(std::memory_order_relaxed);
         settings.region = allowed & 1 ? 1 : allowed & 2 ? 2 : allowed & 4                               ? 3 : 0;
     }
-    if (!smbus.eeprom.loaded || !apply_console_settings(smbus.eeprom.bytes, settings, host_zone_known ? &host_zone : nullptr))
-        return;
+    if (!smbus.eeprom.loaded) return;
+    const bool changed = apply_console_settings(smbus.eeprom.bytes, settings, host_zone_known ? &host_zone : nullptr);
+    sync_symphony_eeprom();
+    if (!changed) return;
     smbus.eeprom.dirty = true;
     publish_eeprom();
 }

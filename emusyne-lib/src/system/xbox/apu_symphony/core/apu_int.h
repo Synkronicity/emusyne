@@ -69,6 +69,19 @@ typedef struct MCPXAPUState {
 #ifdef EMUSYNE_SYMPHONY_BUILD
     const SymphonyHostBus *host_bus;
     bool irq_asserted;
+    uint32_t xgscnt;
+    bool logged_gp_unreset;
+    bool logged_ep_unreset;
+    bool logged_first_irq;
+    bool ep_ever_unreset;
+    bool gp_fifo0_active;
+    uint16_t gp_fifo0_r;
+    uint16_t gp_fifo0_w;
+    float gp_fifo0_tap[512][2];
+    bool gp_surround_valid;
+    float gp_surround_tap[32][6];
+    uint64_t gp_cycles_sum;
+    uint64_t gp_cap_hits;
 
     /* Runtime audio mode options configured by symphony_apu_set_mode() */
     bool opt_use_lle_dsp;

@@ -30,6 +30,10 @@
 #define GP_MAX_SUBFRAME_CYCLES 100000
 #define GP_LLE_FX_GAIN 0.35f
 
+_Static_assert(DSP_MIXBUFFER_BASE == GP_DSP_MIXBUF_BASE &&
+               DSP_MIXBUFFER_SIZE == NUM_MIXBINS * NUM_SAMPLES_PER_FRAME,
+               "GP mixbuffer layout mismatch");
+
 static uint8_t ep_silence[sizeof(int16_t[256][6])] = { 0 };
 
 #ifndef EMUSYNE_SYMPHONY_BUILD
@@ -144,11 +148,12 @@ static inline uint32_t float_to_24b_clamped(float v)
 void mcpx_apu_update_dsp_preference(MCPXAPUState *d)
 {
 #ifdef EMUSYNE_SYMPHONY_BUILD
-    int use_dsp = d->opt_use_lle_dsp ? 1 : 0;
+    bool effective_lle = d->opt_use_lle_dsp || !d->ep_ever_unreset;
+    int use_dsp = effective_lle ? 1 : 0;
     d->is_5_1_active = d->opt_is_5_1_eeprom;
     if (d->last_known_dsp_pref != use_dsp) {
         d->monitor.point = MCPX_APU_DEBUG_MON_GP_OR_EP;
-        d->gp.realtime = d->opt_use_lle_dsp;
+        d->gp.realtime = effective_lle;
         d->ep.realtime = true;
         d->last_known_dsp_pref = use_dsp;
     }
@@ -190,10 +195,21 @@ static void scatter_gather_rw(MCPXAPUState *d, hwaddr sge_base,
 #ifdef EMUSYNE_SYMPHONY_BUILD
         uint32_t prd_address = symphony_ldl_le_phys(d->host_bus,
                                                     sge_base + (hwaddr)page_entry * 8 + 0);
-        hwaddr paddr = (hwaddr)prd_address + offset_in_page;
+        hwaddr paddr = (hwaddr)(prd_address & 0xFFFFF000u) + offset_in_page;
 
         if (bytes_to_copy > len) {
             bytes_to_copy = (unsigned int)len;
+        }
+
+        while (bytes_to_copy < len && (page_entry + 1u) <= max_sge) {
+            uint32_t next_prd = symphony_ldl_le_phys(
+                d->host_bus, sge_base + (hwaddr)(page_entry + 1u) * 8 + 0);
+            if ((hwaddr)(next_prd & 0xFFFFF000u) != paddr + bytes_to_copy) {
+                break;
+            }
+            page_entry += 1u;
+            size_t rem = len - bytes_to_copy;
+            bytes_to_copy += (unsigned int)((rem < TARGET_PAGE_SIZE) ? rem : TARGET_PAGE_SIZE);
         }
 
         uint64_t ram_size = d->host_bus ? d->host_bus->ram_size : 0;
@@ -249,6 +265,18 @@ static void scatter_gather_rw(MCPXAPUState *d, hwaddr sge_base,
         offset_in_page = 0;
     }
 }
+
+#ifdef EMUSYNE_SYMPHONY_BUILD
+static void gp_surround_tap_cb(void *opaque, const float ch6[32][6])
+{
+    MCPXAPUState *d = opaque;
+    if (!d) {
+        return;
+    }
+    memcpy(d->gp_surround_tap, ch6, sizeof(d->gp_surround_tap));
+    d->gp_surround_valid = true;
+}
+#endif
 
 static void gp_scratch_rw(void *opaque, uint8_t *ptr, uint32_t addr, size_t len,
                           bool dir)
@@ -347,6 +375,25 @@ static void gp_fifo_rw(void *opaque, uint8_t *ptr, unsigned int index,
     if (end <= base) {
         return;
     }
+#ifdef EMUSYNE_SYMPHONY_BUILD
+    if (dir && index == 0 && !d->ep_ever_unreset && ptr != NULL && len >= 4u) {
+        d->gp_fifo0_active = true;
+        size_t pairs = len / 4u;
+        for (size_t k = 0; k < pairs; k++) {
+            if ((uint16_t)(d->gp_fifo0_w - d->gp_fifo0_r) >= 512u) {
+                d->gp_fifo0_r = (uint16_t)(d->gp_fifo0_w - 511u);
+            }
+            int16_t s_l = (int16_t)((uint16_t)ptr[4u * k + 0u] |
+                                    ((uint16_t)ptr[4u * k + 1u] << 8u));
+            int16_t s_r = (int16_t)((uint16_t)ptr[4u * k + 2u] |
+                                    ((uint16_t)ptr[4u * k + 3u] << 8u));
+            uint16_t dst = d->gp_fifo0_w & 511u;
+            d->gp_fifo0_tap[dst][0] = (float)s_l * (1.0f / 32768.0f);
+            d->gp_fifo0_tap[dst][1] = (float)s_r * (1.0f / 32768.0f);
+            d->gp_fifo0_w++;
+        }
+    }
+#endif
     if (cur >= end) {
         cur = base + ((cur - base) % (end - base));
     }
@@ -630,6 +677,11 @@ static void ep_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
     } else if (addr == NV_PAPU_EPRST) {
         proc_rst_write(d->ep.dsp, d->ep.regs[NV_PAPU_EPRST], (uint32_t)val);
         d->ep.regs[NV_PAPU_EPRST] = (uint32_t)val;
+#ifdef EMUSYNE_SYMPHONY_BUILD
+        if ((val & NV_PAPU_GPRST_GPRST) && (val & NV_PAPU_GPRST_GPDSPRST)) {
+            d->ep_ever_unreset = true;
+        }
+#endif
         if (!(val & NV_PAPU_GPRST_GPRST) || !(val & NV_PAPU_GPRST_GPDSPRST)) {
             ep_lfe_filter_reset(d);
         }
@@ -678,10 +730,12 @@ static void mcpx_apu_dsp_frame_internal(MCPXAPUState *d,
                                         float out_ch6[NUM_SAMPLES_PER_FRAME][6])
 {
 #ifdef EMUSYNE_SYMPHONY_BUILD
-    bool lle_dsp = d->opt_use_lle_dsp;
+    bool boot_gp_lle = !d->ep_ever_unreset;
+    bool lle_dsp = d->opt_use_lle_dsp || boot_gp_lle;
     bool run_gp_handshake = (!lle_dsp &&
         (d->gp_handshake_subframes > 0 || (d->ep_frame_div & 31) == 0));
 #else
+    bool boot_gp_lle = false;
     bool lle_dsp = g_config.audio.use_dsp;
     bool is_headphones = (g_config.audio.endpoint_mode == 1);
     bool run_gp_handshake = (!lle_dsp &&
@@ -691,13 +745,14 @@ static void mcpx_apu_dsp_frame_internal(MCPXAPUState *d,
     uint32_t orig_mixbuf[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME] = { 0 };
 
     /* Write VP results to the GP DSP MIXBUF if GP DSP will execute this frame */
-    if (lle_dsp || run_gp_handshake) {
+    if ((lle_dsp || run_gp_handshake) && d->gp.dsp && d->gp.dsp->c_core) {
+        uint32_t *mixbuf = d->gp.dsp->c_core->mixbuffer;
         for (int mixbin = 0; mixbin < NUM_MIXBINS; mixbin++) {
-            uint32_t base = GP_DSP_MIXBUF_BASE + mixbin * NUM_SAMPLES_PER_FRAME;
+            uint32_t base = (uint32_t)(mixbin * NUM_SAMPLES_PER_FRAME);
             for (int sample = 0; sample < NUM_SAMPLES_PER_FRAME; sample++) {
                 uint32_t w = float_to_24b(mixbins[mixbin][sample]);
                 orig_mixbuf[mixbin][sample] = w;
-                dsp_write_memory(d->gp.dsp, 'X', base + sample, w);
+                mixbuf[base + (uint32_t)sample] = w;
             }
         }
     }
@@ -711,6 +766,9 @@ static void mcpx_apu_dsp_frame_internal(MCPXAPUState *d,
     float wet_rr[NUM_SAMPLES_PER_FRAME] = { 0 };
 
     bool gp_ran = false;
+#ifdef EMUSYNE_SYMPHONY_BUILD
+    d->gp_surround_valid = false;
+#endif
 
     /* Step A — GP DSP vs. HLE Freeverb Execution */
     if (lle_dsp) {
@@ -723,7 +781,13 @@ static void mcpx_apu_dsp_frame_internal(MCPXAPUState *d,
                    dsp_get_cycle_count(d->gp.dsp) < GP_MAX_SUBFRAME_CYCLES) {
                 dsp_run(d->gp.dsp, 1000);
             }
-#ifndef EMUSYNE_SYMPHONY_BUILD
+#ifdef EMUSYNE_SYMPHONY_BUILD
+            uint32_t ran_cyc = dsp_get_cycle_count(d->gp.dsp);
+            d->gp_cycles_sum += ran_cyc;
+            if (ran_cyc >= GP_MAX_SUBFRAME_CYCLES) {
+                d->gp_cap_hits++;
+            }
+#else
             g_dbg.gp.cycles = dsp_get_cycle_count(d->gp.dsp);
 #endif
             gp_ran = true;
@@ -748,7 +812,13 @@ static void mcpx_apu_dsp_frame_internal(MCPXAPUState *d,
                    dsp_get_cycle_count(d->gp.dsp) < GP_MAX_SUBFRAME_CYCLES) {
                 dsp_run(d->gp.dsp, 1000);
             }
-#ifndef EMUSYNE_SYMPHONY_BUILD
+#ifdef EMUSYNE_SYMPHONY_BUILD
+            uint32_t ran_cyc = dsp_get_cycle_count(d->gp.dsp);
+            d->gp_cycles_sum += ran_cyc;
+            if (ran_cyc >= GP_MAX_SUBFRAME_CYCLES) {
+                d->gp_cap_hits++;
+            }
+#else
             g_dbg.gp.cycles = dsp_get_cycle_count(d->gp.dsp);
 #endif
         }
@@ -772,17 +842,28 @@ static void mcpx_apu_dsp_frame_internal(MCPXAPUState *d,
     bool gp_modified_bin[NUM_MIXBINS] = { false };
     bool gp_has_audio[6] = { false };
     float gp_ch[6][NUM_SAMPLES_PER_FRAME] = { 0 };
+#ifdef EMUSYNE_SYMPHONY_BUILD
+    bool use_boot_fifo0 = boot_gp_lle && gp_ran && d->gp_fifo0_active;
+    bool use_gp_surround_tap = !use_boot_fifo0 && !boot_gp_lle && lle_dsp &&
+                               d->is_5_1_active && gp_ran && d->gp_surround_valid;
+#else
+    bool use_boot_fifo0 = false;
+    bool use_gp_surround_tap = false;
+    (void)boot_gp_lle;
+#endif
 
-    if (lle_dsp && gp_ran) {
+    if (lle_dsp && gp_ran && !use_boot_fifo0 && !use_gp_surround_tap &&
+        d->gp.dsp && d->gp.dsp->c_core) {
+        const uint32_t *mixbuf = d->gp.dsp->c_core->mixbuffer;
         for (int m = 0; m < NUM_MIXBINS; m++) {
-            uint32_t base = GP_DSP_MIXBUF_BASE + m * NUM_SAMPLES_PER_FRAME;
+            uint32_t base = (uint32_t)(m * NUM_SAMPLES_PER_FRAME);
             for (int s = 0; s < NUM_SAMPLES_PER_FRAME; s++) {
-                uint32_t cur_val = dsp_read_memory(d->gp.dsp, 'X', base + s);
+                uint32_t cur_val = mixbuf[base + (uint32_t)s];
                 if (cur_val != orig_mixbuf[m][s]) {
                     gp_modified_bin[m] = true;
                 }
                 if (m < 6) {
-                    float f = int24_to_float(cur_val);
+                    float f = int24_to_float((int32_t)cur_val);
                     gp_ch[m][s] = f;
                     if (fabsf(f) > 1e-6f) {
                         gp_has_audio[m] = true;
@@ -794,17 +875,87 @@ static void mcpx_apu_dsp_frame_internal(MCPXAPUState *d,
 
     /* Step B — Assemble the 6-Channel Internal Frame ch6[32][6] (FL, FR, FC, LFE, RL, RR) */
     float ch6[NUM_SAMPLES_PER_FRAME][6];
+#ifdef EMUSYNE_SYMPHONY_BUILD
+    if (use_boot_fifo0) {
+        /* During the BIOS boot animation (before any game unresets EP), GP
+         * synthesizes the complete stereo master output into GP Output FIFO 0. */
+        float fifo_peak = 0.0f;
+        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+            if (d->gp_fifo0_r != d->gp_fifo0_w) {
+                uint16_t src = d->gp_fifo0_r & 511u;
+                float sl = d->gp_fifo0_tap[src][0];
+                float sr = d->gp_fifo0_tap[src][1];
+                ch6[i][0] = sl;
+                ch6[i][1] = sr;
+                if (fabsf(sl) > fifo_peak) fifo_peak = fabsf(sl);
+                if (fabsf(sr) > fifo_peak) fifo_peak = fabsf(sr);
+                d->gp_fifo0_r++;
+            } else {
+                ch6[i][0] = 0.0f;
+                ch6[i][1] = 0.0f;
+            }
+            ch6[i][2] = 0.0f;
+            ch6[i][3] = 0.0f;
+            ch6[i][4] = 0.0f;
+            ch6[i][5] = 0.0f;
+        }
+        if (fifo_peak > 1e-5f && d->gp.dsp && d->gp.dsp->c_core &&
+            !d->gp.dsp->c_core->logged_flubber_fifo0) {
+            d->gp.dsp->c_core->logged_flubber_fifo0 = true;
+            fprintf(stderr,
+                    "[symphony] First non-zero Flubber GP FIFO0 audio (peak=%.4f)\n",
+                    (double)fifo_peak);
+        }
+    } else if (use_gp_surround_tap) {
+        memcpy(ch6, d->gp_surround_tap, sizeof(ch6));
+        if (d->gp.dsp && d->gp.dsp->c_core &&
+            !d->gp.dsp->c_core->logged_surround_tap) {
+            float surr_peak = 0.0f;
+            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+                for (int c = 0; c < 6; c++) {
+                    float a = fabsf(ch6[i][c]);
+                    if (a > surr_peak) surr_peak = a;
+                }
+            }
+            if (surr_peak > 1e-5f) {
+                d->gp.dsp->c_core->logged_surround_tap = true;
+                fprintf(stderr,
+                        "[symphony] First non-zero GP 6-ring surround tap (peak=%.4f)\n",
+                        (double)surr_peak);
+            }
+        }
+    } else
+#endif
     if (lle_dsp && gp_ran) {
         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
             for (int b = 0; b < 6; b++) {
                 if (b < 2 && gp_modified_bin[b] && gp_has_audio[b]) {
-                    float gp_fx = gp_ch[b][i] - mixbins[b][i];
+                    float orig_dry = int24_to_float((int32_t)orig_mixbuf[b][i]);
+                    float gp_fx = clampf(gp_ch[b][i] - orig_dry, -1.0f, 1.0f);
                     ch6[i][b] = mixbins[b][i] + GP_LLE_FX_GAIN * gp_fx;
                 } else {
                     ch6[i][b] = mixbins[b][i];
                 }
             }
         }
+#ifdef EMUSYNE_SYMPHONY_BUILD
+        if (!boot_gp_lle && d->gp.dsp && d->gp.dsp->c_core &&
+            !d->gp.dsp->c_core->logged_lle_fallback) {
+            float fb_peak = 0.0f;
+            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+                for (int c = 0; c < 6; c++) {
+                    float a = fabsf(ch6[i][c]);
+                    if (a > fb_peak) fb_peak = a;
+                }
+            }
+            if (fb_peak > 1e-5f) {
+                d->gp.dsp->c_core->logged_lle_fallback = true;
+                fprintf(stderr,
+                        "[symphony] First non-zero GP LLE mixbuffer fallback (peak=%.4f)\n",
+                        (double)fb_peak);
+            }
+        }
+#endif
     } else if (lle_dsp && !gp_ran) {
         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
             for (int b = 0; b < 6; b++) {
@@ -823,21 +974,26 @@ static void mcpx_apu_dsp_frame_internal(MCPXAPUState *d,
         }
     }
 
-    /* Unify 3D HRTF Submix Accumulation across both LLE and HLE modes */
-    static const int corner_to_ch6[4] = { 0, 4, 1, 5 }; /* 0=FL, 1=RL, 2=FR, 3=RR */
-    float submix_gain = (lle_dsp && gp_ran) ? (1.0f - GP_LLE_FX_GAIN) : 1.0f;
-    for (int k = 0; k < 4; k++) {
-        uint8_t sb = d->vp.hrtf_submix[k] & 0x1F;
-        if (sb >= 6 && sb < 31) {
-            /* If rear channels share the same submix bin as front channels,
-             * skip rear accumulation to avoid double-summing into the same stereo stage */
-            if ((k == 1 && sb == (d->vp.hrtf_submix[0] & 0x1F)) ||
-                (k == 3 && sb == (d->vp.hrtf_submix[2] & 0x1F))) {
-                continue;
-            }
-            int ch = corner_to_ch6[k];
-            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-                ch6[i][ch] += submix_gain * mixbins[sb][i];
+    /* Unify 3D HRTF Submix Accumulation when not already mixed by GP DMA tap */
+    if (!use_boot_fifo0 && !use_gp_surround_tap) {
+        static const int corner_to_ch6[4] = { 0, 4, 1, 5 }; /* 0=FL, 1=RL, 2=FR, 3=RR */
+        for (int k = 0; k < 4; k++) {
+            uint8_t sb = d->vp.hrtf_submix[k] & 0x1F;
+            if (sb >= 6 && sb < 31) {
+                /* If rear channels share the same submix bin as front channels,
+                 * skip rear accumulation to avoid double-summing into the same stereo stage */
+                if ((k == 1 && sb == (d->vp.hrtf_submix[0] & 0x1F)) ||
+                    (k == 3 && sb == (d->vp.hrtf_submix[2] & 0x1F))) {
+                    continue;
+                }
+                int ch = corner_to_ch6[k];
+                float submix_gain = (lle_dsp && gp_ran && ch < 2 &&
+                                     gp_modified_bin[ch] && gp_has_audio[ch])
+                                        ? (1.0f - GP_LLE_FX_GAIN)
+                                        : 1.0f;
+                for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+                    ch6[i][ch] += submix_gain * mixbins[sb][i];
+                }
             }
         }
     }
@@ -1021,6 +1177,9 @@ static void dsp_clear_memories(DSPState *dsp)
     memset(dsp->c_core->xram, 0, sizeof(dsp->c_core->xram));
     memset(dsp->c_core->yram, 0, sizeof(dsp->c_core->yram));
     memset(dsp->c_core->mixbuffer, 0, sizeof(dsp->c_core->mixbuffer));
+    dsp->c_core->logged_flubber_fifo0 = false;
+    dsp->c_core->logged_surround_tap = false;
+    dsp->c_core->logged_lle_fallback = false;
     dsp_invalidate_opcache(dsp);
 }
 
@@ -1032,6 +1191,13 @@ void mcpx_apu_dsp_reset(MCPXAPUState *d)
     memset(d->ep.regs, 0, sizeof(d->ep.regs));
     d->gp_handshake_subframes = 64;
     d->ep_litmus_logged = false;
+    d->ep_ever_unreset = false;
+    d->gp_fifo0_active = false;
+    d->gp_fifo0_r = 0u;
+    d->gp_fifo0_w = 0u;
+    memset(d->gp_fifo0_tap, 0, sizeof(d->gp_fifo0_tap));
+    d->gp_surround_valid = false;
+    memset(d->gp_surround_tap, 0, sizeof(d->gp_surround_tap));
     if (d->freeverb.initialized) {
         hle_freeverb_reset(&d->freeverb);
     } else {
@@ -1069,6 +1235,9 @@ void mcpx_apu_dsp_init(MCPXAPUState *d)
     ep_lfe_filter_reset(d);
 
     d->gp.dsp = dsp_init(d, gp_scratch_rw, gp_fifo_rw, true);
+#ifdef EMUSYNE_SYMPHONY_BUILD
+    d->gp.dsp->dma.surround_tap = gp_surround_tap_cb;
+#endif
     dsp_set_halt_requested(d->gp.dsp, false);
     dsp_set_cycle_count(d->gp.dsp, 0);
 

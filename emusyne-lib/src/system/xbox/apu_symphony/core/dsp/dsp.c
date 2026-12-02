@@ -64,10 +64,34 @@ static uint32_t read_peripheral(DSPState *dsp, uint32_t address)
         break;
     case DSP_REG_PERIPH_HBAR: /* 0xFFFFC5 */
         v = (dsp->hbar & ~0x86) | (dsp->interrupts & 0x06) | (dsp->dma.eol ? INTERRUPT_DMA_EOL : 0);
+        if (dsp->c_core &&
+            (dsp->interrupts & 0x0Fu) == 0u &&
+            !dsp->dma.eol &&
+            !(dsp->dma.control & DMA_CONTROL_RUNNING)) {
+            dsp_core_t *core = dsp->c_core;
+            uint32_t delta_cyc = core->cycle_count - core->last_hbar_poll_cycle;
+            if (core->pc == core->last_hbar_poll_pc &&
+                core->mem_write_gen == core->last_hbar_write_gen &&
+                delta_cyc > 0u && delta_cyc <= 64u) {
+                dsp->hbar_idle_polls++;
+                if (dsp->hbar_idle_polls >= 16u) {
+                    dsp->hbar_idle_polls = 0u;
+                    dsp_set_halt_requested(dsp, true);
+                }
+            } else {
+                dsp->hbar_idle_polls = 1u;
+            }
+            core->last_hbar_poll_pc = core->pc;
+            core->last_hbar_poll_cycle = core->cycle_count;
+            core->last_hbar_write_gen = core->mem_write_gen;
+        } else {
+            dsp->hbar_idle_polls = 0u;
+        }
         break;
     case DSP_REG_PERIPH_HORX: /* 0xFFFFC6 */
         v = dsp->horx;
         dsp->hsr &= ~DSP_HSR_HRDF;
+        dsp->hbar_idle_polls = 0u;
         break;
     case DSP_REG_PERIPH_HOTX: /* 0xFFFFC7 */
         v = dsp->hotx;
@@ -83,6 +107,9 @@ static uint32_t read_peripheral(DSPState *dsp, uint32_t address)
         v = dsp_dma_read(&dsp->dma, DMA_START_BLOCK);
         break;
     case 0xFFFFD6:
+        if (dsp->dma.control & DMA_CONTROL_RUNNING) {
+            dsp->hbar_idle_polls = 0u;
+        }
         v = dsp_dma_read(&dsp->dma, DMA_CONTROL);
         break;
     case 0xFFFFD7:
@@ -107,6 +134,7 @@ static uint32_t read_peripheral(DSPState *dsp, uint32_t address)
 
 static void write_peripheral(DSPState *dsp, uint32_t address, uint32_t value)
 {
+    dsp->hbar_idle_polls = 0u;
     switch (address) {
     case DSP_REG_PERIPH_HCR: /* 0xFFFFC2 */
         dsp->hcr = value & 0x00FFFFFF;
@@ -177,6 +205,7 @@ static void c_write_peripheral(dsp_core_t *core, uint32_t address,
 
 static void dsp_start_frame_impl(DSPState *dsp)
 {
+    dsp->hbar_idle_polls = 0u;
     dsp->interrupts |= INTERRUPT_START_FRAME;
     dsp->hsr |= DSP_HSR_HRDF;
     if (dsp->hcr & DSP_HCR_HRIE) {
@@ -219,6 +248,7 @@ DSPState *dsp_init(void *rw_opaque, dsp_scratch_rw_func scratch_rw,
     dsp->c_core = core;
 
     dsp->dma.mem_opaque = core;
+    dsp->dma.fast_core = core;
     dsp->dma.mem_read = c_dma_mem_read;
     dsp->dma.mem_write = c_dma_mem_write;
     dsp->dma.scratch_buf_size = 16384u;
@@ -262,6 +292,7 @@ void dsp_reset(DSPState *dsp)
     dsp->hbar = 0x80;
     dsp->horx = 0;
     dsp->hotx = 0;
+    dsp->hbar_idle_polls = 0u;
     dsp->interrupts = 0;
     dsp->save_cycles = 0;
     dsp->dma.configuration = 0;

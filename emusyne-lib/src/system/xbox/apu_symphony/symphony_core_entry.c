@@ -1,5 +1,5 @@
 /*
- * Emusyne - Host-Agnostic Pure-C99 Entry Wrapper for Xemu Symphony MCPX APU
+ * Emusyne - Host-Agnostic Pure-C99 Entry Wrapper for Symphony MCPX APU
  *
  * Implements the 512 KB (0xFE800000..0xFE87FFFF) BAR MMIO decode, interrupt
  * evaluation, Sequencer Engine status, single-threaded 32-sample subframe
@@ -18,13 +18,23 @@ struct SymphonyCoreState {
     SymphonyHostBus bus;
 };
 
+static void symphony_init_default_regs(MCPXAPUState *d)
+{
+    d->regs[NV_PAPU_FECTL] = NV_PAPU_FECTL_ONES;
+    d->regs[NV_PAPU_TVL2D] = 0xFFFFu;
+    d->regs[NV_PAPU_CVL2D] = 0xFFFFu;
+    d->regs[NV_PAPU_NVL2D] = 0xFFFFu;
+    d->regs[NV_PAPU_TVL3D] = 0xFFFFu;
+    d->regs[NV_PAPU_CVL3D] = 0xFFFFu;
+    d->regs[NV_PAPU_NVL3D] = 0xFFFFu;
+    d->regs[NV_PAPU_TVLMP] = 0xFFFFu;
+    d->regs[NV_PAPU_CVLMP] = 0xFFFFu;
+    d->regs[NV_PAPU_NVLMP] = 0xFFFFu;
+}
+
 static void symphony_update_irq(SymphonyCoreState *s)
 {
     MCPXAPUState *d = &s->apu;
-
-    if (d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE_TRAPPED) {
-        qatomic_or(&d->regs[NV_PAPU_ISTS], NV_PAPU_ISTS_FETINTSTS);
-    }
 
     bool new_irq = false;
     if ((d->regs[NV_PAPU_IEN] & NV_PAPU_ISTS_GINTSTS) &&
@@ -40,6 +50,11 @@ static void symphony_update_irq(SymphonyCoreState *s)
     d->set_irq = false;
     if (new_irq != d->irq_asserted) {
         d->irq_asserted = new_irq;
+        if (new_irq && !d->logged_first_irq) {
+            d->logged_first_irq = true;
+            SYMPHONY_LOG("First APU IRQ asserted (ISTS=0x%08x, IEN=0x%08x)",
+                         d->regs[NV_PAPU_ISTS], d->regs[NV_PAPU_IEN]);
+        }
         if (s->bus.set_irq) {
             s->bus.set_irq(s->bus.opaque, new_irq);
         }
@@ -51,7 +66,7 @@ static uint32_t symphony_top_read32(MCPXAPUState *d, uint32_t aligned_addr)
     uint32_t r = 0u;
     switch (aligned_addr) {
     case NV_PAPU_XGSCNT:
-        r = (uint32_t)d->ep_frame_div * NUM_SAMPLES_PER_FRAME;
+        r = qatomic_read(&d->xgscnt);
         break;
     default:
         if (aligned_addr < 0x20000u) {
@@ -71,6 +86,26 @@ static void symphony_top_write32(MCPXAPUState *d, uint32_t aligned_addr, uint32_
     case NV_PAPU_ISTS:
         /* Write-1-to-clear interrupt status bits */
         qatomic_and(&d->regs[NV_PAPU_ISTS], ~val);
+        break;
+    case NV_PAPU_FECTL:
+        qatomic_set(&d->regs[NV_PAPU_FECTL], val | NV_PAPU_FECTL_ONES);
+        mcpx_apu_vp_fe_control_written(d);
+        break;
+    case NV_PAPU_XGSCNT:
+        if (val == 0u) {
+            qatomic_set(&d->xgscnt, 0u);
+        }
+        break;
+    case NV_PAPU_TVL2D:
+    case NV_PAPU_CVL2D:
+    case NV_PAPU_NVL2D:
+    case NV_PAPU_TVL3D:
+    case NV_PAPU_CVL3D:
+    case NV_PAPU_NVL3D:
+    case NV_PAPU_TVLMP:
+    case NV_PAPU_CVLMP:
+    case NV_PAPU_NVLMP:
+        qatomic_set(&d->regs[aligned_addr], val & 0xFFFFu);
         break;
     case NV_PAPU_FEMEMDATA:
         /* Magic front-end memory data write to guest physical FEMEMADDR */
@@ -133,6 +168,7 @@ SymphonyCoreState *symphony_apu_create(const SymphonyHostBus *bus)
 
     mcpx_apu_vp_init(&s->apu);
     mcpx_apu_dsp_init(&s->apu);
+    symphony_init_default_regs(&s->apu);
     mcpx_apu_vp_reset(&s->apu);
 
     return s;
@@ -156,8 +192,22 @@ void symphony_apu_reset(SymphonyCoreState *s)
     }
 
     memset(s->apu.regs, 0, sizeof(s->apu.regs));
+    symphony_init_default_regs(&s->apu);
+    s->apu.xgscnt = 0u;
     s->apu.ep_frame_div = 0;
     s->apu.set_irq = false;
+    s->apu.logged_gp_unreset = false;
+    s->apu.logged_ep_unreset = false;
+    s->apu.logged_first_irq = false;
+    s->apu.ep_ever_unreset = false;
+    s->apu.gp_fifo0_active = false;
+    s->apu.gp_fifo0_r = 0u;
+    s->apu.gp_fifo0_w = 0u;
+    memset(s->apu.gp_fifo0_tap, 0, sizeof(s->apu.gp_fifo0_tap));
+    s->apu.gp_surround_valid = false;
+    memset(s->apu.gp_surround_tap, 0, sizeof(s->apu.gp_surround_tap));
+    s->apu.gp_cycles_sum = 0u;
+    s->apu.gp_cap_hits = 0u;
 
     mcpx_apu_vp_reset(&s->apu);
     mcpx_apu_dsp_reset(&s->apu);
@@ -260,8 +310,20 @@ bool symphony_apu_mmio_write(SymphonyCoreState *s, uint32_t offset, uint8_t widt
         mcpx_apu_vp_write(d, aligned - 0x20000u, word_val, 4u);
     } else if (aligned < 0x40000u) {
         mcpx_apu_gp_write(d, aligned - 0x30000u, word_val, 4u);
+        if (aligned - 0x30000u == NV_PAPU_GPRST && !d->logged_gp_unreset &&
+            (word_val & (NV_PAPU_GPRST_GPRST | NV_PAPU_GPRST_GPDSPRST)) ==
+                (NV_PAPU_GPRST_GPRST | NV_PAPU_GPRST_GPDSPRST)) {
+            d->logged_gp_unreset = true;
+            SYMPHONY_LOG("First GP DSP unreset (GPRST=0x%08x)", word_val);
+        }
     } else if (aligned >= 0x50000u && aligned < 0x60000u) {
         mcpx_apu_ep_write(d, aligned - 0x50000u, word_val, 4u);
+        if (aligned - 0x50000u == NV_PAPU_EPRST && !d->logged_ep_unreset &&
+            (word_val & (NV_PAPU_GPRST_GPRST | NV_PAPU_GPRST_GPDSPRST)) ==
+                (NV_PAPU_GPRST_GPRST | NV_PAPU_GPRST_GPDSPRST)) {
+            d->logged_ep_unreset = true;
+            SYMPHONY_LOG("First EP DSP unreset (EPRST=0x%08x)", word_val);
+        }
     } else {
         SYMPHONY_LOG("MMIO write to unmapped APU window [0x%05x] = 0x%x (w=%u)",
                      offset, value, width);
@@ -276,6 +338,11 @@ bool symphony_apu_irq_level(const SymphonyCoreState *s)
     return s ? s->apu.irq_asserted : false;
 }
 
+uint32_t symphony_apu_ists(const SymphonyCoreState *s)
+{
+    return s ? qatomic_read(&s->apu.regs[NV_PAPU_ISTS]) : 0u;
+}
+
 bool symphony_apu_se_running(const SymphonyCoreState *s)
 {
     if (!s) {
@@ -284,16 +351,86 @@ bool symphony_apu_se_running(const SymphonyCoreState *s)
 
     const MCPXAPUState *d = &s->apu;
     uint32_t xcntmode = GET_MASK(d->regs[NV_PAPU_SECTL], NV_PAPU_SECTL_XCNTMODE);
-    uint32_t fectl = d->regs[NV_PAPU_FECTL];
+    return xcntmode != NV_PAPU_SECTL_XCNTMODE_OFF;
+}
 
-    if (xcntmode == NV_PAPU_SECTL_XCNTMODE_OFF) {
+uint32_t symphony_apu_xcntmode(const SymphonyCoreState *s)
+{
+    if (!s) {
+        return 0u;
+    }
+    return GET_MASK(s->apu.regs[NV_PAPU_SECTL], NV_PAPU_SECTL_XCNTMODE);
+}
+
+void symphony_apu_advance_xgscnt(SymphonyCoreState *s, uint32_t samples)
+{
+    if (!s || samples == 0u) {
+        return;
+    }
+    qatomic_set(&s->apu.xgscnt, qatomic_read(&s->apu.xgscnt) + samples);
+}
+
+bool symphony_apu_get_fifo0_ranges(const SymphonyCoreState *s,
+                                   uint32_t *gp_phys, uint32_t *gp_len,
+                                   uint32_t *ep_phys, uint32_t *ep_len)
+{
+    if (gp_phys) *gp_phys = 0u;
+    if (gp_len) *gp_len = 0u;
+    if (ep_phys) *ep_phys = 0u;
+    if (ep_len) *ep_len = 0u;
+
+    if (!s || !symphony_apu_se_running(s)) {
         return false;
     }
-    if (fectl & (NV_PAPU_FECTL_FEMETHMODE_TRAPPED | NV_PAPU_FECTL_FEMETHMODE_HALTED)) {
-        return false;
+
+    const MCPXAPUState *d = &s->apu;
+    uint32_t ram_size = d->host_bus ? d->host_bus->ram_size : 0u;
+
+    uint32_t gp_faddr = d->regs[NV_PAPU_GPFADDR];
+    uint32_t gp_max = d->regs[NV_PAPU_GPFMAXSGE];
+    uint32_t gp_base = GET_MASK(d->regs[NV_PAPU_GPOFBASE0], NV_PAPU_GPOFBASE0_VALUE);
+    uint32_t gp_end = GET_MASK(d->regs[NV_PAPU_GPOFEND0], NV_PAPU_GPOFEND0_VALUE);
+    uint32_t gp_page = gp_base / 4096u;
+    if (gp_phys && gp_len && gp_faddr != 0u && gp_end > gp_base && gp_page <= gp_max &&
+        (uint64_t)gp_faddr + (uint64_t)gp_page * 8u + 4u <= ram_size) {
+        uint32_t prd = symphony_ldl_le_phys(d->host_bus, gp_faddr + (hwaddr)gp_page * 8u);
+        uint32_t paddr = (prd & 0xFFFFF000u) + (gp_base & 4095u);
+        if ((uint64_t)paddr + 4u <= ram_size) {
+            *gp_phys = paddr;
+            *gp_len = 4u;
+        }
+    }
+
+    uint32_t ep_faddr = d->regs[NV_PAPU_EPFADDR] | d->ep.regs[NV_PAPU_EPFADDR];
+    uint32_t ep_max = d->regs[NV_PAPU_EPFMAXSGE] | d->ep.regs[NV_PAPU_EPFMAXSGE];
+    uint32_t ep_base = GET_MASK(d->regs[NV_PAPU_EPOFBASE0] | d->ep.regs[NV_PAPU_EPOFBASE0],
+                                NV_PAPU_GPOFBASE0_VALUE);
+    uint32_t ep_end = GET_MASK(d->regs[NV_PAPU_EPOFEND0] | d->ep.regs[NV_PAPU_EPOFEND0],
+                               NV_PAPU_GPOFEND0_VALUE);
+    uint32_t ep_page = ep_base / 4096u;
+    if (ep_phys && ep_len && ep_faddr != 0u && ep_end > ep_base && ep_page <= ep_max &&
+        (uint64_t)ep_faddr + (uint64_t)ep_page * 8u + 4u <= ram_size) {
+        uint32_t prd = symphony_ldl_le_phys(d->host_bus, ep_faddr + (hwaddr)ep_page * 8u);
+        uint32_t paddr = (prd & 0xFFFFF000u) + (ep_base & 4095u);
+        if ((uint64_t)paddr + 4u <= ram_size) {
+            *ep_phys = paddr;
+            *ep_len = 4u;
+        }
     }
 
     return true;
+}
+
+void symphony_apu_get_gp_perf(const SymphonyCoreState *s,
+                              uint64_t *gp_cycles_sum,
+                              uint64_t *gp_cap_hits)
+{
+    if (gp_cycles_sum) {
+        *gp_cycles_sum = s ? s->apu.gp_cycles_sum : 0u;
+    }
+    if (gp_cap_hits) {
+        *gp_cap_hits = s ? s->apu.gp_cap_hits : 0u;
+    }
 }
 
 void symphony_apu_step_subframe(SymphonyCoreState *s, float out_ch6[32][6])
@@ -321,7 +458,12 @@ void symphony_apu_step_subframe(SymphonyCoreState *s, float out_ch6[32][6])
     float local_ch6[NUM_SAMPLES_PER_FRAME][6];
     float (*dst_ch6)[6] = out_ch6 ? out_ch6 : local_ch6;
 
-    mcpx_apu_vp_frame(&s->apu, mixbins);
+    /* Voices render normally in FREE_RUNNING and TRAPPED modes; only HALTED
+     * holds the VP while the SE clock and GP/EP DSPs keep running. */
+    if ((s->apu.regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE) !=
+        NV_PAPU_FECTL_FEMETHMODE_HALTED) {
+        mcpx_apu_vp_frame(&s->apu, mixbins);
+    }
     mcpx_apu_dsp_frame_f32(&s->apu, mixbins, dst_ch6);
 
     s->apu.ep_frame_div++;

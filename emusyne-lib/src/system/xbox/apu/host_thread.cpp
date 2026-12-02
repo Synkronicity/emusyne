@@ -96,13 +96,17 @@ bool core::apu_gets_thread(bool say) {
 }
 
 void core::start_apu_thread() {
-    if (!dynamic.enabled) start_dsp_worker();
+    if (!dynamic.enabled && !use_symphony_apu) start_dsp_worker();
     if (apu_host.thread.enabled || !dynamic.enabled || !apu_host.thread.wait) return;
     if (!apu_gets_thread(true)) return;
     const i32 cores = WorkPool::performance_cores();
     {
-        const char *v = test_env("XBOX_APU_ASYNC");
-        apu_host.thread.async.store(!(v && !std::strcmp(v, "0")) && !dynamic.paced && !DSP56300::core::host_logging(), std::memory_order_relaxed);
+        if (use_symphony_apu) {
+            apu_host.thread.async.store(false, std::memory_order_relaxed);
+        } else {
+            const char *v = test_env("XBOX_APU_ASYNC");
+            apu_host.thread.async.store(!(v && !std::strcmp(v, "0")) && !dynamic.paced && !DSP56300::core::host_logging(), std::memory_order_relaxed);
+        }
         apu.front_end.roomy = apu_host.thread.async.load(std::memory_order_relaxed);
     }
     if (const char *v = test_env("XBOX_APU_HOLD_MS"); v && *v) apu_host.thread.hold.limit_ms = std::strtoull(v, nullptr, 10); // TEMP
@@ -222,7 +226,7 @@ void core::apu_thread_main() {
             if (sleep_us) std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
             else if (apu_thread.wait) {
                 u32 us = 1000;
-                if (async && horizon < done + ahead) us = static_cast<u32>(std::clamp<u64>((done + ahead - horizon) / (timing_hz / 1000000), 20, 1000));
+                if ((async || use_symphony_apu) && horizon < done + ahead) us = static_cast<u32>(std::clamp<u64>((done + ahead - horizon) / (timing_hz / 1000000), 20, 1000));
                 apu_thread.wait(reinterpret_cast<const volatile u64 *>(&apu_thread.signal), seen, us);
             }
             else std::this_thread::sleep_for(std::chrono::microseconds(500));
@@ -279,6 +283,7 @@ void core::apu_thread_main() {
 // A driver halts the front end to edit the voice lists, which holds the voices.
 // On hardware that is microseconds of the CPU's time.
 bool core::apu_hold_frame(u64 step) {
+    if (use_symphony_apu) return false;
     auto &apu_thread = apu_host.thread;
     auto &hold = apu_thread.hold;
     // Not a trap: a driver can take many milliseconds to answer one, and the voices render on through it.
@@ -427,7 +432,8 @@ bool core::apu_write_stops_dsps(u32 offset) const {
 }
 
 void core::publish_apu_lines(bool from_thread) {
-    const bool apu_line = apu.irq(), aci_line = aci.irq(aci_pci.control4c & AUDIO::aci_pci_config::spdif_irq_enable);
+    const bool apu_line = use_symphony_apu ? symphony_apu.irq() : apu.irq(),
+               aci_line = aci.irq(aci_pci.control4c & AUDIO::aci_pci_config::spdif_irq_enable);
     auto &apu_thread = apu_host.thread;
     if (apu_thread.async.load(std::memory_order_relaxed)) {
         const u64 driven = lpc.device_irqs.IF;
@@ -452,7 +458,7 @@ void core::serve_apu_thread() {
     }
     if (apu_thread.async.load(std::memory_order_relaxed)) {
         if (apu_thread.irq_dirty.load(std::memory_order_relaxed) && apu_thread.irq_dirty.exchange(false, std::memory_order_acq_rel)) {
-            lpc.set_device_irq(irq_source::apu, apu.irq());
+            lpc.set_device_irq(irq_source::apu, use_symphony_apu ? symphony_apu.irq() : apu.irq());
             update_aci_irq();
         }
     } else if (apu_thread.irq_dirty.load(std::memory_order_relaxed) && apu_thread.irq_dirty.exchange(false, std::memory_order_acq_rel)) {
@@ -647,8 +653,13 @@ void core::apu_thread_service(u64 at) {
 }
 
 void core::apu_set_async(bool on) {
+    if (use_symphony_apu) on = false;
     auto &apu_thread = apu_host.thread;
-    if (!apu_thread.enabled || on == apu_thread.async.load(std::memory_order_relaxed)) return;
+    if (!apu_thread.enabled) {
+        if (use_symphony_apu) apu_thread.async.store(false, std::memory_order_relaxed);
+        return;
+    }
+    if (on == apu_thread.async.load(std::memory_order_relaxed)) return;
     if (!on) {
         cpu.native_device_getter(0, nullptr, 0, 0);
         apu_sync_stores();
@@ -738,7 +749,7 @@ void core::apu_store_back(u32 physical, u32 seen, u32 value) {
 
 void core::apu_irq_changed() {
     if (on_apu_thread()) return;
-    lpc.set_device_irq(irq_source::apu, apu.irq());
+    lpc.set_device_irq(irq_source::apu, use_symphony_apu ? symphony_apu.irq() : apu.irq());
 }
 
 void core::apu_fail(access_kind kind, u32 address, u32 value, u8 width) {

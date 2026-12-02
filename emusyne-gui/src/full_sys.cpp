@@ -1907,6 +1907,7 @@ i32 implied_option_default(const AppSettings &settings, const char *core_key, js
                            const char *key, i32 fallback)
 {
     if (kind != jsm::systems::XBOX) return fallback;
+    if (!strcmp(key, "xbox_apu_backend") && WorkPool::physical_cores() <= 2) return 1;
     if (!strcmp(key, "xbox_dsp_emulation") && WorkPool::physical_cores() <= 2) return 0;
     const bool deck = host_is_steam_deck();
 #if defined(_WIN32)
@@ -1939,7 +1940,8 @@ void full_system::apply_core_options(AppSettings &settings, const char *core_key
             i32 saved = settings.get_core_option(core_key, opt.key,
                                                  implied_option_default(settings, core_key, sys->kind, opt.key, opt.value));
             opt.value = saved;
-            if (opt.consumer == COC_core && !opt.construct_only)
+            const bool before_power_on = !machine || !machine->devices || machine->devices->power_state() == SPS_off;
+            if (opt.consumer == COC_core && (before_power_on ? opt.apply_phase != CAP_construct : !opt.construct_only))
                 sys->option_changed(opt.key, opt.value);
         }
     }

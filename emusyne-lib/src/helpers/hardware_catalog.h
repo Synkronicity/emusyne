@@ -49,6 +49,7 @@ enum config_value_kind {
 
 enum core_option_kind {
     COK_boolean,
+    COK_integer,
     COK_choice,
     COK_action,
 };
@@ -136,6 +137,9 @@ struct core_option_description {
     std::string_view label{};
     core_option_kind kind{COK_choice};
     i64 default_integer{};
+    bool has_integer_range{};
+    i64 minimum_integer{};
+    i64 maximum_integer{};
     std::span<const config_choice_description> choices{};
     core_option_consumer consumer{COC_core};
     config_apply_phase apply_phase{CAP_runtime};

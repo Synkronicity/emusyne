@@ -304,6 +304,7 @@ bool read_scratch(void *opaque, u32 offset, u8 *out, u32 size) {
 }
 
 u64 core::apu_event() const {
+    if (use_symphony_apu) return symphony_apu.next_deadline(timing_hz);
     u64 due = std::numeric_limits<i64>::max();
     if (dynamic.enabled || apu.se_control != 0x0f)
         for (const auto *dsp : {&apu.gp, &apu.ep})
@@ -312,9 +313,15 @@ u64 core::apu_event() const {
     return std::min(due, frame_deadline(apu));
 }
 
-u64 core::apu_frame_deadline() const { return frame_deadline(apu); }
+u64 core::apu_frame_deadline() const {
+    if (use_symphony_apu) return symphony_apu.next_deadline(timing_hz);
+    return frame_deadline(apu);
+}
 
 u64 core::apu_deadline() const {
+    if (use_symphony_apu)
+        return apu_host.thread.enabled ? static_cast<u64>(std::numeric_limits<i64>::max())
+                                       : symphony_apu.next_deadline(timing_hz);
     u64 due = apu_host.thread.enabled ? static_cast<u64>(std::numeric_limits<i64>::max()) : apu_event();
     if (apu.fe_deadline) due = std::min(due, apu.fe_deadline);
     return due;
@@ -322,6 +329,10 @@ u64 core::apu_deadline() const {
 
 void core::advance_apu(u64 now) {
     if (stopped.valid) return;
+    if (use_symphony_apu) {
+        symphony_apu.advance(now, timing_hz);
+        return;
+    }
     if (!service_front_end(now)) return;
     advance_apu_work(now);
 }
@@ -446,6 +457,10 @@ void core::start_dsp_frame(u64 end, bool ep_frame) {
 
 void core::advance_apu_work(u64 now) {
     if (apu_stopped()) return;
+    if (use_symphony_apu) {
+        symphony_apu.advance(now, timing_hz);
+        return;
+    }
     const bool worker = apu_host.dsps.enabled;
     do {
         const u64 end = std::min(now, frame_deadline(apu));
@@ -542,7 +557,7 @@ bool core::choose_dsp_frame_start() {
 }
 
 bool core::bootstrap_apu() {
-    if (!(apu_pci.command & 4)) return true;
+    if (use_symphony_apu || !(apu_pci.command & 4)) return true;
     const u64 now = on_apu_thread() ? apu_host.thread.service_at : this->now();
     for (auto *dsp : {&apu.gp, &apu.ep}) {
         if (!dsp->cpu.bootstrap_pending) continue;

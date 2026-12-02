@@ -28,6 +28,10 @@ typedef void (*dsp_scratch_rw_func)(
     void *opaque, uint8_t *ptr, uint32_t addr, size_t len, bool dir);
 typedef void (*dsp_fifo_rw_func)(
     void *opaque, uint8_t *ptr, unsigned int index, size_t len, bool dir);
+typedef void (*dsp_surround_tap_func)(
+    void *opaque, const float ch6[32][6]);
+
+struct dsp_core_s;
 
 #define DMA_CONTROL_RUNNING (1 << 4)
 #define DMA_CONTROL_STOPPED (1 << 5)
@@ -44,8 +48,9 @@ typedef uint32_t (*dsp_dma_mem_read_func)(void *opaque, int space, uint32_t addr
 typedef void (*dsp_dma_mem_write_func)(void *opaque, int space, uint32_t addr, uint32_t value);
 
 typedef struct DSPDMAState {
-    /* DSP memory access (backend-agnostic) */
+    /* DSP memory access (backend-agnostic + optional direct C-core fast path) */
     void *mem_opaque;
+    struct dsp_core_s *fast_core;
     dsp_dma_mem_read_func mem_read;
     dsp_dma_mem_write_func mem_write;
 
@@ -53,6 +58,7 @@ typedef struct DSPDMAState {
     void *rw_opaque;
     dsp_scratch_rw_func scratch_rw;
     dsp_fifo_rw_func fifo_rw;
+    dsp_surround_tap_func surround_tap;
 
     uint32_t configuration;
     uint32_t control;

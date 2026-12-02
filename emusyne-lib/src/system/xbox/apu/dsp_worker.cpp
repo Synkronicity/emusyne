@@ -35,7 +35,7 @@ bool core::apu_offset_of_dsps(u32 offset) {
 
 void core::start_dsp_worker() {
     auto &w = apu_host.dsps;
-    if (w.enabled || dynamic.enabled || !apu_host.thread.wait || dsp_frame_start || DSP56300::core::host_logging()) return;
+    if (use_symphony_apu || w.enabled || dynamic.enabled || !apu_host.thread.wait || dsp_frame_start || DSP56300::core::host_logging()) return;
     const char *v = test_env("XBOX_DSP_WORKER");
     if (v && *v ? !std::strcmp(v, "0") : WorkPool::performance_cores() < 4) return;
     if (const char *spin = test_env("XBOX_DSP_SPIN_US"); spin && *spin) dsp_worker_spin_us = static_cast<u32>(std::strtoul(spin, nullptr, 10));

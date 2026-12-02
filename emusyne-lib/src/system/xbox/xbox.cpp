@@ -348,7 +348,7 @@ bool core::install_aperture() {
 }
 
 void core::reset() {
-    dsp_join();
+    if (!use_symphony_apu) dsp_join();
     apu_host.dsps.stale = true;
     apu_host.dsps.posted_to = apu_host.dsps.due = 0;
     dsps_off = dsp_off_request.load(std::memory_order_relaxed);
@@ -420,6 +420,10 @@ void core::reset() {
         apu_host.surround.nodes = 0;
         apu_pci = {};
         apu.reset();
+        if (use_symphony_apu) {
+            symphony_apu.attach(this);
+            symphony_apu.reset();
+        }
         rebase_apu_thread();
     }
     smbus.io = {};
@@ -622,7 +626,7 @@ u32 core::finish_frame() {
     }
     if (frame_event_at <= master_cycles) frame_event_at = master_cycles + frame_cycles;
     run_cycles(frame_event_at - master_cycles);
-    dsp_join();
+    if (!use_symphony_apu) dsp_join();
     frame_event_at += frame_cycles;
     if (!stopped.valid) ++frames;
     diagnostics.start_eip_census();

@@ -23,7 +23,47 @@
 #include "debug.h"
 #include "dsp_dma.h"
 #include "dsp_dma_regs.h"
+#include "interp/dsp_cpu.h"
 #include "interp/dsp_cpu_regs.h"
+
+static inline uint32_t *dsp_dma_direct_ptr(dsp_core_t *core, int space,
+                                           uint32_t addr, uint32_t count)
+{
+    if (!core || count == 0u) {
+        return NULL;
+    }
+    if (space == DSP_SPACE_X) {
+        /* Mixbuffer windows (X:$1400..$17FF and alias X:$0C00..$0FFF) take
+         * precedence over core->xram (DSP_XRAM_SIZE == 0x1000), matching
+         * dsp56k_read_memory / write_memory_raw in dsp_cpu.c. */
+        if (addr >= DSP_MIXBUFFER_BASE &&
+            (uint64_t)addr + count <= DSP_MIXBUFFER_BASE + DSP_MIXBUFFER_SIZE) {
+            return &core->mixbuffer[addr - DSP_MIXBUFFER_BASE];
+        }
+        if (addr >= 0x0C00u &&
+            (uint64_t)addr + count <= 0x0C00u + DSP_MIXBUFFER_SIZE) {
+            return &core->mixbuffer[addr - 0x0C00u];
+        }
+        if (addr < 0x0C00u && (uint64_t)addr + count <= 0x0C00u &&
+            (uint64_t)addr + count <= DSP_XRAM_SIZE) {
+            return &core->xram[addr];
+        }
+        if (addr >= (0x0C00u + DSP_MIXBUFFER_SIZE) &&
+            addr < DSP_MIXBUFFER_BASE &&
+            (uint64_t)addr + count <= DSP_MIXBUFFER_BASE &&
+            (uint64_t)addr + count <= DSP_XRAM_SIZE) {
+            return &core->xram[addr];
+        }
+    } else if (space == DSP_SPACE_Y) {
+        uint32_t yram_limit = core->is_gp
+            ? (uint32_t)DSP_YRAM_SIZE
+            : (uint32_t)MIN((uint32_t)DSP_YRAM_SIZE, 0x0800u);
+        if (addr < yram_limit && (uint64_t)addr + count <= yram_limit) {
+            return &core->yram[addr];
+        }
+    }
+    return NULL;
+}
 
 #if defined(DEBUG) && DEBUG_DSP
 
@@ -107,6 +147,12 @@ static void dsp_dma_run(DSPDMAState *s)
         return;
     }
 
+#ifdef EMUSYNE_SYMPHONY_BUILD
+    uint32_t tap_nodes = 0u;
+    uint32_t tap_bases[6] = { 0 };
+    float tap_words[6][32];
+#endif
+
     while (!(s->next_block & NODE_POINTER_EOL)) {
         uint32_t addr = s->next_block & NODE_POINTER_VAL;
         uint32_t block_addr = 0;
@@ -126,14 +172,26 @@ static void dsp_dma_run(DSPDMAState *s)
             break;
         }
 
-        uint32_t next_block = s->mem_read(s->mem_opaque, block_space, block_addr);
-        uint32_t control = s->mem_read(s->mem_opaque, block_space, block_addr+1);
-        uint32_t count = s->mem_read(s->mem_opaque, block_space, block_addr+2);
-
-        uint32_t dsp_offset = s->mem_read(s->mem_opaque, block_space, block_addr+3);
-        uint32_t scratch_offset = s->mem_read(s->mem_opaque, block_space, block_addr+4);
-        uint32_t scratch_base = s->mem_read(s->mem_opaque, block_space, block_addr+5);
-        uint32_t scratch_size = s->mem_read(s->mem_opaque, block_space, block_addr+6)+1;
+        uint32_t next_block, control, count, dsp_offset, scratch_offset, scratch_base, raw_scratch_size;
+        const uint32_t *hdr_ptr = dsp_dma_direct_ptr(s->fast_core, block_space, block_addr, 7u);
+        if (hdr_ptr) {
+            next_block     = hdr_ptr[0];
+            control        = hdr_ptr[1];
+            count          = hdr_ptr[2];
+            dsp_offset     = hdr_ptr[3];
+            scratch_offset = hdr_ptr[4];
+            scratch_base   = hdr_ptr[5];
+            raw_scratch_size = hdr_ptr[6];
+        } else {
+            next_block     = s->mem_read(s->mem_opaque, block_space, block_addr);
+            control        = s->mem_read(s->mem_opaque, block_space, block_addr+1);
+            count          = s->mem_read(s->mem_opaque, block_space, block_addr+2);
+            dsp_offset     = s->mem_read(s->mem_opaque, block_space, block_addr+3);
+            scratch_offset = s->mem_read(s->mem_opaque, block_space, block_addr+4);
+            scratch_base   = s->mem_read(s->mem_opaque, block_space, block_addr+5);
+            raw_scratch_size = s->mem_read(s->mem_opaque, block_space, block_addr+6);
+        }
+        uint32_t scratch_size = raw_scratch_size + 1u;
 
         s->next_block = next_block;
         if (s->next_block & NODE_POINTER_EOL) {
@@ -224,14 +282,20 @@ static void dsp_dma_run(DSPDMAState *s)
         uint8_t *scratch_buf = s->scratch_buf;
 
         if (direction) {
+            const uint32_t *direct_src = is_zero_generator
+                ? NULL
+                : dsp_dma_direct_ptr(s->fast_core, mem_space, mem_address, total_items);
             if (dsp_interleave) {
                 transfer_size = (size_t)block_count * item_size * channel_count;
 
                 // Interleave samples
                 for (uint32_t i = 0; i < block_count; i++) {
                     for (uint32_t ch = 0; ch < channel_count; ch++) {
-                        uint32_t v = is_zero_generator ? 0 : s->mem_read(s->mem_opaque,
-                            mem_space, mem_address+ch*block_count+i);
+                        uint32_t idx = ch * block_count + i;
+                        uint32_t v = is_zero_generator
+                            ? 0u
+                            : (direct_src ? direct_src[idx]
+                                          : s->mem_read(s->mem_opaque, mem_space, mem_address + idx));
                         switch(item_size) {
                         case 1:
                             scratch_buf[i * channel_count + ch] = (uint8_t)(v >> 16);
@@ -252,9 +316,17 @@ static void dsp_dma_run(DSPDMAState *s)
                         }
                     }
                 }
+            } else if (is_zero_generator) {
+                memset(scratch_buf, 0, transfer_size);
+            } else if (direct_src && item_size == 4u) {
+                for (uint32_t i = 0; i < count; i++) {
+                    stl_le_p(scratch_buf + i * 4u, direct_src[i]);
+                }
             } else {
                 for (uint32_t i = 0; i < count; i++) {
-                    uint32_t v = is_zero_generator ? 0 : s->mem_read(s->mem_opaque, mem_space, mem_address+i);
+                    uint32_t v = direct_src
+                        ? direct_src[i]
+                        : s->mem_read(s->mem_opaque, mem_space, mem_address+i);
                     switch(item_size) {
                     case 1:
                         scratch_buf[i] = (uint8_t)(v >> 16);
@@ -274,8 +346,66 @@ static void dsp_dma_run(DSPDMAState *s)
                         break;
                     }
                 }
-
             }
+
+#ifdef EMUSYNE_SYMPHONY_BUILD
+            if (s->surround_tap != NULL) {
+                bool is_surr_node = !is_zero_generator && !dsp_interleave &&
+                                    buf_id == 0xEu && format == 6u &&
+                                    raw_scratch_size == 0x7FFu && count == 32u;
+                if (is_surr_node) {
+                    tap_bases[tap_nodes] = aligned_scratch_base;
+                    for (uint32_t k = 0u; k < 32u; k++) {
+                        uint32_t w = ldl_le_p(scratch_buf + k * 4u);
+                        int32_t q23 = (int32_t)(w << 8u) >> 8;
+                        tap_words[tap_nodes][k] = (float)q23 * (1.0f / 8388608.0f);
+                    }
+                    tap_nodes++;
+                    if (tap_nodes == 6u) {
+                        uint32_t first = tap_bases[0];
+                        for (uint32_t n = 1u; n < 6u; n++) {
+                            if (tap_bases[n] < first) {
+                                first = tap_bases[n];
+                            }
+                        }
+                        int slot[6] = { -1, -1, -1, -1, -1, -1 };
+                        bool valid_set = true;
+                        for (uint32_t n = 0u; n < 6u; n++) {
+                            uint32_t step = tap_bases[n] - first;
+                            if ((step & 0x7FFu) != 0u || (step >> 11u) >= 6u ||
+                                slot[step >> 11u] >= 0) {
+                                valid_set = false;
+                                break;
+                            }
+                            slot[step >> 11u] = (int)n;
+                        }
+                        if (valid_set) {
+                            /* GP 6-ring order: 0=FL, 1=FC, 2=FR, 3=RL, 4=RR, 5=LFE
+                             * Symphony SMPTE ch6: 0=FL, 1=FR, 2=FC, 3=LFE, 4=RL, 5=RR */
+                            float ch6_tap[32][6];
+                            for (uint32_t k = 0u; k < 32u; k++) {
+                                ch6_tap[k][0] = tap_words[slot[0]][k];
+                                ch6_tap[k][1] = tap_words[slot[2]][k];
+                                ch6_tap[k][2] = tap_words[slot[1]][k];
+                                ch6_tap[k][3] = tap_words[slot[5]][k];
+                                ch6_tap[k][4] = tap_words[slot[3]][k];
+                                ch6_tap[k][5] = tap_words[slot[4]][k];
+                            }
+                            s->surround_tap(s->rw_opaque, ch6_tap);
+                            tap_nodes = 0u;
+                        } else {
+                            for (uint32_t n = 0u; n < 5u; n++) {
+                                tap_bases[n] = tap_bases[n + 1u];
+                                memcpy(tap_words[n], tap_words[n + 1u], sizeof(tap_words[0]));
+                            }
+                            tap_nodes = 5u;
+                        }
+                    }
+                } else {
+                    tap_nodes = 0u;
+                }
+            }
+#endif
 
             /* FIXME: Move to function; then reuse for both directions */
             switch (buf_id) {
@@ -302,6 +432,7 @@ static void dsp_dma_run(DSPDMAState *s)
             }
         } else {
 #ifdef EMUSYNE_SYMPHONY_BUILD
+            tap_nodes = 0u;
             if (dsp_interleave) {
                 SYMPHONY_LOG("Unsupported interleaved DSP DMA read ignored");
                 continue;
@@ -325,35 +456,51 @@ static void dsp_dma_run(DSPDMAState *s)
             }
 
             if (!is_zero_generator) {
-                for (uint32_t i = 0; i < count; i++) {
-                    uint32_t v;
-                    switch(item_size) {
-                    case 1:
-                        v = ((uint32_t)scratch_buf[i] << 16) & 0x00ffffffu;
-                        break;
-                    case 2:
-                        v = ((uint32_t)lduw_le_p(scratch_buf + i*2)) << 8;
-                        break;
-                    case 4:
-                        v = ldl_le_p(scratch_buf + i*4) & item_mask;
-                        break;
-                    default:
-                        v = 0;
-#ifdef EMUSYNE_SYMPHONY_BUILD
-                        SYMPHONY_LOG("Invalid DSP DMA item size %u", item_size);
-#else
-                        assert(!"Invalid dsp dma item size");
-#endif
-                        break;
+                uint32_t *direct_dst = dsp_dma_direct_ptr(s->fast_core, mem_space, mem_address, count);
+                if (direct_dst && item_size == 4u) {
+                    for (uint32_t i = 0; i < count; i++) {
+                        direct_dst[i] = ldl_le_p(scratch_buf + i * 4u) & item_mask;
                     }
+                } else {
+                    for (uint32_t i = 0; i < count; i++) {
+                        uint32_t v;
+                        switch(item_size) {
+                        case 1:
+                            v = ((uint32_t)scratch_buf[i] << 16) & 0x00ffffffu;
+                            break;
+                        case 2:
+                            v = ((uint32_t)lduw_le_p(scratch_buf + i*2)) << 8;
+                            break;
+                        case 4:
+                            v = ldl_le_p(scratch_buf + i*4) & item_mask;
+                            break;
+                        default:
+                            v = 0;
+#ifdef EMUSYNE_SYMPHONY_BUILD
+                            SYMPHONY_LOG("Invalid DSP DMA item size %u", item_size);
+#else
+                            assert(!"Invalid dsp dma item size");
+#endif
+                            break;
+                        }
 
-                    s->mem_write(s->mem_opaque, mem_space, mem_address+i, v);
+                        if (direct_dst) {
+                            direct_dst[i] = v;
+                        } else {
+                            s->mem_write(s->mem_opaque, mem_space, mem_address+i, v);
+                        }
+                    }
                 }
             }
         }
 
         if (buffer_offset_writeback) {
-            s->mem_write(s->mem_opaque, block_space, block_addr+4, aligned_scratch_offset);
+            uint32_t *wb_ptr = dsp_dma_direct_ptr(s->fast_core, block_space, block_addr + 4u, 1u);
+            if (wb_ptr) {
+                *wb_ptr = aligned_scratch_offset;
+            } else {
+                s->mem_write(s->mem_opaque, block_space, block_addr+4, aligned_scratch_offset);
+            }
         }
 
     }
