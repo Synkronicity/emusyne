@@ -15,6 +15,7 @@
 #include "helpers/sys_interface.h"
 #include "xbox360_audio.h"
 #include "xbox360_bar_registers.h"
+#include "xbox360_ethernet.h"
 #include "xbox360_gpu.h"
 #include "xbox360_iic.h"
 #include "xbox360_sata.h"
@@ -141,6 +142,9 @@ struct core final : jsm_system {
     // The devices behind the BARs CB's script sets.
     BAR::block xenos_bridge{BAR::xenos_bridge()};
     BAR::block pci_bridge{BAR::pci_bridge()};
+    // The Fast Ethernet controller (1:7.0), its cable unplugged (xbox360_ethernet.h).
+    ETHERNET::core ethernet{};
+    bool ethernet_access(u32 offset, u32 io, u32 size, bool writing, u64 &value);
     AUDIO::core audio{};
     bool audio_irq{};
     AUDIO::memory audio_memory();

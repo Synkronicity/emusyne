@@ -118,6 +118,7 @@ void core::reset() {
     pci_bridge.reset();
     audio.reset();
     audio_irq = false;
+    ethernet.reset();
     xma.reset();
     xenos_gpu.reset();
     smc.reset();

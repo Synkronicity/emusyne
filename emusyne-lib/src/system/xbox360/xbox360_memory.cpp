@@ -251,6 +251,19 @@ bool core::sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, 
     return true;
 }
 
+// The Fast Ethernet controller's registers (xbox360_ethernet.h), little-endian.
+bool core::ethernet_access(u32 offset, u32 io, u32 size, bool writing, u64 &value) {
+    char why[240];
+    u32 v = writing ? static_cast<u32>(swap_lanes(value, size)) : 0;
+    const bool ok = writing ? ethernet.write(offset, size, v, why, sizeof why) : ethernet.read(offset, size, v, why, sizeof why);
+    if (!ok) {
+        cpu().stop("%s of %u bytes at I/O %08x: %s", writing ? "write" : "read", size, io, why);
+        return false;
+    }
+    if (!writing) value = swap_lanes(v, size);
+    return true;
+}
+
 // An OHCI controller's registers (component/usb/ohci.h), little-endian, 32-bit only.
 bool core::ohci_access(u32 which, u32 offset, u32 io, u32 size, bool writing, u64 &value) {
     USB::OHCI::core &h = ohci[which];
@@ -369,6 +382,7 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
         return ehci_access(f->device - 4, offset, io, size, writing, value);
     if (f && f->bus == 1 && f->fn == 0 && (f->device == 4 || f->device == 5) && bar == 0)
         return ohci_access(f->device - 4, offset, io, size, writing, value);
+    if (f && f->bus == 1 && f->device == 7 && f->fn == 0 && bar == 0) return ethernet_access(offset, io, size, writing, value);
     if (!f || bar != 0) return false;
     enum { pci_bridge_bar, bridge, gpu, flash_bar, audio_bar, smc_bar, xma_bar } device;
     if (f->bus == 0 && f->device == 0 && f->fn == 0) device = pci_bridge_bar;

@@ -382,6 +382,8 @@ set(SOURCE_LIST
         "src/system/xbox360/xbox360_sata.cpp"
         "src/system/xbox360/xbox360_audio.h"
         "src/system/xbox360/xbox360_audio.cpp"
+        "src/system/xbox360/xbox360_ethernet.h"
+        "src/system/xbox360/xbox360_ethernet.cpp"
         "src/system/xbox360/xbox360_sfcx.cpp"
         "src/system/xbox360/xbox360_soc.h"
         "src/system/xbox360/xbox360_soc.cpp"
