@@ -1,14 +1,21 @@
 package dev.emusyne.app;
 
+import android.content.ContentUris;
 import android.content.Intent;
+import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.DocumentsContract;
+import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.provider.Settings;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
 
 import org.libsdl.app.SDLActivity;
 
@@ -123,23 +130,64 @@ public class EmusyneActivity extends SDLActivity {
             super.onActivityResult(requestCode, resultCode, data);
             return;
         }
-        String path = null;
-        if (resultCode == RESULT_OK && data != null && data.getData() != null) {
-            path = storagePath(data.getData(), pickKind == 0);
-            // ACTION_CREATE_DOCUMENT has already made the file, empty.
-            if (path != null && pickKind == 2) {
-                File made = new File(path);
-                if (made.isFile() && made.length() == 0) made.delete();
-            }
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+            finishPick(null);
+            return;
         }
-        finishPick(path);
+        Uri uri = data.getData();
+        String path = storagePath(uri, pickKind == 0);
+        // ACTION_CREATE_DOCUMENT has already made the file, empty.
+        if (path != null && pickKind == 2) {
+            File made = new File(path);
+            if (made.isFile() && made.length() == 0) made.delete();
+        }
+        if (pickKind != 1 || (path != null && new File(path).canRead())) {
+            finishPick(path);
+            return;
+        }
+        // A file with no path this app can read (a cloud drive's, or shared storage without all-files access):
+        // a copy of it in the app's own folder, made off the UI thread.
+        new Thread(() -> finishPick(copyToApp(uri)), "pick-copy").start();
+    }
+
+    private String copyToApp(Uri uri) {
+        String name = null;
+        try (Cursor c = getContentResolver().query(uri, new String[] { OpenableColumns.DISPLAY_NAME }, null, null, null)) {
+            if (c != null && c.moveToFirst()) name = c.getString(0);
+        } catch (Exception ignored) {
+        }
+        if (name == null || name.isEmpty()) name = "picked";
+        File folder = new File(getFilesDir(), "picked");
+        if (!folder.isDirectory() && !folder.mkdirs()) return null;
+        File copy = new File(folder, name.replace('/', '_'));
+        try (InputStream in = getContentResolver().openInputStream(uri); OutputStream out = new FileOutputStream(copy)) {
+            if (in == null) return null;
+            byte[] buffer = new byte[1 << 16];
+            for (int n; (n = in.read(buffer)) > 0; ) out.write(buffer, 0, n);
+            return copy.getPath();
+        } catch (Exception e) {
+            copy.delete();
+            return null;
+        }
+    }
+
+    private String dataColumn(Uri uri) {
+        try (Cursor c = getContentResolver().query(uri, new String[] { MediaStore.MediaColumns.DATA }, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                String path = c.getString(0);
+                if (path != null && new File(path).exists()) return path;
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
     }
 
     /** A picked document's path on the device's storage, which all-files access reads as files. */
-    private static String storagePath(Uri uri, boolean tree) {
+    private String storagePath(Uri uri, boolean tree) {
         try {
             String id = tree ? DocumentsContract.getTreeDocumentId(uri) : DocumentsContract.getDocumentId(uri);
-            if (STORAGE_AUTHORITY.equals(uri.getAuthority())) {
+            String authority = uri.getAuthority();
+            if (STORAGE_AUTHORITY.equals(authority)) {
                 int colon = id.indexOf(':');
                 String volume = colon < 0 ? id : id.substring(0, colon);
                 String rest = colon < 0 ? "" : id.substring(colon + 1);
@@ -147,8 +195,21 @@ public class EmusyneActivity extends SDLActivity {
                         ? Environment.getExternalStorageDirectory().getPath() : "/storage/" + volume;
                 return rest.isEmpty() ? root : root + "/" + rest;
             }
-            if ("com.android.providers.downloads.documents".equals(uri.getAuthority()) && id.startsWith("raw:"))
-                return id.substring(4);
+            if ("com.android.providers.downloads.documents".equals(authority)) {
+                if (id.startsWith("raw:")) return id.substring(4);
+                if (tree && "downloads".equals(id))
+                    return Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).getPath();
+                // Android 10 and later: a MediaStore row's id; before, the downloads provider's.
+                if (id.startsWith("msf:"))
+                    return dataColumn(ContentUris.withAppendedId(MediaStore.Files.getContentUri("external"), Long.parseLong(id.substring(4))));
+                if (id.matches("[0-9]+"))
+                    return dataColumn(ContentUris.withAppendedId(Uri.parse("content://downloads/public_downloads"), Long.parseLong(id)));
+            }
+            if ("com.android.providers.media.documents".equals(authority)) {
+                int colon = id.indexOf(':');
+                return dataColumn(ContentUris.withAppendedId(MediaStore.Files.getContentUri("external"), Long.parseLong(id.substring(colon + 1))));
+            }
+            if (!tree) return dataColumn(uri);
         } catch (Exception ignored) {
         }
         return null;

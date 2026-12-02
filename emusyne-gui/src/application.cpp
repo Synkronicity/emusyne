@@ -13829,7 +13829,7 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
         std::exit(2);
     }
 #if defined(__ANDROID__)
-    if (android_headset()) console.available = false; // a headset's controllers point at its panel
+    if (android_headset() && !(console.interface_given && console.active)) console.available = false; // a headset's controllers point at its panel
 #endif
     // Without --console (the console interface alone) or --desktop (the full GUI over it), the full GUI is on
     // if it was left on. A benchmark, a replay or a recording has the desktop's alone.
