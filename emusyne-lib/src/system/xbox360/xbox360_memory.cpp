@@ -211,6 +211,7 @@ u8 *core::bytes_at(const translation &t, u32 size, bool writing) {
 // port moves any DMA it is ready for, through RAM, and its interrupt is noted.
 bool core::sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, bool writing, u64 &value) {
     const char *why = "";
+    const bool in_cdb = port.drive.cdb_phase; // before the write that may end it
     const bool ok = writing ? port.write(bar, offset, size, swap_lanes(value, size), why) : port.read(bar, offset, size, value, why);
     if (!ok) {
         cpu().stop("%s of %u bytes at I/O %08x: SATA %s BAR%u +0x%x: %s", writing ? "write" : "read", size, io, port.name,
@@ -218,6 +219,17 @@ bool core::sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, 
         return false;
     }
     if (!writing) value = swap_lanes(value, size);
+    if (sata_trace && writing && bar == 0) {
+        const ATA::core &d = port.drive;
+        if (offset == 7)
+            std::printf("[sata] %s command %02x: features %02x count %02x lba %02x %02x %02x device %02x\n", port.name,
+                        static_cast<unsigned>(value & 0xff), d.features, d.sec_count, d.lba0, d.lba1, d.lba2, d.drvhead);
+        else if (offset == 0xa)
+            std::printf("[sata] %s device control %02x\n", port.name, static_cast<unsigned>(value & 0xff));
+        else if (offset == 0 && in_cdb)
+            std::printf("[sata] %s packet data %0*llx\n", port.name, static_cast<int>(2 * size),
+                        static_cast<unsigned long long>(swap_lanes(value, size)));
+    }
     const ATA::bus_master::memory mem{this,
         [](void *ctx, u64 address, u8 *out, u32 bytes) {
             auto *m = static_cast<core *>(ctx);
@@ -232,7 +244,10 @@ bool core::sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, 
             return true;
         }};
     port.run_dma(mem);
-    if (port.irq_rose()) pci_interrupt(&port == &sata_dvd ? 1 : 2);
+    if (port.irq_rose()) {
+        if (sata_trace) std::printf("[sata] %s interrupt (status %02x)\n", port.name, port.drive.status);
+        pci_interrupt(&port == &sata_dvd ? 1 : 2);
+    }
     return true;
 }
 

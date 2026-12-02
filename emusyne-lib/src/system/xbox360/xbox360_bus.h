@@ -181,6 +181,8 @@ struct core final : jsm_system {
     u64 hid6_seen{};
     u64 stop_at{};
     bool mmu_trace{};
+    // XBOX360_SATA_TRACE: each command, device control write, packet CDB and interrupt of the SATA ports.
+    bool sata_trace{};
     // A cache of RAM translations in front of translate(): per thread and access kind, 256 4 KB pages
     // direct-mapped. An entry holds while its page, the MSR's translation bits (IR, DR, PR, HV) and
     // the machine's mapping epoch are what they were; any mapping change moves the epoch. Only RAM

@@ -27,7 +27,8 @@ void port::reset() {
 }
 
 bool port::irq_rose() {
-    const bool level = drive.irq;
+    // Device control's nIEN (bit 1) holds the drive's INTRQ off the line (ATA).
+    const bool level = drive.irq && !(drive.devctl & 0x02);
     dma.note_irq(level);
     const bool rose = level && !irq_seen;
     irq_seen = level;
@@ -62,6 +63,15 @@ bool port::read(u32 bar, u32 offset, u32 size, u64 &value, const char *&why) {
         value = drive.read_reg(static_cast<u8>(offset));
         return true;
     }
+    if (offset == 0xa && size == 1) {
+        // The alternate status: the status without the read's side effect (the interrupt stays).
+        if (!link.device_attached) {
+            why = "the alternate status of a port with no device, which no source describes";
+            return false;
+        }
+        value = drive.status;
+        return true;
+    }
     if (offset >= 0x10 && offset < 0x20 && size == 4 && !(offset & 3)) {
         value = link.read((offset - 0x10) / 4);
         return true;
@@ -94,6 +104,14 @@ bool port::write(u32 bar, u32 offset, u32 size, u64 value, const char *&why) {
             return false;
         }
         drive.write_reg(static_cast<u8>(offset), static_cast<u8>(value));
+        return true;
+    }
+    if (offset == 0xa && size == 1) {
+        // Device control: SRST (bit 2) and nIEN (bit 1). On a port with no device it is kept in the
+        // shadow register (an empty port's drive shows no signature after the reset).
+        if (!link.device_attached)
+            report_unmodelled("xbox360 SATA", "device control written on a port with no device: kept", static_cast<u32>(value));
+        drive.write_devctl(static_cast<u8>(value));
         return true;
     }
     if (offset >= 0x10 && offset < 0x20 && size == 4 && !(offset & 3)) {

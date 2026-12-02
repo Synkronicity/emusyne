@@ -138,6 +138,7 @@ void core::reset() {
         threads[which ? std::strtoul(which, nullptr, 0) % THREADS : 0].trace = std::strtoull(trace, nullptr, 0);
     }
     mmu_trace = test_env("XBOX360_MMU_TRACE") != nullptr;
+    sata_trace = test_env("XBOX360_SATA_TRACE") != nullptr;
     census.clear();
     stop_at = test_env("XBOX360_STOP_AT") ? std::strtoull(test_env("XBOX360_STOP_AT"), nullptr, 0) : 0;
     ci.invalidate_all();

@@ -12,7 +12,10 @@
 // DMA.
 //
 // BAR0: the task file at 0x00-0x07 (libxenon's diskio/ata.c: data at 0, read a dword at a time,
-// error/features 1, sector count 2, LBA 3-5, device 6, status/command 7), the SCRs at 0x10-0x1F
+// error/features 1, sector count 2, LBA 3-5, device 6, status/command 7), the control block's one
+// register at 0x0A (alternate status read, device control written: the Xenon emulator's
+// Core/PCI/SATA.h, "In the Xenon ATA Controller ALTStatus/DevControl is at 0xA"; the 4532 kernel
+// writes it, 0x80108D1C), the SCRs at 0x10-0x1F
 // (SStatus, SError, SControl, SActive: the Xenon emulator's names, the Serial ATA layout). BAR1: the
 // bus master (libxenon: command 0, status 2, PRD table 4). Registers are little-endian. Anything else
 // stops the machine.
