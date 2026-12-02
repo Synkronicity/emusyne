@@ -35,6 +35,28 @@ struct core {
     std::array<u32, GPIO_REGISTERS> gpio{};
     std::array<bool, GPIO_REGISTERS> gpio_written{};
 
+    // The clock interrupt: +0x64 its enable (0x10000000 on), +0x6C its status: written 1 it is armed;
+    // at the next millisecond the SMC sets it to 3 and raises its line (the PCI bridge's routing slot
+    // 0, vector 0x74, PRIO_CLOCK). The kernel arms it at POST 6A and re-arms it in its handler
+    // (0x80071260), which counts 10000 x 100 ns a tick: the period, 1 ms. Names and values are the
+    // Xenon emulator's (CLCK_INT_ENABLED_REG, CLCK_INT_STATUS_REG; ready 1, taken 3); Linux's port
+    // routes PRIO_CLOCK through slot 0 and acknowledges it at 0xEA00106C.
+    static constexpr u32 CLOCK_ENABLED = 0x10000000, CLOCK_ARMED = 1, CLOCK_TAKEN = 3;
+    u32 clock_enable{}, clock_status{};
+    bool clock_enable_written{}, clock_status_written{};
+    // A millisecond passed: true where the clock interrupt fires now (armed and enabled).
+    bool clock_tick();
+
+    // The SMI (message) interrupt: +0x5C its enable (bits 0xC on), +0x50 its status (0x10000000
+    // pending), +0x58 its acknowledge. A reply queued while enabled sets the status and raises the
+    // SMC's line (routing slot 3, vector 0x14, PRIO_SMM): Linux's routing table and the Xenon
+    // emulator's SMC (SMI_INT_*). That an acknowledge clears the status is inferred, and reported.
+    static constexpr u32 SMI_ENABLED = 0xc, SMI_PENDING = 0x10000000;
+    u32 smi_enable{}, smi_status{}, smi_ack{};
+    bool smi_enable_written{};
+    // Set where a reply raised the SMI interrupt; the machine routes it and clears this.
+    bool smi_raise{};
+
     // To the SMC: +0x84 bit 2 opens a message, +0x80 takes its words, +0x84 = 0 sends it.
     bool sending{};
     message outgoing{};
@@ -51,6 +73,7 @@ struct core {
 
 private:
     bool handle(const message &m, char *why, size_t why_size);
+    void queue_reply(const message &reply);
 };
 
 } // namespace XBOX360::SMC

@@ -24,6 +24,24 @@ void core::reset() {
     replies.clear();
     gpio = {};
     gpio_written = {};
+    clock_enable = clock_status = 0;
+    smi_enable = smi_status = smi_ack = 0;
+    smi_enable_written = smi_raise = false;
+    clock_enable_written = clock_status_written = false;
+}
+
+void core::queue_reply(const message &reply) {
+    replies.push_back(reply);
+    if (smi_enable & SMI_ENABLED) {
+        smi_status = SMI_PENDING;
+        smi_raise = true;
+    }
+}
+
+bool core::clock_tick() {
+    if (clock_enable != CLOCK_ENABLED || clock_status != CLOCK_ARMED) return false;
+    clock_status = CLOCK_TAKEN;
+    return true;
 }
 
 namespace {
@@ -69,7 +87,7 @@ bool core::handle(const message &m, char *why, size_t why_size) {
             report_unmodelled("xbox360 SMC", "power-on type (01h): the power button; its bytes 3-5 (meaning unknown) 0, as Free60's example");
             message reply{0x01, 0x11};
             print_message("->", reply);
-            replies.push_back(reply);
+            queue_reply(reply);
             return true;
         }
         case 0x12: {
@@ -78,7 +96,7 @@ bool core::handle(const message &m, char *why, size_t why_size) {
             report_unmodelled("xbox360 SMC", "version query (12h): Free60's example reply 12 41 02 03, unverified");
             message reply{0x12, 0x41, 0x02, 0x03};
             print_message("->", reply);
-            replies.push_back(reply);
+            queue_reply(reply);
             return true;
         }
         default:
@@ -110,6 +128,20 @@ bool core::read(u32 offset, u32 &value, char *why, size_t why_size) {
             }
             return true;
         case 0x94: value = replies.empty() ? 0 : 4; return true;
+        case 0x50: value = smi_status; return true;
+        case 0x58: value = smi_ack; return true;
+        case 0x5c:
+            if (!smi_enable_written) report_unmodelled("xbox360 SMC", "SMI interrupt enable (+0x5C) read before written: reads 0");
+            value = smi_enable;
+            return true;
+        case 0x64:
+            if (!clock_enable_written) report_unmodelled("xbox360 SMC", "clock interrupt enable (+0x64) read before written: reads 0");
+            value = clock_enable;
+            return true;
+        case 0x6c:
+            if (!clock_status_written) report_unmodelled("xbox360 SMC", "clock interrupt status (+0x6C) read before written: reads 0");
+            value = clock_status;
+            return true;
         default:
             if (const int g = gpio_index(offset); g >= 0) {
                 if (!gpio_written[g]) report_unmodelled("xbox360 SMC", gpio_read_reports[g]);
@@ -130,6 +162,35 @@ bool core::write(u32 offset, u32 value, char *why, size_t why_size) {
         return true;
     }
     switch (offset) {
+        case 0x50:
+            report_unmodelled("xbox360 SMC", "SMI interrupt status (+0x50) written: kept", value);
+            smi_status = value;
+            return true;
+        case 0x58:
+            report_unmodelled("xbox360 SMC", "SMI interrupt acknowledge (+0x58) written: clears the pending status (inferred)",
+                              value);
+            smi_ack = value;
+            smi_status = 0;
+            return true;
+        case 0x5c:
+            if (value & ~SMI_ENABLED)
+                report_unmodelled("xbox360 SMC", "SMI interrupt enable (+0x5C) written with bits besides 0xC: kept", value);
+            smi_enable = value;
+            smi_enable_written = true;
+            return true;
+        case 0x64:
+            if (value != 0 && value != CLOCK_ENABLED)
+                report_unmodelled("xbox360 SMC", "clock interrupt enable (+0x64) written with bits besides 0x10000000: kept, "
+                                                 "only that bit modelled", value);
+            clock_enable = value;
+            clock_enable_written = true;
+            return true;
+        case 0x6c:
+            if (value != 0 && value != CLOCK_ARMED && value != CLOCK_TAKEN)
+                report_unmodelled("xbox360 SMC", "clock interrupt status (+0x6C) written with a value not seen (1 arms it)", value);
+            clock_status = value;
+            clock_status_written = true;
+            return true;
         case 0x14: {
             const char c = static_cast<char>(value & 0xff);
             if (c == '\n') {

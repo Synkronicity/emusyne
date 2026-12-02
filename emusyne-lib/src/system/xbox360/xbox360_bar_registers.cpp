@@ -84,7 +84,32 @@ static constexpr declared bridge_registers[] = {
     {0x1020000, "+0x1020000", unwritten::stop},
     {0x1020004, "+0x1020004", unwritten::stop},
     {0x1020008, "+0x1020008", unwritten::stop},
+    // The 4532 kernel's interrupt set-up (0x80063F24, again at 0x801073F0, through its mapping at
+    // 0x7FD20000) writes all ones here, then 0xFFFFFFF0 to +0x20 (0 on its other path): by the
+    // pattern a status cleared by writing ones and a mask; neither is named in Linux's port or the
+    // Xenon emulator, and whether a write of ones clears anything is not modelled (it is kept).
+    {0x1020020, "+0x1020020", unwritten::stop},
+    {0x1020028, "+0x1020028", unwritten::stop},
     {0x1040000, "+0x1040000", unwritten::stop},
+    // The same routines' other pair: 0 to +0x2C (0x80063F6C), all ones to +0x34 (0x80107470).
+    {0x104002c, "+0x104002C", unwritten::stop},
+    {0x1040034, "+0x1040034", unwritten::stop},
+    // Routing of the chip's own interrupt sources, as the PCI bridge's slots route its devices: the
+    // kernel's connect routine (0x80065A94) writes code c's at +0x1040044 + 4 (c - 0x40), byte-
+    // reversed, by its table at 0x800407FC: 0x40 the BIU (vector 0x64), 0x42 graphics (0x58), 0x44
+    // the IOC (0x68), 0x45 + n thread n's XPS (0x54). Its first, 0x80000199: bit 31 on, thread 0,
+    // vector 0x64. None of these sources is modelled, so none fires.
+    {0x1040044, "+0x1040044 (BIU interrupt routing)", unwritten::stop},
+    {0x1040048, "+0x1040048 (routing, code 0x41)", unwritten::stop},
+    {0x104004c, "+0x104004C (graphics interrupt routing)", unwritten::stop},
+    {0x1040050, "+0x1040050 (routing, code 0x43)", unwritten::stop},
+    {0x1040054, "+0x1040054 (IOC interrupt routing)", unwritten::stop},
+    {0x1040058, "+0x1040058 (thread 0's XPS interrupt routing)", unwritten::stop},
+    {0x104005c, "+0x104005C (thread 1's XPS interrupt routing)", unwritten::stop},
+    {0x1040060, "+0x1040060 (thread 2's XPS interrupt routing)", unwritten::stop},
+    {0x1040064, "+0x1040064 (thread 3's XPS interrupt routing)", unwritten::stop},
+    {0x1040068, "+0x1040068 (thread 4's XPS interrupt routing)", unwritten::stop},
+    {0x104006c, "+0x104006C (thread 5's XPS interrupt routing)", unwritten::stop},
     {0x1040024, "+0x1040024", unwritten::rmw}, // sets bit 27 (step 5750)
     // The bus interface unit's pair the 4532 kernel (0x80107200) and Linux's xenon_iic_init_IRQ
     // write as they set up the PCI bridge's interrupts: 0x40000000, and 0xEA000050, an address in

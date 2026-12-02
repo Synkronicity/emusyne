@@ -34,8 +34,21 @@ struct thread_block {
 
 struct core {
     std::array<thread_block, THREADS> blocks{};
+    // +0x6000, +0x6010, +0x6020, +0x6030, +0x6040: routing of the chip's own interrupt sources, as
+    // the PCI bridge's slots route its devices. The kernel's connect routine (0x80065A28) writes
+    // the vector in the low byte, flags in the next (4, and 1 by its mode argument) and the target
+    // threads' mask from bit 16; its table (0x800407FC) sends the FSB's vector 0x6C to number 3.
+    // The Xenon emulator names them MiscellaneousInterruptGeneration0-4. Kept and reported: none
+    // of these sources is modelled, so none fires.
+    static constexpr u32 MISC_ROUTES = 5;
+    std::array<u64, MISC_ROUTES> misc{};
+    std::array<bool, MISC_ROUTES> misc_written{};
 
-    void reset() { blocks = {}; }
+    void reset() {
+        blocks = {};
+        misc = {};
+        misc_written = {};
+    }
     // An access at `offset` from BASE. False with `why` set where the register is not modelled.
     // An IPI sets `ipi_targets` (a bit per thread it reached).
     bool read(u32 offset, u32 size, u64 &value, const char *&why);

@@ -26,7 +26,13 @@ bool core::read(u32 offset, u32 size, u64 &value, const char *&why) {
         return false;
     }
     if (offset >= THREADS * BLOCK) {
-        why = "the interrupt controller's chip-wide registers (+0x6000 on) are not modelled";
+        if (const u32 i = (offset - THREADS * BLOCK) / 0x10; offset % 0x10 == 0 && i < MISC_ROUTES) {
+            if (!misc_written[i])
+                report_unmodelled("xbox360 interrupt controller", "a chip source's routing (+0x6000 + 0x10 n) read before written: reads 0", offset);
+            value = misc[i];
+            return true;
+        }
+        why = "an interrupt controller chip-wide register (+0x6000 on) not modelled";
         return false;
     }
     thread_block &b = blocks[offset / BLOCK];
@@ -68,7 +74,21 @@ bool core::write(u32 offset, u32 size, u64 value, u32 &ipi_targets, const char *
         return false;
     }
     if (offset >= THREADS * BLOCK) {
-        why = "the interrupt controller's chip-wide registers (+0x6000 on) are not modelled";
+        if (const u32 i = (offset - THREADS * BLOCK) / 0x10; offset % 0x10 == 0 && i < MISC_ROUTES) {
+            static constexpr const char *reports[MISC_ROUTES] = {
+                "a chip source routed (+0x6000, number 0): kept; the source is not modelled",
+                "a chip source routed (+0x6010, number 1): kept; the source is not modelled",
+                "a chip source routed (+0x6020, number 2): kept; the source is not modelled",
+                "a chip source routed (+0x6030, number 3: the FSB, vector 0x6C, by the kernel's table): kept; the FSB's "
+                "interrupts are not modelled",
+                "a chip source routed (+0x6040, number 4): kept; the source is not modelled",
+            };
+            report_unmodelled("xbox360 interrupt controller", reports[i], value);
+            misc[i] = value;
+            misc_written[i] = true;
+            return true;
+        }
+        why = "an interrupt controller chip-wide register (+0x6000 on) not modelled";
         return false;
     }
     thread_block &b = blocks[offset / BLOCK];

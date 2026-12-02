@@ -276,6 +276,11 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
              : device == bridge ? xenos_bridge.write(offset, reg, why, sizeof why)
              : device == gpu  ? xenos_gpu.write(offset, reg, why, sizeof why)
                               : smc.write(offset, reg, why, sizeof why);
+        // A reply the SMC queued while its SMI interrupt is enabled: routing slot 3.
+        if (smc.smi_raise) {
+            smc.smi_raise = false;
+            pci_interrupt(3);
+        }
     } else {
         u32 reg{};
         ok = device == pci_bridge_bar ? pci_bridge.read(offset, reg, why, sizeof why)

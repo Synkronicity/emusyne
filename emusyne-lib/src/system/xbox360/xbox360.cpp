@@ -299,6 +299,8 @@ void core::run_cpu(u64 budget) {
         }
         const u64 before = machine_cycles;
         machine_cycles += slice;
+        // The SMC's clock interrupt, each millisecond of machine time (smc.h).
+        if (machine_cycles / CLOCK_PERIOD != before / CLOCK_PERIOD && smc.clock_tick()) pci_interrupt(0);
         // XBOX360_STOP_AT=N stops the machine once N machine cycles have passed, for its report.
         if (stop_at && machine_cycles >= stop_at) {
             threads[0].stop("stopped by request at %llu machine cycles (XBOX360_STOP_AT)",
