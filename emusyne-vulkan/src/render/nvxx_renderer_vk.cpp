@@ -3069,6 +3069,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         const auto &surface = NVxx::command_surface(recorded);
         gpu_surface *target = get_surface(surface);
         if (!target) continue;
+        // Another target ends the open pass (begin_pass); ending it before this command's textures are chosen hands
+        // a smaller target's pixels to the larger ones at its address first, which the textures may read (X-Men:
+        // The Official Game composites its 256x256 shadow mask right after blurring into its first 128x128 pixels).
+        if (open_target && open_target != target && open_target->smaller_alias) [[unlikely]] end_pass();
         const size_t index = static_cast<size_t>(&recorded - commands.data());
         const u8 sampled = work.sampled_targets.empty() ? 0xff : work.sampled_targets[index];
         const u32 sixths = target->sixths;

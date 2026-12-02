@@ -748,7 +748,7 @@ private:
         static constexpr u32 every_channel = 0x01010101;
         u32 channels{}; // written, as SET_COLOR_MASK has them, since it last held a zeta buffer's words
         bool over_zeta{}; // a depth_target has its offset and pitch
-        bool smaller_alias{}; // a larger linear target has its offset, pitch and format
+        bool smaller_alias{}; // a larger target lays out its offset, pitch and format alike (layout_aliases)
         bool format_alias{}; // a linear target of another format has its offset and pitch
         bool pixel_read{};
         VkImage resolve{};
@@ -806,7 +806,7 @@ private:
     gpu_surface *get_surface(const NVxx::graphics::surface_t &state);
     gpu_surface *latest_alias(gpu_surface *surface);
     void take_alias_colour(VkCommandBuffer command, gpu_surface *target);
-    static bool linear_aliases(const gpu_surface &a, const gpu_surface &b);
+    static bool layout_aliases(const gpu_surface &a, const gpu_surface &b);
     void note_alias_sizes(u32 offset);
     void give_larger_aliases(VkCommandBuffer command, gpu_surface &drawn);
     void copy_blit(VkCommandBuffer command, gpu_surface &target, const NVxx::graphics::blit_capture_t &blit);
