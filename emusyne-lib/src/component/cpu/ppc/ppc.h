@@ -238,8 +238,8 @@ struct regs_t {
     u64 dar{}, dsisr{};
     u32 dec{};
     u32 pir{};
-    // lwarx/ldarx: the reserved address, while a reservation is held.
-    u64 reserve_ea{};
+    // lwarx/ldarx: the reserved address and the value read there, while a reservation is held.
+    u64 reserve_ea{}, reserve_value{};
     bool reserved{};
     // The segment lookaside buffer as slbmte writes it: ESID word (with V) and VSID word (with Ks,
     // Kp, N, L and the PPE's LP). core::segment_lookup reads it.
@@ -248,6 +248,10 @@ struct regs_t {
     // SPRs 946-951, the Cell-family core's software TLB access: index hint, index, VPN, RPN, none
     // (950 names no PPE register) and the replacement management table.
     u64 tlb_access[6]{};
+    // SPRs 952-957 and 976-981, the data and instruction address ranges that pick cache replacement
+    // classes (DRSR, DRMR, DCIDR; IRSR, IRMR, ICIDR, ranges 0 and 1): kept, as no cache is modelled.
+    u64 address_range[12]{};
+    u32 range_written{};
 };
 
 // What a core's two threads share (CBE Registers 12.1, "Register Duplicated for Multithreading?
@@ -307,6 +311,11 @@ struct core {
     u64 cycles{};
     // Instructions to print as they run (a count), for following a boot.
     u64 trace{};
+    // Addresses to report each time this thread reaches one (pc, lr, r3, r4), for following a boot:
+    // hits_left caps the lines. Interpreter only.
+    std::array<u64, 8> hit_pcs{};
+    u32 hit_count{};
+    u32 hits_left{};
     // Instructions run, by table entry, where the machine asks for a census (nullptr: none).
     std::unordered_map<const op_entry *, u64> *census{};
 

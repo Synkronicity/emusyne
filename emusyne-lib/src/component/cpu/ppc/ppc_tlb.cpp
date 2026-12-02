@@ -100,10 +100,11 @@ void core::tlb_commit() {
     // The page's offset bits that the VPN does not hold come from LVPN and from the class itself.
     switch (e.shift) {
         case 24:
-            if (ea36_40 & 1) {
-                stop("TLB_VPN %016llx: VPN bit 56 set for a 16 MB page", static_cast<unsigned long long>(vpn));
-                return;
-            }
+            // VPN bit 56 (EA 40) lies inside a 16 MB page. Book III says software keeps it 0, but the
+            // page search compares only VPN bits 0:79-p, so the entry matches either way; the 1888
+            // hypervisor's 16 MB reload (HV 0x129C) copies the faulting address in unmasked.
+            if (ea36_40 & 1)
+                report_unmodelled("ppc TLB", "a 16 MB page's TLB_VPN with bit 56 (inside the page) set: not compared, as Book III's page search (inferred for this TLB)");
             e.offset_page = ea36_40 >> 1;
             break;
         case 20: e.offset_page = (ea36_40 << 3) | lvpn; break;

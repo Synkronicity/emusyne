@@ -95,6 +95,16 @@ u64 core::run(u64 budget) {
             disassemble(op, cia, text, sizeof text);
             std::fprintf(stderr, "[ppc] %016llx  %08x  %s\n", static_cast<unsigned long long>(cia), op, text);
         }
+        if (hit_count && hits_left) [[unlikely]] {
+            for (u32 i = 0; i < hit_count; ++i)
+                if (hit_pcs[i] == cia) {
+                    --hits_left;
+                    std::fprintf(stderr, "[ppc hit] pir %u pc %016llx lr %016llx r3 %016llx r4 %016llx (%llu cycles)\n", regs.pir,
+                                 static_cast<unsigned long long>(cia), static_cast<unsigned long long>(regs.lr),
+                                 static_cast<unsigned long long>(regs.gpr[3]), static_cast<unsigned long long>(regs.gpr[4]),
+                                 static_cast<unsigned long long>(cycles));
+                }
+        }
         regs.pc = next_address(cia + 4);
         try {
             e->exec(*this, op);
@@ -144,6 +154,10 @@ static const char *unmodelled_spr(u32 spr) {
         case 946: return "TLB_Index_Hint (read-only; the write is kept, no TLB miss sets it)";
         case 950: return "SPR 950 (no PPE register is documented there)";
         case 951: return "TLB_RMT (replacement is not modelled: software loads every entry)";
+        case 952: case 953: case 954: case 955: case 956: case 957:
+            return "a data address range register (DRSR, DRMR, DCIDR 0-1: cache replacement classes, no caches modelled)";
+        case 976: case 977: case 978: case 979: case 980: case 981:
+            return "an instruction address range register (IRSR, IRMR, ICIDR 0-1: cache replacement classes, no caches modelled)";
         case 1008: return "HID0";
         case 1009: return "HID1";
         case 1012: return "HID4";
@@ -180,6 +194,18 @@ bool core::read_spr(u32 spr, u64 &v) {
         case 921: v = shared->tscr; return true;
         case 922: v = shared->ttr; return true;
         case 946: case 947: case 948: case 949: case 950: case 951: v = regs.tlb_access[spr - 946]; return true;
+        // The PPE's address range registers (names: the Xenon emulator's SPR list, documentation only),
+        // kept as written; no source gives their power-on values.
+        case 952: case 953: case 954: case 955: case 956: case 957:
+        case 976: case 977: case 978: case 979: case 980: case 981: {
+            const u32 n = spr < 976 ? spr - 952 : spr - 976 + 6;
+            if (!(regs.range_written & (1u << n))) {
+                stop("mfspr %u: an address range register read before written: its power-on value has no source", spr);
+                return false;
+            }
+            v = regs.address_range[n];
+            return true;
+        }
         case 1008: v = shared->hid[0]; return true;
         case 1009: v = shared->hid[1]; return true;
         case 1012: v = shared->hid[4]; return true;
@@ -222,6 +248,13 @@ bool core::write_spr(u32 spr, u64 v) {
         // Unimplemented bits read back as zero.
         case 921: shared->tscr = v & 0xfffff000ull; return true;
         case 922: shared->ttr = v & 0xfffffull; return true;
+        case 952: case 953: case 954: case 955: case 956: case 957:
+        case 976: case 977: case 978: case 979: case 980: case 981: {
+            const u32 n = spr < 976 ? spr - 952 : spr - 976 + 6;
+            regs.address_range[n] = v;
+            regs.range_written |= 1u << n;
+            return true;
+        }
         // The TLB: 947 (index), 949 (RPN), then 948 (VPN), whose write commits the entry.
         case 946: case 947: case 948: case 949: case 950: case 951:
             regs.tlb_access[spr - 946] = v;

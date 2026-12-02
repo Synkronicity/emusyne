@@ -531,16 +531,23 @@ void op_stwbrx(core &c, u32 op) {
 }
 void op_stdbrx(core &c, u32 op) { store(c, base(c, ra(op)) + gpr(c, rb(op)), 8, std::byteswap(gpr(c, rd(op)))); }
 
-// Reservations: one thread so far, so a store-conditional succeeds while its address is reserved.
+// Reservations, between threads that take turns: a store-conditional succeeds where its own thread
+// holds a reservation on that address and the word still holds what the load-and-reserve read. A
+// store by another thread between them would have cleared the reservation on the hardware (Book II
+// 1.7.3); comparing the value catches every store that changed it, at a JIT's cost (one load and a
+// compare: Xenia does the same), where watching every store would not. A store that wrote the same
+// value back (ABA) is missed: the store-conditional succeeds as if it had not happened.
 void reserve_load(core &c, u32 op, u32 size) {
     const u64 ea = ea_mode(c, base(c, ra(op)) + gpr(c, rb(op)));
-    gpr(c, rd(op)) = c.read(ea, size);
+    const u64 v = c.read(ea, size);
+    gpr(c, rd(op)) = v;
     c.regs.reserve_ea = ea;
+    c.regs.reserve_value = v;
     c.regs.reserved = true;
 }
 void store_conditional(core &c, u32 op, u32 size) {
     const u64 ea = ea_mode(c, base(c, ra(op)) + gpr(c, rb(op)));
-    const bool ok = c.regs.reserved && c.regs.reserve_ea == ea;
+    const bool ok = c.regs.reserved && c.regs.reserve_ea == ea && c.read(ea, size) == c.regs.reserve_value;
     if (ok) c.write(ea, size, gpr(c, rd(op)));
     c.regs.reserved = false;
     set_cr_field(c, 0, (ok ? 2 : 0) | so_bit(c));
