@@ -69,13 +69,33 @@ struct timer_registers {
     uint64_t get(unsigned n) const;
     void set(unsigned n, uint64_t value) const;
     bool protect_checkpoint() const;
+    bool protect_guard(unsigned index) const;
 };
 using timer_handler = uint64_t (*)(void *opaque, uint64_t pc, uint64_t counter,
                                    const timer_registers &registers);
 bool set_timer_handler(timer_handler handler, void *opaque);
 using checkpoint_handler = bool (*)(void *opaque, uint64_t address, fault_context &context);
+// A vCPU's guard pages, as el1's (one VP here: vCPU 0's): up to guard_pages, each with its own
+// handler and opaque; index 0 is the checkpoint, and the calls named for the checkpoint are index
+// 0's. A store to one, once protected, faults to its handler, given the fault address and a
+// context it may change. The runtime keeps only each page's address: the caller places the page
+// (x86 right before its CPU state), so a check stays one store at a fixed offset from the state
+// pointer. Registering a page opens the one it replaces.
+constexpr unsigned guard_pages = 4;
+bool set_guard_page(unsigned vcpu, unsigned index, void *page, checkpoint_handler handler, void *opaque);
+bool set_checkpoint_page(unsigned vcpu, void *page, checkpoint_handler handler, void *opaque);
 bool set_checkpoint_page(void *page, checkpoint_handler handler, void *opaque);
+// From guest code, or from the timer handler (timer_registers::protect_guard).
+bool protect_guard(unsigned index);
+bool protect_checkpoint();
+void unprotect_guard(unsigned index);
 void unprotect_checkpoint();
+// One VP: 0.
+unsigned current_vcpu();
+// The FPU guard: guard index 1, its store the fault handler's, tagged fault_context::fpu_guard.
+// protect_fpu_guard(false) leaves the page protected: its next store opens it (a late open). A
+// protect asked before the page is mapped applies once it is.
+constexpr unsigned fpu_guard_index = 1;
 bool set_fpu_guard_page(void *page);
 void protect_fpu_guard(bool protect);
 struct fpu_guard_stats { uint64_t protects{}, hits{}, late_opens{}; };

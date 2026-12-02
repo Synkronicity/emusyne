@@ -110,7 +110,9 @@ using checkpoint_handler = bool (*)(void *opaque, uint64_t address, fault_contex
 // A vCPU's guard pages: up to guard_pages, each with its own handler and opaque; index 0 is its
 // checkpoint, and the calls named for the checkpoint are index 0's. A store to one, once
 // protected, faults to that page's handler on that vCPU, given the fault address and a context
-// it may change (to step over the store, say, or resume elsewhere).
+// it may change (to step over the store, say, or resume elsewhere). The runtime keeps only each
+// page's address: the caller places the page (x86 right before its CPU state), so a check stays
+// one store at a fixed offset from the state pointer.
 constexpr unsigned guard_pages = 4;
 bool set_guard_page(unsigned vcpu, unsigned index, void *page, checkpoint_handler handler, void *opaque);
 bool set_checkpoint_page(unsigned vcpu, void *page, checkpoint_handler handler, void *opaque);
