@@ -117,6 +117,8 @@ struct vk_context {
     u32 swapchain_min_images{};
     bool software_render{false};
     bool recreate_swapchain();
+    // Android destroys a window's surface while its activity is in the background; a new one comes with it back.
+    bool recreate_surface();
     // Wayland never reports the swapchain out of date when the window's size or scale changes: it follows the
     // window's pixel size itself.
     bool follow_window_size();

@@ -17192,7 +17192,17 @@ static int vulkan_main(imgui_emusyne_app &app) {
     // before a refresh made it (on screen a refresh later), one 1.2 ms before missed it, and one
     // earlier in the refresh (~8 ms before) showed a refresh later too.
     constexpr u64 present_lead_ns = 2'500'000;
+#if defined(__ANDROID__)
+    bool surface_stale = false;
+#endif
     auto take_image = [&] {
+#if defined(__ANDROID__)
+        if (surface_stale) {
+            if (!vk.recreate_surface()) { have_image = false; acq = VK_ERROR_SURFACE_LOST_KHR; return; }
+            surface_stale = false;
+            make_render_done();
+        }
+#endif
         const u64 began = SDL_GetTicksNS();
         vkWaitForFences(vk.device, 1, &in_flight[frame], VK_TRUE, UINT64_MAX);
         acq = vkAcquireNextImageKHR(vk.device, vk.swapchain, UINT64_MAX, img_avail[frame], VK_NULL_HANDLE, &img);
@@ -17279,6 +17289,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
                 event.key.scancode = SDL_SCANCODE_ESCAPE;
                 event.key.key = SDLK_ESCAPE;
             }
+            if (event.type == SDL_EVENT_DID_ENTER_FOREGROUND) surface_stale = true;
 #endif
             ImGui_ImplSDL3_ProcessEvent(&event);
             app.console.note_mouse(event);
@@ -17411,6 +17422,13 @@ static int vulkan_main(imgui_emusyne_app &app) {
         frames_held = 0;
 
         u64 _pr0 = SDL_GetTicksNS(); // DIAG: time the swapchain present path (fence wait + UI GPU composite + present)
+#if defined(__ANDROID__)
+        if (!have_image && (acq == VK_ERROR_SURFACE_LOST_KHR || acq == VK_ERROR_OUT_OF_DATE_KHR)) {
+            if (acq == VK_ERROR_OUT_OF_DATE_KHR && vk.recreate_swapchain()) make_render_done();
+            else { surface_stale = true; SDL_Delay(10); }
+            continue;
+        }
+#endif
         if (!have_image && acq == VK_ERROR_OUT_OF_DATE_KHR) { if (vk.recreate_swapchain()) make_render_done(); else SDL_Delay(10); continue; }
         if (!have_image) {
             // The window's device takes no more work (lost when a command buffer of it faulted, say):
@@ -17520,6 +17538,9 @@ static int vulkan_main(imgui_emusyne_app &app) {
         if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR) { if (vk.recreate_swapchain()) make_render_done(); }
         else if (vk.apply_present()) make_render_done(); // a vsync change from this frame
         else if (vk.follow_window_size()) make_render_done();
+#if defined(__ANDROID__)
+        if (pres == VK_ERROR_SURFACE_LOST_KHR) surface_stale = true;
+#endif
 
         frame = (frame + 1) % FIF;
     }

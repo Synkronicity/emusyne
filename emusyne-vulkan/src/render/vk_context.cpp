@@ -567,6 +567,7 @@ bool vk_context::recreate_swapchain() {
     if (vkCreateSwapchainKHR(device, &sci, nullptr, &ns) != VK_SUCCESS) { printf("vk: swapchain create failed\n"); return false; }
 
     destroy_swapchain();
+    if (old) vkDestroySwapchainKHR(device, old, nullptr);
     swapchain = ns;
 
     u32 in = 0; vkGetSwapchainImagesKHR(device, swapchain, &in, nullptr);
@@ -586,6 +587,20 @@ bool vk_context::follow_window_size() {
     i32 w = 0, h = 0;
     if (!window || !SDL_GetWindowSizeInPixels(window, &w, &h)) return false;
     return w > 0 && h > 0 && (w != window_pixels_w || h != window_pixels_h) && recreate_swapchain();
+}
+
+bool vk_context::recreate_surface() {
+    if (!window) return false;
+    vkDeviceWaitIdle(device);
+    destroy_swapchain();
+    if (swapchain) { vkDestroySwapchainKHR(device, swapchain, nullptr); swapchain = VK_NULL_HANDLE; }
+    if (surface) { vkDestroySurfaceKHR(instance, surface, nullptr); surface = VK_NULL_HANDLE; }
+    if (!SDL_Vulkan_CreateSurface(window, instance, nullptr, &surface)) {
+        printf("vk: SDL_Vulkan_CreateSurface failed: %s\n", SDL_GetError());
+        return false;
+    }
+    printf("vk: a new surface for the window\n");
+    return recreate_swapchain();
 }
 
 void vk_context::destroy_swapchain() {

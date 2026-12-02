@@ -1041,6 +1041,23 @@ void console_ui::choose_bios_folder(imgui_emusyne_app &app, jsm::systems system)
     bios_recheck = true;
 }
 
+void console_ui::choose_bios_file(imgui_emusyne_app &app, jsm::systems system, int index) {
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+    const std::vector<BIOSCheckResult> &files = bios_files(app, system);
+    if (!mode || !mode->firmware || index < 0 || index >= static_cast<int>(files.size())) return;
+    const firmware_file_description &file = *files[static_cast<size_t>(index)].file;
+    const std::string slug(mode->firmware->directory_id);
+    const std::string own = app.settings.get_bios_file(slug.c_str(), file.filename);
+    const std::string start = own.empty() ? bios_get_dir(system, app.settings) + "/" : own;
+    const std::string title = std::string(AppSettings::sys_to_label(system)) + " - " + std::string(file.filename);
+    const char *picked = tinyfd_openFileDialog(title.c_str(), start.c_str(), 0, nullptr, nullptr, 0);
+    if (!picked || !picked[0]) return;
+    const firmware_file_location where = bios_file_location(file, picked);
+    app.settings.set_bios_file(slug.c_str(), file.filename, where.path.c_str(), where.member.c_str());
+    bios_results_system = -1;
+    bios_recheck = true;
+}
+
 void console_ui::find_bios() {
     if (bios_scan.active()) return;
     const char *root = tinyfd_selectFolderDialog("Find BIOS files in a folder and the folders in it", "");
@@ -1094,8 +1111,16 @@ void console_ui::render_bios_warning(imgui_emusyne_app &app) {
     y += text_size(18 * s, where.c_str(), wrap).y + 18 * s;
     const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
     const std::vector<BIOSCheckResult> &files = bios_files(app, system);
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    int file_clicked = -1, file_wanted = -1;
     for (size_t i = 0; i < files.size(); ++i) {
         if (y > b.y - 110 * s) break;
+        if (file_wanted < 0 && files[i].status != bios_status::ok && !(files[i].file->optional && files[i].status == bios_status::missing))
+            file_wanted = static_cast<int>(i);
+        if (!first && mouse.x >= x && mouse.x < x + wrap && mouse.y >= y - 4 * s && mouse.y < y + 26 * s) {
+            dl->AddRectFilled({x - 10 * s, y - 4 * s}, {x + wrap, y + 26 * s}, COL_PANEL_FOCUS, 8 * s);
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) file_clicked = static_cast<int>(i);
+        }
         const settings_row row{settings_row::bios_file, std::string(files[i].file->filename), "", static_cast<int>(i)};
         unsigned int color = COL_DIM;
         const std::string state = bios_row_value(app, row, mode, color);
@@ -1110,11 +1135,13 @@ void console_ui::render_bios_warning(imgui_emusyne_app &app) {
         text(dl, 18 * s, {x, b.y - 92 * s}, COL_TEXT, toast.c_str());
     }
     const int clicked = clickable_hints(dl, {x, b.y - 50 * s}, s,
-        {{"A", "Choose the BIOS folder"}, {"Y", "Find BIOS files"}, {"B", "Close"}}, !first);
+        {{"A", "Choose the BIOS folder"}, {"X", "Choose a file"}, {"Y", "Find BIOS files"}, {"B", "Close"}}, !first);
     if (first) return;
-    if (nav.accept || clicked == 0) choose_bios_folder(app, system);
-    else if (nav.alt2 || clicked == 1) find_bios();
-    else if (nav.back || clicked == 2) {
+    if (file_clicked >= 0) choose_bios_file(app, system, file_clicked);
+    else if (nav.accept || clicked == 0) choose_bios_folder(app, system);
+    else if (nav.alt || clicked == 1) choose_bios_file(app, system, file_wanted >= 0 ? file_wanted : 0);
+    else if (nav.alt2 || clicked == 2) find_bios();
+    else if (nav.back || clicked == 3) {
         app.show_bios_warning = false;
         app.bios_resume = {};
         bios_panel_shown = false;
@@ -2022,7 +2049,12 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         else find_bios();
         break;
     }
-    case settings_row::bios_file: break;
+    case settings_row::bios_file: {
+        if (step) return;
+        const core_mode_description *m = family ? model(app, *family) : nullptr;
+        if (m) choose_bios_file(app, m->system, row.index);
+        break;
+    }
     case settings_row::games_folder: case settings_row::games_folder_add:
         if (step || !family) return;
         if (row.kind == settings_row::games_folder) remove_folder(app, *family, row.index);
