@@ -177,9 +177,11 @@ void STAGE(texture_stage)(STAGE_ONLY) {
         t[s]=vec4(0);
     } else if(mode==6u||mode==7u){
         // BUMPENVMAP: the input texel's (du,dv) through the stage's bump matrix offsets (s,t); the
-        // LUMINANCE form then scales the colour by its luminance times SCALE plus OFFSET.
+        // LUMINANCE form then scales the colour by its luminance times SCALE plus OFFSET. The matrix's
+        // four entries (1B68h-1B74h) are s's and t's du coefficients, then t's and s's dv coefficients:
+        // s' = s + m0 du + m3 dv, t' = t + m1 du + m2 dv.
         uint b=8u+s*6u;
-        mat2 bump=mat2(shader_float(b),shader_float(b+1u),shader_float(b+2u),shader_float(b+3u));
+        mat2 bump=mat2(shader_float(b),shader_float(b+1u),shader_float(b+3u),shader_float(b+2u));
         // (du, dv) from the input's blue and green: as signed bytes, unless its filter already read
         // them signed. A volume is offset in s and t, at its r.
         uint in_signed=signed_channels(in_stage);
