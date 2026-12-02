@@ -137,21 +137,22 @@ void STAGE(texture_stage)(STAGE_ONLY) {
             // format's float depths (the stored depth is a fraction of the format's greatest, zeta_most).
             // The console compares each of the 2x2 texels its MAG filter weighs (the one uv lies in, when
             // nearest) and weights the passes bilinearly, 255 x the sum rounded half up. In the integer
-            // formats the depths are whole units and R is floor(R / |Q|).
+            // formats the depths are whole units and R is floor(R / Q).
             // Chosen, not indexed: a constant array indexed at run time is a decorated variable of the function,
             // which spirv_trim takes as a reason to leave the whole module alone.
             const uint depth_kind=((ti.z>>3u)&1u)|((ti.z>>5u)&2u);
             float depth_max=depth_kind==0u?65535.0:depth_kind==1u?16777215.0:depth_kind==2u?511.9375:1e30;
             bool integer=(ti.z&64u)==0u;
             float q=abs(p.w)>1e-30?p.w:1.0;
-            float reference=mode!=2u?0.0:integer?floor(clamp(p.z/abs(q),0.0,depth_max)):clamp(p.z/q,0.0,depth_max);
+            float reference=mode!=2u?0.0:integer?floor(clamp(p.z/q,0.0,depth_max)):clamp(p.z/q,0.0,depth_max);
             vec2 f;
             vec4 sampled;
             // A border color (add_border): one filtered fetch, compared once.
             if(sw(140u+(4u+s))!=0u){sampled=vec4(STAGE(fetch_tex)(PASS_AND vec3(uv,0.0)).r);f=vec2(0.0);}
             else sampled=STAGE(shadow_texels)(PASS_AND uv,f);
             sampled*=depth_max;
-            if(integer)sampled=floor(sampled+0.5);
+            // Rounded to the whole unit each texel stores; floor(x+0.5) would carry 2^24-1 to 2^24 in a float.
+            if(integer)sampled=round(sampled);
             if((ti.z&128u)==0u)f=step(vec2(0.5),f);
             uint fn=shadow_function();
             vec4 r=vec4(reference);
