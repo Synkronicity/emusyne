@@ -27,97 +27,26 @@
 #include <sys/mman.h>
 #include "helpers/test_env.h"
 
+// The x86 board is x86_board.inc (its x86-64 section); this file is KVM's own part of it.
 namespace kvm {
+bool prepare_vm();
 namespace {
-using el1::x86_resident::alias_bytes;
-using el1::x86_resident::alias_capacity;
-using el1::x86_resident::file_span;
-using el1::x86_resident::alias_span;
-struct adapter {
-    std::array<file_span, 8> files{};
-    size_t files_used{};
-    bool add_file(const file_span &f);
-    std::span<const file_span> file_list() const { return {files.data(), files_used}; }
-    uint8_t *alias_pool{};
-    std::array<alias_span, alias_capacity> aliases{};
-    size_t aliases_used{};
-    std::array<uint16_t, alias_capacity> free_slots{};
-    size_t free_count{};
-    fault_context pending{};
-    uint64_t pending_address{};
-} state;
+namespace host = ::kvm;
+#define X86_BOARD_TAG "[kvm-pc]"
+#define X86_BOARD_APIC "[kvm-apic]"
+#define X86_BOARD_HYBRID "[kvm-hybrid]"
 void *const mmap_failed = reinterpret_cast<void *>(-1);
-void *ram_backing{};
-size_t ram_backing_bytes{};
-bool adapter::add_file(const file_span &f) {
-    if (files_used == files.size()) return false;
-    files[files_used++] = f;
-    if (f.offset == 0) {
-        ram_backing = f.host;
-        ram_backing_bytes = f.bytes;
-    }
-    return true;
-}
-bool ram_write_log_attached{};
 
-struct reserve_request { size_t bytes; void *result; void *at{}; };
-constexpr unsigned reserve_service = host_memory::service_id::reserve;
-int host_reserve(void *, void *request) noexcept {
-    auto &r = *static_cast<reserve_request *>(request);
-    void *got = mmap(r.at, r.bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE |
-                     (r.at ? MAP_FIXED_NOREPLACE : 0), -1, 0);
-    if (got == mmap_failed || (r.at && got != r.at)) {
-        if (got != mmap_failed) munmap(got, r.bytes);
-        r.result = nullptr;
-        return -1;
-    }
-    r.result = got;
-    return 0;
-}
-
-void *reserve_window_at(size_t bytes, void *at) {
-    reserve_request request{bytes, nullptr, at};
-    if (resident()) {
-        if (call_host_service(reserve_service, &request)) return MAP_FAILED;
-    } else if (host_reserve(nullptr, &request)) return MAP_FAILED;
-    return request.result;
-}
-
-void *reserve_window(size_t bytes) { return reserve_window_at(bytes, nullptr); }
 // Linux commits a page on its first touch, the VM's included.
 int commit_backing(void *, void *, size_t) { return 0; }
 
-struct kvm_verbs {
-    static constexpr const char *tag = "[kvm-pc]";
-    static constexpr auto guest_counter = &kvm::guest_counter;
-    static constexpr auto schedule_service_timer = &kvm::schedule_service_timer;
-    static constexpr auto unschedule_service_timer = &kvm::unschedule_service_timer;
-    static constexpr auto wait_until = &kvm::wait_until;
-    static constexpr auto unprotect_checkpoint = &kvm::unprotect_checkpoint;
-    static constexpr auto resident_schedule_service_timer = &kvm::resident_schedule_service_timer;
-    static constexpr auto resident_unschedule_service_timer = &kvm::resident_unschedule_service_timer;
-    static constexpr auto resident_wait_until = &kvm::resident_wait_until;
-    static constexpr auto resident_halt_until_event = &kvm::resident_halt_until_event;
-    static constexpr auto request_resident_wake = &kvm::request_resident_wake;
-    static bool resident() { return kvm::resident(); }
-    static bool register_backing(void *address, size_t bytes) { return add_memory(address, bytes, true); }
-    static bool register_window(void *address, size_t bytes) {
-        return unmap_memory(reinterpret_cast<uint64_t>(address), bytes);
-    }
-    static bool register_reserved(void *address, size_t bytes) {
-        return unmap_memory(reinterpret_cast<uint64_t>(address), bytes);
-    }
-    static void *reserve(size_t bytes) { return reserve_window(bytes); }
-    static void *reserve_at(size_t bytes, void *at) { return reserve_window_at(bytes, at); }
-    static bool map(uint64_t va, const void *host, size_t bytes, bool writable) {
-        return map_memory(va, host, bytes, writable);
-    }
-    static bool protect(uint64_t va, size_t bytes, bool readable, bool writable) {
-        return protect_memory(va, bytes, readable, writable);
-    }
-    static bool unmap(uint64_t va, size_t bytes) { return unmap_memory(va, bytes); }
-};
-using mapper = el1::x86_resident::mappings<kvm_verbs, adapter>;
+uint8_t *allocate_alias_pool() {
+    void *pool = mmap(nullptr, el1::x86_resident::alias_bytes * el1::x86_resident::alias_capacity,
+                      PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return pool == mmap_failed ? nullptr : static_cast<uint8_t *>(pool);
+}
+void release_alias_pool(uint8_t *pool) { munmap(pool, el1::x86_resident::alias_bytes * el1::x86_resident::alias_capacity); }
+void after_dsp_window() {}
 
 static uint64_t nm_from_c, nm_from_para, nm_own; // TEMP
 // TEMP PARA_REAL_TS_DEBUG: what's running under real TS, from a host thread every 5 s.
@@ -148,7 +77,29 @@ static void real_ts_debug_thread() {
         }
     }
 }
+void after_install() {
+    if (std::getenv("PARA_REAL_TS_DEBUG")) std::thread(real_ts_debug_thread).detach(); // TEMP
+}
 
+void guard_fpu(XBOX::core *) {}
+#if EMUSYNE_HAS_CORE(pc)
+void guard_fpu(PC::core *) {}
+#endif
+
+int host_reserve(void *, void *request) noexcept {
+    auto &r = *static_cast<el1::x86_resident::reserve_request *>(request);
+    void *got = mmap(r.at, r.bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE |
+                     (r.at ? MAP_FIXED_NOREPLACE : 0), -1, 0);
+    if (got == mmap_failed || (r.at && got != r.at)) {
+        if (got != mmap_failed) munmap(got, r.bytes);
+        r.result = nullptr;
+        return -1;
+    }
+    r.result = got;
+    return 0;
+}
+
+bool board_diagnostics() { return true; }
 [[noreturn, gnu::always_inline]] inline void resume_fault(const fault_context *context) { kvm_resume_fault_context(context); }
 // Stops the VM on the saved context's stack: the run loop reports a fault no one claimed.
 [[noreturn]] inline void fault_fatal(fault_context &saved) {
@@ -162,16 +113,42 @@ inline void note_nm_from_para() { nm_from_para++; } // TEMP: less nm_own below, 
     nm_own++; // TEMP
     note_nm_site(pc); // TEMP
 }
-#include "x86_resident_faults.inc"
+}
 
-bool fault(void *opaque, fault_context &context) {
-    auto &s = *static_cast<adapter *>(opaque);
-    s.pending = context;
-    s.pending_address = context.address;
-    // C code: SysV DF clear, its argument in RDI, and a stack below the interrupted code's red zone.
-    context.flags &= ~(uint64_t{1} << 10 | uint64_t{1} << 8); // DF, and TF
-    resume_in_c(context, &s, &fault_continuation);
-    return true;
+#include "x86_board.inc"
+
+namespace {
+void report_xbox_timing() {
+    const auto t = get_resident_timer_stats();
+    const auto e = get_exit_stats();
+    std::fprintf(stderr, "[kvm-apic] paravirtual EOI skips=%llu; arms from idle=%llu later=%llu earlier=%llu\n",
+                 (unsigned long long)t.pv_eoi_skips, (unsigned long long)t.arms_from_idle,
+                 (unsigned long long)t.arms_later, (unsigned long long)t.arms_earlier);
+    std::fprintf(stderr, "[kvm] real TS: #NM from C %llu, from para's code %llu, of them para's own scratch %llu\n", (unsigned long long)nm_from_c, (unsigned long long)nm_from_para, (unsigned long long)nm_own); // TEMP
+    std::fprintf(stderr, "[kvm-apic] interrupts=%llu arms=%llu (already armed %llu) waits=%llu halts=%llu naps=%llu "
+                         "checkpoint arms=%llu hits=%llu refused=%llu rep-stops=%llu wakes=%llu/%llu\n",
+                 (unsigned long long)t.interrupts, (unsigned long long)t.arms, (unsigned long long)t.same_arms,
+                 (unsigned long long)t.waits, (unsigned long long)t.halts, (unsigned long long)t.naps,
+                 (unsigned long long)t.checkpoint_arms, (unsigned long long)t.checkpoint_hits,
+                 (unsigned long long)t.refused_checkpoints, (unsigned long long)rep_stops,
+                 (unsigned long long)t.wakes, (unsigned long long)t.wakes_requested);
+    std::fprintf(stderr, "[kvm] user-space exits=%llu: forwarded syscalls=%llu host services=%llu fills=%llu\n",
+                 (unsigned long long)e.exits, (unsigned long long)e.forwarded_syscalls,
+                 (unsigned long long)e.host_services, (unsigned long long)e.fills);
+    if (const auto w = get_write_log_stats(); w.host_marks || w.host_all_marks)
+        std::fprintf(stderr, "[kvm] RAM write log: host-side writes marked by forwarded calls=%llu, whole RAM=%llu\n",
+                     (unsigned long long)w.host_marks, (unsigned long long)w.host_all_marks);
+    uint64_t counts[512]{};
+    count_syscalls_by_number(counts, 512);
+    std::fprintf(stderr, "[kvm] forwarded syscalls by number:");
+    for (int shown = 0; shown < 12; ++shown) {
+        size_t best = 0;
+        for (size_t n = 1; n < 512; ++n) if (counts[n] > counts[best]) best = n;
+        if (!counts[best]) break;
+        std::fprintf(stderr, " %zu=%llu", best, (unsigned long long)counts[best]);
+        counts[best] = 0;
+    }
+    std::fputc('\n', stderr);
 }
 
 bool in_code_pool(uint64_t pc, void *) noexcept { return code_memory::contains(pc, 1); }
@@ -200,30 +177,6 @@ bool prepare_pc_memory() {
         X86::host_mmu::prepare_resident_layout(&reserve_window);
 }
 
-bool install_pc_memory() {
-    if (!initialized() && !prepare_vm()) return false;
-    if (state.alias_pool) munmap(state.alias_pool, alias_bytes * alias_capacity);
-    state = adapter{};
-    state.alias_pool = static_cast<uint8_t *>(mmap(nullptr, alias_bytes * alias_capacity, PROT_READ | PROT_WRITE,
-                                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-    if (state.alias_pool == mmap_failed) { state.alias_pool = nullptr; return false; }
-    if (!add_memory(state.alias_pool, alias_bytes * alias_capacity, true)) return false;
-    el1::x86_resident::free_every_alias_slot(state);
-    if (!set_fault_handler(&state, &fault)) return false;
-#if EMUSYNE_HAS_CORE(xbox)
-    DSP56300::JIT::install_window_backend(el1::x86_resident::dsp_window<kvm_verbs>());
-#endif
-    const X86::host_mmu::mapping_backend mappings{&state, &mapper::backing, &mapper::window, &mapper::map,
-                                                  &mapper::protect, &mapper::unmap, &commit_backing};
-    const bool installed = X86::host_mmu::install_mapping_backend(mappings);
-    X86::native_recovery::divide_error_ready = installed;
-    X86::native_recovery::alignment_error_ready = installed;
-    const char *fp_errors = test_env("PARA_FP_ERRORS");
-    X86::host_fp_errors = installed && !(fp_errors && !std::strcmp(fp_errors, "0"));
-    if (std::getenv("PARA_REAL_TS_DEBUG")) std::thread(real_ts_debug_thread).detach(); // TEMP
-    return installed;
-}
-
 #if EMUSYNE_HAS_CORE(pc)
 bool register_pc_media(PC::core &) { return true; }
 #endif
@@ -237,114 +190,5 @@ bool register_xbox_media(XBOX::core &) {
     ram_write_log_attached = true;
     std::fprintf(stderr, "[kvm] RAM write log on: %zu MB\n", ram_backing_bytes >> 20);
     return true;
-}
-
-namespace {
-#include "x86_resident_xbox_dynamic.inc"
-}
-
-bool install_xbox_dynamic(XBOX::core *xbox) {
-    if (!xbox) return false;
-    u8 *const page = xbox->checkpoint_page();
-    const char *failed = !page                                       ? "the CPU has no adjacent checkpoint page"
-        : !set_checkpoint_page(page, &xbox_dynamic_checkpoint, xbox) ? "the checkpoint page is misaligned"
-        : !set_resident_timer_handler(&xbox_dynamic_timer, xbox)     ? "no resident service timer"
-        : !set_resident_wake_handler(&xbox_renderer_wake, xbox)      ? "no resident wake"
-        : !guest_counter_frequency()                                 ? "no counter frequency" : nullptr;
-    if (failed) {
-        std::fprintf(stderr, "[kvm-apic] cannot install the Xbox's dynamic timing: %s\n", failed);
-        return false;
-    }
-    const uint64_t hz = guest_counter_frequency();
-    auto &host = xbox->dynamic.host;
-    el1::x86_resident::fill_resident_timer<kvm_verbs>(host, hz);
-    dynamic_xbox = xbox;
-    xbox->set_apu_thread_host([](const volatile u64 *word, u64 seen, u32 us) { host_wait_for_change(word, seen, us); },
-                              nullptr, &resident_nap);
-    xbox->dynamic_host_ready = true;
-    xbox->start_apu_thread();
-    return true;
-}
-#if EMUSYNE_HAS_CORE(pc)
-namespace {
-#include "x86_resident_pc_dynamic.inc"
-}
-
-bool install_pc_dynamic(PC::core *pc) {
-    if (!pc) return false;
-    u8 *const page = pc->cpu.checkpoint_page();
-    const char *failed = !page                                ? "the selected core has no adjacent checkpoint page"
-        : !set_checkpoint_page(page, &dynamic_checkpoint, pc) ? "the checkpoint page is misaligned"
-        : !set_timer_handler(&dynamic_timer, pc)              ? "the service timer did not start"
-        : !guest_counter_frequency()                          ? "no counter frequency" : nullptr;
-    if (failed) {
-        std::fprintf(stderr, "[kvm-hybrid] cannot install dynamic timing: %s (page %p)\n", failed, static_cast<void *>(page));
-        return false;
-    }
-    const uint64_t hz = guest_counter_frequency();
-    auto &host = pc->clock.host;
-    el1::x86_resident::fill_dynamic_timer<kvm_verbs>(host, hz);
-    pc->cpu.visit([](auto &cpu) { cpu.dynamic_poll_target = service_timer_target(); });
-    dynamic_pc = pc;
-    pc->dynamic_host_ready = true;
-    return true;
-}
-#endif
-
-void remove_pc_memory() {
-    if (ram_write_log_attached) jsm::g_ram_write_log.detach();
-    ram_write_log_attached = false;
-    ram_backing = nullptr;
-    ram_backing_bytes = 0;
-    if (dynamic_xbox) {
-        const auto t = get_resident_timer_stats();
-        const auto e = get_exit_stats();
-        std::fprintf(stderr, "[kvm-apic] paravirtual EOI skips=%llu; arms from idle=%llu later=%llu earlier=%llu\n",
-                     (unsigned long long)t.pv_eoi_skips, (unsigned long long)t.arms_from_idle,
-                     (unsigned long long)t.arms_later, (unsigned long long)t.arms_earlier);
-        std::fprintf(stderr, "[kvm] real TS: #NM from C %llu, from para's code %llu, of them para's own scratch %llu\n", (unsigned long long)nm_from_c, (unsigned long long)nm_from_para, (unsigned long long)nm_own); // TEMP
-        std::fprintf(stderr, "[kvm-apic] interrupts=%llu arms=%llu (already armed %llu) waits=%llu halts=%llu naps=%llu "
-                             "checkpoint arms=%llu hits=%llu refused=%llu rep-stops=%llu wakes=%llu/%llu\n",
-                     (unsigned long long)t.interrupts, (unsigned long long)t.arms, (unsigned long long)t.same_arms,
-                     (unsigned long long)t.waits, (unsigned long long)t.halts, (unsigned long long)t.naps,
-                     (unsigned long long)t.checkpoint_arms, (unsigned long long)t.checkpoint_hits,
-                     (unsigned long long)t.refused_checkpoints, (unsigned long long)rep_stops,
-                     (unsigned long long)t.wakes, (unsigned long long)t.wakes_requested);
-        std::fprintf(stderr, "[kvm] user-space exits=%llu: forwarded syscalls=%llu host services=%llu fills=%llu\n",
-                     (unsigned long long)e.exits, (unsigned long long)e.forwarded_syscalls,
-                     (unsigned long long)e.host_services, (unsigned long long)e.fills);
-        if (const auto w = get_write_log_stats(); w.host_marks || w.host_all_marks)
-            std::fprintf(stderr, "[kvm] RAM write log: host-side writes marked by forwarded calls=%llu, whole RAM=%llu\n",
-                         (unsigned long long)w.host_marks, (unsigned long long)w.host_all_marks);
-        uint64_t counts[512]{};
-        count_syscalls_by_number(counts, 512);
-        std::fprintf(stderr, "[kvm] forwarded syscalls by number:");
-        for (int shown = 0; shown < 12; ++shown) {
-            size_t best = 0;
-            for (size_t n = 1; n < 512; ++n) if (counts[n] > counts[best]) best = n;
-            if (!counts[best]) break;
-            std::fprintf(stderr, " %zu=%llu", best, (unsigned long long)counts[best]);
-            counts[best] = 0;
-        }
-        std::fputc('\n', stderr);
-        dynamic_xbox = nullptr;
-    }
-#if EMUSYNE_HAS_CORE(pc)
-    if (dynamic_pc) {
-        dynamic_pc->cpu.visit([](auto &cpu) {
-            std::fprintf(stderr, "[kvm-hybrid] slices ended by the CPU's own poll=%llu (breaks requested from helper cells=%llu)\n",
-                         static_cast<unsigned long long>(cpu.dynamic_poll_stops),
-                         static_cast<unsigned long long>(cpu.dynamic_poll_native_breaks));
-        });
-        dynamic_pc = nullptr;
-    }
-#endif
-    set_timer_handler(nullptr, nullptr);
-    set_resident_timer_handler(nullptr, nullptr);
-    set_resident_wake_handler(nullptr, nullptr);
-    set_checkpoint_page(nullptr, nullptr, nullptr);
-    X86::native_recovery::divide_error_ready = false;
-    X86::native_recovery::alignment_error_ready = false;
-    X86::host_mmu::remove_mapping_backend();
 }
 } // namespace kvm

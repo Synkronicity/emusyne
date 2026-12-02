@@ -19,6 +19,8 @@ constexpr size_t alias_bytes = 32768;
 constexpr size_t alias_capacity = 2048;
 struct file_span { int fd; uint64_t offset; uint8_t *host; size_t bytes; };
 struct alias_span { uint64_t address; uint16_t slot; uint8_t live; };
+// The reserve service's request: a host reserves address space for the VM's windows.
+struct reserve_request { size_t bytes; void *result; void *at{}; };
 
 template<class Adapter>
 inline void release_aliases(Adapter &s, uint64_t address, size_t bytes) {
