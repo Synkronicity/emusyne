@@ -34,7 +34,9 @@
 #include <optional>
 #include <pthread.h>
 #include "el1_pc_profile.h"
+#include "helpers/simplebuf.h"
 #include "helpers/test_env.h"
+#include <sys/syscall.h>
 
 namespace el1 {
 
@@ -397,7 +399,7 @@ void poll_profile() {
 static std::map<int64_t, uint64_t> svc_census;
 static std::map<uint64_t, uint64_t> sysreg_sites;
 static std::atomic<uint64_t> demand_maps{}, linear_fills{}, linear_reflects{}, sysreg_traps{}, forced_exits{};
-static std::atomic<uint64_t> adopted_pages{};
+static std::atomic<uint64_t> adopted_pages{}, forgotten_bytes{};
 // A guest left mid-run: why, set once.
 static std::atomic<bool> guest_abandoned{};
 static char abandon_reason[384];
@@ -941,6 +943,19 @@ void mark_process_layout() {
 bool restartable() { return process_layout.marked && !vm_live && !vm_ever_created; }
 void note_progress() {}
 
+void forget_memory(void *pointer, size_t bytes) {
+    // Never re-entered from inside itself.
+    static thread_local bool forgetting = false;
+    if (forgetting || !pointer || !bytes || running_guest_code()) return;
+    forgetting = true;
+    const auto granule = static_cast<uint64_t>(getpagesize());
+    const uint64_t address = reinterpret_cast<uint64_t>(pointer) & ~(granule - 1);
+    const uint64_t end = (reinterpret_cast<uint64_t>(pointer) + bytes + granule - 1) & ~(granule - 1);
+    if (identity_memory::forget(address, end - address) && vm_live)
+        forgotten_bytes += mapping_audit::unmap_identity(address, end - address);
+    forgetting = false;
+}
+
 const char *abandoned_reason() {
     return guest_abandoned.load(std::memory_order_acquire) ? abandon_reason : nullptr;
 }
@@ -1038,11 +1053,11 @@ bool shutdown() {
     vm_live = false;
     release_session();
     std::fprintf(stderr, "[el1] VM destroyed on owner; payloads=%llu host-services=%llu "
-        "demand-maps=%llu (adopted %llu) linear-fills=%llu linear-reflects=%llu sysreg-traps=%llu forced-exits=%llu "
+        "demand-maps=%llu (adopted %llu, forgotten %llu KiB) linear-fills=%llu linear-reflects=%llu sysreg-traps=%llu forced-exits=%llu "
         "deferred-identity-fills=%llu identity-copy-bytes=%llu; census:",
         static_cast<unsigned long long>(payload_returns), static_cast<unsigned long long>(host_service_calls),
         static_cast<unsigned long long>(demand_maps), static_cast<unsigned long long>(adopted_pages),
-        static_cast<unsigned long long>(linear_fills),
+        static_cast<unsigned long long>(forgotten_bytes >> 10), static_cast<unsigned long long>(linear_fills),
         static_cast<unsigned long long>(linear_reflects), static_cast<unsigned long long>(sysreg_traps),
         static_cast<unsigned long long>(forced_exits), static_cast<unsigned long long>(deferred_identity_fills),
         static_cast<unsigned long long>(identity_copied_bytes));
@@ -1136,6 +1151,9 @@ int enter(int (*fn)(void *), void *arg) {
             for (const guard_state &guard : own.pages) any_guard |= guard.handler != nullptr;
         el1_abort_handler = resident_backend.fault || any_guard ? &el1_resident_abort_entry
                                                                 : &el1_host_abort_entry;
+        // The process's own file mappings told as they go (helpers/simplebuf.cpp); the guest's
+        // unmaps are seen as its system calls.
+        simplebuf8::after_unmap = [](void *address, size_t bytes) { forget_memory(address, bytes); };
         hv_vm_config_t cfg = hv_vm_config_create();
         EL1_CHECK(hv_vm_config_set_ipa_size(cfg, 40)); // identity of a real process needs 1 TB
         if (memory_backend)
@@ -1676,6 +1694,14 @@ int enter(int (*fn)(void *), void *arg) {
                 }
             }
             el1_do_svc(&f);
+            // The guest's own unmaps, and mappings made over memory: what left the process leaves the VM.
+            if (static_cast<int64_t>(f.x16) == SYS_munmap && !f.carry)
+                forget_memory(reinterpret_cast<void *>(f.x[0]), f.x[1]);
+            else if (static_cast<int64_t>(f.x16) == SYS_mmap && !f.carry && (f.x[3] & MAP_FIXED))
+                forget_memory(reinterpret_cast<void *>(f.r0), f.x[1]);
+            else if (static_cast<int64_t>(f.x16) == -12 /* _kernelrpc_mach_vm_deallocate_trap */ &&
+                     static_cast<kern_return_t>(f.r0) == KERN_SUCCESS && f.x[0] == mach_task_self())
+                forget_memory(reinterpret_cast<void *>(f.x[1]), f.x[2]);
             commpage_refresh();
             uint64_t spsr;
             EL1_CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SPSR_EL1, &spsr));

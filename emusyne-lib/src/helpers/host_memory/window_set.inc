@@ -5,8 +5,8 @@ static void *reserve_window_pool() {
 }
 
 static void release_window_pool(void *pool) {
-    unmap_memory(static_cast<u8 *>(pool) - g_geometry.window_leading_guard,
-                 g_geometry.window_pool_bytes + g_geometry.window_leading_guard);
+    release_memory(static_cast<u8 *>(pool) - g_geometry.window_leading_guard,
+                   g_geometry.window_pool_bytes + g_geometry.window_leading_guard);
 }
 
 static bool write_alias_possible(u32 page) {
@@ -111,7 +111,7 @@ static window_context *allocate_context(u64 key) {
         free(context->mapped_linear_page);
         free(context->physical_page);
         release_window_pool(context->pool);
-        if (context->dispatch) unmap_memory(context->dispatch, HOST_DISPATCH_TOTAL_BYTES);
+        if (context->dispatch) release_memory(context->dispatch, HOST_DISPATCH_TOTAL_BYTES);
         delete context;
         return nullptr;
     }

@@ -323,7 +323,7 @@ void teardown() {
     policy_lfb_attached(nullptr);
     for (window_context *context : g_context_set.all) {
         release_window_pool(context->pool);
-        if (context->dispatch) unmap_memory(context->dispatch, HOST_DISPATCH_TOTAL_BYTES);
+        if (context->dispatch) release_memory(context->dispatch, HOST_DISPATCH_TOTAL_BYTES);
         free(context->physical_page);
         free(context->mapped_linear_page);
         free(context->mapping_flags);
@@ -336,16 +336,16 @@ void teardown() {
         delete context;
     }
     g_context_set.all.clear();
-    if (g_backing.lfb) unmap_memory(g_backing.lfb, g_backing.lfb_bytes);
-    unmap_memory(g_backing.ram, g_backing.ram_bytes);
-    if (g_backing.host_ram) unmap_memory(g_backing.host_ram, g_backing.ram_bytes);
+    if (g_backing.lfb) release_memory(g_backing.lfb, g_backing.lfb_bytes);
+    release_memory(g_backing.ram, g_backing.ram_bytes);
+    if (g_backing.host_ram) release_memory(g_backing.host_ram, g_backing.ram_bytes);
     if (g_dispatch.physical)
-        unmap_memory(g_dispatch.physical, g_dispatch.bytes * HOST_DISPATCH_BACKING_BANKS);
+        release_memory(g_dispatch.physical, g_dispatch.bytes * HOST_DISPATCH_BACKING_BANKS);
     if (g_dispatch.fallback_page)
-        unmap_memory(g_dispatch.fallback_page,
+        release_memory(g_dispatch.fallback_page,
                g_dispatch.fallback_bytes);
     if (g_dispatch.slow_aperture)
-        unmap_memory(g_dispatch.slow_aperture, HOST_DISPATCH_APERTURE_BYTES);
+        release_memory(g_dispatch.slow_aperture, HOST_DISPATCH_APERTURE_BYTES);
     policy_teardown_end();
     g_context_set.write_alias_possible.clear();
     g_write_log.protected_page.clear();

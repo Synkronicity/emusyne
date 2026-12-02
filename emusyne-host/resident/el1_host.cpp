@@ -82,6 +82,7 @@ int enter(int (*fn)(void *), void *arg) {
 }
 
 void note_progress() { whp::note_progress(); }
+const char *abandoned_reason() { return whp::abandoned_reason(); }
 } // namespace el1
 
 #elif defined(EMUSYNE_HAS_KVM)
@@ -158,6 +159,7 @@ void mark_process_layout() {}
 bool restartable() { return !kvm::initialized(); }
 int enter(int (*fn)(void *), void *arg) { return kvm::enter(fn, arg); }
 void note_progress() {}
+const char *abandoned_reason() { return kvm::abandoned_reason(); }
 } // namespace el1
 
 #else
@@ -247,17 +249,16 @@ void mark_process_layout() {}
 bool restartable() { return false; }
 int enter(int (*)(void *), void *) { return -1; }
 void note_progress() {}
+const char *abandoned_reason() { return nullptr; }
 } // namespace el1
 #endif
 
 #include <cstdio>
 #include <cstdlib>
 namespace el1 {
-// Not recorded on these hosts yet: an unclaimed fault in WHP's or KVM's run loop leaves a guest
-// mid-run the same way.
-const char *abandoned_reason() { return nullptr; }
 [[noreturn]] void leave(int status) {
     std::fflush(stdout);
     std::_Exit(status);
 }
+void forget_memory(void *, size_t) {}
 } // namespace el1

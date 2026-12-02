@@ -17,6 +17,7 @@
 #include <string>
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <vector>
 #include <cpuid.h>
 #include <x86intrin.h>
@@ -246,6 +247,9 @@ struct dynamic_timer_state {
     uint64_t hz{};
     bool mwaitx{};
     volatile bool guest_calibrated{};
+    // The guest's calibration, printed from the host (shutdown): guest code may not reach the C
+    // runtime (a smoke's VM maps only itself).
+    struct { int64_t offset, register_offset; uint64_t span; bool unreported; } calibration{};
     HANDLE thread{};
     timer_handler handler{};
     void *opaque{};
@@ -467,10 +471,7 @@ void calibrate_guest_counter() {
             best_offset = static_cast<int64_t>(before / 2 + after / 2 - request.host);
         }
     }
-    if (console_diagnostics)
-        std::fprintf(stderr, "[whp-hybrid] resident counter offset=%lld (VP register said %lld, "
-                             "host call %.1f us)\n", static_cast<long long>(best_offset),
-                     static_cast<long long>(dynamic.offset), best_span * 1e6 / dynamic.hz);
+    dynamic.calibration = {best_offset, dynamic.offset, best_span, true};
     dynamic.offset = best_offset;
     dynamic.guest_calibrated = true;
 }
@@ -1603,6 +1604,22 @@ extern "C" bool whp_resident_page_fault(fault_context *context) {
 uint64_t entry_count() { return entries_ever; }
 void note_progress() { progress_marks = progress_marks + 1; }
 
+namespace {
+std::atomic<bool> guest_abandoned{};
+char abandon_reason[384];
+void note_abandoned(const char *reason) {
+    static std::once_flag once;
+    std::call_once(once, [&] {
+        std::snprintf(abandon_reason, sizeof abandon_reason, "%s", reason);
+        guest_abandoned.store(true, std::memory_order_release);
+    });
+}
+}
+
+const char *abandoned_reason() {
+    return guest_abandoned.load(std::memory_order_acquire) ? abandon_reason : nullptr;
+}
+
 int enter(int (*fn)(void *), void *arg) {
     if (!state.initialized || state.running || !fn) return -1;
     if (!attach_current_thread()) return -1;
@@ -1667,6 +1684,13 @@ int enter(int (*fn)(void *), void *arg) {
     state.entries++;
     entries_ever++;
     state.has_fault = false;
+    // From here a failure leaves the guest mid-run, with whatever it held (el1::abandoned_reason).
+    struct abandon_on_failure {
+        bool returned{};
+        ~abandon_on_failure() {
+            if (!returned) note_abandoned("its run in the VM stopped where WHP cannot follow (the [whp] lines say where)");
+        }
+    } running;
     for (;;) {
         WHV_RUN_VP_EXIT_CONTEXT out{};
         state.running = true;
@@ -1727,6 +1751,7 @@ int enter(int (*fn)(void *), void *arg) {
             if (!ok(WHvGetVirtualProcessorRegisters(state.partition, 0, &name, 1, &result), "read payload result")) return -1;
             measurement.completed = true;
             measurement.result = static_cast<int>(result.Reg64);
+            running.returned = true;
             return static_cast<int>(result.Reg64);
         }
         if (port_exit && out.IoPortAccess.PortNumber == 0xE9 &&
@@ -1847,6 +1872,12 @@ bool add_runtime_modules() {
 
 bool shutdown() {
     if (state.running) return false;
+    if (dynamic.calibration.unreported && console_diagnostics && dynamic.hz)
+        std::fprintf(stderr, "[whp-hybrid] resident counter offset=%lld (VP register said %lld, "
+                             "host call %.1f us)\n", static_cast<long long>(dynamic.calibration.offset),
+                     static_cast<long long>(dynamic.calibration.register_offset),
+                     dynamic.calibration.span * 1e6 / dynamic.hz);
+    dynamic.calibration.unreported = false;
     wakes_open = false;
     while (wakes_under_way.load()) SwitchToThread();
     ahead.stop();

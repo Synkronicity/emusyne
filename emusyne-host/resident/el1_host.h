@@ -160,4 +160,8 @@ void note_progress();
 // process at once with the status, flushing stdout if no one holds it.
 const char *abandoned_reason();
 [[noreturn]] void leave(int status);
+// Memory that left the process (unmapped, or mapped over) leaves the VM: what EL1 owned of it is no
+// longer owned, and its identity views are unmapped, so a later mapping at that address is the VM's
+// only by its own rules. From any thread outside the VM; inside it the system call does this.
+void forget_memory(void *address, size_t bytes);
 } // namespace el1

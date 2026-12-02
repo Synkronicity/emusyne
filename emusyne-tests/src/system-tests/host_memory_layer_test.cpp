@@ -7,6 +7,9 @@
 #if (defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))) || (defined(__x86_64__) && defined(__linux__))
 
 #include <sys/mman.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
 #if defined(__x86_64__) && defined(__linux__)
 #include <dlfcn.h>
 #include <execinfo.h>
@@ -227,6 +230,23 @@ static mapping_backend fake_backend() {
     return backend;
 }
 
+// The process's address space in use, reserved ranges included.
+static u64 virtual_bytes() {
+#if defined(__APPLE__)
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    return task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS
+        ? info.virtual_size : 0;
+#else
+    unsigned long long pages = 0;
+    if (FILE *f = std::fopen("/proc/self/statm", "r")) {
+        if (std::fscanf(f, "%llu", &pages) != 1) pages = 0;
+        std::fclose(f);
+    }
+    return pages * static_cast<u64>(sysconf(_SC_PAGESIZE));
+#endif
+}
+
 static bool called(char op, const void *address, size_t bytes, i32 protection = -1) {
     for (const backend_call &c : g_calls)
         if (c.op == op && c.address == address && c.bytes == bytes && (protection < 0 || c.protection == protection))
@@ -357,6 +377,7 @@ static int run() {
     client machine{};
     machine.lfb_base = 0xE000'0000u;
     machine.host_dispatch = true;
+    const u64 reserved_before = virtual_bytes();
     if (!setup(machine, old_ram.data(), static_cast<u32>(old_ram.size()), &ram, &read, &write, &physical)) {
         std::fprintf(stderr, "host-memory layer: setup failed\n");
         return 1;
@@ -533,6 +554,13 @@ static int run() {
     (void)initial;
     teardown();
     CHECK(!g_backing.machine && g_policy.teardowns == 1 && g_policy.token == 0);
+    // Every reservation is given back, though the fake backend, which keeps its reservations as a
+    // resident one does, is still installed: the address space is what it was before setup (three
+    // contexts had held some 400 GiB).
+    if (virtual_bytes() >= reserved_before + (u64{1} << 30))
+        std::fprintf(stderr, "host-memory layer: %llu GiB still reserved after teardown\n",
+                     static_cast<unsigned long long>((virtual_bytes() - reserved_before) >> 30));
+    CHECK(virtual_bytes() < reserved_before + (u64{1} << 30));
 
     // No old RAM: the RAM starts zeroed, without a copy (after a first machine whose RAM was not).
     if (!setup(machine, nullptr, static_cast<u32>(old_ram.size()), &ram, &read, &write, &physical)) {

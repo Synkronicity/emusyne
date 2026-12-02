@@ -1,10 +1,16 @@
-// Memory the VM did not own when it was made, first touched by a guest. The system allocator's (a
-// block of its default zone, where libc's atexit blocks are, and one of a private zone) and a
-// regular file mapped after the VM was made: the guest reads and writes them, and the host sees
-// its writes. Memory nothing owns: the guest is left there holding a lock exit()'s handler needs,
-// and the process names why and leaves with its own status, without hanging. Each case runs in a
-// child process of its own, under a time limit.
+// Memory the VM did not own when it was made, first touched by a guest. A regular file mapped after
+// the VM was made, unlinked at once as a disc image's temporary file is: the guest reads and writes
+// it, and the host sees its writes. An exit handler the guest registers after the process's static
+// initializers registered enough to need a block of libc's own, and a block those initializers
+// allocated through the typed entry point: mimalloc's, which the VM owns, since mimalloc takes over
+// before them. Memory nothing owns, the system allocator's
+// included: the guest is left there holding a lock exit()'s handler needs, and the process names why
+// and leaves with its own status, without hanging. And a file mapping the VM has mapped leaving the
+// process, then another mapped at its address: the guest must see the new file, never the old pages,
+// whether the host's own mapping goes (simplebuf8) or the guest unmaps and maps over it itself. Each
+// case runs in a child process of its own, under a time limit.
 #include "el1_host.h"
+#include "helpers/simplebuf.h"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -12,7 +18,6 @@
 #include <mutex>
 #include <thread>
 #include <fcntl.h>
-#include <malloc/malloc.h>
 #include <mach/mach.h>
 #include <signal.h>
 #include <spawn.h>
@@ -28,38 +33,45 @@ constexpr int abandoned_status = 3;
 
 int nothing(void *) { return 0; }
 
-struct blocks { volatile uint64_t *at[2]; };
+void no_op() {}
 
-int write_blocks(void *opaque) {
-    for (volatile uint64_t *p : static_cast<blocks *>(opaque)->at) {
-        if (!p) continue;
-        *p = marker;
-        if (*p != marker) return 2;
-    }
-    return 0;
+// As the process's own static initializers do before main: more exit handlers than libc keeps in
+// its own first block (32), so it allocates one.
+const int registered_at_start = [] {
+    int n = 0;
+    while (n < 40 && std::atexit(no_op) == 0) ++n;
+    return n;
+}();
+
+int register_at_exit(void *) { return std::atexit(no_op); }
+
+// Allocated as the process's static initializers allocate, through the typed entry point libc++'s
+// new and libc use: the system zone's, which the VM does not own, unless mimalloc took over first.
+extern "C" void *malloc_type_malloc(size_t bytes, unsigned long long type);
+// Large enough that the word written, in its middle, is on a page nothing else shares.
+constexpr size_t early_bytes = 256 << 10;
+uint64_t *const early_block = static_cast<uint64_t *>(malloc_type_malloc(early_bytes, 0x5eed));
+
+int write_early_block(void *) {
+    volatile uint64_t *const word = early_block + early_bytes / 2 / sizeof(uint64_t);
+    *word = marker;
+    return *word == marker ? 0 : 2;
 }
 
-malloc_zone_t *system_default_zone() {
-    vm_address_t *zones = nullptr;
-    unsigned count = 0;
-    if (malloc_get_all_zones(mach_task_self(), nullptr, &zones, &count) != KERN_SUCCESS) return nullptr;
-    for (unsigned i = 0; i < count; i++) {
-        auto *zone = reinterpret_cast<malloc_zone_t *>(zones[i]);
-        if (zone && zone->zone_name && !std::strcmp(zone->zone_name, "DefaultMallocZone")) return zone;
-    }
-    return nullptr;
+int early_block_case() {
+    if (el1::enter(nothing, nullptr)) return 1;
+    const int rc = el1::enter(write_early_block, nullptr);
+    std::printf("early block: rc=%d\n", rc);
+    if (el1::abandoned_reason()) el1::leave(1);
+    return el1::shutdown() && rc == 0 ? 0 : 1;
 }
 
-int allocator_case() {
-    malloc_zone_t *system = system_default_zone();
-    blocks b{};
-    b.at[0] = system ? static_cast<uint64_t *>(malloc_zone_malloc(system, 64)) : nullptr;
-    b.at[1] = static_cast<uint64_t *>(malloc_zone_malloc(malloc_create_zone(0, 0), 1100));
-    const int rc = el1::enter(write_blocks, &b);
-    const bool seen = (!b.at[0] || *b.at[0] == marker) && b.at[1] && *b.at[1] == marker;
-    std::printf("allocator: system zone %s, rc=%d, host sees the guest's writes: %s\n",
-                system ? "found" : "absent", rc, seen ? "yes" : "no");
-    return el1::shutdown() && rc == 0 && seen ? 0 : 1;
+int atexit_case() {
+    if (el1::enter(nothing, nullptr)) return 1;
+    const int rc = el1::enter(register_at_exit, nullptr);
+    std::printf("atexit: rc=%d, after static initialization registered %d\n", rc, registered_at_start);
+    if (el1::abandoned_reason()) el1::leave(1); // libc's atexit lock is the abandoned guest's
+    return el1::shutdown() && rc == 0 ? 0 : 1;
 }
 
 struct file_view { volatile uint64_t *words; };
@@ -77,6 +89,7 @@ int file_case() {
     char path[] = "/tmp/el1-unowned-XXXXXX";
     const int fd = mkstemp(path);
     if (fd < 0) return 1;
+    unlink(path); // at once, as a disc image's temporary file is
     uint64_t words[2048]{};
     for (unsigned n = 0; n < 512; n++) words[n * 4] = n;
     if (write(fd, words, sizeof words) != static_cast<ssize_t>(sizeof words)) return 1;
@@ -86,9 +99,81 @@ int file_case() {
     const int rc = el1::enter(read_and_write_file, &view);
     uint64_t written{};
     const bool seen = pread(fd, &written, sizeof written, sizeof written) == sizeof written && written == marker;
-    unlink(path); // a file still on disk, as a disc image is: a deleted one is not adopted
     std::printf("file: rc=%d, the file holds the guest's write: %s\n", rc, seen ? "yes" : "no");
     return el1::shutdown() && rc == 0 && seen ? 0 : 1;
+}
+
+// A file of 16 KiB (one host page) whose every word is value; the path, for simplebuf8.
+int value_file(uint64_t value, char (&path)[32]) {
+    std::snprintf(path, sizeof path, "/tmp/el1-swap-XXXXXX");
+    const int fd = mkstemp(path);
+    if (fd < 0) return -1;
+    uint64_t words[2048];
+    for (uint64_t &w : words) w = value;
+    return write(fd, words, sizeof words) == static_cast<ssize_t>(sizeof words) ? fd : -1;
+}
+
+struct swap_view { volatile uint64_t *word; uint64_t seen; int new_fd; };
+
+int read_word(void *opaque) {
+    auto &s = *static_cast<swap_view *>(opaque);
+    s.seen = *s.word;
+    return 0;
+}
+
+constexpr uint64_t old_value = 0x01d0'01d0'01d0'01d0ull, new_value = 0x0e1e'0e1e'0e1e'0e1eull;
+
+// The host's own file mapping goes and another file is mapped at its address.
+int host_swap_case() {
+    if (el1::enter(nothing, nullptr)) return 1;
+    char old_path[32], new_path[32];
+    const int old_fd = value_file(old_value, old_path), new_fd = value_file(new_value, new_path);
+    if (old_fd < 0 || new_fd < 0) return 1;
+    simplebuf8 buffer;
+    std::string error;
+    if (!buffer.map_file(old_path, true, false, error)) return 1;
+    swap_view s{reinterpret_cast<volatile uint64_t *>(buffer.ptr), 0, new_fd};
+    const int first = el1::enter(read_word, &s);
+    const uint64_t before = s.seen;
+    void *const address = buffer.ptr;
+    buffer.release();
+    if (mmap(address, 16384, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, new_fd, 0) != address) return 1;
+    const int second = el1::enter(read_word, &s);
+    unlink(old_path);
+    unlink(new_path);
+    std::printf("host swap: read %016llx, then %016llx after the host's mapping went\n",
+                static_cast<unsigned long long>(before), static_cast<unsigned long long>(s.seen));
+    return el1::shutdown() && !first && !second && before == old_value && s.seen == new_value ? 0 : 1;
+}
+
+int guest_swap(void *opaque) {
+    auto &s = *static_cast<swap_view *>(opaque);
+    if (*s.word != old_value) return 2;
+    void *const address = const_cast<uint64_t *>(s.word);
+    if (munmap(address, 16384)) return 3;
+    if (mmap(address, 16384, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, s.new_fd, 0) != address) return 4;
+    s.seen = *s.word;
+    s.word[1] = marker;
+    return 0;
+}
+
+// The guest unmaps a file mapping itself and maps another file over its address.
+int guest_swap_case() {
+    if (el1::enter(nothing, nullptr)) return 1;
+    char old_path[32], new_path[32];
+    const int old_fd = value_file(old_value, old_path), new_fd = value_file(new_value, new_path);
+    if (old_fd < 0 || new_fd < 0) return 1;
+    unlink(old_path);
+    unlink(new_path);
+    void *mapped = mmap(nullptr, 16384, PROT_READ | PROT_WRITE, MAP_SHARED, old_fd, 0);
+    if (mapped == MAP_FAILED) return 1;
+    swap_view s{static_cast<volatile uint64_t *>(mapped), 0, new_fd};
+    const int rc = el1::enter(guest_swap, &s);
+    uint64_t written{};
+    const bool landed = pread(new_fd, &written, sizeof written, sizeof written) == sizeof written && written == marker;
+    std::printf("guest swap: rc=%d, read %016llx after its own remap, its write in the new file: %s\n", rc,
+                static_cast<unsigned long long>(s.seen), landed ? "yes" : "no");
+    return el1::shutdown() && !rc && s.seen == new_value && landed ? 0 : 1;
 }
 
 std::mutex exit_lock;
@@ -137,9 +222,12 @@ int run_case(const char *self, const char *name, int seconds) {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 2 && !std::strcmp(argv[1], "allocator")) return allocator_case();
+    if (argc == 2 && !std::strcmp(argv[1], "atexit")) return atexit_case();
+    if (argc == 2 && !std::strcmp(argv[1], "early-block")) return early_block_case();
     if (argc == 2 && !std::strcmp(argv[1], "file")) return file_case();
     if (argc == 2 && !std::strcmp(argv[1], "abandon")) return abandon_case();
+    if (argc == 2 && !std::strcmp(argv[1], "host-swap")) return host_swap_case();
+    if (argc == 2 && !std::strcmp(argv[1], "guest-swap")) return guest_swap_case();
     int failed = 0;
     const auto check = [&](const char *name, int expected, const char *what) {
         const int got = run_case(argv[0], name, 60);
@@ -150,9 +238,12 @@ int main(int argc, char **argv) {
         std::fflush(stdout);
         failed += !ok;
     };
-    check("allocator", 0, "the system allocator's memory, first touched by a guest, is the VM's");
+    check("atexit", 0, "an exit handler registered by a guest after static initialization registered 40");
+    check("early-block", 0, "a block allocated during static initialization (typed), written by a guest");
     check("file", 0, "a file mapped after the VM was made, first touched by a guest, is the VM's");
     check("abandon", abandoned_status, "a guest left in memory nobody owns: named, and the process leaves");
+    check("host-swap", 0, "the host's file mapping goes, another is mapped there: the guest sees the new one");
+    check("guest-swap", 0, "the guest unmaps a file and maps another there itself: it sees the new one");
     std::printf("unowned memory %s\n", failed ? "FAIL" : "PASS");
     return failed ? 1 : 0;
 }
