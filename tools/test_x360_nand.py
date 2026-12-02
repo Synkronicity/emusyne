@@ -291,6 +291,8 @@ class FileTests(unittest.TestCase):
         entries = [body[p * 0x200 + e * 0x20:p * 0x200 + (e + 1) * 0x20] for p in range(1, 32, 2) for e in range(16)]
         self.assertEqual(block_map[0], nand.FS_RESERVED)        # the boot image
         self.assertEqual(block_map[0x3DC], nand.FS_RESERVED)    # a config block
+        self.assertEqual(block_map[root], nand.FS_LAST)         # the root's own entry
+        self.assertEqual(block_map[0x3E0], 0x1FFE)              # free: every unused block
         for (name, data), entry in zip(files, entries):
             self.assertEqual(entry[:0x16].rstrip(b'\0').decode(), name)
             first, size = int.from_bytes(entry[0x16:0x18], 'big'), int.from_bytes(entry[0x18:0x1C], 'big')

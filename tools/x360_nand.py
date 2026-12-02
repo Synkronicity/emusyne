@@ -754,14 +754,17 @@ SMALL_BLOCK = 0x4000
 CONFIG_BLOCKS, RESERVED_BLOCKS = 4, 0x20
 
 
-# The flash file system (Free60's NAND_File_System; build360's pkg/nand/filesystem.go, GPL,
-# documentation only): files in whole 16 KiB blocks, chained through a block map, listed in a root
-# block whose spare bytes give it type 0x30 and a sequence (the highest is current). The root block's
-# pages alternate: even pages 256 big-endian block map entries each (0 free, 0x1FFB reserved, 0x1FFF
-# a file's last block, else its next block), odd pages 16 entries of 0x20 bytes (the name in 0x16
-# bytes, the first block, the size, a DOS time stamp; all big-endian).
+# The flash file system (Free60's NAND_File_System; RGBuild's NAND/FileSystem.cs and build360's
+# pkg/nand/filesystem.go, documentation only): files in whole 16 KiB blocks, chained through a block
+# map, listed in a root block whose spare bytes give it type 0x30 and a sequence (the highest is
+# current). The root block's pages alternate: even pages 256 big-endian block map entries each
+# (0x1FFE free, 0x1FFB reserved, 0x1FFF a chain's last block and the root's own, else a file's next
+# block), odd pages 16 entries of 0x20 bytes (the name in 0x16 bytes, the first block, the size, a
+# DOS time stamp; all big-endian). Free is 0x1FFE: the 1888 and 4532 kernels' drivers count every
+# other entry, masked to 13 bits, as a block in use (1888 0x800769BC), and RGBuild agrees; build360
+# writes 0, which makes them count every block used and their free count underflow.
 FS_ROOT_TYPE = 0x30
-FS_FREE, FS_RESERVED, FS_LAST = 0, 0x1FFB, 0x1FFF
+FS_FREE, FS_RESERVED, FS_LAST = 0x1FFE, 0x1FFB, 0x1FFF
 
 
 def strip_updates(boot):
@@ -807,7 +810,7 @@ def file_system(files, first_block, last_block, reserved_blocks):
     if len(entries) > SMALL_BLOCK // PAGE // 2 * 16:
         raise SystemExit('more files than the root block lists')
     root_block = nxt
-    block_map[root_block] = FS_RESERVED
+    block_map[root_block] = FS_LAST
     pages = []
     for page in range(SMALL_BLOCK // PAGE):
         if page % 2 == 0:
