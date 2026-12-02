@@ -533,6 +533,17 @@ static int run() {
     (void)initial;
     teardown();
     CHECK(!g_backing.machine && g_policy.teardowns == 1 && g_policy.token == 0);
+
+    // No old RAM: the RAM starts zeroed, without a copy (after a first machine whose RAM was not).
+    if (!setup(machine, nullptr, static_cast<u32>(old_ram.size()), &ram, &read, &write, &physical)) {
+        std::fprintf(stderr, "host-memory layer: setup with no old RAM failed\n");
+        return 1;
+    }
+    bool zeroed = ram != nullptr;
+    for (size_t n = 0; zeroed && n < old_ram.size(); n++) zeroed = ram[n] == 0;
+    CHECK(zeroed && g_policy.setups == 2);
+    teardown();
+    CHECK(!g_backing.machine && g_policy.teardowns == 2);
     if (g_failures) return 1;
     std::printf("host-memory layer (slot shift %u, %u vCPU%s): contexts, windows, aliases, code pages, publications, alias pages, "
                 "generations, the slow aperture, faults and the write log as expected, with a fake guest and backend\n",

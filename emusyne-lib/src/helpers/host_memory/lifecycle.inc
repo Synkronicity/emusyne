@@ -191,7 +191,8 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
         close_backing(fd);
         return false;
     }
-    memcpy(ram, old_ram, ram_size);
+    // No old RAM: the new backing is already zeroed, and a copy would only commit every page.
+    if (old_ram) memcpy(ram, old_ram, ram_size);
 
     g_backing.bound_client = machine;
     g_backing.machine = &g_backing.bound_client;
