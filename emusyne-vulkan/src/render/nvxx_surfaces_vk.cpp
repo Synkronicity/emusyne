@@ -190,35 +190,44 @@ NVxx_renderer::gpu_surface *NVxx_renderer::find_color_surface(
     return exact ? exact : best;
 }
 
-// Targets at one address, pitch and format are one set of pixels. Linear ones of other sizes share the
-// rows and columns they both cover: Driver: Parallel Lines draws its scene 640x672 with its zeta buffer
-// and adds its glow 640x588 with none.
+// Targets at one address, pitch and format are one set of pixels. Ones of other sizes share the pixels
+// they both cover (see layout_aliases).
 NVxx_renderer::gpu_surface *NVxx_renderer::latest_alias(gpu_surface *surface) {
     gpu_surface *latest = surface;
     for (auto &[key, other] : surfaces)
         if (other.color_offset == surface->color_offset && other.pitch == surface->pitch &&
             NVxx::target_format(other.format) == NVxx::target_format(surface->format) &&
             other.sixths == surface->sixths &&
-            ((other.width == surface->width && other.height == surface->height) ||
-             (other.type == 1 && surface->type == 1)) &&
+            ((other.width == surface->width && other.height == surface->height) || layout_aliases(other, *surface)) &&
             other.color && other.drawn > latest->drawn)
             latest = &other;
     return latest;
 }
 
-bool NVxx_renderer::linear_aliases(const gpu_surface &a, const gpu_surface &b) {
-    return a.color_offset == b.color_offset && a.pitch == b.pitch && a.type == 1 && b.type == 1 && a.sixths == b.sixths &&
-           NVxx::target_format(a.format) == NVxx::target_format(b.format);
+// Targets of other sizes that lay their pixels out alike share the top-left corner both cover: linear ones
+// in rows at one pitch (Driver: Parallel Lines draws its scene 640x672 with its zeta buffer and adds its
+// glow 640x588 with none), swizzled ones over the same 2^u by 2^v texels, which the format holds (X-Men: The
+// Official Game blurs its 256x256 shadow mask into the target's first 128x128 pixels, a clip with no zeta
+// buffer, and composites the whole 256x256 memory).
+bool NVxx_renderer::layout_aliases(const gpu_surface &a, const gpu_surface &b) {
+    return a.color_offset == b.color_offset && a.pitch == b.pitch && a.type == b.type && (a.type == 1 || a.type == 2) &&
+           a.sixths == b.sixths && NVxx::target_format(a.format) == NVxx::target_format(b.format);
 }
 
 void NVxx_renderer::note_alias_sizes(u32 offset) {
     for (auto &[key, surface] : surfaces) {
         if (surface.color_offset != offset) continue;
-        surface.smaller_alias = false;
-        for (const auto &[other_key, other] : surfaces)
-            if (&other != &surface && linear_aliases(surface, other) &&
+        surface.smaller_alias = surface.format_alias = false;
+        for (const auto &[other_key, other] : surfaces) {
+            if (&other != &surface && layout_aliases(surface, other) &&
                 (other.width > surface.width || other.height > surface.height))
                 surface.smaller_alias = true;
+            if (&other != &surface && other.color_offset == offset && other.pitch == surface.pitch &&
+                other.type == 1 && surface.type == 1 &&
+                other.sixths == surface.sixths &&
+                NVxx::target_format(other.format) != NVxx::target_format(surface.format))
+                surface.format_alias = true;
+        }
     }
 }
 
@@ -227,7 +236,7 @@ void NVxx_renderer::note_alias_sizes(u32 offset) {
 // the glow its scene target's.
 void NVxx_renderer::give_larger_aliases(VkCommandBuffer command, gpu_surface &drawn) {
     for (auto &[key, other] : surfaces)
-        if (&other != &drawn && linear_aliases(drawn, other) && other.color &&
+        if (&other != &drawn && layout_aliases(drawn, other) && other.color &&
             (other.width > drawn.width || other.height > drawn.height))
             take_alias_colour(command, &other);
 }
