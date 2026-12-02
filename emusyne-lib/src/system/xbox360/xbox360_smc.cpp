@@ -19,6 +19,7 @@ void print_message(const char *direction, const message &m) {
 void core::reset() {
     uart_config = 0;
     uart_configured = false;
+    fan_algorithm = 0;
     uart_line.clear();
     sending = receiving = false;
     outgoing = {};
@@ -139,6 +140,14 @@ bool core::handle(const message &m, char *why, size_t why_size) {
             queue_reply(reply);
             return true;
         }
+        case 0x88:
+            // Set the fan algorithm: byte 1 (libxenon's xenon_smc_set_fan_algorithm, documentation
+            // only), sent with no reply asked for (libxenon reads none; the 4532 kernel's two
+            // senders, 0x8006B630 and 0x8006B9E0, pass no reply buffer to 0x800647A8). The 4532
+            // kernel sets bit 0 or leaves it clear. No fan is modelled: kept, and no reply.
+            fan_algorithm = m[1];
+            report_unmodelled("xbox360 SMC", "fan algorithm (88h): kept, no fan modelled", m[1]);
+            return true;
         default:
             std::snprintf(why, why_size, "SMC command %02xh: no documented reply is modelled", m[0]);
             return false;
@@ -223,6 +232,16 @@ bool core::write(u32 offset, u32 value, char *why, size_t why_size) {
                 report_unmodelled("xbox360 SMC", "clock interrupt enable (+0x64) written with bits besides 0x10000000: kept, "
                                                  "only that bit modelled", value);
             clock_enable = value;
+            clock_enable_written = true;
+            return true;
+        case 0x68:
+            // Clears the clock interrupt enable's bits written (inferred). The 4532 kernel has one
+            // routine that starts the SMC's clock (0x80063F90: +0x6C armed, its clock routine, then
+            // 0x10000000 to +0x64) and one that stops it (0x80064028: +0x6C 0, another clock
+            // routine, then 0x10000000 to +0x68); it never writes 0 to +0x64 nor reads +0x64 or
+            // +0x68, so the two are taken as an enable register's set and clear.
+            report_unmodelled("xbox360 SMC", "clock interrupt enable clear (+0x68) written: clears those enable bits (inferred)", value);
+            clock_enable &= ~value;
             clock_enable_written = true;
             return true;
         case 0x6c:

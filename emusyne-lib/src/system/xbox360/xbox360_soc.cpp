@@ -10,6 +10,10 @@ void core::reset() {
     written.fill(false);
     for (auto &bank : key_banks) bank.fill(0);
     random_state = RANDOM_SEED;
+    cpu_power = CPU_POWER_AT_POWER_ON;
+    cpu_ratio = static_cast<u32>(CPU_POWER_AT_POWER_ON & CPU_POWER_RATIO);
+    cpu_ratio_pending = 0;
+    cpu_vid_changed = false;
 }
 
 u64 *core::key_bank_slot(u64 address) {
@@ -48,6 +52,10 @@ static constexpr u64 FUSE_STATUS = 0x20000061000ull;
 // The boot code reaches these registers with doubleword accesses only; any other width is
 // unexplained and stops the machine.
 bool core::read(u64 address, u32 size, u64 &value) {
+    if (address == CPU_POWER && size == 8) {
+        value = cpu_power;
+        return true;
+    }
     if (address == FUSE_STATUS && size == 8 && fuses) {
         value = ((*fuses)[0] & 0x00ffffffffffffffull) ? (1ull << 61) : 0;
         return true;
@@ -75,6 +83,23 @@ bool core::read(u64 address, u32 size, u64 &value) {
 }
 
 bool core::write(u64 address, u32 size, u64 value) {
+    if (address == CPU_POWER && size == 8) {
+        const u64 before = cpu_power;
+        cpu_power = value;
+        if (value & CPU_POWER_VID_GO) {
+            report_unmodelled("xbox360 SoC", "CPU power: a VID asked for, settled at once (no regulator modelled)", (value >> 8) & 0x3f);
+            cpu_vid_changed = true;
+        }
+        if ((value & CPU_POWER_RATIO_GO) && (value & CPU_POWER_RATIO) != cpu_ratio) {
+            if (!(value & CPU_POWER_RATIO)) return false;
+            report_unmodelled("xbox360 SoC", "CPU power: a clock ratio asked for, in effect once every thread has stopped; "
+                                             "instruction timing is not scaled by it", value & CPU_POWER_RATIO);
+            cpu_ratio_pending = static_cast<u32>(value & CPU_POWER_RATIO);
+        } else if ((value & ~before) & 0x8000) {
+            report_unmodelled("xbox360 SoC", "CPU power: bit 15 set after a change: kept");
+        }
+        return true;
+    }
     if (u64 *slot = key_bank_slot(address); slot && size == 8) {
         report_unmodelled("xbox360 SoC", "a key bank written (by its offset): kept, RAM encryption and hashing are identity",
                           address < KEY_BANK_BASE[1] ? KEY_BANK_BASE[0] - BASE : KEY_BANK_BASE[1] - BASE);

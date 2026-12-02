@@ -7,7 +7,8 @@ PACKAGE.zip is J-Runner-with-Extras.zip, release V3.4.0 r8, downloaded by hand (
 the address). Nothing in it is run. Into OUT go:
 
   package/...      the board's XeLL boot images, XeLL itself, its SMC image and SMC config
-  nand.bin         the board's zero-paired JTAG image: the emulator's first boot image
+  nand.bin         a whole 16 MB flash as xeBuild lays one out: the board's zero-paired JTAG image,
+                   then xeBuild's donor smc_config in the config blocks (x360_nand.py full)
   key_1bl.bin      the 1BL key, read out of the package's xeBuild/options.ini
   pubkey_1bl.bin   the boot ROM's RSA public key, found from the signatures of the package's CFs
   cpu_key.txt      the fixed, well-formed CPU key every image built here shares
@@ -139,7 +140,14 @@ def main(argv=None):
     # pubkey_1bl.bin.
     # The JTAG image's chain is stock and zero-paired, so it boots as it is with the CPU key unused.
     jtag = os.path.join(out, 'package', 'common', 'xell-images', 'jtag', args.board + '.bin')
-    if os.path.exists(jtag):
+    donor = os.path.join(out, 'package', 'xeBuild', 'Donor Files', 'smc_config', args.board.capitalize() + '.bin')
+    if os.path.exists(jtag) and os.path.exists(donor):
+        code, report = run(['full', os.path.join(out, 'nand.bin'), jtag, '--smc-config', donor])
+        if code:
+            print(report, end='')
+            return code
+    elif os.path.exists(jtag):
+        print(f'the package has no smc_config donor for {args.board}: nand.bin is the JTAG image alone')
         with open(jtag, 'rb') as src, open(os.path.join(out, 'nand.bin'), 'wb') as dst:
             dst.write(src.read())
     else:

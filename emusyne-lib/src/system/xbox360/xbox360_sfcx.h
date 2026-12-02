@@ -56,6 +56,17 @@ struct core {
     // +0x1C, +0x20: where a DMA puts the pages' data and their spare bytes in RAM (physical).
     u32 data_dma{}, spare_dma{};
     std::array<u8, PHYSICAL_PAGE> buffer{};
+    // +0x14, +0x18: after a logical read, the logical address read and the physical address the
+    // controller found it at, both byte addresses in 0x200-byte pages. The 4532 kernel's driver
+    // copies both into the request after a logical operation (its DPC, 0x800872FC); the config
+    // reader at 0x800627A4 takes PHYSICAL >> 9 as a page, rounds it down to its block and erases
+    // that block, so PHYSICAL is the page's physical address in that form. No block is remapped
+    // here, so the two are equal. For a DMA of several pages, the first page's (inferred: the
+    // kernel's only multi-page logical DMA has not been seen yet); after a read across a block
+    // boundary their value has no source and reading them stops. Unset (and reading them stops)
+    // until a logical read.
+    u32 logical{}, physical{};
+    bool translated{}, translated_across_blocks{};
 
     // The flash: its pages with their spare bytes (empty where the image had none), and RAM for DMA.
     const std::vector<u8> *flash{};

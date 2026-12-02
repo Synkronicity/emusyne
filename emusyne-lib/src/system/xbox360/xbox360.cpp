@@ -341,6 +341,7 @@ void core::ctrl_written(PPC::core &who, u32 value) {
     if (!(value & own_te)) {
         s.ctrl &= ~own_te;
         who.suspended = true;
+        cpu_power_settle();
     }
 }
 
@@ -400,6 +401,48 @@ void core::report_stop() {
         } else {
             std::fprintf(stderr, "[xbox360]   cannot write RAM to %s\n", path);
         }
+    }
+    // The stack's back chain: each frame's first word is the caller's r1, and the 360's compiler
+    // saves the return address 8 bytes below that (stw r12,-8(r1) before stwu). From r1, or from
+    // XBOX360_STOP_CHAIN=address (another thread's frame, found from a pointer into its stack).
+    auto word = [&](u64 ea, u32 &value) {
+        const translation t = translate(ea, access::read);
+        if (t.what == translation::kind::fault) return false;
+        const u8 *p = bytes_at(t, 4, false);
+        if (!p) return false;
+        value = (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3];
+        return true;
+    };
+    u64 frame = r.gpr[1];
+    if (const char *from = test_env("XBOX360_STOP_CHAIN"); from && *from) frame = std::strtoull(from, nullptr, 0);
+    std::fprintf(stderr, "[xbox360]   back chain from %08llx:", static_cast<unsigned long long>(frame));
+    for (int depth = 0; depth < 24; ++depth) {
+        u32 caller = 0, saved_lr = 0;
+        if (!word(frame, caller)) {
+            std::fprintf(stderr, " (%08llx does not translate)", static_cast<unsigned long long>(frame));
+            break;
+        }
+        if (!caller || caller <= frame || caller - frame > 0x10000) {
+            std::fprintf(stderr, " (ends: %08x)", caller);
+            break;
+        }
+        if (!word(caller - 8, saved_lr)) break;
+        std::fprintf(stderr, " %08x", saved_lr);
+        frame = caller;
+    }
+    std::fprintf(stderr, "\n");
+    // XBOX360_STOP_WORDS=address,count prints count words of guest memory from there.
+    if (const char *spec = test_env("XBOX360_STOP_WORDS"); spec && *spec) {
+        char *end = nullptr;
+        u64 at = std::strtoull(spec, &end, 0) & ~3ull;
+        const u64 count = end && *end == ',' ? std::strtoull(end + 1, nullptr, 0) : 64;
+        for (u64 n = 0; n < count; ++n, at += 4) {
+            u32 value = 0;
+            if (n % 8 == 0) std::fprintf(stderr, "%s[xbox360]   %08llx:", n ? "\n" : "", static_cast<unsigned long long>(at));
+            if (word(at, value)) std::fprintf(stderr, " %08x", value);
+            else std::fprintf(stderr, " --------");
+        }
+        std::fprintf(stderr, "\n");
     }
     if (const translation t = translate(r.pc, access::fetch); t.what != translation::kind::fault)
         if (const u8 *p = bytes_at(t, 4, false)) {

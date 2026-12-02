@@ -59,6 +59,18 @@ static constexpr latched_register latched_registers[] = {
     {0x40000, "soc_31 +0x0", 0},
     {0x48000, "soc_03 +0x0", 0},
     {0x30000, "soc_29 +0x0", 0},
+    // The 4532 hypervisor's routine that holds every thread while the kernel changes power state
+    // (HV+0x5B38, entered after the kernel stops the SMC's clock): thread 0 saves it, writes 0 and
+    // reads it back, as it does the interrupt controller's five chip-source routes, and its partner
+    // (HV+0x5E18) writes the saved value back.
+    {0x611c8, "soc_30 +0x11c8", 0},
+    // A clock change's set-up (HV+0x6244, as libxenon's xenon_set_speed): 0x60B58 bit 63 set,
+    // soc_30 +0x1050 bit 33 cleared, +0x1060 bit 33 set, each read and merged into first.
+    {0x60b58, "0x60000 +0xb58", 0},
+    {0x61050, "soc_30 +0x1050", 0},
+    // After a change to full speed (HV+0x64F4): all ones but bit 61, the bit CB 8192 sets at +0x20;
+    // written only.
+    {0x30010, "soc_29 +0x10", 0},
 };
 static constexpr size_t LATCHED_COUNT = sizeof latched_registers / sizeof latched_registers[0];
 
@@ -70,7 +82,31 @@ static constexpr size_t LATCHED_COUNT = sizeof latched_registers / sizeof latche
 static constexpr u64 KEY_BANK_BASE[2] = {0x20000024000ull, 0x20000025000ull};
 static constexpr u32 KEY_BANK_BYTES = 0x100;
 
+// soc_30 +0x188, the CPU's power state (libxenon's xenon_power.c, documentation only: its
+// xenon_set_speed and xenon_get_speed). Bits 0-2 the clock ratio (1 full, 2 two-thirds, 3 half, 4 a
+// third: libxenon's XENON_SPEED_*), bits 8-13 the VID in use (the voltage the CPU asks of its
+// regulator), bits 48-53 the chip's own (fused) VID. A write with bit 14 asks for the VID in bits
+// 8-13; one with bit 3 asks for the ratio in bits 0-2, which the CPU changes with every thread
+// stopped (libxenon puts the other threads to sleep, then sleeps itself; the 4532 hypervisor's
+// HV+0x61C8 does the same). Each is signalled through the interrupt controller's chip source 2
+// (+0x6020): its bit 0x2000 set when done, and the ratio change raising the vector routed there,
+// which wakes the sleeping thread. Bit 15 is set after each (kept).
+//
+// The power-on value: a third of full speed (ratio 4), as Free60's Reset Glitch Hack page measures
+// the CPU's clock at 66.6 MHz while a console boots and 200 MHz under the dashboard; the fused VID
+// 0x2C and bits 56-61 0x38 from the one reading libxenon quotes, 382C00000000B001 (a console the
+// kernel had already set to full speed, its VID 0x30); the VID in use the fused one (inferred: the
+// kernel's delta is applied by software). Every field but the ratio is one console's.
+static constexpr u64 CPU_POWER = 0x20000061188ull;
+static constexpr u64 CPU_POWER_AT_POWER_ON = (0x38ull << 56) | (0x2cull << 48) | (0x2cull << 8) | 4;
+static constexpr u64 CPU_POWER_RATIO = 0x7, CPU_POWER_RATIO_GO = 0x8, CPU_POWER_VID_GO = 0x4000;
+
 struct core {
+    u64 cpu_power{};
+    // The ratio the CPU runs at, and a ratio asked for and not yet in effect (0: none).
+    u32 cpu_ratio{}, cpu_ratio_pending{};
+    // Set by a write that asked for a new VID: the machine signals it done (chip source 2).
+    bool cpu_vid_changed{};
     std::array<u64, LATCHED_COUNT> latched{};
     std::array<bool, LATCHED_COUNT> written{};
     std::array<std::array<u64, KEY_BANK_BYTES / 8>, 2> key_banks{};

@@ -41,6 +41,7 @@ struct core {
     // (0x80071260), which counts 10000 x 100 ns a tick: the period, 1 ms. Names and values are the
     // Xenon emulator's (CLCK_INT_ENABLED_REG, CLCK_INT_STATUS_REG; ready 1, taken 3); Linux's port
     // routes PRIO_CLOCK through slot 0 and acknowledges it at 0xEA00106C.
+    // +0x68 clears enable bits (inferred from the kernel's stop routine, 0x80064028).
     static constexpr u32 CLOCK_ENABLED = 0x10000000, CLOCK_ARMED = 1, CLOCK_TAKEN = 3;
     u32 clock_enable{}, clock_status{};
     bool clock_enable_written{}, clock_status_written{};
@@ -51,6 +52,8 @@ struct core {
     // to 100 ns), counting machine milliseconds from its value at power-on: the host's clock, or
     // XBOX360_RTC (milliseconds since the epoch) for a run that repeats exactly.
     static constexpr u64 RTC_EPOCH_UNIX = 1005782400; // 2001-11-15 00:00:00 UTC
+    // The fan algorithm the last 88h chose (no fan is modelled).
+    u8 fan_algorithm{};
     u64 rtc_power_on_ms{}, elapsed_ms{};
 
     // The SMI (message) interrupt: +0x5C its enable (bits 0xC on), +0x50 its status (0x10000000

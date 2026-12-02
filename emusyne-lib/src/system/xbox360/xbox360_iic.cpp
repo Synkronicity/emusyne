@@ -10,6 +10,13 @@ u8 core::deliverable(u32 t) const {
     return VECTOR_NONE;
 }
 
+u32 core::chip_event(u32 i, bool raise_vector) {
+    misc_done[i] = true;
+    const u8 vector = misc[i] & 0x7c;
+    const u32 mask = (misc[i] >> 16) & 0xff;
+    return raise_vector && vector && mask ? raise(vector, mask) : 0;
+}
+
 u32 core::raise(u8 vector, u32 mask) {
     u32 targets = 0;
     for (u32 t = 0; t < THREADS; ++t)
@@ -29,7 +36,7 @@ bool core::read(u32 offset, u32 size, u64 &value, const char *&why) {
         if (const u32 i = (offset - THREADS * BLOCK) / 0x10; offset % 0x10 == 0 && i < MISC_ROUTES) {
             if (!misc_written[i])
                 report_unmodelled("xbox360 interrupt controller", "a chip source's routing (+0x6000 + 0x10 n) read before written: reads 0", offset);
-            value = misc[i];
+            value = misc[i] | (misc_done[i] ? MISC_DONE : 0);
             return true;
         }
         why = "an interrupt controller chip-wide register (+0x6000 on) not modelled";
@@ -51,6 +58,15 @@ bool core::read(u32 offset, u32 size, u64 &value, const char *&why) {
         // 0x7C (Linux's init reads this until it returns PRIO_NONE).
         case 0x50: {
             const u8 v = deliverable(offset / BLOCK);
+            // 0x7C is also a vector a chip source can be routed to: the 4532 hypervisor wakes thread 0
+            // with it after a clock change (HV+0x63BC routes source 2 to 0x7C with its priority at
+            // 0x78) and acknowledges it here. Taken like any other where pending above the priority.
+            if (v == VECTOR_NONE && ((b.pending >> 31) & 1) && VECTOR_NONE > (b.task_priority & 0xff)) {
+                b.pending &= ~(1u << 31);
+                if (b.in_service_count < b.in_service.size()) b.in_service[b.in_service_count++] = VECTOR_NONE;
+                value = VECTOR_NONE;
+                return true;
+            }
             if (v == VECTOR_NONE) {
                 value = VECTOR_NONE;
                 return true;
@@ -84,8 +100,9 @@ bool core::write(u32 offset, u32 size, u64 value, u32 &ipi_targets, const char *
                 "a chip source routed (+0x6040, number 4): kept; the source is not modelled",
             };
             report_unmodelled("xbox360 interrupt controller", reports[i], value);
-            misc[i] = value;
+            misc[i] = value & ~MISC_DONE;
             misc_written[i] = true;
+            misc_done[i] = false;
             return true;
         }
         why = "an interrupt controller chip-wide register (+0x6000 on) not modelled";

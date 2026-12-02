@@ -219,6 +219,7 @@ private:
     void ctrl_written(PPC::core &who, u32 value);
     // Resumes a suspended thread at its system reset vector with SRR1's reason code.
     void wake_thread(u32 t, u32 reason);
+    void cpu_power_settle();
     bool iic_access(u64 physical, u32 size, bool writing, u64 &value);
     // Interrupts made pending at `targets` (a bit per thread) may wake suspended threads.
     void interrupt_wakes(u32 targets);

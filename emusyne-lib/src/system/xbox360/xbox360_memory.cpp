@@ -330,6 +330,25 @@ bool core::iic_access(u64 physical, u32 size, bool writing, u64 &value) {
     return true;
 }
 
+// The CPU power register's changes (soc.h, CPU_POWER): a VID asked for is done at once; a clock
+// ratio takes effect once every thread has stopped, then raises chip source 2's vector, which wakes
+// the thread that asked. Called after each SoC write and each thread that stops itself.
+void core::cpu_power_settle() {
+    if (soc.cpu_vid_changed) {
+        soc.cpu_vid_changed = false;
+        iic.chip_event(2, false);
+    }
+    if (!soc.cpu_ratio_pending) return;
+    for (const auto &c : threads)
+        if (!c.suspended) return;
+    soc.cpu_ratio = soc.cpu_ratio_pending;
+    soc.cpu_ratio_pending = 0;
+    const u32 targets = iic.chip_event(2, true);
+    if (!targets)
+        report_unmodelled("xbox360 SoC", "CPU power: a clock ratio changed with chip source 2 routed nowhere: no thread wakes");
+    interrupt_wakes(targets);
+}
+
 void core::interrupt_wakes(u32 targets) {
     for (u32 t = 0; t < THREADS; ++t) {
         if (!((targets >> t) & 1) || !threads[t].suspended) continue;
@@ -544,7 +563,10 @@ void core::write_translated(u64 ea, u32 size, u64 value, const translation &t) {
     }
     if (u64 v = value; iic_access(physical, size, true, v)) return;
     if (cpu().stopped) return;
-    if (physical >= SOC::BASE && physical < SOC::END && soc.write(physical, size, value)) return;
+    if (physical >= SOC::BASE && physical < SOC::END && soc.write(physical, size, value)) {
+        cpu_power_settle();
+        return;
+    }
     if (u32 io{}; io_window(physical, size, io)) {
         io_write(io, size, value);
         return;

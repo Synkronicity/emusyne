@@ -255,6 +255,23 @@ class FileTests(unittest.TestCase):
         self.assertIn('CB    at 0x008000', text)
         self.assertIn('1BL header checks on CB: pass', text)
 
+    def test_full_image_puts_the_config_blocks_below_the_reserved_ones(self):
+        rng = random.Random(6)
+        boot = nand.Image(rng.randbytes(0x8000), None, None)
+        boot = nand.Image(boot.data, bytearray().join(nand.make_spare(boot.data[p * 0x200:(p + 1) * 0x200], 0, p // 32)
+                                                      for p in range(boot.pages)), 0)
+        config = rng.randbytes(4 * 0x4000)
+        full = nand.full_image(boot, config)
+        self.assertEqual(len(full.data), 0x1000000)
+        self.assertEqual(bytes(full.data[:0x8000]), bytes(boot.data))
+        self.assertEqual(bytes(full.data[0x3DC * 0x4000:0x3E0 * 0x4000]), config)
+        self.assertEqual(full.data[0x3E0 * 0x4000:].count(0xFF), 0x20 * 0x4000)
+        self.assertEqual(nand.check_ecc(full, True)[0], [])
+        for block in (1, 2, 0x3DD, 0x3FF):
+            self.assertEqual(nand.spare_block(full.page_spare(block * 32 + 5), 0), block)
+        with self.assertRaises(SystemExit):
+            nand.full_image(boot, config[:0x4000])
+
     def test_payloads_may_not_overlap(self):
         with self.assertRaises(SystemExit):
             nand.build_image(payloads=[(0x4000, bytes(16), 'on the keyvault')])

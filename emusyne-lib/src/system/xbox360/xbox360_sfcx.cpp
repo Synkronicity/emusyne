@@ -38,6 +38,8 @@ void core::reset(size_t flash_bytes) {
     status = 0;
     address = data = data_dma = spare_dma = 0;
     buffer.fill(0);
+    logical = physical = 0;
+    translated = translated_across_blocks = false;
     irq_raise = false;
 }
 
@@ -110,6 +112,11 @@ bool core::command(u32 cmd, char *why, size_t why_size) {
             const u8 *p = page_for_read(address / PAGE, cmd == LOG_PAGE_TO_BUF, why, why_size);
             if (!p) return false;
             std::memcpy(buffer.data(), p, PHYSICAL_PAGE);
+            if (cmd == LOG_PAGE_TO_BUF) {
+                logical = physical = address;
+                translated = true;
+                translated_across_blocks = false;
+            }
             complete();
             return true;
         }
@@ -133,6 +140,13 @@ bool core::command(u32 cmd, char *why, size_t why_size) {
                 // A logical DMA's spare bytes go nowhere: the kernel leaves +0x20 at 0 for one
                 // (0x80087608), and RAM at 0 is the hypervisor's (inferred).
                 if (spare) std::memcpy(ram + spare_dma + n * SPARE, p + PAGE, SPARE);
+            }
+            if (!spare) {
+                logical = physical = address;
+                translated = true;
+                translated_across_blocks = address / BLOCK != (address + (pages - 1) * PAGE) / BLOCK;
+                if (pages > 1) report_unmodelled("xbox360 flash controller", "a logical DMA of several pages: the logical and physical "
+                                                                             "registers name the first page (inferred)");
             }
             // The page buffer and the address after a DMA have no source; left as they were.
             report_unmodelled("xbox360 flash controller", "DMA from the flash: the page buffer and the address after it are not modelled");
@@ -168,6 +182,19 @@ bool core::read(u32 offset, u32 &value, char *why, size_t why_size) {
             return true;
         case 0x10:
             value = data;
+            return true;
+        case 0x14:
+        case 0x18:
+            if (!translated || translated_across_blocks) {
+                std::snprintf(why, why_size, "flash controller +0x%x (the %s address register): %s", offset,
+                              offset == 0x14 ? "logical" : "physical",
+                              translated ? "after a logical DMA across a block boundary, its value has no source"
+                                         : "read before any logical read: its value has no source");
+                return false;
+            }
+            report_unmodelled("xbox360 flash controller", offset == 0x14 ? "logical address register: the last logical read's address (inferred from its name)"
+                                                                        : "physical address register: the last logical read's page, unremapped");
+            value = offset == 0x14 ? logical : physical;
             return true;
         default:
             std::snprintf(why, why_size, "flash controller +0x%x: not modelled", offset);

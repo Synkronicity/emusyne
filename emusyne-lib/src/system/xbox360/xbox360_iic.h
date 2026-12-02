@@ -43,12 +43,21 @@ struct core {
     static constexpr u32 MISC_ROUTES = 5;
     std::array<u64, MISC_ROUTES> misc{};
     std::array<bool, MISC_ROUTES> misc_written{};
+    // A chip source's event has happened: bit 0x2000 of its register reads set until the register
+    // is written (libxenon's xenon_set_speed and the 4532 hypervisor's HV+0x6090 write source 2,
+    // wait for the bit clear, start a change and wait for it set; inferred from that use).
+    static constexpr u64 MISC_DONE = 0x2000;
+    std::array<bool, MISC_ROUTES> misc_done{};
 
     void reset() {
         blocks = {};
         misc = {};
         misc_written = {};
+        misc_done = {};
     }
+    // Chip source i's event: its done bit set, and where `raise_vector`, the vector routed there
+    // (low byte) raised at the threads its mask (bits 16-23) names. Returns those, a bit each.
+    u32 chip_event(u32 i, bool raise_vector);
     // An access at `offset` from BASE. False with `why` set where the register is not modelled.
     // An IPI sets `ipi_targets` (a bit per thread it reached).
     bool read(u32 offset, u32 size, u64 &value, const char *&why);

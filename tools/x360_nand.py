@@ -4,6 +4,7 @@
 usage: x360_nand.py inspect IMAGE [--key-1bl K] [--cpu-key K] [--full-ecc]
        x360_nand.py extract IMAGE DIR [--key-1bl K] [--cpu-key K]
        x360_nand.py build OUT [--key-1bl K] [--cb F --cd F --ce F ...] [--payload OFF:F]
+       x360_nand.py full OUT BOOT --smc-config F
        x360_nand.py rekey IMAGE OUT --key-1bl K --cpu-key OLD --new-cpu-key NEW
        x360_nand.py wrap OUT PAYLOAD --name CB [--entry N] [--build N]
        x360_nand.py kv OUT --cpu-key K (--blank | --plain F | --from F --old-cpu-key K)
@@ -727,6 +728,45 @@ def build_image(key_1bl=None, cpu_key=None, stages=None, smc=None, kv=None, payl
     return Image(image)
 
 
+# A whole 16 MB small-block flash, as xeBuild writes one: the boot image at the start, the four
+# config blocks just below the 32 reserved blocks at the top (libxenon's size_usable_fs, 0x3E0 of
+# 0x400 blocks; the config blocks 0x3DC-0x3DF, the 4532 kernel's first logical read there is block
+# 0x3DD), filled from xeBuild's donor smc_config (64 KiB, four blocks), and every other page 0xFF.
+# Every page carries spare bytes naming its block, as an image whose ECC is added over the whole of
+# it does (raw_bytes); an erased block on a real part would read 0xFF spare bytes too, and what the
+# kernel does with one is not known.
+SMALL_BLOCK = 0x4000
+CONFIG_BLOCKS, RESERVED_BLOCKS = 4, 0x20
+
+
+def full_image(boot, smc_config, megabytes=16):
+    if megabytes != 16:
+        raise SystemExit('only a 16 MB small-block flash is laid out here')
+    if boot.spare is None or boot.meta != 0:
+        raise SystemExit('the boot image needs spare bytes in the small-block layout (0)')
+    size = megabytes << 20
+    blocks = size // SMALL_BLOCK
+    config_at = (blocks - RESERVED_BLOCKS - CONFIG_BLOCKS) * SMALL_BLOCK
+    if len(smc_config) != CONFIG_BLOCKS * SMALL_BLOCK:
+        raise SystemExit(f'the smc_config is {len(smc_config):#x} bytes, not four blocks')
+    if len(boot.data) > config_at:
+        raise SystemExit(f'the boot image ({len(boot.data):#x} bytes) runs into the config blocks')
+    data = bytearray(boot.data) + bytearray([0xFF]) * (size - len(boot.data))
+    data[config_at:config_at + len(smc_config)] = smc_config
+    spare = bytearray(boot.spare)
+    erased = {}
+    for page in range(len(boot.data) // PAGE, size // PAGE):
+        block = page * PAGE // SMALL_BLOCK
+        page_data = bytes(data[page * PAGE:(page + 1) * PAGE])
+        if page_data.count(0xFF) == PAGE:
+            if block not in erased:
+                erased[block] = make_spare(page_data, 0, block)
+            spare += erased[block]
+        else:
+            spare += make_spare(page_data, 0, block)
+    return Image(data, spare, 0)
+
+
 # ---------------------------------------------------------------- commands
 
 def find_stages(image):
@@ -871,6 +911,13 @@ def cmd_build(args):
     image.save(args.out, None if args.logical else args.meta)
     print(f'{args.out}: {os.path.getsize(args.out):#x} bytes, '
           + ('logical pages only' if args.logical else f'with spare bytes, layout {args.meta}'))
+    return 0
+
+
+def cmd_full(args):
+    image = full_image(Image.load(args.boot), read_file(args.smc_config))
+    image.save(args.out, 0)
+    print(f'{args.out}: {os.path.getsize(args.out):#x} bytes, the boot image and the config blocks')
     return 0
 
 
@@ -1028,6 +1075,8 @@ def main(argv=None):
     p.add_argument('--logical', action='store_true', help='no spare bytes')
     p.add_argument('--paired', action='store_true', help='keep pairing bytes; mix the CPU key into CD')
     p.set_defaults(run=cmd_build)
+    p = sub.add_parser('full'); p.add_argument('out'); p.add_argument('boot')
+    p.add_argument('--smc-config', required=True); p.set_defaults(run=cmd_full)
     p = sub.add_parser('rekey'); p.add_argument('image'); p.add_argument('out'); keys(p)
     p.add_argument('--new-cpu-key', required=True)
     p.add_argument('--meta', type=int, default=0, choices=(0, 1, 2))
