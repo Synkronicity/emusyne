@@ -749,6 +749,7 @@ private:
         u32 channels{}; // written, as SET_COLOR_MASK has them, since it last held a zeta buffer's words
         bool over_zeta{}; // a depth_target has its offset and pitch
         bool smaller_alias{}; // a larger linear target has its offset, pitch and format
+        bool format_alias{}; // a linear target of another format has its offset and pitch
         bool pixel_read{};
         VkImage resolve{};
         void *resolve_allocation{};

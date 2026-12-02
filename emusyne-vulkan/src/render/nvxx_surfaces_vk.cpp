@@ -214,11 +214,17 @@ bool NVxx_renderer::linear_aliases(const gpu_surface &a, const gpu_surface &b) {
 void NVxx_renderer::note_alias_sizes(u32 offset) {
     for (auto &[key, surface] : surfaces) {
         if (surface.color_offset != offset) continue;
-        surface.smaller_alias = false;
-        for (const auto &[other_key, other] : surfaces)
+        surface.smaller_alias = surface.format_alias = false;
+        for (const auto &[other_key, other] : surfaces) {
             if (&other != &surface && linear_aliases(surface, other) &&
                 (other.width > surface.width || other.height > surface.height))
                 surface.smaller_alias = true;
+            if (&other != &surface && other.color_offset == offset && other.pitch == surface.pitch &&
+                other.type == 1 && surface.type == 1 &&
+                other.sixths == surface.sixths &&
+                NVxx::target_format(other.format) != NVxx::target_format(surface.format))
+                surface.format_alias = true;
+        }
     }
 }
 

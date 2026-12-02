@@ -3132,6 +3132,43 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
             rect.rect.extent = {static_cast<u32>(std::max<i64>(0, x1 - x0)), static_cast<u32>(std::max<i64>(0, y1 - y0))};
             rect.layerCount = 1;
             if (rect.rect.extent.width && rect.rect.extent.height) {
+                // A linear target of another format at the same offset and pitch holds the same bytes, so a clear
+                // whose pixel is one byte repeated clears its share of them too: Group S Challenge clears its B8
+                // shadow mask's memory as R5G6B5 at half the width.
+                if (channels == 0xf && target->format_alias && NVxx::samples_across(surface.format) == 1 &&
+                    NVxx::samples_down(surface.format) == 1) [[unlikely]] {
+                    const u32 bytes = surface_pixel_bytes(surface.format);
+                    const u32 value = surface.clear_color & (bytes == 4 ? ~0u : (1u << bytes * 8) - 1);
+                    const u32 byte = value & 0xff;
+                    if (value != byte * (0x01010101u >> (32 - bytes * 8)))
+                        report_unmodelled("NVxx renderer", "a clear another format reads, its pixel not one byte repeated");
+                    else
+                        for (auto &[key, other] : surfaces) {
+                            if (&other == target || !other.color || other.color_offset != target->color_offset ||
+                                other.pitch != target->pitch || other.type != 1 || other.sixths != sixths ||
+                                NVxx::target_format(other.format) == NVxx::target_format(target->format) ||
+                                NVxx::samples_across(other.format) != 1 || NVxx::samples_down(other.format) != 1)
+                                continue;
+                            const u32 other_bytes = surface_pixel_bytes(other.format);
+                            const i64 left = (x0 * bytes + other_bytes - 1) / other_bytes;
+                            const i64 right = std::min<i64>(x1 * bytes / other_bytes, scaled(other.width, sixths));
+                            const i64 bottom = std::min<i64>(y1, scaled(other.height, sixths));
+                            if (right <= left || bottom <= y0) continue;
+                            VkClearAttachment wipe{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
+                            NVxx::clear_color_rgba(other.format, byte * (0x01010101u >> (32 - other_bytes * 8)),
+                                                   wipe.clearValue.color.float32);
+                            VkClearRect area{};
+                            area.rect.offset = {static_cast<i32>(left), static_cast<i32>(y0)};
+                            area.rect.extent = {static_cast<u32>(right - left), static_cast<u32>(bottom - y0)};
+                            area.layerCount = 1;
+                            begin_pass(&other);
+                            vkCmdClearAttachments(command_buffer, 1, &wipe, 1, &area);
+                            other.drawn = ++draw_serial;
+                            ++other.other_writes;
+                            other.channels |= gpu_surface::every_channel;
+                            in_pass.known = false;
+                        }
+                }
                 if (count) {
                     begin_pass(target);
                     vkCmdClearAttachments(command_buffer, count, clear.data(), 1, &rect);
