@@ -13,6 +13,12 @@
 // BAR's size) is not made up: reading it, or probing a BAR's size, stops the machine.
 namespace XBOX360::PCI {
 
+// A Xenos's configuration space as read from a Jasper board at 0xD0010000 (quoted in the Xenon
+// emulator's Core/XGPU/XGPUConfig.h, documentation only: the register values, a fact of the
+// hardware). Its IDs and revision (5831, 0x11) are a Jasper's and are not used; its BAR0 is where
+// software put it. Unimplemented registers read all ones there.
+extern const std::array<u32, 64> XENOS_JASPER_SPACE;
+
 static constexpr u32 CONFIG_BASE = 0xd0000000u;
 static constexpr u32 CONFIG_END = 0xe0000000u;
 
@@ -33,6 +39,11 @@ struct function {
     // Where a source gives them after all: the dword at 0x08, and the source, reported when read.
     u32 class_revision{};
     const char *class_revision_source{};
+    // A configuration space read from a console's device (its 64 dwords): where given, the header
+    // registers nothing else sources (0x0C, 0x28-0x3C) and the device-specific ones before they are
+    // written read as it does, reported with its source.
+    const std::array<u32, 64> *observed{};
+    const char *observed_source{};
 
     u16 command{};
     std::array<u32, 6> bars{};
@@ -69,8 +80,18 @@ struct core {
         // CB reads its revision (script step 1291) into SCRATCH_REG0 and, on a first-generation Xenos,
         // overwrites it unused (step 1381).
         {0, 1, 0, "Xenos bridge", {0x1414, 0x5811, true}, false, true},
-        // libxenon reads the Xenos ID here (0xD0010000); pci.ids: 5811, Xenos GPU (Xenon).
-        {0, 2, 0, "Xenos GPU", {0x1414, 0x5811, true}},
+        // libxenon reads the Xenos ID here (0xD0010000); pci.ids: 5811, Xenos GPU (Xenon). The 4532
+        // kernel reads its whole configuration space (0x801093D8), checks the IDs, and keeps the
+        // revision as the GPU's (0x80109444): alone for a 5811, device << 16 | revision otherwise.
+        // Its every use compares that word with 0x58200000 or 0x58200002, so on a 5811 no
+        // revision is told from another. The Xenon emulator's table gives revision 0x02 on a Xenon
+        // board, and its dump of a Jasper's space class 0x038000 (a display controller); its Xenon
+        // entry's device, 5801, is not the one the kernel checks for, so the table is unchecked there.
+        // Its other registers: the Jasper's space (XENOS_JASPER_SPACE); the 4532 kernel reads them all
+        // there and uses none.
+        {0, 2, 0, "Xenos GPU", {0x1414, 0x5811, true}, false, false, 0x03800002,
+         "the Xenon emulator's table (revision) and its Jasper dump (class): unchecked on a Xenon; the 4532 kernel tells no 5811 revision from another",
+         &XENOS_JASPER_SPACE, "a Jasper's Xenos, read at 0xD0010000 (quoted by the Xenon emulator): unchecked on a Xenon"},
         // libxenon's addresses (ata.c, usbmain.c); pci.ids' IDs.
         {1, 1, 0, "SATA (DVD)", {0x1414, 0x5802, true}},
         {1, 2, 0, "SATA (hard disk)", {0x1414, 0x5803, true}},

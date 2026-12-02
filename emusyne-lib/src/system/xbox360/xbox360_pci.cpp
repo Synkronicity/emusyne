@@ -5,6 +5,17 @@
 
 namespace XBOX360::PCI {
 
+const std::array<u32, 64> XENOS_JASPER_SPACE = {
+    0x58311414, 0x00100002, 0x03800011, 0x00000000, 0xec800000, 0xffffffff, 0xffffffff, 0xffffffff,
+    0xffffffff, 0xffffffff, 0xffffffff, 0x00000000, 0xffffffff, 0x00000050, 0xffffffff, 0xffffffff,
+    0xffffffff, 0xffffffff, 0xffffffff, 0x00000000, 0x06020001, 0x00000000, 0xffffffff, 0x00000000,
+    0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0x00000000,
+    0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0x00000000,
+    0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0x00000000,
+    0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0x0000c421,
+    0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0x00000000,
+};
+
 bool function::read(u16 reg, u32 &value, const char *&why) const {
     switch (reg) {
         case 0x00:
@@ -29,7 +40,14 @@ bool function::read(u16 reg, u32 &value, const char *&why) const {
             }
             why = "its revision and class code have no source";
             return false;
-        case 0x0c: why = "its header type and latency have no source"; return false;
+        case 0x0c:
+            if (observed) {
+                report_unmodelled("xbox360 PCI header type and latency from", observed_source);
+                value = (*observed)[3];
+                return true;
+            }
+            why = "its header type and latency have no source";
+            return false;
         case 0x18:
             if (bridge) {
                 value = bus_numbers;
@@ -42,8 +60,18 @@ bool function::read(u16 reg, u32 &value, const char *&why) const {
         value = bars[(reg - 0x10) / 4];
         return true;
     }
+    if (observed && reg >= 0x28 && reg < 0x40) {
+        report_unmodelled("xbox360 PCI header register (0x28-0x3C) from", observed_source);
+        value = (*observed)[reg / 4];
+        return true;
+    }
     if (reg >= 0x40) {
         const u32 i = (reg - 0x40) / 4;
+        if (observed && !((specific_written >> i) & 1)) {
+            report_unmodelled("xbox360 PCI device-specific register read before written, from", observed_source);
+            value = (*observed)[reg / 4];
+            return true;
+        }
         if (!((specific_written >> i) & 1))
             report_unmodelled("xbox360 PCI device-specific register read before written: no source, reads 0 (by offset)",
                               name, reg);
