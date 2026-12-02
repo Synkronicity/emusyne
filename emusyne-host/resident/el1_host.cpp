@@ -249,3 +249,15 @@ int enter(int (*)(void *), void *) { return -1; }
 void note_progress() {}
 } // namespace el1
 #endif
+
+#include <cstdio>
+#include <cstdlib>
+namespace el1 {
+// Not recorded on these hosts yet: an unclaimed fault in WHP's or KVM's run loop leaves a guest
+// mid-run the same way.
+const char *abandoned_reason() { return nullptr; }
+[[noreturn]] void leave(int status) {
+    std::fflush(stdout);
+    std::_Exit(status);
+}
+} // namespace el1

@@ -153,4 +153,11 @@ void mark_process_layout();
 bool restartable();
 int enter(int (*fn)(void *), void *arg);
 void note_progress();
+// A guest that stopped where the VM cannot follow (enter returned -1 from inside its run) is left
+// mid-run, holding whatever it held: libc's atexit lock, a static's guard, a stream's lock. The
+// process may go on to report it, but must not leave through exit(), whose handlers can wait on
+// those for ever. abandoned_reason() says why (null while no guest was left); leave() ends the
+// process at once with the status, flushing stdout if no one holds it.
+const char *abandoned_reason();
+[[noreturn]] void leave(int status);
 } // namespace el1

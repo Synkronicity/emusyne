@@ -397,6 +397,17 @@ void poll_profile() {
 static std::map<int64_t, uint64_t> svc_census;
 static std::map<uint64_t, uint64_t> sysreg_sites;
 static std::atomic<uint64_t> demand_maps{}, linear_fills{}, linear_reflects{}, sysreg_traps{}, forced_exits{};
+static std::atomic<uint64_t> adopted_pages{};
+// A guest left mid-run: why, set once.
+static std::atomic<bool> guest_abandoned{};
+static char abandon_reason[384];
+static void note_abandoned(const char *reason) {
+    static std::once_flag once;
+    std::call_once(once, [&] {
+        std::snprintf(abandon_reason, sizeof abandon_reason, "%s", reason);
+        guest_abandoned.store(true, std::memory_order_release);
+    });
+}
 static std::atomic<uint64_t> payload_returns{}, host_service_calls{};
 struct deferred_identity_span { uint64_t address, bytes; };
 static std::vector<deferred_identity_span> deferred_identity_spans;
@@ -930,6 +941,19 @@ void mark_process_layout() {
 bool restartable() { return process_layout.marked && !vm_live && !vm_ever_created; }
 void note_progress() {}
 
+const char *abandoned_reason() {
+    return guest_abandoned.load(std::memory_order_acquire) ? abandon_reason : nullptr;
+}
+
+[[noreturn]] void leave(int status) {
+    // A pipe a harness reads; its lock may be the abandoned guest's, on another thread.
+    if (!ftrylockfile(stdout)) {
+        std::fflush(stdout);
+        funlockfile(stdout);
+    }
+    _exit(status);
+}
+
 static void release_session() {
     if (!process_layout.marked) return;
     if (stage1_root) munmap(stage1_root, stage1_root_bytes);
@@ -1014,10 +1038,11 @@ bool shutdown() {
     vm_live = false;
     release_session();
     std::fprintf(stderr, "[el1] VM destroyed on owner; payloads=%llu host-services=%llu "
-        "demand-maps=%llu linear-fills=%llu linear-reflects=%llu sysreg-traps=%llu forced-exits=%llu "
+        "demand-maps=%llu (adopted %llu) linear-fills=%llu linear-reflects=%llu sysreg-traps=%llu forced-exits=%llu "
         "deferred-identity-fills=%llu identity-copy-bytes=%llu; census:",
         static_cast<unsigned long long>(payload_returns), static_cast<unsigned long long>(host_service_calls),
-        static_cast<unsigned long long>(demand_maps), static_cast<unsigned long long>(linear_fills),
+        static_cast<unsigned long long>(demand_maps), static_cast<unsigned long long>(adopted_pages),
+        static_cast<unsigned long long>(linear_fills),
         static_cast<unsigned long long>(linear_reflects), static_cast<unsigned long long>(sysreg_traps),
         static_cast<unsigned long long>(forced_exits), static_cast<unsigned long long>(deferred_identity_fills),
         static_cast<unsigned long long>(identity_copied_bytes));
@@ -1323,6 +1348,13 @@ int enter(int (*fn)(void *), void *arg) {
     if (!mapping_audit::before_run()) return -1;
     // The service timer's expiry must reach the handler; HVF leaves it masked after each exit.
     if (service_timer_handler) EL1_CHECK(hv_vcpu_set_vtimer_mask(vcpu, false));
+    // From here a failure leaves the guest mid-run, with whatever it held.
+    struct abandon_on_failure {
+        bool returned{};
+        ~abandon_on_failure() {
+            if (!returned) note_abandoned("its run in the VM stopped at an exception EL1 cannot follow");
+        }
+    } running;
     for (;;) {
         if (first_vcpu) pc_profile::session.before_run(vcpu);
         if (several && signal.kicked.load(std::memory_order_relaxed)) take_kick(vcpu, vcpu_index);
@@ -1425,7 +1457,8 @@ int enter(int (*fn)(void *), void *arg) {
             if (leaf && (info.protection & VM_PROT_READ) &&
                 (!write || (info.protection & VM_PROT_WRITE)) &&
                 (!execute || (info.protection & VM_PROT_EXECUTE) || code_memory::contains(page, page_bytes)) &&
-                identity_memory::contains(page, page_bytes) &&
+                (identity_memory::contains(page, page_bytes) ||
+                 (identity_memory::adopt(page) && (adopted_pages++, true))) &&
                 map_region_identity(page, page_bytes, info.protection, &identity_copied_bytes)) {
                 demand_maps++;
                 if (!(info.protection & VM_PROT_WRITE)) {
@@ -1487,6 +1520,14 @@ int enter(int (*fn)(void *), void *arg) {
                             ? strrchr(fi.dli_fname, '/') + 1 : "?");
                 if (nfp <= fp) break;
                 fp = nfp;
+            }
+            {
+                char reason[sizeof abandon_reason];
+                std::snprintf(reason, sizeof reason, "a %s at %#llx, host memory the VM does not have, in %s (%s)",
+                              execute ? "jump" : write ? "write" : "read", static_cast<unsigned long long>(fva),
+                              di.dli_sname ? di.dli_sname : "?",
+                              di.dli_fname && strrchr(di.dli_fname, '/') ? strrchr(di.dli_fname, '/') + 1 : "?");
+                note_abandoned(reason);
             }
             return -1;
         }
@@ -1595,6 +1636,7 @@ int enter(int (*fn)(void *), void *arg) {
             ++payload_returns;
             fp.fpcr = g_fpcr;
             fp.fpsr = g_fpsr;
+            running.returned = true;
             return static_cast<int>(r);
         }
         if (imm == 4) {

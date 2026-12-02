@@ -3972,6 +3972,7 @@ bool imgui_emusyne_app::el1_stop_ends_app()
     if (!el1_stopped.load(std::memory_order_acquire)) return false;
     const bool failed = el1_failed.load(std::memory_order_relaxed);
     const std::string reason = !el1_failure_reason.empty() ? el1_failure_reason
+        : el1::abandoned_reason() ? std::string(el1::abandoned_reason())
         : std::string("its run in the resident VM failed; the details are in the log ([el1] and [whp] lines)");
     if (el1_preflight || benchmark_mode) {
         if (failed) std::fprintf(stderr, "[emusyne] exiting: the machine stopped: %s\n", reason.c_str());
@@ -15569,9 +15570,11 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                     machine_stopped_reported = true;
                     fsys->run_state = FSS_pause;
                     machine_stopped_message = "The emulated machine stopped after " +
-                        std::to_string(mt_prod.load(std::memory_order_acquire)) +
-                        " frames: its EL1 run failed. The reason is in the log ([el1] lines on "
-                        "stderr). The last frame stays on screen.";
+                        std::to_string(mt_prod.load(std::memory_order_acquire)) + " frames: " +
+                        (el1::abandoned_reason()
+                             ? std::string(el1::abandoned_reason()) + "."
+                             : std::string("its EL1 run failed. The reason is in the log ([el1] lines on stderr).")) +
+                        " The last frame stays on screen.";
                     std::fprintf(stderr, "[el1-gui] the machine stopped: EL1 run failed after %llu frames\n",
                                  static_cast<unsigned long long>(mt_prod.load(std::memory_order_acquire)));
                     show_machine_stopped = true;
@@ -17457,6 +17460,8 @@ static int vulkan_main(imgui_emusyne_app &app) {
     vk.destroy();
     SDL_DestroyWindow(window);
     SDL_Quit();
+    // A guest left mid-run may hold locks exit()'s handlers wait on.
+    if (el1::abandoned_reason()) el1::leave(app.el1_failed.load() ? 1 : 0);
     return app.el1_failed.load() ? 1 : 0;
 }
 #endif
@@ -17767,6 +17772,8 @@ static int xr_vulkan_main(imgui_emusyne_app &app, float refresh_hz)
     vk.destroy();
     SDL_DestroyWindow(window);
     SDL_Quit();
+    // A guest left mid-run may hold locks exit()'s handlers wait on.
+    if (el1::abandoned_reason()) el1::leave(app.el1_failed.load() ? 1 : 0);
     return app.el1_failed.load() ? 1 : 0;
 }
 #endif
