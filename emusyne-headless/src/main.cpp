@@ -40,6 +40,7 @@ int main(int argc, char **argv)
 #endif
 #if defined(JSM_VULKAN) && EMUSYNE_HAS_CORE(xbox)
     if (argc > 1 && std::strcmp(argv[1], "inspect-replay") == 0) return inspect_replay(argc, argv);
+    if (argc > 1 && std::strcmp(argv[1], "inspect-replay-many") == 0) return inspect_replay_many(argc, argv);
     if (argc > 1 && std::strcmp(argv[1], "inspect-pick") == 0) return inspect_pick(argc, argv);
     if (argc > 1 && std::strcmp(argv[1], "inspect-geometry") == 0) return inspect_geometry(argc, argv);
     if (argc > 1 && std::strcmp(argv[1], "inspect-vertices") == 0) return inspect_vertices(argc, argv);
