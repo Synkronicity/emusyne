@@ -38,6 +38,11 @@ int main() {
 
     u32 v = 1;
     check(g.read(0x6584, v, 0, why, sizeof why) && v == 0, "the viewport size reads 0 before written");
+    v = 1;
+    check(g.read(0x6134, v, 0, why, sizeof why) && v == 0, "every display register reads 0 before written");
+    check(g.write(0x6134, 0x12345678, why, sizeof why) && g.read(0x6134, v, 0, why, sizeof why) && v == 0x12345678,
+          "a display register reads back as written");
+    check(!g.read(0x6136, v, 0, why, sizeof why), "an unaligned display register read refuses");
     check(!g.read(0x6530, v, 0, why, sizeof why), "the line counter with no vertical total refuses");
 
     // The kernel's boot mode 0: 525 lines, written as 524.

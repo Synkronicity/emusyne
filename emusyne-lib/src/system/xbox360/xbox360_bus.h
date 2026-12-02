@@ -168,6 +168,9 @@ struct core final : jsm_system {
     bool ohci_access(u32 which, u32 offset, u32 io, u32 size, bool writing, u64 &value);
     // Runs a frame of each operational controller with bus mastering on; raises the interrupts.
     void ohci_frames();
+    // The retail XEX key where the hypervisor derives it (xbox360.cpp, seed_retail_xex_key).
+    void seed_retail_xex_key();
+    bool xex_key_seeded{};
     USB::OHCI::memory ohci_memory();
     bool ohci_bus_master(u32 which) const;
     void ohci_interrupt(u32 which);

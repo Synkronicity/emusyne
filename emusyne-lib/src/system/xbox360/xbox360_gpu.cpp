@@ -37,6 +37,8 @@ int channel_of(const u32 (&offsets)[2], u32 offset) {
 
 void core::reset() {
     regs.reset();
+    display = {};
+    display_written = {};
     loaded = {};
     has_loaded = {};
     channels = {};
@@ -172,36 +174,43 @@ bool core::command(int ch, u32 value, char *why, size_t why_size) {
 // setting CB writes ends 306h), and bits 8-9 of the control register choose what the readback
 // shows. No document gives either.
 bool core::read(u32 offset, u32 &value, u64 now, char *why, size_t why_size) {
-    if (offset == V_COUNTER) {
-        // The line the display is scanning: where the machine's time falls in its frame, across the
-        // programmed vertical total (owner's decision, 2026-12-02: derived from the time, not
-        // counted). The kernel reads bits 0-13; the others have no source and read 0.
-        u32 total = 0;
-        if (!regs.peek(V_TOTAL, total)) {
-            std::snprintf(why, why_size, "Xenos GPU +0x%x (the display's line counter) read with no vertical total (+0x%x) programmed", offset, V_TOTAL);
+    if (offset >= DISPLAY_BASE && offset < DISPLAY_END) {
+        const u32 i = (offset - DISPLAY_BASE) / 4;
+        if (offset & 3) {
+            std::snprintf(why, why_size, "Xenos GPU +0x%x: an unaligned display register read", offset);
             return false;
         }
-        if (!frame_cycles) {
-            std::snprintf(why, why_size, "Xenos GPU +0x%x (the display's line counter) read with no frame length set", offset);
-            return false;
+        if (offset == V_COUNTER) {
+            // The line the display is scanning: where the machine's time falls in its frame, across
+            // the programmed vertical total (owner's decision, 2026-12-02: derived from the time,
+            // not counted). The kernel reads bits 0-13; the others have no source and read 0.
+            const u32 total_at = (V_TOTAL - DISPLAY_BASE) / 4;
+            if (!display_written[total_at]) {
+                std::snprintf(why, why_size, "Xenos GPU +0x%x (the display's line counter) read with no vertical total (+0x%x) programmed", offset, V_TOTAL);
+                return false;
+            }
+            if (!frame_cycles) {
+                std::snprintf(why, why_size, "Xenos GPU +0x%x (the display's line counter) read with no frame length set", offset);
+                return false;
+            }
+            // In the numbers the kernel writes and reads (the CPU's view: these registers' lanes
+            // swapped, as with every register here).
+            const u64 lines = (std::byteswap(display[total_at]) & 0x3fff) + 1ull;
+            value = std::byteswap(static_cast<u32>((now % frame_cycles) * lines / frame_cycles));
+            report_unmodelled("xbox360 Xenos GPU", "display line counter (+0x6530) read: derived from the time in the frame, over the vertical total (+0x6010 + 1), by lines", static_cast<u32>(lines));
+            return true;
         }
-        // In the numbers the kernel writes and reads (the CPU's view: these registers' lanes
-        // swapped, as with every register here).
-        const u64 lines = (std::byteswap(total) & 0x3fff) + 1ull;
-        value = std::byteswap(static_cast<u32>((now % frame_cycles) * lines / frame_cycles));
-        report_unmodelled("xbox360 Xenos GPU", "display line counter (+0x6530) read: derived from the time in the frame, over the vertical total (+0x6010 + 1), by lines", static_cast<u32>(lines));
-        return true;
-    }
-    if (offset == VIEWPORT_SIZE) {
-        u32 kept = 0;
-        if (!regs.peek(VIEWPORT_SIZE, kept)) {
-            // Read before the kernel's mode set writes it (1888: the frame buffer flip's vertical
-            // blank wait, 0x80093F00, reads its height). Its power-on value has no source: 0 by the
-            // owner's decision (2026-12-02), so that wait ends at once.
-            report_unmodelled("xbox360 Xenos GPU", "display viewport size (+0x6584) read before written: 0 (power-on value has no source; owner's decision)");
+        if (!display_written[i]) {
+            // Read before written: the kernel reads some before its mode set writes them (1888: the
+            // frame buffer flip's vertical blank wait, 0x80093F00, the viewport size; 0x80095578,
+            // the surface's edges). 0 by the owner's decision.
+            report_unmodelled("xbox360 Xenos GPU: a display register read before written, 0 (no source for its power-on value; owner's decision), by offset",
+                              "+0x6000-0x65FF", offset);
             value = 0;
             return true;
         }
+        value = display[i];
+        return true;
     }
     // +0x1740, the GPU's status (RBBM_STATUS, the Xenon emulator's register names). No GPU work is
     // modelled, so it reads idle: as the CPU sees it, bit 31 (busy: libxenon's Xe_pWaitReady
@@ -298,6 +307,17 @@ bool core::write(u32 offset, u32 value, char *why, size_t why_size) {
             return false;
         }
         e0 = E0_AFTER;
+        return true;
+    }
+    if (offset >= DISPLAY_BASE && offset < DISPLAY_END) {
+        if (offset & 3) {
+            std::snprintf(why, why_size, "Xenos GPU +0x%x: an unaligned display register write (%08x)", offset, value);
+            return false;
+        }
+        const u32 i = (offset - DISPLAY_BASE) / 4;
+        display[i] = value;
+        display_written[i] = true;
+        report_unmodelled("xbox360 Xenos GPU: a display register written, kept (no scan-out is modelled), by offset", "+0x6000-0x65FF", offset);
         return true;
     }
     if (const int ch = channel_of(CONTROL, offset); ch >= 0 && trace)

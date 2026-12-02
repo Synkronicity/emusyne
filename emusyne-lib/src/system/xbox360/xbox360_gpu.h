@@ -58,6 +58,12 @@ struct core {
     // frame_cycles long, lines from the programmed vertical total (+0x6010, the line count less one;
     // NTSC's 525 in the kernel's boot mode 0).
     u64 frame_cycles{};
+    // The display controller's block, +0x6000-0x65FF: kept as written, and every register reads 0
+    // until written (the owner's decision, 2026-12-02: no source gives their power-on values; where
+    // the code wants another, adjust that register). Each first such read is reported.
+    static constexpr u32 DISPLAY_BASE = 0x6000, DISPLAY_END = 0x6600;
+    std::array<u32, (DISPLAY_END - DISPLAY_BASE) / 4> display{};
+    std::array<bool, (DISPLAY_END - DISPLAY_BASE) / 4> display_written{};
 
     void reset();
     // now: the machine's cycle count, for the display's line counter.

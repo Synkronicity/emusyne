@@ -3,6 +3,7 @@
 #include <cstdlib>
 
 #include "helpers/report_unmodelled.h"
+#include "helpers/sha1.h"
 #include "helpers/test_env.h"
 #include "xbox360.h"
 #include "xbox360_bus.h"
@@ -178,6 +179,7 @@ void core::reset() {
         watch_length = end && *end == ',' ? std::strtoull(end + 1, nullptr, 0) : 8;
     }
     census.clear();
+    xex_key_seeded = false;
     stop_at = test_env("XBOX360_STOP_AT") ? std::strtoull(test_env("XBOX360_STOP_AT"), nullptr, 0) : 0;
     ci.invalidate_all();
     ci.stats = {};
@@ -354,6 +356,7 @@ void core::run_cpu(u64 budget) {
             // The audio engines play on.
             audio.advance(machine_cycles, audio_memory());
             audio_interrupt();
+            seed_retail_xex_key();
         }
         // XBOX360_STOP_AT=N stops the machine once N machine cycles have passed, for its report.
         if (stop_at && machine_cycles >= stop_at) {
@@ -503,6 +506,32 @@ void core::report_stop() {
             PPC::disassemble(op, r.pc, text, sizeof text);
             std::fprintf(stderr, "[xbox360]   at pc: %08x  %s\n", op, text);
         }
+}
+
+// The retail XEX key, seeded (the owner's decision, 2026-12-02). The 1888 hypervisor decrypts the
+// key of an image with no manufacturing flags (the dashboard's, most of the system's) with the 16
+// bytes at real address 0x54 (HV 0x3594), which it derives at boot (HV 0x2340) as the first 16
+// bytes of HMAC-SHA1(the 8 bytes at HV+0x18, the XEX1 key at its globals +1088). HV+0x18 is read
+// from the security engine at 0x250B8 (HV 0x233C), which reads 0 here: a real chip returns a fixed
+// value no source gives, and HMAC cannot be undone to find it. So where 0x54 holds what that
+// derivation gives from 0, the retail XEX2 key is put in its place: the key the dashboard's
+// blocks decrypt with (checked against their SHA-1s). Both keys are public facts (Xenia lists
+// them). Checked once a millisecond: the hypervisor derives it about 0.05 s into a boot and first
+// uses it seconds later.
+void core::seed_retail_xex_key() {
+    static constexpr u32 AT = 0x54;
+    static constexpr std::array<u8, 16> XEX1_KEY{0xa2, 0x6c, 0x10, 0xf7, 0x1f, 0xd9, 0x35, 0xe9,
+                                                 0x8b, 0x99, 0x92, 0x2c, 0xe9, 0x32, 0x15, 0x72};
+    static constexpr std::array<u8, 16> XEX2_RETAIL_KEY{0x20, 0xb1, 0x85, 0xa5, 0x9d, 0x28, 0xfd, 0xc3,
+                                                        0x40, 0x58, 0x3f, 0xbb, 0x08, 0x96, 0xbf, 0x91};
+    if (xex_key_seeded || !ram) return;
+    static const sha1::digest from_zero = sha1::hmac(std::array<u8, 8>{}, XEX1_KEY);
+    if (!std::equal(from_zero.begin(), from_zero.begin() + 16, ram + AT)) return;
+    std::copy(XEX2_RETAIL_KEY.begin(), XEX2_RETAIL_KEY.end(), ram + AT);
+    xex_key_seeded = true;
+    report_unmodelled("xbox360 hypervisor",
+                      "the retail XEX key seeded at 0x54, where the hypervisor derived one from the security engine's "
+                      "0x250B8 (read as 0; its real value has no source)");
 }
 
 u32 core::finish_frame() {

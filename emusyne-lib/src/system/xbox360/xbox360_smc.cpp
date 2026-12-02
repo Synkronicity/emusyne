@@ -21,6 +21,7 @@ void core::reset() {
     uart_configured = false;
     fan_algorithm = 0;
     audio_mute = 0;
+    power_led[0] = power_led[1] = 0;
     ana.fill(0);
     ana_written.fill(false);
     uart_line.clear();
@@ -203,6 +204,16 @@ bool core::handle(const message &m, char *why, size_t why_size) {
             // kernel sets bit 0 or leaves it clear. No fan is modelled: kept, and no reply.
             fan_algorithm = m[1];
             report_unmodelled("xbox360 SMC", "fan algorithm (88h): kept, no fan modelled", m[1]);
+            return true;
+        case 0x8c:
+            // "set power LED" (the Xenon emulator's command names; libxenon's xenon_smc_set_power_led
+            // and xenon_smc_start_bootanim, documentation only): byte 1 bit 0 an override, bit 1 the
+            // LED off; byte 2 starts the ring of light's boot animation. 1888's bootanim sends
+            // 8C 01 01. No reply; no LED is modelled: kept.
+            power_led[0] = m[1];
+            power_led[1] = m[2];
+            report_unmodelled("xbox360 SMC", "power LED (8Ch): kept, no LED modelled (byte 1 << 8 | byte 2)",
+                              static_cast<u32>(m[1]) << 8 | m[2]);
             return true;
         case 0x8d:
             // "set audio mute" (Free60's SMC page: two bytes, its example 8D 01). The 4532 kernel's
