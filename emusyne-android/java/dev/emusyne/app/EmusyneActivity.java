@@ -64,7 +64,9 @@ public class EmusyneActivity extends SDLActivity {
     }
 
     public boolean isHeadset() {
-        return getPackageManager().hasSystemFeature("android.hardware.vr.headtracking");
+        // A Quest declares its own feature, not Android's head tracking.
+        return getPackageManager().hasSystemFeature("android.hardware.vr.headtracking")
+            || getPackageManager().hasSystemFeature("oculus.hardware.standalone_vr");
     }
 
     /**
