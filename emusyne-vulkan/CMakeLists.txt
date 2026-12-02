@@ -81,6 +81,7 @@ foreach(_sh ${DC_SHADER_SRCS})
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_vertex.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_stage.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_combiner.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_texel.glsl"
             COMMENT "glslc ${_name} -> SPIR-V" VERBATIM)
     list(APPEND DC_SHADER_OUTS "${_out}")
 endforeach()

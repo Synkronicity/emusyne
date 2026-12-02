@@ -420,14 +420,20 @@ bool NVxx_renderer::draw_blit(VkCommandBuffer command, gpu_surface &source, gpu_
     return true;
 }
 
-NVxx_renderer::gpu_surface *NVxx_renderer::sampled_surface(const NVxx::graphics::tex_stage_t &stage) {
+// The target drawn last at an offset, the larger of two drawn together.
+NVxx_renderer::gpu_surface *NVxx_renderer::latest_drawn(u32 offset) {
     gpu_surface *latest = nullptr;
     for (auto &[key, surface] : surfaces)
-        if (surface.color_offset == stage.offset && surface.drawn &&
+        if (surface.color_offset == offset && surface.drawn &&
             (!latest || surface.drawn > latest->drawn ||
              (surface.drawn == latest->drawn && static_cast<u64>(surface.width) * surface.height >
                                                     static_cast<u64>(latest->width) * latest->height)))
             latest = &surface;
+    return latest;
+}
+
+NVxx_renderer::gpu_surface *NVxx_renderer::sampled_surface(const NVxx::graphics::tex_stage_t &stage) {
+    gpu_surface *latest = latest_drawn(stage.offset);
     return latest && NVxx::texture_reads_target((stage.format >> 8) & 0xff, latest->format) ? latest : nullptr;
 }
 

@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 
 layout(local_size_x = 64) in;
 layout(set=0,binding=0) buffer Words { uint words[]; };
@@ -6,39 +7,44 @@ layout(set=0,binding=1) writeonly buffer Decoded { uint decoded[]; };
 
 layout(push_constant) uniform OverlayPush {
     uint mode;
-    uint memory;
+    uint memory;        // the first word of the memory composed or decoded
     uint memory_bytes;
-    int base;
-    uint pixels;
+    int base;           // mode 0: the target's first byte, from the memory's
+    uint pixels;        // mode 0: the target image's first word; modes 1, 2: the first word decoded
     uint width, height;
     uint pitch;
-    uint format;        // SET_SURFACE_FORMAT bits 3:0
+    uint format;        // modes 0, 1: SET_SURFACE_FORMAT bits 3:0; mode 2: TEX_FORMAT bits 15:8
     uint flags;
     uint mask_x, mask_y;
-    uint groups;
+    uint first, count;  // mode 0: the memory's words stored, from its first; mode 2: the words decoded
     uint rows;
     uint order;
+    uint depth, levels, faces, face_bytes;
 } p;
 
-uint deposit(uint value, uint mask) {
-    uint result = 0u;
-    for (uint bit = 1u; mask != 0u; bit <<= 1u, mask &= mask - 1u)
-        if ((value & bit) != 0u) result |= mask & (0u - mask);
-    return result;
-}
+uint texel_word(uint index) { return words[index]; }
+#include "nvxx_texel.glsl"
+
+// Dispatches of words run 65536 invocations to a row.
+uint invocation() { return gl_GlobalInvocationID.y * 65536u + gl_GlobalInvocationID.x; }
 
 uint offset_of(uint x, uint y, uint bytes) {
     return (p.flags & 2u) != 0u ? (deposit(x, p.mask_x) | deposit(y, p.mask_y)) * bytes : y * p.pitch + x * bytes;
 }
 
-uint surface_bytes(uint format) { return format >= 1u && format <= 3u ? 2u : 4u; }
+// NVxx::surface_bytes: X1R5G5B5 (1, 2) and R5G6B5 (3) 2, the 8:8:8 formats (4-8) 4, B8 (9) 1 and G8B8 (0Ah) 2.
+uint surface_bytes(uint format) {
+    return format >= 1u && format <= 3u ? 2u : format >= 4u && format <= 8u ? 4u : format == 9u ? 1u : format == 10u ? 2u : 0u;
+}
 
-uint memory_byte(uint at) { return (words[p.memory + (at >> 2)] >> ((at & 3u) * 8u)) & 255u; }
-uint memory_value(uint at, uint bytes) {
-    if (bytes == 4u && (at & 3u) == 0u) return words[p.memory + (at >> 2)];
-    uint value = 0u;
-    for (uint i = 0u; i < bytes; ++i) value |= memory_byte(at + i) << (i * 8u);
-    return value;
+uint memory_value(uint at, uint bytes) { return texel_value(p.memory * 4u + at, bytes); }
+
+// The bits of value at mask's set bits, packed from the lowest up: deposit undone.
+uint extract(uint value, uint mask) {
+    uint result = 0u;
+    for (uint bit = 1u; mask != 0u; bit <<= 1u, mask &= mask - 1u)
+        if ((value & mask & (0u - mask)) != 0u) result |= bit;
+    return result;
 }
 
 // the 4x4 ordered-dither cells in sixteenths
@@ -47,15 +53,13 @@ uint level(uint v, uint maximum, uint cell) {
     return cell == 16u ? (v * maximum + 127u) / 255u
                        : min(maximum, (v * maximum * 32u + (2u * cell + 1u) * 255u) / (255u * 32u));
 }
-uint store16(uint rgba, uint x, uint y) {
+uint store16(uint rgba, uint x, uint y, uint format) {
     const uint cell = (p.flags & 1u) != 0u ? bayer[(y & 3u) * 4u + (x & 3u)] : 16u;
     const uint r = level(rgba & 255u, 31u, cell), b = level((rgba >> 16) & 255u, 31u, cell);
-    const uint format = p.format & 15u;
     if (format == 3u) return (r << 11) | (level((rgba >> 8) & 255u, 63u, cell) << 5) | b;
     return (format == 2u ? 0x8000u : 0u) | (r << 10) | (level((rgba >> 8) & 255u, 31u, cell) << 5) | b;
 }
-uint store32(uint rgba) {
-    const uint format = p.format & 15u;
+uint store32(uint rgba, uint format) {
     const uint top = format == 4u ? 0u
                    : format == 5u ? 0xff000000u
                    : format == 6u ? (rgba >> 25) << 24
@@ -63,32 +67,54 @@ uint store32(uint rgba) {
                    : rgba & 0xff000000u;
     return top | (rgba & 0xff00u) | (rgba & 255u) << 16 | (rgba >> 16 & 255u);
 }
+// What a target's memory holds for a pixel of its image (NVxx_renderer::convert_readbacks): B8 the blue, G8B8 the blue
+// in its low byte and the green in its high one.
+uint stored_pixel(uint x, uint y, uint format) {
+    const uint rgba = words[p.pixels + y * p.width + x];
+    if (format == 9u) return (rgba >> 16) & 255u;
+    if (format == 10u) return ((rgba >> 16) & 255u) | (rgba & 0xff00u);
+    if (format <= 3u) return store16(rgba, x, y, format);
+    return store32(rgba, format);
+}
 
-// a swizzled image's x bit 0 is its address bit 0
+// A word of the memory a target's pixels lie over takes their bytes: each pixel's from base at the target's pitch,
+// or swizzled, where a swizzled image's address bits are its x and y bits interleaved.
 void store_source() {
-    const uint group = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
-    if (group >= p.groups || y >= p.height) return;
-    const uint bytes = surface_bytes(p.format & 15u);
-    const uint x = bytes == 4u ? group : group * 2u;
-    const int at = p.base + int(offset_of(x, y, bytes));
-    const uint row = p.pixels + y * p.width;
-    uint value, mask;
-    if (bytes == 4u) {
-        value = store32(words[row + x]);
-        mask = 0xffffffffu;
-    } else {
-        value = store16(words[row + x], x, y);
-        mask = 0xffffu;
-        if (x + 1u < p.width) {
-            value |= store16(words[row + x + 1u], x + 1u, y) << 16;
-            mask = 0xffffffffu;
+    const uint index = invocation();
+    if (index >= p.count) return;
+    const uint word = p.first + index;
+    const uint format = p.format & 15u, bytes = surface_bytes(format);
+    uint value = 0u, mask = 0u, last = ~0u, stored = 0u;
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint at = word * 4u + i;
+        if (at >= p.memory_bytes) break;
+        const int within = int(at) - p.base;
+        if (within < 0) continue;
+        uint x, y, byte;
+        if ((p.flags & 2u) != 0u) {
+            const uint pixel = uint(within) / bytes;
+            if ((pixel & ~(p.mask_x | p.mask_y)) != 0u) continue;
+            x = extract(pixel, p.mask_x);
+            y = extract(pixel, p.mask_y);
+            byte = uint(within) % bytes;
+        } else {
+            y = uint(within) / p.pitch;
+            const uint column = uint(within) % p.pitch;
+            x = column / bytes;
+            byte = column % bytes;
         }
+        if (x >= p.width || y >= p.height) continue;
+        const uint pixel = y * p.width + x;
+        if (pixel != last) {
+            stored = stored_pixel(x, y, format);
+            last = pixel;
+        }
+        value |= ((stored >> (byte * 8u)) & 255u) << (i * 8u);
+        mask |= 255u << (i * 8u);
     }
-    for (int i = 0; i < 4; ++i)
-        if (at + i < 0 || at + i >= int(p.memory_bytes)) mask &= ~(255u << (uint(i) * 8u));
     if (mask == 0u) return;
-    const uint word = p.memory + uint(at) / 4u;
-    words[word] = (words[word] & ~mask) | (value & mask);
+    const uint at = p.memory + word;
+    words[at] = (words[at] & ~mask) | (value & mask);
 }
 
 uint expand5(uint v) { return (v << 3) | (v >> 2); }
@@ -111,37 +137,87 @@ void decode_target() {
     decoded[p.pixels + y * p.width + x] = rgba;
 }
 
-// the 16-bit A1R5G5B5, X1R5G5B5, A4R4G4B4 and R5G6B5.
-uint five(uint v) { return (v << 3) | (v >> 2); }
-void decode_texture() {
-    const uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
-    if (x >= p.width || y >= p.height) return;
-    const uint color = p.format;
-    uint rgba = 0u;
-    switch (color) {
-        case 0x06u: case 0x07u: case 0x3au: case 0x3bu: case 0x3cu:
-        case 0x12u: case 0x1eu: case 0x3fu: case 0x40u: case 0x41u: {
-            const uint texel = memory_value(uint(p.base) + offset_of(x, y, 4u), 4u);
-            for (uint channel = 0u; channel < 4u; ++channel) {
-                const uint from = (p.order >> (channel * 8u)) & 255u;
-                rgba |= (from < 4u ? (texel >> (from * 8u)) & 255u : 255u) << (channel * 8u);
-            }
-            break;
+// A level's swizzle masks: x's bits, y's and a volume's z bits interleaved, the longer sides' remaining bits on top.
+void level_masks(uint w, uint h, uint d, out uint mx, out uint my, out uint mz) {
+    mx = 0u;
+    my = 0u;
+    mz = 0u;
+    for (uint bit = 1u, address = 1u; bit < w || bit < h || bit < d; bit <<= 1u) {
+        if (bit < w) {
+            mx |= address;
+            address <<= 1u;
         }
-        default: {
-            const uint v = memory_value(uint(p.base) + offset_of(x, y, 2u), 2u);
-            if (color == 0x02u || color == 0x10u || color == 0x03u || color == 0x1cu) {
-                const bool opaque = color == 0x03u || color == 0x1cu || (v & 0x8000u) != 0u;
-                rgba = five(v >> 10 & 31u) | five(v >> 5 & 31u) << 8 | five(v & 31u) << 16 | (opaque ? 255u : 0u) << 24;
-            } else if (color == 0x04u || color == 0x1du) {
-                rgba = ((v >> 8 & 15u) * 17u) | ((v >> 4 & 15u) * 17u) << 8 | ((v & 15u) * 17u) << 16 | ((v >> 12) * 17u) << 24;
-            } else {
-                rgba = five(v >> 11 & 31u) | ((v >> 5 & 63u) << 2 | (v >> 5 & 63u) >> 4) << 8 | five(v & 31u) << 16 | 255u << 24;
-            }
-            break;
+        if (bit < h) {
+            my |= address;
+            address <<= 1u;
+        }
+        if (bit < d) {
+            mz |= address;
+            address <<= 1u;
         }
     }
-    decoded[p.pixels + y * p.width + x] = rgba;
+}
+
+uint block_bytes(uint color) { return color == 0x0cu ? 8u : color == 0x0eu || color == 0x0fu ? 16u : 0u; }
+
+// NVxx::texture_layout::level_bytes
+uint level_bytes(uint w, uint h, uint d) {
+    if ((p.flags & 1u) != 0u) return p.pitch * p.height;
+    const uint blocks = block_bytes(p.format);
+    if (blocks != 0u) return ((w + 3u) / 4u) * ((h + 3u) / 4u) * blocks * d;
+    return w * h * texel_bytes(p.format) * d;
+}
+
+// The texel of a texture's faces, levels and slices in the order its image takes them (NVxx_renderer::texture_copies):
+// R8G8B8A8, or with flags bit 2 Y16's word. A face's levels lie one after another, the faces face_bytes apart.
+uint texture_texel(uint t) {
+    uint face_texels = 0u;
+    for (uint level = 0u; level < p.levels; ++level)
+        face_texels += max(p.width >> level, 1u) * max(p.height >> level, 1u) * max(p.depth >> level, 1u);
+    uint left = t % face_texels, at = p.memory * 4u + (t / face_texels) * p.face_bytes;
+    uint w = p.width, h = p.height, d = p.depth;
+    for (uint level = 0u; level < p.levels; ++level) {
+        w = max(p.width >> level, 1u);
+        h = max(p.height >> level, 1u);
+        d = max(p.depth >> level, 1u);
+        if (left < w * h * d) break;
+        left -= w * h * d;
+        at += level_bytes(w, h, d);
+    }
+    const uint x = left % w, y = (left / w) % h, z = left / (w * h);
+    const uint color = p.format;
+    if (block_bytes(color) != 0u) {
+        // Rows of 4x4 blocks; a volume's blocks lie four slices deep, each block's of a group of four slices in turn.
+        const uint across = (w + 3u) / 4u, down = (h + 3u) / 4u, group = z / 4u, group_depth = min(4u, d - group * 4u);
+        const uint block = group * 4u * across * down + ((y / 4u) * across + x / 4u) * group_depth + z % 4u;
+        return s3tc_rgba(color, at + block * block_bytes(color), (y & 3u) * 4u + (x & 3u));
+    }
+    uint texel_at;
+    if ((p.flags & 1u) != 0u) {
+        texel_at = at + y * p.pitch + (color == 0x24u || color == 0x25u ? (x & ~1u) * 2u : x * texel_bytes(color));
+    } else {
+        uint mx, my, mz;
+        level_masks(w, h, d, mx, my, mz);
+        texel_at = at + (deposit(x, mx) | deposit(y, my) | deposit(z, mz)) * texel_bytes(color);
+    }
+    if ((p.flags & 4u) != 0u) return texel_value(texel_at, 2u);
+    return texel_rgba(color, texel_at, x & 1u, p.order, 0u, 0u);
+}
+
+void decode_texture() {
+    const uint index = invocation();
+    if (index >= p.count) return;
+    if ((p.flags & 4u) == 0u) {
+        decoded[p.pixels + index] = texture_texel(index);
+        return;
+    }
+    uint texels = 0u;
+    for (uint level = 0u; level < p.levels; ++level)
+        texels += max(p.width >> level, 1u) * max(p.height >> level, 1u);
+    texels *= p.faces;
+    uint value = texture_texel(index * 2u);
+    if (index * 2u + 1u < texels) value |= texture_texel(index * 2u + 1u) << 16;
+    decoded[p.pixels + index] = value;
 }
 
 void main() {

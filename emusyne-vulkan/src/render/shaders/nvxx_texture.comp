@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 
 layout(local_size_x = 64) in;
 layout(set=0,binding=0) readonly buffer Texels { uint texels[]; };
@@ -17,99 +18,20 @@ layout(push_constant) uniform TexturePush {
     uint order;
 } p;
 
-uint deposit(uint value, uint mask) {
-    uint result = 0u;
-    for (uint bit = 1u; mask != 0u; bit <<= 1u, mask &= mask - 1u)
-        if ((value & bit) != 0u) result |= mask & (0u - mask);
-    return result;
-}
-uint texel_byte(uint at) { return (texels[at >> 2] >> ((at & 3u) * 8u)) & 255u; }
-uint texel_value(uint at, uint bytes) {
-    if (bytes == 4u && (at & 3u) == 0u) return texels[at >> 2];
-    uint value = 0u;
-    for (uint i = 0u; i < bytes; ++i) value |= texel_byte(at + i) << (i * 8u);
-    return value;
-}
+uint texel_word(uint index) { return texels[index]; }
+#include "nvxx_texel.glsl"
+
 uint texel_at(uint x, uint y, uint bytes) {
     return p.source + (p.swizzled != 0u ? (deposit(x, p.mask_x) | deposit(y, p.mask_y)) * bytes : y * p.pitch + x * bytes);
-}
-uint rgba(uint r, uint g, uint b, uint a) { return r | g << 8 | b << 16 | a << 24; }
-uint five(uint v) { return (v << 3) | (v >> 2); }
-// R6G5B5's signed channels
-uint widen_signed(uint v) {
-    const int value = int(v & 15u) - int(v & 16u);
-    return uint(value < 0 ? value * 8 : value * 127 / 15) & 255u;
-}
-uint clamp_byte(int x) { return uint(clamp((x + 128) >> 8, 0, 255)); }
-uint yuv(int y, int u, int v) {
-    const int c = 298 * (y - 16), d = u - 128, e = v - 128;
-    return rgba(clamp_byte(c + 409 * e), clamp_byte(c - 100 * d - 208 * e), clamp_byte(c + 516 * d), 255u);
 }
 
 void main() {
     const uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
     if (x >= p.width || y >= p.height) return;
     const uint color = p.color;
-    uint out_rgba = 0u;
-    switch (color) {
-        case 0x06u: case 0x07u: case 0x3au: case 0x3bu: case 0x3cu:
-        case 0x12u: case 0x1eu: case 0x3fu: case 0x40u: case 0x41u: {
-            const uint texel = texel_value(texel_at(x, y, 4u), 4u);
-            for (uint channel = 0u; channel < 4u; ++channel) {
-                const uint from = (p.order >> (channel * 8u)) & 255u;
-                out_rgba |= (from < 4u ? (texel >> (from * 8u)) & 255u : 255u) << (channel * 8u);
-            }
-            break;
-        }
-        case 0x0bu: {
-            const uint index = texel_byte(texel_at(x, y, 1u));
-            const uint entry = texel_value(p.palette + (index < p.palette_entries ? index : 0u) * 4u, 4u);
-            out_rgba = rgba(entry >> 16 & 255u, entry >> 8 & 255u, entry & 255u, entry >> 24);
-            break;
-        }
-        case 0x00u: case 0x01u: case 0x13u: case 0x19u: case 0x1au: case 0x1bu: case 0x1fu: case 0x20u: {
-            const uint bytes = color == 0x1au || color == 0x20u ? 2u : 1u;
-            const uint at = texel_at(x, y, bytes), low = texel_byte(at);
-            const bool alpha_only = color == 0x19u || color == 0x1fu, both = color == 0x01u || color == 0x1bu;
-            const uint grey = alpha_only ? 255u : low;
-            out_rgba = rgba(grey, grey, grey, bytes == 2u ? texel_byte(at + 1u) : alpha_only || both ? low : 255u);
-            break;
-        }
-        case 0x17u: case 0x28u: case 0x29u: {
-            const uint v = texel_value(texel_at(x, y, 2u), 2u), low = v & 255u, high = v >> 8;
-            out_rgba = color == 0x29u ? rgba(high, low, low, high) : rgba(low, high, low, high);
-            break;
-        }
-        case 0x27u: {
-            const uint v = texel_value(texel_at(x, y, 2u), 2u);
-            out_rgba = rgba((v >> 10) * 255u / 63u, widen_signed(v >> 5 & 31u), widen_signed(v & 31u), 255u);
-            break;
-        }
-        case 0x30u: {
-            const uint depth = texel_value(p.source + y * p.pitch + x * 2u, 2u) >> 8;
-            out_rgba = rgba(depth, depth, depth, 255u);
-            break;
-        }
-        case 0x24u: case 0x25u: {
-            const uint pair = p.source + y * p.pitch + (x & ~1u) * 2u;
-            const bool yuy2 = color == 0x24u;
-            const int luma = int(texel_byte(pair + (x & 1u) * 2u + (yuy2 ? 0u : 1u)));
-            const int u = int(texel_byte(pair + (yuy2 ? 1u : 0u))), v = int(texel_byte(pair + (yuy2 ? 3u : 2u)));
-            out_rgba = yuv(luma, u, v);
-            break;
-        }
-        default: {
-            const uint v = texel_value(texel_at(x, y, 2u), 2u);
-            if (color == 0x02u || color == 0x10u || color == 0x03u || color == 0x1cu) {
-                const bool opaque = color == 0x03u || color == 0x1cu || (v & 0x8000u) != 0u;
-                out_rgba = rgba(five(v >> 10 & 31u), five(v >> 5 & 31u), five(v & 31u), opaque ? 255u : 0u);
-            } else if (color == 0x04u || color == 0x1du) {
-                out_rgba = rgba((v >> 8 & 15u) * 17u, (v >> 4 & 15u) * 17u, (v & 15u) * 17u, (v >> 12) * 17u);
-            } else {
-                out_rgba = rgba(five(v >> 11 & 31u), (v >> 5 & 63u) << 2 | (v >> 5 & 63u) >> 4, five(v & 31u), 255u);
-            }
-            break;
-        }
-    }
-    decoded[p.pixels + y * p.width + x] = out_rgba;
+    // 4:2:2 reads its texel's pair, and the linear Y16 depth (30h) its rows.
+    const uint at = color == 0x24u || color == 0x25u ? p.source + y * p.pitch + (x & ~1u) * 2u
+                  : color == 0x30u                   ? p.source + y * p.pitch + x * 2u
+                                                     : texel_at(x, y, texel_bytes(color));
+    decoded[p.pixels + y * p.width + x] = texel_rgba(color, at, x & 1u, p.order, p.palette, p.palette_entries);
 }
