@@ -106,6 +106,7 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
                 surface.format = (parameter & ~graphics::float_zeta) | (surface.format & graphics::float_zeta);
                 surface.type = (parameter >> 8) & 0xf;
                 pgraph.render_state.color_mask = pgraph.color_mask_written & stored_color_mask(surface.format);
+                pgraph.render_state.depth_clamp = depth_clamp_of(pgraph.zmin_max_control, surface.format);
                 break;
             case 0x020c:
                 surface.pitch = parameter & 0xffff;
@@ -198,7 +199,7 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
         const u32 zclamp = (parameter >> 4) & 0xf;
         if (zclamp > 1) return method_outcome::rejected;
         pgraph.zmin_max_control = parameter;
-        pgraph.render_state.depth_clamp = zclamp;
+        pgraph.render_state.depth_clamp = depth_clamp_of(parameter, pgraph.surface.format);
         return method_outcome::applied;
     }
     if (method >= 0x1d8c && method <= 0x1d9c) {

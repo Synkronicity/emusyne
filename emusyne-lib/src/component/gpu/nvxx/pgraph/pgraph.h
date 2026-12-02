@@ -63,8 +63,8 @@ struct graphics {
         // SET_POLY_OFFSET_POINT/LINE/FILL_ENABLE: the polygon offset applies to faces drawn in that
         // mode (330h-338h).
         u32 offset_point{}, offset_line{}, offset_fill{};
-        // SET_ZMIN_MAX_CONTROL's ZCLAMP_EN (1D78h bits 7:4): a fragment whose depth leaves the clip
-        // range (SET_CLIP_MIN/MAX) is culled (0) or clamped into it (1).
+        // SET_ZMIN_MAX_CONTROL's ZCLAMP_EN (1D78h bits 7:4), or a B8 target (depth_clamp_of): a fragment
+        // whose depth leaves the clip range (SET_CLIP_MIN/MAX) is culled (0) or clamped into it (1).
         u32 depth_clamp{};
         // CONTROL0's Z_PERSPECTIVE_ENABLE (bit 16): the depth is the vertex's w, interpolated with
         // perspective (a w-buffer), rather than z.
@@ -385,6 +385,14 @@ inline const graphics::surface_t &command_surface(const graphics::render_command
 inline u32 stored_color_mask(u32 surface_format) {
     const u32 color = surface_format & 0xf;
     return color == 9 ? 0x000000ffu : color == 10 ? 0x0000ffffu : 0xffffffffu;
+}
+
+// Whether a fragment's depth past the clip range is clamped into it (1) or culled (0): SET_ZMIN_MAX_CONTROL's ZCLAMP_EN,
+// and on a B8 target (SET_SURFACE_FORMAT color 9) always. A B8 target clamps a polygon offset carrying the depth past
+// the range's end where G8B8 and 32-bit targets cull it, with or without a zeta buffer and whatever the color mask
+// (Advent Rising blurs its shadow mask into B8 with its shadows' offset still on).
+inline u32 depth_clamp_of(u32 zmin_max_control, u32 surface_format) {
+    return ((zmin_max_control >> 4) & 0xf) != 0 || (surface_format & 0xf) == 9 ? 1u : 0u;
 }
 
 // CLEAR_SURFACE's color bits (red 4, green 5, blue 6, alpha 7) as they reach a target's bytes: B8 (9) clears its one

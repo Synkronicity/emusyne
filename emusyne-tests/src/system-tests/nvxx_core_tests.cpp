@@ -1169,6 +1169,20 @@ void raster_state(const NVxx::chip &model) {
     require(b.gpu.pgraph.render_state.depth_clamp == 1, model.name, "no clip range control past clamping");
     b.gpu.pgraph_method(0, 0x037c, 0x1d02);
     require(b.gpu.pgraph.raster.shade_mode == 0x1d00, model.name, "only flat and smooth shading");
+    // A B8 target clamps the depth into the clip range whatever ZCLAMP_EN says, set before or after the format; G8B8
+    // culls.
+    const u32 format = b.gpu.pgraph.surface.format;
+    b.gpu.pgraph_method(0, 0x1d78, 0x01);
+    require(b.gpu.pgraph.render_state.depth_clamp == 0, model.name, "ZCLAMP_EN off culls");
+    b.gpu.pgraph_method(0, 0x0208, 0x119);
+    require(b.gpu.pgraph.render_state.depth_clamp == 1, model.name, "a B8 target clamps");
+    b.gpu.pgraph_method(0, 0x0208, 0x11a);
+    require(b.gpu.pgraph.render_state.depth_clamp == 0, model.name, "a G8B8 target culls");
+    b.gpu.pgraph_method(0, 0x0208, 0x119);
+    b.gpu.pgraph_method(0, 0x1d78, 0x01);
+    require(b.gpu.pgraph.render_state.depth_clamp == 1, model.name, "a B8 target clamps after ZMIN_MAX_CONTROL");
+    b.gpu.pgraph_method(0, 0x0208, format);
+    b.gpu.pgraph_method(0, 0x1d78, 0x10);
     // A stage program running DOT_ZW (0Ah) in stage 2 replaces the fragment's depth.
     b.gpu.pgraph_method(0, 0x1e70, 0x11 << 5 | 0x0a << 10);
     require(b.gpu.pgraph.render_state.depth_replace == 1, model.name, "DOT_ZW replaces the depth");
