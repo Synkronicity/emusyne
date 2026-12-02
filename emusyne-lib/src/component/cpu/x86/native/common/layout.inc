@@ -264,6 +264,9 @@
         L.host_x87_ambient = off(&c->native_host_x87_ambient[0]);
         L.host_x87_enabled = off(&c->native_host_x87_enabled);
         L.host_x87_dirty = off(&c->native_host_x87_dirty);
+        L.estimate_one = off(&c->native_estimate_one[0]);
+        L.estimate_mxcsr = off(&c->native_estimate_mxcsr);
+        L.estimate_saved_mxcsr = off(&c->native_estimate_saved_mxcsr);
 #endif
         L.rmw_direct_host = off(&c->native_rmw_direct_host);
         L.fopc = off(&c->fpu.opcode);

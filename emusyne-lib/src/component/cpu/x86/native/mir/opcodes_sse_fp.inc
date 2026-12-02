@@ -427,11 +427,6 @@
         const bool scalar = c.rep == 0xf3, to_int = op == 0x2c || op == 0x2d;
         const bool compare = op == 0x2e || op == 0x2f;
         const bool approximate = op == 0x52 || op == 0x53;
-        bool native_estimate = false;
-#if X86_JIT_X64_PIN
-        native_estimate = approximate && X87::core::host_simd_semantics(e.nb->snap_x87mode);
-        if (native_estimate) e.fi->u.func->x86_native_reciprocal_p = true;
-#endif
         const u32 count = compare ? 1 : scalar ? 1 : (op >= 0x2a && op <= 0x2d)       ? 2 : 4;
         if (!c.osize32 || c.rep == 0xf2 || c.has_lock || (compare && scalar)) {
             emit_indexed_ci_bail(e, e.nb, e.k); return;
@@ -439,7 +434,7 @@
         const auto rare = e.lab(), done = e.lab();
         sse_gate(e, rare);
 #if defined(__aarch64__)
-        if (e.nb->snap_x87mode >= 1 && !native_estimate && emit_sse_fp_scalar(e, c, rare, done)) return;
+        if (e.nb->snap_x87mode >= 1 && emit_sse_fp_scalar(e, c, rare, done)) return;
 #endif
         const auto control = sse_reg(e, "fp_control"), flags = sse_reg(e, "fp_flags");
         e.e2(MIR_MOV, e.r(control), e.m(MIR_T_U32, e.L->mxcsr, e.cpu));
@@ -479,7 +474,7 @@
         }
         MIR_reg_t eq = MIR_NON_VAR, lt = MIR_NON_VAR;
         if (approximate) e.e2(MIR_MOV, e.r(control), e.i(0)); // estimates ignore RC and raise no FP flags
-        if (approximate && (!scalar || native_estimate)) {
+        if (approximate && !scalar) {
             dst = sse_fp_vector(e, op == 0x52 ? MIR_F32X4RSQRT : MIR_F32X4RCP, src, src, control, flags);
             for (u32 n = 0; n < count; ++n) sse_finite_lane(e, dst[n], rare);
         } else if (!scalar && op == 0x2a) {

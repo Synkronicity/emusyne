@@ -153,18 +153,9 @@ template<variants V> template<i32 FixedOpcode2, typename core<V>::rm_form Form, 
         float_exception_flags = static_cast<int8>(previous_flags | flags);
         return result;
     };
+    // RCP and RSQRT estimates come from tables that differ between CPU makers: every host gets the exact result,
+    // which ignores RC and raises no FP flags.
     const auto approximate_reciprocal = [&](u32 source, bool square_root) -> u32 {
-#if defined(EMUSYNE_X64_PARA)
-        if (X87::core::host_simd_semantics(cpu->fpu.mode)) {
-            // These instructions ignore RC and raise no FP flags.
-            u32 result;
-            if (square_root) asm volatile("movd %1, %%xmm8\n\trsqrtss %%xmm8, %%xmm8\n\tmovd %%xmm8, %0"
-                : "=r"(result) : "r"(source) : "xmm8");
-            else asm volatile("movd %1, %%xmm8\n\trcpss %%xmm8, %%xmm8\n\tmovd %%xmm8, %0"
-                : "=r"(result) : "r"(source) : "xmm8");
-            return result;
-        }
-#endif
         const u32 sign = source & 0x80000000u;
         const u32 exponent = source & 0x7F800000u;
         const u32 fraction = source & 0x007FFFFFu;
