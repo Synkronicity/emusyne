@@ -625,25 +625,6 @@ void stop() {
     }
 }
 
-bool on_headset() {
-    static const bool present = [] {
-        auto *env = static_cast<JNIEnv *>(SDL_GetAndroidJNIEnv());
-        auto activity = env ? static_cast<jobject>(SDL_GetAndroidActivity()) : nullptr;
-        if (!activity) return false;
-        jclass type = env->GetObjectClass(activity);
-        jmethodID method = type ? env->GetMethodID(type, "isHeadset", "()Z") : nullptr;
-        const bool found = method && env->CallBooleanMethod(activity, method);
-        if (env->ExceptionCheck()) {
-            env->ExceptionDescribe();
-            env->ExceptionClear();
-        }
-        if (type) env->DeleteLocalRef(type);
-        env->DeleteLocalRef(activity);
-        return found;
-    }();
-    return present;
-}
-
 bool open_headset_activity(const std::vector<std::string> &args) {
     auto *env = static_cast<JNIEnv *>(SDL_GetAndroidJNIEnv());
     auto flat = env ? static_cast<jobject>(SDL_GetAndroidActivity()) : nullptr;

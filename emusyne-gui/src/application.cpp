@@ -114,6 +114,9 @@ extern char **environ;
 #include "helpers/test_env.h"
 
 #include "tinyfiledialogs.h"
+#if defined(__ANDROID__)
+bool android_headset();
+#endif
 #include "bios_service.h"
 #include <cmath>
 #include "system/nds/nds_bus.h" // NDS Render Inspector poly-list window
@@ -9809,7 +9812,7 @@ void imgui_emusyne_app::render_main_menu_bar()
         ImGui::Separator();
 #if defined(EMUSYNE_XR)
         // The headset's activity, with this one's arguments; this one then ends (a machine at a time).
-        if (!g_xr_mode && xr::on_headset() && ImGui::MenuItem("Open in Headset (VR)") && xr::open_headset_activity(g_launch_args))
+        if (!g_xr_mode && android_headset() && ImGui::MenuItem("Open in Headset (VR)") && xr::open_headset_activity(g_launch_args))
             done = true;
 #endif
         if (ImGui::MenuItem("Quit"))
@@ -13826,13 +13829,12 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
         std::exit(2);
     }
 #if defined(__ANDROID__)
-    console.available = false; // the Quest's own interface
-#else
+    if (android_headset()) console.available = false; // a headset's controllers point at its panel
+#endif
     // Without --console (the console interface alone) or --desktop (the full GUI over it), the full GUI is on
     // if it was left on. A benchmark, a replay or a recording has the desktop's alone.
     if (startup_benchmark_zip[0] || startup_replay_path[0] || startup_record_path[0]) console.available = false;
-    else if (!console.interface_given) console.active = !console_ui::opens_full_gui(*this);
-#endif
+    else if (console.available && !console.interface_given) console.active = !console_ui::opens_full_gui(*this);
     if (console.active && !console.windowed) console.windowed = console_ui::opens_windowed(*this);
     if (console.active) {
         // A launch with a game is that game's system: the session is its emulator, and leaving the
@@ -17068,6 +17070,10 @@ static int vulkan_main(imgui_emusyne_app &app) {
     // driver, HIDAPI and IOKit open them all. SDL_JOYSTICK_MFI=1 in the environment brings it back.
     SDL_SetHint(SDL_HINT_JOYSTICK_MFI, "0");
 #endif
+#if defined(__ANDROID__)
+    // Android's Back (a phone's gesture, some pads' button) otherwise ends the activity.
+    SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) { printf("Error: SDL_Init(): %s\n", SDL_GetError()); return -1; }
     // Trace log lands next to the .exe, not in whatever the CWD happens to be. (SDL owns this string.)
     dbglog_file_set_dir(SDL_GetBasePath());
@@ -17268,6 +17274,12 @@ static int vulkan_main(imgui_emusyne_app &app) {
                     (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == SDL_GetWindowID(window))) quit = true;
                 continue;
             }
+#if defined(__ANDROID__)
+            if ((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) && event.key.scancode == SDL_SCANCODE_AC_BACK) {
+                event.key.scancode = SDL_SCANCODE_ESCAPE;
+                event.key.key = SDLK_ESCAPE;
+            }
+#endif
             ImGui_ImplSDL3_ProcessEvent(&event);
             app.console.note_mouse(event);
             gp::handle_event(event); // open/close gamepads on hotplug

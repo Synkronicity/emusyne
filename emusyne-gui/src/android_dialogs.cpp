@@ -49,6 +49,25 @@ std::string file_name(const char *path) {
 }
 }
 
+bool android_headset() {
+    static const bool present = [] {
+        auto *env = static_cast<JNIEnv *>(SDL_GetAndroidJNIEnv());
+        auto activity = env ? static_cast<jobject>(SDL_GetAndroidActivity()) : nullptr;
+        if (!activity) return false;
+        jclass type = env->GetObjectClass(activity);
+        jmethodID method = type ? env->GetMethodID(type, "isHeadset", "()Z") : nullptr;
+        const bool found = method && env->CallBooleanMethod(activity, method);
+        if (env->ExceptionCheck()) {
+            env->ExceptionDescribe();
+            env->ExceptionClear();
+        }
+        if (type) env->DeleteLocalRef(type);
+        env->DeleteLocalRef(activity);
+        return found;
+    }();
+    return present;
+}
+
 extern "C" {
 char *tinyfd_selectFolderDialog(char const *, char const *aDefaultPath) {
     return pick(0, aDefaultPath, nullptr);
