@@ -732,6 +732,13 @@ private:
         void *y16_allocation{};
         VkImageLayout y16_layout{VK_IMAGE_LAYOUT_UNDEFINED};
         u64 y16_written{};
+        // The depths of a smaller linear depth texture's rows and columns, at the texture's size (depth_corner).
+        VkImage corner{};
+        VkImageView corner_view{};
+        void *corner_allocation{};
+        VkImageLayout corner_layout{VK_IMAGE_LAYOUT_UNDEFINED};
+        u32 corner_width{}, corner_height{};
+        u64 corner_written{};
     };
     struct gpu_surface {
         u32 color_offset{}, zeta_offset{}, width{}, height{}, pitch{}, type{}, format{}, sixths{scale_one};
@@ -816,6 +823,7 @@ private:
     depth_target *zeta_read_as_colour(const NVxx::graphics::tex_stage_t &stage, u32 *x = nullptr, u32 *y = nullptr);
     bool zeta_as_colour(VkCommandBuffer command, depth_target &depth, u32 x = 0, u32 y = 0);
     bool zeta_as_y16(VkCommandBuffer command, depth_target &depth);
+    bool depth_corner(VkCommandBuffer command, depth_target &depth, u32 width, u32 height);
     bool draw_zeta_words(VkCommandBuffer command, depth_target &depth, VkImage into, VkImageLayout &layout,
                          VkImageView view, VkExtent2D extent, bool argb, bool y16 = false, u32 x = 0, u32 y = 0);
     void take_zeta_colour(VkCommandBuffer command, gpu_surface &target);

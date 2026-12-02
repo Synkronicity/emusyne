@@ -129,8 +129,64 @@ void NVxx_renderer::destroy_depth(depth_target &depth) {
     if (depth.y16_view) vkDestroyImageView(ctx->device, depth.y16_view, nullptr);
     if (depth.y16_sample_view) vkDestroyImageView(ctx->device, depth.y16_sample_view, nullptr);
     if (depth.y16) vmaDestroyImage(allocator, depth.y16, static_cast<VmaAllocation>(depth.y16_allocation));
+    if (depth.corner_view) vkDestroyImageView(ctx->device, depth.corner_view, nullptr);
+    if (depth.corner) vmaDestroyImage(allocator, depth.corner, static_cast<VmaAllocation>(depth.corner_allocation));
     if (depth.image) vmaDestroyImage(allocator, depth.image, static_cast<VmaAllocation>(depth.allocation));
     depth = {};
+}
+
+// A linear depth texture smaller than the zeta image at its address reads only its own rows and columns: past them
+// its addressing gives the border, not the image's further depths (Group S Challenge reads its shadow strip as a
+// 2048x128 texture in a zeta image once drawn 2048x256, whose further rows held earlier depths). This copies the
+// texture's corner of the image into an image of the texture's size, whose edges are the texture's.
+bool NVxx_renderer::depth_corner(VkCommandBuffer command, depth_target &depth, u32 width, u32 height) {
+    if (depth.corner && (depth.corner_width != width || depth.corner_height != height)) {
+        defer_destroy([this, image = depth.corner, view = depth.corner_view, allocation = depth.corner_allocation]() {
+            vkDestroyImageView(ctx->device, view, nullptr);
+            vmaDestroyImage(allocator, image, static_cast<VmaAllocation>(allocation));
+        });
+        depth.corner = VK_NULL_HANDLE;
+        depth.corner_view = VK_NULL_HANDLE;
+        depth.corner_allocation = nullptr;
+    }
+    const VkImageAspectFlags both = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    if (!depth.corner) {
+        VmaAllocationCreateInfo allocation{};
+        allocation.usage = VMA_MEMORY_USAGE_AUTO;
+        VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        image.imageType = VK_IMAGE_TYPE_2D;
+        image.extent = {scaled(width, depth.sixths), scaled(height, depth.sixths), 1};
+        image.mipLevels = 1;
+        image.arrayLayers = eye_layers();
+        image.samples = VK_SAMPLE_COUNT_1_BIT;
+        image.tiling = VK_IMAGE_TILING_OPTIMAL;
+        image.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        image.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+        image.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        VmaAllocation made{};
+        if (vmaCreateImage(allocator, &image, &allocation, &depth.corner, &made, nullptr) != VK_SUCCESS) {
+            depth.corner = VK_NULL_HANDLE;
+            return false;
+        }
+        depth.corner_allocation = made;
+        depth.corner_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        depth.corner_view = make_view(depth.corner, image.format, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                      eye_layers());
+        depth.corner_width = width;
+        depth.corner_height = height;
+        depth.corner_written = ~u64{0};
+    }
+    if (depth.corner_written == depth.written) return true;
+    image_barrier(command, depth.image, both, depth.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    image_barrier(command, depth.corner, both, depth.corner_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageCopy region{};
+    region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, eye_layers()};
+    region.extent = {scaled(width, depth.sixths), scaled(height, depth.sixths), 1};
+    vkCmdCopyImage(command, depth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, depth.corner,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    image_barrier(command, depth.corner, both, depth.corner_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    depth.corner_written = depth.written;
+    return true;
 }
 
 bool NVxx_renderer::make_color_image(gpu_surface &surface, u32 width, u32 height, u32 sixths) {
