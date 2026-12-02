@@ -143,11 +143,16 @@ void core::reset() {
         threads[0].stop("cannot allocate %llu MB of RAM", static_cast<unsigned long long>(RAM_SIZE >> 20));
         return;
     }
-    // XBOX360_TRACE=N prints thread XBOX360_TRACE_THREAD's (0 unless given) first N instructions
-    // (through the interpreter: set XBOX360_NO_CI=1 to see every one).
+    // XBOX360_TRACE=N prints thread XBOX360_TRACE_THREAD's (0 unless given) first N instructions,
+    // or N from its XBOX360_TRACE_FROM'th on (through the interpreter: set XBOX360_NO_CI=1 to see
+    // every one).
+    for (auto &c : threads) c.trace = c.trace_from = 0;
     if (const char *trace = test_env("XBOX360_TRACE")) {
         const char *which = test_env("XBOX360_TRACE_THREAD");
-        threads[which ? std::strtoul(which, nullptr, 0) % THREADS : 0].trace = std::strtoull(trace, nullptr, 0);
+        const char *from = test_env("XBOX360_TRACE_FROM");
+        PPC::core &c = threads[which ? std::strtoul(which, nullptr, 0) % THREADS : 0];
+        c.trace = std::strtoull(trace, nullptr, 0);
+        c.trace_from = from ? std::strtoull(from, nullptr, 0) : 0;
     }
     // XBOX360_PC_HITS=pc,pc,... (up to 8) prints each time any thread reaches one, 10,000 lines a
     // thread at most (through the interpreter: set XBOX360_NO_CI=1).

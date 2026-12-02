@@ -309,8 +309,9 @@ struct core {
 
     // Instructions run since reset: one cycle each until there is a timing model.
     u64 cycles{};
-    // Instructions to print as they run (a count), for following a boot.
-    u64 trace{};
+    // Instructions to print as they run (a count), for following a boot, from this thread's
+    // trace_from'th instruction on.
+    u64 trace{}, trace_from{};
     // Addresses to report each time this thread reaches one (pc, lr, r3, r4), for following a boot:
     // hits_left caps the lines. Interpreter only.
     std::array<u64, 8> hit_pcs{};

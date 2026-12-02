@@ -89,7 +89,7 @@ u64 core::run(u64 budget) {
             break;
         }
         if (census) ++(*census)[e];
-        if (trace) {
+        if (trace && cycles >= trace_from) {
             --trace;
             char text[80];
             disassemble(op, cia, text, sizeof text);
