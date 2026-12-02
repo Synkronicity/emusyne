@@ -3008,8 +3008,13 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         if (command.rs.color_mask) target->drawn = ++draw_serial;
         pass_channels |= command.rs.color_mask;
         written_since_read |= writing != colour_write::none;
+        // A stencil test whose operations all keep the value writes nothing (a count drawn into the zeta buffer's
+        // memory as color, tested in the same pass, is still the newer).
+        const auto changes = [](u32 op) { return stencil_op(op) != VK_STENCIL_OP_KEEP; };
         if ((command.rs.depth_test_enable && command.rs.depth_mask) ||
-            (command.rs.stencil_test_enable && command.rs.stencil_write_mask))
+            (command.rs.stencil_test_enable && command.rs.stencil_write_mask &&
+             (changes(command.rs.stencil_op_fail) || changes(command.rs.stencil_op_zfail) ||
+              changes(command.rs.stencil_op_zpass))))
             target->depth->written = ++draw_serial;
         if (composes_display(*target)) display_candidate = target;
     };
