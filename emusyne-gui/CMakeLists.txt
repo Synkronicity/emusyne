@@ -86,8 +86,13 @@ target_sources(
         src/virtual_input.h
         src/build.h
         src/my_texture.h
-        vendor/tinyfiledialogs/tinyfiledialogs.c
 )
+# Android has no zenity or kdialog for tinyfiledialogs: its dialogs are the system's picker.
+if(ANDROID)
+    target_sources(emusyne-gui PRIVATE src/android_dialogs.cpp)
+else()
+    target_sources(emusyne-gui PRIVATE vendor/tinyfiledialogs/tinyfiledialogs.c)
+endif()
 
 # Add a subset of ImGui source files directly to the executable to fit our use case
 target_sources(

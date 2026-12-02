@@ -9809,7 +9809,7 @@ void imgui_emusyne_app::render_main_menu_bar()
         ImGui::Separator();
 #if defined(EMUSYNE_XR)
         // The headset's activity, with this one's arguments; this one then ends (a machine at a time).
-        if (!g_xr_mode && ImGui::MenuItem("Open in Headset (VR)") && xr::open_headset_activity(g_launch_args))
+        if (!g_xr_mode && xr::on_headset() && ImGui::MenuItem("Open in Headset (VR)") && xr::open_headset_activity(g_launch_args))
             done = true;
 #endif
         if (ImGui::MenuItem("Quit"))

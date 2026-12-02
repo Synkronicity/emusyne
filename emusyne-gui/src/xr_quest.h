@@ -35,6 +35,7 @@ void frame_end(bool drawn);
 void set_screen(f32 distance, f32 width);
 void stop();
 
+bool on_headset();
 bool open_headset_activity(const std::vector<std::string> &args);
 
 } // namespace xr
