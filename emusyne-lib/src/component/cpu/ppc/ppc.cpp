@@ -99,9 +99,10 @@ u64 core::run(u64 budget) {
             for (u32 i = 0; i < hit_count; ++i)
                 if (hit_pcs[i] == cia) {
                     --hits_left;
-                    std::fprintf(stderr, "[ppc hit] pir %u pc %016llx lr %016llx r3 %016llx r4 %016llx (%llu cycles)\n", regs.pir,
-                                 static_cast<unsigned long long>(cia), static_cast<unsigned long long>(regs.lr),
+                    std::fprintf(stderr, "[ppc hit] pir %u pc %016llx lr %016llx r3 %016llx r4 %016llx r11 %016llx msr %016llx (%llu cycles)\n",
+                                 regs.pir, static_cast<unsigned long long>(cia), static_cast<unsigned long long>(regs.lr),
                                  static_cast<unsigned long long>(regs.gpr[3]), static_cast<unsigned long long>(regs.gpr[4]),
+                                 static_cast<unsigned long long>(regs.gpr[11]), static_cast<unsigned long long>(regs.msr),
                                  static_cast<unsigned long long>(cycles));
                 }
         }
