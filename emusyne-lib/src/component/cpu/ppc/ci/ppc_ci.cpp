@@ -281,16 +281,18 @@ template<bool L, bool IMM> PPC_CI_CC void h_cmpl(CI_ARGS) {
 // The forms: D (rA|0 + d), X (rA|0 + rB), and their update forms (rA + ..., rA written after).
 enum form : u8 { F_D, F_D0, F_X, F_X0, F_DU, F_XU };
 
-template<form F, bool SF> inline u64 effective(core *cpu, const cell *c) {
+// The whole 64-bit effective address: an update form writes it to rA in either mode (Book I
+// 1.12.3); 32-bit mode drops its upper word only for the access (window_offset, access_address).
+template<form F> inline u64 effective(core *cpu, const cell *c) {
     const u64 base = (F == F_D0 || F == F_X0) ? 0 : gpr(cpu, c->p.r.ra);
     const bool indexed = F == F_X || F == F_X0 || F == F_XU;
-    const u64 ea = base + (indexed ? gpr(cpu, c->p.r.rb) : static_cast<u64>(static_cast<i64>(c->p.r.imm)));
-    return SF ? ea : zext32(ea);
+    return base + (indexed ? gpr(cpu, c->p.r.rb) : static_cast<u64>(static_cast<i64>(c->p.r.imm)));
 }
+template<bool SF> inline u64 access_address(u64 ea) { return SF ? ea : zext32(ea); }
 // The window offset: the address itself below 4 GB; above it, in the reserved upper half that is
 // never mapped (a compare and a select, no branch).
 template<bool SF> inline u64 window_offset(u64 ea) {
-    if constexpr (!SF) return ea;
+    if constexpr (!SF) return zext32(ea);
     else return zext32(ea) | (static_cast<u64>((ea >> 32) != 0) << 32);
 }
 template<u32 SIZE> inline u64 swap(u64 v) {
@@ -308,7 +310,7 @@ template<u32 SIZE> inline u64 extend(u64 v) {
 
 // REV: the byte-reversed forms, whose value is the bytes as they lie, read as little-endian.
 template<u32 SIZE, bool SIGN, bool REV, form F, bool SF> PPC_CI_CC void h_load(CI_ARGS) {
-    const u64 ea = effective<F, SF>(cpu, c);
+    const u64 ea = effective<F>(cpu, c);
     const u64 raw = fault_map::load<SIZE>(cpu, c, rs->window + window_offset<SF>(ea));
     const u64 v = REV ? raw : swap<SIZE>(raw);
     gpr(cpu, c->p.r.rd) = SIGN ? extend<SIZE>(v) : v;
@@ -316,7 +318,7 @@ template<u32 SIZE, bool SIGN, bool REV, form F, bool SF> PPC_CI_CC void h_load(C
     CI_NEXT;
 }
 template<u32 SIZE, bool REV, form F, bool SF> PPC_CI_CC void h_store(CI_ARGS) {
-    const u64 ea = effective<F, SF>(cpu, c);
+    const u64 ea = effective<F>(cpu, c);
     const u64 v = gpr(cpu, c->p.r.rd);
     fault_map::store<SIZE>(cpu, c, rs->window + window_offset<SF>(ea), REV ? v : swap<SIZE>(v));
     if constexpr (F == F_DU || F == F_XU) gpr(cpu, c->p.r.ra) = ea;
@@ -334,9 +336,9 @@ PPC_CI_CC void h_io_exit(CI_ARGS) {
     rs->exit = exit_kind::interp;
 }
 template<u32 SIZE, bool SIGN, bool REV, form F, bool SF> PPC_CI_CC void h_io_load(CI_ARGS) {
-    const u64 ea = effective<F, SF>(cpu, c);
+    const u64 ea = effective<F>(cpu, c);
     u64 raw;
-    if (!rs->m->io_read(rs->m->opaque, *cpu, ea, SIZE, raw)) [[unlikely]] CI_TAIL h_io_exit(cpu, c, rs);
+    if (!rs->m->io_read(rs->m->opaque, *cpu, access_address<SF>(ea), SIZE, raw)) [[unlikely]] CI_TAIL h_io_exit(cpu, c, rs);
     if (cpu->stopped) [[unlikely]] {
         // The machine refused the access: the instruction did not complete, as the interpreter has it.
         rs->budget += c[1].p.exit.refund;
@@ -351,11 +353,11 @@ template<u32 SIZE, bool SIGN, bool REV, form F, bool SF> PPC_CI_CC void h_io_loa
     CI_NEXT2;
 }
 template<u32 SIZE, bool REV, form F, bool SF> PPC_CI_CC void h_io_store(CI_ARGS) {
-    const u64 ea = effective<F, SF>(cpu, c);
+    const u64 ea = effective<F>(cpu, c);
     const u64 v = gpr(cpu, c->p.r.rd);
     // As the interpreter hands it over: the whole register (the machine writes its low bytes).
     const u64 value = REV ? swap<SIZE>(v) : v;
-    if (!rs->m->io_write(rs->m->opaque, *cpu, ea, SIZE, value)) [[unlikely]] CI_TAIL h_io_exit(cpu, c, rs);
+    if (!rs->m->io_write(rs->m->opaque, *cpu, access_address<SF>(ea), SIZE, value)) [[unlikely]] CI_TAIL h_io_exit(cpu, c, rs);
     if (cpu->stopped) [[unlikely]] {
         rs->budget += c[1].p.exit.refund;
         cpu->regs.pc = c[1].p.exit.next;

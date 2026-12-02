@@ -97,6 +97,10 @@ struct bus {
     // icbi: the instruction cache block holding ea is invalidated (a cached interpreter's blocks
     // built from it are stale). Optional.
     void (*code_invalidated)(void *ctx, u64 ea){};
+    // After an instruction that left MSR[EE] set (mtmsr, mtmsrd, rfid, hrfid), with the PC at the
+    // next instruction: the machine takes a pending external interrupt now
+    // (core::take_external_interrupt), as the hardware takes it there. Optional.
+    void (*external_check)(void *ctx, core &who){};
     // A CTRL write (SPR 152) by thread `who`: the machine suspends and resumes threads. Without one,
     // the write is kept and reported.
     void (*ctrl_written)(void *ctx, struct core &who, u32 value){};
@@ -136,6 +140,7 @@ static constexpr u64 MSR_LE = 1ull;
 // LPCR bits (CBE Registers 12.1.4): TL, the TLB loaded by software; LPES1, whether interrupts leave
 // MSR[HV] as it was (1) or set it (0).
 static constexpr u64 LPCR_TL = 1ull << 10;
+static constexpr u64 LPCR_LPES0 = 1ull << 3;
 static constexpr u64 LPCR_LPES1 = 1ull << 2;
 
 // Interrupt vectors (Book III Figure 36) and their cause bits: DSISR for a data storage interrupt
@@ -268,6 +273,7 @@ struct core {
     // the rest), the MSR as Figure 35 sets it, and the vector. raise() also throws interrupt_taken,
     // for an interrupt in the middle of an instruction.
     void interrupt(u32 vector, u64 srr0, u64 cause);
+    void deliver(u32 vector, u64 srr0, u64 cause, bool to_hypervisor);
     [[noreturn]] void raise(u32 vector, u64 srr0, u64 cause);
     u64 interrupts_taken{};
     // Runs until `budget` instructions have retired or the CPU stops. Returns the number retired.
@@ -280,6 +286,12 @@ struct core {
     // isync, rfid and hrfid: staged register changes take effect.
     // After any write of the MSR: says which of its bits have effects this core does not model.
     void msr_written();
+    // The External interrupt (Book III 5.5.7): SRR0 the next instruction, vector 0x500, MSR[HV] set
+    // when LPCR[LPES0] is 0 (Figure 28, "e"). The request stays until the interrupt controller's
+    // acknowledge.
+    void take_external_interrupt();
+    // An MSR write left EE set: run() asks the machine about external interrupts after the instruction.
+    bool ee_check{};
     void context_synchronize() {
         core_shared &s = *shared;
         if (s.hrmor_staged) {

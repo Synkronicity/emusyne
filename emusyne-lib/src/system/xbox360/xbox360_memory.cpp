@@ -373,8 +373,8 @@ void core::fault(const translation &t, u64 ea, u32 size, const char *what) {
     PPC::core &c = cpu();
     const bool fetch = what[0] == 'f', store = what[0] == 'w';
     if (mmu_trace)
-        std::fprintf(stderr, "[xbox360 mmu] thread %u: %s of %u bytes at %016llx: %s\n", c.regs.pir, what, size,
-                     static_cast<unsigned long long>(ea), t.why);
+        std::fprintf(stderr, "[xbox360 mmu] thread %u: %s of %u bytes at %016llx (pc %016llx): %s\n", c.regs.pir, what,
+                     size, static_cast<unsigned long long>(ea), static_cast<unsigned long long>(c.cia), t.why);
     switch (t.fault) {
         case translation::cause::segment:
             if (fetch) c.raise(PPC::VEC_ISEG, ea, 0);

@@ -110,6 +110,7 @@ struct core final : jsm_system {
     PPC::ci::engine ci;
     bool ci_enabled{};
     void setup_ci();
+    void take_external(PPC::core &c);
     // XBOX360_CENSUS=1: every thread counts its instructions by table entry, printed at the stop.
     std::unordered_map<const PPC::op_entry *, u64> census;
     void print_census() const;
@@ -169,6 +170,7 @@ struct core final : jsm_system {
     u64 mapping_changes{};
     // HID6 as last spread to every core (mapping_changed).
     u64 hid6_seen{};
+    u64 stop_at{};
     bool mmu_trace{};
     // A cache of RAM translations in front of translate(): per thread and access kind, 256 4 KB pages
     // direct-mapped. An entry holds while its page, the MSR's translation bits (IR, DR, PR, HV) and

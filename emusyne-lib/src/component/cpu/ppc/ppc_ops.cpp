@@ -26,7 +26,11 @@ inline u64 ds(u32 op) { return static_cast<u64>(static_cast<i64>(static_cast<i16
 inline u64 &gpr(core &c, u32 r) { return c.regs.gpr[r]; }
 // (rA|0): register 0 reads as zero in an address.
 inline u64 base(core &c, u32 r) { return r ? c.regs.gpr[r] : 0; }
-// 32-bit mode drops an effective address's upper word.
+// 32-bit mode drops an effective address's upper word for the access. An update form still writes
+// the whole 64-bit address to rA (Book I 1.12.3: the upper word is "included whenever an effective
+// address is placed into a GPR by Load with Update and Store with Update"); the kernel's
+// interrupt entry relies on it, keeping the hypervisor's copy of r1 in r1's upper word across
+// stwu r1,-1792(r1).
 inline u64 ea_mode(const core &c, u64 ea) { return c.mode64() ? ea : (ea & 0xffffffffull); }
 
 inline u64 sext32(u64 v) { return static_cast<u64>(static_cast<i64>(static_cast<i32>(v))); }
@@ -433,13 +437,13 @@ void store(core &c, u64 ea, u32 size, u64 v) { c.write(ea_mode(c, ea), size, v);
     void op_##name##u(core &c, u32 op) { \
         const u64 ea = gpr(c, ra(op)) + simm(op); \
         gpr(c, rd(op)) = load(c, ea, size, sign); \
-        gpr(c, ra(op)) = ea_mode(c, ea); \
+        gpr(c, ra(op)) = ea; \
     } \
     void op_##name##x(core &c, u32 op) { gpr(c, rd(op)) = load(c, base(c, ra(op)) + gpr(c, rb(op)), size, sign); } \
     void op_##name##ux(core &c, u32 op) { \
         const u64 ea = gpr(c, ra(op)) + gpr(c, rb(op)); \
         gpr(c, rd(op)) = load(c, ea, size, sign); \
-        gpr(c, ra(op)) = ea_mode(c, ea); \
+        gpr(c, ra(op)) = ea; \
     }
 PPC_LOADS(lbz, 1, false)
 PPC_LOADS(lhz, 2, false)
@@ -452,13 +456,13 @@ PPC_LOADS(lwz, 4, false)
     void op_##name##u(core &c, u32 op) { \
         const u64 ea = gpr(c, ra(op)) + simm(op); \
         store(c, ea, size, gpr(c, rd(op))); \
-        gpr(c, ra(op)) = ea_mode(c, ea); \
+        gpr(c, ra(op)) = ea; \
     } \
     void op_##name##x(core &c, u32 op) { store(c, base(c, ra(op)) + gpr(c, rb(op)), size, gpr(c, rd(op))); } \
     void op_##name##ux(core &c, u32 op) { \
         const u64 ea = gpr(c, ra(op)) + gpr(c, rb(op)); \
         store(c, ea, size, gpr(c, rd(op))); \
-        gpr(c, ra(op)) = ea_mode(c, ea); \
+        gpr(c, ra(op)) = ea; \
     }
 PPC_STORES(stb, 1)
 PPC_STORES(sth, 2)
@@ -470,32 +474,32 @@ void op_ld(core &c, u32 op) { gpr(c, rd(op)) = load(c, base(c, ra(op)) + ds(op),
 void op_ldu(core &c, u32 op) {
     const u64 ea = gpr(c, ra(op)) + ds(op);
     gpr(c, rd(op)) = load(c, ea, 8, false);
-    gpr(c, ra(op)) = ea_mode(c, ea);
+    gpr(c, ra(op)) = ea;
 }
 void op_lwa(core &c, u32 op) { gpr(c, rd(op)) = load(c, base(c, ra(op)) + ds(op), 4, true); }
 void op_ldx(core &c, u32 op) { gpr(c, rd(op)) = load(c, base(c, ra(op)) + gpr(c, rb(op)), 8, false); }
 void op_ldux(core &c, u32 op) {
     const u64 ea = gpr(c, ra(op)) + gpr(c, rb(op));
     gpr(c, rd(op)) = load(c, ea, 8, false);
-    gpr(c, ra(op)) = ea_mode(c, ea);
+    gpr(c, ra(op)) = ea;
 }
 void op_lwax(core &c, u32 op) { gpr(c, rd(op)) = load(c, base(c, ra(op)) + gpr(c, rb(op)), 4, true); }
 void op_lwaux(core &c, u32 op) {
     const u64 ea = gpr(c, ra(op)) + gpr(c, rb(op));
     gpr(c, rd(op)) = load(c, ea, 4, true);
-    gpr(c, ra(op)) = ea_mode(c, ea);
+    gpr(c, ra(op)) = ea;
 }
 void op_std(core &c, u32 op) { store(c, base(c, ra(op)) + ds(op), 8, gpr(c, rd(op))); }
 void op_stdu(core &c, u32 op) {
     const u64 ea = gpr(c, ra(op)) + ds(op);
     store(c, ea, 8, gpr(c, rd(op)));
-    gpr(c, ra(op)) = ea_mode(c, ea);
+    gpr(c, ra(op)) = ea;
 }
 void op_stdx(core &c, u32 op) { store(c, base(c, ra(op)) + gpr(c, rb(op)), 8, gpr(c, rd(op))); }
 void op_stdux(core &c, u32 op) {
     const u64 ea = gpr(c, ra(op)) + gpr(c, rb(op));
     store(c, ea, 8, gpr(c, rd(op)));
-    gpr(c, ra(op)) = ea_mode(c, ea);
+    gpr(c, ra(op)) = ea;
 }
 
 void op_lmw(core &c, u32 op) {

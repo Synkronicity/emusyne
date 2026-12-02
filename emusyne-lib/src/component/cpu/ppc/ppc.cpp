@@ -38,14 +38,18 @@ void core::system_reset(u32 reason) {
     tlb_last[0] = tlb_last[1] = ~0u;
 }
 
-void core::interrupt(u32 vector, u64 srr0, u64 cause) {
+void core::interrupt(u32 vector, u64 srr0, u64 cause) { deliver(vector, srr0, cause, !(shared->lpcr & LPCR_LPES1)); }
+
+void core::take_external_interrupt() { deliver(0x500, regs.pc, 0, !(shared->lpcr & LPCR_LPES0)); }
+
+void core::deliver(u32 vector, u64 srr0, u64 cause, bool to_hypervisor) {
     // SRR1 0:32, 37:41 and 48:63 from the MSR; 33:36 and 42:47 the cause.
     constexpr u64 FROM_MSR = 0xffffffff80000000ull | 0x07c00000ull | 0xffffull;
     regs.srr0 = srr0;
     regs.srr1 = (regs.msr & FROM_MSR) | (cause & ~FROM_MSR);
     u64 m = regs.msr & ~(MSR_IR | MSR_DR | MSR_EE | MSR_RI | MSR_PR | MSR_FP | MSR_FE0 | MSR_FE1 | MSR_BE | MSR_SE | MSR_PMM);
     m |= MSR_SF;
-    if (!(shared->lpcr & LPCR_LPES1)) m |= MSR_HV;
+    if (to_hypervisor) m |= MSR_HV;
     if (m & MSR_HV) m &= ~MSR_LE;
     regs.msr = m;
     regs.pc = vector;
@@ -104,6 +108,10 @@ u64 core::run(u64 budget) {
         }
         ++done;
         ++cycles;
+        if (ee_check) [[unlikely]] {
+            ee_check = false;
+            if (mem.external_check) mem.external_check(mem.ctx, *this);
+        }
         // The time base runs at 1/64 of the 3.2 GHz core clock (50 MHz); one cycle an instruction
         // until there is a timing model. A decrementer reaching zero raises nothing yet.
         if (own_time && (cycles & 63) == 0) {
@@ -116,7 +124,10 @@ u64 core::run(u64 budget) {
 
 void core::msr_written() {
     const u64 m = regs.msr;
-    if (m & MSR_EE) report_unmodelled("ppc MSR", "EE set: no interrupts are modelled");
+    if (m & MSR_EE) {
+        report_unmodelled("ppc MSR", "EE set: external interrupts are taken; decrementer interrupts are not modelled");
+        ee_check = true;
+    }
     if (m & MSR_PR) report_unmodelled("ppc MSR", "PR set: problem state's privilege checks are not modelled");
     if (!(m & MSR_HV)) report_unmodelled("ppc MSR", "HV clear: supervisor state is not told apart from hypervisor");
 }

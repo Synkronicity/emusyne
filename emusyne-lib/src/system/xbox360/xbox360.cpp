@@ -29,6 +29,7 @@ core::core() {
         c.mem.fetch = [](void *ctx, u64 ea) { return static_cast<core *>(ctx)->fetch(ea); };
         c.mem.mapping_changed = [](void *ctx, const PPC::mapping_change &m) { static_cast<core *>(ctx)->mapping_changed(m); };
         c.mem.ctrl_written = [](void *ctx, PPC::core &who, u32 v) { static_cast<core *>(ctx)->ctrl_written(who, v); };
+        c.mem.external_check = [](void *ctx, PPC::core &who) { static_cast<core *>(ctx)->take_external(who); };
         c.shared = &cores[t / 2];
         c.second_thread = t & 1;
         c.own_time = false;
@@ -127,10 +128,15 @@ void core::reset() {
         threads[0].stop("cannot allocate %llu MB of RAM", static_cast<unsigned long long>(RAM_SIZE >> 20));
         return;
     }
-    // XBOX360_TRACE=N prints the first N instructions as they run.
-    if (const char *trace = test_env("XBOX360_TRACE")) threads[0].trace = std::strtoull(trace, nullptr, 0);
+    // XBOX360_TRACE=N prints thread XBOX360_TRACE_THREAD's (0 unless given) first N instructions
+    // (through the interpreter: set XBOX360_NO_CI=1 to see every one).
+    if (const char *trace = test_env("XBOX360_TRACE")) {
+        const char *which = test_env("XBOX360_TRACE_THREAD");
+        threads[which ? std::strtoul(which, nullptr, 0) % THREADS : 0].trace = std::strtoull(trace, nullptr, 0);
+    }
     mmu_trace = test_env("XBOX360_MMU_TRACE") != nullptr;
     census.clear();
+    stop_at = test_env("XBOX360_STOP_AT") ? std::strtoull(test_env("XBOX360_STOP_AT"), nullptr, 0) : 0;
     ci.invalidate_all();
     ci.stats = {};
     ci_enabled = ram_in_layer && !test_env("XBOX360_NO_CI");
@@ -196,6 +202,18 @@ void core::print_census() const {
                      100.0 * static_cast<double>(n) / static_cast<double>(total),
                      100.0 * static_cast<double>(running) / static_cast<double>(total));
     }
+}
+
+// The interrupt controller's line to a thread: with MSR[EE] set and a vector above its priority
+// pending, the External interrupt. In the reference mode this is asked at each slice's start and
+// after each instruction that leaves EE set; the interrupt's handler acknowledges it at the IIC.
+void core::take_external(PPC::core &c) {
+    if (!(c.regs.msr & PPC::MSR_EE) || iic.deliverable(c.regs.pir) == IIC::VECTOR_NONE) return;
+    if (mmu_trace)
+        std::fprintf(stderr, "[xbox360 mmu] thread %u: external interrupt (vector %02x) at %016llx, MSR %016llx, r1 %016llx\n",
+                     c.regs.pir, iic.deliverable(c.regs.pir), static_cast<unsigned long long>(c.regs.pc),
+                     static_cast<unsigned long long>(c.regs.msr), static_cast<unsigned long long>(c.regs.gpr[1]));
+    c.take_external_interrupt();
 }
 
 void core::setup_ci() {
@@ -267,13 +285,11 @@ void core::run_cpu(u64 budget) {
             if (c.suspended) continue;
             any = true;
             running = &c;
+            // An interrupt pending at the thread when its slice starts is taken first.
+            take_external(c);
             if (ci_enabled) ci.run(c, slice);
             else c.run(slice);
             if (c.stopped) break;
-            // An interrupt the thread would take: none are modelled yet.
-            if ((c.regs.msr & PPC::MSR_EE) && iic.deliverable(c.regs.pir) != IIC::VECTOR_NONE)
-                c.stop("an external interrupt (vector %02x) is pending with MSR[EE] set: interrupts are not modelled",
-                       iic.deliverable(c.regs.pir));
             if (c.stopped) break;
         }
         if (stopped_thread()) break;
@@ -283,6 +299,12 @@ void core::run_cpu(u64 budget) {
         }
         const u64 before = machine_cycles;
         machine_cycles += slice;
+        // XBOX360_STOP_AT=N stops the machine once N machine cycles have passed, for its report.
+        if (stop_at && machine_cycles >= stop_at) {
+            threads[0].stop("stopped by request at %llu machine cycles (XBOX360_STOP_AT)",
+                            static_cast<unsigned long long>(machine_cycles));
+            break;
+        }
         for (u64 tick = (before >> 6) + 1; tick <= (machine_cycles >> 6); ++tick) {
             for (auto &c : cores) c.tick();
             for (auto &c : threads) c.tick();
