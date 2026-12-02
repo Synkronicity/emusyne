@@ -14,6 +14,7 @@ namespace rt = whp;
 #include "../kvm/kvm_runtime.h"
 namespace rt = kvm;
 #endif
+#include "../../emusyne-lib/src/helpers/console_diagnostics.h"
 #include <cstdint>
 #include <cstdio>
 #include <new>
@@ -136,6 +137,9 @@ int main() {
 #endif
     if (!memory) return 1;
     s = new (memory) shared{};
+    // Guest code here reaches only this memory and the runtime's own, not the C runtime: WHP's
+    // first counter read in guest code prints its calibration unless diagnostics are off.
+    console_diagnostics = false;
     int failed = 0;
     const auto check = [&](bool ok, const char *what) {
         std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
@@ -159,9 +163,10 @@ int main() {
     if (rc) std::printf("  rc=%d hits=%u %u %u %u stray-faults=%u\n", rc, s->hits[0], s->hits[1], s->hits[2], s->hits[3],
                         s->stray_faults);
 
+    // WHP calibrates its counter when the timer handler is set.
+    const bool timer = rt::set_timer_handler(on_timer, nullptr);
     s->frequency = rt::guest_counter_frequency();
-    const bool timer = s->frequency && rt::set_timer_handler(on_timer, nullptr);
-    rc = timer ? rt::enter(two_in_one_stop, nullptr) : -1;
+    rc = timer && s->frequency ? rt::enter(two_in_one_stop, nullptr) : -1;
     rt::set_timer_handler(nullptr, nullptr);
     check(rc == 0, "the timer arms two pages in one stop: each faults at its next store");
     std::printf("  rc=%d timer-calls=%u arms=%u hits=%u %u stray-stores=%llu %llu stores=%llu %llu\n", rc, s->timer_calls,
