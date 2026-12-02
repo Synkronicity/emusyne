@@ -453,7 +453,9 @@ static constexpr declared gpu_registers[] = {
     {0x2840, "+0x2840", unwritten::stop},
     {0x2844, "+0x2844", unwritten::stop},
     {0x2848, "+0x2848", unwritten::stop},
-    {0x3c00, "+0x3c00", unwritten::stop},
+    // Register 0xF00 (Xenia: RB_EDRAM_TIMING). 1888's kernel (0x80098698, from bootanim) reads it, clears
+    // bits 10-15, sets bit 20 and writes it back: read only to be modified.
+    {0x3c00, "+0x3c00 (RB_EDRAM_TIMING)", unwritten::rmw},
     {0x3c40, "+0x3c40", unwritten::stop},
     {0x3c44, "+0x3c44", unwritten::stop},
     {0x3c48, "+0x3c48", unwritten::stop},
