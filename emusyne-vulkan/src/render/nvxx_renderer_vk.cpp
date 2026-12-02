@@ -3298,12 +3298,25 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                 // The image get_texture samples: the one of the texture's size when the address has several.
                 const NVxx::texture_layout depth_layout = NVxx::layout_of(command.stages[stage]);
                 if (depth_target *source = find_depth_target(command.stages[stage].offset, depth_layout.width,
-                                                             depth_layout.height))
+                                                             depth_layout.height)) {
+                    // A linear texture smaller than the image reads a copy of its corner, so its border is its own.
+                    if (depth_layout.linear && (depth_layout.width < source->width || depth_layout.height < source->height))
+                        [[unlikely]] {
+                        if (!source->corner || source->corner_width != depth_layout.width ||
+                            source->corner_height != depth_layout.height || source->corner_written != source->written)
+                            end_pass();
+                        if (depth_corner(command_buffer, *source, depth_layout.width, depth_layout.height)) {
+                            views[stage] = source->corner_view;
+                            states[draw.state_index].tex_info[stage][0] = depth_layout.width;
+                            states[draw.state_index].tex_info[stage][1] = depth_layout.height;
+                        }
+                    }
                     if (source->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                         end_pass();
                         image_barrier(command_buffer, source->image, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
                                       source->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                     }
+                }
             } else if (gpu_surface *source = (sampled >> stage) & 1 ? sampled_surface(command.stages[stage]) : nullptr) {
                 if (source != target && source->color_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                     end_pass();
