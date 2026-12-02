@@ -2,6 +2,7 @@
 #if defined(__APPLE__) && defined(__aarch64__)
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <mach/vm_statistics.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <libproc.h>
@@ -185,6 +186,40 @@ bool capture_images_and_files() {
     });
 }
 
+bool adopt(uint64_t address) {
+    mach_vm_address_t start = address;
+    mach_vm_size_t bytes{};
+    vm_region_submap_short_info_data_64_t info{};
+    uint32_t depth = 0;
+    for (;;) {
+        start = address;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
+        if (mach_vm_region_recurse(mach_task_self(), &start, &bytes, &depth,
+                                   reinterpret_cast<vm_region_recurse_info_t>(&info), &count) != KERN_SUCCESS ||
+            start > address || address - start >= bytes) return false;
+        if (!info.is_submap) break;
+        ++depth;
+    }
+    if (!(info.protection & VM_PROT_READ) ||
+        info.flags & (VM_REGION_FLAG_JIT_ENABLED | VM_REGION_FLAG_TPRO_ENABLED)) return false;
+    if (info.external_pager) {
+        char path[PROC_PIDPATHINFO_MAXSIZE]{};
+        struct stat st{};
+        if (proc_regionfilename(getpid(), address, path, sizeof path) <= 0 || stat(path, &st) ||
+            !S_ISREG(st.st_mode)) return false;
+        return add(reinterpret_cast<void *>(start), bytes);
+    }
+    // Large blocks have a region each, returned when freed: those stay out.
+    switch (info.user_tag) {
+    case VM_MEMORY_MALLOC: case VM_MEMORY_MALLOC_SMALL: case VM_MEMORY_MALLOC_TINY:
+    case VM_MEMORY_MALLOC_NANO: case VM_MEMORY_MALLOC_MEDIUM: break;
+    default: return false;
+    }
+    if (info.protection != (VM_PROT_READ | VM_PROT_WRITE)) return false;
+    const auto granule = static_cast<uint64_t>(getpagesize());
+    return add(reinterpret_cast<void *>(address & ~(granule - 1)), granule);
+}
+
 bool capture_startup() {
     if (started) return true;
     const bool ok = capture_thread() && capture_images_and_files();
@@ -279,6 +314,7 @@ bool capture_images_and_files() { return false; }
 bool capture_thread() { return false; }
 bool capture_environment() { return false; }
 bool add(void *, size_t) { return false; }
+bool adopt(uint64_t) { return false; }
 void *reserve(size_t, uint64_t) { return nullptr; }
 std::vector<span> snapshot() { return {}; }
 void restore(std::vector<span>) {}

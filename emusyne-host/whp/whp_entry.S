@@ -64,14 +64,28 @@ whp_spurious_interrupt:
 .global whp_checkpoint_flush
 whp_checkpoint_flush:
     /* Entered only because the host's dynamic timer handler redirected a VP stopped in
-       generated code: whp_checkpoint_return holds where it was. Invalidate the armed checkpoint
-       page's now read-only leaf and resume exactly there. Every register and flag is
-       preserved; one qword below RSP is borrowed (Win64 has no red zone). */
-    push rax
-    mov rax, qword ptr [rip + whp_checkpoint_va]
-    invlpg byte ptr [rax]
-    pop rax
+       generated code: whp_checkpoint_return holds where it was. Invalidate the now read-only
+       leaves of the guard pages in whp_guard_flush (0: none; four, guard_pages) and resume
+       exactly there. Every register and flag is preserved (JRCXZ sets none); one qword below
+       RSP is borrowed (Win64 has no red zone). */
+    push rcx
+    mov rcx, qword ptr [rip + whp_guard_flush]
+    jrcxz 1f
+    invlpg byte ptr [rcx]
+1:  mov rcx, qword ptr [rip + whp_guard_flush + 8]
+    jrcxz 2f
+    invlpg byte ptr [rcx]
+2:  mov rcx, qword ptr [rip + whp_guard_flush + 16]
+    jrcxz 3f
+    invlpg byte ptr [rcx]
+3:  mov rcx, qword ptr [rip + whp_guard_flush + 24]
+    jrcxz 4f
+    invlpg byte ptr [rcx]
+4:
+    pop rcx
     jmp qword ptr [rip + whp_checkpoint_return]
+.global whp_checkpoint_flush_end
+whp_checkpoint_flush_end:
 
 .global whp_divide_error
 whp_divide_error:

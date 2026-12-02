@@ -1,15 +1,9 @@
 #pragma once
 #include "el1_host.h"
+#include "helpers/host_memory/services.h"
 #include <cstdio>
 
 namespace el1 {
-inline constexpr bool default_execution_el1 =
-#if defined(__APPLE__) || defined(EMUSYNE_HAS_WHP) || defined(EMUSYNE_HAS_KVM)
-    true;
-#else
-    false;
-#endif
-
 inline constexpr const char *unavailable_reason =
 #if defined(EMUSYNE_HAS_WHP)
     "The Windows Hypervisor Platform is not running.\n\n"
@@ -31,19 +25,16 @@ inline constexpr const char *unavailable_reason =
     "Legacy process execution requires an explicit --legacy override.";
 #endif
 
-inline constexpr bool x86_machines_unavailable =
-#if defined(_WIN32) && !defined(EMUSYNE_HAS_WHP)
-    true;
-#else
-    false;
-#endif
-
-inline constexpr bool dc_resident_ready =
-#if defined(__APPLE__)
-    true;
-#else
-    false;
-#endif
+inline bool default_resident() { return host_capabilities().resident; }
+// The Dreamcast's resident adapter is the AArch64 one.
+inline bool dreamcast_resident() {
+    const auto &host = host_capabilities();
+    return host.resident && host.isa == host_memory::instruction_set::aarch64;
+}
+inline bool x86_machines_cannot_run() {
+    const auto &host = host_capabilities();
+    return !host.resident && !host.process_mapping;
+}
 
 inline bool allow_execution_mode(bool legacy) {
     if (!legacy && !available()) {

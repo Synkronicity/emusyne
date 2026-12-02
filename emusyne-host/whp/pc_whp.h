@@ -1,10 +1,11 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include "../resident/fault_contexts.h"
 namespace PC { struct core; }
 namespace XBOX { struct core; }
 namespace whp {
-struct fault_context;
+using fault_context = host_memory::x86_64_fault_context;
 bool prepare_cpu_memory();
 void *reserve_resident_window(size_t bytes);
 using cpu_fault_handler = bool (*)(void *opaque, uint64_t address, fault_context &context);

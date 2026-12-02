@@ -3972,6 +3972,7 @@ bool imgui_emusyne_app::el1_stop_ends_app()
     if (!el1_stopped.load(std::memory_order_acquire)) return false;
     const bool failed = el1_failed.load(std::memory_order_relaxed);
     const std::string reason = !el1_failure_reason.empty() ? el1_failure_reason
+        : el1::abandoned_reason() ? std::string(el1::abandoned_reason())
         : std::string("its run in the resident VM failed; the details are in the log ([el1] and [whp] lines)");
     if (el1_preflight || benchmark_mode) {
         if (failed) std::fprintf(stderr, "[emusyne] exiting: the machine stopped: %s\n", reason.c_str());
@@ -3999,7 +4000,7 @@ void imgui_emusyne_app::gui_mt_start()
     // EL1 is the platform default only for the cores that have a resident backend.
     // Everything else runs process execution.
     if (el1_requested && (!jsm::el1_system(which) ||
-                          (which == jsm::systems::DREAMCAST && !el1::dc_resident_ready))) {
+                          (which == jsm::systems::DREAMCAST && !el1::dreamcast_resident()))) {
         el1_requested = false;
     }
     if (el1_requested) {
@@ -4148,7 +4149,7 @@ void imgui_emusyne_app::gui_mt_start()
         const bool draws = !(benchmark_mode && bench_spec.render_off);
         // Where there is no resident host (Linux, Android) the Xbox runs in this process, through its
         // aperture as in the VM.
-        if (!el1_requested && !::el1::default_execution_el1 &&
+        if (!el1_requested && !::el1::default_resident() &&
             !static_cast<XBOX::core *>(fsys->sys)->install_aperture()) {
             el1_start_failed("the Xbox's memory aperture could not be reserved");
             return;
@@ -4156,7 +4157,7 @@ void imgui_emusyne_app::gui_mt_start()
 #if defined(EMUSYNE_HAS_PROCESS_HOST)
         // In the process, dynamic timing's host pieces, whatever timing the machine starts in (xbox_timing
         // may switch to it at any frame).
-        if (!el1_requested && !::el1::default_execution_el1 &&
+        if (!el1_requested && !::el1::default_resident() &&
             !process_host::install_xbox_dynamic(static_cast<XBOX::core *>(fsys->sys))) {
             if (static_cast<XBOX::core *>(fsys->sys)->dynamic.enabled) {
                 el1_start_failed("the Xbox's dynamic timing could not be installed");
@@ -13864,11 +13865,11 @@ int imgui_emusyne_app::do_setup_before_mainloop()
         fullscreen_mode = false;
         start_benchmark(startup_benchmark_zip, /*exit_on_end=*/true);
         if (el1_requested && (!jsm::el1_system(which) ||
-                              (which == jsm::systems::DREAMCAST && !el1::dc_resident_ready)))
+                              (which == jsm::systems::DREAMCAST && !el1::dreamcast_resident())))
             el1_requested = false;
         if (el1_requested) {
             const bool supported = jsm::pc_system(which) || which == jsm::systems::XBOX ||
-                (which == jsm::systems::DREAMCAST && el1::dc_resident_ready &&
+                (which == jsm::systems::DREAMCAST && el1::dreamcast_resident() &&
                  !bench_spec.render_off);
             if (!benchmark_mode || !supported || !fsys || !fsys->sys || dbg.do_debug) {
                 std::fprintf(stderr, "[el1-gui] requires a PC or Xbox replay or a rendered DC replay, without debugger stepping\n");
@@ -15569,9 +15570,11 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                     machine_stopped_reported = true;
                     fsys->run_state = FSS_pause;
                     machine_stopped_message = "The emulated machine stopped after " +
-                        std::to_string(mt_prod.load(std::memory_order_acquire)) +
-                        " frames: its EL1 run failed. The reason is in the log ([el1] lines on "
-                        "stderr). The last frame stays on screen.";
+                        std::to_string(mt_prod.load(std::memory_order_acquire)) + " frames: " +
+                        (el1::abandoned_reason()
+                             ? std::string(el1::abandoned_reason()) + "."
+                             : std::string("its EL1 run failed. The reason is in the log ([el1] lines on stderr).")) +
+                        " The last frame stays on screen.";
                     std::fprintf(stderr, "[el1-gui] the machine stopped: EL1 run failed after %llu frames\n",
                                  static_cast<unsigned long long>(mt_prod.load(std::memory_order_acquire)));
                     show_machine_stopped = true;
@@ -17457,6 +17460,8 @@ static int vulkan_main(imgui_emusyne_app &app) {
     vk.destroy();
     SDL_DestroyWindow(window);
     SDL_Quit();
+    // A guest left mid-run may hold locks exit()'s handlers wait on.
+    if (el1::abandoned_reason()) el1::leave(app.el1_failed.load() ? 1 : 0);
     return app.el1_failed.load() ? 1 : 0;
 }
 #endif
@@ -17767,6 +17772,8 @@ static int xr_vulkan_main(imgui_emusyne_app &app, float refresh_hz)
     vk.destroy();
     SDL_DestroyWindow(window);
     SDL_Quit();
+    // A guest left mid-run may hold locks exit()'s handlers wait on.
+    if (el1::abandoned_reason()) el1::leave(app.el1_failed.load() ? 1 : 0);
     return app.el1_failed.load() ? 1 : 0;
 }
 #endif
@@ -17956,7 +17963,7 @@ int main(int argc, char** argv)
         return 1;
     }
     const bool request_el1 = !authoring && (explicit_el1 ||
-        (el1::default_execution_el1 && !request_legacy));
+        (el1::default_resident() && !request_legacy));
     if (!authoring && !el1::allow_execution_mode(!request_el1)) {
         // Started from Explorer, its console closes with the process: say it in a window too.
         tinyfd_messageBox("Emusyne cannot start", el1::unavailable_reason, "ok", "error", 1);

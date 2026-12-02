@@ -27,7 +27,7 @@ bool repair(void *, whp::fault_context &context) {
 }
 
 bool anonymous(size_t slot) {
-    return whp::map(&fixture, at(slot), whp::alias_bytes, PROT_READ | PROT_WRITE,
+    return whp::mapper::map(&fixture, at(slot), whp::alias_bytes, PROT_READ | PROT_WRITE,
                     MAP_FIXED | MAP_ANON, -1, 0) == at(slot);
 }
 
@@ -44,22 +44,22 @@ int payload(void *) {
 
     // A partial unmap must retain the allocation until its last subpage dies.
     // Read the revoked address to prove that its previously hot TLB entry died.
-    if (whp::unmap(&fixture, at(0), page) || fixture.free_count) return 3;
+    if (whp::mapper::unmap(&fixture, at(0), page) || fixture.free_count) return 3;
     const unsigned before = faults;
     if (value(0) != revoked[0] || faults != before + 1) return 4;
     for (size_t p = 1; p < 8; ++p)
         if (value(0, p) != 0x100000 + p) return 5;
-    if (whp::unmap(&fixture, at(0, 1), 7 * page) || fixture.free_count != 1 ||
+    if (whp::mapper::unmap(&fixture, at(0, 1), 7 * page) || fixture.free_count != 1 ||
         !anonymous(whp::alias_capacity)) return 6;
     for (size_t p = 0; p < 8; ++p) value(whp::alias_capacity, p) = 0x200000 + p;
     // The repaired old alias must not suddenly reference a recycled slot.
     if (value(0) != revoked[0]) return 7;
-    if (whp::unmap(&fixture, at(0), whp::alias_bytes)) return 8;
+    if (whp::mapper::unmap(&fixture, at(0), whp::alias_bytes)) return 8;
 
     // Replacing seven subpages with stable file backing still cannot recycle
     // the eighth. Replacing the last one releases exactly one slot.
     for (size_t p = 0; p < 8; ++p) {
-        if (whp::map(&fixture, at(1, p), page, PROT_READ | PROT_WRITE,
+        if (whp::mapper::map(&fixture, at(1, p), page, PROT_READ | PROT_WRITE,
                      MAP_FIXED, 123, 0) != at(1, p) || value(1, p) != replacement[0]) return 9;
         if (fixture.free_count != (p == 7 ? 1u : 0u)) return 10;
     }
@@ -72,7 +72,7 @@ int payload(void *) {
     // entries and incorrect sorted-range compaction. Surviving pages retain
     // independent contents even when their former neighbors are recycled.
     for (unsigned round = 0; round < 4; ++round) {
-        if (whp::unmap(&fixture, at(0), (whp::alias_capacity + 1) * whp::alias_bytes) ||
+        if (whp::mapper::unmap(&fixture, at(0), (whp::alias_capacity + 1) * whp::alias_bytes) ||
             fixture.free_count != whp::alias_capacity || fixture.aliases_used) return 13;
         for (size_t n = 0; n < whp::alias_capacity; ++n) {
             const size_t slot = (n * 17) % whp::alias_capacity;
@@ -82,7 +82,7 @@ int payload(void *) {
         for (size_t slot = 0; slot < whp::alias_capacity; ++slot)
             if (value(slot) != 0x400000 + round * whp::alias_capacity + slot) return 15;
     }
-    if (whp::unmap(&fixture, at(0), (whp::alias_capacity + 1) * whp::alias_bytes) ||
+    if (whp::mapper::unmap(&fixture, at(0), (whp::alias_capacity + 1) * whp::alias_bytes) ||
         fixture.free_count != whp::alias_capacity || fixture.aliases_used) return 16;
     return 0;
 }
@@ -99,7 +99,7 @@ int main() {
     fixture.free_count = whp::alias_capacity;
     const bool ready = fixture.alias_pool && reservation && whp::initialize() && whp::add_runtime_modules() &&
         whp::add_memory(fixture.alias_pool, bytes, true) && whp::add_memory(replacement, page, true) &&
-        whp::add_memory(revoked, page, true) && whp::backing(&fixture, 123, 0, replacement, page) &&
+        whp::add_memory(revoked, page, true) && whp::mapper::backing(&fixture, 123, 0, replacement, page) &&
         whp::set_fault_handler(nullptr, repair);
     const int result = ready ? whp::enter(payload, nullptr) : -1;
     const bool stopped = whp::shutdown();

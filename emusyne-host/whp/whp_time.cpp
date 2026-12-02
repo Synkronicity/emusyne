@@ -1,12 +1,13 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include "../resident/host_service_ids.h"
 #include <cstdlib>
 #include <chrono>
 #include "whp_runtime.h"
 #include "whp_imports.h"
 namespace {
-constexpr unsigned time_service = 12;
+constexpr unsigned time_service = host_memory::service_id::time;
 using counter_fn = BOOL(WINAPI *)(LARGE_INTEGER *);
 using info_fn = void(WINAPI *)(SYSTEM_INFO *);
 counter_fn native_counter() {

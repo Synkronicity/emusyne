@@ -13,6 +13,11 @@ public:
     bool unmap(uint64_t address, size_t bytes, bool resident);
     size_t used_bytes() const { return used_ * 4096; }
     bool translate(uint64_t address, uint64_t &ipa, uint64_t &descriptor) const;
+    // The page gets its own last-level entry now (any block over it split), so a later change to
+    // it is one entry's.
+    bool prepare_leaf(uint64_t address, bool resident) { return leaf(address, true, resident) != nullptr; }
+    // Several vCPUs share these tables: invalidate in every one (the inner-shareable forms).
+    static inline bool broadcast{};
 private:
     uint64_t va_limit_{1ull << 39};
     bool valid_range(uint64_t address, size_t bytes) const;

@@ -1,6 +1,7 @@
 #if defined(EMUSYNE_HAS_WHP)
 #include "el1_host.h"
 #include "el1_profile.h"
+#include "helpers/host_memory/services.h"
 #include "whp_runtime.h"
 #include "whp_heap_memory.h"
 #include <cstdlib>
@@ -13,10 +14,20 @@ uint64_t timer_registers::get(unsigned) const { return 0; }
 void timer_registers::set(unsigned, uint64_t) const {}
 void set_timer_handler(timer_handler, void *) {}
 bool timer_registers::protect_checkpoint() const { return false; }
+bool timer_registers::protect_guard(unsigned) const { return false; }
 bool timer_registers::enter_in_place() const { return false; }
 void set_in_place_service(in_place_service, void *) {}
 bool set_checkpoint_page(void *, checkpoint_handler, void *) { return false; }
 void unprotect_checkpoint() {}
+bool set_checkpoint_page(unsigned, void *, checkpoint_handler, void *) { return false; }
+bool protect_checkpoint() { return false; }
+bool set_guard_page(unsigned, unsigned, void *, checkpoint_handler, void *) { return false; }
+bool protect_guard(unsigned) { return false; }
+void unprotect_guard(unsigned) {}
+void set_kick_handler(kick_handler, void *) {}
+bool kick(unsigned) { return false; }
+unsigned current_vcpu() { return 0; }
+void wake(unsigned) {}
 uint64_t guest_counter() { return 0; }
 uint64_t guest_counter_frequency() { return 0; }
 uint64_t host_thread_counter() { return 0; }
@@ -29,7 +40,17 @@ bool set_host_service(host_service id, host_service_handler h) {
 
 int call_host_service(host_service id, void *request) { return whp::call_host_service(static_cast<unsigned>(id), request); }
 unsigned stage1_va_bits() { return 47; }
+const host_memory::capabilities &host_capabilities() {
+    static constexpr host_memory::capabilities capabilities{
+        .resident = true, .isa = host_memory::instruction_set::x86_64,
+        .remap = host_memory::remap_cost::page_table_edit,
+        .ordering = host_memory::memory_ordering::tso_inherent,
+        .host_page_bytes = 4096, .granule_bytes = 4096, .address_bits = 47, .vcpus = 1,
+        .wake = true, .exception_reflection = true};
+    return capabilities;
+}
 bool set_tso_memory_model(bool enabled) { return enabled; }
+bool set_vcpu_count(unsigned count) { return count == 1; }
 extern "C" [[noreturn]] void el1_resume_fault_context(const fault_context *) { std::abort(); }
 bool set_linear_memory_backend(const linear_memory_backend *) { return false; }
 bool set_resident_memory_backend(const resident_memory_backend *) { return false; }
@@ -66,6 +87,7 @@ void note_progress() { whp::note_progress(); }
 #elif defined(EMUSYNE_HAS_KVM)
 #include "el1_host.h"
 #include "el1_profile.h"
+#include "helpers/host_memory/services.h"
 #include "kvm_runtime.h"
 #include <cstdlib>
 namespace el1 {
@@ -77,10 +99,20 @@ uint64_t timer_registers::get(unsigned) const { return 0; }
 void timer_registers::set(unsigned, uint64_t) const {}
 void set_timer_handler(timer_handler, void *) {}
 bool timer_registers::protect_checkpoint() const { return false; }
+bool timer_registers::protect_guard(unsigned) const { return false; }
 bool timer_registers::enter_in_place() const { return false; }
 void set_in_place_service(in_place_service, void *) {}
 bool set_checkpoint_page(void *, checkpoint_handler, void *) { return false; }
 void unprotect_checkpoint() {}
+bool set_checkpoint_page(unsigned, void *, checkpoint_handler, void *) { return false; }
+bool protect_checkpoint() { return false; }
+bool set_guard_page(unsigned, unsigned, void *, checkpoint_handler, void *) { return false; }
+bool protect_guard(unsigned) { return false; }
+void unprotect_guard(unsigned) {}
+void set_kick_handler(kick_handler, void *) {}
+bool kick(unsigned) { return false; }
+unsigned current_vcpu() { return 0; }
+void wake(unsigned) {}
 uint64_t guest_counter() { return 0; }
 uint64_t guest_counter_frequency() { return 0; }
 uint64_t host_thread_counter() { return 0; }
@@ -93,7 +125,17 @@ bool set_host_service(host_service id, host_service_handler h) {
 
 int call_host_service(host_service id, void *request) { return kvm::call_host_service(static_cast<unsigned>(id), request); }
 unsigned stage1_va_bits() { return 47; }
+const host_memory::capabilities &host_capabilities() {
+    static constexpr host_memory::capabilities capabilities{
+        .resident = true, .isa = host_memory::instruction_set::x86_64,
+        .remap = host_memory::remap_cost::page_table_edit,
+        .ordering = host_memory::memory_ordering::tso_inherent,
+        .host_page_bytes = 4096, .granule_bytes = 4096, .address_bits = 47, .vcpus = 1,
+        .process_mapping = true, .wake = true, .dirty_log = true, .exception_reflection = true};
+    return capabilities;
+}
 bool set_tso_memory_model(bool enabled) { return enabled; } // x86 is TSO
+bool set_vcpu_count(unsigned count) { return count == 1; }
 extern "C" [[noreturn]] void el1_resume_fault_context(const fault_context *) { std::abort(); }
 bool set_linear_memory_backend(const linear_memory_backend *) { return false; }
 bool set_resident_memory_backend(const resident_memory_backend *) { return false; }
@@ -121,7 +163,11 @@ void note_progress() {}
 #else
 #include "el1_host.h"
 #include "el1_profile.h"
+#include "helpers/host_memory/services.h"
 #include <cstdlib>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 namespace el1 {
 bool start_profile(const std::string &, uint32_t, uint32_t) { return false; }
 void stop_profile() {}
@@ -131,10 +177,20 @@ uint64_t timer_registers::get(unsigned) const { return 0; }
 void timer_registers::set(unsigned, uint64_t) const {}
 void set_timer_handler(timer_handler, void *) {}
 bool timer_registers::protect_checkpoint() const { return false; }
+bool timer_registers::protect_guard(unsigned) const { return false; }
 bool timer_registers::enter_in_place() const { return false; }
 void set_in_place_service(in_place_service, void *) {}
 bool set_checkpoint_page(void *, checkpoint_handler, void *) { return false; }
 void unprotect_checkpoint() {}
+bool set_checkpoint_page(unsigned, void *, checkpoint_handler, void *) { return false; }
+bool protect_checkpoint() { return false; }
+bool set_guard_page(unsigned, unsigned, void *, checkpoint_handler, void *) { return false; }
+bool protect_guard(unsigned) { return false; }
+void unprotect_guard(unsigned) {}
+void set_kick_handler(kick_handler, void *) {}
+bool kick(unsigned) { return false; }
+unsigned current_vcpu() { return 0; }
+void wake(unsigned) {}
 uint64_t guest_counter() { return 0; }
 uint64_t guest_counter_frequency() { return 0; }
 uint64_t host_thread_counter() { return 0; }
@@ -143,7 +199,36 @@ void unschedule_service_timer() {}
 bool set_host_service(host_service, host_service_handler) { return false; }
 int call_host_service(host_service, void *) { return -1; }
 unsigned stage1_va_bits() { return 0; }
+const host_memory::capabilities &host_capabilities() {
+#if defined(_WIN32)
+    constexpr uint32_t page = 4096;
+#else
+    const auto page = static_cast<uint32_t>(sysconf(_SC_PAGESIZE));
+#endif
+    static const host_memory::capabilities capabilities{
+#if defined(__aarch64__)
+        .isa = host_memory::instruction_set::aarch64,
+        .remap = host_memory::remap_cost::system_call,
+        .ordering = host_memory::memory_ordering::absent,
+#else
+        .isa = host_memory::instruction_set::x86_64,
+        .remap = host_memory::remap_cost::system_call,
+        .ordering = host_memory::memory_ordering::tso_inherent,
+#endif
+        .host_page_bytes = page, .granule_bytes = page, .vcpus = 1,
+#if defined(_WIN32)
+        .process_mapping = false,
+#else
+        .process_mapping = true,
+#endif
+#if (defined(__linux__) || defined(__ANDROID__)) && defined(__aarch64__)
+        .wake = true,
+#endif
+    };
+    return capabilities;
+}
 bool set_tso_memory_model(bool) { return false; }
+bool set_vcpu_count(unsigned count) { return count == 1; }
 extern "C" [[noreturn]] void el1_resume_fault_context(const fault_context *) { std::abort(); }
 bool set_linear_memory_backend(const linear_memory_backend *) { return false; }
 bool set_resident_memory_backend(const resident_memory_backend *) { return false; }
@@ -164,3 +249,15 @@ int enter(int (*)(void *), void *) { return -1; }
 void note_progress() {}
 } // namespace el1
 #endif
+
+#include <cstdio>
+#include <cstdlib>
+namespace el1 {
+// Not recorded on these hosts yet: an unclaimed fault in WHP's or KVM's run loop leaves a guest
+// mid-run the same way.
+const char *abandoned_reason() { return nullptr; }
+[[noreturn]] void leave(int status) {
+    std::fflush(stdout);
+    std::_Exit(status);
+}
+} // namespace el1

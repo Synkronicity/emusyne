@@ -3,38 +3,23 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include "../resident/fault_contexts.h"
 
 namespace kvm {
-// x86 encoding order.
-enum gpr_index : size_t { rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15 };
-struct alignas(16) fault_context {
-    static constexpr uint64_t divide_error = ~uint64_t{0};
-    static constexpr uint64_t general_protection = ~uint64_t{1};
-    static constexpr uint64_t debug_trap = ~uint64_t{2};
-    static constexpr uint64_t timer_interrupt = ~uint64_t{3};
-    static constexpr uint64_t wake_interrupt = ~uint64_t{4};
-    static constexpr uint64_t x87_error = ~uint64_t{5};
-    static constexpr uint64_t simd_error = ~uint64_t{6};
-    static constexpr uint64_t device_not_available = ~uint64_t{7};
-    std::array<uint64_t, 16> gpr{};
-    uint64_t pc{}, flags{}, error{}, address{};
-    alignas(16) std::array<unsigned char, 512> fxsave{};
-    std::array<unsigned char, 256> ymm_high{};
-    // CR0's low byte at fxsave[464], which FXSAVE and FXRSTOR leave alone.
-    void resume_ts(bool on) { fxsave[464] = on ? 8 : 0; }
-    // C's floating-point environment.
-    void use_c_floating_point() {
-        const uint16_t cw = 0x037F;
-        const uint32_t mxcsr = 0x1F80;
-        std::memcpy(fxsave.data(), &cw, sizeof cw);
-        std::memset(fxsave.data() + 2, 0, 4);
-        std::memcpy(fxsave.data() + 24, &mxcsr, sizeof mxcsr);
-    }
-};
-static_assert(sizeof(fault_context) == 928);
-static_assert(offsetof(fault_context, fxsave) == 160);
+using enum host_memory::x86_64_gpr;
+using fault_context = host_memory::x86_64_fault_context;
 // SysV keeps 128 bytes below RSP: the red zone.
 constexpr uint64_t red_zone_bytes = 128;
+// The faulting code continues in fn(argument) on its own stack, with C's floating point and
+// CR0.TS clear; SysV's red zone left whole.
+template<class T>
+inline void resume_in_c(fault_context &context, T *argument, void (*fn)(T *)) {
+    context.use_c_floating_point();
+    context.gpr[rdi] = reinterpret_cast<uint64_t>(argument);
+    context.resume_ts(false);
+    context.pc = reinterpret_cast<uint64_t>(fn);
+    context.gpr[rsp] = ((context.gpr[rsp] - red_zone_bytes - 48) & ~uint64_t{15}) - 8;
+}
 
 using fault_handler = bool (*)(void *, fault_context &);
 struct host_service_handler {
@@ -92,13 +77,29 @@ struct timer_registers {
     uint64_t get(unsigned n) const;
     void set(unsigned n, uint64_t value) const;
     bool protect_checkpoint() const;
+    bool protect_guard(unsigned index) const;
 };
 using timer_handler = uint64_t (*)(void *opaque, uint64_t pc, uint64_t counter,
                                    const timer_registers &registers);
 bool set_timer_handler(timer_handler handler, void *opaque);
 using checkpoint_handler = bool (*)(void *opaque, uint64_t address, fault_context &context);
+// A vCPU's guard pages, as el1's (one VP here: vCPU 0's): up to guard_pages, each with its own
+// handler and opaque; index 0 is the checkpoint, and the calls named for the checkpoint are index
+// 0's. A store to one, once protected, faults to its handler, given the fault address and a
+// context it may change. The runtime keeps only each page's address: the caller places the page
+// (x86 right before its CPU state), so a check stays one store at a fixed offset from the state
+// pointer. Registering a page opens the one it replaces.
+constexpr unsigned guard_pages = 4;
+bool set_guard_page(unsigned vcpu, unsigned index, void *page, checkpoint_handler handler, void *opaque);
+bool set_checkpoint_page(unsigned vcpu, void *page, checkpoint_handler handler, void *opaque);
 bool set_checkpoint_page(void *page, checkpoint_handler handler, void *opaque);
+// From guest code, or from the timer handler (timer_registers::protect_guard).
+bool protect_guard(unsigned index);
+bool protect_checkpoint();
+void unprotect_guard(unsigned index);
 void unprotect_checkpoint();
+// One VP: 0.
+unsigned current_vcpu();
 uint64_t guest_counter();
 uint64_t guest_counter_frequency();
 void host_wait_for_change(const volatile uint64_t *word, uint64_t seen, uint32_t us);

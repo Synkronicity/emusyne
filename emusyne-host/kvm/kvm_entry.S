@@ -67,13 +67,29 @@ kvm_spurious_interrupt:
 
 .global kvm_checkpoint_flush
 kvm_checkpoint_flush:
+    /* Invalidates the guard pages in kvm_guard_flush (0: none; four, guard_pages), then resumes
+       at kvm_checkpoint_return. Every register and flag is kept (JRCXZ sets none); the red zone
+       is stepped over. */
     lea rsp, [rsp - 128]
-    push rax
-    mov rax, qword ptr [rip + kvm_checkpoint_va]
-    invlpg byte ptr [rax]
-    pop rax
+    push rcx
+    mov rcx, qword ptr [rip + kvm_guard_flush]
+    jrcxz 1f
+    invlpg byte ptr [rcx]
+1:  mov rcx, qword ptr [rip + kvm_guard_flush + 8]
+    jrcxz 2f
+    invlpg byte ptr [rcx]
+2:  mov rcx, qword ptr [rip + kvm_guard_flush + 16]
+    jrcxz 3f
+    invlpg byte ptr [rcx]
+3:  mov rcx, qword ptr [rip + kvm_guard_flush + 24]
+    jrcxz 4f
+    invlpg byte ptr [rcx]
+4:
+    pop rcx
     lea rsp, [rsp + 128]
     jmp qword ptr [rip + kvm_checkpoint_return]
+.global kvm_checkpoint_flush_end
+kvm_checkpoint_flush_end:
 
 .global kvm_divide_error
 kvm_divide_error:

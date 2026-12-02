@@ -14,6 +14,8 @@ bool checkpoint(const char *event);
 bool record(const char *kind, uint64_t host, uint64_t ipa, size_t bytes, uint64_t flags);
 #endif
 bool shared_identity_range(uint64_t address, size_t bytes, bool writable);
+// Every byte of the range has a stage-2 binding with at least these permissions, whatever its backing.
+bool bound(uint64_t ipa, size_t bytes, hv_memory_flags_t needed);
 // The VM destroyed: its stage-2 bindings go.
 void reset();
 hv_return_t map(void *host, uint64_t ipa, size_t bytes, hv_memory_flags_t flags,

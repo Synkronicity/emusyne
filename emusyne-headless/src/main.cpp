@@ -7,6 +7,7 @@
 #endif
 
 #include "headless.h"
+#include "el1_host.h"
 #include "helpers/build_info.h"
 #include "qcow2_host.h"
 #include "sparse_container.h"
@@ -128,12 +129,15 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "--el1 and --legacy are mutually exclusive\n");
         return 1;
     }
-    const bool use_el1 = explicit_el1 || (el1::default_execution_el1 && !request_legacy);
+    const bool use_el1 = explicit_el1 || (el1::default_resident() && !request_legacy);
     if (!el1::allow_execution_mode(!use_el1)) return 1;
 #if defined(JSM_VULKAN) && EMUSYNE_HAS_CORE(dreamcast)
-    for (i32 i = 1; i < argc; i++)
-        if (!strcmp(argv[i], "--hw-render") || !strcmp(argv[i], "--hw-every"))
-            return dc_gpu_main(argc, argv, use_el1 && el1::dc_resident_ready);
+    for (i32 i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--hw-render") && strcmp(argv[i], "--hw-every")) continue;
+        const i32 status = dc_gpu_main(argc, argv, use_el1 && el1::dreamcast_resident());
+        if (el1::abandoned_reason()) el1::leave(status); // exit()'s handlers may wait on its locks
+        return status;
+    }
 #endif
 #if !defined(_WIN32) && !(defined(__ANDROID__) && __ANDROID_API__ < 33) // bionic has backtrace() from API 33
     std::set_terminate([] {
@@ -150,5 +154,7 @@ int main(int argc, char **argv)
     run_config cfg;
     if (const std::optional<i32> exit_code = parse_command_line(argc, argv, use_el1, cfg)) return *exit_code;
 
-    return run_game(cfg);
+    const i32 status = run_game(cfg);
+    if (el1::abandoned_reason()) el1::leave(status); // exit()'s handlers may wait on its locks
+    return status;
 }

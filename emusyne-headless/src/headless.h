@@ -159,7 +159,7 @@ struct run_config {
     std::string opt_rom;
     std::string share_dir;
     bool no_render = false;
-    bool el1 = ::el1::default_execution_el1;
+    bool el1 = ::el1::default_resident();
     bool pc_dynamic = false, pc_dynamic_paced = false;
     bool xbox_dynamic = false;
     bool xbox_dynamic_paced = false;

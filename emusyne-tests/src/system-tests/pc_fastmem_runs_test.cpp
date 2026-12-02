@@ -1,4 +1,4 @@
-#include "component/cpu/x86/host_mmu/runs.h"
+#include "helpers/host_memory/runs.h"
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -22,7 +22,7 @@ int main() {
         std::array<uint8_t, size> expected{}, actual{};
         for (size_t n = 0; n < count; ++n) expected[pages[n]] = flags[pages[n]] & 3;
         bool good = true;
-        X86::host_mmu::detail::protection_runs(pages.data(), count, flags.data(),
+        host_memory::protection_runs(pages.data(), count, flags.data(),
             [&](uint64_t first, uint64_t count, uint8_t mask) {
                 if (!count || first+count > size || !mask || mask > 3) { good = false; return; }
                 for (uint64_t page = first; page < first+count; ++page) {
@@ -40,7 +40,7 @@ int main() {
     std::sort(pages.begin(), pages.end());
     flags.fill(3);
     unsigned calls = 0;
-    X86::host_mmu::detail::protection_runs(pages.data(), size, flags.data(),
+    host_memory::protection_runs(pages.data(), size, flags.data(),
         [&](uint64_t first, uint64_t count, uint8_t mask) {
             if (first != 0 || count != size || mask != 3) calls += 100;
             ++calls;

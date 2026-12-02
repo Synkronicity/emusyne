@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include "../resident/host_service_ids.h"
 #ifdef interface
 #undef interface
 #endif
@@ -14,6 +15,7 @@
 #include "whp_runtime.h"
 #include "whp_code_memory.h"
 #include "x86_resident.h"
+#include "x86_resident_timing.h"
 #include "component/cpu/x86/native/common/code_allocator.h"
 #include "component/cpu/x86/host_mmu/win32.h"
 #include "component/cpu/x86/host_mmu/host_mmu.h"
@@ -21,6 +23,7 @@
 #include "helpers/ram_write_log.h"
 #include <algorithm>
 #include <array>
+#include <span>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -33,10 +36,11 @@ using el1::x86_resident::alias_bytes;
 using el1::x86_resident::alias_capacity;
 using el1::x86_resident::file_span;
 using el1::x86_resident::alias_span;
-using el1::x86_resident::release_aliases;
 struct adapter {
     std::array<file_span, 8> files{};
     size_t files_used{};
+    bool add_file(const file_span &f);
+    std::span<const file_span> file_list() const { return {files.data(), files_used}; }
     uint8_t *alias_pool{};
     std::array<alias_span, alias_capacity> aliases{};
     size_t aliases_used{};
@@ -47,11 +51,20 @@ struct adapter {
 } state;
 void *ram_backing{};
 size_t ram_backing_bytes{};
+bool adapter::add_file(const file_span &f) {
+    if (files_used == files.size()) return false;
+    files[files_used++] = f;
+    if (f.offset == 0) {
+        ram_backing = f.host;
+        ram_backing_bytes = f.bytes;
+    }
+    return true;
+}
 bool ram_write_log_attached{};
 uint64_t ram_write_log_entries{};
 
 struct reserve_request { size_t bytes; void *result; void *at{}; };
-constexpr unsigned reserve_service = 15;
+constexpr unsigned reserve_service = host_memory::service_id::reserve;
 int host_reserve(void *, void *request) noexcept {
     auto &r = *static_cast<reserve_request *>(request);
     r.result = VirtualAlloc(r.at, r.bytes, MEM_RESERVE, PAGE_NOACCESS);
@@ -70,7 +83,7 @@ void *reserve_window_at(size_t bytes, void *at) {
 void *reserve_window(size_t bytes) { return reserve_window_at(bytes, nullptr); }
 
 struct backing_commit_request { void *address; size_t bytes; };
-constexpr unsigned backing_commit_service = 21;
+constexpr unsigned backing_commit_service = host_memory::service_id::backing_commit;
 int host_commit_backing(void *, void *request) noexcept {
     const auto &r = *static_cast<backing_commit_request *>(request);
     return X86::host_mmu::win32::commit(r.address, r.bytes);
@@ -82,158 +95,56 @@ int commit_backing(void *, void *address, size_t bytes) {
                       : host_commit_backing(nullptr, &request);
 }
 
-bool backing(void *opaque, int fd, uint64_t offset, void *address, size_t bytes) {
-    auto &s = *static_cast<adapter *>(opaque);
-    if (!add_memory(address, bytes, true)) {
-        std::fprintf(stderr, "[whp-pc] cannot register backing %p + %zu (fd=%d offset=%llu)\n",
-                     address, bytes, fd, static_cast<unsigned long long>(offset));
-        return false;
+struct whp_verbs {
+    static constexpr const char *tag = "[whp-pc]";
+    static constexpr auto guest_counter = &whp::guest_counter;
+    static constexpr auto schedule_service_timer = &whp::schedule_service_timer;
+    static constexpr auto unschedule_service_timer = &whp::unschedule_service_timer;
+    static constexpr auto wait_until = &whp::wait_until;
+    static constexpr auto unprotect_checkpoint = &whp::unprotect_checkpoint;
+    static constexpr auto resident_schedule_service_timer = &whp::resident_schedule_service_timer;
+    static constexpr auto resident_unschedule_service_timer = &whp::resident_unschedule_service_timer;
+    static constexpr auto resident_wait_until = &whp::resident_wait_until;
+    static constexpr auto resident_halt_until_event = &whp::resident_halt_until_event;
+    static constexpr auto request_resident_wake = &whp::request_resident_wake;
+    static bool resident() { return whp::resident(); }
+    static bool register_backing(void *address, size_t bytes) { return add_memory(address, bytes, true); }
+    static bool register_window(void *address, size_t bytes) {
+        return unmap_memory(reinterpret_cast<uint64_t>(address), bytes);
     }
-    if (s.files_used == s.files.size()) return false;
-    s.files[s.files_used++] = {fd, offset, static_cast<uint8_t *>(address), bytes};
-    if (offset == 0) {
-        ram_backing = address;
-        ram_backing_bytes = bytes;
+    static bool register_reserved(void *address, size_t bytes) {
+        return unmap_memory(reinterpret_cast<uint64_t>(address), bytes);
     }
-    return true;
-}
+    static void *reserve(size_t bytes) { return reserve_window(bytes); }
+    static void *reserve_at(size_t bytes, void *at) { return reserve_window_at(bytes, at); }
+    static bool map(uint64_t va, const void *host, size_t bytes, bool writable) {
+        return map_memory(va, host, bytes, writable);
+    }
+    static bool protect(uint64_t va, size_t bytes, bool readable, bool writable) {
+        return protect_memory(va, bytes, readable, writable);
+    }
+    static bool unmap(uint64_t va, size_t bytes) { return unmap_memory(va, bytes); }
+};
+using mapper = el1::x86_resident::mappings<whp_verbs, adapter>;
 
-bool window(void *, void *address, size_t bytes) {
-    if (unmap_memory(reinterpret_cast<uint64_t>(address), bytes)) return true;
-    std::fprintf(stderr, "[whp-pc] cannot register window %p + %zu\n", address, bytes);
-    return false;
+[[noreturn, gnu::always_inline]] inline void resume_fault(const fault_context *context) { whp_resume_fault_context(context); }
+// Stops the VM: the run loop reports a fault no one claimed.
+[[noreturn]] inline void fault_fatal(fault_context &) {
+    asm volatile("outb %%al, $0xEA; ud2" ::: "memory");
+    __builtin_unreachable();
 }
-
-int unmap(void *opaque, void *pointer, size_t bytes) {
-    auto &s = *static_cast<adapter *>(opaque);
-    const auto address = reinterpret_cast<uint64_t>(pointer);
-    if (!unmap_memory(address, bytes)) return -1;
-    release_aliases(s, address, bytes);
-    return 0;
-}
-
-int protect(void *, void *address, size_t bytes, int prot) {
-    return protect_memory(reinterpret_cast<uint64_t>(address), bytes,
-                                    prot & PROT_READ, prot & PROT_WRITE) ? 0 : -1;
-}
-
-void *map(void *opaque, void *pointer, size_t bytes, int prot, int flags,
-           int fd, uint64_t offset) {
-    auto &s = *static_cast<adapter *>(opaque);
-    const auto address = reinterpret_cast<uint64_t>(pointer);
-    if (!(flags & MAP_FIXED)) {
-        if (pointer || fd >= 0 || prot != PROT_NONE) return MAP_FAILED;
-        void *reserved = reserve_window(bytes);
-        if (reserved == MAP_FAILED) return reserved;
-        if (!unmap_memory(reinterpret_cast<uint64_t>(reserved), bytes)) {
-            std::fprintf(stderr, "[whp-pc] unsupported context VA reservation %p + %zu\n",
-                         reserved, bytes);
-            std::abort();
-        }
-        return reserved;
-    }
-    if (prot == PROT_NONE) return unmap(opaque, pointer, bytes) ? MAP_FAILED : pointer;
-    if (fd >= 0) {
-        for (size_t n = 0; n < s.files_used; ++n) {
-            const auto &f = s.files[n];
-            if (f.fd != fd || offset < f.offset || offset - f.offset >= f.bytes ||
-                bytes > f.bytes - (offset - f.offset)) continue;
-            if (!map_memory(address, f.host + (offset - f.offset), bytes,
-                                      prot & PROT_WRITE)) return MAP_FAILED;
-            release_aliases(s, address, bytes);
-            return pointer;
-        }
-        return MAP_FAILED;
-    }
-    if (!(flags & MAP_ANON) || bytes != alias_bytes || prot != (PROT_READ | PROT_WRITE))
-        return MAP_FAILED;
-    if (unmap(opaque, pointer, bytes) || !s.free_count) return MAP_FAILED;
-    const auto slot = s.free_slots[--s.free_count];
-    if (!map_memory(address, s.alias_pool + slot * alias_bytes, bytes, true)) {
-        s.free_slots[s.free_count++] = slot;
-        return MAP_FAILED;
-    }
-    auto where = std::lower_bound(s.aliases.begin(), s.aliases.begin() + s.aliases_used,
-        address, [](const alias_span &a, uint64_t va) { return a.address < va; });
-    const size_t index = static_cast<size_t>(where - s.aliases.begin());
-    std::memmove(s.aliases.data() + index + 1, s.aliases.data() + index,
-                 (s.aliases_used - index) * sizeof(alias_span));
-    s.aliases[index] = {address, slot, 0xff};
-    s.aliases_used++;
-    return pointer;
-}
-
-[[noreturn]] void fault_continuation(adapter *s) {
-    fault_context saved = s->pending;
-    const uint64_t address = s->pending_address;
-    // FXSAVE stores each XMM lane at offset 160 with a 16-byte stride.
-    uint64_t xmm_low[16];
-    for (size_t n = 0; n < 16; ++n)
-        std::memcpy(&xmm_low[n], saved.fxsave.data() + 160 + 16 * n, sizeof(uint64_t));
-    if (saved.error < 0x10000 && DSP56300::JIT::handle_window_fault(address, saved.gpr.data(), saved.pc))
-        whp_resume_fault_context(&saved);
-    // #NM, real CR0.TS.
-    if (saved.error == fault_context::device_not_available) {
-        if (!x86_guest_ts || !code_memory::contains(saved.pc, 4)) {
-            saved.resume_ts(false);
-            whp_resume_fault_context(&saved);
-        }
-        (void)X86::host_mmu::handle_resident_device_unavailable(saved.pc, saved.gpr.data(), xmm_low, &saved.flags, saved.fxsave.data());
-        saved.flags |= 0x100;
-        saved.resume_ts(false);
-        whp_resume_fault_context(&saved);
-    }
-    if (saved.error == fault_context::fpu_guard) {
-        (void)X86::host_mmu::handle_resident_device_unavailable(saved.pc, saved.gpr.data(), xmm_low, &saved.flags,
-                                                                saved.fxsave.data());
-        std::fprintf(stderr, "[whp] FPU guard store at %llx: no guest FPU instruction claims it\n",
-                     static_cast<unsigned long long>(saved.pc));
-        std::fflush(stderr);
-        asm volatile("outb %%al, $0xEA; ud2" ::: "memory");
-        __builtin_unreachable();
-    }
-    // TF in the trapped flags is that step ending.
-    const bool stepped = saved.error == fault_context::debug_trap && (saved.flags & 0x100);
-    if (stepped) {
-        saved.flags &= ~uint64_t{0x100};
-        saved.resume_ts(true);
-    }
-    const bool handled = saved.error == fault_context::divide_error
-        ? X86::host_mmu::handle_resident_divide_error(saved.pc, saved.gpr.data(), xmm_low,
-                                                   &saved.flags, saved.fxsave.data())
-        : saved.error == fault_context::general_protection
-        ? X86::host_mmu::handle_resident_alignment_error(saved.pc, saved.gpr.data(), xmm_low,
-                                                      &saved.flags, saved.fxsave.data())
-        : saved.error == fault_context::debug_trap
-        ? stepped | X86::host_mmu::handle_resident_debug_trap(saved.pc, saved.gpr.data(), &saved.pc)
-        : saved.error == fault_context::x87_error || saved.error == fault_context::simd_error
-        ? X86::host_mmu::handle_resident_fp_error(saved.error == fault_context::x87_error ? 16 : 19, saved.pc,
-                                                saved.gpr.data(), xmm_low, &saved.flags, saved.fxsave.data())
-        : X86::host_mmu::handle_resident_fault(address, saved.gpr.data(), saved.pc,
-                                             xmm_low, &saved.pc, &saved.flags, saved.fxsave.data(),
-                                             saved.error);
-    const bool page_fault = saved.error < 0x10000;
-    const bool zero_view = X86::host_zero_base && address < (uint64_t{64} << 30);
-    if (!handled && page_fault && !(saved.error & 1) && !zero_view && fill_memory(address))
-        whp_resume_fault_context(&saved);
-    if (!handled) {
-        asm volatile("outb %%al, $0xEA; ud2" ::: "memory");
-        __builtin_unreachable();
-    }
-    whp_resume_fault_context(&saved);
-}
+constexpr bool fpu_guard_faults = true;
+inline void note_nm_from_c() {}
+inline void note_nm_from_para() {}
+inline void note_nm_own(uint64_t) {}
+#include "x86_resident_faults.inc"
 
 bool fault(void *opaque, fault_context &context) {
     auto &s = *static_cast<adapter *>(opaque);
     s.pending = context;
     s.pending_address = context.address;
     context.flags &= ~(uint64_t{1} << 10 | uint64_t{1} << 8); // DF, and TF
-    context.use_c_floating_point();
-    context.gpr[rcx] = reinterpret_cast<uint64_t>(&s);
-    context.resume_ts(false);
-    context.pc = reinterpret_cast<uint64_t>(&fault_continuation);
-    // Leave room for a normal Win64 entry and its caller-owned shadow space.
-    context.gpr[rsp] = ((context.gpr[rsp] - 48) & ~uint64_t{15}) - 8;
+    resume_in_c(context, &s, &fault_continuation);
     return true;
 }
 }
@@ -315,11 +226,7 @@ bool cpu_fault(void *opaque, fault_context &context) {
     auto &s = *static_cast<cpu_continuation *>(opaque);
     s.pending = context;
     context.flags &= ~(uint64_t{1} << 10 | uint64_t{1} << 8); // DF, and TF
-    context.use_c_floating_point();
-    context.gpr[rcx] = reinterpret_cast<uint64_t>(&s);
-    context.resume_ts(false);
-    context.pc = reinterpret_cast<uint64_t>(&cpu_fault_continuation);
-    context.gpr[rsp] = ((context.gpr[rsp] - 48) & ~uint64_t{15}) - 8;
+    resume_in_c(context, &s, &cpu_fault_continuation);
     return true;
 }
 }
@@ -339,23 +246,15 @@ bool install_pc_memory() {
         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     if (!state.alias_pool ||
         !add_memory(state.alias_pool, alias_bytes * alias_capacity, true)) return false;
-    for (size_t n = 0; n < alias_capacity; n++) state.free_slots[n] = static_cast<uint16_t>(n);
-    state.free_count = alias_capacity;
+    el1::x86_resident::free_every_alias_slot(state);
     if (!set_fault_handler(&state, &fault)) return false;
-    DSP56300::JIT::install_window_backend({
-        [] { return resident(); },
-        [](size_t bytes, void *at) -> void * {
-            void *reserved = reserve_window_at(bytes, at);
-            if (reserved == MAP_FAILED || !unmap_memory(reinterpret_cast<uint64_t>(reserved), bytes)) return nullptr;
-            return reserved;
-        },
-        [](uint64_t va, const void *backing, size_t bytes) { return map_memory(va, backing, bytes, true); },
-        [](uint64_t va, size_t bytes) { return unmap_memory(va, bytes); }});
+    DSP56300::JIT::install_window_backend(el1::x86_resident::dsp_window<whp_verbs>());
     if (!set_shared_pages_out(X86::host_zero_base))
         std::fprintf(stderr, "[whp] the host's shared pages could not leave the VM: the guest's pages"
                              " at 7ffe0000 and 7ffe8000 read the host's\n");
     const X86::host_mmu::mapping_backend mappings{
-        &state, &backing, &window, &map, &protect, &unmap, &commit_backing};
+        &state, &mapper::backing, &mapper::window, &mapper::map, &mapper::protect, &mapper::unmap,
+        &commit_backing};
     const bool installed = X86::host_mmu::install_mapping_backend(mappings);
     X86::native_recovery::divide_error_ready = installed;
     X86::native_recovery::alignment_error_ready = installed;
@@ -408,92 +307,11 @@ bool register_xbox_media(XBOX::core &) {
 }
 
 namespace {
-PC::core *dynamic_pc{};
-uint64_t dynamic_timer(void *opaque, uint64_t pc, uint64_t counter, const timer_registers &registers) {
-    auto *core = static_cast<PC::core *>(opaque);
-    return core->dynamic_timer_interrupt(pc, counter, code_memory::contains(pc, 4), registers);
-}
-
-bool dynamic_checkpoint(void *opaque, uint64_t address, fault_context &context) {
-    auto *core = static_cast<PC::core *>(opaque);
-    const auto page = reinterpret_cast<uint64_t>(core->cpu.checkpoint_page());
-    core->dynamic_service.checkpoints++;
-    const auto offset = static_cast<u32>(address - page);
-    const auto *code = reinterpret_cast<const uint8_t *>(context.pc);
-    if (offset == X86::dynamic_exit_checkpoint_offset) {
-        // mov [r15-40],r13; jmp rel32
-        if (code[0] != 0x4d || code[1] != 0x89 || code[2] != 0x6f || code[3] != 0xd8 ||
-            code[4] != 0xe9) return false;
-        context.pc += 9;
-    } else {
-#if EMUSYNE_HAS_CORE(pc)
-        core->cpu.visit([&](auto &cpu) {
-            cpu.dynamic_checkpoint(offset, context.pc, context.gpr.data());
-        });
-#else
-        return false;
-#endif
-    }
-    unprotect_checkpoint();
-    return true;
-}
+#include "x86_resident_pc_dynamic.inc"
 }
 
 namespace {
-XBOX::core *dynamic_xbox{};
-fault_context rep_stop_pending{};
-uint64_t rep_stops{};
-[[noreturn]] void rep_stop_continuation(XBOX::core *xbox) {
-    fault_context saved = rep_stop_pending;
-    uint64_t xmm_low[16];
-    for (size_t n = 0; n < 16; ++n)
-        std::memcpy(&xmm_low[n], saved.fxsave.data() + 160 + 16 * n, sizeof(uint64_t));
-    xbox->cpu.native_rep_stop(saved.gpr.data(), saved.pc, xmm_low, &saved.flags, saved.fxsave.data());
-}
-
-uint64_t xbox_dynamic_timer(void *opaque, uint64_t pc, uint64_t counter, const timer_registers &registers) {
-    auto *xbox = static_cast<XBOX::core *>(opaque);
-    const bool generated = code_memory::contains(pc, 4);
-    const bool guest = generated && registers.context && xbox->cpu.native_guest_code(pc);
-    const uint64_t next = xbox->dynamic_timer_interrupt(pc, counter, generated, registers, guest);
-    // A real CPU takes an interrupt inside a REP, between its iterations; the REP resumes at its EIP.
-    if (next && xbox->dynamic.timer_stop && generated && registers.context &&
-        xbox->cpu.native_rep_stop_site(pc)) {
-        fault_context &context = *registers.context;
-        rep_stop_pending = context;
-        context.flags &= ~(uint64_t{1} << 10);
-        context.use_c_floating_point();
-        context.gpr[rcx] = reinterpret_cast<uint64_t>(xbox);
-        context.resume_ts(false);
-        context.pc = reinterpret_cast<uint64_t>(&rep_stop_continuation);
-        context.gpr[rsp] = ((context.gpr[rsp] - 48) & ~uint64_t{15}) - 8;
-        rep_stops++;
-        return 0;
-    }
-    return next;
-}
-
-uint64_t xbox_renderer_wake(void *opaque, uint64_t pc, uint64_t counter, const timer_registers &registers) {
-    auto *xbox = static_cast<XBOX::core *>(opaque);
-    const bool guest = code_memory::contains(pc, 4) && registers.context && xbox->cpu.native_guest_code(pc);
-    if (!xbox->dynamic_renderer_woke(guest)) return 0;
-    return xbox_dynamic_timer(opaque, pc, counter, registers);
-}
-
-bool xbox_dynamic_checkpoint(void *opaque, uint64_t address, fault_context &context) {
-    auto *xbox = static_cast<XBOX::core *>(opaque);
-    const auto offset = static_cast<u32>(address - reinterpret_cast<uint64_t>(xbox->checkpoint_page()));
-    if (offset == X86::dynamic_exit_checkpoint_offset) {
-        // mov [r15-40],r13; jmp rel32
-        const auto *code = reinterpret_cast<const uint8_t *>(context.pc);
-        if (code[0] != 0x4d || code[1] != 0x89 || code[2] != 0x6f || code[3] != 0xd8 ||
-            code[4] != 0xe9) return false;
-        xbox->dynamic.checkpoints++;
-        context.pc += 9;
-    } else xbox->dynamic_checkpoint(offset, context.pc, context.gpr.data());
-    unprotect_checkpoint();
-    return true;
-}
+#include "x86_resident_xbox_dynamic.inc"
 }
 
 bool install_xbox_dynamic(XBOX::core *xbox) {
@@ -516,18 +334,7 @@ bool install_xbox_dynamic(XBOX::core *xbox) {
     }
     const uint64_t hz = guest_counter_frequency();
     auto &host = xbox->dynamic.host;
-    host.counter = &guest_counter;
-    host.counter_hz = hz;
-    host.arm = &resident_schedule_service_timer;
-    host.disarm = &resident_unschedule_service_timer;
-    host.wait_until = &resident_wait_until;
-    host.halt_until_event = &resident_halt_until_event;
-    host.unprotect_checkpoint = &unprotect_checkpoint;
-    host.watchdog_ticks = std::max<uint64_t>(1, hz / 50'000);
-    // The local APIC's one-shot floor: ~100 us.
-    host.hold_spin_ticks = hz * 150 / 1'000'000;
-    host.lazy_unschedule = true;
-    host.wake = &request_resident_wake;
+    el1::x86_resident::fill_resident_timer<whp_verbs>(host, hz);
     dynamic_xbox = xbox;
     xbox->set_apu_thread_host([](const volatile u64 *word, u64 seen, u32 us) { host_wait_for_change(word, seen, us); },
                               nullptr, &resident_nap);
@@ -557,14 +364,7 @@ bool install_pc_dynamic(PC::core *pc) {
     }
     const uint64_t hz = guest_counter_frequency();
     auto &host = pc->clock.host;
-    host.counter = &guest_counter;
-    host.counter_hz = hz;
-    host.arm = &schedule_service_timer;
-    host.disarm = &unschedule_service_timer;
-    host.wait_until = &wait_until;
-    host.unprotect_checkpoint = &unprotect_checkpoint;
-    host.watchdog_ticks = std::max<uint64_t>(1, hz / 50'000);
-    host.hold_spin_ticks = hz * 150 / 1'000'000;
+    el1::x86_resident::fill_dynamic_timer<whp_verbs>(host, hz);
     pc->cpu.visit([](auto &cpu) { cpu.dynamic_poll_target = service_timer_target(); });
     dynamic_pc = pc;
     pc->dynamic_host_ready = true;
