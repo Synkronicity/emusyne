@@ -1928,6 +1928,9 @@ i32 implied_option_default(const AppSettings &settings, const char *core_key, js
     const bool few_cores = false;
 #endif
     if (!strcmp(key, "render_scale")) return deck || few_cores ? 0 : 99;
+#if defined(__ANDROID__)
+    if (!strcmp(key, "xbox_fast_sse")) return 1;
+#endif
     if (deck && !strcmp(key, "xbox_hd_modes")) return 3; // 720p: 480p and 720p
     if (deck && !strcmp(key, "xbox_av_pack")) return 2; // hdtv: component, optical out
     if (!five_one_wanted(settings, core_key, kind)) return fallback;

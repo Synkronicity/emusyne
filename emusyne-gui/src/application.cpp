@@ -11065,6 +11065,9 @@ full_system* imgui_emusyne_app::create_fsys()
 {
     auto *f = new full_system();
     f->runtime_config = pc_runtime_override;
+#if defined(__ANDROID__)
+    if (!f->runtime_config.xbox_honest_fences) f->runtime_config.xbox_run_ahead_fences = true;
+#endif
     f->voice = &voice;
     f->platform_setup(device); // 'device' is the vk_context* here; propagates it to my_texture setup
     return f;
