@@ -1038,6 +1038,21 @@ bool NVxx_renderer::setup(vk_context *context) {
     if (ctx->props.vendorID != 0x5143 && raw_pipeline) raw_fetch = 2;
 #endif
     if (const char *value = test_env("NVXX_RAW_FETCH")) raw_fetch = std::clamp(std::atoi(value), 0, 2);
+    if (ctx->props.vendorID == 0x5143) {
+        // Qualcomm's shader compiler E031.41 (an Adreno 740 phone's, 11/28/25) crashes building some
+        // specialized pipelines; E031.50 builds them. Before E031.50 the generic pipelines draw alone.
+        VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
+        vkGetPhysicalDeviceProperties2(ctx->phys, &properties);
+        unsigned major = 0, minor = 0;
+        if (const char *compiler = std::strstr(driver.driverInfo, "Compiler Version: E");
+            compiler && std::sscanf(compiler, "Compiler Version: E%u.%u", &major, &minor) == 2 &&
+            (major < 31 || (major == 31 && minor < 50))) {
+            specializing = false;
+            std::fprintf(stderr, "NVxx_renderer: Qualcomm shader compiler E%03u.%02u: the generic pipelines only\n",
+                         major, minor);
+        }
+    }
     if (const char *value = test_env("NVXX_SPECIALIZE")) specializing = std::atoi(value) != 0;
     fold_key_modes = ctx->props.vendorID != 0x5143; // Qualcomm
     if (ctx->props.vendorID == 0x5143) transform_slots_max = 32;
