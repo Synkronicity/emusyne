@@ -344,6 +344,7 @@ i32 inspect_vertices(i32 argc, char **argv);
 i32 inspect_geometry(i32 argc, char **argv);
 i32 inspect_pick(i32 argc, char **argv);
 i32 inspect_replay(i32 argc, char **argv);
+i32 inspect_replay_many(i32 argc, char **argv);
 #endif
 
 void usage(const char *argv0);

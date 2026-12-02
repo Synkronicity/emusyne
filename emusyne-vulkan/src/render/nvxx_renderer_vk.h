@@ -819,6 +819,7 @@ private:
                          VkImageView view, VkExtent2D extent, bool argb, bool y16 = false, u32 x = 0, u32 y = 0);
     void take_zeta_colour(VkCommandBuffer command, gpu_surface &target);
     void find_zeta_pairs();
+    [[nodiscard]] bool zeta_pairs_with(const depth_target &depth, const gpu_surface &colour) const;
     VkImageView zeta_colour_view(depth_target &depth, u32 color);
     VkImageView surface_sample_view(gpu_surface &surface, u32 color);
     VkImageView sample_copy_view(VkCommandBuffer command, gpu_surface &surface, u32 color, bool signed_channels,
