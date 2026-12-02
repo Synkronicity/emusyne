@@ -191,8 +191,7 @@ void core::reset() {
     ++xlat_epoch;
     mapping_changes = 0;
     hid6_seen = 0;
-    xenos_gpu.ram = ram;
-    xenos_gpu.ram_size = RAM_SIZE;
+    xenos_gpu.connect(ram, RAM_SIZE);
     xenos_gpu.frame_cycles = CYCLES_PER_FRAME;
     boot_stand_in();
 }
@@ -357,6 +356,12 @@ void core::run_cpu(u64 budget) {
             audio.advance(machine_cycles, audio_memory());
             audio_interrupt();
             seed_retail_xex_key();
+            // A command processor ring held by a WAIT_REG_MEM tries again.
+            char why[200];
+            if (!xenos_gpu.tick(machine_cycles, why, sizeof why)) {
+                cpu().stop("%s", why);
+                break;
+            }
         }
         // XBOX360_STOP_AT=N stops the machine once N machine cycles have passed, for its report.
         if (stop_at && machine_cycles >= stop_at) {

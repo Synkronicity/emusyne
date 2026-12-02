@@ -6,6 +6,7 @@
 
 #include "helpers/int.h"
 #include "xbox360_bar_registers.h"
+#include "xenos_cp.h"
 
 // Xenos's registers behind PCI 0:2.0's BAR0 (CB: 0xE4000000). Most are kept as written (see
 // xbox360_bar_registers.h). The memory controller's readback is modelled: CB 8192's board-init script
@@ -65,6 +66,20 @@ struct core {
     std::array<u32, (DISPLAY_END - DISPLAY_BASE) / 4> display{};
     std::array<bool, (DISPLAY_END - DISPLAY_BASE) / 4> display_written{};
 
+    // The command processor (xenos_cp.h): its registers in BAR0 go to it, and its writes to the
+    // display block come back here (board_register).
+    XENOS::core cp;
+    // RAM for the command processor, once the board has it.
+    void connect(u8 *memory, u64 bytes);
+    // A held ring tried again: each millisecond.
+    bool tick(u64 now, char *why, size_t why_size) {
+        clock = now;
+        return cp.retry(why, why_size);
+    }
+    // The machine's time at the latest access or tick: for the command processor's reads of the
+    // display's line counter.
+    u64 clock{};
+
     void reset();
     // now: the machine's cycle count, for the display's line counter.
     bool read(u32 offset, u32 &value, u64 now, char *why, size_t why_size);
@@ -72,6 +87,9 @@ struct core {
 
 private:
     bool command(int ch, u32 value, char *why, size_t why_size);
+    // A display register by the command processor (its value the CPU's number): `handled` false
+    // where the index is not the display block's.
+    bool display_access(u32 index, bool writing, u32 &value, bool &handled, char *why, size_t why_size);
 };
 
 } // namespace XBOX360::GPU

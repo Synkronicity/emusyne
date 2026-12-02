@@ -1,0 +1,100 @@
+// Xenos's command processor (system/xbox360/xenos_cp.h), set up as the 1888 kernel sets it (a 32 KB
+// ring, the read pointer written back with swap mode 2, the micro-engine released) and fed PM4
+// packets as Direct3D writes them: register writes, an indirect buffer, MEM_WRITE, scratch
+// writeback, a coherency request, and a WAIT_REG_MEM that holds the ring until memory changes.
+#include <cstdio>
+#include <vector>
+
+#include "system/xbox360/xenos_cp.h"
+
+namespace {
+
+int failures = 0;
+void check(bool ok, const char *what) {
+    if (!ok) {
+        ++failures;
+        std::printf("FAIL: %s\n", what);
+    }
+}
+
+namespace REG = XBOX360::XENOS::REG;
+char why[240];
+std::vector<u8> ram(1u << 20);
+constexpr u32 RING = 0x10000, RPTR_AT = 0x8000, IB = 0x20000, SCRATCH = 0x9000;
+
+void put(u32 at, u32 v) { // as the CPU stores it: big-endian
+    for (u32 i = 0; i < 4; ++i) ram[at + i] = static_cast<u8>(v >> (24 - 8 * i));
+}
+u32 get(u32 at) { return u32{ram[at]} << 24 | u32{ram[at + 1]} << 16 | u32{ram[at + 2]} << 8 | ram[at + 3]; }
+
+bool mmio(XBOX360::XENOS::core &cp, u32 index, u32 value) {
+    bool handled = false;
+    const bool ok = cp.mmio(index, true, value, handled, why, sizeof why);
+    if (!ok) std::printf("refused: %s\n", why);
+    return ok && handled;
+}
+u32 mmio_read(XBOX360::XENOS::core &cp, u32 index) {
+    bool handled = false;
+    u32 v = 0;
+    if (!cp.mmio(index, false, v, handled, why, sizeof why)) std::printf("refused: %s\n", why);
+    return v;
+}
+
+u32 type0(u32 reg, u32 count) { return ((count - 1) << 16) | reg; }
+u32 type3(u32 op, u32 count) { return 0xc0000000u | ((count - 1) << 16) | (op << 8); }
+
+} // namespace
+
+int main() {
+    XBOX360::XENOS::core cp;
+    cp.reset();
+    cp.port.ram = ram.data();
+    cp.port.ram_size = ram.size();
+
+    // The kernel's ring set-up (its values as the CPU wrote them).
+    check(mmio(cp, REG::CP_RB_CNTL, 0x80000000u) && mmio(cp, REG::CP_RB_RPTR_WR, 0) && mmio(cp, REG::CP_RB_WPTR, 0), "the pointers reset");
+    check(mmio(cp, REG::CP_RB_CNTL, 0x0002000c) && mmio(cp, REG::CP_RB_BASE, RING) && mmio(cp, REG::CP_RB_RPTR_ADDR, RPTR_AT | 2),
+          "the ring and its writeback set");
+    check(mmio(cp, REG::CP_ME_CNTL, 0x0000ffff), "the micro-engine released");
+
+    // Register writes, scratch writeback, a memory write and an indirect buffer.
+    u32 n = 0;
+    auto ring = [&](u32 v) { put(RING + 4 * n++, v); };
+    ring(type0(REG::SCRATCH_ADDR, 1)); ring(SCRATCH);
+    ring(type0(REG::SCRATCH_UMSK, 1)); ring(0x4);
+    ring(type0(REG::SCRATCH_REG0 + 2, 1)); ring(0x12345678);
+    ring(type3(0x3d, 3)); ring(0x4000 | 2); ring(0xcafef00d); ring(0x0badbeef); // MEM_WRITE, 8-in-32
+    put(IB, type0(0x2000, 2)); put(IB + 4, 7); put(IB + 8, 9);
+    ring(type3(0x3f, 2)); ring(IB); ring(3);                                     // INDIRECT_BUFFER
+    ring(type0(REG::COHER_STATUS_HOST, 1)); ring(0x83000000u);
+    check(mmio(cp, REG::CP_RB_WPTR, n), "the ring runs");
+    check(get(SCRATCH + 8) == 0x12345678, "scratch register 2 written back");
+    check(get(0x4000) == 0xcafef00d && get(0x4004) == 0x0badbeef, "MEM_WRITE writes big-endian with mode 2");
+    check(cp.file[0x2000] == 7 && cp.file[0x2001] == 9, "the indirect buffer's registers written");
+    check(!(cp.file[REG::COHER_STATUS_HOST] & 0x80000000u), "the coherency request done at once");
+    check(mmio_read(cp, REG::CP_RB_RPTR) == n && get(RPTR_AT) == n, "the read pointer at the write pointer, and written back");
+    check(cp.idle(), "idle");
+
+    // A WAIT_REG_MEM on memory holds the ring until the word changes.
+    put(0x5000, 0);
+    ring(type3(0x3c, 5)); ring(0x13); ring(0x5000 | 2); ring(1); ring(0xffffffffu); ring(0x10); // memory == 1
+    ring(type0(0x2002, 1)); ring(5);
+    check(mmio(cp, REG::CP_RB_WPTR, n), "the wait written");
+    check(!cp.idle() && cp.file[0x2002] == 0, "the ring held at the wait");
+    check(cp.retry(why, sizeof why) && !cp.idle(), "still held while memory differs");
+    put(0x5000, 1);
+    check(cp.retry(why, sizeof why) && cp.idle() && cp.file[0x2002] == 5, "the wait passes once memory matches");
+
+    // An opcode with no model stops the machine.
+    ring(type3(0x54, 1)); ring(1); // INTERRUPT
+    bool handled = false;
+    u32 w = n;
+    check(!cp.mmio(REG::CP_RB_WPTR, true, w, handled, why, sizeof why), "an unmodelled packet stops");
+
+    if (failures) {
+        std::printf("%d failure(s)\n", failures);
+        return 1;
+    }
+    std::printf("xbox360 Xenos CP: all passed\n");
+    return 0;
+}

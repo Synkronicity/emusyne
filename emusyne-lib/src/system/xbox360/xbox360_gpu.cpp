@@ -35,7 +35,29 @@ int channel_of(const u32 (&offsets)[2], u32 offset) {
 
 } // namespace
 
+void core::connect(u8 *memory, u64 bytes) {
+    ram = memory;
+    ram_size = bytes;
+    cp.port.ram = memory;
+    cp.port.ram_size = bytes;
+}
+
+bool core::display_access(u32 index, bool writing, u32 &value, bool &handled, char *why, size_t why_size) {
+    handled = index >= XENOS::REG::DISPLAY_FIRST && index < XENOS::REG::DISPLAY_END;
+    if (!handled) return true;
+    // The display block keeps BAR0's byte-swapped values; the CP deals in the CPU's numbers.
+    u32 lanes = std::byteswap(value);
+    const bool ok = writing ? write(index * 4, lanes, why, why_size) : read(index * 4, lanes, clock, why, why_size);
+    if (!writing) value = std::byteswap(lanes);
+    return ok;
+}
+
 void core::reset() {
+    cp.reset();
+    cp.port.context = this;
+    cp.port.board_register = [](void *c, u32 index, bool writing, u32 &value, bool &handled, char *why, size_t why_size) {
+        return static_cast<core *>(c)->display_access(index, writing, value, handled, why, why_size);
+    };
     regs.reset();
     display = {};
     display_written = {};
@@ -174,6 +196,16 @@ bool core::command(int ch, u32 value, char *why, size_t why_size) {
 // setting CB writes ends 306h), and bits 8-9 of the control register choose what the readback
 // shows. No document gives either.
 bool core::read(u32 offset, u32 &value, u64 now, char *why, size_t why_size) {
+    clock = now;
+    if (!(offset & 3)) {
+        bool handled = false;
+        u32 number = 0;
+        if (!cp.mmio(offset / 4, false, number, handled, why, why_size)) return false;
+        if (handled) {
+            value = std::byteswap(number);
+            return true;
+        }
+    }
     if (offset >= DISPLAY_BASE && offset < DISPLAY_END) {
         const u32 i = (offset - DISPLAY_BASE) / 4;
         if (offset & 3) {
@@ -232,8 +264,10 @@ bool core::read(u32 offset, u32 &value, u64 now, char *why, size_t why_size) {
         return true;
     }
     if (offset == 0x1740) {
-        report_unmodelled("xbox360 Xenos GPU", "status (+0x1740) read: idle (ready set, busy clear), other bits 0");
-        value = 0x00000400; // 0x00040000 as the CPU sees it
+        // Busy (bit 31) while the command processor's ring is held by a WAIT_REG_MEM; idle otherwise,
+        // as everything else it is given runs at once.
+        report_unmodelled("xbox360 Xenos GPU", "status (+0x1740) read: idle unless the ring is held (ready set), other bits 0");
+        value = cp.idle() ? 0x00000400 : 0x00040080; // 0x00040000 (0x80040000 busy) as the CPU sees it
         return true;
     }
     if (offset == 0xe0) {
@@ -286,6 +320,12 @@ bool core::read(u32 offset, u32 &value, u64 now, char *why, size_t why_size) {
 }
 
 bool core::write(u32 offset, u32 value, char *why, size_t why_size) {
+    if (!(offset & 3)) {
+        bool handled = false;
+        u32 number = std::byteswap(value);
+        if (!cp.mmio(offset / 4, true, number, handled, why, why_size)) return false;
+        if (handled) return true;
+    }
     if (offset == 0x117c || offset == 0x7e0 || offset == 0x7e4) {
         (offset == 0x117c ? pfp_addr : offset == 0x7e0 ? me_waddr : me_raddr) = value;
         return true;
