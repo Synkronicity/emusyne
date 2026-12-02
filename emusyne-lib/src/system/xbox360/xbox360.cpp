@@ -107,6 +107,7 @@ void core::reset() {
     xenos_bridge.reset();
     pci_bridge.reset();
     audio.reset();
+    xma.reset();
     xenos_gpu.reset();
     smc.reset();
     sfcx.reset(nand.size());

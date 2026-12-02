@@ -54,6 +54,7 @@ struct core {
     static constexpr u64 RTC_EPOCH_UNIX = 1005782400; // 2001-11-15 00:00:00 UTC
     // The fan algorithm the last 88h chose (no fan is modelled).
     u8 fan_algorithm{};
+    u8 audio_mute{}; // byte 1 of the last 8Dh (bit 0: the kernel's argument non-zero)
     // The ANA, the video chip on the SMC's I2C at 0x70, reached by command 11h (libxenon's
     // xenon_smc_ana_read and _write, documentation only): 32-bit registers by an 8-bit address.
     // Register 0xFE is its ID. The 4532 kernel (0x80109478) packs it as ((v >> 16) & 0xF) << 4 |

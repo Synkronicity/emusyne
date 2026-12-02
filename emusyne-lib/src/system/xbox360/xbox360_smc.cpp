@@ -20,6 +20,7 @@ void core::reset() {
     uart_config = 0;
     uart_configured = false;
     fan_algorithm = 0;
+    audio_mute = 0;
     ana.fill(0);
     ana_written.fill(false);
     uart_line.clear();
@@ -191,6 +192,14 @@ bool core::handle(const message &m, char *why, size_t why_size) {
             // kernel sets bit 0 or leaves it clear. No fan is modelled: kept, and no reply.
             fan_algorithm = m[1];
             report_unmodelled("xbox360 SMC", "fan algorithm (88h): kept, no fan modelled", m[1]);
+            return true;
+        case 0x8d:
+            // "set audio mute" (Free60's SMC page: two bytes, its example 8D 01). The 4532 kernel's
+            // sender (0x800657F0) puts bit 0 of byte 1 for its argument being non-zero, waits until
+            // 100 ms after its last send, and passes no reply buffer to 0x800647A8; its audio
+            // set-up (0x800F03D0) sends 1. No audio output is modelled: kept, and no reply.
+            audio_mute = m[1];
+            report_unmodelled("xbox360 SMC", "audio mute (8Dh): kept, no audio output modelled", m[1]);
             return true;
         default:
             std::snprintf(why, why_size, "SMC command %02xh: no documented reply is modelled", m[0]);

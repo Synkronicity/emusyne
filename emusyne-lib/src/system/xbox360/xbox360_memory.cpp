@@ -258,13 +258,14 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
     if (f && f->bus == 1 && f->fn == 0 && (f->device == 1 || f->device == 2) && bar <= 1)
         return sata_access(f->device == 1 ? sata_dvd : sata_hdd, bar, offset, io, size, writing, value);
     if (!f || bar != 0) return false;
-    enum { pci_bridge_bar, bridge, gpu, flash_bar, audio_bar, smc_bar } device;
+    enum { pci_bridge_bar, bridge, gpu, flash_bar, audio_bar, smc_bar, xma_bar } device;
     if (f->bus == 0 && f->device == 0 && f->fn == 0) device = pci_bridge_bar;
     else if (f->bus == 0 && f->device == 1 && f->fn == 0) device = bridge;
     else if (f->bus == 0 && f->device == 2 && f->fn == 0) device = gpu;
     else if (f->bus == 1 && f->device == 8 && f->fn == 0) device = flash_bar;
     else if (f->bus == 1 && f->device == 9 && f->fn == 0) device = audio_bar;
     else if (f->bus == 1 && f->device == 10 && f->fn == 0) device = smc_bar;
+    else if (f->bus == 1 && f->device == 0 && f->fn == 0) device = xma_bar;
     else return false;
     if (f->bus == 1) report_unmodelled("xbox360 PCI", "bus 1 reached without the host bridge's address windows");
     char why[200];
@@ -286,6 +287,7 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
              : device == gpu  ? xenos_gpu.write(offset, reg, why, sizeof why)
              : device == flash_bar ? sfcx.write(offset, reg, why, sizeof why)
              : device == audio_bar ? audio.write(offset, reg, why, sizeof why)
+             : device == xma_bar ? xma.write(offset, reg, why, sizeof why)
                               : smc.write(offset, reg, why, sizeof why);
         // A reply the SMC queued while its SMI interrupt is enabled: routing slot 3.
         if (smc.smi_raise) {
@@ -304,6 +306,7 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
              : device == gpu  ? xenos_gpu.read(offset, reg, why, sizeof why)
              : device == flash_bar ? sfcx.read(offset, reg, why, sizeof why)
              : device == audio_bar ? audio.read(offset, reg, why, sizeof why)
+             : device == xma_bar ? xma.read(offset, reg, why, sizeof why)
                               : smc.read(offset, reg, why, sizeof why);
         if (ok) value = swap_lanes(reg, 4);
     }

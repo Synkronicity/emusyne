@@ -139,6 +139,7 @@ struct core final : jsm_system {
     BAR::block xenos_bridge{BAR::xenos_bridge()};
     BAR::block pci_bridge{BAR::pci_bridge()};
     BAR::block audio{BAR::audio()};
+    BAR::block xma{BAR::xma()};
     GPU::core xenos_gpu{};
     SMC::core smc{};
     SFCX::core sfcx{};

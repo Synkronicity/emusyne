@@ -617,13 +617,24 @@ block xenos_gpu() {
 // +0x4 the last valid descriptor (bits 8-12; read: the read descriptor in bits 0-4 and the current
 // one's remaining length in 16-31), +0x8 control (0, 0x2000000, 0x1D08001C, then bit 24 to run),
 // +0xC a setting (0x1C). The 4532 kernel (0x80107770), after the DAC's GPIO reset, read-modify-
-// writes +0xC, setting bits 4-5 to 01 and passing the rest on. The Xenon emulator (documentation
-// only, not checked on a console) gives the BAR 0x40 bytes; nothing gives the rest of it.
+// writes +0xC, setting bits 4-5 to 01 and passing the rest on; its start (0x800EF908) read-modify-
+// writes +0x8 first, setting bit 25. The Xenon emulator (documentation only, not checked on a
+// console) gives the BAR 0x40 bytes. The kernel's driver (0x800EF700-
+// 0x800F0488) drives a second engine at +0x10-+0x1C the same way (+0x10 its descriptor list,
+// +0x18 its control: bit 25 set, the list, bits 26-28, bit 24 to run; to stop, bit 24 cleared and
+// bit 0 awaited), with bit 12 of +0xC its own as bit 11 is the first's. Its set-up (0x800F03D0)
+// writes +0x1C 0x02009900, and the start ORs in bit 1 from a flag: an IEC 60958 channel status's
+// first word would read linear PCM (or not, bit 1) at 48 kHz (byte 3), so the second engine is the
+// digital (S/PDIF) output (inferred). Nothing gives the rest of the BAR.
 static constexpr declared audio_registers[] = {
     {0x0, "+0x0 (descriptor list address)", unwritten::stop},
     {0x4, "+0x4 (descriptor positions)", unwritten::stop},
-    {0x8, "+0x8 (control)", unwritten::stop},
+    {0x8, "+0x8 (control)", unwritten::rmw},
     {0xc, "+0xC (setting)", unwritten::rmw},
+    {0x10, "+0x10 (second engine: descriptor list address)", unwritten::stop},
+    {0x14, "+0x14 (second engine: descriptor positions)", unwritten::stop},
+    {0x18, "+0x18 (second engine: control)", unwritten::rmw},
+    {0x1c, "+0x1C (second engine: channel status, inferred)", unwritten::stop},
 };
 
 block audio() {
@@ -633,6 +644,59 @@ block audio() {
             "xbox360 audio controller register read before written (a flush read): 0",
             "xbox360 audio controller scratch register read before written: power-on value unknown, 0",
             "xbox360 audio controller register read-modify-written before written: power-on value unknown, 0"};
+}
+
+// PCI 1:0.0's BAR0 (0xEA001800), the XMA decoder. The 4532 kernel's driver (set-up 0x800EE000,
+// interrupt 0x800EDEF0, the context exports 0x800ED900-0x800EDEEC) and Xenia's register table
+// (xma_register_table.inc, documentation only: its word index 0x600 + n is +4n here) name them.
+// Set-up: +0x4 read-modify-written (bit 1 cleared, later bits 1 then 0 set; the exports take
+// bits 0-1 both set as "running"), +0x208 written 1, 2, 4, +0x0 the physical address of 320
+// 64-byte contexts, +0x10C written 1, 2, 4, every context locked (+0x240, ten words of 32 bits)
+// and cleared (+0x280), +0x20 written 0 then bits 6, 7 and 5 set, +0x110 written 1 on one path.
+// The interrupt reads its status at +0x8 (bits 0-2) and acknowledges each bit at +0x208 (bit 0
+// also writes 2 to +0x210). Xenia: +0x18 the context being decoded, +0x1C the next; the exports
+// read it (low 9 bits) to wait for a context to finish, and read +0x40 (ten words, a bit per
+// context: running, inferred) before locking one. No decoding is modelled: a kick (+0x140,
+// ten words) and those status reads stay undeclared and stop the machine.
+static constexpr declared xma_registers[] = {
+    {0x000, "+0x0 (context array address)", unwritten::stop},
+    {0x004, "+0x4 (control)", unwritten::rmw},
+    {0x008, "+0x8 (interrupt status)", unwritten::stop},
+    {0x018, "+0x18 (current context)", unwritten::stop},
+    {0x020, "+0x20", unwritten::stop},
+    {0x10c, "+0x10C", unwritten::stop},
+    {0x110, "+0x110", unwritten::stop},
+    {0x208, "+0x208 (interrupt acknowledge)", unwritten::stop},
+    {0x210, "+0x210", unwritten::stop},
+    {0x240, "+0x240 (lock, contexts 0-31)", unwritten::stop},
+    {0x244, "+0x244 (lock, contexts 32-63)", unwritten::stop},
+    {0x248, "+0x248 (lock, contexts 64-95)", unwritten::stop},
+    {0x24c, "+0x24C (lock, contexts 96-127)", unwritten::stop},
+    {0x250, "+0x250 (lock, contexts 128-159)", unwritten::stop},
+    {0x254, "+0x254 (lock, contexts 160-191)", unwritten::stop},
+    {0x258, "+0x258 (lock, contexts 192-223)", unwritten::stop},
+    {0x25c, "+0x25C (lock, contexts 224-255)", unwritten::stop},
+    {0x260, "+0x260 (lock, contexts 256-287)", unwritten::stop},
+    {0x264, "+0x264 (lock, contexts 288-319)", unwritten::stop},
+    {0x280, "+0x280 (clear, contexts 0-31)", unwritten::stop},
+    {0x284, "+0x284 (clear, contexts 32-63)", unwritten::stop},
+    {0x288, "+0x288 (clear, contexts 64-95)", unwritten::stop},
+    {0x28c, "+0x28C (clear, contexts 96-127)", unwritten::stop},
+    {0x290, "+0x290 (clear, contexts 128-159)", unwritten::stop},
+    {0x294, "+0x294 (clear, contexts 160-191)", unwritten::stop},
+    {0x298, "+0x298 (clear, contexts 192-223)", unwritten::stop},
+    {0x29c, "+0x29C (clear, contexts 224-255)", unwritten::stop},
+    {0x2a0, "+0x2A0 (clear, contexts 256-287)", unwritten::stop},
+    {0x2a4, "+0x2A4 (clear, contexts 288-319)", unwritten::stop},
+};
+
+block xma() {
+    return {"PCI XMA decoder BAR0", xma_registers,
+            "xbox360 XMA decoder register written: kept, no decoding modelled",
+            "xbox360 XMA decoder register read back as last written",
+            "xbox360 XMA decoder register read before written (a flush read): 0",
+            "xbox360 XMA decoder scratch register read before written: power-on value unknown, 0",
+            "xbox360 XMA decoder register read-modify-written before written: power-on value unknown, 0"};
 }
 
 } // namespace XBOX360::BAR

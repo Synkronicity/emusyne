@@ -58,5 +58,7 @@ block xenos_gpu();
 block pci_bridge();
 // PCI 1:9.0's BAR0 (0xEA001600), the audio controller's registers.
 block audio();
+// PCI 1:0.0's BAR0 (0xEA001800), the XMA decoder's registers.
+block xma();
 
 } // namespace XBOX360::BAR
