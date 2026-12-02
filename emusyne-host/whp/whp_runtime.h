@@ -53,6 +53,8 @@ bool claim_low_va();
 // The host's shared pages: 0x7FFE0000, 0x7FFE8000.
 bool set_shared_pages_out(bool out);
 int enter(int (*fn)(void *), void *arg);
+// A guest left mid-run (enter failed inside its run): why; null while none was. el1::abandoned_reason.
+const char *abandoned_reason();
 void note_progress();
 uint64_t entry_count();
 bool shutdown();

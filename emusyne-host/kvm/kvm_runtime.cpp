@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <initializer_list>
 #include <atomic>
+#include <mutex>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -1035,6 +1036,22 @@ bool initialize() {
 }
 
 static bool install_kick();
+namespace {
+std::atomic<bool> guest_abandoned{};
+char abandon_reason[384];
+void note_abandoned(const char *reason) {
+    static std::once_flag once;
+    std::call_once(once, [&] {
+        std::snprintf(abandon_reason, sizeof abandon_reason, "%s", reason);
+        guest_abandoned.store(true, std::memory_order_release);
+    });
+}
+}
+
+const char *abandoned_reason() {
+    return guest_abandoned.load(std::memory_order_acquire) ? abandon_reason : nullptr;
+}
+
 int enter(int (*fn)(void *), void *arg) {
     mark_all_written();
     if (!state.initialized || state.running || !fn) return -1;
@@ -1124,6 +1141,13 @@ int enter(int (*fn)(void *), void *arg) {
     struct restore_mask { sigset_t mask; ~restore_mask() { pthread_sigmask(SIG_SETMASK, &mask, nullptr); } } restore{thread_mask};
     state.run->kvm_valid_regs = KVM_SYNC_X86_REGS;
     state.run->kvm_dirty_regs = 0;
+    // From here a failure leaves the guest mid-run, with whatever it held (el1::abandoned_reason).
+    struct abandon_on_failure {
+        bool returned{};
+        ~abandon_on_failure() {
+            if (!returned) note_abandoned("its run in the VM stopped where KVM cannot follow (the [kvm] lines say where)");
+        }
+    } running;
     for (;;) {
         state.running = true;
         const int rc = ioctl(state.vcpu, KVM_RUN, 0);
@@ -1170,6 +1194,7 @@ int enter(int (*fn)(void *), void *arg) {
                     continue;
                 }
                 case 0xE8:
+                    running.returned = true;
                     return static_cast<int>(r.rax);
                 case 0xEA: {
                     const auto *frame = reinterpret_cast<const uint64_t *>(r.rsp);
@@ -1179,9 +1204,17 @@ int enter(int (*fn)(void *), void *arg) {
                     dump_vcpu("unhandled resident vector");
                     return -1;
                 }
-                case 0xEB:
-                    report_context(*reinterpret_cast<const fault_context *>(r.rsp));
+                case 0xEB: {
+                    const auto &unclaimed = *reinterpret_cast<const fault_context *>(r.rsp);
+                    report_context(unclaimed);
+                    char reason[160];
+                    std::snprintf(reason, sizeof reason, "a fault nothing claimed, error %#llx at %#llx, pc %#llx",
+                                  static_cast<unsigned long long>(unclaimed.error),
+                                  static_cast<unsigned long long>(unclaimed.address),
+                                  static_cast<unsigned long long>(unclaimed.pc));
+                    note_abandoned(reason);
                     return -1;
+                }
                 default: break;
             }
         }

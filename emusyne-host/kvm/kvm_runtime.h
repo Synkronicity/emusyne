@@ -50,6 +50,8 @@ bool fsgsbase();
 bool claim_low_va();
 bool set_shared_pages_out(bool out);
 int enter(int (*fn)(void *), void *arg);
+// A guest left mid-run (enter failed inside its run): why; null while none was. el1::abandoned_reason.
+const char *abandoned_reason();
 bool shutdown();
 uint64_t generation();
 bool initialized();

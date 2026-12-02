@@ -2,7 +2,9 @@
 // its next store to its own handler and to no other; two pages armed by the timer handler in one
 // stop both fault at their next store (the flush stub's list); a page replaced at its index while
 // armed is opened. WHP also: the FPU guard (index 1) released opens at its next store without a
-// fault, and armed reaches the fault handler tagged fault_context::fpu_guard.
+// fault, and armed reaches the fault handler tagged fault_context::fpu_guard. Last, a guest stores
+// where nothing claims the fault (reserved, inaccessible memory): its run stops and the runtime says
+// why (abandoned_reason), as the frontends need to leave without hanging.
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -14,7 +16,6 @@ namespace rt = whp;
 #include "../kvm/kvm_runtime.h"
 namespace rt = kvm;
 #endif
-#include "../../emusyne-lib/src/helpers/console_diagnostics.h"
 #include <cstdint>
 #include <cstdio>
 #include <new>
@@ -106,6 +107,9 @@ int two_in_one_stop(void *) {
     return s->stray[1] <= 1 && s->stray[2] <= 1 ? 0 : 52;
 }
 
+unsigned char *nobodys{};
+int store_nowhere(void *) { store(nobodys); return 80; } // its run stops at the store
+
 int arm_three(void *) { return rt::protect_guard(3) ? 0 : 60; }
 int write_three(void *) { store(s->page[3]); return s->hits[3] == 1 && !s->stray_faults ? 0 : 61; }
 
@@ -137,9 +141,6 @@ int main() {
 #endif
     if (!memory) return 1;
     s = new (memory) shared{};
-    // Guest code here reaches only this memory and the runtime's own, not the C runtime: WHP's
-    // first counter read in guest code prints its calibration unless diagnostics are off.
-    console_diagnostics = false;
     int failed = 0;
     const auto check = [&](bool ok, const char *what) {
         std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
@@ -190,6 +191,17 @@ int main() {
     rt::set_fpu_guard_page(nullptr);
 #endif
     for (unsigned i = 0; i != pages; ++i) rt::set_guard_page(0, i, nullptr, nullptr, nullptr);
+#if defined(_WIN32)
+    nobodys = static_cast<unsigned char *>(VirtualAlloc(nullptr, 65536, MEM_RESERVE, PAGE_NOACCESS));
+#else
+    void *reserved = mmap(nullptr, 65536, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    nobodys = reserved == MAP_FAILED ? nullptr : static_cast<unsigned char *>(reserved);
+#endif
+    const bool clean_before = !rt::abandoned_reason();
+    rc = nobodys ? rt::enter(store_nowhere, nullptr) : -2;
+    const char *why = rt::abandoned_reason();
+    check(clean_before && rc == -1 && why, "a store nothing claims: the run stops and the runtime says why");
+    std::printf("  rc=%d reason: %s\n", rc, why ? why : "(none)");
     check(rt::shutdown(), "shutdown");
     std::printf("guard pages %s\n", failed ? "FAIL" : "PASS");
     return failed ? 1 : 0;
