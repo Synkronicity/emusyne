@@ -31,8 +31,12 @@ struct core {
         device *device{};
         u8 reset_frames{};
     };
-    std::array<port, 4> ports{};
+    // HcRhDescriptorA's NDP allows up to 15 root ports; a board sets port_count.
+    std::array<port, 15> ports{};
     u8 port_count{4};
+    // Where a board's root hub descriptors have no source: said when software reads them (their
+    // values are the launch Xbox's: no power switching).
+    const char *unsourced_descriptors{};
     // Frames before the done queue's interrupt; 7 when no retired TD asks for one.
     u8 done_delay{7};
     u32 frame_left{};

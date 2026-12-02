@@ -104,11 +104,20 @@ void core::reset() {
     sata_hdd.reset();
     for (auto &e : ehci) e.reset();
     ehci_irq = {};
+    for (u32 i = 0; i < ohci.size(); ++i) {
+        ohci[i].port_count = i ? 5 : 4;
+        ohci[i].frame_ticks = CLOCK_PERIOD;
+        ohci[i].unsourced_descriptors =
+            "root hub descriptor read: no source gives the 360's (power switching, over-current): the launch Xbox's values";
+        ohci[i].reset();
+    }
+    ohci_irq = {};
     soc.reset();
     pci.reset();
     xenos_bridge.reset();
     pci_bridge.reset();
     audio.reset();
+    audio_irq = false;
     xma.reset();
     xenos_gpu.reset();
     smc.reset();
@@ -313,6 +322,10 @@ void core::run_cpu(u64 budget) {
                 ehci[i].advance(machine_cycles);
                 ehci_interrupt(i);
             }
+            ohci_frames();
+            // The audio engines play on.
+            audio.advance(machine_cycles, audio_memory());
+            audio_interrupt();
         }
         // XBOX360_STOP_AT=N stops the machine once N machine cycles have passed, for its report.
         if (stop_at && machine_cycles >= stop_at) {

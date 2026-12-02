@@ -56,8 +56,6 @@ block xenos_bridge();
 block xenos_gpu();
 // PCI 0:0.0's BAR0 (the kernel: 0xEA000000), the PCI bridge's registers and interrupt routing.
 block pci_bridge();
-// PCI 1:9.0's BAR0 (0xEA001600), the audio controller's registers.
-block audio();
 // PCI 1:0.0's BAR0 (0xEA001800), the XMA decoder's registers.
 block xma();
 

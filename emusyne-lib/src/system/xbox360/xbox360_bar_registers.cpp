@@ -612,40 +612,6 @@ block xenos_gpu() {
             "xbox360 Xenos GPU register read-modify-written before written: power-on value unknown, 0"};
 }
 
-// PCI 1:9.0's BAR0 (0xEA001600), the audio controller: four registers in libxenon's driver
-// (drivers/xenon_sound/sound.c, documentation only): +0x0 the descriptor list's physical address,
-// +0x4 the last valid descriptor (bits 8-12; read: the read descriptor in bits 0-4 and the current
-// one's remaining length in 16-31), +0x8 control (0, 0x2000000, 0x1D08001C, then bit 24 to run),
-// +0xC a setting (0x1C). The 4532 kernel (0x80107770), after the DAC's GPIO reset, read-modify-
-// writes +0xC, setting bits 4-5 to 01 and passing the rest on; its start (0x800EF908) read-modify-
-// writes +0x8 first, setting bit 25. The Xenon emulator (documentation only, not checked on a
-// console) gives the BAR 0x40 bytes. The kernel's driver (0x800EF700-
-// 0x800F0488) drives a second engine at +0x10-+0x1C the same way (+0x10 its descriptor list,
-// +0x18 its control: bit 25 set, the list, bits 26-28, bit 24 to run; to stop, bit 24 cleared and
-// bit 0 awaited), with bit 12 of +0xC its own as bit 11 is the first's. Its set-up (0x800F03D0)
-// writes +0x1C 0x02009900, and the start ORs in bit 1 from a flag: an IEC 60958 channel status's
-// first word would read linear PCM (or not, bit 1) at 48 kHz (byte 3), so the second engine is the
-// digital (S/PDIF) output (inferred). Nothing gives the rest of the BAR.
-static constexpr declared audio_registers[] = {
-    {0x0, "+0x0 (descriptor list address)", unwritten::stop},
-    {0x4, "+0x4 (descriptor positions)", unwritten::stop},
-    {0x8, "+0x8 (control)", unwritten::rmw},
-    {0xc, "+0xC (setting)", unwritten::rmw},
-    {0x10, "+0x10 (second engine: descriptor list address)", unwritten::stop},
-    {0x14, "+0x14 (second engine: descriptor positions)", unwritten::stop},
-    {0x18, "+0x18 (second engine: control)", unwritten::rmw},
-    {0x1c, "+0x1C (second engine: channel status, inferred)", unwritten::stop},
-};
-
-block audio() {
-    return {"PCI audio controller BAR0", audio_registers,
-            "xbox360 audio controller register written: kept, no playback modelled",
-            "xbox360 audio controller register read back as last written",
-            "xbox360 audio controller register read before written (a flush read): 0",
-            "xbox360 audio controller scratch register read before written: power-on value unknown, 0",
-            "xbox360 audio controller register read-modify-written before written: power-on value unknown, 0"};
-}
-
 // PCI 1:0.0's BAR0 (0xEA001800), the XMA decoder. The 4532 kernel's driver (set-up 0x800EE000,
 // interrupt 0x800EDEF0, the context exports 0x800ED900-0x800EDEEC) and Xenia's register table
 // (xma_register_table.inc, documentation only: its word index 0x600 + n is +4n here) name them.

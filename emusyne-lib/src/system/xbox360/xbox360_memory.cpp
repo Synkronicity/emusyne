@@ -251,6 +251,77 @@ bool core::sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, 
     return true;
 }
 
+// An OHCI controller's registers (component/usb/ohci.h), little-endian, 32-bit only.
+bool core::ohci_access(u32 which, u32 offset, u32 io, u32 size, bool writing, u64 &value) {
+    USB::OHCI::core &h = ohci[which];
+    u32 v = writing ? static_cast<u32>(swap_lanes(value, size)) : 0;
+    const bool ok = writing ? h.write(offset, static_cast<u8>(size), v) : h.read(offset, static_cast<u8>(size), v, machine_cycles);
+    if (!ok) {
+        cpu().stop("%s of %u bytes at I/O %08x: PCI USB OHCI %u BAR0 +0x%x: %s", writing ? "write" : "read", size, io, which,
+                   offset, size != 4 ? "OHCI registers take 32-bit accesses" : "an OHCI register not modelled");
+        return false;
+    }
+    if (!writing) value = swap_lanes(v, size);
+    // A doorbell (HcCommandStatus CLF, BLF) is taken up at once, as hardware takes it within the frame.
+    if (writing && offset == 0x08 && h.operational() && ohci_bus_master(which)) h.service_lists(ohci_memory());
+    ohci_interrupt(which);
+    return true;
+}
+
+// Whether an OHCI controller may reach memory: its PCI command register's bus master enable.
+bool core::ohci_bus_master(u32 which) const {
+    for (const auto &f : pci.functions)
+        if (f.bus == 1 && f.device == (which ? 5 : 4) && f.fn == 0) return (f.command & 4) != 0;
+    return false;
+}
+
+USB::OHCI::memory core::ohci_memory() {
+    return {this,
+            [](void *ctx, u32 address, void *data, u32 size) {
+                auto *m = static_cast<core *>(ctx);
+                if (!m->ram || static_cast<u64>(address) + size > RAM_SIZE) return false;
+                std::memcpy(data, m->ram + address, size);
+                return true;
+            },
+            [](void *ctx, u32 address, const void *data, u32 size) {
+                auto *m = static_cast<core *>(ctx);
+                if (!m->ram || static_cast<u64>(address) + size > RAM_SIZE) return false;
+                std::memcpy(m->ram + address, data, size);
+                return true;
+            }};
+}
+
+void core::ohci_frames() {
+    for (u32 i = 0; i < ohci.size(); ++i) {
+        USB::OHCI::core &h = ohci[i];
+        if (h.operational() && ohci_bus_master(i)) h.run_frame(ohci_memory());
+        h.next_frame = h.operational() ? (machine_cycles / CLOCK_PERIOD + 1) * CLOCK_PERIOD : 0;
+        ohci_interrupt(i);
+    }
+}
+
+void core::ohci_interrupt(u32 which) {
+    const bool level = ohci[which].irq();
+    if (level && !ohci_irq[which]) pci_interrupt(which ? 6 : 4);
+    ohci_irq[which] = level;
+}
+
+// The audio engines read their descriptors from RAM (little-endian words).
+AUDIO::memory core::audio_memory() {
+    return {this, [](void *ctx, u32 physical, u32 &value) {
+                auto *m = static_cast<core *>(ctx);
+                if (!m->ram || static_cast<u64>(physical) + 4 > RAM_SIZE) return false;
+                std::memcpy(&value, m->ram + physical, 4); // the host is little-endian, as the word is
+                return true;
+            }};
+}
+
+void core::audio_interrupt() {
+    const bool level = audio.irq();
+    if (level && !audio_irq) pci_interrupt(12);
+    audio_irq = level;
+}
+
 // An EHCI controller's registers (component/usb/ehci.h), little-endian, against machine time.
 bool core::ehci_access(u32 which, u32 offset, u32 io, u32 size, bool writing, u64 &value) {
     USB::EHCI::core &e = ehci[which];
@@ -296,6 +367,8 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
         return sata_access(f->device == 1 ? sata_dvd : sata_hdd, bar, offset, io, size, writing, value);
     if (f && f->bus == 1 && f->fn == 1 && (f->device == 4 || f->device == 5) && bar == 0)
         return ehci_access(f->device - 4, offset, io, size, writing, value);
+    if (f && f->bus == 1 && f->fn == 0 && (f->device == 4 || f->device == 5) && bar == 0)
+        return ohci_access(f->device - 4, offset, io, size, writing, value);
     if (!f || bar != 0) return false;
     enum { pci_bridge_bar, bridge, gpu, flash_bar, audio_bar, smc_bar, xma_bar } device;
     if (f->bus == 0 && f->device == 0 && f->fn == 0) device = pci_bridge_bar;
@@ -325,7 +398,7 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
              : device == bridge ? xenos_bridge.write(offset, reg, why, sizeof why)
              : device == gpu  ? xenos_gpu.write(offset, reg, why, sizeof why)
              : device == flash_bar ? sfcx.write(offset, reg, why, sizeof why)
-             : device == audio_bar ? audio.write(offset, reg, why, sizeof why)
+             : device == audio_bar ? audio.write(offset, reg, machine_cycles, audio_memory(), why, sizeof why)
              : device == xma_bar ? xma.write(offset, reg, why, sizeof why)
                               : smc.write(offset, reg, why, sizeof why);
         // A reply the SMC queued while its SMI interrupt is enabled: routing slot 3.
@@ -333,6 +406,7 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
             smc.smi_raise = false;
             pci_interrupt(3);
         }
+        if (device == audio_bar) audio_interrupt();
         // A flash command's completion with its interrupt enabled: routing slot 13.
         if (sfcx.irq_raise) {
             sfcx.irq_raise = false;
@@ -344,7 +418,7 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
              : device == bridge ? xenos_bridge.read(offset, reg, why, sizeof why)
              : device == gpu  ? xenos_gpu.read(offset, reg, why, sizeof why)
              : device == flash_bar ? sfcx.read(offset, reg, why, sizeof why)
-             : device == audio_bar ? audio.read(offset, reg, why, sizeof why)
+             : device == audio_bar ? audio.read(offset, reg, machine_cycles, audio_memory(), why, sizeof why)
              : device == xma_bar ? xma.read(offset, reg, why, sizeof why)
                               : smc.read(offset, reg, why, sizeof why);
         if (ok) value = swap_lanes(reg, 4);

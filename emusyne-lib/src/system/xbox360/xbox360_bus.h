@@ -9,9 +9,11 @@
 
 #include "component/cpu/ppc/ppc.h"
 #include "component/usb/ehci.h"
+#include "component/usb/ohci.h"
 #include "helpers/int.h"
 #include "helpers/physical_io.h"
 #include "helpers/sys_interface.h"
+#include "xbox360_audio.h"
 #include "xbox360_bar_registers.h"
 #include "xbox360_gpu.h"
 #include "xbox360_iic.h"
@@ -139,7 +141,11 @@ struct core final : jsm_system {
     // The devices behind the BARs CB's script sets.
     BAR::block xenos_bridge{BAR::xenos_bridge()};
     BAR::block pci_bridge{BAR::pci_bridge()};
-    BAR::block audio{BAR::audio()};
+    AUDIO::core audio{};
+    bool audio_irq{};
+    AUDIO::memory audio_memory();
+    // The audio controller's interrupt line, raised through routing slot 12 on a rising edge.
+    void audio_interrupt();
     BAR::block xma{BAR::xma()};
     GPU::core xenos_gpu{};
     SMC::core smc{};
@@ -151,6 +157,16 @@ struct core final : jsm_system {
     // arguments to its EHCI set-up, 0x800BD7DC and 0x800BD820), a microframe of 125 us at 3.2 GHz.
     std::array<USB::EHCI::core, 2> ehci{USB::EHCI::core{0x20, 4, CLOCK_PERIOD / 8}, USB::EHCI::core{0x20, 5, CLOCK_PERIOD / 8}};
     std::array<bool, 2> ehci_irq{};
+    // The two OHCI controllers (PCI 1:4.0 and 1:5.0), the EHCIs' companions: four and five root
+    // ports (the kernel's own arguments, 0x800BD84C and 0x800BD884), a frame each millisecond.
+    std::array<USB::OHCI::core, 2> ohci{};
+    std::array<bool, 2> ohci_irq{};
+    bool ohci_access(u32 which, u32 offset, u32 io, u32 size, bool writing, u64 &value);
+    // Runs a frame of each operational controller with bus mastering on; raises the interrupts.
+    void ohci_frames();
+    USB::OHCI::memory ohci_memory();
+    bool ohci_bus_master(u32 which) const;
+    void ohci_interrupt(u32 which);
 
     u8 post{};
     u64 frames{};
