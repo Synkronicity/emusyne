@@ -154,7 +154,7 @@ void core::reset() {
         c.trace = std::strtoull(trace, nullptr, 0);
         c.trace_from = from ? std::strtoull(from, nullptr, 0) : 0;
     }
-    // XBOX360_PC_HITS=pc,pc,... (up to 8) prints each time any thread reaches one, 10,000 lines a
+    // XBOX360_PC_HITS=pc,pc,... (up to 32) prints each time any thread reaches one, 10,000 lines a
     // thread at most (through the interpreter: set XBOX360_NO_CI=1).
     for (auto &c : threads) c.hit_count = c.hits_left = 0;
     if (const char *hits = test_env("XBOX360_PC_HITS")) {

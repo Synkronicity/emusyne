@@ -104,6 +104,12 @@ u64 core::run(u64 budget) {
                                  static_cast<unsigned long long>(regs.gpr[3]), static_cast<unsigned long long>(regs.gpr[4]),
                                  static_cast<unsigned long long>(regs.gpr[11]), static_cast<unsigned long long>(regs.msr),
                                  static_cast<unsigned long long>(cycles));
+                    for (u32 r = 0; r < 32; r += 8)
+                        std::fprintf(stderr, "[ppc hit]   r%-2u %llx %llx %llx %llx %llx %llx %llx %llx\n", r,
+                                     static_cast<unsigned long long>(regs.gpr[r]), static_cast<unsigned long long>(regs.gpr[r + 1]),
+                                     static_cast<unsigned long long>(regs.gpr[r + 2]), static_cast<unsigned long long>(regs.gpr[r + 3]),
+                                     static_cast<unsigned long long>(regs.gpr[r + 4]), static_cast<unsigned long long>(regs.gpr[r + 5]),
+                                     static_cast<unsigned long long>(regs.gpr[r + 6]), static_cast<unsigned long long>(regs.gpr[r + 7]));
                 }
         }
         regs.pc = next_address(cia + 4);

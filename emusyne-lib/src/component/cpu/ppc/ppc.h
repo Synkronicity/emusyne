@@ -314,7 +314,7 @@ struct core {
     u64 trace{}, trace_from{};
     // Addresses to report each time this thread reaches one (pc, lr, r3, r4), for following a boot:
     // hits_left caps the lines. Interpreter only.
-    std::array<u64, 8> hit_pcs{};
+    std::array<u64, 32> hit_pcs{};
     u32 hit_count{};
     u32 hits_left{};
     // Instructions run, by table entry, where the machine asks for a census (nullptr: none).
