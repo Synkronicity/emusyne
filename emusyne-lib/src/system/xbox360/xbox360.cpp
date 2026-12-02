@@ -106,6 +106,7 @@ void core::reset() {
     pci.reset();
     xenos_bridge.reset();
     pci_bridge.reset();
+    audio.reset();
     xenos_gpu.reset();
     smc.reset();
     post = 0;

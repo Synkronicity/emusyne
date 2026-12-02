@@ -135,6 +135,7 @@ struct core final : jsm_system {
     // The devices behind the BARs CB's script sets.
     BAR::block xenos_bridge{BAR::xenos_bridge()};
     BAR::block pci_bridge{BAR::pci_bridge()};
+    BAR::block audio{BAR::audio()};
     GPU::core xenos_gpu{};
     SMC::core smc{};
     IIC::core iic{};

@@ -1,4 +1,6 @@
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 
 #include "helpers/report_unmodelled.h"
 #include "xbox360_smc.h"
@@ -28,6 +30,14 @@ void core::reset() {
     smi_enable = smi_status = smi_ack = 0;
     smi_enable_written = smi_raise = false;
     clock_enable_written = clock_status_written = false;
+    elapsed_ms = 0;
+    if (const char *env = std::getenv("XBOX360_RTC")) {
+        rtc_power_on_ms = std::strtoull(env, nullptr, 10);
+    } else {
+        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        rtc_power_on_ms = static_cast<u64>(now) - RTC_EPOCH_UNIX * 1000;
+    }
 }
 
 void core::queue_reply(const message &reply) {
@@ -39,6 +49,7 @@ void core::queue_reply(const message &reply) {
 }
 
 bool core::clock_tick() {
+    ++elapsed_ms;
     if (clock_enable != CLOCK_ENABLED || clock_status != CLOCK_ARMED) return false;
     clock_status = CLOCK_TAKEN;
     return true;
@@ -95,6 +106,35 @@ bool core::handle(const message &m, char *why, size_t why_size) {
             // without saying what its bytes mean or which board it came from; this is that reply.
             report_unmodelled("xbox360 SMC", "version query (12h): Free60's example reply 12 41 02 03, unverified");
             message reply{0x12, 0x41, 0x02, 0x03};
+            print_message("->", reply);
+            queue_reply(reply);
+            return true;
+        }
+        case 0x04: {
+            // The real-time clock: 04, its milliseconds in bytes 1-5 (least significant first, wrapping
+            // at 2^40), byte 6 bit 0 set where the time is set (the kernel's 0x800658C0 reads these and
+            // returns 0x40050001 without bit 0). The time is set here, as on a console whose owner
+            // set it. Free60's page draws six time bytes, but the kernel reads five.
+            const u64 ms = (rtc_power_on_ms + elapsed_ms) & ((u64{1} << 40) - 1);
+            message reply{0x04};
+            for (int i = 0; i < 5; ++i) reply[1 + i] = static_cast<u8>(ms >> (8 * i));
+            reply[6] = 1;
+            print_message("->", reply);
+            queue_reply(reply);
+            return true;
+        }
+        case 0x0f: {
+            // The AV pack: which video cable is plugged in, its code in byte 1 (libxenon's
+            // xenon_smc_read_avpack, documentation only). Its xenos.c names the codes: 0x57 the
+            // normal composite cable, 0x47 SCART, 0x54 composite and S-video, 0x0F/0x0C
+            // component, 0x5B/0x59 VGA, 0x1E/0x1F HDMI (no HDMI port on a Xenon board). The 4532
+            // kernel (0x80107868) takes bits 2-4 as the pack's type, bits 0-1 and bit 6 apart. The
+            // cable is the machine's set-up, not a value to find: the composite cable a console
+            // came with unless XBOX360_AVPACK (hex) names another.
+            u8 pack = 0x57;
+            if (const char *env = std::getenv("XBOX360_AVPACK")) pack = static_cast<u8>(std::strtoul(env, nullptr, 16));
+            report_unmodelled("xbox360 SMC", "AV pack (0Fh): the cable is a set-up choice (XBOX360_AVPACK), composite 57h by default", pack);
+            message reply{0x0f, pack};
             print_message("->", reply);
             queue_reply(reply);
             return true;

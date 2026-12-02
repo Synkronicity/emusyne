@@ -46,6 +46,12 @@ struct core {
     bool clock_enable_written{}, clock_status_written{};
     // A millisecond passed: true where the clock interrupt fires now (armed and enabled).
     bool clock_tick();
+    // The real-time clock (command 04h): milliseconds since 2001-11-15 00:00 UTC (Free60's SMC Command
+    // 0x04 page; the 4532 kernel, 0x800658C0, adds that epoch in milliseconds from 1601 and scales
+    // to 100 ns), counting machine milliseconds from its value at power-on: the host's clock, or
+    // XBOX360_RTC (milliseconds since the epoch) for a run that repeats exactly.
+    static constexpr u64 RTC_EPOCH_UNIX = 1005782400; // 2001-11-15 00:00:00 UTC
+    u64 rtc_power_on_ms{}, elapsed_ms{};
 
     // The SMI (message) interrupt: +0x5C its enable (bits 0xC on), +0x50 its status (0x10000000
     // pending), +0x58 its acknowledge. A reply queued while enabled sets the status and raises the
