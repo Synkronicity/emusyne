@@ -274,18 +274,23 @@ struct tables_guard {
     tables_guard() { __atomic_add_fetch(&tables_busy, 1, __ATOMIC_RELAXED); asm volatile("" ::: "memory"); }
     ~tables_guard() { asm volatile("" ::: "memory"); __atomic_sub_fetch(&tables_busy, 1, __ATOMIC_RELAXED); }
 };
-struct checkpoint_state {
+struct guard_state {
     uint64_t page{};
     checkpoint_handler handler{};
     void *opaque{};
     volatile bool armed{};
-    uint64_t arms{}, hits{};
-} checkpoint;
-struct fpu_guard_state {
-    uint64_t page{};
-    bool armed{}, wanted{};
-    fpu_guard_stats stats{};
-} fpu_guard;
+    // Wanted protected. Armed and not wanted: its next store opens it (a late open). Wanted and
+    // not armed: armed once its page is mapped (a fill, or the next entry).
+    bool wanted{};
+    uint64_t arms{}, hits{}, late_opens{};
+};
+guard_state guards[guard_pages];
+bool deliver_fault(fault_context &context);
+// The FPU guard's store: the fault handler's, as #NM.
+bool fpu_guard_fault(void *, uint64_t, fault_context &context) {
+    context.error = fault_context::fpu_guard;
+    return deliver_fault(context);
+}
 struct wait_request { uint64_t counter; uint64_t host; uint32_t calibrate; };
 uint64_t host_to_guest(uint64_t host) { return host + static_cast<uint64_t>(dynamic.offset); }
 
@@ -398,9 +403,11 @@ void host_wait_for_change(const volatile uint64_t *word, uint64_t seen, uint32_t
 }
 
 extern "C" {
-uint64_t whp_checkpoint_va = 0;
+// The flush stub's list: the guard pages a stopped VP invalidates before it goes on (0: none).
+uint64_t whp_guard_flush[whp::guard_pages] = {};
 uint64_t whp_checkpoint_return = 0;
 void whp_checkpoint_flush();
+void whp_checkpoint_flush_end();
 extern const uint32_t whp_c_mxcsr;
 const uint32_t whp_c_mxcsr = 0x1F80;
 }
@@ -490,31 +497,48 @@ void timer_registers::set(unsigned n, uint64_t value) const {
                    "write stopped VP register");
 }
 
-bool timer_registers::protect_checkpoint() const {
-    if (!checkpoint.page || !checkpoint.handler) return false;
-    if (checkpoint.armed) return true;
+bool timer_registers::protect_guard(unsigned index) const {
+    if (index >= guard_pages || !guards[index].page || !guards[index].handler) return false;
+    guard_state &g = guards[index];
+    if (g.armed) { g.wanted = true; return true; }
     if (context) {
         if (__atomic_load_n(&tables_busy, __ATOMIC_RELAXED)) { ++apic.stats.refused_checkpoints; return false; }
-        if (!state.tables.protect(checkpoint.page, 4096, true, false, true)) return false;
-        checkpoint.armed = true;
-        ++checkpoint.arms;
+        if (!state.tables.protect(g.page, 4096, true, false, true)) return false;
+        g.armed = g.wanted = true;
+        ++g.arms;
         return true;
     }
-    const bool pending = state.tables.host_invalidation_pending();
-    if (!state.tables.protect(checkpoint.page, 4096, true, false, false)) return false;
-    if (!pending) state.tables.acknowledge_host_invalidation();
-    checkpoint.armed = true;
+    // The VP stopped: it goes on through the flush stub, which invalidates the list's pages.
     WHV_REGISTER_NAME name = WHvX64RegisterRip;
     WHV_REGISTER_VALUE value{};
     if (!ok(WHvGetVirtualProcessorRegisters(state.partition, 0, &name, 1, &value), "read checkpoint RIP"))
         return false;
-    whp_checkpoint_return = value.Reg64;
-    value.Reg64 = reinterpret_cast<uintptr_t>(&whp_checkpoint_flush);
-    if (!ok(WHvSetVirtualProcessorRegisters(state.partition, 0, &name, 1, &value), "enter checkpoint flush"))
-        return false;
-    ++checkpoint.arms;
+    const uint64_t stub = reinterpret_cast<uintptr_t>(&whp_checkpoint_flush);
+    const uint64_t stub_end = reinterpret_cast<uintptr_t>(&whp_checkpoint_flush_end);
+    // At the stub's entry: sent there at an earlier arm, not yet begun; its list takes this page.
+    const bool queued = value.Reg64 == stub;
+    // Inside it: it may have read the list already. The next stop arms this page.
+    if (!queued && value.Reg64 - stub < stub_end - stub) { ++apic.stats.refused_checkpoints; return false; }
+    const bool pending = state.tables.host_invalidation_pending();
+    if (!state.tables.protect(g.page, 4096, true, false, false)) return false;
+    if (!pending) state.tables.acknowledge_host_invalidation();
+    g.armed = g.wanted = true;
+    if (queued) {
+        for (uint64_t &slot : whp_guard_flush)
+            if (!slot) { slot = g.page; break; }
+    } else {
+        for (uint64_t &slot : whp_guard_flush) slot = 0;
+        whp_guard_flush[0] = g.page;
+        whp_checkpoint_return = value.Reg64;
+        value.Reg64 = stub;
+        if (!ok(WHvSetVirtualProcessorRegisters(state.partition, 0, &name, 1, &value), "enter checkpoint flush"))
+            return false;
+    }
+    ++g.arms;
     return true;
 }
+
+bool timer_registers::protect_checkpoint() const { return protect_guard(0); }
 
 bool set_timer_handler(timer_handler handler, void *opaque) {
     if (state.running || !state.vp) return false;
@@ -533,49 +557,76 @@ bool set_timer_handler(timer_handler handler, void *opaque) {
     return true;
 }
 
-bool set_checkpoint_page(void *page, checkpoint_handler handler, void *opaque) {
-    if (reinterpret_cast<uintptr_t>(page) & 4095) return false;
-    checkpoint.page = reinterpret_cast<uintptr_t>(page);
-    checkpoint.handler = handler;
-    checkpoint.opaque = opaque;
-    checkpoint.armed = false;
-    whp_checkpoint_va = checkpoint.page;
+bool set_guard_page(unsigned vcpu, unsigned index, void *page, checkpoint_handler handler, void *opaque) {
+    const auto address = reinterpret_cast<uintptr_t>(page);
+    if (vcpu != 0 || index >= guard_pages || (address & 4095)) return false;
+    for (unsigned i = 0; i != guard_pages; ++i)
+        if (address && i != index && guards[i].page == address) return false;
+    guard_state &g = guards[index];
+    if (g.page && g.armed) {
+        const tables_guard busy;
+        if (!state.tables.protect(g.page, 4096, true, true, resident())) return false;
+    }
+    g.page = address;
+    g.handler = handler;
+    g.opaque = opaque;
+    g.armed = g.wanted = false;
     return true;
 }
 
-void unprotect_checkpoint() {
-    if (!checkpoint.armed) return;
-    const tables_guard busy;
-    checkpoint.armed = false;
-    if (!state.tables.protect(checkpoint.page, 4096, true, true, resident())) std::abort();
+bool set_checkpoint_page(unsigned vcpu, void *page, checkpoint_handler handler, void *opaque) {
+    return set_guard_page(vcpu, 0, page, handler, opaque);
 }
+
+bool set_checkpoint_page(void *page, checkpoint_handler handler, void *opaque) {
+    return set_guard_page(0, 0, page, handler, opaque);
+}
+
+bool protect_guard(unsigned index) {
+    if (index >= guard_pages || !guards[index].page || !guards[index].handler) return false;
+    guard_state &g = guards[index];
+    g.wanted = true;
+    if (g.armed || !find_span(g.page, 4096)) return true;
+    const tables_guard busy;
+    g.armed = true;
+    ++g.arms;
+    if (!state.tables.protect(g.page, 4096, true, false, resident())) {
+        std::fprintf(stderr, "[whp] cannot write-protect guard page %u at %p\n", index,
+                     reinterpret_cast<void *>(g.page));
+        std::abort();
+    }
+    return true;
+}
+
+bool protect_checkpoint() { return protect_guard(0); }
+
+void unprotect_guard(unsigned index) {
+    if (index >= guard_pages) return;
+    guard_state &g = guards[index];
+    g.wanted = false;
+    if (!g.armed) return;
+    const tables_guard busy;
+    g.armed = false;
+    if (!state.tables.protect(g.page, 4096, true, true, resident())) std::abort();
+}
+
+void unprotect_checkpoint() { unprotect_guard(0); }
+
+unsigned current_vcpu() { return 0; }
 
 bool set_fpu_guard_page(void *page) {
-    const auto address = reinterpret_cast<uintptr_t>(page);
-    if ((address & 4095) || (address && address == checkpoint.page)) return false;
-    if (fpu_guard.page && fpu_guard.armed) {
-        const tables_guard busy;
-        if (!state.tables.protect(fpu_guard.page, 4096, true, true, resident())) return false;
-    }
-    fpu_guard.page = address;
-    fpu_guard.armed = fpu_guard.wanted = false;
-    return true;
+    return set_guard_page(0, fpu_guard_index, page, page ? &fpu_guard_fault : nullptr, nullptr);
 }
 
 void protect_fpu_guard(bool protect) {
-    fpu_guard.wanted = protect;
-    if (!fpu_guard.page || !protect || fpu_guard.armed || !find_span(fpu_guard.page, 4096)) return;
-    const tables_guard busy;
-    fpu_guard.armed = true;
-    ++fpu_guard.stats.protects;
-    if (!state.tables.protect(fpu_guard.page, 4096, true, false, resident())) {
-        std::fprintf(stderr, "[whp] cannot write-protect the FPU guard page %p\n",
-                     reinterpret_cast<void *>(fpu_guard.page));
-        std::abort();
-    }
+    if (protect) protect_guard(fpu_guard_index);
+    else guards[fpu_guard_index].wanted = false;
 }
 
-fpu_guard_stats get_fpu_guard_stats() { return fpu_guard.stats; }
+fpu_guard_stats get_fpu_guard_stats() {
+    const guard_state &g = guards[fpu_guard_index];
+    return {g.arms, g.hits, g.late_opens};
+}
 
 uint64_t guest_counter() {
     if (!resident()) return host_to_guest(__rdtsc());
@@ -760,8 +811,8 @@ bool resident_nap(uint64_t ticks) {
 
 resident_timer_stats get_resident_timer_stats() {
     auto stats = apic.stats;
-    stats.checkpoint_arms = checkpoint.arms;
-    stats.checkpoint_hits = checkpoint.hits;
+    stats.checkpoint_arms = guards[0].arms;
+    stats.checkpoint_hits = guards[0].hits;
     return stats;
 }
 
@@ -817,8 +868,9 @@ int host_fill(void *, void *request) noexcept {
     const bool executable = p == PAGE_EXECUTE || p == PAGE_EXECUTE_READ ||
                             p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
     if (!add_memory(reinterpret_cast<void *>(begin), end - begin, writable, executable)) return -1;
-    if (fpu_guard.page && fpu_guard.wanted && !fpu_guard.armed && fpu_guard.page - begin < end - begin)
-        protect_fpu_guard(true);
+    for (unsigned i = 0; i != guard_pages; ++i)
+        if (guards[i].page && guards[i].wanted && !guards[i].armed && guards[i].page - begin < end - begin)
+            protect_guard(i);
     ++state.fills;
     state.fill_bytes += end - begin;
     return 0;
@@ -1343,8 +1395,7 @@ void forget_vm() {
     if (apic.regs) VirtualFree(const_cast<uint32_t *>(apic.regs), 0, MEM_RELEASE);
     apic = {};
     dynamic = {};
-    checkpoint = {};
-    fpu_guard = {};
+    for (guard_state &g : guards) g = {};
     shared.out = shared.found = false;
     shared.pages = {};
     shared.page_count = shared.mapped = shared.module_count = 0;
@@ -1507,43 +1558,46 @@ bool set_shared_pages_out(bool out) {
     return true;
 }
 
+namespace {
+bool deliver_fault(fault_context &context) {
+    if (state.in_fault) return false;
+    state.in_fault = true;
+    for (size_t i = 0; i < context.gpr.size(); ++i) {
+        volatile uint64_t &destination = state.last_fault.gpr[i];
+        destination = context.gpr[i];
+    }
+    state.last_fault.pc = context.pc;
+    state.last_fault.flags = context.flags;
+    state.last_fault.error = context.error;
+    state.last_fault.address = context.address;
+    state.has_fault = true;
+    state.last_fault_handled = state.fault && state.fault(state.fault_opaque, context);
+    state.in_fault = false;
+    return state.last_fault_handled;
+}
+}
+
 extern "C" bool whp_resident_page_fault(fault_context *context) {
     if (context->error == fault_context::timer_interrupt) return resident_timer_interrupt(*context);
     if (context->error == fault_context::wake_interrupt) return resident_wake_interrupt(*context);
     if (shared.out && shared_page_event(*context)) return true;
-    if (fpu_guard.armed && context->error < 0x10000 && (context->error & 2) &&
-        context->address - fpu_guard.page < 4096) {
-        if (!fpu_guard.wanted) {
-            const tables_guard busy;
-            fpu_guard.armed = false;
-            ++fpu_guard.stats.late_opens;
-            if (!state.tables.protect(fpu_guard.page, 4096, true, true, true)) return false;
-            return true;
-        }
-        ++fpu_guard.stats.hits;
-        context->error = fault_context::fpu_guard;
+    // A #PF write to an armed guard page.
+    guard_state *hit = nullptr;
+    if (context->error < 0x10000 && (context->error & 2))
+        for (guard_state &g : guards)
+            if (g.armed && g.handler && context->address - g.page < 4096) { hit = &g; break; }
+    if (hit && !hit->wanted) {
+        const tables_guard busy;
+        hit->armed = false;
+        ++hit->late_opens;
+        return state.tables.protect(hit->page, 4096, true, true, true);
     }
     state.faults++;
-    // a #PF write
-    if (checkpoint.armed && checkpoint.handler && context->error < 0x10000 && (context->error & 2) &&
-        context->address - checkpoint.page < 4096) {
-        ++checkpoint.hits;
-        return checkpoint.handler(checkpoint.opaque, context->address, *context);
+    if (hit) {
+        ++hit->hits;
+        return hit->handler(hit->opaque, context->address, *context);
     }
-    if (state.in_fault) return false;
-    state.in_fault = true;
-    for (size_t i = 0; i < context->gpr.size(); ++i) {
-        volatile uint64_t &destination = state.last_fault.gpr[i];
-        destination = context->gpr[i];
-    }
-    state.last_fault.pc = context->pc;
-    state.last_fault.flags = context->flags;
-    state.last_fault.error = context->error;
-    state.last_fault.address = context->address;
-    state.has_fault = true;
-    state.last_fault_handled = state.fault && state.fault(state.fault_opaque, *context);
-    state.in_fault = false;
-    return state.last_fault_handled;
+    return deliver_fault(*context);
 }
 
 uint64_t entry_count() { return entries_ever; }
@@ -1560,7 +1614,8 @@ int enter(int (*fn)(void *), void *arg) {
     values[3].Reg64 = reinterpret_cast<uintptr_t>(fn);
     values[4].Reg64 = reinterpret_cast<uintptr_t>(arg);
     if (!ok(WHvSetVirtualProcessorRegisters(state.partition, 0, names, 5, values), "set payload entry")) return -1;
-    if (fpu_guard.page && fpu_guard.wanted && !fpu_guard.armed) protect_fpu_guard(true);
+    for (unsigned i = 0; i != guard_pages; ++i)
+        if (guards[i].page && guards[i].wanted && !guards[i].armed) protect_guard(i);
     state.tables.acknowledge_host_invalidation();
     profile.configure();
     const bool sampling = profile.enabled(state.entries);
@@ -1808,7 +1863,7 @@ bool shutdown() {
                                  "checkpoint-arms=%llu checkpoint-hits=%llu\n",
                 (unsigned long long)dynamic.stops, (unsigned long long)dynamic.handled,
                 (unsigned long long)dynamic.stale, (unsigned long long)dynamic.waits,
-                (unsigned long long)checkpoint.arms, (unsigned long long)checkpoint.hits);
+                (unsigned long long)guards[0].arms, (unsigned long long)guards[0].hits);
     }
     if (state.vp && console_diagnostics) {
         WHV_PROCESSOR_RUNTIME_COUNTERS runtime_counters{};
@@ -1832,10 +1887,10 @@ bool shutdown() {
             report("halt", activity.HaltInstructions);
             report("other", activity.OtherIntercepts);
         }
-        if (fpu_guard.page)
+        if (const guard_state &g = guards[fpu_guard_index]; g.page && g.handler == &fpu_guard_fault)
             std::fprintf(stderr, "[whp-fpu-guard] protects=%llu late-opens=%llu hits=%llu\n",
-                         (unsigned long long)fpu_guard.stats.protects, (unsigned long long)fpu_guard.stats.late_opens,
-                         (unsigned long long)fpu_guard.stats.hits);
+                         (unsigned long long)g.arms, (unsigned long long)g.late_opens,
+                         (unsigned long long)g.hits);
     }
     const bool counted = state.partition && console_diagnostics;
     if (state.vp) good = ok(WHvDeleteVirtualProcessor(state.partition, 0), "delete VP") && good;

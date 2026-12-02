@@ -62,10 +62,40 @@
                     const u32 reg = gp_dest ? body.pin(sub) : sub;
                     const u32 rm = memory ? 8 : gp_source ? body.pin(src) : src;
                     if (!memory && fp_errors) record_fault(false, FSK_FP_EXCEPTION);
-                    if (scalar) body.byte(0xf3);
-                    const u32 rex = 0x40 | ((reg >> 3) << 2) | (rm >> 3);
-                    if (rex != 0x40) body.byte(rex);
-                    body.bytes({0x0f, so, (memory ? 0 : 0xc0) | ((reg & 7) << 3) | (rm & 7)});
+                    if (so == 0x52 || so == 0x53) {
+                        // RSQRT and RCP return an estimate from a table that differs between CPU makers, so a
+                        // host's differs from the Pentium III's. The guest gets 1/sqrt(x) and 1/x rounded to
+                        // nearest, a denormal input or result taken as zero and MXCSR unchanged, as the CI does.
+                        u32 source = rm;
+                        if (memory) {
+                            // The load faults as the instruction would, before MXCSR changes.
+                            if (scalar) body.bytes({0xf3, 0x45, 0x0f, 0x10, 0x08}); // movss xmm9,[r8]
+                            else body.bytes({0x45, 0x0f, 0x28, 0x08}); // movaps xmm9,[r8]
+                            source = 9;
+                        }
+                        const auto xmm_op = [&](u8 op, u32 to, u32 from) { // op xmm(to),xmm(from)
+                            if (scalar) body.byte(0xf3);
+                            const u32 prefix_rex = 0x40 | ((to >> 3) << 2) | (from >> 3);
+                            if (prefix_rex != 0x40) body.byte(prefix_rex);
+                            body.bytes({0x0f, op, static_cast<u8>(0xc0 | ((to & 7) << 3) | (from & 7))});
+                        };
+                        body.bytes({0x41, 0x0f, 0xae, 0x9f}); body.imm32(static_cast<u32>(l.estimate_saved_mxcsr)); // stmxcsr
+                        body.bytes({0x41, 0x0f, 0xae, 0x97}); body.imm32(static_cast<u32>(l.estimate_mxcsr)); // ldmxcsr
+                        u32 divisor = source;
+                        if (so == 0x52) { xmm_op(0x51, 8, source); divisor = 8; } // sqrtss/sqrtps xmm8,source
+                        const u32 result = so == 0x52 ? 9 : 8;
+                        if (scalar) body.byte(0xf3);
+                        body.bytes({0x45, 0x0f, 0x10, static_cast<u8>(0x87 | ((result & 7) << 3))}); // movss/movups xmm,[r15+one]
+                        body.imm32(static_cast<u32>(l.estimate_one));
+                        xmm_op(0x5e, result, divisor); // divss/divps
+                        xmm_op(scalar ? 0x10 : 0x28, reg, result); // movss/movaps
+                        body.bytes({0x41, 0x0f, 0xae, 0x97}); body.imm32(static_cast<u32>(l.estimate_saved_mxcsr)); // ldmxcsr
+                    } else {
+                        if (scalar) body.byte(0xf3);
+                        const u32 rex = 0x40 | ((reg >> 3) << 2) | (rm >> 3);
+                        if (rex != 0x40) body.byte(rex);
+                        body.bytes({0x0f, so, (memory ? 0 : 0xc0) | ((reg & 7) << 3) | (rm & 7)});
+                    }
                     if (so == 0xc2 || so == 0xc6) body.byte(c.immediate0 & 255);
                     if (so == 0x2e || so == 0x2f) { body.flags_written = true; }
                     if (!scalar && ((so == 0x2a && !memory) || so == 0x2c || so == 0x2d)) {

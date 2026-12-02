@@ -75,6 +75,71 @@ CT_DEVICE_TYPE(xbox_light_gun, "xbox.light_gun", "Xbox Light Gun",
     CT_FACTORY(XBOX::USB::DEVICE::create_light_gun, XBOX::USB::DEVICE::release_controller),
     CT_POWER(XBOX::USB::DEVICE::power_on_controller, XBOX::USB::DEVICE::power_off_controller),
     CT_ENDPOINT_LIST(controller_endpoints), CT_PORT_LIST(light_gun_slots), CT_INTERFACE_LIST(light_gun_interfaces));
+// Capcom's Steel Battalion controller: on a controller port by itself (no hub, no slots). Its momentary buttons in
+// report order, the five toggle switches (a press flips one), the tuner's and gear lever's steps, then its axes.
+CT_ENDPOINTS(steel_battalion_endpoints,
+    CT_ENDPOINT("usb", "xbox.controller_port", XBOX::USB::DEVICE::bind_steel_battalion_endpoint));
+CT_CONTROLS(steel_battalion_controls,
+    CT_CONTROL("main_weapon", "Main weapon", "steel_battalion.main_weapon"),
+    CT_CONTROL("fire", "Fire (trigger)", "steel_battalion.fire"),
+    CT_CONTROL("lock_on", "Lock on", "steel_battalion.lock_on"),
+    CT_CONTROL("eject", "Eject", "steel_battalion.eject"),
+    CT_CONTROL("cockpit_hatch", "Cockpit hatch", "steel_battalion.cockpit_hatch"),
+    CT_CONTROL("ignition", "Ignition", "steel_battalion.ignition"),
+    CT_CONTROL("start", "Start", "steel_battalion.start"),
+    CT_CONTROL("open_close", "Multi monitor open/close", "steel_battalion.open_close"),
+    CT_CONTROL("map_zoom", "Map zoom in/out", "steel_battalion.map_zoom"),
+    CT_CONTROL("mode_select", "Mode select", "steel_battalion.mode_select"),
+    CT_CONTROL("sub_monitor", "Sub monitor mode select", "steel_battalion.sub_monitor"),
+    CT_CONTROL("zoom_in", "Main monitor zoom in", "steel_battalion.zoom_in"),
+    CT_CONTROL("zoom_out", "Main monitor zoom out", "steel_battalion.zoom_out"),
+    CT_CONTROL("fss", "F.S.S.", "steel_battalion.fss"),
+    CT_CONTROL("manipulator", "Manipulator", "steel_battalion.manipulator"),
+    CT_CONTROL("line_color", "Line color change", "steel_battalion.line_color"),
+    CT_CONTROL("washing", "Washing", "steel_battalion.washing"),
+    CT_CONTROL("extinguisher", "Extinguisher", "steel_battalion.extinguisher"),
+    CT_CONTROL("chaff", "Chaff", "steel_battalion.chaff"),
+    CT_CONTROL("tank_detach", "Tank detach", "steel_battalion.tank_detach"),
+    CT_CONTROL("override", "Override", "steel_battalion.override"),
+    CT_CONTROL("night_scope", "Night scope", "steel_battalion.night_scope"),
+    CT_CONTROL("f1", "F1", "steel_battalion.f1"),
+    CT_CONTROL("f2", "F2", "steel_battalion.f2"),
+    CT_CONTROL("f3", "F3", "steel_battalion.f3"),
+    CT_CONTROL("weapon_main", "Weapon control: main", "steel_battalion.weapon_main"),
+    CT_CONTROL("weapon_sub", "Weapon control: sub", "steel_battalion.weapon_sub"),
+    CT_CONTROL("magazine_change", "Magazine change", "steel_battalion.magazine_change"),
+    CT_CONTROL("comm_1", "Comm 1", "steel_battalion.comm_1"),
+    CT_CONTROL("comm_2", "Comm 2", "steel_battalion.comm_2"),
+    CT_CONTROL("comm_3", "Comm 3", "steel_battalion.comm_3"),
+    CT_CONTROL("comm_4", "Comm 4", "steel_battalion.comm_4"),
+    CT_CONTROL("comm_5", "Comm 5", "steel_battalion.comm_5"),
+    CT_CONTROL("sight_change", "Sight change (press)", "steel_battalion.sight_change"),
+    CT_CONTROL("filter_control", "Toggle: filter control", "steel_battalion.filter_control"),
+    CT_CONTROL("oxygen_supply", "Toggle: oxygen supply", "steel_battalion.oxygen_supply"),
+    CT_CONTROL("fuel_flow_rate", "Toggle: fuel flow rate", "steel_battalion.fuel_flow_rate"),
+    CT_CONTROL("buffer_material", "Toggle: buffer material", "steel_battalion.buffer_material"),
+    CT_CONTROL("vt_location", "Toggle: VT-location measurement", "steel_battalion.vt_location"),
+    CT_CONTROL("tuner_left", "Tuner: one step left", "steel_battalion.tuner_left"),
+    CT_CONTROL("tuner_right", "Tuner: one step right", "steel_battalion.tuner_right"),
+    CT_CONTROL("gear_down", "Gear: down", "steel_battalion.gear_down"),
+    CT_CONTROL("gear_up", "Gear: up", "steel_battalion.gear_up"),
+    {.id = {"aim_x"}, .label = "Aiming lever X", .kind = HCK_analog_axis, .semantic_id = {"steel_battalion.aim_x"}},
+    {.id = {"aim_y"}, .label = "Aiming lever Y", .kind = HCK_analog_axis, .semantic_id = {"steel_battalion.aim_y"}},
+    {.id = {"rotation"}, .label = "Rotation lever", .kind = HCK_analog_axis, .semantic_id = {"steel_battalion.rotation"}},
+    {.id = {"sight_x"}, .label = "Sight change X", .kind = HCK_analog_axis, .semantic_id = {"steel_battalion.sight_x"}},
+    {.id = {"sight_y"}, .label = "Sight change Y", .kind = HCK_analog_axis, .semantic_id = {"steel_battalion.sight_y"}},
+    {.id = {"pedal_left"}, .label = "Left pedal (slide step)", .kind = HCK_analog_axis, .semantic_id = {"steel_battalion.pedal_left"}},
+    {.id = {"pedal_middle"}, .label = "Middle pedal (brake)", .kind = HCK_analog_axis, .semantic_id = {"steel_battalion.pedal_middle"}},
+    {.id = {"pedal_right"}, .label = "Right pedal (accelerator)", .kind = HCK_analog_axis, .semantic_id = {"steel_battalion.pedal_right"}},
+    {.id = {"tuner"}, .label = "Tuner dial", .kind = HCK_analog_axis, .semantic_id = {"steel_battalion.tuner"}},
+    {.id = {"gear"}, .label = "Gear lever", .kind = HCK_analog_axis, .semantic_id = {"steel_battalion.gear"}});
+CT_INTERFACES(steel_battalion_interfaces,
+    CT_CONTROL_INTERFACE("controls", "Steel Battalion controller", HID_CONTROLLER,
+        XBOX::USB::DEVICE::bind_steel_battalion_hid, steel_battalion_controls));
+CT_DEVICE_TYPE(xbox_steel_battalion, "xbox.steel_battalion", "Steel Battalion Controller",
+    CT_FACTORY(XBOX::USB::DEVICE::create_steel_battalion, XBOX::USB::DEVICE::release_steel_battalion),
+    CT_POWER(XBOX::USB::DEVICE::power_on_steel_battalion, XBOX::USB::DEVICE::power_off_steel_battalion),
+    CT_ENDPOINT_LIST(steel_battalion_endpoints), CT_INTERFACE_LIST(steel_battalion_interfaces));
 // The Xbox Communicator: a headset and microphone, in the top expansion slot (the voice driver's only slot).
 CT_ENDPOINTS(communicator_endpoints, CT_ENDPOINT("usb", "xbox.expansion_slot", XBOX::USB::DEVICE::bind_communicator_endpoint));
 CT_INTERFACES(communicator_interfaces,
@@ -83,6 +148,13 @@ CT_DEVICE_TYPE(xbox_communicator, "xbox.communicator", "Xbox Communicator",
     CT_FACTORY(XBOX::USB::DEVICE::create_communicator, XBOX::USB::DEVICE::release_communicator),
     CT_POWER(XBOX::USB::DEVICE::power_on_communicator, XBOX::USB::DEVICE::power_off_communicator),
     CT_ENDPOINT_LIST(communicator_endpoints), CT_INTERFACE_LIST(communicator_interfaces));
+// The karaoke microphone module (the Music Mixer's and the karaoke games' microphone), in an expansion slot.
+CT_INTERFACES(karaoke_microphone_interfaces,
+    CT_INTERFACE("voice", "Microphone", HID_VOICE, XBOX::USB::DEVICE::bind_communicator_voice));
+CT_DEVICE_TYPE(xbox_karaoke_microphone, "xbox.karaoke_microphone", "Xbox Karaoke Microphone",
+    CT_FACTORY(XBOX::USB::DEVICE::create_karaoke_microphone, XBOX::USB::DEVICE::release_communicator),
+    CT_POWER(XBOX::USB::DEVICE::power_on_communicator, XBOX::USB::DEVICE::power_off_communicator),
+    CT_ENDPOINT_LIST(communicator_endpoints), CT_INTERFACE_LIST(karaoke_microphone_interfaces));
 // A memory unit: an 8 MB card.
 CT_ENDPOINTS(memory_unit_endpoints, CT_ENDPOINT("usb", "xbox.expansion_slot", XBOX::USB::DEVICE::bind_memory_unit_endpoint));
 CT_EXTENSIONS(memory_unit_extensions, ".bin");
@@ -398,7 +470,7 @@ FAMILY("xbox", "Microsoft Xbox", "Microsoft");
 }
 
 REGISTER_HARDWARE(xbox, family, device, controller_contract, expansion_contract, xbox_controller, xbox_light_gun,
-                  xbox_memory_unit, xbox_communicator);
+                  xbox_steel_battalion, xbox_memory_unit, xbox_communicator, xbox_karaoke_microphone);
 bool xbox_system_config_from_request(const machine_construction_request &request,
     system_config &config, configuration_error &error) {
     error.clear();

@@ -408,5 +408,63 @@ i32 inspect_replay(i32 argc, char **argv) {
     }
     return 0;
 }
+
+// inspect-replay-many: many captures in one process, for a corpus. Each stdin line names a capture and a directory,
+// tab-separated; the capture's last frame is replayed until no pipeline is left to build, as inspect-replay does,
+// and its targets' colours go to the directory as frame-N-all-<color>-<zeta>-color.png. The Vulkan device and the
+// renderer stay up between captures, so pipelines built for one serve the next; each replay forgets the images of
+// the one before. A line on stdout reports each capture: "done <dir> <targets>" or "failed <dir> <why>". The
+// environment chooses the renderer as for inspect-replay (NVXX_SPECIALIZE=0, INSPECT_SCALE).
+i32 inspect_replay_many(i32, char **) {
+    vk_context device;
+    if (!device.init(nullptr, false)) { fprintf(stderr, "inspect-replay-many: no Vulkan device\n"); return 1; }
+    NVxx_inspector inspector;
+    if (!inspector.setup(&device)) { fprintf(stderr, "inspect-replay-many: the renderer could not start\n"); return 1; }
+    if (const u32 sixths = scales::sixths_of(test_env("INSPECT_SCALE"))) inspector.renderer.set_render_scale(sixths);
+    const NVxx_inspector::options everything;
+    std::string line;
+    char buffer[4096];
+    while (std::fgets(buffer, sizeof buffer, stdin)) {
+        line.assign(buffer);
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+        const size_t tab = line.find('\t');
+        if (line.empty()) continue;
+        if (tab == std::string::npos) { printf("failed - no tab in: %s\n", line.c_str()); fflush(stdout); continue; }
+        const std::string path = line.substr(0, tab), dir = line.substr(tab + 1);
+        std::string error;
+        std::vector<NVxx_inspect_seed> seeds;
+        const auto frames = NVxx_inspector::load(path.c_str(), error, &seeds);
+        if (frames.empty()) { printf("failed %s %s\n", dir.c_str(), error.empty() ? "no frames" : error.c_str()); fflush(stdout); continue; }
+        const auto &frame = *frames.back();
+        const NVxx_inspect_frame *warm = frames.size() > 1 && frames[frames.size() - 2]->number + 1 == frame.number
+            ? frames[frames.size() - 2].get() : nullptr;
+        for (u32 round = 0; round < 8; ++round) {
+            inspector.replay(frame, warm, everything, seeds);
+            if (!inspector.renderer.compiling()) break;
+            while (inspector.renderer.compiling()) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        // The images come from one more replay, as inspect-replay's do: a pipeline asked for during the last
+        // round may finish just after it, and that round drew with its stand-in.
+        inspector.replay(frame, warm, everything, seeds);
+        std::error_code made;
+        std::filesystem::create_directories(dir, made);
+        const std::string at = dir + "/frame-" + std::to_string(frame.number) + "-all";
+        unwritten check;
+        u32 written = 0;
+        std::vector<u32> rgba;
+        for (const auto &target : inspector.targets()) {
+            char name[96];
+            std::snprintf(name, sizeof name, "-%08x-%08x", target.color_offset, target.zeta_offset);
+            if (!inspector.renderer.read_target_rgba(target, rgba)) continue;
+            for (u32 &pixel : rgba) pixel |= 0xff000000u;
+            written += write_png(at + name + "-color.png", target.width, target.height, rgba.data(), check);
+        }
+        if (check.count) printf("failed %s %u files could not be written\n", dir.c_str(), check.count);
+        else printf("done %s %u\n", dir.c_str(), written);
+        fflush(stdout);
+    }
+    inspector.teardown();
+    return 0;
+}
 #endif
 } // namespace headless

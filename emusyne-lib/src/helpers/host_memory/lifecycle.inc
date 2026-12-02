@@ -1,6 +1,8 @@
 bool install_mapping_backend(const mapping_backend &backend) {
+    [[maybe_unused]] const layer_guard held_layer;
     if (!g_backing.machine || g_backing.backend.map || !backend.backing || !backend.window ||
-        !backend.map || !backend.protect || !backend.unmap || g_context_set.mapped_linear_pages)
+        !backend.map || !backend.protect || !backend.unmap ||
+        (VCPUS == 1 ? vcpu().mapped_linear_pages : vcpu().current ? vcpu().current->mapped_linear_pages : 0))
         return false;
     for (auto *context : g_context_set.all) {
         if (context->mapped_linear_pages) return false;
@@ -28,10 +30,11 @@ bool install_mapping_backend(const mapping_backend &backend) {
     return true;
 }
 
-void remove_mapping_backend() { g_backing.backend = {}; }
+void remove_mapping_backend() { [[maybe_unused]] const layer_guard held_layer; g_backing.backend = {}; }
 
 bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
            u8 **read_window_out, u8 **write_window_out, u32 **physical_page_out) {
+    [[maybe_unused]] const layer_guard held_layer;
     if (g_backing.machine) return false;
 #if defined(_WIN32)
     if (!g_backing.window_reserver) {
@@ -188,7 +191,8 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
         close_backing(fd);
         return false;
     }
-    memcpy(ram, old_ram, ram_size);
+    // No old RAM: the new backing is already zeroed, and a copy would only commit every page.
+    if (old_ram) memcpy(ram, old_ram, ram_size);
 
     g_backing.bound_client = machine;
     g_backing.machine = &g_backing.bound_client;
@@ -201,12 +205,12 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
 #endif
     g_backing.lfb = static_cast<u8 *>(lfb);
     policy_lfb_attached(g_backing.lfb);
-    g_context_set.window_pool = static_cast<u8 *>(window_pool);
-    g_context_set.read_window = g_context_set.write_window = g_context_set.window_pool + policy_first_view(g_geometry.window_span);
-    g_context_set.physical_page = physical_page;
-    g_context_set.mapped_linear_page = mapped_linear_page;
-    g_context_set.mapping_flags = mapping_flags;
-    g_context_set.listed_page = listed_page;
+    vcpu().window_pool = static_cast<u8 *>(window_pool);
+    vcpu().read_window = vcpu().write_window = vcpu().window_pool + policy_first_view(g_geometry.window_span);
+    vcpu().physical_page = physical_page;
+    vcpu().mapped_linear_page = mapped_linear_page;
+    vcpu().mapping_flags = mapping_flags;
+    vcpu().listed_page = listed_page;
     g_context_set.write_alias_possible.assign(ram_size >> 12, 0);
     g_write_log.protected_page.assign(ram_size >> 12, 0);
     g_backing.protection.reasons.assign(ram_size >> 12, 0);
@@ -251,22 +255,22 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     std::fill(std::begin(g_counters.dispatch_code_invalidates), std::end(g_counters.dispatch_code_invalidates), 0);
     g_counters.dispatch_global_invalidates = g_counters.dispatch_hard_resets = 0;
     g_counters.dispatch_bank_invalidates = g_counters.dispatch_bank_pages = g_counters.dispatch_bank_slots = 0;
-    g_context_set.mapped_linear_pages = 0;
+    vcpu().mapped_linear_pages = 0;
     g_context_set.all.clear();
     g_context_set.token_clock = 0;
     initial_context->token = next_context_token();
-    initial_context->pool = g_context_set.window_pool;
-    initial_context->read = g_context_set.read_window;
-    initial_context->write = g_context_set.write_window;
+    initial_context->pool = vcpu().window_pool;
+    initial_context->read = vcpu().read_window;
+    initial_context->write = vcpu().write_window;
     initial_context->dispatch =
         g_dispatch.enabled ? static_cast<u8 *>(dispatch_aperture) : nullptr;
-    initial_context->physical_page = g_context_set.physical_page;
-    initial_context->mapped_linear_page = g_context_set.mapped_linear_page;
-    initial_context->mapping_flags = g_context_set.mapping_flags;
-    initial_context->listed_page = g_context_set.listed_page;
+    initial_context->physical_page = vcpu().physical_page;
+    initial_context->mapped_linear_page = vcpu().mapped_linear_page;
+    initial_context->mapping_flags = vcpu().mapping_flags;
+    initial_context->listed_page = vcpu().listed_page;
     initial_context->last_use = 1;
     g_context_set.all.push_back(initial_context);
-    g_context_set.current = initial_context;
+    vcpu().current = initial_context;
     g_context_set.clock = 1;
     g_backing.ram_fd = fd;
     g_counters.read_maps = g_counters.write_maps = g_counters.flush_ranges = 0;
@@ -276,7 +280,7 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     g_counters.largest_batch = 0;
     g_counters.mprotect_fallbacks = g_counters.code_revokes = 0;
     policy_setup_done(*initial_context);
-    publish_context_token(g_context_set.current);
+    publish_context_token(vcpu().current);
 #if !defined(_WIN32)
     struct sigaction action{};
     action.sa_sigaction = on_signal;
@@ -292,20 +296,21 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
             "direct LFB backing %.0f MB"
             ", host dispatch %s"
             "\n",
-            g_context_set.read_window, g_context_set.write_window,
+            vcpu().read_window, vcpu().write_window,
             static_cast<unsigned long long>(g_geometry.window_bytes >> 30),
             static_cast<f64>(g_backing.ram_bytes) / 1048576.0,
             static_cast<f64>(g_backing.lfb_bytes) / 1048576.0
             , g_dispatch.enabled ? "on" : "off"
             );
     *ram_out = g_backing.ram;
-    *read_window_out = g_context_set.read_window;
-    *write_window_out = g_context_set.write_window;
-    *physical_page_out = g_context_set.physical_page;
+    *read_window_out = vcpu().read_window;
+    *write_window_out = vcpu().write_window;
+    *physical_page_out = vcpu().physical_page;
     return true;
 }
 
 void teardown() {
+    [[maybe_unused]] const layer_guard held_layer;
     if (!g_backing.machine) return;
     policy_teardown_begin();
     publish_context_token(nullptr);
@@ -353,12 +358,12 @@ void teardown() {
 #endif
     close_backing(g_backing.ram_fd);
     g_backing.machine = nullptr;
-    g_backing.ram = g_backing.host_ram = g_backing.lfb = g_context_set.read_window = g_context_set.write_window = g_context_set.window_pool = nullptr;
-    g_context_set.physical_page = nullptr;
-    g_context_set.mapped_linear_page = nullptr;
-    g_context_set.mapping_flags = g_context_set.listed_page = nullptr;
-    g_context_set.current = nullptr;
-    g_context_set.mapped_linear_pages = 0;
+    g_backing.ram = g_backing.host_ram = g_backing.lfb = vcpu().read_window = vcpu().write_window = vcpu().window_pool = nullptr;
+    vcpu().physical_page = nullptr;
+    vcpu().mapped_linear_page = nullptr;
+    vcpu().mapping_flags = vcpu().listed_page = nullptr;
+    vcpu().current = nullptr;
+    vcpu().mapped_linear_pages = 0;
     g_backing.ram_bytes = g_backing.lfb_bytes = g_backing.lfb_file_offset = 0;
     g_geometry.window_bytes = g_geometry.window_span = g_geometry.window_pool_bytes = 0;
     g_geometry.window_leading_guard = 0;

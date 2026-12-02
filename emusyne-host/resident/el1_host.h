@@ -34,6 +34,8 @@ int call_host_service(host_service service, void *request);
 unsigned stage1_va_bits();
 // ACTLR_EL1.EnTSO bit
 bool set_tso_memory_model(bool enabled);
+// Before the VM exists: how many threads will enter it, each on its own vCPU. One by default.
+bool set_vcpu_count(unsigned count);
 
 using fault_context = host_memory::aarch64_fault_context;
 
@@ -98,14 +100,46 @@ struct timer_registers {
     uint64_t get(unsigned n) const;
     void set(unsigned n, uint64_t value) const;
     bool protect_checkpoint() const;
+    bool protect_guard(unsigned index) const;
     bool enter_in_place() const;
 };
 using timer_handler = uint64_t (*)(void *opaque, uint64_t pc, uint64_t counter,
                                    const timer_registers &registers);
 void set_timer_handler(timer_handler handler, void *opaque);
 using checkpoint_handler = bool (*)(void *opaque, uint64_t address, fault_context &context);
+// A vCPU's guard pages: up to guard_pages, each with its own handler and opaque; index 0 is its
+// checkpoint, and the calls named for the checkpoint are index 0's. A store to one, once
+// protected, faults to that page's handler on that vCPU, given the fault address and a context
+// it may change (to step over the store, say, or resume elsewhere). The runtime keeps only each
+// page's address: the caller places the page (x86 right before its CPU state), so a check stays
+// one store at a fixed offset from the state pointer.
+constexpr unsigned guard_pages = 4;
+bool set_guard_page(unsigned vcpu, unsigned index, void *page, checkpoint_handler handler, void *opaque);
+bool set_checkpoint_page(unsigned vcpu, void *page, checkpoint_handler handler, void *opaque);
+// vCPU 0's checkpoint page.
 bool set_checkpoint_page(void *page, checkpoint_handler handler, void *opaque);
+// Only a vCPU arms its own pages: from guest code (these calls), or from its timer or kick
+// handler on its own thread (timer_registers::protect_guard). Another thread that wants it
+// stopped writes its request, then kicks it.
+bool protect_guard(unsigned index);
+bool protect_checkpoint();
+// The calling vCPU's own pages.
+void unprotect_guard(unsigned index);
 void unprotect_checkpoint();
+// Above one vCPU: kick(vcpu), from any thread, stops that vCPU out of guest code; before it runs
+// guest code again, on its own thread, the kick handler runs (one per process; current_vcpu()
+// names the vCPU). A vCPU out of the VM when kicked (in a host service, asleep in WFI) runs it
+// before it re-enters. Kicks before the handler runs are one kick. A kick does not end a WFI
+// sleep: wake does. What the kicker wrote before kick, the handler sees.
+using kick_handler = void (*)(void *opaque, uint64_t pc, const timer_registers &registers);
+void set_kick_handler(kick_handler handler, void *opaque);
+bool kick(unsigned vcpu);
+// The calling thread's vCPU: 0 for the VM's first thread, then in the order threads first
+// entered; ~0u for a thread with none. WHP and KVM: 0.
+unsigned current_vcpu();
+// Ends the vCPU's WFI sleep, from any thread. A wake that comes while it runs is kept and ends
+// its next WFI at once; wakes before it sleeps again are one wake.
+void wake(unsigned vcpu);
 // In-place service: it runs with C's floating-point control, FPCR 0.
 using in_place_service = void (*)(void *opaque, const fault_context &context);
 void set_in_place_service(in_place_service service, void *opaque);
@@ -119,4 +153,11 @@ void mark_process_layout();
 bool restartable();
 int enter(int (*fn)(void *), void *arg);
 void note_progress();
+// A guest that stopped where the VM cannot follow (enter returned -1 from inside its run) is left
+// mid-run, holding whatever it held: libc's atexit lock, a static's guard, a stream's lock. The
+// process may go on to report it, but must not leave through exit(), whose handlers can wait on
+// those for ever. abandoned_reason() says why (null while no guest was left); leave() ends the
+// process at once with the status, flushing stdout if no one holds it.
+const char *abandoned_reason();
+[[noreturn]] void leave(int status);
 } // namespace el1

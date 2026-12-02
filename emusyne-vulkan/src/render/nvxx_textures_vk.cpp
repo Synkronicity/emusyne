@@ -687,6 +687,13 @@ NVxx_renderer::gpu_texture *NVxx_renderer::get_texture(const NVxx::graphics::tex
         if (!depth) return &white_texture;
         static gpu_texture rendered;
         rendered = {depth->image, depth->sample_view, nullptr, depth->width, depth->height, 1, depth->layout};
+        // The image holds the zeta as drawn, which can be larger than the texture that reads it (Group S
+        // Challenge's shadow strip: a 2048x128 texture in a 2048x256 zeta): a linear texture's texel coordinates
+        // are then that image's.
+        if (layout.linear) {
+            state.tex_info[slot][0] = depth->width;
+            state.tex_info[slot][1] = depth->height;
+        }
         if (stereo) state.tex_info[slot][2] |= stage_eye_layer;
         return &rendered;
     }

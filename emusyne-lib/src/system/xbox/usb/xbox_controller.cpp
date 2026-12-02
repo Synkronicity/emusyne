@@ -65,7 +65,8 @@ void controller::refresh_slots() {
 void controller::name_slots() {
     for (u8 n = 0; n < 2; ++n) {
         if (voices[n])
-            std::snprintf(voices[n]->voice.voice.label, sizeof voices[n]->voice.voice.label, "Xbox Communicator %u%c",
+            std::snprintf(voices[n]->voice.voice.label, sizeof voices[n]->voice.voice.label, "%s %u%c",
+                          voices[n]->kind == communicator::variant::karaoke ? "Xbox Karaoke Microphone" : "Xbox Communicator",
                           console_port ? console_port : 1u, n ? 'B' : 'A');
         if (!slots[n]) continue;
         auto &storage = slots[n]->storage.removable_storage;
@@ -78,6 +79,16 @@ namespace {
 constexpr endpoint_operations usb_operations{};
 bool attach(void *object, const attachment_endpoint_binding &endpoint) {
     auto *port = static_cast<controller_port *>(object);
+    if (endpoint.operations == &steel_battalion_operations) {
+        auto *steel = static_cast<steel_battalion *>(endpoint.object);
+        if (!port || !port->board || !steel) return false;
+        auto &hub = port->board->internal_hub;
+        if (hub.ports[port->hub_port - 1].attached) return false;
+        hub.attach(port->hub_port, steel);
+        steel->hid.connected = steel->hid.enabled = true;
+        port->steel = steel;
+        return true;
+    }
     auto *plugged = static_cast<controller *>(endpoint.object);
     if (!port || !port->board || !plugged || endpoint.operations != &usb_operations) return false;
     auto &hub = port->board->internal_hub;
@@ -92,6 +103,15 @@ bool attach(void *object, const attachment_endpoint_binding &endpoint) {
 
 void detach(void *object, const attachment_endpoint_binding &endpoint) {
     auto *port = static_cast<controller_port *>(object);
+    if (endpoint.operations == &steel_battalion_operations) {
+        auto *steel = static_cast<steel_battalion *>(endpoint.object);
+        if (!port || !port->board || port->steel != steel) return;
+        auto &hub = port->board->internal_hub;
+        if (hub.ports[port->hub_port - 1].attached == steel) hub.attach(port->hub_port, nullptr);
+        steel->hid.connected = steel->hid.enabled = false;
+        port->steel = nullptr;
+        return;
+    }
     auto *plugged = static_cast<controller *>(endpoint.object);
     if (!port || !port->board || !plugged) return;
     auto &hub = port->board->internal_hub;

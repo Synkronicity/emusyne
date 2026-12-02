@@ -15,12 +15,17 @@ namespace XBOX::USB {
 // The host's audio reaches the microphone through `mic` and leaves the earpiece through `headset` (the
 // frontend's side of `voice`). With fixed timing a frame's samples are taken at the frame's start, as the
 // frame's pad state is; with host timing each packet takes what the host has delivered.
+// The karaoke microphone module (045E:0501, the Music Mixer's and the karaoke games' "high fidelity" microphone) is
+// the same function with no earpiece: one interface of class 79h, subclass 1, its isochronous IN endpoint 1 sized
+// for 48 kHz (96 bytes a frame), the rate it runs at until a title asks for another.
 struct communicator final : ::USB::device {
+    enum class variant : u8 { communicator, karaoke };
     static constexpr u32 ring_samples = 1u << 15; // 1.4 s at 24 kHz
     physical_io_device voice{};
     audio_mono_ring mic, headset;
 
-    explicit communicator(u32 instance);
+    explicit communicator(u32 instance, variant kind = variant::communicator);
+    const variant kind;
     void bus_reset() override;
     void start_of_frame() override;
     // The emulated frame starts (fixed timing: `frame_by_frame`): the microphone's samples for it are taken
@@ -36,10 +41,11 @@ protected:
     bool configure(u8 value) override;
 private:
     void set_rate(u8 index);
+    void set_rate_hz(u32 hz);
     [[nodiscard]] u32 packet_samples() const;
     void take_from_host();
     void catch_up(u32 keep, bool drop_voiced);
-    u8 rate_index{2};
+    u32 rate_hz{16000};
     bool agc{};
     bool frame_by_frame{};
     u32 frame_count{};
@@ -52,6 +58,7 @@ private:
 inline constexpr endpoint_operations communicator_operations{};
 namespace DEVICE {
 void *create_communicator(void *context, device_instance_id instance_id);
+void *create_karaoke_microphone(void *context, device_instance_id instance_id);
 void release_communicator(void *context, void *device);
 void power_on_communicator(void *device);
 void power_off_communicator(void *device);

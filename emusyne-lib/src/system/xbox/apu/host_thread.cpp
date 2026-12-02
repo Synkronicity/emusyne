@@ -100,11 +100,8 @@ void core::start_apu_thread() {
     if (apu_host.thread.enabled || !dynamic.enabled || !apu_host.thread.wait) return;
     if (!apu_gets_thread(true)) return;
     const i32 cores = WorkPool::performance_cores();
-    {
-        const char *v = test_env("XBOX_APU_ASYNC");
-        apu_host.thread.async.store(!(v && !std::strcmp(v, "0")) && !dynamic.paced && !DSP56300::core::host_logging(), std::memory_order_relaxed);
-        apu.front_end.roomy = apu_host.thread.async.load(std::memory_order_relaxed);
-    }
+    apu_host.thread.async.store(apu_async_wanted(dynamic.paced), std::memory_order_relaxed);
+    apu.front_end.roomy = apu_host.thread.async.load(std::memory_order_relaxed);
     if (const char *v = test_env("XBOX_APU_HOLD_MS"); v && *v) apu_host.thread.hold.limit_ms = std::strtoull(v, nullptr, 10); // TEMP
     if (const char *v = test_env("XBOX_NATIVE_GETTER"); v && !std::strcmp(v, "0")) apu_host.thread.native_getter = false; // TEMP
     if (const char *v = test_env("XBOX_APU_LOCK"); v && *v) apu_host.thread.lock_mode = static_cast<u32>(std::strtoul(v, nullptr, 10)); // TEMP
@@ -644,6 +641,11 @@ void core::apu_thread_service(u64 at) {
         front_end.drain_limit = ~0u;
         apu_thread.walking.store(false, std::memory_order_release);
     }
+}
+
+bool core::apu_async_wanted(bool paced) {
+    const char *v = test_env("XBOX_APU_ASYNC");
+    return !paced && !(v && !std::strcmp(v, "0")) && !DSP56300::core::host_logging();
 }
 
 void core::apu_set_async(bool on) {

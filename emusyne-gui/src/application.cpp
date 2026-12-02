@@ -103,6 +103,7 @@ extern char **environ;
 #include "system/ps1/ps1_bus.h" // PS1 GP0 command-list window reads PS1::core::gpu_cap
 #endif
 #include "virtual_input.h"
+#include "steel_battalion_panel.h"
 #include "helpers/path_util.h"
 #include "helpers/serialize/serialize.h"
 #include "helpers/build_info.h"
@@ -3971,6 +3972,7 @@ bool imgui_emusyne_app::el1_stop_ends_app()
     if (!el1_stopped.load(std::memory_order_acquire)) return false;
     const bool failed = el1_failed.load(std::memory_order_relaxed);
     const std::string reason = !el1_failure_reason.empty() ? el1_failure_reason
+        : el1::abandoned_reason() ? std::string(el1::abandoned_reason())
         : std::string("its run in the resident VM failed; the details are in the log ([el1] and [whp] lines)");
     if (el1_preflight || benchmark_mode) {
         if (failed) std::fprintf(stderr, "[emusyne] exiting: the machine stopped: %s\n", reason.c_str());
@@ -4817,6 +4819,7 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
             else
                 settings.set_show_virtual_keyboard_global(false);
         }
+        steel_battalion_panels(fsys, settings, virtual_inputs && !fullscreen);
     }
     if (fsys && !fullscreen) fsys->render_rtc_window();
     hotkeys[0] = 0; // reserved
@@ -4898,11 +4901,30 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
         HID_digital_button *dpad_left{};
         HID_digital_button *dpad_right{};
         if (controller_interface && controller_interface->description) {
+            const device_instance *owner = fsys->machine->devices->find_device(controller_interface->owner_id);
+            const std::string_view device_type = owner && owner->type ? owner->type->id.value : std::string_view{};
             for (const hid_control_description &control : controller_interface->description->controls) {
                 if (control.kind == HCK_analog_axis) continue;
                 auto *button = static_cast<HID_digital_button *>(controller_interface->resolved_control(control.id.value));
                 const JKEYS semantic = jkey_for_hid_semantic(control.semantic_id.value);
-                if (!button || semantic == JK_NONE) continue;
+                if (!button) continue;
+                // A button no common semantic names (a Steel Battalion controller's) has only the bindings made
+                // for it, by its device type and id.
+                if (semantic == JK_NONE) {
+                    if (kbd_this) {
+                        const Binding keyboard =
+                            settings.get_input_control(core_key, pnum + 1, device_type, control.id.value, false);
+                        if (!keyboard.is_none() && keyboard.is_held()) button->physical_state = 1;
+                    }
+                    if (padix >= 0) {
+                        const Binding pad =
+                            settings.get_input_control(core_key, pnum + 1, device_type, control.id.value, true);
+                        if (!pad.is_none() && (pad.source == BindingSource::GamepadButton
+                                                   ? gp::button_for_game(padix, pad.gamepad_btn) : pad.is_held(padix)))
+                            button->physical_state = 1;
+                    }
+                    continue;
+                }
 
                 if (kbd_this) {
                     Binding keyboard = settings.get_input_kbd(core_key, pnum + 1, semantic);
@@ -4992,14 +5014,18 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
                 continue;
             }
             bool is_trig = strstr(aa.name, "trig") != nullptr;
+            // An axis that rests at its low end (a trigger, a pedal): a pad axis presses it from there.
+            const bool one_sided = is_trig || aa.neutral == aa.min;
             const u32 rest = aa.neutral;
             u32 value = rest;
             JKEYS semantic = JK_NONE;
+            const hid_control_description *axis_control{};
             if (controller_interface && controller_interface->description)
                 for (const hid_control_description &control : controller_interface->description->controls)
                     if (control.kind == HCK_analog_axis &&
                         controller_interface->resolved_control(control.id.value) == &aa) {
                         semantic = jkey_for_hid_semantic(control.semantic_id.value);
+                        axis_control = &control;
                         break;
                     }
             if (kbd_this) {
@@ -5021,15 +5047,18 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
             int gpax = -1; bool gpinv = false;
             Binding gpb = settings.get_input_axis(core_key, pnum + 1, (int)aa.id, true, /*pad=*/true);
             if (!gpb.is_none() && gpb.source == BindingSource::GamepadAxis) { gpax = gpb.gamepad_axis; gpinv = !gpb.axis_positive; }
-            else if (padix >= 0) gpax = gp_auto_axis(aa.name);
+            // The auto-map follows a pad's own sticks and triggers, by name; another device's axes (a Steel
+            // Battalion controller's aiming lever and sight stick) take only the pad axes bound to them.
+            else if (padix >= 0 && (!axis_control || axis_control->semantic_id.value.starts_with("controller.")))
+                gpax = gp_auto_axis(aa.name);
             if (gpax >= 0 && padix >= 0) {
                 float v = gp::axis_idx(padix, gpax);
-                if (!is_trig) v = eliminate_dead_zone(v, gpax);
+                if (!one_sided) v = eliminate_dead_zone(v, gpax);
                 if (gpinv) v = -v;
                 u32 gval;
-                if (is_trig) {
+                if (one_sided) {
                     v = v < 0 ? 0 : v > 1 ? 1 : v;
-                    const float skip = skip_trigger_dead_zone[strstr(aa.name, "right") != nullptr];
+                    const float skip = is_trig ? skip_trigger_dead_zone[strstr(aa.name, "right") != nullptr] : 0.0f;
                     if (skip > 0.0f) v = AppSettings::dead_zone_reach(v, skip);
                     gval = static_cast<u32>(v * 0xFFFF);
                 }
@@ -7373,7 +7402,7 @@ static void render_microphone_settings(AppSettings &settings, voice_audio &voice
         ImGui::BulletText("%s", label.c_str());
         ImGui::Indent(16.0f);
         choose("Microphone", label, false);
-        choose("Earpiece", label, true);
+        if (voice.has_earpiece(label)) choose("Earpiece", label, true);
         ImGui::Unindent(16.0f);
         ImGui::PopID();
     }
@@ -8251,27 +8280,33 @@ void imgui_emusyne_app::render_settings_page_input()
                 static const char* player_labels[] = { "P1", "P2", "P3", "P4" };
                 for (int p = 1; p <= num_players; p++) {
                     if (ImGui::BeginTabItem(player_labels[p - 1])) {
-                        struct BtnRow { int dbcid; const char* name; };
-                        BtnRow rows[20];
-                        int nrows = 0;
+                        // A button no common semantic names (a Steel Battalion controller's) binds by its device
+                        // type and control id; its row's dbcid is a negative stand-in below -1 for the capture.
+                        struct BtnRow { int dbcid; const char* name; std::string_view control; };
+                        std::vector<BtnRow> rows;
+                        std::string_view device_type;
 
                         if (live && cptrs[p-1]->vec && fsys->machine && fsys->machine->devices) {
                             physical_io_device &controller = cptrs[p-1]->get();
                             const device_interface_instance *interface =
                                 fsys->machine->devices->find_interface(HID_CONTROLLER, &controller);
+                            const device_instance *owner =
+                                interface ? fsys->machine->devices->find_device(interface->owner_id) : nullptr;
+                            if (owner && owner->type) device_type = owner->type->id.value;
                             if (interface && interface->description)
                                 for (const hid_control_description &control : interface->description->controls) {
-                                    if (control.kind == HCK_analog_axis || nrows >= 20) continue;
+                                    if (control.kind == HCK_analog_axis) continue;
                                     const JKEYS semantic = jkey_for_hid_semantic(control.semantic_id.value);
-                                    if (semantic != JK_NONE) rows[nrows++] = {semantic, control.label.data()};
+                                    if (semantic != JK_NONE) rows.push_back({semantic, control.label.data(), {}});
+                                    else if (!device_type.empty())
+                                        rows.push_back({-2 - static_cast<int>(rows.size()), control.label.data(),
+                                                        control.id.value});
                                 }
                         } else {
-                            for (int bi = 0; bi < num_button_defs && nrows < 20; bi++)
-                                rows[nrows++] = {
-                                    button_defs[bi].dbcid,
-                                    button_defs[bi].name,
-                                };
+                            for (int bi = 0; bi < num_button_defs; bi++)
+                                rows.push_back({button_defs[bi].dbcid, button_defs[bi].name, {}});
                         }
+                        const int nrows = static_cast<int>(rows.size());
 
                         if (ImGui::BeginTable("##btntbl", 5,
                                 ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchProp)) {
@@ -8285,6 +8320,23 @@ void imgui_emusyne_app::render_settings_page_input()
                             for (int bi = 0; bi < nrows; bi++) {
                                 int dbcid = rows[bi].dbcid;
                                 const char* btn_label = rows[bi].name;
+                                const std::string_view named = rows[bi].control;
+                                const char *row_core = settings_cores[i].key;
+                                const auto get_binding = [&](bool is_pad) {
+                                    if (!named.empty()) return settings.get_input_control(row_core, p, device_type, named, is_pad);
+                                    return is_pad ? settings.get_input_pad(row_core, p, dbcid)
+                                                  : settings.get_input_kbd(row_core, p, dbcid);
+                                };
+                                const auto set_binding = [&](bool is_pad, const Binding &binding) {
+                                    if (!named.empty()) settings.set_input_control(row_core, p, device_type, named, is_pad, binding);
+                                    else if (is_pad) settings.set_input_pad(row_core, p, dbcid, binding);
+                                    else settings.set_input_kbd(row_core, p, dbcid, binding);
+                                };
+                                const auto clear_binding = [&](bool is_pad) {
+                                    if (!named.empty()) settings.clear_input_control(row_core, p, device_type, named, is_pad);
+                                    else if (is_pad) settings.clear_input_pad(row_core, p, dbcid);
+                                    else settings.clear_input_kbd(row_core, p, dbcid);
+                                };
 
                                 ImGui::PushID(bi + p * 100);
                                 ImGui::TableNextRow();
@@ -8303,8 +8355,7 @@ void imgui_emusyne_app::render_settings_page_input()
                                         ImGui::Button("Press a key...", ImVec2(-1, 0));
                                         Binding captured = Binding::capture_any();
                                         if (!captured.is_none()) {
-                                            if (is_pad) settings.set_input_pad(settings_cores[i].key, p, dbcid, captured);
-                                            else        settings.set_input_kbd(settings_cores[i].key, p, dbcid, captured);
+                                            set_binding(is_pad, captured);
                                             ic.player = -1; ic.dbcid = -1;
                                         }
                                         if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
@@ -8313,16 +8364,17 @@ void imgui_emusyne_app::render_settings_page_input()
                                         bool has_custom = false;
                                         std::string bname;
                                         if (is_pad) {
-                                            Binding b = settings.get_input_pad(settings_cores[i].key, p, dbcid);
+                                            Binding b = get_binding(true);
                                             if (!b.is_none()) { has_custom = true; bname = b.display_name(); }
-                                            else              { bname = (p == 1) ? "(auto)" : "(none)"; }
+                                            else              { bname = (p == 1 && named.empty()) ? "(auto)" : "(none)"; }
                                         } else {
-                                            Binding custom = settings.get_input_kbd(settings_cores[i].key, p, dbcid);
+                                            Binding custom = get_binding(false);
                                             if (!custom.is_none()) {
                                                 has_custom = true;
                                                 bname = custom.display_name();
                                             } else {
-                                                Binding def = settings.get_default_kbd(settings_cores[i].key, dbcid);
+                                                Binding def = named.empty() ? settings.get_default_kbd(settings_cores[i].key, dbcid)
+                                                                            : Binding{};
                                                 if (!def.is_none()) bname = def.display_name();
                                                 else                bname = "(none)";
                                             }
@@ -8342,13 +8394,10 @@ void imgui_emusyne_app::render_settings_page_input()
                                         }
                                     }
                                     ImGui::TableSetColumnIndex(col_clear);
-                                    bool has_custom_check = is_pad
-                                        ? !settings.get_input_pad(settings_cores[i].key, p, dbcid).is_none()
-                                        : !settings.get_input_kbd(settings_cores[i].key, p, dbcid).is_none();
+                                    bool has_custom_check = !get_binding(is_pad).is_none();
                                     if (has_custom_check) {
                                         if (ImGui::SmallButton("x")) {
-                                            if (is_pad) settings.clear_input_pad(settings_cores[i].key, p, dbcid);
-                                            else        settings.clear_input_kbd(settings_cores[i].key, p, dbcid);
+                                            clear_binding(is_pad);
                                             if (ic.player == p && ic.dbcid == dbcid && ic.is_pad == is_pad)
                                                 ic.player = -1;
                                         }
@@ -8368,17 +8417,32 @@ void imgui_emusyne_app::render_settings_page_input()
                         // when a game is running, else the static per-core descriptor -- so axes stay bindable and
                         // clearable WITHOUT a game loaded, like the digital buttons above.
                         {
-                            struct AxRow { int id; const char* name; };
+                            // auto_map: P1's pad drives the axis with no binding (a pad's own sticks and triggers).
+                            struct AxRow { int id; const char* name; bool auto_map; };
                             AxRow axlist[16]; int naxl = 0;
                             if (live && cptrs[p-1]->vec) {
-                                for (auto& aa : cptrs[p-1]->get().controller.analog_axes)
-                                    if (naxl < 16) axlist[naxl++] = { (int)aa.id, aa.name };
+                                physical_io_device &controller = cptrs[p-1]->get();
+                                const device_interface_instance *interface = fsys->machine && fsys->machine->devices
+                                    ? fsys->machine->devices->find_interface(HID_CONTROLLER, &controller) : nullptr;
+                                // An axis that counts positions (the Steel Battalion's tuner and gear lever) is
+                                // set from its panel; its step buttons are what bind.
+                                for (auto& aa : controller.controller.analog_axes) {
+                                    if (naxl >= 16 || (aa.max && aa.max < 0x100)) continue;
+                                    bool auto_map = true;
+                                    if (interface && interface->description)
+                                        for (const hid_control_description &control : interface->description->controls)
+                                            if (control.kind == HCK_analog_axis &&
+                                                interface->resolved_control(control.id.value) == &aa)
+                                                auto_map = control.semantic_id.value.starts_with("controller.");
+                                    axlist[naxl++] = { (int)aa.id, aa.name, auto_map };
+                                }
                             } else {
                                 for (const core_axis_def &axis : catalog_input.axes)
                                     if (naxl < 16)
                                         axlist[naxl++] = {
                                             axis.id,
                                             axis.name,
+                                            true,
                                         };
                             }
                             const char* ckey = settings_cores[i].key;
@@ -8448,7 +8512,8 @@ void imgui_emusyne_app::render_settings_page_input()
                                             } else {
                                                 Binding b = settings.get_input_axis(ckey, p, axid, true, /*pad=*/true);
                                                 bool none = b.is_none();
-                                                std::string nm = none ? (p == 1 ? "(auto)" : "(none)") : b.display_name();
+                                                std::string nm = none ? (p == 1 && axlist[axrow].auto_map ? "(auto)" : "(none)")
+                                                                      : b.display_name();
                                                 if (none) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
                                                 if (ImGui::Button(nm.c_str(), ImVec2(-1, 0))) {
                                                     snprintf(ic.core_key, sizeof(ic.core_key), "%s", ckey);
@@ -9867,11 +9932,20 @@ void imgui_emusyne_app::render_main_menu_bar()
                     &fsys->io.controller1, &fsys->io.controller2, &fsys->io.controller3, &fsys->io.controller4
                 };
                 int shown = 0;
+                bool steel_battalion_shown = false;
                 for (int p = 0; p < 4; p++) {
                     if (!vports[p]->vec) continue;
                     physical_io_device& cpio = vports[p]->get();
                     if (!cpio.connected || !cpio.enabled) continue;
                     shown++;
+                    // A Steel Battalion controller has its panel instead, one item for them all.
+                    if (steel_battalion_controls(fsys, &cpio)) {
+                        const bool open = steel_battalion_panel_open(settings);
+                        if (!steel_battalion_shown && ImGui::MenuItem("Steel Battalion Panel", nullptr, open))
+                            set_steel_battalion_panel_open(settings, !open);
+                        steel_battalion_shown = true;
+                        continue;
+                    }
                     bool* op = vctrl_open_ptr(p + 1);
                     bool vis = master && *op;
                     char lbl[28]; snprintf(lbl, sizeof lbl, "Virtual Controller %d", p + 1);
@@ -15496,9 +15570,11 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                     machine_stopped_reported = true;
                     fsys->run_state = FSS_pause;
                     machine_stopped_message = "The emulated machine stopped after " +
-                        std::to_string(mt_prod.load(std::memory_order_acquire)) +
-                        " frames: its EL1 run failed. The reason is in the log ([el1] lines on "
-                        "stderr). The last frame stays on screen.";
+                        std::to_string(mt_prod.load(std::memory_order_acquire)) + " frames: " +
+                        (el1::abandoned_reason()
+                             ? std::string(el1::abandoned_reason()) + "."
+                             : std::string("its EL1 run failed. The reason is in the log ([el1] lines on stderr).")) +
+                        " The last frame stays on screen.";
                     std::fprintf(stderr, "[el1-gui] the machine stopped: EL1 run failed after %llu frames\n",
                                  static_cast<unsigned long long>(mt_prod.load(std::memory_order_acquire)));
                     show_machine_stopped = true;
@@ -17384,6 +17460,8 @@ static int vulkan_main(imgui_emusyne_app &app) {
     vk.destroy();
     SDL_DestroyWindow(window);
     SDL_Quit();
+    // A guest left mid-run may hold locks exit()'s handlers wait on.
+    if (el1::abandoned_reason()) el1::leave(app.el1_failed.load() ? 1 : 0);
     return app.el1_failed.load() ? 1 : 0;
 }
 #endif
@@ -17694,6 +17772,8 @@ static int xr_vulkan_main(imgui_emusyne_app &app, float refresh_hz)
     vk.destroy();
     SDL_DestroyWindow(window);
     SDL_Quit();
+    // A guest left mid-run may hold locks exit()'s handlers wait on.
+    if (el1::abandoned_reason()) el1::leave(app.el1_failed.load() ? 1 : 0);
     return app.el1_failed.load() ? 1 : 0;
 }
 #endif

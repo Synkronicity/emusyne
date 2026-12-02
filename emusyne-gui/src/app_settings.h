@@ -232,6 +232,15 @@ public:
     void set_display_layout_fav(jsm::systems sys, u32 fav_idx, u32 layout);
     float get_virtual_scale() const;
     void  set_virtual_scale(float s);
+    // The Steel Battalion controller's panel (INI: [steel_battalion_panel]): open (nullopt until a controller is
+    // first attached), lamps (0 green, the 2002 controller's; 1 blue, the 2004 one's), and its window's position
+    // and size by controller port, "port{N} = x y w h".
+    std::optional<bool> get_steel_battalion_panel_open() const;
+    void set_steel_battalion_panel_open(bool open);
+    int get_steel_battalion_panel_lamps() const;
+    void set_steel_battalion_panel_lamps(int color);
+    bool get_steel_battalion_panel_rect(int port, f32 rect[4]) const;
+    void set_steel_battalion_panel_rect(int port, const f32 rect[4]);
 
     // Hotkey bindings
     Binding get_hotkey(const char* action) const;
@@ -253,6 +262,14 @@ public:
     Binding get_input_axis(const char* core_key, int player, int axis_id, bool positive, bool pad) const;
     void set_input_axis(const char* core_key, int player, int axis_id, bool positive, bool pad, const Binding& b);
     void clear_input_axis(const char* core_key, int player, int axis_id, bool positive, bool pad);
+    // A button no common semantic names (a Steel Battalion controller's), by its device type and control id
+    // (INI key "{device_type}.{control}_{kbd|pad}").
+    Binding get_input_control(const char* core_key, int player, std::string_view device_type, std::string_view control,
+                              bool pad) const;
+    void set_input_control(const char* core_key, int player, std::string_view device_type, std::string_view control,
+                           bool pad, const Binding& b);
+    void clear_input_control(const char* core_key, int player, std::string_view device_type, std::string_view control,
+                             bool pad);
     // A game's own choice of a core option the frontend applies (the Xbox's "render_scale"), over the
     // core's: -1 where the game has none. INI: [video_game.{core}.{game_id}]
     int get_game_video_option(const char* core_key, const char* game_id, const char* key) const;

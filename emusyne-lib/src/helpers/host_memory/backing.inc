@@ -1,4 +1,5 @@
 bool prepare_resident_layout(void *(*reserve)(size_t)) {
+    [[maybe_unused]] const layer_guard held_layer;
     if (g_backing.machine || !reserve) return false;
     g_backing.window_reserver = reserve;
     return true;
@@ -68,6 +69,7 @@ static u64 this_thread_id() {
 }
 
 static bool foreign_protected_store(u32 page) {
+    [[maybe_unused]] const layer_guard held_layer;
     if (!g_backing.host_ram || !g_write_log.thread || !g_write_log.foreign || page >= g_write_log.protected_page.size() ||
         this_thread_id() == g_write_log.thread ||
         g_backing.protection.held(page, host_memory::ram_protection::table | host_memory::ram_protection::fetch_a))
@@ -96,6 +98,7 @@ static void write_log_store(u32 page, bool open_primary) {
 }
 
 bool page_table_write_fault(u32 physical) {
+    [[maybe_unused]] const layer_guard held_layer;
     const u32 page = physical >> 12;
     const bool logged = write_log_protected_page(page);
     if (logged) write_log_store(page, true);
@@ -106,6 +109,7 @@ bool page_table_write_fault(u32 physical) {
 static void revoke_write_aliases(u32 page);
 
 bool write_log_reprotect(const u64 *bits, size_t pages) {
+    [[maybe_unused]] const layer_guard held_layer;
     if (!g_backing.ram || pages > g_write_log.protected_page.size()) return false;
 #if !defined(_WIN32)
     g_write_log.thread = this_thread_id();
@@ -142,6 +146,7 @@ bool write_log_reprotect(const u64 *bits, size_t pages) {
 }
 
 bool write_log_fetch(u64 *bits, size_t pages) {
+    [[maybe_unused]] const layer_guard held_layer;
     if (!g_backing.ram || pages > g_write_log.protected_page.size()) return false;
     std::copy_n(g_write_log.written.begin(), (pages + 63) / 64, bits);
     return true;
@@ -152,6 +157,7 @@ bool write_log_protected(u32 physical) { return write_log_protected_page(physica
 u8 *host_view() { return g_backing.host_ram; }
 
 bool write_log_take_foreign() {
+    [[maybe_unused]] const layer_guard held_layer;
 #if !defined(_WIN32)
     if (!g_write_log.foreign || !g_write_log.foreign_any.exchange(false, std::memory_order_acq_rel)) return false;
     for (size_t w = 0; w < g_write_log.written.size(); ++w)

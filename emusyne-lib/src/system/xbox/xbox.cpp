@@ -659,6 +659,11 @@ void core::latch_input() {
     const bool latched = !dynamic.enabled;
     const auto &display = pios.display.display;
     for (auto &port : controller_ports) {
+        if (port.steel) {
+            port.steel->frame();
+            if (latched) port.steel->latch();
+            else port.steel->unlatch();
+        }
         if (!port.plugged) continue;
         // A light gun aims across the picture as it is now (the frontend's pointer is in its pixels).
         if (port.plugged->pad.kind == USB::gamepad::variant::light_gun) {

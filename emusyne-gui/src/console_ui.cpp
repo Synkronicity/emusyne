@@ -1655,7 +1655,7 @@ static void add_voice_rows(imgui_emusyne_app &app, std::vector<console_ui::setti
     };
     for (const std::string &label : app.voice.live_labels()) {
         voice.push_back({row_t::voice_input, label + ": microphone", label});
-        voice.push_back({row_t::voice_output, label + ": earpiece", label});
+        if (app.voice.has_earpiece(label)) voice.push_back({row_t::voice_output, label + ": earpiece", label});
     }
     const auto heading = [](const row_t &r) { return r.kind == row_t::heading; };
     auto at = std::find_if(rows.begin(), rows.end(),

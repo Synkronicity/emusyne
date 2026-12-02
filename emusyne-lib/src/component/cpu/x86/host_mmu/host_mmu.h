@@ -14,6 +14,7 @@ namespace X86::host_mmu {
 
 struct client;
 
+// old_ram may be null: the RAM then starts zeroed, without a copy.
 bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
            u8 **read_window_out, u8 **write_window_out, u32 **physical_page_out);
 void print_counters();

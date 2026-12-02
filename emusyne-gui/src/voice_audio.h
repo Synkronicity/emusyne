@@ -57,6 +57,8 @@ public:
 
     // The labels of the voice devices live now, each once.
     [[nodiscard]] const std::vector<std::string> &live_labels() const;
+    // Whether a live voice device has an earpiece (a karaoke microphone has none).
+    [[nodiscard]] bool has_earpiece(const std::string &label) const;
 
     // A system whose machines can be fitted with a voice device.
     static bool family_takes_voice(const core_family_description &family);

@@ -3008,8 +3008,13 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         if (command.rs.color_mask) target->drawn = ++draw_serial;
         pass_channels |= command.rs.color_mask;
         written_since_read |= writing != colour_write::none;
+        // A stencil test whose operations all keep the value writes nothing (a count drawn into the zeta buffer's
+        // memory as color, tested in the same pass, is still the newer).
+        const auto changes = [](u32 op) { return stencil_op(op) != VK_STENCIL_OP_KEEP; };
         if ((command.rs.depth_test_enable && command.rs.depth_mask) ||
-            (command.rs.stencil_test_enable && command.rs.stencil_write_mask))
+            (command.rs.stencil_test_enable && command.rs.stencil_write_mask &&
+             (changes(command.rs.stencil_op_fail) || changes(command.rs.stencil_op_zfail) ||
+              changes(command.rs.stencil_op_zpass))))
             target->depth->written = ++draw_serial;
         if (composes_display(*target)) display_candidate = target;
     };
@@ -3064,6 +3069,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         const auto &surface = NVxx::command_surface(recorded);
         gpu_surface *target = get_surface(surface);
         if (!target) continue;
+        // Another target ends the open pass (begin_pass); ending it before this command's textures are chosen hands
+        // a smaller target's pixels to the larger ones at its address first, which the textures may read (X-Men:
+        // The Official Game composites its 256x256 shadow mask right after blurring into its first 128x128 pixels).
+        if (open_target && open_target != target && open_target->smaller_alias) [[unlikely]] end_pass();
         const size_t index = static_cast<size_t>(&recorded - commands.data());
         const u8 sampled = work.sampled_targets.empty() ? 0xff : work.sampled_targets[index];
         const u32 sixths = target->sixths;
@@ -3127,6 +3136,43 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
             rect.rect.extent = {static_cast<u32>(std::max<i64>(0, x1 - x0)), static_cast<u32>(std::max<i64>(0, y1 - y0))};
             rect.layerCount = 1;
             if (rect.rect.extent.width && rect.rect.extent.height) {
+                // A linear target of another format at the same offset and pitch holds the same bytes, so a clear
+                // whose pixel is one byte repeated clears its share of them too: Group S Challenge clears its B8
+                // shadow mask's memory as R5G6B5 at half the width.
+                if (channels == 0xf && target->format_alias && NVxx::samples_across(surface.format) == 1 &&
+                    NVxx::samples_down(surface.format) == 1) [[unlikely]] {
+                    const u32 bytes = surface_pixel_bytes(surface.format);
+                    const u32 value = surface.clear_color & (bytes == 4 ? ~0u : (1u << bytes * 8) - 1);
+                    const u32 byte = value & 0xff;
+                    if (value != byte * (0x01010101u >> (32 - bytes * 8)))
+                        report_unmodelled("NVxx renderer", "a clear another format reads, its pixel not one byte repeated");
+                    else
+                        for (auto &[key, other] : surfaces) {
+                            if (&other == target || !other.color || other.color_offset != target->color_offset ||
+                                other.pitch != target->pitch || other.type != 1 || other.sixths != sixths ||
+                                NVxx::target_format(other.format) == NVxx::target_format(target->format) ||
+                                NVxx::samples_across(other.format) != 1 || NVxx::samples_down(other.format) != 1)
+                                continue;
+                            const u32 other_bytes = surface_pixel_bytes(other.format);
+                            const i64 left = (x0 * bytes + other_bytes - 1) / other_bytes;
+                            const i64 right = std::min<i64>(x1 * bytes / other_bytes, scaled(other.width, sixths));
+                            const i64 bottom = std::min<i64>(y1, scaled(other.height, sixths));
+                            if (right <= left || bottom <= y0) continue;
+                            VkClearAttachment wipe{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
+                            NVxx::clear_color_rgba(other.format, byte * (0x01010101u >> (32 - other_bytes * 8)),
+                                                   wipe.clearValue.color.float32);
+                            VkClearRect area{};
+                            area.rect.offset = {static_cast<i32>(left), static_cast<i32>(y0)};
+                            area.rect.extent = {static_cast<u32>(right - left), static_cast<u32>(bottom - y0)};
+                            area.layerCount = 1;
+                            begin_pass(&other);
+                            vkCmdClearAttachments(command_buffer, 1, &wipe, 1, &area);
+                            other.drawn = ++draw_serial;
+                            ++other.other_writes;
+                            other.channels |= gpu_surface::every_channel;
+                            in_pass.known = false;
+                        }
+                }
                 if (count) {
                     begin_pass(target);
                     vkCmdClearAttachments(command_buffer, count, clear.data(), 1, &rect);
@@ -3249,7 +3295,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
             }
             samplers[stage] = get_sampler(command.stages[stage]);
             if (NVxx::depth_texture_bits((command.stages[stage].format >> 8) & 0xff)) {
-                if (depth_target *source = find_depth_target(command.stages[stage].offset))
+                // The image get_texture samples: the one of the texture's size when the address has several.
+                const NVxx::texture_layout depth_layout = NVxx::layout_of(command.stages[stage]);
+                if (depth_target *source = find_depth_target(command.stages[stage].offset, depth_layout.width,
+                                                             depth_layout.height))
                     if (source->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                         end_pass();
                         image_barrier(command_buffer, source->image, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,

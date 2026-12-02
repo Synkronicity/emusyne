@@ -4,6 +4,7 @@
 #include "component/usb/hub.h"
 #include "xbox_communicator.h"
 #include "xbox_memory_unit.h"
+#include "xbox_steel_battalion.h"
 #include "xbox_xid.h"
 
 namespace XBOX { struct core; }
@@ -41,6 +42,8 @@ struct controller_port {
     XBOX::core *board{};
     u8 hub_port{};
     controller *plugged{};
+    // A Steel Battalion controller instead: no hub of its own, on the port directly.
+    steel_battalion *steel{};
 };
 attachment_port_binding bind_controller_port(void *console, catalog_id port_id);
 namespace DEVICE {

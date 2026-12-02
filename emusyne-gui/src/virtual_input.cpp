@@ -272,7 +272,7 @@ static void render_catalog_controller_layout(const device_interface_description 
     ImGui::End();
 }
 
-static int catalog_interface_port(const emulation_session &session, const device_interface_instance &interface) {
+int catalog_interface_port(const emulation_session &session, const device_interface_instance &interface) {
     for (const device_relationship &relationship : session.relationships()) {
         if (relationship.relation == DR_contained || relationship.child_id != interface.owner_id) continue;
         const std::string_view port_id = relationship.port_id;

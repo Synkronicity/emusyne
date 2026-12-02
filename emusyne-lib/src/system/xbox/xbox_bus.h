@@ -235,6 +235,9 @@ struct core final : jsm_system {
     bool apu_store_async(u32 offset, u8 width, u32 value);
     void apu_thread_service(u64 at);
     void apu_set_async(bool on);
+    // Whether the APU's thread runs unsynchronized: uncapped timing only, and not while the DSP's host accesses are
+    // logged (EMUSYNE_APU_HOST_LOG: the log keeps the CPU's order) or a test turns it off (XBOX_APU_ASYNC=0).
+    [[nodiscard]] static bool apu_async_wanted(bool paced);
     void apu_poll_note(u32 key, u32 value);
     void apu_publish_horizon(u64 now);
     void apu_store(u32 physical, const void *data, u32 bytes);
