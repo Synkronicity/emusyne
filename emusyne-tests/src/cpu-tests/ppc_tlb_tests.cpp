@@ -92,7 +92,7 @@ int main() {
     check(c.regs.pc == VEC_ISI && c.regs.srr0 == 0x80001230, "the vector and SRR0");
     check(c.regs.srr1 == (SRR1_NOT_FOUND | MSR_EE | MSR_IR | MSR_DR | MSR_PR | MSR_ME | (1ull << 25)),
           "SRR1: the cause and the MSR's bits");
-    check(c.regs.msr == (MSR_SF | MSR_HV | MSR_ME | (1ull << 25)), "the MSR the interrupt sets");
+    check(c.regs.msr == (MSR_SF | MSR_HV | MSR_ME), "the MSR the interrupt sets (VEC, bit 25, cleared as FP is)");
 
     // An entry written at a class other than its hash's stops the core: the page sizes are wrong.
     fresh(c);

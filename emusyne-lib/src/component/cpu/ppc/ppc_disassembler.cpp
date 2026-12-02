@@ -45,6 +45,12 @@ void disassemble(u32 op, u64 pc, char *out, size_t out_size) {
         case form::fp_mtfsb:
             std::snprintf(name, sizeof name, "%s%s", e->name, rc ? "." : "");
             break;
+        case form::v_cmp:
+            std::snprintf(name, sizeof name, "%s%s", e->name, (op & 0x400) ? "." : "");
+            break;
+        case form::v128_cmp:
+            std::snprintf(name, sizeof name, "%s%s", e->name, (op & 0x40) ? "." : "");
+            break;
         case form::branch:
             std::snprintf(name, sizeof name, "%s%s%s", e->name, (op & 1) ? "l" : "", (op & 2) ? "a" : "");
             break;
@@ -218,6 +224,73 @@ void disassemble(u32 op, u64 pc, char *out, size_t out_size) {
         case form::fp_mtfsb:
             std::snprintf(out, out_size, "%-8s %u", name, d);
             break;
+        // The vector unit. VMX128's register numbers are split across the word.
+        case form::v_3:
+        case form::v_cmp:
+            std::snprintf(out, out_size, "%-8s v%u,v%u,v%u", name, d, a, b);
+            break;
+        case form::v_2:
+            std::snprintf(out, out_size, "%-8s v%u,v%u", name, d, b);
+            break;
+        case form::v_uimm:
+            std::snprintf(out, out_size, "%-8s v%u,v%u,%u", name, d, b, a);
+            break;
+        case form::v_simm:
+            std::snprintf(out, out_size, "%-8s v%u,%d", name, d, static_cast<int>(a << 27) >> 27);
+            break;
+        case form::v_d:
+            std::snprintf(out, out_size, "%-8s v%u", name, d);
+            break;
+        case form::v_b:
+            std::snprintf(out, out_size, "%-8s v%u", name, b);
+            break;
+        case form::v_4:
+            std::snprintf(out, out_size, "%-8s v%u,v%u,v%u,v%u", name, d, a, b, (op >> 6) & 31);
+            break;
+        case form::v_sh:
+            std::snprintf(out, out_size, "%-8s v%u,v%u,v%u,%u", name, d, a, b, (op >> 6) & 15);
+            break;
+        case form::v_load:
+        case form::v_store:
+            std::snprintf(out, out_size, "%-8s v%u,r%u,r%u", name, d, a, b);
+            break;
+        default: {
+            const u32 d128 = d | (((op >> 2) & 3) << 5), b128 = b | ((op & 3) << 5);
+            const u32 a128 = a | (((op >> 5) & 1) << 5) | (((op >> 10) & 1) << 6);
+            switch (e->fmt) {
+                case form::v128_3:
+                case form::v128_cmp:
+                    std::snprintf(out, out_size, "%-8s v%u,v%u,v%u", name, d128, a128, b128);
+                    break;
+                case form::v128_2:
+                    std::snprintf(out, out_size, "%-8s v%u,v%u", name, d128, b128);
+                    break;
+                case form::v128_mem:
+                    std::snprintf(out, out_size, "%-8s v%u,r%u,r%u", name, d128, a, b);
+                    break;
+                case form::v128_uimm:
+                    std::snprintf(out, out_size, "%-8s v%u,v%u,%u", name, d128, b128, a);
+                    break;
+                case form::v128_simm:
+                    std::snprintf(out, out_size, "%-8s v%u,%d", name, d128, static_cast<int>(a << 27) >> 27);
+                    break;
+                case form::v128_perm:
+                    std::snprintf(out, out_size, "%-8s v%u,v%u,v%u,v%u", name, d128, a128, b128, (op >> 6) & 7);
+                    break;
+                case form::v128_sh:
+                    std::snprintf(out, out_size, "%-8s v%u,v%u,v%u,%u", name, d128, a128, b128, (op >> 6) & 15);
+                    break;
+                case form::v128_permwi:
+                    std::snprintf(out, out_size, "%-8s v%u,v%u,0x%02x", name, d128, b128, a | (((op >> 6) & 7) << 5));
+                    break;
+                case form::v128_imm_z:
+                    std::snprintf(out, out_size, "%-8s v%u,v%u,%u,%u", name, d128, b128, a, (op >> 6) & 3);
+                    break;
+                default:
+                    break;
+            }
+            break;
+        }
     }
 }
 

@@ -16,7 +16,10 @@ that ends in blr. OUT_DIR (default ~/dev/ppc_xenia) gets one .ppctest file per .
     skip <reason>             a test that cannot be assembled here
 
 Xenia assembles with a build of binutils that knows the Xbox 360's VMX128; this uses Homebrew
-LLVM, which does not, and which wants %r5 where Xenia writes r5 and 8 where it writes
+LLVM, which does not. So the vector instructions LLVM cannot take (VMX128's, the Xenon's lvlx
+family, and the element loads and stores, whose rA it refuses as r0) are encoded here as .long
+words, from emusyne's own opcode table (emusyne-lib's ppc_vmx.cpp: its masks, matches and
+operand forms). LLVM also wants %r5 where Xenia writes r5 and 8 where it writes
 `mfspr r12, lr`. The code is linked at 0x80000000, where the runner loads it, so tests that take
 absolute addresses (lis r11, table@h; .long label) get them; it is linked at 0xFFFFFFFF80000000, as
 lis builds that address in a 64-bit register. A file that does not assemble whole
@@ -52,6 +55,90 @@ def llvm_syntax(line):
             operands = SPR_NAME.sub(lambda s: SPR_NUMBER[s.group(1)], operands)
         code = m.group(1) + m.group(2) + m.group(3) + operands
     return code + hash_ + comment + '\n'
+
+
+VMX_SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'emusyne-lib', 'src', 'component',
+                          'cpu', 'ppc', 'ppc_vmx.cpp')
+
+
+def vmx_table():
+    """name -> (match, form) for the instructions this tool encodes itself."""
+    text = open(VMX_SOURCE).read()
+    table = {}
+    for match, name, form in re.findall(r'E\(M_\w+, (0x[0-9a-f]+)u, (\w+), (\w+)\)', text):
+        if form.startswith('v128') or name in ('lvlx', 'lvlxl', 'lvrx', 'lvrxl', 'stvlx', 'stvlxl', 'stvrx',
+                                                'stvrxl', 'lvebx', 'lvehx', 'lvewx', 'stvebx', 'stvehx', 'stvewx'):
+            table[name] = (int(match, 16), form)
+    return table
+
+
+VMX = None
+
+
+def number(text, prefix=''):
+    text = text.strip()
+    if prefix and text.startswith(prefix):
+        text = text[len(prefix):]
+    return int(text, 0)
+
+
+def vmx_word(mnemonic, operands):
+    """The instruction's word, or None where it is not one this tool encodes."""
+    global VMX
+    if VMX is None:
+        VMX = vmx_table()
+    rc = mnemonic.endswith('.')
+    entry = VMX.get(mnemonic.rstrip('.'))
+    if not entry:
+        return None
+    word, form = entry
+    ops = [o.strip() for o in operands.split(',')] if operands.strip() else []
+    v = lambda i: number(ops[i], 'v')
+    r = lambda i: number(ops[i], 'r')
+
+    def d128(n):
+        return ((n & 31) << 21) | ((n >> 5) << 2)
+
+    def a128(n):
+        return ((n & 31) << 16) | (((n >> 5) & 1) << 5) | (((n >> 6) & 1) << 10)
+
+    def b128(n):
+        return ((n & 31) << 11) | (n >> 5)
+
+    if form in ('v_load', 'v_store'):
+        return word | (v(0) << 21) | (r(1) << 16) | (r(2) << 11)
+    if form == 'v128_mem':
+        return word | d128(v(0)) | (r(1) << 16) | (r(2) << 11)
+    if form in ('v128_3', 'v128_cmp'):
+        return word | d128(v(0)) | a128(v(1)) | b128(v(2)) | (0x40 if rc and form == 'v128_cmp' else 0)
+    if form == 'v128_2':
+        return word | d128(v(0)) | b128(v(1))
+    if form == 'v128_uimm':
+        return word | d128(v(0)) | b128(v(1)) | ((number(ops[2]) & 31) << 16)
+    if form == 'v128_simm':
+        return word | d128(v(0)) | ((number(ops[1]) & 31) << 16)
+    if form == 'v128_perm':
+        return word | d128(v(0)) | a128(v(1)) | b128(v(2)) | ((v(3) & 7) << 6)
+    if form == 'v128_sh':
+        return word | d128(v(0)) | a128(v(1)) | b128(v(2)) | ((number(ops[3]) & 15) << 6)
+    if form == 'v128_permwi':
+        p = number(ops[2])
+        return word | d128(v(0)) | b128(v(1)) | ((p & 31) << 16) | (((p >> 5) & 7) << 6)
+    if form == 'v128_imm_z':
+        return word | d128(v(0)) | b128(v(1)) | ((number(ops[2]) & 31) << 16) | ((number(ops[3]) & 3) << 6)
+    return None
+
+
+def encode_vmx(line):
+    """A line holding an instruction this tool encodes, as a .long; any other line as it was."""
+    code, hash_, comment = line.rstrip('\n').partition('#')
+    m = re.match(r'^(\s*)([A-Za-z_][\w.]*)\s+(.*?)\s*$', code)
+    if not m or code.strip().endswith(':'):
+        return line
+    word = vmx_word(m.group(2), m.group(3))
+    if word is None:
+        return line
+    return f'{m.group(1)}.long {word:#010x}  # {m.group(2)} {m.group(3)}\n'
 
 
 def parse(path):
@@ -116,7 +203,7 @@ def convert(path, out_dir, llvm_bin, lld, work):
     name = os.path.splitext(os.path.basename(path))[0]
     out = [f'# {name}.s, from xenia (BSD licence), assembled by tools/ppc_xenia_tests.py\n']
     kept = skipped = 0
-    whole, _error = assemble(''.join(llvm_syntax(l) for l in lines), llvm_bin, lld, work)
+    whole, _error = assemble(''.join(llvm_syntax(encode_vmx(l)) for l in lines), llvm_bin, lld, work)
     if whole:
         code, offsets = whole
         out.append(f'code {code.hex()}\n')
@@ -126,7 +213,7 @@ def convert(path, out_dir, llvm_bin, lld, work):
             kept += 1
     else:
         for t in tests:
-            chunk, error = assemble(''.join(llvm_syntax(l) for l in lines[t['start']:t['end']]), llvm_bin, lld,
+            chunk, error = assemble(''.join(llvm_syntax(encode_vmx(l)) for l in lines[t['start']:t['end']]), llvm_bin, lld,
                                     work)
             if chunk:
                 code, offsets = chunk

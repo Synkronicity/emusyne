@@ -74,6 +74,29 @@ enum class form : u8 {
     fp_mtfsf,       // FLM, frB
     fp_mtfsfi,      // crfD, U
     fp_mtfsb,       // crbD
+    // The vector unit (ppc_vmx.cpp). VX/VA/VC are Book I's 32-register forms; the 128 forms are the
+    // Xenon's VMX128 encodings, whose register numbers are split across the word.
+    v_3,            // vD, vA, vB (VX)
+    v_2,            // vD, vB (VX)
+    v_uimm,         // vD, vB, UIMM (VX: UIMM in the vA field)
+    v_simm,         // vD, SIMM (VX)
+    v_d,            // vD (mfvscr)
+    v_b,            // vB (mtvscr)
+    v_4,            // vD, vA, vB, vC (VA)
+    v_sh,           // vD, vA, vB, SH (vsldoi)
+    v_cmp,          // vD, vA, vB, Rc in bit 10 (VC)
+    v_load,         // vD, rA, rB
+    v_store,        // vS, rA, rB
+    v128_3,         // vD, vA, vB (VX128)
+    v128_2,         // vD, vB (VX128 with vA unused)
+    v128_cmp,       // vD, vA, vB, Rc in bit 6 (VX128_R)
+    v128_mem,       // vD, rA, rB (VX128_1)
+    v128_uimm,      // vD, vB, UIMM (VX128_3)
+    v128_simm,      // vD, SIMM (VX128_3)
+    v128_perm,      // vD, vA, vB, vC (VX128_2: vC is v0-v7)
+    v128_sh,        // vD, vA, vB, SH (VX128_5)
+    v128_permwi,    // vD, vB, PERM (VX128_P)
+    v128_imm_z,     // vD, vB, IMM, z (VX128_4)
 };
 
 struct op_entry {
@@ -136,6 +159,7 @@ struct tlb_entry {
 // MSR bits (Book III, 64-bit numbering from the most significant end).
 static constexpr u64 MSR_SF = 1ull << 63; // 64-bit mode
 static constexpr u64 MSR_HV = 1ull << 60; // hypervisor state
+static constexpr u64 MSR_VEC = 1ull << 25; // the vector unit available (bit 38)
 static constexpr u64 MSR_EE = 1ull << 15;
 static constexpr u64 MSR_PR = 1ull << 14;
 static constexpr u64 MSR_FP = 1ull << 13;
@@ -159,7 +183,7 @@ static constexpr u64 LPCR_LPES1 = 1ull << 2;
 // Interrupt vectors (Book III Figure 36) and their cause bits: DSISR for a data storage interrupt
 // (bit 1 translation not found, 4 protection, 6 a store), SRR1 for an instruction storage one (bit
 // 33 not found, 35 no-execute or guarded, 36 protection).
-static constexpr u32 VEC_PROGRAM = 0x700, VEC_FP_UNAVAILABLE = 0x800;
+static constexpr u32 VEC_PROGRAM = 0x700, VEC_FP_UNAVAILABLE = 0x800, VEC_VMX_UNAVAILABLE = 0xf20;
 static constexpr u32 VEC_SYSTEM_RESET = 0x100, VEC_DSI = 0x300, VEC_DSEG = 0x380, VEC_ISI = 0x400, VEC_ISEG = 0x480;
 static constexpr u32 DSISR_NOT_FOUND = 0x40000000u, DSISR_PROTECTION = 0x08000000u, DSISR_STORE = 0x02000000u;
 static constexpr u64 SRR1_NOT_FOUND = 0x40000000ull, SRR1_NO_EXECUTE = 0x10000000ull, SRR1_PROTECTION = 0x08000000ull;
@@ -179,6 +203,12 @@ static constexpr u32 XER_CA = 0x20000000u;
 // slim's CPU.
 static constexpr u32 XENON_DD3_PVR = 0x00710300u;
 
+// A vector register: four words, element 0 (the most significant, at the lowest address) first,
+// each as its own value (ppc_vmx.cpp reads bytes and halfwords out of them).
+struct vr128 {
+    u32 w[4]{};
+};
+
 // A hardware thread's own registers. What the core's two threads share is in core_shared.
 struct regs_t {
     u64 gpr[32]{};
@@ -190,6 +220,11 @@ struct regs_t {
     // The floating-point registers, as their 64-bit images, and the FPSCR (ppc_fpu.cpp).
     u64 fpr[32]{};
     u32 fpscr{};
+    // The vector registers (the Xenon's VMX128 has 128; Book I's instructions reach v0-v31) and the
+    // VSCR (NJ, bit 16 of the value; SAT, bit 0). No source gives the VSCR's power-on value; the
+    // 4532 kernel loads its own (0x8006FC10) before running vector code. ppc_vmx.cpp.
+    vr128 vr[128]{};
+    u32 vscr{};
     u32 cr_value() const {
         u32 v = 0;
         for (u32 f = 0; f < 8; ++f) v |= static_cast<u32>(crf[f] & 0xf) << ((7 - f) * 4);

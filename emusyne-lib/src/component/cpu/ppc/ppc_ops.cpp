@@ -5,6 +5,7 @@
 #include "helpers/report_unmodelled.h"
 #include "ppc.h"
 #include "ppc_fpu.h"
+#include "ppc_vmx.h"
 
 // The instruction semantics and the opcode table that drives decode and disassembly.
 //
@@ -931,12 +932,15 @@ constexpr op_entry table[] = {
 struct lookup_t {
     std::array<std::array<std::vector<const op_entry *>, 2048>, 64> cells;
     lookup_t() {
-        for (const op_entry &e : table) {
-            const u32 primary = e.match >> 26;
-            for (u32 low = 0; low < 2048; ++low) {
-                const u32 probe = (primary << 26) | low;
-                if (((probe ^ e.match) & e.mask & 0x7ffu) == 0) cells[primary][low].push_back(&e);
-            }
+        for (const op_entry &e : table) add(e);
+        // The vector unit's table (ppc_vmx.cpp), after this one: its own order decides within it.
+        for (size_t i = 0; i < vmx::table_size; ++i) add(vmx::table[i]);
+    }
+    void add(const op_entry &e) {
+        const u32 primary = e.match >> 26;
+        for (u32 low = 0; low < 2048; ++low) {
+            const u32 probe = (primary << 26) | low;
+            if (((probe ^ e.match) & e.mask & 0x7ffu) == 0) cells[primary][low].push_back(&e);
         }
     }
 };

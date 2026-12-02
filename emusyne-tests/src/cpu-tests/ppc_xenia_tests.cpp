@@ -9,8 +9,9 @@
 // 360 titles do and as the tests expect: record forms compare a result's low word, carries come out
 // of bit 32, and addresses are 32 bits.
 //
-// The CPU starts with MSR[FP] set. A test that sets or checks vector registers is skipped until the
-// core has them; one that stops at an instruction the core does not decode counts as unimplemented. Only a
+// The CPU starts with MSR[FP] and MSR[VEC] set. Vector registers are four words, element 0 first:
+// [41200000, C1200000, 41700000, C1700000]. A test that stops at an instruction the core does not
+// decode counts as unimplemented. Only a
 // wrong result, or any other stop, is a failure. Exit status: 0 when nothing failed, 1 when
 // something did, 77 when there are no vectors.
 #include <algorithm>
@@ -151,6 +152,30 @@ bool is_fpr(const std::string &reg, u32 &n) {
     return *end == 0 && n < 32;
 }
 
+bool is_vr(const std::string &reg, u32 &n) {
+    if (reg.size() < 2 || reg[0] != 'v') return false;
+    char *end = nullptr;
+    n = static_cast<u32>(std::strtoul(reg.c_str() + 1, &end, 10));
+    return *end == 0 && n < 128;
+}
+
+// A vector register's value: [w0, w1, w2, w3], each a word in hex.
+bool parse_vr(const std::string &text, PPC::vr128 &out) {
+    if (text.empty() || text.front() != '[' || text.back() != ']') return false;
+    std::stringstream in(text.substr(1, text.size() - 2));
+    std::string item;
+    int i = 0;
+    while (std::getline(in, item, ',')) {
+        if (i == 4) return false;
+        char *end = nullptr;
+        const unsigned long long v = std::strtoull(item.c_str(), &end, 16);
+        while (end && std::isspace(static_cast<unsigned char>(*end))) ++end;
+        if (end == item.c_str() || *end || v > 0xffffffffull) return false;
+        out.w[i++] = static_cast<u32>(v);
+    }
+    return i == 4;
+}
+
 bool is_gpr(const std::string &reg, u32 &n) {
     if (reg.size() < 2 || reg[0] != 'r') return false;
     char *end = nullptr;
@@ -175,9 +200,6 @@ std::string disassembly(const test_case &t) {
 
 result run_test(const test_case &t) {
     if (!t.skip.empty()) return {outcome::skipped, t.skip};
-    for (const auto *list : {&t.in, &t.out})
-        for (const auto &[reg, value] : *list)
-            if (reg[0] == 'v') return {outcome::skipped, "vector registers are not modelled"};
     test_memory memory;
     for (size_t i = 0; i < t.code->size(); ++i) memory.at(START_ADDRESS + static_cast<u32>(i)) = (*t.code)[i];
     for (const auto &[address, bytes] : t.mem_in)
@@ -185,7 +207,7 @@ result run_test(const test_case &t) {
     PPC::core cpu;
     cpu.reset();
     cpu.regs.msr &= ~PPC::MSR_SF;
-    cpu.regs.msr |= PPC::MSR_FP;
+    cpu.regs.msr |= PPC::MSR_FP | PPC::MSR_VEC;
     cpu.mem = {&memory, test_memory::read, test_memory::write, test_memory::fetch};
     // Xenia's thread: a stack below the code, the processor control region below that.
     cpu.regs.gpr[1] = START_ADDRESS - 0x100;
@@ -196,6 +218,10 @@ result run_test(const test_case &t) {
         if (is_fpr(reg, n)) {
             if (!parse_fpr(value, v)) return {outcome::fail, "cannot read REGISTER_IN " + reg + " " + value};
             cpu.regs.fpr[n] = v;
+            continue;
+        }
+        if (is_vr(reg, n)) {
+            if (!parse_vr(value, cpu.regs.vr[n])) return {outcome::fail, "cannot read REGISTER_IN " + reg + " " + value};
             continue;
         }
         if (!parse_value(value, v)) return {outcome::fail, "cannot read REGISTER_IN " + reg + " " + value};
@@ -217,6 +243,19 @@ result run_test(const test_case &t) {
     for (const auto &[reg, value] : t.out) {
         u64 want{}, got{};
         u32 n{};
+        if (is_vr(reg, n)) {
+            PPC::vr128 vwant{};
+            if (!parse_vr(value, vwant)) return {outcome::fail, "cannot read REGISTER_OUT " + reg + " " + value};
+            const PPC::vr128 &vgot = cpu.regs.vr[n];
+            if (std::memcmp(vwant.w, vgot.w, sizeof vwant.w)) {
+                char line[160];
+                std::snprintf(line, sizeof line, "    %-4s want [%08X, %08X, %08X, %08X] got [%08X, %08X, %08X, %08X]\n",
+                              reg.c_str(), vwant.w[0], vwant.w[1], vwant.w[2], vwant.w[3], vgot.w[0], vgot.w[1],
+                              vgot.w[2], vgot.w[3]);
+                wrong += line;
+            }
+            continue;
+        }
         if (is_fpr(reg, n)) {
             if (!parse_fpr(value, want)) return {outcome::fail, "cannot read REGISTER_OUT " + reg + " " + value};
             got = cpu.regs.fpr[n];

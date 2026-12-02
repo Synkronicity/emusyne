@@ -360,6 +360,7 @@ set(SOURCE_LIST
         "src/component/cpu/ppc/ppc.cpp"
         "src/component/cpu/ppc/ppc_ops.cpp"
         "src/component/cpu/ppc/ppc_fpu.cpp"
+        "src/component/cpu/ppc/ppc_vmx.cpp"
         "src/component/cpu/ppc/ppc_tlb.cpp"
         "src/component/cpu/ppc/ppc_disassembler.cpp"
         "src/component/cpu/ppc/host_mmu/ppc_host_mmu.h"

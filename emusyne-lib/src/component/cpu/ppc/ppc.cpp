@@ -47,7 +47,7 @@ void core::deliver(u32 vector, u64 srr0, u64 cause, bool to_hypervisor) {
     constexpr u64 FROM_MSR = 0xffffffff80000000ull | 0x07c00000ull | 0xffffull;
     regs.srr0 = srr0;
     regs.srr1 = (regs.msr & FROM_MSR) | (cause & ~FROM_MSR);
-    u64 m = regs.msr & ~(MSR_IR | MSR_DR | MSR_EE | MSR_RI | MSR_PR | MSR_FP | MSR_FE0 | MSR_FE1 | MSR_BE | MSR_SE | MSR_PMM);
+    u64 m = regs.msr & ~(MSR_IR | MSR_DR | MSR_EE | MSR_RI | MSR_PR | MSR_FP | MSR_VEC | MSR_FE0 | MSR_FE1 | MSR_BE | MSR_SE | MSR_PMM);
     m |= MSR_SF;
     if (to_hypervisor) m |= MSR_HV;
     if (m & MSR_HV) m &= ~MSR_LE;
