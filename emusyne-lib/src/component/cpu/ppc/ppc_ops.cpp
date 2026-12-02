@@ -955,10 +955,6 @@ const lookup_t &lookup() {
     static const lookup_t built;
     return built;
 }
-// Built when the program starts, not at the first decode: that may run inside the host layer's
-// guest (EL1), where a function-local static's first use registers its destructor with atexit and
-// writes host memory the guest does not map (an "unmappable data abort" in atexit_register).
-[[maybe_unused]] const lookup_t &built_at_start = lookup();
 
 } // namespace
 

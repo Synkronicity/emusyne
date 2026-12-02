@@ -3,6 +3,8 @@
 // namespace. See ppc_host_mmu.h.
 #include "ppc_host_mmu.h"
 
+#include <mutex>
+
 #if !defined(_WIN32)
 #include "helpers/console_diagnostics.h"
 #include "helpers/host_memory/runs.h"
@@ -76,6 +78,8 @@ static std::atomic<u64> handler_thread{};
 static constexpr std::atomic<u64> &fault_handler_thread = handler_thread;
 // At most this many contexts at once (each holds about 22 MB of per-page arrays).
 static constexpr size_t MAX_CONTEXTS = 16;
+// One host thread runs every guest thread (the Xbox 360's six take turns), so one vCPU record.
+static constexpr u32 VCPUS = 1;
 struct policy_context {};
 struct policy_context_set {};
 struct policy_counters {};
@@ -106,7 +110,7 @@ static void policy_context_published(u32 token, u64 key, u8 *dispatch, u8 *slow)
 }
 static void policy_windows_published() {
     const client *c = g_backing.machine;
-    if (c && c->windows) c->windows(c->opaque, g_context_set.read_window);
+    if (c && c->windows) c->windows(c->opaque, vcpu().read_window);
 }
 static void *policy_dispatch_fallback(u8 bank) {
     const client *c = g_backing.machine;
@@ -125,7 +129,7 @@ static bool policy_revoke_views(u8 *, u64, size_t, u8) { return false; }
 static i32 policy_classify_resident(u8 *, u32 &, bool &, u64, bool, u64, const u64 *) { return -1; }
 // The window's upper half, where a 64-bit address lands, is never mapped.
 static i32 policy_classify_view(u8 *address, u32 &linear, bool &write, u64 error) {
-    const u8 *upper = g_context_set.window_pool + g_geometry.window_bytes;
+    const u8 *upper = vcpu().window_pool + g_geometry.window_bytes;
     if (address < upper || address >= upper + g_geometry.window_bytes) return -1;
     linear = UINT32_MAX;
     write = error != ~0ull && (error & 2) != 0;
@@ -168,7 +172,7 @@ bool active() { return g_backing.machine != nullptr; }
 
 bool select_context(u64 key) {
     if (!g_backing.machine) return false;
-    if (g_context_set.current && g_context_set.current->key == key) return true;
+    if (vcpu().current && vcpu().current->key == key) return true;
     for (window_context *context : g_context_set.all)
         if (context->key == key) {
             activate_context(context);
@@ -179,7 +183,7 @@ bool select_context(u64 key) {
     if (!context) {
         // Reuse the least recently used context that is not current.
         for (window_context *candidate : g_context_set.all)
-            if (candidate != g_context_set.current && (!context || candidate->last_use < context->last_use))
+            if (candidate != vcpu().current && (!context || candidate->last_use < context->last_use))
                 context = candidate;
         if (!context) return false;
         invalidate_context(context);
@@ -189,8 +193,8 @@ bool select_context(u64 key) {
     return true;
 }
 
-u8 *window() { return g_context_set.read_window; }
-u8 *aperture() { return g_context_set.current ? g_context_set.current->dispatch : nullptr; }
+u8 *window() { return vcpu().read_window; }
+u8 *aperture() { return vcpu().current ? vcpu().current->dispatch : nullptr; }
 u8 *slow_aperture() { return g_dispatch.slow_aperture; }
 
 void revoke_physical(u32 physical_page) {
@@ -200,10 +204,10 @@ void revoke_physical(u32 physical_page) {
 
 void invalidate_all() {
     for (window_context *context : g_context_set.all) {
-        if (context == g_context_set.current) sync_current_context();
+        if (context == vcpu().current) sync_current_context();
         invalidate_context(context);
     }
-    if (g_context_set.current) g_context_set.mapped_linear_pages = 0;
+    if (vcpu().current) mapped_linear_count() = 0;
 }
 
 void *publish(u8 bank, u32 linear, u32 physical, void *entry) {
