@@ -272,6 +272,45 @@ class FileTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             nand.full_image(boot, config[:0x4000])
 
+    def test_full_image_writes_a_file_system_the_reader_follows(self):
+        rng = random.Random(7)
+        boot = nand.Image(rng.randbytes(0x8000), None, None)
+        boot = nand.Image(boot.data, bytearray().join(nand.make_spare(boot.data[p * 0x200:(p + 1) * 0x200], 0, p // 32)
+                                                      for p in range(boot.pages)), 0)
+        files = [('big.xex', rng.randbytes(0x9000)), ('small.bin', rng.randbytes(0x10)), ('empty', b'')]
+        full = nand.full_image(boot, rng.randbytes(4 * 0x4000), files=files)
+        self.assertEqual(nand.check_ecc(full, True)[0], [])
+        # The root block: spare type 0x30, sequence 1; read its map and entries back.
+        roots = [b for b in range(0x400) if full.page_spare(b * 32)[12] & 0x3F == nand.FS_ROOT_TYPE]
+        self.assertEqual(len(roots), 1)
+        root = roots[0]
+        self.assertEqual(nand.spare_sequence(full.page_spare(root * 32), 0), 1)
+        body = bytes(full.data[root * 0x4000:(root + 1) * 0x4000])
+        block_map = [int.from_bytes(body[p * 0x200 + 2 * i:p * 0x200 + 2 * i + 2], 'big')
+                     for p in range(0, 32, 2) for i in range(256)]
+        entries = [body[p * 0x200 + e * 0x20:p * 0x200 + (e + 1) * 0x20] for p in range(1, 32, 2) for e in range(16)]
+        self.assertEqual(block_map[0], nand.FS_RESERVED)        # the boot image
+        self.assertEqual(block_map[0x3DC], nand.FS_RESERVED)    # a config block
+        for (name, data), entry in zip(files, entries):
+            self.assertEqual(entry[:0x16].rstrip(b'\0').decode(), name)
+            first, size = int.from_bytes(entry[0x16:0x18], 'big'), int.from_bytes(entry[0x18:0x1C], 'big')
+            self.assertEqual(size, len(data))
+            read, b = b'', first
+            while b != nand.FS_LAST:
+                read += bytes(full.data[b * 0x4000:(b + 1) * 0x4000])
+                b = block_map[b]
+            self.assertEqual(read[:size], data)
+
+    def test_build_keeps_a_stages_own_salt(self):
+        rng = random.Random(8)
+        key_1bl = rng.randbytes(16)
+        ce = nand.STAGE.pack(b'CE', 1888, 0, 0, 0, 0x100) + rng.randbytes(16) + rng.randbytes(0x100 - 0x20)
+        image = nand.build_image(key_1bl, None, {'CB': code_like(rng, 0x400), 'CD': code_like(rng, 0x400), 'CE': ce})
+        header = nand.parse_header(image.data)
+        self.assertEqual(header['cf1_offset'], 0)               # no update pair: no slot
+        at = 0x8000 + 0x400 + 0x400
+        self.assertEqual(bytes(image.data[at + 0x10:at + 0x20]), ce[0x10:0x20])
+
     def test_payloads_may_not_overlap(self):
         with self.assertRaises(SystemExit):
             nand.build_image(payloads=[(0x4000, bytes(16), 'on the keyvault')])

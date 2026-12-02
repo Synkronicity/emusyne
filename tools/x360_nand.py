@@ -309,12 +309,20 @@ def spare_sequence(spare, meta):
     return sum(spare[at] << (8 * n) for n, at in enumerate(_SEQ_AT[meta]))
 
 
-def make_spare(data, meta, block):
+def make_spare(data, meta, block, fs_type=0, fs_sequence=0):
+    """A page's spare bytes: its block number, not bad, the file system's block type and sequence
+    (Free60's NAND_File_System page; layout 0 only), and the ECC."""
     spare = bytearray(SPARE)
     spare[_BLOCK_AT[meta]] = block & 0xFF
     spare[_BLOCK_AT[meta] + 1] = (block >> 8) & 0xFF
     spare[_VALID_AT[meta]] = 0xFF
-    spare[12:16] = ecc_bytes(ecc_value(data, spare), 0)
+    if fs_type or fs_sequence:
+        if meta != 0:
+            raise SystemExit('file system spare fields are written for the small-block layout (0) only')
+        for n, at in enumerate(_SEQ_AT[meta]):
+            spare[at] = (fs_sequence >> (8 * n)) & 0xFF
+        spare[12] = fs_type & 0x3F
+    spare[12:16] = ecc_bytes(ecc_value(data, spare), spare[12])
     return bytes(spare)
 
 
@@ -688,10 +696,14 @@ def build_image(key_1bl=None, cpu_key=None, stages=None, smc=None, kv=None, payl
         raise SystemExit('boot stages need --key-1bl')
     offset = 0x8000
     previous = None
+    default_salt = salt
     for name in ('CB', 'CB_A', 'CB_B', 'CD', 'CE'):
         plain = stages.get(name)
         if plain is None:
             continue
+        # A stage keeps its own salt where it has one: the stage before checks a hash that covers
+        # it (CD 1888 panics 0xB3 on a CE whose salt was cleared).
+        salt = plain[0x10:0x20] if any(plain[0x10:0x20]) else default_salt
         if name in ('CB', 'CB_A'):
             if zero_pair:
                 plain = plain[:0x20] + bytes(0x20) + plain[0x40:]
@@ -707,6 +719,7 @@ def build_image(key_1bl=None, cpu_key=None, stages=None, smc=None, kv=None, payl
         put(offset, blob, name)
         offset += len(blob)
     base_size = (offset + 0x3FFF) & ~0x3FFF
+    salt = default_salt
     if 'CF' in stages:
         plain = stages['CF']
         if zero_pair:
@@ -723,7 +736,9 @@ def build_image(key_1bl=None, cpu_key=None, stages=None, smc=None, kv=None, payl
     if copyright is None:
         build = STAGE.unpack_from(stages['CB'] if 'CB' in stages else stages.get('CB_A', bytes(16)), 0)[1]
         copyright = b'zeropair image, emusyne x360_nand, CB=%d' % build
-    header = make_header(cf1_offset=base_size, patch_offset=base_size, copyright=copyright[:64])
+    # With no update pair the slot offsets are 0 (a launch image's: CD 1888 boots CE alone).
+    slot = base_size if 'CF' in stages else 0
+    header = make_header(cf1_offset=slot, patch_offset=slot, copyright=copyright[:64])
     put(0, header.ljust(0x200, b'\0'), 'header')
     return Image(image)
 
@@ -739,7 +754,72 @@ SMALL_BLOCK = 0x4000
 CONFIG_BLOCKS, RESERVED_BLOCKS = 4, 0x20
 
 
-def full_image(boot, smc_config, megabytes=16):
+# The flash file system (Free60's NAND_File_System; build360's pkg/nand/filesystem.go, GPL,
+# documentation only): files in whole 16 KiB blocks, chained through a block map, listed in a root
+# block whose spare bytes give it type 0x30 and a sequence (the highest is current). The root block's
+# pages alternate: even pages 256 big-endian block map entries each (0 free, 0x1FFB reserved, 0x1FFF
+# a file's last block, else its next block), odd pages 16 entries of 0x20 bytes (the name in 0x16
+# bytes, the first block, the size, a DOS time stamp; all big-endian).
+FS_ROOT_TYPE = 0x30
+FS_FREE, FS_RESERVED, FS_LAST = 0, 0x1FFB, 0x1FFF
+
+
+def strip_updates(boot):
+    """The boot image up to its base kernel: the update slot (CF, CG) and anything after it (XeLL)
+    cut off, and the header's slot offsets zeroed."""
+    header = parse_header(boot.data)
+    end = header['cf1_offset']
+    if not 0 < end < len(boot.data):
+        raise SystemExit('the boot image has no update slot to cut off')
+    data = bytearray(boot.data[:end])
+    fields = dict(header)
+    fields.update(cf1_offset=0, patch_offset=0)
+    data[0:HEADER.size] = make_header(**{k: fields[k] for k in HEADER_FIELDS})
+    spare = bytearray(boot.spare[:end // PAGE * SPARE]) if boot.spare is not None else None
+    if spare is not None:
+        spare[0:SPARE] = make_spare(bytes(data[0:PAGE]), 0, 0)
+    return Image(data, spare, boot.meta)
+
+
+def file_system(files, first_block, last_block, reserved_blocks):
+    """(the root block's bytes, {block: data}) for files [(name, bytes)] placed from first_block up
+    to last_block (exclusive); the root takes the next block after the files."""
+    block_map = [FS_FREE] * (SMALL_BLOCK // PAGE // 2 * 256)
+    for b in reserved_blocks:
+        block_map[b] = FS_RESERVED
+    entries = []
+    blocks = {}
+    nxt = first_block
+    for name, body in files:
+        raw = name.encode('ascii')
+        if len(raw) > 0x16:
+            raise SystemExit(f'{name}: a file name longer than 0x16 bytes')
+        count = (len(body) + SMALL_BLOCK - 1) // SMALL_BLOCK
+        if nxt + count + 1 > last_block:
+            raise SystemExit(f'{name}: the file system is full')
+        chain = list(range(nxt, nxt + count))
+        for i, b in enumerate(chain):
+            blocks[b] = body[i * SMALL_BLOCK:(i + 1) * SMALL_BLOCK].ljust(SMALL_BLOCK, b'\xff')
+            block_map[b] = chain[i + 1] if i + 1 < count else FS_LAST
+        nxt += count
+        first = chain[0] if chain else FS_LAST
+        entries.append(raw.ljust(0x16, b'\0') + struct.pack('>HII', first, len(body), 0))
+    if len(entries) > SMALL_BLOCK // PAGE // 2 * 16:
+        raise SystemExit('more files than the root block lists')
+    root_block = nxt
+    block_map[root_block] = FS_RESERVED
+    pages = []
+    for page in range(SMALL_BLOCK // PAGE):
+        if page % 2 == 0:
+            n = page // 2
+            pages.append(struct.pack('>256H', *block_map[n * 256:(n + 1) * 256]))
+        else:
+            n = page // 2
+            pages.append(b''.join(entries[n * 16:(n + 1) * 16]).ljust(PAGE, b'\0'))
+    return root_block, b''.join(pages), blocks
+
+
+def full_image(boot, smc_config, megabytes=16, files=None):
     if megabytes != 16:
         raise SystemExit('only a 16 MB small-block flash is laid out here')
     if boot.spare is None or boot.meta != 0:
@@ -753,12 +833,23 @@ def full_image(boot, smc_config, megabytes=16):
         raise SystemExit(f'the boot image ({len(boot.data):#x} bytes) runs into the config blocks')
     data = bytearray(boot.data) + bytearray([0xFF]) * (size - len(boot.data))
     data[config_at:config_at + len(smc_config)] = smc_config
+    root = None
+    if files:
+        boot_blocks = (len(boot.data) + SMALL_BLOCK - 1) // SMALL_BLOCK
+        config_block = config_at // SMALL_BLOCK
+        reserved = list(range(boot_blocks)) + list(range(config_block, config_block + CONFIG_BLOCKS))
+        root, root_data, blocks = file_system(files, boot_blocks, config_block, reserved)
+        for b, body in blocks.items():
+            data[b * SMALL_BLOCK:(b + 1) * SMALL_BLOCK] = body
+        data[root * SMALL_BLOCK:(root + 1) * SMALL_BLOCK] = root_data
     spare = bytearray(boot.spare)
     erased = {}
     for page in range(len(boot.data) // PAGE, size // PAGE):
         block = page * PAGE // SMALL_BLOCK
         page_data = bytes(data[page * PAGE:(page + 1) * PAGE])
-        if page_data.count(0xFF) == PAGE:
+        if block == root:
+            spare += make_spare(page_data, 0, block, FS_ROOT_TYPE, 1)
+        elif page_data.count(0xFF) == PAGE:
             if block not in erased:
                 erased[block] = make_spare(page_data, 0, block)
             spare += erased[block]
@@ -914,10 +1005,29 @@ def cmd_build(args):
     return 0
 
 
+def trim_erased(image):
+    """The image up to its last block that is not all 0xFF (a whole-flash boot image's tail)."""
+    end = len(image.data)
+    while end >= SMALL_BLOCK and image.data[end - SMALL_BLOCK:end].count(0xFF) == SMALL_BLOCK:
+        end -= SMALL_BLOCK
+    spare = image.spare[:end // PAGE * SPARE] if image.spare is not None else None
+    return Image(bytearray(image.data[:end]), spare, image.meta)
+
+
 def cmd_full(args):
-    image = full_image(Image.load(args.boot), read_file(args.smc_config))
+    boot = trim_erased(Image.load(args.boot))
+    if args.base_only:
+        boot = strip_updates(boot)
+    files = None
+    if args.fs:
+        skip = set(args.skip or ())
+        files = [(n, read_file(os.path.join(args.fs, n))) for n in sorted(os.listdir(args.fs))
+                 if n not in skip and os.path.isfile(os.path.join(args.fs, n))]
+    image = full_image(boot, read_file(args.smc_config), files=files)
     image.save(args.out, 0)
-    print(f'{args.out}: {os.path.getsize(args.out):#x} bytes, the boot image and the config blocks')
+    print(f'{args.out}: {os.path.getsize(args.out):#x} bytes, the boot image'
+          + (' (base kernel only)' if args.base_only else '') + ', the config blocks'
+          + (f' and {len(files)} files' if files else ''))
     return 0
 
 
@@ -1076,7 +1186,11 @@ def main(argv=None):
     p.add_argument('--paired', action='store_true', help='keep pairing bytes; mix the CPU key into CD')
     p.set_defaults(run=cmd_build)
     p = sub.add_parser('full'); p.add_argument('out'); p.add_argument('boot')
-    p.add_argument('--smc-config', required=True); p.set_defaults(run=cmd_full)
+    p.add_argument('--smc-config', required=True)
+    p.add_argument('--base-only', action='store_true', help='cut the update slot (CF, CG) and XeLL off the boot image')
+    p.add_argument('--fs', help='a folder whose files go in the flash file system')
+    p.add_argument('--skip', action='append', help='a file of --fs to leave out (repeatable)')
+    p.set_defaults(run=cmd_full)
     p = sub.add_parser('rekey'); p.add_argument('image'); p.add_argument('out'); keys(p)
     p.add_argument('--new-cpu-key', required=True)
     p.add_argument('--meta', type=int, default=0, choices=(0, 1, 2))
