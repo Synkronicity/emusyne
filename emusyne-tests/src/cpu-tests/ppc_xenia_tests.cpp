@@ -9,12 +9,13 @@
 // 360 titles do and as the tests expect: record forms compare a result's low word, carries come out
 // of bit 32, and addresses are 32 bits.
 //
-// A test that sets or checks floating-point or vector registers is skipped until the core has
-// them; one that stops at an instruction the core does not decode counts as unimplemented. Only a
+// The CPU starts with MSR[FP] set. A test that sets or checks vector registers is skipped until the
+// core has them; one that stops at an instruction the core does not decode counts as unimplemented. Only a
 // wrong result, or any other stop, is a failure. Exit status: 0 when nothing failed, 1 when
 // something did, 77 when there are no vectors.
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -133,6 +134,23 @@ struct result {
     std::string detail;
 };
 
+// An FPR's value: its 64-bit image in hex, or a decimal number (25.0, -1.0) as a double.
+bool parse_fpr(const std::string &text, u64 &out) {
+    if (text.rfind("0x", 0) == 0 || text.rfind("0X", 0) == 0) return parse_value(text, out);
+    char *end = nullptr;
+    const double d = std::strtod(text.c_str(), &end);
+    if (end == text.c_str() || *end) return false;
+    out = std::bit_cast<u64>(d);
+    return true;
+}
+
+bool is_fpr(const std::string &reg, u32 &n) {
+    if (reg.size() < 2 || reg[0] != 'f') return false;
+    char *end = nullptr;
+    n = static_cast<u32>(std::strtoul(reg.c_str() + 1, &end, 10));
+    return *end == 0 && n < 32;
+}
+
 bool is_gpr(const std::string &reg, u32 &n) {
     if (reg.size() < 2 || reg[0] != 'r') return false;
     char *end = nullptr;
@@ -159,9 +177,7 @@ result run_test(const test_case &t) {
     if (!t.skip.empty()) return {outcome::skipped, t.skip};
     for (const auto *list : {&t.in, &t.out})
         for (const auto &[reg, value] : *list)
-            if (reg[0] == 'f' || reg[0] == 'v')
-                return {outcome::skipped, reg[0] == 'f' ? "floating-point registers are not modelled"
-                                                        : "vector registers are not modelled"};
+            if (reg[0] == 'v') return {outcome::skipped, "vector registers are not modelled"};
     test_memory memory;
     for (size_t i = 0; i < t.code->size(); ++i) memory.at(START_ADDRESS + static_cast<u32>(i)) = (*t.code)[i];
     for (const auto &[address, bytes] : t.mem_in)
@@ -169,6 +185,7 @@ result run_test(const test_case &t) {
     PPC::core cpu;
     cpu.reset();
     cpu.regs.msr &= ~PPC::MSR_SF;
+    cpu.regs.msr |= PPC::MSR_FP;
     cpu.mem = {&memory, test_memory::read, test_memory::write, test_memory::fetch};
     // Xenia's thread: a stack below the code, the processor control region below that.
     cpu.regs.gpr[1] = START_ADDRESS - 0x100;
@@ -176,6 +193,11 @@ result run_test(const test_case &t) {
     for (const auto &[reg, value] : t.in) {
         u64 v{};
         u32 n{};
+        if (is_fpr(reg, n)) {
+            if (!parse_fpr(value, v)) return {outcome::fail, "cannot read REGISTER_IN " + reg + " " + value};
+            cpu.regs.fpr[n] = v;
+            continue;
+        }
         if (!parse_value(value, v)) return {outcome::fail, "cannot read REGISTER_IN " + reg + " " + value};
         if (is_gpr(reg, n)) cpu.regs.gpr[n] = v;
         else if (reg == "cr") cpu.regs.set_cr_value(static_cast<u32>(v));
@@ -195,8 +217,12 @@ result run_test(const test_case &t) {
     for (const auto &[reg, value] : t.out) {
         u64 want{}, got{};
         u32 n{};
-        if (!parse_value(value, want)) return {outcome::fail, "cannot read REGISTER_OUT " + reg + " " + value};
-        if (is_gpr(reg, n)) got = cpu.regs.gpr[n];
+        if (is_fpr(reg, n)) {
+            if (!parse_fpr(value, want)) return {outcome::fail, "cannot read REGISTER_OUT " + reg + " " + value};
+            got = cpu.regs.fpr[n];
+        } else if (!parse_value(value, want)) {
+            return {outcome::fail, "cannot read REGISTER_OUT " + reg + " " + value};
+        } else if (is_gpr(reg, n)) got = cpu.regs.gpr[n];
         else if (reg == "cr") { got = cpu.regs.cr_value(); want &= 0xffffffffu; }
         else return {outcome::fail, "REGISTER_OUT names " + reg + ", which the runner does not check"};
         if (got != want) {

@@ -61,6 +61,19 @@ enum class form : u8 {
     slb_write,      // rS, rB
     slb_read,       // rD, rB
     slb_inval,      // rB
+    fp_arith,       // frD, frA, frB
+    fp_mul,         // frD, frA, frC
+    fp_madd,        // frD, frA, frC, frB
+    fp_unary,       // frD, frB
+    fp_cmp,         // crfD, frA, frB
+    fp_load,        // frD, d(rA)
+    fp_store,       // frS, d(rA)
+    fp_load_x,      // frD, rA, rB
+    fp_store_x,     // frS, rA, rB
+    fp_mffs,        // frD
+    fp_mtfsf,       // FLM, frB
+    fp_mtfsfi,      // crfD, U
+    fp_mtfsb,       // crbD
 };
 
 struct op_entry {
@@ -146,6 +159,7 @@ static constexpr u64 LPCR_LPES1 = 1ull << 2;
 // Interrupt vectors (Book III Figure 36) and their cause bits: DSISR for a data storage interrupt
 // (bit 1 translation not found, 4 protection, 6 a store), SRR1 for an instruction storage one (bit
 // 33 not found, 35 no-execute or guarded, 36 protection).
+static constexpr u32 VEC_PROGRAM = 0x700, VEC_FP_UNAVAILABLE = 0x800;
 static constexpr u32 VEC_SYSTEM_RESET = 0x100, VEC_DSI = 0x300, VEC_DSEG = 0x380, VEC_ISI = 0x400, VEC_ISEG = 0x480;
 static constexpr u32 DSISR_NOT_FOUND = 0x40000000u, DSISR_PROTECTION = 0x08000000u, DSISR_STORE = 0x02000000u;
 static constexpr u64 SRR1_NOT_FOUND = 0x40000000ull, SRR1_NO_EXECUTE = 0x10000000ull, SRR1_PROTECTION = 0x08000000ull;
@@ -173,6 +187,9 @@ struct regs_t {
     // writes one byte. cr_value and set_cr_value are the 32-bit register mfcr and mtcrf see.
     std::array<u8, 8> crf{};
     u32 xer{};
+    // The floating-point registers, as their 64-bit images, and the FPSCR (ppc_fpu.cpp).
+    u64 fpr[32]{};
+    u32 fpscr{};
     u32 cr_value() const {
         u32 v = 0;
         for (u32 f = 0; f < 8; ++f) v |= static_cast<u32>(crf[f] & 0xf) << ((7 - f) * 4);

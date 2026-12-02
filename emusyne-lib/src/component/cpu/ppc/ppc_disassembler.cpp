@@ -35,6 +35,14 @@ void disassemble(u32 op, u64 pc, char *out, size_t out_size) {
         case form::rld_me:
         case form::rld_reg_mb:
         case form::rld_reg_me:
+        case form::fp_arith:
+        case form::fp_mul:
+        case form::fp_madd:
+        case form::fp_unary:
+        case form::fp_mffs:
+        case form::fp_mtfsf:
+        case form::fp_mtfsfi:
+        case form::fp_mtfsb:
             std::snprintf(name, sizeof name, "%s%s", e->name, rc ? "." : "");
             break;
         case form::branch:
@@ -174,6 +182,41 @@ void disassemble(u32 op, u64 pc, char *out, size_t out_size) {
             break;
         case form::slb_inval:
             std::snprintf(out, out_size, "%-8s r%u", name, b);
+            break;
+        case form::fp_arith:
+            std::snprintf(out, out_size, "%-8s f%u,f%u,f%u", name, d, a, b);
+            break;
+        case form::fp_mul:
+            std::snprintf(out, out_size, "%-8s f%u,f%u,f%u", name, d, a, (op >> 6) & 31);
+            break;
+        case form::fp_madd:
+            std::snprintf(out, out_size, "%-8s f%u,f%u,f%u,f%u", name, d, a, (op >> 6) & 31, b);
+            break;
+        case form::fp_unary:
+            std::snprintf(out, out_size, "%-8s f%u,f%u", name, d, b);
+            break;
+        case form::fp_cmp:
+            std::snprintf(out, out_size, "%-8s cr%u,f%u,f%u", name, (op >> 23) & 7, a, b);
+            break;
+        case form::fp_load:
+        case form::fp_store:
+            std::snprintf(out, out_size, "%-8s f%u,%lld(r%u)", name, d, static_cast<long long>(simm16(op)), a);
+            break;
+        case form::fp_load_x:
+        case form::fp_store_x:
+            std::snprintf(out, out_size, "%-8s f%u,r%u,r%u", name, d, a, b);
+            break;
+        case form::fp_mffs:
+            std::snprintf(out, out_size, "%-8s f%u", name, d);
+            break;
+        case form::fp_mtfsf:
+            std::snprintf(out, out_size, "%-8s 0x%02x,f%u", name, (op >> 17) & 0xff, b);
+            break;
+        case form::fp_mtfsfi:
+            std::snprintf(out, out_size, "%-8s cr%u,%u", name, (op >> 23) & 7, (op >> 12) & 0xf);
+            break;
+        case form::fp_mtfsb:
+            std::snprintf(out, out_size, "%-8s %u", name, d);
             break;
     }
 }

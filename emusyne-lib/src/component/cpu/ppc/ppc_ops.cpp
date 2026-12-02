@@ -4,6 +4,7 @@
 
 #include "helpers/report_unmodelled.h"
 #include "ppc.h"
+#include "ppc_fpu.h"
 
 // The instruction semantics and the opcode table that drives decode and disassembly.
 //
@@ -687,6 +688,7 @@ constexpr u32 M_DS = 0xfc000003u;
 constexpr u32 M_MD = 0xfc00001cu;
 constexpr u32 M_MDS = 0xfc00001eu;
 constexpr u32 M_XS = 0xfc0007fcu;
+constexpr u32 M_A = 0xfc00003eu;
 constexpr u32 X(u32 primary, u32 xo) { return P(primary) | (xo << 1); }
 
 constexpr op_entry table[] = {
@@ -830,6 +832,64 @@ constexpr op_entry table[] = {
     {M_X, X(31, 84), "ldarx", form::x_load, op_ldarx},
     {M_X_RC, X(31, 150) | 1, "stwcx.", form::x_store, op_stwcx},
     {M_X_RC, X(31, 214) | 1, "stdcx.", form::x_store, op_stdcx},
+    // Floating point (ppc_fpu.cpp). A-form opcodes match their primary and 5-bit extended
+    // opcode; every X-form opcode of primary 63 has its low five bits below 18, so none collide.
+    {M_PRIMARY, P(48), "lfs", form::fp_load, fp::op_lfs},
+    {M_PRIMARY, P(49), "lfsu", form::fp_load, fp::op_lfsu},
+    {M_PRIMARY, P(50), "lfd", form::fp_load, fp::op_lfd},
+    {M_PRIMARY, P(51), "lfdu", form::fp_load, fp::op_lfdu},
+    {M_PRIMARY, P(52), "stfs", form::fp_store, fp::op_stfs},
+    {M_PRIMARY, P(53), "stfsu", form::fp_store, fp::op_stfsu},
+    {M_PRIMARY, P(54), "stfd", form::fp_store, fp::op_stfd},
+    {M_PRIMARY, P(55), "stfdu", form::fp_store, fp::op_stfdu},
+    {M_X, X(31, 535), "lfsx", form::fp_load_x, fp::op_lfsx},
+    {M_X, X(31, 567), "lfsux", form::fp_load_x, fp::op_lfsux},
+    {M_X, X(31, 599), "lfdx", form::fp_load_x, fp::op_lfdx},
+    {M_X, X(31, 631), "lfdux", form::fp_load_x, fp::op_lfdux},
+    {M_X, X(31, 663), "stfsx", form::fp_store_x, fp::op_stfsx},
+    {M_X, X(31, 695), "stfsux", form::fp_store_x, fp::op_stfsux},
+    {M_X, X(31, 727), "stfdx", form::fp_store_x, fp::op_stfdx},
+    {M_X, X(31, 759), "stfdux", form::fp_store_x, fp::op_stfdux},
+    {M_X, X(31, 983), "stfiwx", form::fp_store_x, fp::op_stfiwx},
+    {M_A, X(63, 18), "fdiv", form::fp_arith, fp::op_fdiv},
+    {M_A, X(59, 18), "fdivs", form::fp_arith, fp::op_fdivs},
+    {M_A, X(63, 20), "fsub", form::fp_arith, fp::op_fsub},
+    {M_A, X(59, 20), "fsubs", form::fp_arith, fp::op_fsubs},
+    {M_A, X(63, 21), "fadd", form::fp_arith, fp::op_fadd},
+    {M_A, X(59, 21), "fadds", form::fp_arith, fp::op_fadds},
+    {M_A, X(63, 22), "fsqrt", form::fp_unary, fp::op_fsqrt},
+    {M_A, X(59, 22), "fsqrts", form::fp_unary, fp::op_fsqrts},
+    {M_A, X(63, 23), "fsel", form::fp_madd, fp::op_fsel},
+    {M_A, X(59, 24), "fres", form::fp_unary, fp::op_fres},
+    {M_A, X(63, 25), "fmul", form::fp_mul, fp::op_fmul},
+    {M_A, X(59, 25), "fmuls", form::fp_mul, fp::op_fmuls},
+    {M_A, X(63, 26), "frsqrte", form::fp_unary, fp::op_frsqrte},
+    {M_A, X(63, 28), "fmsub", form::fp_madd, fp::op_fmsub},
+    {M_A, X(59, 28), "fmsubs", form::fp_madd, fp::op_fmsubs},
+    {M_A, X(63, 29), "fmadd", form::fp_madd, fp::op_fmadd},
+    {M_A, X(59, 29), "fmadds", form::fp_madd, fp::op_fmadds},
+    {M_A, X(63, 30), "fnmsub", form::fp_madd, fp::op_fnmsub},
+    {M_A, X(59, 30), "fnmsubs", form::fp_madd, fp::op_fnmsubs},
+    {M_A, X(63, 31), "fnmadd", form::fp_madd, fp::op_fnmadd},
+    {M_A, X(59, 31), "fnmadds", form::fp_madd, fp::op_fnmadds},
+    {M_X, X(63, 0), "fcmpu", form::fp_cmp, fp::op_fcmpu},
+    {M_X, X(63, 12), "frsp", form::fp_unary, fp::op_frsp},
+    {M_X, X(63, 14), "fctiw", form::fp_unary, fp::op_fctiw},
+    {M_X, X(63, 15), "fctiwz", form::fp_unary, fp::op_fctiwz},
+    {M_X, X(63, 32), "fcmpo", form::fp_cmp, fp::op_fcmpo},
+    {M_X, X(63, 38), "mtfsb1", form::fp_mtfsb, fp::op_mtfsb1},
+    {M_X, X(63, 40), "fneg", form::fp_unary, fp::op_fneg},
+    {M_X, X(63, 64), "mcrfs", form::cr_field, fp::op_mcrfs},
+    {M_X, X(63, 70), "mtfsb0", form::fp_mtfsb, fp::op_mtfsb0},
+    {M_X, X(63, 72), "fmr", form::fp_unary, fp::op_fmr},
+    {M_X, X(63, 134), "mtfsfi", form::fp_mtfsfi, fp::op_mtfsfi},
+    {M_X, X(63, 136), "fnabs", form::fp_unary, fp::op_fnabs},
+    {M_X, X(63, 264), "fabs", form::fp_unary, fp::op_fabs},
+    {M_X, X(63, 583), "mffs", form::fp_mffs, fp::op_mffs},
+    {M_X, X(63, 711), "mtfsf", form::fp_mtfsf, fp::op_mtfsf},
+    {M_X, X(63, 814), "fctid", form::fp_unary, fp::op_fctid},
+    {M_X, X(63, 815), "fctidz", form::fp_unary, fp::op_fctidz},
+    {M_X, X(63, 846), "fcfid", form::fp_unary, fp::op_fcfid},
     // Cache control.
     {M_X, X(31, 86), "dcbf", form::x_cache, op_unmodelled_nop},
     {M_X, X(31, 54), "dcbst", form::x_cache, op_unmodelled_nop},
