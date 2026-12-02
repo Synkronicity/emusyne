@@ -115,6 +115,8 @@ set(SOURCE_LIST
         "src/component/usb/hub.cpp"
         "src/component/usb/ohci.h"
         "src/component/usb/ohci.cpp"
+        "src/component/usb/ehci.h"
+        "src/component/usb/ehci.cpp"
         "src/component/net/link.h"
         "src/system/xbox/xbox.cpp"
         "src/system/xbox/xbox_firmware.cpp"

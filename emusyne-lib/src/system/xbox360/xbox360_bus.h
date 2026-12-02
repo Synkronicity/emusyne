@@ -8,6 +8,7 @@
 #include "component/cpu/ppc/ci/ppc_ci.h"
 
 #include "component/cpu/ppc/ppc.h"
+#include "component/usb/ehci.h"
 #include "helpers/int.h"
 #include "helpers/physical_io.h"
 #include "helpers/sys_interface.h"
@@ -145,6 +146,11 @@ struct core final : jsm_system {
     SFCX::core sfcx{};
     IIC::core iic{};
     SATA::port sata_dvd{"DVD drive", true}, sata_hdd{"hard disk", false};
+    // The two EHCI controllers (PCI 1:4.1 and 1:5.1): CAPLENGTH 0x20 (libxenon's usb_shutdown writes
+    // USBCMD and USBINTR at BAR0 +0x20 and +0x28), four and five root ports (the 4532 kernel's own
+    // arguments to its EHCI set-up, 0x800BD7DC and 0x800BD820), a microframe of 125 us at 3.2 GHz.
+    std::array<USB::EHCI::core, 2> ehci{USB::EHCI::core{0x20, 4, CLOCK_PERIOD / 8}, USB::EHCI::core{0x20, 5, CLOCK_PERIOD / 8}};
+    std::array<bool, 2> ehci_irq{};
 
     u8 post{};
     u64 frames{};
@@ -233,6 +239,9 @@ private:
     bool io_write(u32 io, u32 size, u64 value);
     bool bar_access(u32 io, u32 size, bool writing, u64 &value);
     bool sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, bool writing, u64 &value);
+    bool ehci_access(u32 which, u32 offset, u32 io, u32 size, bool writing, u64 &value);
+    // An EHCI controller's interrupt line, raised through its routing slot (5, 7) on a rising edge.
+    void ehci_interrupt(u32 which);
     void run_cpu(u64 budget);
     void report_stop();
 };

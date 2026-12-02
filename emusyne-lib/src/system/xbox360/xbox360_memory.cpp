@@ -251,6 +251,28 @@ bool core::sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, 
     return true;
 }
 
+// An EHCI controller's registers (component/usb/ehci.h), little-endian, against machine time.
+bool core::ehci_access(u32 which, u32 offset, u32 io, u32 size, bool writing, u64 &value) {
+    USB::EHCI::core &e = ehci[which];
+    const char *why = "";
+    u32 v = writing ? static_cast<u32>(swap_lanes(value, size)) : 0;
+    const bool ok = writing ? e.write(offset, size, v, machine_cycles, why) : e.read(offset, size, v, machine_cycles, why);
+    if (!ok) {
+        cpu().stop("%s of %u bytes at I/O %08x: PCI USB EHCI %u BAR0 +0x%x: %s", writing ? "write" : "read", size, io, which,
+                   offset, why);
+        return false;
+    }
+    if (!writing) value = swap_lanes(v, size);
+    ehci_interrupt(which);
+    return true;
+}
+
+void core::ehci_interrupt(u32 which) {
+    const bool level = ehci[which].irq();
+    if (level && !ehci_irq[which]) pci_interrupt(which ? 7 : 5);
+    ehci_irq[which] = level;
+}
+
 // A device's interrupt line rising, through the PCI bridge's routing slot (xbox360_bar_registers.cpp,
 // pci_bridge): if the slot is enabled, its vector becomes pending at its target threads. Level
 // sensitivity (a line still high after its end of interrupt asking again) and the bridge's +0xC mask
@@ -272,6 +294,8 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
     const PCI::function *f = pci.nearest_bar(io, bar, offset);
     if (f && f->bus == 1 && f->fn == 0 && (f->device == 1 || f->device == 2) && bar <= 1)
         return sata_access(f->device == 1 ? sata_dvd : sata_hdd, bar, offset, io, size, writing, value);
+    if (f && f->bus == 1 && f->fn == 1 && (f->device == 4 || f->device == 5) && bar == 0)
+        return ehci_access(f->device - 4, offset, io, size, writing, value);
     if (!f || bar != 0) return false;
     enum { pci_bridge_bar, bridge, gpu, flash_bar, audio_bar, smc_bar, xma_bar } device;
     if (f->bus == 0 && f->device == 0 && f->fn == 0) device = pci_bridge_bar;
