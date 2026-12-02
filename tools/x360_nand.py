@@ -603,6 +603,90 @@ def kv_encrypt(plain, cpu_key):
     return digest + rc4(hkey(cpu_key, digest), plain[16:])
 
 
+# A provisioned console's keyvault, made here: no real console's. The 1888 hypervisor (HV 0x8410)
+# walks XeKeys 0-56 by its own tables (sizes at HV 0x10118, offsets from KV +0x18 at HV 0x10208)
+# and calls the console manufacturing unless every key not marked skipped (18-56) holds a non-zero
+# byte; a manufacturing console loads only images flagged manufacturing-aware (HV 0x3264: XEX
+# image flags & 6 above 2), which the dashboard is not. These are those 39 keys, as (offset, size):
+KV_PROVISIONED = ([(0x90, 16), (0xA0, 16), (0xB0, 12), (0xBC, 12), (0xC8, 2), (0xD0, 16), (0xE0, 16), (0xF0, 16),
+                   (0x100, 16), (0x110, 24)] + [(0x128 + 16 * n, 16) for n in range(23)] +
+                  [(0x298, 0x1D0), (0x468, 0x390), (0x7F8, 0x1D0), (0x9C8, 0x1A8), (0xB70, 0x1388), (0x1EF8, 0x2108)])
+# What some of them hold (Free60's KeyVault page, documentation only): the console's and the
+# motherboard's serial numbers (ASCII), the game region (0x00FF, North America), the console's,
+# XEIKA's and Cardea's RSA private keys (1024, 2048 and 1024 bits) and the console certificate.
+KV_CONSOLE_SERIAL, KV_MOBO_SERIAL, KV_REGION = 0xB0, 0xBC, 0xC8
+KV_CONSOLE_KEY, KV_XEIKA_KEY, KV_CARDEA_KEY, KV_CONSOLE_CERT = 0x298, 0x468, 0x7F8, 0x9C8
+KV_REGION_NORTH_AMERICA = 0x00FF
+KV_RSA_EXPONENT = 0x10001  # a choice: no source gives the console keys' exponent
+
+
+def _probable_prime(rng, bits):
+    while True:
+        n = rng.getrandbits(bits) | (1 << (bits - 1)) | 1
+        if all(n % p for p in (3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)) and all(
+                pow(rng.randrange(2, n - 1), n - 1, n) == 1 for _ in range(24)):
+            if (n - 1) % KV_RSA_EXPONENT:
+                return n
+
+
+def _xecrypt_bn(value, qwords):
+    """XeCrypt's big numbers: qwords, least significant first, each big-endian."""
+    return b''.join(((value >> (64 * i)) & (2 ** 64 - 1)).to_bytes(8, 'big') for i in range(qwords))
+
+
+def kv_rsa_private(rng, bits):
+    """XECRYPT_RSAPRV: qword count, public exponent, 8 reserved bytes, then the modulus, P, Q, the
+    two CRT exponents and Q's inverse mod P. Returns the record and the modulus."""
+    while True:
+        p, q = _probable_prime(rng, bits // 2), _probable_prime(rng, bits // 2)
+        if p != q and (p * q).bit_length() == bits:
+            break
+    if p < q:
+        p, q = q, p
+    n, d = p * q, pow(KV_RSA_EXPONENT, -1, (p - 1) * (q - 1))
+    cqw = bits // 64
+    record = (cqw.to_bytes(4, 'big') + KV_RSA_EXPONENT.to_bytes(4, 'big') + bytes(8) + _xecrypt_bn(n, cqw) +
+              b''.join(_xecrypt_bn(x, cqw // 2) for x in (p, q, d % (p - 1), d % (q - 1), pow(q, -1, p))))
+    return record, n
+
+
+def kv_synthetic(seed):
+    """A plain keyvault for a made-up retail console, from `seed`: every key the hypervisor checks
+    filled. The console certificate (Free60's layout: size, console ID, part number, privileges,
+    console type 2 = retail, manufacturing date, exponent, modulus, signature) carries the console
+    key's public half; its signature is random, as only Microsoft could make one."""
+    import random
+    rng = random.Random(seed)
+    kv = bytearray(KV_BYTES)
+    for offset, size in KV_PROVISIONED:
+        kv[offset:offset + size] = bytes(rng.randrange(1, 256) for _ in range(size))
+    kv[0x10:0x18] = rng.randbytes(8)  # the confounder
+    kv[0x18] = 0  # manufacturing mode: off
+    digits = lambda n: ''.join(rng.choice('0123456789') for _ in range(n)).encode()
+    kv[KV_CONSOLE_SERIAL:KV_CONSOLE_SERIAL + 12] = digits(12)
+    kv[KV_MOBO_SERIAL:KV_MOBO_SERIAL + 12] = digits(12)
+    kv[KV_REGION:KV_REGION + 2] = KV_REGION_NORTH_AMERICA.to_bytes(2, 'big')
+    console, modulus = kv_rsa_private(rng, 1024)
+    kv[KV_CONSOLE_KEY:KV_CONSOLE_KEY + len(console)] = console
+    for offset, bits in ((KV_XEIKA_KEY, 2048), (KV_CARDEA_KEY, 1024)):
+        record, _ = kv_rsa_private(rng, bits)
+        kv[offset:offset + len(record)] = record
+    cert = (0x1A8.to_bytes(2, 'big') + rng.randbytes(5) + b'X800001-001' + bytes(4) + bytes(2) +
+            (2).to_bytes(4, 'big') + b'11-22-05' + KV_RSA_EXPONENT.to_bytes(4, 'big') + _xecrypt_bn(modulus, 16) +
+            bytes(rng.randrange(1, 256) for _ in range(256)))
+    assert len(cert) == 0x1A8
+    kv[KV_CONSOLE_CERT:KV_CONSOLE_CERT + 0x1A8] = cert
+    return bytes(kv)
+
+
+def kv_unprovisioned(plain):
+    """The first key the 1888 hypervisor finds empty, as (offset, size), or None: provisioned."""
+    for offset, size in KV_PROVISIONED:
+        if not any(plain[offset:offset + size]):
+            return offset, size
+    return None
+
+
 # ---------------------------------------------------------------- CPU key and fuses
 
 def cpu_key_ecd(key):
@@ -675,11 +759,36 @@ def fuse_lines(cpu_key, console='phat', cb_ldv=0, update_ldv=0):
 
 # ---------------------------------------------------------------- building
 
+# CB's pairing data (CB 1888, CB+0x3AC0): the 32 bytes at CB+0x20, which the boot ROM hands CB in
+# r27-r30. All zero (a zero-paired CB) CB passes on flag 1, which the 1888 hypervisor (HV 0x8358)
+# takes for a console still in manufacturing: only manufacturing images load. Otherwise CB+0x30
+# must be the first 16 bytes of HMAC-SHA1(CPU key, CB+0x10, CB+0x20..0x2F, the rotate-sum of the
+# flash's SMC image as stored, 0x3000 bytes from the header's SMC offset), or CB panics A4 (CB
+# 0x3D38-0x3DF8; the rotate-sum is CB 0x4E88). CB+0x10 by then holds CB's key, not its salt: the
+# boot ROM writes the key there. A factory writes this when it pairs a console. CB copies CB+0x20
+# to CD+0x20, and CD 1888 wants byte 3 of it to be the update sequence, fuse lines 7-11's count.
+def cb_pairing(cpu_key, cb_key, nonce, smc_stored):
+    if len(smc_stored) != 0x3000:
+        raise SystemExit('CB pairing covers a 0x3000-byte SMC image')
+    s0 = s1 = 0
+    mask = 2 ** 64 - 1
+    rotl = lambda v, n: ((v << n) | (v >> (64 - n))) & mask
+    for (word,) in struct.iter_unpack('>I', smc_stored):
+        s0 = rotl((s0 + word) & mask, 29)
+        s1 = rotl((s1 - word) & mask, 31)
+    rotsum = s0.to_bytes(8, 'big') + s1.to_bytes(8, 'big')
+    return nonce + hkey(cpu_key, cb_key, nonce, rotsum)
+
+
 def build_image(key_1bl=None, cpu_key=None, stages=None, smc=None, kv=None, payloads=(),
-                megabytes=16, zero_pair=True, salt=bytes(16), copyright=None, fill=0xFF):
+                megabytes=16, zero_pair=True, salt=bytes(16), copyright=None, fill=0xFF, pair_cb=None):
     """imgbuild's layout: header, SMC at 0x1000, keyvault at 0x4000, CB/CD/CE from 0x8000, the
-    update pair at the next 16 KiB boundary, then whatever payloads were asked for."""
+    update pair at the next 16 KiB boundary, then whatever payloads were asked for. pair_cb, 16
+    bytes, pairs CB to the CPU key and the SMC image (cb_pairing) in place of zero pairing."""
     stages = dict(stages or {})
+    smc_stored = smc_crypt((smc or b'').ljust(SMC_BYTES, b'\0')[:SMC_BYTES], False)
+    if pair_cb is not None and (not cpu_key or len(pair_cb) != 16):
+        raise SystemExit('pairing CB needs the CPU key and 16 bytes')
     image = bytearray([fill]) * (megabytes << 20)
     placed = []
 
@@ -705,9 +814,11 @@ def build_image(key_1bl=None, cpu_key=None, stages=None, smc=None, kv=None, payl
         # it (CD 1888 panics 0xB3 on a CE whose salt was cleared).
         salt = plain[0x10:0x20] if any(plain[0x10:0x20]) else default_salt
         if name in ('CB', 'CB_A'):
-            if zero_pair:
-                plain = plain[:0x20] + bytes(0x20) + plain[0x40:]
             key = hkey(key_1bl, salt)
+            if pair_cb is not None:
+                plain = plain[:0x20] + cb_pairing(cpu_key, key, pair_cb, smc_stored) + plain[0x40:]
+            elif zero_pair:
+                plain = plain[:0x20] + bytes(0x20) + plain[0x40:]
         elif name == 'CB_B':
             key = hkey(previous, salt, cpu_key or bytes(16))
         else:
@@ -729,15 +840,18 @@ def build_image(key_1bl=None, cpu_key=None, stages=None, smc=None, kv=None, payl
         if 'CG' in stages:
             cg = stage_crypt(stages['CG'], 0x10, hkey(plain[0x330:0x340], salt), salt)
             put(base_size + len(cf), cg, 'CG')
-    put(0x1000, smc_crypt((smc or b'').ljust(SMC_BYTES, b'\0')[:SMC_BYTES], False), 'SMC')
+    put(0x1000, smc_stored, 'SMC')
     put(0x4000, (kv or b'').ljust(KV_BYTES, b'\0')[:KV_BYTES], 'keyvault')
     for at, blob, what in payloads:
         put(at, blob, what)
     if copyright is None:
         build = STAGE.unpack_from(stages['CB'] if 'CB' in stages else stages.get('CB_A', bytes(16)), 0)[1]
         copyright = b'zeropair image, emusyne x360_nand, CB=%d' % build
-    # With no update pair the slot offsets are 0 (a launch image's: CD 1888 boots CE alone).
-    slot = base_size if 'CF' in stages else 0
+    # With no update pair the slot offsets are 0, which CD 1888 takes from a manufacturing CB (flag
+    # 1) and boots CE alone; from a paired CB it reads the two update slots (CD 0x04000C14), whose
+    # offset must be 16 KiB-aligned, past CE and leave UPDATE_SLOTS bytes in the flash (else panic
+    # B5): empty, erased ones are a console with no update yet.
+    slot = base_size if 'CF' in stages or pair_cb is not None else 0
     header = make_header(cf1_offset=slot, patch_offset=slot, copyright=copyright[:64])
     put(0, header.ljust(0x200, b'\0'), 'header')
     return Image(image)
@@ -822,6 +936,9 @@ def file_system(files, first_block, last_block, reserved_blocks):
     return root_block, b''.join(pages), blocks
 
 
+UPDATE_SLOTS = 0x20000  # two 64 KiB update slots
+
+
 def full_image(boot, smc_config, megabytes=16, files=None):
     if megabytes != 16:
         raise SystemExit('only a 16 MB small-block flash is laid out here')
@@ -841,7 +958,15 @@ def full_image(boot, smc_config, megabytes=16, files=None):
         boot_blocks = (len(boot.data) + SMALL_BLOCK - 1) // SMALL_BLOCK
         config_block = config_at // SMALL_BLOCK
         reserved = list(range(boot_blocks)) + list(range(config_block, config_block + CONFIG_BLOCKS))
-        root, root_data, blocks = file_system(files, boot_blocks, config_block, reserved)
+        # Update slots past the boot image's last written block (empty ones, erased) stay the boot
+        # image's, so the file system does not take them.
+        first = boot_blocks
+        header = parse_header(boot.data)
+        slots = header['patch_offset'] if header['magic'] == FLASH_MAGIC else 0
+        if slots and not slots % SMALL_BLOCK and slots + UPDATE_SLOTS <= config_at:
+            reserved += [b for b in range(slots // SMALL_BLOCK, (slots + UPDATE_SLOTS) // SMALL_BLOCK) if b not in reserved]
+            first = max(first, (slots + UPDATE_SLOTS) // SMALL_BLOCK)
+        root, root_data, blocks = file_system(files, first, config_block, reserved)
         for b, body in blocks.items():
             data[b * SMALL_BLOCK:(b + 1) * SMALL_BLOCK] = body
         data[root * SMALL_BLOCK:(root + 1) * SMALL_BLOCK] = root_data
@@ -1001,7 +1126,8 @@ def cmd_build(args):
     image = build_image(key_1bl, cpu_key, stages,
                         smc=read_file(args.smc) if args.smc else None,
                         kv=read_file(args.kv) if args.kv else None,
-                        payloads=payloads, megabytes=args.size_mb, zero_pair=not args.paired)
+                        payloads=payloads, megabytes=args.size_mb, zero_pair=not args.paired,
+                        pair_cb=bytes.fromhex(args.pair_cb) if args.pair_cb else None)
     image.save(args.out, None if args.logical else args.meta)
     print(f'{args.out}: {os.path.getsize(args.out):#x} bytes, '
           + ('logical pages only' if args.logical else f'with spare bytes, layout {args.meta}'))
@@ -1091,6 +1217,8 @@ def cmd_kv(args):
     cpu_key = parse_key(args.cpu_key, 'CPU key')
     if args.blank:
         plain = bytes(KV_BYTES)
+    elif args.synthetic is not None:
+        plain = kv_synthetic(args.synthetic)
     elif args.plain:
         plain = read_file(args.plain)
     else:
@@ -1103,6 +1231,10 @@ def cmd_kv(args):
     with open(args.out, 'wb') as f:
         f.write(kv_encrypt(plain, cpu_key))
     print(f'{args.out}: keyvault wrapped for CPU key {cpu_key.hex().upper()}')
+    empty = kv_unprovisioned(plain)
+    print(f'  provisioned: every key the 1888 hypervisor checks is filled' if not empty else
+          f'  not provisioned: the 1888 hypervisor finds the key at {empty[0]:#x} ({empty[1]} bytes) empty and '
+          f'calls the console manufacturing (only manufacturing images load)')
     return 0
 
 
@@ -1187,6 +1319,8 @@ def main(argv=None):
     p.add_argument('--meta', type=int, default=0, choices=(0, 1, 2))
     p.add_argument('--logical', action='store_true', help='no spare bytes')
     p.add_argument('--paired', action='store_true', help='keep pairing bytes; mix the CPU key into CD')
+    p.add_argument('--pair-cb', metavar='HEX16', help="pair CB to the CPU key and the SMC image (cb_pairing), "
+                   "these 16 bytes at CB+0x20: a retail console's CB, not a manufacturing one's")
     p.set_defaults(run=cmd_build)
     p = sub.add_parser('full'); p.add_argument('out'); p.add_argument('boot')
     p.add_argument('--smc-config', required=True)
@@ -1205,6 +1339,8 @@ def main(argv=None):
     p = sub.add_parser('kv'); p.add_argument('out'); p.add_argument('--cpu-key', required=True)
     group = p.add_mutually_exclusive_group(required=True)
     group.add_argument('--blank', action='store_true'); group.add_argument('--plain')
+    group.add_argument('--synthetic', type=lambda v: int(v, 0), metavar='SEED',
+                       help='a made-up provisioned retail console from SEED (kv_synthetic)')
     group.add_argument('--from', dest='source'); p.add_argument('--old-cpu-key')
     p.set_defaults(run=cmd_kv)
     p = sub.add_parser('fuses'); p.add_argument('out'); p.add_argument('--cpu-key', required=True)

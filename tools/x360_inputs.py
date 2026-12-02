@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Lay out the files a first Xbox 360 boot needs, from J-Runner with Extras' package.
 
-usage: x360_inputs.py PACKAGE.zip OUT [--board xenon] [--dash 1888] [--any-version]
+usage: x360_inputs.py PACKAGE.zip OUT [--board xenon] [--dash 1888 [--kv-seed N]] [--any-version]
 
 PACKAGE.zip is J-Runner-with-Extras.zip, release V3.4.0 r8, downloaded by hand (the notes give
 the address). Nothing in it is run. Into OUT go:
@@ -10,14 +10,21 @@ the address). Nothing in it is run. Into OUT go:
   nand.bin         a whole 16 MB flash as xeBuild lays one out: the board's zero-paired JTAG image,
                    then xeBuild's donor smc_config in the config blocks (x360_nand.py full). With
                    --dash 1888, a launch console's flash instead: CB, CD and CE 1888 (CE from the
-                   JTAG image, its own salt and padding kept), no update slot, the JTAG image's SMC
-                   and keyvault, the donor smc_config, and xeBuild's 1888 file system (fsdata, but
-                   for launch.xex, a homebrew DashLaunch stand-in) in the flash file system
+                   JTAG image, its own salt and padding kept; CB paired to the CPU key and the SMC
+                   image, as a retail console's is), no update slot, the JTAG image's SMC,
+                   this install's own keyvault (kv.bin), the donor smc_config, and xeBuild's 1888
+                   file system (fsdata, but for launch.xex, a homebrew DashLaunch stand-in) in the
+                   flash file system
   key_1bl.bin      the 1BL key, read out of the package's xeBuild/options.ini
   pubkey_1bl.bin   the boot ROM's RSA public key, found from the signatures of the package's CFs
   cpu_key.txt      the fixed, well-formed CPU key every image built here shares
   fuses.txt/.bin   the twelve fuse lines for that key
   kv_blank.bin     an all-zero keyvault wrapped for that key
+  kv.bin           with --dash: a made-up provisioned retail console's keyvault, wrapped for that
+                   key (x360_nand.py kv --synthetic), from a random seed kept in kv_seed.txt
+                   (--kv-seed gives one): each install is its own console. The JTAG image's
+                   keyvault is wrapped for another CPU key, so the hypervisor clears it, and with an
+                   empty keyvault it lets only manufacturing images load
   glitch/          the glitch image taken apart: SMC, keyvault, each boot stage as stored and plain
   MANIFEST.txt     every file's size and SHA-256, to compare one machine's result with another's
 
@@ -59,11 +66,14 @@ def wanted(board, names, dash=None):
     return [name for name in fixed if name in names]
 
 
+# Each launch CB's lock-down value, as the CB itself holds it.
+CB_LOCKDOWN = {'1888': 2}
+
 # A launch dashboard's files that are not Microsoft's: xeBuild's DashLaunch stand-in.
 NOT_SYSTEM_FILES = ('launch.xex',)
 
 
-def launch_flash(out, board, dash, jtag, donor):
+def launch_flash(out, board, dash, jtag, donor, kv, cpu_key, pairing):
     """nand.bin as a launch console's: CB, CD and CE of `dash`, no update slot, and its file system."""
     parts = os.path.join(out, 'jtag')
     code, report = run(['extract', jtag, parts, '--key-1bl', '@' + os.path.join(out, 'key_1bl.bin')])
@@ -76,7 +86,7 @@ def launch_flash(out, board, dash, jtag, donor):
     code, report = run(['build', boot, '--key-1bl', '@' + os.path.join(out, 'key_1bl.bin'),
                         '--cb', os.path.join(common, f'cb_{dash}.bin'), '--cd', os.path.join(common, f'cd_{dash}.bin'),
                         '--ce', os.path.join(parts, 'ce.dec.bin'), '--smc', os.path.join(parts, 'smc.dec.bin'),
-                        '--kv', os.path.join(parts, 'kv.enc.bin'), '--meta', '0'])
+                        '--kv', kv, '--meta', '0', '--cpu-key', cpu_key, '--pair-cb', pairing])
     if code:
         print(report, end='')
         return code
@@ -145,6 +155,8 @@ def main(argv=None):
     parser.add_argument('--board', default='xenon', choices=BOARDS)
     parser.add_argument('--dash', choices=('1888',),
                         help="a launch console's flash: the base kernel and xeBuild's file system of that version")
+    parser.add_argument('--kv-seed', type=lambda v: int(v, 0),
+                        help="with --dash, the seed of this console's keyvault (random unless given)")
     parser.add_argument('--any-version', action='store_true',
                         help='go on even if the package is not the release this was written against')
     args = parser.parse_args(argv)
@@ -172,7 +184,11 @@ def main(argv=None):
     cpu_key = nand.cpu_key_generate().hex().upper()
     with open(os.path.join(out, 'cpu_key.txt'), 'w') as f:
         f.write(cpu_key + '\n')
-    run(['fuses', os.path.join(out, 'fuses.txt'), '--cpu-key', cpu_key, '--console', 'phat'
+    # With --dash, fuse line 2 holds that CB's own lock-down value: CB 1888 keeps it at byte 945
+    # (2; byte 946-947, 0x0003, the values it accepts) and passes on flag 8 only where the fuse
+    # count matches, which the 1888 hypervisor wants of a console out of manufacturing (HV 0x8378).
+    cb_ldv = CB_LOCKDOWN.get(args.dash, 0)
+    run(['fuses', os.path.join(out, 'fuses.txt'), '--cpu-key', cpu_key, '--cb-ldv', str(cb_ldv), '--console', 'phat'
          if args.board in ('xenon', 'zephyr', 'falcon', 'jasper') else 'slim'])
     run(['kv', os.path.join(out, 'kv_blank.bin'), '--cpu-key', cpu_key, '--blank'])
 
@@ -182,7 +198,22 @@ def main(argv=None):
     jtag = os.path.join(out, 'package', 'common', 'xell-images', 'jtag', args.board + '.bin')
     donor = os.path.join(out, 'package', 'xeBuild', 'Donor Files', 'smc_config', args.board.capitalize() + '.bin')
     if args.dash and os.path.exists(jtag) and os.path.exists(donor):
-        code = launch_flash(out, args.board, args.dash, jtag, donor)
+        seed = args.kv_seed if args.kv_seed is not None else int.from_bytes(os.urandom(8), 'big')
+        with open(os.path.join(out, 'kv_seed.txt'), 'w') as f:
+            f.write(f'{seed:#x}\n')
+        kv = os.path.join(out, 'kv.bin')
+        code, report = run(['kv', kv, '--cpu-key', cpu_key, '--synthetic', hex(seed)])
+        print(report, end='')
+        if code:
+            return code
+        # CB paired to this console (x360_nand.py cb_pairing): a zero-paired CB is a manufacturing one.
+        # Its byte 3 is the update sequence: CB hands CB+0x20 on to CD+0x20, and CD 1888 wants that
+        # word's low byte to equal the count in fuse lines 7-11 (CD 0x04000C1C, 0x04000D60; panic
+        # B7), 0 with no update.
+        pairing = bytearray(hashlib.sha256(b'CB pairing %d' % seed).digest()[:16])
+        pairing[3] = 0
+        pairing = pairing.hex()
+        code = launch_flash(out, args.board, args.dash, jtag, donor, kv, cpu_key, pairing)
         if code:
             return code
     elif os.path.exists(jtag) and os.path.exists(donor):

@@ -353,5 +353,46 @@ class KeyTests(unittest.TestCase):
         self.assertEqual(nand.fuse_lines(cpu, 'slim')[1], '0F0F0F0F0F0FF0F0')
 
 
+class ProvisionTests(unittest.TestCase):
+    """A made-up retail console: its keyvault and CB's pairing (what the 1888 hypervisor and CB check)."""
+
+    def test_synthetic_keyvault_is_provisioned_and_reproducible(self):
+        kv = nand.kv_synthetic(7)
+        self.assertEqual(len(kv), nand.KV_BYTES)
+        self.assertIsNone(nand.kv_unprovisioned(kv))
+        self.assertEqual(kv, nand.kv_synthetic(7))
+        self.assertNotEqual(kv, nand.kv_synthetic(8))
+        self.assertEqual(kv[0x18], 0)                                     # manufacturing mode off
+        self.assertEqual(kv[nand.KV_REGION:nand.KV_REGION + 2], b'\x00\xff')
+        self.assertTrue(kv[nand.KV_CONSOLE_SERIAL:nand.KV_CONSOLE_SERIAL + 12].isdigit())
+        self.assertEqual(nand.kv_unprovisioned(bytes(nand.KV_BYTES)), (0x90, 16))
+
+    def test_console_certificate_carries_the_console_keys_modulus(self):
+        kv = nand.kv_synthetic(3)
+        key, cert = kv[nand.KV_CONSOLE_KEY:nand.KV_CONSOLE_KEY + 0x1D0], kv[nand.KV_CONSOLE_CERT:nand.KV_CONSOLE_CERT + 0x1A8]
+        self.assertEqual(int.from_bytes(key[:4], 'big'), 16)              # 16 qwords: 1024 bits
+        self.assertEqual(cert[:2], b'\x01\xa8')
+        self.assertEqual(int.from_bytes(cert[0x18:0x1C], 'big'), 2)      # retail
+        self.assertEqual(cert[0x28:0xA8], key[0x10:0x90])                 # the same modulus
+        bn = lambda b: sum(int.from_bytes(b[8 * i:8 * i + 8], 'big') << (64 * i) for i in range(len(b) // 8))
+        n, p, q = bn(key[0x10:0x90]), bn(key[0x90:0xD0]), bn(key[0xD0:0x110])
+        self.assertEqual(p * q, n)
+        m = 0x1234567
+        self.assertEqual(pow(pow(m, nand.KV_RSA_EXPONENT, n), pow(nand.KV_RSA_EXPONENT, -1, (p - 1) * (q - 1)), n), m)
+
+    def test_cb_pairing_is_cb_1888s_mac(self):
+        rng = random.Random(5)
+        cpu, cb_key, nonce, smc = rng.randbytes(16), rng.randbytes(16), rng.randbytes(16), rng.randbytes(0x3000)
+        s0 = s1 = 0
+        for i in range(0, 0x3000, 4):
+            w = int.from_bytes(smc[i:i + 4], 'big')
+            s0 = ((s0 + w) % 2 ** 64)
+            s0 = ((s0 << 29) | (s0 >> 35)) % 2 ** 64
+            s1 = ((s1 - w) % 2 ** 64)
+            s1 = ((s1 << 31) | (s1 >> 33)) % 2 ** 64
+        mac = nand.hmac.new(cpu, cb_key + nonce + s0.to_bytes(8, 'big') + s1.to_bytes(8, 'big'), hashlib.sha1).digest()[:16]
+        self.assertEqual(nand.cb_pairing(cpu, cb_key, nonce, smc), nonce + mac)
+
+
 if __name__ == '__main__':
     unittest.main()
