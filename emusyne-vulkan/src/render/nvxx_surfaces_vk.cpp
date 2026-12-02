@@ -1049,9 +1049,19 @@ bool NVxx_renderer::draw_zeta_words(VkCommandBuffer command, depth_target &depth
 void NVxx_renderer::find_zeta_pairs() {
     for (auto &[depth_key, depth] : depth_targets)
         for (auto &[key, surface] : surfaces)
-            if (depth.z24 && surface.type == 1 && surface_pixel_bytes(surface.format) == 4 &&
+            if (depth.z24 && zeta_pairs_with(depth, surface) && surface_pixel_bytes(surface.format) == 4 &&
                 depth.zeta_offset == surface.color_offset && depth.zeta_pitch == surface.pitch)
                 depth.under_colour = surface.over_zeta = true;
+}
+
+// A color target holds a zeta buffer's words pixel for pixel when both lie the same way in memory: a linear target, or
+// a swizzled one over a zeta buffer a swizzled target draws with (its zeta buffer is swizzled as its color is).
+bool NVxx_renderer::zeta_pairs_with(const depth_target &depth, const gpu_surface &colour) const {
+    if (colour.type == 1) return true;
+    if (colour.type != 2) return false;
+    for (const auto &[key, surface] : surfaces)
+        if (surface.type == 2 && surface.depth == &depth) return true;
+    return false;
 }
 
 // A target over a zeta buffer's memory holds the depth and stencil last drawn there.
@@ -1077,7 +1087,7 @@ NVxx_renderer::gpu_surface *NVxx_renderer::colour_over_zeta(depth_target &depth)
     gpu_surface *latest = nullptr;
     for (auto &[key, surface] : surfaces)
         if (surface.color && surface.color_offset == depth.zeta_offset && surface.pitch == depth.zeta_pitch &&
-            surface.type == 1 && surface_pixel_bytes(surface.format) == 4 && surface.drawn > depth.written &&
+            zeta_pairs_with(depth, surface) && surface_pixel_bytes(surface.format) == 4 && surface.drawn > depth.written &&
             (!latest || surface.drawn > latest->drawn))
             latest = &surface;
     return latest;
