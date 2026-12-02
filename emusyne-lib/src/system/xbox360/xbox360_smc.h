@@ -54,6 +54,17 @@ struct core {
     static constexpr u64 RTC_EPOCH_UNIX = 1005782400; // 2001-11-15 00:00:00 UTC
     // The fan algorithm the last 88h chose (no fan is modelled).
     u8 fan_algorithm{};
+    // The ANA, the video chip on the SMC's I2C at 0x70, reached by command 11h (libxenon's
+    // xenon_smc_ana_read and _write, documentation only): 32-bit registers by an 8-bit address.
+    // Register 0xFE is its ID. The 4532 kernel (0x80109478) packs it as ((v >> 16) & 0xF) << 4 |
+    // (v & 0xF), the chip's type: 0x10 bugchecks (0xB4), and every other use compares the type
+    // with 0x10 or 0x11. No source gives a Xenon's; its original ANA (no HDMI) is assumed to read
+    // below 0x10 (a decision, 2026-12-02), 0x00000001 here, which the kernel treats as any type
+    // below 0x10. A Jasper's HANA reads 0x00010001 and a Corona's 0x00020003 (the Xenon emulator's
+    // pre-init dumps). Other registers hold what is written; one read before written stops.
+    static constexpr u32 ANA_ID = 0x00000001;
+    std::array<u32, 256> ana{};
+    std::array<bool, 256> ana_written{};
     u64 rtc_power_on_ms{}, elapsed_ms{};
 
     // The SMI (message) interrupt: +0x5C its enable (bits 0xC on), +0x50 its status (0x10000000

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdio>
 
 #include "helpers/report_unmodelled.h"
@@ -33,6 +34,10 @@ void core::reset() {
     loaded = {};
     has_loaded = {};
     channels = {};
+    e0 = 0;
+    std::fill(pfp_ucode.begin(), pfp_ucode.end(), 0);
+    std::fill(me_ucode.begin(), me_ucode.end(), 0);
+    pfp_addr = me_waddr = me_raddr = 0;
     trace = test_env("XBOX360_MC_TRACE") != nullptr;
 }
 
@@ -161,6 +166,36 @@ bool core::command(int ch, u32 value, char *why, size_t why_size) {
 // setting CB writes ends 306h), and bits 8-9 of the control register choose what the readback
 // shows. No document gives either.
 bool core::read(u32 offset, u32 &value, char *why, size_t why_size) {
+    // +0x1740, the GPU's status (RBBM_STATUS, the Xenon emulator's register names). No GPU work is
+    // modelled, so it reads idle: as the CPU sees it, bit 31 (busy: libxenon's Xe_pWaitReady
+    // waits for it clear, as does the 4532 kernel at 0x800AA0C0) clear and bit 18 (libxenon's
+    // Xe_pWaitReady2 waits for it set; the kernel at 0x800AA128) set; its other bits 0.
+    if (offset == 0x1180 || offset == 0x7e8) {
+        const bool pfp = offset == 0x1180;
+        u32 &at = pfp ? pfp_addr : me_raddr;
+        const std::vector<u32> &ram = pfp ? pfp_ucode : me_ucode;
+        if (at >= ram.size()) {
+            std::snprintf(why, why_size, "Xenos GPU: %s microcode read at word %u, past its %zu", pfp ? "PFP" : "ME", at, ram.size());
+            return false;
+        }
+        value = ram[at++];
+        return true;
+    }
+    if (offset == 0x117c || offset == 0x7e0 || offset == 0x7e4) {
+        value = offset == 0x117c ? pfp_addr : offset == 0x7e0 ? me_waddr : me_raddr;
+        return true;
+    }
+    if (offset == 0x1740) {
+        report_unmodelled("xbox360 Xenos GPU", "status (+0x1740) read: idle (ready set, busy clear), other bits 0");
+        value = 0x00000400; // 0x00040000 as the CPU sees it
+        return true;
+    }
+    if (offset == 0xe0) {
+        report_unmodelled("xbox360 Xenos GPU", e0 ? "+0xE0 read after its write: 10000000h (libxenon's check after reset)"
+                                               : "+0xE0 read at power-on: 0, a cold start (inferred)");
+        value = e0;
+        return true;
+    }
     if (const int ch = channel_of(CAPTURE, offset); ch >= 0) {
         // Byte lanes 0 and 2 are the first chip group's DQ[7:0], 1 and 3 the second's (as CB reads
         // them, steps 1503-1564); lines no chip drives read high (Infineon's datasheet: after the
@@ -205,6 +240,29 @@ bool core::read(u32 offset, u32 &value, char *why, size_t why_size) {
 }
 
 bool core::write(u32 offset, u32 value, char *why, size_t why_size) {
+    if (offset == 0x117c || offset == 0x7e0 || offset == 0x7e4) {
+        (offset == 0x117c ? pfp_addr : offset == 0x7e0 ? me_waddr : me_raddr) = value;
+        return true;
+    }
+    if (offset == 0x1180 || offset == 0x7e8) {
+        const bool pfp = offset == 0x1180;
+        u32 &at = pfp ? pfp_addr : me_waddr;
+        std::vector<u32> &ram = pfp ? pfp_ucode : me_ucode;
+        if (at >= ram.size()) {
+            std::snprintf(why, why_size, "Xenos GPU: %s microcode written at word %u, past its %zu", pfp ? "PFP" : "ME", at, ram.size());
+            return false;
+        }
+        ram[at++] = value;
+        return true;
+    }
+    if (offset == 0xe0) {
+        if (value != E0_WRITE) {
+            std::snprintf(why, why_size, "Xenos GPU +0xE0 written %08x: only 00000010 (libxenon's and the kernel's) is modelled", value);
+            return false;
+        }
+        e0 = E0_AFTER;
+        return true;
+    }
     if (const int ch = channel_of(CONTROL, offset); ch >= 0 && trace)
         std::fprintf(stderr, "[xbox360 mc] channel %d control %08x\n", ch, value);
     if (const int ch = channel_of(CONTROL, offset); ch >= 0 && (value & 7) == 6) {

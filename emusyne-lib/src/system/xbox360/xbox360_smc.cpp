@@ -20,6 +20,8 @@ void core::reset() {
     uart_config = 0;
     uart_configured = false;
     fan_algorithm = 0;
+    ana.fill(0);
+    ana_written.fill(false);
     uart_line.clear();
     sending = receiving = false;
     outgoing = {};
@@ -136,6 +138,48 @@ bool core::handle(const message &m, char *why, size_t why_size) {
             if (const char *env = std::getenv("XBOX360_AVPACK")) pack = static_cast<u8>(std::strtoul(env, nullptr, 16));
             report_unmodelled("xbox360 SMC", "AV pack (0Fh): the cable is a set-up choice (XBOX360_AVPACK), composite 57h by default", pack);
             message reply{0x0f, pack};
+            print_message("->", reply);
+            queue_reply(reply);
+            return true;
+        }
+        case 0x11: {
+            // The SMC's I2C. Only the ANA (address 0x70, sent as 0xF0) is modelled, as libxenon
+            // reaches it: 10h reads register byte 6 (byte 2 the count, 5, and byte 5 0xF0 again),
+            // replying with byte 1 the error (0) and bytes 4-7 the register, least significant
+            // first; 60h writes bytes 8-11 to register byte 6, replying byte 1 0. The reply's other
+            // bytes have no source: 0.
+            const u8 reg = m[6];
+            if (m[3] != 0xf0 || (m[1] != 0x10 && m[1] != 0x60) || (m[1] == 0x10 && (m[2] != 5 || m[5] != 0xf0))) {
+                std::snprintf(why, why_size, "SMC 11h (I2C) %02x %02x %02x %02x %02x: only the ANA's reads (10h) and "
+                                             "writes (60h), as libxenon makes them, are modelled",
+                              m[1], m[2], m[3], m[4], m[5]);
+                return false;
+            }
+            message reply{0x11, 0};
+            if (m[1] == 0x10) {
+                u32 v = 0;
+                if (reg == 0xfe) {
+                    report_unmodelled("xbox360 SMC", "ANA ID (register FEh): assumed 00000001, a type below 10h (no source for a Xenon)");
+                    v = ANA_ID;
+                } else if (!ana_written[reg] && (reg == 0xfc || reg == 0xfd)) {
+                    // Both pre-init dumps (a Jasper's HANA, a Corona's) read 0 here; the kernel
+                    // (0x80109494) sets a flag where either is not 0.
+                    report_unmodelled("xbox360 SMC", "ANA register FCh/FDh read before written: 0, as both HANA dumps (unchecked on an ANA)", reg);
+                    v = 0;
+                } else if (ana_written[reg]) {
+                    v = ana[reg];
+                } else {
+                    std::snprintf(why, why_size, "SMC 11h: ANA register %02xh read before written: its power-on value has no source", reg);
+                    return false;
+                }
+                for (int i = 0; i < 4; ++i) reply[4 + i] = static_cast<u8>(v >> (8 * i));
+            } else {
+                const u32 v = m[8] | (m[9] << 8) | (m[10] << 16) | (static_cast<u32>(m[11]) << 24);
+                report_unmodelled("xbox360 SMC", "ANA register written: kept, no video output modelled (register)", reg);
+                ana[reg] = v;
+                ana_written[reg] = true;
+            }
+            report_unmodelled("xbox360 SMC", "I2C reply (11h): bytes 2-3 (and 4-15 after a write) 0, no source");
             print_message("->", reply);
             queue_reply(reply);
             return true;

@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <vector>
 #include <cstddef>
 #include <deque>
 
@@ -34,6 +35,22 @@ struct core {
     u64 ram_size{};
     // XBOX360_MC_TRACE set: every raw command printed.
     bool trace{};
+    // +0xE0, whose role has no source. Register values, little-endian (the CPU sees them swapped):
+    // libxenon's xenos_init_phase0 and the 4532 kernel (0x80109610) write 0x00000010 (0x10000000
+    // as the CPU stores it); libxenon's Xe_pReset then requires it to read 0x10000000 (0x10 to the
+    // CPU, "value after reset not ok" otherwise), and the kernel (0x80109604) skips that write
+    // where it reads so already, a warm start. Modelled as that use shows: reads 0 at power-on (a
+    // cold start: inferred), and the write makes it read 0x10000000. Any other write stops.
+    static constexpr u32 E0_WRITE = 0x00000010, E0_AFTER = 0x10000000;
+    u32 e0{};
+    // The command processor's microcode RAMs (the Xenon emulator's register names, documentation
+    // only): the PFP's at +0x117C (address) and +0x1180 (data), 288 words; the ME's at +0x7E0
+    // (write address), +0x7E4 (read address) and +0x7E8 (data), 2304 words. Each data access moves
+    // its address on by one. The 4532 kernel (0x800AB9F8) loads both, a word at a time, and reads
+    // each back whole, discarding what it reads. Nothing runs the microcode.
+    static constexpr u32 PFP_WORDS = 288, ME_WORDS = 2304;
+    std::vector<u32> pfp_ucode = std::vector<u32>(PFP_WORDS), me_ucode = std::vector<u32>(ME_WORDS);
+    u32 pfp_addr{}, me_waddr{}, me_raddr{};
 
     void reset();
     bool read(u32 offset, u32 &value, char *why, size_t why_size);
