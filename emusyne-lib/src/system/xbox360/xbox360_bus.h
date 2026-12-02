@@ -209,6 +209,9 @@ struct core final : jsm_system {
     bool mmu_trace{};
     // XBOX360_SATA_TRACE: each command, device control write, packet CDB and interrupt of the SATA ports.
     bool sata_trace{};
+    // XBOX360_WATCH=physical,length (xbox360_memory.cpp, watch_write).
+    u64 watch_physical{}, watch_length{}, watch_printed{};
+    void watch_write(const u8 *p, u64 ea, u32 size, u64 value);
     // A cache of RAM translations in front of translate(): per thread and access kind, 256 4 KB pages
     // direct-mapped. An entry holds while its page, the MSR's translation bits (IR, DR, PR, HV) and
     // the machine's mapping epoch are what they were; any mapping change moves the epoch. Only RAM

@@ -69,7 +69,13 @@ struct core {
     bool translated{}, translated_across_blocks{};
 
     // The flash: its pages with their spare bytes (empty where the image had none), and RAM for DMA.
-    const std::vector<u8> *flash{};
+    // Writes and erases change it for the run; the image file is not written back.
+    std::vector<u8> *flash{};
+    // The same flash as the read window (BAR1) shows it, data bytes only: kept in step with writes.
+    std::vector<u8> *window{};
+    // The last two commands, for the unlock sequences: 0x55 then 0xAA before a page write, 0xAA then
+    // 0x55 before a block erase (libxenon's sfcx_write_page and sfcx_erase_block).
+    u32 previous[2]{};
     u8 *ram{};
     u64 ram_size{};
     // Set where a command's completion raised the controller's interrupt; the machine routes it

@@ -403,6 +403,7 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
     bool ok;
     if (device == flash_bar) {
         sfcx.flash = &nand_physical;
+        sfcx.window = &nand;
         sfcx.ram = ram;
         sfcx.ram_size = ram ? RAM_SIZE : 0;
     }
@@ -430,7 +431,7 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
         u32 reg{};
         ok = device == pci_bridge_bar ? pci_bridge.read(offset, reg, why, sizeof why)
              : device == bridge ? xenos_bridge.read(offset, reg, why, sizeof why)
-             : device == gpu  ? xenos_gpu.read(offset, reg, why, sizeof why)
+             : device == gpu  ? xenos_gpu.read(offset, reg, machine_cycles, why, sizeof why)
              : device == flash_bar ? sfcx.read(offset, reg, why, sizeof why)
              : device == audio_bar ? audio.read(offset, reg, machine_cycles, audio_memory(), why, sizeof why)
              : device == xma_bar ? xma.read(offset, reg, why, sizeof why)
@@ -658,8 +659,21 @@ void core::write(u64 ea, u32 size, u64 value) {
 }
 
 // The write, all of it but raising the interrupt of a translation that faults: false then, with t.
+// XBOX360_WATCH=physical,length: each CPU write landing in that RAM prints its thread, pc, address
+// and value (the plain interpreter's writes all come here: run with XBOX360_NO_CI).
+void core::watch_write(const u8 *p, u64 ea, u32 size, u64 value) {
+    if (!watch_length || !ram || p + size <= ram + watch_physical || p >= ram + watch_physical + watch_length) return;
+    if (watch_printed++ >= 200000) return;
+    const PPC::core &c = cpu();
+    std::printf("[watch] thread %u pc %08llx: %u bytes at %08llx (physical %08llx) = %0*llx\n",
+                static_cast<unsigned>(&c - threads.data()), static_cast<unsigned long long>(c.cia), size,
+                static_cast<unsigned long long>(ea), static_cast<unsigned long long>(p - ram), static_cast<int>(2 * size),
+                static_cast<unsigned long long>(value));
+}
+
 bool core::write_checked(u64 ea, u32 size, u64 value, translation &t) {
     if (u8 *p = xlat_lookup(ea, size, access::write)) {
+        watch_write(p, ea, size, value);
         for (u32 i = 0; i < size; ++i) p[i] = static_cast<u8>(value >> (8 * (size - 1 - i)));
         return true;
     }
@@ -675,6 +689,7 @@ void core::write_translated(u64 ea, u32 size, u64 value, const translation &t) {
         report_unmodelled("xbox360 memory", "a write through a read-only (PP 11) TLB entry in real mode, allowed: "
                                             "whether real mode checks it is not known");
     if (u8 *p = bytes_at(t, size, true)) {
+        watch_write(p, ea, size, value);
         for (u32 i = 0; i < size; ++i) p[i] = static_cast<u8>(value >> (8 * (size - 1 - i)));
         return;
     }

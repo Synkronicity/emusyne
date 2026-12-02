@@ -52,8 +52,16 @@ struct core {
     std::vector<u32> pfp_ucode = std::vector<u32>(PFP_WORDS), me_ucode = std::vector<u32>(ME_WORDS);
     u32 pfp_addr{}, me_waddr{}, me_raddr{};
 
+    // The display controller (D1, AMD's AVIVO layout as the 1888 kernel uses it, 0x80093F28 and
+    // 0x80094068): no scan-out is modelled. Its line counter (+0x6530, read as the kernel's vertical
+    // blank wait, 0x80093F00, reads it) is derived from where the machine's time falls in its frame:
+    // frame_cycles long, lines from the programmed vertical total (+0x6010, the line count less one;
+    // NTSC's 525 in the kernel's boot mode 0).
+    u64 frame_cycles{};
+
     void reset();
-    bool read(u32 offset, u32 &value, char *why, size_t why_size);
+    // now: the machine's cycle count, for the display's line counter.
+    bool read(u32 offset, u32 &value, u64 now, char *why, size_t why_size);
     bool write(u32 offset, u32 value, char *why, size_t why_size);
 
 private:

@@ -41,6 +41,7 @@ void core::reset(size_t flash_bytes) {
     logical = physical = 0;
     translated = translated_across_blocks = false;
     irq_raise = false;
+    previous[0] = previous[1] = 0;
 }
 
 void core::complete() {
@@ -153,6 +154,67 @@ bool core::command(u32 cmd, char *why, size_t why_size) {
             complete();
             return true;
         }
+        case UNLOCK_CMD_0:
+        case UNLOCK_CMD_1:
+            return true; // kept in `previous` by write()
+        case WRITE_PAGE_TO_PHY:
+        case DMA_RAM_TO_PHY:
+        case BLOCK_ERASE: {
+            const bool erase = cmd == BLOCK_ERASE, dma = cmd == DMA_RAM_TO_PHY;
+            // libxenon unlocks 55h AAh before a page write and AAh 55h before an erase; a DMA write is
+            // taken to want the page write's (inferred).
+            const u32 first = erase ? UNLOCK_CMD_1 : UNLOCK_CMD_0, second = erase ? UNLOCK_CMD_0 : UNLOCK_CMD_1;
+            if (previous[0] != first || previous[1] != second) {
+                std::snprintf(why, why_size, "flash controller: a %s without its unlock sequence (%02xh %02xh before it): "
+                                             "what the controller does has no source",
+                              erase ? "block erase" : dma ? "DMA write" : "page write", previous[0], previous[1]);
+                return false;
+            }
+            if (!(config & CONFIG_WP_EN)) {
+                std::snprintf(why, why_size, "flash controller: a %s with writes not enabled (configuration bit 3): "
+                                             "its error status has no source", erase ? "block erase" : "page write");
+                return false;
+            }
+            if (!flash || flash->empty()) {
+                std::snprintf(why, why_size, "flash controller: the flash image has no spare bytes, which a write needs");
+                return false;
+            }
+            const u32 page = address / PAGE, pages = erase ? BLOCK / PAGE : dma ? ((config >> 6) & 0xf) + 1 : 1;
+            if (dma && (!ram || data_dma + u64{pages} * PAGE > ram_size || spare_dma + u64{pages} * SPARE > ram_size)) {
+                std::snprintf(why, why_size, "flash controller: a DMA of %u pages from %08x (spare bytes %08x): outside RAM",
+                              pages, data_dma, spare_dma);
+                return false;
+            }
+            const u32 start = erase ? page / pages * pages : page;
+            if (address % PAGE || static_cast<u64>(start + pages) * PHYSICAL_PAGE > flash->size()) {
+                std::snprintf(why, why_size, "flash controller: a %s at %x: not a page's start, or beyond the flash",
+                              erase ? "block erase" : "page write", address);
+                return false;
+            }
+            u8 *p = flash->data() + static_cast<size_t>(start) * PHYSICAL_PAGE;
+            if (erase) {
+                std::memset(p, 0xff, static_cast<size_t>(pages) * PHYSICAL_PAGE);
+            } else if (dma) {
+                // Each page's data from the data buffer and its spare bytes from the spare buffer (the
+                // Xenon emulator's reading, documentation only); NAND programming only clears bits.
+                for (u32 n = 0; n < pages; ++n) {
+                    u8 *q = p + static_cast<size_t>(n) * PHYSICAL_PAGE;
+                    for (u32 i = 0; i < PAGE; ++i) q[i] &= ram[data_dma + n * PAGE + i];
+                    for (u32 i = 0; i < SPARE; ++i) q[PAGE + i] &= ram[spare_dma + n * SPARE + i];
+                }
+            } else {
+                // NAND programming only clears bits: the page ends as its old bytes AND the new.
+                for (u32 i = 0; i < PHYSICAL_PAGE; ++i) p[i] &= buffer[i];
+            }
+            if (window && static_cast<u64>(start + pages) * PAGE <= window->size())
+                for (u32 n = 0; n < pages; ++n)
+                    std::memcpy(window->data() + static_cast<size_t>(start + n) * PAGE, p + static_cast<size_t>(n) * PHYSICAL_PAGE, PAGE);
+            report_unmodelled("xbox360 flash controller", erase ? "a block erased: for this run only, the image file is not written"
+                                                          : dma ? "pages written by DMA: for this run only, the image file is not written"
+                                                                : "a page written: for this run only, the image file is not written");
+            complete();
+            return true;
+        }
         default:
             std::snprintf(why, why_size, "flash controller command %02xh (%s): not modelled", cmd,
                           cmd == WRITE_PAGE_TO_PHY ? "write a page" : cmd == BLOCK_ERASE ? "erase a block"
@@ -224,8 +286,12 @@ bool core::write(u32 offset, u32 value, char *why, size_t why_size) {
                 report_unmodelled("xbox360 flash controller", "status written: clears the latched bits it sets (inferred)", value & status & STATUS_LATCHED);
             status &= ~(value & STATUS_LATCHED);
             return true;
-        case 0x08:
-            return command(value, why, why_size);
+        case 0x08: {
+            if (!command(value, why, why_size)) return false;
+            previous[0] = previous[1];
+            previous[1] = value;
+            return true;
+        }
         case 0x0c:
             address = value;
             return true;

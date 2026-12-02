@@ -149,8 +149,29 @@ void core::reset() {
         const char *which = test_env("XBOX360_TRACE_THREAD");
         threads[which ? std::strtoul(which, nullptr, 0) % THREADS : 0].trace = std::strtoull(trace, nullptr, 0);
     }
+    // XBOX360_PC_HITS=pc,pc,... (up to 8) prints each time any thread reaches one, 10,000 lines a
+    // thread at most (through the interpreter: set XBOX360_NO_CI=1).
+    for (auto &c : threads) c.hit_count = c.hits_left = 0;
+    if (const char *hits = test_env("XBOX360_PC_HITS")) {
+        for (const char *at = hits; *at && threads[0].hit_count < threads[0].hit_pcs.size();) {
+            char *end = nullptr;
+            const u64 pc = std::strtoull(at, &end, 0);
+            if (end == at) break;
+            for (auto &c : threads) {
+                c.hit_pcs[c.hit_count++] = pc;
+                c.hits_left = 10000;
+            }
+            at = *end == ',' ? end + 1 : end;
+        }
+    }
     mmu_trace = test_env("XBOX360_MMU_TRACE") != nullptr;
     sata_trace = test_env("XBOX360_SATA_TRACE") != nullptr;
+    watch_physical = watch_length = watch_printed = 0;
+    if (const char *w = test_env("XBOX360_WATCH"); w && *w) {
+        char *end = nullptr;
+        watch_physical = std::strtoull(w, &end, 0);
+        watch_length = end && *end == ',' ? std::strtoull(end + 1, nullptr, 0) : 8;
+    }
     census.clear();
     stop_at = test_env("XBOX360_STOP_AT") ? std::strtoull(test_env("XBOX360_STOP_AT"), nullptr, 0) : 0;
     ci.invalidate_all();
@@ -165,6 +186,7 @@ void core::reset() {
     hid6_seen = 0;
     xenos_gpu.ram = ram;
     xenos_gpu.ram_size = RAM_SIZE;
+    xenos_gpu.frame_cycles = CYCLES_PER_FRAME;
     boot_stand_in();
 }
 

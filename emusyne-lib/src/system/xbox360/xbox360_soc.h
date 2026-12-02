@@ -67,6 +67,10 @@ static constexpr latched_register latched_registers[] = {
     // A clock change's set-up (HV+0x6244, as libxenon's xenon_set_speed): 0x60B58 bit 63 set,
     // soc_30 +0x1050 bit 33 cleared, +0x1060 bit 33 set, each read and merged into first.
     {0x60b58, "0x60000 +0xb58", 0},
+    // The 1888 hypervisor's data address range call (HV 0x2710) sets range 0's or 1's SPRs (952-954
+    // or 955-957), then writes its fifth argument here whole; it goes on only when that argument's
+    // top byte has no bit or one to three set: a replacement way mask, inferred. No cache is modelled.
+    {0x60300, "soc_30 +0x300 (an L2 replacement way mask, inferred)", 0},
     {0x61050, "soc_30 +0x1050", 0},
     // After a change to full speed (HV+0x64F4): all ones but bit 61, the bit CB 8192 sets at +0x20;
     // written only.

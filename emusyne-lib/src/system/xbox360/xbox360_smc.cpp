@@ -143,6 +143,17 @@ bool core::handle(const message &m, char *why, size_t why_size) {
             queue_reply(reply);
             return true;
         }
+        case 0x0a: {
+            // "request tray state" (Free60's SMC page; its example reply 0A 60). The Xenon
+            // emulator (documentation only) names the states: 60h open, 61h open requested, 62h
+            // closed, 63h opening, 64h closing, 65h unknown, 66h spinning up. The DVD drive is
+            // modelled with no disc and its tray shut: closed.
+            message reply{0x0a, 0x62};
+            report_unmodelled("xbox360 SMC", "tray state (0Ah): closed, no disc (the Xenon emulator's state names)", 0x62);
+            print_message("->", reply);
+            queue_reply(reply);
+            return true;
+        }
         case 0x11: {
             // The SMC's I2C. Only the ANA (address 0x70, sent as 0xF0) is modelled, as libxenon
             // reaches it: 10h reads register byte 6 (byte 2 the count, 5, and byte 5 0xF0 again),

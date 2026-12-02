@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 
 #include "helpers/report_unmodelled.h"
@@ -22,6 +23,11 @@ constexpr u32 CAPTURE[2] = {0x203c, 0x213c};
 constexpr u8 CHIP_ID = 0x01;
 // The second rank's addresses (inferred; see core::command).
 constexpr u64 RANK_BIT = 1ull << 28;
+
+// The display controller's registers read here (AVIVO's D1MODE_VIEWPORT_SIZE at +0x6584; the line
+// counter at +0x6530, Xenia's D1MODE_V_COUNTER; the vertical total at +0x6010, which the 1888
+// kernel's mode set writes with the mode's line count less one, inferred from that).
+constexpr u32 V_TOTAL = 0x6010, V_COUNTER = 0x6530, VIEWPORT_SIZE = 0x6584;
 
 int channel_of(const u32 (&offsets)[2], u32 offset) {
     return offset == offsets[0] ? 0 : offset == offsets[1] ? 1 : -1;
@@ -165,7 +171,38 @@ bool core::command(int ch, u32 value, char *why, size_t why_size) {
 // from that check alone: the setting is loaded by a write whose low three bits are 6 (every
 // setting CB writes ends 306h), and bits 8-9 of the control register choose what the readback
 // shows. No document gives either.
-bool core::read(u32 offset, u32 &value, char *why, size_t why_size) {
+bool core::read(u32 offset, u32 &value, u64 now, char *why, size_t why_size) {
+    if (offset == V_COUNTER) {
+        // The line the display is scanning: where the machine's time falls in its frame, across the
+        // programmed vertical total (owner's decision, 2026-12-02: derived from the time, not
+        // counted). The kernel reads bits 0-13; the others have no source and read 0.
+        u32 total = 0;
+        if (!regs.peek(V_TOTAL, total)) {
+            std::snprintf(why, why_size, "Xenos GPU +0x%x (the display's line counter) read with no vertical total (+0x%x) programmed", offset, V_TOTAL);
+            return false;
+        }
+        if (!frame_cycles) {
+            std::snprintf(why, why_size, "Xenos GPU +0x%x (the display's line counter) read with no frame length set", offset);
+            return false;
+        }
+        // In the numbers the kernel writes and reads (the CPU's view: these registers' lanes
+        // swapped, as with every register here).
+        const u64 lines = (std::byteswap(total) & 0x3fff) + 1ull;
+        value = std::byteswap(static_cast<u32>((now % frame_cycles) * lines / frame_cycles));
+        report_unmodelled("xbox360 Xenos GPU", "display line counter (+0x6530) read: derived from the time in the frame, over the vertical total (+0x6010 + 1), by lines", static_cast<u32>(lines));
+        return true;
+    }
+    if (offset == VIEWPORT_SIZE) {
+        u32 kept = 0;
+        if (!regs.peek(VIEWPORT_SIZE, kept)) {
+            // Read before the kernel's mode set writes it (1888: the frame buffer flip's vertical
+            // blank wait, 0x80093F00, reads its height). Its power-on value has no source: 0 by the
+            // owner's decision (2026-12-02), so that wait ends at once.
+            report_unmodelled("xbox360 Xenos GPU", "display viewport size (+0x6584) read before written: 0 (power-on value has no source; owner's decision)");
+            value = 0;
+            return true;
+        }
+    }
     // +0x1740, the GPU's status (RBBM_STATUS, the Xenon emulator's register names). No GPU work is
     // modelled, so it reads idle: as the CPU sees it, bit 31 (busy: libxenon's Xe_pWaitReady
     // waits for it clear, as does the 4532 kernel at 0x800AA0C0) clear and bit 18 (libxenon's
