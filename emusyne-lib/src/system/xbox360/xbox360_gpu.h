@@ -7,6 +7,7 @@
 #include "helpers/int.h"
 #include "xbox360_bar_registers.h"
 #include "xenos_cp.h"
+#include "xenos_edram.h"
 
 // Xenos's registers behind PCI 0:2.0's BAR0 (CB: 0xE4000000). Most are kept as written (see
 // xbox360_bar_registers.h). The memory controller's readback is modelled: CB 8192's board-init script
@@ -69,6 +70,8 @@ struct core {
     // The command processor (xenos_cp.h): its registers in BAR0 go to it, and its writes to the
     // display block come back here (board_register).
     XENOS::core cp;
+    // The EDRAM link (xenos_edram.h): BAR0 +0x3C00 and +0x3C40-0x3CB4.
+    XENOS::edram link;
     // RAM for the command processor, once the board has it.
     void connect(u8 *memory, u64 bytes);
     // A held ring tried again: each millisecond.

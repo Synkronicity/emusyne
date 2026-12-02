@@ -54,6 +54,7 @@ bool core::display_access(u32 index, bool writing, u32 &value, bool &handled, ch
 
 void core::reset() {
     cp.reset();
+    link.reset();
     cp.port.context = this;
     cp.port.board_register = [](void *c, u32 index, bool writing, u32 &value, bool &handled, char *why, size_t why_size) {
         return static_cast<core *>(c)->display_access(index, writing, value, handled, why, why_size);
@@ -200,6 +201,11 @@ bool core::read(u32 offset, u32 &value, u64 now, char *why, size_t why_size) {
     if (!(offset & 3)) {
         bool handled = false;
         u32 number = 0;
+        if (!link.mmio(offset, false, number, handled, why, why_size)) return false;
+        if (handled) {
+            value = std::byteswap(number);
+            return true;
+        }
         if (!cp.mmio(offset / 4, false, number, handled, why, why_size)) return false;
         if (handled) {
             value = std::byteswap(number);
@@ -323,6 +329,8 @@ bool core::write(u32 offset, u32 value, char *why, size_t why_size) {
     if (!(offset & 3)) {
         bool handled = false;
         u32 number = std::byteswap(value);
+        if (!link.mmio(offset, true, number, handled, why, why_size)) return false;
+        if (handled) return true;
         if (!cp.mmio(offset / 4, true, number, handled, why, why_size)) return false;
         if (handled) return true;
     }
