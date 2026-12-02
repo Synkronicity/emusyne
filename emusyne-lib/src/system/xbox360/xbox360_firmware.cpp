@@ -41,6 +41,9 @@ constexpr std::array<u32, 256> ecc_table = [] {
     }
     return t;
 }();
+} // namespace
+
+// A 0x210-byte page's ECC (spare bytes 12-15) checks against its data and spare bytes 0-11.
 bool page_ecc_ok(const u8 *page) {
     const u8 *spare = page + 0x200;
     u32 crc = 0;
@@ -57,8 +60,6 @@ bool page_ecc_ok(const u8 *page) {
            spare[14] == ((value >> 10) & 0xff) && spare[15] == ((value >> 18) & 0xff);
 }
 
-} // namespace
-
 // A dump with its spare bytes (0x210 a page, the first page's check matching) or the logical bytes
 // alone. Remapped bad blocks are read in file order.
 bool core::load_firmware(std::span<const u8> nand_file, std::span<const u8> fuse_file, std::span<const u8> key) {
@@ -72,8 +73,9 @@ bool core::load_firmware(std::span<const u8> nand_file, std::span<const u8> fuse
                      fuse_file.size(), FUSE_LINES * 8);
         return false;
     }
-    std::vector<u8> logical;
+    std::vector<u8> logical, physical;
     if (nand_file.size() >= 0x210 && nand_file.size() % 0x210 == 0 && page_ecc_ok(nand_file.data())) {
+        physical.assign(nand_file.begin(), nand_file.end());
         for (size_t at = 0; at < nand_file.size(); at += 0x210)
             logical.insert(logical.end(), nand_file.begin() + at, nand_file.begin() + at + 0x200);
     } else if (!nand_file.empty() && nand_file.size() % 0x200 == 0) {
@@ -94,7 +96,10 @@ bool core::load_firmware(std::span<const u8> nand_file, std::span<const u8> fuse
     }
     // A 16 MB flash at least; an image that holds less (a boot image) is followed by erased bytes.
     logical.resize(std::max<size_t>(logical.size(), 16u << 20), 0xff);
+    // Erased pages read 0xFF in their spare bytes too.
+    if (!physical.empty()) physical.resize(logical.size() / 0x200 * 0x210, 0xff);
     nand = std::move(logical);
+    nand_physical = std::move(physical);
     for (u32 n = 0; n < FUSE_LINES; ++n) fuses[n] = be64(fuse_file.data() + n * 8);
     std::copy(key.begin(), key.end(), key_1bl.begin());
     firmware_ready = true;

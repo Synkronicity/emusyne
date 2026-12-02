@@ -16,6 +16,7 @@
 #include "xbox360_iic.h"
 #include "xbox360_sata.h"
 #include "xbox360_pci.h"
+#include "xbox360_sfcx.h"
 #include "xbox360_smc.h"
 #include "xbox360_soc.h"
 
@@ -127,6 +128,8 @@ struct core final : jsm_system {
     std::vector<u8> rom_image{}, rom_pubkey{};
     // The flash's logical bytes (its spare bytes removed), padded with erased 0xFF bytes.
     std::vector<u8> nand{};
+    // The same with their spare bytes, 0x210 a page, where the image had them (else empty).
+    std::vector<u8> nand_physical{};
     std::array<u64, FUSE_LINES> fuses{};
     std::array<u8, 16> key_1bl{};
     bool firmware_ready{};
@@ -138,6 +141,7 @@ struct core final : jsm_system {
     BAR::block audio{BAR::audio()};
     GPU::core xenos_gpu{};
     SMC::core smc{};
+    SFCX::core sfcx{};
     IIC::core iic{};
     SATA::port sata_dvd{"DVD drive", true}, sata_hdd{"hard disk", false};
 
@@ -200,7 +204,7 @@ struct core final : jsm_system {
     void xlat_fill(u64 ea, access a, const translation &t);
     // Reports made on every access, said once without the report helper's lookup.
     bool said_real_mode_tlb{};
-    std::array<bool, 512> said_view_mode{}; // hashed keys, then encrypted ones
+    std::array<bool, 2> said_view_mode{}; // hashed, encrypted
 
 private:
     translation classify(translation t, u64 physical);

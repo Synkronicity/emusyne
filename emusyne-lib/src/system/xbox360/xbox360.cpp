@@ -109,6 +109,7 @@ void core::reset() {
     audio.reset();
     xenos_gpu.reset();
     smc.reset();
+    sfcx.reset(nand.size());
     post = 0;
     stop_reported = false;
     sram.fill(0);

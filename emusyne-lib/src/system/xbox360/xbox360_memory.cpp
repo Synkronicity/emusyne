@@ -125,26 +125,28 @@ translation core::translate(u64 ea, access a) {
 // Which backing a physical address is in.
 translation core::classify(translation t, u64 physical) {
     // RAM's protected views. Physical bits 40-41 choose the view: 01 hashed, 11 encrypted (10 is
-    // the SoC's space); bits 32-39 the key; the low word the RAM address. That split is the Xenon
-    // emulator's reading (its PPC_MMU.cpp, documentation only), and the boot code's use fits it:
-    // CB 8192 clears and copies itself to 0x17A03000000 (RAM 0x03000000); CD maps each 64 KB of its
-    // data under another key; the 4532 hypervisor copies each 64 KB page of itself from the hashed
-    // view onto the same RAM through the encrypted one (0x300_0004_0000 for RAM 0x40000),
-    // re-encrypting it in place. Encryption and hashing are identity here, as software cannot see
-    // them, so every view is the RAM itself.
+    // the SoC's space); bits 30-39 the key; bits 0-29 the RAM address. The split is the 4532
+    // hypervisor's own: its routine at HV+0x35E8 re-encrypts a buffer in place under a fresh key,
+    // building the address as 0x300_0000_0000 | (8 random bytes & 0xFF_C000_0000) | (RAM address
+    // & 0x3FFF_FF80). (The Xenon emulator, documentation only, takes bits 32-39 as the key and the
+    // low word as the address; every use before that routine's fits both, as none set bit 30 or
+    // 31.) CB 8192 clears and copies itself to 0x17A03000000 (RAM 0x03000000); CD maps each 64 KB
+    // of its data under another key; the hypervisor copies each 64 KB page of itself from the hashed
+    // view onto the same RAM through the encrypted one (0x300_0004_0000 for RAM 0x40000).
+    // Encryption and hashing are identity here, as software cannot see them, so every view is the
+    // RAM itself (data written under one key and read under another would differ on a console).
     if (physical < RAM_SIZE) {
         t.what = translation::kind::ram;
         t.physical = physical;
-    } else if (const u64 view = physical >> 40; (view == 1 || view == 3) && (physical & 0xffffffffull) < RAM_SIZE) {
-        if (const u32 key = ((view & 2) << 7) | ((physical >> 32) & 0xff); !said_view_mode[key]) {
-            said_view_mode[key] = true;
+    } else if (const u64 view = physical >> 40; (view == 1 || view == 3) && (physical & 0x3fffffffull) < RAM_SIZE) {
+        if (const u32 kind = view >> 1; !said_view_mode[kind]) {
+            said_view_mode[kind] = true;
             report_unmodelled("xbox360 memory",
-                              view == 1 ? "a hashed RAM view (by its key byte) read as plain RAM"
-                                        : "an encrypted RAM view (by its key byte) read as plain RAM",
-                              key & 0xff);
+                              view == 1 ? "a hashed RAM view read as plain RAM (keys not told apart)"
+                                        : "an encrypted RAM view read as plain RAM (keys not told apart)");
         }
         t.what = translation::kind::ram;
-        t.physical = physical & 0xffffffffull;
+        t.physical = physical & 0x3fffffffull;
     } else {
         t.what = translation::kind::other;
         t.physical = physical;
@@ -256,10 +258,11 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
     if (f && f->bus == 1 && f->fn == 0 && (f->device == 1 || f->device == 2) && bar <= 1)
         return sata_access(f->device == 1 ? sata_dvd : sata_hdd, bar, offset, io, size, writing, value);
     if (!f || bar != 0) return false;
-    enum { pci_bridge_bar, bridge, gpu, audio_bar, smc_bar } device;
+    enum { pci_bridge_bar, bridge, gpu, flash_bar, audio_bar, smc_bar } device;
     if (f->bus == 0 && f->device == 0 && f->fn == 0) device = pci_bridge_bar;
     else if (f->bus == 0 && f->device == 1 && f->fn == 0) device = bridge;
     else if (f->bus == 0 && f->device == 2 && f->fn == 0) device = gpu;
+    else if (f->bus == 1 && f->device == 8 && f->fn == 0) device = flash_bar;
     else if (f->bus == 1 && f->device == 9 && f->fn == 0) device = audio_bar;
     else if (f->bus == 1 && f->device == 10 && f->fn == 0) device = smc_bar;
     else return false;
@@ -271,11 +274,17 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
         return false;
     }
     bool ok;
+    if (device == flash_bar) {
+        sfcx.flash = &nand_physical;
+        sfcx.ram = ram;
+        sfcx.ram_size = ram ? RAM_SIZE : 0;
+    }
     if (writing) {
         const u32 reg = static_cast<u32>(swap_lanes(value, 4));
         ok = device == pci_bridge_bar ? pci_bridge.write(offset, reg, why, sizeof why)
              : device == bridge ? xenos_bridge.write(offset, reg, why, sizeof why)
              : device == gpu  ? xenos_gpu.write(offset, reg, why, sizeof why)
+             : device == flash_bar ? sfcx.write(offset, reg, why, sizeof why)
              : device == audio_bar ? audio.write(offset, reg, why, sizeof why)
                               : smc.write(offset, reg, why, sizeof why);
         // A reply the SMC queued while its SMI interrupt is enabled: routing slot 3.
@@ -283,11 +292,17 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
             smc.smi_raise = false;
             pci_interrupt(3);
         }
+        // A flash command's completion with its interrupt enabled: routing slot 13.
+        if (sfcx.irq_raise) {
+            sfcx.irq_raise = false;
+            pci_interrupt(13);
+        }
     } else {
         u32 reg{};
         ok = device == pci_bridge_bar ? pci_bridge.read(offset, reg, why, sizeof why)
              : device == bridge ? xenos_bridge.read(offset, reg, why, sizeof why)
              : device == gpu  ? xenos_gpu.read(offset, reg, why, sizeof why)
+             : device == flash_bar ? sfcx.read(offset, reg, why, sizeof why)
              : device == audio_bar ? audio.read(offset, reg, why, sizeof why)
                               : smc.read(offset, reg, why, sizeof why);
         if (ok) value = swap_lanes(reg, 4);
