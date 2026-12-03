@@ -3656,6 +3656,10 @@ void imgui_emusyne_app::emu_thread_produce()
     if (!replaying) {
         fsys->update_rtc(mt_ff.load(std::memory_order_relaxed) != 0); // live: RTC feed on THIS thread (the core consumes it here)
     }
+    if (fsys->sys) { // fast forward for a system whose time is the host's (the Xbox in HLE timing)
+        const int ff = mt_ff.load(std::memory_order_relaxed);
+        fsys->sys->set_speed(ff > 0 ? static_cast<u32>(ff) : 100u);
+    }
     if (benchmark_mode && bench_spec.switch_at && bench_mcyc.size() == bench_spec.switch_at)
         benchmark_switch_options();
     u64 adv_t0 = SDL_GetTicksNS();
@@ -5300,6 +5304,15 @@ static SDL_Cursor* get_gun_cursor()
     cur = SDL_CreateColorCursor(surf, C, C);
     SDL_DestroySurface(surf);
     return cur;
+}
+
+// Hides the pointer for this frame and the next. ImGui's SDL backend shows or hides the cursor at the start of every
+// frame from the cursor ImGui last asked for, so hiding it through SDL alone is undone each frame (on Windows the
+// pointer flickers and never goes away); asking ImGui for no cursor keeps the backend hiding it too.
+static void hide_cursor()
+{
+    ImGui::SetMouseCursor(ImGuiMouseCursor_None);
+    SDL_HideCursor();
 }
 
 // SDL's cursor is global and nothing else in the app ever sets it, so a crosshair left in place outlives the
@@ -15832,7 +15845,8 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         if (gui_mt && emu_thread.running())
             emu_thread.set_paused(fsys->run_state != FSS_play || (menu_open && !benchmark_mode));
         if (gui_mt) {
-            int ff_now = (!suppress_kbd_hotkeys && settings.get_hotkey("fast_forward").is_held()) ? 1 : 0;
+            // The speed in percent while held (a system whose time is the host's runs that much faster), else 0.
+            int ff_now = (!suppress_kbd_hotkeys && settings.get_hotkey("fast_forward").is_held()) ? (int)ff_speed : 0;
             if (!ff_now && mt_ff.load(std::memory_order_relaxed) && fsys) fsys->end_fastforward();
             mt_ff.store(ff_now, std::memory_order_relaxed);
         }
@@ -16452,7 +16466,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 // or the strip that opens the menu shows.
                 const bool panel = console.in_menu() || show_bios_warning || show_load_error || xbox_disk_choice.open;
                 if ((panel && now - last_move < 2.5) || console.menu_strip_height() > 0.0f) SDL_ShowCursor();
-                else SDL_HideCursor();
+                else hide_cursor();
                 end_frame_ui();
                 return;
             }
@@ -16460,7 +16474,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             perf_overlay(show_ui ? ImGui::GetFrameHeight() : 0.0f); // under the menu bar while it shows
             render_settings_window();
             if (show_ui) { SDL_ShowCursor(); render_main_menu_bar(); }
-            else         { SDL_HideCursor(); }
+            else         { hide_cursor(); }
             if (console.available) console.render_in_game(*this); // the console's menu, over the full GUI
             console.render_paused_notice(*this);
             end_frame_ui();

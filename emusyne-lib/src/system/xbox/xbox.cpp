@@ -598,6 +598,7 @@ u32 core::finish_frame() {
         gpu.host.same_state_serial = 0;
     }
     dynamic_resume();
+    if (dynamic.enabled && dynamic.live && dynamic.clock.rate_percent != speed_percent) apply_speed();
     auto &display = pios.display.display;
     if (dynamic.enabled) {
         run_cycles(frame_cycles);
