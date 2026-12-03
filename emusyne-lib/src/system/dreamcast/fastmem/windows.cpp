@@ -18,6 +18,7 @@
 #endif
 #include <windows.h>
 #include "helpers/host_memory/mapping.h"
+#include "helpers/host_memory/process_capabilities.h"
 #include "helpers/host_memory/process_context.h"
 
 namespace dc_fastmem {
@@ -509,7 +510,7 @@ u8 *setup(SH4::core *sh4, void *cur_ram, u8 **ram_out) {
         g_core = sh4;
         g_section = section;
         {
-            g_hpsz = static_cast<u32>(host_memory::win32::page_size()); // 4KB on Win x64
+            g_hpsz = host_memory::process_capabilities().host_page_bytes; // 4KB on Win x64
             g_bake_np = static_cast<u32>(RAM_SIZE) / g_hpsz;
             g_bake_state = static_cast<u8 *>(calloc(g_bake_np, 1));
         }
@@ -792,7 +793,7 @@ u8 *setup_mmu(SH4::core *sh4, void *cur_ram, u8 **ram_out, u8 **win_out) {
         *win_out = nullptr;
         return nullptr;
     }
-    if (!g_hpsz) g_hpsz = static_cast<u32>(host_memory::win32::page_size()); // 4KB on win x64
+    if (!g_hpsz) g_hpsz = host_memory::process_capabilities().host_page_bytes; // 4KB on win x64
     if (g_hpsz != 4096) {
         fprintf(stderr, "[hostmmu] flat windows require 4KB host pages; using software MMU\n");
         return nullptr;

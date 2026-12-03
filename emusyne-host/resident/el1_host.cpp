@@ -165,7 +165,7 @@ const char *abandoned_reason() { return kvm::abandoned_reason(); }
 #else
 #include "el1_host.h"
 #include "el1_profile.h"
-#include "helpers/host_memory/services.h"
+#include "helpers/host_memory/process_capabilities.h"
 #include <cstdlib>
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -201,34 +201,7 @@ void unschedule_service_timer() {}
 bool set_host_service(host_service, host_service_handler) { return false; }
 int call_host_service(host_service, void *) { return -1; }
 unsigned stage1_va_bits() { return 0; }
-const host_memory::capabilities &host_capabilities() {
-#if defined(_WIN32)
-    constexpr uint32_t page = 4096;
-#else
-    const auto page = static_cast<uint32_t>(sysconf(_SC_PAGESIZE));
-#endif
-    static const host_memory::capabilities capabilities{
-#if defined(__aarch64__)
-        .isa = host_memory::instruction_set::aarch64,
-        .remap = host_memory::remap_cost::system_call,
-        .ordering = host_memory::memory_ordering::absent,
-#else
-        .isa = host_memory::instruction_set::x86_64,
-        .remap = host_memory::remap_cost::system_call,
-        .ordering = host_memory::memory_ordering::tso_inherent,
-#endif
-        .host_page_bytes = page, .granule_bytes = page, .vcpus = 1,
-#if defined(_WIN32)
-        .process_mapping = false,
-#else
-        .process_mapping = true,
-#endif
-#if (defined(__linux__) || defined(__ANDROID__)) && defined(__aarch64__)
-        .wake = true,
-#endif
-    };
-    return capabilities;
-}
+const host_memory::capabilities &host_capabilities() { return host_memory::process_capabilities(); }
 bool set_tso_memory_model(bool) { return false; }
 bool set_vcpu_count(unsigned count) { return count == 1; }
 extern "C" [[noreturn]] void el1_resume_fault_context(const fault_context *) { std::abort(); }

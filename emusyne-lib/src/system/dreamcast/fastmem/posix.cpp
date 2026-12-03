@@ -5,6 +5,7 @@
 #define DC_FASTMEM_AVAILABLE 1
 #include "component/cpu/sh4/sh4.h"
 #include "helpers/host_memory/mapping.h"
+#include "helpers/host_memory/process_capabilities.h"
 #include "helpers/host_memory/process_context.h"
 #include <sys/mman.h>
 #include <signal.h>
@@ -429,7 +430,7 @@ u8 *setup(SH4::core *sh4, void *cur_ram, u8 **ram_out) {
         g_el1_ramfd = fd;
         g_base = static_cast<u8 *>(g_el1_window);
         g_core = sh4;
-        g_hpsz = static_cast<u32>(sysconf(_SC_PAGESIZE));
+        g_hpsz = host_memory::process_capabilities().host_page_bytes;
         g_bake_np = 0;
         g_bake_state = nullptr;
         fprintf(stderr, "[fastmem] EL1 resident window %p; RAM backing %p (linear, stage-1 aliases)\n",
@@ -460,7 +461,7 @@ u8 *setup(SH4::core *sh4, void *cur_ram, u8 **ram_out) {
 
     g_base = static_cast<u8 *>(base);
     g_core = sh4;
-    g_hpsz = static_cast<u32>(sysconf(_SC_PAGESIZE));
+    g_hpsz = host_memory::process_capabilities().host_page_bytes;
     g_bake_np = static_cast<u32>(RAM_SIZE) / g_hpsz;
     g_bake_state = static_cast<u8 *>(calloc(g_bake_np, 1));
     struct sigaction action{};
@@ -550,7 +551,7 @@ u8 *setup_mmu(SH4::core *sh4, void *cur_ram, u8 **ram_out, u8 **win_out) {
         *win_out = g_cur_win;
         return g_cur_win;
     }
-    if (sysconf(_SC_PAGESIZE) != 4096) {
+    if (host_memory::process_capabilities().host_page_bytes != 4096) {
         fprintf(stderr, "[hostmmu] flat windows require 4KB host pages or EL1; using software MMU\n");
         return nullptr;
     }
