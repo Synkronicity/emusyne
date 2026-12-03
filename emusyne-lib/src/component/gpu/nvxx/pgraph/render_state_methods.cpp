@@ -1,4 +1,5 @@
 #include "../nvxx.h"
+#include "helpers/report_unmodelled.h"
 
 namespace NVxx {
 core::method_outcome core::raster_method(u32 method, u32 parameter) {
@@ -26,6 +27,9 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
         // tests and colour/depth write masks are independent NV097 methods.
         pgraph.render_state.stencil_write_enable = parameter & 1;
         pgraph.render_state.w_buffer = (parameter >> 16) & 1;
+        pgraph.render_state.color_space_convert = parameter >> 28 != 0;
+        if (parameter >> 28 > 1) [[unlikely]]
+            report_unmodelled("NVxx", "CONTROL0 COLOR_SPACE_CONVERT other than 1 (taken as 1)", parameter >> 28);
         pgraph.surface.format = (pgraph.surface.format & ~graphics::float_zeta) | (parameter >> 6 & graphics::float_zeta);
         return method_outcome::applied;
     }

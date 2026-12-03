@@ -136,6 +136,7 @@ uint key_modes(){return SPECIALIZED==1u?SPEC_KEY_MODES:sw(112u+(17));}
 // Constants of every pipeline.
 #define biased() ((SPEC_ALPHA_TEST&0x200u)!=0u)
 #define signed_blend() ((SPEC_ALPHA_TEST&0x400u)!=0u)
+#define color_space_convert() ((SPEC_ALPHA_TEST&0x800u)!=0u)
 vec4 ptex(uint s) {
     if(s==0u)return v_tex0;if(s==1u)return v_tex1;
     if(s==2u)return v_tex2;
@@ -550,6 +551,13 @@ void main(){
 #else
     vec4 color=combine();
 #endif
+    // CONTROL0's COLOR_SPACE_CONVERT: the combiners' Y, Cb and Cr (in red, green, blue) to RGB, BT.601 studio swing in
+    // the standard 8.8 coefficients (1.164, 1.596, 0.391, 0.813, 2.018).
+    if(color_space_convert()){
+        ivec3 b=ivec3(clamp(color.rgb,0.0,1.0)*255.0+0.5);
+        int k=298*(b.x-16),d=b.y-128,e=b.z-128;
+        color.rgb=vec3(clamp((ivec3(k+409*e,k-100*d-208*e,k+516*d)+128)>>8,0,255))/255.0;
+    }
     if((pc.flags&256u)!=0u)color.a*=clamp(0.5*pc.line_width+0.5-abs(v_line),0.0,1.0);
     FRAG_CONST uint alpha_func=alpha_test();
     if(alpha_func!=0u){uint a=uint(clamp(color.a,0.0,1.0)*255.0+.5),r=sw(48u+(10))&255u,f=alpha_func&7u;bool pass=f==0u?false:f==1u?a<r:f==2u?a==r:f==3u?a<=r:f==4u?a>r:f==5u?a!=r:f==6u?a>=r:true;if(!pass)discard;}

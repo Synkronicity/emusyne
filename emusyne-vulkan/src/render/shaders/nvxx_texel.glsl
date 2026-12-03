@@ -39,11 +39,6 @@ uint widen_signed(uint v) {
     const int value = int(v & 15u) - int(v & 16u);
     return uint(value < 0 ? value * 8 : value * 127 / 15) & 255u;
 }
-uint clamp_byte(int x) { return uint(clamp((x + 128) >> 8, 0, 255)); }
-uint yuv(int y, int u, int v) {
-    const int c = 298 * (y - 16), d = u - 128, e = v - 128;
-    return rgba(clamp_byte(c + 409 * e), clamp_byte(c - 100 * d - 208 * e), clamp_byte(c + 516 * d), 255u);
-}
 
 // The texel of an uncompressed format whose bytes start at at: for 4:2:2 (24h, 25h) the pair's, odd for its second
 // texel. order gives the 32-bit formats' byte of red, green, blue and alpha (NVxx::texel_byte_order), and an I8
@@ -92,7 +87,9 @@ uint texel_rgba(uint color, uint at, uint odd, uint order, uint palette, uint pa
             const bool yuy2 = color == 0x24u;
             const int luma = int(texel_byte(at + odd * 2u + (yuy2 ? 0u : 1u)));
             const int u = int(texel_byte(at + (yuy2 ? 1u : 0u))), v = int(texel_byte(at + (yuy2 ? 3u : 2u)));
-            return yuv(luma, u, v);
+            // As stored, Y in red, Cb in green, Cr in blue: CONTROL0's COLOR_SPACE_CONVERT turns the combiners'
+            // output into RGB (nvxx.frag), not the texel.
+            return rgba(uint(luma), uint(u), uint(v), 255u);
         }
         default: {
             // The 16-bit A1R5G5B5, X1R5G5B5, A4R4G4B4 and R5G6B5.

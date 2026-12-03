@@ -341,7 +341,7 @@ void NVxx_inspector::stencil_image(const std::vector<u8> &stencil, std::vector<u
 }
 
 namespace {
-constexpr u32 capture_magic = 0x4658564e, capture_version = 9;
+constexpr u32 capture_magic = 0x4658564e, capture_version = 10;
 
 struct capture_writer {
     std::FILE *file{};
@@ -438,13 +438,23 @@ bool read_command(capture_reader &in, u32 version, NVxx::graphics::render_comman
             in.shared(draw.program);
             in.shared(draw.constants);
             in.shared(draw.fixed_function);
-            // Before version 8 the render state ended with SET_POLY_SMOOTH_ENABLE's copy.
-#define NVXX_READ(field)                                                                 \
-            in.pod(draw.field);                                                          \
-            if constexpr (std::is_same_v<decltype(draw.field), decltype(draw.rs)>)       \
-                if (version < 8) { u32 poly_smooth = 0; in.pod(poly_smooth); }
+            // Before version 8 the render state ended with SET_POLY_SMOOTH_ENABLE's copy; before version 10 it ended
+            // before color_space_convert, and YUV textures were converted as they were read: the conversion on for a
+            // draw sampling a YUV texture keeps such a capture's pictures.
+#define NVXX_READ(field)                                                                                 \
+            if constexpr (std::is_same_v<decltype(draw.field), decltype(draw.rs)>) {                     \
+                if (version < 10) {                                                                      \
+                    in.bytes(&draw.rs, offsetof(decltype(draw.rs), color_space_convert));                \
+                } else in.pod(draw.rs);                                                                  \
+                if (version < 8) { u32 poly_smooth = 0; in.pod(poly_smooth); }                           \
+            } else in.pod(draw.field);
             NVXX_DRAW_VALUES(NVXX_READ)
 #undef NVXX_READ
+            if (version < 10)
+                for (u32 stage = 0; stage < 4; ++stage)
+                    if (const u32 color = draw.stages[stage].format >> 8 & 0xff;
+                        (draw.stage_program >> (stage * 5) & 31) != 0 && (color == 0x24 || color == 0x25))
+                        draw.rs.color_space_convert = 1;
             in.vec(draw.vertices);
             in.vec(draw.elements);
             in.vec(draw.raw);

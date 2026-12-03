@@ -1216,9 +1216,9 @@ static void report_unmodelled_draw(const NVxx::graphics::draw_capture_t &draw) {
 }
 
 namespace {
-// SPEC_ALPHA_TEST, in params[15]: the alpha test (bits 8:0), and whether a stage has a LOD bias the shader adds and the
-// blend equation is a signed one.
-constexpr u32 biased_bit = 1u << 9, signed_bit = 1u << 10;
+// SPEC_ALPHA_TEST, in params[15]: the alpha test (bits 8:0), and whether a stage has a LOD bias the shader adds, the
+// blend equation is a signed one, and CONTROL0's COLOR_SPACE_CONVERT turns the output into RGB.
+constexpr u32 biased_bit = 1u << 9, signed_bit = 1u << 10, color_space_bit = 1u << 11;
 }
 
 NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
@@ -1240,7 +1240,8 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
     state.params[13] = draw.rs.color_mask;
     state.params[14] = draw.blend_color;
     static_assert(signed_equation >> 4 == signed_bit);
-    state.params[15] = (draw.rs.alpha_test_enable ? 0x100 | (draw.rs.alpha_func & 7) : 0) | (draw.rs.blend_equation & signed_equation) >> 4;
+    state.params[15] = (draw.rs.alpha_test_enable ? 0x100 | (draw.rs.alpha_func & 7) : 0) | (draw.rs.blend_equation & signed_equation) >> 4 |
+                       (draw.rs.color_space_convert ? color_space_bit : 0);
     state.shader[0] = draw.dot_rgbmapping;
     for (u32 i = 0; i < 3; ++i) state.shader[1 + i] = draw.eye_vector[i];
     state.shader[4] = draw.clip_plane_mode;
@@ -1518,9 +1519,11 @@ VkPipeline NVxx_renderer::get_pipeline(const NVxx::graphics::render_state_t &sta
 VkPipeline NVxx_renderer::get_generic_pipeline(const NVxx::graphics::render_state_t &state, topology assembly,
                                                NVxx::target_blend blend, bool biased) {
     adopt_prebuild();
-    if (fixed) return fixed_pipeline(fixed_index(state, assembly, writing_of(state, blend), biased));
+    // The fixed set has no color space conversion: a draw with it (a movie) builds its generic pipeline.
+    if (fixed && !state.color_space_convert) return fixed_pipeline(fixed_index(state, assembly, writing_of(state, blend), biased));
     const u64 key = generic_key(state, assembly, blend) ^
-                    static_cast<u64>((state.blend_equation & signed_equation) | (biased ? biased_bit : 0)) << 16;
+                    static_cast<u64>((state.blend_equation & signed_equation) | (biased ? biased_bit : 0) |
+                                     (state.color_space_convert ? color_space_bit : 0)) << 16;
     if (const auto found = pipelines.find(key); found != pipelines.end()) return found->second;
     const timed_ns building{generic_pipeline_ns};
     generic_pipeline_count.add(1);
@@ -1858,7 +1861,8 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
                     shaders[1].module = trimmed;
                     shaders[1].pSpecializationInfo = nullptr;
                 }
-    } else if (const u32 features = (state.blend_equation & signed_equation ? signed_bit : 0) | (biased ? biased_bit : 0)) {
+    } else if (const u32 features = (state.blend_equation & signed_equation ? signed_bit : 0) | (biased ? biased_bit : 0) |
+                                    (state.color_space_convert ? color_space_bit : 0)) {
         // A pipeline for any draw stands in for a draw's own until that is built.
         constants[0] = features;
         constants[1] = exact_edges;

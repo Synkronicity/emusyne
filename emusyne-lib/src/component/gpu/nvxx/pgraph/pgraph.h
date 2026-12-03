@@ -72,6 +72,10 @@ struct graphics {
         // SET_SHADER_STAGE_PROGRAM (1E70h) runs DOT_ZW (mode 0Ah) in a stage: the fragment's depth
         // is replaced, so a draw writes its own.
         u32 depth_replace{};
+        // CONTROL0's COLOR_SPACE_CONVERT (bits 31:28): 1 turns the combiners' output from Y, Cb, Cr (in red, green,
+        // blue) into RGB. A YUV texture reaches the combiners as it is stored, Y in red, Cb in green, Cr in blue, so
+        // a title can work on its chroma before the conversion. Last: captures before version 10 end before it.
+        u32 color_space_convert{};
     } render_state;
     // SET_COLOR_MASK (358h) as written. The render state's mask keeps the channels the target's format stores
     // (stored_color_mask), set again with the format, so a draw writing none of them leaves the target alone.
