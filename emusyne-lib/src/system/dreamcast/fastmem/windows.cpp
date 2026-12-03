@@ -17,17 +17,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "helpers/host_memory/mapping.h"
 #include "helpers/host_memory/process_context.h"
-
-#ifndef MEM_RESERVE_PLACEHOLDER
-#define MEM_RESERVE_PLACEHOLDER 0x00040000
-#endif
-#ifndef MEM_REPLACE_PLACEHOLDER
-#define MEM_REPLACE_PLACEHOLDER 0x00004000
-#endif
-#ifndef MEM_PRESERVE_PLACEHOLDER
-#define MEM_PRESERVE_PLACEHOLDER 0x00000002
-#endif
 
 namespace dc_fastmem {
 
@@ -43,7 +34,10 @@ static const u32 REGION_BASES[7] = {0x0000'0000u, 0x2000'0000u, 0x4000'0000u, 0x
 
 static u8 *g_base = nullptr;
 static SH4::core *g_core = nullptr;
-static HANDLE g_section = nullptr;
+// Every map, protect and unmap: the process host's mapping service (helpers/host_memory/win32.cpp's
+// placeholders); RAM's sections are its backings, named by id.
+static host_memory::mapping_service g_host;
+static i32 g_section = -1;
 static PVOID g_veh = nullptr;
 
 // Windows views are atomic.
@@ -51,7 +45,7 @@ static constexpr i32 MMU_ASID_SLOTS = 16;
 static constexpr u64 g_winsz = 0x1'0000'0000ull;
 static u8 *g_pool = nullptr;
 static u8 *g_ram_shm = nullptr;
-static HANDLE g_mmu_section = nullptr;
+static i32 g_mmu_section = -1;
 static i32 g_slot_asid[MMU_ASID_SLOTS];
 static i32 g_cur_slot = 0;
 static u32 g_slot_rr = 0;
@@ -120,13 +114,9 @@ static inline bool tbit(const u8 *bitmap, u64 bit) { return (bitmap[bit >> 3] >>
 static inline void sbit(u8 *bitmap, u64 bit) { bitmap[bit >> 3] |= static_cast<u8>(1u << (bit & 7)); }
 static inline void cbit(u8 *bitmap, u64 bit) { bitmap[bit >> 3] &= static_cast<u8>(~(1u << (bit & 7))); }
 
-// UnmapViewOfFileEx, kernelbase, Win8+: needed for MEM_PRESERVE_PLACEHOLDER unmaps.
-typedef BOOL(WINAPI *UnmapViewOfFileEx_fn)(PVOID, ULONG);
-static UnmapViewOfFileEx_fn p_UnmapViewOfFileEx = nullptr;
-
 static fault_result handle_mmu(u8 *addr, bool hw_write, fault_context *context);
 
-static bool map_view_at(u8 *dst, u64 file_off, u64 bytes, DWORD prot);
+static bool map_view_at(u8 *dst, u64 file_off, u64 bytes, i32 prot);
 
 static inline u64 slotbit(i32 slot, u64 idx) { return static_cast<u64>(slot) * g_widx_n + idx; }
 
@@ -136,7 +126,9 @@ static void unmap_view(i32 slot, u32 base_idx, u32 granules) {
         mmup_scope s(&g_mmup_unmap);
         g_mmup_unmap_n++;
 #endif
-        p_UnmapViewOfFileEx(win_of_slot(slot) + (static_cast<u64>(base_idx) << 12), MEM_PRESERVE_PLACEHOLDER);
+        // The view leaves; its addresses are a placeholder again.
+        g_host.map(win_of_slot(slot) + (static_cast<u64>(base_idx) << 12), static_cast<size_t>(granules) << 12,
+                   PROT_NONE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0);
     }
     for (u32 g = 0; g < granules; g++) cbit(g_wmapped, slotbit(slot, base_idx + g));
     g_hm.unmap_calls++;
@@ -175,20 +167,11 @@ static void drop_overlap(i32 slot, u32 base, u32 count) {
     }
 }
 
-static bool map_run(i32 slot, u32 base_idx, u64 base_gran, u32 count, DWORD prot) {
+static bool map_run(i32 slot, u32 base_idx, u64 base_gran, u32 count, i32 prot) {
     u8 *dst = win_of_slot(slot) + (static_cast<u64>(base_idx) << 12);
-    const SIZE_T size = static_cast<SIZE_T>(count) << 12;
-    drop_overlap(slot, base_idx, count); // Fails, 487, if it is already exactly count pages.
-    VirtualFree(dst, size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
-    if (!map_view_at(dst, base_gran << 12, size, prot)) {
-        g_dbg_coal_retry++;
-        VirtualFree(dst, size, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
-        VirtualFree(dst, size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
-        if (!map_view_at(dst, base_gran << 12, size, prot)) {
-            g_dbg_coal_fail++;
-            return false;
-        }
-    }
+    const u64 size = static_cast<u64>(count) << 12;
+    drop_overlap(slot, base_idx, count);
+    if (!map_view_at(dst, base_gran << 12, size, prot)) return false;
     for (u32 g = 0; g < count; g++) sbit(g_wmapped, slotbit(slot, base_idx + g));
     g_slot_views[slot][base_idx] = (static_cast<u64>(base_gran) << 32) | count;
     g_hm.mmap_calls++;
@@ -197,7 +180,7 @@ static bool map_run(i32 slot, u32 base_idx, u64 base_gran, u32 count, DWORD prot
     return true;
 }
 
-static void map_run_safe(i32 slot, u32 base_idx, u64 base_gran, u32 count, DWORD prot) {
+static void map_run_safe(i32 slot, u32 base_idx, u64 base_gran, u32 count, i32 prot) {
     for (u32 c = 0; c < count; c += MAX_VIEW_GRAN) {
         u32 chunk = (count - c) > MAX_VIEW_GRAN ? MAX_VIEW_GRAN : (count - c);
         if (map_run(slot, base_idx + c, base_gran + c, chunk, prot)) continue;
@@ -241,10 +224,7 @@ static void cp_note_map(i32 slot, u32 base_idx, u32 page0, u32 count, u8 *dst) {
         auto &aliases = g_cp_alias[page];
         aliases.push_back((static_cast<u32>(slot) << 20) | (base_idx + g));
         if (aliases.size() >= 32 && (aliases.size() & 31) == 0) cp_compact(page);
-        if (g_cp_state[page] == 1) {
-            DWORD old;
-            VirtualProtect(dst + (static_cast<u64>(g) << 12), 4096, PAGE_READONLY, &old);
-        }
+        if (g_cp_state[page] == 1) g_host.protect(dst + (static_cast<u64>(g) << 12), 4096, PROT_READ);
     }
 }
 
@@ -263,11 +243,10 @@ u8 codeprot_protect(u32 off, u32 span) {
         if (g_cp_state[p] == 1) continue;
         g_cp_state[p] = 1;
         g_cp_protects++;
-        DWORD old;
-        VirtualProtect(g_ram_shm + (static_cast<u64>(p) << 12), 4096, PAGE_READONLY, &old);
+        g_host.protect(g_ram_shm + (static_cast<u64>(p) << 12), 4096, PROT_READ);
         cp_compact(p);
         for (u32 a : g_cp_alias[p])
-            VirtualProtect(win_of_slot(static_cast<i32>(a >> 20)) + (static_cast<u64>(a & 0xF'FFFFu) << 12), 4096, PAGE_READONLY, &old);
+            g_host.protect(win_of_slot(static_cast<i32>(a >> 20)) + (static_cast<u64>(a & 0xF'FFFFu) << 12), 4096, PROT_READ);
     }
     return 1;
 }
@@ -279,8 +258,7 @@ bool codeprot_write(u32 off) {
     g_cp_state[page] = 2;
     if (g_cp_writes[page] < 255) g_cp_writes[page]++;
     g_cp_write_events++;
-    DWORD old;
-    VirtualProtect(g_ram_shm + (static_cast<u64>(page) << 12), 4096, PAGE_READWRITE, &old);
+    g_host.protect(g_ram_shm + (static_cast<u64>(page) << 12), 4096, PROT_READ | PROT_WRITE);
     g_cp_flush = true;
     return true;
 }
@@ -291,41 +269,41 @@ bool codeprot_take_flush() {
     return true;
 }
 
-// VirtualAlloc2 / MapViewOfFile3 live in kernelbase.dll, Win10+.
+// VirtualAlloc2 lives in kernelbase.dll, Win10+: the SH-4 block pool's low chunks (sh4_low_chunk_alloc).
 typedef PVOID(WINAPI *VirtualAlloc2_fn)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, PVOID, ULONG);
-typedef PVOID(WINAPI *MapViewOfFile3_fn)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, PVOID, ULONG);
 static VirtualAlloc2_fn p_VirtualAlloc2 = nullptr;
-static MapViewOfFile3_fn p_MapViewOfFile3 = nullptr;
 static bool resolve_apis() {
-    if (p_VirtualAlloc2 && p_MapViewOfFile3) return true;
+    if (p_VirtualAlloc2) return true;
     HMODULE kernelbase = GetModuleHandleW(L"kernelbase.dll");
     if (!kernelbase) kernelbase = LoadLibraryW(L"kernelbase.dll");
     if (!kernelbase) return false;
     p_VirtualAlloc2 = reinterpret_cast<VirtualAlloc2_fn>(reinterpret_cast<void *>(GetProcAddress(kernelbase, "VirtualAlloc2")));
-    p_MapViewOfFile3 = reinterpret_cast<MapViewOfFile3_fn>(reinterpret_cast<void *>(GetProcAddress(kernelbase, "MapViewOfFile3")));
-    p_UnmapViewOfFileEx = reinterpret_cast<UnmapViewOfFileEx_fn>(reinterpret_cast<void *>(GetProcAddress(kernelbase, "UnmapViewOfFileEx")));
-    return p_VirtualAlloc2 && p_MapViewOfFile3;
+    return p_VirtualAlloc2 != nullptr;
 }
 
-static bool map_view_at(u8 *dst, u64 file_off, u64 bytes, DWORD prot) {
+// A view of RAM at a fixed address in the pool. The mapping service retries once over merged
+// placeholders; its counters give this pool's retries and failures, and each attempt that failed.
+static bool map_view_at(u8 *dst, u64 file_off, u64 bytes, i32 prot) {
 #if DC_MMU_PROF
     mmup_scope s(&g_mmup_map);
     g_mmup_map_n++;
 #endif
-    if (!p_MapViewOfFile3(g_mmu_section, GetCurrentProcess(), dst, file_off, static_cast<SIZE_T>(bytes),
-                          MEM_REPLACE_PLACEHOLDER, prot, nullptr, 0)) {
-        g_hm.true_bails++;
+    const auto before = host_memory::win32::placeholder_stats();
+    const bool mapped = g_host.map(dst, static_cast<size_t>(bytes), prot, MAP_FIXED | MAP_SHARED, g_mmu_section,
+                                   file_off) != MAP_FAILED;
+    const auto after = host_memory::win32::placeholder_stats();
+    g_dbg_coal_retry += after.retries - before.retries;
+    g_dbg_coal_fail += after.failures - before.failures;
+    g_hm.true_bails += (after.retries - before.retries) + (after.failures - before.failures);
 #if DC_HOSTMMU_DIAG
-        {
-            static u64 failures = 0;
-            if (failures++ < 12)
-            fprintf(stderr, "[hmmap] FAIL err=%lu dst=%p foff=%llx bytes=%llx prot=%lx\n",
+    if (!mapped) {
+        static u64 failures = 0;
+        if (failures++ < 12)
+            fprintf(stderr, "[hmmap] FAIL err=%lu dst=%p foff=%llx bytes=%llx prot=%x\n",
                     GetLastError(), (void *)dst, (unsigned long long)file_off, (unsigned long long)bytes, prot);
-        }
-#endif
-        return false;
     }
-    return true;
+#endif
+    return mapped;
 }
 
 static inline u64 get_pc(const fault_context *context) { return context->pc; }
@@ -339,10 +317,9 @@ static u32 g_hpsz = 0, g_bake_np = 0;
 static u8 *g_bake_state = nullptr;
 static volatile bool g_bake_flush = false;
 static bool g_bake_enabled = true;
-static void bake_vprotect_page(u32 host_page, DWORD prot) {
+static void bake_vprotect_page(u32 host_page, i32 prot) {
     u32 base = host_page * g_hpsz;
-    DWORD old;
-    for (u32 r : REGION_BASES) for (u32 m : RAM_MIRRORS) VirtualProtect(g_base + r + m + base, g_hpsz, prot, &old);
+    for (u32 r : REGION_BASES) for (u32 m : RAM_MIRRORS) g_host.protect(g_base + r + m + base, g_hpsz, prot);
 }
 
 u8 bake_page_state(u32 off) { return (g_base && g_bake_state && g_bake_enabled) ? g_bake_state[(off & 0x00FF'FFFF) / g_hpsz] : 2; }
@@ -352,7 +329,7 @@ void bake_protect(u32 off) {
     u32 host_page = (off & 0x00FF'FFFF) / g_hpsz;
     if (g_bake_state[host_page] != 0) return;
     g_bake_state[host_page] = 1;
-    bake_vprotect_page(host_page, PAGE_READONLY);
+    bake_vprotect_page(host_page, PROT_READ);
 }
 
 bool bake_take_flush() {
@@ -363,7 +340,7 @@ bool bake_take_flush() {
 
 void bake_reset() {
     if (!g_bake_state) return;
-    for (u32 hp = 0; hp < g_bake_np; hp++) if (g_bake_state[hp] == 1) bake_vprotect_page(hp, PAGE_READWRITE);
+    for (u32 hp = 0; hp < g_bake_np; hp++) if (g_bake_state[hp] == 1) bake_vprotect_page(hp, PROT_READ | PROT_WRITE);
     memset(g_bake_state, 0, g_bake_np);
     g_bake_flush = false;
 }
@@ -381,7 +358,7 @@ static bool bake_on_write_fault(u8 *addr) {
     if (phys_offset - 0x0C00'0000u >= 0x0400'0000u) return false; // not in the 64MB RAM-mirror region
     u32 host_page = (phys_offset & 0x00FF'FFFF) / g_hpsz;
     if (g_bake_state[host_page] != 1) return false;
-    bake_vprotect_page(host_page, PAGE_READWRITE);
+    bake_vprotect_page(host_page, PROT_READ | PROT_WRITE);
     g_bake_state[host_page] = 2;
     g_bake_flush = true;
     return true;
@@ -490,33 +467,27 @@ u8 *setup(SH4::core *sh4, void *cur_ram, u8 **ram_out) {
         *ram_out = g_base + 0x0C00'0000;
         return g_base;
     }
-    if (!resolve_apis()) {
+    if (!host_memory::win32::placeholders()) {
         fprintf(stderr, "[fastmem] VirtualAlloc2/MapViewOfFile3 unavailable (need Windows 10+); running without fastmem\n");
         return nullptr;
     }
-    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
-                                    static_cast<DWORD>(RAM_SIZE >> 32), static_cast<DWORD>(RAM_SIZE & 0xFFFF'FFFFu), nullptr);
-    if (!section) {
+    const i32 section = host_memory::win32::create_committed_backing(RAM_SIZE);
+    if (section < 0) {
         fprintf(stderr, "[fastmem] CreateFileMapping failed (%lu)\n", GetLastError());
         return nullptr;
     }
 
-    u8 *base = static_cast<u8 *>(p_VirtualAlloc2(nullptr, nullptr, FASTMEM_SIZE,
-                                                 MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0));
-    if (!base) {
+    u8 *base = static_cast<u8 *>(g_host.map(nullptr, FASTMEM_SIZE, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0));
+    if (base == MAP_FAILED) {
         fprintf(stderr, "[fastmem] VirtualAlloc2 reserve failed (%lu)\n", GetLastError());
-        CloseHandle(section);
+        host_memory::win32::close_backing(section);
         return nullptr;
     }
 
     i32 mapped = 0;
     for (u32 rb : REGION_BASES) for (u32 m : RAM_MIRRORS) {
         u8 *at = base + rb + m;
-        if (!VirtualFree(at, RAM_SIZE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
-            fprintf(stderr, "[fastmem] split placeholder @%p failed (%lu)\n", static_cast<void *>(at), GetLastError());
-            goto fail;
-        }
-        if (!p_MapViewOfFile3(section, GetCurrentProcess(), at, 0, RAM_SIZE, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0)) {
+        if (g_host.map(at, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_SHARED, section, 0) == MAP_FAILED) {
             fprintf(stderr, "[fastmem] MapViewOfFile3 @%p failed (%lu)\n", static_cast<void *>(at), GetLastError());
             goto fail;
         }
@@ -538,9 +509,7 @@ u8 *setup(SH4::core *sh4, void *cur_ram, u8 **ram_out) {
         g_core = sh4;
         g_section = section;
         {
-            SYSTEM_INFO sys_info;
-            GetSystemInfo(&sys_info);
-            g_hpsz = sys_info.dwPageSize; // 4KB on Win x64
+            g_hpsz = static_cast<u32>(host_memory::win32::page_size()); // 4KB on Win x64
             g_bake_np = static_cast<u32>(RAM_SIZE) / g_hpsz;
             g_bake_state = static_cast<u8 *>(calloc(g_bake_np, 1));
         }
@@ -549,7 +518,7 @@ u8 *setup(SH4::core *sh4, void *cur_ram, u8 **ram_out) {
             fprintf(stderr, "[fastmem] AddVectoredExceptionHandler failed\n");
             g_base = nullptr;
             g_core = nullptr;
-            g_section = nullptr;
+            g_section = -1;
             goto fail;
         }
         fprintf(stderr, "[fastmem] hardware fastmem up (Windows): region %p (4GB full-VA, linear), RAM mapped at 28 aliases\n", static_cast<void *>(base));
@@ -561,10 +530,10 @@ fail:
     for (i32 i = 0; i < mapped; i++) {
         u32 region_base = REGION_BASES[i / 4];
         u32 mirror_base = RAM_MIRRORS[i % 4];
-        UnmapViewOfFile(base + region_base + mirror_base);
+        g_host.release(base + region_base + mirror_base, RAM_SIZE);
     }
-    VirtualFree(base, 0, MEM_RELEASE);
-    CloseHandle(section);
+    g_host.release(base, FASTMEM_SIZE);
+    host_memory::win32::close_backing(section);
     return nullptr;
 }
 
@@ -581,18 +550,18 @@ void teardown(u8 *base) {
         free(g_bake_state);
         g_bake_state = nullptr;
     }
-    for (u32 rb : REGION_BASES) for (u32 m : RAM_MIRRORS) UnmapViewOfFile(base + rb + m);
-    VirtualFree(base, 0, MEM_RELEASE);
-    if (g_section) {
-        CloseHandle(g_section);
-        g_section = nullptr;
+    for (u32 rb : REGION_BASES) for (u32 m : RAM_MIRRORS) g_host.release(base + rb + m, RAM_SIZE);
+    g_host.release(base, FASTMEM_SIZE);
+    if (g_section >= 0) {
+        host_memory::win32::close_backing(g_section);
+        g_section = -1;
     }
     g_base = nullptr;
 }
 
 void mmu_map_page(u32 va, u32 pa, u8 pr, u32 pgbytes) {
     if (!g_pool) return;
-    const DWORD base_prot = (pr & 2) ? PAGE_READWRITE : PAGE_READONLY;
+    const i32 base_prot = PROT_READ | ((pr & 2) ? PROT_WRITE : 0);
     if (!pgbytes || ((va | pa | pgbytes) & 0xFFFu) || static_cast<u64>(va) + pgbytes > g_winsz) std::abort();
     for (u32 off = 0; off < pgbytes;) {
         u32 ram_offset = (pa + off) & 0x00FF'FFFFu;
@@ -817,42 +786,40 @@ u8 *setup_mmu(SH4::core *sh4, void *cur_ram, u8 **ram_out, u8 **win_out) {
         *win_out = g_pool;
         return g_pool;
     }
-    if (!resolve_apis() || !p_UnmapViewOfFileEx) {
+    if (!host_memory::win32::placeholders()) {
         fprintf(stderr, "[hostmmu] VirtualAlloc2/MapViewOfFile3/UnmapViewOfFileEx unavailable; staying on software MMU\n");
         *ram_out = nullptr;
         *win_out = nullptr;
         return nullptr;
     }
-    SYSTEM_INFO sys_info;
-    GetSystemInfo(&sys_info);
-    if (!g_hpsz) g_hpsz = sys_info.dwPageSize; // 4KB on win x64
+    if (!g_hpsz) g_hpsz = static_cast<u32>(host_memory::win32::page_size()); // 4KB on win x64
     if (g_hpsz != 4096) {
         fprintf(stderr, "[hostmmu] flat windows require 4KB host pages; using software MMU\n");
         return nullptr;
     }
     const u64 shm_bytes = RAM_SIZE;
 
-    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
-                                    static_cast<DWORD>(shm_bytes >> 32), static_cast<DWORD>(shm_bytes & 0xFFFF'FFFFu), nullptr);
-    if (!section) {
+    const i32 section = host_memory::win32::create_committed_backing(shm_bytes);
+    if (section < 0) {
         fprintf(stderr, "[hostmmu] CreateFileMapping failed (%lu)\n", GetLastError());
         return nullptr;
     }
-    u8 *shm = static_cast<u8 *>(MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, static_cast<SIZE_T>(shm_bytes)));
-    if (!shm) {
+    // The section is committed: its view needs no commit of its own.
+    u8 *shm = static_cast<u8 *>(g_host.map(nullptr, static_cast<size_t>(shm_bytes), PROT_READ | PROT_WRITE,
+                                           MAP_SHARED | MAP_NORESERVE, section, 0));
+    if (shm == MAP_FAILED) {
         fprintf(stderr, "[hostmmu] base MapViewOfFile failed (%lu)\n", GetLastError());
-        CloseHandle(section);
+        host_memory::win32::close_backing(section);
         return nullptr;
     }
     memcpy(shm, cur_ram, RAM_SIZE);
 
     const u64 pool_bytes = static_cast<u64>(MMU_ASID_SLOTS) * g_winsz;
-    u8 *pool = static_cast<u8 *>(p_VirtualAlloc2(nullptr, nullptr, static_cast<SIZE_T>(pool_bytes),
-                                 MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0));
-    if (!pool) {
+    u8 *pool = static_cast<u8 *>(g_host.map(nullptr, static_cast<size_t>(pool_bytes), PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0));
+    if (pool == MAP_FAILED) {
         fprintf(stderr, "[hostmmu] reserve window pool failed (%lu)\n", GetLastError());
-        UnmapViewOfFile(shm);
-        CloseHandle(section);
+        g_host.release(shm, static_cast<size_t>(shm_bytes));
+        host_memory::win32::close_backing(section);
         return nullptr;
     }
 
@@ -893,9 +860,9 @@ void teardown_mmu() {
         evict_slot(s);
         g_slot_asid[s] = -1;
     }
-    VirtualFree(g_pool, 0, MEM_RELEASE);
-    if (g_ram_shm) UnmapViewOfFile(g_ram_shm);
-    if (g_mmu_section) CloseHandle(g_mmu_section);
+    g_host.release(g_pool, static_cast<size_t>(MMU_ASID_SLOTS) * g_winsz);
+    if (g_ram_shm) g_host.release(g_ram_shm, RAM_SIZE);
+    if (g_mmu_section >= 0) host_memory::win32::close_backing(g_mmu_section);
     if (g_wmapped) {
         free(g_wmapped);
         g_wmapped = nullptr;
@@ -908,7 +875,7 @@ void teardown_mmu() {
     g_cp_alias = nullptr;
     g_pool = nullptr;
     g_ram_shm = nullptr;
-    g_mmu_section = nullptr;
+    g_mmu_section = -1;
 }
 
 

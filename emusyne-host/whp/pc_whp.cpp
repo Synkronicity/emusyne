@@ -17,7 +17,7 @@
 #include "x86_resident.h"
 #include "x86_resident_timing.h"
 #include "component/cpu/x86/native/common/code_allocator.h"
-#include "component/cpu/x86/host_mmu/win32.h"
+#include "helpers/host_memory/win32.h"
 #include "component/cpu/x86/host_mmu/host_mmu.h"
 #include "helpers/console_diagnostics.h"
 #include "helpers/ram_write_log.h"
@@ -43,7 +43,7 @@ struct backing_commit_request { void *address; size_t bytes; };
 constexpr unsigned backing_commit_service = host_memory::service_id::backing_commit;
 int host_commit_backing(void *, void *request) noexcept {
     const auto &r = *static_cast<backing_commit_request *>(request);
-    return X86::host_mmu::win32::commit(r.address, r.bytes);
+    return host_memory::win32::commit(r.address, r.bytes);
 }
 
 int commit_backing(void *, void *address, size_t bytes) {

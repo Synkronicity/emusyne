@@ -8,7 +8,7 @@
 #include <span>
 #include "helpers/host_memory/services.h"
 #if defined(_WIN32)
-#include "component/cpu/x86/host_mmu/win32.h"
+#include "helpers/host_memory/win32.h"
 #else
 #include <sys/mman.h>
 #endif

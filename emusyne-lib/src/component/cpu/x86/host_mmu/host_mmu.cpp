@@ -14,7 +14,7 @@
     (defined(__x86_64__) && (defined(__linux__) || defined(_WIN32)))
 
 #if defined(_WIN32)
-#include "win32.h"
+#include "helpers/host_memory/win32.h"
 #else
 #include <sys/mman.h>
 #if defined(__x86_64__) && defined(__linux__) // TEMP: say_fault_context
@@ -52,6 +52,9 @@
 #endif
 
 namespace X86::host_mmu {
+#if defined(_WIN32)
+namespace win32 = host_memory::win32;
+#endif
 
 #if defined(PC_CI_SUPERVISOR_WINDOWS)
 static constexpr u32 WINDOW_VIEWS = 5;

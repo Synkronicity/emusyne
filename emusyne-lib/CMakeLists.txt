@@ -1355,9 +1355,11 @@ install(TARGETS emusyne-lib
 
 source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${SOURCE_LIST})
 
-emusyne_core_selected(EMUSYNE_PC_FASTMEM pc xbox)
-if(WIN32 AND EMUSYNE_PC_FASTMEM)
-    target_sources(emusyne-lib PRIVATE src/component/cpu/x86/host_mmu/win32.cpp)
+# The process host's Windows mapping (helpers/host_memory/win32.cpp): the x86 host MMU's, and the
+# Dreamcast's placeholders.
+emusyne_core_selected(EMUSYNE_HOST_MEMORY_WIN32 pc xbox dreamcast)
+if(WIN32 AND EMUSYNE_HOST_MEMORY_WIN32)
+    target_sources(emusyne-lib PRIVATE src/helpers/host_memory/win32.cpp)
 endif()
 
 # Faster functional bring-up without changing the normal build's optimization.
