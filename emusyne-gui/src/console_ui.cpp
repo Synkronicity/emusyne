@@ -733,6 +733,11 @@ std::vector<console_ui::game_entry> &console_ui::games(imgui_emusyne_app &app, c
             const std::string &folder = folders[fi];
             const std::string ext = path.extension().string();
             if (ext.empty() || ci_equal(ext, ".zip")) continue;
+            // A split CCI is listed by its first part (NAME.1.cci); the others are read with it.
+            if (ci_equal(ext, ".cci")) {
+                const std::string part = path.stem().extension().string();
+                if (part.size() == 2 && part[1] >= '2' && part[1] <= '9') continue;
+            }
             if (is_machine(ext)) { add_machine(path.string()); continue; }
             if (is_xbox_disk(ext)) { add_xbox_disk(path.string()); continue; }
             if (is_track(ext) && sheet_dirs.count(path.parent_path())) continue;

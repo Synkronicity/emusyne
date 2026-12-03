@@ -56,6 +56,9 @@ struct read_file_buf {
 
     int read(const char *fname, const char *fpath);
     i32 reference(const char *fname, const char *fpath, u64 offset = 0, u64 size = 0);
+    // `size` bytes from offset of an image whose plain bytes are not the file's (a compressed disc image): the file
+    // is not measured.
+    void reference_image(const char *fname, const char *fpath, u64 offset, u64 size);
 };
 
 struct cd_track_desc {
@@ -95,6 +98,9 @@ struct multi_file_set {
 
     void add(const char *fname, const char *fpath);
     void add_reference(const char *fname, const char *fpath, u64 offset = 0, u64 size = 0);
+    void add_image_reference(const char *fname, const char *fpath, u64 offset, u64 size) {
+        files.emplace_back().reference_image(fname, fpath, offset, size);
+    }
     void add_from_buf(const char *fname, const char *fpath, const void *ptr, size_t size);
     void clear();
 };

@@ -3,6 +3,7 @@
 #include <fstream>
 #include <string_view>
 
+#include "disc_image.h"
 #include "emusyne_build_config.h"
 #include "helpers/machine_nvram.h"
 #if EMUSYNE_HAS_CORE(xbox)
@@ -352,8 +353,13 @@ bool find_title_key([[maybe_unused]] const std::vector<std::string> &places,
              it.increment(fs_error)) {
             std::string extension = utf8_path(it->path().extension());
             for (char &c : extension) c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
-            if ((extension == ".iso" || extension == ".xiso") && it->is_regular_file(fs_error))
-                discs.push_back(utf8_path(it->path()));
+            const std::string name = utf8_path(it->path());
+            // A split CCI's later parts (NAME.2.cci, ...) are read with its first.
+            const bool later_part = extension == ".cci" && name.size() > 6 && name[name.size() - 6] == '.' &&
+                                    name[name.size() - 5] >= '2' && name[name.size() - 5] <= '9';
+            if ((extension == ".iso" || extension == ".xiso" || ((extension == ".cci" || extension == ".cso" ||
+                 extension == ".zso") && !later_part)) && it->is_regular_file(fs_error))
+                discs.push_back(name);
         }
     }
     for (u32 pass = 0; pass < 2; ++pass) {
@@ -361,14 +367,13 @@ bool find_title_key([[maybe_unused]] const std::vector<std::string> &places,
             u64 offset = 0, length = 0;
             const std::string native = utf8_path(native_path(path));
             if (!xiso_game_partition(native.c_str(), offset, length)) continue;
-            std::ifstream in(native_path(path), std::ios::binary);
-            if (!in) continue;
+            std::string open_error;
+            const std::unique_ptr<disc_image> image = open_disc_image(native.c_str(), open_error);
+            if (!image) continue;
             const XBOX::title_info title = XBOX::read_disc_title(
                 [&](u64 at, void *out, u64 bytes) {
                     if (at > length || bytes > length - at) return false;
-                    in.clear();
-                    in.seekg(static_cast<std::streamoff>(offset + at));
-                    return static_cast<bool>(in.read(static_cast<char *>(out), static_cast<std::streamsize>(bytes)));
+                    return image->read(offset + at, out, bytes);
                 },
                 length);
             if (!title.id) continue;

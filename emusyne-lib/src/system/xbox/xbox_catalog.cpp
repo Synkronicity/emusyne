@@ -172,7 +172,7 @@ CT_PORTS(ports,
     CT_PORT("controller.2", "Controller port 2", "xbox.controller_port", XBOX::USB::bind_controller_port),
     CT_PORT("controller.3", "Controller port 3", "xbox.controller_port", XBOX::USB::bind_controller_port),
     CT_PORT("controller.4", "Controller port 4", "xbox.controller_port", XBOX::USB::bind_controller_port));
-CT_EXTENSIONS(dvd_extensions, ".iso", ".xiso");
+CT_EXTENSIONS(dvd_extensions, ".iso", ".xiso", ".cci", ".cso", ".zso");
 // The console's hard disk: the dashboard on C:, saves on E:.
 CT_EXTENSIONS(machine_extensions, ".qcow2");
 CT_RESOURCES(resources,

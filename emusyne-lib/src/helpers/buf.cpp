@@ -106,6 +106,16 @@ i32 read_file_buf::reference(const char *fname, const char *fpath, u64 offset, u
     return 1;
 }
 
+void read_file_buf::reference_image(const char *fname, const char *fpath, u64 offset, u64 size) {
+    snprintf(name, sizeof(name), "%s", fname ? fname : "");
+    snprintf(path, sizeof(path), "%s", fpath ? fpath : "");
+    file_offset = offset;
+    file_size = size;
+    buf.del();
+    pos = 0;
+    reference_only = true;
+}
+
 void multi_file_set::clear() {
     files.clear();
     disc_toc.clear();

@@ -2,6 +2,7 @@
 #include "stb_image_write.h"
 
 #include "headless.h"
+#include "disc_image.h"
 
 namespace headless {
 
@@ -348,7 +349,8 @@ bool build_rom_mfs(multi_file_set *mfs, const std::string &path, chd_async_owner
     if (ends_with_ci(path, ".chd")) { return mfs_add_chd_path(mfs, path.c_str(), owner); }
     // An Xbox game disc shares .iso with every other disc: its XDVDFS descriptor tells them apart.
     u64 partition{}, partition_bytes{};
-    if (ends_with_ci(path, ".xiso") || (ends_with_ci(path, ".iso") && xiso_game_partition(path.c_str(), partition, partition_bytes)))
+    if (ends_with_ci(path, ".xiso") || compressed_disc_name(path.c_str()) ||
+        (ends_with_ci(path, ".iso") && xiso_game_partition(path.c_str(), partition, partition_bytes)))
         return mfs_add_xiso_path(mfs, path.c_str());
     fs::path fp = path;
     std::string dir = fp.parent_path().string(); if (dir.empty()) dir = ".";

@@ -1,5 +1,6 @@
 #include "xiso_loader.h"
 #include "raw_disc_source.h"
+#include "disc_image.h"
 
 #include <algorithm>
 #include <cctype>
@@ -20,27 +21,23 @@ constexpr size_t trailing_signature = 0x7ec;
 // 198144) in a full XGD1 image.
 constexpr u64 partition_offsets[] = {0, 198144 * sector_bytes};
 
-bool has_descriptor(std::ifstream &file, u64 partition, u64 file_size) {
-    if (partition + descriptor_offset + sector_bytes > file_size) return false;
+bool has_descriptor(const disc_image &image, u64 partition) {
+    if (partition + descriptor_offset + sector_bytes > image.size()) return false;
     char sector[sector_bytes];
-    file.clear();
-    file.seekg(static_cast<std::streamoff>(partition + descriptor_offset));
-    if (!file.read(sector, sizeof sector)) return false;
+    if (!image.read(partition + descriptor_offset, sector, sizeof sector)) return false;
     return !std::memcmp(sector, signature, signature_bytes) &&
            !std::memcmp(sector + trailing_signature, signature, signature_bytes);
 }
 }
 
 bool xiso_game_partition(const char *path, u64 &offset, u64 &length) {
-    std::error_code error;
-    const u64 file_size = std::filesystem::file_size(path, error);
-    if (error) return false;
-    std::ifstream file(path, std::ios::binary);
-    if (!file) return false;
+    std::string error;
+    const std::unique_ptr<disc_image> image = open_disc_image(path, error);
+    if (!image) return false;
     for (const u64 partition : partition_offsets) {
-        if (!has_descriptor(file, partition, file_size)) continue;
+        if (!has_descriptor(*image, partition)) continue;
         offset = partition;
-        length = (file_size - partition) / sector_bytes * sector_bytes;
+        length = (image->size() - partition) / sector_bytes * sector_bytes;
         return true;
     }
     return false;
@@ -63,7 +60,8 @@ bool mfs_add_xiso_path(multi_file_set *ROMs, const char *path) {
     track.stored_sector_size = static_cast<u32>(sector_bytes);
     track.data_frames = static_cast<u32>(length / sector_bytes);
     ROMs->disc_toc.push_back(track);
-    ROMs->add_reference(file.filename().string().c_str(), dir.c_str(), offset, length);
+    if (compressed_disc_name(path)) ROMs->add_image_reference(file.filename().string().c_str(), dir.c_str(), offset, length);
+    else ROMs->add_reference(file.filename().string().c_str(), dir.c_str(), offset, length);
     if (ROMs->files.size() != 1 || !ROMs->files[0].reference_only ||
         !raw_disc_attach(ROMs, path, offset, length, "Xbox DVD")) {
         printf("[XISO] could not open %s\n", path);
@@ -77,11 +75,7 @@ namespace {
 u32 le32(const u8 *p) { return static_cast<u32>(p[0]) | static_cast<u32>(p[1]) << 8 | static_cast<u32>(p[2]) << 16 | static_cast<u32>(p[3]) << 24; }
 u16 le16(const u8 *p) { return static_cast<u16>(p[0] | p[1] << 8); }
 
-bool read_at(std::ifstream &file, u64 at, void *into, size_t bytes) {
-    file.clear();
-    file.seekg(static_cast<std::streamoff>(at));
-    return static_cast<bool>(file.read(static_cast<char *>(into), static_cast<std::streamsize>(bytes)));
-}
+bool read_at(const disc_image &image, u64 at, void *into, size_t bytes) { return image.read(at, into, bytes); }
 }
 
 // The descriptor names the root directory (its sector at 14h, its bytes at 18h). A directory is a
@@ -92,9 +86,12 @@ bool read_at(std::ifstream &file, u64 at, void *into, size_t bytes) {
 std::string xiso_title(const char *path) {
     u64 partition{}, length{};
     if (!xiso_game_partition(path, partition, length)) return {};
-    std::ifstream file(path, std::ios::binary);
+    std::string error;
+    const std::unique_ptr<disc_image> image = open_disc_image(path, error);
+    if (!image) return {};
+    const disc_image &file = *image;
     u8 descriptor[sector_bytes];
-    if (!file || !read_at(file, partition + descriptor_offset, descriptor, sizeof descriptor)) return {};
+    if (!read_at(file, partition + descriptor_offset, descriptor, sizeof descriptor)) return {};
     const u64 root_sector = le32(descriptor + 0x14), root_bytes = le32(descriptor + 0x18);
     if (!root_bytes || root_bytes > (1u << 20) || (root_sector + 1) * sector_bytes > length) return {};
     std::vector<u8> root(root_bytes);
