@@ -17,6 +17,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "helpers/host_memory/process_context.h"
 
 #ifndef MEM_RESERVE_PLACEHOLDER
 #define MEM_RESERVE_PLACEHOLDER 0x00040000
@@ -29,6 +30,10 @@
 #endif
 
 namespace dc_fastmem {
+
+using host_memory::fault_access;
+using host_memory::fault_result;
+using fault_context = host_memory::host_fault_context;
 
 static constexpr u64 FASTMEM_SIZE = 0x1'0000'0000ull;
 static constexpr u64 RAM_SIZE = 0x0100'0000ull;
@@ -119,7 +124,7 @@ static inline void cbit(u8 *bitmap, u64 bit) { bitmap[bit >> 3] &= static_cast<u
 typedef BOOL(WINAPI *UnmapViewOfFileEx_fn)(PVOID, ULONG);
 static UnmapViewOfFileEx_fn p_UnmapViewOfFileEx = nullptr;
 
-static bool handle_mmu(u8 *addr, bool hw_write, CONTEXT *context);
+static fault_result handle_mmu(u8 *addr, bool hw_write, fault_context *context);
 
 static bool map_view_at(u8 *dst, u64 file_off, u64 bytes, DWORD prot);
 
@@ -323,34 +328,11 @@ static bool map_view_at(u8 *dst, u64 file_off, u64 bytes, DWORD prot) {
     return true;
 }
 
-static inline u64 get_pc(CONTEXT *context) { return context->Rip; }
-static inline void set_pc(CONTEXT *context, u64 value) { context->Rip = value; }
+static inline u64 get_pc(const fault_context *context) { return context->pc; }
+static inline void set_pc(fault_context *context, u64 value) { context->pc = value; }
+static inline u64 get_reg(const fault_context *context, u32 reg) { return context->gpr[reg & 15]; }
+static inline void set_reg(fault_context *context, u32 reg, u64 value) { context->gpr[reg & 15] = value; }
 
-static inline DWORD64 *reg_slot(CONTEXT *context, u32 reg) {
-    switch (reg & 15) {
-        case 0: return &context->Rax;
-        case 1: return &context->Rcx;
-        case 2: return &context->Rdx;
-        case 3: return &context->Rbx;
-        case 4: return &context->Rsp;
-        case 5: return &context->Rbp;
-        case 6: return &context->Rsi;
-        case 7: return &context->Rdi;
-        case 8: return &context->R8;
-        case 9: return &context->R9;
-        case 10: return &context->R10;
-        case 11: return &context->R11;
-        case 12: return &context->R12;
-        case 13: return &context->R13;
-        case 14: return &context->R14;
-        default: return &context->R15;
-    }
-}
-
-static inline u64 get_reg(CONTEXT *context, u32 reg) { return *reg_slot(context, reg); }
-static inline void set_reg(CONTEXT *context, u32 reg, u64 value) { *reg_slot(context, reg) = value; }
-
-using fault_context = CONTEXT;
 #include "x86_fault_decode.inc"
 
 static u32 g_hpsz = 0, g_bake_np = 0;
@@ -405,35 +387,35 @@ static bool bake_on_write_fault(u8 *addr) {
     return true;
 }
 
-static bool handle_fault(u8 *addr, CONTEXT *context) {
-    if (!g_base || addr < g_base || addr >= g_base + FASTMEM_SIZE) return false;
+static fault_result handle_fault(u8 *addr, fault_context *context) {
+    if (!g_base || addr < g_base || addr >= g_base + FASTMEM_SIZE) return fault_result::not_ours;
     bool is_write;
     u8 sz;
     u64 store_value = 0;
     u32 insn_length, load_reg;
     u8 load_kind;
-    if (!decode_access(context, is_write, sz, store_value, insn_length, load_reg, load_kind)) return false;
+    if (!decode_access(context, is_write, sz, store_value, insn_length, load_reg, load_kind)) return fault_result::not_ours;
     u32 va = static_cast<u32>(addr - g_base);
     g_core->note_fastmem_fault();
     if (load_kind == 100) {
         fused_access fused;
-        if (!decode_fused(reinterpret_cast<const u8 *>(get_pc(context)), fused) || fused.sz == 8) return false;
+        if (!decode_fused(reinterpret_cast<const u8 *>(get_pc(context)), fused) || fused.sz == 8) return fault_result::not_ours;
         u64 result = 0, flags = 0;
         bool writes = false;
-        run_fused(fused, g_core->jit_bus_read(va, fused.sz), get_reg(context, fused.src), context->EFlags, result, writes, flags);
+        run_fused(fused, g_core->jit_bus_read(va, fused.sz), get_reg(context, fused.src), context->flags, result, writes, flags);
         if (writes && fused.to_reg) set_reg(context, fused.src, fused_reg_result(fused, get_reg(context, fused.src), result));
         else if (writes) g_core->jit_bus_write(va, fused.sz, result);
-        context->EFlags = static_cast<DWORD>(flags);
+        context->flags = flags;
         set_pc(context, get_pc(context) + fused.len);
-        return true;
+        return fault_result::resume;
     }
     if (is_write) g_core->jit_bus_write(va, sz, store_value);
     else complete_load(context, load_reg, load_kind, g_core->jit_bus_read(va, sz));
     set_pc(context, get_pc(context) + insn_length);
-    return true;
+    return fault_result::resume;
 }
 
-static void crash_report(const char *where, u8 *addr, bool is_write, CONTEXT *context) {
+static void crash_report(const char *where, u8 *addr, bool is_write, const fault_context *context) {
     static u64 reports = 0;
     if (reports++ >= 8) return;
     const char *region = "other";
@@ -466,6 +448,22 @@ static void crash_report(const char *where, u8 *addr, bool is_write, CONTEXT *co
             insn_bytes[0], insn_bytes[1], insn_bytes[2], insn_bytes[3], insn_bytes[4], insn_bytes[5], insn_bytes[6], insn_bytes[7], insn_bytes[8], insn_bytes[9]);
 }
 
+static bool in_pool(const u8 *addr) {
+    return g_pool && addr >= g_pool && addr < g_pool + static_cast<u64>(MMU_ASID_SLOTS) * g_winsz;
+}
+
+// The Dreamcast's handler for a fault in its window or MMU pool (services.h's fault_handler).
+static fault_result handle_window_fault(void *, u64 address, fault_access access, fault_context &context) {
+    u8 *addr = reinterpret_cast<u8 *>(address);
+    const bool is_write = access == fault_access::write;
+    if (in_pool(addr)) return handle_mmu(addr, is_write, &context);
+    if (is_write && g_ram_shm && addr >= g_ram_shm && addr < g_ram_shm + ram_shm_size()
+        && codeprot_write(static_cast<u32>(addr - g_ram_shm))) return fault_result::retry;
+    if (is_write && bake_on_write_fault(addr)) return fault_result::retry;
+    return handle_fault(addr, &context);
+}
+
+// The process host's entry: the exception's context as the host's fault_context, and back.
 static LONG WINAPI veh(EXCEPTION_POINTERS *exception_info) {
     const EXCEPTION_RECORD *record = exception_info->ExceptionRecord;
     if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
@@ -473,17 +471,13 @@ static LONG WINAPI veh(EXCEPTION_POINTERS *exception_info) {
     mmup_scope s(&g_mmup_veh);
 #endif
     u8 *addr = reinterpret_cast<u8 *>(record->ExceptionInformation[1]); // faulting VA
-    const bool is_write = record->ExceptionInformation[0] == 1;
-    if (g_pool && addr >= g_pool && addr < g_pool + static_cast<u64>(MMU_ASID_SLOTS) * g_winsz) {
-        if (handle_mmu(addr, is_write, exception_info->ContextRecord)) return EXCEPTION_CONTINUE_EXECUTION;
-        crash_report("window-unhandled", addr, is_write, exception_info->ContextRecord);
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
-    if (is_write && g_ram_shm && addr >= g_ram_shm && addr < g_ram_shm + ram_shm_size()
-        && codeprot_write(static_cast<u32>(addr - g_ram_shm))) return EXCEPTION_CONTINUE_EXECUTION;
-    if (is_write && bake_on_write_fault(addr)) return EXCEPTION_CONTINUE_EXECUTION;
-    if (handle_fault(addr, exception_info->ContextRecord)) return EXCEPTION_CONTINUE_EXECUTION;
-    crash_report("outside-regions", addr, is_write, exception_info->ContextRecord);
+    const fault_access access = host_memory::process_context::access(*record);
+    fault_context context{};
+    host_memory::process_context::load(*exception_info->ContextRecord, context);
+    const fault_result result = handle_window_fault(nullptr, reinterpret_cast<u64>(addr), access, context);
+    if (result == fault_result::resume) host_memory::process_context::store(context, *exception_info->ContextRecord);
+    if (result != fault_result::not_ours) return EXCEPTION_CONTINUE_EXECUTION;
+    crash_report(in_pool(addr) ? "window-unhandled" : "outside-regions", addr, access == fault_access::write, &context);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -757,7 +751,7 @@ void *mmu_set_asid(u32 asid) {
     return win_of_slot(slot);
 }
 
-static bool handle_mmu(u8 *addr, bool hw_write, CONTEXT *context) {
+static fault_result handle_mmu(u8 *addr, bool hw_write, fault_context *context) {
     u64 pool_offset = static_cast<u64>(addr - g_pool);
     i32 slot = static_cast<i32>(pool_offset / g_winsz);
     u64 window_offset = pool_offset - static_cast<u64>(slot) * g_winsz;
@@ -777,7 +771,7 @@ static bool handle_mmu(u8 *addr, bool hw_write, CONTEXT *context) {
     i32 outcome = g_core->jit_mmu_fault(va, sz, is_write, val);
 #if DC_HOSTMMU_DIAG
     fring_push(FEV_FAULT, va, static_cast<u32>(slot), g_win_gen,
-               static_cast<u64>(context->Rip), static_cast<u8>((outcome & 3) | (is_write ? 4 : 0)));
+               context->pc, static_cast<u8>((outcome & 3) | (is_write ? 4 : 0)));
 #endif
     switch (outcome & 3) {
         case 0: g_hm.map_faults++; break;
@@ -802,19 +796,19 @@ static bool handle_mmu(u8 *addr, bool hw_write, CONTEXT *context) {
                     (unsigned long long)g_hm.map_faults, (unsigned long long)g_hm.true_bails, (unsigned long long)g_hm.mmio_faults);
     }
 #endif
-    if (outcome == 3) return false;
-    if (outcome == 0) return true;
+    if (outcome == 3) return fault_result::not_ours;
+    if (outcome == 0) return fault_result::retry;
     if (outcome == 1 && load_kind != 100) {
         g_core->note_fastmem_fault();
         if (!is_write) complete_load(context, load_reg, load_kind, val);
         set_pc(context, get_pc(context) + insn_length);
-        return true;
+        return fault_result::resume;
     }
 #if SH4_CI_WIN_OK
     if (!g_core->in_native) SH4_CI_LONGJMP(g_core->ci_jmp);
 #endif
     set_pc(context, reinterpret_cast<u64>(g_core->mmu_bail_target));
-    return true;
+    return fault_result::resume;
 }
 
 u8 *setup_mmu(SH4::core *sh4, void *cur_ram, u8 **ram_out, u8 **win_out) {

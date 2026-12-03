@@ -19,7 +19,7 @@ bool register_xbox_media(XBOX::core &xbox);
 
 #include <cstddef>
 #include <cstdint>
-#include "../resident/fault_contexts.h"
+#include "../../emusyne-lib/src/helpers/host_memory/fault_contexts.h"
 namespace el1 {
 // The host's own: x86-64 under WHP and KVM, AArch64 under HVF.
 #if defined(__x86_64__)

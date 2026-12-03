@@ -32,10 +32,14 @@ bool codeprot_take_flush() { return false; }
 #if !((defined(__aarch64__) || (defined(__x86_64__) && defined(__linux__))) && (defined(__APPLE__) || defined(__linux__)))
 namespace dc_fastmem {
 void set_el1_window(void *) {}
-void set_el1_mapper(void *, el1_map_fn) {}
+bool install_mapping_backend(const host_memory::mapping_backend &) { return false; }
+i32 el1_ram_fd() { return -1; }
 bool el1_active() { return false; }
 void *el1_ram_base() { return nullptr; }
-bool handle_el1_fault(u64, u64 *, u64 *, u64 *, u64 *) { return false; }
+host_memory::fault_result window_fault(void *, u64, host_memory::fault_access, host_memory::host_fault_context &) {
+    return host_memory::fault_result::not_ours;
+}
+void *resident_entry() { return nullptr; }
 void set_el1_mmu_backend(void *, el1_mmu_asid_fn, el1_mmu_map_fn,
                          el1_mmu_unmap_fn, el1_mmu_flush_fn) {}
 

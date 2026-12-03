@@ -6,6 +6,7 @@
 #include "el1_identity_memory.h"
 #include "pc_window_reservation.h"
 #include "x86_resident.h"
+#include "resident_verbs.h"
 
 #if defined(__APPLE__) && defined(__aarch64__)
 #include "component/cpu/x86/host_mmu/backend.h"

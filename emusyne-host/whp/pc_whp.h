@@ -1,7 +1,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
-#include "../resident/fault_contexts.h"
+#include "../../emusyne-lib/src/helpers/host_memory/fault_contexts.h"
 namespace PC { struct core; }
 namespace XBOX { struct core; }
 namespace whp {

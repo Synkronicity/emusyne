@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <array>
 #include <cstddef>
-#include "fault_contexts.h"
+#include "../../emusyne-lib/src/helpers/host_memory/fault_contexts.h"
 #include "host_service_ids.h"
 
 namespace host_memory { struct capabilities; }

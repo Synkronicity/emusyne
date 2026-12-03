@@ -1,6 +1,7 @@
 #pragma once
 #include "helpers/int.h"
 #include "helpers/dc_diag.h"
+#include "helpers/host_memory/services.h"
 #include <array>
 
 namespace SH4 { struct core; }
@@ -16,12 +17,21 @@ constexpr u64 EL1_RAM_SIZE = 0x0100'0000ull;
 constexpr std::array<u32, 4> EL1_RAM_MIRRORS = {0x0C00'0000u, 0x0D00'0000u, 0x0E00'0000u, 0x0F00'0000u};
 constexpr std::array<u32, 7> EL1_REGION_BASES = {0x0000'0000u, 0x2000'0000u, 0x4000'0000u, 0x6000'0000u,
                                                    0x8000'0000u, 0xA000'0000u, 0xC000'0000u};
-using el1_map_fn = bool (*)(void *opaque, u64 window_offset, u64 backing_offset, u64 bytes, bool writable);
 void set_el1_window(void *base);
-void set_el1_mapper(void *opaque, el1_map_fn mapper);
+// A resident host's mapping service, installed once RAM exists (it registers RAM's file); every
+// later map, protect and unmap of the window goes to it.
+bool install_mapping_backend(const host_memory::mapping_backend &backend);
+// EL1's RAM file, which the MMU pool's pages map by offset.
+i32 el1_ram_fd();
 bool el1_active();
 void *el1_ram_base();
-bool handle_el1_fault(u64 address, u64 *gprs, u64 *pc, u64 *simd_low, u64 *simd_high);
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
+// The Dreamcast's handler for a fault in its window or MMU pool (services.h's fault_handler).
+// opaque: the rules of the host's entry; a resident host's (EL1's) are resident_entry().
+host_memory::fault_result window_fault(void *opaque, u64 address, host_memory::fault_access access,
+                                       host_memory::host_fault_context &context);
+#endif
+void *resident_entry();
 
 using el1_mmu_asid_fn = void *(*)(void *opaque, u32 asid);
 using el1_mmu_map_fn = bool (*)(void *opaque, u32 va, u32 pa, u8 pr, u32 pgbytes);

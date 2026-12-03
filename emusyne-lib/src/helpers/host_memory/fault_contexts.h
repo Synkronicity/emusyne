@@ -44,4 +44,11 @@ struct alignas(16) aarch64_fault_context {
 };
 static_assert(sizeof(aarch64_fault_context) == 800);
 static_assert(offsetof(aarch64_fault_context, simd_high) == offsetof(aarch64_fault_context, simd_low) + 32 * 8);
+
+// The context of the instruction set this is built for: what a fault in its own code saves.
+#if defined(__x86_64__) || defined(_M_X64)
+using host_fault_context = x86_64_fault_context;
+#elif defined(__aarch64__) || defined(_M_ARM64)
+using host_fault_context = aarch64_fault_context;
+#endif
 } // namespace host_memory

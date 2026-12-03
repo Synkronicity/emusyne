@@ -181,12 +181,12 @@ constexpr u16 program[] = {
 };
 
 // From the start, two passes (R1 = first, then second); or straight into the compiled body for one
-// pass with R1 = first, so that the body's first access runs natively.
-void run(DREAMCAST::core &dc, runner step_machine, u32 first, u32 second, bool at_body = false) {
+// pass with R1 = first, so that the body's first access runs natively. A pass is `passes` turns.
+void run(DREAMCAST::core &dc, runner step_machine, u32 first, u32 second, bool at_body = false, u32 passes = turns) {
     auto &cpu = dc.cpu;
     std::memset(cpu.ram_base + results, 0, 32);
     cpu.regs.R[1] = first;
-    cpu.regs.R[5] = turns;
+    cpu.regs.R[5] = passes;
     cpu.regs.R[2] = p1 + results;
     cpu.regs.R[3] = 0x8D00'0000 + mirror;
     cpu.regs.R[4] = p1 + mirror;
@@ -194,7 +194,7 @@ void run(DREAMCAST::core &dc, runner step_machine, u32 first, u32 second, bool a
     cpu.regs.R[11] = first;
     cpu.regs.R[12] = second;
     cpu.regs.R[13] = at_body ? 1 : 0;
-    cpu.regs.R[15] = turns;
+    cpu.regs.R[15] = passes;
     cpu.regs.fb[0].U64[1] = quad;
     cpu.regs.fb[0].U64[2] = 0;
     cpu.regs.PC = p1 + (at_body ? body : code);
@@ -234,8 +234,9 @@ void test(DREAMCAST::core &dc, runner step_machine) {
     // cells once on the way in, and its warm-up probe marks a block whose access left RAM without
     // discarding its native code; the fault notice then finds the block marked and returns, and the
     // native code faults at every access from then on (an existing hazard of the JIT, not this layer's).
+    // One turn: every value checked is one the fault handler loaded into a register or stored.
     const u64 before_aica = window_faults();
-    run(dc, step_machine, aica, aica, true);
+    run(dc, step_machine, aica, aica, true, 1);
     const u64 aica_faults = window_faults() - before_aica;
     check_results(dc, "AICA");
     say_block(dc, "body", body);

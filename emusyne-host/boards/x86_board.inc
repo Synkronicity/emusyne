@@ -337,22 +337,9 @@ struct continuation {
     uint64_t pending_syndrome{}; // ESR_EL1: its WnR is the fault's direction
 } faults;
 
-struct hvf_verbs {
+struct hvf_verbs : resident_verbs {
     static constexpr const char *tag = "[el1-pc]";
-    static bool register_backing(void *address, size_t bytes) { return add_resident_memory_backing(address, bytes); }
-    static bool register_window(void *address, size_t bytes) { return add_resident_memory_window(address, bytes); }
-    static bool register_reserved(void *address, size_t bytes) {
-        return add_resident_memory_window(address, bytes) ||
-               unmap_resident_memory(reinterpret_cast<uint64_t>(address), bytes);
-    }
     static void *reserve(size_t bytes) { return reserve_window(bytes); }
-    static bool map(uint64_t va, const void *host, size_t bytes, bool writable) {
-        return map_resident_memory(va, host, bytes, writable);
-    }
-    static bool protect(uint64_t va, size_t bytes, bool readable, bool writable) {
-        return protect_resident_memory(va, bytes, readable, writable);
-    }
-    static bool unmap(uint64_t va, size_t bytes) { return unmap_resident_memory(va, bytes); }
 };
 using mapper = x86_resident::mappings<hvf_verbs, adapter>;
 

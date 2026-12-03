@@ -4,6 +4,8 @@
 #include "el1_code_memory.h"
 #include "el1_heap_memory.h"
 #include "el1_identity_memory.h"
+#include "resident_verbs.h"
+#include "x86_resident.h"
 #include "helpers/mir_code_allocator.h"
 #include "helpers/work_pool.h"
 
@@ -12,19 +14,47 @@
 #include "system/dreamcast/dc_bus.h"
 #include <cstdio>
 #include <cstdlib>
+#include <span>
+#include <vector>
 #include <sys/mman.h>
 #include <dlfcn.h>
 #include <cstring>
 
 namespace el1 {
 namespace {
+// The resident mapping backend's state: the backings (RAM's file) and an alias pool the
+// Dreamcast never asks for.
+struct mappings_state {
+    std::vector<x86_resident::file_span> files;
+    bool add_file(const x86_resident::file_span &f) {
+        files.push_back(f);
+        return true;
+    }
+    std::span<const x86_resident::file_span> file_list() const { return files; }
+    uint8_t *alias_pool{};
+    std::array<x86_resident::alias_span, x86_resident::alias_capacity> aliases{};
+    size_t aliases_used{};
+    std::array<uint16_t, x86_resident::alias_capacity> free_slots{};
+    size_t free_count{};
+};
+
+struct dc_verbs : resident_verbs {
+    static constexpr const char *tag = "[el1-dc]";
+    static void *reserve(size_t) { return MAP_FAILED; }
+};
+using mapper = x86_resident::mappings<dc_verbs, mappings_state>;
+
 struct adapter {
     fault_context pending{};
     uint64_t pending_address{};
+    uint64_t pending_syndrome{};
     void *window{};
     void *mmu_pool{};
     dc_flat_mmu mmu{};
     const uint8_t *ram{};
+    int ram_fd{-1};
+    mappings_state mappings;
+    host_memory::mapping_backend backend{};
     DREAMCAST::core *dc{};
 } state;
 
@@ -92,17 +122,29 @@ bool ensure_common() {
     return true;
 }
 
-bool map_alias(void *opaque, uint64_t window_offset, uint64_t backing_offset, uint64_t bytes, bool writable) {
+// The MMU pool's pages, through the mapping backend by RAM file offset.
+bool map_pool(void *opaque, uint64_t address, const void *backing, size_t bytes, bool writable) {
     auto &adapter_state = *static_cast<adapter *>(opaque);
-    return map_resident_memory(reinterpret_cast<uint64_t>(adapter_state.window) + window_offset,
-                               adapter_state.ram + backing_offset, bytes, writable);
+    const auto &backend = adapter_state.backend;
+    const auto offset = static_cast<uint64_t>(static_cast<const uint8_t *>(backing) - adapter_state.ram);
+    return backend.map(backend.opaque, reinterpret_cast<void *>(address), bytes,
+                       PROT_READ | (writable ? PROT_WRITE : 0), MAP_FIXED | MAP_SHARED, adapter_state.ram_fd,
+                       offset) != MAP_FAILED;
+}
+
+bool unmap_pool(void *opaque, uint64_t address, size_t bytes) {
+    const auto &backend = static_cast<adapter *>(opaque)->backend;
+    return backend.unmap(backend.opaque, reinterpret_cast<void *>(address), bytes) == 0;
 }
 
 [[noreturn]] void fault_continuation(adapter *adapter_state) {
     fault_context saved = adapter_state->pending;
     const uint64_t address = adapter_state->pending_address;
-    if (!dc_fastmem::handle_el1_fault(address, saved.gpr.data(), &saved.pc,
-                                      saved.simd_low.data(), saved.simd_high.data())) {
+    // A data abort's syndrome: WnR (bit 6), a write.
+    const auto access = (adapter_state->pending_syndrome >> 6) & 1 ? host_memory::fault_access::write
+                                                                    : host_memory::fault_access::read;
+    if (dc_fastmem::window_fault(dc_fastmem::resident_entry(), address, access, saved) ==
+        host_memory::fault_result::not_ours) {
         Dl_info symbol_info{};
         dladdr(reinterpret_cast<void *>(saved.pc), &symbol_info);
         std::fprintf(stderr, "[el1-dc] unowned fault address=%llx pc=%llx (%s+%#llx in %s)\n",
@@ -116,10 +158,11 @@ bool map_alias(void *opaque, uint64_t window_offset, uint64_t backing_offset, ui
     el1_resume_fault_context(&saved);
 }
 
-bool fault(void *opaque, uint64_t address, uint64_t, fault_context &context) {
+bool fault(void *opaque, uint64_t address, uint64_t syndrome, fault_context &context) {
     auto &adapter_state = *static_cast<adapter *>(opaque);
     adapter_state.pending = context;
     adapter_state.pending_address = address;
+    adapter_state.pending_syndrome = syndrome;
     resume_in_c(context, &adapter_state, &fault_continuation);
     return true;
 }
@@ -180,23 +223,23 @@ bool install_dc_memory(DREAMCAST::core &dc) {
     const auto &disc = dc.gdrom.disc.data;
     if (disc.ptr && disc.sz && !identity_memory::add(disc.ptr, disc.sz)) return false;
     auto *ram = static_cast<uint8_t *>(dc_fastmem::el1_ram_base());
-    if (!ram) {
+    if (!ram || dc_fastmem::el1_ram_fd() < 0) {
         std::fprintf(stderr, "[el1-dc] no RAM backing; hardware fastmem not up\n");
         return false;
     }
-    if (!add_resident_memory_backing(ram, dc_fastmem::EL1_RAM_SIZE)) {
-        std::fprintf(stderr, "[el1-dc] cannot register RAM backing %p\n", static_cast<void *>(ram));
+    state.mappings = mappings_state{};
+    state.backend = {&state.mappings, &mapper::backing, &mapper::window, &mapper::map, &mapper::protect,
+                     &mapper::unmap, nullptr};
+    // Registers RAM's file with the VM; the window's aliases and the pool's pages map through it.
+    if (!dc_fastmem::install_mapping_backend(state.backend)) {
+        std::fprintf(stderr, "[el1-dc] cannot install the mapping backend over RAM %p\n", static_cast<void *>(ram));
         return false;
     }
     state.ram = ram;
+    state.ram_fd = dc_fastmem::el1_ram_fd();
     state.dc = &dc;
-    state.mmu.initialize(reinterpret_cast<uint64_t>(state.mmu_pool), ram, &state,
-        [](void *, uint64_t address, const void *backing, size_t bytes, bool writable) {
-            return map_resident_memory(address, backing, bytes, writable);
-        }, [](void *, uint64_t address, size_t bytes) {
-            return unmap_resident_memory(address, bytes);
-        }, &validate_leaf);
-    dc_fastmem::set_el1_mapper(&state, &map_alias);
+    state.mmu.initialize(reinterpret_cast<uint64_t>(state.mmu_pool), ram, &state, &map_pool, &unmap_pool,
+                         &validate_leaf);
     dc_fastmem::set_el1_mmu_backend(&state, &mmu_asid, &mmu_map, &mmu_unmap, &mmu_flush);
     const resident_memory_backend memory{&state, &fault};
     if (!set_resident_memory_backend(&memory)) return false;

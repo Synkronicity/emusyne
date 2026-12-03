@@ -3,7 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include "../resident/fault_contexts.h"
+#include "../../emusyne-lib/src/helpers/host_memory/fault_contexts.h"
 
 namespace kvm {
 using enum host_memory::x86_64_gpr;

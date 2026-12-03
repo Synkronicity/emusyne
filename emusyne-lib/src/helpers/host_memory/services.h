@@ -3,6 +3,7 @@
 // own directory under emusyne-host. Host runtimes include this, so it stands alone.
 #include <cstddef>
 #include <cstdint>
+#include "fault_contexts.h"
 
 namespace host_memory {
 enum class instruction_set : uint8_t { aarch64, x86_64 };
@@ -40,6 +41,19 @@ struct mapping_backend {
     int32_t (*unmap)(void *, void *address, size_t bytes){};
     int32_t (*commit)(void *, void *address, size_t bytes){};
 };
+
+// A fault in memory a guest owns, as every host hands it over: the host address that faulted, which
+// way the access went (unknown where the host cannot tell), and the registers at the fault, which
+// the handler may change. The handler answers not_ours (the host passes the fault on: the handler
+// before it, or a report), retry (it mapped or opened the page: the instruction runs again) or
+// resume (it changed the context: run from it). It may instead leave by a non-local jump where the
+// host's entry allows one (a signal handler, a VM's continuation in C, a vectored handler).
+enum class fault_access : uint8_t { read, write, unknown };
+enum class fault_result : uint8_t { not_ours, retry, resume };
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
+using fault_handler = fault_result (*)(void *opaque, uint64_t address, fault_access access,
+                                       host_fault_context &context);
+#endif
 
 // Host memory mapped writable into a reserved window by address.
 struct window_backend {
