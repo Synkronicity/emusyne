@@ -260,6 +260,7 @@ bool vk_context::pick_physical_device() {
     occlusion_precise = f.occlusionQueryPrecise;
     depth_clamp = f.depthClamp;
     dual_source_blend = f.dualSrcBlend;
+    sampler_anisotropy = f.samplerAnisotropy;
     texture_compression_bc = f.textureCompressionBC;
     static const char *type_name[] = {"other", "integrated GPU", "discrete GPU", "virtual GPU", "CPU (software)"};
     software_render = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU);
@@ -372,6 +373,7 @@ bool vk_context::create_logical_device() {
     feats.dualSrcBlend = dual_source_blend ? VK_TRUE : VK_FALSE;
     feats.textureCompressionBC = texture_compression_bc ? VK_TRUE : VK_FALSE;
     feats.depthClamp = depth_clamp ? VK_TRUE : VK_FALSE;
+    feats.samplerAnisotropy = sampler_anisotropy ? VK_TRUE : VK_FALSE;
     feats.independentBlend = VK_TRUE;
     feats.fillModeNonSolid = VK_TRUE;
 

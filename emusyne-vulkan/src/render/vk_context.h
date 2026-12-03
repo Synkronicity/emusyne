@@ -34,6 +34,8 @@ struct vk_context {
     // Depth clamping instead of clipping (VkPipelineRasterizationStateCreateInfo::depthClampEnable).
     bool depth_clamp{};
     bool dual_source_blend{};
+    // Anisotropic filtering (VkSamplerCreateInfo::anisotropyEnable), up to props.limits.maxSamplerAnisotropy.
+    bool sampler_anisotropy{};
     bool texture_compression_bc{};
     bool frag_shader_interlock{};
     // VK_KHR_fragment_shader_barycentric: a fragment reads each of its primitive's vertices' values.
