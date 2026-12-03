@@ -34,6 +34,10 @@ if(BUILD_TESTING)
   target_include_directories(host-conformance-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src
       ${CMAKE_SOURCE_DIR}/emusyne-host/resident)
   target_link_libraries(host-conformance-tests PRIVATE emusyne-lib)
+  if(TARGET emusyne-pc-el1)
+    # The resident runtime's code memory (WHP's, KVM's) comes with it.
+    target_link_libraries(host-conformance-tests PRIVATE emusyne-pc-el1)
+  endif()
   emusyne_enable_el1(host-conformance-tests)
   if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
     add_test(NAME host-conformance-hvf COMMAND host-conformance-tests resident)
