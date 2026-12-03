@@ -132,9 +132,12 @@ bool demoted(DREAMCAST::core &dc, u32 offset) {
 // ---- Flat window ----
 
 namespace flat {
-constexpr u32 code = 0x1'0000, body = code + 8, results = 0x2'0000, mirror = 0x3'0000, scratch = 0x4'0000;
+constexpr u32 results = 0x2'0000, mirror = 0x3'0000, scratch = 0x4'0000;
+// Where the program is: the first case's, then a second copy compiled fresh for the cached entry.
+u32 code = 0x1'0000;
+u32 body() { return code + 8; }
 constexpr u32 aica = 0xA080'0100; // P2: physical 0x0080'0100, AICA wave RAM
-constexpr u32 loop_end = p1 + code + 72;
+u32 loop_end() { return p1 + code + 72; }
 constexpr u64 quad = 0x0123'4567'89AB'CDEFull;
 
 // Two passes over one loop body: R1 = R11 for R15 turns, then R1 = R12 for as many; then
@@ -197,7 +200,7 @@ void run(DREAMCAST::core &dc, runner step_machine, u32 first, u32 second, bool a
     cpu.regs.R[15] = passes;
     cpu.regs.fb[0].U64[1] = quad;
     cpu.regs.fb[0].U64[2] = 0;
-    cpu.regs.PC = p1 + (at_body ? body : code);
+    cpu.regs.PC = p1 + (at_body ? body() : code);
     step_machine(dc);
 }
 
@@ -207,7 +210,7 @@ void check_results(DREAMCAST::core &dc, const char *pass) {
                 ram_word(dc, results + 4), ram_word(dc, results + 8), ram_word(dc, results + 12), done ? 1u : 0u,
                 dc.cpu.regs.PC, static_cast<unsigned long long>(dc.cpu.regs.fb[0].U64[2]));
     CHECK(done);
-    CHECK(dc.cpu.regs.PC - loop_end <= 2);
+    CHECK(dc.cpu.regs.PC - loop_end() <= 2);
     CHECK(ram_word(dc, results) == 0x78);            // MOV.B, sign-extended
     CHECK(ram_word(dc, results + 4) == 0x5678);      // MOV.W
     CHECK(ram_word(dc, results + 8) == 0x1234'5678);  // MOV.L
@@ -225,32 +228,55 @@ void test(DREAMCAST::core &dc, runner step_machine) {
     run(dc, step_machine, p1 + scratch, p1 + scratch);
     const u64 ram_faults = window_faults() - before_ram;
     check_results(dc, "RAM");
-    say_block(dc, "body", body);
-    CHECK(native_and_kept(dc, body));
+    say_block(dc, "body", body());
+    CHECK(native_and_kept(dc, body()));
     u8 written[16];
     std::memcpy(written, cpu.ram_base + scratch, sizeof written);
-    // AICA wave RAM: the native body faults at every access until it is demoted.
-    // Entered at the compiled body, not through the entry block: the cached tier would run the body's
-    // cells once on the way in, and its warm-up probe marks a block whose access left RAM without
-    // discarding its native code; the fault notice then finds the block marked and returns, and the
-    // native code faults at every access from then on (an existing hazard of the JIT, not this layer's).
-    // One turn: every value checked is one the fault handler loaded into a register or stored.
+    // AICA wave RAM: the native body faults at every access until it is demoted. Entered at the
+    // compiled body, so that its first access runs natively (cached_entry below goes through the
+    // cached tier). One turn: every value checked is one the fault handler loaded into a register or
+    // stored.
     const u64 before_aica = window_faults();
     run(dc, step_machine, aica, aica, true, 1);
     const u64 aica_faults = window_faults() - before_aica;
     check_results(dc, "AICA");
-    say_block(dc, "body", body);
+    say_block(dc, "body", body());
     std::printf("flat: window faults %llu over RAM (first touches only), %llu over AICA\n",
                 static_cast<unsigned long long>(ram_faults), static_cast<unsigned long long>(aica_faults));
     CHECK(ram_faults <= 2);
     // The native body faulted, and its first fault demoted it: the fault was reported to the core,
     // which recompiled the body to go through the bus. Its other accesses that turn fault too.
     CHECK(aica_faults > 0 && aica_faults <= 16);
-    CHECK(demoted(dc, body));
+    CHECK(demoted(dc, body()));
     const auto *wave = static_cast<const u8 *>(dc.aica.RAM) + (aica & 0x1F'FFFF);
     CHECK(std::memcmp(wave, written, sizeof written) == 0);
     cpu.regs.FPSCR_set(0);
     cpu.update_decode_slice();
+}
+// The same, entered through the cached tier, as a game does: its warm-up probe runs the body's cells
+// on the way in and marks the block when an access leaves RAM. The mark drops the native code
+// compiled over RAM; before, it was left, the fault notice found the block marked and returned, and
+// the native code faulted at every access from then on (51309 faults over the two passes).
+void cached_entry(DREAMCAST::core &dc, runner step_machine) {
+    auto &cpu = dc.cpu;
+    code = 0x1'C000;
+    place(dc, code, program);
+    cpu.regs.FPSCR_set(0x0010'0000); // SZ
+    cpu.update_decode_slice();
+    run(dc, step_machine, p1 + scratch, p1 + scratch);
+    check_results(dc, "RAM, second copy");
+    CHECK(native_and_kept(dc, body()));
+    const u64 before = window_faults();
+    run(dc, step_machine, aica, aica);
+    const u64 faults = window_faults() - before;
+    check_results(dc, "AICA through the cached tier");
+    say_block(dc, "body", body());
+    std::printf("flat: window faults %llu over AICA entered through the cached tier\n", static_cast<unsigned long long>(faults));
+    CHECK(faults <= 16);
+    CHECK(demoted(dc, body()));
+    cpu.regs.FPSCR_set(0);
+    cpu.update_decode_slice();
+    code = 0x1'0000;
 }
 } // namespace flat
 
@@ -472,6 +498,7 @@ int main(int argc, char **argv) {
     if (el1_mode) counting_resident = true;
     else count_faults_in_front();
     flat::test(*dc, step_machine);
+    flat::cached_entry(*dc, step_machine);
     if (!el1_mode) baked::test(*dc, step_machine); // literals are not folded under EL1
     mmu::test(*dc, step_machine);
 #if defined(__APPLE__) && defined(__aarch64__)

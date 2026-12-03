@@ -339,7 +339,18 @@ namespace SH4 {
     }
 
     [[gnu::cold]] inline void core::fastmem_mark_block() {
-        cur_block->no_fastmem = 1;
+        sh4_block_t *block = cur_block;
+        block->no_fastmem = 1;
+        // Native code compiled before the mark goes as a fault's demotion takes it: kept, its window
+        // accesses would fault at every turn, the fault notice finding the block already marked.
+        if (block->native) {
+            block->native = nullptr;
+            block->native_fi = nullptr;
+            block->jit_state = 0;
+            block->jit_va = 0;
+            unlink_in_edges(block);
+            block->native_gen++;
+        }
 #ifdef DC_DIAG_JIT
         static u64 marked = 0;
         if (((++marked) & 0x3FF) == 1) fprintf(stderr, "[fastmem] warmup-marked blocks=%llu\n", (unsigned long long)marked);
