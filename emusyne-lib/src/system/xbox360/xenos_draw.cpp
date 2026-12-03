@@ -242,10 +242,12 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
     out.rect_h = static_cast<u32>(ry1 - ry0);
     out.memory.clear();
     if (out.copy) {
-        // A multisampled target resolves its samples averaged (copy_sample_select 6, Xenia's
-        // k0123); one sample or a pair is not modelled yet.
-        if (((out.reg(CTX::RB_SURFACE_INFO) >> 16) & 3) && ((control >> 4) & 7) != 6)
-            return fail(why, why_size, "resolving one or two samples of a multisampled target", control);
+        // A multisampled target resolves its samples averaged: copy_sample_select 6 (Xenia's k0123),
+        // or 4 (k01) on a 2x target, where samples 0 and 1 are all of them. One sample, or a pair
+        // of a 4x target's, is not modelled yet.
+        const u32 msaa = (out.reg(CTX::RB_SURFACE_INFO) >> 16) & 3, select = (control >> 4) & 7;
+        if (msaa && select != 6 && !(msaa == 1 && select == 4))
+            return fail(why, why_size, msaa == 1 ? "resolving one sample of a 2x target" : "resolving one or two samples of a 4x target", control);
         if (((control >> 20) & 3) != 1) return fail(why, why_size, "a resolve's copy command other than convert", control);
         if (info & 0x78) return fail(why, why_size, "a resolve into an array or slice", info);
         if (((info >> 7) & 0x3f) != 6) return fail(why, why_size, "a resolve's format other than 8:8:8:8", info);

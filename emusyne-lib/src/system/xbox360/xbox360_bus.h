@@ -182,6 +182,7 @@ struct core final : jsm_system {
     GPU::core::surface shown_surface{};
     u32 flipped_from{};
     u64 pc_sample_from{};
+    u64 hits_from{};
     bool edram_crc_hooked{};
     USB::OHCI::memory ohci_memory();
     bool ohci_bus_master(u32 which) const;

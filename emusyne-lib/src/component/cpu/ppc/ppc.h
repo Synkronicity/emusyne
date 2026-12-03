@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <unordered_set>
 #include <unordered_map>
 #include <cstddef>
 
@@ -317,6 +318,9 @@ struct core {
     std::array<u64, 32> hit_pcs{};
     u32 hit_count{};
     u32 hits_left{};
+    // Where set, a hit prints only the first time its (pc, lr, r3) is seen on this thread.
+    bool hits_unique{};
+    std::unordered_set<u64> hits_seen;
     // Instructions run, by table entry, where the machine asks for a census (nullptr: none).
     std::unordered_map<const op_entry *, u64> *census{};
 
@@ -352,6 +356,12 @@ struct core {
     // when LPCR[LPES0] is 0 (Figure 28, "e"). The request stays until the interrupt controller's
     // acknowledge.
     void take_external_interrupt();
+    // The Decrementer interrupt (vector 0x900), MSR[HV] as the External interrupt's: the Xenon's
+    // hypervisor handles 0x900 as it does 0x500 (HSPRG0, SRR0/SRR1) and forwards it to the kernel.
+    // Inferred from that code; the machine takes it where it takes external interrupts.
+    void take_decrementer_interrupt();
+    // DEC's bit 0 changed from 0 to 1 and the interrupt has not been taken.
+    bool dec_pending{};
     // An MSR write left EE set: run() asks the machine about external interrupts after the instruction.
     bool ee_check{};
     void context_synchronize() {

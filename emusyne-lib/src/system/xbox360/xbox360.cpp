@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <string>
 
 #include "helpers/report_unmodelled.h"
 #include "xenos_tiling.h"
@@ -159,7 +161,13 @@ void core::reset() {
     }
     // XBOX360_PC_HITS=pc,pc,... (up to 32) prints each time any thread reaches one, 10,000 lines a
     // thread at most (through the interpreter: set XBOX360_NO_CI=1).
-    for (auto &c : threads) c.hit_count = c.hits_left = 0;
+    for (auto &c : threads) {
+        c.hit_count = c.hits_left = 0;
+        c.hits_seen.clear();
+        // XBOX360_PC_HITS_UNIQUE=1: each (pc, lr, r3) printed once per thread.
+        c.hits_unique = test_env("XBOX360_PC_HITS_UNIQUE") != nullptr;
+    }
+    hits_from = 0;
     if (const char *hits = test_env("XBOX360_PC_HITS")) {
         for (const char *at = hits; *at && threads[0].hit_count < threads[0].hit_pcs.size();) {
             char *end = nullptr;
@@ -168,6 +176,12 @@ void core::reset() {
             for (auto &c : threads) {
                 c.hit_pcs[c.hit_count++] = pc;
                 c.hits_left = 10000;
+            }
+            // XBOX360_PC_HITS_FROM=cycles: the cached interpreter runs until then, and the hits count
+            // from there (run_cpu arms them).
+            if (const char *from = test_env("XBOX360_PC_HITS_FROM")) {
+                hits_from = std::strtoull(from, nullptr, 0);
+                for (auto &c : threads) c.hits_left = 0;
             }
             at = *end == ',' ? end + 1 : end;
         }
@@ -269,7 +283,16 @@ void core::print_census() const {
 // pending, the External interrupt. In the reference mode this is asked at each slice's start and
 // after each instruction that leaves EE set; the interrupt's handler acknowledges it at the IIC.
 void core::take_external(PPC::core &c) {
-    if (!(c.regs.msr & PPC::MSR_EE) || iic.deliverable(c.regs.pir) == IIC::VECTOR_NONE) return;
+    if (!(c.regs.msr & PPC::MSR_EE)) return;
+    if (iic.deliverable(c.regs.pir) == IIC::VECTOR_NONE) {
+        // The Decrementer, below the External interrupt in priority (Book III 6.7). The 1888 kernel
+        // ends each processor's system time slice with it (0x8005FC9C).
+        if (c.dec_pending) {
+            report_unmodelled("xbox360 threads", "the decrementer interrupt: taken at the next slice's start or EE set after DEC passes zero (up to a slice late)");
+            c.take_decrementer_interrupt();
+        }
+        return;
+    }
     if (mmu_trace)
         std::fprintf(stderr, "[xbox360 mmu] thread %u: external interrupt (vector %02x) at %016llx, MSR %016llx, r1 %016llx\n",
                      c.regs.pir, iic.deliverable(c.regs.pir), static_cast<unsigned long long>(c.regs.pc),
@@ -340,6 +363,13 @@ static constexpr u64 SLICE = 1024;
 
 void core::run_cpu(u64 budget) {
     while (budget && !stopped_thread()) {
+        if (hits_from && machine_cycles >= hits_from) {
+            ci_enabled = false;
+            for (auto &c : threads) c.hits_left = 10000;
+            hits_from = 0;
+            std::fprintf(stderr, "[xbox360] PC hits armed at %llu cycles; the plain interpreter from here\n",
+                         static_cast<unsigned long long>(machine_cycles));
+        }
         const u64 slice = budget < SLICE ? budget : SLICE;
         bool any = false;
         for (auto &c : threads) {
@@ -499,29 +529,42 @@ void core::report_stop() {
         value = (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3];
         return true;
     };
-    u64 frame = r.gpr[1];
-    if (const char *from = test_env("XBOX360_STOP_CHAIN"); from && *from) frame = std::strtoull(from, nullptr, 0);
-    std::fprintf(stderr, "[xbox360]   back chain from %08llx:", static_cast<unsigned long long>(frame));
-    for (int depth = 0; depth < 24; ++depth) {
-        u32 caller = 0, saved_lr = 0;
-        if (!word(frame, caller)) {
-            std::fprintf(stderr, " (%08llx does not translate)", static_cast<unsigned long long>(frame));
-            break;
-        }
-        if (!caller || caller <= frame || caller - frame > 0x10000) {
-            std::fprintf(stderr, " (ends: %08x)", caller);
-            break;
-        }
-        if (!word(caller - 8, saved_lr)) break;
-        std::fprintf(stderr, " %08x", saved_lr);
-        frame = caller;
+    // XBOX360_STOP_CHAIN=address[,address...]: each a frame to follow besides r1's (another thread's
+    // stack, found from a pointer into it).
+    std::vector<u64> chains{r.gpr[1]};
+    for (const char *from = test_env("XBOX360_STOP_CHAIN"); from && *from;) {
+        char *end = nullptr;
+        const u64 at = std::strtoull(from, &end, 0);
+        if (end == from) break;
+        chains.push_back(at);
+        from = *end == ',' ? end + 1 : end;
     }
-    std::fprintf(stderr, "\n");
-    // XBOX360_STOP_WORDS=address,count prints count words of guest memory from there.
-    if (const char *spec = test_env("XBOX360_STOP_WORDS"); spec && *spec) {
+    for (u64 frame : chains) {
+        std::fprintf(stderr, "[xbox360]   back chain from %08llx:", static_cast<unsigned long long>(frame));
+        for (int depth = 0; depth < 24; ++depth) {
+            u32 caller = 0, saved_lr = 0;
+            if (!word(frame, caller)) {
+                std::fprintf(stderr, " (%08llx does not translate)", static_cast<unsigned long long>(frame));
+                break;
+            }
+            if (!caller || caller <= frame || caller - frame > 0x10000) {
+                std::fprintf(stderr, " (ends: %08x)", caller);
+                break;
+            }
+            if (!word(caller - 8, saved_lr)) break;
+            std::fprintf(stderr, " %08x", saved_lr);
+            frame = caller;
+        }
+        std::fprintf(stderr, "\n");
+    }
+    // XBOX360_STOP_WORDS=address,count[;address,count...] prints count words of guest memory from
+    // each address.
+    for (const char *spec = test_env("XBOX360_STOP_WORDS"); spec && *spec;) {
         char *end = nullptr;
         u64 at = std::strtoull(spec, &end, 0) & ~3ull;
-        const u64 count = end && *end == ',' ? std::strtoull(end + 1, nullptr, 0) : 64;
+        if (end == spec) break;
+        u64 count = 64;
+        if (*end == ',') count = std::strtoull(end + 1, &end, 0);
         for (u64 n = 0; n < count; ++n, at += 4) {
             u32 value = 0;
             if (n % 8 == 0) std::fprintf(stderr, "%s[xbox360]   %08llx:", n ? "\n" : "", static_cast<unsigned long long>(at));
@@ -529,10 +572,40 @@ void core::report_stop() {
             else std::fprintf(stderr, " --------");
         }
         std::fprintf(stderr, "\n");
+        spec = *end == ';' ? end + 1 : end;
+    }
+    // XBOX360_STOP_DUMP=address,length,path[;...] writes each virtual range to a file, translated a
+    // page at a time from the stopped thread's view (zeros where a page does not translate).
+    for (const char *spec = test_env("XBOX360_STOP_DUMP"); spec && *spec;) {
+        char *end = nullptr;
+        const u64 from = std::strtoull(spec, &end, 0);
+        if (end == spec || *end != ',') break;
+        const u64 length = std::strtoull(end + 1, &end, 0);
+        if (*end != ',') break;
+        const char *path = end + 1;
+        const char *stop = std::strchr(path, ';');
+        const std::string file(path, stop ? static_cast<size_t>(stop - path) : std::strlen(path));
+        std::vector<u8> bytes(length);
+        u64 missing = 0;
+        for (u64 at = 0; at < length; at += 4) {
+            u32 value = 0;
+            if (!word(from + at, value)) {
+                ++missing;
+                continue;
+            }
+            for (u32 i = 0; i < 4 && at + i < length; ++i) bytes[at + i] = static_cast<u8>(value >> (24 - 8 * i));
+        }
+        if (FILE *f = std::fopen(file.c_str(), "wb")) {
+            std::fwrite(bytes.data(), 1, bytes.size(), f);
+            std::fclose(f);
+            std::fprintf(stderr, "[xbox360]   %08llx+%llx written to %s (%llu words did not translate)\n", static_cast<unsigned long long>(from),
+                         static_cast<unsigned long long>(length), file.c_str(), static_cast<unsigned long long>(missing));
+        }
+        spec = stop ? stop + 1 : path + file.size();
     }
     // The display's timing and viewport as the CPU wrote them (the kernel's line waits read them).
     std::fprintf(stderr, "[xbox360]   display:");
-    for (u32 offset : {0x6000u, 0x6004u, 0x6008u, 0x600cu, 0x6010u, 0x6014u, 0x6018u, 0x601cu, 0x6020u, 0x6580u, 0x6584u}) {
+    for (u32 offset : {0x6000u, 0x6004u, 0x6008u, 0x600cu, 0x6010u, 0x6014u, 0x6018u, 0x601cu, 0x6020u, 0x6534u, 0x6538u, 0x653cu, 0x6540u, 0x6544u, 0x6580u, 0x6584u}) {
         u32 value = 0;
         std::fprintf(stderr, " +%x %s", offset, xenos_gpu.display_value(offset, value) ? "" : "(unwritten)");
         std::fprintf(stderr, "%x", value);

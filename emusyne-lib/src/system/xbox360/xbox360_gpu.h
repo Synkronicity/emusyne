@@ -109,6 +109,12 @@ struct core {
     static constexpr u32 VBLANK_STATUS = 0x6534, VLINE_STATUS = 0x653c, INT_MASK = 0x6540, INT_STATUS = 0x6544;
     bool vblank_occurred{};
     u64 vblank_frame{};
+    // The line compare (+0x6538): set when the line counter enters it, D1MODE_VLINE_STATUS
+    // (+0x653C) bit 0 until bit 4 is written there; the summary at +0x6544 bit 16.
+    bool vline_occurred{};
+    u64 vline_last{};
+    // The display line counter at a machine time (xbox360_gpu.cpp); `lines`, the vertical total.
+    [[nodiscard]] u64 line_counter(u64 now, u64 &lines) const;
     bool (*graphics_interrupt)(void *machine, char *why, size_t why_size){};
     // The scan-out's primary surface (D1GRPH, AVIVO's names as libxenon's xenos.h gives them, as
     // documentation): its address (+0x6110), pitch in pixels (+0x6120), the window in it from the

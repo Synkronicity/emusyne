@@ -17,6 +17,7 @@ void core::reset() {
     regs.msr = MSR_SF | MSR_HV;
     cycles = 0;
     cia = 0;
+    dec_pending = false;
     stopped = false;
     stop_reason[0] = 0;
 }
@@ -27,7 +28,9 @@ void core_shared::tick() {
 }
 
 void core::tick() {
-    if (regs.dec-- == 0) report_unmodelled("ppc", "the decrementer passed zero: no exception is raised");
+    // A Decrementer exception when DEC's bit 0 changes from 0 to 1 (Book III 7.3.4), pending until the
+    // interrupt is taken (the machine takes it: take_decrementer_interrupt).
+    if (regs.dec-- == 0) dec_pending = true;
 }
 
 void core::system_reset(u32 reason) {
@@ -42,6 +45,11 @@ void core::system_reset(u32 reason) {
 void core::interrupt(u32 vector, u64 srr0, u64 cause) { deliver(vector, srr0, cause, !(shared->lpcr & LPCR_LPES1)); }
 
 void core::take_external_interrupt() { deliver(0x500, regs.pc, 0, !(shared->lpcr & LPCR_LPES0)); }
+
+void core::take_decrementer_interrupt() {
+    dec_pending = false;
+    deliver(0x900, regs.pc, 0, !(shared->lpcr & LPCR_LPES0));
+}
 
 void core::deliver(u32 vector, u64 srr0, u64 cause, bool to_hypervisor) {
     // SRR1 0:32, 37:41 and 48:63 from the MSR; 33:36 and 42:47 the cause.
@@ -99,6 +107,7 @@ u64 core::run(u64 budget) {
         if (hit_count && hits_left) [[unlikely]] {
             for (u32 i = 0; i < hit_count; ++i)
                 if (hit_pcs[i] == cia) {
+                    if (hits_unique && !hits_seen.insert(cia * 0x9E3779B97F4A7C15ull ^ regs.lr * 0xC2B2AE3D27D4EB4Full ^ regs.gpr[3]).second) continue;
                     --hits_left;
                     std::fprintf(stderr, "[ppc hit] pir %u pc %016llx lr %016llx r3 %016llx r4 %016llx r11 %016llx msr %016llx (%llu cycles)\n",
                                  regs.pir, static_cast<unsigned long long>(cia), static_cast<unsigned long long>(regs.lr),
@@ -136,7 +145,7 @@ u64 core::run(u64 budget) {
             if (mem.external_check) mem.external_check(mem.ctx, *this);
         }
         // The time base runs at 1/64 of the 3.2 GHz core clock (50 MHz); one cycle an instruction
-        // until there is a timing model. A decrementer reaching zero raises nothing yet.
+        // until there is a timing model.
         if (own_time && (cycles & 63) == 0) {
             shared->tick();
             tick();
@@ -148,7 +157,7 @@ u64 core::run(u64 budget) {
 void core::msr_written() {
     const u64 m = regs.msr;
     if (m & MSR_EE) {
-        report_unmodelled("ppc MSR", "EE set: external interrupts are taken; decrementer interrupts are not modelled");
+        report_unmodelled("ppc MSR", "EE set: external and decrementer interrupts are taken where the machine asks (its slices' starts and after EE is set)");
         ee_check = true;
     }
     if (m & MSR_PR) report_unmodelled("ppc MSR", "PR set: problem state's privilege checks are not modelled");
@@ -158,7 +167,6 @@ void core::msr_written() {
 // SPRs the core keeps but whose effect on the machine is not modelled: each value written is reported.
 static const char *unmodelled_spr(u32 spr) {
     switch (spr) {
-        case 22: return "DEC (no decrementer exception)";
         case 310: return "HDEC (no hypervisor decrementer exception)";
         case 318: return "LPCR";
         case 319: return "LPIDR";
@@ -238,7 +246,11 @@ bool core::write_spr(u32 spr, u64 v) {
         case 9: regs.ctr = v; return true;
         case 18: regs.dsisr = v; return true;
         case 19: regs.dar = v; return true;
-        case 22: regs.dec = static_cast<u32>(v); return true;
+        case 22:
+            // Software changing bit 0 from 0 to 1 also raises the exception (Book III 7.3.4).
+            if (!(regs.dec >> 31) && (v >> 31 & 1)) dec_pending = true;
+            regs.dec = static_cast<u32>(v);
+            return true;
         case 26: regs.srr0 = v; return true;
         case 27: regs.srr1 = v; return true;
         case 152:
