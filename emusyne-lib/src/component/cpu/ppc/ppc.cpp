@@ -27,6 +27,19 @@ void core_shared::tick() {
     if (hdec-- == 0) report_unmodelled("ppc", "the hypervisor decrementer passed zero: no exception is raised");
 }
 
+void core_shared::tick(u64 n) {
+    if (!n) return;
+    tb += n;
+    if (hdec < n) report_unmodelled("ppc", "the hypervisor decrementer passed zero: no exception is raised");
+    hdec -= static_cast<u32>(n);
+}
+
+void core::tick(u64 n) {
+    if (!n) return;
+    if (regs.dec < n) dec_pending = true;
+    regs.dec -= static_cast<u32>(n);
+}
+
 void core::tick() {
     // A Decrementer exception when DEC's bit 0 changes from 0 to 1 (Book III 7.3.4), pending until the
     // interrupt is taken (the machine takes it: take_decrementer_interrupt).

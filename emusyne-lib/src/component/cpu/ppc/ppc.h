@@ -285,6 +285,8 @@ struct core_shared {
     void reset() { *this = {}; }
     // One time base tick: the time base counts up and the hypervisor decrementer down.
     void tick();
+    // n ticks at once, as n calls of tick().
+    void tick(u64 n);
 };
 
 static constexpr u32 CTRL_TE0 = 1u << 23, CTRL_TE1 = 1u << 22, CTRL_RUN = 1u;
@@ -335,6 +337,8 @@ struct core {
     void system_reset(u32 reason);
     // One time base tick for this thread: its decrementer counts down.
     void tick();
+    // n ticks at once, as n calls of tick().
+    void tick(u64 n);
     // Takes an interrupt (Book III 5.4): SRR0 and SRR1 (cause bits in 33:36 and 42:47, the MSR's in
     // the rest), the MSR as Figure 35 sets it, and the vector. raise() also throws interrupt_taken,
     // for an interrupt in the middle of an instruction.

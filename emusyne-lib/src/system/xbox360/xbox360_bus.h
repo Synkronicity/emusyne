@@ -237,6 +237,14 @@ struct core final : jsm_system {
     // HID6 as last spread to every core (mapping_changed).
     u64 hid6_seen{};
     u64 stop_at{};
+    // Threads in the kernel's idle loop parked (xbox360.cpp, idle_parked), and the time skipped to the
+    // next event when every thread is.
+    bool idle_parking{true};
+    bool idle_parked(PPC::core &c);
+    struct park_count { u64 ran{}, parked{}; };
+    std::array<park_count, 6> park_stats{};
+    u64 park_stats_every{}, park_skipped{}, park_from{};
+    u64 next_event() const;
     // XBOX360_STATE_HASH=period: a hash of every thread's registers each period of machine cycles;
     // XBOX360_SLICE_LOG=from,to: each thread's state at each slice start in that span. For comparing
     // the cached interpreter with the plain one.

@@ -209,6 +209,11 @@ void core::reset() {
     controller_security_hooked = false;
     pc_sample_from = test_env("XBOX360_PC_SAMPLE") ? std::strtoull(test_env("XBOX360_PC_SAMPLE"), nullptr, 0) : 0;
     stop_at = test_env("XBOX360_STOP_AT") ? std::strtoull(test_env("XBOX360_STOP_AT"), nullptr, 0) : 0;
+    // XBOX360_NO_PARK=1: threads in the idle loop spin through their slices, as before parking.
+    idle_parking = test_env("XBOX360_NO_PARK") == nullptr;
+    park_stats_every = test_env("XBOX360_PARK_STATS") ? std::strtoull(test_env("XBOX360_PARK_STATS"), nullptr, 0) : 0;
+    park_stats = {};
+    park_skipped = park_from = 0;
     state_period = test_env("XBOX360_STATE_HASH") ? std::strtoull(test_env("XBOX360_STATE_HASH"), nullptr, 0) : 0;
     state_next = state_period;
     slice_log_from = slice_log_to = 0;
@@ -399,6 +404,51 @@ void core::log_state(const PPC::core &c, const char *what) const {
                  static_cast<unsigned long long>(c.cycles));
 }
 
+// The 1888 kernel's idle loop (0x8005F2A8 sets EE, then 0x8005F2AC-0x8005F2BC): two priority
+// hints (or r1,r1,r1 and or r31,r31,r31), the processor block's byte +8 loaded into r3, compared
+// with 0, and back while it is 0. An interrupt's DPC request or another processor sets the byte.
+static constexpr u64 IDLE_TOP = 0x8005f2ac, IDLE_END = 0x8005f2c0;
+static constexpr std::array<u32, 5> IDLE_WORDS{0x7c210b78, 0x7ffffb78, 0x886d0008, 0x28030000, 0x41e2fff0};
+
+// A thread spinning in the idle loop with nothing to wake it: interrupts on, the byte clear, no
+// external interrupt deliverable to it and no decrementer pending. It is set at the loop's top with
+// the loop's own state (r3 0, CR0 equal), which the loop would leave as it is, and runs no slice
+// until something changes. The loop would see another thread's store at its next slice start, as
+// the check does.
+bool core::idle_parked(PPC::core &c) {
+    if (!idle_parking || c.regs.pc < IDLE_TOP || c.regs.pc >= IDLE_END || (c.regs.pc & 3)) return false;
+    if (!(c.regs.msr & PPC::MSR_EE) || c.dec_pending || iic.deliverable(c.regs.pir) != IIC::VECTOR_NONE) return false;
+    if (!ram) return false;
+    for (u32 i = 0; i < IDLE_WORDS.size(); ++i) {
+        const u8 *w = ram + (IDLE_TOP - 0x80000000u) + 4 * i;
+        if ((u32{w[0]} << 24 | u32{w[1]} << 16 | u32{w[2]} << 8 | w[3]) != IDLE_WORDS[i]) return false;
+    }
+    PPC::core *was = running;
+    running = &c;
+    // The byte's address as the load forms it: 32 bits wide outside 64-bit mode.
+    const u64 ea = c.regs.gpr[13] + 8;
+    const translation t = translate(c.mode64() ? ea : ea & 0xffffffffu, access::read);
+    running = was;
+    if (t.what != translation::kind::ram || t.physical >= RAM_SIZE || ram[t.physical]) return false;
+    c.regs.pc = IDLE_TOP;
+    c.regs.gpr[3] = 0;
+    c.regs.crf[0] = static_cast<u8>(2 | (c.regs.xer >> 31)); // EQ, and SO from XER
+    return true;
+}
+
+// The machine time of the next thing that can change a parked thread's lot: the next millisecond
+// (the devices, the display, the SMC's clock), the next poll of a held command ring, the earliest
+// decrementer to pass zero, and the debug switches' points.
+u64 core::next_event() const {
+    u64 next = (machine_cycles / CLOCK_PERIOD + 1) * CLOCK_PERIOD;
+    if (xenos_gpu.cp.held()) next = std::min(next, (machine_cycles / GPU::core::WAIT_POLL + 1) * GPU::core::WAIT_POLL);
+    for (const auto &c : threads)
+        if (!c.suspended) next = std::min(next, ((machine_cycles >> 6) + c.regs.dec + 1) << 6);
+    for (u64 at : {stop_at, hits_from, state_period ? state_next : 0, trace_at, slice_log_from, slice_log_to})
+        if (at > machine_cycles) next = std::min(next, at);
+    return next;
+}
+
 void core::run_cpu(u64 budget) {
     while (budget && !stopped_thread()) {
         if (hits_from && machine_cycles >= hits_from) {
@@ -408,7 +458,15 @@ void core::run_cpu(u64 budget) {
             std::fprintf(stderr, "[xbox360] PC hits armed at %llu cycles; the plain interpreter from here\n",
                          static_cast<unsigned long long>(machine_cycles));
         }
-        const u64 slice = budget < SLICE ? budget : SLICE;
+        u64 slice = budget < SLICE ? budget : SLICE;
+        // Every thread parked in the idle loop: on to the next event at once, no thread running.
+        bool all_parked = idle_parking;
+        for (auto &c : threads)
+            if (all_parked && !c.suspended) all_parked = idle_parked(c);
+        if (all_parked) {
+            slice = std::min(budget, std::max<u64>(next_event() - machine_cycles, 1));
+            park_skipped += slice;
+        }
         if (state_period && machine_cycles >= state_next) {
             u64 h = 0;
             for (const auto &c : threads) h = h * 31 + state_hash(c);
@@ -416,15 +474,20 @@ void core::run_cpu(u64 budget) {
                          static_cast<unsigned long long>(h));
             while (state_next <= machine_cycles) state_next += state_period;
         }
-        bool any = false;
+        bool any = all_parked;
         for (auto &c : threads) {
-            if (c.suspended) continue;
+            if (c.suspended || all_parked) continue;
             any = true;
             running = &c;
             if (machine_cycles >= slice_log_from && machine_cycles < slice_log_to) log_state(c, "slice");
             if (trace_at && machine_cycles >= trace_at && c.trace && c.trace_from == ~0ull) c.trace_from = c.cycles;
             // An interrupt pending at the thread when its slice starts is taken first.
             take_external(c, true);
+            if (idle_parked(c)) {
+                ++park_stats[c.regs.pir].parked;
+                continue;
+            }
+            ++park_stats[c.regs.pir].ran;
             if (ci_enabled) ci.run(c, slice);
             else c.run(slice);
             if (c.stopped) break;
@@ -473,10 +536,10 @@ void core::run_cpu(u64 budget) {
                             static_cast<unsigned long long>(machine_cycles));
             break;
         }
-        for (u64 tick = (before >> 6) + 1; tick <= (machine_cycles >> 6); ++tick) {
-            for (auto &c : cores) c.tick();
-            for (auto &c : threads) c.tick();
-        }
+        // The time base at 1/64 of the machine's cycles: the ticks the slice crossed, at once.
+        const u64 ticks = (machine_cycles >> 6) - (before >> 6);
+        for (auto &c : cores) c.tick(ticks);
+        for (auto &c : threads) c.tick(ticks);
         budget -= slice;
     }
     if (PPC::core *c = stopped_thread(); c && !stop_reported) {
@@ -783,6 +846,19 @@ u32 core::finish_frame() {
     ++frames;
     // XBOX360_PC_SAMPLE=frame: from that frame on, each frame's end prints every thread that is not
     // in the kernel's idle loop (1888: 0x8005F2A0-0x8005F2C0), with its LR and stack pointer.
+    // XBOX360_PARK_STATS=N: every N frames, each thread's slices run and parked, and the machine time
+    // skipped with every thread parked.
+    if (park_stats_every && frames % park_stats_every == 0) {
+        std::fprintf(stderr, "[xbox360 park] frame %llu: skipped %.1f%%;", static_cast<unsigned long long>(frames),
+                     100.0 * static_cast<double>(park_skipped) / static_cast<double>(machine_cycles - park_from));
+        for (u32 t = 0; t < THREADS; ++t)
+            std::fprintf(stderr, " t%u %llu/%llu", t, static_cast<unsigned long long>(park_stats[t].ran),
+                         static_cast<unsigned long long>(park_stats[t].ran + park_stats[t].parked));
+        std::fprintf(stderr, " (slices run/started)\n");
+        park_stats = {};
+        park_skipped = 0;
+        park_from = machine_cycles;
+    }
     if (pc_sample_from && frames >= pc_sample_from)
         for (const auto &c : threads)
             if (c.regs.pc < 0x8005f2a0 || c.regs.pc > 0x8005f2c0)
