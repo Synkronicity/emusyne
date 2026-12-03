@@ -69,8 +69,33 @@ CT_FIRMWARE_FILES(firmware_files,
     // The boot ROM itself, if one is at hand: read in place of the stand-in's few known bytes.
     CT_OPTIONAL_FIRMWARE_FILE("1bl.bin", "", "Boot ROM (1BL) image"));
 CT_FIRMWARE(firmware, "xbox360", firmware_files);
+// The console's own settings, written into its flash at each power-on (xbox360_settings.cpp), so the
+// dashboard's first-run setup does not come up.
+CT_OPTION_CHOICES(settings_choices,
+    CT_CHOICE("console", "The console's own (its setup screens)", 0),
+    CT_CHOICE("here", "From these settings", 1));
+CT_OPTION_CHOICES(language_choices,
+    CT_CHOICE("console", "The console's", 0), CT_CHOICE("host", "This computer's", 1),
+    CT_CHOICE("en", "English", 2), CT_CHOICE("ja", "Japanese", 3), CT_CHOICE("de", "German", 4),
+    CT_CHOICE("fr", "French", 5), CT_CHOICE("es", "Spanish", 6), CT_CHOICE("it", "Italian", 7),
+    CT_CHOICE("ko", "Korean", 8), CT_CHOICE("zh", "Chinese (traditional)", 9), CT_CHOICE("pt", "Portuguese", 10));
+CT_OPTION_CHOICES(time_zone_choices, CT_CHOICE("console", "The console's", 0), CT_CHOICE("host", "This computer's", 1));
+CT_OPTIONS(options,
+    CT_CORE_OPTION_CHOICE("xbox360_settings", "Console settings", 1, settings_choices,
+        CT_OPTION_POWER_ON, CT_OPTION_CATEGORY("Dashboard Overrides"),
+        CT_OPTION_HELP("From these settings: the language and time zone below are written into the console "
+                       "at each start and its first-run setup is skipped. The console's own: its flash is "
+                       "left alone, and a new console shows its setup screens. Applies at the next restart.")),
+    CT_CORE_OPTION_CHOICE("xbox360_language", "Language", 1, language_choices,
+        CT_OPTION_POWER_ON, CT_OPTION_CATEGORY("Dashboard Overrides"),
+        CT_OPTION_HELP("The dashboard's language: this computer's (English where the 1888 dashboard has "
+                       "none of its), a choice, or the console's own. Applies at the next restart.")),
+    CT_CORE_OPTION_CHOICE("xbox360_time_zone", "Time zone", 1, time_zone_choices,
+        CT_OPTION_POWER_ON, CT_OPTION_CATEGORY("Dashboard Overrides"),
+        CT_OPTION_HELP("This computer's time zone and daylight-saving rules, or the console's own. "
+                       "Applies at the next restart.")));
 MODES(CT_CORE_MODE("xbox360.lle", "Xbox 360", jsm::systems::XBOX360, "xbox360.console",
-    CT_MODE_IN_DEVELOPMENT, CT_MODE_FIRMWARE(firmware)));
+    CT_MODE_IN_DEVELOPMENT, CT_MODE_OPTIONS(options), CT_MODE_FIRMWARE(firmware)));
 FAMILY("xbox360", "Microsoft Xbox 360", "Microsoft");
 }
 REGISTER_HARDWARE(xbox360, family, device, usb_contract, xbox360_controller);

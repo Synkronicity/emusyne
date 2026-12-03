@@ -21,6 +21,8 @@ namespace XBOX360 {
 
 // A 0x210-byte page's ECC (spare bytes 12-15) checks against its data and spare bytes 0-11.
 bool page_ecc_ok(const u8 *page);
+// Writes that ECC into spare bytes 12-15 (the low six bits of byte 12, the block type, kept).
+void page_ecc_set(u8 *page);
 
 namespace SFCX {
 

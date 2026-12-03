@@ -377,6 +377,8 @@ set(SOURCE_LIST
         "src/system/xbox360/xbox360.cpp"
         "src/system/xbox360/xbox360_bus.h"
         "src/system/xbox360/xbox360_memory.cpp"
+        "src/system/xbox360/xbox360_settings.h"
+        "src/system/xbox360/xbox360_settings.cpp"
         "src/system/xbox360/usb/xbox360_controller.h"
         "src/system/xbox360/usb/xbox360_controller.cpp"
         "src/system/xbox360/xbox360_firmware.cpp"
@@ -589,6 +591,8 @@ set(SOURCE_LIST
         "src/helpers/debugger/debugger.h"
         "src/helpers/jsm_string.cpp"
         "src/helpers/host_time_zone.cpp"
+        "src/helpers/host_language.h"
+        "src/helpers/host_language.cpp"
         "src/helpers/host_time_zone.h"
         "src/helpers/jsm_string.h"
         "src/helpers/buf.cpp"
@@ -1403,6 +1407,11 @@ elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     target_link_libraries(emusyne-lib PRIVATE m)
 else()
     message(FATAL_ERROR "Unknown compiler: ${CMAKE_CXX_COMPILER_ID}")
+endif()
+
+# The host's preferred language (helpers/host_language.cpp).
+if(APPLE)
+    target_link_libraries(emusyne-lib PUBLIC "-framework CoreFoundation")
 endif()
 
 install(TARGETS emusyne-lib

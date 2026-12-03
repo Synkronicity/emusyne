@@ -43,8 +43,9 @@ constexpr std::array<u32, 256> ecc_table = [] {
 }();
 } // namespace
 
-// A 0x210-byte page's ECC (spare bytes 12-15) checks against its data and spare bytes 0-11.
-bool page_ecc_ok(const u8 *page) {
+namespace {
+// The 26-bit check over a 0x210-byte page's data, spare bytes 0-11 and the low six bits of byte 12.
+u32 page_ecc(const u8 *page) {
     const u8 *spare = page + 0x200;
     u32 crc = 0;
     for (u32 i = 0; i < 0x200 + 12; ++i) crc = ecc_table[(crc ^ static_cast<u8>(~page[i])) & 0xff] ^ (crc >> 8);
@@ -55,9 +56,25 @@ bool page_ecc_ok(const u8 *page) {
         if (crc & 1) crc ^= ECC_POLY;
         crc >>= 1;
     }
-    const u32 value = ~crc & 0x3ffffff;
+    return ~crc & 0x3ffffff;
+}
+}
+
+// A 0x210-byte page's ECC (spare bytes 12-15) checks against its data and spare bytes 0-11.
+bool page_ecc_ok(const u8 *page) {
+    const u8 *spare = page + 0x200;
+    const u32 value = page_ecc(page);
     return ((spare[12] & 0xc0) == ((value << 6) & 0xc0)) && spare[13] == ((value >> 2) & 0xff) &&
            spare[14] == ((value >> 10) & 0xff) && spare[15] == ((value >> 18) & 0xff);
+}
+
+void page_ecc_set(u8 *page) {
+    u8 *spare = page + 0x200;
+    const u32 value = page_ecc(page);
+    spare[12] = static_cast<u8>((spare[12] & 0x3f) | ((value << 6) & 0xc0));
+    spare[13] = static_cast<u8>(value >> 2);
+    spare[14] = static_cast<u8>(value >> 10);
+    spare[15] = static_cast<u8>(value >> 18);
 }
 
 // A dump with its spare bytes (0x210 a page, the first page's check matching) or the logical bytes

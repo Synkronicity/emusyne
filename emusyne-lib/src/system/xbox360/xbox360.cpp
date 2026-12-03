@@ -11,6 +11,9 @@
 #include "xbox360.h"
 #include "xbox360_bus.h"
 #include "helpers/hardware_session.h"
+#include "helpers/host_language.h"
+#include "helpers/host_time_zone.h"
+#include <ctime>
 #include "component/cpu/ppc/host_mmu/ppc_host_mmu.h"
 
 jsm_system *xbox360_new() {
@@ -137,6 +140,7 @@ void core::reset() {
         threads[0].stop("no firmware: nand.bin, fuses.bin and key_1bl.bin are needed");
         return;
     }
+    apply_console_options();
     // Fresh zero pages each power-on, which the system maps as they are touched.
     if (ram_in_layer) {
         std::memset(ram, 0, RAM_SIZE);
@@ -854,6 +858,40 @@ bool core::populate_hardware_session(emulation_session &session, u64 root_device
     }
     device_instance *pad = session.create_independent_device(*controller, 0, error);
     return pad && session.attach(root_device_id, {"usb.front.1"}, pad->id, {"usb"}, DR_attached, error);
+}
+
+// The settings options, applied at power-on (core::reset) and when changed before the first frame.
+void core::option_changed(const char *key, i32 value) {
+    static constexpr struct { const char *key; i32 console_settings::*field; i32 last; } settings[] = {
+        {"xbox360_settings", &console_settings::apply, 1},
+        {"xbox360_language", &console_settings::language, 10},
+        {"xbox360_time_zone", &console_settings::time_zone, 1}};
+    for (const auto &setting : settings)
+        if (!std::strcmp(key, setting.key) && value >= 0 && value <= setting.last) {
+            console_options.*setting.field = value;
+            if (!frames && firmware_ready) apply_console_options();
+        }
+}
+
+// The options' settings written into the flash's MobileB.dat (xbox360_settings.cpp), where the
+// kernel reads them, with the dashboard's first-run setup marked done.
+void core::apply_console_options() {
+    host_time_zone zone{};
+    std::time_t now = std::time(nullptr);
+    std::tm local{};
+#if defined(_WIN32)
+    localtime_s(&local, &now);
+#else
+    localtime_r(&now, &local);
+#endif
+    const bool zone_known = query_host_time_zone(local.tm_year + 1900, zone);
+    char language[3]{};
+    const bool language_known = query_host_language(language);
+    char why[200];
+    if (!apply_console_settings(nand_physical, nand, console_options, zone_known ? &zone : nullptr,
+                                language_known ? language : nullptr, why, sizeof why) &&
+        why[0])
+        std::fprintf(stderr, "[xbox360] settings not written: %s\n", why);
 }
 
 } // namespace XBOX360

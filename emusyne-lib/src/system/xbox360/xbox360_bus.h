@@ -22,6 +22,7 @@
 #include "xbox360_sata.h"
 #include "xbox360_pci.h"
 #include "xbox360_sfcx.h"
+#include "xbox360_settings.h"
 #include "xbox360_smc.h"
 #include "xbox360_soc.h"
 #include "usb/xbox360_controller.h"
@@ -175,6 +176,10 @@ struct core final : jsm_system {
     static constexpr std::array<std::string_view, 3> controller_port_ids{"usb.front.1", "usb.front.2", "usb.rear"};
     std::array<XBOX360::USB::controller_port, 3> controller_ports{};
     bool populate_hardware_session(emulation_session &session, u64 root_device_id, session_error &error) override;
+    // The console's settings, from the options (xbox360_settings.h), written at power-on.
+    console_settings console_options{};
+    void option_changed(const char *key, i32 value) override;
+    void apply_console_options();
     bool ohci_access(u32 which, u32 offset, u32 io, u32 size, bool writing, u64 &value);
     // Runs a frame of each operational controller with bus mastering on; raises the interrupts.
     void ohci_frames();
