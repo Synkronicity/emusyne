@@ -9,6 +9,16 @@
 #include <algorithm>
 #include <filesystem>
 #include <system_error>
+#include <iterator>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 #include "helpers/physical_io.h"
 
 // ---------------------------------------------------------------------------
@@ -165,13 +175,99 @@ std::string AppSettings::installed_ini_path() const
 #endif
 }
 
+// The folder the program is in: an app bundle's folder on a Mac; empty where there is none to speak of.
+static std::filesystem::path program_folder()
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path exe;
+#if defined(_WIN32)
+    wchar_t buffer[32768];
+    const DWORD n = GetModuleFileNameW(nullptr, buffer, static_cast<DWORD>(std::size(buffer)));
+    if (n && n < std::size(buffer)) exe = fs::path(std::wstring(buffer, n));
+#elif defined(__APPLE__)
+    char buffer[4096];
+    uint32_t size = sizeof(buffer);
+    if (_NSGetExecutablePath(buffer, &size) == 0) exe = fs::canonical(buffer, ec);
+#elif defined(__ANDROID__)
+    return {};
+#else
+    exe = fs::read_symlink("/proc/self/exe", ec);
+#endif
+    if (exe.empty() || ec) return {};
+    fs::path folder = exe.parent_path();
+#if defined(__APPLE__)
+    // Emusyne.app/Contents/MacOS/emusyne-gui: the folder the bundle is in.
+    if (folder.filename() == "MacOS" && folder.parent_path().filename() == "Contents" &&
+        folder.parent_path().parent_path().extension() == ".app")
+        folder = folder.parent_path().parent_path().parent_path();
+#endif
+    return folder;
+}
+
 std::string AppSettings::portable_ini_path() const
 {
     namespace fs = std::filesystem;
     std::error_code ec;
-    fs::path cwd = fs::current_path(ec);
-    if (ec) return product_ini; // fall back to a cwd-relative name
-    return (cwd / product_ini).string();
+    const fs::path program = program_folder();
+    const fs::path beside = program.empty() ? fs::path() : program / product_ini;
+    const fs::path cwd = fs::current_path(ec);
+    const fs::path earlier = ec ? fs::path(product_ini) : cwd / product_ini;
+    if (beside.empty()) return earlier.string();
+    if (!fs::exists(beside, ec) && fs::exists(earlier, ec)) return earlier.string();
+    return beside.string();
+}
+
+void AppSettings::set_profile_mode(ProfileMode m) { m_mode = m; }
+
+std::string AppSettings::portable_saves_dir() const
+{
+    return (std::filesystem::path(portable_ini_path()).parent_path() / "saves").string();
+}
+
+bool AppSettings::move_profile(ProfileMode to, bool copy_saves, std::string &error)
+{
+    namespace fs = std::filesystem;
+    if (to == m_mode) return true;
+    std::error_code ec;
+    const fs::path from_ini = ini_path();
+    const std::string chosen_saves = get_saves_dir();
+    const std::string from_saves = chosen_saves.empty() ? default_saves_dir() : chosen_saves;
+    const ProfileMode from = m_mode;
+    set_profile_mode(to);
+    const fs::path to_ini = ini_path();
+    fs::create_directories(to_ini.parent_path(), ec);
+    if (ec) {
+        error = "cannot make " + to_ini.parent_path().string() + ": " + ec.message();
+        set_profile_mode(from);
+        return false;
+    }
+    // The saves: copied to the new place's folder (portable: beside the ini; installed: the default one), or
+    // left where they are, the ini naming that folder.
+    if (copy_saves) {
+        const std::string to_saves = to == ProfileMode::Portable ? portable_saves_dir() : default_saves_dir();
+        if (fs::is_directory(from_saves, ec) && fs::path(from_saves) != fs::path(to_saves)) {
+            fs::create_directories(to_saves, ec);
+            fs::copy(from_saves, to_saves, fs::copy_options::recursive | fs::copy_options::skip_existing, ec);
+            if (ec) {
+                error = "the saves could not all be copied: " + ec.message();
+                set_profile_mode(from);
+                return false;
+            }
+        }
+        if (to == ProfileMode::Portable) m_ini["settings"]["saves_dir"] = to_saves;
+        else if (m_ini.has("settings")) m_ini["settings"].remove("saves_dir");
+    } else {
+        m_ini["settings"]["saves_dir"] = from_saves;
+    }
+    save();
+    if (!fs::exists(to_ini, ec)) {
+        error = "cannot write " + to_ini.string();
+        set_profile_mode(from);
+        return false;
+    }
+    if (from == ProfileMode::Portable) fs::rename(from_ini, fs::path(from_ini.string() + ".was-portable"), ec);
+    return true;
 }
 
 std::string AppSettings::ini_path() const

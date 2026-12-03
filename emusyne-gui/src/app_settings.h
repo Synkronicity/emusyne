@@ -31,14 +31,23 @@ public:
     void save();
     void ensure_defaults();
 
-    // Profile mode: where settings + data live. Installed = the per-OS user dir; Portable = the current
-    // working directory. Resolved on first launch (see application.cpp do_setup_onstart). ini_path() (and
-    // thus load/save) follows the chosen mode.
+    // Profile mode: where settings + data live. Installed = the per-OS user dir; Portable = the program's own
+    // folder (on a Mac, the one Emusyne.app is in). Resolved on first launch (see application.cpp
+    // do_setup_onstart). ini_path() (and thus load/save) follows the chosen mode.
     enum class ProfileMode { Installed, Portable };
-    void set_profile_mode(ProfileMode m) { m_mode = m; }
+    void set_profile_mode(ProfileMode m);
     [[nodiscard]] ProfileMode profile_mode() const { return m_mode; }
     [[nodiscard]] std::string installed_ini_path() const; // per-OS user dir (APPDATA / App Support / XDG)
-    [[nodiscard]] std::string portable_ini_path() const; // <cwd>/emusyne-emu.ini
+    // <the program's folder>/emusyne-emu.ini; while there is none there, one an earlier version kept in the
+    // working directory.
+    [[nodiscard]] std::string portable_ini_path() const;
+    // A new portable profile's saves folder: beside its ini.
+    [[nodiscard]] std::string portable_saves_dir() const;
+    // Settings > General: the settings move to the other place (the ini written there). A profile leaving the
+    // portable place renames its ini aside (.was-portable), as a portable ini is the one found first at start.
+    // The saves stay where they are (saves_dir names their folder), unless copy_saves: then they are copied to
+    // the new place's folder (portable: portable_saves_dir; installed: the default), files already there kept.
+    bool move_profile(ProfileMode to, bool copy_saves, std::string &error);
 
     std::string get_last_dir(jsm::systems sys) const;
     void set_last_dir(jsm::systems sys, const char* dir);

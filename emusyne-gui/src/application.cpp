@@ -7437,6 +7437,47 @@ static void render_microphone_settings(AppSettings &settings, voice_audio &voice
 void imgui_emusyne_app::render_settings_page_general()
 {
     ImGui::Spacing();
+    ImGui::SeparatorText("Where settings are kept");
+    {
+        static std::string moved_note;
+        const bool portable = settings.profile_mode() == AppSettings::ProfileMode::Portable;
+        const AppSettings::ProfileMode other = portable ? AppSettings::ProfileMode::Installed : AppSettings::ProfileMode::Portable;
+        ImGui::TextUnformatted(portable ? "Portable: beside the program." : "Installed: in your user folder.");
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextDisabled("%s", settings.ini_path().c_str());
+        ImGui::PopTextWrapPos();
+        if (ImGui::Button(portable ? "Make installed…" : "Make portable…")) ImGui::OpenPopup("Your saves");
+        if (!moved_note.empty()) {
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextDisabled("%s", moved_note.c_str());
+            ImGui::PopTextWrapPos();
+        }
+        // Asked on the way: the saves copied to the new place, or used where they are.
+        if (ImGui::BeginPopupModal("Your saves", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            const std::string here = settings.get_saves_dir().empty() ? AppSettings::default_saves_dir() : settings.get_saves_dir();
+            const std::string there = portable ? AppSettings::default_saves_dir() : settings.portable_saves_dir();
+            ImGui::Text(portable ? "Move your settings to your user folder." : "Move your settings beside the program.");
+            ImGui::Spacing();
+            ImGui::Text("Your saves are in %s.", here.c_str());
+            ImGui::Text("Copy them to %s too?", there.c_str());
+            ImGui::TextDisabled("Copied, the copies are used from now on and the originals stay where they are.");
+            ImGui::Spacing();
+            const auto move = [&](bool copy) {
+                std::string error;
+                moved_note = settings.move_profile(other, copy, error) ? "Settings now kept at " + settings.ini_path() +
+                                 (copy ? "; saves copied." : "; saves used where they are.")
+                                                                       : "Not moved: " + error;
+                ImGui::CloseCurrentPopup();
+            };
+            if (ImGui::Button("Copy them")) move(true);
+            ImGui::SameLine();
+            if (ImGui::Button("Leave them where they are")) move(false);
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+    }
+    ImGui::Spacing();
     ImGui::SeparatorText("Interface");
     {
         int recent_limit = settings.get_recent_limit();
@@ -15205,6 +15246,9 @@ void imgui_emusyne_app::render_first_run_screen()
     auto choose = [&](AppSettings::ProfileMode m) {
         settings.set_profile_mode(m);
         settings.load(); // ensure_defaults() + save() writes the ini in the chosen location
+        // A portable profile keeps everything beside the program: its saves too.
+        if (m == AppSettings::ProfileMode::Portable && settings.get_saves_dir().empty())
+            settings.set_saves_dir(settings.portable_saves_dir().c_str());
         if (choosing_systems) settings.set_systems_enabled(choice_systems(first_run_system_choice));
         apply_compatibility_settings(settings);
         needs_first_run = false;
@@ -15293,7 +15337,7 @@ void imgui_emusyne_app::render_first_run_screen()
     section("Installed", "Per-user system directory.", settings.installed_ini_path(),
             "Use Installed", AppSettings::ProfileMode::Installed);
     ImGui::Dummy(ImVec2(0.0f, 12.0f)); // gap between sections
-    section("Portable", "Next to the program (current working directory).", settings.portable_ini_path(),
+    section("Portable", "Next to the program, saves included: for a copy kept on a USB drive.", settings.portable_ini_path(),
             "Use Portable", AppSettings::ProfileMode::Portable);
     ImGui::Dummy(ImVec2(0.0f, 10.0f));
     ImGui::Separator();
