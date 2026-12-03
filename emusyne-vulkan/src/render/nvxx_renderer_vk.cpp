@@ -170,8 +170,19 @@ VkStencilOp stencil_op(u32 value) {
     return map[std::min(value, 8u)];
 }
 
+// A factor as the blender takes it: on a target storing no alpha (NVxx::alpha_less_target), the destination's alpha is
+// one, so DST_ALPHA is ONE and ONE_MINUS_DST_ALPHA and SRC_ALPHA_SATURATE (min(As, 1 - Ad)) are ZERO.
+u32 effective_blend_factor(u32 value) {
+    if (!(value & NVxx::alpha_less_target)) return value & 0xffff;
+    switch (value & 0xffff) {
+        case 0x0304: return 0x0001;
+        case 0x0305: case 0x0308: return 0x0000;
+        default: return value & 0xffff;
+    }
+}
+
 VkBlendFactor blend_factor(u32 value) {
-    switch (value) {
+    switch (effective_blend_factor(value)) {
         case 0x0000: return VK_BLEND_FACTOR_ZERO;
         case 0x0001: return VK_BLEND_FACTOR_ONE;
         case 0x0300: return VK_BLEND_FACTOR_SRC_COLOR;
@@ -1235,7 +1246,7 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
     state.params[7] = draw.shadow_func;
     state.params[8] = draw.rs.alpha_test_enable;
     state.params[9] = draw.rs.alpha_func; state.params[10] = draw.rs.alpha_ref;
-    state.params[11] = (draw.rs.blend_sfactor & 0xffff) | (draw.rs.blend_dfactor & 0xffff) << 16;
+    state.params[11] = effective_blend_factor(draw.rs.blend_sfactor) | effective_blend_factor(draw.rs.blend_dfactor) << 16;
     state.params[12] = (draw.rs.blend_enable ? 1u << 31 : 0u) | (draw.rs.blend_equation & 0xffff);
     state.params[13] = draw.rs.color_mask;
     state.params[14] = draw.blend_color;

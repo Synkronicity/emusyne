@@ -341,7 +341,7 @@ void NVxx_inspector::stencil_image(const std::vector<u8> &stencil, std::vector<u
 }
 
 namespace {
-constexpr u32 capture_magic = 0x4658564e, capture_version = 10;
+constexpr u32 capture_magic = 0x4658564e, capture_version = 11;
 
 struct capture_writer {
     std::FILE *file{};
@@ -450,6 +450,11 @@ bool read_command(capture_reader &in, u32 version, NVxx::graphics::render_comman
             } else in.pod(draw.field);
             NVXX_DRAW_VALUES(NVXX_READ)
 #undef NVXX_READ
+            // Before version 11 the blend factors were kept as written: a target storing no alpha is marked now.
+            if (version < 11) {
+                draw.rs.blend_sfactor = NVxx::blend_factor_on(draw.rs.blend_sfactor, draw.surface_state.format);
+                draw.rs.blend_dfactor = NVxx::blend_factor_on(draw.rs.blend_dfactor, draw.surface_state.format);
+            }
             if (version < 10)
                 for (u32 stage = 0; stage < 4; ++stage)
                     if (const u32 color = draw.stages[stage].format >> 8 & 0xff;
