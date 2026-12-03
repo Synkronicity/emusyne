@@ -74,6 +74,10 @@ struct core {
     XENOS::edram link;
     // RAM for the command processor, once the board has it.
     void connect(u8 *memory, u64 bytes);
+    // The board's graphics interrupt (the Xenos bridge's routing and the interrupt controller), for
+    // the CP's INTERRUPT packets: kept across resets.
+    void *machine{};
+    bool (*interrupt)(void *machine, u32 cpu_mask, char *why, size_t why_size){};
     // A held ring tried again: each millisecond.
     bool tick(u64 now, char *why, size_t why_size) {
         clock = now;

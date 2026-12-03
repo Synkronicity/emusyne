@@ -180,6 +180,7 @@ void core::reset() {
     }
     census.clear();
     xex_key_seeded = false;
+    edram_crc_hooked = false;
     stop_at = test_env("XBOX360_STOP_AT") ? std::strtoull(test_env("XBOX360_STOP_AT"), nullptr, 0) : 0;
     ci.invalidate_all();
     ci.stats = {};
@@ -192,6 +193,10 @@ void core::reset() {
     mapping_changes = 0;
     hid6_seen = 0;
     xenos_gpu.connect(ram, RAM_SIZE);
+    xenos_gpu.machine = this;
+    xenos_gpu.interrupt = [](void *m, u32 mask, char *why, size_t why_size) {
+        return static_cast<core *>(m)->gpu_interrupt(mask, why, why_size);
+    };
     xenos_gpu.frame_cycles = CYCLES_PER_FRAME;
     boot_stand_in();
 }
@@ -356,6 +361,7 @@ void core::run_cpu(u64 budget) {
             audio.advance(machine_cycles, audio_memory());
             audio_interrupt();
             seed_retail_xex_key();
+            hook_edram_crc_compare();
             // A command processor ring held by a WAIT_REG_MEM tries again.
             char why[200];
             if (!xenos_gpu.tick(machine_cycles, why, sizeof why)) {
@@ -537,6 +543,43 @@ void core::seed_retail_xex_key() {
     report_unmodelled("xbox360 hypervisor",
                       "the retail XEX key seeded at 0x54, where the hypervisor derived one from the security engine's "
                       "0x250B8 (read as 0; its real value has no source)");
+}
+
+// The 1888 kernel's EDRAM training compares the link's CRCs with its tables "qualification" and
+// "validation" (0x80095C68, from states 5 and 7 of 0x800987C8). Each table's CRCs are those of its
+// own test stream's traffic, which nothing here computes, and the ports answer qualification's
+// (xenos_edram.h). The owner's decision (2026-12-02): hook the training rather than model when the
+// ports hold which. The comparison's four mismatch stores (li r3,0) become nops once the kernel is in
+// RAM, so it passes; it still reads every port. Matched on its words, so another kernel is left alone.
+void core::hook_edram_crc_compare() {
+    static constexpr u32 START = 0x95c68, START_WORD = 0x38600001, MISMATCH = 0x38600000, NOP = 0x60000000;
+    static constexpr std::array<u32, 4> STORES{0x95ca8, 0x95cf8, 0x95d34, 0x95d6c};
+    if (edram_crc_hooked || !ram) return;
+    const auto word = [&](u32 at) { return u32{ram[at]} << 24 | u32{ram[at + 1]} << 16 | u32{ram[at + 2]} << 8 | ram[at + 3]; };
+    if (word(START) != START_WORD) return;
+    for (u32 at : STORES)
+        if (word(at) != MISMATCH) return;
+    for (u32 at : STORES)
+        for (u32 i = 0; i < 4; ++i) ram[at + i] = static_cast<u8>(NOP >> (24 - 8 * i));
+    edram_crc_hooked = true;
+    report_unmodelled("xbox360 kernel",
+                      "the EDRAM training's CRC comparison (1888: 0x80095C68) hooked to pass: which test's CRCs the link "
+                      "holds has no source (the owner's decision)");
+}
+
+// The graphics interrupt, from Xenos's command processor: its vector is the Xenos bridge's graphics
+// routing (+0x104004C, the kernel's code 0x42: bit 31 on, the vector divided by 4 in bits 0-5; the
+// 1888 kernel's 0x80000496 is vector 0x58 at thread 2). An INTERRUPT packet names its CPUs itself
+// (Xenia's reading), and those take it, not the routing's thread.
+bool core::gpu_interrupt(u32 cpu_mask, char *why, size_t why_size) {
+    u32 route = 0;
+    if (!xenos_bridge.peek(0x104004c, route) || !(route >> 31)) {
+        std::snprintf(why, why_size, "Xenos CP: INTERRUPT (%08x) with the graphics interrupt not routed (+0x104004C %08x)", cpu_mask, route);
+        return false;
+    }
+    report_unmodelled("xbox360 Xenos", "the command processor's INTERRUPT: the graphics routing's vector at the CPUs the packet names (Xenia's reading)");
+    interrupt_wakes(iic.raise(static_cast<u8>((route & 0x3f) << 2), cpu_mask));
+    return true;
 }
 
 u32 core::finish_frame() {

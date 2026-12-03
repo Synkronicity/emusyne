@@ -29,6 +29,9 @@ struct cp_port {
     // A register another block of the board's GPU keeps (the display controller): set `handled`
     // where it is one of its; false with `why` where the machine stops.
     bool (*board_register)(void *, u32 index, bool writing, u32 &value, bool &handled, char *why, size_t why_size){};
+    // An INTERRUPT packet: the graphics interrupt at the hardware threads its mask names (a bit
+    // each). False with `why` where the machine stops.
+    bool (*interrupt)(void *, u32 cpu_mask, char *why, size_t why_size){};
 };
 
 struct core {
@@ -44,7 +47,7 @@ struct core {
     bool mmio(u32 index, bool writing, u32 &value, bool &handled, char *why, size_t why_size);
     // A held ring tried again (a WAIT_REG_MEM): each millisecond of machine time.
     bool retry(char *why, size_t why_size);
-    [[nodiscard]] bool idle() const { return rptr == wptr || halted(); }
+    [[nodiscard]] bool idle() const { return (rptr == wptr && !ib_held) || halted(); }
 
 private:
     // The ring: CP_RB_BASE, CP_RB_CNTL, CP_RB_RPTR_ADDR; the pointers in dwords.
@@ -70,13 +73,19 @@ private:
         u32 base{}, size{}, at{}, end{}, swap{};
         bool ring{};
     };
+    // An indirect buffer held at a WAIT_REG_MEM (its words from that packet on): resumed before the
+    // ring, which has moved past the packet that called it. One level deep.
+    stream held_ib{};
+    bool ib_held{};
     bool run(char *why, size_t why_size);
+    // Runs an indirect buffer's stream to its end or a held wait (`held`, the stream kept).
+    bool run_indirect(stream &s, bool &held, char *why, size_t why_size);
     bool read(stream &s, u32 &word, char *why, size_t why_size);
     [[nodiscard]] u32 left(const stream &s) const;
     // One packet: false with `why` set where the machine stops; `held` where a WAIT_REG_MEM waits.
     bool packet(stream &s, bool &held, char *why, size_t why_size);
     bool type3(stream &s, u32 header, bool &held, char *why, size_t why_size);
-    bool indirect(u32 address, u32 dwords, char *why, size_t why_size);
+    bool indirect(u32 address, u32 dwords, bool &held, char *why, size_t why_size);
 
     bool write_register(u32 index, u32 value, char *why, size_t why_size);
     bool read_register(u32 index, u32 &value, char *why, size_t why_size);

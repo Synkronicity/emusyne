@@ -113,7 +113,7 @@ bool shader_usable(const std::shared_ptr<const shader> &s, const char *which, ch
 
 // The render target's own state both draws and resolves need modelled.
 bool target_known(const render_command &c, char *why, size_t why_size) {
-    if ((c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3) return fail(why, why_size, "multisampled render targets", c.reg(CTX::RB_SURFACE_INFO));
+    if (((c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3) == 3) return fail(why, why_size, "an MSAA mode of 3", c.reg(CTX::RB_SURFACE_INFO));
     if ((c.reg(CTX::RB_COLOR_INFO) >> 16) & 0xf) return fail(why, why_size, "a render target format other than 8:8:8:8", c.reg(CTX::RB_COLOR_INFO));
     if ((c.reg(CTX::RB_COLOR_INFO) >> 20) & 0x3f) return fail(why, why_size, "a render target's exponent bias", c.reg(CTX::RB_COLOR_INFO));
     if (!(c.reg(CTX::RB_SURFACE_INFO) & 0x3fff)) return fail(why, why_size, "a render target of no pitch", c.reg(CTX::RB_SURFACE_INFO));
@@ -129,7 +129,8 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
         return true;
     }
     if (color_mask & 0xfff0) return fail(why, why_size, "drawing to render targets 1-3", color_mask);
-    if (depth & 3) return fail(why, why_size, "depth and stencil", depth);
+    // Depth and stencil (RB_DEPTHCONTROL): the back faces' own stencil is not modelled yet.
+    if ((depth & 1) && (depth & 0x80)) return fail(why, why_size, "the back faces' own stencil", depth);
     if (out.reg(CTX::RB_COLORCONTROL) & 0x18) return fail(why, why_size, "the alpha test or alpha to mask", out.reg(CTX::RB_COLORCONTROL));
     if ((out.reg(CTX::PA_SU_SC_MODE_CNTL) >> 3) & 3) return fail(why, why_size, "polygon modes", out.reg(CTX::PA_SU_SC_MODE_CNTL));
     if (out.reg(CTX::SQ_PROGRAM_CNTL) & (3u << 18)) return fail(why, why_size, "the pixel shader's generated parameters", out.reg(CTX::SQ_PROGRAM_CNTL));
@@ -139,7 +140,8 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
             return fail(why, why_size, "a blend factor (constant colours or unknown)", blend);
     if (((blend >> 5) & 7) > 4 || ((blend >> 21) & 7) > 4) return fail(why, why_size, "a blend function", blend);
     const u32 prim = out.initiator & 0x3f;
-    if (prim < 1 || prim > 6) return fail(why, why_size, "a primitive type other than lists, strips and fans", out.initiator);
+    if ((prim < 1 || prim > 6) && prim != 8) return fail(why, why_size, "a primitive type other than lists, strips, fans and rectangles", out.initiator);
+    if (prim == 8 && (out.initiator >> 16) % 3) return fail(why, why_size, "a rectangle list of a partial rectangle", out.initiator);
     if (!target_known(out, why, why_size)) return false;
     if (!copy_vertices(*out.vs, ram, ram_size, out, why, why_size)) return false;
     if (!copy_textures(*out.ps, ram, ram_size, out, why, why_size)) return false;
@@ -163,7 +165,10 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         return true;
     }
     if (control & 7) return fail(why, why_size, "resolving a source other than render target 0", control);
-    if (control & 0x70) return fail(why, why_size, "resolving one sample", control);
+    // A multisampled target resolves its samples averaged (copy_sample_select 6, Xenia's k0123);
+    // one sample or a pair is not modelled yet.
+    if (((out.reg(CTX::RB_SURFACE_INFO) >> 16) & 3) && ((control >> 4) & 7) != 6)
+        return fail(why, why_size, "resolving one or two samples of a multisampled target", control);
     if (((control >> 20) & 3) != 1) return fail(why, why_size, "a resolve's copy command other than convert", control);
     if (info & 0x78) return fail(why, why_size, "a resolve into an array or slice", info);
     if (((info >> 7) & 0x3f) != 6) return fail(why, why_size, "a resolve's format other than 8:8:8:8", info);
@@ -247,6 +252,14 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
         if (!shader_usable(vs, "vertex", why, why_size) || !shader_usable(ps, "pixel", why, why_size)) return false;
         out.vs = vs;
         out.ps = ps;
+        // A render target counts only where the pixel shader writes its colour (Xenia's
+        // GetNormalizedColorMask): Direct3D leaves RB_COLOR_MASK at 0xFFFF with one target bound.
+        // The command keeps the normalised mask in RB_COLOR_MASK's place.
+        u32 written = 0;
+        for (const auto &st : ps->program.steps)
+            if (st.what == UCODE::step::kind::alu && st.op.exporting && (st.op.vector_mask | st.op.scalar_mask))
+                written |= 0xfu << (4 * st.op.vector_dest);
+        out.context[CTX::RB_COLOR_MASK - render_command::CONTEXT_BASE] &= written;
         out.alu.assign(file + render_command::ALU_BASE, file + render_command::ALU_BASE + render_command::ALU_COUNT);
         return capture_draw(ram, ram_size, out, recorded, why, why_size);
     }

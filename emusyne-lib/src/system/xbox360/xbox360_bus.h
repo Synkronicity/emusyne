@@ -171,6 +171,9 @@ struct core final : jsm_system {
     // The retail XEX key where the hypervisor derives it (xbox360.cpp, seed_retail_xex_key).
     void seed_retail_xex_key();
     bool xex_key_seeded{};
+    // The EDRAM training's CRC comparison hooked to pass (xbox360.cpp, hook_edram_crc_compare).
+    void hook_edram_crc_compare();
+    bool edram_crc_hooked{};
     USB::OHCI::memory ohci_memory();
     bool ohci_bus_master(u32 which) const;
     void ohci_interrupt(u32 which);
@@ -258,6 +261,9 @@ private:
     bool iic_access(u64 physical, u32 size, bool writing, u64 &value);
     // Interrupts made pending at `targets` (a bit per thread) may wake suspended threads.
     void interrupt_wakes(u32 targets);
+    // Xenos's command processor interrupting (an INTERRUPT packet): the graphics routing's vector at
+    // the threads `cpu_mask` names.
+    bool gpu_interrupt(u32 cpu_mask, char *why, size_t why_size);
     // A device's interrupt through the PCI bridge's routing slot `slot`.
     void pci_interrupt(u32 slot);
     PPC::core *stopped_thread();

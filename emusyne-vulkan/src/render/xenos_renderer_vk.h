@@ -1,6 +1,7 @@
 #pragma once
 
 #ifdef JSM_VULKAN
+#include <array>
 #include <map>
 #include <memory>
 #include <optional>
@@ -50,10 +51,12 @@ private:
         VmaAllocation allocation{};
         VkImageView view{};
     };
+    // A render target in EDRAM: colour or depth and stencil, by base, pitch and samples.
     struct target {
-        image color;
-        VkFramebuffer framebuffer{};
+        image img;
         u32 width{}, height{};
+        VkSampleCountFlagBits samples{VK_SAMPLE_COUNT_1_BIT};
+        bool depth{};
     };
     // What a batch made for itself, released once it is done.
     struct batch_resources {
@@ -63,20 +66,27 @@ private:
 
     bool make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, buffer &out);
     void free_buffer(buffer &b);
-    bool make_image(u32 width, u32 height, VkImageUsageFlags usage, image &out);
+    bool make_image(u32 width, u32 height, VkFormat format, VkSampleCountFlagBits samples, VkImageUsageFlags usage, image &out);
     void free_image(image &i);
-    // The render target for an EDRAM base and pitch, at least `rows` tall (grown, contents kept).
-    target *target_for(u32 base, u32 pitch, u32 rows, std::string &error);
+    // The render target for an EDRAM base, pitch and MSAA mode, at least `rows` tall (grown,
+    // contents kept).
+    target *target_for(bool depth, u32 base, u32 pitch, u32 msaa, u32 rows, std::string &error);
+    VkFramebuffer framebuffer_for(const target &color, const target &depth, VkExtent2D &extent, std::string &error);
     VkShaderModule shader_module(const XBOX360::XENOS::shader &s, u32 interpolators, std::string &error);
     VkPipeline pipeline(const XBOX360::XENOS::render_command &c, VkShaderModule vs, VkShaderModule ps, std::string &error);
     VkSampler sampler(const u32 *fetch);
-    static u64 target_key(u32 base, u32 pitch) { return u64{base} << 32 | pitch; }
+    static u64 target_key(bool depth, u32 base, u32 pitch, u32 msaa) {
+        return u64{depth} << 63 | u64{msaa} << 60 | u64{base} << 32 | pitch;
+    }
 
     vk_context *vk{};
     VkDevice device{};
     VkDescriptorSetLayout set_layout{};
     VkPipelineLayout layout{};
-    VkRenderPass pass{};
+    // A render pass per MSAA mode (1, 2, 4 samples): colour and depth-stencil, both loaded and kept.
+    std::array<VkRenderPass, 3> passes{};
+    VkFormat depth_format{};
+    std::map<std::pair<VkImage, VkImage>, VkFramebuffer> framebuffers;
     VkDescriptorPool pool{};
     VkCommandBuffer commands_buffer{};
     VkFence fence{};

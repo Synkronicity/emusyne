@@ -28,7 +28,8 @@ std::shared_ptr<shader> load_shader(bool pixel, std::vector<u32> words);
 
 // Context registers by dword index (Xenia's register names).
 namespace CTX {
-constexpr u32 RB_SURFACE_INFO = 0x2000, RB_COLOR_INFO = 0x2001, PA_SC_WINDOW_OFFSET = 0x2080,
+constexpr u32 RB_SURFACE_INFO = 0x2000, RB_COLOR_INFO = 0x2001, RB_DEPTH_INFO = 0x2002, RB_STENCILREFMASK = 0x210d,
+              PA_SC_WINDOW_OFFSET = 0x2080,
               PA_SC_WINDOW_SCISSOR_TL = 0x2081, PA_SC_WINDOW_SCISSOR_BR = 0x2082, VGT_INDX_OFFSET = 0x2102,
               RB_COLOR_MASK = 0x2104, PA_CL_VPORT_XSCALE = 0x210f, SQ_PROGRAM_CNTL = 0x2180, RB_DEPTHCONTROL = 0x2200,
               RB_BLENDCONTROL0 = 0x2201, RB_COLORCONTROL = 0x2202, PA_CL_CLIP_CNTL = 0x2204, PA_SU_SC_MODE_CNTL = 0x2205,

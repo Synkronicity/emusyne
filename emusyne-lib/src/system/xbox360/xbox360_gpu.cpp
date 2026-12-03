@@ -59,6 +59,14 @@ void core::reset() {
     cp.port.board_register = [](void *c, u32 index, bool writing, u32 &value, bool &handled, char *why, size_t why_size) {
         return static_cast<core *>(c)->display_access(index, writing, value, handled, why, why_size);
     };
+    cp.port.interrupt = [](void *c, u32 mask, char *why, size_t why_size) {
+        auto &self = *static_cast<core *>(c);
+        if (!self.interrupt) {
+            std::snprintf(why, why_size, "Xenos CP: INTERRUPT (%08x) with no board interrupt connected", mask);
+            return false;
+        }
+        return self.interrupt(self.machine, mask, why, why_size);
+    };
     regs.reset();
     display = {};
     display_written = {};

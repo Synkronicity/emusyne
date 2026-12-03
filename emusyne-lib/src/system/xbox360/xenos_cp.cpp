@@ -48,6 +48,8 @@ void core::reset() {
     bin_mask = bin_select = ~0ull;
     waiting = false;
     loaded = {};
+    held_ib = {};
+    ib_held = false;
     commands.clear();
     stores.clear();
 }
@@ -254,6 +256,16 @@ bool core::run(char *why, size_t why_size) {
         std::snprintf(why, why_size, "Xenos CP: the ring run with no CP_RB_BASE");
         return false;
     }
+    if (ib_held) {
+        bool held = false;
+        stream s = held_ib;
+        ib_held = false;
+        if (!run_indirect(s, held, why, why_size)) return false;
+        if (held) {
+            waiting = true;
+            return true;
+        }
+    }
     stream s{rb_base, ring_dwords(), rptr, wptr, (rb_cntl >> 16) & 3, true};
     while (s.at != s.end) {
         const u32 start = s.at;
@@ -264,6 +276,9 @@ bool core::run(char *why, size_t why_size) {
         }
         if (held) {
             waiting = true;
+            // Held in an indirect buffer: the ring goes on past the packet that called it, and
+            // the buffer resumes first. Held in the ring: the wait is read again.
+            if (ib_held) rptr = s.at;
             break;
         }
         rptr = s.at;
@@ -272,16 +287,30 @@ bool core::run(char *why, size_t why_size) {
     return true;
 }
 
-bool core::indirect(u32 address, u32 dwords, char *why, size_t why_size) {
+bool core::indirect(u32 address, u32 dwords, bool &held, char *why, size_t why_size) {
     if (address & 3)
         report_unmodelled("xenos CP", "an indirect buffer's address with low bits set (an endian mode?): its words swapped as the ring's", address & 3);
     stream s{address & ~3u, 0, 0, dwords, (rb_cntl >> 16) & 3, false};
+    return run_indirect(s, held, why, why_size);
+}
+
+bool core::run_indirect(stream &s, bool &held, char *why, size_t why_size) {
     while (s.at != s.end) {
-        bool held = false;
-        if (!packet(s, held, why, why_size)) return false;
-        if (held) {
-            std::snprintf(why, why_size, "Xenos CP: a WAIT_REG_MEM waits inside an indirect buffer (%08x): resuming there is not modelled", address);
+        const u32 start = s.at;
+        if (!packet(s, held, why, why_size)) {
             return false;
+        }
+        if (held) {
+            if (ib_held) {
+                // Held in a buffer inside this one: this one's rest would be lost.
+                    std::snprintf(why, why_size, "Xenos CP: a WAIT_REG_MEM waits in an indirect buffer two deep (%08x): resuming there is not modelled", s.base);
+                return false;
+            }
+            s.at = start;
+            held_ib = s;
+            ib_held = true;
+            report_unmodelled("xenos CP", "a WAIT_REG_MEM holds an indirect buffer (resumed before the ring)");
+            break;
         }
     }
     return true;
@@ -360,7 +389,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 if (count != 2) std::snprintf(why, why_size, "Xenos CP: INDIRECT_BUFFER of %u words, not 2", count);
                 return false;
             }
-            return indirect(address, dwords & 0xfffff, why, why_size);
+            return indirect(address, dwords & 0xfffff, held, why, why_size);
         }
         case WAIT_REG_MEM:
         case COND_WRITE: {
@@ -527,6 +556,18 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             if (!word(hi) || !word(lo)) return false;
             (opcode == SET_BIN_MASK ? bin_mask : bin_select) = (u64{hi} << 32) | lo;
             return skip_rest();
+        }
+        case INTERRUPT: {
+            // Generated from the command stream: the graphics interrupt at the CPUs the word names,
+            // a bit each (Xenia's reading). Direct3D first puts a callback and its argument in
+            // SCRATCH_REG4-5 and SCRATCH_REG0's writeback, and waits for its handler to clear it.
+            u32 mask = 0;
+            if (!word(mask)) return false;
+            if (!port.interrupt) {
+                std::snprintf(why, why_size, "Xenos CP: INTERRUPT (%08x) with no interrupt line connected", mask);
+                return false;
+            }
+            return port.interrupt(port.context, mask, why, why_size) && skip_rest();
         }
         case DRAW_INDX:
         case DRAW_INDX_2: {

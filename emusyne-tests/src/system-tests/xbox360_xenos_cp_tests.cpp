@@ -85,8 +85,22 @@ int main() {
     put(0x5000, 1);
     check(cp.retry(why, sizeof why) && cp.idle() && cp.file[0x2002] == 5, "the wait passes once memory matches");
 
+    // A WAIT_REG_MEM inside an indirect buffer holds the buffer; the ring goes on after it, and the
+    // buffer's rest runs first once memory matches.
+    put(0x5000, 0);
+    put(IB + 0x100, type3(0x3c, 5)); put(IB + 0x104, 0x13); put(IB + 0x108, 0x5000 | 2); put(IB + 0x10c, 2);
+    put(IB + 0x110, 0xffffffffu); put(IB + 0x114, 0x10);
+    put(IB + 0x118, type0(0x2003, 1)); put(IB + 0x11c, 6);
+    ring(type3(0x3f, 2)); ring(IB + 0x100); ring(8);
+    ring(type0(0x2004, 1)); ring(7);
+    check(mmio(cp, REG::CP_RB_WPTR, n), "the buffer's wait written");
+    check(!cp.idle() && cp.file[0x2003] == 0 && cp.file[0x2004] == 0, "the buffer held at its wait, the ring too");
+    put(0x5000, 2);
+    check(cp.retry(why, sizeof why) && cp.idle() && cp.file[0x2003] == 6 && cp.file[0x2004] == 7,
+          "the buffer's rest, then the ring's, once memory matches");
+
     // An opcode with no model stops the machine.
-    ring(type3(0x54, 1)); ring(1); // INTERRUPT
+    ring(type3(0x23, 1)); ring(1); // VIZ_QUERY
     bool handled = false;
     u32 w = n;
     check(!cp.mmio(REG::CP_RB_WPTR, true, w, handled, why, sizeof why), "an unmodelled packet stops");
