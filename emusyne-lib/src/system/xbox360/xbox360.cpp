@@ -12,8 +12,12 @@
 #include "xbox360_bus.h"
 #include "helpers/hardware_session.h"
 #include "helpers/host_language.h"
+#include "helpers/cpu_workers.h"
 #include "helpers/host_time_zone.h"
 #include <ctime>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 #include "component/cpu/ppc/host_mmu/ppc_host_mmu.h"
 
 jsm_system *xbox360_new() {
@@ -269,13 +273,18 @@ core::~core() {
     if (ram_in_layer) PPC::host_mmu::teardown();
 }
 
+// The workers asked to return: std::threads joined here; at EL1 the host adapter joins its own
+// (el1::stop_x360_workers, which calls this through g_cpu_workers.stop first).
 void core::stop_workers() {
-    if (pool.workers.empty()) return;
+    if (!pool.started) return;
     pool.quit = true;
     pool.generation.fetch_add(1, std::memory_order_release);
-    pool.generation.notify_all();
+    if (g_cpu_workers.start)
+        for (unsigned k = 1; k < THREADS; ++k) g_cpu_workers.wake(g_cpu_workers.host, k);
+    else pool.generation.notify_all();
     for (auto &w : pool.workers) w.join();
     pool.workers.clear();
+    pool.started = false;
     pool.quit = false;
 }
 
@@ -283,43 +292,88 @@ void core::stop_workers() {
 // bring-up and anything that suspends a thread run in lockstep), and no debug switch that needs the
 // fixed interleaving (traces, PC hits, state hashes, slice logs, watches, the MMU trace).
 bool core::parallel_ready() const {
-    // Phase 1: the plain interpreter alone runs threaded, so RAM in the host memory layer (EL1, where
-    // threads come from the layer, or the cached interpreter's process mode) keeps lockstep.
-    if (ram_in_layer) return false;
+    // At EL1 the workers must come from the host adapter: a thread started from inside the VM faults.
+    // RAM in the layer on a 16 KB-page host means EL1 (process mode keeps RAM out of it there).
+    if (ram_in_layer && !g_cpu_workers.start && getpagesize() != 4096) return false;
     if (!threads_allowed || hits_from || state_period || slice_log_to || trace_at || watch_length || mmu_trace) return false;
     for (const auto &c : threads)
         if (c.suspended || c.trace || c.hit_count) return false;
     return true;
 }
 
-// One quantum on host threads of their own: each thread marked to run runs `slice` instructions
-// at once with the others (the plain interpreter in phase 1), then all meet here again.
+// One quantum on host threads of their own: the machine's own thread runs thread 0, five workers
+// threads 1-5, each `slice` instructions at once with the others (the plain interpreter in this
+// phase), then all meet here again. At EL1 the workers are the host adapter's (helpers/
+// cpu_workers.h: vCPUs of their own, asleep in WFI between quanta); elsewhere std::threads.
+int core::worker_loop(unsigned index) {
+    u32 seen = 0;
+    bool bound = false;
+    const bool el1 = g_cpu_workers.start != nullptr;
+    for (;;) {
+        while (pool.generation.load(std::memory_order_acquire) == seen) {
+            if (el1) g_cpu_workers.sleep(g_cpu_workers.host);
+            else pool.generation.wait(seen, std::memory_order_acquire);
+        }
+        seen = pool.generation.load(std::memory_order_acquire);
+        if (pool.quit) return 0;
+        if (!bound) {
+            // This host thread's own vCPU record in the host memory layer, for the cached interpreter.
+            if (ram_in_layer) PPC::host_mmu::bind_thread(index);
+            bound = true;
+        }
+        if (pool.runs[index]) {
+            tls_cpu = &threads[index];
+            if (ci_enabled) ci.run(threads[index], pool.slice);
+            else threads[index].run(pool.slice);
+            tls_cpu = nullptr;
+        }
+        if (pool.remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            if (el1) g_cpu_workers.wake(g_cpu_workers.host, 0);
+            else pool.remaining.notify_one();
+        }
+    }
+}
+
 void core::run_parallel(u64 slice, const std::array<bool, 6> &runs) {
-    if (pool.workers.empty())
-        for (u32 t = 0; t < THREADS; ++t)
-            pool.workers.emplace_back([this, t] {
-                u32 seen = 0;
-                for (;;) {
-                    pool.generation.wait(seen, std::memory_order_acquire);
-                    seen = pool.generation.load(std::memory_order_acquire);
-                    if (pool.quit) return;
-                    if (pool.runs[t]) {
-                        tls_cpu = &threads[t];
-                        threads[t].run(pool.slice);
-                        tls_cpu = nullptr;
-                    }
-                    if (pool.remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) pool.remaining.notify_one();
-                }
-            });
+    constexpr unsigned WORKERS = THREADS - 1;
+    const bool el1 = g_cpu_workers.start != nullptr;
+    if (!pool.started) {
+        if (el1) {
+            g_cpu_workers.stop = [](void *arg) { static_cast<core *>(arg)->stop_workers(); };
+            g_cpu_workers.stop_arg = this;
+            if (!g_cpu_workers.start(g_cpu_workers.host, WORKERS,
+                                     [](void *arg, unsigned index) { return static_cast<core *>(arg)->worker_loop(index); }, this)) {
+                threads[0].stop("threaded mode: the host could not start the CPU workers");
+                return;
+            }
+        } else {
+            for (unsigned k = 1; k <= WORKERS; ++k) pool.workers.emplace_back([this, k] { worker_loop(k); });
+        }
+        pool.started = true;
+    }
     pool.runs = runs;
     pool.slice = slice;
-    pool.remaining.store(THREADS, std::memory_order_release);
+    pool.remaining.store(WORKERS, std::memory_order_release);
     threaded = true;
+    ci.shared = true;
     pool.generation.fetch_add(1, std::memory_order_release);
-    pool.generation.notify_all();
-    for (u32 left = pool.remaining.load(std::memory_order_acquire); left; left = pool.remaining.load(std::memory_order_acquire))
-        pool.remaining.wait(left, std::memory_order_acquire);
+    if (el1)
+        for (unsigned k = 1; k <= WORKERS; ++k) g_cpu_workers.wake(g_cpu_workers.host, k);
+    else pool.generation.notify_all();
+    if (runs[0]) {
+        tls_cpu = &threads[0];
+        if (ci_enabled) ci.run(threads[0], slice);
+        else threads[0].run(slice);
+        tls_cpu = nullptr;
+    }
+    while (pool.remaining.load(std::memory_order_acquire)) {
+        if (el1) g_cpu_workers.sleep(g_cpu_workers.host);
+        else pool.remaining.wait(pool.remaining.load(std::memory_order_acquire), std::memory_order_acquire);
+    }
     threaded = false;
+    // No thread is inside a block now: the ones dropped during the quantum go.
+    ci.shared = false;
+    ci.collect();
 }
 
 // The host memory layer takes RAM when it can: on EL1, where the adapter prepared its windows

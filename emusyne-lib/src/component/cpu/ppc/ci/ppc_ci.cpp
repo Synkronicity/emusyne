@@ -909,22 +909,31 @@ u64 engine::run(core &c, u64 budget) {
     run_state rs{};
     rs.budget = static_cast<i64>(budget);
     while (rs.budget > 0 && !c.stopped && !c.suspended) {
-        graveyard.clear();
+        if (!shared) graveyard.clear();
         if (rebuild_page != ~0u) {
-            invalidate_page(rebuild_page);
-            if (m.invalidate_code) m.invalidate_code(m.opaque, rebuild_page);
-            rebuild_page = ~0u;
-            ++stats.io_rebuilds;
+            const std::lock_guard held(lock);
+            if (rebuild_page != ~0u) {
+                invalidate_page(rebuild_page);
+                if (m.invalidate_code) m.invalidate_code(m.opaque, rebuild_page);
+                rebuild_page = ~0u;
+                ++stats.io_rebuilds;
+            }
         }
         const u64 pc = c.regs.pc;
         const u64 key = m.key(m.opaque, c);
-        if (key != current_key) {
-            aperture = m.select(m.opaque, key);
-            window = aperture && m.window ? m.window(m.opaque) : nullptr;
-            if (!window) aperture = nullptr;
-            current_key = key;
+        engine_thread_state &mine = tls;
+        if (mine.epoch != epoch.load(std::memory_order_acquire)) {
+            mine.epoch = epoch.load(std::memory_order_acquire);
+            mine.key = ~0ull;
+        }
+        if (key != mine.key) {
+            mine.aperture = m.select(m.opaque, key);
+            mine.window = mine.aperture && m.window ? m.window(m.opaque) : nullptr;
+            if (!mine.window) mine.aperture = nullptr;
+            mine.key = key;
             ++stats.contexts;
         }
+        u8 *const aperture = mine.aperture, *const window = mine.window;
         if (!aperture || (pc >> 32) || (pc & 3)) {
             if (!step(c, rs)) break;
             continue;
@@ -934,7 +943,7 @@ u64 engine::run(core &c, u64 budget) {
         rs.ram = m.ram(m.opaque);
         rs.m = &m;
         rs.exit = exit_kind::none;
-        active = &rs;
+        mine.active = &rs;
         void *const *p = *reinterpret_cast<void *const *const *>(aperture + (pc << 1));
         const i64 before = rs.budget;
         // A window fault the CI cannot finish there comes back here, rs set for an exit.
@@ -955,9 +964,14 @@ u64 engine::run(core &c, u64 budget) {
                 }
                 const u64 store_key = (static_cast<u64>(static_cast<u32>(at)) << 32) | physical | (sf ? 1ull << 31 : 0);
                 block *b = nullptr;
-                if (auto found = blocks.find(store_key); found != blocks.end()) b = found->second.get();
-                else b = build(c, at, physical, sf);
-                if (!b || !m.publish(m.opaque, static_cast<u32>(at), physical, b->P())) {
+                bool published = false;
+                {
+                    const std::lock_guard held(lock);
+                    if (auto found = blocks.find(store_key); found != blocks.end()) b = found->second.get();
+                    else b = build(c, at, physical, sf);
+                    published = b && m.publish(m.opaque, static_cast<u32>(at), physical, b->P());
+                }
+                if (!published) {
                     // Not publishable: run it once from here.
                     if (!b) {
                         if (!step(c, rs)) return budget - static_cast<u64>(rs.budget);
@@ -1010,6 +1024,7 @@ u64 engine::run(core &c, u64 budget) {
 }
 
 void engine::invalidate_page(u32 physical_page) {
+    const std::lock_guard held(lock);
     auto found = by_page.find(physical_page);
     if (found == by_page.end()) return;
     for (block *b : found->second) {
@@ -1026,16 +1041,25 @@ void engine::invalidate_page(u32 physical_page) {
 }
 
 void engine::invalidate_all() {
+    const std::lock_guard held(lock);
     for (auto &[key, b] : blocks) graveyard.push_back(std::move(b));
     blocks.clear();
     by_cells.clear();
     by_page.clear();
-    current_key = ~0ull;
-    aperture = nullptr;
+    // Every thread selects its context again before it next runs.
+    epoch.fetch_add(1, std::memory_order_acq_rel);
+    tls.key = ~0ull;
+    tls.aperture = nullptr;
+}
+
+void engine::collect() {
+    const std::lock_guard held(lock);
+    graveyard.clear();
 }
 
 bool engine::window_fault(u32 linear, bool write, bool outside, const u64 *gprs, u64 pc) {
     fault_map::identity who;
+    run_state *const active = tls.active;
     if (!active || !fault_map::lookup(static_cast<uintptr_t>(pc), gprs, who)) return false;
     core &c = *reinterpret_cast<core *>(who.cpu);
     // RAM the guest may touch here: map the page, and the access retries.
@@ -1048,13 +1072,22 @@ bool engine::window_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     else ++stats.slow_refused;
     // Anything else: leave the chain at this instruction, which the interpreter then runs. The
     // instructions from it on were counted at the block's entry and did not run.
+    // The lookup and the slow counts are shared: under the lock, which is let go before leaving by
+    // the longjmp (no destructor runs there).
     const auto *at = reinterpret_cast<const cell *>(who.cell);
+    lock.lock();
     auto found = by_cells.upper_bound(reinterpret_cast<uintptr_t>(at));
-    if (found == by_cells.begin()) return false;
+    if (found == by_cells.begin()) {
+        lock.unlock();
+        return false;
+    }
     --found;
     const block *b = found->second;
     const size_t index = static_cast<size_t>(at - b->cells.get());
-    if (index >= b->cell_count) return false;
+    if (index >= b->cell_count) {
+        lock.unlock();
+        return false;
+    }
     const u32 instruction = b->cell_instruction[index];
     {
         // The diagnostic page: the instruction's effective address, from its registers (not yet
@@ -1077,6 +1110,7 @@ bool engine::window_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     active->at = at;
     active->exit = exit_kind::interp;
     ++stats.slow_accesses;
+    lock.unlock();
     PPC_CI_LONGJMP(active->jump);
 }
 

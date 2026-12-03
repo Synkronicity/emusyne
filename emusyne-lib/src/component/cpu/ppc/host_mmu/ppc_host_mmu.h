@@ -43,6 +43,8 @@ bool active();
 // Make the context with `key` current, reusing it if it exists, else a new one (the least
 // recently used one is dropped when there are too many).
 bool select_context(u64 key);
+// The calling host thread runs on vCPU record `index` (0-5) from now on: its own current context.
+void bind_thread(unsigned index);
 u8 *window();
 u8 *aperture();
 u8 *slow_aperture();

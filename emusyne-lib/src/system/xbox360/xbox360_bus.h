@@ -121,9 +121,10 @@ struct core final : jsm_system {
         std::atomic<u32> generation{0}, remaining{0};
         std::array<bool, 6> runs{};
         u64 slice{};
-        bool quit{};
+        bool quit{}, started{};
     } pool;
     void stop_workers();
+    int worker_loop(unsigned index);
     bool store_conditional(PPC::core &who, u64 ea, u32 size, u64 expected, u64 value, bool &stored);
     std::recursive_mutex machine_mutex;
     struct machine_guard {

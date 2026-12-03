@@ -12,6 +12,8 @@
 // it (core::run(1)), so every instruction runs from the start.
 #include <csetjmp>
 #include <map>
+#include <mutex>
+#include <atomic>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
@@ -120,6 +122,15 @@ struct counters {
     std::unordered_map<u64, u64> slow_pages;
 };
 
+// A cached interpreter engine's state on each host thread: the translation context it last selected
+// (its aperture and window), valid while the engine's epoch holds (invalidate_all moves it), and its
+// run in progress.
+struct engine_thread_state {
+    u64 key{~0ull}, epoch{};
+    u8 *aperture{}, *window{};
+    run_state *active{};
+};
+
 struct engine {
     machine m{};
     bool verify{};
@@ -139,21 +150,27 @@ struct engine {
     // false where the host pc is not a CI access site.
     bool window_fault(u32 linear, bool write, bool outside, const u64 *gprs, u64 pc);
 
+    // Threaded mode (the machine's threads on host threads of their own): building, publishing and
+    // invalidating blocks, and the window-fault lookup, take `lock`; running published blocks does
+    // not. Blocks dropped meanwhile are kept until collect(), which the machine calls where no thread
+    // is inside a block (its quantum barrier).
+    bool shared{};
+    void collect();
+
   private:
+    std::recursive_mutex lock;
+    static inline thread_local engine_thread_state tls{};
+    std::atomic<u64> epoch{1};
     std::unordered_map<u64, std::unique_ptr<block>> blocks;
     std::unordered_map<u32, std::vector<block *>> by_page;
     std::vector<std::unique_ptr<block>> graveyard;
     std::map<uintptr_t, block *> by_cells;
-    run_state *active{};
     // Instructions (by physical address) whose window access keeps taking the slow path, a device
     // or an address the window cannot hold: built as interpreter exits, not faults. Their slow
     // accesses so far, and the page whose blocks are to be rebuilt.
     std::unordered_set<u32> io_instructions;
     std::unordered_map<u32, u32> slow_counts;
     u32 rebuild_page{~0u};
-    u64 current_key{~0ull};
-    u8 *aperture{};
-    u8 *window{};
     block *build(core &c, u64 ea, u32 physical, bool sf);
     u64 step(core &c, run_state &rs);
 };

@@ -1,0 +1,22 @@
+#pragma once
+
+// Host threads for a machine's CPUs, where the machine cannot start its own: at EL1 a thread
+// enters the VM from outside it (pthread_create from inside faults), so the host adapter starts
+// them before the VM exists, and the machine runs its workers on them. Elsewhere (process mode)
+// `start` stays null and the machine uses std::thread.
+struct cpu_workers {
+    void *host{};
+    // How many workers the host can start (0: none).
+    unsigned available{};
+    // Starts `count` workers: worker(arg, index) on host threads of their own, index 1..count, each
+    // on its own vCPU, until it returns. Once per run.
+    bool (*start)(void *host, unsigned count, int (*worker)(void *arg, unsigned index), void *arg){};
+    // The calling thread waits until woken (a vCPU's WFI). A wake that came first ends it at once.
+    void (*sleep)(void *host){};
+    // Wakes worker `index`, or the machine's own thread (index 0).
+    void (*wake)(void *host, unsigned index){};
+    // Set by the machine: asks its workers to return. The host calls it before the run ends.
+    void (*stop)(void *arg){};
+    void *stop_arg{};
+};
+inline cpu_workers g_cpu_workers{};

@@ -1341,6 +1341,10 @@ i32 run_game(const run_config &input_config)
     const bool verify_in_el1 = false;
 #endif
     const auto finish_el1 = [&]() {
+#if EMUSYNE_HAS_CORE(xbox360)
+        // The 360's CPU workers leave the VM before it closes.
+        if (cfg.kind == jsm::XBOX360) el1::stop_x360_workers();
+#endif
         const bool ok = el1::shutdown();
 #if EMUSYNE_HAS_CORE(pc) || EMUSYNE_HAS_CORE(xbox)
         if (el1_pc_memory) el1::remove_pc_memory();

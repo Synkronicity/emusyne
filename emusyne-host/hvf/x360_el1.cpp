@@ -12,6 +12,7 @@
 #include "x86_resident.h"
 
 #if defined(__APPLE__) && defined(__aarch64__)
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -24,14 +25,28 @@
 #include <unistd.h>
 #include <mach/mach_vm.h>
 #include "component/cpu/ppc/host_mmu/ppc_host_mmu.h"
+#include "helpers/cpu_workers.h"
+#include <atomic>
+#include <chrono>
+#include <thread>
 
 namespace el1 {
 namespace {
+// A fault being handled, one per vCPU: the fault arrives on the faulting vCPU's own thread, and
+// several may be handled at once (the 360's threads on vCPUs of their own).
+struct pending_fault {
+    fault_context context{};
+    uint64_t address{};
+    uint64_t syndrome{};
+};
+constexpr unsigned MAX_VCPUS = 16;
 struct adapter {
-    fault_context pending{};
-    uint64_t pending_address{};
-    uint64_t pending_syndrome{};
+    std::array<pending_fault, MAX_VCPUS> pending{};
     jsm_system *machine{};
+    pending_fault &mine() {
+        const unsigned v = current_vcpu();
+        return pending[v < MAX_VCPUS ? v : 0];
+    }
 } state;
 
 // The layer's mapping verbs: x86_resident's generic ones over this host's, except the aperture's
@@ -163,19 +178,20 @@ bool ensure_common() {
 }
 
 [[noreturn]] void fault_continuation(adapter *adapter_state) {
-    fault_context saved = adapter_state->pending;
+    const pending_fault &fault = adapter_state->mine();
+    fault_context saved = fault.context;
     // A fault in the layer's windows or aperture: its direction is the syndrome's WnR.
     if (PPC::host_mmu::active() &&
-        PPC::host_mmu::handle_resident_fault(adapter_state->pending_address, saved.gpr.data(), saved.pc, &saved.pc,
-                                             ((adapter_state->pending_syndrome >> 6) & 1) << 1))
+        PPC::host_mmu::handle_resident_fault(fault.address, saved.gpr.data(), saved.pc, &saved.pc,
+                                             ((fault.syndrome >> 6) & 1) << 1))
         el1_resume_fault_context(&saved);
     Dl_info symbol_info{};
     dladdr(reinterpret_cast<void *>(saved.pc), &symbol_info);
     const char *file = symbol_info.dli_fname && std::strrchr(symbol_info.dli_fname, '/')
         ? std::strrchr(symbol_info.dli_fname, '/') + 1 : "?";
     std::fprintf(stderr, "[el1-x360] unowned fault address=%llx syndrome=%llx pc=%llx (%s+%#llx in %s)\n",
-                 static_cast<unsigned long long>(adapter_state->pending_address),
-                 static_cast<unsigned long long>(adapter_state->pending_syndrome),
+                 static_cast<unsigned long long>(fault.address),
+                 static_cast<unsigned long long>(fault.syndrome),
                  static_cast<unsigned long long>(saved.pc),
                  symbol_info.dli_sname ? symbol_info.dli_sname : "?",
                  static_cast<unsigned long long>(saved.pc - reinterpret_cast<uint64_t>(symbol_info.dli_saddr)),
@@ -185,16 +201,96 @@ bool ensure_common() {
 
 bool fault(void *opaque, uint64_t address, uint64_t syndrome, fault_context &context) {
     auto &adapter_state = *static_cast<adapter *>(opaque);
-    adapter_state.pending = context;
-    adapter_state.pending_address = address;
-    adapter_state.pending_syndrome = syndrome;
+    pending_fault &mine = adapter_state.mine();
+    mine.context = context;
+    mine.address = address;
+    mine.syndrome = syndrome;
     resume_in_c(context, &adapter_state, &fault_continuation);
     return true;
 }
 } // namespace
 
+namespace {
+// The machine's CPU workers (helpers/cpu_workers.h): XBOX360_THREADED asks for them. The VM gets a
+// vCPU for each of the 360's threads before it exists, and five host threads wait outside it until
+// the machine, from inside, starts them; each then enters on its own vCPU and runs its worker. A
+// worker sleeps in WFI and is woken by el1::wake.
+constexpr unsigned WORKERS = 5;
+struct worker_hosts {
+    std::array<std::thread, WORKERS> threads;
+    std::atomic<bool> go{}, abandon{}, started{};
+    int (*worker)(void *, unsigned){};
+    void *arg{};
+    std::array<std::atomic<unsigned>, WORKERS + 1> vcpu_of{};
+} workers;
+
+bool start_workers(void *, unsigned count, int (*worker)(void *, unsigned), void *arg) {
+    if (count != WORKERS || workers.go.load()) return false;
+    workers.worker = worker;
+    workers.arg = arg;
+    workers.go.store(true, std::memory_order_release);
+    // Each has entered and named its vCPU before any is woken. A bounded spin: reading a clock
+    // here would leave the VM.
+    for (unsigned k = 1; k <= WORKERS; ++k)
+        for (uint64_t n = 0; !workers.vcpu_of[k].load(std::memory_order_acquire); ++n)
+            if (n == (1ull << 36)) return false;
+    return true;
+}
+
+void sleep_worker(void *) { __asm__ volatile("wfi" ::: "memory"); }
+
+void wake_worker(void *, unsigned index) {
+    if (index <= WORKERS) wake(workers.vcpu_of[index].load(std::memory_order_acquire));
+}
+
+void prepare_workers() {
+    if (!std::getenv("XBOX360_THREADED") || !set_vcpu_count(WORKERS + 1)) return;
+    for (auto &v : workers.vcpu_of) v.store(0);
+    for (unsigned k = 1; k <= WORKERS; ++k)
+        workers.threads[k - 1] = std::thread([k] {
+            // Outside the VM until the machine starts the workers from inside it.
+            while (!workers.go.load(std::memory_order_acquire)) {
+                if (workers.abandon.load(std::memory_order_acquire)) return;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            // Set up outside the VM what the worker would otherwise first set up inside it, where
+            // new memory is not its own: this thread's TLS block (index), its allocator heap and the
+            // exception path (the interpreter raises guest interrupts as C++ exceptions).
+            static thread_local unsigned index;
+            index = k;
+            std::free(std::malloc(64));
+            try {
+                throw 0;
+            } catch (int) {
+            }
+            enter([](void *) -> int {
+                workers.vcpu_of[index].store(current_vcpu(), std::memory_order_release);
+                workers.started.store(true, std::memory_order_release);
+                return workers.worker(workers.arg, index);
+            }, nullptr);
+        });
+    g_cpu_workers.host = &workers;
+    g_cpu_workers.available = WORKERS;
+    g_cpu_workers.start = &start_workers;
+    g_cpu_workers.sleep = &sleep_worker;
+    g_cpu_workers.wake = &wake_worker;
+    std::fprintf(stderr, "[el1-x360] %u vCPUs: the 360's threads may run on vCPUs of their own\n", WORKERS + 1);
+}
+} // namespace
+
+void stop_x360_workers() {
+    if (!g_cpu_workers.start) return;
+    if (workers.go.load() && g_cpu_workers.stop) g_cpu_workers.stop(g_cpu_workers.stop_arg);
+    workers.abandon.store(true, std::memory_order_release);
+    for (auto &t : workers.threads)
+        if (t.joinable()) t.join();
+    g_cpu_workers = {};
+}
+
 bool prepare_x360_memory() {
-    return ensure_common() && PPC::host_mmu::prepare_resident_layout(&reserve_window);
+    if (!ensure_common() || !PPC::host_mmu::prepare_resident_layout(&reserve_window)) return false;
+    prepare_workers();
+    return true;
 }
 
 bool install_x360_memory(jsm_system &machine) {
@@ -239,6 +335,7 @@ void remove_x360_memory() {
 } // namespace el1
 #else
 namespace el1 {
+void stop_x360_workers() {}
 bool prepare_x360_memory() { return false; }
 bool install_x360_memory(jsm_system &) { return false; }
 void remove_x360_memory() {}

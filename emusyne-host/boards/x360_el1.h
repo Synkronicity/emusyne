@@ -6,4 +6,7 @@ namespace el1 {
 bool prepare_x360_memory();
 bool install_x360_memory(jsm_system &machine);
 void remove_x360_memory();
+// XBOX360_THREADED: the machine's workers (helpers/cpu_workers.h) asked back out of the VM and their
+// host threads joined. Before el1::shutdown.
+void stop_x360_workers();
 }

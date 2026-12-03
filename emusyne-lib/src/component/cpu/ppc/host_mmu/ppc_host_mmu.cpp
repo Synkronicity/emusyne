@@ -79,8 +79,10 @@ static constexpr bool DISPATCH_PROOF_ENTRY = false;
 static thread_local std::atomic<u64> fault_handler_thread{};
 // At most this many contexts at once (each holds about 22 MB of per-page arrays).
 static constexpr size_t MAX_CONTEXTS = 16;
-// One host thread runs every guest thread (the Xbox 360's six take turns), so one vCPU record.
-static constexpr u32 VCPUS = 1;
+// A vCPU record for each of the Xbox 360's six threads: in lockstep one host thread runs them all
+// on record 0; in threaded mode each runs on a host thread of its own, bound to its own record
+// (bind_thread).
+static constexpr u32 VCPUS = 6;
 struct policy_context {};
 struct policy_context_set {};
 struct policy_counters {};
@@ -241,11 +243,16 @@ void print_counters() {
                  static_cast<unsigned long long>(g_counters.dispatch_invalidates));
 }
 
+void bind_thread(unsigned index) {
+    if (index < VCPUS) bind_vcpu(index);
+}
+
 } // namespace PPC::host_mmu
 
 #else
 
 namespace PPC::host_mmu {
+void bind_thread(unsigned) {}
 bool prepare_resident_layout(void *(*)(size_t)) { return false; }
 bool setup(const client &, const u8 *, u32, u8 **) { return false; }
 bool install_mapping_backend(const host_memory::mapping_backend &) { return false; }
