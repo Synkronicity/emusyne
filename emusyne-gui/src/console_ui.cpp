@@ -3788,7 +3788,12 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
 }
 
 int console_ui::perf_overlay(imgui_emusyne_app &app) const {
-    return std::clamp(app.settings.get_setting_int("perf_overlay", 0), 0, 4);
+#if defined(__ANDROID__)
+    constexpr int shown_first = 2; // the frame rate, on a phone with no keyboard to show it
+#else
+    constexpr int shown_first = 0;
+#endif
+    return std::clamp(app.settings.get_setting_int("perf_overlay", shown_first), 0, 4);
 }
 
 void console_ui::step_perf_overlay(imgui_emusyne_app &app) {

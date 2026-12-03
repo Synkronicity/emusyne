@@ -37,6 +37,7 @@ std::atomic<uint64_t> emu_works{0}, emu_work_began_ms{0};
 std::atomic<pthread_t> emu_thread{};
 
 std::atomic<bool> stack_written{false};
+std::atomic<bool> traced{false};
 
 std::mutex mark_lock;
 char last_mark[200] = "the app started";
@@ -207,6 +208,12 @@ void start(int fd) {
     request.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
     sigemptyset(&request.sa_mask);
     sigaction(stack_signal(), &request, nullptr);
+}
+
+bool tracing() { return traced.load(std::memory_order_relaxed); }
+
+void begin_tracing() {
+    if (log_fd < 0 || traced.exchange(true)) return;
     // The watcher takes no signals: one sent to the process goes to a thread that handles it.
     sigset_t all, before;
     sigfillset(&all);
@@ -216,6 +223,7 @@ void start(int fd) {
 }
 
 void mark(const char *format, ...) {
+    if (!tracing()) return;
     char text[200];
     va_list args;
     va_start(args, format);
@@ -227,6 +235,7 @@ void mark(const char *format, ...) {
 }
 
 void ui_beat() {
+    if (!tracing()) return;
     if (!ui_known.load(std::memory_order_relaxed)) {
         ui_thread.store(pthread_self());
         ui_known.store(true);
@@ -246,6 +255,7 @@ void emu_thread_begin() {
 }
 
 void emu_work(bool inside) {
+    if (!tracing()) return;
     const uint64_t now = now_ms();
     if (inside) {
         emu_work_began_ms.store(now, std::memory_order_relaxed);

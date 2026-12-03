@@ -15,7 +15,10 @@ inline double seconds() {
 #if defined(__ANDROID__)
 namespace app_trace {
 // The log file's descriptor: reports written straight to it outlive the pipe that carries stdout and stderr.
+// A fatal signal's report from here on; the rest once tracing begins ([settings] trace_log = 1).
 void start(int log_fd);
+void begin_tracing();
+bool tracing();
 void mark(const char *format, ...) __attribute__((format(printf, 1, 2)));
 // The UI loop's turn.
 void ui_beat();
@@ -30,6 +33,8 @@ void emu_thread_end();
 #else
 namespace app_trace {
 inline void start(int) {}
+inline void begin_tracing() {}
+inline bool tracing() { return false; }
 inline void mark(const char *, ...) {}
 inline void ui_beat() {}
 inline void ui_waiting(bool) {}

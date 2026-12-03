@@ -1831,7 +1831,7 @@ void imgui_emusyne_app::render_xbox_gpu_view()
         // What the machine does, every few seconds: a game that stops drawing while the emulation runs on.
         static u64 next_ns = 0, frames_before = 0, flips_before = 0;
         const u64 now_ns = SDL_GetTicksNS();
-        if (now_ns >= next_ns) {
+        if (app_trace::tracing() && now_ns >= next_ns) {
             const auto *machine = static_cast<const XBOX::core *>(fsys->sys);
             const u64 frames = machine->frames, flips = machine->gpu.guest_flips;
             std::fprintf(stderr, "[guest] Xbox: %llu frames (+%llu), %llu shown by the game (+%llu), its CPU at %08x\n",
@@ -17217,8 +17217,12 @@ static int vulkan_main(imgui_emusyne_app &app) {
 #endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) { printf("Error: SDL_Init(): %s\n", SDL_GetError()); return -1; }
 #if defined(__ANDROID__)
-    SDL_AddEventWatch(trace_event, nullptr);
-    app_trace::mark("SDL is up");
+    // [settings] trace_log = 1: the steps, beats and watchdog in the log (app_trace.h), to find where the app stops.
+    if (app.settings.get_setting_int("trace_log", 0)) {
+        app_trace::begin_tracing();
+        SDL_AddEventWatch(trace_event, nullptr);
+        app_trace::mark("SDL is up");
+    }
 #endif
     // Trace log lands next to the .exe, not in whatever the CWD happens to be. (SDL owns this string.)
     dbglog_file_set_dir(SDL_GetBasePath());
