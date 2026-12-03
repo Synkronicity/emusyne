@@ -159,6 +159,9 @@ void core::reset() {
         c.trace = std::strtoull(trace, nullptr, 0);
         c.trace_from = from ? std::strtoull(from, nullptr, 0) : 0;
     }
+    trace_at = test_env("XBOX360_TRACE_AT") ? std::strtoull(test_env("XBOX360_TRACE_AT"), nullptr, 0) : 0;
+    if (trace_at)
+        for (auto &c : threads) c.trace_from = ~0ull;
     // XBOX360_PC_HITS=pc,pc,... (up to 32) prints each time any thread reaches one, 10,000 lines a
     // thread at most (through the interpreter: set XBOX360_NO_CI=1).
     for (auto &c : threads) {
@@ -199,6 +202,14 @@ void core::reset() {
     edram_crc_hooked = false;
     pc_sample_from = test_env("XBOX360_PC_SAMPLE") ? std::strtoull(test_env("XBOX360_PC_SAMPLE"), nullptr, 0) : 0;
     stop_at = test_env("XBOX360_STOP_AT") ? std::strtoull(test_env("XBOX360_STOP_AT"), nullptr, 0) : 0;
+    state_period = test_env("XBOX360_STATE_HASH") ? std::strtoull(test_env("XBOX360_STATE_HASH"), nullptr, 0) : 0;
+    state_next = state_period;
+    slice_log_from = slice_log_to = 0;
+    if (const char *e = test_env("XBOX360_SLICE_LOG")) {
+        char *end{};
+        slice_log_from = std::strtoull(e, &end, 0);
+        slice_log_to = end && *end == ',' ? std::strtoull(end + 1, nullptr, 0) : ~0ull;
+    }
     ci.invalidate_all();
     ci.stats = {};
     ci_enabled = ram_in_layer && !test_env("XBOX360_NO_CI");
@@ -287,8 +298,8 @@ void core::take_external(PPC::core &c, bool slice_start) {
     if (iic.deliverable(c.regs.pir) == IIC::VECTOR_NONE) {
         // The Decrementer, below the External interrupt in priority (Book III 6.7). The 1888 kernel
         // ends each processor's system time slice with it (0x8005FC9C). Taken at slices' starts
-        // only: the cached interpreter runs mtmsrd inline, so the check after an instruction that
-        // sets EE falls elsewhere there, and the two would part (they agree at slice starts).
+        // only (DEC moves between rounds, so at most a slice late); after an instruction that sets
+        // EE it waits for the next slice start.
         if (c.dec_pending && slice_start) {
             report_unmodelled("xbox360 threads", "the decrementer interrupt: taken at the next slice's start after DEC passes zero (up to a slice late)");
             c.take_decrementer_interrupt();
@@ -363,6 +374,24 @@ PPC::core *core::stopped_thread() {
 // them: the time base and decrementers advance once per round.
 static constexpr u64 SLICE = 1024;
 
+static u64 state_hash(const PPC::core &c) {
+    u64 h = 0xcbf29ce484222325ull;
+    auto mix = [&](u64 v) { h = (h ^ v) * 0x100000001b3ull; };
+    for (u64 v : c.regs.gpr) mix(v);
+    for (u64 v : c.regs.fpr) mix(v);
+    mix(c.regs.pc), mix(c.regs.lr), mix(c.regs.ctr), mix(c.regs.msr), mix(c.regs.cr_value());
+    mix(c.regs.xer), mix(c.regs.dec), mix(c.regs.srr0), mix(c.regs.srr1), mix(c.dec_pending);
+    return h;
+}
+
+void core::log_state(const PPC::core &c, const char *what) const {
+    std::fprintf(stderr, "[xbox360 state] %s %llu t%u pc %016llx msr %016llx lr %016llx dec %08x%s %016llx i%llu\n", what,
+                 static_cast<unsigned long long>(machine_cycles), c.regs.pir, static_cast<unsigned long long>(c.regs.pc),
+                 static_cast<unsigned long long>(c.regs.msr), static_cast<unsigned long long>(c.regs.lr), c.regs.dec,
+                 c.dec_pending ? "*" : "", static_cast<unsigned long long>(state_hash(c)),
+                 static_cast<unsigned long long>(c.cycles));
+}
+
 void core::run_cpu(u64 budget) {
     while (budget && !stopped_thread()) {
         if (hits_from && machine_cycles >= hits_from) {
@@ -373,11 +402,20 @@ void core::run_cpu(u64 budget) {
                          static_cast<unsigned long long>(machine_cycles));
         }
         const u64 slice = budget < SLICE ? budget : SLICE;
+        if (state_period && machine_cycles >= state_next) {
+            u64 h = 0;
+            for (const auto &c : threads) h = h * 31 + state_hash(c);
+            std::fprintf(stderr, "[xbox360 state] hash %llu %016llx\n", static_cast<unsigned long long>(machine_cycles),
+                         static_cast<unsigned long long>(h));
+            while (state_next <= machine_cycles) state_next += state_period;
+        }
         bool any = false;
         for (auto &c : threads) {
             if (c.suspended) continue;
             any = true;
             running = &c;
+            if (machine_cycles >= slice_log_from && machine_cycles < slice_log_to) log_state(c, "slice");
+            if (trace_at && machine_cycles >= trace_at && c.trace && c.trace_from == ~0ull) c.trace_from = c.cycles;
             // An interrupt pending at the thread when its slice starts is taken first.
             take_external(c, true);
             if (ci_enabled) ci.run(c, slice);

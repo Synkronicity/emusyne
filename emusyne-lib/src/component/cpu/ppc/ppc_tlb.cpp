@@ -186,7 +186,11 @@ bool core::tlb_translate(u64 vsid, u64 ea, u32 shift, bool fetch, tlb_hit &hit) 
         }
     }
     if (slot == ~0u) return false;
-    shared->tlb_lru[slot / TLB_WAYS] = lru_touch(shared->tlb_lru[slot / TLB_WAYS], slot % TLB_WAYS);
+    // A lookup leaves the pseudo-LRU alone: only a commit moves it. The hardware moves it on a TLB
+    // lookup, which follows an ERAT miss (not modelled), not every access; the cached interpreter's
+    // window accesses and in-block fetches look nothing up, so a per-lookup touch would make the
+    // replacement hint, and so which way the hypervisor's reload evicts, differ between it and the
+    // plain interpreter (decided 2026-12-03, the agreed accuracy for speed).
     const tlb_entry &e = shared->tlb[slot];
     const u64 page = 1ull << e.shift;
     hit.page_bytes = page;

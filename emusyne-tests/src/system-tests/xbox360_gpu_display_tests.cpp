@@ -67,16 +67,18 @@ int main() {
     check(line_at(g, at_line(0)) == (525 - 38) * 720 / 480, "on through the blank");
 
     // The line compare: the kernel's 676-677 (+0x6538) with its interrupt enabled (INT_MASK bit 4),
-    // ticked each sixteenth of a frame: once a frame, acknowledged through +0x653C bit 4.
+    // ticked each sixteenth of a frame: once a frame, acknowledged through +0x653C bit 4. Time only
+    // runs forward: the reads above left the clock at a frame's first cycle, so the ticks start a
+    // frame on.
     static int raised = 0;
     g.graphics_interrupt = [](void *, char *, size_t) { ++raised; return true; };
     check(g.write(0x6538, std::byteswap(0x02a502a4u), why, sizeof why), "the line compare is written");
     check(g.write(0x6540, std::byteswap(0x10u), why, sizeof why), "the line compare's interrupt is enabled");
-    for (u64 t = 0; t <= 3 * FRAME; t += FRAME / 16) g.tick(t, why, sizeof why);
+    for (u64 t = FRAME; t <= 4 * FRAME; t += FRAME / 16) g.tick(t, why, sizeof why);
     check(raised == 3, "the line compare raises the graphics interrupt once a frame");
-    check(g.read(0x653c, v, 0, why, sizeof why) && (std::byteswap(v) & 1), "D1MODE_VLINE_STATUS bit 0 once it has passed");
-    check(g.read(0x6544, v, 0, why, sizeof why) && (std::byteswap(v) & 0x10000), "the summary's bit 16");
-    check(g.write(0x653c, std::byteswap(0x10u), why, sizeof why) && g.read(0x653c, v, 0, why, sizeof why) && !(std::byteswap(v) & 1),
+    check(g.read(0x653c, v, 4 * FRAME, why, sizeof why) && (std::byteswap(v) & 1), "D1MODE_VLINE_STATUS bit 0 once it has passed");
+    check(g.read(0x6544, v, 4 * FRAME, why, sizeof why) && (std::byteswap(v) & 0x10000), "the summary's bit 16");
+    check(g.write(0x653c, std::byteswap(0x10u), why, sizeof why) && g.read(0x653c, v, 4 * FRAME, why, sizeof why) && !(std::byteswap(v) & 1),
           "bit 4 written acknowledges it");
 
     if (failures) {
