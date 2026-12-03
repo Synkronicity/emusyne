@@ -3656,10 +3656,6 @@ void imgui_emusyne_app::emu_thread_produce()
     if (!replaying) {
         fsys->update_rtc(mt_ff.load(std::memory_order_relaxed) != 0); // live: RTC feed on THIS thread (the core consumes it here)
     }
-    if (fsys->sys) { // fast forward for a system whose time is the host's (the Xbox in HLE timing)
-        const int ff = mt_ff.load(std::memory_order_relaxed);
-        fsys->sys->set_speed(ff > 0 ? static_cast<u32>(ff) : 100u);
-    }
     if (benchmark_mode && bench_spec.switch_at && bench_mcyc.size() == bench_spec.switch_at)
         benchmark_switch_options();
     u64 adv_t0 = SDL_GetTicksNS();
@@ -15828,7 +15824,9 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // (detected by the fsys pointer change, handled at the top of
         //  this block — just zero the statics defensively here too)
         u32 ff_speed    = (u32)settings.effective_ff_speed(core_key);
-        bool ff_held    = !suppress_kbd_hotkeys && settings.get_hotkey("fast_forward").is_held();
+        // No fast forward for a system whose time is the host's (the Xbox in HLE timing).
+        const bool ff_allowed = !fsys->sys || fsys->sys->can_fast_forward();
+        bool ff_held    = ff_allowed && !suppress_kbd_hotkeys && settings.get_hotkey("fast_forward").is_held();
         u32 frame_multi = ff_held ? (ff_speed / 100u) : 1u;
 
         // Feed the RTC PIO this frame's wall-clock and apply boot/fast-forward (re)seeding before
@@ -15845,8 +15843,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         if (gui_mt && emu_thread.running())
             emu_thread.set_paused(fsys->run_state != FSS_play || (menu_open && !benchmark_mode));
         if (gui_mt) {
-            // The speed in percent while held (a system whose time is the host's runs that much faster), else 0.
-            int ff_now = (!suppress_kbd_hotkeys && settings.get_hotkey("fast_forward").is_held()) ? (int)ff_speed : 0;
+            int ff_now = (ff_allowed && !suppress_kbd_hotkeys && settings.get_hotkey("fast_forward").is_held()) ? 1 : 0;
             if (!ff_now && mt_ff.load(std::memory_order_relaxed) && fsys) fsys->end_fastforward();
             mt_ff.store(ff_now, std::memory_order_relaxed);
         }

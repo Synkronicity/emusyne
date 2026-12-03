@@ -111,6 +111,7 @@ void core::configure_timing(const system_config &config) {
     cpu.dynamic_count_cycles = dynamic.count_cycles;
     if (config.xbox_dynamic && !lockstep) {
         dynamic.enabled = true;
+        real_time_clock.store(true, std::memory_order_relaxed);
         dynamic.paced = config.xbox_dynamic_paced;
         cpu.dynamic_timing = true;
         cpu.dynamic_paced = dynamic.paced;
@@ -598,7 +599,6 @@ u32 core::finish_frame() {
         gpu.host.same_state_serial = 0;
     }
     dynamic_resume();
-    if (dynamic.enabled && dynamic.live && dynamic.clock.rate_percent != speed_percent) apply_speed();
     auto &display = pios.display.display;
     if (dynamic.enabled) {
         run_cycles(frame_cycles);

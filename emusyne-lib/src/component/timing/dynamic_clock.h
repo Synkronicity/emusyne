@@ -5,8 +5,7 @@
 
 namespace DYNAMIC {
 struct clock {
-    u64 counter_hz{}, board_hz{}, board_frame{}, period_q32{}, base_period_q32{};
-    u32 rate_percent{100};
+    u64 counter_hz{}, board_hz{}, board_frame{}, period_q32{};
     const std::atomic<u64> *display_refresh{}, *display_period{};
     i64 display_offset{};
     u64 anchor_counter{}, anchor_board{}, target_counter{}, target_board{}, segment_end_board{};
@@ -26,9 +25,7 @@ struct clock {
         counter_hz = host_hz;
         board_hz = board_ticks_hz;
         board_frame = frame_board_ticks;
-        period_q32 = base_period_q32 =
-            static_cast<u64>((static_cast<unsigned __int128>(host_hz) * frame_hz_den << 32) / frame_hz_num);
-        rate_percent = 100;
+        period_q32 = static_cast<u64>((static_cast<unsigned __int128>(host_hz) * frame_hz_den << 32) / frame_hz_num);
         stall_limit = host_hz / 1000;
         compile_allowance = host_hz / 4000;
         compile_budget = host_hz / 250;
@@ -40,16 +37,6 @@ struct clock {
 
     [[nodiscard]] u64 nominal_board(u64 c) const {
         return static_cast<u64>((static_cast<unsigned __int128>(c) * board_frame << 32) / period_q32);
-    }
-
-    // Fast forward: from now on, a frame comes due every 100 / percent of the nominal period, the clock anchored
-    // afresh at board (the board time now). A frame shorter than the display's no longer meets its refreshes
-    // (boundary_counter keeps to the nominal times then).
-    void set_rate(u64 now, u64 board, u32 percent) {
-        if (!percent || percent == rate_percent) return;
-        rate_percent = percent;
-        period_q32 = std::max<u64>(1, static_cast<u64>(static_cast<unsigned __int128>(base_period_q32) * 100 / percent));
-        if (anchored) anchor(now, board);
     }
 
     [[nodiscard]] u64 due_counter(u64 b) const { return epoch_counter + nominal_counter(b - epoch_board); }

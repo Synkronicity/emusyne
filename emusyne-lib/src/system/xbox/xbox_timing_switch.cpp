@@ -50,6 +50,7 @@ bool core::enter_dynamic_timing(bool paced) {
     DYNAMIC::enter_dynamic(dynamic, dynamic.clock, cpu, paced,
                            DYNAMIC::board_tsc(master_cycles, timing_hz, cpu_tick_hz / 100));
     dynamic.enabled = true;
+    real_time_clock.store(true, std::memory_order_relaxed);
     dynamic.live = dynamic.slice_active = false;
     gpu.hand_over_by_progress = true;
     apply_fence_policy();
@@ -84,6 +85,7 @@ void core::leave_dynamic_timing() {
     cpu_ticks = dynamic.cpu_cycles;
     cpu_clock.rebase(master_cycles, cpu_ticks);
     dynamic.enabled = dynamic.live = dynamic.slice_active = false;
+    real_time_clock.store(false, std::memory_order_relaxed);
     frame_event_at = master_cycles + frame_cycles;
     gpu.hand_over_by_progress = false;
     if (host_call)

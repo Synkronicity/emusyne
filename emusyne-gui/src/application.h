@@ -588,7 +588,7 @@ struct imgui_emusyne_app {
     std::atomic<unsigned long long> mt_emu_ns{0};              // last worker advance_time wall (feeds perf_emu_ms)
     std::atomic<unsigned long long> mt_run_total_ns{0};        // every worker advance_time's wall, summed (per-frame costs)
     std::atomic<bool> mt_replay_done{false};                   // emu thread exhausted the replay (benchmark finalize signal)
-    std::atomic<int> mt_ff{0};                                 // GUI-published fast-forward speed in percent, 0 when not held (emu pacer skips its sleep while held)
+    std::atomic<int> mt_ff{0};                                 // GUI-published fast-forward (emu pacer skips its sleep while held)
     std::atomic<bool> mt_reset_requested{false};               // GUI-published chassis reset: the worker resets between frames
     std::atomic<bool> mt_in_advance{false};                    // callback dispatch: true only while the worker owns advance_time()
     // GUI writes live physical HID state; the PC worker latches it only at finish_frame. Replay input is
