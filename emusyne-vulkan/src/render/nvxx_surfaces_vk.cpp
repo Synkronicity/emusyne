@@ -1331,10 +1331,13 @@ void NVxx_renderer::render_scale_now() {
     }
     submit_and_wait(command);
     for (gpu_surface &was : old) destroy_surface(was);
+    // Depth targets keep their depths and stencil too: a game may draw a buffer once and only read it after (Links
+    // 2004 draws its shadow map at a hole's start and samples it all through the hole).
+    std::vector<std::pair<depth_target, depth_target *>> carried;
     for (auto &[key, depth] : depth_targets) {
         if (!depth.image) continue;
         const depth_target was = depth;
-        destroy_depth(depth);
+        depth = {};
         depth.zeta_offset = was.zeta_offset;
         depth.zeta_pitch = was.zeta_pitch;
         depth.z24 = was.z24;
@@ -1343,8 +1346,66 @@ void NVxx_renderer::render_scale_now() {
         depth.width = was.width;
         depth.height = was.height;
         depth.written = was.written;
-        make_depth_image(depth);
+        if (!make_depth_image(depth)) {
+            depth = was;
+            continue;
+        }
+        carried.emplace_back(was, &depth);
     }
+    if (carried.empty()) return;
+    VkFormatProperties properties{};
+    vkGetPhysicalDeviceFormatProperties(ctx->phys, VK_FORMAT_D32_SFLOAT_S8_UINT, &properties);
+    constexpr VkFormatFeatureFlags blit_both = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    const bool blits = (properties.optimalTilingFeatures & blit_both) == blit_both;
+    std::vector<gpu_surface> words;
+    VkCommandBuffer carry = begin_command();
+    for (auto &[was, depth] : carried) {
+        const VkImageAspectFlags both = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+        const VkOffset3D from{static_cast<i32>(scaled(was.width, was.sixths)), static_cast<i32>(scaled(was.height, was.sixths)), 1};
+        const VkOffset3D to{static_cast<i32>(scaled(depth->width, depth->sixths)),
+                            static_cast<i32>(scaled(depth->height, depth->sixths)), 1};
+        if (blits) {
+            // Depths are blitted nearest (the one filter a depth format blits with).
+            image_barrier(carry, was.image, both, was.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            image_barrier(carry, depth->image, both, depth->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkImageBlit blit{};
+            blit.srcSubresource = blit.dstSubresource = {both, 0, 0, eye_layers()};
+            blit.srcOffsets[1] = from;
+            blit.dstOffsets[1] = to;
+            vkCmdBlitImage(carry, was.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, depth->image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+            continue;
+        }
+        // Else through its Z24S8 words: drawn into a colour image at the old scale, scaled nearest (words are not
+        // to be filtered), and drawn into the new image as a zeta buffer's colour image is.
+        gpu_surface &old_words = words.emplace_back(), &new_words = words.emplace_back();
+        if (!make_color_image(old_words, was.width, was.height, was.sixths) ||
+            !make_color_image(new_words, depth->width, depth->height, depth->sixths))
+            continue;
+        depth_target source = was;
+        if (!draw_zeta_words(carry, source, old_words.color, old_words.color_layout, old_words.color_view,
+                             {static_cast<u32>(from.x), static_cast<u32>(from.y)}, true, false, 0, 0))
+            continue;
+        image_barrier(carry, old_words.color, VK_IMAGE_ASPECT_COLOR_BIT, old_words.color_layout,
+                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        image_barrier(carry, new_words.color, VK_IMAGE_ASPECT_COLOR_BIT, new_words.color_layout,
+                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageBlit blit{};
+        blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, eye_layers()};
+        blit.srcOffsets[1] = from;
+        blit.dstOffsets[1] = to;
+        vkCmdBlitImage(carry, old_words.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, new_words.color,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+        new_words.channels = 0x01010101u;
+        new_words.drawn = was.written;
+        colour_as_zeta(carry, *depth, new_words);
+    }
+    submit_and_wait(carry);
+    for (auto &[was, depth] : carried) {
+        depth_target gone = was;
+        destroy_depth(gone);
+    }
+    for (gpu_surface &surface : words) destroy_surface(surface);
 }
 
 bool NVxx_renderer::make_resolve_image(gpu_surface &surface) {
