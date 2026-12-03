@@ -55,6 +55,11 @@ struct core {
     bool (*flush_at)(void *context){};
     void *io_context{};
     u32 cyls{}, heads{}, spt{};
+    // IDENTIFY's strings, as many characters as their fields (space-padded): serial 20, firmware
+    // revision 8, model 40. A machine whose software checks them sets its own.
+    const char *identity_serial{"EMU00000000000000000"};
+    const char *identity_firmware{"1.0     "};
+    const char *identity_model{"EMUSYNE HARD DISK                       "};
 
     // task-file registers
     u8 features{}, error{}, sec_count{}, lba0{}, lba1{}, lba2{}, drvhead{}, status{0x50}, devctl{};

@@ -16,6 +16,7 @@
 #include "component/usb/ohci.h"
 #include "helpers/int.h"
 #include "helpers/physical_io.h"
+#include "helpers/simplebuf.h"
 #include "helpers/sys_interface.h"
 #include "xbox360_audio.h"
 #include "xbox360_bar_registers.h"
@@ -237,6 +238,9 @@ struct core final : jsm_system {
     // The controller security method's challenge rounds hooked to pass (xbox360.cpp, hook_controller_security).
     void hook_controller_security();
     bool controller_security_hooked{};
+    // The hard drive security sector's signature check hooked to pass (xbox360.cpp, hook_hdd_security).
+    void hook_hdd_security();
+    bool hdd_security_hooked{};
     ::USB::OHCI::memory ohci_memory();
     bool ohci_bus_master(u32 which) const;
     void ohci_interrupt(u32 which);
@@ -246,7 +250,11 @@ struct core final : jsm_system {
     bool stop_reported{};
     bool io_described{};
 
-    struct { physical_io_device chassis{}, display{}; } pios;
+    struct { physical_io_device chassis{}, display{}, hard_disk{}; } pios;
+    // The hard disk's image, mapped (xbox360_hdd.cpp), and what the drive is to report.
+    simplebuf8 hdd_mapping{};
+    bool attach_hard_disk(read_file_buf &file);
+    void detach_hard_disk();
 
     // jsm_system
     u32 finish_frame() override;

@@ -87,6 +87,18 @@ void core::describe_io() {
     auto &reset_button = pios.chassis.chassis.digital_buttons.emplace_back();
     std::snprintf(reset_button.name, sizeof reset_button.name, "Reset");
     reset_button.common_id = DBCID_ch_reset;
+    // The hard disk: a raw image of the drive (xbox360_hdd.cpp).
+    pios.hard_disk.init(HID_DISC_DRIVE, true, true, true, false);
+    pios.hard_disk.disc_drive.mechanism = DDM_generic_attach;
+    pios.hard_disk.disc_drive.insert_disc = [](jsm_system *system, physical_io_device &device, multi_file_set &files) {
+        auto &machine = *static_cast<core *>(system);
+        device.disc_drive.media_present = !files.files.empty() && machine.attach_hard_disk(files.files.front());
+    };
+    pios.hard_disk.disc_drive.remove_disc = [](jsm_system *system) {
+        auto &machine = *static_cast<core *>(system);
+        machine.detach_hard_disk();
+        machine.pios.hard_disk.disc_drive.media_present = false;
+    };
     pios.display.init(HID_DISPLAY, true, true, false, true);
     auto &display = pios.display.display;
     display.kind = jsm::CRT;
@@ -223,6 +235,7 @@ void core::reset() {
     xex_key_seeded = false;
     edram_crc_hooked = false;
     controller_security_hooked = false;
+    hdd_security_hooked = false;
     pc_sample_from = test_env("XBOX360_PC_SAMPLE") ? std::strtoull(test_env("XBOX360_PC_SAMPLE"), nullptr, 0) : 0;
     stop_at = test_env("XBOX360_STOP_AT") ? std::strtoull(test_env("XBOX360_STOP_AT"), nullptr, 0) : 0;
     // XBOX360_NO_PARK=1: threads in the idle loop spin through their slices, as before parking.
@@ -657,6 +670,7 @@ void core::run_cpu(u64 budget) {
             seed_retail_xex_key();
             hook_edram_crc_compare();
             hook_controller_security();
+            hook_hdd_security();
             // A command processor ring held by a WAIT_REG_MEM tries again.
             char why[200];
             if (!xenos_gpu.tick(machine_cycles, why, sizeof why)) {
@@ -947,6 +961,28 @@ void core::hook_controller_security() {
     report_unmodelled("xbox360 kernel",
                       "the controller security method's challenge rounds (1888: 0x800A8C3C) hooked to pass after the "
                       "identification block: no controller key (the owner's decision)");
+}
+
+// The hard drive's security sector check (1888: SataDiskAuthenticateDevice, 0x800DD7C0): after it
+// has read sector 16, matched its serial, firmware and model to the drive's IDENTIFY strings and
+// checked its sector count, the kernel hashes it and verifies Microsoft's RSA signature over it.
+// Hooked from there (0x800DD874) to the success path (0x800DD920: the logo hash kept, the drive's
+// next request, the count returned): an emulated drive's sector carries no signature (the owner's
+// decision, 2026-12-03, as with the controllers).
+void core::hook_hdd_security() {
+    static constexpr u32 AT = 0xdd874;
+    static constexpr std::array<u32, 4> EXPECTED{0x2b1f015c, 0x419a00f4, 0x39400014, 0x39210060}; // from AT - 8
+    static constexpr u32 B_TO_SUCCESS = 0x48000000u | (0xdd920 - AT);
+    if (hdd_security_hooked || !ram) return;
+    const auto word = [&](u32 at) { return u32{ram[at]} << 24 | u32{ram[at + 1]} << 16 | u32{ram[at + 2]} << 8 | ram[at + 3]; };
+    for (u32 i = 0; i < EXPECTED.size(); ++i)
+        if (word(AT - 8 + 4 * i) != EXPECTED[i]) return;
+    for (u32 i = 0; i < 4; ++i) ram[AT + i] = static_cast<u8>(B_TO_SUCCESS >> (24 - 8 * i));
+    ci.invalidate_page(AT >> 12);
+    if (ram_in_layer) PPC::host_mmu::invalidate_code(AT >> 12);
+    hdd_security_hooked = true;
+    report_unmodelled("xbox360 kernel", "the hard drive security sector's signature check (1888: 0x800DD874) hooked to "
+                                        "pass after its strings and sector count match: no signature (the owner's decision)");
 }
 
 // The graphics interrupt (the display's vertical blank): the Xenos bridge's graphics routing

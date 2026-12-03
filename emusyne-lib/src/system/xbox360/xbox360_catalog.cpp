@@ -48,8 +48,16 @@ CT_PORTS(ports,
     CT_PORT("usb.front.1", "Front USB port 1", "xbox360.usb_port", XBOX360::USB::bind_controller_port),
     CT_PORT("usb.front.2", "Front USB port 2", "xbox360.usb_port", XBOX360::USB::bind_controller_port),
     CT_PORT("usb.rear", "Rear USB port", "xbox360.usb_port", XBOX360::USB::bind_controller_port));
-CT_RESOURCES(resources, CT_FIRMWARE_RESOURCE("firmware", "Xbox 360 firmware"));
+// The hard disk: a raw image of the drive, from sector 0 (the 20 GB launch drive's size for a new one).
+CT_EXTENSIONS(hard_disk_extensions, ".img");
+CT_BLANK_MEDIA_PROFILES(hard_disk_blank_media,
+    CT_SPARSE_BLANK_MEDIA("20g", "20 GB hard drive", ".img", 39070080ull * 512, 512));
+CT_RESOURCES(resources, CT_FIRMWARE_RESOURCE("firmware", "Xbox 360 firmware"),
+    CT_MAPPED_BLOCK_RESOURCE("hard_disk", "Xbox 360 hard drive image", CAP_power_on,
+        hard_disk_extensions, hard_disk_blank_media));
 CT_INTERFACES(interfaces,
+    CT_RESOURCE_INTERFACE("hard_disk_drive", "Hard drive", HID_DISC_DRIVE,
+        CT_BIND(XBOX360::core, pios.hard_disk), "hard_disk"),
     CT_CONTROL_INTERFACE("chassis", "Console controls", HID_CHASSIS,
         CT_BIND(XBOX360::core, pios.chassis), catalog_hid::power_reset_controls),
     CT_INTERFACE("display", "Video output (GPU pending)", HID_DISPLAY, CT_BIND(XBOX360::core, pios.display)));
@@ -94,8 +102,11 @@ CT_OPTIONS(options,
         CT_OPTION_POWER_ON, CT_OPTION_CATEGORY("Dashboard Overrides"),
         CT_OPTION_HELP("This computer's time zone and daylight-saving rules, or the console's own. "
                        "Applies at the next restart.")));
+CT_LAUNCH_RESOURCES(launch_resources,
+    CT_LAUNCH_RESOURCE("hard_disk", "Hard drive", "xbox360.console", "hard_disk"));
 MODES(CT_CORE_MODE("xbox360.lle", "Xbox 360", jsm::systems::XBOX360, "xbox360.console",
-    CT_MODE_IN_DEVELOPMENT, CT_MODE_OPTIONS(options), CT_MODE_FIRMWARE(firmware)));
+    CT_MODE_IN_DEVELOPMENT, CT_MODE_OPTIONS(options), CT_MODE_FIRMWARE(firmware),
+    CT_MODE_LAUNCH_RESOURCES(launch_resources)));
 FAMILY("xbox360", "Microsoft Xbox 360", "Microsoft");
 }
 REGISTER_HARDWARE(xbox360, family, device, usb_contract, xbox360_controller);

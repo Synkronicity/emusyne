@@ -20,9 +20,9 @@ void core::build_identify() {
     w[3] = heads;
     w[5] = 512; // bytes per sector (obsolete field, but Bochs BIOS still reads
     w[6] = spt;
-    put_str(buf + 20, "EMU00000000000000000", 20); // serial (word 10-19)
-    put_str(buf + 46, "1.0     ", 8); // firmware (word 23-26)
-    put_str(buf + 54, "EMUSYNE HARD DISK                       ", 40); // model (word 27-46)
+    put_str(buf + 20, identity_serial, 20); // serial (word 10-19)
+    put_str(buf + 46, identity_firmware, 8); // firmware (word 23-26)
+    put_str(buf + 54, identity_model, 40); // model (word 27-46)
     w[47] = 0x8001; // max sectors per multiple = 1
     w[49] = 0x0200 | (dma_supported ? 0x100 : 0); // LBA supported
     const u32 geometry_total = cyls * heads * spt;
