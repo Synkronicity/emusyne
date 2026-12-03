@@ -11,7 +11,8 @@ namespace host_memory { struct capabilities; struct host; }
 
 namespace el1 {
 const host_memory::capabilities &host_capabilities();
-// This host's table of the host interface (services.h): HVF's, WHP's or KVM's.
+// This host's table of the host interface (services.h): HVF's, WHP's or KVM's; the process host's where
+// none of them is built.
 const host_memory::host &host_table();
 // shot_png: writing a file allocates and frees through the host's malloc zones, whose free walks
 // every zone's own metadata.

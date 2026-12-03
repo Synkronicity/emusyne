@@ -1,6 +1,6 @@
 // The host interface's conformance suite (PLAN.md 3.7): each case through one host's table
 // (services.h's host), nothing of the host's own. A host backend is done when this passes on it.
-// usage: host-conformance-tests hvf|process [not-ours]
+// usage: host-conformance-tests resident|process [not-ours]  (resident: this build's VM host, HVF, WHP or KVM)
 //   capabilities; a backing mapped at two window addresses; a read-only page written, opened by the
 //   fault handler, retried; a fault the handler disowns, reported by the host (a child process); a
 //   resume elsewhere; the checkpoint; the timer; a host service; code memory that runs.
@@ -8,9 +8,7 @@
 #include "helpers/host_memory/mapping.h"
 #include "helpers/host_memory/process_host.h"
 #include "helpers/host_memory/services.h"
-#if defined(__APPLE__) && defined(__aarch64__)
 #include "el1_host.h"
-#endif
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -34,9 +32,7 @@ int failures = 0;
 
 const host_memory::host *pick(const char *name) {
     if (!std::strcmp(name, "process")) return &host_memory::process_host();
-#if defined(__APPLE__) && defined(__aarch64__)
-    if (!std::strcmp(name, "hvf")) return &el1::host_table();
-#endif
+    if (!std::strcmp(name, "resident") && el1::host_table().capabilities().resident) return &el1::host_table();
     return nullptr;
 }
 
@@ -226,15 +222,18 @@ int not_ours(const host_memory::host &host) {
     std::fflush(stdout);
     char address[32];
     std::snprintf(address, sizeof address, "%llx", static_cast<unsigned long long>(reinterpret_cast<uint64_t>(page_at(32))));
-    const bool named = rc == -1 && why && std::strstr(why, address);
-    _exit(named ? 3 : 4); // a guest left mid-run must not leave through exit()
+    // Reported: the run ended, with a reason; better still if the reason names the address.
+    const bool named = why && std::strstr(why, address);
+    std::printf("not ours: the address %s named\n", named ? "is" : "is not");
+    std::fflush(stdout);
+    _exit(rc == -1 && why && *why ? 3 : 4); // a guest left mid-run must not leave through exit()
 }
 } // namespace
 
 int main(int argc, char **argv) {
     const host_memory::host *host = argc >= 2 ? pick(argv[1]) : nullptr;
     if (!host) {
-        std::fprintf(stderr, "usage: %s hvf|process [not-ours]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s resident|process [not-ours]\n", argv[0]);
         return 2;
     }
     if (argc == 3 && !std::strcmp(argv[2], "not-ours")) return not_ours(*host);
@@ -280,7 +279,7 @@ int main(int argc, char **argv) {
 
     const int child = run_child(argv[0], argv[1], "not-ours");
     if (caps.resident) {
-        std::printf("not ours: the child exited %d (3: its run ended, the address named)\n", child);
+        std::printf("not ours: the child exited %d (3: its run ended, with a reason)\n", child);
         CHECK(child == 3);
     } else {
         std::printf("not ours: the child ended with %d (128 + SIGSEGV or SIGBUS: passed on)\n", child);

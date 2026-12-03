@@ -2,9 +2,22 @@
 #include "el1_host.h"
 #include "el1_profile.h"
 #include "helpers/host_memory/services.h"
+#include "host_service_ids.h"
 #include "whp_runtime.h"
+#include "whp_code_memory.h"
 #include "whp_heap_memory.h"
+#include "x86_resident.h"
+#include <array>
 #include <cstdlib>
+#include <span>
+#include <vector>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 namespace el1 {
 bool start_profile(const std::string &, uint32_t, uint32_t) { return false; }
 void stop_profile() {}
@@ -83,14 +96,38 @@ int enter(int (*fn)(void *), void *arg) {
 
 void note_progress() { whp::note_progress(); }
 const char *abandoned_reason() { return whp::abandoned_reason(); }
+
+namespace {
+// The host interface's table, over WHP's own API.
+namespace rt = ::whp;
+constexpr const char *table_name = "whp";
+void *reserve_address_space(size_t bytes) { return VirtualAlloc(nullptr, bytes, MEM_RESERVE, PAGE_NOACCESS); }
+void release_address_space(void *at, size_t) { VirtualFree(at, 0, MEM_RELEASE); }
+// The run loop's word for a fault nothing claimed (pc_whp.cpp's fault_fatal).
+[[noreturn]] void unclaimed(rt::fault_context &) {
+    asm volatile("outb %%al, $0xEA; ud2" ::: "memory");
+    __builtin_unreachable();
+}
+[[noreturn]] void resume(rt::fault_context &saved) { rt::whp_resume_fault_context(&saved); }
+#include "x86_host_table.inc"
+} // namespace
+
+const host_memory::host &host_table() { return table; }
 } // namespace el1
 
 #elif defined(EMUSYNE_HAS_KVM)
 #include "el1_host.h"
 #include "el1_profile.h"
 #include "helpers/host_memory/services.h"
+#include "host_service_ids.h"
 #include "kvm_runtime.h"
+#include "kvm_code_memory.h"
+#include "x86_resident.h"
+#include <array>
 #include <cstdlib>
+#include <span>
+#include <vector>
+#include <sys/mman.h>
 namespace el1 {
 bool start_profile(const std::string &, uint32_t, uint32_t) { return false; }
 void stop_profile() {}
@@ -161,12 +198,34 @@ bool restartable() { return !kvm::initialized(); }
 int enter(int (*fn)(void *), void *arg) { return kvm::enter(fn, arg); }
 void note_progress() {}
 const char *abandoned_reason() { return kvm::abandoned_reason(); }
+
+namespace {
+// The host interface's table, over KVM's own API.
+namespace rt = ::kvm;
+constexpr const char *table_name = "kvm";
+void *reserve_address_space(size_t bytes) {
+    void *at = mmap(nullptr, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    return at == MAP_FAILED ? nullptr : at;
+}
+void release_address_space(void *at, size_t bytes) { munmap(at, bytes); }
+// The run loop's word for a fault nothing claimed, on the saved context's stack (pc_kvm.cpp's
+// fault_fatal): its reason names the address.
+[[noreturn]] void unclaimed(rt::fault_context &saved) {
+    asm volatile("mov %0, %%rsp; out %%al, $0xEB; ud2" ::"r"(&saved) : "memory");
+    __builtin_unreachable();
+}
+[[noreturn]] void resume(rt::fault_context &saved) { rt::kvm_resume_fault_context(&saved); }
+#include "x86_host_table.inc"
+} // namespace
+
+const host_memory::host &host_table() { return table; }
 } // namespace el1
 
 #else
 #include "el1_host.h"
 #include "el1_profile.h"
 #include "helpers/host_memory/process_capabilities.h"
+#include "helpers/host_memory/process_host.h"
 #include <cstdlib>
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -203,6 +262,8 @@ bool set_host_service(host_service, host_service_handler) { return false; }
 int call_host_service(host_service, void *) { return -1; }
 unsigned stage1_va_bits() { return 0; }
 const host_memory::capabilities &host_capabilities() { return host_memory::process_capabilities(); }
+// The process host's table (the layer's): no VM here.
+const host_memory::host &host_table() { return host_memory::process_host(); }
 bool set_tso_memory_model(bool) { return false; }
 bool set_vcpu_count(unsigned count) { return count == 1; }
 extern "C" [[noreturn]] void el1_resume_fault_context(const fault_context *) { std::abort(); }
