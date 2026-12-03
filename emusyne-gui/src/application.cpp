@@ -5302,6 +5302,15 @@ static SDL_Cursor* get_gun_cursor()
     return cur;
 }
 
+// Hides the pointer for this frame and the next. ImGui's SDL backend shows or hides the cursor at the start of every
+// frame from the cursor ImGui last asked for, so hiding it through SDL alone is undone each frame (on Windows the
+// pointer flickers and never goes away); asking ImGui for no cursor keeps the backend hiding it too.
+static void hide_cursor()
+{
+    ImGui::SetMouseCursor(ImGuiMouseCursor_None);
+    SDL_HideCursor();
+}
+
 // SDL's cursor is global and nothing else in the app ever sets it, so a crosshair left in place outlives the
 // light gun: unplug the gun (or just move off the game) and the pointer stays a crosshair everywhere, for the
 // rest of the session. Only touch SDL on a transition, so ImGui keeps managing the cursor the rest of the time.
@@ -16452,7 +16461,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 // or the strip that opens the menu shows.
                 const bool panel = console.in_menu() || show_bios_warning || show_load_error || xbox_disk_choice.open;
                 if ((panel && now - last_move < 2.5) || console.menu_strip_height() > 0.0f) SDL_ShowCursor();
-                else SDL_HideCursor();
+                else hide_cursor();
                 end_frame_ui();
                 return;
             }
@@ -16460,7 +16469,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             perf_overlay(show_ui ? ImGui::GetFrameHeight() : 0.0f); // under the menu bar while it shows
             render_settings_window();
             if (show_ui) { SDL_ShowCursor(); render_main_menu_bar(); }
-            else         { SDL_HideCursor(); }
+            else         { hide_cursor(); }
             if (console.available) console.render_in_game(*this); // the console's menu, over the full GUI
             console.render_paused_notice(*this);
             end_frame_ui();
