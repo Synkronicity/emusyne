@@ -933,7 +933,9 @@ u64 engine::run(core &c, u64 budget) {
             mine.key = key;
             ++stats.contexts;
         }
-        u8 *const aperture = mine.aperture, *const window = mine.window;
+        // The window as the layer has it now: it can move between its views after the selection.
+        if (mine.aperture && m.window) mine.window = m.window(m.opaque);
+        u8 *const aperture = mine.window ? mine.aperture : nullptr, *const window = mine.window;
         if (!aperture || (pc >> 32) || (pc & 3)) {
             if (!step(c, rs)) break;
             continue;
@@ -1073,21 +1075,23 @@ bool engine::window_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     // Anything else: leave the chain at this instruction, which the interpreter then runs. The
     // instructions from it on were counted at the block's entry and did not run.
     // The lookup and the slow counts are shared: under the lock, which is let go before leaving by
-    // the longjmp (no destructor runs there).
+    // the longjmp (no destructor runs there). The block may be one another thread dropped while this
+    // one ran it: it waits in the graveyard until the barrier, and is looked for there too.
     const auto *at = reinterpret_cast<const cell *>(who.cell);
     lock.lock();
-    auto found = by_cells.upper_bound(reinterpret_cast<uintptr_t>(at));
-    if (found == by_cells.begin()) {
+    const auto holds = [&](const block *candidate) {
+        return candidate && at >= candidate->cells.get() && at < candidate->cells.get() + candidate->cell_count;
+    };
+    const block *b = nullptr;
+    if (auto found = by_cells.upper_bound(reinterpret_cast<uintptr_t>(at)); found != by_cells.begin() && holds(std::prev(found)->second))
+        b = std::prev(found)->second;
+    for (size_t g = graveyard.size(); !b && g-- > 0;)
+        if (holds(graveyard[g].get())) b = graveyard[g].get();
+    if (!b) {
         lock.unlock();
         return false;
     }
-    --found;
-    const block *b = found->second;
     const size_t index = static_cast<size_t>(at - b->cells.get());
-    if (index >= b->cell_count) {
-        lock.unlock();
-        return false;
-    }
     const u32 instruction = b->cell_instruction[index];
     {
         // The diagnostic page: the instruction's effective address, from its registers (not yet

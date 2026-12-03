@@ -1362,7 +1362,14 @@ i32 run_game(const run_config &input_config)
         if (cfg.el1) {
             printf("[el1] entering guest for the frame loop\n");
             fflush(stdout);
-            auto tramp = [](void *p) -> i32 { return (*static_cast<decltype(&el1_frame_loop)>(p))(); };
+            auto tramp = [](void *p) -> i32 {
+                const i32 rc = (*static_cast<decltype(&el1_frame_loop)>(p))();
+#if EMUSYNE_HAS_CORE(xbox360)
+                // The 360's CPU workers, if any, leave the VM with the frame loop.
+                el1::leave_x360_workers();
+#endif
+                return rc;
+            };
             g_shots_through_host = true;
             loop_rc = el1::enter(tramp, &el1_frame_loop);
             g_shots_through_host = false;

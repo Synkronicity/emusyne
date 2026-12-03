@@ -189,7 +189,8 @@ bool ensure_common() {
     dladdr(reinterpret_cast<void *>(saved.pc), &symbol_info);
     const char *file = symbol_info.dli_fname && std::strrchr(symbol_info.dli_fname, '/')
         ? std::strrchr(symbol_info.dli_fname, '/') + 1 : "?";
-    std::fprintf(stderr, "[el1-x360] unowned fault address=%llx syndrome=%llx pc=%llx (%s+%#llx in %s)\n",
+    std::fprintf(stderr, "[el1-x360] unowned fault on vCPU %u: address=%llx syndrome=%llx pc=%llx (%s+%#llx in %s)\n",
+                 current_vcpu(),
                  static_cast<unsigned long long>(fault.address),
                  static_cast<unsigned long long>(fault.syndrome),
                  static_cast<unsigned long long>(saved.pc),
@@ -222,6 +223,8 @@ struct worker_hosts {
     int (*worker)(void *, unsigned){};
     void *arg{};
     std::array<std::atomic<unsigned>, WORKERS + 1> vcpu_of{};
+    // Workers whose worker function has returned (each then leaves the VM).
+    std::atomic<unsigned> left{};
 } workers;
 
 bool start_workers(void *, unsigned count, int (*worker)(void *, unsigned), void *arg) {
@@ -253,20 +256,28 @@ void prepare_workers() {
                 if (workers.abandon.load(std::memory_order_acquire)) return;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
-            // Set up outside the VM what the worker would otherwise first set up inside it, where
-            // new memory is not its own: this thread's TLS block (index), its allocator heap and the
-            // exception path (the interpreter raises guest interrupts as C++ exceptions).
+            // Set up outside the VM what the worker would otherwise first set up inside it: this
+            // thread's TLS block (index), its allocator heap and the exception path (the interpreter
+            // raises guest interrupts as C++ exceptions). The heap is the thread's own mimalloc heap
+            // and TLD, from the OS outside the VM's arena: registered with the VM, as the first
+            // thread's are by heap_memory::initialize and the other machines' worker threads'.
             static thread_local unsigned index;
             index = k;
-            std::free(std::malloc(64));
+            std::free(std::malloc(16));
             try {
                 throw 0;
             } catch (int) {
             }
+            if (!heap_memory::register_current_allocations()) {
+                std::fprintf(stderr, "[el1-x360] worker %u: its heap could not be registered with the VM\n", k);
+                return;
+            }
             enter([](void *) -> int {
                 workers.vcpu_of[index].store(current_vcpu(), std::memory_order_release);
                 workers.started.store(true, std::memory_order_release);
-                return workers.worker(workers.arg, index);
+                const int rc = workers.worker(workers.arg, index);
+                workers.left.fetch_add(1, std::memory_order_release);
+                return rc;
             }, nullptr);
         });
     g_cpu_workers.host = &workers;
@@ -278,9 +289,20 @@ void prepare_workers() {
 }
 } // namespace
 
+// From inside the VM, on the machine's own vCPU, before it leaves: the workers asked out and waited
+// for, so every vCPU has left before the VM closes.
+void leave_x360_workers() {
+    if (!g_cpu_workers.start || !workers.go.load() || !g_cpu_workers.stop) return;
+    g_cpu_workers.stop(g_cpu_workers.stop_arg);
+    for (uint64_t n = 0; workers.left.load(std::memory_order_acquire) < WORKERS; ++n)
+        if (n == (1ull << 36)) {
+            std::fprintf(stderr, "[el1-x360] the CPU workers did not leave the VM\n");
+            return;
+        }
+}
+
 void stop_x360_workers() {
     if (!g_cpu_workers.start) return;
-    if (workers.go.load() && g_cpu_workers.stop) g_cpu_workers.stop(g_cpu_workers.stop_arg);
     workers.abandon.store(true, std::memory_order_release);
     for (auto &t : workers.threads)
         if (t.joinable()) t.join();
@@ -336,6 +358,7 @@ void remove_x360_memory() {
 #else
 namespace el1 {
 void stop_x360_workers() {}
+void leave_x360_workers() {}
 bool prepare_x360_memory() { return false; }
 bool install_x360_memory(jsm_system &) { return false; }
 void remove_x360_memory() {}

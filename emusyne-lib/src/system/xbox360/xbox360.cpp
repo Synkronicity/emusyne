@@ -284,8 +284,9 @@ void core::stop_workers() {
     else pool.generation.notify_all();
     for (auto &w : pool.workers) w.join();
     pool.workers.clear();
+    // `quit` stays set: at EL1 nothing is joined here, and a worker that wakes later must still see
+    // it. A new start clears it.
     pool.started = false;
-    pool.quit = false;
 }
 
 // Threaded mode may run: allowed, every thread started (none suspended: the hypervisor's CTRL
@@ -338,6 +339,7 @@ void core::run_parallel(u64 slice, const std::array<bool, 6> &runs) {
     constexpr unsigned WORKERS = THREADS - 1;
     const bool el1 = g_cpu_workers.start != nullptr;
     if (!pool.started) {
+        pool.quit = false;
         if (el1) {
             g_cpu_workers.stop = [](void *arg) { static_cast<core *>(arg)->stop_workers(); };
             g_cpu_workers.stop_arg = this;
@@ -467,14 +469,15 @@ void core::setup_ci() {
                          ((msr & PPC::MSR_IR) ? 2 : 0) | ((msr & PPC::MSR_DR) ? 1 : 0);
         return (static_cast<core *>(opaque)->mapping_changes << 16) | (static_cast<u64>(c.regs.pir) << 8) | bits;
     };
-    m.select = [](void *opaque, u64 key) -> u8 * {
-        auto *self = static_cast<core *>(opaque);
-        return PPC::host_mmu::select_context(key) ? self->layer_aperture : nullptr;
+    // The calling host thread's own context, aperture and window (its vCPU record in the layer): with
+    // the threads on host threads of their own, a machine-wide copy would be another's.
+    m.select = [](void *, u64 key) -> u8 * {
+        return PPC::host_mmu::select_context(key) ? PPC::host_mmu::aperture() : nullptr;
     };
     m.publish = [](void *, u32 ea, u32 physical, void *p) {
         return PPC::host_mmu::publish(PPC::host_mmu::HOT_BANK, ea, physical, p) != nullptr;
     };
-    m.window = [](void *opaque) -> u8 * { return static_cast<core *>(opaque)->layer_window; };
+    m.window = [](void *) -> u8 * { return PPC::host_mmu::window(); };
     // Plain RAM only, and a write only where it would not be reported (a read-only real-mode entry
     // is written with a report, which the interpreter's path makes).
     m.data_page = [](void *opaque, PPC::core &, u64 ea, bool write, u32 &physical) {
