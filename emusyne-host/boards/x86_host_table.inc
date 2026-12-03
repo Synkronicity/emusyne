@@ -16,16 +16,24 @@ void *reserve(size_t bytes) {
     return nullptr;
 }
 
+// In the image, not the heap: the guest reads it from inside the VM, which sees no host heap the runtime
+// did not register (as the x86 board's adapter keeps its own).
 struct mappings_state {
-    std::vector<x86_resident::file_span> files;
+    std::array<x86_resident::file_span, 8> files{};
+    size_t files_used{};
     bool add_file(const x86_resident::file_span &f) {
-        std::erase_if(files, [&](const x86_resident::file_span &old) {
-            return old.fd == f.fd && old.offset < f.offset + f.bytes && f.offset < old.offset + old.bytes;
-        });
-        files.push_back(f);
+        size_t kept = 0;
+        for (size_t n = 0; n < files_used; n++) {
+            const auto &old = files[n];
+            if (!(old.fd == f.fd && old.offset < f.offset + f.bytes && f.offset < old.offset + old.bytes))
+                files[kept++] = old;
+        }
+        files_used = kept;
+        if (files_used == files.size()) return false;
+        files[files_used++] = f;
         return true;
     }
-    std::span<const x86_resident::file_span> file_list() const { return files; }
+    std::span<const x86_resident::file_span> file_list() const { return {files.data(), files_used}; }
     uint8_t *alias_pool{};
     std::array<x86_resident::alias_span, x86_resident::alias_capacity> aliases{};
     size_t aliases_used{};
