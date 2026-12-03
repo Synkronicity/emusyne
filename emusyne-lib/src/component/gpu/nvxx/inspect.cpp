@@ -364,6 +364,8 @@ std::string describe(const graphics::render_command &command, u32 program_id, u3
     if (program_id) appendf(out, " (program #%u)", program_id);
     if (constants_id) appendf(out, " constants #%u", constants_id);
     appendf(out, "\n");
+    // The fixed function's lighting, which decides a vertex's colors.
+    if (!draw.execution_mode) out += fixed_function(draw);
     appendf(out, "depth: test %u %s write %u%s%s clip %.9g..%.9g", rs.depth_test_enable, compare(rs.depth_func), rs.depth_mask,
             rs.w_buffer ? " w-buffer" : "", rs.depth_clamp ? " clamp" : "", as_float(draw.clip_min), as_float(draw.clip_max));
     if (rs.offset_fill || rs.offset_line || rs.offset_point)
