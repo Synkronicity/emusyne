@@ -300,12 +300,13 @@ core::method_outcome core::draw_method(u32 method, u32 parameter) {
                 const u32 type = vertex_array.format & 0xf, count = (vertex_array.format >> 4) & 0xf;
                 if (!count) continue;
                 const u32 size = (type == 0 || type == 4) ? 1 : ((type == 1 || type == 5) ? 2 : 4);
-                offset = (offset + size - 1) & ~(size - 1);
+                // Each attribute fills whole dwords, as the pushbuffer is dwords: an S32K x1 takes four bytes
+                // (Murakumo's sparks: three floats, three floats and one, 28 bytes a vertex; at 26 every vertex after
+                // the first read two bytes late).
                 attribute_offset[a] = offset;
                 attribute_bytes[a] = size;
                 attribute_count[a] = count;
-                offset += size * count;
-                offset = (offset + size - 1) & ~(size - 1);
+                offset += (size * count + 3) & ~3u;
             }
             const u32 vertex_bytes = offset;
             const u8 *bytes = reinterpret_cast<const u8 *>(pgraph.inline_array.data());

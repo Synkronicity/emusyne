@@ -1308,6 +1308,32 @@ void indexed_records(const NVxx::chip &model) {
     d = b.gpu.host.render_commands.size() == 1 ? std::get_if<NVxx::graphics::draw_capture_t>(&b.gpu.host.render_commands[0])
                                                : nullptr;
     require(d && d->count == 4, model.name, "a position written before the BEGIN leaves an inline-array quad its four vertices");
+    // Inline attributes fill whole dwords: an S32K x1 after a position takes a dword of its own (Murakumo's sparks,
+    // whose vertex is 28 bytes, the index's dword holding a float of which the S32K reads the low half).
+    b.gpu.host.render_commands.clear();
+    for (u32 a = 0; a < 16; ++a) b.gpu.pgraph_method(0, 0x1760 + 4 * a, 0x02);
+    b.gpu.pgraph_method(0, 0x1760, 16u << 8 | 3u << 4 | 2u); // v0: three floats
+    b.gpu.pgraph_method(0, 0x1768, 16u << 8 | 1u << 4 | 5u); // v2: one S32K
+    b.gpu.pgraph_method(0, 0x17fc, 5);
+    for (u32 n = 0; n < 3; ++n) {
+        for (u32 c = 0; c < 3; ++c) {
+            const float value = float(n * (c + 1));
+            u32 word;
+            std::memcpy(&word, &value, 4);
+            b.gpu.pgraph_method(0, 0x1818, word);
+        }
+        b.gpu.pgraph_method(0, 0x1818, 0x41600000u | n);
+    }
+    b.gpu.pgraph_method(0, 0x17fc, 0);
+    d = b.gpu.host.render_commands.size() == 1 ? std::get_if<NVxx::graphics::draw_capture_t>(&b.gpu.host.render_commands[0])
+                                               : nullptr;
+    bool padded = d && d->count == 3 && d->slot[0] >= 0 && d->slot[2] >= 0;
+    for (u32 n = 0; padded && n < 3; ++n) {
+        const auto &position = d->vertices[static_cast<size_t>(n) * d->stride + static_cast<u32>(d->slot[0])];
+        const auto &index = d->vertices[static_cast<size_t>(n) * d->stride + static_cast<u32>(d->slot[2])];
+        padded = position[0] == float(n) && position[1] == float(2 * n) && position[2] == float(3 * n) && index[0] == float(n);
+    }
+    require(padded, model.name, "an inline array's S32K x1 takes a whole dword");
 }
 
 // Indexed draws of one state, one after another, are one command (merge_draw), a part each, each
