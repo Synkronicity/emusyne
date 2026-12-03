@@ -6,6 +6,7 @@
 #include "helpers/report_unmodelled.h"
 #include "helpers/work_pool.h"
 #include "helpers/test_env.h"
+#include "component/gpu/nvxx/texture/format.h"
 
 #ifdef JSM_VULKAN
 #include <algorithm>
@@ -1228,8 +1229,9 @@ static void report_unmodelled_draw(const NVxx::graphics::draw_capture_t &draw) {
 
 namespace {
 // SPEC_ALPHA_TEST, in params[15]: the alpha test (bits 8:0), and whether a stage has a LOD bias the shader adds, the
-// blend equation is a signed one, and CONTROL0's COLOR_SPACE_CONVERT turns the output into RGB.
-constexpr u32 biased_bit = 1u << 9, signed_bit = 1u << 10, color_space_bit = 1u << 11;
+// blend equation is a signed one, CONTROL0's COLOR_SPACE_CONVERT turns the output into RGB, and a stage reads a linear
+// texture through the nearest filter (its coordinates snapped to the card's 1/256 texel).
+constexpr u32 biased_bit = 1u << 9, signed_bit = 1u << 10, color_space_bit = 1u << 11, snap_bit = 1u << 12;
 }
 
 NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
@@ -1287,6 +1289,9 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
                 state.window[17] |= tests << (stage * 4);
         }
         const u32 color = (tex.format >> 8) & 0xff;
+        // A linear texture filters with its MAG filter at any footprint; nearest picks a texel from a coordinate an
+        // interpolation can leave a hair either side of a texel edge the card's 1/256 steps land on.
+        if (NVxx::linear_format(color) && (tex.filter >> 24 & 0xf) == 1) state.params[15] |= snap_bit;
         state.color_key[stage] = raster.color_key[stage];
         state.color_key[4 + stage] = color == 0x03 || color == 0x07 || color == 0x1c || color == 0x1e ? 0x00ffffffu : ~0u;
         // CLAMP_TO_BORDER (address mode 4) to BORDER_COLOR (BORDER_SOURCE, format bit 3, set).
@@ -1524,21 +1529,23 @@ VkPipeline NVxx_renderer::get_pipeline(const NVxx::graphics::render_state_t &sta
         }
     }
     if (reads) *reads = blends_in_shader(blend);
-    return get_generic_pipeline(state, assembly, blend, fragment && fragment->words[41] & biased_bit);
+    return get_generic_pipeline(state, assembly, blend, fragment ? fragment->words[41] & (biased_bit | snap_bit) : 0);
 }
 
 VkPipeline NVxx_renderer::get_generic_pipeline(const NVxx::graphics::render_state_t &state, topology assembly,
-                                               NVxx::target_blend blend, bool biased) {
+                                               NVxx::target_blend blend, u32 features) {
+    const bool biased = features & biased_bit;
     adopt_prebuild();
-    // The fixed set has no color space conversion: a draw with it (a movie) builds its generic pipeline.
-    if (fixed && !state.color_space_convert) return fixed_pipeline(fixed_index(state, assembly, writing_of(state, blend), biased));
+    // The fixed set has no color space conversion or snapped coordinates: a draw with either (a movie, a nearest
+    // linear texture) builds its generic pipeline.
+    if (fixed && !state.color_space_convert && !(features & snap_bit)) return fixed_pipeline(fixed_index(state, assembly, writing_of(state, blend), biased));
     const u64 key = generic_key(state, assembly, blend) ^
-                    static_cast<u64>((state.blend_equation & signed_equation) | (biased ? biased_bit : 0) |
+                    static_cast<u64>((state.blend_equation & signed_equation) | features |
                                      (state.color_space_convert ? color_space_bit : 0)) << 16;
     if (const auto found = pipelines.find(key); found != pipelines.end()) return found->second;
     const timed_ns building{generic_pipeline_ns};
     generic_pipeline_count.add(1);
-    const VkPipeline generic = build_pipeline(state, assembly, nullptr, blend, false, biased);
+    const VkPipeline generic = build_pipeline(state, assembly, nullptr, blend, false, features);
     if (generic) pipelines.emplace(key, generic);
     return generic;
 }
@@ -1572,7 +1579,7 @@ void NVxx_renderer::build_fixed(u32 index) {
     else state.depth_replace = (index >> 2) & 1;
     state.blend_equation = (index >> 1) & 1 ? 0xf005 : 0x8006;
     const VkPipeline pipeline = build_pipeline(state, static_cast<topology>(index / 16), nullptr, NVxx::target_blend::none, false,
-                                               index & 1);
+                                               index & 1 ? biased_bit : 0);
     {
         std::lock_guard guard(set.lock);
         set.pipelines[index] = pipeline;
@@ -1823,7 +1830,7 @@ void NVxx_renderer::stop_compiler() {
 }
 
 VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &state, topology assembly,
-                                         const fragment_words *fragment, NVxx::target_blend target, bool blender, bool biased) {
+                                         const fragment_words *fragment, NVxx::target_blend target, bool blender, u32 extra) {
     VkPipelineShaderStageCreateInfo shaders[2]{};
     shaders[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     shaders[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -1872,7 +1879,7 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
                     shaders[1].module = trimmed;
                     shaders[1].pSpecializationInfo = nullptr;
                 }
-    } else if (const u32 features = (state.blend_equation & signed_equation ? signed_bit : 0) | (biased ? biased_bit : 0) |
+    } else if (const u32 features = (state.blend_equation & signed_equation ? signed_bit : 0) | extra |
                                     (state.color_space_convert ? color_space_bit : 0)) {
         // A pipeline for any draw stands in for a draw's own until that is built.
         constants[0] = features;

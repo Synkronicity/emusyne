@@ -261,7 +261,7 @@ private:
     static fragment_words fragment_words_of(const draw_state_gpu &state);
     static void add_lod_biases(draw_state_gpu &state, const NVxx::graphics::draw_capture_t &draw);
     VkPipeline get_generic_pipeline(const NVxx::graphics::render_state_t &state, topology assembly, NVxx::target_blend blend,
-                                    bool biased);
+                                    u32 features);
     VkPipeline get_pipeline(const NVxx::graphics::render_state_t &state, topology assembly,
                             const fragment_words *fragment = nullptr,
                             NVxx::target_blend blend = NVxx::target_blend::none, bool *reads = nullptr,
@@ -294,7 +294,7 @@ private:
     void adopt_prebuild();
     VkPipeline build_pipeline(const NVxx::graphics::render_state_t &state, topology assembly,
                               const fragment_words *fragment, NVxx::target_blend target, bool blender = false,
-                              bool biased = false);
+                              u32 extra = 0);
     struct specialized_key {
         u64 state{};
         fragment_words fragment{};

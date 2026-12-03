@@ -124,7 +124,7 @@ void STAGE(texture_stage)(STAGE_ONLY) {
             uv=mix(uv,c,vec2(own));
         }
     }
-    if(linear)uv/=size;
+    if(linear)uv=(snapped()?round(uv*256.0)/256.0:uv)/size;
     STAGE_CONST uint in_stage=s<2u?0u:((stage_inputs()>>(16u+(s-2u)*4u))&15u);
     vec4 in_texel=vec4(0);
     if(s>0u&&in_stage<s)in_texel=texel(in_stage);
@@ -188,13 +188,13 @@ void STAGE(texture_stage)(STAGE_ONLY) {
         uint in_signed=signed_channels(in_stage);
         float du=(in_signed&4u)!=0u?in_texel.b:sign3(in_texel.b),dv=(in_signed&2u)!=0u?in_texel.g:sign3(in_texel.g);
         vec2 buv=p.xy+bump*vec2(du,dv);
-        if(linear)buv/=size;
+        if(linear)buv=(snapped()?round(buv*256.0)/256.0:buv)/size;
         if(volume)t[s]=STAGE(fetch_volume)(PASS_AND vec3(buv,p.z));else t[s]=STAGE(sample_stage)(PASS_AND buv,0.0);
         if(mode==7u)t[s].rgb*=in_texel.r*shader_float(b+4u)+shader_float(b+5u);
     } else if(mode==8u)t[s]=vec4(0); // BRDF
     else if(mode==9u&&s>0u){
         // DOT_ST: the previous stage's dot product and this stage's address a 2D texture.
-        dots[s]=dot(p.xyz,dot_in);vec2 c=vec2(dots[STAGE_BEFORE],dots[s]);if(linear)c/=size;
+        dots[s]=dot(p.xyz,dot_in);vec2 c=vec2(dots[STAGE_BEFORE],dots[s]);if(linear)c=(snapped()?round(c*256.0)/256.0:c)/size;
         t[s]=STAGE(sample_stage)(PASS_AND c,0.0);
     } else if(mode==10u){dots[s]=dot(p.xyz,dot_in);t[s]=vec4(0);} // DOT_ZW: the depth
     else if(mode==11u&&s==2u){
@@ -225,7 +225,7 @@ void STAGE(texture_stage)(STAGE_ONLY) {
         if(mode==14u){
             if(cube)t[s]=STAGE(fetch_cube)(PASS_AND c);else t[s]=STAGE(sample_stage)(PASS_AND cube_coord(c).xy,0.0);
         } else if(volume)t[s]=STAGE(fetch_volume)(PASS_AND c);
-        else {vec2 c2=c.xy;if(linear)c2/=size;t[s]=STAGE(sample_stage)(PASS_AND c2,0.0);}
+        else {vec2 c2=c.xy;if(linear)c2=(snapped()?round(c2*256.0)/256.0:c2)/size;t[s]=STAGE(sample_stage)(PASS_AND c2,0.0);}
     } else if((mode==15u||mode==16u)&&s>0u){
         // DEPENDENT_AR / DEPENDENT_GB: the input texel's alpha-red or green-blue as coordinates.
         vec2 c=mode==15u?in_texel.ar:in_texel.gb;
