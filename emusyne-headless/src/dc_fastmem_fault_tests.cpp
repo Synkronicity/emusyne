@@ -409,19 +409,24 @@ void test(DREAMCAST::core &dc, runner step_machine) {
     cpu.regs.MMUCR.urc = 2;
     cpu.regs.MMUCR.at = 1;
     cpu.enable_mmu_runtime(); // as the first fetch from P0 does; the run loop relays memory out
-    std::memset(cpu.ram_base + results, 0, 12);
-    cpu.regs.SR_set(0x6000'00F0); // privileged, exceptions taken (BL clear), interrupts masked
-    cpu.regs.VBR = p1 + vbr;
-    cpu.regs.R[1] = page4k;
-    cpu.regs.R[2] = p1 + results;
-    cpu.regs.R[3] = page1k + 0x100;
-    cpu.regs.R[4] = unmapped;
-    cpu.regs.R[6] = value;
-    cpu.regs.R[11] = p1 + code + 38;
-    cpu.regs.R[13] = 0;
-    cpu.regs.R[15] = turns;
-    cpu.regs.PC = p1 + code;
-    step_machine(dc);
+    // The loop's last store goes to plain RAM first, so the blocks are still there to read; where code
+    // protection runs, a second run sends it into the code page.
+    const auto go = [&](u32 last_store) {
+        std::memset(cpu.ram_base + results, 0, 12);
+        cpu.regs.SR_set(0x6000'00F0); // privileged, exceptions taken (BL clear), interrupts masked
+        cpu.regs.VBR = p1 + vbr;
+        cpu.regs.R[1] = page4k;
+        cpu.regs.R[2] = p1 + results;
+        cpu.regs.R[3] = page1k + 0x100;
+        cpu.regs.R[4] = unmapped;
+        cpu.regs.R[6] = value;
+        cpu.regs.R[11] = last_store;
+        cpu.regs.R[13] = 0;
+        cpu.regs.R[15] = turns;
+        cpu.regs.PC = p1 + code;
+        step_machine(dc);
+    };
+    go(p1 + results + 16);
     // RAM moved at the relayout (a new backing): read it through the core's pointer only now.
     const bool pool = cpu.mmu_hostmem && cpu.jit_mmu;
     std::printf("mmu: pool=%u results %08x %08x done=%u misses=%u pc=%08x\n", pool ? 1u : 0u,
@@ -443,8 +448,10 @@ void test(DREAMCAST::core &dc, runner step_machine) {
     CHECK(native_and_kept(dc, body)); // mapped on demand, and bailed at its miss, without demotion
     CHECK(demoted(dc, tail));         // the 1 KiB page
     if (cpu.codeprot_protect_cb) {
-        // The store into the protected code page set the flush flag: the cache went at the loop's top.
+        // The store into the protected code page sets the flush flag: the cache goes at the loop's top.
+        go(p1 + code + 38);
         std::printf("mmu: code protection here; the store into the code page dropped the cache\n");
+        CHECK(ram_word(dc, results + 8) == 1);
         CHECK(!native_and_kept(dc, body));
     }
 }

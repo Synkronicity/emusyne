@@ -14,6 +14,7 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #if defined(__APPLE__) && defined(__aarch64__)
 #include <libkern/OSCacheControl.h>
 #include <pthread.h>
@@ -50,7 +51,10 @@ int protect(void *address, size_t bytes, MIR_mem_protect_t prot, void *) {
     return 0;
 #else
     const int to = prot == PROT_WRITE_EXEC ? (PROT_READ | PROT_WRITE | PROT_EXEC) : (PROT_READ | PROT_EXEC);
-    if (mprotect(address, bytes, to)) return -1;
+    // mprotect takes whole pages: from the page the code starts in.
+    const auto page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+    const uintptr_t start = reinterpret_cast<uintptr_t>(address) & ~(page - 1);
+    if (mprotect(reinterpret_cast<void *>(start), reinterpret_cast<uintptr_t>(address) + bytes - start, to)) return -1;
     if (prot == PROT_READ_EXEC)
         __builtin___clear_cache(static_cast<char *>(address), static_cast<char *>(address) + bytes);
     return 0;
