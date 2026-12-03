@@ -115,6 +115,7 @@ extern char **environ;
 
 #include "tinyfiledialogs.h"
 #if defined(__ANDROID__)
+#include <sys/system_properties.h>
 bool android_headset();
 #endif
 #include "bios_service.h"
@@ -13791,6 +13792,9 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
         if (!strcmp(argv[i], "--console")) { console.active = console.interface_given = true; continue; }
         if (!strcmp(argv[i], "--desktop")) { console.active = false; console.interface_given = true; continue; }
         if (!strcmp(argv[i], "--windowed")) { console.windowed = true; continue; }
+#if defined(VK_NO_PROTOTYPES)
+        if (!strcmp(argv[i], "--vulkan-driver") && i + 1 < argc) { vk_dispatch_choose_driver(argv[++i]); continue; }
+#endif
         if (!strcmp(argv[i], "--system")) {
             if (++i == argc) { std::fprintf(stderr, "--system requires a system, as xbox or genesis\n"); std::exit(2); }
             if (!console.set_scope(argv[i])) std::exit(2);
@@ -17107,7 +17111,28 @@ static int vulkan_main(imgui_emusyne_app &app) {
     static vk_context vk;
     static ui_script ui;
     if (const char *script = test_env("EMUSYNE_UI_SCRIPT"); script && *script && ui.load(script)) vk.swapchain_readable = true;
-    if (!vk.init(window, getenv("VK_VALIDATION") != nullptr)) { printf("Error: vk_context init failed\n"); return 1; }
+#if defined(VK_NO_PROTOTYPES) && defined(__ANDROID__)
+#if EMUSYNE_TURNIP
+    // [settings] gpu_driver: 0 automatic (Turnip, which the APK carries, on Adreno), 1 the system's, 2 Turnip.
+    if (!vk_dispatch_driver_chosen()) {
+        const int choice = app.settings.get_setting_int("gpu_driver", 0);
+        char vulkan_hal[PROP_VALUE_MAX]{};
+        __system_property_get("ro.hardware.vulkan", vulkan_hal);
+        if (choice == 2 || (choice == 0 && !std::strcmp(vulkan_hal, "adreno"))) vk_dispatch_choose_driver("libvulkan_freedreno_app.so");
+    }
+#endif
+#endif
+    bool vk_ready = vk.init(window, getenv("VK_VALIDATION") != nullptr);
+#if defined(VK_NO_PROTOTYPES) && defined(__ANDROID__)
+    if (!vk_ready && std::strcmp(vk_dispatch_driver_name(), "the system's") != 0) {
+        printf("vk: %s did not start: the system's driver\n", vk_dispatch_driver_name());
+        vk.destroy();
+        vk_dispatch_choose_driver("");
+        vk_dispatch_reset();
+        vk_ready = vk.init(window, getenv("VK_VALIDATION") != nullptr);
+    }
+#endif
+    if (!vk_ready) { printf("Error: vk_context init failed\n"); return 1; }
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();

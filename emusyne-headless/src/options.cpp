@@ -654,6 +654,9 @@ std::optional<i32> parse_command_line(i32 argc, char **argv, bool use_el1, run_c
             cli.options.emplace_back("chd_mode", static_cast<i32>(cli.chd_mode));
         }
         else if (a == "--session-disk") cli.session_disk = true;
+#if defined(VK_NO_PROTOTYPES)
+        else if (a == "--vulkan-driver") vk_dispatch_choose_driver(next("--vulkan-driver").c_str());
+#endif
 #if DC_LOCKSTEP_DIAG
         else if (a == "--dc-lockstep-null") cli.dc_lockstep_null = true;
         else if (a == "--dc-lockstep-reference") {
