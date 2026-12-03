@@ -612,7 +612,8 @@ block xenos_gpu() {
 // also writes 2 to +0x210). Xenia: +0x18 the context being decoded, +0x1C the next; the exports
 // read it (low 9 bits) to wait for a context to finish, and read +0x40 (ten words, a bit per
 // context: running, inferred) before locking one. No decoding is modelled: a kick (+0x140,
-// ten words) and those status reads stay undeclared and stop the machine.
+// ten words) and +0x18 stay undeclared and stop the machine, so +0x40's reads give none
+// running (xbox360_memory.cpp, bar_access).
 static constexpr declared xma_registers[] = {
     {0x000, "+0x0 (context array address)", unwritten::stop},
     {0x004, "+0x4 (control)", unwritten::rmw},

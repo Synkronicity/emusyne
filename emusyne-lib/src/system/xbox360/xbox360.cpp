@@ -121,6 +121,7 @@ void core::reset() {
     audio_irq = false;
     ethernet.reset();
     xma.reset();
+    xma_running = {};
     xenos_gpu.reset();
     smc.reset();
     sfcx.reset(nand.size());
