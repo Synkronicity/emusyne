@@ -443,7 +443,7 @@ static fault_result handle_window_fault(void *, u64 address, fault_access access
 
 // A range's faults come here through the process host's dispatcher (process_faults: the exception's
 // context as the host's fault_context, and back); one the Dreamcast does not claim is reported first.
-static fault_result window_fault(void *opaque, u64 address, fault_access access, fault_context &context) {
+static fault_result reported_window_fault(void *opaque, u64 address, fault_access access, fault_context &context) {
 #if DC_MMU_PROF
     mmup_scope s(&g_mmup_veh);
 #endif
@@ -455,7 +455,7 @@ static fault_result window_fault(void *opaque, u64 address, fault_access access,
 }
 
 static bool take_faults(void *address, u64 bytes) {
-    if (host_memory::process_faults::add(address, static_cast<size_t>(bytes), &window_fault, nullptr)) return true;
+    if (host_memory::process_faults::add(address, static_cast<size_t>(bytes), &reported_window_fault, nullptr)) return true;
     fprintf(stderr, "[fastmem] cannot take the faults of %p + %llu\n", address, static_cast<unsigned long long>(bytes));
     return false;
 }
