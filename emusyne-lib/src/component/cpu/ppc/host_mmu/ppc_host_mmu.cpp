@@ -74,8 +74,9 @@ static constexpr u8 CODE_WRITE_BEGIN = 1, CODE_WRITE_CANCEL = 2, CODE_WRITE_REAR
 static constexpr u64 CONTEXT_SPACE_MASK = ~0ull;
 static constexpr bool WINDOW_LEADING_GUARD = false;
 static constexpr bool DISPATCH_PROOF_ENTRY = false;
-static std::atomic<u64> handler_thread{};
-static constexpr std::atomic<u64> &fault_handler_thread = handler_thread;
+// The thread inside the fault handler, to catch a fault there: each host thread's own, since the
+// machine's threads may run on several (fault.inc reads it by this name).
+static thread_local std::atomic<u64> fault_handler_thread{};
 // At most this many contexts at once (each holds about 22 MB of per-page arrays).
 static constexpr size_t MAX_CONTEXTS = 16;
 // One host thread runs every guest thread (the Xbox 360's six take turns), so one vCPU record.
@@ -173,6 +174,7 @@ bool active() { return g_backing.machine != nullptr; }
 bool select_context(u64 key) {
     if (!g_backing.machine) return false;
     if (vcpu().current && vcpu().current->key == key) return true;
+    [[maybe_unused]] const layer_guard held_layer;
     for (window_context *context : g_context_set.all)
         if (context->key == key) {
             activate_context(context);
@@ -181,9 +183,9 @@ bool select_context(u64 key) {
     window_context *context = nullptr;
     if (g_context_set.all.size() < MAX_CONTEXTS) context = allocate_context(key);
     if (!context) {
-        // Reuse the least recently used context that is not current.
+        // Reuse the least recently used context that no vCPU has current.
         for (window_context *candidate : g_context_set.all)
-            if (candidate != vcpu().current && (!context || candidate->last_use < context->last_use))
+            if (!context_in_use(candidate) && (!context || candidate->last_use < context->last_use))
                 context = candidate;
         if (!context) return false;
         invalidate_context(context);
@@ -203,6 +205,7 @@ void revoke_physical(u32 physical_page) {
 }
 
 void invalidate_all() {
+    [[maybe_unused]] const layer_guard held_layer;
     for (window_context *context : g_context_set.all) {
         if (context == vcpu().current) sync_current_context();
         invalidate_context(context);
@@ -211,6 +214,7 @@ void invalidate_all() {
 }
 
 void *publish(u8 bank, u32 linear, u32 physical, void *entry) {
+    [[maybe_unused]] const layer_guard held_layer;
     return host_dispatch_publish(bank, linear, physical, entry, policy_dispatch_fallback(bank));
 }
 
