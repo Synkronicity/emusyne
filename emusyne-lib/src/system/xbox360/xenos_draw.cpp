@@ -19,7 +19,8 @@ constexpr u32 SOURCE_DMA = 0, SOURCE_AUTO_INDEX = 2;
 // Vertex formats (Xenia's VertexFormat) the renderer fetches.
 constexpr u32 VF_8_8_8_8 = 6, VF_32_FLOAT = 36, VF_32_32_FLOAT = 37, VF_32_32_32_32_FLOAT = 38, VF_32_32_32_FLOAT = 57;
 // Texture formats (Xenia's TextureFormat).
-constexpr u32 TF_8_8_8_8 = 6;
+// Texture formats (Xenia's TextureFormat numbering): k_8 and k_8_8_8_8.
+constexpr u32 TF_8 = 2, TF_8_8_8_8 = 6;
 
 bool fail(char *why, size_t why_size, const char *what, u32 value) {
     std::snprintf(why, why_size, "Xenos draw: %s (%08x): not modelled yet", what, value);
@@ -81,7 +82,8 @@ bool copy_textures(const shader &s, const u8 *ram, u64 ram_size, render_command 
         const u32 *c = &out.fetch[6 * slot];
         if ((c[0] & 3) != 2) return fail(why, why_size, "a texture fetch constant not of the texture type", c[0]);
         if ((c[0] >> 2) & 0xff) return fail(why, why_size, "a texture's signed components", c[0]);
-        if ((c[1] & 0x3f) != TF_8_8_8_8) return fail(why, why_size, "a texture's format", c[1] & 0x3f);
+        const u32 format = c[1] & 0x3f;
+        if (format != TF_8_8_8_8 && format != TF_8) return fail(why, why_size, "a texture's format", format);
         if (c[3] & 1) return fail(why, why_size, "a texture's integer number format", c[3]);
         if ((c[3] >> 13) & 0x3f) return fail(why, why_size, "a texture's exponent adjust", c[3]);
         if (((c[5] >> 9) & 3) != 1) return fail(why, why_size, "a texture of a dimension other than 2D", c[5]);
@@ -93,7 +95,8 @@ bool copy_textures(const shader &s, const u8 *ram, u64 ram_size, render_command 
         const u32 width = (c[2] & 0x1fff) + 1, height = ((c[2] >> 13) & 0x1fff) + 1;
         if (!pitch || width > pitch) return fail(why, why_size, "a texture wider than its pitch", c[0]);
         const bool tiled = c[0] >> 31;
-        const u32 bytes = tiled ? tiled_bytes_2d(pitch, height, 2) : pitch * height * 4;
+        const u32 log2 = format == TF_8 ? 0 : 2;
+        const u32 bytes = tiled ? tiled_bytes_2d(pitch, height, log2) : (pitch * height) << log2;
         if (!copy_memory(ram, ram_size, address, bytes, out, out.textures[slot], "a texture", why, why_size)) return false;
     }
     return true;
@@ -140,7 +143,9 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
             return fail(why, why_size, "a blend factor (constant colours or unknown)", blend);
     if (((blend >> 5) & 7) > 4 || ((blend >> 21) & 7) > 4) return fail(why, why_size, "a blend function", blend);
     const u32 prim = out.initiator & 0x3f;
-    if ((prim < 1 || prim > 6) && prim != 8) return fail(why, why_size, "a primitive type other than lists, strips, fans and rectangles", out.initiator);
+    if ((prim < 1 || prim > 6) && prim != 8 && prim != 13)
+        return fail(why, why_size, "a primitive type other than lists, strips, fans, rectangles and quads", out.initiator);
+    if (prim == 13 && (out.initiator >> 16) % 4) return fail(why, why_size, "a quad list of a partial quad", out.initiator);
     if (prim == 8 && (out.initiator >> 16) % 3) return fail(why, why_size, "a rectangle list of a partial rectangle", out.initiator);
     if (!target_known(out, why, why_size)) return false;
     if (!copy_vertices(*out.vs, ram, ram_size, out, why, why_size)) return false;

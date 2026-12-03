@@ -600,10 +600,19 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             made.images.push_back(img);
             made.buffers.push_back(staging);
             // 8:8:8:8, x in the low byte of the word the GPU reads (after the constant's swap): the
-            // image's R8G8B8A8 bytes in memory order.
+            // image's R8G8B8A8 bytes in memory order. 8 (format 2): one byte, read from its 32-bit
+            // word after the swap, as red (Xenia's R8 for k_8: 0 green and blue, 1 alpha).
             auto *out = static_cast<u32 *>(staging.mapped);
+            const bool eight = (f[1] & 0x3f) == 2;
             for (u32 y = 0; y < height; ++y)
                 for (u32 x = 0; x < width; ++x) {
+                    if (eight) {
+                        const u32 at = tiled ? X::tiled_offset_2d(x, y, pitch, 0) : y * pitch + x;
+                        u32 word = 0;
+                        if ((at & ~3u) + 4 <= bytes.size()) std::memcpy(&word, bytes.data() + (at & ~3u), 4);
+                        out[y * width + x] = 0xff000000u | ((gpu_swap(word, endian) >> (8 * (at & 3))) & 0xff);
+                        continue;
+                    }
                     const u32 at = 4 * (tiled ? X::tiled_offset_2d(x, y, pitch, 2) : y * pitch + x);
                     u32 word = 0;
                     if (at + 4 <= bytes.size()) std::memcpy(&word, bytes.data() + at, 4);
@@ -851,6 +860,22 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         const VkRect2D scissor{{x0, y0}, {static_cast<u32>(x1 - x0), static_cast<u32>(y1 - y0)}};
         vkCmdSetScissor(cb, 0, 1, &scissor);
         const u32 count = c.initiator >> 16;
+        // A quad list (13, Xenia's kQuadList) is drawn as two triangles a quad, 0 1 2 and 0 2 3, by
+        // indices made here (the capture took whole quads only).
+        const bool quads = (c.initiator & 0x3f) == 13;
+        const auto quad_indices = [&](const u32 *from, u32 n) -> bool {
+            buffer expanded;
+            if (!make_buffer(VkDeviceSize{n / 4 * 6} * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, expanded)) return false;
+            made.buffers.push_back(expanded);
+            auto *to = static_cast<u32 *>(expanded.mapped);
+            static constexpr u32 corner[6] = {0, 1, 2, 0, 2, 3};
+            for (u32 q = 0; q < n / 4; ++q)
+                for (u32 k = 0; k < 6; ++k) to[6 * q + k] = from ? from[4 * q + corner[k]] : 4 * q + corner[k];
+            vmaFlushAllocation(vk->allocator, expanded.allocation, 0, VK_WHOLE_SIZE);
+            vkCmdBindIndexBuffer(cb, expanded.handle, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexed(cb, n / 4 * 6, 1, 0, 0, 0);
+            return true;
+        };
         if (c.indices >= 0) {
             // Indices from memory, swapped as VGT_DMA_SIZE says, 24 bits used; VGT_INDX_OFFSET is
             // added in xenos.vert. The reset index (VGT_MULTI_PRIM_IB_RESET_INDX, compared as
@@ -879,9 +904,15 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 v &= 0xffffff;
                 out[i] = restart && v == reset ? 0xffffffffu : v;
             }
+            if (quads) {
+                if (!quad_indices(out, count)) return fail("xenos renderer: a quad list's index buffer could not be made");
+                continue;
+            }
             vmaFlushAllocation(vk->allocator, indices.allocation, 0, VK_WHOLE_SIZE);
             vkCmdBindIndexBuffer(cb, indices.handle, 0, VK_INDEX_TYPE_UINT32);
             vkCmdDrawIndexed(cb, count, 1, 0, 0, 0);
+        } else if (quads) {
+            if (!quad_indices(nullptr, count)) return fail("xenos renderer: a quad list's index buffer could not be made");
         } else {
             // Generated indices: VGT_INDX_OFFSET and up (xenos.vert adds it); a rectangle's three
             // vertices drawn as six.
