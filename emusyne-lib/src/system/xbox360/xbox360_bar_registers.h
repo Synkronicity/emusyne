@@ -6,7 +6,7 @@
 #include "helpers/int.h"
 
 // Register blocks behind a PCI BAR whose registers are known only from how CB 8192's board-init
-// script uses them (notes_recipes: design-docs/X360_BRINGUP.md, "the script map"). A declared
+// script uses them. A declared
 // register keeps what is written and reports each value it is given, as its effect on the machine
 // is not modelled; reading it back reports too. Reading one that was never written stops the
 // machine, as nothing gives its reset value, with three exceptions that read 0 and report: where

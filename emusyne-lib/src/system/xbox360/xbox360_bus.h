@@ -28,7 +28,7 @@
 // one hardware thread; the GPU's and the bridge's registers are kept as written (with a report),
 // the SMC answers what is documented, and the flash controller's registers are not here yet. An access to anything unmodelled stops the machine with a record of it.
 //
-// Addresses are from Free60's boot ROM and NAND pages (notes_recipes: design-docs/X360_BRINGUP.md).
+// Addresses are from Free60's boot ROM and NAND pages.
 namespace XBOX360 {
 
 // Physical addresses. A real-mode effective address with its top bit set names one directly by its

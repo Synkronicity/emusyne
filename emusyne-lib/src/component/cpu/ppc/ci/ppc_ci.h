@@ -1,5 +1,5 @@
 #pragma once
-// The PowerPC cached interpreter (2026-12-01; design: notes_recipes design-docs/X360_PPC_CI_DESIGN.md).
+// The PowerPC cached interpreter.
 //
 // A block is a page-bounded run of pre-decoded 16-byte cells, each a specialised handler and its
 // operands. Every decision the instruction's bits fix is made when the block is built; a handler is

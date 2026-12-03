@@ -15,8 +15,7 @@ usage: x360_nand.py inspect IMAGE [--key-1bl K] [--cpu-key K] [--full-ecc]
 Keys are 32 hex digits, or @FILE holding 16 raw bytes or the hex text. The 1BL key is not
 included here; it comes from a console's boot ROM.
 
-Where each fact comes from, and what has and has not been checked against a real dump, is on
-the notes_recipes branch at design-docs/X360_BRINGUP.md. In short: the page ECC and spare-byte layouts follow libxenon; the flash
+Where each fact comes from: the page ECC and spare-byte layouts follow libxenon; the flash
 header, the SMC scrambling and the CB/CD/CE/CF/CG key chain follow Free60's imgbuild and wiki;
 the keyvault wrapping and the CPU key's validity rule follow J-Runner. The reader has been run on
 the XeLL images of J-Runner's package; it has not been run on a full console dump.
@@ -89,7 +88,7 @@ def rotsum_sha(first, second):
 # ---------------------------------------------------------------- boot-ROM signatures
 #
 # How CD 8192 checks CF against the boot ROM's RSA key, read from its code (0x1988 the check,
-# 0x2760 the padded block, 0x1AD0 RotSumSha; notes_recipes design-docs/X360_BRINGUP.md):
+# 0x2760 the padded block, 0x1AD0 RotSumSha):
 #   hash  = RotSumSha(CF[0:0x20], CF[0x330:size rounded to 16]), CF decrypted from 0x30 on
 #   block = 224 zero bytes, 0x01, a 10-byte salt ("XBOX_ROM_6" for CF), H, 0xBC, where
 #           H = SHA-1(8 zero bytes, hash, salt); the first 235 bytes RC4'd with H as the key,
