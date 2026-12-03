@@ -26,9 +26,7 @@
 #include <unistd.h>
 #endif
 
-#if defined(__ANDROID__)
-void android_crash_reporter(int log_fd);
-#endif
+#include "app_trace.h"
 namespace fs = std::filesystem;
 
 namespace {
@@ -59,6 +57,10 @@ struct log_state {
     u64 file_bytes{}, dropped{};
     std::string early;
     u64 early_dropped{};
+#if defined(__ANDROID__)
+    bool line_start{true};
+    std::string stamped;
+#endif
 #if defined(_WIN32)
     std::thread flusher;
 #endif
@@ -180,6 +182,22 @@ void write_file(log_state &s, const char *data, size_t size) {
 
 void keep(log_state &s, const char *data, size_t size) {
     std::lock_guard guard(s.lock);
+#if defined(__ANDROID__)
+    // Each line says when it came, in seconds since the log began: where the times stop, the app stopped.
+    s.stamped.clear();
+    for (size_t i = 0; i < size; ++i) {
+        if (s.line_start) {
+            char when[24];
+            const i32 length = std::snprintf(when, sizeof when, "%8.3f ", app_trace::seconds());
+            s.stamped.append(when, static_cast<size_t>(length));
+            s.line_start = false;
+        }
+        s.stamped.push_back(data[i]);
+        if (data[i] == '\n') s.line_start = true;
+    }
+    data = s.stamped.data();
+    size = s.stamped.size();
+#endif
     if (s.file) {
         write_file(s, data, size);
         return;
@@ -303,6 +321,7 @@ void settle(const log_state &s) {
 bool console_log::start() {
     log_state &s = state();
     if (s.started) return true;
+    app_trace::seconds(); // the log's time begins here
     std::fflush(stdout);
     std::fflush(stderr);
     s.consoles[0] = stream_console(1);
@@ -379,7 +398,7 @@ void console_log::open(const std::string &folder) {
         s.file = open_log_file(now);
         if (s.file) std::setvbuf(s.file, nullptr, _IONBF, 0);
 #if defined(__ANDROID__)
-        if (s.file) android_crash_reporter(dup(fileno(s.file)));
+        if (s.file) app_trace::start(dup(fileno(s.file)));
 #endif
         if (!s.file) {
             message = "[log] cannot write " + now.string();

@@ -26,6 +26,7 @@
 #include "helpers/hardware_catalog.h"
 #include "helpers/hardware_configuration.h"
 #include "helpers/sys_interface.h"
+#include "app_trace.h"
 
 namespace {
 
@@ -1656,6 +1657,7 @@ void console_ui::launch(imgui_emusyne_app &app, const game_entry &game) {
             computer_asked = f;
             return;
         }
+    app_trace::mark("the menu launches %s", game.path.c_str());
     // An Xbox hard disk keeps no bundle: it starts as a disk does.
     if (game.machine && is_machine(std::filesystem::path(game.path).extension().string()))
         app.load_machine_bundle(game.path.c_str());
@@ -3451,6 +3453,11 @@ void console_ui::render_full_gui_notice(imgui_emusyne_app &app, const nav_input 
 
 // The keys that open the menu over a game: the menu hotkey (Esc) and F1.
 static std::string menu_keys(imgui_emusyne_app &app) {
+#if defined(__ANDROID__)
+    // A phone's Back is the app's Escape (application.cpp), and it has no F1.
+    (void)app;
+    return "Back";
+#endif
     const Binding key = app.settings.get_hotkey("console_menu");
     if (key.is_none() || (key.source == BindingSource::Keyboard && key.key == ImGuiKey_F1)) return "F1";
     return key.display_name() + " or F1";
@@ -3949,7 +3956,15 @@ void console_ui::render_in_game(imgui_emusyne_app &app) {
         // View + Menu or L4 + R4 held together, the Guide button, F1, the menu hotkey (Esc) or a click on the strip
         // at the top opens the menu.
         const bool strip_clicked = active && menu_strip(app, dl, s, now);
-        bool chord = false, guide = asked || strip_clicked || (host_keys && ImGui::IsKeyPressed(ImGuiKey_F1, false));
+#if defined(__ANDROID__)
+        // An Xbox game has no use for a phone's screen: a tap on it opens the menu.
+        const bool tapped = active && !app.show_bios_warning && !app.show_load_error && !app.xbox_disk_choice.open &&
+                            ImGui::GetIO().MouseSource == ImGuiMouseSource_TouchScreen && left_click();
+        if (tapped) app_trace::mark("a tap opens the menu");
+#else
+        const bool tapped = false;
+#endif
+        bool chord = false, guide = asked || strip_clicked || tapped || (host_keys && ImGui::IsKeyPressed(ImGuiKey_F1, false));
         for (int p = 0; p < gp::count(); ++p) {
             chord |= gp::button_idx(p, SDL_GAMEPAD_BUTTON_BACK) && gp::button_idx(p, SDL_GAMEPAD_BUTTON_START);
             guide |= gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_GUIDE);
@@ -3968,8 +3983,13 @@ void console_ui::render_in_game(imgui_emusyne_app &app) {
             nav = {}; // the press that opened it is not the menu's (Esc is its back)
         }
         if (!menu_open && now < hint_until) {
+#if defined(__ANDROID__)
+            const std::string keys = gp::any() ? "Hold View + Menu or L4 + R4 for the menu"
+                                               : "Tap the screen or press Back for the menu";
+#else
             const std::string keys = gp::any() ? "Hold View + Menu or L4 + R4 for the menu"
                                                : "Press " + menu_keys(app) + " for the menu";
+#endif
             const char *line = keys.c_str();
             const ImVec2 size = text_size(18 * s, line);
             const ImVec2 at{vp->Pos.x + vp->Size.x - size.x - 40 * s, vp->Pos.y + vp->Size.y - size.y - 32 * s};

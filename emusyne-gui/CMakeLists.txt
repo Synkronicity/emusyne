@@ -89,7 +89,7 @@ target_sources(
 )
 # Android has no zenity or kdialog for tinyfiledialogs: its dialogs are the system's picker.
 if(ANDROID)
-    target_sources(emusyne-gui PRIVATE src/android_dialogs.cpp)
+    target_sources(emusyne-gui PRIVATE src/android_dialogs.cpp src/android_trace.cpp)
 else()
     target_sources(emusyne-gui PRIVATE vendor/tinyfiledialogs/tinyfiledialogs.c)
 endif()

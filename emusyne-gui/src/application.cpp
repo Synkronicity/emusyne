@@ -72,6 +72,7 @@ extern char **environ;
 #include "my_texture.h"
 #include <SDL3/SDL_vulkan.h>
 #include "render/vk_context.h"
+#include "app_trace.h"
 #include "render/vk_driver_info.h"
 #include "render/vk_external_memory.h"
 #include "vma/vk_mem_alloc.h"
@@ -1824,11 +1825,35 @@ void imgui_emusyne_app::render_xbox_gpu_view()
 {
     if (!device || !(fsys && fsys->sys && which == jsm::systems::XBOX)) return;
     if (benchmark_mode && bench_spec.render_off) return; // the machine runs without a host renderer
+#if defined(__ANDROID__)
+    {
+        // What the machine does, every few seconds: a game that stops drawing while the emulation runs on.
+        static u64 next_ns = 0, frames_before = 0, flips_before = 0;
+        const u64 now_ns = SDL_GetTicksNS();
+        if (now_ns >= next_ns) {
+            const auto *machine = static_cast<const XBOX::core *>(fsys->sys);
+            const u64 frames = machine->frames, flips = machine->gpu.guest_flips;
+            std::fprintf(stderr, "[guest] Xbox: %llu frames (+%llu), %llu shown by the game (+%llu), its CPU at %08x\n",
+                         static_cast<unsigned long long>(frames), static_cast<unsigned long long>(frames - frames_before),
+                         static_cast<unsigned long long>(flips), static_cast<unsigned long long>(flips - flips_before),
+                         machine->cpu.regs.EIP);
+            frames_before = frames;
+            flips_before = flips;
+            next_ns = now_ns + 5'000'000'000ull;
+        }
+    }
+#endif
     // Under the emulation thread the host renderer draws; the window shows the display it composes
     // where the devices share an image, else the scanout's frames in the machine's display buffers.
     if (xbox_host_renderer) {
         follow_xbox_timing();
         follow_xbox_render_scale();
+        static const void *traced = nullptr;
+        if (traced != fsys) {
+            traced = fsys;
+            app_trace::mark("the window shows the Xbox's display (%s)",
+                            host_display_sharing() ? "the renderer's image" : "the scanout's frames");
+        }
         show_host_display();
         return;
     }
@@ -3963,6 +3988,7 @@ void imgui_emusyne_app::run_xbox_mt_benchmark_batch() {}
 void imgui_emusyne_app::el1_start_failed(std::string reason)
 {
     std::fprintf(stderr, "[el1-gui] the machine cannot start: %s\n", reason.c_str());
+    app_trace::mark("the machine cannot start: %s", reason.c_str());
     el1_failure_reason = std::move(reason);
     el1_failed.store(true);
     el1_stopped.store(true);
@@ -3996,6 +4022,7 @@ bool imgui_emusyne_app::el1_stop_ends_app()
 void imgui_emusyne_app::gui_mt_start()
 {
     if (emu_thread.running() || emu_start_pending) return;
+    app_trace::mark("the emulation is starting");
     // A new start: the last machine's stop (and its reason) is behind it.
     el1_stopped.store(false);
     el1_failed.store(false);
@@ -4171,7 +4198,10 @@ void imgui_emusyne_app::gui_mt_start()
         }
 #endif
         if (xbox_host_renderer && (xbox_host_renderer_core != fsys->sys || !draws)) retire_xbox_host_renderer();
-        if (!xbox_host_renderer && draws) xbox_host_renderer = new NVxx_host_renderer();
+        if (!xbox_host_renderer && draws) {
+            app_trace::mark("the Xbox renderer is being made");
+            xbox_host_renderer = new NVxx_host_renderer();
+        }
         xbox_host_renderer_core = draws ? fsys->sys : nullptr;
         // "Rendering", "Vertex copies on the GPU", and the headset's two eyes, as the renderer is first set up.
         // Accurate is precise math and edges sampled as at 1x; the disc's title may ask for the edges under Fast.
@@ -9379,6 +9409,7 @@ void imgui_emusyne_app::render_bios_warning()
 
 void imgui_emusyne_app::resume_after_bios_download()
 {
+    app_trace::mark("the BIOS is in place: the launch resumes");
     const bios_resume_kind kind = bios_resume.kind;
     const jsm::systems system = bios_resume.system;
     const std::string path = std::move(bios_resume.path);
@@ -11067,6 +11098,7 @@ void imgui_emusyne_app::render_window_manager()
 
 full_system* imgui_emusyne_app::create_fsys()
 {
+    app_trace::mark("the machine is being made");
     auto *f = new full_system();
     f->runtime_config = pc_runtime_override;
 #if defined(__ANDROID__)
@@ -12678,6 +12710,7 @@ void imgui_emusyne_app::load_path_for_system(jsm::systems system, const char *pa
     // that entry, destroying its std::string and leaving the raw pointer dangling.
     const std::string path_owned(path);
     path = path_owned.c_str();
+    app_trace::mark("loading %s", path);
 
     if (rec_file) record_finish();
 
@@ -12944,6 +12977,7 @@ void imgui_emusyne_app::boot_bios_for_system(jsm::systems system)
 
 void imgui_emusyne_app::load_machine_bundle(const char *path, const char *media)
 {
+    app_trace::mark("loading the machine %s", path ? path : "(none)");
     machine_bundle_manifest manifest;
     if (path && std::filesystem::path(path).extension() == ".xmachine") {
         load_error_title = "Xbox .xmachine files are retired.";
@@ -14893,6 +14927,7 @@ void imgui_emusyne_app::render_xbox_disk_choice()
 void imgui_emusyne_app::do_play()
 {
     if (!fsys || !fsys->machine || !fsys->machine->devices) return;
+    app_trace::mark("play");
     // Refuse to start a machine whose media could not be found. Booting anyway produces a
     // symptom far from the cause -- an empty drive and "Invalid system disk" -- and hides the
     // fact that the machine was never assembled as configured.
@@ -17134,6 +17169,34 @@ struct menu_pass {
 };
 }
 
+#if defined(__ANDROID__)
+static bool SDLCALL trace_event(void *, SDL_Event *event) {
+    switch (event->type) {
+    case SDL_EVENT_TERMINATING: app_trace::mark("Android ends the app"); break;
+    case SDL_EVENT_LOW_MEMORY: app_trace::mark("Android is low on memory"); break;
+    case SDL_EVENT_WILL_ENTER_BACKGROUND:
+        app_trace::foreground(false);
+        app_trace::mark("the app goes to the background");
+        break;
+    case SDL_EVENT_DID_ENTER_FOREGROUND:
+        app_trace::foreground(true);
+        app_trace::mark("the app is in front again");
+        break;
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+        app_trace::mark("the window is %dx%d pixels", event->window.data1, event->window.data2);
+        break;
+    case SDL_EVENT_FINGER_DOWN: app_trace::mark("touch at %.2f, %.2f", event->tfinger.x, event->tfinger.y); break;
+    case SDL_EVENT_KEY_DOWN:
+        if (!event->key.repeat) app_trace::mark("key %s", SDL_GetScancodeName(event->key.scancode));
+        break;
+    case SDL_EVENT_GAMEPAD_ADDED: app_trace::mark("a gamepad is connected"); break;
+    case SDL_EVENT_GAMEPAD_REMOVED: app_trace::mark("a gamepad is disconnected"); break;
+    default: break;
+    }
+    return true;
+}
+#endif
+
 static int vulkan_main(imgui_emusyne_app &app) {
     // Captured (relative-mode) mouse deltas must not pass through the host OS pointer
     // acceleration curve: the guest applies its own, and stacking the two makes captured
@@ -17151,6 +17214,10 @@ static int vulkan_main(imgui_emusyne_app &app) {
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
 #endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) { printf("Error: SDL_Init(): %s\n", SDL_GetError()); return -1; }
+#if defined(__ANDROID__)
+    SDL_AddEventWatch(trace_event, nullptr);
+    app_trace::mark("SDL is up");
+#endif
     // Trace log lands next to the .exe, not in whatever the CWD happens to be. (SDL owns this string.)
     dbglog_file_set_dir(SDL_GetBasePath());
     float main_scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
@@ -17171,6 +17238,11 @@ static int vulkan_main(imgui_emusyne_app &app) {
         if (app.default_win_w > usable.w) app.default_win_w = usable.w;
         if (app.default_win_h > usable.h) app.default_win_h = usable.h;
     }
+#if defined(__ANDROID__)
+    // The menus are laid out for a landscape screen, as the games' pictures are: a phone or tablet shows them
+    // that way round, either way up.
+    if (!android_headset()) SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+#endif
     SDL_Window *window = SDL_CreateWindow(win_title.c_str(), win_w, win_h, wf);
     g_main_window = window;
     if (!window) { printf("Error: SDL_CreateWindow(): %s\n", SDL_GetError()); return 1; }
@@ -17353,6 +17425,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
     std::atexit(leave_at_once_unless_in_order); // registered last of the start's: the first to run at an exit
 #endif
     while (!quit && !app.done) {
+        app_trace::ui_beat();
         if (!have_image) {
             take_image();
             // The display frees the window's image as it takes the last frame: a refresh late, that
