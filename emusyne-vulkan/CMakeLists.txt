@@ -236,6 +236,18 @@ add_custom_command(OUTPUT "${_out}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_vertex.glsl"
         COMMENT "glslc nvxx_transform.comp (generated programs) -> SPIR-V" VERBATIM)
 list(APPEND DC_SHADER_OUTS "${_out}")
+# Xenos's shader skeletons, unoptimised: the translator (xenos_shader_spirv.cpp) replaces
+# xenos_generated()'s body with calls to their named operations, which -O would inline away.
+foreach(_stage vert frag)
+    set(_out "${DC_SHADER_GEN_DIR}/xenos.${_stage}.spv.inc")
+    add_custom_command(OUTPUT "${_out}"
+            COMMAND ${GLSLC_EXECUTABLE} -O0 --target-env=vulkan1.2 -mfmt=num
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos.${_stage}" -o "${_out}"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos.${_stage}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_ops.glsl"
+            COMMENT "glslc xenos.${_stage} (skeleton) -> SPIR-V" VERBATIM)
+    list(APPEND DC_SHADER_OUTS "${_out}")
+endforeach()
 add_custom_target(dc_vk_shaders DEPENDS ${DC_SHADER_OUTS})
 
 include_directories("${EMUSYNE_LOCAL_LIBS_DIR}/include")
@@ -290,6 +302,16 @@ if(_nvxx_renderer)
         src/render/nvxx_inspect_vk.h
         src/render/nvxx_render_worker_vk.cpp
         src/render/nvxx_render_worker_vk.h)
+endif()
+emusyne_core_selected(_xenos_renderer xbox360)
+if(_xenos_renderer)
+    list(APPEND EMUSYNE_VULKAN_SOURCES
+        src/render/xenos_shader_spirv.cpp
+        src/render/xenos_shader_spirv.h
+        src/render/xenos_renderer_vk.cpp
+        src/render/xenos_renderer_vk.h
+        src/render/xenos_host_renderer_vk.cpp
+        src/render/xenos_host_renderer_vk.h)
 endif()
 add_library(emusyne-vulkan STATIC ${EMUSYNE_VULKAN_SOURCES})
 add_dependencies(emusyne-vulkan dc_vk_shaders)

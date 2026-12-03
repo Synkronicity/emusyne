@@ -1,0 +1,774 @@
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+#include "helpers/report_unmodelled.h"
+#include "xenos_tiling.h"
+#include "helpers/sha1.h"
+#include "helpers/test_env.h"
+#include "xbox360.h"
+#include "xbox360_bus.h"
+#include "component/cpu/ppc/host_mmu/ppc_host_mmu.h"
+
+jsm_system *xbox360_new() {
+    return new XBOX360::core();
+}
+
+namespace XBOX360 {
+
+// The picture: 720p until the GPU sets its own mode.
+static constexpr u32 DISPLAY_WIDTH = 1280, DISPLAY_HEIGHT = 720;
+
+core::core() {
+    std::snprintf(label, sizeof label, "Xbox 360");
+    kind = jsm::systems::XBOX360;
+    has.load_BIOS = true;
+    for (u32 t = 0; t < THREADS; ++t) {
+        PPC::core &c = threads[t];
+        c.mem.ctx = this;
+        c.mem.read = [](void *ctx, u64 ea, u32 size) { return static_cast<core *>(ctx)->read(ea, size); };
+        c.mem.write = [](void *ctx, u64 ea, u32 size, u64 value) { static_cast<core *>(ctx)->write(ea, size, value); };
+        c.mem.fetch = [](void *ctx, u64 ea) { return static_cast<core *>(ctx)->fetch(ea); };
+        c.mem.mapping_changed = [](void *ctx, const PPC::mapping_change &m) { static_cast<core *>(ctx)->mapping_changed(m); };
+        c.mem.ctrl_written = [](void *ctx, PPC::core &who, u32 v) { static_cast<core *>(ctx)->ctrl_written(who, v); };
+        c.mem.external_check = [](void *ctx, PPC::core &who) { static_cast<core *>(ctx)->take_external(who, false); };
+        c.shared = &cores[t / 2];
+        c.second_thread = t & 1;
+        c.own_time = false;
+    }
+    for (auto &c : threads)
+        c.mem.code_invalidated = [](void *ctx, u64 ea) {
+            auto *m = static_cast<core *>(ctx);
+            const translation t = m->translate(ea, access::read);
+            if (t.what != translation::kind::ram) return;
+            const u32 page = static_cast<u32>(t.physical >> 12);
+            m->ci.invalidate_page(page);
+            if (m->ram_in_layer) PPC::host_mmu::invalidate_code(page);
+        };
+    setup_ci();
+    soc.fuses = &fuses;
+    // A first-board Xenon's CPU: DD3 or older by libxenon's board table. Whether launch units read
+    // 0x710200 (DD2) instead is not settled; CB 8192 only asks whether it is below 0x710700.
+    for (auto &c : threads) c.pvr = PPC::XENON_DD3_PVR;
+    threads[0].stop("not powered on");
+}
+
+void core::describe_io() {
+    if (io_described) return;
+    io_described = true;
+    pios.chassis.init(HID_CHASSIS, true, true, true, true);
+    auto &power = pios.chassis.chassis.digital_buttons.emplace_back();
+    std::snprintf(power.name, sizeof power.name, "Power");
+    power.common_id = DBCID_ch_power;
+    power.state = 1;
+    auto &reset_button = pios.chassis.chassis.digital_buttons.emplace_back();
+    std::snprintf(reset_button.name, sizeof reset_button.name, "Reset");
+    reset_button.common_id = DBCID_ch_reset;
+    pios.display.init(HID_DISPLAY, true, true, false, true);
+    auto &display = pios.display.display;
+    display.kind = jsm::CRT;
+    display.enabled = true;
+    display.fps = 60;
+    display.cur_output_width = display.pixelometry.cols.visible = display.pixelometry.cols.max_visible = DISPLAY_WIDTH;
+    display.cur_output_height = display.pixelometry.rows.visible = display.pixelometry.rows.max_visible = DISPLAY_HEIGHT;
+    display.pixelometry.outbuf_info = {DISPLAY_WIDTH, DISPLAY_HEIGHT};
+    display.geometry.physical_aspect_ratio = {16, 9};
+    display.cur_output_bpp = 32;
+    for (u32 i = 0; i < 2; ++i) {
+        display.allocate_output(i, static_cast<size_t>(DISPLAY_WIDTH) * DISPLAY_HEIGHT * 4);
+        std::fill_n(static_cast<u32 *>(display.output[i]), static_cast<size_t>(DISPLAY_WIDTH) * DISPLAY_HEIGHT,
+                    0xff000000u);
+    }
+}
+
+void core::reset() {
+    // At power-on only core 0's thread 0 runs (CTRL[TE0] set); the others wait, suspended.
+    // LPCR at power-on: TL set, the TLB loaded by software. Cell's power-on LPCR is zero, but on the
+    // Xenon nothing writes TL or SDR1 (CB only sets RMI, read-modify-write, at CB+0x3490), and the
+    // 4532 hypervisor reloads the TLB itself from its storage interrupts (HV+0x1100). Inferred.
+    for (auto &c : cores) {
+        c.reset();
+        c.lpcr = PPC::LPCR_TL;
+    }
+    report_unmodelled("xbox360 threads", "LPCR[TL] set at power-on (the TLB loaded by software), as inferred from CB and the hypervisor");
+    for (u32 t = 0; t < THREADS; ++t) {
+        threads[t].reset();
+        threads[t].regs.pir = t;
+        threads[t].suspended = t != 0;
+    }
+    cores[0].ctrl = PPC::CTRL_TE0;
+    ever_ran = {};
+    ever_ran[0] = true;
+    running = &threads[0];
+    machine_cycles = 0;
+    iic.reset();
+    sata_dvd.reset();
+    sata_hdd.reset();
+    for (auto &e : ehci) e.reset();
+    ehci_irq = {};
+    for (u32 i = 0; i < ohci.size(); ++i) {
+        ohci[i].port_count = i ? 5 : 4;
+        ohci[i].frame_ticks = CLOCK_PERIOD;
+        ohci[i].unsourced_descriptors =
+            "root hub descriptor read: no source gives the 360's (power switching, over-current): the launch Xbox's values";
+        ohci[i].reset();
+    }
+    ohci_irq = {};
+    soc.reset();
+    pci.reset();
+    xenos_bridge.reset();
+    pci_bridge.reset();
+    audio.reset();
+    audio_irq = false;
+    ethernet.reset();
+    xma.reset();
+    xma_running = {};
+    xenos_gpu.reset();
+    smc.reset();
+    sfcx.reset(nand.size());
+    post = 0;
+    stop_reported = false;
+    sram.fill(0);
+    if (!firmware_ready) {
+        threads[0].stop("no firmware: nand.bin, fuses.bin and key_1bl.bin are needed");
+        return;
+    }
+    // Fresh zero pages each power-on, which the system maps as they are touched.
+    if (ram_in_layer) {
+        std::memset(ram, 0, RAM_SIZE);
+        PPC::host_mmu::invalidate_all();
+        PPC::host_mmu::invalidate_all_code();
+    } else if (!take_ram_into_layer()) {
+        ram_owned.reset(static_cast<u8 *>(std::calloc(RAM_SIZE, 1)));
+        ram = ram_owned.get();
+    }
+    if (!ram) {
+        threads[0].stop("cannot allocate %llu MB of RAM", static_cast<unsigned long long>(RAM_SIZE >> 20));
+        return;
+    }
+    // XBOX360_TRACE=N prints thread XBOX360_TRACE_THREAD's (0 unless given) first N instructions,
+    // or N from its XBOX360_TRACE_FROM'th on (through the interpreter: set XBOX360_NO_CI=1 to see
+    // every one).
+    for (auto &c : threads) c.trace = c.trace_from = 0;
+    if (const char *trace = test_env("XBOX360_TRACE")) {
+        const char *which = test_env("XBOX360_TRACE_THREAD");
+        const char *from = test_env("XBOX360_TRACE_FROM");
+        PPC::core &c = threads[which ? std::strtoul(which, nullptr, 0) % THREADS : 0];
+        c.trace = std::strtoull(trace, nullptr, 0);
+        c.trace_from = from ? std::strtoull(from, nullptr, 0) : 0;
+    }
+    // XBOX360_PC_HITS=pc,pc,... (up to 32) prints each time any thread reaches one, 10,000 lines a
+    // thread at most (through the interpreter: set XBOX360_NO_CI=1).
+    for (auto &c : threads) {
+        c.hit_count = c.hits_left = 0;
+        c.hits_seen.clear();
+        // XBOX360_PC_HITS_UNIQUE=1: each (pc, lr, r3) printed once per thread.
+        c.hits_unique = test_env("XBOX360_PC_HITS_UNIQUE") != nullptr;
+    }
+    hits_from = 0;
+    if (const char *hits = test_env("XBOX360_PC_HITS")) {
+        for (const char *at = hits; *at && threads[0].hit_count < threads[0].hit_pcs.size();) {
+            char *end = nullptr;
+            const u64 pc = std::strtoull(at, &end, 0);
+            if (end == at) break;
+            for (auto &c : threads) {
+                c.hit_pcs[c.hit_count++] = pc;
+                c.hits_left = 10000;
+            }
+            // XBOX360_PC_HITS_FROM=cycles: the cached interpreter runs until then, and the hits count
+            // from there (run_cpu arms them).
+            if (const char *from = test_env("XBOX360_PC_HITS_FROM")) {
+                hits_from = std::strtoull(from, nullptr, 0);
+                for (auto &c : threads) c.hits_left = 0;
+            }
+            at = *end == ',' ? end + 1 : end;
+        }
+    }
+    mmu_trace = test_env("XBOX360_MMU_TRACE") != nullptr;
+    sata_trace = test_env("XBOX360_SATA_TRACE") != nullptr;
+    watch_physical = watch_length = watch_printed = 0;
+    if (const char *w = test_env("XBOX360_WATCH"); w && *w) {
+        char *end = nullptr;
+        watch_physical = std::strtoull(w, &end, 0);
+        watch_length = end && *end == ',' ? std::strtoull(end + 1, nullptr, 0) : 8;
+    }
+    census.clear();
+    xex_key_seeded = false;
+    edram_crc_hooked = false;
+    pc_sample_from = test_env("XBOX360_PC_SAMPLE") ? std::strtoull(test_env("XBOX360_PC_SAMPLE"), nullptr, 0) : 0;
+    stop_at = test_env("XBOX360_STOP_AT") ? std::strtoull(test_env("XBOX360_STOP_AT"), nullptr, 0) : 0;
+    ci.invalidate_all();
+    ci.stats = {};
+    ci_enabled = ram_in_layer && !test_env("XBOX360_NO_CI");
+    ci.verify = test_env("XBOX360_CI_VERIFY") != nullptr;
+    for (auto &c : threads) c.census = test_env("XBOX360_CENSUS") ? &census : nullptr;
+    xlat_enabled = test_env("XBOX360_NO_XLAT_CACHE") == nullptr;
+    xlat = {};
+    ++xlat_epoch;
+    mapping_changes = 0;
+    hid6_seen = 0;
+    xenos_gpu.connect(ram, RAM_SIZE);
+    xenos_gpu.machine = this;
+    xenos_gpu.graphics_interrupt = [](void *m, char *why, size_t why_size) {
+        return static_cast<core *>(m)->graphics_interrupt(why, why_size);
+    };
+    xenos_gpu.ana_write = [](void *m, u32 reg, u32 value) {
+        auto &smc = static_cast<core *>(m)->smc;
+        smc.ana[reg] = value;
+        smc.ana_written[reg] = true;
+        report_unmodelled("xbox360 SMC", "ANA register written (through XDVO): kept, no video output modelled (register)", reg);
+    };
+    xenos_gpu.interrupt = [](void *m, u32 mask, char *why, size_t why_size) {
+        return static_cast<core *>(m)->gpu_interrupt(mask, why, why_size);
+    };
+    xenos_gpu.frame_cycles = CYCLES_PER_FRAME;
+    boot_stand_in();
+}
+
+core::~core() {
+    if (ram_in_layer) PPC::host_mmu::teardown();
+}
+
+// The host memory layer takes RAM when it can: on EL1, where the adapter prepared its windows
+// (el1::prepare_x360_memory), or in a process with 4 KB pages. It refuses elsewhere (16 KB pages
+// in process), and RAM is an allocation of the machine's own.
+bool core::take_ram_into_layer() {
+    if (test_env("XBOX360_NO_HOST_LAYER")) return false;
+    PPC::host_mmu::client c{};
+    c.host_dispatch = true;
+    c.opaque = this;
+    c.context = [](void *opaque, u32 token, u64, u8 *dispatch, u8 *slow) {
+        auto *m = static_cast<core *>(opaque);
+        m->layer_token = token;
+        m->layer_aperture = dispatch;
+        m->layer_slow_aperture = slow;
+    };
+    c.windows = [](void *opaque, u8 *window) { static_cast<core *>(opaque)->layer_window = window; };
+    c.fallback = [](void *, u8) -> void * { return PPC::ci::engine::miss_p(); };
+    // A window fault: the cached interpreter's (a RAM page it maps, or an exit at the instruction).
+    c.fault = [](void *opaque, u32 linear, bool write, bool outside, const u64 *gprs, u64 pc, u64 *) {
+        return static_cast<core *>(opaque)->ci.window_fault(linear, write, outside, gprs, pc);
+    };
+    // The layer copies the RAM it is given; fresh RAM is zero.
+    std::unique_ptr<u8[], free_deleter> zero(static_cast<u8 *>(std::calloc(RAM_SIZE, 1)));
+    u8 *layer_ram{};
+    if (!zero || !PPC::host_mmu::setup(c, zero.get(), static_cast<u32>(RAM_SIZE), &layer_ram)) return false;
+    ram = layer_ram;
+    ram_in_layer = true;
+    return true;
+}
+
+void core::print_census() const {
+    std::vector<std::pair<u64, const PPC::op_entry *>> rows;
+    u64 total = 0;
+    for (const auto &[e, n] : census) {
+        rows.push_back({n, e});
+        total += n;
+    }
+    std::sort(rows.begin(), rows.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+    std::fprintf(stderr, "[xbox360 census] %llu instructions, %zu kinds\n", static_cast<unsigned long long>(total),
+                 rows.size());
+    u64 running = 0;
+    for (const auto &[n, e] : rows) {
+        running += n;
+        std::fprintf(stderr, "[xbox360 census] %-10s %12llu %6.2f%% %6.2f%%\n", e->name, static_cast<unsigned long long>(n),
+                     100.0 * static_cast<double>(n) / static_cast<double>(total),
+                     100.0 * static_cast<double>(running) / static_cast<double>(total));
+    }
+}
+
+// The interrupt controller's line to a thread: with MSR[EE] set and a vector above its priority
+// pending, the External interrupt. In the reference mode this is asked at each slice's start and
+// after each instruction that leaves EE set; the interrupt's handler acknowledges it at the IIC.
+void core::take_external(PPC::core &c, bool slice_start) {
+    if (!(c.regs.msr & PPC::MSR_EE)) return;
+    if (iic.deliverable(c.regs.pir) == IIC::VECTOR_NONE) {
+        // The Decrementer, below the External interrupt in priority (Book III 6.7). The 1888 kernel
+        // ends each processor's system time slice with it (0x8005FC9C). Taken at slices' starts
+        // only: the cached interpreter runs mtmsrd inline, so the check after an instruction that
+        // sets EE falls elsewhere there, and the two would part (they agree at slice starts).
+        if (c.dec_pending && slice_start) {
+            report_unmodelled("xbox360 threads", "the decrementer interrupt: taken at the next slice's start after DEC passes zero (up to a slice late)");
+            c.take_decrementer_interrupt();
+        }
+        return;
+    }
+    if (mmu_trace)
+        std::fprintf(stderr, "[xbox360 mmu] thread %u: external interrupt (vector %02x) at %016llx, MSR %016llx, r1 %016llx\n",
+                     c.regs.pir, iic.deliverable(c.regs.pir), static_cast<unsigned long long>(c.regs.pc),
+                     static_cast<unsigned long long>(c.regs.msr), static_cast<unsigned long long>(c.regs.gpr[1]));
+    c.take_external_interrupt();
+}
+
+void core::setup_ci() {
+    PPC::ci::machine m{};
+    m.opaque = this;
+    m.code_page = [](void *opaque, PPC::core &, u64 ea, u32 &physical) {
+        auto *self = static_cast<core *>(opaque);
+        const translation t = self->translate(ea, access::fetch);
+        if (t.what != translation::kind::ram || t.physical + 4 > RAM_SIZE) return false;
+        physical = static_cast<u32>(t.physical);
+        return true;
+    };
+    m.ram = [](void *opaque) -> const u8 * { return static_cast<core *>(opaque)->ram; };
+    // The regime: what decides an effective address's code. Every translation change is a new
+    // generation (they are rare: about 265 in the 4532 boot); the thread's own SLB is in it by its
+    // number; and the MSR bits the blocks depend on.
+    m.key = [](void *opaque, const PPC::core &c) -> u64 {
+        const u64 msr = c.regs.msr;
+        const u64 bits = ((msr & PPC::MSR_SF) ? 16 : 0) | ((msr & PPC::MSR_HV) ? 8 : 0) | ((msr & PPC::MSR_PR) ? 4 : 0) |
+                         ((msr & PPC::MSR_IR) ? 2 : 0) | ((msr & PPC::MSR_DR) ? 1 : 0);
+        return (static_cast<core *>(opaque)->mapping_changes << 16) | (static_cast<u64>(c.regs.pir) << 8) | bits;
+    };
+    m.select = [](void *opaque, u64 key) -> u8 * {
+        auto *self = static_cast<core *>(opaque);
+        return PPC::host_mmu::select_context(key) ? self->layer_aperture : nullptr;
+    };
+    m.publish = [](void *, u32 ea, u32 physical, void *p) {
+        return PPC::host_mmu::publish(PPC::host_mmu::HOT_BANK, ea, physical, p) != nullptr;
+    };
+    m.window = [](void *opaque) -> u8 * { return static_cast<core *>(opaque)->layer_window; };
+    // Plain RAM only, and a write only where it would not be reported (a read-only real-mode entry
+    // is written with a report, which the interpreter's path makes).
+    m.data_page = [](void *opaque, PPC::core &, u64 ea, bool write, u32 &physical) {
+        auto *self = static_cast<core *>(opaque);
+        const translation t = self->translate(ea, write ? access::write : access::read);
+        if (t.what != translation::kind::ram || (t.physical | 0xfff) >= RAM_SIZE || (write && !t.writable)) return false;
+        physical = static_cast<u32>(t.physical);
+        return true;
+    };
+    m.map = [](void *, u32 linear, u32 physical, bool write) { return PPC::host_mmu::map_page(linear, physical, write); };
+    m.invalidate_code = [](void *, u32 page) { PPC::host_mmu::invalidate_code(page); };
+    m.io_read = [](void *opaque, PPC::core &, u64 ea, u32 size, u64 &value) {
+        translation t{};
+        return static_cast<core *>(opaque)->load_checked(ea, size, access::read, value, t);
+    };
+    m.io_write = [](void *opaque, PPC::core &, u64 ea, u32 size, u64 value) {
+        translation t{};
+        return static_cast<core *>(opaque)->write_checked(ea, size, value, t);
+    };
+    ci.m = m;
+}
+
+PPC::core *core::stopped_thread() {
+    for (auto &c : threads)
+        if (c.stopped) return &c;
+    return nullptr;
+}
+
+// The threads take turns, SLICE instructions each, in a fixed order, so every run is the same. The
+// hardware runs them side by side, so a round of slices is SLICE cycles of machine time for all of
+// them: the time base and decrementers advance once per round.
+static constexpr u64 SLICE = 1024;
+
+void core::run_cpu(u64 budget) {
+    while (budget && !stopped_thread()) {
+        if (hits_from && machine_cycles >= hits_from) {
+            ci_enabled = false;
+            for (auto &c : threads) c.hits_left = 10000;
+            hits_from = 0;
+            std::fprintf(stderr, "[xbox360] PC hits armed at %llu cycles; the plain interpreter from here\n",
+                         static_cast<unsigned long long>(machine_cycles));
+        }
+        const u64 slice = budget < SLICE ? budget : SLICE;
+        bool any = false;
+        for (auto &c : threads) {
+            if (c.suspended) continue;
+            any = true;
+            running = &c;
+            // An interrupt pending at the thread when its slice starts is taken first.
+            take_external(c, true);
+            if (ci_enabled) ci.run(c, slice);
+            else c.run(slice);
+            if (c.stopped) break;
+            if (c.stopped) break;
+        }
+        if (stopped_thread()) break;
+        if (!any) {
+            threads[0].stop("every thread is suspended, and nothing modelled can wake one");
+            break;
+        }
+        const u64 before = machine_cycles;
+        machine_cycles += slice;
+        // The SMC's clock interrupt, each millisecond of machine time (smc.h).
+        if (machine_cycles / CLOCK_PERIOD != before / CLOCK_PERIOD) {
+            if (smc.clock_tick()) pci_interrupt(0);
+            // The USB controllers' time-driven state (EHCI's frame list rollover), each millisecond.
+            for (u32 i = 0; i < ehci.size(); ++i) {
+                ehci[i].advance(machine_cycles);
+                ehci_interrupt(i);
+            }
+            ohci_frames();
+            // The audio engines play on.
+            audio.advance(machine_cycles, audio_memory());
+            audio_interrupt();
+            seed_retail_xex_key();
+            hook_edram_crc_compare();
+            // A command processor ring held by a WAIT_REG_MEM tries again.
+            char why[200];
+            if (!xenos_gpu.tick(machine_cycles, why, sizeof why)) {
+                cpu().stop("%s", why);
+                break;
+            }
+        }
+        // A command processor ring held by a WAIT_REG_MEM, polled (GPU::core::WAIT_POLL).
+        if (xenos_gpu.cp.held() && machine_cycles / GPU::core::WAIT_POLL != before / GPU::core::WAIT_POLL) {
+            char why[200];
+            if (!xenos_gpu.poll(machine_cycles, why, sizeof why)) {
+                cpu().stop("%s", why);
+                break;
+            }
+        }
+        // XBOX360_STOP_AT=N stops the machine once N machine cycles have passed, for its report.
+        if (stop_at && machine_cycles >= stop_at) {
+            threads[0].stop("stopped by request at %llu machine cycles (XBOX360_STOP_AT)",
+                            static_cast<unsigned long long>(machine_cycles));
+            break;
+        }
+        for (u64 tick = (before >> 6) + 1; tick <= (machine_cycles >> 6); ++tick) {
+            for (auto &c : cores) c.tick();
+            for (auto &c : threads) c.tick();
+        }
+        budget -= slice;
+    }
+    if (PPC::core *c = stopped_thread(); c && !stop_reported) {
+        running = c;
+        report_stop();
+    }
+}
+
+// A CTRL write (CBE Handbook Table 10-3): a thread can suspend itself and resume its sibling, never
+// suspend the sibling; RUN is kept with its history bit. Only in hypervisor state.
+void core::ctrl_written(PPC::core &who, u32 value) {
+    if ((who.regs.msr & (PPC::MSR_HV | PPC::MSR_PR)) != PPC::MSR_HV) {
+        report_unmodelled("xbox360 CTRL", "a write outside hypervisor state, ignored as the hardware does");
+        return;
+    }
+    PPC::core_shared &s = *who.shared;
+    const u32 t = who.regs.pir, sibling = t ^ 1;
+    const u32 own_te = who.second_thread ? PPC::CTRL_TE1 : PPC::CTRL_TE0;
+    const u32 other_te = who.second_thread ? PPC::CTRL_TE0 : PPC::CTRL_TE1;
+    if (value & PPC::CTRL_RUN) s.ctrl |= who.second_thread ? 0x4000u : 0x8000u;
+    s.ctrl = (s.ctrl & ~PPC::CTRL_RUN) | (value & PPC::CTRL_RUN);
+    if ((value & other_te) && !(s.ctrl & other_te)) {
+        s.ctrl |= other_te;
+        wake_thread(sibling, 0b101); // resumed by a CTRL write
+    }
+    if (!(value & own_te)) {
+        s.ctrl &= ~own_te;
+        who.suspended = true;
+        cpu_power_settle();
+    }
+}
+
+// A resumed thread starts at the system reset vector (CBE Handbook 10.8.2).
+void core::wake_thread(u32 t, u32 reason) {
+    PPC::core &c = threads[t];
+    if (!c.suspended) return;
+    c.suspended = false;
+    c.shared->ctrl |= (t & 1) ? PPC::CTRL_TE1 : PPC::CTRL_TE0;
+    ever_ran[t] = true;
+    c.system_reset(reason);
+}
+
+// Where the CPU stopped and why: its registers, the last POST code and the instruction it stopped at.
+void core::report_stop() {
+    stop_reported = true;
+    if (!census.empty()) print_census();
+    if (ci_enabled) ci.print_stats();
+    const auto &r = cpu().regs;
+    std::fprintf(stderr, "[xbox360] thread %u stopped after %llu of its instructions (%llu cycles in all): %s\n", r.pir,
+                 static_cast<unsigned long long>(cpu().cycles), static_cast<unsigned long long>(machine_cycles),
+                 cpu().stop_reason);
+    for (const auto &c : threads)
+        if (&c != &cpu())
+            std::fprintf(stderr, "[xbox360]   thread %u %s  pc %016llx  %llu instructions, %llu interrupts\n",
+                         c.regs.pir, c.suspended ? (ever_ran[c.regs.pir] ? "suspended" : "not started") : "running",
+                         static_cast<unsigned long long>(c.regs.pc), static_cast<unsigned long long>(c.cycles),
+                         static_cast<unsigned long long>(c.interrupts_taken));
+    std::fprintf(stderr, "[xbox360]   thread %u took %llu interrupts\n", r.pir,
+                 static_cast<unsigned long long>(cpu().interrupts_taken));
+    if (!firmware_ready) return;
+    std::fprintf(stderr, "[xbox360]   POST %02x  pc %016llx  lr %016llx  ctr %016llx\n", post,
+                 static_cast<unsigned long long>(r.pc), static_cast<unsigned long long>(r.lr),
+                 static_cast<unsigned long long>(r.ctr));
+    std::fprintf(stderr, "[xbox360]   msr %016llx  cr %08x  xer %08x\n", static_cast<unsigned long long>(r.msr),
+                 r.cr_value(), r.xer);
+    for (u32 i = 0; i < 32; i += 4)
+        std::fprintf(stderr, "[xbox360]   r%-2u %016llx  r%-2u %016llx  r%-2u %016llx  r%-2u %016llx\n", i,
+                     static_cast<unsigned long long>(r.gpr[i]), i + 1, static_cast<unsigned long long>(r.gpr[i + 1]),
+                     i + 2, static_cast<unsigned long long>(r.gpr[i + 2]), i + 3,
+                     static_cast<unsigned long long>(r.gpr[i + 3]));
+    // XBOX360_RAM_DUMP=path writes RAM there as it stands, to read the code that ran.
+    // XBOX360_RAM_DUMP_BYTES=N writes only RAM's first N bytes.
+    if (const char *path = test_env("XBOX360_RAM_DUMP"); path && ram) {
+        u64 bytes = RAM_SIZE;
+        if (const char *limit = test_env("XBOX360_RAM_DUMP_BYTES")) bytes = std::min<u64>(RAM_SIZE, std::strtoull(limit, nullptr, 0));
+        if (FILE *f = std::fopen(path, "wb")) {
+            const size_t written = std::fwrite(ram, 1, bytes, f);
+            const bool closed = std::fclose(f) == 0;
+            if (written == bytes && closed) {
+                std::fprintf(stderr, "[xbox360]   RAM written to %s\n", path);
+            } else {
+                std::remove(path);
+                std::fprintf(stderr, "[xbox360]   RAM NOT written to %s: %zu of %llu bytes went out (disk full?)\n", path,
+                             written, static_cast<unsigned long long>(bytes));
+            }
+        } else {
+            std::fprintf(stderr, "[xbox360]   cannot write RAM to %s\n", path);
+        }
+    }
+    // The stack's back chain: each frame's first word is the caller's r1, and the 360's compiler
+    // saves the return address 8 bytes below that (stw r12,-8(r1) before stwu). From r1, or from
+    // XBOX360_STOP_CHAIN=address (another thread's frame, found from a pointer into its stack).
+    auto word = [&](u64 ea, u32 &value) {
+        const translation t = translate(ea, access::read);
+        if (t.what == translation::kind::fault) return false;
+        const u8 *p = bytes_at(t, 4, false);
+        if (!p) return false;
+        value = (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3];
+        return true;
+    };
+    // XBOX360_STOP_CHAIN=address[,address...]: each a frame to follow besides r1's (another thread's
+    // stack, found from a pointer into it).
+    std::vector<u64> chains{r.gpr[1]};
+    for (const char *from = test_env("XBOX360_STOP_CHAIN"); from && *from;) {
+        char *end = nullptr;
+        const u64 at = std::strtoull(from, &end, 0);
+        if (end == from) break;
+        chains.push_back(at);
+        from = *end == ',' ? end + 1 : end;
+    }
+    for (u64 frame : chains) {
+        std::fprintf(stderr, "[xbox360]   back chain from %08llx:", static_cast<unsigned long long>(frame));
+        for (int depth = 0; depth < 24; ++depth) {
+            u32 caller = 0, saved_lr = 0;
+            if (!word(frame, caller)) {
+                std::fprintf(stderr, " (%08llx does not translate)", static_cast<unsigned long long>(frame));
+                break;
+            }
+            if (!caller || caller <= frame || caller - frame > 0x10000) {
+                std::fprintf(stderr, " (ends: %08x)", caller);
+                break;
+            }
+            if (!word(caller - 8, saved_lr)) break;
+            std::fprintf(stderr, " %08x", saved_lr);
+            frame = caller;
+        }
+        std::fprintf(stderr, "\n");
+    }
+    // XBOX360_STOP_WORDS=address,count[;address,count...] prints count words of guest memory from
+    // each address.
+    for (const char *spec = test_env("XBOX360_STOP_WORDS"); spec && *spec;) {
+        char *end = nullptr;
+        u64 at = std::strtoull(spec, &end, 0) & ~3ull;
+        if (end == spec) break;
+        u64 count = 64;
+        if (*end == ',') count = std::strtoull(end + 1, &end, 0);
+        for (u64 n = 0; n < count; ++n, at += 4) {
+            u32 value = 0;
+            if (n % 8 == 0) std::fprintf(stderr, "%s[xbox360]   %08llx:", n ? "\n" : "", static_cast<unsigned long long>(at));
+            if (word(at, value)) std::fprintf(stderr, " %08x", value);
+            else std::fprintf(stderr, " --------");
+        }
+        std::fprintf(stderr, "\n");
+        spec = *end == ';' ? end + 1 : end;
+    }
+    // XBOX360_STOP_DUMP=address,length,path[;...] writes each virtual range to a file, translated a
+    // page at a time from the stopped thread's view (zeros where a page does not translate).
+    for (const char *spec = test_env("XBOX360_STOP_DUMP"); spec && *spec;) {
+        char *end = nullptr;
+        const u64 from = std::strtoull(spec, &end, 0);
+        if (end == spec || *end != ',') break;
+        const u64 length = std::strtoull(end + 1, &end, 0);
+        if (*end != ',') break;
+        const char *path = end + 1;
+        const char *stop = std::strchr(path, ';');
+        const std::string file(path, stop ? static_cast<size_t>(stop - path) : std::strlen(path));
+        std::vector<u8> bytes(length);
+        u64 missing = 0;
+        for (u64 at = 0; at < length; at += 4) {
+            u32 value = 0;
+            if (!word(from + at, value)) {
+                ++missing;
+                continue;
+            }
+            for (u32 i = 0; i < 4 && at + i < length; ++i) bytes[at + i] = static_cast<u8>(value >> (24 - 8 * i));
+        }
+        if (FILE *f = std::fopen(file.c_str(), "wb")) {
+            std::fwrite(bytes.data(), 1, bytes.size(), f);
+            std::fclose(f);
+            std::fprintf(stderr, "[xbox360]   %08llx+%llx written to %s (%llu words did not translate)\n", static_cast<unsigned long long>(from),
+                         static_cast<unsigned long long>(length), file.c_str(), static_cast<unsigned long long>(missing));
+        }
+        spec = stop ? stop + 1 : path + file.size();
+    }
+    // The display's timing and viewport as the CPU wrote them (the kernel's line waits read them).
+    std::fprintf(stderr, "[xbox360]   display:");
+    for (u32 offset : {0x6000u, 0x6004u, 0x6008u, 0x600cu, 0x6010u, 0x6014u, 0x6018u, 0x601cu, 0x6020u, 0x6534u, 0x6538u, 0x653cu, 0x6540u, 0x6544u, 0x6580u, 0x6584u}) {
+        u32 value = 0;
+        std::fprintf(stderr, " +%x %s", offset, xenos_gpu.display_value(offset, value) ? "" : "(unwritten)");
+        std::fprintf(stderr, "%x", value);
+    }
+    std::fprintf(stderr, "\n");
+    if (const translation t = translate(r.pc, access::fetch); t.what != translation::kind::fault)
+        if (const u8 *p = bytes_at(t, 4, false)) {
+            const u32 op = (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3];
+            char text[80];
+            PPC::disassemble(op, r.pc, text, sizeof text);
+            std::fprintf(stderr, "[xbox360]   at pc: %08x  %s\n", op, text);
+        }
+}
+
+// The retail XEX key, seeded (the owner's decision, 2026-12-02). The 1888 hypervisor decrypts the
+// key of an image with no manufacturing flags (the dashboard's, most of the system's) with the 16
+// bytes at real address 0x54 (HV 0x3594), which it derives at boot (HV 0x2340) as the first 16
+// bytes of HMAC-SHA1(the 8 bytes at HV+0x18, the XEX1 key at its globals +1088). HV+0x18 is read
+// from the security engine at 0x250B8 (HV 0x233C), which reads 0 here: a real chip returns a fixed
+// value no source gives, and HMAC cannot be undone to find it. So where 0x54 holds what that
+// derivation gives from 0, the retail XEX2 key is put in its place: the key the dashboard's
+// blocks decrypt with (checked against their SHA-1s). Both keys are public facts (Xenia lists
+// them). Checked once a millisecond: the hypervisor derives it about 0.05 s into a boot and first
+// uses it seconds later.
+void core::seed_retail_xex_key() {
+    static constexpr u32 AT = 0x54;
+    static constexpr std::array<u8, 16> XEX1_KEY{0xa2, 0x6c, 0x10, 0xf7, 0x1f, 0xd9, 0x35, 0xe9,
+                                                 0x8b, 0x99, 0x92, 0x2c, 0xe9, 0x32, 0x15, 0x72};
+    static constexpr std::array<u8, 16> XEX2_RETAIL_KEY{0x20, 0xb1, 0x85, 0xa5, 0x9d, 0x28, 0xfd, 0xc3,
+                                                        0x40, 0x58, 0x3f, 0xbb, 0x08, 0x96, 0xbf, 0x91};
+    if (xex_key_seeded || !ram) return;
+    static const sha1::digest from_zero = sha1::hmac(std::array<u8, 8>{}, XEX1_KEY);
+    if (!std::equal(from_zero.begin(), from_zero.begin() + 16, ram + AT)) return;
+    std::copy(XEX2_RETAIL_KEY.begin(), XEX2_RETAIL_KEY.end(), ram + AT);
+    xex_key_seeded = true;
+    report_unmodelled("xbox360 hypervisor",
+                      "the retail XEX key seeded at 0x54, where the hypervisor derived one from the security engine's "
+                      "0x250B8 (read as 0; its real value has no source)");
+}
+
+// The 1888 kernel's EDRAM training compares the link's CRCs with its tables "qualification" and
+// "validation" (0x80095C68, from states 5 and 7 of 0x800987C8). Each table's CRCs are those of its
+// own test stream's traffic, which nothing here computes, and the ports answer qualification's
+// (xenos_edram.h). The owner's decision (2026-12-02): hook the training rather than model when the
+// ports hold which. The comparison's four mismatch stores (li r3,0) become nops once the kernel is in
+// RAM, so it passes; it still reads every port. Matched on its words, so another kernel is left alone.
+void core::hook_edram_crc_compare() {
+    static constexpr u32 START = 0x95c68, START_WORD = 0x38600001, MISMATCH = 0x38600000, NOP = 0x60000000;
+    static constexpr std::array<u32, 4> STORES{0x95ca8, 0x95cf8, 0x95d34, 0x95d6c};
+    if (edram_crc_hooked || !ram) return;
+    const auto word = [&](u32 at) { return u32{ram[at]} << 24 | u32{ram[at + 1]} << 16 | u32{ram[at + 2]} << 8 | ram[at + 3]; };
+    if (word(START) != START_WORD) return;
+    for (u32 at : STORES)
+        if (word(at) != MISMATCH) return;
+    for (u32 at : STORES)
+        for (u32 i = 0; i < 4; ++i) ram[at + i] = static_cast<u8>(NOP >> (24 - 8 * i));
+    edram_crc_hooked = true;
+    report_unmodelled("xbox360 kernel",
+                      "the EDRAM training's CRC comparison (1888: 0x80095C68) hooked to pass: which test's CRCs the link "
+                      "holds has no source (the owner's decision)");
+}
+
+// The graphics interrupt (the display's vertical blank): the Xenos bridge's graphics routing
+// (+0x104004C, the kernel's code 0x42: bit 31 on, the target threads' mask in bits 8-13, the vector
+// divided by 4 in bits 0-5; 1888's 0x80000496, vector 0x58 at thread 2, its handler 0x8009DAC0).
+bool core::graphics_interrupt(char *why, size_t why_size) {
+    u32 route = 0;
+    if (!xenos_bridge.peek(0x104004c, route) || !(route >> 31)) {
+        std::snprintf(why, why_size, "Xenos: the graphics interrupt raised but not routed (+0x104004C %08x)", route);
+        return false;
+    }
+    interrupt_wakes(iic.raise(static_cast<u8>((route & 0x3f) << 2), (route >> 8) & 0x3f));
+    return true;
+}
+
+// Xenos's command processor interrupting the CPUs an INTERRUPT packet names (a bit per hardware
+// thread): each through its own XPS routing on the Xenos bridge (+0x1040058 + 4n, the kernel's code
+// 0x45 + n: bit 31 on, the target threads' mask in bits 8-13, the vector divided by 4 in bits 0-5;
+// 1888's are vector 0x54 at thread n). The 1888 kernel connects its per-CPU handler there
+// (0x8009DC50, from 0x800DE8AC), whose DPC calls Direct3D's callback with source 1 (the command
+// stream's); its graphics handler (0x8009DAC0, vector 0x58 on thread 2, +0x104004C) calls it with 0.
+bool core::gpu_interrupt(u32 cpu_mask, char *why, size_t why_size) {
+    for (u32 n = 0; n < 6; ++n) {
+        if (!(cpu_mask & (1u << n))) continue;
+        u32 route = 0;
+        if (!xenos_bridge.peek(0x1040058 + 4 * n, route) || !(route >> 31)) {
+            std::snprintf(why, why_size, "Xenos CP: INTERRUPT (%08x) to thread %u, whose XPS interrupt is not routed (+0x%x %08x)", cpu_mask, n,
+                          0x1040058 + 4 * n, route);
+            return false;
+        }
+        interrupt_wakes(iic.raise(static_cast<u8>((route & 0x3f) << 2), (route >> 8) & 0x3f));
+    }
+    report_unmodelled("xbox360 Xenos", "the command processor's INTERRUPT: each named thread's XPS routing (+0x1040058 + 4n) raised");
+    return true;
+}
+
+u32 core::finish_frame() {
+    run_cpu(CYCLES_PER_FRAME);
+    ++frames;
+    // XBOX360_PC_SAMPLE=frame: from that frame on, each frame's end prints every thread that is not
+    // in the kernel's idle loop (1888: 0x8005F2A0-0x8005F2C0), with its LR and stack pointer.
+    if (pc_sample_from && frames >= pc_sample_from)
+        for (const auto &c : threads)
+            if (c.regs.pc < 0x8005f2a0 || c.regs.pc > 0x8005f2c0)
+                std::fprintf(stderr, "[xbox360 sample] frame %llu thread %u pc %08llx lr %08llx r1 %08llx\n", static_cast<unsigned long long>(frames),
+                             c.regs.pir, static_cast<unsigned long long>(c.regs.pc), static_cast<unsigned long long>(c.regs.lr),
+                             static_cast<unsigned long long>(c.regs.gpr[1]));
+    scan_out();
+    auto &display = pios.display.display;
+    display.active_draw_buffer ^= 1;
+    return display.active_draw_buffer;
+}
+
+// The picture: the scan-out's primary surface as its registers stand at the frame's end. Its pixels
+// are 32 bits, B, G, R, A in memory, tiled in 32x32 blocks as the GPU's 2D textures are (libxenon's
+// console writes its framebuffer so: console.c console_pset32, used as documentation; its layout is
+// XENOS::tiled_offset_2d's). Not modelled: the scaler, the colour matrix and gamma, the overlay, and
+// when in the frame a flip takes effect. The output is 1280x720; a larger surface is cut.
+void core::scan_out() {
+    auto &display = pios.display.display;
+    u32 *out = static_cast<u32 *>(display.output[display.active_draw_buffer]);
+    std::fill_n(out, static_cast<size_t>(DISPLAY_WIDTH) * DISPLAY_HEIGHT, 0xff000000u);
+    GPU::core::surface s{};
+    if (!ram || !xenos_gpu.scanout(s) || !s.width || !s.height || !s.pitch) return;
+    if ((s.control & 3) != 2) {
+        report_unmodelled("xbox360 Xenos GPU", "the scan-out's surface depth (D1GRPH_CONTROL bits 0-1) not 32 bits: not drawn", s.control);
+        return;
+    }
+    report_unmodelled("xbox360 Xenos GPU",
+                      "the scan-out: the primary surface (+0x6110) drawn at each frame's end, 32 bits a pixel, tiled "
+                      "(libxenon's layout); no scaler, colour matrix, gamma or overlay");
+    // Printed where the surface's shape changes, or its address is neither of the last two shown (a
+    // double buffer's flips are not).
+    if ((s.address != shown_surface.address && s.address != flipped_from) || s.pitch != shown_surface.pitch || s.width != shown_surface.width ||
+        s.height != shown_surface.height || s.x != shown_surface.x || s.y != shown_surface.y)
+        std::fprintf(stderr, "[xbox360] scan-out: surface %08x, pitch %u, %ux%u at (%u, %u), control %08x (frame %llu)\n", s.address, s.pitch,
+                     s.width, s.height, s.x, s.y, s.control, static_cast<unsigned long long>(frames));
+    if (s.address != shown_surface.address) {
+        flipped_from = shown_surface.address;
+    }
+    shown_surface = s;
+    const u32 width = std::min(s.width, DISPLAY_WIDTH), height = std::min(s.height, DISPLAY_HEIGHT);
+    const u64 base = s.address & (RAM_SIZE - 1);
+    for (u32 y = 0; y < height; ++y)
+        for (u32 x = 0; x < width; ++x) {
+            const u64 at = base + 4ull * XENOS::tiled_offset_2d(s.x + x, s.y + y, s.pitch, 2);
+            if (at + 4 > RAM_SIZE) continue;
+            const u8 *p = ram + at;
+            out[static_cast<size_t>(y) * DISPLAY_WIDTH + x] = 0xff000000u | u32{p[2]} << 16 | u32{p[1]} << 8 | p[0];
+        }
+}
+
+u32 core::step_master(u32 cycles) {
+    run_cpu(cycles);
+    return 0;
+}
+
+void core::get_framevars(framevars &out) {
+    out = {};
+    out.master_frame = frames;
+    out.master_cycle = machine_cycles;
+}
+
+} // namespace XBOX360

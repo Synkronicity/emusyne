@@ -1,0 +1,101 @@
+#pragma once
+#include <array>
+#include <cstddef>
+
+#include <memory>
+#include <vector>
+
+#include "helpers/int.h"
+#include "xenos_draw.h"
+#include "xenos_regs.h"
+
+// Xenos's command processor (XENOS_GPU_PLAN.md): the ring buffer the kernel and Direct3D feed, its
+// indirect buffers, and the PM4 packets in them, executed at the packet level as Xenia does: the
+// PFP and ME microcode the kernel loads is kept (xbox360_gpu.h) but not run, as its instruction set
+// has no source. It runs inline on the CPU's thread: a write to CP_RB_WPTR runs the ring from the
+// read pointer to it, in no machine time. A WAIT_REG_MEM that does not pass holds the ring there,
+// retried at the next CP_RB_WPTR write and each millisecond (core::retry).
+//
+// Values are the CPU's numbers (the board converts its BAR's byte-swapped registers at the
+// boundary). Memory the CP reads or writes is RAM by physical address; where an address carries an
+// endian mode in its low two bits (Xenia's xenos::Endian: 0 none, 1 8-in-16, 2 8-in-32, 3 16-in-32),
+// the value is swapped by it and kept little-endian in RAM, as the GPU's own bus is.
+namespace XBOX360::XENOS {
+
+struct cp_port {
+    void *context{};
+    u8 *ram{};
+    u64 ram_size{};
+    // A register another block of the board's GPU keeps (the display controller): set `handled`
+    // where it is one of its; false with `why` where the machine stops.
+    bool (*board_register)(void *, u32 index, bool writing, u32 &value, bool &handled, char *why, size_t why_size){};
+    // An INTERRUPT packet: the graphics interrupt at the hardware threads its mask names (a bit
+    // each). False with `why` where the machine stops.
+    bool (*interrupt)(void *, u32 cpu_mask, char *why, size_t why_size){};
+};
+
+struct core {
+    cp_port port;
+    // The register file PM4 writes (context state, shader and fetch constants), by dword index.
+    std::array<u32, REG::REGISTER_COUNT> file{};
+    // The host renderer (xenos_draw.h), filled by its attach. With none, draws are reported, not drawn.
+    renderer_port renderer;
+
+    void reset();
+    // The CP's own registers through BAR0 (index = offset / 4): true where it took the access,
+    // `handled` false where the register is not the CP's. A CP_RB_WPTR write runs the ring.
+    bool mmio(u32 index, bool writing, u32 &value, bool &handled, char *why, size_t why_size);
+    // A held ring tried again (a WAIT_REG_MEM): polled by the board (GPU::core::poll).
+    bool retry(char *why, size_t why_size);
+    [[nodiscard]] bool held() const { return waiting; }
+    [[nodiscard]] bool idle() const { return (rptr == wptr && !ib_held) || halted(); }
+
+private:
+    // The ring: CP_RB_BASE, CP_RB_CNTL, CP_RB_RPTR_ADDR; the pointers in dwords.
+    u32 rb_base{}, rb_cntl{}, rb_rptr_addr{}, rb_wptr_delay{}, rptr{}, wptr{};
+    u32 me_cntl{REG::ME_CNTL_HALT};
+    // CP_CPU_INT_STATUS: the CPUs INTERRUPT packets named, not acknowledged yet; CP_CPU_INT_CNTL.
+    u32 cpu_int_status{}, cpu_int_cntl{};
+    u32 scratch_umsk{}, scratch_addr{};
+    u64 bin_mask{~0ull}, bin_select{~0ull};
+    bool waiting{};
+    // The last IM_LOAD of each shader type (vertex, pixel).
+    std::array<std::shared_ptr<const shader>, 2> loaded{};
+    // Draws and resolves recorded, not handed to the renderer yet; a settle's bytes for RAM.
+    std::vector<render_command> commands;
+    // Hands the recorded commands to the renderer; with `settle`, waits for them and writes their
+    // resolves into RAM (a resolve's, before the CP goes on: the fixed clock's order).
+    bool hand_over(bool settle, char *why, size_t why_size);
+
+    [[nodiscard]] bool halted() const { return me_cntl & REG::ME_CNTL_HALT; }
+    [[nodiscard]] u32 ring_dwords() const { return (8u << (rb_cntl & REG::CNTL_BUFSZ)) / 4; }
+
+    // A stream of words: the ring (wrapping, swapped by CP_RB_CNTL) or an indirect buffer.
+    struct stream {
+        u32 base{}, size{}, at{}, end{}, swap{};
+        bool ring{};
+    };
+    // An indirect buffer held at a WAIT_REG_MEM (its words from that packet on): resumed before the
+    // ring, which has moved past the packet that called it. One level deep.
+    stream held_ib{};
+    bool ib_held{};
+    bool run(char *why, size_t why_size);
+    // Runs an indirect buffer's stream to its end or a held wait (`held`, the stream kept).
+    bool run_indirect(stream &s, bool &held, char *why, size_t why_size);
+    bool read(stream &s, u32 &word, char *why, size_t why_size);
+    [[nodiscard]] u32 left(const stream &s) const;
+    // One packet: false with `why` set where the machine stops; `held` where a WAIT_REG_MEM waits.
+    bool packet(stream &s, bool &held, char *why, size_t why_size);
+    bool type3(stream &s, u32 header, bool &held, char *why, size_t why_size);
+    bool indirect(u32 address, u32 dwords, bool &held, char *why, size_t why_size);
+
+    bool write_register(u32 index, u32 value, char *why, size_t why_size);
+    bool read_register(u32 index, u32 &value, char *why, size_t why_size);
+    // A GPU address's place in RAM: false with `why` where it is in none known.
+    bool physical(u32 address, u32 &at, char *why, size_t why_size) const;
+    bool ram_read(u32 address, u32 &value, char *why, size_t why_size) const;
+    bool ram_write(u32 address, u32 value, char *why, size_t why_size);
+    void write_back_rptr();
+};
+
+} // namespace XBOX360::XENOS

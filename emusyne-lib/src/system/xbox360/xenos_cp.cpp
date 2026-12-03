@@ -1,0 +1,661 @@
+#include <algorithm>
+#include <bit>
+#include <cstdio>
+
+#include "helpers/report_unmodelled.h"
+#include "xenos_cp.h"
+
+namespace XBOX360::XENOS {
+
+namespace {
+
+// PM4 type-3 opcodes (Xenia's xenos.h names, after AMD's).
+enum : u32 {
+    ME_INIT = 0x48, NOP = 0x10, INDIRECT_BUFFER = 0x3f, INDIRECT_BUFFER_PFD = 0x37, WAIT_FOR_IDLE = 0x26,
+    WAIT_REG_MEM = 0x3c, REG_RMW = 0x21, REG_TO_MEM = 0x3e, MEM_WRITE = 0x3d, COND_WRITE = 0x45,
+    EVENT_WRITE = 0x46, EVENT_WRITE_SHD = 0x58, EVENT_WRITE_EXT = 0x5a, EVENT_WRITE_ZPD = 0x5b,
+    DRAW_INDX = 0x22, DRAW_INDX_2 = 0x36, VIZ_QUERY = 0x23, SET_CONSTANT = 0x2d, SET_CONSTANT2 = 0x55,
+    SET_SHADER_CONSTANTS = 0x56, LOAD_ALU_CONSTANT = 0x2f, IM_LOAD = 0x27, IM_LOAD_IMMEDIATE = 0x2b,
+    INVALIDATE_STATE = 0x3b, CONTEXT_UPDATE = 0x5e, INTERRUPT = 0x54, SET_BIN_MASK = 0x50, SET_BIN_SELECT = 0x51,
+    SET_BIN_MASK_LO = 0x60, SET_BIN_MASK_HI = 0x61, SET_BIN_SELECT_LO = 0x62, SET_BIN_SELECT_HI = 0x63,
+};
+
+// An endian mode's swap (Xenia's GpuSwap).
+u32 gpu_swap(u32 v, u32 mode) {
+    switch (mode & 3) {
+        case 1: return ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
+        case 2: return std::byteswap(v);
+        case 3: return (v << 16) | (v >> 16);
+        default: return v;
+    }
+}
+
+// SET_CONSTANT's and LOAD_ALU_CONSTANT's types: where each starts in the register file.
+bool constant_base(u32 type, u32 &base) {
+    static constexpr u32 bases[] = {0x4000, 0x4800, 0x4900, 0x4908, 0x2000}; // ALU, fetch, bool, loop, registers
+    if (type >= 5) return false;
+    base = bases[type];
+    return true;
+}
+
+} // namespace
+
+void core::reset() {
+    file.fill(0);
+    rb_base = rb_cntl = rb_rptr_addr = rb_wptr_delay = rptr = wptr = 0;
+    me_cntl = REG::ME_CNTL_HALT;
+    scratch_umsk = scratch_addr = 0;
+    cpu_int_status = cpu_int_cntl = 0;
+    bin_mask = bin_select = ~0ull;
+    waiting = false;
+    loaded = {};
+    held_ib = {};
+    ib_held = false;
+    commands.clear();
+}
+
+// RAM's 512 MB are GPU addresses 0 up. An address in the memory hub's PG or WRITEBACK aperture (set
+// by Direct3D through the ring, REG::PG_START) is taken as its low 29 bits, as Xenia takes every GPU
+// address (its TranslatePhysical): no source says where those apertures lead. 1888's bootanim writes
+// a fence into the WRITEBACK aperture (C0000282), which lands so at 0x280, a gap between the
+// hypervisor's interrupt vectors that nothing else uses.
+bool core::physical(u32 address, u32 &at, char *why, size_t why_size) const {
+    const u32 a = address & ~3u;
+    if (port.ram && u64{a} + 4 <= port.ram_size) {
+        at = a;
+        return true;
+    }
+    const auto in = [&](u32 start, u32 size) { return file[size] && a >= file[start] && u64{a} + 4 <= u64{file[start]} + file[size]; };
+    if (port.ram && (in(REG::PG_START, REG::PG_SIZE) || in(REG::WRITEBACK_START, REG::WRITEBACK_SIZE)) &&
+        u64{a & 0x1fffffffu} + 4 <= port.ram_size) {
+        report_unmodelled("xenos CP", "an address in the memory hub's PG or WRITEBACK aperture: its low 29 bits (Xenia's rule, inferred)");
+        at = a & 0x1fffffffu;
+        return true;
+    }
+    std::snprintf(why, why_size, "Xenos CP: GPU address %08x is in no known aperture (RAM's 512 MB, PG, WRITEBACK)", address);
+    return false;
+}
+
+bool core::ram_read(u32 address, u32 &value, char *why, size_t why_size) const {
+    u32 at = 0;
+    if (!physical(address, at, why, why_size)) return false;
+    const u8 *p = port.ram + at;
+    value = gpu_swap(u32{p[0]} | u32{p[1]} << 8 | u32{p[2]} << 16 | u32{p[3]} << 24, address);
+    return true;
+}
+
+bool core::ram_write(u32 address, u32 value, char *why, size_t why_size) {
+    u32 at = 0;
+    if (!physical(address, at, why, why_size)) return false;
+    const u32 v = gpu_swap(value, address);
+    u8 *p = port.ram + at;
+    for (u32 i = 0; i < 4; ++i) p[i] = static_cast<u8>(v >> (8 * i));
+    return true;
+}
+
+void core::write_back_rptr() {
+    if ((rb_cntl & REG::CNTL_NO_UPDATE) || !rb_rptr_addr) return;
+    char why[160];
+    if (!ram_write(rb_rptr_addr, rptr, why, sizeof why)) {
+        report_unmodelled("xenos CP", "the read pointer's writeback address is outside RAM: not written", rb_rptr_addr);
+        return;
+    }
+    report_unmodelled("xenos CP", "read pointer written back where the CP stops (RB_BLKSZ's cadence not modelled)");
+}
+
+bool core::write_register(u32 index, u32 value, char *why, size_t why_size) {
+    if (index >= REG::REGISTER_COUNT) {
+        std::snprintf(why, why_size, "Xenos CP: a packet writes register %04x (%08x), past the register file", index, value);
+        return false;
+    }
+    if (port.board_register) {
+        bool handled = false;
+        if (!port.board_register(port.context, index, true, value, handled, why, why_size)) return false;
+        if (handled) return true;
+    }
+    if (index >= REG::SCRATCH_REG0 && index <= REG::SCRATCH_REG7) {
+        file[index] = value;
+        const u32 n = index - REG::SCRATCH_REG0;
+        // Written back where SCRATCH_UMSK has its bit (Xenia: big-endian, whatever SCRATCH_ADDR's low bits).
+        if (scratch_umsk & (1u << n)) return ram_write(((scratch_addr & ~3u) + 4 * n) | 2, value, why, why_size);
+        return true;
+    }
+    switch (index) {
+        case REG::CP_CPU_INT_ACK:
+            // Direct3D's stream acknowledges its own INTERRUPT right after it, the XPS line
+            // already raised.
+            cpu_int_status &= ~value;
+            return true;
+        case REG::COHER_STATUS_HOST:
+            // A coherency request (Direct3D waits on bit 31 after it). No GPU caches are modelled:
+            // done at once.
+            file[index] = value & 0x7fffffffu;
+            report_unmodelled("xenos CP", "a coherency request (COHER_STATUS_HOST): done at once, no GPU caches modelled", value);
+            return true;
+        case REG::SCRATCH_UMSK:
+        case REG::SCRATCH_ADDR:
+            // Direct3D sets the scratch writeback through the ring (1888's bootanim).
+            (index == REG::SCRATCH_UMSK ? scratch_umsk : scratch_addr) = value;
+            return true;
+        case REG::CP_RB_BASE: case REG::CP_RB_CNTL: case REG::CP_RB_RPTR_ADDR: case REG::CP_RB_RPTR:
+        case REG::CP_RB_WPTR: case REG::CP_RB_WPTR_DELAY: case REG::CP_RB_RPTR_WR: case REG::CP_ME_CNTL:
+            std::snprintf(why, why_size, "Xenos CP: a packet writes the CP's own register %04x (%08x)", index, value);
+            return false;
+    }
+    file[index] = value;
+    report_unmodelled("xenos CP", "a register written by a packet: kept in the register file (by index)", index);
+    return true;
+}
+
+bool core::read_register(u32 index, u32 &value, char *why, size_t why_size) {
+    if (index >= REG::REGISTER_COUNT) {
+        std::snprintf(why, why_size, "Xenos CP: a packet reads register %04x, past the register file", index);
+        return false;
+    }
+    if (port.board_register) {
+        bool handled = false;
+        if (!port.board_register(port.context, index, false, value, handled, why, why_size)) return false;
+        if (handled) return true;
+    }
+    bool handled = false;
+    if (!mmio(index, false, value, handled, why, why_size)) return false;
+    if (!handled) value = file[index];
+    return true;
+}
+
+bool core::mmio(u32 index, bool writing, u32 &value, bool &handled, char *why, size_t why_size) {
+    handled = true;
+    if (index >= REG::SCRATCH_REG0 && index <= REG::SCRATCH_REG7) {
+        if (writing) return write_register(index, value, why, why_size);
+        value = file[index];
+        return true;
+    }
+    u32 *reg = nullptr;
+    switch (index) {
+        case REG::MASTER_INT_SIGNAL:
+            if (writing) {
+                std::snprintf(why, why_size, "Xenos: MASTER_INT_SIGNAL written (%08x): it is read only", value);
+                return false;
+            }
+            // The graphics interrupt's sources. The CP's interrupts to the CPUs go through the
+            // XPS lines, not this one; no other block's (the display's, RBBM's) are modelled.
+            value = 0;
+            report_unmodelled("xenos CP", "MASTER_INT_SIGNAL read: 0, no block's graphics interrupt modelled");
+            return true;
+        case REG::CP_CPU_INT_STATUS:
+            if (writing) {
+                std::snprintf(why, why_size, "Xenos CP: CP_CPU_INT_STATUS written (%08x): it is read only", value);
+                return false;
+            }
+            value = cpu_int_status;
+            return true;
+        case REG::CP_CPU_INT_ACK:
+            if (!writing) {
+                std::snprintf(why, why_size, "Xenos CP: CP_CPU_INT_ACK read: what it reads has no source");
+                return false;
+            }
+            cpu_int_status &= ~value;
+            return true;
+        case REG::CP_CPU_INT_CNTL: reg = &cpu_int_cntl; break;
+        case REG::CP_RB_BASE:
+            // A trace, not a report: each ring set up (the kernel's, then each Direct3D device's).
+            if (writing) std::fprintf(stderr, "[xenos] CP_RB_BASE %08x\n", value);
+            reg = &rb_base;
+            break;
+        case REG::CP_RB_RPTR_ADDR: reg = &rb_rptr_addr; break;
+        case REG::CP_RB_WPTR_DELAY: reg = &rb_wptr_delay; break;
+        case REG::SCRATCH_UMSK: reg = &scratch_umsk; break;
+        case REG::SCRATCH_ADDR: reg = &scratch_addr; break;
+        case REG::CP_RB_CNTL:
+            if (!writing) {
+                value = rb_cntl;
+                return true;
+            }
+            rb_cntl = value;
+            return true;
+        case REG::CP_RB_RPTR:
+            if (writing) {
+                std::snprintf(why, why_size, "Xenos CP: CP_RB_RPTR written (%08x): it is read only (CP_RB_RPTR_WR sets it)", value);
+                return false;
+            }
+            value = rptr;
+            return true;
+        case REG::CP_RB_RPTR_WR:
+            if (!writing) {
+                std::snprintf(why, why_size, "Xenos CP: CP_RB_RPTR_WR read: what it reads has no source");
+                return false;
+            }
+            if (!(rb_cntl & REG::CNTL_RPTR_WR_ENA)) {
+                std::snprintf(why, why_size, "Xenos CP: CP_RB_RPTR_WR written (%08x) without CP_RB_CNTL's write enable (bit 31)", value);
+                return false;
+            }
+            rptr = value % ring_dwords();
+            waiting = false;
+            return true;
+        case REG::CP_RB_WPTR:
+            if (!writing) {
+                value = wptr;
+                return true;
+            }
+            wptr = value % ring_dwords();
+            // While CP_RB_CNTL's write enable is set the pointers are being reset (libxenon's
+            // Xe_pSetupRingbuffer): nothing runs.
+            if (rb_cntl & REG::CNTL_RPTR_WR_ENA) return true;
+            waiting = false;
+            return run(why, why_size);
+        case REG::CP_ME_CNTL:
+            if (!writing) {
+                value = me_cntl;
+                return true;
+            }
+            me_cntl = value;
+            if (!halted() && rptr != wptr && !waiting) return run(why, why_size);
+            return true;
+        default:
+            handled = false;
+            return true;
+    }
+    if (writing) *reg = value;
+    else value = *reg;
+    return true;
+}
+
+bool core::retry(char *why, size_t why_size) {
+    if (!waiting) return true;
+    waiting = false;
+    return run(why, why_size);
+}
+
+u32 core::left(const stream &s) const {
+    return s.ring ? (s.end + s.size - s.at) % s.size : s.end - s.at;
+}
+
+bool core::read(stream &s, u32 &word, char *why, size_t why_size) {
+    if (s.at == s.end) {
+        std::snprintf(why, why_size, "Xenos CP: a packet runs past the %s's end", s.ring ? "ring's write pointer" : "indirect buffer");
+        return false;
+    }
+    if (!ram_read(s.base + 4 * s.at, word, why, why_size)) return false;
+    word = gpu_swap(word, s.swap); // ram_read left it as stored; the stream's swap applies
+    s.at = s.ring ? (s.at + 1) % s.size : s.at + 1;
+    return true;
+}
+
+bool core::run(char *why, size_t why_size) {
+    if (halted()) {
+        report_unmodelled("xenos CP", "the ring written while the micro-engine is halted (CP_ME_CNTL bit 28): held");
+        return true;
+    }
+    if (!rb_base) {
+        std::snprintf(why, why_size, "Xenos CP: the ring run with no CP_RB_BASE");
+        return false;
+    }
+    if (ib_held) {
+        bool held = false;
+        stream s = held_ib;
+        ib_held = false;
+        if (!run_indirect(s, held, why, why_size)) return false;
+        if (held) {
+            waiting = true;
+            return true;
+        }
+    }
+    stream s{rb_base, ring_dwords(), rptr, wptr, (rb_cntl >> 16) & 3, true};
+    while (s.at != s.end) {
+        const u32 start = s.at;
+        bool held = false;
+        if (!packet(s, held, why, why_size)) {
+            rptr = start;
+            return false;
+        }
+        if (held) {
+            waiting = true;
+            // Held in an indirect buffer: the ring goes on past the packet that called it, and
+            // the buffer resumes first. Held in the ring: the wait is read again.
+            if (ib_held) rptr = s.at;
+            break;
+        }
+        rptr = s.at;
+    }
+    write_back_rptr();
+    return true;
+}
+
+bool core::indirect(u32 address, u32 dwords, bool &held, char *why, size_t why_size) {
+    if (address & 3)
+        report_unmodelled("xenos CP", "an indirect buffer's address with low bits set (an endian mode?): its words swapped as the ring's", address & 3);
+    stream s{address & ~3u, 0, 0, dwords, (rb_cntl >> 16) & 3, false};
+    return run_indirect(s, held, why, why_size);
+}
+
+bool core::run_indirect(stream &s, bool &held, char *why, size_t why_size) {
+    while (s.at != s.end) {
+        const u32 start = s.at;
+        if (!packet(s, held, why, why_size)) {
+            return false;
+        }
+        if (held) {
+            if (ib_held) {
+                // Held in a buffer inside this one: this one's rest would be lost.
+                    std::snprintf(why, why_size, "Xenos CP: a WAIT_REG_MEM waits in an indirect buffer two deep (%08x): resuming there is not modelled", s.base);
+                return false;
+            }
+            s.at = start;
+            held_ib = s;
+            ib_held = true;
+            report_unmodelled("xenos CP", "a WAIT_REG_MEM holds an indirect buffer (resumed before the ring)");
+            break;
+        }
+    }
+    return true;
+}
+
+bool core::packet(stream &s, bool &held, char *why, size_t why_size) {
+    u32 header = 0;
+    if (!read(s, header, why, why_size)) return false;
+    // A zero word: Xenia skips it as one word; Direct3D pads with them.
+    if (header == 0) return true;
+    switch (header >> 30) {
+        case 0: {
+            const u32 count = ((header >> 16) & 0x3fff) + 1, base = header & 0x7fff;
+            const bool one = header & 0x8000;
+            if (left(s) < count) {
+                std::snprintf(why, why_size, "Xenos CP: a type-0 packet (%08x) of %u words with %u left", header, count, left(s));
+                return false;
+            }
+            for (u32 n = 0; n < count; ++n) {
+                u32 v = 0;
+                if (!read(s, v, why, why_size) || !write_register(one ? base : base + n, v, why, why_size)) return false;
+            }
+            return true;
+        }
+        case 1: {
+            u32 a = 0, b = 0;
+            return read(s, a, why, why_size) && read(s, b, why, why_size) && write_register(header & 0x7ff, a, why, why_size) &&
+                   write_register((header >> 11) & 0x7ff, b, why, why_size);
+        }
+        case 2: return true;
+        default: return type3(s, header, held, why, why_size);
+    }
+}
+
+bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) {
+    const u32 opcode = (header >> 8) & 0x7f, count = ((header >> 16) & 0x3fff) + 1;
+    if (left(s) < count) {
+        std::snprintf(why, why_size, "Xenos CP: a type-3 packet (opcode %02x, %u words) with %u left", opcode, count, left(s));
+        return false;
+    }
+    const stream begin = s;
+    auto word = [&](u32 &v) { return read(s, v, why, why_size); };
+    // The packet's words not read yet: passed over, so that the next packet starts where it should.
+    auto skip_rest = [&] {
+        while (left(begin) - left(s) < count) {
+            u32 v = 0;
+            if (!word(v)) return false;
+        }
+        return true;
+    };
+    // Bit 0: predicated on the bins (Xenia): skipped unless BIN_SELECT and BIN_MASK share a bit.
+    if ((header & 1) && !(bin_select & bin_mask)) {
+        for (u32 n = 0; n < count; ++n) {
+            u32 v = 0;
+            if (!word(v)) return false;
+        }
+        return true;
+    }
+    switch (opcode) {
+        case NOP:
+        case ME_INIT:
+        case WAIT_FOR_IDLE:
+        case CONTEXT_UPDATE:
+        case INVALIDATE_STATE:
+            if (opcode != NOP)
+                report_unmodelled("xenos CP", "a packet taken with no effect modelled: ME_INIT, WAIT_FOR_IDLE, CONTEXT_UPDATE or INVALIDATE_STATE (by opcode)", opcode);
+            for (u32 n = 0; n < count; ++n) {
+                u32 v = 0;
+                if (!word(v)) return false;
+            }
+            return true;
+        case INDIRECT_BUFFER:
+        case INDIRECT_BUFFER_PFD: {
+            u32 address = 0, dwords = 0;
+            if (count != 2 || !word(address) || !word(dwords)) {
+                if (count != 2) std::snprintf(why, why_size, "Xenos CP: INDIRECT_BUFFER of %u words, not 2", count);
+                return false;
+            }
+            return indirect(address, dwords & 0xfffff, held, why, why_size);
+        }
+        case WAIT_REG_MEM:
+        case COND_WRITE: {
+            u32 info = 0, poll = 0, ref = 0, mask = 0, wait_or_reg = 0, data = 0;
+            if (!word(info) || !word(poll) || !word(ref) || !word(mask) || !word(wait_or_reg)) return false;
+            if (opcode == COND_WRITE && !word(data)) return false;
+            u32 v = 0;
+            if (info & 0x10) {
+                if (!ram_read(poll, v, why, why_size)) return false;
+            } else if (!read_register(poll, v, why, why_size)) {
+                return false;
+            }
+            v &= mask;
+            bool match = false;
+            switch (info & 7) {
+                case 0: match = false; break;
+                case 1: match = v < ref; break;
+                case 2: match = v <= ref; break;
+                case 3: match = v == ref; break;
+                case 4: match = v != ref; break;
+                case 5: match = v >= ref; break;
+                case 6: match = v > ref; break;
+                default: match = true; break;
+            }
+            if (opcode == WAIT_REG_MEM) {
+                if (!match) {
+                    held = true;
+                    report_unmodelled("xenos CP", "a WAIT_REG_MEM holds the ring (tried again at each write pointer and millisecond)");
+                }
+                return skip_rest();
+            }
+            if (!match) return skip_rest();
+            if (info & 0x100) return ram_write(wait_or_reg, data, why, why_size) && skip_rest();
+            return write_register(wait_or_reg, data, why, why_size) && skip_rest();
+        }
+        case REG_RMW: {
+            u32 info = 0, and_mask = 0, or_mask = 0, v = 0, other = 0;
+            if (!word(info) || !word(and_mask) || !word(or_mask) || !read_register(info & 0x1fff, v, why, why_size)) return false;
+            if (info >> 31) {
+                if (!read_register(and_mask & 0x1fff, other, why, why_size)) return false;
+                v &= other;
+            } else {
+                v &= and_mask;
+            }
+            if ((info >> 30) & 1) {
+                if (!read_register(or_mask & 0x1fff, other, why, why_size)) return false;
+                v |= other;
+            } else {
+                v |= or_mask;
+            }
+            return write_register(info & 0x1fff, v, why, why_size) && skip_rest();
+        }
+        case REG_TO_MEM: {
+            u32 reg = 0, address = 0, v = 0;
+            return word(reg) && word(address) && read_register(reg, v, why, why_size) && ram_write(address, v, why, why_size) && skip_rest();
+        }
+        case MEM_WRITE: {
+            u32 address = 0;
+            if (!word(address)) return false;
+            for (u32 n = 1; n < count; ++n, address += 4) {
+                u32 v = 0;
+                if (!word(v) || !ram_write(address, v, why, why_size)) return false;
+            }
+            return true;
+        }
+        case EVENT_WRITE: {
+            u32 initiator = 0;
+            if (!word(initiator)) return false;
+            if (count != 1) {
+                std::snprintf(why, why_size, "Xenos CP: EVENT_WRITE with an address (%u words): where it writes has no source", count);
+                return false;
+            }
+            report_unmodelled("xenos CP", "EVENT_WRITE: its event kept in VGT_EVENT_INITIATOR, no event modelled (by event)", initiator & 0x3f);
+            return write_register(REG::VGT_EVENT_INITIATOR, initiator & 0x3f, why, why_size);
+        }
+        case EVENT_WRITE_EXT: {
+            // A screen-extent event: the area previous draws touched, six 16-bit values (x and y in
+            // 8-pixel units, then z) at the address, swapped by its low bits. No draw's pixels are
+            // tracked: the whole range, as Xenia writes it (0-1024 for x and y, 0-1 for z), which
+            // only widens what Direct3D resolves.
+            u32 initiator = 0, address = 0;
+            if (count != 2 || !word(initiator) || !word(address)) {
+                if (count != 2) std::snprintf(why, why_size, "Xenos CP: EVENT_WRITE_EXT of %u words, not 2", count);
+                return false;
+            }
+            report_unmodelled("xenos CP", "EVENT_WRITE_EXT: the screen extents written as the whole range (no draw's pixels tracked; Xenia's)");
+            const u32 mode = address & 3, at = address & ~3u;
+            static constexpr u16 EXTENTS[6] = {0, 8192 >> 3, 0, 8192 >> 3, 0, 1};
+            for (u32 n = 0; n < 3; ++n)
+                if (!ram_write((at + 4 * n) | mode, u32{EXTENTS[2 * n]} | u32{EXTENTS[2 * n + 1]} << 16, why, why_size)) return false;
+            return write_register(REG::VGT_EVENT_INITIATOR, initiator & 0x3f, why, why_size);
+        }
+        case EVENT_WRITE_SHD: {
+            u32 initiator = 0, address = 0, v = 0;
+            if (!word(initiator) || !word(address) || !word(v)) return false;
+            if (initiator >> 31) {
+                std::snprintf(why, why_size, "Xenos CP: EVENT_WRITE_SHD writing its counter (initiator %08x): which counter has no source", initiator);
+                return false;
+            }
+            // The shaders' done event: nothing is drawn, so done at once, and its value written.
+            report_unmodelled("xenos CP", "EVENT_WRITE_SHD: the shaders done at once (nothing drawn), the value written");
+            return write_register(REG::VGT_EVENT_INITIATOR, initiator & 0x3f, why, why_size) && ram_write(address, v, why, why_size) && skip_rest();
+        }
+        case SET_CONSTANT:
+        case LOAD_ALU_CONSTANT: {
+            u32 first = 0, address = 0, dwords = 0, base = 0;
+            if (opcode == LOAD_ALU_CONSTANT) {
+                if (!word(address)) return false;
+                address &= 0x3fffffff;
+            }
+            if (!word(first)) return false;
+            if (opcode == LOAD_ALU_CONSTANT && !word(dwords)) return false;
+            if (!constant_base((first >> 16) & 0xff, base)) {
+                std::snprintf(why, why_size, "Xenos CP: %s of type %u: not one of the five known", opcode == SET_CONSTANT ? "SET_CONSTANT" : "LOAD_ALU_CONSTANT", (first >> 16) & 0xff);
+                return false;
+            }
+            u32 index = base + (first & 0x7ff);
+            if (opcode == SET_CONSTANT) {
+                for (u32 n = 1; n < count; ++n, ++index) {
+                    u32 v = 0;
+                    if (!word(v) || !write_register(index, v, why, why_size)) return false;
+                }
+                return true;
+            }
+            for (u32 n = 0; n < (dwords & 0xfff); ++n, ++index) {
+                u32 v = 0;
+                if (!ram_read((address + 4 * n) | 2, v, why, why_size) || !write_register(index, v, why, why_size)) return false;
+            }
+            return skip_rest();
+        }
+        case SET_CONSTANT2:
+        case SET_SHADER_CONSTANTS: {
+            u32 first = 0;
+            if (!word(first)) return false;
+            u32 index = first & 0xffff;
+            for (u32 n = 1; n < count; ++n, ++index) {
+                u32 v = 0;
+                if (!word(v) || !write_register(index, v, why, why_size)) return false;
+            }
+            return true;
+        }
+        case IM_LOAD:
+        case IM_LOAD_IMMEDIATE: {
+            u32 first = 0, start_size = 0;
+            if (!word(first) || !word(start_size)) return false;
+            const u32 type = opcode == IM_LOAD ? first & 3 : first;
+            if (type > 1 || (start_size >> 16)) {
+                std::snprintf(why, why_size, "Xenos CP: %s of shader type %u from %u: only vertex (0) and pixel (1) from 0 are known",
+                              opcode == IM_LOAD ? "IM_LOAD" : "IM_LOAD_IMMEDIATE", type, start_size >> 16);
+                return false;
+            }
+            // The shader's words, for the renderer: from the packet, or from memory (IM_LOAD; read as
+            // 8-in-32 words, as the ring's are: no source gives its swap).
+            if (opcode == IM_LOAD_IMMEDIATE && (start_size & 0xffff) > count - 2) {
+                std::snprintf(why, why_size, "Xenos CP: IM_LOAD_IMMEDIATE of %u words in a packet of %u", start_size & 0xffff, count);
+                return false;
+            }
+            std::vector<u32> words(start_size & 0xffff);
+            for (u32 &w : words) {
+                if (opcode == IM_LOAD_IMMEDIATE) {
+                    if (!word(w)) return false;
+                } else if (!ram_read((first & ~3u) + 4 * static_cast<u32>(&w - words.data()) | 2, w, why, why_size)) {
+                    return false;
+                }
+            }
+            if (opcode == IM_LOAD) report_unmodelled("xenos CP", "IM_LOAD from memory: its words read as 8-in-32 (inferred)");
+            loaded[type] = load_shader(type == 1, std::move(words));
+            return skip_rest();
+        }
+        case SET_BIN_MASK_LO: case SET_BIN_MASK_HI: case SET_BIN_SELECT_LO: case SET_BIN_SELECT_HI: {
+            u32 v = 0;
+            if (!word(v)) return false;
+            u64 &target = opcode <= SET_BIN_MASK_HI ? bin_mask : bin_select;
+            const u32 shift = (opcode == SET_BIN_MASK_HI || opcode == SET_BIN_SELECT_HI) ? 32 : 0;
+            target = (target & ~(0xffffffffull << shift)) | (u64{v} << shift);
+            return skip_rest();
+        }
+        case SET_BIN_MASK:
+        case SET_BIN_SELECT: {
+            u32 hi = 0, lo = 0;
+            if (!word(hi) || !word(lo)) return false;
+            (opcode == SET_BIN_MASK ? bin_mask : bin_select) = (u64{hi} << 32) | lo;
+            return skip_rest();
+        }
+        case INTERRUPT: {
+            // Generated from the command stream: the graphics interrupt at the CPUs the word names,
+            // a bit each (Xenia's reading). Direct3D first puts a callback and its argument in
+            // SCRATCH_REG4-5 and SCRATCH_REG0's writeback, and waits for its handler to clear it.
+            u32 mask = 0;
+            if (!word(mask)) return false;
+            if (!port.interrupt) {
+                std::snprintf(why, why_size, "Xenos CP: INTERRUPT (%08x) with no interrupt line connected", mask);
+                return false;
+            }
+            cpu_int_status |= mask;
+            return port.interrupt(port.context, mask, why, why_size) && skip_rest();
+        }
+        case DRAW_INDX:
+        case DRAW_INDX_2: {
+            // DRAW_INDX: a visibility query's ID, then the initiator; DRAW_INDX_2: the initiator.
+            u32 initiator = 0, dma_base = 0, dma_size = 0;
+            if (opcode == DRAW_INDX && !word(initiator)) return false;
+            if (!word(initiator)) return false;
+            // Indices from memory: VGT_DMA_BASE, VGT_DMA_SIZE follow (Xenia's layout).
+            if (((initiator >> 6) & 3) == 0 && (!word(dma_base) || !word(dma_size))) return false;
+            if (!renderer.flush) {
+                report_unmodelled("xenos CP", "a draw: not drawn, no renderer attached (by opcode)", opcode);
+                return skip_rest();
+            }
+            render_command c;
+            bool recorded = false;
+            if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded, why,
+                         why_size) ||
+                !skip_rest())
+                return false;
+            if (!recorded) return true;
+            const bool resolve = c.what == render_command::kind::resolve;
+            commands.push_back(std::move(c));
+            if (resolve) return hand_over(true, why, why_size);
+            return commands.size() < 256 || hand_over(false, why, why_size);
+        }
+        default:
+            std::snprintf(why, why_size, "Xenos CP: type-3 opcode %02x (%u words, header %08x) is not modelled", opcode, count, header);
+            return false;
+    }
+}
+
+bool core::hand_over(bool settle, char *why, size_t why_size) {
+    const u64 job = renderer.flush(renderer.context, commands);
+    commands.clear();
+    if (!settle) return true;
+    return renderer.settle(renderer.context, job, port.ram, port.ram_size, why, why_size);
+}
+
+} // namespace XBOX360::XENOS

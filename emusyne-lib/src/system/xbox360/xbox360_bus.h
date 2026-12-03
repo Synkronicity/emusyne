@@ -1,0 +1,293 @@
+#pragma once
+#include <array>
+#include <cstdlib>
+#include <memory>
+#include <span>
+#include <vector>
+#include <unordered_map>
+#include "component/cpu/ppc/ci/ppc_ci.h"
+
+#include "component/cpu/ppc/ppc.h"
+#include "component/usb/ehci.h"
+#include "component/usb/ohci.h"
+#include "helpers/int.h"
+#include "helpers/physical_io.h"
+#include "helpers/sys_interface.h"
+#include "xbox360_audio.h"
+#include "xbox360_bar_registers.h"
+#include "xbox360_ethernet.h"
+#include "xbox360_gpu.h"
+#include "xbox360_iic.h"
+#include "xbox360_sata.h"
+#include "xbox360_pci.h"
+#include "xbox360_sfcx.h"
+#include "xbox360_smc.h"
+#include "xbox360_soc.h"
+
+// The Xbox 360, first board (Xenon): low-level, so far up to the second boot stage. The CPU runs
+// one hardware thread; the GPU's and the bridge's registers are kept as written (with a report),
+// the SMC answers what is documented, and the flash controller's registers are not here yet. An access to anything unmodelled stops the machine with a record of it.
+//
+// Addresses are from Free60's boot ROM and NAND pages (notes_recipes: design-docs/X360_BRINGUP.md).
+namespace XBOX360 {
+
+// Physical addresses. A real-mode effective address with its top bit set names one directly by its
+// low 42 bits; 0x8000020000010000 is the boot ROM's RAM.
+static constexpr u64 RAM_SIZE = 512ull << 20;
+static constexpr u64 ROM_BASE = 0x20000000000ull;  // the boot ROM (1BL), read-only, below its RAM
+static constexpr u64 ROM_WINDOW = 0x10000;
+static constexpr u32 ROM_PUBKEY_BYTES = 0x110;  // XECRYPT_RSAPUB_2048
+static constexpr u32 ROM_STAND_IN_KEY = 0x200;  // where the stand-in ROM keeps it: a choice
+static constexpr u64 SRAM_BASE = 0x20000010000ull; // the boot ROM's 64 KiB of RAM
+static constexpr u64 SRAM_SIZE = 0x10000;
+static constexpr u64 FUSE_BASE = 0x20000020000ull; // fuse line n at FUSE_BASE + n * 0x200
+static constexpr u32 FUSE_LINES = 12;
+static constexpr u64 POST_REG = 0x20000061010ull;  // the boot stages' progress codes, in the top byte
+
+// The I/O window: physical 0xC0000000-0xFFFFFFFF, and the same at 0x200_C000_0000. CB's script
+// reaches PCI at 0xD0000000; the boot ROM the flash at 0x200C8000000 and libxenon the southbridge at
+// 0x200EA000000. That both name one window is inferred from those uses.
+static constexpr u64 IO_LOW = 0xc0000000ull, IO_HIGH = 0x100000000ull;
+static constexpr u64 IO_ALIAS = 0x20000000000ull;
+static constexpr u32 NAND_IO = 0xc8000000u; // the flash's logical bytes, read-only
+static constexpr u64 NAND_WINDOW = 64ull << 20;
+
+// The stand-in boot ROM maps its RAM at this effective address, through a TLB entry, before it jumps
+// to the second stage (Free60's 1BL pseudocode: "sets up tlb page", then a jump to 0x2000000 + the
+// entry point).
+static constexpr u64 BOOT_PAGE_EA = 0x2000000;
+
+// 3.2 GHz at 60 frames a second, one instruction a cycle until there is a timing model.
+static constexpr u64 CYCLES_PER_FRAME = 3'200'000'000ull / 60;
+// The SMC's clock interrupt: 1 ms (the kernel's handler counts 10000 x 100 ns a tick), in the
+// reference mode's machine cycles at 3.2 GHz.
+static constexpr u64 CLOCK_PERIOD = 3'200'000;
+
+// One access's translation, shaped for the shared host memory layer (emusyne-host-layer's
+// STEP2-DESIGN.md): the machine translates, the layer would only cache. RAM is reported as an offset
+// in the one 512 MB backing, whichever physical view named it; anything else is the physical address
+// for the slow path.
+enum class access : u8 { read, write, fetch };
+struct translation {
+    enum class kind : u8 { ram, other, fault } what{};
+    u64 physical{};   // ram: the offset in RAM; other: the physical address; fault: the VSID, if found
+    u64 page_bytes{}; // the aligned run around the address that maps alike
+    bool writable{};
+    // The layer's 32-bit window address, when the address has one. Real mode folds a top-bit address
+    // to bit 31; any address with bits 32-62 set, or bit 31 without the top bit, has none. With
+    // relocation on an address below 2 GB is its own window address.
+    bool windowed{};
+    u32 linear{};
+    const char *why{}; // fault: why, in words
+    // fault: the storage exception, which becomes an interrupt (segment: no SLB entry; not_found:
+    // no TLB entry, or a store through one with C clear; protection: PP and the key refuse it;
+    // no_execute: a fetch from a no-execute or guarded page).
+    enum class cause : u8 { none, segment, not_found, protection, no_execute } fault{};
+    u32 shift{}; // fault with not_found: the segment's page size, for the index hint
+};
+
+struct core final : jsm_system {
+    core();
+
+    // Three cores of two hardware threads; thread t is core t / 2's thread t % 2, and its PIR is t.
+    // They take turns, SLICE instructions each (see run_cpu).
+    static constexpr u32 THREADS = 6;
+    std::array<PPC::core, THREADS> threads{};
+    std::array<PPC::core_shared, THREADS / 2> cores{};
+    // The thread running now: the one whose accesses the bus translates.
+    PPC::core *running{&threads[0]};
+    PPC::core &cpu() { return *running; }
+    const PPC::core &cpu() const { return *running; }
+    // Whether each thread has run since power-on (see wake_thread).
+    std::array<bool, THREADS> ever_ran{};
+    u64 machine_cycles{};
+
+    struct free_deleter { void operator()(u8 *p) const { std::free(p); } };
+    // Allocated at the first power-on: a machine that is only constructed holds none.
+    // RAM: the host memory layer's backing where it can take it (EL1, or a host with 4 KB pages),
+    // so the cached interpreter's windows and the bus see one copy; else an allocation of its own.
+    u8 *ram{};
+    std::unique_ptr<u8[], free_deleter> ram_owned{};
+    bool ram_in_layer{};
+    // The layer's current context, as it publishes it: the data window and the aperture.
+    u8 *layer_window{}, *layer_aperture{}, *layer_slow_aperture{};
+    u32 layer_token{};
+    bool take_ram_into_layer();
+    // The cached interpreter (component/cpu/ppc/ci): on wherever RAM is in the host memory layer,
+    // unless XBOX360_NO_CI=1. XBOX360_CI_VERIFY=1 checks each block's code at every entry.
+    PPC::ci::engine ci;
+    bool ci_enabled{};
+    void setup_ci();
+    void take_external(PPC::core &c, bool slice_start);
+    // XBOX360_CENSUS=1: every thread counts its instructions by table entry, printed at the stop.
+    std::unordered_map<const PPC::op_entry *, u64> census;
+    void print_census() const;
+    ~core() override;
+    std::array<u8, SRAM_SIZE> sram{};
+    // The boot ROM as far as it is known, read at ROM_BASE: a whole image (1bl.bin), or the
+    // stand-in's few bytes built from the keys. Only the known spans can be read.
+    std::vector<u8> rom{};
+    struct span_t { u32 begin, end; };
+    std::vector<span_t> rom_known{};
+    std::vector<u8> rom_image{}, rom_pubkey{};
+    // The flash's logical bytes (its spare bytes removed), padded with erased 0xFF bytes.
+    std::vector<u8> nand{};
+    // The same with their spare bytes, 0x210 a page, where the image had them (else empty).
+    std::vector<u8> nand_physical{};
+    std::array<u64, FUSE_LINES> fuses{};
+    std::array<u8, 16> key_1bl{};
+    bool firmware_ready{};
+    SOC::core soc{};
+    PCI::core pci{};
+    // The devices behind the BARs CB's script sets.
+    BAR::block xenos_bridge{BAR::xenos_bridge()};
+    BAR::block pci_bridge{BAR::pci_bridge()};
+    // The Fast Ethernet controller (1:7.0), its cable unplugged (xbox360_ethernet.h).
+    ETHERNET::core ethernet{};
+    bool ethernet_access(u32 offset, u32 io, u32 size, bool writing, u64 &value);
+    AUDIO::core audio{};
+    bool audio_irq{};
+    AUDIO::memory audio_memory();
+    // The audio controller's interrupt line, raised through routing slot 12 on a rising edge.
+    void audio_interrupt();
+    BAR::block xma{BAR::xma()};
+    // The XMA decoder's contexts marked running by a kick (+0x140, ten words, a bit each), until
+    // a lock (+0x240) or clear (+0x280) takes them out. Nothing is decoded (no XMA decoder yet).
+    std::array<u32, 10> xma_running{};
+    GPU::core xenos_gpu{};
+    SMC::core smc{};
+    SFCX::core sfcx{};
+    IIC::core iic{};
+    SATA::port sata_dvd{"DVD drive", true}, sata_hdd{"hard disk", false};
+    // The two EHCI controllers (PCI 1:4.1 and 1:5.1): CAPLENGTH 0x20 (libxenon's usb_shutdown writes
+    // USBCMD and USBINTR at BAR0 +0x20 and +0x28), four and five root ports (the 4532 kernel's own
+    // arguments to its EHCI set-up, 0x800BD7DC and 0x800BD820), a microframe of 125 us at 3.2 GHz.
+    std::array<USB::EHCI::core, 2> ehci{USB::EHCI::core{0x20, 4, CLOCK_PERIOD / 8}, USB::EHCI::core{0x20, 5, CLOCK_PERIOD / 8}};
+    std::array<bool, 2> ehci_irq{};
+    // The two OHCI controllers (PCI 1:4.0 and 1:5.0), the EHCIs' companions: four and five root
+    // ports (the kernel's own arguments, 0x800BD84C and 0x800BD884), a frame each millisecond.
+    std::array<USB::OHCI::core, 2> ohci{};
+    std::array<bool, 2> ohci_irq{};
+    bool ohci_access(u32 which, u32 offset, u32 io, u32 size, bool writing, u64 &value);
+    // Runs a frame of each operational controller with bus mastering on; raises the interrupts.
+    void ohci_frames();
+    // The retail XEX key where the hypervisor derives it (xbox360.cpp, seed_retail_xex_key).
+    void seed_retail_xex_key();
+    bool xex_key_seeded{};
+    // The EDRAM training's CRC comparison hooked to pass (xbox360.cpp, hook_edram_crc_compare).
+    void hook_edram_crc_compare();
+    // The display's picture at each frame's end: the scan-out's primary surface (GPU::core::scanout)
+    // drawn into the output buffer being composed.
+    void scan_out();
+    GPU::core::surface shown_surface{};
+    u32 flipped_from{};
+    u64 pc_sample_from{};
+    u64 hits_from{};
+    bool edram_crc_hooked{};
+    USB::OHCI::memory ohci_memory();
+    bool ohci_bus_master(u32 which) const;
+    void ohci_interrupt(u32 which);
+
+    u8 post{};
+    u64 frames{};
+    bool stop_reported{};
+    bool io_described{};
+
+    struct { physical_io_device chassis{}, display{}; } pios;
+
+    // jsm_system
+    u32 finish_frame() override;
+    u32 finish_scanline() override { return 0; }
+    u32 step_master(u32 cycles) override;
+    void reset() override;
+    void load_BIOS(multi_file_set &files) override;
+    void describe_io() override;
+    void get_framevars(framevars &out) override;
+
+    // xbox360_memory.cpp
+    u64 read(u64 ea, u32 size);
+    void write(u64 ea, u32 size, u64 value);
+    u32 fetch(u64 ea);
+
+    // xbox360_firmware.cpp
+    bool load_firmware(std::span<const u8> nand_file, std::span<const u8> fuse_file, std::span<const u8> key);
+    bool boot_stand_in();
+    void build_rom();
+
+    // Everything that changes translation without an explicit invalidate: IR, DR, HRMOR's used bits
+    // and the LPID. A change of it is a different context, not an invalidation.
+    u64 regime() const;
+    translation translate(u64 ea, access a);
+    u64 mapping_changes{};
+    // HID6 as last spread to every core (mapping_changed).
+    u64 hid6_seen{};
+    u64 stop_at{};
+    bool mmu_trace{};
+    // XBOX360_SATA_TRACE: each command, device control write, packet CDB and interrupt of the SATA ports.
+    bool sata_trace{};
+    // XBOX360_WATCH=physical,length (xbox360_memory.cpp, watch_write).
+    u64 watch_physical{}, watch_length{}, watch_printed{};
+    void watch_write(const u8 *p, u64 ea, u32 size, u64 value);
+    // A cache of RAM translations in front of translate(): per thread and access kind, 256 4 KB pages
+    // direct-mapped. An entry holds while its page, the MSR's translation bits (IR, DR, PR, HV) and
+    // the machine's mapping epoch are what they were; any mapping change moves the epoch. Only RAM
+    // goes in (a device's registers always take the slow path), and a write only where the page is
+    // writable. XBOX360_NO_XLAT_CACHE=1 turns it off, to check it against the plain path.
+    struct xlat_entry {
+        u64 vpage{~0ull}, msr{}, epoch{};
+        u8 *host{};
+    };
+    static constexpr u32 XLAT_ENTRIES = 256;
+    std::array<std::array<std::array<xlat_entry, XLAT_ENTRIES>, 3>, THREADS> xlat{};
+    u64 xlat_epoch{1};
+    bool xlat_enabled{true};
+    static constexpr u64 XLAT_MSR = PPC::MSR_IR | PPC::MSR_DR | PPC::MSR_PR | PPC::MSR_HV;
+    u8 *xlat_lookup(u64 ea, u32 size, access a) {
+        const xlat_entry &e = xlat[cpu().regs.pir][static_cast<u32>(a)][(ea >> 12) & (XLAT_ENTRIES - 1)];
+        if (e.vpage == (ea >> 12) && e.epoch == xlat_epoch && e.msr == (cpu().regs.msr & XLAT_MSR) &&
+            (ea & 0xfff) + size <= 0x1000)
+            return e.host + (ea & 0xfff);
+        return nullptr;
+    }
+    void xlat_fill(u64 ea, access a, const translation &t);
+    // Reports made on every access, said once without the report helper's lookup.
+    bool said_real_mode_tlb{};
+    std::array<bool, 2> said_view_mode{}; // hashed, encrypted
+
+private:
+    translation classify(translation t, u64 physical);
+    u8 *bytes_at(const translation &t, u32 size, bool writing);
+    u64 load(u64 ea, u32 size, access a);
+    bool load_checked(u64 ea, u32 size, access a, u64 &out, translation &t);
+    u64 load_translated(u64 ea, u32 size, access a, const translation &t);
+    bool write_checked(u64 ea, u32 size, u64 value, translation &t);
+    void write_translated(u64 ea, u32 size, u64 value, const translation &t);
+    void fault(const translation &t, u64 ea, u32 size, const char *what);
+    void mapping_changed(const PPC::mapping_change &change);
+    void ctrl_written(PPC::core &who, u32 value);
+    // Resumes a suspended thread at its system reset vector with SRR1's reason code.
+    void wake_thread(u32 t, u32 reason);
+    void cpu_power_settle();
+    bool iic_access(u64 physical, u32 size, bool writing, u64 &value);
+    // Interrupts made pending at `targets` (a bit per thread) may wake suspended threads.
+    void interrupt_wakes(u32 targets);
+    // Xenos's command processor interrupting (an INTERRUPT packet): the graphics routing's vector at
+    // the threads `cpu_mask` names.
+    bool gpu_interrupt(u32 cpu_mask, char *why, size_t why_size);
+    // The graphics interrupt (the display's vertical blank), through the Xenos bridge's routing.
+    bool graphics_interrupt(char *why, size_t why_size);
+    // A device's interrupt through the PCI bridge's routing slot `slot`.
+    void pci_interrupt(u32 slot);
+    PPC::core *stopped_thread();
+    bool io_read(u32 io, u32 size, u64 &value);
+    bool io_write(u32 io, u32 size, u64 value);
+    bool bar_access(u32 io, u32 size, bool writing, u64 &value);
+    bool sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, bool writing, u64 &value);
+    bool ehci_access(u32 which, u32 offset, u32 io, u32 size, bool writing, u64 &value);
+    // An EHCI controller's interrupt line, raised through its routing slot (5, 7) on a rising edge.
+    void ehci_interrupt(u32 which);
+    void run_cpu(u64 budget);
+    void report_stop();
+};
+
+} // namespace XBOX360

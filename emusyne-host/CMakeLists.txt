@@ -70,9 +70,10 @@ endif()
 
 # The resident glue of the built machines (cmake/EmusyneCores.cmake): the PC and the Xbox share
 # hvf/pc_el1.cpp on macOS on AArch64 and boards/pc_el1_forwarders.cpp on every other host, the
-# Dreamcast has dc_el1.cpp. With neither, frontends link an empty interface.
+# Dreamcast has dc_el1.cpp, the Xbox 360 x360_el1.cpp. With neither, frontends link an empty interface.
 emusyne_core_selected(EMUSYNE_X86_MACHINES pc xbox)
 emusyne_core_selected(EMUSYNE_DREAMCAST_MACHINE dreamcast)
+emusyne_core_selected(EMUSYNE_XBOX360_MACHINE xbox360)
 set(_resident_glue)
 if(EMUSYNE_X86_MACHINES)
     if(_hvf_host)
@@ -83,6 +84,9 @@ if(EMUSYNE_X86_MACHINES)
 endif()
 if(EMUSYNE_DREAMCAST_MACHINE)
     list(APPEND _resident_glue hvf/dc_el1.cpp)
+endif()
+if(EMUSYNE_XBOX360_MACHINE)
+    list(APPEND _resident_glue hvf/x360_el1.cpp)
 endif()
 if(EMUSYNE_X86_MACHINES AND TARGET emusyne-kvm-runtime)
     list(APPEND _resident_glue kvm/pc_kvm.cpp)

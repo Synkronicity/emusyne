@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstring>
 
+#include "helpers/report_unmodelled.h"
 #include "scsi_device.h"
 #include "helpers/stall_watch.h"
 
@@ -589,6 +590,9 @@ u8 device::command(const u8 *cdb, u32 cdb_len, std::vector<u8> &data_in, const s
             return STATUS_GOOD;
 
         default:
+            // What a drive without the command answers; whether the drive being emulated has it is
+            // not known here, so it is said.
+            report_unmodelled("SCSI device", "a command no drive model here answers: ILLEGAL REQUEST, invalid operation code (by opcode)", cdb[0]);
             set_sense(SENSE_ILLEGAL_REQUEST, 0x20, 0x00); // invalid command operation code
             return STATUS_CHECK_CONDITION;
     }

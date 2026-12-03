@@ -20,6 +20,9 @@
 #include "render/nvxx_renderer_vk.h"
 #include "render/nvxx_host_renderer_vk.h"
 #endif
+#if EMUSYNE_HAS_CORE(xbox360)
+#include "render/xenos_host_renderer_vk.h"
+#endif
 #endif
 #include "host_fs_dir.h"
 #include "helpers/emu_rdtsc.h"
@@ -43,6 +46,7 @@
 #include "pc_process.h"
 #endif
 #include "dc_el1.h"
+#include "x360_el1.h"
 #include "helpers/hardware_catalog.h"
 #include "helpers/debug.h"
 #include <unistd.h>

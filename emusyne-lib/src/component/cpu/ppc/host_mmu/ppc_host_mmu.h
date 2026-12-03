@@ -1,0 +1,68 @@
+#pragma once
+// The PowerPC binding of the host memory layer (helpers/host_memory), 2026-12-01: its windows (a
+// guest effective address's data, at window + EA) and its dispatch aperture (a slot per 4-byte
+// instruction, SLOT_SHIFT 1), for the Xbox 360's cached interpreter (X360_PPC_CI_DESIGN.md).
+//
+// Linear addresses are 32-bit effective addresses. A 64-bit effective address above 4 GB is never
+// mapped: the window's reservation is 8 GB, and its upper half faults to the guest's slow path.
+// Contexts are keyed by the guest's translation regime (the caller's key).
+#include <cstddef>
+#include "helpers/int.h"
+#include "helpers/host_memory/services.h"
+
+namespace PPC::host_mmu {
+
+// Aperture banks: bank 0 the blocks built for the running state; the slow bank (1) those whose
+// entry guard failed there.
+static constexpr u8 HOT_BANK = 0, SLOW_BANK = 1;
+
+struct client {
+    u32 lfb_base{}, lfb_bytes{};
+    bool host_dispatch{};
+    void *opaque{};
+    // A context became current: its token, key and aperture (the slow aperture is shared).
+    void (*context)(void *opaque, u32 token, u64 key, u8 *dispatch, u8 *slow){};
+    // The current context's window moved.
+    void (*windows)(void *opaque, u8 *window){};
+    // What an empty slot of `bank` holds (the miss entry, a P).
+    void *(*fallback)(void *opaque, u8 bank){};
+    // A fault in a window: the 32-bit linear address (UINT32_MAX in the never-mapped half, with
+    // outside set), the direction and the host state. True when handled; resume_pc may move.
+    bool (*fault)(void *opaque, u32 linear, bool write, bool outside, const u64 *gprs, u64 pc,
+                  u64 *resume_pc){};
+};
+
+bool prepare_resident_layout(void *(*reserve)(size_t));
+// The layer takes the guest's RAM: old_ram is copied into its backing, which *ram_out points to.
+bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out);
+bool install_mapping_backend(const host_memory::mapping_backend &backend);
+void remove_mapping_backend();
+void teardown();
+bool active();
+
+// Make the context with `key` current, reusing it if it exists, else a new one (the least
+// recently used one is dropped when there are too many).
+bool select_context(u64 key);
+u8 *window();
+u8 *aperture();
+u8 *slow_aperture();
+
+bool map_page(u32 linear, u32 physical, bool write);
+// One linear page, in every context of the current address space.
+void invalidate(u32 linear);
+// Every mapping of a physical page, in every context: its windows and its aperture pages.
+void revoke_physical(u32 physical_page);
+// Every context's mappings.
+void invalidate_all();
+
+// The aperture: the slot for `linear` (whose page is `physical`'s) holds `entry` in `bank`.
+// Returns the current aperture, or nullptr where the layer refuses.
+void *publish(u8 bank, u32 linear, u32 physical, void *entry);
+// Every slot of the blocks built from a physical page goes back to the fallback.
+void invalidate_code(u32 physical_page);
+void invalidate_all_code();
+
+bool handle_resident_fault(u64 address, const u64 *gprs, u64 pc, u64 *resume_pc, u64 error);
+void print_counters();
+
+} // namespace PPC::host_mmu

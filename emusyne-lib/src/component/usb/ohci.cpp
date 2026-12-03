@@ -24,8 +24,9 @@ void core::reset() {
     const auto kept = ports;
     const u8 count = port_count;
     const u64 ticks = frame_ticks;
+    const char *unsourced = unsourced_descriptors;
     *this = {};
-    port_count = count; frame_ticks = ticks;
+    port_count = count; frame_ticks = ticks; unsourced_descriptors = unsourced;
     frame_interval = 0x27782edfu;
     low_speed_threshold = 0x628;
     root_descriptor_a = 0x200 | port_count; // no power switching: the ports are always powered
@@ -40,9 +41,9 @@ void core::reset() {
 
 bool core::read(u32 offset, u8 width, u32 &value, u64 now) const {
     if (width != 4 || (offset & 3)) return false;
-    if (offset >= 0x54 && offset < 0x64) {
+    if (offset >= 0x54 && offset < 0x54 + 4u * port_count) {
         const u32 n = (offset - 0x54) / 4;
-        value = n < port_count ? ports[n].status | port_power : 0;
+        value = ports[n].status | port_power;
         return true;
     }
     switch (offset) {
@@ -69,11 +70,15 @@ bool core::read(u32 offset, u8 width, u32 &value, u64 now) const {
         case 0x3c: value = frame_number; return true;
         case 0x40: value = periodic_start; return true;
         case 0x44: value = low_speed_threshold; return true;
-        case 0x48: value = root_descriptor_a; return true;
-        case 0x4c: value = root_descriptor_b; return true;
+        case 0x48:
+        case 0x4c:
+            if (unsourced_descriptors)
+                report_unmodelled("USB OHCI", unsourced_descriptors, offset);
+            value = offset == 0x48 ? root_descriptor_a : root_descriptor_b;
+            return true;
         case 0x50: value = root_status; return true;
         default:
-            if (offset >= 0x64 && offset < 0x1000) { // reserved: no register of the OHCI set
+            if (offset >= 0x54 && offset < 0x1000) { // reserved: no register of the OHCI set
                 report_unmodelled("USB OHCI", "reserved register read (0 assumed)", offset);
                 value = 0; return true;
             }
@@ -83,9 +88,8 @@ bool core::read(u32 offset, u8 width, u32 &value, u64 now) const {
 
 bool core::write(u32 offset, u8 width, u32 value) {
     if (width != 4 || (offset & 3)) return false;
-    if (offset >= 0x54 && offset < 0x64) {
-        const u32 n = (offset - 0x54) / 4;
-        if (n < port_count) port_write(ports[n], value);
+    if (offset >= 0x54 && offset < 0x54 + 4u * port_count) {
+        port_write(ports[(offset - 0x54) / 4], value);
         return true;
     }
     switch (offset) {
@@ -120,7 +124,7 @@ bool core::write(u32 offset, u8 width, u32 value) {
         default:
             // nxdk's host driver, taken from a Nuvoton library, clears a bit of that chip's
             // HcMiscControl here (+20Ch with four ports) as it starts.
-            if (offset >= 0x64 && offset < 0x1000) {
+            if (offset >= 0x54 && offset < 0x1000) {
                 report_unmodelled("USB OHCI", "reserved register write (ignored)", offset);
                 return true;
             }

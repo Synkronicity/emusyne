@@ -1,0 +1,414 @@
+#pragma once
+#include <array>
+#include <unordered_set>
+#include <unordered_map>
+#include <cstddef>
+
+#include "helpers/int.h"
+
+// A 64-bit PowerPC core: Book I's user instruction set and the parts of Book III the Xbox 360's
+// Xenon boot chain uses. Named for the architecture, not the chip, so a 32-bit Gekko/Espresso core
+// can share its decoder and integer semantics later.
+//
+// One opcode table (ppc_ops.cpp) drives decode, execution and disassembly. Each instruction is a
+// static function over (core&, op): a cached tier can keep decoded cells per address and call the
+// same functions.
+namespace PPC {
+
+struct core;
+using exec_fn = void (*)(core &cpu, u32 op);
+
+// The operand forms the disassembler prints.
+enum class form : u8 {
+    none,           // sync, isync, rfid
+    d_arith,        // rD, rA, SIMM
+    d_logical,      // rA, rS, UIMM
+    d_load,         // rD, d(rA)
+    d_store,        // rS, d(rA)
+    ds_load,        // rD, ds(rA)
+    ds_store,       // rS, ds(rA)
+    d_cmp,          // crfD, L, rA, SIMM / UIMM
+    x_cmp,          // crfD, L, rA, rB
+    xo_arith,       // rD, rA, rB
+    xo_arith1,      // rD, rA
+    x_logical,      // rA, rS, rB
+    x_logical1,     // rA, rS
+    x_load,         // rD, rA, rB
+    x_store,        // rS, rA, rB
+    x_cache,        // rA, rB
+    x_shift_imm,    // rA, rS, SH
+    rlw_imm,        // rA, rS, SH, MB, ME
+    rlw_reg,        // rA, rS, rB, MB, ME
+    rld_mb,         // rA, rS, SH, MB
+    rld_me,         // rA, rS, SH, ME
+    rld_reg_mb,     // rA, rS, rB, MB
+    rld_reg_me,     // rA, rS, rB, ME
+    branch,         // LI
+    branch_cond,    // BO, BI, BD
+    branch_reg,     // BO, BI
+    cr_logical,     // crbD, crbA, crbB
+    cr_field,       // crfD, crfS
+    mfcr,           // rD
+    mtcrf,          // FXM, rS
+    spr_read,       // rD, SPR
+    spr_write,      // SPR, rS
+    msr_read,       // rD
+    msr_write,      // rS, L
+    trap_reg,       // TO, rA, rB
+    trap_imm,       // TO, rA, SIMM
+    multiple_load,  // rD, d(rA)
+    multiple_store, // rS, d(rA)
+    tlb_inval,      // rB, L
+    slb_write,      // rS, rB
+    slb_read,       // rD, rB
+    slb_inval,      // rB
+    fp_arith,       // frD, frA, frB
+    fp_mul,         // frD, frA, frC
+    fp_madd,        // frD, frA, frC, frB
+    fp_unary,       // frD, frB
+    fp_cmp,         // crfD, frA, frB
+    fp_load,        // frD, d(rA)
+    fp_store,       // frS, d(rA)
+    fp_load_x,      // frD, rA, rB
+    fp_store_x,     // frS, rA, rB
+    fp_mffs,        // frD
+    fp_mtfsf,       // FLM, frB
+    fp_mtfsfi,      // crfD, U
+    fp_mtfsb,       // crbD
+    // The vector unit (ppc_vmx.cpp). VX/VA/VC are Book I's 32-register forms; the 128 forms are the
+    // Xenon's VMX128 encodings, whose register numbers are split across the word.
+    v_3,            // vD, vA, vB (VX)
+    v_2,            // vD, vB (VX)
+    v_uimm,         // vD, vB, UIMM (VX: UIMM in the vA field)
+    v_simm,         // vD, SIMM (VX)
+    v_d,            // vD (mfvscr)
+    v_b,            // vB (mtvscr)
+    v_4,            // vD, vA, vB, vC (VA)
+    v_sh,           // vD, vA, vB, SH (vsldoi)
+    v_cmp,          // vD, vA, vB, Rc in bit 10 (VC)
+    v_load,         // vD, rA, rB
+    v_store,        // vS, rA, rB
+    v128_3,         // vD, vA, vB (VX128)
+    v128_2,         // vD, vB (VX128 with vA unused)
+    v128_cmp,       // vD, vA, vB, Rc in bit 6 (VX128_R)
+    v128_mem,       // vD, rA, rB (VX128_1)
+    v128_uimm,      // vD, vB, UIMM (VX128_3)
+    v128_simm,      // vD, SIMM (VX128_3)
+    v128_perm,      // vD, vA, vB, vC (VX128_2: vC is v0-v7)
+    v128_sh,        // vD, vA, vB, SH (VX128_5)
+    v128_permwi,    // vD, vB, PERM (VX128_P)
+    v128_imm_z,     // vD, vB, IMM, z (VX128_4)
+};
+
+struct op_entry {
+    u32 mask{}, match{};
+    const char *name{};
+    form fmt{};
+    exec_fn exec{};
+};
+
+// The opcode's entry, or nullptr where the table has none.
+const op_entry *decode(u32 op);
+// One instruction as text: its mnemonic and operands, or ".long 0x..." for an unknown word.
+void disassemble(u32 op, u64 pc, char *out, size_t out_size);
+
+// What made translations stop holding, for whoever caches them (the shared host memory layer, in
+// time): a TLB entry replaced or invalidated (its VSID and its range of segment offsets), a
+// segment dropped, every segment dropped, HRMOR changed (every real-mode translation), or something
+// every translation depends on changed (LPIDR, LPCR, HID6's page sizes).
+struct mapping_change {
+    enum kind_t : u8 { tlb_entry, segment, all_segments, real_mode_offset, context } kind{};
+    u64 vsid{}, begin{}, end{}; // tlb_entry: VSID and [begin, end) within its segment; segment: ESID in begin
+};
+
+// Big-endian accesses through the machine. The CPU hands over effective addresses; the machine
+// translates (real mode so far). size is 1, 2, 4 or 8; values
+// are the bytes read as one big-endian number.
+struct bus {
+    void *ctx{};
+    u64 (*read)(void *ctx, u64 ea, u32 size){};
+    void (*write)(void *ctx, u64 ea, u32 size, u64 value){};
+    u32 (*fetch)(void *ctx, u64 ea){};
+    // A translation the machine may have cached stopped holding (see mapping_change).
+    void (*mapping_changed)(void *ctx, const mapping_change &change){};
+    // icbi: the instruction cache block holding ea is invalidated (a cached interpreter's blocks
+    // built from it are stale). Optional.
+    void (*code_invalidated)(void *ctx, u64 ea){};
+    // After an instruction that left MSR[EE] set (mtmsr, mtmsrd, rfid, hrfid), with the PC at the
+    // next instruction: the machine takes a pending external interrupt now
+    // (core::take_external_interrupt), as the hardware takes it there. Optional.
+    void (*external_check)(void *ctx, core &who){};
+    // A CTRL write (SPR 152) by thread `who`: the machine suspends and resumes threads. Without one,
+    // the write is kept and reported.
+    void (*ctrl_written)(void *ctx, struct core &who, u32 value){};
+};
+
+// The Cell-family PPE's TLB, which the Xenon shares: 256 congruence classes of 4 ways, loaded by
+// software through SPRs 947 (index), 949 (RPN) and 948 (VPN, whose write commits the entry). Each
+// entry is tagged with the LPID it was written under. CBE Registers v1.5 12.1.10-12.1.12; CBE
+// Programming Handbook v1.1 4.2.7.
+static constexpr u32 TLB_CLASSES = 256, TLB_WAYS = 4;
+struct tlb_entry {
+    u64 vpn{}, rpn{};  // the TLB_VPN and TLB_RPN words as committed; V is vpn's low bit
+    u64 vsid{};        // VA[15:51]
+    u32 offset_page{}; // the page's number within its 256 MB segment
+    u8 shift{};        // log2 of the page size
+    u8 lpid{};
+    bool valid() const { return vpn & 1; }
+};
+
+// MSR bits (Book III, 64-bit numbering from the most significant end).
+static constexpr u64 MSR_SF = 1ull << 63; // 64-bit mode
+static constexpr u64 MSR_HV = 1ull << 60; // hypervisor state
+static constexpr u64 MSR_VEC = 1ull << 25; // the vector unit available (bit 38)
+static constexpr u64 MSR_EE = 1ull << 15;
+static constexpr u64 MSR_PR = 1ull << 14;
+static constexpr u64 MSR_FP = 1ull << 13;
+static constexpr u64 MSR_ME = 1ull << 12;
+static constexpr u64 MSR_FE0 = 1ull << 11;
+static constexpr u64 MSR_SE = 1ull << 10;
+static constexpr u64 MSR_BE = 1ull << 9;
+static constexpr u64 MSR_FE1 = 1ull << 8;
+static constexpr u64 MSR_IR = 1ull << 5;
+static constexpr u64 MSR_DR = 1ull << 4;
+static constexpr u64 MSR_PMM = 1ull << 2;
+static constexpr u64 MSR_RI = 1ull << 1;
+static constexpr u64 MSR_LE = 1ull;
+
+// LPCR bits (CBE Registers 12.1.4): TL, the TLB loaded by software; LPES1, whether interrupts leave
+// MSR[HV] as it was (1) or set it (0).
+static constexpr u64 LPCR_TL = 1ull << 10;
+static constexpr u64 LPCR_LPES0 = 1ull << 3;
+static constexpr u64 LPCR_LPES1 = 1ull << 2;
+
+// Interrupt vectors (Book III Figure 36) and their cause bits: DSISR for a data storage interrupt
+// (bit 1 translation not found, 4 protection, 6 a store), SRR1 for an instruction storage one (bit
+// 33 not found, 35 no-execute or guarded, 36 protection).
+static constexpr u32 VEC_PROGRAM = 0x700, VEC_FP_UNAVAILABLE = 0x800, VEC_VMX_UNAVAILABLE = 0xf20;
+static constexpr u32 VEC_SYSTEM_RESET = 0x100, VEC_DSI = 0x300, VEC_DSEG = 0x380, VEC_ISI = 0x400, VEC_ISEG = 0x480;
+static constexpr u32 DSISR_NOT_FOUND = 0x40000000u, DSISR_PROTECTION = 0x08000000u, DSISR_STORE = 0x02000000u;
+static constexpr u64 SRR1_NOT_FOUND = 0x40000000ull, SRR1_NO_EXECUTE = 0x10000000ull, SRR1_PROTECTION = 0x08000000ull;
+
+// Thrown from an access the machine turned into an interrupt: the instruction stops there, writes
+// nothing back, and run() goes on at the vector the interrupt set.
+struct interrupt_taken {};
+
+// XER bits as a 32-bit register.
+static constexpr u32 XER_SO = 0x80000000u;
+static constexpr u32 XER_OV = 0x40000000u;
+static constexpr u32 XER_CA = 0x20000000u;
+
+// The processor version register's value, which the machine sets for its CPU. libxenon tells the
+// boards apart by it: up to 0x710300 ("DD3 or older") is a Xenon or Zephyr, up to 0x710500 (Loki) a
+// Falcon or Jasper, up to 0x710800 (Vejle) a Trinity or Corona. 0x710700 is Xenia's default, a
+// slim's CPU.
+static constexpr u32 XENON_DD3_PVR = 0x00710300u;
+
+// A vector register: four words, element 0 (the most significant, at the lowest address) first,
+// each as its own value (ppc_vmx.cpp reads bytes and halfwords out of them).
+struct vr128 {
+    u32 w[4]{};
+};
+
+// A hardware thread's own registers. What the core's two threads share is in core_shared.
+struct regs_t {
+    u64 gpr[32]{};
+    u64 pc{}, lr{}, ctr{}, msr{};
+    // CR as eight fields, a byte each (LT GT EQ SO in its low four bits), field 0 first: a compare
+    // writes one byte. cr_value and set_cr_value are the 32-bit register mfcr and mtcrf see.
+    std::array<u8, 8> crf{};
+    u32 xer{};
+    // The floating-point registers, as their 64-bit images, and the FPSCR (ppc_fpu.cpp).
+    u64 fpr[32]{};
+    u32 fpscr{};
+    // The vector registers (the Xenon's VMX128 has 128; Book I's instructions reach v0-v31) and the
+    // VSCR (NJ, bit 16 of the value; SAT, bit 0). No source gives the VSCR's power-on value; the
+    // 4532 kernel loads its own (0x8006FC10) before running vector code. ppc_vmx.cpp.
+    vr128 vr[128]{};
+    u32 vscr{};
+    u32 cr_value() const {
+        u32 v = 0;
+        for (u32 f = 0; f < 8; ++f) v |= static_cast<u32>(crf[f] & 0xf) << ((7 - f) * 4);
+        return v;
+    }
+    void set_cr_value(u32 v) {
+        for (u32 f = 0; f < 8; ++f) crf[f] = static_cast<u8>((v >> ((7 - f) * 4)) & 0xf);
+    }
+    u64 srr0{}, srr1{}, hsrr0{}, hsrr1{};
+    u64 sprg[4]{}, hsprg[2]{};
+    u64 dar{}, dsisr{};
+    u32 dec{};
+    u32 pir{};
+    // lwarx/ldarx: the reserved address and the value read there, while a reservation is held.
+    u64 reserve_ea{}, reserve_value{};
+    bool reserved{};
+    // The segment lookaside buffer as slbmte writes it: ESID word (with V) and VSID word (with Ks,
+    // Kp, N, L and the PPE's LP). core::segment_lookup reads it.
+    struct slb_entry { u64 esid{}, vsid{}; };
+    slb_entry slb[64]{};
+    // SPRs 946-951, the Cell-family core's software TLB access: index hint, index, VPN, RPN, none
+    // (950 names no PPE register) and the replacement management table.
+    u64 tlb_access[6]{};
+    // SPRs 952-957 and 976-981, the data and instruction address ranges that pick cache replacement
+    // classes (DRSR, DRMR, DCIDR; IRSR, IRMR, ICIDR, ranges 0 and 1): kept, as no cache is modelled.
+    u64 address_range[12]{};
+    u32 range_written{};
+};
+
+// What a core's two threads share (CBE Registers 12.1, "Register Duplicated for Multithreading?
+// No"): the TLB, the HIDs, LPCR (only some of its fields are shared there; all are here), LPIDR,
+// HRMOR, the thread switch registers, the hypervisor decrementer, the time base and CTRL's
+// thread-enable, history and run bits.
+struct core_shared {
+    u64 hid[7]{};
+    u64 lpcr{}, lpidr{}, hrmor{};
+    // An HRMOR write waits for the next context-synchronizing instruction: Book III asks software to
+    // follow one with such an instruction, and CB 8192 sets it right before an rfid, which is
+    // fetched from where the code was.
+    u64 hrmor_next{};
+    bool hrmor_staged{};
+    // Thread switch control (921, a 32-bit register: bits 0:19 kept) and timeout (922, TTIM in
+    // 44:63) (CBE Registers 12.1.8, 12.1.9).
+    u64 tscr{}, ttr{};
+    u64 tb{};
+    u32 hdec{};
+    // CTRL's TE0 (bit 23 of the value), TE1 (22), TH (15, 14) and RUN (0); CT is per reader.
+    u32 ctrl{};
+    // The TLB (ppc_tlb.cpp). Slots are class * TLB_WAYS + way; tlb_valid lists the valid ones.
+    tlb_entry tlb[TLB_CLASSES * TLB_WAYS]{};
+    u16 tlb_valid[TLB_CLASSES * TLB_WAYS]{};
+    u32 tlb_valid_count{};
+    // Each class's 3-bit pseudo-LRU tree (CBE Handbook 4.2.7.3, Figure 4-7): bit 0 picks the pair
+    // (0 ways A/B, 1 ways C/D), bit 1 within A/B, bit 2 within C/D.
+    u8 tlb_lru[TLB_CLASSES]{};
+
+    void reset() { *this = {}; }
+    // One time base tick: the time base counts up and the hypervisor decrementer down.
+    void tick();
+};
+
+static constexpr u32 CTRL_TE0 = 1u << 23, CTRL_TE1 = 1u << 22, CTRL_RUN = 1u;
+
+struct core {
+    core() = default;
+    core(const core &) = delete;
+    core &operator=(const core &) = delete;
+
+    regs_t regs{};
+    // This thread's core's shared state: its own, unless the machine pairs it with a sibling.
+    core_shared own_shared{};
+    core_shared *shared{&own_shared};
+    // Whether this thread is the core's second (CTRL's thread 1).
+    bool second_thread{};
+    // Set while the thread is suspended (CTRL's TE bit for it clear): run() does nothing.
+    bool suspended{};
+    // Whether run() keeps time itself; the machine keeps it when threads take turns.
+    bool own_time{true};
+    bus mem{};
+    // What mfspr of the PVR reads: the machine's CPU revision.
+    u32 pvr{XENON_DD3_PVR};
+
+    // Instructions run since reset: one cycle each until there is a timing model.
+    u64 cycles{};
+    // Instructions to print as they run (a count), for following a boot, from this thread's
+    // trace_from'th instruction on.
+    u64 trace{}, trace_from{};
+    // Addresses to report each time this thread reaches one (pc, lr, r3, r4), for following a boot:
+    // hits_left caps the lines. Interpreter only.
+    std::array<u64, 32> hit_pcs{};
+    u32 hit_count{};
+    u32 hits_left{};
+    // Where set, a hit prints only the first time its (pc, lr, r3) is seen on this thread.
+    bool hits_unique{};
+    std::unordered_set<u64> hits_seen;
+    // Instructions run, by table entry, where the machine asks for a census (nullptr: none).
+    std::unordered_map<const op_entry *, u64> *census{};
+
+    // Set when the CPU meets something it does not model: no instruction runs until reset.
+    bool stopped{};
+    char stop_reason[256]{};
+
+    // Resets this thread, and its shared state if it is the core's own.
+    void reset();
+    // Enters the system reset interrupt (the vector 0x100, real mode, hypervisor state), as a
+    // resumed thread does; reason goes in SRR1[42:44] (CBE Handbook Table 10-8).
+    void system_reset(u32 reason);
+    // One time base tick for this thread: its decrementer counts down.
+    void tick();
+    // Takes an interrupt (Book III 5.4): SRR0 and SRR1 (cause bits in 33:36 and 42:47, the MSR's in
+    // the rest), the MSR as Figure 35 sets it, and the vector. raise() also throws interrupt_taken,
+    // for an interrupt in the middle of an instruction.
+    void interrupt(u32 vector, u64 srr0, u64 cause);
+    void deliver(u32 vector, u64 srr0, u64 cause, bool to_hypervisor);
+    [[noreturn]] void raise(u32 vector, u64 srr0, u64 cause);
+    u64 interrupts_taken{};
+    // Runs until `budget` instructions have retired or the CPU stops. Returns the number retired.
+    u64 run(u64 budget);
+    void stop(const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+
+    // Book III special-purpose registers. Unknown numbers stop the CPU.
+    bool read_spr(u32 spr, u64 &value);
+    bool write_spr(u32 spr, u64 value);
+    // isync, rfid and hrfid: staged register changes take effect.
+    // After any write of the MSR: says which of its bits have effects this core does not model.
+    void msr_written();
+    // The External interrupt (Book III 5.5.7): SRR0 the next instruction, vector 0x500, MSR[HV] set
+    // when LPCR[LPES0] is 0 (Figure 28, "e"). The request stays until the interrupt controller's
+    // acknowledge.
+    void take_external_interrupt();
+    // The Decrementer interrupt (vector 0x900), MSR[HV] as the External interrupt's: the Xenon's
+    // hypervisor handles 0x900 as it does 0x500 (HSPRG0, SRR0/SRR1) and forwards it to the kernel.
+    // Inferred from that code; the machine takes it where it takes external interrupts.
+    void take_decrementer_interrupt();
+    // DEC's bit 0 changed from 0 to 1 and the interrupt has not been taken.
+    bool dec_pending{};
+    // An MSR write left EE set: run() asks the machine about external interrupts after the instruction.
+    bool ee_check{};
+    void context_synchronize() {
+        core_shared &s = *shared;
+        if (s.hrmor_staged) {
+            const bool changed = s.hrmor != s.hrmor_next;
+            s.hrmor = s.hrmor_next;
+            s.hrmor_staged = false;
+            if (changed) mapping_changed({mapping_change::real_mode_offset});
+        }
+    }
+
+    bool mode64() const { return (regs.msr & MSR_SF) != 0; }
+    // The next instruction address in this mode: 32-bit mode keeps only the low word.
+    u64 next_address(u64 ea) const { return mode64() ? ea : (ea & 0xffffffffull); }
+
+    u64 read(u64 ea, u32 size) { return mem.read(mem.ctx, ea, size); }
+    void write(u64 ea, u32 size, u64 value) { mem.write(mem.ctx, ea, size, value); }
+
+    // The address of the instruction running; pc already points past it while it runs.
+    u64 cia{};
+
+    // ppc_tlb.cpp, over the core's shared TLB.
+    struct tlb_hit { u64 physical{}, page_bytes{}, rpn{}; };
+    // The entry that maps (vsid, ea's offset in its segment) under the current LPID, with pages of
+    // 1 << shift bytes (0: any size). `fetch` keeps instruction and data lookups' last hits apart.
+    bool tlb_translate(u64 vsid, u64 ea, u32 shift, bool fetch, tlb_hit &hit);
+    // The SLB entry for ea's segment: its VSID, page size and keys.
+    struct segment { u64 vsid{}; u32 shift{}; bool ks{}, kp{}, no_execute{}; };
+    bool segment_lookup(u64 ea, bool fetch, segment &out);
+    void tlb_commit();      // a TLB_VPN write
+    void tlb_select();      // a TLB_Index write: TLB_VPN and TLB_RPN read the entry it names
+    void tlb_invalidate(u64 rb, bool large, bool local);
+    // A TLB miss for (vsid, ea) in pages of 1 << shift bytes: the index hint (SPR 946) gets the class
+    // and the way the replacement policy would choose (CBE Registers 12.1.10.1).
+    void tlb_miss_hint(u64 vsid, u64 ea, u32 shift);
+    void mapping_changed(const mapping_change &change) {
+        if (mem.mapping_changed) mem.mapping_changed(mem.ctx, change);
+    }
+
+private:
+    // The last TLB slots that hit, for fetches and data. Each is checked again before use, as the
+    // other thread may have replaced the entry.
+    u32 tlb_last[2]{~0u, ~0u};
+    u32 slb_last[2]{};
+    u32 large_page_shift(bool lp);
+    void tlb_drop(u32 slot);
+};
+
+} // namespace PPC

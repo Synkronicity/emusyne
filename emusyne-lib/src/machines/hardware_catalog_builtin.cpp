@@ -8,6 +8,9 @@
 #if EMUSYNE_HAS_CORE(xbox)
 #include "system/xbox/xbox_catalog.h"
 #endif
+#if EMUSYNE_HAS_CORE(xbox360)
+#include "system/xbox360/xbox360_catalog.h"
+#endif
 #if EMUSYNE_HAS_CORE(apple2)
 #include "system/apple2/apple2_catalog.h"
 #endif
@@ -92,6 +95,9 @@ bool register_builtin_hardware(hardware_catalog &catalog, catalog_error &error)
 #endif
 #if EMUSYNE_HAS_CORE(xbox)
     ok = ok && register_xbox_hardware(catalog, error);
+#endif
+#if EMUSYNE_HAS_CORE(xbox360)
+    ok = ok && register_xbox360_hardware(catalog, error);
 #endif
 #if EMUSYNE_HAS_CORE(dreamcast)
     ok = ok && register_dreamcast_hardware(catalog, error);

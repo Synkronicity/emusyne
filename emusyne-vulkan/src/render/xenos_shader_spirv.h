@@ -1,0 +1,39 @@
+#pragma once
+#include <array>
+#include <span>
+#include <vector>
+
+#include "helpers/int.h"
+#include "system/xbox360/xenos_ucode.h"
+
+// Xenos microcode to SPIR-V, as NV2X's programs are made (nvxx_program_spirv.cpp): a precompiled
+// skeleton (shaders/xenos.vert, xenos.frag) whose xenos_generated() body is replaced by calls to its
+// own operations, one per instruction, with the registers as SSA values. The parse (emusyne-lib's
+// xenos_ucode) has flattened the control flow and refused what this does not translate.
+class xenos_shader_generator {
+public:
+    xenos_shader_generator(std::span<const u32> skeleton, bool pixel);
+    [[nodiscard]] bool usable() const { return good; }
+    // interpolators: the pixel shader's registers loaded from them (r0 up).
+    [[nodiscard]] std::vector<u32> module(const XBOX360::XENOS::UCODE::program &program, u32 interpolators) const;
+
+private:
+    enum function : u32 {
+        constant, absolute, saturate, vertex_fetch, texture_2d, interpolator, generated, splat, saturate_scalar, pick,
+        pick_scalar,
+        vector_first, scalar_first = vector_first + XBOX360::XENOS::UCODE::V_COUNT,
+        // p0 after each predicate-setting operation, by its opcode.
+        vector_predicate_first = scalar_first + XBOX360::XENOS::UCODE::S_COUNT,
+        scalar_predicate_first = vector_predicate_first + XBOX360::XENOS::UCODE::V_COUNT,
+        functions = scalar_predicate_first + XBOX360::XENOS::UCODE::S_COUNT
+    };
+    bool pixel{};
+    std::span<const u32> skeleton;
+    std::vector<u32> declarations;
+    std::array<u32, functions> ids{};
+    // The exports: the vertex shader's position and interpolators, the pixel shader's colours.
+    static constexpr u32 outputs = 17;
+    std::array<u32, outputs> output_ids{};
+    u32 parameter{}, type_float{}, type_vec4{}, type_uint{}, declarations_end{}, body{}, body_end{};
+    bool good{};
+};

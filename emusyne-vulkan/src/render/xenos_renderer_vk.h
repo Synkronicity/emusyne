@@ -1,0 +1,109 @@
+#pragma once
+
+#ifdef JSM_VULKAN
+#include <array>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+#include <vulkan/vulkan.h>
+
+#include "helpers/int.h"
+#include "render/render_worker.h"
+#include "render/xenos_shader_spirv.h"
+#include "system/xbox360/xenos_draw.h"
+
+struct vk_context;
+struct VmaAllocation_T;
+using VmaAllocation = VmaAllocation_T *;
+
+// Xenos's renderer (XENOS_GPU_PLAN.md, "The renderer"): draws the command processor's recorded
+// draws into the EDRAM's render targets and resolves them into guest memory's layout. A render
+// target is a Vulkan image per (EDRAM base, pitch), kept between batches as the EDRAM keeps its
+// contents. Each batch is one submission the renderer waits for before it returns, so the resolves'
+// bytes are ready when its job finishes.
+struct xenos_renderer {
+    bool setup(vk_context *context);
+    void teardown();
+    // A batch drawn; its resolves' bytes for RAM, in order. False with `error` where it failed.
+    bool draw(std::vector<XBOX360::XENOS::render_command> &commands, std::vector<XBOX360::XENOS::ram_store> &stores,
+              std::string &error);
+
+    // render_worker's interface: each batch waits for its own submission.
+    [[nodiscard]] bool busy() const { return false; }
+    void complete(bool) {}
+    void complete_within(u64) {}
+    [[nodiscard]] u64 submissions_made() const { return submissions; }
+    [[nodiscard]] u64 submissions_completed() const { return submissions; }
+    size_t queued_behind{};
+
+private:
+    struct buffer {
+        VkBuffer handle{};
+        VmaAllocation allocation{};
+        void *mapped{};
+        VkDeviceSize size{};
+    };
+    struct image {
+        VkImage handle{};
+        VmaAllocation allocation{};
+        VkImageView view{};
+    };
+    // A render target in EDRAM: colour or depth and stencil, by base, pitch and samples.
+    struct target {
+        image img;
+        u32 width{}, height{};
+        VkSampleCountFlagBits samples{VK_SAMPLE_COUNT_1_BIT};
+        bool depth{};
+    };
+    // What a batch made for itself, released once it is done.
+    struct batch_resources {
+        std::vector<buffer> buffers;
+        std::vector<image> images;
+    };
+
+    bool make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, buffer &out);
+    void free_buffer(buffer &b);
+    bool make_image(u32 width, u32 height, VkFormat format, VkSampleCountFlagBits samples, VkImageUsageFlags usage, image &out);
+    void free_image(image &i);
+    // The render target for an EDRAM base, pitch and MSAA mode, at least `rows` tall (grown,
+    // contents kept).
+    target *target_for(bool depth, u32 base, u32 pitch, u32 msaa, u32 rows, std::string &error);
+    VkFramebuffer framebuffer_for(const target &color, const target &depth, VkExtent2D &extent, std::string &error);
+    VkShaderModule shader_module(const XBOX360::XENOS::shader &s, u32 interpolators, std::string &error);
+    VkPipeline pipeline(const XBOX360::XENOS::render_command &c, VkShaderModule vs, VkShaderModule ps, std::string &error);
+    VkSampler sampler(const u32 *fetch);
+    static u64 target_key(bool depth, u32 base, u32 pitch, u32 msaa) {
+        return u64{depth} << 63 | u64{msaa} << 60 | u64{base} << 32 | pitch;
+    }
+
+    vk_context *vk{};
+    VkDevice device{};
+    VkDescriptorSetLayout set_layout{};
+    VkPipelineLayout layout{};
+    // A render pass per MSAA mode (1, 2, 4 samples): colour and depth-stencil, both loaded and kept.
+    std::array<VkRenderPass, 3> passes{};
+    VkFormat depth_format{};
+    std::map<std::pair<VkImage, VkImage>, VkFramebuffer> framebuffers;
+    VkDescriptorPool pool{};
+    VkCommandBuffer commands_buffer{};
+    VkFence fence{};
+    std::optional<xenos_shader_generator> vertex_generator, pixel_generator;
+    std::unordered_map<u64, VkShaderModule> modules;
+    std::unordered_map<u64, VkPipeline> pipelines;
+    std::unordered_map<u32, VkSampler> samplers;
+    std::map<u64, target> targets;
+    image dummy_texture;
+    buffer dummy_vertices;
+    u64 submissions{};
+};
+
+struct xenos_render_worker : render_worker<xenos_renderer> {
+    xenos_render_worker() : render_worker(4) {}
+    bool start(vk_context *context);
+    ~xenos_render_worker() { stop(); }
+};
+extern template struct render_worker<xenos_renderer>;
+#endif

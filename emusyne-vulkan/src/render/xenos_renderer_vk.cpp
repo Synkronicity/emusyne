@@ -1,0 +1,961 @@
+#include "render/xenos_renderer_vk.h"
+
+#ifdef JSM_VULKAN
+#include <algorithm>
+#include <bit>
+#include <cstdio>
+#include <cstring>
+
+#include "helpers/report_unmodelled.h"
+#include "render/vk_context.h"
+#include "system/xbox360/xenos_tiling.h"
+#include "vma/vk_mem_alloc.h"
+
+namespace {
+
+const u32 xenos_vs_spv[] = {
+#include "xenos.vert.spv.inc"
+};
+const u32 xenos_fs_spv[] = {
+#include "xenos.frag.spv.inc"
+};
+
+namespace X = XBOX360::XENOS;
+namespace CTX = XBOX360::XENOS::CTX;
+
+constexpr VkFormat TARGET_FORMAT = VK_FORMAT_R8G8B8A8_UNORM;
+// xenos_ops.glsl's constants block: alu[512] vec4, fetch[192], vertex_base[96], texture_binding[32],
+// the alpha test and its reference.
+constexpr u32 ALU_BYTES = 512 * 16, FETCH_AT = ALU_BYTES, VERTEX_BASE_AT = FETCH_AT + 192 * 4,
+              TEXTURE_BINDING_AT = VERTEX_BASE_AT + 96 * 4, ALPHA_AT = TEXTURE_BINDING_AT + 32 * 4,
+              CONSTANT_BYTES = ALPHA_AT + 16;
+constexpr u32 TEXTURE_BINDINGS = 16, MAX_COMMANDS = 256;
+
+struct push_block {
+    float target[4];
+    float scale[4];
+    float offset[4];
+    u32 control[4];
+};
+
+u32 gpu_swap(u32 v, u32 mode) {
+    switch (mode & 3) {
+        case 1: return ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
+        case 2: return std::byteswap(v);
+        case 3: return (v << 16) | (v >> 16);
+        default: return v;
+    }
+}
+
+i32 signed15(u32 v) { return static_cast<i32>(v << 17) >> 17; }
+
+// RB_BLENDCONTROL's factors and functions (Xenia's BlendFactor, BlendOp); the capture refused the rest.
+VkBlendFactor blend_factor(u32 f) {
+    switch (f) {
+        case 0: return VK_BLEND_FACTOR_ZERO;
+        case 1: return VK_BLEND_FACTOR_ONE;
+        case 4: return VK_BLEND_FACTOR_SRC_COLOR;
+        case 5: return VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+        case 6: return VK_BLEND_FACTOR_SRC_ALPHA;
+        case 7: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        case 8: return VK_BLEND_FACTOR_DST_COLOR;
+        case 9: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+        case 10: return VK_BLEND_FACTOR_DST_ALPHA;
+        case 11: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+        default: return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+    }
+}
+VkBlendOp blend_op(u32 f) {
+    switch (f) {
+        case 1: return VK_BLEND_OP_SUBTRACT;
+        case 2: return VK_BLEND_OP_MIN;
+        case 3: return VK_BLEND_OP_MAX;
+        case 4: return VK_BLEND_OP_REVERSE_SUBTRACT;
+        default: return VK_BLEND_OP_ADD;
+    }
+}
+VkPrimitiveTopology topology(u32 prim) {
+    switch (prim) {
+        case 1: return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+        case 2: return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+        case 3: return VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
+        case 5: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
+        case 6: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+        default: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    }
+}
+VkSamplerAddressMode address_mode(u32 clamp) {
+    switch (clamp) {
+        case 1: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+        case 2: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        default: return VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    }
+}
+
+void image_barrier(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImageLayout to, VkAccessFlags src_access,
+                   VkAccessFlags dst_access, VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage) {
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.oldLayout = from;
+    b.newLayout = to;
+    b.srcAccessMask = src_access;
+    b.dstAccessMask = dst_access;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(cb, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1, &b);
+}
+
+u64 mix(u64 h, u64 v) { return (h ^ v) * 0x100000001b3ull; }
+
+// RB_SURFACE_INFO's MSAA mode: 1, 2 or 4 samples.
+VkSampleCountFlagBits samples_of(u32 msaa) {
+    return msaa == 2 ? VK_SAMPLE_COUNT_4_BIT : msaa == 1 ? VK_SAMPLE_COUNT_2_BIT : VK_SAMPLE_COUNT_1_BIT;
+}
+
+void depth_barrier(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImageLayout to, VkAccessFlags src_access,
+                   VkAccessFlags dst_access, VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage) {
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.oldLayout = from;
+    b.newLayout = to;
+    b.srcAccessMask = src_access;
+    b.dstAccessMask = dst_access;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(cb, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1, &b);
+}
+
+} // namespace
+
+template struct render_worker<xenos_renderer>;
+
+bool xenos_render_worker::start(vk_context *context) {
+    if (running()) return true;
+    if (!renderer.setup(context)) return false;
+    launch("xenos-render");
+    return true;
+}
+
+bool xenos_renderer::make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, buffer &out) {
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = std::max<VkDeviceSize>(size, 16);
+    bi.usage = usage;
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_AUTO;
+    aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VmaAllocationInfo info{};
+    if (vmaCreateBuffer(vk->allocator, &bi, &aci, &out.handle, &out.allocation, &info) != VK_SUCCESS) return false;
+    out.mapped = info.pMappedData;
+    out.size = bi.size;
+    return out.mapped != nullptr;
+}
+
+void xenos_renderer::free_buffer(buffer &b) {
+    if (b.handle) vmaDestroyBuffer(vk->allocator, b.handle, b.allocation);
+    b = {};
+}
+
+bool xenos_renderer::make_image(u32 width, u32 height, VkFormat format, VkSampleCountFlagBits samples, VkImageUsageFlags usage,
+                                image &out) {
+    VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ii.imageType = VK_IMAGE_TYPE_2D;
+    ii.format = format;
+    ii.extent = {width, height, 1};
+    ii.mipLevels = ii.arrayLayers = 1;
+    ii.samples = samples;
+    ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ii.usage = usage;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_AUTO;
+    if (vmaCreateImage(vk->allocator, &ii, &aci, &out.handle, &out.allocation, nullptr) != VK_SUCCESS) return false;
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = out.handle;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = format;
+    vi.subresourceRange = {format == TARGET_FORMAT ? VkImageAspectFlags{VK_IMAGE_ASPECT_COLOR_BIT}
+                                                   : VkImageAspectFlags{VK_IMAGE_ASPECT_DEPTH_BIT},
+                           0, 1, 0, 1};
+    return vkCreateImageView(device, &vi, nullptr, &out.view) == VK_SUCCESS;
+}
+
+void xenos_renderer::free_image(image &i) {
+    if (i.view) vkDestroyImageView(device, i.view, nullptr);
+    if (i.handle) vmaDestroyImage(vk->allocator, i.handle, i.allocation);
+    i = {};
+}
+
+bool xenos_renderer::setup(vk_context *context) {
+    vk = context;
+    device = vk->device;
+    vertex_generator.emplace(std::span<const u32>(xenos_vs_spv), false);
+    pixel_generator.emplace(std::span<const u32>(xenos_fs_spv), true);
+    if (!vertex_generator->usable() || !pixel_generator->usable()) {
+        std::fprintf(stderr, "xenos renderer: the shader skeletons lack what the translator needs\n");
+        return false;
+    }
+    VkDescriptorSetLayoutBinding bindings[3]{};
+    bindings[0] = {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
+    bindings[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    bindings[2] = {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, TEXTURE_BINDINGS,
+                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    li.bindingCount = 3;
+    li.pBindings = bindings;
+    if (vkCreateDescriptorSetLayout(device, &li, nullptr, &set_layout) != VK_SUCCESS) return false;
+    VkPushConstantRange range{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push_block)};
+    VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &set_layout;
+    pli.pushConstantRangeCount = 1;
+    pli.pPushConstantRanges = &range;
+    if (vkCreatePipelineLayout(device, &pli, nullptr, &layout) != VK_SUCCESS) return false;
+
+    // Depth and stencil: 32-bit float depth where the device has it (Xenos's 24-bit depth fits), else
+    // 24-bit.
+    VkFormatProperties fp{};
+    vkGetPhysicalDeviceFormatProperties(vk->phys, VK_FORMAT_D32_SFLOAT_S8_UINT, &fp);
+    depth_format = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) ? VK_FORMAT_D32_SFLOAT_S8_UINT
+                                                                                               : VK_FORMAT_D24_UNORM_S8_UINT;
+    for (u32 msaa = 0; msaa < 3; ++msaa) {
+        VkAttachmentDescription attachments[2]{};
+        for (auto &a : attachments) {
+            a.samples = samples_of(msaa);
+            a.loadOp = a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            a.storeOp = a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+        }
+        attachments[0].format = TARGET_FORMAT;
+        attachments[0].initialLayout = attachments[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        attachments[1].format = depth_format;
+        attachments[1].initialLayout = attachments[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        VkAttachmentReference color_ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkAttachmentReference depth_ref{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription subpass{};
+        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.colorAttachmentCount = 1;
+        subpass.pColorAttachments = &color_ref;
+        subpass.pDepthStencilAttachment = &depth_ref;
+        constexpr VkPipelineStageFlags attachment_stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                                           VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                                           VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        constexpr VkAccessFlags attachment_access = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        VkSubpassDependency dependencies[2]{};
+        dependencies[0] = {VK_SUBPASS_EXTERNAL, 0, attachment_stages | VK_PIPELINE_STAGE_TRANSFER_BIT, attachment_stages,
+                           attachment_access | VK_ACCESS_TRANSFER_WRITE_BIT, attachment_access, 0};
+        dependencies[1] = {0, VK_SUBPASS_EXTERNAL, attachment_stages, attachment_stages | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           attachment_access, attachment_access | VK_ACCESS_TRANSFER_READ_BIT, 0};
+        VkRenderPassCreateInfo rpi{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+        rpi.attachmentCount = 2;
+        rpi.pAttachments = attachments;
+        rpi.subpassCount = 1;
+        rpi.pSubpasses = &subpass;
+        rpi.dependencyCount = 2;
+        rpi.pDependencies = dependencies;
+        if (vkCreateRenderPass(device, &rpi, nullptr, &passes[msaa]) != VK_SUCCESS) return false;
+    }
+
+    VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * MAX_COMMANDS},
+                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, TEXTURE_BINDINGS * MAX_COMMANDS}};
+    VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dpi.maxSets = MAX_COMMANDS;
+    dpi.poolSizeCount = 2;
+    dpi.pPoolSizes = sizes;
+    if (vkCreateDescriptorPool(device, &dpi, nullptr, &pool) != VK_SUCCESS) return false;
+
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ai.commandPool = vk->cmd_pool;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = 1;
+    if (vkAllocateCommandBuffers(device, &ai, &commands_buffer) != VK_SUCCESS) return false;
+    VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (vkCreateFence(device, &fi, nullptr, &fence) != VK_SUCCESS) return false;
+
+    // The image every unused texture binding shows, and the buffer a draw with no vertex fetch binds.
+    if (!make_image(1, 1, TARGET_FORMAT, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                    dummy_texture))
+        return false;
+    if (!make_buffer(16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, dummy_vertices)) return false;
+    std::memset(dummy_vertices.mapped, 0, 16);
+    VkCommandBuffer cb = vk->begin_oneshot();
+    image_barrier(cb, dummy_texture.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                  VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    const VkClearColorValue black{};
+    const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdClearColorImage(cb, dummy_texture.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
+    image_barrier(cb, dummy_texture.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                  VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                  VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    vk->end_oneshot(cb);
+    return true;
+}
+
+void xenos_renderer::teardown() {
+    if (!device) return;
+    vkDeviceWaitIdle(device);
+    for (auto &[key, f] : framebuffers) vkDestroyFramebuffer(device, f, nullptr);
+    framebuffers.clear();
+    for (auto &[key, t] : targets) free_image(t.img);
+    targets.clear();
+    for (auto &[key, p] : pipelines) vkDestroyPipeline(device, p, nullptr);
+    pipelines.clear();
+    for (auto &[key, m] : modules) vkDestroyShaderModule(device, m, nullptr);
+    modules.clear();
+    for (auto &[key, s] : samplers) vkDestroySampler(device, s, nullptr);
+    samplers.clear();
+    free_image(dummy_texture);
+    free_buffer(dummy_vertices);
+    if (fence) vkDestroyFence(device, fence, nullptr);
+    if (commands_buffer) vkFreeCommandBuffers(device, vk->cmd_pool, 1, &commands_buffer);
+    if (pool) vkDestroyDescriptorPool(device, pool, nullptr);
+    for (auto &p : passes)
+        if (p) vkDestroyRenderPass(device, p, nullptr);
+    passes = {};
+    if (layout) vkDestroyPipelineLayout(device, layout, nullptr);
+    if (set_layout) vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
+    fence = {};
+    commands_buffer = {};
+    pool = {};
+    layout = {};
+    set_layout = {};
+    device = {};
+}
+
+xenos_renderer::target *xenos_renderer::target_for(bool depth, u32 base, u32 pitch, u32 msaa, u32 rows, std::string &error) {
+    rows = std::clamp((rows + 15) & ~15u, 16u, 16384u);
+    const u64 key = target_key(depth, base, pitch, msaa);
+    auto found = targets.find(key);
+    if (found != targets.end() && found->second.height >= rows) return &found->second;
+    target made;
+    made.width = pitch;
+    made.height = rows;
+    made.samples = samples_of(msaa);
+    made.depth = depth;
+    const VkImageUsageFlags usage = (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
+                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (!make_image(pitch, rows, depth ? depth_format : TARGET_FORMAT, made.samples, usage, made.img)) {
+        error = "xenos renderer: a render target's image could not be made";
+        return nullptr;
+    }
+    const VkImageAspectFlags aspect = depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    const VkImageLayout kept = depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    const VkAccessFlags kept_access = depth ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+                                            : VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    const VkPipelineStageFlags kept_stage = depth ? VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
+                                                  : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    const auto barrier = depth ? depth_barrier : image_barrier;
+    VkCommandBuffer cb = vk->begin_oneshot();
+    barrier(cb, made.img.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    const VkImageSubresourceRange all{aspect, 0, 1, 0, 1};
+    if (depth) {
+        const VkClearDepthStencilValue zero{};
+        vkCmdClearDepthStencilImage(cb, made.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &all);
+    } else {
+        const VkClearColorValue zero{};
+        vkCmdClearColorImage(cb, made.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &all);
+    }
+    if (found != targets.end()) {
+        // Grown: the rows it had, kept.
+        target &old = found->second;
+        barrier(cb, old.img.handle, kept, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kept_access, VK_ACCESS_TRANSFER_READ_BIT, kept_stage,
+                VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkImageCopy region{};
+        region.srcSubresource = region.dstSubresource = {aspect, 0, 0, 1};
+        region.extent = {old.width, old.height, 1};
+        vkCmdCopyImage(cb, old.img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, made.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       1, &region);
+    } else {
+        report_unmodelled("xenos renderer", depth ? "EDRAM's depth and stencil before anything is drawn into them: zeros (no source gives its power-on contents)"
+                                                  : "EDRAM before anything is drawn into it: zeros (no source gives its power-on contents)");
+    }
+    barrier(cb, made.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept, VK_ACCESS_TRANSFER_WRITE_BIT, kept_access,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, kept_stage);
+    vk->end_oneshot(cb);
+    if (found != targets.end()) {
+        const VkImage gone = found->second.img.handle;
+        for (auto it = framebuffers.begin(); it != framebuffers.end();) {
+            if (it->first.first == gone || it->first.second == gone) {
+                vkDestroyFramebuffer(device, it->second, nullptr);
+                it = framebuffers.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        free_image(found->second.img);
+        targets.erase(found);
+    }
+    return &(targets[key] = made);
+}
+
+VkFramebuffer xenos_renderer::framebuffer_for(const target &color, const target &depth, VkExtent2D &extent, std::string &error) {
+    extent = {std::min(color.width, depth.width), std::min(color.height, depth.height)};
+    const auto key = std::make_pair(color.img.handle, depth.img.handle);
+    if (const auto found = framebuffers.find(key); found != framebuffers.end()) return found->second;
+    const VkImageView views[2] = {color.img.view, depth.img.view};
+    VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    fi.renderPass = passes[color.samples == VK_SAMPLE_COUNT_4_BIT ? 2 : color.samples == VK_SAMPLE_COUNT_2_BIT ? 1 : 0];
+    fi.attachmentCount = 2;
+    fi.pAttachments = views;
+    fi.width = extent.width;
+    fi.height = extent.height;
+    fi.layers = 1;
+    VkFramebuffer f{};
+    if (vkCreateFramebuffer(device, &fi, nullptr, &f) != VK_SUCCESS) {
+        error = "xenos renderer: a render target's framebuffer could not be made";
+        return VK_NULL_HANDLE;
+    }
+    return framebuffers[key] = f;
+}
+
+VkShaderModule xenos_renderer::shader_module(const X::shader &s, u32 interpolators, std::string &error) {
+    const u64 key = mix(s.hash, interpolators);
+    if (const auto found = modules.find(key); found != modules.end()) return found->second;
+    const std::vector<u32> code = (s.pixel ? *pixel_generator : *vertex_generator).module(s.program, interpolators);
+    VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    mi.codeSize = code.size() * 4;
+    mi.pCode = code.data();
+    VkShaderModule m{};
+    if (vkCreateShaderModule(device, &mi, nullptr, &m) != VK_SUCCESS) {
+        error = "xenos renderer: a translated shader's module could not be made";
+        return VK_NULL_HANDLE;
+    }
+    return modules[key] = m;
+}
+
+VkPipeline xenos_renderer::pipeline(const X::render_command &c, VkShaderModule vs, VkShaderModule ps, std::string &error) {
+    const u32 prim = c.initiator & 0x3f, mode = c.reg(CTX::PA_SU_SC_MODE_CNTL) & 7, blend = c.reg(CTX::RB_BLENDCONTROL0),
+              mask = c.reg(CTX::RB_COLOR_MASK) & 0xf, depth = c.reg(CTX::RB_DEPTHCONTROL) & 0xfffff,
+              msaa = (c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3;
+    // Primitive restart: indices from memory, PA_SU_SC_MODE_CNTL's multi_prim_ib_ena (bit 21), a
+    // strip or fan (Vulkan restarts no lists).
+    const bool restart = c.indices >= 0 && ((c.reg(CTX::PA_SU_SC_MODE_CNTL) >> 21) & 1) && (prim == 3 || prim == 5 || prim == 6);
+    u64 key = 0xcbf29ce484222325ull;
+    for (u64 v : {reinterpret_cast<u64>(vs), reinterpret_cast<u64>(ps), u64{prim}, u64{mode}, u64{blend}, u64{mask}, u64{depth}, u64{msaa},
+                  u64{restart}})
+        key = mix(key, v);
+    if (const auto found = pipelines.find(key); found != pipelines.end()) return found->second;
+
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main", nullptr};
+    stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, ps, "main", nullptr};
+    VkPipelineVertexInputStateCreateInfo vertex_input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    // A rectangle list is drawn as two triangles a rectangle (xenos.vert).
+    assembly.topology = prim == 8 ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : topology(prim);
+    assembly.primitiveRestartEnable = restart;
+    VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    viewport.viewportCount = viewport.scissorCount = 1;
+    // PA_SU_SC_MODE_CNTL: bit 0 culls front faces, bit 1 back faces; bit 2 front faces are clockwise.
+    VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    raster.polygonMode = VK_POLYGON_MODE_FILL;
+    raster.cullMode = ((mode & 1) ? VK_CULL_MODE_FRONT_BIT : 0) | ((mode & 2) ? VK_CULL_MODE_BACK_BIT : 0);
+    raster.frontFace = (mode & 4) ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    raster.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    multisample.rasterizationSamples = samples_of(msaa);
+    // RB_DEPTHCONTROL: stencil 0, z 1, z write 2, z function 4-6, stencil function 8-10, its fail,
+    // pass and depth-fail operations 11-13, 14-16, 17-19 (Xenos's numbering is Vulkan's for both).
+    VkPipelineDepthStencilStateCreateInfo depth_stencil{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    depth_stencil.depthTestEnable = (depth & 2) != 0;
+    depth_stencil.depthWriteEnable = (depth & 2) && (depth & 4);
+    depth_stencil.depthCompareOp = static_cast<VkCompareOp>((depth >> 4) & 7);
+    depth_stencil.stencilTestEnable = (depth & 1) != 0;
+    depth_stencil.front.compareOp = static_cast<VkCompareOp>((depth >> 8) & 7);
+    depth_stencil.front.failOp = static_cast<VkStencilOp>((depth >> 11) & 7);
+    depth_stencil.front.passOp = static_cast<VkStencilOp>((depth >> 14) & 7);
+    depth_stencil.front.depthFailOp = static_cast<VkStencilOp>((depth >> 17) & 7);
+    depth_stencil.back = depth_stencil.front;
+    // RB_BLENDCONTROL0: colour source 0-4, function 5-7, destination 8-12; alpha the same from 16.
+    VkPipelineColorBlendAttachmentState attachment{};
+    attachment.srcColorBlendFactor = blend_factor(blend & 0x1f);
+    attachment.colorBlendOp = blend_op((blend >> 5) & 7);
+    attachment.dstColorBlendFactor = blend_factor((blend >> 8) & 0x1f);
+    attachment.srcAlphaBlendFactor = blend_factor((blend >> 16) & 0x1f);
+    attachment.alphaBlendOp = blend_op((blend >> 21) & 7);
+    attachment.dstAlphaBlendFactor = blend_factor((blend >> 24) & 0x1f);
+    attachment.blendEnable = (blend & 0x1fff1fff) != 0x00010001;
+    attachment.colorWriteMask = mask;
+    VkPipelineColorBlendStateCreateInfo blending{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    blending.attachmentCount = 1;
+    blending.pAttachments = &attachment;
+    const VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+                                             VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK};
+    VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dynamic.dynamicStateCount = 5;
+    dynamic.pDynamicStates = dynamic_states;
+    VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    gi.stageCount = 2;
+    gi.pStages = stages;
+    gi.pVertexInputState = &vertex_input;
+    gi.pInputAssemblyState = &assembly;
+    gi.pViewportState = &viewport;
+    gi.pRasterizationState = &raster;
+    gi.pMultisampleState = &multisample;
+    gi.pColorBlendState = &blending;
+    gi.pDepthStencilState = &depth_stencil;
+    gi.pDynamicState = &dynamic;
+    gi.layout = layout;
+    gi.renderPass = passes[msaa];
+    VkPipeline p{};
+    if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gi, nullptr, &p) != VK_SUCCESS) {
+        error = "xenos renderer: a draw's pipeline could not be made";
+        return VK_NULL_HANDLE;
+    }
+    return pipelines[key] = p;
+}
+
+VkSampler xenos_renderer::sampler(const u32 *fetch) {
+    // Clamps (dword 0, bits 10-12 x, 13-15 y) and filters (dword 3, bits 19-20 magnification,
+    // 21-22 minification): the capture refused the rest.
+    const u32 key = ((fetch[0] >> 10) & 0x3f) | (((fetch[3] >> 19) & 0xf) << 6);
+    if (const auto found = samplers.find(key); found != samplers.end()) return found->second;
+    VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    si.magFilter = ((fetch[3] >> 19) & 3) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    si.minFilter = ((fetch[3] >> 21) & 3) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    si.addressModeU = address_mode((fetch[0] >> 10) & 7);
+    si.addressModeV = address_mode((fetch[0] >> 13) & 7);
+    si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    si.maxLod = 0.0f;
+    VkSampler s{};
+    vkCreateSampler(device, &si, nullptr, &s);
+    return samplers[key] = s;
+}
+
+bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<X::ram_store> &stores, std::string &error) {
+    stores.clear();
+    if (commands.size() > MAX_COMMANDS) {
+        error = "xenos renderer: a batch of more commands than a batch holds";
+        return false;
+    }
+    // A command's colour target and depth target (RB_COLOR_INFO, RB_DEPTH_INFO), made as tall as it
+    // needs, both alike.
+    const auto targets_of = [&](const X::render_command &c, target *&color, target *&depth) {
+        const u32 pitch = c.reg(CTX::RB_SURFACE_INFO) & 0x3fff, msaa = (c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3;
+        u32 rows = c.rect_y + c.rect_h;
+        if (c.what == X::render_command::kind::draw) rows = (c.reg(CTX::PA_SC_WINDOW_SCISSOR_BR) >> 16) & 0x7fff;
+        color = target_for(false, c.reg(CTX::RB_COLOR_INFO) & 0xfff, pitch, msaa, rows, error);
+        if (!color) return false;
+        depth = target_for(true, c.reg(CTX::RB_DEPTH_INFO) & 0xfff, pitch, msaa, color->height, error);
+        return depth != nullptr;
+    };
+    // The render targets first: making or growing one waits on its own submission.
+    for (const auto &c : commands) {
+        target *color = nullptr, *depth = nullptr;
+        if (!targets_of(c, color, depth)) return false;
+    }
+
+    batch_resources made;
+    const auto release = [&] {
+        for (auto &b : made.buffers) free_buffer(b);
+        for (auto &i : made.images) free_image(i);
+    };
+    vkResetDescriptorPool(device, pool, 0);
+    vkResetCommandBuffer(commands_buffer, 0);
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(commands_buffer, &bi);
+    VkCommandBuffer cb = commands_buffer;
+
+    // Textures: each draw's, untiled into an image before the passes.
+    struct bound_textures {
+        std::array<VkDescriptorImageInfo, TEXTURE_BINDINGS> images{};
+        std::array<u32, 32> binding{};
+    };
+    std::vector<bound_textures> textures(commands.size());
+    VkSampler dummy_sampler = vk->sampler_nearest;
+    for (size_t n = 0; n < commands.size(); ++n) {
+        auto &bound = textures[n];
+        bound.images.fill({dummy_sampler, dummy_texture.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+        const auto &c = commands[n];
+        if (c.what != X::render_command::kind::draw) continue;
+        u32 used = 0;
+        for (u32 slot = 0; slot < 32; ++slot) {
+            if (c.textures[slot] < 0) continue;
+            if (used == TEXTURE_BINDINGS) {
+                error = "xenos renderer: a draw reads more than 16 textures";
+                release();
+                vkEndCommandBuffer(cb);
+                return false;
+            }
+            const u32 *f = &c.fetch[6 * slot];
+            const auto &bytes = c.memory[static_cast<size_t>(c.textures[slot])].bytes;
+            const u32 pitch = ((f[0] >> 22) & 0x1ff) * 32, width = (f[2] & 0x1fff) + 1, height = ((f[2] >> 13) & 0x1fff) + 1;
+            const u32 endian = (f[1] >> 6) & 3;
+            const bool tiled = f[0] >> 31;
+            image img;
+            buffer staging;
+            if (!make_image(width, height, TARGET_FORMAT, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                            img) ||
+                !make_buffer(VkDeviceSize{width} * height * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, staging)) {
+                error = "xenos renderer: a texture's image could not be made";
+                made.images.push_back(img);
+                made.buffers.push_back(staging);
+                release();
+                vkEndCommandBuffer(cb);
+                return false;
+            }
+            made.images.push_back(img);
+            made.buffers.push_back(staging);
+            // 8:8:8:8, x in the low byte of the word the GPU reads (after the constant's swap): the
+            // image's R8G8B8A8 bytes in memory order. 8 (format 2): one byte, read from its 32-bit
+            // word after the swap, as red (Xenia's R8 for k_8: 0 green and blue, 1 alpha).
+            auto *out = static_cast<u32 *>(staging.mapped);
+            const bool eight = (f[1] & 0x3f) == 2;
+            for (u32 y = 0; y < height; ++y)
+                for (u32 x = 0; x < width; ++x) {
+                    if (eight) {
+                        const u32 at = tiled ? X::tiled_offset_2d(x, y, pitch, 0) : y * pitch + x;
+                        u32 word = 0;
+                        if ((at & ~3u) + 4 <= bytes.size()) std::memcpy(&word, bytes.data() + (at & ~3u), 4);
+                        out[y * width + x] = 0xff000000u | ((gpu_swap(word, endian) >> (8 * (at & 3))) & 0xff);
+                        continue;
+                    }
+                    const u32 at = 4 * (tiled ? X::tiled_offset_2d(x, y, pitch, 2) : y * pitch + x);
+                    u32 word = 0;
+                    if (at + 4 <= bytes.size()) std::memcpy(&word, bytes.data() + at, 4);
+                    out[y * width + x] = gpu_swap(word, endian);
+                }
+            vmaFlushAllocation(vk->allocator, staging.allocation, 0, VK_WHOLE_SIZE);
+            image_barrier(cb, img.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                          VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkBufferImageCopy copy{};
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            copy.imageExtent = {width, height, 1};
+            vkCmdCopyBufferToImage(cb, staging.handle, img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+            image_barrier(cb, img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            bound.images[used] = {sampler(f), img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            bound.binding[slot] = used++;
+        }
+    }
+
+    struct pending_resolve {
+        size_t command{};
+        buffer readback;
+    };
+    std::vector<pending_resolve> resolves;
+    VkFramebuffer current = VK_NULL_HANDLE;
+    const auto fail = [&](const char *what) {
+        if (error.empty()) error = what;
+        if (current) vkCmdEndRenderPass(cb);
+        vkEndCommandBuffer(cb);
+        release();
+        for (auto &r : resolves) free_buffer(r.readback);
+        return false;
+    };
+    for (size_t n = 0; n < commands.size(); ++n) {
+        const auto &c = commands[n];
+        target *t = nullptr, *zt = nullptr;
+        if (!targets_of(c, t, zt)) return fail("xenos renderer: a render target");
+        if (c.what == X::render_command::kind::resolve) {
+            if (current) {
+                vkCmdEndRenderPass(cb);
+                current = VK_NULL_HANDLE;
+            }
+            if (!c.copy) goto clears;
+            {
+            pending_resolve r{n, {}};
+            if (!make_buffer(VkDeviceSize{c.rect_w} * c.rect_h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, r.readback))
+                return fail("xenos renderer: a resolve's readback buffer could not be made");
+            image_barrier(cb, t->img.handle, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkImage source = t->img.handle;
+            VkOffset3D at{static_cast<i32>(c.rect_x), static_cast<i32>(c.rect_y), 0};
+            if (t->samples != VK_SAMPLE_COUNT_1_BIT) {
+                // The samples averaged (copy_sample_select 6; the capture refused the rest).
+                image single;
+                if (!make_image(c.rect_w, c.rect_h, TARGET_FORMAT, VK_SAMPLE_COUNT_1_BIT,
+                                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, single)) {
+                    made.images.push_back(single);
+                    return fail("xenos renderer: a resolve's single-sample image could not be made");
+                }
+                made.images.push_back(single);
+                image_barrier(cb, single.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                              VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                VkImageResolve region{};
+                region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                region.srcOffset = at;
+                region.extent = {c.rect_w, c.rect_h, 1};
+                vkCmdResolveImage(cb, t->img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, single.handle,
+                                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+                image_barrier(cb, single.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                              VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT);
+                source = single.handle;
+                at = {};
+            }
+            VkBufferImageCopy copy{};
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            copy.imageOffset = at;
+            copy.imageExtent = {c.rect_w, c.rect_h, 1};
+            vkCmdCopyImageToBuffer(cb, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, r.readback.handle, 1, &copy);
+            image_barrier(cb, t->img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                          VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+            resolves.push_back(r);
+            }
+        clears:
+            if (c.clear_color || c.clear_depth) {
+                // The rectangle cleared afterwards, in a pass of its own: the targets' raw bits,
+                // R in the colour's low byte; D24S8's depth in bits 8-31, stencil 0-7.
+                VkExtent2D extent{};
+                const VkFramebuffer fb = framebuffer_for(*t, *zt, extent, error);
+                if (!fb) return fail("xenos renderer: a framebuffer");
+                VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+                rbi.renderPass = passes[(c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3];
+                rbi.framebuffer = fb;
+                rbi.renderArea = {{0, 0}, extent};
+                vkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+                VkClearAttachment clears[2]{};
+                u32 count = 0;
+                if (c.clear_color) {
+                    const u32 v = c.reg(CTX::RB_COLOR_CLEAR);
+                    clears[count].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                    clears[count].colorAttachment = 0;
+                    for (u32 i = 0; i < 4; ++i) clears[count].clearValue.color.float32[i] = static_cast<float>((v >> (8 * i)) & 0xff) / 255.0f;
+                    ++count;
+                }
+                if (c.clear_depth) {
+                    const u32 v = c.reg(CTX::RB_DEPTH_CLEAR);
+                    clears[count].aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+                    clears[count].clearValue.depthStencil = {static_cast<float>(v >> 8) / 16777215.0f, v & 0xff};
+                    ++count;
+                }
+                const VkClearRect rect{{{static_cast<i32>(c.rect_x), static_cast<i32>(c.rect_y)},
+                                        {std::min(c.rect_w, extent.width - std::min(c.rect_x, extent.width)),
+                                         std::min(c.rect_h, extent.height - std::min(c.rect_y, extent.height))}},
+                                       0, 1};
+                if (rect.rect.extent.width && rect.rect.extent.height) vkCmdClearAttachments(cb, count, clears, 1, &rect);
+                vkCmdEndRenderPass(cb);
+            }
+            continue;
+        }
+
+        // A draw. Its shaders, its pipeline.
+        const u32 interpolators = std::min(16u, ((c.reg(CTX::SQ_PROGRAM_CNTL) >> 8) & 0x3f) + 1);
+        const VkShaderModule vs = shader_module(*c.vs, 0, error), ps = vs ? shader_module(*c.ps, interpolators, error) : VK_NULL_HANDLE;
+        const VkPipeline p = ps ? pipeline(c, vs, ps, error) : VK_NULL_HANDLE;
+        if (!p) return fail("xenos renderer: a draw's shaders or pipeline");
+
+        // Its vertex buffers, one after another in one buffer; its constants.
+        std::array<u32, 96> vertex_base{};
+        std::vector<i32> placed(c.memory.size(), -1);
+        u32 words = 0;
+        for (u32 slot = 0; slot < 96; ++slot) {
+            const i32 m = c.vertices[slot];
+            if (m < 0) continue;
+            if (placed[static_cast<size_t>(m)] < 0) {
+                placed[static_cast<size_t>(m)] = static_cast<i32>(words);
+                words += static_cast<u32>(c.memory[static_cast<size_t>(m)].bytes.size() / 4);
+            }
+            vertex_base[slot] = static_cast<u32>(placed[static_cast<size_t>(m)]);
+        }
+        buffer vertices = dummy_vertices, constants;
+        if (words) {
+            if (!make_buffer(VkDeviceSize{words} * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, vertices))
+                return fail("xenos renderer: a draw's vertex buffer could not be made");
+            made.buffers.push_back(vertices);
+            for (size_t m = 0; m < placed.size(); ++m)
+                if (placed[m] >= 0)
+                    std::memcpy(static_cast<u8 *>(vertices.mapped) + 4 * static_cast<size_t>(placed[m]), c.memory[m].bytes.data(),
+                                c.memory[m].bytes.size() & ~size_t{3});
+            vmaFlushAllocation(vk->allocator, vertices.allocation, 0, VK_WHOLE_SIZE);
+        }
+        if (!make_buffer(CONSTANT_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, constants))
+            return fail("xenos renderer: a draw's constants buffer could not be made");
+        made.buffers.push_back(constants);
+        auto *k = static_cast<u8 *>(constants.mapped);
+        std::memcpy(k, c.alu.data(), ALU_BYTES);
+        std::memcpy(k + FETCH_AT, c.fetch.data(), 192 * 4);
+        std::memcpy(k + VERTEX_BASE_AT, vertex_base.data(), 96 * 4);
+        std::memcpy(k + TEXTURE_BINDING_AT, textures[n].binding.data(), 32 * 4);
+        const u32 alpha[2] = {c.reg(CTX::RB_COLORCONTROL) & 0xf, c.reg(CTX::RB_ALPHA_REF)};
+        std::memcpy(k + ALPHA_AT, alpha, sizeof alpha);
+        vmaFlushAllocation(vk->allocator, constants.allocation, 0, VK_WHOLE_SIZE);
+
+        VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        dai.descriptorPool = pool;
+        dai.descriptorSetCount = 1;
+        dai.pSetLayouts = &set_layout;
+        VkDescriptorSet set{};
+        if (vkAllocateDescriptorSets(device, &dai, &set) != VK_SUCCESS) return fail("xenos renderer: a draw's descriptor set");
+        const VkDescriptorBufferInfo vertex_info{vertices.handle, 0, VK_WHOLE_SIZE}, constant_info{constants.handle, 0, CONSTANT_BYTES};
+        VkWriteDescriptorSet writes[3]{};
+        for (auto &w : writes) {
+            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w.dstSet = set;
+        }
+        writes[0].dstBinding = 0;
+        writes[0].descriptorCount = 1;
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[0].pBufferInfo = &vertex_info;
+        writes[1].dstBinding = 1;
+        writes[1].descriptorCount = 1;
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[1].pBufferInfo = &constant_info;
+        writes[2].dstBinding = 2;
+        writes[2].descriptorCount = TEXTURE_BINDINGS;
+        writes[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[2].pImageInfo = textures[n].images.data();
+        vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
+
+        VkExtent2D extent{};
+        const VkFramebuffer fb = framebuffer_for(*t, *zt, extent, error);
+        if (!fb) return fail("xenos renderer: a framebuffer");
+        if (current != fb) {
+            if (current) vkCmdEndRenderPass(cb);
+            VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+            rbi.renderPass = passes[(c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3];
+            rbi.framebuffer = fb;
+            rbi.renderArea = {{0, 0}, extent};
+            vkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+            current = fb;
+        }
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
+        // The window transform's inputs (xenos.vert's main).
+        const u32 offset = c.reg(CTX::PA_SC_WINDOW_OFFSET);
+        const float wx = static_cast<float>(signed15(offset)), wy = static_cast<float>(signed15(offset >> 16));
+        push_block push{};
+        push.target[0] = static_cast<float>(extent.width);
+        push.target[1] = static_cast<float>(extent.height);
+        push.target[2] = wx;
+        push.target[3] = wy;
+        for (u32 i = 0; i < 3; ++i) {
+            push.scale[i] = std::bit_cast<float>(c.reg(CTX::PA_CL_VPORT_XSCALE + 2 * i));
+            push.offset[i] = std::bit_cast<float>(c.reg(CTX::PA_CL_VPORT_XSCALE + 2 * i + 1));
+        }
+        push.control[0] = c.reg(CTX::PA_CL_VTE_CNTL);
+        push.control[1] = ((c.reg(CTX::PA_SU_VTX_CNTL) & 1) ? 0u : 1u) | ((c.reg(CTX::PA_SU_SC_MODE_CNTL) >> 16 & 1) ? 2u : 0u);
+        const bool rectangles = (c.initiator & 0x3f) == 8;
+        push.control[2] = rectangles ? 1u : 0u;
+        push.control[3] = c.reg(CTX::VGT_INDX_OFFSET);
+        vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof push, &push);
+        // RB_STENCILREFMASK: the reference 0-7, the compare mask 8-15, the write mask 16-23.
+        const u32 stencil = c.reg(CTX::RB_STENCILREFMASK);
+        vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, stencil & 0xff);
+        vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, (stencil >> 8) & 0xff);
+        vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, (stencil >> 16) & 0xff);
+        const VkViewport viewport{0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f};
+        vkCmdSetViewport(cb, 0, 1, &viewport);
+        // The window scissor, moved by the window offset unless its bit 31 says not.
+        const u32 tl = c.reg(CTX::PA_SC_WINDOW_SCISSOR_TL), br = c.reg(CTX::PA_SC_WINDOW_SCISSOR_BR);
+        i32 x0 = static_cast<i32>(tl & 0x7fff), y0 = static_cast<i32>((tl >> 16) & 0x7fff);
+        i32 x1 = static_cast<i32>(br & 0x7fff), y1 = static_cast<i32>((br >> 16) & 0x7fff);
+        if (!(tl >> 31)) {
+            x0 += static_cast<i32>(wx);
+            x1 += static_cast<i32>(wx);
+            y0 += static_cast<i32>(wy);
+            y1 += static_cast<i32>(wy);
+        }
+        x0 = std::clamp(x0, 0, static_cast<i32>(extent.width));
+        x1 = std::clamp(x1, x0, static_cast<i32>(extent.width));
+        y0 = std::clamp(y0, 0, static_cast<i32>(extent.height));
+        y1 = std::clamp(y1, y0, static_cast<i32>(extent.height));
+        const VkRect2D scissor{{x0, y0}, {static_cast<u32>(x1 - x0), static_cast<u32>(y1 - y0)}};
+        vkCmdSetScissor(cb, 0, 1, &scissor);
+        const u32 count = c.initiator >> 16;
+        // A quad list (13, Xenia's kQuadList) is drawn as two triangles a quad, 0 1 2 and 0 2 3, by
+        // indices made here (the capture took whole quads only).
+        const bool quads = (c.initiator & 0x3f) == 13;
+        const auto quad_indices = [&](const u32 *from, u32 n) -> bool {
+            buffer expanded;
+            if (!make_buffer(VkDeviceSize{n / 4 * 6} * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, expanded)) return false;
+            made.buffers.push_back(expanded);
+            auto *to = static_cast<u32 *>(expanded.mapped);
+            static constexpr u32 corner[6] = {0, 1, 2, 0, 2, 3};
+            for (u32 q = 0; q < n / 4; ++q)
+                for (u32 k = 0; k < 6; ++k) to[6 * q + k] = from ? from[4 * q + corner[k]] : 4 * q + corner[k];
+            vmaFlushAllocation(vk->allocator, expanded.allocation, 0, VK_WHOLE_SIZE);
+            vkCmdBindIndexBuffer(cb, expanded.handle, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexed(cb, n / 4 * 6, 1, 0, 0, 0);
+            return true;
+        };
+        if (c.indices >= 0) {
+            // Indices from memory, swapped as VGT_DMA_SIZE says, 24 bits used; VGT_INDX_OFFSET is
+            // added in xenos.vert. The reset index (VGT_MULTI_PRIM_IB_RESET_INDX, compared as
+            // stored) restarts the strip where enabled: Vulkan's all-ones index.
+            const auto &bytes = c.memory[static_cast<size_t>(c.indices)].bytes;
+            buffer indices;
+            if (!make_buffer(VkDeviceSize{count} * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, indices))
+                return fail("xenos renderer: a draw's index buffer could not be made");
+            made.buffers.push_back(indices);
+            const bool restart = ((c.reg(CTX::PA_SU_SC_MODE_CNTL) >> 21) & 1) != 0;
+            const u32 reset = c.reg(CTX::VGT_MULTI_PRIM_IB_RESET_INDX) & 0xffffff;
+            auto *out = static_cast<u32 *>(indices.mapped);
+            for (u32 i = 0; i < count; ++i) {
+                u32 v = 0;
+                if (c.index_32) {
+                    std::memcpy(&v, bytes.data() + 4 * i, 4);
+                    v = gpu_swap(v, c.index_endian);
+                } else {
+                    // A 16-bit index is half of the 32-bit word the swap applies to (8-in-32 moves
+                    // the halves too): the low half after the swap is the first.
+                    u32 w = 0;
+                    std::memcpy(&w, bytes.data() + 4 * (i / 2), std::min<size_t>(4, bytes.size() - 4 * (i / 2)));
+                    w = gpu_swap(w, c.index_endian);
+                    v = (i & 1) ? w >> 16 : w & 0xffff;
+                }
+                v &= 0xffffff;
+                out[i] = restart && v == reset ? 0xffffffffu : v;
+            }
+            if (quads) {
+                if (!quad_indices(out, count)) return fail("xenos renderer: a quad list's index buffer could not be made");
+                continue;
+            }
+            vmaFlushAllocation(vk->allocator, indices.allocation, 0, VK_WHOLE_SIZE);
+            vkCmdBindIndexBuffer(cb, indices.handle, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexed(cb, count, 1, 0, 0, 0);
+        } else if (quads) {
+            if (!quad_indices(nullptr, count)) return fail("xenos renderer: a quad list's index buffer could not be made");
+        } else {
+            // Generated indices: VGT_INDX_OFFSET and up (xenos.vert adds it); a rectangle's three
+            // vertices drawn as six.
+            vkCmdDraw(cb, rectangles ? count / 3 * 6 : count, 1, 0, 0);
+        }
+    }
+    if (current) vkCmdEndRenderPass(cb);
+    vkEndCommandBuffer(cb);
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cb;
+    const bool submitted = vkQueueSubmit(vk->queue, 1, &si, fence) == VK_SUCCESS &&
+                           vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+    vkResetFences(device, 1, &fence);
+    ++submissions;
+    if (!submitted) {
+        error = "xenos renderer: a batch's submission failed";
+        release();
+        for (auto &r : resolves) free_buffer(r.readback);
+        return false;
+    }
+
+    // The resolves into their destinations' layout: tiled, the rectangle at the origin.
+    for (auto &r : resolves) {
+        auto &c = commands[r.command];
+        vmaInvalidateAllocation(vk->allocator, r.readback.allocation, 0, VK_WHOLE_SIZE);
+        const u32 info = c.reg(CTX::RB_COPY_DEST_INFO), pitch = c.reg(CTX::RB_COPY_DEST_PITCH) & 0x3fff;
+        const bool swap_red_blue = (info >> 24) & 1;
+        auto &dest = c.memory[0];
+        const auto *pixels = static_cast<const u32 *>(r.readback.mapped);
+        for (u32 y = 0; y < c.rect_h; ++y)
+            for (u32 x = 0; x < c.rect_w; ++x) {
+                u32 v = pixels[y * c.rect_w + x];
+                if (swap_red_blue) v = (v & 0xff00ff00u) | ((v & 0xffu) << 16) | ((v >> 16) & 0xffu);
+                v = gpu_swap(v, info & 7);
+                // The destination at the rectangle's own place (Xenia's rule).
+                const size_t at = 4 * size_t{X::tiled_offset_2d(c.rect_x + x, c.rect_y + y, pitch, 2)};
+                if (at + 4 <= dest.bytes.size()) std::memcpy(dest.bytes.data() + at, &v, 4);
+            }
+        stores.push_back({dest.address, std::move(dest.bytes)});
+        free_buffer(r.readback);
+    }
+    release();
+    return true;
+}
+#endif

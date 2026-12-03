@@ -1,0 +1,751 @@
+#include <bit>
+#include <cstdio>
+#include <cstring>
+
+#include "helpers/report_unmodelled.h"
+#include "xbox360_bus.h"
+
+namespace XBOX360 {
+namespace {
+
+// The I/O window's address for a physical one in either of its two places.
+bool io_window(u64 physical, u32 size, u32 &io) {
+    u64 low = physical;
+    if (physical >= IO_ALIAS + IO_LOW && physical < IO_ALIAS + IO_HIGH) low = physical - IO_ALIAS;
+    if (low < IO_LOW || low + size > IO_HIGH) return false;
+    io = static_cast<u32>(low);
+    return true;
+}
+
+// The CPU's view of a little-endian register: its bytes in the opposite order.
+u64 swap_lanes(u64 v, u32 size) {
+    switch (size) {
+        case 2: return std::byteswap(static_cast<u16>(v));
+        case 4: return std::byteswap(static_cast<u32>(v));
+        case 8: return std::byteswap(v);
+        default: return v;
+    }
+}
+
+} // namespace
+
+// The regime: what a translation depends on beyond explicit invalidations (see xbox360_bus.h).
+u64 core::regime() const {
+    const u64 m = cpu().regs.msr;
+    return ((cpu().shared->hrmor >> 20) & 0x3fffff) | (static_cast<u64>(cpu().shared->lpidr & 31) << 22) |
+           ((m & PPC::MSR_DR) ? 1ull << 27 : 0) | ((m & PPC::MSR_IR) ? 1ull << 28 : 0);
+}
+
+// With relocation on (MSR IR for fetches, DR for data), the SLB entry for the address's segment
+// gives its VSID and page size, and the TLB entry for that virtual page its real page; Book III
+// 4.10.1 decides the access from the SLB's keys, the page's PP, N and G. A miss or a refusal would
+// be an interrupt, which is not modelled: the access faults and the machine stops.
+//
+// With relocation off, an address with its top bit set names physical bits 0-41 directly (Book III
+// 4.2.6). Otherwise, in segment 0, a TLB entry under VSID 0 maps it when one does: CB 8192 loads
+// one for 0x04000000 and branches there with IR off, and CD runs from it before turning on only DR.
+// Cell's documents give real mode no such path, so this is inferred from that code. Failing that,
+// HRMOR is ORed in (CB 8192 sets it to 0x17A03000000 and rfids to 0x030036C0, where it copied
+// itself).
+translation core::translate(u64 ea, access a) {
+    translation t{};
+    const bool fetch = a == access::fetch;
+    if (cpu().regs.msr & (fetch ? PPC::MSR_IR : PPC::MSR_DR)) {
+        t.what = translation::kind::fault;
+        PPC::core::segment seg;
+        if (!cpu().segment_lookup(ea, fetch, seg)) {
+            t.why = "no SLB entry for its segment";
+            t.fault = translation::cause::segment;
+            return t;
+        }
+        t.physical = seg.vsid;
+        PPC::core::tlb_hit hit;
+        if (!cpu().tlb_translate(seg.vsid, ea, seg.shift, fetch, hit)) {
+            t.why = "no TLB entry for its page";
+            t.fault = translation::cause::not_found;
+            t.shift = seg.shift;
+            return t;
+        }
+        const u32 pp = hit.rpn & 3;
+        const bool key = (cpu().regs.msr & PPC::MSR_PR) ? seg.kp : seg.ks;
+        if (fetch && (seg.no_execute || (hit.rpn & 0xc))) {
+            t.why = "a fetch from a no-execute or guarded page";
+            t.fault = translation::cause::no_execute;
+            return t;
+        }
+        if (key && pp == 0) {
+            t.why = "its page allows no access (PP 00, key 1)";
+            t.fault = translation::cause::protection;
+            return t;
+        }
+        t.writable = key ? pp == 2 : pp != 3;
+        if (a == access::write && !t.writable) {
+            t.why = "a store to a read-only page";
+            t.fault = translation::cause::protection;
+            return t;
+        }
+        // With the TLB loaded by software, a store through an entry whose C bit is clear takes a
+        // page fault, so software can set C (CBE Handbook 4.2.7.5, rule 5).
+        if (a == access::write && !(hit.rpn & 0x80) && (cpu().shared->lpcr & PPC::LPCR_TL)) {
+            t.why = "a store through a TLB entry with C clear";
+            t.fault = translation::cause::not_found;
+            t.shift = seg.shift;
+            return t;
+        }
+        t.page_bytes = hit.page_bytes;
+        t.windowed = (ea >> 31) == 0;
+        t.linear = static_cast<u32>(ea);
+        return classify(t, hit.physical);
+    }
+    u64 physical{};
+    t.page_bytes = 0x1000;
+    t.writable = true;
+    // The host layer's 32-bit window holds only addresses whose bits 31-62 are clear.
+    t.windowed = ((ea >> 31) & 0xffffffffull) == 0;
+    t.linear = static_cast<u32>(ea & 0x7fffffffull) | (ea >> 63 ? 0x80000000u : 0);
+    if (ea >> 63) {
+        physical = ea & 0x3ffffffffffull;
+    } else if (PPC::core::tlb_hit hit; ea < 0x10000000 && cpu().tlb_translate(0, ea, 0, fetch, hit)) {
+        if (!said_real_mode_tlb) {
+            said_real_mode_tlb = true;
+            report_unmodelled("xbox360 memory",
+                              "real mode through a TLB entry (VSID 0): inferred from CB and CD, as Cell documents none");
+        }
+        physical = hit.physical;
+        t.page_bytes = hit.page_bytes;
+        t.writable = (hit.rpn & 3) != 3;
+    } else {
+        if (ea >= 0x10000000)
+            report_unmodelled("xbox360 memory", "a real-mode address past segment 0: HRMOR ORed in, no TLB lookup");
+        physical = (ea & 0x3ffffffffffull) | (cpu().shared->hrmor & 0x3fffff00000ull);
+    }
+    return classify(t, physical);
+}
+
+// Which backing a physical address is in.
+translation core::classify(translation t, u64 physical) {
+    // RAM's protected views. Physical bits 40-41 choose the view: 01 hashed, 11 encrypted (10 is
+    // the SoC's space); bits 30-39 the key; bits 0-29 the RAM address. The split is the 4532
+    // hypervisor's own: its routine at HV+0x35E8 re-encrypts a buffer in place under a fresh key,
+    // building the address as 0x300_0000_0000 | (8 random bytes & 0xFF_C000_0000) | (RAM address
+    // & 0x3FFF_FF80). (The Xenon emulator, documentation only, takes bits 32-39 as the key and the
+    // low word as the address; every use before that routine's fits both, as none set bit 30 or
+    // 31.) CB 8192 clears and copies itself to 0x17A03000000 (RAM 0x03000000); CD maps each 64 KB
+    // of its data under another key; the hypervisor copies each 64 KB page of itself from the hashed
+    // view onto the same RAM through the encrypted one (0x300_0004_0000 for RAM 0x40000).
+    // Encryption and hashing are identity here, as software cannot see them, so every view is the
+    // RAM itself (data written under one key and read under another would differ on a console).
+    if (physical < RAM_SIZE) {
+        t.what = translation::kind::ram;
+        t.physical = physical;
+    } else if (const u64 view = physical >> 40; (view == 1 || view == 3) && (physical & 0x3fffffffull) < RAM_SIZE) {
+        if (const u32 kind = view >> 1; !said_view_mode[kind]) {
+            said_view_mode[kind] = true;
+            report_unmodelled("xbox360 memory",
+                              view == 1 ? "a hashed RAM view read as plain RAM (keys not told apart)"
+                                        : "an encrypted RAM view read as plain RAM (keys not told apart)");
+        }
+        t.what = translation::kind::ram;
+        t.physical = physical & 0x3fffffffull;
+    } else {
+        t.what = translation::kind::other;
+        t.physical = physical;
+    }
+    return t;
+}
+
+// What the CPU's mapping changes would invalidate in a translation cache. There is none yet: every
+// access translates afresh. XBOX360_MMU_TRACE=1 prints them.
+void core::mapping_changed(const PPC::mapping_change &c) {
+    ++mapping_changes;
+    ++xlat_epoch;
+    // HRMOR and HID6 are taken as one register each for the chip: a core's committed write reaches
+    // every core. Only the boot loaders write them (CB and CD, on core 0: HRMOR at 0x30036A4,
+    // 0x3003884 and 0x40005A0, HID6 at 0x3003484 to 0x3009844 in RAM after the boot), and the
+    // hypervisor sets its per-core registers (HID1, LPCR) on every core itself, yet its first start
+    // of a secondary thread (the reset vector through 0x1CA0) keeps its per-thread area at
+    // real-mode 0x6_0003_0000 + 8 KB a thread, which reaches RAM's hashed view only through core
+    // 0's HRMOR, and writes TLB entries for 16 MB pages, which need core 0's HID6 page sizes.
+    // Cell's documents cannot tell (one PPE core); the Xenon emulator gives every core the same
+    // HID6 at power-on and leaves the other cores' HRMOR at 0.
+    if (c.kind == PPC::mapping_change::real_mode_offset) {
+        report_unmodelled("xbox360 memory", "HRMOR taken as one register for the chip: a write reaches every core "
+                                            "(inferred from the hypervisor's secondary-thread start)");
+        for (auto &other : cores)
+            if (&other != cpu().shared) {
+                other.hrmor = cpu().shared->hrmor;
+                other.hrmor_staged = false;
+            }
+    }
+    if (c.kind == PPC::mapping_change::context && cpu().shared->hid[6] != hid6_seen) {
+        hid6_seen = cpu().shared->hid[6];
+        report_unmodelled("xbox360 memory", "HID6 taken as one register for the chip: a write reaches every core "
+                                            "(inferred from the hypervisor's secondary-thread start)");
+        for (auto &other : cores) other.hid[6] = hid6_seen;
+    }
+    if (!mmu_trace) return;
+    static const char *const kinds[] = {"TLB entry", "segment", "all segments", "HRMOR", "translation context"};
+    std::fprintf(stderr, "[xbox360 mmu] %s changed: vsid %llx [%llx, %llx) at %016llx\n", kinds[c.kind],
+                 static_cast<unsigned long long>(c.vsid), static_cast<unsigned long long>(c.begin),
+                 static_cast<unsigned long long>(c.end), static_cast<unsigned long long>(cpu().cia));
+}
+
+// The bytes of a plain-memory region, or nullptr for registers and unmapped space.
+u8 *core::bytes_at(const translation &t, u32 size, bool writing) {
+    if (t.what == translation::kind::ram) return ram && t.physical + size <= RAM_SIZE ? ram + t.physical : nullptr;
+    if (t.what != translation::kind::other) return nullptr;
+    const u64 physical = t.physical;
+    if (physical >= SRAM_BASE && physical + size <= SRAM_BASE + SRAM_SIZE) return sram.data() + (physical - SRAM_BASE);
+    if (!writing && physical >= ROM_BASE && physical + size <= ROM_BASE + rom.size()) {
+        const u32 at = static_cast<u32>(physical - ROM_BASE);
+        for (const span_t &k : rom_known)
+            if (at >= k.begin && at + size <= k.end) return rom.data() + at;
+    }
+    // The flash window reads the logical bytes; writes go through the controller's registers.
+    if (u32 io{}; !writing && io_window(physical, size, io) && io >= NAND_IO && io + size <= NAND_IO + nand.size())
+        return nand.data() + (io - NAND_IO);
+    return nullptr;
+}
+
+// A SATA port's registers (xbox360_sata.h). Its registers are little-endian; after each access the
+// port moves any DMA it is ready for, through RAM, and its interrupt is noted.
+bool core::sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, bool writing, u64 &value) {
+    const char *why = "";
+    const bool in_cdb = port.drive.cdb_phase; // before the write that may end it
+    const bool ok = writing ? port.write(bar, offset, size, swap_lanes(value, size), why) : port.read(bar, offset, size, value, why);
+    if (!ok) {
+        cpu().stop("%s of %u bytes at I/O %08x: SATA %s BAR%u +0x%x: %s", writing ? "write" : "read", size, io, port.name,
+                   bar, offset, why);
+        return false;
+    }
+    if (!writing) value = swap_lanes(value, size);
+    if (sata_trace && writing && bar == 0) {
+        const ATA::core &d = port.drive;
+        if (offset == 7)
+            std::printf("[sata] %s command %02x: features %02x count %02x lba %02x %02x %02x device %02x\n", port.name,
+                        static_cast<unsigned>(value & 0xff), d.features, d.sec_count, d.lba0, d.lba1, d.lba2, d.drvhead);
+        else if (offset == 0xa)
+            std::printf("[sata] %s device control %02x\n", port.name, static_cast<unsigned>(value & 0xff));
+        else if (offset == 0 && in_cdb)
+            std::printf("[sata] %s packet data %0*llx\n", port.name, static_cast<int>(2 * size),
+                        static_cast<unsigned long long>(swap_lanes(value, size)));
+    }
+    const ATA::bus_master::memory mem{this,
+        [](void *ctx, u64 address, u8 *out, u32 bytes) {
+            auto *m = static_cast<core *>(ctx);
+            if (!m->ram || address + bytes > RAM_SIZE) return false;
+            std::memcpy(out, m->ram + address, bytes);
+            return true;
+        },
+        [](void *ctx, u64 address, const u8 *in, u32 bytes) {
+            auto *m = static_cast<core *>(ctx);
+            if (!m->ram || address + bytes > RAM_SIZE) return false;
+            std::memcpy(m->ram + address, in, bytes);
+            return true;
+        }};
+    port.run_dma(mem);
+    if (port.irq_rose()) {
+        if (sata_trace) std::printf("[sata] %s interrupt (status %02x)\n", port.name, port.drive.status);
+        pci_interrupt(&port == &sata_dvd ? 1 : 2);
+    }
+    return true;
+}
+
+// The Fast Ethernet controller's registers (xbox360_ethernet.h), little-endian.
+bool core::ethernet_access(u32 offset, u32 io, u32 size, bool writing, u64 &value) {
+    char why[240];
+    u32 v = writing ? static_cast<u32>(swap_lanes(value, size)) : 0;
+    const bool ok = writing ? ethernet.write(offset, size, v, why, sizeof why) : ethernet.read(offset, size, v, why, sizeof why);
+    if (!ok) {
+        cpu().stop("%s of %u bytes at I/O %08x: %s", writing ? "write" : "read", size, io, why);
+        return false;
+    }
+    if (!writing) value = swap_lanes(v, size);
+    return true;
+}
+
+// An OHCI controller's registers (component/usb/ohci.h), little-endian, 32-bit only.
+bool core::ohci_access(u32 which, u32 offset, u32 io, u32 size, bool writing, u64 &value) {
+    USB::OHCI::core &h = ohci[which];
+    u32 v = writing ? static_cast<u32>(swap_lanes(value, size)) : 0;
+    const bool ok = writing ? h.write(offset, static_cast<u8>(size), v) : h.read(offset, static_cast<u8>(size), v, machine_cycles);
+    if (!ok) {
+        cpu().stop("%s of %u bytes at I/O %08x: PCI USB OHCI %u BAR0 +0x%x: %s", writing ? "write" : "read", size, io, which,
+                   offset, size != 4 ? "OHCI registers take 32-bit accesses" : "an OHCI register not modelled");
+        return false;
+    }
+    if (!writing) value = swap_lanes(v, size);
+    // A doorbell (HcCommandStatus CLF, BLF) is taken up at once, as hardware takes it within the frame.
+    if (writing && offset == 0x08 && h.operational() && ohci_bus_master(which)) h.service_lists(ohci_memory());
+    ohci_interrupt(which);
+    return true;
+}
+
+// Whether an OHCI controller may reach memory: its PCI command register's bus master enable.
+bool core::ohci_bus_master(u32 which) const {
+    for (const auto &f : pci.functions)
+        if (f.bus == 1 && f.device == (which ? 5 : 4) && f.fn == 0) return (f.command & 4) != 0;
+    return false;
+}
+
+USB::OHCI::memory core::ohci_memory() {
+    return {this,
+            [](void *ctx, u32 address, void *data, u32 size) {
+                auto *m = static_cast<core *>(ctx);
+                if (!m->ram || static_cast<u64>(address) + size > RAM_SIZE) return false;
+                std::memcpy(data, m->ram + address, size);
+                return true;
+            },
+            [](void *ctx, u32 address, const void *data, u32 size) {
+                auto *m = static_cast<core *>(ctx);
+                if (!m->ram || static_cast<u64>(address) + size > RAM_SIZE) return false;
+                std::memcpy(m->ram + address, data, size);
+                return true;
+            }};
+}
+
+void core::ohci_frames() {
+    for (u32 i = 0; i < ohci.size(); ++i) {
+        USB::OHCI::core &h = ohci[i];
+        if (h.operational() && ohci_bus_master(i)) h.run_frame(ohci_memory());
+        h.next_frame = h.operational() ? (machine_cycles / CLOCK_PERIOD + 1) * CLOCK_PERIOD : 0;
+        ohci_interrupt(i);
+    }
+}
+
+void core::ohci_interrupt(u32 which) {
+    const bool level = ohci[which].irq();
+    if (level && !ohci_irq[which]) pci_interrupt(which ? 6 : 4);
+    ohci_irq[which] = level;
+}
+
+// The audio engines read their descriptors from RAM (little-endian words).
+AUDIO::memory core::audio_memory() {
+    return {this, [](void *ctx, u32 physical, u32 &value) {
+                auto *m = static_cast<core *>(ctx);
+                if (!m->ram || static_cast<u64>(physical) + 4 > RAM_SIZE) return false;
+                std::memcpy(&value, m->ram + physical, 4); // the host is little-endian, as the word is
+                return true;
+            }};
+}
+
+void core::audio_interrupt() {
+    const bool level = audio.irq();
+    if (level && !audio_irq) pci_interrupt(12);
+    audio_irq = level;
+}
+
+// An EHCI controller's registers (component/usb/ehci.h), little-endian, against machine time.
+bool core::ehci_access(u32 which, u32 offset, u32 io, u32 size, bool writing, u64 &value) {
+    USB::EHCI::core &e = ehci[which];
+    const char *why = "";
+    u32 v = writing ? static_cast<u32>(swap_lanes(value, size)) : 0;
+    const bool ok = writing ? e.write(offset, size, v, machine_cycles, why) : e.read(offset, size, v, machine_cycles, why);
+    if (!ok) {
+        cpu().stop("%s of %u bytes at I/O %08x: PCI USB EHCI %u BAR0 +0x%x: %s", writing ? "write" : "read", size, io, which,
+                   offset, why);
+        return false;
+    }
+    if (!writing) value = swap_lanes(v, size);
+    ehci_interrupt(which);
+    return true;
+}
+
+void core::ehci_interrupt(u32 which) {
+    const bool level = ehci[which].irq();
+    if (level && !ehci_irq[which]) pci_interrupt(which ? 7 : 5);
+    ehci_irq[which] = level;
+}
+
+// A device's interrupt line rising, through the PCI bridge's routing slot (xbox360_bar_registers.cpp,
+// pci_bridge): if the slot is enabled, its vector becomes pending at its target threads. Level
+// sensitivity (a line still high after its end of interrupt asking again) and the bridge's +0xC mask
+// are not modelled: reported.
+void core::pci_interrupt(u32 slot) {
+    u32 route{};
+    if (!pci_bridge.peek(0x10 + slot * 4, route) || !(route & 0x800000u)) {
+        report_unmodelled("xbox360 PCI bridge", "an interrupt through a routing slot not enabled: dropped (by slot)", slot);
+        return;
+    }
+    report_unmodelled("xbox360 PCI bridge", "interrupts are routed edge by edge: level sensitivity and the +0xC mask are not applied");
+    interrupt_wakes(iic.raise(static_cast<u8>((route & 0x3f) << 2), (route >> 8) & 0x3f));
+}
+
+// An access to a modelled device behind a BAR: true when one took it, false with the machine stopped
+// where the device refused it, false and running where no modelled device is there.
+bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
+    u32 bar{}, offset{};
+    const PCI::function *f = pci.nearest_bar(io, bar, offset);
+    if (f && f->bus == 1 && f->fn == 0 && (f->device == 1 || f->device == 2) && bar <= 1)
+        return sata_access(f->device == 1 ? sata_dvd : sata_hdd, bar, offset, io, size, writing, value);
+    if (f && f->bus == 1 && f->fn == 1 && (f->device == 4 || f->device == 5) && bar == 0)
+        return ehci_access(f->device - 4, offset, io, size, writing, value);
+    if (f && f->bus == 1 && f->fn == 0 && (f->device == 4 || f->device == 5) && bar == 0)
+        return ohci_access(f->device - 4, offset, io, size, writing, value);
+    if (f && f->bus == 1 && f->device == 7 && f->fn == 0 && bar == 0) return ethernet_access(offset, io, size, writing, value);
+    if (!f || bar != 0) return false;
+    enum { pci_bridge_bar, bridge, gpu, flash_bar, audio_bar, smc_bar, xma_bar } device;
+    if (f->bus == 0 && f->device == 0 && f->fn == 0) device = pci_bridge_bar;
+    else if (f->bus == 0 && f->device == 1 && f->fn == 0) device = bridge;
+    else if (f->bus == 0 && f->device == 2 && f->fn == 0) device = gpu;
+    else if (f->bus == 1 && f->device == 8 && f->fn == 0) device = flash_bar;
+    else if (f->bus == 1 && f->device == 9 && f->fn == 0) device = audio_bar;
+    else if (f->bus == 1 && f->device == 10 && f->fn == 0) device = smc_bar;
+    else if (f->bus == 1 && f->device == 0 && f->fn == 0) device = xma_bar;
+    else return false;
+    if (f->bus == 1) report_unmodelled("xbox360 PCI", "bus 1 reached without the host bridge's address windows");
+    char why[200];
+    if (size != 4) {
+        cpu().stop("a %u-byte %s at I/O %08x: PCI %s BAR0 +0x%x takes 32-bit accesses only here", size,
+                 writing ? "write" : "read", io, f->name, offset);
+        return false;
+    }
+    bool ok;
+    if (device == flash_bar) {
+        sfcx.flash = &nand_physical;
+        sfcx.window = &nand;
+        sfcx.ram = ram;
+        sfcx.ram_size = ram ? RAM_SIZE : 0;
+    }
+    if (writing && device == xma_bar && offset >= 0x140 && offset <= 0x164 && !(offset & 3)) {
+        // A kick: the contexts named start. No XMA decoding is modelled: they are marked running
+        // and nothing is decoded or written, loudly.
+        xma_running[(offset - 0x140) / 4] |= static_cast<u32>(swap_lanes(value, 4));
+        report_unmodelled("xbox360 XMA decoder", "a context kicked (+0x140-0x164): marked running, nothing decoded (no XMA decoder)");
+        ok = true;
+    } else if (writing) {
+        const u32 reg = static_cast<u32>(swap_lanes(value, 4));
+        // A lock (+0x240-0x264) or clear (+0x280-0x2A4) stops the contexts it names.
+        if (device == xma_bar && !(offset & 3) && ((offset >= 0x240 && offset <= 0x264) || (offset >= 0x280 && offset <= 0x2a4)))
+            xma_running[(offset - (offset >= 0x280 ? 0x280 : 0x240)) / 4] &= ~reg;
+        ok = device == pci_bridge_bar ? pci_bridge.write(offset, reg, why, sizeof why)
+             : device == bridge ? xenos_bridge.write(offset, reg, why, sizeof why)
+             : device == gpu  ? xenos_gpu.write(offset, reg, why, sizeof why)
+             : device == flash_bar ? sfcx.write(offset, reg, why, sizeof why)
+             : device == audio_bar ? audio.write(offset, reg, machine_cycles, audio_memory(), why, sizeof why)
+             : device == xma_bar ? xma.write(offset, reg, why, sizeof why)
+                              : smc.write(offset, reg, why, sizeof why);
+        // A reply the SMC queued while its SMI interrupt is enabled: routing slot 3.
+        if (smc.smi_raise) {
+            smc.smi_raise = false;
+            pci_interrupt(3);
+        }
+        if (device == audio_bar) audio_interrupt();
+        // A flash command's completion with its interrupt enabled: routing slot 13.
+        if (sfcx.irq_raise) {
+            sfcx.irq_raise = false;
+            pci_interrupt(13);
+        }
+    } else if (device == xma_bar && offset == 0x18) {
+        // The context being decoded (Xenia's CurrentContextIndex, low 9 bits): the exports wait
+        // while it is the one they release (1888: 0x800CA4B0). Nothing is decoded (no XMA
+        // decoder), so none is: 0x1FF, an index no context has (320 of them; inferred).
+        report_unmodelled("xbox360 XMA decoder", "the context being decoded (+0x18) read: none, 0x1FF (nothing is decoded; inferred)");
+        value = swap_lanes(0x1ff, 4);
+        ok = true;
+    } else if (device == xma_bar && offset >= 0x40 && offset <= 0x64) {
+        // The XMA decoder's running contexts, a bit each (+0x40, ten words: xbox360_bar_registers.cpp,
+        // xma_registers). No decoding is modelled and a kick (+0x140) stops the machine, so no
+        // context has ever been started: none runs.
+        report_unmodelled("xbox360 XMA decoder", "running contexts (+0x40-0x64) read: those kicked and not locked or cleared since");
+        value = swap_lanes(xma_running[(offset - 0x40) / 4], 4);
+        ok = true;
+    } else {
+        u32 reg{};
+        ok = device == pci_bridge_bar ? pci_bridge.read(offset, reg, why, sizeof why)
+             : device == bridge ? xenos_bridge.read(offset, reg, why, sizeof why)
+             : device == gpu  ? xenos_gpu.read(offset, reg, machine_cycles, why, sizeof why)
+             : device == flash_bar ? sfcx.read(offset, reg, why, sizeof why)
+             : device == audio_bar ? audio.read(offset, reg, machine_cycles, audio_memory(), why, sizeof why)
+             : device == xma_bar ? xma.read(offset, reg, why, sizeof why)
+                              : smc.read(offset, reg, why, sizeof why);
+        if (ok) value = swap_lanes(reg, 4);
+    }
+    if (!ok) cpu().stop("%s at I/O %08x: %s", writing ? "write" : "read", io, why);
+    return ok;
+}
+
+// The interrupt controller: true when it took the access; false and stopped where it refused one;
+// false and running outside its range. An IPI may wake a suspended thread: by Cell's rules only if
+// its core's TSCR[WEXT] is set, which power-on clears; but the 4532 hypervisor (HV+0x1EC4) starts
+// cores 1 and 2 with an IPI alone, so a thread that has never run is woken by one too (inferred).
+bool core::iic_access(u64 physical, u32 size, bool writing, u64 &value) {
+    if (physical < IIC::BASE || physical >= IIC::BASE + IIC::END) return false;
+    const u32 offset = static_cast<u32>(physical - IIC::BASE);
+    const char *why = "";
+    u32 targets = 0;
+    const bool ok = writing ? iic.write(offset, size, value, targets, why) : iic.read(offset, size, value, why);
+    if (!ok) {
+        cpu().stop("%s of %u bytes at interrupt controller +0x%x (thread %u's block): %s", writing ? "write" : "read", size,
+                   offset, offset / IIC::BLOCK, why);
+        return false;
+    }
+    interrupt_wakes(targets);
+    return true;
+}
+
+// The CPU power register's changes (soc.h, CPU_POWER): a VID asked for is done at once; a clock
+// ratio takes effect once every thread has stopped, then raises chip source 2's vector, which wakes
+// the thread that asked. Called after each SoC write and each thread that stops itself.
+void core::cpu_power_settle() {
+    if (soc.cpu_vid_changed) {
+        soc.cpu_vid_changed = false;
+        iic.chip_event(2, false);
+    }
+    if (!soc.cpu_ratio_pending) return;
+    for (const auto &c : threads)
+        if (!c.suspended) return;
+    soc.cpu_ratio = soc.cpu_ratio_pending;
+    soc.cpu_ratio_pending = 0;
+    const u32 targets = iic.chip_event(2, true);
+    if (!targets)
+        report_unmodelled("xbox360 SoC", "CPU power: a clock ratio changed with chip source 2 routed nowhere: no thread wakes");
+    interrupt_wakes(targets);
+}
+
+void core::interrupt_wakes(u32 targets) {
+    for (u32 t = 0; t < THREADS; ++t) {
+        if (!((targets >> t) & 1) || !threads[t].suspended) continue;
+        if (threads[t].shared->tscr & 0x100000u) {
+            wake_thread(t, 0b100);
+        } else if (!ever_ran[t]) {
+            report_unmodelled("xbox360 threads",
+                              "an external interrupt starts a thread that has never run (inferred from the hypervisor's IPI wake code)", t);
+            wake_thread(t, 0b100);
+        }
+    }
+}
+
+// An I/O-window access the flash window did not take: PCI configuration space, or a device behind a
+// BAR. Anything not modelled stops the machine, naming the PCI function and BAR it falls in.
+bool core::io_read(u32 io, u32 size, u64 &value) {
+    char why[200];
+    if (io >= PCI::CONFIG_BASE && io < PCI::CONFIG_END) {
+        u32 le{};
+        if (size > 4 || !pci.config_read(io - PCI::CONFIG_BASE, size, le, why, sizeof why)) {
+            cpu().stop("%s", size > 4 ? "a configuration read wider than a dword" : why);
+            return false;
+        }
+        value = swap_lanes(le, size);
+        return true;
+    }
+    if (bar_access(io, size, false, value)) return true;
+    if (cpu().stopped) return false;
+    u32 bar{}, offset{};
+    if (const PCI::function *f = pci.nearest_bar(io, bar, offset))
+        cpu().stop("read of %u bytes at I/O %08x: PCI %s BAR%u +0x%x, not modelled", size, io, f->name, bar, offset);
+    else
+        cpu().stop("read of %u bytes at I/O %08x: no device there is modelled", size, io);
+    return false;
+}
+
+bool core::io_write(u32 io, u32 size, u64 value_in) {
+    u64 value = value_in;
+    char why[200];
+    if (io >= PCI::CONFIG_BASE && io < PCI::CONFIG_END) {
+        if (size > 4 ||
+            !pci.config_write(io - PCI::CONFIG_BASE, size, static_cast<u32>(swap_lanes(value, size)), why, sizeof why)) {
+            cpu().stop("%s", size > 4 ? "a configuration write wider than a dword" : why);
+            return false;
+        }
+        return true;
+    }
+    if (bar_access(io, size, true, value)) return true;
+    if (cpu().stopped) return false;
+    u32 bar{}, offset{};
+    if (const PCI::function *f = pci.nearest_bar(io, bar, offset))
+        cpu().stop("write of %u bytes (%llx) at I/O %08x: PCI %s BAR%u +0x%x, not modelled", size,
+                 static_cast<unsigned long long>(value), io, f->name, bar, offset);
+    else
+        cpu().stop("write of %u bytes (%llx) at I/O %08x: no device there is modelled", size,
+                 static_cast<unsigned long long>(value), io);
+    return false;
+}
+
+// An access translation refused: a storage interrupt (Book III 5.5.3-5.5.6), raised in the middle
+// of the instruction; any other refusal stops the machine. SRR0 is the instruction's address (for a
+// fetch, the address fetched).
+void core::fault(const translation &t, u64 ea, u32 size, const char *what) {
+    PPC::core &c = cpu();
+    const bool fetch = what[0] == 'f', store = what[0] == 'w';
+    if (mmu_trace)
+        std::fprintf(stderr, "[xbox360 mmu] thread %u: %s of %u bytes at %016llx (pc %016llx): %s\n", c.regs.pir, what,
+                     size, static_cast<unsigned long long>(ea), static_cast<unsigned long long>(c.cia), t.why);
+    switch (t.fault) {
+        case translation::cause::segment:
+            if (fetch) c.raise(PPC::VEC_ISEG, ea, 0);
+            c.regs.dar = ea;
+            c.raise(PPC::VEC_DSEG, c.cia, 0);
+        case translation::cause::not_found:
+            c.tlb_miss_hint(t.physical, ea, t.shift);
+            if (fetch) c.raise(PPC::VEC_ISI, ea, PPC::SRR1_NOT_FOUND);
+            c.regs.dar = ea;
+            c.regs.dsisr = PPC::DSISR_NOT_FOUND | (store ? PPC::DSISR_STORE : 0);
+            c.raise(PPC::VEC_DSI, c.cia, 0);
+        case translation::cause::protection:
+            if (fetch) c.raise(PPC::VEC_ISI, ea, PPC::SRR1_PROTECTION);
+            c.regs.dar = ea;
+            c.regs.dsisr = PPC::DSISR_PROTECTION | (store ? PPC::DSISR_STORE : 0);
+            c.raise(PPC::VEC_DSI, c.cia, 0);
+        case translation::cause::no_execute: c.raise(PPC::VEC_ISI, ea, PPC::SRR1_NO_EXECUTE);
+        case translation::cause::none: break;
+    }
+    c.stop("%s of %u bytes at %016llx (VSID %llx): %s, not modelled", what, size, static_cast<unsigned long long>(ea),
+           static_cast<unsigned long long>(t.physical), t.why);
+}
+
+// A RAM page's translation goes in the cache (xbox360_bus.h).
+void core::xlat_fill(u64 ea, access a, const translation &t) {
+    if (!xlat_enabled || t.what != translation::kind::ram) return;
+    if (a == access::write && !t.writable) return; // real mode's PP 11 store is reported each time
+    const u64 page = t.physical & ~0xfffull;
+    if (!ram || page + 0x1000 > RAM_SIZE) return;
+    xlat_entry &e = xlat[cpu().regs.pir][static_cast<u32>(a)][(ea >> 12) & (XLAT_ENTRIES - 1)];
+    e.vpage = ea >> 12;
+    e.msr = cpu().regs.msr & XLAT_MSR;
+    e.epoch = xlat_epoch;
+    e.host = ram + page;
+}
+
+static inline u64 load_be(const u8 *p, u32 size) {
+    switch (size) {
+        case 1: return p[0];
+        case 2: return (u64(p[0]) << 8) | p[1];
+        case 4: return (u64(p[0]) << 24) | (u64(p[1]) << 16) | (u64(p[2]) << 8) | p[3];
+        default: {
+            u64 v = 0;
+            for (u32 i = 0; i < 8; ++i) v = (v << 8) | p[i];
+            return v;
+        }
+    }
+}
+
+u64 core::load(u64 ea, u32 size, access a) {
+    u64 v{};
+    translation t{};
+    if (load_checked(ea, size, a, v, t)) return v;
+    fault(t, ea, size, a == access::fetch ? "fetch" : "read");
+    return 0;
+}
+
+// The load, all of it but raising the interrupt of a translation that faults: false then, with t.
+// Nothing after the translation throws, so a cached interpreter can call this from a chain.
+bool core::load_checked(u64 ea, u32 size, access a, u64 &out, translation &t) {
+    if (const u8 *p = xlat_lookup(ea, size, a)) return out = load_be(p, size), true;
+    t = translate(ea, a);
+    if (t.what == translation::kind::fault) return false;
+    out = load_translated(ea, size, a, t);
+    return true;
+}
+
+u64 core::load_translated(u64 ea, u32 size, access a, const translation &t) {
+    xlat_fill(ea, a, t);
+    if (const u8 *p = bytes_at(t, size, false)) {
+        u64 v = 0;
+        for (u32 i = 0; i < size; ++i) v = (v << 8) | p[i];
+        return v;
+    }
+    const u64 physical = t.physical;
+    if (physical >= ROM_BASE && physical < ROM_BASE + ROM_WINDOW) {
+        cpu().stop("read of %u bytes at %016llx: boot ROM +0x%llx, %s", size, static_cast<unsigned long long>(ea),
+                 static_cast<unsigned long long>(physical - ROM_BASE),
+                 rom.empty()          ? "with neither a boot ROM image (1bl.bin) nor its public key (pubkey_1bl.bin) "
+                                        "given: CD reads the ROM's RSA public key there"
+                 : rom_image.empty() ? "not among the stand-in boot ROM's known bytes (its keys and their offset)"
+                                     : "past the end of the boot ROM image (1bl.bin)");
+        return 0;
+    }
+    // Fuse lines read as whole doublewords.
+    if (physical >= FUSE_BASE && physical < FUSE_BASE + FUSE_LINES * 0x200 && size == 8 &&
+        ((physical - FUSE_BASE) & 0x1ff) == 0)
+        return fuses[(physical - FUSE_BASE) / 0x200];
+    if (u64 v{}; iic_access(physical, size, false, v)) return v;
+    if (cpu().stopped) return 0;
+    if (u64 v{}; physical >= SOC::BASE && physical < SOC::END && soc.read(physical, size, v)) return v;
+    if (u32 io{}; io_window(physical, size, io)) {
+        u64 v{};
+        io_read(io, size, v);
+        return v;
+    }
+    cpu().stop("read of %u bytes at %016llx (physical %011llx): unmodelled", size, static_cast<unsigned long long>(ea),
+             static_cast<unsigned long long>(physical));
+    return 0;
+}
+
+u64 core::read(u64 ea, u32 size) {
+    return load(ea, size, access::read);
+}
+
+void core::write(u64 ea, u32 size, u64 value) {
+    translation t{};
+    if (!write_checked(ea, size, value, t)) fault(t, ea, size, "write");
+}
+
+// The write, all of it but raising the interrupt of a translation that faults: false then, with t.
+// XBOX360_WATCH=physical,length: each CPU write landing in that RAM prints its thread, pc, address
+// and value (the plain interpreter's writes all come here: run with XBOX360_NO_CI).
+void core::watch_write(const u8 *p, u64 ea, u32 size, u64 value) {
+    if (!watch_length || !ram || p + size <= ram + watch_physical || p >= ram + watch_physical + watch_length) return;
+    if (watch_printed++ >= 200000) return;
+    const PPC::core &c = cpu();
+    std::printf("[watch] thread %u pc %08llx: %u bytes at %08llx (physical %08llx) = %0*llx\n",
+                static_cast<unsigned>(&c - threads.data()), static_cast<unsigned long long>(c.cia), size,
+                static_cast<unsigned long long>(ea), static_cast<unsigned long long>(p - ram), static_cast<int>(2 * size),
+                static_cast<unsigned long long>(value));
+}
+
+bool core::write_checked(u64 ea, u32 size, u64 value, translation &t) {
+    if (u8 *p = xlat_lookup(ea, size, access::write)) {
+        watch_write(p, ea, size, value);
+        for (u32 i = 0; i < size; ++i) p[i] = static_cast<u8>(value >> (8 * (size - 1 - i)));
+        return true;
+    }
+    t = translate(ea, access::write);
+    if (t.what == translation::kind::fault) return false;
+    write_translated(ea, size, value, t);
+    return true;
+}
+
+void core::write_translated(u64 ea, u32 size, u64 value, const translation &t) {
+    xlat_fill(ea, access::write, t);
+    if (!t.writable)
+        report_unmodelled("xbox360 memory", "a write through a read-only (PP 11) TLB entry in real mode, allowed: "
+                                            "whether real mode checks it is not known");
+    if (u8 *p = bytes_at(t, size, true)) {
+        watch_write(p, ea, size, value);
+        for (u32 i = 0; i < size; ++i) p[i] = static_cast<u8>(value >> (8 * (size - 1 - i)));
+        return;
+    }
+    const u64 physical = t.physical;
+    if (physical >= ROM_BASE && physical < ROM_BASE + ROM_WINDOW) {
+        cpu().stop("write of %u bytes (%016llx) at %016llx: boot ROM +0x%llx, which is read-only", size,
+                 static_cast<unsigned long long>(value), static_cast<unsigned long long>(ea),
+                 static_cast<unsigned long long>(physical - ROM_BASE));
+        return;
+    }
+    if (physical == POST_REG && size == 8) {
+        const u8 code = static_cast<u8>(value >> 56);
+        if (code != post) std::fprintf(stderr, "[xbox360] POST %02x\n", code);
+        post = code;
+        return;
+    }
+    if (u64 v = value; iic_access(physical, size, true, v)) return;
+    if (cpu().stopped) return;
+    if (physical >= SOC::BASE && physical < SOC::END && soc.write(physical, size, value)) {
+        cpu_power_settle();
+        return;
+    }
+    if (u32 io{}; io_window(physical, size, io)) {
+        io_write(io, size, value);
+        return;
+    }
+    cpu().stop("write of %u bytes (%016llx) at %016llx (physical %011llx): unmodelled", size,
+             static_cast<unsigned long long>(value), static_cast<unsigned long long>(ea),
+             static_cast<unsigned long long>(physical));
+}
+
+u32 core::fetch(u64 ea) {
+    return static_cast<u32>(load(ea, 4, access::fetch));
+}
+
+} // namespace XBOX360

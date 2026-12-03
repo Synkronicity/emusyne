@@ -51,7 +51,8 @@ namespace jsm {
         POWERBOOK100,
         PC386,
         XBOX,
-        PC_EARLY
+        PC_EARLY,
+        XBOX360
 	};
 
     constexpr bool pc_system(systems s) {
@@ -59,7 +60,7 @@ namespace jsm {
     }
 
     constexpr bool el1_system(systems s) {
-        return pc_system(s) || s == XBOX || s == DREAMCAST;
+        return pc_system(s) || s == XBOX || s == DREAMCAST || s == XBOX360;
     }
 
 	enum regions {

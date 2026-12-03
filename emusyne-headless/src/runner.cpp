@@ -1,4 +1,7 @@
 #include "headless.h"
+#if EMUSYNE_HAS_CORE(xbox360)
+#include "system/xbox360/xbox360_bus.h"
+#endif
 #include "helpers/test_env.h"
 #include "stb_image_write.h"
 
@@ -304,9 +307,19 @@ i32 run_game(const run_config &input_config)
         return 1;
     }
 #endif
+#if EMUSYNE_HAS_CORE(xbox360)
+    if (cfg.el1 && cfg.kind == jsm::XBOX360 && !el1::prepare_x360_memory()) {
+        std::fprintf(stderr, "[el1] cannot prepare the Xbox 360 address layout\n");
+        return 1;
+    }
+#endif
     headless_machine_owner machine = construct_headless_machine(cfg);
     jsm_system *sys = machine.system(); // also calls describe_io()
     if (!sys) { printf("new_system failed\n"); return 1; }
+#if defined(JSM_VULKAN) && EMUSYNE_HAS_CORE(xbox360)
+    // Xenos's renderer: after the machine, so that it detaches before the machine goes.
+    std::unique_ptr<xenos_host_renderer> xenos_live;
+#endif
 
     if (!cfg.recorded_devices.empty() && machine.cataloged && machine.cataloged->devices) {
         input_record_header topology;
@@ -641,6 +654,21 @@ i32 run_game(const run_config &input_config)
         return 1;
     }
 #endif
+#if EMUSYNE_HAS_CORE(xbox360)
+    if (cfg.el1 && cfg.kind == jsm::XBOX360 && !el1::install_x360_memory(*sys)) {
+        fprintf(stderr, "[el1] could not install the Xbox 360 resident backend\n");
+        return 1;
+    }
+#endif
+#if defined(JSM_VULKAN) && EMUSYNE_HAS_CORE(xbox360)
+    if (cfg.kind == jsm::XBOX360 && !cfg.no_render) {
+        xenos_live = std::make_unique<xenos_host_renderer>();
+        xenos_live->attach(static_cast<XBOX360::core *>(sys)->xenos_gpu.cp, !cfg.el1 ? nullptr : +[](int (*fn)(void *), void *context) {
+            el1::host_call_request request{fn, context};
+            el1::call_host_service(el1::host_service::host_call, &request);
+        });
+    }
+#endif
 
     if (cfg.testbench) {
         for (u64 frame = 0; frame < cfg.test_warmup_frames; ++frame)
@@ -792,6 +820,9 @@ i32 run_game(const run_config &input_config)
 #if EMUSYNE_HAS_CORE(dreamcast)
             if (cfg.kind == jsm::DREAMCAST) el1::remove_dc_memory();
 #endif
+#if EMUSYNE_HAS_CORE(xbox360)
+            if (cfg.kind == jsm::XBOX360) el1::remove_x360_memory();
+#endif
             if (!ok) return 1;
         }
         return rc;
@@ -811,6 +842,9 @@ i32 run_game(const run_config &input_config)
 #endif
 #if EMUSYNE_HAS_CORE(dreamcast)
         if (cfg.kind == jsm::DREAMCAST) el1::remove_dc_memory();
+#endif
+#if EMUSYNE_HAS_CORE(xbox360)
+        if (cfg.kind == jsm::XBOX360) el1::remove_x360_memory();
 #endif
         if (rc < 0) { printf("[el1] guest run failed\n"); rc = 1; }
         return stopped ? rc : 1;
@@ -1313,6 +1347,9 @@ i32 run_game(const run_config &input_config)
 #endif
 #if EMUSYNE_HAS_CORE(dreamcast)
         if (cfg.kind == jsm::DREAMCAST) el1::remove_dc_memory();
+#endif
+#if EMUSYNE_HAS_CORE(xbox360)
+        if (cfg.kind == jsm::XBOX360) el1::remove_x360_memory();
 #endif
         return ok;
     };
