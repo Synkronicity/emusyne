@@ -29,6 +29,8 @@ const char *vk_dispatch_driver_name();
 bool vk_dispatch_driver_chosen();
 // The commands forgotten: the next vk_context loads them again from the chosen driver.
 void vk_dispatch_reset();
+// The platform driver's Qualcomm shader compiler (render/vk_driver_info.h), from an instance of its own; 0 for none.
+unsigned vk_dispatch_system_qualcomm_compiler();
 // The commands without an instance, from this vkGetInstanceProcAddr; false when it has no vkCreateInstance.
 bool vk_dispatch_set_loader(PFN_vkGetInstanceProcAddr loader);
 // The rest, once the instance exists.

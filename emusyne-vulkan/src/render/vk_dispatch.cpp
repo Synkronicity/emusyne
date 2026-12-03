@@ -1,6 +1,7 @@
 #include "render/vk_dispatch.h"
 #if defined(VK_NO_PROTOTYPES)
 #include <dlfcn.h>
+#include "render/vk_driver_info.h"
 
 #define EMUSYNE_VK_FN(name) PFN_##name name;
 extern "C" {
@@ -69,6 +70,34 @@ bool vk_dispatch_driver_chosen() { return driver_chosen; }
 void vk_dispatch_reset() {
     chosen_loader = nullptr;
     vkCreateInstance = nullptr;
+}
+
+unsigned vk_dispatch_system_qualcomm_compiler() {
+    const PFN_vkGetInstanceProcAddr loader = vk_dispatch_system_loader();
+    if (!loader) return 0;
+    auto create = reinterpret_cast<PFN_vkCreateInstance>(loader(VK_NULL_HANDLE, "vkCreateInstance"));
+    if (!create) return 0;
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.apiVersion = VK_API_VERSION_1_1;
+    VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    info.pApplicationInfo = &app;
+    VkInstance instance{};
+    if (create(&info, nullptr, &instance) != VK_SUCCESS) return 0;
+    auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(loader(instance, "vkDestroyInstance"));
+    auto enumerate = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(loader(instance, "vkEnumeratePhysicalDevices"));
+    auto properties2 =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(loader(instance, "vkGetPhysicalDeviceProperties2"));
+    unsigned compiler = 0;
+    uint32_t count = 1;
+    VkPhysicalDevice phys{};
+    if (enumerate && properties2 && enumerate(instance, &count, &phys) >= VK_SUCCESS && count) {
+        VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
+        properties2(phys, &properties);
+        if (properties.properties.vendorID == 0x5143) compiler = qualcomm_compiler_version(driver.driverInfo);
+    }
+    if (destroy) destroy(instance, nullptr);
+    return compiler;
 }
 
 const char *vk_dispatch_driver_name() { return driver_library.empty() ? "the system's" : driver_library.c_str(); }

@@ -72,6 +72,7 @@ extern char **environ;
 #include "my_texture.h"
 #include <SDL3/SDL_vulkan.h>
 #include "render/vk_context.h"
+#include "render/vk_driver_info.h"
 #include "render/vk_external_memory.h"
 #include "vma/vk_mem_alloc.h"
 #ifdef __APPLE__
@@ -115,7 +116,6 @@ extern char **environ;
 
 #include "tinyfiledialogs.h"
 #if defined(__ANDROID__)
-#include <sys/system_properties.h>
 bool android_headset();
 #endif
 #include "bios_service.h"
@@ -17113,12 +17113,15 @@ static int vulkan_main(imgui_emusyne_app &app) {
     if (const char *script = test_env("EMUSYNE_UI_SCRIPT"); script && *script && ui.load(script)) vk.swapchain_readable = true;
 #if defined(VK_NO_PROTOTYPES) && defined(__ANDROID__)
 #if EMUSYNE_TURNIP
-    // [settings] gpu_driver: 0 automatic (Turnip, which the APK carries, on Adreno), 1 the system's, 2 Turnip.
+    // [settings] gpu_driver: 0 automatic, 1 the system's, 2 Turnip (which the APK carries). Automatic: Turnip where
+    // the system's Qualcomm compiler builds only the generic pipelines (render/vk_driver_info.h); on a newer one,
+    // the system's driver draws faster.
     if (!vk_dispatch_driver_chosen()) {
         const int choice = app.settings.get_setting_int("gpu_driver", 0);
-        char vulkan_hal[PROP_VALUE_MAX]{};
-        __system_property_get("ro.hardware.vulkan", vulkan_hal);
-        if (choice == 2 || (choice == 0 && !std::strcmp(vulkan_hal, "adreno"))) vk_dispatch_choose_driver("libvulkan_freedreno_app.so");
+        const unsigned compiler = choice == 0 ? vk_dispatch_system_qualcomm_compiler() : 0;
+        if (compiler) printf("vk: Qualcomm shader compiler E%03u.%02u\n", compiler / 100, compiler % 100);
+        if (choice == 2 || (compiler && compiler < qualcomm_compiler_specializes))
+            vk_dispatch_choose_driver("libvulkan_freedreno_app.so");
     }
 #endif
 #endif

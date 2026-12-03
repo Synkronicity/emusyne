@@ -160,7 +160,8 @@ if(ANDROID AND EMUSYNE_OPENXR_ANDROID_DIR)
                     ${CMAKE_BINARY_DIR}/android-libs/${ANDROID_ABI}/libopenxr_loader.so)
 endif()
 # Mesa's Turnip (freedreno's Vulkan driver, MIT) built for Android, packaged beside libmain.so: the GUI draws with it
-# on Adreno GPUs (render/vk_dispatch.h). It needs libhardware.so, which apps cannot load, under the name libdmhwshim.so.
+# on Adreno GPUs whose Qualcomm compiler builds only the generic pipelines (render/vk_driver_info.h). It needs
+# libhardware.so, which apps cannot load, under the name libdmhwshim.so.
 set(EMUSYNE_ANDROID_TURNIP "" CACHE FILEPATH "Mesa's Turnip built for Android (libvulkan_freedreno_app.so)")
 if(ANDROID AND EMUSYNE_ANDROID_TURNIP)
     if(NOT EXISTS "${EMUSYNE_ANDROID_TURNIP}")
