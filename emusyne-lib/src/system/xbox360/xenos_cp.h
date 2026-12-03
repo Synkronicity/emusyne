@@ -2,7 +2,11 @@
 #include <array>
 #include <cstddef>
 
+#include <memory>
+#include <vector>
+
 #include "helpers/int.h"
+#include "xenos_draw.h"
 #include "xenos_regs.h"
 
 // Xenos's command processor (XENOS_GPU_PLAN.md): the ring buffer the kernel and Direct3D feed, its
@@ -31,6 +35,8 @@ struct core {
     cp_port port;
     // The register file PM4 writes (context state, shader and fetch constants), by dword index.
     std::array<u32, REG::REGISTER_COUNT> file{};
+    // The host renderer (xenos_draw.h), filled by its attach. With none, draws are reported, not drawn.
+    renderer_port renderer;
 
     void reset();
     // The CP's own registers through BAR0 (index = offset / 4): true where it took the access,
@@ -47,8 +53,14 @@ private:
     u32 scratch_umsk{}, scratch_addr{};
     u64 bin_mask{~0ull}, bin_select{~0ull};
     bool waiting{};
-    // The last IM_LOAD of each shader type: its words' address and count (none drawn yet).
-    std::array<u32, 2> shader_address{}, shader_dwords{};
+    // The last IM_LOAD of each shader type (vertex, pixel).
+    std::array<std::shared_ptr<const shader>, 2> loaded{};
+    // Draws and resolves recorded, not handed to the renderer yet; a settle's bytes for RAM.
+    std::vector<render_command> commands;
+    std::vector<ram_store> stores;
+    // Hands the recorded commands to the renderer; with `settle`, waits for them and writes their
+    // resolves into RAM (a resolve's, before the CP goes on: the fixed clock's order).
+    bool hand_over(bool settle, char *why, size_t why_size);
 
     [[nodiscard]] bool halted() const { return me_cntl & REG::ME_CNTL_HALT; }
     [[nodiscard]] u32 ring_dwords() const { return (8u << (rb_cntl & REG::CNTL_BUFSZ)) / 4; }

@@ -1,0 +1,87 @@
+#pragma once
+#include <array>
+#include <cstddef>
+#include <memory>
+#include <vector>
+
+#include "helpers/int.h"
+#include "xenos_ucode.h"
+
+// Draw capture for the renderer (XENOS_GPU_PLAN.md, "The renderer"), as NV2X's render commands: the
+// command processor records each draw and resolve with the state it uses and the guest memory it
+// reads, and hands them to the host renderer (emusyne-vulkan, xenos_host_renderer_vk.*) through
+// function-pointer slots. emusyne-lib knows nothing of Vulkan.
+//
+// What the capture does not model yet stops the machine at the draw that uses it (capture's `why`).
+namespace XBOX360::XENOS {
+
+// A shader as IM_LOAD left it: its words, and its parse (or why it cannot be).
+struct shader {
+    bool pixel{};
+    std::vector<u32> words;
+    UCODE::program program;
+    bool parsed{};
+    char refused[240]{};
+    u64 hash{};
+};
+std::shared_ptr<shader> load_shader(bool pixel, std::vector<u32> words);
+
+// Context registers by dword index (Xenia's register names).
+namespace CTX {
+constexpr u32 RB_SURFACE_INFO = 0x2000, RB_COLOR_INFO = 0x2001, PA_SC_WINDOW_OFFSET = 0x2080,
+              PA_SC_WINDOW_SCISSOR_TL = 0x2081, PA_SC_WINDOW_SCISSOR_BR = 0x2082, VGT_INDX_OFFSET = 0x2102,
+              RB_COLOR_MASK = 0x2104, PA_CL_VPORT_XSCALE = 0x210f, SQ_PROGRAM_CNTL = 0x2180, RB_DEPTHCONTROL = 0x2200,
+              RB_BLENDCONTROL0 = 0x2201, RB_COLORCONTROL = 0x2202, PA_CL_CLIP_CNTL = 0x2204, PA_SU_SC_MODE_CNTL = 0x2205,
+              PA_CL_VTE_CNTL = 0x2206, RB_MODECONTROL = 0x2208, PA_SU_VTX_CNTL = 0x2302, RB_COPY_CONTROL = 0x2318,
+              RB_COPY_DEST_BASE = 0x2319, RB_COPY_DEST_PITCH = 0x231a, RB_COPY_DEST_INFO = 0x231b;
+} // namespace CTX
+
+// Guest memory a command reads, copied when it is recorded.
+struct memory_copy {
+    u32 address{};
+    std::vector<u8> bytes;
+};
+
+struct render_command {
+    enum class kind : u8 { draw, resolve } what{};
+    std::shared_ptr<const shader> vs, ps;
+    // The registers at the command: the context (0x2000-0x23FF), the float constants
+    // (0x4000-0x47FF: the vertex shader's 0-255, the pixel shader's 256-511) and the fetch
+    // constants (0x4800-0x48BF: 32 texture slots of six dwords, 96 vertex slots of two).
+    static constexpr u32 CONTEXT_BASE = 0x2000, CONTEXT_COUNT = 0x400, ALU_BASE = 0x4000, ALU_COUNT = 0x800,
+                         FETCH_BASE = 0x4800, FETCH_COUNT = 0xc0;
+    std::vector<u32> context, alu;
+    std::array<u32, FETCH_COUNT> fetch{};
+    [[nodiscard]] u32 reg(u32 index) const { return context[index - CONTEXT_BASE]; }
+    u32 initiator{};
+    // A draw: its vertex buffers and textures, by fetch slot (an index into `memory`, -1 none).
+    std::vector<memory_copy> memory;
+    std::array<i32, 96> vertices{};
+    std::array<i32, 32> textures{};
+    // A resolve: the rectangle of the render target it copies (whole pixels), and the destination's
+    // memory as it was (memory[0]), which the renderer writes the rectangle into.
+    u32 rect_x{}, rect_y{}, rect_w{}, rect_h{};
+};
+
+// Bytes for guest RAM, as the GPU's bus writes them (the destination's endian swap applied).
+struct ram_store {
+    u32 address{};
+    std::vector<u8> bytes;
+};
+
+// The host renderer's slots, filled by its attach (xenos_host_renderer_vk.cpp).
+struct renderer_port {
+    void *context{};
+    // The recorded commands handed over (taken from the vector): the job's number.
+    u64 (*flush)(void *context, std::vector<render_command> &commands){};
+    // Waits for a job; its resolves' bytes for RAM. False with `why` where the renderer failed.
+    bool (*settle)(void *context, u64 job, std::vector<ram_store> &stores, char *why, size_t why_size){};
+};
+
+// Records the draw or resolve the register file describes (RB_MODECONTROL). `recorded` false where
+// it has no effect (no colour written, no depth or stencil). False with `why` where the machine stops.
+bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr<const shader> &vs,
+             const std::shared_ptr<const shader> &ps, u32 initiator, render_command &out, bool &recorded, char *why,
+             size_t why_size);
+
+} // namespace XBOX360::XENOS

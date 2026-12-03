@@ -1,0 +1,284 @@
+#include <cstdio>
+
+#include "xenos_ucode.h"
+
+namespace XBOX360::XENOS::UCODE {
+
+namespace {
+
+// Control-flow opcodes (Xenia's ControlFlowOpcode numbering).
+enum : u32 {
+    CF_NOP = 0, CF_EXEC = 1, CF_EXEC_END = 2, CF_ALLOC = 12, CF_MARK_VS_FETCH_DONE = 15,
+};
+const char *const CF_NAMES[16] = {
+    "nop", "exec", "exec_end", "cond_exec", "cond_exec_end", "cond_pred_exec", "cond_pred_exec_end", "loop_start",
+    "loop_end", "cond_call", "return", "cond_jmp", "alloc", "cond_exec_pred_clean", "cond_exec_pred_clean_end",
+    "mark_vs_fetch_done",
+};
+// Alloc types: 1 position (vertex) or colours (pixel)... 2 the interpolators, 3 memory export.
+constexpr u32 ALLOC_MEMORY = 3;
+constexpr u32 FETCH_VERTEX = 0, FETCH_TEXTURE = 1;
+// Export registers.
+constexpr u32 EXPORT_POSITION = 62, EXPORT_INTERPOLATORS = 16, EXPORT_COLORS = 4;
+
+i32 sign_extend(u32 v, u32 bits) { return static_cast<i32>(v << (32 - bits)) >> (32 - bits); }
+
+// A fetch destination swizzle: three bits per component.
+std::array<u8, 4> fetch_swizzle(u32 bits) {
+    return {static_cast<u8>(bits & 7), static_cast<u8>((bits >> 3) & 7), static_cast<u8>((bits >> 6) & 7),
+            static_cast<u8>((bits >> 9) & 7)};
+}
+
+// An ALU source swizzle: two bits per component, each relative to its own position.
+std::array<u8, 4> alu_swizzle(u32 bits) {
+    std::array<u8, 4> s{};
+    for (u32 i = 0; i < 4; ++i) s[i] = static_cast<u8>(((bits >> (2 * i)) + i) & 3);
+    return s;
+}
+
+struct parser {
+    std::span<const u32> w;
+    bool pixel{};
+    program &out;
+    char *why;
+    size_t why_size;
+    // The last full vertex fetch's constant and stride: a mini fetch uses them.
+    u32 last_slot{}, last_stride{};
+    bool have_full{};
+
+    bool refuse(const char *what, u32 at, u32 value) {
+        std::snprintf(why, why_size, "Xenos shader (%s): %s (slot %u, %08x): not parsed yet", pixel ? "pixel" : "vertex", what, at, value);
+        return false;
+    }
+
+    bool fetch(u32 at, const u32 *d) {
+        const u32 opcode = d[0] & 0x1f;
+        if (d[1] >> 31) return refuse("a predicated fetch", at, d[1]);
+        if ((d[0] >> 11) & 1 || (d[0] >> 18) & 1) return refuse("a fetch's relative register", at, d[0]);
+        step s;
+        if (opcode == FETCH_VERTEX) {
+            if (pixel) return refuse("a vertex fetch in a pixel shader", at, d[0]);
+            auto &v = s.vfetch;
+            s.what = step::kind::vertex_fetch;
+            v.src_reg = (d[0] >> 5) & 0x3f;
+            v.src_component = (d[0] >> 30) & 3;
+            v.dst_reg = (d[0] >> 12) & 0x3f;
+            v.dst_swizzle = fetch_swizzle(d[1] & 0xfff);
+            v.is_signed = (d[1] >> 12) & 1;
+            v.integer = (d[1] >> 13) & 1;
+            v.index_rounded = (d[1] >> 15) & 1;
+            v.format = (d[1] >> 16) & 0x3f;
+            v.exp_adjust = sign_extend((d[1] >> 24) & 0x3f, 6);
+            v.offset = static_cast<u32>(sign_extend((d[2] >> 8) & 0x7fffff, 23));
+            if ((d[1] >> 30) & 1) {
+                // A mini fetch: the last full fetch's constant and stride, its own offset.
+                if (!have_full) return refuse("a mini vertex fetch with no full fetch before it", at, d[1]);
+                v.slot = last_slot;
+                v.stride = last_stride;
+            } else {
+                v.slot = ((d[0] >> 20) & 0x1f) * 3 + ((d[0] >> 25) & 3);
+                v.stride = d[2] & 0xff;
+                last_slot = v.slot;
+                last_stride = v.stride;
+                have_full = true;
+            }
+            if ((d[1] >> 14) & 1) return refuse("a vertex fetch's signed_rf_mode", at, d[1]);
+            if (static_cast<i32>(v.offset) < 0) return refuse("a vertex fetch's negative offset", at, d[2]);
+            for (u8 c : v.dst_swizzle)
+                if (c == 6) return refuse("a vertex fetch's destination selector 6", at, d[1]);
+        } else if (opcode == FETCH_TEXTURE) {
+            auto &t = s.tfetch;
+            s.what = step::kind::texture_fetch;
+            t.src_reg = (d[0] >> 5) & 0x3f;
+            t.dst_reg = (d[0] >> 12) & 0x3f;
+            t.slot = (d[0] >> 20) & 0x1f;
+            t.denormalized = (d[0] >> 25) & 1;
+            const u32 src = d[0] >> 26;
+            t.src_swizzle = {static_cast<u8>(src & 3), static_cast<u8>((src >> 2) & 3), static_cast<u8>((src >> 4) & 3)};
+            t.dst_swizzle = fetch_swizzle(d[1] & 0xfff);
+            t.dimension = (d[2] >> 14) & 3;
+            // Filters other than the constant's (3 each, 7 anisotropy), an LOD other than the
+            // computed one, its bias, gradients and offsets: not parsed.
+            if (((d[1] >> 12) & 0x3f) != 0x3f || ((d[1] >> 18) & 7) != 7)
+                return refuse("a texture fetch's own filters", at, d[1]);
+            if (!((d[1] >> 28) & 1) || ((d[1] >> 29) & 1)) return refuse("a texture fetch's LOD other than the computed one", at, d[1]);
+            if ((d[2] & 1) || ((d[2] >> 2) & 0x7f) || ((d[2] >> 16) & 0x7fff))
+                return refuse("a texture fetch's gradients, LOD bias or offsets", at, d[2]);
+            if (t.dimension != 1) return refuse("a texture fetch of a dimension other than 2D", at, d[2]);
+            for (u8 c : t.dst_swizzle)
+                if (c == 6) return refuse("a texture fetch's destination selector 6", at, d[1]);
+        } else {
+            return refuse("a fetch other than vertex and texture fetches", at, d[0]);
+        }
+        out.steps.push_back(s);
+        return true;
+    }
+
+    bool alu(u32 at, const u32 *d) {
+        step s;
+        s.what = step::kind::alu;
+        auto &a = s.op;
+        a.vector_dest = d[0] & 0x3f;
+        a.scalar_dest = (d[0] >> 8) & 0x3f;
+        a.exporting = (d[0] >> 15) & 1;
+        a.vector_mask = (d[0] >> 16) & 0xf;
+        a.scalar_mask = (d[0] >> 20) & 0xf;
+        a.vector_clamp = (d[0] >> 24) & 1;
+        a.scalar_clamp = (d[0] >> 25) & 1;
+        a.scalar_op = d[0] >> 26;
+        a.vector_op = (d[2] >> 24) & 0x1f;
+        if ((d[1] >> 28) & 1) return refuse("a predicated ALU instruction", at, d[1]);
+        if ((d[0] >> 6) & 1) return refuse("an ALU destination's relative addressing", at, d[0]);
+        // scalar_dest_rel: on an export, the components neither operation writes are 0.
+        if ((d[0] >> 14) & 1) {
+            if (!a.exporting) return refuse("an ALU destination's relative addressing", at, d[0]);
+            a.export_zero = true;
+        }
+        const u32 sources = vector_sources(a.vector_op);
+        if (!sources) return refuse("a vector operation", at, d[2]);
+        const int scalar = scalar_operands(a.scalar_op);
+        if (scalar < 0) return refuse("a scalar operation", at, d[0]);
+        if (a.exporting) {
+            const u32 d0 = a.vector_dest;
+            const bool known = pixel ? d0 < EXPORT_COLORS : (d0 == EXPORT_POSITION || d0 < EXPORT_INTERPOLATORS);
+            if (!known) return refuse("an export register", at, d[0]);
+        }
+        const auto temporary = [](u32 i, const u32 *w) { return ((w[2] >> (31 - i)) & 1) != 0; };
+        // Whether a constant source is addressed (Xenia's rule): const 0's flag for the first
+        // constant, const 1's after, by which of src1 and src2 are temporaries.
+        const auto addressed = [&](u32 i) {
+            const bool c0 = (d[1] >> 31) & 1, c1 = (d[1] >> 30) & 1;
+            if (i == 0) return c0;
+            if (i == 1) return temporary(0, d) ? c0 : c1;
+            return temporary(0, d) && temporary(1, d) ? c0 : c1;
+        };
+        const auto read = [&](u32 i, alu::source &src) {
+            const u32 reg = (d[2] >> (16 - 8 * i)) & 0xff;
+            src.temporary = temporary(i, d);
+            src.negate = (d[1] >> (26 - i)) & 1;
+            src.swizzle = alu_swizzle((d[1] >> (16 - 8 * i)) & 0xff);
+            if (src.temporary) {
+                if (reg & 0x40) return refuse("a temporary's relative addressing", at, d[2]);
+                src.index = reg & 0x3f;
+                src.absolute = reg & 0x80;
+            } else {
+                if (addressed(i)) return refuse("a constant's relative addressing", at, d[1]);
+                src.index = reg;
+                src.absolute = (d[0] >> 7) & 1;
+            }
+            return true;
+        };
+        for (u32 i = 0; i < sources; ++i)
+            if (!read(i, a.src[i])) return false;
+        if (scalar == 1 || scalar == 2) {
+            alu::source src3;
+            if (!read(2, src3)) return false;
+            a.scalar_operands = static_cast<u32>(scalar);
+            a.scalar_a = a.scalar_b = src3;
+            a.scalar_a.swizzle = a.scalar_b.swizzle = {0, 1, 2, 3};
+            a.scalar_a.component = src3.swizzle[3];
+            a.scalar_b.component = src3.swizzle[0];
+        } else if (scalar == 3) {
+            // The constant operations: src3's register is the constant (`a`, its W); the temporary
+            // (`b`, its X) is the opcode's bit 0, src3's select bit and swizzle bits 2-5. Both
+            // take src3's negate and the constants' absolute value.
+            if (addressed(2)) return refuse("a constant's relative addressing", at, d[1]);
+            const u32 swizzle = d[1] & 0xff;
+            const auto lanes = alu_swizzle(swizzle);
+            a.scalar_operands = 2;
+            a.scalar_a.temporary = false;
+            a.scalar_a.index = d[2] & 0xff;
+            a.scalar_b.temporary = true;
+            a.scalar_b.index = (a.scalar_op & 1) | (((d[2] >> 29) & 1) << 1) | (swizzle & 0x3c);
+            for (auto *o : {&a.scalar_a, &a.scalar_b}) {
+                o->negate = (d[1] >> 24) & 1;
+                o->absolute = (d[0] >> 7) & 1;
+                o->swizzle = {0, 1, 2, 3};
+            }
+            a.scalar_a.component = lanes[3];
+            a.scalar_b.component = lanes[0];
+        }
+        out.steps.push_back(s);
+        return true;
+    }
+
+    bool exec(u32 lo) {
+        const u32 address = lo & 0xfff, count = (lo >> 12) & 7, sequence = (lo >> 16) & 0xfff;
+        for (u32 n = 0; n < count; ++n) {
+            const u32 at = address + n;
+            if (u64{at} * 3 + 3 > w.size()) return refuse("an instruction past the shader's end", at, lo);
+            const u32 *d = &w[at * 3];
+            if ((sequence >> (2 * n)) & 1 ? !fetch(at, d) : !alu(at, d)) return false;
+        }
+        return true;
+    }
+
+    bool run() {
+        out.steps.clear();
+        out.pixel = pixel;
+        const u32 limit = static_cast<u32>(w.size() / 3) * 2;
+        for (u32 i = 0; i < limit; ++i) {
+            const u32 p = (i / 2) * 3;
+            u32 lo, hi;
+            if (i & 1) {
+                lo = (w[p + 1] >> 16) | (w[p + 2] << 16);
+                hi = w[p + 2] >> 16;
+            } else {
+                lo = w[p];
+                hi = w[p + 1] & 0xffff;
+            }
+            const u32 op = (hi >> 12) & 0xf;
+            switch (op) {
+                case CF_NOP:
+                case CF_MARK_VS_FETCH_DONE: break;
+                case CF_ALLOC:
+                    if (((hi >> 9) & 3) == ALLOC_MEMORY) return refuse("a memory export's alloc", i, lo);
+                    break;
+                case CF_EXEC:
+                case CF_EXEC_END:
+                    if ((hi >> 11) & 1) return refuse("an exec's absolute addressing mode", i, hi);
+                    if (!exec(lo)) return false;
+                    if (op == CF_EXEC_END) return true;
+                    break;
+                default: {
+                    char what[64];
+                    std::snprintf(what, sizeof what, "control flow %s", CF_NAMES[op]);
+                    return refuse(what, i, lo);
+                }
+            }
+        }
+        std::snprintf(why, why_size, "Xenos shader (%s): no exec_end in its %zu words", pixel ? "pixel" : "vertex", w.size());
+        return false;
+    }
+};
+
+} // namespace
+
+u32 vector_sources(u32 op) {
+    switch (op) {
+        case V_FRC: case V_TRUNC: case V_FLOOR: case V_MAX4: return 1;
+        case V_ADD: case V_MUL: case V_MAX: case V_MIN: case V_SEQ: case V_SGT: case V_SGE: case V_SNE: case V_DP4:
+        case V_DP3: return 2;
+        case V_MAD: case V_CND_EQ: case V_CND_GE: case V_CND_GT: case V_DP2ADD: return 3;
+        default: return 0;
+    }
+}
+
+int scalar_operands(u32 op) {
+    // Xenia's kAluScalarOpcodeInfos: one operand (W), two components (W, X), the constant
+    // operations; the address register (maxas, maxasf), the predicates and kills not parsed.
+    static constexpr i8 operands[S_COUNT] = {
+        2, 1, 2, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, 2, 1,   // 0-26
+        -1, -1, -1, -1, -1, -1, -1, -1,                                                     // 27-34 predicates
+        -1, -1, -1, -1, -1,                                                                 // 35-39 kills
+        1, -1, 3, 3, 3, 3, 3, 3, 1, 1, 0,                                                   // 40-50
+    };
+    return op < S_COUNT ? operands[op] : -1;
+}
+
+bool parse(std::span<const u32> words, bool pixel, program &out, char *why, size_t why_size) {
+    parser p{words, pixel, out, why, why_size};
+    return p.run();
+}
+
+} // namespace XBOX360::XENOS::UCODE

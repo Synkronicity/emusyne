@@ -399,6 +399,8 @@ set(SOURCE_LIST
         "src/system/xbox360/xbox360_gpu.cpp"
         "src/system/xbox360/xenos_cp.cpp"
         "src/system/xbox360/xenos_edram.cpp"
+        "src/system/xbox360/xenos_ucode.cpp"
+        "src/system/xbox360/xenos_draw.cpp"
         "src/system/xbox360/xbox360_catalog.h"
         "src/system/xbox360/xbox360_catalog.cpp"
         "src/system/galaksija/galaksija.cpp"

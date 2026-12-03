@@ -1,0 +1,272 @@
+#include "xenos_shader_spirv.h"
+#include <algorithm>
+#include <bit>
+#include <cstring>
+#include <string_view>
+#include <unordered_map>
+
+namespace UCODE = XBOX360::XENOS::UCODE;
+
+namespace {
+enum : u32 {
+    OpName = 5, OpMemberName = 6, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpConstant = 43,
+    OpConstantComposite = 44, OpConstantNull = 46, OpFunction = 54, OpFunctionParameter = 55, OpFunctionEnd = 56,
+    OpFunctionCall = 57, OpStore = 62, OpVectorShuffle = 79, OpCompositeConstruct = 80, OpCompositeExtract = 81,
+    OpFNegate = 127, OpLabel = 248, OpReturn = 253
+};
+constexpr std::string_view base_names[] = {
+    "xenos_constant", "xenos_abs", "xenos_saturate", "xenos_vertex_fetch", "xenos_texture_2d", "xenos_interpolator",
+    "xenos_generated", "xenos_splat", "xenos_saturate_scalar",
+};
+// The vector operations by their opcode (UCODE::V_*); empty where not translated.
+constexpr std::string_view vector_names[UCODE::V_COUNT] = {
+    "xenos_v_add", "xenos_v_mul", "xenos_v_max", "xenos_v_min", "xenos_v_seq", "xenos_v_sgt", "xenos_v_sge",
+    "xenos_v_sne", "xenos_v_frc", "xenos_v_trunc", "xenos_v_floor", "xenos_v_mad", "xenos_v_cnd_eq", "xenos_v_cnd_ge",
+    "xenos_v_cnd_gt", "xenos_v_dp4", "xenos_v_dp3", "xenos_v_dp2add", "", "xenos_v_max4",
+};
+// The scalar operations by their opcode; empty where not translated (retain_prev is the previous
+// scalar itself).
+constexpr std::string_view scalar_names[UCODE::S_COUNT] = {
+    "xenos_s_adds", "xenos_s_adds_prev", "xenos_s_muls", "xenos_s_muls_prev", "xenos_s_muls_prev2", "xenos_s_maxs",
+    "xenos_s_mins", "xenos_s_seqs", "xenos_s_sgts", "xenos_s_sges", "xenos_s_snes", "xenos_s_frcs", "xenos_s_truncs",
+    "xenos_s_floors", "xenos_s_exp", "xenos_s_logc", "xenos_s_log", "xenos_s_rcpc", "xenos_s_rcpf", "xenos_s_rcp",
+    "xenos_s_rsqc", "xenos_s_rsqf", "xenos_s_rsq", "", "", "xenos_s_subs", "xenos_s_subs_prev", "", "", "", "", "", "",
+    "", "", "", "", "", "", "", "xenos_s_sqrt", "", "xenos_s_mulsc", "xenos_s_mulsc", "xenos_s_addsc", "xenos_s_addsc",
+    "xenos_s_subsc", "xenos_s_subsc", "xenos_s_sin", "xenos_s_cos", "",
+};
+constexpr std::string_view vertex_outputs[] = {
+    "x_pos", "x_i0", "x_i1", "x_i2", "x_i3", "x_i4", "x_i5", "x_i6", "x_i7", "x_i8", "x_i9", "x_i10", "x_i11",
+    "x_i12", "x_i13", "x_i14", "x_i15",
+};
+constexpr std::string_view pixel_outputs[] = {"x_c0", "x_c1", "x_c2", "x_c3"};
+} // namespace
+
+xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool is_pixel) : pixel(is_pixel), skeleton(code) {
+    if (code.size() < 5 || code[0] != 0x07230203) return;
+    const std::span<const std::string_view> output_names = pixel ? std::span<const std::string_view>(pixel_outputs)
+                                                                 : std::span<const std::string_view>(vertex_outputs);
+    u32 in_function = 0, parameters = 0;
+    declarations.assign(code.begin(), code.begin() + 5);
+    for (size_t at = 5; at < code.size();) {
+        const u32 op = code[at] & 0xffff, count = code[at] >> 16;
+        if (!count || at + count > code.size()) return;
+        const u32 *w = &code[at];
+        switch (op) {
+            case OpName: {
+                const std::string_view name(reinterpret_cast<const char *>(w + 2), strnlen(reinterpret_cast<const char *>(w + 2), (count - 2) * 4));
+                const std::string_view plain = name.substr(0, name.find('('));
+                if (name.size() != plain.size()) {
+                    for (u32 n = 0; n < std::size(base_names); ++n)
+                        if (plain == base_names[n]) ids[n] = w[1];
+                    for (u32 n = 0; n < UCODE::V_COUNT; ++n)
+                        if (!vector_names[n].empty() && plain == vector_names[n]) ids[vector_first + n] = w[1];
+                    for (u32 n = 0; n < UCODE::S_COUNT; ++n)
+                        if (!scalar_names[n].empty() && plain == scalar_names[n]) ids[scalar_first + n] = w[1];
+                } else {
+                    for (u32 n = 0; n < output_names.size(); ++n)
+                        if (plain == output_names[n] && !output_ids[n]) output_ids[n] = w[1];
+                }
+            } break;
+            case OpTypeInt: if (w[2] == 32 && !w[3]) type_uint = w[1]; break;
+            case OpTypeFloat: if (w[2] == 32) type_float = w[1]; break;
+            case OpTypeVector: if (w[2] == type_float && w[3] == 4) type_vec4 = w[1]; break;
+            case OpFunction:
+                if (!declarations_end) declarations_end = static_cast<u32>(at);
+                in_function = w[2];
+                break;
+            case OpFunctionParameter:
+                if (in_function == ids[generated]) {
+                    parameter = w[2];
+                    ++parameters;
+                }
+                break;
+            case OpLabel: if (in_function == ids[generated] && !body) body = static_cast<u32>(at) + count; break;
+            case OpFunctionEnd: if (in_function == ids[generated] && !body_end) body_end = static_cast<u32>(at); break;
+            default: break;
+        }
+        // SPIR-V may not name an id that is not there, as the replaced body's are not.
+        if (!declarations_end && op != OpName && op != OpMemberName) declarations.insert(declarations.end(), w, w + count);
+        at += count;
+    }
+    bool functions_found = ids[constant] && ids[absolute] && ids[saturate] && ids[texture_2d] && ids[generated] &&
+                           ids[splat] && ids[saturate_scalar] && (pixel ? ids[interpolator] != 0 : ids[vertex_fetch] != 0);
+    for (u32 n = 0; n < UCODE::V_COUNT; ++n)
+        if (!vector_names[n].empty() && !ids[vector_first + n]) functions_found = false;
+    for (u32 n = 0; n < UCODE::S_COUNT; ++n)
+        if (!scalar_names[n].empty() && !ids[scalar_first + n]) functions_found = false;
+    bool outputs_found = true;
+    for (u32 n = 0; n < output_names.size(); ++n) outputs_found &= output_ids[n] != 0;
+    good = type_uint && type_float && type_vec4 && declarations_end && body && body_end > body && functions_found &&
+           outputs_found && parameters == (pixel ? 0u : 1u);
+}
+
+std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u32 interpolators) const {
+    u32 bound = skeleton[3];
+    std::vector<u32> constants, code;
+    const auto put = [](std::vector<u32> &to, u32 op, std::initializer_list<u32> operands) {
+        to.push_back(static_cast<u32>(operands.size() + 1) << 16 | op);
+        to.insert(to.end(), operands);
+    };
+    std::unordered_map<u32, u32> uints;
+    const auto uint_constant = [&](u32 value) {
+        auto [found, added] = uints.try_emplace(value, bound);
+        if (added) put(constants, OpConstant, {type_uint, bound++, value});
+        return found->second;
+    };
+    const u32 zero_float = bound++, one_float = bound++, zero = bound++, zero_one = bound++, position_initial = bound++,
+              ones = bound++;
+    put(constants, OpConstant, {type_float, zero_float, 0});
+    put(constants, OpConstant, {type_float, one_float, std::bit_cast<u32>(1.0f)});
+    put(constants, OpConstantNull, {type_vec4, zero});
+    // (0, 1, 0, 0): a fetch's ZERO and ONE selectors pick lanes 4 and 5 of a shuffle with it.
+    put(constants, OpConstantComposite, {type_vec4, zero_one, zero_float, one_float, zero_float, zero_float});
+    put(constants, OpConstantComposite, {type_vec4, position_initial, zero_float, zero_float, zero_float, one_float});
+    put(constants, OpConstantComposite, {type_vec4, ones, one_float, one_float, one_float, one_float});
+    const auto call_typed = [&](u32 type, u32 callee, std::initializer_list<u32> arguments) {
+        const u32 id = bound++;
+        code.push_back(static_cast<u32>(arguments.size() + 4) << 16 | OpFunctionCall);
+        code.insert(code.end(), {type, id, ids[callee]});
+        code.insert(code.end(), arguments);
+        return id;
+    };
+    const auto call = [&](u32 callee, std::initializer_list<u32> arguments) {
+        const u32 id = bound++;
+        code.push_back(static_cast<u32>(arguments.size() + 4) << 16 | OpFunctionCall);
+        code.insert(code.end(), {type_vec4, id, ids[callee]});
+        code.insert(code.end(), arguments);
+        return id;
+    };
+    const auto shuffle = [&](u32 first, u32 second, std::array<u32, 4> lanes) {
+        const u32 id = bound++;
+        put(code, OpVectorShuffle, {type_vec4, id, first, second, lanes[0], lanes[1], lanes[2], lanes[3]});
+        return id;
+    };
+    // Write masks: bit 0 x .. bit 3 w.
+    const auto masked = [&](u32 old, u32 value, u32 mask) {
+        if (mask == 0xf) return value;
+        return shuffle(old, value, {mask & 1 ? 4u : 0u, mask & 2 ? 5u : 1u, mask & 4 ? 6u : 2u, mask & 8 ? 7u : 3u});
+    };
+    // A fetch's destination selectors: 0-3 the fetched components, ZERO, ONE, KEEP the register's own.
+    const auto fetched = [&](u32 old, u32 value, const std::array<u8, 4> &select) {
+        if (select == std::array<u8, 4>{0, 1, 2, 3}) return value;
+        std::array<u32, 4> lanes{};
+        u32 keep = 0;
+        for (u32 i = 0; i < 4; ++i) {
+            const u8 s = select[i];
+            lanes[i] = s < 4 ? s : s == UCODE::ZERO ? 4u : s == UCODE::ONE ? 5u : i;
+            if (s == UCODE::KEEP) keep |= 1u << i;
+        }
+        const u32 v = shuffle(value, zero_one, lanes);
+        return keep ? shuffle(v, old, {keep & 1 ? 4u : 0u, keep & 2 ? 5u : 1u, keep & 4 ? 6u : 2u, keep & 8 ? 7u : 3u}) : v;
+    };
+
+    std::array<u32, 64> r;
+    r.fill(zero);
+    if (pixel) {
+        for (u32 i = 0; i < std::min(interpolators, 16u); ++i) r[i] = call(interpolator, {uint_constant(i)});
+    } else {
+        // The vertex shader starts with the vertex's index in r0.x.
+        r[0] = bound++;
+        put(code, OpCompositeConstruct, {type_vec4, r[0], parameter, zero_float, zero_float, zero_float});
+    }
+    // The previous scalar result (ps).
+    u32 ps = zero_float;
+    std::array<u32, outputs> out{};
+    std::unordered_map<u32, u32> constant_rows;
+    const auto source = [&](const UCODE::alu::source &s) {
+        u32 v;
+        if (s.temporary) {
+            v = r[s.index];
+        } else {
+            const u32 index = s.index + (pixel ? 256u : 0u);
+            u32 &held = constant_rows[index];
+            if (!held) held = call(constant, {uint_constant(index)});
+            v = held;
+        }
+        if (s.absolute) v = call(absolute, {v});
+        if (s.swizzle != std::array<u8, 4>{0, 1, 2, 3}) v = shuffle(v, v, {s.swizzle[0], s.swizzle[1], s.swizzle[2], s.swizzle[3]});
+        if (s.negate) {
+            const u32 id = bound++;
+            put(code, OpFNegate, {type_vec4, id, v});
+            v = id;
+        }
+        return v;
+    };
+
+    for (const auto &st : program.steps) {
+        switch (st.what) {
+            case UCODE::step::kind::vertex_fetch: {
+                const auto &f = st.vfetch;
+                const u32 index = bound++;
+                put(code, OpCompositeExtract, {type_float, index, r[f.src_reg], f.src_component});
+                const u32 flags = (f.index_rounded ? 1u : 0u) | (f.is_signed ? 2u : 0u) | (f.integer ? 4u : 0u);
+                const u32 v = call(vertex_fetch, {index, uint_constant(f.slot), uint_constant(f.offset), uint_constant(f.stride),
+                                                  uint_constant(f.format), uint_constant(flags)});
+                r[f.dst_reg] = fetched(r[f.dst_reg], v, f.dst_swizzle);
+            } break;
+            case UCODE::step::kind::texture_fetch: {
+                const auto &f = st.tfetch;
+                const u32 coord = shuffle(r[f.src_reg], r[f.src_reg], {f.src_swizzle[0], f.src_swizzle[1], f.src_swizzle[2], f.src_swizzle[2]});
+                const u32 v = call(texture_2d, {uint_constant(f.slot), coord, uint_constant(f.denormalized ? 1u : 0u)});
+                r[f.dst_reg] = fetched(r[f.dst_reg], v, f.dst_swizzle);
+            } break;
+            case UCODE::step::kind::alu: {
+                const auto &a = st.op;
+                // On an export both results go to the one register: where both masks have a
+                // component it is 1, where neither has one 0 if export_zero (Xenia's masks).
+                const u32 vector_mask = a.exporting ? a.vector_mask & ~a.scalar_mask : a.vector_mask;
+                const u32 scalar_mask = a.exporting ? a.scalar_mask & ~a.vector_mask : a.scalar_mask;
+                const u32 one_mask = a.exporting ? a.vector_mask & a.scalar_mask : 0u;
+                const u32 zero_mask = a.exporting && a.export_zero ? 0xfu & ~(a.vector_mask | a.scalar_mask) : 0u;
+                // Every source is read before either result is written.
+                u32 v = 0;
+                if (vector_mask) {
+                    const u32 n = UCODE::vector_sources(a.vector_op);
+                    const u32 s1 = n >= 1 ? source(a.src[0]) : zero, s2 = n >= 2 ? source(a.src[1]) : zero,
+                              s3 = n >= 3 ? source(a.src[2]) : zero;
+                    v = call(vector_first + a.vector_op, {s1, s2, s3});
+                    if (a.vector_clamp) v = call(saturate, {v});
+                }
+                u32 scalar = ps;
+                if (a.scalar_op != UCODE::S_RETAIN_PREV) {
+                    const auto operand = [&](const UCODE::alu::source &o) {
+                        const u32 id = bound++;
+                        put(code, OpCompositeExtract, {type_float, id, source(o), o.component});
+                        return id;
+                    };
+                    const u32 sa = a.scalar_operands >= 1 ? operand(a.scalar_a) : zero_float;
+                    const u32 sb = a.scalar_operands >= 2 ? operand(a.scalar_b) : zero_float;
+                    scalar = call_typed(type_float, scalar_first + a.scalar_op, {sa, sb, ps});
+                    ps = scalar;
+                }
+                u32 sv = 0;
+                if (scalar_mask) sv = call(splat, {a.scalar_clamp ? call_typed(type_float, saturate_scalar, {scalar}) : scalar});
+                if (a.exporting) {
+                    const u32 o = pixel ? a.vector_dest : a.vector_dest == 62 ? 0u : 1u + a.vector_dest;
+                    u32 e = out[o] ? out[o] : !pixel && o == 0 ? position_initial : zero;
+                    if (vector_mask) e = masked(e, v, vector_mask);
+                    if (scalar_mask) e = masked(e, sv, scalar_mask);
+                    if (one_mask) e = masked(e, ones, one_mask);
+                    if (zero_mask) e = masked(e, zero, zero_mask);
+                    if (vector_mask | scalar_mask | one_mask | zero_mask) out[o] = e;
+                } else {
+                    if (vector_mask) r[a.vector_dest] = masked(r[a.vector_dest], v, vector_mask);
+                    if (scalar_mask) r[a.scalar_dest] = masked(r[a.scalar_dest], sv, scalar_mask);
+                }
+            } break;
+        }
+    }
+    for (u32 o = 0; o < outputs; ++o)
+        if (out[o] && output_ids[o]) put(code, OpStore, {output_ids[o], out[o]});
+    put(code, OpReturn, {});
+
+    std::vector<u32> made;
+    made.reserve(skeleton.size() + constants.size() + code.size());
+    made.insert(made.end(), declarations.begin(), declarations.end());
+    made.insert(made.end(), constants.begin(), constants.end());
+    made.insert(made.end(), skeleton.begin() + declarations_end, skeleton.begin() + body);
+    made.insert(made.end(), code.begin(), code.end());
+    made.insert(made.end(), skeleton.begin() + body_end, skeleton.end());
+    made[3] = bound;
+    return made;
+}

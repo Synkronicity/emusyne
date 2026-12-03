@@ -1,0 +1,131 @@
+// Xenos shader operations, shared by the vertex and pixel skeletons (xenos.vert, xenos.frag). The
+// translator (xenos_shader_spirv.cpp) calls them by name; their parameters are const so that
+// glslang passes them by value, as the translator's calls do.
+
+layout(std430, set = 0, binding = 1) readonly buffer xenos_constants_block {
+    vec4 alu[512];         // the vertex shader's 0-255, the pixel shader's 256-511
+    uint fetch[192];       // 0x4800-0x48BF: 32 texture slots of six dwords, 96 vertex slots of two
+    uint vertex_base[96];  // each vertex slot's buffer: its first word in the vertex memory
+    uint texture_binding[32]; // each texture slot's image among the draw's (Metal binds 16 a stage)
+} xenos_constants;
+
+layout(set = 0, binding = 2) uniform sampler2D xenos_textures[16];
+
+vec4 xenos_constant(const uint index) { return xenos_constants.alu[index]; }
+vec4 xenos_abs(const vec4 a) { return abs(a); }
+vec4 xenos_saturate(const vec4 a) { return clamp(a, 0.0, 1.0); }
+
+// Multiplication as Xenos does it (Direct3D 9's rule, which Xenia follows): zero times anything,
+// infinity and NaN too, is zero.
+vec4 xenos_mul_legacy(const vec4 a, const vec4 b) {
+    return mix(a * b, vec4(0.0), bvec4(uvec4(equal(a, vec4(0.0))) | uvec4(equal(b, vec4(0.0)))));
+}
+float xenos_dot_legacy(const vec4 a, const vec4 b, const uint n) {
+    const vec4 p = xenos_mul_legacy(a, b);
+    return n == 2u ? p.x + p.y : n == 3u ? p.x + p.y + p.z : p.x + p.y + p.z + p.w;
+}
+
+vec4 xenos_v_add(const vec4 a, const vec4 b, const vec4 c) { return a + b; }
+vec4 xenos_v_mul(const vec4 a, const vec4 b, const vec4 c) { return xenos_mul_legacy(a, b); }
+vec4 xenos_v_max(const vec4 a, const vec4 b, const vec4 c) { return mix(b, a, greaterThanEqual(a, b)); }
+vec4 xenos_v_min(const vec4 a, const vec4 b, const vec4 c) { return mix(b, a, lessThan(a, b)); }
+vec4 xenos_v_seq(const vec4 a, const vec4 b, const vec4 c) { return vec4(equal(a, b)); }
+vec4 xenos_v_sgt(const vec4 a, const vec4 b, const vec4 c) { return vec4(greaterThan(a, b)); }
+vec4 xenos_v_sge(const vec4 a, const vec4 b, const vec4 c) { return vec4(greaterThanEqual(a, b)); }
+vec4 xenos_v_sne(const vec4 a, const vec4 b, const vec4 c) { return vec4(notEqual(a, b)); }
+vec4 xenos_v_frc(const vec4 a, const vec4 b, const vec4 c) { return fract(a); }
+vec4 xenos_v_trunc(const vec4 a, const vec4 b, const vec4 c) { return trunc(a); }
+vec4 xenos_v_floor(const vec4 a, const vec4 b, const vec4 c) { return floor(a); }
+vec4 xenos_v_mad(const vec4 a, const vec4 b, const vec4 c) { return xenos_mul_legacy(a, b) + c; }
+vec4 xenos_v_cnd_eq(const vec4 a, const vec4 b, const vec4 c) { return mix(c, b, equal(a, vec4(0.0))); }
+vec4 xenos_v_cnd_ge(const vec4 a, const vec4 b, const vec4 c) { return mix(c, b, greaterThanEqual(a, vec4(0.0))); }
+vec4 xenos_v_cnd_gt(const vec4 a, const vec4 b, const vec4 c) { return mix(c, b, greaterThan(a, vec4(0.0))); }
+vec4 xenos_v_dp4(const vec4 a, const vec4 b, const vec4 c) { return vec4(xenos_dot_legacy(a, b, 4u)); }
+vec4 xenos_v_dp3(const vec4 a, const vec4 b, const vec4 c) { return vec4(xenos_dot_legacy(a, b, 3u)); }
+vec4 xenos_v_dp2add(const vec4 a, const vec4 b, const vec4 c) { return vec4(xenos_dot_legacy(a, b, 2u) + c.x); }
+vec4 xenos_v_max4(const vec4 a, const vec4 b, const vec4 c) { return vec4(max(max(a.x, a.y), max(a.z, a.w))); }
+
+// Scalar operations (Xenia's ucode.h gives each one's definition): `a`, `b` and the previous
+// scalar result `ps`.
+const float XENOS_FLT_MAX = 3.402823466e+38;
+float xenos_mul_scalar(const float a, const float b) { return a == 0.0 || b == 0.0 ? 0.0 : a * b; }
+float xenos_clamp_infinity(const float t, const float to) { return isinf(t) ? (t < 0.0 ? -to : to) : t; }
+bool xenos_finite(const float v) { return !isinf(v) && !isnan(v); }
+float xenos_s_adds(const float a, const float b, const float ps) { return a + b; }
+float xenos_s_adds_prev(const float a, const float b, const float ps) { return a + ps; }
+float xenos_s_muls(const float a, const float b, const float ps) { return xenos_mul_scalar(a, b); }
+float xenos_s_muls_prev(const float a, const float b, const float ps) { return xenos_mul_scalar(a, ps); }
+float xenos_s_muls_prev2(const float a, const float b, const float ps) {
+    return ps == -XENOS_FLT_MAX || !xenos_finite(ps) || !xenos_finite(b) || b <= 0.0 ? -XENOS_FLT_MAX : xenos_mul_scalar(a, ps);
+}
+float xenos_s_maxs(const float a, const float b, const float ps) { return a >= b ? a : b; }
+float xenos_s_mins(const float a, const float b, const float ps) { return a < b ? a : b; }
+float xenos_s_seqs(const float a, const float b, const float ps) { return a == 0.0 ? 1.0 : 0.0; }
+float xenos_s_sgts(const float a, const float b, const float ps) { return a > 0.0 ? 1.0 : 0.0; }
+float xenos_s_sges(const float a, const float b, const float ps) { return a >= 0.0 ? 1.0 : 0.0; }
+float xenos_s_snes(const float a, const float b, const float ps) { return a != 0.0 ? 1.0 : 0.0; }
+float xenos_s_frcs(const float a, const float b, const float ps) { return a - floor(a); }
+float xenos_s_truncs(const float a, const float b, const float ps) { return trunc(a); }
+float xenos_s_floors(const float a, const float b, const float ps) { return floor(a); }
+float xenos_s_exp(const float a, const float b, const float ps) { return a == 0.0 ? 1.0 : exp2(a); }
+float xenos_s_logc(const float a, const float b, const float ps) {
+    const float t = a == 1.0 ? 0.0 : log2(a);
+    return isinf(t) && t < 0.0 ? -XENOS_FLT_MAX : t;
+}
+float xenos_s_log(const float a, const float b, const float ps) { return a == 1.0 ? 0.0 : log2(a); }
+float xenos_s_rcpc(const float a, const float b, const float ps) { return xenos_clamp_infinity(a == 1.0 ? 1.0 : 1.0 / a, XENOS_FLT_MAX); }
+float xenos_s_rcpf(const float a, const float b, const float ps) { return xenos_clamp_infinity(a == 1.0 ? 1.0 : 1.0 / a, 0.0); }
+float xenos_s_rcp(const float a, const float b, const float ps) { return a == 1.0 ? 1.0 : 1.0 / a; }
+float xenos_s_rsqc(const float a, const float b, const float ps) { return xenos_clamp_infinity(a == 1.0 ? 1.0 : inversesqrt(a), XENOS_FLT_MAX); }
+float xenos_s_rsqf(const float a, const float b, const float ps) { return xenos_clamp_infinity(a == 1.0 ? 1.0 : inversesqrt(a), 0.0); }
+float xenos_s_rsq(const float a, const float b, const float ps) { return a == 1.0 ? 1.0 : inversesqrt(a); }
+float xenos_s_subs(const float a, const float b, const float ps) { return a - b; }
+float xenos_s_subs_prev(const float a, const float b, const float ps) { return a - ps; }
+float xenos_s_sqrt(const float a, const float b, const float ps) { return sqrt(a); }
+float xenos_s_mulsc(const float a, const float b, const float ps) { return xenos_mul_scalar(a, b); }
+float xenos_s_addsc(const float a, const float b, const float ps) { return a + b; }
+float xenos_s_subsc(const float a, const float b, const float ps) { return a - b; }
+float xenos_s_sin(const float a, const float b, const float ps) { return sin(a); }
+float xenos_s_cos(const float a, const float b, const float ps) { return cos(a); }
+vec4 xenos_splat(const float v) { return vec4(v); }
+float xenos_saturate_scalar(const float v) { return clamp(v, 0.0, 1.0); }
+
+float xenos_every_scalar(const float v) {
+    return xenos_s_adds(v, v, v) + xenos_s_adds_prev(v, v, v) + xenos_s_muls(v, v, v) + xenos_s_muls_prev(v, v, v) +
+           xenos_s_muls_prev2(v, v, v) + xenos_s_maxs(v, v, v) + xenos_s_mins(v, v, v) + xenos_s_seqs(v, v, v) +
+           xenos_s_sgts(v, v, v) + xenos_s_sges(v, v, v) + xenos_s_snes(v, v, v) + xenos_s_frcs(v, v, v) +
+           xenos_s_truncs(v, v, v) + xenos_s_floors(v, v, v) + xenos_s_exp(v, v, v) + xenos_s_logc(v, v, v) +
+           xenos_s_log(v, v, v) + xenos_s_rcpc(v, v, v) + xenos_s_rcpf(v, v, v) + xenos_s_rcp(v, v, v) +
+           xenos_s_rsqc(v, v, v) + xenos_s_rsqf(v, v, v) + xenos_s_rsq(v, v, v) + xenos_s_subs(v, v, v) +
+           xenos_s_subs_prev(v, v, v) + xenos_s_sqrt(v, v, v) + xenos_s_mulsc(v, v, v) + xenos_s_addsc(v, v, v) +
+           xenos_s_subsc(v, v, v) + xenos_s_sin(v, v, v) + xenos_s_cos(v, v, v) + xenos_saturate_scalar(v);
+}
+
+// A selector of a fetch constant's swizzle: 0-3 a component, 4 zero, 5 one.
+float xenos_select(const vec4 v, const uint s) {
+    return s == 0u ? v.x : s == 1u ? v.y : s == 2u ? v.z : s == 3u ? v.w : s == 5u ? 1.0 : 0.0;
+}
+
+// A 2D texture fetch: the constant's swizzle (dword 3, bits 1-12) applied to what the image holds.
+vec4 xenos_texture_2d(const uint slot, const vec4 coord, const uint denormalized) {
+    vec2 uv = coord.xy;
+    if (denormalized != 0u) uv /= vec2(textureSize(xenos_textures[xenos_constants.texture_binding[slot]], 0));
+#ifdef XENOS_VERTEX
+    const vec4 t = textureLod(xenos_textures[xenos_constants.texture_binding[slot]], uv, 0.0);
+#else
+    const vec4 t = texture(xenos_textures[xenos_constants.texture_binding[slot]], uv);
+#endif
+    const uint swizzle = xenos_constants.fetch[6u * slot + 3u] >> 1;
+    return vec4(xenos_select(t, swizzle & 7u), xenos_select(t, (swizzle >> 3) & 7u), xenos_select(t, (swizzle >> 6) & 7u),
+                xenos_select(t, (swizzle >> 9) & 7u));
+}
+
+// Calls every operation, so that glslang keeps them for the translator.
+vec4 xenos_every_op(const vec4 v) {
+    return xenos_constant(0u) + xenos_abs(v) + xenos_saturate(v) + xenos_v_add(v, v, v) + xenos_v_mul(v, v, v) +
+           xenos_v_max(v, v, v) + xenos_v_min(v, v, v) + xenos_v_seq(v, v, v) + xenos_v_sgt(v, v, v) + xenos_v_sge(v, v, v) +
+           xenos_v_sne(v, v, v) + xenos_v_frc(v, v, v) + xenos_v_trunc(v, v, v) + xenos_v_floor(v, v, v) +
+           xenos_v_mad(v, v, v) + xenos_v_cnd_eq(v, v, v) + xenos_v_cnd_ge(v, v, v) + xenos_v_cnd_gt(v, v, v) +
+           xenos_v_dp4(v, v, v) + xenos_v_dp3(v, v, v) + xenos_v_dp2add(v, v, v) + xenos_v_max4(v, v, v) +
+           xenos_texture_2d(0u, v, 0u) + xenos_splat(xenos_every_scalar(v.x));
+}

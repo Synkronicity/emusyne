@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <bit>
 #include <cstdio>
 
@@ -46,8 +47,9 @@ void core::reset() {
     scratch_umsk = scratch_addr = 0;
     bin_mask = bin_select = ~0ull;
     waiting = false;
-    shader_address = {};
-    shader_dwords = {};
+    loaded = {};
+    commands.clear();
+    stores.clear();
 }
 
 // RAM's 512 MB are GPU addresses 0 up. An address in the memory hub's PG or WRITEBACK aperture (set
@@ -493,10 +495,22 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                               opcode == IM_LOAD ? "IM_LOAD" : "IM_LOAD_IMMEDIATE", type, start_size >> 16);
                 return false;
             }
-            // Kept for the renderer to come: where the shader's words are, and how many.
-            shader_address[type] = opcode == IM_LOAD ? first & ~3u : s.base + 4 * s.at;
-            shader_dwords[type] = start_size & 0xffff;
-            report_unmodelled("xenos CP", "a shader loaded: where it is kept, not translated (by type)", type);
+            // The shader's words, for the renderer: from the packet, or from memory (IM_LOAD; read as
+            // 8-in-32 words, as the ring's are: no source gives its swap).
+            if (opcode == IM_LOAD_IMMEDIATE && (start_size & 0xffff) > count - 2) {
+                std::snprintf(why, why_size, "Xenos CP: IM_LOAD_IMMEDIATE of %u words in a packet of %u", start_size & 0xffff, count);
+                return false;
+            }
+            std::vector<u32> words(start_size & 0xffff);
+            for (u32 &w : words) {
+                if (opcode == IM_LOAD_IMMEDIATE) {
+                    if (!word(w)) return false;
+                } else if (!ram_read((first & ~3u) + 4 * static_cast<u32>(&w - words.data()) | 2, w, why, why_size)) {
+                    return false;
+                }
+            }
+            if (opcode == IM_LOAD) report_unmodelled("xenos CP", "IM_LOAD from memory: its words read as 8-in-32 (inferred)");
+            loaded[type] = load_shader(type == 1, std::move(words));
             return skip_rest();
         }
         case SET_BIN_MASK_LO: case SET_BIN_MASK_HI: case SET_BIN_SELECT_LO: case SET_BIN_SELECT_HI: {
@@ -516,18 +530,45 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
         }
         case DRAW_INDX:
         case DRAW_INDX_2: {
-            // Not drawn: no renderer yet. Its words are passed over; the state it would use is kept.
-            report_unmodelled("xenos CP", "a draw: not drawn, no renderer yet (by opcode)", opcode);
-            for (u32 n = 0; n < count; ++n) {
-                u32 v = 0;
-                if (!word(v)) return false;
+            // DRAW_INDX: a visibility query's ID, then the initiator; DRAW_INDX_2: the initiator.
+            u32 initiator = 0;
+            if (opcode == DRAW_INDX && !word(initiator)) return false;
+            if (!word(initiator)) return false;
+            if (!renderer.flush) {
+                report_unmodelled("xenos CP", "a draw: not drawn, no renderer attached (by opcode)", opcode);
+                return skip_rest();
             }
-            return true;
+            render_command c;
+            bool recorded = false;
+            if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, c, recorded, why, why_size) ||
+                !skip_rest())
+                return false;
+            if (!recorded) return true;
+            const bool resolve = c.what == render_command::kind::resolve;
+            commands.push_back(std::move(c));
+            if (resolve) return hand_over(true, why, why_size);
+            return commands.size() < 256 || hand_over(false, why, why_size);
         }
         default:
             std::snprintf(why, why_size, "Xenos CP: type-3 opcode %02x (%u words, header %08x) is not modelled", opcode, count, header);
             return false;
     }
+}
+
+bool core::hand_over(bool settle, char *why, size_t why_size) {
+    const u64 job = renderer.flush(renderer.context, commands);
+    commands.clear();
+    if (!settle) return true;
+    stores.clear();
+    if (!renderer.settle(renderer.context, job, stores, why, why_size)) return false;
+    for (const auto &st : stores) {
+        if (u64{st.address} + st.bytes.size() > port.ram_size) {
+            std::snprintf(why, why_size, "Xenos CP: a resolve writes %zu bytes at %08x, outside RAM", st.bytes.size(), st.address);
+            return false;
+        }
+        std::copy(st.bytes.begin(), st.bytes.end(), port.ram + st.address);
+    }
+    return true;
 }
 
 } // namespace XBOX360::XENOS
