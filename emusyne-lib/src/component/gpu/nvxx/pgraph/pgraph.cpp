@@ -6,7 +6,16 @@ bool graphics::read(u32 offset, u8 width, u32 &value) {
     if (offset >= 0x900 && offset <= 0x9a8) return memory.read(offset - 0x900, value);
     switch (offset) {
         case 0x750: if (!rdi.index_written) return false; value = rdi.index; return true;
-        case 0x754: return rdi.read(value);
+        case 0x754:
+            // RDI 17h and CCh: the transform constants, 16 bytes a row, its words w, z, y, x.
+            if (rdi.index_written && ((rdi.index >> 16) == 0x17 || (rdi.index >> 16) == 0xcc)) {
+                const u32 address = rdi.index & 0x1ffc, row = address >> 4;
+                if (row >= transform_constants.size() / 4) return false;
+                value = transform_constants[row * 4 + 3 - (address >> 2 & 3)];
+                rdi.index = (rdi.index & 0x01ff0000) | ((rdi.index + 4) & 0x1ffc);
+                return true;
+            }
+            return rdi.read(value);
         case 0x144: case 0x148: case 0x14c: case 0x150: case 0x154: case 0x158: case 0x15c:
             return context.read(offset, value);
         case 0x764: value = ffintfc_status; return true;
