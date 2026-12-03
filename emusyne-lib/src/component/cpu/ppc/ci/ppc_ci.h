@@ -60,7 +60,7 @@ struct run_state {
     exit_kind exit{};
     const cell *at{};
     // Where a fault at a window access leaves the chain for (no signal mask is saved).
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
     jmp_buf jump{};
 #else
     sigjmp_buf jump{};
