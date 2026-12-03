@@ -114,17 +114,6 @@ texture_layout layout_of(const graphics::tex_stage_t &stage) {
 }
 
 namespace {
-// ITU-R BT.601, studio swing, to full-range RGB: the standard 8.8 fixed-point coefficients 1.164,
-// 1.596, 0.391, 0.813 and 2.018.
-void yuv_to_rgba(i32 y, i32 u, i32 v, u8 *out) {
-    const i32 c = 298 * (y - 16), d = u - 128, e = v - 128;
-    const auto clamp_byte = [](i32 x) { return static_cast<u8>(std::clamp((x + 128) >> 8, 0, 255)); };
-    out[0] = clamp_byte(c + 409 * e);
-    out[1] = clamp_byte(c - 100 * d - 208 * e);
-    out[2] = clamp_byte(c + 516 * d);
-    out[3] = 255;
-}
-
 // S3TC: a block's two R5G6B5 endpoints and the four colours its 2-bit indices choose between. Four
 // interpolated colours when DXT1 with colour0 > colour1, and every DXT2-5 block, else the midpoint
 // and transparent black. S3TC leaves the rounding to the implementation.
@@ -362,14 +351,19 @@ bool decode_texels(u32 color, bool linear, u32 pitch, const u8 *source, u32 w, u
             return true;
         case 0x24: case 0x25: {
             // Linear 4:2:2, two texels in four bytes sharing their chroma: YUY2 (24h: Y0 U Y1 V, the
-            // CR8YB8CB8YA8 word) and UYVY (25h: U Y0 V Y1, YB8CR8YA8CB8).
+            // CR8YB8CB8YA8 word) and UYVY (25h: U Y0 V Y1, YB8CR8YA8CB8). Read as stored, Y in red, Cb in green and
+            // Cr in blue: CONTROL0's COLOR_SPACE_CONVERT turns the combiners' output into RGB, not the texel.
             if (pitch < ((w + 1) & ~1u) * 2) return false;
             const bool yuy2 = color == 0x24;
             for (u32 y = 0; y < h; ++y) for (u32 x = 0; x < w; ++x) {
                 const u8 *pair = source + static_cast<size_t>(y) * pitch + (x & ~1u) * 2;
                 const i32 luma = yuy2 ? pair[(x & 1) * 2] : pair[(x & 1) * 2 + 1];
                 const i32 u = yuy2 ? pair[1] : pair[0], v = yuy2 ? pair[3] : pair[2];
-                yuv_to_rgba(luma, u, v, out + (static_cast<size_t>(y) * w + x) * 4);
+                u8 *texel = out + (static_cast<size_t>(y) * w + x) * 4;
+                texel[0] = static_cast<u8>(luma);
+                texel[1] = static_cast<u8>(u);
+                texel[2] = static_cast<u8>(v);
+                texel[3] = 255;
             }
             return true;
         }

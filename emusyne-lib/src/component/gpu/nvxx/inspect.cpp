@@ -309,7 +309,7 @@ std::string summary(const graphics::render_command &command) {
     if (rs.stencil_test_enable)
         appendf(out, " S%s/%02x %s/%s/%s", compare(rs.stencil_func), rs.stencil_ref, stencil_op(rs.stencil_op_fail),
                 stencil_op(rs.stencil_op_zfail), stencil_op(rs.stencil_op_zpass));
-    if (rs.blend_enable) appendf(out, " B%s,%s", blend_factor(rs.blend_sfactor), blend_factor(rs.blend_dfactor));
+    if (rs.blend_enable) appendf(out, " B%s,%s", blend_factor(rs.blend_sfactor & 0xffff), blend_factor(rs.blend_dfactor & 0xffff));
     if (rs.alpha_test_enable) appendf(out, " A%s/%02x", compare(rs.alpha_func), rs.alpha_ref);
     if (rs.color_mask != 0xffffffffu) appendf(out, " M%08x", rs.color_mask);
     if (rs.cull_enable) appendf(out, " cull-%s", cull_face(rs.cull_face));
@@ -376,7 +376,7 @@ std::string describe(const graphics::render_command &command, u32 program_id, u3
             rs.stencil_read_mask, rs.stencil_write_mask, stencil_op(rs.stencil_op_fail), stencil_op(rs.stencil_op_zfail),
             stencil_op(rs.stencil_op_zpass));
     appendf(out, "color: mask %08x blend %u %s %s %s constant %08x alpha-test %u %s %02x dither %u\n", rs.color_mask,
-            rs.blend_enable, blend_factor(rs.blend_sfactor), blend_factor(rs.blend_dfactor),
+            rs.blend_enable, blend_factor(rs.blend_sfactor & 0xffff), blend_factor(rs.blend_dfactor & 0xffff),
             blend_equation(rs.blend_equation), draw.blend_color, rs.alpha_test_enable, compare(rs.alpha_func), rs.alpha_ref,
             rs.dither_enable);
     appendf(out, "raster: cull %u %s front %s polygon %s/%s shade %s", rs.cull_enable, cull_face(rs.cull_face),

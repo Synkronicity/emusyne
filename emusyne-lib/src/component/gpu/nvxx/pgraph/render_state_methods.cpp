@@ -1,4 +1,5 @@
 #include "../nvxx.h"
+#include "helpers/report_unmodelled.h"
 
 namespace NVxx {
 core::method_outcome core::raster_method(u32 method, u32 parameter) {
@@ -26,6 +27,9 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
         // tests and colour/depth write masks are independent NV097 methods.
         pgraph.render_state.stencil_write_enable = parameter & 1;
         pgraph.render_state.w_buffer = (parameter >> 16) & 1;
+        pgraph.render_state.color_space_convert = parameter >> 28 != 0;
+        if (parameter >> 28 > 1) [[unlikely]]
+            report_unmodelled("NVxx", "CONTROL0 COLOR_SPACE_CONVERT other than 1 (taken as 1)", parameter >> 28);
         pgraph.surface.format = (pgraph.surface.format & ~graphics::float_zeta) | (parameter >> 6 & graphics::float_zeta);
         return method_outcome::applied;
     }
@@ -57,8 +61,8 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
             case 0x0398: pgraph.clip_max = parameter; return method_outcome::applied;
             case 0x033c: render_state.alpha_func = parameter; return method_outcome::applied;
             case 0x0340: render_state.alpha_ref = parameter; return method_outcome::applied;
-            case 0x0344: render_state.blend_sfactor = parameter; return method_outcome::applied;
-            case 0x0348: render_state.blend_dfactor = parameter; return method_outcome::applied;
+            case 0x0344: render_state.blend_sfactor = blend_factor_on(parameter, pgraph.surface.format); return method_outcome::applied;
+            case 0x0348: render_state.blend_dfactor = blend_factor_on(parameter, pgraph.surface.format); return method_outcome::applied;
             case 0x0350: render_state.blend_equation = parameter; return method_outcome::applied;
             case 0x0354: render_state.depth_func = parameter; return method_outcome::applied;
             case 0x0358:
@@ -107,6 +111,8 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
                 surface.type = (parameter >> 8) & 0xf;
                 pgraph.render_state.color_mask = pgraph.color_mask_written & stored_color_mask(surface.format);
                 pgraph.render_state.depth_clamp = depth_clamp_of(pgraph.zmin_max_control, surface.format);
+                pgraph.render_state.blend_sfactor = blend_factor_on(pgraph.render_state.blend_sfactor, surface.format);
+                pgraph.render_state.blend_dfactor = blend_factor_on(pgraph.render_state.blend_dfactor, surface.format);
                 break;
             case 0x020c:
                 surface.pitch = parameter & 0xffff;

@@ -72,6 +72,10 @@ struct graphics {
         // SET_SHADER_STAGE_PROGRAM (1E70h) runs DOT_ZW (mode 0Ah) in a stage: the fragment's depth
         // is replaced, so a draw writes its own.
         u32 depth_replace{};
+        // CONTROL0's COLOR_SPACE_CONVERT (bits 31:28): 1 turns the combiners' output from Y, Cb, Cr (in red, green,
+        // blue) into RGB. A YUV texture reaches the combiners as it is stored, Y in red, Cb in green, Cr in blue, so
+        // a title can work on its chroma before the conversion. Last: captures before version 10 end before it.
+        u32 color_space_convert{};
     } render_state;
     // SET_COLOR_MASK (358h) as written. The render state's mask keeps the channels the target's format stores
     // (stored_color_mask), set again with the format, so a draw writing none of them leaves the target alone.
@@ -385,6 +389,16 @@ inline const graphics::surface_t &command_surface(const graphics::render_command
 inline u32 stored_color_mask(u32 surface_format) {
     const u32 color = surface_format & 0xf;
     return color == 9 ? 0x000000ffu : color == 10 ? 0x0000ffffu : 0xffffffffu;
+}
+
+// A target whose format stores no alpha, X1R5G5B5 and R5G6B5 (1-3), X8R8G8B8 (4, 5), B8 (9) and G8B8 (0Ah), blends as
+// if its alpha were one: the render state's blend factors keep SET_BLEND_FUNC_SFACTOR/_DFACTOR as written in bits 15:0
+// and mark such a target in bit 16, set again with either method and with the format.
+constexpr u32 alpha_less_target = 0x10000;
+inline u32 blend_factor_on(u32 written, u32 surface_format) {
+    const u32 color = surface_format & 0xf;
+    const bool alpha_less = (color >= 1 && color <= 5) || color == 9 || color == 10;
+    return (written & 0xffff) | (alpha_less ? alpha_less_target : 0);
 }
 
 // Whether a fragment's depth past the clip range is clamped into it (1) or culled (0): SET_ZMIN_MAX_CONTROL's ZCLAMP_EN,
