@@ -5302,6 +5302,15 @@ static SDL_Cursor* get_gun_cursor()
     return cur;
 }
 
+// The next window no bigger than the app's work area (below the menu bar): a window sized to its contents (height 0)
+// would otherwise run past the bottom of a small app window, its last rows out of reach; capped, it scrolls instead.
+static void fit_next_window_to_work_area()
+{
+    const ImGuiViewport *vp = ImGui::GetMainViewport();
+    const ImVec2 work = vp->WorkSize;
+    if (work.x > 0.0f && work.y > 0.0f) ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, 0.0f), work);
+}
+
 // Hides the pointer for this frame and the next. ImGui's SDL backend shows or hides the cursor at the start of every
 // frame from the cursor ImGui last asked for, so hiding it through SDL alone is undone each frame (on Windows the
 // pointer flickers and never goes away); asking ImGui for no cursor keeps the backend hiding it too.
@@ -7097,10 +7106,12 @@ static void render_opt_view(full_system *fsys, AppSettings& settings, const char
     if (!fsys || !fsys->sys || !core_key) return;
 
     {
-        ImVec2 vp = ImGui::GetMainViewport()->Size;
-        ImGui::SetNextWindowPos(ImVec2(vp.x - 430.0f, 30.0f), ImGuiCond_FirstUseEver);
+        const ImGuiViewport *vp = ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos(ImVec2(std::max(vp->WorkPos.x, vp->WorkPos.x + vp->WorkSize.x - 430.0f), vp->WorkPos.y),
+                                ImGuiCond_FirstUseEver);
     }
     ImGui::SetNextWindowSize(ImVec2(380, 0), ImGuiCond_Appearing);
+    fit_next_window_to_work_area();
     if (ImGui::Begin("Core Options for current core", p_open)) {
         auto& opts = fsys->sys->options;
         if (opts.empty() && fsys->sys->opts.empty())
@@ -9347,6 +9358,7 @@ void imgui_emusyne_app::render_settings_window()
     if (!show_settings_window) return;
 
     ImGui::SetNextWindowSize(ImVec2(720, 520), ImGuiCond_Appearing);
+    fit_next_window_to_work_area();
     if (!ImGui::Begin("Settings", &show_settings_window)) {
         ImGui::End();
         return;
@@ -10669,6 +10681,7 @@ void imgui_emusyne_app::render_machine_configuration_window()
         !fsys->machine || !fsys->machine->devices || !fsys->construction_request.mode)
         return;
     ImGui::SetNextWindowSize(ImVec2(940, 0), ImGuiCond_Appearing);
+    fit_next_window_to_work_area();
     if (!ImGui::Begin("Machine Configuration", &show_machine_configuration)) {
         ImGui::End();
         return;
