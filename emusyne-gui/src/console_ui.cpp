@@ -613,9 +613,20 @@ const core_mode_description *console_ui::model(imgui_emusyne_app &app, const cor
     return modes.front();
 }
 
-// The folder a family's games list scans: the one chosen here, else the one the full GUI last loaded its
+// The folders a family's games list scans ([console] folders.ID, '|' between them; "|" alone: none): the ones
+// chosen here, else the one folder an earlier version kept (folder.ID), else the one the full GUI last loaded its
 // games from.
-static std::string games_folder(imgui_emusyne_app &app, const core_family_description &f) {
+static std::vector<std::string> games_folders(imgui_emusyne_app &app, const core_family_description &f) {
+    std::vector<std::string> folders;
+    const std::string list = app.settings.get_console_value(("folders." + std::string(f.id.value)).c_str());
+    if (!list.empty()) {
+        for (size_t at = 0; at <= list.size();) {
+            const size_t bar = std::min(list.find('|', at), list.size());
+            if (bar > at) folders.push_back(list.substr(at, bar - at));
+            at = bar + 1;
+        }
+        return folders;
+    }
     std::string folder = app.settings.get_console_value(("folder." + std::string(f.id.value)).c_str());
     std::error_code ec;
     for (const core_mode_description &mode : f.modes) {
@@ -623,8 +634,30 @@ static std::string games_folder(imgui_emusyne_app &app, const core_family_descri
         std::string last = app.settings.get_last_dir(mode.system);
         if (!last.empty() && std::filesystem::is_directory(last, ec)) folder = std::move(last);
     }
-    return folder;
+    if (!folder.empty()) folders.push_back(std::move(folder));
+    return folders;
 }
+
+static void set_games_folders(imgui_emusyne_app &app, const core_family_description &f,
+                              const std::vector<std::string> &folders) {
+    std::string list;
+    for (const std::string &folder : folders) list += (list.empty() ? "" : "|") + folder;
+    const std::string id(f.id.value);
+    app.settings.set_console_value(("folders." + id).c_str(), list.empty() ? "|" : list.c_str());
+    // An earlier version reads the first.
+    app.settings.set_console_value(("folder." + id).c_str(), folders.empty() ? "" : folders.front().c_str());
+}
+
+// The first of them: where a file dialog starts, and the Xbox's saves look for .zip files.
+static std::string games_folder(imgui_emusyne_app &app, const core_family_description &f) {
+    std::vector<std::string> folders = games_folders(app, f);
+    return folders.empty() ? std::string() : std::move(folders.front());
+}
+
+// How far down a games folder's folders the list looks, and how many files it looks at in all: a folder of
+// games sorted into folders by system, maker or letter is listed, a whole disk chosen by mistake is not walked.
+static constexpr int games_folder_depth = 6;
+static constexpr size_t games_folder_files = 50000;
 
 std::vector<console_ui::game_entry> &console_ui::games(imgui_emusyne_app &app, const core_family_description &f,
                                                        bool rescan) {
@@ -672,21 +705,32 @@ std::vector<console_ui::game_entry> &console_ui::games(imgui_emusyne_app &app, c
     add_xbox_disk(imgui_emusyne_app::own_xbox_machine_path(app.settings));
     const size_t first_media = out.size();
 
-    const std::string folder = games_folder(app, f);
-    if (!folder.empty()) {
+    const std::vector<std::string> folders = games_folders(app, f);
+    if (!folders.empty()) {
         namespace fs = std::filesystem;
         std::error_code ec;
-        std::vector<fs::path> files;
-        std::set<fs::path> sheet_dirs;
-        for (fs::recursive_directory_iterator it(folder, fs::directory_options::skip_permission_denied, ec), end;
-             !ec && it != end; it.increment(ec)) {
-            if (it.depth() >= 3) it.disable_recursion_pending();
-            if (!it->is_regular_file(ec)) continue;
-            const std::string ext = it->path().extension().string();
-            if (is_sheet(ext)) sheet_dirs.insert(it->path().parent_path());
-            files.push_back(it->path());
+        // Each file once, with the folder it was found under (a folder inside another one listed is one folder).
+        std::vector<std::pair<fs::path, size_t>> files;
+        std::set<fs::path> seen, sheet_dirs;
+        for (size_t fi = 0; fi < folders.size() && files.size() < games_folder_files; ++fi) {
+            ec.clear();
+            for (fs::recursive_directory_iterator it(folders[fi], fs::directory_options::skip_permission_denied, ec), end;
+                 !ec && it != end && files.size() < games_folder_files; it.increment(ec)) {
+                const std::string name = it->path().filename().string();
+                if (!name.empty() && name[0] == '.') { // hidden: a Mac's ._ files, .git and the like
+                    if (it->is_directory(ec)) it.disable_recursion_pending();
+                    continue;
+                }
+                if (it.depth() >= games_folder_depth - 1) it.disable_recursion_pending();
+                if (!it->is_regular_file(ec)) continue;
+                if (!seen.insert(it->path().lexically_normal()).second) continue;
+                const std::string ext = it->path().extension().string();
+                if (is_sheet(ext)) sheet_dirs.insert(it->path().parent_path());
+                files.push_back({it->path(), fi});
+            }
         }
-        for (const fs::path &path : files) {
+        for (const auto &[path, fi] : files) {
+            const std::string &folder = folders[fi];
             const std::string ext = path.extension().string();
             if (ext.empty() || ci_equal(ext, ".zip")) continue;
             if (is_machine(ext)) { add_machine(path.string()); continue; }
@@ -700,6 +744,11 @@ std::vector<console_ui::game_entry> &console_ui::games(imgui_emusyne_app &app, c
             if (!runs) continue;
             std::string where = fs::relative(path.parent_path(), folder, ec).string();
             if (ec || where == ".") where.clear();
+            // With more than one folder listed: which one it is in.
+            if (folders.size() > 1) {
+                const std::string root = fs::path(folder).filename().string();
+                where = where.empty() ? root : (fs::path(root) / where).string();
+            }
             out.push_back({path.stem().string(), path.string(),
                            std::string(runs->label) + (where.empty() ? "" : "  ·  " + where), runs->system, false,
                            AppSettings::usage_path(path.string().c_str())});
@@ -715,14 +764,33 @@ std::vector<console_ui::game_entry> &console_ui::games(imgui_emusyne_app &app, c
 }
 
 void console_ui::choose_folder(imgui_emusyne_app &app, const core_family_description &f) {
-    const std::string key = "folder." + std::string(f.id.value);
-    const std::string title = "Choose the folder your " + std::string(f.label) + " games are in";
-    const std::string start = games_folder(app, f);
+    std::vector<std::string> folders = games_folders(app, f);
+    const std::string title = folders.empty() ? "Choose the folder your " + std::string(f.label) + " games are in"
+                                              : "Add a folder of " + std::string(f.label) + " games";
+    const std::string start = folders.empty() ? std::string() : folders.back();
     const char *picked = tinyfd_selectFolderDialog(title.c_str(), start.empty() ? nullptr : start.c_str());
     if (!picked || !picked[0]) return;
-    app.settings.set_console_value(key.c_str(), picked);
+    std::string folder(picked);
+    while (folder.size() > 1 && (folder.back() == '/' || folder.back() == '\\')) folder.pop_back();
+    if (std::find(folders.begin(), folders.end(), folder) != folders.end()) {
+        show_toast("Already listed: " + folder);
+        return;
+    }
+    folders.push_back(folder);
+    set_games_folders(app, f, folders);
     games(app, f, true);
     games_focus = 0;
+    show_toast("Games folder added");
+}
+
+void console_ui::remove_folder(imgui_emusyne_app &app, const core_family_description &f, int index) {
+    std::vector<std::string> folders = games_folders(app, f);
+    if (index < 0 || index >= static_cast<int>(folders.size())) return;
+    const std::string gone = folders[static_cast<size_t>(index)];
+    folders.erase(folders.begin() + index);
+    set_games_folders(app, f, folders);
+    games(app, f, true);
+    show_toast("Games folder removed: " + std::filesystem::path(gone).filename().string());
 }
 
 void console_ui::open_file(imgui_emusyne_app &app, const core_family_description &f) {
@@ -1710,6 +1778,14 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
                 rows.push_back({settings_row::bios_file, std::string(files[i].file->filename), "", static_cast<int>(i)});
             rows.push_back({settings_row::bios_find, "Find BIOS files…"});
         }
+        // The folders its games list scans (not over a game).
+        if (!settings_live && family) {
+            rows.push_back({settings_row::heading, "Games folders"});
+            const std::vector<std::string> folders = games_folders(app, *family);
+            for (size_t i = 0; i < folders.size(); ++i)
+                rows.push_back({settings_row::games_folder, folders[i], "", static_cast<int>(i)});
+            rows.push_back({settings_row::games_folder_add, folders.empty() ? "Choose a games folder…" : "Add a games folder…"});
+        }
         add_options(false);
         if (family && voice_audio::family_takes_voice(*family)) add_voice_rows(app, rows);
         if (family && std::string_view(family->id.value) == "xbox") {
@@ -1942,6 +2018,11 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         break;
     }
     case settings_row::bios_file: break;
+    case settings_row::games_folder: case settings_row::games_folder_add:
+        if (step || !family) return;
+        if (row.kind == settings_row::games_folder) remove_folder(app, *family, row.index);
+        else choose_folder(app, *family);
+        break;
     case settings_row::window_mode:
         windowed = !windowed;
         app.settings.set_console_value("windowed", windowed ? "1" : "0");
@@ -2376,6 +2457,11 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
         } else if (row.kind == settings_row::full_gui) {
             help = "The desktop version's menu bar and windows over this interface, which stays: its menu still opens "
                    "over a game, and turns them off again.";
+        } else if (row.kind == settings_row::games_folder) {
+            help = "Its games are listed, and those in its folders, " + std::to_string(games_folder_depth) +
+                   " deep. A takes it off the list (the folder itself stays).";
+        } else if (row.kind == settings_row::games_folder_add) {
+            help = "Another folder whose games are listed with the rest.";
         } else if ((row.kind == settings_row::bios_folder || row.kind == settings_row::bios_file) && mode) {
             help = "Looked in " + bios_get_dir(mode->system, app.settings) + ".";
             if (row.kind == settings_row::bios_folder) help += " A chooses another folder.";
@@ -2807,13 +2893,13 @@ void console_ui::render_games(imgui_emusyne_app &app, ImDrawList *dl, float s, c
     std::vector<game_entry> &list = games(app, f, nav.alt);
     if (nav.alt) {
         focus_game = -1;
-        show_toast(list.empty() ? "No games found" : "Games folder scanned");
+        show_toast(list.empty() ? "No games found" : "Games folders scanned");
     }
     if (nav.alt2) { choose_folder(app, f); return; }
     bool order_changed = false;
     const games_order &order = order_games(app, f, list, order_changed);
     // The games the search finds, then a file from anywhere; with none listed, first the folder they would come from.
-    const std::string folder = games_folder(app, f);
+    const std::vector<std::string> folders = games_folders(app, f);
     constexpr int open_file_row = -1, folder_row = -2;
     std::vector<int> rows; // a game's index in the list, or one of those
     if (list.empty()) rows.push_back(folder_row);
@@ -2893,7 +2979,7 @@ void console_ui::render_games(imgui_emusyne_app &app, ImDrawList *dl, float s, c
     else {
         std::vector<std::pair<const char *, const char *>> hints{{"R3", sort_hint(sort_of(app, false))}};
         if (focused_game >= 0) hints.push_back({"Menu", order.favorite[focused_game] ? "Unfavorite" : "Favorite"});
-        hints.insert(hints.end(), {{"Y", "Games folder"}, {"X", "Rescan"}, {"View", "Search"}});
+        hints.insert(hints.end(), {{"Y", "Add folder"}, {"X", "Rescan"}, {"View", "Search"}});
         if (!scope) hints.push_back({"B", "Systems"});
         else if (active) hints.push_back({"B", "Quit"});
         hints.push_back({"A", "Play"});
@@ -3016,9 +3102,10 @@ void console_ui::render_games(imgui_emusyne_app &app, ImDrawList *dl, float s, c
             detail = g.detail;
             machine = g.machine;
         } else if (rows[i] == folder_row) {
-            label = folder.empty() ? "Choose your games folder…" : "Choose another games folder…";
-            detail = folder.empty() ? "The folder your " + title + " games are in: they are listed here"
-                                    : "Nothing in " + folder + " runs on this system";
+            label = folders.empty() ? "Choose your games folder…" : "Add another games folder…";
+            detail = folders.empty() ? "The folder your " + title + " games are in: they are listed here"
+                     : folders.size() == 1 ? "Nothing in " + folders.front() + " runs on this system"
+                                           : "Nothing in your games folders runs on this system";
         } else {
             label = "Open a file…";
             detail = none_found ? "No game's name has \"" + search + "\": a disc image or a saved machine from anywhere"

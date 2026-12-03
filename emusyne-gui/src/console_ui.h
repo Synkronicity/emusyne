@@ -108,7 +108,7 @@ struct console_ui {
     struct settings_row {
         enum kind_t { heading, note, model, option, fast_forward, on_boot, stick_dpad, other_settings, controllers,
                       pad_player, keyboard_player, deck_rumble, invert_y, stick_dead_zone, trigger_dead_zone,
-                      bios_folder, bios_file, bios_find, window_mode, full_gui, perf_log, inspector_memory, save_report, hotkeys, hotkey,
+                      bios_folder, bios_file, bios_find, games_folder, games_folder_add, window_mode, full_gui, perf_log, inspector_memory, save_report, hotkeys, hotkey,
                       xbox_saves, xbox_disk, xbox_disk_new, xbox_disk_own, xbox_hardware, systems, system, systems_all, systems_none,
                       mic_enabled, mic_mode, mic_indicator, mic_input, mic_gain, mic_level, voice_input, voice_output,
                       quit } kind{heading};
@@ -117,7 +117,7 @@ struct console_ui {
                                  // xbox_hardware: its machine configuration field; voice_input and voice_output: the
                                  // voice device's label
         int index{};             // pad_player: the pad; invert_y and the dead zones: 0 the left, 1 the right;
-                                 // bios_file: the file's place in the model's BIOS check
+                                 // bios_file: the file's place in the model's BIOS check; games_folder: its place
     };
     // The settings lists: a system's, Other settings, Controllers, Hotkeys.
     enum class settings_page { system, other, controllers, hotkeys, systems };
@@ -311,7 +311,9 @@ private:
     // last frame's.
     const games_order &order_games(imgui_emusyne_app &app, const core_family_description &f,
                                    const std::vector<game_entry> &list, bool &changed);
+    // Adds a folder of the family's games (a folder dialog); removes the index'th.
     void choose_folder(imgui_emusyne_app &app, const core_family_description &f);
+    void remove_folder(imgui_emusyne_app &app, const core_family_description &f, int index);
     // A game file from anywhere (a file dialog), run on the family's model that takes it.
     void open_file(imgui_emusyne_app &app, const core_family_description &f);
     // A BIOS row's value, and its color where its state has one.
