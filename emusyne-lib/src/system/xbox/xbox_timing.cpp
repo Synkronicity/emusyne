@@ -525,6 +525,13 @@ void core::dynamic_resume() {
     dynamic.live = true;
 }
 
+void core::apply_speed() {
+    const u64 counter = dynamic.host.counter();
+    dynamic.clock.set_rate(counter, std::max(master_cycles, board_at(counter)), speed_percent);
+    dynamic.pacer.frames = 0;
+    dynamic_refresh_tsc();
+}
+
 void core::dynamic_suspend() {
     if (!dynamic.live) return;
     dynamic.suspend_counter = dynamic.host.counter();

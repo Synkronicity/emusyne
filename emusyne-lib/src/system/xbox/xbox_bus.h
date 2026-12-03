@@ -458,6 +458,11 @@ struct core final : jsm_system {
     i32 (*host_call)(i32 (*fn)(void *context), void *context){};
     std::atomic<u32> timing_generation{};
     void option_changed(const char *key, i32 value) override;
+    // Fast forward in HLE timing, where the game's time is the host's: frames come due speed_percent / 100 times
+    // as often (LLE runs as fast as it is let).
+    void set_speed(u32 percent) override { speed_percent = percent ? percent : 100; }
+    u32 speed_percent{100};
+    void apply_speed();
     [[nodiscard]] bool before_first_frame() const { return !frames && !cpu_ticks; }
     void apply_timing_request();
     // The SMC's power command, 02h: a reset or power cycle restarts the machine.

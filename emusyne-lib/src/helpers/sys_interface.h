@@ -164,6 +164,10 @@ public:
     virtual void play() {};
     virtual void pause() {};
     virtual void stop() {};
+    // Fast forward: the guest's time runs percent / 100 times as fast as the host's (100 = normal). Only a system
+    // whose guest time follows the host's clock needs it; the others go faster when the frontend stops pacing them.
+    // Called on the thread that runs the system.
+    virtual void set_speed(u32 /*percent*/) {}
 
     virtual void setup_debugger_interface(debugger_interface &intf) {};
 
