@@ -141,6 +141,11 @@ struct bus {
     // A CTRL write (SPR 152) by thread `who`: the machine suspends and resumes threads. Without one,
     // the write is kept and reported.
     void (*ctrl_written)(void *ctx, struct core &who, u32 value){};
+    // stwcx./stdcx.: store `value` at ea if the word there still holds `expected`, as one atomic step
+    // where other host threads run the machine's other threads. True when the machine handled it
+    // (stored says whether the store happened); false sends it down the read, compare and write.
+    // Optional.
+    bool (*store_conditional)(void *ctx, core &who, u64 ea, u32 size, u64 expected, u64 value, bool &stored){};
 };
 
 // The Cell-family PPE's TLB, which the Xenon shares: 256 congruence classes of 4 ways, loaded by
@@ -272,6 +277,18 @@ struct core_shared {
     u64 tscr{}, ttr{};
     u64 tb{};
     u32 hdec{};
+    // The TLB's writers (a commit, an invalidation) serialised, and its lookups retried around them,
+    // for the machine's threads on host threads of their own: a sequence count (odd while written)
+    // and a writers' lock. Copying the struct (reset) leaves both clear.
+    struct tlb_sync_state {
+        u32 sequence{}, lock{};
+        tlb_sync_state() = default;
+        tlb_sync_state(const tlb_sync_state &) {}
+        tlb_sync_state &operator=(const tlb_sync_state &) {
+            sequence = lock = 0;
+            return *this;
+        }
+    } tlb_sync{};
     // CTRL's TE0 (bit 23 of the value), TE1 (22), TH (15, 14) and RUN (0); CT is per reader.
     u32 ctrl{};
     // The TLB (ppc_tlb.cpp). Slots are class * TLB_WAYS + way; tlb_valid lists the valid ones.
@@ -393,6 +410,8 @@ struct core {
     // The entry that maps (vsid, ea's offset in its segment) under the current LPID, with pages of
     // 1 << shift bytes (0: any size). `fetch` keeps instruction and data lookups' last hits apart.
     bool tlb_translate(u64 vsid, u64 ea, u32 shift, bool fetch, tlb_hit &hit);
+    // The lookup itself, between tlb_translate's checks of the TLB's sequence.
+    bool tlb_lookup(u64 vsid, u64 ea, u32 shift, bool fetch, tlb_hit &hit);
     // The SLB entry for ea's segment: its VSID, page size and keys.
     struct segment { u64 vsid{}; u32 shift{}; bool ks{}, kp{}, no_execute{}; };
     bool segment_lookup(u64 ea, bool fetch, segment &out);

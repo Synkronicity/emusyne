@@ -1,3 +1,4 @@
+#include <atomic>
 #include <array>
 #include <bit>
 #include <vector>
@@ -547,8 +548,14 @@ void reserve_load(core &c, u32 op, u32 size) {
 }
 void store_conditional(core &c, u32 op, u32 size) {
     const u64 ea = ea_mode(c, base(c, ra(op)) + gpr(c, rb(op)));
-    const bool ok = c.regs.reserved && c.regs.reserve_ea == ea && c.read(ea, size) == c.regs.reserve_value;
-    if (ok) c.write(ea, size, gpr(c, rd(op)));
+    bool ok = false;
+    if (c.regs.reserved && c.regs.reserve_ea == ea) {
+        const u64 value = size == 4 ? gpr(c, rd(op)) & 0xffffffffu : gpr(c, rd(op));
+        if (!c.mem.store_conditional || !c.mem.store_conditional(c.mem.ctx, c, ea, size, c.regs.reserve_value, value, ok)) {
+            ok = c.read(ea, size) == c.regs.reserve_value;
+            if (ok) c.write(ea, size, gpr(c, rd(op)));
+        }
+    }
     c.regs.reserved = false;
     set_cr_field(c, 0, (ok ? 2 : 0) | so_bit(c));
 }
@@ -579,7 +586,8 @@ void op_dcbz(core &c, u32 op) {
 // ---- System ----
 
 // One hardware thread and no caches: every access is already complete and in order.
-void op_sync(core &, u32) {}
+// sync, eieio and tlbsync: a host fence, for the machine's threads on host threads of their own.
+void op_sync(core &, u32) { std::atomic_thread_fence(std::memory_order_seq_cst); }
 void op_isync(core &c, u32) { c.context_synchronize(); }
 inline u32 spr_field(u32 op) { return ((op >> 16) & 31) | (((op >> 11) & 31) << 5); }
 void op_mfspr(core &c, u32 op) {

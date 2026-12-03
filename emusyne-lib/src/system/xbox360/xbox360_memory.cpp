@@ -1,3 +1,4 @@
+#include <atomic>
 #include <bit>
 #include <cstdio>
 #include <cstring>
@@ -157,8 +158,9 @@ translation core::classify(translation t, u64 physical) {
 // What the CPU's mapping changes would invalidate in a translation cache. There is none yet: every
 // access translates afresh. XBOX360_MMU_TRACE=1 prints them.
 void core::mapping_changed(const PPC::mapping_change &c) {
+    const machine_guard guard(*this);
     ++mapping_changes;
-    ++xlat_epoch;
+    xlat_epoch.fetch_add(1, std::memory_order_relaxed);
     // HRMOR and HID6 are taken as one register each for the chip: a core's committed write reaches
     // every core. Only the boot loaders write them (CB and CD, on core 0: HRMOR at 0x30036A4,
     // 0x3003884 and 0x40005A0, HID6 at 0x3003484 to 0x3009844 in RAM after the boot), and the
@@ -603,20 +605,26 @@ void core::xlat_fill(u64 ea, access a, const translation &t) {
     xlat_entry &e = xlat[cpu().regs.pir][static_cast<u32>(a)][(ea >> 12) & (XLAT_ENTRIES - 1)];
     e.vpage = ea >> 12;
     e.msr = cpu().regs.msr & XLAT_MSR;
-    e.epoch = xlat_epoch;
+    e.epoch = xlat_epoch.load(std::memory_order_relaxed);
     e.host = ram + page;
 }
 
+// A big-endian load or store as one host access, so another host thread never sees half of it.
 static inline u64 load_be(const u8 *p, u32 size) {
     switch (size) {
         case 1: return p[0];
-        case 2: return (u64(p[0]) << 8) | p[1];
-        case 4: return (u64(p[0]) << 24) | (u64(p[1]) << 16) | (u64(p[2]) << 8) | p[3];
-        default: {
-            u64 v = 0;
-            for (u32 i = 0; i < 8; ++i) v = (v << 8) | p[i];
-            return v;
-        }
+        case 2: { u16 v; std::memcpy(&v, p, 2); return std::byteswap(v); }
+        case 4: { u32 v; std::memcpy(&v, p, 4); return std::byteswap(v); }
+        default: { u64 v; std::memcpy(&v, p, 8); return std::byteswap(v); }
+    }
+}
+
+static inline void store_be(u8 *p, u32 size, u64 value) {
+    switch (size) {
+        case 1: p[0] = static_cast<u8>(value); return;
+        case 2: { const u16 v = std::byteswap(static_cast<u16>(value)); std::memcpy(p, &v, 2); return; }
+        case 4: { const u32 v = std::byteswap(static_cast<u32>(value)); std::memcpy(p, &v, 4); return; }
+        default: { const u64 v = std::byteswap(value); std::memcpy(p, &v, 8); return; }
     }
 }
 
@@ -641,10 +649,12 @@ bool core::load_checked(u64 ea, u32 size, access a, u64 &out, translation &t) {
 u64 core::load_translated(u64 ea, u32 size, access a, const translation &t) {
     xlat_fill(ea, a, t);
     if (const u8 *p = bytes_at(t, size, false)) {
+        if (size == 1 || size == 2 || size == 4 || size == 8) return load_be(p, size);
         u64 v = 0;
         for (u32 i = 0; i < size; ++i) v = (v << 8) | p[i];
         return v;
     }
+    const machine_guard guard(*this);
     const u64 physical = t.physical;
     if (physical >= ROM_BASE && physical < ROM_BASE + ROM_WINDOW) {
         cpu().stop("read of %u bytes at %016llx: boot ROM +0x%llx, %s", size, static_cast<unsigned long long>(ea),
@@ -697,7 +707,7 @@ void core::watch_write(const u8 *p, u64 ea, u32 size, u64 value) {
 bool core::write_checked(u64 ea, u32 size, u64 value, translation &t) {
     if (u8 *p = xlat_lookup(ea, size, access::write)) {
         watch_write(p, ea, size, value);
-        for (u32 i = 0; i < size; ++i) p[i] = static_cast<u8>(value >> (8 * (size - 1 - i)));
+        store_be(p, size, value);
         return true;
     }
     t = translate(ea, access::write);
@@ -713,9 +723,10 @@ void core::write_translated(u64 ea, u32 size, u64 value, const translation &t) {
                                             "whether real mode checks it is not known");
     if (u8 *p = bytes_at(t, size, true)) {
         watch_write(p, ea, size, value);
-        for (u32 i = 0; i < size; ++i) p[i] = static_cast<u8>(value >> (8 * (size - 1 - i)));
+        store_be(p, size, value);
         return;
     }
+    const machine_guard guard(*this);
     const u64 physical = t.physical;
     if (physical >= ROM_BASE && physical < ROM_BASE + ROM_WINDOW) {
         cpu().stop("write of %u bytes (%016llx) at %016llx: boot ROM +0x%llx, which is read-only", size,
@@ -746,6 +757,30 @@ void core::write_translated(u64 ea, u32 size, u64 value, const translation &t) {
 
 u32 core::fetch(u64 ea) {
     return static_cast<u32>(load(ea, 4, access::fetch));
+}
+
+// stwcx./stdcx. as one atomic step on RAM: the reserved word compared and the new value stored with
+// a host compare-and-swap, so a store by another host thread between the reservation and here fails
+// it. Anything that is not aligned RAM goes back to the read, compare and write.
+bool core::store_conditional(PPC::core &who, u64 ea, u32 size, u64 expected, u64 value, bool &stored) {
+    if ((size != 4 && size != 8) || (ea & (size - 1))) return false;
+    const translation t = translate(ea, access::write);
+    if (t.what != translation::kind::ram || !t.writable) return false;
+    u8 *p = bytes_at(t, size, true);
+    if (!p) return false;
+    xlat_fill(ea, access::write, t);
+    if (size == 4) {
+        u32 want = std::byteswap(static_cast<u32>(expected));
+        stored = std::atomic_ref<u32>(*reinterpret_cast<u32 *>(p)).compare_exchange_strong(
+            want, std::byteswap(static_cast<u32>(value)), std::memory_order_acq_rel);
+    } else {
+        u64 want = std::byteswap(expected);
+        stored = std::atomic_ref<u64>(*reinterpret_cast<u64 *>(p)).compare_exchange_strong(
+            want, std::byteswap(value), std::memory_order_acq_rel);
+    }
+    if (stored) watch_write(p, ea, size, value);
+    static_cast<void>(who);
+    return true;
 }
 
 } // namespace XBOX360

@@ -36,8 +36,19 @@ core::core() {
         c.mem.write = [](void *ctx, u64 ea, u32 size, u64 value) { static_cast<core *>(ctx)->write(ea, size, value); };
         c.mem.fetch = [](void *ctx, u64 ea) { return static_cast<core *>(ctx)->fetch(ea); };
         c.mem.mapping_changed = [](void *ctx, const PPC::mapping_change &m) { static_cast<core *>(ctx)->mapping_changed(m); };
-        c.mem.ctrl_written = [](void *ctx, PPC::core &who, u32 v) { static_cast<core *>(ctx)->ctrl_written(who, v); };
-        c.mem.external_check = [](void *ctx, PPC::core &who) { static_cast<core *>(ctx)->take_external(who, false); };
+        c.mem.ctrl_written = [](void *ctx, PPC::core &who, u32 v) {
+            auto *m = static_cast<core *>(ctx);
+            const machine_guard guard(*m);
+            m->ctrl_written(who, v);
+        };
+        c.mem.external_check = [](void *ctx, PPC::core &who) {
+            auto *m = static_cast<core *>(ctx);
+            const machine_guard guard(*m);
+            m->take_external(who, false);
+        };
+        c.mem.store_conditional = [](void *ctx, PPC::core &who, u64 ea, u32 size, u64 expected, u64 value, bool &stored) {
+            return static_cast<core *>(ctx)->store_conditional(who, ea, size, expected, value, stored);
+        };
         c.shared = &cores[t / 2];
         c.second_thread = t & 1;
         c.own_time = false;
@@ -45,6 +56,7 @@ core::core() {
     for (auto &c : threads)
         c.mem.code_invalidated = [](void *ctx, u64 ea) {
             auto *m = static_cast<core *>(ctx);
+            const machine_guard guard(*m);
             const translation t = m->translate(ea, access::read);
             if (t.what != translation::kind::ram) return;
             const u32 page = static_cast<u32>(t.physical >> 12);
@@ -211,6 +223,8 @@ void core::reset() {
     stop_at = test_env("XBOX360_STOP_AT") ? std::strtoull(test_env("XBOX360_STOP_AT"), nullptr, 0) : 0;
     // XBOX360_NO_PARK=1: threads in the idle loop spin through their slices, as before parking.
     idle_parking = test_env("XBOX360_NO_PARK") == nullptr;
+    threads_allowed = test_env("XBOX360_THREADED") != nullptr;
+    quantum = test_env("XBOX360_QUANTUM") ? std::max<u64>(1024, std::strtoull(test_env("XBOX360_QUANTUM"), nullptr, 0)) : 65536;
     park_stats_every = test_env("XBOX360_PARK_STATS") ? std::strtoull(test_env("XBOX360_PARK_STATS"), nullptr, 0) : 0;
     park_stats = {};
     park_skipped = park_from = 0;
@@ -251,7 +265,61 @@ void core::reset() {
 }
 
 core::~core() {
+    stop_workers();
     if (ram_in_layer) PPC::host_mmu::teardown();
+}
+
+void core::stop_workers() {
+    if (pool.workers.empty()) return;
+    pool.quit = true;
+    pool.generation.fetch_add(1, std::memory_order_release);
+    pool.generation.notify_all();
+    for (auto &w : pool.workers) w.join();
+    pool.workers.clear();
+    pool.quit = false;
+}
+
+// Threaded mode may run: allowed, every thread started (none suspended: the hypervisor's CTRL
+// bring-up and anything that suspends a thread run in lockstep), and no debug switch that needs the
+// fixed interleaving (traces, PC hits, state hashes, slice logs, watches, the MMU trace).
+bool core::parallel_ready() const {
+    // Phase 1: the plain interpreter alone runs threaded, so RAM in the host memory layer (EL1, where
+    // threads come from the layer, or the cached interpreter's process mode) keeps lockstep.
+    if (ram_in_layer) return false;
+    if (!threads_allowed || hits_from || state_period || slice_log_to || trace_at || watch_length || mmu_trace) return false;
+    for (const auto &c : threads)
+        if (c.suspended || c.trace || c.hit_count) return false;
+    return true;
+}
+
+// One quantum on host threads of their own: each thread marked to run runs `slice` instructions
+// at once with the others (the plain interpreter in phase 1), then all meet here again.
+void core::run_parallel(u64 slice, const std::array<bool, 6> &runs) {
+    if (pool.workers.empty())
+        for (u32 t = 0; t < THREADS; ++t)
+            pool.workers.emplace_back([this, t] {
+                u32 seen = 0;
+                for (;;) {
+                    pool.generation.wait(seen, std::memory_order_acquire);
+                    seen = pool.generation.load(std::memory_order_acquire);
+                    if (pool.quit) return;
+                    if (pool.runs[t]) {
+                        tls_cpu = &threads[t];
+                        threads[t].run(pool.slice);
+                        tls_cpu = nullptr;
+                    }
+                    if (pool.remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) pool.remaining.notify_one();
+                }
+            });
+    pool.runs = runs;
+    pool.slice = slice;
+    pool.remaining.store(THREADS, std::memory_order_release);
+    threaded = true;
+    pool.generation.fetch_add(1, std::memory_order_release);
+    pool.generation.notify_all();
+    for (u32 left = pool.remaining.load(std::memory_order_acquire); left; left = pool.remaining.load(std::memory_order_acquire))
+        pool.remaining.wait(left, std::memory_order_acquire);
+    threaded = false;
 }
 
 // The host memory layer takes RAM when it can: on EL1, where the adapter prepared its windows
@@ -458,7 +526,8 @@ void core::run_cpu(u64 budget) {
             std::fprintf(stderr, "[xbox360] PC hits armed at %llu cycles; the plain interpreter from here\n",
                          static_cast<unsigned long long>(machine_cycles));
         }
-        u64 slice = budget < SLICE ? budget : SLICE;
+        const bool parallel = parallel_ready();
+        u64 slice = std::min(budget, parallel ? quantum : SLICE);
         // Every thread parked in the idle loop: on to the next event at once, no thread running.
         bool all_parked = idle_parking;
         for (auto &c : threads)
@@ -475,8 +544,24 @@ void core::run_cpu(u64 budget) {
             while (state_next <= machine_cycles) state_next += state_period;
         }
         bool any = all_parked;
+        if (parallel && !all_parked) {
+            // At the barrier, in thread order: interrupts taken, parked threads left out; then the
+            // quantum on every other thread at once.
+            std::array<bool, 6> runs{};
+            for (u32 t = 0; t < THREADS; ++t) {
+                PPC::core &c = threads[t];
+                running = &c;
+                take_external(c, true);
+                runs[t] = !idle_parked(c);
+                if (runs[t]) ++park_stats[t].ran;
+                else ++park_stats[t].parked;
+            }
+            run_parallel(slice, runs);
+            running = &threads[0];
+            any = true;
+        }
         for (auto &c : threads) {
-            if (c.suspended || all_parked) continue;
+            if (c.suspended || all_parked || parallel) continue;
             any = true;
             running = &c;
             if (machine_cycles >= slice_log_from && machine_cycles < slice_log_to) log_state(c, "slice");

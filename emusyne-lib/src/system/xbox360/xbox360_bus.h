@@ -1,5 +1,8 @@
 #pragma once
 #include <array>
+#include <thread>
+#include <mutex>
+#include <atomic>
 #include <cstdlib>
 #include <memory>
 #include <span>
@@ -97,10 +100,44 @@ struct core final : jsm_system {
     static constexpr u32 THREADS = 6;
     std::array<PPC::core, THREADS> threads{};
     std::array<PPC::core_shared, THREADS / 2> cores{};
-    // The thread running now: the one whose accesses the bus translates.
+    // The thread running now: the one whose accesses the bus translates. In threaded mode each host
+    // thread runs one, named by its own pointer (tls_cpu); else `running`.
     PPC::core *running{&threads[0]};
-    PPC::core &cpu() { return *running; }
-    const PPC::core &cpu() const { return *running; }
+    static inline thread_local PPC::core *tls_cpu = nullptr;
+    PPC::core &cpu() { return tls_cpu ? *tls_cpu : *running; }
+    const PPC::core &cpu() const { return tls_cpu ? *tls_cpu : *running; }
+    // Threaded mode: the threads run on host threads of their own for a quantum at a time
+    // (run_threaded). Everything that is not RAM (device registers, the interrupt controller, CTRL,
+    // mapping changes, the cached interpreter's builds) is reached under machine_mutex then.
+    bool threaded{};
+    // XBOX360_THREADED=1 lets the threads run on host threads of their own once every one has started
+    // (phase 1: the plain interpreter there); XBOX360_QUANTUM their quantum in machine cycles.
+    bool threads_allowed{};
+    u64 quantum{65536};
+    bool parallel_ready() const;
+    void run_parallel(u64 slice, const std::array<bool, 6> &runs);
+    struct worker_pool {
+        std::vector<std::thread> workers;
+        std::atomic<u32> generation{0}, remaining{0};
+        std::array<bool, 6> runs{};
+        u64 slice{};
+        bool quit{};
+    } pool;
+    void stop_workers();
+    bool store_conditional(PPC::core &who, u64 ea, u32 size, u64 expected, u64 value, bool &stored);
+    std::recursive_mutex machine_mutex;
+    struct machine_guard {
+        core &m;
+        const bool locked;
+        explicit machine_guard(core &machine) : m(machine), locked(machine.threaded) {
+            if (locked) m.machine_mutex.lock();
+        }
+        ~machine_guard() {
+            if (locked) m.machine_mutex.unlock();
+        }
+        machine_guard(const machine_guard &) = delete;
+        machine_guard &operator=(const machine_guard &) = delete;
+    };
     // Whether each thread has run since power-on (see wake_thread).
     std::array<bool, THREADS> ever_ran{};
     u64 machine_cycles{};
@@ -269,12 +306,12 @@ struct core final : jsm_system {
     };
     static constexpr u32 XLAT_ENTRIES = 256;
     std::array<std::array<std::array<xlat_entry, XLAT_ENTRIES>, 3>, THREADS> xlat{};
-    u64 xlat_epoch{1};
+    std::atomic<u64> xlat_epoch{1};
     bool xlat_enabled{true};
     static constexpr u64 XLAT_MSR = PPC::MSR_IR | PPC::MSR_DR | PPC::MSR_PR | PPC::MSR_HV;
     u8 *xlat_lookup(u64 ea, u32 size, access a) {
         const xlat_entry &e = xlat[cpu().regs.pir][static_cast<u32>(a)][(ea >> 12) & (XLAT_ENTRIES - 1)];
-        if (e.vpage == (ea >> 12) && e.epoch == xlat_epoch && e.msr == (cpu().regs.msr & XLAT_MSR) &&
+        if (e.vpage == (ea >> 12) && e.epoch == xlat_epoch.load(std::memory_order_relaxed) && e.msr == (cpu().regs.msr & XLAT_MSR) &&
             (ea & 0xfff) + size <= 0x1000)
             return e.host + (ea & 0xfff);
         return nullptr;

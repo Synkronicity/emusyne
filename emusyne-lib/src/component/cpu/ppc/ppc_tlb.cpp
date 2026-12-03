@@ -43,6 +43,24 @@ u8 lru_touch(u8 lru, u32 way) {
         default: return static_cast<u8>(lru & ~1 & ~4);       // to A/B, and to C
     }
 }
+// A writer of the shared TLB (tlb_commit, tlb_invalidate): the writers' lock, then the sequence made
+// odd for the time of the write and even again after it, so a lookup on another host thread sees
+// a whole entry or tries again.
+struct tlb_writer {
+    core_shared::tlb_sync_state &s;
+    explicit tlb_writer(core_shared::tlb_sync_state &state) : s(state) {
+        while (__atomic_exchange_n(&s.lock, 1u, __ATOMIC_ACQUIRE))
+            while (__atomic_load_n(&s.lock, __ATOMIC_RELAXED)) {}
+        __atomic_store_n(&s.sequence, s.sequence + 1, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+    }
+    ~tlb_writer() {
+        __atomic_store_n(&s.sequence, s.sequence + 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&s.lock, 0u, __ATOMIC_RELEASE);
+    }
+    tlb_writer(const tlb_writer &) = delete;
+    tlb_writer &operator=(const tlb_writer &) = delete;
+};
 } // namespace
 
 // HID6[LB] (Handbook Table 4-3): bits 16:17 the size an L=1, LP=0 entry has, 18:19 an LP=1 one.
@@ -84,6 +102,7 @@ void core::tlb_select() {
 }
 
 void core::tlb_commit() {
+    const tlb_writer writer(shared->tlb_sync);
     const u64 index = regs.tlb_access[1], vpn = regs.tlb_access[2], rpn = regs.tlb_access[3];
     const u32 ti = (index >> 4) & 0xff, ts = index & 0xf, lvpn = (index >> 45) & 7;
     if (!ts) {
@@ -162,6 +181,17 @@ bool core::segment_lookup(u64 ea, bool fetch, segment &out) {
 }
 
 bool core::tlb_translate(u64 vsid, u64 ea, u32 shift, bool fetch, tlb_hit &hit) {
+    // A lookup sees no half-written entry: it waits out a writer and tries again if one wrote meanwhile.
+    for (;;) {
+        const u32 before = __atomic_load_n(&shared->tlb_sync.sequence, __ATOMIC_ACQUIRE);
+        if (before & 1) continue;
+        const bool found = tlb_lookup(vsid, ea, shift, fetch, hit);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&shared->tlb_sync.sequence, __ATOMIC_RELAXED) == before) return found;
+    }
+}
+
+bool core::tlb_lookup(u64 vsid, u64 ea, u32 shift, bool fetch, tlb_hit &hit) {
     const u64 offset = ea & 0x0fffffffull;
     const u8 lpid = shared->lpidr & 31;
     const auto matches = [&](u32 slot) {
@@ -220,6 +250,7 @@ void core::tlb_miss_hint(u64 vsid, u64 ea, u32 shift) {
 // entry of the congruence class RB 44:51 (the PPE has no tlbia: software clears the TLB with 256
 // of these). L = 1 also clears the ERATs, which are not modelled: every access is translated afresh.
 void core::tlb_invalidate(u64 rb, bool large, bool local) {
+    const tlb_writer writer(shared->tlb_sync);
     if ((rb >> 11) & 1) {
         const u32 base = static_cast<u32>((rb >> 12) & 0xff) * TLB_WAYS;
         for (u32 way = 0; way < TLB_WAYS; ++way) tlb_drop(base + way);
