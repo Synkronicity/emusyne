@@ -1,6 +1,7 @@
 // Android's diagnostics in the app's log (app_trace.h): steps, beats, a stopped thread's stack, a fatal signal's.
 #if defined(__ANDROID__)
 #include "app_trace.h"
+#include "helpers/waiting_in.h"
 
 #include <atomic>
 #include <cstdarg>
@@ -8,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <mutex>
 #include <pthread.h>
 #include <signal.h>
@@ -68,13 +70,48 @@ _Unwind_Reason_Code unwind_frame(_Unwind_Context *context, void *count) {
     return ++*static_cast<int *>(count) < 40 ? _URC_NO_REASON : _URC_END_OF_STACK;
 }
 
+// A word read through a pipe: an address that is not readable fails the write (EFAULT) instead of faulting.
+int probe[2] = {-1, -1};
+
+bool read_word(uintptr_t at, uintptr_t &value) {
+    if (probe[1] < 0 || write(probe[1], reinterpret_cast<const void *>(at), sizeof value) != sizeof value) return false;
+    return read(probe[0], &value, sizeof value) == sizeof value;
+}
+
+// The frame records (x29 the record, [x29] the caller's, [x29 + 8] the return address): they go on through
+// code without unwind tables (a driver built without them) where _Unwind_Backtrace stops.
+void put_frame_chain(const ucontext_t *uc) {
+    put("  frame records:\n");
+    uintptr_t fp = static_cast<uintptr_t>(uc->uc_mcontext.regs[29]);
+    for (int n = 0; n < 48 && fp && !(fp & 7); n++) {
+        uintptr_t caller = 0, lr = 0;
+        if (!read_word(fp, caller) || !read_word(fp + 8, lr)) break;
+        // Above the address (48 bits, or 39 on some kernels): a pointer's tag or authentication code.
+        uintptr_t pc = lr & ((uintptr_t{1} << 48) - 1);
+        Dl_info info{};
+        if (!dladdr(reinterpret_cast<void *>(pc), &info)) {
+            const uintptr_t narrow = lr & ((uintptr_t{1} << 39) - 1);
+            if (dladdr(reinterpret_cast<void *>(narrow), &info)) pc = narrow;
+        }
+        put_frame(pc);
+        if (caller <= fp) break;
+        fp = caller;
+    }
+}
+
 void put_stack(const ucontext_t *uc) {
+    if (jsm::waiting_in) {
+        put("  waiting in: ");
+        put(jsm::waiting_in);
+        put("\n");
+    }
     put("  pc, lr:\n");
     put_frame(static_cast<uintptr_t>(uc->uc_mcontext.pc));
     put_frame(static_cast<uintptr_t>(uc->uc_mcontext.regs[30]));
     put("  stack:\n");
     int count = 0;
     _Unwind_Backtrace(unwind_frame, &count);
+    put_frame_chain(uc);
 }
 
 void on_fatal_signal(int signal, siginfo_t *info, void *context) {
@@ -132,7 +169,7 @@ void watch() {
 
         if (emu_running.load() && emu_inside.load()) {
             const uint64_t work = emu_works.load(), began = emu_work_began_ms.load();
-            if (now - began >= 3000 && (emu_said_for != work || now - emu_said_at >= 10000)) {
+            if (began <= now && now - began >= 3000 && (emu_said_for != work || now - emu_said_at >= 10000)) {
                 say_stack(emu_thread.load(), "the emulation thread's frame", static_cast<double>(now - began) / 1000.0);
                 emu_said_for = work;
                 emu_said_at = now;
@@ -159,6 +196,7 @@ namespace app_trace {
 void start(int fd) {
     if (log_fd >= 0 || fd < 0) return;
     log_fd = fd;
+    if (pipe2(probe, O_CLOEXEC | O_NONBLOCK) != 0) probe[0] = probe[1] = -1;
     struct sigaction action{};
     action.sa_sigaction = on_fatal_signal;
     action.sa_flags = SA_SIGINFO | SA_ONSTACK;

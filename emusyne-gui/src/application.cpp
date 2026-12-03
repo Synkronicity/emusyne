@@ -73,6 +73,7 @@ extern char **environ;
 #include <SDL3/SDL_vulkan.h>
 #include "render/vk_context.h"
 #include "app_trace.h"
+#include "helpers/waiting_in.h"
 #include "render/vk_driver_info.h"
 #include "render/vk_external_memory.h"
 #include "vma/vk_mem_alloc.h"
@@ -4200,6 +4201,7 @@ void imgui_emusyne_app::gui_mt_start()
         if (xbox_host_renderer && (xbox_host_renderer_core != fsys->sys || !draws)) retire_xbox_host_renderer();
         if (!xbox_host_renderer && draws) {
             app_trace::mark("the Xbox renderer is being made");
+            jsm::waiting w("making the Xbox renderer");
             xbox_host_renderer = new NVxx_host_renderer();
         }
         xbox_host_renderer_core = draws ? fsys->sys : nullptr;
@@ -17384,8 +17386,14 @@ static int vulkan_main(imgui_emusyne_app &app) {
         }
 #endif
         const u64 began = SDL_GetTicksNS();
-        vkWaitForFences(vk.device, 1, &in_flight[frame], VK_TRUE, UINT64_MAX);
-        acq = vkAcquireNextImageKHR(vk.device, vk.swapchain, UINT64_MAX, img_avail[frame], VK_NULL_HANDLE, &img);
+        {
+            jsm::waiting w("the window's last frame on this slot (vkWaitForFences)");
+            vkWaitForFences(vk.device, 1, &in_flight[frame], VK_TRUE, UINT64_MAX);
+        }
+        {
+            jsm::waiting w("the window's next image (vkAcquireNextImageKHR)");
+            acq = vkAcquireNextImageKHR(vk.device, vk.swapchain, UINT64_MAX, img_avail[frame], VK_NULL_HANDLE, &img);
+        }
         have_image = acq >= VK_SUCCESS;
         if (have_image) {
             VkCommandBuffer cb = clears[frame];
@@ -17408,6 +17416,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
             VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
             si.waitSemaphoreCount = 1; si.pWaitSemaphores = &img_avail[frame]; si.pWaitDstStageMask = &wait_stage;
             si.commandBufferCount = 1; si.pCommandBuffers = &cb;
+            jsm::waiting w("the window's clear (vkQueueSubmit)");
             vkQueueSubmit(vk.queue, 1, &si, VK_NULL_HANDLE);
         }
         g_present_ns += SDL_GetTicksNS() - began;
@@ -17442,6 +17451,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
                             ? refresh_after(frame_work_ns + 500'000 + present_lead_ns) : 0;
         if (paced_refresh) {
             const u64 start_lead_ns = frame_work_ns + gpu_margin_ns + present_lead_ns;
+            jsm::waiting w("the Xbox's next display frame (paced)");
             app.wait_xbox_display(before_refresh(paced_refresh, start_lead_ns + refresh_period_ns()),
                                   before_refresh(paced_refresh, start_lead_ns));
         }
@@ -17452,6 +17462,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
         // refresh's time regardless: the window still takes input and shows its own UI.
         if (!paced_refresh && have_image && app.follows_xbox_frames()) {
             const auto now = std::chrono::steady_clock::now();
+            jsm::waiting w("the Xbox's next display frame");
             app.wait_xbox_display(frames_seen_at, now + std::chrono::milliseconds(16));
         }
         frames_seen_at = std::chrono::steady_clock::now();
@@ -17673,7 +17684,10 @@ static int vulkan_main(imgui_emusyne_app &app) {
         VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
         si.commandBufferCount = 1; si.pCommandBuffers = &cb;
         if (!paced_refresh) { si.signalSemaphoreCount = 1; si.pSignalSemaphores = &render_done[img]; }
-        vkQueueSubmit(vk.queue, 1, &si, in_flight[frame]);
+        {
+            jsm::waiting w("the window's frame (vkQueueSubmit)");
+            vkQueueSubmit(vk.queue, 1, &si, in_flight[frame]);
+        }
         if (shooting) {
             vkWaitForFences(vk.device, 1, &in_flight[frame], VK_TRUE, UINT64_MAX);
             write_window_shot(vk, shot, ui.shot());
@@ -17709,7 +17723,11 @@ static int vulkan_main(imgui_emusyne_app &app) {
             present_times.swapchainCount = 1; present_times.pTimes = &present_time;
             pi.pNext = &present_times;
         }
-        VkResult pres = vkQueuePresentKHR(vk.queue, &pi);
+        VkResult pres;
+        {
+            jsm::waiting w("the window's present (vkQueuePresentKHR)");
+            pres = vkQueuePresentKHR(vk.queue, &pi);
+        }
         const u64 presented = SDL_GetTicksNS();
         g_display_cycle_ns.store(vk.display_cycle_ns(), std::memory_order_relaxed);
         if (present_log) {

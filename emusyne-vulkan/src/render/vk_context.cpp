@@ -10,6 +10,7 @@
 #endif
 #include "helpers/console_diagnostics.h"
 #include "helpers/test_env.h"
+#include "helpers/waiting_in.h"
 
 #ifdef JSM_VULKAN
 #include <algorithm>
@@ -554,6 +555,7 @@ bool vk_context::apply_present() {
 }
 
 bool vk_context::recreate_swapchain() {
+    jsm::waiting waiting("making the window's swapchain");
     i32 w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window, &w, &h);
     if (w <= 0 || h <= 0) return false;
@@ -628,6 +630,7 @@ bool vk_context::recreate_swapchain() {
         vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCreateImageView(device, &vi, nullptr, &swapchain_views[i]);
     }
+    printf("vk: the window's swapchain: %ux%u, %u images\n", ext.width, ext.height, in);
     return true;
 }
 
@@ -639,6 +642,7 @@ bool vk_context::follow_window_size() {
 
 bool vk_context::recreate_surface() {
     if (!window) return false;
+    jsm::waiting waiting("making the window's surface");
     vkDeviceWaitIdle(device);
     destroy_swapchain();
     if (swapchain) { vkDestroySwapchainKHR(device, swapchain, nullptr); swapchain = VK_NULL_HANDLE; }

@@ -1,4 +1,5 @@
 #include "render/vk_bridge_present.h"
+#include "helpers/waiting_in.h"
 #if defined(VK_NO_PROTOTYPES) && defined(__ANDROID__)
 #include <android/hardware_buffer.h>
 #include <dlfcn.h>
@@ -9,6 +10,9 @@
 
 namespace {
 constexpr uint32_t slots_count = 3;
+
+// The next blocking step under a jsm::waiting already in scope, which restores what was there before it.
+void waiting_in_now(const char *what) { jsm::waiting_in = what; }
 
 // The platform driver's commands, for the device that shows the frames.
 #define SYSTEM_COMMANDS(X) X(vkCreateInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceQueueFamilyProperties) \
@@ -65,6 +69,7 @@ struct swapchain {
     uint32_t next{}, slot_next{};
     slot slots[slots_count];
     VkResult status{VK_SUCCESS};
+    bool retired{};   // an old swapchain a new one replaced: its images are gone, the app destroys it
 };
 
 struct chosen_driver {
@@ -152,6 +157,7 @@ uint32_t memory_type(VkPhysicalDevice phys, uint32_t bits, VkMemoryPropertyFlags
 }
 
 void drop_slot(slot &s) {
+    jsm::waiting waiting("the bridge: a shown frame's end, before its slot goes (system vkWaitForFences)");
     if (s.busy) sys.vkWaitForFences(sys.device, 1, &s.done, VK_TRUE, UINT64_MAX);
     if (s.linear) vkDestroyImage(drv.device, s.linear, nullptr);
     if (s.linear_memory) vkFreeMemory(drv.device, s.linear_memory, nullptr);
@@ -254,8 +260,11 @@ bool make_slot(slot &s, uint32_t width, uint32_t height, uint32_t stride) {
     return true;
 }
 
-void drop_swapchain(swapchain *chain) {
-    if (!chain) return;
+// A swapchain's images and slots go (a new one takes the slots' place); the app still holds, and destroys, the
+// swapchain itself, as Vulkan's oldSwapchain is.
+void retire_swapchain(swapchain *chain) {
+    if (!chain || chain->retired) return;
+    jsm::waiting waiting("the bridge: an old swapchain's work done (vkDeviceWaitIdle)");
     vkDeviceWaitIdle(drv.device);
     sys.vkDeviceWaitIdle(sys.device);
     for (slot &s : chain->slots) {
@@ -272,6 +281,15 @@ void drop_swapchain(swapchain *chain) {
         vkFreeMemory(drv.device, chain->memory[i], nullptr);
         vkDestroyFence(drv.device, chain->copied[i], nullptr);
     }
+    chain->images.clear();
+    chain->memory.clear();
+    chain->copied.clear();
+    chain->retired = true;
+    chain->status = VK_ERROR_OUT_OF_DATE_KHR;
+}
+
+void drop_swapchain(swapchain *chain) {
+    retire_swapchain(chain);
     delete chain;
 }
 
@@ -338,7 +356,7 @@ VKAPI_ATTR VkResult VKAPI_CALL surface_present_modes(VkPhysicalDevice, VkSurface
 VKAPI_ATTR VkResult VKAPI_CALL create_swapchain(VkDevice, const VkSwapchainCreateInfoKHR *info, const VkAllocationCallbacks *,
                                                 VkSwapchainKHR *made) {
     if (!sys.surface) return VK_ERROR_SURFACE_LOST_KHR;
-    drop_swapchain(reinterpret_cast<swapchain *>(info->oldSwapchain));
+    retire_swapchain(reinterpret_cast<swapchain *>(info->oldSwapchain));
     VkSurfaceCapabilitiesKHR caps{};
     sys.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(sys.phys, sys.surface, &caps);
     const VkExtent2D extent = info->imageExtent;
@@ -459,6 +477,7 @@ VKAPI_ATTR VkResult VKAPI_CALL acquire_image(VkDevice, VkSwapchainKHR handle, ui
     swapchain *chain = reinterpret_cast<swapchain *>(handle);
     if (chain->status < 0) return chain->status;
     const uint32_t i = chain->next;
+    jsm::waiting waiting("the bridge: an image's last copy out (vkWaitForFences)");
     const VkResult waited = vkWaitForFences(drv.device, 1, &chain->copied[i], VK_TRUE, timeout);
     if (waited != VK_SUCCESS) return waited == VK_TIMEOUT ? VK_NOT_READY : waited;
     chain->next = (i + 1) % static_cast<uint32_t>(chain->images.size());
@@ -466,6 +485,7 @@ VKAPI_ATTR VkResult VKAPI_CALL acquire_image(VkDevice, VkSwapchainKHR handle, ui
     si.signalSemaphoreCount = semaphore ? 1u : 0u;
     si.pSignalSemaphores = &semaphore;
     if (semaphore || fence) {
+        waiting_in_now("the bridge: the acquired image's signal (vkQueueSubmit)");
         const VkResult signalled = vkQueueSubmit(drv.queue, 1, &si, fence);
         if (signalled != VK_SUCCESS) return signalled;
     }
@@ -492,8 +512,14 @@ VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue, const VkPresentInfoKHR *info) {
     for (uint32_t n = 0; n < info->swapchainCount; ++n) {
         swapchain *chain = reinterpret_cast<swapchain *>(info->pSwapchains[n]);
         const uint32_t i = info->pImageIndices[n];
+        if (chain->retired || i >= chain->images.size()) {
+            if (info->pResults) info->pResults[n] = VK_ERROR_OUT_OF_DATE_KHR;
+            result = VK_ERROR_OUT_OF_DATE_KHR;
+            continue;
+        }
         slot &s = chain->slots[chain->slot_next];
         chain->slot_next = (chain->slot_next + 1) % slots_count;
+        jsm::waiting waiting("the bridge: a slot's last show (system vkWaitForFences)");
         if (s.busy) {
             sys.vkWaitForFences(sys.device, 1, &s.done, VK_TRUE, UINT64_MAX);
             sys.vkResetFences(sys.device, 1, &s.done);
@@ -533,12 +559,14 @@ VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue, const VkPresentInfoKHR *info) {
         si.pCommandBuffers = &copy;
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &drv.exported;
+        waiting_in_now("the bridge: the copy out (vkQueueSubmit)");
         vkResetFences(drv.device, 1, &chain->copied[i]);
         VkResult step = vkQueueSubmit(drv.queue, 1, &si, chain->copied[i]);
         int fd = -1;
         VkSemaphoreGetFdInfoKHR get{VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR};
         get.semaphore = drv.exported;
         get.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+        waiting_in_now("the bridge: the copy's sync fd (vkGetSemaphoreFdKHR)");
         if (step == VK_SUCCESS) step = drv.semaphore_fd(drv.device, &get, &fd);
         if (step != VK_SUCCESS) {
             result = step;
@@ -547,6 +575,7 @@ VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue, const VkPresentInfoKHR *info) {
 
         // The system driver: wait for that copy, the buffer into its swapchain, shown.
         uint32_t shown_index = 0;
+        waiting_in_now("the bridge: the system swapchain's next image (system vkAcquireNextImageKHR)");
         step = sys.vkAcquireNextImageKHR(sys.device, sys.swapchain, UINT64_MAX, s.acquired, VK_NULL_HANDLE, &shown_index);
         if (step < 0) {
             if (fd >= 0) close(fd);
@@ -562,6 +591,7 @@ VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue, const VkPresentInfoKHR *info) {
         const bool waits_on_fd = sys.vkImportSemaphoreFdKHR(sys.device, &import) == VK_SUCCESS;
         if (!waits_on_fd) {   // the copy is waited for here instead
             close(fd);
+            waiting_in_now("the bridge: the copy out, without a sync fd (vkWaitForFences)");
             vkWaitForFences(drv.device, 1, &chain->copied[i], VK_TRUE, UINT64_MAX);
         }
         const VkCommandBuffer show = s.commands;
@@ -597,6 +627,7 @@ VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue, const VkPresentInfoKHR *info) {
         shown.pCommandBuffers = &show;
         shown.signalSemaphoreCount = 1;
         shown.pSignalSemaphores = &s.shown;
+        waiting_in_now("the bridge: the show (system vkQueueSubmit)");
         step = sys.vkQueueSubmit(sys.queue, 1, &shown, s.done);
         if (step != VK_SUCCESS) {
             result = step;
@@ -609,6 +640,7 @@ VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue, const VkPresentInfoKHR *info) {
         real.swapchainCount = 1;
         real.pSwapchains = &sys.swapchain;
         real.pImageIndices = &shown_index;
+        waiting_in_now("the bridge: the system driver's present (system vkQueuePresentKHR)");
         step = sys.vkQueuePresentKHR(sys.queue, &real);
         if (step == VK_ERROR_OUT_OF_DATE_KHR || step == VK_ERROR_SURFACE_LOST_KHR) chain->status = step;
         if (info->pResults) info->pResults[n] = step;
