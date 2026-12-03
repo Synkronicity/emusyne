@@ -32,7 +32,7 @@ private:
         std::vector<XBOX360::XENOS::ram_store> stores;
     };
     static u64 flush_hook(void *context, std::vector<XBOX360::XENOS::render_command> &commands);
-    static bool settle_hook(void *context, u64 job, std::vector<XBOX360::XENOS::ram_store> &stores, char *why, size_t why_size);
+    static bool settle_hook(void *context, u64 job, u8 *ram, u64 ram_size, char *why, size_t why_size);
     void host(int (*fn)(void *), void *context);
 
     XBOX360::XENOS::core *cp{};

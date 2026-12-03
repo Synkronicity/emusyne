@@ -34,7 +34,8 @@ constexpr u32 RB_SURFACE_INFO = 0x2000, RB_COLOR_INFO = 0x2001, RB_DEPTH_INFO = 
               RB_COLOR_MASK = 0x2104, PA_CL_VPORT_XSCALE = 0x210f, SQ_PROGRAM_CNTL = 0x2180, RB_DEPTHCONTROL = 0x2200,
               RB_BLENDCONTROL0 = 0x2201, RB_COLORCONTROL = 0x2202, PA_CL_CLIP_CNTL = 0x2204, PA_SU_SC_MODE_CNTL = 0x2205,
               PA_CL_VTE_CNTL = 0x2206, RB_MODECONTROL = 0x2208, PA_SU_VTX_CNTL = 0x2302, RB_COPY_CONTROL = 0x2318,
-              RB_COPY_DEST_BASE = 0x2319, RB_COPY_DEST_PITCH = 0x231a, RB_COPY_DEST_INFO = 0x231b;
+              RB_COPY_DEST_BASE = 0x2319, RB_COPY_DEST_PITCH = 0x231a, RB_COPY_DEST_INFO = 0x231b, RB_DEPTH_CLEAR = 0x231d,
+              RB_COLOR_CLEAR = 0x231e, VGT_MULTI_PRIM_IB_RESET_INDX = 0x2105, RB_ALPHA_REF = 0x210e;
 } // namespace CTX
 
 // Guest memory a command reads, copied when it is recorded.
@@ -59,9 +60,18 @@ struct render_command {
     std::vector<memory_copy> memory;
     std::array<i32, 96> vertices{};
     std::array<i32, 32> textures{};
+    // Indices from memory (the initiator's source 0): their copy in `memory` (-1: generated), 32
+    // bits each or 16, and their endian swap (VGT_DMA_SIZE bits 30-31).
+    i32 indices{-1};
+    bool index_32{};
+    u32 index_endian{};
     // A resolve: the rectangle of the render target it copies (whole pixels), and the destination's
     // memory as it was (memory[0]), which the renderer writes the rectangle into.
     u32 rect_x{}, rect_y{}, rect_w{}, rect_h{};
+    // A resolve's copy (copy command 3 makes none), and its clears of the rectangle afterwards:
+    // colour (RB_COLOR_CLEAR, the target's own bits) and depth and stencil (RB_DEPTH_CLEAR, D24S8:
+    // depth in bits 8-31, stencil in 0-7), as Xenia's resolve clears write them.
+    bool copy{true}, clear_color{}, clear_depth{};
 };
 
 // Bytes for guest RAM, as the GPU's bus writes them (the destination's endian swap applied).
@@ -75,14 +85,17 @@ struct renderer_port {
     void *context{};
     // The recorded commands handed over (taken from the vector): the job's number.
     u64 (*flush)(void *context, std::vector<render_command> &commands){};
-    // Waits for a job; its resolves' bytes for RAM. False with `why` where the renderer failed.
-    bool (*settle)(void *context, u64 job, std::vector<ram_store> &stores, char *why, size_t why_size){};
+    // Waits for a job and writes its resolves' bytes into RAM (on the renderer's side: nothing it
+    // allocates reaches the machine's thread, which on EL1 cannot free it). False with `why`
+    // where the renderer failed.
+    bool (*settle)(void *context, u64 job, u8 *ram, u64 ram_size, char *why, size_t why_size){};
 };
 
 // Records the draw or resolve the register file describes (RB_MODECONTROL). `recorded` false where
 // it has no effect (no colour written, no depth or stencil). False with `why` where the machine stops.
+// dma_base and dma_size: VGT_DMA_BASE and VGT_DMA_SIZE, for indices from memory.
 bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr<const shader> &vs,
-             const std::shared_ptr<const shader> &ps, u32 initiator, render_command &out, bool &recorded, char *why,
-             size_t why_size);
+             const std::shared_ptr<const shader> &ps, u32 initiator, u32 dma_base, u32 dma_size, render_command &out,
+             bool &recorded, char *why, size_t why_size);
 
 } // namespace XBOX360::XENOS

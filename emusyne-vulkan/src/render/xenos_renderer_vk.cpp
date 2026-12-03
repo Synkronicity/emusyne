@@ -24,9 +24,11 @@ namespace X = XBOX360::XENOS;
 namespace CTX = XBOX360::XENOS::CTX;
 
 constexpr VkFormat TARGET_FORMAT = VK_FORMAT_R8G8B8A8_UNORM;
-// xenos_ops.glsl's constants block: alu[512] vec4, fetch[192], vertex_base[96], texture_binding[32].
+// xenos_ops.glsl's constants block: alu[512] vec4, fetch[192], vertex_base[96], texture_binding[32],
+// the alpha test and its reference.
 constexpr u32 ALU_BYTES = 512 * 16, FETCH_AT = ALU_BYTES, VERTEX_BASE_AT = FETCH_AT + 192 * 4,
-              TEXTURE_BINDING_AT = VERTEX_BASE_AT + 96 * 4, CONSTANT_BYTES = TEXTURE_BINDING_AT + 32 * 4;
+              TEXTURE_BINDING_AT = VERTEX_BASE_AT + 96 * 4, ALPHA_AT = TEXTURE_BINDING_AT + 32 * 4,
+              CONSTANT_BYTES = ALPHA_AT + 16;
 constexpr u32 TEXTURE_BINDINGS = 16, MAX_COMMANDS = 256;
 
 struct push_block {
@@ -426,8 +428,12 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, VkShaderModule v
     const u32 prim = c.initiator & 0x3f, mode = c.reg(CTX::PA_SU_SC_MODE_CNTL) & 7, blend = c.reg(CTX::RB_BLENDCONTROL0),
               mask = c.reg(CTX::RB_COLOR_MASK) & 0xf, depth = c.reg(CTX::RB_DEPTHCONTROL) & 0xfffff,
               msaa = (c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3;
+    // Primitive restart: indices from memory, PA_SU_SC_MODE_CNTL's multi_prim_ib_ena (bit 21), a
+    // strip or fan (Vulkan restarts no lists).
+    const bool restart = c.indices >= 0 && ((c.reg(CTX::PA_SU_SC_MODE_CNTL) >> 21) & 1) && (prim == 3 || prim == 5 || prim == 6);
     u64 key = 0xcbf29ce484222325ull;
-    for (u64 v : {reinterpret_cast<u64>(vs), reinterpret_cast<u64>(ps), u64{prim}, u64{mode}, u64{blend}, u64{mask}, u64{depth}, u64{msaa}})
+    for (u64 v : {reinterpret_cast<u64>(vs), reinterpret_cast<u64>(ps), u64{prim}, u64{mode}, u64{blend}, u64{mask}, u64{depth}, u64{msaa},
+                  u64{restart}})
         key = mix(key, v);
     if (const auto found = pipelines.find(key); found != pipelines.end()) return found->second;
 
@@ -438,6 +444,7 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, VkShaderModule v
     VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     // A rectangle list is drawn as two triangles a rectangle (xenos.vert).
     assembly.topology = prim == 8 ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : topology(prim);
+    assembly.primitiveRestartEnable = restart;
     VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
     viewport.viewportCount = viewport.scissorCount = 1;
     // PA_SU_SC_MODE_CNTL: bit 0 culls front faces, bit 1 back faces; bit 2 front faces are clockwise.
@@ -640,6 +647,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 vkCmdEndRenderPass(cb);
                 current = VK_NULL_HANDLE;
             }
+            if (!c.copy) goto clears;
+            {
             pending_resolve r{n, {}};
             if (!make_buffer(VkDeviceSize{c.rect_w} * c.rect_h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, r.readback))
                 return fail("xenos renderer: a resolve's readback buffer could not be made");
@@ -680,6 +689,41 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                           VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
             resolves.push_back(r);
+            }
+        clears:
+            if (c.clear_color || c.clear_depth) {
+                // The rectangle cleared afterwards, in a pass of its own: the targets' raw bits,
+                // R in the colour's low byte; D24S8's depth in bits 8-31, stencil 0-7.
+                VkExtent2D extent{};
+                const VkFramebuffer fb = framebuffer_for(*t, *zt, extent, error);
+                if (!fb) return fail("xenos renderer: a framebuffer");
+                VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+                rbi.renderPass = passes[(c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3];
+                rbi.framebuffer = fb;
+                rbi.renderArea = {{0, 0}, extent};
+                vkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+                VkClearAttachment clears[2]{};
+                u32 count = 0;
+                if (c.clear_color) {
+                    const u32 v = c.reg(CTX::RB_COLOR_CLEAR);
+                    clears[count].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                    clears[count].colorAttachment = 0;
+                    for (u32 i = 0; i < 4; ++i) clears[count].clearValue.color.float32[i] = static_cast<float>((v >> (8 * i)) & 0xff) / 255.0f;
+                    ++count;
+                }
+                if (c.clear_depth) {
+                    const u32 v = c.reg(CTX::RB_DEPTH_CLEAR);
+                    clears[count].aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+                    clears[count].clearValue.depthStencil = {static_cast<float>(v >> 8) / 16777215.0f, v & 0xff};
+                    ++count;
+                }
+                const VkClearRect rect{{{static_cast<i32>(c.rect_x), static_cast<i32>(c.rect_y)},
+                                        {std::min(c.rect_w, extent.width - std::min(c.rect_x, extent.width)),
+                                         std::min(c.rect_h, extent.height - std::min(c.rect_y, extent.height))}},
+                                       0, 1};
+                if (rect.rect.extent.width && rect.rect.extent.height) vkCmdClearAttachments(cb, count, clears, 1, &rect);
+                vkCmdEndRenderPass(cb);
+            }
             continue;
         }
 
@@ -721,6 +765,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         std::memcpy(k + FETCH_AT, c.fetch.data(), 192 * 4);
         std::memcpy(k + VERTEX_BASE_AT, vertex_base.data(), 96 * 4);
         std::memcpy(k + TEXTURE_BINDING_AT, textures[n].binding.data(), 32 * 4);
+        const u32 alpha[2] = {c.reg(CTX::RB_COLORCONTROL) & 0xf, c.reg(CTX::RB_ALPHA_REF)};
+        std::memcpy(k + ALPHA_AT, alpha, sizeof alpha);
         vmaFlushAllocation(vk->allocator, constants.allocation, 0, VK_WHOLE_SIZE);
 
         VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -804,10 +850,43 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         y1 = std::clamp(y1, y0, static_cast<i32>(extent.height));
         const VkRect2D scissor{{x0, y0}, {static_cast<u32>(x1 - x0), static_cast<u32>(y1 - y0)}};
         vkCmdSetScissor(cb, 0, 1, &scissor);
-        // Generated indices: VGT_INDX_OFFSET and up (xenos.vert adds it); a rectangle's three
-        // vertices drawn as six.
         const u32 count = c.initiator >> 16;
-        vkCmdDraw(cb, rectangles ? count / 3 * 6 : count, 1, 0, 0);
+        if (c.indices >= 0) {
+            // Indices from memory, swapped as VGT_DMA_SIZE says, 24 bits used; VGT_INDX_OFFSET is
+            // added in xenos.vert. The reset index (VGT_MULTI_PRIM_IB_RESET_INDX, compared as
+            // stored) restarts the strip where enabled: Vulkan's all-ones index.
+            const auto &bytes = c.memory[static_cast<size_t>(c.indices)].bytes;
+            buffer indices;
+            if (!make_buffer(VkDeviceSize{count} * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, indices))
+                return fail("xenos renderer: a draw's index buffer could not be made");
+            made.buffers.push_back(indices);
+            const bool restart = ((c.reg(CTX::PA_SU_SC_MODE_CNTL) >> 21) & 1) != 0;
+            const u32 reset = c.reg(CTX::VGT_MULTI_PRIM_IB_RESET_INDX) & 0xffffff;
+            auto *out = static_cast<u32 *>(indices.mapped);
+            for (u32 i = 0; i < count; ++i) {
+                u32 v = 0;
+                if (c.index_32) {
+                    std::memcpy(&v, bytes.data() + 4 * i, 4);
+                    v = gpu_swap(v, c.index_endian);
+                } else {
+                    // A 16-bit index is half of the 32-bit word the swap applies to (8-in-32 moves
+                    // the halves too): the low half after the swap is the first.
+                    u32 w = 0;
+                    std::memcpy(&w, bytes.data() + 4 * (i / 2), std::min<size_t>(4, bytes.size() - 4 * (i / 2)));
+                    w = gpu_swap(w, c.index_endian);
+                    v = (i & 1) ? w >> 16 : w & 0xffff;
+                }
+                v &= 0xffffff;
+                out[i] = restart && v == reset ? 0xffffffffu : v;
+            }
+            vmaFlushAllocation(vk->allocator, indices.allocation, 0, VK_WHOLE_SIZE);
+            vkCmdBindIndexBuffer(cb, indices.handle, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexed(cb, count, 1, 0, 0, 0);
+        } else {
+            // Generated indices: VGT_INDX_OFFSET and up (xenos.vert adds it); a rectangle's three
+            // vertices drawn as six.
+            vkCmdDraw(cb, rectangles ? count / 3 * 6 : count, 1, 0, 0);
+        }
     }
     if (current) vkCmdEndRenderPass(cb);
     vkEndCommandBuffer(cb);
@@ -838,7 +917,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 u32 v = pixels[y * c.rect_w + x];
                 if (swap_red_blue) v = (v & 0xff00ff00u) | ((v & 0xffu) << 16) | ((v >> 16) & 0xffu);
                 v = gpu_swap(v, info & 7);
-                const size_t at = 4 * size_t{X::tiled_offset_2d(x, y, pitch, 2)};
+                // The destination at the rectangle's own place (Xenia's rule).
+                const size_t at = 4 * size_t{X::tiled_offset_2d(c.rect_x + x, c.rect_y + y, pitch, 2)};
                 if (at + 4 <= dest.bytes.size()) std::memcpy(dest.bytes.data() + at, &v, 4);
             }
         stores.push_back({dest.address, std::move(dest.bytes)});

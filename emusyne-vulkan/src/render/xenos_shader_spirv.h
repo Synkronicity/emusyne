@@ -19,9 +19,13 @@ public:
 
 private:
     enum function : u32 {
-        constant, absolute, saturate, vertex_fetch, texture_2d, interpolator, generated, splat, saturate_scalar,
+        constant, absolute, saturate, vertex_fetch, texture_2d, interpolator, generated, splat, saturate_scalar, pick,
+        pick_scalar,
         vector_first, scalar_first = vector_first + XBOX360::XENOS::UCODE::V_COUNT,
-        functions = scalar_first + XBOX360::XENOS::UCODE::S_COUNT
+        // p0 after each predicate-setting operation, by its opcode.
+        vector_predicate_first = scalar_first + XBOX360::XENOS::UCODE::S_COUNT,
+        scalar_predicate_first = vector_predicate_first + XBOX360::XENOS::UCODE::V_COUNT,
+        functions = scalar_predicate_first + XBOX360::XENOS::UCODE::S_COUNT
     };
     bool pixel{};
     std::span<const u32> skeleton;

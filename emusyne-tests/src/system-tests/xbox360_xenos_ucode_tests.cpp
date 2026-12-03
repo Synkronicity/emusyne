@@ -81,7 +81,8 @@ int main() {
     scalar[9] = (35u << 26) | (0x0f << 16);
     check(!U::parse(scalar, true, p, why, sizeof why), "a kill refused");
     check(U::scalar_operands(0) == 2 && U::scalar_operands(1) == 1 && U::scalar_operands(19) == 1 && U::scalar_operands(23) == -1 &&
-              U::scalar_operands(25) == 2 && U::scalar_operands(26) == 1 && U::scalar_operands(27) == -1 && U::scalar_operands(39) == -1 &&
+              U::scalar_operands(25) == 2 && U::scalar_operands(26) == 1 && U::scalar_operands(27) == 1 && U::scalar_operands(33) == 0 &&
+              U::scalar_operands(39) == -1 &&
               U::scalar_operands(40) == 1 && U::scalar_operands(41) == -1 && U::scalar_operands(42) == 3 && U::scalar_operands(47) == 3 &&
               U::scalar_operands(49) == 1 && U::scalar_operands(50) == 0,
           "the scalar operations' operands, as Xenia's table");

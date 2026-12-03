@@ -25,6 +25,10 @@ constexpr u32 COHER_SIZE_HOST = 0xa2f, COHER_BASE_HOST = 0xa30, COHER_STATUS_HOS
 constexpr u32 FB_START = 0xa00, FB_SIZE = 0xa01, PG_START = 0xa02, PG_SIZE = 0xa03, WRITEBACK_START = 0xa04,
               WRITEBACK_SIZE = 0xa05;
 constexpr u32 VGT_EVENT_INITIATOR = 0x21f9;
+// The CP's interrupts to the CPUs (Xenia's register table names): the INTERRUPT packet's CPU mask
+// pending in CP_CPU_INT_STATUS until CP_CPU_INT_ACK clears it; MASTER_INT_SIGNAL, which blocks
+// have a graphics interrupt pending.
+constexpr u32 MASTER_INT_SIGNAL = 0x3b7, CP_CPU_INT_CNTL = 0x45c, CP_CPU_INT_STATUS = 0x45d, CP_CPU_INT_ACK = 0x45e;
 
 // The display controller's block (+0x6000-0x65FF in BAR0).
 constexpr u32 DISPLAY_FIRST = 0x1800, DISPLAY_END = 0x1980;

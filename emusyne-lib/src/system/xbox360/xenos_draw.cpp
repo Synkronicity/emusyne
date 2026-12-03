@@ -15,7 +15,7 @@ namespace {
 // RB_MODECONTROL's EDRAM modes (Xenia's ModeControl).
 constexpr u32 MODE_COLOR_DEPTH = 4, MODE_COPY = 6;
 // VGT_DRAW_INITIATOR: the primitive (bits 0-5), where indices come from (6-7: 2 generated).
-constexpr u32 SOURCE_AUTO_INDEX = 2;
+constexpr u32 SOURCE_DMA = 0, SOURCE_AUTO_INDEX = 2;
 // Vertex formats (Xenia's VertexFormat) the renderer fetches.
 constexpr u32 VF_8_8_8_8 = 6, VF_32_FLOAT = 36, VF_32_32_FLOAT = 37, VF_32_32_32_32_FLOAT = 38, VF_32_32_32_FLOAT = 57;
 // Texture formats (Xenia's TextureFormat).
@@ -131,7 +131,7 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
     if (color_mask & 0xfff0) return fail(why, why_size, "drawing to render targets 1-3", color_mask);
     // Depth and stencil (RB_DEPTHCONTROL): the back faces' own stencil is not modelled yet.
     if ((depth & 1) && (depth & 0x80)) return fail(why, why_size, "the back faces' own stencil", depth);
-    if (out.reg(CTX::RB_COLORCONTROL) & 0x18) return fail(why, why_size, "the alpha test or alpha to mask", out.reg(CTX::RB_COLORCONTROL));
+    if (out.reg(CTX::RB_COLORCONTROL) & 0x10) return fail(why, why_size, "alpha to mask", out.reg(CTX::RB_COLORCONTROL));
     if ((out.reg(CTX::PA_SU_SC_MODE_CNTL) >> 3) & 3) return fail(why, why_size, "polygon modes", out.reg(CTX::PA_SU_SC_MODE_CNTL));
     if (out.reg(CTX::SQ_PROGRAM_CNTL) & (3u << 18)) return fail(why, why_size, "the pixel shader's generated parameters", out.reg(CTX::SQ_PROGRAM_CNTL));
     const u32 blend = out.reg(CTX::RB_BLENDCONTROL0);
@@ -152,32 +152,27 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
 }
 
 // A resolve: the rectangle is the corners its draw gives (a rectangle list of three vertices),
-// read from its vertex buffer as Xenia reads them: the first fetch's two floats.
+// read from its vertex buffer as Xenia reads them: the first fetch's two floats. It copies the
+// rectangle of render target 0 to memory (RB_COPY_CONTROL's copy command), then clears it in the
+// colour and depth targets where bits 8 and 9 say.
 bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &recorded, char *why, size_t why_size) {
     const u32 control = out.reg(CTX::RB_COPY_CONTROL), info = out.reg(CTX::RB_COPY_DEST_INFO);
     recorded = false;
-    if (control & 0x300) return fail(why, why_size, "a resolve's clears", control);
     // Copy command 3 (Xenia's kNull, which it does not define): no copy. The 1888 kernel's EDRAM
     // training issues one after filling 1600x1632 pixels, with its destination at physical 0, the
     // hypervisor's own memory, which a copy would overwrite (inferred).
-    if (((control >> 20) & 3) == 3) {
+    out.copy = ((control >> 20) & 3) != 3;
+    out.clear_color = (control >> 8) & 1;
+    out.clear_depth = (control >> 9) & 1;
+    if (!out.copy) {
         report_unmodelled("xenos draw", "a resolve's copy command 3 (null): no copy (inferred: its destination was RAM's start)");
-        return true;
+        if (!out.clear_color && !out.clear_depth) return true;
     }
     if (control & 7) return fail(why, why_size, "resolving a source other than render target 0", control);
-    // A multisampled target resolves its samples averaged (copy_sample_select 6, Xenia's k0123);
-    // one sample or a pair is not modelled yet.
-    if (((out.reg(CTX::RB_SURFACE_INFO) >> 16) & 3) && ((control >> 4) & 7) != 6)
-        return fail(why, why_size, "resolving one or two samples of a multisampled target", control);
-    if (((control >> 20) & 3) != 1) return fail(why, why_size, "a resolve's copy command other than convert", control);
-    if (info & 0x78) return fail(why, why_size, "a resolve into an array or slice", info);
-    if (((info >> 7) & 0x3f) != 6) return fail(why, why_size, "a resolve's format other than 8:8:8:8", info);
-    if ((info >> 13) & 0x1ff) return fail(why, why_size, "a resolve's number type or exponent bias", info);
-    if (((info >> 24) & 3) > 1) return fail(why, why_size, "a resolve's swap", info);
-    if ((info & 7) > 3) return fail(why, why_size, "a resolve's 64- or 128-bit endian swap", info);
+    if (out.clear_depth && ((out.reg(CTX::RB_DEPTH_INFO) >> 16) & 1))
+        return fail(why, why_size, "clearing a floating-point depth target (D24FS8)", out.reg(CTX::RB_DEPTH_INFO));
     if ((out.initiator & 0x3f) != 8 || (out.initiator >> 16) != 3)
         return fail(why, why_size, "a resolve drawn other than as one rectangle", out.initiator);
-    if (out.reg(CTX::PA_SC_WINDOW_OFFSET)) return fail(why, why_size, "a resolve with a window offset", out.reg(CTX::PA_SC_WINDOW_OFFSET));
     if (!target_known(out, why, why_size)) return false;
     const auto &steps = out.vs->program.steps;
     if (steps.empty() || steps[0].what != UCODE::step::kind::vertex_fetch || steps[0].vfetch.format != VF_32_32_FLOAT)
@@ -203,20 +198,71 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
     if (x0 < 0 || y0 < 0 || x0 != std::floor(x0) || y0 != std::floor(y0) || x1 != std::floor(x1) || y1 != std::floor(y1) || x1 <= x0 ||
         y1 <= y0)
         return fail(why, why_size, "a resolve rectangle not on whole pixels", std::bit_cast<u32>(lo[0]));
-    out.rect_x = static_cast<u32>(x0);
-    out.rect_y = static_cast<u32>(y0);
-    out.rect_w = static_cast<u32>(x1 - x0);
-    out.rect_h = static_cast<u32>(y1 - y0);
-    if (out.rect_x || out.rect_y) return fail(why, why_size, "a resolve rectangle away from the origin (where it lands has no source here)", out.rect_x << 16 | out.rect_y);
-    const u32 pitch = out.reg(CTX::RB_COPY_DEST_PITCH) & 0x3fff, height = (out.reg(CTX::RB_COPY_DEST_PITCH) >> 16) & 0x3fff;
-    if (out.rect_w > pitch || out.rect_h > height) return fail(why, why_size, "a resolve larger than its destination", out.reg(CTX::RB_COPY_DEST_PITCH));
-    // The destination as it is: the rectangle is written into it, the rest kept.
-    i32 index = 0;
+    // As Xenia's GetResolveInfo: moved by the window offset where vertices are
+    // (PA_SU_SC_MODE_CNTL bit 16), clamped to the window scissor (itself moved unless its bit 31
+    // says not), expanded to 8 pixels as Direct3D's resolve rounds, and kept within the surface's
+    // pitch. The one rectangle is both the EDRAM's and the destination's: Direct3D's tiled
+    // rendering sets the destination's base for the tile.
+    const auto signed15 = [](u32 v) { return static_cast<i32>(v << 17) >> 17; };
+    const u32 offset = out.reg(CTX::PA_SC_WINDOW_OFFSET);
+    const i32 wx = signed15(offset), wy = signed15(offset >> 16);
+    i32 rx0 = static_cast<i32>(x0), ry0 = static_cast<i32>(y0), rx1 = static_cast<i32>(x1), ry1 = static_cast<i32>(y1);
+    if ((out.reg(CTX::PA_SU_SC_MODE_CNTL) >> 16) & 1) {
+        rx0 += wx;
+        rx1 += wx;
+        ry0 += wy;
+        ry1 += wy;
+    }
+    const u32 tl = out.reg(CTX::PA_SC_WINDOW_SCISSOR_TL), br = out.reg(CTX::PA_SC_WINDOW_SCISSOR_BR);
+    i32 sx0 = static_cast<i32>(tl & 0x7fff), sy0 = static_cast<i32>((tl >> 16) & 0x7fff);
+    i32 sx1 = static_cast<i32>(br & 0x7fff), sy1 = static_cast<i32>((br >> 16) & 0x7fff);
+    if (!(tl >> 31)) {
+        sx0 += wx;
+        sx1 += wx;
+        sy0 += wy;
+        sy1 += wy;
+    }
+    sx0 = std::max(sx0, 0);
+    sy0 = std::max(sy0, 0);
+    rx0 = std::clamp(rx0, sx0, std::max(sx0, sx1));
+    rx1 = std::clamp(rx1, sx0, std::max(sx0, sx1));
+    ry0 = std::clamp(ry0, sy0, std::max(sy0, sy1));
+    ry1 = std::clamp(ry1, sy0, std::max(sy0, sy1));
+    rx0 &= ~7;
+    ry0 &= ~7;
+    rx1 = (rx1 + 7) & ~7;
+    ry1 = (ry1 + 7) & ~7;
+    const i32 pitch_aligned = static_cast<i32>(out.reg(CTX::RB_SURFACE_INFO) & 0x3fff) & ~7;
+    rx0 = std::min(rx0, pitch_aligned);
+    rx1 = std::min(rx1, pitch_aligned);
+    if (rx1 <= rx0 || ry1 <= ry0) return fail(why, why_size, "a resolve rectangle left empty by its scissor", out.reg(CTX::PA_SC_WINDOW_SCISSOR_BR));
+    out.rect_x = static_cast<u32>(rx0);
+    out.rect_y = static_cast<u32>(ry0);
+    out.rect_w = static_cast<u32>(rx1 - rx0);
+    out.rect_h = static_cast<u32>(ry1 - ry0);
     out.memory.clear();
-    if (!copy_memory(ram, ram_size, out.reg(CTX::RB_COPY_DEST_BASE) & ~0xfffu, tiled_bytes_2d(pitch, height, 2), out, index,
-                     "a resolve's destination", why, why_size))
-        return false;
-    if (out.reg(CTX::RB_COPY_DEST_BASE) & 0xfff) return fail(why, why_size, "a resolve destination not on a 4 KB boundary", out.reg(CTX::RB_COPY_DEST_BASE));
+    if (out.copy) {
+        // A multisampled target resolves its samples averaged (copy_sample_select 6, Xenia's
+        // k0123); one sample or a pair is not modelled yet.
+        if (((out.reg(CTX::RB_SURFACE_INFO) >> 16) & 3) && ((control >> 4) & 7) != 6)
+            return fail(why, why_size, "resolving one or two samples of a multisampled target", control);
+        if (((control >> 20) & 3) != 1) return fail(why, why_size, "a resolve's copy command other than convert", control);
+        if (info & 0x78) return fail(why, why_size, "a resolve into an array or slice", info);
+        if (((info >> 7) & 0x3f) != 6) return fail(why, why_size, "a resolve's format other than 8:8:8:8", info);
+        if ((info >> 13) & 0x1ff) return fail(why, why_size, "a resolve's number type or exponent bias", info);
+        if (((info >> 24) & 3) > 1) return fail(why, why_size, "a resolve's swap", info);
+        if ((info & 7) > 3) return fail(why, why_size, "a resolve's 64- or 128-bit endian swap", info);
+        const u32 pitch = out.reg(CTX::RB_COPY_DEST_PITCH) & 0x3fff, height = (out.reg(CTX::RB_COPY_DEST_PITCH) >> 16) & 0x3fff;
+        if (out.rect_x + out.rect_w > ((pitch + 31) & ~31u) || out.rect_y + out.rect_h > ((height + 31) & ~31u))
+            return fail(why, why_size, "a resolve larger than its destination", out.reg(CTX::RB_COPY_DEST_PITCH));
+        if (out.reg(CTX::RB_COPY_DEST_BASE) & 0xfff)
+            return fail(why, why_size, "a resolve destination not on a 4 KB boundary", out.reg(CTX::RB_COPY_DEST_BASE));
+        // The destination as it is: the rectangle is written into it, the rest kept.
+        i32 index = 0;
+        if (!copy_memory(ram, ram_size, out.reg(CTX::RB_COPY_DEST_BASE), tiled_bytes_2d(pitch, height, 2), out, index,
+                         "a resolve's destination", why, why_size))
+            return false;
+    }
     out.what = render_command::kind::resolve;
     recorded = true;
     return true;
@@ -236,8 +282,8 @@ std::shared_ptr<shader> load_shader(bool pixel, std::vector<u32> words) {
 }
 
 bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr<const shader> &vs,
-             const std::shared_ptr<const shader> &ps, u32 initiator, render_command &out, bool &recorded, char *why,
-             size_t why_size) {
+             const std::shared_ptr<const shader> &ps, u32 initiator, u32 dma_base, u32 dma_size, render_command &out,
+             bool &recorded, char *why, size_t why_size) {
     recorded = false;
     out = {};
     out.initiator = initiator;
@@ -246,7 +292,8 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
     out.vertices.fill(-1);
     out.textures.fill(-1);
     const u32 mode = out.reg(CTX::RB_MODECONTROL) & 7;
-    if (((initiator >> 6) & 3) != SOURCE_AUTO_INDEX) return fail(why, why_size, "a draw's indices from memory or the packet", initiator);
+    const u32 source = (initiator >> 6) & 3;
+    if (source != SOURCE_AUTO_INDEX && source != SOURCE_DMA) return fail(why, why_size, "a draw's indices from the packet", initiator);
     if (mode == MODE_COLOR_DEPTH) {
         if (!(out.reg(CTX::RB_COLOR_MASK) & 0xffff) && !(out.reg(CTX::RB_DEPTHCONTROL) & 3)) return true; // nothing written
         if (!shader_usable(vs, "vertex", why, why_size) || !shader_usable(ps, "pixel", why, why_size)) return false;
@@ -261,6 +308,17 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
                 written |= 0xfu << (4 * st.op.vector_dest);
         out.context[CTX::RB_COLOR_MASK - render_command::CONTEXT_BASE] &= written;
         out.alu.assign(file + render_command::ALU_BASE, file + render_command::ALU_BASE + render_command::ALU_COUNT);
+        if (source == SOURCE_DMA) {
+            // Indices from memory (Xenia's reading of VGT_DMA_BASE and VGT_DMA_SIZE): the count
+            // the initiator gives, at 16 or 32 bits (bit 11), swapped by VGT_DMA_SIZE's bits 30-31.
+            if ((initiator & 0x3f) == 8) return fail(why, why_size, "an indexed rectangle list", initiator);
+            out.index_32 = (initiator >> 11) & 1;
+            out.index_endian = dma_size >> 30;
+            const u32 bytes = (initiator >> 16) * (out.index_32 ? 4u : 2u);
+            if ((dma_size & 0xffffff) < (initiator >> 16)) return fail(why, why_size, "an index buffer shorter than its draw", dma_size);
+            if (!copy_memory(ram, ram_size, dma_base & ~(out.index_32 ? 3u : 1u), bytes, out, out.indices, "an index buffer", why, why_size))
+                return false;
+        }
         return capture_draw(ram, ram_size, out, recorded, why, why_size);
     }
     if (mode == MODE_COPY) {

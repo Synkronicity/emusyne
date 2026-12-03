@@ -52,6 +52,26 @@ bool core::display_access(u32 index, bool writing, u32 &value, bool &handled, ch
     return ok;
 }
 
+bool core::tick(u64 now, char *why, size_t why_size) {
+    clock = now;
+    // A vertical blank at each frame's start (the line counter's wrap; inferred: its true line,
+    // the vertical blank's start, is not modelled), seen at the first millisecond tick after it.
+    if (frame_cycles && now / frame_cycles != vblank_frame) {
+        vblank_frame = now / frame_cycles;
+        vblank_occurred = true;
+        const u32 mask_at = (INT_MASK - DISPLAY_BASE) / 4;
+        if (display_written[mask_at] && (std::byteswap(display[mask_at]) & 1)) {
+            report_unmodelled("xbox360 Xenos GPU", "the display's vertical blank: at each frame's start, its interrupt raised where D1MODE_INT_MASK bit 0 (inferred timing)");
+            if (!graphics_interrupt) {
+                std::snprintf(why, why_size, "Xenos GPU: a vertical blank interrupt with no graphics interrupt connected");
+                return false;
+            }
+            if (!graphics_interrupt(machine, why, why_size)) return false;
+        }
+    }
+    return cp.retry(why, why_size);
+}
+
 void core::reset() {
     cp.reset();
     link.reset();
@@ -74,6 +94,8 @@ void core::reset() {
     has_loaded = {};
     channels = {};
     e0 = 0;
+    vblank_occurred = false;
+    vblank_frame = 0;
     xdvo_done = false;
     xdvo_index = 0;
     std::fill(pfp_ucode.begin(), pfp_ucode.end(), 0);
@@ -248,6 +270,11 @@ bool core::read(u32 offset, u32 &value, u64 now, char *why, size_t why_size) {
             report_unmodelled("xbox360 Xenos GPU", "display line counter (+0x6530) read: derived from the time in the frame, over the vertical total (+0x6010 + 1), by lines", static_cast<u32>(lines));
             return true;
         }
+        if (offset == VBLANK_STATUS || offset == INT_STATUS) {
+            // Bit 0: a vertical blank since the last acknowledge; the other bits are not modelled.
+            value = std::byteswap(vblank_occurred ? 1u : 0u);
+            return true;
+        }
         if (!display_written[i]) {
             // Read before written: the kernel reads some before its mode set writes them (1888: the
             // frame buffer flip's vertical blank wait, 0x80093F00, the viewport size; 0x80095578,
@@ -413,6 +440,7 @@ bool core::write(u32 offset, u32 value, char *why, size_t why_size) {
         const u32 i = (offset - DISPLAY_BASE) / 4;
         display[i] = value;
         display_written[i] = true;
+        if (offset == VBLANK_STATUS && (std::byteswap(value) & 0x10)) vblank_occurred = false; // the acknowledge
         report_unmodelled("xbox360 Xenos GPU: a display register written, kept (no scan-out is modelled), by offset", "+0x6000-0x65FF", offset);
         // DC_LUT_AUTOFILL (+0x64A0, libxenon's name): bit 0 starts filling the colour lookup table,
         // and libxenon and the 1888 kernel (0x80094A50) wait for bit 1. No table is modelled: the

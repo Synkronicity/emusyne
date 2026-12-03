@@ -1,6 +1,7 @@
 #include "render/xenos_host_renderer_vk.h"
 
 #ifdef JSM_VULKAN
+#include <algorithm>
 #include <cstdio>
 
 #include "render/vk_context.h"
@@ -73,31 +74,55 @@ u64 xenos_host_renderer::flush_hook(void *context, std::vector<X::render_command
     return r.job;
 }
 
-bool xenos_host_renderer::settle_hook(void *context, u64 job, std::vector<X::ram_store> &stores, char *why, size_t why_size) {
+bool xenos_host_renderer::settle_hook(void *context, u64 job, u8 *ram, u64 ram_size, char *why, size_t why_size) {
     auto &self = *static_cast<xenos_host_renderer *>(context);
+    // Everything the host allocated stays on the host: the bytes are written into RAM there, and
+    // only this plain request crosses (on EL1 the machine's thread cannot free host memory).
     struct request {
         xenos_host_renderer *self;
         u64 job;
-        job_result result;
-    } r{&self, job, {}};
+        u8 *ram;
+        u64 ram_size;
+        bool ok;
+        char error[240];
+    } r{&self, job, ram, ram_size, false, {}};
     self.host(+[](void *p) {
         auto &q = *static_cast<request *>(p);
         q.self->worker->wait_for(q.job);
-        std::lock_guard guard(q.self->results_lock);
-        // This job's result; earlier jobs' (hand-overs nobody settled) failed or not, are dropped
-        // with it, their first failure kept.
-        for (auto it = q.self->results.begin(); it != q.self->results.end() && it->first <= q.job;) {
-            if (it->first == q.job) q.result = std::move(it->second);
-            else if (!it->second.ok && q.result.error.empty()) q.result.error = it->second.error;
-            it = q.self->results.erase(it);
+        job_result result;
+        {
+            std::lock_guard guard(q.self->results_lock);
+            // This job's result; earlier jobs' (hand-overs nobody settled) are dropped with it,
+            // their first failure kept.
+            for (auto it = q.self->results.begin(); it != q.self->results.end() && it->first <= q.job;) {
+                if (it->first == q.job) {
+                    std::string earlier = std::move(result.error);
+                    result = std::move(it->second);
+                    if (!earlier.empty()) {
+                        result.ok = false;
+                        result.error = std::move(earlier);
+                    }
+                } else if (!it->second.ok && result.error.empty()) {
+                    result.error = it->second.error;
+                }
+                it = q.self->results.erase(it);
+            }
         }
+        if (!result.ok) {
+            std::snprintf(q.error, sizeof q.error, "%s", result.error.empty() ? "xenos renderer: a job's result is missing" : result.error.c_str());
+            return 0;
+        }
+        for (const auto &st : result.stores) {
+            if (u64{st.address} + st.bytes.size() > q.ram_size) {
+                std::snprintf(q.error, sizeof q.error, "xenos renderer: a resolve writes %zu bytes at %08x, outside RAM", st.bytes.size(), st.address);
+                return 0;
+            }
+            std::copy(st.bytes.begin(), st.bytes.end(), q.ram + st.address);
+        }
+        q.ok = true;
         return 0;
     }, &r);
-    if (!r.result.ok || !r.result.error.empty()) {
-        std::snprintf(why, why_size, "%s", r.result.error.empty() ? "xenos renderer: a job's result is missing" : r.result.error.c_str());
-        return false;
-    }
-    stores = std::move(r.result.stores);
-    return true;
+    if (!r.ok) std::snprintf(why, why_size, "%s", r.error);
+    return r.ok;
 }
 #endif

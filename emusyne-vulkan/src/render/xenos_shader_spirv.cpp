@@ -16,13 +16,24 @@ enum : u32 {
 };
 constexpr std::string_view base_names[] = {
     "xenos_constant", "xenos_abs", "xenos_saturate", "xenos_vertex_fetch", "xenos_texture_2d", "xenos_interpolator",
-    "xenos_generated", "xenos_splat", "xenos_saturate_scalar",
+    "xenos_generated", "xenos_splat", "xenos_saturate_scalar", "xenos_pick", "xenos_pick_scalar",
 };
 // The vector operations by their opcode (UCODE::V_*); empty where not translated.
 constexpr std::string_view vector_names[UCODE::V_COUNT] = {
     "xenos_v_add", "xenos_v_mul", "xenos_v_max", "xenos_v_min", "xenos_v_seq", "xenos_v_sgt", "xenos_v_sge",
     "xenos_v_sne", "xenos_v_frc", "xenos_v_trunc", "xenos_v_floor", "xenos_v_mad", "xenos_v_cnd_eq", "xenos_v_cnd_ge",
-    "xenos_v_cnd_gt", "xenos_v_dp4", "xenos_v_dp3", "xenos_v_dp2add", "", "xenos_v_max4",
+    "xenos_v_cnd_gt", "xenos_v_dp4", "xenos_v_dp3", "xenos_v_dp2add", "", "xenos_v_max4", "xenos_v_setp_eq_push",
+    "xenos_v_setp_ne_push", "xenos_v_setp_gt_push", "xenos_v_setp_ge_push",
+};
+// p0 after the predicate-setting operations, by opcode.
+constexpr std::string_view vector_predicate_names[UCODE::V_COUNT] = {
+    "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "xenos_vp_setp_eq_push",
+    "xenos_vp_setp_ne_push", "xenos_vp_setp_gt_push", "xenos_vp_setp_ge_push",
+};
+constexpr std::string_view scalar_predicate_names[UCODE::S_COUNT] = {
+    "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+    "xenos_sp_setp_eq", "xenos_sp_setp_ne", "xenos_sp_setp_gt", "xenos_sp_setp_ge", "xenos_sp_setp_inv",
+    "xenos_sp_setp_pop", "xenos_sp_setp_clr", "xenos_sp_setp_rstr",
 };
 // The scalar operations by their opcode; empty where not translated (retain_prev is the previous
 // scalar itself).
@@ -30,8 +41,9 @@ constexpr std::string_view scalar_names[UCODE::S_COUNT] = {
     "xenos_s_adds", "xenos_s_adds_prev", "xenos_s_muls", "xenos_s_muls_prev", "xenos_s_muls_prev2", "xenos_s_maxs",
     "xenos_s_mins", "xenos_s_seqs", "xenos_s_sgts", "xenos_s_sges", "xenos_s_snes", "xenos_s_frcs", "xenos_s_truncs",
     "xenos_s_floors", "xenos_s_exp", "xenos_s_logc", "xenos_s_log", "xenos_s_rcpc", "xenos_s_rcpf", "xenos_s_rcp",
-    "xenos_s_rsqc", "xenos_s_rsqf", "xenos_s_rsq", "", "", "xenos_s_subs", "xenos_s_subs_prev", "", "", "", "", "", "",
-    "", "", "", "", "", "", "", "xenos_s_sqrt", "", "xenos_s_mulsc", "xenos_s_mulsc", "xenos_s_addsc", "xenos_s_addsc",
+    "xenos_s_rsqc", "xenos_s_rsqf", "xenos_s_rsq", "", "", "xenos_s_subs", "xenos_s_subs_prev", "xenos_s_setp_eq",
+    "xenos_s_setp_ne", "xenos_s_setp_gt", "xenos_s_setp_ge", "xenos_s_setp_inv", "xenos_s_setp_pop", "xenos_s_setp_clr",
+    "xenos_s_setp_rstr", "", "", "", "", "", "xenos_s_sqrt", "", "xenos_s_mulsc", "xenos_s_mulsc", "xenos_s_addsc", "xenos_s_addsc",
     "xenos_s_subsc", "xenos_s_subsc", "xenos_s_sin", "xenos_s_cos", "",
 };
 constexpr std::string_view vertex_outputs[] = {
@@ -62,6 +74,10 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
                         if (!vector_names[n].empty() && plain == vector_names[n]) ids[vector_first + n] = w[1];
                     for (u32 n = 0; n < UCODE::S_COUNT; ++n)
                         if (!scalar_names[n].empty() && plain == scalar_names[n]) ids[scalar_first + n] = w[1];
+                    for (u32 n = 0; n < UCODE::V_COUNT; ++n)
+                        if (!vector_predicate_names[n].empty() && plain == vector_predicate_names[n]) ids[vector_predicate_first + n] = w[1];
+                    for (u32 n = 0; n < UCODE::S_COUNT; ++n)
+                        if (!scalar_predicate_names[n].empty() && plain == scalar_predicate_names[n]) ids[scalar_predicate_first + n] = w[1];
                 } else {
                     for (u32 n = 0; n < output_names.size(); ++n)
                         if (plain == output_names[n] && !output_ids[n]) output_ids[n] = w[1];
@@ -89,11 +105,15 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
         at += count;
     }
     bool functions_found = ids[constant] && ids[absolute] && ids[saturate] && ids[texture_2d] && ids[generated] &&
-                           ids[splat] && ids[saturate_scalar] && (pixel ? ids[interpolator] != 0 : ids[vertex_fetch] != 0);
+                           ids[splat] && ids[saturate_scalar] && ids[pick] && ids[pick_scalar] && (pixel ? ids[interpolator] != 0 : ids[vertex_fetch] != 0);
     for (u32 n = 0; n < UCODE::V_COUNT; ++n)
         if (!vector_names[n].empty() && !ids[vector_first + n]) functions_found = false;
     for (u32 n = 0; n < UCODE::S_COUNT; ++n)
         if (!scalar_names[n].empty() && !ids[scalar_first + n]) functions_found = false;
+    for (u32 n = 0; n < UCODE::V_COUNT; ++n)
+        if (!vector_predicate_names[n].empty() && !ids[vector_predicate_first + n]) functions_found = false;
+    for (u32 n = 0; n < UCODE::S_COUNT; ++n)
+        if (!scalar_predicate_names[n].empty() && !ids[scalar_predicate_first + n]) functions_found = false;
     bool outputs_found = true;
     for (u32 n = 0; n < output_names.size(); ++n) outputs_found &= output_ids[n] != 0;
     good = type_uint && type_float && type_vec4 && declarations_end && body && body_end > body && functions_found &&
@@ -169,8 +189,8 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
         r[0] = bound++;
         put(code, OpCompositeConstruct, {type_vec4, r[0], parameter, zero_float, zero_float, zero_float});
     }
-    // The previous scalar result (ps).
-    u32 ps = zero_float;
+    // The previous scalar result (ps), and the predicate p0 (0 or 1).
+    u32 ps = zero_float, p0 = zero_float;
     std::array<u32, outputs> out{};
     std::unordered_map<u32, u32> constant_rows;
     const auto source = [&](const UCODE::alu::source &s) {
@@ -194,6 +214,12 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
     };
 
     for (const auto &st : program.steps) {
+        // A predicated step's writes: the new value where p0 is its condition, the old elsewhere.
+        const u32 want = st.condition ? one_float : zero_float, p_before = p0;
+        const auto keep = [&](u32 old, u32 value) { return st.predicated ? call(pick, {value, old, p_before, want}) : value; };
+        const auto keep_scalar = [&](u32 old, u32 value) {
+            return st.predicated ? call_typed(type_float, pick_scalar, {value, old, p_before, want}) : value;
+        };
         switch (st.what) {
             case UCODE::step::kind::vertex_fetch: {
                 const auto &f = st.vfetch;
@@ -202,13 +228,13 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                 const u32 flags = (f.index_rounded ? 1u : 0u) | (f.is_signed ? 2u : 0u) | (f.integer ? 4u : 0u);
                 const u32 v = call(vertex_fetch, {index, uint_constant(f.slot), uint_constant(f.offset), uint_constant(f.stride),
                                                   uint_constant(f.format), uint_constant(flags)});
-                r[f.dst_reg] = fetched(r[f.dst_reg], v, f.dst_swizzle);
+                r[f.dst_reg] = keep(r[f.dst_reg], fetched(r[f.dst_reg], v, f.dst_swizzle));
             } break;
             case UCODE::step::kind::texture_fetch: {
                 const auto &f = st.tfetch;
                 const u32 coord = shuffle(r[f.src_reg], r[f.src_reg], {f.src_swizzle[0], f.src_swizzle[1], f.src_swizzle[2], f.src_swizzle[2]});
                 const u32 v = call(texture_2d, {uint_constant(f.slot), coord, uint_constant(f.denormalized ? 1u : 0u)});
-                r[f.dst_reg] = fetched(r[f.dst_reg], v, f.dst_swizzle);
+                r[f.dst_reg] = keep(r[f.dst_reg], fetched(r[f.dst_reg], v, f.dst_swizzle));
             } break;
             case UCODE::step::kind::alu: {
                 const auto &a = st.op;
@@ -220,12 +246,14 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                 const u32 zero_mask = a.exporting && a.export_zero ? 0xfu & ~(a.vector_mask | a.scalar_mask) : 0u;
                 // Every source is read before either result is written.
                 u32 v = 0;
-                if (vector_mask) {
+                const bool vector_predicate = UCODE::vector_sets_predicate(a.vector_op);
+                if (vector_mask || vector_predicate) {
                     const u32 n = UCODE::vector_sources(a.vector_op);
                     const u32 s1 = n >= 1 ? source(a.src[0]) : zero, s2 = n >= 2 ? source(a.src[1]) : zero,
                               s3 = n >= 3 ? source(a.src[2]) : zero;
                     v = call(vector_first + a.vector_op, {s1, s2, s3});
                     if (a.vector_clamp) v = call(saturate, {v});
+                    if (vector_predicate) p0 = keep_scalar(p0, call_typed(type_float, vector_predicate_first + a.vector_op, {s1, s2}));
                 }
                 u32 scalar = ps;
                 if (a.scalar_op != UCODE::S_RETAIN_PREV) {
@@ -237,7 +265,9 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                     const u32 sa = a.scalar_operands >= 1 ? operand(a.scalar_a) : zero_float;
                     const u32 sb = a.scalar_operands >= 2 ? operand(a.scalar_b) : zero_float;
                     scalar = call_typed(type_float, scalar_first + a.scalar_op, {sa, sb, ps});
-                    ps = scalar;
+                    ps = keep_scalar(ps, scalar);
+                    if (UCODE::scalar_sets_predicate(a.scalar_op))
+                        p0 = keep_scalar(p0, call_typed(type_float, scalar_predicate_first + a.scalar_op, {sa}));
                 }
                 u32 sv = 0;
                 if (scalar_mask) sv = call(splat, {a.scalar_clamp ? call_typed(type_float, saturate_scalar, {scalar}) : scalar});
@@ -248,10 +278,10 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                     if (scalar_mask) e = masked(e, sv, scalar_mask);
                     if (one_mask) e = masked(e, ones, one_mask);
                     if (zero_mask) e = masked(e, zero, zero_mask);
-                    if (vector_mask | scalar_mask | one_mask | zero_mask) out[o] = e;
+                    if (vector_mask | scalar_mask | one_mask | zero_mask) out[o] = keep(out[o] ? out[o] : (!pixel && o == 0 ? position_initial : zero), e);
                 } else {
-                    if (vector_mask) r[a.vector_dest] = masked(r[a.vector_dest], v, vector_mask);
-                    if (scalar_mask) r[a.scalar_dest] = masked(r[a.scalar_dest], sv, scalar_mask);
+                    if (vector_mask) r[a.vector_dest] = keep(r[a.vector_dest], masked(r[a.vector_dest], v, vector_mask));
+                    if (scalar_mask) r[a.scalar_dest] = keep(r[a.scalar_dest], masked(r[a.scalar_dest], sv, scalar_mask));
                 }
             } break;
         }

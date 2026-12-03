@@ -67,9 +67,12 @@ struct alu {
 enum : u32 {
     V_ADD = 0, V_MUL = 1, V_MAX = 2, V_MIN = 3, V_SEQ = 4, V_SGT = 5, V_SGE = 6, V_SNE = 7, V_FRC = 8, V_TRUNC = 9,
     V_FLOOR = 10, V_MAD = 11, V_CND_EQ = 12, V_CND_GE = 13, V_CND_GT = 14, V_DP4 = 15, V_DP3 = 16, V_DP2ADD = 17,
-    V_MAX4 = 19, V_COUNT = 30,
-    S_RETAIN_PREV = 50, S_COUNT = 51,
+    V_MAX4 = 19, V_SETP_EQ_PUSH = 20, V_SETP_GE_PUSH = 23, V_COUNT = 30,
+    S_SETP_EQ = 27, S_SETP_CLR = 33, S_SETP_RSTR = 34, S_RETAIN_PREV = 50, S_COUNT = 51,
 };
+// The operations that set the predicate p0: setp_eq_push to setp_ge_push, setp_eq to setp_rstr.
+constexpr bool vector_sets_predicate(u32 op) { return op >= V_SETP_EQ_PUSH && op <= V_SETP_GE_PUSH; }
+constexpr bool scalar_sets_predicate(u32 op) { return op >= S_SETP_EQ && op <= S_SETP_RSTR; }
 // How many sources each vector operation reads (0: not parsed).
 u32 vector_sources(u32 op);
 // A scalar operation's operands (Xenia's table): 0 none, 1 `a`, 2 `a` and `b`, 3 a constant's and a
@@ -78,6 +81,8 @@ int scalar_operands(u32 op);
 
 struct step {
     enum class kind : u8 { vertex_fetch, texture_fetch, alu } what{};
+    // Run only where p0 == condition: the instruction's own predicate, or its cond_pred_exec's.
+    bool predicated{}, condition{};
     vertex_fetch vfetch{};
     texture_fetch tfetch{};
     alu op{};

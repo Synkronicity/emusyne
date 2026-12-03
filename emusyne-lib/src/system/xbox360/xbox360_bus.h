@@ -267,6 +267,8 @@ private:
     // Xenos's command processor interrupting (an INTERRUPT packet): the graphics routing's vector at
     // the threads `cpu_mask` names.
     bool gpu_interrupt(u32 cpu_mask, char *why, size_t why_size);
+    // The graphics interrupt (the display's vertical blank), through the Xenos bridge's routing.
+    bool graphics_interrupt(char *why, size_t why_size);
     // A device's interrupt through the PCI bridge's routing slot `slot`.
     void pci_interrupt(u32 slot);
     PPC::core *stopped_thread();

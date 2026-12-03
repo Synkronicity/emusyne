@@ -45,13 +45,13 @@ void core::reset() {
     rb_base = rb_cntl = rb_rptr_addr = rb_wptr_delay = rptr = wptr = 0;
     me_cntl = REG::ME_CNTL_HALT;
     scratch_umsk = scratch_addr = 0;
+    cpu_int_status = cpu_int_cntl = 0;
     bin_mask = bin_select = ~0ull;
     waiting = false;
     loaded = {};
     held_ib = {};
     ib_held = false;
     commands.clear();
-    stores.clear();
 }
 
 // RAM's 512 MB are GPU addresses 0 up. An address in the memory hub's PG or WRITEBACK aperture (set
@@ -121,6 +121,11 @@ bool core::write_register(u32 index, u32 value, char *why, size_t why_size) {
         return true;
     }
     switch (index) {
+        case REG::CP_CPU_INT_ACK:
+            // Direct3D's stream acknowledges its own INTERRUPT right after it, the XPS line
+            // already raised.
+            cpu_int_status &= ~value;
+            return true;
         case REG::COHER_STATUS_HOST:
             // A coherency request (Direct3D waits on bit 31 after it). No GPU caches are modelled:
             // done at once.
@@ -167,6 +172,31 @@ bool core::mmio(u32 index, bool writing, u32 &value, bool &handled, char *why, s
     }
     u32 *reg = nullptr;
     switch (index) {
+        case REG::MASTER_INT_SIGNAL:
+            if (writing) {
+                std::snprintf(why, why_size, "Xenos: MASTER_INT_SIGNAL written (%08x): it is read only", value);
+                return false;
+            }
+            // The graphics interrupt's sources. The CP's interrupts to the CPUs go through the
+            // XPS lines, not this one; no other block's (the display's, RBBM's) are modelled.
+            value = 0;
+            report_unmodelled("xenos CP", "MASTER_INT_SIGNAL read: 0, no block's graphics interrupt modelled");
+            return true;
+        case REG::CP_CPU_INT_STATUS:
+            if (writing) {
+                std::snprintf(why, why_size, "Xenos CP: CP_CPU_INT_STATUS written (%08x): it is read only", value);
+                return false;
+            }
+            value = cpu_int_status;
+            return true;
+        case REG::CP_CPU_INT_ACK:
+            if (!writing) {
+                std::snprintf(why, why_size, "Xenos CP: CP_CPU_INT_ACK read: what it reads has no source");
+                return false;
+            }
+            cpu_int_status &= ~value;
+            return true;
+        case REG::CP_CPU_INT_CNTL: reg = &cpu_int_cntl; break;
         case REG::CP_RB_BASE: reg = &rb_base; break;
         case REG::CP_RB_RPTR_ADDR: reg = &rb_rptr_addr; break;
         case REG::CP_RB_WPTR_DELAY: reg = &rb_wptr_delay; break;
@@ -465,6 +495,23 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             report_unmodelled("xenos CP", "EVENT_WRITE: its event kept in VGT_EVENT_INITIATOR, no event modelled (by event)", initiator & 0x3f);
             return write_register(REG::VGT_EVENT_INITIATOR, initiator & 0x3f, why, why_size);
         }
+        case EVENT_WRITE_EXT: {
+            // A screen-extent event: the area previous draws touched, six 16-bit values (x and y in
+            // 8-pixel units, then z) at the address, swapped by its low bits. No draw's pixels are
+            // tracked: the whole range, as Xenia writes it (0-1024 for x and y, 0-1 for z), which
+            // only widens what Direct3D resolves.
+            u32 initiator = 0, address = 0;
+            if (count != 2 || !word(initiator) || !word(address)) {
+                if (count != 2) std::snprintf(why, why_size, "Xenos CP: EVENT_WRITE_EXT of %u words, not 2", count);
+                return false;
+            }
+            report_unmodelled("xenos CP", "EVENT_WRITE_EXT: the screen extents written as the whole range (no draw's pixels tracked; Xenia's)");
+            const u32 mode = address & 3, at = address & ~3u;
+            static constexpr u16 EXTENTS[6] = {0, 8192 >> 3, 0, 8192 >> 3, 0, 1};
+            for (u32 n = 0; n < 3; ++n)
+                if (!ram_write((at + 4 * n) | mode, u32{EXTENTS[2 * n]} | u32{EXTENTS[2 * n + 1]} << 16, why, why_size)) return false;
+            return write_register(REG::VGT_EVENT_INITIATOR, initiator & 0x3f, why, why_size);
+        }
         case EVENT_WRITE_SHD: {
             u32 initiator = 0, address = 0, v = 0;
             if (!word(initiator) || !word(address) || !word(v)) return false;
@@ -567,21 +614,25 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 std::snprintf(why, why_size, "Xenos CP: INTERRUPT (%08x) with no interrupt line connected", mask);
                 return false;
             }
+            cpu_int_status |= mask;
             return port.interrupt(port.context, mask, why, why_size) && skip_rest();
         }
         case DRAW_INDX:
         case DRAW_INDX_2: {
             // DRAW_INDX: a visibility query's ID, then the initiator; DRAW_INDX_2: the initiator.
-            u32 initiator = 0;
+            u32 initiator = 0, dma_base = 0, dma_size = 0;
             if (opcode == DRAW_INDX && !word(initiator)) return false;
             if (!word(initiator)) return false;
+            // Indices from memory: VGT_DMA_BASE, VGT_DMA_SIZE follow (Xenia's layout).
+            if (((initiator >> 6) & 3) == 0 && (!word(dma_base) || !word(dma_size))) return false;
             if (!renderer.flush) {
                 report_unmodelled("xenos CP", "a draw: not drawn, no renderer attached (by opcode)", opcode);
                 return skip_rest();
             }
             render_command c;
             bool recorded = false;
-            if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, c, recorded, why, why_size) ||
+            if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded, why,
+                         why_size) ||
                 !skip_rest())
                 return false;
             if (!recorded) return true;
@@ -600,16 +651,7 @@ bool core::hand_over(bool settle, char *why, size_t why_size) {
     const u64 job = renderer.flush(renderer.context, commands);
     commands.clear();
     if (!settle) return true;
-    stores.clear();
-    if (!renderer.settle(renderer.context, job, stores, why, why_size)) return false;
-    for (const auto &st : stores) {
-        if (u64{st.address} + st.bytes.size() > port.ram_size) {
-            std::snprintf(why, why_size, "Xenos CP: a resolve writes %zu bytes at %08x, outside RAM", st.bytes.size(), st.address);
-            return false;
-        }
-        std::copy(st.bytes.begin(), st.bytes.end(), port.ram + st.address);
-    }
-    return true;
+    return renderer.settle(renderer.context, job, port.ram, port.ram_size, why, why_size);
 }
 
 } // namespace XBOX360::XENOS

@@ -89,11 +89,16 @@ struct core {
     // the CP's INTERRUPT packets: kept across resets.
     void *machine{};
     bool (*interrupt)(void *machine, u32 cpu_mask, char *why, size_t why_size){};
-    // A held ring tried again: each millisecond.
-    bool tick(u64 now, char *why, size_t why_size) {
-        clock = now;
-        return cp.retry(why, why_size);
-    }
+    // A held ring tried again, and the display's vertical blank: each millisecond.
+    bool tick(u64 now, char *why, size_t why_size);
+    // The display's vertical blank interrupt (AVIVO's names, AMD's register documentation):
+    // D1MODE_VBLANK_STATUS (+0x6534) bit 0 set at each frame's start, acknowledged by writing its
+    // bit 4; the summary at +0x6544 bit 0; D1MODE_INT_MASK (+0x6540) bit 0 raises the graphics
+    // interrupt (the board's, `graphics_interrupt`).
+    static constexpr u32 VBLANK_STATUS = 0x6534, VLINE_STATUS = 0x653c, INT_MASK = 0x6540, INT_STATUS = 0x6544;
+    bool vblank_occurred{};
+    u64 vblank_frame{};
+    bool (*graphics_interrupt)(void *machine, char *why, size_t why_size){};
     // The machine's time at the latest access or tick: for the command processor's reads of the
     // display's line counter.
     u64 clock{};

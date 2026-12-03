@@ -7,6 +7,8 @@ layout(std430, set = 0, binding = 1) readonly buffer xenos_constants_block {
     uint fetch[192];       // 0x4800-0x48BF: 32 texture slots of six dwords, 96 vertex slots of two
     uint vertex_base[96];  // each vertex slot's buffer: its first word in the vertex memory
     uint texture_binding[32]; // each texture slot's image among the draw's (Metal binds 16 a stage)
+    uint alpha_test;          // bit 3 on, bits 0-2 the function (RB_COLORCONTROL's)
+    float alpha_ref;          // RB_ALPHA_REF
 } xenos_constants;
 
 layout(set = 0, binding = 2) uniform sampler2D xenos_textures[16];
@@ -101,6 +103,47 @@ float xenos_every_scalar(const float v) {
            xenos_s_subsc(v, v, v) + xenos_s_sin(v, v, v) + xenos_s_cos(v, v, v) + xenos_saturate_scalar(v);
 }
 
+// The predicate p0 (0 or 1) and the operations that set it (Xenia's ucode.h definitions): each one's
+// result, and p0 after it.
+vec4 xenos_v_setp_eq_push(const vec4 a, const vec4 b, const vec4 c) { return a.x == 0.0 && b.x == 0.0 ? vec4(0.0) : vec4(a.x + 1.0); }
+vec4 xenos_v_setp_ne_push(const vec4 a, const vec4 b, const vec4 c) { return a.x == 0.0 && b.x != 0.0 ? vec4(0.0) : vec4(a.x + 1.0); }
+vec4 xenos_v_setp_gt_push(const vec4 a, const vec4 b, const vec4 c) { return a.x == 0.0 && b.x > 0.0 ? vec4(0.0) : vec4(a.x + 1.0); }
+vec4 xenos_v_setp_ge_push(const vec4 a, const vec4 b, const vec4 c) { return a.x == 0.0 && b.x >= 0.0 ? vec4(0.0) : vec4(a.x + 1.0); }
+float xenos_vp_setp_eq_push(const vec4 a, const vec4 b) { return a.w == 0.0 && b.w == 0.0 ? 1.0 : 0.0; }
+float xenos_vp_setp_ne_push(const vec4 a, const vec4 b) { return a.w == 0.0 && b.w != 0.0 ? 1.0 : 0.0; }
+float xenos_vp_setp_gt_push(const vec4 a, const vec4 b) { return a.w == 0.0 && b.w > 0.0 ? 1.0 : 0.0; }
+float xenos_vp_setp_ge_push(const vec4 a, const vec4 b) { return a.w == 0.0 && b.w >= 0.0 ? 1.0 : 0.0; }
+float xenos_s_setp_eq(const float a, const float b, const float ps) { return a == 0.0 ? 0.0 : 1.0; }
+float xenos_s_setp_ne(const float a, const float b, const float ps) { return a != 0.0 ? 0.0 : 1.0; }
+float xenos_s_setp_gt(const float a, const float b, const float ps) { return a > 0.0 ? 0.0 : 1.0; }
+float xenos_s_setp_ge(const float a, const float b, const float ps) { return a >= 0.0 ? 0.0 : 1.0; }
+float xenos_s_setp_inv(const float a, const float b, const float ps) { return a == 1.0 ? 0.0 : a == 0.0 ? 1.0 : a; }
+float xenos_s_setp_pop(const float a, const float b, const float ps) { return a - 1.0 <= 0.0 ? 0.0 : a - 1.0; }
+float xenos_s_setp_clr(const float a, const float b, const float ps) { return XENOS_FLT_MAX; }
+float xenos_s_setp_rstr(const float a, const float b, const float ps) { return a == 0.0 ? 0.0 : a; }
+float xenos_sp_setp_eq(const float a) { return a == 0.0 ? 1.0 : 0.0; }
+float xenos_sp_setp_ne(const float a) { return a != 0.0 ? 1.0 : 0.0; }
+float xenos_sp_setp_gt(const float a) { return a > 0.0 ? 1.0 : 0.0; }
+float xenos_sp_setp_ge(const float a) { return a >= 0.0 ? 1.0 : 0.0; }
+float xenos_sp_setp_inv(const float a) { return a == 1.0 ? 1.0 : 0.0; }
+float xenos_sp_setp_pop(const float a) { return a - 1.0 <= 0.0 ? 1.0 : 0.0; }
+float xenos_sp_setp_clr(const float a) { return 0.0; }
+float xenos_sp_setp_rstr(const float a) { return a == 0.0 ? 1.0 : 0.0; }
+// A predicated instruction's result: the new value where p0 is its condition, else the old.
+vec4 xenos_pick(const vec4 n, const vec4 o, const float p, const float want) { return p == want ? n : o; }
+float xenos_pick_scalar(const float n, const float o, const float p, const float want) { return p == want ? n : o; }
+
+float xenos_every_predicate(const vec4 v) {
+    return xenos_v_setp_eq_push(v, v, v).x + xenos_v_setp_ne_push(v, v, v).x + xenos_v_setp_gt_push(v, v, v).x +
+           xenos_v_setp_ge_push(v, v, v).x + xenos_vp_setp_eq_push(v, v) + xenos_vp_setp_ne_push(v, v) +
+           xenos_vp_setp_gt_push(v, v) + xenos_vp_setp_ge_push(v, v) + xenos_s_setp_eq(v.x, v.x, v.x) +
+           xenos_s_setp_ne(v.x, v.x, v.x) + xenos_s_setp_gt(v.x, v.x, v.x) + xenos_s_setp_ge(v.x, v.x, v.x) +
+           xenos_s_setp_inv(v.x, v.x, v.x) + xenos_s_setp_pop(v.x, v.x, v.x) + xenos_s_setp_clr(v.x, v.x, v.x) +
+           xenos_s_setp_rstr(v.x, v.x, v.x) + xenos_sp_setp_eq(v.x) + xenos_sp_setp_ne(v.x) + xenos_sp_setp_gt(v.x) +
+           xenos_sp_setp_ge(v.x) + xenos_sp_setp_inv(v.x) + xenos_sp_setp_pop(v.x) + xenos_sp_setp_clr(v.x) +
+           xenos_sp_setp_rstr(v.x) + xenos_pick(v, v, v.x, v.y).x + xenos_pick_scalar(v.x, v.y, v.z, v.w);
+}
+
 // A selector of a fetch constant's swizzle: 0-3 a component, 4 zero, 5 one.
 float xenos_select(const vec4 v, const uint s) {
     return s == 0u ? v.x : s == 1u ? v.y : s == 2u ? v.z : s == 3u ? v.w : s == 5u ? 1.0 : 0.0;
@@ -127,5 +170,5 @@ vec4 xenos_every_op(const vec4 v) {
            xenos_v_sne(v, v, v) + xenos_v_frc(v, v, v) + xenos_v_trunc(v, v, v) + xenos_v_floor(v, v, v) +
            xenos_v_mad(v, v, v) + xenos_v_cnd_eq(v, v, v) + xenos_v_cnd_ge(v, v, v) + xenos_v_cnd_gt(v, v, v) +
            xenos_v_dp4(v, v, v) + xenos_v_dp3(v, v, v) + xenos_v_dp2add(v, v, v) + xenos_v_max4(v, v, v) +
-           xenos_texture_2d(0u, v, 0u) + xenos_splat(xenos_every_scalar(v.x));
+           xenos_texture_2d(0u, v, 0u) + xenos_splat(xenos_every_scalar(v.x) + xenos_every_predicate(v));
 }

@@ -53,6 +53,8 @@ private:
     // The ring: CP_RB_BASE, CP_RB_CNTL, CP_RB_RPTR_ADDR; the pointers in dwords.
     u32 rb_base{}, rb_cntl{}, rb_rptr_addr{}, rb_wptr_delay{}, rptr{}, wptr{};
     u32 me_cntl{REG::ME_CNTL_HALT};
+    // CP_CPU_INT_STATUS: the CPUs INTERRUPT packets named, not acknowledged yet; CP_CPU_INT_CNTL.
+    u32 cpu_int_status{}, cpu_int_cntl{};
     u32 scratch_umsk{}, scratch_addr{};
     u64 bin_mask{~0ull}, bin_select{~0ull};
     bool waiting{};
@@ -60,7 +62,6 @@ private:
     std::array<std::shared_ptr<const shader>, 2> loaded{};
     // Draws and resolves recorded, not handed to the renderer yet; a settle's bytes for RAM.
     std::vector<render_command> commands;
-    std::vector<ram_store> stores;
     // Hands the recorded commands to the renderer; with `settle`, waits for them and writes their
     // resolves into RAM (a resolve's, before the CP goes on: the fixed clock's order).
     bool hand_over(bool settle, char *why, size_t why_size);

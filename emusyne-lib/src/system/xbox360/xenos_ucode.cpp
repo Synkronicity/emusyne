@@ -8,7 +8,7 @@ namespace {
 
 // Control-flow opcodes (Xenia's ControlFlowOpcode numbering).
 enum : u32 {
-    CF_NOP = 0, CF_EXEC = 1, CF_EXEC_END = 2, CF_ALLOC = 12, CF_MARK_VS_FETCH_DONE = 15,
+    CF_NOP = 0, CF_EXEC = 1, CF_EXEC_END = 2, CF_COND_PRED_EXEC = 5, CF_ALLOC = 12, CF_MARK_VS_FETCH_DONE = 15,
 };
 const char *const CF_NAMES[16] = {
     "nop", "exec", "exec_end", "cond_exec", "cond_exec_end", "cond_pred_exec", "cond_pred_exec_end", "loop_start",
@@ -42,6 +42,17 @@ struct parser {
     program &out;
     char *why;
     size_t why_size;
+    // The exec being parsed: its predicate (cond_pred_exec) and condition.
+    bool block_predicated{}, block_condition{};
+    // An instruction's predicate combined with its exec's: the compiler predicates the
+    // instructions of a cond_pred_exec as well (Xenia's notes); where they disagree, refused.
+    bool predicate(step &s, bool own, bool own_condition, u32 at, u32 word) {
+        if (own && block_predicated && own_condition != block_condition)
+            return refuse("an instruction predicated against its exec's condition", at, word);
+        s.predicated = own || block_predicated;
+        s.condition = own ? own_condition : block_condition;
+        return true;
+    }
     // The last full vertex fetch's constant and stride: a mini fetch uses them.
     u32 last_slot{}, last_stride{};
     bool have_full{};
@@ -53,9 +64,9 @@ struct parser {
 
     bool fetch(u32 at, const u32 *d) {
         const u32 opcode = d[0] & 0x1f;
-        if (d[1] >> 31) return refuse("a predicated fetch", at, d[1]);
         if ((d[0] >> 11) & 1 || (d[0] >> 18) & 1) return refuse("a fetch's relative register", at, d[0]);
         step s;
+        if (!predicate(s, d[1] >> 31, d[2] >> 31, at, d[1])) return false;
         if (opcode == FETCH_VERTEX) {
             if (pixel) return refuse("a vertex fetch in a pixel shader", at, d[0]);
             auto &v = s.vfetch;
@@ -127,7 +138,7 @@ struct parser {
         a.scalar_clamp = (d[0] >> 25) & 1;
         a.scalar_op = d[0] >> 26;
         a.vector_op = (d[2] >> 24) & 0x1f;
-        if ((d[1] >> 28) & 1) return refuse("a predicated ALU instruction", at, d[1]);
+        if (!predicate(s, (d[1] >> 28) & 1, (d[1] >> 27) & 1, at, d[1])) return false;
         if ((d[0] >> 6) & 1) return refuse("an ALU destination's relative addressing", at, d[0]);
         // scalar_dest_rel: on an export, the components neither operation writes are 0.
         if ((d[0] >> 14) & 1) {
@@ -202,7 +213,9 @@ struct parser {
         return true;
     }
 
-    bool exec(u32 lo) {
+    bool exec(u32 lo, bool predicated, bool condition) {
+        block_predicated = predicated;
+        block_condition = condition;
         const u32 address = lo & 0xfff, count = (lo >> 12) & 7, sequence = (lo >> 16) & 0xfff;
         for (u32 n = 0; n < count; ++n) {
             const u32 at = address + n;
@@ -236,8 +249,10 @@ struct parser {
                     break;
                 case CF_EXEC:
                 case CF_EXEC_END:
+                case CF_COND_PRED_EXEC:
                     if ((hi >> 11) & 1) return refuse("an exec's absolute addressing mode", i, hi);
-                    if (!exec(lo)) return false;
+                    // cond_pred_exec: its instructions run where p0 is its condition (bit 10).
+                    if (!exec(lo, op == CF_COND_PRED_EXEC, (hi >> 10) & 1)) return false;
                     if (op == CF_EXEC_END) return true;
                     break;
                 default: {
@@ -258,7 +273,7 @@ u32 vector_sources(u32 op) {
     switch (op) {
         case V_FRC: case V_TRUNC: case V_FLOOR: case V_MAX4: return 1;
         case V_ADD: case V_MUL: case V_MAX: case V_MIN: case V_SEQ: case V_SGT: case V_SGE: case V_SNE: case V_DP4:
-        case V_DP3: return 2;
+        case V_DP3: case 20: case 21: case 22: case 23: return 2;
         case V_MAD: case V_CND_EQ: case V_CND_GE: case V_CND_GT: case V_DP2ADD: return 3;
         default: return 0;
     }
@@ -269,7 +284,7 @@ int scalar_operands(u32 op) {
     // operations; the address register (maxas, maxasf), the predicates and kills not parsed.
     static constexpr i8 operands[S_COUNT] = {
         2, 1, 2, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, 2, 1,   // 0-26
-        -1, -1, -1, -1, -1, -1, -1, -1,                                                     // 27-34 predicates
+        1, 1, 1, 1, 1, 1, 0, 1,                                                             // 27-34 predicates
         -1, -1, -1, -1, -1,                                                                 // 35-39 kills
         1, -1, 3, 3, 3, 3, 3, 3, 1, 1, 0,                                                   // 40-50
     };
