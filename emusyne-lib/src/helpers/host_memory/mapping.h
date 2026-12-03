@@ -5,14 +5,51 @@
 // operating system's own. Each guest unit holds one, as it holds its own statics.
 #include "services.h"
 #include <cerrno>
+#include <cstdio>
 #if defined(_WIN32)
 #include "win32.h"
 #else
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #endif
 
 namespace host_memory {
+// A file of bytes that views and windows map (POSIX: shared memory, unlinked; Windows: a committed
+// section). -1 when it cannot be made.
+inline int create_backing(size_t bytes, const char *name = "emusyne-backing") {
+#if defined(_WIN32)
+    (void)name;
+    return win32::create_committed_backing(bytes);
+#else
+#if defined(__APPLE__)
+    char path[64];
+    static int serial;
+    std::snprintf(path, sizeof path, "/%s.%d.%d", name, static_cast<int>(getpid()), serial++);
+    const int fd = shm_open(path, O_CREAT | O_RDWR | O_EXCL, 0600);
+    if (fd >= 0) shm_unlink(path);
+#else
+    const int fd = static_cast<int>(syscall(SYS_memfd_create, name, 0u));
+#endif
+    if (fd >= 0 && ftruncate(fd, static_cast<off_t>(bytes)) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+#endif
+}
+
+inline void close_backing(int fd) {
+#if defined(_WIN32)
+    win32::close_backing(fd);
+#else
+    ::close(fd);
+#endif
+}
+
 struct mapping_service {
     mapping_backend backend{};
 

@@ -5,6 +5,8 @@
 #include <cstdint>
 #include "fault_contexts.h"
 
+struct MIR_code_alloc;
+
 namespace host_memory {
 enum class instruction_set : uint8_t { aarch64, x86_64 };
 // A remap is an edit of the host's own page tables, or a call into the kernel.
@@ -28,6 +30,8 @@ struct capabilities {
     bool wake{};
     bool dirty_log{};
     bool exception_reflection{};
+    // A fault's access kind reaches the handler (fault_access::read or write, never unknown).
+    bool fault_direction{};
 };
 
 // mmap-shaped: a backing is a file (fd, offset) whose pages a window maps.
@@ -54,6 +58,45 @@ enum class fault_result : uint8_t { not_ours, retry, resume };
 using fault_handler = fault_result (*)(void *opaque, uint64_t address, fault_access access,
                                        host_fault_context &context);
 #endif
+
+// The host as a guest's runtime sees it, one table per host (HVF, WHP, KVM: el1::host_table(); the process:
+// process_host()), so a binary may hold two. A null entry is one the host does not offer.
+struct host {
+    const char *name{};
+    const capabilities &(*capabilities)(){};
+    // What the host needs ready before anything below (a resident host: before its VM exists).
+    bool (*prepare)(){};
+    // fn(arg) where guest code runs: in the VM on a resident host, in place on the process host. -1
+    // when the run stopped where the host cannot follow it; abandoned_reason then says why.
+    int (*run)(int (*fn)(void *), void *arg){};
+    const char *(*abandoned_reason)(){};
+    // Address space for a guest's windows, PROT_NONE; a resident host's VM knows it.
+    void *(*reserve)(size_t bytes){};
+    // A resident host's mapping backend, installed over the backings and windows (mapping.h). Null
+    // on the process host, where the operating system's own calls map.
+    mapping_backend (*mapping)(){};
+    // Faults in [address, address + bytes) go to handler; one not_ours is the host's to report (a
+    // resident host ends the run and names it; the process host passes it on to the process's
+    // handler before). A resident host takes these, its backings and services, before its first run.
+    bool (*set_fault_handler)(void *address, size_t bytes, fault_handler handler, void *opaque){};
+    // The checkpoint: a page whose store, once armed, traps to handler at the store (keep it short;
+    // it may disarm). The running thread arms and disarms it.
+    bool (*set_checkpoint)(void *page, fault_handler handler, void *opaque){};
+    bool (*arm_checkpoint)(){};
+    void (*disarm_checkpoint)(){};
+    // The timer: handler on the running thread once the guest counter reaches the compare; it
+    // returns the next compare, or 0.
+    bool (*set_timer)(uint64_t (*handler)(void *opaque, uint64_t counter), void *opaque){};
+    void (*schedule_timer)(uint64_t compare){};
+    uint64_t (*counter)(){};
+    uint64_t (*counter_frequency)(){};
+    // A host service, called where guest code runs and answered on the host's side.
+    bool (*set_service)(unsigned id, size_t request_bytes, int (*handler)(void *opaque, void *request),
+                        void *opaque){};
+    int (*call_service)(unsigned id, void *request){};
+    // Code memory: a MIR allocator (map, protect, write) whose code runs where guest code runs.
+    MIR_code_alloc *(*code_memory)(){};
+};
 
 // Host memory mapped writable into a reserved window by address.
 struct window_backend {

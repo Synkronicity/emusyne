@@ -21,6 +21,10 @@ add_library(emusyne-el1-runtime STATIC
     hvf/el1_heap_memory.cpp
     hvf/el1_identity_memory.cpp
     hvf/el1_code_memory.cpp)
+if(_hvf_host)
+    # HVF's table of the host interface (services.h).
+    target_sources(emusyne-el1-runtime PRIVATE hvf/host_hvf.cpp)
+endif()
 target_compile_features(emusyne-el1-runtime PUBLIC cxx_std_23)
 target_include_directories(emusyne-el1-runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/resident
     ${CMAKE_CURRENT_SOURCE_DIR}/hvf ${CMAKE_CURRENT_SOURCE_DIR}/boards)

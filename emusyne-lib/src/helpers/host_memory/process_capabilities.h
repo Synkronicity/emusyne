@@ -31,6 +31,9 @@ inline const capabilities &process_capabilities() {
 #endif
 #if (defined(__linux__) || defined(__ANDROID__)) && defined(__aarch64__)
         .wake = true,
+#else
+        // A Linux arm64 signal keeps its syndrome in a record process_context.h does not read.
+        .fault_direction = true,
 #endif
     };
     return process;

@@ -46,7 +46,7 @@ const host_memory::capabilities &host_capabilities() {
         .remap = host_memory::remap_cost::page_table_edit,
         .ordering = host_memory::memory_ordering::tso_inherent,
         .host_page_bytes = 4096, .granule_bytes = 4096, .address_bits = 47, .vcpus = 1,
-        .wake = true, .exception_reflection = true};
+        .wake = true, .exception_reflection = true, .fault_direction = true};
     return capabilities;
 }
 bool set_tso_memory_model(bool enabled) { return enabled; }
@@ -132,7 +132,8 @@ const host_memory::capabilities &host_capabilities() {
         .remap = host_memory::remap_cost::page_table_edit,
         .ordering = host_memory::memory_ordering::tso_inherent,
         .host_page_bytes = 4096, .granule_bytes = 4096, .address_bits = 47, .vcpus = 1,
-        .process_mapping = true, .wake = true, .dirty_log = true, .exception_reflection = true};
+        .process_mapping = true, .wake = true, .dirty_log = true, .exception_reflection = true,
+        .fault_direction = true};
     return capabilities;
 }
 bool set_tso_memory_model(bool enabled) { return enabled; } // x86 is TSO

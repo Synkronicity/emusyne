@@ -445,7 +445,7 @@ const host_memory::capabilities &host_capabilities() {
         .ordering = host_memory::memory_ordering::tso_selectable,
         .host_page_bytes = static_cast<uint32_t>(getpagesize()), .granule_bytes = 4096,
         .address_bits = static_cast<uint8_t>(stage1_va_bits()), .vcpus = max_vcpus,
-        .process_mapping = true, .in_place_service = true};
+        .process_mapping = true, .in_place_service = true, .fault_direction = true};
     return capabilities;
 }
 
@@ -1824,6 +1824,14 @@ int enter(int (*fn)(void *), void *arg) {
                 static_cast<unsigned long long>(elr - reinterpret_cast<uint64_t>(ei.dli_saddr)),
                 ei.dli_fname && strrchr(ei.dli_fname, '/')
                     ? strrchr(ei.dli_fname, '/') + 1 : "?");
+        // What the frontend can tell its user: a fault no handler claimed, where, and in what.
+        char reason[sizeof abandon_reason];
+        std::snprintf(reason, sizeof reason, "an exception no handler claims (ESR_EL1 %#llx) at %#llx, in %s+%#llx (%s)",
+                      static_cast<unsigned long long>(esr), static_cast<unsigned long long>(far),
+                      ei.dli_sname ? ei.dli_sname : "?",
+                      static_cast<unsigned long long>(elr - reinterpret_cast<uint64_t>(ei.dli_saddr)),
+                      ei.dli_fname && strrchr(ei.dli_fname, '/') ? strrchr(ei.dli_fname, '/') + 1 : "?");
+        note_abandoned(reason);
         return -1;
     }
 }
