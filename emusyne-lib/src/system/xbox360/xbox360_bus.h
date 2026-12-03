@@ -222,6 +222,13 @@ struct core final : jsm_system {
     // HID6 as last spread to every core (mapping_changed).
     u64 hid6_seen{};
     u64 stop_at{};
+    // XBOX360_STATE_HASH=period: a hash of every thread's registers each period of machine cycles;
+    // XBOX360_SLICE_LOG=from,to: each thread's state at each slice start in that span. For comparing
+    // the cached interpreter with the plain one.
+    u64 state_period{}, state_next{}, slice_log_from{}, slice_log_to{};
+    // XBOX360_TRACE_AT=cycles: XBOX360_TRACE's thread traced from that machine time.
+    u64 trace_at{};
+    void log_state(const PPC::core &c, const char *what) const;
     bool mmu_trace{};
     // XBOX360_SATA_TRACE: each command, device control write, packet CDB and interrupt of the SATA ports.
     bool sata_trace{};
