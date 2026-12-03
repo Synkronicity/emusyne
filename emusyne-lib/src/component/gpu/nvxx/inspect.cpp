@@ -402,7 +402,7 @@ std::string describe(const graphics::render_command &command, u32 program_id, u3
     appendf(out, "attributes:");
     for (u32 a = 0; a < 16; ++a) {
         const u32 format = draw.vfmt[a], size = (format >> 4) & 0xf;
-        if (draw.slot[a] >= 0) appendf(out, " v%u=%s x%u", a, vertex_type(format & 0xf), size);
+        if (draw.slot[a] >= 0) appendf(out, " v%u=%s x%u/%u", a, vertex_type(format & 0xf), size, format >> 8);
         else if (draw.constant[a] != std::array<f32, 4>{0, 0, 0, 1})
             appendf(out, " v%u=(%g %g %g %g)", a, draw.constant[a][0], draw.constant[a][1], draw.constant[a][2], draw.constant[a][3]);
     }
