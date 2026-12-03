@@ -118,7 +118,7 @@ struct core final : jsm_system {
     PPC::ci::engine ci;
     bool ci_enabled{};
     void setup_ci();
-    void take_external(PPC::core &c);
+    void take_external(PPC::core &c, bool slice_start);
     // XBOX360_CENSUS=1: every thread counts its instructions by table entry, printed at the stop.
     std::unordered_map<const PPC::op_entry *, u64> census;
     void print_census() const;

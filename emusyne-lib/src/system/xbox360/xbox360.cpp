@@ -33,7 +33,7 @@ core::core() {
         c.mem.fetch = [](void *ctx, u64 ea) { return static_cast<core *>(ctx)->fetch(ea); };
         c.mem.mapping_changed = [](void *ctx, const PPC::mapping_change &m) { static_cast<core *>(ctx)->mapping_changed(m); };
         c.mem.ctrl_written = [](void *ctx, PPC::core &who, u32 v) { static_cast<core *>(ctx)->ctrl_written(who, v); };
-        c.mem.external_check = [](void *ctx, PPC::core &who) { static_cast<core *>(ctx)->take_external(who); };
+        c.mem.external_check = [](void *ctx, PPC::core &who) { static_cast<core *>(ctx)->take_external(who, false); };
         c.shared = &cores[t / 2];
         c.second_thread = t & 1;
         c.own_time = false;
@@ -282,13 +282,15 @@ void core::print_census() const {
 // The interrupt controller's line to a thread: with MSR[EE] set and a vector above its priority
 // pending, the External interrupt. In the reference mode this is asked at each slice's start and
 // after each instruction that leaves EE set; the interrupt's handler acknowledges it at the IIC.
-void core::take_external(PPC::core &c) {
+void core::take_external(PPC::core &c, bool slice_start) {
     if (!(c.regs.msr & PPC::MSR_EE)) return;
     if (iic.deliverable(c.regs.pir) == IIC::VECTOR_NONE) {
         // The Decrementer, below the External interrupt in priority (Book III 6.7). The 1888 kernel
-        // ends each processor's system time slice with it (0x8005FC9C).
-        if (c.dec_pending) {
-            report_unmodelled("xbox360 threads", "the decrementer interrupt: taken at the next slice's start or EE set after DEC passes zero (up to a slice late)");
+        // ends each processor's system time slice with it (0x8005FC9C). Taken at slices' starts
+        // only: the cached interpreter runs mtmsrd inline, so the check after an instruction that
+        // sets EE falls elsewhere there, and the two would part (they agree at slice starts).
+        if (c.dec_pending && slice_start) {
+            report_unmodelled("xbox360 threads", "the decrementer interrupt: taken at the next slice's start after DEC passes zero (up to a slice late)");
             c.take_decrementer_interrupt();
         }
         return;
@@ -377,7 +379,7 @@ void core::run_cpu(u64 budget) {
             any = true;
             running = &c;
             // An interrupt pending at the thread when its slice starts is taken first.
-            take_external(c);
+            take_external(c, true);
             if (ci_enabled) ci.run(c, slice);
             else c.run(slice);
             if (c.stopped) break;
