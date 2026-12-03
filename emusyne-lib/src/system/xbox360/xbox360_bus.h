@@ -176,6 +176,12 @@ struct core final : jsm_system {
     bool xex_key_seeded{};
     // The EDRAM training's CRC comparison hooked to pass (xbox360.cpp, hook_edram_crc_compare).
     void hook_edram_crc_compare();
+    // The display's picture at each frame's end: the scan-out's primary surface (GPU::core::scanout)
+    // drawn into the output buffer being composed.
+    void scan_out();
+    GPU::core::surface shown_surface{};
+    u32 flipped_from{};
+    u64 pc_sample_from{};
     bool edram_crc_hooked{};
     USB::OHCI::memory ohci_memory();
     bool ohci_bus_master(u32 which) const;

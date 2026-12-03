@@ -27,7 +27,8 @@ constexpr u64 RANK_BIT = 1ull << 28;
 // The display controller's registers read here (AVIVO's D1MODE_VIEWPORT_SIZE at +0x6584; the line
 // counter at +0x6530, Xenia's D1MODE_V_COUNTER; the vertical total at +0x6010, which the 1888
 // kernel's mode set writes with the mode's line count less one, inferred from that).
-constexpr u32 V_TOTAL = 0x6010, V_COUNTER = 0x6530, VIEWPORT_SIZE = 0x6584;
+// +0x6014, the active lines (the 1888 kernel's mode set writes the vertical timing at +0x6010-0x601C).
+constexpr u32 V_TOTAL = 0x6010, V_BLANK = 0x6014, V_COUNTER = 0x6530, VIEWPORT_SIZE = 0x6584;
 
 int channel_of(const u32 (&offsets)[2], u32 offset) {
     return offset == offsets[0] ? 0 : offset == offsets[1] ? 1 : -1;
@@ -50,6 +51,24 @@ bool core::display_access(u32 index, bool writing, u32 &value, bool &handled, ch
     const bool ok = writing ? write(index * 4, lanes, why, why_size) : read(index * 4, lanes, clock, why, why_size);
     if (!writing) value = std::byteswap(lanes);
     return ok;
+}
+
+bool core::scanout(surface &s) const {
+    const auto reg = [&](u32 offset) {
+        const u32 i = (offset - DISPLAY_BASE) / 4;
+        return display_written[i] ? std::byteswap(display[i]) : 0u;
+    };
+    if (!(reg(0x6100) & 1)) return false;
+    const u32 x_start = reg(0x612c), y_start = reg(0x6130), x_end = reg(0x6134), y_end = reg(0x6138);
+    s.control = reg(0x6104);
+    s.address = reg(0x6110);
+    s.pitch = reg(0x6120);
+    // Inferred: the window starts at the surface offset plus its start (libxenon writes 0 to both).
+    s.x = reg(0x6124) + x_start;
+    s.y = reg(0x6128) + y_start;
+    s.width = x_end > x_start ? x_end - x_start : 0;
+    s.height = y_end > y_start ? y_end - y_start : 0;
+    return true;
 }
 
 bool core::tick(u64 now, char *why, size_t why_size) {
@@ -266,7 +285,25 @@ bool core::read(u32 offset, u32 &value, u64 now, char *why, size_t why_size) {
             // In the numbers the kernel writes and reads (the CPU's view: these registers' lanes
             // swapped, as with every register here).
             const u64 lines = (std::byteswap(display[total_at]) & 0x3fff) + 1ull;
-            value = std::byteswap(static_cast<u32>((now % frame_cycles) * lines / frame_cycles));
+            u64 line = (now % frame_cycles) * lines / frame_cycles;
+            // Once the mode set has written the active lines (+0x6014: the first in bits 16-28, the
+            // end in bits 0-12) and the viewport (+0x6584, its height in bits 0-11), the counter is in
+            // the viewport's lines: 0 at the first active line, the viewport's height at the active
+            // picture's end, on through the blank. Inferred from its readers: the kernel's flip
+            // (1888: 0x80093F00) waits for it to reach the viewport's height, and bootanim's present
+            // (0x98021440) takes it as a share of that height. On a 480-line mode with a 720-line
+            // viewport, counted in output lines it never got there, and the flip spun for ever.
+            const u32 blank_at = (V_BLANK - DISPLAY_BASE) / 4, view_at = (VIEWPORT_SIZE - DISPLAY_BASE) / 4;
+            if (display_written[blank_at] && display_written[view_at]) {
+                const u32 blank = std::byteswap(display[blank_at]);
+                const u64 first = (blank >> 16) & 0x1fff, end = blank & 0x1fff, height = std::byteswap(display[view_at]) & 0xfff;
+                if (end > first && first < lines && height) {
+                    line = (line + lines - first) % lines * height / (end - first);
+                    report_unmodelled("xbox360 Xenos GPU", "display line counter (+0x6530) read: in the viewport's lines (+0x6584), 0 at the first active line (+0x6014; inferred from its readers)",
+                                      height);
+                }
+            }
+            value = std::byteswap(static_cast<u32>(line & 0x3fff));
             report_unmodelled("xbox360 Xenos GPU", "display line counter (+0x6530) read: derived from the time in the frame, over the vertical total (+0x6010 + 1), by lines", static_cast<u32>(lines));
             return true;
         }
@@ -441,7 +478,7 @@ bool core::write(u32 offset, u32 value, char *why, size_t why_size) {
         display[i] = value;
         display_written[i] = true;
         if (offset == VBLANK_STATUS && (std::byteswap(value) & 0x10)) vblank_occurred = false; // the acknowledge
-        report_unmodelled("xbox360 Xenos GPU: a display register written, kept (no scan-out is modelled), by offset", "+0x6000-0x65FF", offset);
+        report_unmodelled("xbox360 Xenos GPU: a display register written, kept (only the scan-out surface registers act), by offset", "+0x6000-0x65FF", offset);
         // DC_LUT_AUTOFILL (+0x64A0, libxenon's name): bit 0 starts filling the colour lookup table,
         // and libxenon and the 1888 kernel (0x80094A50) wait for bit 1. No table is modelled: the
         // fill is done at once. Values here are as BAR0 holds them, byte-swapped.

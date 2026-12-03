@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <bit>
 #include <vector>
 #include <cstddef>
 #include <deque>
@@ -66,7 +67,8 @@ struct core {
     u32 pfp_addr{}, me_waddr{}, me_raddr{};
 
     // The display controller (D1, AMD's AVIVO layout as the 1888 kernel uses it, 0x80093F28 and
-    // 0x80094068): no scan-out is modelled. Its line counter (+0x6530, read as the kernel's vertical
+    // 0x80094068): the scan-out draws its primary surface (scanout); its timing, scaler and the rest are
+    // not modelled. Its line counter (+0x6530, read as the kernel's vertical
     // blank wait, 0x80093F00, reads it) is derived from where the machine's time falls in its frame:
     // frame_cycles long, lines from the programmed vertical total (+0x6010, the line count less one;
     // NTSC's 525 in the kernel's boot mode 0).
@@ -89,8 +91,17 @@ struct core {
     // the CP's INTERRUPT packets: kept across resets.
     void *machine{};
     bool (*interrupt)(void *machine, u32 cpu_mask, char *why, size_t why_size){};
-    // A held ring tried again, and the display's vertical blank: each millisecond.
+    // The display's vertical blank, and a held ring tried again: each millisecond.
     bool tick(u64 now, char *why, size_t why_size);
+    // A ring held by a WAIT_REG_MEM tried again: the board calls it every WAIT_POLL cycles while the
+    // ring is held. The packet's own poll interval (its last word, 0x100 in Direct3D's) is GPU clocks,
+    // about half a microsecond; a millisecond's poll let the CPU run far ahead of the GPU (bootanim
+    // rewrote a frame's data between its predicated tiles, which then showed two frames at once).
+    static constexpr u64 WAIT_POLL = 4096;
+    bool poll(u64 now, char *why, size_t why_size) {
+        clock = now;
+        return cp.retry(why, why_size);
+    }
     // The display's vertical blank interrupt (AVIVO's names, AMD's register documentation):
     // D1MODE_VBLANK_STATUS (+0x6534) bit 0 set at each frame's start, acknowledged by writing its
     // bit 4; the summary at +0x6544 bit 0; D1MODE_INT_MASK (+0x6540) bit 0 raises the graphics
@@ -99,6 +110,21 @@ struct core {
     bool vblank_occurred{};
     u64 vblank_frame{};
     bool (*graphics_interrupt)(void *machine, char *why, size_t why_size){};
+    // The scan-out's primary surface (D1GRPH, AVIVO's names as libxenon's xenos.h gives them, as
+    // documentation): its address (+0x6110), pitch in pixels (+0x6120), the window in it from the
+    // surface offsets (+0x6124, +0x6128) and the start and end (+0x612C-0x6138), and the control word
+    // (+0x6104; its bits 0-1, the depth, 2 for 32 bits). The CPU's numbers. False until
+    // D1GRPH_ENABLE (+0x6100) bit 0.
+    struct surface {
+        u32 address, pitch, x, y, width, height, control;
+    };
+    [[nodiscard]] bool scanout(surface &s) const;
+    // A display register (+0x6000-0x65FF) as the CPU wrote it: false where never written.
+    bool display_value(u32 offset, u32 &value) const {
+        const u32 i = (offset - DISPLAY_BASE) / 4;
+        value = display_written[i] ? std::byteswap(display[i]) : 0u;
+        return display_written[i];
+    }
     // The machine's time at the latest access or tick: for the command processor's reads of the
     // display's line counter.
     u64 clock{};

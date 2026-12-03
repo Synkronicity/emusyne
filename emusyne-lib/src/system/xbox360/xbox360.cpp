@@ -3,6 +3,7 @@
 #include <cstdlib>
 
 #include "helpers/report_unmodelled.h"
+#include "xenos_tiling.h"
 #include "helpers/sha1.h"
 #include "helpers/test_env.h"
 #include "xbox360.h"
@@ -182,6 +183,7 @@ void core::reset() {
     census.clear();
     xex_key_seeded = false;
     edram_crc_hooked = false;
+    pc_sample_from = test_env("XBOX360_PC_SAMPLE") ? std::strtoull(test_env("XBOX360_PC_SAMPLE"), nullptr, 0) : 0;
     stop_at = test_env("XBOX360_STOP_AT") ? std::strtoull(test_env("XBOX360_STOP_AT"), nullptr, 0) : 0;
     ci.invalidate_all();
     ci.stats = {};
@@ -379,6 +381,14 @@ void core::run_cpu(u64 budget) {
                 break;
             }
         }
+        // A command processor ring held by a WAIT_REG_MEM, polled (GPU::core::WAIT_POLL).
+        if (xenos_gpu.cp.held() && machine_cycles / GPU::core::WAIT_POLL != before / GPU::core::WAIT_POLL) {
+            char why[200];
+            if (!xenos_gpu.poll(machine_cycles, why, sizeof why)) {
+                cpu().stop("%s", why);
+                break;
+            }
+        }
         // XBOX360_STOP_AT=N stops the machine once N machine cycles have passed, for its report.
         if (stop_at && machine_cycles >= stop_at) {
             threads[0].stop("stopped by request at %llu machine cycles (XBOX360_STOP_AT)",
@@ -520,6 +530,14 @@ void core::report_stop() {
         }
         std::fprintf(stderr, "\n");
     }
+    // The display's timing and viewport as the CPU wrote them (the kernel's line waits read them).
+    std::fprintf(stderr, "[xbox360]   display:");
+    for (u32 offset : {0x6000u, 0x6004u, 0x6008u, 0x600cu, 0x6010u, 0x6014u, 0x6018u, 0x601cu, 0x6020u, 0x6580u, 0x6584u}) {
+        u32 value = 0;
+        std::fprintf(stderr, " +%x %s", offset, xenos_gpu.display_value(offset, value) ? "" : "(unwritten)");
+        std::fprintf(stderr, "%x", value);
+    }
+    std::fprintf(stderr, "\n");
     if (const translation t = translate(r.pc, access::fetch); t.what != translation::kind::fault)
         if (const u8 *p = bytes_at(t, 4, false)) {
             const u32 op = (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3];
@@ -614,7 +632,57 @@ bool core::gpu_interrupt(u32 cpu_mask, char *why, size_t why_size) {
 u32 core::finish_frame() {
     run_cpu(CYCLES_PER_FRAME);
     ++frames;
-    return 0;
+    // XBOX360_PC_SAMPLE=frame: from that frame on, each frame's end prints every thread that is not
+    // in the kernel's idle loop (1888: 0x8005F2A0-0x8005F2C0), with its LR and stack pointer.
+    if (pc_sample_from && frames >= pc_sample_from)
+        for (const auto &c : threads)
+            if (c.regs.pc < 0x8005f2a0 || c.regs.pc > 0x8005f2c0)
+                std::fprintf(stderr, "[xbox360 sample] frame %llu thread %u pc %08llx lr %08llx r1 %08llx\n", static_cast<unsigned long long>(frames),
+                             c.regs.pir, static_cast<unsigned long long>(c.regs.pc), static_cast<unsigned long long>(c.regs.lr),
+                             static_cast<unsigned long long>(c.regs.gpr[1]));
+    scan_out();
+    auto &display = pios.display.display;
+    display.active_draw_buffer ^= 1;
+    return display.active_draw_buffer;
+}
+
+// The picture: the scan-out's primary surface as its registers stand at the frame's end. Its pixels
+// are 32 bits, B, G, R, A in memory, tiled in 32x32 blocks as the GPU's 2D textures are (libxenon's
+// console writes its framebuffer so: console.c console_pset32, used as documentation; its layout is
+// XENOS::tiled_offset_2d's). Not modelled: the scaler, the colour matrix and gamma, the overlay, and
+// when in the frame a flip takes effect. The output is 1280x720; a larger surface is cut.
+void core::scan_out() {
+    auto &display = pios.display.display;
+    u32 *out = static_cast<u32 *>(display.output[display.active_draw_buffer]);
+    std::fill_n(out, static_cast<size_t>(DISPLAY_WIDTH) * DISPLAY_HEIGHT, 0xff000000u);
+    GPU::core::surface s{};
+    if (!ram || !xenos_gpu.scanout(s) || !s.width || !s.height || !s.pitch) return;
+    if ((s.control & 3) != 2) {
+        report_unmodelled("xbox360 Xenos GPU", "the scan-out's surface depth (D1GRPH_CONTROL bits 0-1) not 32 bits: not drawn", s.control);
+        return;
+    }
+    report_unmodelled("xbox360 Xenos GPU",
+                      "the scan-out: the primary surface (+0x6110) drawn at each frame's end, 32 bits a pixel, tiled "
+                      "(libxenon's layout); no scaler, colour matrix, gamma or overlay");
+    // Printed where the surface's shape changes, or its address is neither of the last two shown (a
+    // double buffer's flips are not).
+    if ((s.address != shown_surface.address && s.address != flipped_from) || s.pitch != shown_surface.pitch || s.width != shown_surface.width ||
+        s.height != shown_surface.height || s.x != shown_surface.x || s.y != shown_surface.y)
+        std::fprintf(stderr, "[xbox360] scan-out: surface %08x, pitch %u, %ux%u at (%u, %u), control %08x (frame %llu)\n", s.address, s.pitch,
+                     s.width, s.height, s.x, s.y, s.control, static_cast<unsigned long long>(frames));
+    if (s.address != shown_surface.address) {
+        flipped_from = shown_surface.address;
+    }
+    shown_surface = s;
+    const u32 width = std::min(s.width, DISPLAY_WIDTH), height = std::min(s.height, DISPLAY_HEIGHT);
+    const u64 base = s.address & (RAM_SIZE - 1);
+    for (u32 y = 0; y < height; ++y)
+        for (u32 x = 0; x < width; ++x) {
+            const u64 at = base + 4ull * XENOS::tiled_offset_2d(s.x + x, s.y + y, s.pitch, 2);
+            if (at + 4 > RAM_SIZE) continue;
+            const u8 *p = ram + at;
+            out[static_cast<size_t>(y) * DISPLAY_WIDTH + x] = 0xff000000u | u32{p[2]} << 16 | u32{p[1]} << 8 | p[0];
+        }
 }
 
 u32 core::step_master(u32 cycles) {

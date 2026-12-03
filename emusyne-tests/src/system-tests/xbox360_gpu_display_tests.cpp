@@ -54,6 +54,17 @@ int main() {
 
     check(g.write(0x6584, std::byteswap((1280u << 16) | 480u), why, sizeof why), "the viewport size is written");
     check(g.read(0x6584, v, 0, why, sizeof why) && (std::byteswap(v) & 0xfff) == 480, "the viewport size reads back as written");
+    check(line_at(g, FRAME / 2) == 262, "output lines until the active lines are written");
+
+    // The 1888 kernel's 480-line mode with a 960x720 viewport: active lines 38-517 (+0x6014 =
+    // 0x00260206), counted in the viewport's lines from the first active one.
+    check(g.write(0x6014, std::byteswap(0x00260206u), why, sizeof why), "the active lines are written");
+    check(g.write(0x6584, std::byteswap((960u << 16) | 720u), why, sizeof why), "a 720-line viewport is written");
+    const auto at_line = [](u64 output_line) { return output_line * FRAME / 525 + 1; };
+    check(line_at(g, at_line(38)) == 0, "0 at the first active line");
+    check(line_at(g, at_line(278)) == 360, "halfway down the picture, half the viewport");
+    check(line_at(g, at_line(518)) == 720, "the viewport's height at the picture's end (the kernel's flip waits for it)");
+    check(line_at(g, at_line(0)) == (525 - 38) * 720 / 480, "on through the blank");
 
     if (failures) {
         std::printf("%d failure(s)\n", failures);

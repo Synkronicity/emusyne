@@ -197,7 +197,11 @@ bool core::mmio(u32 index, bool writing, u32 &value, bool &handled, char *why, s
             cpu_int_status &= ~value;
             return true;
         case REG::CP_CPU_INT_CNTL: reg = &cpu_int_cntl; break;
-        case REG::CP_RB_BASE: reg = &rb_base; break;
+        case REG::CP_RB_BASE:
+            // A trace, not a report: each ring set up (the kernel's, then each Direct3D device's).
+            if (writing) std::fprintf(stderr, "[xenos] CP_RB_BASE %08x\n", value);
+            reg = &rb_base;
+            break;
         case REG::CP_RB_RPTR_ADDR: reg = &rb_rptr_addr; break;
         case REG::CP_RB_WPTR_DELAY: reg = &rb_wptr_delay; break;
         case REG::SCRATCH_UMSK: reg = &scratch_umsk; break;

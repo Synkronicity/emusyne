@@ -45,8 +45,9 @@ struct core {
     // The CP's own registers through BAR0 (index = offset / 4): true where it took the access,
     // `handled` false where the register is not the CP's. A CP_RB_WPTR write runs the ring.
     bool mmio(u32 index, bool writing, u32 &value, bool &handled, char *why, size_t why_size);
-    // A held ring tried again (a WAIT_REG_MEM): each millisecond of machine time.
+    // A held ring tried again (a WAIT_REG_MEM): polled by the board (GPU::core::poll).
     bool retry(char *why, size_t why_size);
+    [[nodiscard]] bool held() const { return waiting; }
     [[nodiscard]] bool idle() const { return (rptr == wptr && !ib_held) || halted(); }
 
 private:
