@@ -185,6 +185,9 @@ VertexOut nvxx_fixed(uint state, vec4 v[16]) {
         vec3 primary = fixed_states[f].scene.xyz, secondary = vec3(0.0);
         const uint scene_source = (ambient == 1u || ambient == 2u) ? ambient : emission;
         if (scene_source == 1u || scene_source == 2u) primary += fixed_states[f].factor.xyz * NVXX_TRACKED(scene_source).xyz;
+        // An emission that tracks a vertex colour while the ambient tracks one too is that colour itself (the factor
+        // scales the ambient's): ExaSkeleton's room is lit by its vertex colours so, with no light and both registers 0.
+        if (scene_source != emission && (emission == 1u || emission == 2u)) primary += NVXX_TRACKED(emission).xyz;
         const float exponent = fixed_states[f].factor.w;
         for (uint i = 0u; i < 8u; ++i) {
             const uint type = (control.x >> (i * 2u)) & 3u;

@@ -279,6 +279,9 @@ fixed_function_vertex run_fixed_function(const fixed_function_state &front,
         vec3 primary = state.scene, secondary{};
         if (const vec4 *vertex = ambient ? ambient : emission)
             primary = add(primary, modulated(state.factor, xyz(*vertex)));
+        // An emission that tracks a vertex colour while the ambient tracks one too is that colour itself (the factor
+        // scales the ambient's).
+        if (ambient && emission) primary = add(primary, xyz(*emission));
         const f32 exponent = shininess_exponent(state);
         for (u32 i = 0; i < 8; ++i) {
             const u32 type = (state.enabled_lights >> (i * 2)) & 3;
