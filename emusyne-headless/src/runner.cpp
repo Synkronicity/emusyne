@@ -1332,6 +1332,24 @@ i32 run_game(const run_config &input_config)
         }
         if (loop_rc) return loop_rc;
     }
+#if EMUSYNE_HAS_CORE(dreamcast) && DC_JIT_STATS
+    // The link counts a change under the JIT must leave as they were (a diagnostic build's run).
+    if (cfg.kind == jsm::DREAMCAST) {
+        const auto &sh4 = static_cast<DREAMCAST::core *>(sys)->cpu;
+        printf("[dc-link-counts] hl_fill=%llu hl_detect=%llu link_calls=%llu link_fast=%llu compiles=%llu "
+               "recompiles=%llu jit_compiles=%llu jit_flushes=%llu demotes=%llu\n",
+               (unsigned long long)sh4.dbg_hl_fill, (unsigned long long)sh4.dbg_hl_detect,
+               (unsigned long long)sh4.dbg_link_calls, (unsigned long long)sh4.dbg_link_fast,
+               (unsigned long long)sh4.dbg_compiles, (unsigned long long)sh4.dbg_recompiles,
+               (unsigned long long)sh4.dbg_jit_compiles.load(), (unsigned long long)sh4.dbg_jit_flushes,
+#if DC_HOSTMMU_DIAG
+               (unsigned long long)sh4.dbg_hm_demotes
+#else
+               0ull
+#endif
+        );
+    }
+#endif
     if (batch_rec) { rec_flush(); fclose(batch_rec);
         printf("--record: canonical recording saved to %s\n", cfg.record_file.c_str()); }
 
