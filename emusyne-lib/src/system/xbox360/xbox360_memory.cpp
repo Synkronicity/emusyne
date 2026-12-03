@@ -266,7 +266,7 @@ bool core::ethernet_access(u32 offset, u32 io, u32 size, bool writing, u64 &valu
 
 // An OHCI controller's registers (component/usb/ohci.h), little-endian, 32-bit only.
 bool core::ohci_access(u32 which, u32 offset, u32 io, u32 size, bool writing, u64 &value) {
-    USB::OHCI::core &h = ohci[which];
+    ::USB::OHCI::core &h = ohci[which];
     u32 v = writing ? static_cast<u32>(swap_lanes(value, size)) : 0;
     const bool ok = writing ? h.write(offset, static_cast<u8>(size), v) : h.read(offset, static_cast<u8>(size), v, machine_cycles);
     if (!ok) {
@@ -288,7 +288,7 @@ bool core::ohci_bus_master(u32 which) const {
     return false;
 }
 
-USB::OHCI::memory core::ohci_memory() {
+::USB::OHCI::memory core::ohci_memory() {
     return {this,
             [](void *ctx, u32 address, void *data, u32 size) {
                 auto *m = static_cast<core *>(ctx);
@@ -306,7 +306,7 @@ USB::OHCI::memory core::ohci_memory() {
 
 void core::ohci_frames() {
     for (u32 i = 0; i < ohci.size(); ++i) {
-        USB::OHCI::core &h = ohci[i];
+        ::USB::OHCI::core &h = ohci[i];
         if (h.operational() && ohci_bus_master(i)) h.run_frame(ohci_memory());
         h.next_frame = h.operational() ? (machine_cycles / CLOCK_PERIOD + 1) * CLOCK_PERIOD : 0;
         ohci_interrupt(i);
@@ -337,7 +337,7 @@ void core::audio_interrupt() {
 
 // An EHCI controller's registers (component/usb/ehci.h), little-endian, against machine time.
 bool core::ehci_access(u32 which, u32 offset, u32 io, u32 size, bool writing, u64 &value) {
-    USB::EHCI::core &e = ehci[which];
+    ::USB::EHCI::core &e = ehci[which];
     const char *why = "";
     u32 v = writing ? static_cast<u32>(swap_lanes(value, size)) : 0;
     const bool ok = writing ? e.write(offset, size, v, machine_cycles, why) : e.read(offset, size, v, machine_cycles, why);

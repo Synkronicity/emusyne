@@ -10,6 +10,7 @@
 #include "helpers/test_env.h"
 #include "xbox360.h"
 #include "xbox360_bus.h"
+#include "helpers/hardware_session.h"
 #include "component/cpu/ppc/host_mmu/ppc_host_mmu.h"
 
 jsm_system *xbox360_new() {
@@ -48,6 +49,7 @@ core::core() {
             if (m->ram_in_layer) PPC::host_mmu::invalidate_code(page);
         };
     setup_ci();
+    XBOX360::USB::wire_controller_ports(*this);
     soc.fuses = &fuses;
     // A first-board Xenon's CPU: DD3 or older by libxenon's board table. Whether launch units read
     // 0x710200 (DD2) instead is not settled; CB 8192 only asks whether it is below 0x710700.
@@ -200,6 +202,7 @@ void core::reset() {
     census.clear();
     xex_key_seeded = false;
     edram_crc_hooked = false;
+    controller_security_hooked = false;
     pc_sample_from = test_env("XBOX360_PC_SAMPLE") ? std::strtoull(test_env("XBOX360_PC_SAMPLE"), nullptr, 0) : 0;
     stop_at = test_env("XBOX360_STOP_AT") ? std::strtoull(test_env("XBOX360_STOP_AT"), nullptr, 0) : 0;
     state_period = test_env("XBOX360_STATE_HASH") ? std::strtoull(test_env("XBOX360_STATE_HASH"), nullptr, 0) : 0;
@@ -444,6 +447,7 @@ void core::run_cpu(u64 budget) {
             audio_interrupt();
             seed_retail_xex_key();
             hook_edram_crc_compare();
+            hook_controller_security();
             // A command processor ring held by a WAIT_REG_MEM tries again.
             char why[200];
             if (!xenos_gpu.tick(machine_cycles, why, sizeof why)) {
@@ -708,6 +712,34 @@ void core::hook_edram_crc_compare() {
                       "holds has no source (the owner's decision)");
 }
 
+// The controller security method's challenge rounds (1888 kernel): after a controller's
+// identification block passes (0x800A8AE0) and its category's protocol version matches its
+// security descriptor's (0x800A8BE4), the kernel would start the encrypted challenge and verify
+// rounds (0x800A87D0). Hooked to finish as they do when the controller passes: the completion with
+// status 0 (0x800A1D90), which keeps the security record the identification filled. A newer version
+// than the category's passes the same way; an older one still asks the other request (0x800A8BEC).
+// No controller key is used (the owner's decision, 2026-12-03: patch now, answer the method later).
+void core::hook_controller_security() {
+    static constexpr u32 AT = 0xa8c3c;
+    static constexpr std::array<u32, 5> EXPECTED{0x40990010, 0x3c80c005, 0x60841012, 0x4bfffe60, 0x4bfffb85};
+    static constexpr u32 LI_R4_0 = 0x38800000, B_TO_COMPLETION = 0x4bfffe64; // b 0x800A8AA4: mr r3,r31; bl 0x800A1D90
+    if (controller_security_hooked || !ram) return;
+    const auto word = [&](u32 at) { return u32{ram[at]} << 24 | u32{ram[at + 1]} << 16 | u32{ram[at + 2]} << 8 | ram[at + 3]; };
+    for (u32 i = 0; i < EXPECTED.size(); ++i)
+        if (word(AT + 4 * i) != EXPECTED[i]) return;
+    const auto put = [&](u32 at, u32 value) {
+        for (u32 i = 0; i < 4; ++i) ram[at + i] = static_cast<u8>(value >> (24 - 8 * i));
+    };
+    put(AT, LI_R4_0);
+    put(AT + 4, B_TO_COMPLETION);
+    ci.invalidate_page(AT >> 12);
+    if (ram_in_layer) PPC::host_mmu::invalidate_code(AT >> 12);
+    controller_security_hooked = true;
+    report_unmodelled("xbox360 kernel",
+                      "the controller security method's challenge rounds (1888: 0x800A8C3C) hooked to pass after the "
+                      "identification block: no controller key (the owner's decision)");
+}
+
 // The graphics interrupt (the display's vertical blank): the Xenos bridge's graphics routing
 // (+0x104004C, the kernel's code 0x42: bit 31 on, the target threads' mask in bits 8-13, the vector
 // divided by 4 in bits 0-5; 1888's 0x80000496, vector 0x58 at thread 2, its handler 0x8009DAC0).
@@ -807,6 +839,21 @@ void core::get_framevars(framevars &out) {
     out = {};
     out.master_frame = frames;
     out.master_cycle = machine_cycles;
+}
+
+// A wired controller in the first front USB port from power-on, as a console is played: the
+// dashboard's first-run setup waits for one.
+bool core::populate_hardware_session(emulation_session &session, u64 root_device_id, session_error &error) {
+    const hardware_catalog &catalog = get_hardware_catalog();
+    const device_type_description *controller = catalog.find_device_type({"xbox360.controller"});
+    if (!controller) {
+        error.kind = SEK_unknown_device_type;
+        error.item_id = "xbox360.controller";
+        error.message = "Xbox 360 controller type is not registered";
+        return false;
+    }
+    device_instance *pad = session.create_independent_device(*controller, 0, error);
+    return pad && session.attach(root_device_id, {"usb.front.1"}, pad->id, {"usb"}, DR_attached, error);
 }
 
 } // namespace XBOX360
