@@ -1,3 +1,4 @@
+#include <bit>
 #include <cstdio>
 
 #include "helpers/report_unmodelled.h"
@@ -21,6 +22,11 @@ bool block::peek(u32 offset, u32 &value) const {
     if (i < 0 || !written[i]) return false;
     value = values[i];
     return true;
+}
+
+void block::reverse_written() {
+    for (size_t i = 0; i < values.size(); ++i)
+        if (written[i]) values[i] = std::byteswap(values[i]);
 }
 
 bool block::read(u32 offset, u32 &value, char *why, size_t why_size) {

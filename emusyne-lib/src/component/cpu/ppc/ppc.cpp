@@ -1,3 +1,4 @@
+#include <bit>
 #include <cstdarg>
 #include <cstdio>
 
@@ -110,6 +111,11 @@ u64 core::run(u64 budget) {
                                      static_cast<unsigned long long>(regs.gpr[r + 2]), static_cast<unsigned long long>(regs.gpr[r + 3]),
                                      static_cast<unsigned long long>(regs.gpr[r + 4]), static_cast<unsigned long long>(regs.gpr[r + 5]),
                                      static_cast<unsigned long long>(regs.gpr[r + 6]), static_cast<unsigned long long>(regs.gpr[r + 7]));
+                    // The FPRs as doubles, and CR.
+                    std::fprintf(stderr, "[ppc hit]   cr %08x", static_cast<unsigned>(regs.cr_value()));
+                    for (u32 f = 0; f < 32; ++f)
+                        if (regs.fpr[f]) std::fprintf(stderr, " f%u=%.9g", f, std::bit_cast<double>(regs.fpr[f]));
+                    std::fprintf(stderr, "\n");
                 }
         }
         regs.pc = next_address(cia + 4);

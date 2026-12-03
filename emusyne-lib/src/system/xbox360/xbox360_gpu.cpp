@@ -378,6 +378,17 @@ bool core::write(u32 offset, u32 value, char *why, size_t why_size) {
             std::snprintf(why, why_size, "Xenos GPU +0xE0 written %08x: only 00000010 (libxenon's and the kernel's) is modelled", value);
             return false;
         }
+        // The byte-order switch (inferred; the owner's decision pending): CB writes the GPU's
+        // registers as little-endian numbers (its script's stwbrx), the kernel and libxenon with
+        // plain stores and loads, and both mean the same numbers: CB's +0x210, 9, is what
+        // libxenon's xenos_init_phase1 reads plainly and asserts (the GPU clock, 500 MHz), and what
+        // the 1888 kernel reads to compute it (0x800DE570). +0xE0's own read-back (libxenon's
+        // check) is that switch seen on itself. So at this write the registers written before it
+        // turn round: what CB wrote reads as the same number through the kernel's plain loads.
+        if (e0 != E0_AFTER) {
+            regs.reverse_written();
+            report_unmodelled("xbox360 Xenos GPU", "+0xE0 written: taken as the register aperture's byte-order switch; registers written before it (CB's) read as the same numbers through plain loads (inferred)");
+        }
         e0 = E0_AFTER;
         return true;
     }

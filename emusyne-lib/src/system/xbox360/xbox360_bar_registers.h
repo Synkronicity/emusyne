@@ -45,6 +45,8 @@ struct block {
     bool write(u32 offset, u32 value, char *why, size_t why_size);
     // The value last written at `offset`, without a read's effects; false if none was.
     bool peek(u32 offset, u32 &value) const;
+    // Every value written so far with its bytes reversed (a byte-order switch; the GPU's +0xE0).
+    void reverse_written();
 
 private:
     int index(u32 offset) const;
