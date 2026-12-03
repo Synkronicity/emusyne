@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <functional>
 #include <SDL3/SDL.h>
+#include "app_trace.h"
 
 class EmuThread {
 public:
@@ -19,8 +20,10 @@ public:
         owner_idle = std::move(idle);
         quit.store(false, std::memory_order_relaxed);
         th = std::thread([this, finish = std::move(finish)] {
+            app_trace::emu_thread_begin();
             run_loop();
             if (finish) finish();
+            app_trace::emu_thread_end();
         });
     }
 
@@ -88,8 +91,13 @@ private:
                 SDL_DelayNS(2'000'000ull);
                 continue;
             }
-            if (produce) produce();
-            else SDL_DelayNS(2'000'000ull);
+            if (produce) {
+                app_trace::emu_work(true);
+                produce();
+                app_trace::emu_work(false);
+            } else {
+                SDL_DelayNS(2'000'000ull);
+            }
         }
     }
 

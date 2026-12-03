@@ -72,6 +72,9 @@ extern char **environ;
 #include "my_texture.h"
 #include <SDL3/SDL_vulkan.h>
 #include "render/vk_context.h"
+#include "app_trace.h"
+#include "helpers/waiting_in.h"
+#include "render/vk_driver_info.h"
 #include "render/vk_external_memory.h"
 #include "vma/vk_mem_alloc.h"
 #ifdef __APPLE__
@@ -114,6 +117,9 @@ extern char **environ;
 #include "helpers/test_env.h"
 
 #include "tinyfiledialogs.h"
+#if defined(__ANDROID__)
+bool android_headset();
+#endif
 #include "bios_service.h"
 #include <cmath>
 #include "system/nds/nds_bus.h" // NDS Render Inspector poly-list window
@@ -1820,11 +1826,35 @@ void imgui_emusyne_app::render_xbox_gpu_view()
 {
     if (!device || !(fsys && fsys->sys && which == jsm::systems::XBOX)) return;
     if (benchmark_mode && bench_spec.render_off) return; // the machine runs without a host renderer
+#if defined(__ANDROID__)
+    {
+        // What the machine does, every few seconds: a game that stops drawing while the emulation runs on.
+        static u64 next_ns = 0, frames_before = 0, flips_before = 0;
+        const u64 now_ns = SDL_GetTicksNS();
+        if (app_trace::tracing() && now_ns >= next_ns) {
+            const auto *machine = static_cast<const XBOX::core *>(fsys->sys);
+            const u64 frames = machine->frames, flips = machine->gpu.guest_flips;
+            std::fprintf(stderr, "[guest] Xbox: %llu frames (+%llu), %llu shown by the game (+%llu), its CPU at %08x\n",
+                         static_cast<unsigned long long>(frames), static_cast<unsigned long long>(frames - frames_before),
+                         static_cast<unsigned long long>(flips), static_cast<unsigned long long>(flips - flips_before),
+                         machine->cpu.regs.EIP);
+            frames_before = frames;
+            flips_before = flips;
+            next_ns = now_ns + 5'000'000'000ull;
+        }
+    }
+#endif
     // Under the emulation thread the host renderer draws; the window shows the display it composes
     // where the devices share an image, else the scanout's frames in the machine's display buffers.
     if (xbox_host_renderer) {
         follow_xbox_timing();
         follow_xbox_render_scale();
+        static const void *traced = nullptr;
+        if (traced != fsys) {
+            traced = fsys;
+            app_trace::mark("the window shows the Xbox's display (%s)",
+                            host_display_sharing() ? "the renderer's image" : "the scanout's frames");
+        }
         show_host_display();
         return;
     }
@@ -3959,6 +3989,7 @@ void imgui_emusyne_app::run_xbox_mt_benchmark_batch() {}
 void imgui_emusyne_app::el1_start_failed(std::string reason)
 {
     std::fprintf(stderr, "[el1-gui] the machine cannot start: %s\n", reason.c_str());
+    app_trace::mark("the machine cannot start: %s", reason.c_str());
     el1_failure_reason = std::move(reason);
     el1_failed.store(true);
     el1_stopped.store(true);
@@ -3992,6 +4023,7 @@ bool imgui_emusyne_app::el1_stop_ends_app()
 void imgui_emusyne_app::gui_mt_start()
 {
     if (emu_thread.running() || emu_start_pending) return;
+    app_trace::mark("the emulation is starting");
     // A new start: the last machine's stop (and its reason) is behind it.
     el1_stopped.store(false);
     el1_failed.store(false);
@@ -4167,7 +4199,11 @@ void imgui_emusyne_app::gui_mt_start()
         }
 #endif
         if (xbox_host_renderer && (xbox_host_renderer_core != fsys->sys || !draws)) retire_xbox_host_renderer();
-        if (!xbox_host_renderer && draws) xbox_host_renderer = new NVxx_host_renderer();
+        if (!xbox_host_renderer && draws) {
+            app_trace::mark("the Xbox renderer is being made");
+            jsm::waiting w("making the Xbox renderer");
+            xbox_host_renderer = new NVxx_host_renderer();
+        }
         xbox_host_renderer_core = draws ? fsys->sys : nullptr;
         // "Rendering", "Vertex copies on the GPU", and the headset's two eyes, as the renderer is first set up.
         // Accurate is precise math and edges sampled as at 1x; the disc's title may ask for the edges under Fast.
@@ -9375,6 +9411,7 @@ void imgui_emusyne_app::render_bios_warning()
 
 void imgui_emusyne_app::resume_after_bios_download()
 {
+    app_trace::mark("the BIOS is in place: the launch resumes");
     const bios_resume_kind kind = bios_resume.kind;
     const jsm::systems system = bios_resume.system;
     const std::string path = std::move(bios_resume.path);
@@ -9809,7 +9846,7 @@ void imgui_emusyne_app::render_main_menu_bar()
         ImGui::Separator();
 #if defined(EMUSYNE_XR)
         // The headset's activity, with this one's arguments; this one then ends (a machine at a time).
-        if (!g_xr_mode && ImGui::MenuItem("Open in Headset (VR)") && xr::open_headset_activity(g_launch_args))
+        if (!g_xr_mode && android_headset() && ImGui::MenuItem("Open in Headset (VR)") && xr::open_headset_activity(g_launch_args))
             done = true;
 #endif
         if (ImGui::MenuItem("Quit"))
@@ -11063,8 +11100,12 @@ void imgui_emusyne_app::render_window_manager()
 
 full_system* imgui_emusyne_app::create_fsys()
 {
+    app_trace::mark("the machine is being made");
     auto *f = new full_system();
     f->runtime_config = pc_runtime_override;
+#if defined(__ANDROID__)
+    if (!f->runtime_config.xbox_honest_fences) f->runtime_config.xbox_run_ahead_fences = true;
+#endif
     f->voice = &voice;
     f->platform_setup(device); // 'device' is the vk_context* here; propagates it to my_texture setup
     return f;
@@ -12671,6 +12712,7 @@ void imgui_emusyne_app::load_path_for_system(jsm::systems system, const char *pa
     // that entry, destroying its std::string and leaving the raw pointer dangling.
     const std::string path_owned(path);
     path = path_owned.c_str();
+    app_trace::mark("loading %s", path);
 
     if (rec_file) record_finish();
 
@@ -12937,6 +12979,7 @@ void imgui_emusyne_app::boot_bios_for_system(jsm::systems system)
 
 void imgui_emusyne_app::load_machine_bundle(const char *path, const char *media)
 {
+    app_trace::mark("loading the machine %s", path ? path : "(none)");
     machine_bundle_manifest manifest;
     if (path && std::filesystem::path(path).extension() == ".xmachine") {
         load_error_title = "Xbox .xmachine files are retired.";
@@ -13785,6 +13828,9 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
         if (!strcmp(argv[i], "--console")) { console.active = console.interface_given = true; continue; }
         if (!strcmp(argv[i], "--desktop")) { console.active = false; console.interface_given = true; continue; }
         if (!strcmp(argv[i], "--windowed")) { console.windowed = true; continue; }
+#if defined(VK_NO_PROTOTYPES)
+        if (!strcmp(argv[i], "--vulkan-driver") && i + 1 < argc) { vk_dispatch_choose_driver(argv[++i]); continue; }
+#endif
         if (!strcmp(argv[i], "--system")) {
             if (++i == argc) { std::fprintf(stderr, "--system requires a system, as xbox or genesis\n"); std::exit(2); }
             if (!console.set_scope(argv[i])) std::exit(2);
@@ -13823,13 +13869,12 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
         std::exit(2);
     }
 #if defined(__ANDROID__)
-    console.available = false; // the Quest's own interface
-#else
+    if (android_headset() && !(console.interface_given && console.active)) console.available = false; // a headset's controllers point at its panel
+#endif
     // Without --console (the console interface alone) or --desktop (the full GUI over it), the full GUI is on
     // if it was left on. A benchmark, a replay or a recording has the desktop's alone.
     if (startup_benchmark_zip[0] || startup_replay_path[0] || startup_record_path[0]) console.available = false;
-    else if (!console.interface_given) console.active = !console_ui::opens_full_gui(*this);
-#endif
+    else if (console.available && !console.interface_given) console.active = !console_ui::opens_full_gui(*this);
     if (console.active && !console.windowed) console.windowed = console_ui::opens_windowed(*this);
     if (console.active) {
         // A launch with a game is that game's system: the session is its emulator, and leaving the
@@ -14884,6 +14929,7 @@ void imgui_emusyne_app::render_xbox_disk_choice()
 void imgui_emusyne_app::do_play()
 {
     if (!fsys || !fsys->machine || !fsys->machine->devices) return;
+    app_trace::mark("play");
     // Refuse to start a machine whose media could not be found. Booting anyway produces a
     // symptom far from the cause -- an empty drive and "Invalid system disk" -- and hides the
     // fact that the machine was never assembled as configured.
@@ -17053,6 +17099,106 @@ static void set_window_icon(SDL_Window *window) {
 }
 #endif
 
+// Where the device has no dynamic rendering (an Android emulator's GPU, some phones' older drivers), the
+// menus draw into the window's image through a render pass: the image arrives cleared, in
+// COLOR_ATTACHMENT_OPTIMAL, and stays so for what follows.
+namespace {
+struct menu_pass {
+    VkRenderPass pass{};
+    std::vector<VkFramebuffer> framebuffers;
+    u32 generation{~0u};
+
+    bool make(vk_context &vk) {
+        VkAttachmentDescription color{};
+        color.format = vk.swapchain_format;
+        color.samples = VK_SAMPLE_COUNT_1_BIT;
+        color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        color.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        color.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        color.initialLayout = color.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        VkAttachmentReference reference{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription subpass{};
+        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.colorAttachmentCount = 1;
+        subpass.pColorAttachments = &reference;
+        VkSubpassDependency before{};
+        before.srcSubpass = VK_SUBPASS_EXTERNAL;
+        before.dstSubpass = 0;
+        before.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        before.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        before.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        before.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        VkRenderPassCreateInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+        info.attachmentCount = 1;
+        info.pAttachments = &color;
+        info.subpassCount = 1;
+        info.pSubpasses = &subpass;
+        info.dependencyCount = 1;
+        info.pDependencies = &before;
+        return vkCreateRenderPass(vk.device, &info, nullptr, &pass) == VK_SUCCESS;
+    }
+
+    void drop_framebuffers(vk_context &vk) {
+        for (VkFramebuffer framebuffer : framebuffers) vkDestroyFramebuffer(vk.device, framebuffer, nullptr);
+        framebuffers.clear();
+    }
+
+    VkFramebuffer framebuffer(vk_context &vk, u32 image) {
+        if (generation != vk.swapchain_generation) {
+            drop_framebuffers(vk);
+            framebuffers.resize(vk.swapchain_views.size());
+            for (size_t i = 0; i < framebuffers.size(); i++) {
+                VkFramebufferCreateInfo info{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+                info.renderPass = pass;
+                info.attachmentCount = 1;
+                info.pAttachments = &vk.swapchain_views[i];
+                info.width = vk.swapchain_extent.width;
+                info.height = vk.swapchain_extent.height;
+                info.layers = 1;
+                if (vkCreateFramebuffer(vk.device, &info, nullptr, &framebuffers[i]) != VK_SUCCESS) framebuffers[i] = VK_NULL_HANDLE;
+            }
+            generation = vk.swapchain_generation;
+        }
+        return image < framebuffers.size() ? framebuffers[image] : VK_NULL_HANDLE;
+    }
+
+    void destroy(vk_context &vk) {
+        drop_framebuffers(vk);
+        if (pass) vkDestroyRenderPass(vk.device, pass, nullptr);
+        pass = VK_NULL_HANDLE;
+    }
+};
+}
+
+#if defined(__ANDROID__)
+static bool SDLCALL trace_event(void *, SDL_Event *event) {
+    switch (event->type) {
+    case SDL_EVENT_TERMINATING: app_trace::mark("Android ends the app"); break;
+    case SDL_EVENT_LOW_MEMORY: app_trace::mark("Android is low on memory"); break;
+    case SDL_EVENT_WILL_ENTER_BACKGROUND:
+        app_trace::foreground(false);
+        app_trace::mark("the app goes to the background");
+        break;
+    case SDL_EVENT_DID_ENTER_FOREGROUND:
+        app_trace::foreground(true);
+        app_trace::mark("the app is in front again");
+        break;
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+        app_trace::mark("the window is %dx%d pixels", event->window.data1, event->window.data2);
+        break;
+    case SDL_EVENT_FINGER_DOWN: app_trace::mark("touch at %.2f, %.2f", event->tfinger.x, event->tfinger.y); break;
+    case SDL_EVENT_KEY_DOWN:
+        if (!event->key.repeat) app_trace::mark("key %s", SDL_GetScancodeName(event->key.scancode));
+        break;
+    case SDL_EVENT_GAMEPAD_ADDED: app_trace::mark("a gamepad is connected"); break;
+    case SDL_EVENT_GAMEPAD_REMOVED: app_trace::mark("a gamepad is disconnected"); break;
+    default: break;
+    }
+    return true;
+}
+#endif
+
 static int vulkan_main(imgui_emusyne_app &app) {
     // Captured (relative-mode) mouse deltas must not pass through the host OS pointer
     // acceleration curve: the guest applies its own, and stacking the two makes captured
@@ -17065,7 +17211,19 @@ static int vulkan_main(imgui_emusyne_app &app) {
     // driver, HIDAPI and IOKit open them all. SDL_JOYSTICK_MFI=1 in the environment brings it back.
     SDL_SetHint(SDL_HINT_JOYSTICK_MFI, "0");
 #endif
+#if defined(__ANDROID__)
+    // Android's Back (a phone's gesture, some pads' button) otherwise ends the activity.
+    SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) { printf("Error: SDL_Init(): %s\n", SDL_GetError()); return -1; }
+#if defined(__ANDROID__)
+    // [settings] trace_log = 1: the steps, beats and watchdog in the log (app_trace.h), to find where the app stops.
+    if (app.settings.get_setting_int("trace_log", 0)) {
+        app_trace::begin_tracing();
+        SDL_AddEventWatch(trace_event, nullptr);
+        app_trace::mark("SDL is up");
+    }
+#endif
     // Trace log lands next to the .exe, not in whatever the CWD happens to be. (SDL owns this string.)
     dbglog_file_set_dir(SDL_GetBasePath());
     float main_scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
@@ -17086,6 +17244,11 @@ static int vulkan_main(imgui_emusyne_app &app) {
         if (app.default_win_w > usable.w) app.default_win_w = usable.w;
         if (app.default_win_h > usable.h) app.default_win_h = usable.h;
     }
+#if defined(__ANDROID__)
+    // The menus are laid out for a landscape screen, as the games' pictures are: a phone or tablet shows them
+    // that way round, either way up.
+    if (!android_headset()) SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+#endif
     SDL_Window *window = SDL_CreateWindow(win_title.c_str(), win_w, win_h, wf);
     g_main_window = window;
     if (!window) { printf("Error: SDL_CreateWindow(): %s\n", SDL_GetError()); return 1; }
@@ -17098,7 +17261,31 @@ static int vulkan_main(imgui_emusyne_app &app) {
     static vk_context vk;
     static ui_script ui;
     if (const char *script = test_env("EMUSYNE_UI_SCRIPT"); script && *script && ui.load(script)) vk.swapchain_readable = true;
-    if (!vk.init(window, getenv("VK_VALIDATION") != nullptr)) { printf("Error: vk_context init failed\n"); return 1; }
+#if defined(VK_NO_PROTOTYPES) && defined(__ANDROID__)
+#if EMUSYNE_TURNIP
+    // [settings] gpu_driver: 0 automatic, 1 the system's, 2 Turnip (which the APK carries). Automatic: Turnip where
+    // the system's Qualcomm compiler builds only the generic pipelines (render/vk_driver_info.h); on a newer one,
+    // the system's driver draws faster.
+    if (!vk_dispatch_driver_chosen()) {
+        const int choice = app.settings.get_setting_int("gpu_driver", 0);
+        const unsigned compiler = choice == 0 ? vk_dispatch_system_qualcomm_compiler() : 0;
+        if (compiler) printf("vk: Qualcomm shader compiler E%03u.%02u\n", compiler / 100, compiler % 100);
+        if (choice == 2 || (compiler && compiler < qualcomm_compiler_specializes))
+            vk_dispatch_choose_driver("libvulkan_freedreno_app.so");
+    }
+#endif
+#endif
+    bool vk_ready = vk.init(window, getenv("VK_VALIDATION") != nullptr);
+#if defined(VK_NO_PROTOTYPES) && defined(__ANDROID__)
+    if (!vk_ready && std::strcmp(vk_dispatch_driver_name(), "the system's") != 0) {
+        printf("vk: %s did not start: the system's driver\n", vk_dispatch_driver_name());
+        vk.destroy();
+        vk_dispatch_choose_driver("");
+        vk_dispatch_reset();
+        vk_ready = vk.init(window, getenv("VK_VALIDATION") != nullptr);
+    }
+#endif
+    if (!vk_ready) { printf("Error: vk_context init failed\n"); return 1; }
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -17133,10 +17320,18 @@ static int vulkan_main(imgui_emusyne_app &app) {
     ii.MinImageCount = vk.swapchain_min_images < 2 ? 2 : vk.swapchain_min_images;
     ii.ImageCount = static_cast<u32>(vk.swapchain_images.size());
     ii.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
-    ii.UseDynamicRendering = true;
+    static menu_pass menus;
+    ii.UseDynamicRendering = vk.dynamic_rendering && vk.CmdBeginRendering && vk.CmdEndRendering;
     VkPipelineRenderingCreateInfoKHR prci = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR };
     prci.colorAttachmentCount = 1; prci.pColorAttachmentFormats = &vk.swapchain_format;
-    ii.PipelineInfoMain.PipelineRenderingCreateInfo = prci;
+    if (ii.UseDynamicRendering) ii.PipelineInfoMain.PipelineRenderingCreateInfo = prci;
+    else if (menus.make(vk)) {
+        ii.PipelineInfoMain.RenderPass = menus.pass;
+        printf("vk: no dynamic rendering: the menus draw through a render pass\n");
+    } else {
+        printf("Error: vk: no dynamic rendering, and no render pass for the menus\n");
+        return 1;
+    }
     app.platform_setup(&vk);
     ImGui_ImplVulkan_Init(&ii);
 
@@ -17183,10 +17378,26 @@ static int vulkan_main(imgui_emusyne_app &app) {
     // before a refresh made it (on screen a refresh later), one 1.2 ms before missed it, and one
     // earlier in the refresh (~8 ms before) showed a refresh later too.
     constexpr u64 present_lead_ns = 2'500'000;
+#if defined(__ANDROID__)
+    bool surface_stale = false;
+#endif
     auto take_image = [&] {
+#if defined(__ANDROID__)
+        if (surface_stale) {
+            if (!vk.recreate_surface()) { have_image = false; acq = VK_ERROR_SURFACE_LOST_KHR; return; }
+            surface_stale = false;
+            make_render_done();
+        }
+#endif
         const u64 began = SDL_GetTicksNS();
-        vkWaitForFences(vk.device, 1, &in_flight[frame], VK_TRUE, UINT64_MAX);
-        acq = vkAcquireNextImageKHR(vk.device, vk.swapchain, UINT64_MAX, img_avail[frame], VK_NULL_HANDLE, &img);
+        {
+            jsm::waiting w("the window's last frame on this slot (vkWaitForFences)");
+            vkWaitForFences(vk.device, 1, &in_flight[frame], VK_TRUE, UINT64_MAX);
+        }
+        {
+            jsm::waiting w("the window's next image (vkAcquireNextImageKHR)");
+            acq = vkAcquireNextImageKHR(vk.device, vk.swapchain, UINT64_MAX, img_avail[frame], VK_NULL_HANDLE, &img);
+        }
         have_image = acq >= VK_SUCCESS;
         if (have_image) {
             VkCommandBuffer cb = clears[frame];
@@ -17209,6 +17420,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
             VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
             si.waitSemaphoreCount = 1; si.pWaitSemaphores = &img_avail[frame]; si.pWaitDstStageMask = &wait_stage;
             si.commandBufferCount = 1; si.pCommandBuffers = &cb;
+            jsm::waiting w("the window's clear (vkQueueSubmit)");
             vkQueueSubmit(vk.queue, 1, &si, VK_NULL_HANDLE);
         }
         g_present_ns += SDL_GetTicksNS() - began;
@@ -17226,6 +17438,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
     std::atexit(leave_at_once_unless_in_order); // registered last of the start's: the first to run at an exit
 #endif
     while (!quit && !app.done) {
+        app_trace::ui_beat();
         if (!have_image) {
             take_image();
             // The display frees the window's image as it takes the last frame: a refresh late, that
@@ -17242,6 +17455,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
                             ? refresh_after(frame_work_ns + 500'000 + present_lead_ns) : 0;
         if (paced_refresh) {
             const u64 start_lead_ns = frame_work_ns + gpu_margin_ns + present_lead_ns;
+            jsm::waiting w("the Xbox's next display frame (paced)");
             app.wait_xbox_display(before_refresh(paced_refresh, start_lead_ns + refresh_period_ns()),
                                   before_refresh(paced_refresh, start_lead_ns));
         }
@@ -17252,6 +17466,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
         // refresh's time regardless: the window still takes input and shows its own UI.
         if (!paced_refresh && have_image && app.follows_xbox_frames()) {
             const auto now = std::chrono::steady_clock::now();
+            jsm::waiting w("the Xbox's next display frame");
             app.wait_xbox_display(frames_seen_at, now + std::chrono::milliseconds(16));
         }
         frames_seen_at = std::chrono::steady_clock::now();
@@ -17265,6 +17480,13 @@ static int vulkan_main(imgui_emusyne_app &app) {
                     (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == SDL_GetWindowID(window))) quit = true;
                 continue;
             }
+#if defined(__ANDROID__)
+            if ((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) && event.key.scancode == SDL_SCANCODE_AC_BACK) {
+                event.key.scancode = SDL_SCANCODE_ESCAPE;
+                event.key.key = SDLK_ESCAPE;
+            }
+            if (event.type == SDL_EVENT_DID_ENTER_FOREGROUND) surface_stale = true;
+#endif
             ImGui_ImplSDL3_ProcessEvent(&event);
             app.console.note_mouse(event);
             gp::handle_event(event); // open/close gamepads on hotplug
@@ -17396,6 +17618,13 @@ static int vulkan_main(imgui_emusyne_app &app) {
         frames_held = 0;
 
         u64 _pr0 = SDL_GetTicksNS(); // DIAG: time the swapchain present path (fence wait + UI GPU composite + present)
+#if defined(__ANDROID__)
+        if (!have_image && (acq == VK_ERROR_SURFACE_LOST_KHR || acq == VK_ERROR_OUT_OF_DATE_KHR)) {
+            if (acq == VK_ERROR_OUT_OF_DATE_KHR && vk.recreate_swapchain()) make_render_done();
+            else { surface_stale = true; SDL_Delay(10); }
+            continue;
+        }
+#endif
         if (!have_image && acq == VK_ERROR_OUT_OF_DATE_KHR) { if (vk.recreate_swapchain()) make_render_done(); else SDL_Delay(10); continue; }
         if (!have_image) {
             // The window's device takes no more work (lost when a command buffer of it faulted, say):
@@ -17420,15 +17649,27 @@ static int vulkan_main(imgui_emusyne_app &app) {
         app.record_host_display_copy(cb); // the Xbox display's newest frame into the window's image
 
         // The image comes cleared, and ready to draw into (take_image).
-        VkRenderingAttachmentInfoKHR att = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR };
-        att.imageView = vk.swapchain_views[img]; att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        VkRenderingInfoKHR ri = { VK_STRUCTURE_TYPE_RENDERING_INFO_KHR };
-        ri.renderArea = { { 0, 0 }, vk.swapchain_extent };
-        ri.layerCount = 1; ri.colorAttachmentCount = 1; ri.pColorAttachments = &att;
-        vk.CmdBeginRendering(cb, &ri);
-        ImGui_ImplVulkan_RenderDrawData(draw_data, cb);
-        vk.CmdEndRendering(cb);
+        if (menus.pass) {
+            VkRenderPassBeginInfo rb = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+            rb.renderPass = menus.pass;
+            rb.framebuffer = menus.framebuffer(vk, img);
+            rb.renderArea = { { 0, 0 }, vk.swapchain_extent };
+            if (rb.framebuffer) {
+                vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
+                ImGui_ImplVulkan_RenderDrawData(draw_data, cb);
+                vkCmdEndRenderPass(cb);
+            }
+        } else {
+            VkRenderingAttachmentInfoKHR att = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR };
+            att.imageView = vk.swapchain_views[img]; att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingInfoKHR ri = { VK_STRUCTURE_TYPE_RENDERING_INFO_KHR };
+            ri.renderArea = { { 0, 0 }, vk.swapchain_extent };
+            ri.layerCount = 1; ri.colorAttachmentCount = 1; ri.pColorAttachments = &att;
+            vk.CmdBeginRendering(cb, &ri);
+            ImGui_ImplVulkan_RenderDrawData(draw_data, cb);
+            vk.CmdEndRendering(cb);
+        }
 
         window_shot shot;
         const bool shooting = !ui.shot().empty() && record_window_shot(vk, cb, vk.swapchain_images[img], shot);
@@ -17447,7 +17688,10 @@ static int vulkan_main(imgui_emusyne_app &app) {
         VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
         si.commandBufferCount = 1; si.pCommandBuffers = &cb;
         if (!paced_refresh) { si.signalSemaphoreCount = 1; si.pSignalSemaphores = &render_done[img]; }
-        vkQueueSubmit(vk.queue, 1, &si, in_flight[frame]);
+        {
+            jsm::waiting w("the window's frame (vkQueueSubmit)");
+            vkQueueSubmit(vk.queue, 1, &si, in_flight[frame]);
+        }
         if (shooting) {
             vkWaitForFences(vk.device, 1, &in_flight[frame], VK_TRUE, UINT64_MAX);
             write_window_shot(vk, shot, ui.shot());
@@ -17483,7 +17727,11 @@ static int vulkan_main(imgui_emusyne_app &app) {
             present_times.swapchainCount = 1; present_times.pTimes = &present_time;
             pi.pNext = &present_times;
         }
-        VkResult pres = vkQueuePresentKHR(vk.queue, &pi);
+        VkResult pres;
+        {
+            jsm::waiting w("the window's present (vkQueuePresentKHR)");
+            pres = vkQueuePresentKHR(vk.queue, &pi);
+        }
         const u64 presented = SDL_GetTicksNS();
         g_display_cycle_ns.store(vk.display_cycle_ns(), std::memory_order_relaxed);
         if (present_log) {
@@ -17502,9 +17750,19 @@ static int vulkan_main(imgui_emusyne_app &app) {
         }
         g_paced_present_ns = paced_refresh ? presented : 0;
         g_present_ns += presented - _pr0;
-        if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR) { if (vk.recreate_swapchain()) make_render_done(); }
+#if defined(__ANDROID__)
+        // Android answers SUBOPTIMAL to every frame of a turned display whose turning is the compositor's:
+        // only a new window size needs a new swapchain.
+        const bool remake = pres == VK_ERROR_OUT_OF_DATE_KHR;
+#else
+        const bool remake = pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR;
+#endif
+        if (remake) { if (vk.recreate_swapchain()) make_render_done(); }
         else if (vk.apply_present()) make_render_done(); // a vsync change from this frame
         else if (vk.follow_window_size()) make_render_done();
+#if defined(__ANDROID__)
+        if (pres == VK_ERROR_SURFACE_LOST_KHR) surface_stale = true;
+#endif
 
         frame = (frame + 1) % FIF;
     }
@@ -17520,6 +17778,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
     for (auto s : render_done) vkDestroySemaphore(vk.device, s, nullptr);
     for (int i = 0; i < FIF; i++) { vkDestroySemaphore(vk.device, img_avail[i], nullptr); vkDestroyFence(vk.device, in_flight[i], nullptr); }
     ImGui_ImplVulkan_Shutdown();
+    menus.destroy(vk);
     ImGui_ImplSDL3_Shutdown();
     // Include changes made just before exit, before ImGui's dirty timer expired.
     if (layout_path) ImGui::SaveIniSettingsToDisk(layout_path);

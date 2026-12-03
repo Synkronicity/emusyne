@@ -4,6 +4,10 @@
 #if defined(__APPLE__)
 #define PPC_CI_SETJMP(buffer) _setjmp(buffer)
 #define PPC_CI_LONGJMP(buffer) _longjmp(buffer, 1)
+#elif defined(_WIN32)
+// Windows keeps no signal mask: setjmp's jump is sigsetjmp(buffer, 0)'s.
+#define PPC_CI_SETJMP(buffer) setjmp(buffer)
+#define PPC_CI_LONGJMP(buffer) longjmp(buffer, 1)
 #else
 #define PPC_CI_SETJMP(buffer) sigsetjmp(buffer, 0)
 #define PPC_CI_LONGJMP(buffer) siglongjmp(buffer, 1)

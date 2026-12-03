@@ -58,6 +58,7 @@ struct console_ui {
     const std::vector<BIOSCheckResult> &bios_files(imgui_emusyne_app &app, jsm::systems system) const;
     void bios_files_changed() { bios_results_system = -1; }
     void choose_bios_folder(imgui_emusyne_app &app, jsm::systems system);
+    void choose_bios_file(imgui_emusyne_app &app, jsm::systems system, int index);
     void find_bios();
     void poll_bios_scan(imgui_emusyne_app &app);
     [[nodiscard]] bool take_bios_change() {

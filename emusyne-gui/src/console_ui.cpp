@@ -26,6 +26,7 @@
 #include "helpers/hardware_catalog.h"
 #include "helpers/hardware_configuration.h"
 #include "helpers/sys_interface.h"
+#include "app_trace.h"
 
 namespace {
 
@@ -1041,6 +1042,23 @@ void console_ui::choose_bios_folder(imgui_emusyne_app &app, jsm::systems system)
     bios_recheck = true;
 }
 
+void console_ui::choose_bios_file(imgui_emusyne_app &app, jsm::systems system, int index) {
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+    const std::vector<BIOSCheckResult> &files = bios_files(app, system);
+    if (!mode || !mode->firmware || index < 0 || index >= static_cast<int>(files.size())) return;
+    const firmware_file_description &file = *files[static_cast<size_t>(index)].file;
+    const std::string slug(mode->firmware->directory_id);
+    const std::string own = app.settings.get_bios_file(slug.c_str(), file.filename);
+    const std::string start = own.empty() ? bios_get_dir(system, app.settings) + "/" : own;
+    const std::string title = std::string(AppSettings::sys_to_label(system)) + " - " + std::string(file.filename);
+    const char *picked = tinyfd_openFileDialog(title.c_str(), start.c_str(), 0, nullptr, nullptr, 0);
+    if (!picked || !picked[0]) return;
+    const firmware_file_location where = bios_file_location(file, picked);
+    app.settings.set_bios_file(slug.c_str(), file.filename, where.path.c_str(), where.member.c_str());
+    bios_results_system = -1;
+    bios_recheck = true;
+}
+
 void console_ui::find_bios() {
     if (bios_scan.active()) return;
     const char *root = tinyfd_selectFolderDialog("Find BIOS files in a folder and the folders in it", "");
@@ -1094,8 +1112,16 @@ void console_ui::render_bios_warning(imgui_emusyne_app &app) {
     y += text_size(18 * s, where.c_str(), wrap).y + 18 * s;
     const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
     const std::vector<BIOSCheckResult> &files = bios_files(app, system);
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    int file_clicked = -1, file_wanted = -1;
     for (size_t i = 0; i < files.size(); ++i) {
         if (y > b.y - 110 * s) break;
+        if (file_wanted < 0 && files[i].status != bios_status::ok && !(files[i].file->optional && files[i].status == bios_status::missing))
+            file_wanted = static_cast<int>(i);
+        if (!first && mouse.x >= x && mouse.x < x + wrap && mouse.y >= y - 4 * s && mouse.y < y + 26 * s) {
+            dl->AddRectFilled({x - 10 * s, y - 4 * s}, {x + wrap, y + 26 * s}, COL_PANEL_FOCUS, 8 * s);
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) file_clicked = static_cast<int>(i);
+        }
         const settings_row row{settings_row::bios_file, std::string(files[i].file->filename), "", static_cast<int>(i)};
         unsigned int color = COL_DIM;
         const std::string state = bios_row_value(app, row, mode, color);
@@ -1110,11 +1136,13 @@ void console_ui::render_bios_warning(imgui_emusyne_app &app) {
         text(dl, 18 * s, {x, b.y - 92 * s}, COL_TEXT, toast.c_str());
     }
     const int clicked = clickable_hints(dl, {x, b.y - 50 * s}, s,
-        {{"A", "Choose the BIOS folder"}, {"Y", "Find BIOS files"}, {"B", "Close"}}, !first);
+        {{"A", "Choose the BIOS folder"}, {"X", "Choose a file"}, {"Y", "Find BIOS files"}, {"B", "Close"}}, !first);
     if (first) return;
-    if (nav.accept || clicked == 0) choose_bios_folder(app, system);
-    else if (nav.alt2 || clicked == 1) find_bios();
-    else if (nav.back || clicked == 2) {
+    if (file_clicked >= 0) choose_bios_file(app, system, file_clicked);
+    else if (nav.accept || clicked == 0) choose_bios_folder(app, system);
+    else if (nav.alt || clicked == 1) choose_bios_file(app, system, file_wanted >= 0 ? file_wanted : 0);
+    else if (nav.alt2 || clicked == 2) find_bios();
+    else if (nav.back || clicked == 3) {
         app.show_bios_warning = false;
         app.bios_resume = {};
         bios_panel_shown = false;
@@ -1629,6 +1657,7 @@ void console_ui::launch(imgui_emusyne_app &app, const game_entry &game) {
             computer_asked = f;
             return;
         }
+    app_trace::mark("the menu launches %s", game.path.c_str());
     // An Xbox hard disk keeps no bundle: it starts as a disk does.
     if (game.machine && is_machine(std::filesystem::path(game.path).extension().string()))
         app.load_machine_bundle(game.path.c_str());
@@ -2022,7 +2051,12 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         else find_bios();
         break;
     }
-    case settings_row::bios_file: break;
+    case settings_row::bios_file: {
+        if (step) return;
+        const core_mode_description *m = family ? model(app, *family) : nullptr;
+        if (m) choose_bios_file(app, m->system, row.index);
+        break;
+    }
     case settings_row::games_folder: case settings_row::games_folder_add:
         if (step || !family) return;
         if (row.kind == settings_row::games_folder) remove_folder(app, *family, row.index);
@@ -3419,6 +3453,11 @@ void console_ui::render_full_gui_notice(imgui_emusyne_app &app, const nav_input 
 
 // The keys that open the menu over a game: the menu hotkey (Esc) and F1.
 static std::string menu_keys(imgui_emusyne_app &app) {
+#if defined(__ANDROID__)
+    // A phone's Back is the app's Escape (application.cpp), and it has no F1.
+    (void)app;
+    return "Back";
+#endif
     const Binding key = app.settings.get_hotkey("console_menu");
     if (key.is_none() || (key.source == BindingSource::Keyboard && key.key == ImGuiKey_F1)) return "F1";
     return key.display_name() + " or F1";
@@ -3749,7 +3788,12 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
 }
 
 int console_ui::perf_overlay(imgui_emusyne_app &app) const {
-    return std::clamp(app.settings.get_setting_int("perf_overlay", 0), 0, 4);
+#if defined(__ANDROID__)
+    constexpr int shown_first = 2; // the frame rate, on a phone with no keyboard to show it
+#else
+    constexpr int shown_first = 0;
+#endif
+    return std::clamp(app.settings.get_setting_int("perf_overlay", shown_first), 0, 4);
 }
 
 void console_ui::step_perf_overlay(imgui_emusyne_app &app) {
@@ -3917,7 +3961,15 @@ void console_ui::render_in_game(imgui_emusyne_app &app) {
         // View + Menu or L4 + R4 held together, the Guide button, F1, the menu hotkey (Esc) or a click on the strip
         // at the top opens the menu.
         const bool strip_clicked = active && menu_strip(app, dl, s, now);
-        bool chord = false, guide = asked || strip_clicked || (host_keys && ImGui::IsKeyPressed(ImGuiKey_F1, false));
+#if defined(__ANDROID__)
+        // An Xbox game has no use for a phone's screen: a tap on it opens the menu.
+        const bool tapped = active && !app.show_bios_warning && !app.show_load_error && !app.xbox_disk_choice.open &&
+                            ImGui::GetIO().MouseSource == ImGuiMouseSource_TouchScreen && left_click();
+        if (tapped) app_trace::mark("a tap opens the menu");
+#else
+        const bool tapped = false;
+#endif
+        bool chord = false, guide = asked || strip_clicked || tapped || (host_keys && ImGui::IsKeyPressed(ImGuiKey_F1, false));
         for (int p = 0; p < gp::count(); ++p) {
             chord |= gp::button_idx(p, SDL_GAMEPAD_BUTTON_BACK) && gp::button_idx(p, SDL_GAMEPAD_BUTTON_START);
             guide |= gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_GUIDE);
@@ -3936,8 +3988,13 @@ void console_ui::render_in_game(imgui_emusyne_app &app) {
             nav = {}; // the press that opened it is not the menu's (Esc is its back)
         }
         if (!menu_open && now < hint_until) {
+#if defined(__ANDROID__)
+            const std::string keys = gp::any() ? "Hold View + Menu or L4 + R4 for the menu"
+                                               : "Tap the screen or press Back for the menu";
+#else
             const std::string keys = gp::any() ? "Hold View + Menu or L4 + R4 for the menu"
                                                : "Press " + menu_keys(app) + " for the menu";
+#endif
             const char *line = keys.c_str();
             const ImVec2 size = text_size(18 * s, line);
             const ImVec2 at{vp->Pos.x + vp->Size.x - size.x - 40 * s, vp->Pos.y + vp->Size.y - size.y - 32 * s};

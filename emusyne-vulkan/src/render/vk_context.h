@@ -114,9 +114,12 @@ struct vk_context {
     bool swapchain_readable{};
     std::vector<VkImage> swapchain_images;
     std::vector<VkImageView> swapchain_views;
+    u32 swapchain_generation{}; // counts the swapchains made: views of an older one are gone
     u32 swapchain_min_images{};
     bool software_render{false};
     bool recreate_swapchain();
+    // Android destroys a window's surface while its activity is in the background; a new one comes with it back.
+    bool recreate_surface();
     // Wayland never reports the swapchain out of date when the window's size or scale changes: it follows the
     // window's pixel size itself.
     bool follow_window_size();

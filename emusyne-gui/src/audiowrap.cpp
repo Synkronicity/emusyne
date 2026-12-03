@@ -622,10 +622,10 @@ audio_output_ring *audiowrap::add_stream(u32 sample_rate, u32 num_channels,
         s.lpf = lpf;
         s.applied_in_rate = sample_rate; // matches Init; the callback re-Adjusts only on a real rate change
         s.cur_base_rate = sample_rate; // variable-rate sources move this via ring rate-markers
-        printf("\nAudio stream: resampling %u Hz → %d Hz (lpf %u, vol %.2f)",
+        printf("Audio stream: resampling %u Hz → %d Hz (lpf %u, vol %.2f)\n",
                sample_rate, output_rate, lpf, static_cast<f64>(mix_volume));
     } else {
-        printf("\nAudio stream: passthrough %u Hz (vol %.2f)",
+        printf("Audio stream: passthrough %u Hz (vol %.2f)\n",
                sample_rate, static_cast<f64>(mix_volume));
     }
 

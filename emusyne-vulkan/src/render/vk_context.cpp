@@ -4,8 +4,13 @@
 #endif
 #include <type_traits>
 #include "render/vk_context.h"
+#if defined(VK_NO_PROTOTYPES) && defined(__ANDROID__)
+#include "render/vk_bridge_present.h"
+#define EMUSYNE_VK_BRIDGE 1
+#endif
 #include "helpers/console_diagnostics.h"
 #include "helpers/test_env.h"
+#include "helpers/waiting_in.h"
 
 #ifdef JSM_VULKAN
 #include <algorithm>
@@ -57,7 +62,11 @@ bool device_ext_available(VkPhysicalDevice p, const char *name) {
 
 std::vector<const char *> vk_context::instance_extensions(bool validation) const {
     std::vector<const char *> exts;
+#if defined(EMUSYNE_VK_BRIDGE)
+    if (window && !vk_bridge::needed()) {
+#else
     if (window) {
+#endif
         u32 n = 0;
         const char *const *sdl = SDL_Vulkan_GetInstanceExtensions(&n);
         for (u32 i = 0; i < n; i++) exts.push_back(sdl[i]);
@@ -111,11 +120,36 @@ void vk_select_moltenvk() {
 }
 #endif
 
+// The window's surface: SDL's, or on a driver without surfaces (vk_bridge) the bridge's over Android's window.
+static bool make_window_surface(SDL_Window *window, VkInstance instance, VkSurfaceKHR &surface) {
+#if defined(EMUSYNE_VK_BRIDGE)
+    if (vk_bridge::needed()) {
+        VkAndroidSurfaceCreateInfoKHR info{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
+        info.window = static_cast<ANativeWindow *>(SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr));
+        if (info.window && vkCreateAndroidSurfaceKHR(instance, &info, nullptr, &surface) == VK_SUCCESS) return true;
+        printf("vk: the bridge's surface failed\n");
+        return false;
+    }
+#endif
+    if (SDL_Vulkan_CreateSurface(window, instance, nullptr, &surface)) return true;
+    printf("vk: SDL_Vulkan_CreateSurface failed: %s\n", SDL_GetError());
+    return false;
+}
+
 bool vk_context::init(SDL_Window *in_window, bool enable_validation) {
 #if defined(__APPLE__)
     vk_select_moltenvk();
 #endif
     window = in_window;
+#if defined(VK_NO_PROTOTYPES)
+    if (!vkCreateInstance) {
+        if (!vk_dispatch_set_loader(vk_dispatch_chosen_loader())) {
+            printf("vk: no Vulkan driver (%s)\n", vk_dispatch_driver_name());
+            return false;
+        }
+        printf("vk: driver %s\n", vk_dispatch_driver_name());
+    }
+#endif
     const bool validation = enable_validation && layer_available(VALIDATION_LAYER);
     if (enable_validation && !validation) printf("vk: %s is not installed; running without validation\n", VALIDATION_LAYER);
 
@@ -145,6 +179,12 @@ bool vk_context::init(SDL_Window *in_window, bool enable_validation) {
     const VkResult instance_made = made_by ? made_by->create_instance(made_by->user, ici, instance)
                                            : vkCreateInstance(&ici, nullptr, &instance);
     if (instance_made != VK_SUCCESS) { printf("vk: instance create failed\n"); return false; }
+#if defined(VK_NO_PROTOTYPES)
+    vk_dispatch_load_instance(instance);
+#endif
+#if defined(EMUSYNE_VK_BRIDGE)
+    vk_bridge::install();
+#endif
 
     if (validation) {
         auto fn = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT"));
@@ -158,9 +198,7 @@ bool vk_context::init(SDL_Window *in_window, bool enable_validation) {
         }
     }
 
-    if (window && !SDL_Vulkan_CreateSurface(window, instance, nullptr, &surface)) {
-        printf("vk: SDL_Vulkan_CreateSurface failed: %s\n", SDL_GetError()); return false;
-    }
+    if (window && !make_window_surface(window, instance, surface)) return false;
 
     if (!pick_physical_device()) return false;
     if (!create_logical_device()) return false;
@@ -283,7 +321,12 @@ bool vk_context::create_logical_device() {
     qci.queueFamilyIndex = queue_family; qci.queueCount = 1; qci.pQueuePriorities = &prio;
 
     std::vector<const char *> exts;
+#if defined(EMUSYNE_VK_BRIDGE)
+    if (surface && vk_bridge::needed()) vk_bridge::device_extensions(phys, exts);
+    else if (surface) exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+#else
     if (surface) exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+#endif
     const bool portability_subset = device_ext_available(phys, "VK_KHR_portability_subset");
     if (portability_subset) exts.push_back("VK_KHR_portability_subset");
     if (device_ext_available(phys, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)) { exts.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME); dynamic_rendering = true; }
@@ -446,6 +489,9 @@ bool vk_context::create_logical_device() {
                                          : vkCreateDevice(phys, &dci, nullptr, &device);
     if (device_made != VK_SUCCESS) { printf("vk: device create failed\n"); return false; }
     vkGetDeviceQueue(device, queue_family, 0, &queue);
+#if defined(EMUSYNE_VK_BRIDGE)
+    if (surface && vk_bridge::needed()) vk_bridge::attach(phys, device, queue, queue_family);
+#endif
     CmdBeginRendering = reinterpret_cast<PFN_vkCmdBeginRenderingKHR>(vkGetDeviceProcAddr(device, "vkCmdBeginRenderingKHR"));
     CmdEndRendering = reinterpret_cast<PFN_vkCmdEndRenderingKHR>(vkGetDeviceProcAddr(device, "vkCmdEndRenderingKHR"));
     if (display_timing) {
@@ -509,6 +555,7 @@ bool vk_context::apply_present() {
 }
 
 bool vk_context::recreate_swapchain() {
+    jsm::waiting waiting("making the window's swapchain");
     i32 w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window, &w, &h);
     if (w <= 0 || h <= 0) return false;
@@ -557,7 +604,9 @@ bool vk_context::recreate_swapchain() {
     swapchain_readable = swapchain_readable && (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     if (swapchain_readable) sci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    sci.preTransform = caps.currentTransform;
+    // The frames are drawn as the window stands: a turned display (Android's) is the compositor's to turn.
+    sci.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
+                           ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
     sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     sci.presentMode = present_mode;
     sci.clipped = VK_TRUE;
@@ -567,11 +616,13 @@ bool vk_context::recreate_swapchain() {
     if (vkCreateSwapchainKHR(device, &sci, nullptr, &ns) != VK_SUCCESS) { printf("vk: swapchain create failed\n"); return false; }
 
     destroy_swapchain();
+    if (old) vkDestroySwapchainKHR(device, old, nullptr);
     swapchain = ns;
 
     u32 in = 0; vkGetSwapchainImagesKHR(device, swapchain, &in, nullptr);
     swapchain_images.resize(in); vkGetSwapchainImagesKHR(device, swapchain, &in, swapchain_images.data());
     swapchain_views.resize(in);
+    swapchain_generation++;
     for (u32 i = 0; i < in; i++) {
         VkImageViewCreateInfo vi = {};
         vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -579,6 +630,7 @@ bool vk_context::recreate_swapchain() {
         vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCreateImageView(device, &vi, nullptr, &swapchain_views[i]);
     }
+    printf("vk: the window's swapchain: %ux%u, %u images\n", ext.width, ext.height, in);
     return true;
 }
 
@@ -586,6 +638,18 @@ bool vk_context::follow_window_size() {
     i32 w = 0, h = 0;
     if (!window || !SDL_GetWindowSizeInPixels(window, &w, &h)) return false;
     return w > 0 && h > 0 && (w != window_pixels_w || h != window_pixels_h) && recreate_swapchain();
+}
+
+bool vk_context::recreate_surface() {
+    if (!window) return false;
+    jsm::waiting waiting("making the window's surface");
+    vkDeviceWaitIdle(device);
+    destroy_swapchain();
+    if (swapchain) { vkDestroySwapchainKHR(device, swapchain, nullptr); swapchain = VK_NULL_HANDLE; }
+    if (surface) { vkDestroySurfaceKHR(instance, surface, nullptr); surface = VK_NULL_HANDLE; }
+    if (!make_window_surface(window, instance, surface)) return false;
+    printf("vk: a new surface for the window\n");
+    return recreate_swapchain();
 }
 
 void vk_context::destroy_swapchain() {

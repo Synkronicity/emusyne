@@ -313,6 +313,10 @@ if(_xenos_renderer)
         src/render/xenos_host_renderer_vk.cpp
         src/render/xenos_host_renderer_vk.h)
 endif()
+if(ANDROID)
+    list(APPEND EMUSYNE_VULKAN_SOURCES src/render/vk_dispatch.cpp src/render/vk_dispatch.h src/render/vk_dispatch_list.inc
+         src/render/vk_bridge_present.cpp src/render/vk_bridge_present.h)
+endif()
 add_library(emusyne-vulkan STATIC ${EMUSYNE_VULKAN_SOURCES})
 add_dependencies(emusyne-vulkan dc_vk_shaders)
 target_include_directories(emusyne-vulkan PUBLIC
@@ -327,6 +331,11 @@ target_compile_definitions(emusyne-vulkan PUBLIC JSM_VULKAN)
 # functions: VMA is built without its 1.3 paths there, in every file that includes it alike.
 if(ANDROID)
     target_compile_definitions(emusyne-vulkan PUBLIC VMA_VULKAN_VERSION=1002000)
+    # Android runs the driver it chooses (the system's or the Turnip it carries): every command through
+    # vk_dispatch.h's pointers, in every C++ file that sees Vulkan.
+    target_compile_definitions(emusyne-vulkan PUBLIC VK_NO_PROTOTYPES)
+    target_compile_options(emusyne-vulkan PUBLIC
+        "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/src/render/vk_dispatch.h>")
 endif()
 # The MoltenVK the Vulkan loader is pointed at first (vk_select_moltenvk): ours, built from the fork whose
 # fragment shaders read colour input attachments through framebuffer fetch, until MoltenVK's own does.
@@ -337,7 +346,11 @@ if(APPLE AND EMUSYNE_MOLTENVK_ICD)
 endif()
 target_link_directories(emusyne-vulkan PUBLIC
         "${EMUSYNE_LOCAL_LIBS_DIR}/bin" "${EMUSYNE_LOCAL_LIBS_DIR}/lib")
-target_link_libraries(emusyne-vulkan PUBLIC emusyne-lib ${EMUSYNE_SDL3_LIBRARY} ${Vulkan_LIBRARIES})
+if(ANDROID)
+    target_link_libraries(emusyne-vulkan PUBLIC emusyne-lib ${EMUSYNE_SDL3_LIBRARY} dl nativewindow)
+else()
+    target_link_libraries(emusyne-vulkan PUBLIC emusyne-lib ${EMUSYNE_SDL3_LIBRARY} ${Vulkan_LIBRARIES})
+endif()
 
 if(EMUSYNE_PC_GLIDE_TEXTURE_PROFILE)
     set_property(SOURCE src/render/pc_glide_renderer_vk.cpp APPEND PROPERTY

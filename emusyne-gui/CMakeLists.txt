@@ -86,8 +86,13 @@ target_sources(
         src/virtual_input.h
         src/build.h
         src/my_texture.h
-        vendor/tinyfiledialogs/tinyfiledialogs.c
 )
+# Android has no zenity or kdialog for tinyfiledialogs: its dialogs are the system's picker.
+if(ANDROID)
+    target_sources(emusyne-gui PRIVATE src/android_dialogs.cpp src/android_trace.cpp)
+else()
+    target_sources(emusyne-gui PRIVATE vendor/tinyfiledialogs/tinyfiledialogs.c)
+endif()
 
 # Add a subset of ImGui source files directly to the executable to fit our use case
 target_sources(
@@ -153,6 +158,23 @@ if(ANDROID AND EMUSYNE_OPENXR_ANDROID_DIR)
     add_custom_command(TARGET emusyne-gui POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy "${_openxr_loader}"
                     ${CMAKE_BINARY_DIR}/android-libs/${ANDROID_ABI}/libopenxr_loader.so)
+endif()
+# Mesa's Turnip (freedreno's Vulkan driver, MIT) built for Android, packaged beside libmain.so: the GUI draws with it
+# on Adreno GPUs whose Qualcomm compiler builds only the generic pipelines (render/vk_driver_info.h). It needs
+# libhardware.so, which apps cannot load, under the name libdmhwshim.so.
+set(EMUSYNE_ANDROID_TURNIP "" CACHE FILEPATH "Mesa's Turnip built for Android (libvulkan_freedreno_app.so)")
+if(ANDROID AND EMUSYNE_ANDROID_TURNIP)
+    if(NOT EXISTS "${EMUSYNE_ANDROID_TURNIP}")
+        message(FATAL_ERROR "EMUSYNE_ANDROID_TURNIP: no ${EMUSYNE_ANDROID_TURNIP}")
+    endif()
+    add_library(dmhwshim SHARED src/android_hwshim.c)
+    add_dependencies(emusyne-gui dmhwshim)
+    target_compile_definitions(emusyne-gui PRIVATE EMUSYNE_TURNIP=1)
+    add_custom_command(TARGET emusyne-gui POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:dmhwshim>
+                    ${CMAKE_BINARY_DIR}/android-libs/${ANDROID_ABI}/libdmhwshim.so
+            COMMAND ${CMAKE_COMMAND} -E copy "${EMUSYNE_ANDROID_TURNIP}"
+                    ${CMAKE_BINARY_DIR}/android-libs/${ANDROID_ABI}/libvulkan_freedreno_app.so)
 endif()
 emusyne_enable_el1(emusyne-gui)
 if(APPLE)

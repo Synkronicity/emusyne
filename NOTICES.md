@@ -28,6 +28,7 @@ Releases before this one were distributed under the MIT License, and stay so.
 | stb_image, stb_image_write (Sean Barrett) | `emusyne-gui/vendor/stb_image.h`, `stb_image_write.h` | Public domain or MIT (end of each file) |
 | tinyfiledialogs (Guillaume Vareille) | `emusyne-gui/vendor/tinyfiledialogs` | zlib (in `tinyfiledialogs.h`) |
 | Vulkan Memory Allocator (Advanced Micro Devices) | `emusyne-gui/vendor/vma` | MIT (in `vk_mem_alloc.h`) |
+| Mesa's Turnip (freedreno's Vulkan driver), in the Android APK | built apart from Emusyne; packaged from `EMUSYNE_ANDROID_TURNIP` | MIT, with the other permissive licenses Mesa's `docs/license.rst` lists |
 | nxdk runtime, inside the Xbox dashboard `xboxdash.xbe` | `emusyne-lib/src/system/xbox/dashboard` | MIT; CC0-1.0 (PDCLib); Apache-2.0 with the LLVM exception (compiler-rt builtins) |
 
 Not bundled: the PC's Bochs system and VGA BIOS (LGPL) are downloaded by the user
