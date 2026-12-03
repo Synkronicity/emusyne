@@ -1,10 +1,12 @@
 // The host interface's table (services.h's host) for an x86-64 resident runtime (WHP, KVM), over its
 // own API. Included inside namespace el1's unnamed namespace after the includer names:
 //   rt, the runtime's namespace (and rt::code_memory); table_name;
+//   prepare_runtime(), what the runtime needs ready first; run_guest, how fn(arg) runs in the VM (the
+//   runtime's own enter, or el1::enter where that adds the setup a run needs);
 //   reserve_address_space(bytes) and release_address_space(at, bytes), the host side's own;
 //   unclaimed(saved), which stops the VM over a fault nothing claimed (naming it where it can);
 //   resume(saved), which continues the guest from a context.
-bool prepare() { return rt::initialize() && rt::code_memory::initialize(); }
+bool prepare() { return prepare_runtime(); }
 
 // The host's side only: inside the VM, address space is the runtime's reserve service's.
 void *reserve(size_t bytes) {
@@ -185,7 +187,7 @@ const host_memory::host table{
     .name = table_name,
     .capabilities = &host_capabilities,
     .prepare = &prepare,
-    .run = &rt::enter,
+    .run = run_guest,
     .abandoned_reason = &rt::abandoned_reason,
     .reserve = &reserve,
     .mapping = &mapping,

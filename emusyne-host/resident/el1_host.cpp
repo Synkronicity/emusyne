@@ -102,6 +102,10 @@ namespace {
 // The host interface's table, over WHP's own API.
 namespace rt = ::whp;
 constexpr const char *table_name = "whp";
+// The heap arena first: el1::enter registers the allocations in it, and maps the runtime's modules
+// (ucrtbase, libc++, ...) the guest's C code calls, which whp::enter alone does not.
+bool prepare_runtime() { return whp::heap_memory::initialize() && rt::initialize() && rt::code_memory::initialize(); }
+constexpr auto run_guest = &el1::enter;
 void *reserve_address_space(size_t bytes) { return VirtualAlloc(nullptr, bytes, MEM_RESERVE, PAGE_NOACCESS); }
 void release_address_space(void *at, size_t) { VirtualFree(at, 0, MEM_RELEASE); }
 // The run loop's word for a fault nothing claimed (pc_whp.cpp's fault_fatal).
@@ -205,6 +209,8 @@ namespace {
 // The host interface's table, over KVM's own API.
 namespace rt = ::kvm;
 constexpr const char *table_name = "kvm";
+bool prepare_runtime() { return rt::initialize() && rt::code_memory::initialize(); }
+constexpr auto run_guest = &rt::enter;
 void *reserve_address_space(size_t bytes) {
     void *at = mmap(nullptr, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     return at == MAP_FAILED ? nullptr : at;
