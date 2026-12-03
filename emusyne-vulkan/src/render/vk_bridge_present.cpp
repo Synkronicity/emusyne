@@ -352,7 +352,8 @@ VKAPI_ATTR VkResult VKAPI_CALL create_swapchain(VkDevice, const VkSwapchainCreat
     real.imageArrayLayers = 1;
     real.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     real.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    real.preTransform = caps.currentTransform;
+    real.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
+                            ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
     real.compositeAlpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
                                                                                             : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
     real.presentMode = info->presentMode;

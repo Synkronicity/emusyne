@@ -602,7 +602,9 @@ bool vk_context::recreate_swapchain() {
     swapchain_readable = swapchain_readable && (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     if (swapchain_readable) sci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    sci.preTransform = caps.currentTransform;
+    // The frames are drawn as the window stands: a turned display (Android's) is the compositor's to turn.
+    sci.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
+                           ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
     sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     sci.presentMode = present_mode;
     sci.clipped = VK_TRUE;
@@ -618,6 +620,7 @@ bool vk_context::recreate_swapchain() {
     u32 in = 0; vkGetSwapchainImagesKHR(device, swapchain, &in, nullptr);
     swapchain_images.resize(in); vkGetSwapchainImagesKHR(device, swapchain, &in, swapchain_images.data());
     swapchain_views.resize(in);
+    swapchain_generation++;
     for (u32 i = 0; i < in; i++) {
         VkImageViewCreateInfo vi = {};
         vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;

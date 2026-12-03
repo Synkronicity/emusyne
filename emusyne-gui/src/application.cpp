@@ -17062,6 +17062,78 @@ static void set_window_icon(SDL_Window *window) {
 }
 #endif
 
+// Where the device has no dynamic rendering (an Android emulator's GPU, some phones' older drivers), the
+// menus draw into the window's image through a render pass: the image arrives cleared, in
+// COLOR_ATTACHMENT_OPTIMAL, and stays so for what follows.
+namespace {
+struct menu_pass {
+    VkRenderPass pass{};
+    std::vector<VkFramebuffer> framebuffers;
+    u32 generation{~0u};
+
+    bool make(vk_context &vk) {
+        VkAttachmentDescription color{};
+        color.format = vk.swapchain_format;
+        color.samples = VK_SAMPLE_COUNT_1_BIT;
+        color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        color.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        color.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        color.initialLayout = color.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        VkAttachmentReference reference{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription subpass{};
+        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.colorAttachmentCount = 1;
+        subpass.pColorAttachments = &reference;
+        VkSubpassDependency before{};
+        before.srcSubpass = VK_SUBPASS_EXTERNAL;
+        before.dstSubpass = 0;
+        before.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        before.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        before.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        before.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        VkRenderPassCreateInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+        info.attachmentCount = 1;
+        info.pAttachments = &color;
+        info.subpassCount = 1;
+        info.pSubpasses = &subpass;
+        info.dependencyCount = 1;
+        info.pDependencies = &before;
+        return vkCreateRenderPass(vk.device, &info, nullptr, &pass) == VK_SUCCESS;
+    }
+
+    void drop_framebuffers(vk_context &vk) {
+        for (VkFramebuffer framebuffer : framebuffers) vkDestroyFramebuffer(vk.device, framebuffer, nullptr);
+        framebuffers.clear();
+    }
+
+    VkFramebuffer framebuffer(vk_context &vk, u32 image) {
+        if (generation != vk.swapchain_generation) {
+            drop_framebuffers(vk);
+            framebuffers.resize(vk.swapchain_views.size());
+            for (size_t i = 0; i < framebuffers.size(); i++) {
+                VkFramebufferCreateInfo info{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+                info.renderPass = pass;
+                info.attachmentCount = 1;
+                info.pAttachments = &vk.swapchain_views[i];
+                info.width = vk.swapchain_extent.width;
+                info.height = vk.swapchain_extent.height;
+                info.layers = 1;
+                if (vkCreateFramebuffer(vk.device, &info, nullptr, &framebuffers[i]) != VK_SUCCESS) framebuffers[i] = VK_NULL_HANDLE;
+            }
+            generation = vk.swapchain_generation;
+        }
+        return image < framebuffers.size() ? framebuffers[image] : VK_NULL_HANDLE;
+    }
+
+    void destroy(vk_context &vk) {
+        drop_framebuffers(vk);
+        if (pass) vkDestroyRenderPass(vk.device, pass, nullptr);
+        pass = VK_NULL_HANDLE;
+    }
+};
+}
+
 static int vulkan_main(imgui_emusyne_app &app) {
     // Captured (relative-mode) mouse deltas must not pass through the host OS pointer
     // acceleration curve: the guest applies its own, and stacking the two makes captured
@@ -17170,10 +17242,18 @@ static int vulkan_main(imgui_emusyne_app &app) {
     ii.MinImageCount = vk.swapchain_min_images < 2 ? 2 : vk.swapchain_min_images;
     ii.ImageCount = static_cast<u32>(vk.swapchain_images.size());
     ii.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
-    ii.UseDynamicRendering = true;
+    static menu_pass menus;
+    ii.UseDynamicRendering = vk.dynamic_rendering && vk.CmdBeginRendering && vk.CmdEndRendering;
     VkPipelineRenderingCreateInfoKHR prci = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR };
     prci.colorAttachmentCount = 1; prci.pColorAttachmentFormats = &vk.swapchain_format;
-    ii.PipelineInfoMain.PipelineRenderingCreateInfo = prci;
+    if (ii.UseDynamicRendering) ii.PipelineInfoMain.PipelineRenderingCreateInfo = prci;
+    else if (menus.make(vk)) {
+        ii.PipelineInfoMain.RenderPass = menus.pass;
+        printf("vk: no dynamic rendering: the menus draw through a render pass\n");
+    } else {
+        printf("Error: vk: no dynamic rendering, and no render pass for the menus\n");
+        return 1;
+    }
     app.platform_setup(&vk);
     ImGui_ImplVulkan_Init(&ii);
 
@@ -17481,15 +17561,27 @@ static int vulkan_main(imgui_emusyne_app &app) {
         app.record_host_display_copy(cb); // the Xbox display's newest frame into the window's image
 
         // The image comes cleared, and ready to draw into (take_image).
-        VkRenderingAttachmentInfoKHR att = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR };
-        att.imageView = vk.swapchain_views[img]; att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        VkRenderingInfoKHR ri = { VK_STRUCTURE_TYPE_RENDERING_INFO_KHR };
-        ri.renderArea = { { 0, 0 }, vk.swapchain_extent };
-        ri.layerCount = 1; ri.colorAttachmentCount = 1; ri.pColorAttachments = &att;
-        vk.CmdBeginRendering(cb, &ri);
-        ImGui_ImplVulkan_RenderDrawData(draw_data, cb);
-        vk.CmdEndRendering(cb);
+        if (menus.pass) {
+            VkRenderPassBeginInfo rb = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+            rb.renderPass = menus.pass;
+            rb.framebuffer = menus.framebuffer(vk, img);
+            rb.renderArea = { { 0, 0 }, vk.swapchain_extent };
+            if (rb.framebuffer) {
+                vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
+                ImGui_ImplVulkan_RenderDrawData(draw_data, cb);
+                vkCmdEndRenderPass(cb);
+            }
+        } else {
+            VkRenderingAttachmentInfoKHR att = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR };
+            att.imageView = vk.swapchain_views[img]; att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingInfoKHR ri = { VK_STRUCTURE_TYPE_RENDERING_INFO_KHR };
+            ri.renderArea = { { 0, 0 }, vk.swapchain_extent };
+            ri.layerCount = 1; ri.colorAttachmentCount = 1; ri.pColorAttachments = &att;
+            vk.CmdBeginRendering(cb, &ri);
+            ImGui_ImplVulkan_RenderDrawData(draw_data, cb);
+            vk.CmdEndRendering(cb);
+        }
 
         window_shot shot;
         const bool shooting = !ui.shot().empty() && record_window_shot(vk, cb, vk.swapchain_images[img], shot);
@@ -17563,7 +17655,14 @@ static int vulkan_main(imgui_emusyne_app &app) {
         }
         g_paced_present_ns = paced_refresh ? presented : 0;
         g_present_ns += presented - _pr0;
-        if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR) { if (vk.recreate_swapchain()) make_render_done(); }
+#if defined(__ANDROID__)
+        // Android answers SUBOPTIMAL to every frame of a turned display whose turning is the compositor's:
+        // only a new window size needs a new swapchain.
+        const bool remake = pres == VK_ERROR_OUT_OF_DATE_KHR;
+#else
+        const bool remake = pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR;
+#endif
+        if (remake) { if (vk.recreate_swapchain()) make_render_done(); }
         else if (vk.apply_present()) make_render_done(); // a vsync change from this frame
         else if (vk.follow_window_size()) make_render_done();
 #if defined(__ANDROID__)
@@ -17584,6 +17683,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
     for (auto s : render_done) vkDestroySemaphore(vk.device, s, nullptr);
     for (int i = 0; i < FIF; i++) { vkDestroySemaphore(vk.device, img_avail[i], nullptr); vkDestroyFence(vk.device, in_flight[i], nullptr); }
     ImGui_ImplVulkan_Shutdown();
+    menus.destroy(vk);
     ImGui_ImplSDL3_Shutdown();
     // Include changes made just before exit, before ImGui's dirty timer expired.
     if (layout_path) ImGui::SaveIniSettingsToDisk(layout_path);
