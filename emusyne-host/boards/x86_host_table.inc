@@ -74,15 +74,28 @@ struct fault_state {
     size_t count{};
     bool installed{};
     rt::fault_context pending{};
-    const fault_range *pending_range{};
 } faults;
 
+// Every page fault the runtime hands over continues here, in C, as the x86 board's do: a fault in no
+// range is said (where it was, and what ranges there are) before the VM stops over it.
 [[noreturn]] void fault_continuation(fault_state *s) {
     rt::fault_context saved = s->pending;
+    const fault_range *range = nullptr;
+    for (size_t n = 0; n < s->count && !range; n++)
+        if (saved.address >= s->ranges[n].begin && saved.address < s->ranges[n].end) range = &s->ranges[n];
+    if (!range) {
+        std::fprintf(stderr, "%s a fault in no range: address %#llx error %#llx pc %#llx; %zu ranges",
+                     table_name, static_cast<unsigned long long>(saved.address),
+                     static_cast<unsigned long long>(saved.error), static_cast<unsigned long long>(saved.pc), s->count);
+        for (size_t n = 0; n < s->count; n++)
+            std::fprintf(stderr, " [%#llx, %#llx)", static_cast<unsigned long long>(s->ranges[n].begin),
+                         static_cast<unsigned long long>(s->ranges[n].end));
+        std::fprintf(stderr, "\n");
+        unclaimed(saved);
+    }
     // The page fault's error code: bit 1, a write.
     const auto access = saved.error & 2 ? host_memory::fault_access::write : host_memory::fault_access::read;
-    if (s->pending_range->handler(s->pending_range->opaque, saved.address, access, saved) ==
-        host_memory::fault_result::not_ours) {
+    if (range->handler(range->opaque, saved.address, access, saved) == host_memory::fault_result::not_ours) {
         saved = s->pending;
         unclaimed(saved);
     }
@@ -92,16 +105,11 @@ struct fault_state {
 bool on_fault(void *opaque, rt::fault_context &context) {
     auto &s = *static_cast<fault_state *>(opaque);
     if (context.error >= 0x10000) return false; // not a page fault (fault_contexts.h's markers)
-    for (size_t n = 0; n < s.count; n++)
-        if (context.address >= s.ranges[n].begin && context.address < s.ranges[n].end) {
-            s.pending = context;
-            s.pending_range = &s.ranges[n];
-            // C code: DF clear, and no single step.
-            context.flags &= ~(uint64_t{1} << 10 | uint64_t{1} << 8);
-            rt::resume_in_c(context, &s, &fault_continuation);
-            return true;
-        }
-    return false;
+    s.pending = context;
+    // C code: DF clear, and no single step.
+    context.flags &= ~(uint64_t{1} << 10 | uint64_t{1} << 8);
+    rt::resume_in_c(context, &s, &fault_continuation);
+    return true;
 }
 
 // A range set again (a machine started again) replaces its old self.

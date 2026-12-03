@@ -8,6 +8,7 @@
 #include "whp_heap_memory.h"
 #include "x86_resident.h"
 #include <array>
+#include <cstdio>
 #include <cstdlib>
 #include <span>
 #include <vector>
@@ -124,6 +125,7 @@ const host_memory::host &host_table() { return table; }
 #include "kvm_code_memory.h"
 #include "x86_resident.h"
 #include <array>
+#include <cstdio>
 #include <cstdlib>
 #include <span>
 #include <vector>
