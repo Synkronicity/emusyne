@@ -4,8 +4,7 @@
 #include "el1_code_memory.h"
 #include "el1_heap_memory.h"
 #include "el1_identity_memory.h"
-#include "resident_verbs.h"
-#include "x86_resident.h"
+#include "helpers/host_memory/services.h"
 #include "helpers/mir_code_allocator.h"
 #include "helpers/work_pool.h"
 
@@ -14,46 +13,18 @@
 #include "system/dreamcast/dc_bus.h"
 #include <cstdio>
 #include <cstdlib>
-#include <span>
-#include <vector>
 #include <sys/mman.h>
-#include <dlfcn.h>
-#include <cstring>
 
+// The Dreamcast on HVF through the host's table (services.h's host, el1::host_table()): what EL1 needs
+// first, its windows, its mapping backend and its faults; the MMU pool's slots are dc_flat_mmu's.
 namespace el1 {
 namespace {
-// The resident mapping backend's state: the backings (RAM's file) and an alias pool the
-// Dreamcast never asks for.
-struct mappings_state {
-    std::vector<x86_resident::file_span> files;
-    bool add_file(const x86_resident::file_span &f) {
-        files.push_back(f);
-        return true;
-    }
-    std::span<const x86_resident::file_span> file_list() const { return files; }
-    uint8_t *alias_pool{};
-    std::array<x86_resident::alias_span, x86_resident::alias_capacity> aliases{};
-    size_t aliases_used{};
-    std::array<uint16_t, x86_resident::alias_capacity> free_slots{};
-    size_t free_count{};
-};
-
-struct dc_verbs : resident_verbs {
-    static constexpr const char *tag = "[el1-dc]";
-    static void *reserve(size_t) { return MAP_FAILED; }
-};
-using mapper = x86_resident::mappings<dc_verbs, mappings_state>;
-
 struct adapter {
-    fault_context pending{};
-    uint64_t pending_address{};
-    uint64_t pending_syndrome{};
     void *window{};
     void *mmu_pool{};
     dc_flat_mmu mmu{};
     const uint8_t *ram{};
     int ram_fd{-1};
-    mappings_state mappings;
     host_memory::mapping_backend backend{};
     DREAMCAST::core *dc{};
 } state;
@@ -114,14 +85,6 @@ bool validate_leaf(void *opaque, uint32_t va, uint32_t pa, bool writable, uint32
     return true;
 }
 
-bool common_ready = false;
-bool ensure_common() {
-    if (common_ready) return true;
-    if (!identity_memory::capture_startup() || !heap_memory::initialize() || !code_memory::initialize()) return false;
-    common_ready = true;
-    return true;
-}
-
 // The MMU pool's pages, through the mapping backend by RAM file offset.
 bool map_pool(void *opaque, uint64_t address, const void *backing, size_t bytes, bool writable) {
     auto &adapter_state = *static_cast<adapter *>(opaque);
@@ -137,49 +100,16 @@ bool unmap_pool(void *opaque, uint64_t address, size_t bytes) {
     return backend.unmap(backend.opaque, reinterpret_cast<void *>(address), bytes) == 0;
 }
 
-[[noreturn]] void fault_continuation(adapter *adapter_state) {
-    fault_context saved = adapter_state->pending;
-    const uint64_t address = adapter_state->pending_address;
-    // A data abort's syndrome: WnR (bit 6), a write.
-    const auto access = (adapter_state->pending_syndrome >> 6) & 1 ? host_memory::fault_access::write
-                                                                    : host_memory::fault_access::read;
-    if (dc_fastmem::window_fault(dc_fastmem::resident_entry(), address, access, saved) ==
-        host_memory::fault_result::not_ours) {
-        Dl_info symbol_info{};
-        dladdr(reinterpret_cast<void *>(saved.pc), &symbol_info);
-        std::fprintf(stderr, "[el1-dc] unowned fault address=%llx pc=%llx (%s+%#llx in %s)\n",
-                     static_cast<unsigned long long>(address),
-                     static_cast<unsigned long long>(saved.pc),
-                     symbol_info.dli_sname ? symbol_info.dli_sname : "?",
-                     static_cast<unsigned long long>(saved.pc - reinterpret_cast<uint64_t>(symbol_info.dli_saddr)),
-                     symbol_info.dli_fname && std::strrchr(symbol_info.dli_fname, '/') ? std::strrchr(symbol_info.dli_fname, '/') + 1 : "?");
-        std::abort();
-    }
-    el1_resume_fault_context(&saved);
-}
-
-bool fault(void *opaque, uint64_t address, uint64_t syndrome, fault_context &context) {
-    auto &adapter_state = *static_cast<adapter *>(opaque);
-    adapter_state.pending = context;
-    adapter_state.pending_address = address;
-    adapter_state.pending_syndrome = syndrome;
-    resume_in_c(context, &adapter_state, &fault_continuation);
-    return true;
-}
 } // namespace
 
 bool prepare_dc_memory() {
-    if (!ensure_common()) return false;
-    jsm::mir_code::select_sh4_allocator(code_memory::allocator());
+    const host_memory::host &host = host_table();
+    if (!host.prepare()) return false;
+    jsm::mir_code::select_sh4_allocator(host.code_memory());
     if (!state.window) {
-        void *window = ::mmap(nullptr, dc_fastmem::EL1_FASTMEM_SIZE, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
-        if (window == MAP_FAILED) {
-            std::perror("[el1-dc] reserve guest window");
-            return false;
-        }
-        if (!add_resident_memory_window(window, dc_fastmem::EL1_FASTMEM_SIZE)) {
-            std::fprintf(stderr, "[el1-dc] cannot register guest window %p\n", window);
-            ::munmap(window, dc_fastmem::EL1_FASTMEM_SIZE);
+        void *window = host.reserve(dc_fastmem::EL1_FASTMEM_SIZE);
+        if (!window) {
+            std::fprintf(stderr, "[el1-dc] cannot reserve the guest window\n");
             return false;
         }
         state.window = window;
@@ -188,15 +118,9 @@ bool prepare_dc_memory() {
                      static_cast<unsigned long long>(dc_fastmem::EL1_FASTMEM_SIZE));
     }
     if (!state.mmu_pool) {
-        const size_t pool_bytes = el1_mmu_slots * el1_mmu_slot_bytes;
-        void *pool = ::mmap(nullptr, pool_bytes, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
-        if (pool == MAP_FAILED) {
-            std::perror("[el1-dc] reserve MMU window pool");
-            return false;
-        }
-        if (!add_resident_memory_window(pool, pool_bytes)) {
-            std::fprintf(stderr, "[el1-dc] cannot register MMU window pool %p\n", pool);
-            ::munmap(pool, pool_bytes);
+        void *pool = host.reserve(el1_mmu_slots * el1_mmu_slot_bytes);
+        if (!pool) {
+            std::fprintf(stderr, "[el1-dc] cannot reserve the MMU window pool\n");
             return false;
         }
         state.mmu_pool = pool;
@@ -227,9 +151,8 @@ bool install_dc_memory(DREAMCAST::core &dc) {
         std::fprintf(stderr, "[el1-dc] no RAM backing; hardware fastmem not up\n");
         return false;
     }
-    state.mappings = mappings_state{};
-    state.backend = {&state.mappings, &mapper::backing, &mapper::window, &mapper::map, &mapper::protect,
-                     &mapper::unmap, nullptr};
+    const host_memory::host &host = host_table();
+    state.backend = host.mapping();
     // Registers RAM's file with the VM; the window's aliases and the pool's pages map through it.
     if (!dc_fastmem::install_mapping_backend(state.backend)) {
         std::fprintf(stderr, "[el1-dc] cannot install the mapping backend over RAM %p\n", static_cast<void *>(ram));
@@ -241,8 +164,13 @@ bool install_dc_memory(DREAMCAST::core &dc) {
     state.mmu.initialize(reinterpret_cast<uint64_t>(state.mmu_pool), ram, &state, &map_pool, &unmap_pool,
                          &validate_leaf);
     dc_fastmem::set_el1_mmu_backend(&state, &mmu_asid, &mmu_map, &mmu_unmap, &mmu_flush);
-    const resident_memory_backend memory{&state, &fault};
-    if (!set_resident_memory_backend(&memory)) return false;
+    // The window's and the pool's faults, to the Dreamcast's handler with the resident entry's rules.
+    // One it disowns ends the run, named (abandoned_reason).
+    if (!host.set_fault_handler(state.window, dc_fastmem::EL1_FASTMEM_SIZE, &dc_fastmem::window_fault,
+                                dc_fastmem::resident_entry()) ||
+        !host.set_fault_handler(state.mmu_pool, el1_mmu_slots * el1_mmu_slot_bytes, &dc_fastmem::window_fault,
+                                dc_fastmem::resident_entry()))
+        return false;
     std::fprintf(stderr, "[el1-dc] resident backend installed (RAM %p, %llu MiB, lazy aliases)\n",
                  static_cast<void *>(ram),
                  static_cast<unsigned long long>(dc_fastmem::EL1_RAM_SIZE >> 20));

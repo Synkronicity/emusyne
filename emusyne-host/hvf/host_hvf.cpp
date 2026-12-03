@@ -29,10 +29,15 @@ void *reserve(size_t bytes) {
     return nullptr;
 }
 
-// The resident mapping backend's state: the backings, and an alias pool nothing here asks for.
+// The resident mapping backend's state: the backings, and an alias pool nothing here asks for. A
+// backing registered again over the same file's range replaces the old (a machine started again: its
+// file may reuse the descriptor).
 struct mappings_state {
     std::vector<x86_resident::file_span> files;
     bool add_file(const x86_resident::file_span &f) {
+        std::erase_if(files, [&](const x86_resident::file_span &old) {
+            return old.fd == f.fd && old.offset < f.offset + f.bytes && f.offset < old.offset + old.bytes;
+        });
         files.push_back(f);
         return true;
     }
@@ -103,15 +108,20 @@ bool on_fault(void *opaque, uint64_t address, uint64_t syndrome, fault_context &
     return false;
 }
 
+// A range set again (a machine started again) replaces its old self.
 bool set_fault_handler(void *address, size_t bytes, host_memory::fault_handler handler, void *opaque) {
-    if (!handler || !bytes || faults.count == faults.ranges.size()) return false;
+    if (!handler || !bytes) return false;
     if (!faults.installed) {
         const resident_memory_backend memory{&faults, &on_fault};
         if (!set_resident_memory_backend(&memory)) return false;
         faults.installed = true;
     }
     const auto begin = reinterpret_cast<uint64_t>(address);
-    faults.ranges[faults.count++] = {begin, begin + bytes, handler, opaque};
+    size_t n = 0;
+    while (n < faults.count && faults.ranges[n].begin != begin) n++;
+    if (n == faults.ranges.size()) return false;
+    faults.ranges[n] = {begin, begin + bytes, handler, opaque};
+    if (n == faults.count) faults.count++;
     return true;
 }
 

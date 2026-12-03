@@ -20,6 +20,7 @@
 #include "helpers/host_memory/mapping.h"
 #include "helpers/host_memory/process_capabilities.h"
 #include "helpers/host_memory/process_context.h"
+#include "helpers/host_memory/process_faults.h"
 
 namespace dc_fastmem {
 
@@ -39,7 +40,6 @@ static SH4::core *g_core = nullptr;
 // placeholders); RAM's sections are its backings, named by id.
 static host_memory::mapping_service g_host;
 static i32 g_section = -1;
-static PVOID g_veh = nullptr;
 
 // Windows views are atomic.
 static constexpr i32 MMU_ASID_SLOTS = 16;
@@ -441,22 +441,23 @@ static fault_result handle_window_fault(void *, u64 address, fault_access access
     return handle_fault(addr, &context);
 }
 
-// The process host's entry: the exception's context as the host's fault_context, and back.
-static LONG WINAPI veh(EXCEPTION_POINTERS *exception_info) {
-    const EXCEPTION_RECORD *record = exception_info->ExceptionRecord;
-    if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+// A range's faults come here through the process host's dispatcher (process_faults: the exception's
+// context as the host's fault_context, and back); one the Dreamcast does not claim is reported first.
+static fault_result window_fault(void *opaque, u64 address, fault_access access, fault_context &context) {
 #if DC_MMU_PROF
     mmup_scope s(&g_mmup_veh);
 #endif
-    u8 *addr = reinterpret_cast<u8 *>(record->ExceptionInformation[1]); // faulting VA
-    const fault_access access = host_memory::process_context::access(*record);
-    fault_context context{};
-    host_memory::process_context::load(*exception_info->ContextRecord, context);
-    const fault_result result = handle_window_fault(nullptr, reinterpret_cast<u64>(addr), access, context);
-    if (result == fault_result::resume) host_memory::process_context::store(context, *exception_info->ContextRecord);
-    if (result != fault_result::not_ours) return EXCEPTION_CONTINUE_EXECUTION;
-    crash_report(in_pool(addr) ? "window-unhandled" : "outside-regions", addr, access == fault_access::write, &context);
-    return EXCEPTION_CONTINUE_SEARCH;
+    const fault_result result = handle_window_fault(opaque, address, access, context);
+    u8 *addr = reinterpret_cast<u8 *>(address);
+    if (result == fault_result::not_ours)
+        crash_report(in_pool(addr) ? "window-unhandled" : "outside-regions", addr, access == fault_access::write, &context);
+    return result;
+}
+
+static bool take_faults(void *address, u64 bytes) {
+    if (host_memory::process_faults::add(address, static_cast<size_t>(bytes), &window_fault, nullptr)) return true;
+    fprintf(stderr, "[fastmem] cannot take the faults of %p + %llu\n", address, static_cast<unsigned long long>(bytes));
+    return false;
 }
 
 u8 *setup(SH4::core *sh4, void *cur_ram, u8 **ram_out) {
@@ -514,9 +515,7 @@ u8 *setup(SH4::core *sh4, void *cur_ram, u8 **ram_out) {
             g_bake_np = static_cast<u32>(RAM_SIZE) / g_hpsz;
             g_bake_state = static_cast<u8 *>(calloc(g_bake_np, 1));
         }
-        g_veh = AddVectoredExceptionHandler(1 /*call first*/, veh);
-        if (!g_veh) {
-            fprintf(stderr, "[fastmem] AddVectoredExceptionHandler failed\n");
+        if (!take_faults(base, FASTMEM_SIZE)) {
             g_base = nullptr;
             g_core = nullptr;
             g_section = -1;
@@ -540,13 +539,8 @@ fail:
 
 void teardown(u8 *base) {
     if (!base || base != g_base) return;
-    if (!g_pool) {
-        if (g_veh) {
-            RemoveVectoredExceptionHandler(g_veh);
-            g_veh = nullptr;
-        }
-        g_core = nullptr;
-    }
+    host_memory::process_faults::remove(base);
+    if (!g_pool) g_core = nullptr;
     if (g_bake_state) {
         free(g_bake_state);
         g_bake_state = nullptr;
@@ -842,7 +836,9 @@ u8 *setup_mmu(SH4::core *sh4, void *cur_ram, u8 **ram_out, u8 **win_out) {
     g_cp_alias = new std::vector<u32>[CP_NP];
     g_cp_flush = false;
     g_codeprot_en = false;
-    if (!g_veh) g_veh = AddVectoredExceptionHandler(1, veh);
+    // A store to a protected code page faults in RAM's own view.
+    take_faults(shm, RAM_SIZE);
+    take_faults(pool, pool_bytes);
     fprintf(stderr, "[hostmmu] host-MMU flat up (Windows): %d ASID windows @%p (%lluGB each, 4KB pages), RAM %.0fMB\n",
             MMU_ASID_SLOTS, static_cast<void *>(pool), static_cast<unsigned long long>(g_winsz >> 30), static_cast<f64>(shm_bytes) / 1048576.0);
     *ram_out = shm;
@@ -861,6 +857,8 @@ void teardown_mmu() {
         evict_slot(s);
         g_slot_asid[s] = -1;
     }
+    host_memory::process_faults::remove(g_pool);
+    host_memory::process_faults::remove(g_ram_shm);
     g_host.release(g_pool, static_cast<size_t>(MMU_ASID_SLOTS) * g_winsz);
     if (g_ram_shm) g_host.release(g_ram_shm, RAM_SIZE);
     if (g_mmu_section >= 0) host_memory::win32::close_backing(g_mmu_section);

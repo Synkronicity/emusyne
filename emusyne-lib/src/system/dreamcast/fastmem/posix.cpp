@@ -6,6 +6,7 @@
 #include "component/cpu/sh4/sh4.h"
 #include "helpers/host_memory/mapping.h"
 #include "helpers/host_memory/process_capabilities.h"
+#include "helpers/host_memory/process_faults.h"
 #include "helpers/host_memory/process_context.h"
 #include <sys/mman.h>
 #include <signal.h>
@@ -44,7 +45,6 @@ static host_memory::mapping_service g_host;
 // EL1's RAM: a file, so its aliases map by file offset.
 static u8 *g_el1_ram = nullptr;
 static i32 g_el1_ramfd = -1;
-static struct sigaction g_old_segv{}, g_old_bus{};
 
 void set_el1_window(void *base) { g_el1_window = base; }
 
@@ -380,30 +380,13 @@ fault_result window_fault(void *opaque, u64 address, fault_access access, fault_
 
 void *resident_entry() { return const_cast<fault_rules *>(&resident_rules); }
 
-static void chain(struct sigaction *old, i32 sig, siginfo_t *info, void *ctx) {
-    if (old->sa_flags & SA_SIGINFO) {
-        if (old->sa_sigaction) {
-            old->sa_sigaction(sig, info, ctx);
-            return;
-        }
-    } else if (old->sa_handler == SIG_IGN) return;
-    else if (old->sa_handler && old->sa_handler != SIG_DFL) {
-        old->sa_handler(sig);
-        return;
-    }
-    signal(sig, SIG_DFL);
-    raise(sig);
-}
-
-// The process host's entry: the signal's context as the host's fault_context, and back.
-static void on_signal(i32 sig, siginfo_t *info, void *ctx) {
-    fault_context context{};
-    host_memory::process_context::load(ctx, context);
-    const fault_result result = window_fault(const_cast<fault_rules *>(&process_rules), reinterpret_cast<u64>(info->si_addr),
-                                             host_memory::process_context::access(ctx), context);
-    if (result == fault_result::resume) host_memory::process_context::store(context, ctx);
-    if (result != fault_result::not_ours) return;
-    chain(sig == SIGBUS ? &g_old_bus : &g_old_segv, sig, info, ctx);
+// In process, a range's faults come to window_fault through the process host's dispatcher
+// (process_faults: the signal's context as the host's fault_context, and back).
+static bool take_faults(void *address, u64 bytes) {
+    if (host_memory::process_faults::add(address, bytes, &window_fault, const_cast<fault_rules *>(&process_rules)))
+        return true;
+    fprintf(stderr, "[fastmem] cannot take the faults of %p + %llu\n", address, static_cast<unsigned long long>(bytes));
+    return false;
 }
 
 u8 *setup(SH4::core *sh4, void *cur_ram, u8 **ram_out) {
@@ -464,12 +447,7 @@ u8 *setup(SH4::core *sh4, void *cur_ram, u8 **ram_out) {
     g_hpsz = host_memory::process_capabilities().host_page_bytes;
     g_bake_np = static_cast<u32>(RAM_SIZE) / g_hpsz;
     g_bake_state = static_cast<u8 *>(calloc(g_bake_np, 1));
-    struct sigaction action{};
-    action.sa_sigaction = on_signal;
-    action.sa_flags = SA_SIGINFO | SA_RESTART;
-    sigemptyset(&action.sa_mask);
-    sigaction(SIGSEGV, &action, &g_old_segv);
-    sigaction(SIGBUS, &action, &g_old_bus);
+    take_faults(base, FASTMEM_SIZE);
     fprintf(stderr, "[fastmem] hardware fastmem up: region %p (4GB full-VA, linear), RAM mapped at 28 aliases\n", base);
     *ram_out = ram;
     return g_base;
@@ -495,11 +473,8 @@ void teardown(u8 *base) {
         free(g_bake_state);
         g_bake_state = nullptr;
     }
-    if (!g_pool) {
-        sigaction(SIGSEGV, &g_old_segv, nullptr);
-        sigaction(SIGBUS, &g_old_bus, nullptr);
-        g_core = nullptr;
-    }
+    host_memory::process_faults::remove(base);
+    if (!g_pool) g_core = nullptr;
     g_host.release(base, FASTMEM_SIZE);
     g_base = nullptr;
 }
@@ -587,13 +562,10 @@ u8 *setup_mmu(SH4::core *sh4, void *cur_ram, u8 **ram_out, u8 **win_out) {
     g_cp_live = new std::unordered_map<u32, u32>[MMU_ASID_SLOTS];
     g_cp_flush = false;
     g_codeprot_en = false;
+    // A store to a protected code page faults in RAM's own view.
+    take_faults(ram, ram_shm_size());
 #endif
-    struct sigaction action{};
-    action.sa_sigaction = on_signal;
-    action.sa_flags = SA_SIGINFO | SA_RESTART;
-    sigemptyset(&action.sa_mask);
-    sigaction(SIGSEGV, &action, &g_old_segv);
-    sigaction(SIGBUS, &action, &g_old_bus);
+    take_faults(pool, static_cast<u64>(MMU_ASID_SLOTS) * g_winsz);
     fprintf(stderr, "[hostmmu] host-MMU fastmem up: pool %p (%dx%lluGB per-ASID, flat 4KB), RAM shm %.0fMB\n", pool, MMU_ASID_SLOTS, static_cast<unsigned long long>(g_winsz >> 30), static_cast<f64>(ram_shm_size()) / 1048576.0);
     *ram_out = static_cast<u8 *>(ram);
     *win_out = g_cur_win;
@@ -760,9 +732,9 @@ void teardown_mmu() {
     g_cp_alias = nullptr;
     delete[] g_cp_live;
     g_cp_live = nullptr;
+    host_memory::process_faults::remove(g_ram_shm);
 #endif
-    sigaction(SIGSEGV, &g_old_segv, nullptr);
-    sigaction(SIGBUS, &g_old_bus, nullptr);
+    host_memory::process_faults::remove(g_pool);
     g_host.release(g_pool, static_cast<u64>(MMU_ASID_SLOTS) * g_winsz);
     if (g_ram_shm) g_host.release(g_ram_shm, ram_shm_size());
     if (g_ramfd >= 0) close(g_ramfd);
