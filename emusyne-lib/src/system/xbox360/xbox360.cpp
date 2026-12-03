@@ -194,6 +194,12 @@ void core::reset() {
     hid6_seen = 0;
     xenos_gpu.connect(ram, RAM_SIZE);
     xenos_gpu.machine = this;
+    xenos_gpu.ana_write = [](void *m, u32 reg, u32 value) {
+        auto &smc = static_cast<core *>(m)->smc;
+        smc.ana[reg] = value;
+        smc.ana_written[reg] = true;
+        report_unmodelled("xbox360 SMC", "ANA register written (through XDVO): kept, no video output modelled (register)", reg);
+    };
     xenos_gpu.interrupt = [](void *m, u32 mask, char *why, size_t why_size) {
         return static_cast<core *>(m)->gpu_interrupt(mask, why, why_size);
     };

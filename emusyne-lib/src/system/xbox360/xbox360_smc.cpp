@@ -192,10 +192,11 @@ bool core::handle(const message &m, char *why, size_t why_size) {
                 if (reg == 0xfe) {
                     report_unmodelled("xbox360 SMC", "ANA ID (register FEh): assumed 00000001, a type below 10h (no source for a Xenon)");
                     v = ANA_ID;
-                } else if (!ana_written[reg] && (reg == 0xfc || reg == 0xfd)) {
-                    // Both pre-init dumps (a Jasper's HANA, a Corona's) read 0 here; the kernel
-                    // (0x80109494) sets a flag where either is not 0.
-                    report_unmodelled("xbox360 SMC", "ANA register FCh/FDh read before written: 0, as both HANA dumps (unchecked on an ANA)", reg);
+                } else if (!ana_written[reg] && (reg == 0xfc || reg == 0xfd || reg == 0x00)) {
+                    // Both pre-init dumps (a Jasper's HANA, a Corona's: the Xenon emulator's
+                    // HANA_State.h) read 0 here. The kernel (0x80109494) sets a flag where FCh or
+                    // FDh is not 0; 1888's mode set reads register 0 before it writes it.
+                    report_unmodelled("xbox360 SMC", "ANA register 00h/FCh/FDh read before written: 0, as both HANA dumps (unchecked on an ANA)", reg);
                     v = 0;
                 } else if (ana_written[reg]) {
                     v = ana[reg];

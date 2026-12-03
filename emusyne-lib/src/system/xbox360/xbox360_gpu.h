@@ -45,6 +45,17 @@ struct core {
     // cold start: inferred), and the write makes it read 0x10000000. Any other write stops.
     static constexpr u32 E0_WRITE = 0x00000010, E0_AFTER = 0x10000000;
     u32 e0{};
+    // XDVO_REGISTER_INDEX (+0x7950) and _DATA (+0x7954), the Xenon emulator's names: the GPU's
+    // own path to the ANA's registers. libxenon's xenos_ana_write and the 1888 kernel (0x8009D0C4)
+    // write the index, then the data, and wait while the index still reads the address. Each
+    // transfer is done at once; what the index then reads has no source (the owner's decision,
+    // pending): 0xFF, an address neither the kernel's tables nor libxenon's use (both write ANA
+    // register 0 this way too, so 0 would never read done). The register reaches the ANA the SMC's
+    // I2C reaches too (ana_write, the board's).
+    static constexpr u32 XDVO_INDEX = 0x7950, XDVO_DATA = 0x7954, XDVO_DONE = 0xff;
+    bool xdvo_done{};
+    u32 xdvo_index{};
+    void (*ana_write)(void *machine, u32 reg, u32 value){};
     // The command processor's microcode RAMs (the Xenon emulator's register names, documentation
     // only): the PFP's at +0x117C (address) and +0x1180 (data), 288 words; the ME's at +0x7E0
     // (write address), +0x7E4 (read address) and +0x7E8 (data), 2304 words. Each data access moves

@@ -527,7 +527,9 @@ static constexpr declared gpu_registers[] = {
     {0x70c, "+0x70c", unwritten::stop},
     {0x7900, "+0x7900", unwritten::stop},
     {0x7910, "+0x7910", unwritten::stop},
-    {0x7938, "+0x7938", unwritten::stop},
+    // XDVO_FORCE_OUTPUT_CNTL (the Xenon emulator's name): libxenon's xenos.c and the 1888 kernel's
+    // mode set (0x80094BE8) only set or clear bit 0 of what it holds, or save and restore it.
+    {0x7938, "+0x7938 (XDVO_FORCE_OUTPUT_CNTL)", unwritten::rmw},
     {0x793c, "+0x793c", unwritten::stop},
     {0x7950, "+0x7950", unwritten::stop},
     {0x7954, "+0x7954", unwritten::stop},

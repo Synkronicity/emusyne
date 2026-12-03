@@ -74,6 +74,8 @@ void core::reset() {
     has_loaded = {};
     channels = {};
     e0 = 0;
+    xdvo_done = false;
+    xdvo_index = 0;
     std::fill(pfp_ucode.begin(), pfp_ucode.end(), 0);
     std::fill(me_ucode.begin(), me_ucode.end(), 0);
     pfp_addr = me_waddr = me_raddr = 0;
@@ -284,6 +286,20 @@ bool core::read(u32 offset, u32 &value, u64 now, char *why, size_t why_size) {
         value = cp.idle() ? 0x00000400 : 0x00040080; // 0x00040000 (0x80040000 busy) as the CPU sees it
         return true;
     }
+    if (offset == XDVO_INDEX && xdvo_done) {
+        report_unmodelled("xbox360 Xenos GPU", "XDVO_REGISTER_INDEX read after its transfer: 0xFF (no source; the owner's decision pending)");
+        value = std::byteswap(XDVO_DONE);
+        return true;
+    }
+    if (offset == 0x281c) {
+        // MH_STATUS (the Xenon emulator's name), the memory hub's status. libxenon's
+        // xenos_ana_preinit and the 1888 kernel's mode set (0x8009D36C) wait for bit 1, as the CPU
+        // sees it, after setting +0x6028 bit 24; the Xenon emulator reads it always set. No memory
+        // hub timing is modelled: set at once, the other bits 0.
+        report_unmodelled("xbox360 Xenos GPU", "MH_STATUS (+0x281C) read: bit 1 (the hub's wait) set at once, other bits 0");
+        value = 0x02000000; // 0x00000002 as the CPU sees it
+        return true;
+    }
     if (offset == 0xe0) {
         report_unmodelled("xbox360 Xenos GPU", e0 ? "+0xE0 read after its write: 10000000h (libxenon's check after reset)"
                                                : "+0xE0 read at power-on: 0, a cold start (inferred)");
@@ -365,6 +381,19 @@ bool core::write(u32 offset, u32 value, char *why, size_t why_size) {
         e0 = E0_AFTER;
         return true;
     }
+    if (offset == XDVO_INDEX) {
+        xdvo_done = false;
+        xdvo_index = std::byteswap(value);
+    }
+    if (offset == XDVO_DATA) {
+        xdvo_done = true;
+        if (!ana_write) {
+            std::snprintf(why, why_size, "Xenos GPU: an ANA register written through XDVO with no ANA connected");
+            return false;
+        }
+        ana_write(machine, xdvo_index & 0xff, std::byteswap(value));
+        report_unmodelled("xbox360 Xenos GPU", "an ANA register written through XDVO (+0x7950/+0x7954): done at once");
+    }
     if (offset >= DISPLAY_BASE && offset < DISPLAY_END) {
         if (offset & 3) {
             std::snprintf(why, why_size, "Xenos GPU +0x%x: an unaligned display register write (%08x)", offset, value);
@@ -374,6 +403,13 @@ bool core::write(u32 offset, u32 value, char *why, size_t why_size) {
         display[i] = value;
         display_written[i] = true;
         report_unmodelled("xbox360 Xenos GPU: a display register written, kept (no scan-out is modelled), by offset", "+0x6000-0x65FF", offset);
+        // DC_LUT_AUTOFILL (+0x64A0, libxenon's name): bit 0 starts filling the colour lookup table,
+        // and libxenon and the 1888 kernel (0x80094A50) wait for bit 1. No table is modelled: the
+        // fill is done at once. Values here are as BAR0 holds them, byte-swapped.
+        if (offset == 0x64a0 && (std::byteswap(value) & 1)) {
+            display[i] |= std::byteswap(2u);
+            report_unmodelled("xbox360 Xenos GPU", "DC_LUT_AUTOFILL (+0x64A0): the lookup table's fill done at once (bit 1), no table modelled");
+        }
         return true;
     }
     if (const int ch = channel_of(CONTROL, offset); ch >= 0 && trace)
