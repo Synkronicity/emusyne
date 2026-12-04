@@ -242,6 +242,10 @@ struct buffer {
     void cmeq0_4s(u32 vd, u32 vn) { put(0x4EA09800u | vn << 5 | vd); }
     // bsl vd.16b: vd = (vd & vn) | (~vd & vm).
     void bsl_16b(u32 vd, u32 vn, u32 vm) { put(0x6E601C00u | vm << 16 | vn << 5 | vd); }
+    // tbl vd.16b, {vn.16b}, vm.16b: an index of 16 or more gives 0.
+    void tbl_16b(u32 vd, u32 vn, u32 vm) { put(0x4E000000u | vm << 16 | vn << 5 | vd); }
+    // casal: compare [xn] with ws (which gets the old value); where equal, store wt (or x).
+    void casal(u32 rs, u32 rt, u32 rn, bool x) { put((x ? 0xC8E0FC00u : 0x88E0FC00u) | rs << 16 | rn << 5 | rt); }
     // ins vd.s[3], wn.
     void ins_s3(u32 vd, u32 wn) { put(0x4E1C1C00u | wn << 5 | vd); }
     // ins vd.d[1], xn.

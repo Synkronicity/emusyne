@@ -1132,6 +1132,16 @@ u64 engine::run(core &c, u64 budget) {
         L.crf = at(&c.regs.crf[0]), L.xer = at(&c.regs.xer), L.shared = at(&c.shared);
         L.tb = static_cast<u32>(reinterpret_cast<const u8 *>(&c.shared->tb) - reinterpret_cast<const u8 *>(c.shared));
         L.fpr = at(&c.regs.fpr[0]), L.fpscr = at(&c.regs.fpscr), L.vr = at(&c.regs.vr[0]);
+        L.reserve_ea = at(&c.regs.reserve_ea), L.reserve_value = at(&c.regs.reserve_value), L.reserved = at(&c.regs.reserved);
+        L.dsisr = at(&c.regs.dsisr), L.dar = at(&c.regs.dar), L.dec = at(&c.regs.dec), L.srr0 = at(&c.regs.srr0);
+        L.srr1 = at(&c.regs.srr1), L.sprg = at(&c.regs.sprg[0]), L.pvr = at(&c.pvr), L.hsprg = at(&c.regs.hsprg[0]);
+        L.hsrr0 = at(&c.regs.hsrr0), L.hsrr1 = at(&c.regs.hsrr1);
+        // Only fields the scaled forms reach (a word or doubleword below 16 KB, a byte below 4 KB).
+        for (u32 *f : {&L.reserve_ea, &L.reserve_value, &L.dsisr, &L.dar, &L.srr0, &L.srr1, &L.sprg, &L.hsprg, &L.hsrr0, &L.hsrr1})
+            if (*f % 8 || *f >= 16384) *f = 0;
+        for (u32 *f : {&L.dec, &L.pvr})
+            if (*f % 4 || *f >= 16384) *f = 0;
+        if (L.reserved >= 4096 || !L.reserve_ea || !L.reserve_value) L.reserve_ea = L.reserve_value = L.reserved = 0;
         L.guards = guards_attached && L.fpr + 256 < 32768 && L.fpscr < 16384 && L.vr + 128 * 16 < 65536;
         L.rs_budget = rs_at(&rs.budget), L.rs_aperture = rs_at(&rs.aperture), L.rs_window = rs_at(&rs.window);
         L.rs_exit = rs_at(&rs.exit);

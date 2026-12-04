@@ -592,6 +592,88 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         a.bind(fine, a.pos());
         return result::done;
     }
+    // The reservation (ppc_ops.cpp's reserve_load and store_conditional): the load-and-reserve
+    // records the address (in the mode's width) and the value; the store-conditional, where its
+    // thread holds the reservation on that address, swaps the value read for its own if memory still
+    // holds it (one casal on the window: the machine's threaded path does the same compare and
+    // swap). A device or a page the window cannot hold faults there and leaves for the interpreter.
+    // stdcx. stays the interpreter's: native, the 1888 boot diverged from the CI at 0x80053AE8
+    // (32-bit mode, an address with its upper word set, CR0 differing after it); not yet found.
+    if (name == "lwarx" || name == "ldarx" || name == "stwcx.") {
+        if (!room({rd, ra, rb})) return result::end_before;
+        const bool dword = name[1] == 'd';
+        const u32 size = dword ? 8 : 4;
+        access k{};
+        k.size = size;
+        k.indexed = true;
+        effective(op, k);
+        const u32 key = sf ? T0 : T1; // ea_mode(ea)
+        if (name[0] == 'l') {
+            note_site(index);
+            a.ldr_reg(T2, WIN, T1, size);
+            if (dword) a.rev64(T2, T2);
+            else a.rev32(T2, T2);
+            a.mov(W(rd), T2);
+            a.str_off(key, CPU, L.reserve_ea, 8);
+            a.str_off(T2, CPU, L.reserve_value, 8);
+            a.movz(T3, 1, 0, false);
+            a.str_off(T3, CPU, L.reserved, 1);
+            return result::done;
+        }
+        const u32 v = R(rd);
+        a.ldr_off(T2, CPU, L.reserved, 1);
+        const u32 none = a.cbz(T2);
+        a.ldr_off(T2, CPU, L.reserve_ea, 8);
+        a.cmp(T2, key);
+        const u32 other = a.b_cond(NE);
+        a.add(T3, WIN, T1);
+        a.ldr_off(T2, CPU, L.reserve_value, 8);
+        if (dword) a.rev64(T2, T2), a.rev64(D0, v);
+        else a.rev32(T2, T2), a.rev32(D0, v);
+        a.mov(T4, T2);
+        note_site(index);
+        a.casal(T2, D0, T3, dword);
+        a.cmp(T2, T4, dword);
+        a.cset(T2, EQ);
+        const u32 done = a.b();
+        a.bind(none, a.pos());
+        a.bind(other, a.pos());
+        a.movz(T2, 0, 0, false);
+        a.bind(done, a.pos());
+        a.str_off(ZR, CPU, L.reserved, 1);
+        // CR0: EQ where stored, and SO.
+        a.lsl_imm(T2, T2, 1, false);
+        a.ldr_off(T1, CPU, L.xer, 4);
+        a.orr(T2, T2, T1, false, 1, 31);
+        a.str_off(T2, CPU, L.crf, 1);
+        return result::done;
+    }
+    // The SPRs that are only storage (no effect on the machine), read or written; DEC and PVR read.
+    if (name == "mfspr" || name == "mtspr") {
+        struct row { u32 spr, off, size; bool write; };
+        const row rows[] = {
+            {1, L.xer, 4, true}, {18, L.dsisr, 8, true}, {19, L.dar, 8, true}, {22, L.dec, 4, false},
+            {26, L.srr0, 8, true}, {27, L.srr1, 8, true}, {272, L.sprg, 8, true}, {273, L.sprg + 8, 8, true},
+            {274, L.sprg + 16, 8, true}, {275, L.sprg + 24, 8, true}, {287, L.pvr, 4, false},
+            {304, L.hsprg, 8, true}, {305, L.hsprg + 8, 8, true}, {314, L.hsrr0, 8, true}, {315, L.hsrr1, 8, true},
+        };
+        const u32 number = ((op >> 16) & 31) | (((op >> 11) & 31) << 5);
+        for (const row &r : rows) {
+            if (r.spr != number || !r.off) continue;
+            const bool write = name == "mtspr";
+            if (write && !r.write) return result::end_before;
+            if (!room({rd})) return result::end_before;
+            if (write) {
+                const u32 v = R(rd);
+                if (r.size == 4) a.str_off(v, CPU, r.off, 4); // the low word, as the u32 member takes it
+                else a.str_off(v, CPU, r.off, 8);
+            } else {
+                const u32 dst = W(rd);
+                load_far(dst, CPU, r.off, r.size); // a word zero-extended
+            }
+            return result::done;
+        }
+    }
     if (name == "sync" || name == "eieio" || name == "tlbsync") {
         a.dmb_ish();
         return result::done;
@@ -1205,6 +1287,33 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
             a.str_q(2, D1, vreg(d));
             return result::done;
         }
+    }
+    // lvlx/lvrx: the quadword's bytes from the address on, at the left (lvlx), or those before it,
+    // at the right (lvrx); zeros elsewhere. A tbl of the quadword as it lies (big-endian order)
+    // with indices i + sh (lvlx) or i + sh - 16 (lvrx): those out of range give the zeros.
+    if (base == "lvlx" || base == "lvlxl" || base == "lvrx" || base == "lvrxl") {
+        if (!room({ra, rb})) return result::end_before;
+        uses_vec = true;
+        vbase();
+        access k{};
+        k.size = 16;
+        k.indexed = true;
+        effective(op, k);
+        a.and_imm(T2, T0, 15);
+        if (base[2] == 'r') a.sub_imm(T2, T2, 16);
+        a.and_imm(T1, T1, ~15ull);
+        note_site(index);
+        a.ldr_q_reg(0, WIN, T1);
+        a.mov_imm(T3, 0x0706050403020100ull);
+        a.mov_imm(T4, 0x0f0e0d0c0b0a0908ull);
+        a.fmov_d_x(1, T3);
+        a.ins_d1(1, T4);
+        a.dup_16b_w(2, T2);
+        a.add_16b(1, 1, 2);
+        a.tbl_16b(0, 0, 1);
+        a.rev32_16b(0, 0);
+        a.str_q(0, D1, vreg(d));
+        return result::done;
     }
     // vsldoi: bytes sh..sh+15 of vA then vB, big-endian: an ext between rev32s.
     if (base == "vsldoi") {
