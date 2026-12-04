@@ -17,9 +17,11 @@
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
+#include <string>
 #include <vector>
 
 #include "component/cpu/ppc/ppc.h"
+#include "component/cpu/ppc/jit/ppc_jit.h"
 
 #if defined(__clang__) && !defined(__apple_build_version__) && __clang_major__ >= 21
 #define PPC_CI_CC [[clang::preserve_none]]
@@ -111,13 +113,21 @@ struct block {
     size_t cell_count{};
     // Each cell's instruction: its index in the block.
     std::vector<u16> cell_instruction;
+    // Instruction i is a device's (its cell an I/O one): native code stops before it.
+    std::vector<bool> io;
+    // Its native code (the JIT, X360_PPC_JIT_DESIGN.md), once compiled; tried once.
+    std::unique_ptr<jit::native_block> native;
+    bool native_tried{};
     void *P() { return &rec.p[0]; }
 };
 
 struct counters {
     u64 blocks_built{}, cells_built{}, interp_cells{}, misses{}, budget_exits{}, interp_exits{},
         pc64_exits{}, chain_instructions{}, interpreted{}, invalidated_blocks{}, contexts{}, window_maps{},
-        slow_accesses{}, slow_outside{}, slow_refused{}, io_rebuilds{}, io_cells{};
+        slow_accesses{}, slow_outside{}, slow_refused{}, io_rebuilds{}, io_cells{}, native_blocks{},
+        native_instructions_compiled{}, native_refused{}, native_window_maps{}, native_slow{};
+    // Where native code stopped short, by the instruction's mnemonic (what to emit next).
+    std::unordered_map<std::string, u64> native_ends;
     // Slow accesses by guest page (the first few hundred pages seen), to find what they are.
     std::unordered_map<u64, u64> slow_pages;
 };
@@ -157,6 +167,9 @@ struct engine {
     bool shared{};
     void collect();
 
+    // The JIT (XBOX360_JIT=1 for now): blocks compiled as they are built, synchronously.
+    bool jit{};
+
   private:
     std::recursive_mutex lock;
     static inline thread_local engine_thread_state tls{};
@@ -172,6 +185,11 @@ struct engine {
     std::unordered_map<u32, u32> slow_counts;
     u32 rebuild_page{~0u};
     block *build(core &c, u64 ea, u32 physical, bool sf);
+    // The native code for b, compiled if not yet tried (under the lock); its P or b's.
+    void *best_p(block *b);
+    jit::layout jit_layout{};
+    std::map<uintptr_t, jit::native_block *> by_code;
+    bool native_fault(u32 linear, bool write, bool outside, const u64 *gprs, u64 pc);
     u64 step(core &c, run_state &rs);
 };
 

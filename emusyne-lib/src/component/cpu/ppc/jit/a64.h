@@ -1,0 +1,197 @@
+#pragma once
+// A small AArch64 encoder for the PowerPC JIT: the instructions it emits, encoded from the Arm
+// Architecture Reference Manual (A64 base instructions), into a growing word buffer. Registers are
+// numbers 0-31; 31 is xzr/wzr where the instruction reads a zero register, sp where it reads the
+// stack pointer (only the ADD/SUB immediate forms here).
+#include <cstdint>
+#include <vector>
+
+#include "helpers/int.h"
+
+namespace PPC::jit::a64 {
+
+enum cond : u32 { EQ = 0, NE = 1, HS = 2, LO = 3, MI = 4, PL = 5, VS = 6, VC = 7, HI = 8, LS = 9, GE = 10, LT = 11, GT = 12, LE = 13, AL = 14 };
+inline cond invert(cond c) { return static_cast<cond>(c ^ 1); }
+constexpr u32 ZR = 31;
+
+// A bitmask immediate (the logical-immediate forms' N:immr:imms) for value in a register of
+// `width` bits, or false where none encodes it (all zeros and all ones never do).
+inline bool bitmask_immediate(u64 value, u32 width, u32 &n, u32 &immr, u32 &imms) {
+    if (width == 32) value = (value & 0xffffffffull) | (value << 32);
+    if (value == 0 || value == ~0ull) return false;
+    // The smallest element size the value repeats at.
+    u32 size = 64;
+    while (size > 2) {
+        const u32 half = size / 2;
+        const u64 mask = (1ull << half) - 1;
+        if ((value & mask) != ((value >> half) & mask)) break;
+        size = half;
+    }
+    const u64 emask = size == 64 ? ~0ull : (1ull << size) - 1;
+    const u64 elem = value & emask;
+    // The element must be a rotated run of ones: find the rotation that makes it 0..01..1.
+    u32 rotation = 0;
+    u64 run = elem;
+    for (; rotation < size; ++rotation) {
+        // A run starting at bit 0: elem rotated right by `rotation` is (1 << ones) - 1.
+        run = rotation ? ((elem >> rotation) | (elem << (size - rotation))) & emask : elem;
+        if (run & 1 && ((run + 1) & run) == 0) break;
+    }
+    if (rotation == size) return false;
+    u32 ones = 0;
+    while (ones < size && ((run >> ones) & 1)) ++ones;
+    if (ones == size) return false;
+    // immr: the right rotation that maps the run back to the element; imms: the size code and ones.
+    immr = (size - rotation) % size;
+    const u32 size_code = size == 64 ? 0 : (~(size * 2 - 1) & 0x3f);
+    imms = size_code | (ones - 1);
+    n = size == 64 ? 1 : 0;
+    return true;
+}
+
+struct buffer {
+    std::vector<u32> w;
+    u32 pos() const { return static_cast<u32>(w.size()); }
+    void put(u32 v) { w.push_back(v); }
+    void patch(u32 at, u32 v) { w[at] = v; }
+
+    // ---- Moves ----
+    void movz(u32 rd, u32 imm16, u32 shift, bool x = true) { put((x ? 0xD2800000u : 0x52800000u) | (shift / 16) << 21 | (imm16 & 0xffff) << 5 | rd); }
+    void movk(u32 rd, u32 imm16, u32 shift, bool x = true) { put((x ? 0xF2800000u : 0x72800000u) | (shift / 16) << 21 | (imm16 & 0xffff) << 5 | rd); }
+    void movn(u32 rd, u32 imm16, u32 shift, bool x = true) { put((x ? 0x92800000u : 0x12800000u) | (shift / 16) << 21 | (imm16 & 0xffff) << 5 | rd); }
+    void mov(u32 rd, u32 rm, bool x = true) { orr(rd, ZR, rm, x); }
+    // Any 64-bit constant: MOVZ or MOVN and MOVKs, or a logical immediate.
+    void mov_imm(u32 rd, u64 v) {
+        u32 n, r, s;
+        if (v != 0 && v != ~0ull && bitmask_immediate(v, 64, n, r, s)) {
+            put(0xB2000000u | n << 22 | r << 16 | s << 10 | ZR << 5 | rd); // orr rd, xzr, #v
+            return;
+        }
+        int zeros = 0, ones = 0;
+        for (u32 i = 0; i < 4; ++i) {
+            const u32 h = (v >> (16 * i)) & 0xffff;
+            zeros += h == 0;
+            ones += h == 0xffff;
+        }
+        if (ones > zeros) {
+            bool first = true;
+            for (u32 i = 0; i < 4; ++i) {
+                const u32 h = (v >> (16 * i)) & 0xffff;
+                if (first && (h != 0xffff || i == 3)) {
+                    movn(rd, ~h & 0xffff, 16 * i);
+                    first = false;
+                } else if (!first && h != 0xffff) movk(rd, h, 16 * i);
+            }
+            if (first) movn(rd, 0, 0);
+            return;
+        }
+        bool first = true;
+        for (u32 i = 0; i < 4; ++i) {
+            const u32 h = (v >> (16 * i)) & 0xffff;
+            if (first && (h != 0 || i == 3)) {
+                movz(rd, h, 16 * i);
+                first = false;
+            } else if (!first && h != 0) movk(rd, h, 16 * i);
+        }
+    }
+
+    // ---- Arithmetic and logic, register forms (shift: 0 LSL, 1 LSR, 2 ASR, 3 ROR) ----
+    void op_reg(u32 base, u32 rd, u32 rn, u32 rm, u32 shift, u32 amount) { put(base | shift << 22 | rm << 16 | (amount & 63) << 10 | rn << 5 | rd); }
+    void add(u32 rd, u32 rn, u32 rm, bool x = true, u32 lsl = 0) { op_reg(x ? 0x8B000000u : 0x0B000000u, rd, rn, rm, 0, lsl); }
+    void sub(u32 rd, u32 rn, u32 rm, bool x = true) { op_reg(x ? 0xCB000000u : 0x4B000000u, rd, rn, rm, 0, 0); }
+    void adds(u32 rd, u32 rn, u32 rm, bool x = true) { op_reg(x ? 0xAB000000u : 0x2B000000u, rd, rn, rm, 0, 0); }
+    void subs(u32 rd, u32 rn, u32 rm, bool x = true) { op_reg(x ? 0xEB000000u : 0x6B000000u, rd, rn, rm, 0, 0); }
+    void cmp(u32 rn, u32 rm, bool x = true) { subs(ZR, rn, rm, x); }
+    void neg(u32 rd, u32 rm, bool x = true) { sub(rd, ZR, rm, x); }
+    void and_(u32 rd, u32 rn, u32 rm, bool x = true) { op_reg(x ? 0x8A000000u : 0x0A000000u, rd, rn, rm, 0, 0); }
+    void orr(u32 rd, u32 rn, u32 rm, bool x = true, u32 shift = 0, u32 amount = 0) { op_reg(x ? 0xAA000000u : 0x2A000000u, rd, rn, rm, shift, amount); }
+    void eor(u32 rd, u32 rn, u32 rm, bool x = true) { op_reg(x ? 0xCA000000u : 0x4A000000u, rd, rn, rm, 0, 0); }
+    void bic(u32 rd, u32 rn, u32 rm, bool x = true) { op_reg(x ? 0x8A200000u : 0x0A200000u, rd, rn, rm, 0, 0); }
+    void orn(u32 rd, u32 rn, u32 rm, bool x = true) { op_reg(x ? 0xAA200000u : 0x2A200000u, rd, rn, rm, 0, 0); }
+    void eon(u32 rd, u32 rn, u32 rm, bool x = true) { op_reg(x ? 0xCA200000u : 0x4A200000u, rd, rn, rm, 0, 0); }
+    void mvn(u32 rd, u32 rm, bool x = true) { orn(rd, ZR, rm, x); }
+    void tst(u32 rn, u32 rm, bool x = true) { op_reg(x ? 0xEA000000u : 0x6A000000u, ZR, rn, rm, 0, 0); }
+
+    // ---- Immediate forms ----
+    void add_imm(u32 rd, u32 rn, u32 imm12, bool x = true, bool shift12 = false) { put((x ? 0x91000000u : 0x11000000u) | (shift12 ? 1u << 22 : 0) | (imm12 & 0xfff) << 10 | rn << 5 | rd); }
+    void sub_imm(u32 rd, u32 rn, u32 imm12, bool x = true, bool shift12 = false) { put((x ? 0xD1000000u : 0x51000000u) | (shift12 ? 1u << 22 : 0) | (imm12 & 0xfff) << 10 | rn << 5 | rd); }
+    void subs_imm(u32 rd, u32 rn, u32 imm12, bool x = true) { put((x ? 0xF1000000u : 0x71000000u) | (imm12 & 0xfff) << 10 | rn << 5 | rd); }
+    void adds_imm(u32 rd, u32 rn, u32 imm12, bool x = true) { put((x ? 0xB1000000u : 0x31000000u) | (imm12 & 0xfff) << 10 | rn << 5 | rd); }
+    void cmp_imm(u32 rn, u32 imm12, bool x = true) { subs_imm(ZR, rn, imm12, x); }
+    void cmn_imm(u32 rn, u32 imm12, bool x = true) { adds_imm(ZR, rn, imm12, x); }
+    // Logical immediate; false where the value has no encoding (the caller materialises it).
+    bool logic_imm(u32 base64, u32 base32, u32 rd, u32 rn, u64 v, bool x) {
+        u32 n, r, s;
+        if (!bitmask_immediate(v, x ? 64 : 32, n, r, s)) return false;
+        put((x ? base64 : base32) | n << 22 | r << 16 | s << 10 | rn << 5 | rd);
+        return true;
+    }
+    bool and_imm(u32 rd, u32 rn, u64 v, bool x = true) { return logic_imm(0x92000000u, 0x12000000u, rd, rn, v, x); }
+    bool orr_imm(u32 rd, u32 rn, u64 v, bool x = true) { return logic_imm(0xB2000000u, 0x32000000u, rd, rn, v, x); }
+    bool eor_imm(u32 rd, u32 rn, u64 v, bool x = true) { return logic_imm(0xD2000000u, 0x52000000u, rd, rn, v, x); }
+    bool tst_imm(u32 rn, u64 v, bool x = true) { return logic_imm(0xF2000000u, 0x72000000u, ZR, rn, v, x); }
+
+    // ---- Shifts, bitfields, bit counts, byte reversal ----
+    void lslv(u32 rd, u32 rn, u32 rm, bool x = true) { put((x ? 0x9AC02000u : 0x1AC02000u) | rm << 16 | rn << 5 | rd); }
+    void lsrv(u32 rd, u32 rn, u32 rm, bool x = true) { put((x ? 0x9AC02400u : 0x1AC02400u) | rm << 16 | rn << 5 | rd); }
+    void asrv(u32 rd, u32 rn, u32 rm, bool x = true) { put((x ? 0x9AC02800u : 0x1AC02800u) | rm << 16 | rn << 5 | rd); }
+    void rorv(u32 rd, u32 rn, u32 rm, bool x = true) { put((x ? 0x9AC02C00u : 0x1AC02C00u) | rm << 16 | rn << 5 | rd); }
+    void ubfm(u32 rd, u32 rn, u32 immr, u32 imms, bool x = true) { put((x ? 0xD3400000u : 0x53000000u) | immr << 16 | imms << 10 | rn << 5 | rd); }
+    void sbfm(u32 rd, u32 rn, u32 immr, u32 imms, bool x = true) { put((x ? 0x93400000u : 0x13000000u) | immr << 16 | imms << 10 | rn << 5 | rd); }
+    void lsl_imm(u32 rd, u32 rn, u32 s, bool x = true) { const u32 b = x ? 64 : 32; ubfm(rd, rn, (b - s) % b, b - 1 - s, x); }
+    void lsr_imm(u32 rd, u32 rn, u32 s, bool x = true) { ubfm(rd, rn, s, x ? 63 : 31, x); }
+    void asr_imm(u32 rd, u32 rn, u32 s, bool x = true) { sbfm(rd, rn, s, x ? 63 : 31, x); }
+    void sxtb(u32 rd, u32 rn) { sbfm(rd, rn, 0, 7); }
+    void sxth(u32 rd, u32 rn) { sbfm(rd, rn, 0, 15); }
+    void sxtw(u32 rd, u32 rn) { sbfm(rd, rn, 0, 31); }
+    // Zero-extend the low word (a 32-bit move clears the upper half).
+    void uxtw(u32 rd, u32 rn) { mov(rd, rn, false); }
+    void extr(u32 rd, u32 rn, u32 rm, u32 lsb, bool x = true) { put((x ? 0x93C00000u : 0x13800000u) | rm << 16 | lsb << 10 | rn << 5 | rd); }
+    void ror_imm(u32 rd, u32 rn, u32 s, bool x = true) { extr(rd, rn, rn, s, x); }
+    // Insert the low `width` bits of rn at bit `lsb` of rd.
+    void bfi(u32 rd, u32 rn, u32 lsb, u32 width, bool x = true) { const u32 b = x ? 64 : 32; put((x ? 0xB3400000u : 0x33000000u) | ((b - lsb) % b) << 16 | (width - 1) << 10 | rn << 5 | rd); }
+    void clz(u32 rd, u32 rn, bool x = true) { put((x ? 0xDAC01000u : 0x5AC01000u) | rn << 5 | rd); }
+    void rev64(u32 rd, u32 rn) { put(0xDAC00C00u | rn << 5 | rd); }
+    void rev32(u32 rd, u32 rn) { put(0x5AC00800u | rn << 5 | rd); }
+    void rev16(u32 rd, u32 rn) { put(0x5AC00400u | rn << 5 | rd); }
+
+    // ---- Multiplies ----
+    void mul(u32 rd, u32 rn, u32 rm, bool x = true) { put((x ? 0x9B000000u : 0x1B000000u) | rm << 16 | ZR << 10 | rn << 5 | rd); }
+    void smull(u32 rd, u32 rn, u32 rm) { put(0x9B200000u | rm << 16 | ZR << 10 | rn << 5 | rd); }
+    void umulh(u32 rd, u32 rn, u32 rm) { put(0x9BC07C00u | rm << 16 | rn << 5 | rd); }
+
+    // ---- Conditional selects ----
+    void csinc(u32 rd, u32 rn, u32 rm, cond c, bool x = true) { put((x ? 0x9A800400u : 0x1A800400u) | rm << 16 | c << 12 | rn << 5 | rd); }
+    void csel(u32 rd, u32 rn, u32 rm, cond c, bool x = true) { put((x ? 0x9A800000u : 0x1A800000u) | rm << 16 | c << 12 | rn << 5 | rd); }
+    void cset(u32 rd, cond c, bool x = false) { csinc(rd, ZR, ZR, invert(c), x); }
+
+    // ---- Loads and stores: unsigned scaled offsets (size 1, 2, 4, 8 bytes) ----
+    static u32 size_bits(u32 size) { return size == 1 ? 0 : size == 2 ? 1 : size == 4 ? 2 : 3; }
+    static bool fits(u32 size, i64 off) { return off >= 0 && off % size == 0 && off / size < 4096; }
+    void ldr_off(u32 rt, u32 rn, u32 off, u32 size) { put(0x39400000u | size_bits(size) << 30 | (off / size) << 10 | rn << 5 | rt); }
+    void str_off(u32 rt, u32 rn, u32 off, u32 size) { put(0x39000000u | size_bits(size) << 30 | (off / size) << 10 | rn << 5 | rt); }
+    // Register offset, unscaled: [rn, xm].
+    void ldr_reg(u32 rt, u32 rn, u32 rm, u32 size) { put(0x38606800u | size_bits(size) << 30 | rm << 16 | rn << 5 | rt); }
+    void str_reg(u32 rt, u32 rn, u32 rm, u32 size) { put(0x38206800u | size_bits(size) << 30 | rm << 16 | rn << 5 | rt); }
+    // ldp x, x with a signed offset (a multiple of 8, -512..504).
+    void ldp(u32 rt, u32 rt2, u32 rn, i32 off) { put(0xA9400000u | ((static_cast<u32>(off / 8)) & 0x7f) << 15 | rt2 << 10 | rn << 5 | rt); }
+
+    // ---- Branches; offsets in instructions, patched when the target is known ----
+    u32 b(i32 off = 0) { put(0x14000000u | (static_cast<u32>(off) & 0x3ffffff)); return pos() - 1; }
+    u32 b_cond(cond c, i32 off = 0) { put(0x54000000u | (static_cast<u32>(off) & 0x7ffff) << 5 | c); return pos() - 1; }
+    u32 cbz(u32 rt, i32 off = 0, bool x = false) { put((x ? 0xB4000000u : 0x34000000u) | (static_cast<u32>(off) & 0x7ffff) << 5 | rt); return pos() - 1; }
+    u32 cbnz(u32 rt, i32 off = 0, bool x = false) { put((x ? 0xB5000000u : 0x35000000u) | (static_cast<u32>(off) & 0x7ffff) << 5 | rt); return pos() - 1; }
+    // Point the branch at `at` to `target` (both instruction indices).
+    void bind(u32 at, u32 target) {
+        const i32 off = static_cast<i32>(target) - static_cast<i32>(at);
+        u32 v = w[at];
+        if ((v & 0xFC000000u) == 0x14000000u) v = (v & 0xFC000000u) | (static_cast<u32>(off) & 0x3ffffff);
+        else v = (v & 0xFF00001Fu) | (static_cast<u32>(off) & 0x7ffff) << 5;
+        w[at] = v;
+    }
+    void br(u32 rn) { put(0xD61F0000u | rn << 5); }
+    void blr(u32 rn) { put(0xD63F0000u | rn << 5); }
+    void ret() { put(0xD65F03C0u); }
+};
+
+} // namespace PPC::jit::a64

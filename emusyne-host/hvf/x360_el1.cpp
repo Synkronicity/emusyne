@@ -26,6 +26,7 @@
 #include <mach/mach_vm.h>
 #include "component/cpu/ppc/host_mmu/ppc_host_mmu.h"
 #include "helpers/cpu_workers.h"
+#include "helpers/mir_code_allocator.h"
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -311,6 +312,8 @@ void stop_x360_workers() {
 
 bool prepare_x360_memory() {
     if (!ensure_common() || !PPC::host_mmu::prepare_resident_layout(&reserve_window)) return false;
+    // The PowerPC JIT's code: the pool executable at EL1 (an ordinary RW pool, no MAP_JIT).
+    jsm::mir_code::select_allocator(code_memory::allocator());
     prepare_workers();
     return true;
 }

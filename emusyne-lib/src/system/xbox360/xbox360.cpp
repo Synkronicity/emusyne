@@ -270,6 +270,8 @@ void core::reset() {
     ci.stats = {};
     ci_enabled = ram_in_layer && !test_env("XBOX360_NO_CI");
     ci.verify = test_env("XBOX360_CI_VERIFY") != nullptr;
+    // The JIT (X360_PPC_JIT_DESIGN.md), off unless asked for while it is checked against the CI.
+    ci.jit = test_env("XBOX360_JIT") != nullptr && !ci.verify;
     for (auto &c : threads) c.census = test_env("XBOX360_CENSUS") ? &census : nullptr;
     xlat_enabled = test_env("XBOX360_NO_XLAT_CACHE") == nullptr;
     xlat = {};
