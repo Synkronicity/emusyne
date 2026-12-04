@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <cmath>
 #include <numeric>
 #include <cstdio>
@@ -22,6 +24,12 @@
 #include <unistd.h>
 #endif
 #include "component/cpu/ppc/host_mmu/ppc_host_mmu.h"
+
+void xbox360_set_host_timer(jsm_system *machine, const DYNAMIC::host_timer &timer) {
+    auto &c = *static_cast<XBOX360::core *>(machine);
+    c.host_clock = timer;
+    if (c.real_time) c.real_time_start();
+}
 
 jsm_system *xbox360_new() {
     return new XBOX360::core();
@@ -265,6 +273,16 @@ void core::reset() {
     // XBOX360_NO_PARK=1: threads in the idle loop spin through their slices, as before parking.
     idle_parking = test_env("XBOX360_NO_PARK") == nullptr;
     threads_allowed = test_env("XBOX360_THREADED") != nullptr;
+    if (const char *timing = test_env("XBOX360_TIMING")) real_time = std::strcmp(timing, "fixed") != 0;
+    if (test_env("XBOX360_STATE_HASH") && real_time) {
+        std::fprintf(stderr, "[xbox360] XBOX360_STATE_HASH: the fixed clock (state hashes compare only on it)\n");
+        real_time = false;
+    }
+    rt_waits = rt_wait_ticks = 0;
+    rt_stats_every = test_env("XBOX360_RT_STATS") ? std::strtoull(test_env("XBOX360_RT_STATS"), nullptr, 0) : 0;
+    rt_stats_counter = rt_stats_machine = rt_stats_wait = 0;
+    rt_suspended = false;
+    if (real_time) real_time_start();
     quantum = test_env("XBOX360_QUANTUM") ? std::max<u64>(1024, std::strtoull(test_env("XBOX360_QUANTUM"), nullptr, 0)) : 65536;
     park_stats_every = test_env("XBOX360_PARK_STATS") ? std::strtoull(test_env("XBOX360_PARK_STATS"), nullptr, 0) : 0;
     park_stats = {};
@@ -692,8 +710,61 @@ u64 core::next_event() const {
     return next;
 }
 
+namespace {
+// The host's clock in a process: the steady clock in nanoseconds, and a sleep. At EL1 the resident
+// board gives its own (xbox360_set_host_timer: the VM's counter, its service timer and WFI).
+u64 process_counter() { return static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count()); }
+void process_wait_until(u64 counter) {
+    std::this_thread::sleep_until(std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(counter)));
+}
+void no_timer(u64) {}
+void no_disarm() {}
+} // namespace
+
+void core::real_time_start() {
+    if (!host_clock.counter) {
+        host_clock.counter = &process_counter;
+        host_clock.counter_hz = static_cast<u64>(std::chrono::steady_clock::period::den / std::chrono::steady_clock::period::num);
+        host_clock.wait_until = &process_wait_until;
+        host_clock.arm = &no_timer;
+        host_clock.disarm = &no_disarm;
+    }
+    rt_unanchored = true;
+    rt_suspended = false;
+}
+
+u64 core::rt_machine_at(u64 counter) const {
+    if (counter <= rt_anchor_counter) return rt_anchor_machine;
+    return rt_anchor_machine +
+           static_cast<u64>(static_cast<unsigned __int128>(counter - rt_anchor_counter) * 3'200'000'000ull / host_clock.counter_hz);
+}
+
+u64 core::rt_counter_at(u64 m) const {
+    if (m <= rt_anchor_machine) return rt_anchor_counter;
+    return rt_anchor_counter + static_cast<u64>((static_cast<unsigned __int128>(m - rt_anchor_machine) * host_clock.counter_hz +
+                                                 3'200'000'000ull - 1) / 3'200'000'000ull);
+}
+
 void core::run_cpu(u64 budget) {
+    if (real_time && rt_unanchored) {
+        rt_anchor_counter = host_clock.counter();
+        rt_anchor_machine = machine_cycles;
+        rt_unanchored = rt_suspended = false;
+    }
+    if (real_time && rt_suspended) {
+        // Back from between frames: a pause longer than the service's gap (the frontend paused, a
+        // debugger) starts the clock again from where the machine is, as the Xbox's resume does.
+        const u64 counter = host_clock.counter();
+        if (static_cast<unsigned __int128>(counter - rt_suspend_counter) * 1'000'000'000u >
+            static_cast<unsigned __int128>(DYNAMIC::service::max_gap_ns) * host_clock.counter_hz) {
+            rt_anchor_machine = std::max(machine_cycles, rt_machine_at(rt_suspend_counter));
+            rt_anchor_counter = counter;
+        }
+        rt_suspended = false;
+    }
     while (budget && !stopped_thread()) {
+        // A round of turns: IPIs sent in the last become deliverable (IIC::thread_block::fresh).
+        iic.new_round();
         if (hits_from && machine_cycles >= hits_from) {
             ci_enabled = false;
             for (auto &c : threads) c.hits_left = 10000;
@@ -761,61 +832,100 @@ void core::run_cpu(u64 budget) {
             threads[0].stop("every thread is suspended, and nothing modelled can wake one");
             break;
         }
-        const u64 before = machine_cycles;
-        machine_cycles += slice;
-        // The SMC's clock interrupt, each millisecond of machine time (smc.h).
-        if (machine_cycles / CLOCK_PERIOD != before / CLOCK_PERIOD) {
-            if (smc.clock_tick()) pci_interrupt(0);
-            // The USB controllers' time-driven state (EHCI's frame list rollover), each millisecond.
-            for (u32 i = 0; i < ehci.size(); ++i) {
-                ehci[i].advance(machine_cycles);
-                ehci_interrupt(i);
-            }
-            ohci_frames();
-            // The XMA decoder's running contexts served, then the audio engines play on.
-            if (u32 contexts; xma.peek(0x0, contexts)) xmad.service(ram, RAM_SIZE, contexts, machine_cycles);
-            audio.advance(machine_cycles, audio_memory());
-            audio_interrupt();
-            apply_guest_patches();
-            // A command processor ring held by a WAIT_REG_MEM tries again (and the display's events).
-            char why[200];
-            if (!xenos_gpu.tick(machine_cycles, why, sizeof why)) {
-                cpu().stop("%s", why);
-                break;
+        if (!real_time) {
+            if (!advance_machine(slice)) break;
+            budget -= slice;
+            continue;
+        }
+        // Real time: with every thread idle, the machine waits in real time for its next event
+        // (the Xbox's park: a spin when it is near, the host's wait otherwise); then it is advanced
+        // to the clock's time, event by event, within the frame's budget.
+        u64 event = 0;
+        if (all_parked) {
+            event = next_event();
+            const u64 until = rt_counter_at(event), now = host_clock.counter();
+            if (until > now) {
+                if (until - now < host_clock.spin_limit()) host_clock.spin_until(until);
+                else host_clock.wait_until(until);
+                ++rt_waits;
+                rt_wait_ticks += host_clock.counter() - now;
             }
         }
-        // The display's vertical blank and line compare, at the slice's end after they fall.
-        if (machine_cycles >= xenos_gpu.display_due) {
-            char why[200];
-            if (!xenos_gpu.display_events(machine_cycles, why, sizeof why)) {
-                cpu().stop("%s", why);
-                break;
-            }
+        u64 target = std::max(machine_cycles, rt_machine_at(host_clock.counter()));
+        if (all_parked) target = std::max(target, event);
+        target = std::min(target, machine_cycles + budget);
+        bool advanced = true;
+        while (advanced && machine_cycles < target) {
+            const u64 step = std::min(target - machine_cycles, std::max<u64>(next_event() - machine_cycles, 1));
+            advanced = advance_machine(step);
+            if (advanced) budget -= step;
         }
-        // A command processor ring held by a WAIT_REG_MEM, polled (GPU::core::WAIT_POLL).
-        if (xenos_gpu.cp.held() && machine_cycles / GPU::core::WAIT_POLL != before / GPU::core::WAIT_POLL) {
-            char why[200];
-            if (!xenos_gpu.poll(machine_cycles, why, sizeof why)) {
-                cpu().stop("%s", why);
-                break;
-            }
-        }
-        // XBOX360_STOP_AT=N stops the machine once N machine cycles have passed, for its report.
-        if (stop_at && machine_cycles >= stop_at) {
-            threads[0].stop("stopped by request at %llu machine cycles (XBOX360_STOP_AT)",
-                            static_cast<unsigned long long>(machine_cycles));
-            break;
-        }
-        // The time base at 1/64 of the machine's cycles: the ticks the slice crossed, at once.
-        const u64 ticks = (machine_cycles >> 6) - (before >> 6);
-        for (auto &c : cores) c.tick(ticks);
-        for (auto &c : threads) c.tick(ticks);
-        budget -= slice;
+        if (!advanced) break;
+    }
+    if (real_time) {
+        rt_suspend_counter = host_clock.counter();
+        rt_suspended = true;
     }
     if (PPC::core *c = stopped_thread(); c && !stop_reported) {
         running = c;
         report_stop();
     }
+}
+
+// The devices through `step` machine cycles: each millisecond's (the SMC's clock, USB, XMA, audio,
+// the guest patches, the GPU's tick), the display's events, a held command ring's poll, the stop
+// switch, and the time base's ticks.
+bool core::advance_machine(u64 step) {
+    const u64 before = machine_cycles;
+    machine_cycles += step;
+    // The SMC's clock interrupt, each millisecond of machine time (smc.h).
+    if (machine_cycles / CLOCK_PERIOD != before / CLOCK_PERIOD) {
+        if (smc.clock_tick()) pci_interrupt(0);
+        // The USB controllers' time-driven state (EHCI's frame list rollover), each millisecond.
+        for (u32 i = 0; i < ehci.size(); ++i) {
+            ehci[i].advance(machine_cycles);
+            ehci_interrupt(i);
+        }
+        ohci_frames();
+        // The XMA decoder's running contexts served, then the audio engines play on.
+        if (u32 contexts; xma.peek(0x0, contexts)) xmad.service(ram, RAM_SIZE, contexts, machine_cycles);
+        audio.advance(machine_cycles, audio_memory());
+        audio_interrupt();
+        apply_guest_patches();
+        // A command processor ring held by a WAIT_REG_MEM tries again (and the display's events).
+        char why[200];
+        if (!xenos_gpu.tick(machine_cycles, why, sizeof why)) {
+            cpu().stop("%s", why);
+            return false;
+        }
+    }
+    // The display's vertical blank and line compare, at the slice's end after they fall.
+    if (machine_cycles >= xenos_gpu.display_due) {
+        char why[200];
+        if (!xenos_gpu.display_events(machine_cycles, why, sizeof why)) {
+            cpu().stop("%s", why);
+            return false;
+        }
+    }
+    // A command processor ring held by a WAIT_REG_MEM, polled (GPU::core::WAIT_POLL).
+    if (xenos_gpu.cp.held() && machine_cycles / GPU::core::WAIT_POLL != before / GPU::core::WAIT_POLL) {
+        char why[200];
+        if (!xenos_gpu.poll(machine_cycles, why, sizeof why)) {
+            cpu().stop("%s", why);
+            return false;
+        }
+    }
+    // XBOX360_STOP_AT=N stops the machine once N machine cycles have passed, for its report.
+    if (stop_at && machine_cycles >= stop_at) {
+        threads[0].stop("stopped by request at %llu machine cycles (XBOX360_STOP_AT)",
+                        static_cast<unsigned long long>(machine_cycles));
+        return false;
+    }
+    // The time base at 1/64 of the machine's cycles: the ticks the step crossed, at once.
+    const u64 ticks = (machine_cycles >> 6) - (before >> 6);
+    for (auto &c : cores) c.tick(ticks);
+    for (auto &c : threads) c.tick(ticks);
+    return true;
 }
 
 // A CTRL write (CBE Handbook Table 10-3): a thread can suspend itself and resume its sibling, never
@@ -1075,6 +1185,19 @@ bool core::gpu_interrupt(u32 cpu_mask, char *why, size_t why_size) {
 u32 core::finish_frame() {
     run_cpu(CYCLES_PER_FRAME);
     ++frames;
+    if (real_time && rt_stats_every && frames % rt_stats_every == 0) {
+        const u64 now = host_clock.counter();
+        if (rt_stats_counter) {
+            const double wall = static_cast<double>(now - rt_stats_counter) / static_cast<double>(host_clock.counter_hz);
+            const double machine = static_cast<double>(machine_cycles - rt_stats_machine) / 3.2e9;
+            const double waited = static_cast<double>(rt_wait_ticks - rt_stats_wait) / static_cast<double>(host_clock.counter_hz);
+            std::fprintf(stderr, "[xbox360 real time] frame %llu: %.2f s wall, %.2f s machine (%.0f%%), %.2f s waiting idle\n",
+                         static_cast<unsigned long long>(frames), wall, machine, 100.0 * machine / std::max(wall, 1e-9), waited);
+        }
+        rt_stats_counter = now;
+        rt_stats_machine = machine_cycles;
+        rt_stats_wait = rt_wait_ticks;
+    }
     // XBOX360_PC_SAMPLE=frame: from that frame on, each frame's end prints every thread that is not
     // in the kernel's idle loop (1888: 0x8005F2A0-0x8005F2C0), with its LR and stack pointer.
     // XBOX360_PARK_STATS=N: every N frames, each thread's slices run and parked, and the machine time
@@ -1293,6 +1416,16 @@ bool core::populate_hardware_session(emulation_session &session, u64 root_device
 
 // The settings options, applied at power-on (core::reset) and when changed before the first frame.
 void core::option_changed(const char *key, i32 value) {
+    if (!std::strcmp(key, "xbox360_timing")) {
+        const bool wanted = value == 1;
+        if (wanted != real_time) {
+            real_time = wanted;
+            if (real_time) real_time_start();
+            std::fprintf(stderr, "[xbox360] timing now %s (frame %llu)\n", real_time ? "real time" : "fixed",
+                         static_cast<unsigned long long>(frames));
+        }
+        return;
+    }
     static constexpr struct { const char *key; i32 console_settings::*field; i32 last; } settings[] = {
         {"xbox360_settings", &console_settings::apply, 1},
         {"xbox360_language", &console_settings::language, 10},

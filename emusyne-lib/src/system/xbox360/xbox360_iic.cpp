@@ -5,8 +5,9 @@ namespace XBOX360::IIC {
 
 u8 core::deliverable(u32 t) const {
     const thread_block &b = blocks[t];
+    const u32 ready = b.pending & ~b.fresh;
     for (u32 v = 31; v > 0; --v)
-        if ((b.pending >> v) & 1) return (v << 2) > (b.task_priority & 0xff) ? static_cast<u8>(v << 2) : VECTOR_NONE;
+        if ((ready >> v) & 1) return (v << 2) > (b.task_priority & 0xff) ? static_cast<u8>(v << 2) : VECTOR_NONE;
     return VECTOR_NONE;
 }
 
@@ -122,6 +123,9 @@ bool core::write(u32 offset, u32 size, u64 value, u32 &ipi_targets, const char *
                 return false;
             }
             ipi_targets = raise(v, mask);
+            // At the other threads, deliverable from the next round (thread_block::fresh).
+            for (u32 t = 0; t < THREADS; ++t)
+                if (((ipi_targets >> t) & 1) && t != offset / BLOCK) blocks[t].fresh |= 1u << (v >> 2);
             return true;
         }
         // End of interrupt: the most recent vector in service leaves; +0x68 also sets the priority.

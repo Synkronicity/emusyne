@@ -25,6 +25,14 @@ struct thread_block {
     u64 task_priority{}; // +0x08
     u64 spurious{};      // +0x70: the vector an acknowledge with nothing pending returns
     u32 pending{};       // a bit per vector (vector >> 2)
+    // Vectors another thread's IPI made pending in the round now running: not deliverable until the
+    // next round (new_round). A real IPI takes time to reach its target while its sender runs on;
+    // here threads take turns, and without this a target later in the same round could take the
+    // IPI and run a whole turn before its sender ran another instruction. The 1888 kernel depends
+    // on that latency: it creates a thread (0x80050EC0) and only then stores the image handle the
+    // thread's first instructions read (0x800F4144, by 0x80050EDC); the thread run first read 0
+    // and the kernel bugchecked 0x1E at 0x80062F18.
+    u32 fresh{};
     // Vectors acknowledged and not yet ended, most recent last.
     std::array<u8, 32> in_service{};
     u32 in_service_count{};
@@ -65,8 +73,13 @@ struct core {
     // Makes `vector` pending at the threads whose LogicalIdentification meets `mask`; returns them,
     // a bit per thread.
     u32 raise(u8 vector, u32 mask);
-    // The highest vector pending for thread t above its task priority, or VECTOR_NONE.
+    // The highest vector pending for thread t above its task priority (an IPI from this round's
+    // other threads not yet), or VECTOR_NONE.
     u8 deliverable(u32 t) const;
+    // A round of the threads' turns begins: IPIs sent in the last one become deliverable.
+    void new_round() {
+        for (auto &b : blocks) b.fresh = 0;
+    }
 };
 
 } // namespace XBOX360::IIC

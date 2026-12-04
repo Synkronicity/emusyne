@@ -25,6 +25,8 @@
 #include <unistd.h>
 #include <mach/mach_vm.h>
 #include "component/cpu/ppc/host_mmu/ppc_host_mmu.h"
+#include "component/timing/dynamic_host.h"
+#include "system/xbox360/xbox360.h"
 #include "helpers/cpu_workers.h"
 #include "helpers/mir_code_allocator.h"
 #include "helpers/jit_guards.h"
@@ -344,6 +346,18 @@ bool prepare_x360_memory() {
     return true;
 }
 
+namespace {
+void x360_wait_until(uint64_t counter) {
+    schedule_service_timer(counter);
+    while (guest_counter() < counter) asm volatile("wfi" ::: "memory");
+    unschedule_service_timer();
+}
+// The service timer's handler: the 360 arms the timer only in its wait (above), so an expiry while
+// code runs has nothing to do but disarm. With a handler the runtime takes WFI as a sleep until the
+// armed deadline (without one a WFI is an exit it does not expect).
+uint64_t x360_timer(void *, uint64_t, uint64_t, const timer_registers &) { return 0; }
+} // namespace
+
 bool install_x360_memory(jsm_system &machine) {
     state.machine = &machine;
     if (PPC::host_mmu::active()) {
@@ -367,11 +381,27 @@ bool install_x360_memory(jsm_system &machine) {
     }
     const resident_memory_backend memory{&state, &fault};
     if (!set_resident_memory_backend(&memory)) return false;
+    // Real-time timing's clock and wait (as the Xbox board's el1_host_timer): the VM's counter, and a
+    // wait that arms the service timer and sleeps in WFI until the counter passes.
+    if (const uint64_t hz = guest_counter_frequency()) {
+        DYNAMIC::host_timer timer;
+        timer.counter = &guest_counter;
+        timer.thread_counter = &host_thread_counter;
+        timer.counter_hz = hz;
+        timer.arm = &schedule_service_timer;
+        timer.disarm = &unschedule_service_timer;
+        timer.wait_until = &x360_wait_until;
+        // M4: a sleep wakes 5-10 us late, rarely 50 (the Xbox board's figure).
+        timer.hold_spin_ticks = hz * 50 / 1'000'000;
+        set_timer_handler(&x360_timer, nullptr);
+        xbox360_set_host_timer(&machine, timer);
+    }
     std::fprintf(stderr, "[el1-x360] resident backend installed\n");
     return true;
 }
 
 void remove_x360_memory() {
+    set_timer_handler(nullptr, nullptr);
     if (PPC::host_mmu::active()) {
         PPC::host_mmu::print_counters();
         PPC::host_mmu::remove_mapping_backend();

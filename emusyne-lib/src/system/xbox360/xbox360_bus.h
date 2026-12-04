@@ -17,6 +17,9 @@
 #include "component/usb/ehci.h"
 #include "component/usb/ohci.h"
 #include "helpers/int.h"
+#include "component/timing/dynamic_clock.h"
+#include "component/timing/dynamic_host.h"
+#include "component/timing/dynamic_service.h"
 #include "helpers/physical_io.h"
 #include "helpers/simplebuf.h"
 #include "helpers/sys_interface.h"
@@ -328,6 +331,33 @@ struct core final : jsm_system {
     struct park_count { u64 ran{}, parked{}; };
     std::array<park_count, 6> park_stats{};
     u64 park_stats_every{}, park_skipped{}, park_from{};
+    // Real-time timing, the default ("xbox360_timing"; XBOX360_TIMING=fixed for the fixed clock, which
+    // is for reproducing and checking: it is the same every run). Machine time is the host's clock,
+    // one for one: anchor + (host now - anchor) at 3.2 GHz, never slipping (audio plays at its rate:
+    // a host hitch is caught up, not dropped). Only a pause between frames longer than the Xbox
+    // service's gap (100 ms: the frontend paused, a debugger) starts the clock again from where the
+    // machine stands. The instructions run do not move it: each round the threads take their turns
+    // as in the fixed clock, then the machine is advanced to the clock's time event by event (each
+    // millisecond's devices, each display event, each decrementer); with every thread idle it waits
+    // in real time for the next event, as the original Xbox's uncapped timing parks
+    // (system/xbox/xbox_timing.cpp). The CPU gets what the host manages. No pacing.
+    bool real_time{true};
+    DYNAMIC::host_timer host_clock{};
+    u64 rt_anchor_counter{}, rt_anchor_machine{};
+    u64 rt_suspend_counter{}, rt_waits{}, rt_wait_ticks{};
+    bool rt_suspended{};
+    // The clock is anchored by the machine's own thread at its first round: the counter read
+    // outside the VM (where the board hands the timer over) runs without the VM's offset.
+    bool rt_unanchored{true};
+    // XBOX360_RT_STATS=N: every N frames, the wall time and machine time since the last line and the
+    // share spent waiting idle.
+    u64 rt_stats_every{}, rt_stats_counter{}, rt_stats_machine{}, rt_stats_wait{};
+    void real_time_start();
+    // The machine time the host's clock gives at `counter`, and the host counter of machine time `m`.
+    [[nodiscard]] u64 rt_machine_at(u64 counter) const;
+    [[nodiscard]] u64 rt_counter_at(u64 m) const;
+    // The devices through `step` machine cycles at the end of a round: false where a thread stopped.
+    bool advance_machine(u64 step);
     u64 next_event() const;
     // XBOX360_STATE_HASH=period: a hash of every thread's registers each period of machine cycles;
     // XBOX360_SLICE_LOG=from,to: each thread's state at each slice start in that span. For comparing

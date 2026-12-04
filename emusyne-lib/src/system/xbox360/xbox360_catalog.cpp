@@ -94,6 +94,7 @@ CT_OPTION_CHOICES(language_choices,
     CT_CHOICE("fr", "French", 5), CT_CHOICE("es", "Spanish", 6), CT_CHOICE("it", "Italian", 7),
     CT_CHOICE("ko", "Korean", 8), CT_CHOICE("zh", "Chinese (traditional)", 9), CT_CHOICE("pt", "Portuguese", 10));
 CT_OPTION_CHOICES(time_zone_choices, CT_CHOICE("console", "The console's", 0), CT_CHOICE("host", "This computer's", 1));
+CT_OPTION_CHOICES(timing_choices, CT_CHOICE("fixed", "Fixed", 0), CT_CHOICE("real_time", "Real time", 1));
 CT_OPTIONS(options,
     CT_CORE_OPTION_CHOICE("xbox360_settings", "Console settings", 1, settings_choices,
         CT_OPTION_POWER_ON, CT_OPTION_CATEGORY("Dashboard Overrides"),
@@ -107,7 +108,13 @@ CT_OPTIONS(options,
     CT_CORE_OPTION_CHOICE("xbox360_time_zone", "Time zone", 1, time_zone_choices,
         CT_OPTION_POWER_ON, CT_OPTION_CATEGORY("Dashboard Overrides"),
         CT_OPTION_HELP("This computer's time zone and daylight-saving rules, or the console's own. "
-                       "Applies at the next restart.")));
+                       "Applies at the next restart.")),
+    CT_CORE_OPTION_CHOICE("xbox360_timing", "Timing", 1, timing_choices,
+        CT_OPTION_CATEGORY("Timing"),
+        CT_OPTION_HELP("Real time: the console's time is this computer's clock, so a game runs at its real "
+                       "speed and its CPU is as fast as this computer manages. Fixed: one instruction a cycle "
+                       "at 3.2 GHz, the same every run (for reproducing a problem), in slow motion. Switches "
+                       "at once.")));
 CT_LAUNCH_RESOURCES(launch_resources,
     CT_LAUNCH_RESOURCE("disc", "DVD image", "xbox360.console", "optical_disc"),
     CT_LAUNCH_RESOURCE("hard_disk", "Hard drive", "xbox360.console", "hard_disk"));
