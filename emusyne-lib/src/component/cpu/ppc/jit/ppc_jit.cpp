@@ -1143,6 +1143,69 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         a.str_q(0, D1, vreg(d));
         return result::done;
     }
+    // Floating point (ppc_vmx.cpp's fp2/fp3 and the dot products), in non-Java mode: a denormal
+    // input or result a zero of its sign (VSCR[NJ] is part of the VEC context's condition, so
+    // native code always flushes). The flush is lane masks, not the host's FZ mode, so where a
+    // result is tiny is decided after rounding, as the C code decides it. The multiply-adds round
+    // the product to single before adding.
+    {
+        enum { none, ADD, SUB, MUL, MADD, NMSUB, MSUM3, MSUM4 } k = none;
+        // The operands: x, y, z for madd(x, y, z) = x * y + z.
+        u32 x = va, y = vb, z = vb;
+        const u32 vc = (op >> 6) & 31;
+        if (base == "vaddfp") k = ADD;
+        else if (base == "vsubfp") k = SUB;
+        else if (name == "vmulfp128") k = MUL;
+        else if (name == "vmaddfp") k = MADD, x = va, y = vc, z = vb;
+        else if (name == "vnmsubfp") k = NMSUB, x = va, y = vc, z = vb;
+        else if (name == "vmaddfp128") k = MADD, x = va, y = vb, z = d;
+        else if (name == "vmaddcfp128") k = MADD, x = va, y = d, z = vb;
+        else if (name == "vnmsubfp128") k = NMSUB, x = va, y = vb, z = d;
+        else if (name == "vmsum3fp128") k = MSUM3;
+        else if (name == "vmsum4fp128") k = MSUM4;
+        if (k != none) {
+            uses_vec = true;
+            vbase();
+            // v30: the exponent mask, v31: the sign mask.
+            a.mov_imm(T0, 0x7f800000u);
+            a.dup_4s_w(30, T0);
+            a.mov_imm(T0, 0x80000000u);
+            a.dup_4s_w(31, T0);
+            // v(r) = flush(v(r)), with v29 as scratch.
+            const auto flush = [&](u32 r) {
+                a.and_16b(29, r, 30);
+                a.cmeq0_4s(29, 29);
+                a.and_16b(28, r, 31);
+                a.bsl_16b(29, 28, r);
+                a.orr_16b(r, 29, 29);
+            };
+            a.ldr_q(0, D1, vreg(x));
+            a.ldr_q(1, D1, vreg(y));
+            flush(0);
+            flush(1);
+            if (k == ADD) a.fadd_4s(2, 0, 1);
+            else if (k == SUB) a.fsub_4s(2, 0, 1);
+            else if (k == MUL) a.fmul_4s(2, 0, 1);
+            else if (k == MADD || k == NMSUB) {
+                a.ldr_q(3, D1, vreg(z));
+                flush(3);
+                a.fmul_4s(2, 0, 1);
+                if (k == MADD) a.fadd_4s(2, 2, 3);
+                else a.fneg_4s(3, 3), a.fadd_4s(2, 2, 3), a.fneg_4s(2, 2);
+            } else {
+                // Each product flushed, a three-term sum's fourth +0; (p0 + p1) + (p2 + p3) splatted.
+                a.fmul_4s(2, 0, 1);
+                flush(2);
+                if (k == MSUM3) a.ins_s3(2, ZR);
+                a.faddp_4s(2, 2, 2);
+                a.faddp_4s(2, 2, 2);
+                a.dup_4s_lane(2, 2, 0);
+            }
+            flush(2);
+            a.str_q(2, D1, vreg(d));
+            return result::done;
+        }
+    }
     // vsldoi: bytes sh..sh+15 of vA then vB, big-endian: an ext between rev32s.
     if (base == "vsldoi") {
         uses_vec = true;
@@ -1160,13 +1223,36 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     return result::end_before;
 }
 
-// ---- The code pool: chunks from the host's code allocator, bump-allocated ----
+// ---- The code pool: chunks from the host's code allocator, bump-allocated, and freed blocks'
+// memory reused by size class (64-byte classes up to 16 KB; larger ones only by exact size) ----
 std::mutex pool_lock;
 u8 *chunk{}, *chunk_end{};
-constexpr size_t CHUNK = 4u << 20;
+constexpr size_t CHUNK = 4u << 20, CLASS = 64, CLASSES = 256;
+std::vector<u8 *> free_by_class[CLASSES];
+std::vector<std::pair<size_t, u8 *>> free_large;
+u64 reused_allocations{}, freed_allocations{};
+
+size_t rounded(size_t bytes) { return (bytes + CLASS - 1) & ~(CLASS - 1); }
 
 u8 *code_alloc(size_t bytes, MIR_code_alloc *alloc) {
-    bytes = (bytes + 15) & ~size_t{15};
+    bytes = rounded(bytes);
+    if (bytes / CLASS < CLASSES) {
+        auto &list = free_by_class[bytes / CLASS];
+        if (!list.empty()) {
+            u8 *at = list.back();
+            list.pop_back();
+            ++reused_allocations;
+            return at;
+        }
+    } else {
+        for (size_t i = 0; i < free_large.size(); ++i)
+            if (free_large[i].first == bytes) {
+                u8 *at = free_large[i].second;
+                free_large.erase(free_large.begin() + static_cast<long>(i));
+                ++reused_allocations;
+                return at;
+            }
+    }
     if (!chunk || static_cast<size_t>(chunk_end - chunk) < bytes) {
         void *p = alloc->mem_map(CHUNK, alloc->user_data);
         if (!p || p == reinterpret_cast<void *>(-1)) return nullptr;
@@ -1285,9 +1371,19 @@ std::unique_ptr<native_block> compile(const layout &L, const std::vector<u32> &w
     return b;
 }
 
-void release(native_block &) {
-    // Code is not reused yet (a free list per size is the next step); the record goes with its
-    // CI block.
+native_block::~native_block() {
+    if (!allocation) return;
+    const size_t bytes = rounded(allocation_bytes);
+    const std::lock_guard held(pool_lock);
+    if (bytes / CLASS < CLASSES) free_by_class[bytes / CLASS].push_back(allocation);
+    else free_large.push_back({bytes, allocation});
+    ++freed_allocations;
+}
+
+void pool_counts(u64 &reused, u64 &freed) {
+    const std::lock_guard held(pool_lock);
+    reused = reused_allocations;
+    freed = freed_allocations;
 }
 
 } // namespace PPC::jit

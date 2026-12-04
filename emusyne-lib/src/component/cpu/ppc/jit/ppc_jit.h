@@ -42,6 +42,12 @@ struct site {
 enum guard : u8 { G_EVENT = 0, G_FP = 1, G_VEC = 2, G_FP_VEC = 3 };
 
 struct native_block {
+    native_block() = default;
+    native_block(const native_block &) = delete;
+    native_block &operator=(const native_block &) = delete;
+    // Its code back to the pool: a native block is destroyed only where no thread can be in it
+    // (the engine's graveyard, cleared at collect()).
+    ~native_block();
     u64 ea{};
     u32 physical{};
     bool sf{};
@@ -70,9 +76,10 @@ std::unique_ptr<native_block> compile(const layout &L, const std::vector<u32> &w
                                       u32 physical, bool sf, u32 *ends_at_op = nullptr);
 // The code pool: false where none is available (the JIT then stays off).
 bool code_pool_ready();
+// Allocations of code memory reused, and native blocks freed.
+void pool_counts(u64 &reused, u64 &freed);
 // A `ret` in the code pool: where a guard fault resumes (x30 is still the run loop's).
 void *ret_stub();
-void release(native_block &b);
 // The native block whose code holds host address pc, from a header search (the caller keeps the
 // blocks; this only reads the header in front of a code start it knows).
 inline native_block *owner_of_code(u8 *code) { return *reinterpret_cast<native_block **>(code - 8); }

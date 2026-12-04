@@ -953,10 +953,10 @@ thread_local bool guards_attached{};
 
 // FP's fast path not allowed for this core: MSR[FP] clear, or the FPSCR in a mode native FP code
 // does not follow (a rounding mode other than nearest, NI) -- the only FPSCR bits ppc_fpu.cpp's
-// results depend on. VMX's: MSR[VEC] clear (native vector code is loads, stores, bitwise ops and
-// permutes, which VSCR[NJ] does not touch).
+// results depend on. VMX's: MSR[VEC] clear, or VSCR[NJ] clear (below).
 bool fp_off(const core &c) { return !(c.regs.msr & MSR_FP) || (c.regs.fpscr & 7); }
-bool vec_off(const core &c) { return !(c.regs.msr & MSR_VEC); }
+// VSCR[NJ] clear: native vector floating point always flushes denormals, as non-Java mode does.
+bool vec_off(const core &c) { return !(c.regs.msr & MSR_VEC) || !(c.regs.vscr & (1u << 16)); }
 
 // A store to an armed guard page of one of the thread's off contexts: a block's first instruction,
 // nothing run (the pc is already the block's, stored by whatever dispatched to it). The run state
@@ -1490,6 +1490,10 @@ void engine::print_stats() const {
     std::fprintf(stderr, "[ppc-jit] guard exits %llu; chains entered in the FP-off context %llu, VEC-off %llu, both %llu\n",
                  static_cast<unsigned long long>(s.guard_exits), static_cast<unsigned long long>(s.context_entries[1]),
                  static_cast<unsigned long long>(s.context_entries[2]), static_cast<unsigned long long>(s.context_entries[3]));
+    u64 reused = 0, freed = 0;
+    jit::pool_counts(reused, freed);
+    std::fprintf(stderr, "[ppc-jit] code memory: blocks freed %llu, allocations reused %llu\n",
+                 static_cast<unsigned long long>(freed), static_cast<unsigned long long>(reused));
     std::fprintf(stderr, "[ppc-jit] native code stopped before:");
     for (size_t i = 0; i < ends.size() && i < 24; ++i)
         std::fprintf(stderr, " %s %llu", ends[i].first.c_str(), static_cast<unsigned long long>(ends[i].second));

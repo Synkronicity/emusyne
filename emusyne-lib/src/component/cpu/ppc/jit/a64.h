@@ -233,6 +233,17 @@ struct buffer {
     void dup_16b_w(u32 vd, u32 wn) { put(0x4E010C00u | wn << 5 | vd); }
     // ext vd.16b, vn.16b, vm.16b, #bytes: (vm:vn) shifted right by `bytes`.
     void ext_16b(u32 vd, u32 vn, u32 vm, u32 bytes) { put(0x6E000000u | vm << 16 | (bytes & 15) << 11 | vn << 5 | vd); }
+    // Single-precision lanes.
+    void fadd_4s(u32 vd, u32 vn, u32 vm) { put(0x4E20D400u | vm << 16 | vn << 5 | vd); }
+    void fsub_4s(u32 vd, u32 vn, u32 vm) { put(0x4EA0D400u | vm << 16 | vn << 5 | vd); }
+    void fmul_4s(u32 vd, u32 vn, u32 vm) { put(0x6E20DC00u | vm << 16 | vn << 5 | vd); }
+    void faddp_4s(u32 vd, u32 vn, u32 vm) { put(0x6E20D400u | vm << 16 | vn << 5 | vd); }
+    void fneg_4s(u32 vd, u32 vn) { put(0x6EA0F800u | vn << 5 | vd); }
+    void cmeq0_4s(u32 vd, u32 vn) { put(0x4EA09800u | vn << 5 | vd); }
+    // bsl vd.16b: vd = (vd & vn) | (~vd & vm).
+    void bsl_16b(u32 vd, u32 vn, u32 vm) { put(0x6E601C00u | vm << 16 | vn << 5 | vd); }
+    // ins vd.s[3], wn.
+    void ins_s3(u32 vd, u32 wn) { put(0x4E1C1C00u | wn << 5 | vd); }
     // ins vd.d[1], xn.
     void ins_d1(u32 vd, u32 xn) { put(0x4E181C00u | xn << 5 | vd); }
 
