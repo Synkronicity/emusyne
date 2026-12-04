@@ -231,6 +231,22 @@ bool core::process_voice_frame() {
         apu_fail(access_kind::voice_execution, order[failed].address + 4, jobs[failed].record[1], 4);
         return false;
     };
+#ifdef EMUSYNE_AUDIO_CAPTURE
+    const u64 voice_frame_number = ++apu_host.watch.voice_frames;
+    // A stream the driver keeps on that ran out of packets was silent from where it ran dry: report each dry run
+    // once it ends (a stream the driver paused stays dry and is reported when it plays again).
+    for (auto it = apu_host.watch.dry.begin(); it != apu_host.watch.dry.end();) {
+        const auto &run = it->second;
+        if (run.last + 1 >= voice_frame_number) { ++it; continue; }
+        if (run.frames <= 96 && apu_host.watch.starve_lines.pass())
+            audio_watch::note("xbox: STREAM voice %u ran DRY for %llu frame%s from GP frame %llu (%u of 32 samples played in the "
+                              "first) (%u more since the last line)", it->first, static_cast<unsigned long long>(run.frames),
+                              run.frames == 1 ? "" : "s",
+                              static_cast<unsigned long long>(apu_host.watch.frame - (voice_frame_number - run.first)),
+                              run.played, apu_host.watch.starve_lines.take_held());
+        it = apu_host.watch.dry.erase(it);
+    }
+#endif
     voice_census.voices += jobs.size();
     for (size_t first = 0, last; first < jobs.size(); first = last) {
         last = first + 1;
@@ -243,6 +259,18 @@ bool core::process_voice_frame() {
         const u16 handle = entry.handle;
         const u32 address = entry.address;
         const bool stream = (job.record[1] >> 24) & 1;
+#ifdef EMUSYNE_AUDIO_CAPTURE
+        // A stream the driver keeps on (it persists) ran out of packets: the rest of its frame is silent.
+        if (job.starved) {
+            auto &run = apu_host.watch.dry[handle];
+            if (run.frames && run.last + 1 == voice_frame_number) {
+                ++run.frames;
+            } else {
+                run = {voice_frame_number, voice_frame_number, 1, job.played};
+            }
+            run.last = voice_frame_number;
+        }
+#endif
         for (u32 offset : {0x34u, 0x54u, 0x58u, 0x5cu}) voice_store_back(*this, address + offset, entry.read[offset / 4], job.record[offset / 4]);
         if (stream) for (u32 offset : {0x20u, 0x24u}) voice_store_back(*this, address + offset, entry.read[offset / 4], job.record[offset / 4]);
         // A stream reports each SSL list it finishes on that list's notifier (and runs dry without

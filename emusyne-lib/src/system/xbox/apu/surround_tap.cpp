@@ -115,11 +115,19 @@ void surround_chain_end(void *opaque) {
             const auto &w = board.apu_host.dsps;
             audio_watch::note("xbox: STEP into the 5.1 block of frame %llu, %s: %.3f (%.3f at most inside it): last block "
                               "ended %.4f %.4f, this one starts %.4f %.4f; block %u of the frame, %s, DSP thread %lld frames "
-                              "behind; ring pos %u (%u more since the last line)",
+                              "behind; voice off/pause/release by frame, this one then back: %u/%u/%u %u/%u/%u %u/%u/%u %u/%u/%u %u/%u/%u; ring pos %u "
+                              "(%u more since the last line)",
                               static_cast<unsigned long long>(watch.frame), names[worst], worst_step, worst_inside,
                               watch.tail[worst], watch.tail[6 + worst], frames[worst], frames[6 + worst], watch.blocks + 1,
                               watch.mixed_now ? "new voice mix" : "NO new voice mix",
                               w.enabled ? static_cast<long long>(w.frames_posted - w.frames_run) : 0ll,
+                              audio_watch::voice_offs.load(std::memory_order_relaxed),
+                              audio_watch::voice_pauses.load(std::memory_order_relaxed),
+                              audio_watch::voice_releases.load(std::memory_order_relaxed),
+                              watch.methods_before[0][0], watch.methods_before[0][1], watch.methods_before[0][2],
+                              watch.methods_before[1][0], watch.methods_before[1][1], watch.methods_before[1][2],
+                              watch.methods_before[2][0], watch.methods_before[2][1], watch.methods_before[2][2],
+                              watch.methods_before[3][0], watch.methods_before[3][1], watch.methods_before[3][2],
                               board.audio_ring->write_pos.load(std::memory_order_relaxed), watch.step_lines.take_held());
         }
         for (u32 c = 0; c < 12; ++c) watch.tail[c] = frames[30 * 6 + c];
@@ -176,6 +184,10 @@ void core::watch_dsp_frame(bool ep_frame) {
                               "ring pos %u (%u more since the last line)", stereo, frame, apu_host.surround.age, pos,
                               watch.stereo_lines.take_held());
     }
+    for (u32 k = 3; k; --k) watch.methods_before[k] = watch.methods_before[k - 1];
+    watch.methods_before[0] = {audio_watch::voice_offs.exchange(0, std::memory_order_relaxed),
+                               audio_watch::voice_pauses.exchange(0, std::memory_order_relaxed),
+                               audio_watch::voice_releases.exchange(0, std::memory_order_relaxed)};
     watch.blocks = 0;
     ++watch.frame;
 }

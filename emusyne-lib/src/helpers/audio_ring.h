@@ -35,6 +35,9 @@ inline void note(const char *format, ...) noexcept
     std::fprintf(stderr, "[audio-watch] %.6f %s\n", static_cast<f64>(now_ns()) * 1e-9, line);
 }
 
+// The Xbox's voice methods since the last GP frame start: VOICE_OFF, VOICE_PAUSE (pausing), VOICE_RELEASE.
+inline std::atomic<u32> voice_offs{}, voice_pauses{}, voice_releases{};
+
 // At most a line each quarter second for an event that can come every frame; the ones between are counted, and
 // the next line says how many.
 struct limiter {

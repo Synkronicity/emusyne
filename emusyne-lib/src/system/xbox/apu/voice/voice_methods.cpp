@@ -1,4 +1,7 @@
 #include "voice_methods.h"
+#ifdef EMUSYNE_AUDIO_CAPTURE
+#include "helpers/audio_ring.h"
+#endif
 
 namespace XBOX::APU::VOICE {
 namespace {
@@ -45,6 +48,11 @@ bool core::command(u32 method, u32 value, u32 table, void *context,
         return true;
     }
     if (method == 0x124) return start(value, table, context, read, write);
+#ifdef EMUSYNE_AUDIO_CAPTURE
+    if (method == 0x128) audio_watch::voice_offs.fetch_add(1, std::memory_order_relaxed);
+    if (method == 0x12c) audio_watch::voice_releases.fetch_add(1, std::memory_order_relaxed);
+    if (method == 0x140 && (value & 0x40000)) audio_watch::voice_pauses.fetch_add(1, std::memory_order_relaxed);
+#endif
     if (method == 0x128) {
         // VOICE_OFF clears the active bit only; the record stays linked until
         // the engine retires it.

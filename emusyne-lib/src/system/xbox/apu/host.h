@@ -7,6 +7,7 @@
 #include "helpers/int.h"
 #include "../xbox_diagnostics.h"
 #ifdef EMUSYNE_AUDIO_CAPTURE
+#include <unordered_map>
 #include "helpers/audio_ring.h"
 #endif
 
@@ -132,7 +133,11 @@ struct frame_watch {
     u64 unmixed_first{};
     u32 unmixed_run{};
     bool unmixed_held{};
-    audio_watch::limiter wait_lines, unmixed_lines, owed_lines;
+    audio_watch::limiter wait_lines, unmixed_lines, owed_lines, starve_lines;
+    struct dry_run { u64 first{}, last{}, frames{}; u32 played{}; };
+    std::unordered_map<u16, dry_run> dry; // persisting streams out of packets, by voice
+    u64 voice_frames{};
+    std::array<std::array<u32, 3>, 4> methods_before{}; // off, pause, release in each of the last four frames, newest first
     // The AC link's stereo frames that went into a 5.1 ring, from the thread that runs the link.
     std::atomic<u32> stereo_frames{};
 };
