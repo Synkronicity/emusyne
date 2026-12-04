@@ -1997,11 +1997,12 @@ console_ui::mapping_state console_ui::mapping_row_state(imgui_emusyne_app &app, 
     switch (row.kind) {
     case settings_row::map_generic_pad: case settings_row::map_generic_key: {
         const bool pad = row.kind == settings_row::map_generic_pad;
-        const Binding b = pad ? app.settings.get_generic_pad(row.index) : app.settings.get_generic_key(row.index);
-        state.set_here = !b.is_none();
-        state.value = state.set_here ? input_layers::binding_name(b)
+        const input_layers::place_binding p = input_layers::generic_place(app.settings, pad, row.index);
+        state.set_here = p.set;
+        state.value = p.set || p.swapped ? input_layers::binding_name(p.binding)
                     : pad ? input_layers::pad_places[row.index].label : input_layers::key_places[row.index].label;
-        state.from = input_layers::source_label(state.set_here ? source::all_systems : source::built_in);
+        state.from = input_layers::source_label(p.set ? source::all_systems : source::built_in, p.swapped,
+                                                !p.binding.is_none());
         break;
     }
     case settings_row::map_type_pad: case settings_row::map_type_key: {
@@ -2016,7 +2017,9 @@ console_ui::mapping_state console_ui::mapping_row_state(imgui_emusyne_app &app, 
         else if (pad && r.trigger_axis >= 0)
             state.value = input_layers::pad_places[input_layers::pad_place_for_axis(r.trigger_axis)].label;
         else state.value = "None";
-        state.from = from == source::player ? "Player 1" : input_layers::source_label(from);
+        const bool swapped = pad ? r.pad_swapped : r.key_swapped;
+        state.from = from == source::player ? "Player 1"
+                   : input_layers::source_label(from, swapped, !b.is_none() || (pad && r.trigger_axis >= 0));
         state.set_here = from == source::controller || from == source::player;
         break;
     }
@@ -2031,19 +2034,8 @@ console_ui::mapping_state console_ui::mapping_row_state(imgui_emusyne_app &app, 
 
 void console_ui::set_mapping(imgui_emusyne_app &app, const settings_row &row, const char *core_key, const Binding &b) {
     switch (row.kind) {
-    case settings_row::map_generic_pad:
-        // A place given itself is no remap.
-        if (b.source == BindingSource::GamepadButton && b.gamepad_btn == input_layers::pad_places[row.index].button)
-            app.settings.clear_generic_pad(row.index);
-        else if (b.source == BindingSource::GamepadAxis && b.axis_positive &&
-                 b.gamepad_axis == input_layers::pad_places[row.index].axis)
-            app.settings.clear_generic_pad(row.index);
-        else app.settings.set_generic_pad(row.index, b);
-        break;
-    case settings_row::map_generic_key:
-        if (b.source == BindingSource::Keyboard && b.key == input_layers::key_places[row.index].key)
-            app.settings.clear_generic_key(row.index);
-        else app.settings.set_generic_key(row.index, b);
+    case settings_row::map_generic_pad: case settings_row::map_generic_key:
+        input_layers::set_generic(app.settings, row.kind == settings_row::map_generic_pad, row.index, b);
         break;
     case settings_row::map_type_pad: case settings_row::map_type_key: {
         const hid_control_description *control = mapping_control(mapping_type_id, row.key);

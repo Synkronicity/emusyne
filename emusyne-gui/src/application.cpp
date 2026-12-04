@@ -4890,7 +4890,12 @@ static void build_binding_cache(player_binding_cache &cache, AppSettings &settin
             // auto-map's.
             const input_layers::resolved r = input_layers::resolve(settings, core_key, system, player, device_type, *control);
             entry.trigger_key = r.key;
-            if (entry.pad.is_none() && r.pad_from != input_layers::source::built_in) entry.pad = r.pad;
+            // A pad binding through the layers, or a swap's, is the trigger's whole binding: its own axis, which
+            // another place may now take, no longer pulls it.
+            if (entry.pad.is_none() && (r.pad_from != input_layers::source::built_in || r.pad_swapped)) {
+                entry.pad = r.pad;
+                entry.auto_map = false;
+            }
         } else if (entry.is_trig && semantic != JK_NONE) {
             // A trigger also answers a key bound to its semantic's button, where one is. Not the button's
             // built-in default: the Xbox's triggers carry the shoulders' semantics with no shoulder buttons to
@@ -8363,7 +8368,8 @@ static void render_generic_mapping(AppSettings &settings)
             const char *label = pad ? input_layers::pad_places[place].label : input_layers::key_places[place].label;
             ImGui::TextUnformatted(label);
             ImGui::TableSetColumnIndex(1);
-            const Binding b = pad ? settings.get_generic_pad(place) : settings.get_generic_key(place);
+            const input_layers::place_binding shown = input_layers::generic_place(settings, pad, place);
+            const Binding b = shown.set ? shown.binding : Binding{};
             if (capturing == place && capturing_pad == pad) {
                 ImGui::Button(pad ? "Press a button..." : "Press a key...", ImVec2(-1, 0));
                 const Binding captured = Binding::capture_any();
@@ -8372,23 +8378,21 @@ static void render_generic_mapping(AppSettings &settings)
                 if (captured.source == BindingSource::Keyboard && captured.key == ImGuiKey_Escape) {
                     capturing = -1;
                 } else if (pad ? pad_input : captured.source == BindingSource::Keyboard) {
-                    // A place given itself is no remap.
-                    const bool same = pad ? (captured.source == BindingSource::GamepadButton &&
-                                             captured.gamepad_btn == input_layers::pad_places[place].button) ||
-                                            (captured.source == BindingSource::GamepadAxis && captured.axis_positive &&
-                                             captured.gamepad_axis == input_layers::pad_places[place].axis)
-                                          : captured.key == input_layers::key_places[place].key;
-                    if (same) pad ? settings.clear_generic_pad(place) : settings.clear_generic_key(place);
-                    else pad ? settings.set_generic_pad(place, captured) : settings.set_generic_key(place, captured);
+                    input_layers::set_generic(settings, pad, place, captured);
                     capturing = -1;
                 }
             } else {
-                if (b.is_none()) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-                if (ImGui::Button(b.is_none() ? label : input_layers::binding_name(b).c_str(), ImVec2(-1, 0))) {
+                // Grey: the place's own input, or the one a swap gave it.
+                const std::string name = shown.set || shown.swapped ? input_layers::binding_name(shown.binding) : label;
+                if (!shown.set) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                if (ImGui::Button(name.c_str(), ImVec2(-1, 0))) {
                     capturing = place;
                     capturing_pad = pad;
                 }
-                if (b.is_none()) ImGui::PopStyleColor();
+                if (!shown.set) ImGui::PopStyleColor();
+                if (shown.swapped && ImGui::IsItemHovered())
+                    ImGui::SetTooltip(shown.binding.is_none() ? "Taken: another place has this input"
+                                                              : "Swapped: another place took this one's input");
             }
             ImGui::TableSetColumnIndex(2);
             if (!b.is_none() && ImGui::SmallButton("x")) {
@@ -8640,10 +8644,12 @@ void imgui_emusyne_app::render_settings_page_input()
                                             ic.player = p; ic.dbcid = bi; ic.is_pad = is_pad; ic.axis_id = -1;
                                         }
                                         if (!own) ImGui::PopStyleColor();
-                                        if (from != input_layers::source::none && ImGui::IsItemHovered())
+                                        const bool swapped = is_pad ? r.pad_swapped : r.key_swapped;
+                                        if ((from != input_layers::source::none || swapped) && ImGui::IsItemHovered())
                                             ImGui::SetTooltip("From: %s", from == input_layers::source::player
                                                                   ? ("Player " + std::to_string(p) + " on this system").c_str()
-                                                                  : input_layers::source_label(from));
+                                                                  : input_layers::source_label(from, swapped, !b.is_none() ||
+                                                                        (is_pad && r.trigger_axis >= 0)));
                                     }
                                     ImGui::TableSetColumnIndex(col_clear);
                                     // x: this player's own binding, or the controller's, gives way to the one below.

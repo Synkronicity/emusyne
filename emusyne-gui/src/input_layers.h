@@ -10,6 +10,9 @@
 //      on default keys (AppSettings::get_default_kbd).
 // All systems' layer remaps places, not buttons: "South is my East" moves whatever each system puts on South (the
 // NES's B, the Genesis's B, the Xbox's A), so one setup carries to every system as each system's own layout does.
+// A binding the user set comes before a default: a place or button whose default input the user gave to another
+// takes the input that one gave up (South set to East: East takes South), the two swapped. Bindings the user set
+// are never moved.
 
 #include <string>
 #include <string_view>
@@ -56,15 +59,31 @@ std::string binding_name(const Binding &b); // "None" for none
 // Where a control's binding comes from.
 enum class source { none, player, controller, all_systems, built_in };
 const char *source_label(source s);
+// A binding's source as the pages name it: a default the user's own binding moved is "Swapped", or "Taken" when
+// no input was left for it.
+const char *source_label(source s, bool swapped, bool bound);
 
 // One control's bindings, resolved. A pad's built-in trigger reads its axis past 0.20 (trigger_axis), as before.
+// key_swapped / pad_swapped: a default moved because the user gave its input to another place or button.
 struct resolved {
     Binding key, pad;
     int trigger_axis{-1};
     source key_from{source::none}, pad_from{source::none};
+    bool key_swapped{}, pad_swapped{};
 };
 
-// A control's bindings through the layers. player 1..4 reads that player's own bindings, 0 skips them.
+// A place's binding on all systems' layer: the user's (set), the input a swap gave it (swapped), or its own.
+struct place_binding {
+    Binding binding;
+    bool set{}, swapped{};
+};
+place_binding generic_place(const AppSettings &settings, bool pad, int place);
+// All systems' page sets `place` to `b`: a place given its own input is no remap (cleared), unless another place's
+// binding holds that input, where it is kept, the user's.
+void set_generic(AppSettings &settings, bool pad, int place, const Binding &b);
+
+// A control's bindings through the layers. player 1..4 reads that player's own bindings, 0 skips them. The swaps
+// look at the controller's other buttons, so a control of a controller type is resolved with all of them.
 resolved resolve(const AppSettings &settings, const char *core_key, jsm::systems system, int player,
                  std::string_view device_type, const hid_control_description &control);
 

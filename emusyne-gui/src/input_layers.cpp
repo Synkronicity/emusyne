@@ -1,6 +1,7 @@
 #include "input_layers.h"
 
 #include <algorithm>
+#include <memory>
 
 #include <SDL3/SDL.h>
 
@@ -85,6 +86,11 @@ std::string binding_name(const Binding &b) {
     return b.display_name();
 }
 
+const char *source_label(source s, bool swapped, bool bound) {
+    if (swapped) return bound ? "Swapped" : "Taken";
+    return source_label(s);
+}
+
 const char *source_label(source s) {
     switch (s) {
     case source::player: return "Player";
@@ -105,6 +111,106 @@ bool mappable(const hid_control_description &control) {
 static int trigger_axis_for(const hid_control_description &control) {
     return control.id.value.find("right") != std::string_view::npos ? SDL_GAMEPAD_AXIS_RIGHT_TRIGGER
                                                                     : SDL_GAMEPAD_AXIS_LEFT_TRIGGER;
+}
+
+// Whether two bindings are the same host input.
+static bool same_input(const Binding &a, const Binding &b) {
+    if (a.source != b.source || a.is_none()) return false;
+    switch (a.source) {
+    case BindingSource::Keyboard: return a.key == b.key;
+    case BindingSource::GamepadButton: return a.gamepad_btn == b.gamepad_btn;
+    case BindingSource::GamepadAxis: return a.gamepad_axis == b.gamepad_axis && a.axis_positive == b.axis_positive;
+    default: return a.to_ini() == b.to_ini();
+    }
+}
+
+// A binding the user set comes before a default. Each of n items has the user's binding (none: not set) and its
+// default; an item whose default input another item's user binding took gets, in order, an input one of the set
+// items gave up: its default, when no user binding and no other default still uses it. With none left it is
+// unbound (taken). Set items and the defaults no one took stay as they are.
+static void give_way(size_t n, const Binding *user, const Binding *fallback, Binding *out, bool *swapped) {
+    const auto claimed = [&](const Binding &b) {
+        for (size_t k = 0; k < n; ++k)
+            if (same_input(user[k], b)) return true;
+        return false;
+    };
+    std::vector<Binding> freed;
+    for (size_t i = 0; i < n; ++i) {
+        if (user[i].is_none() || fallback[i].is_none() || claimed(fallback[i])) continue;
+        bool in_use = false;
+        for (size_t k = 0; k < n && !in_use; ++k)
+            in_use = k != i && user[k].is_none() && same_input(fallback[k], fallback[i]);
+        bool listed = false;
+        for (const Binding &f : freed) listed = listed || same_input(f, fallback[i]);
+        if (!in_use && !listed) freed.push_back(fallback[i]);
+    }
+    size_t next = 0;
+    for (size_t i = 0; i < n; ++i) {
+        swapped[i] = false;
+        if (!user[i].is_none()) {
+            out[i] = user[i];
+        } else if (!fallback[i].is_none() && claimed(fallback[i])) {
+            out[i] = next < freed.size() ? freed[next++] : Binding{};
+            swapped[i] = true;
+        } else {
+            out[i] = fallback[i];
+        }
+    }
+}
+
+// A place's own input: its button, or its trigger pulled.
+static Binding place_default(bool pad, int place) {
+    if (!pad) return Binding::make_keyboard(key_places[place].key);
+    const pad_place &p = pad_places[place];
+    return p.button >= 0 ? Binding::make_gamepad_button(p.button) : Binding::make_gamepad_axis(p.axis, true);
+}
+
+// All systems' layer with its swaps, made again when the settings change.
+struct generic_layer {
+    const AppSettings *settings{};
+    u32 revision{};
+    place_binding pad[pad_place_count], key[key_place_count];
+};
+
+static const generic_layer &generic(const AppSettings &settings) {
+    thread_local generic_layer layer;
+    if (layer.settings == &settings && layer.revision == settings.input_revision()) return layer;
+    layer.settings = &settings;
+    layer.revision = settings.input_revision();
+    for (const bool pad : {true, false}) {
+        constexpr int n = pad_place_count > key_place_count ? pad_place_count : key_place_count;
+        const int count = pad ? pad_place_count : key_place_count;
+        Binding user[n], fallback[n], out[n];
+        bool swapped[n];
+        for (int i = 0; i < count; ++i) {
+            user[i] = pad ? settings.get_generic_pad(i) : settings.get_generic_key(i);
+            fallback[i] = place_default(pad, i);
+        }
+        give_way(static_cast<size_t>(count), user, fallback, out, swapped);
+        place_binding *places = pad ? layer.pad : layer.key;
+        for (int i = 0; i < count; ++i) places[i] = {out[i], !user[i].is_none(), swapped[i]};
+    }
+    return layer;
+}
+
+place_binding generic_place(const AppSettings &settings, bool pad, int place) {
+    if (place < 0 || place >= (pad ? pad_place_count : key_place_count)) return {};
+    return pad ? generic(settings).pad[place] : generic(settings).key[place];
+}
+
+void set_generic(AppSettings &settings, bool pad, int place, const Binding &b) {
+    const int count = pad ? pad_place_count : key_place_count;
+    if (place < 0 || place >= count) return;
+    if (same_input(b, place_default(pad, place))) {
+        bool held = false;
+        for (int k = 0; k < count && !held; ++k)
+            held = k != place && same_input(pad ? settings.get_generic_pad(k) : settings.get_generic_key(k), b);
+        if (!held) {
+            pad ? settings.clear_generic_pad(place) : settings.clear_generic_key(place);
+            return;
+        }
+    }
+    pad ? settings.set_generic_pad(place, b) : settings.set_generic_key(place, b);
 }
 
 // The layers from `first` down.
@@ -147,10 +253,14 @@ static resolved resolve_from(const AppSettings &settings, const char *core_key, 
         const Binding built_in = settings.get_default_kbd(core_key, semantic);
         const int place = built_in.source == BindingSource::Keyboard ? key_place_for(built_in.key) : -1;
         if (first <= source::all_systems && place >= 0) {
-            r.key = settings.get_generic_key(place);
-            if (!r.key.is_none()) r.key_from = source::all_systems;
+            const place_binding &p = generic(settings).key[place];
+            if (p.set || p.swapped) {
+                r.key = p.binding;
+                r.key_from = r.key.is_none() ? source::none : source::all_systems;
+                r.key_swapped = p.swapped;
+            }
         }
-        if (r.key_from == source::none && !built_in.is_none()) {
+        if (r.key_from == source::none && !r.key_swapped && !built_in.is_none()) {
             r.key = built_in;
             r.key_from = source::built_in;
         }
@@ -160,10 +270,14 @@ static resolved resolve_from(const AppSettings &settings, const char *core_key, 
         const int trigger = axis ? trigger_axis_for(control) : jk_to_sdl_gp_trigger_axis(semantic);
         const int place = button >= 0 ? pad_place_for_button(button) : pad_place_for_axis(trigger);
         if (first <= source::all_systems && place >= 0) {
-            r.pad = settings.get_generic_pad(place);
-            if (!r.pad.is_none()) r.pad_from = source::all_systems;
+            const place_binding &p = generic(settings).pad[place];
+            if (p.set || p.swapped) {
+                r.pad = p.binding;
+                r.pad_from = r.pad.is_none() ? source::none : source::all_systems;
+                r.pad_swapped = p.swapped;
+            }
         }
-        if (r.pad_from == source::none && (button >= 0 || trigger >= 0)) {
+        if (r.pad_from == source::none && !r.pad_swapped && (button >= 0 || trigger >= 0)) {
             if (button >= 0) r.pad = Binding::make_gamepad_button(button);
             else r.trigger_axis = trigger;
             r.pad_from = source::built_in;
@@ -172,10 +286,88 @@ static resolved resolve_from(const AppSettings &settings, const char *core_key, 
     return r;
 }
 
+static bool user_set(source s) { return s == source::player || s == source::controller; }
+
+// Every mappable control of a controller, with the swaps among them: by key and by pad, a default another control's
+// user binding took gives way. Made again when the settings or what is asked changes.
+static const std::vector<resolved> &resolve_controller(const AppSettings &settings, const char *core_key,
+                                                       jsm::systems system, int player, std::string_view device_type,
+                                                       const device_interface_description &interface) {
+    struct cached {
+        const AppSettings *settings{};
+        u32 revision{};
+        std::string core, type;
+        jsm::systems system{};
+        int player{-1};
+        const device_interface_description *interface{};
+        std::vector<resolved> controls;
+    };
+    thread_local cached c;
+    if (c.settings == &settings && c.revision == settings.input_revision() && c.core == core_key &&
+        c.type == device_type && c.system == system && c.player == player && c.interface == &interface)
+        return c.controls;
+    c.settings = &settings;
+    c.revision = settings.input_revision();
+    c.core = core_key;
+    c.type = device_type;
+    c.system = system;
+    c.player = player;
+    c.interface = &interface;
+    const size_t n = interface.controls.size();
+    c.controls.assign(n, resolved{});
+    for (size_t i = 0; i < n; ++i)
+        if (mappable(interface.controls[i]))
+            c.controls[i] = resolve_from(settings, core_key, system, player, device_type, interface.controls[i],
+                                         player ? source::player : source::controller);
+    std::vector<Binding> user(n), fallback(n), out(n);
+    std::unique_ptr<bool[]> swapped(new bool[n]);
+    for (const bool pad : {false, true}) {
+        for (size_t i = 0; i < n; ++i) {
+            const resolved &r = c.controls[i];
+            const source from = pad ? r.pad_from : r.key_from;
+            user[i] = user_set(from) ? (pad ? r.pad : r.key) : Binding{};
+            fallback[i] = user_set(from) ? Binding{} : pad ? r.pad : r.key;
+            // A built-in trigger is its axis pulled.
+            if (pad && !user_set(from) && fallback[i].is_none() && r.trigger_axis >= 0)
+                fallback[i] = Binding::make_gamepad_axis(r.trigger_axis, true);
+            if (user_set(from)) {
+                // What the control gave up: the layers below its own binding.
+                resolved below = resolve_from(settings, core_key, system, player, device_type, interface.controls[i],
+                                              source::all_systems);
+                fallback[i] = pad ? below.pad : below.key;
+                if (pad && fallback[i].is_none() && below.trigger_axis >= 0)
+                    fallback[i] = Binding::make_gamepad_axis(below.trigger_axis, true);
+            }
+        }
+        give_way(n, user.data(), fallback.data(), out.data(), swapped.get());
+        for (size_t i = 0; i < n; ++i) {
+            if (!swapped[i]) continue;
+            resolved &r = c.controls[i];
+            if (pad) {
+                r.pad = out[i];
+                r.trigger_axis = -1;
+                r.pad_from = out[i].is_none() ? source::none : r.pad_from;
+                r.pad_swapped = true;
+            } else {
+                r.key = out[i];
+                r.key_from = out[i].is_none() ? source::none : r.key_from;
+                r.key_swapped = true;
+            }
+        }
+    }
+    return c.controls;
+}
+
 resolved resolve(const AppSettings &settings, const char *core_key, jsm::systems system, int player,
                  std::string_view device_type, const hid_control_description &control) {
-    return resolve_from(settings, core_key, system, player, device_type, control,
-                        player ? source::player : source::controller);
+    const source first = player ? source::player : source::controller;
+    const device_type_description *type = device_type.empty() ? nullptr : get_hardware_catalog().find_device_type({device_type});
+    const device_interface_description *interface = type ? controller_interface(*type) : nullptr;
+    if (!interface || !mappable(control)) return resolve_from(settings, core_key, system, player, device_type, control, first);
+    for (size_t i = 0; i < interface->controls.size(); ++i)
+        if (&interface->controls[i] == &control || interface->controls[i].id.value == control.id.value)
+            return resolve_controller(settings, core_key, system, player, device_type, *interface)[i];
+    return resolve_from(settings, core_key, system, player, device_type, control, first);
 }
 
 const device_interface_description *controller_interface(const device_type_description &type) {

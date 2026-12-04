@@ -164,4 +164,4 @@ FAMILY("genesis", "Sega Genesis / Mega Drive", "Sega");
 
 #undef CATALOG_CORE
 
-REGISTER_HARDWARE(genesis, family, three_button_controller, six_button_controller, device, mars_device);
+REGISTER_HARDWARE(genesis, family, six_button_controller, three_button_controller, device, mars_device);
