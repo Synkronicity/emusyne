@@ -53,7 +53,7 @@ struct alignas(16) cell {
 };
 static_assert(sizeof(cell) == 16, "a cell is 16 bytes");
 
-enum class exit_kind : u8 { none, miss, budget, interp, pc64, stale };
+enum class exit_kind : u8 { none, miss, budget, interp, pc64, stale, hot };
 
 struct run_state {
     i64 budget{};
@@ -118,6 +118,8 @@ struct block {
     // Its native code (the JIT, X360_PPC_JIT_DESIGN.md), once compiled; tried once.
     std::unique_ptr<jit::native_block> native;
     bool native_tried{};
+    // Its identity for an async compile's adoption (a block built later at the same key differs).
+    u64 serial{};
     void *P() { return &rec.p[0]; }
 };
 
@@ -125,7 +127,8 @@ struct counters {
     u64 blocks_built{}, cells_built{}, interp_cells{}, misses{}, budget_exits{}, interp_exits{},
         pc64_exits{}, chain_instructions{}, interpreted{}, invalidated_blocks{}, contexts{}, window_maps{},
         slow_accesses{}, slow_outside{}, slow_refused{}, io_rebuilds{}, io_cells{}, native_blocks{},
-        native_instructions_compiled{}, native_refused{}, native_window_maps{}, native_slow{};
+        native_instructions_compiled{}, native_refused{}, native_window_maps{}, native_slow{}, native_queued{},
+        native_stale{}, native_published{};
     // Where native code stopped short, by the instruction's mnemonic (what to emit next).
     std::unordered_map<std::string, u64> native_ends;
     // Slow accesses by guest page (the first few hundred pages seen), to find what they are.
@@ -167,8 +170,17 @@ struct engine {
     bool shared{};
     void collect();
 
-    // The JIT (XBOX360_JIT=1 for now): blocks compiled as they are built, synchronously.
-    bool jit{};
+    // The JIT (XBOX360_JIT=1 for now). Async (the default): a block's entries are counted, and at
+    // HOT it is queued; whoever has nothing better to do compiles (work_one), and the CPU threads
+    // adopt the results at their loops. jit_sync: compiled as each block is built.
+    bool jit{}, jit_sync{};
+    static constexpr u32 HOT = 8;
+    // One queued compile, on the calling thread: false where the queue is empty.
+    bool work_one();
+    bool work_waiting() const { return queued.load(std::memory_order_relaxed) != 0; }
+    // Asked of the machine when a job is queued: wake a thread that could take it.
+    void (*wake_worker)(void *opaque){};
+    void *wake_opaque{};
 
   private:
     std::recursive_mutex lock;
@@ -189,6 +201,27 @@ struct engine {
     void *best_p(block *b);
     jit::layout jit_layout{};
     std::map<uintptr_t, jit::native_block *> by_code;
+    u64 next_serial{1};
+    struct compile_job {
+        u64 serial{}, store_key{}, ea{};
+        u32 physical{};
+        bool sf{};
+        std::vector<u32> words;
+        std::vector<bool> io;
+    };
+    struct compile_done {
+        u64 serial{}, store_key{};
+        std::unique_ptr<jit::native_block> nb;
+        u32 ended_at{};
+    };
+    std::mutex jobs_lock;
+    std::vector<compile_job> jobs;
+    std::vector<compile_done> done;
+    std::atomic<u32> queued{0};
+    std::atomic<bool> any_done{false};
+    void enqueue(block *b, u64 store_key);
+    void adopt();
+    void note_compiled(block *b, std::unique_ptr<jit::native_block> nb, u32 ended_at);
     bool native_fault(u32 linear, bool write, bool outside, const u64 *gprs, u64 pc);
     u64 step(core &c, run_state &rs);
 };

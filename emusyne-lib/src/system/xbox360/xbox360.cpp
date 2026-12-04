@@ -272,6 +272,11 @@ void core::reset() {
     ci.verify = test_env("XBOX360_CI_VERIFY") != nullptr;
     // The JIT (X360_PPC_JIT_DESIGN.md), off unless asked for while it is checked against the CI.
     ci.jit = test_env("XBOX360_JIT") != nullptr && !ci.verify;
+    // Compiled where each block is built, on the running thread (for checking), or queued for the
+    // workers (the default).
+    ci.jit_sync = test_env("XBOX360_JIT_SYNC") != nullptr;
+    ci.wake_worker = [](void *opaque) { static_cast<core *>(opaque)->wake_compiler(); };
+    ci.wake_opaque = this;
     for (auto &c : threads) c.census = test_env("XBOX360_CENSUS") ? &census : nullptr;
     xlat_enabled = test_env("XBOX360_NO_XLAT_CACHE") == nullptr;
     xlat = {};
@@ -307,9 +312,10 @@ void core::stop_workers() {
     if (!pool.started) return;
     pool.quit = true;
     pool.generation.fetch_add(1, std::memory_order_release);
+    pool.kick.fetch_add(1, std::memory_order_release);
     if (g_cpu_workers.start)
         for (unsigned k = 1; k < THREADS; ++k) g_cpu_workers.wake(g_cpu_workers.host, k);
-    else pool.generation.notify_all();
+    else pool.kick.notify_all();
     for (auto &w : pool.workers) w.join();
     pool.workers.clear();
     // `quit` stays set: at EL1 nothing is joined here, and a worker that wakes later must still see
@@ -340,8 +346,12 @@ int core::worker_loop(unsigned index) {
     const bool el1 = g_cpu_workers.start != nullptr;
     for (;;) {
         while (pool.generation.load(std::memory_order_acquire) == seen) {
+            // Idle: the JIT's queued compiles first (X360_PPC_JIT_DESIGN.md section 6.2).
+            if (!pool.quit && ci.work_one()) continue;
+            const u32 k = pool.kick.load(std::memory_order_acquire);
+            if (pool.generation.load(std::memory_order_acquire) != seen || ci.work_waiting()) continue;
             if (el1) g_cpu_workers.sleep(g_cpu_workers.host);
-            else pool.generation.wait(seen, std::memory_order_acquire);
+            else pool.kick.wait(k, std::memory_order_acquire);
         }
         seen = pool.generation.load(std::memory_order_acquire);
         if (pool.quit) return 0;
@@ -355,6 +365,9 @@ int core::worker_loop(unsigned index) {
             if (ci_enabled) ci.run(threads[index], pool.slice);
             else threads[index].run(pool.slice);
             tls_cpu = nullptr;
+        } else {
+            // Its guest thread parked this quantum: compiles while another worker still runs.
+            while (pool.remaining.load(std::memory_order_acquire) > 1 && ci.work_one()) {}
         }
         if (pool.remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             if (el1) g_cpu_workers.wake(g_cpu_workers.host, 0);
@@ -363,23 +376,41 @@ int core::worker_loop(unsigned index) {
     }
 }
 
+bool core::ensure_workers() {
+    constexpr unsigned WORKERS = THREADS - 1;
+    if (pool.started) return true;
+    pool.quit = false;
+    if (g_cpu_workers.start) {
+        g_cpu_workers.stop = [](void *arg) { static_cast<core *>(arg)->stop_workers(); };
+        g_cpu_workers.stop_arg = this;
+        if (!g_cpu_workers.start(g_cpu_workers.host, WORKERS,
+                                 [](void *arg, unsigned index) { return static_cast<core *>(arg)->worker_loop(index); }, this))
+            return false;
+    } else {
+        // At EL1 (RAM in the layer on a 16 KB-page host) a thread started from inside the VM faults.
+        if (ram_in_layer && getpagesize() != 4096) return false;
+        for (unsigned k = 1; k <= WORKERS; ++k) pool.workers.emplace_back([this, k] { worker_loop(k); });
+    }
+    pool.started = true;
+    return true;
+}
+
+void core::wake_compiler() {
+    if (!pool.started) return;
+    pool.kick.fetch_add(1, std::memory_order_release);
+    if (g_cpu_workers.start) {
+        // One worker, in turn (a wake before its sleep ends that sleep at once).
+        pool.next_wake = pool.next_wake % (THREADS - 1) + 1;
+        g_cpu_workers.wake(g_cpu_workers.host, pool.next_wake);
+    } else pool.kick.notify_one();
+}
+
 void core::run_parallel(u64 slice, const std::array<bool, 6> &runs) {
     constexpr unsigned WORKERS = THREADS - 1;
     const bool el1 = g_cpu_workers.start != nullptr;
-    if (!pool.started) {
-        pool.quit = false;
-        if (el1) {
-            g_cpu_workers.stop = [](void *arg) { static_cast<core *>(arg)->stop_workers(); };
-            g_cpu_workers.stop_arg = this;
-            if (!g_cpu_workers.start(g_cpu_workers.host, WORKERS,
-                                     [](void *arg, unsigned index) { return static_cast<core *>(arg)->worker_loop(index); }, this)) {
-                threads[0].stop("threaded mode: the host could not start the CPU workers");
-                return;
-            }
-        } else {
-            for (unsigned k = 1; k <= WORKERS; ++k) pool.workers.emplace_back([this, k] { worker_loop(k); });
-        }
-        pool.started = true;
+    if (!ensure_workers()) {
+        threads[0].stop("threaded mode: the host could not start the CPU workers");
+        return;
     }
     pool.runs = runs;
     pool.slice = slice;
@@ -387,9 +418,10 @@ void core::run_parallel(u64 slice, const std::array<bool, 6> &runs) {
     threaded = true;
     ci.shared = true;
     pool.generation.fetch_add(1, std::memory_order_release);
+    pool.kick.fetch_add(1, std::memory_order_release);
     if (el1)
         for (unsigned k = 1; k <= WORKERS; ++k) g_cpu_workers.wake(g_cpu_workers.host, k);
-    else pool.generation.notify_all();
+    else pool.kick.notify_all();
     if (runs[0]) {
         tls_cpu = &threads[0];
         if (ci_enabled) ci.run(threads[0], slice);
@@ -611,6 +643,9 @@ void core::run_cpu(u64 budget) {
             std::fprintf(stderr, "[xbox360] PC hits armed at %llu cycles; the plain interpreter from here\n",
                          static_cast<unsigned long long>(machine_cycles));
         }
+        // The JIT's async compiles need the workers in either mode (in the reference mode they do
+        // nothing else): started at the first slice.
+        if (ci_enabled && ci.jit && !ci.jit_sync && !pool.started && !ensure_workers()) ci.jit_sync = true;
         const bool parallel = parallel_ready();
         u64 slice = std::min(budget, parallel ? quantum : SLICE);
         // Every thread parked in the idle loop: on to the next event at once, no thread running.

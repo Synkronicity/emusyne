@@ -86,6 +86,18 @@ PPC_CI_CC void h_entry(CI_ARGS) {
     CI_NEXT;
 }
 
+// The JIT's tiering (X360_PPC_JIT_DESIGN.md section 6): the block's entries counted in its entry
+// cell's spare word; at HOT the chain leaves before running anything (the pc is the block's), and
+// the loop queues the block or publishes its native code.
+PPC_CI_CC void h_entry_hot(CI_ARGS) {
+    u32 &count = const_cast<cell *>(c)->p.entry.unused;
+    if (++count == engine::HOT) [[unlikely]] {
+        rs->exit = exit_kind::hot;
+        return;
+    }
+    CI_TAIL h_entry(cpu, c, rs);
+}
+
 // The verify build: the block's source words, against RAM, at every entry. The extension cell holds
 // the block.
 PPC_CI_CC void h_entry_verify(CI_ARGS) {
@@ -890,7 +902,8 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
     if (verify) {
         b->cells[0].fn = &h_entry_verify;
         b->cells[1].p.raw = reinterpret_cast<u64>(b.get());
-    }
+    } else if (jit && !jit_sync) b->cells[0].fn = &h_entry_hot;
+    b->serial = next_serial++;
     b->rec.cells = b->cells.get();
     b->rec.entry = b->cells[0].fn;
     ++stats.blocks_built;
@@ -922,23 +935,82 @@ run_state &context_run_state() {
     return *mine;
 }
 
+// A compile's result attached to its block (under the lock).
+void engine::note_compiled(block *b, std::unique_ptr<jit::native_block> nb, u32 ended_at) {
+    if (ended_at) {
+        const op_entry *e = decode(ended_at);
+        ++stats.native_ends[e ? e->name : "(unknown)"];
+    }
+    if (nb) {
+        nb->rec.cells = b->cells.get();
+        by_code[reinterpret_cast<uintptr_t>(nb->code)] = nb.get();
+        ++stats.native_blocks;
+        stats.native_instructions_compiled += nb->n;
+        b->native = std::move(nb);
+    } else ++stats.native_refused;
+}
+
 void *engine::best_p(block *b) {
-    if (jit && !b->native_tried) {
+    if (jit && jit_sync && !b->native_tried) {
         b->native_tried = true;
         u32 ended_at = 0;
-        b->native = jit::compile(jit_layout, b->words, b->io, b->ea, b->physical, b->sf, &ended_at);
-        if (ended_at) {
-            const op_entry *e = decode(ended_at);
-            ++stats.native_ends[e ? e->name : "(unknown)"];
-        }
-        if (b->native) {
-            b->native->rec.cells = b->cells.get();
-            by_code[reinterpret_cast<uintptr_t>(b->native->code)] = b->native.get();
-            ++stats.native_blocks;
-            stats.native_instructions_compiled += b->native->n;
-        } else ++stats.native_refused;
+        note_compiled(b, jit::compile(jit_layout, b->words, b->io, b->ea, b->physical, b->sf, &ended_at), ended_at);
     }
     return b->native ? b->native->P() : b->P();
+}
+
+// A hot block's compile queued: its inputs copied, so the job shares no lifetime with the block.
+void engine::enqueue(block *b, u64 store_key) {
+    compile_job job{b->serial, store_key, b->ea, b->physical, b->sf, b->words, b->io};
+    {
+        const std::lock_guard held(jobs_lock);
+        jobs.push_back(std::move(job));
+    }
+    queued.fetch_add(1, std::memory_order_release);
+    ++stats.native_queued;
+    if (wake_worker) wake_worker(wake_opaque);
+}
+
+bool engine::work_one() {
+    compile_job job;
+    {
+        const std::lock_guard held(jobs_lock);
+        if (jobs.empty()) return false;
+        job = std::move(jobs.front());
+        jobs.erase(jobs.begin());
+    }
+    queued.fetch_sub(1, std::memory_order_acq_rel);
+    u32 ended_at = 0;
+    auto nb = jit::compile(jit_layout, job.words, job.io, job.ea, job.physical, job.sf, &ended_at);
+    {
+        const std::lock_guard held(jobs_lock);
+        done.push_back({job.serial, job.store_key, std::move(nb), ended_at});
+    }
+    any_done.store(true, std::memory_order_release);
+    return true;
+}
+
+// The finished compiles attached to their blocks, where these are still the ones compiled. The
+// entry counts are set just below HOT: each context's next CI entry of the block leaves the chain
+// once more, and that thread (in that context) publishes the native code.
+void engine::adopt() {
+    std::vector<compile_done> ready;
+    {
+        const std::lock_guard held(jobs_lock);
+        ready.swap(done);
+        any_done.store(false, std::memory_order_relaxed);
+    }
+    const std::lock_guard held(lock);
+    for (compile_done &d : ready) {
+        auto found = blocks.find(d.store_key);
+        if (found == blocks.end() || found->second->serial != d.serial || found->second->native) {
+            ++stats.native_stale;
+            continue;
+        }
+        block *b = found->second.get();
+        note_compiled(b, std::move(d.nb), d.ended_at);
+        if (b->native) b->cells[0].p.entry.unused = HOT - 1;
+    }
 }
 
 u64 engine::run(core &c, u64 budget) {
@@ -972,6 +1044,7 @@ u64 engine::run(core &c, u64 budget) {
     }
     while (rs.budget > 0 && !c.stopped && !c.suspended) {
         if (!shared) graveyard.clear();
+        if (any_done.load(std::memory_order_acquire)) adopt();
         if (rebuild_page != ~0u) {
             const std::lock_guard held(lock);
             if (rebuild_page != ~0u) {
@@ -1076,6 +1149,28 @@ u64 engine::run(core &c, u64 budget) {
                 ++stats.pc64_exits;
                 if (rs.budget > 0 && !step(c, rs)) return budget - static_cast<u64>(rs.budget);
                 break;
+            case exit_kind::hot: {
+                // A block's entries reached HOT: queue it, or publish its native code here.
+                const u64 at = c.regs.pc;
+                u32 physical{};
+                if (!m.code_page(m.opaque, c, at, physical)) break;
+                const bool sf = c.mode64();
+                const u64 store_key = (static_cast<u64>(static_cast<u32>(at)) << 32) | physical | (sf ? 1ull << 31 : 0);
+                const std::lock_guard held(lock);
+                auto found = blocks.find(store_key);
+                if (found == blocks.end()) break;
+                block *b = found->second.get();
+                if (b->native) {
+                    m.publish(m.opaque, static_cast<u32>(at), physical, b->native->P());
+                    ++stats.native_published;
+                    // Another context may still hold the CI's P: its next entry leaves once too.
+                    b->cells[0].p.entry.unused = HOT - 1;
+                } else if (!b->native_tried) {
+                    b->native_tried = true;
+                    enqueue(b, store_key);
+                }
+                break;
+            }
             case exit_kind::stale:
                 c.stop("cached interpreter: a block's code at %016llx changed without icbi",
                        static_cast<unsigned long long>(c.regs.pc));
@@ -1254,10 +1349,12 @@ void engine::print_stats() const {
                      static_cast<unsigned long long>((pages[i].first & ~(3ull << 62)) | (((pages[i].first >> 62) & 1) << 63)),
                      static_cast<unsigned long long>(pages[i].second));
     if (!jit) return;
-    std::fprintf(stderr, "[ppc-jit] native blocks %llu (instructions %llu), refused %llu; faults: maps %llu, left %llu\n",
+    std::fprintf(stderr, "[ppc-jit] native blocks %llu (instructions %llu), refused %llu; queued %llu, stale %llu, "
+                         "published at hot exits %llu; faults: maps %llu, left %llu\n",
                  static_cast<unsigned long long>(s.native_blocks), static_cast<unsigned long long>(s.native_instructions_compiled),
-                 static_cast<unsigned long long>(s.native_refused), static_cast<unsigned long long>(s.native_window_maps),
-                 static_cast<unsigned long long>(s.native_slow));
+                 static_cast<unsigned long long>(s.native_refused), static_cast<unsigned long long>(s.native_queued),
+                 static_cast<unsigned long long>(s.native_stale), static_cast<unsigned long long>(s.native_published),
+                 static_cast<unsigned long long>(s.native_window_maps), static_cast<unsigned long long>(s.native_slow));
     std::vector<std::pair<std::string, u64>> ends(s.native_ends.begin(), s.native_ends.end());
     std::sort(ends.begin(), ends.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
     std::fprintf(stderr, "[ppc-jit] native code stopped before:");

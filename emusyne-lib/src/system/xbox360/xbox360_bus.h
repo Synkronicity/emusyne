@@ -120,12 +120,19 @@ struct core final : jsm_system {
     struct worker_pool {
         std::vector<std::thread> workers;
         std::atomic<u32> generation{0}, remaining{0};
+        // Bumped for each quantum and each queued job: what an idle std::thread worker waits on.
+        std::atomic<u32> kick{0};
         std::array<bool, 6> runs{};
         u64 slice{};
         bool quit{}, started{};
+        unsigned next_wake{};
     } pool;
     void stop_workers();
     int worker_loop(unsigned index);
+    // The workers started (once per run): for quanta, and for the JIT's compiles in either mode.
+    bool ensure_workers();
+    // A compile was queued: wake a worker that may take it.
+    void wake_compiler();
     bool store_conditional(PPC::core &who, u64 ea, u32 size, u64 expected, u64 value, bool &stored);
     std::recursive_mutex machine_mutex;
     struct machine_guard {
