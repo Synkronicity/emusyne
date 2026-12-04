@@ -88,6 +88,9 @@ struct audio_capture {
     std::atomic<bool> running{false};
     std::thread writer;
     u64 device_frames{}; // audio thread only
+#ifdef EMUSYNE_AUDIO_CAPTURE
+    u64 source_frames{}; // audio thread only: source.wav's frames so far
+#endif
 
     static u64 now_ns() {
         return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -137,6 +140,10 @@ struct audio_capture {
         fprintf(events_file, "# steady_ns,kind,frames,position  C=callback (position=device frame), "
                              "U=underrun, T=latency-cap skip (frames dropped), device %u Hz, source %u Hz\n",
                 device_rate, source_rate);
+#ifdef EMUSYNE_AUDIO_CAPTURE
+        fprintf(events_file, "# S=source position after each callback (frames=the ring's read position, position="
+                             "source.wav frame): an audio-watch ring pos P is source.wav frame position + (P - frames)\n");
+#endif
         running = true;
         writer = std::thread([this] {
             while (running.load(std::memory_order_acquire)) {
@@ -331,8 +338,12 @@ static size_t stream_rsin_cb(void *ud, cc_s16l *buf, size_t frames)
         if (want > CHUNK) want = CHUNK;
         if (want > d->seg_in_remaining) want = d->seg_in_remaining;
         u32 got = pop_mix(*d->stream, tmp, want);
-        if (d->stream->capture_source && g_audio_capture)
+        if (d->stream->capture_source && g_audio_capture) {
             g_audio_capture->source.push(tmp, got * ch * sizeof(f32));
+#ifdef EMUSYNE_AUDIO_CAPTURE
+            g_audio_capture->source_frames += got;
+#endif
+        }
         for (u32 i = 0; i < got * ch; i++)
             buf[done * ch + i] = static_cast<cc_s16l>(tmp[i] * 32767.0f);
         done += got;
@@ -366,8 +377,12 @@ static void drain_stream_to_accum(audio_stream &s, f32 *accum, u32 frames, u32 s
         u32 want = frames - done;
         if (want > CHUNK) want = CHUNK;
         u32 got = pop_mix(s, tmp, want);
-        if (s.capture_source && g_audio_capture)
+        if (s.capture_source && g_audio_capture) {
             g_audio_capture->source.push(tmp, got * ch * sizeof(f32));
+#ifdef EMUSYNE_AUDIO_CAPTURE
+            g_audio_capture->source_frames += got;
+#endif
+        }
         for (u32 i = 0; i < got; i++)
             route_frame(s, tmp + i * ch, accum + (done + i) * stride, s.callback_volume);
         done += got;
@@ -417,6 +432,9 @@ static void data_callback(ma_device *device, void *output,
             if (const u32 queued = s.ring.available(); queued > cap) {
                 s.ring.keep_latest(cap / 2);
                 streams->latency_trims.fetch_add(1, std::memory_order_relaxed);
+#ifdef EMUSYNE_AUDIO_CAPTURE
+                s.ring.watch_trim(queued - cap / 2);
+#endif
                 if (s.capture_source && g_audio_capture)
                     g_audio_capture->event('T', queued - cap / 2, 0);
             }
@@ -444,6 +462,9 @@ static void data_callback(ma_device *device, void *output,
             u32 needed = static_cast<u32>(static_cast<u64>(frame_count) * s.applied_in_rate / device->sampleRate) + 1;
             if (s.ring.available() < needed) {
                 streams->underruns.fetch_add(1, std::memory_order_relaxed);
+#ifdef EMUSYNE_AUDIO_CAPTURE
+                s.ring.watch_starve(needed, s.ring.available());
+#endif
                 if (s.capture_source && g_audio_capture) g_audio_capture->event('U', frame_count, 0);
                 continue;
             }
@@ -464,6 +485,10 @@ static void data_callback(ma_device *device, void *output,
                 ClownResampler_HighLevel_Resample(&s.resampler, &precomputed,
                                                   stream_rsin_cb, stream_rsout_cb, &d);
                 if (d.frames_remaining == 0) break; // produced the whole period
+#ifdef EMUSYNE_AUDIO_CAPTURE
+                // The ring ran dry part way through the period.
+                if (!have || static_cast<i32>(mk.pos - s.ring.read_index()) > 0) s.ring.watch_starve(needed, 0);
+#endif
                 if (!have) break; // ring dry, no marker pending -> underrun
                 if (static_cast<i32>(mk.pos - s.ring.read_index()) > 0) break; // ran dry before the marker -> underrun
                 // else: cursor reached the marker exactly -> loop applies it and resumes
@@ -471,6 +496,9 @@ static void data_callback(ma_device *device, void *output,
         } else {
             if (s.ring.available() < frame_count) {
                 streams->underruns.fetch_add(1, std::memory_order_relaxed);
+#ifdef EMUSYNE_AUDIO_CAPTURE
+                s.ring.watch_starve(frame_count, s.ring.available());
+#endif
                 if (s.capture_source && g_audio_capture) g_audio_capture->event('U', frame_count, 0);
                 continue;
             }
@@ -489,6 +517,12 @@ static void data_callback(ma_device *device, void *output,
         g_audio_capture->device.push(out, frame_count * stride * sizeof(i16));
         g_audio_capture->event('C', frame_count, g_audio_capture->device_frames);
         g_audio_capture->device_frames += frame_count;
+#ifdef EMUSYNE_AUDIO_CAPTURE
+        // Where the audio watch's ring positions are in source.wav: frame = position + (ring pos - frames), in
+        // 32-bit ring arithmetic.
+        if (!streams->v.empty() && streams->v[0]->capture_source)
+            g_audio_capture->event('S', streams->v[0]->ring.read_index(), g_audio_capture->source_frames);
+#endif
     }
 }
 

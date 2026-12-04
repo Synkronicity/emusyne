@@ -447,10 +447,17 @@ struct core final : jsm_system {
             return;
         }
         if (apu_host.surround.age <= 2 && apu.se_control == 0x0f) return;
+#ifdef EMUSYNE_AUDIO_CAPTURE
+        apu_host.watch.stereo_frames.fetch_add(1, std::memory_order_relaxed);
+#endif
         const f32 frame[6]{left, 0.0f, right, 0.0f, 0.0f, 0.0f};
         audio_ring->push_frames(frame, 1);
     }
     void attach_surround_tap();
+#ifdef EMUSYNE_AUDIO_CAPTURE
+    void watch_dsp_frame(bool ep_frame);
+    void watch_voice_mix(u64 frame, bool mixed, bool rendering);
+#endif
     enum class timing : u8 { fixed, paced, uncapped };
     std::atomic<i32> timing_request{-1};
     u8 lockstep{};

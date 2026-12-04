@@ -2,6 +2,7 @@
 #include "helpers/report_unmodelled.h"
 #include <algorithm>
 #include <array>
+#include <cmath>
 
 namespace XBOX {
 namespace {
@@ -11,6 +12,12 @@ void surround_node(void *opaque, u32 control, u32 base, u32 size, u32 count, u32
     const bool channel = (control & 2) && !(control & 1) && buffer == 14 && format == 6 && size == 0x7ff && count == 32 &&
                        offset == 0 && n == 32;
     if (!channel || tap.nodes >= 6) {
+#ifdef EMUSYNE_AUDIO_CAPTURE
+        if (auto &watch = static_cast<core *>(opaque)->apu_host.watch; tap.nodes && watch.live && watch.chain_lines.pass())
+            audio_watch::note("xbox: frame %llu: a node that is not a 5.1 channel's (control %x, size %x, count %u) ended the "
+                              "5.1 chain after %u nodes: no block sent", static_cast<unsigned long long>(watch.frame),
+                              control, size, count, tap.nodes);
+#endif
         tap.nodes = 0;
         return;
     }
@@ -59,12 +66,25 @@ void surround_chain_end(void *opaque) {
     auto &tap = board.apu_host.surround;
     const u32 nodes = tap.nodes;
     tap.nodes = 0;
+#ifdef EMUSYNE_AUDIO_CAPTURE
+    auto &watch = board.apu_host.watch;
+    if (nodes && nodes != 6 && watch.live && watch.chain_lines.pass())
+        audio_watch::note("xbox: frame %llu: the 5.1 chain ended with %u nodes: no block sent",
+                          static_cast<unsigned long long>(watch.frame), nodes);
+#endif
     if (nodes != 6) return;
     const u32 first = *std::min_element(tap.base.begin(), tap.base.end());
     std::array<i32, 6> slot{-1, -1, -1, -1, -1, -1};
     for (u32 node = 0; node < 6; ++node) {
         const u32 step = tap.base[node] - first;
-        if (step % 0x800 || step / 0x800 >= 6 || slot[step / 0x800] >= 0) return;
+        if (step % 0x800 || step / 0x800 >= 6 || slot[step / 0x800] >= 0) {
+#ifdef EMUSYNE_AUDIO_CAPTURE
+            if (watch.live && watch.chain_lines.pass())
+                audio_watch::note("xbox: frame %llu: the 5.1 chain's six rings are not 800h apart: no block sent",
+                                  static_cast<unsigned long long>(watch.frame));
+#endif
+            return;
+        }
         slot[step / 0x800] = static_cast<i32>(node);
     }
     tap.age = 0;
@@ -73,9 +93,114 @@ void surround_chain_end(void *opaque) {
     for (u32 k = 0; k < 32; ++k)
         for (u32 c = 0; c < 6; ++c) frames[k * 6 + c] = tap.words[slot[c]][k];
     encoder_input_filters(board, frames);
+#ifdef EMUSYNE_AUDIO_CAPTURE
+    // A step where this block joins the last one, far larger than any inside it: the second difference there,
+    // by channel. Music has its own steps, and those are no larger at a block's edge than within it.
+    {
+        static constexpr const char *names[6]{"L", "C", "R", "Ls", "Rs", "LFE"};
+        u32 worst = 6;
+        f32 worst_step = 0.0f, worst_inside = 0.0f;
+        for (u32 c = 0; c < 6 && watch.have_tail; ++c) {
+            const f32 step = std::abs(frames[c] - 2.0f * watch.tail[6 + c] + watch.tail[c]);
+            f32 inside = 0.0f;
+            for (u32 k = 2; k < 32; ++k)
+                inside = std::max(inside, std::abs(frames[k * 6 + c] - 2.0f * frames[(k - 1) * 6 + c] + frames[(k - 2) * 6 + c]));
+            if (step > 0.12f && step > 4.0f * inside && step > worst_step) {
+                worst = c;
+                worst_step = step;
+                worst_inside = inside;
+            }
+        }
+        if (worst < 6 && watch.step_lines.pass()) {
+            const auto &w = board.apu_host.dsps;
+            audio_watch::note("xbox: STEP into the 5.1 block of frame %llu, %s: %.3f (%.3f at most inside it): last block "
+                              "ended %.4f %.4f, this one starts %.4f %.4f; block %u of the frame, %s, DSP thread %lld frames "
+                              "behind; ring pos %u (%u more since the last line)",
+                              static_cast<unsigned long long>(watch.frame), names[worst], worst_step, worst_inside,
+                              watch.tail[worst], watch.tail[6 + worst], frames[worst], frames[6 + worst], watch.blocks + 1,
+                              watch.mixed_now ? "new voice mix" : "NO new voice mix",
+                              w.enabled ? static_cast<long long>(w.frames_posted - w.frames_run) : 0ll,
+                              board.audio_ring->write_pos.load(std::memory_order_relaxed), watch.step_lines.take_held());
+        }
+        for (u32 c = 0; c < 12; ++c) watch.tail[c] = frames[30 * 6 + c];
+        watch.have_tail = true;
+        ++watch.blocks;
+    }
+#endif
     board.audio_ring->push_frames(frames.data(), 32);
 }
 }
+
+#ifdef EMUSYNE_AUDIO_CAPTURE
+// A GP frame starts: what the one before it did. On the thread that runs the DSPs.
+void core::watch_dsp_frame(bool ep_frame) {
+    auto &watch = apu_host.watch;
+    const unsigned long long frame = watch.frame;
+    const u32 pos = audio_ring ? audio_ring->write_pos.load(std::memory_order_relaxed) : 0;
+    for (u32 index = 0; auto *dsp : {&apu.gp, &apu.ep}) {
+        const u32 n = index++;
+        if (dsp->reset_control != 3 || !dsp->cpu.booted || dsp->cpu.stopped != DSP56300::core::fault::none || (n && !ep_frame))
+            continue;
+        if (dsp->cpu.frame_wait) {
+            watch.busy_run[n] = 0;
+            continue;
+        }
+        ++watch.busy_run[n];
+        if (watch.busy_lines[n].pass())
+            audio_watch::note("xbox: the %s was still at work on its last frame when frame %llu started (%u frames in a row, "
+                              "%u more since the last line); ring pos %u", n ? "EP" : "GP", frame, watch.busy_run[n],
+                              watch.busy_lines[n].take_held(), pos);
+    }
+    if (audio_ring && audio_ring->channels == 6 && apu.gp.observer.opaque) {
+        if (watch.blocks) {
+            if (!watch.live) audio_watch::note("xbox: 5.1 blocks start at frame %llu; ring pos %u", frame, pos);
+            else if (watch.silent_frames)
+                audio_watch::note("xbox: 5.1 blocks again at frame %llu after %u frames without; ring pos %u", frame,
+                                  watch.silent_frames, pos);
+            if (watch.blocks > 1)
+                audio_watch::note("xbox: frame %llu sent %u 5.1 blocks, not one; ring pos %u", frame, watch.blocks, pos);
+            watch.live = true;
+            watch.silent_frames = 0;
+        } else if (watch.live) {
+            if (!watch.silent_frames++) audio_watch::note("xbox: frame %llu sent NO 5.1 block; ring pos %u", frame, pos);
+            if (watch.silent_frames > 96) {
+                audio_watch::note("xbox: 5.1 blocks stopped (none for %u frames)", watch.silent_frames);
+                watch.live = false;
+                watch.silent_frames = 0;
+                watch.have_tail = false;
+            }
+        }
+        if (const u32 stereo = watch.stereo_frames.exchange(0, std::memory_order_relaxed);
+            stereo && watch.live && watch.stereo_lines.pass())
+            audio_watch::note("xbox: %u stereo frames from the AC link went into the 5.1 ring during frame %llu (tap age %u); "
+                              "ring pos %u (%u more since the last line)", stereo, frame, apu_host.surround.age, pos,
+                              watch.stereo_lines.take_held());
+    }
+    watch.blocks = 0;
+    ++watch.frame;
+}
+
+// A frame is given to the GP: with the voices' new mix, or with none, when the GP mixes the last one again. One
+// line for each run of frames without, when it ends. On the thread that posts the frames.
+void core::watch_voice_mix(u64 frame, bool mixed, bool rendering) {
+    auto &watch = apu_host.watch;
+    if (!mixed) {
+        if (!watch.unmixed_run++) {
+            watch.unmixed_first = frame;
+            watch.unmixed_held = !rendering;
+        }
+        return;
+    }
+    if (!watch.unmixed_run) return;
+    if (watch.unmixed_lines.pass())
+        audio_watch::note("xbox: %u GP frame%s from %llu had no new voice mix (%s): the GP ran on the last one again "
+                          "(%u more runs since the last line)", watch.unmixed_run, watch.unmixed_run == 1 ? "" : "s",
+                          static_cast<unsigned long long>(watch.unmixed_first),
+                          watch.unmixed_held ? "the driver held the voices" : "the voice frame was not ready",
+                          watch.unmixed_lines.take_held());
+    watch.unmixed_run = 0;
+}
+#endif
 
 void core::attach_surround_tap() {
     dsp_join();

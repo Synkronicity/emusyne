@@ -6,6 +6,60 @@
 #include <algorithm>
 #include "int.h"
 
+#ifdef EMUSYNE_AUDIO_CAPTURE
+#include <chrono>
+#include <cstdarg>
+#include <cstdio>
+
+// The audio watch, in EMUSYNE_AUDIO_CAPTURE builds only: each hand-off of samples between threads reports what it
+// should never do (frames that reach a ring after the device asked for them, frames a full ring dropped, an APU
+// frame that sent no block or two), a line each to stderr, stamped in seconds on the steady clock audio capture's
+// events.csv uses.
+namespace audio_watch {
+inline u64 now_ns() noexcept
+{
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 1, 2), cold, noinline))
+#endif
+inline void note(const char *format, ...) noexcept
+{
+    char line[400];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(line, sizeof line, format, args);
+    va_end(args);
+    std::fprintf(stderr, "[audio-watch] %.6f %s\n", static_cast<f64>(now_ns()) * 1e-9, line);
+}
+
+// At most a line each quarter second for an event that can come every frame; the ones between are counted, and
+// the next line says how many.
+struct limiter {
+    u64 last{};
+    u32 held{};
+    bool pass() noexcept
+    {
+        const u64 now = now_ns();
+        if (last && now - last < 250'000'000) {
+            ++held;
+            return false;
+        }
+        last = now;
+        return true;
+    }
+    u32 take_held() noexcept
+    {
+        const u32 n = held;
+        held = 0;
+        return n;
+    }
+};
+}
+#endif
+
 struct audio_output_ring {
     f32 *data = nullptr;
     u32 capacity = 0;
@@ -23,6 +77,92 @@ struct audio_output_ring {
     alignas(64) std::atomic<u32> rm_write{0};
     alignas(64) std::atomic<u32> rm_read{0};
     u32 rm_last_rate{0};
+
+#ifdef EMUSYNE_AUDIO_CAPTURE
+    // The audio watch. The callback leaves what it found (too few frames, a latency-cap skip); the writer's next
+    // push reports it, so the audio thread never prints.
+    std::atomic<u64> watch_starved_ns{0}; // the first callback of a run that found too few frames
+    std::atomic<u64> watch_starved_idle_ns{0}; // how long before it the writer had last pushed
+    std::atomic<u32> watch_starved_need{0}, watch_starved_had{0}, watch_starved_periods{0};
+    std::atomic<u32> watch_trim_frames{0}, watch_trims{0};
+    std::atomic<u64> watch_push_ns{0}; // the writer's last push
+    u64 watch_drop_began{0}; // writer only: a run of pushes a full ring dropped from
+    u32 watch_dropped{0}, watch_drop_pushes{0};
+    u64 watch_pace_ns{0}; // writer only: the frames pushed in the last whole second
+    u32 watch_pace_pos{0}, watch_pace{0};
+
+    // Callback: a period this ring could not fill.
+    inline void watch_starve(u32 need, u32 had) noexcept
+    {
+        if (!watch_starved_ns.load(std::memory_order_relaxed)) {
+            const u64 now = audio_watch::now_ns();
+            const u64 pushed = watch_push_ns.load(std::memory_order_relaxed);
+            watch_starved_need.store(need, std::memory_order_relaxed);
+            watch_starved_had.store(had, std::memory_order_relaxed);
+            watch_starved_idle_ns.store(pushed && now > pushed ? now - pushed : 0, std::memory_order_relaxed);
+            watch_starved_ns.store(now, std::memory_order_release);
+        }
+        watch_starved_periods.fetch_add(1, std::memory_order_relaxed);
+    }
+    // Callback: the latency cap skipped frames.
+    inline void watch_trim(u32 frames) noexcept
+    {
+        watch_trim_frames.fetch_add(frames, std::memory_order_relaxed);
+        watch_trims.fetch_add(1, std::memory_order_relaxed);
+    }
+    // Writer: after each push, with the frames it could not take.
+    inline void watch_pushed(u32 dropped) noexcept
+    {
+        const u64 now = audio_watch::now_ns();
+        watch_push_ns.store(now, std::memory_order_relaxed);
+        if (now - watch_pace_ns >= 1'000'000'000) {
+            const u32 pos = write_pos.load(std::memory_order_relaxed);
+            watch_pace = watch_pace_ns && now - watch_pace_ns < 3'000'000'000
+                ? static_cast<u32>(static_cast<u64>(pos - watch_pace_pos) * 1'000'000'000 / (now - watch_pace_ns)) : 0;
+            watch_pace_ns = now;
+            watch_pace_pos = pos;
+        }
+        if (dropped || watch_dropped || watch_starved_ns.load(std::memory_order_relaxed) ||
+            watch_trim_frames.load(std::memory_order_relaxed))
+            watch_report(now, dropped);
+    }
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((cold, noinline))
+#endif
+    inline void watch_report(u64 now, u32 dropped) noexcept
+    {
+        const u32 pos = write_pos.load(std::memory_order_relaxed);
+        if (dropped) {
+            if (!watch_dropped) {
+                watch_drop_began = now;
+                audio_watch::note("%uch ring: OVERFLOW: full (%u of %u frames queued), a push lost %u frames; ring pos %u",
+                                  channels, queued(), capacity, dropped, pos);
+            }
+            watch_dropped += dropped;
+            ++watch_drop_pushes;
+        } else if (watch_dropped) {
+            audio_watch::note("%uch ring: overflow over: %u frames lost from %u pushes in %.1f ms; ring pos %u", channels,
+                              watch_dropped, watch_drop_pushes, static_cast<f64>(now - watch_drop_began) * 1e-6, pos);
+            watch_dropped = watch_drop_pushes = 0;
+        }
+        if (const u32 frames = watch_trim_frames.exchange(0, std::memory_order_relaxed))
+            audio_watch::note("%uch ring: latency cap skipped %u frames in %u skips; ring pos %u", channels, frames,
+                              watch_trims.exchange(0, std::memory_order_relaxed), pos);
+        const u64 starved = watch_starved_ns.load(std::memory_order_acquire);
+        const u32 need = watch_starved_need.load(std::memory_order_relaxed);
+        if (starved && queued() >= need) {
+            const u32 periods = watch_starved_periods.exchange(0, std::memory_order_relaxed);
+            audio_watch::note("%uch ring: LATE: at %.6f the device asked for %u frames and the ring had %u (last push %.2f ms "
+                              "before); they were all in the ring %.2f ms after it asked; %u silent period%s; the second "
+                              "before, %u frames were pushed; ring pos %u",
+                              channels, static_cast<f64>(starved) * 1e-9, need,
+                              watch_starved_had.load(std::memory_order_relaxed),
+                              static_cast<f64>(watch_starved_idle_ns.load(std::memory_order_relaxed)) * 1e-6,
+                              static_cast<f64>(now - starved) * 1e-6, periods, periods == 1 ? "" : "s", watch_pace, pos);
+            watch_starved_ns.store(0, std::memory_order_release);
+        }
+    }
+#endif
 
     // ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -54,12 +194,19 @@ struct audio_output_ring {
     inline void push(f32 l, f32 r) noexcept
     {
         u32 w = write_pos.load(std::memory_order_relaxed);
-        if (channels != 2 || w - read_pos.load(std::memory_order_acquire) >= capacity)
+        if (channels != 2 || w - read_pos.load(std::memory_order_acquire) >= capacity) {
+#ifdef EMUSYNE_AUDIO_CAPTURE
+            if (channels == 2) watch_pushed(1);
+#endif
             return; // full — drop (natural fast-forward protection)
+        }
         u32 i = (w & mask) * 2;
         data[i] = l;
         data[i + 1] = r;
         write_pos.store(w + 1, std::memory_order_release);
+#ifdef EMUSYNE_AUDIO_CAPTURE
+        watch_pushed(0);
+#endif
     }
 
     inline void push_frames(const f32 *frames, u32 count) noexcept
@@ -67,11 +214,19 @@ struct audio_output_ring {
         const u32 w = write_pos.load(std::memory_order_relaxed);
         const u32 queued = w - read_pos.load(std::memory_order_acquire);
         const u32 n = std::min(count, capacity - std::min(queued, capacity));
-        if (!n) return;
+        if (!n) {
+#ifdef EMUSYNE_AUDIO_CAPTURE
+            if (count) watch_pushed(count);
+#endif
+            return;
+        }
         for (u32 k = 0; k < n; k++)
             std::memcpy(data + static_cast<size_t>((w + k) & mask) * channels, frames + static_cast<size_t>(k) * channels,
                         channels * sizeof(f32));
         write_pos.store(w + n, std::memory_order_release);
+#ifdef EMUSYNE_AUDIO_CAPTURE
+        watch_pushed(count - n);
+#endif
     }
 
     inline void push_many(const f32 *interleaved, u32 pairs) noexcept
@@ -80,13 +235,21 @@ struct audio_output_ring {
         const u32 w = write_pos.load(std::memory_order_relaxed);
         const u32 queued = w - read_pos.load(std::memory_order_acquire);
         const u32 count = std::min(pairs, capacity - std::min(queued, capacity));
-        if (!count) return;
+        if (!count) {
+#ifdef EMUSYNE_AUDIO_CAPTURE
+            if (pairs) watch_pushed(pairs);
+#endif
+            return;
+        }
         for (u32 n = 0; n < count; n++) {
             const u32 out = ((w + n) & mask) * 2;
             data[out] = interleaved[n * 2];
             data[out + 1] = interleaved[n * 2 + 1];
         }
         write_pos.store(w + count, std::memory_order_release);
+#ifdef EMUSYNE_AUDIO_CAPTURE
+        watch_pushed(pairs - count);
+#endif
     }
 
     inline void set_input_rate(u32 hz) noexcept

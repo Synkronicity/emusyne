@@ -433,6 +433,9 @@ bool core::run_dsps(u64 end) {
 
 // The GP's frame starts, and the EP's every eighth: the one whose frame it is sees FRAME and leaves its wait.
 void core::start_dsp_frame(u64 end, bool ep_frame) {
+#ifdef EMUSYNE_AUDIO_CAPTURE
+    watch_dsp_frame(ep_frame);
+#endif
     for (auto *dsp : {&apu.gp, &apu.ep}) {
         if (dsp->reset_control != 3 || (dsp != &apu.gp && !ep_frame)) continue;
         dsp->cpu.peripheral_status |= 2;
@@ -488,6 +491,12 @@ void core::advance_apu_work(u64 now) {
                         post_dsp_frame(end, ep_frame, rendering);
                         posted = true;
                     }
+#ifdef EMUSYNE_AUDIO_CAPTURE
+                    if (frame && !worker) {
+                        apu_host.watch.mixed_now = rendering && apu.voice_output_ready;
+                        watch_voice_mix(apu_host.watch.frame, apu_host.watch.mixed_now, rendering);
+                    }
+#endif
                     if (rendering) {
                         // The GP gets the frame the voices rendered the frame before, a frame behind.
                         if (!worker) publish_voice_frame();

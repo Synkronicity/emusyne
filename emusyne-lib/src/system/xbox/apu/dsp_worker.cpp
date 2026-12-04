@@ -115,6 +115,9 @@ void core::run_dsp_job(const APU::dsp_worker::job &job) {
     if (!job.frame) return;
     if (apu_host.surround.age < ~0u) ++apu_host.surround.age;
     if (job.mixed) apu.mix() = w.mixes[w.frames_run % w.mixes_kept];
+#ifdef EMUSYNE_AUDIO_CAPTURE
+    apu_host.watch.mixed_now = job.mixed;
+#endif
     ++w.frames_run;
     start_dsp_frame(job.end, job.ep_frame);
     w.frames_done.store(w.frames_run, std::memory_order_release);
@@ -152,11 +155,25 @@ void core::post_dsp_frame(u64 end, bool ep_frame, bool rendering) {
     check_dsp_tables();
     close_dsp_pages();
     find_dsp_ring();
+#ifdef EMUSYNE_AUDIO_CAPTURE
+    u64 watch_waited = 0;
+#endif
     while (w.frames_posted - w.frames_done.load(std::memory_order_acquire) >= w.mixes_kept) {
+#ifdef EMUSYNE_AUDIO_CAPTURE
+        if (!watch_waited) watch_waited = audio_watch::now_ns();
+#endif
         dsp_joined();
         relax();
     }
     const bool mixed = rendering && apu.voice_output_ready;
+#ifdef EMUSYNE_AUDIO_CAPTURE
+    if (auto &watch = apu_host.watch; watch_waited && watch.wait_lines.pass())
+        audio_watch::note("xbox: the DSP thread was %u frames behind: the CPU thread waited %.2f ms to post frame %llu "
+                          "(%u more waits since the last line)", w.mixes_kept,
+                          static_cast<f64>(audio_watch::now_ns() - watch_waited) * 1e-6,
+                          static_cast<unsigned long long>(w.frames_posted), watch.wait_lines.take_held());
+    watch_voice_mix(w.frames_posted, mixed, rendering);
+#endif
     if (mixed) {
         w.mixes[w.frames_posted % w.mixes_kept] = apu.voice_output;
         apu.voice_output_ready = false;
