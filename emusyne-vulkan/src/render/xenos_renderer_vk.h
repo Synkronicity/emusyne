@@ -3,6 +3,7 @@
 #ifdef JSM_VULKAN
 #include <array>
 #include <map>
+#include <tuple>
 #include <memory>
 #include <optional>
 #include <string>
@@ -45,12 +46,26 @@ private:
         VmaAllocation allocation{};
         void *mapped{};
         VkDeviceSize size{};
+        VkBufferUsageFlags usage{};
     };
     struct image {
         VkImage handle{};
         VmaAllocation allocation{};
         VkImageView view{};
+        u32 width{}, height{};
+        VkFormat format{};
+        VkSampleCountFlagBits samples{};
+        VkImageUsageFlags usage{};
     };
+    // Freed buffers and images kept for later jobs, by usage and size class, and by size, format,
+    // samples and usage: allocating afresh in every job made each submission make new memory
+    // resident (Metal's submit thread in the kernel most of the time). Everything is freed only
+    // once its job's fence has passed, so a pooled one is idle. Bounded in bytes.
+    std::map<std::pair<VkBufferUsageFlags, VkDeviceSize>, std::vector<buffer>> buffer_pool;
+    std::map<std::tuple<u32, u32, VkFormat, VkSampleCountFlagBits, VkImageUsageFlags>, std::vector<image>> image_pool;
+    size_t pooled_bytes{};
+    static constexpr size_t POOL_LIMIT = size_t{256} << 20;
+    void drain_pools();
     // A render target in EDRAM: colour or depth and stencil, by base, pitch and samples.
     struct target {
         image img;

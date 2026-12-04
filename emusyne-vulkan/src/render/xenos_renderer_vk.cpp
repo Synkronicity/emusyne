@@ -3,6 +3,8 @@
 #ifdef JSM_VULKAN
 #include <algorithm>
 #include <bit>
+#include <chrono>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 
@@ -137,8 +139,17 @@ bool xenos_render_worker::start(vk_context *context) {
 }
 
 bool xenos_renderer::make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, buffer &out) {
+    // A size class: the next power of two from 4 KB.
+    VkDeviceSize cls = 4096;
+    while (cls < size) cls <<= 1;
+    if (auto &pool = buffer_pool[{usage, cls}]; !pool.empty()) {
+        out = pool.back();
+        pool.pop_back();
+        pooled_bytes -= static_cast<size_t>(out.size);
+        return true;
+    }
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bi.size = std::max<VkDeviceSize>(size, 16);
+    bi.size = cls;
     bi.usage = usage;
     VmaAllocationCreateInfo aci{};
     aci.usage = VMA_MEMORY_USAGE_AUTO;
@@ -147,16 +158,29 @@ bool xenos_renderer::make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bu
     if (vmaCreateBuffer(vk->allocator, &bi, &aci, &out.handle, &out.allocation, &info) != VK_SUCCESS) return false;
     out.mapped = info.pMappedData;
     out.size = bi.size;
+    out.usage = usage;
     return out.mapped != nullptr;
 }
 
 void xenos_renderer::free_buffer(buffer &b) {
-    if (b.handle) vmaDestroyBuffer(vk->allocator, b.handle, b.allocation);
+    if (!b.handle) return;
+    if (pooled_bytes + b.size <= POOL_LIMIT && b.usage) {
+        pooled_bytes += static_cast<size_t>(b.size);
+        buffer_pool[{b.usage, b.size}].push_back(b);
+    } else {
+        vmaDestroyBuffer(vk->allocator, b.handle, b.allocation);
+    }
     b = {};
 }
 
 bool xenos_renderer::make_image(u32 width, u32 height, VkFormat format, VkSampleCountFlagBits samples, VkImageUsageFlags usage,
                                 image &out) {
+    if (auto &pool = image_pool[{width, height, format, samples, usage}]; !pool.empty()) {
+        out = pool.back();
+        pool.pop_back();
+        pooled_bytes -= size_t{width} * height * 4 * samples;
+        return true;
+    }
     VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ii.imageType = VK_IMAGE_TYPE_2D;
     ii.format = format;
@@ -169,6 +193,11 @@ bool xenos_renderer::make_image(u32 width, u32 height, VkFormat format, VkSample
     VmaAllocationCreateInfo aci{};
     aci.usage = VMA_MEMORY_USAGE_AUTO;
     if (vmaCreateImage(vk->allocator, &ii, &aci, &out.handle, &out.allocation, nullptr) != VK_SUCCESS) return false;
+    out.width = width;
+    out.height = height;
+    out.format = format;
+    out.samples = samples;
+    out.usage = usage;
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vi.image = out.handle;
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -180,9 +209,29 @@ bool xenos_renderer::make_image(u32 width, u32 height, VkFormat format, VkSample
 }
 
 void xenos_renderer::free_image(image &i) {
-    if (i.view) vkDestroyImageView(device, i.view, nullptr);
-    if (i.handle) vmaDestroyImage(vk->allocator, i.handle, i.allocation);
+    if (!i.handle) return;
+    const size_t bytes = size_t{i.width} * i.height * 4 * i.samples;
+    if (i.view && i.width && pooled_bytes + bytes <= POOL_LIMIT) {
+        pooled_bytes += bytes;
+        image_pool[{i.width, i.height, i.format, i.samples, i.usage}].push_back(i);
+    } else {
+        if (i.view) vkDestroyImageView(device, i.view, nullptr);
+        vmaDestroyImage(vk->allocator, i.handle, i.allocation);
+    }
     i = {};
+}
+
+void xenos_renderer::drain_pools() {
+    for (auto &[key, pool] : buffer_pool)
+        for (auto &b : pool) vmaDestroyBuffer(vk->allocator, b.handle, b.allocation);
+    buffer_pool.clear();
+    for (auto &[key, pool] : image_pool)
+        for (auto &i : pool) {
+            if (i.view) vkDestroyImageView(device, i.view, nullptr);
+            vmaDestroyImage(vk->allocator, i.handle, i.allocation);
+        }
+    image_pool.clear();
+    pooled_bytes = 0;
 }
 
 bool xenos_renderer::setup(vk_context *context) {
@@ -307,6 +356,7 @@ void xenos_renderer::teardown() {
     samplers.clear();
     free_image(dummy_texture);
     free_buffer(dummy_vertices);
+    drain_pools();
     if (fence) vkDestroyFence(device, fence, nullptr);
     if (commands_buffer) vkFreeCommandBuffers(device, vk->cmd_pool, 1, &commands_buffer);
     if (pool) vkDestroyDescriptorPool(device, pool, nullptr);
@@ -395,6 +445,29 @@ xenos_renderer::target *xenos_renderer::target_for(bool depth, u32 base, u32 pit
 }
 
 namespace {
+// XBOX360_RENDER_TIMES set: each job's phases timed, summed and printed every 500 jobs.
+struct job_times {
+    bool on = std::getenv("XBOX360_RENDER_TIMES") != nullptr;
+    bool empty = on && std::getenv("XBOX360_RENDER_TIMES")[0] == '2';
+    double targets{}, record{}, gpu{}, readback{}, empty_ms{};
+    // GPU timestamps: 0 at the start, 1 after the texture uploads, 2 + n after command n.
+    VkQueryPool queries{};
+    double period{};
+    double uploads_gpu{}, draws_gpu{}, resolves_gpu{}, clears_gpu{};
+    u64 draws{}, edram_copies{};
+    u64 jobs{}, commands{}, resolves{};
+    using clock = std::chrono::steady_clock;
+    static double ms(clock::time_point a, clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
+    void print() {
+        std::fprintf(stderr, "[xenos times] %llu jobs, %llu commands, %llu resolves: targets %.0f ms, record %.0f ms, gpu %.0f ms, readback %.0f ms, empty submits %.0f ms; "
+                     "GPU: uploads %.0f ms, %llu draws %.0f ms, resolves %.0f ms, clears %.0f ms; EDRAM copy regions %llu\n",
+                     (unsigned long long)jobs, (unsigned long long)commands, (unsigned long long)resolves, targets, record, gpu, readback, empty_ms,
+                     uploads_gpu, (unsigned long long)draws, draws_gpu, resolves_gpu, clears_gpu, (unsigned long long)edram_copies);
+    }
+} times;
+} // namespace
+
+namespace {
 // An EDRAM tile's size in a target's pixels: 80x16 samples of 32 bits; 2x MSAA's samples are two
 // rows of a pixel (80x8 pixels), 4x's two by two (40x8: Xenia's layout, as documentation).
 u32 tile_width(u32 msaa) { return msaa == 2 ? 40 : 80; }
@@ -434,9 +507,39 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
             r.srcOffset = {static_cast<i32>(ux), static_cast<i32>(uy), 0};
             r.dstOffset = {static_cast<i32>(dx), static_cast<i32>(dy), 0};
             r.extent = {std::min({tw, u.width - ux, t.width - dx}), std::min({th, u.height - uy, t.height - dy}), 1};
-            copies[from].push_back(r);
+            // Joined to the region before where both continue it along a row.
+            auto &list = copies[from];
+            if (!list.empty()) {
+                VkImageCopy &p = list.back();
+                if (p.srcOffset.y == r.srcOffset.y && p.dstOffset.y == r.dstOffset.y && p.extent.height == r.extent.height &&
+                    p.srcOffset.x + static_cast<i32>(p.extent.width) == r.srcOffset.x &&
+                    p.dstOffset.x + static_cast<i32>(p.extent.width) == r.dstOffset.x) {
+                    p.extent.width += r.extent.width;
+                    continue;
+                }
+            }
+            list.push_back(r);
         }
     if (copies.empty()) return;
+    // Rows of the same span joined where both continue the one above: a few rectangles, not a
+    // region per tile (each region is a copy of its own on Metal).
+    for (auto &[from, regions] : copies) {
+        std::vector<VkImageCopy> joined;
+        for (const auto &r : regions) {
+            bool merged = false;
+            for (auto &p : joined)
+                if (p.srcOffset.x == r.srcOffset.x && p.dstOffset.x == r.dstOffset.x && p.extent.width == r.extent.width &&
+                    p.srcOffset.y + static_cast<i32>(p.extent.height) == r.srcOffset.y &&
+                    p.dstOffset.y + static_cast<i32>(p.extent.height) == r.dstOffset.y) {
+                    p.extent.height += r.extent.height;
+                    merged = true;
+                    break;
+                }
+            if (!merged) joined.push_back(r);
+        }
+        regions = std::move(joined);
+        times.edram_copies += regions.size();
+    }
     end_pass();
     report_unmodelled("xenos renderer", "EDRAM shared: a target's tiles another target at overlapping EDRAM wrote last, copied in before it is used");
     const VkImageLayout kept = t.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -597,6 +700,7 @@ VkSampler xenos_renderer::sampler(const u32 *fetch) {
 
 bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<X::ram_store> &stores, std::string &error) {
     stores.clear();
+    const auto t0 = job_times::clock::now();
     if (commands.size() > MAX_COMMANDS) {
         error = "xenos renderer: a batch of more commands than a batch holds";
         return false;
@@ -618,6 +722,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         if (!targets_of(c, color, depth)) return false;
     }
 
+    const auto t1 = job_times::clock::now();
     batch_resources made;
     const auto release = [&] {
         for (auto &b : made.buffers) free_buffer(b);
@@ -629,6 +734,19 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(commands_buffer, &bi);
     VkCommandBuffer cb = commands_buffer;
+    if (times.on && !times.queries) {
+        VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qi.queryCount = MAX_COMMANDS + 2;
+        vkCreateQueryPool(device, &qi, nullptr, &times.queries);
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(vk->phys, &props);
+        times.period = props.limits.timestampPeriod;
+    }
+    if (times.queries) {
+        vkCmdResetQueryPool(cb, times.queries, 0, static_cast<u32>(commands.size()) + 2);
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, times.queries, 0);
+    }
 
     // Textures: each draw's, untiled into an image before the passes.
     struct bound_textures {
@@ -710,6 +828,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
     };
     std::vector<pending_resolve> resolves;
     VkFramebuffer current = VK_NULL_HANDLE;
+    if (times.queries) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, times.queries, 1);
     const auto fail = [&](const char *what) {
         if (error.empty()) error = what;
         if (current) vkCmdEndRenderPass(cb);
@@ -719,6 +838,13 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         return false;
     };
     for (size_t n = 0; n < commands.size(); ++n) {
+        struct stamp_after {
+            VkCommandBuffer cb;
+            u32 index;
+            ~stamp_after() {
+                if (times.queries) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, times.queries, index);
+            }
+        } stamp{cb, static_cast<u32>(n) + 2};
         const auto &c = commands[n];
         target *t = nullptr, *zt = nullptr;
         if (!targets_of(c, t, zt)) return fail("xenos renderer: a render target");
@@ -1015,12 +1141,22 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
     }
     if (current) vkCmdEndRenderPass(cb);
     vkEndCommandBuffer(cb);
+    if (times.empty) {
+        const auto e0 = job_times::clock::now();
+        VkSubmitInfo none{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        vkQueueSubmit(vk->queue, 1, &none, fence);
+        vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+        vkResetFences(device, 1, &fence);
+        times.empty_ms += job_times::ms(e0, job_times::clock::now());
+    }
+    const auto t2 = job_times::clock::now();
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cb;
     const bool submitted = vkQueueSubmit(vk->queue, 1, &si, fence) == VK_SUCCESS &&
                            vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
     vkResetFences(device, 1, &fence);
+    const auto t3 = job_times::clock::now();
     ++submissions;
     if (!submitted) {
         error = "xenos renderer: a batch's submission failed";
@@ -1050,6 +1186,34 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         free_buffer(r.readback);
     }
     release();
+    if (times.queries) {
+        std::vector<u64> ts(commands.size() + 2);
+        vkGetQueryPoolResults(device, times.queries, 0, static_cast<u32>(ts.size()), ts.size() * 8, ts.data(), 8, VK_QUERY_RESULT_64_BIT);
+        const auto d = [&](size_t a, size_t b) { return ts[b] > ts[a] ? double(ts[b] - ts[a]) * times.period / 1e6 : 0.0; };
+        times.uploads_gpu += d(0, 1);
+        for (size_t n = 0; n < commands.size(); ++n) {
+            const double t = d(n + 1, n + 2);
+            const auto &c = commands[n];
+            if (c.what != X::render_command::kind::resolve) {
+                times.draws_gpu += t;
+                ++times.draws;
+            } else if (c.copy) {
+                times.resolves_gpu += t;
+            } else {
+                times.clears_gpu += t;
+            }
+        }
+    }
+    if (times.on) {
+        const auto t4 = job_times::clock::now();
+        times.targets += job_times::ms(t0, t1);
+        times.record += job_times::ms(t1, t2);
+        times.gpu += job_times::ms(t2, t3);
+        times.readback += job_times::ms(t3, t4);
+        times.commands += commands.size();
+        times.resolves += resolves.size();
+        if (++times.jobs % 500 == 0) times.print();
+    }
     return true;
 }
 #endif
