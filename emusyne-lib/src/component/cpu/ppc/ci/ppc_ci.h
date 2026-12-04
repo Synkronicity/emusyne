@@ -63,6 +63,8 @@ struct run_state {
     const machine *m{};
     exit_kind exit{};
     const cell *at{};
+    // Instructions run natively (the JIT's census only).
+    u64 native{};
     // Where a fault at a window access leaves the chain for (no signal mask is saved).
 #if defined(__APPLE__)
     jmp_buf jump{};
@@ -131,7 +133,7 @@ struct counters {
         pc64_exits{}, chain_instructions{}, interpreted{}, invalidated_blocks{}, contexts{}, window_maps{},
         slow_accesses{}, slow_outside{}, slow_refused{}, io_rebuilds{}, io_cells{}, native_blocks{},
         native_instructions_compiled{}, native_refused{}, native_window_maps{}, native_slow{}, native_queued{},
-        native_stale{}, native_published{}, guard_exits{}, fp_off_entries{};
+        native_stale{}, native_published{}, guard_exits{}, fp_off_entries{}, native_run{};
     u64 context_entries[4]{};
     // Where native code stopped short, by the instruction's mnemonic (what to emit next).
     std::unordered_map<std::string, u64> native_ends;
@@ -178,6 +180,11 @@ struct engine {
     // HOT it is queued; whoever has nothing better to do compiles (work_one), and the CPU threads
     // adopt the results at their loops. jit_sync: compiled as each block is built.
     bool jit{}, jit_sync{};
+    // XBOX360_JIT_CENSUS: native code counts what it runs (jit::layout::census).
+    bool census{};
+    // Traces (jit::trace): a hot block compiled along the branches it follows; off with
+    // XBOX360_JIT_NO_TRACES (to bisect).
+    bool traces{true};
     static constexpr u32 HOT = 8;
     // One queued compile, on the calling thread: false where the queue is empty.
     bool work_one();
@@ -212,18 +219,29 @@ struct engine {
         bool sf{};
         std::vector<u32> words;
         std::vector<bool> io;
+        // A trace instead, and the other pages it reads with their generations then.
+        bool traced{};
+        jit::trace t;
+        std::vector<std::pair<u32, u64>> pages;
     };
     struct compile_done {
         u64 serial{}, store_key{};
         std::unique_ptr<jit::native_block> nb;
         u32 ended_at{};
+        std::vector<std::pair<u32, u64>> pages;
     };
+    // The path a hot block's trace takes (jit::trace), read from RAM through c's translation.
+    jit::trace build_trace(core &c, const block &b);
+    // Each page's invalidations so far (a trace compiled from a page since changed is dropped),
+    // and the blocks whose traces run through a page other than their own (by store key).
+    std::unordered_map<u32, u64> page_generation;
+    std::unordered_map<u32, std::vector<u64>> trace_cover;
     std::mutex jobs_lock;
     std::vector<compile_job> jobs;
     std::vector<compile_done> done;
     std::atomic<u32> queued{0};
     std::atomic<bool> any_done{false};
-    void enqueue(block *b, u64 store_key);
+    void enqueue(core &c, block *b, u64 store_key);
     void adopt();
     void note_compiled(block *b, std::unique_ptr<jit::native_block> nb, u32 ended_at);
     bool native_fault(u32 linear, bool write, bool outside, const u64 *gprs, u64 pc);

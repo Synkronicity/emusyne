@@ -930,6 +930,7 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
     b->serial = next_serial++;
     b->rec.cells = b->cells.get();
     b->rec.entry = b->cells[0].fn;
+    b->rec.p[0] = jit::code_tag(physical, sf);
     ++stats.blocks_built;
     stats.cells_built += cells.size();
     block *raw = b.get();
@@ -1017,6 +1018,8 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
     }
     tls.active = er;
     if (!PPC_CI_SETJMP(er->jump)) h(&c, cells, er);
+    stats.native_run += er->native;
+    er->native = 0;
     if (er != &home) home.budget = er->budget, home.exit = er->exit, home.at = er->at;
     tls.active = &home;
 }
@@ -1028,6 +1031,7 @@ void engine::note_compiled(block *b, std::unique_ptr<jit::native_block> nb, u32 
         ++stats.native_ends[e ? e->name : "(unknown)"];
     }
     if (nb) {
+        nb->end_op = ended_at;
         nb->rec.cells = b->cells.get();
         by_code[reinterpret_cast<uintptr_t>(nb->code)] = nb.get();
         ++stats.native_blocks;
@@ -1063,8 +1067,122 @@ void *engine::best_p(block *b) {
 }
 
 // A hot block's compile queued: its inputs copied, so the job shares no lifetime with the block.
-void engine::enqueue(block *b, u64 store_key) {
+// A hot block's trace: from its start, the branches followed as X360_PPC_JIT_DESIGN.md
+// ("Traces") gives: b to its target; bl to its target, its return address pushed; an
+// unconditional blr to the address last pushed; a conditional branch forward on its fall-through
+// (predicted not taken); a branch back to the start closes a loop. Anything else ends the trace
+// with the branch compiled as a block's. A page's end without a branch goes on to the next page.
+// Device instructions end it before them. At most 24 segments and 384 instructions.
+jit::trace engine::build_trace(core &c, const block &b) {
+    jit::trace t;
+    const u8 *ram = m.ram(m.opaque);
+    if (!ram) return t;
+    const u64 start = b.ea;
+    const auto wrap = [&](u64 v) { return b.sf ? v : (v & 0xffffffffull); };
+    std::vector<u64> returns;
+    std::unordered_set<u64> seen;
+    // How hot the block at an address is: -1 no code there, 0 no block, else its entries (a block
+    // with native code, or queued for it, the hottest).
+    const auto heat = [&](u64 addr) -> int {
+        u32 at_physical{};
+        if (!m.code_page(m.opaque, c, addr, at_physical)) return -1;
+        const u64 key = (static_cast<u64>(static_cast<u32>(addr)) << 32) | at_physical | (b.sf ? 1ull << 31 : 0);
+        const auto it = blocks.find(key);
+        if (it == blocks.end()) return 0;
+        const block &x = *it->second;
+        return x.native || x.native_tried ? static_cast<int>(HOT) + 2 : static_cast<int>(x.cells[0].p.entry.unused) + 1;
+    };
+    u64 ea = start;
+    u32 total = 0;
+    while (t.segments.size() < 24 && total < 384) {
+        u32 physical{};
+        if (!m.code_page(m.opaque, c, ea, physical)) break;
+        jit::trace_segment seg{ea, physical, {}, {}};
+        u64 cia = ea;
+        u32 at = physical;
+        bool more = false;
+        u64 next_ea = 0;
+        for (;;) {
+            if (total >= 384 || (cia != start && seen.count(cia)) || (cia == start && total)) break;
+            const u32 word = (u32(ram[at]) << 24) | (u32(ram[at + 1]) << 16) | (u32(ram[at + 2]) << 8) | ram[at + 3];
+            const bool io = io_instructions.count(at) != 0;
+            seg.words.push_back(word);
+            seg.io.push_back(io);
+            seen.insert(cia);
+            ++total;
+            if (io) break;
+            const u32 primary = word >> 26;
+            const bool lk = word & 1, aa = word & 2;
+            if (primary == 18) { // b, bl
+                const u64 li = static_cast<u64>(static_cast<i64>(static_cast<i32>((word & 0x03fffffc) << 6) >> 6));
+                const u64 target = wrap(aa ? li : cia + li);
+                if (target == start) {
+                    t.loops = !lk;
+                    break;
+                }
+                if (lk) returns.push_back(wrap(cia + 4));
+                next_ea = target;
+                more = true;
+                break;
+            }
+            if (primary == 16) { // bc
+                const u64 bd = static_cast<u64>(static_cast<i64>(static_cast<i16>(word & 0xfffc)));
+                const u64 target = wrap(aa ? bd : cia + bd);
+                if (lk) break;
+                if (target == start) {
+                    t.loops = true;
+                    break;
+                }
+                // The side execution has taken: the successor with a block, or the hotter one;
+                // where neither shows, forward on the fall-through (not taken).
+                const int taken = heat(target), fall = heat(wrap(cia + 4));
+                if (taken > fall) next_ea = target, more = true;
+                else if (fall > taken || target > cia) next_ea = wrap(cia + 4), more = true;
+                break;
+            }
+            if (primary == 19) {
+                const u32 xo = (word >> 1) & 0x3ff, bo = (word >> 21) & 31;
+                if (xo == 16) { // bclr
+                    if ((bo & 0x14) == 0x14 && !lk && !returns.empty()) {
+                        next_ea = returns.back();
+                        returns.pop_back();
+                        // A return to the start (a call's return, back round a loop) closes it.
+                        if (next_ea == start) t.loops = true;
+                        else more = true;
+                    }
+                    break;
+                }
+                if (xo == 528) break; // bcctr
+            }
+            cia = wrap(cia + 4);
+            at += 4;
+            if (!(at & 0xfff)) {
+                // The page's end: on into the next.
+                next_ea = cia;
+                more = true;
+                break;
+            }
+        }
+        if (seg.words.empty()) break;
+        t.segments.push_back(std::move(seg));
+        if (!more || t.loops) break;
+        ea = next_ea;
+    }
+    return t;
+}
+
+void engine::enqueue(core &c, block *b, u64 store_key) {
     compile_job job{b->serial, store_key, b->ea, b->physical, b->sf, b->jit_words, b->jit_io};
+    if (traces) {
+        job.t = build_trace(c, *b);
+        job.traced = !job.t.segments.empty();
+        for (const auto &seg : job.t.segments)
+            if (const u32 page = seg.physical >> 12; page != (b->physical >> 12)) {
+                bool listed = false;
+                for (const auto &[p, g] : job.pages) listed |= p == page;
+                if (!listed) job.pages.push_back({page, page_generation[page]});
+            }
+    }
     {
         const std::lock_guard held(jobs_lock);
         jobs.push_back(std::move(job));
@@ -1084,10 +1202,11 @@ bool engine::work_one() {
     }
     queued.fetch_sub(1, std::memory_order_acq_rel);
     u32 ended_at = 0;
-    auto nb = jit::compile(jit_layout, job.words, job.io, job.ea, job.physical, job.sf, &ended_at);
+    auto nb = job.traced ? jit::compile_trace(jit_layout, job.t, job.sf, &ended_at)
+                         : jit::compile(jit_layout, job.words, job.io, job.ea, job.physical, job.sf, &ended_at);
     {
         const std::lock_guard held(jobs_lock);
-        done.push_back({job.serial, job.store_key, std::move(nb), ended_at});
+        done.push_back({job.serial, job.store_key, std::move(nb), ended_at, std::move(job.pages)});
     }
     any_done.store(true, std::memory_order_release);
     return true;
@@ -1106,11 +1225,16 @@ void engine::adopt() {
     const std::lock_guard held(lock);
     for (compile_done &d : ready) {
         auto found = blocks.find(d.store_key);
-        if (found == blocks.end() || found->second->serial != d.serial || found->second->native) {
+        bool pages_changed = false;
+        for (const auto &[page, generation] : d.pages) pages_changed |= page_generation[page] != generation;
+        if (found == blocks.end() || found->second->serial != d.serial || found->second->native || pages_changed) {
             ++stats.native_stale;
             continue;
         }
         block *b = found->second.get();
+        // A trace through other pages: dropped with its block when one of them changes.
+        if (d.nb)
+            for (const auto &[page, generation] : d.pages) trace_cover[page].push_back(d.store_key);
         note_compiled(b, std::move(d.nb), d.ended_at);
         if (b->native) b->cells[0].p.entry.unused = HOT - 1;
     }
@@ -1145,6 +1269,9 @@ u64 engine::run(core &c, u64 budget) {
         L.guards = guards_attached && L.fpr + 256 < 32768 && L.fpscr < 16384 && L.vr + 128 * 16 < 65536;
         L.rs_budget = rs_at(&rs.budget), L.rs_aperture = rs_at(&rs.aperture), L.rs_window = rs_at(&rs.window);
         L.rs_exit = rs_at(&rs.exit);
+        L.rs_native = rs_at(&rs.native);
+        L.census = census && L.rs_native % 8 == 0 && L.rs_native < 32768 && jit::executions_offset() % 8 == 0 &&
+                   jit::executions_offset() < 32768;
         L.exit_budget = static_cast<u8>(exit_kind::budget), L.exit_pc64 = static_cast<u8>(exit_kind::pc64);
         L.exit_ee = static_cast<u8>(exit_kind::ee), L.exit_interp = static_cast<u8>(exit_kind::interp);
         // Every field within the unsigned-offset reach of its access, and the code pool there.
@@ -1282,7 +1409,7 @@ u64 engine::run(core &c, u64 budget) {
                     b->cells[0].p.entry.unused = HOT - 1;
                 } else if (!b->native_tried) {
                     b->native_tried = true;
-                    enqueue(b, store_key);
+                    enqueue(c, b, store_key);
                 }
                 break;
             }
@@ -1324,6 +1451,20 @@ u64 engine::run(core &c, u64 budget) {
 
 void engine::invalidate_page(u32 physical_page) {
     const std::lock_guard held(lock);
+    ++page_generation[physical_page];
+    // Traces through this page from blocks on others: those blocks' pages go too (their aperture
+    // slots with them), so that no native code runs this page's old instructions.
+    if (auto cover = trace_cover.find(physical_page); cover != trace_cover.end()) {
+        std::vector<u32> pages;
+        for (const u64 key : cover->second)
+            if (auto it = blocks.find(key); it != blocks.end() && it->second->native && (it->second->physical >> 12) != physical_page)
+                pages.push_back(it->second->physical >> 12);
+        trace_cover.erase(cover);
+        for (const u32 page : pages) {
+            invalidate_page(page);
+            if (m.invalidate_code) m.invalidate_code(m.opaque, page);
+        }
+    }
     auto found = by_page.find(physical_page);
     if (found == by_page.end()) return;
     for (block *b : found->second) {
@@ -1347,6 +1488,7 @@ void engine::invalidate_all() {
     by_cells.clear();
     by_code.clear();
     by_page.clear();
+    trace_cover.clear();
     // Every thread selects its context again before it next runs.
     epoch.fetch_add(1, std::memory_order_acq_rel);
     tls.key = ~0ull;
@@ -1453,13 +1595,16 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     for (u32 r = 0; r < 32; ++r)
         if (at->dirty >> r & 1) c.regs.gpr[r] = gprs[at->host[r]];
     const u32 instruction = at->instruction;
-    c.regs.pc = nb->sf ? nb->ea + 4ull * instruction : zext32(nb->ea + 4ull * instruction);
+    // Its segment (a trace's: where it starts, its page, what it charged).
+    const jit::native_block::segment sg =
+        at->segment < nb->segments.size() ? nb->segments[at->segment] : jit::native_block::segment{nb->ea, nb->physical, nb->n};
+    c.regs.pc = nb->sf ? sg.ea + 4ull * instruction : zext32(sg.ea + 4ull * instruction);
     // A few slow accesses and the instruction is a device's: its block is rebuilt with it as one.
-    if (const u32 at_physical = nb->physical + 4 * instruction; ++slow_counts[at_physical] == 4) {
+    if (const u32 at_physical = sg.physical + 4 * instruction; ++slow_counts[at_physical] == 4) {
         io_instructions.insert(at_physical);
         rebuild_page = at_physical >> 12;
     }
-    active->budget += static_cast<i64>(nb->n - instruction);
+    active->budget += static_cast<i64>(sg.n - instruction);
     active->at = nullptr;
     active->exit = exit_kind::interp;
     ++stats.native_slow;
@@ -1507,6 +1652,37 @@ void engine::print_stats() const {
     std::fprintf(stderr, "[ppc-jit] native code stopped before:");
     for (size_t i = 0; i < ends.size() && i < 24; ++i)
         std::fprintf(stderr, " %s %llu", ends[i].first.c_str(), static_cast<unsigned long long>(ends[i].second));
+    std::fprintf(stderr, "\n");    if (!census) return;
+    // The census: what ran natively, and where native code that ran ended, by its executions (the
+    // blocks alive now: those invalidated took their counts with them).
+    std::unordered_map<std::string, u64> weighted;
+    u64 entries = 0, branch_ends = 0;
+    for (const auto &[code, nb] : by_code) {
+        entries += nb->executions;
+        if (!nb->end_op) {
+            branch_ends += nb->executions;
+            continue;
+        }
+        const op_entry *e = decode(nb->end_op);
+        weighted[e ? e->name : "(unknown)"] += nb->executions;
+    }
+    std::vector<std::pair<std::string, u64>> hot(weighted.begin(), weighted.end());
+    std::sort(hot.begin(), hot.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+    std::fprintf(stderr, "[ppc-jit census] native %llu of %llu chain instructions (%.1f%%); native entries %llu, %llu ending at their branch\n",
+                 static_cast<unsigned long long>(s.native_run), static_cast<unsigned long long>(s.chain_instructions),
+                 s.chain_instructions ? 100.0 * static_cast<double>(s.native_run) / static_cast<double>(s.chain_instructions) : 0.0,
+                 static_cast<unsigned long long>(entries), static_cast<unsigned long long>(branch_ends));
+    std::vector<const jit::native_block *> top;
+    for (const auto &[code, nb] : by_code) top.push_back(nb);
+    std::sort(top.begin(), top.end(), [](const auto *a, const auto *b) { return a->executions > b->executions; });
+    std::fprintf(stderr, "[ppc-jit census] hottest native blocks (address, physical, instructions, entries):");
+    for (size_t i = 0; i < top.size() && i < 16; ++i)
+        std::fprintf(stderr, " %08llx/%08x/%u/%llu", static_cast<unsigned long long>(top[i]->ea), top[i]->physical, top[i]->n,
+                     static_cast<unsigned long long>(top[i]->executions));
+    std::fprintf(stderr, "\n");
+    std::fprintf(stderr, "[ppc-jit census] native code ended before, by executions:");
+    for (size_t i = 0; i < hot.size() && i < 24; ++i)
+        std::fprintf(stderr, " %s %llu", hot[i].first.c_str(), static_cast<unsigned long long>(hot[i].second));
     std::fprintf(stderr, "\n");
 }
 

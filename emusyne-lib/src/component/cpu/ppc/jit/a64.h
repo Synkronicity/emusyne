@@ -53,6 +53,8 @@ struct buffer {
     std::vector<u32> w;
     u32 pos() const { return static_cast<u32>(w.size()); }
     void put(u32 v) { w.push_back(v); }
+    // rd = the address `off` bytes from this instruction (within 1 MB).
+    void adr(u32 rd, i32 off) { put(0x10000000u | (static_cast<u32>(off) & 3) << 29 | ((static_cast<u32>(off) >> 2) & 0x7ffff) << 5 | rd); }
     void patch(u32 at, u32 v) { w[at] = v; }
 
     // ---- Moves ----

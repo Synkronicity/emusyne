@@ -287,6 +287,10 @@ void core::reset() {
     // The JIT (X360_PPC_JIT_DESIGN.md): on wherever the CI runs and the host gives a code pool;
     // XBOX360_NO_JIT=1 leaves the CI alone (to check one against the other).
     ci.jit = test_env("XBOX360_NO_JIT") == nullptr && !ci.verify;
+    // XBOX360_JIT_CENSUS=1: native code counts what it runs (printed with the CI's counters).
+    ci.census = test_env("XBOX360_JIT_CENSUS") != nullptr;
+    // XBOX360_JIT_NO_TRACES=1: native code a block at a time, as before traces (to bisect).
+    ci.traces = test_env("XBOX360_JIT_NO_TRACES") == nullptr;
     // Compiled where each block is built, on the running thread (for checking), or queued for the
     // workers (the default).
     ci.jit_sync = test_env("XBOX360_JIT_SYNC") != nullptr;

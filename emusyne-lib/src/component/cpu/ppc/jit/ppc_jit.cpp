@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <array>
 #include <cstring>
 #include <string>
 #include <mutex>
@@ -98,8 +99,18 @@ struct compiler {
     bool uses_fp{}, uses_vec{};
     // Exits in the middle of the block, their budget refunds patched once the count is known:
     // (the add's position, the instruction after which it leaves).
-    std::vector<std::pair<u32, u32>> refunds;
+    // (the add's position, the instruction after which it leaves, its segment).
+    std::vector<std::array<u32, 3>> refunds;
     std::vector<site> sites;
+    // The trace being compiled: the segment under way; whether another follows the current one
+    // and where it starts; whether the current one's branch to the trace's start is a native loop
+    // (its label: the trace's entry, past its charge); the back edges' charges and guard stores
+    // (patched with the first segment's count and the trace's guard).
+    u32 seg{};
+    bool has_follow{}, loop_back{};
+    u64 follow_ea{}, trace_start{};
+    u32 loop_label{};
+    std::vector<u32> back_charges, back_census, back_guards;
 
     compiler(const layout &l, bool mode64) : L(l), sf(mode64) {
         std::memset(host, 0xff, sizeof host);
@@ -264,12 +275,38 @@ struct compiler {
         }
     }
     void note_site(u32 instruction) {
-        site s{a.pos() * 4, static_cast<u16>(instruction), dirty, {}};
+        site s{a.pos() * 4, static_cast<u16>(instruction), static_cast<u16>(seg), dirty, {}};
         std::memcpy(s.host, host, sizeof s.host);
         sites.push_back(s);
     }
 
-    enum class result { done, end_before, end_after };
+    enum class result { done, end_before, end_after, follow };
+    // A branch back to the trace's start: the registers to memory, the guard, the first segment's
+    // charge (leaving at its start where the budget is spent), and on at the trace's entry.
+    void back_edge() {
+        write_back();
+        if (L.census) {
+            a.ldr_off(T0, RS, L.rs_native, 8);
+            back_census.push_back(a.pos());
+            a.add_imm(T0, T0, 0);
+            a.str_off(T0, RS, L.rs_native, 8);
+        }
+        back_guards.push_back(a.pos());
+        a.str_off(ZR, RS, 4096 * (1 + G_EVENT), 8);
+        a.ldr_off(T0, RS, L.rs_budget, 8);
+        back_charges.push_back(a.pos());
+        a.subs_imm(T0, T0, 0);
+        const u32 ok = a.b_cond(PL);
+        a.mov_imm(T0, trace_start);
+        a.str_off(T0, CPU, L.pc, 8);
+        a.mov_imm(T0, L.exit_budget);
+        a.str_off(T0, RS, L.rs_exit, 1);
+        a.ret();
+        a.bind(ok, a.pos());
+        a.str_off(T0, RS, L.rs_budget, 8);
+        const u32 jump = a.b();
+        a.bind(jump, loop_label);
+    }
     // One instruction; end_before where it has no emitter (or no room).
     result emit(u32 op, u64 cia, u32 index);
     // The floating-point instructions (ppc_fpu.cpp's semantics), under the block's G_FP guard.
@@ -620,7 +657,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         const u32 fine = a.cbz(T0);
         write_back();
         a.ldr_off(T0, RS, L.rs_budget, 8);
-        refunds.push_back({a.pos(), index - 1}); // the trap and everything after it: refund n - index
+        refunds.push_back({a.pos(), index - 1, seg}); // the trap and everything after it: refund n - index
         a.add_imm(T0, T0, 0);
         a.str_off(T0, RS, L.rs_budget, 8);
         a.mov_imm(T0, cia);
@@ -733,7 +770,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         const u32 stay = a.b_cond(EQ);
         write_back();
         a.ldr_off(T0, RS, L.rs_budget, 8);
-        refunds.push_back({a.pos(), index});
+        refunds.push_back({a.pos(), index, seg});
         a.add_imm(T0, T0, 0);
         a.str_off(T0, RS, L.rs_budget, 8);
         a.mov_imm(T0, next_address(cia + 4));
@@ -941,9 +978,27 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         const u32 bo = (op >> 21) & 31, bi = (op >> 16) & 31;
         const u32 kind = name == "b" ? 3 : name == "bc" ? 0 : name == "bclr" ? 1 : 2;
         if (kind == 2 && !(bo & 4)) return result::end_before;
-        write_back();
+        // In a trace: the branch to the next segment (taken or not), or the loop's back edge. The
+        // trace was built to match; where it does not, native code ends before the branch.
+        // The loop's close: a branch to the start, or an unconditional return expected there.
+        const bool back = loop_back && !has_follow && !lk &&
+                          (((kind == 0 || kind == 3) && target == trace_start) || (kind == 1 && (bo & 0x14) == 0x14));
+        if (has_follow) {
+            const bool ok = kind == 3 ? follow_ea == target
+                            : kind == 0 ? !lk && (follow_ea == target || follow_ea == next)
+                            : kind == 1 ? !lk && (bo & 0x14) == 0x14
+                                        : false;
+            if (!ok) return result::end_before;
+        }
+        const bool trace_branch = has_follow || back;
+        if (!trace_branch) write_back();
         if (kind == 3) {
             if (lk) a.mov_imm(T0, next), a.str_off(T0, CPU, L.lr, 8);
+            if (back) {
+                back_edge();
+                return result::end_after;
+            }
+            if (has_follow) return result::follow;
             dispatch(target);
             return result::end_after;
         }
@@ -972,6 +1027,46 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
             a.and_(T0, T0, T1, false);
         }
         if (lk) a.mov_imm(T1, next), a.str_off(T1, CPU, L.lr, 8);
+        if (back && kind == 1) {
+            // Round again where LR is the start, else out to LR.
+            a.mov_imm(T1, trace_start);
+            a.cmp(T3, T1);
+            const u32 out = a.b_cond(NE);
+            back_edge();
+            a.bind(out, a.pos());
+            write_back();
+            a.mov(D0, T3);
+            dispatch_reg(sf);
+            return result::end_after;
+        }
+        if (has_follow && kind == 1) {
+            // A return the trace expects: on where LR is that address, else out to LR.
+            a.mov_imm(T1, follow_ea);
+            a.cmp(T3, T1);
+            const u32 on = a.b_cond(EQ);
+            write_back();
+            a.mov(D0, T3);
+            dispatch_reg(sf);
+            a.bind(on, a.pos());
+            return result::follow;
+        }
+        if (has_follow) {
+            // On the side the trace follows; out on the other.
+            const bool taken = follow_ea == target;
+            const u32 on = taken ? a.cbnz(T0) : a.cbz(T0);
+            write_back();
+            dispatch(taken ? next : target);
+            a.bind(on, a.pos());
+            return result::follow;
+        }
+        if (back) {
+            const u32 out = a.cbz(T0);
+            back_edge();
+            a.bind(out, a.pos());
+            write_back();
+            dispatch(next);
+            return result::end_after;
+        }
         const u32 to_taken = a.cbnz(T0);
         dispatch(next);
         a.bind(to_taken, a.pos());
@@ -1572,37 +1667,113 @@ const site *site_at(const native_block &b, u64 pc) {
 
 std::unique_ptr<native_block> compile(const layout &L, const std::vector<u32> &words, const std::vector<bool> &io, u64 ea,
                                       u32 physical, bool sf, u32 *ends_at_op) {
+    trace t;
+    t.segments.push_back({ea, physical, words, io});
+    return compile_trace(L, t, sf, ends_at_op);
+}
+
+std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, bool sf, u32 *ends_at_op) {
     MIR_code_alloc *alloc = jsm::mir_code::allocator();
-    if (!alloc || !L.ready || words.empty()) return nullptr;
+    if (!alloc || !L.ready || t.segments.empty() || t.segments[0].words.empty()) return nullptr;
     compiler c(L, sf);
     buffer &a = c.a;
-    // The entry: the block's one guard (no FP or VMX emitted yet: G0), then the CI's budget charge.
-    const u32 n_pos = 0;
+    // The entry: the block's one guard (no FP or VMX emitted yet: G0), then the CI's budget charge
+    // for the first segment.
     a.str_off(ZR, RS, 4096 * (1 + G_EVENT), 8);
     a.ldr_off(T0, RS, L.rs_budget, 8);
     const u32 charge = a.pos();
-    a.subs_imm(T0, T0, 0); // patched with the native count
+    a.subs_imm(T0, T0, 0); // patched with the first segment's count
     const u32 bail = a.b_cond(MI);
     a.str_off(T0, RS, L.rs_budget, 8);
+    // The census: the instructions to run at rs_native, and this block's executions (its record
+    // from the code's header, 8 bytes before the first instruction).
+    std::vector<std::pair<u32, u32>> census_adds; // (position, segment)
+    if (L.census) {
+        a.ldr_off(T0, RS, L.rs_native, 8);
+        census_adds.push_back({a.pos(), 0});
+        a.add_imm(T0, T0, 0);
+        a.str_off(T0, RS, L.rs_native, 8);
+        a.adr(T1, -static_cast<i32>(a.pos() * 4 + 8));
+        a.ldr_off(T1, T1, 0, 8);
+        a.ldr_off(T2, T1, executions_offset(), 8);
+        a.add_imm(T2, T2, 1);
+        a.str_off(T2, T1, executions_offset(), 8);
+    }
     // The window: x21 arrives holding the CI's cell pointer.
     a.ldr_off(WIN, RS, L.rs_window, 8);
-    (void)n_pos;
+    c.trace_start = t.segments[0].ea;
+    c.loop_label = a.pos();
+    std::vector<native_block::segment> segs;
+    std::vector<std::pair<u32, u32>> seg_charges; // (position, segment)
     u32 n = 0;
-    bool closed = false;
-    u64 cia = ea;
-    for (u32 i = 0; i < words.size(); ++i) {
-        if (i < io.size() && io[i]) break;
-        const compiler::result r = c.emit(words[i], cia, i);
-        if (r == compiler::result::end_before) {
-            if (ends_at_op) *ends_at_op = words[i];
-            break;
+    bool closed = false, stopped = false;
+    u64 cia = t.segments[0].ea;
+    for (u32 s = 0; s < t.segments.size() && !closed && !stopped; ++s) {
+        const trace_segment &ts = t.segments[s];
+        c.seg = s;
+        c.has_follow = s + 1 < t.segments.size();
+        c.follow_ea = c.has_follow ? t.segments[s + 1].ea : 0;
+        c.loop_back = t.loops && !c.has_follow;
+        cia = ts.ea;
+        segs.push_back({ts.ea, ts.physical, 0});
+        if (s > 0 && (ts.ea >> 12) != (t.segments[s - 1].ea >> 12)) {
+            // Into another page: on only where this context's slot there holds the code the trace
+            // was built from (code_tag); else out through the dispatch, which takes the miss, the
+            // TLB's fault or another block as the CI would.
+            a.ldr_off(D1, RS, L.rs_aperture, 8);
+            a.mov_imm(D0, ts.ea);
+            a.add(D1, D1, D0, true, 1);
+            a.ldr_off(D1, D1, 0, 8);
+            a.ldr_off(T0, D1, 0, 8);
+            a.mov_imm(T1, code_tag(ts.physical, sf));
+            a.cmp(T0, T1);
+            const u32 same = a.b_cond(EQ);
+            c.write_back();
+            c.dispatch(ts.ea);
+            a.bind(same, a.pos());
         }
-        ++n;
-        if (r == compiler::result::end_after) {
-            closed = true;
-            break;
+        if (s > 0) {
+            // The segment's charge, as a block's entry makes it; out at its start where the budget
+            // is spent (the registers to memory).
+            a.ldr_off(T0, RS, L.rs_budget, 8);
+            seg_charges.push_back({a.pos(), s});
+            a.subs_imm(T0, T0, 0);
+            const u32 ok = a.b_cond(PL);
+            c.write_back();
+            a.mov_imm(T0, ts.ea);
+            a.str_off(T0, CPU, L.pc, 8);
+            a.mov_imm(T0, L.exit_budget);
+            a.str_off(T0, RS, L.rs_exit, 1);
+            a.ret();
+            a.bind(ok, a.pos());
+            a.str_off(T0, RS, L.rs_budget, 8);
+            if (L.census) {
+                a.ldr_off(T0, RS, L.rs_native, 8);
+                census_adds.push_back({a.pos(), s});
+                a.add_imm(T0, T0, 0);
+                a.str_off(T0, RS, L.rs_native, 8);
+            }
         }
-        cia = sf ? cia + 4 : ((cia + 4) & 0xffffffffull);
+        for (u32 i = 0; i < ts.words.size(); ++i) {
+            if (i < ts.io.size() && ts.io[i]) {
+                stopped = true;
+                break;
+            }
+            const compiler::result r = c.emit(ts.words[i], cia, i);
+            if (r == compiler::result::end_before) {
+                if (ends_at_op) *ends_at_op = ts.words[i];
+                stopped = true;
+                break;
+            }
+            ++n;
+            ++segs[s].n;
+            if (r == compiler::result::end_after) {
+                closed = true;
+                break;
+            }
+            cia = sf ? cia + 4 : ((cia + 4) & 0xffffffffull);
+            if (r == compiler::result::follow) break;
+        }
     }
     if (n == 0) return nullptr;
     if (!closed) {
@@ -1610,22 +1781,30 @@ std::unique_ptr<native_block> compile(const layout &L, const std::vector<u32> &w
         c.write_back();
         c.dispatch(cia);
     }
-    // The budget charge, and its bail: nothing has run, the CI's exit.
-    a.patch(charge, a.w[charge] | (n & 0xfff) << 10);
-    for (const auto &[at, after] : c.refunds) a.patch(at, a.w[at] | ((n - after - 1) & 0xfff) << 10);
+    // The charges (a segment's count), and the entry's bail: nothing has run, the CI's exit.
+    const auto count = [](u32 v) { return (v & 0xfff) << 10; };
+    a.patch(charge, a.w[charge] | count(segs[0].n));
+    for (const auto &[at, s] : seg_charges) a.patch(at, a.w[at] | count(segs[s].n));
+    for (const auto &[at, s] : census_adds) a.patch(at, a.w[at] | count(segs[s].n));
+    for (u32 at : c.back_charges) a.patch(at, a.w[at] | count(segs[0].n));
+    for (u32 at : c.back_census) a.patch(at, a.w[at] | count(segs[0].n));
+    for (const auto &r : c.refunds) a.patch(r[0], a.w[r[0]] | count(segs[r[2]].n - r[1] - 1));
     a.bind(bail, a.pos());
     a.mov_imm(T0, L.exit_budget);
     a.str_off(T0, RS, L.rs_exit, 1);
     a.ret();
 
     auto b = std::make_unique<native_block>();
-    b->ea = ea;
-    b->physical = physical;
+    b->ea = t.segments[0].ea;
+    b->physical = t.segments[0].physical;
     b->sf = sf;
     b->n = n;
+    b->segments = std::move(segs);
     b->page = c.uses_fp ? (c.uses_vec ? G_FP_VEC : G_FP) : (c.uses_vec ? G_VEC : G_EVENT);
-    // The entry's one guard store: str xzr, [x22, #4096 * (1 + page)].
-    a.patch(0, 0xF9000000u | ((4096 * (1 + b->page)) / 8) << 10 | RS << 5 | ZR);
+    // The entry's one guard store and the back edges': str xzr, [x22, #4096 * (1 + page)].
+    const u32 guard = 0xF9000000u | ((4096 * (1 + b->page)) / 8) << 10 | RS << 5 | ZR;
+    a.patch(0, guard);
+    for (u32 at : c.back_guards) a.patch(at, guard);
     b->sites = std::move(c.sites);
     const size_t bytes = 16 + a.w.size() * 4;
     u8 *mem;
@@ -1638,13 +1817,22 @@ std::unique_ptr<native_block> compile(const layout &L, const std::vector<u32> &w
     b->allocation_bytes = static_cast<u32>(bytes);
     b->code = mem + 16;
     b->code_bytes = static_cast<u32>(a.w.size() * 4);
-    const u64 header[2] = {ea, reinterpret_cast<u64>(b.get())};
+    const u64 header[2] = {b->ea, reinterpret_cast<u64>(b.get())};
     std::memcpy(mem, header, 16);
     std::memcpy(b->code, a.w.data(), b->code_bytes);
     if (alloc->mem_protect) alloc->mem_protect(mem, bytes, PROT_READ_EXEC, alloc->user_data);
     else __builtin___clear_cache(reinterpret_cast<char *>(mem), reinterpret_cast<char *>(mem + bytes));
     b->rec.entry = b->code;
+    b->rec.p[0] = code_tag(b->physical, sf);
     return b;
+}
+
+u32 executions_offset() {
+    static const u32 offset = [] {
+        native_block probe;
+        return static_cast<u32>(reinterpret_cast<const u8 *>(&probe.executions) - reinterpret_cast<const u8 *>(&probe));
+    }();
+    return offset;
 }
 
 native_block::~native_block() {
