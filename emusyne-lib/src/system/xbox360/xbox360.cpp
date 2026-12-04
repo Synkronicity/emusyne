@@ -270,8 +270,9 @@ void core::reset() {
     ci.stats = {};
     ci_enabled = ram_in_layer && !test_env("XBOX360_NO_CI");
     ci.verify = test_env("XBOX360_CI_VERIFY") != nullptr;
-    // The JIT (X360_PPC_JIT_DESIGN.md), off unless asked for while it is checked against the CI.
-    ci.jit = test_env("XBOX360_JIT") != nullptr && !ci.verify;
+    // The JIT (X360_PPC_JIT_DESIGN.md): on wherever the CI runs and the host gives a code pool;
+    // XBOX360_NO_JIT=1 leaves the CI alone (to check one against the other).
+    ci.jit = test_env("XBOX360_NO_JIT") == nullptr && !ci.verify;
     // Compiled where each block is built, on the running thread (for checking), or queued for the
     // workers (the default).
     ci.jit_sync = test_env("XBOX360_JIT_SYNC") != nullptr;
@@ -346,10 +347,13 @@ int core::worker_loop(unsigned index) {
     const bool el1 = g_cpu_workers.start != nullptr;
     for (;;) {
         while (pool.generation.load(std::memory_order_acquire) == seen) {
-            // Idle: the JIT's queued compiles first (X360_PPC_JIT_DESIGN.md section 6.2).
-            if (!pool.quit && ci.work_one()) continue;
+            // Idle: the machine's shared work, then the JIT's queued compiles (X360_PPC_JIT_DESIGN.md
+            // section 6.2).
+            if (!pool.quit && (work_one() || ci.work_one())) continue;
             const u32 k = pool.kick.load(std::memory_order_acquire);
-            if (pool.generation.load(std::memory_order_acquire) != seen || ci.work_waiting()) continue;
+            if (pool.generation.load(std::memory_order_acquire) != seen || ci.work_waiting() ||
+                work.waiting.load(std::memory_order_acquire))
+                continue;
             if (el1) g_cpu_workers.sleep(g_cpu_workers.host);
             else pool.kick.wait(k, std::memory_order_acquire);
         }
@@ -393,6 +397,44 @@ bool core::ensure_workers() {
     }
     pool.started = true;
     return true;
+}
+
+bool core::work_one() {
+    if (!work.waiting.load(std::memory_order_acquire)) return false;
+    std::function<void()> job;
+    {
+        const std::lock_guard held(work.lock);
+        if (work.jobs.empty()) return false;
+        job = std::move(work.jobs.back());
+        work.jobs.pop_back();
+        work.waiting.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    job();
+    work.unfinished.fetch_sub(1, std::memory_order_acq_rel);
+    return true;
+}
+
+void core::wake_workers() {
+    pool.kick.fetch_add(1, std::memory_order_release);
+    if (g_cpu_workers.start)
+        for (unsigned k = 1; k < THREADS; ++k) g_cpu_workers.wake(g_cpu_workers.host, k);
+    else pool.kick.notify_all();
+}
+
+void core::run_shared(std::vector<std::function<void()>> &&jobs) {
+    if (!pool.started || threaded) {
+        for (auto &job : jobs) job();
+        return;
+    }
+    {
+        const std::lock_guard held(work.lock);
+        work.unfinished.fetch_add(static_cast<u32>(jobs.size()), std::memory_order_acq_rel);
+        for (auto &job : jobs) work.jobs.push_back(std::move(job));
+        work.waiting.fetch_add(static_cast<u32>(jobs.size()), std::memory_order_release);
+    }
+    wake_workers();
+    while (work.unfinished.load(std::memory_order_acquire))
+        if (!work_one()) __builtin_arm_yield();
 }
 
 void core::wake_compiler() {
@@ -1164,13 +1206,19 @@ void core::scan_out() {
     shown_surface = s;
     const u32 width = std::min(s.width, DISPLAY_WIDTH), height = std::min(s.height, DISPLAY_HEIGHT);
     const u64 base = s.address & (RAM_SIZE - 1);
-    for (u32 y = 0; y < height; ++y)
-        for (u32 x = 0; x < width; ++x) {
-            const u64 at = base + 4ull * XENOS::tiled_offset_2d(s.x + x, s.y + y, s.pitch, 2);
-            if (at + 4 > RAM_SIZE) continue;
-            const u8 *p = ram + at;
-            out[static_cast<size_t>(y) * DISPLAY_WIDTH + x] = 0xff000000u | u32{p[2]} << 16 | u32{p[1]} << 8 | p[0];
-        }
+    const auto rows = [this, out, base, width, s](u32 from, u32 to) {
+        for (u32 y = from; y < to; ++y)
+            for (u32 x = 0; x < width; ++x) {
+                const u64 at = base + 4ull * XENOS::tiled_offset_2d(s.x + x, s.y + y, s.pitch, 2);
+                if (at + 4 > RAM_SIZE) continue;
+                const u8 *p = ram + at;
+                out[static_cast<size_t>(y) * DISPLAY_WIDTH + x] = 0xff000000u | u32{p[2]} << 16 | u32{p[1]} << 8 | p[0];
+            }
+    };
+    // In bands of 48 rows, for the idle CPU workers to share (run_shared).
+    std::vector<std::function<void()>> bands;
+    for (u32 y = 0; y < height; y += 48) bands.push_back([rows, y, height] { rows(y, std::min(y + 48, height)); });
+    run_shared(std::move(bands));
 }
 
 u32 core::step_master(u32 cycles) {

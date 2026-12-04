@@ -250,7 +250,7 @@ void wake_worker(void *, unsigned index) {
 
 void prepare_workers() {
     // For the threaded mode, and for the JIT's async compiles (the workers take its queue).
-    const bool jit_async = std::getenv("XBOX360_JIT") && !std::getenv("XBOX360_JIT_SYNC");
+    const bool jit_async = !std::getenv("XBOX360_NO_JIT") && !std::getenv("XBOX360_NO_CI") && !std::getenv("XBOX360_JIT_SYNC");
     if ((!std::getenv("XBOX360_THREADED") && !jit_async) || !set_vcpu_count(WORKERS + 1)) return;
     for (auto &v : workers.vcpu_of) v.store(0);
     for (unsigned k = 1; k <= WORKERS; ++k)

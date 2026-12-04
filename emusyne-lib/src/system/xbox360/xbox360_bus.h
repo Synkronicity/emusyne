@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <thread>
+#include <functional>
 #include <mutex>
 #include <atomic>
 #include <cstdlib>
@@ -133,6 +134,18 @@ struct core final : jsm_system {
     bool ensure_workers();
     // A compile was queued: wake a worker that may take it.
     void wake_compiler();
+    // Work any idle CPU worker may take (X360_PPC_JIT_DESIGN.md section 6.1): the machine's own
+    // (GPU work now: the scan-out's row bands), taken before the JIT's compiles. run_shared hands
+    // jobs out, wakes every worker, works on them itself and returns when all are done: the
+    // results are the same as on one thread, only sooner.
+    struct machine_work {
+        std::mutex lock;
+        std::vector<std::function<void()>> jobs;
+        std::atomic<u32> waiting{0}, unfinished{0};
+    } work;
+    bool work_one();
+    void run_shared(std::vector<std::function<void()>> &&jobs);
+    void wake_workers();
     bool store_conditional(PPC::core &who, u64 ea, u32 size, u64 expected, u64 value, bool &stored);
     std::recursive_mutex machine_mutex;
     struct machine_guard {

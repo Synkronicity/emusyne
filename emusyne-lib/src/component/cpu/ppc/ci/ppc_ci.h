@@ -131,7 +131,7 @@ struct counters {
         pc64_exits{}, chain_instructions{}, interpreted{}, invalidated_blocks{}, contexts{}, window_maps{},
         slow_accesses{}, slow_outside{}, slow_refused{}, io_rebuilds{}, io_cells{}, native_blocks{},
         native_instructions_compiled{}, native_refused{}, native_window_maps{}, native_slow{}, native_queued{},
-        native_stale{}, native_published{}, guard_exits{}, guard_arms{};
+        native_stale{}, native_published{}, guard_exits{}, fp_off_entries{};
     // Where native code stopped short, by the instruction's mnemonic (what to emit next).
     std::unordered_map<std::string, u64> native_ends;
     // Slow accesses by guest page (the first few hundred pages seen), to find what they are.
@@ -226,8 +226,8 @@ struct engine {
     void adopt();
     void note_compiled(block *b, std::unique_ptr<jit::native_block> nb, u32 ended_at);
     bool native_fault(u32 linear, bool write, bool outside, const u64 *gprs, u64 pc);
-    // The calling thread's guard pages armed as its core's state wants them (section 3).
-    void sync_guards(const core &c);
+    // A chain entered with x22 the run-state context the core's state wants (section 3).
+    void enter(core &c, run_state &home, handler h, const cell *cells);
     // A block run once as the CI's (a guard stopped its native code).
     void run_ci_once(core &c, run_state &rs, block *b);
     u64 step(core &c, run_state &rs);
