@@ -19,16 +19,25 @@ namespace {
 struct reader {
     const u8 *data;
     u64 pos, end;
+    // The bytes there to read (the limit may later shrink inside them).
+    u64 bytes;
     bool over = false;
+
+    reader(const u8 *d, u64 from, u64 to) : data(d), pos(from), end(to), bytes((to + 7) >> 3) {}
 
     // The next 32 bits, left-aligned, zeros past the limit (not consumed).
     u32 peek32() const {
-        u64 v = 0;
         const u64 byte = pos >> 3;
-        const u64 last = (end + 7) >> 3;
-        for (u32 i = 0; i < 5; ++i) v = (v << 8) | (byte + i < last ? data[byte + i] : 0);
-        v = (v << (pos & 7)) >> 8; // 32 bits at the top of the low 40 bits
-        u32 r = static_cast<u32>(v);
+        u32 r;
+        if (byte + 8 <= bytes) {
+            u64 v;
+            std::memcpy(&v, data + byte, 8);
+            r = static_cast<u32>((__builtin_bswap64(v) << (pos & 7)) >> 32);
+        } else {
+            u64 v = 0;
+            for (u32 i = 0; i < 5; ++i) v = (v << 8) | (byte + i < bytes ? data[byte + i] : 0);
+            r = static_cast<u32>((v << (pos & 7)) >> 8); // 32 bits at the top of the low 40 bits
+        }
         if (pos + 32 > end) {
             const u64 have = end > pos ? end - pos : 0;
             r = have ? r & ~(0xFFFFFFFFu >> have) : 0;
@@ -55,12 +64,16 @@ struct reader {
 
 // A codebook: its codes left-aligned in 32 bits, in code order (each the last plus 2^(32 - the
 // last one's length)), with their symbols; a lookup finds the last code not above the next 32
-// bits. Every book here fills its tree, so that code is the one there.
+// bits. Every book here fills its tree, so that code is the one there. Codes of up to FAST bits
+// are looked up at once by the next FAST bits.
 struct codebook {
+    static constexpr u32 FAST = 10;
     u32 count{};
     u32 code[272]{};
     u16 symbol[272]{};
     u8 length[272]{};
+    u16 fast_symbol[1u << FAST]{};
+    u8 fast_length[1u << FAST]{}; // 0: a longer code
     bool complete{};
 
     codebook(const tables::code *c, u32 n) : count(n) {
@@ -69,6 +82,13 @@ struct codebook {
             code[i] = static_cast<u32>(next);
             symbol[i] = c[i].symbol;
             length[i] = c[i].length;
+            if (c[i].length <= FAST) {
+                const u32 at = static_cast<u32>(next >> (32 - FAST)), span = 1u << (FAST - c[i].length);
+                for (u32 k = 0; k < span; ++k) {
+                    fast_symbol[at + k] = c[i].symbol;
+                    fast_length[at + k] = c[i].length;
+                }
+            }
             next += 1ull << (32 - c[i].length);
         }
         complete = next == (1ull << 32);
@@ -76,6 +96,10 @@ struct codebook {
     // The symbol, or -1 past the end.
     i32 read(reader &r) const {
         const u32 v = r.peek32();
+        if (const u32 len = fast_length[v >> (32 - FAST)]) {
+            r.skip(len);
+            return r.over ? -1 : fast_symbol[v >> (32 - FAST)];
+        }
         u32 lo = 0, hi = count; // the last code <= v is in [lo, hi)
         while (hi - lo > 1) {
             const u32 mid = (lo + hi) / 2;
@@ -216,6 +240,36 @@ void stream::clear() {
     for (channel &c : ch) c = channel{};
 }
 
+void stream::save(carry &out) const {
+    std::memset(&out, 0, sizeof out);
+    for (u32 c = 0; c < channels; ++c) {
+        const channel &from = ch[c];
+        auto &to = out.ch[c];
+        std::memcpy(to.line, from.line, sizeof to.line);
+        std::memcpy(to.tail, from.tail, sizeof(float) * from.tail_length);
+        to.tail_length = from.tail_length;
+        std::memcpy(to.saved, from.saved, sizeof to.saved);
+        to.newest = from.newest;
+        to.sent_size = from.sent_size;
+        to.step = from.step;
+    }
+}
+
+void stream::load(const carry &in) {
+    clear();
+    for (u32 c = 0; c < channels; ++c) {
+        channel &to = ch[c];
+        const auto &from = in.ch[c];
+        std::memcpy(to.line, from.line, sizeof from.line);
+        std::memcpy(to.tail, from.tail, sizeof from.tail);
+        to.tail_length = from.tail_length;
+        std::memcpy(to.saved, from.saved, sizeof from.saved);
+        to.newest = from.newest;
+        to.sent_size = from.sent_size;
+        to.step = from.step;
+    }
+}
+
 bool stream::decode(const u8 *data, u64 first, u64 available, float out[2][FRAME_SAMPLES], u32 &length, bool &more,
                     char *why, size_t why_size) {
     std::memset(out, 0, sizeof(float) * 2 * FRAME_SAMPLES);
@@ -227,7 +281,7 @@ bool stream::decode(const u8 *data, u64 first, u64 available, float out[2][FRAME
         return fail(why, why_size, what);
     };
     if (available < 15) return broken("fewer than 15 bits: no frame length");
-    reader r{data, first, first + available};
+    reader r(data, first, first + available);
     length = r.bits(15);
     if (length < 16 || length > available) return broken("the frame's length is past its data");
     r.end = first + length;
@@ -539,21 +593,16 @@ bool stream::decode(const u8 *data, u64 first, u64 available, float out[2][FRAME
             const i32 N = static_cast<i32>(len), P = static_cast<i32>(c.tail_length), W = std::min(N, P);
             const i32 o = static_cast<i32>(offset);
             const float *rise = transforms[size_index(static_cast<u32>(W))].window;
-            for (i32 time = o - P / 2; time < o + N / 2; ++time) {
-                float v = 0;
-                if (time < o + W / 2) {
-                    const float tail = time < o + P / 2 ? c.tail[time - (o - P / 2)] : 0;
-                    v += time < o - W / 2 ? tail : tail * rise[W - 1 - (time - (o - W / 2))];
-                }
-                if (time >= o - W / 2) {
-                    // y[n] for n = time - (offset - N/2) < N: u[n + N/2] for n < N/2, else
-                    // -u[3N/2 - 1 - n].
-                    const i32 n = time - (o - N / 2);
-                    const float head = n < N / 2 ? u[n + N / 2] : -u[3 * N / 2 - 1 - n];
-                    v += time < o + W / 2 ? head * rise[time - (o - W / 2)] : head;
-                }
-                c.line[time + 256] = v;
-            }
+            // y[n] for n = time - (offset - N/2) < N: u[n + N/2] for n < N/2, else
+            // -u[3N/2 - 1 - n]; so u[time - o + N] before `offset`, -u[o + N - 1 - time] after.
+            float *line = c.line + 256;
+            auto tail = [&](i32 time) { return c.tail[time - o + P / 2]; };
+            for (i32 time = o - P / 2; time < o - W / 2; ++time) line[time] = tail(time);
+            for (i32 time = o - W / 2, k = 0; time < o; ++time, ++k)
+                line[time] = tail(time) * rise[W - 1 - k] + u[time - o + N] * rise[k];
+            for (i32 time = o, k = W / 2; time < o + W / 2; ++time, ++k)
+                line[time] = tail(time) * rise[W - 1 - k] - u[o + N - 1 - time] * rise[k];
+            for (i32 time = o + W / 2; time < o + N / 2; ++time) line[time] = -u[o + N - 1 - time];
             // The new tail: y[N .. 2N), -u[3N/2 - 1 - n] for n < 3N/2, else -u[n - 3N/2].
             for (i32 j = 0; j < N; ++j) {
                 const i32 n = N + j;
@@ -581,6 +630,9 @@ bool stream::decode(const u8 *data, u64 first, u64 available, float out[2][FRAME
     for (u32 c = 0; c < channels; ++c) {
         std::memcpy(out[c], ch[c].line, sizeof(float) * FRAME_SAMPLES);
         std::memmove(ch[c].line, ch[c].line + FRAME_SAMPLES, sizeof(float) * FRAME_SAMPLES / 2);
+        // Those the next frame's first block writes over (its overlap with the last block's
+        // tail), never read: zeroed, so that the state carried is the same for the same history.
+        std::fill(ch[c].line + FRAME_SAMPLES / 2 - ch[c].tail_length / 2, ch[c].line + FRAME_SAMPLES, 0.0f);
     }
     return true;
 }

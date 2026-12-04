@@ -37,6 +37,23 @@ struct stream {
 
     u32 rate{}, channels{};
 
+    // What a frame leaves for the next: for each channel the samples already finished past the
+    // frame's output (its line's first 256, those the next frame overwrites zeroed), the last
+    // block's second half, and the scale factors and step a later frame may still read. A fixed
+    // layout, unused parts zero, so equal states are equal bytes (the cache hashes them).
+    struct carry {
+        struct channel_carry {
+            float line[FRAME_SAMPLES / 2];
+            float tail[FRAME_SAMPLES];
+            u32 tail_length;
+            i32 saved[2][MAX_BANDS];
+            u32 newest, sent_size;
+            i32 step;
+        } ch[2];
+    };
+    void save(carry &out) const;
+    void load(const carry &in);
+
     // Per block size (512, 256, 128 samples): its scale factor bands' edges in coefficients, and
     // for each band the band of each other size holding its centre (scale factors carried over).
     struct layout {

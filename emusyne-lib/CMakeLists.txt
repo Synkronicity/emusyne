@@ -399,6 +399,8 @@ set(SOURCE_LIST
         "src/component/audio/xma/xma_frame.cpp"
         "src/component/audio/xma/xma_tables.h"
         "src/component/audio/xma/xma_tables.cpp"
+        "src/component/audio/xma/xma_cache.h"
+        "src/component/audio/xma/xma_cache.cpp"
         "src/system/xbox360/xbox360_ethernet.h"
         "src/system/xbox360/xbox360_ethernet.cpp"
         "src/system/xbox360/xbox360_sfcx.cpp"

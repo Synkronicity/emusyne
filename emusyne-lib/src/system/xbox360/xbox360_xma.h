@@ -26,8 +26,11 @@
 // context's work buffer as the hardware may.
 #include <array>
 #include <cstddef>
+#include <functional>
 #include <memory>
+#include <vector>
 
+#include "component/audio/xma/xma_cache.h"
 #include "component/audio/xma/xma_frame.h"
 #include "helpers/int.h"
 
@@ -43,18 +46,36 @@ struct xma_decoder {
     void stop(u32 word, u32 bits, bool clear);
 
     // Every running context served: as many frames decoded and subframes written as its input and
-    // its output ring's room allow. `ram` is physical memory (guest byte order).
+    // its output ring's room allow. `ram` is physical memory (guest byte order). The contexts are
+    // served apart, each reading RAM as it was before the service, on `run_jobs` where there are
+    // several; their writes then land in context order, so the bytes never depend on threads.
     void service(u8 *ram, u64 ram_size, u32 context_array, u64 now = 0);
+    // Hands jobs to the machine's workers and returns when all are done (core::run_shared);
+    // unset, the contexts are served on the calling thread.
+    std::function<void(std::vector<std::function<void()>> &&)> run_jobs;
     void reset();
 
     // XBOX360_XMA_TRACE: kicks, stops, frames and their troubles; XBOX360_XMA_DUMP=dir: each input
     // buffer as first decoded from, as dir/ctxNNN_ADDRESS_RATE_CHANNELS.xma (raw packets).
     bool trace{};
     const char *dump_dir{};
-    u64 frames{}, broken{}, subframes{};
+    u64 frames{}, broken{}, subframes{}, hits{};
+
+    // Frames decoded before (xma_cache.h): up to XBOX360_XMA_CACHE_MB megabytes (128), kept
+    // across resets. XBOX360_XMA_CACHE_TRACE prints its counts each second of machine time.
+    std::unique_ptr<::XMA::cache> frame_cache;
+    bool cache_trace{};
+    u64 cache_printed{};
+    // The test's planted fault (xma_tests.cpp): frames keyed by where they lie, not by their bits,
+    // which serves old samples when a buffer is rewritten in place. Never set otherwise.
+    bool planted_stale_key{};
     // The machine time of the service under way (for the trace).
     u64 now{};
 
+    struct staged_block {
+        u64 address;
+        u8 bytes[256];
+    };
     struct context {
         ::XMA::stream stream;
         u32 rate{}, channels{};
@@ -67,6 +88,13 @@ struct xma_decoder {
         bool left{};
         u32 left_offset{}, left_current{};
         u64 traced{};
+        // The identity of the decoder's state (xma_cache.h), and a kept frame's state not yet
+        // loaded into the decoder (only a decode needs it).
+        ::XMA::key128 state_id{};
+        std::shared_ptr<const ::XMA::cache::entry> deferred;
+        // This service's counts and output-ring writes, gathered after it.
+        u64 frames{}, broken{}, subframes{}, hits{};
+        std::vector<staged_block> staged;
         u32 dumped_address{};
     };
     std::array<std::unique_ptr<context>, CONTEXTS> contexts;

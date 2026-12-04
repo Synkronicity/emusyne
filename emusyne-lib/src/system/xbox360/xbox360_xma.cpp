@@ -34,6 +34,13 @@ struct input {
     const u8 *data;
     u32 packets;
     u32 bit(u64 pos) const { return (data[pos >> 3] >> (7 - (pos & 7))) & 1; }
+    // n bits (1-25) from bit pos, which with them lie inside the buffer.
+    u32 bits(u64 pos, u32 n) const {
+        const u64 byte = pos >> 3, size = u64(packets) * xma_decoder::PACKET_BYTES;
+        u32 w = 0;
+        for (u32 i = 0; i < 4; ++i) w = (w << 8) | (byte + i < size ? data[byte + i] : 0);
+        return (w << (pos & 7)) >> (32 - n);
+    }
     // Where the packet's first frame begins (bits into the buffer), or ~0 where none begins in it.
     u32 first_frame(u32 packet) const {
         const u8 *h = data + u64(packet) * xma_decoder::PACKET_BYTES;
@@ -71,9 +78,19 @@ struct gatherer {
                 continue;
             }
             const u32 take = static_cast<u32>(std::min<u64>(n, end - pos));
-            for (u32 i = 0; i < take; ++i, ++dst_bit)
-                if (in.bit(pos + i)) dst[dst_bit >> 3] |= static_cast<u8>(0x80 >> (dst_bit & 7));
-                else dst[dst_bit >> 3] &= static_cast<u8>(~(0x80 >> (dst_bit & 7)));
+            // 25 bits at a time, ORed in: `dst` starts zeroed, and its 4 bytes past the frame's
+            // last are there to spare.
+            for (u32 done = 0; done < take;) {
+                const u32 k = std::min(take - done, 25u);
+                const u32 v = in.bits(pos + done, k) << (32 - k) >> (dst_bit & 7);
+                u8 *d = dst + (dst_bit >> 3);
+                d[0] |= static_cast<u8>(v >> 24);
+                d[1] |= static_cast<u8>(v >> 16);
+                d[2] |= static_cast<u8>(v >> 8);
+                d[3] |= static_cast<u8>(v);
+                dst_bit += k;
+                done += k;
+            }
             pos += take;
             n -= take;
         }
@@ -88,9 +105,17 @@ const u32 RATES[4] = {24000, 32000, 44100, 48000};
 void xma_decoder::reset() {
     running = {};
     for (auto &c : contexts) c.reset();
-    frames = broken = subframes = 0;
+    frames = broken = subframes = hits = 0;
     trace = std::getenv("XBOX360_XMA_TRACE") != nullptr;
     dump_dir = std::getenv("XBOX360_XMA_DUMP");
+    cache_trace = std::getenv("XBOX360_XMA_CACHE_TRACE") != nullptr;
+    // The decoded frames are kept across resets: they are keyed by content, not by place.
+    if (!frame_cache) {
+        size_t limit = size_t{128} << 20;
+        if (const char *mb = std::getenv("XBOX360_XMA_CACHE_MB")) limit = size_t{std::strtoull(mb, nullptr, 10)} << 20;
+        frame_cache = std::make_unique<::XMA::cache>(limit);
+    }
+    cache_printed = 0;
 }
 
 void xma_decoder::kick(u32 word, u32 bits) {
@@ -110,6 +135,13 @@ void xma_decoder::stop(u32 word, u32 bits, bool clear) {
 
 void xma_decoder::service(u8 *ram, u64 ram_size, u32 context_array, u64 at_time) {
     now = at_time;
+    // The running contexts in order, their words read.
+    struct job {
+        u32 index;
+        u64 at;
+        u32 w[16], before[16];
+    };
+    std::vector<job> jobs;
     for (u32 word = 0; word < running.size(); ++word) {
         for (u32 bits = running[word]; bits; bits &= bits - 1) {
             const u32 index = word * 32 + static_cast<u32>(__builtin_ctz(bits));
@@ -118,24 +150,59 @@ void xma_decoder::service(u8 *ram, u64 ram_size, u32 context_array, u64 at_time)
                 report_unmodelled("xbox360 XMA decoder", "a running context outside RAM: not served", at);
                 continue;
             }
-            u32 w[16];
-            for (u32 i = 0; i < 16; ++i) w[i] = be32(ram + at + 4 * i);
-            u32 before[16];
-            std::memcpy(before, w, sizeof w);
-            serve(index, w, ram, ram_size);
-            // Where the decoder left the stream, to know it again next time.
-            context &c = *contexts[index];
-            c.left = true;
-            c.left_offset = field(w[2], 0, 26);
-            c.left_current = field(w[4], 31, 1);
-            for (u32 i = 0; i < 16; ++i)
-                if (w[i] != before[i]) put_be32(ram + at + 4 * i, w[i]);
+            job &j = jobs.emplace_back();
+            j.index = index;
+            j.at = at;
+            for (u32 i = 0; i < 16; ++i) j.w[i] = be32(ram + at + 4 * i);
+            std::memcpy(j.before, j.w, sizeof j.w);
+            if (!contexts[index]) contexts[index] = std::make_unique<context>();
         }
+    }
+    // Each served on its own, reading RAM as it was before any of them (their writes held), on
+    // the workers where several run: the same bytes in any order. Traced or dumping: in order.
+    auto serve_one = [&](job &j) { serve(j.index, j.w, ram, ram_size); };
+    if (run_jobs && jobs.size() > 1 && !trace && !dump_dir) {
+        std::vector<std::function<void()>> work;
+        const size_t groups = std::min<size_t>(jobs.size(), 12);
+        for (size_t g = 0; g < groups; ++g)
+            work.push_back([&, g] {
+                for (size_t k = g; k < jobs.size(); k += groups) serve_one(jobs[k]);
+            });
+        run_jobs(std::move(work));
+    } else {
+        for (job &j : jobs) serve_one(j);
+    }
+    // Their writes, in context order: the output rings, then the contexts' words.
+    for (job &j : jobs) {
+        context &c = *contexts[j.index];
+        for (const staged_block &b : c.staged) std::memcpy(ram + b.address, b.bytes, sizeof b.bytes);
+        c.staged.clear();
+        frames += c.frames;
+        broken += c.broken;
+        subframes += c.subframes;
+        hits += c.hits;
+        c.frames = c.broken = c.subframes = c.hits = 0;
+        // Where the decoder left the stream, to know it again next time.
+        c.left = true;
+        c.left_offset = field(j.w[2], 0, 26);
+        c.left_current = field(j.w[4], 31, 1);
+        for (u32 i = 0; i < 16; ++i)
+            if (j.w[i] != j.before[i]) put_be32(ram + j.at + 4 * i, j.w[i]);
+    }
+    if (cache_trace && frame_cache && now - cache_printed >= 3'200'000'000ull) {
+        cache_printed = now;
+        const ::XMA::cache::counts k = frame_cache->stats();
+        std::fprintf(stderr,
+                     "[xma cache] %llu: lookups %llu, hits %llu, misses %llu, inserts %llu, evictions %llu, %llu entries, %llu KB of %llu\n",
+                     static_cast<unsigned long long>(now), static_cast<unsigned long long>(k.lookups),
+                     static_cast<unsigned long long>(k.hits), static_cast<unsigned long long>(k.misses),
+                     static_cast<unsigned long long>(k.inserts), static_cast<unsigned long long>(k.evictions),
+                     static_cast<unsigned long long>(k.entries), static_cast<unsigned long long>(k.bytes >> 10),
+                     static_cast<unsigned long long>(frame_cache->limit >> 10));
     }
 }
 
 void xma_decoder::serve(u32 index, u32 w[16], u8 *ram, u64 ram_size) {
-    if (!contexts[index]) contexts[index] = std::make_unique<context>();
     context &c = *contexts[index];
     const u32 rate = RATES[field(w[1], 27, 2)], channels = field(w[1], 29, 1) + 1;
     if (!c.configured || c.rate != rate || c.channels != channels) {
@@ -145,6 +212,8 @@ void xma_decoder::serve(u32 index, u32 w[16], u8 *ram, u64 ram_size) {
         c.configured = true;
         c.pending = 0;
         c.left = false;
+        c.state_id = ::XMA::CLEAR_STATE;
+        c.deferred.reset();
     }
     // The stream picks up where the decoder left it, or starts again: the guest moved the read
     // offset or the current buffer (a new sound, a seek), so the overlap and any subframes not
@@ -152,6 +221,8 @@ void xma_decoder::serve(u32 index, u32 w[16], u8 *ram, u64 ram_size) {
     // lock or clear does not lose it: the dashboard clears its context between frames.)
     if (c.left && (field(w[2], 0, 26) != c.left_offset || field(w[4], 31, 1) != c.left_current)) {
         c.stream.clear();
+        c.state_id = ::XMA::CLEAR_STATE;
+        c.deferred.reset();
         c.pending = 0;
     }
     if (trace) {
@@ -190,10 +261,14 @@ void xma_decoder::serve(u32 index, u32 w[16], u8 *ram, u64 ram_size) {
             return;
         }
         const u8 *from = c.pcm + c.next_subframe * ::XMA::SUBFRAME_SAMPLES * 2 * channels;
-        for (u32 b = 0; b < channels; ++b) std::memcpy(ram + out + u64((write + b) % blocks) * 256, from + b * 256, 256);
+        for (u32 b = 0; b < channels; ++b) {
+            staged_block &sb = c.staged.emplace_back();
+            sb.address = out + u64((write + b) % blocks) * 256;
+            std::memcpy(sb.bytes, from + b * 256, 256);
+        }
         const u32 written = (write + channels) % blocks;
         set_field(w[0], 27, 5, written);
-        ++subframes;
+        ++c.subframes;
         ++c.next_subframe;
         --c.pending;
         // The ring full: the output buffer no longer valid until the guest says so again.
@@ -264,33 +339,70 @@ bool xma_decoder::next_frame(u32 index, context &c, u32 w[16], u8 *ram, u64 ram_
         }
         if (length < 16 || !g.gather(bits, got, length - 15)) {
             report_unmodelled("xbox360 XMA decoder", "a frame shorter than its header or past its buffer: the buffer passed over");
-            ++broken;
+            ++c.broken;
             done_with_buffer();
             continue;
         }
-        float pcm[2][::XMA::FRAME_SAMPLES];
-        u32 decoded_length;
-        bool more;
-        char why[160];
-        if (c.stream.decode(bits, 0, length, pcm, decoded_length, more, why, sizeof why)) {
-            ++frames;
-        } else {
-            ++broken;
-            report_unmodelled("xbox360 XMA decoder", "a broken frame: a frame of silence written");
-            if (trace) std::fprintf(stderr, "[xma] context %u: frame at bit %llu broken: %s\n", index,
-                                    static_cast<unsigned long long>(start), why);
-            // Where the next begins, by the frame's last bit.
-            more = (bits[(length - 1) >> 3] >> (7 - ((length - 1) & 7))) & 1;
-        }
-        // To 16-bit big-endian, interleaved, clamped (rounded to the nearest: inferred).
-        for (u32 i = 0; i < ::XMA::FRAME_SAMPLES; ++i)
-            for (u32 ch = 0; ch < c.channels; ++ch) {
-                const float v = std::fmax(-1.0f, std::fmin(1.0f, pcm[ch][i])) * 32767.0f;
-                const i32 s = static_cast<i32>(std::lrintf(v));
-                u8 *p = c.pcm + (i * c.channels + ch) * 2;
-                p[0] = static_cast<u8>(s >> 8);
-                p[1] = static_cast<u8>(s);
+        // Its last bit: whether another frame follows in this packet.
+        bool more = (bits[(length - 1) >> 3] >> (7 - ((length - 1) & 7))) & 1;
+        const u32 bytes = ::XMA::FRAME_SAMPLES * 2 * c.channels;
+        // Decoded before from the same state: the same samples and state, kept (xma_cache.h).
+        // The test's planted fault keys by place instead of content.
+        ::XMA::key128 key{};
+        std::shared_ptr<const ::XMA::cache::entry> kept;
+        if (frame_cache) {
+            if (planted_stale_key) {
+                const u64 place[3] = {address, start, u64(c.rate) << 8 | c.channels};
+                key = ::XMA::frame_key(reinterpret_cast<const u8 *>(place), 8 * sizeof place, c.rate, c.channels, c.state_id);
+            } else {
+                key = ::XMA::frame_key(bits, length, c.rate, c.channels, c.state_id);
             }
+            kept = frame_cache->find(key);
+        }
+        if (kept) {
+            std::memcpy(c.pcm, kept->samples.data(), bytes);
+            c.state_id = kept->state_id;
+            c.deferred = kept; // loaded into the decoder only if a later frame must be decoded
+            ++c.frames;
+            ++c.hits;
+        } else {
+            if (c.deferred) {
+                c.stream.load(c.deferred->state);
+                c.deferred.reset();
+            }
+            float pcm[2][::XMA::FRAME_SAMPLES];
+            u32 decoded_length;
+            char why[160];
+            const bool ok = c.stream.decode(bits, 0, length, pcm, decoded_length, more, why, sizeof why);
+            if (ok) {
+                ++c.frames;
+            } else {
+                ++c.broken;
+                report_unmodelled("xbox360 XMA decoder", "a broken frame: a frame of silence written");
+                if (trace) std::fprintf(stderr, "[xma] context %u: frame at bit %llu broken: %s\n", index,
+                                        static_cast<unsigned long long>(start), why);
+                more = (bits[(length - 1) >> 3] >> (7 - ((length - 1) & 7))) & 1;
+            }
+            // To 16-bit big-endian, interleaved, clamped (rounded to the nearest: inferred).
+            for (u32 i = 0; i < ::XMA::FRAME_SAMPLES; ++i)
+                for (u32 ch = 0; ch < c.channels; ++ch) {
+                    const float v = std::fmax(-1.0f, std::fmin(1.0f, pcm[ch][i])) * 32767.0f;
+                    const i32 s = static_cast<i32>(std::lrintf(v));
+                    u8 *p = c.pcm + (i * c.channels + ch) * 2;
+                    p[0] = static_cast<u8>(s >> 8);
+                    p[1] = static_cast<u8>(s);
+                }
+            if (!ok) {
+                c.state_id = ::XMA::CLEAR_STATE; // the decoder cleared itself
+            } else if (frame_cache) {
+                auto e = std::make_shared<::XMA::cache::entry>();
+                e->samples.assign(c.pcm, c.pcm + bytes);
+                c.stream.save(e->state);
+                e->state_id = ::XMA::state_key(e->state);
+                c.state_id = e->state_id;
+                frame_cache->insert(key, std::move(e));
+            }
+        }
         c.pending = 4;
         c.next_subframe = 0;
         if (trace)

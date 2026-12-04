@@ -182,6 +182,7 @@ void core::reset() {
     ethernet.reset();
     xma.reset();
     xmad.reset();
+    xmad.run_jobs = [this](std::vector<std::function<void()>> &&jobs) { run_shared(std::move(jobs)); };
     xenos_gpu.reset();
     smc.reset();
     sfcx.reset(nand.size());

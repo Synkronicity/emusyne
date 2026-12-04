@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <thread>
 #include <vector>
 
 #include "component/audio/xma/xma_frame.h"
@@ -378,8 +380,11 @@ int main() {
         writer f0 = build_frame(1, {512}, {{{mono}}}, step6, false, true);
         // Its trailing bit 0: a frame that runs into a later packet is followed by that packet's
         // first all the same.
-        writer f1 = build_frame(1, {512}, {{{{}}}}, step6, false, false, 16250);
-        writer f2 = build_frame(1, {512}, {{{{}}}}, step6, false, false);
+        const std::vector<coef> middle = {{0, 1}, {4, static_cast<i32>(coef0_level[2])}, {70, -110}, {450, 60}};
+        writer f1 = build_frame(1, {512}, {{{middle}}}, step6, false, false, 16250);
+        // The last frame with coefficients of its own (the cache tests rewrite one of its bits).
+        const std::vector<coef> last = {{0, 2}, {4, static_cast<i32>(coef0_level[2])}, {40, 120}, {300, -90}};
+        writer f2 = build_frame(1, {512}, {{{last}}}, step6, false, false);
         std::vector<u8> stream_bits;
         for (const writer *w : {&f0, &f1, &f2}) stream_bits.insert(stream_bits.end(), w->bits.begin(), w->bits.end());
         const u32 data_bits = 2048 * 8 - 32;
@@ -476,6 +481,131 @@ int main() {
             one_frame_ring(m, again, true);
             check(std::equal(again.begin() + 512, again.begin() + 1024, expect.begin()),
                   "planted fault caught: a moved read offset starts the stream again");
+        }
+
+        // The cache (xma_cache.h): the stream played again comes from it, the same bytes.
+        auto play = [&](XBOX360::xma_decoder &d) {
+            put(0, 2 | (1u << 20) | (16u << 22));
+            put(1, (3u << 27) | (1u << 31));
+            put(2, 0);
+            put(4, 0);
+            put(9, 0);
+            std::memset(ram.data() + out, 0, 16 * 256);
+            d.kick(0, 1);
+            d.service(ram.data(), ram.size(), ctx);
+            d.stop(0, 1, true);
+            return std::vector<u8>(ram.begin() + out, ram.begin() + out + 12 * 256);
+        };
+        // A stream bit's place in the packets.
+        auto flip = [&](size_t stream_bit) {
+            const size_t p = stream_bit / data_bits, within = stream_bit % data_bits;
+            ram[in0 + p * 2048 + 4 + within / 8] ^= static_cast<u8>(0x80 >> (within % 8));
+        };
+        // The bit that flips the last frame's first coefficient's sign.
+        std::vector<coef> flipped_last = last;
+        flipped_last[0].value = -flipped_last[0].value;
+        const writer f2_flipped = build_frame(1, {512}, {{{flipped_last}}}, step6, false, false);
+        size_t sign = 0;
+        while (sign < f2.size() && f2.bits[sign] == f2_flipped.bits[sign]) ++sign;
+        const size_t sign_bit = f0.size() + f1.size() + sign;
+        {
+            XBOX360::xma_decoder z;
+            z.reset();
+            const std::vector<u8> first = play(z);
+            const u64 hits_before = z.hits;
+            const std::vector<u8> again = play(z);
+            check(z.hits - hits_before == 3 && first == again, "cache: a stream played again comes from the cache, the same bytes");
+            // Rewritten in place: the first two frames still kept, the last decoded afresh from the
+            // state the second left (loaded from the cache), as a decoder with no history gives it.
+            flip(sign_bit);
+            const u64 hits_mid = z.hits;
+            const std::vector<u8> rewritten = play(z);
+            XBOX360::xma_decoder fresh;
+            fresh.reset();
+            const std::vector<u8> truth = play(fresh);
+            check(z.hits - hits_mid == 2, "cache: a rewritten frame is not taken from the cache; the two before it are");
+            check(rewritten == truth && rewritten != again, "cache: a buffer rewritten in place decodes as a fresh decoder does");
+            flip(sign_bit);
+
+            // The same frames from another state: started at the second frame, whose kept entry
+            // was decoded after the first. Not taken from the cache: as a fresh decoder gives it.
+            auto play_from_second = [&](XBOX360::xma_decoder &d) {
+                put(0, 2 | (1u << 20) | (16u << 22));
+                put(1, (3u << 27) | (1u << 31));
+                put(2, static_cast<u32>(32 + f0.size()));
+                put(4, 0);
+                put(9, 0);
+                std::memset(ram.data() + out, 0, 16 * 256);
+                d.kick(0, 1);
+                d.service(ram.data(), ram.size(), ctx);
+                d.stop(0, 1, true);
+                return std::vector<u8>(ram.begin() + out, ram.begin() + out + 8 * 256);
+            };
+            const u64 hits_second = z.hits;
+            const std::vector<u8> from_second = play_from_second(z);
+            XBOX360::xma_decoder fresh2;
+            fresh2.reset();
+            check(z.hits == hits_second && from_second == play_from_second(fresh2),
+                  "cache: the same frames after another state are decoded afresh");
+
+            // The planted fault: keyed by place, the rewritten buffer serves the old samples.
+            XBOX360::xma_decoder stale;
+            stale.reset();
+            stale.planted_stale_key = true;
+            play(stale);
+            flip(sign_bit);
+            const std::vector<u8> served = play(stale);
+            // The check above, rewritten buffer against a fresh decode, catches it.
+            check(served != truth, "planted fault caught: keyed by place, the rewritten buffer is not decoded afresh");
+            check(served == again, "the planted fault serves the old samples");
+            flip(sign_bit);
+        }
+
+        // Many contexts at once, served on threads: the same bytes as one by one. Eight contexts
+        // read the one buffer, each into its own ring.
+        {
+            auto run = [&](bool threads) {
+                XBOX360::xma_decoder d;
+                d.reset();
+                if (threads)
+                    d.run_jobs = [](std::vector<std::function<void()>> &&jobs) {
+                        std::vector<std::thread> t;
+                        for (auto &j : jobs) t.emplace_back(j);
+                        for (auto &x : t) x.join();
+                    };
+                for (u32 i = 0; i < 8; ++i) {
+                    u8 *c = ram.data() + ctx + i * 64;
+                    std::memset(c, 0, 64);
+                    auto w = [&](u32 word, u32 v) {
+                        c[word * 4] = static_cast<u8>(v >> 24);
+                        c[word * 4 + 1] = static_cast<u8>(v >> 16);
+                        c[word * 4 + 2] = static_cast<u8>(v >> 8);
+                        c[word * 4 + 3] = static_cast<u8>(v);
+                    };
+                    w(0, 2 | (1u << 20) | (16u << 22));
+                    w(1, (3u << 27) | (1u << 31));
+                    w(5, in0);
+                    w(7, out + 0x10000 * (i + 1));
+                    std::memset(ram.data() + out + 0x10000 * (i + 1), 0, 16 * 256);
+                }
+                d.kick(0, 0xff);
+                d.service(ram.data(), ram.size(), ctx);
+                std::vector<u8> all(ram.begin() + ctx, ram.begin() + ctx + 8 * 64);
+                for (u32 i = 0; i < 8; ++i)
+                    all.insert(all.end(), ram.begin() + out + 0x10000 * (i + 1), ram.begin() + out + 0x10000 * (i + 1) + 16 * 256);
+                return std::pair{all, d.frames};
+            };
+            const auto serial = run(false), threaded = run(true);
+            check(serial.second == 24 && threaded.second == 24, "eight contexts: 24 frames each way");
+            check(serial.first == threaded.first, "eight contexts served on threads: the same bytes as one by one");
+            // And each ring holds the frames' own samples.
+            bool rings = true;
+            for (u32 i = 0; i < 8; ++i)
+                for (u32 k = 0; k < 3 * 512; ++k) {
+                    const u8 *p = threaded.first.data() + 8 * 64 + i * 16 * 256 + k * 2;
+                    if (static_cast<i16>((p[0] << 8) | p[1]) != expect[k]) rings = false;
+                }
+            check(rings, "eight contexts: every ring holds the stream's samples");
         }
 
         // A planted fault: packet 0's skip count sends the stream's next packet past the buffer,
