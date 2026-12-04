@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <cmath>
+#include <numeric>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,7 +29,9 @@ jsm_system *xbox360_new() {
 namespace XBOX360 {
 
 // The picture: 720p until the GPU sets its own mode.
-static constexpr u32 DISPLAY_WIDTH = 1280, DISPLAY_HEIGHT = 720;
+// The largest picture the output buffer holds (1080i/1080p's 1920x1080), and the picture before the
+// CRTC is programmed.
+static constexpr u32 MAX_PICTURE_WIDTH = 1920, MAX_PICTURE_HEIGHT = 1080, FIRST_WIDTH = 1280, FIRST_HEIGHT = 720;
 
 core::core() {
     std::snprintf(label, sizeof label, "Xbox 360");
@@ -116,14 +120,16 @@ void core::describe_io() {
     display.kind = jsm::CRT;
     display.enabled = true;
     display.fps = 60;
-    display.cur_output_width = display.pixelometry.cols.visible = display.pixelometry.cols.max_visible = DISPLAY_WIDTH;
-    display.cur_output_height = display.pixelometry.rows.visible = display.pixelometry.rows.max_visible = DISPLAY_HEIGHT;
-    display.pixelometry.outbuf_info = {DISPLAY_WIDTH, DISPLAY_HEIGHT};
+    display.cur_output_width = display.pixelometry.cols.visible = FIRST_WIDTH;
+    display.cur_output_height = display.pixelometry.rows.visible = FIRST_HEIGHT;
+    display.pixelometry.cols.max_visible = MAX_PICTURE_WIDTH;
+    display.pixelometry.rows.max_visible = MAX_PICTURE_HEIGHT;
+    display.pixelometry.outbuf_info = {MAX_PICTURE_WIDTH, MAX_PICTURE_HEIGHT};
     display.geometry.physical_aspect_ratio = {16, 9};
     display.cur_output_bpp = 32;
     for (u32 i = 0; i < 2; ++i) {
-        display.allocate_output(i, static_cast<size_t>(DISPLAY_WIDTH) * DISPLAY_HEIGHT * 4);
-        std::fill_n(static_cast<u32 *>(display.output[i]), static_cast<size_t>(DISPLAY_WIDTH) * DISPLAY_HEIGHT,
+        display.allocate_output(i, static_cast<size_t>(MAX_PICTURE_WIDTH) * MAX_PICTURE_HEIGHT * 4);
+        std::fill_n(static_cast<u32 *>(display.output[i]), static_cast<size_t>(MAX_PICTURE_WIDTH) * MAX_PICTURE_HEIGHT,
                     0xff000000u);
     }
 }
@@ -669,6 +675,7 @@ bool core::idle_parked(PPC::core &c) {
 u64 core::next_event() const {
     u64 next = (machine_cycles / CLOCK_PERIOD + 1) * CLOCK_PERIOD;
     if (xenos_gpu.cp.held()) next = std::min(next, (machine_cycles / GPU::core::WAIT_POLL + 1) * GPU::core::WAIT_POLL);
+    if (xenos_gpu.display_due > machine_cycles) next = std::min(next, xenos_gpu.display_due);
     for (const auto &c : threads)
         if (!c.suspended) next = std::min(next, ((machine_cycles >> 6) + c.regs.dec + 1) << 6);
     for (u64 at : {stop_at, hits_from, state_period ? state_next : 0, trace_at, slice_log_from, slice_log_to})
@@ -764,9 +771,17 @@ void core::run_cpu(u64 budget) {
             hook_controller_security();
             hook_hdd_security();
             hook_disc_media_check();
-            // A command processor ring held by a WAIT_REG_MEM tries again.
+            // A command processor ring held by a WAIT_REG_MEM tries again (and the display's events).
             char why[200];
             if (!xenos_gpu.tick(machine_cycles, why, sizeof why)) {
+                cpu().stop("%s", why);
+                break;
+            }
+        }
+        // The display's vertical blank and line compare, at the slice's end after they fall.
+        if (machine_cycles >= xenos_gpu.display_due) {
+            char why[200];
+            if (!xenos_gpu.display_events(machine_cycles, why, sizeof why)) {
                 cpu().stop("%s", why);
                 break;
             }
@@ -1179,46 +1194,164 @@ u32 core::finish_frame() {
 // The picture: the scan-out's primary surface as its registers stand at the frame's end. Its pixels
 // are 32 bits, B, G, R, A in memory, tiled in 32x32 blocks as the GPU's 2D textures are (libxenon's
 // console writes its framebuffer so: console.c console_pset32, used as documentation; its layout is
-// XENOS::tiled_offset_2d's). Not modelled: the scaler, the colour matrix and gamma, the overlay, and
-// when in the frame a flip takes effect. The output is 1280x720; a larger surface is cut.
+// XENOS::tiled_offset_2d's). The picture is the CRTC's active area (the output mode: 640x480 in the
+// 1888 kernel's boot mode), its pixels from the viewport into the surface's window, through the
+// scaler where it is enabled (GPU::core::surface). Not modelled: the colour matrix and gamma, the
+// overlay, and when in the frame a flip takes effect.
+namespace {
+// One output pixel's source taps along an axis: the first source index and the weights (sum 1).
+struct taps {
+    u32 first{};
+    std::vector<float> weight;
+};
+// The scaler along one axis: `out` pixels from `avail` source pixels, `ratio` source pixels per
+// output pixel (2.24 fixed point). Centred, as the 1888 kernel's init values say: +0x65B8 and
+// +0x65C8 are (ratio + taps + 1) / 2 in 16.16 for its 10 horizontal and 6 vertical taps
+// (+0x6594 0x905: taps less one in bits 8-11 and 0-2), the centred phase for a filter of that many
+// taps. Its own filter, the polyphase coefficients written through +0x6578/+0x657C, is not
+// applied (their layout has no source): a tent as wide as a source pixel or the ratio, whichever
+// is wider, stands in, so a reduction averages what it covers.
+std::vector<taps> scale_axis(u32 out, u32 avail, u32 ratio) {
+    std::vector<taps> t(out);
+    const double r = ratio / 16777216.0, radius = std::max(1.0, r);
+    for (u32 o = 0; o < out; ++o) {
+        const double centre = (o + 0.5) * r - 0.5;
+        const i64 lo = static_cast<i64>(std::floor(centre - radius)) + 1, hi = static_cast<i64>(std::floor(centre + radius));
+        std::vector<float> w;
+        double sum = 0;
+        const i64 first = std::clamp<i64>(lo, 0, avail - 1);
+        for (i64 i = lo; i <= hi; ++i) {
+            const double weight = std::max(0.0, 1.0 - std::abs(static_cast<double>(i) - centre) / radius);
+            const i64 at = std::clamp<i64>(i, 0, avail - 1) - first;
+            if (at < 0) continue;
+            if (static_cast<size_t>(at) >= w.size()) w.resize(static_cast<size_t>(at) + 1, 0.0f);
+            w[static_cast<size_t>(at)] += static_cast<float>(weight);
+            sum += weight;
+        }
+        if (sum > 0)
+            for (auto &x : w) x = static_cast<float>(x / sum);
+        t[o] = {static_cast<u32>(first), std::move(w)};
+    }
+    return t;
+}
+} // namespace
+
 void core::scan_out() {
     auto &display = pios.display.display;
     u32 *out = static_cast<u32 *>(display.output[display.active_draw_buffer]);
-    std::fill_n(out, static_cast<size_t>(DISPLAY_WIDTH) * DISPLAY_HEIGHT, 0xff000000u);
     GPU::core::surface s{};
-    if (!ram || !xenos_gpu.scanout(s) || !s.width || !s.height || !s.pitch) return;
+    const bool shown = ram && xenos_gpu.scanout(s) && s.width && s.height && s.pitch;
+    // The picture's size: the CRTC's active area once programmed (a mode of at least 320x240);
+    // before that, the surface's window. A mode larger than the output buffer is cut.
+    if (shown) {
+        u32 w = s.out_width, h = s.out_height;
+        if (w < 320 || h < 240) w = s.width, h = s.height;
+        w = std::min(w, MAX_PICTURE_WIDTH);
+        h = std::min(h, MAX_PICTURE_HEIGHT);
+        if (w != display.cur_output_width || h != display.cur_output_height) {
+            display.set_visible_area(w, h);
+            display.cur_output_width = w;
+            display.cur_output_height = h;
+            std::fprintf(stderr, "[xbox360] picture now %ux%u (frame %llu)\n", w, h, static_cast<unsigned long long>(frames));
+        }
+    }
+    const u32 out_w = display.cur_output_width, out_h = display.cur_output_height;
+    for (u32 y = 0; y < out_h; ++y) std::fill_n(out + static_cast<size_t>(y) * MAX_PICTURE_WIDTH, out_w, 0xff000000u);
+    if (!shown) return;
     if ((s.control & 3) != 2) {
         report_unmodelled("xbox360 Xenos GPU", "the scan-out's surface depth (D1GRPH_CONTROL bits 0-1) not 32 bits: not drawn", s.control);
         return;
     }
     report_unmodelled("xbox360 Xenos GPU",
-                      "the scan-out: the primary surface (+0x6110) drawn at each frame's end, 32 bits a pixel, tiled "
-                      "(libxenon's layout); no scaler, colour matrix, gamma or overlay");
+                      "the scan-out: the primary surface (+0x6110) drawn at each frame's end, 32 bits a pixel, tiled (libxenon's layout), "
+                      "through the viewport and the scaler (a tent filter, not its own coefficients); no colour matrix, gamma or overlay");
     // Printed where the surface's shape changes, or its address is neither of the last two shown (a
     // double buffer's flips are not).
     if ((s.address != shown_surface.address && s.address != flipped_from) || s.pitch != shown_surface.pitch || s.width != shown_surface.width ||
-        s.height != shown_surface.height || s.x != shown_surface.x || s.y != shown_surface.y)
-        std::fprintf(stderr, "[xbox360] scan-out: surface %08x, pitch %u, %ux%u at (%u, %u), control %08x (frame %llu)\n", s.address, s.pitch,
-                     s.width, s.height, s.x, s.y, s.control, static_cast<unsigned long long>(frames));
-    if (s.address != shown_surface.address) {
-        flipped_from = shown_surface.address;
-    }
+        s.height != shown_surface.height || s.x != shown_surface.x || s.y != shown_surface.y || s.view_x != shown_surface.view_x ||
+        s.view_y != shown_surface.view_y || s.scaled != shown_surface.scaled || s.h_ratio != shown_surface.h_ratio ||
+        s.v_ratio != shown_surface.v_ratio || s.out_width != shown_surface.out_width || s.out_height != shown_surface.out_height)
+        std::fprintf(stderr,
+                     "[xbox360] scan-out: surface %08x, pitch %u, %ux%u at (%u, %u), control %08x; viewport at (%u, %u); %s %.4f x %.4f; "
+                     "mode %ux%u (frame %llu)\n",
+                     s.address, s.pitch, s.width, s.height, s.x, s.y, s.control, s.view_x, s.view_y, s.scaled ? "scaled" : "unscaled",
+                     s.h_ratio / 16777216.0, s.v_ratio / 16777216.0, s.out_width, s.out_height, static_cast<unsigned long long>(frames));
+    if (s.address != shown_surface.address) flipped_from = shown_surface.address;
     shown_surface = s;
-    const u32 width = std::min(s.width, DISPLAY_WIDTH), height = std::min(s.height, DISPLAY_HEIGHT);
+    // The picture's shape: the source's (its pixels square) where the scaler is on, else the mode's.
+    {
+        u64 aw = out_w, ah = out_h;
+        if (s.scaled && s.h_ratio && s.v_ratio) aw = u64{out_w} * s.h_ratio >> 12, ah = u64{out_h} * s.v_ratio >> 12;
+        const u64 g = std::gcd(aw, ah);
+        if (g && aw / g <= 0xffff && ah / g <= 0xffff) display.set_physical_aspect(static_cast<u32>(aw / g), static_cast<u32>(ah / g));
+    }
     const u64 base = s.address & (RAM_SIZE - 1);
-    const auto rows = [this, out, base, width, s](u32 from, u32 to) {
-        for (u32 y = from; y < to; ++y)
-            for (u32 x = 0; x < width; ++x) {
-                const u64 at = base + 4ull * XENOS::tiled_offset_2d(s.x + x, s.y + y, s.pitch, 2);
-                if (at + 4 > RAM_SIZE) continue;
-                const u8 *p = ram + at;
-                out[static_cast<size_t>(y) * DISPLAY_WIDTH + x] = 0xff000000u | u32{p[2]} << 16 | u32{p[1]} << 8 | p[0];
-            }
+    // The source: the window from the viewport's start to its end.
+    const u32 src_x = s.view_x, src_y = s.view_y;
+    const u32 avail_w = s.width > src_x ? s.width - src_x : 0, avail_h = s.height > src_y ? s.height - src_y : 0;
+    if (!avail_w || !avail_h) return;
+    const auto pixel = [this, base, &s](u32 x, u32 y) -> u32 {
+        const u64 at = base + 4ull * XENOS::tiled_offset_2d(s.x + x, s.y + y, s.pitch, 2);
+        if (at + 4 > RAM_SIZE) return 0xff000000u;
+        const u8 *p = ram + at;
+        return 0xff000000u | u32{p[2]} << 16 | u32{p[1]} << 8 | p[0];
     };
-    // In bands of 48 rows, for the idle CPU workers to share (run_shared).
-    std::vector<std::function<void()>> bands;
-    for (u32 y = 0; y < height; y += 48) bands.push_back([rows, y, height] { rows(y, std::min(y + 48, height)); });
-    run_shared(std::move(bands));
+    std::vector<std::function<void()>> jobs;
+    if (!s.scaled || !s.h_ratio || !s.v_ratio) {
+        // 1:1 from the viewport's start.
+        const u32 width = std::min(out_w, avail_w), height = std::min(out_h, avail_h);
+        for (u32 y = 0; y < height; y += 48)
+            jobs.push_back([&, y] {
+                for (u32 r = y; r < std::min(y + 48, height); ++r)
+                    for (u32 x = 0; x < width; ++x) out[static_cast<size_t>(r) * MAX_PICTURE_WIDTH + x] = pixel(src_x + x, src_y + r);
+            });
+        run_shared(std::move(jobs));
+        return;
+    }
+    // Scaled: the source the taps reach, read once; then across, then down.
+    const std::vector<taps> across = scale_axis(out_w, avail_w, s.h_ratio), down = scale_axis(out_h, avail_h, s.v_ratio);
+    const u32 used_w = std::min(avail_w, across.back().first + static_cast<u32>(across.back().weight.size()));
+    const u32 used_h = std::min(avail_h, down.back().first + static_cast<u32>(down.back().weight.size()));
+    scan_source.resize(static_cast<size_t>(used_w) * used_h);
+    scan_across.resize(static_cast<size_t>(out_w) * used_h * 3);
+    for (u32 y = 0; y < used_h; y += 48)
+        jobs.push_back([&, y] {
+            for (u32 r = y; r < std::min(y + 48, used_h); ++r) {
+                u32 *row = scan_source.data() + static_cast<size_t>(r) * used_w;
+                for (u32 x = 0; x < used_w; ++x) row[x] = pixel(src_x + x, src_y + r);
+                float *to = scan_across.data() + static_cast<size_t>(r) * out_w * 3;
+                for (u32 o = 0; o < out_w; ++o) {
+                    const taps &t = across[o];
+                    float c[3]{};
+                    for (size_t k = 0; k < t.weight.size(); ++k) {
+                        const u32 v = row[std::min<u32>(t.first + static_cast<u32>(k), used_w - 1)];
+                        c[0] += t.weight[k] * static_cast<float>((v >> 16) & 255);
+                        c[1] += t.weight[k] * static_cast<float>((v >> 8) & 255);
+                        c[2] += t.weight[k] * static_cast<float>(v & 255);
+                    }
+                    to[3 * o] = c[0], to[3 * o + 1] = c[1], to[3 * o + 2] = c[2];
+                }
+            }
+        });
+    run_shared(std::move(jobs));
+    jobs.clear();
+    for (u32 y = 0; y < out_h; y += 48)
+        jobs.push_back([&, y] {
+            for (u32 o = y; o < std::min(y + 48, out_h); ++o) {
+                const taps &t = down[o];
+                u32 *row = out + static_cast<size_t>(o) * MAX_PICTURE_WIDTH;
+                for (u32 x = 0; x < out_w; ++x) {
+                    float c[3]{};
+                    for (size_t k = 0; k < t.weight.size(); ++k) {
+                        const float *from = scan_across.data() + (static_cast<size_t>(std::min<u32>(t.first + static_cast<u32>(k), used_h - 1)) * out_w + x) * 3;
+                        c[0] += t.weight[k] * from[0], c[1] += t.weight[k] * from[1], c[2] += t.weight[k] * from[2];
+                    }
+                    const auto byte = [](float v) { return static_cast<u32>(std::clamp(v + 0.5f, 0.0f, 255.0f)); };
+                    row[x] = 0xff000000u | byte(c[0]) << 16 | byte(c[1]) << 8 | byte(c[2]);
+                }
+            }
+        });
+    run_shared(std::move(jobs));
 }
 
 u32 core::step_master(u32 cycles) {

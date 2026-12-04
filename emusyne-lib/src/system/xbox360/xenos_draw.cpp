@@ -163,9 +163,11 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
 bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &recorded, char *why, size_t why_size) {
     const u32 control = out.reg(CTX::RB_COPY_CONTROL), info = out.reg(CTX::RB_COPY_DEST_INFO);
     recorded = false;
-    // Copy command 3 (Xenia's kNull, which it does not define): no copy. The 1888 kernel's EDRAM
-    // training issues one after filling 1600x1632 pixels, with its destination at physical 0, the
-    // hypervisor's own memory, which a copy would overwrite (inferred).
+    // Copy command 3 (Xenia's kNull; freedreno's Adreno 2xx RB_COPY_CONTROL has no such field): no
+    // copy. The 1888 kernel's EDRAM training issues one after filling 1600x1632 pixels, with its
+    // destination at physical 0, the hypervisor's own code, which a copy would overwrite while the
+    // console goes on running it (inferred from that; the hypervisor's memory at 0 compared before
+    // and after on hardware would settle it).
     out.copy = ((control >> 20) & 3) != 3;
     out.clear_color = (control >> 8) & 1;
     out.clear_depth = (control >> 9) & 1;

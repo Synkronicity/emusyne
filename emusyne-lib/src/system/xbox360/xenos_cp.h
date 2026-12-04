@@ -58,6 +58,10 @@ private:
     u32 cpu_int_status{}, cpu_int_cntl{};
     u32 scratch_umsk{}, scratch_addr{};
     u64 bin_mask{~0ull}, bin_select{~0ull};
+    // XBOX360_RESOLVE_TRACE set: each resolve printed (its rectangle, window offset, destination,
+    // and the draws captured and skipped by the bins since the one before).
+    bool resolve_trace{};
+    u32 draws_since{}, skipped_since{};
     bool waiting{};
     // The last IM_LOAD of each shader type (vertex, pixel).
     std::array<std::shared_ptr<const shader>, 2> loaded{};

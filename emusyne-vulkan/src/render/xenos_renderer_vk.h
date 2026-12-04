@@ -57,6 +57,9 @@ private:
         u32 width{}, height{};
         VkSampleCountFlagBits samples{VK_SAMPLE_COUNT_1_BIT};
         bool depth{};
+        // Where it sits in EDRAM: its key in `targets`, its base (in tiles), pitch and MSAA mode.
+        u64 key{};
+        u32 base{}, pitch{}, msaa{};
     };
     // What a batch made for itself, released once it is done.
     struct batch_resources {
@@ -95,6 +98,17 @@ private:
     std::unordered_map<u64, VkPipeline> pipelines;
     std::unordered_map<u32, VkSampler> samplers;
     std::map<u64, target> targets;
+    // EDRAM is one memory of 2048 tiles (5120 bytes each: 80x16 samples of 32 bits), and every
+    // target is a view of it from its base: targets at overlapping tiles alias. Here each target
+    // is its own image, so each tile records which target holds its latest contents (its key; 0:
+    // none yet). Before a target is drawn into, cleared or resolved, the tiles it covers there are
+    // copied in from the targets that wrote them last (edram_sync), and become its.
+    static constexpr u32 EDRAM_TILES = 2048;
+    std::array<u64, EDRAM_TILES> edram_owner{};
+    // The rectangle [x0, x1) x [y0, y1) of t brought up to date. `end_pass` is called before the first
+    // command it records (no render pass may be open across a copy).
+    template <typename F>
+    void edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i32 x1, i32 y1, F &&end_pass);
     image dummy_texture;
     buffer dummy_vertices;
     u64 submissions{};

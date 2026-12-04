@@ -251,6 +251,9 @@ struct core final : jsm_system {
     // drawn into the output buffer being composed.
     void scan_out();
     GPU::core::surface shown_surface{};
+    // The scaler's working rows: the source read once, and its rows scaled across (R, G, B).
+    std::vector<u32> scan_source;
+    std::vector<float> scan_across;
     u32 flipped_from{};
     u64 pc_sample_from{};
     u64 hits_from{};

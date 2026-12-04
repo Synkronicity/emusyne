@@ -28,7 +28,7 @@ constexpr u64 RANK_BIT = 1ull << 28;
 // counter at +0x6530, Xenia's D1MODE_V_COUNTER; the vertical total at +0x6010, which the 1888
 // kernel's mode set writes with the mode's line count less one, inferred from that).
 // +0x6014, the active lines (the 1888 kernel's mode set writes the vertical timing at +0x6010-0x601C).
-constexpr u32 V_TOTAL = 0x6010, V_BLANK = 0x6014, V_COUNTER = 0x6530, VLINE_START_END = 0x6538, VIEWPORT_SIZE = 0x6584;
+constexpr u32 V_TOTAL = 0x6010, V_BLANK = 0x6014, V_COUNTER = 0x6530, VLINE_START_END = 0x6538, VIEWPORT_START = 0x6580, VIEWPORT_SIZE = 0x6584;
 
 int channel_of(const u32 (&offsets)[2], u32 offset) {
     return offset == offsets[0] ? 0 : offset == offsets[1] ? 1 : -1;
@@ -68,51 +68,122 @@ bool core::scanout(surface &s) const {
     s.y = reg(0x6128) + y_start;
     s.width = x_end > x_start ? x_end - x_start : 0;
     s.height = y_end > y_start ? y_end - y_start : 0;
+    const u32 h_blank = reg(0x6004), v_blank = reg(0x6014);
+    const u32 h_start = (h_blank >> 16) & 0x1fff, h_end = h_blank & 0x1fff, v_start = (v_blank >> 16) & 0x1fff, v_end = v_blank & 0x1fff;
+    s.out_width = h_end > h_start ? h_end - h_start : 0;
+    s.out_height = v_end > v_start ? v_end - v_start : 0;
+    const u32 view_start = reg(0x6580), view_size = reg(0x6584);
+    s.view_x = (view_start >> 16) & 0x1fff;
+    s.view_y = view_start & 0x1fff;
+    s.view_width = (view_size >> 16) & 0x3fff;
+    s.view_height = view_size & 0x3fff;
+    s.scaled = reg(0x6590) & 1;
+    s.h_ratio = reg(0x65b4) & 0x3ffffff;
+    s.v_ratio = reg(0x65c4) & 0x3ffffff;
     return true;
 }
 
 bool core::tick(u64 now, char *why, size_t why_size) {
     clock = now;
-    // A vertical blank at each frame's start (the line counter's wrap; inferred: its true line,
-    // the vertical blank's start, is not modelled), seen at the first millisecond tick after it.
-    if (frame_cycles && now / frame_cycles != vblank_frame) {
-        vblank_frame = now / frame_cycles;
-        vblank_occurred = true;
-        const u32 mask_at = (INT_MASK - DISPLAY_BASE) / 4;
-        if (display_written[mask_at] && (std::byteswap(display[mask_at]) & 1)) {
-            report_unmodelled("xbox360 Xenos GPU", "the display's vertical blank: at each frame's start, its interrupt raised where D1MODE_INT_MASK bit 0 (inferred timing)");
-            if (!graphics_interrupt) {
-                std::snprintf(why, why_size, "Xenos GPU: a vertical blank interrupt with no graphics interrupt connected");
-                return false;
-            }
-            if (!graphics_interrupt(machine, why, why_size)) return false;
-        }
-    }
-    // The line compare (D1MODE_VLINE_START_END, +0x6538: the first line in bits 0-12): set when the
-    // line counter enters it, seen at the first millisecond tick after (inferred timing, as the
-    // vertical blank's). Its interrupt is D1MODE_INT_MASK bit 4. The 1888 kernel's graphics DPC
-    // (0x8009DB88) starts each processor's system time slice from it (0x8005E8A0: the mask that lets
-    // priorities 0-9 run, 0xEDB403FF, for a decrementer's length): without it, threads at those
-    // priorities readied onto an idle processor never ran, and XAM's message workers stalled.
-    const u32 vline_at = (VLINE_START_END - DISPLAY_BASE) / 4, mask_at = (INT_MASK - DISPLAY_BASE) / 4;
-    u64 lines = 0;
-    if (frame_cycles && display_written[vline_at] && display_written[(V_TOTAL - DISPLAY_BASE) / 4]) {
-        const u64 at = std::byteswap(display[vline_at]) & 0x1fff, before = line_counter(vline_last, lines), after = line_counter(now, lines);
-        const bool crossed = now - vline_last >= frame_cycles || (before <= after ? before < at && at <= after : before < at || at <= after);
-        vline_last = now;
-        if (crossed) {
-            vline_occurred = true;
-            if (display_written[mask_at] && (std::byteswap(display[mask_at]) & 0x10)) {
-                report_unmodelled("xbox360 Xenos GPU", "the display's line compare (+0x6538): its interrupt raised where D1MODE_INT_MASK bit 4, at the first millisecond tick after the line (inferred timing)");
-                if (!graphics_interrupt) {
-                    std::snprintf(why, why_size, "Xenos GPU: a line compare interrupt with no graphics interrupt connected");
-                    return false;
-                }
-                if (!graphics_interrupt(machine, why, why_size)) return false;
-            }
-        }
-    }
+    if (!display_events(now, why, why_size)) return false;
     return cp.retry(why, why_size);
+}
+
+namespace {
+// Whether an event at `offset` into each frame of `period` cycles falls in (from, to].
+bool crossed(u64 from, u64 to, u64 offset, u64 period) {
+    return to > from && (to + period - offset) / period != (from + period - offset) / period;
+}
+// The first such event after `now`.
+u64 next_after(u64 now, u64 offset, u64 period) { return offset + (now + period - offset) / period * period; }
+} // namespace
+
+// The display's lines run from the vertical sync's start, as AVIVO's CRTC counts them (radeonhd's
+// mode set, rhd_crtc.c, as documentation: the blank's start and end are measured from the sync's
+// start). The frame's line 0 is the machine's frame start; the line count is the vertical total
+// (+0x6010 + 1). The Xenos's CRTC has its vertical registers at +0x6010-0x601C where AVIVO's are at
+// +0x6020-0x602C, fields alike: +0x6014 is the blank's start in bits 0-12 (the active picture's
+// end) and its end in bits 16-28 (the first active line).
+bool core::crtc_lines(u64 &lines, u64 &first_active, u64 &blank_start) const {
+    const u32 total_at = (V_TOTAL - DISPLAY_BASE) / 4, blank_at = (V_BLANK - DISPLAY_BASE) / 4;
+    if (!frame_cycles || !display_written[total_at]) return false;
+    lines = (std::byteswap(display[total_at]) & 0x3fff) + 1ull;
+    first_active = 0;
+    blank_start = 0;
+    if (display_written[blank_at]) {
+        const u32 blank = std::byteswap(display[blank_at]);
+        first_active = (blank >> 16) & 0x1fff;
+        blank_start = blank & 0x1fff;
+        if (first_active >= lines || blank_start >= lines) first_active = blank_start = 0;
+    }
+    return true;
+}
+
+// The vertical blank (D1MODE_VBLANK_STATUS bit 0, "occurred"): set where the blank starts, at the
+// active picture's end (+0x6014 bits 0-12), as AVIVO's is (Linux's radeon r600d.h and rs600d.h
+// name its bits: 0 occurred, 4 the acknowledge, 12 in the blank now, 16 the interrupt; its
+// interrupt where D1MODE_INT_MASK bit 0). Before a mode is set, at each frame's start. The line
+// compare (D1MODE_VLINE_START_END, +0x6538: its first line in bits 0-12): set where the scan enters
+// that line, which AVIVO counts in desktop lines, the surface's (xf86-video-ati's radeon_accel.c
+// RADEONWaitForVLine: "on pre-r5xx vline starts at CRTC scanout", the r5xx and later's from the
+// desktop's top): the viewport's start (+0x6580 bits 0-12) plus its lines, through the scaler.
+// Its interrupt where D1MODE_INT_MASK bit 4. The 1888 kernel's graphics DPC (0x8009DB88) starts
+// each processor's system time slice from it (0x8005E8A0). Both are taken at the end of the slice
+// they fall in (1024 cycles; a parallel quantum, 65,536): the board asks at display_due.
+bool core::display_events(u64 now, char *why, size_t why_size) {
+    clock = now;
+    u64 lines = 0, first = 0, blank_start = 0;
+    const bool mode = crtc_lines(lines, first, blank_start);
+    if (!frame_cycles) return true;
+    const u64 vblank_offset = mode ? blank_start * frame_cycles / lines : 0;
+    const u32 mask_at = (INT_MASK - DISPLAY_BASE) / 4;
+    const u32 mask = display_written[mask_at] ? std::byteswap(display[mask_at]) : 0;
+    const auto raise = [&](const char *what) {
+        if (!graphics_interrupt) {
+            std::snprintf(why, why_size, "Xenos GPU: a %s interrupt with no graphics interrupt connected", what);
+            return false;
+        }
+        return graphics_interrupt(machine, why, why_size);
+    };
+    if (crossed(vblank_checked, now, vblank_offset, frame_cycles)) {
+        vblank_occurred = true;
+        if ((mask & 1) && !raise("vertical blank")) return false;
+    }
+    vblank_checked = now;
+    display_due = next_after(now, vblank_offset, frame_cycles);
+    u64 vline_offset = 0;
+    if (mode && vline_frame_offset(lines, first, blank_start, vline_offset)) {
+        if (crossed(vline_checked, now, vline_offset, frame_cycles)) {
+            vline_occurred = true;
+            if ((mask & 0x10) && !raise("line compare")) return false;
+        }
+        display_due = std::min(display_due, next_after(now, vline_offset, frame_cycles));
+    }
+    vline_checked = now;
+    return true;
+}
+
+// The line compare's line as an offset into the frame: the desktop line (+0x6538 bits 0-12) less
+// the viewport's start, through the scaler (the viewport's height over the active lines), from the
+// first active line. False where none is set or the line is never scanned.
+bool core::vline_frame_offset(u64 lines, u64 first, u64 blank_start, u64 &offset) const {
+    const u32 vline_at = (VLINE_START_END - DISPLAY_BASE) / 4, view_at = (VIEWPORT_SIZE - DISPLAY_BASE) / 4,
+              start_at = (VIEWPORT_START - DISPLAY_BASE) / 4;
+    if (!display_written[vline_at]) return false;
+    const u64 at = std::byteswap(display[vline_at]) & 0x1fff;
+    const u64 view_y = display_written[start_at] ? std::byteswap(display[start_at]) & 0x1fff : 0;
+    const u64 height = display_written[view_at] ? std::byteswap(display[view_at]) & 0x3fff : 0;
+    u64 line = at;
+    if (height && blank_start > first) {
+        if (at < view_y) return false;
+        // The first CRTC line whose viewport line (line_counter's) reaches it.
+        line = first + ((at - view_y) * (blank_start - first) + height - 1) / height;
+        line %= lines;
+    } else if (line >= lines) {
+        return false;
+    }
+    offset = line * frame_cycles / lines;
+    return true;
 }
 
 // The display line counter (+0x6530) at a machine time: where the time falls in its frame, across the
@@ -120,7 +191,10 @@ bool core::tick(u64 now, char *why, size_t why_size) {
 // Once the mode set has written the active lines (+0x6014: the first in bits 16-28, the end in bits
 // 0-12) and the viewport (+0x6584, its height in bits 0-11), it is in the viewport's lines: 0 at the
 // first active line, the viewport's height at the active picture's end, on through the blank.
-// Inferred from its readers: the kernel's flip (1888: 0x80093F00) waits for it to reach the
+// In desktop lines, the viewport's start (+0x6580 bits 0-12) added, as AVIVO counts its line
+// compare (xf86-video-ati's RADEONWaitForVLine: "on pre-r5xx vline starts at CRTC scanout", the r5xx
+// and later's lines the desktop's); that this counter, which no source names beyond Xenia's
+// D1MODE_V_COUNTER, counts the same lines is inferred from its readers: the kernel's flip (1888: 0x80093F00) waits for it to reach the
 // viewport's height, bootanim's present (0x98021440) takes it as a share of that height, and the
 // kernel's line compare (+0x6538) is 676-677 on a 720-line viewport. On a 480-line mode, counted in
 // output lines it never got there, and the flip spun for ever. `lines`: the vertical total.
@@ -134,7 +208,9 @@ u64 core::line_counter(u64 now, u64 &lines) const {
         const u32 blank = std::byteswap(display[blank_at]);
         const u64 first = (blank >> 16) & 0x1fff, end = blank & 0x1fff, height = std::byteswap(display[view_at]) & 0xfff;
         if (end > first && first < lines && height) {
-            line = (line + lines - first) % lines * height / (end - first);
+            const u32 start_at = (VIEWPORT_START - DISPLAY_BASE) / 4;
+            const u64 view_y = display_written[start_at] ? std::byteswap(display[start_at]) & 0x1fff : 0;
+            line = view_y + (line + lines - first) % lines * height / (end - first);
             report_unmodelled("xbox360 Xenos GPU", "display line counter (+0x6530): in the viewport's lines (+0x6584), 0 at the first active line (+0x6014; inferred from its readers)",
                               height);
         }
@@ -166,15 +242,16 @@ void core::reset() {
     channels = {};
     e0 = 0;
     vblank_occurred = false;
-    vblank_frame = 0;
+    vblank_checked = vline_checked = 0;
+    display_due = 0;
     vline_occurred = false;
-    vline_last = 0;
     xdvo_done = false;
     xdvo_index = 0;
     std::fill(pfp_ucode.begin(), pfp_ucode.end(), 0);
     std::fill(me_ucode.begin(), me_ucode.end(), 0);
     pfp_addr = me_waddr = me_raddr = 0;
     trace = test_env("XBOX360_MC_TRACE") != nullptr;
+    display_trace = test_env("XBOX360_DISPLAY_TRACE") != nullptr;
 }
 
 // The raw command path. CB 8192's RAM test (script routine 4218, eight bursts a call) writes nine
@@ -341,8 +418,20 @@ bool core::read(u32 offset, u32 &value, u64 now, char *why, size_t why_size) {
             return true;
         }
         if (offset == VBLANK_STATUS || offset == VLINE_STATUS) {
-            // Bit 0: the event since the last acknowledge; the other bits are not modelled.
-            value = std::byteswap((offset == VBLANK_STATUS ? vblank_occurred : vline_occurred) ? 1u : 0u);
+            // Bit 0: the event since the last acknowledge; bit 12 (AVIVO's STAT): in the vertical
+            // blank now, or on the line compare's line now. Bit 16 (the interrupt) is not modelled.
+            u64 lines = 0, first = 0, blank_start = 0;
+            bool now_in = false;
+            if (crtc_lines(lines, first, blank_start)) {
+                const u64 line = now % frame_cycles * lines / frame_cycles;
+                if (offset == VBLANK_STATUS) {
+                    now_in = blank_start > first ? line >= blank_start || line < first : false;
+                } else {
+                    u64 offset_in_frame = 0;
+                    if (vline_frame_offset(lines, first, blank_start, offset_in_frame)) now_in = line == offset_in_frame * lines / frame_cycles;
+                }
+            }
+            value = std::byteswap(((offset == VBLANK_STATUS ? vblank_occurred : vline_occurred) ? 1u : 0u) | (now_in ? 0x1000u : 0u));
             return true;
         }
         if (offset == INT_STATUS) {
@@ -390,7 +479,7 @@ bool core::read(u32 offset, u32 &value, u64 now, char *why, size_t why_size) {
         return true;
     }
     if (offset == XDVO_INDEX && xdvo_done) {
-        report_unmodelled("xbox360 Xenos GPU", "XDVO_REGISTER_INDEX read after its transfer: 0xFF (no source; the owner's decision pending)");
+        report_unmodelled("xbox360 Xenos GPU", "XDVO_REGISTER_INDEX read after its transfer: 0xFF (no source: its readers need only that it differ from the address)");
         value = std::byteswap(XDVO_DONE);
         return true;
     }
@@ -481,7 +570,7 @@ bool core::write(u32 offset, u32 value, char *why, size_t why_size) {
             std::snprintf(why, why_size, "Xenos GPU +0xE0 written %08x: only 00000010 (libxenon's and the kernel's) is modelled", value);
             return false;
         }
-        // The byte-order switch (inferred; the owner's decision pending): CB writes the GPU's
+        // The byte-order switch (inferred: CONFIG_CNTL's bit 4 has no source): CB writes the GPU's
         // registers as little-endian numbers (its script's stwbrx), the kernel and libxenon with
         // plain stores and loads, and both mean the same numbers: CB's +0x210, 9, is what
         // libxenon's xenos_init_phase1 reads plainly and asserts (the GPU clock, 500 MHz), and what
@@ -516,9 +605,14 @@ bool core::write(u32 offset, u32 value, char *why, size_t why_size) {
         const u32 i = (offset - DISPLAY_BASE) / 4;
         display[i] = value;
         display_written[i] = true;
+        if (display_trace)
+            std::fprintf(stderr, "[xbox360 display] +0x%04x = %08x (clock %llu)\n", offset, std::byteswap(value), static_cast<unsigned long long>(clock));
         if (offset == VBLANK_STATUS && (std::byteswap(value) & 0x10)) vblank_occurred = false; // the acknowledge
         if (offset == VLINE_STATUS && (std::byteswap(value) & 0x10)) vline_occurred = false;
-        if (offset == VLINE_START_END) vline_last = clock; // compared from here on
+        // The line compare compared from here on; a change of the timing or the line looked at
+        // again at once.
+        if (offset == VLINE_START_END) vline_checked = clock;
+        display_due = clock;
         report_unmodelled("xbox360 Xenos GPU: a display register written, kept (only the scan-out surface registers act), by offset", "+0x6000-0x65FF", offset);
         // DC_LUT_AUTOFILL (+0x64A0, libxenon's name): bit 0 starts filling the colour lookup table,
         // and libxenon and the 1888 kernel (0x80094A50) wait for bit 1. No table is modelled: the

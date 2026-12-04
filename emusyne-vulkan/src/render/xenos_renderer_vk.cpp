@@ -298,6 +298,7 @@ void xenos_renderer::teardown() {
     framebuffers.clear();
     for (auto &[key, t] : targets) free_image(t.img);
     targets.clear();
+    edram_owner.fill(0);
     for (auto &[key, p] : pipelines) vkDestroyPipeline(device, p, nullptr);
     pipelines.clear();
     for (auto &[key, m] : modules) vkDestroyShaderModule(device, m, nullptr);
@@ -332,6 +333,10 @@ xenos_renderer::target *xenos_renderer::target_for(bool depth, u32 base, u32 pit
     made.height = rows;
     made.samples = samples_of(msaa);
     made.depth = depth;
+    made.key = key;
+    made.base = base;
+    made.pitch = pitch;
+    made.msaa = msaa;
     const VkImageUsageFlags usage = (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
                                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (!make_image(pitch, rows, depth ? depth_format : TARGET_FORMAT, made.samples, usage, made.img)) {
@@ -387,6 +392,72 @@ xenos_renderer::target *xenos_renderer::target_for(bool depth, u32 base, u32 pit
         targets.erase(found);
     }
     return &(targets[key] = made);
+}
+
+namespace {
+// An EDRAM tile's size in a target's pixels: 80x16 samples of 32 bits; 2x MSAA's samples are two
+// rows of a pixel (80x8 pixels), 4x's two by two (40x8: Xenia's layout, as documentation).
+u32 tile_width(u32 msaa) { return msaa == 2 ? 40 : 80; }
+u32 tile_height(u32 msaa) { return msaa ? 8 : 16; }
+} // namespace
+
+template <typename F>
+void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i32 x1, i32 y1, F &&end_pass) {
+    const u32 tw = tile_width(t.msaa), th = tile_height(t.msaa), per_row = (t.pitch + tw - 1) / tw;
+    x0 = std::clamp(x0, 0, static_cast<i32>(t.width));
+    x1 = std::clamp(x1, x0, static_cast<i32>(t.width));
+    y0 = std::clamp(y0, 0, static_cast<i32>(t.height));
+    y1 = std::clamp(y1, y0, static_cast<i32>(t.height));
+    if (x1 <= x0 || y1 <= y0 || !per_row) return;
+    // The copies, by the target they come from.
+    std::map<u64, std::vector<VkImageCopy>> copies;
+    const VkImageAspectFlags aspect = t.depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    for (u32 ty = static_cast<u32>(y0) / th; ty * th < static_cast<u32>(y1); ++ty)
+        for (u32 tx = static_cast<u32>(x0) / tw; tx * tw < static_cast<u32>(x1) && tx < per_row; ++tx) {
+            const u32 k = (t.base + ty * per_row + tx) % EDRAM_TILES;
+            const u64 from = edram_owner[k];
+            edram_owner[k] = t.key;
+            if (!from || from == t.key) continue;
+            const auto found = targets.find(from);
+            if (found == targets.end()) continue;
+            const target &u = found->second;
+            if (u.depth != t.depth || u.samples != t.samples) {
+                report_unmodelled("xenos renderer", "EDRAM tiles a target of another kind or MSAA mode wrote last: not carried over (no reinterpretation modelled)");
+                continue;
+            }
+            const u32 utw = tile_width(u.msaa), uth = tile_height(u.msaa), u_row = (u.pitch + utw - 1) / utw;
+            const u32 uk = (k + EDRAM_TILES - u.base % EDRAM_TILES) % EDRAM_TILES;
+            const u32 ux = uk % u_row * utw, uy = uk / u_row * uth, dx = tx * tw, dy = ty * th;
+            if (ux >= u.width || uy >= u.height || dx >= t.width || dy >= t.height) continue;
+            VkImageCopy r{};
+            r.srcSubresource = r.dstSubresource = {aspect, 0, 0, 1};
+            r.srcOffset = {static_cast<i32>(ux), static_cast<i32>(uy), 0};
+            r.dstOffset = {static_cast<i32>(dx), static_cast<i32>(dy), 0};
+            r.extent = {std::min({tw, u.width - ux, t.width - dx}), std::min({th, u.height - uy, t.height - dy}), 1};
+            copies[from].push_back(r);
+        }
+    if (copies.empty()) return;
+    end_pass();
+    report_unmodelled("xenos renderer", "EDRAM shared: a target's tiles another target at overlapping EDRAM wrote last, copied in before it is used");
+    const VkImageLayout kept = t.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    const VkAccessFlags kept_access = t.depth ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+                                              : VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    const VkPipelineStageFlags kept_stage = t.depth ? VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
+                                                    : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    const auto barrier = t.depth ? depth_barrier : image_barrier;
+    barrier(cb, t.img.handle, kept, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept_access, VK_ACCESS_TRANSFER_WRITE_BIT, kept_stage,
+            VK_PIPELINE_STAGE_TRANSFER_BIT);
+    for (auto &[from, regions] : copies) {
+        const target &u = targets.find(from)->second;
+        barrier(cb, u.img.handle, kept, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kept_access, VK_ACCESS_TRANSFER_READ_BIT, kept_stage,
+                VK_PIPELINE_STAGE_TRANSFER_BIT);
+        vkCmdCopyImage(cb, u.img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       static_cast<u32>(regions.size()), regions.data());
+        barrier(cb, u.img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kept, VK_ACCESS_TRANSFER_READ_BIT, kept_access,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, kept_stage);
+    }
+    barrier(cb, t.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept, VK_ACCESS_TRANSFER_WRITE_BIT, kept_access,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, kept_stage);
 }
 
 VkFramebuffer xenos_renderer::framebuffer_for(const target &color, const target &depth, VkExtent2D &extent, std::string &error) {
@@ -656,6 +727,13 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 vkCmdEndRenderPass(cb);
                 current = VK_NULL_HANDLE;
             }
+            {
+                // What it reads and clears, from the targets that last wrote those tiles of EDRAM.
+                const i32 rx0 = static_cast<i32>(c.rect_x), ry0 = static_cast<i32>(c.rect_y);
+                const i32 rx1 = rx0 + static_cast<i32>(c.rect_w), ry1 = ry0 + static_cast<i32>(c.rect_h);
+                if (c.copy || c.clear_color) edram_sync(cb, *t, rx0, ry0, rx1, ry1, [] {});
+                if (c.clear_depth) edram_sync(cb, *zt, rx0, ry0, rx1, ry1, [] {});
+            }
             if (!c.copy) goto clears;
             {
             pending_resolve r{n, {}};
@@ -804,6 +882,22 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         writes[2].pImageInfo = textures[n].images.data();
         vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
 
+        {
+            // The pixels it may write (the window scissor, moved by the window offset unless its bit
+            // 31 says not), brought up to date from the targets that last wrote those tiles of EDRAM.
+            const u32 off = c.reg(CTX::PA_SC_WINDOW_OFFSET), tl = c.reg(CTX::PA_SC_WINDOW_SCISSOR_TL), br = c.reg(CTX::PA_SC_WINDOW_SCISSOR_BR);
+            const i32 ox = (tl >> 31) ? 0 : signed15(off), oy = (tl >> 31) ? 0 : signed15(off >> 16);
+            const i32 sx0 = static_cast<i32>(tl & 0x7fff) + ox, sy0 = static_cast<i32>((tl >> 16) & 0x7fff) + oy;
+            const i32 sx1 = static_cast<i32>(br & 0x7fff) + ox, sy1 = static_cast<i32>((br >> 16) & 0x7fff) + oy;
+            const auto end_pass = [&] {
+                if (current) {
+                    vkCmdEndRenderPass(cb);
+                    current = VK_NULL_HANDLE;
+                }
+            };
+            edram_sync(cb, *t, sx0, sy0, sx1, sy1, end_pass);
+            edram_sync(cb, *zt, sx0, sy0, sx1, sy1, end_pass);
+        }
         VkExtent2D extent{};
         const VkFramebuffer fb = framebuffer_for(*t, *zt, extent, error);
         if (!fb) return fail("xenos renderer: a framebuffer");

@@ -3,6 +3,7 @@
 #include <cstdio>
 
 #include "helpers/report_unmodelled.h"
+#include "helpers/test_env.h"
 #include "xenos_cp.h"
 
 namespace XBOX360::XENOS {
@@ -47,6 +48,7 @@ void core::reset() {
     scratch_umsk = scratch_addr = 0;
     cpu_int_status = cpu_int_cntl = 0;
     bin_mask = bin_select = ~0ull;
+    resolve_trace = test_env("XBOX360_RESOLVE_TRACE") != nullptr;
     waiting = false;
     loaded = {};
     held_ib = {};
@@ -190,6 +192,10 @@ bool core::mmio(u32 index, bool writing, u32 &value, bool &handled, char *why, s
             value = cpu_int_status;
             return true;
         case REG::CP_CPU_INT_ACK:
+            // Bits written 1 clear those in CP_CPU_INT_STATUS: the CP's interrupt registers come in
+            // the Adreno 2xx's (the Xenos's line) triple of control, status and acknowledge, and
+            // Linux's msm a2xx_gpu.c acknowledges its CP_INT_STATUS by writing what it read to
+            // CP_INT_ACK, RBBM_INT_ACK the same.
             if (!writing) {
                 std::snprintf(why, why_size, "Xenos CP: CP_CPU_INT_ACK read: what it reads has no source");
                 return false;
@@ -397,6 +403,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
     };
     // Bit 0: predicated on the bins (Xenia): skipped unless BIN_SELECT and BIN_MASK share a bit.
     if ((header & 1) && !(bin_select & bin_mask)) {
+        ++skipped_since;
         for (u32 n = 0; n < count; ++n) {
             u32 v = 0;
             if (!word(v)) return false;
@@ -503,7 +510,9 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             // A screen-extent event: the area previous draws touched, six 16-bit values (x and y in
             // 8-pixel units, then z) at the address, swapped by its low bits. No draw's pixels are
             // tracked: the whole range, as Xenia writes it (0-1024 for x and y, 0-1 for z), which
-            // only widens what Direct3D resolves.
+            // only widens what Direct3D resolves. Neither freedreno's Adreno 2xx packet list nor any
+            // other source gives what the hardware writes or when it resets its extents: a capture
+            // of a real console's values after a known draw would settle it.
             u32 initiator = 0, address = 0;
             if (count != 2 || !word(initiator) || !word(address)) {
                 if (count != 2) std::snprintf(why, why_size, "Xenos CP: EVENT_WRITE_EXT of %u words, not 2", count);
@@ -641,6 +650,21 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 return false;
             if (!recorded) return true;
             const bool resolve = c.what == render_command::kind::resolve;
+            if (resolve_trace) {
+                if (resolve) {
+                    const u32 offset = c.reg(CTX::PA_SC_WINDOW_OFFSET);
+                    std::fprintf(stderr,
+                                 "[xenos resolve] control %08x rect (%u,%u) %ux%u, window offset (%d,%d), dest %08x pitch %08x, copy %d clear %d%d; "
+                                 "draws %u, skipped by bins %u, bins select %016llx; surface %08x color %08x depth %08x\n",
+                                 c.reg(CTX::RB_COPY_CONTROL), c.rect_x, c.rect_y, c.rect_w, c.rect_h, static_cast<i32>(offset << 17) >> 17, static_cast<i32>(offset << 1) >> 17,
+                                 c.reg(CTX::RB_COPY_DEST_BASE), c.reg(CTX::RB_COPY_DEST_PITCH), c.copy, c.clear_color, c.clear_depth, draws_since,
+                                 skipped_since, static_cast<unsigned long long>(bin_select), c.reg(CTX::RB_SURFACE_INFO), c.reg(CTX::RB_COLOR_INFO),
+                                 c.reg(CTX::RB_DEPTH_INFO));
+                    draws_since = skipped_since = 0;
+                } else {
+                    ++draws_since;
+                }
+            }
             commands.push_back(std::move(c));
             if (resolve) return hand_over(true, why, why_size);
             return commands.size() < 256 || hand_over(false, why, why_size);

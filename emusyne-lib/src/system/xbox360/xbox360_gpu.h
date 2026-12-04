@@ -38,7 +38,16 @@ struct core {
     u64 ram_size{};
     // XBOX360_MC_TRACE set: every raw command printed.
     bool trace{};
-    // +0xE0, whose role has no source. Register values, little-endian (the CPU sees them swapped):
+    // XBOX360_DISPLAY_TRACE set: every display register write (+0x6000-0x65FF) printed, its value
+    // as the CPU wrote it.
+    bool display_trace{};
+    // +0xE0: CONFIG_CNTL on ATI's parts (Linux's radeon_reg.h and r128_reg.h, as documentation),
+    // whose bits 0-1 and 2-3 swap the bytes of the frame buffer apertures for a big-endian host
+    // (r128_reg.h's APER_0_BIG_ENDIAN_16BPP_SWAP 1, _32BPP_SWAP 2; QEMU's ati-vga APER_0_ENDIAN 3,
+    // APER_1_ENDIAN 0xC). What bit 4, the one written here, does has no source: taken as the
+    // register aperture's byte-order switch below (inferred; a Radeon register reference giving
+    // CONFIG_CNTL's bits 4-5, or a read of a CB-written register on hardware before and after the
+    // write, would settle it). Register values, little-endian (the CPU sees them swapped):
     // libxenon's xenos_init_phase0 and the 4532 kernel (0x80109610) write 0x00000010 (0x10000000
     // as the CPU stores it); libxenon's Xe_pReset then requires it to read 0x10000000 (0x10 to the
     // CPU, "value after reset not ok" otherwise), and the kernel (0x80109604) skips that write
@@ -49,10 +58,13 @@ struct core {
     // XDVO_REGISTER_INDEX (+0x7950) and _DATA (+0x7954), the Xenon emulator's names: the GPU's
     // own path to the ANA's registers. libxenon's xenos_ana_write and the 1888 kernel (0x8009D0C4)
     // write the index, then the data, and wait while the index still reads the address. Each
-    // transfer is done at once; what the index then reads has no source (the owner's decision,
-    // pending): 0xFF, an address neither the kernel's tables nor libxenon's use (both write ANA
-    // register 0 this way too, so 0 would never read done). The register reaches the ANA the SMC's
-    // I2C reaches too (ana_write, the board's).
+    // transfer is done at once; what the index then reads has no source: 0xFF, an address neither
+    // the kernel's tables nor libxenon's use (both write ANA register 0 this way too, so 0 would
+    // never read done). Both readers only need it to differ from the address written; an index
+    // that moves on by one after each data write (as the display's DC_LUT_RW_INDEX does with its
+    // colour writes on AVIVO) would satisfy them too. A read of +0x7950 after a transfer on
+    // hardware (libxenon on a console) would settle it. The register reaches the ANA the SMC's I2C
+    // reaches too (ana_write, the board's).
     static constexpr u32 XDVO_INDEX = 0x7950, XDVO_DATA = 0x7954, XDVO_DONE = 0xff;
     bool xdvo_done{};
     u32 xdvo_index{};
@@ -91,7 +103,7 @@ struct core {
     // the CP's INTERRUPT packets: kept across resets.
     void *machine{};
     bool (*interrupt)(void *machine, u32 cpu_mask, char *why, size_t why_size){};
-    // The display's vertical blank, and a held ring tried again: each millisecond.
+    // The display's events looked for, and a held ring tried again: each millisecond.
     bool tick(u64 now, char *why, size_t why_size);
     // A ring held by a WAIT_REG_MEM tried again: the board calls it every WAIT_POLL cycles while the
     // ring is held. The packet's own poll interval (its last word, 0x100 in Direct3D's) is GPU clocks,
@@ -103,16 +115,20 @@ struct core {
         return cp.retry(why, why_size);
     }
     // The display's vertical blank interrupt (AVIVO's names, AMD's register documentation):
-    // D1MODE_VBLANK_STATUS (+0x6534) bit 0 set at each frame's start, acknowledged by writing its
+    // D1MODE_VBLANK_STATUS (+0x6534) bit 0 set where the vertical blank starts, acknowledged by writing its
     // bit 4; the summary at +0x6544 bit 0; D1MODE_INT_MASK (+0x6540) bit 0 raises the graphics
     // interrupt (the board's, `graphics_interrupt`).
     static constexpr u32 VBLANK_STATUS = 0x6534, VLINE_STATUS = 0x653c, INT_MASK = 0x6540, INT_STATUS = 0x6544;
     bool vblank_occurred{};
-    u64 vblank_frame{};
+    // The display's events (display_events): the times each was last looked for, and the machine
+    // time of the next (the board calls display_events when it passes).
+    u64 vblank_checked{}, vline_checked{}, display_due{};
+    bool display_events(u64 now, char *why, size_t why_size);
+    [[nodiscard]] bool crtc_lines(u64 &lines, u64 &first_active, u64 &blank_start) const;
+    [[nodiscard]] bool vline_frame_offset(u64 lines, u64 first, u64 blank_start, u64 &offset) const;
     // The line compare (+0x6538): set when the line counter enters it, D1MODE_VLINE_STATUS
     // (+0x653C) bit 0 until bit 4 is written there; the summary at +0x6544 bit 16.
     bool vline_occurred{};
-    u64 vline_last{};
     // The display line counter at a machine time (xbox360_gpu.cpp); `lines`, the vertical total.
     [[nodiscard]] u64 line_counter(u64 now, u64 &lines) const;
     bool (*graphics_interrupt)(void *machine, char *why, size_t why_size){};
@@ -121,8 +137,18 @@ struct core {
     // surface offsets (+0x6124, +0x6128) and the start and end (+0x612C-0x6138), and the control word
     // (+0x6104; its bits 0-1, the depth, 2 for 32 bits). The CPU's numbers. False until
     // D1GRPH_ENABLE (+0x6100) bit 0.
+    // The display path after it (AVIVO's layout; the values the 1888 kernel writes): the CRTC's
+    // active area from its blank start and end (+0x6004 horizontal, +0x6014 vertical: start in
+    // bits 16-28, end in 0-12), the output; the viewport into the surface's window (+0x6580 start,
+    // +0x6584 size: x or width in bits 16-28, y or height in 0-12); and the scaler (+0x6590 bit 0
+    // enables it), its ratios source pixels per output pixel in 2.24 fixed point (+0x65B4
+    // horizontal, +0x65C4 vertical: 0x01800000, 1.5, for the dashboard's 960x720 on 640x480).
     struct surface {
         u32 address, pitch, x, y, width, height, control;
+        u32 out_width, out_height;
+        u32 view_x, view_y, view_width, view_height;
+        bool scaled;
+        u32 h_ratio, v_ratio;
     };
     [[nodiscard]] bool scanout(surface &s) const;
     // A display register (+0x6000-0x65FF) as the CPU wrote it: false where never written.
