@@ -197,6 +197,11 @@ struct audio_stream {
     // locked: audio callback outputs silence and does not consume the ring.
     // Streams start locked; prime_and_unlock() clears the lock after priming.
     std::atomic<bool> locked{true};
+    // Audio thread only: the stream waits to refill. A period plays only whole, so a ring that holds just one
+    // period at the callback goes silent at the first late push; after a silent period, and at the start, the
+    // stream waits for a period and a half before it plays again. The device's clock and the wall clock the
+    // emulation keeps also drift apart (tens of ppm), which drains the ring slowly.
+    bool refilling{true};
 
     // Fade-out: emulator thread sets fade_out_steps > 0 to start a fade.
     // Audio callback decrements by 1 each period; at 0 it locks and drains.
@@ -407,8 +412,10 @@ static void data_callback(ma_device *device, void *output,
         audio_stream &s = *sp;
 
         // ── Locked: output silence, do not consume ring ───────────────────
-        if (s.locked.load(std::memory_order_acquire))
+        if (s.locked.load(std::memory_order_acquire)) {
+            s.refilling = true;
             continue;
+        }
 
         // ── Fade-out: compute per-period volume multiplier ─────────────────
         f32 vol_mult = 1.0f;
@@ -460,14 +467,16 @@ static void data_callback(ma_device *device, void *output,
             apply_rate(s.cur_base_rate);
 
             u32 needed = static_cast<u32>(static_cast<u64>(frame_count) * s.applied_in_rate / device->sampleRate) + 1;
-            if (s.ring.available() < needed) {
+            if (const u32 wanted = s.refilling ? needed + needed / 2 : needed; s.ring.available() < wanted) {
+                s.refilling = true;
                 streams->underruns.fetch_add(1, std::memory_order_relaxed);
 #ifdef EMUSYNE_AUDIO_CAPTURE
-                s.ring.watch_starve(needed, s.ring.available());
+                s.ring.watch_starve(wanted, s.ring.available());
 #endif
                 if (s.capture_source && g_audio_capture) g_audio_capture->event('U', frame_count, 0);
                 continue;
             }
+            s.refilling = false;
 
             // Resample the period, splitting at rate markers so a mid-buffer native-rate change lands at its
             // exact sample. No markers (every fixed-rate stream) -> one Resample call.
@@ -494,14 +503,16 @@ static void data_callback(ma_device *device, void *output,
                 // else: cursor reached the marker exactly -> loop applies it and resumes
             }
         } else {
-            if (s.ring.available() < frame_count) {
+            if (const u32 wanted = s.refilling ? frame_count + frame_count / 2 : frame_count; s.ring.available() < wanted) {
+                s.refilling = true;
                 streams->underruns.fetch_add(1, std::memory_order_relaxed);
 #ifdef EMUSYNE_AUDIO_CAPTURE
-                s.ring.watch_starve(frame_count, s.ring.available());
+                s.ring.watch_starve(wanted, s.ring.available());
 #endif
                 if (s.capture_source && g_audio_capture) g_audio_capture->event('U', frame_count, 0);
                 continue;
             }
+            s.refilling = false;
             drain_stream_to_accum(s, g_accum, frame_count, stride);
         }
     }
