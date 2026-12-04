@@ -17411,6 +17411,13 @@ static int vulkan_main(imgui_emusyne_app &app) {
     // that way round, either way up.
     if (!android_headset()) SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
 #endif
+    // A UI test script's window does not take the focus from what the user is doing.
+    const char *ui_script_path = test_env("EMUSYNE_UI_SCRIPT");
+    const bool scripted = ui_script_path && *ui_script_path;
+    if (scripted) {
+        SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
+        wf |= SDL_WINDOW_NOT_FOCUSABLE;
+    }
     SDL_Window *window = SDL_CreateWindow(win_title.c_str(), win_w, win_h, wf);
     g_main_window = window;
     if (!window) { printf("Error: SDL_CreateWindow(): %s\n", SDL_GetError()); return 1; }
@@ -17422,7 +17429,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
 
     static vk_context vk;
     static ui_script ui;
-    if (const char *script = test_env("EMUSYNE_UI_SCRIPT"); script && *script && ui.load(script)) {
+    if (scripted && ui.load(ui_script_path)) {
         vk.swapchain_readable = true;
         audiowrap::mute_all(); // a scripted run plays its sound unheard
     }
@@ -17638,6 +17645,17 @@ static int vulkan_main(imgui_emusyne_app &app) {
         const u64 frame_began = SDL_GetTicksNS();
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
+            // A UI test script drives the app alone (its keys and clicks go to ImGui directly): the host's own
+            // keyboard and mouse are not its input, so typing elsewhere while its window has the focus does nothing.
+            if (ui.active()) {
+                switch (event.type) {
+                case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP: case SDL_EVENT_TEXT_INPUT: case SDL_EVENT_TEXT_EDITING:
+                case SDL_EVENT_MOUSE_MOTION: case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP:
+                case SDL_EVENT_MOUSE_WHEEL:
+                    continue;
+                default: break;
+                }
+            }
             if (app.el1_requested && app.benchmark_mode) {
                 // Automated EL1 run: don't let live UI controls reset or
                 // replace a core while its VM still owns mapped backing.
