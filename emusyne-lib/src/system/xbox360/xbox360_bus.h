@@ -21,6 +21,7 @@
 #include "helpers/simplebuf.h"
 #include "helpers/sys_interface.h"
 #include "xbox360_audio.h"
+#include "xbox360_xma.h"
 #include "xbox360_bar_registers.h"
 #include "xbox360_ethernet.h"
 #include "xbox360_gpu.h"
@@ -225,9 +226,9 @@ struct core final : jsm_system {
     // The audio controller's interrupt line, raised through routing slot 12 on a rising edge.
     void audio_interrupt();
     BAR::block xma{BAR::xma()};
-    // The XMA decoder's contexts marked running by a kick (+0x140, ten words, a bit each), until
-    // a lock (+0x240) or clear (+0x280) takes them out. Nothing is decoded (no XMA decoder yet).
-    std::array<u32, 10> xma_running{};
+    // The XMA decoder's contexts (xbox360_xma.h): kicked running (+0x140, ten words, a bit each),
+    // stopped by a lock (+0x240) or clear (+0x280), served each millisecond.
+    xma_decoder xmad{};
     GPU::core xenos_gpu{};
     SMC::core smc{};
     SFCX::core sfcx{};

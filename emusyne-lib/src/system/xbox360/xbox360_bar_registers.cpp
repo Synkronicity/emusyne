@@ -611,9 +611,8 @@ block xenos_gpu() {
 // The interrupt reads its status at +0x8 (bits 0-2) and acknowledges each bit at +0x208 (bit 0
 // also writes 2 to +0x210). Xenia: +0x18 the context being decoded, +0x1C the next; the exports
 // read it (low 9 bits) to wait for a context to finish, and read +0x40 (ten words, a bit per
-// context: running, inferred) before locking one. No decoding is modelled: a kick (+0x140,
-// ten words) and +0x18 stay undeclared and stop the machine, so +0x40's reads give none
-// running (xbox360_memory.cpp, bar_access).
+// context: running, inferred) before locking one. A kick (+0x140, ten words), +0x18 and +0x40
+// are handled in xbox360_memory.cpp (bar_access) and the decoding in xbox360_xma.cpp.
 static constexpr declared xma_registers[] = {
     {0x000, "+0x0 (context array address)", unwritten::stop},
     {0x004, "+0x4 (control)", unwritten::rmw},
@@ -648,7 +647,7 @@ static constexpr declared xma_registers[] = {
 
 block xma() {
     return {"PCI XMA decoder BAR0", xma_registers,
-            "xbox360 XMA decoder register written: kept, no decoding modelled",
+            "xbox360 XMA decoder register written: kept, its effect not modelled",
             "xbox360 XMA decoder register read back as last written",
             "xbox360 XMA decoder register read before written (a flush read): 0",
             "xbox360 XMA decoder scratch register read before written: power-on value unknown, 0",

@@ -1,0 +1,80 @@
+#pragma once
+// The XMA decoder's contexts (PCI 1:0.0): 320 of them, 64 bytes each in RAM at the address the
+// kernel writes to BAR0 +0x0. A kick (+0x140, ten words, a bit a context) sets one running, a
+// lock (+0x240) or clear (+0x280) stops it. While one runs and its output buffer is valid, the
+// decoder takes XMA frames from its input buffers and writes 16-bit big-endian samples to its
+// output ring, a subframe (128 samples a channel) at a time, as room appears.
+//
+// A context, in big-endian words (field names from Xenia's xma_context.h and the XMA2 notes in
+// Microsoft's xma2defs.h, documentation only; bit 0 the least significant):
+//   0: input buffer 0's packets (0-11), loops left (12-19, 255 for ever), input buffers 0 and 1
+//      valid (20, 21), the output ring's 256-byte blocks (22-26), its write offset in blocks (27-31)
+//   1: input buffer 1's packets (0-11), loop subframes (12-19), subframes to decode (20-23) and to
+//      skip (24-26), the sample rate (27-28: 24, 32, 44.1, 48 kHz), stereo (29), output valid (31)
+//   2: the input read offset in bits, into the current input buffer (0-25)
+//   3: the loop's start (0-25), 4: its end (0-25), bits in the current buffer; 4 bit 31 the
+//      current input buffer
+//   5, 6: input buffers 0 and 1, 7: the output ring, 8: a work buffer (physical addresses)
+//   9: the output ring's read offset in blocks (0-4); stop when done (30), interrupt when done (31)
+// An input buffer is whole 2048-byte packets: a 32-bit header (frames that begin in it, bits 26-31;
+// where the first frame begins, past the header, 11-25; the packets of other streams to skip to
+// reach this stream's next, 0-7), then frames, which may run on into this stream's next packet.
+//
+// How the hardware times its work is not known: here every running context is served each
+// millisecond of machine time, between slices, so the CPU never sees one mid-decode. The decoder's
+// own state (each stream's overlap, a frame's samples not yet written) is kept here, not in the
+// context's work buffer as the hardware may.
+#include <array>
+#include <cstddef>
+#include <memory>
+
+#include "component/audio/xma/xma_frame.h"
+#include "helpers/int.h"
+
+namespace XBOX360 {
+
+struct xma_decoder {
+    static constexpr u32 CONTEXTS = 320, CONTEXT_BYTES = 64, PACKET_BYTES = 2048;
+
+    // The contexts kicked and not stopped since, a bit each.
+    std::array<u32, 10> running{};
+    void kick(u32 word, u32 bits);
+    // A lock or a clear: the contexts stop (their decoding kept: xbox360_xma.cpp, serve).
+    void stop(u32 word, u32 bits, bool clear);
+
+    // Every running context served: as many frames decoded and subframes written as its input and
+    // its output ring's room allow. `ram` is physical memory (guest byte order).
+    void service(u8 *ram, u64 ram_size, u32 context_array, u64 now = 0);
+    void reset();
+
+    // XBOX360_XMA_TRACE: kicks, stops, frames and their troubles; XBOX360_XMA_DUMP=dir: each input
+    // buffer as first decoded from, as dir/ctxNNN_ADDRESS_RATE_CHANNELS.xma (raw packets).
+    bool trace{};
+    const char *dump_dir{};
+    u64 frames{}, broken{}, subframes{};
+    // The machine time of the service under way (for the trace).
+    u64 now{};
+
+    struct context {
+        ::XMA::stream stream;
+        u32 rate{}, channels{};
+        bool configured{};
+        // The decoded frame's samples (big-endian, interleaved), and the subframes still to write.
+        u8 pcm[::XMA::FRAME_SAMPLES * 2 * 2]{};
+        u32 pending{}, next_subframe{};
+        // Where the decoder left the read offset and current buffer, to tell a stream carried on
+        // from one started again.
+        bool left{};
+        u32 left_offset{}, left_current{};
+        u64 traced{};
+        u32 dumped_address{};
+    };
+    std::array<std::unique_ptr<context>, CONTEXTS> contexts;
+
+private:
+    // One context's work; its words read and written back by service.
+    void serve(u32 index, u32 w[16], u8 *ram, u64 ram_size);
+    bool next_frame(u32 index, context &c, u32 w[16], u8 *ram, u64 ram_size);
+};
+
+} // namespace XBOX360

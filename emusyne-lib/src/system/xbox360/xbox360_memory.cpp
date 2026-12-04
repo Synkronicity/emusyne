@@ -445,16 +445,14 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
         sfcx.ram_size = ram ? RAM_SIZE : 0;
     }
     if (writing && device == xma_bar && offset >= 0x140 && offset <= 0x164 && !(offset & 3)) {
-        // A kick: the contexts named start. No XMA decoding is modelled: they are marked running
-        // and nothing is decoded or written, loudly.
-        xma_running[(offset - 0x140) / 4] |= static_cast<u32>(swap_lanes(value, 4));
-        report_unmodelled("xbox360 XMA decoder", "a context kicked (+0x140-0x164): marked running, nothing decoded (no XMA decoder)");
+        // A kick: the contexts named run (xbox360_xma.h), served from the next millisecond.
+        xmad.kick((offset - 0x140) / 4, static_cast<u32>(swap_lanes(value, 4)));
         ok = true;
     } else if (writing) {
         const u32 reg = static_cast<u32>(swap_lanes(value, 4));
         // A lock (+0x240-0x264) or clear (+0x280-0x2A4) stops the contexts it names.
         if (device == xma_bar && !(offset & 3) && ((offset >= 0x240 && offset <= 0x264) || (offset >= 0x280 && offset <= 0x2a4)))
-            xma_running[(offset - (offset >= 0x280 ? 0x280 : 0x240)) / 4] &= ~reg;
+            xmad.stop((offset - (offset >= 0x280 ? 0x280 : 0x240)) / 4, reg, offset >= 0x280);
         ok = device == pci_bridge_bar ? pci_bridge.write(offset, reg, why, sizeof why)
              : device == bridge ? xenos_bridge.write(offset, reg, why, sizeof why)
              : device == gpu  ? xenos_gpu.write(offset, reg, why, sizeof why)
@@ -475,17 +473,16 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
         }
     } else if (device == xma_bar && offset == 0x18) {
         // The context being decoded (Xenia's CurrentContextIndex, low 9 bits): the exports wait
-        // while it is the one they release (1888: 0x800CA4B0). Nothing is decoded (no XMA
-        // decoder), so none is: 0x1FF, an index no context has (320 of them; inferred).
-        report_unmodelled("xbox360 XMA decoder", "the context being decoded (+0x18) read: none, 0x1FF (nothing is decoded; inferred)");
+        // while it is the one they release (1888: 0x800CA4B0). The contexts are served between
+        // slices (xbox360_xma.h), so none is mid-decode when the CPU looks: 0x1FF, an index no
+        // context has (320 of them; inferred).
         value = swap_lanes(0x1ff, 4);
         ok = true;
     } else if (device == xma_bar && offset >= 0x40 && offset <= 0x64) {
         // The XMA decoder's running contexts, a bit each (+0x40, ten words: xbox360_bar_registers.cpp,
-        // xma_registers). No decoding is modelled and a kick (+0x140) stops the machine, so no
-        // context has ever been started: none runs.
-        report_unmodelled("xbox360 XMA decoder", "running contexts (+0x40-0x64) read: those kicked and not locked or cleared since");
-        value = swap_lanes(xma_running[(offset - 0x40) / 4], 4);
+        // xma_registers): those kicked and not locked or cleared since (inferred: the exports read
+        // it before locking one).
+        value = swap_lanes(xmad.running[(offset - 0x40) / 4], 4);
         ok = true;
     } else {
         u32 reg{};

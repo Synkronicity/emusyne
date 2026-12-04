@@ -181,7 +181,7 @@ void core::reset() {
     audio_irq = false;
     ethernet.reset();
     xma.reset();
-    xma_running = {};
+    xmad.reset();
     xenos_gpu.reset();
     smc.reset();
     sfcx.reset(nand.size());
@@ -770,7 +770,8 @@ void core::run_cpu(u64 budget) {
                 ehci_interrupt(i);
             }
             ohci_frames();
-            // The audio engines play on.
+            // The XMA decoder's running contexts served, then the audio engines play on.
+            if (u32 contexts; xma.peek(0x0, contexts)) xmad.service(ram, RAM_SIZE, contexts, machine_cycles);
             audio.advance(machine_cycles, audio_memory());
             audio_interrupt();
             seed_retail_xex_key();

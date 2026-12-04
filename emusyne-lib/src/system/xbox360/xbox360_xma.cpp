@@ -1,0 +1,335 @@
+// The XMA decoder's contexts (xbox360_xma.h).
+#include "xbox360_xma.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "helpers/report_unmodelled.h"
+
+namespace XBOX360 {
+namespace {
+
+constexpr u32 PACKET_BITS = xma_decoder::PACKET_BYTES * 8;
+constexpr u32 HEADER_BITS = 32;
+// The frame length that marks the end of a stream's frames.
+constexpr u32 FINAL_FRAME = 0x7FFF;
+
+u32 be32(const u8 *p) { return (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3]; }
+void put_be32(u8 *p, u32 v) {
+    p[0] = static_cast<u8>(v >> 24);
+    p[1] = static_cast<u8>(v >> 16);
+    p[2] = static_cast<u8>(v >> 8);
+    p[3] = static_cast<u8>(v);
+}
+u32 field(u32 w, u32 at, u32 bits) { return (w >> at) & ((1u << bits) - 1); }
+void set_field(u32 &w, u32 at, u32 bits, u32 v) {
+    const u32 mask = ((1u << bits) - 1) << at;
+    w = (w & ~mask) | ((v << at) & mask);
+}
+
+// An input buffer: its packets in RAM.
+struct input {
+    const u8 *data;
+    u32 packets;
+    u32 bit(u64 pos) const { return (data[pos >> 3] >> (7 - (pos & 7))) & 1; }
+    // Where the packet's first frame begins (bits into the buffer), or ~0 where none begins in it.
+    u32 first_frame(u32 packet) const {
+        const u8 *h = data + u64(packet) * xma_decoder::PACKET_BYTES;
+        const u32 offset = ((h[0] & 3u) << 13) | (u32(h[1]) << 5) | (h[2] >> 3);
+        if (offset >= PACKET_BITS - HEADER_BITS) return ~0u;
+        return packet * PACKET_BITS + HEADER_BITS + offset;
+    }
+    // The bits at the start of the packet's data that finish a frame begun in an earlier packet.
+    u32 continued(u32 packet) const {
+        const u8 *h = data + u64(packet) * xma_decoder::PACKET_BYTES;
+        return ((h[0] & 3u) << 13) | (u32(h[1]) << 5) | (h[2] >> 3);
+    }
+    u32 bits15(u64 pos) const {
+        u32 v = 0;
+        for (u32 i = 0; i < 15; ++i) v = (v << 1) | bit(pos + i);
+        return v;
+    }
+    // This stream's packet after `packet`: past the other streams' the header says to skip.
+    u32 next_packet(u32 packet) const { return packet + 1 + data[u64(packet) * xma_decoder::PACKET_BYTES + 3]; }
+};
+
+// Bits gathered from a buffer's packets: across a packet's end to this stream's next packet,
+// past its header. False where the buffer ends first.
+struct gatherer {
+    const input &in;
+    u64 pos;
+    u32 packet;
+    bool gather(u8 *dst, u32 &dst_bit, u32 n) {
+        while (n) {
+            const u64 end = u64(packet + 1) * PACKET_BITS;
+            if (pos >= end) {
+                packet = in.next_packet(packet);
+                if (packet >= in.packets) return false;
+                pos = u64(packet) * PACKET_BITS + HEADER_BITS;
+                continue;
+            }
+            const u32 take = static_cast<u32>(std::min<u64>(n, end - pos));
+            for (u32 i = 0; i < take; ++i, ++dst_bit)
+                if (in.bit(pos + i)) dst[dst_bit >> 3] |= static_cast<u8>(0x80 >> (dst_bit & 7));
+                else dst[dst_bit >> 3] &= static_cast<u8>(~(0x80 >> (dst_bit & 7)));
+            pos += take;
+            n -= take;
+        }
+        return true;
+    }
+};
+
+const u32 RATES[4] = {24000, 32000, 44100, 48000};
+
+} // namespace
+
+void xma_decoder::reset() {
+    running = {};
+    for (auto &c : contexts) c.reset();
+    frames = broken = subframes = 0;
+    trace = std::getenv("XBOX360_XMA_TRACE") != nullptr;
+    dump_dir = std::getenv("XBOX360_XMA_DUMP");
+}
+
+void xma_decoder::kick(u32 word, u32 bits) {
+    running[word] |= bits;
+    if (trace)
+        for (u32 i = 0; i < 32; ++i)
+            if (bits >> i & 1) std::fprintf(stderr, "[xma] context %u kicked\n", word * 32 + i);
+}
+
+void xma_decoder::stop(u32 word, u32 bits, bool clear) {
+    running[word] &= ~bits;
+    for (u32 i = 0; i < 32; ++i) {
+        if (!(bits >> i & 1)) continue;
+        if (trace) std::fprintf(stderr, "[xma] context %u %s\n", word * 32 + i, clear ? "cleared" : "locked");
+    }
+}
+
+void xma_decoder::service(u8 *ram, u64 ram_size, u32 context_array, u64 at_time) {
+    now = at_time;
+    for (u32 word = 0; word < running.size(); ++word) {
+        for (u32 bits = running[word]; bits; bits &= bits - 1) {
+            const u32 index = word * 32 + static_cast<u32>(__builtin_ctz(bits));
+            const u64 at = u64(context_array) + u64(index) * CONTEXT_BYTES;
+            if (at + CONTEXT_BYTES > ram_size) {
+                report_unmodelled("xbox360 XMA decoder", "a running context outside RAM: not served", at);
+                continue;
+            }
+            u32 w[16];
+            for (u32 i = 0; i < 16; ++i) w[i] = be32(ram + at + 4 * i);
+            u32 before[16];
+            std::memcpy(before, w, sizeof w);
+            serve(index, w, ram, ram_size);
+            // Where the decoder left the stream, to know it again next time.
+            context &c = *contexts[index];
+            c.left = true;
+            c.left_offset = field(w[2], 0, 26);
+            c.left_current = field(w[4], 31, 1);
+            for (u32 i = 0; i < 16; ++i)
+                if (w[i] != before[i]) put_be32(ram + at + 4 * i, w[i]);
+        }
+    }
+}
+
+void xma_decoder::serve(u32 index, u32 w[16], u8 *ram, u64 ram_size) {
+    if (!contexts[index]) contexts[index] = std::make_unique<context>();
+    context &c = *contexts[index];
+    const u32 rate = RATES[field(w[1], 27, 2)], channels = field(w[1], 29, 1) + 1;
+    if (!c.configured || c.rate != rate || c.channels != channels) {
+        c.stream.reset(rate, channels);
+        c.rate = rate;
+        c.channels = channels;
+        c.configured = true;
+        c.pending = 0;
+        c.left = false;
+    }
+    // The stream picks up where the decoder left it, or starts again: the guest moved the read
+    // offset or the current buffer (a new sound, a seek), so the overlap and any subframes not
+    // yet written are dropped. (The hardware keeps this state in the context's work buffer; a
+    // lock or clear does not lose it: the dashboard clears its context between frames.)
+    if (c.left && (field(w[2], 0, 26) != c.left_offset || field(w[4], 31, 1) != c.left_current)) {
+        c.stream.clear();
+        c.pending = 0;
+    }
+    if (trace) {
+        u64 h = 0;
+        for (u32 i = 0; i < 10; ++i) h = h * 1000003 + w[i];
+        if (h != c.traced) {
+            c.traced = h;
+            std::fprintf(stderr, "[xma] %llu context %u:", static_cast<unsigned long long>(now), index);
+            for (u32 i = 0; i < 10; ++i) std::fprintf(stderr, " %08x", w[i]);
+            std::fprintf(stderr, "\n");
+        }
+    }
+    if (field(w[9], 30, 2)) report_unmodelled("xbox360 XMA decoder", "a context to stop or interrupt when done: not modelled");
+    if (field(w[1], 12, 8) || field(w[1], 24, 3))
+        report_unmodelled("xbox360 XMA decoder", "loop or skip subframes set: whole frames decoded and written");
+    // At most a few frames a service: a ring holds at most 31 blocks, under four stereo frames.
+    for (u32 guard = 0; guard < 64; ++guard) {
+        if (!field(w[1], 31, 1)) return; // no output buffer
+        const u32 blocks = field(w[0], 22, 5);
+        if (!blocks) {
+            report_unmodelled("xbox360 XMA decoder", "an output ring of no blocks: nothing written");
+            return;
+        }
+        if (!c.pending) {
+            if (!next_frame(index, c, w, ram, ram_size)) return;
+            continue;
+        }
+        // A subframe out: 128 samples a channel, a 256-byte block a channel.
+        const u32 write = field(w[0], 27, 5) % blocks, read = field(w[9], 0, 5) % blocks;
+        u32 room = (read + blocks - write) % blocks;
+        if (!room) room = blocks; // valid, and the offsets equal: empty
+        if (room < channels) return;
+        const u64 out = w[7];
+        if (out + u64(blocks) * 256 > ram_size) {
+            report_unmodelled("xbox360 XMA decoder", "an output ring outside RAM: nothing written", out);
+            return;
+        }
+        const u8 *from = c.pcm + c.next_subframe * ::XMA::SUBFRAME_SAMPLES * 2 * channels;
+        for (u32 b = 0; b < channels; ++b) std::memcpy(ram + out + u64((write + b) % blocks) * 256, from + b * 256, 256);
+        const u32 written = (write + channels) % blocks;
+        set_field(w[0], 27, 5, written);
+        ++subframes;
+        ++c.next_subframe;
+        --c.pending;
+        // The ring full: the output buffer no longer valid until the guest says so again.
+        if (written == read) set_field(w[1], 31, 1, 0);
+    }
+}
+
+bool xma_decoder::next_frame(u32 index, context &c, u32 w[16], u8 *ram, u64 ram_size) {
+    for (u32 guard = 0; guard < 8; ++guard) {
+        u32 current = field(w[4], 31, 1);
+        if (!field(w[0], 20 + current, 1)) {
+            if (!field(w[0], 20 + (current ^ 1), 1)) return false; // no input
+            current ^= 1;
+            set_field(w[4], 31, 1, current);
+            set_field(w[2], 0, 26, 0);
+        }
+        const u32 packets = current ? field(w[1], 0, 12) : field(w[0], 0, 12);
+        const u64 address = current ? w[6] : w[5];
+        auto done_with_buffer = [&] {
+            set_field(w[0], 20 + current, 1, 0);
+            set_field(w[4], 31, 1, current ^ 1);
+            set_field(w[2], 0, 26, 0);
+        };
+        if (!packets || address + u64(packets) * PACKET_BYTES > ram_size) {
+            report_unmodelled("xbox360 XMA decoder", "an input buffer empty or outside RAM: passed over", address);
+            done_with_buffer();
+            continue;
+        }
+        const input in{ram + address, packets};
+        if (dump_dir && c.dumped_address != address) {
+            c.dumped_address = static_cast<u32>(address);
+            char path[512];
+            std::snprintf(path, sizeof path, "%s/ctx%03u_%08x_%u_%u.xma", dump_dir, index, static_cast<u32>(address), c.rate,
+                          c.channels);
+            if (FILE *f = std::fopen(path, "wb")) {
+                std::fwrite(in.data, 1, u64(packets) * PACKET_BYTES, f);
+                std::fclose(f);
+            }
+        }
+        // The read offset: a frame's first bit; on a packet's start (where no frame can begin),
+        // the first frame of that packet or of this stream's next packet with one.
+        u64 start = field(w[2], 0, 26);
+        if (start % PACKET_BITS == 0) {
+            u32 packet = static_cast<u32>(start / PACKET_BITS);
+            while (packet < packets && in.first_frame(packet) == ~0u) packet = in.next_packet(packet);
+            if (packet >= packets) {
+                done_with_buffer();
+                continue;
+            }
+            start = in.first_frame(packet);
+        }
+        if (start >= u64(packets) * PACKET_BITS) {
+            done_with_buffer();
+            continue;
+        }
+        // The frame's bits gathered: its length first.
+        u8 bits[4100]{};
+        u32 got = 0;
+        gatherer g{in, start, static_cast<u32>(start / PACKET_BITS)};
+        if (!g.gather(bits, got, 15)) {
+            done_with_buffer();
+            continue;
+        }
+        const u32 length = (u32(bits[0]) << 7) | (bits[1] >> 1);
+        if (length == FINAL_FRAME) {
+            done_with_buffer();
+            continue;
+        }
+        if (length < 16 || !g.gather(bits, got, length - 15)) {
+            report_unmodelled("xbox360 XMA decoder", "a frame shorter than its header or past its buffer: the buffer passed over");
+            ++broken;
+            done_with_buffer();
+            continue;
+        }
+        float pcm[2][::XMA::FRAME_SAMPLES];
+        u32 decoded_length;
+        bool more;
+        char why[160];
+        if (c.stream.decode(bits, 0, length, pcm, decoded_length, more, why, sizeof why)) {
+            ++frames;
+        } else {
+            ++broken;
+            report_unmodelled("xbox360 XMA decoder", "a broken frame: a frame of silence written");
+            if (trace) std::fprintf(stderr, "[xma] context %u: frame at bit %llu broken: %s\n", index,
+                                    static_cast<unsigned long long>(start), why);
+            // Where the next begins, by the frame's last bit.
+            more = (bits[(length - 1) >> 3] >> (7 - ((length - 1) & 7))) & 1;
+        }
+        // To 16-bit big-endian, interleaved, clamped (rounded to the nearest: inferred).
+        for (u32 i = 0; i < ::XMA::FRAME_SAMPLES; ++i)
+            for (u32 ch = 0; ch < c.channels; ++ch) {
+                const float v = std::fmax(-1.0f, std::fmin(1.0f, pcm[ch][i])) * 32767.0f;
+                const i32 s = static_cast<i32>(std::lrintf(v));
+                u8 *p = c.pcm + (i * c.channels + ch) * 2;
+                p[0] = static_cast<u8>(s >> 8);
+                p[1] = static_cast<u8>(s);
+            }
+        c.pending = 4;
+        c.next_subframe = 0;
+        if (trace)
+            std::fprintf(stderr, "[xma] %llu context %u: frame at bit %llu, %u bits, more %d\n", static_cast<unsigned long long>(now), index,
+                         static_cast<unsigned long long>(start), length, more);
+        // The next frame. One that ran on into a later packet is followed by that packet's first
+        // (its last bit says nothing then). One that ended in its own packet is followed by
+        // another there when its last bit says so and that one's length fits; otherwise the bits
+        // left here begin a frame that runs on into this stream's next packet, whose header says
+        // how many of its bits finish it, and where none do what is left is padding and the next
+        // frame is that packet's first. (As libavcodec's wmaprodec.c reads XMA: documentation.)
+        u64 next;
+        const u64 end = u64(g.packet + 1) * PACKET_BITS, left = g.pos < end ? end - g.pos : 0;
+        const u32 length_here = left > 15 ? in.bits15(g.pos) : 0;
+        auto first_from = [&](u32 packet) {
+            while (packet < packets && in.first_frame(packet) == ~0u) packet = in.next_packet(packet);
+            return packet < packets ? u64(in.first_frame(packet)) : ~0ull;
+        };
+        if (g.packet != start / PACKET_BITS) {
+            next = first_from(g.packet);
+        } else if (more && length_here && length_here <= left) {
+            next = g.pos;
+        } else {
+            const u32 packet = in.next_packet(g.packet);
+            if (packet >= packets) next = ~0ull;
+            else if (left && in.continued(packet)) next = g.pos;
+            else next = first_from(packet);
+        }
+        // A loop: after the frame at its end, back to its start.
+        const u32 loops = field(w[0], 12, 8);
+        if (loops && start >= field(w[4], 0, 26) && field(w[3], 0, 26) < field(w[4], 0, 26)) {
+            next = field(w[3], 0, 26);
+            if (loops != 255) set_field(w[0], 12, 8, loops - 1);
+        }
+        if (next == ~0ull) done_with_buffer();
+        else set_field(w[2], 0, 26, static_cast<u32>(next));
+        return true;
+    }
+    return false;
+}
+
+} // namespace XBOX360
