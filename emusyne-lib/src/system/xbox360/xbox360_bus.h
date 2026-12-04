@@ -94,6 +94,10 @@ struct translation {
     // no_execute: a fetch from a no-execute or guarded page).
     enum class cause : u8 { none, segment, not_found, protection, no_execute } fault{};
     u32 shift{}; // fault with not_found: the segment's page size, for the index hint
+    // fault: the address in the page that faulted, where an access crossing a page boundary faults
+    // on its second page (DAR and the miss hint name that page, not the access's start).
+    u64 fault_at{};
+    bool fault_at_set{};
 };
 
 struct core final : jsm_system {
@@ -380,6 +384,9 @@ private:
     u8 *bytes_at(const translation &t, u32 size, bool writing);
     u64 load(u64 ea, u32 size, access a);
     bool load_checked(u64 ea, u32 size, access a, u64 &out, translation &t);
+    // An access crossing a 4 KB boundary, each byte translated on its own (xbox360_memory.cpp).
+    bool load_split(u64 ea, u32 size, access a, u64 &out, translation &t);
+    bool write_split(u64 ea, u32 size, u64 value, translation &t);
     u64 load_translated(u64 ea, u32 size, access a, const translation &t);
     bool write_checked(u64 ea, u32 size, u64 value, translation &t);
     void write_translated(u64 ea, u32 size, u64 value, const translation &t);

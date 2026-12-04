@@ -601,6 +601,7 @@ bool core::io_write(u32 io, u32 size, u64 value_in) {
 // fetch, the address fetched).
 void core::fault(const translation &t, u64 ea, u32 size, const char *what) {
     PPC::core &c = cpu();
+    if (t.fault_at_set) ea = t.fault_at; // a page-crossing access's second page
     const bool fetch = what[0] == 'f', store = what[0] == 'w';
     if (mmu_trace)
         std::fprintf(stderr, "[xbox360 mmu] thread %u: %s of %u bytes at %016llx (pc %016llx): %s\n", c.regs.pir, what,
@@ -672,6 +673,7 @@ u64 core::load(u64 ea, u32 size, access a) {
 // Nothing after the translation throws, so a cached interpreter can call this from a chain.
 bool core::load_checked(u64 ea, u32 size, access a, u64 &out, translation &t) {
     if (const u8 *p = xlat_lookup(ea, size, a)) return out = load_be(p, size), true;
+    if ((ea & 0xfff) + size > 0x1000) [[unlikely]] return load_split(ea, size, a, out, t);
     t = translate(ea, a);
     if (t.what == translation::kind::fault) return false;
     out = load_translated(ea, size, a, t);
@@ -742,9 +744,49 @@ bool core::write_checked(u64 ea, u32 size, u64 value, translation &t) {
         store_be(p, size, value);
         return true;
     }
+    if ((ea & 0xfff) + size > 0x1000) [[unlikely]] return write_split(ea, size, value, t);
     t = translate(ea, access::write);
     if (t.what == translation::kind::fault) return false;
     write_translated(ea, size, value, t);
+    return true;
+}
+
+// An unaligned access across a 4 KB boundary: the pages either side map apart, so each byte is
+// translated on its own (reading the bytes after the first page's physical address, as the
+// translation of the first byte alone would, reads another page: XAM's XUI parser read an element
+// header across 0x9144FFFF this way, got zero and refused the HUD's skin). A fault names the byte
+// whose page faulted, so DAR and the miss hint point at that page and the handler fills it.
+bool core::load_split(u64 ea, u32 size, access a, u64 &out, translation &t) {
+    u64 v = 0;
+    for (u32 i = 0; i < size; ++i) {
+        u64 b = 0;
+        if (!load_checked(ea + i, 1, a, b, t)) {
+            t.fault_at = ea + i;
+            t.fault_at_set = true;
+            return false;
+        }
+        v = (v << 8) | b;
+    }
+    out = v;
+    return true;
+}
+
+// The store's pages are checked first, so a fault on the second leaves memory as it was.
+bool core::write_split(u64 ea, u32 size, u64 value, translation &t) {
+    for (const u64 at : {ea, (ea + size - 1) & ~0xfffull}) {
+        t = translate(at, access::write);
+        if (t.what == translation::kind::fault) {
+            t.fault_at = at;
+            t.fault_at_set = true;
+            return false;
+        }
+    }
+    for (u32 i = 0; i < size; ++i)
+        if (!write_checked(ea + i, 1, (value >> (8 * (size - 1 - i))) & 0xff, t)) {
+            t.fault_at = ea + i;
+            t.fault_at_set = true;
+            return false;
+        }
     return true;
 }
 
