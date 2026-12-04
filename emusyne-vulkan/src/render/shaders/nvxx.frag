@@ -18,7 +18,8 @@ layout(location=7) noperspective in float v_q;
 float v_w;
 #define v_diffuse (q_diffuse*v_w)
 #define v_specular (q_specular*v_w)
-#define v_fog (q_fog*v_w)
+// The fog factor between 0 and 1 here, per pixel (nvxx_vertex.glsl nvxx_fog_register).
+#define v_fog clamp(q_fog*v_w, 0.0, 1.0)
 #define v_tex0 (q_tex0*v_w)
 #define v_tex1 (q_tex1*v_w)
 #define v_tex2 (q_tex2*v_w)
