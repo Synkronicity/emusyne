@@ -242,6 +242,18 @@ struct buffer {
     void cmeq0_4s(u32 vd, u32 vn) { put(0x4EA09800u | vn << 5 | vd); }
     // bsl vd.16b: vd = (vd & vn) | (~vd & vm).
     void bsl_16b(u32 vd, u32 vn, u32 vm) { put(0x6E601C00u | vm << 16 | vn << 5 | vd); }
+    // Word lanes (.4s).
+    void add_4s(u32 vd, u32 vn, u32 vm) { put(0x4EA08400u | vm << 16 | vn << 5 | vd); }
+    void umax_4s(u32 vd, u32 vn, u32 vm) { put(0x6EA06400u | vm << 16 | vn << 5 | vd); }
+    void umin_4s(u32 vd, u32 vn, u32 vm) { put(0x6EA06C00u | vm << 16 | vn << 5 | vd); }
+    void smax_4s(u32 vd, u32 vn, u32 vm) { put(0x4EA06400u | vm << 16 | vn << 5 | vd); }
+    void smin_4s(u32 vd, u32 vn, u32 vm) { put(0x4EA06C00u | vm << 16 | vn << 5 | vd); }
+    // Shifts by each lane's low byte, signed: left where positive, right where negative.
+    void ushl_4s(u32 vd, u32 vn, u32 vm) { put(0x6EA04400u | vm << 16 | vn << 5 | vd); }
+    void sshl_4s(u32 vd, u32 vn, u32 vm) { put(0x4EA04400u | vm << 16 | vn << 5 | vd); }
+    void neg_4s(u32 vd, u32 vn) { put(0x6EA0B800u | vn << 5 | vd); }
+    void zip1_4s(u32 vd, u32 vn, u32 vm) { put(0x4E803800u | vm << 16 | vn << 5 | vd); }
+    void zip2_4s(u32 vd, u32 vn, u32 vm) { put(0x4E807800u | vm << 16 | vn << 5 | vd); }
     // tbl vd.16b, {vn.16b}, vm.16b: an index of 16 or more gives 0.
     void tbl_16b(u32 vd, u32 vn, u32 vm) { put(0x4E000000u | vm << 16 | vn << 5 | vd); }
     // casal: compare [xn] with ws (which gets the old value); where equal, store wt (or x).

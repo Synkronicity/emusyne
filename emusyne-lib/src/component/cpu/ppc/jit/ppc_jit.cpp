@@ -1315,6 +1315,54 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         a.str_q(0, D1, vreg(d));
         return result::done;
     }
+    // Word-lane integer ops: a register's lane i is its word i, so these are NEON's .4s forms.
+    if (base == "vadduwm" || base == "vmaxuw" || base == "vminuw" || base == "vmaxsw" || base == "vminsw" ||
+        base == "vslw" || base == "vsrw" || base == "vsraw" || base == "vmrghw" || base == "vmrglw") {
+        uses_vec = true;
+        vbase();
+        a.ldr_q(0, D1, vreg(va));
+        a.ldr_q(1, D1, vreg(vb));
+        if (base == "vadduwm") a.add_4s(0, 0, 1);
+        else if (base == "vmaxuw") a.umax_4s(0, 0, 1);
+        else if (base == "vminuw") a.umin_4s(0, 0, 1);
+        else if (base == "vmaxsw") a.smax_4s(0, 0, 1);
+        else if (base == "vminsw") a.smin_4s(0, 0, 1);
+        else if (base == "vmrghw") a.zip1_4s(0, 0, 1);
+        else if (base == "vmrglw") a.zip2_4s(0, 0, 1);
+        else {
+            // By each word of vB modulo 32: its low five bits, negated for the right shifts.
+            a.movz(T0, 31, 0, false);
+            a.dup_4s_w(2, T0);
+            a.and_16b(1, 1, 2);
+            if (base != "vslw") a.neg_4s(1, 1);
+            if (base == "vsraw") a.sshl_4s(0, 0, 1);
+            else a.ushl_4s(0, 0, 1);
+        }
+        a.str_q(0, D1, vreg(d));
+        return result::done;
+    }
+    // vrlimi128: vB rotated left by z words, the words IMM selects (bit 3 word 0 ... bit 0 word 3)
+    // put into vD.
+    if (name == "vrlimi128") {
+        uses_vec = true;
+        vbase();
+        const u32 mask = (op >> 16) & 15, z = (op >> 6) & 3;
+        a.ldr_q(0, D1, vreg(d));
+        a.ldr_q(1, D1, vreg(vb));
+        if (z) a.ext_16b(1, 1, 1, 4 * z);
+        u64 lo = 0, hi = 0;
+        if (mask & 8) lo |= 0xffffffffull;
+        if (mask & 4) lo |= 0xffffffff00000000ull;
+        if (mask & 2) hi |= 0xffffffffull;
+        if (mask & 1) hi |= 0xffffffff00000000ull;
+        a.mov_imm(T0, lo);
+        a.mov_imm(T1, hi);
+        a.fmov_d_x(2, T0);
+        a.ins_d1(2, T1);
+        a.bsl_16b(2, 1, 0);
+        a.str_q(2, D1, vreg(d));
+        return result::done;
+    }
     // vsldoi: bytes sh..sh+15 of vA then vB, big-endian: an ext between rev32s.
     if (base == "vsldoi") {
         uses_vec = true;
