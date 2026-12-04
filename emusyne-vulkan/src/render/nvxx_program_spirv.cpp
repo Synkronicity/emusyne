@@ -14,7 +14,7 @@ constexpr std::string_view function_names[] = {
     "nvxx_attribute", "nvxx_row", "nvxx_row_by_a0",
     "nvxx_mac_mul", "nvxx_mac_add", "nvxx_mac_mad", "nvxx_mac_dp3", "nvxx_mac_dph", "nvxx_mac_dp4", "nvxx_mac_dst",
     "nvxx_mac_min", "nvxx_mac_max", "nvxx_mac_slt", "nvxx_mac_sge", "nvxx_mac_arl",
-    "nvxx_ilu_rcp", "nvxx_ilu_rcc", "nvxx_ilu_rsq", "nvxx_ilu_exp", "nvxx_ilu_log", "nvxx_ilu_lit",
+    "nvxx_ilu_rcp", "nvxx_ilu_rcc", "nvxx_ilu_rsq", "nvxx_ilu_exp", "nvxx_ilu_log", "nvxx_ilu_lit", "nvxx_point_size",
     "nvxx_generated"
 };
 constexpr std::string_view output_names[] = {"o_pos", "o_d0", "o_d1", "o_fog", "o_pts", "o_t0", "o_t1", "o_t2", "o_t3"};
@@ -179,6 +179,8 @@ std::vector<u32> nvxx_program_generator::module(std::span<const u32> words) cons
             r = masked(r, ilu_result, out_ilu);
         }
     }
+    // oPts (output 4) at most a point's largest size, as the shader's nvxx_point_size.
+    if (out[4] != initial) out[4] = call(point_size, {out[4]}, type_vec4);
     for (u32 o = 0; o < outputs; ++o)
         if (out[o] != initial) put(code, OpStore, {output_ids[o], out[o]});
     put(code, OpReturn, {});

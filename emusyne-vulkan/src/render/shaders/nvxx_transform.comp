@@ -100,6 +100,9 @@ vec4 nvxx_ilu_lit(const vec4 c) {
     const uint lit = uint(c.x > 0.0) & uint(c.y > 0.0);
     return vec4(1.0, mix(0.0, c.x, c.x > 0.0), mix(0.0, pow(c.y, clamp(c.w, -limit, limit)), lit != 0u), 1.0);
 }
+// A point's size from oPts: 6.3 fixed point, at most 63.875 pixels (the console draws a size of 100 as 63
+// pixels across). Only a program writing oPts reaches it.
+vec4 nvxx_point_size(const vec4 v) { return min(v, vec4(63.875)); }
 void nvxx_execute(uvec4 op, uvec4 target, vec4 a, vec4 b, vec4 c, out vec4 mac_result, out vec4 ilu_result) {
     const uint mac = op.x & 0xfu, ilu = (op.x >> 4) & 7u;
     mac_result = vec4(0.0);
@@ -139,7 +142,7 @@ void nvxx_execute(uvec4 op, uvec4 target, vec4 a, vec4 b, vec4 c, out vec4 mac_r
             case 3u: o_d0 = mix(o_d0, result, m); break;
             case 4u: o_d1 = mix(o_d1, result, m); break;
             case 5u: o_fog = mix(o_fog, result, m); break;
-            case 6u: o_pts = mix(o_pts, result, m); break;
+            case 6u: o_pts = mix(o_pts, nvxx_point_size(result), m); break;
             case 9u: o_t0 = mix(o_t0, result, m); break;
             case 10u: o_t1 = mix(o_t1, result, m); break;
             case 11u: o_t2 = mix(o_t2, result, m); break;
@@ -209,7 +212,7 @@ void nvxx_generated(const uint state, const uint base, const uint constants) {
             nvxx_mac_mul(v, v) + nvxx_mac_add(v, v) + nvxx_mac_mad(v, v, v) + nvxx_mac_dp3(v, v) + nvxx_mac_dph(v, v) +
             nvxx_mac_dp4(v, v) + nvxx_mac_dst(v, v) + nvxx_mac_min(v, v) + nvxx_mac_max(v, v) + nvxx_mac_slt(v, v) +
             nvxx_mac_sge(v, v) + nvxx_ilu_rcp(v) + nvxx_ilu_rcc(v) + nvxx_ilu_rsq(v) + nvxx_ilu_exp(v) + nvxx_ilu_log(v) +
-            nvxx_ilu_lit(v);
+            nvxx_ilu_lit(v) + nvxx_point_size(v);
 }
 #endif
 

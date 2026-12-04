@@ -15,7 +15,7 @@ private:
     enum function : u32 {
         attribute, row, row_by_a0,
         mac_mul, mac_add, mac_mad, mac_dp3, mac_dph, mac_dp4, mac_dst, mac_min, mac_max, mac_slt, mac_sge, mac_arl,
-        ilu_rcp, ilu_rcc, ilu_rsq, ilu_exp, ilu_log, ilu_lit,
+        ilu_rcp, ilu_rcc, ilu_rsq, ilu_exp, ilu_log, ilu_lit, point_size,
         generated, functions
     };
     static constexpr u32 outputs = 9;
