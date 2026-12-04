@@ -10,6 +10,7 @@
 
 #include "helpers/report_unmodelled.h"
 #include "render/vk_context.h"
+#include "system/xbox360/xenos_texture.h"
 #include "system/xbox360/xenos_tiling.h"
 #include "vma/vk_mem_alloc.h"
 
@@ -793,6 +794,10 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             // word after the swap, as red (Xenia's R8 for k_8: 0 green and blue, 1 alpha).
             auto *out = static_cast<u32 *>(staging.mapped);
             const bool eight = (f[1] & 0x3f) == 2;
+            if (X::texture_compressed(f[1] & 0x3f)) {
+                // DXT: its blocks decoded to RGBA8 here (xenos_texture.h).
+                X::decode_compressed(f[1] & 0x3f, bytes.data(), bytes.size(), pitch, width, height, endian, tiled, out);
+            } else
             for (u32 y = 0; y < height; ++y)
                 for (u32 x = 0; x < width; ++x) {
                     if (eight) {

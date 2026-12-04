@@ -1,0 +1,105 @@
+// Xenos's block-compressed textures (xenos_texture.h).
+#include "xenos_texture.h"
+
+#include <bit>
+#include <cstring>
+
+#include "helpers/report_unmodelled.h"
+#include "xenos_tiling.h"
+
+namespace XBOX360::XENOS {
+
+namespace {
+
+u32 swap_word(u32 v, u32 mode) {
+    switch (mode & 3) {
+        case 1: return ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
+        case 2: return std::byteswap(v);
+        case 3: return (v << 16) | (v >> 16);
+        default: return v;
+    }
+}
+
+// A 5:6:5 colour widened to 8 bits a channel by repeating its top bits.
+void expand565(u32 c, u32 rgb[3]) {
+    const u32 r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
+    rgb[0] = (r << 3) | (r >> 2);
+    rgb[1] = (g << 2) | (g >> 4);
+    rgb[2] = (b << 3) | (b >> 2);
+}
+
+// The colour block's first word (after the swap): its endpoints' four colours, RGBA8.
+void colour_block(u32 w0, bool four_always, u32 colours[4]) {
+    const u32 c0 = w0 & 0xffff, c1 = w0 >> 16;
+    u32 a[3], b[3];
+    expand565(c0, a);
+    expand565(c1, b);
+    const auto pack = [](u32 r, u32 g, u32 bl, u32 al) { return r | (g << 8) | (bl << 16) | (al << 24); };
+    colours[0] = pack(a[0], a[1], a[2], 255);
+    colours[1] = pack(b[0], b[1], b[2], 255);
+    if (four_always || c0 > c1) {
+        colours[2] = pack((2 * a[0] + b[0] + 1) / 3, (2 * a[1] + b[1] + 1) / 3, (2 * a[2] + b[2] + 1) / 3, 255);
+        colours[3] = pack((a[0] + 2 * b[0] + 1) / 3, (a[1] + 2 * b[1] + 1) / 3, (a[2] + 2 * b[2] + 1) / 3, 255);
+    } else {
+        colours[2] = pack((a[0] + b[0] + 1) / 2, (a[1] + b[1] + 1) / 2, (a[2] + b[2] + 1) / 2, 255);
+        colours[3] = 0;
+    }
+}
+
+} // namespace
+
+u32 compressed_bytes(u32 format, u32 pitch, u32 height, bool tiled) {
+    const u32 log2 = block_bytes_log2(format), blocks_wide = (pitch + 3) / 4, blocks_high = (height + 3) / 4;
+    return tiled ? tiled_bytes_2d(blocks_wide, blocks_high, log2) : (blocks_wide * blocks_high) << log2;
+}
+
+void decode_compressed(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 width, u32 height, u32 endian, bool tiled,
+                       u32 *out) {
+    report_unmodelled("xbox360 Xenos GPU",
+                      "DXT colours and alphas between the endpoints rounded to nearest (the S3TC formulas); Xenos's own rounding is not sourced");
+    const u32 log2 = block_bytes_log2(format), block = 1u << log2, blocks_wide = (pitch + 3) / 4;
+    for (u32 by = 0; by * 4 < height; ++by)
+        for (u32 bx = 0; bx * 4 < width; ++bx) {
+            const u32 index = tiled ? tiled_offset_2d(bx, by, blocks_wide, log2) : by * blocks_wide + bx;
+            const size_t at = size_t{index} << log2;
+            u32 w[4]{};
+            if (at + block <= size) std::memcpy(w, bytes + at, block);
+            for (u32 i = 0; i < block / 4; ++i) w[i] = swap_word(w[i], endian);
+            // The colour block is the last 8 bytes; DXT2/3's alpha (4 bits a texel) or DXT4/5's
+            // (two endpoints and 3-bit indices) the first 8.
+            const u32 cw0 = format == TF_DXT1 ? w[0] : w[2], cw1 = format == TF_DXT1 ? w[1] : w[3];
+            u32 colours[4];
+            colour_block(cw0, format != TF_DXT1, colours);
+            u32 alphas[8]{};
+            u64 alpha_bits = 0;
+            if (format == TF_DXT4_5) {
+                const u32 a0 = w[0] & 0xff, a1 = (w[0] >> 8) & 0xff;
+                alpha_bits = (u64{w[0]} >> 16) | (u64{w[1]} << 16);
+                alphas[0] = a0;
+                alphas[1] = a1;
+                if (a0 > a1) {
+                    for (u32 k = 1; k < 7; ++k) alphas[k + 1] = ((7 - k) * a0 + k * a1 + 3) / 7;
+                } else {
+                    for (u32 k = 1; k < 5; ++k) alphas[k + 1] = ((5 - k) * a0 + k * a1 + 2) / 5;
+                    alphas[6] = 0;
+                    alphas[7] = 255;
+                }
+            }
+            for (u32 ty = 0; ty < 4; ++ty)
+                for (u32 tx = 0; tx < 4; ++tx) {
+                    const u32 x = bx * 4 + tx, y = by * 4 + ty;
+                    if (x >= width || y >= height) continue;
+                    const u32 t = ty * 4 + tx;
+                    u32 texel = colours[(cw1 >> (2 * t)) & 3];
+                    if (format == TF_DXT2_3) {
+                        const u32 nibble = (t < 8 ? w[0] >> (4 * t) : w[1] >> (4 * (t - 8))) & 15;
+                        texel = (texel & 0xffffffu) | ((nibble * 17) << 24);
+                    } else if (format == TF_DXT4_5) {
+                        texel = (texel & 0xffffffu) | (alphas[(alpha_bits >> (3 * t)) & 7] << 24);
+                    }
+                    out[y * width + x] = texel;
+                }
+        }
+}
+
+} // namespace XBOX360::XENOS
