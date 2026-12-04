@@ -377,9 +377,11 @@ struct core {
     // when LPCR[LPES0] is 0 (Figure 28, "e"). The request stays until the interrupt controller's
     // acknowledge.
     void take_external_interrupt();
-    // The Decrementer interrupt (vector 0x900), MSR[HV] as the External interrupt's: the Xenon's
-    // hypervisor handles 0x900 as it does 0x500 (HSPRG0, SRR0/SRR1) and forwards it to the kernel.
-    // Inferred from that code; the machine takes it where it takes external interrupts.
+    // The Decrementer interrupt (Book III 5.5.11, PowerPC Operating Environment Architecture 2.02):
+    // taken where MSR[EE] is 1, SRR0 the next instruction, SRR1 33:36 and 42:47 0, vector 0x900;
+    // MSR[HV] by Figure 28's "m": set where LPCR[LPES1] is 0, else unchanged (not the External
+    // interrupt's LPES0). The Xenon's hypervisor handles 0x900 with HSPRG0 and forwards it to the
+    // kernel. The machine takes it where it takes external interrupts.
     void take_decrementer_interrupt();
     // DEC's bit 0 changed from 0 to 1 and the interrupt has not been taken.
     bool dec_pending{};

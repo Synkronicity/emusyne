@@ -61,7 +61,7 @@ void core::take_external_interrupt() { deliver(0x500, regs.pc, 0, !(shared->lpcr
 
 void core::take_decrementer_interrupt() {
     dec_pending = false;
-    deliver(0x900, regs.pc, 0, !(shared->lpcr & LPCR_LPES0));
+    deliver(0x900, regs.pc, 0, !(shared->lpcr & LPCR_LPES1));
 }
 
 void core::deliver(u32 vector, u64 srr0, u64 cause, bool to_hypervisor) {
