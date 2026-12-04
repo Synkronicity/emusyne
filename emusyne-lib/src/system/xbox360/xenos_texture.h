@@ -12,7 +12,7 @@
 namespace XBOX360::XENOS {
 
 // Texture formats (Xenia's TextureFormat numbering).
-constexpr u32 TF_8 = 2, TF_8_8_8_8 = 6, TF_DXT1 = 0x12, TF_DXT2_3 = 0x13, TF_DXT4_5 = 0x14;
+constexpr u32 TF_8 = 2, TF_8_8_8_8 = 6, TF_DXT1 = 0x12, TF_DXT2_3 = 0x13, TF_DXT4_5 = 0x14, TF_32_FLOAT = 36;
 
 [[nodiscard]] constexpr bool texture_compressed(u32 format) { return format >= TF_DXT1 && format <= TF_DXT4_5; }
 // A compressed format's block size, log2 bytes.

@@ -203,8 +203,8 @@ bool xenos_renderer::make_image(u32 width, u32 height, VkFormat format, VkSample
     vi.image = out.handle;
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
     vi.format = format;
-    vi.subresourceRange = {format == TARGET_FORMAT ? VkImageAspectFlags{VK_IMAGE_ASPECT_COLOR_BIT}
-                                                   : VkImageAspectFlags{VK_IMAGE_ASPECT_DEPTH_BIT},
+    vi.subresourceRange = {format != depth_format ? VkImageAspectFlags{VK_IMAGE_ASPECT_COLOR_BIT}
+                                                  : VkImageAspectFlags{VK_IMAGE_ASPECT_DEPTH_BIT},
                            0, 1, 0, 1};
     return vkCreateImageView(device, &vi, nullptr, &out.view) == VK_SUCCESS;
 }
@@ -267,44 +267,8 @@ bool xenos_renderer::setup(vk_context *context) {
     vkGetPhysicalDeviceFormatProperties(vk->phys, VK_FORMAT_D32_SFLOAT_S8_UINT, &fp);
     depth_format = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) ? VK_FORMAT_D32_SFLOAT_S8_UINT
                                                                                                : VK_FORMAT_D24_UNORM_S8_UINT;
-    for (u32 msaa = 0; msaa < 3; ++msaa) {
-        VkAttachmentDescription attachments[2]{};
-        for (auto &a : attachments) {
-            a.samples = samples_of(msaa);
-            a.loadOp = a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-            a.storeOp = a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
-        }
-        attachments[0].format = TARGET_FORMAT;
-        attachments[0].initialLayout = attachments[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        attachments[1].format = depth_format;
-        attachments[1].initialLayout = attachments[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-        VkAttachmentReference color_ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-        VkAttachmentReference depth_ref{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
-        VkSubpassDescription subpass{};
-        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-        subpass.colorAttachmentCount = 1;
-        subpass.pColorAttachments = &color_ref;
-        subpass.pDepthStencilAttachment = &depth_ref;
-        constexpr VkPipelineStageFlags attachment_stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-                                                           VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-                                                           VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-        constexpr VkAccessFlags attachment_access = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                                                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                                                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        VkSubpassDependency dependencies[2]{};
-        dependencies[0] = {VK_SUBPASS_EXTERNAL, 0, attachment_stages | VK_PIPELINE_STAGE_TRANSFER_BIT, attachment_stages,
-                           attachment_access | VK_ACCESS_TRANSFER_WRITE_BIT, attachment_access, 0};
-        dependencies[1] = {0, VK_SUBPASS_EXTERNAL, attachment_stages, attachment_stages | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                           attachment_access, attachment_access | VK_ACCESS_TRANSFER_READ_BIT, 0};
-        VkRenderPassCreateInfo rpi{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
-        rpi.attachmentCount = 2;
-        rpi.pAttachments = attachments;
-        rpi.subpassCount = 1;
-        rpi.pSubpasses = &subpass;
-        rpi.dependencyCount = 2;
-        rpi.pDependencies = dependencies;
-        if (vkCreateRenderPass(device, &rpi, nullptr, &passes[msaa]) != VK_SUCCESS) return false;
-    }
+    for (u32 msaa = 0; msaa < 3; ++msaa)
+        if (!pass_for(TARGET_FORMAT, msaa)) return false;
 
     VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * MAX_COMMANDS},
                                      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, TEXTURE_BINDINGS * MAX_COMMANDS}};
@@ -361,9 +325,10 @@ void xenos_renderer::teardown() {
     if (fence) vkDestroyFence(device, fence, nullptr);
     if (commands_buffer) vkFreeCommandBuffers(device, vk->cmd_pool, 1, &commands_buffer);
     if (pool) vkDestroyDescriptorPool(device, pool, nullptr);
-    for (auto &p : passes)
+    for (auto &[key, p] : passes)
         if (p) vkDestroyRenderPass(device, p, nullptr);
-    passes = {};
+    passes.clear();
+    blend_support.clear();
     if (layout) vkDestroyPipelineLayout(device, layout, nullptr);
     if (set_layout) vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
     fence = {};
@@ -374,9 +339,64 @@ void xenos_renderer::teardown() {
     device = {};
 }
 
-xenos_renderer::target *xenos_renderer::target_for(bool depth, u32 base, u32 pitch, u32 msaa, u32 rows, std::string &error) {
+VkRenderPass xenos_renderer::pass_for(VkFormat color, u32 msaa) {
+    if (const auto found = passes.find({color, msaa}); found != passes.end()) return found->second;
+    VkAttachmentDescription attachments[2]{};
+    for (auto &a : attachments) {
+        a.samples = samples_of(msaa);
+        a.loadOp = a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        a.storeOp = a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+    }
+    attachments[0].format = color;
+    attachments[0].initialLayout = attachments[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    attachments[1].format = depth_format;
+    attachments[1].initialLayout = attachments[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    VkAttachmentReference color_ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkAttachmentReference depth_ref{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = &color_ref;
+    subpass.pDepthStencilAttachment = &depth_ref;
+    constexpr VkPipelineStageFlags attachment_stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                                       VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                                       VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    constexpr VkAccessFlags attachment_access = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    VkSubpassDependency dependencies[2]{};
+    dependencies[0] = {VK_SUBPASS_EXTERNAL, 0, attachment_stages | VK_PIPELINE_STAGE_TRANSFER_BIT, attachment_stages,
+                       attachment_access | VK_ACCESS_TRANSFER_WRITE_BIT, attachment_access, 0};
+    dependencies[1] = {0, VK_SUBPASS_EXTERNAL, attachment_stages, attachment_stages | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       attachment_access, attachment_access | VK_ACCESS_TRANSFER_READ_BIT, 0};
+    VkRenderPassCreateInfo rpi{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    rpi.attachmentCount = 2;
+    rpi.pAttachments = attachments;
+    rpi.subpassCount = 1;
+    rpi.pSubpasses = &subpass;
+    rpi.dependencyCount = 2;
+    rpi.pDependencies = dependencies;
+    VkRenderPass pass{};
+    if (vkCreateRenderPass(device, &rpi, nullptr, &pass) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return passes[{color, msaa}] = pass;
+}
+
+bool xenos_renderer::blendable(VkFormat color) {
+    if (const auto found = blend_support.find(color); found != blend_support.end()) return found->second;
+    VkFormatProperties fp{};
+    vkGetPhysicalDeviceFormatProperties(vk->phys, color, &fp);
+    return blend_support[color] = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0;
+}
+
+VkFormat xenos_renderer::color_format(u32 format) {
+    // Xenia's ColorRenderTargetFormat numbering: 0 k_8_8_8_8, 0xE k_32_FLOAT.
+    return format == 0xe ? VK_FORMAT_R32_SFLOAT : TARGET_FORMAT;
+}
+
+xenos_renderer::target *xenos_renderer::target_for(bool depth, u32 base, u32 pitch, u32 msaa, u32 format, u32 rows, std::string &error) {
     rows = std::clamp((rows + 15) & ~15u, 16u, 16384u);
-    const u64 key = target_key(depth, base, pitch, msaa);
+    if (depth) format = 0;
+    const u64 key = target_key(depth, base, pitch, msaa, format);
     auto found = targets.find(key);
     if (found != targets.end() && found->second.height >= rows) return &found->second;
     target made;
@@ -384,13 +404,14 @@ xenos_renderer::target *xenos_renderer::target_for(bool depth, u32 base, u32 pit
     made.height = rows;
     made.samples = samples_of(msaa);
     made.depth = depth;
+    made.format = format;
     made.key = key;
     made.base = base;
     made.pitch = pitch;
     made.msaa = msaa;
     const VkImageUsageFlags usage = (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
                                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if (!make_image(pitch, rows, depth ? depth_format : TARGET_FORMAT, made.samples, usage, made.img)) {
+    if (!make_image(pitch, rows, depth ? depth_format : color_format(format), made.samples, usage, made.img)) {
         error = "xenos renderer: a render target's image could not be made";
         return nullptr;
     }
@@ -495,8 +516,8 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
             const auto found = targets.find(from);
             if (found == targets.end()) continue;
             const target &u = found->second;
-            if (u.depth != t.depth || u.samples != t.samples) {
-                report_unmodelled("xenos renderer", "EDRAM tiles a target of another kind or MSAA mode wrote last: not carried over (no reinterpretation modelled)");
+            if (u.depth != t.depth || u.samples != t.samples || u.img.format != t.img.format) {
+                report_unmodelled("xenos renderer", "EDRAM tiles a target of another kind, format or MSAA mode wrote last: not carried over (no reinterpretation modelled)");
                 continue;
             }
             const u32 utw = tile_width(u.msaa), uth = tile_height(u.msaa), u_row = (u.pitch + utw - 1) / utw;
@@ -570,7 +591,11 @@ VkFramebuffer xenos_renderer::framebuffer_for(const target &color, const target 
     if (const auto found = framebuffers.find(key); found != framebuffers.end()) return found->second;
     const VkImageView views[2] = {color.img.view, depth.img.view};
     VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-    fi.renderPass = passes[color.samples == VK_SAMPLE_COUNT_4_BIT ? 2 : color.samples == VK_SAMPLE_COUNT_2_BIT ? 1 : 0];
+    fi.renderPass = pass_for(color.img.format, color.msaa);
+    if (!fi.renderPass) {
+        error = "xenos renderer: a render pass could not be made";
+        return VK_NULL_HANDLE;
+    }
     fi.attachmentCount = 2;
     fi.pAttachments = views;
     fi.width = extent.width;
@@ -603,12 +628,13 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, VkShaderModule v
     const u32 prim = c.initiator & 0x3f, mode = c.reg(CTX::PA_SU_SC_MODE_CNTL) & 7, blend = c.reg(CTX::RB_BLENDCONTROL0),
               mask = c.reg(CTX::RB_COLOR_MASK) & 0xf, depth = c.reg(CTX::RB_DEPTHCONTROL) & 0xfffff,
               msaa = (c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3;
+    const VkFormat color = color_format((c.reg(CTX::RB_COLOR_INFO) >> 16) & 0xf);
     // Primitive restart: indices from memory, PA_SU_SC_MODE_CNTL's multi_prim_ib_ena (bit 21), a
     // strip or fan (Vulkan restarts no lists).
     const bool restart = c.indices >= 0 && ((c.reg(CTX::PA_SU_SC_MODE_CNTL) >> 21) & 1) && (prim == 3 || prim == 5 || prim == 6);
     u64 key = 0xcbf29ce484222325ull;
     for (u64 v : {reinterpret_cast<u64>(vs), reinterpret_cast<u64>(ps), u64{prim}, u64{mode}, u64{blend}, u64{mask}, u64{depth}, u64{msaa},
-                  u64{restart}})
+                  u64{restart}, u64{color}})
         key = mix(key, v);
     if (const auto found = pipelines.find(key); found != pipelines.end()) return found->second;
 
@@ -651,6 +677,10 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, VkShaderModule v
     attachment.alphaBlendOp = blend_op((blend >> 21) & 7);
     attachment.dstAlphaBlendFactor = blend_factor((blend >> 24) & 0x1f);
     attachment.blendEnable = (blend & 0x1fff1fff) != 0x00010001;
+    if (attachment.blendEnable && !blendable(color)) {
+        report_unmodelled("xenos renderer", "a draw blending into a colour format the device cannot blend: drawn unblended");
+        attachment.blendEnable = VK_FALSE;
+    }
     attachment.colorWriteMask = mask;
     VkPipelineColorBlendStateCreateInfo blending{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     blending.attachmentCount = 1;
@@ -672,7 +702,11 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, VkShaderModule v
     gi.pDepthStencilState = &depth_stencil;
     gi.pDynamicState = &dynamic;
     gi.layout = layout;
-    gi.renderPass = passes[msaa];
+    gi.renderPass = pass_for(color, msaa);
+    if (!gi.renderPass) {
+        error = "xenos renderer: a render pass could not be made";
+        return VK_NULL_HANDLE;
+    }
     VkPipeline p{};
     if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gi, nullptr, &p) != VK_SUCCESS) {
         error = "xenos renderer: a draw's pipeline could not be made";
@@ -681,14 +715,28 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, VkShaderModule v
     return pipelines[key] = p;
 }
 
-VkSampler xenos_renderer::sampler(const u32 *fetch) {
+bool xenos_renderer::float_filterable() {
+    if (float_filter < 0) {
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(vk->phys, VK_FORMAT_R32_SFLOAT, &fp);
+        float_filter = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ? 1 : 0;
+    }
+    return float_filter == 1;
+}
+
+VkSampler xenos_renderer::sampler(const u32 *fetch, bool nearest_only) {
     // Clamps (dword 0, bits 10-12 x, 13-15 y) and filters (dword 3, bits 19-20 magnification,
-    // 21-22 minification): the capture refused the rest.
-    const u32 key = ((fetch[0] >> 10) & 0x3f) | (((fetch[3] >> 19) & 0xf) << 6);
+    // 21-22 minification): the capture refused the rest. `nearest_only`: a format the device
+    // cannot filter (32-bit float on some), sampled nearest (reported).
+    u32 key = ((fetch[0] >> 10) & 0x3f) | (((fetch[3] >> 19) & 0xf) << 6);
+    if (nearest_only && (key >> 6)) {
+        report_unmodelled("xenos renderer", "a 32-bit float texture filtered linearly where the device cannot: sampled nearest");
+        key &= 0x3f;
+    }
     if (const auto found = samplers.find(key); found != samplers.end()) return found->second;
     VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-    si.magFilter = ((fetch[3] >> 19) & 3) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-    si.minFilter = ((fetch[3] >> 21) & 3) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    si.magFilter = ((key >> 6) & 3) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    si.minFilter = ((key >> 8) & 3) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
     si.addressModeU = address_mode((fetch[0] >> 10) & 7);
     si.addressModeV = address_mode((fetch[0] >> 13) & 7);
@@ -712,9 +760,9 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         const u32 pitch = c.reg(CTX::RB_SURFACE_INFO) & 0x3fff, msaa = (c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3;
         u32 rows = c.rect_y + c.rect_h;
         if (c.what == X::render_command::kind::draw) rows = (c.reg(CTX::PA_SC_WINDOW_SCISSOR_BR) >> 16) & 0x7fff;
-        color = target_for(false, c.reg(CTX::RB_COLOR_INFO) & 0xfff, pitch, msaa, rows, error);
+        color = target_for(false, c.reg(CTX::RB_COLOR_INFO) & 0xfff, pitch, msaa, (c.reg(CTX::RB_COLOR_INFO) >> 16) & 0xf, rows, error);
         if (!color) return false;
-        depth = target_for(true, c.reg(CTX::RB_DEPTH_INFO) & 0xfff, pitch, msaa, color->height, error);
+        depth = target_for(true, c.reg(CTX::RB_DEPTH_INFO) & 0xfff, pitch, msaa, 0, color->height, error);
         return depth != nullptr;
     };
     // The render targets first: making or growing one waits on its own submission.
@@ -777,7 +825,10 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             const bool tiled = f[0] >> 31;
             image img;
             buffer staging;
-            if (!make_image(width, height, TARGET_FORMAT, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            // 32-bit float (k_32_FLOAT): its words as they are, one red float a texel; the rest as RGBA8.
+            const bool float_texels = (f[1] & 0x3f) == X::TF_32_FLOAT;
+            if (!make_image(width, height, float_texels ? VK_FORMAT_R32_SFLOAT : TARGET_FORMAT, VK_SAMPLE_COUNT_1_BIT,
+                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                             img) ||
                 !make_buffer(VkDeviceSize{width} * height * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, staging)) {
                 error = "xenos renderer: a texture's image could not be made";
@@ -822,7 +873,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             image_barrier(cb, img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                           VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                           VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-            bound.images[used] = {sampler(f), img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            bound.images[used] = {sampler(f, float_texels && !float_filterable()), img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             bound.binding[slot] = used++;
         }
     }
@@ -878,7 +929,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             if (t->samples != VK_SAMPLE_COUNT_1_BIT) {
                 // The samples averaged (copy_sample_select 6; the capture refused the rest).
                 image single;
-                if (!make_image(c.rect_w, c.rect_h, TARGET_FORMAT, VK_SAMPLE_COUNT_1_BIT,
+                if (!make_image(c.rect_w, c.rect_h, t->img.format, VK_SAMPLE_COUNT_1_BIT,
                                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, single)) {
                     made.images.push_back(single);
                     return fail("xenos renderer: a resolve's single-sample image could not be made");
@@ -916,7 +967,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 const VkFramebuffer fb = framebuffer_for(*t, *zt, extent, error);
                 if (!fb) return fail("xenos renderer: a framebuffer");
                 VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-                rbi.renderPass = passes[(c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3];
+                rbi.renderPass = pass_for(t->img.format, t->msaa);
                 rbi.framebuffer = fb;
                 rbi.renderArea = {{0, 0}, extent};
                 vkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
@@ -926,7 +977,10 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                     const u32 v = c.reg(CTX::RB_COLOR_CLEAR);
                     clears[count].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
                     clears[count].colorAttachment = 0;
-                    for (u32 i = 0; i < 4; ++i) clears[count].clearValue.color.float32[i] = static_cast<float>((v >> (8 * i)) & 0xff) / 255.0f;
+                    if (t->img.format == VK_FORMAT_R32_SFLOAT)
+                        clears[count].clearValue.color.float32[0] = std::bit_cast<float>(v); // the raw 32 bits
+                    else
+                        for (u32 i = 0; i < 4; ++i) clears[count].clearValue.color.float32[i] = static_cast<float>((v >> (8 * i)) & 0xff) / 255.0f;
                     ++count;
                 }
                 if (c.clear_depth) {
@@ -1035,7 +1089,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         if (current != fb) {
             if (current) vkCmdEndRenderPass(cb);
             VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-            rbi.renderPass = passes[(c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3];
+            rbi.renderPass = pass_for(t->img.format, t->msaa);
             rbi.framebuffer = fb;
             rbi.renderArea = {{0, 0}, extent};
             vkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);

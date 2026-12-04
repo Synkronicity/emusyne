@@ -71,7 +71,7 @@ bool copy_vertices(const shader &s, const u8 *ram, u64 ram_size, render_command 
     return true;
 }
 
-// The textures a shader's fetches read: 2D, 8, 8:8:8:8 or DXT, unsigned and normalised so far.
+// The textures a shader's fetches read: 2D, 8, 8:8:8:8, DXT or 32-bit float, unsigned and normalised so far.
 bool copy_textures(const shader &s, const u8 *ram, u64 ram_size, render_command &out, char *why, size_t why_size) {
     for (const auto &st : s.program.steps) {
         if (st.what != UCODE::step::kind::texture_fetch) continue;
@@ -81,7 +81,7 @@ bool copy_textures(const shader &s, const u8 *ram, u64 ram_size, render_command 
         if ((c[0] & 3) != 2) return fail(why, why_size, "a texture fetch constant not of the texture type", c[0]);
         if ((c[0] >> 2) & 0xff) return fail(why, why_size, "a texture's signed components", c[0]);
         const u32 format = c[1] & 0x3f;
-        if (format != TF_8_8_8_8 && format != TF_8 && !texture_compressed(format)) return fail(why, why_size, "a texture's format", format);
+        if (format != TF_8_8_8_8 && format != TF_8 && format != TF_32_FLOAT && !texture_compressed(format)) return fail(why, why_size, "a texture's format", format);
         if (c[3] & 1) return fail(why, why_size, "a texture's integer number format", c[3]);
         if ((c[3] >> 13) & 0x3f) return fail(why, why_size, "a texture's exponent adjust", c[3]);
         if (((c[5] >> 9) & 3) != 1) return fail(why, why_size, "a texture of a dimension other than 2D", c[5]);
@@ -117,7 +117,9 @@ bool shader_usable(const std::shared_ptr<const shader> &s, const char *which, ch
 // The render target's own state both draws and resolves need modelled.
 bool target_known(const render_command &c, char *why, size_t why_size) {
     if (((c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3) == 3) return fail(why, why_size, "an MSAA mode of 3", c.reg(CTX::RB_SURFACE_INFO));
-    if ((c.reg(CTX::RB_COLOR_INFO) >> 16) & 0xf) return fail(why, why_size, "a render target format other than 8:8:8:8", c.reg(CTX::RB_COLOR_INFO));
+    // Colour formats (Xenia's ColorRenderTargetFormat): 0 k_8_8_8_8, 0xE k_32_FLOAT.
+    if (const u32 f = (c.reg(CTX::RB_COLOR_INFO) >> 16) & 0xf; f != 0 && f != 0xe)
+        return fail(why, why_size, "a render target format other than 8:8:8:8 and 32-bit float", c.reg(CTX::RB_COLOR_INFO));
     if ((c.reg(CTX::RB_COLOR_INFO) >> 20) & 0x3f) return fail(why, why_size, "a render target's exponent bias", c.reg(CTX::RB_COLOR_INFO));
     if (!(c.reg(CTX::RB_SURFACE_INFO) & 0x3fff)) return fail(why, why_size, "a render target of no pitch", c.reg(CTX::RB_SURFACE_INFO));
     return true;
@@ -257,8 +259,16 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
             return fail(why, why_size, msaa == 1 ? "resolving one sample of a 2x target" : "resolving one or two samples of a 4x target", control);
         if (((control >> 20) & 3) != 1) return fail(why, why_size, "a resolve's copy command other than convert", control);
         if (info & 0x78) return fail(why, why_size, "a resolve into an array or slice", info);
-        if (((info >> 7) & 0x3f) != 6) return fail(why, why_size, "a resolve's format other than 8:8:8:8", info);
-        if ((info >> 13) & 0x1ff) return fail(why, why_size, "a resolve's number type or exponent bias", info);
+        // The destination's format (Xenia's ColorFormat numbering): an 8:8:8:8 target's 8:8:8:8 (6), a
+        // 32-bit float target's 32-bit float (k_32_FLOAT, 36): the same bits either way.
+        const bool float_target = ((out.reg(CTX::RB_COLOR_INFO) >> 16) & 0xf) == 0xe;
+        if (((info >> 7) & 0x3f) != (float_target ? 36u : 6u))
+            return fail(why, why_size, float_target ? "a 32-bit float target resolved into a format other than 32-bit float"
+                                                    : "a resolve's format other than 8:8:8:8", info);
+        if (float_target && ((info >> 24) & 1)) return fail(why, why_size, "a 32-bit float resolve swapping red and blue", info);
+        // The number type (bits 13-15): unsigned normalised (0) for 8:8:8:8, float (7) for 32-bit float.
+        if (((info >> 13) & 7) != (float_target ? 7u : 0u)) return fail(why, why_size, "a resolve's number type", info);
+        if ((info >> 16) & 0x3f) return fail(why, why_size, "a resolve's exponent bias", info);
         if (((info >> 24) & 3) > 1) return fail(why, why_size, "a resolve's swap", info);
         if ((info & 7) > 3) return fail(why, why_size, "a resolve's 64- or 128-bit endian swap", info);
         const u32 pitch = out.reg(CTX::RB_COPY_DEST_PITCH) & 0x3fff, height = (out.reg(CTX::RB_COPY_DEST_PITCH) >> 16) & 0x3fff;

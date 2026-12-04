@@ -72,6 +72,8 @@ private:
         u32 width{}, height{};
         VkSampleCountFlagBits samples{VK_SAMPLE_COUNT_1_BIT};
         bool depth{};
+        // A colour target's format (RB_COLOR_INFO bits 16-19; 0 for depth).
+        u32 format{};
         // Where it sits in EDRAM: its key in `targets`, its base (in tiles), pitch and MSAA mode.
         u64 key{};
         u32 base{}, pitch{}, msaa{};
@@ -88,21 +90,30 @@ private:
     void free_image(image &i);
     // The render target for an EDRAM base, pitch and MSAA mode, at least `rows` tall (grown,
     // contents kept).
-    target *target_for(bool depth, u32 base, u32 pitch, u32 msaa, u32 rows, std::string &error);
+    target *target_for(bool depth, u32 base, u32 pitch, u32 msaa, u32 format, u32 rows, std::string &error);
     VkFramebuffer framebuffer_for(const target &color, const target &depth, VkExtent2D &extent, std::string &error);
     VkShaderModule shader_module(const XBOX360::XENOS::shader &s, u32 interpolators, std::string &error);
     VkPipeline pipeline(const XBOX360::XENOS::render_command &c, VkShaderModule vs, VkShaderModule ps, std::string &error);
-    VkSampler sampler(const u32 *fetch);
-    static u64 target_key(bool depth, u32 base, u32 pitch, u32 msaa) {
-        return u64{depth} << 63 | u64{msaa} << 60 | u64{base} << 32 | pitch;
+    VkSampler sampler(const u32 *fetch, bool nearest_only = false);
+    bool float_filterable();
+    int float_filter{-1};
+    static u64 target_key(bool depth, u32 base, u32 pitch, u32 msaa, u32 format) {
+        return u64{depth} << 63 | u64{msaa} << 60 | u64{format & 0xf} << 52 | u64{base} << 32 | pitch;
     }
+    // A colour target format's image format (the capture refused the rest).
+    static VkFormat color_format(u32 format);
 
     vk_context *vk{};
     VkDevice device{};
     VkDescriptorSetLayout set_layout{};
     VkPipelineLayout layout{};
-    // A render pass per MSAA mode (1, 2, 4 samples): colour and depth-stencil, both loaded and kept.
-    std::array<VkRenderPass, 3> passes{};
+    // A render pass per colour format and MSAA mode (1, 2, 4 samples): colour and depth-stencil,
+    // both loaded and kept. Made when first needed.
+    std::map<std::pair<VkFormat, u32>, VkRenderPass> passes;
+    VkRenderPass pass_for(VkFormat color, u32 msaa);
+    // Colour formats the device cannot blend into (a draw that blends is drawn unblended, reported).
+    bool blendable(VkFormat color);
+    std::map<VkFormat, bool> blend_support;
     VkFormat depth_format{};
     std::map<std::pair<VkImage, VkImage>, VkFramebuffer> framebuffers;
     VkDescriptorPool pool{};
