@@ -202,6 +202,11 @@ struct audio_stream {
     // stream waits for a period and a half before it plays again. The device's clock and the wall clock the
     // emulation keeps also drift apart (tens of ppm), which drains the ring slowly.
     bool refilling{true};
+    // Audio thread only: the device's clock and the emulation's run a few tens of ppm apart, which slowly drains
+    // or fills the ring. Where its level leaves the band between a period and a half and four periods, a stream
+    // played as it is repeats or drops one frame a period, and a resampled one runs its input 1/1000 slower or
+    // faster until the level is back between two and three periods.
+    i32 drift{};
 
     // Fade-out: emulator thread sets fade_out_steps > 0 to start a fade.
     // Audio callback decrements by 1 each period; at 0 it locks and drains.
@@ -374,11 +379,14 @@ static cc_bool stream_rsout_cb(void *ud, const cc_s32f *frame, cc_u8f total_samp
 
 // ── Direct drain (no resampling, stream already at output rate) ───────────────
 
-static void drain_stream_to_accum(audio_stream &s, f32 *accum, u32 frames, u32 stride)
+// slip 1 plays the period's last frame twice (one frame less from the ring), -1 drops one frame first (one more).
+static void drain_stream_to_accum(audio_stream &s, f32 *accum, u32 frames, u32 stride, i32 slip = 0)
 {
     constexpr u32 CHUNK = 128;
     const u32 ch = s.mix_channels;
     f32 tmp[CHUNK * 6];
+    if (slip < 0) pop_mix(s, tmp, 1);
+    if (slip > 0) frames--;
     u32 done = 0;
     while (done < frames) {
         u32 want = frames - done;
@@ -393,7 +401,11 @@ static void drain_stream_to_accum(audio_stream &s, f32 *accum, u32 frames, u32 s
         for (u32 i = 0; i < got; i++)
             route_frame(s, tmp + i * ch, accum + (done + i) * stride, s.callback_volume);
         done += got;
-        if (got < want) break;
+        if (got < want) {
+            slip = 0;
+            break;
+        }
+        if (slip > 0 && done == frames) route_frame(s, tmp + (got - 1) * ch, accum + done * stride, s.callback_volume);
     }
 }
 
@@ -462,8 +474,19 @@ static void data_callback(ma_device *device, void *output,
             // into one Adjust, recomputed only on a real change.
             f32 sp = s.speed.load(std::memory_order_relaxed);
             if (s.cur_base_rate == 0) s.cur_base_rate = s.sample_rate;
+            {
+                const u32 level = s.ring.available();
+                const u32 period = static_cast<u32>(static_cast<f32>(frame_count) * static_cast<f32>(s.cur_base_rate) * sp /
+                                                    static_cast<f32>(device->sampleRate)) + 1;
+                if (level < period + period / 2) s.drift = -1;
+                else if (level > period * 4) s.drift = 1;
+                else if (level >= period * 2 && level <= period * 3) s.drift = 0;
+#ifdef EMUSYNE_AUDIO_CAPTURE
+                if (s.drift) s.ring.watch_slip(s.drift > 0 ? 2 : 3);
+#endif
+            }
             auto apply_rate = [&](u32 base) {
-                u32 want = static_cast<u32>(static_cast<f32>(base) * sp + 0.5f);
+                u32 want = static_cast<u32>(static_cast<f32>(base) * sp * (1.0f + 0.001f * static_cast<f32>(s.drift)) + 0.5f);
                 if (want < 1) want = 1;
                 if (want != s.applied_in_rate &&
                     ClownResampler_HighLevel_Adjust(&s.resampler, want, device->sampleRate, s.lpf))
@@ -518,7 +541,12 @@ static void data_callback(ma_device *device, void *output,
                 continue;
             }
             s.refilling = false;
-            drain_stream_to_accum(s, g_accum, frame_count, stride);
+            const u32 level = s.ring.available();
+            const i32 slip = level < frame_count + frame_count / 2 ? 1 : level > frame_count * 4 ? -1 : 0;
+#ifdef EMUSYNE_AUDIO_CAPTURE
+            if (slip) s.ring.watch_slip(slip > 0 ? 0 : 1);
+#endif
+            drain_stream_to_accum(s, g_accum, frame_count, stride, slip);
         }
     }
 

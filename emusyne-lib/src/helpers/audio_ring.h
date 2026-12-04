@@ -91,6 +91,10 @@ struct audio_output_ring {
     std::atomic<u64> watch_push_ns{0}; // the writer's last push
     u64 watch_drop_began{0}; // writer only: a run of pushes a full ring dropped from
     u32 watch_dropped{0}, watch_drop_pushes{0};
+    // Callback: drift corrections (frames repeated, frames dropped, periods run slower, periods run faster).
+    std::atomic<u32> watch_slips[4]{};
+    u64 watch_slip_ns{0}; // writer only: the last drift report
+    inline void watch_slip(u32 kind) noexcept { watch_slips[kind].fetch_add(1, std::memory_order_relaxed); }
     u64 watch_pace_ns{0}; // writer only: the frames pushed in the last whole second
     u32 watch_pace_pos{0}, watch_pace{0};
 
@@ -124,6 +128,17 @@ struct audio_output_ring {
                 ? static_cast<u32>(static_cast<u64>(pos - watch_pace_pos) * 1'000'000'000 / (now - watch_pace_ns)) : 0;
             watch_pace_ns = now;
             watch_pace_pos = pos;
+        }
+        if (now - watch_slip_ns >= 10'000'000'000ull) {
+            if (watch_slip_ns) {
+                u32 n[4];
+                for (u32 k = 0; k < 4; ++k) n[k] = watch_slips[k].exchange(0, std::memory_order_relaxed);
+                if (n[0] | n[1] | n[2] | n[3])
+                    audio_watch::note("%uch ring: drift in the last %.0f s: %u frames repeated, %u dropped, %u periods slower, %u "
+                                      "faster; %u queued", channels, static_cast<f64>(now - watch_slip_ns) * 1e-9, n[0], n[1],
+                                      n[2], n[3], queued());
+            }
+            watch_slip_ns = now;
         }
         if (dropped || watch_dropped || watch_starved_ns.load(std::memory_order_relaxed) ||
             watch_trim_frames.load(std::memory_order_relaxed))
