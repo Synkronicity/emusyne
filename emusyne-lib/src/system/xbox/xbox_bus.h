@@ -457,6 +457,7 @@ struct core final : jsm_system {
 #ifdef EMUSYNE_AUDIO_CAPTURE
     void watch_dsp_frame(bool ep_frame);
     void watch_voice_mix(u64 frame, bool mixed, bool rendering);
+    void watch_owed_render(bool at_frame_start);
 #endif
     enum class timing : u8 { fixed, paced, uncapped };
     std::atomic<i32> timing_request{-1};

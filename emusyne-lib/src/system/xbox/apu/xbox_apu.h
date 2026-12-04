@@ -47,6 +47,10 @@ struct core {
     // before.
     std::array<u32, 0x400> voice_output{};
     bool voice_output_ready{};
+    // A frame started while the driver held the voices (the front end halted, to edit the lists): they render
+    // when it lets them go, still in time for the next frame's start when the hold was the usual few
+    // microseconds.
+    bool voice_render_owed{};
     std::array<u32, 22> setup_values{};
     std::array<u32, 5> voice_tables{}; // voice, SGE, SSL, HRTF target/current
     u32 setup_written{};
@@ -63,6 +67,7 @@ struct core {
         ep.reset();
         voice_output = {};
         voice_output_ready = false;
+        voice_render_owed = false;
         voice_tables = {};
         setup_values = {};
         setup_written = 0;

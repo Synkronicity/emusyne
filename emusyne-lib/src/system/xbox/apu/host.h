@@ -132,7 +132,7 @@ struct frame_watch {
     u64 unmixed_first{};
     u32 unmixed_run{};
     bool unmixed_held{};
-    audio_watch::limiter wait_lines, unmixed_lines;
+    audio_watch::limiter wait_lines, unmixed_lines, owed_lines;
     // The AC link's stereo frames that went into a 5.1 ring, from the thread that runs the link.
     std::atomic<u32> stereo_frames{};
 };

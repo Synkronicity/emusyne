@@ -150,7 +150,7 @@ void core::post_dsps(u64 end) {
     if (w.in_step || apu.se_control != 0x0f) dsp_join();
 }
 
-void core::post_dsp_frame(u64 end, bool ep_frame, bool rendering) {
+void core::post_dsp_frame(u64 end, bool ep_frame, [[maybe_unused]] bool rendering) {
     auto &w = apu_host.dsps;
     check_dsp_tables();
     close_dsp_pages();
@@ -165,7 +165,7 @@ void core::post_dsp_frame(u64 end, bool ep_frame, bool rendering) {
         dsp_joined();
         relax();
     }
-    const bool mixed = rendering && apu.voice_output_ready;
+    const bool mixed = apu.voice_output_ready;
 #ifdef EMUSYNE_AUDIO_CAPTURE
     if (auto &watch = apu_host.watch; watch_waited && watch.wait_lines.pass())
         audio_watch::note("xbox: the DSP thread was %u frames behind: the CPU thread waited %.2f ms to post frame %llu "

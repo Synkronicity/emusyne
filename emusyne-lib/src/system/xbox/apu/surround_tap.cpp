@@ -180,6 +180,17 @@ void core::watch_dsp_frame(bool ep_frame) {
     ++watch.frame;
 }
 
+// The voices a hold kept from a frame's start render: before the next frame's start (in time), or at it (late: the
+// GP mixed the frame before again). On the thread that posts the frames.
+void core::watch_owed_render(bool at_frame_start) {
+    auto &watch = apu_host.watch;
+    if (watch.owed_lines.pass())
+        audio_watch::note("xbox: the voices the driver held at a frame's start rendered %s (%u more since the last line)",
+                          at_frame_start ? "LATE, at the next frame's start: the GP mixed the frame before again"
+                                         : "once it let them go, in time",
+                          watch.owed_lines.take_held());
+}
+
 // A frame is given to the GP: with the voices' new mix, or with none, when the GP mixes the last one again. One
 // line for each run of frames without, when it ends. On the thread that posts the frames.
 void core::watch_voice_mix(u64 frame, bool mixed, bool rendering) {
