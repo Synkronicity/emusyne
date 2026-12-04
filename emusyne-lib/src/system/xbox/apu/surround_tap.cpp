@@ -192,14 +192,15 @@ void core::watch_dsp_frame(bool ep_frame) {
     ++watch.frame;
 }
 
-// The voices a hold kept from a frame's start render: before the next frame's start (in time), or at it (late: the
-// GP mixed the frame before again). On the thread that posts the frames.
+// The voices a hold kept from a frame's start render: once the driver lets them go, or at the next frame's start
+// before that frame hands the GP its mix. Either is in time; a hold still on at the next start makes the GP mix the
+// frame before again (watch_voice_mix says so). On the thread that posts the frames.
 void core::watch_owed_render(bool at_frame_start) {
     auto &watch = apu_host.watch;
     if (watch.owed_lines.pass())
         audio_watch::note("xbox: the voices the driver held at a frame's start rendered %s (%u more since the last line)",
-                          at_frame_start ? "LATE, at the next frame's start: the GP mixed the frame before again"
-                                         : "once it let them go, in time",
+                          at_frame_start ? "at the next frame's start, before the GP got its mix (in time)"
+                                         : "once it let them go (in time)",
                           watch.owed_lines.take_held());
 }
 
