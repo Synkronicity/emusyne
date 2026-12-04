@@ -99,6 +99,18 @@ void core::describe_io() {
         machine.detach_hard_disk();
         machine.pios.hard_disk.disc_drive.media_present = false;
     };
+    // The DVD drive: a disc in it from power-on (xbox360_dvd.cpp). Its tray is not modelled yet.
+    pios.optical_drive.init(HID_DISC_DRIVE, true, true, true, false);
+    pios.optical_drive.disc_drive.mechanism = DDM_generic_attach;
+    pios.optical_drive.disc_drive.insert_disc = [](jsm_system *system, physical_io_device &device, multi_file_set &files) {
+        auto &machine = *static_cast<core *>(system);
+        device.disc_drive.media_present = !files.files.empty() && machine.insert_disc(files.files.front());
+    };
+    pios.optical_drive.disc_drive.remove_disc = [](jsm_system *system) {
+        auto &machine = *static_cast<core *>(system);
+        machine.eject_disc();
+        machine.pios.optical_drive.disc_drive.media_present = false;
+    };
     pios.display.init(HID_DISPLAY, true, true, false, true);
     auto &display = pios.display.display;
     display.kind = jsm::CRT;
@@ -236,6 +248,7 @@ void core::reset() {
     edram_crc_hooked = false;
     controller_security_hooked = false;
     hdd_security_hooked = false;
+    disc_media_hooked = false;
     pc_sample_from = test_env("XBOX360_PC_SAMPLE") ? std::strtoull(test_env("XBOX360_PC_SAMPLE"), nullptr, 0) : 0;
     stop_at = test_env("XBOX360_STOP_AT") ? std::strtoull(test_env("XBOX360_STOP_AT"), nullptr, 0) : 0;
     // XBOX360_NO_PARK=1: threads in the idle loop spin through their slices, as before parking.
@@ -671,6 +684,7 @@ void core::run_cpu(u64 budget) {
             hook_edram_crc_compare();
             hook_controller_security();
             hook_hdd_security();
+            hook_disc_media_check();
             // A command processor ring held by a WAIT_REG_MEM tries again.
             char why[200];
             if (!xenos_gpu.tick(machine_cycles, why, sizeof why)) {
@@ -739,6 +753,36 @@ void core::wake_thread(u32 t, u32 reason) {
 }
 
 // Where the CPU stopped and why: its registers, the last POST code and the instruction it stopped at.
+// The stack's back chain: each frame's first word is the caller's r1, and the 360's compiler saves
+// the return address 8 bytes below that (stw r12,-8(r1) before stwu). Read through the running
+// thread's translation.
+void core::print_back_chain(u64 frame) {
+    auto word = [&](u64 ea, u32 &value) {
+        const translation t = translate(ea, access::read);
+        if (t.what == translation::kind::fault) return false;
+        const u8 *p = bytes_at(t, 4, false);
+        if (!p) return false;
+        value = (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3];
+        return true;
+    };
+    std::fprintf(stderr, "[xbox360]   back chain from %08llx:", static_cast<unsigned long long>(frame));
+    for (int depth = 0; depth < 24; ++depth) {
+        u32 caller = 0, saved_lr = 0;
+        if (!word(frame, caller)) {
+            std::fprintf(stderr, " (%08llx does not translate)", static_cast<unsigned long long>(frame));
+            break;
+        }
+        if (!caller || caller <= frame || caller - frame > 0x10000) {
+            std::fprintf(stderr, " (ends: %08x)", caller);
+            break;
+        }
+        if (!word(caller - 8, saved_lr)) break;
+        std::fprintf(stderr, " %08x", saved_lr);
+        frame = caller;
+    }
+    std::fprintf(stderr, "\n");
+}
+
 void core::report_stop() {
     stop_reported = true;
     if (!census.empty()) print_census();
@@ -785,17 +829,6 @@ void core::report_stop() {
             std::fprintf(stderr, "[xbox360]   cannot write RAM to %s\n", path);
         }
     }
-    // The stack's back chain: each frame's first word is the caller's r1, and the 360's compiler
-    // saves the return address 8 bytes below that (stw r12,-8(r1) before stwu). From r1, or from
-    // XBOX360_STOP_CHAIN=address (another thread's frame, found from a pointer into its stack).
-    auto word = [&](u64 ea, u32 &value) {
-        const translation t = translate(ea, access::read);
-        if (t.what == translation::kind::fault) return false;
-        const u8 *p = bytes_at(t, 4, false);
-        if (!p) return false;
-        value = (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3];
-        return true;
-    };
     // XBOX360_STOP_CHAIN=address[,address...]: each a frame to follow besides r1's (another thread's
     // stack, found from a pointer into it).
     std::vector<u64> chains{r.gpr[1]};
@@ -806,24 +839,15 @@ void core::report_stop() {
         chains.push_back(at);
         from = *end == ',' ? end + 1 : end;
     }
-    for (u64 frame : chains) {
-        std::fprintf(stderr, "[xbox360]   back chain from %08llx:", static_cast<unsigned long long>(frame));
-        for (int depth = 0; depth < 24; ++depth) {
-            u32 caller = 0, saved_lr = 0;
-            if (!word(frame, caller)) {
-                std::fprintf(stderr, " (%08llx does not translate)", static_cast<unsigned long long>(frame));
-                break;
-            }
-            if (!caller || caller <= frame || caller - frame > 0x10000) {
-                std::fprintf(stderr, " (ends: %08x)", caller);
-                break;
-            }
-            if (!word(caller - 8, saved_lr)) break;
-            std::fprintf(stderr, " %08x", saved_lr);
-            frame = caller;
-        }
-        std::fprintf(stderr, "\n");
-    }
+    for (u64 frame : chains) print_back_chain(frame);
+    auto word = [&](u64 ea, u32 &value) {
+        const translation t = translate(ea, access::read);
+        if (t.what == translation::kind::fault) return false;
+        const u8 *p = bytes_at(t, 4, false);
+        if (!p) return false;
+        value = (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3];
+        return true;
+    };
     // XBOX360_STOP_WORDS=address,count[;address,count...] prints count words of guest memory from
     // each address.
     for (const char *spec = test_env("XBOX360_STOP_WORDS"); spec && *spec;) {
@@ -983,6 +1007,30 @@ void core::hook_hdd_security() {
     hdd_security_hooked = true;
     report_unmodelled("xbox360 kernel", "the hard drive security sector's signature check (1888: 0x800DD874) hooked to "
                                         "pass after its strings and sector count match: no signature (the owner's decision)");
+}
+
+// The hypervisor's check that a disc-only title runs from the disc it was pressed on: for an image
+// flagged XGD2-media-only (the xex image flags' 0x8), HvxCreateImageMapping (syscall 17; 1888's
+// hypervisor at 0x3234) calls 0x8AF8, which answers 1 only when a disc has authenticated (the
+// drive's challenges answered from its security sector) and its media ID matches the image's;
+// else the mapping fails with C0050002 and the dashboard's Play Game does nothing. A disc image
+// carries no security sector, so no disc authenticates: the check's branch at 0x3250 is made to
+// take the passing path (the owner's decision, as with the hard drive's signature). The image's
+// other checks run as they are.
+void core::hook_disc_media_check() {
+    static constexpr u32 AT = 0x3250;
+    static constexpr std::array<u32, 5> EXPECTED{0x480058b1, 0x2b030000, 0x409a0010, 0x3fe0c005, 0x63ff0002}; // from AT - 8
+    static constexpr u32 B_TO_PASS = 0x48000000u | (0x3260 - AT);
+    if (disc_media_hooked || !ram) return;
+    const auto word = [&](u32 at) { return u32{ram[at]} << 24 | u32{ram[at + 1]} << 16 | u32{ram[at + 2]} << 8 | ram[at + 3]; };
+    for (u32 i = 0; i < EXPECTED.size(); ++i)
+        if (word(AT - 8 + 4 * i) != EXPECTED[i]) return;
+    for (u32 i = 0; i < 4; ++i) ram[AT + i] = static_cast<u8>(B_TO_PASS >> (24 - 8 * i));
+    ci.invalidate_page(AT >> 12);
+    if (ram_in_layer) PPC::host_mmu::invalidate_code(AT >> 12);
+    disc_media_hooked = true;
+    report_unmodelled("xbox360 hypervisor", "the disc media check of XGD2-only titles (1888: 0x3250) hooked to pass: no "
+                                            "disc authenticates without its security sector (the owner's decision)");
 }
 
 // The graphics interrupt (the display's vertical blank): the Xenos bridge's graphics routing

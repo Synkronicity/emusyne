@@ -17,9 +17,10 @@ constexpr u64 descriptor_offset = 32 * sector_bytes;
 constexpr char signature[] = "MICROSOFT*XBOX*MEDIA";
 constexpr size_t signature_bytes = sizeof(signature) - 1;
 constexpr size_t trailing_signature = 0x7ec;
-// Where the game partition starts: at the front of an XISO, after the video partition (sector
-// 198144) in a full XGD1 image.
-constexpr u64 partition_offsets[] = {0, 198144 * sector_bytes};
+// Where the game partition starts: at the front of an XISO, after the video partition in a full
+// image: sector 198144 on an Xbox disc (XGD1), 129824 (0xFD90000) on an Xbox 360 disc of the
+// first kind (XGD2), 16640 (0x2080000) on the later kind (XGD3).
+constexpr u64 partition_offsets[] = {0, 198144 * sector_bytes, 129824 * sector_bytes, 16640 * sector_bytes};
 
 bool has_descriptor(const disc_image &image, u64 partition) {
     if (partition + descriptor_offset + sector_bytes > image.size()) return false;

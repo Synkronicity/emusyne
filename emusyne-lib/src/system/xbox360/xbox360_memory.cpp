@@ -221,6 +221,13 @@ bool core::sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, 
         return false;
     }
     if (!writing) value = swap_lanes(value, size);
+    // XBOX360_DVD_TRACE: who sent each packet command (the drive prints the command itself).
+    if (in_cdb && !port.drive.cdb_phase && port.drive.trace_packets) {
+        std::fprintf(stderr, "[ATAPI] sent at machine cycle %llu by a thread at pc %08llx lr %08llx\n",
+                     static_cast<unsigned long long>(machine_cycles), static_cast<unsigned long long>(cpu().regs.pc),
+                     static_cast<unsigned long long>(cpu().regs.lr));
+        print_back_chain(cpu().regs.gpr[1]);
+    }
     if (sata_trace && writing && bar == 0) {
         const ATA::core &d = port.drive;
         if (offset == 7)

@@ -52,10 +52,15 @@ CT_PORTS(ports,
 CT_EXTENSIONS(hard_disk_extensions, ".img");
 CT_BLANK_MEDIA_PROFILES(hard_disk_blank_media,
     CT_SPARSE_BLANK_MEDIA("20g", "20 GB hard drive", ".img", 39070080ull * 512, 512));
+// A game disc: a full image (a Redump dump) or its game partition alone (an XISO).
+CT_EXTENSIONS(dvd_extensions, ".iso", ".xiso");
 CT_RESOURCES(resources, CT_FIRMWARE_RESOURCE("firmware", "Xbox 360 firmware"),
+    CT_MEDIA_RESOURCE("optical_disc", "DVD image", dvd_extensions),
     CT_MAPPED_BLOCK_RESOURCE("hard_disk", "Xbox 360 hard drive image", CAP_power_on,
         hard_disk_extensions, hard_disk_blank_media));
 CT_INTERFACES(interfaces,
+    CT_RESOURCE_INTERFACE("optical_drive", "DVD drive", HID_DISC_DRIVE,
+        CT_BIND(XBOX360::core, pios.optical_drive), "optical_disc"),
     CT_RESOURCE_INTERFACE("hard_disk_drive", "Hard drive", HID_DISC_DRIVE,
         CT_BIND(XBOX360::core, pios.hard_disk), "hard_disk"),
     CT_CONTROL_INTERFACE("chassis", "Console controls", HID_CHASSIS,
@@ -103,6 +108,7 @@ CT_OPTIONS(options,
         CT_OPTION_HELP("This computer's time zone and daylight-saving rules, or the console's own. "
                        "Applies at the next restart.")));
 CT_LAUNCH_RESOURCES(launch_resources,
+    CT_LAUNCH_RESOURCE("disc", "DVD image", "xbox360.console", "optical_disc"),
     CT_LAUNCH_RESOURCE("hard_disk", "Hard drive", "xbox360.console", "hard_disk"));
 MODES(CT_CORE_MODE("xbox360.lle", "Xbox 360", jsm::systems::XBOX360, "xbox360.console",
     CT_MODE_IN_DEVELOPMENT, CT_MODE_OPTIONS(options), CT_MODE_FIRMWARE(firmware),

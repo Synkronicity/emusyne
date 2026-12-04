@@ -165,10 +165,10 @@ bool core::handle(const message &m, char *why, size_t why_size) {
         case 0x0a: {
             // "request tray state" (Free60's SMC page; its example reply 0A 60). The Xenon
             // emulator (documentation only) names the states: 60h open, 61h open requested, 62h
-            // closed, 63h opening, 64h closing, 65h unknown, 66h spinning up. The DVD drive is
-            // modelled with no disc and its tray shut: closed.
+            // closed, 63h opening, 64h closing, 65h unknown, 66h spinning up. The DVD drive's tray
+            // is not modelled: always shut, a disc in it or not.
             message reply{0x0a, 0x62};
-            report_unmodelled("xbox360 SMC", "tray state (0Ah): closed, no disc (the Xenon emulator's state names)", 0x62);
+            report_unmodelled("xbox360 SMC", "tray state (0Ah): closed, no tray modelled (the Xenon emulator's state names)", 0x62);
             print_message("->", reply);
             queue_reply(reply);
             return true;

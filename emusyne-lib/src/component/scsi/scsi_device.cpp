@@ -261,7 +261,7 @@ u8 device::command(const u8 *cdb, u32 cdb_len, std::vector<u8> &data_in, const s
         }
 
         case 0x12: { // INQUIRY
-            if (ident == personality::generic) {
+            if (ident == personality::generic || ident == personality::xbox360) {
                 data_in.assign(36, 0);
                 data_in[0] = is_cdrom ? 0x05 : 0x00;
                 data_in[1] = is_cdrom ? 0x80 : 0x00; // removable
@@ -457,6 +457,45 @@ u8 device::command(const u8 *cdb, u32 cdb_len, std::vector<u8> &data_in, const s
                 return STATUS_CHECK_CONDITION;
             }
             if (want && data_in.size() > want) data_in.resize(want);
+            return STATUS_GOOD;
+        }
+
+        case 0xAD: { // READ DVD STRUCTURE
+            if (ident != personality::xbox360 || cdb_len < 12) {
+                report_unmodelled("SCSI device", "READ DVD STRUCTURE on a drive model that does not answer it: ILLEGAL REQUEST");
+                set_sense(SENSE_ILLEGAL_REQUEST, 0x20, 0x00);
+                return STATUS_CHECK_CONDITION;
+            }
+            const u8 format = cdb[7];
+            if (format != 0x00 || cdb[6] != 0) {
+                report_unmodelled("SCSI device", "READ DVD STRUCTURE: a format or layer not modelled (only format 0, layer 0): "
+                                                 "ILLEGAL REQUEST (by format)", format);
+                set_sense(SENSE_ILLEGAL_REQUEST, 0x24, 0x00); // INVALID FIELD IN CDB
+                return STATUS_CHECK_CONDITION;
+            }
+            // Format 0, the physical format information (MMC; ECMA-267's layer descriptor): a
+            // pressed dual-layer DVD-ROM read through opposite track paths, as a game disc. The
+            // 1888 kernel checks the layer type (byte 2's low nibble, 1: embossed) and the layer
+            // count (0x800628B0). Its sector numbers are inferred: the data area from PSN 30000h,
+            // the drive's sectors split evenly between the layers.
+            report_unmodelled("SCSI device", "READ DVD STRUCTURE's physical format: a dual-layer pressed disc, its sector "
+                                             "numbers inferred from the disc's size");
+            const u32 sectors = static_cast<u32>(size_bytes / 2048);
+            const u32 layer0 = (sectors + 1) / 2;
+            const u32 end0 = 0x030000 + layer0 - 1, end = ((~end0) & 0xffffff) + (sectors - layer0) - 1;
+            data_in.assign(4 + 2048, 0);
+            data_in[0] = 0x08, data_in[1] = 0x02; // 2050 bytes follow the length
+            u8 *d = &data_in[4];
+            d[0] = 0x01; // DVD-ROM, part version 1
+            d[1] = 0x02; // 120 mm, 10.08 Mbit/s
+            d[2] = 0x31; // two layers, opposite track path, embossed
+            d[3] = 0x10; // 0.293 um a bit (dual layer), 0.74 um tracks
+            const auto put24 = [](u8 *at, u32 v) { at[0] = u8(v >> 16), at[1] = u8(v >> 8), at[2] = u8(v); };
+            put24(d + 5, 0x030000);
+            put24(d + 9, end);
+            put24(d + 13, end0);
+            const u32 want = (static_cast<u32>(cdb[8]) << 8) | cdb[9];
+            if (data_in.size() > want) data_in.resize(want);
             return STATUS_GOOD;
         }
 

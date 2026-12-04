@@ -1,11 +1,12 @@
 // The shared ATA parts a SATA or IDE controller is built from: the SFF-8038i bus master and the
-// Serial ATA link registers.
+// Serial ATA link registers; the packet device's Xbox 360 drive model.
 #include <cstdio>
 #include <cstring>
 #include <vector>
 
 #include "component/misc/ata/bus_master.h"
 #include "component/misc/ata/sata_link.h"
+#include "component/scsi/scsi_device.h"
 
 namespace {
 
@@ -129,6 +130,26 @@ int main() {
     check(link.read(1) == 0x04000000, "SError clears where 1 is written");
     link.write(0, 0xffff);
     check(link.read(0) == 0, "SStatus is read-only");
+
+    // The Xbox 360 drive's READ DVD STRUCTURE, format 0 (physical format): a dual-layer pressed disc
+    // through opposite track paths; another drive model refuses the command.
+    {
+        static std::vector<u8> disc(2048 * 1000, 0);
+        SCSI::device dvd{};
+        dvd.attach_mapped(disc.data(), disc.size(), true);
+        dvd.block_size = 2048;
+        const u8 cdb[12]{0xad, 0, 0, 0, 0, 0, 0, 0, 0, 24, 0, 0};
+        std::vector<u8> in;
+        check(dvd.command(cdb, 12, in, {}) != 0, "a generic drive refuses READ DVD STRUCTURE");
+        dvd.ident = SCSI::personality::xbox360;
+        check(dvd.command(cdb, 12, in, {}) == 0 && in.size() == 24, "the 360's drive answers it, cut to the 24 bytes asked for");
+        check(in[0] == 0x08 && in[1] == 0x02, "2050 bytes follow the length");
+        check(in[6] == 0x31 && (in[6] & 0x0f) == 1, "two layers, opposite track path, embossed");
+        check(in[9] == 0x03 && in[10] == 0 && in[11] == 0, "the data area starts at PSN 30000h");
+        check(in[17] == 0x03 && in[18] == 0x01 && in[19] == 0xf3, "layer 0 ends after half the sectors (500)");
+        const u8 other[12]{0xad, 0, 0, 0, 0, 0, 0, 0x04, 0, 24, 0, 0};
+        check(dvd.command(other, 12, in, {}) != 0 && dvd.sense_asc == 0x24, "another format: INVALID FIELD IN CDB");
+    }
 
     std::printf("ata-shared-tests: %s (%d failed)\n", failures ? "FAILED" : "passed", failures);
     return failures ? 1 : 0;

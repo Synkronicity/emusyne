@@ -20,6 +20,8 @@ struct core {
     enum class endpoint_kind { channel, disk, packet };
     endpoint_kind endpoint{endpoint_kind::channel};
     bool dma_supported{};
+    // Each packet command printed with its status, sense and reply length (a machine's debug switch).
+    bool trace_packets{};
     u8 transfer_mode{};
     bool dma_pending{}, dma_to_host{};
 #if defined(PC_IRQ_CENSUS)

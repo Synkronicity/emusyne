@@ -241,6 +241,9 @@ struct core final : jsm_system {
     // The hard drive security sector's signature check hooked to pass (xbox360.cpp, hook_hdd_security).
     void hook_hdd_security();
     bool hdd_security_hooked{};
+    // The hypervisor's disc media check for XGD2-only titles hooked to pass (xbox360.cpp).
+    void hook_disc_media_check();
+    bool disc_media_hooked{};
     ::USB::OHCI::memory ohci_memory();
     bool ohci_bus_master(u32 which) const;
     void ohci_interrupt(u32 which);
@@ -250,7 +253,11 @@ struct core final : jsm_system {
     bool stop_reported{};
     bool io_described{};
 
-    struct { physical_io_device chassis{}, display{}, hard_disk{}; } pios;
+    struct { physical_io_device chassis{}, display{}, hard_disk{}, optical_drive{}; } pios;
+    // The disc's game partition, mapped (xbox360_dvd.cpp).
+    simplebuf8 dvd_mapping{};
+    bool insert_disc(read_file_buf &file);
+    void eject_disc();
     // The hard disk's image, mapped (xbox360_hdd.cpp), and what the drive is to report.
     simplebuf8 hdd_mapping{};
     bool attach_hard_disk(read_file_buf &file);
@@ -279,6 +286,8 @@ struct core final : jsm_system {
     // and the LPID. A change of it is a different context, not an invalidation.
     u64 regime() const;
     translation translate(u64 ea, access a);
+    // The running thread's stack, caller by caller, from a frame (its r1).
+    void print_back_chain(u64 frame);
     u64 mapping_changes{};
     // HID6 as last spread to every core (mapping_changed).
     u64 hid6_seen{};

@@ -152,6 +152,12 @@ void core::atapi_run_cdb() {
         status = 0xD0; // BSY | DRDY | DSC
         return;
     }
+    if (trace_packets) {
+        fprintf(stderr, "[ATAPI] cdb");
+        for (u8 byte : cdb) fprintf(stderr, " %02x", byte);
+        fprintf(stderr, " -> st=%02x sense=%02x/%02x/%02x in=%zu\n", st, cd->sense_key, cd->sense_asc, cd->sense_ascq,
+                data_in.size());
+    }
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
     if (getenv("PC_ATAPI_TRACE")) {
         fprintf(stderr, "[ATAPI] cdb");
