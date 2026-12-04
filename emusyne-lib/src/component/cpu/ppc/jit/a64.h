@@ -254,6 +254,12 @@ struct buffer {
     void neg_4s(u32 vd, u32 vn) { put(0x6EA0B800u | vn << 5 | vd); }
     void zip1_4s(u32 vd, u32 vn, u32 vm) { put(0x4E803800u | vm << 16 | vn << 5 | vd); }
     void zip2_4s(u32 vd, u32 vn, u32 vm) { put(0x4E807800u | vm << 16 | vn << 5 | vd); }
+    // tbl vd.16b, {vn.16b, vn+1.16b}, vm.16b: an index of 32 or more gives 0.
+    void tbl2_16b(u32 vd, u32 vn, u32 vm) { put(0x4E002000u | vm << 16 | vn << 5 | vd); }
+    // umov wd, vn.s[3].
+    void umov_s3(u32 wd, u32 vn) { put(0x0E1C3C00u | vn << 5 | wd); }
+    // ldr wt, [xn, xm, lsl #2].
+    void ldr_w_scaled(u32 rt, u32 rn, u32 rm) { put(0xB8607800u | rm << 16 | rn << 5 | rt); }
     // tbl vd.16b, {vn.16b}, vm.16b: an index of 16 or more gives 0.
     void tbl_16b(u32 vd, u32 vn, u32 vm) { put(0x4E000000u | vm << 16 | vn << 5 | vd); }
     // casal: compare [xn] with ws (which gets the old value); where equal, store wt (or x).

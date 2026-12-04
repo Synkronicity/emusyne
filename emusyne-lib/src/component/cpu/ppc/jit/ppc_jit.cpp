@@ -508,6 +508,45 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         if (rc) record(host[rd]);
         return result::done;
     }
+    // sraw: as srawi by rB's low six bits; above 31 every bit is the sign (CA: the sign).
+    if (name == "sraw") {
+        if (!room({rd, ra, rb})) return result::end_before;
+        const u32 s = R(rd), b = R(rb);
+        a.and_imm(T0, b, 63);
+        a.movz(T1, 31, 0);
+        a.cmp(T0, T1);
+        a.csel(T1, T0, T1, LS);
+        a.movn(T2, 0, 0, false);
+        a.lslv(T2, T2, T1, false);   // ~mask, 32 bits
+        a.bic(T3, s, T2, false);     // s & mask
+        a.cmp_imm(T3, 0, false);
+        a.cset(T3, NE);
+        a.cmp_imm(T0, 31);
+        a.cset(T4, HI);
+        a.orr(T3, T3, T4, false);
+        a.lsr_imm(T4, s, 31, false);
+        a.and_(T3, T3, T4, false);
+        a.asrv(T0, s, T1, false);
+        set_ca(T3);
+        const u32 d = W(ra);
+        a.sxtw(d, T0);
+        if (rc) record(d);
+        return result::done;
+    }
+    if (!f_oe(op) && (name == "divd" || name == "divdu")) {
+        if (!room({rd, ra, rb})) return result::end_before;
+        const u32 x = R(ra), y = R(rb);
+        if (name == "divdu") a.udiv(W(rd), x, y); // by zero: 0
+        else {
+            a.sdiv(T0, x, y);
+            a.mov_imm(T1, 0x8000000000000000ull);
+            a.cmp(x, T1);
+            a.ccmn_imm(y, 1, 0, EQ);
+            a.csel(W(rd), ZR, T0, EQ);
+        }
+        if (rc) record(host[rd]);
+        return result::done;
+    }
     if (name == "srad" || name == "sradi") {
         if (name == "srad" ? !room({rd, ra, rb}) : !room({rd, ra})) return result::end_before;
         const u32 s = R(rd);
@@ -1339,6 +1378,86 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
             else a.ushl_4s(0, 0, 1);
         }
         a.str_q(0, D1, vreg(d));
+        return result::done;
+    }
+    // vpermwi128: word i of vD is word (PERM >> (6 - 2i)) & 3 of vB, PERM's low five bits in 16-20,
+    // its high three in 6-8: a tbl with constant indices.
+    if (name == "vpermwi128") {
+        uses_vec = true;
+        vbase();
+        const u32 perm = ((op >> 16) & 31) | (((op >> 6) & 7) << 5);
+        u64 half[2] = {0, 0};
+        for (u32 i = 0; i < 4; ++i) {
+            const u32 w = (perm >> (6 - 2 * i)) & 3;
+            for (u32 k = 0; k < 4; ++k) half[i / 2] |= static_cast<u64>(4 * w + k) << (8 * (4 * (i % 2) + k));
+        }
+        a.ldr_q(0, D1, vreg(vb));
+        a.mov_imm(T0, half[0]);
+        a.mov_imm(T1, half[1]);
+        a.fmov_d_x(1, T0);
+        a.ins_d1(1, T1);
+        a.tbl_16b(0, 0, 1);
+        a.str_q(0, D1, vreg(d));
+        return result::done;
+    }
+    // vperm: byte i of vD is byte (vC's byte i & 31) of vA then vB, big-endian: a two-register tbl
+    // of the big-endian bytes.
+    if (name == "vperm") {
+        uses_vec = true;
+        vbase();
+        const u32 vc = (op >> 6) & 31;
+        a.ldr_q(0, D1, vreg(va));
+        a.ldr_q(1, D1, vreg(vb));
+        a.ldr_q(2, D1, vreg(vc));
+        a.rev32_16b(0, 0);
+        a.rev32_16b(1, 1);
+        a.rev32_16b(2, 2);
+        a.movz(T0, 31, 0, false);
+        a.dup_16b_w(3, T0);
+        a.and_16b(2, 2, 3);
+        a.tbl2_16b(4, 0, 2);
+        a.rev32_16b(4, 4);
+        a.str_q(4, D1, vreg(d));
+        return result::done;
+    }
+    // vslo/vsro: vA shifted by whole octets, (vB's byte 15 >> 3) & 15 of them, zeros in: a tbl of the
+    // big-endian bytes with indices i + n or i - n (those out of range the zeros).
+    if (base == "vslo" || base == "vsro") {
+        uses_vec = true;
+        vbase();
+        a.ldr_q(0, D1, vreg(va));
+        a.ldr_q(1, D1, vreg(vb));
+        a.umov_s3(T2, 1);
+        a.ubfm(T2, T2, 3, 6, false);
+        if (base == "vsro") a.neg(T2, T2, false);
+        a.rev32_16b(0, 0);
+        a.mov_imm(T3, 0x0706050403020100ull);
+        a.mov_imm(T4, 0x0f0e0d0c0b0a0908ull);
+        a.fmov_d_x(1, T3);
+        a.ins_d1(1, T4);
+        a.dup_16b_w(2, T2);
+        a.add_16b(1, 1, 2);
+        a.tbl_16b(0, 0, 1);
+        a.rev32_16b(0, 0);
+        a.str_q(0, D1, vreg(d));
+        return result::done;
+    }
+    // stvewx: the word of vS the address names, at the address aligned to 4.
+    if (base == "stvewx") {
+        if (!room({ra, rb})) return result::end_before;
+        uses_vec = true;
+        vbase();
+        access k{};
+        k.size = 4;
+        k.indexed = true;
+        effective(op, k);
+        a.and_imm(T1, T1, ~3ull);
+        a.ubfm(T2, T0, 2, 3, false); // (ea >> 2) & 3
+        add_const(T3, D1, vreg(d));
+        a.ldr_w_scaled(T2, T3, T2);
+        a.rev32(T2, T2);
+        note_site(index);
+        a.str_reg(T2, WIN, T1, 4);
         return result::done;
     }
     // vrlimi128: vB rotated left by z words, the words IMM selects (bit 3 word 0 ... bit 0 word 3)
