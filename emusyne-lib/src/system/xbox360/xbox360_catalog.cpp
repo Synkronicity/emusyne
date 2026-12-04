@@ -65,7 +65,8 @@ CT_INTERFACES(interfaces,
         CT_BIND(XBOX360::core, pios.hard_disk), "hard_disk"),
     CT_CONTROL_INTERFACE("chassis", "Console controls", HID_CHASSIS,
         CT_BIND(XBOX360::core, pios.chassis), catalog_hid::power_reset_controls),
-    CT_INTERFACE("display", "Video output (GPU pending)", HID_DISPLAY, CT_BIND(XBOX360::core, pios.display)));
+    CT_INTERFACE("display", "Video output", HID_DISPLAY, CT_BIND(XBOX360::core, pios.display)),
+    CT_INTERFACE("audio", "Audio output", HID_AUDIO_CHANNEL, CT_BIND(XBOX360::core, pios.audio)));
 DEVICE_WITH_PORTS("xbox360.console", "Xbox 360");
 CT_FIRMWARE_FILES(firmware_files,
     // The console's flash, with or without its spare bytes; each console's own, and written to.

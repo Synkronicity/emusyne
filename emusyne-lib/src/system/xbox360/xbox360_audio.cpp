@@ -25,14 +25,14 @@ bool core::irq() const {
 
 void core::load(engine &e, const memory &m) {
     u32 word = 0;
-    if (!m.read32 || !m.read32(m.context, e.list + e.index * 8 + 4, word)) {
+    if (!m.read32 || !m.read32(m.context, e.list + e.index * 8 + 4, word) || !m.read32(m.context, e.list + e.index * 8, e.buffer)) {
         report_unmodelled("xbox360 audio", "a descriptor outside RAM: the engine plays nothing from it (by index)", e.index);
-        e.remaining = 0;
+        e.remaining = e.length = 0;
         return;
     }
     if (!(word & 0x80000000u))
         report_unmodelled("xbox360 audio", "a descriptor without bit 31 (both drivers set it; its meaning is not known): played as one with it", word);
-    e.remaining = word & 0xffff;
+    e.remaining = e.length = word & 0xffff;
 }
 
 void core::play(engine &e, u64 now, const memory &m) {
@@ -43,8 +43,17 @@ void core::play(engine &e, u64 now, const memory &m) {
     e.fraction += elapsed * BYTES_NUM;
     u64 bytes = e.fraction / BYTES_DEN;
     e.fraction %= BYTES_DEN;
+    const u32 which = static_cast<u32>(&e - engines);
     while (bytes) {
         const u64 take = bytes < e.remaining ? bytes : e.remaining;
+        // The frames played: each 32-bit word of the buffer once its last byte is.
+        if (m.frame && m.read32) {
+            const u32 from = e.length - e.remaining, to = from + static_cast<u32>(take);
+            for (u32 end = (from / 4 + 1) * 4; end <= to; end += 4) {
+                u32 v = 0;
+                if (m.read32(m.context, e.buffer + end - 4, v)) m.frame(m.context, which, v);
+            }
+        }
         e.remaining -= static_cast<u32>(take);
         bytes -= take;
         if (e.remaining) break;

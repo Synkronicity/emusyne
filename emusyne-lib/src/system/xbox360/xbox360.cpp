@@ -37,6 +37,7 @@ core::core() {
     std::snprintf(label, sizeof label, "Xbox 360");
     kind = jsm::systems::XBOX360;
     has.load_BIOS = true;
+    has.set_audio_ring = true;
     for (u32 t = 0; t < THREADS; ++t) {
         PPC::core &c = threads[t];
         c.mem.ctx = this;
@@ -115,6 +116,11 @@ void core::describe_io() {
         machine.eject_disc();
         machine.pios.optical_drive.disc_drive.media_present = false;
     };
+    // The analogue outputs: the first audio engine's frames, 48 kHz 16-bit stereo (audio_frame).
+    pios.audio.init(HID_AUDIO_CHANNEL, true, true, false, true);
+    pios.audio.audio_channel.sample_rate = 48000;
+    pios.audio.audio_channel.left = pios.audio.audio_channel.right = 1;
+    pios.audio.audio_channel.num = 2;
     pios.display.init(HID_DISPLAY, true, true, false, true);
     auto &display = pios.display.display;
     display.kind = jsm::CRT;
@@ -243,6 +249,7 @@ void core::reset() {
     }
     mmu_trace = test_env("XBOX360_MMU_TRACE") != nullptr;
     sata_trace = test_env("XBOX360_SATA_TRACE") != nullptr;
+    audio_trace = test_env("XBOX360_AUDIO_TRACE") != nullptr;
     watch_physical = watch_length = watch_printed = 0;
     if (const char *w = test_env("XBOX360_WATCH"); w && *w) {
         char *end = nullptr;

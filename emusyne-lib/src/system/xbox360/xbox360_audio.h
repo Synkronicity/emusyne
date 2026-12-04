@@ -34,10 +34,14 @@ struct memory {
     void *context{};
     // A little-endian word of physical RAM; false where none is there.
     bool (*read32)(void *context, u32 physical, u32 &value){};
+    // Each 32-bit frame an engine plays, as read from its buffer (little-endian), in order.
+    void (*frame)(void *context, u32 engine, u32 value){};
 };
 
 struct engine {
     u32 list{}, control{}, last_valid{}, index{}, remaining{};
+    // The descriptor being played: its buffer's physical address and length in bytes.
+    u32 buffer{}, length{};
     bool list_written{}, control_written{};
     bool waiting{}; // at the last valid descriptor, its bytes played
     u64 at{};       // machine time played up to

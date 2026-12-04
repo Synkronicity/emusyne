@@ -1,4 +1,5 @@
 #pragma once
+#include "helpers/audio_ring.h"
 #include <array>
 #include <thread>
 #include <functional>
@@ -210,6 +211,17 @@ struct core final : jsm_system {
     AUDIO::core audio{};
     bool audio_irq{};
     AUDIO::memory audio_memory();
+    // The host's audio, and an engine's frame to it (xbox360_memory.cpp).
+    audio_output_ring *audio_ring{};
+    void set_audio_ring(audio_output_ring *ring) override { audio_ring = ring; }
+    void audio_rings_ready() override { audio_ring = pios.audio.audio_channel.ring; }
+    void audio_frame(u32 engine, u32 value);
+    bool audio_trace{};
+    struct audio_peak {
+        i32 peak{};
+        u32 frames{}, shown{};
+    };
+    std::array<audio_peak, 2> audio_stats{};
     // The audio controller's interrupt line, raised through routing slot 12 on a rising edge.
     void audio_interrupt();
     BAR::block xma{BAR::xma()};
@@ -276,7 +288,7 @@ struct core final : jsm_system {
     bool stop_reported{};
     bool io_described{};
 
-    struct { physical_io_device chassis{}, display{}, hard_disk{}, optical_drive{}; } pios;
+    struct { physical_io_device chassis{}, display{}, hard_disk{}, optical_drive{}, audio{}; } pios;
     // The disc's game partition, mapped (xbox360_dvd.cpp).
     simplebuf8 dvd_mapping{};
     bool insert_disc(read_file_buf &file);

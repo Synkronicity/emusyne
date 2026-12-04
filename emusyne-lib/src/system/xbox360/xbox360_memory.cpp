@@ -328,14 +328,42 @@ void core::ohci_interrupt(u32 which) {
     ohci_irq[which] = level;
 }
 
-// The audio engines read their descriptors from RAM (little-endian words).
+// The audio engines read their descriptors from RAM (little-endian words), and hand on the frames
+// they play (audio_frame).
 AUDIO::memory core::audio_memory() {
-    return {this, [](void *ctx, u32 physical, u32 &value) {
+    return {this,
+            [](void *ctx, u32 physical, u32 &value) {
                 auto *m = static_cast<core *>(ctx);
                 if (!m->ram || static_cast<u64>(physical) + 4 > RAM_SIZE) return false;
                 std::memcpy(&value, m->ram + physical, 4); // the host is little-endian, as the word is
                 return true;
-            }};
+            },
+            [](void *ctx, u32 engine, u32 value) { static_cast<core *>(ctx)->audio_frame(engine, value); }};
+}
+
+// A frame an engine played. The first engine's (the analogue outputs) to the host: two 16-bit
+// samples, little-endian, left in the low half (libxenon's sound.c writes "little-endian 16-bit
+// stereo PCM" for it; the kernel's own format is taken to be the same: +0xC's fields have no
+// source). The second (the digital output) is not heard: the 1888 dashboard sends IEC 61937
+// bursts there (sync words F872 and 4E1F, data type 3, a pause: the Dolby Digital path idle).
+// XBOX360_AUDIO_TRACE prints each second's peak of each engine and its first words.
+void core::audio_frame(u32 engine, u32 value) {
+    const i16 left = static_cast<i16>(value & 0xffff), right = static_cast<i16>(value >> 16);
+    if (audio_trace) {
+        auto &t = audio_stats[engine & 1];
+        t.peak = std::max({t.peak, std::abs(static_cast<i32>(left)), std::abs(static_cast<i32>(right))});
+        if (t.frames < 16 && t.shown < 4) std::fprintf(stderr, "[xbox360 audio] engine %u word %08x\n", engine, value);
+        if (++t.frames == 48000) {
+            ++t.shown;
+            std::fprintf(stderr, "[xbox360 audio] engine %u: a second's peak %d (frame %llu)\n", engine, t.peak, static_cast<unsigned long long>(frames));
+            const u32 shown = t.shown;
+            t = {};
+            t.shown = shown;
+        }
+    }
+    if (engine || !audio_ring) return;
+    report_unmodelled("xbox360 audio", "the first engine's frames to the host as 48 kHz 16-bit little-endian stereo (libxenon's format)");
+    audio_ring->push(left / 32768.0f, right / 32768.0f);
 }
 
 void core::audio_interrupt() {
