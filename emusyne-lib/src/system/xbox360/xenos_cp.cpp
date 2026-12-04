@@ -49,6 +49,7 @@ void core::reset() {
     cpu_int_status = cpu_int_cntl = 0;
     bin_mask = bin_select = ~0ull;
     resolve_trace = test_env("XBOX360_RESOLVE_TRACE") != nullptr;
+    draw_trace = resolve_trace && test_env("XBOX360_RESOLVE_TRACE")[0] == '2';
     waiting = false;
     loaded = {};
     held_ib = {};
@@ -404,6 +405,9 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
     // Bit 0: predicated on the bins (Xenia): skipped unless BIN_SELECT and BIN_MASK share a bit.
     if ((header & 1) && !(bin_select & bin_mask)) {
         ++skipped_since;
+        if (draw_trace)
+            std::fprintf(stderr, "[xenos draw] skipped by bins: opcode %02x, mask %016llx select %016llx\n", opcode,
+                         static_cast<unsigned long long>(bin_mask), static_cast<unsigned long long>(bin_select));
         for (u32 n = 0; n < count; ++n) {
             u32 v = 0;
             if (!word(v)) return false;
@@ -648,6 +652,36 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                          why_size) ||
                 !skip_rest())
                 return false;
+            if (draw_trace && (!recorded || c.what == render_command::kind::draw)) {
+                const u32 *f = file.data();
+                auto r = [&](u32 index) { return f[index]; };
+                const u32 offset = r(CTX::PA_SC_WINDOW_OFFSET), tl = r(CTX::PA_SC_WINDOW_SCISSOR_TL), br = r(CTX::PA_SC_WINDOW_SCISSOR_BR);
+                std::fprintf(stderr,
+                             "[xenos draw] %s: initiator %08x mode %08x depthcontrol %08x colormask %08x surface %08x color %08x depth "
+                             "%08x, window offset (%d,%d) scissor (%u,%u)-(%u,%u) screen scissor %08x %08x, vte %08x vport y %g %g, "
+                             "bins mask %016llx select %016llx, depth clear %08x, blend %08x colorcontrol %08x\n",
+                             recorded ? "drawn" : "no effect", initiator, r(CTX::RB_MODECONTROL), r(CTX::RB_DEPTHCONTROL),
+                             r(CTX::RB_COLOR_MASK), r(CTX::RB_SURFACE_INFO), r(CTX::RB_COLOR_INFO), r(CTX::RB_DEPTH_INFO),
+                             static_cast<i32>(offset << 17) >> 17, static_cast<i32>(offset << 1) >> 17, tl & 0x7fff, (tl >> 16) & 0x7fff,
+                             br & 0x7fff, (br >> 16) & 0x7fff, r(0x200e), r(0x200f), r(CTX::PA_CL_VTE_CNTL),
+                             std::bit_cast<float>(r(CTX::PA_CL_VPORT_XSCALE + 2)), std::bit_cast<float>(r(CTX::PA_CL_VPORT_XSCALE + 3)),
+                             static_cast<unsigned long long>(bin_mask), static_cast<unsigned long long>(bin_select), r(CTX::RB_DEPTH_CLEAR),
+                             r(CTX::RB_BLENDCONTROL0), r(CTX::RB_COLORCONTROL));
+            }
+            if (draw_trace && recorded && c.what == render_command::kind::draw && (initiator >> 16) <= 8) {
+                // A small draw's first vertex buffer, as big-endian floats.
+                for (u32 slot = 0; slot < c.vertices.size(); ++slot) {
+                    if (c.vertices[slot] < 0) continue;
+                    const memory_copy &m = c.memory[static_cast<size_t>(c.vertices[slot])];
+                    std::fprintf(stderr, "[xenos draw]   vertex slot %u at %08x:", slot, m.address);
+                    for (size_t i = 0; i + 4 <= m.bytes.size() && i < 4 * 24; i += 4) {
+                        const u32 v = (u32(m.bytes[i]) << 24) | (u32(m.bytes[i + 1]) << 16) | (u32(m.bytes[i + 2]) << 8) | m.bytes[i + 3];
+                        std::fprintf(stderr, " %g", std::bit_cast<float>(v));
+                    }
+                    std::fprintf(stderr, "\n");
+                    break;
+                }
+            }
             if (!recorded) return true;
             const bool resolve = c.what == render_command::kind::resolve;
             if (resolve_trace) {
