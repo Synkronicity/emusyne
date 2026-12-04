@@ -279,6 +279,28 @@ public:
                            bool pad, const Binding& b);
     void clear_input_control(const char* core_key, int player, std::string_view device_type, std::string_view control,
                              bool pad);
+    // All systems' layer (INI [input.generic]): the host input for a standard place a built-in layout uses, by its
+    // place in input_layers::pad_places ("pad_{place}") or key_places ("key_{place}"). None: the place itself.
+    Binding get_generic_pad(int place) const;
+    void set_generic_pad(int place, const Binding& b);
+    void clear_generic_pad(int place);
+    Binding get_generic_key(int place) const;
+    void set_generic_key(int place, const Binding& b);
+    void clear_generic_key(int place);
+    void clear_generic_all();
+    bool has_generic_bindings() const;
+    // A controller type's layer (INI [input.type.{device_type}], "{control}_{kbd|pad}"): every system and player
+    // with that controller.
+    Binding get_type_binding(std::string_view device_type, std::string_view control, bool pad) const;
+    void set_type_binding(std::string_view device_type, std::string_view control, bool pad, const Binding& b);
+    void clear_type_binding(std::string_view device_type, std::string_view control, bool pad);
+    void clear_type_all(std::string_view device_type);
+    // The controller type a system's player last had (INI [input.ports] "{core}.p{N}"), empty if none yet: the
+    // mapping pages open on it without a game running.
+    std::string get_port_type(const char* core_key, int player) const;
+    void set_port_type(const char* core_key, int player, std::string_view device_type);
+    // Counts the changes to anything the controllers' bindings come from: a cache of them holds while it stands.
+    u32 input_revision() const { return m_input_revision; }
     // A game's own choice of a core option the frontend applies (the Xbox's "render_scale"), over the
     // core's: -1 where the game has none. INI: [video_game.{core}.{game_id}]
     int get_game_video_option(const char* core_key, const char* game_id, const char* key) const;
@@ -419,6 +441,7 @@ private:
     std::vector<std::string> used_systems, used_games, favorite_systems, favorite_games;
     u32 m_usage_stamp{};
     u32 m_systems_revision{};
+    u32 m_input_revision{};
     ProfileMode m_mode{ProfileMode::Installed};
 public:
     std::string ini_path() const; // installed_ini_path() or portable_ini_path() per m_mode

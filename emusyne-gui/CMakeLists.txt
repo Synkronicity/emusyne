@@ -64,6 +64,8 @@ target_sources(
         src/keybinding.h
         src/keymap_translate.cpp
         src/keymap_translate.h
+        src/input_layers.cpp
+        src/input_layers.h
         src/gamepad_input.cpp
         src/gamepad_input.h
         src/fps_camera_controls.cpp

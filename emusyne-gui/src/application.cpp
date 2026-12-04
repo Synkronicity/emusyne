@@ -62,6 +62,7 @@ extern char **environ;
 #include "helpers/media_creation.h"
 #include "../vendor/stb_image_write.h" // DC_GUIFLICK diag dump (impl lives in full_sys.cpp)
 #include "keymap_translate.h"
+#include "input_layers.h"
 #include "gamepad_input.h"
 #include "fps_camera_controls.h"
 #include "ui_script.h"
@@ -4793,6 +4794,113 @@ static void apply_replay_input(full_system *fsys, const std::string &spec) {
     }
 }
 
+// Map an emulated axis name to an SDL standard axis for the pad's auto-map (DC: stick_x/y, trig_l/r).
+static int gp_auto_axis(const char *nm) {
+    if (strstr(nm, "trig")) {
+        if (strstr(nm, "_l") || strstr(nm, "left"))  return SDL_GAMEPAD_AXIS_LEFT_TRIGGER;
+        if (strstr(nm, "_r") || strstr(nm, "right")) return SDL_GAMEPAD_AXIS_RIGHT_TRIGGER;
+        return -1;
+    }
+    bool is_right = strstr(nm, "rstick") || strstr(nm, "right_stick"); // PS1 DualShock right stick
+    if (strstr(nm, "_y") || strstr(nm, "vert"))  return is_right ? SDL_GAMEPAD_AXIS_RIGHTY : SDL_GAMEPAD_AXIS_LEFTY;
+    if (strstr(nm, "_x") || strstr(nm, "horiz")) return is_right ? SDL_GAMEPAD_AXIS_RIGHTX : SDL_GAMEPAD_AXIS_LEFTX;
+    return -1;
+}
+
+// One player's controller bindings, resolved through the layers (input_layers.h) when the settings, the system or
+// the controller change: each frame reads this table, one entry per control of the controller's interface and
+// one per analog axis.
+struct player_binding_cache {
+    bool built{};
+    const device_interface_instance *interface{};
+    const device_interface_description *description{};
+    u32 revision{};
+    const char *core{};
+    jsm::systems system{};
+    struct button_entry {
+        bool button{};           // a digital control
+        JKEYS semantic{JK_NONE};
+        Binding key, pad;
+        int trigger_axis{-1};    // the built-in layout's trigger, read past 0.20
+    };
+    std::vector<button_entry> buttons; // by the control's place in the interface's controls
+    struct axis_entry {
+        bool is_trig{};
+        Binding pos_key, neg_key; // the player's keys for the axis's ends (the full GUI's)
+        Binding trigger_key;      // a trigger's key, through the layers
+        Binding pad;              // the pad axis it follows, or a trigger's pad button; none: the auto-map
+        bool auto_map{};          // the pad's own stick or trigger drives it with no binding
+        int auto_axis{-1};
+    };
+    std::vector<axis_entry> axes;     // by the axis's place in the controller's analog_axes
+};
+static player_binding_cache binding_cache[4];
+
+static void build_binding_cache(player_binding_cache &cache, AppSettings &settings, full_system *fsys,
+                                const device_interface_instance *interface, JSM_CONTROLLER &controller, int player,
+                                const char *core_key, jsm::systems system) {
+    cache = {};
+    cache.built = true;
+    cache.interface = interface;
+    cache.description = interface ? interface->description : nullptr;
+    cache.revision = settings.input_revision();
+    cache.core = core_key;
+    cache.system = system;
+    std::string_view device_type;
+    if (interface && fsys->machine && fsys->machine->devices)
+        if (const device_instance *owner = fsys->machine->devices->find_device(interface->owner_id); owner && owner->type)
+            device_type = owner->type->id.value;
+    // The mapping pages open on the controller type this player had.
+    settings.set_port_type(core_key, player, device_type);
+    if (interface) {
+        cache.buttons.resize(interface->controls.size());
+        for (size_t c = 0; c < interface->controls.size(); ++c) {
+            const hid_control_description *control = interface->controls[c].description;
+            if (!control || control->kind == HCK_analog_axis) continue;
+            player_binding_cache::button_entry &entry = cache.buttons[c];
+            const input_layers::resolved r = input_layers::resolve(settings, core_key, system, player, device_type, *control);
+            entry.button = true;
+            entry.semantic = jkey_for_hid_semantic(control->semantic_id.value);
+            entry.key = r.key;
+            entry.pad = r.pad;
+            entry.trigger_axis = r.trigger_axis;
+        }
+    }
+    cache.axes.resize(controller.analog_axes.size());
+    for (size_t a = 0; a < controller.analog_axes.size(); ++a) {
+        const HID_analog_axis &aa = controller.analog_axes[a];
+        player_binding_cache::axis_entry &entry = cache.axes[a];
+        entry.is_trig = strstr(aa.name, "trig") != nullptr;
+        const hid_control_description *control{};
+        if (interface)
+            for (const resolved_device_control &c : interface->controls)
+                if (c.description && c.description->kind == HCK_analog_axis && c.object == &aa) { control = c.description; break; }
+        const JKEYS semantic = control ? jkey_for_hid_semantic(control->semantic_id.value) : JK_NONE;
+        entry.pos_key = settings.get_input_axis(core_key, player, (int)aa.id, true, false);
+        entry.neg_key = settings.get_input_axis(core_key, player, (int)aa.id, false, false);
+        // The player's pad axis for it (the full GUI's) comes first.
+        const Binding axis_pad = settings.get_input_axis(core_key, player, (int)aa.id, true, /*pad=*/true);
+        if (axis_pad.source == BindingSource::GamepadAxis) entry.pad = axis_pad;
+        // The auto-map follows a pad's own sticks and triggers, by name; another device's axes (a Steel
+        // Battalion controller's aiming lever and sight stick) take only the pad axes bound to them.
+        entry.auto_map = !control || control->semantic_id.value.starts_with("controller.");
+        entry.auto_axis = gp_auto_axis(aa.name);
+        if (control && input_layers::mappable(*control)) {
+            // A trigger's key and pad binding through the layers. The built-in layout's pad binding is the
+            // auto-map's.
+            const input_layers::resolved r = input_layers::resolve(settings, core_key, system, player, device_type, *control);
+            entry.trigger_key = r.key;
+            if (entry.pad.is_none() && r.pad_from != input_layers::source::built_in) entry.pad = r.pad;
+        } else if (entry.is_trig && semantic != JK_NONE) {
+            // A trigger also answers a key bound to its semantic's button, where one is. Not the button's
+            // built-in default: the Xbox's triggers carry the shoulders' semantics with no shoulder buttons to
+            // show, so their defaults (Q, W) were keys no setting showed, pressed with whatever else the
+            // player bound to them (W: the left stick's up).
+            entry.trigger_key = settings.get_input_kbd(core_key, player, semantic);
+        }
+    }
+}
+
 static bool update_input(full_system *fsys, AppSettings &settings, const char *core_key, u32 *hotkeys, ImGuiIO &io,
     bool fullscreen = false, bool virtual_inputs = true) {
     bool reset_requested = false;
@@ -4872,12 +4980,27 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
     // Device -> player assignment. The keyboard drives one player (kbd_player); each connected
     // gamepad drives the player it's assigned to. pad_for_player[p] = the pad index driving player p
     // (or -1). If two pads map to the same player, the lower pad index wins.
-    const int kbd_player = settings.get_kbd_player(core_key); // 1..4, or 0 = none
-    int pad_for_player[5] = { -1, -1, -1, -1, -1 };
-    for (int i = gp::count() - 1; i >= 0; i--) {
-        int pl = settings.get_pad_player(core_key, i);
-        if (pl >= 1 && pl <= 4) pad_for_player[pl] = i; // reverse loop -> lowest index wins
+    // Read again only when the settings, the system or the number of pads change.
+    static struct {
+        u32 revision{~0u};
+        const char *core{};
+        int pads{-1};
+        int kbd_player{};
+        int pad_for_player[5]{};
+    } assignment;
+    if (assignment.revision != settings.input_revision() || assignment.core != core_key || assignment.pads != gp::count()) {
+        assignment.revision = settings.input_revision();
+        assignment.core = core_key;
+        assignment.pads = gp::count();
+        assignment.kbd_player = settings.get_kbd_player(core_key); // 1..4, or 0 = none
+        for (int &pad : assignment.pad_for_player) pad = -1;
+        for (int i = gp::count() - 1; i >= 0; i--) {
+            int pl = settings.get_pad_player(core_key, i);
+            if (pl >= 1 && pl <= 4) assignment.pad_for_player[pl] = i; // reverse loop -> lowest index wins
+        }
     }
+    const int kbd_player = assignment.kbd_player;
+    const int *pad_for_player = assignment.pad_for_player;
 
     for (int pnum = 0; pnum < 4; pnum++) {
         auto* cptr = controllers[pnum];
@@ -4931,66 +5054,43 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
 
         const device_interface_instance *controller_interface = fsys->machine && fsys->machine->devices
             ? fsys->machine->devices->find_interface(HID_CONTROLLER, &pio) : nullptr;
+        player_binding_cache &cache = binding_cache[pnum];
+        if (!cache.built || cache.interface != controller_interface ||
+            cache.description != (controller_interface ? controller_interface->description : nullptr) ||
+            cache.revision != settings.input_revision() || cache.core != core_key || cache.system != sys_kind ||
+            cache.buttons.size() != (controller_interface ? controller_interface->controls.size() : 0) ||
+            cache.axes.size() != ctr->analog_axes.size())
+            build_binding_cache(cache, settings, fsys, controller_interface, *ctr, pnum + 1, core_key, sys_kind);
         for (HID_digital_button &button : ctr->digital_buttons) button.physical_state = 0;
         HID_digital_button *dpad_up{};
         HID_digital_button *dpad_down{};
         HID_digital_button *dpad_left{};
         HID_digital_button *dpad_right{};
-        if (controller_interface && controller_interface->description) {
-            const device_instance *owner = fsys->machine->devices->find_device(controller_interface->owner_id);
-            const std::string_view device_type = owner && owner->type ? owner->type->id.value : std::string_view{};
-            for (const hid_control_description &control : controller_interface->description->controls) {
-                if (control.kind == HCK_analog_axis) continue;
-                auto *button = static_cast<HID_digital_button *>(controller_interface->resolved_control(control.id.value));
-                const JKEYS semantic = jkey_for_hid_semantic(control.semantic_id.value);
-                if (!button) continue;
-                // A button no common semantic names (a Steel Battalion controller's) has only the bindings made
-                // for it, by its device type and id.
-                if (semantic == JK_NONE) {
-                    if (kbd_this) {
-                        const Binding keyboard =
-                            settings.get_input_control(core_key, pnum + 1, device_type, control.id.value, false);
-                        if (!keyboard.is_none() && keyboard.is_held()) button->physical_state = 1;
-                    }
-                    if (padix >= 0) {
-                        const Binding pad =
-                            settings.get_input_control(core_key, pnum + 1, device_type, control.id.value, true);
-                        if (!pad.is_none() && (pad.source == BindingSource::GamepadButton
-                                                   ? gp::button_for_game(padix, pad.gamepad_btn) : pad.is_held(padix)))
-                            button->physical_state = 1;
-                    }
-                    continue;
-                }
-
-                if (kbd_this) {
-                    Binding keyboard = settings.get_input_kbd(core_key, pnum + 1, semantic);
-                    if (keyboard.is_none()) keyboard = settings.get_default_kbd(core_key, semantic);
-                    if (!keyboard.is_none()) button->physical_state |= keyboard.is_held() ? 1 : 0;
-                }
+        if (controller_interface) {
+            for (size_t c = 0; c < controller_interface->controls.size(); ++c) {
+                const resolved_device_control &control = controller_interface->controls[c];
+                const player_binding_cache::button_entry &entry = cache.buttons[c];
+                if (!entry.button || !control.object) continue;
+                auto *button = static_cast<HID_digital_button *>(control.object);
+                if (kbd_this && !entry.key.is_none() && entry.key.is_held()) button->physical_state = 1;
                 if (padix >= 0) {
-                    Binding pad = settings.get_input_pad(core_key, pnum + 1, semantic);
-                    if (!pad.is_none()) {
-                        const bool held = pad.source == BindingSource::GamepadButton
-                            ? gp::button_for_game(padix, pad.gamepad_btn) : pad.is_held(padix);
-                        button->physical_state |= held ? 1 : 0;
-                    } else {
-                        int b = jk_to_sdl_gp_button_sys(sys_kind, semantic);
-                        if (b >= 0 && gp::button_for_game(padix, b)) button->physical_state |= 1;
-                        int ta = jk_to_sdl_gp_trigger_axis(semantic);
-                        if (ta >= 0 && gp::axis_idx(padix, ta) >= 0.20f)
-                            button->physical_state |= 1;
-                    }
+                    if (!entry.pad.is_none() && (entry.pad.source == BindingSource::GamepadButton
+                                                     ? gp::button_for_game(padix, entry.pad.gamepad_btn)
+                                                     : entry.pad.is_held(padix)))
+                        button->physical_state = 1;
+                    if (entry.trigger_axis >= 0 && gp::axis_idx(padix, entry.trigger_axis) >= 0.20f)
+                        button->physical_state = 1;
                 }
-                if (semantic == DBCID_co_up) {
+                if (entry.semantic == DBCID_co_up) {
                     button->physical_state |= sd_up;
                     dpad_up = button;
-                } else if (semantic == DBCID_co_down) {
+                } else if (entry.semantic == DBCID_co_down) {
                     button->physical_state |= sd_dn;
                     dpad_down = button;
-                } else if (semantic == DBCID_co_left) {
+                } else if (entry.semantic == DBCID_co_left) {
                     button->physical_state |= sd_lf;
                     dpad_left = button;
-                } else if (semantic == DBCID_co_right) {
+                } else if (entry.semantic == DBCID_co_right) {
                     button->physical_state |= sd_rt;
                     dpad_right = button;
                 }
@@ -5009,18 +5109,6 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
         // 2) real gamepad axis (proportional) -- explicit pad binding, else the SDL standard auto-map
         // for P1. Merged by MAX DEFLECTION so whichever of kbd/pad is pushed further from rest wins.
         // 3) virtual controller (drag pad / thermometer trigger / "D-pad keys -> stick") -- final override.
-        // Map an emulated axis name to an SDL standard axis for the P1 auto-map (DC: stick_x/y, trig_l/r).
-        auto gp_auto_axis = [](const char *nm) -> int {
-            if (strstr(nm, "trig")) {
-                if (strstr(nm, "_l") || strstr(nm, "left"))  return SDL_GAMEPAD_AXIS_LEFT_TRIGGER;
-                if (strstr(nm, "_r") || strstr(nm, "right")) return SDL_GAMEPAD_AXIS_RIGHT_TRIGGER;
-                return -1;
-            }
-            bool is_right = strstr(nm, "rstick") || strstr(nm, "right_stick"); // PS1 DualShock right stick
-            if (strstr(nm, "_y") || strstr(nm, "vert"))  return is_right ? SDL_GAMEPAD_AXIS_RIGHTY : SDL_GAMEPAD_AXIS_LEFTY;
-            if (strstr(nm, "_x") || strstr(nm, "horiz")) return is_right ? SDL_GAMEPAD_AXIS_RIGHTX : SDL_GAMEPAD_AXIS_LEFTX;
-            return -1;
-        };
         // Dead-zone elimination (per game): a pad stick's push past its rest band lands outside the
         // game's own dead zone, radially with the stick's other axis, so the smallest push moves (Thief:
         // Deadly Shadows ignores a third of the stick's travel). Full deflection stays full.
@@ -5042,51 +5130,35 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
         const float skip_trigger_dead_zone[2] = {
             settings.get_game_input_trigger_dead_zone(core_key, game_input_id.c_str(), pnum + 1, false) / 100.0f,
             settings.get_game_input_trigger_dead_zone(core_key, game_input_id.c_str(), pnum + 1, true) / 100.0f};
-        for (auto &aa : ctr->analog_axes) {
+        for (size_t axis_place = 0; axis_place < ctr->analog_axes.size(); ++axis_place) {
+            auto &aa = ctr->analog_axes[axis_place];
             if (!aa.enabled) {
                 aa.physical_value = aa.neutral;
                 aa.virtual_active = 0;
                 aa.resolve_input();
                 continue;
             }
-            bool is_trig = strstr(aa.name, "trig") != nullptr;
+            const player_binding_cache::axis_entry &entry = cache.axes[axis_place];
+            const bool is_trig = entry.is_trig;
             // An axis that rests at its low end (a trigger, a pedal): a pad axis presses it from there.
             const bool one_sided = is_trig || aa.neutral == aa.min;
             const u32 rest = aa.neutral;
             u32 value = rest;
-            JKEYS semantic = JK_NONE;
-            const hid_control_description *axis_control{};
-            if (controller_interface && controller_interface->description)
-                for (const hid_control_description &control : controller_interface->description->controls)
-                    if (control.kind == HCK_analog_axis &&
-                        controller_interface->resolved_control(control.id.value) == &aa) {
-                        semantic = jkey_for_hid_semantic(control.semantic_id.value);
-                        axis_control = &control;
-                        break;
-                    }
             if (kbd_this) {
-                Binding pos = settings.get_input_axis(core_key, pnum + 1, (int)aa.id, true, false);
-                Binding neg = settings.get_input_axis(core_key, pnum + 1, (int)aa.id, false, false);
-                bool ph = !pos.is_none() && pos.is_held();
-                bool nh = !neg.is_none() && neg.is_held();
+                bool ph = !entry.pos_key.is_none() && entry.pos_key.is_held();
+                bool nh = !entry.neg_key.is_none() && entry.neg_key.is_held();
                 if (ph != nh) value = ph ? 0xFFFFu : 0x0000u;
-                // A trigger also answers a key bound to its semantic's button, where one is. Not the
-                // button's built-in default: the Xbox's triggers carry the shoulders' semantics with no
-                // shoulder buttons to show, so their defaults (Q, W) were keys no setting showed, pressed
-                // with whatever else the player bound to them (W: the left stick's up).
-                if (is_trig && semantic != JK_NONE) {
-                    const Binding digital = settings.get_input_kbd(core_key, pnum + 1, semantic);
-                    if (!digital.is_none() && digital.is_held()) value = 0xffff;
-                }
+                if (is_trig && !entry.trigger_key.is_none() && entry.trigger_key.is_held()) value = 0xffff;
             }
             // real gamepad axis (proportional), from the pad assigned to this player
             int gpax = -1; bool gpinv = false;
-            Binding gpb = settings.get_input_axis(core_key, pnum + 1, (int)aa.id, true, /*pad=*/true);
-            if (!gpb.is_none() && gpb.source == BindingSource::GamepadAxis) { gpax = gpb.gamepad_axis; gpinv = !gpb.axis_positive; }
-            // The auto-map follows a pad's own sticks and triggers, by name; another device's axes (a Steel
-            // Battalion controller's aiming lever and sight stick) take only the pad axes bound to them.
-            else if (padix >= 0 && (!axis_control || axis_control->semantic_id.value.starts_with("controller.")))
-                gpax = gp_auto_axis(aa.name);
+            if (entry.pad.source == BindingSource::GamepadAxis) { gpax = entry.pad.gamepad_axis; gpinv = !entry.pad.axis_positive; }
+            else if (padix >= 0 && entry.auto_map) gpax = entry.auto_axis;
+            // A trigger bound to a pad's button is pulled all the way while the button is held.
+            if (padix >= 0 && one_sided && entry.pad.source != BindingSource::GamepadAxis && !entry.pad.is_none() &&
+                (entry.pad.source == BindingSource::GamepadButton ? gp::button_for_game(padix, entry.pad.gamepad_btn)
+                                                                  : entry.pad.is_held(padix)))
+                value = 0xffff;
             if (gpax >= 0 && padix >= 0) {
                 float v = gp::axis_idx(padix, gpax);
                 if (!one_sided) v = eliminate_dead_zone(v, gpax);
@@ -8263,6 +8335,77 @@ void imgui_emusyne_app::render_settings_page_hotkeys()
 // ---------------------------------------------------------------------------
 // Settings page: Input (per-core key bindings)
 // ---------------------------------------------------------------------------
+// Settings > Input > All systems: the host input each standard place takes, on a controller and on the keyboard,
+// for every system (input_layers.h).
+static void render_generic_mapping(AppSettings &settings)
+{
+    static int capturing = -1;      // the place waiting for an input
+    static bool capturing_pad = false;
+    ImGui::TextWrapped("Your own controller and keys for every system. Each system puts its buttons on these places "
+                       "(the NES's B, the Genesis's B and the Xbox's A on South); what you choose here takes "
+                       "the place's buttons in every system. A controller's own page comes before this one.");
+    ImGui::Spacing();
+    for (const bool pad : {true, false}) {
+        ImGui::SeparatorText(pad ? "On a controller" : "On the keyboard");
+        if (!ImGui::BeginTable(pad ? "##generic_pad" : "##generic_key", 3,
+                               ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchProp))
+            continue;
+        ImGui::TableSetupColumn("Place", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+        ImGui::TableSetupColumn("Takes", ImGuiTableColumnFlags_WidthStretch, 1.5f);
+        ImGui::TableSetupColumn("##clr", ImGuiTableColumnFlags_WidthFixed, 22.0f);
+        ImGui::TableHeadersRow();
+        const int count = pad ? input_layers::pad_place_count : input_layers::key_place_count;
+        for (int place = 0; place < count; ++place) {
+            ImGui::PushID(place + (pad ? 0 : 100));
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::AlignTextToFramePadding();
+            const char *label = pad ? input_layers::pad_places[place].label : input_layers::key_places[place].label;
+            ImGui::TextUnformatted(label);
+            ImGui::TableSetColumnIndex(1);
+            const Binding b = pad ? settings.get_generic_pad(place) : settings.get_generic_key(place);
+            if (capturing == place && capturing_pad == pad) {
+                ImGui::Button(pad ? "Press a button..." : "Press a key...", ImVec2(-1, 0));
+                const Binding captured = Binding::capture_any();
+                const bool pad_input = captured.source == BindingSource::GamepadButton ||
+                                       captured.source == BindingSource::GamepadAxis;
+                if (captured.source == BindingSource::Keyboard && captured.key == ImGuiKey_Escape) {
+                    capturing = -1;
+                } else if (pad ? pad_input : captured.source == BindingSource::Keyboard) {
+                    // A place given itself is no remap.
+                    const bool same = pad ? (captured.source == BindingSource::GamepadButton &&
+                                             captured.gamepad_btn == input_layers::pad_places[place].button) ||
+                                            (captured.source == BindingSource::GamepadAxis && captured.axis_positive &&
+                                             captured.gamepad_axis == input_layers::pad_places[place].axis)
+                                          : captured.key == input_layers::key_places[place].key;
+                    if (same) pad ? settings.clear_generic_pad(place) : settings.clear_generic_key(place);
+                    else pad ? settings.set_generic_pad(place, captured) : settings.set_generic_key(place, captured);
+                    capturing = -1;
+                }
+            } else {
+                if (b.is_none()) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                if (ImGui::Button(b.is_none() ? label : input_layers::binding_name(b).c_str(), ImVec2(-1, 0))) {
+                    capturing = place;
+                    capturing_pad = pad;
+                }
+                if (b.is_none()) ImGui::PopStyleColor();
+            }
+            ImGui::TableSetColumnIndex(2);
+            if (!b.is_none() && ImGui::SmallButton("x")) {
+                pad ? settings.clear_generic_pad(place) : settings.clear_generic_key(place);
+                if (capturing == place && capturing_pad == pad) capturing = -1;
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+    ImGui::Spacing();
+    if (ImGui::Button("Reset all")) {
+        settings.clear_generic_all();
+        capturing = -1;
+    }
+}
+
 void imgui_emusyne_app::render_settings_page_input()
 {
     const std::vector<CoreEntry> settings_cores = chosen_settings_cores(settings);
@@ -8292,14 +8435,25 @@ void imgui_emusyne_app::render_settings_page_input()
     }
     if (selected_core >= num_settings_cores) selected_core = 0;
 
-    // Left: scrollable core list
+    // Left: scrollable core list, after All systems (the user's own controller and keys for every system).
+    static bool all_systems_shown = false;
     ImGui::BeginChild("##input_core_list", ImVec2(148, 0), true);
+    if (ImGui::Selectable("All systems", all_systems_shown)) all_systems_shown = true;
+    ImGui::Separator();
     for (int i = 0; i < num_settings_cores; i++) {
-        if (ImGui::Selectable(settings_cores[i].label, selected_core == i))
+        if (ImGui::Selectable(settings_cores[i].label, !all_systems_shown && selected_core == i)) {
             selected_core = i;
+            all_systems_shown = false;
+        }
     }
     ImGui::EndChild();
     ImGui::SameLine();
+    if (all_systems_shown) {
+        ImGui::BeginChild("##input_core_content", ImVec2(0, 0), false);
+        render_generic_mapping(settings);
+        ImGui::EndChild();
+        return;
+    }
 
     // Right: bindings for selected core
     ImGui::BeginChild("##input_core_content", ImVec2(0, 0), false);
@@ -8309,8 +8463,6 @@ void imgui_emusyne_app::render_settings_page_input()
                      AppSettings::sys_to_core_key(which) != nullptr &&
                      strcmp(AppSettings::sys_to_core_key(which), settings_cores[i].key) == 0);
         catalog_core_input_description catalog_input = catalog_core_input_data(settings_cores[i]);
-        const CoreButtonDef *button_defs = catalog_input.buttons.data();
-        int num_button_defs = static_cast<int>(catalog_input.buttons.size());
         const ChassisDef *chassis_defs = catalog_input.chassis.data();
         int num_chassis_defs = static_cast<int>(catalog_input.chassis.size());
 
@@ -8377,12 +8529,10 @@ void imgui_emusyne_app::render_settings_page_input()
                 static const char* player_labels[] = { "P1", "P2", "P3", "P4" };
                 for (int p = 1; p <= num_players; p++) {
                     if (ImGui::BeginTabItem(player_labels[p - 1])) {
-                        // A button no common semantic names (a Steel Battalion controller's) binds by its device
-                        // type and control id; its row's dbcid is a negative stand-in below -1 for the capture.
-                        struct BtnRow { int dbcid; const char* name; std::string_view control; };
-                        std::vector<BtnRow> rows;
-                        std::string_view device_type;
-
+                        // The buttons of the controller type on this player's port: the running game's, else the
+                        // one chosen here (at first the type this player last had).
+                        std::string device_type;
+                        const device_interface_description *controls = nullptr;
                         if (live && cptrs[p-1]->vec && fsys->machine && fsys->machine->devices) {
                             physical_io_device &controller = cptrs[p-1]->get();
                             const device_interface_instance *interface =
@@ -8390,20 +8540,49 @@ void imgui_emusyne_app::render_settings_page_input()
                             const device_instance *owner =
                                 interface ? fsys->machine->devices->find_device(interface->owner_id) : nullptr;
                             if (owner && owner->type) device_type = owner->type->id.value;
-                            if (interface && interface->description)
-                                for (const hid_control_description &control : interface->description->controls) {
-                                    if (control.kind == HCK_analog_axis) continue;
-                                    const JKEYS semantic = jkey_for_hid_semantic(control.semantic_id.value);
-                                    if (semantic != JK_NONE) rows.push_back({semantic, control.label.data(), {}});
-                                    else if (!device_type.empty())
-                                        rows.push_back({-2 - static_cast<int>(rows.size()), control.label.data(),
-                                                        control.id.value});
-                                }
-                        } else {
-                            for (int bi = 0; bi < num_button_defs; bi++)
-                                rows.push_back({button_defs[bi].dbcid, button_defs[bi].name, {}});
+                            if (interface && !device_type.empty()) controls = interface->description;
                         }
+                        if (!controls) {
+                            const std::vector<const device_type_description *> types = input_layers::controller_types(dck);
+                            static std::map<std::string, std::string> chosen_types; // by "{core}.p{N}"
+                            std::string &chosen = chosen_types[std::string(dck) + ".p" + std::to_string(p)];
+                            const auto offered = [&](std::string_view id) {
+                                return std::any_of(types.begin(), types.end(),
+                                                   [&](const device_type_description *t) { return t->id.value == id; });
+                            };
+                            if (!offered(chosen)) {
+                                chosen = settings.get_port_type(dck, p);
+                                if (!offered(chosen)) chosen = types.empty() ? std::string() : std::string(types.front()->id.value);
+                            }
+                            const device_type_description *type = nullptr;
+                            for (const device_type_description *t : types)
+                                if (t->id.value == chosen) type = t;
+                            if (types.size() > 1 && type) {
+                                ImGui::AlignTextToFramePadding();
+                                ImGui::TextUnformatted("Controller");
+                                ImGui::SameLine();
+                                ImGui::SetNextItemWidth(260.0f);
+                                if (ImGui::BeginCombo("##controller_type", std::string(type->label).c_str())) {
+                                    for (const device_type_description *t : types)
+                                        if (ImGui::Selectable(std::string(t->label).c_str(), t == type))
+                                            chosen = t->id.value;
+                                    ImGui::EndCombo();
+                                }
+                            }
+                            if (type) {
+                                device_type = type->id.value;
+                                controls = input_layers::controller_interface(*type);
+                            }
+                        }
+                        const core_mode_description *row_mode = get_hardware_catalog().find_core_mode({dck});
+                        const jsm::systems row_system = row_mode ? row_mode->system : which;
+                        std::vector<const hid_control_description *> rows;
+                        if (controls)
+                            for (const hid_control_description &control : controls->controls)
+                                if (input_layers::mappable(control)) rows.push_back(&control);
                         const int nrows = static_cast<int>(rows.size());
+                        ImGui::TextDisabled("For every system and player with this controller; grey: from All systems "
+                                            "or the default.");
 
                         if (ImGui::BeginTable("##btntbl", 5,
                                 ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchProp)) {
@@ -8415,88 +8594,65 @@ void imgui_emusyne_app::render_settings_page_input()
                             ImGui::TableHeadersRow();
 
                             for (int bi = 0; bi < nrows; bi++) {
-                                int dbcid = rows[bi].dbcid;
-                                const char* btn_label = rows[bi].name;
-                                const std::string_view named = rows[bi].control;
-                                const char *row_core = settings_cores[i].key;
-                                const auto get_binding = [&](bool is_pad) {
-                                    if (!named.empty()) return settings.get_input_control(row_core, p, device_type, named, is_pad);
-                                    return is_pad ? settings.get_input_pad(row_core, p, dbcid)
-                                                  : settings.get_input_kbd(row_core, p, dbcid);
-                                };
-                                const auto set_binding = [&](bool is_pad, const Binding &binding) {
-                                    if (!named.empty()) settings.set_input_control(row_core, p, device_type, named, is_pad, binding);
-                                    else if (is_pad) settings.set_input_pad(row_core, p, dbcid, binding);
-                                    else settings.set_input_kbd(row_core, p, dbcid, binding);
-                                };
-                                const auto clear_binding = [&](bool is_pad) {
-                                    if (!named.empty()) settings.clear_input_control(row_core, p, device_type, named, is_pad);
-                                    else if (is_pad) settings.clear_input_pad(row_core, p, dbcid);
-                                    else settings.clear_input_kbd(row_core, p, dbcid);
-                                };
+                                const hid_control_description &control = *rows[bi];
+                                const input_layers::resolved r =
+                                    input_layers::resolve(settings, dck, row_system, p, device_type, control);
 
                                 ImGui::PushID(bi + p * 100);
                                 ImGui::TableNextRow();
 
                                 ImGui::TableSetColumnIndex(0);
                                 ImGui::AlignTextToFramePadding();
-                                ImGui::TextUnformatted(btn_label);
+                                ImGui::TextUnformatted(std::string(control.label).c_str());
 
                                 auto render_slot = [&](bool is_pad, int col_binding, int col_clear) {
                                     ImGui::PushID(is_pad ? 1 : 0); // the two slots' buttons ("x", "(none)") apart
-                                    bool capturing = (ic.player == p && ic.dbcid == dbcid &&
-                                                      strcmp(ic.core_key, settings_cores[i].key) == 0 &&
-                                                      ic.is_pad == is_pad);
+                                    const bool capturing = ic.player == p && ic.dbcid == bi && ic.axis_id < 0 &&
+                                                           strcmp(ic.core_key, dck) == 0 && ic.is_pad == is_pad;
+                                    const input_layers::source from = is_pad ? r.pad_from : r.key_from;
                                     ImGui::TableSetColumnIndex(col_binding);
                                     if (capturing) {
-                                        ImGui::Button("Press a key...", ImVec2(-1, 0));
-                                        Binding captured = Binding::capture_any();
-                                        if (!captured.is_none()) {
-                                            set_binding(is_pad, captured);
+                                        ImGui::Button(is_pad ? "Press a button..." : "Press a key...", ImVec2(-1, 0));
+                                        // A controller's slot takes a pad's input, a keyboard's a key or a mouse
+                                        // button; Esc keeps the binding.
+                                        const Binding captured = Binding::capture_any();
+                                        const bool pad_input = captured.source == BindingSource::GamepadButton ||
+                                                               captured.source == BindingSource::GamepadAxis;
+                                        if (captured.source == BindingSource::Keyboard && captured.key == ImGuiKey_Escape) {
+                                            ic.player = -1;
+                                        } else if (!captured.is_none() && pad_input == is_pad) {
+                                            settings.set_type_binding(device_type, control.id.value, is_pad, captured);
+                                            input_layers::clear_player_bindings(settings, dck, device_type, control, is_pad);
                                             ic.player = -1; ic.dbcid = -1;
                                         }
-                                        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
-                                            ic.player = -1;
                                     } else {
-                                        bool has_custom = false;
-                                        std::string bname;
-                                        if (is_pad) {
-                                            Binding b = get_binding(true);
-                                            if (!b.is_none()) { has_custom = true; bname = b.display_name(); }
-                                            else              { bname = (p == 1 && named.empty()) ? "(auto)" : "(none)"; }
-                                        } else {
-                                            Binding custom = get_binding(false);
-                                            if (!custom.is_none()) {
-                                                has_custom = true;
-                                                bname = custom.display_name();
-                                            } else {
-                                                Binding def = named.empty() ? settings.get_default_kbd(settings_cores[i].key, dbcid)
-                                                                            : Binding{};
-                                                if (!def.is_none()) bname = def.display_name();
-                                                else                bname = "(none)";
-                                            }
+                                        const Binding &b = is_pad ? r.pad : r.key;
+                                        std::string bname = input_layers::binding_name(b);
+                                        if (b.is_none())
+                                            bname = is_pad && r.trigger_axis >= 0
+                                                ? input_layers::pad_places[input_layers::pad_place_for_axis(r.trigger_axis)].label
+                                                : "(none)";
+                                        const bool own = from == input_layers::source::player ||
+                                                         from == input_layers::source::controller;
+                                        if (!own) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                                        if (ImGui::Button(bname.c_str(), ImVec2(-1, 0))) {
+                                            snprintf(ic.core_key, sizeof(ic.core_key), "%s", dck);
+                                            ic.player = p; ic.dbcid = bi; ic.is_pad = is_pad; ic.axis_id = -1;
                                         }
-                                        if (!has_custom) {
-                                            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-                                            if (ImGui::Button(bname.c_str(), ImVec2(-1, 0))) {
-                                                snprintf(ic.core_key, sizeof(ic.core_key), "%s", settings_cores[i].key);
-                                                ic.player = p; ic.dbcid = dbcid; ic.is_pad = is_pad; ic.axis_id = -1;
-                                            }
-                                            ImGui::PopStyleColor();
-                                        } else {
-                                            if (ImGui::Button(bname.c_str(), ImVec2(-1, 0))) {
-                                                snprintf(ic.core_key, sizeof(ic.core_key), "%s", settings_cores[i].key);
-                                                ic.player = p; ic.dbcid = dbcid; ic.is_pad = is_pad; ic.axis_id = -1;
-                                            }
-                                        }
+                                        if (!own) ImGui::PopStyleColor();
+                                        if (from != input_layers::source::none && ImGui::IsItemHovered())
+                                            ImGui::SetTooltip("From: %s", from == input_layers::source::player
+                                                                  ? ("Player " + std::to_string(p) + " on this system").c_str()
+                                                                  : input_layers::source_label(from));
                                     }
                                     ImGui::TableSetColumnIndex(col_clear);
-                                    bool has_custom_check = !get_binding(is_pad).is_none();
-                                    if (has_custom_check) {
+                                    // x: this player's own binding, or the controller's, gives way to the one below.
+                                    if (from == input_layers::source::player || from == input_layers::source::controller) {
                                         if (ImGui::SmallButton("x")) {
-                                            clear_binding(is_pad);
-                                            if (ic.player == p && ic.dbcid == dbcid && ic.is_pad == is_pad)
-                                                ic.player = -1;
+                                            if (from == input_layers::source::player)
+                                                input_layers::clear_player_bindings(settings, dck, device_type, control, is_pad, p);
+                                            else settings.clear_type_binding(device_type, control.id.value, is_pad);
+                                            if (capturing) ic.player = -1;
                                         }
                                     }
                                     ImGui::PopID();

@@ -23,6 +23,7 @@
 #include "emusyne_build_config.h"
 #include "render/vk_context.h"
 #include "gamepad_input.h"
+#include "input_layers.h"
 #include "helpers/hardware_catalog.h"
 #include "helpers/hardware_configuration.h"
 #include "helpers/sys_interface.h"
@@ -1882,6 +1883,39 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
             }
             rows.push_back({settings_row::system, gui_family_list_label(*f), std::string(f->id.value)});
         }
+    } else if (page == settings_page::mapping_all) {
+        rows.push_back({settings_row::heading, "On a controller"});
+        for (int i = 0; i < input_layers::pad_place_count; ++i)
+            rows.push_back({settings_row::map_generic_pad, input_layers::pad_places[i].label, "", i});
+        rows.push_back({settings_row::heading, "On the keyboard"});
+        for (int i = 0; i < input_layers::key_place_count; ++i)
+            rows.push_back({settings_row::map_generic_key, input_layers::key_places[i].label, "", i});
+        rows.push_back({settings_row::heading, ""});
+        rows.push_back({settings_row::map_reset, "Reset all", "generic"});
+    } else if (page == settings_page::mapping_type) {
+        const std::vector<const device_type_description *> types = input_layers::controller_types(core_key);
+        const device_type_description *type = nullptr;
+        for (const device_type_description *t : types)
+            if (t->id.value == mapping_type_id) type = t;
+        const device_interface_description *interface = type ? input_layers::controller_interface(*type) : nullptr;
+        if (!interface) {
+            rows.push_back({settings_row::note, "This system has no controller to map"});
+            return rows;
+        }
+        if (types.size() > 1) {
+            rows.push_back({settings_row::heading, "Controller"});
+            rows.push_back({settings_row::map_type_choice, "Controller"});
+        }
+        rows.push_back({settings_row::heading, "On a controller"});
+        for (const hid_control_description &control : interface->controls)
+            if (input_layers::mappable(control))
+                rows.push_back({settings_row::map_type_pad, std::string(control.label), std::string(control.id.value)});
+        rows.push_back({settings_row::heading, "On the keyboard"});
+        for (const hid_control_description &control : interface->controls)
+            if (input_layers::mappable(control))
+                rows.push_back({settings_row::map_type_key, std::string(control.label), std::string(control.id.value)});
+        rows.push_back({settings_row::heading, ""});
+        rows.push_back({settings_row::map_reset, "Reset all", "type"});
     } else {
         rows.push_back({settings_row::heading, "Controllers"});
         if (!gp::count()) rows.push_back({settings_row::note, "No controller connected"});
@@ -1891,6 +1925,13 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
                             "", pad});
         }
         rows.push_back({settings_row::keyboard_player, "Keyboard"});
+        // Which host input each button takes: the user's own controller and keys for every system, and one
+        // controller type's own.
+        rows.push_back({settings_row::heading, "Button mapping"});
+        rows.push_back({settings_row::mapping_all, "All systems"});
+        if (const std::string type_id = default_mapping_type(app, core_key); !type_id.empty())
+            if (const device_type_description *type = get_hardware_catalog().find_device_type({type_id}))
+                rows.push_back({settings_row::mapping_type, std::string(type->label)});
         rows.push_back({settings_row::heading, "Every game"});
         rows.push_back({settings_row::stick_dpad, "Left stick as D-pad"});
         // A Steam Deck's own controller: its rumble as Steam plays it, or as two simulated motors (gp::set_deck_rumble).
@@ -1907,6 +1948,149 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
         }
     }
     return rows;
+}
+
+// The controller type player 1 has in the running game of the system `core_key` names, empty without one.
+static std::string live_controller_type(imgui_emusyne_app &app, const char *core_key) {
+    full_system *fsys = app.fsys;
+    if (!core_key || !fsys || !fsys->sys || !fsys->machine || !fsys->machine->devices || !fsys->io.controller1.vec)
+        return {};
+    const char *running = AppSettings::sys_to_core_key(fsys->sys->kind);
+    if (!running || std::strcmp(running, core_key) != 0) return {};
+    const device_interface_instance *interface =
+        fsys->machine->devices->find_interface(HID_CONTROLLER, &fsys->io.controller1.get());
+    const device_instance *owner = interface ? fsys->machine->devices->find_device(interface->owner_id) : nullptr;
+    return owner && owner->type ? std::string(owner->type->id.value) : std::string();
+}
+
+std::string console_ui::default_mapping_type(imgui_emusyne_app &app, const char *core_key) const {
+    const std::vector<const device_type_description *> types = input_layers::controller_types(core_key);
+    if (types.empty()) return {};
+    const auto offered = [&](std::string_view id) {
+        return std::any_of(types.begin(), types.end(), [&](const device_type_description *t) { return t->id.value == id; });
+    };
+    if (const std::string live = live_controller_type(app, core_key); !live.empty() && offered(live)) return live;
+    if (const std::string last = app.settings.get_port_type(core_key, 1); !last.empty() && offered(last)) return last;
+    return std::string(types.front()->id.value);
+}
+
+jsm::systems console_ui::mapping_system(imgui_emusyne_app &app) const {
+    if (settings_live && app.fsys && app.fsys->sys) return app.fsys->sys->kind;
+    if (const core_mode_description *mode = family ? model(app, *family) : nullptr) return mode->system;
+    return jsm::systems::NES;
+}
+
+// The control a "this controller" mapping row names.
+static const hid_control_description *mapping_control(std::string_view type_id, std::string_view control_id) {
+    const device_type_description *type = get_hardware_catalog().find_device_type({type_id});
+    const device_interface_description *interface = type ? input_layers::controller_interface(*type) : nullptr;
+    if (!interface) return nullptr;
+    for (const hid_control_description &control : interface->controls)
+        if (control.id.value == control_id) return &control;
+    return nullptr;
+}
+
+console_ui::mapping_state console_ui::mapping_row_state(imgui_emusyne_app &app, const settings_row &row,
+                                                         const char *core_key) const {
+    using input_layers::source;
+    mapping_state state;
+    switch (row.kind) {
+    case settings_row::map_generic_pad: case settings_row::map_generic_key: {
+        const bool pad = row.kind == settings_row::map_generic_pad;
+        const Binding b = pad ? app.settings.get_generic_pad(row.index) : app.settings.get_generic_key(row.index);
+        state.set_here = !b.is_none();
+        state.value = state.set_here ? input_layers::binding_name(b)
+                    : pad ? input_layers::pad_places[row.index].label : input_layers::key_places[row.index].label;
+        state.from = input_layers::source_label(state.set_here ? source::all_systems : source::built_in);
+        break;
+    }
+    case settings_row::map_type_pad: case settings_row::map_type_key: {
+        const hid_control_description *control = mapping_control(mapping_type_id, row.key);
+        if (!control || !core_key) break;
+        const bool pad = row.kind == settings_row::map_type_pad;
+        const input_layers::resolved r =
+            input_layers::resolve(app.settings, core_key, mapping_system(app), 1, mapping_type_id, *control);
+        const source from = pad ? r.pad_from : r.key_from;
+        const Binding &b = pad ? r.pad : r.key;
+        if (!b.is_none()) state.value = input_layers::binding_name(b);
+        else if (pad && r.trigger_axis >= 0)
+            state.value = input_layers::pad_places[input_layers::pad_place_for_axis(r.trigger_axis)].label;
+        else state.value = "None";
+        state.from = from == source::player ? "Player 1" : input_layers::source_label(from);
+        state.set_here = from == source::controller || from == source::player;
+        break;
+    }
+    case settings_row::map_type_choice:
+        if (const device_type_description *type = get_hardware_catalog().find_device_type({mapping_type_id}))
+            state.value = std::string(type->label);
+        break;
+    default: break;
+    }
+    return state;
+}
+
+void console_ui::set_mapping(imgui_emusyne_app &app, const settings_row &row, const char *core_key, const Binding &b) {
+    switch (row.kind) {
+    case settings_row::map_generic_pad:
+        // A place given itself is no remap.
+        if (b.source == BindingSource::GamepadButton && b.gamepad_btn == input_layers::pad_places[row.index].button)
+            app.settings.clear_generic_pad(row.index);
+        else if (b.source == BindingSource::GamepadAxis && b.axis_positive &&
+                 b.gamepad_axis == input_layers::pad_places[row.index].axis)
+            app.settings.clear_generic_pad(row.index);
+        else app.settings.set_generic_pad(row.index, b);
+        break;
+    case settings_row::map_generic_key:
+        if (b.source == BindingSource::Keyboard && b.key == input_layers::key_places[row.index].key)
+            app.settings.clear_generic_key(row.index);
+        else app.settings.set_generic_key(row.index, b);
+        break;
+    case settings_row::map_type_pad: case settings_row::map_type_key: {
+        const hid_control_description *control = mapping_control(mapping_type_id, row.key);
+        if (!control || !core_key) break;
+        const bool pad = row.kind == settings_row::map_type_pad;
+        app.settings.set_type_binding(mapping_type_id, control->id.value, pad, b);
+        // It takes the place of the players' own bindings for this button on this system.
+        input_layers::clear_player_bindings(app.settings, core_key, mapping_type_id, *control, pad);
+        break;
+    }
+    default: break;
+    }
+}
+
+void console_ui::clear_mapping(imgui_emusyne_app &app, const settings_row &row, const char *core_key) {
+    using input_layers::source;
+    bool cleared = false;
+    switch (row.kind) {
+    case settings_row::map_generic_pad:
+        cleared = !app.settings.get_generic_pad(row.index).is_none();
+        if (cleared) app.settings.clear_generic_pad(row.index);
+        break;
+    case settings_row::map_generic_key:
+        cleared = !app.settings.get_generic_key(row.index).is_none();
+        if (cleared) app.settings.clear_generic_key(row.index);
+        break;
+    case settings_row::map_type_pad: case settings_row::map_type_key: {
+        const hid_control_description *control = mapping_control(mapping_type_id, row.key);
+        if (!control || !core_key) break;
+        const bool pad = row.kind == settings_row::map_type_pad;
+        const input_layers::resolved r =
+            input_layers::resolve(app.settings, core_key, mapping_system(app), 1, mapping_type_id, *control);
+        const source from = pad ? r.pad_from : r.key_from;
+        if (from == source::player) {
+            input_layers::clear_player_bindings(app.settings, core_key, mapping_type_id, *control, pad);
+            cleared = true;
+        } else if (from == source::controller) {
+            app.settings.clear_type_binding(mapping_type_id, control->id.value, pad);
+            cleared = true;
+        }
+        break;
+    }
+    default: break;
+    }
+    const mapping_state now = mapping_row_state(app, row, core_key);
+    show_toast(row.label + (!cleared ? std::string(": nothing set here")
+                            : ": " + now.value + (now.from.empty() ? std::string() : " (" + now.from + ")")));
 }
 
 static jsm_core_option *find_option(std::vector<jsm_core_option> *options, const std::string &key) {
@@ -2017,6 +2201,51 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         else current = screen::controllers;
         settings_focus = 0;
         list_scroll = 0;
+        break;
+    case settings_row::mapping_all: case settings_row::mapping_type:
+        if (step) return;
+        if (row.kind == settings_row::mapping_type) mapping_type_id = default_mapping_type(app, core_key);
+        if (settings_live) menu_page = row.kind == settings_row::mapping_all ? 5 : 6;
+        else current = row.kind == settings_row::mapping_all ? screen::mapping_all : screen::mapping_type;
+        settings_focus = 0;
+        list_scroll = 0;
+        break;
+    case settings_row::map_type_choice: {
+        const std::vector<const device_type_description *> types = input_layers::controller_types(core_key);
+        if (types.empty()) return;
+        size_t at = 0;
+        for (size_t i = 0; i < types.size(); ++i)
+            if (types[i]->id.value == mapping_type_id) at = i;
+        const auto n = static_cast<std::ptrdiff_t>(types.size());
+        mapping_type_id = types[static_cast<size_t>(((static_cast<std::ptrdiff_t>(at) + (step ? step : 1)) % n + n) % n)]->id.value;
+        break;
+    }
+    case settings_row::map_generic_pad: case settings_row::map_generic_key: case settings_row::map_type_pad:
+    case settings_row::map_type_key:
+        // A waits for the input that becomes the binding (render_settings), from the next frame: this frame's press
+        // is A's.
+        if (step) return;
+        binding_key = "mapping";
+        binding_row = row;
+        binding_label = row.label;
+        binding_until = ImGui::GetTime() + 5.0;
+        (void)Binding::capture_any();
+        break;
+    case settings_row::map_reset:
+        if (step) return;
+        if (row.key == "generic") {
+            app.settings.clear_generic_all();
+            show_toast("Every system's buttons are on their default places");
+        } else {
+            app.settings.clear_type_all(mapping_type_id);
+            if (const device_type_description *type = get_hardware_catalog().find_device_type({mapping_type_id}))
+                if (const device_interface_description *interface = input_layers::controller_interface(*type))
+                    for (const hid_control_description &control : interface->controls)
+                        if (input_layers::mappable(control))
+                            for (const bool pad : {false, true})
+                                input_layers::clear_player_bindings(app.settings, core_key, mapping_type_id, control, pad);
+            show_toast("This controller's buttons follow All systems again");
+        }
         break;
     case settings_row::pad_player:
         if (core_key)
@@ -2312,7 +2541,7 @@ static bool cycles(const console_ui::settings_row &row, std::vector<jsm_core_opt
     case row_t::trigger_dead_zone: case row_t::window_mode: case row_t::full_gui: case row_t::perf_log:
     case row_t::inspector_memory: case row_t::system: case row_t::xbox_hardware: case row_t::mic_enabled:
     case row_t::mic_mode: case row_t::mic_indicator: case row_t::mic_input: case row_t::mic_gain:
-    case row_t::voice_input: case row_t::voice_output:
+    case row_t::voice_input: case row_t::voice_output: case row_t::map_type_choice:
         return true;
     default: return false;
     }
@@ -2349,7 +2578,25 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
     // left click or five seconds keep the one it has. A stick or trigger is never a hotkey (a hotkey is pressed,
     // which they are not).
     const bool binding = !binding_key.empty();
-    if (binding) {
+    const bool mapping_wait = binding && binding_key == "mapping";
+    if (mapping_wait) {
+        // A mapping's wait: on a controller's row, the next button, trigger or stick push is the binding; on a key's
+        // row, the next key. Esc, a left click, the other kind of input or five seconds keep the one it has.
+        const Binding got = Binding::capture_any();
+        const bool pad_row = binding_row.kind == settings_row::map_generic_pad || binding_row.kind == settings_row::map_type_pad;
+        const bool pad_input = got.source == BindingSource::GamepadButton || got.source == BindingSource::GamepadAxis;
+        const bool escape = got.source == BindingSource::Keyboard && got.key == ImGuiKey_Escape;
+        if (!escape && (pad_row ? pad_input : got.source == BindingSource::Keyboard)) {
+            set_mapping(app, binding_row, core_key, got);
+            show_toast(binding_label + ": " + input_layers::binding_name(got));
+            binding_key.clear();
+            binding_row = {};
+        } else if (escape || (!pad_row && pad_input) || ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
+                   ImGui::GetTime() >= binding_until) {
+            binding_key.clear();
+            binding_row = {};
+        }
+    } else if (binding) {
         const Binding got = Binding::capture_any();
         if (!got.is_none() && got.source != BindingSource::GamepadAxis) {
             app.settings.set_hotkey(binding_key.c_str(), got);
@@ -2442,6 +2689,24 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
             value = "Press a key or button…  " + std::to_string(left);
             value_color = scaled(accent, 1.0f);
         }
+        // A mapping row: its binding, and where it comes from left of it (the page's own in the accent).
+        std::string from;
+        unsigned int from_color = COL_DIM;
+        if (row.kind == settings_row::map_generic_pad || row.kind == settings_row::map_generic_key ||
+            row.kind == settings_row::map_type_pad || row.kind == settings_row::map_type_key ||
+            row.kind == settings_row::map_type_choice) {
+            const mapping_state state = mapping_row_state(app, row, core_key);
+            value = state.value;
+            from = state.from;
+            if (state.set_here) from_color = scaled(accent, 1.0f);
+            if (mapping_wait && row.kind == binding_row.kind && row.key == binding_row.key && row.index == binding_row.index) {
+                const int left = std::max(1, static_cast<int>(std::ceil(binding_until - ImGui::GetTime())));
+                const bool pad_row = row.kind == settings_row::map_generic_pad || row.kind == settings_row::map_type_pad;
+                value = std::string(pad_row ? "Press a button…  " : "Press a key…  ") + std::to_string(left);
+                value_color = scaled(accent, 1.0f);
+                from.clear();
+            }
+        }
         if (row.kind == settings_row::mic_level) {
             if (input_level >= 0.0f) {
                 // The peak on a 60 dB scale: green, yellow from -12 dB, red from -3 dB.
@@ -2465,6 +2730,10 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
             const std::string shown = focused && cycles(row, options) ? "‹  " + value + "  ›" : value;
             const float w = std::min(text_size(22 * s, shown.c_str()).x, value_room);
             text_fit(dl, 22 * s, {b.x - 20 * s - w, text_y}, value_color, shown, value_room);
+            if (!from.empty()) {
+                const float fw = text_size(16 * s, from.c_str()).x;
+                text(dl, 16 * s, {b.x - 20 * s - w - 22 * s - fw, text_y + 4 * s}, from_color, from.c_str());
+            }
         } else if (row.kind == settings_row::other_settings || row.kind == settings_row::controllers ||
                    row.kind == settings_row::hotkeys || row.kind == settings_row::xbox_saves ||
                    row.kind == settings_row::systems) {
@@ -2580,9 +2849,35 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
                    "changes.";
         } else if (row.kind == settings_row::hotkeys) {
             help = "The keys and buttons that act on a game whatever it is: the menu, fullscreen, save states and more.";
+        } else if (mapping_wait) {
+            const bool pad_row = binding_row.kind == settings_row::map_generic_pad || binding_row.kind == settings_row::map_type_pad;
+            help = pad_row ? "Press the controller's button, trigger or stick direction for " + binding_label +
+                                 ". Esc, a left click or waiting keeps " + mapping_row_state(app, binding_row, core_key).value + "."
+                           : "Press the key for " + binding_label + ". Esc, a controller's button, a left click or waiting "
+                                 "keeps " + mapping_row_state(app, binding_row, core_key).value + ".";
         } else if (binding) {
             help = "Press the key, mouse button or controller button for " + binding_label + ". A left click, or "
                    "waiting, keeps " + hotkey_name(app.settings.get_hotkey(binding_key.c_str())) + ".";
+        } else if (row.kind == settings_row::mapping_all) {
+            help = "Your own controller and keys for every system: a button each system puts on South, say, goes "
+                   "where you choose.";
+        } else if (row.kind == settings_row::mapping_type) {
+            help = "This controller's own buttons, for every system and player that has it. They come before All systems.";
+        } else if (row.kind == settings_row::map_generic_pad) {
+            help = std::string("Every system's button on ") + input_layers::pad_places[row.index].label +
+                   " goes here. " + hint_key("Y") + ": back to " + input_layers::pad_places[row.index].label + ".";
+        } else if (row.kind == settings_row::map_generic_key) {
+            help = std::string("Every system's button on ") + input_layers::key_places[row.index].label +
+                   " goes to this key. " + hint_key("Y") + ": back to " + input_layers::key_places[row.index].label + ".";
+        } else if (row.kind == settings_row::map_type_pad || row.kind == settings_row::map_type_key) {
+            help = std::string("For every system and player with this controller. ") + hint_key("Y") +
+                   ": back to All systems or the default.";
+        } else if (row.kind == settings_row::map_type_choice) {
+            help = "The controller type whose buttons show: the systems' controllers differ (a six-button pad, Steel "
+                   "Battalion's).";
+        } else if (row.kind == settings_row::map_reset) {
+            help = row.key == "generic" ? "Every place back to itself: each system's own layout."
+                                        : "Every button of this controller back to All systems or the default.";
         } else if (const hotkey_action *h = row.kind == settings_row::hotkey ? find_hotkey_action(row.key) : nullptr) {
             const Binding d = AppSettings::default_hotkey(h->key);
             help = std::string(h->help) + (d.is_none() ? " None at first." : " At first " + d.display_name() + ".");
@@ -2600,6 +2895,10 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
             toggle_quick_option(app, row.key);
             show_toast(row.label + (on_quick_menu(row) ? ": off the quick menu" : ": on the quick menu"));
         }
+        // A mapping: Y back to the layer below.
+        if (nav.alt2 && (row.kind == settings_row::map_generic_pad || row.kind == settings_row::map_generic_key ||
+                         row.kind == settings_row::map_type_pad || row.kind == settings_row::map_type_key))
+            clear_mapping(app, row, core_key);
         // A hotkey: X none, Y its default.
         if (row.kind == settings_row::hotkey && (nav.alt || nav.alt2)) {
             if (nav.alt) app.settings.set_hotkey(row.key.c_str(), Binding{});
@@ -3328,6 +3627,19 @@ void console_ui::render(imgui_emusyne_app &app) {
                           vp->Pos.y + vp->Size.y - 64 * s);
         break;
     }
+    case screen::mapping_all: case screen::mapping_type: {
+        if (nav.back) { current = screen::controllers; settings_focus = 0; list_scroll = 0; break; }
+        const device_type_description *type = current == screen::mapping_type
+            ? get_hardware_catalog().find_device_type({mapping_type_id}) : nullptr;
+        const std::string subtitle = current == screen::mapping_all ? "All systems" : type ? std::string(type->label) : "";
+        draw_header(dl, s, "Button mapping", subtitle.c_str(), -1);
+        if (binding_key.empty()) draw_footer(dl, s, {{"B", "Back"}, {"Y", "Clear"}, {"A", "Change"}});
+        else draw_footer(dl, s, {});
+        render_settings(app, dl, s, nav, current == screen::mapping_all ? settings_page::mapping_all : settings_page::mapping_type,
+                        vp->Pos.x + 16 * s, vp->Pos.y + 100 * s, vp->Pos.x + vp->Size.x - 16 * s,
+                        vp->Pos.y + vp->Size.y - 64 * s);
+        break;
+    }
     case screen::hotkeys:
         if (nav.back) { current = screen::other_settings; settings_focus = 0; list_scroll = 0; break; }
         draw_header(dl, s, "Hotkeys", std::string(family->label).c_str(), -1);
@@ -3484,9 +3796,14 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     const ImVec2 a = vp->Pos, b{vp->Pos.x + std::min(panel_w, vp->Size.x), vp->Pos.y + vp->Size.y};
     dl->AddRectFilled(a, b, rgba(14, 16, 20, 245));
     const std::string game = app.fsys ? app.fsys->display_name() : std::string();
-    const std::string system = family ? std::string(family->label) : std::string();
+    std::string system = family ? std::string(family->label) : std::string();
+    // The button mapping pages: what they map, under their title.
+    if (menu_page == 5) system = "All systems";
+    if (const device_type_description *type = menu_page == 6 ? get_hardware_catalog().find_device_type({mapping_type_id}) : nullptr)
+        system = std::string(type->label);
     text_fit(dl, 28 * s, {a.x + 32 * s, a.y + 28 * s}, COL_TEXT,
-             menu_page == 4 ? "Hotkeys" : menu_page == 3 ? "Controllers" : menu_page == 2 ? "Other settings" : game,
+             menu_page >= 5 ? "Button mapping" : menu_page == 4 ? "Hotkeys" : menu_page == 3 ? "Controllers"
+             : menu_page == 2 ? "Other settings" : game,
              b.x - a.x - 64 * s);
     text(dl, 17 * s, {a.x + 32 * s, a.y + 66 * s}, scaled(accent, 1.0f), system.c_str());
 
@@ -3507,12 +3824,14 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
 
     if (menu_page) {
         if (nav.back) {
-            menu_page = menu_page == 4 ? 2 : menu_page == 3 ? controllers_back : menu_page == 2 ? 1 : 0;
+            menu_page = menu_page >= 5 ? 3 : menu_page == 4 ? 2 : menu_page == 3 ? controllers_back : menu_page == 2 ? 1 : 0;
             settings_focus = 0;
             list_scroll = 0;
             return;
         }
-        const settings_page page = menu_page == 4 ? settings_page::hotkeys
+        const settings_page page = menu_page == 6 ? settings_page::mapping_type
+                                 : menu_page == 5 ? settings_page::mapping_all
+                                 : menu_page == 4 ? settings_page::hotkeys
                                  : menu_page == 3 ? settings_page::controllers
                                  : menu_page == 2 ? settings_page::other : settings_page::system;
         render_settings(app, dl, s, nav, page, a.x, a.y + 100 * s, b.x, hint_y - 16 * s);
@@ -3521,6 +3840,8 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         if (page == settings_page::hotkeys) {
             hint("Y", "Default");
             hint("X", "None");
+        } else if (page == settings_page::mapping_all || page == settings_page::mapping_type) {
+            hint("Y", "Clear");
         } else if (page != settings_page::controllers) {
             hint("Y", "Quick menu");
         }

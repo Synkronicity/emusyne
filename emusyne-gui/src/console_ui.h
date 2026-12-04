@@ -21,6 +21,7 @@ struct core_family_description;
 struct core_mode_description;
 struct jsm_core_option;
 struct ImDrawList;
+struct Binding;
 union SDL_Event;
 
 struct console_ui {
@@ -112,22 +113,27 @@ struct console_ui {
                       bios_folder, bios_file, bios_find, games_folder, games_folder_add, window_mode, full_gui, perf_log, inspector_memory, save_report, hotkeys, hotkey,
                       xbox_saves, xbox_disk, xbox_disk_new, xbox_disk_own, xbox_hardware, systems, system, systems_all, systems_none,
                       mic_enabled, mic_mode, mic_indicator, mic_input, mic_gain, mic_level, voice_input, voice_output,
+                      mapping_all, mapping_type, map_type_choice, map_generic_pad, map_generic_key, map_type_pad,
+                      map_type_key, map_reset,
                       quit } kind{heading};
         std::string label;
         std::string key;         // the option's key; hotkey: its action ([hotkeys]); system: its family's ID;
                                  // xbox_hardware: its machine configuration field; voice_input and voice_output: the
                                  // voice device's label
         int index{};             // pad_player: the pad; invert_y and the dead zones: 0 the left, 1 the right;
-                                 // bios_file: the file's place in the model's BIOS check; games_folder: its place
+                                 // bios_file: the file's place in the model's BIOS check; games_folder: its place;
+                                 // map_generic_pad and map_generic_key: the standard place (input_layers.h)
     };
-    // The settings lists: a system's, Other settings, Controllers, Hotkeys.
-    enum class settings_page { system, other, controllers, hotkeys, systems };
+    // The settings lists: a system's, Other settings, Controllers, Hotkeys, Systems, and Controllers' button
+    // mappings: all systems', and a controller type's.
+    enum class settings_page { system, other, controllers, hotkeys, systems, mapping_all, mapping_type };
     // The orders the home's systems and a games list are in: the most recently used first, then those never
     // used in alphabetical order; alphabetical; the favorites first, then the rest, each part as Last used.
     enum class sort_mode { last_used, alphabetical, favorites };
 
 private:
-    enum class screen { home, games, settings, other_settings, controllers, hotkeys, xbox_saves, systems };
+    enum class screen { home, games, settings, other_settings, controllers, hotkeys, xbox_saves, systems, mapping_all,
+                        mapping_type };
     struct nav_input {
         bool up{}, down{}, left{}, right{}, accept{}, back{}, tab_prev{}, tab_next{}, alt{}, alt2{};
         bool letter_prev{}, letter_next{}; // the triggers: the games list's previous or next letter
@@ -191,7 +197,8 @@ private:
     bool menu_open{};
     bool menu_asked{};                        // open_menu
     double strip_until{};                     // menu_strip shows until then
-    int menu_page{};                        // 0 the menu, 1 settings, 2 Other settings, 3 Controllers, 4 Hotkeys
+    int menu_page{};                        // 0 the menu, 1 settings, 2 Other settings, 3 Controllers, 4 Hotkeys,
+                                            // 5 Button mapping (all systems), 6 Button mapping (this controller)
     int controllers_back{};                   // the page Controllers goes back to
     // One offered system scopes the session to it (render), as a build of one system is; the chosen systems'
     // revision (Settings > Systems) that was last looked at.
@@ -252,6 +259,26 @@ private:
     // buttons and keys are the wait's: nothing else reads them.
     std::string binding_key, binding_label;
     double binding_until{};                   // the wait ends with nothing chosen
+    // A button mapping row's wait (binding_key names it too): the row, whose kind says whether a controller's input
+    // or a key answers it.
+    settings_row binding_row;
+    // The controller type the "this controller" mapping page shows (a device type id).
+    std::string mapping_type_id;
+    // The controller type that page opens on: player 1's in the running game, else the one this system's player 1
+    // last had, else the system's first.
+    std::string default_mapping_type(imgui_emusyne_app &app, const char *core_key) const;
+    // The system whose built-in layout the mapping pages show.
+    jsm::systems mapping_system(imgui_emusyne_app &app) const;
+    // A mapping row's binding, where it comes from, and whether this page's layer set it.
+    struct mapping_state {
+        std::string value, from;
+        bool set_here{};
+    };
+    mapping_state mapping_row_state(imgui_emusyne_app &app, const settings_row &row, const char *core_key) const;
+    // Y on a mapping row: its binding on this page's layer goes, and the row shows the layer below.
+    void clear_mapping(imgui_emusyne_app &app, const settings_row &row, const char *core_key);
+    // The wait's answer, a controller's input or a key, becomes the row's binding.
+    void set_mapping(imgui_emusyne_app &app, const settings_row &row, const char *core_key, const Binding &b);
     nav_input clicked{};                      // a hint the mouse chose, answered as its button next frame
     nav_input scripted{};                     // a UI script's controller button, for the next frame
     bool scripted_any{};
