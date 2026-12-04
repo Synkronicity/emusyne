@@ -51,6 +51,8 @@ struct audiowrap {
     void set_speed(f32 speed);
     void set_latency_cap_ms(u32 ms);
     void set_muted(bool muted);
+    // Every stream of every backend from now on plays unheard (a UI test script's run); capture still records.
+    static void mute_all();
     u64 latency_trims() const;
     void set_frame_rate(f32 frame_rate);
 

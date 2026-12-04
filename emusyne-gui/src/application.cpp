@@ -17422,7 +17422,10 @@ static int vulkan_main(imgui_emusyne_app &app) {
 
     static vk_context vk;
     static ui_script ui;
-    if (const char *script = test_env("EMUSYNE_UI_SCRIPT"); script && *script && ui.load(script)) vk.swapchain_readable = true;
+    if (const char *script = test_env("EMUSYNE_UI_SCRIPT"); script && *script && ui.load(script)) {
+        vk.swapchain_readable = true;
+        audiowrap::mute_all(); // a scripted run plays its sound unheard
+    }
 #if defined(VK_NO_PROTOTYPES) && defined(__ANDROID__)
 #if EMUSYNE_TURNIP
     // [settings] gpu_driver: 0 automatic, 1 the system's, 2 Turnip (which the APK carries). Automatic: Turnip where

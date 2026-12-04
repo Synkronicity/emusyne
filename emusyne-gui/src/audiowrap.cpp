@@ -309,6 +309,8 @@ static u32 pop_stereo(audio_stream &s, f32 *out, u32 want)
     const u32 channels = s.ring.channels;
     const u32 got = s.ring.pop(s.wide.data(), want);
     block_dc(s, s.wide.data(), got);
+    // Audio capture records the ring's frames as the emulator made them, before the fold or the renderer.
+    if (s.capture_source && g_audio_capture) g_audio_capture->source.push(s.wide.data(), got * channels * sizeof(f32));
     if (s.spatial && s.spatial->ready() && channels == 6 && got) {
         // The renderer takes channel blocks; a little makeup gain matches the fold's loudness.
         constexpr f32 makeup = 1.12f;
@@ -344,7 +346,7 @@ static size_t stream_rsin_cb(void *ud, cc_s16l *buf, size_t frames)
         if (want > d->seg_in_remaining) want = d->seg_in_remaining;
         u32 got = pop_mix(*d->stream, tmp, want);
         if (d->stream->capture_source && g_audio_capture) {
-            g_audio_capture->source.push(tmp, got * ch * sizeof(f32));
+            if (d->stream->ring.channels == ch) g_audio_capture->source.push(tmp, got * ch * sizeof(f32));
 #ifdef EMUSYNE_AUDIO_CAPTURE
             g_audio_capture->source_frames += got;
 #endif
@@ -383,7 +385,7 @@ static void drain_stream_to_accum(audio_stream &s, f32 *accum, u32 frames, u32 s
         if (want > CHUNK) want = CHUNK;
         u32 got = pop_mix(s, tmp, want);
         if (s.capture_source && g_audio_capture) {
-            g_audio_capture->source.push(tmp, got * ch * sizeof(f32));
+            if (s.ring.channels == ch) g_audio_capture->source.push(tmp, got * ch * sizeof(f32));
 #ifdef EMUSYNE_AUDIO_CAPTURE
             g_audio_capture->source_frames += got;
 #endif
@@ -394,6 +396,8 @@ static void drain_stream_to_accum(audio_stream &s, f32 *accum, u32 frames, u32 s
         if (got < want) break;
     }
 }
+
+static std::atomic<bool> g_mute_all{false}; // audiowrap::mute_all
 
 // ── Miniaudio data callback (audio thread) ────────────────────────────────────
 // pUserData = audiowrap_streams*, so no private-member access is needed here.
@@ -431,7 +435,8 @@ static void data_callback(ma_device *device, void *output,
                 continue;
             }
         }
-        s.callback_volume = streams->muted.load(std::memory_order_relaxed) ? 0.0f : s.mix_volume * vol_mult;
+        s.callback_volume = streams->muted.load(std::memory_order_relaxed) || g_mute_all.load(std::memory_order_relaxed)
+            ? 0.0f : s.mix_volume * vol_mult;
 
         // ── Real-time latency cap ─────────────────────────────────────────
         if (const u32 cap_ms = streams->latency_cap_ms.load(std::memory_order_relaxed)) {
@@ -703,6 +708,8 @@ void audiowrap::set_latency_cap_ms(u32 ms)
     if (impl) impl->latency_cap_ms.store(ms, std::memory_order_relaxed);
 }
 
+void audiowrap::mute_all() { g_mute_all.store(true, std::memory_order_relaxed); }
+
 void audiowrap::set_muted(bool muted)
 {
     if (impl) impl->muted.store(muted, std::memory_order_relaxed);
@@ -901,7 +908,7 @@ i32 audiowrap::init_backend()
         static audio_capture capture;
         capture_used = true;
         if (capture.start(dir, w->device.sampleRate, impl->v[0]->sample_rate, device_channels,
-                          impl->v[0]->mix_channels)) {
+                          impl->v[0]->ring.channels)) {
             impl->v[0]->capture_source = true;
             g_audio_capture = &capture;
         }
