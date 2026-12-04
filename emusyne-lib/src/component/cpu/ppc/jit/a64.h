@@ -215,6 +215,27 @@ struct buffer {
     void fcvtzs(u32 rd, u32 dn, bool x) { put((x ? 0x9E780000u : 0x1E780000u) | dn << 5 | rd); }
     void fcvtns(u32 rd, u32 dn, bool x) { put((x ? 0x9E600000u : 0x1E600000u) | dn << 5 | rd); }
 
+    // ---- NEON, the 128-bit q registers ----
+    void ldr_q(u32 qt, u32 rn, u32 off) { put(0x3DC00000u | (off / 16) << 10 | rn << 5 | qt); }
+    void str_q(u32 qt, u32 rn, u32 off) { put(0x3D800000u | (off / 16) << 10 | rn << 5 | qt); }
+    void ldr_q_reg(u32 qt, u32 rn, u32 rm) { put(0x3CE06800u | rm << 16 | rn << 5 | qt); }
+    void str_q_reg(u32 qt, u32 rn, u32 rm) { put(0x3CA06800u | rm << 16 | rn << 5 | qt); }
+    void rev32_16b(u32 vd, u32 vn) { put(0x6E200800u | vn << 5 | vd); }
+    void and_16b(u32 vd, u32 vn, u32 vm) { put(0x4E201C00u | vm << 16 | vn << 5 | vd); }
+    void bic_16b(u32 vd, u32 vn, u32 vm) { put(0x4E601C00u | vm << 16 | vn << 5 | vd); }
+    void orr_16b(u32 vd, u32 vn, u32 vm) { put(0x4EA01C00u | vm << 16 | vn << 5 | vd); }
+    void eor_16b(u32 vd, u32 vn, u32 vm) { put(0x6E201C00u | vm << 16 | vn << 5 | vd); }
+    void not_16b(u32 vd, u32 vn) { put(0x6E205800u | vn << 5 | vd); }
+    void add_16b(u32 vd, u32 vn, u32 vm) { put(0x4E208400u | vm << 16 | vn << 5 | vd); }
+    // dup vd.4s, vn.s[index]; dup vd.4s, wn; dup vd.16b, wn.
+    void dup_4s_lane(u32 vd, u32 vn, u32 index) { put(0x4E000400u | (((index & 3) << 3) | 4) << 16 | vn << 5 | vd); }
+    void dup_4s_w(u32 vd, u32 wn) { put(0x4E040C00u | wn << 5 | vd); }
+    void dup_16b_w(u32 vd, u32 wn) { put(0x4E010C00u | wn << 5 | vd); }
+    // ext vd.16b, vn.16b, vm.16b, #bytes: (vm:vn) shifted right by `bytes`.
+    void ext_16b(u32 vd, u32 vn, u32 vm, u32 bytes) { put(0x6E000000u | vm << 16 | (bytes & 15) << 11 | vn << 5 | vd); }
+    // ins vd.d[1], xn.
+    void ins_d1(u32 vd, u32 xn) { put(0x4E181C00u | xn << 5 | vd); }
+
     // ---- Branches; offsets in instructions, patched when the target is known ----
     u32 b(i32 off = 0) { put(0x14000000u | (static_cast<u32>(off) & 0x3ffffff)); return pos() - 1; }
     u32 b_cond(cond c, i32 off = 0) { put(0x54000000u | (static_cast<u32>(off) & 0x7ffff) << 5 | c); return pos() - 1; }

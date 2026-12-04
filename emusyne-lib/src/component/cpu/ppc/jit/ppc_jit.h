@@ -18,11 +18,12 @@ namespace PPC::jit {
 
 // Where things live, filled in once from a real core and the CI's run state.
 struct layout {
-    u32 gpr{}, pc{}, lr{}, ctr{}, msr{}, crf{}, xer{}, shared{}, tb{}, fpr{}, fpscr{};
-    // Guard pages the host can arm: FP is emitted only then (its block's guard is G_FP).
+    u32 gpr{}, pc{}, lr{}, ctr{}, msr{}, crf{}, xer{}, shared{}, tb{}, fpr{}, fpscr{}, vr{};
+    // Guard pages the host can arm: FP and VMX are emitted only then (a block's guard is G_FP,
+    // G_VEC or G_FP_VEC by what it uses).
     bool guards{};
     u32 rs_budget{}, rs_aperture{}, rs_window{}, rs_exit{};
-    u8 exit_budget{}, exit_pc64{}, exit_ee{};
+    u8 exit_budget{}, exit_pc64{}, exit_ee{}, exit_interp{};
     bool ready{};
 };
 

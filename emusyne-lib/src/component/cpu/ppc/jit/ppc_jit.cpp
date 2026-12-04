@@ -1,7 +1,9 @@
 #include "ppc_jit.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 #include <mutex>
 #include <string_view>
 
@@ -93,7 +95,7 @@ struct compiler {
     u32 last_use[32]{};
     u32 clock{};
     u32 pinned{};
-    bool uses_fp{};
+    bool uses_fp{}, uses_vec{};
     // Exits in the middle of the block, their budget refunds patched once the count is known:
     // (the add's position, the instruction after which it leaves).
     std::vector<std::pair<u32, u32>> refunds;
@@ -273,6 +275,14 @@ struct compiler {
     // The floating-point instructions (ppc_fpu.cpp's semantics), under the block's G_FP guard.
     static bool fp_name(std::string_view n) { return n.size() > 1 && (n[0] == 'f' || n.substr(0, 2) == "lf" || n.substr(0, 3) == "stf"); }
     result emit_fp(u32 op, std::string_view name, u32 index);
+    // The vector unit's loads, stores, bitwise ops and permutes (ppc_vmx.cpp's), under G_VEC: a
+    // vector register's four words lie as element 0 first, each word's bytes big-endian, so a
+    // quadword is the bytes rev32'd.
+    result emit_vmx(u32 op, std::string_view name, u32 index);
+    // The vector registers' base (regs.vr need not be 16-aligned: vr128 is four u32s) into D1, and
+    // a register's offset from it, a multiple of 16 that ldr/str q's scaled form takes exactly.
+    void vbase() { add_const(D1, CPU, L.vr); }
+    static u32 vreg(u32 r) { return 16 * r; }
     u32 fpr(u32 r) const { return L.fpr + 8 * r; }
     // CR1 for a record form: FPSCR's top four bits.
     void fp_record(u32 op) {
@@ -283,10 +293,21 @@ struct compiler {
     }
 };
 
+// XBOX360_JIT_SKIP=name,name,...: native code stops before those instructions (to bisect an
+// emitter against the CI).
+bool skipped(std::string_view name) {
+    static const std::string list = [] {
+        const char *v = std::getenv("XBOX360_JIT_SKIP");
+        return v ? "," + std::string(v) + "," : std::string();
+    }();
+    return !list.empty() && list.find("," + std::string(name) + ",") != std::string::npos;
+}
+
 compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     const op_entry *e = PPC::decode(op);
     if (!e) return result::end_before;
     const std::string_view name = e->name;
+    if (skipped(name)) return result::end_before;
     const bool rc = f_rc(op);
     const u32 rd = f_rd(op), ra = f_ra(op), rb = f_rb(op);
     const auto next_address = [&](u64 v) { return sf ? v : (v & 0xffffffffull); };
@@ -536,6 +557,41 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
             }
         return result::done;
     }
+    // The traps: the condition (ppc_ops.cpp's trap_condition, words compared as their sign
+    // extensions) computed here; where it holds, native code leaves at the trap, refunded, and the
+    // interpreter runs it (the Program interrupt). Where it does not, nothing happens.
+    if (name == "tw" || name == "twi" || name == "td" || name == "tdi") {
+        const bool imm = name.back() == 'i', dword = name[1] == 'd';
+        if (imm ? !room({ra}) : !room({ra, rb})) return result::end_before;
+        const u32 to = rd;
+        if (!to) return result::done;
+        const u32 x = R(ra);
+        if (imm) {
+            const i64 v = f_simm(op);
+            if (v >= 0 && v < 4096) a.cmp_imm(x, static_cast<u32>(v), dword);
+            else if (v < 0 && v > -4096) a.cmn_imm(x, static_cast<u32>(-v), dword);
+            else a.mov_imm(T3, static_cast<u64>(v)), a.cmp(x, T3, dword);
+        } else {
+            a.cmp(x, R(rb), dword);
+        }
+        a.movz(T0, 0, 0, false);
+        const cond conds[5] = {LT, GT, EQ, LO, HI};
+        for (u32 i = 0; i < 5; ++i)
+            if (to & (0x10u >> i)) a.cset(T1, conds[i]), a.orr(T0, T0, T1, false);
+        const u32 fine = a.cbz(T0);
+        write_back();
+        a.ldr_off(T0, RS, L.rs_budget, 8);
+        refunds.push_back({a.pos(), index - 1}); // the trap and everything after it: refund n - index
+        a.add_imm(T0, T0, 0);
+        a.str_off(T0, RS, L.rs_budget, 8);
+        a.mov_imm(T0, cia);
+        a.str_off(T0, CPU, L.pc, 8);
+        a.mov_imm(T0, L.exit_interp);
+        a.str_off(T0, RS, L.rs_exit, 1);
+        a.ret();
+        a.bind(fine, a.pos());
+        return result::done;
+    }
     if (name == "sync" || name == "eieio" || name == "tlbsync") {
         a.dmb_ish();
         return result::done;
@@ -745,6 +801,8 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     if (L.guards) {
         const result r = emit_fp(op, name, index);
         if (r != result::end_before || fp_name(name)) return r;
+        const result v = emit_vmx(op, name, index);
+        if (v != result::end_before) return v;
     }
     // Branches end the block.
     if (name == "b" || name == "bc" || name == "bclr" || name == "bcctr") {
@@ -993,6 +1051,115 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
     return result::end_before;
 }
 
+compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
+    const bool v128 = name.size() > 3 && name.substr(name.size() - 3) == "128";
+    const std::string_view base = v128 ? name.substr(0, name.size() - 3) : name;
+    const u32 d = v128 ? (((op >> 21) & 31) | (((op >> 2) & 3) << 5)) : ((op >> 21) & 31);
+    const u32 va = v128 ? (((op >> 16) & 31) | (((op >> 5) & 1) << 5) | (((op >> 10) & 1) << 6)) : ((op >> 16) & 31);
+    const u32 vb = v128 ? (((op >> 11) & 31) | ((op & 3) << 5)) : ((op >> 11) & 31);
+    const u32 ra = f_ra(op), rb = f_rb(op);
+    // The effective address (rA|0) + rB, aligned down to its quadword, into T1 (the window offset).
+    const auto quad_address = [&] {
+        access k{};
+        k.size = 16;
+        k.indexed = true;
+        effective(op, k);
+        a.and_imm(T1, T1, ~15ull);
+    };
+    // Loads (lvebx, lvehx and lvewx load the whole aligned quadword: Xenia's choice, as ppc_vmx.cpp).
+    if (base == "lvx" || base == "lvxl" || (!v128 && (name == "lvewx" || name == "lvebx" || name == "lvehx"))) {
+        if (!room({ra, rb})) return result::end_before;
+        uses_vec = true;
+        vbase();
+        quad_address();
+        note_site(index);
+        a.ldr_q_reg(0, WIN, T1);
+        a.rev32_16b(0, 0);
+        a.str_q(0, D1, vreg(d));
+        return result::done;
+    }
+    if (base == "stvx" || base == "stvxl") {
+        if (!room({ra, rb})) return result::end_before;
+        uses_vec = true;
+        vbase();
+        quad_address();
+        a.ldr_q(0, D1, vreg(d));
+        a.rev32_16b(0, 0);
+        note_site(index);
+        a.str_q_reg(0, WIN, T1);
+        return result::done;
+    }
+    // lvsl/lvsr: the permute control, bytes sh + i (or 16 - sh + i) in big-endian order.
+    if (base == "lvsl" || base == "lvsr") {
+        if (!room({ra, rb})) return result::end_before;
+        uses_vec = true;
+        vbase();
+        access k{};
+        k.size = 16;
+        k.indexed = true;
+        effective(op, k);
+        a.and_imm(T2, T0, 15);
+        if (base == "lvsr") a.neg(T2, T2), a.add_imm(T2, T2, 16);
+        // Bytes 0..15 as the register holds them: each word's bytes reversed.
+        a.mov_imm(T3, 0x0405060700010203ull);
+        a.mov_imm(T4, 0x0c0d0e0f08090a0bull);
+        a.fmov_d_x(0, T3);
+        a.ins_d1(0, T4);
+        a.dup_16b_w(1, T2);
+        a.add_16b(0, 0, 1);
+        a.str_q(0, D1, vreg(d));
+        return result::done;
+    }
+    if (base == "vand" || base == "vandc" || base == "vor" || base == "vnor" || base == "vxor") {
+        uses_vec = true;
+        vbase();
+        a.ldr_q(0, D1, vreg(va));
+        a.ldr_q(1, D1, vreg(vb));
+        if (base == "vand") a.and_16b(0, 0, 1);
+        else if (base == "vandc") a.bic_16b(0, 0, 1);
+        else if (base == "vor") a.orr_16b(0, 0, 1);
+        else if (base == "vxor") a.eor_16b(0, 0, 1);
+        else a.orr_16b(0, 0, 1), a.not_16b(0, 0);
+        a.str_q(0, D1, vreg(d));
+        return result::done;
+    }
+    // vspltw: vB's word UIMM (Book I: the vA field; VMX128: bits 16-20) in every word.
+    if (base == "vspltw") {
+        uses_vec = true;
+        vbase();
+        const u32 element = ((op >> 16) & 31) % 4;
+        a.ldr_q(0, D1, vreg(vb));
+        a.dup_4s_lane(0, 0, element);
+        a.str_q(0, D1, vreg(d));
+        return result::done;
+    }
+    // vspltisw: SIMM (the same field, sign-extended) in every word.
+    if (base == "vspltisw") {
+        uses_vec = true;
+        vbase();
+        const i32 imm = static_cast<i32>(((op >> 16) & 31) << 27) >> 27;
+        a.mov_imm(T0, static_cast<u64>(static_cast<i64>(imm)));
+        a.dup_4s_w(0, T0);
+        a.str_q(0, D1, vreg(d));
+        return result::done;
+    }
+    // vsldoi: bytes sh..sh+15 of vA then vB, big-endian: an ext between rev32s.
+    if (base == "vsldoi") {
+        uses_vec = true;
+        vbase();
+        const u32 sh = (op >> 6) & 15;
+        a.ldr_q(0, D1, vreg(va));
+        a.ldr_q(1, D1, vreg(vb));
+        a.rev32_16b(0, 0);
+        a.rev32_16b(1, 1);
+        a.ext_16b(0, 0, 1, sh);
+        a.rev32_16b(0, 0);
+        a.str_q(0, D1, vreg(d));
+        return result::done;
+    }
+    return result::end_before;
+}
+
 // ---- The code pool: chunks from the host's code allocator, bump-allocated ----
 std::mutex pool_lock;
 u8 *chunk{}, *chunk_end{};
@@ -1094,8 +1261,9 @@ std::unique_ptr<native_block> compile(const layout &L, const std::vector<u32> &w
     b->physical = physical;
     b->sf = sf;
     b->n = n;
-    b->page = c.uses_fp ? G_FP : G_EVENT;
-    if (c.uses_fp) a.patch(0, 0xF9000000u | ((4096 * (1 + G_FP)) / 8) << 10 | RS << 5 | ZR); // str xzr, [x22, #8192]
+    b->page = c.uses_fp ? (c.uses_vec ? G_FP_VEC : G_FP) : (c.uses_vec ? G_VEC : G_EVENT);
+    // The entry's one guard store: str xzr, [x22, #4096 * (1 + page)].
+    a.patch(0, 0xF9000000u | ((4096 * (1 + b->page)) / 8) << 10 | RS << 5 | ZR);
     b->sites = std::move(c.sites);
     const size_t bytes = 16 + a.w.size() * 4;
     u8 *mem;

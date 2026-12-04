@@ -324,11 +324,11 @@ bool guard_fault(void *opaque, uint64_t address, fault_context &context) {
     const auto *owner = static_cast<const guard_owner *>(opaque);
     return owner->on_fault && owner->on_fault(owner->opaque, address, context);
 }
-bool attach_guards(void *const pages[4], jit_guards::handler on_fault, void *opaque) {
+bool attach_guards(void *const *pages, unsigned count, jit_guards::handler on_fault, void *opaque) {
     const unsigned v = current_vcpu();
-    if (v >= MAX_VCPUS) return false;
+    if (v >= MAX_VCPUS || count > guard_pages) return false;
     guard_owners[v] = {on_fault, opaque};
-    for (unsigned i = 0; i < 4; ++i)
+    for (unsigned i = 0; i < count; ++i)
         if (!set_guard_page(v, i, pages[i], &guard_fault, &guard_owners[v])) return false;
     return true;
 }
