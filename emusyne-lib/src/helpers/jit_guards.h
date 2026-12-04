@@ -1,0 +1,19 @@
+#pragma once
+// A host thread's JIT guard pages (X360_PPC_JIT_DESIGN.md section 3), from the host that can
+// write-protect them: at EL1, el1_host.h's four guard pages per vCPU, which only that vCPU arms.
+// Where the host gives none, `attach` stays null and generated code needs no guard: the JIT then
+// emits nothing that a guard would have to stop (no FP or VMX).
+#include "helpers/host_memory/fault_contexts.h"
+#include "helpers/int.h"
+
+struct jit_guards {
+    // A store to an armed page: the handler gets the fault address and the context, whose pc it
+    // may move; true where it handled the fault.
+    using handler = bool (*)(void *opaque, u64 address, host_memory::host_fault_context &context);
+    // On the calling host thread (its own vCPU): its four pages, each page-aligned.
+    bool (*attach)(void *const pages[4], handler on_fault, void *opaque){};
+    // The calling thread's own page `index`, write-protected or writable again.
+    bool (*protect)(unsigned index){};
+    void (*unprotect)(unsigned index){};
+};
+inline jit_guards g_jit_guards{};

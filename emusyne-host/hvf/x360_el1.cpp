@@ -27,6 +27,7 @@
 #include "component/cpu/ppc/host_mmu/ppc_host_mmu.h"
 #include "helpers/cpu_workers.h"
 #include "helpers/mir_code_allocator.h"
+#include "helpers/jit_guards.h"
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -312,10 +313,33 @@ void stop_x360_workers() {
     g_cpu_workers = {};
 }
 
+// The PowerPC JIT's guard pages: each vCPU's four, set from that vCPU (inside the VM), its handler
+// the lib's, given the fault context to redirect.
+struct guard_owner {
+    jit_guards::handler on_fault{};
+    void *opaque{};
+};
+std::array<guard_owner, MAX_VCPUS> guard_owners{};
+bool guard_fault(void *opaque, uint64_t address, fault_context &context) {
+    const auto *owner = static_cast<const guard_owner *>(opaque);
+    return owner->on_fault && owner->on_fault(owner->opaque, address, context);
+}
+bool attach_guards(void *const pages[4], jit_guards::handler on_fault, void *opaque) {
+    const unsigned v = current_vcpu();
+    if (v >= MAX_VCPUS) return false;
+    guard_owners[v] = {on_fault, opaque};
+    for (unsigned i = 0; i < 4; ++i)
+        if (!set_guard_page(v, i, pages[i], &guard_fault, &guard_owners[v])) return false;
+    return true;
+}
+
 bool prepare_x360_memory() {
     if (!ensure_common() || !PPC::host_mmu::prepare_resident_layout(&reserve_window)) return false;
     // The PowerPC JIT's code: the pool executable at EL1 (an ordinary RW pool, no MAP_JIT).
     jsm::mir_code::select_allocator(code_memory::allocator());
+    g_jit_guards.attach = &attach_guards;
+    g_jit_guards.protect = [](unsigned index) { return protect_guard(index); };
+    g_jit_guards.unprotect = [](unsigned index) { unprotect_guard(index); };
     prepare_workers();
     return true;
 }

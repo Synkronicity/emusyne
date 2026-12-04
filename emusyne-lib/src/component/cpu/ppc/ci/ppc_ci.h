@@ -53,7 +53,7 @@ struct alignas(16) cell {
 };
 static_assert(sizeof(cell) == 16, "a cell is 16 bytes");
 
-enum class exit_kind : u8 { none, miss, budget, interp, pc64, stale, hot };
+enum class exit_kind : u8 { none, miss, budget, interp, pc64, stale, hot, guard, ee };
 
 struct run_state {
     i64 budget{};
@@ -115,6 +115,9 @@ struct block {
     std::vector<u16> cell_instruction;
     // Instruction i is a device's (its cell an I/O one): native code stops before it.
     std::vector<bool> io;
+    // The JIT's input: the words above, then those after an instruction left to the interpreter.
+    std::vector<u32> jit_words;
+    std::vector<bool> jit_io;
     // Its native code (the JIT, X360_PPC_JIT_DESIGN.md), once compiled; tried once.
     std::unique_ptr<jit::native_block> native;
     bool native_tried{};
@@ -128,7 +131,7 @@ struct counters {
         pc64_exits{}, chain_instructions{}, interpreted{}, invalidated_blocks{}, contexts{}, window_maps{},
         slow_accesses{}, slow_outside{}, slow_refused{}, io_rebuilds{}, io_cells{}, native_blocks{},
         native_instructions_compiled{}, native_refused{}, native_window_maps{}, native_slow{}, native_queued{},
-        native_stale{}, native_published{};
+        native_stale{}, native_published{}, guard_exits{}, guard_arms{};
     // Where native code stopped short, by the instruction's mnemonic (what to emit next).
     std::unordered_map<std::string, u64> native_ends;
     // Slow accesses by guest page (the first few hundred pages seen), to find what they are.
@@ -223,6 +226,10 @@ struct engine {
     void adopt();
     void note_compiled(block *b, std::unique_ptr<jit::native_block> nb, u32 ended_at);
     bool native_fault(u32 linear, bool write, bool outside, const u64 *gprs, u64 pc);
+    // The calling thread's guard pages armed as its core's state wants them (section 3).
+    void sync_guards(const core &c);
+    // A block run once as the CI's (a guard stopped its native code).
+    void run_ci_once(core &c, run_state &rs, block *b);
     u64 step(core &c, run_state &rs);
 };
 

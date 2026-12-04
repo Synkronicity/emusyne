@@ -155,6 +155,16 @@ struct buffer {
     void rev32(u32 rd, u32 rn) { put(0x5AC00800u | rn << 5 | rd); }
     void rev16(u32 rd, u32 rn) { put(0x5AC00400u | rn << 5 | rd); }
 
+    // Add with carry (C in, and out for the S forms).
+    void adc(u32 rd, u32 rn, u32 rm, bool x = true) { put((x ? 0x9A000000u : 0x1A000000u) | rm << 16 | rn << 5 | rd); }
+    void adcs(u32 rd, u32 rn, u32 rm, bool x = true) { put((x ? 0xBA000000u : 0x3A000000u) | rm << 16 | rn << 5 | rd); }
+    void dmb_ish() { put(0xD5033BBFu); }
+    void sdiv(u32 rd, u32 rn, u32 rm, bool x = true) { put((x ? 0x9AC00C00u : 0x1AC00C00u) | rm << 16 | rn << 5 | rd); }
+    void udiv(u32 rd, u32 rn, u32 rm, bool x = true) { put((x ? 0x9AC00800u : 0x1AC00800u) | rm << 16 | rn << 5 | rd); }
+    // ccmn rn, #imm5, #nzcv, cond: the flags of rn + imm where cond holds, else nzcv.
+    void ccmn_imm(u32 rn, u32 imm5, u32 nzcv, cond c, bool x = true) { put((x ? 0xBA400800u : 0x3A400800u) | (imm5 & 31) << 16 | c << 12 | rn << 5 | (nzcv & 15)); }
+    void umull(u32 rd, u32 rn, u32 rm) { put(0x9BA00000u | rm << 16 | ZR << 10 | rn << 5 | rd); }
+
     // ---- Multiplies ----
     void mul(u32 rd, u32 rn, u32 rm, bool x = true) { put((x ? 0x9B000000u : 0x1B000000u) | rm << 16 | ZR << 10 | rn << 5 | rd); }
     void smull(u32 rd, u32 rn, u32 rm) { put(0x9B200000u | rm << 16 | ZR << 10 | rn << 5 | rd); }
@@ -175,6 +185,35 @@ struct buffer {
     void str_reg(u32 rt, u32 rn, u32 rm, u32 size) { put(0x38206800u | size_bits(size) << 30 | rm << 16 | rn << 5 | rt); }
     // ldp x, x with a signed offset (a multiple of 8, -512..504).
     void ldp(u32 rt, u32 rt2, u32 rn, i32 off) { put(0xA9400000u | ((static_cast<u32>(off / 8)) & 0x7f) << 15 | rt2 << 10 | rn << 5 | rt); }
+
+    // ---- Floating point, double precision (d registers 0-31) ----
+    void ldr_d(u32 dt, u32 rn, u32 off) { put(0xFD400000u | (off / 8) << 10 | rn << 5 | dt); }
+    void str_d(u32 dt, u32 rn, u32 off) { put(0xFD000000u | (off / 8) << 10 | rn << 5 | dt); }
+    void fmov_d_x(u32 dd, u32 xn) { put(0x9E670000u | xn << 5 | dd); }
+    void fmov_x_d(u32 xd, u32 dn) { put(0x9E660000u | dn << 5 | xd); }
+    void fmov_s_w(u32 sd, u32 wn) { put(0x1E270000u | wn << 5 | sd); }
+    void fmov_w_s(u32 wd, u32 sn) { put(0x1E260000u | sn << 5 | wd); }
+    void fmov_d_one(u32 dd) { put(0x1E601000u | 0x70u << 13 | dd); } // fmov dd, #1.0
+    void fadd(u32 dd, u32 dn, u32 dm) { put(0x1E602800u | dm << 16 | dn << 5 | dd); }
+    void fsub(u32 dd, u32 dn, u32 dm) { put(0x1E603800u | dm << 16 | dn << 5 | dd); }
+    void fmul(u32 dd, u32 dn, u32 dm) { put(0x1E600800u | dm << 16 | dn << 5 | dd); }
+    void fdiv(u32 dd, u32 dn, u32 dm) { put(0x1E601800u | dm << 16 | dn << 5 | dd); }
+    void fsqrt(u32 dd, u32 dn) { put(0x1E61C000u | dn << 5 | dd); }
+    void fneg(u32 dd, u32 dn) { put(0x1E614000u | dn << 5 | dd); }
+    void fabs(u32 dd, u32 dn) { put(0x1E60C000u | dn << 5 | dd); }
+    // dd = da + dn * dm; dd = -da + dn * dm.
+    void fmadd(u32 dd, u32 dn, u32 dm, u32 da) { put(0x1F400000u | dm << 16 | da << 10 | dn << 5 | dd); }
+    void fnmsub(u32 dd, u32 dn, u32 dm, u32 da) { put(0x1F608000u | dm << 16 | da << 10 | dn << 5 | dd); }
+    // Double to single and back (in the current rounding mode).
+    void fcvt_s_d(u32 sd, u32 dn) { put(0x1E624000u | dn << 5 | sd); }
+    void fcvt_d_s(u32 dd, u32 sn) { put(0x1E22C000u | sn << 5 | dd); }
+    void fcmp(u32 dn, u32 dm) { put(0x1E602000u | dm << 16 | dn << 5); }
+    void fcmp_zero(u32 dn) { put(0x1E602008u | dn << 5); }
+    void fcsel(u32 dd, u32 dn, u32 dm, cond c) { put(0x1E600C00u | dm << 16 | c << 12 | dn << 5 | dd); }
+    void scvtf_d_x(u32 dd, u32 xn) { put(0x9E620000u | xn << 5 | dd); }
+    // To integer: toward zero, or to nearest (ties to even); w or x.
+    void fcvtzs(u32 rd, u32 dn, bool x) { put((x ? 0x9E780000u : 0x1E780000u) | dn << 5 | rd); }
+    void fcvtns(u32 rd, u32 dn, bool x) { put((x ? 0x9E600000u : 0x1E600000u) | dn << 5 | rd); }
 
     // ---- Branches; offsets in instructions, patched when the target is known ----
     u32 b(i32 off = 0) { put(0x14000000u | (static_cast<u32>(off) & 0x3ffffff)); return pos() - 1; }

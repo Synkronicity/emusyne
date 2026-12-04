@@ -18,9 +18,11 @@ namespace PPC::jit {
 
 // Where things live, filled in once from a real core and the CI's run state.
 struct layout {
-    u32 gpr{}, pc{}, lr{}, ctr{}, crf{}, xer{}, shared{}, tb{};
+    u32 gpr{}, pc{}, lr{}, ctr{}, msr{}, crf{}, xer{}, shared{}, tb{}, fpr{}, fpscr{};
+    // Guard pages the host can arm: FP is emitted only then (its block's guard is G_FP).
+    bool guards{};
     u32 rs_budget{}, rs_aperture{}, rs_window{}, rs_exit{};
-    u8 exit_budget{}, exit_pc64{};
+    u8 exit_budget{}, exit_pc64{}, exit_ee{};
     bool ready{};
 };
 
@@ -30,6 +32,9 @@ struct site {
     u32 code_offset{};
     u16 instruction{};
     u32 dirty{};
+    // Each guest GPR's host register there (0xff: not held); it changes along a block as
+    // registers are evicted.
+    u8 host[32]{};
 };
 
 // The guard page a block's entry stores to (X360_PPC_JIT_DESIGN.md section 3).
@@ -42,8 +47,6 @@ struct native_block {
     // Instructions run natively, from the block's start; the last may be its branch.
     u32 n{};
     guard page{};
-    // Each guest GPR's host register (0xff: not held).
-    u8 host_of[32]{};
     std::vector<site> sites;
     // The code: in the code pool, behind a 16-byte header (the guest address, this record).
     u8 *code{};
@@ -66,6 +69,8 @@ std::unique_ptr<native_block> compile(const layout &L, const std::vector<u32> &w
                                       u32 physical, bool sf, u32 *ends_at_op = nullptr);
 // The code pool: false where none is available (the JIT then stays off).
 bool code_pool_ready();
+// A `ret` in the code pool: where a guard fault resumes (x30 is still the run loop's).
+void *ret_stub();
 void release(native_block &b);
 // The native block whose code holds host address pc, from a header search (the caller keeps the
 // blocks; this only reads the header in front of a code start it knows).

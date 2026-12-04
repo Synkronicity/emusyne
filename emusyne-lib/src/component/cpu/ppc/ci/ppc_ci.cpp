@@ -1,5 +1,6 @@
 #include "ppc_ci.h"
 #include "ppc_ci_fault.h"
+#include "helpers/jit_guards.h"
 
 #if defined(__APPLE__)
 #define PPC_CI_SETJMP(buffer) _setjmp(buffer)
@@ -838,7 +839,7 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
     if (verify) cells.push_back({}), cell_instruction.push_back(0);
     u32 n = 0;
     u64 at = ea;
-    bool ended = false;
+    bool ended = false, interp_end = false;
     // A block stays inside its 4 KB page.
     while (!ended) {
         const u32 offset = static_cast<u32>(at - ea);
@@ -858,6 +859,7 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
             cells.push_back(exit);
             cell_instruction.push_back(static_cast<u16>(n));
             ++stats.interp_cells;
+            interp_end = true;
             break;
         }
         words.push_back(op);
@@ -885,6 +887,26 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
         }
     }
     (void)c;
+    // The JIT's input: the CI's words, and where the CI stopped at an instruction it leaves to the
+    // interpreter, the words after it up to the page's end or a branch (the JIT emits what it can of
+    // them: X360_PPC_JIT_DESIGN.md section 1).
+    std::vector<u32> jit_words = words;
+    std::vector<bool> jit_io = io_flags;
+    if (jit && interp_end) {
+        for (u32 k = 0; k < 128; ++k) {
+            const u32 offset = static_cast<u32>(at - ea);
+            if (k && ((physical + offset) & 0xfff) == 0) break;
+            const u32 op = load_be32(ram + physical + offset);
+            jit_words.push_back(op);
+            jit_io.push_back(io_instructions.contains(physical + offset));
+            const u32 primary = op >> 26;
+            if (primary == 18 || primary == 16 || (primary == 19 && (((op >> 1) & 0x3ff) == 16 || ((op >> 1) & 0x3ff) == 528)))
+                break;
+            at += 4;
+            if (!sf) at &= 0xffffffffull;
+            if (at >> 32) break;
+        }
+    }
     auto b = std::make_unique<block>();
     b->ea = ea;
     b->physical = physical;
@@ -892,6 +914,8 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
     b->sf = sf;
     b->words = std::move(words);
     b->io = std::move(io_flags);
+    b->jit_words = std::move(jit_words);
+    b->jit_io = std::move(jit_io);
     b->cells = std::make_unique<cell[]>(cells.size());
     b->cell_count = cells.size();
     b->cell_instruction = std::move(cell_instruction);
@@ -925,12 +949,51 @@ u64 engine::step(core &c, run_state &rs) {
 
 // Each host thread's run state, page-aligned, with the JIT's four guard pages after it
 // (X360_PPC_JIT_DESIGN.md section 3): native code's one guard store is `str xzr, [x22, #4096 * k]`.
+thread_local bool guards_attached{};
+thread_local u8 guards_armed{};
+
+// The guard pages (bit i for page i) a core's state wants armed: G1 and G3 where FP's fast path is
+// not allowed (MSR[FP] clear, or the FPSCR in a mode native FP code does not follow: a rounding
+// mode other than nearest, NI); G2 and G3 where MSR[VEC] is clear. G0 is the uncapped mode's event
+// page, never armed in the reference mode.
+u8 guards_wanted(const core &c) {
+    const bool fp_off = !(c.regs.msr & MSR_FP) || (c.regs.fpscr & 7);
+    const bool vec_off = !(c.regs.msr & MSR_VEC);
+    return static_cast<u8>((fp_off ? 2 : 0) | (vec_off ? 4 : 0) | (fp_off || vec_off ? 8 : 0));
+}
+
+// A store to an armed guard page: a block's first instruction, nothing run (the pc is already the
+// block's, stored by whatever dispatched to it). Pages are disarmed lazily: one the core no longer
+// wants armed is made writable here, and the store retried. One it wants: the run state leaves
+// with a guard exit, at a `ret` (x30 is still the loop's).
+bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
+    auto *rs = reinterpret_cast<run_state *>(context.gpr[22]);
+    const u64 base = reinterpret_cast<u64>(rs);
+    if (address < base + 4096 || address >= base + 5 * 4096) return false;
+    const unsigned page = static_cast<unsigned>((address - base) / 4096 - 1);
+    const u8 want = guards_wanted(*reinterpret_cast<const core *>(context.gpr[20]));
+    if (!(want & (1u << page))) {
+        g_jit_guards.unprotect(page);
+        guards_armed = static_cast<u8>(guards_armed & ~(1u << page));
+        return true;
+    }
+    rs->exit = exit_kind::guard;
+    context.pc = reinterpret_cast<u64>(jit::ret_stub());
+    return true;
+}
+
 run_state &context_run_state() {
     static thread_local run_state *mine = nullptr;
     if (!mine) {
         void *page = std::aligned_alloc(4096, 5 * 4096);
         std::memset(page, 0, 5 * 4096);
         mine = new (page) run_state{};
+        if (g_jit_guards.attach) {
+            u8 *const at = static_cast<u8 *>(page);
+            void *const pages[4] = {at + 4096, at + 2 * 4096, at + 3 * 4096, at + 4 * 4096};
+            guards_attached = g_jit_guards.attach(pages, &on_guard, nullptr);
+            if (!guards_attached) std::fprintf(stderr, "[ppc-jit] this thread's guard pages could not be set\n");
+        }
     }
     return *mine;
 }
@@ -950,18 +1013,46 @@ void engine::note_compiled(block *b, std::unique_ptr<jit::native_block> nb, u32 
     } else ++stats.native_refused;
 }
 
+void engine::sync_guards(const core &c) {
+    if (!guards_attached) return;
+    // Armed at once where wanted; disarmed only when a store meets one no longer wanted (on_guard).
+    const u8 arm = static_cast<u8>(guards_wanted(c) & ~guards_armed);
+    if (!arm) return;
+    for (unsigned i = 1; i < 4; ++i)
+        if (arm & (1u << i)) g_jit_guards.protect(i);
+    guards_armed |= arm;
+    ++stats.guard_arms;
+}
+
+void engine::run_ci_once(core &c, run_state &rs, block *b) {
+    rs.exit = exit_kind::none;
+    const i64 b0 = rs.budget;
+    if (!PPC_CI_SETJMP(rs.jump)) b->rec.entry(&c, b->rec.cells, &rs);
+    const u64 r = static_cast<u64>(b0 - rs.budget);
+    c.cycles += r;
+    stats.chain_instructions += r;
+    if (rs.exit == exit_kind::budget) {
+        ++stats.budget_exits;
+        const u64 n = c.run(static_cast<u64>(rs.budget));
+        stats.interpreted += n;
+        rs.budget -= static_cast<i64>(n);
+    } else if ((rs.exit == exit_kind::interp || rs.exit == exit_kind::pc64) && rs.budget > 0) {
+        step(c, rs);
+    }
+}
+
 void *engine::best_p(block *b) {
     if (jit && jit_sync && !b->native_tried) {
         b->native_tried = true;
         u32 ended_at = 0;
-        note_compiled(b, jit::compile(jit_layout, b->words, b->io, b->ea, b->physical, b->sf, &ended_at), ended_at);
+        note_compiled(b, jit::compile(jit_layout, b->jit_words, b->jit_io, b->ea, b->physical, b->sf, &ended_at), ended_at);
     }
     return b->native ? b->native->P() : b->P();
 }
 
 // A hot block's compile queued: its inputs copied, so the job shares no lifetime with the block.
 void engine::enqueue(block *b, u64 store_key) {
-    compile_job job{b->serial, store_key, b->ea, b->physical, b->sf, b->words, b->io};
+    compile_job job{b->serial, store_key, b->ea, b->physical, b->sf, b->jit_words, b->jit_io};
     {
         const std::lock_guard held(jobs_lock);
         jobs.push_back(std::move(job));
@@ -1025,16 +1116,19 @@ u64 engine::run(core &c, u64 budget) {
             return static_cast<u32>(reinterpret_cast<const u8 *>(field) - reinterpret_cast<const u8 *>(&rs));
         };
         jit::layout &L = jit_layout;
-        L.gpr = at(&c.regs.gpr[0]), L.pc = at(&c.regs.pc), L.lr = at(&c.regs.lr), L.ctr = at(&c.regs.ctr);
+        L.gpr = at(&c.regs.gpr[0]), L.pc = at(&c.regs.pc), L.lr = at(&c.regs.lr), L.ctr = at(&c.regs.ctr), L.msr = at(&c.regs.msr);
         L.crf = at(&c.regs.crf[0]), L.xer = at(&c.regs.xer), L.shared = at(&c.shared);
         L.tb = static_cast<u32>(reinterpret_cast<const u8 *>(&c.shared->tb) - reinterpret_cast<const u8 *>(c.shared));
+        L.fpr = at(&c.regs.fpr[0]), L.fpscr = at(&c.regs.fpscr);
+        L.guards = guards_attached && L.fpr + 256 < 32768 && L.fpscr < 16384;
         L.rs_budget = rs_at(&rs.budget), L.rs_aperture = rs_at(&rs.aperture), L.rs_window = rs_at(&rs.window);
         L.rs_exit = rs_at(&rs.exit);
         L.exit_budget = static_cast<u8>(exit_kind::budget), L.exit_pc64 = static_cast<u8>(exit_kind::pc64);
+        L.exit_ee = static_cast<u8>(exit_kind::ee);
         // Every field within the unsigned-offset reach of its access, and the code pool there.
         const bool reach = L.gpr + 256 < 32768 && L.pc < 32768 && L.lr < 32768 && L.ctr < 32768 && L.crf + 8 < 4096 &&
                            L.xer < 16384 && L.rs_window < 32768 && L.rs_exit < 4096;
-        L.ready = reach && jit::code_pool_ready();
+        L.ready = reach && jit::code_pool_ready() && jit::ret_stub();
         if (!L.ready) {
             std::fprintf(stderr, "[ppc-jit] off: %s (gpr %u pc %u lr %u ctr %u crf %u xer %u; rs window %u exit %u)\n",
                          reach ? "no code pool from the host" : "a field out of reach", L.gpr, L.pc, L.lr, L.ctr, L.crf,
@@ -1081,6 +1175,7 @@ u64 engine::run(core &c, u64 budget) {
         rs.m = &m;
         rs.exit = exit_kind::none;
         mine.active = &rs;
+        sync_guards(c);
         void *const *p = *reinterpret_cast<void *const *const *>(aperture + (pc << 1));
         const i64 before = rs.budget;
         // A window fault the CI cannot finish there comes back here, rs set for an exit.
@@ -1169,6 +1264,31 @@ u64 engine::run(core &c, u64 budget) {
                     b->native_tried = true;
                     enqueue(b, store_key);
                 }
+                break;
+            }
+            case exit_kind::ee:
+                // Native mtmsrd set EE: the machine asked for a pending interrupt, as core::run asks.
+                if (c.mem.external_check) c.mem.external_check(c.mem.ctx, c);
+                break;
+            case exit_kind::guard: {
+                // A guard stopped a native block at its entry: it runs once as the CI's, whose
+                // interpreter cells raise what the guard stood for (FP unavailable) or follow the
+                // FPSCR's modes.
+                ++stats.guard_exits;
+                const u64 at = c.regs.pc;
+                u32 physical{};
+                if (!m.code_page(m.opaque, c, at, physical)) {
+                    if (!step(c, rs)) return budget - static_cast<u64>(rs.budget);
+                    break;
+                }
+                const u64 store_key = (static_cast<u64>(static_cast<u32>(at)) << 32) | physical | (c.mode64() ? 1ull << 31 : 0);
+                block *b = nullptr;
+                {
+                    const std::lock_guard held(lock);
+                    if (auto found = blocks.find(store_key); found != blocks.end()) b = found->second.get();
+                }
+                if (b) run_ci_once(c, rs, b);
+                else if (!step(c, rs)) return budget - static_cast<u64>(rs.budget);
                 break;
             }
             case exit_kind::stale:
@@ -1311,7 +1431,7 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     if (outside) ++stats.slow_outside;
     else ++stats.slow_refused;
     for (u32 r = 0; r < 32; ++r)
-        if (at->dirty >> r & 1) c.regs.gpr[r] = gprs[nb->host_of[r]];
+        if (at->dirty >> r & 1) c.regs.gpr[r] = gprs[at->host[r]];
     const u32 instruction = at->instruction;
     c.regs.pc = nb->sf ? nb->ea + 4ull * instruction : zext32(nb->ea + 4ull * instruction);
     // A few slow accesses and the instruction is a device's: its block is rebuilt with it as one.
@@ -1357,6 +1477,8 @@ void engine::print_stats() const {
                  static_cast<unsigned long long>(s.native_window_maps), static_cast<unsigned long long>(s.native_slow));
     std::vector<std::pair<std::string, u64>> ends(s.native_ends.begin(), s.native_ends.end());
     std::sort(ends.begin(), ends.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+    std::fprintf(stderr, "[ppc-jit] guard exits %llu, guard changes %llu\n", static_cast<unsigned long long>(s.guard_exits),
+                 static_cast<unsigned long long>(s.guard_arms));
     std::fprintf(stderr, "[ppc-jit] native code stopped before:");
     for (size_t i = 0; i < ends.size() && i < 24; ++i)
         std::fprintf(stderr, " %s %llu", ends[i].first.c_str(), static_cast<unsigned long long>(ends[i].second));
