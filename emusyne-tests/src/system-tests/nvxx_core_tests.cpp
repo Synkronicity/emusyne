@@ -882,6 +882,37 @@ void vertex_state_program() {
     require(constants == before, "nv2a", "a write above c191 changes no constant");
 }
 
+// Fixed-function methods that also write XF context rows, as a console reads them back (probe v28 xf_context):
+// light n's local position to c(40+n) with z in w too, its spot direction to c(48+n), the eye position to c56, the
+// fog plane to c57, texture stage n's texgen planes to c(64+8n) on and its texture matrix to c(68+8n) on. Other
+// fixed-function state (here a light's diffuse color) writes no row.
+void fixed_function_context_rows() {
+    board b(NVxx::nv2a, 0x800000);
+    b.gpu.pgraph.context_cache[0][0] = 0x97;
+    const auto &constants = b.gpu.pgraph.transform_constants;
+    const auto row = [&](u32 r) { return std::array<u32, 4>{constants[r * 4], constants[r * 4 + 1], constants[r * 4 + 2], constants[r * 4 + 3]}; };
+    const auto send = [&](u32 method, u32 count, u32 first) {
+        for (u32 i = 0; i < count; ++i) b.gpu.pgraph_method(0, method + i * 4, first + i);
+    };
+    send(0x1000 + 2 * 0x80 + 0x5c, 3, 0x100); // light 2 local position
+    send(0x1000 + 2 * 0x80 + 0x4c, 4, 0x200); // light 2 spot direction
+    send(0x0a50, 4, 0x300);                   // eye position
+    send(0x09d0, 4, 0x400);                   // fog plane
+    send(0x0840 + 1 * 0x40, 16, 0x500);       // stage 1 texgen planes
+    send(0x06c0 + 3 * 0x40, 16, 0x600);       // stage 3 texture matrix
+    require(row(42) == std::array<u32, 4>{0x100, 0x101, 0x102, 0x102}, "nv2a", "a light's local position, z in w");
+    require(row(50) == std::array<u32, 4>{0x200, 0x201, 0x202, 0x203}, "nv2a", "a light's spot direction");
+    require(row(56) == std::array<u32, 4>{0x300, 0x301, 0x302, 0x303} &&
+            row(57) == std::array<u32, 4>{0x400, 0x401, 0x402, 0x403}, "nv2a", "the eye position and fog plane");
+    require(row(72) == std::array<u32, 4>{0x500, 0x501, 0x502, 0x503} &&
+            row(75) == std::array<u32, 4>{0x50c, 0x50d, 0x50e, 0x50f}, "nv2a", "a stage's texgen planes");
+    require(row(92) == std::array<u32, 4>{0x600, 0x601, 0x602, 0x603} &&
+            row(95) == std::array<u32, 4>{0x60c, 0x60d, 0x60e, 0x60f}, "nv2a", "a stage's texture matrix");
+    const auto before = constants;
+    send(0x1000 + 0x0c, 3, 0x700); // light 0 diffuse
+    require(constants == before, "nv2a", "a light's color writes no row");
+}
+
 // RCC, as a console measures it: the reciprocal's size held to [2^-64, 2^64], with the input's sign.
 void clamped_reciprocal() {
     NVxx::VSH::program_words program{};
@@ -2225,6 +2256,7 @@ int main() {
     legacy_attributes(NVxx::nv2a);
     legacy_attributes(NVxx::nv20(0x00016183));
     vertex_state_program();
+    fixed_function_context_rows();
     clamped_reciprocal();
     render_flush(NVxx::nv2a);
     render_flush(NVxx::nv20(0x00016183));

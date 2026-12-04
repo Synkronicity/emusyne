@@ -60,11 +60,22 @@ f32 shininess_exponent(const fixed_function_state &state) {
 f32 spot_exponent(const fixed_function_state::light &light) { return curve_exponent(&light.spot[0]); }
 
 bool apply_fixed_function(fixed_function_state &state, u32 method, u32 parameter) {
+    static std::array<u32, 192 * 4> constants;
+    bool written = false;
+    return apply_fixed_function(state, method, parameter, {constants, written});
+}
+
+bool apply_fixed_function(fixed_function_state &state, u32 method, u32 parameter, transform_context context) {
     const f32 value = as_float(parameter);
     const auto in_range = [&](u32 first, u32 count) { return method >= first && method < first + count * 4; };
     const auto slot = [&](u32 first) { return (method - first) / 4; };
+    const auto put = [&](u32 row, u32 column) {
+        context.constants[row * 4 + column] = parameter;
+        context.written = true;
+    };
     if (method >= 0x1000 && method < 0x1400) {
-        auto &light = state.lights[(method - 0x1000) / 0x80];
+        const u32 index = (method - 0x1000) / 0x80;
+        auto &light = state.lights[index];
         const u32 at = (method - 0x1000) % 0x80;
         if (at < 0x0c) light.ambient[at / 4] = value;
         else if (at < 0x18) light.diffuse[(at - 0x0c) / 4] = value;
@@ -72,8 +83,15 @@ bool apply_fixed_function(fixed_function_state &state, u32 method, u32 parameter
         else if (at == 0x24) light.range = value;
         else if (at < 0x34) light.half_vector[(at - 0x28) / 4] = value;
         else if (at < 0x40) light.direction[(at - 0x34) / 4] = value;
-        else if (at < 0x5c) light.spot[(at - 0x40) / 4] = value;
-        else if (at < 0x68) light.position[(at - 0x5c) / 4] = value;
+        else if (at < 0x4c) light.spot[(at - 0x40) / 4] = value;
+        else if (at < 0x5c) {
+            light.spot[(at - 0x40) / 4] = value;
+            put(48 + index, (at - 0x4c) / 4);
+        } else if (at < 0x68) {
+            light.position[(at - 0x5c) / 4] = value;
+            put(40 + index, (at - 0x5c) / 4);
+            if (at == 0x64) put(40 + index, 3);
+        }
         else if (at < 0x74) light.attenuation[(at - 0x68) / 4] = value;
         else return false;
         return true;
@@ -96,12 +114,15 @@ bool apply_fixed_function(fixed_function_state &state, u32 method, u32 parameter
         return true;
     }
     if (in_range(0x06c0, 64)) {
-        state.texture_matrix[slot(0x06c0) / 16][slot(0x06c0) % 16] = value;
+        const u32 at = slot(0x06c0);
+        state.texture_matrix[at / 16][at % 16] = value;
+        put(68 + 8 * (at / 16) + (at % 16) / 4, at % 4);
         return true;
     }
     if (in_range(0x0840, 64)) {
         const u32 at = slot(0x0840);
         state.texgen_plane[at / 16][(at / 4) % 4][at % 4] = value;
+        put(64 + 8 * (at / 16) + (at / 4) % 4, at % 4);
         return true;
     }
     if (in_range(0x03a8, 3)) {
@@ -130,6 +151,7 @@ bool apply_fixed_function(fixed_function_state &state, u32 method, u32 parameter
     }
     if (in_range(0x0a50, 4)) {
         state.eye[slot(0x0a50)] = value;
+        put(56, slot(0x0a50));
         return true;
     }
     if (in_range(0x09c0, 3)) {
@@ -138,6 +160,7 @@ bool apply_fixed_function(fixed_function_state &state, u32 method, u32 parameter
     }
     if (in_range(0x09d0, 4)) {
         state.fog_plane[slot(0x09d0)] = value;
+        put(57, slot(0x09d0));
         return true;
     }
     switch (method) {
