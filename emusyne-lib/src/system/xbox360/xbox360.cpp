@@ -12,6 +12,7 @@
 #include "helpers/test_env.h"
 #include "xbox360.h"
 #include "xbox360_bus.h"
+#include "xbox360_patches.h"
 #include "helpers/hardware_session.h"
 #include "helpers/host_language.h"
 #include "helpers/cpu_workers.h"
@@ -258,11 +259,7 @@ void core::reset() {
         watch_length = end && *end == ',' ? std::strtoull(end + 1, nullptr, 0) : 8;
     }
     census.clear();
-    xex_key_seeded = false;
-    edram_crc_hooked = false;
-    controller_security_hooked = false;
-    hdd_security_hooked = false;
-    disc_media_hooked = false;
+    guest_patched = 0;
     pc_sample_from = test_env("XBOX360_PC_SAMPLE") ? std::strtoull(test_env("XBOX360_PC_SAMPLE"), nullptr, 0) : 0;
     stop_at = test_env("XBOX360_STOP_AT") ? std::strtoull(test_env("XBOX360_STOP_AT"), nullptr, 0) : 0;
     // XBOX360_NO_PARK=1: threads in the idle loop spin through their slices, as before parking.
@@ -779,11 +776,7 @@ void core::run_cpu(u64 budget) {
             if (u32 contexts; xma.peek(0x0, contexts)) xmad.service(ram, RAM_SIZE, contexts, machine_cycles);
             audio.advance(machine_cycles, audio_memory());
             audio_interrupt();
-            seed_retail_xex_key();
-            hook_edram_crc_compare();
-            hook_controller_security();
-            hook_hdd_security();
-            hook_disc_media_check();
+            apply_guest_patches();
             // A command processor ring held by a WAIT_REG_MEM tries again (and the display's events).
             char why[200];
             if (!xenos_gpu.tick(machine_cycles, why, sizeof why)) {
@@ -1018,126 +1011,31 @@ void core::report_stop() {
         }
 }
 
-// The retail XEX key, seeded (the owner's decision, 2026-12-02). The 1888 hypervisor decrypts the
-// key of an image with no manufacturing flags (the dashboard's, most of the system's) with the 16
-// bytes at real address 0x54 (HV 0x3594), which it derives at boot (HV 0x2340) as the first 16
-// bytes of HMAC-SHA1(the 8 bytes at HV+0x18, the XEX1 key at its globals +1088). HV+0x18 is read
-// from the security engine at 0x250B8 (HV 0x233C), which reads 0 here: a real chip returns a fixed
-// value no source gives, and HMAC cannot be undone to find it. So where 0x54 holds what that
-// derivation gives from 0, the retail XEX2 key is put in its place: the key the dashboard's
-// blocks decrypt with (checked against their SHA-1s). Both keys are public facts (Xenia lists
-// them). Checked once a millisecond: the hypervisor derives it about 0.05 s into a boot and first
-// uses it seconds later.
-void core::seed_retail_xex_key() {
-    static constexpr u32 AT = 0x54;
-    static constexpr std::array<u8, 16> XEX1_KEY{0xa2, 0x6c, 0x10, 0xf7, 0x1f, 0xd9, 0x35, 0xe9,
-                                                 0x8b, 0x99, 0x92, 0x2c, 0xe9, 0x32, 0x15, 0x72};
-    static constexpr std::array<u8, 16> XEX2_RETAIL_KEY{0x20, 0xb1, 0x85, 0xa5, 0x9d, 0x28, 0xfd, 0xc3,
-                                                        0x40, 0x58, 0x3f, 0xbb, 0x08, 0x96, 0xbf, 0x91};
-    if (xex_key_seeded || !ram) return;
-    static const sha1::digest from_zero = sha1::hmac(std::array<u8, 8>{}, XEX1_KEY);
-    if (!std::equal(from_zero.begin(), from_zero.begin() + 16, ram + AT)) return;
-    std::copy(XEX2_RETAIL_KEY.begin(), XEX2_RETAIL_KEY.end(), ram + AT);
-    xex_key_seeded = true;
-    report_unmodelled("xbox360 hypervisor",
-                      "the retail XEX key seeded at 0x54, where the hypervisor derived one from the security engine's "
-                      "0x250B8 (read as 0; its real value has no source)");
-}
-
-// The 1888 kernel's EDRAM training compares the link's CRCs with its tables "qualification" and
-// "validation" (0x80095C68, from states 5 and 7 of 0x800987C8). Each table's CRCs are those of its
-// own test stream's traffic, which nothing here computes, and the ports answer qualification's
-// (xenos_edram.h). The owner's decision (2026-12-02): hook the training rather than model when the
-// ports hold which. The comparison's four mismatch stores (li r3,0) become nops once the kernel is in
-// RAM, so it passes; it still reads every port. Matched on its words, so another kernel is left alone.
-void core::hook_edram_crc_compare() {
-    static constexpr u32 START = 0x95c68, START_WORD = 0x38600001, MISMATCH = 0x38600000, NOP = 0x60000000;
-    static constexpr std::array<u32, 4> STORES{0x95ca8, 0x95cf8, 0x95d34, 0x95d6c};
-    if (edram_crc_hooked || !ram) return;
+// The guest patches (xbox360_patches.h), each once its expected words hold.
+void core::apply_guest_patches() {
+    if (!ram) return;
+    const auto &list = guest_patches();
     const auto word = [&](u32 at) { return u32{ram[at]} << 24 | u32{ram[at + 1]} << 16 | u32{ram[at + 2]} << 8 | ram[at + 3]; };
-    if (word(START) != START_WORD) return;
-    for (u32 at : STORES)
-        if (word(at) != MISMATCH) return;
-    for (u32 at : STORES)
-        for (u32 i = 0; i < 4; ++i) ram[at + i] = static_cast<u8>(NOP >> (24 - 8 * i));
-    edram_crc_hooked = true;
-    report_unmodelled("xbox360 kernel",
-                      "the EDRAM training's CRC comparison (1888: 0x80095C68) hooked to pass: which test's CRCs the link "
-                      "holds has no source (the owner's decision)");
-}
-
-// The controller security method's challenge rounds (1888 kernel): after a controller's
-// identification block passes (0x800A8AE0) and its category's protocol version matches its
-// security descriptor's (0x800A8BE4), the kernel would start the encrypted challenge and verify
-// rounds (0x800A87D0). Hooked to finish as they do when the controller passes: the completion with
-// status 0 (0x800A1D90), which keeps the security record the identification filled. A newer version
-// than the category's passes the same way; an older one still asks the other request (0x800A8BEC).
-// No controller key is used (the owner's decision, 2026-12-03: patch now, answer the method later).
-void core::hook_controller_security() {
-    static constexpr u32 AT = 0xa8c3c;
-    static constexpr std::array<u32, 5> EXPECTED{0x40990010, 0x3c80c005, 0x60841012, 0x4bfffe60, 0x4bfffb85};
-    static constexpr u32 LI_R4_0 = 0x38800000, B_TO_COMPLETION = 0x4bfffe64; // b 0x800A8AA4: mr r3,r31; bl 0x800A1D90
-    if (controller_security_hooked || !ram) return;
-    const auto word = [&](u32 at) { return u32{ram[at]} << 24 | u32{ram[at + 1]} << 16 | u32{ram[at + 2]} << 8 | ram[at + 3]; };
-    for (u32 i = 0; i < EXPECTED.size(); ++i)
-        if (word(AT + 4 * i) != EXPECTED[i]) return;
-    const auto put = [&](u32 at, u32 value) {
-        for (u32 i = 0; i < 4; ++i) ram[at + i] = static_cast<u8>(value >> (24 - 8 * i));
-    };
-    put(AT, LI_R4_0);
-    put(AT + 4, B_TO_COMPLETION);
-    ci.invalidate_page(AT >> 12);
-    if (ram_in_layer) PPC::host_mmu::invalidate_code(AT >> 12);
-    controller_security_hooked = true;
-    report_unmodelled("xbox360 kernel",
-                      "the controller security method's challenge rounds (1888: 0x800A8C3C) hooked to pass after the "
-                      "identification block: no controller key (the owner's decision)");
-}
-
-// The hard drive's security sector check (1888: SataDiskAuthenticateDevice, 0x800DD7C0): after it
-// has read sector 16, matched its serial, firmware and model to the drive's IDENTIFY strings and
-// checked its sector count, the kernel hashes it and verifies Microsoft's RSA signature over it.
-// Hooked from there (0x800DD874) to the success path (0x800DD920: the logo hash kept, the drive's
-// next request, the count returned): an emulated drive's sector carries no signature (the owner's
-// decision, 2026-12-03, as with the controllers).
-void core::hook_hdd_security() {
-    static constexpr u32 AT = 0xdd874;
-    static constexpr std::array<u32, 4> EXPECTED{0x2b1f015c, 0x419a00f4, 0x39400014, 0x39210060}; // from AT - 8
-    static constexpr u32 B_TO_SUCCESS = 0x48000000u | (0xdd920 - AT);
-    if (hdd_security_hooked || !ram) return;
-    const auto word = [&](u32 at) { return u32{ram[at]} << 24 | u32{ram[at + 1]} << 16 | u32{ram[at + 2]} << 8 | ram[at + 3]; };
-    for (u32 i = 0; i < EXPECTED.size(); ++i)
-        if (word(AT - 8 + 4 * i) != EXPECTED[i]) return;
-    for (u32 i = 0; i < 4; ++i) ram[AT + i] = static_cast<u8>(B_TO_SUCCESS >> (24 - 8 * i));
-    ci.invalidate_page(AT >> 12);
-    if (ram_in_layer) PPC::host_mmu::invalidate_code(AT >> 12);
-    hdd_security_hooked = true;
-    report_unmodelled("xbox360 kernel", "the hard drive security sector's signature check (1888: 0x800DD874) hooked to "
-                                        "pass after its strings and sector count match: no signature (the owner's decision)");
-}
-
-// The hypervisor's check that a disc-only title runs from the disc it was pressed on: for an image
-// flagged XGD2-media-only (the xex image flags' 0x8), HvxCreateImageMapping (syscall 17; 1888's
-// hypervisor at 0x3234) calls 0x8AF8, which answers 1 only when a disc has authenticated (the
-// drive's challenges answered from its security sector) and its media ID matches the image's;
-// else the mapping fails with C0050002 and the dashboard's Play Game does nothing. A disc image
-// carries no security sector, so no disc authenticates: the check's branch at 0x3250 is made to
-// take the passing path (the owner's decision, as with the hard drive's signature). The image's
-// other checks run as they are.
-void core::hook_disc_media_check() {
-    static constexpr u32 AT = 0x3250;
-    static constexpr std::array<u32, 5> EXPECTED{0x480058b1, 0x2b030000, 0x409a0010, 0x3fe0c005, 0x63ff0002}; // from AT - 8
-    static constexpr u32 B_TO_PASS = 0x48000000u | (0x3260 - AT);
-    if (disc_media_hooked || !ram) return;
-    const auto word = [&](u32 at) { return u32{ram[at]} << 24 | u32{ram[at + 1]} << 16 | u32{ram[at + 2]} << 8 | ram[at + 3]; };
-    for (u32 i = 0; i < EXPECTED.size(); ++i)
-        if (word(AT - 8 + 4 * i) != EXPECTED[i]) return;
-    for (u32 i = 0; i < 4; ++i) ram[AT + i] = static_cast<u8>(B_TO_PASS >> (24 - 8 * i));
-    ci.invalidate_page(AT >> 12);
-    if (ram_in_layer) PPC::host_mmu::invalidate_code(AT >> 12);
-    disc_media_hooked = true;
-    report_unmodelled("xbox360 hypervisor", "the disc media check of XGD2-only titles (1888: 0x3250) hooked to pass: no "
-                                            "disc authenticates without its security sector (the owner's decision)");
+    for (size_t n = 0; n < list.size(); ++n) {
+        if (guest_patched >> n & 1) continue;
+        const guest_patch &p = list[n];
+        bool holds = true;
+        for (const auto &[at, value] : p.expect) holds = holds && word(at) == value;
+        if (!holds) continue;
+        for (const auto &[at, value] : p.write)
+            for (u32 i = 0; i < 4; ++i) ram[at + i] = static_cast<u8>(value >> (24 - 8 * i));
+        if (p.code) {
+            u32 last = ~0u;
+            for (const auto &[at, value] : p.write) {
+                if (at >> 12 == last) continue;
+                last = at >> 12;
+                ci.invalidate_page(last);
+                if (ram_in_layer) PPC::host_mmu::invalidate_code(last);
+            }
+        }
+        guest_patched |= u64{1} << n;
+        report_unmodelled(p.component, p.report);
+    }
 }
 
 // The graphics interrupt (the display's vertical blank): the Xenos bridge's graphics routing

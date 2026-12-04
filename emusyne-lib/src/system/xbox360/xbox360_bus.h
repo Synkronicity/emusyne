@@ -259,11 +259,10 @@ struct core final : jsm_system {
     bool ohci_access(u32 which, u32 offset, u32 io, u32 size, bool writing, u64 &value);
     // Runs a frame of each operational controller with bus mastering on; raises the interrupts.
     void ohci_frames();
-    // The retail XEX key where the hypervisor derives it (xbox360.cpp, seed_retail_xex_key).
-    void seed_retail_xex_key();
-    bool xex_key_seeded{};
-    // The EDRAM training's CRC comparison hooked to pass (xbox360.cpp, hook_edram_crc_compare).
-    void hook_edram_crc_compare();
+    // The guest patches (xbox360_patches.h, the one list of them), applied each millisecond; a bit
+    // per patch applied.
+    void apply_guest_patches();
+    u64 guest_patched{};
     // The display's picture at each frame's end: the scan-out's primary surface (GPU::core::scanout)
     // drawn into the output buffer being composed.
     void scan_out();
@@ -274,16 +273,6 @@ struct core final : jsm_system {
     u32 flipped_from{};
     u64 pc_sample_from{};
     u64 hits_from{};
-    bool edram_crc_hooked{};
-    // The controller security method's challenge rounds hooked to pass (xbox360.cpp, hook_controller_security).
-    void hook_controller_security();
-    bool controller_security_hooked{};
-    // The hard drive security sector's signature check hooked to pass (xbox360.cpp, hook_hdd_security).
-    void hook_hdd_security();
-    bool hdd_security_hooked{};
-    // The hypervisor's disc media check for XGD2-only titles hooked to pass (xbox360.cpp).
-    void hook_disc_media_check();
-    bool disc_media_hooked{};
     ::USB::OHCI::memory ohci_memory();
     bool ohci_bus_master(u32 which) const;
     void ohci_interrupt(u32 which);

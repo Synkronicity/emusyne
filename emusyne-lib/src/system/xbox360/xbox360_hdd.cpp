@@ -87,7 +87,7 @@ bool fatx_ok(const u8 *volume, u64 bytes, const char *name, char *why, size_t wh
 // A drive image whose security sector is empty is made ready for the console, as a drive comes from
 // the factory with the console's format on it: the security sector in this drive's own strings,
 // its sector count and the hash of its (empty) logo area (unsigned: the kernel's check of the
-// signature is hooked, core::hook_hdd_security), and empty FATX volumes on the compatibility and
+// signature is hooked: xbox360_patches.h, "hard drive security sector"), and empty FATX volumes on the compatibility and
 // data partitions. The two 2 GB caches are FATX volumes too, which the kernel mounts as Cache0
 // and Cache1 (aerosoul94's 1888 table: the partitions it mounts; Free60's HDD page); either still
 // all zeros, on this or an older image, gets an empty one.

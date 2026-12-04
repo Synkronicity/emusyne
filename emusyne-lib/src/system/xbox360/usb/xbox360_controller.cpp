@@ -139,7 +139,7 @@ std::span<const u8> gamepad::descriptor(u8 type, u8 index) const {
 // and the XOR, 0x800A7810). The 23 bytes: the controller's 11-byte identity, 00 00 80, its
 // category (02: the kernel's protocol 3 table entry), the USB vendor and product IDs, then 03 00 01
 // 01, as a genuine 045E:028E sent them in that write-up. The challenge rounds after it are not
-// answered: the kernel's check of them is hooked (core::hook_controller_security). The other
+// answered: the kernel's check of them is hooked (xbox360_patches.h, "controller security"). The other
 // class and vendor requests are reported and stalled.
 bool gamepad::request(const setup_packet &setup, std::span<const u8>, std::vector<u8> &reply) {
     if (setup.request_type == 0xc1 && setup.request == 0x81 && setup.value == 0x5b17 && (setup.index & 0xff) == 3) {
