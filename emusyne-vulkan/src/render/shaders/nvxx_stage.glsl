@@ -94,6 +94,24 @@ vec4 STAGE(shadow_texels)(STAGE_AND vec2 uv,out vec2 f) {
     if(s==0u)return textureGather(image0,c);else if(s==1u)return textureGather(image1,c);
     else if(s==2u)return textureGather(image2,c);else return textureGather(image3,c);
 }
+// Those of shadow_texels' depths, in the format's units, that lie past the edge on a BORDER axis: the border
+// color's, whose low 16 or 24 bits are a depth as a texel of the format stores one. Cold Fear's shadow buffers
+// set 0000FFFFh, the farthest Y16 depth; read as its red byte, zero, it shadowed all beyond them.
+vec4 STAGE(shadow_border)(STAGE_AND vec2 uv,vec4 sampled,uint kind,float most) {
+    STAGE_DECLARE
+    uint axes=sw(140u+(4u+s));
+    ivec3 n=s==0u?textureSize(image0,0):s==1u?textureSize(image1,0):s==2u?textureSize(image2,0):textureSize(image3,0);
+    vec2 size=vec2(n.xy),corner=floor(uv*size-0.5);
+    // textureGather's order: (0,1) (1,1) (1,0) (0,0) from the corner texel.
+    vec4 x=corner.x+vec4(0,1,1,0),y=corner.y+vec4(1,1,0,0);
+    vec4 past=max((axes&1u)!=0u?vec4(lessThan(x,vec4(0)))+vec4(greaterThanEqual(x,vec4(size.x))):vec4(0),
+                  (axes&2u)!=0u?vec4(lessThan(y,vec4(0)))+vec4(greaterThanEqual(y,vec4(size.y))):vec4(0));
+    uint bits=sw(140u+s)&((kind&1u)!=0u?0xffffffu:0xffffu);
+    // The float formats' bits as float_zeta's: Z16's 4 bits of exponent from 2^-7; Z24's a single's above 7 zero bits.
+    float depth=kind<2u?float(bits):kind==2u?(bits==0u?0.0:uintBitsToFloat((bits<<11u)+0x3c000000u))
+                                  :bits>=(floatBitsToUint(1e30)>>7u)?most:uintBitsToFloat(bits<<7u);
+    return mix(sampled,vec4(depth),min(past,vec4(1)));
+}
 void STAGE(texture_stage)(STAGE_ONLY) {
     STAGE_DECLARE
     STAGE_CONST uint mode=(stage_program()>>(s*5u))&31u;
@@ -146,13 +164,12 @@ void STAGE(texture_stage)(STAGE_ONLY) {
             float q=abs(p.w)>1e-30?p.w:1.0;
             float reference=mode!=2u?0.0:integer?floor(clamp(p.z/q,0.0,depth_max)):clamp(p.z/q,0.0,depth_max);
             vec2 f;
-            vec4 sampled;
-            // A border color (add_border): one filtered fetch, compared once.
-            if(sw(140u+(4u+s))!=0u){sampled=vec4(STAGE(fetch_tex)(PASS_AND vec3(uv,0.0)).r);f=vec2(0.0);}
-            else sampled=STAGE(shadow_texels)(PASS_AND uv,f);
+            vec4 sampled=STAGE(shadow_texels)(PASS_AND uv,f);
             sampled*=depth_max;
             // Rounded to the whole unit each texel stores; floor(x+0.5) would carry 2^24-1 to 2^24 in a float.
             if(integer)sampled=round(sampled);
+            // A border color the sampler has none for (add_border's): the texels past the edge hold its depth.
+            if(sw(140u+(4u+s))!=0u)sampled=STAGE(shadow_border)(PASS_AND uv,sampled,depth_kind,depth_max);
             if((ti.z&128u)==0u)f=step(vec2(0.5),f);
             uint fn=shadow_function();
             vec4 r=vec4(reference);
