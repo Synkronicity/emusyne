@@ -16,9 +16,15 @@ by the console that created it:
 Checked against two profiles from a real console: their hashes, signature and account HMAC verify
 with the routines here (verify), and a package made here passes the same checks.
 
-The profile's ID (its offline XUID): 0xE000 above, then a number, then 24 bits of the console ID
-(bits 4-27), as both real profiles show. The device ID field is left zero (not known how a drive's
-is made).
+The profile's ID (its offline XUID): 0xE000 above, a 16-bit number, then 32 bits the console's
+profiles share (both of a real console's do; the 1888 dashboard on the made-up console used
+0x5AF96887 for its own). How those 32 bits are made is not known: --low32 sets them, and by default
+they are 0x8D and the console ID's bits 4-27, the pattern of the real console's (a guess, which
+XAM may not check). The device ID field is left zero (not known how a drive's is made).
+
+The dashboard's own Create Profile writes a package this verifies in full, with the same certificate
+this puts in; the 1888 XAM then refuses to sign it in ("Can't Sign In"), as it refuses this one:
+the made-up console's certificate has no valid Microsoft signature.
 
 Usage:
   x360_profile.py verify PACKAGE
@@ -133,6 +139,8 @@ def verify(pkg):
     if hashlib.sha1(table).digest() != vd[8:28]:
         bad.append('the top hash')
     for b in range(allocated):
+        if not table[0x18 * b + 20] & 0x80:
+            continue  # a free block (status 0): not hashed
         o = block_offset(b)
         if hashlib.sha1(pkg[o:o + BLOCK]).digest() != table[0x18 * b:0x18 * b + 20]:
             bad.append('block %d hash' % b)
@@ -215,10 +223,12 @@ def sign(kv_plain, digest):
     return s.to_bytes(8 * count, 'big')[::-1]
 
 
-def profile_xuid(cert, number):
-    """0xE000 above, `number` (16 bits) next, then 0x8D and the console ID's bits 4-27."""
-    console = int.from_bytes(cert[2:7], 'big')
-    return (0xE000 << 48) | ((number & 0xFFFF) << 32) | (0x8D << 24) | ((console >> 4) & 0xFFFFFF)
+def profile_xuid(cert, number, low32=None):
+    """0xE000 above, `number` (16 bits) next, then `low32`, or 0x8D and the console ID's bits 4-27."""
+    if low32 is None:
+        console = int.from_bytes(cert[2:7], 'big')
+        low32 = (0x8D << 24) | ((console >> 4) & 0xFFFFFF)
+    return (0xE000 << 48) | ((number & 0xFFFF) << 32) | (low32 & 0xFFFFFFFF)
 
 
 # ---------------------------------------------------------------- the drive's data partition
@@ -335,6 +345,7 @@ def main():
     m.add_argument('--inputs', required=True, help='an x360_inputs.py folder (kv.bin, cpu_key.txt)')
     m.add_argument('--gamertag', required=True)
     m.add_argument('--number', type=lambda s: int(s, 0), default=1)
+    m.add_argument('--low32', type=lambda s: int(s, 0), help="the XUID's low 32 bits")
     m.add_argument('--out', required=True)
     m.add_argument('--hdd', help='a prepared hard drive image to put the profile on')
     args = ap.parse_args()
@@ -356,7 +367,7 @@ def main():
     if not ok:
         print('kv.bin does not decrypt with cpu_key.txt')
         return 1
-    xuid = profile_xuid(kv[KV_CONSOLE_CERT:KV_CONSOLE_CERT + 0x1A8], args.number)
+    xuid = profile_xuid(kv[KV_CONSOLE_CERT:KV_CONSOLE_CERT + 0x1A8], args.number, args.low32)
     pkg = build(kv, args.gamertag, xuid)
     bad = verify(pkg)
     if bad:
