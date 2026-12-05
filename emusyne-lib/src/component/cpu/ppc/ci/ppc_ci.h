@@ -138,6 +138,9 @@ struct counters {
         native_instructions_compiled{}, native_refused{}, native_window_maps{}, native_slow{}, native_queued{},
         native_stale{}, native_published{}, guard_exits{}, event_exits{}, fp_off_entries{}, native_run{};
     u64 context_entries[4]{};
+    // Guard exits by what made the context off: MSR[FP] clear, FPSCR[RN] not nearest, FPSCR[NI],
+    // MSR[VEC] clear, VSCR[NJ] clear.
+    u64 guard_why[5]{};
     // Where native code stopped short, by the instruction's mnemonic (what to emit next).
     std::unordered_map<std::string, u64> native_ends;
     // Slow accesses by guest page (the first few hundred pages seen), to find what they are.

@@ -1512,6 +1512,11 @@ u64 engine::run(core &c, u64 budget) {
                 // interpreter cells raise what the guard stood for (FP unavailable) or follow the
                 // FPSCR's modes.
                 ++stats.guard_exits;
+                if (!(c.regs.msr & MSR_FP)) ++stats.guard_why[0];
+                if (c.regs.fpscr & 3) ++stats.guard_why[1];
+                if (c.regs.fpscr & 4) ++stats.guard_why[2];
+                if (!(c.regs.msr & MSR_VEC)) ++stats.guard_why[3];
+                if (!(c.regs.vscr & (1u << 16))) ++stats.guard_why[4];
                 const u64 at = c.regs.pc;
                 u32 physical{};
                 if (!m.code_page(m.opaque, c, at, physical)) {
@@ -1759,6 +1764,10 @@ void engine::print_stats() const {
                  static_cast<unsigned long long>(s.guard_exits), static_cast<unsigned long long>(s.event_exits),
                  static_cast<unsigned long long>(s.context_entries[1]),
                  static_cast<unsigned long long>(s.context_entries[2]), static_cast<unsigned long long>(s.context_entries[3]));
+    std::fprintf(stderr, "[ppc-jit] guard exits where: MSR[FP] clear %llu, FPSCR[RN] not nearest %llu, FPSCR[NI] %llu, MSR[VEC] clear %llu, VSCR[NJ] clear %llu\n",
+                 static_cast<unsigned long long>(s.guard_why[0]), static_cast<unsigned long long>(s.guard_why[1]),
+                 static_cast<unsigned long long>(s.guard_why[2]), static_cast<unsigned long long>(s.guard_why[3]),
+                 static_cast<unsigned long long>(s.guard_why[4]));
     u64 reused = 0, freed = 0;
     jit::pool_counts(reused, freed);
     size_t waiting = 0;
