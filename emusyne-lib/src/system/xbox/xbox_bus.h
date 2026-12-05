@@ -37,6 +37,7 @@
 #include "xbox_titles.h"
 #include "apu/pci.h"
 #include "apu/host.h"
+#include "apu/hle_freeverb.h"
 #include "apu/xbox_aci.h"
 #include "apu/xbox_apu.h"
 #include "gpu/xbox_gpu.h"
@@ -163,6 +164,8 @@ struct core final : jsm_system {
     u64 apu_frame_deadline() const;
     bool walk_idle_voices(bool fresh);
     bool bootstrap_apu();
+    void install_builtin_ep_rom();
+    bool has_external_ep_rom{};
     void advance_apu(u64 now);
     bool service_apu_dma(DSP56300::core &dsp, u64 now);
     bool run_dsps(u64 end);
@@ -190,6 +193,7 @@ struct core final : jsm_system {
     u64 apu_deadline() const;
     bool apu_memory_offset(u32 address, u32 width, u32 &offset) const;
     APU::host apu_host;
+    APU::hle_freeverb freeverb{};
     void set_apu_thread_host(void (*wait)(const volatile u64 *word, u64 seen, u32 us), void (*setup)() = nullptr,
                              bool (*nap)(u64 ticks) = nullptr,
                              void (*sleep)(const volatile u64 *word, u64 seen, u32 us) = nullptr,
@@ -442,11 +446,11 @@ struct core final : jsm_system {
     }
 
     void push_audio(f32 left, f32 right) {
+        if (apu_host.surround.age <= 2 && apu.se_control == 0x0f) return;
         if (audio_ring->channels == 2) {
             audio_ring->push(left, right);
             return;
         }
-        if (apu_host.surround.age <= 2 && apu.se_control == 0x0f) return;
 #ifdef EMUSYNE_AUDIO_CAPTURE
         apu_host.watch.stereo_frames.fetch_add(1, std::memory_order_relaxed);
 #endif
