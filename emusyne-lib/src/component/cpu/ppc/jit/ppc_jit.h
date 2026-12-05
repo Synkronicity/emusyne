@@ -28,6 +28,9 @@ struct layout {
     u32 dsisr{}, dar{}, dec{}, srr0{}, srr1{}, sprg{}, pvr{}, hsprg{}, hsrr0{}, hsrr1{};
     // core_shared's hrmor_staged, from the core's shared pointer (isync; ~0: none).
     u32 hrmor_staged{~0u};
+    // The PPE's TLB access registers (SPR 946-951, regs.tlb_access), and core_shared's HIDs, LPCR,
+    // LPIDR, TSCR and TTR (from the shared pointer) for their reads (0 / ~0: none).
+    u32 tlb_access{}, sh_hid{~0u}, sh_lpcr{~0u}, sh_lpidr{~0u}, sh_tscr{~0u}, sh_ttr{~0u};
     // Guard pages the host can arm: FP and VMX are emitted only then (a block's guard is G_FP,
     // G_VEC or G_FP_VEC by what it uses).
     bool guards{};

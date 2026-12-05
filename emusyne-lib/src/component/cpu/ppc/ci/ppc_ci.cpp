@@ -1067,7 +1067,10 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
 void engine::note_compiled(block *b, std::unique_ptr<jit::native_block> nb, u32 ended_at) {
     if (ended_at) {
         const op_entry *e = decode(ended_at);
-        ++stats.native_ends[e ? e->name : "(unknown)"];
+        std::string key = e ? e->name : "(unknown)";
+        // An SPR's move: which SPR (its number), to see which to make native next.
+        if (key == "mfspr" || key == "mtspr") key += ":" + std::to_string(((ended_at >> 16) & 31) | (((ended_at >> 11) & 31) << 5));
+        ++stats.native_ends[key];
     }
     if (nb) {
         nb->end_op = ended_at;
@@ -1325,6 +1328,15 @@ u64 engine::run(core &c, u64 budget) {
         L.hsrr0 = at(&c.regs.hsrr0), L.hsrr1 = at(&c.regs.hsrr1);
         L.hrmor_staged = static_cast<u32>(reinterpret_cast<const u8 *>(&c.shared->hrmor_staged) - reinterpret_cast<const u8 *>(c.shared));
         if (L.shared % 8) L.hrmor_staged = ~0u;
+        L.tlb_access = at(&c.regs.tlb_access[0]);
+        if (L.tlb_access % 8) L.tlb_access = 0;
+        if (!(L.shared % 8)) {
+            const auto sh_at = [&](const void *field) {
+                return static_cast<u32>(reinterpret_cast<const u8 *>(field) - reinterpret_cast<const u8 *>(c.shared));
+            };
+            L.sh_hid = sh_at(&c.shared->hid[0]), L.sh_lpcr = sh_at(&c.shared->lpcr), L.sh_lpidr = sh_at(&c.shared->lpidr);
+            L.sh_tscr = sh_at(&c.shared->tscr), L.sh_ttr = sh_at(&c.shared->ttr);
+        }
         // Only fields the scaled forms reach (a word or doubleword below 16 KB, a byte below 4 KB).
         for (u32 *f : {&L.reserve_ea, &L.reserve_value, &L.dsisr, &L.dar, &L.srr0, &L.srr1, &L.sprg, &L.hsprg, &L.hsrr0, &L.hsrr1})
             if (*f % 8 || *f >= 16384) *f = 0;

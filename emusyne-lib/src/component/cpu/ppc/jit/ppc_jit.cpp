@@ -913,6 +913,37 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         const u32 number = ((op >> 16) & 31) | (((op >> 11) & 31) << 5);
         // Free running, DEC follows the live time base (core::read_dec): its cell reads it.
         if (number == 22 && live_time_base) return result::end_before;
+        // The TLB access registers: storage, but for 947's write (selects the entry) and 948's
+        // (commits it), which stay the interpreter's.
+        if (number >= 946 && number <= 951 && L.tlb_access) {
+            const bool write = name == "mtspr";
+            if (write && (number == 947 || number == 948)) return result::end_before;
+            if (!room({rd})) return result::end_before;
+            const u32 off = L.tlb_access + 8 * (number - 946);
+            if (write) {
+                const u32 v = R(rd);
+                if (buffer::fits(8, off)) a.str_off(v, CPU, off, 8);
+                else a.mov_imm(T4, off), a.str_reg(v, CPU, T4, 8);
+            } else load_far(W(rd), CPU, off, 8);
+            return result::done;
+        }
+        // Reads of the thread pair's shared registers without effects: HID0/1/4/6, LPCR, LPIDR,
+        // TSCR, TTR.
+        if (name == "mfspr") {
+            u32 off = ~0u;
+            if (number == 1008 || number == 1009 || number == 1012 || number == 1017)
+                off = L.sh_hid == ~0u ? ~0u : L.sh_hid + 8 * (number == 1008 ? 0 : number == 1009 ? 1 : number == 1012 ? 4 : 6);
+            else if (number == 318) off = L.sh_lpcr;
+            else if (number == 319) off = L.sh_lpidr;
+            else if (number == 921) off = L.sh_tscr;
+            else if (number == 922) off = L.sh_ttr;
+            if (off != ~0u) {
+                if (!room({rd})) return result::end_before;
+                load_far(T0, CPU, L.shared, 8);
+                load_far(W(rd), T0, off, 8);
+                return result::done;
+            }
+        }
         for (const row &r : rows) {
             if (r.spr != number || !r.off) continue;
             const bool write = name == "mtspr";
