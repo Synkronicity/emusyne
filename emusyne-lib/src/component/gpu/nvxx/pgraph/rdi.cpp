@@ -1,4 +1,5 @@
 #include "rdi.h"
+#include "helpers/report_unmodelled.h"
 
 namespace NVxx {
 bool graphics_rdi::select(u32 value) {
@@ -61,6 +62,13 @@ bool graphics_rdi::write(u32 value) {
         return true;
     }
     if (select == 0xdf || select == 0xe0) {
+        advance();
+        return true;
+    }
+    // 3Dh: the Xbox kernel's and nxdk's context-switch handlers clear words 0-0Eh before loading a 3D context. Its
+    // function is unknown; zeros there are taken and nothing else.
+    if (select == 0x3d && !value && (index & 0x1ffc) < 0x3c) {
+        report_unmodelled("NV2A", "PGRAPH RDI select 3Dh cleared by the context-switch handler (function unknown)");
         advance();
         return true;
     }

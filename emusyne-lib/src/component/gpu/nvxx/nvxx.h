@@ -522,7 +522,8 @@ private:
     // A NOTIFY of type 1 interrupts as NOTIFICATION, trapping the method that completed it.
     void notify_interrupt(u32 subchannel, u32 method, u32 parameter);
     bool ramht_lookup(u32 handle, u32 chid, u32 &instance, u32 &engine);
-    template<bool observed> void puller_method(u32 subchannel, u32 method, u32 parameter);
+    // False: the method stays where it is (PGRAPH raised CONTEXT_SWITCH for it).
+    template<bool observed> bool puller_method(u32 subchannel, u32 method, u32 parameter);
     u32 puller_burst(u32 subchannel, u32 method, bool increments, const u8 *bytes, u32 word_count);
     void software_method(u32 subchannel, u32 method, u32 parameter);
     bool flip_stall_holds(u32 subchannel); // FLIP_STALL on a 3D object with READ == WRITE
@@ -581,7 +582,7 @@ private:
     [[nodiscard]] bool renderer_may_hold(u32 subchannel, u32 method) const {
         if (method == 0x50) return true;
         if (method < 0x100) return false;
-        if ((pfifo.cache.push1 & 0x1f) != graphics_channel) return true;
+        if ((pfifo.cache.push1 & 0x1f) != context_channel) return true;
         if (is_2d_class(pgraph.context_cache[subchannel & 7][0] & 0xfff)) return true;
         return (method == 0x110 && port.wait_for_idle_holds) ||
                (pgraph.notify_pending && pgraph.notify_type == 1 && method != 0x104);
@@ -667,9 +668,18 @@ private:
     };
     std::array<channel_graphics, 32> channel_contexts{};
     static constexpr u32 no_graphics_channel = 32;
-    u32 graphics_channel{no_graphics_channel};
+    // graphics_channel: the channel whose state PGRAPH holds (kept here per channel when another's is loaded).
+    // context_channel: the channel PGRAPH takes methods for. They are one where PGRAPH switches itself; where the
+    // driver switches (NV2A), CTX_USER and CTX_CONTROL name context_channel and its loads move graphics_channel.
+    u32 graphics_channel{no_graphics_channel}, context_channel{no_graphics_channel};
     void switch_graphics_channel(u32 channel);
     void save_graphics_context();
+    void load_graphics_context(u32 channel);
+    // Called when a method's channel is not context_channel: whether PGRAPH may run it now (it switched itself).
+    bool graphics_context_ready(u32 channel);
+    void request_graphics_context(u32 channel, u32 subchannel, u32 method, u32 parameter);
+    bool graphics_context_transfer(u32 value);
+    void graphics_context_registers_changed();
     void stall_pusher(u32 error_bits, u32 get, u32 word);
     bool pgraph_apply(u32 subchannel, u32 method, u32 parameter);
     std::array<u8, 0x800> method_owner{};

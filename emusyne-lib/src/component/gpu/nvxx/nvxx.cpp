@@ -29,7 +29,7 @@ void core::reset() {
     reinitialize(pfifo);
     software_bound = 0;
     reinitialize(channel_contexts);
-    graphics_channel = no_graphics_channel;
+    graphics_channel = context_channel = no_graphics_channel;
     reinitialize(prmcio);
     reinitialize(pvideo);
     reinitialize(pgraph);
@@ -137,7 +137,10 @@ bool core::write_modelled(u32 offset, u8 width, u32 value) {
     if (offset >= regs::NV_USER && static_cast<u64>(offset) + width <= static_cast<u64>(regs::NV_USER) + regs::user_bytes)
         return user_write(offset - regs::NV_USER, width, value);
     if (offset >= regs::PGRAPH && offset < regs::PGRAPH + regs::pgraph_bytes) {
-        const bool written = pgraph.write(offset - regs::PGRAPH, width, value);
+        const u32 at = offset - regs::PGRAPH;
+        if (model.driver_switches_contexts && at == 0x788) return width == 4 && graphics_context_transfer(value);
+        const bool written = pgraph.write(at, width, value);
+        if (model.driver_switches_contexts && (at == 0x144 || at == 0x148)) graphics_context_registers_changed();
         ++draw_state_serial;
         if (pgraph.released) {
             pgraph.released = false;

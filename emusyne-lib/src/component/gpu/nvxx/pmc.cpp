@@ -21,7 +21,7 @@ void core::set_engines(u32 value) {
         // no channel is current after the reset. The NV20 RM toggles PGRAPH during a mode set
         // and then signals its own channel through objects bound, and notifiers set, before it.
         save_graphics_context();
-        graphics_channel = no_graphics_channel;
+        graphics_channel = context_channel = no_graphics_channel;
         pgraph = {};
         ++draw_state_serial;
     }

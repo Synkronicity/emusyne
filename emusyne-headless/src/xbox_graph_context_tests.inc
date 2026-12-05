@@ -6,8 +6,10 @@ template<class Check> bool gpu_graph_context_tests(Check check) {
     if(!check(gpu.write(0x400780,4,0x110a) && gpu.pgraph.table_offset()==0x110a0 && gpu.read(0x400780,4,value) && value==0x110a))return false;
     if(!check(gpu.write(0x400784,4,0x2345) && gpu.pgraph.context_offset()==0x23450 && gpu.pgraph.table_offset()==0x110a0))return false;
     if(!check(!gpu.write(0x400780,4,0x10000) && !gpu.write(0x400784,2,1) && !gpu.write(0x400781,4,1) && gpu.pgraph.table_offset()==0x110a0 && gpu.pgraph.context_offset()==0x23450))return false;
-    // Selection is not execution: neither transfer command may pretend success.
-    if(!check(!gpu.write(0x400788,4,1) && !gpu.write(0x400788,4,2) && !gpu.read(0x400788,4,value) && gpu.pgraph.context_offset()==0x23450))return false;
+    // The transfer commands load (1) and save (2) the image at the pointer: NV2A's driver switches contexts. Nothing
+    // else is a command, and 788h does not read back.
+    std::vector<u8> ram(64*1024*1024);gpu.port.context=&ram;gpu.port.memory=[](void *c){return static_cast<std::vector<u8> *>(c)->data();};
+    if(!check(gpu.write(0x400788,4,1) && gpu.write(0x400788,4,2) && !gpu.write(0x400788,4,3) && !gpu.read(0x400788,4,value) && gpu.pgraph.context_offset()==0x23450))return false;
     if(!check(gpu.write(0x400720,4,0) && !gpu.pgraph.fifo_access && gpu.write(0x400720,4,1) && gpu.pgraph.fifo_access==1 && !gpu.write(0x400720,4,5) && gpu.read(0x401780,4,value) && value==0 && !gpu.write(0x410780,4,1)))return false;
     gpu.write(0x3210,4,0x20);gpu.pvideo.burst=0x04000400;
     gpu.set_engines(gpu.engines&~regs::engine_graph);

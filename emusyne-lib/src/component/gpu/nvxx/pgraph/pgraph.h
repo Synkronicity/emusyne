@@ -324,7 +324,7 @@ struct graphics {
     } evidence;
     static constexpr u32 interrupt_mask = 0x01111311;
     // INTR bits: NOTIFY, the NOTIFY method's type 1, and ERROR, a trapped method.
-    static constexpr u32 intr_notify = 1, intr_error = 1u << 20;
+    static constexpr u32 intr_notify = 1, intr_error = 1u << 20, intr_context_switch = 1u << 12;
     // PATT_COLOR0: the pattern's first monochrome colour.
     static constexpr u32 patt_color0 = 0xb10;
     bool irq() const { return (pending & enable) != 0; }

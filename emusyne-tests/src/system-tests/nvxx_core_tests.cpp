@@ -86,6 +86,10 @@ void open_channel(board &b, u32 chid) {
             b.reg(PFIFO + 0x1200, 1) && b.reg(PFIFO + 0x1204, 0x100 | chid) &&
             b.reg(PFIFO + 0x1220, 1) && b.reg(PFIFO + 0x122c, push_object >> 4),
             b.gpu.model.name, "CACHE1 DMA channel setup");
+    // NV2A's driver loads the channel's graphics context itself and leaves PGRAPH naming it.
+    if (b.gpu.model.driver_switches_contexts)
+        require(b.reg(NVxx::regs::PGRAPH + 0x148, chid << 24) && b.reg(NVxx::regs::PGRAPH + 0x144, 0x10010100),
+                b.gpu.model.name, "the channel's graphics context current");
 }
 
 // Submit method/data pairs, one method per header, and let the pusher drain.
@@ -202,6 +206,52 @@ void cache1_switch_waits() {
 
 // PGRAPH keeps each channel's subchannel bindings while other channels run: the NV20 RM binds a
 // CLIP object on its own channel once and later sends only NOTIFY and NOP there.
+// NV2A: a method for a channel PGRAPH does not name raises CONTEXT_SWITCH and waits; the driver's handler loads the
+// channel's context image through CHANNEL_CTX_STATUS (788h). A 3D image (word 0 bit 0) brings its vertex constants
+// (192 rows at 231Ch, words w, z, y, x) into both RDI banks; one without the bit leaves them (console, probe v36). A
+// save of a 3D context writes them back.
+u32 rdi_constant(board &b, u32 select, u32 row, u32 component) {
+    b.reg(NVxx::regs::PGRAPH + 0x750, (select << 16) | (row * 16 + (3 - component) * 4));
+    return b.reg(NVxx::regs::PGRAPH + 0x754);
+}
+void driver_context_switch() {
+    constexpr u32 PGRAPH = NVxx::regs::PGRAPH, image = 0x10000, plain = 0x14000, rows = 0x231c;
+    board b(NVxx::nv2a, 16u << 20);
+    open_channel(b, 3);
+    require(b.reg(PGRAPH + 0x144, 0) && b.reg(PGRAPH + 0x140, 0x1000), "NV2A", "no context current, CONTEXT_SWITCH on");
+    const u32 put = b.gpu.pfifo.cache.dma_put;
+    b.ram32(pushbuffer + put, (1u << 18) | 0x100);
+    b.ram32(pushbuffer + put + 4, 0);
+    require(b.reg(PFIFO + 0x1240, put + 8), "NV2A", "DMA_PUT accepted");
+    b.gpu.pfifo_pull();
+    require(b.gpu.pfifo.cache.dma_get == put + 4, "NV2A", "the method (past its header) waits for its context");
+    require(b.reg(PGRAPH + 0x100) == 0x1000 && b.reg(PGRAPH + 0x704) == ((3u << 20) | 0x100), "NV2A",
+            "CONTEXT_SWITCH names the channel and the method");
+    for (u32 r = 0; r < 192; ++r)
+        for (u32 j = 0; j < 4; ++j) {
+            b.instance32(image + rows + r * 16 + j * 4, 0x5a000000u | r << 8 | j);
+            b.instance32(plain + rows + r * 16 + j * 4, 0xa5000000u | r << 8 | j);
+        }
+    b.instance32(image, 1);
+    b.instance32(plain, 0);
+    // The handler: name the channel, load its image, name it again, mark it current, acknowledge.
+    require(b.reg(PGRAPH + 0x148, 3u << 24) && b.reg(PGRAPH + 0x784, image >> 4) && b.reg(PGRAPH + 0x788, 1),
+            "NV2A", "context load");
+    require(b.reg(PGRAPH + 0x148) == 1, "NV2A", "a load sets CTX_USER from word 0");
+    require(b.reg(PGRAPH + 0x148, (3u << 24) | 1) && b.reg(PGRAPH + 0x144, 0x10010100) && b.reg(PGRAPH + 0x100, 0x1000),
+            "NV2A", "context current, interrupt acknowledged");
+    require(b.gpu.pfifo.cache.dma_get == put + 8, "NV2A", "the method runs once the context is loaded");
+    require(rdi_constant(b, 0x17, 96, 0) == 0x5a006003u && rdi_constant(b, 0xcc, 96, 3) == 0x5a006000u &&
+            rdi_constant(b, 0x17, 0, 1) == 0x5a000002u, "NV2A", "a 3D image's constants, both banks");
+    require(b.reg(PGRAPH + 0x784, plain >> 4) && b.reg(PGRAPH + 0x788, 1) && rdi_constant(b, 0x17, 96, 0) == 0x5a006003u,
+            "NV2A", "an image without the 3D bit leaves the constants");
+    b.instance32(image + rows + 96 * 16 + 12, 0);
+    require(b.reg(PGRAPH + 0x148, (3u << 24) | 1) && b.reg(PGRAPH + 0x784, image >> 4) && b.reg(PGRAPH + 0x788, 2),
+            "NV2A", "context save");
+    require(b.read_instance32(image) == ((3u << 24) | 1) && b.read_instance32(image + rows + 96 * 16 + 12) == 0x5a006003u,
+            "NV2A", "a 3D context's save writes CTX_USER and its constants");
+}
+
 void channel_bindings() {
     board b(NVxx::nv20(0x00016183), 16u << 20);
     open_channel(b, 0);
@@ -2265,6 +2315,7 @@ int main() {
     set_object(NVxx::nv20(0x00016183), 0x011);
     channel_hash();
     channel_bindings();
+    driver_context_switch();
     cache1_switch_waits();
     reference_counter(NVxx::nv2a);
     reference_counter(NVxx::nv20(0x00016183));
