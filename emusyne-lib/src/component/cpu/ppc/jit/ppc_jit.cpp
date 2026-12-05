@@ -1,6 +1,7 @@
 #include "ppc_jit.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstdlib>
 #include <array>
 #include <cstring>
@@ -129,6 +130,16 @@ struct compiler {
     u64 follow_ea{}, trace_start{};
     u32 loop_label{};
     std::vector<u32> back_charges, back_census, back_guards;
+    // A loop's guest registers kept in host registers across its back edges (rule 1): loaded once
+    // before its head (loop_pre), and the head's state (each one's host register, those dirty); a
+    // back edge in that state goes round with no stores or loads, one in another writes them back
+    // and goes round through the loads. The guest registers held and written (the dry pass's
+    // findings for the real one), and whether a register was ever evicted.
+    bool loop_keep{};
+    u32 loop_pre{}, head_loaded{}, head_dirty{};
+    u8 head_host[32]{};
+    u32 touched{}, written{};
+    bool evicted{};
 
     compiler(const layout &l, bool mode64) : L(l), sf(mode64) {
         std::memset(host, 0xff, sizeof host);
@@ -147,7 +158,9 @@ struct compiler {
             last_use[r] = clock;
             return host[r];
         }
+        touched |= 1u << r;
         if (!free_count) {
+            evicted = true;
             u32 victim = 32;
             for (u32 g = 0; g < 32; ++g)
                 if (host[g] != 0xff && !(pinned >> g & 1) && (victim == 32 || last_use[g] < last_use[victim])) victim = g;
@@ -175,6 +188,7 @@ struct compiler {
         const u32 h = hold(r);
         loaded |= 1u << r;
         dirty |= 1u << r;
+        written |= 1u << r;
         return h;
     }
     void write_back() {
@@ -332,7 +346,12 @@ struct compiler {
     // A branch back to the trace's start: the registers to memory, the guard, the first segment's
     // charge (leaving at its start where the budget is spent), and on at the trace's entry.
     void back_edge() {
-        write_back();
+        // Round in the head's state (its registers where it holds them, none dirty it does not
+        // hold dirty): no stores or loads.
+        bool keep = loop_keep && !(dirty & ~head_dirty);
+        for (u32 r = 0; keep && r < 32; ++r)
+            if ((head_loaded >> r & 1) && (host[r] != head_host[r] || !(loaded >> r & 1))) keep = false;
+        if (!keep) write_back();
         if (L.census) {
             a.ldr_off(T0, RS, L.rs_native, 8);
             back_census.push_back(a.pos());
@@ -341,10 +360,22 @@ struct compiler {
         }
         back_guards.push_back(a.pos());
         a.str_off(ZR, RS, 4096 * (1 + G_EVENT), 8);
+        if (keep) {
+            // The guard's fault (an event) goes on two instructions past it (the CI's on_guard,
+            // where the branch after the store says so): the registers to memory, and out at the
+            // loop's start.
+            const u32 over = a.b();
+            write_back();
+            a.mov_imm(T0, trace_start);
+            a.str_off(T0, CPU, L.pc, 8);
+            a.ret();
+            a.bind(over, a.pos());
+        }
         a.ldr_off(T0, RS, L.rs_budget, 8);
         back_charges.push_back(a.pos());
         a.subs_imm(T0, T0, 0);
         const u32 ok = a.b_cond(PL);
+        if (keep) write_back();
         a.mov_imm(T0, trace_start);
         a.str_off(T0, CPU, L.pc, 8);
         a.mov_imm(T0, L.exit_budget);
@@ -353,7 +384,7 @@ struct compiler {
         a.bind(ok, a.pos());
         a.str_off(T0, RS, L.rs_budget, 8);
         const u32 jump = a.b();
-        a.bind(jump, loop_label);
+        a.bind(jump, keep ? loop_label : loop_pre);
     }
     // One instruction; end_before where it has no emitter (or no room).
     result emit(u32 op, u64 cia, u32 index);
@@ -369,6 +400,7 @@ struct compiler {
         // helper writes there (rD of a load, an update form's rA) too.
         write_back();
         dirty = 0;
+        evicted = true; // a loop with a device access does not keep its registers
         for (u32 g = 0; g < 32; ++g) {
             if (host[g] == 0xff) continue;
             if (host[g] <= 8 || (!k.store && g == rd) || (k.update && g == ra)) {
@@ -1952,6 +1984,283 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         a.str_reg(T2, WIN, T1, 4);
         return result::done;
     }
+    // stvlx/stvrx (ppc_vmx.cpp): vS's bytes from its start to the end of the address's quadword
+    // (stvlx), or its last sh bytes (sh = ea & 15; none where 0) from the quadword's start (stvrx):
+    // as stores of 16, 8, 4, 2 and 1 bytes by the count's bits, never a byte outside them (no
+    // read-modify-write of another thread's bytes). All in one quadword: the first store faults
+    // where any would.
+    if (base == "stvlx" || base == "stvlxl" || base == "stvrx" || base == "stvrxl") {
+        if (!room({ra, rb})) return result::end_before;
+        uses_vec = true;
+        vbase();
+        access k{};
+        k.size = 16;
+        k.indexed = true;
+        effective(op, k);
+        a.and_imm(T2, T0, 15);
+        a.ldr_q(0, D1, vreg(d));
+        a.rev32_16b(0, 0); // its bytes in order
+        if (base[3] == 'r') {
+            // The count sh; the bytes from 16 - sh on to the front (a tbl by i + 16 - sh).
+            a.and_imm(T1, T1, ~15ull);
+            a.mov_imm(T3, 0x0706050403020100ull);
+            a.mov_imm(T4, 0x0f0e0d0c0b0a0908ull);
+            a.fmov_d_x(1, T3);
+            a.ins_d1(1, T4);
+            a.mov_imm(T3, 16);
+            a.sub(T3, T3, T2, false);
+            a.dup_16b_w(2, T3);
+            a.add_16b(1, 1, 2);
+            a.tbl_16b(0, 0, 1);
+        } else {
+            a.mov_imm(T3, 16);
+            a.sub(T2, T3, T2, false); // the count 16 - sh
+        }
+        a.add(T1, WIN, T1);
+        std::vector<u32> done;
+        a.tst_imm(T2, 16, false);
+        const u32 not16 = a.b_cond(EQ);
+        note_site(index);
+        a.str_q(0, T1, 0);
+        done.push_back(a.b());
+        a.bind(not16, a.pos());
+        a.fmov_x_d(T3, 0);
+        a.umov_d1(T4, 0);
+        for (u32 size : {8u, 4u, 2u, 1u}) {
+            a.tst_imm(T2, size, false);
+            const u32 skip = a.b_cond(EQ);
+            note_site(index);
+            a.str_off(T3, T1, 0, size);
+            if (size > 1) {
+                a.add_imm(T1, T1, size);
+                if (size == 8) a.mov(T3, T4);
+                else a.lsr_imm(T3, T3, 8 * size);
+            }
+            a.bind(skip, a.pos());
+        }
+        for (u32 at : done) a.bind(at, a.pos());
+        return result::done;
+    }
+    // vpkswss: words to halfwords with signed saturation, vA's then vB's (element i at lane i ^ 1);
+    // VSCR[SAT] where any narrowed value differs from its word.
+    if (base == "vpkswss") {
+        if (!L.vscr) return result::end_before;
+        uses_vec = true;
+        vbase();
+        a.ldr_q(0, D1, vreg(va));
+        a.ldr_q(1, D1, vreg(vb));
+        a.sqxtn_4h(2, 0);
+        a.sqxtn2_8h(2, 1);
+        a.sxtl_4s(3, 2);
+        a.sxtl2_4s(4, 2);
+        a.v3(buffer::V_CMEQ, 2, 3, 3, 0);
+        a.v3(buffer::V_CMEQ, 2, 4, 4, 1);
+        a.and_16b(3, 3, 4);
+        a.uminv_16b(3, 3);
+        a.fmov_w_s(T0, 3);
+        a.cmp_imm(T0, 0xff, false);
+        a.cset(T0, NE, false);
+        a.ldr_off(T1, CPU, L.vscr, 4);
+        a.orr(T1, T1, T0, false);
+        a.str_off(T1, CPU, L.vscr, 4);
+        a.rev32_8h(2, 2);
+        a.str_q(2, D1, vreg(d));
+        return result::done;
+    }
+    // stvehx: the halfword of vS the address names (element h at lane h ^ 1, as the words lie), at
+    // the address aligned to 2.
+    if (name == "stvehx") {
+        if (!room({ra, rb})) return result::end_before;
+        uses_vec = true;
+        vbase();
+        access k{};
+        k.size = 2;
+        k.indexed = true;
+        effective(op, k);
+        a.and_imm(T1, T1, ~1ull);
+        a.ubfm(T2, T0, 1, 3, false); // (ea >> 1) & 7
+        a.eor_imm(T2, T2, 1, false);
+        a.lsl_imm(T2, T2, 1, false);
+        add_const(T3, D1, vreg(d));
+        a.ldr_reg(T2, T3, T2, 2);
+        a.rev16(T2, T2);
+        note_site(index);
+        a.str_reg(T2, WIN, T1, 2);
+        return result::done;
+    }
+    // vupkd3d128 (ppc_vmx.cpp's unpack_d3d), its Direct3D type in IMM's high three bits: D3DCOLOR,
+    // NORMSHORT2/4 and FLOAT16_2/4 (the packed 10- and 20-bit formats are the interpreter's).
+    if (name == "vupkd3d128") {
+        const u32 type = ((op >> 16) & 31) >> 2;
+        if (type != 0 && type != 1 && type != 3 && type != 4 && type != 5) return result::end_before;
+        uses_vec = true;
+        vbase();
+        a.ldr_q(0, D1, vreg(vb));
+        // The two-field forms' words 2 and 3: 0 and 1.0f, under the fields (ext with [0, 1.0f]).
+        const auto two_fields = [&](u32 r) {
+            a.mov_imm(T0, 0x3f80000000000000ull);
+            a.fmov_d_x(6, T0);
+            a.ext_16b(r, r, 6, 8);
+        };
+        if (type == 0) {
+            // D3DCOLOR: word 3's bytes (16-23, 8-15, 0-7, 24-31) each the low byte of a word, | 1.0f.
+            a.mov_imm(T0, 0xFFFFFF0DFFFFFF0Eull);
+            a.mov_imm(T1, 0xFFFFFF0FFFFFFF0Cull);
+            a.fmov_d_x(1, T0);
+            a.ins_d1(1, T1);
+            a.tbl_16b(2, 0, 1);
+            a.fmov_4s_one(3);
+            a.orr_16b(3, 2, 3);
+        } else if (type == 1 || type == 4) {
+            // NORMSHORT: 3.0f's bits plus each halfword sign-extended (words 2 and 3's, high half
+            // first); -32768 a quiet NaN.
+            a.rev32_8h(1, 0);
+            a.sxtl2_4s(1, 1);
+            a.fmov_4s_imm(2, 0x08); // 3.0f
+            a.add_4s(3, 1, 2);
+            a.mov_imm(T0, 0xFFFF8000u);
+            a.dup_4s_w(4, T0);
+            a.v3(buffer::V_CMEQ, 2, 4, 1, 4);
+            a.mov_imm(T0, 0x7fc00000u);
+            a.dup_4s_w(5, T0);
+            a.bsl_16b(4, 5, 3);
+            if (type == 1) two_fields(4);
+            a.orr_16b(3, 4, 4);
+        } else {
+            // FLOAT16 (from_half, in integers): m = (h & 0x7fff) << 13; a normal's m + (112 << 23),
+            // an infinity's or NaN's that plus as much again, a denormal's (m + (113 << 23)) as a float
+            // less 2^-14 (exact); the sign over it.
+            a.rev32_8h(1, 0);
+            a.uxtl2_4s(1, 1);       // h
+            a.shl_4s(2, 1, 17);
+            a.ushr_4s(2, 2, 4);     // m
+            a.ushr_4s(3, 2, 23);    // the exponent field
+            a.ushr_4s(4, 1, 15);
+            a.shl_4s(4, 4, 31);     // the sign
+            a.movi_4s(5, 0x38, 24); // 112 << 23
+            a.add_4s(6, 2, 5);      // a normal's
+            a.movi_4s(7, 31, 0);
+            a.v3(buffer::V_CMEQ, 2, 7, 3, 7);
+            a.and_16b(7, 7, 5);
+            a.add_4s(6, 6, 7);      // an infinity's or NaN's
+            a.movi_4s(7, 0x80, 16); // 1 << 23
+            a.add_4s(1, 6, 7);
+            a.add_4s(5, 5, 7);      // 2^-14
+            a.fsub_4s(1, 1, 5);     // a denormal's
+            a.cmeq0_4s(3, 3);
+            a.bsl_16b(3, 1, 6);
+            a.orr_16b(3, 3, 4);
+            if (type == 3) two_fields(3);
+        }
+        a.str_q(3, D1, vreg(d));
+        return result::done;
+    }
+    // vpkd3d128 (ppc_vmx.cpp's pack_d3d, place_d3d), its Direct3D type in IMM's high three bits,
+    // its placement in IMM's low two (pack) and bits 6-7 (shift): D3DCOLOR, NORMSHORT2/4 and
+    // FLOAT16_2/4 (the packed 10- and 20-bit formats, and pack 0, are the interpreter's).
+    if (name == "vpkd3d128") {
+        const u32 imm = (op >> 16) & 31, type = imm >> 2, pack = imm & 3, shift = (op >> 6) & 3;
+        if ((type != 0 && type != 1 && type != 3 && type != 4 && type != 5) || pack == 0) return result::end_before;
+        uses_vec = true;
+        vbase();
+        a.ldr_q(0, D1, vreg(vb));
+        // The packed words into v2 (p: words 2 and 3, the rest 0).
+        if (type == 3 || type == 5) {
+            // FLOAT16 (to_half): fcvtn with the FPCR rounding toward zero (F16C's mode there); its
+            // NaNs, overflows and denormals are to_half's. Halves (s0, s1, s2, s3) to lanes
+            // (5, 4, 7, 6), or FLOAT16_2's two to (7, 6).
+            a.mrs_fpcr(T0);
+            a.orr_imm(T1, T0, 3ull << 22);
+            a.msr_fpcr(T1);
+            a.fcvtn_4h(2, 0);
+            a.msr_fpcr(T0);
+            a.rev32_8h(2, 2);
+            a.movi_4s(1, 0, 0);
+            a.ext_16b(2, 1, 2, type == 5 ? 8 : 4);
+        } else {
+            // The clamp (clamp_bias, x86's maxps then minps): m = f > lo ? f : lo, then m < hi ? m : hi
+            // (a NaN lo); each field the low bits of a lane, gathered by a tbl.
+            const bool color = type == 0;
+            a.mov_imm(T0, color ? 0x40400000u : 0x403f8001u);
+            a.dup_4s_w(1, T0);
+            a.mov_imm(T0, color ? 0x404000ffu : 0x40407fffu);
+            a.dup_4s_w(2, T0);
+            a.fcmgt_4s(3, 0, 1);
+            a.bsl_16b(3, 0, 1);
+            a.fcmgt_4s(4, 2, 3);
+            a.bsl_16b(4, 3, 2);
+            const u64 high = color ? 0x0C000408FFFFFFFFull : type == 4 ? 0x09080D0C01000504ull : 0x01000504FFFFFFFFull;
+            a.movn(T0, 0, 0);
+            a.mov_imm(T1, high);
+            a.fmov_d_x(1, T0);
+            a.ins_d1(1, T1);
+            a.tbl_16b(2, 4, 1);
+        }
+        // The placement: p's words 2 and 3 into vD's as Xenia's permutes put them.
+        a.ldr_q(3, D1, vreg(d));
+        if (pack == 1) a.ins_s_lane(3, 3 - shift, 2, 3);
+        else if (shift < 3) {
+            a.ins_s_lane(3, 2 - shift, 2, 2);
+            a.ins_s_lane(3, 3 - shift, 2, 3);
+        } else if (pack == 2) a.ins_s_lane(3, 0, 2, 3);
+        else a.ins_s_lane(3, 3, 2, 2);
+        a.str_q(3, D1, vreg(d));
+        return result::done;
+    }
+    // vrfin/vrfiz/vrfip/vrfim (fp1 of nearbyint, trunc, ceil, floor): each input's denormal a zero
+    // of its sign; no result is a denormal.
+    if (base == "vrfin" || base == "vrfiz" || base == "vrfip" || base == "vrfim") {
+        uses_vec = true;
+        vbase();
+        a.ldr_q(0, D1, vreg(vb));
+        a.mov_imm(T0, 0x7f800000u);
+        a.dup_4s_w(30, T0);
+        a.mov_imm(T0, 0x80000000u);
+        a.dup_4s_w(31, T0);
+        a.and_16b(29, 0, 30);
+        a.cmeq0_4s(29, 29);
+        a.and_16b(28, 0, 31);
+        a.bsl_16b(29, 28, 0);
+        const char m = base[4];
+        if (m == 'n') a.frintn_4s(2, 29);
+        else if (m == 'z') a.frintz_4s(2, 29);
+        else if (m == 'p') a.frintp_4s(2, 29);
+        else a.frintm_4s(2, 29);
+        a.str_q(2, D1, vreg(d));
+        return result::done;
+    }
+    // vmaxfp/vminfp (ppc_vmx.cpp's fmax_vmx, fmin_vmx), in non-Java mode: each input's denormal a
+    // zero of its sign; a NaN operand gives that NaN quieted, vA's first; +0 above -0 (the host's
+    // fmax and fmin, whose NaN choice differs, for the rest).
+    if (base == "vmaxfp" || base == "vminfp") {
+        uses_vec = true;
+        vbase();
+        a.ldr_q(0, D1, vreg(va));
+        a.ldr_q(1, D1, vreg(vb));
+        a.mov_imm(T0, 0x7f800000u);
+        a.dup_4s_w(30, T0);
+        a.mov_imm(T0, 0x80000000u);
+        a.dup_4s_w(31, T0);
+        for (u32 r : {0u, 1u}) {
+            a.and_16b(29, r, 30);
+            a.cmeq0_4s(29, 29);
+            a.and_16b(28, r, 31);
+            a.bsl_16b(29, 28, r);
+            a.orr_16b(r, 29, 29);
+        }
+        if (base == "vmaxfp") a.fmax_4s(2, 0, 1);
+        else a.fmin_4s(2, 0, 1);
+        // The NaN lanes: vB's quieted where vB is one, then vA's where vA is one.
+        a.movi_4s(5, 0x40, 16); // the quiet bit
+        a.fcmeq_4s(3, 1, 1);
+        a.orr_16b(4, 1, 5);
+        a.bsl_16b(3, 2, 4);
+        a.fcmeq_4s(2, 0, 0);
+        a.orr_16b(4, 0, 5);
+        a.bsl_16b(2, 3, 4);
+        a.str_q(2, D1, vreg(d));
+        return result::done;
+    }
     // vrlimi128: vB rotated left by z words, the words IMM selects (bit 3 word 0 ... bit 0 word 3)
     // put into vD.
     if (name == "vrlimi128") {
@@ -2082,9 +2391,34 @@ std::unique_ptr<native_block> compile(const layout &L, const std::vector<u32> &w
     return compile_trace(L, t, sf, ends_at_op);
 }
 
+// What a loop's dry pass found (compile_trace): the guest registers its code held and wrote, and
+// whether it had to evict one, or never went round.
+struct loop_plan {
+    u32 touched{}, written{};
+    bool evicted{}, closed_loop{};
+};
+
+std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool sf, u32 *ends_at_op, const loop_plan *keep,
+                                           loop_plan *dry);
+
 std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, bool sf, u32 *ends_at_op) {
     MIR_code_alloc *alloc = jsm::mir_code::allocator();
     if (!alloc || !L.ready || t.segments.empty() || t.segments[0].words.empty()) return nullptr;
+    // A loop: built once to learn its registers, then for real with them held across its back edges
+    // where they all fit in the pool (XBOX360_JIT_NO_LOOP_REGS=1: never).
+    static const bool no_loop_regs = std::getenv("XBOX360_JIT_NO_LOOP_REGS") != nullptr;
+    if (t.loops && !no_loop_regs) {
+        loop_plan plan;
+        compile_pass(L, t, sf, nullptr, nullptr, &plan);
+        if (plan.closed_loop && !plan.evicted && std::popcount(plan.touched) <= static_cast<int>(POOL_SIZE))
+            return compile_pass(L, t, sf, ends_at_op, &plan, nullptr);
+    }
+    return compile_pass(L, t, sf, ends_at_op, nullptr, nullptr);
+}
+
+std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool sf, u32 *ends_at_op, const loop_plan *keep,
+                                           loop_plan *dry) {
+    MIR_code_alloc *alloc = jsm::mir_code::allocator();
     compiler c(L, sf);
     buffer &a = c.a;
     // The entry: the block's one guard (no FP or VMX emitted yet: G0), then the CI's budget charge
@@ -2112,7 +2446,19 @@ std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, boo
     // The window: x21 arrives holding the CI's cell pointer.
     a.ldr_off(WIN, RS, L.rs_window, 8);
     c.trace_start = t.segments[0].ea;
-    c.loop_label = a.pos();
+    c.loop_pre = c.loop_label = a.pos();
+    if (keep) {
+        // The loop's registers loaded, those it writes dirty from here (written back wherever it
+        // leaves); its head past the loads.
+        for (u32 r = 0; r < 32; ++r)
+            if (keep->touched >> r & 1) c.R(r);
+        c.dirty = keep->written & keep->touched;
+        c.loop_keep = true;
+        c.head_loaded = c.loaded;
+        c.head_dirty = c.dirty;
+        std::memcpy(c.head_host, c.host, sizeof c.host);
+        c.loop_label = a.pos();
+    }
     std::vector<native_block::segment> segs;
     std::vector<std::pair<u32, u32>> seg_charges; // (position, segment)
     u32 n = 0;
@@ -2184,6 +2530,13 @@ std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, boo
             cia = sf ? cia + 4 : ((cia + 4) & 0xffffffffull);
             if (r == compiler::result::follow) break;
         }
+    }
+    if (dry) {
+        dry->touched = c.touched;
+        dry->written = c.written;
+        dry->evicted = c.evicted;
+        dry->closed_loop = !c.back_guards.empty();
+        return nullptr;
     }
     if (n == 0) return nullptr;
     if (!closed) {

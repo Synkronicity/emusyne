@@ -312,6 +312,40 @@ struct buffer {
     void ins_s3(u32 vd, u32 wn) { put(0x4E1C1C00u | wn << 5 | vd); }
     // ins vd.d[1], xn.
     void ins_d1(u32 vd, u32 xn) { put(0x4E181C00u | xn << 5 | vd); }
+    // ins vd.s[di], vn.s[si].
+    void ins_s_lane(u32 vd, u32 di, u32 vn, u32 si) { put(0x6E000400u | ((di & 3) << 3 | 4) << 16 | (si & 3) << 13 | vn << 5 | vd); }
+    // Word lanes shifted by an immediate: left (0-31), right logical or arithmetic (1-32).
+    void shl_4s(u32 vd, u32 vn, u32 sh) { put(0x4F005400u | (32 + sh) << 16 | vn << 5 | vd); }
+    void ushr_4s(u32 vd, u32 vn, u32 sh) { put(0x6F000400u | (64 - sh) << 16 | vn << 5 | vd); }
+    void sshr_4s(u32 vd, u32 vn, u32 sh) { put(0x4F000400u | (64 - sh) << 16 | vn << 5 | vd); }
+    // movi vd.4s, #imm8, lsl #shift (0, 8, 16, 24).
+    void movi_4s(u32 vd, u32 imm8, u32 shift) {
+        put(0x4F000400u | (imm8 >> 5 & 7) << 16 | (shift / 8 * 2) << 12 | (imm8 & 31) << 5 | vd);
+    }
+    // fmov vd.4s, #imm8 (the FP immediate's encoding: 0x70 1.0, 0x08 3.0).
+    void fmov_4s_imm(u32 vd, u32 imm8) { put(0x4F00F400u | (imm8 >> 5 & 7) << 16 | (imm8 & 31) << 5 | vd); }
+    // Widen without sign: the high half's halfwords to words.
+    void uxtl2_4s(u32 vd, u32 vn) { put(0x6F10A400u | vn << 5 | vd); }
+    // Bytes swapped within each halfword.
+    void rev16_16b(u32 vd, u32 vn) { put(0x4E201800u | vn << 5 | vd); }
+    // Singles to halves (the FPCR's rounding), into the low half.
+    void fcvtn_4h(u32 vd, u32 vn) { put(0x0E216800u | vn << 5 | vd); }
+    // Round to integral: to nearest (ties even), toward -inf, +inf, zero.
+    void frintn_4s(u32 vd, u32 vn) { put(0x4E218800u | vn << 5 | vd); }
+    void frintm_4s(u32 vd, u32 vn) { put(0x4E219800u | vn << 5 | vd); }
+    void frintp_4s(u32 vd, u32 vn) { put(0x4EA18800u | vn << 5 | vd); }
+    void frintz_4s(u32 vd, u32 vn) { put(0x4EA19800u | vn << 5 | vd); }
+    // mrs xt, fpcr; msr fpcr, xt.
+    void mrs_fpcr(u32 xt) { put(0xD53B4400u | xt); }
+    void msr_fpcr(u32 xt) { put(0xD51B4400u | xt); }
+    // umov xd, vn.d[1].
+    void umov_d1(u32 xd, u32 vn) { put(0x4E183C00u | vn << 5 | xd); }
+    // Narrow words to halfwords with signed saturation, into the low half (or, 2, the high half).
+    void sqxtn_4h(u32 vd, u32 vn) { put(0x0E614800u | vn << 5 | vd); }
+    void sqxtn2_8h(u32 vd, u32 vn) { put(0x4E614800u | vn << 5 | vd); }
+    // Single-precision max and min (a NaN operand gives a NaN).
+    void fmax_4s(u32 vd, u32 vn, u32 vm) { put(0x4E20F400u | vm << 16 | vn << 5 | vd); }
+    void fmin_4s(u32 vd, u32 vn, u32 vm) { put(0x4EA0F400u | vm << 16 | vn << 5 | vd); }
 
     // ---- Branches; offsets in instructions, patched when the target is known ----
     u32 b(i32 off = 0) { put(0x14000000u | (static_cast<u32>(off) & 0x3ffffff)); return pos() - 1; }

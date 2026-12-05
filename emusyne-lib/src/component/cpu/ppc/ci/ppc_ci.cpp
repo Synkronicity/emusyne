@@ -989,15 +989,18 @@ bool fp_off(const core &c) { return !(c.regs.msr & MSR_FP) || (c.regs.fpscr & 7)
 bool vec_off(const core &c) { return !(c.regs.msr & MSR_VEC) || !(c.regs.vscr & (1u << 16)); }
 
 // A store to an armed guard page of one of the thread's off contexts: a block's first instruction,
-// nothing run (the pc is already the block's, stored by whatever dispatched to it). The run state
-// leaves with a guard exit, at a `ret` (x30 is still the loop's).
+// nothing run (the pc is already the block's, stored by whatever dispatched to it), or a loop's
+// back edge, its registers written back. The run state leaves with a guard exit, at a `ret` (x30 is
+// still the loop's). A back edge whose loop holds its registers in host registers has a branch
+// right after its guard, past the code that writes them back and leaves: that code instead.
 bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
     auto *rs = reinterpret_cast<run_state *>(context.gpr[22]);
     const u64 base = reinterpret_cast<u64>(rs);
     if (address < base + 4096 || address >= base + 5 * 4096) return false;
     // G0: an event (a kick armed it); G1-G3: FP's or VMX's fast path not allowed.
     rs->exit = address < base + 2 * 4096 ? exit_kind::event : exit_kind::guard;
-    context.pc = reinterpret_cast<u64>(jit::ret_stub());
+    const u32 next = *reinterpret_cast<const u32 *>(context.pc + 4);
+    context.pc = (next & 0xFC000000u) == 0x14000000u ? context.pc + 8 : reinterpret_cast<u64>(jit::ret_stub());
     return true;
 }
 
