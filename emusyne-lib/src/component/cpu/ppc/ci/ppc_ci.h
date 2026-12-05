@@ -251,6 +251,14 @@ struct engine {
     void enqueue(core &c, block *b, u64 store_key);
     void adopt();
     void note_compiled(block *b, std::unique_ptr<jit::native_block> nb, u32 ended_at);
+    // Hard links (rule 6): a native block's slots linked to their targets' native code where it
+    // exists, else waiting for it (by the target's store key); and the slots waiting for b, linked.
+    // By the target's page (a page's go with it at once), then its store key.
+    std::unordered_map<u32, std::unordered_map<u64, std::vector<std::pair<jit::native_block *, u32>>>> pending_links;
+    void link_native(block *b);
+  public:
+    u64 links_made{};
+  private:
     bool native_fault(u32 linear, bool write, bool outside, const u64 *gprs, u64 pc);
     // A chain entered with x22 the run-state context the core's state wants (section 3).
     void enter(core &c, run_state &home, handler h, const cell *cells);

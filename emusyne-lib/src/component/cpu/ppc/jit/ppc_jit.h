@@ -22,7 +22,7 @@ inline bool live_time_base{};
 
 // Where things live, filled in once from a real core and the CI's run state.
 struct layout {
-    u32 gpr{}, pc{}, lr{}, ctr{}, msr{}, crf{}, xer{}, shared{}, tb{}, fpr{}, fpscr{}, vr{};
+    u32 gpr{}, pc{}, lr{}, ctr{}, msr{}, crf{}, xer{}, shared{}, tb{}, fpr{}, fpscr{}, vr{}, vscr{};
     // The reservation, and the SPRs without side effects (0: none).
     u32 reserve_ea{}, reserve_value{}, reserved{};
     u32 dsisr{}, dar{}, dec{}, srr0{}, srr1{}, sprg{}, pvr{}, hsprg{}, hsrr0{}, hsrr1{};
@@ -127,6 +127,15 @@ struct native_block {
     u64 executions{};
     guard page{};
     std::vector<site> sites;
+    // Hard links (rule 6): each static exit to a block in its own page, a `b` slot (an instruction
+    // index into the code) that branches to the dispatch after it until linked to the target's
+    // native entry; the target's address and RAM offset.
+    struct link {
+        u32 offset{};
+        u64 ea{};
+        u32 physical{};
+    };
+    std::vector<link> links;
     // The code: in the code pool, behind a 16-byte header (the guest address, this record).
     u8 *code{};
     u32 code_bytes{};
@@ -154,6 +163,10 @@ bool code_pool_ready();
 void pool_counts(u64 &reused, u64 &freed);
 // A `ret` in the code pool: where a guard fault resumes (x30 is still the run loop's).
 void *ret_stub();
+// Native code can be patched in place (the pool writable as it is executable: EL1's).
+bool can_link();
+// A link slot of b made a branch to the target's native code (false where out of a branch's reach).
+bool link(native_block &b, u32 offset, const u8 *target);
 // The native block whose code holds host address pc, from a header search (the caller keeps the
 // blocks; this only reads the header in front of a code start it knows).
 inline native_block *owner_of_code(u8 *code) { return *reinterpret_cast<native_block **>(code - 8); }

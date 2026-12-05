@@ -130,6 +130,7 @@ struct core final : jsm_system {
     // Every thread started and no debug switch that needs the fixed interleaving.
     bool threads_may_split() const;
     bool free_allowed{true};
+    bool timing_forced{};
     void run_parallel(u64 slice, const std::array<bool, 6> &runs);
     // Free running: real time with each thread on a host thread (a vCPU) of its own, no barrier
     // (X360_PPC_CI_DESIGN.md sections 9 and 15). Thread 0 runs on the machine's own thread between

@@ -372,6 +372,7 @@ bool prepare_x360_machine() {
     g_jit_guards.attach = &attach_guards;
     g_jit_guards.protect = [](unsigned index) { return protect_guard(index); };
     g_jit_guards.unprotect = [](unsigned index) { unprotect_guard(index); };
+    g_jit_guards.code_writable = true;
     prepare_workers();
     return true;
 }

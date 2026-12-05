@@ -195,6 +195,16 @@ struct buffer {
     void fmov_x_d(u32 xd, u32 dn) { put(0x9E660000u | dn << 5 | xd); }
     void fmov_s_w(u32 sd, u32 wn) { put(0x1E270000u | wn << 5 | sd); }
     void fmov_w_s(u32 wd, u32 sn) { put(0x1E260000u | sn << 5 | wd); }
+    // A three-register vector op of the 128-bit form, its element size (0 b, 1 h, 2 s, 3 d) in
+    // bits 22-23: enc one of the V3 constants below.
+    void v3(u32 enc, u32 size, u32 vd, u32 vn, u32 vm) { put(enc | size << 22 | vm << 16 | vn << 5 | vd); }
+    static constexpr u32 V_ADD = 0x4E208400u, V_SUB = 0x6E208400u, V_UQADD = 0x6E200C00u, V_SQADD = 0x4E200C00u,
+                         V_UQSUB = 0x6E202C00u, V_SQSUB = 0x4E202C00u, V_UMAX = 0x6E206400u, V_SMAX = 0x4E206400u,
+                         V_UMIN = 0x6E206C00u, V_SMIN = 0x4E206C00u, V_URHADD = 0x6E201400u, V_SRHADD = 0x4E201400u,
+                         V_CMEQ = 0x6E208C00u, V_CMHI = 0x6E203400u, V_CMGT = 0x4E203400u;
+    // The smallest byte of a 16-byte vector into the low byte of vd (the rest zero).
+    void uminv_16b(u32 vd, u32 vn) { put(0x6E31A800u | vn << 5 | vd); }
+    void umaxv_16b(u32 vd, u32 vn) { put(0x6E30A800u | vn << 5 | vd); }
     void fmov_d_one(u32 dd) { put(0x1E601000u | 0x70u << 13 | dd); } // fmov dd, #1.0
     void fadd(u32 dd, u32 dn, u32 dm) { put(0x1E602800u | dm << 16 | dn << 5 | dd); }
     void fsub(u32 dd, u32 dn, u32 dm) { put(0x1E603800u | dm << 16 | dn << 5 | dd); }
@@ -233,10 +243,32 @@ struct buffer {
     void dup_4s_lane(u32 vd, u32 vn, u32 index) { put(0x4E000400u | (((index & 3) << 3) | 4) << 16 | vn << 5 | vd); }
     void dup_4s_w(u32 vd, u32 wn) { put(0x4E040C00u | wn << 5 | vd); }
     void dup_16b_w(u32 vd, u32 wn) { put(0x4E010C00u | wn << 5 | vd); }
+    void dup_8h_w(u32 vd, u32 wn) { put(0x4E020C00u | wn << 5 | vd); }
+    void dup_8h_lane(u32 vd, u32 vn, u32 index) { put(0x4E000400u | (((index & 7) << 2) | 2) << 16 | vn << 5 | vd); }
+    void dup_16b_lane(u32 vd, u32 vn, u32 index) { put(0x4E000400u | (((index & 15) << 1) | 1) << 16 | vn << 5 | vd); }
+    // Halfwords swapped within each word.
+    void rev32_8h(u32 vd, u32 vn) { put(0x6E600800u | vn << 5 | vd); }
+    // Widen with sign: the low (or, 2, high) half's elements to twice their size.
+    void sxtl_4s(u32 vd, u32 vn) { put(0x0F10A400u | vn << 5 | vd); }
+    void sxtl2_4s(u32 vd, u32 vn) { put(0x4F10A400u | vn << 5 | vd); }
+    void sxtl_8h(u32 vd, u32 vn) { put(0x0F08A400u | vn << 5 | vd); }
+    void sxtl2_8h(u32 vd, u32 vn) { put(0x4F08A400u | vn << 5 | vd); }
+    // Narrow (the low half of each element) into the low half of vd (xtn) or its high half (xtn2).
+    void xtn_4h(u32 vd, u32 vn) { put(0x0E612800u | vn << 5 | vd); }
+    void xtn2_8h(u32 vd, u32 vn) { put(0x4E612800u | vn << 5 | vd); }
+    void xtn_8b(u32 vd, u32 vn) { put(0x0E212800u | vn << 5 | vd); }
+    void xtn2_16b(u32 vd, u32 vn) { put(0x4E212800u | vn << 5 | vd); }
     // ext vd.16b, vn.16b, vm.16b, #bytes: (vm:vn) shifted right by `bytes`.
     void ext_16b(u32 vd, u32 vn, u32 vm, u32 bytes) { put(0x6E000000u | vm << 16 | (bytes & 15) << 11 | vn << 5 | vd); }
     // Single-precision lanes.
     void fadd_4s(u32 vd, u32 vn, u32 vm) { put(0x4E20D400u | vm << 16 | vn << 5 | vd); }
+    void fdiv_4s(u32 vd, u32 vn, u32 vm) { put(0x6E20FC00u | vm << 16 | vn << 5 | vd); }
+    void fcmeq_4s(u32 vd, u32 vn, u32 vm) { put(0x4E20E400u | vm << 16 | vn << 5 | vd); }
+    void fcmge_4s(u32 vd, u32 vn, u32 vm) { put(0x6E20E400u | vm << 16 | vn << 5 | vd); }
+    void fcmgt_4s(u32 vd, u32 vn, u32 vm) { put(0x6EA0E400u | vm << 16 | vn << 5 | vd); }
+    void fsqrt_4s(u32 vd, u32 vn) { put(0x6EA1F800u | vn << 5 | vd); }
+    // Every lane 1.0f.
+    void fmov_4s_one(u32 vd) { put(0x4F03F600u | vd); }
     void fsub_4s(u32 vd, u32 vn, u32 vm) { put(0x4EA0D400u | vm << 16 | vn << 5 | vd); }
     void fmul_4s(u32 vd, u32 vn, u32 vm) { put(0x6E20DC00u | vm << 16 | vn << 5 | vd); }
     void faddp_4s(u32 vd, u32 vn, u32 vm) { put(0x6E20D400u | vm << 16 | vn << 5 | vd); }

@@ -282,6 +282,10 @@ void core::reset() {
         threads_allowed = threaded_env && std::strcmp(threaded_env, "0") != 0;
         free_allowed = !threaded_env || std::strcmp(threaded_env, "0") != 0;
     }
+    // XBOX360_TIMING and XBOX360_STATE_HASH choose the clock over the "Timing" option (applied at
+    // power-on after this): before 2026-12-04 the option won, so runs asked for the fixed clock ran
+    // real time from frame 0.
+    timing_forced = test_env("XBOX360_TIMING") || test_env("XBOX360_STATE_HASH");
     if (const char *timing = test_env("XBOX360_TIMING")) real_time = std::strcmp(timing, "fixed") != 0;
     if (test_env("XBOX360_STATE_HASH") && real_time) {
         std::fprintf(stderr, "[xbox360] XBOX360_STATE_HASH: the fixed clock (state hashes compare only on it)\n");
@@ -1830,6 +1834,7 @@ bool core::populate_hardware_session(emulation_session &session, u64 root_device
 // The settings options, applied at power-on (core::reset) and when changed before the first frame.
 void core::option_changed(const char *key, i32 value) {
     if (!std::strcmp(key, "xbox360_timing")) {
+        if (timing_forced) return;
         const bool wanted = value == 1;
         if (wanted != real_time) {
             if (!wanted) free_stop();

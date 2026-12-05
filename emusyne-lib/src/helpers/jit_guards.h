@@ -23,5 +23,8 @@ struct jit_guards {
     // A machine's threads keep their own timers (each vCPU's virtual timer, for its decrementer):
     // the host's timer handler arms the event pages too, so a thread in native code takes it.
     bool timer_events{};
+    // The host's code pool stays writable while executable (EL1's ordinary RW pool): native code
+    // may be patched in place (hard links).
+    bool code_writable{};
 };
 inline jit_guards g_jit_guards{};

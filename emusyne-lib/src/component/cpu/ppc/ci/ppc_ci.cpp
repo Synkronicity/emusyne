@@ -1071,7 +1071,29 @@ void engine::note_compiled(block *b, std::unique_ptr<jit::native_block> nb, u32 
         ++stats.native_blocks;
         stats.native_instructions_compiled += nb->n;
         b->native = std::move(nb);
+        link_native(b);
     } else ++stats.native_refused;
+}
+
+void engine::link_native(block *b) {
+    jit::native_block &nb = *b->native;
+    const auto key_of = [](u64 ea, u32 physical, bool sf) {
+        return (static_cast<u64>(static_cast<u32>(ea)) << 32) | physical | (sf ? 1ull << 31 : 0);
+    };
+    for (const auto &l : nb.links) {
+        const u64 key = key_of(l.ea, l.physical, b->sf);
+        if (auto f = blocks.find(key); f != blocks.end() && f->second->native) {
+            links_made += jit::link(nb, l.offset, f->second->native->code);
+        } else {
+            pending_links[l.physical >> 12][key].emplace_back(&nb, l.offset);
+        }
+    }
+    if (auto page = pending_links.find(b->physical >> 12); page != pending_links.end()) {
+        if (auto p = page->second.find(key_of(b->ea, b->physical, b->sf)); p != page->second.end()) {
+            for (const auto &[from, offset] : p->second) links_made += jit::link(*from, offset, nb.code);
+            page->second.erase(p);
+        }
+    }
 }
 
 void engine::run_ci_once(core &c, run_state &rs, block *b) {
@@ -1290,6 +1312,8 @@ u64 engine::run(core &c, u64 budget) {
         L.crf = at(&c.regs.crf[0]), L.xer = at(&c.regs.xer), L.shared = at(&c.shared);
         L.tb = static_cast<u32>(reinterpret_cast<const u8 *>(&c.shared->tb) - reinterpret_cast<const u8 *>(c.shared));
         L.fpr = at(&c.regs.fpr[0]), L.fpscr = at(&c.regs.fpscr), L.vr = at(&c.regs.vr[0]);
+        L.vscr = at(&c.regs.vscr);
+        if (L.vscr % 4 || L.vscr >= 16384) L.vscr = 0;
         L.reserve_ea = at(&c.regs.reserve_ea), L.reserve_value = at(&c.regs.reserve_value), L.reserved = at(&c.regs.reserved);
         L.dsisr = at(&c.regs.dsisr), L.dar = at(&c.regs.dar), L.dec = at(&c.regs.dec), L.srr0 = at(&c.regs.srr0);
         L.srr1 = at(&c.regs.srr1), L.sprg = at(&c.regs.sprg[0]), L.pvr = at(&c.pvr), L.hsprg = at(&c.regs.hsprg[0]);
@@ -1507,6 +1531,8 @@ void engine::invalidate_page(u32 physical_page) {
             if (m.invalidate_code) m.invalidate_code(m.opaque, page);
         }
     }
+    // Links waiting for a block in this page: their sources are in it too (links stay in a page).
+    pending_links.erase(physical_page);
     auto found = by_page.find(physical_page);
     if (found == by_page.end()) return;
     for (block *b : found->second) {
@@ -1525,6 +1551,7 @@ void engine::invalidate_page(u32 physical_page) {
 
 void engine::invalidate_all() {
     const std::lock_guard held(lock);
+    pending_links.clear();
     for (auto &[key, b] : blocks) graveyard.push_back(std::move(b));
     blocks.clear();
     by_cells.clear();
@@ -1708,6 +1735,9 @@ void engine::print_stats() const {
                  static_cast<unsigned long long>(s.context_entries[2]), static_cast<unsigned long long>(s.context_entries[3]));
     u64 reused = 0, freed = 0;
     jit::pool_counts(reused, freed);
+    size_t waiting = 0;
+    for (const auto &[page, keys] : pending_links) waiting += keys.size();
+    std::fprintf(stderr, "[ppc-jit] hard links made %llu, waiting %zu\n", static_cast<unsigned long long>(links_made), waiting);
     std::fprintf(stderr, "[ppc-jit] code memory: blocks freed %llu, allocations reused %llu\n",
                  static_cast<unsigned long long>(freed), static_cast<unsigned long long>(reused));
     std::fprintf(stderr, "[ppc-jit] native code stopped before:");

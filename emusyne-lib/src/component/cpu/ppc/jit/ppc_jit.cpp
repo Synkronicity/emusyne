@@ -9,6 +9,7 @@
 #include <string_view>
 
 #include "a64.h"
+#include "helpers/jit_guards.h"
 #include "helpers/report_unmodelled.h"
 #include "component/cpu/ppc/ppc.h"
 #include "helpers/mir_code_allocator.h"
@@ -119,6 +120,11 @@ struct compiler {
     // (its label: the trace's entry, past its charge); the back edges' charges and guard stores
     // (patched with the first segment's count and the trace's guard).
     u32 seg{};
+    // Links (rule 6): allowed in this segment; its page by address and in RAM; the slots so far.
+    bool link_ok{};
+    u64 seg_page{};
+    u32 seg_physical_page{};
+    std::vector<native_block::link> links;
     bool has_follow{}, loop_back{};
     u64 follow_ea{}, trace_start{};
     u32 loop_label{};
@@ -226,7 +232,15 @@ struct compiler {
         a.ldr_off(T1, CPU, L.xer, 4);
         a.orr(T0, T0, T1, false, 1, 31); // | xer >> 31
         a.str_off(T0, CPU, L.crf + field, 1);
+        // Native flags (rule 1): none of the above sets NZCV, so it still holds the compare. Where
+        // this is the last thing an instruction emits, a bc right after it on this field's LT, GT
+        // or EQ takes its condition from the flags instead of the CR byte.
+        flags_field = static_cast<i32>(field), flags_lt = lt, flags_gt = gt, flags_pos = a.pos();
     }
+    // The compare's field the flags still hold at an instruction's start (-1: none).
+    i32 flags_field{-1}, pending_flags{-1};
+    cond flags_lt{LT}, flags_gt{GT};
+    u32 flags_pos{};
     // Rc=1: CR0 from the result, in the mode's width.
     void record(u32 v) {
         a.cmp_imm(v, 0, sf);
@@ -251,6 +265,10 @@ struct compiler {
             a.ret();
             a.bind(ok, a.pos());
         }
+        dispatch_tail();
+    }
+    // The aperture's slot for the pc in D0, its P's [P-16] and [P-8] into x21 and x16, and on.
+    void dispatch_tail() {
         a.ldr_off(D1, RS, L.rs_aperture, 8);
         a.uxtw(D0, D0);
         a.add(D1, D1, D0, true, 1);
@@ -258,8 +276,20 @@ struct compiler {
         a.ldp(WIN, D0, D1, -16);
         a.br(D0);
     }
+    // A static exit. To a block in the segment's own page (only a block's, or a trace's first
+    // segment: the target is then the same code in every context, and goes with this block when
+    // the page is invalidated), a link slot first (rule 6): a `b` to the dispatch right after it
+    // until the engine links it to the target's native entry, which takes its own guard and charge.
     void dispatch(u64 target) {
         a.mov_imm(D0, target);
+        if (link_ok && (target >> 12) == seg_page) {
+            a.str_off(D0, CPU, L.pc, 8);
+            const u32 slot = a.b();
+            a.bind(slot, a.pos());
+            links.push_back({slot, target, (seg_physical_page << 12) | static_cast<u32>(target & 0xfff)});
+            dispatch_tail();
+            return;
+        }
         dispatch_reg(false);
     }
 
@@ -385,6 +415,12 @@ struct compiler {
     }
 };
 
+// XBOX360_JIT_NO_FLAGS: a bc always reads its CR bit from memory (to bisect the flags' reuse).
+bool no_flag_fusion() {
+    static const bool off = std::getenv("XBOX360_JIT_NO_FLAGS") != nullptr;
+    return off;
+}
+
 // XBOX360_JIT_SKIP=name,name,...: native code stops before those instructions (to bisect an
 // emitter against the CI).
 bool skipped(std::string_view name) {
@@ -396,6 +432,8 @@ bool skipped(std::string_view name) {
 }
 
 compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
+    pending_flags = flags_field >= 0 && a.pos() == flags_pos && !no_flag_fusion() ? flags_field : -1;
+    flags_field = -1;
     const op_entry *e = PPC::decode(op);
     if (!e) return result::end_before;
     const std::string_view name = e->name;
@@ -1078,7 +1116,12 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
             a.cmp_imm(T1, 0, sf);
             a.cset(T0, (bo & 2) ? EQ : NE);
         }
-        if (!cond_always) {
+        if (!cond_always && !use_ctr && pending_flags == static_cast<i32>(bi >> 2) && (bi & 3) != 3) {
+            // The compare's flags, still in NZCV (cr_from_flags): one cset, no CR byte read.
+            cond c = (bi & 3) == 0 ? flags_lt : (bi & 3) == 1 ? flags_gt : EQ;
+            if (!cond_set) c = invert(c);
+            a.cset(T0, c);
+        } else if (!cond_always) {
             a.ldr_off(T1, CPU, L.crf + (bi >> 2), 1);
             a.lsr_imm(T1, T1, 3 - (bi & 3), false);
             a.and_imm(T1, T1, 1, false);
@@ -1385,6 +1428,69 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         a.str_q(0, D1, vreg(d));
         return result::done;
     }
+    // Element-wise integer ops (rule 2): one NEON op each. The bytes of a VR lie each word
+    // reversed, which an element-wise op does not see. A saturating one also sets VSCR[SAT] where
+    // any element saturated: the wrapping result beside it, compared, without a branch.
+    if (!v128) {
+        struct vop { const char *name; u32 enc, size, wrap; };
+        static constexpr vop ops[] = {
+            {"vaddubm", buffer::V_ADD, 0, 0}, {"vadduhm", buffer::V_ADD, 1, 0},
+            {"vsububm", buffer::V_SUB, 0, 0}, {"vsubuhm", buffer::V_SUB, 1, 0}, {"vsubuwm", buffer::V_SUB, 2, 0},
+            {"vaddubs", buffer::V_UQADD, 0, buffer::V_ADD}, {"vadduhs", buffer::V_UQADD, 1, buffer::V_ADD},
+            {"vadduws", buffer::V_UQADD, 2, buffer::V_ADD}, {"vaddsbs", buffer::V_SQADD, 0, buffer::V_ADD},
+            {"vaddshs", buffer::V_SQADD, 1, buffer::V_ADD}, {"vaddsws", buffer::V_SQADD, 2, buffer::V_ADD},
+            {"vsububs", buffer::V_UQSUB, 0, buffer::V_SUB}, {"vsubuhs", buffer::V_UQSUB, 1, buffer::V_SUB},
+            {"vsubuws", buffer::V_UQSUB, 2, buffer::V_SUB}, {"vsubsbs", buffer::V_SQSUB, 0, buffer::V_SUB},
+            {"vsubshs", buffer::V_SQSUB, 1, buffer::V_SUB}, {"vsubsws", buffer::V_SQSUB, 2, buffer::V_SUB},
+            {"vmaxub", buffer::V_UMAX, 0, 0}, {"vmaxuh", buffer::V_UMAX, 1, 0}, {"vmaxsb", buffer::V_SMAX, 0, 0},
+            {"vmaxsh", buffer::V_SMAX, 1, 0}, {"vminub", buffer::V_UMIN, 0, 0}, {"vminuh", buffer::V_UMIN, 1, 0},
+            {"vminsb", buffer::V_SMIN, 0, 0}, {"vminsh", buffer::V_SMIN, 1, 0},
+            {"vavgub", buffer::V_URHADD, 0, 0}, {"vavguh", buffer::V_URHADD, 1, 0}, {"vavguw", buffer::V_URHADD, 2, 0},
+            {"vavgsb", buffer::V_SRHADD, 0, 0}, {"vavgsh", buffer::V_SRHADD, 1, 0}, {"vavgsw", buffer::V_SRHADD, 2, 0},
+            {"vcmpequb", buffer::V_CMEQ, 0, 0}, {"vcmpequh", buffer::V_CMEQ, 1, 0}, {"vcmpequw", buffer::V_CMEQ, 2, 0},
+            {"vcmpgtub", buffer::V_CMHI, 0, 0}, {"vcmpgtuh", buffer::V_CMHI, 1, 0}, {"vcmpgtuw", buffer::V_CMHI, 2, 0},
+            {"vcmpgtsb", buffer::V_CMGT, 0, 0}, {"vcmpgtsh", buffer::V_CMGT, 1, 0}, {"vcmpgtsw", buffer::V_CMGT, 2, 0},
+        };
+        for (const vop &o : ops) {
+            if (name != o.name) continue;
+            if (o.wrap && !L.vscr) return result::end_before;
+            uses_vec = true;
+            vbase();
+            a.ldr_q(0, D1, vreg(va));
+            a.ldr_q(1, D1, vreg(vb));
+            a.v3(o.enc, o.size, 2, 0, 1);
+            a.str_q(2, D1, vreg(d));
+            // A compare's record form (Rc, 0x400: the decoder names it alike): CR6 from the
+            // result, 8 where every element is true, 2 where none is (record_cr6).
+            if (o.enc == buffer::V_CMEQ || o.enc == buffer::V_CMHI || o.enc == buffer::V_CMGT) {
+                if (op & 0x400) {
+                    a.uminv_16b(3, 2);
+                    a.fmov_w_s(T0, 3);
+                    a.cmp_imm(T0, 0xff, false);
+                    a.cset(T0, EQ, false);
+                    a.umaxv_16b(3, 2);
+                    a.fmov_w_s(T1, 3);
+                    a.cmp_imm(T1, 0, false);
+                    a.cset(T1, EQ, false);
+                    a.lsl_imm(T0, T0, 3, false);
+                    a.orr(T0, T0, T1, false, 0, 1);
+                    a.str_off(T0, CPU, L.crf + 6, 1);
+                }
+            }
+            if (o.wrap) {
+                a.v3(o.wrap, o.size, 3, 0, 1);
+                a.v3(buffer::V_CMEQ, o.size, 3, 2, 3);
+                a.uminv_16b(3, 3);
+                a.fmov_w_s(T0, 3);
+                a.cmp_imm(T0, 0xff, false);
+                a.cset(T0, NE, false);
+                a.ldr_off(T1, CPU, L.vscr, 4);
+                a.orr(T1, T1, T0, false);
+                a.str_off(T1, CPU, L.vscr, 4);
+            }
+            return result::done;
+        }
+    }
     if (base == "vand" || base == "vandc" || base == "vor" || base == "vnor" || base == "vxor") {
         uses_vec = true;
         vbase();
@@ -1409,6 +1515,103 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         return result::done;
     }
     // vspltisw: SIMM (the same field, sign-extended) in every word.
+    // Float compares (fcmp: each input flushed in non-Java mode; NaN compares false), with the
+    // record form's CR6.
+    if (!v128 && (name == "vcmpeqfp" || name == "vcmpgefp" || name == "vcmpgtfp")) {
+        uses_vec = true;
+        vbase();
+        a.mov_imm(T0, 0x7f800000u);
+        a.dup_4s_w(30, T0);
+        a.mov_imm(T0, 0x80000000u);
+        a.dup_4s_w(31, T0);
+        for (u32 r = 0; r < 2; ++r) {
+            a.ldr_q(r, D1, vreg(r == 0 ? va : vb));
+            a.and_16b(29, r, 30);
+            a.cmeq0_4s(29, 29);
+            a.and_16b(28, r, 31);
+            a.bsl_16b(29, 28, r);
+            a.orr_16b(r, 29, 29);
+        }
+        if (name == "vcmpeqfp") a.fcmeq_4s(2, 0, 1);
+        else if (name == "vcmpgefp") a.fcmge_4s(2, 0, 1);
+        else a.fcmgt_4s(2, 0, 1);
+        a.str_q(2, D1, vreg(d));
+        if (op & 0x400) {
+            a.uminv_16b(3, 2);
+            a.fmov_w_s(T0, 3);
+            a.cmp_imm(T0, 0xff, false);
+            a.cset(T0, EQ, false);
+            a.umaxv_16b(3, 2);
+            a.fmov_w_s(T1, 3);
+            a.cmp_imm(T1, 0, false);
+            a.cset(T1, EQ, false);
+            a.lsl_imm(T0, T0, 3, false);
+            a.orr(T0, T0, T1, false, 0, 1);
+            a.str_off(T0, CPU, L.crf + 6, 1);
+        }
+        return result::done;
+    }
+    // Element-order ops (rule 2). A VR's halfword element i is NEON lane i ^ 1 and byte element i
+    // lane i ^ 3 (each word's bytes reversed): rev32 turns the storage into element order and back.
+    if (!v128) {
+        if (name == "vupkhsh" || name == "vupklsh" || name == "vupkhsb" || name == "vupklsb") {
+            uses_vec = true;
+            vbase();
+            a.ldr_q(0, D1, vreg(vb));
+            const bool low = name[4] == 'l', bytes = name.back() == 'b';
+            if (bytes) {
+                a.rev32_16b(0, 0);
+                if (low) a.sxtl2_8h(1, 0);
+                else a.sxtl_8h(1, 0);
+                a.rev32_8h(1, 1);
+            } else {
+                a.rev32_8h(0, 0);
+                if (low) a.sxtl2_4s(1, 0);
+                else a.sxtl_4s(1, 0);
+            }
+            a.str_q(1, D1, vreg(d));
+            return result::done;
+        }
+        if (name == "vpkuwum" || name == "vpkuhum") {
+            uses_vec = true;
+            vbase();
+            a.ldr_q(0, D1, vreg(va));
+            a.ldr_q(1, D1, vreg(vb));
+            if (name == "vpkuwum") {
+                a.xtn_4h(2, 0);
+                a.xtn2_8h(2, 1);
+                a.rev32_8h(2, 2);
+            } else {
+                a.rev32_8h(0, 0);
+                a.rev32_8h(1, 1);
+                a.xtn_8b(2, 0);
+                a.xtn2_16b(2, 1);
+                a.rev32_16b(2, 2);
+            }
+            a.str_q(2, D1, vreg(d));
+            return result::done;
+        }
+        if (name == "vsplth" || name == "vspltb") {
+            uses_vec = true;
+            vbase();
+            a.ldr_q(0, D1, vreg(vb));
+            const u32 element = (op >> 16) & 31;
+            if (name == "vsplth") a.dup_8h_lane(1, 0, (element & 7) ^ 1);
+            else a.dup_16b_lane(1, 0, (element & 15) ^ 3);
+            a.str_q(1, D1, vreg(d));
+            return result::done;
+        }
+        if (name == "vspltish" || name == "vspltisb") {
+            uses_vec = true;
+            vbase();
+            const i32 imm = static_cast<i32>(((op >> 16) & 31) << 27) >> 27;
+            a.mov_imm(T0, static_cast<u64>(static_cast<i64>(imm)));
+            if (name == "vspltish") a.dup_8h_w(0, T0);
+            else a.dup_16b_w(0, T0);
+            a.str_q(0, D1, vreg(d));
+            return result::done;
+        }
+    }
     if (base == "vspltisw") {
         uses_vec = true;
         vbase();
@@ -1424,7 +1627,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     // result is tiny is decided after rounding, as the C code decides it. The multiply-adds round
     // the product to single before adding.
     {
-        enum { none, ADD, SUB, MUL, MADD, NMSUB, MSUM3, MSUM4 } k = none;
+        enum { none, ADD, SUB, MUL, MADD, NMSUB, MSUM3, MSUM4, RECIP, RSQRT } k = none;
         // The operands: x, y, z for madd(x, y, z) = x * y + z.
         u32 x = va, y = vb, z = vb;
         const u32 vc = (op >> 6) & 31;
@@ -1438,6 +1641,9 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         else if (name == "vnmsubfp128") k = NMSUB, x = va, y = vb, z = d;
         else if (name == "vmsum3fp128") k = MSUM3;
         else if (name == "vmsum4fp128") k = MSUM4;
+        // The estimates are the host's exact functions here (ppc_vmx.cpp): 1/x and 1/sqrt(x).
+        else if (base == "vrefp") k = RECIP, x = vb, y = vb;
+        else if (base == "vrsqrtefp") k = RSQRT, x = vb, y = vb;
         if (k != none) {
             uses_vec = true;
             vbase();
@@ -1458,7 +1664,11 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
             a.ldr_q(1, D1, vreg(y));
             flush(0);
             flush(1);
-            if (k == ADD) a.fadd_4s(2, 0, 1);
+            if (k == RECIP || k == RSQRT) {
+                if (k == RSQRT) a.fsqrt_4s(0, 0);
+                a.fmov_4s_one(2);
+                a.fdiv_4s(2, 2, 0);
+            } else if (k == ADD) a.fadd_4s(2, 0, 1);
             else if (k == SUB) a.fsub_4s(2, 0, 1);
             else if (k == MUL) a.fmul_4s(2, 0, 1);
             else if (k == MADD || k == NMSUB) {
@@ -1715,6 +1925,19 @@ void *ret_stub() {
     return stub;
 }
 
+bool can_link() { return g_jit_guards.code_writable; }
+
+bool link(native_block &b, u32 offset, const u8 *target) {
+    static const bool dry = std::getenv("XBOX360_JIT_LINK_DRY") != nullptr;
+    if (dry) return false;
+    u32 *slot = reinterpret_cast<u32 *>(b.code) + offset;
+    const i64 delta = (reinterpret_cast<i64>(target) - reinterpret_cast<i64>(slot)) / 4;
+    if (delta < -(1 << 25) || delta >= (1 << 25)) return false;
+    __atomic_store_n(slot, 0x14000000u | (static_cast<u32>(delta) & 0x3ffffff), __ATOMIC_RELEASE);
+    __builtin___clear_cache(reinterpret_cast<char *>(slot), reinterpret_cast<char *>(slot + 1));
+    return true;
+}
+
 const site *site_at(const native_block &b, u64 pc) {
     const u64 start = reinterpret_cast<u64>(b.code);
     if (pc < start || pc >= start + b.code_bytes) return nullptr;
@@ -1773,6 +1996,9 @@ std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, boo
         c.has_follow = s + 1 < t.segments.size();
         c.follow_ea = c.has_follow ? t.segments[s + 1].ea : 0;
         c.loop_back = t.loops && !c.has_follow;
+        c.link_ok = s == 0 && can_link() && !std::getenv("XBOX360_JIT_NO_LINKS");
+        c.seg_page = ts.ea >> 12;
+        c.seg_physical_page = ts.physical >> 12;
         cia = ts.ea;
         segs.push_back({ts.ea, ts.physical, 0});
         if (s > 0 && (ts.ea >> 12) != (t.segments[s - 1].ea >> 12)) {
@@ -1862,6 +2088,7 @@ std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, boo
     a.patch(0, guard);
     for (u32 at : c.back_guards) a.patch(at, guard);
     b->sites = std::move(c.sites);
+    b->links = std::move(c.links);
     const size_t bytes = 16 + a.w.size() * 4;
     u8 *mem;
     {
