@@ -793,6 +793,11 @@ void core::free_stop() {
     iic.hold_ipis = true;
     std::fprintf(stderr, "[xbox360] free running stopped at %llu machine cycles (%llu kicks)\n", static_cast<unsigned long long>(machine_cycles),
                  static_cast<unsigned long long>(free_kicks.load()));
+    // Each thread's host time running its chunks, its chunks, and the turns it was found parked.
+    for (u32 t = 0; t < THREADS; ++t)
+        std::fprintf(stderr, "[xbox360]   thread %u ran %.1f s in %llu chunks, parked at %llu turns\n", t,
+                     static_cast<double>(perf_run_ticks[t].load()) / static_cast<double>(host_clock.counter_hz),
+                     static_cast<unsigned long long>(park_stats[t].ran), static_cast<unsigned long long>(park_stats[t].parked));
     if (ci_enabled) ci.print_stats();
 }
 
