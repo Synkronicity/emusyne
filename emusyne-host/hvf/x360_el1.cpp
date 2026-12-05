@@ -18,6 +18,10 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <map>
+#include <algorithm>
+#include <chrono>
+#include <string>
+#include <thread>
 #include <span>
 #include <vector>
 #include <sys/mman.h>
@@ -390,6 +394,85 @@ void x360_wait_until(uint64_t counter) {
 // as a sleep until the armed deadline (without one a WFI is an exit it does not expect). An expiry
 // between a wait's last look at the clock and its WFI would leave that WFI with no deadline: the
 // handler also wakes its own vCPU, so that WFI ends at once and the wait looks again.
+// EMUSYNE_PC_SAMPLE_US=n: a profile of the guest's EL1 (which the host's sampler cannot see into):
+// a thread kicks every vCPU each n microseconds and the kick handler keeps the pc it stopped at, in
+// a ring per vCPU; every 10 s the rings' pcs by symbol (dladdr; the JIT's pool as one).
+struct pc_ring {
+    std::array<uint64_t, 1 << 16> pc{};
+    std::atomic<uint32_t> next{};
+};
+std::array<pc_ring, WORKERS + 1> pc_rings;
+std::atomic<bool> pc_sampling{};
+void note_pc(uint64_t pc) {
+    if (!pc_sampling.load(std::memory_order_relaxed)) return;
+    const unsigned v = current_vcpu();
+    if (v > WORKERS) return;
+    pc_ring &r = pc_rings[v];
+    r.pc[r.next.fetch_add(1, std::memory_order_relaxed) & (r.pc.size() - 1)] = pc;
+}
+void print_pc_profile() {
+    std::map<std::string, uint64_t> by;
+    uint64_t total = 0;
+    for (unsigned v = 0; v <= WORKERS; ++v) {
+        const pc_ring &r = pc_rings[v];
+        const uint32_t n = std::min<uint32_t>(r.next.load(), static_cast<uint32_t>(r.pc.size()));
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint64_t pc = r.pc[i];
+            std::string name;
+            if (code_memory::contains(pc, 4)) name = "[JIT code]";
+            else {
+                Dl_info info{};
+                name = dladdr(reinterpret_cast<void *>(pc), &info) && info.dli_sname ? info.dli_sname : "[unknown]";
+            }
+            ++by[name];
+            ++total;
+        }
+    }
+    std::vector<std::pair<uint64_t, std::string>> top;
+    for (auto &[k, n] : by) top.push_back({n, k});
+    std::sort(top.rbegin(), top.rend());
+    std::fprintf(stderr, "[pc-sample] %llu samples:\n", static_cast<unsigned long long>(total));
+    for (size_t i = 0; i < top.size() && i < 30; ++i)
+        std::fprintf(stderr, "[pc-sample] %5.1f%% %s\n", 100.0 * static_cast<double>(top[i].first) / static_cast<double>(total ? total : 1),
+                     top[i].second.substr(0, 150).c_str());
+    // The hottest offsets in the top four symbols (the image's own addresses, for a disassembler).
+    for (size_t i = 0; i < top.size() && i < 4; ++i) {
+        std::map<uint64_t, uint64_t> at;
+        for (unsigned v = 0; v <= WORKERS; ++v) {
+            const pc_ring &r = pc_rings[v];
+            const uint32_t n = std::min<uint32_t>(r.next.load(), static_cast<uint32_t>(r.pc.size()));
+            for (uint32_t k = 0; k < n; ++k) {
+                Dl_info info{};
+                if (!code_memory::contains(r.pc[k], 4) && dladdr(reinterpret_cast<void *>(r.pc[k]), &info) && info.dli_sname &&
+                    top[i].second == info.dli_sname)
+                    ++at[r.pc[k] - reinterpret_cast<uint64_t>(info.dli_fbase) + 0x100000000ull];
+            }
+        }
+        std::vector<std::pair<uint64_t, uint64_t>> hot;
+        for (auto &[pc, n] : at) hot.push_back({n, pc});
+        std::sort(hot.rbegin(), hot.rend());
+        std::fprintf(stderr, "[pc-sample]   in %s:", top[i].second.substr(0, 40).c_str());
+        for (size_t k = 0; k < hot.size() && k < 8; ++k) std::fprintf(stderr, " %llx(%llu)", static_cast<unsigned long long>(hot[k].second), static_cast<unsigned long long>(hot[k].first));
+        std::fprintf(stderr, "\n");
+    }
+}
+void start_pc_sampler() {
+    const char *us = std::getenv("EMUSYNE_PC_SAMPLE_US");
+    if (!us || pc_sampling.exchange(true)) return;
+    const unsigned period = static_cast<unsigned>(std::max(50l, std::strtol(us, nullptr, 10)));
+    std::thread([period] {
+        auto last = std::chrono::steady_clock::now();
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::microseconds(period));
+            for (unsigned v = 0; v <= WORKERS; ++v) kick(v);
+            if (std::chrono::steady_clock::now() - last > std::chrono::seconds(10)) {
+                last = std::chrono::steady_clock::now();
+                print_pc_profile();
+            }
+        }
+    }).detach();
+}
+
 // A kick's work without a guard page (jit_guards::kick_budget): the chain's budget taken, x15 set
 // to 0 where the vCPU stopped in native code (the JIT's pool), so the chain leaves at its next
 // charge. No page table is edited and no TLB invalidated.
@@ -419,6 +502,7 @@ uint64_t x360_timer(void *, uint64_t pc, uint64_t counter, const timer_registers
 // armed, one page's invalidation. Stopped anywhere else, all of them (the next chain's context is
 // not known), which the runtime widens to all of EL1's TLB on every core.
 void x360_kick(void *, uint64_t pc, const timer_registers &registers) {
+    note_pc(pc);
     if (kick_by_budget(pc, registers)) return;
     const unsigned v = current_vcpu();
     const uint64_t page = registers.get(22) + 4096;
@@ -469,6 +553,7 @@ bool install_x360_memory(jsm_system &machine) {
         timer.hold_spin_ticks = hz * 50 / 1'000'000;
         set_timer_handler(&x360_timer, nullptr);
         set_kick_handler(&x360_kick, nullptr);
+        start_pc_sampler();
         xbox360_set_host_timer(&machine, timer);
     }
     std::fprintf(stderr, "[el1-x360] resident backend installed\n");

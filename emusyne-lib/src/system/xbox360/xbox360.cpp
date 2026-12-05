@@ -63,8 +63,14 @@ core::core() {
         };
         c.mem.external_check = [](void *ctx, PPC::core &who) {
             auto *m = static_cast<core *>(ctx);
+            const u32 t = who.regs.pir;
+            // Nothing new at the controller for this thread since it found nothing there: no lock.
+            if (m->iic_none[t] && m->iic.version[t].load(std::memory_order_acquire) == m->iic_seen[t]) return;
             const machine_guard guard(*m);
+            const u32 version = m->iic.version[t].load(std::memory_order_relaxed);
             m->take_external(who, false);
+            m->iic_seen[t] = version;
+            m->iic_none[t] = m->iic.deliverable(t) == IIC::VECTOR_NONE;
         };
         c.mem.store_conditional = [](void *ctx, PPC::core &who, u64 ea, u32 size, u64 expected, u64 value, bool &stored) {
             return static_cast<core *>(ctx)->store_conditional(who, ea, size, expected, value, stored);
@@ -553,6 +559,12 @@ void core::run_parallel(u64 slice, const std::array<bool, 6> &runs) {
     ci.collect();
 }
 
+// The 1888 kernel's idle loop (0x8005F2A8 sets EE, then 0x8005F2AC-0x8005F2BC): two priority
+// hints (or r1,r1,r1 and or r31,r31,r31), the processor block's byte +8 loaded into r3, compared
+// with 0, and back while it is 0. An interrupt's DPC request or another processor sets the byte.
+static constexpr u64 IDLE_TOP = 0x8005f2ac, IDLE_END = 0x8005f2c0;
+static constexpr std::array<u32, 5> IDLE_WORDS{0x7c210b78, 0x7ffffb78, 0x886d0008, 0x28030000, 0x41e2fff0};
+
 // Free running (xbox360_bus.h): real time, every thread started, nothing that needs the fixed
 // interleaving, and not turned off (XBOX360_THREADED=0).
 bool core::free_ready() const { return real_time && free_allowed && threads_may_split(); }
@@ -563,14 +575,25 @@ bool core::free_turn(PPC::core &c) {
     bool parked;
     free_where[c.regs.pir].store(1, std::memory_order_relaxed);
     if (dec_local) c.check_live_dec();
-    {
-        const machine_guard guard(*this);
-        free_where[c.regs.pir].store(7, std::memory_order_relaxed);
-        take_external(c, true);
-        free_where[c.regs.pir].store(8, std::memory_order_relaxed);
-        parked = idle_parked(c);
-    }
     const u32 t = c.regs.pir;
+    // Rule 5, a thread's own interrupts its own: nothing new at the controller for it since it
+    // found nothing deliverable there (or EE clear), no decrementer pending, and away from the idle
+    // loop: the turn needs no machine lock. A change it misses here rings its bell and comes at the
+    // next turn, as before.
+    const bool idle_pc = idle_parking && c.regs.pc >= IDLE_TOP && c.regs.pc < IDLE_END;
+    const bool quiet = !std::atomic_ref<bool>(c.dec_pending).load(std::memory_order_acquire) && !idle_pc &&
+                       (!(c.regs.msr & PPC::MSR_EE) || (iic_none[t] && iic.version[t].load(std::memory_order_acquire) == iic_seen[t]));
+    if (quiet && !lock_every_turn) parked = false;
+    else {
+        const machine_guard guard(*this);
+        free_where[t].store(7, std::memory_order_relaxed);
+        const u32 version = iic.version[t].load(std::memory_order_relaxed);
+        take_external(c, true);
+        free_where[t].store(8, std::memory_order_relaxed);
+        parked = idle_parked(c);
+        iic_seen[t] = version;
+        iic_none[t] = iic.deliverable(t) == IIC::VECTOR_NONE;
+    }
     if (parked) {
         ++park_stats[t].parked;
         free_parked[t] = true;
@@ -857,6 +880,7 @@ void core::run_free(u64 budget) {
         // each, same load). A fire that arms the event pages edits the page tables and invalidates
         // every core's TLB: off for a running thread (XBOX360_DEC_ARM_RUNNING=1 turns it on), which
         // takes its decrementer between chunks.
+        lock_every_turn = test_env("XBOX360_LOCK_EVERY_TURN") != nullptr;
         {
             const char *local = test_env("XBOX360_LOCAL_DEC");
             dec_local = g_cpu_workers.start != nullptr && local && local[0] != '0';
@@ -1078,11 +1102,6 @@ void core::log_state(const PPC::core &c, const char *what) const {
                  static_cast<unsigned long long>(c.cycles));
 }
 
-// The 1888 kernel's idle loop (0x8005F2A8 sets EE, then 0x8005F2AC-0x8005F2BC): two priority
-// hints (or r1,r1,r1 and or r31,r31,r31), the processor block's byte +8 loaded into r3, compared
-// with 0, and back while it is 0. An interrupt's DPC request or another processor sets the byte.
-static constexpr u64 IDLE_TOP = 0x8005f2ac, IDLE_END = 0x8005f2c0;
-static constexpr std::array<u32, 5> IDLE_WORDS{0x7c210b78, 0x7ffffb78, 0x886d0008, 0x28030000, 0x41e2fff0};
 
 // A thread spinning in the idle loop with nothing to wake it: interrupts on, the byte clear, no
 // external interrupt deliverable to it and no decrementer pending. It is set at the loop's top with

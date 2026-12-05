@@ -182,6 +182,13 @@ struct core final : jsm_system {
     // where its deadline differs, and leaves it armed when woken before it (a later expiry while the
     // thread runs only wakes it); disarmed when free running stops.
     std::array<u64, THREADS> timer_at{};
+    // Rule 5, a thread's own interrupts its own: the interrupt controller's version for the thread
+    // when it last looked under the machine's lock, and whether nothing was deliverable to it then.
+    // Written only by that thread; while its version stands, it looks again without the lock.
+    std::array<u32, THREADS> iic_seen{};
+    std::array<bool, THREADS> iic_none{};
+    // XBOX360_LOCK_EVERY_TURN=1: every turn under the lock, as before.
+    bool lock_every_turn{};
     bool arm_running{};
     std::atomic<u64> free_kicks{0};
     // For a frontend's metrics, read from its own thread: each thread's host time running its chunks

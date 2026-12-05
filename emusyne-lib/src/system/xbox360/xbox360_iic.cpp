@@ -24,6 +24,7 @@ u32 core::raise(u8 vector, u32 mask) {
         if (blocks[t].logical_id & mask) {
             blocks[t].pending |= 1u << (vector >> 2);
             targets |= 1u << t;
+            touched(t);
         }
     return targets;
 }
@@ -44,6 +45,7 @@ bool core::read(u32 offset, u32 size, u64 &value, const char *&why) {
         return false;
     }
     thread_block &b = blocks[offset / BLOCK];
+    touched(offset / BLOCK);
     switch (offset % BLOCK) {
         case 0x00:
             if (!b.id_written)
@@ -110,6 +112,7 @@ bool core::write(u32 offset, u32 size, u64 value, u32 &ipi_targets, const char *
         return false;
     }
     thread_block &b = blocks[offset / BLOCK];
+    touched(offset / BLOCK);
     switch (offset % BLOCK) {
         case 0x00: b.logical_id = value; b.id_written = true; return true;
         case 0x08: b.task_priority = value; b.priority_written = true; return true;

@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <array>
 
 #include "helpers/int.h"
@@ -42,6 +43,11 @@ struct thread_block {
 
 struct core {
     std::array<thread_block, THREADS> blocks{};
+    // Each thread's block's version: bumped (under the machine's lock) at every change that can
+    // move what deliverable(t) says, so a thread that found nothing deliverable at a version knows
+    // without the lock that nothing changed (rule 5: a thread's own interrupts its own).
+    std::array<std::atomic<u32>, THREADS> version{};
+    void touched(u32 t) { version[t].fetch_add(1, std::memory_order_release); }
     // Whether an IPI is held to the next round (thread_block::fresh): with the threads taking turns.
     // Free running (the threads on host threads of their own) an IPI's latency is real: none held.
     bool hold_ipis{true};
@@ -62,6 +68,7 @@ struct core {
 
     void reset() {
         blocks = {};
+        for (u32 t = 0; t < THREADS; ++t) touched(t);
         misc = {};
         misc_written = {};
         misc_done = {};
@@ -81,7 +88,8 @@ struct core {
     u8 deliverable(u32 t) const;
     // A round of the threads' turns begins: IPIs sent in the last one become deliverable.
     void new_round() {
-        for (auto &b : blocks) b.fresh = 0;
+        for (u32 t = 0; t < THREADS; ++t)
+            if (blocks[t].fresh) blocks[t].fresh = 0, touched(t);
     }
 };
 
