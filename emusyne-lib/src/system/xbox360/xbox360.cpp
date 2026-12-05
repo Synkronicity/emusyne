@@ -427,6 +427,10 @@ int core::worker_loop(unsigned index) {
                 free_wait(index, free_parked[index] && idle_poll_ticks ? host_clock.counter() + idle_poll_ticks : 0);
             }
             tls_cpu = nullptr;
+            if (el1 && timer_at[index]) {
+                host_clock.disarm();
+                timer_at[index] = 0;
+            }
             if (free_inside.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                 if (el1) g_cpu_workers.wake(g_cpu_workers.host, 0);
                 else free_inside.notify_all();
@@ -671,7 +675,10 @@ void core::arm_dec(PPC::core &c) {
     u64 &armed = dec_armed[c.regs.pir];
     if (c.dec_deadline == armed) return;
     armed = c.dec_deadline;
-    if (const u64 at = dec_counter(c); at != ~0ull) host_clock.arm(at);
+    if (const u64 at = dec_counter(c); at != ~0ull) {
+        host_clock.arm(at);
+        timer_at[c.regs.pir] = at;
+    }
 }
 
 u64 core::live_time_base(PPC::core &c) {
@@ -727,13 +734,22 @@ void core::free_wait(u32 t, u64 until) {
     }
     if (g_cpu_workers.start) {
         // A vCPU's WFI: a wake (free_wake, a queued compile's) ends it, and the service timer
-        // where there is a deadline.
-        if (until) host_clock.arm(until);
+        // where there is a deadline. Writing the timer traps to the hypervisor: armed only where
+        // the deadline is new, and left armed past an early wake (its expiry, later, while the
+        // thread runs, wakes it for nothing: the thread looks at its decrementer between chunks).
+        // XBOX360_TIMER_CHURN=1: armed for every wait and disarmed after it, as before.
+        static const bool churn = test_env("XBOX360_TIMER_CHURN") != nullptr;
+        if (until && (churn || until != timer_at[t])) {
+            host_clock.arm(until);
+            timer_at[t] = until;
+            dec_armed[t] = ~0ull;
+        }
         b.sleeping.store(1, std::memory_order_seq_cst);
         while (!done()) g_cpu_workers.sleep(g_cpu_workers.host);
         b.sleeping.store(0, std::memory_order_relaxed);
-        if (until) {
+        if (until && churn) {
             host_clock.disarm();
+            timer_at[t] = 0;
             dec_armed[t] = ~0ull;
         }
         if (watch && t) free_watchdog();
@@ -757,6 +773,10 @@ void core::free_stop() {
         while (free_inside.load(std::memory_order_acquire)) g_cpu_workers.sleep(g_cpu_workers.host);
     else
         for (u32 n; (n = free_inside.load(std::memory_order_acquire));) free_inside.wait(n, std::memory_order_acquire);
+    if (g_cpu_workers.start && timer_at[0]) {
+        host_clock.disarm();
+        timer_at[0] = 0;
+    }
     if (dec_local) {
         g_jit_guards.timer_events = false;
         for (auto &c : threads) {
@@ -823,12 +843,19 @@ void core::run_free(u64 budget) {
             c.mem.time_base = [](void *ctx, PPC::core &c) { return static_cast<core *>(ctx)->live_time_base(c); };
         }
         // Each thread's own decrementer and timer (rule 5): at EL1, where each vCPU has its timer.
-        // Opt-in (XBOX360_LOCAL_DEC=1) for now: measured 2026-12-04 at 7.4-8.9G guest instructions
-        // in the boot's first 40 s against 10.6-12.4G with the timeline's decrementers. Writing a
-        // vCPU's virtual timer traps to the hypervisor, and a fire that arms the event pages edits
-        // the page tables with a TLB invalidation broadcast to every core; with neither on a running
-        // thread, the idle threads' timer waits still cost the busy ones.
-        dec_local = g_cpu_workers.start != nullptr && test_env("XBOX360_LOCAL_DEC");
+        // Opt-in (XBOX360_LOCAL_DEC=1): slower than the timeline's decrementers. 2026-12-04: 7.4-8.9G
+        // guest instructions in the boot's first 40 s against 10.6-12.4G, when every idle wait armed
+        // the timer and disarmed it on waking (writing a vCPU's virtual timer traps to the
+        // hypervisor). A wait now arms it only for a new deadline (free_wait): level over the first
+        // 40 s (2.95G against 2.93G, two runs each, another emulator busy on the Mac), but over
+        // 300 s the dashboard at ~180 s against ~140 s, 35.6G instructions against 49.3G (one run
+        // each, same load). A fire that arms the event pages edits the page tables and invalidates
+        // every core's TLB: off for a running thread (XBOX360_DEC_ARM_RUNNING=1 turns it on), which
+        // takes its decrementer between chunks.
+        {
+            const char *local = test_env("XBOX360_LOCAL_DEC");
+            dec_local = g_cpu_workers.start != nullptr && local && local[0] != '0';
+        }
         arm_running = test_env("XBOX360_DEC_ARM_RUNNING") != nullptr;
         if (dec_local) {
             dec_armed.fill(~0ull);

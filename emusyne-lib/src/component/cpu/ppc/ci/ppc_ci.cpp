@@ -997,8 +997,10 @@ bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
     auto *rs = reinterpret_cast<run_state *>(context.gpr[22]);
     const u64 base = reinterpret_cast<u64>(rs);
     if (address < base + 4096 || address >= base + 5 * 4096) return false;
-    // G0: an event (a kick armed it); G1-G3: FP's or VMX's fast path not allowed.
+    // G0: an event (a kick armed it); G1-G3: FP's or VMX's fast path not allowed. Native code's
+    // budget (x15, jit::BUD) back to the run state.
     rs->exit = address < base + 2 * 4096 ? exit_kind::event : exit_kind::guard;
+    rs->budget = static_cast<i64>(context.gpr[15]);
     const u32 next = *reinterpret_cast<const u32 *>(context.pc + 4);
     context.pc = (next & 0xFC000000u) == 0x14000000u ? context.pc + 8 : reinterpret_cast<u64>(jit::ret_stub());
     return true;
@@ -1321,6 +1323,8 @@ u64 engine::run(core &c, u64 budget) {
         L.dsisr = at(&c.regs.dsisr), L.dar = at(&c.regs.dar), L.dec = at(&c.regs.dec), L.srr0 = at(&c.regs.srr0);
         L.srr1 = at(&c.regs.srr1), L.sprg = at(&c.regs.sprg[0]), L.pvr = at(&c.pvr), L.hsprg = at(&c.regs.hsprg[0]);
         L.hsrr0 = at(&c.regs.hsrr0), L.hsrr1 = at(&c.regs.hsrr1);
+        L.hrmor_staged = static_cast<u32>(reinterpret_cast<const u8 *>(&c.shared->hrmor_staged) - reinterpret_cast<const u8 *>(c.shared));
+        if (L.shared % 8) L.hrmor_staged = ~0u;
         // Only fields the scaled forms reach (a word or doubleword below 16 KB, a byte below 4 KB).
         for (u32 *f : {&L.reserve_ea, &L.reserve_value, &L.dsisr, &L.dar, &L.srr0, &L.srr1, &L.sprg, &L.hsprg, &L.hsrr0, &L.hsrr1})
             if (*f % 8 || *f >= 16384) *f = 0;
@@ -1686,6 +1690,8 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     }
     if (outside) ++stats.slow_outside;
     else ++stats.slow_refused;
+    // Native code's budget (x15) back to the run state, then the refund below.
+    active->budget = static_cast<i64>(gprs[15]);
     for (u32 r = 0; r < 32; ++r)
         if (at->dirty >> r & 1) c.regs.gpr[r] = gprs[at->host[r]];
     const u32 instruction = at->instruction;
@@ -1771,6 +1777,15 @@ void engine::print_stats() const {
                  static_cast<unsigned long long>(s.native_run), static_cast<unsigned long long>(s.chain_instructions),
                  s.chain_instructions ? 100.0 * static_cast<double>(s.native_run) / static_cast<double>(s.chain_instructions) : 0.0,
                  static_cast<unsigned long long>(entries), static_cast<unsigned long long>(branch_ends));
+    // How much of it runs in 64-bit mode (MSR[SF]), where each access folds an address above 4 GB
+    // into the window's unmapped half: by entries times instructions.
+    u64 weight_all = 0, weight_sf = 0;
+    for (const auto &[code, nb] : by_code) {
+        weight_all += nb->executions * nb->n;
+        if (nb->sf) weight_sf += nb->executions * nb->n;
+    }
+    std::fprintf(stderr, "[ppc-jit census] 64-bit mode: %.1f%% of native entries by their instructions\n",
+                 weight_all ? 100.0 * static_cast<double>(weight_sf) / static_cast<double>(weight_all) : 0.0);
     std::vector<const jit::native_block *> top;
     for (const auto &[code, nb] : by_code) top.push_back(nb);
     std::sort(top.begin(), top.end(), [](const auto *a, const auto *b) { return a->executions > b->executions; });

@@ -186,6 +186,7 @@ struct buffer {
     void ldr_reg(u32 rt, u32 rn, u32 rm, u32 size) { put(0x38606800u | size_bits(size) << 30 | rm << 16 | rn << 5 | rt); }
     void str_reg(u32 rt, u32 rn, u32 rm, u32 size) { put(0x38206800u | size_bits(size) << 30 | rm << 16 | rn << 5 | rt); }
     // ldp x, x with a signed offset (a multiple of 8, -512..504).
+    void stp(u32 rt, u32 rt2, u32 rn, i32 off) { put(0xA9000000u | ((static_cast<u32>(off / 8)) & 0x7f) << 15 | rt2 << 10 | rn << 5 | rt); }
     void ldp(u32 rt, u32 rt2, u32 rn, i32 off) { put(0xA9400000u | ((static_cast<u32>(off / 8)) & 0x7f) << 15 | rt2 << 10 | rn << 5 | rt); }
 
     // ---- Floating point, double precision (d registers 0-31) ----
@@ -201,7 +202,8 @@ struct buffer {
     static constexpr u32 V_ADD = 0x4E208400u, V_SUB = 0x6E208400u, V_UQADD = 0x6E200C00u, V_SQADD = 0x4E200C00u,
                          V_UQSUB = 0x6E202C00u, V_SQSUB = 0x4E202C00u, V_UMAX = 0x6E206400u, V_SMAX = 0x4E206400u,
                          V_UMIN = 0x6E206C00u, V_SMIN = 0x4E206C00u, V_URHADD = 0x6E201400u, V_SRHADD = 0x4E201400u,
-                         V_CMEQ = 0x6E208C00u, V_CMHI = 0x6E203400u, V_CMGT = 0x4E203400u;
+                         V_CMEQ = 0x6E208C00u, V_CMHI = 0x6E203400u, V_CMGT = 0x4E203400u,
+                         V_USHL = 0x6E204400u, V_ZIP1 = 0x4E003800u, V_ZIP2 = 0x4E007800u;
     // The smallest byte of a 16-byte vector into the low byte of vd (the rest zero).
     void uminv_16b(u32 vd, u32 vn) { put(0x6E31A800u | vn << 5 | vd); }
     void umaxv_16b(u32 vd, u32 vn) { put(0x6E30A800u | vn << 5 | vd); }

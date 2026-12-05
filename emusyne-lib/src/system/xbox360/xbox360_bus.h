@@ -170,14 +170,18 @@ struct core final : jsm_system {
     // Rule 5 (X360_PPC_JIT_DESIGN.md): free running at EL1 with XBOX360_LOCAL_DEC=1, each thread
     // keeps its own decrementer by the live time base, checks it at its chunks' starts and sleeps
     // until its expiry on its own vCPU's timer (PPC::core::dec_live); the timeline no longer ticks
-    // them. Opt-in: slower so far (xbox360.cpp, run_free). The host counter at a thread's
-    // decrementer deadline (~0: none).
+    // them. Opt-in: slower so far (xbox360.cpp, run_free). dec_counter: the host counter at a
+    // thread's decrementer deadline (~0: none).
     bool dec_local{};
     u64 dec_counter(PPC::core &c);
     void arm_dec(PPC::core &c);
     // The decrementer deadline (time base) each thread's timer is armed for: arming writes the
     // virtual timer's registers, which the hypervisor traps, so only when it changes (~0: none).
     std::array<u64, THREADS> dec_armed{};
+    // The host counter each thread's vCPU timer is armed for (0: not armed): a wait arms it only
+    // where its deadline differs, and leaves it armed when woken before it (a later expiry while the
+    // thread runs only wakes it); disarmed when free running stops.
+    std::array<u64, THREADS> timer_at{};
     bool arm_running{};
     std::atomic<u64> free_kicks{0};
     // For a frontend's metrics, read from its own thread: each thread's host time running its chunks

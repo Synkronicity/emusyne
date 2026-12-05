@@ -28,6 +28,10 @@ using namespace a64;
 constexpr u32 CPU = 20, WIN = 21, RS = 22, SP = 31;
 // Scratch.
 constexpr u32 T0 = 9, T1 = 10, T2 = 11, T3 = 12, T4 = 13, D0 = 16, D1 = 17;
+// The budget (rule 1): the run state's, held in x15 while native code runs. A block's entry loads
+// it (a link enters past that load, with it live), a charge is a subs on it, and every way out
+// (an exit, the dispatch, a helper call, a fault, a guard's) stores it back.
+constexpr u32 BUD = 15;
 // The guest GPRs' host registers, in order of assignment.
 constexpr u32 POOL[] = {19, 23, 24, 25, 26, 27, 28, 0, 1, 2, 3, 4, 5, 6, 7, 8};
 constexpr u32 POOL_SIZE = sizeof POOL / sizeof POOL[0];
@@ -129,7 +133,7 @@ struct compiler {
     bool has_follow{}, loop_back{};
     u64 follow_ea{}, trace_start{};
     u32 loop_label{};
-    std::vector<u32> back_charges, back_census, back_guards;
+    std::vector<u32> back_charges, back_refunds, back_census, back_guards;
     // A loop's guest registers kept in host registers across its back edges (rule 1): loaded once
     // before its head (loop_pre), and the head's state (each one's host register, those dirty); a
     // back edge in that state goes round with no stores or loads, one in another writes them back
@@ -266,6 +270,11 @@ struct compiler {
         a.cmp_imm(v, 0, sf);
         cr_from_flags(0, LT, GT);
     }
+    // Out of native code to the run loop: the budget back to the run state first.
+    void leave() {
+        a.str_off(BUD, RS, L.rs_budget, 8);
+        a.ret();
+    }
     // XER[CA] from a host register holding 0 or 1.
     void set_ca(u32 bit) {
         a.ldr_off(T3, CPU, L.xer, 4);
@@ -282,13 +291,14 @@ struct compiler {
             const u32 ok = a.cbz(T0, 0, true);
             a.mov_imm(T0, L.exit_pc64);
             a.str_off(T0, RS, L.rs_exit, 1);
-            a.ret();
+            leave();
             a.bind(ok, a.pos());
         }
         dispatch_tail();
     }
     // The aperture's slot for the pc in D0, its P's [P-16] and [P-8] into x21 and x16, and on.
     void dispatch_tail() {
+        a.str_off(BUD, RS, L.rs_budget, 8);
         a.ldr_off(D1, RS, L.rs_aperture, 8);
         a.uxtw(D0, D0);
         a.add(D1, D1, D0, true, 1);
@@ -328,12 +338,11 @@ struct compiler {
         }
         if (!sf) a.uxtw(T1, T0);
         else {
-            // The address below 4 GB; above it, the window's never-mapped upper half.
-            a.lsr_imm(T1, T0, 32);
-            a.cmp_imm(T1, 0);
-            a.cset(T1, NE, true);
-            a.uxtw(T2, T0);
-            a.orr(T1, T2, T1, true, 0, 32);
+            // The address below 4 GB; above it, the window's never-mapped upper half (its start:
+            // the access faults there as one above 4 GB). Three instructions, no branch.
+            a.tst_imm(T0, 0xFFFFFFFF00000000ull);
+            a.movz(T2, 1, 32);
+            a.csel(T1, T0, T2, EQ);
         }
     }
     void note_site(u32 instruction) {
@@ -368,21 +377,21 @@ struct compiler {
             write_back();
             a.mov_imm(T0, trace_start);
             a.str_off(T0, CPU, L.pc, 8);
-            a.ret();
+            leave();
             a.bind(over, a.pos());
         }
-        a.ldr_off(T0, RS, L.rs_budget, 8);
         back_charges.push_back(a.pos());
-        a.subs_imm(T0, T0, 0);
+        a.subs_imm(BUD, BUD, 0);
         const u32 ok = a.b_cond(PL);
+        back_refunds.push_back(a.pos()); // spent: the charge given back, out at the loop's start
+        a.add_imm(BUD, BUD, 0);
         if (keep) write_back();
         a.mov_imm(T0, trace_start);
         a.str_off(T0, CPU, L.pc, 8);
         a.mov_imm(T0, L.exit_budget);
         a.str_off(T0, RS, L.rs_exit, 1);
-        a.ret();
+        leave();
         a.bind(ok, a.pos());
-        a.str_off(T0, RS, L.rs_budget, 8);
         const u32 jump = a.b();
         a.bind(jump, keep ? loop_label : loop_pre);
     }
@@ -416,19 +425,19 @@ struct compiler {
         a.mov(1, RS);
         a.mov_imm(2, io_shape(op, {k.size, k.sign, k.rev, k.store, k.ds, k.indexed, k.update}, sf));
         a.mov_imm(D0, reinterpret_cast<u64>(L.io_access));
+        a.str_off(BUD, RS, L.rs_budget, 8);
         a.blr(D0);
+        a.ldr_off(BUD, RS, L.rs_budget, 8);
         a.ldr_off(30, SP, 0, 8);
         a.add_imm(SP, SP, 16);
         const u32 completed = a.cbnz(0);
-        a.ldr_off(T0, RS, L.rs_budget, 8);
         refunds.push_back({a.pos(), index - 1, seg}); // this instruction and everything after it
-        a.add_imm(T0, T0, 0);
-        a.str_off(T0, RS, L.rs_budget, 8);
+        a.add_imm(BUD, BUD, 0);
         a.mov_imm(T0, cia);
         a.str_off(T0, CPU, L.pc, 8);
         a.mov_imm(T0, L.exit_interp);
         a.str_off(T0, RS, L.rs_exit, 1);
-        a.ret();
+        leave();
         a.bind(completed, a.pos());
         return result::done;
     }
@@ -790,15 +799,13 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
             if (to & (0x10u >> i)) a.cset(T1, conds[i]), a.orr(T0, T0, T1, false);
         const u32 fine = a.cbz(T0);
         write_back();
-        a.ldr_off(T0, RS, L.rs_budget, 8);
         refunds.push_back({a.pos(), index - 1, seg}); // the trap and everything after it: refund n - index
-        a.add_imm(T0, T0, 0);
-        a.str_off(T0, RS, L.rs_budget, 8);
+        a.add_imm(BUD, BUD, 0);
         a.mov_imm(T0, cia);
         a.str_off(T0, CPU, L.pc, 8);
         a.mov_imm(T0, L.exit_interp);
         a.str_off(T0, RS, L.rs_exit, 1);
-        a.ret();
+        leave();
         a.bind(fine, a.pos());
         return result::done;
     }
@@ -858,6 +865,42 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         a.str_off(T2, CPU, L.crf, 1);
         return result::done;
     }
+    // dcbz (dcbz128 with bit 21): 32 (128) zero bytes at the address aligned down to them, as the
+    // interpreter's 8-byte writes; all in one aligned block, so the first store faults where any
+    // would.
+    if (name == "dcbz") {
+        if (!room({ra, rb})) return result::end_before;
+        const u32 size = (op & (1u << 21)) ? 128 : 32;
+        access k{};
+        k.size = 8;
+        k.indexed = true;
+        effective(op, k);
+        a.and_imm(T1, T1, ~static_cast<u64>(size - 1));
+        a.add(T1, WIN, T1);
+        for (u32 off = 0; off < size; off += 16) {
+            note_site(index);
+            a.stp(ZR, ZR, T1, static_cast<i32>(off));
+        }
+        return result::done;
+    }
+    // isync (context_synchronize): a staged HRMOR takes effect there, a mapping change: out before it
+    // for the interpreter where one is staged; else nothing to do.
+    if (name == "isync") {
+        if (L.hrmor_staged == ~0u) return result::end_before;
+        load_far(T0, CPU, L.shared, 8);
+        load_far(T0, T0, L.hrmor_staged, 1);
+        const u32 none = a.cbz(T0);
+        write_back();
+        refunds.push_back({a.pos(), index - 1, seg}); // this instruction and everything after it
+        a.add_imm(BUD, BUD, 0);
+        a.mov_imm(T0, cia);
+        a.str_off(T0, CPU, L.pc, 8);
+        a.mov_imm(T0, L.exit_interp);
+        a.str_off(T0, RS, L.rs_exit, 1);
+        leave();
+        a.bind(none, a.pos());
+        return result::done;
+    }
     // The SPRs that are only storage (no effect on the machine), read or written; DEC and PVR read.
     if (name == "mfspr" || name == "mtspr") {
         struct row { u32 spr, off, size; bool write; };
@@ -905,15 +948,13 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         a.tst_imm(T0, MSR_EE);
         const u32 stay = a.b_cond(EQ);
         write_back();
-        a.ldr_off(T0, RS, L.rs_budget, 8);
         refunds.push_back({a.pos(), index, seg});
-        a.add_imm(T0, T0, 0);
-        a.str_off(T0, RS, L.rs_budget, 8);
+        a.add_imm(BUD, BUD, 0);
         a.mov_imm(T0, next_address(cia + 4));
         a.str_off(T0, CPU, L.pc, 8);
         a.mov_imm(T0, L.exit_ee);
         a.str_off(T0, RS, L.rs_exit, 1);
-        a.ret();
+        leave();
         a.bind(stay, a.pos());
         return result::done;
     }
@@ -1266,15 +1307,13 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
         a.tst_imm(T3, ENABLES, false);
         const u32 plain = a.b_cond(EQ);
         write_back();
-        a.ldr_off(T0, RS, L.rs_budget, 8);
         refunds.push_back({a.pos(), index - 1, seg}); // this instruction and everything after it
-        a.add_imm(T0, T0, 0);
-        a.str_off(T0, RS, L.rs_budget, 8);
+        a.add_imm(BUD, BUD, 0);
         a.mov_imm(T0, sf ? cia_now : (cia_now & 0xffffffffull));
         a.str_off(T0, CPU, L.pc, 8);
         a.mov_imm(T0, L.exit_interp);
         a.str_off(T0, RS, L.rs_exit, 1);
-        a.ret();
+        leave();
         a.bind(plain, a.pos());
         a.str_off(T3, CPU, L.fpscr, 4);
         fp_record(op);
@@ -1282,15 +1321,13 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
         a.tst_imm(T0, 7, false);
         const u32 same = a.b_cond(EQ);
         write_back();
-        a.ldr_off(T0, RS, L.rs_budget, 8);
         refunds.push_back({a.pos(), index, seg}); // everything after it
-        a.add_imm(T0, T0, 0);
-        a.str_off(T0, RS, L.rs_budget, 8);
+        a.add_imm(BUD, BUD, 0);
         a.mov_imm(T0, sf ? cia_now + 4 : ((cia_now + 4) & 0xffffffffull));
         a.str_off(T0, CPU, L.pc, 8);
         a.mov_imm(T0, L.exit_mode);
         a.str_off(T0, RS, L.rs_exit, 1);
-        a.ret();
+        leave();
         a.bind(same, a.pos());
         return result::done;
     }
@@ -1878,6 +1915,47 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         a.str_q(0, D1, vreg(d));
         return result::done;
     }
+    // vmrghh/vmrglh/vmrghb/vmrglb: zip1 or zip2 in element order (rev32 there and back).
+    if (base == "vmrghh" || base == "vmrglh" || base == "vmrghb" || base == "vmrglb") {
+        uses_vec = true;
+        vbase();
+        const bool bytes = base.back() == 'b';
+        const auto order = [&](u32 r) {
+            if (bytes) a.rev32_16b(r, r);
+            else a.rev32_8h(r, r);
+        };
+        a.ldr_q(0, D1, vreg(va));
+        a.ldr_q(1, D1, vreg(vb));
+        order(0);
+        order(1);
+        a.v3(base[4] == 'h' ? buffer::V_ZIP1 : buffer::V_ZIP2, bytes ? 0 : 1, 2, 0, 1);
+        order(2);
+        a.str_q(2, D1, vreg(d));
+        return result::done;
+    }
+    // vrlh/vrlb: each element rotated left by its vB element's low bits (n): x << n | x >> (w - n),
+    // element-wise (the lanes' order is no matter): ushl by n and by n - w.
+    if (base == "vrlh" || base == "vrlb") {
+        uses_vec = true;
+        vbase();
+        const bool bytes = base == "vrlb";
+        const u32 size = bytes ? 0 : 1, w = bytes ? 8 : 16;
+        a.ldr_q(0, D1, vreg(va));
+        a.ldr_q(1, D1, vreg(vb));
+        a.movz(T0, w - 1, 0, false);
+        if (bytes) a.dup_16b_w(2, T0);
+        else a.dup_8h_w(2, T0);
+        a.and_16b(1, 1, 2);
+        a.v3(buffer::V_USHL, size, 3, 0, 1);
+        a.movz(T0, w, 0, false);
+        if (bytes) a.dup_16b_w(2, T0);
+        else a.dup_8h_w(2, T0);
+        a.v3(buffer::V_SUB, size, 1, 1, 2);
+        a.v3(buffer::V_USHL, size, 4, 0, 1);
+        a.orr_16b(3, 3, 4);
+        a.str_q(3, D1, vreg(d));
+        return result::done;
+    }
     // Word-lane integer ops: a register's lane i is its word i, so these are NEON's .4s forms.
     if (base == "vadduwm" || base == "vmaxuw" || base == "vminuw" || base == "vmaxsw" || base == "vminsw" ||
         base == "vslw" || base == "vsrw" || base == "vsraw" || base == "vmrghw" || base == "vmrglw") {
@@ -2368,6 +2446,8 @@ bool link(native_block &b, u32 offset, const u8 *target) {
     static const bool dry = std::getenv("XBOX360_JIT_LINK_DRY") != nullptr;
     if (dry) return false;
     u32 *slot = reinterpret_cast<u32 *>(b.code) + offset;
+    // Past the target's budget load (the budget is live in its register already).
+    target += 4;
     const i64 delta = (reinterpret_cast<i64>(target) - reinterpret_cast<i64>(slot)) / 4;
     if (delta < -(1 << 25) || delta >= (1 << 25)) return false;
     __atomic_store_n(slot, 0x14000000u | (static_cast<u32>(delta) & 0x3ffffff), __ATOMIC_RELEASE);
@@ -2421,14 +2501,14 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     MIR_code_alloc *alloc = jsm::mir_code::allocator();
     compiler c(L, sf);
     buffer &a = c.a;
-    // The entry: the block's one guard (no FP or VMX emitted yet: G0), then the CI's budget charge
-    // for the first segment.
+    // The entry: the budget into its register (a link enters one instruction on, the budget live),
+    // the block's one guard (no FP or VMX emitted yet: G0), then the CI's budget charge for the
+    // first segment.
+    a.ldr_off(BUD, RS, L.rs_budget, 8);
     a.str_off(ZR, RS, 4096 * (1 + G_EVENT), 8);
-    a.ldr_off(T0, RS, L.rs_budget, 8);
     const u32 charge = a.pos();
-    a.subs_imm(T0, T0, 0); // patched with the first segment's count
+    a.subs_imm(BUD, BUD, 0); // patched with the first segment's count
     const u32 bail = a.b_cond(MI);
-    a.str_off(T0, RS, L.rs_budget, 8);
     // The census: the instructions to run at rs_native, and this block's executions (its record
     // from the code's header, 8 bytes before the first instruction).
     std::vector<std::pair<u32, u32>> census_adds; // (position, segment)
@@ -2494,18 +2574,18 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
         if (s > 0) {
             // The segment's charge, as a block's entry makes it; out at its start where the budget
             // is spent (the registers to memory).
-            a.ldr_off(T0, RS, L.rs_budget, 8);
             seg_charges.push_back({a.pos(), s});
-            a.subs_imm(T0, T0, 0);
+            a.subs_imm(BUD, BUD, 0);
             const u32 ok = a.b_cond(PL);
+            seg_charges.push_back({a.pos(), s}); // spent: the charge given back
+            a.add_imm(BUD, BUD, 0);
             c.write_back();
             a.mov_imm(T0, ts.ea);
             a.str_off(T0, CPU, L.pc, 8);
             a.mov_imm(T0, L.exit_budget);
             a.str_off(T0, RS, L.rs_exit, 1);
-            a.ret();
+            c.leave();
             a.bind(ok, a.pos());
-            a.str_off(T0, RS, L.rs_budget, 8);
             if (L.census) {
                 a.ldr_off(T0, RS, L.rs_native, 8);
                 census_adds.push_back({a.pos(), s});
@@ -2550,12 +2630,16 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     for (const auto &[at, s] : seg_charges) a.patch(at, a.w[at] | count(segs[s].n));
     for (const auto &[at, s] : census_adds) a.patch(at, a.w[at] | count(segs[s].n));
     for (u32 at : c.back_charges) a.patch(at, a.w[at] | count(segs[0].n));
+    for (u32 at : c.back_refunds) a.patch(at, a.w[at] | count(segs[0].n));
     for (u32 at : c.back_census) a.patch(at, a.w[at] | count(segs[0].n));
     for (const auto &r : c.refunds) a.patch(r[0], a.w[r[0]] | count(segs[r[2]].n - r[1] - 1));
     a.bind(bail, a.pos());
+    const u32 bail_refund = a.pos();
+    a.add_imm(BUD, BUD, 0);
+    a.patch(bail_refund, a.w[bail_refund] | count(segs[0].n));
     a.mov_imm(T0, L.exit_budget);
     a.str_off(T0, RS, L.rs_exit, 1);
-    a.ret();
+    c.leave();
 
     auto b = std::make_unique<native_block>();
     b->ea = t.segments[0].ea;
@@ -2566,7 +2650,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     b->page = c.uses_fp ? (c.uses_vec ? G_FP_VEC : G_FP) : (c.uses_vec ? G_VEC : G_EVENT);
     // The entry's one guard store and the back edges': str xzr, [x22, #4096 * (1 + page)].
     const u32 guard = 0xF9000000u | ((4096 * (1 + b->page)) / 8) << 10 | RS << 5 | ZR;
-    a.patch(0, guard);
+    a.patch(1, guard);
     for (u32 at : c.back_guards) a.patch(at, guard);
     b->sites = std::move(c.sites);
     b->links = std::move(c.links);
