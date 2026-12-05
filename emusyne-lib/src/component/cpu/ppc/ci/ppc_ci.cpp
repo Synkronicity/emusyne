@@ -1,4 +1,5 @@
 #include "ppc_ci.h"
+#include "component/cpu/ppc/host_mmu/ppc_host_mmu.h"
 #include "ppc_ci_fault.h"
 #include "helpers/jit_guards.h"
 
@@ -1072,11 +1073,9 @@ constexpr u64 RMODE_OF_RN[4] = {0, 3, 1, 2};
 // VSCR[NJ] clear: native vector floating point always flushes denormals, as non-Java mode does.
 bool vec_off(const core &c) { return !(c.regs.msr & MSR_VEC) || !(c.regs.vscr & (1u << 16)); }
 
-// A store to an armed guard page of one of the thread's off contexts: a block's first instruction,
-// nothing run (the pc is already the block's, stored by whatever dispatched to it), or a loop's
-// back edge, its registers written back. The run state leaves with a guard exit, at a `ret` (x30 is
-// still the loop's). A back edge whose loop holds its registers in host registers has a branch
-// right after its guard, past the code that writes them back and leaves: that code instead.
+// A store to an armed guard page of one of the thread's off contexts: an FP or VMX block's entry
+// guard (the exact layout's before its charge: nothing run; free running's after it). The run state
+// leaves with a guard exit, at a `ret` (x30 is still the loop's), the budget from x15.
 bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
     auto *rs = reinterpret_cast<run_state *>(context.gpr[22]);
     const u64 base = reinterpret_cast<u64>(rs);
@@ -1085,8 +1084,7 @@ bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
     // budget (x15, jit::BUD) back to the run state.
     rs->exit = address < base + 2 * 4096 ? exit_kind::event : exit_kind::guard;
     rs->budget = static_cast<i64>(context.gpr[15]);
-    const u32 next = *reinterpret_cast<const u32 *>(context.pc + 4);
-    context.pc = (next & 0xFC000000u) == 0x14000000u ? context.pc + 8 : reinterpret_cast<u64>(jit::ret_stub());
+    context.pc = reinterpret_cast<u64>(jit::ret_stub());
     return true;
 }
 
@@ -1209,14 +1207,14 @@ void engine::link_native(block *b) {
     for (const auto &l : nb.links) {
         const u64 key = key_of(l.ea, l.physical, b->sf);
         if (auto f = blocks.find(key); f != blocks.end() && f->second->native) {
-            links_made += jit::link(nb, l.offset, f->second->native->code);
+            links_made += jit::link(nb, l.offset, *f->second->native);
         } else {
             pending_links[l.physical >> 12][key].emplace_back(&nb, l.offset);
         }
     }
     if (auto page = pending_links.find(b->physical >> 12); page != pending_links.end()) {
         if (auto p = page->second.find(key_of(b->ea, b->physical, b->sf)); p != page->second.end()) {
-            for (const auto &[from, offset] : p->second) links_made += jit::link(*from, offset, nb.code);
+            for (const auto &[from, offset] : p->second) links_made += jit::link(*from, offset, nb);
             page->second.erase(p);
         }
     }
@@ -1243,7 +1241,7 @@ void *engine::best_p(block *b) {
     if (jit && jit_sync && !b->native_tried) {
         b->native_tried = true;
         u32 ended_at = 0;
-        note_compiled(b, jit::compile(jit_layout, b->jit_words, b->jit_io, b->ea, b->physical, b->sf, &ended_at), ended_at);
+        note_compiled(b, jit::compile(jit_layout, b->jit_words, b->jit_io, b->ea, b->physical, b->sf, &ended_at, free_layouts()), ended_at);
     }
     return b->native ? b->native->P() : b->P();
 }
@@ -1354,7 +1352,7 @@ jit::trace engine::build_trace(core &c, const block &b) {
 }
 
 void engine::enqueue(core &c, block *b, u64 store_key) {
-    compile_job job{b->serial, store_key, b->ea, b->physical, b->sf, b->jit_words, b->jit_io};
+    compile_job job{b->serial, store_key, b->ea, b->physical, b->sf, free_layouts(), b->jit_words, b->jit_io};
     if (traces) {
         job.t = build_trace(c, *b);
         job.traced = !job.t.segments.empty();
@@ -1384,8 +1382,8 @@ bool engine::work_one() {
     }
     queued.fetch_sub(1, std::memory_order_acq_rel);
     u32 ended_at = 0;
-    auto nb = job.traced ? jit::compile_trace(jit_layout, job.t, job.sf, &ended_at)
-                         : jit::compile(jit_layout, job.words, job.io, job.ea, job.physical, job.sf, &ended_at);
+    auto nb = job.traced ? jit::compile_trace(jit_layout, job.t, job.sf, &ended_at, job.free_layout)
+                         : jit::compile(jit_layout, job.words, job.io, job.ea, job.physical, job.sf, &ended_at, job.free_layout);
     {
         const std::lock_guard held(jobs_lock);
         done.push_back({job.serial, job.store_key, std::move(nb), ended_at, std::move(job.pages)});
@@ -1530,6 +1528,16 @@ u64 engine::run(core &c, u64 budget) {
             mine.kicked = false;
             ++stats.event_exits;
             break;
+        }
+        // Rule 4's test (XBOX360_JIT_UNMAP_EVERY=n): every nth chain the windows' mappings dropped,
+        // so native accesses fault everywhere (with XBOX360_JIT_FAULT_SLOW_EVERY, some take the
+        // slow path).
+        static const u64 unmap_every = std::getenv("XBOX360_JIT_UNMAP_EVERY") ? std::strtoull(std::getenv("XBOX360_JIT_UNMAP_EVERY"), nullptr, 10) : 0;
+        static u64 chain_count = 0;
+        if (unmap_every && ++chain_count % unmap_every == 0) {
+            PPC::host_mmu::invalidate_all();
+            mine.key = ~0ull;
+            continue;
         }
         void *const *p = *reinterpret_cast<void *const *const *>(aperture + (pc << 1));
         const i64 before = rs.budget;
@@ -1839,7 +1847,14 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
         return false;
     }
     core &c = *reinterpret_cast<core *>(gprs[20]);
-    if (u32 physical{}; !outside && m.data_page(m.opaque, c, linear, write, physical) &&
+    // Rule 4's test (XBOX360_JIT_FAULT_SLOW_EVERY=n): every nth native fault takes the slow path
+    // (the interpreter runs the instruction from its start), as a device's would: where an emitter
+    // changed guest state before its access, the run leaves the CI's.
+    static const u64 slow_every = std::getenv("XBOX360_JIT_FAULT_SLOW_EVERY") ? std::strtoull(std::getenv("XBOX360_JIT_FAULT_SLOW_EVERY"), nullptr, 10) : 0;
+    static u64 fault_count = 0;
+    const bool forced_slow = slow_every && ++fault_count % slow_every == 0;
+    if (forced_slow) ++stats.forced_slow;
+    if (u32 physical{}; !forced_slow && !outside && m.data_page(m.opaque, c, linear, write, physical) &&
                         m.map(m.opaque, linear & ~0xfffu, physical & ~0xfffu, write)) {
         ++stats.native_window_maps;
         lock.unlock();
@@ -1862,7 +1877,9 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
         io_instructions.insert(at_physical);
         rebuild_page = at_physical >> 12;
     }
-    active->budget += static_cast<i64>(sg.n - instruction);
+    // What the segment did not run, back (the exact layout's: free running's charges are not exact,
+    // and a refund there could hand back budget a kick took).
+    if (!nb->free_layout) active->budget += static_cast<i64>(sg.n - instruction);
     active->at = nullptr;
     active->exit = exit_kind::interp;
     ++stats.native_slow;
@@ -1904,6 +1921,7 @@ void engine::print_stats() const {
                  static_cast<unsigned long long>(s.guard_exits), static_cast<unsigned long long>(s.event_exits),
                  static_cast<unsigned long long>(s.context_entries[1]),
                  static_cast<unsigned long long>(s.context_entries[2]), static_cast<unsigned long long>(s.context_entries[3]));
+    if (s.forced_slow) std::fprintf(stderr, "[ppc-jit] rule 4's test: %llu native faults sent the slow way\n", static_cast<unsigned long long>(s.forced_slow));
     std::fprintf(stderr, "[ppc-jit] guard exits where: MSR[FP] clear %llu, FPSCR[RN] not nearest %llu, FPSCR[NI] %llu, MSR[VEC] clear %llu, VSCR[NJ] clear %llu\n",
                  static_cast<unsigned long long>(s.guard_why[0]), static_cast<unsigned long long>(s.guard_why[1]),
                  static_cast<unsigned long long>(s.guard_why[2]), static_cast<unsigned long long>(s.guard_why[3]),

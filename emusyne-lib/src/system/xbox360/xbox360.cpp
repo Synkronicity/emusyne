@@ -841,6 +841,7 @@ void core::free_stop() {
     for (auto &c : threads) c.mem.time_base = nullptr;
     threaded = false;
     ci.shared = false;
+    ci.free_running = false;
     ci.collect();
     free_dead = 0;
     iic.hold_ipis = true;
@@ -892,6 +893,7 @@ void core::run_free(u64 budget) {
         }
         threaded = true;
         ci.shared = true;
+        ci.free_running = true;
         iic.hold_ipis = false;
         {
             const char *poll = test_env("XBOX360_IDLE_POLL_US");

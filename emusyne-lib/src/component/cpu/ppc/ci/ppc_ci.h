@@ -10,6 +10,7 @@
 // This first version runs the reference mode: one host thread, exact slices, its runs identical to
 // the interpreter's. An instruction it has no handler for ends its block, and the interpreter runs
 // it (core::run(1)), so every instruction runs from the start.
+#include <cstdlib>
 #include <csetjmp>
 #include <map>
 #include <mutex>
@@ -144,6 +145,8 @@ struct counters {
     // Guard exits by what made the context off: MSR[FP] clear, FPSCR[RN] not nearest, FPSCR[NI],
     // MSR[VEC] clear, VSCR[NJ] clear.
     u64 guard_why[5]{};
+    // Rule 4's test: native faults sent the slow way on purpose.
+    u64 forced_slow{};
     // Where native code stopped short, by the instruction's mnemonic (what to emit next).
     std::unordered_map<std::string, u64> native_ends;
     // Slow accesses by guest page (the first few hundred pages seen), to find what they are.
@@ -217,6 +220,15 @@ struct engine {
     static void link_fill(cell *link, void *const *p);
     // jit_guards::kick_budget: on the kicked thread, its vCPU stopped.
     static void kick_budget(u64 live, bool native);
+    // Native code built now takes free running's entry layout (the engine shared between threads;
+    // XBOX360_JIT_EXACT_LAYOUT=1: never).
+    bool free_layouts() const {
+        static const bool exact = std::getenv("XBOX360_JIT_EXACT_LAYOUT") != nullptr;
+        return free_running && !exact;
+    }
+    // Set by the machine while its threads free run (real time: counts need not be exact); not by
+    // the fixed clock's threaded mode, which shares the engine too.
+    bool free_running{};
     u64 ci_links{};
     // Asked of the machine when a job is queued: wake a thread that could take it.
     void (*wake_worker)(void *opaque){};
@@ -246,6 +258,8 @@ struct engine {
         u64 serial{}, store_key{}, ea{};
         u32 physical{};
         bool sf{};
+        // Free running's entry layout (the engine shared when it was queued).
+        bool free_layout{};
         std::vector<u32> words;
         std::vector<bool> io;
         // A trace instead, and the other pages it reads with their generations then.

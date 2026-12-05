@@ -131,6 +131,13 @@ struct native_block {
     u32 end_op{};
     u64 executions{};
     guard page{};
+    // Its entry: whether it has a guard store (it may use FP or VMX: its context's check), and its
+    // layout. The exact one (the fixed clock's, the CI's shape): the budget's load, the guard, the
+    // charge. Free running's: the load, the charge, the guard; a forward link enters past the
+    // charge (counts need not be exact there; every cycle of blocks has a backward link, which
+    // charges, so a kick still stops any loop).
+    bool guarded{};
+    bool free_layout{};
     std::vector<site> sites;
     // Hard links (rule 6): each static exit to a block in its own page, a `b` slot (an instruction
     // index into the code) that branches to the dispatch after it until linked to the target's
@@ -159,9 +166,10 @@ struct native_block {
 // `io[i]` true where instruction i is a device's (native code stops before it). Returns null
 // where not even the first instruction has an emitter.
 std::unique_ptr<native_block> compile(const layout &L, const std::vector<u32> &words, const std::vector<bool> &io, u64 ea,
-                                      u32 physical, bool sf, u32 *ends_at_op = nullptr);
+                                      u32 physical, bool sf, u32 *ends_at_op = nullptr, bool free_layout = false);
 // A trace's native code (its first segment's address and page the block's); null as above.
-std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, bool sf, u32 *ends_at_op = nullptr);
+std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, bool sf, u32 *ends_at_op = nullptr,
+                                            bool free_layout = false);
 // The code pool: false where none is available (the JIT then stays off).
 bool code_pool_ready();
 // Allocations of code memory reused, and native blocks freed.
@@ -171,7 +179,7 @@ void *ret_stub();
 // Native code can be patched in place (the pool writable as it is executable: EL1's).
 bool can_link();
 // A link slot of b made a branch to the target's native code (false where out of a branch's reach).
-bool link(native_block &b, u32 offset, const u8 *target);
+bool link(native_block &b, u32 offset, const native_block &target);
 // The native block whose code holds host address pc, from a header search (the caller keeps the
 // blocks; this only reads the header in front of a code start it knows).
 inline native_block *owner_of_code(u8 *code) { return *reinterpret_cast<native_block **>(code - 8); }

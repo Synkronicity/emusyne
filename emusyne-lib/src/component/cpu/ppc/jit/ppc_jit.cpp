@@ -380,21 +380,9 @@ struct compiler {
             a.add_imm(T0, T0, 0);
             a.str_off(T0, RS, L.rs_native, 8);
         }
-        if (guarded) {
-            back_guards.push_back(a.pos());
-            a.str_off(ZR, RS, 4096 * (1 + G_EVENT), 8);
-        }
-        if (keep && guarded) {
-            // The guard's fault (an event) goes on two instructions past it (the CI's on_guard,
-            // where the branch after the store says so): the registers to memory, and out at the
-            // loop's start.
-            const u32 over = a.b();
-            write_back();
-            a.mov_imm(T0, trace_start);
-            a.str_off(T0, CPU, L.pc, 8);
-            leave();
-            a.bind(over, a.pos());
-        }
+        // No guard here: the context a guard checks cannot change inside a chain (what changes
+        // MSR[FP/VEC], FPSCR[NI] or VSCR[NJ] ends it), and events take the budget (the charge
+        // below).
         back_charges.push_back(a.pos());
         a.subs_imm(BUD, BUD, 0);
         const u32 ok = a.b_cond(PL);
@@ -2744,12 +2732,19 @@ void *ret_stub() {
 
 bool can_link() { return g_jit_guards.code_writable; }
 
-bool link(native_block &b, u32 offset, const u8 *target) {
+bool link(native_block &b, u32 offset, const native_block &to) {
     static const bool dry = std::getenv("XBOX360_JIT_LINK_DRY") != nullptr;
     if (dry) return false;
     u32 *slot = reinterpret_cast<u32 *>(b.code) + offset;
-    // Past the target's budget load (the budget is live in its register already).
-    target += 4;
+    // Where to enter: always past the budget's load (live in x15). The guard skipped where the
+    // source runs only in contexts the target's guard passes (its class at least the target's:
+    // FP 1, VMX 2). Free running, a forward link enters past the charge too; a backward one charges.
+    const bool covered = (b.page & to.page) == to.page;
+    u32 skip;
+    if (!to.free_layout) skip = to.guarded && covered ? 8 : 4;
+    else if (to.ea <= b.ea) skip = 4;
+    else skip = to.guarded && covered ? 16 : 12;
+    const u8 *target = to.code + skip;
     const i64 delta = (reinterpret_cast<i64>(target) - reinterpret_cast<i64>(slot)) / 4;
     if (delta < -(1 << 25) || delta >= (1 << 25)) return false;
     __atomic_store_n(slot, 0x14000000u | (static_cast<u32>(delta) & 0x3ffffff), __ATOMIC_RELEASE);
@@ -2767,10 +2762,10 @@ const site *site_at(const native_block &b, u64 pc) {
 }
 
 std::unique_ptr<native_block> compile(const layout &L, const std::vector<u32> &words, const std::vector<bool> &io, u64 ea,
-                                      u32 physical, bool sf, u32 *ends_at_op) {
+                                      u32 physical, bool sf, u32 *ends_at_op, bool free_layout) {
     trace t;
     t.segments.push_back({ea, physical, words, io});
-    return compile_trace(L, t, sf, ends_at_op);
+    return compile_trace(L, t, sf, ends_at_op, free_layout);
 }
 
 // What a loop's dry pass found (compile_trace): the guest registers its code held and wrote, and
@@ -2781,7 +2776,7 @@ struct loop_plan {
 };
 
 std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool sf, u32 *ends_at_op, const loop_plan *keep,
-                                           loop_plan *dry, bool guarded);
+                                           loop_plan *dry, bool guarded, bool free_layout);
 
 // An instruction FP's or VMX's emitter might take (a generous reading of its name: a block without
 // one needs no guard store).
@@ -2794,7 +2789,7 @@ bool maybe_fp_or_vec(u32 op) {
                           n.substr(0, 4) == "mtfs" || n == "mfvscr" || n == "mtvscr" || n.substr(0, 2) == "ds");
 }
 
-std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, bool sf, u32 *ends_at_op) {
+std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, bool sf, u32 *ends_at_op, bool free_layout) {
     MIR_code_alloc *alloc = jsm::mir_code::allocator();
     if (!alloc || !L.ready || t.segments.empty() || t.segments[0].words.empty()) return nullptr;
     // A loop: built once to learn its registers, then for real with them held across its back edges
@@ -2809,14 +2804,14 @@ std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, boo
     const loop_plan *keep = nullptr;
     loop_plan plan;
     if (t.loops && !no_loop_regs) {
-        compile_pass(L, t, sf, nullptr, nullptr, &plan, guarded);
+        compile_pass(L, t, sf, nullptr, nullptr, &plan, guarded, free_layout);
         if (plan.closed_loop && !plan.evicted && std::popcount(plan.touched) <= static_cast<int>(POOL_SIZE)) keep = &plan;
     }
-    return compile_pass(L, t, sf, ends_at_op, keep, nullptr, guarded);
+    return compile_pass(L, t, sf, ends_at_op, keep, nullptr, guarded, free_layout);
 }
 
 std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool sf, u32 *ends_at_op, const loop_plan *keep,
-                                           loop_plan *dry, bool guarded) {
+                                           loop_plan *dry, bool guarded, bool free_layout) {
     MIR_code_alloc *alloc = jsm::mir_code::allocator();
     compiler c(L, sf);
     c.guarded = guarded;
@@ -2825,10 +2820,12 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     // the block's one guard (no FP or VMX emitted yet: G0), then the CI's budget charge for the
     // first segment.
     a.ldr_off(BUD, RS, L.rs_budget, 8);
-    if (guarded) a.str_off(ZR, RS, 4096 * (1 + G_EVENT), 8);
+    u32 guard_at = ~0u;
+    if (guarded && !free_layout) guard_at = a.pos(), a.str_off(ZR, RS, 4096 * (1 + G_EVENT), 8);
     const u32 charge = a.pos();
     a.subs_imm(BUD, BUD, 0); // patched with the first segment's count
     const u32 bail = a.b_cond(MI);
+    if (guarded && free_layout) guard_at = a.pos(), a.str_off(ZR, RS, 4096 * (1 + G_EVENT), 8);
     // The census: the instructions to run at rs_native, and this block's executions (its record
     // from the code's header, 8 bytes before the first instruction).
     std::vector<std::pair<u32, u32>> census_adds; // (position, segment)
@@ -2936,7 +2933,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
         dry->touched = c.touched;
         dry->written = c.written;
         dry->evicted = c.evicted;
-        dry->closed_loop = !c.back_guards.empty();
+        dry->closed_loop = !c.back_charges.empty();
         return nullptr;
     }
     if (n == 0) return nullptr;
@@ -2953,7 +2950,11 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     for (u32 at : c.back_charges) a.patch(at, a.w[at] | count(segs[0].n));
     for (u32 at : c.back_refunds) a.patch(at, a.w[at] | count(segs[0].n));
     for (u32 at : c.back_census) a.patch(at, a.w[at] | count(segs[0].n));
-    for (const auto &r : c.refunds) a.patch(r[0], a.w[r[0]] | count(segs[r[2]].n - r[1] - 1));
+    // A mid-block exit's refund of what it did not run, in the exact layout only: free running, a
+    // block entered by a forward link was never charged, and a refund would hand back budget a kick
+    // had taken (the chain would then not leave for its interrupt).
+    if (!free_layout)
+        for (const auto &r : c.refunds) a.patch(r[0], a.w[r[0]] | count(segs[r[2]].n - r[1] - 1));
     a.bind(bail, a.pos());
     const u32 bail_refund = a.pos();
     a.add_imm(BUD, BUD, 0);
@@ -2963,7 +2964,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     c.leave();
 
     // FP or VMX where the names said none: built again with guards (a safety net).
-    if (!guarded && (c.uses_fp || c.uses_vec)) return compile_pass(L, t, sf, ends_at_op, keep, nullptr, true);
+    if (!guarded && (c.uses_fp || c.uses_vec)) return compile_pass(L, t, sf, ends_at_op, keep, nullptr, true, free_layout);
     auto b = std::make_unique<native_block>();
     b->ea = t.segments[0].ea;
     b->physical = t.segments[0].physical;
@@ -2973,8 +2974,9 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     b->page = c.uses_fp ? (c.uses_vec ? G_FP_VEC : G_FP) : (c.uses_vec ? G_VEC : G_EVENT);
     // The entry's one guard store and the back edges': str xzr, [x22, #4096 * (1 + page)].
     const u32 guard = 0xF9000000u | ((4096 * (1 + b->page)) / 8) << 10 | RS << 5 | ZR;
-    if (guarded) a.patch(1, guard);
-    for (u32 at : c.back_guards) a.patch(at, guard);
+    if (guarded) a.patch(guard_at, guard);
+    b->guarded = guarded;
+    b->free_layout = free_layout;
     b->sites = std::move(c.sites);
     b->links = std::move(c.links);
     const size_t bytes = 16 + a.w.size() * 4;
