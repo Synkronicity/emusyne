@@ -193,24 +193,54 @@ void core::apu_thread_main() {
     if (apu_host.thread.setup) apu_host.thread.setup();
     apu_host.thread.ready.store(true, std::memory_order_release);
     auto &apu_thread = apu_host.thread;
+    u64 apu_done = apu_thread.done.load(std::memory_order_relaxed), apu_epoch = apu_thread.epoch.load(std::memory_order_relaxed);
     while (!apu_thread.quit.load(std::memory_order_acquire)) {
         const u64 seen = apu_thread.signal.load(std::memory_order_acquire);
         const u64 epoch = apu_thread.epoch.load(std::memory_order_acquire);
         u64 horizon = apu_thread.horizon.load(std::memory_order_acquire);
         const bool async = apu_thread.async.load(std::memory_order_relaxed);
-        if (async && dynamic.live && dynamic.host.counter)
-            horizon = std::max(horizon, std::min(board_at(dynamic.host.thread_now()), horizon + follow_ticks));
+        // The APU keeps its own time, `done` here: what it has rendered. Following the host's clock in real time, it
+        // runs ahead of the CPU's time or behind it by the lead the host's audio asks for (skew): the sound device's
+        // clock runs a few tens of ppm off the host's, and the lead keeps its ring fed with frames the APU rendered,
+        // never repeated or dropped ones. The game sees its sample clock run that little faster or slower. What
+        // passes between the APU and the CPU is in the CPU's time: the horizon and an urgent target come in with
+        // the skew added, and apu_thread.done goes out with it taken off, so a sync never waits on the skew.
+        // Leading is real time's (async, dynamic): not dynamic.live, which is off between the CPU's slices.
+        const bool leads = async && dynamic.enabled && dynamic.host.counter, follows = leads && dynamic.live;
+        i64 skew = 0;
+        if (audio_ring) {
+            if (audio_ring->producer_leads.load(std::memory_order_relaxed) != leads) {
+                audio_ring->lead_frames.store(0, std::memory_order_relaxed);
+                audio_ring->producer_leads.store(leads, std::memory_order_relaxed);
+            }
+            if (leads) skew = static_cast<i64>(audio_ring->lead_frames.load(std::memory_order_relaxed)) * static_cast<i64>(step_ticks) / 32;
+        }
+        const auto apu_time = [skew](u64 cpu_time) {
+            return skew >= 0 ? cpu_time + static_cast<u64>(skew) : cpu_time - std::min(cpu_time, static_cast<u64>(-skew));
+        };
+        if (epoch != apu_epoch) { // a reset: the APU starts again at the CPU's time
+            apu_epoch = epoch;
+            apu_done = apu_thread.done.load(std::memory_order_relaxed);
+        }
+        horizon = apu_time(horizon);
+        if (follows)
+            horizon = std::max(horizon, std::min(apu_time(board_at(dynamic.host.thread_now())), horizon + follow_ticks));
+        const auto publish_done = [&](u64 at) {
+            const u64 cpu_time = skew >= 0 ? at - std::min(at, static_cast<u64>(skew)) : at + static_cast<u64>(-skew);
+            if (cpu_time > apu_thread.done.load(std::memory_order_relaxed)) apu_thread.done.store(cpu_time, std::memory_order_release);
+        };
         if (async) {
             while (apu_thread.lock.test_and_set(std::memory_order_acquire)) relax();
             if (apu_thread.epoch.load(std::memory_order_relaxed) == epoch) {
                 apu_state_lock state(*this);
-                apu_thread_service(apu_thread.done.load(std::memory_order_relaxed));
+                apu_thread_service(apu_done);
                 publish_apu_lines(true);
             }
             apu_thread.lock.clear(std::memory_order_release);
         }
-        u64 done = apu_thread.done.load(std::memory_order_relaxed);
-        const u64 ahead = apu_thread.urgent.load(std::memory_order_acquire) > done ? 1 : step_ticks;
+        publish_done(apu_done);
+        u64 done = apu_done;
+        const u64 ahead = apu_time(apu_thread.urgent.load(std::memory_order_acquire)) > done ? 1 : step_ticks;
         if (apu_thread.failed.load(std::memory_order_relaxed) || stopped.valid || horizon < done + ahead) {
             static const u32 sleep_us = [] { // TEMP: a real sleep, not MWAITX
                 const char *v = test_env("XBOX_APU_SLEEP");
@@ -261,8 +291,8 @@ void core::apu_thread_main() {
                 apu_state_lock state(*this);
                 publish_apu_lines(true);
             }
-            done = reached_at;
-            apu_thread.done.store(done, std::memory_order_release);
+            done = apu_done = reached_at;
+            publish_done(done);
             apu_thread.lock.clear(std::memory_order_release);
             apu_thread.steps++;
             if (held) {

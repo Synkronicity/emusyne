@@ -205,8 +205,10 @@ struct audio_stream {
     // Audio thread only: the device's clock and the emulation's run a few tens of ppm apart, which slowly drains
     // or fills the ring. Where its level leaves the band between a period and a half and four periods, a stream
     // played as it is repeats or drops one frame a period, and a resampled one runs its input 1/1000 slower or
-    // faster until the level is back between two and three periods.
+    // faster until the level is back between two and three periods. A writer that renders ahead is asked for a
+    // block more or less of lead instead (ask_lead); lead_wait is the periods before it may be asked again.
     i32 drift{};
+    u32 lead_wait{};
 
     // Fade-out: emulator thread sets fade_out_steps > 0 to start a fade.
     // Audio callback decrements by 1 each period; at 0 it locks and drains.
@@ -379,6 +381,28 @@ static cc_bool stream_rsout_cb(void *ud, const cc_s32f *frame, cc_u8f total_samp
 
 // ── Direct drain (no resampling, stream already at output rate) ───────────────
 
+// A writer that renders ahead or behind its clock (helpers/audio_ring.h) is asked for a block more lead when the level
+// is low (side 1) and a block less when it is high (-1), at most once in four periods, so each ask has played out
+// before the next. True while that keeps the level: then no frame is repeated or dropped. Past 100 ms either way the
+// stream slips frames as any other.
+static bool ask_lead(audio_stream &s, i32 side)
+{
+    audio_output_ring &ring = s.ring;
+    if (!ring.producer_leads.load(std::memory_order_relaxed)) return false;
+    if (s.lead_wait) {
+        s.lead_wait--;
+        return true;
+    }
+    const i32 lead = ring.lead_frames.load(std::memory_order_relaxed) + side * audio_output_ring::lead_step;
+    if (lead > static_cast<i32>(s.sample_rate / 10) || lead < -static_cast<i32>(s.sample_rate / 10)) return false;
+    ring.lead_frames.store(lead, std::memory_order_relaxed);
+    s.lead_wait = 3;
+#ifdef EMUSYNE_AUDIO_CAPTURE
+    ring.watch_slip(side > 0 ? 4 : 5);
+#endif
+    return true;
+}
+
 // slip 1 plays the period's last frame twice (one frame less from the ring), -1 drops one frame first (one more).
 static void drain_stream_to_accum(audio_stream &s, f32 *accum, u32 frames, u32 stride, i32 slip = 0)
 {
@@ -478,8 +502,8 @@ static void data_callback(ma_device *device, void *output,
                 const u32 level = s.ring.available();
                 const u32 period = static_cast<u32>(static_cast<f32>(frame_count) * static_cast<f32>(s.cur_base_rate) * sp /
                                                     static_cast<f32>(device->sampleRate)) + 1;
-                if (level < period + period / 2) s.drift = -1;
-                else if (level > period * 4) s.drift = 1;
+                if (level < period + period / 2) s.drift = ask_lead(s, 1) ? 0 : -1;
+                else if (level > period * 4) s.drift = ask_lead(s, -1) ? 0 : 1;
                 else if (level >= period * 2 && level <= period * 3) s.drift = 0;
 #ifdef EMUSYNE_AUDIO_CAPTURE
                 if (s.drift) s.ring.watch_slip(s.drift > 0 ? 2 : 3);
@@ -542,7 +566,8 @@ static void data_callback(ma_device *device, void *output,
             }
             s.refilling = false;
             const u32 level = s.ring.available();
-            const i32 slip = level < frame_count + frame_count / 2 ? 1 : level > frame_count * 4 ? -1 : 0;
+            i32 slip = level < frame_count + frame_count / 2 ? 1 : level > frame_count * 4 ? -1 : 0;
+            if (slip && ask_lead(s, slip)) slip = 0;
 #ifdef EMUSYNE_AUDIO_CAPTURE
             if (slip) s.ring.watch_slip(slip > 0 ? 0 : 1);
 #endif

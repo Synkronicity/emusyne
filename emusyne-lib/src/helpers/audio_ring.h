@@ -81,6 +81,13 @@ struct audio_output_ring {
     alignas(64) std::atomic<u32> rm_read{0};
     u32 rm_last_rate{0};
 
+    // A writer that can render ahead of its clock or behind it (the Xbox's APU in real time) sets producer_leads.
+    // Then the callback keeps the level in its band by asking for a block more or less of lead (lead_frames, below
+    // none: behind), not by repeating or dropping a frame: every frame played is one the writer rendered.
+    static constexpr i32 lead_step = 32;
+    alignas(64) std::atomic<bool> producer_leads{false};
+    std::atomic<i32> lead_frames{0};
+
 #ifdef EMUSYNE_AUDIO_CAPTURE
     // The audio watch. The callback leaves what it found (too few frames, a latency-cap skip); the writer's next
     // push reports it, so the audio thread never prints.
@@ -91,8 +98,9 @@ struct audio_output_ring {
     std::atomic<u64> watch_push_ns{0}; // the writer's last push
     u64 watch_drop_began{0}; // writer only: a run of pushes a full ring dropped from
     u32 watch_dropped{0}, watch_drop_pushes{0};
-    // Callback: drift corrections (frames repeated, frames dropped, periods run slower, periods run faster).
-    std::atomic<u32> watch_slips[4]{};
+    // Callback: drift corrections (frames repeated, frames dropped, periods run slower, periods run faster, lead
+    // asked up a block, lead asked down a block).
+    std::atomic<u32> watch_slips[6]{};
     u64 watch_slip_ns{0}; // writer only: the last drift report
     inline void watch_slip(u32 kind) noexcept { watch_slips[kind].fetch_add(1, std::memory_order_relaxed); }
     u64 watch_pace_ns{0}; // writer only: the frames pushed in the last whole second
@@ -131,12 +139,13 @@ struct audio_output_ring {
         }
         if (now - watch_slip_ns >= 10'000'000'000ull) {
             if (watch_slip_ns) {
-                u32 n[4];
-                for (u32 k = 0; k < 4; ++k) n[k] = watch_slips[k].exchange(0, std::memory_order_relaxed);
-                if (n[0] | n[1] | n[2] | n[3])
+                u32 n[6];
+                for (u32 k = 0; k < 6; ++k) n[k] = watch_slips[k].exchange(0, std::memory_order_relaxed);
+                if (n[0] | n[1] | n[2] | n[3] | n[4] | n[5])
                     audio_watch::note("%uch ring: drift in the last %.0f s: %u frames repeated, %u dropped, %u periods slower, %u "
-                                      "faster; %u queued", channels, static_cast<f64>(now - watch_slip_ns) * 1e-9, n[0], n[1],
-                                      n[2], n[3], queued());
+                                      "faster, lead %u blocks up, %u down (now %d frames); %u queued", channels,
+                                      static_cast<f64>(now - watch_slip_ns) * 1e-9, n[0], n[1], n[2], n[3], n[4], n[5],
+                                      lead_frames.load(std::memory_order_relaxed), queued());
             }
             watch_slip_ns = now;
         }
