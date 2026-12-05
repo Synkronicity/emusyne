@@ -26,5 +26,11 @@ struct jit_guards {
     // The host's code pool stays writable while executable (EL1's ordinary RW pool): native code
     // may be patched in place (hard links).
     bool code_writable{};
+    // A kick without a guard page (the PowerPC JIT, 2026-12-05): the machine's handler, on the
+    // kicked vCPU's own thread with it stopped, takes the chain's remaining budget (`live`: native
+    // code's x15 where the vCPU stopped in native code, else the run state's), so the chain leaves
+    // at its next charge; the host then sets x15 to 0 itself where `native`. Null: the kick arms
+    // the event pages as before.
+    void (*kick_budget)(u64 live, bool native){};
 };
 inline jit_guards g_jit_guards{};

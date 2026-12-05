@@ -160,6 +160,13 @@ struct engine_thread_state {
     run_state *active{};
     // The engine running on this thread (a CI link's first fill reaches it here).
     engine *self{};
+    // A kick (engine::kick_budget) took the chain's remaining budget: given back when the chain
+    // returns, and the run ends there.
+    i64 forfeit{};
+    bool kicked{};
+    // Inside a chain (engine::enter's call): only then does a kick take the budget; outside one
+    // it only marks the run to end at its next turn.
+    bool in_chain{};
 };
 
 struct engine {
@@ -208,6 +215,8 @@ struct engine {
     // A CI link's first fill (a static branch's target in its own page): the target's P into the
     // link cell, the cell noted on the target block. From a cell, on the chain's thread.
     static void link_fill(cell *link, void *const *p);
+    // jit_guards::kick_budget: on the kicked thread, its vCPU stopped.
+    static void kick_budget(u64 live, bool native);
     u64 ci_links{};
     // Asked of the machine when a job is queued: wake a thread that could take it.
     void (*wake_worker)(void *opaque){};

@@ -390,12 +390,25 @@ void x360_wait_until(uint64_t counter) {
 // as a sleep until the armed deadline (without one a WFI is an exit it does not expect). An expiry
 // between a wait's last look at the clock and its WFI would leave that WFI with no deadline: the
 // handler also wakes its own vCPU, so that WFI ends at once and the wait looks again.
-uint64_t x360_timer(void *, uint64_t, uint64_t counter, const timer_registers &registers) {
+// A kick's work without a guard page (jit_guards::kick_budget): the chain's budget taken, x15 set
+// to 0 where the vCPU stopped in native code (the JIT's pool), so the chain leaves at its next
+// charge. No page table is edited and no TLB invalidated.
+bool kick_by_budget(uint64_t pc, const timer_registers &registers) {
+    if (!g_jit_guards.kick_budget) return false;
+    const bool native = code_memory::contains(pc, 4);
+    // x15 holds the budget past a block's entry, not at the load that fills it (ldr x15, [x22, #n]):
+    // there the run state's is the live one.
+    const bool live = native && (*reinterpret_cast<const uint32_t *>(pc) & 0xFFC003FFu) != (0xF9400000u | 22u << 5 | 15u);
+    g_jit_guards.kick_budget(live ? registers.get(15) : 0, live);
+    if (native) registers.set(15, 0);
+    return true;
+}
+uint64_t x360_timer(void *, uint64_t pc, uint64_t counter, const timer_registers &registers) {
     wake(current_vcpu());
     // Free running, the timer is also the thread's decrementer (rule 5): its event pages armed, so
     // native code leaves at its next block entry for the chunk loop to take it. Where an arm is
     // refused (the vCPU stopped inside the runtime's lock or a stub), the timer comes again in 5 us.
-    if (g_jit_guards.timer_events)
+    if (g_jit_guards.timer_events && !kick_by_budget(pc, registers))
         for (unsigned i = 0; i < g_jit_guards.event_count; ++i)
             if (!registers.protect_guard(g_jit_guards.event_first + i)) return counter + guest_counter_frequency() / 200000;
     return 0;
@@ -405,7 +418,8 @@ uint64_t x360_timer(void *, uint64_t, uint64_t counter, const timer_registers &r
 // Native code's context is in x22 (its run state; the event page 4 KB after it): only that page is
 // armed, one page's invalidation. Stopped anywhere else, all of them (the next chain's context is
 // not known), which the runtime widens to all of EL1's TLB on every core.
-void x360_kick(void *, uint64_t, const timer_registers &registers) {
+void x360_kick(void *, uint64_t pc, const timer_registers &registers) {
+    if (kick_by_budget(pc, registers)) return;
     const unsigned v = current_vcpu();
     const uint64_t page = registers.get(22) + 4096;
     if (v < MAX_VCPUS)

@@ -100,6 +100,12 @@ bool describe_access(u32 op, access_desc &d) {
 }
 
 namespace {
+// A VMX op the interpreter's handler may run from native code: computation only (not a load or a
+// store, not mtvscr, which changes the context; not the D3D packs, whose unknown types stop).
+bool pure_vmx(std::string_view n) {
+    if (n.empty() || n[0] != 'v') return false;
+    return n.substr(0, 4) != "vpkd" && n.substr(0, 5) != "vupkd";
+}
 struct compiler {
     const layout &L;
     bool sf;
@@ -139,6 +145,9 @@ struct compiler {
     // back edge in that state goes round with no stores or loads, one in another writes them back
     // and goes round through the loads. The guest registers held and written (the dry pass's
     // findings for the real one), and whether a register was ever evicted.
+    // The block has guard stores (entry and back edges): only where it may use FP or VMX, whose
+    // contexts (G1-G3) a guard checks. Kicks take the budget instead (jit_guards::kick_budget).
+    bool guarded{true};
     bool loop_keep{};
     u32 loop_pre{}, head_loaded{}, head_dirty{};
     u8 head_host[32]{};
@@ -371,9 +380,11 @@ struct compiler {
             a.add_imm(T0, T0, 0);
             a.str_off(T0, RS, L.rs_native, 8);
         }
-        back_guards.push_back(a.pos());
-        a.str_off(ZR, RS, 4096 * (1 + G_EVENT), 8);
-        if (keep) {
+        if (guarded) {
+            back_guards.push_back(a.pos());
+            a.str_off(ZR, RS, 4096 * (1 + G_EVENT), 8);
+        }
+        if (keep && guarded) {
             // The guard's fault (an event) goes on two instructions past it (the CI's on_guard,
             // where the branch after the store says so): the registers to memory, and out at the
             // loop's start.
@@ -1846,7 +1857,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     // vspltisw: SIMM (the same field, sign-extended) in every word.
     // Float compares (fcmp: each input flushed in non-Java mode; NaN compares false), with the
     // record form's CR6.
-    if (!v128 && (name == "vcmpeqfp" || name == "vcmpgefp" || name == "vcmpgtfp")) {
+    if (base == "vcmpeqfp" || base == "vcmpgefp" || base == "vcmpgtfp") {
         uses_vec = true;
         vbase();
         a.mov_imm(T0, 0x7f800000u);
@@ -1861,11 +1872,11 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
             a.bsl_16b(29, 28, r);
             a.orr_16b(r, 29, 29);
         }
-        if (name == "vcmpeqfp") a.fcmeq_4s(2, 0, 1);
-        else if (name == "vcmpgefp") a.fcmge_4s(2, 0, 1);
+        if (base == "vcmpeqfp") a.fcmeq_4s(2, 0, 1);
+        else if (base == "vcmpgefp") a.fcmge_4s(2, 0, 1);
         else a.fcmgt_4s(2, 0, 1);
         vst(2, d);
-        if (op & 0x400) {
+        if (op & (v128 ? 0x40u : 0x400u)) { // the record form (VMX128's Rc is bit 6)
             a.uminv_16b(3, 2);
             a.fmov_w_s(T0, 3);
             a.cmp_imm(T0, 0xff, false);
@@ -1880,14 +1891,76 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         }
         return result::done;
     }
-    // vsel: vA's bits where vC's are clear, vB's where set (a bsl with vC as the mask).
-    if (!v128 && name == "vsel") {
+    // vsel: vA's bits where vC's are clear, vB's where set (a bsl with vC as the mask); vsel128's
+    // mask is vD's old value.
+    if (base == "vsel") {
         uses_vec = true;
         vbase();
         vld(0, va);
         vld(1, vb);
-        vld(2, (op >> 6) & 31);
+        vld(2, v128 ? d : (op >> 6) & 31);
         a.bsl_16b(2, 1, 0);
+        vst(2, d);
+        return result::done;
+    }
+    // vcmpequw128 (cmp_eq on words), its record form's CR6 by bit 6.
+    if (name == "vcmpequw128") {
+        uses_vec = true;
+        vbase();
+        vld(0, va);
+        vld(1, vb);
+        a.v3(buffer::V_CMEQ, 2, 2, 0, 1);
+        vst(2, d);
+        if (op & 0x40) {
+            a.uminv_16b(3, 2);
+            a.fmov_w_s(T0, 3);
+            a.cmp_imm(T0, 0xff, false);
+            a.cset(T0, EQ, false);
+            a.umaxv_16b(3, 2);
+            a.fmov_w_s(T1, 3);
+            a.cmp_imm(T1, 0, false);
+            a.cset(T1, EQ, false);
+            a.lsl_imm(T0, T0, 3, false);
+            a.orr(T0, T0, T1, false, 0, 1);
+            a.str_off(T0, CPU, L.crf + 6, 1);
+        }
+        return result::done;
+    }
+    // vsl/vsr: the whole register, as one big-endian 128-bit number, shifted left or right by vB's
+    // byte 15's low three bits (shift_bits), in two general registers.
+    if (!v128 && (name == "vsl" || name == "vsr")) {
+        uses_vec = true;
+        vbase();
+        vld(0, va);
+        vld(1, vb);
+        a.rev32_16b(0, 0);                 // bytes in element order
+        a.fmov_x_d(T0, 0);
+        a.rev64(T0, T0);                   // bytes 0-7: the high half
+        a.umov_d1(T1, 0);
+        a.rev64(T1, T1);                   // bytes 8-15: the low half
+        a.umov_s3(T2, 1);                  // vB's word 3; its byte 15 is the word's low byte
+        a.and_imm(T2, T2, 7, false);       // n
+        a.mov_imm(T3, 64);
+        a.sub(T3, T3, T2, false);          // 64 - n (64 where n is 0: a shift of 0 there, masked below)
+        a.cmp_imm(T2, 0, false);
+        if (name == "vsl") {
+            a.lsrv(T4, T1, T3);            // the low half's bits into the high
+            a.csel(T4, ZR, T4, EQ);
+            a.lslv(T0, T0, T2);
+            a.orr(T0, T0, T4);
+            a.lslv(T1, T1, T2);
+        } else {
+            a.lslv(T4, T0, T3);            // the high half's bits into the low
+            a.csel(T4, ZR, T4, EQ);
+            a.lsrv(T1, T1, T2);
+            a.orr(T1, T1, T4);
+            a.lsrv(T0, T0, T2);
+        }
+        a.rev64(T0, T0);
+        a.rev64(T1, T1);
+        a.fmov_d_x(2, T0);
+        a.ins_d1(2, T1);
+        a.rev32_16b(2, 2);
         vst(2, d);
         return result::done;
     }
@@ -2564,6 +2637,46 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         vst(0, d);
         return result::done;
     }
+    // A VMX op without an inline form, that only computes (no memory, no VSCR write that would
+    // change the context): the interpreter's own handler, called from native code, its operands and
+    // result through the CPU's registers in memory, the host at nearest around it (VMX rounds so),
+    // instead of leaving native code for it (rule 1: a call, not an exit).
+    if (pure_vmx(name)) {
+        const op_entry *e = PPC::decode(op);
+        if (!e || !e->exec || std::getenv("XBOX360_JIT_NO_VMX_CALLS")) return result::end_before;
+        uses_vec = true;
+        write_back();
+        dirty = 0;
+        vr_dirty[0] = vr_dirty[1] = vr_dirty[2] = 0;
+        // The guest registers in caller-saved host registers let go (the call clobbers them); the op
+        // writes none.
+        for (u32 g = 0; g < 32; ++g)
+            if (host[g] != 0xff && host[g] <= 8) {
+                free_regs[free_count++] = host[g];
+                host[g] = 0xff;
+                loaded &= ~(1u << g);
+            }
+        evicted = true; // a loop with a call does not keep its registers
+        a.sub_imm(SP, SP, 16);
+        a.str_off(30, SP, 0, 8);
+        a.mrs_fpcr(T0);
+        a.str_off(T0, SP, 8, 8);
+        a.and_imm(T1, T0, ~(3ull << 22));
+        a.msr_fpcr(T1);
+        a.mov(0, CPU);
+        a.mov_imm(1, op);
+        a.mov_imm(D0, reinterpret_cast<u64>(e->exec));
+        a.str_off(BUD, RS, L.rs_budget, 8);
+        a.blr(D0);
+        a.ldr_off(BUD, RS, L.rs_budget, 8);
+        a.ldr_off(T0, SP, 8, 8);
+        a.msr_fpcr(T0);
+        a.ldr_off(30, SP, 0, 8);
+        a.add_imm(SP, SP, 16);
+        vforget();
+        d1_vbase = false;
+        return result::done;
+    }
     return result::end_before;
 }
 
@@ -2668,7 +2781,18 @@ struct loop_plan {
 };
 
 std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool sf, u32 *ends_at_op, const loop_plan *keep,
-                                           loop_plan *dry);
+                                           loop_plan *dry, bool guarded);
+
+// An instruction FP's or VMX's emitter might take (a generous reading of its name: a block without
+// one needs no guard store).
+bool maybe_fp_or_vec(u32 op) {
+    const op_entry *e = PPC::decode(op);
+    if (!e) return false;
+    const std::string_view n = e->name;
+    return !n.empty() && (n[0] == 'f' || n[0] == 'v' || n.substr(0, 2) == "lf" || n.substr(0, 3) == "stf" ||
+                          n.substr(0, 2) == "lv" || n.substr(0, 3) == "stv" || n.substr(0, 3) == "mff" ||
+                          n.substr(0, 4) == "mtfs" || n == "mfvscr" || n == "mtvscr" || n.substr(0, 2) == "ds");
+}
 
 std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, bool sf, u32 *ends_at_op) {
     MIR_code_alloc *alloc = jsm::mir_code::allocator();
@@ -2676,25 +2800,32 @@ std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, boo
     // A loop: built once to learn its registers, then for real with them held across its back edges
     // where they all fit in the pool (XBOX360_JIT_NO_LOOP_REGS=1: never).
     static const bool no_loop_regs = std::getenv("XBOX360_JIT_NO_LOOP_REGS") != nullptr;
+    // No FP or VMX anywhere in it: no guard stores (XBOX360_JIT_ALL_GUARDED=1: every block has them,
+    // as before). Kicks take the budget, which reaches every native block alike.
+    static const bool all_guarded = std::getenv("XBOX360_JIT_ALL_GUARDED") != nullptr;
+    bool guarded = all_guarded || !g_jit_guards.kick_budget;
+    for (const trace_segment &ts : t.segments)
+        for (u32 w : ts.words) guarded = guarded || maybe_fp_or_vec(w);
+    const loop_plan *keep = nullptr;
+    loop_plan plan;
     if (t.loops && !no_loop_regs) {
-        loop_plan plan;
-        compile_pass(L, t, sf, nullptr, nullptr, &plan);
-        if (plan.closed_loop && !plan.evicted && std::popcount(plan.touched) <= static_cast<int>(POOL_SIZE))
-            return compile_pass(L, t, sf, ends_at_op, &plan, nullptr);
+        compile_pass(L, t, sf, nullptr, nullptr, &plan, guarded);
+        if (plan.closed_loop && !plan.evicted && std::popcount(plan.touched) <= static_cast<int>(POOL_SIZE)) keep = &plan;
     }
-    return compile_pass(L, t, sf, ends_at_op, nullptr, nullptr);
+    return compile_pass(L, t, sf, ends_at_op, keep, nullptr, guarded);
 }
 
 std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool sf, u32 *ends_at_op, const loop_plan *keep,
-                                           loop_plan *dry) {
+                                           loop_plan *dry, bool guarded) {
     MIR_code_alloc *alloc = jsm::mir_code::allocator();
     compiler c(L, sf);
+    c.guarded = guarded;
     buffer &a = c.a;
     // The entry: the budget into its register (a link enters one instruction on, the budget live),
     // the block's one guard (no FP or VMX emitted yet: G0), then the CI's budget charge for the
     // first segment.
     a.ldr_off(BUD, RS, L.rs_budget, 8);
-    a.str_off(ZR, RS, 4096 * (1 + G_EVENT), 8);
+    if (guarded) a.str_off(ZR, RS, 4096 * (1 + G_EVENT), 8);
     const u32 charge = a.pos();
     a.subs_imm(BUD, BUD, 0); // patched with the first segment's count
     const u32 bail = a.b_cond(MI);
@@ -2831,6 +2962,8 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     a.str_off(T0, RS, L.rs_exit, 1);
     c.leave();
 
+    // FP or VMX where the names said none: built again with guards (a safety net).
+    if (!guarded && (c.uses_fp || c.uses_vec)) return compile_pass(L, t, sf, ends_at_op, keep, nullptr, true);
     auto b = std::make_unique<native_block>();
     b->ea = t.segments[0].ea;
     b->physical = t.segments[0].physical;
@@ -2840,7 +2973,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     b->page = c.uses_fp ? (c.uses_vec ? G_FP_VEC : G_FP) : (c.uses_vec ? G_VEC : G_EVENT);
     // The entry's one guard store and the back edges': str xzr, [x22, #4096 * (1 + page)].
     const u32 guard = 0xF9000000u | ((4096 * (1 + b->page)) / 8) << 10 | RS << 5 | ZR;
-    a.patch(1, guard);
+    if (guarded) a.patch(1, guard);
     for (u32 at : c.back_guards) a.patch(at, guard);
     b->sites = std::move(c.sites);
     b->links = std::move(c.links);

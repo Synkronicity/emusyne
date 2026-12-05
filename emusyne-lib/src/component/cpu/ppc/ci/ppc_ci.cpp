@@ -1145,7 +1145,9 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
     const u32 rn = jit && !rn_off() ? c.regs.fpscr & 3 : 0;
     const u64 fpcr = rn ? host_fpcr() : 0;
     if (rn) set_host_fpcr((fpcr & ~(3ull << 22)) | RMODE_OF_RN[rn] << 22);
+    tls.in_chain = true;
     if (!PPC_CI_SETJMP(er->jump)) h(&c, cells, er);
+    tls.in_chain = false;
     if (rn) set_host_fpcr(fpcr);
     stats.native_run += er->native;
     er->native = 0;
@@ -1184,6 +1186,17 @@ void engine::link_fill(cell *link, void *const *p) {
     t->links_in.push_back(link);
     __atomic_store_n(&link->p.raw, reinterpret_cast<u64>(t->native ? t->native->P() : t->P()), __ATOMIC_RELEASE);
     ++e->ci_links;
+}
+
+void engine::kick_budget(u64 live, bool native) {
+    engine_thread_state &t = tls;
+    t.kicked = true;
+    if (!t.active || !t.in_chain) return;
+    // The budget live where the vCPU stopped: native code's x15, or the run state's.
+    i64 left = native ? static_cast<i64>(live) : t.active->budget;
+    if (left > t.active->budget + (i64{1} << 32)) left = t.active->budget; // not a budget: the run state's
+    if (left > 0) t.forfeit += left;
+    t.active->budget = 0;
 }
 
 void engine::link_native(block *b) {
@@ -1413,6 +1426,9 @@ u64 engine::run(core &c, u64 budget) {
     run_state &rs = context_run_state();
     rs = run_state{};
     rs.budget = static_cast<i64>(budget);
+    tls.kicked = false;
+    tls.forfeit = 0;
+    if (jit && !g_jit_guards.kick_budget && !std::getenv("XBOX360_JIT_KICK_PAGES")) g_jit_guards.kick_budget = &engine::kick_budget;
     if (jit && !jit_layout.ready) {
         const auto at = [&](const void *field) {
             return static_cast<u32>(reinterpret_cast<const u8 *>(field) - reinterpret_cast<const u8 *>(&c));
@@ -1509,10 +1525,28 @@ u64 engine::run(core &c, u64 budget) {
         rs.m = &m;
         rs.exit = exit_kind::none;
         mine.active = &rs;
+        // A kick while the loop was outside a chain: the run ends here.
+        if (mine.kicked && !mine.forfeit) {
+            mine.kicked = false;
+            ++stats.event_exits;
+            break;
+        }
         void *const *p = *reinterpret_cast<void *const *const *>(aperture + (pc << 1));
         const i64 before = rs.budget;
         // A window fault the CI cannot finish there comes back here, rs set for an exit.
         enter(c, rs, reinterpret_cast<handler>(p[-1]), reinterpret_cast<const cell *>(p[-2]));
+        if (mine.kicked) {
+            // A kick took the budget: what it took back, and out (the chain left at its next charge,
+            // or at whatever exit it was making, which the next run takes up from the pc).
+            rs.budget += mine.forfeit;
+            mine.forfeit = 0;
+            mine.kicked = false;
+            const u64 ran = static_cast<u64>(before - rs.budget);
+            c.cycles += ran;
+            stats.chain_instructions += ran;
+            ++stats.event_exits;
+            break;
+        }
         const u64 ran = static_cast<u64>(before - rs.budget);
         c.cycles += ran;
         stats.chain_instructions += ran;
