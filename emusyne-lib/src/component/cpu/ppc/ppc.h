@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <atomic>
 #include <vector>
 #include <unordered_set>
 #include <unordered_map>
@@ -135,6 +136,9 @@ struct bus {
     // The time base as mftb reads it, where the machine keeps it live between its own ticks (its
     // threads on host threads of their own, timed by the host clock). Optional: else the shared TB.
     u64 (*time_base)(void *ctx, struct core &c){};
+    // The thread's decrementer written (dec_live): the machine arms the thread's own timer for its
+    // expiry. Optional.
+    void (*dec_written)(void *ctx, struct core &c){};
     // icbi: the instruction cache block holding ea is invalidated (a cached interpreter's blocks
     // built from it are stale). Optional.
     void (*code_invalidated)(void *ctx, u64 ea){};
@@ -431,6 +435,30 @@ struct core {
     u64 read_tb() { return mem.time_base ? mem.time_base(mem.ctx, *this) : shared->tb; }
     // The last live time base this thread read: it never reads one lower.
     u64 tb_seen{};
+    // The decrementer kept by the live time base (a machine whose threads keep their own timers):
+    // DEC = dec0 - (TB - dec_tb0), regs.dec unused; it passes zero at TB dec_deadline (~0: not
+    // again until the next mtdec, the crossing already raised).
+    bool dec_live{};
+    u32 dec0{};
+    u64 dec_tb0{}, dec_deadline{~0ull};
+    u32 read_dec() { return dec_live ? dec0 - static_cast<u32>(read_tb() - dec_tb0) : regs.dec; }
+    void start_live_dec() {
+        dec0 = regs.dec;
+        dec_tb0 = read_tb();
+        dec_deadline = dec_tb0 + dec0 + 1;
+        dec_live = true;
+    }
+    void stop_live_dec() {
+        regs.dec = read_dec();
+        dec_live = false;
+    }
+    // Where the live decrementer has passed zero since it was last set: its exception pending.
+    bool check_live_dec() {
+        if (!dec_live || dec_deadline == ~0ull || read_tb() < dec_deadline) return false;
+        dec_deadline = ~0ull;
+        std::atomic_ref<bool>(dec_pending).store(true, std::memory_order_release);
+        return true;
+    }
     void mapping_changed(const mapping_change &change) {
         if (mem.mapping_changed) mem.mapping_changed(mem.ctx, change);
     }

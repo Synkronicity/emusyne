@@ -20,5 +20,8 @@ struct jit_guards {
     // every thread that attached its pages. A host's kick handler arms them (free running: an
     // interrupt for a thread in native code), so its next block entry leaves for the loop.
     unsigned event_first{}, event_count{};
+    // A machine's threads keep their own timers (each vCPU's virtual timer, for its decrementer):
+    // the host's timer handler arms the event pages too, so a thread in native code takes it.
+    bool timer_events{};
 };
 inline jit_guards g_jit_guards{};

@@ -558,6 +558,11 @@ static void redirect_to_checkpoint_tlbi(hv_vcpu_t cpu, uint64_t pc) {
 bool timer_registers::protect_guard(unsigned index) const {
     guard_state *const guard = own_guard(index);
     if (!guard || !tables_ready) return false;
+    // The vCPU stopped while its guest code held the runtime's lock (arming or disarming a page of
+    // its own): this thread's guard would nest into the guest's unseen and race its depth. Refused:
+    // the caller tries again shortly.
+    if (vcpu_count > 1 && runtime_lock.owner.load(std::memory_order_acquire) == reinterpret_cast<uintptr_t>(pthread_self()))
+        return false;
     const hv_vcpu_t cpu = *static_cast<hv_vcpu_t *>(vcpu);
     uint64_t pc{};
     hv_vcpu_get_reg(cpu, HV_REG_PC, &pc);

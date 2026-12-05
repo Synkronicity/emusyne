@@ -89,6 +89,9 @@ struct machine {
     // ea's data page in RAM, for a read or a write the guest may make there without anything else
     // happening (a report, a device): its RAM offset.
     bool (*data_page)(void *opaque, core &c, u64 ea, bool write, u32 &physical){};
+    // ea is a device's (it translates, to something other than RAM): its access is demoted to an I/O
+    // cell at once. A guest page fault (no translation, or a protection refusal) is not.
+    bool (*device)(void *opaque, core &c, u64 ea, bool write){};
     // Maps a window page: linear's page to physical's.
     bool (*map)(void *opaque, u32 linear, u32 physical, bool write){};
     // Every aperture slot of the blocks built from a physical page back to the miss record.

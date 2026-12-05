@@ -21,8 +21,9 @@ namespace PPC::jit {
 namespace {
 using namespace a64;
 
-// Pinned (section 5): the CPU, the window, the run state.
-constexpr u32 CPU = 20, WIN = 21, RS = 22;
+// Pinned (section 5): the CPU, the window, the run state. 31 is SP in an add/sub immediate and as an
+// address's base.
+constexpr u32 CPU = 20, WIN = 21, RS = 22, SP = 31;
 // Scratch.
 constexpr u32 T0 = 9, T1 = 10, T2 = 11, T3 = 12, T4 = 13, D0 = 16, D1 = 17;
 // The guest GPRs' host registers, in order of assignment.
@@ -82,6 +83,17 @@ bool access_of(std::string_view name, access &k) {
     return false;
 }
 
+} // namespace
+
+bool describe_access(u32 op, access_desc &d) {
+    const op_entry *e = PPC::decode(op);
+    access k;
+    if (!e || !access_of(e->name, k)) return false;
+    d = {k.size, k.sign, k.rev, k.store, k.ds, k.indexed, k.update};
+    return true;
+}
+
+namespace {
 struct compiler {
     const layout &L;
     bool sf;
@@ -309,6 +321,49 @@ struct compiler {
     }
     // One instruction; end_before where it has no emitter (or no room).
     result emit(u32 op, u64 cia, u32 index);
+    // A device's access (the CI's I/O cell): the layout's io_access helper, called with the guest
+    // registers in memory; where it does not complete, out at the instruction for the interpreter.
+    result emit_io(u32 op, u64 cia, u32 index) {
+        access k;
+        const op_entry *e = PPC::decode(op);
+        static const bool no_call = std::getenv("XBOX360_JIT_NO_IO_CALL") != nullptr;
+        if (no_call || !L.io_access || !e || !access_of(e->name, k)) return result::end_before;
+        const u32 rd = f_rd(op), ra = f_ra(op);
+        // Every guest register to memory; those in caller-saved host registers let go, and those the
+        // helper writes there (rD of a load, an update form's rA) too.
+        write_back();
+        dirty = 0;
+        for (u32 g = 0; g < 32; ++g) {
+            if (host[g] == 0xff) continue;
+            if (host[g] <= 8 || (!k.store && g == rd) || (k.update && g == ra)) {
+                free_regs[free_count++] = host[g];
+                host[g] = 0xff;
+                loaded &= ~(1u << g);
+            }
+        }
+        // x30 (the run loop's return) kept over the call; sp stays 16-aligned.
+        a.sub_imm(SP, SP, 16);
+        a.str_off(30, SP, 0, 8);
+        a.mov(0, CPU);
+        a.mov(1, RS);
+        a.mov_imm(2, io_shape(op, {k.size, k.sign, k.rev, k.store, k.ds, k.indexed, k.update}, sf));
+        a.mov_imm(D0, reinterpret_cast<u64>(L.io_access));
+        a.blr(D0);
+        a.ldr_off(30, SP, 0, 8);
+        a.add_imm(SP, SP, 16);
+        const u32 completed = a.cbnz(0);
+        a.ldr_off(T0, RS, L.rs_budget, 8);
+        refunds.push_back({a.pos(), index - 1, seg}); // this instruction and everything after it
+        a.add_imm(T0, T0, 0);
+        a.str_off(T0, RS, L.rs_budget, 8);
+        a.mov_imm(T0, cia);
+        a.str_off(T0, CPU, L.pc, 8);
+        a.mov_imm(T0, L.exit_interp);
+        a.str_off(T0, RS, L.rs_exit, 1);
+        a.ret();
+        a.bind(completed, a.pos());
+        return result::done;
+    }
     // The floating-point instructions (ppc_fpu.cpp's semantics), under the block's G_FP guard.
     static bool fp_name(std::string_view n) { return n.size() > 1 && (n[0] == 'f' || n.substr(0, 2) == "lf" || n.substr(0, 3) == "stf"); }
     result emit_fp(u32 op, std::string_view name, u32 index);
@@ -734,6 +789,8 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
             {304, L.hsprg, 8, true}, {305, L.hsprg + 8, 8, true}, {314, L.hsrr0, 8, true}, {315, L.hsrr1, 8, true},
         };
         const u32 number = ((op >> 16) & 31) | (((op >> 11) & 31) << 5);
+        // Free running, DEC follows the live time base (core::read_dec): its cell reads it.
+        if (number == 22 && live_time_base) return result::end_before;
         for (const row &r : rows) {
             if (r.spr != number || !r.off) continue;
             const bool write = name == "mtspr";
@@ -1757,11 +1814,8 @@ std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, boo
             }
         }
         for (u32 i = 0; i < ts.words.size(); ++i) {
-            if (i < ts.io.size() && ts.io[i]) {
-                stopped = true;
-                break;
-            }
-            const compiler::result r = c.emit(ts.words[i], cia, i);
+            const bool io = i < ts.io.size() && ts.io[i];
+            const compiler::result r = io ? c.emit_io(ts.words[i], cia, i) : c.emit(ts.words[i], cia, i);
             if (r == compiler::result::end_before) {
                 if (ends_at_op) *ends_at_op = ts.words[i];
                 stopped = true;

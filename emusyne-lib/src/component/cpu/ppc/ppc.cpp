@@ -216,7 +216,7 @@ bool core::read_spr(u32 spr, u64 &v) {
         case 9: v = regs.ctr; return true;
         case 18: v = regs.dsisr; return true;
         case 19: v = regs.dar; return true;
-        case 22: v = regs.dec; return true;
+        case 22: v = read_dec(); return true;
         case 26: v = regs.srr0; return true;
         case 27: v = regs.srr1; return true;
         // CTRL: CT says which of the core's threads reads it.
@@ -268,8 +268,14 @@ bool core::write_spr(u32 spr, u64 v) {
         case 19: regs.dar = v; return true;
         case 22:
             // Software changing bit 0 from 0 to 1 also raises the exception (Book III 7.3.4).
-            if (!(regs.dec >> 31) && (v >> 31 & 1)) std::atomic_ref<bool>(dec_pending).store(true, std::memory_order_release);
+            if (!(read_dec() >> 31) && (v >> 31 & 1)) std::atomic_ref<bool>(dec_pending).store(true, std::memory_order_release);
             std::atomic_ref<u32>(regs.dec).store(static_cast<u32>(v), std::memory_order_relaxed);
+            if (dec_live) {
+                dec0 = static_cast<u32>(v);
+                dec_tb0 = read_tb();
+                dec_deadline = dec_tb0 + dec0 + 1;
+                if (mem.dec_written) mem.dec_written(mem.ctx, *this);
+            }
             return true;
         case 26: regs.srr0 = v; return true;
         case 27: regs.srr1 = v; return true;

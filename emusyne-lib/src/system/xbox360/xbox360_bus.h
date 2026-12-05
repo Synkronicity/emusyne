@@ -166,6 +166,18 @@ struct core final : jsm_system {
     u64 idle_poll_ticks{};
     // XBOX360_NO_KICKS=1: a running thread takes an interrupt at its chunk's end, not kicked.
     bool kicks_off{};
+    // Rule 5 (X360_PPC_JIT_DESIGN.md): free running at EL1 with XBOX360_LOCAL_DEC=1, each thread
+    // keeps its own decrementer by the live time base, checks it at its chunks' starts and sleeps
+    // until its expiry on its own vCPU's timer (PPC::core::dec_live); the timeline no longer ticks
+    // them. Opt-in: slower so far (xbox360.cpp, run_free). The host counter at a thread's
+    // decrementer deadline (~0: none).
+    bool dec_local{};
+    u64 dec_counter(PPC::core &c);
+    void arm_dec(PPC::core &c);
+    // The decrementer deadline (time base) each thread's timer is armed for: arming writes the
+    // virtual timer's registers, which the hypervisor traps, so only when it changes (~0: none).
+    std::array<u64, THREADS> dec_armed{};
+    bool arm_running{};
     std::atomic<u64> free_kicks{0};
     // For a frontend's metrics, read from its own thread: each thread's host time running its chunks
     // (host counter ticks; free running), the scan-out surface's changes (a guest's flips), and how

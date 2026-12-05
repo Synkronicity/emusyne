@@ -344,10 +344,14 @@ bool guard_fault(void *opaque, uint64_t address, fault_context &context) {
     const auto *owner = static_cast<const guard_owner *>(opaque);
     return owner->on_fault && owner->on_fault(owner->opaque, address, context);
 }
+// Each vCPU's guard pages' addresses, by index (a kick arms the one its context's run state has).
+std::array<std::array<uint64_t, guard_pages>, MAX_VCPUS> guard_addresses{};
+
 bool attach_guards(void *const *pages, unsigned count, jit_guards::handler on_fault, void *opaque) {
     const unsigned v = current_vcpu();
     if (v >= MAX_VCPUS || count > guard_pages) return false;
     guard_owners[v] = {on_fault, opaque};
+    for (unsigned i = 0; i < count; ++i) guard_addresses[v][i] = reinterpret_cast<uint64_t>(pages[i]);
     for (unsigned i = 0; i < count; ++i)
         if (!set_guard_page(v, i, pages[i], &guard_fault, &guard_owners[v])) return false;
     return true;
@@ -385,13 +389,30 @@ void x360_wait_until(uint64_t counter) {
 // as a sleep until the armed deadline (without one a WFI is an exit it does not expect). An expiry
 // between a wait's last look at the clock and its WFI would leave that WFI with no deadline: the
 // handler also wakes its own vCPU, so that WFI ends at once and the wait looks again.
-uint64_t x360_timer(void *, uint64_t, uint64_t, const timer_registers &) {
+uint64_t x360_timer(void *, uint64_t, uint64_t counter, const timer_registers &registers) {
     wake(current_vcpu());
+    // Free running, the timer is also the thread's decrementer (rule 5): its event pages armed, so
+    // native code leaves at its next block entry for the chunk loop to take it. Where an arm is
+    // refused (the vCPU stopped inside the runtime's lock or a stub), the timer comes again in 5 us.
+    if (g_jit_guards.timer_events)
+        for (unsigned i = 0; i < g_jit_guards.event_count; ++i)
+            if (!registers.protect_guard(g_jit_guards.event_first + i)) return counter + guest_counter_frequency() / 200000;
     return 0;
 }
-// A kick (free running: an interrupt for the thread this vCPU runs): its JIT event pages armed, on
+// A kick (free running: an interrupt for the thread this vCPU runs): its JIT event page armed, on
 // its own thread, so its next native block entry faults to the loop, which takes the interrupt.
+// Native code's context is in x22 (its run state; the event page 4 KB after it): only that page is
+// armed, one page's invalidation. Stopped anywhere else, all of them (the next chain's context is
+// not known), which the runtime widens to all of EL1's TLB on every core.
 void x360_kick(void *, uint64_t, const timer_registers &registers) {
+    const unsigned v = current_vcpu();
+    const uint64_t page = registers.get(22) + 4096;
+    if (v < MAX_VCPUS)
+        for (unsigned i = 0; i < g_jit_guards.event_count; ++i)
+            if (guard_addresses[v][g_jit_guards.event_first + i] == page) {
+                registers.protect_guard(g_jit_guards.event_first + i);
+                return;
+            }
     for (unsigned i = 0; i < g_jit_guards.event_count; ++i) registers.protect_guard(g_jit_guards.event_first + i);
 }
 } // namespace

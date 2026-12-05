@@ -36,7 +36,30 @@ struct layout {
     u32 rs_budget{}, rs_aperture{}, rs_window{}, rs_exit{};
     u8 exit_budget{}, exit_pc64{}, exit_ee{}, exit_interp{};
     bool ready{};
+    // A device's access from native code (rule 3: an I/O instruction stays in native code): the
+    // CI's I/O cell's work, called as u32 io_access(core *, run_state *, u64 shape) with the guest
+    // registers in memory and the access decoded at compile (io_shape); 1 where it completed (rD
+    // and an update form's rA written in memory), 0 where the chain must leave at the instruction
+    // for the interpreter.
+    void *io_access{};
 };
+
+// An integer load or store's shape, by its mnemonic (the JIT's table): false for anything else.
+struct access_desc {
+    u32 size{};
+    bool sign{}, rev{}, store{}, ds{}, indexed{}, update{};
+};
+bool describe_access(u32 op, access_desc &d);
+// An access decoded for the helper, in one register: the displacement (bits 0-15, signed), rD
+// (16-20), rA (21-25), rB (26-30), the size (31-34), sign, rev, store, indexed, update, rA's
+// zero meaning 0 (35-40), and SF (41).
+inline u64 io_shape(u32 op, const access_desc &k, bool sf) {
+    const u32 rd = (op >> 21) & 31, ra = (op >> 16) & 31, rb = (op >> 11) & 31;
+    const u16 d = static_cast<u16>(k.ds ? (op & 0xfffc) : (op & 0xffff));
+    return u64{d} | u64{rd} << 16 | u64{ra} << 21 | u64{rb} << 26 | u64{k.size} << 31 | u64{k.sign} << 35 |
+           u64{k.rev} << 36 | u64{k.store} << 37 | u64{k.indexed} << 38 | u64{k.update} << 39 |
+           u64{ra == 0 && !k.update} << 40 | u64{sf} << 41;
+}
 
 // A memory access's record: its host instruction (an offset into the block's code), its guest
 // instruction (by its segment and its index there), and the guest registers held dirty in host

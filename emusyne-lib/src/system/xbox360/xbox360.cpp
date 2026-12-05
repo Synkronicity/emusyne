@@ -18,6 +18,7 @@
 #include "helpers/hardware_session.h"
 #include "helpers/host_language.h"
 #include "helpers/cpu_workers.h"
+#include "helpers/jit_guards.h"
 #include "helpers/host_time_zone.h"
 #include <ctime>
 #if !defined(_WIN32)
@@ -553,6 +554,7 @@ bool core::free_turn(PPC::core &c) {
     if (c.stopped || std::atomic_ref<bool>(c.suspended).load(std::memory_order_acquire)) return false;
     bool parked;
     free_where[c.regs.pir].store(1, std::memory_order_relaxed);
+    if (dec_local) c.check_live_dec();
     {
         const machine_guard guard(*this);
         free_where[c.regs.pir].store(7, std::memory_order_relaxed);
@@ -569,6 +571,8 @@ bool core::free_turn(PPC::core &c) {
     ++park_stats[t].ran;
     free_seq[t].fetch_add(1, std::memory_order_acq_rel);
     free_where[t].store(2, std::memory_order_relaxed);
+    // XBOX360_DEC_ARM_RUNNING=1: the timer armed for a running thread too (its writes trap).
+    if (dec_local && arm_running) arm_dec(c);
     const u64 run_from = host_clock.counter();
     if (ci_enabled) ci.run(c, FREE_CHUNK);
     else c.run(FREE_CHUNK);
@@ -649,6 +653,23 @@ void core::free_watchdog() {
                  (unsigned long long)machine_cycles);
 }
 
+u64 core::dec_counter(PPC::core &c) {
+    if (c.dec_deadline == ~0ull) return ~0ull;
+    const u64 now = host_clock.counter(), tb = c.read_tb();
+    if (c.dec_deadline <= tb) return now;
+    // A time base tick is 64 machine cycles at 3.2 GHz.
+    return now + static_cast<u64>(static_cast<unsigned __int128>(c.dec_deadline - tb) * 64 * host_clock.counter_hz / 3'200'000'000ull);
+}
+
+// The calling thread's own vCPU timer, for its decrementer (free running at EL1): its handler
+// arms the event pages, so native code leaves at its next block entry and the chunk loop takes it.
+void core::arm_dec(PPC::core &c) {
+    u64 &armed = dec_armed[c.regs.pir];
+    if (c.dec_deadline == armed) return;
+    armed = c.dec_deadline;
+    if (const u64 at = dec_counter(c); at != ~0ull) host_clock.arm(at);
+}
+
 u64 core::live_time_base(PPC::core &c) {
     const u64 timeline = std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire);
     const u64 tb = std::atomic_ref<u64>(c.shared->tb).load(std::memory_order_acquire);
@@ -692,6 +713,10 @@ void core::free_wait(u32 t, u64 until) {
     };
     static const bool watch = test_env("XBOX360_FREE_DEBUG") != nullptr;
     if (watch && !until && t) until = host_clock.counter() + host_clock.counter_hz;
+    // Its own decrementer's expiry ends the sleep too (rule 5).
+    if (dec_local) {
+        if (const u64 d = dec_counter(threads[t]); d != ~0ull && (!until || d < until)) until = d;
+    }
     if (!t) {
         free_until0.store(until, std::memory_order_relaxed);
         free_where[0].store(3, std::memory_order_relaxed);
@@ -703,7 +728,10 @@ void core::free_wait(u32 t, u64 until) {
         b.sleeping.store(1, std::memory_order_seq_cst);
         while (!done()) g_cpu_workers.sleep(g_cpu_workers.host);
         b.sleeping.store(0, std::memory_order_relaxed);
-        if (until) host_clock.disarm();
+        if (until) {
+            host_clock.disarm();
+            dec_armed[t] = ~0ull;
+        }
         if (watch && t) free_watchdog();
     } else {
         // Process mode: a condition variable, a worker's sleep at most a millisecond (a queued
@@ -725,6 +753,14 @@ void core::free_stop() {
         while (free_inside.load(std::memory_order_acquire)) g_cpu_workers.sleep(g_cpu_workers.host);
     else
         for (u32 n; (n = free_inside.load(std::memory_order_acquire));) free_inside.wait(n, std::memory_order_acquire);
+    if (dec_local) {
+        g_jit_guards.timer_events = false;
+        for (auto &c : threads) {
+            c.stop_live_dec();
+            c.mem.dec_written = nullptr;
+        }
+        dec_local = false;
+    }
     for (auto &c : threads) c.mem.time_base = nullptr;
     threaded = false;
     ci.shared = false;
@@ -781,6 +817,25 @@ void core::run_free(u64 budget) {
         for (auto &c : threads) {
             c.tb_seen = 0;
             c.mem.time_base = [](void *ctx, PPC::core &c) { return static_cast<core *>(ctx)->live_time_base(c); };
+        }
+        // Each thread's own decrementer and timer (rule 5): at EL1, where each vCPU has its timer.
+        // Opt-in (XBOX360_LOCAL_DEC=1) for now: measured 2026-12-04 at 7.4-8.9G guest instructions
+        // in the boot's first 40 s against 10.6-12.4G with the timeline's decrementers. Writing a
+        // vCPU's virtual timer traps to the hypervisor, and a fire that arms the event pages edits
+        // the page tables with a TLB invalidation broadcast to every core; with neither on a running
+        // thread, the idle threads' timer waits still cost the busy ones.
+        dec_local = g_cpu_workers.start != nullptr && test_env("XBOX360_LOCAL_DEC");
+        arm_running = test_env("XBOX360_DEC_ARM_RUNNING") != nullptr;
+        if (dec_local) {
+            dec_armed.fill(~0ull);
+            for (auto &c : threads) {
+                c.start_live_dec();
+                if (arm_running)
+                    c.mem.dec_written = [](void *ctx, PPC::core &c) { static_cast<core *>(ctx)->arm_dec(c); };
+            }
+            // Only a running thread's timer needs its event pages armed (a sleeping one's wait
+            // ends by itself); arming them edits the page tables and invalidates every core's TLB.
+            g_jit_guards.timer_events = arm_running;
         }
         free_running.store(true, std::memory_order_release);
         pool.generation.fetch_add(1, std::memory_order_release);
@@ -942,6 +997,9 @@ void core::setup_ci() {
         physical = static_cast<u32>(t.physical);
         return true;
     };
+    m.device = [](void *opaque, PPC::core &, u64 ea, bool write) {
+        return static_cast<core *>(opaque)->translate(ea, write ? access::write : access::read).what == translation::kind::other;
+    };
     m.map = [](void *, u32 linear, u32 physical, bool write) { return PPC::host_mmu::map_page(linear, physical, write); };
     m.invalidate_code = [](void *, u32 page) { PPC::host_mmu::invalidate_code(page); };
     m.io_read = [](void *opaque, PPC::core &, u64 ea, u32 size, u64 &value) {
@@ -1026,8 +1084,9 @@ u64 core::next_event() const {
     u64 next = (machine_cycles / CLOCK_PERIOD + 1) * CLOCK_PERIOD;
     if (xenos_gpu.cp.held()) next = std::min(next, (machine_cycles / GPU::core::WAIT_POLL + 1) * GPU::core::WAIT_POLL);
     if (xenos_gpu.display_due > machine_cycles) next = std::min(next, xenos_gpu.display_due);
-    for (const auto &c : threads)
-        if (!c.suspended) next = std::min(next, ((machine_cycles >> 6) + c.regs.dec + 1) << 6);
+    if (!dec_local)
+        for (const auto &c : threads)
+            if (!c.suspended) next = std::min(next, ((machine_cycles >> 6) + c.regs.dec + 1) << 6);
     for (u64 at : {stop_at, hits_from, state_period ? state_next : 0, trace_at, slice_log_from, slice_log_to})
         if (at > machine_cycles) next = std::min(next, at);
     return next;
@@ -1260,8 +1319,9 @@ bool core::advance_machine(u64 step) {
     const u64 ticks = (machine_cycles >> 6) - (before >> 6);
     for (auto &c : cores) c.tick(ticks);
     const bool free = free_running.load(std::memory_order_acquire);
-    for (u32 t = 0; t < THREADS; ++t)
-        if (threads[t].tick(ticks) && free) free_wake(t);
+    if (!dec_local)
+        for (u32 t = 0; t < THREADS; ++t)
+            if (threads[t].tick(ticks) && free) free_wake(t);
     return true;
 }
 

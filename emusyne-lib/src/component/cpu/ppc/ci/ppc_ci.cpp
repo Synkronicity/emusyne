@@ -383,6 +383,34 @@ template<u32 SIZE, bool REV, form F, bool SF> PPC_CI_CC void h_io_store(CI_ARGS)
     CI_NEXT2;
 }
 
+// The JIT's device access (jit::layout::io_access): h_io_load's and h_io_store's work, called from
+// native code with the guest registers in memory. 1 where it completed; 0 where the translation
+// faulted or the machine refused it, the instruction then left to the interpreter.
+u32 jit_io_access(core *cpu, run_state *rs, u64 shape) {
+    const u32 rd = (shape >> 16) & 31, ra = (shape >> 21) & 31, rb = (shape >> 26) & 31, size = (shape >> 31) & 15;
+    const bool sign = shape >> 35 & 1, rev = shape >> 36 & 1, store = shape >> 37 & 1, indexed = shape >> 38 & 1,
+               update = shape >> 39 & 1, zero = shape >> 40 & 1, sf = shape >> 41 & 1;
+    const u64 base = zero ? 0 : cpu->regs.gpr[ra];
+    const u64 ea = base + (indexed ? cpu->regs.gpr[rb] : static_cast<u64>(static_cast<i64>(static_cast<i16>(shape & 0xffff))));
+    const u64 at = sf ? ea : zext32(ea);
+    const jit::access_desc k{size, sign, rev, store, false, indexed, update};
+    const auto reversed = [&](u64 v) {
+        return k.size == 2 ? swap<2>(v) : k.size == 4 ? swap<4>(v) : k.size == 8 ? swap<8>(v) : v;
+    };
+    if (k.store) {
+        const u64 v = cpu->regs.gpr[rd];
+        if (!rs->m->io_write(rs->m->opaque, *cpu, at, k.size, k.rev ? reversed(v) : v) || cpu->stopped) return 0;
+    } else {
+        u64 raw;
+        if (!rs->m->io_read(rs->m->opaque, *cpu, at, k.size, raw) || cpu->stopped) return 0;
+        u64 v = k.rev ? reversed(raw) : raw;
+        if (k.sign) v = k.size == 2 ? extend<2>(v) : k.size == 4 ? extend<4>(v) : v;
+        cpu->regs.gpr[rd] = v;
+    }
+    if (k.update) cpu->regs.gpr[ra] = ea;
+    return 1;
+}
+
 // ---- Special registers ----
 
 template<bool UPPER> PPC_CI_CC void h_mftb(CI_ARGS) {
@@ -1280,6 +1308,7 @@ u64 engine::run(core &c, u64 budget) {
                    jit::executions_offset() < 32768;
         L.exit_budget = static_cast<u8>(exit_kind::budget), L.exit_pc64 = static_cast<u8>(exit_kind::pc64);
         L.exit_ee = static_cast<u8>(exit_kind::ee), L.exit_interp = static_cast<u8>(exit_kind::interp);
+        L.io_access = reinterpret_cast<void *>(&jit_io_access);
         // Every field within the unsigned-offset reach of its access, and the code pool there.
         const bool reach = L.gpr + 256 < 32768 && L.pc < 32768 && L.lr < 32768 && L.ctr < 32768 && L.crf + 8 < 4096 &&
                            L.xer < 16384 && L.rs_window < 32768 && L.rs_exit < 4096;
@@ -1523,6 +1552,12 @@ void engine::collect_first(size_t n) {
     graveyard.erase(graveyard.begin(), graveyard.begin() + static_cast<std::ptrdiff_t>(std::min(n, graveyard.size())));
 }
 
+// XBOX360_SLOW_DEMOTE=1: a device's access demoted after four slow accesses, as before rule 3.
+static bool slow_demote() {
+    static const bool on = std::getenv("XBOX360_SLOW_DEMOTE") != nullptr;
+    return on;
+}
+
 bool engine::window_fault(u32 linear, bool write, bool outside, const u64 *gprs, u64 pc) {
     fault_map::identity who;
     run_state *const active = tls.active;
@@ -1569,9 +1604,10 @@ bool engine::window_fault(u32 linear, bool write, bool outside, const u64 *gprs,
         if (stats.slow_pages.size() < 512 || stats.slow_pages.count(key)) ++stats.slow_pages[key];
     }
     c.regs.pc = b->sf ? b->ea + 4ull * instruction : zext32(b->ea + 4ull * instruction);
-    // A few slow accesses and the instruction is a device's (or the window cannot hold its
-    // address): its block is rebuilt, at the loop, with an interpreter exit there instead.
-    if (const u32 at_physical = b->physical + 4 * instruction; ++slow_counts[at_physical] == 4) {
+    // A device's access (rule 3): its block is rebuilt, at the loop, with an I/O cell there, at
+    // once; an address the window cannot hold, after a few. A guest page fault is neither.
+    if (const u32 at_physical = b->physical + 4 * instruction;
+        (outside || slow_demote()) ? ++slow_counts[at_physical] == 4 : (m.device && m.device(m.opaque, c, linear, write))) {
         io_instructions.insert(at_physical);
         rebuild_page = at_physical >> 12;
     }
@@ -1622,8 +1658,9 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     const jit::native_block::segment sg =
         at->segment < nb->segments.size() ? nb->segments[at->segment] : jit::native_block::segment{nb->ea, nb->physical, nb->n};
     c.regs.pc = nb->sf ? sg.ea + 4ull * instruction : zext32(sg.ea + 4ull * instruction);
-    // A few slow accesses and the instruction is a device's: its block is rebuilt with it as one.
-    if (const u32 at_physical = sg.physical + 4 * instruction; ++slow_counts[at_physical] == 4) {
+    // A device's access: its block is rebuilt with it as an I/O cell at once (as the CI's above).
+    if (const u32 at_physical = sg.physical + 4 * instruction;
+        (outside || slow_demote()) ? ++slow_counts[at_physical] == 4 : (m.device && m.device(m.opaque, c, linear, write))) {
         io_instructions.insert(at_physical);
         rebuild_page = at_physical >> 12;
     }
