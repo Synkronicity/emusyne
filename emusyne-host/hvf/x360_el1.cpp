@@ -263,6 +263,11 @@ void prepare_workers() {
     const char *threaded = std::getenv("XBOX360_THREADED");
     const bool threads_off = threaded && !std::strcmp(threaded, "0");
     if ((threads_off && !jit_async) || !set_vcpu_count(WORKERS + 1)) return;
+    // A machine before this one (the GUI runs one after another) left its workers' state behind.
+    workers.go.store(false);
+    workers.abandon.store(false);
+    workers.started.store(false);
+    workers.left.store(0);
     for (auto &v : workers.vcpu_of) v.store(0);
     for (unsigned k = 1; k <= WORKERS; ++k)
         workers.threads[k - 1] = std::thread([k] {
@@ -348,8 +353,16 @@ bool attach_guards(void *const *pages, unsigned count, jit_guards::handler on_fa
     return true;
 }
 
-bool prepare_x360_memory() {
+bool prepare_x360_layout() {
+    static bool prepared = false;
+    if (prepared) return true;
     if (!ensure_common() || !PPC::host_mmu::prepare_resident_layout(&reserve_window)) return false;
+    prepared = true;
+    return true;
+}
+
+bool prepare_x360_machine() {
+    if (!prepare_x360_layout()) return false;
     // The PowerPC JIT's code: the pool executable at EL1 (an ordinary RW pool, no MAP_JIT).
     jsm::mir_code::select_allocator(code_memory::allocator());
     g_jit_guards.attach = &attach_guards;
@@ -358,6 +371,8 @@ bool prepare_x360_memory() {
     prepare_workers();
     return true;
 }
+
+bool prepare_x360_memory() { return prepare_x360_layout() && prepare_x360_machine(); }
 
 namespace {
 void x360_wait_until(uint64_t counter) {
@@ -444,6 +459,8 @@ namespace el1 {
 void stop_x360_workers() {}
 void leave_x360_workers() {}
 bool prepare_x360_memory() { return false; }
+bool prepare_x360_layout() { return false; }
+bool prepare_x360_machine() { return false; }
 bool install_x360_memory(jsm_system &) { return false; }
 void remove_x360_memory() {}
 }
