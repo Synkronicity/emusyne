@@ -413,7 +413,7 @@ struct compiler {
         // helper writes there (rD of a load, an update form's rA) too.
         write_back();
         dirty = 0;
-        vr_dirty[0] = vr_dirty[1] = 0;
+        vr_dirty[0] = vr_dirty[1] = vr_dirty[2] = 0;
         evicted = true; // a loop with a device access does not keep its registers
         for (u32 g = 0; g < 32; ++g) {
             if (host[g] == 0xff) continue;
@@ -462,31 +462,44 @@ struct compiler {
         d1_vbase = true;
     }
     static u32 vreg(u32 r) { return 16 * r; }
-    // The VR cache (the register model's vector half): v16-v27 hold guest VRs across a block's
-    // instructions. An emitter's operand read (vld) is a register move from the VR's host register,
-    // loaded once; its result (vst) stays in one, dirty. Dirty VRs go to memory at every way out
-    // (write_back), before every fault site (a fault leaves without them), before a helper's call
-    // (which clobbers v16-v31: the cache is forgotten after it), at a loop's back edge (the loop's
-    // head starts with none), and before a partial read of a VR's memory (vsync).
-    static constexpr u32 VFIRST = 16, VCOUNT = 12;
-    u8 vr_host[128];
+    // The vector-register cache (the register model's NEON half): v16-v27 hold guest VRs (keys
+    // 0-127) and FPRs (keys 128-159) across a block's instructions. An emitter's operand read
+    // (vld, fld) is a register move from its host register, loaded once; its result (vst, fst)
+    // stays in one, dirty. Dirty ones go to memory at every way out (write_back), before an
+    // instruction that can fault (a fault leaves without them), before a helper's call (which
+    // clobbers v16-v31: the cache is forgotten after it), at a loop's back edge (the loop's head
+    // starts with none), and before a partial read of a VR's memory (vsync).
+    static constexpr u32 VFIRST = 16, VCOUNT = 12, VKEYS = 160, FKEY = 128;
+    u8 vr_host[VKEYS];
     u8 vh_vr[VCOUNT];
     u32 vh_last[VCOUNT]{};
-    u64 vr_dirty[2]{};
+    u64 vr_dirty[3]{};
     u32 vclock{};
     bool d1_vbase{};
-    bool vdirty(u32 r) const { return vr_dirty[r >> 6] >> (r & 63) & 1; }
-    void vset_dirty(u32 r, bool on) {
-        if (on) vr_dirty[r >> 6] |= 1ull << (r & 63);
-        else vr_dirty[r >> 6] &= ~(1ull << (r & 63));
+    bool any_vdirty() const { return vr_dirty[0] | vr_dirty[1] | vr_dirty[2]; }
+    bool vdirty(u32 k) const { return vr_dirty[k >> 6] >> (k & 63) & 1; }
+    void vset_dirty(u32 k, bool on) {
+        if (on) vr_dirty[k >> 6] |= 1ull << (k & 63);
+        else vr_dirty[k >> 6] &= ~(1ull << (k & 63));
     }
     void vbase_once() {
         if (!d1_vbase) vbase();
     }
-    u32 vhold(u32 r, bool load) {
-        if (vr_host[r] != 0xff) {
-            vh_last[vr_host[r] - VFIRST] = ++vclock;
-            return vr_host[r];
+    // A key's memory to or from host register h (a VR: 16 bytes from D1, an FPR: 8 from the CPU).
+    void vmem(u32 h, u32 k, bool store) {
+        if (k >= FKEY) {
+            if (store) a.str_d(h, CPU, fpr(k - FKEY));
+            else a.ldr_d(h, CPU, fpr(k - FKEY));
+        } else {
+            vbase_once();
+            if (store) a.str_q(h, D1, 16 * k);
+            else a.ldr_q(h, D1, 16 * k);
+        }
+    }
+    u32 vhold(u32 k, bool load) {
+        if (vr_host[k] != 0xff) {
+            vh_last[vr_host[k] - VFIRST] = ++vclock;
+            return vr_host[k];
         }
         u32 slot = VCOUNT;
         for (u32 i = 0; i < VCOUNT && slot == VCOUNT; ++i)
@@ -497,19 +510,15 @@ struct compiler {
                 if (vh_last[i] < vh_last[slot]) slot = i;
             const u32 old = vh_vr[slot];
             if (vdirty(old)) {
-                vbase_once();
-                a.str_q(VFIRST + slot, D1, 16 * old);
+                vmem(VFIRST + slot, old, true);
                 vset_dirty(old, false);
             }
             vr_host[old] = 0xff;
         }
-        vh_vr[slot] = static_cast<u8>(r);
-        vr_host[r] = static_cast<u8>(VFIRST + slot);
+        vh_vr[slot] = static_cast<u8>(k);
+        vr_host[k] = static_cast<u8>(VFIRST + slot);
         vh_last[slot] = ++vclock;
-        if (load) {
-            vbase_once();
-            a.ldr_q(VFIRST + slot, D1, 16 * r);
-        }
+        if (load) vmem(VFIRST + slot, k, false);
         return VFIRST + slot;
     }
     void vld(u32 q, u32 r) {
@@ -521,27 +530,42 @@ struct compiler {
         a.orr_16b(h, q, q);
         vset_dirty(r, true);
     }
-    // The dirty VRs to memory, on a path that leaves (the state the code after it sees unchanged).
+    void fld(u32 d, u32 r) { vld(d, FKEY + r); }
+    void fst(u32 d, u32 r) { vst(d, FKEY + r); }
+    // The dirty ones to memory, on a path that leaves (the state the code after it sees unchanged).
     // D1 is set here whatever it held, and the flag left as it was: this may be one side of a
     // branch, and the other side must not count on D1.
     void vflush() {
-        if (!vr_dirty[0] && !vr_dirty[1]) return;
+        if (!any_vdirty()) return;
         const bool was = d1_vbase;
-        add_const(D1, CPU, L.vr);
-        for (u32 r = 0; r < 128; ++r)
-            if (vdirty(r)) a.str_q(vr_host[r], D1, 16 * r);
+        bool base = false;
+        for (u32 k = 0; k < VKEYS; ++k) {
+            if (!vdirty(k)) continue;
+            if (k >= FKEY) a.str_d(vr_host[k], CPU, fpr(k - FKEY));
+            else {
+                if (!base) add_const(D1, CPU, L.vr), base = true;
+                a.str_q(vr_host[k], D1, 16 * k);
+            }
+        }
         d1_vbase = was;
     }
     // ... and on the path that goes on: memory holds them from here (at an instruction's start,
     // before any branch in its code).
     void vclean() {
         vflush();
-        vr_dirty[0] = vr_dirty[1] = 0;
+        vr_dirty[0] = vr_dirty[1] = vr_dirty[2] = 0;
     }
-    // After a call: nothing cached (memory holds every VR: vclean first).
+    // After a call: nothing cached (memory holds every one: vclean first).
     void vforget() {
         std::memset(vr_host, 0xff, sizeof vr_host);
         std::memset(vh_vr, 0xff, sizeof vh_vr);
+    }
+    // One VR's memory current, before code reads part of it there.
+    void vsync(u32 r) {
+        if (!vdirty(r)) return;
+        vbase();
+        a.str_q(vr_host[r], D1, 16 * r);
+        vset_dirty(r, false);
     }
     // VMX arithmetic rounds to nearest whatever FPSCR[RN] says; a chain in another RN runs the host's
     // FPCR in that mode (ci::engine::enter): around a VMX op that rounds, nearest where it is not
@@ -558,13 +582,6 @@ struct compiler {
         const u32 skip = a.cbz(T4, 0, true);
         a.msr_fpcr(D0);
         a.bind(skip, a.pos());
-    }
-    // One VR's memory current, before code reads part of it there.
-    void vsync(u32 r) {
-        if (!vdirty(r)) return;
-        vbase();
-        a.str_q(vr_host[r], D1, 16 * r);
-        vset_dirty(r, false);
     }
     u32 fpr(u32 r) const { return L.fpr + 8 * r; }
     // CR1 for a record form: FPSCR's top four bits.
@@ -605,7 +622,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     if (skipped(name)) return result::end_before;
     // A fault leaves without the VR cache: an instruction that can fault (an access) has the dirty
     // VRs written back first, ahead of any branch in its code.
-    if (vr_dirty[0] | vr_dirty[1]) {
+    if (any_vdirty()) {
         access probe{};
         const bool access_op = access_of(name, probe) || name.substr(0, 2) == "lf" || name.substr(0, 3) == "stf" ||
                                name.substr(0, 2) == "lv" || name.substr(0, 3) == "stv" || name == "dcbz" ||
@@ -1429,7 +1446,8 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
     if (name == "mffs") {
         uses_fp = true;
         a.ldr_off(T0, CPU, L.fpscr, 4);
-        a.str_off(T0, CPU, fpr(ft), 8);
+        a.fmov_d_x(0, T0);
+        fst(0, ft);
         fp_record(op);
         return result::done;
     }
@@ -1445,7 +1463,8 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
         uses_fp = true;
         constexpr u32 VX = 1u << 29, FEX = 1u << 30, VX_ALL = 0x01f80700u, ENABLES = 0xf8u;
         a.ldr_off(T0, CPU, L.fpscr, 4);  // the old
-        a.ldr_off(T1, CPU, fpr(fb), 4);   // FRB's low word
+        fld(0, fb);
+        a.fmov_w_s(T1, 0);                // FRB's low word
         a.mov_imm(T2, mask);
         a.bic(T3, T0, T2, false);
         a.and_(T1, T1, T2, false);
@@ -1509,12 +1528,13 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
         uses_fp = true;
         if (f.store) {
             if (f.single) {
-                a.ldr_d(0, CPU, fpr(ft));
+                fld(0, ft);
                 a.fcvt_s_d(0, 0);
                 a.fmov_w_s(T2, 0);
                 a.rev32(T2, T2);
             } else {
-                a.ldr_off(T2, CPU, fpr(ft), 8);
+                fld(0, ft);
+                a.fmov_x_d(T2, 0);
                 a.rev64(T2, T2);
             }
             note_site(index);
@@ -1526,10 +1546,11 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
                 a.rev32(T2, T2);
                 a.fmov_s_w(0, T2);
                 a.fcvt_d_s(0, 0);
-                a.str_d(0, CPU, fpr(ft));
+                fst(0, ft);
             } else {
                 a.rev64(T2, T2);
-                a.str_off(T2, CPU, fpr(ft), 8);
+                a.fmov_d_x(0, T2);
+                fst(0, ft);
             }
         }
         if (f.update) a.mov(W(ra), T0);
@@ -1543,7 +1564,8 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
         k.indexed = true;
         effective(op, k);
         uses_fp = true;
-        a.ldr_off(T2, CPU, fpr(ft), 4);
+        fld(0, ft);
+        a.fmov_w_s(T2, 0); // its low word
         a.rev32(T2, T2);
         note_site(index);
         a.str_reg(T2, WIN, T1, 4);
@@ -1552,23 +1574,23 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
     // Moves: the sign bit alone.
     if (name == "fmr" || name == "fneg" || name == "fabs" || name == "fnabs") {
         uses_fp = true;
-        a.ldr_d(0, CPU, fpr(fb));
+        fld(0, fb);
         if (name == "fneg") a.fneg(0, 0);
         else if (name == "fabs") a.fabs(0, 0);
         else if (name == "fnabs") a.fabs(0, 0), a.fneg(0, 0);
-        a.str_d(0, CPU, fpr(ft));
+        fst(0, ft);
         fp_record(op);
         return result::done;
     }
     // fsel: FRA >= 0 (a NaN is not; -0 is) picks FRC, else FRB.
     if (name == "fsel") {
         uses_fp = true;
-        a.ldr_d(0, CPU, fpr(fa));
-        a.ldr_d(1, CPU, fpr(fc));
-        a.ldr_d(2, CPU, fpr(fb));
+        fld(0, fa);
+        fld(1, fc);
+        fld(2, fb);
         a.fcmp_zero(0);
         a.fcsel(0, 1, 2, GE);
-        a.str_d(0, CPU, fpr(ft));
+        fst(0, ft);
         fp_record(op);
         return result::done;
     }
@@ -1590,9 +1612,9 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
             if (name == r.name) k = static_cast<decltype(k)>(r.kind), single = r.single, negate = r.negate;
         if (k != none) {
             uses_fp = true;
-            a.ldr_d(0, CPU, fpr(fa));
-            a.ldr_d(1, CPU, fpr(fb));
-            a.ldr_d(2, CPU, fpr(fc));
+            fld(0, fa);
+            fld(1, fb);
+            fld(2, fc);
             switch (k) {
                 case ADD: a.fadd(3, 0, 1); break;
                 case SUB: a.fsub(3, 0, 1); break;
@@ -1611,25 +1633,26 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
                 a.fcmp(3, 3);
                 a.fcsel(3, 3, 4, VS);
             }
-            a.str_d(3, CPU, fpr(ft));
+            fst(3, ft);
             fp_record(op);
             return result::done;
         }
     }
     if (name == "frsp") {
         uses_fp = true;
-        a.ldr_d(0, CPU, fpr(fb));
+        fld(0, fb);
         a.fcvt_s_d(0, 0);
         a.fcvt_d_s(0, 0);
-        a.str_d(0, CPU, fpr(ft));
+        fst(0, ft);
         fp_record(op);
         return result::done;
     }
     if (name == "fcfid") {
         uses_fp = true;
-        a.ldr_off(T0, CPU, fpr(fb), 8);
+        fld(0, fb);
+        a.fmov_x_d(T0, 0);
         a.scvtf_d_x(0, T0);
-        a.str_d(0, CPU, fpr(ft));
+        fst(0, ft);
         fp_record(op);
         return result::done;
     }
@@ -1638,7 +1661,7 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
     if (name == "fctiw" || name == "fctiwz" || name == "fctid" || name == "fctidz") {
         uses_fp = true;
         const bool word = name[4] == 'w', zero = name.back() == 'z';
-        a.ldr_d(0, CPU, fpr(fb));
+        fld(0, fb);
         // fctiw/fctid in FPSCR[RN]'s mode, which the host's FPCR follows in the chain: to an
         // integral value in it, then exact.
         if (!zero) a.frinti_d(0, 0);
@@ -1647,15 +1670,16 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
         a.mov_imm(T1, word ? 0x80000000ull : 0x8000000000000000ull);
         a.fcmp(0, 0);
         a.csel(T0, T1, T0, VS);
-        a.str_off(T0, CPU, fpr(ft), 8);
+        a.fmov_d_x(1, T0);
+        fst(1, ft);
         fp_record(op);
         return result::done;
     }
     // Compares: CR field BF and FPSCR[FPCC] (8 less, 4 greater, 2 equal, 1 unordered).
     if (name == "fcmpu" || name == "fcmpo") {
         uses_fp = true;
-        a.ldr_d(0, CPU, fpr(fa));
-        a.ldr_d(1, CPU, fpr(fb));
+        fld(0, fa);
+        fld(1, fb);
         a.fcmp(0, 1);
         a.cset(T0, MI);
         a.cset(T1, GT);
