@@ -1,3 +1,4 @@
+#include <atomic>
 #include <bit>
 #include <cstdarg>
 #include <cstdio>
@@ -29,15 +30,21 @@ void core_shared::tick() {
 
 void core_shared::tick(u64 n) {
     if (!n) return;
-    tb += n;
+    // One store others may read at once: with the threads on host threads of their own, mftb runs
+    // while the timeline ticks.
+    std::atomic_ref<u64>(tb).fetch_add(n, std::memory_order_relaxed);
     if (hdec < n) report_unmodelled("ppc", "the hypervisor decrementer passed zero: no exception is raised");
     hdec -= static_cast<u32>(n);
 }
 
-void core::tick(u64 n) {
-    if (!n) return;
-    if (regs.dec < n) dec_pending = true;
-    regs.dec -= static_cast<u32>(n);
+bool core::tick(u64 n) {
+    if (!n) return false;
+    // An atomic count down: with the threads on host threads of their own, the thread's mtdec may
+    // run while the timeline ticks (a write racing a tick is off by at most that tick).
+    const u32 was = std::atomic_ref<u32>(regs.dec).fetch_sub(static_cast<u32>(n), std::memory_order_relaxed);
+    if (was >= n) return false;
+    std::atomic_ref<bool>(dec_pending).store(true, std::memory_order_release);
+    return true;
 }
 
 void core::tick() {
@@ -60,7 +67,7 @@ void core::interrupt(u32 vector, u64 srr0, u64 cause) { deliver(vector, srr0, ca
 void core::take_external_interrupt() { deliver(0x500, regs.pc, 0, !(shared->lpcr & LPCR_LPES0)); }
 
 void core::take_decrementer_interrupt() {
-    dec_pending = false;
+    std::atomic_ref<bool>(dec_pending).store(false, std::memory_order_relaxed);
     deliver(0x900, regs.pc, 0, !(shared->lpcr & LPCR_LPES1));
 }
 
@@ -214,8 +221,8 @@ bool core::read_spr(u32 spr, u64 &v) {
         case 27: v = regs.srr1; return true;
         // CTRL: CT says which of the core's threads reads it.
         case 136: v = shared->ctrl | (second_thread ? 0x40000000u : 0x80000000u); return true;
-        case 268: v = shared->tb; return true;
-        case 269: v = shared->tb >> 32; return true;
+        case 268: v = read_tb(); return true;
+        case 269: v = read_tb() >> 32; return true;
         case 272: case 273: case 274: case 275: v = regs.sprg[spr - 272]; return true;
         case 287: v = pvr; return true;
         case 304: case 305: v = regs.hsprg[spr - 304]; return true;
@@ -261,8 +268,8 @@ bool core::write_spr(u32 spr, u64 v) {
         case 19: regs.dar = v; return true;
         case 22:
             // Software changing bit 0 from 0 to 1 also raises the exception (Book III 7.3.4).
-            if (!(regs.dec >> 31) && (v >> 31 & 1)) dec_pending = true;
-            regs.dec = static_cast<u32>(v);
+            if (!(regs.dec >> 31) && (v >> 31 & 1)) std::atomic_ref<bool>(dec_pending).store(true, std::memory_order_release);
+            std::atomic_ref<u32>(regs.dec).store(static_cast<u32>(v), std::memory_order_relaxed);
             return true;
         case 26: regs.srr0 = v; return true;
         case 27: regs.srr1 = v; return true;

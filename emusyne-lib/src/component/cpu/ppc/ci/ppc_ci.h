@@ -53,7 +53,7 @@ struct alignas(16) cell {
 };
 static_assert(sizeof(cell) == 16, "a cell is 16 bytes");
 
-enum class exit_kind : u8 { none, miss, budget, interp, pc64, stale, hot, guard, ee };
+enum class exit_kind : u8 { none, miss, budget, interp, pc64, stale, hot, guard, ee, event };
 
 struct run_state {
     i64 budget{};
@@ -133,7 +133,7 @@ struct counters {
         pc64_exits{}, chain_instructions{}, interpreted{}, invalidated_blocks{}, contexts{}, window_maps{},
         slow_accesses{}, slow_outside{}, slow_refused{}, io_rebuilds{}, io_cells{}, native_blocks{},
         native_instructions_compiled{}, native_refused{}, native_window_maps{}, native_slow{}, native_queued{},
-        native_stale{}, native_published{}, guard_exits{}, fp_off_entries{}, native_run{};
+        native_stale{}, native_published{}, guard_exits{}, event_exits{}, fp_off_entries{}, native_run{};
     u64 context_entries[4]{};
     // Where native code stopped short, by the instruction's mnemonic (what to emit next).
     std::unordered_map<std::string, u64> native_ends;
@@ -175,6 +175,10 @@ struct engine {
     // is inside a block (its quantum barrier).
     bool shared{};
     void collect();
+    // Free running, with no barrier: the blocks dropped so far, and the first n of them freed once
+    // every thread has left the blocks it was in when they were counted.
+    size_t dropped();
+    void collect_first(size_t n);
 
     // The JIT (XBOX360_JIT=1 for now). Async (the default): a block's entries are counted, and at
     // HOT it is queued; whoever has nothing better to do compiles (work_one), and the CPU threads

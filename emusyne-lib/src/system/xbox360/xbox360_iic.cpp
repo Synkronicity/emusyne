@@ -125,7 +125,7 @@ bool core::write(u32 offset, u32 size, u64 value, u32 &ipi_targets, const char *
             ipi_targets = raise(v, mask);
             // At the other threads, deliverable from the next round (thread_block::fresh).
             for (u32 t = 0; t < THREADS; ++t)
-                if (((ipi_targets >> t) & 1) && t != offset / BLOCK) blocks[t].fresh |= 1u << (v >> 2);
+                if (hold_ipis && ((ipi_targets >> t) & 1) && t != offset / BLOCK) blocks[t].fresh |= 1u << (v >> 2);
             return true;
         }
         // End of interrupt: the most recent vector in service leaves; +0x68 also sets the priority.

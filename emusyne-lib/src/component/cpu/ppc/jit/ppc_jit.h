@@ -16,6 +16,10 @@ struct core;
 
 namespace PPC::jit {
 
+// mftb ends native code (its CI cell reads the machine's live time base, bus::time_base): set
+// once a machine keeps its time base live, before the blocks are built again.
+inline bool live_time_base{};
+
 // Where things live, filled in once from a real core and the CI's run state.
 struct layout {
     u32 gpr{}, pc{}, lr{}, ctr{}, msr{}, crf{}, xer{}, shared{}, tb{}, fpr{}, fpscr{}, vr{};

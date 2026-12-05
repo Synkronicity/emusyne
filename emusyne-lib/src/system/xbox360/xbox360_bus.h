@@ -5,6 +5,7 @@
 #include <functional>
 #include <mutex>
 #include <atomic>
+#include <condition_variable>
 #include <cstdlib>
 #include <memory>
 #include <span>
@@ -126,7 +127,58 @@ struct core final : jsm_system {
     bool threads_allowed{};
     u64 quantum{65536};
     bool parallel_ready() const;
+    // Every thread started and no debug switch that needs the fixed interleaving.
+    bool threads_may_split() const;
+    bool free_allowed{true};
     void run_parallel(u64 slice, const std::array<bool, 6> &runs);
+    // Free running: real time with each thread on a host thread (a vCPU) of its own, no barrier
+    // (X360_PPC_CI_DESIGN.md sections 9 and 15). Thread 0 runs on the machine's own thread between
+    // the timeline's steps (the host clock, event by event, under the machine lock); threads 1-5 on
+    // the workers. Each runs in chunks of FREE_CHUNK, taking its own interrupts between them, and
+    // sleeps (a vCPU's WFI) while suspended or parked in the idle loop. Whatever makes an interrupt
+    // pending at a thread (a device, an IPI, its decrementer passing zero) or resumes it rings its
+    // bell (free_wake). The workers leave only for a stop, a reset or the fixed clock (free_stop).
+    std::atomic<bool> free_running{false};
+    std::atomic<u32> free_inside{0};
+    static constexpr u64 FREE_CHUNK = 16384;
+    struct free_bell {
+        std::atomic<u32> rung{0}, sleeping{0};
+        // Process mode's sleep (at EL1 a vCPU's WFI).
+        std::mutex lock;
+        std::condition_variable cv;
+    };
+    std::array<free_bell, THREADS> free_bells;
+    // Bumped as each thread enters and leaves a chunk: odd while it may be inside a block.
+    std::array<std::atomic<u32>, THREADS> free_seq{};
+    // The cached interpreter's dropped blocks counted, and each thread's free_seq then.
+    size_t free_dead{};
+    std::array<u32, THREADS> free_dead_seq{};
+    // XBOX360_FREE_DEBUG: where each thread is (1 turn's lock, 2 a chunk, 3 asleep, 4 the timeline,
+    // 5 collecting, 6 compiling), the timeline's steps, and a watchdog's report when they stop.
+    std::array<std::atomic<u32>, THREADS> free_where{};
+    std::atomic<u64> free_steps{0}, free_watch_steps{0}, free_watch_at{0}, free_until0{0};
+    void free_watchdog();
+    void free_debug(u64 end);
+    // A thread parked in the idle loop may have work handed to it by a store to the byte the loop
+    // polls, with no interrupt: XBOX360_IDLE_POLL_US=N has it look again every N us while parked
+    // (host counter ticks here; 0, the default: it sleeps until an interrupt or its decrementer).
+    // Measured 2026-12-04 on the 1888 boot: 50 us cost two host cores and slowed the dashboard.
+    u64 idle_poll_ticks{};
+    // XBOX360_NO_KICKS=1: a running thread takes an interrupt at its chunk's end, not kicked.
+    bool kicks_off{};
+    std::atomic<u64> free_kicks{0};
+    std::array<bool, THREADS> free_parked{};
+    bool free_ready() const;
+    u64 live_time_base(PPC::core &c);
+    void run_free(u64 budget);
+    // One chunk of thread c on this host thread: false where it is stopped, suspended or parked.
+    bool free_turn(PPC::core &c);
+    // Thread t's host thread sleeps until its bell rings (or the host counter reaches `until`, if
+    // not 0); a worker also wakes for queued compiles.
+    void free_wait(u32 t, u64 until);
+    void free_wake(u32 t);
+    void free_stop();
+    void free_collect();
     struct worker_pool {
         std::vector<std::thread> workers;
         std::atomic<u32> generation{0}, remaining{0};
@@ -156,15 +208,48 @@ struct core final : jsm_system {
     void run_shared(std::vector<std::function<void()>> &&jobs);
     void wake_workers();
     bool store_conditional(PPC::core &who, u64 ea, u32 size, u64 expected, u64 value, bool &stored);
-    std::recursive_mutex machine_mutex;
+    // The machine lock: a ticket lock, so each host thread that waits gets it in turn (a thread
+    // that takes and leaves it in a tight loop cannot keep the timeline out), and recursive.
+    struct machine_lock {
+        std::atomic<u32> next{0}, serving{0};
+        std::atomic<const void *> owner{nullptr};
+        u32 depth{};
+        static const void *me() {
+            static thread_local char token;
+            return &token;
+        }
+        void lock() {
+            const void *self = me();
+            if (owner.load(std::memory_order_relaxed) == self) {
+                ++depth;
+                return;
+            }
+            const u32 ticket = next.fetch_add(1, std::memory_order_relaxed);
+            while (serving.load(std::memory_order_acquire) != ticket) __builtin_arm_yield();
+            owner.store(self, std::memory_order_relaxed);
+            depth = 1;
+        }
+        void unlock() {
+            if (--depth) return;
+            owner.store(nullptr, std::memory_order_relaxed);
+            serving.fetch_add(1, std::memory_order_release);
+        }
+    } machine_mutex;
+    std::atomic<int> mutex_owner{-1};
     struct machine_guard {
         core &m;
         const bool locked;
         explicit machine_guard(core &machine) : m(machine), locked(machine.threaded) {
-            if (locked) m.machine_mutex.lock();
+            if (locked) {
+                m.machine_mutex.lock();
+                m.mutex_owner.store(tls_cpu ? static_cast<int>(tls_cpu->regs.pir) : 9, std::memory_order_relaxed);
+            }
         }
         ~machine_guard() {
-            if (locked) m.machine_mutex.unlock();
+            if (locked) {
+                if (m.machine_mutex.depth == 1) m.mutex_owner.store(-1, std::memory_order_relaxed);
+                m.machine_mutex.unlock();
+            }
         }
         machine_guard(const machine_guard &) = delete;
         machine_guard &operator=(const machine_guard &) = delete;

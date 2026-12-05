@@ -15,6 +15,10 @@ struct cpu_workers {
     void (*sleep)(void *host){};
     // Wakes worker `index`, or the machine's own thread (index 0).
     void (*wake)(void *host, unsigned index){};
+    // Stops worker `index` (or the machine's own thread, 0) out of the code it runs: its kick
+    // handler arms its JIT event pages (jit_guards.h), so its next native block entry leaves for
+    // its loop. Optional; it does not end a sleep (wake does).
+    void (*kick)(void *host, unsigned index){};
     // Set by the machine: asks its workers to return. The host calls it before the run ends.
     void (*stop)(void *arg){};
     void *stop_arg{};

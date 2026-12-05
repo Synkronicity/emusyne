@@ -24,6 +24,7 @@
 #include <unistd.h>
 #endif
 #include "component/cpu/ppc/host_mmu/ppc_host_mmu.h"
+#include "component/cpu/ppc/jit/ppc_jit.h"
 
 void xbox360_set_host_timer(jsm_system *machine, const DYNAMIC::host_timer &timer) {
     auto &c = *static_cast<XBOX360::core *>(machine);
@@ -150,6 +151,7 @@ void core::describe_io() {
 }
 
 void core::reset() {
+    free_stop();
     // At power-on only core 0's thread 0 runs (CTRL[TE0] set); the others wait, suspended.
     // LPCR at power-on: TL set, the TLB loaded by software. Cell's power-on LPCR is zero, but on the
     // Xenon nothing writes TL or SDR1 (CB only sets RMI, read-modify-write, at CB+0x3490), and the
@@ -272,7 +274,13 @@ void core::reset() {
     stop_at = test_env("XBOX360_STOP_AT") ? std::strtoull(test_env("XBOX360_STOP_AT"), nullptr, 0) : 0;
     // XBOX360_NO_PARK=1: threads in the idle loop spin through their slices, as before parking.
     idle_parking = test_env("XBOX360_NO_PARK") == nullptr;
-    threads_allowed = test_env("XBOX360_THREADED") != nullptr;
+    // XBOX360_THREADED=1: the fixed clock's threads on host threads in quanta (run_parallel).
+    // Real time runs them free (run_free) unless XBOX360_THREADED=0.
+    {
+        const char *threaded_env = test_env("XBOX360_THREADED");
+        threads_allowed = threaded_env && std::strcmp(threaded_env, "0") != 0;
+        free_allowed = !threaded_env || std::strcmp(threaded_env, "0") != 0;
+    }
     if (const char *timing = test_env("XBOX360_TIMING")) real_time = std::strcmp(timing, "fixed") != 0;
     if (test_env("XBOX360_STATE_HASH") && real_time) {
         std::fprintf(stderr, "[xbox360] XBOX360_STATE_HASH: the fixed clock (state hashes compare only on it)\n");
@@ -344,6 +352,7 @@ core::~core() {
 // (el1::stop_x360_workers, which calls this through g_cpu_workers.stop first).
 void core::stop_workers() {
     if (!pool.started) return;
+    free_stop();
     pool.quit = true;
     pool.generation.fetch_add(1, std::memory_order_release);
     pool.kick.fetch_add(1, std::memory_order_release);
@@ -360,11 +369,13 @@ void core::stop_workers() {
 // Threaded mode may run: allowed, every thread started (none suspended: the hypervisor's CTRL
 // bring-up and anything that suspends a thread run in lockstep), and no debug switch that needs the
 // fixed interleaving (traces, PC hits, state hashes, slice logs, watches, the MMU trace).
-bool core::parallel_ready() const {
+bool core::parallel_ready() const { return threads_allowed && threads_may_split(); }
+
+bool core::threads_may_split() const {
     // At EL1 the workers must come from the host adapter: a thread started from inside the VM faults.
     // RAM in the layer on a 16 KB-page host means EL1 (process mode keeps RAM out of it there).
     if (ram_in_layer && !g_cpu_workers.start && getpagesize() != 4096) return false;
-    if (!threads_allowed || hits_from || state_period || slice_log_to || trace_at || watch_length || mmu_trace) return false;
+    if (hits_from || state_period || slice_log_to || trace_at || watch_length || mmu_trace) return false;
     for (const auto &c : threads)
         if (c.suspended || c.trace || c.hit_count) return false;
     return true;
@@ -396,6 +407,26 @@ int core::worker_loop(unsigned index) {
             // This host thread's own vCPU record in the host memory layer, for the cached interpreter.
             if (ram_in_layer) PPC::host_mmu::bind_thread(index);
             bound = true;
+        }
+        if (free_running.load(std::memory_order_acquire)) {
+            // Free running: this worker's own thread, chunk after chunk, asleep while it has
+            // nothing to run, until free_stop.
+            free_inside.fetch_add(1, std::memory_order_acq_rel);
+            PPC::core &c = threads[index];
+            tls_cpu = &c;
+            while (free_running.load(std::memory_order_acquire) && !pool.quit) {
+                if (free_turn(c)) continue;
+                free_where[index].store(6, std::memory_order_relaxed);
+                if (work_one() || ci.work_one()) continue;
+                free_where[index].store(3, std::memory_order_relaxed);
+                free_wait(index, free_parked[index] && idle_poll_ticks ? host_clock.counter() + idle_poll_ticks : 0);
+            }
+            tls_cpu = nullptr;
+            if (free_inside.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                if (el1) g_cpu_workers.wake(g_cpu_workers.host, 0);
+                else free_inside.notify_all();
+            }
+            continue;
         }
         if (pool.runs[index]) {
             tls_cpu = &threads[index];
@@ -513,6 +544,290 @@ void core::run_parallel(u64 slice, const std::array<bool, 6> &runs) {
     ci.collect();
 }
 
+// Free running (xbox360_bus.h): real time, every thread started, nothing that needs the fixed
+// interleaving, and not turned off (XBOX360_THREADED=0).
+bool core::free_ready() const { return real_time && free_allowed && threads_may_split(); }
+
+bool core::free_turn(PPC::core &c) {
+    free_parked[c.regs.pir] = false;
+    if (c.stopped || std::atomic_ref<bool>(c.suspended).load(std::memory_order_acquire)) return false;
+    bool parked;
+    free_where[c.regs.pir].store(1, std::memory_order_relaxed);
+    {
+        const machine_guard guard(*this);
+        free_where[c.regs.pir].store(7, std::memory_order_relaxed);
+        take_external(c, true);
+        free_where[c.regs.pir].store(8, std::memory_order_relaxed);
+        parked = idle_parked(c);
+    }
+    const u32 t = c.regs.pir;
+    if (parked) {
+        ++park_stats[t].parked;
+        free_parked[t] = true;
+        return false;
+    }
+    ++park_stats[t].ran;
+    free_seq[t].fetch_add(1, std::memory_order_acq_rel);
+    free_where[t].store(2, std::memory_order_relaxed);
+    if (ci_enabled) ci.run(c, FREE_CHUNK);
+    else c.run(FREE_CHUNK);
+    free_seq[t].fetch_add(1, std::memory_order_release);
+    // A stop is the machine thread's to report: at once, not at its next event.
+    if (c.stopped && t) free_wake(0);
+    return true;
+}
+
+// XBOX360_FREE_DEBUG: once a second each thread's state; every 5 s the busy threads' commonest PCs
+// (sampled at each of the timeline's steps), the first time one is hot its code disassembled
+// (and XBOX360_FREE_DUMP=address's, for thread 3).
+void core::free_debug(u64 end) {
+    static std::array<std::unordered_map<u32, u32>, THREADS> hist;
+    static u64 last_hist, last_state;
+    static std::array<bool, THREADS> dumped{};
+    for (u32 t = 1; t < THREADS; ++t)
+        if (const u32 pc = static_cast<u32>(threads[t].regs.pc); pc < 0x8005f2a0 || pc > 0x8005f2c0) ++hist[t][pc & ~0xfu]; // the 1888 idle loop left out
+    const u64 now = host_clock.counter();
+    const auto dump = [&](u32 t, u32 from, u32 to) {
+        for (u32 ea = from; ea < to; ea += 4) {
+            const translation tr = translate(ea, access::fetch);
+            if (tr.what != translation::kind::ram) break;
+            const u8 *w = ram + tr.physical;
+            const u32 op = u32{w[0]} << 24 | u32{w[1]} << 16 | u32{w[2]} << 8 | w[3];
+            char text[80];
+            PPC::disassemble(op, ea, text, sizeof text);
+            std::fprintf(stderr, "[free]   t%u %08x %08x %s\n", t, ea, op, text);
+        }
+    };
+    if (now - last_hist > 5 * host_clock.counter_hz) {
+        last_hist = now;
+        for (u32 t = 1; t < THREADS; ++t) {
+            std::vector<std::pair<u32, u32>> v(hist[t].begin(), hist[t].end());
+            std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+            std::fprintf(stderr, "[free] pcs t%u:", t);
+            for (size_t i = 0; i < v.size() && i < 10; ++i) std::fprintf(stderr, " %08x:%u", v[i].first, v[i].second);
+            std::fprintf(stderr, "\n");
+            if (!dumped[t] && !v.empty() && v[0].second > 1000) {
+                dumped[t] = true;
+                // Translated as thread t's (read while it runs: a debug view).
+                PPC::core *was = tls_cpu;
+                tls_cpu = &threads[t];
+                dump(t, v[0].first - 0x20, v[0].first + 0x30);
+                if (const char *at = test_env("XBOX360_FREE_DUMP"); at && t == 3) {
+                    const u32 from = static_cast<u32>(std::strtoull(at, nullptr, 0));
+                    dump(t, from, from + 0xa0);
+                }
+                tls_cpu = was;
+            }
+            hist[t].clear();
+        }
+    }
+    if (now - last_state > host_clock.counter_hz) {
+        last_state = now;
+        std::fprintf(stderr, "[free] mc %llu end %llu clock %llu |", static_cast<unsigned long long>(machine_cycles),
+                     static_cast<unsigned long long>(end), static_cast<unsigned long long>(rt_machine_at(now)));
+        for (u32 t = 0; t < THREADS; ++t)
+            std::fprintf(stderr, " t%u pc %08llx i%llu s%d d%d seq %u r%u sl%u;", t, static_cast<unsigned long long>(threads[t].regs.pc),
+                         static_cast<unsigned long long>(threads[t].cycles), static_cast<int>(threads[t].suspended),
+                         static_cast<int>(threads[t].dec_pending), free_seq[t].load(), free_bells[t].rung.load(), free_bells[t].sleeping.load());
+        std::fprintf(stderr, " inside %u kicks %llu\n", free_inside.load(), static_cast<unsigned long long>(free_kicks.load()));
+    }
+}
+
+void core::free_watchdog() {
+    const u64 now = host_clock.counter(), steps = free_steps.load(std::memory_order_relaxed);
+    u64 at = free_watch_at.load(std::memory_order_relaxed);
+    if (now - at < 2 * host_clock.counter_hz || !free_watch_at.compare_exchange_strong(at, now)) return;
+    if (free_watch_steps.exchange(steps) != steps) return;
+    std::fprintf(stderr, "[free] watchdog: the timeline stopped at %llu steps; lock owner %d;", (unsigned long long)steps, mutex_owner.load());
+    for (u32 t = 0; t < THREADS; ++t)
+        std::fprintf(stderr, " t%u where %u pc %08llx lr %08llx seq %u;", t, free_where[t].load(), (unsigned long long)threads[t].regs.pc,
+                     (unsigned long long)threads[t].regs.lr, free_seq[t].load());
+    std::fprintf(stderr, " lock next %u serving %u; t0 until %llu now %llu rung %u sleeping %u mc %llu\n", machine_mutex.next.load(), machine_mutex.serving.load(),
+                 (unsigned long long)free_until0.load(), (unsigned long long)now, free_bells[0].rung.load(), free_bells[0].sleeping.load(),
+                 (unsigned long long)machine_cycles);
+}
+
+u64 core::live_time_base(PPC::core &c) {
+    const u64 timeline = std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire);
+    const u64 tb = std::atomic_ref<u64>(c.shared->tb).load(std::memory_order_acquire);
+    const u64 now = rt_machine_at(host_clock.counter());
+    u64 live = tb + (now > timeline ? (now >> 6) - (timeline >> 6) : 0);
+    // The timeline's step between the two loads can make it read ahead or behind by that step:
+    // never below what this thread read before.
+    if (live < c.tb_seen) live = c.tb_seen;
+    c.tb_seen = live;
+    return live;
+}
+
+void core::free_wake(u32 t) {
+    free_bell &b = free_bells[t];
+    b.rung.store(1, std::memory_order_seq_cst);
+    if (!b.sleeping.load(std::memory_order_seq_cst)) {
+        // Running: stopped at its next native block entry (its kick handler arms its event pages),
+        // unless the caller is that thread (it looks between its chunks). Without kicks it takes
+        // the interrupt at its chunk's end.
+        if (g_cpu_workers.kick && !kicks_off && tls_cpu != &threads[t]) {
+            g_cpu_workers.kick(g_cpu_workers.host, t);
+            ++free_kicks;
+        }
+        return;
+    }
+    if (g_cpu_workers.start) g_cpu_workers.wake(g_cpu_workers.host, t);
+    else {
+        { const std::lock_guard held(b.lock); }
+        b.cv.notify_one();
+    }
+}
+
+void core::free_wait(u32 t, u64 until) {
+    free_bell &b = free_bells[t];
+    // A ring since the thread's state was last looked at: look again first.
+    if (b.rung.exchange(0, std::memory_order_acq_rel)) return;
+    const auto done = [&] {
+        return b.rung.load(std::memory_order_seq_cst) || !free_running.load(std::memory_order_acquire) || pool.quit ||
+               (until && host_clock.counter() >= until) ||
+               (t && (ci.work_waiting() || work.waiting.load(std::memory_order_acquire)));
+    };
+    static const bool watch = test_env("XBOX360_FREE_DEBUG") != nullptr;
+    if (watch && !until && t) until = host_clock.counter() + host_clock.counter_hz;
+    if (!t) {
+        free_until0.store(until, std::memory_order_relaxed);
+        free_where[0].store(3, std::memory_order_relaxed);
+    }
+    if (g_cpu_workers.start) {
+        // A vCPU's WFI: a wake (free_wake, a queued compile's) ends it, and the service timer
+        // where there is a deadline.
+        if (until) host_clock.arm(until);
+        b.sleeping.store(1, std::memory_order_seq_cst);
+        while (!done()) g_cpu_workers.sleep(g_cpu_workers.host);
+        b.sleeping.store(0, std::memory_order_relaxed);
+        if (until) host_clock.disarm();
+        if (watch && t) free_watchdog();
+    } else {
+        // Process mode: a condition variable, a worker's sleep at most a millisecond (a queued
+        // compile does not ring it).
+        std::unique_lock held(b.lock);
+        b.sleeping.store(1, std::memory_order_seq_cst);
+        if (until)
+            b.cv.wait_until(held, std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(until)), done);
+        else b.cv.wait_for(held, std::chrono::milliseconds(1), done);
+        b.sleeping.store(0, std::memory_order_relaxed);
+    }
+    b.rung.store(0, std::memory_order_release);
+}
+
+void core::free_stop() {
+    if (!free_running.exchange(false, std::memory_order_acq_rel)) return;
+    for (u32 t = 1; t < THREADS; ++t) free_wake(t);
+    if (g_cpu_workers.start)
+        while (free_inside.load(std::memory_order_acquire)) g_cpu_workers.sleep(g_cpu_workers.host);
+    else
+        for (u32 n; (n = free_inside.load(std::memory_order_acquire));) free_inside.wait(n, std::memory_order_acquire);
+    for (auto &c : threads) c.mem.time_base = nullptr;
+    threaded = false;
+    ci.shared = false;
+    ci.collect();
+    free_dead = 0;
+    iic.hold_ipis = true;
+    std::fprintf(stderr, "[xbox360] free running stopped at %llu machine cycles (%llu kicks)\n", static_cast<unsigned long long>(machine_cycles),
+                 static_cast<unsigned long long>(free_kicks.load()));
+    if (ci_enabled) ci.print_stats();
+}
+
+// The blocks the cached interpreter dropped are freed once every thread inside a block when they
+// were counted has left it (its free_seq moved on); the machine thread is outside one here.
+void core::free_collect() {
+    if (free_dead) {
+        for (u32 t = 1; t < THREADS; ++t) {
+            const u32 seq = free_seq[t].load(std::memory_order_acquire);
+            if ((seq & 1) && seq == free_dead_seq[t]) return;
+        }
+        ci.collect_first(free_dead);
+        free_dead = 0;
+    }
+    const size_t n = ci.dropped();
+    if (!n) return;
+    for (u32 t = 0; t < THREADS; ++t) free_dead_seq[t] = free_seq[t].load(std::memory_order_acquire);
+    free_dead = n;
+}
+
+// A frame's `budget` of machine time, free running: thread 0's chunks on this thread, and after each
+// the timeline brought to the host clock's time, event by event; with thread 0 parked, a sleep
+// until its bell or the next event.
+void core::run_free(u64 budget) {
+    if (!free_running.load(std::memory_order_acquire)) {
+        if (!ensure_workers()) {
+            threads[0].stop("free running: the host could not start the CPU workers");
+            return;
+        }
+        threaded = true;
+        ci.shared = true;
+        iic.hold_ipis = false;
+        {
+            const char *poll = test_env("XBOX360_IDLE_POLL_US");
+            idle_poll_ticks = poll ? std::max<u64>(1, host_clock.counter_hz * std::strtoull(poll, nullptr, 10) / 1'000'000) : 0;
+            kicks_off = test_env("XBOX360_NO_KICKS") != nullptr;
+        }
+        iic.new_round();
+        for (auto &b : free_bells) b.rung.store(0, std::memory_order_relaxed);
+        // The time base live: the timeline's ticks plus the host clock's time since its last step
+        // (a guest's short mftb delay would otherwise wait for the timeline's next event). Native
+        // code built so far reads the shared TB itself: dropped.
+        PPC::jit::live_time_base = true;
+        ci.invalidate_all();
+        if (ram_in_layer) PPC::host_mmu::invalidate_all_code();
+        for (auto &c : threads) {
+            c.tb_seen = 0;
+            c.mem.time_base = [](void *ctx, PPC::core &c) { return static_cast<core *>(ctx)->live_time_base(c); };
+        }
+        free_running.store(true, std::memory_order_release);
+        pool.generation.fetch_add(1, std::memory_order_release);
+        pool.kick.fetch_add(1, std::memory_order_release);
+        if (g_cpu_workers.start)
+            for (unsigned k = 1; k < THREADS; ++k) g_cpu_workers.wake(g_cpu_workers.host, k);
+        else pool.kick.notify_all();
+        std::fprintf(stderr, "[xbox360] free running from %llu machine cycles: six threads on host threads of their own\n",
+                     static_cast<unsigned long long>(machine_cycles));
+    }
+    PPC::core &c0 = threads[0];
+    tls_cpu = &c0;
+    const u64 end = machine_cycles + budget;
+    static const bool debug = test_env("XBOX360_FREE_DEBUG") != nullptr;
+    bool ok = true;
+    while (ok && machine_cycles < end && !stopped_thread()) {
+        free_steps.fetch_add(1, std::memory_order_relaxed);
+        if (!free_turn(c0)) {
+            u64 event;
+            {
+                const machine_guard guard(*this);
+                event = std::min(next_event(), end);
+            }
+            const u64 now = host_clock.counter();
+            u64 until = rt_counter_at(event);
+            if (free_parked[0] && idle_poll_ticks) until = std::min(until, now + idle_poll_ticks);
+            if (until > now) {
+                free_wait(0, until);
+                ++rt_waits;
+                rt_wait_ticks += host_clock.counter() - now;
+            }
+        }
+        const u64 target = std::min(std::max(machine_cycles, rt_machine_at(host_clock.counter())), end);
+        free_where[0].store(4, std::memory_order_relaxed);
+        {
+            const machine_guard guard(*this);
+            while (ok && machine_cycles < target) {
+                const u64 step = std::min(target - machine_cycles, std::max<u64>(next_event() - machine_cycles, 1));
+                ok = advance_machine(step);
+            }
+        }
+        free_where[0].store(5, std::memory_order_relaxed);
+        free_collect();
+        if (debug) free_debug(end);
+    }
+    tls_cpu = nullptr;
+    if (stopped_thread()) free_stop();
+}
+
 // The host memory layer takes RAM when it can: on EL1, where the adapter prepared its windows
 // (el1::prepare_x360_memory), or in a process with 4 KB pages. It refuses elsewhere (16 KB pages
 // in process), and RAM is an allocation of the machine's own.
@@ -571,7 +886,7 @@ void core::take_external(PPC::core &c, bool slice_start) {
         // ends each processor's system time slice with it (0x8005FC9C). Taken at slices' starts
         // only (DEC moves between rounds, so at most a slice late); after an instruction that sets
         // EE it waits for the next slice start.
-        if (c.dec_pending && slice_start) {
+        if (slice_start && std::atomic_ref<bool>(c.dec_pending).load(std::memory_order_acquire)) {
             report_unmodelled("xbox360 threads", "the decrementer interrupt: taken at the next slice's start after DEC passes zero (up to a slice late)");
             c.take_decrementer_interrupt();
         }
@@ -677,14 +992,17 @@ static constexpr std::array<u32, 5> IDLE_WORDS{0x7c210b78, 0x7ffffb78, 0x886d000
 // the check does.
 bool core::idle_parked(PPC::core &c) {
     if (!idle_parking || c.regs.pc < IDLE_TOP || c.regs.pc >= IDLE_END || (c.regs.pc & 3)) return false;
-    if (!(c.regs.msr & PPC::MSR_EE) || c.dec_pending || iic.deliverable(c.regs.pir) != IIC::VECTOR_NONE) return false;
+    if (!(c.regs.msr & PPC::MSR_EE) || std::atomic_ref<bool>(c.dec_pending).load(std::memory_order_acquire) ||
+        iic.deliverable(c.regs.pir) != IIC::VECTOR_NONE)
+        return false;
     if (!ram) return false;
     for (u32 i = 0; i < IDLE_WORDS.size(); ++i) {
         const u8 *w = ram + (IDLE_TOP - 0x80000000u) + 4 * i;
         if ((u32{w[0]} << 24 | u32{w[1]} << 16 | u32{w[2]} << 8 | w[3]) != IDLE_WORDS[i]) return false;
     }
+    // Translated as thread c's (free running, its host thread already names it: tls_cpu).
     PPC::core *was = running;
-    running = &c;
+    if (!tls_cpu) running = &c;
     // The byte's address as the load forms it: 32 bits wide outside 64-bit mode.
     const u64 ea = c.regs.gpr[13] + 8;
     const translation t = translate(c.mode64() ? ea : ea & 0xffffffffu, access::read);
@@ -761,6 +1079,16 @@ void core::run_cpu(u64 budget) {
             rt_anchor_counter = counter;
         }
         rt_suspended = false;
+    }
+    if (real_time && !stopped_thread() && (free_running.load(std::memory_order_acquire) || free_ready())) {
+        run_free(budget);
+        rt_suspend_counter = host_clock.counter();
+        rt_suspended = true;
+        if (PPC::core *c = stopped_thread(); c && !stop_reported) {
+            running = c;
+            report_stop();
+        }
+        return;
     }
     while (budget && !stopped_thread()) {
         // A round of turns: IPIs sent in the last become deliverable (IIC::thread_block::fresh).
@@ -877,7 +1205,7 @@ void core::run_cpu(u64 budget) {
 // switch, and the time base's ticks.
 bool core::advance_machine(u64 step) {
     const u64 before = machine_cycles;
-    machine_cycles += step;
+    std::atomic_ref<u64>(machine_cycles).store(before + step, std::memory_order_release);
     // The SMC's clock interrupt, each millisecond of machine time (smc.h).
     if (machine_cycles / CLOCK_PERIOD != before / CLOCK_PERIOD) {
         if (smc.clock_tick()) pci_interrupt(0);
@@ -924,7 +1252,9 @@ bool core::advance_machine(u64 step) {
     // The time base at 1/64 of the machine's cycles: the ticks the step crossed, at once.
     const u64 ticks = (machine_cycles >> 6) - (before >> 6);
     for (auto &c : cores) c.tick(ticks);
-    for (auto &c : threads) c.tick(ticks);
+    const bool free = free_running.load(std::memory_order_acquire);
+    for (u32 t = 0; t < THREADS; ++t)
+        if (threads[t].tick(ticks) && free) free_wake(t);
     return true;
 }
 
@@ -947,7 +1277,7 @@ void core::ctrl_written(PPC::core &who, u32 value) {
     }
     if (!(value & own_te)) {
         s.ctrl &= ~own_te;
-        who.suspended = true;
+        std::atomic_ref<bool>(who.suspended).store(true, std::memory_order_release);
         cpu_power_settle();
     }
 }
@@ -956,10 +1286,12 @@ void core::ctrl_written(PPC::core &who, u32 value) {
 void core::wake_thread(u32 t, u32 reason) {
     PPC::core &c = threads[t];
     if (!c.suspended) return;
-    c.suspended = false;
     c.shared->ctrl |= (t & 1) ? PPC::CTRL_TE1 : PPC::CTRL_TE0;
     ever_ran[t] = true;
     c.system_reset(reason);
+    // Free running, its host thread sees the reset state once it sees the thread resumed.
+    std::atomic_ref<bool>(c.suspended).store(false, std::memory_order_release);
+    if (free_running.load(std::memory_order_acquire)) free_wake(t);
 }
 
 // Where the CPU stopped and why: its registers, the last POST code and the instruction it stopped at.
@@ -1153,9 +1485,15 @@ void core::apply_guest_patches() {
 // divided by 4 in bits 0-5; 1888's 0x80000496, vector 0x58 at thread 2, its handler 0x8009DAC0).
 bool core::graphics_interrupt(char *why, size_t why_size) {
     u32 route = 0;
-    if (!xenos_bridge.peek(0x104004c, route) || !(route >> 31)) {
-        std::snprintf(why, why_size, "Xenos: the graphics interrupt raised but not routed (+0x104004C %08x)", route);
+    if (!xenos_bridge.peek(0x104004c, route)) {
+        std::snprintf(why, why_size, "Xenos: the graphics interrupt raised but its routing never written (+0x104004C)");
         return false;
+    }
+    if (!(route >> 31)) {
+        // The routing's enable (bit 31) off: the interrupt goes nowhere. Free running, the kernel's
+        // routing write and a vertical blank can meet; taking turns, they never did.
+        report_unmodelled("xbox360 Xenos", "the graphics interrupt raised while its routing (+0x104004C) is disabled: dropped (inferred: bit 31 its enable)");
+        return true;
     }
     interrupt_wakes(iic.raise(static_cast<u8>((route & 0x3f) << 2), (route >> 8) & 0x3f));
     return true;
@@ -1219,7 +1557,11 @@ u32 core::finish_frame() {
                 std::fprintf(stderr, "[xbox360 sample] frame %llu thread %u pc %08llx lr %08llx r1 %08llx\n", static_cast<unsigned long long>(frames),
                              c.regs.pir, static_cast<unsigned long long>(c.regs.pc), static_cast<unsigned long long>(c.regs.lr),
                              static_cast<unsigned long long>(c.regs.gpr[1]));
-    scan_out();
+    {
+        // Free running, the threads write the GPU's registers meanwhile.
+        const machine_guard guard(*this);
+        scan_out();
+    }
     auto &display = pios.display.display;
     display.active_draw_buffer ^= 1;
     return display.active_draw_buffer;
@@ -1419,6 +1761,7 @@ void core::option_changed(const char *key, i32 value) {
     if (!std::strcmp(key, "xbox360_timing")) {
         const bool wanted = value == 1;
         if (wanted != real_time) {
+            if (!wanted) free_stop();
             real_time = wanted;
             if (real_time) real_time_start();
             std::fprintf(stderr, "[xbox360] timing now %s (frame %llu)\n", real_time ? "real time" : "fixed",

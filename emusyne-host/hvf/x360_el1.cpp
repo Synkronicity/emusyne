@@ -33,6 +33,7 @@
 #include <atomic>
 #include <chrono>
 #include <thread>
+#include <pthread/qos.h>
 
 namespace el1 {
 namespace {
@@ -250,10 +251,18 @@ void wake_worker(void *, unsigned index) {
     if (index <= WORKERS) wake(workers.vcpu_of[index].load(std::memory_order_acquire));
 }
 
+void kick_worker(void *, unsigned index) {
+    if (index <= WORKERS) kick(workers.vcpu_of[index].load(std::memory_order_acquire));
+}
+
 void prepare_workers() {
-    // For the threaded mode, and for the JIT's async compiles (the workers take its queue).
+    // For the threads free running (real time, the default), the fixed clock's threaded mode, and
+    // the JIT's async compiles (the workers take its queue): unless XBOX360_THREADED=0 with no
+    // async compiles.
     const bool jit_async = !std::getenv("XBOX360_NO_JIT") && !std::getenv("XBOX360_NO_CI") && !std::getenv("XBOX360_JIT_SYNC");
-    if ((!std::getenv("XBOX360_THREADED") && !jit_async) || !set_vcpu_count(WORKERS + 1)) return;
+    const char *threaded = std::getenv("XBOX360_THREADED");
+    const bool threads_off = threaded && !std::strcmp(threaded, "0");
+    if ((threads_off && !jit_async) || !set_vcpu_count(WORKERS + 1)) return;
     for (auto &v : workers.vcpu_of) v.store(0);
     for (unsigned k = 1; k <= WORKERS; ++k)
         workers.threads[k - 1] = std::thread([k] {
@@ -269,6 +278,9 @@ void prepare_workers() {
             // thread's are by heap_memory::initialize and the other machines' worker threads'.
             static thread_local unsigned index;
             index = k;
+            // The guest's threads run here free running, as the machine's own thread does: the
+            // performance cores' class (a default-class thread may be put on an efficiency core).
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
             std::free(std::malloc(16));
             try {
                 throw 0;
@@ -291,6 +303,7 @@ void prepare_workers() {
     g_cpu_workers.start = &start_workers;
     g_cpu_workers.sleep = &sleep_worker;
     g_cpu_workers.wake = &wake_worker;
+    g_cpu_workers.kick = &kick_worker;
     std::fprintf(stderr, "[el1-x360] %u vCPUs: the 360's threads may run on vCPUs of their own\n", WORKERS + 1);
 }
 } // namespace
@@ -352,10 +365,20 @@ void x360_wait_until(uint64_t counter) {
     while (guest_counter() < counter) asm volatile("wfi" ::: "memory");
     unschedule_service_timer();
 }
-// The service timer's handler: the 360 arms the timer only in its wait (above), so an expiry while
-// code runs has nothing to do but disarm. With a handler the runtime takes WFI as a sleep until the
-// armed deadline (without one a WFI is an exit it does not expect).
-uint64_t x360_timer(void *, uint64_t, uint64_t, const timer_registers &) { return 0; }
+// The service timer's handler: the 360 arms the timer only in its waits (above, and the free
+// running machine's), so an expiry while code runs disarms it. With a handler the runtime takes WFI
+// as a sleep until the armed deadline (without one a WFI is an exit it does not expect). An expiry
+// between a wait's last look at the clock and its WFI would leave that WFI with no deadline: the
+// handler also wakes its own vCPU, so that WFI ends at once and the wait looks again.
+uint64_t x360_timer(void *, uint64_t, uint64_t, const timer_registers &) {
+    wake(current_vcpu());
+    return 0;
+}
+// A kick (free running: an interrupt for the thread this vCPU runs): its JIT event pages armed, on
+// its own thread, so its next native block entry faults to the loop, which takes the interrupt.
+void x360_kick(void *, uint64_t, const timer_registers &registers) {
+    for (unsigned i = 0; i < g_jit_guards.event_count; ++i) registers.protect_guard(g_jit_guards.event_first + i);
+}
 } // namespace
 
 bool install_x360_memory(jsm_system &machine) {
@@ -394,6 +417,7 @@ bool install_x360_memory(jsm_system &machine) {
         // M4: a sleep wakes 5-10 us late, rarely 50 (the Xbox board's figure).
         timer.hold_spin_ticks = hz * 50 / 1'000'000;
         set_timer_handler(&x360_timer, nullptr);
+        set_kick_handler(&x360_kick, nullptr);
         xbox360_set_host_timer(&machine, timer);
     }
     std::fprintf(stderr, "[el1-x360] resident backend installed\n");
@@ -402,6 +426,7 @@ bool install_x360_memory(jsm_system &machine) {
 
 void remove_x360_memory() {
     set_timer_handler(nullptr, nullptr);
+    set_kick_handler(nullptr, nullptr);
     if (PPC::host_mmu::active()) {
         PPC::host_mmu::print_counters();
         PPC::host_mmu::remove_mapping_backend();

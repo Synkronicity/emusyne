@@ -42,6 +42,9 @@ struct thread_block {
 
 struct core {
     std::array<thread_block, THREADS> blocks{};
+    // Whether an IPI is held to the next round (thread_block::fresh): with the threads taking turns.
+    // Free running (the threads on host threads of their own) an IPI's latency is real: none held.
+    bool hold_ipis{true};
     // +0x6000, +0x6010, +0x6020, +0x6030, +0x6040: routing of the chip's own interrupt sources, as
     // the PCI bridge's slots route its devices. The kernel's connect routine (0x80065A28) writes
     // the vector in the low byte, flags in the next (4, and 1 by its mode argument) and the target

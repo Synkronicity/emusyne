@@ -10,11 +10,15 @@ struct jit_guards {
     // A store to an armed page: the handler gets the fault address and the context, whose pc it
     // may move; true where it handled the fault.
     using handler = bool (*)(void *opaque, u64 address, host_memory::host_fault_context &context);
-    // On the calling host thread (its own vCPU): its pages (up to eight), each page-aligned, as
+    // On the calling host thread (its own vCPU): its pages (up to twelve), each page-aligned, as
     // indices 0 to count - 1.
     bool (*attach)(void *const *pages, unsigned count, handler on_fault, void *opaque){};
     // The calling thread's own page `index`, write-protected or writable again.
     bool (*protect)(unsigned index){};
     void (*unprotect)(unsigned index){};
+    // The event pages (G0 of each context): indices event_first .. event_first + event_count - 1 on
+    // every thread that attached its pages. A host's kick handler arms them (free running: an
+    // interrupt for a thread in native code), so its next block entry leaves for the loop.
+    unsigned event_first{}, event_count{};
 };
 inline jit_guards g_jit_guards{};

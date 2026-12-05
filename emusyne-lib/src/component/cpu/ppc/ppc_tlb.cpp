@@ -88,7 +88,12 @@ void core::tlb_drop(u32 slot) {
     for (u32 &last : tlb_last)
         if (last == slot) last = ~0u;
     const u64 begin = static_cast<u64>(e.offset_page) << e.shift;
-    mapping_changed({mapping_change::tlb_entry, e.vsid, begin, begin + (1ull << e.shift)});
+    tlb_changed({mapping_change::tlb_entry, e.vsid, begin, begin + (1ull << e.shift)});
+}
+
+void core::send_tlb_notices() {
+    for (size_t i = 0; i < tlb_notices.size(); ++i) mapping_changed(tlb_notices[i]);
+    tlb_notices.clear();
 }
 
 void core::tlb_select() {
@@ -102,7 +107,14 @@ void core::tlb_select() {
 }
 
 void core::tlb_commit() {
-    const tlb_writer writer(shared->tlb_sync);
+    {
+        const tlb_writer writer(shared->tlb_sync);
+        tlb_commit_held();
+    }
+    send_tlb_notices();
+}
+
+void core::tlb_commit_held() {
     const u64 index = regs.tlb_access[1], vpn = regs.tlb_access[2], rpn = regs.tlb_access[3];
     const u32 ti = (index >> 4) & 0xff, ts = index & 0xf, lvpn = (index >> 45) & 7;
     if (!ts) {
@@ -154,7 +166,7 @@ void core::tlb_commit() {
             shared->tlb_valid[shared->tlb_valid_count++] = static_cast<u16>(slot);
             // The new entry may shadow a translation made another way (real mode's HRMOR).
             const u64 begin = static_cast<u64>(e.offset_page) << e.shift;
-            mapping_changed({mapping_change::tlb_entry, e.vsid, begin, begin + (1ull << e.shift)});
+            tlb_changed({mapping_change::tlb_entry, e.vsid, begin, begin + (1ull << e.shift)});
         }
     }
 }
@@ -249,8 +261,15 @@ void core::tlb_miss_hint(u64 vsid, u64 ea, u32 shift) {
 // drop the entries of RB's page size whose VA 38:(79-p) equals RB 22:(63-p). IS = 1x: drop every
 // entry of the congruence class RB 44:51 (the PPE has no tlbia: software clears the TLB with 256
 // of these). L = 1 also clears the ERATs, which are not modelled: every access is translated afresh.
-void core::tlb_invalidate(u64 rb, bool large, bool local) {
-    const tlb_writer writer(shared->tlb_sync);
+void core::tlb_invalidate(u64 rb, bool large, bool) {
+    {
+        const tlb_writer writer(shared->tlb_sync);
+        tlb_invalidate_held(rb, large);
+    }
+    send_tlb_notices();
+}
+
+void core::tlb_invalidate_held(u64 rb, bool large) {
     if ((rb >> 11) & 1) {
         const u32 base = static_cast<u32>((rb >> 12) & 0xff) * TLB_WAYS;
         for (u32 way = 0; way < TLB_WAYS; ++way) tlb_drop(base + way);

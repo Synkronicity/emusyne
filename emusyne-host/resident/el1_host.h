@@ -116,8 +116,9 @@ using checkpoint_handler = bool (*)(void *opaque, uint64_t address, fault_contex
 // it may change (to step over the store, say, or resume elsewhere). The runtime keeps only each
 // page's address: the caller places the page (x86 right before its CPU state), so a check stays
 // one store at a fixed offset from the state pointer.
-// Eight: the PowerPC JIT's FP and VEC guard contexts take seven (X360_PPC_JIT_DESIGN.md section 3).
-constexpr unsigned guard_pages = 8;
+// Twelve: the PowerPC JIT's FP and VEC guard contexts take seven, and each of its four contexts'
+// event page (G0, armed by a kick) one more (X360_PPC_JIT_DESIGN.md section 3).
+constexpr unsigned guard_pages = 12;
 bool set_guard_page(unsigned vcpu, unsigned index, void *page, checkpoint_handler handler, void *opaque);
 bool set_checkpoint_page(unsigned vcpu, void *page, checkpoint_handler handler, void *opaque);
 // vCPU 0's checkpoint page.

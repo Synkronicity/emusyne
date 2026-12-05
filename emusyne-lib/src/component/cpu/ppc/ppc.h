@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <vector>
 #include <unordered_set>
 #include <unordered_map>
 #include <cstddef>
@@ -131,6 +132,9 @@ struct bus {
     u32 (*fetch)(void *ctx, u64 ea){};
     // A translation the machine may have cached stopped holding (see mapping_change).
     void (*mapping_changed)(void *ctx, const mapping_change &change){};
+    // The time base as mftb reads it, where the machine keeps it live between its own ticks (its
+    // threads on host threads of their own, timed by the host clock). Optional: else the shared TB.
+    u64 (*time_base)(void *ctx, struct core &c){};
     // icbi: the instruction cache block holding ea is invalidated (a cached interpreter's blocks
     // built from it are stale). Optional.
     void (*code_invalidated)(void *ctx, u64 ea){};
@@ -354,8 +358,8 @@ struct core {
     void system_reset(u32 reason);
     // One time base tick for this thread: its decrementer counts down.
     void tick();
-    // n ticks at once, as n calls of tick().
-    void tick(u64 n);
+    // n ticks at once, as n calls of tick(); true where DEC passed zero in them.
+    bool tick(u64 n);
     // Takes an interrupt (Book III 5.4): SRR0 and SRR1 (cause bits in 33:36 and 42:47, the MSR's in
     // the rest), the MSR as Figure 35 sets it, and the vector. raise() also throws interrupt_taken,
     // for an interrupt in the middle of an instruction.
@@ -423,6 +427,10 @@ struct core {
     // A TLB miss for (vsid, ea) in pages of 1 << shift bytes: the index hint (SPR 946) gets the class
     // and the way the replacement policy would choose (CBE Registers 12.1.10.1).
     void tlb_miss_hint(u64 vsid, u64 ea, u32 shift);
+    // mftb's value: the shared time base, or the machine's live one (bus::time_base).
+    u64 read_tb() { return mem.time_base ? mem.time_base(mem.ctx, *this) : shared->tb; }
+    // The last live time base this thread read: it never reads one lower.
+    u64 tb_seen{};
     void mapping_changed(const mapping_change &change) {
         if (mem.mapping_changed) mem.mapping_changed(mem.ctx, change);
     }
@@ -434,6 +442,14 @@ private:
     u32 slb_last[2]{};
     u32 large_page_shift(bool lp);
     void tlb_drop(u32 slot);
+    // The TLB's writes (under the shared TLB's writer: a reader on the other host thread waits for
+    // it) only note what they change; the notices go out once the write is over. Sent inside it,
+    // they take the machine's lock while a reader holding that lock waits on the write.
+    void tlb_commit_held();
+    void tlb_invalidate_held(u64 rb, bool large);
+    void tlb_changed(const mapping_change &change) { tlb_notices.push_back(change); }
+    void send_tlb_notices();
+    std::vector<mapping_change> tlb_notices;
 };
 
 } // namespace PPC

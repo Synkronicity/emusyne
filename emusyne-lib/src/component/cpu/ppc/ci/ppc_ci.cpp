@@ -386,7 +386,8 @@ template<u32 SIZE, bool REV, form F, bool SF> PPC_CI_CC void h_io_store(CI_ARGS)
 // ---- Special registers ----
 
 template<bool UPPER> PPC_CI_CC void h_mftb(CI_ARGS) {
-    gpr(cpu, c->p.r.rd) = UPPER ? cpu->shared->tb >> 32 : cpu->shared->tb;
+    const u64 tb = cpu->read_tb();
+    gpr(cpu, c->p.r.rd) = UPPER ? tb >> 32 : tb;
     CI_NEXT;
 }
 PPC_CI_CC void h_mflr(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->regs.lr; CI_NEXT; }
@@ -966,7 +967,8 @@ bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
     auto *rs = reinterpret_cast<run_state *>(context.gpr[22]);
     const u64 base = reinterpret_cast<u64>(rs);
     if (address < base + 4096 || address >= base + 5 * 4096) return false;
-    rs->exit = exit_kind::guard;
+    // G0: an event (a kick armed it); G1-G3: FP's or VMX's fast path not allowed.
+    rs->exit = address < base + 2 * 4096 ? exit_kind::event : exit_kind::guard;
     context.pc = reinterpret_cast<u64>(jit::ret_stub());
     return true;
 }
@@ -990,13 +992,17 @@ run_state &context_run_state() {
         for (run_state *&ctx : contexts) ctx = new_context();
         if (g_jit_guards.attach && g_jit_guards.protect) {
             static constexpr u8 armed[4] = {0, 0b1010, 0b1100, 0b1110}; // bit k: slot Gk
-            void *pages[8];
+            void *pages[12];
             unsigned count = 0;
             for (unsigned k = 1; k < 4; ++k)
                 for (unsigned g = 0; g < 4; ++g)
                     if (armed[k] >> g & 1) pages[count++] = reinterpret_cast<u8 *>(contexts[k]) + 4096 * (1 + g);
+            const unsigned armed_count = count;
+            // Each context's G0 after them: writable until a kick arms them (free running).
+            for (unsigned k = 0; k < 4; ++k) pages[count++] = reinterpret_cast<u8 *>(contexts[k]) + 4096;
             guards_attached = g_jit_guards.attach(pages, count, &on_guard, nullptr);
-            for (unsigned i = 0; guards_attached && i < count; ++i) guards_attached = g_jit_guards.protect(i);
+            for (unsigned i = 0; guards_attached && i < armed_count; ++i) guards_attached = g_jit_guards.protect(i);
+            if (guards_attached) g_jit_guards.event_first = armed_count, g_jit_guards.event_count = count - armed_count;
             if (!guards_attached) std::fprintf(stderr, "[ppc-jit] this thread's guard pages could not be set\n");
         }
     }
@@ -1417,6 +1423,13 @@ u64 engine::run(core &c, u64 budget) {
                 // Native mtmsrd set EE: the machine asked for a pending interrupt, as core::run asks.
                 if (c.mem.external_check) c.mem.external_check(c.mem.ctx, c);
                 break;
+            case exit_kind::event:
+                // A kick armed this thread's event pages (free running: an interrupt for it): the
+                // chunk ends at this block's entry, nothing of it run, for the thread to take it.
+                ++stats.event_exits;
+                if (g_jit_guards.unprotect)
+                    for (unsigned i = 0; i < g_jit_guards.event_count; ++i) g_jit_guards.unprotect(g_jit_guards.event_first + i);
+                return budget - static_cast<u64>(rs.budget > 0 ? rs.budget : 0);
             case exit_kind::guard: {
                 // A guard stopped a native block at its entry: it runs once as the CI's, whose
                 // interpreter cells raise what the guard stood for (FP unavailable) or follow the
@@ -1498,6 +1511,16 @@ void engine::invalidate_all() {
 void engine::collect() {
     const std::lock_guard held(lock);
     graveyard.clear();
+}
+
+size_t engine::dropped() {
+    const std::lock_guard held(lock);
+    return graveyard.size();
+}
+
+void engine::collect_first(size_t n) {
+    const std::lock_guard held(lock);
+    graveyard.erase(graveyard.begin(), graveyard.begin() + static_cast<std::ptrdiff_t>(std::min(n, graveyard.size())));
 }
 
 bool engine::window_fault(u32 linear, bool write, bool outside, const u64 *gprs, u64 pc) {
@@ -1642,8 +1665,9 @@ void engine::print_stats() const {
                  static_cast<unsigned long long>(s.native_window_maps), static_cast<unsigned long long>(s.native_slow));
     std::vector<std::pair<std::string, u64>> ends(s.native_ends.begin(), s.native_ends.end());
     std::sort(ends.begin(), ends.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
-    std::fprintf(stderr, "[ppc-jit] guard exits %llu; chains entered in the FP-off context %llu, VEC-off %llu, both %llu\n",
-                 static_cast<unsigned long long>(s.guard_exits), static_cast<unsigned long long>(s.context_entries[1]),
+    std::fprintf(stderr, "[ppc-jit] guard exits %llu, event exits %llu; chains entered in the FP-off context %llu, VEC-off %llu, both %llu\n",
+                 static_cast<unsigned long long>(s.guard_exits), static_cast<unsigned long long>(s.event_exits),
+                 static_cast<unsigned long long>(s.context_entries[1]),
                  static_cast<unsigned long long>(s.context_entries[2]), static_cast<unsigned long long>(s.context_entries[3]));
     u64 reused = 0, freed = 0;
     jit::pool_counts(reused, freed);

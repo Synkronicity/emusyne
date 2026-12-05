@@ -539,7 +539,10 @@ void core::cpu_power_settle() {
 
 void core::interrupt_wakes(u32 targets) {
     for (u32 t = 0; t < THREADS; ++t) {
-        if (!((targets >> t) & 1) || !threads[t].suspended) continue;
+        if (!((targets >> t) & 1)) continue;
+        // Free running: a thread parked or between chunks takes it at once (its bell).
+        if (free_running.load(std::memory_order_acquire)) free_wake(t);
+        if (!threads[t].suspended) continue;
         if (threads[t].shared->tscr & 0x100000u) {
             wake_thread(t, 0b100);
         } else if (!ever_ran[t]) {

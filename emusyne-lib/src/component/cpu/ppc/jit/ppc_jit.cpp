@@ -911,6 +911,8 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     }
     const u32 spr = ((op >> 16) & 31) | (((op >> 11) & 31) << 5);
     if (name == "mftb" && (spr == 268 || spr == 269)) {
+        // Free running, the machine keeps the time base live (bus::time_base): its cell reads it.
+        if (live_time_base) return result::end_before;
         if (!room({rd})) return result::end_before;
         load_far(T0, CPU, L.shared, 8);
         load_far(T0, T0, L.tb, 8);
