@@ -1,3 +1,4 @@
+#include <optional>
 #include <algorithm>
 #include <chrono>
 #include <thread>
@@ -64,10 +65,13 @@ core::core() {
         c.mem.external_check = [](void *ctx, PPC::core &who) {
             auto *m = static_cast<core *>(ctx);
             const u32 t = who.regs.pir;
-            // Nothing new at the controller for this thread since it found nothing there: no lock.
+            // Nothing new at the controller for this thread since it found nothing there: nothing to do.
             if (m->iic_none[t] && m->iic.version[t].load(std::memory_order_acquire) == m->iic_seen[t]) return;
-            const machine_guard guard(*m);
-            const u32 version = m->iic.version[t].load(std::memory_order_relaxed);
+            // Else the controller asked (its own lock) and the thread's own registers changed: the
+            // machine's lock is not needed (XBOX360_LOCK_EVERY_TURN=1: taken, as before).
+            std::optional<machine_guard> guard;
+            if (m->lock_every_turn) guard.emplace(*m);
+            const u32 version = m->iic.version[t].load(std::memory_order_acquire);
             m->take_external(who, false);
             m->iic_seen[t] = version;
             m->iic_none[t] = m->iic.deliverable(t) == IIC::VECTOR_NONE;
@@ -500,6 +504,16 @@ void core::wake_workers() {
     else pool.kick.notify_all();
 }
 
+void core::submit_shared(std::function<void()> &&job) {
+    {
+        const std::lock_guard held(work.lock);
+        work.unfinished.fetch_add(1, std::memory_order_acq_rel);
+        work.jobs.push_back(std::move(job));
+        work.waiting.fetch_add(1, std::memory_order_release);
+    }
+    wake_workers();
+}
+
 void core::run_shared(std::vector<std::function<void()>> &&jobs) {
     if (!pool.started || threaded) {
         for (auto &job : jobs) job();
@@ -585,9 +599,13 @@ bool core::free_turn(PPC::core &c) {
                        (!(c.regs.msr & PPC::MSR_EE) || (iic_none[t] && iic.version[t].load(std::memory_order_acquire) == iic_seen[t]));
     if (quiet && !lock_every_turn) parked = false;
     else {
-        const machine_guard guard(*this);
+        // The controller's state is behind its own lock, the decrementer's flag is atomic, the
+        // translation for the idle loop's byte takes the TLB's sequence lock as any load's does, and
+        // the rest is the thread's own registers: no machine lock (XBOX360_LOCK_EVERY_TURN=1: taken).
+        std::optional<machine_guard> guard;
+        if (lock_every_turn) guard.emplace(*this);
         free_where[t].store(7, std::memory_order_relaxed);
-        const u32 version = iic.version[t].load(std::memory_order_relaxed);
+        const u32 version = iic.version[t].load(std::memory_order_acquire);
         take_external(c, true);
         free_where[t].store(8, std::memory_order_relaxed);
         parked = idle_parked(c);
@@ -602,8 +620,17 @@ bool core::free_turn(PPC::core &c) {
     ++park_stats[t].ran;
     free_seq[t].fetch_add(1, std::memory_order_acq_rel);
     free_where[t].store(2, std::memory_order_relaxed);
-    // XBOX360_DEC_ARM_RUNNING=1: the timer armed for a running thread too (its writes trap).
-    if (dec_local && arm_running) arm_dec(c);
+    // XBOX360_DEC_ARM_RUNNING=1: the timer armed for a running thread too, its expiry taking the
+    // chain's budget; thread 0's for whichever comes first, its decrementer or the timeline's next
+    // event (nothing else would end its chunk for the timeline).
+    if (dec_local && arm_running) {
+        if (t) arm_dec(c);
+        else if (u64 at = std::min(dec_counter(c), timeline_due ? timeline_due : ~0ull); at != ~0ull && at != timer_at[0]) {
+            host_clock.arm(at);
+            timer_at[0] = at;
+            dec_armed[0] = ~0ull;
+        }
+    }
     const u64 run_from = host_clock.counter();
     if (ci_enabled) ci.run(c, FREE_CHUNK);
     else c.run(FREE_CHUNK);
@@ -791,6 +818,9 @@ void core::free_wait(u32 t, u64 until) {
 
 void core::free_stop() {
     if (!free_running.exchange(false, std::memory_order_acq_rel)) return;
+    // A picture still being drawn by a worker: finished (or taken here) before the threads stop.
+    while (scan_busy.load(std::memory_order_acquire))
+        if (!work_one()) __builtin_arm_yield();
     for (u32 t = 1; t < THREADS; ++t) free_wake(t);
     if (g_cpu_workers.start)
         while (free_inside.load(std::memory_order_acquire)) g_cpu_workers.sleep(g_cpu_workers.host);
@@ -816,6 +846,16 @@ void core::free_stop() {
     iic.hold_ipis = true;
     std::fprintf(stderr, "[xbox360] free running stopped at %llu machine cycles (%llu kicks)\n", static_cast<unsigned long long>(machine_cycles),
                  static_cast<unsigned long long>(free_kicks.load()));
+    if (std::getenv("XBOX360_IO_HIST")) {
+        std::vector<std::pair<u64, u64>> top;
+        for (const auto &[at, n] : io_hist()) top.push_back({n, at});
+        std::sort(top.rbegin(), top.rend());
+        std::fprintf(stderr, "[xbox360] device accesses by address:");
+        for (size_t i = 0; i < top.size() && i < 16; ++i)
+            std::fprintf(stderr, " %s%011llx %llu", (top[i].second & 1) ? "w" : "r", static_cast<unsigned long long>(top[i].second & ~1ull),
+                         static_cast<unsigned long long>(top[i].first));
+        std::fprintf(stderr, "\n");
+    }
     // Each thread's host time running its chunks, its chunks, and the turns it was found parked.
     for (u32 t = 0; t < THREADS; ++t)
         std::fprintf(stderr, "[xbox360]   thread %u ran %.1f s in %llu chunks, parked at %llu turns\n", t,
@@ -870,22 +910,18 @@ void core::run_free(u64 budget) {
             c.tb_seen = 0;
             c.mem.time_base = [](void *ctx, PPC::core &c) { return static_cast<core *>(ctx)->live_time_base(c); };
         }
-        // Each thread's own decrementer and timer (rule 5): at EL1, where each vCPU has its timer.
-        // Opt-in (XBOX360_LOCAL_DEC=1): slower than the timeline's decrementers. 2026-12-04: 7.4-8.9G
-        // guest instructions in the boot's first 40 s against 10.6-12.4G, when every idle wait armed
-        // the timer and disarmed it on waking (writing a vCPU's virtual timer traps to the
-        // hypervisor). A wait now arms it only for a new deadline (free_wait): level over the first
-        // 40 s (2.95G against 2.93G, two runs each, another emulator busy on the Mac), but over
-        // 300 s the dashboard at ~180 s against ~140 s, 35.6G instructions against 49.3G (one run
-        // each, same load). A fire that arms the event pages edits the page tables and invalidates
-        // every core's TLB: off for a running thread (XBOX360_DEC_ARM_RUNNING=1 turns it on), which
-        // takes its decrementer between chunks.
-        lock_every_turn = test_env("XBOX360_LOCK_EVERY_TURN") != nullptr;
+        // Each thread's own decrementer and timer (rule 5): at EL1, where each vCPU has its timer;
+        // the default (XBOX360_LOCAL_DEC=0: the timeline's, as before). A running thread's timer is
+        // armed too, its expiry taking the chain's budget (XBOX360_DEC_ARM_RUNNING=0: taken between
+        // chunks). Measured level with the timeline's to the 1888 dashboard (60 and 70 s against 70
+        // and 70, both at real time) once the machine lock left the threads' turns and the scan-out
+        // left the machine thread; slower before that (X360_PPC_JIT_DESIGN.md, rule 5).
         {
             const char *local = test_env("XBOX360_LOCAL_DEC");
-            dec_local = g_cpu_workers.start != nullptr && local && local[0] != '0';
+            dec_local = g_cpu_workers.start != nullptr && !(local && local[0] == '0');
+            const char *running = test_env("XBOX360_DEC_ARM_RUNNING");
+            arm_running = !(running && running[0] == '0');
         }
-        arm_running = test_env("XBOX360_DEC_ARM_RUNNING") != nullptr;
         if (dec_local) {
             dec_armed.fill(~0ull);
             for (auto &c : threads) {
@@ -893,8 +929,8 @@ void core::run_free(u64 budget) {
                 if (arm_running)
                     c.mem.dec_written = [](void *ctx, PPC::core &c) { static_cast<core *>(ctx)->arm_dec(c); };
             }
-            // Only a running thread's timer needs its event pages armed (a sleeping one's wait
-            // ends by itself); arming them edits the page tables and invalidates every core's TLB.
+            // A running thread's expiry takes its chain's budget (jit_guards::kick_budget, as a
+            // kick's): no page table edited (a sleeping one's wait ends by itself).
             g_jit_guards.timer_events = arm_running;
         }
         free_running.store(true, std::memory_order_release);
@@ -936,6 +972,7 @@ void core::run_free(u64 budget) {
                 const u64 step = std::min(target - machine_cycles, std::max<u64>(next_event() - machine_cycles, 1));
                 ok = advance_machine(step);
             }
+            if (dec_local && arm_running) timeline_due = rt_counter_at(std::min(next_event(), end));
         }
         free_where[0].store(5, std::memory_order_relaxed);
         free_collect();
@@ -1678,12 +1715,49 @@ u32 core::finish_frame() {
                 std::fprintf(stderr, "[xbox360 sample] frame %llu thread %u pc %08llx lr %08llx r1 %08llx\n", static_cast<unsigned long long>(frames),
                              c.regs.pir, static_cast<unsigned long long>(c.regs.pc), static_cast<unsigned long long>(c.regs.lr),
                              static_cast<unsigned long long>(c.regs.gpr[1]));
-    {
-        // Free running, the threads write the GPU's registers meanwhile.
+    // Free running, the threads write the GPU's registers meanwhile: scan_out reads them under the
+    // machine's lock and draws the picture after it (XBOX360_SCAN_OUT_LOCKED=1: all of it locked).
+    static const bool locked = test_env("XBOX360_SCAN_OUT_LOCKED") != nullptr;
+    auto &display = pios.display.display;
+    // Free running, the picture is drawn by a pool job (a parked worker's, or the machine thread's
+    // if none took it by the next frame's end): drawing it on the machine thread held the timeline
+    // back (with the threads' own decrementers, 81% of real time against 100% without the drawing).
+    // The frontend shows the buffer not being drawn (active_draw_buffer ^ 1): flipped when the
+    // job is done, so it sees a picture a frame late, never a half-drawn one.
+    // XBOX360_SCAN_OUT_SYNC=1: drawn here, as before.
+    static const bool sync = test_env("XBOX360_SCAN_OUT_SYNC") != nullptr;
+    if (free_running.load(std::memory_order_acquire) && pool.started && !sync && !locked) {
+        // The last picture still being drawn: shown when done, this frame's not drawn (the machine
+        // thread does not wait for it). Untaken for four frames (every worker busy): drawn here.
+        if (scan_busy.load(std::memory_order_acquire)) {
+            if (scan_taken.load(std::memory_order_acquire) || ++scan_waited < 4) return display.active_draw_buffer;
+            while (scan_busy.load(std::memory_order_acquire))
+                if (!work_one()) __builtin_arm_yield();
+        }
+        if (scan_started) display.active_draw_buffer ^= 1;
+        scan_started = true;
+        scan_waited = 0;
+        scan_taken.store(false, std::memory_order_relaxed);
+        scan_busy.store(true, std::memory_order_release);
+        submit_shared([this] {
+            scan_taken.store(true, std::memory_order_release);
+            scan_out();
+            scan_busy.store(false, std::memory_order_release);
+        });
+        return display.active_draw_buffer;
+    }
+    // Not free running: any job still drawing finished first.
+    while (scan_busy.load(std::memory_order_acquire))
+        if (!work_one()) __builtin_arm_yield();
+    if (scan_started) {
+        // The last job's picture shown, as the flip after it would have.
+        display.active_draw_buffer ^= 1;
+        scan_started = false;
+    }
+    if (locked) {
         const machine_guard guard(*this);
         scan_out();
-    }
-    auto &display = pios.display.display;
+    } else scan_out();
     display.active_draw_buffer ^= 1;
     return display.active_draw_buffer;
 }
@@ -1737,7 +1811,14 @@ void core::scan_out() {
     auto &display = pios.display.display;
     u32 *out = static_cast<u32 *>(display.output[display.active_draw_buffer]);
     GPU::core::surface s{};
-    const bool shown = ram && xenos_gpu.scanout(s) && s.width && s.height && s.pitch;
+    // The scan-out's registers, which the threads write: under the machine's lock. The picture is
+    // drawn from RAM after it, unlocked (a frame the guest writes meanwhile may tear, as a real
+    // scan-out of a buffer being drawn would).
+    bool shown;
+    {
+        const machine_guard guard(*this);
+        shown = ram && xenos_gpu.scanout(s) && s.width && s.height && s.pitch;
+    }
     // The picture's size: the CRTC's active area once programmed (a mode of at least 320x240);
     // before that, the surface's window. A mode larger than the output buffer is cut.
     if (shown) {
@@ -1753,6 +1834,8 @@ void core::scan_out() {
         }
     }
     const u32 out_w = display.cur_output_width, out_h = display.cur_output_height;
+    static const bool no_picture = test_env("XBOX360_NO_SCAN_OUT") != nullptr; // a test: no picture drawn
+    if (no_picture) return;
     for (u32 y = 0; y < out_h; ++y) std::fill_n(out + static_cast<size_t>(y) * MAX_PICTURE_WIDTH, out_w, 0xff000000u);
     if (!shown) return;
     xenos_gpu.cp.front_address.store(s.address & 0x1ffff000u, std::memory_order_relaxed);

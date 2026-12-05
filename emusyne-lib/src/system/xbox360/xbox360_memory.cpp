@@ -2,6 +2,9 @@
 #include <bit>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
+#include <map>
+#include <mutex>
 
 #include "helpers/report_unmodelled.h"
 #include "xbox360_bus.h"
@@ -683,6 +686,21 @@ bool core::load_checked(u64 ea, u32 size, access a, u64 &out, translation &t) {
     return true;
 }
 
+std::map<u64, u64> &io_hist();
+// XBOX360_IO_HIST=1: the device accesses counted by physical address (16-byte granules), printed
+// when free running stops.
+void io_hist_note(u64 physical, bool write) {
+    static const bool on = std::getenv("XBOX360_IO_HIST") != nullptr;
+    if (!on) return;
+    static std::mutex m;
+    const std::lock_guard held(m);
+    ++io_hist()[(physical & ~0xfull) | (write ? 1 : 0)];
+}
+std::map<u64, u64> &io_hist() {
+    static std::map<u64, u64> h;
+    return h;
+}
+
 u64 core::load_translated(u64 ea, u32 size, access a, const translation &t) {
     xlat_fill(ea, a, t);
     if (const u8 *p = bytes_at(t, size, false)) {
@@ -691,6 +709,10 @@ u64 core::load_translated(u64 ea, u32 size, access a, const translation &t) {
         for (u32 i = 0; i < size; ++i) v = (v << 8) | p[i];
         return v;
     }
+    io_hist_note(t.physical, false);
+    // The interrupt controller's registers: its own lock, not the machine's (a read wakes nobody).
+    if (t.physical >= IIC::BASE && t.physical < IIC::BASE + IIC::END && !iic_machine_locked)
+        if (u64 v{}; iic_access(t.physical, size, false, v)) return v;
     const machine_guard guard(*this);
     const u64 physical = t.physical;
     if (physical >= ROM_BASE && physical < ROM_BASE + ROM_WINDOW) {
@@ -803,6 +825,12 @@ void core::write_translated(u64 ea, u32 size, u64 value, const translation &t) {
         store_be(p, size, value);
         return;
     }
+    io_hist_note(t.physical, true);
+    // The interrupt controller's registers but its IPI register (whose wakes touch the threads'
+    // state): its own lock, not the machine's.
+    if (t.physical >= IIC::BASE && t.physical < IIC::BASE + IIC::END && ((t.physical - IIC::BASE) % IIC::BLOCK) != 0x10 &&
+        !iic_machine_locked)
+        if (u64 v = value; iic_access(t.physical, size, true, v)) return;
     const machine_guard guard(*this);
     const u64 physical = t.physical;
     if (physical >= ROM_BASE && physical < ROM_BASE + ROM_WINDOW) {

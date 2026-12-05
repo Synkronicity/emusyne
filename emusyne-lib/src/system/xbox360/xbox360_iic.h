@@ -48,6 +48,18 @@ struct core {
     // without the lock that nothing changed (rule 5: a thread's own interrupts its own).
     std::array<std::atomic<u32>, THREADS> version{};
     void touched(u32 t) { version[t].fetch_add(1, std::memory_order_release); }
+    // The controller's own lock (rule 5: a thread's accesses to its own registers need not take the
+    // machine's): every entry below takes it. A spin: what it guards is a few loads and stores. Taken
+    // inside the machine's lock where a caller holds that, never the other way round.
+    mutable std::atomic<bool> busy{};
+    struct held {
+        const core &c;
+        explicit held(const core &k) : c(k) {
+            while (c.busy.exchange(true, std::memory_order_acquire))
+                while (c.busy.load(std::memory_order_relaxed)) asm volatile("yield");
+        }
+        ~held() { c.busy.store(false, std::memory_order_release); }
+    };
     // Whether an IPI is held to the next round (thread_block::fresh): with the threads taking turns.
     // Free running (the threads on host threads of their own) an IPI's latency is real: none held.
     bool hold_ipis{true};
@@ -67,6 +79,7 @@ struct core {
     std::array<bool, MISC_ROUTES> misc_done{};
 
     void reset() {
+        const held lock(*this);
         blocks = {};
         for (u32 t = 0; t < THREADS; ++t) touched(t);
         misc = {};
@@ -83,11 +96,14 @@ struct core {
     // Makes `vector` pending at the threads whose LogicalIdentification meets `mask`; returns them,
     // a bit per thread.
     u32 raise(u8 vector, u32 mask);
+    u32 raise_held(u8 vector, u32 mask); // with the controller's lock held
     // The highest vector pending for thread t above its task priority (an IPI from this round's
     // other threads not yet), or VECTOR_NONE.
     u8 deliverable(u32 t) const;
+    u8 deliverable_held(u32 t) const; // with the controller's lock held
     // A round of the threads' turns begins: IPIs sent in the last one become deliverable.
     void new_round() {
+        const held lock(*this);
         for (u32 t = 0; t < THREADS; ++t)
             if (blocks[t].fresh) blocks[t].fresh = 0, touched(t);
     }

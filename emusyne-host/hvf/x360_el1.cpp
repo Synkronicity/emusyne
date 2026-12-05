@@ -410,10 +410,16 @@ void note_pc(uint64_t pc) {
     pc_ring &r = pc_rings[v];
     r.pc[r.next.fetch_add(1, std::memory_order_relaxed) & (r.pc.size() - 1)] = pc;
 }
+void print_pc_profile_of(unsigned only);
 void print_pc_profile() {
+    print_pc_profile_of(~0u);
+    print_pc_profile_of(0);
+}
+void print_pc_profile_of(unsigned only) {
     std::map<std::string, uint64_t> by;
     uint64_t total = 0;
     for (unsigned v = 0; v <= WORKERS; ++v) {
+        if (only != ~0u && v != only) continue;
         const pc_ring &r = pc_rings[v];
         const uint32_t n = std::min<uint32_t>(r.next.load(), static_cast<uint32_t>(r.pc.size()));
         for (uint32_t i = 0; i < n; ++i) {
@@ -431,12 +437,12 @@ void print_pc_profile() {
     std::vector<std::pair<uint64_t, std::string>> top;
     for (auto &[k, n] : by) top.push_back({n, k});
     std::sort(top.rbegin(), top.rend());
-    std::fprintf(stderr, "[pc-sample] %llu samples:\n", static_cast<unsigned long long>(total));
+    std::fprintf(stderr, "[pc-sample] %llu samples%s:\n", static_cast<unsigned long long>(total), only == ~0u ? "" : " (vCPU 0)");
     for (size_t i = 0; i < top.size() && i < 30; ++i)
         std::fprintf(stderr, "[pc-sample] %5.1f%% %s\n", 100.0 * static_cast<double>(top[i].first) / static_cast<double>(total ? total : 1),
                      top[i].second.substr(0, 150).c_str());
     // The hottest offsets in the top four symbols (the image's own addresses, for a disassembler).
-    for (size_t i = 0; i < top.size() && i < 4; ++i) {
+    for (size_t i = 0; only == ~0u && i < top.size() && i < 4; ++i) {
         std::map<uint64_t, uint64_t> at;
         for (unsigned v = 0; v <= WORKERS; ++v) {
             const pc_ring &r = pc_rings[v];

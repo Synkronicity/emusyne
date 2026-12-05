@@ -4,6 +4,11 @@
 namespace XBOX360::IIC {
 
 u8 core::deliverable(u32 t) const {
+    const held lock(*this);
+    return deliverable_held(t);
+}
+
+u8 core::deliverable_held(u32 t) const {
     const thread_block &b = blocks[t];
     const u32 ready = b.pending & ~b.fresh;
     for (u32 v = 31; v > 0; --v)
@@ -12,13 +17,19 @@ u8 core::deliverable(u32 t) const {
 }
 
 u32 core::chip_event(u32 i, bool raise_vector) {
+    const held lock(*this);
     misc_done[i] = true;
     const u8 vector = misc[i] & 0x7c;
     const u32 mask = (misc[i] >> 16) & 0xff;
-    return raise_vector && vector && mask ? raise(vector, mask) : 0;
+    return raise_vector && vector && mask ? raise_held(vector, mask) : 0;
 }
 
 u32 core::raise(u8 vector, u32 mask) {
+    const held lock(*this);
+    return raise_held(vector, mask);
+}
+
+u32 core::raise_held(u8 vector, u32 mask) {
     u32 targets = 0;
     for (u32 t = 0; t < THREADS; ++t)
         if (blocks[t].logical_id & mask) {
@@ -30,6 +41,7 @@ u32 core::raise(u8 vector, u32 mask) {
 }
 
 bool core::read(u32 offset, u32 size, u64 &value, const char *&why) {
+    const held lock(*this);
     if (size != 8) {
         why = "the interrupt controller takes doubleword accesses only here";
         return false;
@@ -60,7 +72,7 @@ bool core::read(u32 offset, u32 size, u64 &value, const char *&why) {
         // Acknowledge: the highest deliverable vector moves from pending to in service; with none,
         // 0x7C (Linux's init reads this until it returns PRIO_NONE).
         case 0x50: {
-            const u8 v = deliverable(offset / BLOCK);
+            const u8 v = deliverable_held(offset / BLOCK);
             // 0x7C is also a vector a chip source can be routed to: the 4532 hypervisor wakes thread 0
             // with it after a clock change (HV+0x63BC routes source 2 to 0x7C with its priority at
             // 0x78) and acknowledges it here. Taken like any other where pending above the priority.
@@ -87,6 +99,7 @@ bool core::read(u32 offset, u32 size, u64 &value, const char *&why) {
 }
 
 bool core::write(u32 offset, u32 size, u64 value, u32 &ipi_targets, const char *&why) {
+    const held lock(*this);
     ipi_targets = 0;
     if (size != 8) {
         why = "the interrupt controller takes doubleword accesses only here";
@@ -125,7 +138,7 @@ bool core::write(u32 offset, u32 size, u64 value, u32 &ipi_targets, const char *
                 why = "an IPI with no vector";
                 return false;
             }
-            ipi_targets = raise(v, mask);
+            ipi_targets = raise_held(v, mask);
             // At the other threads, deliverable from the next round (thread_block::fresh).
             for (u32 t = 0; t < THREADS; ++t)
                 if (hold_ipis && ((ipi_targets >> t) & 1) && t != offset / BLOCK) blocks[t].fresh |= 1u << (v >> 2);

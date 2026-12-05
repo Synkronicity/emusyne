@@ -1,4 +1,5 @@
 #pragma once
+#include <map>
 #include "helpers/audio_ring.h"
 #include <array>
 #include <thread>
@@ -44,6 +45,7 @@
 //
 // Addresses are from Free60's boot ROM and NAND pages.
 namespace XBOX360 {
+std::map<u64, u64> &io_hist(); // xbox360_memory.cpp: XBOX360_IO_HIST's counts
 
 // Physical addresses. A real-mode effective address with its top bit set names one directly by its
 // low 42 bits; 0x8000020000010000 is the boot ROM's RAM.
@@ -167,11 +169,11 @@ struct core final : jsm_system {
     u64 idle_poll_ticks{};
     // XBOX360_NO_KICKS=1: a running thread takes an interrupt at its chunk's end, not kicked.
     bool kicks_off{};
-    // Rule 5 (X360_PPC_JIT_DESIGN.md): free running at EL1 with XBOX360_LOCAL_DEC=1, each thread
-    // keeps its own decrementer by the live time base, checks it at its chunks' starts and sleeps
-    // until its expiry on its own vCPU's timer (PPC::core::dec_live); the timeline no longer ticks
-    // them. Opt-in: slower so far (xbox360.cpp, run_free). dec_counter: the host counter at a
-    // thread's decrementer deadline (~0: none).
+    // Rule 5 (X360_PPC_JIT_DESIGN.md): free running at EL1 (the default; XBOX360_LOCAL_DEC=0 not),
+    // each thread keeps its own decrementer by the live time base, checks it at its chunks' starts,
+    // sleeps until its expiry on its own vCPU's timer and, running, has that timer take its chain's
+    // budget at the expiry (PPC::core::dec_live); the timeline no longer ticks them (xbox360.cpp,
+    // run_free). dec_counter: the host counter at a thread's decrementer deadline (~0: none).
     bool dec_local{};
     u64 dec_counter(PPC::core &c);
     void arm_dec(PPC::core &c);
@@ -189,6 +191,8 @@ struct core final : jsm_system {
     std::array<bool, THREADS> iic_none{};
     // XBOX360_LOCK_EVERY_TURN=1: every turn under the lock, as before.
     bool lock_every_turn{};
+    // XBOX360_IIC_MACHINE_LOCK=1: the interrupt controller's registers under the machine's lock too.
+    bool iic_machine_locked{std::getenv("XBOX360_IIC_MACHINE_LOCK") != nullptr};
     bool arm_running{};
     std::atomic<u64> free_kicks{0};
     // For a frontend's metrics, read from its own thread: each thread's host time running its chunks
@@ -236,6 +240,19 @@ struct core final : jsm_system {
     } work;
     bool work_one();
     void run_shared(std::vector<std::function<void()>> &&jobs);
+    // One job for the pool, not waited for (a parked worker or the machine thread takes it).
+    void submit_shared(std::function<void()> &&job);
+    // Free running, the frame's picture is drawn by a pool job, not on the machine thread (which
+    // keeps the timeline): its job under way, and whether one has been started.
+    std::atomic<bool> scan_busy{};
+    // Free running with the threads' own decrementers: the host counter at the timeline's next
+    // event, for thread 0's timer, so its chunk ends there (its expiry takes the chain's budget) and
+    // the timeline keeps real time (0: none yet). Thread 0's own.
+    u64 timeline_due{};
+    bool scan_started{};
+    // The job taken (by whichever thread), and the frames since it was queued with nobody on it.
+    std::atomic<bool> scan_taken{};
+    u32 scan_waited{};
     void wake_workers();
     bool store_conditional(PPC::core &who, u64 ea, u32 size, u64 expected, u64 value, bool &stored);
     // The machine lock: a ticket lock, so each host thread that waits gets it in turn (a thread
