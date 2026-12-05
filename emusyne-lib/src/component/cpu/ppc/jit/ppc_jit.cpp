@@ -814,11 +814,11 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     // thread holds the reservation on that address, swaps the value read for its own if memory still
     // holds it (one casal on the window: the machine's threaded path does the same compare and
     // swap). A device or a page the window cannot hold faults there and leaves for the interpreter.
-    // stdcx. stays the interpreter's: native, the 1888 boot diverged from the CI at 0x80053AE8
-    // (32-bit mode, an address with its upper word set, CR0 differing after it); not yet found.
-    if (name == "lwarx" || name == "ldarx" || name == "stwcx.") {
+    // (stdcx. was the interpreter's until 2026-12-05: its width was taken from the name's second
+    // letter, a 't', so it swapped a word; the 1888 boot diverged at 0x80053AE8.)
+    if (name == "lwarx" || name == "ldarx" || name == "stwcx." || name == "stdcx.") {
         if (!room({rd, ra, rb})) return result::end_before;
-        const bool dword = name[1] == 'd';
+        const bool dword = name == "ldarx" || name == "stdcx.";
         const u32 size = dword ? 8 : 4;
         access k{};
         k.size = size;
