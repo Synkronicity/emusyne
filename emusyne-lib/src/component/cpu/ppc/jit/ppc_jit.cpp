@@ -1551,6 +1551,27 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         }
         return result::done;
     }
+    // vsel: vA's bits where vC's are clear, vB's where set (a bsl with vC as the mask).
+    if (!v128 && name == "vsel") {
+        uses_vec = true;
+        vbase();
+        a.ldr_q(0, D1, vreg(va));
+        a.ldr_q(1, D1, vreg(vb));
+        a.ldr_q(2, D1, vreg((op >> 6) & 31));
+        a.bsl_16b(2, 1, 0);
+        a.str_q(2, D1, vreg(d));
+        return result::done;
+    }
+    // vcfsx/vcfux: words to floats scaled by 2^-UIMM (cfx: no result is denormal, so one rounding
+    // is the C code's two).
+    if (!v128 && (name == "vcfsx" || name == "vcfux")) {
+        uses_vec = true;
+        vbase();
+        a.ldr_q(0, D1, vreg(vb));
+        a.cvtf_4s(1, 0, name == "vcfsx", (op >> 16) & 31);
+        a.str_q(1, D1, vreg(d));
+        return result::done;
+    }
     // Element-order ops (rule 2). A VR's halfword element i is NEON lane i ^ 1 and byte element i
     // lane i ^ 3 (each word's bytes reversed): rev32 turns the storage into element order and back.
     if (!v128) {

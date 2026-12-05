@@ -267,6 +267,11 @@ struct buffer {
     void fcmge_4s(u32 vd, u32 vn, u32 vm) { put(0x6E20E400u | vm << 16 | vn << 5 | vd); }
     void fcmgt_4s(u32 vd, u32 vn, u32 vm) { put(0x6EA0E400u | vm << 16 | vn << 5 | vd); }
     void fsqrt_4s(u32 vd, u32 vn) { put(0x6EA1F800u | vn << 5 | vd); }
+    // Integer (or fixed-point, fbits 1-32) words to floats, signed or unsigned.
+    void cvtf_4s(u32 vd, u32 vn, bool sign, u32 fbits) {
+        if (!fbits) put((sign ? 0x4E21D800u : 0x6E21D800u) | vn << 5 | vd);
+        else put((sign ? 0x4F00E400u : 0x6F00E400u) | (64 - fbits) << 16 | vn << 5 | vd);
+    }
     // Every lane 1.0f.
     void fmov_4s_one(u32 vd) { put(0x4F03F600u | vd); }
     void fsub_4s(u32 vd, u32 vn, u32 vm) { put(0x4EA0D400u | vm << 16 | vn << 5 | vd); }
