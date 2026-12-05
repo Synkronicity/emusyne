@@ -1332,6 +1332,7 @@ u64 engine::run(core &c, u64 budget) {
                    jit::executions_offset() < 32768;
         L.exit_budget = static_cast<u8>(exit_kind::budget), L.exit_pc64 = static_cast<u8>(exit_kind::pc64);
         L.exit_ee = static_cast<u8>(exit_kind::ee), L.exit_interp = static_cast<u8>(exit_kind::interp);
+        L.exit_mode = static_cast<u8>(exit_kind::mode);
         L.io_access = reinterpret_cast<void *>(&jit_io_access);
         // Every field within the unsigned-offset reach of its access, and the code pool there.
         const bool reach = L.gpr + 256 < 32768 && L.pc < 32768 && L.lr < 32768 && L.ctr < 32768 && L.crf + 8 < 4096 &&
@@ -1472,6 +1473,10 @@ u64 engine::run(core &c, u64 budget) {
                 }
                 break;
             }
+            case exit_kind::mode:
+                // Native mtfsf changed FPSCR[RN] or [NI]: the next chain is entered in the context
+                // the new modes want (engine::enter); nothing else to do.
+                break;
             case exit_kind::ee:
                 // Native mtmsrd set EE: the machine asked for a pending interrupt, as core::run asks.
                 if (c.mem.external_check) c.mem.external_check(c.mem.ctx, c);

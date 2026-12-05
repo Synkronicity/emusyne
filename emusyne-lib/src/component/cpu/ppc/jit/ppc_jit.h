@@ -34,7 +34,7 @@ struct layout {
     bool census{};
     u32 rs_native{};
     u32 rs_budget{}, rs_aperture{}, rs_window{}, rs_exit{};
-    u8 exit_budget{}, exit_pc64{}, exit_ee{}, exit_interp{};
+    u8 exit_budget{}, exit_pc64{}, exit_ee{}, exit_interp{}, exit_mode{};
     bool ready{};
     // A device's access from native code (rule 3: an I/O instruction stays in native code): the
     // CI's I/O cell's work, called as u32 io_access(core *, run_state *, u64 shape) with the guest

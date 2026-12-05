@@ -237,6 +237,12 @@ struct compiler {
         // or EQ takes its condition from the flags instead of the CR byte.
         flags_field = static_cast<i32>(field), flags_lt = lt, flags_gt = gt, flags_pos = a.pos();
     }
+    // The instruction being emitted's address.
+    u64 cia_now{};
+    // XER[CA] in the host's C flag (rule 1): where a carrying instruction's code ends with C equal
+    // to the CA it stored, the next instruction, if it reads CA, takes it from C.
+    u32 carry_pos{~0u};
+    bool pending_carry{};
     // The compare's field the flags still hold at an instruction's start (-1: none).
     i32 flags_field{-1}, pending_flags{-1};
     cond flags_lt{LT}, flags_gt{GT};
@@ -432,8 +438,11 @@ bool skipped(std::string_view name) {
 }
 
 compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
+    cia_now = cia;
     pending_flags = flags_field >= 0 && a.pos() == flags_pos && !no_flag_fusion() ? flags_field : -1;
     flags_field = -1;
+    pending_carry = a.pos() == carry_pos && !no_flag_fusion();
+    carry_pos = ~0u;
     const op_entry *e = PPC::decode(op);
     if (!e) return result::end_before;
     const std::string_view name = e->name;
@@ -469,6 +478,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         a.cset(T1, HS);
         a.sub(W(rd), T0, s);
         set_ca(T1);
+        carry_pos = a.pos(); // C: the CA stored
         return result::done;
     }
     if (name == "ori" || name == "oris" || name == "xori" || name == "xoris" || name == "andi." || name == "andis.") {
@@ -585,29 +595,28 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
             if (r.b == REG) yb = R(rb);
             else if (r.b == ONES) a.movn(T2, 0, 0), yb = T2;
             else if (r.b == IMM) a.mov_imm(T2, static_cast<u64>(static_cast<i64>(f_simm(op)))), yb = T2;
-            // C = carry_in: from XER[CA] (bit 29), or a constant.
-            const auto set_c = [&] {
-                if (r.carry_in < 0) {
+            // C = carry_in: from XER[CA] (bit 29), still in C from the instruction before, or a
+            // constant. Nothing up to the adcs below sets the flags (the adc neither).
+            if (r.carry_in < 0) {
+                if (!pending_carry) {
                     a.ldr_off(T3, CPU, L.xer, 4);
                     a.ubfm(T3, T3, 29, 29, false);
                     a.cmp_imm(T3, 1, false);
-                } else if (r.carry_in == 1) a.cmp(ZR, ZR);
-                else a.cmn_imm(ZR, 0);
-            };
-            set_c();
+                }
+            } else if (r.carry_in == 1) a.cmp(ZR, ZR);
+            else a.cmn_imm(ZR, 0);
             if (sf) {
                 a.adcs(T0, xa, yb);
-                a.cset(T4, HS);
             } else {
                 a.adc(T0, xa, yb);
-                set_c();
                 a.adcs(ZR, xa, yb, false);
-                a.cset(T4, HS);
             }
+            a.cset(T4, HS);
             set_ca(T4);
             const u32 d = W(rd);
             a.mov(d, T0);
             if (rc || r.record_always) record(d);
+            else carry_pos = a.pos(); // C: the CA stored
             return result::done;
         }
     }
@@ -1185,6 +1194,74 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
 compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
     const u32 ft = f_rd(op), fa = f_ra(op), fb = f_rb(op), fc = (op >> 6) & 31;
     const u32 ra = f_ra(op), rb = f_rb(op);
+    // mffs: the FPSCR into FRT's low word, its upper word 0 (no status bit is computed in either
+    // tier, so the FPSCR is as stored); CR1 for the record form.
+    if (name == "mffs") {
+        uses_fp = true;
+        a.ldr_off(T0, CPU, L.fpscr, 4);
+        a.str_off(T0, CPU, fpr(ft), 8);
+        fp_record(op);
+        return result::done;
+    }
+    // mtfsf (op_mtfsf): FPSCR's fields FLM selects from FRB's low word, then VX and FEX summarised.
+    // An enable set: out before it, for the interpreter (which reports it). RN or NI changed: on
+    // past it to the loop (exit mode), whose next chain takes the context the new modes want.
+    if (name == "mtfsf" && L.exit_mode) {
+        if (((op >> 25) & 1) || ((op >> 16) & 1)) return result::end_before;
+        const u32 flm = (op >> 17) & 0xff;
+        u32 mask = 0;
+        for (u32 i = 0; i < 8; ++i)
+            if ((flm >> (7 - i)) & 1) mask |= 0xfu << (4 * (7 - i));
+        uses_fp = true;
+        constexpr u32 VX = 1u << 29, FEX = 1u << 30, VX_ALL = 0x01f80700u, ENABLES = 0xf8u;
+        a.ldr_off(T0, CPU, L.fpscr, 4);  // the old
+        a.ldr_off(T1, CPU, fpr(fb), 4);   // FRB's low word
+        a.mov_imm(T2, mask);
+        a.bic(T3, T0, T2, false);
+        a.and_(T1, T1, T2, false);
+        a.orr(T3, T3, T1, false);         // the new, before its summary
+        a.mov_imm(T2, ~(VX | FEX));
+        a.and_(T3, T3, T2, false);
+        a.mov_imm(T2, VX_ALL);
+        a.tst(T3, T2, false);
+        a.cset(T1, NE, false);
+        a.orr(T3, T3, T1, false, 0, 29);  // VX
+        a.lsr_imm(T1, T3, 22, false);     // exception bits (VX OX UX ZX XX at 29-25) over their enables (7-3)
+        a.and_(T1, T1, T3, false);
+        a.tst_imm(T1, ENABLES, false);
+        a.cset(T1, NE, false);
+        a.orr(T3, T3, T1, false, 0, 30);  // FEX
+        a.tst_imm(T3, ENABLES, false);
+        const u32 plain = a.b_cond(EQ);
+        write_back();
+        a.ldr_off(T0, RS, L.rs_budget, 8);
+        refunds.push_back({a.pos(), index - 1, seg}); // this instruction and everything after it
+        a.add_imm(T0, T0, 0);
+        a.str_off(T0, RS, L.rs_budget, 8);
+        a.mov_imm(T0, sf ? cia_now : (cia_now & 0xffffffffull));
+        a.str_off(T0, CPU, L.pc, 8);
+        a.mov_imm(T0, L.exit_interp);
+        a.str_off(T0, RS, L.rs_exit, 1);
+        a.ret();
+        a.bind(plain, a.pos());
+        a.str_off(T3, CPU, L.fpscr, 4);
+        fp_record(op);
+        a.eor(T0, T0, T3, false);
+        a.tst_imm(T0, 7, false);
+        const u32 same = a.b_cond(EQ);
+        write_back();
+        a.ldr_off(T0, RS, L.rs_budget, 8);
+        refunds.push_back({a.pos(), index, seg}); // everything after it
+        a.add_imm(T0, T0, 0);
+        a.str_off(T0, RS, L.rs_budget, 8);
+        a.mov_imm(T0, sf ? cia_now + 4 : ((cia_now + 4) & 0xffffffffull));
+        a.str_off(T0, CPU, L.pc, 8);
+        a.mov_imm(T0, L.exit_mode);
+        a.str_off(T0, RS, L.rs_exit, 1);
+        a.ret();
+        a.bind(same, a.pos());
+        return result::done;
+    }
     // Loads and stores: single (converted as the host converts) or double (the bits as they are).
     struct fp_access { const char *name; bool store, single, indexed, update; };
     static constexpr fp_access table[] = {
@@ -1560,6 +1637,36 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         a.ldr_q(2, D1, vreg((op >> 6) & 31));
         a.bsl_16b(2, 1, 0);
         a.str_q(2, D1, vreg(d));
+        return result::done;
+    }
+    // vctsxs/vctuxs: floats times 2^UIMM to words, toward zero, saturating, NaN 0 (ctx). VSCR[SAT]
+    // where an element saturated: judged on the input against the bounds scaled down (a result
+    // of -2^31 is not saturated), signed: x >= 2^(31-s) or x < -2^(31-s); unsigned: x >= 2^(32-s)
+    // or x <= -2^-s. NaN compares false. A denormal input truncates to 0 either way.
+    if (!v128 && (name == "vctsxs" || name == "vctuxs") && L.vscr) {
+        const bool sign = name == "vctsxs";
+        const u32 s = (op >> 16) & 31;
+        uses_vec = true;
+        vbase();
+        a.ldr_q(0, D1, vreg(vb));
+        a.fcvtz_4s(1, 0, sign, s);
+        a.str_q(1, D1, vreg(d));
+        const auto pow2 = [](i32 e) { return static_cast<u32>(127 + e) << 23; };
+        a.mov_imm(T0, pow2(sign ? 31 - static_cast<i32>(s) : 32 - static_cast<i32>(s)));
+        a.dup_4s_w(2, T0);
+        a.fcmge_4s(2, 0, 2); // x >= the upper bound
+        a.mov_imm(T0, (sign ? pow2(31 - static_cast<i32>(s)) : pow2(-static_cast<i32>(s))) | 0x80000000u);
+        a.dup_4s_w(3, T0);
+        if (sign) a.fcmgt_4s(3, 3, 0); // x < -2^(31-s)
+        else a.fcmge_4s(3, 3, 0);      // x <= -2^-s
+        a.orr_16b(2, 2, 3);
+        a.umaxv_16b(2, 2);
+        a.fmov_w_s(T0, 2);
+        a.cmp_imm(T0, 0, false);
+        a.cset(T0, NE, false);
+        a.ldr_off(T1, CPU, L.vscr, 4);
+        a.orr(T1, T1, T0, false);
+        a.str_off(T1, CPU, L.vscr, 4);
         return result::done;
     }
     // vcfsx/vcfux: words to floats scaled by 2^-UIMM (cfx: no result is denormal, so one rounding

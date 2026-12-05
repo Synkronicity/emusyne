@@ -53,7 +53,7 @@ struct alignas(16) cell {
 };
 static_assert(sizeof(cell) == 16, "a cell is 16 bytes");
 
-enum class exit_kind : u8 { none, miss, budget, interp, pc64, stale, hot, guard, ee, event };
+enum class exit_kind : u8 { none, miss, budget, interp, pc64, stale, hot, guard, ee, event, mode };
 
 struct run_state {
     i64 budget{};
