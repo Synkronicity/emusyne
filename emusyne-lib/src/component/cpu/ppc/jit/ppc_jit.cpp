@@ -147,6 +147,7 @@ struct compiler {
 
     compiler(const layout &l, bool mode64) : L(l), sf(mode64) {
         std::memset(host, 0xff, sizeof host);
+        vforget();
         for (u32 i = 0; i < POOL_SIZE; ++i) free_regs[i] = static_cast<u8>(POOL[POOL_SIZE - 1 - i]);
     }
 
@@ -198,6 +199,7 @@ struct compiler {
     void write_back() {
         for (u32 r = 0; r < 32; ++r)
             if (dirty >> r & 1) a.str_off(host[r], CPU, L.gpr + 8 * r, 8);
+        vflush();
     }
 
     // A load at any offset: the scaled form where it reaches, else the address formed first.
@@ -346,6 +348,7 @@ struct compiler {
         }
     }
     void note_site(u32 instruction) {
+        vclean(); // a fault leaves without the VR cache
         site s{a.pos() * 4, static_cast<u16>(instruction), static_cast<u16>(seg), dirty, {}};
         std::memcpy(s.host, host, sizeof s.host);
         sites.push_back(s);
@@ -361,6 +364,7 @@ struct compiler {
         for (u32 r = 0; keep && r < 32; ++r)
             if ((head_loaded >> r & 1) && (host[r] != head_host[r] || !(loaded >> r & 1))) keep = false;
         if (!keep) write_back();
+        else vflush(); // the loop's head starts with no VR cached
         if (L.census) {
             a.ldr_off(T0, RS, L.rs_native, 8);
             back_census.push_back(a.pos());
@@ -409,6 +413,7 @@ struct compiler {
         // helper writes there (rD of a load, an update form's rA) too.
         write_back();
         dirty = 0;
+        vr_dirty[0] = vr_dirty[1] = 0;
         evicted = true; // a loop with a device access does not keep its registers
         for (u32 g = 0; g < 32; ++g) {
             if (host[g] == 0xff) continue;
@@ -428,6 +433,8 @@ struct compiler {
         a.str_off(BUD, RS, L.rs_budget, 8);
         a.blr(D0);
         a.ldr_off(BUD, RS, L.rs_budget, 8);
+        vforget(); // the call clobbered v16-v31
+        d1_vbase = false;
         a.ldr_off(30, SP, 0, 8);
         a.add_imm(SP, SP, 16);
         const u32 completed = a.cbnz(0);
@@ -450,8 +457,115 @@ struct compiler {
     result emit_vmx(u32 op, std::string_view name, u32 index);
     // The vector registers' base (regs.vr need not be 16-aligned: vr128 is four u32s) into D1, and
     // a register's offset from it, a multiple of 16 that ldr/str q's scaled form takes exactly.
-    void vbase() { add_const(D1, CPU, L.vr); }
+    void vbase() {
+        add_const(D1, CPU, L.vr);
+        d1_vbase = true;
+    }
     static u32 vreg(u32 r) { return 16 * r; }
+    // The VR cache (the register model's vector half): v16-v27 hold guest VRs across a block's
+    // instructions. An emitter's operand read (vld) is a register move from the VR's host register,
+    // loaded once; its result (vst) stays in one, dirty. Dirty VRs go to memory at every way out
+    // (write_back), before every fault site (a fault leaves without them), before a helper's call
+    // (which clobbers v16-v31: the cache is forgotten after it), at a loop's back edge (the loop's
+    // head starts with none), and before a partial read of a VR's memory (vsync).
+    static constexpr u32 VFIRST = 16, VCOUNT = 12;
+    u8 vr_host[128];
+    u8 vh_vr[VCOUNT];
+    u32 vh_last[VCOUNT]{};
+    u64 vr_dirty[2]{};
+    u32 vclock{};
+    bool d1_vbase{};
+    bool vdirty(u32 r) const { return vr_dirty[r >> 6] >> (r & 63) & 1; }
+    void vset_dirty(u32 r, bool on) {
+        if (on) vr_dirty[r >> 6] |= 1ull << (r & 63);
+        else vr_dirty[r >> 6] &= ~(1ull << (r & 63));
+    }
+    void vbase_once() {
+        if (!d1_vbase) vbase();
+    }
+    u32 vhold(u32 r, bool load) {
+        if (vr_host[r] != 0xff) {
+            vh_last[vr_host[r] - VFIRST] = ++vclock;
+            return vr_host[r];
+        }
+        u32 slot = VCOUNT;
+        for (u32 i = 0; i < VCOUNT && slot == VCOUNT; ++i)
+            if (vh_vr[i] == 0xff) slot = i;
+        if (slot == VCOUNT) {
+            slot = 0;
+            for (u32 i = 1; i < VCOUNT; ++i)
+                if (vh_last[i] < vh_last[slot]) slot = i;
+            const u32 old = vh_vr[slot];
+            if (vdirty(old)) {
+                vbase_once();
+                a.str_q(VFIRST + slot, D1, 16 * old);
+                vset_dirty(old, false);
+            }
+            vr_host[old] = 0xff;
+        }
+        vh_vr[slot] = static_cast<u8>(r);
+        vr_host[r] = static_cast<u8>(VFIRST + slot);
+        vh_last[slot] = ++vclock;
+        if (load) {
+            vbase_once();
+            a.ldr_q(VFIRST + slot, D1, 16 * r);
+        }
+        return VFIRST + slot;
+    }
+    void vld(u32 q, u32 r) {
+        const u32 h = vhold(r, true);
+        a.orr_16b(q, h, h);
+    }
+    void vst(u32 q, u32 r) {
+        const u32 h = vhold(r, false);
+        a.orr_16b(h, q, q);
+        vset_dirty(r, true);
+    }
+    // The dirty VRs to memory, on a path that leaves (the state the code after it sees unchanged).
+    // D1 is set here whatever it held, and the flag left as it was: this may be one side of a
+    // branch, and the other side must not count on D1.
+    void vflush() {
+        if (!vr_dirty[0] && !vr_dirty[1]) return;
+        const bool was = d1_vbase;
+        add_const(D1, CPU, L.vr);
+        for (u32 r = 0; r < 128; ++r)
+            if (vdirty(r)) a.str_q(vr_host[r], D1, 16 * r);
+        d1_vbase = was;
+    }
+    // ... and on the path that goes on: memory holds them from here (at an instruction's start,
+    // before any branch in its code).
+    void vclean() {
+        vflush();
+        vr_dirty[0] = vr_dirty[1] = 0;
+    }
+    // After a call: nothing cached (memory holds every VR: vclean first).
+    void vforget() {
+        std::memset(vr_host, 0xff, sizeof vr_host);
+        std::memset(vh_vr, 0xff, sizeof vh_vr);
+    }
+    // VMX arithmetic rounds to nearest whatever FPSCR[RN] says; a chain in another RN runs the host's
+    // FPCR in that mode (ci::engine::enter): around a VMX op that rounds, nearest where it is not
+    // (the FPCR kept in D0, whether it was changed in T4).
+    void vmx_nearest_begin() {
+        a.mrs_fpcr(D0);
+        a.and_imm(T4, D0, 3ull << 22);
+        const u32 skip = a.cbz(T4, 0, true);
+        a.and_imm(T3, D0, ~(3ull << 22));
+        a.msr_fpcr(T3);
+        a.bind(skip, a.pos());
+    }
+    void vmx_nearest_end() {
+        const u32 skip = a.cbz(T4, 0, true);
+        a.msr_fpcr(D0);
+        a.bind(skip, a.pos());
+    }
+    // One VR's memory current, before code reads part of it there.
+    void vsync(u32 r) {
+        if (!vdirty(r)) return;
+        vbase();
+        a.str_q(vr_host[r], D1, 16 * r);
+        vset_dirty(r, false);
+    }
     u32 fpr(u32 r) const { return L.fpr + 8 * r; }
     // CR1 for a record form: FPSCR's top four bits.
     void fp_record(u32 op) {
@@ -480,6 +594,7 @@ bool skipped(std::string_view name) {
 
 compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     cia_now = cia;
+    d1_vbase = false;
     pending_flags = flags_field >= 0 && a.pos() == flags_pos && !no_flag_fusion() ? flags_field : -1;
     flags_field = -1;
     pending_carry = a.pos() == carry_pos && !no_flag_fusion();
@@ -488,6 +603,17 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     if (!e) return result::end_before;
     const std::string_view name = e->name;
     if (skipped(name)) return result::end_before;
+    // A fault leaves without the VR cache: an instruction that can fault (an access) has the dirty
+    // VRs written back first, ahead of any branch in its code.
+    if (vr_dirty[0] | vr_dirty[1]) {
+        access probe{};
+        const bool access_op = access_of(name, probe) || name.substr(0, 2) == "lf" || name.substr(0, 3) == "stf" ||
+                               name.substr(0, 2) == "lv" || name.substr(0, 3) == "stv" || name == "dcbz" ||
+                               name == "lwarx" || name == "ldarx" || name == "stwcx." || name == "stdcx." ||
+                               name.substr(0, 2) == "lm" || name.substr(0, 3) == "stm" || name.substr(0, 2) == "ls" ||
+                               name.substr(0, 3) == "sts";
+        if (access_op) vclean();
+    }
     const bool rc = f_rc(op);
     const u32 rd = f_rd(op), ra = f_ra(op), rb = f_rb(op);
     const auto next_address = [&](u64 v) { return sf ? v : (v & 0xffffffffull); };
@@ -1513,8 +1639,10 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
         uses_fp = true;
         const bool word = name[4] == 'w', zero = name.back() == 'z';
         a.ldr_d(0, CPU, fpr(fb));
-        if (zero) a.fcvtzs(T0, 0, !word);
-        else a.fcvtns(T0, 0, !word);
+        // fctiw/fctid in FPSCR[RN]'s mode, which the host's FPCR follows in the chain: to an
+        // integral value in it, then exact.
+        if (!zero) a.frinti_d(0, 0);
+        a.fcvtzs(T0, 0, !word);
         if (word) a.sxtw(T0, T0);
         a.mov_imm(T1, word ? 0x80000000ull : 0x8000000000000000ull);
         a.fcmp(0, 0);
@@ -1570,7 +1698,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         note_site(index);
         a.ldr_q_reg(0, WIN, T1);
         a.rev32_16b(0, 0);
-        a.str_q(0, D1, vreg(d));
+        vst(0, d);
         return result::done;
     }
     if (base == "stvx" || base == "stvxl") {
@@ -1578,7 +1706,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         uses_vec = true;
         vbase();
         quad_address();
-        a.ldr_q(0, D1, vreg(d));
+        vld(0, d);
         a.rev32_16b(0, 0);
         note_site(index);
         a.str_q_reg(0, WIN, T1);
@@ -1602,7 +1730,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         a.ins_d1(0, T4);
         a.dup_16b_w(1, T2);
         a.add_16b(0, 0, 1);
-        a.str_q(0, D1, vreg(d));
+        vst(0, d);
         return result::done;
     }
     // Element-wise integer ops (rule 2): one NEON op each. The bytes of a VR lie each word
@@ -1633,10 +1761,10 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
             if (o.wrap && !L.vscr) return result::end_before;
             uses_vec = true;
             vbase();
-            a.ldr_q(0, D1, vreg(va));
-            a.ldr_q(1, D1, vreg(vb));
+            vld(0, va);
+            vld(1, vb);
             a.v3(o.enc, o.size, 2, 0, 1);
-            a.str_q(2, D1, vreg(d));
+            vst(2, d);
             // A compare's record form (Rc, 0x400: the decoder names it alike): CR6 from the
             // result, 8 where every element is true, 2 where none is (record_cr6).
             if (o.enc == buffer::V_CMEQ || o.enc == buffer::V_CMHI || o.enc == buffer::V_CMGT) {
@@ -1671,14 +1799,14 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     if (base == "vand" || base == "vandc" || base == "vor" || base == "vnor" || base == "vxor") {
         uses_vec = true;
         vbase();
-        a.ldr_q(0, D1, vreg(va));
-        a.ldr_q(1, D1, vreg(vb));
+        vld(0, va);
+        vld(1, vb);
         if (base == "vand") a.and_16b(0, 0, 1);
         else if (base == "vandc") a.bic_16b(0, 0, 1);
         else if (base == "vor") a.orr_16b(0, 0, 1);
         else if (base == "vxor") a.eor_16b(0, 0, 1);
         else a.orr_16b(0, 0, 1), a.not_16b(0, 0);
-        a.str_q(0, D1, vreg(d));
+        vst(0, d);
         return result::done;
     }
     // vspltw: vB's word UIMM (Book I: the vA field; VMX128: bits 16-20) in every word.
@@ -1686,9 +1814,9 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         uses_vec = true;
         vbase();
         const u32 element = ((op >> 16) & 31) % 4;
-        a.ldr_q(0, D1, vreg(vb));
+        vld(0, vb);
         a.dup_4s_lane(0, 0, element);
-        a.str_q(0, D1, vreg(d));
+        vst(0, d);
         return result::done;
     }
     // vspltisw: SIMM (the same field, sign-extended) in every word.
@@ -1702,7 +1830,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         a.mov_imm(T0, 0x80000000u);
         a.dup_4s_w(31, T0);
         for (u32 r = 0; r < 2; ++r) {
-            a.ldr_q(r, D1, vreg(r == 0 ? va : vb));
+            vld(r, r == 0 ? va : vb);
             a.and_16b(29, r, 30);
             a.cmeq0_4s(29, 29);
             a.and_16b(28, r, 31);
@@ -1712,7 +1840,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         if (name == "vcmpeqfp") a.fcmeq_4s(2, 0, 1);
         else if (name == "vcmpgefp") a.fcmge_4s(2, 0, 1);
         else a.fcmgt_4s(2, 0, 1);
-        a.str_q(2, D1, vreg(d));
+        vst(2, d);
         if (op & 0x400) {
             a.uminv_16b(3, 2);
             a.fmov_w_s(T0, 3);
@@ -1732,11 +1860,11 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     if (!v128 && name == "vsel") {
         uses_vec = true;
         vbase();
-        a.ldr_q(0, D1, vreg(va));
-        a.ldr_q(1, D1, vreg(vb));
-        a.ldr_q(2, D1, vreg((op >> 6) & 31));
+        vld(0, va);
+        vld(1, vb);
+        vld(2, (op >> 6) & 31);
         a.bsl_16b(2, 1, 0);
-        a.str_q(2, D1, vreg(d));
+        vst(2, d);
         return result::done;
     }
     // vctsxs/vctuxs: floats times 2^UIMM to words, toward zero, saturating, NaN 0 (ctx). VSCR[SAT]
@@ -1748,9 +1876,9 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         const u32 s = (op >> 16) & 31;
         uses_vec = true;
         vbase();
-        a.ldr_q(0, D1, vreg(vb));
+        vld(0, vb);
         a.fcvtz_4s(1, 0, sign, s);
-        a.str_q(1, D1, vreg(d));
+        vst(1, d);
         const auto pow2 = [](i32 e) { return static_cast<u32>(127 + e) << 23; };
         a.mov_imm(T0, pow2(sign ? 31 - static_cast<i32>(s) : 32 - static_cast<i32>(s)));
         a.dup_4s_w(2, T0);
@@ -1774,9 +1902,11 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     if (!v128 && (name == "vcfsx" || name == "vcfux")) {
         uses_vec = true;
         vbase();
-        a.ldr_q(0, D1, vreg(vb));
+        vld(0, vb);
+        vmx_nearest_begin();
         a.cvtf_4s(1, 0, name == "vcfsx", (op >> 16) & 31);
-        a.str_q(1, D1, vreg(d));
+        vmx_nearest_end();
+        vst(1, d);
         return result::done;
     }
     // Element-order ops (rule 2). A VR's halfword element i is NEON lane i ^ 1 and byte element i
@@ -1785,7 +1915,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         if (name == "vupkhsh" || name == "vupklsh" || name == "vupkhsb" || name == "vupklsb") {
             uses_vec = true;
             vbase();
-            a.ldr_q(0, D1, vreg(vb));
+            vld(0, vb);
             const bool low = name[4] == 'l', bytes = name.back() == 'b';
             if (bytes) {
                 a.rev32_16b(0, 0);
@@ -1797,14 +1927,14 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
                 if (low) a.sxtl2_4s(1, 0);
                 else a.sxtl_4s(1, 0);
             }
-            a.str_q(1, D1, vreg(d));
+            vst(1, d);
             return result::done;
         }
         if (name == "vpkuwum" || name == "vpkuhum") {
             uses_vec = true;
             vbase();
-            a.ldr_q(0, D1, vreg(va));
-            a.ldr_q(1, D1, vreg(vb));
+            vld(0, va);
+            vld(1, vb);
             if (name == "vpkuwum") {
                 a.xtn_4h(2, 0);
                 a.xtn2_8h(2, 1);
@@ -1816,17 +1946,17 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
                 a.xtn2_16b(2, 1);
                 a.rev32_16b(2, 2);
             }
-            a.str_q(2, D1, vreg(d));
+            vst(2, d);
             return result::done;
         }
         if (name == "vsplth" || name == "vspltb") {
             uses_vec = true;
             vbase();
-            a.ldr_q(0, D1, vreg(vb));
+            vld(0, vb);
             const u32 element = (op >> 16) & 31;
             if (name == "vsplth") a.dup_8h_lane(1, 0, (element & 7) ^ 1);
             else a.dup_16b_lane(1, 0, (element & 15) ^ 3);
-            a.str_q(1, D1, vreg(d));
+            vst(1, d);
             return result::done;
         }
         if (name == "vspltish" || name == "vspltisb") {
@@ -1836,7 +1966,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
             a.mov_imm(T0, static_cast<u64>(static_cast<i64>(imm)));
             if (name == "vspltish") a.dup_8h_w(0, T0);
             else a.dup_16b_w(0, T0);
-            a.str_q(0, D1, vreg(d));
+            vst(0, d);
             return result::done;
         }
     }
@@ -1846,7 +1976,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         const i32 imm = static_cast<i32>(((op >> 16) & 31) << 27) >> 27;
         a.mov_imm(T0, static_cast<u64>(static_cast<i64>(imm)));
         a.dup_4s_w(0, T0);
-        a.str_q(0, D1, vreg(d));
+        vst(0, d);
         return result::done;
     }
     // Floating point (ppc_vmx.cpp's fp2/fp3 and the dot products), in non-Java mode: a denormal
@@ -1888,10 +2018,11 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
                 a.bsl_16b(29, 28, r);
                 a.orr_16b(r, 29, 29);
             };
-            a.ldr_q(0, D1, vreg(x));
-            a.ldr_q(1, D1, vreg(y));
+            vld(0, x);
+            vld(1, y);
             flush(0);
             flush(1);
+            vmx_nearest_begin();
             if (k == RECIP || k == RSQRT) {
                 if (k == RSQRT) a.fsqrt_4s(0, 0);
                 a.fmov_4s_one(2);
@@ -1900,7 +2031,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
             else if (k == SUB) a.fsub_4s(2, 0, 1);
             else if (k == MUL) a.fmul_4s(2, 0, 1);
             else if (k == MADD || k == NMSUB) {
-                a.ldr_q(3, D1, vreg(z));
+                vld(3, z);
                 flush(3);
                 a.fmul_4s(2, 0, 1);
                 if (k == MADD) a.fadd_4s(2, 2, 3);
@@ -1914,8 +2045,9 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
                 a.faddp_4s(2, 2, 2);
                 a.dup_4s_lane(2, 2, 0);
             }
+            vmx_nearest_end();
             flush(2);
-            a.str_q(2, D1, vreg(d));
+            vst(2, d);
             return result::done;
         }
     }
@@ -1943,7 +2075,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         a.add_16b(1, 1, 2);
         a.tbl_16b(0, 0, 1);
         a.rev32_16b(0, 0);
-        a.str_q(0, D1, vreg(d));
+        vst(0, d);
         return result::done;
     }
     // vmrghh/vmrglh/vmrghb/vmrglb: zip1 or zip2 in element order (rev32 there and back).
@@ -1955,13 +2087,13 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
             if (bytes) a.rev32_16b(r, r);
             else a.rev32_8h(r, r);
         };
-        a.ldr_q(0, D1, vreg(va));
-        a.ldr_q(1, D1, vreg(vb));
+        vld(0, va);
+        vld(1, vb);
         order(0);
         order(1);
         a.v3(base[4] == 'h' ? buffer::V_ZIP1 : buffer::V_ZIP2, bytes ? 0 : 1, 2, 0, 1);
         order(2);
-        a.str_q(2, D1, vreg(d));
+        vst(2, d);
         return result::done;
     }
     // vrlh/vrlb: each element rotated left by its vB element's low bits (n): x << n | x >> (w - n),
@@ -1971,8 +2103,8 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         vbase();
         const bool bytes = base == "vrlb";
         const u32 size = bytes ? 0 : 1, w = bytes ? 8 : 16;
-        a.ldr_q(0, D1, vreg(va));
-        a.ldr_q(1, D1, vreg(vb));
+        vld(0, va);
+        vld(1, vb);
         a.movz(T0, w - 1, 0, false);
         if (bytes) a.dup_16b_w(2, T0);
         else a.dup_8h_w(2, T0);
@@ -1984,7 +2116,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         a.v3(buffer::V_SUB, size, 1, 1, 2);
         a.v3(buffer::V_USHL, size, 4, 0, 1);
         a.orr_16b(3, 3, 4);
-        a.str_q(3, D1, vreg(d));
+        vst(3, d);
         return result::done;
     }
     // Word-lane integer ops: a register's lane i is its word i, so these are NEON's .4s forms.
@@ -1992,8 +2124,8 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         base == "vslw" || base == "vsrw" || base == "vsraw" || base == "vmrghw" || base == "vmrglw") {
         uses_vec = true;
         vbase();
-        a.ldr_q(0, D1, vreg(va));
-        a.ldr_q(1, D1, vreg(vb));
+        vld(0, va);
+        vld(1, vb);
         if (base == "vadduwm") a.add_4s(0, 0, 1);
         else if (base == "vmaxuw") a.umax_4s(0, 0, 1);
         else if (base == "vminuw") a.umin_4s(0, 0, 1);
@@ -2010,7 +2142,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
             if (base == "vsraw") a.sshl_4s(0, 0, 1);
             else a.ushl_4s(0, 0, 1);
         }
-        a.str_q(0, D1, vreg(d));
+        vst(0, d);
         return result::done;
     }
     // vpermwi128: word i of vD is word (PERM >> (6 - 2i)) & 3 of vB, PERM's low five bits in 16-20,
@@ -2024,13 +2156,13 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
             const u32 w = (perm >> (6 - 2 * i)) & 3;
             for (u32 k = 0; k < 4; ++k) half[i / 2] |= static_cast<u64>(4 * w + k) << (8 * (4 * (i % 2) + k));
         }
-        a.ldr_q(0, D1, vreg(vb));
+        vld(0, vb);
         a.mov_imm(T0, half[0]);
         a.mov_imm(T1, half[1]);
         a.fmov_d_x(1, T0);
         a.ins_d1(1, T1);
         a.tbl_16b(0, 0, 1);
-        a.str_q(0, D1, vreg(d));
+        vst(0, d);
         return result::done;
     }
     // vperm: byte i of vD is byte (vC's byte i & 31) of vA then vB, big-endian: a two-register tbl
@@ -2039,9 +2171,9 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         uses_vec = true;
         vbase();
         const u32 vc = (op >> 6) & 31;
-        a.ldr_q(0, D1, vreg(va));
-        a.ldr_q(1, D1, vreg(vb));
-        a.ldr_q(2, D1, vreg(vc));
+        vld(0, va);
+        vld(1, vb);
+        vld(2, vc);
         a.rev32_16b(0, 0);
         a.rev32_16b(1, 1);
         a.rev32_16b(2, 2);
@@ -2050,7 +2182,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         a.and_16b(2, 2, 3);
         a.tbl2_16b(4, 0, 2);
         a.rev32_16b(4, 4);
-        a.str_q(4, D1, vreg(d));
+        vst(4, d);
         return result::done;
     }
     // vslo/vsro: vA shifted by whole octets, (vB's byte 15 >> 3) & 15 of them, zeros in: a tbl of the
@@ -2058,8 +2190,8 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     if (base == "vslo" || base == "vsro") {
         uses_vec = true;
         vbase();
-        a.ldr_q(0, D1, vreg(va));
-        a.ldr_q(1, D1, vreg(vb));
+        vld(0, va);
+        vld(1, vb);
         a.umov_s3(T2, 1);
         a.ubfm(T2, T2, 3, 6, false);
         if (base == "vsro") a.neg(T2, T2, false);
@@ -2072,7 +2204,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         a.add_16b(1, 1, 2);
         a.tbl_16b(0, 0, 1);
         a.rev32_16b(0, 0);
-        a.str_q(0, D1, vreg(d));
+        vst(0, d);
         return result::done;
     }
     // stvewx: the word of vS the address names, at the address aligned to 4.
@@ -2086,6 +2218,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         effective(op, k);
         a.and_imm(T1, T1, ~3ull);
         a.ubfm(T2, T0, 2, 3, false); // (ea >> 2) & 3
+        vsync(d);
         add_const(T3, D1, vreg(d));
         a.ldr_w_scaled(T2, T3, T2);
         a.rev32(T2, T2);
@@ -2107,7 +2240,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         k.indexed = true;
         effective(op, k);
         a.and_imm(T2, T0, 15);
-        a.ldr_q(0, D1, vreg(d));
+        vld(0, d);
         a.rev32_16b(0, 0); // its bytes in order
         if (base[3] == 'r') {
             // The count sh; the bytes from 16 - sh on to the front (a tbl by i + 16 - sh).
@@ -2156,8 +2289,8 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         if (!L.vscr) return result::end_before;
         uses_vec = true;
         vbase();
-        a.ldr_q(0, D1, vreg(va));
-        a.ldr_q(1, D1, vreg(vb));
+        vld(0, va);
+        vld(1, vb);
         a.sqxtn_4h(2, 0);
         a.sqxtn2_8h(2, 1);
         a.sxtl_4s(3, 2);
@@ -2173,7 +2306,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         a.orr(T1, T1, T0, false);
         a.str_off(T1, CPU, L.vscr, 4);
         a.rev32_8h(2, 2);
-        a.str_q(2, D1, vreg(d));
+        vst(2, d);
         return result::done;
     }
     // stvehx: the halfword of vS the address names (element h at lane h ^ 1, as the words lie), at
@@ -2190,6 +2323,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         a.ubfm(T2, T0, 1, 3, false); // (ea >> 1) & 7
         a.eor_imm(T2, T2, 1, false);
         a.lsl_imm(T2, T2, 1, false);
+        vsync(d);
         add_const(T3, D1, vreg(d));
         a.ldr_reg(T2, T3, T2, 2);
         a.rev16(T2, T2);
@@ -2204,7 +2338,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         if (type != 0 && type != 1 && type != 3 && type != 4 && type != 5) return result::end_before;
         uses_vec = true;
         vbase();
-        a.ldr_q(0, D1, vreg(vb));
+        vld(0, vb);
         // The two-field forms' words 2 and 3: 0 and 1.0f, under the fields (ext with [0, 1.0f]).
         const auto two_fields = [&](u32 r) {
             a.mov_imm(T0, 0x3f80000000000000ull);
@@ -2261,7 +2395,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
             a.orr_16b(3, 3, 4);
             if (type == 3) two_fields(3);
         }
-        a.str_q(3, D1, vreg(d));
+        vst(3, d);
         return result::done;
     }
     // vpkd3d128 (ppc_vmx.cpp's pack_d3d, place_d3d), its Direct3D type in IMM's high three bits,
@@ -2272,7 +2406,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         if ((type != 0 && type != 1 && type != 3 && type != 4 && type != 5) || pack == 0) return result::end_before;
         uses_vec = true;
         vbase();
-        a.ldr_q(0, D1, vreg(vb));
+        vld(0, vb);
         // The packed words into v2 (p: words 2 and 3, the rest 0).
         if (type == 3 || type == 5) {
             // FLOAT16 (to_half): fcvtn with the FPCR rounding toward zero (F16C's mode there); its
@@ -2306,14 +2440,14 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
             a.tbl_16b(2, 4, 1);
         }
         // The placement: p's words 2 and 3 into vD's as Xenia's permutes put them.
-        a.ldr_q(3, D1, vreg(d));
+        vld(3, d);
         if (pack == 1) a.ins_s_lane(3, 3 - shift, 2, 3);
         else if (shift < 3) {
             a.ins_s_lane(3, 2 - shift, 2, 2);
             a.ins_s_lane(3, 3 - shift, 2, 3);
         } else if (pack == 2) a.ins_s_lane(3, 0, 2, 3);
         else a.ins_s_lane(3, 3, 2, 2);
-        a.str_q(3, D1, vreg(d));
+        vst(3, d);
         return result::done;
     }
     // vrfin/vrfiz/vrfip/vrfim (fp1 of nearbyint, trunc, ceil, floor): each input's denormal a zero
@@ -2321,7 +2455,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     if (base == "vrfin" || base == "vrfiz" || base == "vrfip" || base == "vrfim") {
         uses_vec = true;
         vbase();
-        a.ldr_q(0, D1, vreg(vb));
+        vld(0, vb);
         a.mov_imm(T0, 0x7f800000u);
         a.dup_4s_w(30, T0);
         a.mov_imm(T0, 0x80000000u);
@@ -2335,7 +2469,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         else if (m == 'z') a.frintz_4s(2, 29);
         else if (m == 'p') a.frintp_4s(2, 29);
         else a.frintm_4s(2, 29);
-        a.str_q(2, D1, vreg(d));
+        vst(2, d);
         return result::done;
     }
     // vmaxfp/vminfp (ppc_vmx.cpp's fmax_vmx, fmin_vmx), in non-Java mode: each input's denormal a
@@ -2344,8 +2478,8 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     if (base == "vmaxfp" || base == "vminfp") {
         uses_vec = true;
         vbase();
-        a.ldr_q(0, D1, vreg(va));
-        a.ldr_q(1, D1, vreg(vb));
+        vld(0, va);
+        vld(1, vb);
         a.mov_imm(T0, 0x7f800000u);
         a.dup_4s_w(30, T0);
         a.mov_imm(T0, 0x80000000u);
@@ -2367,7 +2501,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         a.fcmeq_4s(2, 0, 0);
         a.orr_16b(4, 0, 5);
         a.bsl_16b(2, 3, 4);
-        a.str_q(2, D1, vreg(d));
+        vst(2, d);
         return result::done;
     }
     // vrlimi128: vB rotated left by z words, the words IMM selects (bit 3 word 0 ... bit 0 word 3)
@@ -2376,8 +2510,8 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         uses_vec = true;
         vbase();
         const u32 mask = (op >> 16) & 15, z = (op >> 6) & 3;
-        a.ldr_q(0, D1, vreg(d));
-        a.ldr_q(1, D1, vreg(vb));
+        vld(0, d);
+        vld(1, vb);
         if (z) a.ext_16b(1, 1, 1, 4 * z);
         u64 lo = 0, hi = 0;
         if (mask & 8) lo |= 0xffffffffull;
@@ -2389,7 +2523,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         a.fmov_d_x(2, T0);
         a.ins_d1(2, T1);
         a.bsl_16b(2, 1, 0);
-        a.str_q(2, D1, vreg(d));
+        vst(2, d);
         return result::done;
     }
     // vsldoi: bytes sh..sh+15 of vA then vB, big-endian: an ext between rev32s.
@@ -2397,13 +2531,13 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         uses_vec = true;
         vbase();
         const u32 sh = (op >> 6) & 15;
-        a.ldr_q(0, D1, vreg(va));
-        a.ldr_q(1, D1, vreg(vb));
+        vld(0, va);
+        vld(1, vb);
         a.rev32_16b(0, 0);
         a.rev32_16b(1, 1);
         a.ext_16b(0, 0, 1, sh);
         a.rev32_16b(0, 0);
-        a.str_q(0, D1, vreg(d));
+        vst(0, d);
         return result::done;
     }
     return result::end_before;
@@ -2586,6 +2720,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
         c.seg_physical_page = ts.physical >> 12;
         cia = ts.ea;
         segs.push_back({ts.ea, ts.physical, 0});
+        c.d1_vbase = false; // the page check below takes D1
         if (s > 0 && (ts.ea >> 12) != (t.segments[s - 1].ea >> 12)) {
             // Into another page: on only where this context's slot there holds the code the trace
             // was built from (code_tag); else out through the dispatch, which takes the miss, the

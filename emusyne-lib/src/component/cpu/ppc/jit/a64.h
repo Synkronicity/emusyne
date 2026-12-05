@@ -227,6 +227,8 @@ struct buffer {
     void scvtf_d_x(u32 dd, u32 xn) { put(0x9E620000u | xn << 5 | dd); }
     // To integer: toward zero, or to nearest (ties to even); w or x.
     void fcvtzs(u32 rd, u32 dn, bool x) { put((x ? 0x9E780000u : 0x1E780000u) | dn << 5 | rd); }
+    // Round to integral in the FPCR's mode (double).
+    void frinti_d(u32 dd, u32 dn) { put(0x1E67C000u | dn << 5 | dd); }
     void fcvtns(u32 rd, u32 dn, bool x) { put((x ? 0x9E600000u : 0x1E600000u) | dn << 5 | rd); }
 
     // ---- NEON, the 128-bit q registers ----

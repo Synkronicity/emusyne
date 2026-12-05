@@ -128,6 +128,9 @@ struct block {
     bool native_tried{};
     // Its identity for an async compile's adoption (a block built later at the same key differs).
     u64 serial{};
+    // The CI's links to this block (rule 7): link cells in other blocks of its page holding its P,
+    // repointed to its native P when it gets native code.
+    std::vector<cell *> links_in;
     void *P() { return &rec.p[0]; }
 };
 
@@ -150,10 +153,13 @@ struct counters {
 // A cached interpreter engine's state on each host thread: the translation context it last selected
 // (its aperture and window), valid while the engine's epoch holds (invalidate_all moves it), and its
 // run in progress.
+struct engine;
 struct engine_thread_state {
     u64 key{~0ull}, epoch{};
     u8 *aperture{}, *window{};
     run_state *active{};
+    // The engine running on this thread (a CI link's first fill reaches it here).
+    engine *self{};
 };
 
 struct engine {
@@ -199,6 +205,10 @@ struct engine {
     // One queued compile, on the calling thread: false where the queue is empty.
     bool work_one();
     bool work_waiting() const { return queued.load(std::memory_order_relaxed) != 0; }
+    // A CI link's first fill (a static branch's target in its own page): the target's P into the
+    // link cell, the cell noted on the target block. From a cell, on the chain's thread.
+    static void link_fill(cell *link, void *const *p);
+    u64 ci_links{};
     // Asked of the machine when a job is queued: wake a thread that could take it.
     void (*wake_worker)(void *opaque){};
     void *wake_opaque{};
