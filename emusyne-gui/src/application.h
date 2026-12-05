@@ -279,6 +279,11 @@ struct imgui_emusyne_app {
     struct NVxx_host_renderer *xbox_host_renderer{};
     void *xbox_host_renderer_core{};  // the machine it draws for
     void retire_xbox_host_renderer(); // deletes it with its display imports and inspector frames
+    // The Xbox 360's Xenos: drawn by its host renderer (headless's) into guest RAM, shown by the
+    // machine's scan-out. Retired before its machine goes.
+    struct xenos_host_renderer *x360_host_renderer{};
+    void *x360_host_renderer_core{};
+    void retire_x360_host_renderer();
     // The Xbox's Render Inspector (xbox_render_inspector.cpp): the frames the host renderer keeps while
     // it is open, drawn again with chosen commands on a renderer of its own, its buffers and textures,
     // and the selected draw's programs.

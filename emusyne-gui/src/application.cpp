@@ -36,6 +36,13 @@ extern char **environ;
 #include "pc_process.h"
 #endif
 #include "dc_el1.h"
+#if EMUSYNE_HAS_CORE(xbox360)
+#include "x360_el1.h"
+#include "system/xbox360/xbox360_bus.h"
+#ifdef JSM_VULKAN
+#include "render/xenos_host_renderer_vk.h"
+#endif
+#endif
 #if defined(EMUSYNE_HAS_WHP)
 #include "whp_heap_memory.h"
 #if EMUSYNE_HAS_CORE(pc)
@@ -3549,6 +3556,13 @@ void imgui_emusyne_app::run_dc_mt_benchmark_batch()
 // and otherwise the PC, as far as this build has them (cmake/EmusyneCores.cmake).
 static int el1_run_frame(jsm::systems which, jsm_system *sys)
 {
+#if EMUSYNE_HAS_CORE(xbox360)
+    if (which == jsm::systems::XBOX360)
+        return el1::enter([](void *opaque) -> int {
+            static_cast<XBOX360::core *>(opaque)->finish_frame();
+            return 0;
+        }, static_cast<XBOX360::core *>(sys));
+#endif
 #if EMUSYNE_HAS_CORE(xbox)
     if (which == jsm::systems::XBOX)
         return el1::enter([](void *opaque) -> int {
@@ -3605,7 +3619,8 @@ void imgui_emusyne_app::emu_thread_produce()
     const bool dc_mt = which == jsm::systems::DREAMCAST;
     const bool pc_mt = jsm::pc_system(which);
     const bool xbox_mt = which == jsm::systems::XBOX;
-    if (!dc_mt && !pc_mt && !xbox_mt) {
+    const bool x360_mt = which == jsm::systems::XBOX360;
+    if (!dc_mt && !pc_mt && !xbox_mt && !x360_mt) {
         SDL_DelayNS(2'000'000ull);
         return;
     }
@@ -3632,7 +3647,7 @@ void imgui_emusyne_app::emu_thread_produce()
         const u64 consumed = mt_cons.load(std::memory_order_acquire);
         if (produced == consumed) {
             // The PC handoff slot is free.
-        } else if ((pc_mt || xbox_mt) && real_time() &&
+        } else if ((pc_mt || xbox_mt || x360_mt) && real_time() &&
                    (!benchmark_mode || (xbox_mt && !bench_spec.render_off))) {
             // An uncapped Xbox benchmark measures real time as it is played: likewise.
             skip_output = true;
@@ -3819,6 +3834,9 @@ bool imgui_emusyne_app::pc_real_time() const
 
 bool imgui_emusyne_app::real_time() const
 {
+#if EMUSYNE_HAS_CORE(xbox360)
+    if (which == jsm::systems::XBOX360 && fsys && fsys->sys) return static_cast<const XBOX360::core *>(fsys->sys)->real_time;
+#endif
 #if EMUSYNE_HAS_CORE(xbox)
     if (which == jsm::systems::XBOX && fsys && fsys->sys &&
         static_cast<const XBOX::core *>(fsys->sys)->dynamic.enabled)
@@ -4008,13 +4026,14 @@ void imgui_emusyne_app::gui_mt_start()
         const bool pc_el1 = jsm::pc_system(which);
         const bool xbox_el1 = which == jsm::systems::XBOX;
         const bool dc_el1 = which == jsm::systems::DREAMCAST;
+        const bool x360_el1 = which == jsm::systems::XBOX360;
         if (el1_installed) {
             // The last machine's VM did not shut down cleanly (or this host cannot make a second).
             el1_start_failed("the resident VM of the machine before could not be let go of; quit and start Emusyne "
                              "again to run another machine");
             return;
         }
-        if (!fsys || !fsys->sys || (!pc_el1 && !xbox_el1 && !dc_el1)) {
+        if (!fsys || !fsys->sys || (!pc_el1 && !xbox_el1 && !dc_el1 && !x360_el1)) {
             el1_start_failed("this machine has no resident backend in this build");
             return;
         }
@@ -4048,6 +4067,18 @@ void imgui_emusyne_app::gui_mt_start()
 #endif
 #if EMUSYNE_HAS_CORE(dreamcast)
         if (dc_el1) installed = el1::install_dc_memory(*static_cast<DREAMCAST::core *>(fsys->sys));
+#endif
+#if EMUSYNE_HAS_CORE(xbox360)
+        if (x360_el1) {
+            // Its six vCPUs and their workers (before its VM is made), its resident backend, and the
+            // host-call service its renderer reaches the host through.
+            installed = el1::prepare_x360_machine() && el1::install_x360_memory(*fsys->sys) &&
+                        el1::set_host_service(el1::host_service::host_call,
+                            {nullptr, sizeof(el1::host_call_request), +[](void *, void *request) noexcept {
+                                const auto &call = *static_cast<el1::host_call_request *>(request);
+                                return call.fn(call.context);
+                            }});
+        }
 #endif
 #if EMUSYNE_HAS_CORE(pc)
         if (pc_el1) {
@@ -4125,6 +4156,23 @@ void imgui_emusyne_app::gui_mt_start()
     mt_pace_ns = 0; mt_pace_next_ns = 0; // live + fps_cap pacing deadlines both restart with the worker
     // The Dreamcast's renders go to its host renderer from the thread's first frame.
     attach_dc_host();
+#if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
+    if (fsys && fsys->sys && which == jsm::systems::XBOX360) {
+        // Xenos draws through its host renderer, as in headless: resolves land in guest RAM and the
+        // machine's scan-out shows them. A renderer holds its machine's targets: another machine
+        // gets one of its own.
+        if (x360_host_renderer && x360_host_renderer_core != fsys->sys) retire_x360_host_renderer();
+        if (!x360_host_renderer) {
+            x360_host_renderer = new xenos_host_renderer();
+            x360_host_renderer->attach(static_cast<XBOX360::core *>(fsys->sys)->xenos_gpu.cp,
+                                       !el1_requested ? nullptr : +[](int (*fn)(void *), void *context) {
+                                           el1::host_call_request request{fn, context};
+                                           el1::call_host_service(el1::host_service::host_call, &request);
+                                       });
+            x360_host_renderer_core = fsys->sys;
+        }
+    }
+#endif
 #if EMUSYNE_HAS_CORE(pc)
     if (fsys && fsys->sys && jsm::pc_system(which)) {
         static_cast<PC::core *>(fsys->sys)->frame_input_mutex =
@@ -4222,6 +4270,17 @@ void imgui_emusyne_app::gui_mt_start()
 void imgui_emusyne_app::start_emu_thread()
 {
     emu_thread.start([this]{ emu_thread_produce(); }, [this] {
+#if EMUSYNE_HAS_CORE(xbox360)
+        // The 360's CPU workers leave the VM (from inside it), and their threads are joined, before
+        // it closes.
+        if (el1_requested && which == jsm::systems::XBOX360) {
+            el1::enter([](void *) -> int {
+                el1::leave_x360_workers();
+                return 0;
+            }, nullptr);
+            el1::stop_x360_workers();
+        }
+#endif
         if (el1_requested && !el1::shutdown()) el1_failed.store(true);
     }, [this] { service_pc_lfb_access(); }, [this] {
         if (el1_requested) { el1::poll_profile(); run_el1_step(); }
@@ -4296,8 +4355,15 @@ void imgui_emusyne_app::gui_mt_stop()
 #if EMUSYNE_HAS_CORE(dreamcast)
         if (which == jsm::systems::DREAMCAST) el1::remove_dc_memory();
 #endif
+#if EMUSYNE_HAS_CORE(xbox360)
+        if (which == jsm::systems::XBOX360) {
+            // A machine stopped before its thread ran leaves its workers waiting outside the VM.
+            el1::stop_x360_workers();
+            el1::remove_x360_memory();
+        }
+#endif
 #if EMUSYNE_HAS_CORE(pc) || EMUSYNE_HAS_CORE(xbox)
-        if (which != jsm::systems::DREAMCAST) el1::remove_pc_memory();
+        if (which != jsm::systems::DREAMCAST && which != jsm::systems::XBOX360) el1::remove_pc_memory();
 #endif
         // Its VM shut down cleanly (on the emulation thread as it ended; a machine stopped before its thread
         // started made none, and lets go of its registrations here): the next machine installs and creates
@@ -4340,6 +4406,16 @@ void imgui_emusyne_app::retire_xbox_host_renderer()
 #endif
 }
 
+void imgui_emusyne_app::retire_x360_host_renderer()
+{
+#if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
+    if (x360_host_renderer) x360_host_renderer->detach();
+    delete x360_host_renderer;
+#endif
+    x360_host_renderer = nullptr;
+    x360_host_renderer_core = nullptr;
+}
+
 // Destroy cores deferred from a prior frame's system-switch. We can't free a core's GPU textures the
 // moment the switch happens: ImGui draw data for the in-flight frame may still reference those texture
 // descriptors, and freeing them mid-frame faults at vkQueueSubmit. So switches stash the old fsys here
@@ -4352,6 +4428,7 @@ void imgui_emusyne_app::reap_fsys()
         // What holds a machine by its address goes with it: the next machine's core may take the same
         // address, and would inherit the old one's renderer (its targets, textures and job counts).
         if (f->sys && f->sys == xbox_host_renderer_core) retire_xbox_host_renderer();
+        if (f->sys && f->sys == x360_host_renderer_core) retire_x360_host_renderer();
         if (f->sys && f->sys == pc_glide_core) pc_glide_core = nullptr;
         f->destroy_system();
         delete f;
@@ -13962,6 +14039,15 @@ int imgui_emusyne_app::do_setup_before_mainloop()
         }
         if (!check_required_bios_or_warn(which))
             return 0;
+        // SYSTEM:- powers the machine on with no media, as the menu's boot of its BIOS does (a
+        // console to its dashboard).
+        if (!std::strcmp(startup_load_path, "-")) {
+            boot_bios_for_system(which);
+            if (!fsys || !fsys->sys) return -1;
+            do_play();
+            fsys->has_played_once = false;
+            return 0;
+        }
         // As File → Load: an Xbox game disc opens in the most recently used Xbox machine, unless a
         // hard disk (--resource hard_disk=...) or a replay says otherwise; with none, Play asks
         // which disk (do_play).
@@ -15578,9 +15664,9 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         const bool pc_want = fsys && fsys->sys &&
             jsm::pc_system(which);
         const bool xbox_want = fsys && fsys->sys &&
-            which == jsm::systems::XBOX;
-        // The Xbox runs on the emulation thread whatever the setting: its machine lives in the
-        // resident host's VM (EL1, WHP), which that thread sets up and owns (gui_mt_start).
+            (which == jsm::systems::XBOX || which == jsm::systems::XBOX360);
+        // The Xbox and the 360 run on the emulation thread whatever the setting: their machines live
+        // in the resident host's VM (EL1, WHP), which that thread sets up and owns (gui_mt_start).
         bool want = fsys && !fsys->is_loading() &&
             (xbox_want || (settings.get_setting_bool("mt_ui_split", true) && (dc_want || pc_want)));
         if (gui_mt && !want) { gui_mt_stop(); gui_mt = false; }
@@ -15843,6 +15929,16 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 head_tracking::recenter();
             if (settings.get_hotkey("screenshot").was_pressed())
                 fsys->screenshot = true;
+            // EMUSYNE_SHOT_EVERY_S=N: a screenshot every N seconds (checking a run unattended).
+            if (static const char *every = std::getenv("EMUSYNE_SHOT_EVERY_S"); every && std::atoi(every) > 0) {
+                static u64 next_shot_ns;
+                const u64 now = SDL_GetTicksNS(), period = static_cast<u64>(std::atoi(every)) * 1'000'000'000ull;
+                if (!next_shot_ns) next_shot_ns = now + period;
+                if (now >= next_shot_ns) {
+                    next_shot_ns += period;
+                    fsys->screenshot = true;
+                }
+            }
             if (settings.get_hotkey("save_state").was_pressed()) {
                 EmuThread::Guard g(emu_thread);
                 fsys->save_state_to_slot(slot);
@@ -16246,8 +16342,9 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             pc_gui_mt && benchmark_mode && bench_spec.present_skip;
         if (!pc_gui_mt) {
             fsys->present();
-            if (gui_mt && (which == jsm::systems::XBOX || (which == jsm::systems::DREAMCAST && !dc_mt_batch))) {
-                // The Xbox and the Dreamcast run on the EL1 worker; release its produced-frame token here
+            if (gui_mt && (which == jsm::systems::XBOX || which == jsm::systems::XBOX360 ||
+                           (which == jsm::systems::DREAMCAST && !dc_mt_batch))) {
+                // The Xbox, the 360 and the Dreamcast run on the EL1 worker; release its produced-frame token here
                 // (the PC path releases it in render_pc_glide_view, a DC present-skip benchmark in its batch).
                 const u64 produced = mt_prod.load(std::memory_order_acquire);
                 if (mt_cons.load(std::memory_order_acquire) < produced)
@@ -18051,6 +18148,11 @@ int main(int argc, char** argv)
 #if defined(__APPLE__) && defined(__aarch64__) && EMUSYNE_HAS_CORE(dreamcast)
         // The resident Dreamcast backend exists only on Apple Silicon; WHP hosts PC only.
         if (!el1::prepare_dc_memory()) return 1;
+#endif
+#if defined(__APPLE__) && defined(__aarch64__) && EMUSYNE_HAS_CORE(xbox360)
+        // The Xbox 360's host layer reserves its windows here; its six vCPUs are set up as a 360
+        // machine starts (el1::prepare_x360_machine).
+        if (!el1::prepare_x360_layout()) return 1;
 #endif
         // What a machine's clean stop returns to, so the next machine gets a VM of its own.
         el1::mark_process_layout();
