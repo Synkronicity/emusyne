@@ -1,6 +1,8 @@
 #pragma once
 
 #ifdef JSM_VULKAN
+#include <atomic>
+#include <chrono>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -24,6 +26,9 @@ struct xenos_host_renderer {
     void detach();
     [[nodiscard]] bool attached() const { return cp != nullptr; }
     bool vk_validation{};
+    // For a frontend's metrics: the render worker's time drawing jobs, and the machine's time
+    // waiting on them to settle (host nanoseconds), and the jobs drawn.
+    std::atomic<u64> busy_ns{0}, wait_ns{0}, jobs_done{0};
 
 private:
     struct job_result {

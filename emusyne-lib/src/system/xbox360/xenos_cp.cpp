@@ -652,6 +652,13 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                          why_size) ||
                 !skip_rest())
                 return false;
+            if (recorded && c.what == render_command::kind::resolve) {
+                resolves_done.fetch_add(1, std::memory_order_relaxed);
+                if ((c.reg(CTX::RB_COPY_DEST_BASE) & 0x1ffff000u) == front_address.load(std::memory_order_relaxed))
+                    front_resolves.fetch_add(1, std::memory_order_relaxed);
+            } else if (recorded) {
+                draws_done.fetch_add(1, std::memory_order_relaxed);
+            }
             if (draw_trace && (!recorded || c.what == render_command::kind::draw)) {
                 const u32 *f = file.data();
                 auto r = [&](u32 index) { return f[index]; };

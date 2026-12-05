@@ -63,7 +63,11 @@ u64 xenos_host_renderer::flush_hook(void *context, std::vector<X::render_command
         const u64 number = ++s->queued;
         q.job = s->worker->run([s, batch = q.batch, number](xenos_renderer &renderer) {
             job_result result;
+            const auto from = std::chrono::steady_clock::now();
             result.ok = renderer.draw(*batch, result.stores, result.error);
+            s->busy_ns.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now() - from).count()), std::memory_order_relaxed);
+            s->jobs_done.fetch_add(1, std::memory_order_relaxed);
             std::lock_guard guard(s->results_lock);
             s->results[number] = std::move(result);
         });
@@ -88,7 +92,10 @@ bool xenos_host_renderer::settle_hook(void *context, u64 job, u8 *ram, u64 ram_s
     } r{&self, job, ram, ram_size, false, {}};
     self.host(+[](void *p) {
         auto &q = *static_cast<request *>(p);
+        const auto from = std::chrono::steady_clock::now();
         q.self->worker->wait_for(q.job);
+        q.self->wait_ns.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now() - from).count()), std::memory_order_relaxed);
         job_result result;
         {
             std::lock_guard guard(q.self->results_lock);

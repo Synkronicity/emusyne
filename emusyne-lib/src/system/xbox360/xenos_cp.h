@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <atomic>
 #include <cstddef>
 
 #include <memory>
@@ -40,6 +41,11 @@ struct core {
     std::array<u32, REG::REGISTER_COUNT> file{};
     // The host renderer (xenos_draw.h), filled by its attach. With none, draws are reported, not drawn.
     renderer_port renderer;
+    // For a frontend's metrics, read from its own thread: draws and resolves recorded, and the
+    // resolves into the surface the display shows (front_address, its 4 KB-aligned base, set by the
+    // machine at each frame's scan-out): the guest's frames, as its Present lands there.
+    std::atomic<u64> draws_done{0}, resolves_done{0}, front_resolves{0};
+    std::atomic<u32> front_address{0};
 
     void reset();
     // The CP's own registers through BAR0 (index = offset / 4): true where it took the access,

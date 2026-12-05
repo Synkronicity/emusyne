@@ -569,8 +569,10 @@ bool core::free_turn(PPC::core &c) {
     ++park_stats[t].ran;
     free_seq[t].fetch_add(1, std::memory_order_acq_rel);
     free_where[t].store(2, std::memory_order_relaxed);
+    const u64 run_from = host_clock.counter();
     if (ci_enabled) ci.run(c, FREE_CHUNK);
     else c.run(FREE_CHUNK);
+    perf_run_ticks[t].fetch_add(host_clock.counter() - run_from, std::memory_order_relaxed);
     free_seq[t].fetch_add(1, std::memory_order_release);
     // A stop is the machine thread's to report: at once, not at its next event.
     if (c.stopped && t) free_wake(0);
@@ -825,6 +827,9 @@ void core::run_free(u64 budget) {
         if (debug) free_debug(end);
     }
     tls_cpu = nullptr;
+    if (const u64 clock = rt_machine_at(host_clock.counter()); clock > machine_cycles)
+        perf_late_cycles.store(clock - machine_cycles, std::memory_order_relaxed);
+    else perf_late_cycles.store(0, std::memory_order_relaxed);
     if (stopped_thread()) free_stop();
 }
 
@@ -1193,6 +1198,8 @@ void core::run_cpu(u64 budget) {
     if (real_time) {
         rt_suspend_counter = host_clock.counter();
         rt_suspended = true;
+        const u64 clock = rt_machine_at(rt_suspend_counter);
+        perf_late_cycles.store(clock > machine_cycles ? clock - machine_cycles : 0, std::memory_order_relaxed);
     }
     if (PPC::core *c = stopped_thread(); c && !stop_reported) {
         running = c;
@@ -1485,14 +1492,13 @@ void core::apply_guest_patches() {
 // divided by 4 in bits 0-5; 1888's 0x80000496, vector 0x58 at thread 2, its handler 0x8009DAC0).
 bool core::graphics_interrupt(char *why, size_t why_size) {
     u32 route = 0;
-    if (!xenos_bridge.peek(0x104004c, route)) {
-        std::snprintf(why, why_size, "Xenos: the graphics interrupt raised but its routing never written (+0x104004C)");
-        return false;
-    }
+    // Not yet written, the routing reads as power-on 0 (inferred), its enable off.
+    xenos_bridge.peek(0x104004c, route);
     if (!(route >> 31)) {
         // The routing's enable (bit 31) off: the interrupt goes nowhere. Free running, the kernel's
-        // routing write and a vertical blank can meet; taking turns, they never did.
-        report_unmodelled("xbox360 Xenos", "the graphics interrupt raised while its routing (+0x104004C) is disabled: dropped (inferred: bit 31 its enable)");
+        // mask and routing writes and a vertical blank can meet in any order; taking turns, they
+        // never did.
+        report_unmodelled("xbox360 Xenos", "the graphics interrupt raised while its routing (+0x104004C) is disabled or not yet written: dropped (inferred: bit 31 its enable, 0 at power-on)");
         return true;
     }
     interrupt_wakes(iic.raise(static_cast<u8>((route & 0x3f) << 2), (route >> 8) & 0x3f));
@@ -1634,6 +1640,11 @@ void core::scan_out() {
     const u32 out_w = display.cur_output_width, out_h = display.cur_output_height;
     for (u32 y = 0; y < out_h; ++y) std::fill_n(out + static_cast<size_t>(y) * MAX_PICTURE_WIDTH, out_w, 0xff000000u);
     if (!shown) return;
+    xenos_gpu.cp.front_address.store(s.address & 0x1ffff000u, std::memory_order_relaxed);
+    if (s.address != perf_scan_address) {
+        perf_scan_address = s.address;
+        perf_flips.fetch_add(1, std::memory_order_relaxed);
+    }
     if ((s.control & 3) != 2) {
         report_unmodelled("xbox360 Xenos GPU", "the scan-out's surface depth (D1GRPH_CONTROL bits 0-1) not 32 bits: not drawn", s.control);
         return;

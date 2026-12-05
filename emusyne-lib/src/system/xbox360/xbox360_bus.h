@@ -167,6 +167,12 @@ struct core final : jsm_system {
     // XBOX360_NO_KICKS=1: a running thread takes an interrupt at its chunk's end, not kicked.
     bool kicks_off{};
     std::atomic<u64> free_kicks{0};
+    // For a frontend's metrics, read from its own thread: each thread's host time running its chunks
+    // (host counter ticks; free running), the scan-out surface's changes (a guest's flips), and how
+    // far machine time was behind the clock at the latest frame's end (machine cycles).
+    std::array<std::atomic<u64>, THREADS> perf_run_ticks{};
+    std::atomic<u64> perf_flips{0}, perf_late_cycles{0};
+    u32 perf_scan_address{};
     std::array<bool, THREADS> free_parked{};
     bool free_ready() const;
     u64 live_time_base(PPC::core &c);

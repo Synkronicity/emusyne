@@ -634,7 +634,12 @@ static void take_kick(hv_vcpu_t &cpu, unsigned index) {
     vcpu_signals &s = signals[index];
     uint64_t pc{};
     hv_vcpu_get_reg(cpu, HV_REG_PC, &pc);
-    if (in_exception_stub(pc)) {
+    // Guest code stopped inside the runtime's lock (a guard page armed or disarmed from guest code)
+    // holds it as this thread: the handler's own guard would nest into it unseen by the guest's,
+    // whose depth it races. Likewise later.
+    const bool in_runtime_lock =
+        vcpu_count > 1 && runtime_lock.owner.load(std::memory_order_acquire) == reinterpret_cast<uintptr_t>(pthread_self());
+    if (in_runtime_lock || in_exception_stub(pc)) {
         if (!s.rekick_queued.exchange(true)) {
             ++kick_retries;
             dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_USEC),

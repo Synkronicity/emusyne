@@ -243,6 +243,8 @@ struct imgui_emusyne_app {
     // The performance line under the display (the Xbox's, for now): host and guest frame rates, speed,
     // and each emulated frame's CPU and GPU time.
     void update_perf_line();
+    void update_perf_line_others();
+    void update_perf_line_x360();
     void tick_perf_log(const ImGuiIO &io);
     [[nodiscard]] std::string perf_log_file() const;
     void open_perf_log_folder() const;
