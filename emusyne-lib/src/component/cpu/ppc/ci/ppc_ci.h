@@ -327,6 +327,7 @@ struct engine {
     // A block run once as the CI's (a guard stopped its native code).
     void run_ci_once(core &c, run_state &rs, block *b);
     u64 step(core &c, run_state &rs);
+    void finish_slice(core &c, run_state &rs);
 };
 
 } // namespace PPC::ci

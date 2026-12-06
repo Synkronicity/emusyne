@@ -1034,6 +1034,20 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
     return raw;
 }
 
+// A block that does not fit the slice: the interpreter finishes the slice exactly. Free running,
+// where counts need not be exact, the slice just ends there (the block's pc stored, nothing of it
+// run): the interpreter, a tenth of the CI's speed, ran ~2M instructions a second of the idle
+// loop's otherwise, whose block charges 256 times its count.
+void engine::finish_slice(core &c, run_state &rs) {
+    if (free_running) {
+        rs.budget = 0;
+        return;
+    }
+    const u64 n = c.run(static_cast<u64>(rs.budget));
+    stats.interpreted += n;
+    rs.budget -= static_cast<i64>(n);
+}
+
 u64 engine::step(core &c, run_state &rs) {
     const u64 n = c.run(1);
     rs.budget -= static_cast<i64>(n);
@@ -1343,9 +1357,7 @@ void engine::run_ci_once(core &c, run_state &rs, block *b) {
     stats.chain_instructions += r;
     if (rs.exit == exit_kind::budget) {
         ++stats.budget_exits;
-        const u64 n = c.run(static_cast<u64>(rs.budget));
-        stats.interpreted += n;
-        rs.budget -= static_cast<i64>(n);
+        finish_slice(c, rs);
     } else if ((rs.exit == exit_kind::interp || rs.exit == exit_kind::pc64) && rs.budget > 0) {
         step(c, rs);
     }
@@ -1729,9 +1741,7 @@ u64 engine::run(core &c, u64 budget) {
                     stats.chain_instructions += r;
                     if (rs.exit == exit_kind::budget) {
                         ++stats.budget_exits;
-                        const u64 n = c.run(static_cast<u64>(rs.budget));
-                        stats.interpreted += n;
-                        rs.budget -= static_cast<i64>(n);
+                        finish_slice(c, rs);
                     } else if ((rs.exit == exit_kind::interp || rs.exit == exit_kind::pc64) && rs.budget > 0) {
                         if (!step(c, rs)) return budget - static_cast<u64>(rs.budget);
                     }
@@ -1739,11 +1749,8 @@ u64 engine::run(core &c, u64 budget) {
                 break;
             }
             case exit_kind::budget: {
-                // The block does not fit the slice: the interpreter finishes it exactly.
                 ++stats.budget_exits;
-                const u64 n = c.run(static_cast<u64>(rs.budget));
-                stats.interpreted += n;
-                rs.budget -= static_cast<i64>(n);
+                finish_slice(c, rs);
                 break;
             }
             // The instruction the chain stopped at runs in the interpreter, if the slice has room
@@ -2119,6 +2126,19 @@ void engine::print_stats() const {
     for (size_t i = 0; i < top.size() && i < 16; ++i)
         std::fprintf(stderr, " %08llx/%08x/%u/%llu", static_cast<unsigned long long>(top[i]->ea), top[i]->physical, top[i]->n,
                      static_cast<unsigned long long>(top[i]->executions));
+    std::fprintf(stderr, "\n");
+    // What native code calls C for, by its blocks' entries (a loop's rounds not counted).
+    std::map<std::string, u64> called;
+    for (const auto &[code, nb] : by_code)
+        for (u32 op : nb->calls) {
+            const op_entry *e = decode(op);
+            called[e ? e->name : "(unknown)"] += nb->executions;
+        }
+    std::vector<std::pair<std::string, u64>> calls(called.begin(), called.end());
+    std::sort(calls.begin(), calls.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+    std::fprintf(stderr, "[ppc-jit census] native code's calls to C, by its blocks' entries:");
+    for (size_t i = 0; i < calls.size() && i < 24; ++i)
+        std::fprintf(stderr, " %s %llu", calls[i].first.c_str(), static_cast<unsigned long long>(calls[i].second));
     std::fprintf(stderr, "\n");
     std::fprintf(stderr, "[ppc-jit census] native code ended before, by executions:");
     for (size_t i = 0; i < hot.size() && i < 24; ++i)

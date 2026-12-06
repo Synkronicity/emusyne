@@ -139,6 +139,9 @@ struct native_block {
     bool guarded{};
     bool free_layout{};
     std::vector<site> sites;
+    // The instructions it calls C for (a device's access, a VMX op without an inline form), for the
+    // census: what keeps native code calling out.
+    std::vector<u32> calls;
     // Hard links (rule 6): each static exit to a block in its own page, a `b` slot (an instruction
     // index into the code) that branches to the dispatch after it until linked to the target's
     // native entry; the target's address and RAM offset.

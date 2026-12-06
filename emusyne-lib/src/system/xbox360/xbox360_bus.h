@@ -350,6 +350,21 @@ struct core final : jsm_system {
     bool ethernet_access(u32 offset, u32 io, u32 size, bool writing, u64 &value);
     AUDIO::core audio{};
     bool audio_irq{};
+    // The audio controller's own lock (rule 5): its position register, which the kernel polls (~660k
+    // reads a second at the dashboard), is read without the machine's lock (load_translated); every
+    // other entry takes it inside the machine's. A spin: a read is a few loads and stores. Its
+    // BAR0's I/O address once a locked access found it (0: not yet), cleared by any PCI
+    // configuration write.
+    mutable std::atomic<bool> audio_busy{};
+    struct audio_guard {
+        const core &c;
+        explicit audio_guard(const core &k) : c(k) {
+            while (c.audio_busy.exchange(true, std::memory_order_acquire))
+                while (c.audio_busy.load(std::memory_order_relaxed)) asm volatile("yield");
+        }
+        ~audio_guard() { c.audio_busy.store(false, std::memory_order_release); }
+    };
+    std::atomic<u32> audio_io{};
     AUDIO::memory audio_memory();
     // The host's audio, and an engine's frame to it (xbox360_memory.cpp).
     audio_output_ring *audio_ring{};

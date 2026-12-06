@@ -203,8 +203,12 @@ void core::reset() {
     pci.reset();
     xenos_bridge.reset();
     pci_bridge.reset();
-    audio.reset();
-    audio_irq = false;
+    {
+        const audio_guard held(*this);
+        audio.reset();
+        audio_irq = false;
+    }
+    audio_io.store(0, std::memory_order_relaxed);
     ethernet.reset();
     xma.reset();
     xmad.reset();
@@ -870,11 +874,18 @@ void core::free_stop() {
         std::vector<std::pair<u64, u64>> top;
         for (const auto &[at, n] : io_hist()) top.push_back({n, at});
         std::sort(top.rbegin(), top.rend());
-        std::fprintf(stderr, "[xbox360] device accesses by address:");
-        for (size_t i = 0; i < top.size() && i < 16; ++i)
-            std::fprintf(stderr, " %s%011llx %llu", (top[i].second & 1) ? "w" : "r", static_cast<unsigned long long>(top[i].second & ~1ull),
-                         static_cast<unsigned long long>(top[i].first));
-        std::fprintf(stderr, "\n");
+        // All of them, then those that took the machine's lock (marked with bit 60).
+        for (const bool locked : {false, true}) {
+            std::fprintf(stderr, "[xbox360] device accesses by address%s:", locked ? ", under the machine's lock" : "");
+            size_t shown = 0;
+            for (size_t i = 0; i < top.size() && shown < 16; ++i) {
+                if (((top[i].second >> 60) & 1) != locked) continue;
+                ++shown;
+                std::fprintf(stderr, " %s%011llx %llu", (top[i].second & 1) ? "w" : "r",
+                             static_cast<unsigned long long>(top[i].second & ~1ull & ~(1ull << 60)), static_cast<unsigned long long>(top[i].first));
+            }
+            std::fprintf(stderr, "\n");
+        }
     }
     // Each thread's host time running its chunks, its chunks, and the turns it was found parked.
     for (u32 t = 0; t < THREADS; ++t)
@@ -1406,8 +1417,11 @@ bool core::advance_machine(u64 step) {
         ohci_frames();
         // The XMA decoder's running contexts served, then the audio engines play on.
         if (u32 contexts; xma.peek(0x0, contexts)) xmad.service(ram, RAM_SIZE, contexts, machine_cycles);
-        audio.advance(machine_cycles, audio_memory());
-        audio_interrupt();
+        {
+            const audio_guard held(*this);
+            audio.advance(machine_cycles, audio_memory());
+            audio_interrupt();
+        }
         apply_guest_patches();
         // A command processor ring held by a WAIT_REG_MEM tries again (and the display's events).
         char why[200];

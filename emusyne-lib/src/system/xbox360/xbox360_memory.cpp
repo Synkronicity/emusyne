@@ -1,3 +1,4 @@
+#include <optional>
 #include <atomic>
 #include <bit>
 #include <cstdio>
@@ -441,6 +442,13 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
         return false;
     }
     bool ok;
+    // The audio controller's: its own lock too (its reads take only that: load_translated), and its
+    // BAR0 noted for them.
+    std::optional<audio_guard> audio_held;
+    if (device == audio_bar) {
+        if (bar == 0) audio_io.store(io - offset, std::memory_order_release);
+        audio_held.emplace(*this);
+    }
     if (device == flash_bar) {
         sfcx.flash = &nand_physical;
         sfcx.window = &nand;
@@ -583,6 +591,7 @@ bool core::io_write(u32 io, u32 size, u64 value_in) {
     u64 value = value_in;
     char why[200];
     if (io >= PCI::CONFIG_BASE && io < PCI::CONFIG_END) {
+        audio_io.store(0, std::memory_order_release); // a BAR may move: found again by a locked access
         if (size > 4 ||
             !pci.config_write(io - PCI::CONFIG_BASE, size, static_cast<u32>(swap_lanes(value, size)), why, sizeof why)) {
             cpu().stop("%s", size > 4 ? "a configuration write wider than a dword" : why);
@@ -713,7 +722,24 @@ u64 core::load_translated(u64 ea, u32 size, access a, const translation &t) {
     // The interrupt controller's registers: its own lock, not the machine's (a read wakes nobody).
     if (t.physical >= IIC::BASE && t.physical < IIC::BASE + IIC::END && !iic_machine_locked)
         if (u64 v{}; iic_access(t.physical, size, false, v)) return v;
+    // The audio controller's registers: its own lock (a read plays the engines up to now and raises
+    // nothing, as the locked path's does), not the machine's.
+    if (u32 io{}; size == 4 && !(t.physical & 3) && io_window(t.physical, 4, io)) {
+        if (const u32 base = audio_io.load(std::memory_order_acquire); base && io - base < 0x20) {
+            char why[8];
+            u32 reg{};
+            bool ok;
+            {
+                const audio_guard held(*this);
+                ok = audio.read(io - base, reg, std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire), audio_memory(),
+                                why, sizeof why);
+            }
+            if (ok) return swap_lanes(reg, 4);
+            // Refused: the locked path below stops the machine with its reason.
+        }
+    }
     const machine_guard guard(*this);
+    io_hist_note(t.physical | 1ull << 60, false); // XBOX360_IO_HIST: those taking the machine's lock, marked
     const u64 physical = t.physical;
     if (physical >= ROM_BASE && physical < ROM_BASE + ROM_WINDOW) {
         cpu().stop("read of %u bytes at %016llx: boot ROM +0x%llx, %s", size, static_cast<unsigned long long>(ea),
@@ -832,6 +858,7 @@ void core::write_translated(u64 ea, u32 size, u64 value, const translation &t) {
         !iic_machine_locked)
         if (u64 v = value; iic_access(t.physical, size, true, v)) return;
     const machine_guard guard(*this);
+    io_hist_note(t.physical | 1ull << 60, true); // XBOX360_IO_HIST: those taking the machine's lock, marked
     const u64 physical = t.physical;
     if (physical >= ROM_BASE && physical < ROM_BASE + ROM_WINDOW) {
         cpu().stop("write of %u bytes (%016llx) at %016llx: boot ROM +0x%llx, which is read-only", size,

@@ -132,6 +132,7 @@ struct compiler {
     // the handler knows one), their registers' map a site.
     bool free{};
     bool went_round{};
+    std::vector<u32> calls;
     // The trace being compiled: the segment under way; whether another follows the current one
     // and where it starts; whether the current one's branch to the trace's start is a native loop
     // (its label: the trace's entry, past its charge); the back edges' charges and guard stores
@@ -450,6 +451,7 @@ struct compiler {
         // x30 (the run loop's return) kept over the call; sp stays 16-aligned.
         a.sub_imm(SP, SP, 16);
         a.str_off(30, SP, 0, 8);
+        calls.push_back(op);
         a.mov(0, CPU);
         a.mov(1, RS);
         a.mov_imm(2, io_shape(op, {k.size, k.sign, k.rev, k.store, k.ds, k.indexed, k.update}, sf));
@@ -2670,6 +2672,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         a.str_off(T0, SP, 8, 8);
         a.and_imm(T1, T0, ~(3ull << 22));
         a.msr_fpcr(T1);
+        calls.push_back(op);
         a.mov(0, CPU);
         a.mov_imm(1, op);
         a.mov_imm(D0, reinterpret_cast<u64>(e->exec));
@@ -3008,6 +3011,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     b->free_layout = free_layout;
     b->sites = std::move(c.sites);
     b->links = std::move(c.links);
+    b->calls = std::move(c.calls);
     const size_t bytes = 16 + a.w.size() * 4;
     u8 *mem;
     {
