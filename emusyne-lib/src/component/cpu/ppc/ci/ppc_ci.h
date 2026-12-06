@@ -210,6 +210,7 @@ struct engine {
     // an address above 4 GB). Maps a RAM page and returns true, so the access retries; leaves the
     // chain at the instruction (it then runs in the interpreter) where the access is anything else;
     // false where the host pc is not a CI access site.
+    bool demote(core &c, u32 at_physical, u32 word, u32 linear, bool write, bool outside);
     bool window_fault(u32 linear, bool write, bool outside, const u64 *gprs, u64 pc);
 
     // Threaded mode (the machine's threads on host threads of their own): building, publishing and

@@ -1202,7 +1202,12 @@ void core::setup_ci() {
         return true;
     };
     m.device = [](void *opaque, PPC::core &, u64 ea, bool write) {
-        return static_cast<core *>(opaque)->translate(ea, write ? access::write : access::read).what == translation::kind::other;
+        const translation t = static_cast<core *>(opaque)->translate(ea, write ? access::write : access::read);
+        // XBOX360_DEMOTE_TRACE=1: what the access reached, for the CI's line after it.
+        static const bool trace = test_env("XBOX360_DEMOTE_TRACE") != nullptr;
+        if (trace && t.what == translation::kind::other)
+            std::fprintf(stderr, "[demote] %016llx reaches physical %016llx\n", static_cast<unsigned long long>(ea), static_cast<unsigned long long>(t.physical));
+        return t.what == translation::kind::other;
     };
     m.map = [](void *, u32 linear, u32 physical, bool write) { return PPC::host_mmu::map_page(linear, physical, write); };
     m.invalidate_code = [](void *, u32 page) { PPC::host_mmu::invalidate_code(page); };

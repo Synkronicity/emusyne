@@ -664,6 +664,18 @@ template<bool SF> handler pick_bc_modes(u32 bo, u32 kind, bool lk) {
 }
 
 // The cell for op at cia, or false where this CI has none (the interpreter runs it).
+// Whether an instruction can be an I/O cell: a plain integer load or store (access_of's), where the
+// CI's fast accesses are on. Only these are demoted (engine::demote) or built as I/O cells: an I/O
+// flag on anything else (an FP, VMX or cache instruction that reached a device, or another
+// instruction now at that physical address) would have its extension slot taken from the next
+// instruction's cell, whose operands build then overwrote with a refund (CoD2's script compile
+// error, 2026-12-06).
+bool io_capable(u32 op) {
+    const op_entry *e = decode(op);
+    access_kind k;
+    return e && fault_map::available && access_of(e->name, k);
+}
+
 bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false) {
     const op_entry *e = decode(op);
     if (!e) return false;
@@ -938,7 +950,17 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
         }
         const u32 op = load_be32(ram + physical + offset);
         built b;
-        const bool io = io_instructions.contains(physical + offset);
+        const bool flagged = io_instructions.contains(physical + offset), io = flagged && io_capable(op);
+        if (flagged && !io) {
+            // XBOX360_DEMOTE_TRACE=1: a flag left on an instruction that cannot be an I/O cell.
+            static const bool trace = std::getenv("XBOX360_DEMOTE_TRACE") != nullptr;
+            static std::unordered_set<u32> said;
+            if (trace && said.insert(physical + offset).second) {
+                const op_entry *e = decode(op);
+                std::fprintf(stderr, "[demote] flag on %08x ignored: %08x %s at %08llx\n", physical + offset, op, e ? e->name : "?",
+                             static_cast<unsigned long long>(at));
+            }
+        }
         if ((io && !(m.io_read && m.io_write)) || !specialise(op, at, sf, b, io)) {
             cell exit{&h_interp, {}};
             exit.p.exit.next = static_cast<u32>(at);
@@ -990,7 +1012,7 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
             if (k && ((physical + offset) & 0xfff) == 0) break;
             const u32 op = load_be32(ram + physical + offset);
             jit_words.push_back(op);
-            jit_io.push_back(io_instructions.contains(physical + offset));
+            jit_io.push_back(io_instructions.contains(physical + offset) && io_capable(op));
             const u32 primary = op >> 26;
             if (primary == 18 || primary == 16 || (primary == 19 && (((op >> 1) & 0x3ff) == 16 || ((op >> 1) & 0x3ff) == 528)))
                 break;
@@ -1454,7 +1476,7 @@ jit::trace engine::build_trace(core &c, const block &b) {
             if (total >= 384 || (cia != start && seen.count(cia)) || (cia == start && total)) break;
             if (cia != start && charged(cia)) break; // the CI's: the trace ends before it
             const u32 word = (u32(ram[at]) << 24) | (u32(ram[at + 1]) << 16) | (u32(ram[at + 2]) << 8) | ram[at + 3];
-            const bool io = io_instructions.count(at) != 0;
+            const bool io = io_instructions.count(at) != 0 && io_capable(word);
             seg.words.push_back(word);
             seg.io.push_back(io);
             if (io && m.native_io && free_layouts())
@@ -1964,6 +1986,23 @@ static bool slow_demote() {
     static const bool on = std::getenv("XBOX360_SLOW_DEMOTE") != nullptr;
     return on;
 }
+// XBOX360_DEMOTE_TRACE=1: each instruction demoted to an I/O cell printed (where, what, the address).
+static void demote_trace(const char *by, u32 at_physical, u32 word, u64 pc, u32 linear, bool write) {
+    static const bool on = std::getenv("XBOX360_DEMOTE_TRACE") != nullptr;
+    if (!on) return;
+    const op_entry *e = decode(word);
+    std::fprintf(stderr, "[demote] %s: pc %08llx (physical %08x) %08x %s, %s %08x\n", by, static_cast<unsigned long long>(pc), at_physical,
+                 word, e ? e->name : "?", write ? "write" : "read", linear);
+}
+
+// Whether a slow access's instruction becomes an I/O cell: only an instruction that can be one
+// (io_capable; anything else is the interpreter's at each slow access); a device's at once (rule 3);
+// an address the window cannot hold after four. A guest page fault is neither.
+bool engine::demote(core &c, u32 at_physical, u32 word, u32 linear, bool write, bool outside) {
+    if (!io_capable(word)) return false;
+    if (outside || slow_demote()) return ++slow_counts[at_physical] == 4;
+    return m.device && m.device(m.opaque, c, linear, write);
+}
 
 bool engine::window_fault(u32 linear, bool write, bool outside, const u64 *gprs, u64 pc) {
     fault_map::identity who;
@@ -2013,9 +2052,9 @@ bool engine::window_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     c.regs.pc = b->sf ? b->ea + 4ull * instruction : zext32(b->ea + 4ull * instruction);
     // A device's access (rule 3): its block is rebuilt, at the loop, with an I/O cell there, at
     // once; an address the window cannot hold, after a few. A guest page fault is neither.
-    if (const u32 at_physical = b->physical + 4 * instruction;
-        (outside || slow_demote()) ? ++slow_counts[at_physical] == 4 : (m.device && m.device(m.opaque, c, linear, write))) {
+    if (const u32 at_physical = b->physical + 4 * instruction; demote(c, at_physical, b->words[instruction], linear, write, outside)) {
         io_instructions.insert(at_physical);
+        demote_trace("CI", at_physical, b->words[instruction], c.regs.pc, linear, write);
         if (!outside) note_io_spec(c, at_physical, b->words[instruction], b->sf);
         rebuild_page = at_physical >> 12;
     }
@@ -2077,10 +2116,11 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     c.regs.pc = nb->sf ? sg.ea + 4ull * instruction : zext32(sg.ea + 4ull * instruction);
     // A device's access: its block is rebuilt with it as an I/O cell at once (as the CI's above).
     if (const u32 at_physical = sg.physical + 4 * instruction;
-        (outside || slow_demote()) ? ++slow_counts[at_physical] == 4 : (m.device && m.device(m.opaque, c, linear, write))) {
+        demote(c, at_physical, m.ram(m.opaque) ? load_be32(m.ram(m.opaque) + at_physical) : 0, linear, write, outside)) {
         io_instructions.insert(at_physical);
         if (const u8 *ram = m.ram(m.opaque); ram && !outside) {
             const u8 *w = ram + at_physical;
+            demote_trace("JIT", at_physical, (u32(w[0]) << 24) | (u32(w[1]) << 16) | (u32(w[2]) << 8) | w[3], c.regs.pc, linear, write);
             note_io_spec(c, at_physical, (u32(w[0]) << 24) | (u32(w[1]) << 16) | (u32(w[2]) << 8) | w[3], nb->sf);
         }
         rebuild_page = at_physical >> 12;
