@@ -108,11 +108,19 @@ enum guard : u8 { G_EVENT = 0, G_FP = 1, G_VEC = 2, G_FP_VEC = 3 };
 // let a pending interrupt through takes the machine's path instead.
 // A run of `count` such registers (each thread's task priority: one block a thread) lies at `ea` +
 // i * `ea_stride`, their words at `word` + i * `word_stride` (`check` likewise): native code takes
-// the one the address falls on exactly.
+// the one the address falls on exactly. A task priority's write that lets a pending interrupt
+// through is still done natively: the thread's word at `signal` (+ i * 4: the controller's version,
+// which tells the loop to look again) incremented, and native code leaves for the loop to take it.
 struct io_spec {
-    enum kind_t : u8 { NONE, READ, PRIORITY } kind{NONE};
+    // READ: the word read. PRIORITY: an interrupt controller's task priority written (`check` its
+    // pending vectors, a doubleword: pending, then those not yet deliverable; `signal` its version),
+    // with `tally` an end of interrupt too (one fewer in service). ACK: an acknowledge read (the
+    // highest pending vector above the priority leaves pending, one more in service). EOI: an end of
+    // interrupt without a priority. `word` the task priority for all three; `check` and `tally` in
+    // the same block.
+    enum kind_t : u8 { NONE, READ, PRIORITY, ACK, EOI } kind{NONE};
     u64 ea{};
-    const void *word{}, *check{};
+    const void *word{}, *check{}, *signal{}, *tally{};
     u32 count{1}, ea_stride{}, word_stride{};
 };
 struct trace_segment {

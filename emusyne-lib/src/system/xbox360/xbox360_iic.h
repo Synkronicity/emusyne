@@ -25,7 +25,10 @@ struct thread_block {
     u64 logical_id{};    // +0x00: this thread's bit in IPI masks
     u64 task_priority{}; // +0x08: native code reads and writes it too (jit::io_spec), so atomically
     u64 spurious{};      // +0x70: the vector an acknowledge with nothing pending returns
-    u32 pending{};       // a bit per vector (vector >> 2); with `fresh` after it, one doubleword (io_spec's check)
+    // A bit per vector (vector >> 2); with `fresh` after it, one doubleword (io_spec's check). Native
+    // code clears its own thread's bits without the controller's lock (an acknowledge), so every
+    // change to it is atomic (set_pending, clear_pending).
+    u32 pending{};
     // Vectors another thread's IPI made pending in the round now running: not deliverable until the
     // next round (new_round). A real IPI takes time to reach its target while its sender runs on;
     // here threads take turns, and without this a target later in the same round could take the
@@ -34,8 +37,8 @@ struct thread_block {
     // thread's first instructions read (0x800F4144, by 0x80050EDC); the thread run first read 0
     // and the kernel bugchecked 0x1E at 0x80062F18.
     u32 fresh{};
-    // Vectors acknowledged and not yet ended, most recent last.
-    std::array<u8, 32> in_service{};
+    // How many acknowledged and not yet ended (only counted: nothing asks which). The thread's own:
+    // its native acknowledges and ends of interrupt keep it without the lock.
     u32 in_service_count{};
     // Which of the registers have been written since power-on.
     bool id_written{}, priority_written{}, spurious_written{};
@@ -46,6 +49,9 @@ inline u64 priority(const thread_block &b) {
     return std::atomic_ref<u64>(const_cast<u64 &>(b.task_priority)).load(std::memory_order_acquire);
 }
 inline void set_priority(thread_block &b, u64 v) { std::atomic_ref<u64>(b.task_priority).store(v, std::memory_order_release); }
+inline u32 pending(const thread_block &b) { return std::atomic_ref<u32>(const_cast<u32 &>(b.pending)).load(std::memory_order_acquire); }
+inline void set_pending(thread_block &b, u32 bits) { std::atomic_ref<u32>(b.pending).fetch_or(bits, std::memory_order_acq_rel); }
+inline void clear_pending(thread_block &b, u32 bits) { std::atomic_ref<u32>(b.pending).fetch_and(~bits, std::memory_order_acq_rel); }
 
 static_assert(offsetof(thread_block, fresh) == offsetof(thread_block, pending) + 4 && offsetof(thread_block, pending) % 8 == 0,
               "pending and fresh: one aligned doubleword (native code reads them so)");

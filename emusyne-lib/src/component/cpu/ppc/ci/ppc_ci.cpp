@@ -1317,9 +1317,9 @@ void engine::note_io_spec(core &c, u32 at_physical, u32 op, bool sf) {
     jit::io_spec s;
     if (!m.native_io(m.opaque, c, ea, k.size, k.store, s)) return; // not a register it keeps
     io_sites[at_physical] = {ea, k.size, k.store};
-    // Every address of the run, for io_specs_stale.
+    // Every page of the run, for io_specs_stale (a thread's registers at the controller share one).
     for (u32 r = 0; r < s.count; ++r) {
-        const u64 at = s.ea + u64{r} * s.ea_stride;
+        const u64 at = (s.ea + u64{r} * s.ea_stride) & ~0xfffull;
         const u32 n = spec_ea_count.load(std::memory_order_relaxed);
         bool known = false;
         for (u32 i = 0; i < n && i < spec_eas.size(); ++i) known |= spec_eas[i].load(std::memory_order_relaxed) == at;

@@ -156,6 +156,10 @@ struct buffer {
     // Load-acquire and store-release (another core's stores seen in order, ours seen by it so).
     void ldar(u32 rt, u32 rn, bool x = true) { put((x ? 0xC8DFFC00u : 0x88DFFC00u) | rn << 5 | rt); }
     void stlr(u32 rt, u32 rn, bool x = true) { put((x ? 0xC89FFC00u : 0x889FFC00u) | rn << 5 | rt); }
+    // [xn] += ws, one atomic word (LSE), nothing returned.
+    void stadd_w(u32 rs, u32 rn) { put(0xB8200000u | rs << 16 | rn << 5 | 31u); }
+    // [xn] &= ~ws, one atomic word (LSE, release), nothing returned.
+    void stclrl_w(u32 rs, u32 rn) { put(0xB8601000u | rs << 16 | rn << 5 | 31u); }
     void rev64(u32 rd, u32 rn) { put(0xDAC00C00u | rn << 5 | rd); }
     void rev32(u32 rd, u32 rn) { put(0x5AC00800u | rn << 5 | rd); }
     void rev16(u32 rd, u32 rn) { put(0x5AC00400u | rn << 5 | rd); }

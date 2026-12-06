@@ -10,7 +10,7 @@ u8 core::deliverable(u32 t) const {
 
 u8 core::deliverable_held(u32 t) const {
     const thread_block &b = blocks[t];
-    const u32 ready = b.pending & ~b.fresh;
+    const u32 ready = pending(b) & ~b.fresh;
     for (u32 v = 31; v > 0; --v)
         if ((ready >> v) & 1) return (v << 2) > (priority(b) & 0xff) ? static_cast<u8>(v << 2) : VECTOR_NONE;
     return VECTOR_NONE;
@@ -33,7 +33,7 @@ u32 core::raise_held(u8 vector, u32 mask) {
     u32 targets = 0;
     for (u32 t = 0; t < THREADS; ++t)
         if (blocks[t].logical_id & mask) {
-            blocks[t].pending |= 1u << (vector >> 2);
+            set_pending(blocks[t], 1u << (vector >> 2));
             targets |= 1u << t;
             touched(t);
         }
@@ -76,9 +76,9 @@ bool core::read(u32 offset, u32 size, u64 &value, const char *&why) {
             // 0x7C is also a vector a chip source can be routed to: the 4532 hypervisor wakes thread 0
             // with it after a clock change (HV+0x63BC routes source 2 to 0x7C with its priority at
             // 0x78) and acknowledges it here. Taken like any other where pending above the priority.
-            if (v == VECTOR_NONE && ((b.pending >> 31) & 1) && VECTOR_NONE > (priority(b) & 0xff)) {
-                b.pending &= ~(1u << 31);
-                if (b.in_service_count < b.in_service.size()) b.in_service[b.in_service_count++] = VECTOR_NONE;
+            if (v == VECTOR_NONE && ((pending(b) >> 31) & 1) && VECTOR_NONE > (priority(b) & 0xff)) {
+                clear_pending(b, 1u << 31);
+                ++b.in_service_count;
                 value = VECTOR_NONE;
                 return true;
             }
@@ -86,8 +86,8 @@ bool core::read(u32 offset, u32 size, u64 &value, const char *&why) {
                 value = VECTOR_NONE;
                 return true;
             }
-            b.pending &= ~(1u << (v >> 2));
-            if (b.in_service_count < b.in_service.size()) b.in_service[b.in_service_count++] = v;
+            clear_pending(b, 1u << (v >> 2));
+            ++b.in_service_count;
             value = v;
             return true;
         }

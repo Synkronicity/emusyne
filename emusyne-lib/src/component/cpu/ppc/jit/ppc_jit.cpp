@@ -460,8 +460,16 @@ struct compiler {
         // write would let a pending interrupt through, the machine's path below.
         u32 spec_done = ~0u;
         const io_spec spec = cur_spec;
-        if (free && spec.kind != io_spec::NONE && (spec.kind == io_spec::READ ? !k.store : (k.store && !k.rev && k.size == 8)) &&
-            (spec.count == 1 || std::has_single_bit(spec.ea_stride))) {
+        // The controller's other words by their offsets from the task priority's (one block).
+        const auto offset_of = [&](const void *p) { return p ? static_cast<i64>(static_cast<const u8 *>(p) - static_cast<const u8 *>(spec.word)) : -1; };
+        const i64 off_check = offset_of(spec.check), off_tally = offset_of(spec.tally);
+        const bool iic_ok = (spec.kind == io_spec::READ || (off_check >= 0 && off_check < 4096 && off_check % 8 == 0)) &&
+                            (!spec.tally || (off_tally >= 0 && off_tally < 4096 && off_tally % 4 == 0)) &&
+                            ((spec.kind != io_spec::ACK && spec.kind != io_spec::EOI) || spec.tally);
+        const bool shape_ok = spec.kind == io_spec::READ ? !k.store
+                              : spec.kind == io_spec::ACK ? !k.store && !k.rev && !k.sign && k.size == 8
+                                                          : k.store && !k.rev && k.size == 8;
+        if (free && spec.kind != io_spec::NONE && shape_ok && iic_ok && (spec.count == 1 || std::has_single_bit(spec.ea_stride))) {
             const u32 rb = f_rb(op);
             if (ra == 0 && !k.update) a.movz(T0, 0, 0);
             else a.ldr_off(T0, CPU, L.gpr + 8 * ra, 8);
@@ -485,6 +493,7 @@ struct compiler {
                 a.lsr_imm(T3, T1, static_cast<u32>(std::countr_zero(spec.ea_stride)));
                 a.and_imm(T4, T1, spec.ea_stride - 1);
                 other2 = a.cbnz(T4, 0, true); // not exactly on a register
+                a.mov(T1, T3); // the index, for the signal
                 a.mov_imm(T2, spec.word_stride);
                 a.mul(T3, T3, T2);
                 a.mov_imm(T2, reinterpret_cast<u64>(spec.word));
@@ -494,7 +503,15 @@ struct compiler {
                 other = a.b_cond(NE);
                 a.mov_imm(T2, reinterpret_cast<u64>(spec.word));
             }
-            u32 lets_through = ~0u;
+            u32 to_machine = ~0u;
+            // An end of interrupt: one fewer in service (the thread's own count, so plain); with none,
+            // the machine's path (it reports that).
+            const auto end_of_interrupt = [&] {
+                a.ldr_off(D0, T2, static_cast<u32>(off_tally), 4);
+                to_machine = a.cbz(D0, 0, false);
+                a.sub_imm(D0, D0, 1, false);
+                a.str_off(D0, T2, static_cast<u32>(off_tally), 4);
+            };
             if (spec.kind == io_spec::READ) {
                 a.ldar(T3, T2, k.size == 8);
                 if (k.rev) {
@@ -503,10 +520,44 @@ struct compiler {
                 }
                 if (k.sign && k.size == 4) a.sxtw(T3, T3);
                 a.str_off(T3, CPU, L.gpr + 8 * rd, 8);
+            } else if (spec.kind == io_spec::ACK) {
+                // The highest pending vector not fresh (bit 0 is none: no vector 0) above the task
+                // priority's low byte leaves pending (an atomic clear: other threads raise theirs at
+                // the same time, atomically), one more in service; else 0x7C. Nothing it changes can
+                // make a vector deliverable: the version stays.
+                a.add_imm(T4, T2, static_cast<u32>(off_check));
+                a.ldar(D1, T4);
+                a.lsr_imm(D0, D1, 32);
+                a.bic(D1, D1, D0, false);
+                a.and_imm(D1, D1, 0xfffffffeu, false);
+                a.movz(T3, 0x7c, 0);
+                const u32 none = a.cbz(D1, 0, false);
+                a.clz(D1, D1, false);
+                a.movz(D0, 31, 0, false);
+                a.sub(D1, D0, D1, false); // its bit
+                a.ldar(D0, T2);
+                a.and_imm(D0, D0, 0xff, false);
+                a.lsl_imm(T4, D1, 2, false); // the vector
+                a.cmp(T4, D0, false);
+                const u32 low = a.b_cond(LS);
+                a.mov(T3, T4);
+                a.movz(D0, 1, 0, false);
+                a.lslv(D0, D0, D1, false);
+                a.add_imm(T4, T2, static_cast<u32>(off_check));
+                a.stclrl_w(D0, T4);
+                a.ldr_off(D0, T2, static_cast<u32>(off_tally), 4);
+                a.add_imm(D0, D0, 1, false);
+                a.str_off(D0, T2, static_cast<u32>(off_tally), 4);
+                a.bind(none, a.pos());
+                a.bind(low, a.pos());
+                a.str_off(T3, CPU, L.gpr + 8 * rd, 8);
+            } else if (spec.kind == io_spec::EOI) {
+                end_of_interrupt();
             } else {
+                if (spec.tally) end_of_interrupt(); // +0x68: an end of interrupt that sets the priority
                 // The highest pending vector not fresh, above the new priority's low byte: let through.
                 a.ldr_off(T3, CPU, L.gpr + 8 * rd, 8);
-                a.add_imm(T4, T2, static_cast<u32>(static_cast<const u8 *>(spec.check) - static_cast<const u8 *>(spec.word)));
+                a.add_imm(T4, T2, static_cast<u32>(off_check));
                 a.ldar(D1, T4);
                 a.lsr_imm(D0, D1, 32);
                 a.bic(D1, D1, D0, false);
@@ -517,17 +568,40 @@ struct compiler {
                 a.lsl_imm(D1, D1, 2, false);
                 a.and_imm(D0, T3, 0xff, false);
                 a.cmp(D1, D0, false);
-                lets_through = a.b_cond(HI);
+                const u32 through = a.b_cond(HI);
                 a.bind(none, a.pos());
                 a.stlr(T3, T2);
+                if (k.update) a.str_off(T0, CPU, L.gpr + 8 * ra, 8);
+                ++specialized;
+                spec_done = a.b();
+                // An interrupt let through: the write, the thread's version incremented (so the loop
+                // looks at the controller again), and out after the instruction for the loop to take
+                // it (exit ee, as mtmsrd's), the registers already in memory.
+                a.bind(through, a.pos());
+                a.stlr(T3, T2);
+                if (k.update) a.str_off(T0, CPU, L.gpr + 8 * ra, 8);
+                a.mov_imm(D0, reinterpret_cast<u64>(spec.signal));
+                if (spec.count > 1) a.add(D0, D0, T1, true, 2);
+                a.movz(T4, 1, 0, false);
+                a.stadd_w(T4, D0);
+                a.mov_imm(T0, sf ? cia + 4 : ((cia + 4) & 0xffffffffull));
+                a.str_off(T0, CPU, L.pc, 8);
+                a.mov_imm(T0, L.exit_ee);
+                a.str_off(T0, RS, L.rs_exit, 1);
+                leave();
+                a.bind(other, a.pos());
+                if (other2 != ~0u) a.bind(other2, a.pos());
+                if (to_machine != ~0u) a.bind(to_machine, a.pos());
+                goto machine_path;
             }
             if (k.update) a.str_off(T0, CPU, L.gpr + 8 * ra, 8);
             ++specialized;
             spec_done = a.b();
             a.bind(other, a.pos());
             if (other2 != ~0u) a.bind(other2, a.pos());
-            if (lets_through != ~0u) a.bind(lets_through, a.pos());
+            if (to_machine != ~0u) a.bind(to_machine, a.pos());
         }
+    machine_path:
         // x30 (the run loop's return) kept over the call; sp stays 16-aligned.
         a.sub_imm(SP, SP, 16);
         a.str_off(30, SP, 0, 8);

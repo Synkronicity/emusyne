@@ -260,7 +260,7 @@ struct engine {
         }
         if (hit) specs_stale.store(true, std::memory_order_release);
     }
-    // The specialized cells' effective addresses (up to 16; past that, every change counts).
+    // The specialized cells' effective addresses' pages (up to 16; past that, every change counts).
     std::array<std::atomic<u64>, 16> spec_eas{};
     std::atomic<u32> spec_ea_count{};
     // The calling thread's state (the guard handler's and the kick's, outside the engine).

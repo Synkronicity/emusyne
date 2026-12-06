@@ -375,10 +375,12 @@ void core::audio_publish() {
     for (u32 e = 0; e < 2; ++e) std::atomic_ref<u64>(audio_pub[e]).store(swap_lanes(audio.position(e), 4), std::memory_order_release);
 }
 
-// The registers native code may do itself (jit::io_spec), free running: each thread's task priority
-// at the interrupt controller (+0x08 of its block, doublewords: the kernel's IRQL, read and written
-// millions of times a second), and the audio engines' positions (+0x4, words: the audio driver
-// polls them). Found by the access's translation now (thread c's); forgotten at any change.
+// The registers native code may do itself (jit::io_spec), free running: each thread's registers at
+// the interrupt controller that the kernel uses at every interrupt and IRQL change (doublewords: its
+// task priority, +0x08, read and written millions of times a second; the acknowledge, +0x50 read; the
+// end of interrupt, +0x60 and +0x68 written, the latter setting the priority too), and the audio
+// engines' positions (+0x4, words: the audio driver polls them). Found by the access's translation now
+// (thread c's); forgotten at any change.
 bool core::native_register(PPC::core &c, u64 ea, u32 size, bool store, PPC::jit::io_spec &s) {
     // XBOX360_NO_IO_SPECS=1: none; =iic or =audio: that one's not.
     static const char *off = std::getenv("XBOX360_NO_IO_SPECS");
@@ -391,25 +393,37 @@ bool core::native_register(PPC::core &c, u64 ea, u32 size, bool store, PPC::jit:
         return false;
     }
     const u64 physical = t.physical;
-    if (!no_iic && physical >= IIC::BASE && physical < IIC::BASE + THREADS * IIC::BLOCK && (physical - IIC::BASE) % IIC::BLOCK == 0x08 && size == 8) {
+    const u32 reg = static_cast<u32>((physical - IIC::BASE) % IIC::BLOCK);
+    using spec = PPC::jit::io_spec;
+    const spec::kind_t kind = physical < IIC::BASE || physical >= IIC::BASE + THREADS * IIC::BLOCK || size != 8 ? spec::NONE
+                              : reg == 0x08                  ? (store ? spec::PRIORITY : spec::READ)
+                              : reg == 0x50 && !store        ? spec::ACK
+                              : reg == 0x60 && store         ? spec::EOI
+                              : reg == 0x68 && store         ? spec::PRIORITY
+                                                             : spec::NONE;
+    if (!no_iic && kind != spec::NONE) {
         const u32 t0 = static_cast<u32>((physical - IIC::BASE) / IIC::BLOCK);
         auto &b = iic.blocks[t0];
-        s.kind = store ? PPC::jit::io_spec::PRIORITY : PPC::jit::io_spec::READ;
+        s.kind = kind;
         s.ea = ea;
         s.word = &b.task_priority;
         s.check = &b.pending; // pending, then fresh: one doubleword
+        s.signal = &iic.version[t0];
+        s.tally = reg >= 0x50 ? &b.in_service_count : nullptr;
         // The code is the threads' alike, each reaching its own block: where all six blocks lie at
         // addresses a block apart as they do in RAM (as the kernel maps them), the run of six.
         const u64 first = ea - u64{t0} * IIC::BLOCK;
         bool linear = ea >= u64{t0} * IIC::BLOCK;
         for (u32 i = 0; linear && i < THREADS; ++i) {
             const translation u = translate(first + u64{i} * IIC::BLOCK, store ? access::write : access::read);
-            linear = u.what != translation::kind::fault && u.what != translation::kind::ram && u.physical == IIC::BASE + u64{i} * IIC::BLOCK + 0x08;
+            linear = u.what != translation::kind::fault && u.what != translation::kind::ram && u.physical == IIC::BASE + u64{i} * IIC::BLOCK + reg;
         }
         if (linear) {
             s.ea = first;
             s.word = &iic.blocks[0].task_priority;
             s.check = &iic.blocks[0].pending;
+            s.signal = &iic.version[0];
+            s.tally = reg >= 0x50 ? &iic.blocks[0].in_service_count : nullptr;
             s.count = THREADS;
             s.ea_stride = IIC::BLOCK;
             s.word_stride = sizeof(IIC::thread_block);
