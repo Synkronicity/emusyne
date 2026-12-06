@@ -898,10 +898,12 @@ void core::write_translated(u64 ea, u32 size, u64 value, const translation &t) {
         return;
     }
     io_hist_note(t.physical, true);
-    // The interrupt controller's registers but its IPI register (whose wakes touch the threads'
-    // state): its own lock, not the machine's.
-    if (t.physical >= IIC::BASE && t.physical < IIC::BASE + IIC::END && ((t.physical - IIC::BASE) % IIC::BLOCK) != 0x10 &&
-        !iic_machine_locked)
+    // The interrupt controller's registers: its own lock, not the machine's. Its IPI register too
+    // free running, where a wake of a suspended thread raised without the machine's lock waits for
+    // the timeline's next step (interrupt_wakes); the fixed clock's IPIs keep the machine's lock,
+    // their wakes at once, as ever.
+    if (t.physical >= IIC::BASE && t.physical < IIC::BASE + IIC::END &&
+        (((t.physical - IIC::BASE) % IIC::BLOCK) != 0x10 || free_running.load(std::memory_order_acquire)) && !iic_machine_locked)
         if (u64 v = value; iic_access(t.physical, size, true, v)) return;
     // The GPU's registers: its own lock, not the machine's (a write of the ring's write pointer
     // runs the command processor; its interrupts go to the interrupt controller, its own lock).
