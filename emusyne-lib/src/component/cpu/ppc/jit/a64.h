@@ -356,12 +356,18 @@ struct buffer {
     u32 b_cond(cond c, i32 off = 0) { put(0x54000000u | (static_cast<u32>(off) & 0x7ffff) << 5 | c); return pos() - 1; }
     u32 cbz(u32 rt, i32 off = 0, bool x = false) { put((x ? 0xB4000000u : 0x34000000u) | (static_cast<u32>(off) & 0x7ffff) << 5 | rt); return pos() - 1; }
     u32 cbnz(u32 rt, i32 off = 0, bool x = false) { put((x ? 0xB5000000u : 0x35000000u) | (static_cast<u32>(off) & 0x7ffff) << 5 | rt); return pos() - 1; }
+    // Test bit `bit` of rt and branch where it is zero (tbz) or set (tbnz): +-32 KB.
+    u32 tbz(u32 rt, u32 bit, i32 off = 0) { put(0x36000000u | (bit >> 5) << 31 | (bit & 31) << 19 | (static_cast<u32>(off) & 0x3fff) << 5 | rt); return pos() - 1; }
+    u32 tbnz(u32 rt, u32 bit, i32 off = 0) { put(0x37000000u | (bit >> 5) << 31 | (bit & 31) << 19 | (static_cast<u32>(off) & 0x3fff) << 5 | rt); return pos() - 1; }
     // Point the branch at `at` to `target` (both instruction indices).
     void bind(u32 at, u32 target) {
         const i32 off = static_cast<i32>(target) - static_cast<i32>(at);
         u32 v = w[at];
         if ((v & 0xFC000000u) == 0x14000000u) v = (v & 0xFC000000u) | (static_cast<u32>(off) & 0x3ffffff);
-        else v = (v & 0xFF00001Fu) | (static_cast<u32>(off) & 0x7ffff) << 5;
+        else if ((v & 0x7E000000u) == 0x36000000u) {
+            if (off < -(1 << 13) || off >= (1 << 13)) __builtin_trap(); // past tbz's reach
+            v = (v & 0xFFF8001Fu) | (static_cast<u32>(off) & 0x3fff) << 5;
+        } else v = (v & 0xFF00001Fu) | (static_cast<u32>(off) & 0x7ffff) << 5;
         w[at] = v;
     }
     void br(u32 rn) { put(0xD61F0000u | rn << 5); }

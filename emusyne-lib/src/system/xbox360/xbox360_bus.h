@@ -261,6 +261,29 @@ struct core final : jsm_system {
         std::atomic<u32> next{0}, serving{0};
         std::atomic<const void *> owner{nullptr};
         u32 depth{};
+        // XBOX360_LOCK_PROFILE=1: how long each place that takes the lock holds it (the counter's
+        // ticks, by the code address where it was taken), printed when free running stops.
+        static inline bool profile = std::getenv("XBOX360_LOCK_PROFILE") != nullptr;
+        u64 taken_at{}, taken_pc{};
+        struct hold {
+            u64 pc, ticks, count;
+        };
+        static inline hold holds[512]{};
+        static u64 ticks() {
+            u64 v;
+            asm volatile("mrs %0, cntvct_el0" : "=r"(v));
+            return v;
+        }
+        void note_release() {
+            if (!taken_pc) return;
+            const u64 held = ticks() - taken_at;
+            for (u32 i = static_cast<u32>((taken_pc >> 2) * 0x9E3779B1u) % 512, n = 0; n < 512; ++n, i = (i + 1) % 512) {
+                if (holds[i].pc == taken_pc || !holds[i].pc) {
+                    holds[i].pc = taken_pc, holds[i].ticks += held, ++holds[i].count;
+                    return;
+                }
+            }
+        }
         static const void *me() {
             static thread_local char token;
             return &token;
@@ -278,6 +301,7 @@ struct core final : jsm_system {
         }
         void unlock() {
             if (--depth) return;
+            if (profile) note_release();
             owner.store(nullptr, std::memory_order_relaxed);
             serving.fetch_add(1, std::memory_order_release);
         }
@@ -290,6 +314,12 @@ struct core final : jsm_system {
             if (locked) {
                 m.machine_mutex.lock();
                 m.mutex_owner.store(tls_cpu ? static_cast<int>(tls_cpu->regs.pir) : 9, std::memory_order_relaxed);
+                if (machine_lock::profile && m.machine_mutex.depth == 1) {
+                    u64 pc;
+                    asm volatile("adr %0, ." : "=r"(pc));
+                    m.machine_mutex.taken_pc = pc;
+                    m.machine_mutex.taken_at = machine_lock::ticks();
+                }
             }
         }
         ~machine_guard() {
@@ -365,6 +395,33 @@ struct core final : jsm_system {
         ~audio_guard() { c.audio_busy.store(false, std::memory_order_release); }
     };
     std::atomic<u32> audio_io{};
+    // The GPU's own lock (rule 5): its command processor runs a ring's new commands where the CPU
+    // writes its write pointer, ~145 us each at the dashboard, and under the machine's lock that
+    // kept every other device access and the timeline waiting (a quarter of all time). A CPU's
+    // access to its BAR takes this lock only (load_translated, write_translated); the timeline, the
+    // scan-out and the locked path take it inside the machine's. Its BAR0's window (base, and the
+    // next BAR base above it) once a locked access found it, forgotten at any PCI configuration
+    // write. Taken only where the threads run at once, as the machine's.
+    machine_lock gpu_mutex;
+    struct gpu_guard {
+        core &m;
+        const bool locked;
+        explicit gpu_guard(core &k) : m(k), locked(k.threaded) {
+            if (locked) m.gpu_mutex.lock();
+        }
+        ~gpu_guard() {
+            if (locked) m.gpu_mutex.unlock();
+        }
+        gpu_guard(const gpu_guard &) = delete;
+        gpu_guard &operator=(const gpu_guard &) = delete;
+    };
+    std::atomic<u32> gpu_io{}, gpu_io_end{};
+    // The timeline's GPU steps owed (free running: done after its steps, the machine's lock let go).
+    bool gpu_tick_owed{}, gpu_poll_owed{};
+    bool gpu_steps();
+    // Suspended threads an interrupt raised without the machine's lock would wake (the GPU's or
+    // the interrupt controller's own paths): woken at the timeline's next step, under it.
+    std::atomic<u32> deferred_wakes{};
     AUDIO::memory audio_memory();
     // The host's audio, and an engine's frame to it (xbox360_memory.cpp).
     audio_output_ring *audio_ring{};

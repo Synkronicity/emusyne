@@ -133,6 +133,8 @@ struct compiler {
     bool free{};
     bool went_round{};
     std::vector<u32> calls;
+    // Conditional branches by how they decide: on NZCV, on a CR bit (tbz/tbnz), on a register.
+    u16 flag_branches{}, bit_branches{}, reg_branches{};
     // The trace being compiled: the segment under way; whether another follows the current one
     // and where it starts; whether the current one's branch to the trace's start is a native loop
     // (its label: the trace's entry, past its charge); the back edges' charges and guard stores
@@ -1385,8 +1387,30 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
             a.and_imm(T3, T3, ~3ull);
             if (!sf) a.uxtw(T3, T3);
         }
-        // taken = ctr_ok & cond_ok, into T0.
-        a.movz(T0, 1, 0, false);
+        // How the branch decides (rule 1, the host's own flags and bit tests). A bc to a fixed target
+        // on one CR bit, no CTR: on the compare's NZCV where it still holds that field (one b.cond),
+        // else on the bit of the CR byte (ldrb, tbz/tbnz). Otherwise taken = ctr_ok & cond_ok into
+        // T0, and cbz/cbnz on it.
+        const bool fused = !cond_always && !use_ctr && pending_flags == static_cast<i32>(bi >> 2) && (bi & 3) != 3;
+        bool on_flags = false, on_bit = false;
+        cond fcond = AL;
+        const u32 bit = 3 - (bi & 3);
+        if (fused) {
+            fcond = (bi & 3) == 0 ? flags_lt : (bi & 3) == 1 ? flags_gt : EQ;
+            if (!cond_set) fcond = invert(fcond);
+        }
+        if (kind == 0 && fused) on_flags = true, ++flag_branches;
+        else if (kind == 0 && !cond_always && !use_ctr) {
+            on_bit = true, ++bit_branches;
+            a.ldr_off(T2, CPU, L.crf + (bi >> 2), 1);
+        } else if (!cond_always || use_ctr) ++reg_branches;
+        // Where the branch goes when `taken` is as asked.
+        const auto branch_if = [&](bool taken) -> u32 {
+            if (on_flags) return a.b_cond(taken ? fcond : invert(fcond));
+            if (on_bit) return taken == cond_set ? a.tbnz(T2, bit) : a.tbz(T2, bit);
+            return taken ? a.cbnz(T0) : a.cbz(T0);
+        };
+        if (!on_flags && !on_bit) a.movz(T0, 1, 0, false);
         if (use_ctr) {
             a.ldr_off(T1, CPU, L.ctr, 8);
             a.sub_imm(T1, T1, 1);
@@ -1394,11 +1418,11 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
             a.cmp_imm(T1, 0, sf);
             a.cset(T0, (bo & 2) ? EQ : NE);
         }
-        if (!cond_always && !use_ctr && pending_flags == static_cast<i32>(bi >> 2) && (bi & 3) != 3) {
+        if (on_flags || on_bit) {
+            // Decided at the branch below.
+        } else if (fused) {
             // The compare's flags, still in NZCV (cr_from_flags): one cset, no CR byte read.
-            cond c = (bi & 3) == 0 ? flags_lt : (bi & 3) == 1 ? flags_gt : EQ;
-            if (!cond_set) c = invert(c);
-            a.cset(T0, c);
+            a.cset(T0, fcond);
         } else if (!cond_always) {
             a.ldr_off(T1, CPU, L.crf + (bi >> 2), 1);
             a.lsr_imm(T1, T1, 3 - (bi & 3), false);
@@ -1433,21 +1457,21 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         if (has_follow) {
             // On the side the trace follows; out on the other.
             const bool taken = follow_ea == target;
-            const u32 on = taken ? a.cbnz(T0) : a.cbz(T0);
+            const u32 on = branch_if(taken);
             write_back();
             dispatch(taken ? next : target);
             a.bind(on, a.pos());
             return result::follow;
         }
         if (back) {
-            const u32 out = a.cbz(T0);
+            const u32 out = branch_if(false);
             back_edge();
             a.bind(out, a.pos());
             write_back();
             dispatch(next);
             return result::end_after;
         }
-        const u32 to_taken = a.cbnz(T0);
+        const u32 to_taken = branch_if(true);
         dispatch(next);
         a.bind(to_taken, a.pos());
         if (kind == 0) dispatch(target);
@@ -3012,6 +3036,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     b->sites = std::move(c.sites);
     b->links = std::move(c.links);
     b->calls = std::move(c.calls);
+    b->flag_branches = c.flag_branches, b->bit_branches = c.bit_branches, b->reg_branches = c.reg_branches;
     const size_t bytes = 16 + a.w.size() * 4;
     u8 *mem;
     {

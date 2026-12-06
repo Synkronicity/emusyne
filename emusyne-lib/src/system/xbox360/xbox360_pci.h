@@ -123,6 +123,9 @@ struct core {
     // The function whose enabled BAR is nearest at or below `address`: for naming an access no
     // device model claims yet.
     const function *nearest_bar(u32 address, u32 &bar, u32 &offset) const;
+    // The lowest memory BAR base above `base` (where nearest_bar stops choosing that one), or
+    // 0xFFFFFFFF.
+    u32 base_above(u32 base) const;
 
 private:
     function *at(u32 offset);

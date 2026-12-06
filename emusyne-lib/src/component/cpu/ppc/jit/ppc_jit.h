@@ -142,6 +142,8 @@ struct native_block {
     // The instructions it calls C for (a device's access, a VMX op without an inline form), for the
     // census: what keeps native code calling out.
     std::vector<u32> calls;
+    // Its conditional branches by how they decide (the census): on NZCV, on a CR bit, on a register.
+    u16 flag_branches{}, bit_branches{}, reg_branches{};
     // Hard links (rule 6): each static exit to a block in its own page, a `b` slot (an instruction
     // index into the code) that branches to the dispatch after it until linked to the target's
     // native entry; the target's address and RAM offset.

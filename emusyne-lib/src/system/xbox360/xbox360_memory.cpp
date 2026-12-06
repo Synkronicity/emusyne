@@ -449,6 +449,14 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
         if (bar == 0) audio_io.store(io - offset, std::memory_order_release);
         audio_held.emplace(*this);
     }
+    std::optional<gpu_guard> gpu_held;
+    if (device == gpu) {
+        if (bar == 0) {
+            gpu_io_end.store(pci.base_above(io - offset), std::memory_order_relaxed);
+            gpu_io.store(io - offset, std::memory_order_release);
+        }
+        gpu_held.emplace(*this);
+    }
     if (device == flash_bar) {
         sfcx.flash = &nand_physical;
         sfcx.window = &nand;
@@ -554,6 +562,12 @@ void core::interrupt_wakes(u32 targets) {
         // Free running: a thread parked or between chunks takes it at once (its bell).
         if (free_running.load(std::memory_order_acquire)) free_wake(t);
         if (!threads[t].suspended) continue;
+        // Without the machine's lock (the GPU's or the interrupt controller's own paths), a wake's
+        // change to the thread waits for the timeline's next step.
+        if (threaded && machine_mutex.owner.load(std::memory_order_relaxed) != machine_lock::me()) {
+            deferred_wakes.fetch_or(1u << t, std::memory_order_acq_rel);
+            continue;
+        }
         if (threads[t].shared->tscr & 0x100000u) {
             wake_thread(t, 0b100);
         } else if (!ever_ran[t]) {
@@ -592,6 +606,7 @@ bool core::io_write(u32 io, u32 size, u64 value_in) {
     char why[200];
     if (io >= PCI::CONFIG_BASE && io < PCI::CONFIG_END) {
         audio_io.store(0, std::memory_order_release); // a BAR may move: found again by a locked access
+        gpu_io.store(0, std::memory_order_release);
         if (size > 4 ||
             !pci.config_write(io - PCI::CONFIG_BASE, size, static_cast<u32>(swap_lanes(value, size)), why, sizeof why)) {
             cpu().stop("%s", size > 4 ? "a configuration write wider than a dword" : why);
@@ -696,6 +711,25 @@ bool core::load_checked(u64 ea, u32 size, access a, u64 &out, translation &t) {
 }
 
 std::map<u64, u64> &io_hist();
+// XBOX360_IO_HIST=1: the time a device access held the machine's lock (the counter's ticks), by
+// physical address, marked with bit 61.
+struct io_hist_timer {
+    u64 key{}, t0{};
+    io_hist_timer(u64 physical, bool write) {
+        static const bool on = std::getenv("XBOX360_IO_HIST") != nullptr;
+        if (!on) return;
+        key = (physical & ~0xfull) | (write ? 1 : 0) | 1ull << 61;
+        asm volatile("mrs %0, cntvct_el0" : "=r"(t0));
+    }
+    ~io_hist_timer() {
+        if (!key) return;
+        u64 t1;
+        asm volatile("mrs %0, cntvct_el0" : "=r"(t1));
+        static std::mutex m;
+        const std::lock_guard held(m);
+        io_hist()[key] += t1 - t0;
+    }
+};
 // XBOX360_IO_HIST=1: the device accesses counted by physical address (16-byte granules), printed
 // when free running stops.
 void io_hist_note(u64 physical, bool write) {
@@ -737,9 +771,21 @@ u64 core::load_translated(u64 ea, u32 size, access a, const translation &t) {
             if (ok) return swap_lanes(reg, 4);
             // Refused: the locked path below stops the machine with its reason.
         }
+        // The GPU's registers: its own lock, not the machine's.
+        if (const u32 base = gpu_io.load(std::memory_order_acquire); base && io >= base && io < gpu_io_end.load(std::memory_order_relaxed)) {
+            char why[200];
+            u32 reg{};
+            bool ok;
+            {
+                const gpu_guard held(*this);
+                ok = xenos_gpu.read(io - base, reg, std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire), why, sizeof why);
+            }
+            if (ok) return swap_lanes(reg, 4);
+        }
     }
     const machine_guard guard(*this);
     io_hist_note(t.physical | 1ull << 60, false); // XBOX360_IO_HIST: those taking the machine's lock, marked
+    const io_hist_timer timed(t.physical, false);
     const u64 physical = t.physical;
     if (physical >= ROM_BASE && physical < ROM_BASE + ROM_WINDOW) {
         cpu().stop("read of %u bytes at %016llx: boot ROM +0x%llx, %s", size, static_cast<unsigned long long>(ea),
@@ -857,8 +903,26 @@ void core::write_translated(u64 ea, u32 size, u64 value, const translation &t) {
     if (t.physical >= IIC::BASE && t.physical < IIC::BASE + IIC::END && ((t.physical - IIC::BASE) % IIC::BLOCK) != 0x10 &&
         !iic_machine_locked)
         if (u64 v = value; iic_access(t.physical, size, true, v)) return;
+    // The GPU's registers: its own lock, not the machine's (a write of the ring's write pointer
+    // runs the command processor; its interrupts go to the interrupt controller, its own lock).
+    if (u32 io{}; size == 4 && !(t.physical & 3) && io_window(t.physical, 4, io)) {
+        if (const u32 base = gpu_io.load(std::memory_order_acquire); base && io >= base && io < gpu_io_end.load(std::memory_order_relaxed)) {
+            char why[200];
+            bool ok;
+            {
+                const gpu_guard held(*this);
+                ok = xenos_gpu.write(io - base, static_cast<u32>(swap_lanes(value, 4)), why, sizeof why);
+            }
+            if (!ok) {
+                const machine_guard guard(*this);
+                cpu().stop("write at I/O %08x: %s", io, why);
+            }
+            return;
+        }
+    }
     const machine_guard guard(*this);
     io_hist_note(t.physical | 1ull << 60, true); // XBOX360_IO_HIST: those taking the machine's lock, marked
+    const io_hist_timer timed(t.physical, true);
     const u64 physical = t.physical;
     if (physical >= ROM_BASE && physical < ROM_BASE + ROM_WINDOW) {
         cpu().stop("write of %u bytes (%016llx) at %016llx: boot ROM +0x%llx, which is read-only", size,

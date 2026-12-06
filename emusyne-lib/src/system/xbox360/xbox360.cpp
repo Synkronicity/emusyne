@@ -1,3 +1,4 @@
+#include <dlfcn.h>
 #include <optional>
 #include <algorithm>
 #include <chrono>
@@ -213,7 +214,11 @@ void core::reset() {
     xma.reset();
     xmad.reset();
     xmad.run_jobs = [this](std::vector<std::function<void()>> &&jobs) { run_shared(std::move(jobs)); };
-    xenos_gpu.reset();
+    {
+        const gpu_guard held(*this);
+        xenos_gpu.reset();
+    }
+    gpu_io.store(0, std::memory_order_relaxed);
     smc.reset();
     sfcx.reset(nand.size());
     post = 0;
@@ -870,16 +875,48 @@ void core::free_stop() {
     iic.hold_ipis = true;
     std::fprintf(stderr, "[xbox360] free running stopped at %llu machine cycles (%llu kicks)\n", static_cast<unsigned long long>(machine_cycles),
                  static_cast<unsigned long long>(free_kicks.load()));
+    if (machine_lock::profile) {
+        std::vector<machine_lock::hold> top;
+        for (const auto &h : machine_lock::holds)
+            if (h.pc) top.push_back(h);
+        std::sort(top.begin(), top.end(), [](const auto &a, const auto &b) { return a.ticks > b.ticks; });
+        u64 freq;
+        asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+        std::fprintf(stderr, "[xbox360] the machine's lock held, by where it was taken (ms in all, times, us each):");
+        std::fprintf(stderr, "\n");
+        for (size_t i = 0; i < top.size() && i < 12; ++i) {
+            Dl_info info{};
+            const bool named = dladdr(reinterpret_cast<void *>(top[i].pc), &info) && info.dli_sname;
+            std::fprintf(stderr, "[xbox360]   %s+%llu: %.0f ms, %llu times, %.1f us each\n", named ? info.dli_sname : "?",
+                         named ? static_cast<unsigned long long>(top[i].pc - reinterpret_cast<u64>(info.dli_saddr)) : 0ull,
+                         1e3 * static_cast<double>(top[i].ticks) / static_cast<double>(freq), static_cast<unsigned long long>(top[i].count),
+                         1e6 * static_cast<double>(top[i].ticks) / static_cast<double>(freq) / static_cast<double>(top[i].count));
+        }
+    }
     if (std::getenv("XBOX360_IO_HIST")) {
         std::vector<std::pair<u64, u64>> top;
         for (const auto &[at, n] : io_hist()) top.push_back({n, at});
         std::sort(top.rbegin(), top.rend());
+        // The time held under the machine's lock by address (bit 61), in ms.
+        {
+            std::vector<std::pair<u64, u64>> timed;
+            for (const auto &[n, at] : top)
+                if ((at >> 61) & 1) timed.push_back({n, at});
+            std::sort(timed.rbegin(), timed.rend());
+            u64 freq;
+            asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+            std::fprintf(stderr, "[xbox360] the machine's lock held by device accesses, by address (ms):");
+            for (size_t i = 0; i < timed.size() && i < 16; ++i)
+                std::fprintf(stderr, " %s%011llx %.1f", (timed[i].second & 1) ? "w" : "r",
+                             static_cast<unsigned long long>(timed[i].second & ~1ull & ~(1ull << 61)), 1e3 * static_cast<double>(timed[i].first) / static_cast<double>(freq));
+            std::fprintf(stderr, "\n");
+        }
         // All of them, then those that took the machine's lock (marked with bit 60).
         for (const bool locked : {false, true}) {
             std::fprintf(stderr, "[xbox360] device accesses by address%s:", locked ? ", under the machine's lock" : "");
             size_t shown = 0;
             for (size_t i = 0; i < top.size() && shown < 16; ++i) {
-                if (((top[i].second >> 60) & 1) != locked) continue;
+                if (((top[i].second >> 60) & 1) != locked || ((top[i].second >> 61) & 1)) continue;
                 ++shown;
                 std::fprintf(stderr, " %s%011llx %llu", (top[i].second & 1) ? "w" : "r",
                              static_cast<unsigned long long>(top[i].second & ~1ull & ~(1ull << 60)), static_cast<unsigned long long>(top[i].first));
@@ -1006,6 +1043,8 @@ void core::run_free(u64 budget) {
             }
             if (dec_local && arm_running) timeline_due = rt_counter_at(std::min(next_event(), end));
         }
+        // The GPU's steps the timeline owes, the machine's lock let go.
+        if (ok) ok = gpu_steps();
         free_where[0].store(5, std::memory_order_relaxed);
         free_collect();
         if (debug) free_debug(end);
@@ -1403,7 +1442,34 @@ void core::run_cpu(u64 budget) {
 // The devices through `step` machine cycles: each millisecond's (the SMC's clock, USB, XMA, audio,
 // the guest patches, the GPU's tick), the display's events, a held command ring's poll, the stop
 // switch, and the time base's ticks.
+// Free running: the GPU's steps the timeline owes (advance_machine), under the GPU's lock only, the
+// machine's let go: the millisecond's tick, the display's events where due, a held ring's poll.
+bool core::gpu_steps() {
+    if (!gpu_tick_owed && !gpu_poll_owed && std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire) < xenos_gpu.display_due)
+        return true;
+    const gpu_guard held(*this);
+    const u64 now = std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire);
+    char why[200];
+    bool ok = true;
+    if (gpu_tick_owed) {
+        gpu_tick_owed = false;
+        ok = xenos_gpu.tick(now, why, sizeof why);
+    }
+    if (ok && now >= xenos_gpu.display_due) ok = xenos_gpu.display_events(now, why, sizeof why);
+    if (ok && gpu_poll_owed) {
+        gpu_poll_owed = false;
+        if (xenos_gpu.cp.held()) ok = xenos_gpu.poll(now, why, sizeof why);
+    }
+    if (!ok) {
+        const machine_guard guard(*this);
+        cpu().stop("%s", why);
+    }
+    return ok;
+}
+
 bool core::advance_machine(u64 step) {
+    // Suspended threads an interrupt raised without the machine's lock would have woken.
+    if (const u32 wakes = deferred_wakes.exchange(0, std::memory_order_acq_rel)) interrupt_wakes(wakes);
     const u64 before = machine_cycles;
     std::atomic_ref<u64>(machine_cycles).store(before + step, std::memory_order_release);
     // The SMC's clock interrupt, each millisecond of machine time (smc.h).
@@ -1423,27 +1489,42 @@ bool core::advance_machine(u64 step) {
             audio_interrupt();
         }
         apply_guest_patches();
-        // A command processor ring held by a WAIT_REG_MEM tries again (and the display's events).
-        char why[200];
-        if (!xenos_gpu.tick(machine_cycles, why, sizeof why)) {
-            cpu().stop("%s", why);
-            return false;
-        }
+        // A command processor ring held by a WAIT_REG_MEM tries again (and the display's events):
+        // below, with the GPU's other steps.
+        gpu_tick_owed = true;
     }
-    // The display's vertical blank and line compare, at the slice's end after they fall.
-    if (machine_cycles >= xenos_gpu.display_due) {
-        char why[200];
-        if (!xenos_gpu.display_events(machine_cycles, why, sizeof why)) {
-            cpu().stop("%s", why);
-            return false;
-        }
-    }
-    // A command processor ring held by a WAIT_REG_MEM, polled (GPU::core::WAIT_POLL).
-    if (xenos_gpu.cp.held() && machine_cycles / GPU::core::WAIT_POLL != before / GPU::core::WAIT_POLL) {
-        char why[200];
-        if (!xenos_gpu.poll(machine_cycles, why, sizeof why)) {
-            cpu().stop("%s", why);
-            return false;
+    // The GPU's steps, under its lock: the millisecond's tick, the display's vertical blank and line
+    // compare after they fall, a ring held by a WAIT_REG_MEM polled (GPU::core::WAIT_POLL). The
+    // fixed clock takes them here, in that order, so every step is exact.
+    const bool poll_crossed = machine_cycles / GPU::core::WAIT_POLL != before / GPU::core::WAIT_POLL;
+    const bool display_now = machine_cycles >= xenos_gpu.display_due;
+    // Free running, all of them after the timeline's steps, with the machine's lock let go
+    // (gpu_steps): only owed here, so the timeline never runs the command processor (a held ring's
+    // poll runs its commands on) or waits for it under the machine's lock.
+    if (free_running.load(std::memory_order_acquire)) {
+        if (poll_crossed && xenos_gpu.cp.held()) gpu_poll_owed = true;
+    } else if (gpu_tick_owed || gpu_poll_owed || display_now || (poll_crossed && xenos_gpu.cp.held())) {
+        const gpu_guard held(*this);
+        {
+            char why[200];
+            if (gpu_tick_owed) {
+                gpu_tick_owed = false;
+                if (!xenos_gpu.tick(machine_cycles, why, sizeof why)) {
+                    cpu().stop("%s", why);
+                    return false;
+                }
+            }
+            if (machine_cycles >= xenos_gpu.display_due && !xenos_gpu.display_events(machine_cycles, why, sizeof why)) {
+                cpu().stop("%s", why);
+                return false;
+            }
+            // Polled where the ring is held after the tick (as before the GPU had its own lock).
+            const bool poll = (gpu_poll_owed || poll_crossed) && xenos_gpu.cp.held();
+            gpu_poll_owed = false;
+            if (poll && !xenos_gpu.poll(machine_cycles, why, sizeof why)) {
+                cpu().stop("%s", why);
+                return false;
+            }
         }
     }
     // XBOX360_STOP_AT=N stops the machine once N machine cycles have passed, for its report.
@@ -1856,12 +1937,12 @@ void core::scan_out() {
     auto &display = pios.display.display;
     u32 *out = static_cast<u32 *>(display.output[display.active_draw_buffer]);
     GPU::core::surface s{};
-    // The scan-out's registers, which the threads write: under the machine's lock. The picture is
+    // The scan-out's registers, which the threads write: under the GPU's lock. The picture is
     // drawn from RAM after it, unlocked (a frame the guest writes meanwhile may tear, as a real
     // scan-out of a buffer being drawn would).
     bool shown;
     {
-        const machine_guard guard(*this);
+        const gpu_guard guard(*this);
         shown = ram && xenos_gpu.scanout(s) && s.width && s.height && s.pitch;
     }
     // The picture's size: the CRTC's active area once programmed (a mode of at least 320x240);

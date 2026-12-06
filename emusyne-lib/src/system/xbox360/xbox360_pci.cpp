@@ -192,4 +192,18 @@ const function *core::nearest_bar(u32 address, u32 &bar, u32 &offset) const {
     return best;
 }
 
+u32 core::base_above(u32 base) const {
+    u32 above = 0xffffffffu;
+    for (const auto &f : functions) {
+        if (!(f.command & 2)) continue;
+        for (u32 i = 0; i < (f.bridge ? 2u : 6u); ++i) {
+            const u32 value = f.bars[i];
+            if (!value || (value & 1)) continue;
+            const u32 b = value & ~0xfu;
+            if (b > base && b < above) above = b;
+        }
+    }
+    return above;
+}
+
 } // namespace XBOX360::PCI

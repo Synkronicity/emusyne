@@ -2136,6 +2136,17 @@ void engine::print_stats() const {
         }
     std::vector<std::pair<std::string, u64>> calls(called.begin(), called.end());
     std::sort(calls.begin(), calls.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+    // How native code's conditional branches decide, by its blocks' entries.
+    u64 on_flags = 0, on_bit = 0, on_reg = 0;
+    for (const auto &[code, nb] : by_code) {
+        on_flags += nb->executions * nb->flag_branches;
+        on_bit += nb->executions * nb->bit_branches;
+        on_reg += nb->executions * nb->reg_branches;
+    }
+    if (const u64 all = on_flags + on_bit + on_reg)
+        std::fprintf(stderr, "[ppc-jit census] conditional branches by entries: on NZCV %.1f%%, on a CR bit (tbz/tbnz) %.1f%%, on a register %.1f%%\n",
+                     100.0 * static_cast<double>(on_flags) / static_cast<double>(all), 100.0 * static_cast<double>(on_bit) / static_cast<double>(all),
+                     100.0 * static_cast<double>(on_reg) / static_cast<double>(all));
     std::fprintf(stderr, "[ppc-jit census] native code's calls to C, by its blocks' entries:");
     for (size_t i = 0; i < calls.size() && i < 24; ++i)
         std::fprintf(stderr, " %s %llu", calls[i].first.c_str(), static_cast<unsigned long long>(calls[i].second));
