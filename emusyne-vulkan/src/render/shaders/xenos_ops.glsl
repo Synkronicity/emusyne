@@ -174,19 +174,26 @@ float xenos_select(const vec4 v, const uint s) {
     return s == 0u ? v.x : s == 1u ? v.y : s == 2u ? v.z : s == 3u ? v.w : s == 5u ? 1.0 : 0.0;
 }
 
-// The fetch constant's component signs (dword 0, bits 2-9: X, Y, Z, W, two bits each), on what the
-// image holds (8 bits a component, read as unsigned): 0 unsigned; 1 signed (the stored byte as
-// two's complement, over 127, clamped at -1); 2 unsigned biased (2 v - 1); 3 gamma (as 2.2: Xenos's
-// own curve not modelled). After filtering, so texels either side of 0x80 filter as unsigned.
+// The fetch constant's component signs (dword 0, bits 2-9: X, Y, Z, W, two bits each) and number
+// format (dword 3, bit 0: integer), on what the image holds (8 bits a component, read as unsigned):
+// 0 unsigned; 1 signed (the stored byte as two's complement, over 127 and clamped at -1 unless
+// integer); 2 unsigned biased (2 v - 1); 3 gamma (as 2.2: Xenos's own curve not modelled). Integer:
+// the stored byte itself, not over 255. After filtering, so texels either side of 0x80 filter as
+// unsigned.
 vec4 xenos_texel_signs(const uint slot, const vec4 t) {
     const uint signs = (xenos_constants.fetch[6u * slot] >> 2) & 0xffu;
-    if (signs == 0u) return t;
+    const bool integer = (xenos_constants.fetch[6u * slot + 3u] & 1u) != 0u;
+    // A float format's components carry their own sign and value: neither field means anything there.
+    if ((signs == 0u && !integer) || (xenos_constants.fetch[6u * slot + 1u] & 0x3fu) == 36u) return t;
     vec4 r = t;
     for (uint i = 0u; i < 4u; ++i) {
         const uint m = (signs >> (2u * i)) & 3u;
-        if (m == 1u) {
-            const float b = floor(t[i] * 255.0 + 0.5);
-            r[i] = max((b >= 128.0 ? b - 256.0 : b) / 127.0, -1.0);
+        const float b = floor(t[i] * 255.0 + 0.5);
+        if (m == 0u && integer) {
+            r[i] = b;
+        } else if (m == 1u) {
+            const float s = b >= 128.0 ? b - 256.0 : b;
+            r[i] = integer ? s : max(s / 127.0, -1.0);
         } else if (m == 2u) {
             r[i] = t[i] * 2.0 - 1.0;
         } else if (m == 3u) {

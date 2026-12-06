@@ -87,13 +87,14 @@ bool copy_textures(const shader &s, const u8 *ram, u64 ram_size, render_command 
         const u32 *c = &out.fetch[6 * slot];
         if ((c[0] & 3) != 2) return fail(why, why_size, "a texture fetch constant not of the texture type", c[0]);
         if ((c[0] >> 2) & 0xff) {
-            if ((c[1] & 0x3f) == TF_32_FLOAT) return fail(why, why_size, "a 32-bit float texture's component signs", c[0]);
-            report_unmodelled("xenos draw", "a texture's signed, biased or gamma components: from its 8-bit unsigned texels after "
+            if ((c[1] & 0x3f) != TF_32_FLOAT)
+                report_unmodelled("xenos draw", "a texture's signed, biased or gamma components: from its 8-bit unsigned texels after "
                                             "filtering (gamma as 2.2; signed DXN's endpoints interpolated as unsigned)", (c[0] >> 2) & 0xff);
         }
         const u32 format = c[1] & 0x3f;
         if (format != TF_8_8_8_8 && format != TF_8 && format != TF_32_FLOAT && !texture_compressed(format)) return fail(why, why_size, "a texture's format", format);
-        if (c[3] & 1) return fail(why, why_size, "a texture's integer number format", c[3]);
+        if ((c[3] & 1) && format != TF_32_FLOAT)
+            report_unmodelled("xenos draw", "a texture's integer number format: its 8-bit components' stored values (xenos_texel_signs)");
         if ((c[3] >> 13) & 0x3f) return fail(why, why_size, "a texture's exponent adjust", c[3]);
         // 2D, or a cube map (its six faces one after another: face_stride).
         const u32 dimension = (c[5] >> 9) & 3;
