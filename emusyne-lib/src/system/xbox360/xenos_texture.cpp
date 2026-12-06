@@ -48,9 +48,30 @@ void colour_block(u32 w0, bool four_always, u32 colours[4]) {
 
 } // namespace
 
+u32 surface_bytes(u32 format, u32 pitch, u32 height, bool tiled) {
+    if (texture_compressed(format)) return compressed_bytes(format, pitch, height, tiled);
+    const u32 log2 = format == TF_8 ? 0 : 2;
+    return tiled ? tiled_bytes_2d(pitch, height, log2) : (pitch * height) << log2;
+}
+
 u32 compressed_bytes(u32 format, u32 pitch, u32 height, bool tiled) {
     const u32 log2 = block_bytes_log2(format), blocks_wide = (pitch + 3) / 4, blocks_high = (height + 3) / 4;
     return tiled ? tiled_bytes_2d(blocks_wide, blocks_high, log2) : (blocks_wide * blocks_high) << log2;
+}
+
+// A DXT5 alpha block (its two words after the swap): the eight values and the 3-bit indices.
+static void alpha_block(u32 w0, u32 w1, u32 values[8], u64 &bits) {
+    const u32 a0 = w0 & 0xff, a1 = (w0 >> 8) & 0xff;
+    bits = (u64{w0} >> 16) | (u64{w1} << 16);
+    values[0] = a0;
+    values[1] = a1;
+    if (a0 > a1) {
+        for (u32 k = 1; k < 7; ++k) values[k + 1] = ((7 - k) * a0 + k * a1 + 3) / 7;
+    } else {
+        for (u32 k = 1; k < 5; ++k) values[k + 1] = ((5 - k) * a0 + k * a1 + 2) / 5;
+        values[6] = 0;
+        values[7] = 255;
+    }
 }
 
 void decode_compressed(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 width, u32 height, u32 endian, bool tiled,
@@ -65,6 +86,24 @@ void decode_compressed(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 
             u32 w[4]{};
             if (at + block <= size) std::memcpy(w, bytes + at, block);
             for (u32 i = 0; i < block / 4; ++i) w[i] = swap_word(w[i], endian);
+            // The one- and two-channel formats: red (and DXN's green), blue 0, alpha 1 (as k_8).
+            if (format == TF_DXN || format == TF_DXT3A || format == TF_DXT5A) {
+                u32 red[8]{}, green[8]{};
+                u64 red_bits = 0, green_bits = 0;
+                if (format != TF_DXT3A) alpha_block(w[0], w[1], red, red_bits);
+                if (format == TF_DXN) alpha_block(w[2], w[3], green, green_bits);
+                for (u32 ty = 0; ty < 4; ++ty)
+                    for (u32 tx = 0; tx < 4; ++tx) {
+                        const u32 x = bx * 4 + tx, y = by * 4 + ty;
+                        if (x >= width || y >= height) continue;
+                        const u32 t = ty * 4 + tx;
+                        const u32 r = format == TF_DXT3A ? ((t < 8 ? w[0] >> (4 * t) : w[1] >> (4 * (t - 8))) & 15) * 17
+                                                         : red[(red_bits >> (3 * t)) & 7];
+                        const u32 g = format == TF_DXN ? green[(green_bits >> (3 * t)) & 7] : 0;
+                        out[y * width + x] = 0xff000000u | (g << 8) | r;
+                    }
+                continue;
+            }
             // The colour block is the last 8 bytes; DXT2/3's alpha (4 bits a texel) or DXT4/5's
             // (two endpoints and 3-bit indices) the first 8.
             const u32 cw0 = format == TF_DXT1 ? w[0] : w[2], cw1 = format == TF_DXT1 ? w[1] : w[3];
@@ -72,19 +111,7 @@ void decode_compressed(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 
             colour_block(cw0, format != TF_DXT1, colours);
             u32 alphas[8]{};
             u64 alpha_bits = 0;
-            if (format == TF_DXT4_5) {
-                const u32 a0 = w[0] & 0xff, a1 = (w[0] >> 8) & 0xff;
-                alpha_bits = (u64{w[0]} >> 16) | (u64{w[1]} << 16);
-                alphas[0] = a0;
-                alphas[1] = a1;
-                if (a0 > a1) {
-                    for (u32 k = 1; k < 7; ++k) alphas[k + 1] = ((7 - k) * a0 + k * a1 + 3) / 7;
-                } else {
-                    for (u32 k = 1; k < 5; ++k) alphas[k + 1] = ((5 - k) * a0 + k * a1 + 2) / 5;
-                    alphas[6] = 0;
-                    alphas[7] = 255;
-                }
-            }
+            if (format == TF_DXT4_5) alpha_block(w[0], w[1], alphas, alpha_bits);
             for (u32 ty = 0; ty < 4; ++ty)
                 for (u32 tx = 0; tx < 4; ++tx) {
                     const u32 x = bx * 4 + tx, y = by * 4 + ty;

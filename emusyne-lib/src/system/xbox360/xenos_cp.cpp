@@ -529,6 +529,32 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 if (!ram_write((at + 4 * n) | mode, u32{EXTENTS[2 * n]} | u32{EXTENTS[2 * n + 1]} << 16, why, why_size)) return false;
             return write_register(REG::VGT_EVENT_INITIATOR, initiator & 0x3f, why, why_size);
         }
+        case EVENT_WRITE_ZPD: {
+            // An occlusion query's begin or end (Xenia's notes, documentation only): Direct3D
+            // points RB_SAMPLE_COUNT_ADDR (0x2325, by the R6xx-style map RB_COPY_* follow) at its
+            // block of eight sample counts and, before a query's end, writes 0xFFFFFEED into the
+            // block's pass counts; the GPU's counts replacing that marker tell it the query is
+            // done. No samples are counted here: the block cleared, and where the marker was a
+            // fixed count, so every query ends visible.
+            u32 initiator = 0;
+            if (count != 1 || !word(initiator)) {
+                if (count != 1) std::snprintf(why, why_size, "Xenos CP: EVENT_WRITE_ZPD of %u words, not 1", count);
+                return false;
+            }
+            report_unmodelled("xenos CP", "EVENT_WRITE_ZPD: occlusion queries not counted: each query's end written as 1000 samples (visible)");
+            u32 block = 0;
+            if (!read_register(0x2325, block, why, why_size)) return false;
+            if (block) {
+                constexpr u32 MARKER = 0xfffffeedu, SAMPLES = 1000;
+                for (u32 n = 0; n < 8; ++n) {
+                    u32 v = 0;
+                    if (!ram_read(block + 4 * n, v, why, why_size)) return false;
+                    const u32 out = v == MARKER ? SAMPLES : v == std::byteswap(MARKER) ? std::byteswap(SAMPLES) : 0u;
+                    if (!ram_write(block + 4 * n, out, why, why_size)) return false;
+                }
+            }
+            return write_register(REG::VGT_EVENT_INITIATOR, initiator & 0x3f, why, why_size);
+        }
         case EVENT_WRITE_SHD: {
             u32 initiator = 0, address = 0, v = 0;
             if (!word(initiator) || !word(address) || !word(v)) return false;

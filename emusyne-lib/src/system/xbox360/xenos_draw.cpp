@@ -86,24 +86,38 @@ bool copy_textures(const shader &s, const u8 *ram, u64 ram_size, render_command 
         if (out.textures[slot] >= 0) continue;
         const u32 *c = &out.fetch[6 * slot];
         if ((c[0] & 3) != 2) return fail(why, why_size, "a texture fetch constant not of the texture type", c[0]);
-        if ((c[0] >> 2) & 0xff) return fail(why, why_size, "a texture's signed components", c[0]);
+        if ((c[0] >> 2) & 0xff) {
+            if ((c[1] & 0x3f) == TF_32_FLOAT) return fail(why, why_size, "a 32-bit float texture's component signs", c[0]);
+            report_unmodelled("xenos draw", "a texture's signed, biased or gamma components: from its 8-bit unsigned texels after "
+                                            "filtering (gamma as 2.2; signed DXN's endpoints interpolated as unsigned)", (c[0] >> 2) & 0xff);
+        }
         const u32 format = c[1] & 0x3f;
         if (format != TF_8_8_8_8 && format != TF_8 && format != TF_32_FLOAT && !texture_compressed(format)) return fail(why, why_size, "a texture's format", format);
         if (c[3] & 1) return fail(why, why_size, "a texture's integer number format", c[3]);
         if ((c[3] >> 13) & 0x3f) return fail(why, why_size, "a texture's exponent adjust", c[3]);
-        if (((c[5] >> 9) & 3) != 1) return fail(why, why_size, "a texture of a dimension other than 2D", c[5]);
-        if ((c[1] >> 10) & 1) return fail(why, why_size, "a stacked texture", c[1]);
+        // 2D, or a cube map (its six faces one after another: face_stride).
+        const u32 dimension = (c[5] >> 9) & 3;
+        if (dimension == 0) return fail(why, why_size, "a 1D texture", c[5]);
+        if (dimension == 1 && ((c[1] >> 10) & 1)) return fail(why, why_size, "a stacked texture", c[1]);
         if (((c[0] >> 10) & 7) > 2 || ((c[0] >> 13) & 7) > 2)
             return fail(why, why_size, "a texture's clamp modes other than repeat, mirrored repeat and clamp to edge", c[0]);
         if (((c[3] >> 19) & 3) > 1 || ((c[3] >> 21) & 3) > 1) return fail(why, why_size, "a texture's filters other than point and linear", c[3]);
         const u32 address = c[1] & ~0xfffu, pitch = ((c[0] >> 22) & 0x1ff) * 32;
-        const u32 width = (c[2] & 0x1fff) + 1, height = ((c[2] >> 13) & 0x1fff) + 1;
+        // A 3D texture's size: 11, 11 and 10 bits (width, height, depth); 2D and cube: 13 and 13.
+        const u32 width = dimension == 2 ? (c[2] & 0x7ff) + 1 : (c[2] & 0x1fff) + 1;
+        const u32 height = dimension == 2 ? ((c[2] >> 11) & 0x7ff) + 1 : ((c[2] >> 13) & 0x1fff) + 1;
+        const u32 depth = dimension == 2 ? ((c[2] >> 22) & 0x3ff) + 1 : 1;
         if (!pitch || width > pitch) return fail(why, why_size, "a texture wider than its pitch", c[0]);
         const bool tiled = c[0] >> 31;
-        const u32 log2 = format == TF_8 ? 0 : 2;
-        const u32 bytes = texture_compressed(format) ? compressed_bytes(format, pitch, height, tiled)
-                          : tiled                    ? tiled_bytes_2d(pitch, height, log2)
-                                                     : (pitch * height) << log2;
+        const u32 face = surface_bytes(format, pitch, height, tiled);
+        // A 3D texture: copied as its slices rounded up to four, each a 2D surface (the XDK's 3D tiling
+        // groups slices by four), so the copy spans it whatever its true layout; the renderer reads
+        // each slice as a 2D surface, which the 3D tiling is not.
+        if (dimension == 2)
+            report_unmodelled("xenos draw", "a 3D texture: each slice read as a 2D tiled surface, one after another from 4 KB "
+                                            "boundaries (the XDK's 3D tiling, XGAddress3DTiledOffset, not modelled)", depth);
+        const u32 slices = dimension == 3 ? 6 : dimension == 2 ? ((depth + 3) & ~3u) : 1;
+        const u32 bytes = (slices - 1) * face_stride(face) + face;
         if (!copy_memory(ram, ram_size, address, bytes, out, out.textures[slot], "a texture", why, why_size)) return false;
     }
     return true;

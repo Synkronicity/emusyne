@@ -820,17 +820,27 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             }
             const u32 *f = &c.fetch[6 * slot];
             const auto &bytes = c.memory[static_cast<size_t>(c.textures[slot])].bytes;
-            const u32 pitch = ((f[0] >> 22) & 0x1ff) * 32, width = (f[2] & 0x1fff) + 1, height = ((f[2] >> 13) & 0x1fff) + 1;
+            // A 3D texture's size: 11, 11 and 10 bits (width, height, depth); 2D and cube: 13 and 13.
+            const bool volume = ((f[5] >> 9) & 3) == 2;
+            const u32 pitch = ((f[0] >> 22) & 0x1ff) * 32;
+            const u32 width = volume ? (f[2] & 0x7ff) + 1 : (f[2] & 0x1fff) + 1;
+            const u32 height = volume ? ((f[2] >> 11) & 0x7ff) + 1 : ((f[2] >> 13) & 0x1fff) + 1;
             const u32 endian = (f[1] >> 6) & 3;
             const bool tiled = f[0] >> 31;
+            // A cube map: its six faces stacked in one image, face n in rows n h to (n + 1) h - 1
+            // (xenos_ops.glsl's xenos_texture_cube), each decoded from its own stride in memory; a 3D
+            // texture's slices the same way (xenos_texture_3d; each read as a 2D surface: xenos_draw).
+            const bool cube = ((f[5] >> 9) & 3) == 3;
+            const u32 faces = cube ? 6 : volume ? ((f[2] >> 22) & 0x3ff) + 1 : 1, rows = height * faces;
+            const u32 stride = faces > 1 ? X::face_stride(X::surface_bytes(f[1] & 0x3f, pitch, height, tiled)) : 0;
             image img;
             buffer staging;
             // 32-bit float (k_32_FLOAT): its words as they are, one red float a texel; the rest as RGBA8.
             const bool float_texels = (f[1] & 0x3f) == X::TF_32_FLOAT;
-            if (!make_image(width, height, float_texels ? VK_FORMAT_R32_SFLOAT : TARGET_FORMAT, VK_SAMPLE_COUNT_1_BIT,
+            if (!make_image(width, rows, float_texels ? VK_FORMAT_R32_SFLOAT : TARGET_FORMAT, VK_SAMPLE_COUNT_1_BIT,
                             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                             img) ||
-                !make_buffer(VkDeviceSize{width} * height * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, staging)) {
+                !make_buffer(VkDeviceSize{width} * rows * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, staging)) {
                 error = "xenos renderer: a texture's image could not be made";
                 made.images.push_back(img);
                 made.buffers.push_back(staging);
@@ -843,32 +853,37 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             // 8:8:8:8, x in the low byte of the word the GPU reads (after the constant's swap): the
             // image's R8G8B8A8 bytes in memory order. 8 (format 2): one byte, read from its 32-bit
             // word after the swap, as red (Xenia's R8 for k_8: 0 green and blue, 1 alpha).
-            auto *out = static_cast<u32 *>(staging.mapped);
             const bool eight = (f[1] & 0x3f) == 2;
+            for (u32 face = 0; face < faces; ++face) {
+            auto *out = static_cast<u32 *>(staging.mapped) + size_t{face} * width * height;
+            const size_t from = size_t{face} * stride;
+            const u8 *data = bytes.data() + std::min(from, bytes.size());
+            const size_t size = bytes.size() > from ? bytes.size() - from : 0;
             if (X::texture_compressed(f[1] & 0x3f)) {
                 // DXT: its blocks decoded to RGBA8 here (xenos_texture.h).
-                X::decode_compressed(f[1] & 0x3f, bytes.data(), bytes.size(), pitch, width, height, endian, tiled, out);
+                X::decode_compressed(f[1] & 0x3f, data, size, pitch, width, height, endian, tiled, out);
             } else
             for (u32 y = 0; y < height; ++y)
                 for (u32 x = 0; x < width; ++x) {
                     if (eight) {
                         const u32 at = tiled ? X::tiled_offset_2d(x, y, pitch, 0) : y * pitch + x;
                         u32 word = 0;
-                        if ((at & ~3u) + 4 <= bytes.size()) std::memcpy(&word, bytes.data() + (at & ~3u), 4);
+                        if ((at & ~3u) + 4 <= size) std::memcpy(&word, data + (at & ~3u), 4);
                         out[y * width + x] = 0xff000000u | ((gpu_swap(word, endian) >> (8 * (at & 3))) & 0xff);
                         continue;
                     }
                     const u32 at = 4 * (tiled ? X::tiled_offset_2d(x, y, pitch, 2) : y * pitch + x);
                     u32 word = 0;
-                    if (at + 4 <= bytes.size()) std::memcpy(&word, bytes.data() + at, 4);
+                    if (at + 4 <= size) std::memcpy(&word, data + at, 4);
                     out[y * width + x] = gpu_swap(word, endian);
                 }
+            }
             vmaFlushAllocation(vk->allocator, staging.allocation, 0, VK_WHOLE_SIZE);
             image_barrier(cb, img.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
                           VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
             VkBufferImageCopy copy{};
             copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            copy.imageExtent = {width, height, 1};
+            copy.imageExtent = {width, rows, 1};
             vkCmdCopyBufferToImage(cb, staging.handle, img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
             image_barrier(cb, img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                           VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,

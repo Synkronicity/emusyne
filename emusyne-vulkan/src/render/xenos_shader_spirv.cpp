@@ -16,7 +16,7 @@ enum : u32 {
 };
 constexpr std::string_view base_names[] = {
     "xenos_constant", "xenos_abs", "xenos_saturate", "xenos_vertex_fetch", "xenos_texture_2d", "xenos_interpolator",
-    "xenos_generated", "xenos_splat", "xenos_saturate_scalar", "xenos_pick", "xenos_pick_scalar",
+    "xenos_generated", "xenos_splat", "xenos_saturate_scalar", "xenos_pick", "xenos_pick_scalar", "xenos_texture_cube", "xenos_texture_3d",
 };
 // The vector operations by their opcode (UCODE::V_*); empty where not translated.
 constexpr std::string_view vector_names[UCODE::V_COUNT] = {
@@ -105,7 +105,7 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
         if (!declarations_end && op != OpName && op != OpMemberName) declarations.insert(declarations.end(), w, w + count);
         at += count;
     }
-    bool functions_found = ids[constant] && ids[absolute] && ids[saturate] && ids[texture_2d] && ids[generated] &&
+    bool functions_found = ids[constant] && ids[absolute] && ids[saturate] && ids[texture_2d] && ids[texture_cube] && ids[texture_3d] && ids[generated] &&
                            ids[splat] && ids[saturate_scalar] && ids[pick] && ids[pick_scalar] && (pixel ? ids[interpolator] != 0 : ids[vertex_fetch] != 0);
     for (u32 n = 0; n < UCODE::V_COUNT; ++n)
         if (!vector_names[n].empty() && !ids[vector_first + n]) functions_found = false;
@@ -234,7 +234,7 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
             case UCODE::step::kind::texture_fetch: {
                 const auto &f = st.tfetch;
                 const u32 coord = shuffle(r[f.src_reg], r[f.src_reg], {f.src_swizzle[0], f.src_swizzle[1], f.src_swizzle[2], f.src_swizzle[2]});
-                const u32 v = call(texture_2d, {uint_constant(f.slot), coord, uint_constant(f.denormalized ? 1u : 0u)});
+                const u32 v = call(f.dimension == 3 ? texture_cube : f.dimension == 2 ? texture_3d : texture_2d, {uint_constant(f.slot), coord, uint_constant(f.denormalized ? 1u : 0u)});
                 r[f.dst_reg] = keep(r[f.dst_reg], fetched(r[f.dst_reg], v, f.dst_swizzle));
             } break;
             case UCODE::step::kind::alu: {

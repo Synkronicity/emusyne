@@ -115,7 +115,7 @@ struct parser {
             if (!((d[1] >> 28) & 1) || ((d[1] >> 29) & 1)) return refuse("a texture fetch's LOD other than the computed one", at, d[1]);
             if ((d[2] & 1) || ((d[2] >> 2) & 0x7f) || ((d[2] >> 16) & 0x7fff))
                 return refuse("a texture fetch's gradients, LOD bias or offsets", at, d[2]);
-            if (t.dimension != 1) return refuse("a texture fetch of a dimension other than 2D", at, d[2]);
+            if (t.dimension == 0) return refuse("a 1D texture fetch", at, d[2]);
             for (u8 c : t.dst_swizzle)
                 if (c == 6) return refuse("a texture fetch's destination selector 6", at, d[1]);
         } else {
