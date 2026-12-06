@@ -449,6 +449,8 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
         if (bar == 0) audio_io.store(io - offset, std::memory_order_release);
         audio_held.emplace(*this);
     }
+    std::optional<xma_guard> xma_held;
+    if (device == xma_bar) xma_held.emplace(*this);
     std::optional<gpu_guard> gpu_held;
     if (device == gpu) {
         if (bar == 0) {

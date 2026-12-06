@@ -395,6 +395,31 @@ struct core final : jsm_system {
         ~audio_guard() { c.audio_busy.store(false, std::memory_order_release); }
     };
     std::atomic<u32> audio_io{};
+    // The XMA decoder's own lock, as the audio controller's: its service (each running context's
+    // decoding) and the CPU's accesses to its registers (kicks, stops, the running bits), so a long
+    // decode never holds up the audio position's reads.
+    mutable std::atomic<bool> xma_busy{};
+    struct xma_guard {
+        const core &c;
+        explicit xma_guard(const core &k) : c(k) {
+            while (c.xma_busy.exchange(true, std::memory_order_acquire))
+                while (c.xma_busy.load(std::memory_order_relaxed)) asm volatile("yield");
+        }
+        ~xma_guard() { c.xma_busy.store(false, std::memory_order_release); }
+    };
+    // Free running, the audio's millisecond (the XMA decoder's service, the audio engines played on)
+    // is work of its own, as the original Xbox's APU has a thread of its own: the timeline only
+    // notes the machine time it is owed up to and queues one job (submit_shared), which an idle
+    // thread takes; where none has within 2 ms, thread 0 does it after its steps, the machine's lock
+    // let go (audio_work claims it: the queued job then finds nothing to do). Never under the
+    // machine's lock, never holding up the timeline.
+    std::atomic<u64> audio_owed{};
+    std::atomic<bool> audio_queued{};
+    u64 audio_queued_at{};
+    void audio_service(u64 now);
+    void audio_work(bool by_thread0 = false);
+    std::atomic<u64> audio_by_pool{}, audio_by_thread0{};
+    void queue_audio(u64 now);
     // The GPU's own lock (rule 5): its command processor runs a ring's new commands where the CPU
     // writes its write pointer, ~145 us each at the dashboard, and under the machine's lock that
     // kept every other device access and the timeline waiting (a quarter of all time). A CPU's

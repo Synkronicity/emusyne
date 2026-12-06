@@ -846,6 +846,8 @@ void core::free_stop() {
     while (scan_busy.load(std::memory_order_acquire))
         if (!work_one()) __builtin_arm_yield();
     for (u32 t = 1; t < THREADS; ++t) free_wake(t);
+    // The audio's millisecond still queued: done here (its job, when a thread runs it, finds it done).
+    audio_work();
     if (g_cpu_workers.start)
         while (free_inside.load(std::memory_order_acquire)) g_cpu_workers.sleep(g_cpu_workers.host);
     else
@@ -873,8 +875,9 @@ void core::free_stop() {
     ci.collect();
     free_dead = 0;
     iic.hold_ipis = true;
-    std::fprintf(stderr, "[xbox360] free running stopped at %llu machine cycles (%llu kicks)\n", static_cast<unsigned long long>(machine_cycles),
-                 static_cast<unsigned long long>(free_kicks.load()));
+    std::fprintf(stderr, "[xbox360] free running stopped at %llu machine cycles (%llu kicks); the audio's milliseconds: %llu by idle threads, %llu by thread 0\n",
+                 static_cast<unsigned long long>(machine_cycles), static_cast<unsigned long long>(free_kicks.load()),
+                 static_cast<unsigned long long>(audio_by_pool.load()), static_cast<unsigned long long>(audio_by_thread0.load()));
     if (machine_lock::profile) {
         std::vector<machine_lock::hold> top;
         for (const auto &h : machine_lock::holds)
@@ -1043,8 +1046,10 @@ void core::run_free(u64 budget) {
             }
             if (dec_local && arm_running) timeline_due = rt_counter_at(std::min(next_event(), end));
         }
-        // The GPU's steps the timeline owes, the machine's lock let go.
+        // The GPU's steps the timeline owes, the machine's lock let go; the audio's millisecond
+        // where no idle thread took it within 2 ms.
         if (ok) ok = gpu_steps();
+        if (audio_queued.load(std::memory_order_acquire) && host_clock.counter() - audio_queued_at > host_clock.counter_hz / 500) audio_work(true);
         free_where[0].store(5, std::memory_order_relaxed);
         free_collect();
         if (debug) free_debug(end);
@@ -1442,6 +1447,35 @@ void core::run_cpu(u64 budget) {
 // The devices through `step` machine cycles: each millisecond's (the SMC's clock, USB, XMA, audio,
 // the guest patches, the GPU's tick), the display's events, a held command ring's poll, the stop
 // switch, and the time base's ticks.
+// The XMA decoder's service and the audio engines' playing, up to `now`, each under its own lock;
+// the audio's interrupt where it rises (the interrupt controller's lock; a suspended thread's wake
+// waits for the timeline without the machine's).
+void core::audio_service(u64 now) {
+    {
+        const xma_guard held(*this);
+        if (u32 contexts; xma.peek(0x0, contexts)) xmad.service(ram, RAM_SIZE, contexts, now);
+    }
+    const audio_guard held(*this);
+    audio.advance(now, audio_memory());
+    audio_interrupt();
+}
+
+// Free running, the timeline's millisecond: the audio owed up to `now`, a job queued where none is.
+void core::queue_audio(u64 now) {
+    audio_owed.store(now, std::memory_order_release);
+    if (audio_queued.exchange(true, std::memory_order_acq_rel)) return;
+    audio_queued_at = host_clock.counter();
+    submit_shared([this] { audio_work(); });
+}
+
+// The audio's millisecond, claimed: by the queued job on an idle thread, or by thread 0 where none
+// took it (the other then finds it claimed).
+void core::audio_work(bool by_thread0) {
+    if (!audio_queued.exchange(false, std::memory_order_acq_rel)) return;
+    (by_thread0 ? audio_by_thread0 : audio_by_pool).fetch_add(1, std::memory_order_relaxed);
+    audio_service(audio_owed.load(std::memory_order_acquire));
+}
+
 // Free running: the GPU's steps the timeline owes (advance_machine), under the GPU's lock only, the
 // machine's let go: the millisecond's tick, the display's events where due, a held ring's poll.
 bool core::gpu_steps() {
@@ -1481,13 +1515,10 @@ bool core::advance_machine(u64 step) {
             ehci_interrupt(i);
         }
         ohci_frames();
-        // The XMA decoder's running contexts served, then the audio engines play on.
-        if (u32 contexts; xma.peek(0x0, contexts)) xmad.service(ram, RAM_SIZE, contexts, machine_cycles);
-        {
-            const audio_guard held(*this);
-            audio.advance(machine_cycles, audio_memory());
-            audio_interrupt();
-        }
+        // The XMA decoder's running contexts served, then the audio engines play on: here on the
+        // fixed clock; free running, as work of its own (queue_audio).
+        if (free_running.load(std::memory_order_acquire)) queue_audio(machine_cycles);
+        else audio_service(machine_cycles);
         apply_guest_patches();
         // A command processor ring held by a WAIT_REG_MEM tries again (and the display's events):
         // below, with the GPU's other steps.
