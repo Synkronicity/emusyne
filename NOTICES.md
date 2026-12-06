@@ -1,7 +1,8 @@
 # Third-Party Notices
 
 Emusyne is distributed under the PolyForm Noncommercial License 1.0.0, with an
-additional permission for videos, streams and other content (see `LICENSE`).
+additional permission for videos, streams and other content, and no license for
+machine-learning training (see `LICENSE`).
 That license covers Emusyne's own code only. The third-party code below keeps its
 original license, and the required copyright and permission notices are kept,
 either in the component's own license file or source headers or reproduced below.

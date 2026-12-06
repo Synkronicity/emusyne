@@ -92,6 +92,20 @@ people play or control the software remotely as a service, such as a cloud
 gaming or remote-play service. For any other commercial use, ask raddad772 for
 a separate license.
 
+## No machine-learning use
+
+These terms do not give anyone, for any purpose, commercial or not, a license to
+use the software, its source code, its documentation or any other part of this
+repository to train, fine-tune or otherwise develop a machine-learning model,
+including a large language model, or to collect it into a dataset for that use.
+Using a tool, including an AI assistant, to read, build, run or change the
+software is not affected, as long as no part of the software is kept to train or
+fine-tune a model.
+
+raddad772 expressly reserves these rights, including under Article 4(3) of
+Directive (EU) 2019/790 on text and data mining and under any similar law
+elsewhere.
+
 ## Name
 
 These terms do not license the Emusyne name. If you distribute a changed
