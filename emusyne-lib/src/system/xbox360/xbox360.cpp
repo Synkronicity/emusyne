@@ -208,6 +208,7 @@ void core::reset() {
         const audio_guard held(*this);
         audio.reset();
         audio_irq = false;
+        audio_publish();
     }
     audio_io.store(0, std::memory_order_relaxed);
     ethernet.reset();
@@ -914,6 +915,24 @@ void core::free_stop() {
                              static_cast<unsigned long long>(timed[i].second & ~1ull & ~(1ull << 61)), 1e3 * static_cast<double>(timed[i].first) / static_cast<double>(freq));
             std::fprintf(stderr, "\n");
         }
+        // The busiest exact addresses, with how they were reached.
+        {
+            std::vector<std::pair<u64, u64>> exact;
+            for (const auto &[physical, ways] : io_hist_eas()) {
+                u64 n = 0;
+                for (const auto &[text, count] : ways) n += count;
+                exact.push_back({n, physical});
+            }
+            std::sort(exact.rbegin(), exact.rend());
+            for (size_t i = 0; i < exact.size() && i < 8; ++i) {
+                std::fprintf(stderr, "[xbox360]   %011llx %llu:", static_cast<unsigned long long>(exact[i].second), static_cast<unsigned long long>(exact[i].first));
+                std::vector<std::pair<u64, std::string>> ways;
+                for (const auto &[text, count] : io_hist_eas()[exact[i].second]) ways.push_back({count, text});
+                std::sort(ways.rbegin(), ways.rend());
+                for (size_t j = 0; j < ways.size() && j < 8; ++j) std::fprintf(stderr, " [%s] %llu", ways[j].second.c_str(), static_cast<unsigned long long>(ways[j].first));
+                std::fprintf(stderr, "\n");
+            }
+        }
         // All of them, then those that took the machine's lock (marked with bit 60).
         for (const bool locked : {false, true}) {
             std::fprintf(stderr, "[xbox360] device accesses by address%s:", locked ? ", under the machine's lock" : "");
@@ -1139,6 +1158,13 @@ void core::setup_ci() {
     // spinning there ends within FREE_CHUNK and the next turn parks the thread (idle_parked).
     m.charged = [](void *opaque, u64 ea) {
         return static_cast<core *>(opaque)->idle_parking && ea >= IDLE_TOP && ea < IDLE_END;
+    };
+    // The registers native code may do itself (jit::io_spec), free running: each thread's task
+    // priority at the interrupt controller (+0x08 of its block, doublewords: the kernel's IRQL, read
+    // and written millions of times a second), and the audio engines' positions (+0x4, words: the
+    // audio driver polls them). Found by the access's translation now; forgotten at any change.
+    m.native_io = [](void *opaque, PPC::core &c, u64 ea, u32 size, bool store, PPC::jit::io_spec &s) {
+        return static_cast<core *>(opaque)->native_register(c, ea, size, store, s);
     };
     m.code_page = [](void *opaque, PPC::core &, u64 ea, u32 &physical) {
         auto *self = static_cast<core *>(opaque);
@@ -1457,6 +1483,7 @@ void core::audio_service(u64 now) {
     }
     const audio_guard held(*this);
     audio.advance(now, audio_memory());
+    audio_publish();
     audio_interrupt();
 }
 

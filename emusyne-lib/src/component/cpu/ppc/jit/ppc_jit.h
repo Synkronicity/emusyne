@@ -98,11 +98,29 @@ enum guard : u8 { G_EVENT = 0, G_FP = 1, G_VEC = 2, G_FP_VEC = 3 };
 // one a bl in the trace pushed) or at its page's end. A segment is charged to the budget at its
 // start, as a block is, so a slice ends where the CI's does. A conditional branch back to the
 // trace's start (or a b there) is a native loop.
+// A device access specialized (the owner, 2026-12-06: "things we know are going to be polled being
+// native is good"): a register the machine keeps in a word of host memory, reached at the effective
+// address `ea` when its cell was demoted to a device's. Native code compares the access's address
+// with that one and, where they match, reads the word (load-acquire) or, for a task priority, writes
+// it (store-release) itself; elsewhere it calls the machine as any device access. `word` holds the
+// register as the bus gives it (as load_translated returns it). The interrupt controller's task
+// priority: `check` the thread's pending and fresh vectors (one doubleword), so a write that would
+// let a pending interrupt through takes the machine's path instead.
+// A run of `count` such registers (each thread's task priority: one block a thread) lies at `ea` +
+// i * `ea_stride`, their words at `word` + i * `word_stride` (`check` likewise): native code takes
+// the one the address falls on exactly.
+struct io_spec {
+    enum kind_t : u8 { NONE, READ, PRIORITY } kind{NONE};
+    u64 ea{};
+    const void *word{}, *check{};
+    u32 count{1}, ea_stride{}, word_stride{};
+};
 struct trace_segment {
     u64 ea{};
     u32 physical{};
     std::vector<u32> words;
     std::vector<bool> io;
+    std::vector<io_spec> specs; // beside io (empty: none)
 };
 struct trace {
     std::vector<trace_segment> segments;
@@ -145,6 +163,8 @@ struct native_block {
     // The instructions it calls C for (a device's access, a VMX op without an inline form), for the
     // census: what keeps native code calling out.
     std::vector<u32> calls;
+    // Device accesses it does itself (io_spec), and how many.
+    u16 specialized{};
     // Its conditional branches by how they decide (the census): on NZCV, on a CR bit, on a register.
     u16 flag_branches{}, bit_branches{}, reg_branches{};
     // Hard links (rule 6): each static exit to a block in its own page, a `b` slot (an instruction

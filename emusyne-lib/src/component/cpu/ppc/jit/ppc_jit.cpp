@@ -133,6 +133,9 @@ struct compiler {
     bool free{};
     bool went_round{};
     std::vector<u32> calls;
+    // The device access being emitted's specialization (io_spec), and how many the block has.
+    io_spec cur_spec{};
+    u16 specialized{};
     // Conditional branches by how they decide: on NZCV, on a CR bit (tbz/tbnz), on a register.
     u16 flag_branches{}, bit_branches{}, reg_branches{};
     // The trace being compiled: the segment under way; whether another follows the current one
@@ -450,6 +453,81 @@ struct compiler {
                 loaded &= ~(1u << g);
             }
         }
+        // A specialized cell (io_spec, free running): its address as the helper forms it, from the
+        // registers in memory, against the one it was specialized at; where they match, the register's
+        // word in host memory read (load-acquire) or, a task priority, written (store-release), with no
+        // call, the registers' state as the call leaves it. Elsewhere, and where a task priority's
+        // write would let a pending interrupt through, the machine's path below.
+        u32 spec_done = ~0u;
+        const io_spec spec = cur_spec;
+        if (free && spec.kind != io_spec::NONE && (spec.kind == io_spec::READ ? !k.store : (k.store && !k.rev && k.size == 8)) &&
+            (spec.count == 1 || std::has_single_bit(spec.ea_stride))) {
+            const u32 rb = f_rb(op);
+            if (ra == 0 && !k.update) a.movz(T0, 0, 0);
+            else a.ldr_off(T0, CPU, L.gpr + 8 * ra, 8);
+            if (k.indexed) {
+                a.ldr_off(T1, CPU, L.gpr + 8 * rb, 8);
+                a.add(T0, T0, T1);
+            } else {
+                add_const(T0, T0, k.ds ? static_cast<i16>(op & 0xfffc) : f_simm(op));
+            }
+            if (!sf) a.uxtw(T0, T0);
+            a.mov_imm(T1, spec.ea);
+            u32 other, other2 = ~0u;
+            if (spec.count > 1) {
+                // One of a run: the offset from the first, within the run and exactly on a register;
+                // its index times the words' stride on to the first word.
+                a.sub(T1, T0, T1);
+                a.mov_imm(T2, static_cast<u64>(spec.count) * spec.ea_stride);
+                a.cmp(T1, T2);
+                other = a.b_cond(HS);
+                // (The stride a power of two: the machine's runs are pages.)
+                a.lsr_imm(T3, T1, static_cast<u32>(std::countr_zero(spec.ea_stride)));
+                a.and_imm(T4, T1, spec.ea_stride - 1);
+                other2 = a.cbnz(T4, 0, true); // not exactly on a register
+                a.mov_imm(T2, spec.word_stride);
+                a.mul(T3, T3, T2);
+                a.mov_imm(T2, reinterpret_cast<u64>(spec.word));
+                a.add(T2, T2, T3);
+            } else {
+                a.cmp(T0, T1);
+                other = a.b_cond(NE);
+                a.mov_imm(T2, reinterpret_cast<u64>(spec.word));
+            }
+            u32 lets_through = ~0u;
+            if (spec.kind == io_spec::READ) {
+                a.ldar(T3, T2, k.size == 8);
+                if (k.rev) {
+                    if (k.size == 4) a.rev32(T3, T3);
+                    else if (k.size == 8) a.rev64(T3, T3);
+                }
+                if (k.sign && k.size == 4) a.sxtw(T3, T3);
+                a.str_off(T3, CPU, L.gpr + 8 * rd, 8);
+            } else {
+                // The highest pending vector not fresh, above the new priority's low byte: let through.
+                a.ldr_off(T3, CPU, L.gpr + 8 * rd, 8);
+                a.add_imm(T4, T2, static_cast<u32>(static_cast<const u8 *>(spec.check) - static_cast<const u8 *>(spec.word)));
+                a.ldar(D1, T4);
+                a.lsr_imm(D0, D1, 32);
+                a.bic(D1, D1, D0, false);
+                const u32 none = a.cbz(D1);
+                a.clz(D1, D1, false);
+                a.movz(D0, 31, 0, false);
+                a.sub(D1, D0, D1, false);
+                a.lsl_imm(D1, D1, 2, false);
+                a.and_imm(D0, T3, 0xff, false);
+                a.cmp(D1, D0, false);
+                lets_through = a.b_cond(HI);
+                a.bind(none, a.pos());
+                a.stlr(T3, T2);
+            }
+            if (k.update) a.str_off(T0, CPU, L.gpr + 8 * ra, 8);
+            ++specialized;
+            spec_done = a.b();
+            a.bind(other, a.pos());
+            if (other2 != ~0u) a.bind(other2, a.pos());
+            if (lets_through != ~0u) a.bind(lets_through, a.pos());
+        }
         // x30 (the run loop's return) kept over the call; sp stays 16-aligned.
         a.sub_imm(SP, SP, 16);
         a.str_off(30, SP, 0, 8);
@@ -473,6 +551,7 @@ struct compiler {
         a.str_off(T0, RS, L.rs_exit, 1);
         leave();
         a.bind(completed, a.pos());
+        if (spec_done != ~0u) a.bind(spec_done, a.pos());
         return result::done;
     }
     // The floating-point instructions (ppc_fpu.cpp's semantics), under the block's G_FP guard.
@@ -3103,6 +3182,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
         }
         for (u32 i = 0; i < ts.words.size(); ++i) {
             const bool io = i < ts.io.size() && ts.io[i];
+            c.cur_spec = io && i < ts.specs.size() ? ts.specs[i] : io_spec{};
             const compiler::result r = io ? c.emit_io(ts.words[i], cia, i) : c.emit(ts.words[i], cia, i);
             if (r == compiler::result::end_before) {
                 if (ends_at_op) *ends_at_op = ts.words[i];
@@ -3175,6 +3255,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     b->links = std::move(c.links);
     b->calls = std::move(c.calls);
     b->flag_branches = c.flag_branches, b->bit_branches = c.bit_branches, b->reg_branches = c.reg_branches;
+    b->specialized = c.specialized;
     const size_t bytes = 16 + a.w.size() * 4;
     u8 *mem;
     {

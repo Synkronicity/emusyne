@@ -1302,6 +1302,45 @@ void engine::describe(u64 pc) {
     }
 }
 
+// A device cell just demoted (under the lock, c's registers as before the access): its site kept
+// where the machine keeps that register in host memory, in either mode (a cell the boot's fixed clock
+// demoted is specialized once free running); specs are made from it only free running (build_trace:
+// the fixed clock's device accesses stay the machine's, exact).
+void engine::note_io_spec(core &c, u32 at_physical, u32 op, bool sf) {
+    if (!m.native_io) return;
+    jit::access_desc k;
+    if (!jit::describe_access(op, k)) return;
+    const u32 ra = (op >> 16) & 31, rb = (op >> 11) & 31;
+    const u64 base = ra == 0 && !k.update ? 0 : c.regs.gpr[ra];
+    const u64 d = k.indexed ? c.regs.gpr[rb] : static_cast<u64>(static_cast<i64>(static_cast<i16>(k.ds ? (op & 0xfffc) : (op & 0xffff))));
+    const u64 ea = sf ? base + d : zext32(base + d);
+    jit::io_spec s;
+    if (!m.native_io(m.opaque, c, ea, k.size, k.store, s)) return; // not a register it keeps
+    io_sites[at_physical] = {ea, k.size, k.store};
+    // Every address of the run, for io_specs_stale.
+    for (u32 r = 0; r < s.count; ++r) {
+        const u64 at = s.ea + u64{r} * s.ea_stride;
+        const u32 n = spec_ea_count.load(std::memory_order_relaxed);
+        bool known = false;
+        for (u32 i = 0; i < n && i < spec_eas.size(); ++i) known |= spec_eas[i].load(std::memory_order_relaxed) == at;
+        if (known) continue;
+        if (n < spec_eas.size()) spec_eas[n].store(at, std::memory_order_relaxed);
+        spec_ea_count.store(n + 1, std::memory_order_release);
+    }
+}
+
+// A translation changed: every specialized cell forgotten, and the blocks built from its page (under
+// the lock, at the loop's top).
+void engine::forget_io_specs() {
+    std::unordered_set<u32> pages;
+    pages.swap(spec_pages);
+    for (u32 page : pages) {
+        invalidate_page(page);
+        if (m.invalidate_code) m.invalidate_code(m.opaque, page);
+    }
+    ++stats.io_specs_forgotten;
+}
+
 void engine::back_edge_event(const u64 *gprs, u64 pc) {
     const std::lock_guard held(lock);
     jit::native_block *nb = nullptr;
@@ -1418,6 +1457,16 @@ jit::trace engine::build_trace(core &c, const block &b) {
             const bool io = io_instructions.count(at) != 0;
             seg.words.push_back(word);
             seg.io.push_back(io);
+            if (io && m.native_io && free_layouts())
+                if (const auto site = io_sites.find(at); site != io_sites.end()) {
+                    jit::io_spec s;
+                    if (m.native_io(m.opaque, c, site->second.ea, site->second.size, site->second.store, s)) {
+                        seg.specs.resize(seg.io.size());
+                        seg.specs.back() = s;
+                        spec_pages.insert(at >> 12);
+                        ++stats.io_specs_made;
+                    }
+                }
             seen.insert(cia);
             ++total;
             if (io) break;
@@ -1633,6 +1682,10 @@ u64 engine::run(core &c, u64 budget) {
         }
         if (!shared) graveyard.clear();
         if (any_done.load(std::memory_order_acquire)) adopt();
+        if (specs_stale.load(std::memory_order_acquire)) [[unlikely]] {
+            const std::lock_guard held(lock);
+            if (specs_stale.exchange(false, std::memory_order_acq_rel) && !spec_pages.empty()) forget_io_specs();
+        }
         if (rebuild_page != ~0u) {
             const std::lock_guard held(lock);
             if (rebuild_page != ~0u) {
@@ -1963,6 +2016,7 @@ bool engine::window_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     if (const u32 at_physical = b->physical + 4 * instruction;
         (outside || slow_demote()) ? ++slow_counts[at_physical] == 4 : (m.device && m.device(m.opaque, c, linear, write))) {
         io_instructions.insert(at_physical);
+        if (!outside) note_io_spec(c, at_physical, b->words[instruction], b->sf);
         rebuild_page = at_physical >> 12;
     }
     active->budget += static_cast<i64>(b->n - instruction);
@@ -2025,6 +2079,10 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     if (const u32 at_physical = sg.physical + 4 * instruction;
         (outside || slow_demote()) ? ++slow_counts[at_physical] == 4 : (m.device && m.device(m.opaque, c, linear, write))) {
         io_instructions.insert(at_physical);
+        if (const u8 *ram = m.ram(m.opaque); ram && !outside) {
+            const u8 *w = ram + at_physical;
+            note_io_spec(c, at_physical, (u32(w[0]) << 24) | (u32(w[1]) << 16) | (u32(w[2]) << 8) | w[3], nb->sf);
+        }
         rebuild_page = at_physical >> 12;
     }
     // What the segment did not run, back (the exact layout's: free running's charges are not exact,
@@ -2140,6 +2198,15 @@ void engine::print_stats() const {
         }
     std::vector<std::pair<std::string, u64>> calls(called.begin(), called.end());
     std::sort(calls.begin(), calls.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+    // The device accesses native code does itself (io_spec), by its blocks' entries.
+    {
+        u64 spec_entries = 0, blocks_with = 0;
+        for (const auto &[code, nb] : by_code)
+            if (nb->specialized) spec_entries += nb->executions * nb->specialized, ++blocks_with;
+        std::fprintf(stderr, "[ppc-jit census] specialized device cells: %llu resolved in traces, their pages dropped at %llu translation changes; in %llu blocks, %llu by entries\n",
+                     static_cast<unsigned long long>(s.io_specs_made), static_cast<unsigned long long>(s.io_specs_forgotten),
+                     static_cast<unsigned long long>(blocks_with), static_cast<unsigned long long>(spec_entries));
+    }
     // How native code's conditional branches decide, by its blocks' entries.
     u64 on_flags = 0, on_bit = 0, on_reg = 0;
     for (const auto &[code, nb] : by_code) {

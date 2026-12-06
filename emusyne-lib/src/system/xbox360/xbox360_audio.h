@@ -50,6 +50,8 @@ struct engine {
 
 struct core {
     engine engines[2]{};
+    // An engine's +0x4 as a read returns it: the descriptor played, the last valid one, the bytes left.
+    u32 position(u32 e) const { return engines[e].index | (engines[e].last_valid << 8) | (engines[e].remaining << 16); }
     u32 setting{};
     bool setting_written{};
     u32 channel_status{};

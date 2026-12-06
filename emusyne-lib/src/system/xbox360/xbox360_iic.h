@@ -23,9 +23,9 @@ static constexpr u8 VECTOR_NONE = 0x7c;
 
 struct thread_block {
     u64 logical_id{};    // +0x00: this thread's bit in IPI masks
-    u64 task_priority{}; // +0x08
+    u64 task_priority{}; // +0x08: native code reads and writes it too (jit::io_spec), so atomically
     u64 spurious{};      // +0x70: the vector an acknowledge with nothing pending returns
-    u32 pending{};       // a bit per vector (vector >> 2)
+    u32 pending{};       // a bit per vector (vector >> 2); with `fresh` after it, one doubleword (io_spec's check)
     // Vectors another thread's IPI made pending in the round now running: not deliverable until the
     // next round (new_round). A real IPI takes time to reach its target while its sender runs on;
     // here threads take turns, and without this a target later in the same round could take the
@@ -40,6 +40,15 @@ struct thread_block {
     // Which of the registers have been written since power-on.
     bool id_written{}, priority_written{}, spurious_written{};
 };
+
+// The task priority as native code may have left it (load-acquire, store-release: io_spec's).
+inline u64 priority(const thread_block &b) {
+    return std::atomic_ref<u64>(const_cast<u64 &>(b.task_priority)).load(std::memory_order_acquire);
+}
+inline void set_priority(thread_block &b, u64 v) { std::atomic_ref<u64>(b.task_priority).store(v, std::memory_order_release); }
+
+static_assert(offsetof(thread_block, fresh) == offsetof(thread_block, pending) + 4 && offsetof(thread_block, pending) % 8 == 0,
+              "pending and fresh: one aligned doubleword (native code reads them so)");
 
 struct core {
     std::array<thread_block, THREADS> blocks{};

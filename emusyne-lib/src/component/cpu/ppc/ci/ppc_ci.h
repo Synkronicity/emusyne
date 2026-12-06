@@ -101,6 +101,9 @@ struct machine {
     // translation faults, whose interrupt the interpreter then raises. These never throw.
     bool (*io_read)(void *opaque, core &c, u64 ea, u32 size, u64 &value){};
     bool (*io_write)(void *opaque, core &c, u64 ea, u32 size, u64 value){};
+    // Free running, a device access the machine keeps a register of in host memory (jit::io_spec):
+    // at effective address `ea`, as thread c translates it now; false for any other.
+    bool (*native_io)(void *opaque, core &c, u64 ea, u32 size, bool store, jit::io_spec &s){};
     // Free running, code the machine wants charged (its idle loop, where a turn parks the thread):
     // left to the CI's cells, which charge the budget, as free running's native code does not, so
     // a chunk spinning there ends and its turn parks it. Null: none.
@@ -153,6 +156,8 @@ struct counters {
     u64 forced_slow{};
     // Free running's events taken at a loop's back edge (the rest at a block's entry).
     u64 back_edge_events{};
+    // Device cells specialized (jit::io_spec), and the times a translation change forgot them all.
+    u64 io_specs_made{}, io_specs_forgotten{};
     // Free running's kicks: those that moved native code to the exit context, those that armed a
     // chain's pages (the vCPU stopped outside native code), and the time disarming took after (the
     // counter's ticks).
@@ -241,6 +246,23 @@ struct engine {
     bool charged(u64 ea) const { return free_running && m.charged && m.charged(m.opaque, ea); }
     // A stall watch's question (jit_guards::describe): the native block at pc, the thread's state.
     static void describe(u64 pc);
+    // A translation changed: where it can reach a specialized device cell's address (a TLB entry's
+    // range within its segment covering one's offset, that one's segment, or a wider change), their
+    // pages are dropped at the loop's next look. Called under the machine's lock: the addresses are
+    // read from spec_eas, without the engine's.
+    void io_specs_stale(const mapping_change &change) {
+        const u32 n = spec_ea_count.load(std::memory_order_acquire);
+        bool hit = n > spec_eas.size() || (change.kind != mapping_change::tlb_entry && change.kind != mapping_change::segment);
+        for (u32 i = 0; !hit && i < n; ++i) {
+            const u64 ea = spec_eas[i].load(std::memory_order_relaxed);
+            if (change.kind == mapping_change::segment) hit = ((ea >> 28) & 0xfffffffffull) == change.begin;
+            else hit = (ea & 0x0fffffffull) >= change.begin && (ea & 0x0fffffffull) < change.end;
+        }
+        if (hit) specs_stale.store(true, std::memory_order_release);
+    }
+    // The specialized cells' effective addresses (up to 16; past that, every change counts).
+    std::array<std::atomic<u64>, 16> spec_eas{};
+    std::atomic<u32> spec_ea_count{};
     // The calling thread's state (the guard handler's and the kick's, outside the engine).
     static engine_thread_state &thread_state() { return tls; }
     // A back edge's guard (free running's layout) took an event: the registers its loop held back
@@ -272,6 +294,21 @@ struct engine {
     // or an address the window cannot hold: built as interpreter exits, not faults. Their slow
     // accesses so far, and the page whose blocks are to be rebuilt.
     std::unordered_set<u32> io_instructions;
+    // Device cells to specialize (jit::io_spec, free running), by the instruction's physical address:
+    // the effective address, size and direction it was demoted at (kept), the spec resolved each
+    // time a trace is built, on the building thread (machine::native_io). The pages blocks with specs
+    // were built from: invalidated at any translation change (io_specs_stale, from the machine), at
+    // the loop's next look, so their rebuilds resolve them again.
+    struct io_site {
+        u64 ea;
+        u32 size;
+        bool store;
+    };
+    std::unordered_map<u32, io_site> io_sites;
+    std::unordered_set<u32> spec_pages;
+    std::atomic<bool> specs_stale{};
+    void note_io_spec(core &c, u32 at_physical, u32 op, bool sf);
+    void forget_io_specs();
     std::unordered_map<u32, u32> slow_counts;
     u32 rebuild_page{~0u};
     block *build(core &c, u64 ea, u32 physical, bool sf);

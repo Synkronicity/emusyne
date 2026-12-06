@@ -153,6 +153,9 @@ struct buffer {
     // Insert the low `width` bits of rn at bit `lsb` of rd.
     void bfi(u32 rd, u32 rn, u32 lsb, u32 width, bool x = true) { const u32 b = x ? 64 : 32; put((x ? 0xB3400000u : 0x33000000u) | ((b - lsb) % b) << 16 | (width - 1) << 10 | rn << 5 | rd); }
     void clz(u32 rd, u32 rn, bool x = true) { put((x ? 0xDAC01000u : 0x5AC01000u) | rn << 5 | rd); }
+    // Load-acquire and store-release (another core's stores seen in order, ours seen by it so).
+    void ldar(u32 rt, u32 rn, bool x = true) { put((x ? 0xC8DFFC00u : 0x88DFFC00u) | rn << 5 | rt); }
+    void stlr(u32 rt, u32 rn, bool x = true) { put((x ? 0xC89FFC00u : 0x889FFC00u) | rn << 5 | rt); }
     void rev64(u32 rd, u32 rn) { put(0xDAC00C00u | rn << 5 | rd); }
     void rev32(u32 rd, u32 rn) { put(0x5AC00800u | rn << 5 | rd); }
     void rev16(u32 rd, u32 rn) { put(0x5AC00400u | rn << 5 | rd); }

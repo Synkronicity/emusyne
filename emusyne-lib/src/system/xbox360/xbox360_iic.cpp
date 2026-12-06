@@ -12,7 +12,7 @@ u8 core::deliverable_held(u32 t) const {
     const thread_block &b = blocks[t];
     const u32 ready = b.pending & ~b.fresh;
     for (u32 v = 31; v > 0; --v)
-        if ((ready >> v) & 1) return (v << 2) > (b.task_priority & 0xff) ? static_cast<u8>(v << 2) : VECTOR_NONE;
+        if ((ready >> v) & 1) return (v << 2) > (priority(b) & 0xff) ? static_cast<u8>(v << 2) : VECTOR_NONE;
     return VECTOR_NONE;
 }
 
@@ -67,7 +67,7 @@ bool core::read(u32 offset, u32 size, u64 &value, const char *&why) {
         case 0x08:
             if (!b.priority_written)
                 report_unmodelled("xbox360 interrupt controller", "task priority read before written: reads 0");
-            value = b.task_priority;
+            value = priority(b);
             return true;
         // Acknowledge: the highest deliverable vector moves from pending to in service; with none,
         // 0x7C (Linux's init reads this until it returns PRIO_NONE).
@@ -76,7 +76,7 @@ bool core::read(u32 offset, u32 size, u64 &value, const char *&why) {
             // 0x7C is also a vector a chip source can be routed to: the 4532 hypervisor wakes thread 0
             // with it after a clock change (HV+0x63BC routes source 2 to 0x7C with its priority at
             // 0x78) and acknowledges it here. Taken like any other where pending above the priority.
-            if (v == VECTOR_NONE && ((b.pending >> 31) & 1) && VECTOR_NONE > (b.task_priority & 0xff)) {
+            if (v == VECTOR_NONE && ((b.pending >> 31) & 1) && VECTOR_NONE > (priority(b) & 0xff)) {
                 b.pending &= ~(1u << 31);
                 if (b.in_service_count < b.in_service.size()) b.in_service[b.in_service_count++] = VECTOR_NONE;
                 value = VECTOR_NONE;
@@ -128,7 +128,7 @@ bool core::write(u32 offset, u32 size, u64 value, u32 &ipi_targets, const char *
     touched(offset / BLOCK);
     switch (offset % BLOCK) {
         case 0x00: b.logical_id = value; b.id_written = true; return true;
-        case 0x08: b.task_priority = value; b.priority_written = true; return true;
+        case 0x08: set_priority(b, value); b.priority_written = true; return true;
         // IPI generation: bits 16-23 the target threads (by LogicalIdentification), the low byte the
         // vector (libxenon and the hypervisor write 0x140078: vector 0x78 to IDs 0x04 and 0x10).
         case 0x10: {
@@ -150,7 +150,7 @@ bool core::write(u32 offset, u32 size, u64 value, u32 &ipi_targets, const char *
             if (b.in_service_count) --b.in_service_count;
             else report_unmodelled("xbox360 interrupt controller", "an end of interrupt with none in service");
             if (offset % BLOCK == 0x68) {
-                b.task_priority = value;
+                set_priority(b, value);
                 b.priority_written = true;
             }
             return true;

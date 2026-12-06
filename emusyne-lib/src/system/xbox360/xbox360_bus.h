@@ -46,6 +46,7 @@
 // Addresses are from Free60's boot ROM and NAND pages.
 namespace XBOX360 {
 std::map<u64, u64> &io_hist(); // xbox360_memory.cpp: XBOX360_IO_HIST's counts
+std::map<u64, std::map<std::string, u64>> &io_hist_eas(); // and the effective addresses that reached them
 
 // Physical addresses. A real-mode effective address with its top bit set names one directly by its
 // low 42 bits; 0x8000020000010000 is the boot ROM's RAM.
@@ -395,6 +396,13 @@ struct core final : jsm_system {
         ~audio_guard() { c.audio_busy.store(false, std::memory_order_release); }
     };
     std::atomic<u32> audio_io{};
+    // Each engine's +0x4 as the bus gives it (as load_translated returns it), published under the
+    // audio lock after every change (store-release) for native code's specialized reads
+    // (jit::io_spec: a load-acquire, no lock); at most an audio millisecond behind the engines.
+    alignas(8) std::array<u64, 2> audio_pub{};
+    void audio_publish();
+    // The registers native code may do itself (jit::io_spec; machine::native_io): xbox360_memory.cpp.
+    bool native_register(PPC::core &c, u64 ea, u32 size, bool store, PPC::jit::io_spec &s);
     // The XMA decoder's own lock, as the audio controller's: its service (each running context's
     // decoding) and the CPU's accesses to its registers (kicks, stops, the running bits), so a long
     // decode never holds up the audio position's reads.

@@ -164,6 +164,7 @@ translation core::classify(translation t, u64 physical) {
 void core::mapping_changed(const PPC::mapping_change &c) {
     const machine_guard guard(*this);
     ++mapping_changes;
+    ci.io_specs_stale(c); // a specialized device cell's address may reach elsewhere now
     xlat_epoch.fetch_add(1, std::memory_order_relaxed);
     // HRMOR and HID6 are taken as one register each for the chip: a core's committed write reaches
     // every core. Only the boot loaders write them (CB and CD, on core 0: HRMOR at 0x30036A4,
@@ -370,6 +371,64 @@ void core::audio_frame(u32 engine, u32 value) {
     audio_ring->push(left / 32768.0f, right / 32768.0f);
 }
 
+void core::audio_publish() {
+    for (u32 e = 0; e < 2; ++e) std::atomic_ref<u64>(audio_pub[e]).store(swap_lanes(audio.position(e), 4), std::memory_order_release);
+}
+
+// The registers native code may do itself (jit::io_spec), free running: each thread's task priority
+// at the interrupt controller (+0x08 of its block, doublewords: the kernel's IRQL, read and written
+// millions of times a second), and the audio engines' positions (+0x4, words: the audio driver
+// polls them). Found by the access's translation now (thread c's); forgotten at any change.
+bool core::native_register(PPC::core &c, u64 ea, u32 size, bool store, PPC::jit::io_spec &s) {
+    // XBOX360_NO_IO_SPECS=1: none; =iic or =audio: that one's not.
+    static const char *off = std::getenv("XBOX360_NO_IO_SPECS");
+    static const bool no_iic = off && (std::strcmp(off, "audio") != 0), no_audio = off && (std::strcmp(off, "iic") != 0);
+    PPC::core *was = running;
+    if (!tls_cpu) running = &c;
+    const translation t = translate(ea, store ? access::write : access::read);
+    if (t.what == translation::kind::fault || t.what == translation::kind::ram) {
+        running = was;
+        return false;
+    }
+    const u64 physical = t.physical;
+    if (!no_iic && physical >= IIC::BASE && physical < IIC::BASE + THREADS * IIC::BLOCK && (physical - IIC::BASE) % IIC::BLOCK == 0x08 && size == 8) {
+        const u32 t0 = static_cast<u32>((physical - IIC::BASE) / IIC::BLOCK);
+        auto &b = iic.blocks[t0];
+        s.kind = store ? PPC::jit::io_spec::PRIORITY : PPC::jit::io_spec::READ;
+        s.ea = ea;
+        s.word = &b.task_priority;
+        s.check = &b.pending; // pending, then fresh: one doubleword
+        // The code is the threads' alike, each reaching its own block: where all six blocks lie at
+        // addresses a block apart as they do in RAM (as the kernel maps them), the run of six.
+        const u64 first = ea - u64{t0} * IIC::BLOCK;
+        bool linear = ea >= u64{t0} * IIC::BLOCK;
+        for (u32 i = 0; linear && i < THREADS; ++i) {
+            const translation u = translate(first + u64{i} * IIC::BLOCK, store ? access::write : access::read);
+            linear = u.what != translation::kind::fault && u.what != translation::kind::ram && u.physical == IIC::BASE + u64{i} * IIC::BLOCK + 0x08;
+        }
+        if (linear) {
+            s.ea = first;
+            s.word = &iic.blocks[0].task_priority;
+            s.check = &iic.blocks[0].pending;
+            s.count = THREADS;
+            s.ea_stride = IIC::BLOCK;
+            s.word_stride = sizeof(IIC::thread_block);
+        }
+        running = was;
+        return true;
+    }
+    if (u32 io{}; !no_audio && !store && size == 4 && io_window(physical, 4, io))
+        if (const u32 base = audio_io.load(std::memory_order_acquire); base && (io - base == 0x4 || io - base == 0x14)) {
+            s.kind = PPC::jit::io_spec::READ;
+            s.ea = ea;
+            s.word = &audio_pub[(io - base) >> 4];
+            running = was;
+            return true;
+        }
+    running = was;
+    return false;
+}
+
 void core::audio_interrupt() {
     const bool level = audio.irq();
     if (level && !audio_irq) pci_interrupt(12);
@@ -516,6 +575,7 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
                               : smc.read(offset, reg, why, sizeof why);
         if (ok) value = swap_lanes(reg, 4);
     }
+    if (device == audio_bar) audio_publish();
     if (!ok) cpu().stop("%s at I/O %08x: %s", writing ? "write" : "read", io, why);
     return ok;
 }
@@ -741,6 +801,23 @@ void io_hist_note(u64 physical, bool write) {
     const std::lock_guard held(m);
     ++io_hist()[(physical & ~0xfull) | (write ? 1 : 0)];
 }
+// XBOX360_IO_HIST=1: for each device address (exact), the effective addresses and access sizes it
+// was reached by, the threads, and whether data translation was on (MSR[DR]), printed beside the
+// counts.
+std::map<u64, std::map<std::string, u64>> &io_hist_eas() {
+    static std::map<u64, std::map<std::string, u64>> h;
+    return h;
+}
+void io_hist_where(u64 ea, u64 physical, u32 size, bool write, const PPC::core &c) {
+    static const bool on = std::getenv("XBOX360_IO_HIST") != nullptr;
+    if (!on) return;
+    char text[96];
+    std::snprintf(text, sizeof text, "%s%u ea %llx t%u dr%d", write ? "w" : "r", size, static_cast<unsigned long long>(ea), c.regs.pir,
+                  (c.regs.msr & PPC::MSR_DR) ? 1 : 0);
+    static std::mutex m;
+    const std::lock_guard held(m);
+    ++io_hist_eas()[physical][text];
+}
 std::map<u64, u64> &io_hist() {
     static std::map<u64, u64> h;
     return h;
@@ -755,6 +832,7 @@ u64 core::load_translated(u64 ea, u32 size, access a, const translation &t) {
         return v;
     }
     io_hist_note(t.physical, false);
+    io_hist_where(ea, t.physical, size, false, cpu());
     // The interrupt controller's registers: its own lock, not the machine's (a read wakes nobody).
     if (t.physical >= IIC::BASE && t.physical < IIC::BASE + IIC::END && !iic_machine_locked)
         if (u64 v{}; iic_access(t.physical, size, false, v)) return v;
@@ -769,6 +847,7 @@ u64 core::load_translated(u64 ea, u32 size, access a, const translation &t) {
                 const audio_guard held(*this);
                 ok = audio.read(io - base, reg, std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire), audio_memory(),
                                 why, sizeof why);
+                audio_publish();
             }
             if (ok) return swap_lanes(reg, 4);
             // Refused: the locked path below stops the machine with its reason.
@@ -900,6 +979,7 @@ void core::write_translated(u64 ea, u32 size, u64 value, const translation &t) {
         return;
     }
     io_hist_note(t.physical, true);
+    io_hist_where(ea, t.physical, size, true, cpu());
     // The interrupt controller's registers: its own lock, not the machine's. Its IPI register too
     // free running, where a wake of a suspended thread raised without the machine's lock waits for
     // the timeline's next step (interrupt_wakes); the fixed clock's IPIs keep the machine's lock,
