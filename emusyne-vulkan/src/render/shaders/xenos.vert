@@ -125,10 +125,12 @@ xenos_vertex xenos_run(const float index) {
 }
 
 // PA_CL_VTE_CNTL: bits 0-5 the viewport's x, y, z scale and offset; bit 8 x and y already divided
-// by w, bit 9 z; bit 10 w already its reciprocal. The window position, and w.
+// by w, bit 9 z; bit 10 (VTX_W0_FMT) the shader's w is w itself, not its reciprocal (AMD's R6xx
+// register reference: "the incoming W0 is not 1/W0"; clear, the shader wrote 1/w). The window
+// position, and w.
 vec4 xenos_window(const vec4 pos) {
     const uint vte = xenos_draw.control.x;
-    const float w = (vte & 0x400u) != 0u ? 1.0 / pos.w : pos.w;
+    const float w = (vte & 0x400u) != 0u ? pos.w : 1.0 / pos.w;
     vec3 p = pos.xyz;
     if ((vte & 0x100u) == 0u) p.xy /= w;
     if ((vte & 0x200u) == 0u) p.z /= w;
