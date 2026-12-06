@@ -1733,6 +1733,14 @@ static bool listed_option(const jsm_core_option &opt, bool live) {
     return true;
 }
 
+static bool is_os_spatial_choice_available(const jsm_core_option &opt, int idx,
+                                           const AppSettings &settings, const char *core_key) {
+    if (!opt.key || idx < 0 || idx >= opt.num_choices) return true;
+    if (std::strcmp(opt.key, "headphones_spatial") != 0) return true;
+    if (opt.choices[idx].value != 2) return true;
+    return resolve_xbox_audio_route(settings, core_key).os_spatial_available;
+}
+
 static bool option_available(imgui_emusyne_app &app, const jsm_core_option &opt);
 
 // The sticks a running game's own settings cover (AppSettings' input_game sections, the first controller's):
@@ -1788,11 +1796,22 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
     const auto add_options = [&](bool developer) {
         if (!options) return;
         std::string_view category{"\x01"};
+        bool advanced_emitted = false;
         for (const jsm_core_option &opt : *options) {
-            // What this computer cannot do is not offered (AirPods head tracking off a Mac).
-            if (!listed_option(opt, settings_live) || developer_option(opt) != developer || !option_available(app, opt)) continue;
+            // What this computer cannot do is not offered (AirPods head tracking off a Mac), and
+            // conditional Xbox audio options follow the resolved endpoint and sub-mode.
+            if (!listed_option(opt, settings_live) || developer_option(opt) != developer ||
+                !option_available(app, opt) || !xbox_audio_option_visible(opt.key, app.settings, core_key))
+                continue;
             const std::string_view next = opt.description ? opt.description->category : std::string_view{};
-            if (next != category) {
+            if (next == "Advanced") {
+                if (!advanced_emitted) {
+                    advanced_emitted = true;
+                    rows.push_back({settings_row::heading, "Advanced"});
+                    rows.push_back({settings_row::advanced_toggle, "Advanced options"});
+                }
+                if (!advanced_options_open) continue;
+            } else if (next != category) {
                 category = next;
                 rows.push_back({settings_row::heading, developer ? "Developer" : next.empty() ? "Options" : std::string(next)});
             }
@@ -2165,16 +2184,41 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
             if (opt->consumer == COC_core) app.fsys->sys->option_changed(opt->key, opt->value);
             return;
         }
+        const i32 prev_value = opt->value;
         if (opt->kind == jsm_core_option::OPTION_BOOL) opt->value = opt->value ? 0 : 1;
         else if (opt->num_choices > 0) {
             const int n = opt->num_choices;
-            opt->value = opt->choices[((opt->choice_index() + (step ? step : 1)) % n + n) % n].value;
+            const int delta = step ? step : 1;
+            int idx = opt->choice_index();
+            for (int probe = 0; probe < n; ++probe) {
+                idx = ((idx + delta) % n + n) % n;
+                if (is_os_spatial_choice_available(*opt, idx, app.settings, core_key)) break;
+            }
+            opt->value = opt->choices[idx].value;
         }
-        if (!opt->runtime_only) app.settings.set_core_option(core_key, opt->key, opt->value);
-        if (live && opt->consumer == COC_core && !opt->construct_only) app.fsys->sys->option_changed(opt->key, opt->value);
-        else if (live && opt->construct_only) show_toast("Takes effect the next time the game starts");
+        if (!opt->runtime_only) {
+            app.settings.set_core_option(core_key, opt->key, opt->value);
+            if (opt->value != prev_value)
+                sync_xbox_audio_option_change(app.settings, core_key, opt->key, opt->value,
+                                              live ? app.fsys->sys : nullptr);
+        }
+        const u32 active_ch = live ? app.fsys->active_audio_ring_channels : 0;
+        const bool is_live_audio = xbox_audio_option_live(opt->key, app.settings, core_key, active_ch);
+        if (live && opt->consumer == COC_core && !opt->construct_only && is_live_audio)
+            app.fsys->sys->option_changed(opt->key, opt->value);
+        else if (live && (opt->construct_only || !is_live_audio))
+            show_toast("Takes effect the next time the game starts");
+        if (live && is_live_audio &&
+            (std::strcmp(opt->key, "audio_endpoint") == 0 ||
+             std::strcmp(opt->key, "headphones_spatial") == 0 ||
+             std::strcmp(opt->key, "speakers_layout") == 0 ||
+             std::strcmp(opt->key, "head_tracking") == 0))
+            app.fsys->apply_live_xbox_audio(app.settings);
         break;
     }
+    case settings_row::advanced_toggle:
+        advanced_options_open = !advanced_options_open;
+        break;
     case settings_row::fast_forward: {
         const int speed = std::clamp(app.settings.get_ff_speed_global() + (step ? step : 1) * 100, 200, 1600);
         app.settings.set_ff_speed_global(speed);
@@ -2426,7 +2470,7 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
 
 static std::string setting_value(imgui_emusyne_app &app, const console_ui::settings_row &row,
                                  const core_mode_description *model, std::vector<jsm_core_option> *options,
-                                 const char *core_key) {
+                                 const char *core_key, bool advanced_open = false) {
     switch (row.kind) {
     case console_ui::settings_row::model: return model ? std::string(model->label) : "";
     case console_ui::settings_row::option: {
@@ -2436,6 +2480,8 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
         if (opt->kind == jsm_core_option::OPTION_BOOL) return opt->value ? "On" : "Off";
         return opt->num_choices ? opt->choices[opt->choice_index()].label : "";
     }
+    case console_ui::settings_row::advanced_toggle:
+        return advanced_open ? "Shown" : "Hidden";
     case console_ui::settings_row::fast_forward: {
         char speed[16];
         std::snprintf(speed, sizeof(speed), "%gx", app.settings.get_ff_speed_global() / 100.0);
@@ -2528,7 +2574,7 @@ static bool cycles(const console_ui::settings_row &row, std::vector<jsm_core_opt
         return opt && opt->kind != jsm_core_option::OPTION_BUTTON;
     }
     switch (row.kind) {
-    case row_t::model: case row_t::fast_forward: case row_t::on_boot: case row_t::stick_dpad: case row_t::pad_player:
+    case row_t::model: case row_t::advanced_toggle: case row_t::fast_forward: case row_t::on_boot: case row_t::stick_dpad: case row_t::pad_player:
     case row_t::keyboard_player: case row_t::deck_rumble: case row_t::invert_y: case row_t::stick_dead_zone:
     case row_t::trigger_dead_zone: case row_t::window_mode: case row_t::full_gui: case row_t::perf_log:
     case row_t::inspector_memory: case row_t::system: case row_t::xbox_hardware: case row_t::mic_enabled:
@@ -2672,7 +2718,7 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
             const float lw = std::min(text_size(22 * s, row.label.c_str()).x, label_room);
             dl->AddCircleFilled({a.x + 22 * s + lw + 14 * s, text_y + 11 * s}, 4.5f * s, scaled(accent, 1.0f));
         }
-        std::string value = setting_value(app, row, mode, options, core_key);
+        std::string value = setting_value(app, row, mode, options, core_key, advanced_options_open);
         unsigned int value_color = focused ? COL_TEXT : COL_DIM;
         if (row.kind == settings_row::bios_folder || row.kind == settings_row::bios_file || row.kind == settings_row::bios_find)
             value = bios_row_value(app, row, mode, value_color);
@@ -2741,6 +2787,8 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
         if (const jsm_core_option *opt = row.kind == settings_row::option ? find_option(options, row.key) : nullptr) {
             if (!option_available(app, *opt)) help = "Not available on this computer.";
             else if (opt->description) help = std::string(opt->description->help);
+        } else if (row.kind == settings_row::advanced_toggle) {
+            help = "Low-level Xbox EEPROM audio flags and AV pack overrides. Usually unnecessary.";
         } else if (row.kind == settings_row::model) {
             help = "The model a game runs on when its file does not decide: a 32X game always runs on a 32X.";
         } else if (row.kind == settings_row::inspector_memory) {
@@ -3876,7 +3924,9 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     std::vector<jsm_core_option> *live_options = app.fsys->sys ? &app.fsys->sys->options : nullptr;
     for (const std::string &key : quick_options(app)) {
         const jsm_core_option *opt = find_option(live_options, key);
-        if (!opt || !listed_option(*opt, true) || !option_available(app, *opt)) continue;
+        if (!opt || !listed_option(*opt, true) || !option_available(app, *opt) ||
+            !xbox_audio_option_visible(opt->key, app.settings, core_key))
+            continue;
         items.push_back({quick_option, opt->label, key});
     }
     // The running machine's picture options (the Dreamcast's perceptual color, which the desktop has beside the

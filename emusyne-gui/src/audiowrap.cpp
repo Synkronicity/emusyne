@@ -249,6 +249,8 @@ struct audiowrap_streams {
     std::vector<std::unique_ptr<audio_stream>> v;
     std::unique_ptr<windows_spatial_sink> win_spatial;
     u32 device_channels{2}; // the open device's samples a frame; set before it starts
+    audio_sink_preference open_sink_preference{audio_sink_preference::auto_detect};
+    bool open_force_stereo_output{false};
     std::atomic<u32> latency_cap_ms{0};
     std::atomic<bool> muted{false};
     // Callback periods a playing stream could not fill (silence), and latency-cap skips.
@@ -802,6 +804,11 @@ bool audiowrap::spatial_sink_active() const noexcept
     return started && impl && impl->win_spatial && impl->win_spatial->running();
 }
 
+bool audiowrap::backend_invalidated() const noexcept
+{
+    return started && impl && impl->win_spatial && impl->win_spatial->invalidated();
+}
+
 // Set the pace ratio (host_refresh / guest_refresh) used by the refresh-snap feature. The audio callback
 // re-tunes each resampling stream's input rate to this so audio stays in sync with the snapped frame pacing
 // (no ring drift). 1.0 = native rate (no snap). Cheap; the actual resampler retune happens on the audio
@@ -962,6 +969,9 @@ i32 audiowrap::init_backend()
     if (!impl || impl->v.empty()) return -1;
     if (started) shutdown_backend();
 
+    impl->open_sink_preference = sink_preference;
+    impl->open_force_stereo_output = force_stereo_output;
+
     // A 5.1 stream nothing renders spatially (on macOS the spatial mixer does) goes to the device as it
     // is where the device has more than two channels: a 5.1 or 7.1 output, or headphones under Windows
     // Sonic or Dolby Atmos. The device then opens in its own channels and layout; everything else stays
@@ -1049,15 +1059,16 @@ i32 audiowrap::init_backend()
 
     // Each stream's mix frames and their route into the device's.
     const u32 device_channels = w->device.playback.channels;
+    const u32 dev_rate = w->device.sampleRate;
     impl->device_channels = device_channels;
     for (auto &sp : impl->v) {
         audio_stream &s = *sp;
         const bool discrete = s.ring.channels == 6 && !(s.spatial && s.spatial->ready()) && device_channels > 2;
         const u32 mix = discrete ? 6 : 2;
-        const bool resamp = s.sample_rate != output_rate;
-        if (resamp && (!s.resample || mix != s.mix_channels)) {
+        const bool resamp = s.sample_rate != dev_rate;
+        if (resamp) {
             const u32 lpf = s.lpf ? s.lpf : (s.sample_rate >> 1);
-            ClownResampler_HighLevel_Init(&s.resampler, static_cast<cc_u8f>(mix), s.sample_rate, output_rate, lpf);
+            ClownResampler_HighLevel_Init(&s.resampler, static_cast<cc_u8f>(mix), s.sample_rate, dev_rate, lpf);
             s.lpf = lpf;
             s.applied_in_rate = s.sample_rate;
             s.cur_base_rate = s.sample_rate;
@@ -1106,6 +1117,73 @@ void audiowrap::shutdown_backend()
         delete w;
         w = nullptr;
     }
+}
+
+int audiowrap::reopen_backend()
+{
+    if (!impl || impl->v.empty()) return -1;
+    if (started || w || impl->win_spatial) shutdown_backend();
+    return init_backend();
+}
+
+void audiowrap::update_live_routing(bool spatial, audio_downmix_mode downmix)
+{
+    if (!impl) return;
+    bool spatial_changed = false;
+#if defined(__APPLE__)
+    for (auto &sp : impl->v) {
+        if (sp->ring.channels != 6) continue;
+        if ((sp->spatial != nullptr) != spatial) {
+            spatial_changed = true;
+            break;
+        }
+    }
+#endif
+    const bool reopen = impl->open_sink_preference != sink_preference
+                     || impl->open_force_stereo_output != force_stereo_output
+                     || spatial_changed
+                     || backend_invalidated();
+    if (!reopen) {
+        set_downmix_mode(downmix);
+        return;
+    }
+
+    const bool was_started = started;
+    if (was_started) shutdown_backend();
+#if defined(__APPLE__)
+    for (auto &sp : impl->v) {
+        audio_stream &s = *sp;
+        if (s.ring.channels != 6) continue;
+        s.binaural.reset();
+        if (spatial) {
+            if (!s.spatial) {
+                s.spatial = std::make_unique<spatial_renderer>();
+                const spatial_renderer::output kind = spatial_renderer::default_output();
+                if (s.spatial->init(s.sample_rate, 128, kind)) {
+                    s.spatial->follow_default_output();
+                    s.spatial->follow_head();
+                    if (!s.holds_head) {
+                        head_tracking::acquire();
+                        s.holds_head = true;
+                    }
+                } else {
+                    s.spatial.reset();
+                }
+            }
+        } else {
+            s.spatial.reset();
+            if (s.holds_head) {
+                head_tracking::release();
+                s.holds_head = false;
+            }
+        }
+    }
+#else
+    (void)spatial;
+    for (auto &sp : impl->v) sp->binaural.reset();
+#endif
+    set_downmix_mode(downmix);
+    if (was_started) reopen_backend();
 }
 
 void audiowrap::shutdown()

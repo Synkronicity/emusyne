@@ -108,7 +108,7 @@ struct console_ui {
 
     // One row of a settings list: a heading or a note (no option), an option, or an action.
     struct settings_row {
-        enum kind_t { heading, note, model, option, fast_forward, on_boot, stick_dpad, other_settings, controllers,
+        enum kind_t { heading, note, model, option, advanced_toggle, fast_forward, on_boot, stick_dpad, other_settings, controllers,
                       pad_player, keyboard_player, deck_rumble, invert_y, stick_dead_zone, trigger_dead_zone,
                       bios_folder, bios_file, bios_find, games_folder, games_folder_add, window_mode, full_gui, perf_log, inspector_memory, save_report, hotkeys, hotkey,
                       xbox_saves, xbox_disk, xbox_disk_new, xbox_disk_own, xbox_hardware, systems, system, systems_all, systems_none,
@@ -243,6 +243,7 @@ private:
     bool bios_panel_shown{};                  // the missing-BIOS panel was up last frame
     bool load_error_shown{};                  // the load-error panel was up last frame
     bool bios_recheck{};                      // a folder was chosen or a search applied: may the launch go on?
+    bool advanced_options_open{};             // collapsible "Advanced" options section (collapsed by default)
     int disk_focus{};
     bool disk_panel_shown{};
     bool quit_asked{};                        // B on the first screen: "Quit?" is up

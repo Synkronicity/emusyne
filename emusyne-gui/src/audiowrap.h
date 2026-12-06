@@ -87,8 +87,11 @@ struct audiowrap {
     // Initialise and start miniaudio.  add_stream() must have been called first.
     int  init_backend();
     void shutdown_backend();
+    int  reopen_backend();
+    void update_live_routing(bool spatial, audio_downmix_mode downmix);
     bool backend_running() const { return started; }
     bool spatial_sink_active() const noexcept;
+    bool backend_invalidated() const noexcept;
 
     // ── Lifecycle ──────────────────────────────────────────────────────────
     void shutdown(); // stop backend + free all streams

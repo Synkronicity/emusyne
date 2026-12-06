@@ -257,17 +257,37 @@ CT_OPTION_CHOICES(video_mode_choices,
     CT_CHOICE("letterbox", "Letterbox", 2),
     CT_CHOICE("widescreen", "Widescreen (anamorphic 16:9)", 3),
     CT_CHOICE("automatic", "Automatic (widescreen where the game supports it)", 4));
-CT_OPTION_CHOICES(spatial_audio_choices,
-    CT_CHOICE("automatic", "Automatic", 2),
-    CT_CHOICE("on", "On", 1),
-    CT_CHOICE("off", "Off", 0));
+CT_OPTION_CHOICES(audio_endpoint_choices,
+    CT_CHOICE("automatic", "Automatic", 0),
+    CT_CHOICE("headphones", "Headphones", 1),
+    CT_CHOICE("speakers", "Speakers", 2));
+#if defined(_WIN32) || defined(__APPLE__)
+CT_OPTION_CHOICES(headphones_spatial_choices,
+    CT_CHOICE("automatic", "Automatic", 0),
+    CT_CHOICE("binaural", "Built-in Binaural", 1),
+    CT_CHOICE("os_spatial", "OS Spatial Audio", 2),
+    CT_CHOICE("discrete_51", "Discrete 5.1 passthrough", 3));
+#else
+CT_OPTION_CHOICES(headphones_spatial_choices,
+    CT_CHOICE("automatic", "Automatic", 0),
+    CT_CHOICE("binaural", "Built-in Binaural", 1),
+    CT_CHOICE("discrete_51", "Discrete 5.1 passthrough", 3));
+#endif
 CT_OPTION_CHOICES(head_tracking_choices,
     CT_CHOICE("off", "Off", 0),
     CT_CHOICE("macos", "macOS (recentres itself)", 1),
     CT_CHOICE("emusyne", "Emusyne (macOS 14+, Motion & Fitness access)", 2));
+CT_OPTION_CHOICES(speakers_layout_choices,
+    CT_CHOICE("automatic", "Automatic", 0),
+    CT_CHOICE("stereo", "Stereo (2.0)", 1),
+    CT_CHOICE("surround_51", "5.1 Surround", 2));
 CT_OPTION_CHOICES(dsp_emulation_choices,
+    CT_CHOICE("automatic", "Automatic", -1),
     CT_CHOICE("emulated", "On (accurate)", 1),
     CT_CHOICE("off", "Off (performance)", 0));
+CT_OPTION_CHOICES(eeprom_audio_choices,
+    CT_CHOICE("surround", "Surround (Dolby Digital + Surround)", 0),
+    CT_CHOICE("stereo", "Stereo (2ch / Sensaura XTC)", 1));
 CT_OPTION_CHOICES(disc_loading_choices,
     CT_CHOICE("auto", "Automatic", 5),
     CT_CHOICE("async", "Into memory in the background", 0),
@@ -284,16 +304,6 @@ CT_OPTION_CHOICES(hd_mode_choices,
     CT_CHOICE("480p", "480p", 2),
     CT_CHOICE("720p", "480p and 720p", 3),
     CT_CHOICE("1080i", "480p, 720p and 1080i", 4));
-CT_OPTION_CHOICES(audio_mode_choices,
-    CT_CHOICE("dashboard", "Dashboard", 0),
-    CT_CHOICE("stereo", "Stereo", 1),
-    CT_CHOICE("mono", "Mono", 2),
-    CT_CHOICE("surround", "Dolby Surround", 3));
-CT_OPTION_CHOICES(digital_audio_choices,
-    CT_CHOICE("dashboard", "Dashboard", 0),
-    CT_CHOICE("off", "Off", 1),
-    CT_CHOICE("dolby_digital", "Dolby Digital", 2),
-    CT_CHOICE("dolby_digital_dts", "Dolby Digital and DTS", 3));
 CT_OPTION_CHOICES(time_zone_choices, CT_CHOICE("dashboard", "Dashboard", 0), CT_CHOICE("host", "This computer's", 1));
 CT_OPTION_CHOICES(cpu_choices,
     CT_CHOICE("recompiler", "Recompiler", 0),
@@ -393,36 +403,38 @@ CT_OPTIONS(options,
                        "less CPU work in scenes with many draws, a little more GPU work. The picture is "
                        "the same. Where the Xbox's CPU runs in a hypervisor (Windows, Linux). Applies "
                        "when a game next starts.")),
-    CT_FRONTEND_OPTION_CHOICE("spatial_audio", "Spatial audio (5.1)", 2, spatial_audio_choices,
+    CT_FRONTEND_OPTION_CHOICE("audio_endpoint", "Audio endpoint", 0, audio_endpoint_choices,
         CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
-        CT_OPTION_HELP("Play the console's 5.1 around you. Automatic: on when, as Emusyne starts, the sound "
-                       "output has more than two channels (a 5.1 or 7.1 output, or headphones with Windows "
-                       "Sonic or Dolby Atmos on) or, on macOS, is headphones. macOS: headphones as virtual "
-                       "speakers that stay put as you turn your head (AirPods). Windows "
-                       "and Linux: to a 5.1 or 7.1 output's own speakers (on Linux, the sound server's "
-                       "surround profile). A stereo output gets the console's stereo fold. Games mix "
-                       "full 5.1 only for Dolby Digital, so the console says Dolby Digital (Advanced "
-                       "AV pack) unless you set Digital audio or AV pack yourself. Applies at the "
-                       "next start."),
-        CT_OPTION_REQUIRES("frontend.spatial_audio")),
-    CT_FRONTEND_OPTION_BOOL("audio_headphones", "Headphones", 0,
+        CT_OPTION_HELP("What you are listening on. Automatic detects connected headphones or speakers, "
+                       "OS spatial audio (Windows Sonic, Dolby Atmos, Apple Spatial Audio), and 5.1/7.1 "
+                       "speaker setups. Switches live unless switching to or from Sensaura XTC.")),
+    CT_FRONTEND_OPTION_CHOICE("headphones_spatial", "Headphone audio", 0, headphones_spatial_choices,
         CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
-        CT_OPTION_HELP("Listening on headphones. When Spatial audio is On or Automatic and Windows Sonic, "
-                       "Dolby Atmos, or Apple Spatial Audio is active, uses OS spatial audio; otherwise "
-                       "renders the console's 5.1 mix through built-in binaural HRTF instead of a speaker "
-                       "stereo fold-down. Applies at the next start.")),
+        CT_OPTION_HELP("How 5.1 console sound is rendered for headphones. Automatic uses OS Spatial Audio when "
+                       "active and falls back to Built-in 3D Binaural HRTF. OS Spatial Audio uses Windows Sonic, "
+                       "Dolby Atmos, or Apple Spatial Audio when enabled. Discrete 5.1 passthrough sends raw "
+                       "6-channel surround to an external sound card or virtualizer (such as SBX) when available, "
+                       "falling back to Built-in Binaural otherwise. Switches live.")),
     CT_FRONTEND_OPTION_CHOICE("head_tracking", "Head tracking (AirPods)", 1, head_tracking_choices,
         CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
         CT_OPTION_HELP("With head-tracking headphones the sound stays put as you turn. macOS: "
                        "the system tracks and recentres. Emusyne: Emusyne tracks (it asks for "
                        "Motion access; Recenter Head Tracking sets the front)."),
         CT_OPTION_REQUIRES("frontend.head_tracking")),
-    CT_CORE_OPTION_CHOICE("xbox_dsp_emulation", "Audio DSPs", 1, dsp_emulation_choices,
+    CT_FRONTEND_OPTION_CHOICE("speakers_layout", "Speaker layout", 0, speakers_layout_choices,
+        CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
+        CT_OPTION_HELP("How console sound feeds speakers. Automatic selects 5.1 Surround on multi-channel outputs "
+                       "and Stereo (2.0) otherwise. Switches live when compatible.")),
+    CT_CORE_OPTION_BOOL("xbox_sensaura_xtc", "Sensaura 3D Speaker XTC", 0,
         CT_OPTION_CATEGORY("Audio"),
-        CT_OPTION_HELP("The console's two audio DSPs. On: the game's effects (reverb, filters) "
-                       "as the console plays them. Off, for slow computers: every sound still "
-                       "plays, without those effects. Switches at once; effects a game set while "
-                       "off return when it sets them again."),
+        CT_OPTION_HELP("Uses DirectSound's built-in 2-channel speaker crosstalk cancellation and switches the "
+                       "console EEPROM to Stereo (2.0). Best for close desktop stereo speakers; off gives "
+                       "full 5.1 Surround / BS.775 fold-down. Applies at the next restart.")),
+    CT_CORE_OPTION_CHOICE("xbox_dsp_emulation", "Audio DSPs", -1, dsp_emulation_choices,
+        CT_OPTION_CATEGORY("Audio"),
+        CT_OPTION_HELP("The console's two audio DSPs. Automatic enables accurate DSPs on 3+ desktop cores and "
+                       "uses the fast HLE mixer with built-in Freeverb reverb on dual-core CPUs and Android. "
+                       "Switches at once."),
         CT_OPTION_LEGACY_VALUE(1)),
     CT_CORE_OPTION_CHOICE("xbox_region", "Console region", 4, region_choices,
         CT_OPTION_CATEGORY("Console"),
@@ -431,11 +443,6 @@ CT_OPTIONS(options,
                        "without a disc, the machine's own. A game from another region can "
                        "refuse to start or restart itself. Applies at the next restart."),
         CT_OPTION_LEGACY_VALUE(0)),
-    CT_CORE_OPTION_CHOICE("xbox_av_pack", "AV pack", 0, av_pack_choices,
-        CT_OPTION_CATEGORY("Console"),
-        CT_OPTION_HELP("The AV cable the console has. Digital audio needs the Advanced or "
-                       "HDTV pack, 480p and HD modes the HDTV pack. Applies at the next "
-                       "restart.")),
     CT_CORE_OPTION_CHOICE("xbox_network", "Network", 0, network_choices,
         CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Console"),
         CT_OPTION_HELP("Plugs in the console's network cable: it reaches the internet through "
@@ -454,20 +461,21 @@ CT_OPTIONS(options,
         CT_OPTION_HELP("The progressive and HD modes the TV accepts (games use them only with "
                        "the HDTV pack). Applies at the next restart."),
         CT_OPTION_LEGACY_VALUE(0)),
-    CT_CORE_OPTION_CHOICE("xbox_audio_mode", "Audio mode", 1, audio_mode_choices,
-        CT_OPTION_CATEGORY("Dashboard Overrides"),
-        CT_OPTION_HELP("The dashboard's audio mode. Dolby Surround: surround mixed into the "
-                       "stereo (Pro Logic). Applies at the next restart."),
-        CT_OPTION_LEGACY_VALUE(0)),
-    CT_CORE_OPTION_CHOICE("xbox_digital_audio", "Digital audio", 1, digital_audio_choices,
-        CT_OPTION_CATEGORY("Dashboard Overrides"),
-        CT_OPTION_HELP("Dolby Digital and DTS on the optical output (needs an AV pack with "
-                       "one). Applies at the next restart."),
-        CT_OPTION_LEGACY_VALUE(0)),
     CT_CORE_OPTION_CHOICE("xbox_time_zone", "Time zone", 1, time_zone_choices,
         CT_OPTION_CATEGORY("Dashboard Overrides"),
         CT_OPTION_HELP("This computer's time zone and daylight-saving rules, or the "
                        "dashboard's. Applies at the next restart."),
+        CT_OPTION_LEGACY_VALUE(0)),
+    CT_CORE_OPTION_CHOICE("xbox_eeprom_audio", "EEPROM audio mode", 0, eeprom_audio_choices,
+        CT_OPTION_CATEGORY("Advanced"),
+        CT_OPTION_HELP("Dashboard EEPROM audio flag override written at console boot (0x98). Surround enables "
+                       "5.1 Dolby Digital + Dolby Surround (0x00010002); Stereo outputs 2.0 PCM (0x00000000). "
+                       "Linked with Sensaura 3D Speaker XTC. Applies at the next restart.")),
+    CT_CORE_OPTION_CHOICE("xbox_av_pack", "AV pack", 2, av_pack_choices,
+        CT_OPTION_CATEGORY("Advanced"),
+        CT_OPTION_HELP("The AV cable the console has. Digital audio needs the Advanced or "
+                       "HDTV pack, 480p and HD modes the HDTV pack. Defaults to HDTV. "
+                       "Applies at the next restart."),
         CT_OPTION_LEGACY_VALUE(0)));
 MODES(CT_CORE_MODE("xbox.lle", "Xbox", jsm::systems::XBOX, "xbox.console",
     CT_MODE_CONFIGURATION(configuration), CT_MODE_OPTIONS(options), CT_MODE_FIRMWARE(firmware),

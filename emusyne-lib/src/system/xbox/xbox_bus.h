@@ -483,7 +483,7 @@ struct core final : jsm_system {
     console_settings console_options;
     host_time_zone host_zone;
     bool host_zone_known{};
-    u8 av_pack{6};
+    u8 av_pack{1};
     void apply_console_options();
     // The game disc in the drive, default.xbe's certificate, and the x87 precision: FP32, the Xbox's own.
     u32 disc_title{};
