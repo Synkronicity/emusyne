@@ -405,6 +405,12 @@ CT_OPTIONS(options,
                        "AV pack) unless you set Digital audio or AV pack yourself. Applies at the "
                        "next start."),
         CT_OPTION_REQUIRES("frontend.spatial_audio")),
+    CT_FRONTEND_OPTION_BOOL("audio_headphones", "Headphones", 0,
+        CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
+        CT_OPTION_HELP("Listening on headphones. When Spatial audio is On or Automatic and Windows Sonic, "
+                       "Dolby Atmos, or Apple Spatial Audio is active, uses OS spatial audio; otherwise "
+                       "renders the console's 5.1 mix through built-in binaural HRTF instead of a speaker "
+                       "stereo fold-down. Applies at the next start.")),
     CT_FRONTEND_OPTION_CHOICE("head_tracking", "Head tracking (AirPods)", 1, head_tracking_choices,
         CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
         CT_OPTION_HELP("With head-tracking headphones the sound stays put as you turn. macOS: "

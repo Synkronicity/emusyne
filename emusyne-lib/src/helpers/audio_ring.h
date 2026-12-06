@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <cmath>
 #include "int.h"
 
 #ifdef EMUSYNE_AUDIO_CAPTURE
@@ -371,15 +372,27 @@ struct audio_output_ring {
     }
 };
 
+inline f32 audio_soft_limit_c1(f32 x) noexcept
+{
+    constexpr f32 THRESHOLD = 0.92f;
+    constexpr f32 HEADROOM  = 1.0f - THRESHOLD; // 0.08f
+    const f32 ax = std::abs(x);
+    if (ax <= THRESHOLD) return x;
+    const f32 over = ax - THRESHOLD;
+    return std::copysign(THRESHOLD + HEADROOM * (over / (over + HEADROOM)), x);
+}
+
 // The Xbox's encoder DSP folds 5.1, L C R Ls Rs LFE, for the analog outputs in Stereo mode:
 // L + C/sqrt2 + Ls/sqrt2 and R + C/sqrt2 + Rs/sqrt2, the LFE left out. In the Dolby modes the
 // console's analog output is instead a Dolby Surround Lt/Rt, the surrounds phase-shifted.
 inline void audio_frame_to_stereo(const f32 *frame, u32 channels, f32 &l, f32 &r)
 {
     if (channels == 6) {
-        constexpr f32 k = 0.70710678f;
-        l = frame[0] + k * (frame[1] + frame[3]);
-        r = frame[2] + k * (frame[1] + frame[4]);
+        constexpr f32 kCenter   = 0.70710678f; // -3.01 dB
+        constexpr f32 kSurround = 0.70710678f; // -3.01 dB
+        constexpr f32 kGain     = 0.58578644f; // 1 / (1 + sqrt(0.5)) = -4.64 dB summing headroom
+        l = audio_soft_limit_c1((frame[0] + kCenter * frame[1] + kSurround * frame[3]) * kGain);
+        r = audio_soft_limit_c1((frame[2] + kCenter * frame[1] + kSurround * frame[4]) * kGain);
     } else {
         l = frame[0];
         r = channels > 1 ? frame[1] : frame[0];

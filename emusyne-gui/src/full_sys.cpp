@@ -35,6 +35,7 @@
 #include "helpers/buf.h"
 #include "full_sys.h"
 #include "spatial_audio_mac.h"
+#include "spatial_sound_win.h"
 #include "voice_audio.h"
 #include "bios_service.h"
 #include "helpers/work_pool.h"
@@ -633,6 +634,8 @@ void full_system::setup_audio(AppSettings *settings)
 
     audio.fps = static_cast<f32>(core_fps);
     audio.clear_streams();
+    audio.sink_preference = audio_sink_preference::auto_detect;
+    audio.force_stereo_output = false;
 
     for (physical_io_device *pio_ptr : live_pios()) {
         physical_io_device &pio = *pio_ptr;
@@ -648,11 +651,38 @@ void full_system::setup_audio(AppSettings *settings)
         // mix_volume lives in a union zeroed at construction; cores that omit
         // it end up with 0.0f — treat that as "not set" and default to 1.0f.
         f32 vol = (chan.mix_volume > 0.0f) ? chan.mix_volume : 1.0f;
-        const bool spatial = chan.max_channels >= 6 && chan.layout == JSM_AUDIO_5_1 && settings && sys &&
-            five_one_wanted(*settings, AppSettings::sys_to_core_key(sys->kind), sys->kind);
-        chan.num = spatial ? 6 : 2;
+        const bool supports_51 = chan.max_channels >= 6 && chan.layout == JSM_AUDIO_5_1 && settings && sys;
+        const char *core_key = sys ? AppSettings::sys_to_core_key(sys->kind) : "";
+        const bool wants_51 = supports_51 && five_one_wanted(*settings, core_key, sys->kind);
+        chan.num = wants_51 ? 6 : 2;
+        bool spatial = false;
+        auto downmix = audio_downmix_mode::itu_bs775;
+        if (wants_51) {
+            const i32 spatial_choice = settings->get_core_option(
+                core_key, "spatial_audio", core_option_default(sys->kind, "spatial_audio"));
+            const bool headphones = settings->get_core_option(core_key, "audio_headphones", 0) != 0;
+#if defined(_WIN32)
+            const windows_sound_output win = probe_windows_sound_output();
+            const bool use_win_spatial = (spatial_choice != 0) && win.spatial_objects;
+            audio.sink_preference = use_win_spatial
+                ? audio_sink_preference::win_spatial_bed : audio_sink_preference::miniaudio_out;
+            audio.force_stereo_output = !use_win_spatial && (headphones || win.spatial_objects);
+            downmix = headphones ? audio_downmix_mode::binaural : audio_downmix_mode::itu_bs775;
+#elif defined(__APPLE__)
+            const bool use_mac_spatial = (spatial_choice != 0);
+            audio.sink_preference = audio_sink_preference::miniaudio_out;
+            audio.force_stereo_output = !use_mac_spatial && headphones;
+            downmix = headphones ? audio_downmix_mode::binaural : audio_downmix_mode::itu_bs775;
+            spatial = use_mac_spatial;
+#else
+            (void)spatial_choice;
+            audio.sink_preference = audio_sink_preference::miniaudio_out;
+            audio.force_stereo_output = headphones;
+            downmix = headphones ? audio_downmix_mode::binaural : audio_downmix_mode::itu_bs775;
+#endif
+        }
         chan.ring = audio.add_stream(chan.sample_rate, chan.num,
-                                    vol, chan.low_pass_filter, spatial);
+                                    vol, chan.low_pass_filter, spatial, downmix);
         audiochans.push_back(&chan);
     }
 
@@ -1886,7 +1916,7 @@ bool five_one_output_supported()
 {
 #if defined(__APPLE__)
     if (__builtin_available(macOS 12.0, *)) return true;
-#elif defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
+#elif defined(_WIN32) || defined(__linux__) || defined(__ANDROID__)
     return true;
 #endif
     return false;
@@ -1895,8 +1925,16 @@ bool five_one_output_supported()
 bool five_one_wanted(const AppSettings &settings, const char *core_key, jsm::systems kind)
 {
     if (kind != jsm::systems::XBOX || !five_one_output_supported()) return false;
-    const i32 choice = settings.get_core_option(core_key, "spatial_audio", core_option_default(kind, "spatial_audio"));
-    if (choice != 2) return choice != 0;
+    const i32 spatial_choice = settings.get_core_option(core_key, "spatial_audio", core_option_default(kind, "spatial_audio"));
+    const bool headphones = settings.get_core_option(core_key, "audio_headphones", 0) != 0;
+    if (headphones) return true;
+#if defined(_WIN32)
+    const windows_sound_output win = probe_windows_sound_output();
+    if (spatial_choice == 1) return true;
+    if (spatial_choice == 2) return win.spatial_objects || win.mix_channels > 2;
+    return !win.spatial_objects && win.mix_channels > 2;
+#else
+    if (spatial_choice != 2) return spatial_choice != 0;
     static const bool surround = [] {
 #if defined(__APPLE__)
         // macOS renders the 5.1 for headphones (AirPods and the like) as virtual speakers.
@@ -1910,6 +1948,7 @@ bool five_one_wanted(const AppSettings &settings, const char *core_key, jsm::sys
         return channels > 2;
     }();
     return surround;
+#endif
 }
 
 // The Xbox's 5.1 needs the console set up for it: games mix discrete 5.1 only when the console
