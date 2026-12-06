@@ -427,6 +427,9 @@ struct core {
     bool write(u32 offset, u8 width, u32 value);
     scanout_geometry scanout() const {
         if (dark_until_start && !scanout_starts) return {};
+        // VGA SR01 bit 5, Screen Off: the picture is black. A title may set it while it loads (NASCAR Heat 2002 for
+        // 7.7 s, over a back buffer it never drew).
+        if (vga.seq[1] & 0x20) return {};
         return crtc_scanout([this](u8 index) { return prmcio.extended[index]; }, pcrtc.start, general_control, tv_fields);
     }
     static constexpr size_t retained_capacity = 32;
