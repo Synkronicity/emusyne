@@ -1286,8 +1286,37 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     }
     const u32 spr = ((op >> 16) & 31) | (((op >> 11) & 31) << 5);
     if (name == "mftb" && (spr == 268 || spr == 269)) {
-        // Free running, the machine keeps the time base live (bus::time_base): its cell reads it.
-        if (live_time_base) return result::end_before;
+        // Free running, the machine keeps the time base live (bus::time_base): its function called
+        // from native code (rule 1: a call, not an exit; it was free running's commonest end, ~15k
+        // a second), the guest registers in memory over it and those in caller-saved host
+        // registers let go. On the fixed clock (live_time_base off) the shared one, loaded.
+        if (live_time_base) {
+            if (!free || !L.read_tb) return result::end_before;
+            calls.push_back(op);
+            write_back();
+            vclean();
+            dirty = 0;
+            for (u32 g = 0; g < 32; ++g)
+                if (host[g] != 0xff && host[g] <= 8) {
+                    free_regs[free_count++] = host[g];
+                    host[g] = 0xff;
+                    loaded &= ~(1u << g);
+                }
+            evicted = true; // a loop with a call does not keep its registers
+            a.sub_imm(SP, SP, 16);
+            a.str_off(30, SP, 0, 8);
+            a.mov(0, CPU);
+            a.mov_imm(D0, reinterpret_cast<u64>(L.read_tb));
+            a.blr(D0);
+            a.ldr_off(30, SP, 0, 8);
+            a.add_imm(SP, SP, 16);
+            vforget();
+            d1_vbase = false;
+            room({rd});
+            if (spr == 269) a.lsr_imm(W(rd), 0, 32);
+            else a.mov(W(rd), 0);
+            return result::done;
+        }
         if (!room({rd})) return result::end_before;
         load_far(T0, CPU, L.shared, 8);
         load_far(T0, T0, L.tb, 8);
@@ -2180,6 +2209,115 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
             vst(2, d);
             return result::done;
         }
+    }
+    // vexptefp and vlogefp (and their VMX128 forms): ppc_vmx.cpp's estimate_exp2 and estimate_log2,
+    // operation for operation (rule 2, and rule 7's lockstep): the inputs flushed as fp1's, the
+    // polynomials' multiply-adds fused (fmla), the special lanes chosen by masks, the result
+    // flushed. Scratch v0-v8.
+    if (base == "vexptefp" || base == "vlogefp") {
+        uses_vec = true;
+        vbase();
+        const auto splat = [&](u32 v, u32 value) {
+            a.mov_imm(T0, value);
+            a.dup_4s_w(v, T0);
+        };
+        const auto flush = [&](u32 r) { // a denormal lane to a zero of its sign (v29-v31 scratch)
+            splat(30, 0x7f800000u);
+            splat(31, 0x80000000u);
+            a.and_16b(29, r, 30);
+            a.cmeq0_4s(29, 29);
+            a.and_16b(28, r, 31);
+            a.bsl_16b(29, 28, r);
+            a.orr_16b(r, 29, 29);
+        };
+        // Horner's steps from v(q) with t in v(t), each coefficient splatted into v(c): q = q*t + c.
+        const auto horner = [&](u32 q, u32 t, u32 c, std::initializer_list<u32> coefficients) {
+            for (u32 k : coefficients) {
+                splat(c, k);
+                a.fmla_4s(c, q, t);
+                std::swap(q, c);
+            }
+            return q;
+        };
+        const auto fbits = [](float f) { return std::bit_cast<u32>(f); };
+        vld(0, vb);
+        flush(0);
+        vmx_nearest_begin();
+        u32 r;
+        if (base == "vexptefp") {
+            splat(6, fbits(0.5f));
+            a.fadd_4s(1, 0, 6);
+            a.frintm_4s(1, 1); // n
+            a.fsub_4s(2, 0, 1); // f
+            splat(3, fbits(1.535336188319500E-4f));
+            const u32 q = horner(3, 2, 4, {fbits(1.339887440266574E-3f), fbits(9.618437357674640E-3f), fbits(5.550332471162809E-2f),
+                                           fbits(2.402264791363012E-1f), fbits(6.931472028550421E-1f), fbits(1.0f)});
+            a.fcvtzs_4s(1, 1);
+            a.shl_4s(1, 1, 23);
+            a.add_4s(q, q, 1); // p's exponent plus n
+            splat(5, fbits(128.0f));
+            a.fcmge_4s(5, 0, 5);
+            splat(6, 0x7f800000u);
+            a.bsl_16b(5, 6, q); // x >= 128: +inf
+            splat(6, fbits(-126.0f));
+            a.fcmgt_4s(6, 6, 0);
+            a.bic_16b(5, 5, 6); // x < -126: +0
+            r = 5;
+        } else {
+            a.ushr_4s(1, 0, 23);
+            splat(7, 0xff);
+            a.and_16b(1, 1, 7);
+            splat(7, 127);
+            a.sub_4s(1, 1, 7); // e
+            splat(7, 0x007fffffu);
+            a.and_16b(2, 0, 7);
+            splat(7, 0x3f800000u);
+            a.orr_16b(2, 2, 7); // the mantissa in [1, 2)
+            splat(7, 0x3fb504f3u);
+            a.fcmgt_4s(3, 2, 7); // above sqrt(2): halved, e + 1
+            splat(7, 0x00800000u);
+            a.and_16b(4, 3, 7);
+            a.sub_4s(2, 2, 4);
+            a.sub_4s(1, 1, 3);
+            a.scvtf_4s(1, 1);
+            splat(7, fbits(1.0f));
+            a.fsub_4s(3, 2, 7); // t
+            a.fmul_4s(4, 3, 3); // z
+            splat(5, fbits(7.0376836292E-2f));
+            const u32 q = horner(5, 3, 6, {fbits(-1.1514610310E-1f), fbits(1.1676998740E-1f), fbits(-1.2420140846E-1f), fbits(1.4249322787E-1f),
+                                           fbits(-1.6668057665E-1f), fbits(2.0000714765E-1f), fbits(-2.4999993993E-1f),
+                                           fbits(3.3333331174E-1f)});
+            a.fmul_4s(q, 4, q); // z * q
+            a.fmul_4s(q, 3, q); // y = t * (z * q)
+            splat(7, fbits(-0.5f));
+            a.fmla_4s(q, 4, 7); // y + z * -0.5
+            splat(7, fbits(0.44269504088896340736f));
+            a.fmul_4s(8, q, 7); // w = y * LOG2EA
+            a.fmla_4s(8, 3, 7); // w + t * LOG2EA
+            a.fadd_4s(8, 8, q);
+            a.fadd_4s(8, 8, 3);
+            a.fadd_4s(8, 8, 1); // + e
+            splat(6, 0x7f800000u);
+            a.fcmeq_4s(5, 0, 6);
+            a.bsl_16b(5, 6, 8); // +inf: +inf
+            a.movi_4s(7, 0, 0);
+            a.fcmeq_4s(6, 0, 7);
+            splat(4, 0xff800000u);
+            a.bsl_16b(6, 4, 5); // a zero: -inf
+            a.fcmgt_4s(5, 7, 0);
+            splat(4, 0x7fc00000u);
+            a.bsl_16b(5, 4, 6); // below zero: the default NaN
+            r = 5;
+        }
+        // A NaN: itself, quieted.
+        a.fcmeq_4s(6, 0, 0);
+        splat(7, 0x00400000u);
+        a.orr_16b(7, 0, 7);
+        a.bsl_16b(6, r, 7);
+        vmx_nearest_end();
+        flush(6);
+        vst(6, d);
+        return result::done;
     }
     // lvlx/lvrx: the quadword's bytes from the address on, at the left (lvlx), or those before it,
     // at the right (lvrx); zeros elsewhere. A tbl of the quadword as it lies (big-endian order)

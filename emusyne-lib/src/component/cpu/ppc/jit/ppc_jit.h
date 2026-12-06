@@ -47,6 +47,9 @@ struct layout {
     // and an update form's rA written in memory), 0 where the chain must leave at the instruction
     // for the interpreter.
     void *io_access{};
+    // u64 read_tb(core *): the live time base (free running's mftb, a call that stays in native
+    // code).
+    void *read_tb{};
 };
 
 // An integer load or store's shape, by its mnemonic (the JIT's table): false for anything else.

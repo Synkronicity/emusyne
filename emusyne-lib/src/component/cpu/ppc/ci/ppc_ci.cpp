@@ -427,6 +427,9 @@ template<u32 SIZE, bool REV, form F, bool SF> PPC_CI_CC void h_io_store(CI_ARGS)
 // The JIT's device access (jit::layout::io_access): h_io_load's and h_io_store's work, called from
 // native code with the guest registers in memory. 1 where it completed; 0 where the translation
 // faulted or the machine refused it, the instruction then left to the interpreter.
+// The JIT's free running mftb (jit::layout::read_tb): the machine's live time base.
+u64 jit_read_tb(core *cpu) { return cpu->read_tb(); }
+
 u32 jit_io_access(core *cpu, run_state *rs, u64 shape) {
     const u32 rd = (shape >> 16) & 31, ra = (shape >> 21) & 31, rb = (shape >> 26) & 31, size = (shape >> 31) & 15;
     const bool sign = shape >> 35 & 1, rev = shape >> 36 & 1, store = shape >> 37 & 1, indexed = shape >> 38 & 1,
@@ -1607,6 +1610,7 @@ u64 engine::run(core &c, u64 budget) {
         L.exit_ee = static_cast<u8>(exit_kind::ee), L.exit_interp = static_cast<u8>(exit_kind::interp);
         L.exit_mode = static_cast<u8>(exit_kind::mode);
         L.io_access = reinterpret_cast<void *>(&jit_io_access);
+        L.read_tb = reinterpret_cast<void *>(&jit_read_tb);
         // Every field within the unsigned-offset reach of its access, and the code pool there.
         const bool reach = L.gpr + 256 < 32768 && L.pc < 32768 && L.lr < 32768 && L.ctr < 32768 && L.crf + 8 < 4096 &&
                            L.xer < 16384 && L.rs_window < 32768 && L.rs_exit < 4096;
