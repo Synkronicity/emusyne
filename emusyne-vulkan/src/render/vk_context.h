@@ -5,6 +5,7 @@
 #ifdef JSM_VULKAN
 #include <array>
 #include <vulkan/vulkan.h>
+#include <string>
 #include <vector>
 
 struct SDL_Window;
@@ -28,6 +29,10 @@ struct vk_context {
     VkSampler sampler_nearest{};
     VkSampler sampler_linear{};
     VkPhysicalDeviceProperties props{};
+    // The GPU to use, by its name (the app's "GPU to use" setting); empty, or no device by that name, picks the
+    // best: a discrete GPU before an integrated one. devices lists every usable GPU's name, as the pick found them.
+    std::string preferred_device;
+    std::vector<std::string> devices;
     bool frag_stores_atomics{};
     // Occlusion queries count exactly the samples that pass (VK_QUERY_CONTROL_PRECISE_BIT).
     bool occlusion_precise{};

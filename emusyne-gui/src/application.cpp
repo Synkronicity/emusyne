@@ -847,6 +847,8 @@ static std::vector<std::string> g_launch_args;  // the activity's, for the heads
 // window is not focused (a mouse-button hotkey, or right after launch from another app), so
 // engaging capture brings the window forward first.
 static SDL_Window *g_main_window{};
+// The window's Vulkan context: the settings list its GPUs ("GPU to use").
+static const vk_context *g_vk{};
 static void focus_for_capture() {
     if (g_main_window && !(SDL_GetWindowFlags(g_main_window) & SDL_WINDOW_INPUT_FOCUS))
         SDL_RaiseWindow(g_main_window);
@@ -7638,6 +7640,25 @@ void imgui_emusyne_app::render_settings_page_general()
             ImGui::SetTooltip("When the emulated refresh is within 3%% of the monitor's refresh rate, pace to the\n"
                               "monitor's rate instead (e.g. 59.94 -> 60). Removes the periodic judder from the\n"
                               "refresh mismatch under VSync. The game then runs ~0.1%% off-speed.");
+    }
+    // GPU to use: Automatic (a discrete GPU before an integrated one) or one of the GPUs found by name. It takes
+    // effect at the next start: the window's renderer keeps the device it started on.
+    if (g_vk && g_vk->devices.size() > 1) {
+        const std::string chosen = settings.get_setting_string("gpu_device", "");
+        const std::string shown = chosen.empty() ? std::string("Automatic") : chosen;
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("GPU to use");
+        ImGui::SameLine(180);
+        ImGui::SetNextItemWidth(330);
+        if (ImGui::BeginCombo("##gpu_device", shown.c_str())) {
+            if (ImGui::Selectable("Automatic", chosen.empty())) settings.set_setting_string("gpu_device", "");
+            for (const std::string &name : g_vk->devices)
+                if (ImGui::Selectable(name.c_str(), chosen == name)) settings.set_setting_string("gpu_device", name);
+            ImGui::EndCombo();
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("The graphics card Emusyne draws with. Automatic picks a dedicated card before a\n"
+                              "built-in one. Takes effect when Emusyne next starts. Now using: %s", g_vk->props.deviceName);
     }
 
     ImGui::Spacing();
@@ -17428,6 +17449,8 @@ static int vulkan_main(imgui_emusyne_app &app) {
     SDL_ShowWindow(window);
 
     static vk_context vk;
+    vk.preferred_device = app.settings.get_setting_string("gpu_device", "");
+    g_vk = &vk;
     static ui_script ui;
     if (scripted && ui.load(ui_script_path)) {
         vk.swapchain_readable = true;

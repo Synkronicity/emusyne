@@ -1652,6 +1652,19 @@ void AppSettings::set_setting_int(const char* key, int v)
     m_ini["settings"][key] = std::to_string(v);
     save();
 }
+std::string AppSettings::get_setting_string(const char *key, const std::string &def) const
+{
+    if (!key || !m_ini.has("settings")) return def;
+    auto sec = m_ini.get("settings");
+    return sec.has(key) ? sec.get(key) : def;
+}
+void AppSettings::set_setting_string(const char *key, const std::string &value)
+{
+    ++m_input_revision;
+    if (!key) return;
+    m_ini["settings"][key] = value;
+    save();
+}
 f32 AppSettings::get_setting_float(const char *key, f32 def) const
 {
     if (!key || !m_ini.has("settings")) return def;

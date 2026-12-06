@@ -284,11 +284,14 @@ bool vk_context::pick_physical_device() {
     };
     VkPhysicalDevice best = VK_NULL_HANDLE; i32 best_qf = -1, best_score = -1;
     VkPhysicalDeviceProperties best_props{};
+    devices.clear();
     for (auto d : devs) {
         i32 qf = find_qf(d);
         if (qf < 0) continue;
         VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(d, &p);
-        i32 s = type_score(p.deviceType);
+        devices.emplace_back(p.deviceName);
+        // The named device outranks every other.
+        i32 s = !preferred_device.empty() && preferred_device == p.deviceName ? 100 : type_score(p.deviceType);
         if (s > best_score) { best_score = s; best = d; best_qf = qf; best_props = p; }
     }
     if (best == VK_NULL_HANDLE) { printf("vk: no suitable queue family\n"); return false; }
