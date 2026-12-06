@@ -92,46 +92,58 @@ static void precise_wait_until(uint64_t deadline) {
 struct vcpu_signals;
 static void sleep_until_wake(vcpu_signals &s, uint64_t deadline);
 
-// TLB invalidation must run in the guest. It borrows x9 below the Darwin red zone, and leaves the
-// flags alone. TPIDR_EL1 holds the vCPU's guard record, whose first word is the VPN to invalidate
-// (0: all of EL1); the second form broadcasts, for several vCPUs.
+// TLB invalidation must run in the guest. It borrows x9-x11 below the Darwin red zone, and leaves
+// the flags alone. TPIDR_EL1 holds the vCPU's guard record: its first word the number of VPNs
+// listed after it to invalidate (0: all of EL1); the second form broadcasts, for several vCPUs.
 extern "C" void el1_checkpoint_tlbi();
 extern "C" void el1_checkpoint_tlbi_is();
 asm(".globl _el1_checkpoint_tlbi, _el1_checkpoint_tlbi_is\n"
     ".p2align 2\n"
     "_el1_checkpoint_tlbi:\n"
-    "  sub  sp, sp, #144\n"
-    "  str  x9, [sp]\n"
+    "  sub  sp, sp, #160\n"
+    "  stp  x9, x10, [sp]\n"
+    "  str  x11, [sp, #16]\n"
     "  mrs  x9, TPIDR_EL1\n"
-    "  ldr  x9, [x9]\n"
+    "  ldr  x10, [x9], #8\n"
     "  dsb  ishst\n"
-    "  cbz  x9, 1f\n"
-    "  tlbi vae1, x9\n"
+    "  cbz  x10, 1f\n"
+    "3:\n"
+    "  ldr  x11, [x9], #8\n"
+    "  tlbi vae1, x11\n"
+    "  sub  x10, x10, #1\n"
+    "  cbnz x10, 3b\n"
     "  b    2f\n"
     "1:\n"
     "  tlbi vmalle1\n"
     "2:\n"
     "  dsb  ish\n"
     "  isb\n"
-    "  ldr  x9, [sp]\n"
-    "  add  sp, sp, #144\n"
+    "  ldr  x11, [sp, #16]\n"
+    "  ldp  x9, x10, [sp]\n"
+    "  add  sp, sp, #160\n"
     "  eret\n"
     "_el1_checkpoint_tlbi_is:\n"
-    "  sub  sp, sp, #144\n"
-    "  str  x9, [sp]\n"
+    "  sub  sp, sp, #160\n"
+    "  stp  x9, x10, [sp]\n"
+    "  str  x11, [sp, #16]\n"
     "  mrs  x9, TPIDR_EL1\n"
-    "  ldr  x9, [x9]\n"
+    "  ldr  x10, [x9], #8\n"
     "  dsb  ishst\n"
-    "  cbz  x9, 1f\n"
-    "  tlbi vae1is, x9\n"
+    "  cbz  x10, 1f\n"
+    "3:\n"
+    "  ldr  x11, [x9], #8\n"
+    "  tlbi vae1is, x11\n"
+    "  sub  x10, x10, #1\n"
+    "  cbnz x10, 3b\n"
     "  b    2f\n"
     "1:\n"
     "  tlbi vmalle1is\n"
     "2:\n"
     "  dsb  ish\n"
     "  isb\n"
-    "  ldr  x9, [sp]\n"
-    "  add  sp, sp, #144\n"
+    "  ldr  x11, [sp, #16]\n"
+    "  ldp  x9, x10, [sp]\n"
+    "  add  sp, sp, #160\n"
     "  eret\n"
     ".globl _el1_checkpoint_tlbi_end\n"
     "_el1_checkpoint_tlbi_end:\n");
@@ -246,8 +258,9 @@ struct vcpu_lease {
 };
 static thread_local vcpu_lease lease;
 
-// A vCPU's guard pages. TPIDR_EL1 points at its record; the TLBI stub reads the first word, the
-// VPN to invalidate, set as a page is armed (0, all of EL1, when one stop armed two).
+// A vCPU's guard pages. TPIDR_EL1 points at its record; the TLBI stub reads its first words, the
+// VPNs to invalidate, listed as pages are armed in one stop (a count of 0: all of EL1, where one
+// stop armed more than the list holds).
 struct guard_state {
     uint64_t page{};
     checkpoint_handler handler{};
@@ -255,10 +268,11 @@ struct guard_state {
     std::atomic<bool> armed{};
 };
 struct vcpu_guards {
-    uint64_t tlbi_vpn{};
+    uint64_t tlbi_count{};
+    uint64_t tlbi_vpns[4]{};
     guard_state pages[guard_pages];
 };
-static_assert(offsetof(vcpu_guards, tlbi_vpn) == 0);
+static_assert(offsetof(vcpu_guards, tlbi_count) == 0 && offsetof(vcpu_guards, tlbi_vpns) == 8);
 static vcpu_guards guards[max_vcpus];
 
 // The calling vCPU's registered guard page, or none.
@@ -530,6 +544,17 @@ extern "C" void el1_in_place_service(const fault_context *context) {
     if (in_place_handler) in_place_handler(in_place_opaque, *context);
 }
 
+void timer_registers::timer_state(uint64_t &ctl, uint64_t &cval, uint64_t &counter, bool &masked) const {
+    const hv_vcpu_t cpu = *static_cast<hv_vcpu_t *>(vcpu);
+    uint64_t offset{};
+    hv_vcpu_get_sys_reg(cpu, HV_SYS_REG_CNTV_CTL_EL0, &ctl);
+    hv_vcpu_get_sys_reg(cpu, HV_SYS_REG_CNTV_CVAL_EL0, &cval);
+    hv_vcpu_get_vtimer_offset(cpu, &offset);
+    counter = mach_absolute_time() - offset;
+    masked = false;
+    hv_vcpu_get_vtimer_mask(cpu, &masked);
+}
+
 bool timer_registers::enter_in_place() const {
     if (!in_place_handler) return false;
     const hv_vcpu_t cpu = *static_cast<hv_vcpu_t *>(vcpu);
@@ -553,8 +578,8 @@ static void redirect_to_checkpoint_tlbi(hv_vcpu_t cpu, uint64_t pc) {
 }
 
 // From the timer or kick handler, the vCPU stopped: arm one of its own pages, then the vCPU runs
-// the TLBI stub before the interrupted instruction. Above one vCPU a second page armed in the
-// same stop finds the stub already on its way, and widens it to all of EL1.
+// the TLBI stub before the interrupted instruction. A further page armed in the same stop finds
+// the stub already on its way and joins its list (four; past that, all of EL1).
 bool timer_registers::protect_guard(unsigned index) const {
     guard_state *const guard = own_guard(index);
     if (!guard || !tables_ready) return false;
@@ -566,8 +591,8 @@ bool timer_registers::protect_guard(unsigned index) const {
     const hv_vcpu_t cpu = *static_cast<hv_vcpu_t *>(vcpu);
     uint64_t pc{};
     hv_vcpu_get_reg(cpu, HV_REG_PC, &pc);
-    const bool redirected = vcpu_count > 1 && (pc == reinterpret_cast<uint64_t>(&el1_checkpoint_tlbi) ||
-                                               pc == reinterpret_cast<uint64_t>(&el1_checkpoint_tlbi_is));
+    const bool redirected = pc == reinterpret_cast<uint64_t>(&el1_checkpoint_tlbi) ||
+                            pc == reinterpret_cast<uint64_t>(&el1_checkpoint_tlbi_is);
     if (!redirected && in_exception_stub(pc)) return false;
     const runtime_guard held;
     if (!guard->armed.load(std::memory_order_relaxed) &&
@@ -576,9 +601,11 @@ bool timer_registers::protect_guard(unsigned index) const {
     guard->armed.store(true, std::memory_order_relaxed);
     vcpu_guards &own = guards[this_vcpu - vcpu_records];
     if (redirected) {
-        own.tlbi_vpn = 0;
+        if (own.tlbi_count && own.tlbi_count < 4) own.tlbi_vpns[own.tlbi_count++] = guard->page >> 12;
+        else own.tlbi_count = 0;
     } else {
-        own.tlbi_vpn = guard->page >> 12;
+        own.tlbi_count = 1;
+        own.tlbi_vpns[0] = guard->page >> 12;
         redirect_to_checkpoint_tlbi(cpu, pc);
     }
     return true;
@@ -1011,7 +1038,7 @@ static void release_session() {
     in_place_handler = nullptr;
     in_place_opaque = nullptr;
     for (vcpu_guards &own : guards) {
-        own.tlbi_vpn = 0;
+        own.tlbi_count = 0;
         for (guard_state &guard : own.pages) {
             guard.page = 0;
             guard.handler = nullptr;

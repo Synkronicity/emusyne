@@ -462,7 +462,35 @@ void print_pc_profile_of(unsigned only) {
         std::fprintf(stderr, "\n");
     }
 }
+// EMUSYNE_STALL_WATCH=1: a vCPU whose turns (free running) have not moved for a second is kicked
+// once, its kick printing where it was (stall_probe).
+std::atomic<int> stall_probe[MAX_VCPUS]{};
+void start_stall_watch() {
+    if (!std::getenv("EMUSYNE_STALL_WATCH")) return;
+    g_jit_guards.count_turns = true;
+    std::thread([] {
+        uint64_t last[MAX_VCPUS]{};
+        unsigned still[MAX_VCPUS]{};
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            for (unsigned v = 0; v <= WORKERS && v < 8; ++v) {
+                const uint64_t now = __atomic_load_n(&g_jit_guards.turns[v], __ATOMIC_RELAXED);
+                if (now != last[v] || !now) {
+                    last[v] = now, still[v] = 0;
+                    continue;
+                }
+                if (++still[v] == 10) {
+                    std::fprintf(stderr, "[stall] vCPU %u: no turn for 1 s; kicked\n", v);
+                    stall_probe[v] = 1;
+                    kick(v);
+                }
+            }
+        }
+    }).detach();
+}
+
 void start_pc_sampler() {
+    start_stall_watch();
     const char *us = std::getenv("EMUSYNE_PC_SAMPLE_US");
     if (!us || pc_sampling.exchange(true)) return;
     const unsigned period = static_cast<unsigned>(std::max(50l, std::strtol(us, nullptr, 10)));
@@ -479,37 +507,75 @@ void start_pc_sampler() {
     }).detach();
 }
 
-// A kick's work without a guard page (jit_guards::kick_budget): the chain's budget taken, x15 set
-// to 0 where the vCPU stopped in native code (the JIT's pool), so the chain leaves at its next
-// charge. No page table is edited and no TLB invalidated.
+// A kick's work through the machine (jit_guards::kick_budget): the chain's budget taken. The exact
+// layout: x15 set to 0 where the vCPU stopped in native code (the JIT's pool), so the chain leaves
+// at its next charge, no page table edited. Free running's: the chain's context's event pages
+// armed (those in its four slots), so it leaves at its next guard store. False where the hook is
+// not set, or an arm was refused (the caller tries again).
 bool kick_by_budget(uint64_t pc, const timer_registers &registers) {
     if (!g_jit_guards.kick_budget) return false;
     const bool native = code_memory::contains(pc, 4);
     // x15 holds the budget past a block's entry, not at the load that fills it (ldr x15, [x22, #n]):
     // there the run state's is the live one.
     const bool live = native && (*reinterpret_cast<const uint32_t *>(pc) & 0xFFC003FFu) != (0xF9400000u | 22u << 5 | 15u);
-    g_jit_guards.kick_budget(live ? registers.get(15) : 0, live);
-    if (native) registers.set(15, 0);
+    const uint64_t context = g_jit_guards.kick_budget(live ? registers.get(15) : 0, live, native ? registers.get(22) : 0);
+    if (const unsigned v = current_vcpu(); v < MAX_VCPUS && stall_probe[v].exchange(0)) {
+        std::fprintf(stderr, "[stall] vCPU %u at pc %#llx%s, x22 %#llx, context %#llx\n", v, static_cast<unsigned long long>(pc),
+                     native ? " [JIT code]" : "", static_cast<unsigned long long>(registers.get(22)),
+                     static_cast<unsigned long long>(context));
+        uint64_t ctl{}, cval{}, counter{};
+        bool masked{};
+        registers.timer_state(ctl, cval, counter, masked);
+        std::fprintf(stderr, "[stall]   its timer: CTL %llx, CVAL %lld us from now, hypervisor mask %d\n",
+                     static_cast<unsigned long long>(ctl), static_cast<long long>((static_cast<int64_t>(cval - counter)) * 1'000'000 /
+                                                                                   static_cast<int64_t>(guest_counter_frequency())),
+                     masked);
+        if (g_jit_guards.describe) g_jit_guards.describe(pc);
+    }
+    if (!context) {
+        if (native) registers.set(15, 0);
+        return true;
+    }
+    // Native code to the exit context: its next guard store leaves, no page edited.
+    if (context & 1) {
+        registers.set(22, context & ~uint64_t{1});
+        return true;
+    }
+    const unsigned v = current_vcpu();
+    if (v >= MAX_VCPUS) return false;
+    for (unsigned i = 0; i < g_jit_guards.event_count; ++i) {
+        const unsigned index = g_jit_guards.event_first + i;
+        if (guard_addresses[v][index] - (context + 4096) < 4 * 4096 && !registers.protect_guard(index)) return false;
+    }
     return true;
 }
 uint64_t x360_timer(void *, uint64_t pc, uint64_t counter, const timer_registers &registers) {
     wake(current_vcpu());
-    // Free running, the timer is also the thread's decrementer (rule 5): its event pages armed, so
-    // native code leaves at its next block entry for the chunk loop to take it. Where an arm is
-    // refused (the vCPU stopped inside the runtime's lock or a stub), the timer comes again in 5 us.
-    if (g_jit_guards.timer_events && !kick_by_budget(pc, registers))
-        for (unsigned i = 0; i < g_jit_guards.event_count; ++i)
-            if (!registers.protect_guard(g_jit_guards.event_first + i)) return counter + guest_counter_frequency() / 200000;
+    // Free running, the timer is also the thread's decrementer (rule 5): taken as a kick is (through
+    // the machine, else its event pages armed), so native code leaves for the chunk loop to take
+    // it. Where an arm is refused (the vCPU stopped inside the runtime's lock or a stub), the timer
+    // comes again in 5 us.
+    if (!g_jit_guards.timer_events) return 0;
+    const uint64_t again = counter + guest_counter_frequency() / 200000;
+    if (g_jit_guards.kick_budget) return kick_by_budget(pc, registers) ? 0 : again;
+    for (unsigned i = 0; i < g_jit_guards.event_count; ++i)
+        if (!registers.protect_guard(g_jit_guards.event_first + i)) return again;
     return 0;
 }
-// A kick (free running: an interrupt for the thread this vCPU runs): its JIT event page armed, on
-// its own thread, so its next native block entry faults to the loop, which takes the interrupt.
-// Native code's context is in x22 (its run state; the event page 4 KB after it): only that page is
-// armed, one page's invalidation. Stopped anywhere else, all of them (the next chain's context is
-// not known), which the runtime widens to all of EL1's TLB on every core.
+// A kick (free running: an interrupt for the thread this vCPU runs), on its own thread: through the
+// machine (kick_by_budget), which ends the chain at its next charge or, free running's layout, at
+// its next guard store (its context's pages armed). Without that hook, the JIT event page armed:
+// native code's context is in x22 (its run state; the event page 4 KB after it), only that page,
+// one page's invalidation; stopped anywhere else, all of them (the next chain's context is not
+// known).
 void x360_kick(void *, uint64_t pc, const timer_registers &registers) {
     note_pc(pc);
-    if (kick_by_budget(pc, registers)) return;
+    // Through the machine (an arm refused here is not: the kick waited out the runtime's lock and
+    // its stubs before this handler).
+    if (g_jit_guards.kick_budget) {
+        kick_by_budget(pc, registers);
+        return;
+    }
     const unsigned v = current_vcpu();
     const uint64_t page = registers.get(22) + 4096;
     if (v < MAX_VCPUS)

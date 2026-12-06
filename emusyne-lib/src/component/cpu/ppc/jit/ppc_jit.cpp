@@ -126,6 +126,12 @@ struct compiler {
     // (the add's position, the instruction after which it leaves, its segment).
     std::vector<std::array<u32, 3>> refunds;
     std::vector<site> sites;
+    // Free running's layout (rule 1): no budget in native code (x15 unused). A block's one check is
+    // its entry's guard store, to its class's page (G0 integer, G1 FP, G2 VMX, G3 both), which a
+    // kick arms as well as an off context: time to exit. Back edges store to it too (8 bytes on, so
+    // the handler knows one), their registers' map a site.
+    bool free{};
+    bool went_round{};
     // The trace being compiled: the segment under way; whether another follows the current one
     // and where it starts; whether the current one's branch to the trace's start is a native loop
     // (its label: the trace's entry, past its charge); the back edges' charges and guard stores
@@ -283,7 +289,7 @@ struct compiler {
     }
     // Out of native code to the run loop: the budget back to the run state first.
     void leave() {
-        a.str_off(BUD, RS, L.rs_budget, 8);
+        if (!free) a.str_off(BUD, RS, L.rs_budget, 8);
         a.ret();
     }
     // XER[CA] from a host register holding 0 or 1.
@@ -309,7 +315,7 @@ struct compiler {
     }
     // The aperture's slot for the pc in D0, its P's [P-16] and [P-8] into x21 and x16, and on.
     void dispatch_tail() {
-        a.str_off(BUD, RS, L.rs_budget, 8);
+        if (!free) a.str_off(BUD, RS, L.rs_budget, 8);
         a.ldr_off(D1, RS, L.rs_aperture, 8);
         a.uxtw(D0, D0);
         a.add(D1, D1, D0, true, 1);
@@ -362,6 +368,13 @@ struct compiler {
         std::memcpy(s.host, host, sizeof s.host);
         sites.push_back(s);
     }
+    // A mid-block exit's refund of what it does not run (after instruction `last` of the segment),
+    // patched once the count is known: the exact layout's only (free running keeps no budget).
+    void refund(u32 last) {
+        if (free) return;
+        refunds.push_back({a.pos(), last, seg});
+        a.add_imm(BUD, BUD, 0);
+    }
 
     enum class result { done, end_before, end_after, follow };
     // A branch back to the trace's start: the registers to memory, the guard, the first segment's
@@ -379,6 +392,18 @@ struct compiler {
             back_census.push_back(a.pos());
             a.add_imm(T0, T0, 0);
             a.str_off(T0, RS, L.rs_native, 8);
+        }
+        went_round = true;
+        if (free) {
+            // Free running: the block's guard (its page patched in at the end), as at its entry. A
+            // kick's armed page stops the loop here, at its start, the registers it holds back to
+            // memory by the handler from this site's map.
+            note_site(0);
+            back_guards.push_back(a.pos());
+            a.str_off(ZR, RS, 4096 * (1 + G_EVENT) + 8, 8);
+            const u32 jump = a.b();
+            a.bind(jump, keep ? loop_label : loop_pre);
+            return;
         }
         // No guard here: the context a guard checks cannot change inside a chain (what changes
         // MSR[FP/VEC], FPSCR[NI] or VSCR[NJ] ends it), and events take the budget (the charge
@@ -429,16 +454,15 @@ struct compiler {
         a.mov(1, RS);
         a.mov_imm(2, io_shape(op, {k.size, k.sign, k.rev, k.store, k.ds, k.indexed, k.update}, sf));
         a.mov_imm(D0, reinterpret_cast<u64>(L.io_access));
-        a.str_off(BUD, RS, L.rs_budget, 8);
+        if (!free) a.str_off(BUD, RS, L.rs_budget, 8);
         a.blr(D0);
-        a.ldr_off(BUD, RS, L.rs_budget, 8);
+        if (!free) a.ldr_off(BUD, RS, L.rs_budget, 8);
         vforget(); // the call clobbered v16-v31
         d1_vbase = false;
         a.ldr_off(30, SP, 0, 8);
         a.add_imm(SP, SP, 16);
         const u32 completed = a.cbnz(0);
-        refunds.push_back({a.pos(), index - 1, seg}); // this instruction and everything after it
-        a.add_imm(BUD, BUD, 0);
+        refund(index - 1); // this instruction and everything after it
         a.mov_imm(T0, cia);
         a.str_off(T0, CPU, L.pc, 8);
         a.mov_imm(T0, L.exit_interp);
@@ -941,8 +965,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
             if (to & (0x10u >> i)) a.cset(T1, conds[i]), a.orr(T0, T0, T1, false);
         const u32 fine = a.cbz(T0);
         write_back();
-        refunds.push_back({a.pos(), index - 1, seg}); // the trap and everything after it: refund n - index
-        a.add_imm(BUD, BUD, 0);
+        refund(index - 1); // the trap and everything after it: refund n - index
         a.mov_imm(T0, cia);
         a.str_off(T0, CPU, L.pc, 8);
         a.mov_imm(T0, L.exit_interp);
@@ -1033,8 +1056,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         load_far(T0, T0, L.hrmor_staged, 1);
         const u32 none = a.cbz(T0);
         write_back();
-        refunds.push_back({a.pos(), index - 1, seg}); // this instruction and everything after it
-        a.add_imm(BUD, BUD, 0);
+        refund(index - 1); // this instruction and everything after it
         a.mov_imm(T0, cia);
         a.str_off(T0, CPU, L.pc, 8);
         a.mov_imm(T0, L.exit_interp);
@@ -1121,8 +1143,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         a.tst_imm(T0, MSR_EE);
         const u32 stay = a.b_cond(EQ);
         write_back();
-        refunds.push_back({a.pos(), index, seg});
-        a.add_imm(BUD, BUD, 0);
+        refund(index);
         a.mov_imm(T0, next_address(cia + 4));
         a.str_off(T0, CPU, L.pc, 8);
         a.mov_imm(T0, L.exit_ee);
@@ -1482,8 +1503,7 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
         a.tst_imm(T3, ENABLES, false);
         const u32 plain = a.b_cond(EQ);
         write_back();
-        refunds.push_back({a.pos(), index - 1, seg}); // this instruction and everything after it
-        a.add_imm(BUD, BUD, 0);
+        refund(index - 1); // this instruction and everything after it
         a.mov_imm(T0, sf ? cia_now : (cia_now & 0xffffffffull));
         a.str_off(T0, CPU, L.pc, 8);
         a.mov_imm(T0, L.exit_interp);
@@ -1496,8 +1516,7 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
         a.tst_imm(T0, 7, false);
         const u32 same = a.b_cond(EQ);
         write_back();
-        refunds.push_back({a.pos(), index, seg}); // everything after it
-        a.add_imm(BUD, BUD, 0);
+        refund(index); // everything after it
         a.mov_imm(T0, sf ? cia_now + 4 : ((cia_now + 4) & 0xffffffffull));
         a.str_off(T0, CPU, L.pc, 8);
         a.mov_imm(T0, L.exit_mode);
@@ -2654,9 +2673,9 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         a.mov(0, CPU);
         a.mov_imm(1, op);
         a.mov_imm(D0, reinterpret_cast<u64>(e->exec));
-        a.str_off(BUD, RS, L.rs_budget, 8);
+        if (!free) a.str_off(BUD, RS, L.rs_budget, 8);
         a.blr(D0);
-        a.ldr_off(BUD, RS, L.rs_budget, 8);
+        if (!free) a.ldr_off(BUD, RS, L.rs_budget, 8);
         a.ldr_off(T0, SP, 8, 8);
         a.msr_fpcr(T0);
         a.ldr_off(30, SP, 0, 8);
@@ -2736,14 +2755,15 @@ bool link(native_block &b, u32 offset, const native_block &to) {
     static const bool dry = std::getenv("XBOX360_JIT_LINK_DRY") != nullptr;
     if (dry) return false;
     u32 *slot = reinterpret_cast<u32 *>(b.code) + offset;
-    // Where to enter: always past the budget's load (live in x15). The guard skipped where the
-    // source runs only in contexts the target's guard passes (its class at least the target's:
-    // FP 1, VMX 2). Free running, a forward link enters past the charge too; a backward one charges.
+    // Where to enter. Exact: always past the budget's load (live in x15); the guard skipped where
+    // the source runs only in contexts the target's guard passes (its class at least the target's:
+    // FP 1, VMX 2). Free running: a forward link past the guard where it is covered so; a backward
+    // one at the guard, so every cycle of links has one (time to exit). Layouts never mix.
+    if (b.free_layout != to.free_layout) return false;
     const bool covered = (b.page & to.page) == to.page;
     u32 skip;
     if (!to.free_layout) skip = to.guarded && covered ? 8 : 4;
-    else if (to.ea <= b.ea) skip = 4;
-    else skip = to.guarded && covered ? 16 : 12;
+    else skip = to.ea > b.ea && covered ? 4 : 0;
     const u8 *target = to.code + skip;
     const i64 delta = (reinterpret_cast<i64>(target) - reinterpret_cast<i64>(slot)) / 4;
     if (delta < -(1 << 25) || delta >= (1 << 25)) return false;
@@ -2795,10 +2815,11 @@ std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, boo
     // A loop: built once to learn its registers, then for real with them held across its back edges
     // where they all fit in the pool (XBOX360_JIT_NO_LOOP_REGS=1: never).
     static const bool no_loop_regs = std::getenv("XBOX360_JIT_NO_LOOP_REGS") != nullptr;
-    // No FP or VMX anywhere in it: no guard stores (XBOX360_JIT_ALL_GUARDED=1: every block has them,
-    // as before). Kicks take the budget, which reaches every native block alike.
+    // The exact layout, no FP or VMX anywhere in it: no guard stores (XBOX360_JIT_ALL_GUARDED=1:
+    // every block has them, as before); kicks take the budget, which reaches every native block
+    // alike. Free running's layout: every block has its guard, its one check.
     static const bool all_guarded = std::getenv("XBOX360_JIT_ALL_GUARDED") != nullptr;
-    bool guarded = all_guarded || !g_jit_guards.kick_budget;
+    bool guarded = free_layout || all_guarded || !g_jit_guards.kick_budget;
     for (const trace_segment &ts : t.segments)
         for (u32 w : ts.words) guarded = guarded || maybe_fp_or_vec(w);
     const loop_plan *keep = nullptr;
@@ -2815,17 +2836,21 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     MIR_code_alloc *alloc = jsm::mir_code::allocator();
     compiler c(L, sf);
     c.guarded = guarded;
+    c.free = free_layout;
     buffer &a = c.a;
-    // The entry: the budget into its register (a link enters one instruction on, the budget live),
-    // the block's one guard (no FP or VMX emitted yet: G0), then the CI's budget charge for the
-    // first segment.
-    a.ldr_off(BUD, RS, L.rs_budget, 8);
-    u32 guard_at = ~0u;
-    if (guarded && !free_layout) guard_at = a.pos(), a.str_off(ZR, RS, 4096 * (1 + G_EVENT), 8);
-    const u32 charge = a.pos();
-    a.subs_imm(BUD, BUD, 0); // patched with the first segment's count
-    const u32 bail = a.b_cond(MI);
-    if (guarded && free_layout) guard_at = a.pos(), a.str_off(ZR, RS, 4096 * (1 + G_EVENT), 8);
+    // The entry. Exact: the budget into its register (a link enters one instruction on, the budget
+    // live), the block's guard where it has one (its page patched in at the end), then the CI's
+    // budget charge for the first segment. Free running: the guard alone, every block's.
+    u32 guard_at = ~0u, charge = ~0u, bail = ~0u;
+    if (free_layout) {
+        guard_at = a.pos(), a.str_off(ZR, RS, 4096 * (1 + G_EVENT), 8);
+    } else {
+        a.ldr_off(BUD, RS, L.rs_budget, 8);
+        if (guarded) guard_at = a.pos(), a.str_off(ZR, RS, 4096 * (1 + G_EVENT), 8);
+        charge = a.pos();
+        a.subs_imm(BUD, BUD, 0); // patched with the first segment's count
+        bail = a.b_cond(MI);
+    }
     // The census: the instructions to run at rs_native, and this block's executions (its record
     // from the code's header, 8 bytes before the first instruction).
     std::vector<std::pair<u32, u32>> census_adds; // (position, segment)
@@ -2889,7 +2914,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
             c.dispatch(ts.ea);
             a.bind(same, a.pos());
         }
-        if (s > 0) {
+        if (s > 0 && !free_layout) {
             // The segment's charge, as a block's entry makes it; out at its start where the budget
             // is spent (the registers to memory).
             seg_charges.push_back({a.pos(), s});
@@ -2904,12 +2929,12 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
             a.str_off(T0, RS, L.rs_exit, 1);
             c.leave();
             a.bind(ok, a.pos());
-            if (L.census) {
-                a.ldr_off(T0, RS, L.rs_native, 8);
-                census_adds.push_back({a.pos(), s});
-                a.add_imm(T0, T0, 0);
-                a.str_off(T0, RS, L.rs_native, 8);
-            }
+        }
+        if (s > 0 && L.census) {
+            a.ldr_off(T0, RS, L.rs_native, 8);
+            census_adds.push_back({a.pos(), s});
+            a.add_imm(T0, T0, 0);
+            a.str_off(T0, RS, L.rs_native, 8);
         }
         for (u32 i = 0; i < ts.words.size(); ++i) {
             const bool io = i < ts.io.size() && ts.io[i];
@@ -2933,7 +2958,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
         dry->touched = c.touched;
         dry->written = c.written;
         dry->evicted = c.evicted;
-        dry->closed_loop = !c.back_charges.empty();
+        dry->closed_loop = c.went_round;
         return nullptr;
     }
     if (n == 0) return nullptr;
@@ -2944,7 +2969,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     }
     // The charges (a segment's count), and the entry's bail: nothing has run, the CI's exit.
     const auto count = [](u32 v) { return (v & 0xfff) << 10; };
-    a.patch(charge, a.w[charge] | count(segs[0].n));
+    if (!free_layout) a.patch(charge, a.w[charge] | count(segs[0].n));
     for (const auto &[at, s] : seg_charges) a.patch(at, a.w[at] | count(segs[s].n));
     for (const auto &[at, s] : census_adds) a.patch(at, a.w[at] | count(segs[s].n));
     for (u32 at : c.back_charges) a.patch(at, a.w[at] | count(segs[0].n));
@@ -2955,13 +2980,15 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     // had taken (the chain would then not leave for its interrupt).
     if (!free_layout)
         for (const auto &r : c.refunds) a.patch(r[0], a.w[r[0]] | count(segs[r[2]].n - r[1] - 1));
-    a.bind(bail, a.pos());
-    const u32 bail_refund = a.pos();
-    a.add_imm(BUD, BUD, 0);
-    a.patch(bail_refund, a.w[bail_refund] | count(segs[0].n));
-    a.mov_imm(T0, L.exit_budget);
-    a.str_off(T0, RS, L.rs_exit, 1);
-    c.leave();
+    if (!free_layout) {
+        a.bind(bail, a.pos());
+        const u32 bail_refund = a.pos();
+        a.add_imm(BUD, BUD, 0);
+        a.patch(bail_refund, a.w[bail_refund] | count(segs[0].n));
+        a.mov_imm(T0, L.exit_budget);
+        a.str_off(T0, RS, L.rs_exit, 1);
+        c.leave();
+    }
 
     // FP or VMX where the names said none: built again with guards (a safety net).
     if (!guarded && (c.uses_fp || c.uses_vec)) return compile_pass(L, t, sf, ends_at_op, keep, nullptr, true, free_layout);
@@ -2972,9 +2999,11 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     b->n = n;
     b->segments = std::move(segs);
     b->page = c.uses_fp ? (c.uses_vec ? G_FP_VEC : G_FP) : (c.uses_vec ? G_VEC : G_EVENT);
-    // The entry's one guard store and the back edges': str xzr, [x22, #4096 * (1 + page)].
+    // The entry's one guard store, str xzr, [x22, #4096 * (1 + page)], and the back edges' (free
+    // running's), 8 bytes on.
     const u32 guard = 0xF9000000u | ((4096 * (1 + b->page)) / 8) << 10 | RS << 5 | ZR;
     if (guarded) a.patch(guard_at, guard);
+    for (u32 at : c.back_guards) a.patch(at, guard + (1u << 10));
     b->guarded = guarded;
     b->free_layout = free_layout;
     b->sites = std::move(c.sites);

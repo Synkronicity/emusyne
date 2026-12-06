@@ -65,14 +65,18 @@ core::core() {
         c.mem.external_check = [](void *ctx, PPC::core &who) {
             auto *m = static_cast<core *>(ctx);
             const u32 t = who.regs.pir;
+            // Free running (each thread's own decrementer), one pending since EE was clear: taken
+            // now, after the instruction that set EE, not at the next chunk's start (a chunk of
+            // native code ends only at a timer or a kick).
+            const bool dec = m->dec_local && std::atomic_ref<bool>(who.dec_pending).load(std::memory_order_acquire);
             // Nothing new at the controller for this thread since it found nothing there: nothing to do.
-            if (m->iic_none[t] && m->iic.version[t].load(std::memory_order_acquire) == m->iic_seen[t]) return;
+            if (!dec && m->iic_none[t] && m->iic.version[t].load(std::memory_order_acquire) == m->iic_seen[t]) return;
             // Else the controller asked (its own lock) and the thread's own registers changed: the
             // machine's lock is not needed (XBOX360_LOCK_EVERY_TURN=1: taken, as before).
             std::optional<machine_guard> guard;
             if (m->lock_every_turn) guard.emplace(*m);
             const u32 version = m->iic.version[t].load(std::memory_order_acquire);
-            m->take_external(who, false);
+            m->take_external(who, dec);
             m->iic_seen[t] = version;
             m->iic_none[t] = m->iic.deliverable(t) == IIC::VECTOR_NONE;
         };
@@ -584,6 +588,7 @@ static constexpr std::array<u32, 5> IDLE_WORDS{0x7c210b78, 0x7ffffb78, 0x886d000
 bool core::free_ready() const { return real_time && free_allowed && threads_may_split(); }
 
 bool core::free_turn(PPC::core &c) {
+    if (g_jit_guards.count_turns) __atomic_add_fetch(&g_jit_guards.turns[c.regs.pir], 1, __ATOMIC_RELAXED);
     free_parked[c.regs.pir] = false;
     if (c.stopped || std::atomic_ref<bool>(c.suspended).load(std::memory_order_acquire)) return false;
     bool parked;
@@ -620,16 +625,14 @@ bool core::free_turn(PPC::core &c) {
     ++park_stats[t].ran;
     free_seq[t].fetch_add(1, std::memory_order_acq_rel);
     free_where[t].store(2, std::memory_order_relaxed);
-    // XBOX360_DEC_ARM_RUNNING=1: the timer armed for a running thread too, its expiry taking the
-    // chain's budget; thread 0's for whichever comes first, its decrementer or the timeline's next
-    // event (nothing else would end its chunk for the timeline).
+    // XBOX360_DEC_ARM_RUNNING=1: the timer armed for a running thread too, its expiry ending the
+    // chunk (a kick: the chain's budget, or free running's guard pages); thread 0's for whichever
+    // comes first, its decrementer or the timeline's next event (nothing else would end its chunk
+    // for the timeline).
     if (dec_local && arm_running) {
-        if (t) arm_dec(c);
-        else if (u64 at = std::min(dec_counter(c), timeline_due ? timeline_due : ~0ull); at != ~0ull && at != timer_at[0]) {
-            host_clock.arm(at);
-            timer_at[0] = at;
-            dec_armed[0] = ~0ull;
-        }
+        // A timer that has fired is armed again where its deadline still stands (it came a little
+        // before the decrementer or the timeline counted it): chunks end only at timers and kicks.
+        arm_dec(c, timer_at[t] && host_clock.counter() >= timer_at[t]);
     }
     const u64 run_from = host_clock.counter();
     if (ci_enabled) ci.run(c, FREE_CHUNK);
@@ -721,10 +724,22 @@ u64 core::dec_counter(PPC::core &c) {
 
 // The calling thread's own vCPU timer, for its decrementer (free running at EL1): its handler
 // arms the event pages, so native code leaves at its next block entry and the chunk loop takes it.
-void core::arm_dec(PPC::core &c) {
+void core::arm_dec(PPC::core &c, bool fired) {
+    // Thread 0's one timer is for its decrementer or the timeline's next event, whichever comes
+    // first: a decrementer written mid-chunk (mtdec, often its longest count, 43 s) must not put
+    // the timeline's off, or thread 0's chunk, which only a timer or a kick ends, runs on that long.
+    if (c.regs.pir == 0) {
+        if (const u64 at = std::min(dec_counter(c), timeline_due ? timeline_due : ~0ull); at != ~0ull && (at != timer_at[0] || fired)) {
+            host_clock.arm(at);
+            timer_at[0] = at;
+            dec_armed[0] = ~0ull;
+        }
+        return;
+    }
     u64 &armed = dec_armed[c.regs.pir];
-    if (c.dec_deadline == armed) return;
+    if (c.dec_deadline == armed && !fired) return;
     armed = c.dec_deadline;
+    timer_at[c.regs.pir] = 0;
     if (const u64 at = dec_counter(c); at != ~0ull) {
         host_clock.arm(at);
         timer_at[c.regs.pir] = at;
@@ -841,6 +856,10 @@ void core::free_stop() {
     for (auto &c : threads) c.mem.time_base = nullptr;
     threaded = false;
     ci.shared = false;
+    // Free running's native code keeps no budget: none of it may run on the fixed clock (as free
+    // running's start dropped the fixed clock's). Dropped when the fixed clock next runs (run_cpu),
+    // so the census's counts survive a stop at the end.
+    free_code_left = ci.free_layouts();
     ci.free_running = false;
     ci.collect();
     free_dead = 0;
@@ -1061,6 +1080,11 @@ void core::take_external(PPC::core &c, bool slice_start) {
 void core::setup_ci() {
     PPC::ci::machine m{};
     m.opaque = this;
+    // The kernel's idle loop stays the CI's free running: its cells charge the budget, so a chunk
+    // spinning there ends within FREE_CHUNK and the next turn parks the thread (idle_parked).
+    m.charged = [](void *opaque, u64 ea) {
+        return static_cast<core *>(opaque)->idle_parking && ea >= IDLE_TOP && ea < IDLE_END;
+    };
     m.code_page = [](void *opaque, PPC::core &, u64 ea, u32 &physical) {
         auto *self = static_cast<core *>(opaque);
         const translation t = self->translate(ea, access::fetch);
@@ -1247,6 +1271,11 @@ void core::run_cpu(u64 budget) {
             report_stop();
         }
         return;
+    }
+    if (free_code_left) {
+        free_code_left = false;
+        ci.invalidate_all();
+        if (ram_in_layer) PPC::host_mmu::invalidate_all_code();
     }
     while (budget && !stopped_thread()) {
         // A round of turns: IPIs sent in the last become deliverable (IIC::thread_block::fresh).

@@ -101,6 +101,10 @@ struct machine {
     // translation faults, whose interrupt the interpreter then raises. These never throw.
     bool (*io_read)(void *opaque, core &c, u64 ea, u32 size, u64 &value){};
     bool (*io_write)(void *opaque, core &c, u64 ea, u32 size, u64 value){};
+    // Free running, code the machine wants charged (its idle loop, where a turn parks the thread):
+    // left to the CI's cells, which charge the budget, as free running's native code does not, so
+    // a chunk spinning there ends and its turn parks it. Null: none.
+    bool (*charged)(void *opaque, u64 ea){};
 };
 
 struct block {
@@ -147,6 +151,12 @@ struct counters {
     u64 guard_why[5]{};
     // Rule 4's test: native faults sent the slow way on purpose.
     u64 forced_slow{};
+    // Free running's events taken at a loop's back edge (the rest at a block's entry).
+    u64 back_edge_events{};
+    // Free running's kicks: those that moved native code to the exit context, those that armed a
+    // chain's pages (the vCPU stopped outside native code), and the time disarming took after (the
+    // counter's ticks).
+    u64 exit_context_kicks{}, armed_kicks{}, disarm_ticks{};
     // Where native code stopped short, by the instruction's mnemonic (what to emit next).
     std::unordered_map<std::string, u64> native_ends;
     // Slow accesses by guest page (the first few hundred pages seen), to find what they are.
@@ -170,6 +180,12 @@ struct engine_thread_state {
     // Inside a chain (engine::enter's call): only then does a kick take the budget; outside one
     // it only marks the run to end at its next turn.
     bool in_chain{};
+    // Free running's layout (the engine's free_layouts() for this run): native code keeps no budget,
+    // and a kick arms the chain's context's pages (time to exit); armed: such a kick came, its
+    // pages to be made writable again once the chain is out.
+    bool free{}, armed{};
+    // A kick moved the chain's native code to the exit context.
+    bool exited{};
 };
 
 struct engine {
@@ -218,8 +234,18 @@ struct engine {
     // A CI link's first fill (a static branch's target in its own page): the target's P into the
     // link cell, the cell noted on the target block. From a cell, on the chain's thread.
     static void link_fill(cell *link, void *const *p);
-    // jit_guards::kick_budget: on the kicked thread, its vCPU stopped.
-    static void kick_budget(u64 live, bool native);
+    // jit_guards::kick_budget: on the kicked thread, its vCPU stopped. Returns the run state whose
+    // guard pages the host arms (free running's layout), else 0.
+    static u64 kick_budget(u64 live, bool native, u64 x22);
+    // Free running, code the machine wants left to the CI's charging cells (machine::charged).
+    bool charged(u64 ea) const { return free_running && m.charged && m.charged(m.opaque, ea); }
+    // A stall watch's question (jit_guards::describe): the native block at pc, the thread's state.
+    static void describe(u64 pc);
+    // The calling thread's state (the guard handler's and the kick's, outside the engine).
+    static engine_thread_state &thread_state() { return tls; }
+    // A back edge's guard (free running's layout) took an event: the registers its loop held back
+    // to the core from the faulting context, the guest at the loop's start.
+    void back_edge_event(const u64 *gprs, u64 pc);
     // Native code built now takes free running's entry layout (the engine shared between threads;
     // XBOX360_JIT_EXACT_LAYOUT=1: never).
     bool free_layouts() const {

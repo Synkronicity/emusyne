@@ -30,6 +30,10 @@ void set_timer_handler(timer_handler, void *) {}
 bool timer_registers::protect_checkpoint() const { return false; }
 bool timer_registers::protect_guard(unsigned) const { return false; }
 bool timer_registers::enter_in_place() const { return false; }
+void timer_registers::timer_state(uint64_t &ctl, uint64_t &cval, uint64_t &counter, bool &masked) const {
+    ctl = cval = counter = 0;
+    masked = false;
+}
 void set_in_place_service(in_place_service, void *) {}
 bool set_checkpoint_page(void *, checkpoint_handler, void *) { return false; }
 void unprotect_checkpoint() {}
@@ -145,6 +149,10 @@ void set_timer_handler(timer_handler, void *) {}
 bool timer_registers::protect_checkpoint() const { return false; }
 bool timer_registers::protect_guard(unsigned) const { return false; }
 bool timer_registers::enter_in_place() const { return false; }
+void timer_registers::timer_state(uint64_t &ctl, uint64_t &cval, uint64_t &counter, bool &masked) const {
+    ctl = cval = counter = 0;
+    masked = false;
+}
 void set_in_place_service(in_place_service, void *) {}
 bool set_checkpoint_page(void *, checkpoint_handler, void *) { return false; }
 void unprotect_checkpoint() {}
@@ -249,6 +257,10 @@ void set_timer_handler(timer_handler, void *) {}
 bool timer_registers::protect_checkpoint() const { return false; }
 bool timer_registers::protect_guard(unsigned) const { return false; }
 bool timer_registers::enter_in_place() const { return false; }
+void timer_registers::timer_state(uint64_t &ctl, uint64_t &cval, uint64_t &counter, bool &masked) const {
+    ctl = cval = counter = 0;
+    masked = false;
+}
 void set_in_place_service(in_place_service, void *) {}
 bool set_checkpoint_page(void *, checkpoint_handler, void *) { return false; }
 void unprotect_checkpoint() {}

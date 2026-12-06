@@ -1010,6 +1010,10 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
     b->cell_instruction = std::move(cell_instruction);
     std::memcpy(static_cast<void *>(b->cells.get()), cells.data(), cells.size() * sizeof(cell));
     b->cells[0].p.entry.n = n;
+    // Free running, the machine's idle loop (machine::charged) charged 256 times over: a chunk
+    // spinning there ends after a dozen rounds, not FREE_CHUNK instructions of the CI's, and its
+    // turn parks the thread. Each chunk still runs a round, so a loop about to leave does.
+    if (charged(ea) && io_extensions.empty()) b->cells[0].p.entry.n = n * 256;
     // An I/O cell's refund: the instructions from it to the block's end, counted at its entry.
     for (size_t at_cell : io_extensions) b->cells[at_cell].p.exit.refund = n - b->cells[at_cell].p.exit.refund;
     if (verify) {
@@ -1051,6 +1055,26 @@ bool rn_off() {
 }
 bool fp_off(const core &c) { return !(c.regs.msr & MSR_FP) || (c.regs.fpscr & (rn_off() ? 7 : 4)); }
 
+// The host's counter (AArch64; elsewhere no JIT runs) and its frequency.
+inline u64 host_ticks() {
+#if defined(__aarch64__)
+    u64 v;
+    asm volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+#else
+    return 0;
+#endif
+}
+inline u64 host_tick_hz() {
+#if defined(__aarch64__)
+    u64 v;
+    asm volatile("mrs %0, cntfrq_el0" : "=r"(v));
+    return v;
+#else
+    return 1;
+#endif
+}
+
 // The host's FPCR, read and written (AArch64; elsewhere no JIT runs).
 inline u64 host_fpcr() {
 #if defined(__aarch64__)
@@ -1073,17 +1097,29 @@ constexpr u64 RMODE_OF_RN[4] = {0, 3, 1, 2};
 // VSCR[NJ] clear: native vector floating point always flushes denormals, as non-Java mode does.
 bool vec_off(const core &c) { return !(c.regs.msr & MSR_VEC) || !(c.regs.vscr & (1u << 16)); }
 
-// A store to an armed guard page of one of the thread's off contexts: an FP or VMX block's entry
-// guard (the exact layout's before its charge: nothing run; free running's after it). The run state
-// leaves with a guard exit, at a `ret` (x30 is still the loop's), the budget from x15.
+// Each context's slots armed for good (bit g: slot Gg): 0 (home) none; 1, FP off: G1 and G3; 2, VEC
+// off: G2 and G3; 3, both: G1, G2, G3; 4, the exit context, all four. Free running, a kick that
+// finds the vCPU in native code switches x22 to the exit context (a copy of the chain's run state):
+// its next guard store, whatever the block's class, leaves for the loop, and no page is edited.
+constexpr unsigned EXIT_CONTEXT = 4;
+constexpr u8 ARMED[5] = {0, 0b1010, 0b1100, 0b1110, 0b1111};
+thread_local run_state *contexts[5]{};
+
+// A store to an armed guard page of one of the thread's contexts: a block's entry guard (nothing of
+// it run) or, free running, a back edge's (8 bytes into the page: the loop at its start). A slot
+// armed for good: a guard exit (FP's or VMX's fast path not allowed); one a kick armed: an event.
+// The run state leaves at a `ret` (x30 is still the loop's), the exact layout's budget from x15.
 bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
     auto *rs = reinterpret_cast<run_state *>(context.gpr[22]);
     const u64 base = reinterpret_cast<u64>(rs);
     if (address < base + 4096 || address >= base + 5 * 4096) return false;
-    // G0: an event (a kick armed it); G1-G3: FP's or VMX's fast path not allowed. Native code's
-    // budget (x15, jit::BUD) back to the run state.
-    rs->exit = address < base + 2 * 4096 ? exit_kind::event : exit_kind::guard;
-    rs->budget = static_cast<i64>(context.gpr[15]);
+    const unsigned g = static_cast<unsigned>((address - base) / 4096 - 1);
+    unsigned k = 0;
+    while (k < EXIT_CONTEXT && contexts[k] != rs) ++k;
+    rs->exit = k < EXIT_CONTEXT && (ARMED[k] >> g & 1) ? exit_kind::guard : exit_kind::event;
+    const engine_thread_state &t = engine::thread_state();
+    if (!t.free) rs->budget = static_cast<i64>(context.gpr[15]);
+    else if ((address & 4095) == 8 && t.self) t.self->back_edge_event(context.gpr.data(), context.pc);
     context.pc = reinterpret_cast<u64>(jit::ret_stub());
     return true;
 }
@@ -1096,25 +1132,24 @@ run_state *new_context() {
 
 // Each host thread's run-state contexts, page-aligned, each with its four guard slots after it
 // (X360_PPC_JIT_DESIGN.md section 3): native code's one guard store is `str xzr, [x22, #4096 * k]`.
-// Context 0 (home): every slot plain memory, never armed. 1, FP off: G1 and G3 armed. 2, VEC off:
-// G2 and G3. 3, both: G1, G2, G3. The armed slots (seven) are guard pages of the thread's vCPU,
-// write-protected once and never again: a chain is entered with x22 the context the core's state
-// wants, so protection never changes as the threads a host thread runs change (the reference mode
-// runs all six on one).
-thread_local run_state *contexts[4]{};
+// The slots ARMED marks (eleven) are guard pages of the thread's vCPU, write-protected once and
+// never again: a chain is entered with x22 the context the core's state wants, so protection never
+// changes as the threads a host thread runs change (the reference mode runs all six on one).
 run_state &context_run_state() {
     if (!contexts[0]) {
         for (run_state *&ctx : contexts) ctx = new_context();
         if (g_jit_guards.attach && g_jit_guards.protect) {
-            static constexpr u8 armed[4] = {0, 0b1010, 0b1100, 0b1110}; // bit k: slot Gk
-            void *pages[12];
+            void *pages[20];
             unsigned count = 0;
-            for (unsigned k = 1; k < 4; ++k)
+            for (unsigned k = 1; k <= EXIT_CONTEXT; ++k)
                 for (unsigned g = 0; g < 4; ++g)
-                    if (armed[k] >> g & 1) pages[count++] = reinterpret_cast<u8 *>(contexts[k]) + 4096 * (1 + g);
+                    if (ARMED[k] >> g & 1) pages[count++] = reinterpret_cast<u8 *>(contexts[k]) + 4096 * (1 + g);
             const unsigned armed_count = count;
-            // Each context's G0 after them: writable until a kick arms them (free running).
-            for (unsigned k = 0; k < 4; ++k) pages[count++] = reinterpret_cast<u8 *>(contexts[k]) + 4096;
+            // Every other slot after them (nine): writable until a kick arms its context's (free
+            // running: time to exit, where the vCPU stopped outside native code).
+            for (unsigned k = 0; k < EXIT_CONTEXT; ++k)
+                for (unsigned g = 0; g < 4; ++g)
+                    if (!(ARMED[k] >> g & 1)) pages[count++] = reinterpret_cast<u8 *>(contexts[k]) + 4096 * (1 + g);
             guards_attached = g_jit_guards.attach(pages, count, &on_guard, nullptr);
             for (unsigned i = 0; guards_attached && i < armed_count; ++i) guards_attached = g_jit_guards.protect(i);
             if (guards_attached) g_jit_guards.event_first = armed_count, g_jit_guards.event_count = count - armed_count;
@@ -1144,11 +1179,23 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
     const u64 fpcr = rn ? host_fpcr() : 0;
     if (rn) set_host_fpcr((fpcr & ~(3ull << 22)) | RMODE_OF_RN[rn] << 22);
     tls.in_chain = true;
-    if (!PPC_CI_SETJMP(er->jump)) h(&c, cells, er);
+    // A kick between the loop's look at the flag and here: it found no chain (nothing armed), so the
+    // chain is not entered (free running's native code would not see it).
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    if (!tls.kicked) {
+        if (!PPC_CI_SETJMP(er->jump)) h(&c, cells, er);
+    }
+    std::atomic_signal_fence(std::memory_order_seq_cst);
     tls.in_chain = false;
     if (rn) set_host_fpcr(fpcr);
     stats.native_run += er->native;
     er->native = 0;
+    // A kick moved the chain to the exit context: what native code counted there.
+    if (tls.exited) {
+        tls.exited = false;
+        stats.native_run += contexts[EXIT_CONTEXT]->native;
+        contexts[EXIT_CONTEXT]->native = 0;
+    }
     if (er != &home) home.budget = er->budget, home.exit = er->exit, home.at = er->at;
     tls.active = &home;
 }
@@ -1186,15 +1233,82 @@ void engine::link_fill(cell *link, void *const *p) {
     ++e->ci_links;
 }
 
-void engine::kick_budget(u64 live, bool native) {
+u64 engine::kick_budget(u64 live, bool native, u64 x22) {
     engine_thread_state &t = tls;
     t.kicked = true;
-    if (!t.active || !t.in_chain) return;
-    // The budget live where the vCPU stopped: native code's x15, or the run state's.
-    i64 left = native ? static_cast<i64>(live) : t.active->budget;
+    if (!t.active || !t.in_chain) return 0;
+    run_state *const exit_context = contexts[EXIT_CONTEXT];
+    // Already on its way out through the exit context: nothing more.
+    if (t.free && native && x22 == reinterpret_cast<u64>(exit_context)) return 0;
+    // The budget live where the vCPU stopped: native code's x15 (the exact layout's), or the run
+    // state's (the CI's cells charge it in either).
+    i64 left = native && !t.free ? static_cast<i64>(live) : t.active->budget;
     if (left > t.active->budget + (i64{1} << 32)) left = t.active->budget; // not a budget: the run state's
     if (left > 0) t.forfeit += left;
     t.active->budget = 0;
+    if (!t.free) return 0;
+    // Free running: native code charges nothing. Stopped in native code with x22 the chain's
+    // context: x22 to the exit context (the run state copied there), so its next guard store (a
+    // block's entry or a back edge) leaves for the loop. Anywhere else in the chain (a cell, a
+    // helper native code called, whose x22 may be its own): the chain's context's pages armed.
+    if (native && x22 == reinterpret_cast<u64>(t.active) && guards_attached) {
+        std::memcpy(static_cast<void *>(exit_context), t.active, sizeof(run_state));
+        t.exited = true;
+        ++t.self->stats.exit_context_kicks;
+        return reinterpret_cast<u64>(exit_context) | 1;
+    }
+    t.armed = true;
+    return reinterpret_cast<u64>(t.active);
+}
+
+// The pages a kick armed (free running) writable again, the chain out.
+void disarm() {
+    engine_thread_state &t = engine::thread_state();
+    if (!t.armed || !g_jit_guards.unprotect) return;
+    t.armed = false;
+    for (unsigned i = 0; i < g_jit_guards.event_count; ++i) g_jit_guards.unprotect(g_jit_guards.event_first + i);
+}
+
+void engine::describe(u64 pc) {
+    engine_thread_state &t = tls;
+    std::fprintf(stderr, "[stall]   thread state: in chain %d, kicked %d, armed %d, free %d, active %p\n", t.in_chain, t.kicked, t.armed,
+                 t.free, static_cast<void *>(t.active));
+    engine *const e = t.self;
+    if (!e) return;
+    const std::lock_guard held(e->lock);
+    if (auto found = e->by_code.upper_bound(static_cast<uintptr_t>(pc)); found != e->by_code.begin()) {
+        const jit::native_block *nb = std::prev(found)->second;
+        if (pc >= reinterpret_cast<uintptr_t>(nb->code) && pc < reinterpret_cast<uintptr_t>(nb->code) + nb->code_bytes)
+            std::fprintf(stderr, "[stall]   native block %#llx (%u instructions, %zu segments), +%llu of %u bytes, page G%u, free layout %d\n",
+                         static_cast<unsigned long long>(nb->ea), nb->n, nb->segments.size(),
+                         static_cast<unsigned long long>(pc - reinterpret_cast<uintptr_t>(nb->code)), nb->code_bytes, nb->page, nb->free_layout);
+    }
+}
+
+void engine::back_edge_event(const u64 *gprs, u64 pc) {
+    const std::lock_guard held(lock);
+    jit::native_block *nb = nullptr;
+    if (auto found = by_code.upper_bound(static_cast<uintptr_t>(pc)); found != by_code.begin()) {
+        jit::native_block *candidate = std::prev(found)->second;
+        if (pc >= reinterpret_cast<uintptr_t>(candidate->code) && pc < reinterpret_cast<uintptr_t>(candidate->code) + candidate->code_bytes)
+            nb = candidate;
+    }
+    for (size_t g = graveyard.size(); !nb && g-- > 0;) {
+        jit::native_block *candidate = graveyard[g]->native.get();
+        if (candidate && pc >= reinterpret_cast<uintptr_t>(candidate->code) &&
+            pc < reinterpret_cast<uintptr_t>(candidate->code) + candidate->code_bytes)
+            nb = candidate;
+    }
+    const jit::site *at = nb ? jit::site_at(*nb, pc) : nullptr;
+    if (!at) {
+        std::fprintf(stderr, "[ppc-jit] a back edge's guard at %#llx has no site\n", static_cast<unsigned long long>(pc));
+        std::abort();
+    }
+    core &c = *reinterpret_cast<core *>(gprs[20]);
+    for (u32 r = 0; r < 32; ++r)
+        if (at->dirty >> r & 1) c.regs.gpr[r] = gprs[at->host[r]];
+    c.regs.pc = nb->ea;
+    ++stats.back_edge_events;
 }
 
 void engine::link_native(block *b) {
@@ -1238,7 +1352,7 @@ void engine::run_ci_once(core &c, run_state &rs, block *b) {
 }
 
 void *engine::best_p(block *b) {
-    if (jit && jit_sync && !b->native_tried) {
+    if (jit && jit_sync && !b->native_tried && !charged(b->ea)) {
         b->native_tried = true;
         u32 ended_at = 0;
         note_compiled(b, jit::compile(jit_layout, b->jit_words, b->jit_io, b->ea, b->physical, b->sf, &ended_at, free_layouts()), ended_at);
@@ -1284,6 +1398,7 @@ jit::trace engine::build_trace(core &c, const block &b) {
         u64 next_ea = 0;
         for (;;) {
             if (total >= 384 || (cia != start && seen.count(cia)) || (cia == start && total)) break;
+            if (cia != start && charged(cia)) break; // the CI's: the trace ends before it
             const u32 word = (u32(ram[at]) << 24) | (u32(ram[at + 1]) << 16) | (u32(ram[at + 2]) << 8) | ram[at + 3];
             const bool io = io_instructions.count(at) != 0;
             seg.words.push_back(word);
@@ -1407,7 +1522,9 @@ void engine::adopt() {
         auto found = blocks.find(d.store_key);
         bool pages_changed = false;
         for (const auto &[page, generation] : d.pages) pages_changed |= page_generation[page] != generation;
-        if (found == blocks.end() || found->second->serial != d.serial || found->second->native || pages_changed) {
+        // Built for the other layout (free running started or stopped since it was queued): dropped.
+        const bool other_layout = d.nb && d.nb->free_layout != free_layouts();
+        if (found == blocks.end() || found->second->serial != d.serial || found->second->native || pages_changed || other_layout) {
             ++stats.native_stale;
             continue;
         }
@@ -1424,9 +1541,15 @@ u64 engine::run(core &c, u64 budget) {
     run_state &rs = context_run_state();
     rs = run_state{};
     rs.budget = static_cast<i64>(budget);
-    tls.kicked = false;
+    // A kick that came since the last run looked (between chunks: the thread's turn, a sleep) is
+    // kept: this run ends at once, and the turn looks again. Cleared here, a timer's or an
+    // interrupt's kick landing after the turn's look was lost, and free running's native code,
+    // which charges nothing, then ran on with nothing armed.
     tls.forfeit = 0;
+    tls.free = jit && free_layouts();
+    disarm();
     if (jit && !g_jit_guards.kick_budget && !std::getenv("XBOX360_JIT_KICK_PAGES")) g_jit_guards.kick_budget = &engine::kick_budget;
+    g_jit_guards.describe = &engine::describe;
     if (jit && !jit_layout.ready) {
         const auto at = [&](const void *field) {
             return static_cast<u32>(reinterpret_cast<const u8 *>(field) - reinterpret_cast<const u8 *>(&c));
@@ -1484,6 +1607,14 @@ u64 engine::run(core &c, u64 budget) {
         }
     }
     while (rs.budget > 0 && !c.stopped && !c.suspended) {
+        // Free running, EE set by a chain's interpreter cell (rfid, mtmsr): the machine asked now,
+        // as the interpreter asks after the instruction, not at the next chunk (whose end only a
+        // timer or a kick makes now that native code charges nothing).
+        if (free_running && c.ee_check) [[unlikely]] {
+            c.ee_check = false;
+            if (c.mem.external_check) c.mem.external_check(c.mem.ctx, c);
+            if (c.stopped) break;
+        }
         if (!shared) graveyard.clear();
         if (any_done.load(std::memory_order_acquire)) adopt();
         if (rebuild_page != ~0u) {
@@ -1526,6 +1657,7 @@ u64 engine::run(core &c, u64 budget) {
         // A kick while the loop was outside a chain: the run ends here.
         if (mine.kicked && !mine.forfeit) {
             mine.kicked = false;
+            disarm();
             ++stats.event_exits;
             break;
         }
@@ -1549,6 +1681,12 @@ u64 engine::run(core &c, u64 budget) {
             rs.budget += mine.forfeit;
             mine.forfeit = 0;
             mine.kicked = false;
+            if (mine.armed) {
+                const u64 out = host_ticks();
+                disarm();
+                ++stats.armed_kicks;
+                stats.disarm_ticks += host_ticks() - out;
+            }
             const u64 ran = static_cast<u64>(before - rs.budget);
             c.cycles += ran;
             stats.chain_instructions += ran;
@@ -1636,7 +1774,7 @@ u64 engine::run(core &c, u64 budget) {
                     b->cells[0].p.entry.unused = HOT - 1;
                 } else if (!b->native_tried) {
                     b->native_tried = true;
-                    enqueue(c, b, store_key);
+                    if (!charged(b->ea)) enqueue(c, b, store_key);
                 }
                 break;
             }
@@ -1652,7 +1790,8 @@ u64 engine::run(core &c, u64 budget) {
                 // A kick armed this thread's event pages (free running: an interrupt for it): the
                 // chunk ends at this block's entry, nothing of it run, for the thread to take it.
                 ++stats.event_exits;
-                if (g_jit_guards.unprotect)
+                if (mine.armed) disarm();
+                else if (g_jit_guards.unprotect) // the host's own arming (no kick_budget)
                     for (unsigned i = 0; i < g_jit_guards.event_count; ++i) g_jit_guards.unprotect(g_jit_guards.event_first + i);
                 return budget - static_cast<u64>(rs.budget > 0 ? rs.budget : 0);
             case exit_kind::guard: {
@@ -1862,8 +2001,8 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     }
     if (outside) ++stats.slow_outside;
     else ++stats.slow_refused;
-    // Native code's budget (x15) back to the run state, then the refund below.
-    active->budget = static_cast<i64>(gprs[15]);
+    // The exact layout's budget (x15) back to the run state, then the refund below.
+    if (!nb->free_layout) active->budget = static_cast<i64>(gprs[15]);
     for (u32 r = 0; r < 32; ++r)
         if (at->dirty >> r & 1) c.regs.gpr[r] = gprs[at->host[r]];
     const u32 instruction = at->instruction;
@@ -1917,11 +2056,18 @@ void engine::print_stats() const {
                  static_cast<unsigned long long>(s.native_window_maps), static_cast<unsigned long long>(s.native_slow));
     std::vector<std::pair<std::string, u64>> ends(s.native_ends.begin(), s.native_ends.end());
     std::sort(ends.begin(), ends.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
-    std::fprintf(stderr, "[ppc-jit] guard exits %llu, event exits %llu; chains entered in the FP-off context %llu, VEC-off %llu, both %llu\n",
+    std::fprintf(stderr, "[ppc-jit] guard exits %llu, event exits %llu (at back edges %llu); chains entered in the FP-off context %llu, VEC-off %llu, both %llu\n",
                  static_cast<unsigned long long>(s.guard_exits), static_cast<unsigned long long>(s.event_exits),
+                 static_cast<unsigned long long>(s.back_edge_events),
                  static_cast<unsigned long long>(s.context_entries[1]),
                  static_cast<unsigned long long>(s.context_entries[2]), static_cast<unsigned long long>(s.context_entries[3]));
     if (s.forced_slow) std::fprintf(stderr, "[ppc-jit] rule 4's test: %llu native faults sent the slow way\n", static_cast<unsigned long long>(s.forced_slow));
+    if (s.armed_kicks || s.exit_context_kicks) {
+        const double us = s.armed_kicks ? 1e6 / static_cast<double>(host_tick_hz()) / static_cast<double>(s.armed_kicks) : 0;
+        std::fprintf(stderr, "[ppc-jit] kicks in a chain: %llu to the exit context, %llu arming pages (%.2f us disarming on average)\n",
+                     static_cast<unsigned long long>(s.exit_context_kicks), static_cast<unsigned long long>(s.armed_kicks),
+                     static_cast<double>(s.disarm_ticks) * us);
+    }
     std::fprintf(stderr, "[ppc-jit] guard exits where: MSR[FP] clear %llu, FPSCR[RN] not nearest %llu, FPSCR[NI] %llu, MSR[VEC] clear %llu, VSCR[NJ] clear %llu\n",
                  static_cast<unsigned long long>(s.guard_why[0]), static_cast<unsigned long long>(s.guard_why[1]),
                  static_cast<unsigned long long>(s.guard_why[2]), static_cast<unsigned long long>(s.guard_why[3]),

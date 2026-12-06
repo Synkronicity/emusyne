@@ -105,6 +105,9 @@ struct timer_registers {
     bool protect_checkpoint() const;
     bool protect_guard(unsigned index) const;
     bool enter_in_place() const;
+    // The vCPU's virtual timer as it stands (a stall watch's question): CNTV_CTL, CNTV_CVAL, the
+    // counter, and whether the hypervisor holds it masked.
+    void timer_state(uint64_t &ctl, uint64_t &cval, uint64_t &counter, bool &masked) const;
 };
 using timer_handler = uint64_t (*)(void *opaque, uint64_t pc, uint64_t counter,
                                    const timer_registers &registers);
@@ -116,9 +119,10 @@ using checkpoint_handler = bool (*)(void *opaque, uint64_t address, fault_contex
 // it may change (to step over the store, say, or resume elsewhere). The runtime keeps only each
 // page's address: the caller places the page (x86 right before its CPU state), so a check stays
 // one store at a fixed offset from the state pointer.
-// Twelve: the PowerPC JIT's FP and VEC guard contexts take seven, and each of its four contexts'
-// event page (G0, armed by a kick) one more (X360_PPC_JIT_DESIGN.md section 3).
-constexpr unsigned guard_pages = 12;
+// Twenty: the PowerPC JIT's five contexts' four slots each, eleven armed for good (FP and VEC off,
+// and the exit context's) and nine a kick arms (time to exit, where the vCPU stopped outside native
+// code; X360_PPC_JIT_DESIGN.md section 3).
+constexpr unsigned guard_pages = 20;
 bool set_guard_page(unsigned vcpu, unsigned index, void *page, checkpoint_handler handler, void *opaque);
 bool set_checkpoint_page(unsigned vcpu, void *page, checkpoint_handler handler, void *opaque);
 // vCPU 0's checkpoint page.

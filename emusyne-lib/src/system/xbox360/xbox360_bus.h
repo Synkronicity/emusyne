@@ -176,7 +176,7 @@ struct core final : jsm_system {
     // run_free). dec_counter: the host counter at a thread's decrementer deadline (~0: none).
     bool dec_local{};
     u64 dec_counter(PPC::core &c);
-    void arm_dec(PPC::core &c);
+    void arm_dec(PPC::core &c, bool fired = false);
     // The decrementer deadline (time base) each thread's timer is armed for: arming writes the
     // virtual timer's registers, which the hypervisor traps, so only when it changes (~0: none).
     std::array<u64, THREADS> dec_armed{};
@@ -459,6 +459,9 @@ struct core final : jsm_system {
     // Threads in the kernel's idle loop parked (xbox360.cpp, idle_parked), and the time skipped to the
     // next event when every thread is.
     bool idle_parking{true};
+    // Free running stopped with its native code (no budget) still built: dropped before the fixed
+    // clock next runs.
+    bool free_code_left{};
     bool idle_parked(PPC::core &c);
     struct park_count { u64 ran{}, parked{}; };
     std::array<park_count, 6> park_stats{};
