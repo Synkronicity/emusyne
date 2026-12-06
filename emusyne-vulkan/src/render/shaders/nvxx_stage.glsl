@@ -185,7 +185,7 @@ void STAGE(texture_stage)(STAGE_ONLY) {
         else t[s]=STAGE(sample_stage)(PASS_AND uv,0.0);
     } else if(mode==3u){
         if(cube)t[s]=STAGE(fetch_cube)(PASS_AND p.xyz);
-        else {vec3 cc=cube_coord(p.xyz);t[s]=STAGE(sample_stage)(PASS_AND cc.xy,0.0);}
+        else t[s]=STAGE(sample_stage)(PASS_AND cube_2d_coord(p.xyz),0.0);
     } else if(mode==4u)t[s]=clamp(p,0.0,1.0); // PASS_THROUGH
     else if(mode==5u){
         // CLIP_PLANE: each coordinate culls the fragment when negative (mode bit clear) or when not
@@ -223,7 +223,7 @@ void STAGE(texture_stage)(STAGE_ONLY) {
         if(in3<2u)in3_dot=dot_input(dot_texel(texel(in3),in3),(dot_mappings()>>8u)&15u);
         float dot3=dot(v_tex3.xyz,in3_dot);
         vec3 n=vec3(dots[1],dots[2],dot3);
-        if(cube)t[s]=STAGE(fetch_cube)(PASS_AND n);else t[s]=STAGE(sample_stage)(PASS_AND cube_coord(n).xy,0.0);
+        if(cube)t[s]=STAGE(fetch_cube)(PASS_AND n);else t[s]=STAGE(sample_stage)(PASS_AND cube_2d_coord(n),0.0);
     } else if((mode==12u||mode==18u)&&s==3u){
         // DOT_RFLCT_SPEC: the normal (dot1, dot2, dot3) reflects the eye vector, taken from the q
         // coordinates of stages 1-3 or, for the CONST form, SET_EYE_VECTOR; the reflection
@@ -233,14 +233,14 @@ void STAGE(texture_stage)(STAGE_ONLY) {
         vec3 e=mode==12u?vec3(v_tex1.w,v_tex2.w,v_tex3.w):vec3(shader_float(1u),shader_float(2u),shader_float(3u));
         float nn=dot(n,n);
         vec3 r=nn>1e-30?2.0*n*dot(n,e)/nn-e:-e;
-        if(cube)t[s]=STAGE(fetch_cube)(PASS_AND r);else t[s]=STAGE(sample_stage)(PASS_AND cube_coord(r).xy,0.0);
+        if(cube)t[s]=STAGE(fetch_cube)(PASS_AND r);else t[s]=STAGE(sample_stage)(PASS_AND cube_2d_coord(r),0.0);
     } else if((mode==13u||mode==14u)&&s==3u){
         // DOT_STR_3D / DOT_STR_CUBE: (dot1, dot2, dot3) addresses the texture (a volume, or a 2D
         // texture's first two).
         dots[3]=dot(p.xyz,dot_in);
         vec3 c=vec3(dots[1],dots[2],dots[3]);
         if(mode==14u){
-            if(cube)t[s]=STAGE(fetch_cube)(PASS_AND c);else t[s]=STAGE(sample_stage)(PASS_AND cube_coord(c).xy,0.0);
+            if(cube)t[s]=STAGE(fetch_cube)(PASS_AND c);else t[s]=STAGE(sample_stage)(PASS_AND cube_2d_coord(c),0.0);
         } else if(volume)t[s]=STAGE(fetch_volume)(PASS_AND c);
         else {vec2 c2=c.xy;if(linear)c2=(snapped()?round(c2*256.0)/256.0:c2)/size;t[s]=STAGE(sample_stage)(PASS_AND c2,0.0);}
     } else if((mode==15u||mode==16u)&&s>0u){

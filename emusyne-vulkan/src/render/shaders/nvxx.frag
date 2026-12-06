@@ -169,6 +169,16 @@ vec3 cube_coord(vec3 p) {
     if(ma<1e-30)return vec3(.5,.5,float(face));
     return vec3((vec2(sc,tc)/ma+1.0)*.5,float(face));
 }
+// A 2D texture in a cube-map mode (CUBE_MAP, DOT_RFLCT_DIFF, DOT_RFLCT_SPEC(_CONST), DOT_STR_CUBE) is addressed with
+// the face's own coordinates divided by the major axis, -1..1 as they are, through the stage's wrap or clamp: +x (-z, y),
+// -x (z, y), +y (x, -z), -y (x, z), +z (x, y), -z (-x, y), ties to x, then y; a zero vector reads (0, 0) (console, probe
+// v37 tx_cube2d, all 3132 directions under wrap and clamp).
+vec2 cube_2d_coord(vec3 p) {
+    vec3 a=abs(p);
+    if(a.x>=a.y&&a.x>=a.z)return a.x<1e-30?vec2(0.0):vec2(p.x>=0.0?-p.z:p.z,p.y)/a.x;
+    if(a.y>=a.z)return vec2(p.x,p.y>=0.0?-p.z:p.z)/a.y;
+    return vec2(p.z>=0.0?p.x:-p.x,p.y)/a.z;
+}
 float sign3(float x){x*=255.0;return x>=128.0?(x-256.0)/127.0:x/127.0;}
 // A dot-product stage's input texel, expanded per SET_DOT_RGBMAPPING: 0 as is, 1 Direct3D's
 // (x-128)/127, 2 OpenGL's signed bytes as (2x+1)/255, 3 NVIDIA's signed bytes as x/127. The HILO
