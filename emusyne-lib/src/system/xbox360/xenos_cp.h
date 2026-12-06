@@ -68,6 +68,11 @@ private:
     // and the draws captured and skipped by the bins since the one before); =2 each draw too (its
     // depth and mode registers, scissor, bins, and whether it was skipped or had no effect).
     bool resolve_trace{}, draw_trace{};
+public:
+    // XBOX360_GPU_TRACE_FRAMES=from,to: the traces only while the machine's frame is in that range
+    // (the machine sets it each frame); on throughout without it.
+    std::atomic<bool> tracing{true};
+private:
     u32 draws_since{}, skipped_since{};
     bool waiting{};
     // The last IM_LOAD of each shader type (vertex, pixel).

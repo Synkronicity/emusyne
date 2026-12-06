@@ -72,6 +72,9 @@ struct render_command {
     // colour (RB_COLOR_CLEAR, the target's own bits) and depth and stencil (RB_DEPTH_CLEAR, D24S8:
     // depth in bits 8-31, stencil in 0-7), as Xenia's resolve clears write them.
     bool copy{true}, clear_color{}, clear_depth{};
+    // Recorded while the CP's traces were on (XBOX360_GPU_TRACE_FRAMES): the renderer writes a
+    // traced resolve's picture where XBOX360_RESOLVE_DUMP names a folder.
+    bool traced{};
 };
 
 // Bytes for guest RAM, as the GPU's bus writes them (the destination's endian swap applied).

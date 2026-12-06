@@ -405,7 +405,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
     // Bit 0: predicated on the bins (Xenia): skipped unless BIN_SELECT and BIN_MASK share a bit.
     if ((header & 1) && !(bin_select & bin_mask)) {
         ++skipped_since;
-        if (draw_trace)
+        if (draw_trace && tracing.load(std::memory_order_relaxed))
             std::fprintf(stderr, "[xenos draw] skipped by bins: opcode %02x, mask %016llx select %016llx\n", opcode,
                          static_cast<unsigned long long>(bin_mask), static_cast<unsigned long long>(bin_select));
         for (u32 n = 0; n < count; ++n) {
@@ -685,7 +685,8 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             } else if (recorded) {
                 draws_done.fetch_add(1, std::memory_order_relaxed);
             }
-            if (draw_trace && (!recorded || c.what == render_command::kind::draw)) {
+            const bool trace_now = tracing.load(std::memory_order_relaxed);
+            if (draw_trace && trace_now && (!recorded || c.what == render_command::kind::draw)) {
                 const u32 *f = file.data();
                 auto r = [&](u32 index) { return f[index]; };
                 const u32 offset = r(CTX::PA_SC_WINDOW_OFFSET), tl = r(CTX::PA_SC_WINDOW_SCISSOR_TL), br = r(CTX::PA_SC_WINDOW_SCISSOR_BR);
@@ -700,8 +701,28 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                              std::bit_cast<float>(r(CTX::PA_CL_VPORT_XSCALE + 2)), std::bit_cast<float>(r(CTX::PA_CL_VPORT_XSCALE + 3)),
                              static_cast<unsigned long long>(bin_mask), static_cast<unsigned long long>(bin_select), r(CTX::RB_DEPTH_CLEAR),
                              r(CTX::RB_BLENDCONTROL0), r(CTX::RB_COLORCONTROL));
+                if (recorded) {
+                    // Its size, shaders, the viewport's x and z, clipping and culling, and its textures.
+                    std::fprintf(stderr,
+                                 "[xenos draw]   %u indices, primitive %u%s, vs %016llx ps %016llx, vport x %g %g z %g %g, clip %08x mode %08x",
+                                 initiator >> 16, initiator & 0x3f, c.indices >= 0 ? " indexed" : "",
+                                 static_cast<unsigned long long>(c.vs->hash), static_cast<unsigned long long>(c.ps->hash),
+                                 std::bit_cast<float>(r(CTX::PA_CL_VPORT_XSCALE)), std::bit_cast<float>(r(CTX::PA_CL_VPORT_XSCALE + 1)),
+                                 std::bit_cast<float>(r(CTX::PA_CL_VPORT_XSCALE + 4)), std::bit_cast<float>(r(CTX::PA_CL_VPORT_XSCALE + 5)),
+                                 r(CTX::PA_CL_CLIP_CNTL), r(CTX::PA_SU_SC_MODE_CNTL));
+                    for (u32 slot = 0; slot < c.textures.size(); ++slot) {
+                        if (c.textures[slot] < 0) continue;
+                        const u32 *t = &c.fetch[6 * slot];
+                        const u32 dim = (t[5] >> 9) & 3;
+                        std::fprintf(stderr, "; t%u format %u dim %u %ux%u at %08x pitch %u%s signs %02x", slot, t[1] & 0x3f, dim,
+                                     dim == 2 ? (t[2] & 0x7ff) + 1 : (t[2] & 0x1fff) + 1,
+                                     dim == 2 ? ((t[2] >> 11) & 0x7ff) + 1 : ((t[2] >> 13) & 0x1fff) + 1, t[1] & ~0xfffu,
+                                     ((t[0] >> 22) & 0x1ff) * 32, (t[0] >> 31) ? " tiled" : "", (t[0] >> 2) & 0xff);
+                    }
+                    std::fprintf(stderr, "\n");
+                }
             }
-            if (draw_trace && recorded && c.what == render_command::kind::draw && (initiator >> 16) <= 8) {
+            if (draw_trace && trace_now && recorded && c.what == render_command::kind::draw && (initiator >> 16) <= 8) {
                 // A small draw's first vertex buffer, as big-endian floats.
                 for (u32 slot = 0; slot < c.vertices.size(); ++slot) {
                     if (c.vertices[slot] < 0) continue;
@@ -717,7 +738,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             }
             if (!recorded) return true;
             const bool resolve = c.what == render_command::kind::resolve;
-            if (resolve_trace) {
+            if (resolve_trace && trace_now) {
                 if (resolve) {
                     const u32 offset = c.reg(CTX::PA_SC_WINDOW_OFFSET);
                     std::fprintf(stderr,
@@ -732,6 +753,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                     ++draws_since;
                 }
             }
+            c.traced = (resolve_trace || draw_trace) && trace_now;
             commands.push_back(std::move(c));
             if (resolve) return hand_over(true, why, why_size);
             return commands.size() < 256 || hand_over(false, why, why_size);

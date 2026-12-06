@@ -747,6 +747,36 @@ VkSampler xenos_renderer::sampler(const u32 *fetch, bool nearest_only) {
     return samplers[key] = s;
 }
 
+// XBOX360_RESOLVE_DUMP=folder: a traced resolve's rectangle as a PPM there, in resolve order: an
+// 8:8:8:8 target's red, green and blue; a 32-bit float target's value as grey (0 to 1).
+void xenos_renderer::dump_resolve(const X::render_command &c, const u32 *pixels) {
+    static const char *folder = std::getenv("XBOX360_RESOLVE_DUMP");
+    if (!folder) return;
+    const bool is_float = ((c.reg(CTX::RB_COLOR_INFO) >> 16) & 0xf) == 0xe;
+    char path[512];
+    std::snprintf(path, sizeof path, "%s/r%05u_%08x_%ux%u_at%u_%u%s.ppm", folder, dumped_resolves++, c.reg(CTX::RB_COPY_DEST_BASE),
+                  c.rect_w, c.rect_h, c.rect_x, c.rect_y, is_float ? "_f32" : "");
+    FILE *f = std::fopen(path, "wb");
+    if (!f) return;
+    std::fprintf(f, "P6\n%u %u\n255\n", c.rect_w, c.rect_h);
+    std::vector<u8> row(size_t{c.rect_w} * 3);
+    for (u32 y = 0; y < c.rect_h; ++y) {
+        for (u32 x = 0; x < c.rect_w; ++x) {
+            const u32 v = pixels[y * c.rect_w + x];
+            if (is_float) {
+                const u8 g = static_cast<u8>(std::clamp(std::bit_cast<float>(v), 0.0f, 1.0f) * 255.0f + 0.5f);
+                row[3 * x] = row[3 * x + 1] = row[3 * x + 2] = g;
+            } else {
+                row[3 * x] = v & 0xff;
+                row[3 * x + 1] = (v >> 8) & 0xff;
+                row[3 * x + 2] = (v >> 16) & 0xff;
+            }
+        }
+        std::fwrite(row.data(), 1, row.size(), f);
+    }
+    std::fclose(f);
+}
+
 bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<X::ram_store> &stores, std::string &error) {
     stores.clear();
     const auto t0 = job_times::clock::now();
@@ -1256,6 +1286,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 const size_t at = 4 * size_t{X::tiled_offset_2d(c.rect_x + x, c.rect_y + y, pitch, 2)};
                 if (at + 4 <= dest.bytes.size()) std::memcpy(dest.bytes.data() + at, &v, 4);
             }
+        if (c.traced) dump_resolve(c, pixels);
         stores.push_back({dest.address, std::move(dest.bytes)});
         free_buffer(r.readback);
     }

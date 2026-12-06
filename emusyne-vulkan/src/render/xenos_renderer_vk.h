@@ -102,6 +102,9 @@ private:
     }
     // A colour target format's image format (the capture refused the rest).
     static VkFormat color_format(u32 format);
+    // XBOX360_RESOLVE_DUMP: a traced resolve's picture written to that folder (the count numbers them).
+    void dump_resolve(const XBOX360::XENOS::render_command &c, const u32 *pixels);
+    u32 dumped_resolves{};
 
     vk_context *vk{};
     VkDevice device{};

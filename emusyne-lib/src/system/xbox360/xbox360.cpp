@@ -327,6 +327,13 @@ void core::reset() {
     state_period = test_env("XBOX360_STATE_HASH") ? std::strtoull(test_env("XBOX360_STATE_HASH"), nullptr, 0) : 0;
     state_next = state_period;
     slice_log_from = slice_log_to = 0;
+    gpu_trace_from = gpu_trace_to = 0;
+    if (const char *e = test_env("XBOX360_GPU_TRACE_FRAMES")) {
+        char *end{};
+        gpu_trace_from = std::strtoull(e, &end, 0);
+        gpu_trace_to = end && *end == ',' ? std::strtoull(end + 1, nullptr, 0) : gpu_trace_from + 1;
+    }
+    xenos_gpu.cp.tracing.store(!gpu_trace_to, std::memory_order_relaxed);
     if (const char *e = test_env("XBOX360_SLICE_LOG")) {
         char *end{};
         slice_log_from = std::strtoull(e, &end, 0);
@@ -1870,6 +1877,7 @@ bool core::gpu_interrupt(u32 cpu_mask, char *why, size_t why_size) {
 u32 core::finish_frame() {
     run_cpu(CYCLES_PER_FRAME);
     ++frames;
+    if (gpu_trace_to) xenos_gpu.cp.tracing.store(frames >= gpu_trace_from && frames < gpu_trace_to, std::memory_order_relaxed);
     if (real_time && rt_stats_every && frames % rt_stats_every == 0) {
         const u64 now = host_clock.counter();
         if (rt_stats_counter) {
