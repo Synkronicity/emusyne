@@ -22,8 +22,9 @@ constexpr std::string_view base_names[] = {
 constexpr std::string_view vector_names[UCODE::V_COUNT] = {
     "xenos_v_add", "xenos_v_mul", "xenos_v_max", "xenos_v_min", "xenos_v_seq", "xenos_v_sgt", "xenos_v_sge",
     "xenos_v_sne", "xenos_v_frc", "xenos_v_trunc", "xenos_v_floor", "xenos_v_mad", "xenos_v_cnd_eq", "xenos_v_cnd_ge",
-    "xenos_v_cnd_gt", "xenos_v_dp4", "xenos_v_dp3", "xenos_v_dp2add", "", "xenos_v_max4", "xenos_v_setp_eq_push",
-    "xenos_v_setp_ne_push", "xenos_v_setp_gt_push", "xenos_v_setp_ge_push",
+    "xenos_v_cnd_gt", "xenos_v_dp4", "xenos_v_dp3", "xenos_v_dp2add", "xenos_v_cube", "xenos_v_max4", "xenos_v_setp_eq_push",
+    "xenos_v_setp_ne_push", "xenos_v_setp_gt_push", "xenos_v_setp_ge_push", "xenos_v_kill_eq", "xenos_v_kill_gt",
+    "xenos_v_kill_ge", "xenos_v_kill_ne",
 };
 // p0 after the predicate-setting operations, by opcode.
 constexpr std::string_view vector_predicate_names[UCODE::V_COUNT] = {
@@ -43,7 +44,7 @@ constexpr std::string_view scalar_names[UCODE::S_COUNT] = {
     "xenos_s_floors", "xenos_s_exp", "xenos_s_logc", "xenos_s_log", "xenos_s_rcpc", "xenos_s_rcpf", "xenos_s_rcp",
     "xenos_s_rsqc", "xenos_s_rsqf", "xenos_s_rsq", "", "", "xenos_s_subs", "xenos_s_subs_prev", "xenos_s_setp_eq",
     "xenos_s_setp_ne", "xenos_s_setp_gt", "xenos_s_setp_ge", "xenos_s_setp_inv", "xenos_s_setp_pop", "xenos_s_setp_clr",
-    "xenos_s_setp_rstr", "", "", "", "", "", "xenos_s_sqrt", "", "xenos_s_mulsc", "xenos_s_mulsc", "xenos_s_addsc", "xenos_s_addsc",
+    "xenos_s_setp_rstr", "xenos_s_kills_eq", "xenos_s_kills_gt", "xenos_s_kills_ge", "xenos_s_kills_ne", "xenos_s_kills_one", "xenos_s_sqrt", "", "xenos_s_mulsc", "xenos_s_mulsc", "xenos_s_addsc", "xenos_s_addsc",
     "xenos_s_subsc", "xenos_s_subsc", "xenos_s_sin", "xenos_s_cos", "",
 };
 constexpr std::string_view vertex_outputs[] = {
@@ -247,10 +248,17 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                 // Every source is read before either result is written.
                 u32 v = 0;
                 const bool vector_predicate = UCODE::vector_sets_predicate(a.vector_op);
-                if (vector_mask || vector_predicate) {
+                const bool vector_kill = UCODE::vector_kills(a.vector_op), scalar_kill = UCODE::scalar_kills(a.scalar_op);
+                // A kill's gate: 1 where the instruction runs (its predicate's condition met), else 0;
+                // the helper discards only through it (a predicated call still runs, its result kept or not).
+                const auto gate = [&] {
+                    const u32 one = call(splat, {one_float});
+                    return st.predicated ? call(pick, {one, zero, p_before, want}) : one;
+                };
+                if (vector_mask || vector_predicate || vector_kill) {
                     const u32 n = UCODE::vector_sources(a.vector_op);
                     const u32 s1 = n >= 1 ? source(a.src[0]) : zero, s2 = n >= 2 ? source(a.src[1]) : zero,
-                              s3 = n >= 3 ? source(a.src[2]) : zero;
+                              s3 = vector_kill ? gate() : n >= 3 ? source(a.src[2]) : zero;
                     v = call(vector_first + a.vector_op, {s1, s2, s3});
                     if (a.vector_clamp) v = call(saturate, {v});
                     if (vector_predicate) p0 = keep_scalar(p0, call_typed(type_float, vector_predicate_first + a.vector_op, {s1, s2}));
@@ -263,7 +271,12 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                         return id;
                     };
                     const u32 sa = a.scalar_operands >= 1 ? operand(a.scalar_a) : zero_float;
-                    const u32 sb = a.scalar_operands >= 2 ? operand(a.scalar_b) : zero_float;
+                    u32 sb = a.scalar_operands >= 2 ? operand(a.scalar_b) : zero_float;
+                    if (scalar_kill) {
+                        const u32 id = bound++;
+                        put(code, OpCompositeExtract, {type_float, id, gate(), 0u});
+                        sb = id;
+                    }
                     scalar = call_typed(type_float, scalar_first + a.scalar_op, {sa, sb, ps});
                     ps = keep_scalar(ps, scalar);
                     if (UCODE::scalar_sets_predicate(a.scalar_op))

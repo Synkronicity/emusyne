@@ -51,7 +51,14 @@ bool copy_memory(const u8 *ram, u64 ram_size, u32 address, u32 bytes, render_com
 }
 
 bool vertex_format_known(u32 f) {
-    return f == VF_8_8_8_8 || f == VF_32_FLOAT || f == VF_32_32_FLOAT || f == VF_32_32_32_32_FLOAT || f == VF_32_32_32_FLOAT;
+    // Xenia's VertexFormat numbers (xenos.vert's xenos_vertex_fetch decodes each): 8:8:8:8, the
+    // packed 2:10:10:10, 10:11:11 and 11:11:10, 16:16 and 16:16:16:16 (integer and half float), the
+    // whole 32-bit integers, and the 32-bit floats.
+    switch (f) {
+        case VF_8_8_8_8: case 7: case 16: case 17: case 25: case 26: case 31: case 32: case 33: case 34: case 35:
+        case VF_32_FLOAT: case VF_32_32_FLOAT: case VF_32_32_32_32_FLOAT: case VF_32_32_32_FLOAT: return true;
+        default: return false;
+    }
 }
 
 // The vertex buffers a shader's fetches read.

@@ -46,6 +46,14 @@ vec4 xenos_v_dp4(const vec4 a, const vec4 b, const vec4 c) { return vec4(xenos_d
 vec4 xenos_v_dp3(const vec4 a, const vec4 b, const vec4 c) { return vec4(xenos_dot_legacy(a, b, 3u)); }
 vec4 xenos_v_dp2add(const vec4 a, const vec4 b, const vec4 c) { return vec4(xenos_dot_legacy(a, b, 2u) + c.x); }
 vec4 xenos_v_max4(const vec4 a, const vec4 b, const vec4 c) { return vec4(max(max(a.x, a.y), max(a.z, a.w))); }
+// cube (written `cube r, v.zzxy, v.yxzz`): the direction (x, y, z) is a's .z, .w, .x; the result
+// (T, S, 2 |major axis|, face 0-5: +x -x +y -y +z -z), by the face selection AMD's R600 ISA gives.
+vec4 xenos_v_cube(const vec4 a, const vec4 b, const vec4 c) {
+    const vec3 v = vec3(a.z, a.w, a.x), m = abs(v);
+    if (m.z >= m.x && m.z >= m.y) return vec4(-v.y, v.z < 0.0 ? -v.x : v.x, 2.0 * m.z, v.z < 0.0 ? 5.0 : 4.0);
+    if (m.y >= m.x) return vec4(v.y < 0.0 ? -v.z : v.z, v.x, 2.0 * m.y, v.y < 0.0 ? 3.0 : 2.0);
+    return vec4(-v.y, v.x < 0.0 ? v.z : -v.z, 2.0 * m.x, v.x < 0.0 ? 1.0 : 0.0);
+}
 
 // Scalar operations (Xenia's ucode.h gives each one's definition): `a`, `b` and the previous
 // scalar result `ps`.
@@ -129,6 +137,23 @@ float xenos_sp_setp_inv(const float a) { return a == 1.0 ? 1.0 : 0.0; }
 float xenos_sp_setp_pop(const float a) { return a - 1.0 <= 0.0 ? 1.0 : 0.0; }
 float xenos_sp_setp_clr(const float a) { return 0.0; }
 float xenos_sp_setp_rstr(const float a) { return a == 0.0 ? 1.0 : 0.0; }
+// The pixel kills (vector 24-27 against b, scalar 35-39 against 0 or 1): 1 where they compare true,
+// else 0; the pixel discarded there where the gate (the vector's c.x, the scalar's b: 1 where the
+// instruction runs) is set. Not in vertex shaders (the parser refuses them there).
+#ifdef XENOS_VERTEX
+#define XENOS_KILL(k, gate)
+#else
+#define XENOS_KILL(k, gate) if ((k) && (gate) != 0.0) discard
+#endif
+vec4 xenos_v_kill_eq(const vec4 a, const vec4 b, const vec4 c) { const bool k = any(equal(a, b)); XENOS_KILL(k, c.x); return vec4(k ? 1.0 : 0.0); }
+vec4 xenos_v_kill_gt(const vec4 a, const vec4 b, const vec4 c) { const bool k = any(greaterThan(a, b)); XENOS_KILL(k, c.x); return vec4(k ? 1.0 : 0.0); }
+vec4 xenos_v_kill_ge(const vec4 a, const vec4 b, const vec4 c) { const bool k = any(greaterThanEqual(a, b)); XENOS_KILL(k, c.x); return vec4(k ? 1.0 : 0.0); }
+vec4 xenos_v_kill_ne(const vec4 a, const vec4 b, const vec4 c) { const bool k = any(notEqual(a, b)); XENOS_KILL(k, c.x); return vec4(k ? 1.0 : 0.0); }
+float xenos_s_kills_eq(const float a, const float b, const float ps) { const bool k = a == 0.0; XENOS_KILL(k, b); return k ? 1.0 : 0.0; }
+float xenos_s_kills_gt(const float a, const float b, const float ps) { const bool k = a > 0.0; XENOS_KILL(k, b); return k ? 1.0 : 0.0; }
+float xenos_s_kills_ge(const float a, const float b, const float ps) { const bool k = a >= 0.0; XENOS_KILL(k, b); return k ? 1.0 : 0.0; }
+float xenos_s_kills_ne(const float a, const float b, const float ps) { const bool k = a != 0.0; XENOS_KILL(k, b); return k ? 1.0 : 0.0; }
+float xenos_s_kills_one(const float a, const float b, const float ps) { const bool k = a == 1.0; XENOS_KILL(k, b); return k ? 1.0 : 0.0; }
 // A predicated instruction's result: the new value where p0 is its condition, else the old.
 vec4 xenos_pick(const vec4 n, const vec4 o, const float p, const float want) { return p == want ? n : o; }
 float xenos_pick_scalar(const float n, const float o, const float p, const float want) { return p == want ? n : o; }
@@ -169,6 +194,10 @@ vec4 xenos_every_op(const vec4 v) {
            xenos_v_max(v, v, v) + xenos_v_min(v, v, v) + xenos_v_seq(v, v, v) + xenos_v_sgt(v, v, v) + xenos_v_sge(v, v, v) +
            xenos_v_sne(v, v, v) + xenos_v_frc(v, v, v) + xenos_v_trunc(v, v, v) + xenos_v_floor(v, v, v) +
            xenos_v_mad(v, v, v) + xenos_v_cnd_eq(v, v, v) + xenos_v_cnd_ge(v, v, v) + xenos_v_cnd_gt(v, v, v) +
-           xenos_v_dp4(v, v, v) + xenos_v_dp3(v, v, v) + xenos_v_dp2add(v, v, v) + xenos_v_max4(v, v, v) +
-           xenos_texture_2d(0u, v, 0u) + xenos_splat(xenos_every_scalar(v.x) + xenos_every_predicate(v));
+           xenos_v_dp4(v, v, v) + xenos_v_dp3(v, v, v) + xenos_v_dp2add(v, v, v) + xenos_v_max4(v, v, v) + xenos_v_cube(v, v, v) +
+           xenos_texture_2d(0u, v, 0u) + xenos_splat(xenos_every_scalar(v.x) + xenos_every_predicate(v)) +
+           xenos_v_kill_eq(v, v, vec4(0.0)) + xenos_v_kill_gt(v, v, vec4(0.0)) + xenos_v_kill_ge(v, v, vec4(0.0)) +
+           xenos_v_kill_ne(v, v, vec4(0.0)) +
+           xenos_splat(xenos_s_kills_eq(v.x, 0.0, v.x) + xenos_s_kills_gt(v.x, 0.0, v.x) + xenos_s_kills_ge(v.x, 0.0, v.x) +
+                       xenos_s_kills_ne(v.x, 0.0, v.x) + xenos_s_kills_one(v.x, 0.0, v.x));
 }

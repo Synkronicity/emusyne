@@ -149,6 +149,7 @@ struct parser {
         if (!sources) return refuse("a vector operation", at, d[2]);
         const int scalar = scalar_operands(a.scalar_op);
         if (scalar < 0) return refuse("a scalar operation", at, d[0]);
+        if (!pixel && (vector_kills(a.vector_op) || scalar_kills(a.scalar_op))) return refuse("a kill in a vertex shader", at, d[2]);
         if (a.exporting) {
             const u32 d0 = a.vector_dest;
             const bool known = pixel ? d0 < EXPORT_COLORS : (d0 == EXPORT_POSITION || d0 < EXPORT_INTERPOLATORS);
@@ -273,7 +274,7 @@ u32 vector_sources(u32 op) {
     switch (op) {
         case V_FRC: case V_TRUNC: case V_FLOOR: case V_MAX4: return 1;
         case V_ADD: case V_MUL: case V_MAX: case V_MIN: case V_SEQ: case V_SGT: case V_SGE: case V_SNE: case V_DP4:
-        case V_DP3: case 20: case 21: case 22: case 23: return 2;
+        case V_DP3: case 18: case 20: case 21: case 22: case 23: case 24: case 25: case 26: case 27: return 2;
         case V_MAD: case V_CND_EQ: case V_CND_GE: case V_CND_GT: case V_DP2ADD: return 3;
         default: return 0;
     }
@@ -285,7 +286,7 @@ int scalar_operands(u32 op) {
     static constexpr i8 operands[S_COUNT] = {
         2, 1, 2, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, 2, 1,   // 0-26
         1, 1, 1, 1, 1, 1, 0, 1,                                                             // 27-34 predicates
-        -1, -1, -1, -1, -1,                                                                 // 35-39 kills
+        1, 1, 1, 1, 1,                                                                      // 35-39 kills
         1, -1, 3, 3, 3, 3, 3, 3, 1, 1, 0,                                                   // 40-50
     };
     return op < S_COUNT ? operands[op] : -1;
