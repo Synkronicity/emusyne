@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <cstdio>
+#include <map>
 
 #include "xenos_ucode.h"
 
@@ -8,7 +10,8 @@ namespace {
 
 // Control-flow opcodes (Xenia's ControlFlowOpcode numbering).
 enum : u32 {
-    CF_NOP = 0, CF_EXEC = 1, CF_EXEC_END = 2, CF_COND_PRED_EXEC = 5, CF_ALLOC = 12, CF_MARK_VS_FETCH_DONE = 15,
+    CF_NOP = 0, CF_EXEC = 1, CF_EXEC_END = 2, CF_COND_EXEC = 3, CF_COND_EXEC_END = 4, CF_COND_PRED_EXEC = 5, CF_COND_JMP = 11,
+    CF_ALLOC = 12, CF_COND_EXEC_PRED_CLEAN = 13, CF_COND_EXEC_PRED_CLEAN_END = 14, CF_MARK_VS_FETCH_DONE = 15,
 };
 const char *const CF_NAMES[16] = {
     "nop", "exec", "exec_end", "cond_exec", "cond_exec_end", "cond_pred_exec", "cond_pred_exec_end", "loop_start",
@@ -19,7 +22,7 @@ const char *const CF_NAMES[16] = {
 constexpr u32 ALLOC_MEMORY = 3;
 constexpr u32 FETCH_VERTEX = 0, FETCH_TEXTURE = 1;
 // Export registers.
-constexpr u32 EXPORT_POSITION = 62, EXPORT_INTERPOLATORS = 16, EXPORT_COLORS = 4;
+constexpr u32 EXPORT_POSITION = 62, EXPORT_INTERPOLATORS = 16, EXPORT_COLORS = 4, EXPORT_ADDRESS = 32, EXPORT_DATA_END = 38;
 
 i32 sign_extend(u32 v, u32 bits) { return static_cast<i32>(v << (32 - bits)) >> (32 - bits); }
 
@@ -34,6 +37,58 @@ std::array<u8, 4> alu_swizzle(u32 bits) {
     std::array<u8, 4> s{};
     for (u32 i = 0; i < 4; ++i) s[i] = static_cast<u8>(((bits >> (2 * i)) + i) & 3);
     return s;
+}
+
+// Where a control flow instruction is reached, as the boolean constants decide: a guard's terms
+// (no terms: never; an empty term: always), kept small. Literals are b << 1 | value.
+using term = std::vector<u16>;
+using reach = std::vector<term>;
+const reach ALWAYS{term{}}, NEVER{};
+
+// Terms that cannot hold (b and not b) dropped, a term another's literals all include dropped, two
+// terms that differ only in one literal's value made one without it.
+void simplify(reach &r) {
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (auto &t : r) {
+            std::sort(t.begin(), t.end());
+            t.erase(std::unique(t.begin(), t.end()), t.end());
+        }
+        std::erase_if(r, [](const term &t) {
+            for (size_t i = 1; i < t.size(); ++i)
+                if ((t[i] >> 1) == (t[i - 1] >> 1)) return true;
+            return false;
+        });
+        std::sort(r.begin(), r.end());
+        r.erase(std::unique(r.begin(), r.end()), r.end());
+        for (size_t i = 0; i < r.size() && !changed; ++i)
+            for (size_t j = 0; j < r.size() && !changed; ++j) {
+                if (i == j) continue;
+                if (std::includes(r[j].begin(), r[j].end(), r[i].begin(), r[i].end())) {
+                    r.erase(r.begin() + static_cast<std::ptrdiff_t>(j));
+                    changed = true;
+                } else if (r[i].size() == r[j].size()) {
+                    size_t differ = 0, at = 0;
+                    for (size_t k = 0; k < r[i].size(); ++k)
+                        if (r[i][k] != r[j][k]) ++differ, at = k;
+                    if (differ == 1 && (r[i][at] >> 1) == (r[j][at] >> 1)) {
+                        r[i].erase(r[i].begin() + static_cast<std::ptrdiff_t>(at));
+                        r.erase(r.begin() + static_cast<std::ptrdiff_t>(j));
+                        changed = true;
+                    }
+                }
+            }
+    }
+}
+reach both(reach r, u16 literal) {
+    for (auto &t : r) t.push_back(literal);
+    simplify(r);
+    return r;
+}
+reach either(reach a, const reach &b) {
+    a.insert(a.end(), b.begin(), b.end());
+    simplify(a);
+    return a;
 }
 
 struct parser {
@@ -51,11 +106,29 @@ struct parser {
             return refuse("an instruction predicated against its exec's condition", at, word);
         s.predicated = own || block_predicated;
         s.condition = own ? own_condition : block_condition;
+        s.guard = block_guard;
         return true;
     }
     // The last full vertex fetch's constant and stride: a mini fetch uses them.
     u32 last_slot{}, last_stride{};
     bool have_full{};
+    // The exec being parsed: its guard's index in the program's (-1: always).
+    i32 block_guard{-1};
+    // The program's guard for where an exec runs: none when it always does.
+    bool guard_of(const reach &r, u32 at, u32 word) {
+        block_guard = -1;
+        if (r == ALWAYS) return true;
+        const guard g{r};
+        const auto found = std::find(out.guards.begin(), out.guards.end(), g);
+        if (found != out.guards.end()) {
+            block_guard = static_cast<i32>(found - out.guards.begin());
+            return true;
+        }
+        if (out.guards.size() == 32) return refuse("a 33rd condition on the boolean constants", at, word);
+        out.guards.push_back(g);
+        block_guard = static_cast<i32>(out.guards.size() - 1);
+        return true;
+    }
 
     bool refuse(const char *what, u32 at, u32 value) {
         std::snprintf(why, why_size, "Xenos shader (%s): %s (slot %u, %08x): not parsed yet", pixel ? "pixel" : "vertex", what, at, value);
@@ -152,7 +225,10 @@ struct parser {
         if (!pixel && (vector_kills(a.vector_op) || scalar_kills(a.scalar_op))) return refuse("a kill in a vertex shader", at, d[2]);
         if (a.exporting) {
             const u32 d0 = a.vector_dest;
-            const bool known = pixel ? d0 < EXPORT_COLORS : (d0 == EXPORT_POSITION || d0 < EXPORT_INTERPOLATORS);
+            // A vertex shader's eA and eM0-eM4 once it has allocated export memory.
+            const bool known = pixel ? d0 < EXPORT_COLORS
+                                     : (d0 == EXPORT_POSITION || d0 < EXPORT_INTERPOLATORS ||
+                                        (out.memory_export && d0 >= EXPORT_ADDRESS && d0 < EXPORT_DATA_END));
             if (!known) return refuse("an export register", at, d[0]);
         }
         const auto temporary = [](u32 i, const u32 *w) { return ((w[2] >> (31 - i)) & 1) != 0; };
@@ -174,7 +250,11 @@ struct parser {
                 src.index = reg & 0x3f;
                 src.absolute = reg & 0x80;
             } else {
-                if (addressed(i)) return refuse("a constant's relative addressing", at, d[1]);
+                // Addressed: by a0 (bit 29), else by the loop counter aL, which is not parsed.
+                if (addressed(i)) {
+                    if (!((d[1] >> 29) & 1)) return refuse("a constant addressed by the loop counter", at, d[1]);
+                    src.relative = true;
+                }
                 src.index = reg;
                 src.absolute = (d[0] >> 7) & 1;
             }
@@ -194,11 +274,12 @@ struct parser {
             // The constant operations: src3's register is the constant (`a`, its W); the temporary
             // (`b`, its X) is the opcode's bit 0, src3's select bit and swizzle bits 2-5. Both
             // take src3's negate and the constants' absolute value.
-            if (addressed(2)) return refuse("a constant's relative addressing", at, d[1]);
+            if (addressed(2) && !((d[1] >> 29) & 1)) return refuse("a constant addressed by the loop counter", at, d[1]);
             const u32 swizzle = d[1] & 0xff;
             const auto lanes = alu_swizzle(swizzle);
             a.scalar_operands = 2;
             a.scalar_a.temporary = false;
+            a.scalar_a.relative = addressed(2);
             a.scalar_a.index = d[2] & 0xff;
             a.scalar_b.temporary = true;
             a.scalar_b.index = (a.scalar_op & 1) | (((d[2] >> 29) & 1) << 1) | (swizzle & 0x3c);
@@ -229,9 +310,36 @@ struct parser {
 
     bool run() {
         out.steps.clear();
+        out.guards.clear();
         out.pixel = pixel;
+        out.memory_export = false;
+        if (!flow()) return false;
+        // The program's end ends the memory export open.
+        if (out.memory_export) {
+            step s;
+            s.what = step::kind::export_end;
+            out.steps.push_back(s);
+        }
+        return true;
+    }
+
+    bool flow() {
         const u32 limit = static_cast<u32>(w.size() / 3) * 2;
+        // Where the next instruction is reached from the one before it, and the jumps ahead.
+        reach next = ALWAYS;
+        std::map<u32, reach> jumps;
         for (u32 i = 0; i < limit; ++i) {
+            reach here = std::move(next);
+            next = NEVER;
+            if (const auto j = jumps.find(i); j != jumps.end()) {
+                here = either(std::move(here), j->second);
+                jumps.erase(j);
+            }
+            if (here == NEVER) {
+                // Past the end, or skipped by every way here: done unless a jump lands further on.
+                if (jumps.empty()) return true;
+                continue;
+            }
             const u32 p = (i / 2) * 3;
             u32 lo, hi;
             if (i & 1) {
@@ -242,20 +350,58 @@ struct parser {
                 hi = w[p + 1] & 0xffff;
             }
             const u32 op = (hi >> 12) & 0xf;
+            // A boolean's literal: its index (bits 2-9) and the value wanted (bit 10).
+            const u16 literal = static_cast<u16>((((hi >> 2) & 0xff) << 1) | ((hi >> 10) & 1));
             switch (op) {
                 case CF_NOP:
-                case CF_MARK_VS_FETCH_DONE: break;
+                case CF_MARK_VS_FETCH_DONE: next = std::move(here); break;
                 case CF_ALLOC:
-                    if (((hi >> 9) & 3) == ALLOC_MEMORY) return refuse("a memory export's alloc", i, lo);
+                    if (((hi >> 9) & 3) == ALLOC_MEMORY) {
+                        if (pixel) return refuse("a pixel shader's memory export", i, lo);
+                        out.memory_export = true;
+                    }
+                    // Any alloc ends the memory export open (Xenia's notes, from Microsoft's validator).
+                    if (out.memory_export) {
+                        if (!guard_of(here, i, lo)) return false;
+                        step s;
+                        s.what = step::kind::export_end;
+                        s.guard = block_guard;
+                        out.steps.push_back(s);
+                    }
+                    next = std::move(here);
                     break;
                 case CF_EXEC:
                 case CF_EXEC_END:
                 case CF_COND_PRED_EXEC:
                     if ((hi >> 11) & 1) return refuse("an exec's absolute addressing mode", i, hi);
+                    if (!guard_of(here, i, lo)) return false;
                     // cond_pred_exec: its instructions run where p0 is its condition (bit 10).
                     if (!exec(lo, op == CF_COND_PRED_EXEC, (hi >> 10) & 1)) return false;
-                    if (op == CF_EXEC_END) return true;
+                    if (op != CF_EXEC_END) next = std::move(here);
                     break;
+                case CF_COND_EXEC:
+                case CF_COND_EXEC_END:
+                case CF_COND_EXEC_PRED_CLEAN:
+                case CF_COND_EXEC_PRED_CLEAN_END: {
+                    // On a boolean: its instructions run where the boolean is the value wanted; an
+                    // _end ends the program only there (Xenia's notes, from the sequencer's
+                    // specification), else the next instruction runs.
+                    if ((hi >> 11) & 1) return refuse("an exec's absolute addressing mode", i, hi);
+                    if (!guard_of(both(here, literal), i, lo) || !exec(lo, false, false)) return false;
+                    next = op == CF_COND_EXEC_END || op == CF_COND_EXEC_PRED_CLEAN_END ? both(std::move(here), static_cast<u16>(literal ^ 1u)) : std::move(here);
+                } break;
+                case CF_COND_JMP: {
+                    // To the instruction at bits 0-12: always (bit 13), on p0 (bit 14), else where
+                    // the boolean is the value wanted.
+                    const u32 to = lo & 0x1fff;
+                    const bool always = (lo >> 13) & 1;
+                    if (!always && ((lo >> 14) & 1)) return refuse("a jump on the predicate", i, lo);
+                    if (to <= i) return refuse("a jump backwards", i, lo);
+                    if (to >= limit) return refuse("a jump past the shader's end", i, lo);
+                    reach &landing = jumps[to];
+                    landing = either(std::move(landing), always ? here : both(here, literal));
+                    if (!always) next = both(std::move(here), static_cast<u16>(literal ^ 1u));
+                } break;
                 default: {
                     char what[64];
                     std::snprintf(what, sizeof what, "control flow %s", CF_NAMES[op]);
@@ -263,6 +409,7 @@ struct parser {
                 }
             }
         }
+        if (next == NEVER && jumps.empty()) return true;
         std::snprintf(why, why_size, "Xenos shader (%s): no exec_end in its %zu words", pixel ? "pixel" : "vertex", w.size());
         return false;
     }
@@ -274,7 +421,7 @@ u32 vector_sources(u32 op) {
     switch (op) {
         case V_FRC: case V_TRUNC: case V_FLOOR: case V_MAX4: return 1;
         case V_ADD: case V_MUL: case V_MAX: case V_MIN: case V_SEQ: case V_SGT: case V_SGE: case V_SNE: case V_DP4:
-        case V_DP3: case 18: case 20: case 21: case 22: case 23: case 24: case 25: case 26: case 27: return 2;
+        case V_DP3: case 18: case 20: case 21: case 22: case 23: case 24: case 25: case 26: case 27: case V_DST: case V_MAXA: return 2;
         case V_MAD: case V_CND_EQ: case V_CND_GE: case V_CND_GT: case V_DP2ADD: return 3;
         default: return 0;
     }
@@ -282,14 +429,28 @@ u32 vector_sources(u32 op) {
 
 int scalar_operands(u32 op) {
     // Xenia's kAluScalarOpcodeInfos: one operand (W), two components (W, X), the constant
-    // operations; the address register (maxas, maxasf), the predicates and kills not parsed.
+    // operations.
     static constexpr i8 operands[S_COUNT] = {
-        2, 1, 2, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, 2, 1,   // 0-26
+        2, 1, 2, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 1,     // 0-26
         1, 1, 1, 1, 1, 1, 0, 1,                                                             // 27-34 predicates
         1, 1, 1, 1, 1,                                                                      // 35-39 kills
         1, -1, 3, 3, 3, 3, 3, 3, 1, 1, 0,                                                   // 40-50
     };
     return op < S_COUNT ? operands[op] : -1;
+}
+
+u32 guards_met(const program &p, std::span<const u32, BOOL_COUNT> bools) {
+    u32 met = 0;
+    for (size_t n = 0; n < p.guards.size(); ++n)
+        for (const auto &t : p.guards[n].terms) {
+            bool all = true;
+            for (const u16 l : t) all = all && ((bools[(l >> 1) / 32] >> ((l >> 1) % 32)) & 1) == (l & 1u);
+            if (all) {
+                met |= 1u << n;
+                break;
+            }
+        }
+    return met;
 }
 
 bool parse(std::span<const u32> words, bool pixel, program &out, char *why, size_t why_size) {

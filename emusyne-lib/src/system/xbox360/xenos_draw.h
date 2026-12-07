@@ -56,6 +56,8 @@ struct render_command {
                          FETCH_BASE = 0x4800, FETCH_COUNT = 0xc0;
     std::vector<u32> context, alu;
     std::array<u32, FETCH_COUNT> fetch{};
+    // Which of each shader's guards the boolean constants meet at the command (UCODE::guards_met).
+    u32 vs_met{}, ps_met{};
     [[nodiscard]] u32 reg(u32 index) const { return context[index - CONTEXT_BASE]; }
     u32 initiator{};
     // A draw: its vertex buffers and textures, by fetch slot (an index into `memory`, -1 none).

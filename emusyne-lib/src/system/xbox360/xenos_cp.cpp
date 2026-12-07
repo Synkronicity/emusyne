@@ -7,6 +7,7 @@
 #include "helpers/report_unmodelled.h"
 #include "helpers/test_env.h"
 #include "xenos_cp.h"
+#include "xenos_export.h"
 
 namespace XBOX360::XENOS {
 
@@ -828,13 +829,54 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 report_unmodelled("xenos CP", "a draw: not drawn, no renderer attached (by opcode)", opcode);
                 return skip_rest();
             }
+            // A vertex shader that exports to memory: its exports made here, in the ring's order, after
+            // the resolves and writes before them (xenos_export.h).
+            if (loaded[0] && loaded[0]->parsed && loaded[0]->program.memory_export) {
+                if (jobs_unsettled && !settle_pending("a memory export", why, why_size)) return false;
+                export_run er;
+                er.vs = &loaded[0]->program;
+                er.met = UCODE::guards_met(loaded[0]->program, std::span<const u32, UCODE::BOOL_COUNT>(file.data() + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
+                er.file = file.data();
+                er.ram = port.ram;
+                er.ram_size = port.ram_size;
+                er.initiator = initiator;
+                er.dma_base = dma_base;
+                er.dma_size = dma_size;
+                std::vector<std::pair<u32, u32>> written;
+                u64 vertices = 0;
+                if (!run_memory_exports(er, written, vertices, why, why_size)) return false;
+                for (const auto &[at, bytes] : written) jsm::g_ram_write_log.note(port.ram + at, bytes);
+                if (!jsm::g_ram_write_log.active() && !written.empty()) textures.run.clear();
+                report_unmodelled("xenos CP", "a vertex shader's memory export: run on the CPU as its draw is taken from the ring, after the resolves before it (xenos_export.h)");
+                if (draw_trace && tracing.load(std::memory_order_relaxed)) {
+                    u64 bytes = 0;
+                    for (const auto &w : written) bytes += w.second;
+                    std::fprintf(stderr, "[xenos draw] memory export: %llu vertices, %llu bytes in %zu ranges, the first at %08x\n",
+                                 static_cast<unsigned long long>(vertices), static_cast<unsigned long long>(bytes), written.size(),
+                                 written.empty() ? 0u : written[0].first);
+                }
+            }
             render_command c;
             bool recorded = false;
             u64 t0;
             asm volatile("mrs %0, cntvct_el0" : "=r"(t0));
             if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded, why,
-                         why_size, pending, &textures))
+                         why_size, pending, &textures)) {
+                // The draw that stops the machine: its shaders' words and the boolean constants, to read
+                // what it asked for.
+                for (u32 n = 0; n < 2; ++n) {
+                    const auto &s = loaded[n];
+                    if (!s) continue;
+                    std::fprintf(stderr, "[xenos draw] the stopping draw's %s shader (%zu words, %zu steps, %zu guards):", n ? "pixel" : "vertex",
+                                 s->words.size(), s->program.steps.size(), s->program.guards.size());
+                    for (size_t i = 0; i < s->words.size(); ++i) std::fprintf(stderr, "%s%08x", i % 12 ? " " : "\n[xenos draw]   ", s->words[i]);
+                    std::fprintf(stderr, "\n");
+                }
+                std::fprintf(stderr, "[xenos draw]   booleans");
+                for (u32 i = 0; i < UCODE::BOOL_COUNT; ++i) std::fprintf(stderr, " %08x", file[UCODE::BOOL_BASE + i]);
+                std::fprintf(stderr, "\n");
                 return false;
+            }
             {
                 u64 t1;
                 asm volatile("mrs %0, cntvct_el0" : "=r"(t1));

@@ -1,0 +1,38 @@
+#pragma once
+// A vertex shader's memory exports (UCODE::program::memory_export), run on the CPU. The shader
+// writes a stream constant and an element index to eA and up to five elements to eM0-eM4; at an
+// alloc or the program's end (UCODE step export_end) each eM written goes to memory at the
+// stream's base + its element size * (the index + its number), in the stream's format, number
+// format and endian (Xenia's xenos.h describes the stream constant; documentation only). These are
+// mostly "compute" passes over a list of points (a GPU memory copy, particles), whose results the
+// CPU or later draws read: run where the draw is taken from the ring, in its order, so a later
+// fence or draw sees them. The draw itself still goes to the renderer, which ignores eA and eM.
+//
+// The operations are xenos_ops.glsl's (the renderer's), on the CPU; texture fetches are not run.
+#include <span>
+#include <utility>
+#include <vector>
+
+#include "helpers/int.h"
+#include "xenos_ucode.h"
+
+namespace XBOX360::XENOS {
+
+struct export_run {
+    // The vertex shader and the guards the draw's boolean constants meet.
+    const UCODE::program *vs{};
+    u32 met{};
+    // The register file (by register number): float constants, fetch constants, the context.
+    const u32 *file{};
+    u8 *ram{};
+    u64 ram_size{};
+    // The draw: its initiator, and its indices' base and size (VGT_DMA_BASE, VGT_DMA_SIZE).
+    u32 initiator{}, dma_base{}, dma_size{};
+};
+
+// Runs the shader for each of the draw's vertices and makes its memory exports: false with `why`
+// where it needs what is not modelled. `written` gets each export's (physical address, bytes).
+bool run_memory_exports(const export_run &r, std::vector<std::pair<u32, u32>> &written, u64 &vertices, char *why,
+                        size_t why_size);
+
+} // namespace XBOX360::XENOS

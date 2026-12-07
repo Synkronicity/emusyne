@@ -2,10 +2,16 @@
 // 1888 kernel's EDRAM training shaders (its test pattern's vertex and pixel shaders, its resolve's
 // vertex shader, as its ring loads them), what the parse refuses, and the tiled offsets covering a
 // macro tile once each.
+#include <array>
 #include <cstdio>
 #include <set>
 #include <vector>
 
+#include <bit>
+#include <cstring>
+
+#include "system/xbox360/xenos_draw.h"
+#include "system/xbox360/xenos_export.h"
 #include "system/xbox360/xenos_tiling.h"
 #include "system/xbox360/xenos_ucode.h"
 
@@ -30,6 +36,20 @@ const std::vector<u32> PS = {0x00011002, 0x00001200, 0xc4000000, 0x00001003, 0x0
                              0x50080001, 0x1f1ff688, 0x00004000, 0xc80f8000, 0x00000000, 0xc2000000};
 const std::vector<u32> RESOLVE_VS = {0x10011002, 0x00001200, 0xc4000000, 0x00000000, 0x1003c200, 0x22000000,
                                      0x05f80000, 0x00253b48, 0x00000002, 0xc80f803e, 0x00000000, 0xc2000000};
+
+// BioShock Infinite's GPU memory copy (on 17559, after its logos): eight 16:16:16:16 fetches of a
+// vertex's 64 bytes, its index times 8 (c255.w) less c6.x, two exports of four elements to c5's
+// stream, the second at the index + 4 (c255.z).
+const std::vector<u32> COPY_VS = {
+    0xf5556005, 0x400b1203, 0x12003025, 0x00000002, 0x600fc600, 0x12000000, 0x00000002, 0x5015c600, 0x12000000, 0x00000000,
+    0x101ac200, 0x12000000, 0x00000000, 0x0005c400, 0x22000000, 0x3df88000, 0x001a24c1, 0x00000010, 0x05f87000, 0x401a24c1,
+    0x00000210, 0x05f86000, 0x401a24c1, 0x00000410, 0x05f85000, 0x401a24c1, 0x00000610, 0x3df84000, 0x001a24c1, 0x00000810,
+    0x05f83000, 0x401a24c1, 0x00000a10, 0x05f82000, 0x401a24c1, 0x00000c10, 0x05f81000, 0x401a24c1, 0x00000e10, 0xc8010000,
+    0x026c6c00, 0xa0000600, 0xa8100000, 0x00000000, 0xc20000ff, 0xc80f8020, 0x006c6000, 0x8b00ff05, 0xc80f8021, 0x00000000,
+    0xe2080800, 0xc80f8022, 0x00000000, 0xe2070700, 0xc80f8023, 0x00000000, 0xe2060600, 0xc80f8024, 0x00000000, 0xe2050500,
+    0xb0100000, 0x000000c0, 0xc20000ff, 0xc80f8020, 0x006c6000, 0x8b00ff05, 0xc80f8021, 0x00000000, 0xe2040400, 0xc80f8022,
+    0x00000000, 0xe2030300, 0xc80f8023, 0x00000000, 0xe2020200, 0xc80f8024, 0x00000000, 0xe2010100, 0xc80f803e, 0x046c6c00,
+    0xa580ff00, 0x00000000, 0x00000000, 0x00000000};
 
 } // namespace
 
@@ -77,19 +97,83 @@ int main() {
     check(U::parse(scalar, true, p, why, sizeof why) && p.steps.size() == 2 && p.steps[1].op.scalar_operands == 2 &&
               p.steps[1].op.scalar_a.component == ((0xe4u >> 6) + 3) % 4 && p.steps[1].op.scalar_b.component == (0xe4u & 3),
           "ADDs: a is src3's W lane, b its X lane");
-    // A kill is not parsed: the machine stops at the draw that uses it.
+    // A kill (kills_eq) parses in a pixel shader, and is refused in a vertex shader.
     scalar[9] = (35u << 26) | (0x0f << 16);
-    check(!U::parse(scalar, true, p, why, sizeof why), "a kill refused");
-    check(U::scalar_operands(0) == 2 && U::scalar_operands(1) == 1 && U::scalar_operands(19) == 1 && U::scalar_operands(23) == -1 &&
+    check(U::parse(scalar, true, p, why, sizeof why), "a pixel shader's kill parses");
+    check(!U::parse(scalar, false, p, why, sizeof why), "a vertex shader's kill refused");
+    check(U::scalar_operands(0) == 2 && U::scalar_operands(1) == 1 && U::scalar_operands(19) == 1 && U::scalar_operands(23) == 2 &&
               U::scalar_operands(25) == 2 && U::scalar_operands(26) == 1 && U::scalar_operands(27) == 1 && U::scalar_operands(33) == 0 &&
-              U::scalar_operands(39) == -1 &&
+              U::scalar_operands(39) == 1 &&
               U::scalar_operands(40) == 1 && U::scalar_operands(41) == -1 && U::scalar_operands(42) == 3 && U::scalar_operands(47) == 3 &&
               U::scalar_operands(49) == 1 && U::scalar_operands(50) == 0,
           "the scalar operations' operands, as Xenia's table");
-    // Control flow other than exec, exec_end, alloc and nop is refused: the second exec a cond_jmp.
+    // A jump past the shader's end is refused: the second exec made a cond_jmp (its address, 0x1003).
     std::vector<u32> jump = PS;
     jump[4] = (jump[4] & 0xffff0fffu) | (0xbu << 12);
-    check(!U::parse(jump, true, p, why, sizeof why), "a jump refused");
+    check(!U::parse(jump, true, p, why, sizeof why), "a jump past the end refused");
+
+    // Jumps on a boolean constant: the steps they skip guarded. Colour 0 = r0 (as PS's ALU).
+    const u32 A0 = 0xc80f8000, A1 = 0, A2 = 0xc2000000;
+    // cond_jmp to 2 where b5 is 1; exec slot 2; exec_end slot 3; nop.
+    const std::vector<u32> skip = {0x00000002, 0x1002b414, 0x10000000, 0x00001003, 0x00002000, 0, A0, A1, A2, A0, A1, A2};
+    check(U::parse(skip, true, p, why, sizeof why), "a jump over an exec parses");
+    check(p.steps.size() == 2 && p.guards.size() == 1 && p.steps[0].guard == 0 && p.steps[1].guard == -1 &&
+              p.guards[0].terms == std::vector<std::vector<u16>>{{5u << 1}},
+          "the skipped exec runs where b5 is 0; the exec_end always");
+    std::array<u32, U::BOOL_COUNT> bools{};
+    check(U::guards_met(p, bools) == 1, "b5 clear: the guard met");
+    bools[0] = 1u << 5;
+    check(U::guards_met(p, bools) == 0 && !U::runs(p.steps[0], 0) && U::runs(p.steps[1], 0), "b5 set: the skipped exec does not run");
+    // If and else: cond_jmp to 3 where b5 is 1; exec slot 3; jmp to 4; exec slot 4; exec_end slot 5.
+    const std::vector<u32> branches = {0x00000003, 0x1003b414, 0x10000000, 0x00002004, 0x1004b000, 0x10000000, 0x00001005,
+                                       0x00002000, 0, A0, A1, A2, A0, A1, A2, A0, A1, A2};
+    check(U::parse(branches, true, p, why, sizeof why), "an if and else parse");
+    check(p.steps.size() == 3 && p.guards.size() == 2 && p.steps[0].guard == 0 && p.steps[1].guard == 1 && p.steps[2].guard == -1 &&
+              p.guards[0].terms == std::vector<std::vector<u16>>{{5u << 1}} &&
+              p.guards[1].terms == std::vector<std::vector<u16>>{{(5u << 1) | 1}},
+          "the then where b5 is 0, the else where it is 1, the rest always");
+    check(U::guards_met(p, bools) == 2, "b5 set: the else's guard met");
+    // A jump backwards (a loop) is refused.
+    std::vector<u32> back = skip;
+    back[3] = 0x00002000; // the third instruction a jmp to 0
+    back[4] = (back[4] & 0xffff0000u) | 0xb000u;
+    check(!U::parse(back, true, p, why, sizeof why), "a jump backwards refused");
+
+    // A memory export: the copy shader run on the CPU copies 64 bytes a vertex, byte for byte (its
+    // fetches 8 in 32, its stream 8 in 16, the fetches' swizzle swapping halves between them).
+    {
+        check(U::parse(COPY_VS, false, p, why, sizeof why) && p.memory_export, "the copy shader parses, exporting to memory");
+        std::vector<u8> ram(0x10000);
+        constexpr u32 SRC = 0x1000, DST = 0x8000, VERTICES = 5;
+        for (u32 i = 0; i < 64 * VERTICES; ++i) ram[SRC + i] = static_cast<u8>(i * 7 + 3);
+        std::vector<u32> file(0x5000);
+        const auto set = [&](u32 c, float x, float y, float z, float w) {
+            for (u32 k = 0; k < 4; ++k) file[0x4000 + 4 * c + k] = std::bit_cast<u32>(k == 0 ? x : k == 1 ? y : k == 2 ? z : w);
+        };
+        set(255, 0.0f, 1.0f, 4.0f, 8.0f);
+        set(6, 0.0f, 0.0f, 0.0f, 0.0f);
+        // The stream: DST in dwords, 2^23, 8 in 16 / 16:16:16:16 / unsigned integer, 2^23 + the count.
+        file[0x4000 + 4 * 5 + 0] = 0x40000000u | (DST / 4);
+        file[0x4000 + 4 * 5 + 1] = 0x4b000000u;
+        file[0x4000 + 4 * 5 + 2] = 0x4b000000u | (2u << 16) | (26u << 8) | 1u;
+        file[0x4000 + 4 * 5 + 3] = 0x4b000000u | (8 * VERTICES);
+        // Vertex fetch slot 95: SRC, 16 words a vertex, 8 in 32.
+        file[0x4800 + 190] = SRC | 3u;
+        file[0x4800 + 191] = ((16 * VERTICES) << 2) | 2u;
+        XBOX360::XENOS::export_run r;
+        r.vs = &p;
+        r.file = file.data();
+        r.ram = ram.data();
+        r.ram_size = ram.size();
+        r.initiator = (VERTICES << 16) | (2u << 6) | 1u; // auto-indexed points
+        std::vector<std::pair<u32, u32>> written;
+        u64 vertices = 0;
+        const bool ran = XBOX360::XENOS::run_memory_exports(r, written, vertices, why, sizeof why);
+        if (!ran) std::printf("  (%s)\n", why);
+        check(ran && vertices == VERTICES, "the copy shader runs for each vertex");
+        check(written.size() == 1 && written[0].first == DST && written[0].second == 64 * VERTICES, "it writes one range, 64 bytes a vertex");
+        check(std::memcmp(ram.data() + SRC, ram.data() + DST, 64 * VERTICES) == 0, "the copy is byte for byte");
+    }
 
     // The tiled layout: a 32x32 macro tile of 4-byte texels covers 1024 texels once each, and a
     // 64-wide surface's second macro tile follows the first.

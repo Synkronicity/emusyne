@@ -9,11 +9,24 @@ layout(std430, set = 0, binding = 1) readonly buffer xenos_constants_block {
     uint texture_binding[32]; // each texture slot's image among the draw's (Metal binds 16 a stage)
     uint alpha_test;          // bit 3 on, bits 0-2 the function (RB_COLORCONTROL's)
     float alpha_ref;          // RB_ALPHA_REF
+    uint guards_met[2];       // the vertex shader's guards the boolean constants meet, the pixel shader's
 } xenos_constants;
 
 layout(set = 0, binding = 2) uniform sampler2D xenos_textures[16];
 
 vec4 xenos_constant(const uint index) { return xenos_constants.alu[index]; }
+// A constant addressed by a0: its index (the pixel shader's from 256) plus a0, wrapped within the
+// stage's 256 (inferred: what the chip does past them has no source).
+vec4 xenos_constant_relative(const uint index, const float a0) {
+    return xenos_constants.alu[(index & 256u) | (uint(int(index & 255u) + int(a0)) & 255u)];
+}
+// The address register a0 as maxa and maxas set it (rounded) and maxasf (floored), clamped to
+// -256..255 (Xenia's ucode.h definitions).
+float xenos_a0_round(const float a) { return clamp(floor(a + 0.5), -256.0, 255.0); }
+float xenos_a0_floor(const float a) { return clamp(floor(a), -256.0, 255.0); }
+// 1 where guard `bit % 32` of the shader's (bit / 32: 0 the vertex shader's, 1 the pixel shader's)
+// is met at the draw, else 0.
+float xenos_guard(const uint bit) { return float((xenos_constants.guards_met[bit >> 5] >> (bit & 31u)) & 1u); }
 vec4 xenos_abs(const vec4 a) { return abs(a); }
 vec4 xenos_saturate(const vec4 a) { return clamp(a, 0.0, 1.0); }
 
@@ -46,6 +59,9 @@ vec4 xenos_v_dp4(const vec4 a, const vec4 b, const vec4 c) { return vec4(xenos_d
 vec4 xenos_v_dp3(const vec4 a, const vec4 b, const vec4 c) { return vec4(xenos_dot_legacy(a, b, 3u)); }
 vec4 xenos_v_dp2add(const vec4 a, const vec4 b, const vec4 c) { return vec4(xenos_dot_legacy(a, b, 2u) + c.x); }
 vec4 xenos_v_max4(const vec4 a, const vec4 b, const vec4 c) { return vec4(max(max(a.x, a.y), max(a.z, a.w))); }
+// dst: (1, a.y * b.y, a.z, b.w). maxa: the per-component maximum (it also sets a0, from a.w).
+vec4 xenos_v_dst(const vec4 a, const vec4 b, const vec4 c) { return vec4(1.0, xenos_mul_legacy(a, b).y, a.z, b.w); }
+vec4 xenos_v_maxa(const vec4 a, const vec4 b, const vec4 c) { return mix(b, a, greaterThanEqual(a, b)); }
 // cube (written `cube r, v.zzxy, v.yxzz`): the direction (x, y, z) is a's .z, .w, .x; the result
 // (T, S, 2 |major axis|, face 0-5: +x -x +y -y +z -z), by the face selection AMD's R600 ISA gives.
 vec4 xenos_v_cube(const vec4 a, const vec4 b, const vec4 c) {
@@ -90,6 +106,8 @@ float xenos_s_rsqc(const float a, const float b, const float ps) { return xenos_
 float xenos_s_rsqf(const float a, const float b, const float ps) { return xenos_clamp_infinity(a == 1.0 ? 1.0 : inversesqrt(a), 0.0); }
 float xenos_s_rsq(const float a, const float b, const float ps) { return a == 1.0 ? 1.0 : inversesqrt(a); }
 float xenos_s_subs(const float a, const float b, const float ps) { return a - b; }
+float xenos_s_maxas(const float a, const float b, const float ps) { return a >= b ? a : b; }
+float xenos_s_maxasf(const float a, const float b, const float ps) { return a >= b ? a : b; }
 float xenos_s_subs_prev(const float a, const float b, const float ps) { return a - ps; }
 float xenos_s_sqrt(const float a, const float b, const float ps) { return sqrt(a); }
 float xenos_s_mulsc(const float a, const float b, const float ps) { return xenos_mul_scalar(a, b); }
@@ -108,7 +126,8 @@ float xenos_every_scalar(const float v) {
            xenos_s_log(v, v, v) + xenos_s_rcpc(v, v, v) + xenos_s_rcpf(v, v, v) + xenos_s_rcp(v, v, v) +
            xenos_s_rsqc(v, v, v) + xenos_s_rsqf(v, v, v) + xenos_s_rsq(v, v, v) + xenos_s_subs(v, v, v) +
            xenos_s_subs_prev(v, v, v) + xenos_s_sqrt(v, v, v) + xenos_s_mulsc(v, v, v) + xenos_s_addsc(v, v, v) +
-           xenos_s_subsc(v, v, v) + xenos_s_sin(v, v, v) + xenos_s_cos(v, v, v) + xenos_saturate_scalar(v);
+           xenos_s_subsc(v, v, v) + xenos_s_sin(v, v, v) + xenos_s_cos(v, v, v) + xenos_saturate_scalar(v) +
+           xenos_s_maxas(v, v, v) + xenos_s_maxasf(v, v, v) + xenos_a0_round(v) + xenos_a0_floor(v);
 }
 
 // The predicate p0 (0 or 1) and the operations that set it (Xenia's ucode.h definitions): each one's
@@ -262,7 +281,8 @@ vec4 xenos_texture_3d(const uint slot, const vec4 coord, const uint denormalized
 
 // Calls every operation, so that glslang keeps them for the translator.
 vec4 xenos_every_op(const vec4 v) {
-    return xenos_constant(0u) + xenos_abs(v) + xenos_saturate(v) + xenos_v_add(v, v, v) + xenos_v_mul(v, v, v) +
+    return xenos_constant(0u) + xenos_constant_relative(0u, v.x) + xenos_v_dst(v, v, v) + xenos_v_maxa(v, v, v) +
+           xenos_guard(0u) + xenos_abs(v) + xenos_saturate(v) + xenos_v_add(v, v, v) + xenos_v_mul(v, v, v) +
            xenos_v_max(v, v, v) + xenos_v_min(v, v, v) + xenos_v_seq(v, v, v) + xenos_v_sgt(v, v, v) + xenos_v_sge(v, v, v) +
            xenos_v_sne(v, v, v) + xenos_v_frc(v, v, v) + xenos_v_trunc(v, v, v) + xenos_v_floor(v, v, v) +
            xenos_v_mad(v, v, v) + xenos_v_cnd_eq(v, v, v) + xenos_v_cnd_ge(v, v, v) + xenos_v_cnd_gt(v, v, v) +

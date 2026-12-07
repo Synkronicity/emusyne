@@ -80,9 +80,10 @@ bool vertex_format_known(u32 f) {
 // Whether every vertex fetch's index is the vertex's own: r0.x as the vertex shader starts
 // (xenos_shader_spirv.cpp), nothing written to it before the fetch. Then a draw's fetches reach
 // only its index range of each buffer.
-bool fetches_by_vertex_index(const UCODE::program &p) {
+bool fetches_by_vertex_index(const UCODE::program &p, u32 met) {
     bool intact = true;
     for (const auto &st : p.steps) {
+        if (!UCODE::runs(st, met)) continue;
         switch (st.what) {
             case UCODE::step::kind::vertex_fetch:
                 if (!intact || st.vfetch.src_reg != 0 || st.vfetch.src_component != 0) return false;
@@ -95,6 +96,7 @@ bool fetches_by_vertex_index(const UCODE::program &p) {
                 if (!st.op.exporting && ((st.op.vector_dest == 0 && (st.op.vector_mask & 1)) || (st.op.scalar_dest == 0 && (st.op.scalar_mask & 1))))
                     intact = false;
                 break;
+            case UCODE::step::kind::export_end: break;
         }
     }
     return true;
@@ -142,15 +144,15 @@ bool index_range(const render_command &out, u32 &lo, u32 &hi) {
 // The vertex buffers a shader's fetches read: where every fetch is by the vertex's own index, only
 // the words the draw's index range reaches (from the least index's fetch to the greatest's, four
 // words past each fetch's offset), the rest left out (vertex_skip); else the whole buffer.
-bool copy_vertices(const shader &s, const u8 *ram, u64 ram_size, render_command &out, char *why, size_t why_size) {
+bool copy_vertices(const shader &s, u32 met, const u8 *ram, u64 ram_size, render_command &out, char *why, size_t why_size) {
     u32 lo = 0, hi = 0;
-    const bool ranged = fetches_by_vertex_index(s.program) && index_range(out, lo, hi);
+    const bool ranged = fetches_by_vertex_index(s.program, met) && index_range(out, lo, hi);
     std::array<u64, 96> first, end;
     first.fill(~0ull);
     end.fill(0);
     std::array<bool, 96> used{};
     for (const auto &st : s.program.steps) {
-        if (st.what != UCODE::step::kind::vertex_fetch) continue;
+        if (st.what != UCODE::step::kind::vertex_fetch || !UCODE::runs(st, met)) continue;
         const auto &f = st.vfetch;
         if (!vertex_format_known(f.format)) return fail(why, why_size, "a vertex fetch's format", f.format);
         if (f.exp_adjust) return fail(why, why_size, "a vertex fetch's exponent adjust", static_cast<u32>(f.exp_adjust));
@@ -178,13 +180,28 @@ bool copy_vertices(const shader &s, const u8 *ram, u64 ram_size, render_command 
 }
 
 // The textures a shader's fetches read: 2D, 8, 8:8:8:8, DXT or 32-bit float, unsigned and normalised so far.
-bool copy_textures(const shader &s, const u8 *ram, u64 ram_size, render_command &out, char *why, size_t why_size) {
+bool copy_textures(const shader &s, u32 met, const u8 *ram, u64 ram_size, render_command &out, char *why, size_t why_size) {
     for (const auto &st : s.program.steps) {
-        if (st.what != UCODE::step::kind::texture_fetch) continue;
+        if (st.what != UCODE::step::kind::texture_fetch || !UCODE::runs(st, met)) continue;
         const u32 slot = st.tfetch.slot;
         if (out.textures[slot] >= 0 || out.texture_links[slot] || out.texture_keys[slot]) continue;
         const u32 *c = &out.fetch[6 * slot];
-        if ((c[0] & 3) != 2) return fail(why, why_size, "a texture fetch constant not of the texture type", c[0]);
+        if ((c[0] & 3) != 2) {
+            // A fetch from a slot whose constant is not a texture's (BioShock Infinite's first draws
+            // after its logos: a vertex buffer's constant in the slot): the blank texture bound,
+            // zeros, as what the chip fetches from such a constant has no source. The first one's
+            // shader printed, to tell a fetch the program never reaches from one it does.
+            static bool told = false;
+            if (!told) {
+                told = true;
+                std::fprintf(stderr, "[xenos draw] a texture fetch from slot %u, whose constant is not a texture's (%08x %08x): the %s shader (%zu words):",
+                             slot, c[0], c[1], s.pixel ? "pixel" : "vertex", s.words.size());
+                for (size_t i = 0; i < s.words.size(); ++i) std::fprintf(stderr, "%s%08x", i % 12 ? " " : "\n[xenos draw]   ", s.words[i]);
+                std::fprintf(stderr, "\n");
+            }
+            report_unmodelled("xenos draw", "a texture fetch from a fetch constant not of the texture type: the blank texture (zeros; what the chip fetches has no source)", c[0] & 3);
+            continue;
+        }
         if ((c[0] >> 2) & 0xff) {
             if ((c[1] & 0x3f) != TF_32_FLOAT)
                 report_unmodelled("xenos draw", "a texture's signed, biased or gamma components: from its 8-bit unsigned texels after "
@@ -361,9 +378,9 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
     if (prim == 13 && (out.initiator >> 16) % 4) return fail(why, why_size, "a quad list of a partial quad", out.initiator);
     if (prim == 8 && (out.initiator >> 16) % 3) return fail(why, why_size, "a rectangle list of a partial rectangle", out.initiator);
     if (!target_known(out, why, why_size)) return false;
-    if (!copy_vertices(*out.vs, ram, ram_size, out, why, why_size)) return false;
-    if (!out.needs_settle && !copy_textures(*out.ps, ram, ram_size, out, why, why_size)) return false;
-    if (!out.needs_settle && !copy_textures(*out.vs, ram, ram_size, out, why, why_size)) return false;
+    if (!copy_vertices(*out.vs, out.vs_met, ram, ram_size, out, why, why_size)) return false;
+    if (!out.needs_settle && !copy_textures(*out.ps, out.ps_met, ram, ram_size, out, why, why_size)) return false;
+    if (!out.needs_settle && !copy_textures(*out.vs, out.vs_met, ram, ram_size, out, why, why_size)) return false;
     if (out.needs_settle) return true;
     out.what = render_command::kind::draw;
     recorded = true;
@@ -396,7 +413,7 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         return fail(why, why_size, "a resolve drawn other than as one rectangle", out.initiator);
     if (!target_known(out, why, why_size)) return false;
     const auto &steps = out.vs->program.steps;
-    if (steps.empty() || steps[0].what != UCODE::step::kind::vertex_fetch || steps[0].vfetch.format != VF_32_32_FLOAT)
+    if (steps.empty() || steps[0].what != UCODE::step::kind::vertex_fetch || steps[0].guard >= 0 || steps[0].vfetch.format != VF_32_32_FLOAT)
         return fail(why, why_size, "a resolve whose vertex shader does not fetch two floats first", out.vs->words.empty() ? 0 : out.vs->words[0]);
     const auto &f = steps[0].vfetch;
     const u32 d0 = out.fetch[2 * f.slot], d1 = out.fetch[2 * f.slot + 1];
@@ -565,12 +582,14 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
         if (!shader_usable(vs, "vertex", why, why_size) || !shader_usable(ps, "pixel", why, why_size)) return false;
         out.vs = vs;
         out.ps = ps;
+        out.vs_met = UCODE::guards_met(vs->program, std::span<const u32, UCODE::BOOL_COUNT>(file + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
+        out.ps_met = UCODE::guards_met(ps->program, std::span<const u32, UCODE::BOOL_COUNT>(file + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
         // A render target counts only where the pixel shader writes its colour (Xenia's
         // GetNormalizedColorMask): Direct3D leaves RB_COLOR_MASK at 0xFFFF with one target bound.
         // The command keeps the normalised mask in RB_COLOR_MASK's place.
         u32 written = 0;
         for (const auto &st : ps->program.steps)
-            if (st.what == UCODE::step::kind::alu && st.op.exporting && (st.op.vector_mask | st.op.scalar_mask))
+            if (st.what == UCODE::step::kind::alu && UCODE::runs(st, out.ps_met) && st.op.exporting && (st.op.vector_mask | st.op.scalar_mask))
                 written |= 0xfu << (4 * st.op.vector_dest);
         out.context[CTX::RB_COLOR_MASK - render_command::CONTEXT_BASE] &= written;
         out.alu.assign(file + render_command::ALU_BASE, file + render_command::ALU_BASE + render_command::ALU_COUNT);
@@ -595,6 +614,7 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
     if (mode == MODE_COPY) {
         if (!shader_usable(vs, "vertex", why, why_size)) return false;
         out.vs = vs;
+        out.vs_met = UCODE::guards_met(vs->program, std::span<const u32, UCODE::BOOL_COUNT>(file + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
         return capture_resolve(ram, ram_size, out, recorded, why, why_size);
     }
     return fail(why, why_size, "a draw in an EDRAM mode other than colour-and-depth, depth and copy", out.reg(CTX::RB_MODECONTROL));

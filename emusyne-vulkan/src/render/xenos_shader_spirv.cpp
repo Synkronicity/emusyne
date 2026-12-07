@@ -17,6 +17,7 @@ enum : u32 {
 constexpr std::string_view base_names[] = {
     "xenos_constant", "xenos_abs", "xenos_saturate", "xenos_vertex_fetch", "xenos_texture_2d", "xenos_interpolator",
     "xenos_generated", "xenos_splat", "xenos_saturate_scalar", "xenos_pick", "xenos_pick_scalar", "xenos_texture_cube", "xenos_texture_3d",
+    "xenos_guard", "xenos_constant_relative", "xenos_a0_round", "xenos_a0_floor",
 };
 // The vector operations by their opcode (UCODE::V_*); empty where not translated.
 constexpr std::string_view vector_names[UCODE::V_COUNT] = {
@@ -24,7 +25,7 @@ constexpr std::string_view vector_names[UCODE::V_COUNT] = {
     "xenos_v_sne", "xenos_v_frc", "xenos_v_trunc", "xenos_v_floor", "xenos_v_mad", "xenos_v_cnd_eq", "xenos_v_cnd_ge",
     "xenos_v_cnd_gt", "xenos_v_dp4", "xenos_v_dp3", "xenos_v_dp2add", "xenos_v_cube", "xenos_v_max4", "xenos_v_setp_eq_push",
     "xenos_v_setp_ne_push", "xenos_v_setp_gt_push", "xenos_v_setp_ge_push", "xenos_v_kill_eq", "xenos_v_kill_gt",
-    "xenos_v_kill_ge", "xenos_v_kill_ne",
+    "xenos_v_kill_ge", "xenos_v_kill_ne", "xenos_v_dst", "xenos_v_maxa",
 };
 // p0 after the predicate-setting operations, by opcode.
 constexpr std::string_view vector_predicate_names[UCODE::V_COUNT] = {
@@ -42,7 +43,7 @@ constexpr std::string_view scalar_names[UCODE::S_COUNT] = {
     "xenos_s_adds", "xenos_s_adds_prev", "xenos_s_muls", "xenos_s_muls_prev", "xenos_s_muls_prev2", "xenos_s_maxs",
     "xenos_s_mins", "xenos_s_seqs", "xenos_s_sgts", "xenos_s_sges", "xenos_s_snes", "xenos_s_frcs", "xenos_s_truncs",
     "xenos_s_floors", "xenos_s_exp", "xenos_s_logc", "xenos_s_log", "xenos_s_rcpc", "xenos_s_rcpf", "xenos_s_rcp",
-    "xenos_s_rsqc", "xenos_s_rsqf", "xenos_s_rsq", "", "", "xenos_s_subs", "xenos_s_subs_prev", "xenos_s_setp_eq",
+    "xenos_s_rsqc", "xenos_s_rsqf", "xenos_s_rsq", "xenos_s_maxas", "xenos_s_maxasf", "xenos_s_subs", "xenos_s_subs_prev", "xenos_s_setp_eq",
     "xenos_s_setp_ne", "xenos_s_setp_gt", "xenos_s_setp_ge", "xenos_s_setp_inv", "xenos_s_setp_pop", "xenos_s_setp_clr",
     "xenos_s_setp_rstr", "xenos_s_kills_eq", "xenos_s_kills_gt", "xenos_s_kills_ge", "xenos_s_kills_ne", "xenos_s_kills_one", "xenos_s_sqrt", "", "xenos_s_mulsc", "xenos_s_mulsc", "xenos_s_addsc", "xenos_s_addsc",
     "xenos_s_subsc", "xenos_s_subsc", "xenos_s_sin", "xenos_s_cos", "",
@@ -106,7 +107,7 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
         at += count;
     }
     bool functions_found = ids[constant] && ids[absolute] && ids[saturate] && ids[texture_2d] && ids[texture_cube] && ids[texture_3d] && ids[generated] &&
-                           ids[splat] && ids[saturate_scalar] && ids[pick] && ids[pick_scalar] && (pixel ? ids[interpolator] != 0 : ids[vertex_fetch] != 0);
+                           ids[splat] && ids[saturate_scalar] && ids[pick] && ids[pick_scalar] && ids[guard] && ids[constant_relative] && ids[a0_round] && ids[a0_floor] && (pixel ? ids[interpolator] != 0 : ids[vertex_fetch] != 0);
     for (u32 n = 0; n < UCODE::V_COUNT; ++n)
         if (!vector_names[n].empty() && !ids[vector_first + n]) functions_found = false;
     for (u32 n = 0; n < UCODE::S_COUNT; ++n)
@@ -190,14 +191,16 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
         r[0] = bound++;
         put(code, OpCompositeConstruct, {type_vec4, r[0], parameter, zero_float, zero_float, zero_float});
     }
-    // The previous scalar result (ps), and the predicate p0 (0 or 1).
-    u32 ps = zero_float, p0 = zero_float;
+    // The previous scalar result (ps), the predicate p0 (0 or 1), and the address register a0.
+    u32 ps = zero_float, p0 = zero_float, a0 = zero_float;
     std::array<u32, outputs> out{};
     std::unordered_map<u32, u32> constant_rows;
     const auto source = [&](const UCODE::alu::source &s) {
         u32 v;
         if (s.temporary) {
             v = r[s.index];
+        } else if (s.relative) {
+            v = call(constant_relative, {uint_constant(s.index + (pixel ? 256u : 0u)), a0});
         } else {
             const u32 index = s.index + (pixel ? 256u : 0u);
             u32 &held = constant_rows[index];
@@ -214,14 +217,28 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
         return v;
     };
 
+    // Each guard's value at the draw (xenos_guard: 1 met, 0 not), read once.
+    std::unordered_map<i32, u32> guard_values;
     for (const auto &st : program.steps) {
-        // A predicated step's writes: the new value where p0 is its condition, the old elsewhere.
+        // A predicated step's writes: the new value where p0 is its condition, the old elsewhere;
+        // a guarded one's, the new value where its guard is met.
         const u32 want = st.condition ? one_float : zero_float, p_before = p0;
-        const auto keep = [&](u32 old, u32 value) { return st.predicated ? call(pick, {value, old, p_before, want}) : value; };
+        u32 met = 0;
+        if (st.guard >= 0) {
+            u32 &held = guard_values[st.guard];
+            if (!held) held = call_typed(type_float, guard, {uint_constant(static_cast<u32>(st.guard) + (pixel ? 32u : 0u))});
+            met = held;
+        }
+        const auto keep = [&](u32 old, u32 value) {
+            const u32 v = st.predicated ? call(pick, {value, old, p_before, want}) : value;
+            return met ? call(pick, {v, old, met, one_float}) : v;
+        };
         const auto keep_scalar = [&](u32 old, u32 value) {
-            return st.predicated ? call_typed(type_float, pick_scalar, {value, old, p_before, want}) : value;
+            const u32 v = st.predicated ? call_typed(type_float, pick_scalar, {value, old, p_before, want}) : value;
+            return met ? call_typed(type_float, pick_scalar, {v, old, met, one_float}) : v;
         };
         switch (st.what) {
+            case UCODE::step::kind::export_end: break;
             case UCODE::step::kind::vertex_fetch: {
                 const auto &f = st.vfetch;
                 const u32 index = bound++;
@@ -253,15 +270,23 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                 // the helper discards only through it (a predicated call still runs, its result kept or not).
                 const auto gate = [&] {
                     const u32 one = call(splat, {one_float});
-                    return st.predicated ? call(pick, {one, zero, p_before, want}) : one;
+                    const u32 g = st.predicated ? call(pick, {one, zero, p_before, want}) : one;
+                    return met ? call(pick, {g, zero, met, one_float}) : g;
                 };
-                if (vector_mask || vector_predicate || vector_kill) {
+                // a0 as this instruction sets it: written once its sources are all read.
+                u32 a0_next = 0;
+                if (vector_mask || vector_predicate || vector_kill || a.vector_op == UCODE::V_MAXA) {
                     const u32 n = UCODE::vector_sources(a.vector_op);
                     const u32 s1 = n >= 1 ? source(a.src[0]) : zero, s2 = n >= 2 ? source(a.src[1]) : zero,
                               s3 = vector_kill ? gate() : n >= 3 ? source(a.src[2]) : zero;
                     v = call(vector_first + a.vector_op, {s1, s2, s3});
                     if (a.vector_clamp) v = call(saturate, {v});
                     if (vector_predicate) p0 = keep_scalar(p0, call_typed(type_float, vector_predicate_first + a.vector_op, {s1, s2}));
+                    if (a.vector_op == UCODE::V_MAXA) {
+                        const u32 w = bound++;
+                        put(code, OpCompositeExtract, {type_float, w, s1, 3u});
+                        a0_next = call_typed(type_float, a0_round, {w});
+                    }
                 }
                 u32 scalar = ps;
                 if (a.scalar_op != UCODE::S_RETAIN_PREV) {
@@ -281,10 +306,15 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                     ps = keep_scalar(ps, scalar);
                     if (UCODE::scalar_sets_predicate(a.scalar_op))
                         p0 = keep_scalar(p0, call_typed(type_float, scalar_predicate_first + a.scalar_op, {sa}));
+                    if (a.scalar_op == UCODE::S_MAXAS || a.scalar_op == UCODE::S_MAXASF)
+                        a0_next = call_typed(type_float, a.scalar_op == UCODE::S_MAXAS ? a0_round : a0_floor, {sa});
                 }
+                if (a0_next) a0 = keep_scalar(a0, a0_next);
                 u32 sv = 0;
                 if (scalar_mask) sv = call(splat, {a.scalar_clamp ? call_typed(type_float, saturate_scalar, {scalar}) : scalar});
-                if (a.exporting) {
+                if (a.exporting && !pixel && a.vector_dest >= 32 && a.vector_dest < 62) {
+                    // eA and eM0-eM4: the memory export, which the CPU makes (xenos_export.h).
+                } else if (a.exporting) {
                     const u32 o = pixel ? a.vector_dest : a.vector_dest == 62 ? 0u : 1u + a.vector_dest;
                     u32 e = out[o] ? out[o] : !pixel && o == 0 ? position_initial : zero;
                     if (vector_mask) e = masked(e, v, vector_mask);

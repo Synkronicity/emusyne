@@ -32,9 +32,9 @@ namespace CTX = XBOX360::XENOS::CTX;
 
 constexpr VkFormat TARGET_FORMAT = VK_FORMAT_R8G8B8A8_UNORM;
 // xenos_ops.glsl's constants block: alu[512] vec4, fetch[192], vertex_base[96], texture_binding[32],
-// the alpha test and its reference.
+// the alpha test and its reference, the guards met (the vertex shader's, the pixel shader's).
 constexpr u32 ALU_BYTES = 512 * 16, FETCH_AT = ALU_BYTES, VERTEX_BASE_AT = FETCH_AT + 192 * 4,
-              TEXTURE_BINDING_AT = VERTEX_BASE_AT + 96 * 4, ALPHA_AT = TEXTURE_BINDING_AT + 32 * 4,
+              TEXTURE_BINDING_AT = VERTEX_BASE_AT + 96 * 4, ALPHA_AT = TEXTURE_BINDING_AT + 32 * 4, GUARDS_AT = ALPHA_AT + 8,
               CONSTANT_BYTES = ALPHA_AT + 16;
 constexpr u32 TEXTURE_BINDINGS = 16, MAX_COMMANDS = 256;
 
@@ -1424,6 +1424,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         std::memcpy(k + TEXTURE_BINDING_AT, textures[n].binding.data(), 32 * 4);
         const u32 alpha[2] = {c.reg(CTX::RB_COLORCONTROL) & 0xf, c.reg(CTX::RB_ALPHA_REF)};
         std::memcpy(k + ALPHA_AT, alpha, sizeof alpha);
+        const u32 met[2] = {c.vs_met, c.ps_met};
+        std::memcpy(k + GUARDS_AT, met, sizeof met);
         vmaFlushAllocation(vk->allocator, constants.allocation, 0, VK_WHOLE_SIZE);
 
         VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};

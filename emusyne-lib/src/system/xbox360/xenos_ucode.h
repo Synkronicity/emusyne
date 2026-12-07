@@ -11,10 +11,12 @@
 // instructions it runs (96 bits each, addressed by three-dword slot). Field layouts: Xenia's
 // ucode.h, documentation only.
 //
-// The parse flattens the control flow into the steps it runs. Where the program uses what is not
-// parsed yet (loops, calls, jumps, conditional and predicated execution, relative addressing, fetch
-// instructions other than vertex and texture fetches, scalar operations other than retain_prev),
-// it refuses with the reason, and the machine stops at the draw that uses it.
+// The parse flattens the control flow into the steps it runs. What the draw's boolean constants
+// decide (forward jumps, execs on a boolean) becomes a guard on the steps it reaches; the draw's
+// capture says which guards hold (guards_met), and steps under a guard that does not are left out.
+// Where the program uses what is not parsed yet (loops, calls, backward jumps or jumps on the
+// predicate, relative addressing, fetch instructions other than vertex and texture fetches), it
+// refuses with the reason, and the machine stops at the draw that uses it.
 namespace XBOX360::XENOS::UCODE {
 
 // A destination swizzle's selector (fetches): 0-3 a fetched component, ZERO and ONE constants, KEEP
@@ -47,6 +49,8 @@ struct alu {
         bool temporary{};             // false: a float constant
         u32 index{};
         bool negate{}, absolute{};
+        // A constant's index relative to the address register a0 (index + a0).
+        bool relative{};
         std::array<u8, 4> swizzle{}; // each a component 0-3
         u8 component{};              // a scalar operand's one component
     };
@@ -67,8 +71,9 @@ struct alu {
 enum : u32 {
     V_ADD = 0, V_MUL = 1, V_MAX = 2, V_MIN = 3, V_SEQ = 4, V_SGT = 5, V_SGE = 6, V_SNE = 7, V_FRC = 8, V_TRUNC = 9,
     V_FLOOR = 10, V_MAD = 11, V_CND_EQ = 12, V_CND_GE = 13, V_CND_GT = 14, V_DP4 = 15, V_DP3 = 16, V_DP2ADD = 17,
-    V_MAX4 = 19, V_SETP_EQ_PUSH = 20, V_SETP_GE_PUSH = 23, V_KILL_EQ = 24, V_KILL_NE = 27, V_COUNT = 30,
-    S_SETP_EQ = 27, S_SETP_CLR = 33, S_SETP_RSTR = 34, S_KILLS_EQ = 35, S_KILLS_ONE = 39, S_RETAIN_PREV = 50, S_COUNT = 51,
+    V_MAX4 = 19, V_SETP_EQ_PUSH = 20, V_SETP_GE_PUSH = 23, V_KILL_EQ = 24, V_KILL_NE = 27, V_DST = 28, V_MAXA = 29, V_COUNT = 30,
+    S_MAXAS = 23, S_MAXASF = 24, S_SETP_EQ = 27, S_SETP_CLR = 33, S_SETP_RSTR = 34, S_KILLS_EQ = 35, S_KILLS_ONE = 39,
+    S_RETAIN_PREV = 50, S_COUNT = 51,
 };
 // The pixel kills: kill_eq to kill_ne (any component of a compared with b's), kills_eq to kills_one
 // (the operand against 0, or 1): the pixel is discarded where the instruction runs and it compares
@@ -78,25 +83,53 @@ constexpr bool scalar_kills(u32 op) { return op >= S_KILLS_EQ && op <= S_KILLS_O
 // The operations that set the predicate p0: setp_eq_push to setp_ge_push, setp_eq to setp_rstr.
 constexpr bool vector_sets_predicate(u32 op) { return op >= V_SETP_EQ_PUSH && op <= V_SETP_GE_PUSH; }
 constexpr bool scalar_sets_predicate(u32 op) { return op >= S_SETP_EQ && op <= S_SETP_RSTR; }
+// The operations that set the address register a0 (Xenia's ucode.h definitions): maxa from its
+// first source's W, maxas rounded and maxasf floored from `a`; each clamped to -256..255.
+constexpr bool sets_address(u32 vector_op, u32 scalar_op) {
+    return vector_op == V_MAXA || scalar_op == S_MAXAS || scalar_op == S_MAXASF;
+}
 // How many sources each vector operation reads (0: not parsed).
 u32 vector_sources(u32 op);
 // A scalar operation's operands (Xenia's table): 0 none, 1 `a`, 2 `a` and `b`, 3 a constant's and a
-// temporary's; -1 not parsed (the address register).
+// temporary's; -1 not parsed.
 int scalar_operands(u32 op);
 
 struct step {
-    enum class kind : u8 { vertex_fetch, texture_fetch, alu } what{};
+    // export_end: the memory export open (eA and eM0-eM4 written since the last) is made here, at an
+    // alloc or the program's end.
+    enum class kind : u8 { vertex_fetch, texture_fetch, alu, export_end } what{};
     // Run only where p0 == condition: the instruction's own predicate, or its cond_pred_exec's.
     bool predicated{}, condition{};
+    // Run only where the program's guard of this index holds (-1: always).
+    i32 guard{-1};
     vertex_fetch vfetch{};
     texture_fetch tfetch{};
     alu op{};
 };
 
+// A condition the draw's boolean constants decide (256 bits at 0x4900-0x4907, boolean b bit b % 32
+// of word b / 32): met where any of its terms is, a term where every one of its literals is, a
+// literal (b << 1 | value) where boolean b is that value.
+struct guard {
+    std::vector<std::vector<u16>> terms;
+    bool operator==(const guard &) const = default;
+};
+
 struct program {
     bool pixel{};
+    // A vertex shader that exports to memory (an alloc of export memory): its eA (32) and eM0-eM4
+    // (33-37) exports, which the CPU runs (xenos_export.h).
+    bool memory_export{};
     std::vector<step> steps;
+    // The steps' guards (at most 32, a draw's guards_met one bit each).
+    std::vector<guard> guards;
 };
+
+constexpr u32 BOOL_BASE = 0x4900, BOOL_COUNT = 8;
+// Which of the program's guards the boolean constants meet: bit n for guards[n].
+u32 guards_met(const program &p, std::span<const u32, BOOL_COUNT> bools);
+// Whether a step runs at a draw whose guards_met is `met`.
+constexpr bool runs(const step &s, u32 met) { return s.guard < 0 || ((met >> s.guard) & 1); }
 
 // Parses a shader's words: false with `why` where it uses what is not parsed.
 bool parse(std::span<const u32> words, bool pixel, program &out, char *why, size_t why_size);
