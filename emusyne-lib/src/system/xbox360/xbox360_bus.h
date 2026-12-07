@@ -575,6 +575,8 @@ struct core final : jsm_system {
     std::vector<float> scan_across;
     u32 flipped_from{};
     u64 pc_sample_from{};
+    // XBOX360_HV_TRACE=frame: from that frame on, every thread's sc and returns from the hypervisor printed.
+    u64 hv_trace_from{};
     u64 hits_from{};
     ::USB::OHCI::memory ohci_memory();
     bool ohci_bus_master(u32 which) const;

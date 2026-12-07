@@ -80,6 +80,7 @@ void core::tlb_drop(u32 slot) {
     tlb_entry &e = shared->tlb[slot];
     if (!e.valid()) return;
     e.vpn &= ~1ull;
+    shared->tlb_vsid0 -= e.vsid == 0;
     for (u32 i = 0; i < shared->tlb_valid_count; ++i)
         if (shared->tlb_valid[i] == slot) {
             shared->tlb_valid[i] = shared->tlb_valid[--shared->tlb_valid_count];
@@ -164,6 +165,7 @@ void core::tlb_commit_held() {
         shared->tlb_lru[ti] = lru_touch(shared->tlb_lru[ti], way);
         if (e.valid()) {
             shared->tlb_valid[shared->tlb_valid_count++] = static_cast<u16>(slot);
+            shared->tlb_vsid0 += e.vsid == 0;
             // The new entry may shadow a translation made another way (real mode's HRMOR).
             const u64 begin = static_cast<u64>(e.offset_page) << e.shift;
             tlb_changed({mapping_change::tlb_entry, e.vsid, begin, begin + (1ull << e.shift)});

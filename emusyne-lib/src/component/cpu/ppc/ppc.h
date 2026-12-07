@@ -320,6 +320,8 @@ struct core_shared {
     tlb_entry tlb[TLB_CLASSES * TLB_WAYS]{};
     u16 tlb_valid[TLB_CLASSES * TLB_WAYS]{};
     u32 tlb_valid_count{};
+    // The valid entries of VSID 0 (any LPID): real mode's below 256 MB (the 360's tlb_translate(0, ...)).
+    u32 tlb_vsid0{};
     // Each class's 3-bit pseudo-LRU tree (CBE Handbook 4.2.7.3, Figure 4-7): bit 0 picks the pair
     // (0 ways A/B, 1 ways C/D), bit 1 within A/B, bit 2 within C/D.
     u8 tlb_lru[TLB_CLASSES]{};
@@ -370,6 +372,8 @@ struct core {
     // Instructions to print as they run (a count), for following a boot, from this thread's
     // trace_from'th instruction on.
     u64 trace{}, trace_from{};
+    // Each sc, and each return from hypervisor state to another, printed (the machine's XBOX360_HV_TRACE).
+    bool hv_trace{};
     // Addresses to report each time this thread reaches one (pc, lr, r3, r4), for following a boot:
     // hits_left caps the lines. Interpreter only.
     std::array<u64, 32> hit_pcs{};

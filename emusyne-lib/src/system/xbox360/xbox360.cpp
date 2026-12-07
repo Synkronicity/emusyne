@@ -318,6 +318,7 @@ void core::reset() {
     host_calls_off = test_env("XBOX360_HOST_CALLS") && !std::strcmp(test_env("XBOX360_HOST_CALLS"), "0");
     host_calls_verify = test_env("XBOX360_HOST_CALLS") && !std::strcmp(test_env("XBOX360_HOST_CALLS"), "verify");
     pc_sample_from = test_env("XBOX360_PC_SAMPLE") ? std::strtoull(test_env("XBOX360_PC_SAMPLE"), nullptr, 0) : 0;
+    hv_trace_from = test_env("XBOX360_HV_TRACE") ? std::max<u64>(1, std::strtoull(test_env("XBOX360_HV_TRACE"), nullptr, 0)) : 0;
     stop_at = test_env("XBOX360_STOP_AT") ? std::strtoull(test_env("XBOX360_STOP_AT"), nullptr, 0) : 0;
     // XBOX360_NO_PARK=1: threads in the idle loop spin through their slices, as before parking.
     idle_parking = test_env("XBOX360_NO_PARK") == nullptr;
@@ -387,6 +388,7 @@ void core::reset() {
     ci.stats = {};
     ci_enabled = ram_in_layer && !test_env("XBOX360_NO_CI");
     ci.verify = test_env("XBOX360_CI_VERIFY") != nullptr;
+    ci.key_stats = test_env("XBOX360_KEY_STATS") != nullptr;
     // The JIT (X360_PPC_JIT_DESIGN.md): on wherever the CI runs and the host gives a code pool;
     // XBOX360_NO_JIT=1 leaves the CI alone (to check one against the other).
     ci.jit = test_env("XBOX360_NO_JIT") == nullptr && !ci.verify;
@@ -1325,6 +1327,16 @@ void core::setup_ci() {
         return PPC::host_mmu::publish(PPC::host_mmu::HOT_BANK, ea, physical, p) != nullptr;
     };
     m.window = [](void *) -> u8 * { return PPC::host_mmu::window(); };
+    // Key folding (ppc_ci.cpp folds) is exact while real mode's HRMOR is in RAM's hashed or
+    // encrypted view, where every key is the same RAM (classify), and no TLB entry of VSID 0 could
+    // take an address below 256 MB elsewhere (translate; CB and CD map real mode so), as a keyed
+    // one never is. Folding regardless hung CD at POST 61. XBOX360_NO_KEY_FOLD=1: none folds
+    // (keyed PCs single-stepped, as before).
+    if (!test_env("XBOX360_NO_KEY_FOLD"))
+        m.fold_keys = [](void *, const PPC::core &c) {
+            const u64 view = (c.shared->hrmor >> 40) & 3;
+            return (view == 1 || view == 3) && c.shared->tlb_vsid0 == 0;
+        };
     // Plain RAM only, and a write only where it would not be reported (a read-only real-mode entry
     // is written with a report, which the interpreter's path makes).
     m.data_page = [](void *opaque, PPC::core &, u64 ea, bool write, u32 &physical) {
@@ -2528,6 +2540,8 @@ u32 core::finish_frame() {
         park_skipped = 0;
         park_from = machine_cycles;
     }
+    if (hv_trace_from && frames >= hv_trace_from)
+        for (auto &c : threads) c.hv_trace = true;
     if (pc_sample_from && frames >= pc_sample_from) {
         static const bool chain = test_env("XBOX360_PC_SAMPLE_CHAIN") != nullptr;
         for (auto &c : threads)

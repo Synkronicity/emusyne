@@ -35,14 +35,33 @@ namespace {
 // On to the next cell, or the one after an extension cell.
 #define CI_NEXT CI_TAIL c[1].fn(cpu, c + 1, rs)
 #define CI_NEXT2 CI_TAIL c[2].fn(cpu, c + 2, rs)
-// Through the aperture to the block at `next`, a 32-bit address (its upper word checked first when
-// CHECK: a runtime target in 64-bit mode).
+
+// Key folding (the owner's choice, 2026-12-07: the key travels with the PC). The hypervisor runs
+// in real mode through RAM's hashed view, whose EA bits 32-39 are a key the memory controller takes
+// and the emulator does not (xbox360_memory.cpp classify: every key is the same RAM): its SHA-1 at
+// 0x4_0002_27xx, its stack at 0x6_0003_xxxx, its TOC at 0x2_0000_0000. Such an address (bits 31
+// and 40-63 clear, the access's relocation off) is dispatched and accessed through the 32-bit
+// aperture and window by its low word; the PC keeps the key. Blocks built in real mode (keyed:
+// engine::build) put the entry PC's upper word back into what they write to the PC and LR (key_of;
+// an absolute branch's target has none), so one block serves every key.
+constexpr u64 KEY_BITS = 0xff'0000'0000ull;
+// Only where the machine says the key changes nothing (rs->fold, machine::fold_keys): on the 360 an
+// address below 256 MB can go through a TLB entry in real mode (CB and CD's), which a keyed one
+// never does, and HRMOR outside RAM's views makes a keyed address a device's.
+inline bool folds(u64 address, u64 msr, u64 relocation, const run_state *rs) {
+    return rs->fold && !(address & ~(KEY_BITS | 0x7fffffffull)) && !(msr & relocation);
+}
+// The PC's upper word at a block's entry (the PC is not changed inside a block): the key, or 0 (a
+// block not entered through a fold).
+inline u64 key_of(const core *cpu) { return cpu->regs.pc & ~0xffffffffull; }
+// Through the aperture to the block at `next`, by its low word (its upper word checked first when
+// CHECK, a runtime target in 64-bit mode: a key folded, anything else out to the interpreter).
 #define CI_DISPATCH(next_value, CHECK)                                                                     \
     do {                                                                                                   \
         const u64 next_ = (next_value);                                                                    \
         cpu->regs.pc = next_;                                                                              \
         if constexpr (CHECK) {                                                                             \
-            if (next_ >> 32) {                                                                             \
+            if ((next_ >> 32) && !folds(next_, cpu->regs.msr, MSR_IR, rs)) [[unlikely]] {                  \
                 rs->exit = exit_kind::pc64;                                                                \
                 return;                                                                                    \
             }                                                                                              \
@@ -118,6 +137,29 @@ PPC_CI_CC void h_entry_hot(CI_ARGS) {
     CI_TAIL h_entry(cpu, c, rs);
 }
 
+// XBOX360_KEY_STATS=1: a keyed block's entry, its first key kept in the cell after (key + 1; bit 63
+// once it has counted a second), each entry under another key counted.
+std::atomic<u64> g_key_entries{0}, g_key_blocks{0};
+PPC_CI_CC void h_entry_key(CI_ARGS) {
+    u64 &slot = const_cast<cell *>(c)[1].p.raw;
+    const u64 key = (cpu->regs.pc >> 32) + 1;
+    u64 seen = __atomic_load_n(&slot, __ATOMIC_RELAXED);
+    if (!seen && __atomic_compare_exchange_n(&slot, &seen, key, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) seen = key;
+    if ((seen & ~(1ull << 63)) != key) {
+        g_key_entries.fetch_add(1, std::memory_order_relaxed);
+        if (!(seen >> 63) && __atomic_compare_exchange_n(&slot, &seen, seen | 1ull << 63, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            g_key_blocks.fetch_add(1, std::memory_order_relaxed);
+    }
+    const i64 n = c->p.entry.n;
+    rs->budget -= n;
+    if (rs->budget < 0) [[unlikely]] {
+        rs->budget += n;
+        rs->exit = exit_kind::budget;
+        return;
+    }
+    CI_NEXT2;
+}
+
 // The verify build: the block's source words, against RAM, at every entry. The extension cell holds
 // the block.
 PPC_CI_CC void h_entry_verify(CI_ARGS) {
@@ -126,7 +168,7 @@ PPC_CI_CC void h_entry_verify(CI_ARGS) {
         u32 v;
         std::memcpy(&v, rs->ram + b->physical + 4 * i, 4);
         if (std::byteswap(v) != b->words[i]) {
-            cpu->regs.pc = b->ea;
+            cpu->regs.pc = b->ea | key_of(cpu);
             rs->exit = exit_kind::stale;
             return;
         }
@@ -143,13 +185,13 @@ PPC_CI_CC void h_entry_verify(CI_ARGS) {
 
 // An instruction this CI has no handler for: the interpreter runs it.
 PPC_CI_CC void h_interp(CI_ARGS) {
-    cpu->regs.pc = c->p.exit.next;
+    cpu->regs.pc = c->p.exit.next | key_of(cpu);
     rs->at = c;
     rs->exit = exit_kind::interp;
 }
 
 // The page's end: on to the next block.
-PPC_CI_CC void h_fallthrough(CI_ARGS) { CI_DISPATCH(c->p.exit.next, false); }
+PPC_CI_CC void h_fallthrough(CI_ARGS) { CI_DISPATCH(c->p.exit.next | key_of(cpu), false); }
 
 PPC_CI_CC void h_miss(core *, const cell *, run_state *rs) { rs->exit = exit_kind::miss; }
 
@@ -323,11 +365,14 @@ template<form F> inline u64 effective(core *cpu, const cell *c) {
     return base + (indexed ? gpr(cpu, c->p.r.rb) : static_cast<u64>(static_cast<i64>(c->p.r.imm)));
 }
 template<bool SF> inline u64 access_address(u64 ea) { return SF ? ea : zext32(ea); }
-// The window offset: the address itself below 4 GB; above it, in the reserved upper half that is
-// never mapped (a compare and a select, no branch).
-template<bool SF> inline u64 window_offset(u64 ea) {
+// The window offset: the address itself below 4 GB; above it a keyed real-mode address's low word
+// (folds), anything else in the reserved upper half that is never mapped.
+template<bool SF> inline u64 window_offset(const core *cpu, const run_state *rs, u64 ea) {
     if constexpr (!SF) return zext32(ea);
-    else return zext32(ea) | (static_cast<u64>((ea >> 32) != 0) << 32);
+    else {
+        if (!(ea >> 32)) [[likely]] return ea;
+        return folds(ea, cpu->regs.msr, MSR_DR, rs) ? (ea & 0x7fffffffull) : (zext32(ea) | 1ull << 32);
+    }
 }
 template<u32 SIZE> inline u64 swap(u64 v) {
     if constexpr (SIZE == 1) return v;
@@ -345,7 +390,7 @@ template<u32 SIZE> inline u64 extend(u64 v) {
 // REV: the byte-reversed forms, whose value is the bytes as they lie, read as little-endian.
 template<u32 SIZE, bool SIGN, bool REV, form F, bool SF> PPC_CI_CC void h_load(CI_ARGS) {
     const u64 ea = effective<F>(cpu, c);
-    const u64 raw = fault_map::load<SIZE>(cpu, c, rs->window + window_offset<SF>(ea));
+    const u64 raw = fault_map::load<SIZE>(cpu, c, rs->window + window_offset<SF>(cpu, rs, ea));
     const u64 v = REV ? raw : swap<SIZE>(raw);
     gpr(cpu, c->p.r.rd) = SIGN ? extend<SIZE>(v) : v;
     if constexpr (F == F_DU || F == F_XU) gpr(cpu, c->p.r.ra) = ea;
@@ -354,7 +399,7 @@ template<u32 SIZE, bool SIGN, bool REV, form F, bool SF> PPC_CI_CC void h_load(C
 template<u32 SIZE, bool REV, form F, bool SF> PPC_CI_CC void h_store(CI_ARGS) {
     const u64 ea = effective<F>(cpu, c);
     const u64 v = gpr(cpu, c->p.r.rd);
-    fault_map::store<SIZE>(cpu, c, rs->window + window_offset<SF>(ea), REV ? v : swap<SIZE>(v));
+    fault_map::store<SIZE>(cpu, c, rs->window + window_offset<SF>(cpu, rs, ea), REV ? v : swap<SIZE>(v));
     if constexpr (F == F_DU || F == F_XU) gpr(cpu, c->p.r.ra) = ea;
     CI_NEXT;
 }
@@ -365,7 +410,7 @@ template<u32 SIZE, bool REV, form F, bool SF> PPC_CI_CC void h_store(CI_ARGS) {
 // as the interpreter leaves its loop.
 PPC_CI_CC void h_io_exit(CI_ARGS) {
     rs->budget += c[1].p.exit.refund;
-    cpu->regs.pc = c[1].p.exit.next;
+    cpu->regs.pc = c[1].p.exit.next | key_of(cpu);
     rs->at = c;
     rs->exit = exit_kind::interp;
 }
@@ -398,7 +443,7 @@ template<u32 SIZE, bool SIGN, bool REV, form F, bool SF> PPC_CI_CC void h_io_loa
     if (cpu->stopped) [[unlikely]] {
         // The machine refused the access: the instruction did not complete, as the interpreter has it.
         rs->budget += c[1].p.exit.refund;
-        cpu->regs.pc = c[1].p.exit.next;
+        cpu->regs.pc = c[1].p.exit.next | key_of(cpu);
         rs->exit = exit_kind::interp;
         return;
     }
@@ -416,7 +461,7 @@ template<u32 SIZE, bool REV, form F, bool SF> PPC_CI_CC void h_io_store(CI_ARGS)
     if (!io_write_nearest(rs->m, *cpu, access_address<SF>(ea), SIZE, value)) [[unlikely]] CI_TAIL h_io_exit(cpu, c, rs);
     if (cpu->stopped) [[unlikely]] {
         rs->budget += c[1].p.exit.refund;
-        cpu->regs.pc = c[1].p.exit.next;
+        cpu->regs.pc = c[1].p.exit.next | key_of(cpu);
         rs->exit = exit_kind::interp;
         return;
     }
@@ -489,27 +534,35 @@ template<cond_mode COND> inline u64 cond_ok(const core *cpu, const cell *c) {
     }
 }
 
-// b: its link cell c[2]; bc: c[2] taken, c[3] not.
-template<bool LK> PPC_CI_CC void h_b(CI_ARGS) {
-    if constexpr (LK) cpu->regs.lr = c[1].p.jump.next;
-    CI_DISPATCH_LINK(c[1].p.jump.target, &c[2]);
+// b: its link cell c[2]; bc: c[2] taken, c[3] not. KEY (a keyed block's): the entry PC's key put
+// back into the return address, the next instruction's address and a relative target (an absolute
+// one, AA, has none).
+template<bool KEY> inline u64 key_here(const core *cpu) { return KEY ? key_of(cpu) : 0; }
+template<bool KEY> inline u64 key_target(const cell *c, u64 key) { return KEY && !c->p.bc.absolute ? key : 0; }
+template<bool LK, bool KEY> PPC_CI_CC void h_b(CI_ARGS) {
+    const u64 key = key_here<KEY>(cpu);
+    if constexpr (LK) cpu->regs.lr = c[1].p.jump.next | key;
+    CI_DISPATCH_LINK(c[1].p.jump.target | key_target<KEY>(c, key), &c[2]);
 }
-template<bool SF, ctr_mode CTR, cond_mode COND, bool LK> PPC_CI_CC void h_bc(CI_ARGS) {
+template<bool SF, ctr_mode CTR, cond_mode COND, bool LK, bool KEY> PPC_CI_CC void h_bc(CI_ARGS) {
+    const u64 key = key_here<KEY>(cpu);
     const u64 taken = ctr_ok<SF, CTR>(cpu) & cond_ok<COND>(cpu, c);
-    if constexpr (LK) cpu->regs.lr = c[1].p.jump.next;
-    CI_DISPATCH_LINK(taken ? c[1].p.jump.target : c[1].p.jump.next, &c[taken ? 2 : 3]);
+    if constexpr (LK) cpu->regs.lr = c[1].p.jump.next | key;
+    CI_DISPATCH_LINK(taken ? c[1].p.jump.target | key_target<KEY>(c, key) : c[1].p.jump.next | key, &c[taken ? 2 : 3]);
 }
-template<bool SF, ctr_mode CTR, cond_mode COND, bool LK> PPC_CI_CC void h_bclr(CI_ARGS) {
+template<bool SF, ctr_mode CTR, cond_mode COND, bool LK, bool KEY> PPC_CI_CC void h_bclr(CI_ARGS) {
+    const u64 key = key_here<KEY>(cpu);
     const u64 target = SF ? cpu->regs.lr & ~3ull : zext32(cpu->regs.lr & ~3ull);
     const u64 taken = ctr_ok<SF, CTR>(cpu) & cond_ok<COND>(cpu, c);
-    if constexpr (LK) cpu->regs.lr = c[1].p.jump.next;
-    CI_DISPATCH(taken ? target : c[1].p.jump.next, SF);
+    if constexpr (LK) cpu->regs.lr = c[1].p.jump.next | key;
+    CI_DISPATCH(taken ? target : c[1].p.jump.next | key, SF);
 }
-template<bool SF, cond_mode COND, bool LK> PPC_CI_CC void h_bcctr(CI_ARGS) {
+template<bool SF, cond_mode COND, bool LK, bool KEY> PPC_CI_CC void h_bcctr(CI_ARGS) {
+    const u64 key = key_here<KEY>(cpu);
     const u64 target = SF ? cpu->regs.ctr & ~3ull : zext32(cpu->regs.ctr & ~3ull);
     const u64 taken = cond_ok<COND>(cpu, c);
-    if constexpr (LK) cpu->regs.lr = c[1].p.jump.next;
-    CI_DISPATCH(taken ? target : c[1].p.jump.next, SF);
+    if constexpr (LK) cpu->regs.lr = c[1].p.jump.next | key;
+    CI_DISPATCH(taken ? target : c[1].p.jump.next | key, SF);
 }
 
 // hostcall: the machine's call from the block (run_host_call, as the x86 tiers' 0F FF), then on to
@@ -518,7 +571,7 @@ template<bool SF, cond_mode COND, bool LK> PPC_CI_CC void h_bcctr(CI_ARGS) {
 // the instructions it stands for would have. The extension cell: the word and its address.
 template<bool SF> PPC_CI_CC void h_hostcall(CI_ARGS) {
     u64 cycles;
-    if (!run_host_call(*cpu, c[1].p.jump.target, c[1].p.jump.next, cycles)) [[unlikely]] {
+    if (!run_host_call(*cpu, c[1].p.jump.target, c[1].p.jump.next | key_of(cpu), cycles)) [[unlikely]] {
         rs->at = c;
         rs->exit = exit_kind::interp;
         return;
@@ -660,20 +713,27 @@ struct built {
     u64 link_init[2]{};
 };
 
-template<bool SF, ctr_mode CTR, cond_mode COND>
-handler pick_bc(u32 kind, bool lk) {
-    if (kind == 0) return lk ? &h_bc<SF, CTR, COND, true> : &h_bc<SF, CTR, COND, false>;
-    if (kind == 1) return lk ? &h_bclr<SF, CTR, COND, true> : &h_bclr<SF, CTR, COND, false>;
-    if constexpr (CTR == CTR_NONE) return lk ? &h_bcctr<SF, COND, true> : &h_bcctr<SF, COND, false>;
+template<bool SF, ctr_mode CTR, cond_mode COND, bool KEY>
+handler pick_bc_key(u32 kind, bool lk) {
+    if (kind == 0) return lk ? &h_bc<SF, CTR, COND, true, KEY> : &h_bc<SF, CTR, COND, false, KEY>;
+    if (kind == 1) return lk ? &h_bclr<SF, CTR, COND, true, KEY> : &h_bclr<SF, CTR, COND, false, KEY>;
+    if constexpr (CTR == CTR_NONE) return lk ? &h_bcctr<SF, COND, true, KEY> : &h_bcctr<SF, COND, false, KEY>;
     return nullptr;
 }
-template<bool SF> handler pick_bc_modes(u32 bo, u32 kind, bool lk) {
+// Keyed blocks are 64-bit mode's only (folds needs a 64-bit address).
+template<bool SF, ctr_mode CTR, cond_mode COND>
+handler pick_bc(u32 kind, bool lk, bool keyed) {
+    if constexpr (SF)
+        if (keyed) return pick_bc_key<SF, CTR, COND, true>(kind, lk);
+    return pick_bc_key<SF, CTR, COND, false>(kind, lk);
+}
+template<bool SF> handler pick_bc_modes(u32 bo, u32 kind, bool lk, bool keyed) {
     const bool use_ctr = kind != 2 && !(bo & 4);
     const ctr_mode ctr = !use_ctr ? CTR_NONE : (bo & 2) ? CTR_Z : CTR_NZ;
     const cond_mode cond = (bo & 0x10) ? COND_ALWAYS : (bo & 8) ? COND_SET : COND_CLEAR;
 #define PICK_COND(CTRV)                                                                                     \
-    (cond == COND_ALWAYS ? pick_bc<SF, CTRV, COND_ALWAYS>(kind, lk)                                         \
-                         : cond == COND_SET ? pick_bc<SF, CTRV, COND_SET>(kind, lk) : pick_bc<SF, CTRV, COND_CLEAR>(kind, lk))
+    (cond == COND_ALWAYS ? pick_bc<SF, CTRV, COND_ALWAYS>(kind, lk, keyed)                                  \
+                         : cond == COND_SET ? pick_bc<SF, CTRV, COND_SET>(kind, lk, keyed) : pick_bc<SF, CTRV, COND_CLEAR>(kind, lk, keyed))
     return ctr == CTR_NONE ? PICK_COND(CTR_NONE) : ctr == CTR_NZ ? PICK_COND(CTR_NZ) : PICK_COND(CTR_Z);
 #undef PICK_COND
 }
@@ -691,7 +751,7 @@ bool io_capable(u32 op) {
     return e && fault_map::available && access_of(e->name, k);
 }
 
-bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false) {
+bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keyed = false) {
     const op_entry *e = decode(op);
     if (!e) return false;
     const std::string_view name = e->name;
@@ -919,8 +979,9 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false) {
         const auto link_init = [&](u64 to) { return !no_links && (to >> 12) == (cia >> 12) ? 0ull : 1ull; };
         out.link_init[0] = link_init(target);
         out.link_init[1] = link_init(next);
+        c.p.bc.absolute = aa;
         if (name == "b") {
-            c.fn = lk ? &h_b<true> : &h_b<false>;
+            c.fn = keyed ? (lk ? &h_b<true, true> : &h_b<false, true>) : (lk ? &h_b<true, false> : &h_b<false, false>);
             out.links = 1;
             return true;
         }
@@ -931,7 +992,7 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false) {
         const u32 kind = name == "bc" ? 0 : name == "bclr" ? 1 : 2;
         // bcctr that decrements CTR is an invalid form: the interpreter's.
         if (kind == 2 && !(bo & 4)) return false;
-        c.fn = sf ? pick_bc_modes<true>(bo, kind, lk) : pick_bc_modes<false>(bo, kind, lk);
+        c.fn = sf ? pick_bc_modes<true>(bo, kind, lk, keyed) : pick_bc_modes<false>(bo, kind, lk, false);
         return c.fn != nullptr;
     }
     return false;
@@ -950,6 +1011,10 @@ void *engine::miss_p() { return const_cast<u64 *>(&miss_record.p[0]); }
 block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
     const u8 *ram = m.ram(m.opaque);
     if (!ram) return nullptr;
+    // Real mode in 64-bit mode: a keyed block, built at the key-folded address (its low word: the
+    // caller's PC folds, or is below 4 GB), its branches and exits carrying the entry PC's key.
+    const bool keyed = sf && !(c.regs.msr & MSR_IR) && m.fold_keys;
+    if (keyed) ea &= 0xffffffffull;
     std::vector<cell> cells;
     std::vector<u32> words;
     std::vector<u16> cell_instruction;
@@ -957,7 +1022,7 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
     std::vector<bool> io_flags;
     cells.push_back({&h_entry, {}});
     cell_instruction.push_back(0);
-    if (verify) cells.push_back({}), cell_instruction.push_back(0);
+    if (verify || (keyed && key_stats)) cells.push_back({}), cell_instruction.push_back(0);
     u32 n = 0;
     u64 at = ea;
     bool ended = false, interp_end = false;
@@ -984,7 +1049,7 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
                              static_cast<unsigned long long>(at));
             }
         }
-        if ((io && !(m.io_read && m.io_write)) || !specialise(op, at, sf, b, io)) {
+        if ((io && !(m.io_read && m.io_write)) || !specialise(op, at, sf, b, io, keyed)) {
             cell exit{&h_interp, {}};
             exit.p.exit.next = static_cast<u32>(at);
             cells.push_back(exit);
@@ -1067,7 +1132,11 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
     if (verify) {
         b->cells[0].fn = &h_entry_verify;
         b->cells[1].p.raw = reinterpret_cast<u64>(b.get());
-    } else if (jit && !jit_sync) b->cells[0].fn = &h_entry_hot;
+    } else if (keyed && key_stats) b->cells[0].fn = &h_entry_key;
+    else if (jit && !jit_sync && !keyed) b->cells[0].fn = &h_entry_hot;
+    // The JIT does not carry keys yet: a keyed block stays the CI's.
+    b->keyed = b->native_tried = keyed;
+    stats.keyed_blocks += keyed;
     b->serial = next_serial++;
     b->rec.cells = b->cells.get();
     b->rec.entry = b->cells[0].fn;
@@ -1766,10 +1835,15 @@ u64 engine::run(core &c, u64 budget) {
         // The window as the layer has it now: it can move between its views after the selection.
         if (mine.aperture && m.window) mine.window = m.window(m.opaque);
         u8 *const aperture = mine.window ? mine.aperture : nullptr, *const window = mine.window;
-        if (!aperture || (pc >> 32) || (pc & 3)) {
+        // A PC above 4 GB: a key folded (its low word dispatched, the PC kept), else the interpreter's.
+        // Asked only in real mode, where it matters (machine::fold_keys).
+        rs.fold = m.fold_keys && (~c.regs.msr & (MSR_IR | MSR_DR)) && m.fold_keys(m.opaque, c);
+        const bool folded = (pc >> 32) && folds(pc, c.regs.msr, MSR_IR, &rs);
+        if (!aperture || ((pc >> 32) && !folded) || (pc & 3)) {
             if (!step(c, rs)) break;
             continue;
         }
+        stats.folded_entries += folded;
         rs.aperture = aperture;
         rs.window = window;
         rs.ram = m.ram(m.opaque);
@@ -1793,7 +1867,7 @@ u64 engine::run(core &c, u64 budget) {
             mine.key = ~0ull;
             continue;
         }
-        void *const *p = *reinterpret_cast<void *const *const *>(aperture + (pc << 1));
+        void *const *p = *reinterpret_cast<void *const *const *>(aperture + (static_cast<u64>(static_cast<u32>(pc)) << 1));
         const i64 before = rs.budget;
         if (profile) c.profile_pc = static_cast<u32>(pc);
         // A window fault the CI cannot finish there comes back here, rs set for an exit.
@@ -2081,7 +2155,7 @@ bool engine::window_fault(u32 linear, bool write, bool outside, const u64 *gprs,
         const u64 key = (static_cast<u64>(write) << 63) | ((ea & ~0xfffull) & ~(1ull << 63)) | ((ea >> 63) << 62);
         if (stats.slow_pages.size() < 512 || stats.slow_pages.count(key)) ++stats.slow_pages[key];
     }
-    c.regs.pc = b->sf ? b->ea + 4ull * instruction : zext32(b->ea + 4ull * instruction);
+    c.regs.pc = b->sf ? (b->keyed ? key_of(&c) : 0) | (b->ea + 4ull * instruction) : zext32(b->ea + 4ull * instruction);
     // A device's access (rule 3): its block is rebuilt, at the loop, with an I/O cell there, at
     // once; an address the window cannot hold, after a few. A guest page fault is neither.
     if (const u32 at_physical = b->physical + 4 * instruction; demote(c, at_physical, b->words[instruction], linear, write, outside)) {
@@ -2182,6 +2256,12 @@ void engine::print_stats() const {
                  static_cast<unsigned long long>(s.slow_accesses), static_cast<unsigned long long>(s.io_rebuilds));
     std::vector<std::pair<u64, u64>> pages(s.slow_pages.begin(), s.slow_pages.end());
     std::sort(pages.begin(), pages.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+    std::fprintf(stderr, "[ppc-ci] key folding: %llu keyed blocks built, %llu chains entered at a folded PC", static_cast<unsigned long long>(s.keyed_blocks),
+                 static_cast<unsigned long long>(s.folded_entries));
+    if (key_stats)
+        std::fprintf(stderr, "; %llu entries under another key than a block's first, in %llu blocks (XBOX360_KEY_STATS)",
+                     static_cast<unsigned long long>(g_key_entries.load()), static_cast<unsigned long long>(g_key_blocks.load()));
+    std::fprintf(stderr, "\n");
     std::fprintf(stderr, "[ppc-ci] slow accesses: above 4 GB %llu, refused %llu; by page:\n",
                  static_cast<unsigned long long>(s.slow_outside), static_cast<unsigned long long>(s.slow_refused));
     for (size_t i = 0; i < pages.size() && i < 12; ++i)

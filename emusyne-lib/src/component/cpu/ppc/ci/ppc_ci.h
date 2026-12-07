@@ -49,7 +49,7 @@ struct alignas(16) cell {
         struct { u32 n, unused; } entry;                      // a block's first cell: its length
         struct { u32 next, refund; } exit;                    // an exit: where, and the cells not run
         struct { u32 target, next; } jump;                    // a branch's extension cell
-        struct { u8 field, bit_shift, unused[2]; u32 unused2; } bc; // a conditional branch's CR bit
+        struct { u8 field, bit_shift, absolute, unused; u32 unused2; } bc; // a branch's CR bit; AA (a target with no key)
     } p{};
 };
 static_assert(sizeof(cell) == 16, "a cell is 16 bytes");
@@ -66,6 +66,8 @@ struct run_state {
     const cell *at{};
     // Instructions run natively (the JIT's census only).
     u64 native{};
+    // Key folding is exact in this chain (machine::fold_keys, asked at its entry in real mode).
+    bool fold{};
     // Where a fault at a window access leaves the chain for (no signal mask is saved).
 #if defined(__APPLE__)
     jmp_buf jump{};
@@ -108,6 +110,10 @@ struct machine {
     // left to the CI's cells, which charge the budget, as free running's native code does not, so
     // a chunk spinning there ends and its turn parks it. Null: none.
     bool (*charged)(void *opaque, u64 ea){};
+    // Real mode: whether an address's bits 32-39 (a key the memory controller takes) can be dropped,
+    // the address its low word's memory as the thread translates now (ppc_ci.cpp folds). Asked at a
+    // chain's entry; an mtspr or a TLB write ends a chain. Null: never.
+    bool (*fold_keys)(void *opaque, const core &c){};
 };
 
 struct block {
@@ -134,6 +140,9 @@ struct block {
     // Its native code (the JIT, X360_PPC_JIT_DESIGN.md), once compiled; tried once.
     std::unique_ptr<jit::native_block> native;
     bool native_tried{};
+    // Built in real mode in 64-bit mode: its branches and exits carry the entry PC's key (key
+    // folding, ppc_ci.cpp folds). Left to the CI: the JIT does not carry keys yet.
+    bool keyed{};
     // Its identity for an async compile's adoption (a block built later at the same key differs).
     u64 serial{};
     // The CI's links to this block (rule 7): link cells in other blocks of its page holding its P,
@@ -164,6 +173,8 @@ struct counters {
     u64 exit_context_kicks{}, armed_kicks{}, disarm_ticks{};
     // Where native code stopped short, by the instruction's mnemonic (what to emit next).
     std::unordered_map<std::string, u64> native_ends;
+    // Keyed blocks built (key folding), and chains entered at a folded PC.
+    u64 keyed_blocks{}, folded_entries{};
     // Slow accesses by guest page (the first few hundred pages seen), to find what they are.
     std::unordered_map<u64, u64> slow_pages;
 };
@@ -196,6 +207,10 @@ struct engine_thread_state {
 struct engine {
     machine m{};
     bool verify{};
+    // XBOX360_KEY_STATS=1 (debug): keyed blocks count entries under another key than their first
+    // (key_entries, in key_blocks blocks): one block serves every key now; many such entries would
+    // say a block per key could be wanted (were the key baked into code).
+    bool key_stats{};
     counters stats{};
 
     // Runs c for up to budget instructions, as core::run(budget) would; returns those run.

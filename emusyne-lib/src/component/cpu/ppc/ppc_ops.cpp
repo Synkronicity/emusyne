@@ -1,6 +1,7 @@
 #include <atomic>
 #include <array>
 #include <bit>
+#include <cstdio>
 #include <vector>
 
 #include "helpers/report_unmodelled.h"
@@ -614,13 +615,21 @@ void op_mtmsr(core &c, u32 op) {
     c.regs.msr = (c.regs.msr & 0xffffffff00000000ull) | zext32(gpr(c, rd(op)));
     c.msr_written();
 }
+// hv_trace: a return from hypervisor state to another (a hypervisor call's, or an interrupt's).
+static void trace_hv_return(core &c, u64 srr0, u64 srr1, const char *how) {
+    if (c.hv_trace && (c.regs.msr & MSR_HV) && !(srr1 & MSR_HV))
+        std::fprintf(stderr, "[hv] t%u %s r3 %016llx to %016llx\n", c.regs.pir, how, static_cast<unsigned long long>(c.regs.gpr[3]),
+                     static_cast<unsigned long long>(srr0));
+}
 void op_rfid(core &c, u32) {
+    trace_hv_return(c, c.regs.srr0, c.regs.srr1, "rfid");
     c.context_synchronize();
     c.regs.msr = c.regs.srr1;
     c.msr_written();
     c.regs.pc = c.next_address(c.regs.srr0 & ~3ull);
 }
 void op_hrfid(core &c, u32) {
+    trace_hv_return(c, c.regs.hsrr0, c.regs.hsrr1, "hrfid");
     c.context_synchronize();
     c.regs.msr = c.regs.hsrr1;
     c.msr_written();
@@ -635,6 +644,11 @@ void op_sc(core &c, u32 op) {
         c.stop("sc with LEV %u at %016llx: only 0 and 1 are defined", lev, static_cast<unsigned long long>(c.cia));
         return;
     }
+    if (c.hv_trace)
+        std::fprintf(stderr, "[hv] t%u sc%u r0 %llx r3 %016llx r4 %016llx r5 %016llx at %016llx\n", c.regs.pir, lev,
+                     static_cast<unsigned long long>(c.regs.gpr[0]), static_cast<unsigned long long>(c.regs.gpr[3]),
+                     static_cast<unsigned long long>(c.regs.gpr[4]), static_cast<unsigned long long>(c.regs.gpr[5]),
+                     static_cast<unsigned long long>(c.cia));
     c.interrupt(0xc00, c.regs.pc, 0);
     if (lev == 1) c.regs.msr = (c.regs.msr | MSR_HV) & ~MSR_LE;
 }
