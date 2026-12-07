@@ -1,5 +1,4 @@
 #include "xbox_apu.h"
-#include "symphony_ep_rom.h"
 #include "../xbox_bus.h"
 #include "component/cpu/dsp56300/jit.h"
 #include "helpers/scaled.h"
@@ -585,15 +584,6 @@ bool core::choose_dsp_frame_start() {
     return on;
 }
 
-void core::install_builtin_ep_rom() {
-    for (u32 i = 0; i < APU::SYMPHONY_EP_SEG1.size(); ++i)
-        apu.ep.program[i] = APU::SYMPHONY_EP_SEG1[i] & 0x00ffffffu;
-    for (u32 i = 0; i < APU::SYMPHONY_EP_SEG2.size(); ++i)
-        apu.ep.program[0x0180u + i] = APU::SYMPHONY_EP_SEG2[i] & 0x00ffffffu;
-    ++apu.ep.program_revision;
-    if (apu.ep.jit) apu.ep.jit_program_changed(~0u);
-}
-
 bool core::bootstrap_apu() {
     if (!(apu_pci.command & 4)) return true;
     const u64 now = on_apu_thread() ? apu_host.thread.service_at : this->now();
@@ -601,7 +591,6 @@ bool core::bootstrap_apu() {
         if (!dsp->cpu.bootstrap_pending) continue;
         scratch_reader reader{*this, *dsp};
         if (!dsp->bootstrap(&reader, read_scratch)) return false;
-        if (dsp == &apu.ep && !has_external_ep_rom) install_builtin_ep_rom();
         dsp->cpu.observed_ticks = dsp->cpu.booted_at = now;
     }
     if (on_apu_thread()) return true;

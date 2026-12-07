@@ -164,8 +164,6 @@ struct core final : jsm_system {
     u64 apu_frame_deadline() const;
     bool walk_idle_voices(bool fresh);
     bool bootstrap_apu();
-    void install_builtin_ep_rom();
-    bool has_external_ep_rom{};
     void advance_apu(u64 now);
     bool service_apu_dma(DSP56300::core &dsp, u64 now);
     bool run_dsps(u64 end);

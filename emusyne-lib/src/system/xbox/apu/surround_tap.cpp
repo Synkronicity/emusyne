@@ -94,7 +94,7 @@ void surround_chain_end(void *opaque) {
     auto &tap = board.apu_host.surround;
     const u32 nodes = tap.nodes;
     tap.nodes = 0;
-    if (nodes == 2 && !board.has_external_ep_rom && board.audio_ring && board.audio_ring->channels == 2) {
+    if (nodes == 2 && !board.apu.ep.encoder_rom && board.audio_ring && board.audio_ring->channels == 2) {
         const u32 first = std::min(tap.base[0], tap.base[1]);
         std::array<i32, 2> slot{-1, -1};
         for (u32 node = 0; node < 2; ++node) {
