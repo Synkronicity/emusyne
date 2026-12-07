@@ -843,19 +843,45 @@ void xenos_renderer::retire(in_flight &slot) {
         vmaInvalidateAllocation(vk->allocator, r.data.allocation, 0, VK_WHOLE_SIZE);
         const bool swap_red_blue = (r.info >> 24) & 1;
         const auto *pixels = static_cast<const u32 *>(r.data.mapped);
-        for (u32 y = 0; y < r.rect_h; ++y)
-            for (u32 x = 0; x < r.rect_w; ++x) {
-                u32 v = pixels[y * r.rect_w + x];
-                if (swap_red_blue) v = (v & 0xff00ff00u) | ((v & 0xffu) << 16) | ((v >> 16) & 0xffu);
-                v = gpu_swap(v, r.info & 7);
-                const size_t at = 4 * size_t{X::tiled_offset_2d(r.rect_x + x, r.rect_y + y, r.pitch, 2)};
-                if (at + 4 <= r.dest.size()) std::memcpy(r.dest.data() + at, &v, 4);
-            }
         if (r.traced) dump_resolve(r, pixels);
         if (!memory || !memory->ram || u64{r.address} + r.dest.size() > memory->ram_size) {
             if (deferred_error.empty()) deferred_error = "xenos renderer: a resolve's store is outside RAM";
         } else {
-            std::memcpy(memory->ram + r.address, r.dest.data(), r.dest.size());
+            // The rectangle's pixels straight into RAM at their tiled places; the destination's
+            // other bytes are left as RAM has them (r.dest, as captured, gives only the extent).
+            // Four 32-bit texels whose x is aligned to 4 lie together in the layout (bits 2-3 of
+            // the offset are x's low two bits: xenos_tiling.h), so each such run takes one offset.
+            // The swaps chosen once, outside the loop.
+            u8 *const base = memory->ram + r.address;
+            const size_t limit = r.dest.size();
+            const auto store = [&](auto convert) {
+                for (u32 y = 0; y < r.rect_h; ++y) {
+                    const u32 gy = r.rect_y + y;
+                    const u32 *row = pixels + size_t{y} * r.rect_w;
+                    for (u32 x = 0; x < r.rect_w;) {
+                        const u32 gx = r.rect_x + x;
+                        const u32 run = std::min<u32>(4 - (gx & 3), r.rect_w - x);
+                        const size_t at = 4 * size_t{X::tiled_offset_2d(gx, gy, r.pitch, 2)};
+                        if (at + 4 * size_t{run} <= limit) {
+                            u32 out[4];
+                            for (u32 k = 0; k < run; ++k) out[k] = convert(row[x + k]);
+                            std::memcpy(base + at, out, 4 * size_t{run});
+                        }
+                        x += run;
+                    }
+                }
+            };
+            const u32 mode = r.info & 3;
+            const auto by_mode = [&](auto pre) {
+                switch (mode) {
+                    case 1: store([&](u32 v) { v = pre(v); return ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu); }); break;
+                    case 2: store([&](u32 v) { return std::byteswap(pre(v)); }); break;
+                    case 3: store([&](u32 v) { v = pre(v); return (v << 16) | (v >> 16); }); break;
+                    default: store([&](u32 v) { return pre(v); }); break;
+                }
+            };
+            if (swap_red_blue) by_mode([](u32 v) { return (v & 0xff00ff00u) | ((v & 0xffu) << 16) | ((v >> 16) & 0xffu); });
+            else by_mode([](u32 v) { return v; });
             // A store from this host thread, which the layer's protection does not see: noted.
             jsm::g_ram_write_log.note(memory->ram + r.address, r.dest.size());
         }

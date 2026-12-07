@@ -2127,6 +2127,10 @@ void core::profile_begin() {
             xenos_gpu.cp.renderer.times(xenos_gpu.cp.renderer.context, profile_renderer[0], profile_renderer[1], profile_renderer[2]);
         profile_tlb_precise = precise_tlb_changes;
         profile_generations = mapping_changes;
+        for (u32 k = 0; k < 3; ++k) {
+            profile_hook_calls[k] = xenos_gpu.cp.renderer_calls[k].load(std::memory_order_relaxed);
+            profile_hook_ticks[k] = xenos_gpu.cp.renderer_call_ticks[k].load(std::memory_order_relaxed);
+        }
     }
     profile_began = std::chrono::steady_clock::now();
     profile_running.store(true, std::memory_order_release);
@@ -2176,8 +2180,9 @@ void core::profile_end() {
             static const char *const HOOK[3] = {"waits", "hand-overs", "writes after"};
             const u64 n = xenos_gpu.cp.renderer_calls[k].load(std::memory_order_relaxed);
             const u64 t = xenos_gpu.cp.renderer_call_ticks[k].load(std::memory_order_relaxed);
-            std::fprintf(stderr, "[xbox360 profile]   since the start: %llu %s, %.1f us each\n", static_cast<unsigned long long>(n), HOOK[k],
-                         n ? 1e6 * t / hz / n : 0.0);
+            const u64 wn = n - profile_hook_calls[k], wt = t - profile_hook_ticks[k];
+            std::fprintf(stderr, "[xbox360 profile]   %s: %.0f a second, %.1f us each (since the start: %llu, %.1f us each)\n", HOOK[k],
+                         wn / secs, wn ? 1e6 * wt / hz / wn : 0.0, static_cast<unsigned long long>(n), n ? 1e6 * t / hz / n : 0.0);
         }
         if (device_thread)
             std::fprintf(stderr, "[xbox360 profile] the device thread: %.0f runs of the ring a second, %.0f polls of a held ring, %.0f GPU steps\n",

@@ -678,6 +678,7 @@ struct core final : jsm_system {
     std::array<u64, 7> profile_layer{};
     std::array<u64, 3> profile_renderer{};
     u64 profile_tlb_precise{}, profile_generations{};
+    std::array<u64, 3> profile_hook_calls{}, profile_hook_ticks{};
     std::chrono::steady_clock::time_point profile_began{};
     // XBOX360_TRACE_AT=cycles: XBOX360_TRACE's thread traced from that machine time.
     u64 trace_at{};

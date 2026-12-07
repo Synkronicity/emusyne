@@ -117,6 +117,7 @@ private:
     bool settle_pending(const char *reason, char *why, size_t why_size);
     // Real time: the batch being recorded holds resolves not handed over yet (flush_batch hands it).
     bool batch_resolves{};
+    u32 resolves_held{};
     // The words handed to the renderer to write (write_later) since the last wait, by RAM address.
     std::vector<u32> deferred_writes;
     bool deferred_overflow{};

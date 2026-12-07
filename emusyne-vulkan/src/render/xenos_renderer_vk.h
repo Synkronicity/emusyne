@@ -220,7 +220,14 @@ private:
 };
 
 struct xenos_render_worker : render_worker<xenos_renderer> {
-    xenos_render_worker() : render_worker(4) {}
+    // 64 jobs queued before a hand-over waits (XBOX360_RENDER_QUEUE=n): every fence the command
+    // processor writes after the renderer is a job of its own, and with 4 a long batch with those
+    // behind it stalled the command processor (2026-12-07).
+    xenos_render_worker() : render_worker(queue_depth()) {}
+    static size_t queue_depth() {
+        const char *n = std::getenv("XBOX360_RENDER_QUEUE");
+        return n ? std::max<size_t>(1, std::strtoull(n, nullptr, 10)) : 64;
+    }
     bool start(vk_context *context);
     ~xenos_render_worker() { stop(); }
 };

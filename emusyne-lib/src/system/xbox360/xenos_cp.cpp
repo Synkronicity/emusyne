@@ -116,6 +116,7 @@ bool core::flush_batch() {
     renderer_call_ticks[1].fetch_add(f1 - f0, std::memory_order_relaxed);
     commands.clear();
     batch_resolves = false;
+    resolves_held = 0;
     return true;
 }
 
@@ -930,11 +931,19 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                     p.picture = c.keep_picture;
                     p.is_float = ((c.reg(CTX::RB_COLOR_INFO) >> 16) & 0xf) == 0xe;
                 }
-                // Handed over now (one batch per resolve: the renderer works while the CP records on;
-                // holding resolves for bigger batches measured slower).
+                // Up to 8 resolves a batch (XBOX360_RESOLVE_BATCH=n), handed over earlier where a
+                // CPU-visible write, a wait or a full batch needs it (flush_batch's callers): each
+                // batch is a submission, a fence and a retirement on the render worker, which one a
+                // resolve saturated (CoD2's level: 1,700 a second). With the worker's deeper queue,
+                // ~43 frames a second there from ~33 (2026-12-07; holding resolves measured slower
+                // before the device thread, with the 4-deep queue).
+                static const u32 per_batch = [] {
+                    const char *n = test_env("XBOX360_RESOLVE_BATCH");
+                    return n ? std::max<u32>(1, static_cast<u32>(std::strtoul(n, nullptr, 10))) : 8u;
+                }();
                 commands.push_back(std::move(c));
                 batch_resolves = true;
-                flush_batch();
+                if (++resolves_held >= per_batch || commands.size() >= 256) flush_batch();
                 jobs_unsettled = true;
                 if (p.end > p.begin) pending.push_back(p);
                 return true;
@@ -950,8 +959,16 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
 }
 
 bool core::hand_over(bool settle, char *why, size_t why_size) {
-    const u64 job = renderer.flush(renderer.context, commands);
-    commands.clear();
+    // A batch holding resolves (XBOX360_RESOLVE_BATCH) goes as flush_batch hands it: its job is
+    // the one the next wait waits for.
+    u64 job;
+    if (batch_resolves) {
+        flush_batch();
+        job = pending_job;
+    } else {
+        job = renderer.flush(renderer.context, commands);
+        commands.clear();
+    }
     if (!settle) return true;
     return renderer.settle(renderer.context, job, port.ram, port.ram_size, why, why_size);
 }
