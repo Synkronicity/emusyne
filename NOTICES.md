@@ -25,6 +25,7 @@ Releases before this one were distributed under the MIT License, and stay so.
 | zstd, in libchdr (Meta Platforms, Inc. and affiliates) | `emusyne-gui/vendor/libchdr/deps/zstd-1.5.7` | BSD (below; chosen of its BSD or GPLv2 licenses) |
 | LZMA SDK, in libchdr (Igor Pavlov) | `emusyne-gui/vendor/libchdr/deps/lzma-25.01` | Public domain (`LICENSE`) |
 | miniz, in libchdr | `emusyne-gui/vendor/libchdr/deps/miniz-3.1.1` | MIT |
+| Freeverb (Jezar at Dreampoint), its comb and allpass design and tunings in Symphony's reverb | `emusyne-lib/src/system/xbox/apu/hle_freeverb.h` | Public domain |
 | clownresampler (Clownacy) | `emusyne-gui/vendor/clownresampler` | Zero-clause BSD (`LICENCE.txt`) |
 | stb_image, stb_image_write (Sean Barrett) | `emusyne-gui/vendor/stb_image.h`, `stb_image_write.h` | Public domain or MIT (end of each file) |
 | tinyfiledialogs (Guillaume Vareille) | `emusyne-gui/vendor/tinyfiledialogs` | zlib (in `tinyfiledialogs.h`) |
