@@ -87,8 +87,7 @@ struct audio_ui_strings {
     // The question at the first Xbox start
     const char *surround_question_title = "5.1 surround sound";
     const char *surround_question_text =
-        "Enable 5.1 surround sound? The console then plays games in 5.1: as 5.1 on an output with more "
-        "channels, mixed down to stereo on headphones and stereo speakers. Settings > Audio changes it later.";
+        "Enable 5.1 surround sound? You can change this later in Settings > Audio.";
     const char *surround_question_yes = "Yes, and down-mix to 2.0 when 5.1 isn't available";
     const char *surround_question_no = "No, always use 2.0";
 
