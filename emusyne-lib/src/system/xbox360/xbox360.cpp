@@ -1484,10 +1484,12 @@ void core::reboot() {
     rebooting = false;
 }
 
-// The frontend stopped running the machine (paused, a menu open): its next frame anchors the
-// real-time clock again, so the time it stood still is not caught up. Only a flag here: this is the
-// frontend's thread, maybe while a frame still runs on the machine's.
-void core::pause() { rt_paused.store(true, std::memory_order_release); }
+// The frontend runs the machine again after a pause (or a menu): its next frame anchors the
+// real-time clock again, so the time it stood still is not caught up. The play, not the pause:
+// the GUI sends pause() just before it stops its emulation thread, which may still start one more
+// frame (it would take the mark, and the real pause after it would count); play() comes while the
+// thread is stopped, so its mark is for the gap just ended. Only a flag here (the frontend's thread).
+void core::play() { rt_resumed.store(true, std::memory_order_release); }
 
 void core::run_cpu(u64 budget) {
     if (smc.reboot_asked.load(std::memory_order_acquire)) reboot();
@@ -1495,13 +1497,13 @@ void core::run_cpu(u64 budget) {
         rt_anchor_counter = host_clock.counter();
         rt_anchor_machine = machine_cycles;
         rt_unanchored = rt_suspended = false;
-        rt_paused.store(false, std::memory_order_relaxed);
+        rt_resumed.store(false, std::memory_order_relaxed);
     }
     if (real_time && rt_suspended) {
-        // Back from the frontend's pause: the clock starts again from where the machine stood when
-        // it stopped, as the Xbox's resume does. Any other gap between frames (a slow frame, a host
-        // hitch) is time the machine catches up.
-        if (rt_paused.exchange(false, std::memory_order_acq_rel)) {
+        // Back from the frontend's pause (it called play): the clock starts again from where the
+        // machine stood when it stopped, as the Xbox's resume does. Any other gap between frames (a
+        // slow frame, a host hitch) is time the machine catches up.
+        if (rt_resumed.exchange(false, std::memory_order_acq_rel)) {
             rt_anchor_machine = std::max(machine_cycles, rt_machine_at(rt_suspend_counter));
             rt_anchor_counter = host_clock.counter();
         }
