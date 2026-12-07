@@ -206,22 +206,22 @@ bool copy_textures(const shader &s, u32 met, const u8 *ram, u64 ram_size, render
             continue;
         }
         if ((c[0] >> 2) & 0xff) {
-            if (!texture_float_texels(c[1] & 0x3f) && !texture_float_vector(c[1] & 0x3f) && !texture_normalised16(c[1] & 0x3f))
+            if (!texture_float_texels(c[1] & 0x3f) && !texture_float_vector(c[1] & 0x3f) && !texture_normalised(c[1] & 0x3f))
                 report_unmodelled("xenos draw", "a texture's signed, biased or gamma components: from its 8-bit unsigned texels after "
                                             "filtering (gamma as 2.2; signed DXN's endpoints interpolated as unsigned)", (c[0] >> 2) & 0xff);
         }
         const u32 format = c[1] & 0x3f;
         if (format != TF_8_8_8_8 && format != TF_8 && !texture_float_texels(format) && !texture_float_vector(format) &&
-            !texture_normalised16(format) && !texture_compressed(format))
+            !texture_normalised(format) && !texture_compressed(format))
             return fail(why, why_size, "a texture's format", format);
         if (texture_depth(format))
             report_unmodelled("xenos draw", "a depth texture (24:8): its depth as one red float, the stencil not read", format);
-        if ((c[3] & 1) && texture_normalised16(format)) return fail(why, why_size, "a 16-bit texture's integer number format", c[3]);
-        if (texture_normalised16(format) && ((c[0] >> 2) & 0xff) && (((c[0] >> 2) & 0xaa) & (((c[0] >> 2) & 0x55) << 1)))
-            report_unmodelled("xenos draw", "a 16-bit texture's gamma components: read as unsigned", c[0]);
+        if ((c[3] & 1) && texture_normalised(format)) return fail(why, why_size, "a 16-bit or 2:10:10:10 texture's integer number format", c[3]);
+        if (texture_normalised(format) && ((c[0] >> 2) & 0xff) && (((c[0] >> 2) & 0xaa) & (((c[0] >> 2) & 0x55) << 1)))
+            report_unmodelled("xenos draw", "a 16-bit or 2:10:10:10 texture's gamma components: read as unsigned", c[0]);
         if ((c[3] & 1) && !texture_float_texels(format) && !texture_float_vector(format))
             report_unmodelled("xenos draw", "a texture's integer number format: its 8-bit components' stored values (xenos_texel_signs)");
-        if (((c[3] >> 13) & 0x3f) && !texture_normalised16(format)) return fail(why, why_size, "a texture's exponent adjust", c[3]);
+        if (((c[3] >> 13) & 0x3f) && !texture_normalised(format)) return fail(why, why_size, "a texture's exponent adjust", c[3]);
         // The fetch constant's own swizzle (dword 3 bits 1-12, three bits a component: 0-3 X-W, 4 zero,
         // 5 one; Xenia's TextureSwizzle) maps Direct3D's formats (A8, L8, the ARGB orders) onto the
         // texels: applied by the renderer's views (xenos_renderer::swizzled_view).

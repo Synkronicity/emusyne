@@ -12,9 +12,9 @@
 namespace XBOX360::XENOS {
 
 // Texture formats (Xenia's TextureFormat numbering).
-constexpr u32 TF_8 = 2, TF_8_8_8_8 = 6, TF_DXT1 = 0x12, TF_DXT2_3 = 0x13, TF_DXT4_5 = 0x14, TF_24_8 = 22, TF_24_8_FLOAT = 23,
+constexpr u32 TF_8 = 2, TF_8_8_8_8 = 6, TF_2_10_10_10 = 7, TF_DXT1 = 0x12, TF_DXT2_3 = 0x13, TF_DXT4_5 = 0x14, TF_24_8 = 22, TF_24_8_FLOAT = 23,
               TF_16_16 = 25, TF_16_16_16_16 = 26, TF_16_16_FLOAT = 31, TF_16_16_16_16_FLOAT = 32, TF_32_FLOAT = 36, TF_32_32_FLOAT = 37, TF_32_32_32_32_FLOAT = 38,
-              TF_DXN = 0x31, TF_DXT3A = 0x3a, TF_DXT5A = 0x3b;
+              TF_DXN = 0x31, TF_2_10_10_10_AS_16_16_16_16 = 0x36, TF_DXT3A = 0x3a, TF_DXT5A = 0x3b;
 
 // The float formats uploaded as their own bits (each 32-bit word after the constant's swap) in the
 // host's format of the same layout: 16:16 and 16:16:16:16 halves, 32:32 and 32:32:32:32 floats.
@@ -25,6 +25,12 @@ constexpr u32 TF_8 = 2, TF_8_8_8_8 = 6, TF_DXT1 = 0x12, TF_DXT2_3 = 0x13, TF_DXT
 // constant's dword 0 bits 2-9: unsigned, signed, biased, gamma) and its exponent adjust (dword 3
 // bits 13-18, signed: times 2^n).
 [[nodiscard]] constexpr bool texture_normalised16(u32 format) { return format == TF_16_16 || format == TF_16_16_16_16; }
+// 2:10:10:10 (x in bits 0-9, y 10-19, z 20-29, w 30-31), and the same texels sampled as
+// 16:16:16:16 (format 54: the filtering's precision, not the layout, differs): decoded to 32-bit
+// floats by sign and exponent adjust as the 16-bit normalised formats.
+[[nodiscard]] constexpr bool texture_packed_2_10_10_10(u32 format) { return format == TF_2_10_10_10 || format == TF_2_10_10_10_AS_16_16_16_16; }
+// The formats decoded to floats by their components' signs and the exponent adjust.
+[[nodiscard]] constexpr bool texture_normalised(u32 format) { return texture_normalised16(format) || texture_packed_2_10_10_10(format); }
 // An uncompressed texel's size, log2 bytes.
 [[nodiscard]] constexpr u32 texel_bytes_log2(u32 format) {
     return format == TF_8                                                                          ? 0
@@ -32,10 +38,10 @@ constexpr u32 TF_8 = 2, TF_8_8_8_8 = 6, TF_DXT1 = 0x12, TF_DXT2_3 = 0x13, TF_DXT
            : format == TF_32_32_32_32_FLOAT                                                        ? 4
                                                                                                    : 2;
 }
-// What a texture's decode reads from its fetch constant beyond the layout: a 16-bit normalised
+// What a texture's decode reads from its fetch constant beyond the layout: a normalised
 // format's signs and exponent adjust (part of its cache key: the same bytes decode differently).
 [[nodiscard]] constexpr u64 texture_decode_bits(const u32 *fetch) {
-    return texture_normalised16(fetch[1] & 0x3f) ? u64{(fetch[0] >> 2) & 0xff} | u64{(fetch[3] >> 13) & 0x3f} << 8 : 0;
+    return texture_normalised(fetch[1] & 0x3f) ? u64{(fetch[0] >> 2) & 0xff} | u64{(fetch[3] >> 13) & 0x3f} << 8 : 0;
 }
 
 // A depth target's words read as a texture (24:8: depth in bits 8-31, stencil 0-7): the depth, 24-bit

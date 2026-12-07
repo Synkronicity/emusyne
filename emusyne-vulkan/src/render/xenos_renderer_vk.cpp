@@ -1356,17 +1356,19 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             // 16:16:16:16 float, 32:32 and 32:32:32:32 float the same in the host's format of that
             // layout; the rest as RGBA8.
             const u32 tf = f[1] & 0x3f, texel_log2 = X::texel_bytes_log2(tf);
-            const bool float_vector = X::texture_float_vector(tf), normalised16 = X::texture_normalised16(tf);
+            const bool float_vector = X::texture_float_vector(tf), normalised16 = X::texture_normalised16(tf),
+                       packed10 = X::texture_packed_2_10_10_10(tf);
             const VkFormat host = tf == X::TF_16_16                ? VK_FORMAT_R32G32_SFLOAT
-                                  : tf == X::TF_16_16_16_16        ? VK_FORMAT_R32G32B32A32_SFLOAT
+                                  : tf == X::TF_16_16_16_16 || packed10 ? VK_FORMAT_R32G32B32A32_SFLOAT
                                   : tf == X::TF_16_16_FLOAT        ? VK_FORMAT_R16G16_SFLOAT
                                   : tf == X::TF_16_16_16_16_FLOAT  ? VK_FORMAT_R16G16B16A16_SFLOAT
                                   : tf == X::TF_32_32_FLOAT        ? VK_FORMAT_R32G32_SFLOAT
                                   : tf == X::TF_32_32_32_32_FLOAT  ? VK_FORMAT_R32G32B32A32_SFLOAT
                                   : X::texture_float_texels(tf)    ? VK_FORMAT_R32_SFLOAT
                                                                    : TARGET_FORMAT;
-            // The host's texel: the source's own size, a 16-bit normalised one's floats twice it.
-            const size_t texel_bytes = float_vector ? size_t{1} << texel_log2 : normalised16 ? size_t{2} << texel_log2 : 4;
+            // The host's texel: the source's own size, a 16-bit normalised one's floats twice it,
+            // 2:10:10:10's four floats.
+            const size_t texel_bytes = float_vector ? size_t{1} << texel_log2 : normalised16 ? size_t{2} << texel_log2 : packed10 ? 16 : 4;
             // Decoded before where the same bytes had the same layout: the cached image.
             const u64 layout_words[3] = {u64{f[1] & 0xff} | u64{pitch} << 8 | u64{tiled} << 40 | u64{faces} << 41,
                                          u64{width} << 32 | height, stride | X::texture_decode_bits(f) << 32};
@@ -1431,6 +1433,27 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                                                          : static_cast<float>(v) / 65535.0f;
                                 texel[2 * k + h] = n * scale;
                             }
+                        }
+                    }
+            } else if (packed10) {
+                // 2:10:10:10: x in bits 0-9, y 10-19, z 20-29, w 30-31 of the word after the swap,
+                // each by its sign as the 16-bit formats', times 2^(the exponent adjust).
+                const float scale = std::ldexp(1.0f, static_cast<i32>(f[3] << 13) >> 26);
+                auto *texels = static_cast<float *>(staging.mapped) + size_t{face} * width * height * 4;
+                for (u32 y = 0; y < height; ++y)
+                    for (u32 x = 0; x < width; ++x) {
+                        const size_t at = 4 * (tiled ? X::tiled_offset_2d(x, y, pitch, 2) : size_t{y} * pitch + x);
+                        u32 word = 0;
+                        if (at + 4 <= size) std::memcpy(&word, data + at, 4);
+                        word = gpu_swap(word, endian);
+                        float *texel = texels + (size_t{y} * width + x) * 4;
+                        for (u32 k = 0; k < 4; ++k) {
+                            const u32 bits = k == 3 ? 2 : 10, max = (1u << bits) - 1, v = (word >> (10 * k)) & max, s = (f[0] >> (2 + 2 * k)) & 3;
+                            const i32 as_signed = static_cast<i32>(v << (32 - bits)) >> (32 - bits);
+                            const float n = s == 1 ? std::max(-1.0f, static_cast<float>(as_signed) / static_cast<float>(max >> 1))
+                                            : s == 2 ? static_cast<float>(v) / static_cast<float>(max) * 2.0f - 1.0f
+                                                     : static_cast<float>(v) / static_cast<float>(max);
+                            texel[k] = n * scale;
                         }
                     }
             } else if (float_vector) {
