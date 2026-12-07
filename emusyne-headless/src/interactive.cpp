@@ -307,6 +307,7 @@ i32 run_interactive(const run_config &cfg, machine_instance &machine, jsm_system
         if (cfg.kind == jsm::XBOX)
             st << " guest_flips=" << static_cast<XBOX::core *>(sys)->gpu.guest_flips
                << " scanout_starts=" << static_cast<XBOX::core *>(sys)->gpu.scanout_starts
+               << " front_presents=" << static_cast<XBOX::core *>(sys)->gpu.front_presents
                << " overlay_frames=" << static_cast<XBOX::core *>(sys)->gpu.pvideo.frames_shown;
         if (cfg.kind == jsm::XBOX) {
             const auto w = static_cast<XBOX::core *>(sys)->frame_stats.take_window();

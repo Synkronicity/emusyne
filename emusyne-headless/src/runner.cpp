@@ -1244,7 +1244,7 @@ i32 run_game(const run_config &input_config)
             counts.idle = fv.cpu_idle_cycle;
             counts.fence = fv.cpu_fence_cycle;
             counts.board = fv.master_cycle;
-            counts.flips = gpu.guest_flips;
+            counts.flips = gpu.guest_frames();
             counts.starts = gpu.scanout_starts;
             counts.overlay = gpu.pvideo.frames_shown;
             const u32 sixths = auto_scale.follow(counts, cfg.auto_scale,
@@ -1258,7 +1258,7 @@ i32 run_game(const run_config &input_config)
             const auto now = std::chrono::steady_clock::now();
             const f64 secs = std::chrono::duration<f64>(now - window.t0).count();
             const auto &gpu = static_cast<XBOX::core *>(sys)->gpu;
-            const u64 flips = gpu.guest_flips;
+            const u64 flips = gpu.guest_frames();
             const u64 starts = gpu.scanout_starts, overlay = gpu.pvideo.frames_shown;
             if (f > window.f0 && secs > 0) {
                 if (flips > window.flips0 || (starts == window.starts0 && overlay == window.overlay0))

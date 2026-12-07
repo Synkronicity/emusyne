@@ -1286,7 +1286,7 @@ struct xbox_perf_rates {
 };
 xbox_perf_counts xbox_perf_read(const XBOX::core &xbox, u64 now_ns, u64 run_ns, NVxx_host_renderer *renderer)
 {
-    return {now_ns, xbox.frames, xbox.gpu.guest_flips, run_ns,
+    return {now_ns, xbox.frames, xbox.gpu.guest_frames(), run_ns,
             renderer ? renderer->render_busy_ns() : 0, renderer ? renderer->render_wait_ns() : 0,
             xbox.dynamic.pace_wait_ticks, xbox.dynamic.idle_wait_ticks,
             xbox.gpu.scanout_starts, xbox.gpu.pvideo.frames_shown,
@@ -1836,7 +1836,7 @@ void imgui_emusyne_app::render_xbox_gpu_view()
         const u64 now_ns = SDL_GetTicksNS();
         if (app_trace::tracing() && now_ns >= next_ns) {
             const auto *machine = static_cast<const XBOX::core *>(fsys->sys);
-            const u64 frames = machine->frames, flips = machine->gpu.guest_flips;
+            const u64 frames = machine->frames, flips = machine->gpu.guest_frames();
             std::fprintf(stderr, "[guest] Xbox: %llu frames (+%llu), %llu shown by the game (+%llu), its CPU at %08x\n",
                          static_cast<unsigned long long>(frames), static_cast<unsigned long long>(frames - frames_before),
                          static_cast<unsigned long long>(flips), static_cast<unsigned long long>(flips - flips_before),
@@ -1974,7 +1974,7 @@ void imgui_emusyne_app::follow_xbox_render_scale()
         counts.idle = fsys->guest_idle_cycles;
         counts.fence = fsys->guest_fence_cycles;
         counts.board = fsys->guest_board_cycles;
-        counts.flips = xbox.gpu.guest_flips;
+        counts.flips = xbox.gpu.guest_frames();
         counts.starts = xbox.gpu.scanout_starts;
         counts.overlay = xbox.gpu.pvideo.frames_shown;
         g_xbox_render_scale_shown = xbox_auto_scale.follow(counts, fits, frame_limit);
