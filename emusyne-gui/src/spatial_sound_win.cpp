@@ -1,4 +1,5 @@
 #include "spatial_sound_win.h"
+#include "host_profile.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -12,6 +13,8 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -80,10 +83,19 @@ bool is_spatial_invalidated(HRESULT hr) noexcept {
     return false;
 }
 
+// Windows calls an endpoint notifier on a thread of its own and wants it quick: it only sets flags and counts.
+// A spatial sink's stops it for the default render endpoint changing (invalidated, stop_event); the output's
+// watch counts every change to the render endpoints (generation).
 class endpoint_notifier final : public IMMNotificationClient {
 public:
-    endpoint_notifier(std::atomic<bool> &invalidated_flag, HANDLE stop_ev) noexcept
-        : invalidated_(invalidated_flag), stop_event_(stop_ev) {}
+    endpoint_notifier(std::atomic<bool> *invalidated_flag, HANDLE stop_ev, std::atomic<u32> *generation) noexcept
+        : invalidated_(invalidated_flag), stop_event_(stop_ev), generation_(generation) {}
+
+    // The default render endpoint (eConsole, the one the probe reads): its own properties count.
+    void set_default_render(LPCWSTR id) {
+        std::lock_guard<std::mutex> hold(default_lock_);
+        default_render_ = id ? id : L"";
+    }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
         if (!ppv) return E_POINTER;
@@ -106,25 +118,94 @@ public:
         return static_cast<ULONG>(n);
     }
 
-    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { return S_OK; }
-
-    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
-        if (flow == eRender && role == eConsole) {
-            invalidated_.store(true, std::memory_order_release);
-            if (stop_event_) SetEvent(stop_event_);
-        }
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override {
+        count();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override {
+        count();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override {
+        count();
         return S_OK;
     }
 
-    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR id) override {
+        if (flow != eRender) return S_OK;
+        if (role == eConsole) {
+            if (invalidated_) invalidated_->store(true, std::memory_order_release);
+            if (stop_event_) SetEvent(stop_event_);
+            if (generation_) set_default_render(id);
+        }
+        if (role == eConsole || role == eMultimedia) count();
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR id, const PROPERTYKEY) override {
+        if (!generation_ || !id) return S_OK;
+        bool is_default;
+        {
+            std::lock_guard<std::mutex> hold(default_lock_);
+            is_default = default_render_ == id;
+        }
+        if (is_default) count();
+        return S_OK;
+    }
 
 private:
+    void count() noexcept {
+        if (generation_) generation_->fetch_add(1, std::memory_order_release);
+    }
+
     std::atomic<LONG> ref_{1};
-    std::atomic<bool> &invalidated_;
+    std::atomic<bool> *invalidated_{};
     HANDLE stop_event_{};
+    std::atomic<u32> *generation_{};
+    std::mutex default_lock_;
+    std::wstring default_render_;
 };
+
+std::atomic<u32> g_output_generation{0};
+
+// The output's watch: a thread of its own holds the registration in its own COM apartment, whatever the caller's.
+struct output_watch {
+    std::mutex lock;
+    std::thread worker;
+    HANDLE stop_event{};
+};
+
+output_watch &the_output_watch() {
+    static auto *watch = new output_watch; // never destroyed: exit may find it running
+    return *watch;
+}
+
+void output_watch_main(HANDLE stop_event) noexcept {
+    const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(com_hr) && com_hr != RPC_E_CHANGED_MODE) return;
+    {
+        com_ptr<IMMDeviceEnumerator> devices;
+        if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                       __uuidof(IMMDeviceEnumerator), devices.put()))) {
+            endpoint_notifier *notifier = new endpoint_notifier(nullptr, nullptr, &g_output_generation);
+            {
+                com_ptr<IMMDevice> device;
+                LPWSTR id = nullptr;
+                if (SUCCEEDED(devices->GetDefaultAudioEndpoint(eRender, eConsole, device.put_typed())) &&
+                    SUCCEEDED(device->GetId(&id)) && id) {
+                    notifier->set_default_render(id);
+                    CoTaskMemFree(id);
+                }
+            }
+            if (SUCCEEDED(devices->RegisterEndpointNotificationCallback(notifier))) {
+                WaitForSingleObject(stop_event, INFINITE);
+                devices->UnregisterEndpointNotificationCallback(notifier);
+            }
+            notifier->Release();
+        }
+    }
+    if (SUCCEEDED(com_hr)) CoUninitialize();
+}
 } // namespace
 
 struct windows_spatial_sink::impl {
@@ -199,7 +280,7 @@ struct windows_spatial_sink::impl {
                 return;
             }
 
-            endpoint_notifier *notifier = new endpoint_notifier(invalidated, stop_event);
+            endpoint_notifier *notifier = new endpoint_notifier(&invalidated, stop_event, nullptr);
             const bool registered = SUCCEEDED(devices->RegisterEndpointNotificationCallback(notifier));
             struct notifier_guard {
                 IMMDeviceEnumerator *enum_ptr;
@@ -517,6 +598,24 @@ windows_sound_output probe_windows_sound_output() {
 void open_windows_sound_settings() {
     ShellExecuteW(nullptr, L"open", L"ms-settings:sound", nullptr, nullptr, SW_SHOWNORMAL);
 }
+
+void watch_audio_output(bool on) {
+    output_watch &watch = the_output_watch();
+    std::lock_guard<std::mutex> hold(watch.lock);
+    if (on == watch.worker.joinable()) return;
+    if (on) {
+        watch.stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!watch.stop_event) return;
+        watch.worker = std::thread(output_watch_main, watch.stop_event);
+        return;
+    }
+    SetEvent(watch.stop_event);
+    watch.worker.join();
+    CloseHandle(watch.stop_event);
+    watch.stop_event = nullptr;
+}
+
+u32 audio_output_generation() { return g_output_generation.load(std::memory_order_acquire); }
 #else
 struct windows_spatial_sink::impl {};
 windows_spatial_sink::windows_spatial_sink() : p(std::make_shared<impl>()) {}

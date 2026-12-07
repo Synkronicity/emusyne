@@ -39,6 +39,8 @@ target_sources(
         src/ccd_loader.cpp
         src/full_sys.cpp
         src/full_sys.h
+        src/host_profile.cpp
+        src/host_profile.h
         src/application.h
         src/application.cpp
         src/cpu_profile_controls.cpp

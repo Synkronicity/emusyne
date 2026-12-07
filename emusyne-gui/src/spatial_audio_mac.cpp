@@ -1,4 +1,5 @@
 #include "spatial_audio_mac.h"
+#include "host_profile.h"
 
 #if defined(__APPLE__)
 #include <AudioToolbox/AudioToolbox.h>
@@ -71,8 +72,9 @@ const char *output_name(spatial_renderer::output kind) {
 }
 
 // AirPods connecting: the default device changing. Headphones into the Mac's jack: the device's
-// data source changing.
+// data source changing. Its channels: the device's stream configuration changing.
 std::atomic<u32> g_default_output{0};
+std::atomic<u32> g_output_generation{0};
 
 std::atomic<bool> g_mixer_tracking{false};
 
@@ -92,13 +94,18 @@ void rewatch() {
     AudioDeviceID device = kAudioObjectUnknown;
     UInt32 size = sizeof device;
     AudioObjectGetPropertyData(kAudioObjectSystemObject, &where, 0, nullptr, &size, &device);
-    const AudioObjectPropertyAddress source{kAudioDevicePropertyDataSource, kAudioDevicePropertyScopeOutput,
-                                            kAudioObjectPropertyElementMain};
+    const AudioObjectPropertyAddress device_properties[]{
+        {kAudioDevicePropertyDataSource, kAudioDevicePropertyScopeOutput, kAudioObjectPropertyElementMain},
+        {kAudioDevicePropertyStreamConfiguration, kAudioDevicePropertyScopeOutput, kAudioObjectPropertyElementMain},
+    };
     if (device != g_watched) {
-        if (g_watched != kAudioObjectUnknown) AudioObjectRemovePropertyListener(g_watched, &source, default_output_changed, nullptr);
+        for (const AudioObjectPropertyAddress &property : device_properties) {
+            if (g_watched != kAudioObjectUnknown)
+                AudioObjectRemovePropertyListener(g_watched, &property, default_output_changed, nullptr);
+            if (device != kAudioObjectUnknown && AudioObjectHasProperty(device, &property))
+                AudioObjectAddPropertyListener(device, &property, default_output_changed, nullptr);
+        }
         g_watched = device;
-        if (device != kAudioObjectUnknown && AudioObjectHasProperty(device, &source))
-            AudioObjectAddPropertyListener(device, &source, default_output_changed, nullptr);
     }
     const auto kind = spatial_renderer::default_output();
     const u32 before = g_default_output.exchange(static_cast<u32>(kind));
@@ -108,9 +115,29 @@ void rewatch() {
 OSStatus default_output_changed(AudioObjectID, UInt32, const AudioObjectPropertyAddress *, void *) {
     std::lock_guard lock(g_watch_lock);
     rewatch();
+    g_output_generation.fetch_add(1, std::memory_order_release);
     return noErr;
 }
+
+// One set of listeners for the process, shared by the spatial renderer and the output's probe: CoreAudio calls
+// them on its own thread, so they are never removed under a call in flight.
+void watch_default_output() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        std::lock_guard lock(g_watch_lock);
+        const AudioObjectPropertyAddress where{kAudioHardwarePropertyDefaultOutputDevice,
+                                               kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+        AudioObjectAddPropertyListener(kAudioObjectSystemObject, &where, default_output_changed, nullptr);
+        rewatch();
+    });
 }
+}
+
+void watch_audio_output(bool on) {
+    if (on) watch_default_output();
+}
+
+u32 audio_output_generation() { return g_output_generation.load(std::memory_order_acquire); }
 
 spatial_renderer::output spatial_renderer::default_output() {
     AudioObjectPropertyAddress where{kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal,
@@ -234,14 +261,7 @@ bool spatial_renderer::set_output(output kind) {
 }
 
 void spatial_renderer::follow_default_output() {
-    static std::once_flag once;
-    std::call_once(once, [] {
-        std::lock_guard lock(g_watch_lock);
-        const AudioObjectPropertyAddress where{kAudioHardwarePropertyDefaultOutputDevice,
-                                               kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
-        AudioObjectAddPropertyListener(kAudioObjectSystemObject, &where, default_output_changed, nullptr);
-        rewatch();
-    });
+    watch_default_output();
     following = true;
 }
 

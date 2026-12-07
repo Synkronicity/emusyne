@@ -40,7 +40,6 @@
 #include "spatial_sound_win.h"
 #include "voice_audio.h"
 #include "bios_service.h"
-#include "helpers/work_pool.h"
 #include "chd_loader.h"
 #include "ccd_loader.h"
 #include "disc_image.h"
@@ -608,6 +607,10 @@ void full_system::setup_ios()
 }
 
 
+namespace {
+u32 host_audio_probes_landed(); // the host output probe cache (below)
+} // namespace
+
 void full_system::setup_audio(AppSettings *settings)
 {
     // ── Validate / auto-select output rate ───────────────────────────────────
@@ -647,7 +650,11 @@ void full_system::setup_audio(AppSettings *settings)
     xbox_audio_route route{};
     if (settings && sys && sys->kind == jsm::systems::XBOX) {
         const char *core_key = AppSettings::sys_to_core_key(sys->kind);
+        // The output is probed now, and again only when the OS reports it changed (or a refresh is forced).
+        watch_audio_output(true);
+        last_audio_output_generation = audio_output_generation();
         route = resolve_xbox_audio_route(*settings, core_key, true);
+        last_audio_probes_landed = host_audio_probes_landed();
         has_xbox_route = true;
         audio.sink_preference = route.sink_preference;
         audio.force_stereo_output = route.force_stereo_output;
@@ -1316,6 +1323,7 @@ void full_system::clear_runtime_state()
     machine_store_seeds.clear();
 
     audio.shutdown();
+    watch_audio_output(false);
     destroy_system();
 
     ROMs.clear();
@@ -1812,40 +1820,6 @@ void full_system::abort_disc_load()
     worked = 0;
 }
 
-bool host_is_steam_deck()
-{
-    static const bool deck = [] {
-        if (const char *steam = getenv("SteamDeck"); steam && !strcmp(steam, "1")) return true;
-#if defined(__linux__)
-        std::ifstream vendor("/sys/class/dmi/id/sys_vendor"), product("/sys/class/dmi/id/product_name");
-        std::string vendor_name, product_name;
-        std::getline(vendor, vendor_name);
-        std::getline(product, product_name);
-        return vendor_name == "Valve" && (product_name == "Jupiter" || product_name == "Galileo");
-#else
-        return false;
-#endif
-    }();
-    return deck;
-}
-
-bool host_is(host_platform platform)
-{
-    switch (platform) {
-#if defined(_WIN32)
-        case host_platform::windows: return true;
-#elif defined(__APPLE__)
-        case host_platform::macos: return true;
-#elif defined(__ANDROID__)
-        case host_platform::android: return true;
-#elif defined(__linux__)
-        case host_platform::gnu_linux: return true;
-#endif
-        case host_platform::steam_deck: return host_is_steam_deck();
-        default: return false;
-    }
-}
-
 struct platform_off_mode {
     host_platform platform;
     std::string_view id;
@@ -1932,9 +1906,7 @@ host_audio_probe probe_host_audio()
     p.headphones = spatial_renderer::default_output() == spatial_renderer::output::headphones;
     p.host_channels = audiowrap::probe_output_channels();
 #elif defined(__ANDROID__)
-#if defined(EMUSYNE_XR)
-    p.headphones = true;
-#endif
+    p.headphones = host().xr;
 #else
     p.host_channels = audiowrap::probe_output_channels();
 #endif
@@ -1942,13 +1914,17 @@ host_audio_probe probe_host_audio()
 }
 
 // The output as last probed. A probe opens an audio context or endpoints (milliseconds to tens of them): the
-// first is made where it is asked, a stale one is refreshed on a thread of its own while it stays in use.
+// first is made where it is asked, as is a forced one (a game's audio starting, a lost sink, an Audio option
+// changed). Where the OS notifies output changes, one since the last probe refreshes it on a thread of its own
+// while the old value stays in use; nothing else probes again.
 struct host_audio_probe_cache {
     std::mutex lock;
     host_audio_probe value{};
-    std::chrono::steady_clock::time_point taken{};
+    u32 generation{}; // audio_output_generation() when the value's probe began
+    u64 next_ticket{}, value_ticket{}; // a probe that began before the value's own does not replace it
     bool valid{};
     bool refreshing{};
+    std::atomic<u32> landed{}; // one for each probe stored
 };
 
 host_audio_probe_cache &probe_cache()
@@ -1957,32 +1933,48 @@ host_audio_probe_cache &probe_cache()
     return *cache;
 }
 
+void store_probe(host_audio_probe_cache &cache, const host_audio_probe &fresh, u32 generation, u64 ticket)
+{
+    if (ticket < cache.value_ticket) return;
+    cache.value = fresh;
+    cache.generation = generation;
+    cache.value_ticket = ticket;
+    cache.valid = true;
+    cache.landed.fetch_add(1, std::memory_order_release);
+}
+
 host_audio_probe cached_host_audio_probe(bool force_refresh)
 {
-    using clock = std::chrono::steady_clock;
     host_audio_probe_cache *cache = &probe_cache();
-    if (!force_refresh) {
+    u64 ticket;
+    {
         std::lock_guard<std::mutex> hold(cache->lock);
-        if (cache->valid) {
-            if (!cache->refreshing && clock::now() - cache->taken >= std::chrono::milliseconds(1500)) {
+        const u32 generation = audio_output_generation();
+        if (!force_refresh && cache->valid) {
+            if (generation != cache->generation && !cache->refreshing) {
                 cache->refreshing = true;
-                std::thread([cache] {
+                const u64 refresh_ticket = ++cache->next_ticket;
+                std::thread([cache, generation, refresh_ticket] {
                     const host_audio_probe fresh = probe_host_audio();
                     std::lock_guard<std::mutex> hold_fresh(cache->lock);
-                    cache->value = fresh;
-                    cache->taken = clock::now();
+                    store_probe(*cache, fresh, generation, refresh_ticket);
                     cache->refreshing = false;
                 }).detach();
             }
             return cache->value;
         }
+        ticket = ++cache->next_ticket;
     }
+    const u32 generation = audio_output_generation();
     const host_audio_probe fresh = probe_host_audio();
     std::lock_guard<std::mutex> hold(cache->lock);
-    cache->value = fresh;
-    cache->taken = clock::now();
-    cache->valid = true;
+    store_probe(*cache, fresh, generation, ticket);
     return fresh;
+}
+
+u32 host_audio_probes_landed()
+{
+    return probe_cache().landed.load(std::memory_order_acquire);
 }
 } // namespace
 
@@ -1992,7 +1984,7 @@ i32 xbox_dsp_mode(const AppSettings &settings, const char *core_key)
     i32 mode = settings.get_core_option(core_key, "xbox_dsp_emulation",
         implied_option_default(settings, core_key, jsm::systems::XBOX, "xbox_dsp_emulation", fallback));
     // Automatic: On, or Symphony with two cores or fewer (the default's rule).
-    if (mode == -1) mode = WorkPool::physical_cores() <= 2 ? 2 : 1;
+    if (mode == -1) mode = host().low_power ? 2 : 1;
     return mode >= 0 && mode <= 2 ? mode : 1;
 }
 
@@ -2158,11 +2150,11 @@ void sync_xbox_audio_option_change(AppSettings &settings, const char *core_key, 
     if (key == "xbox_dsp_emulation") sys->option_changed("xbox_dsp_emulation", xbox_dsp_mode(settings, core_key));
 }
 
-void full_system::apply_live_xbox_audio(AppSettings &settings, bool force_reopen)
+void full_system::apply_live_xbox_audio(AppSettings &settings, bool force_reopen, bool reprobe)
 {
     if (!sys || sys->kind != jsm::systems::XBOX || !audio.ok) return;
     const char *core_key = AppSettings::sys_to_core_key(sys->kind);
-    const xbox_audio_route route = resolve_xbox_audio_route(settings, core_key);
+    const xbox_audio_route route = resolve_xbox_audio_route(settings, core_key, reprobe);
     const bool invalidated = audio.backend_invalidated();
     // The ring's channels are the game's from its start: a route with others waits for the next one. A lost
     // sink still reopens as it was.
@@ -2201,15 +2193,19 @@ void full_system::poll_audio_backend(AppSettings *settings)
         sys->option_changed("xbox_dsp_emulation", xbox_dsp_mode(*cfg, core_key));
     }
     const bool invalidated = audio.backend_invalidated();
-    const auto now = std::chrono::steady_clock::now();
-    if (!invalidated && (now - last_audio_backend_poll) < std::chrono::milliseconds(1500))
+    // Nothing to do until the OS reports the output changed or a probe of it lands (or the sink is lost).
+    const u32 generation = audio_output_generation();
+    const u32 landed = host_audio_probes_landed();
+    if (!invalidated && generation == last_audio_output_generation && landed == last_audio_probes_landed)
         return;
-    last_audio_backend_poll = now;
-    // The output's probe refreshes off this thread; a lost sink probes again here, before it reopens.
+    last_audio_output_generation = generation;
+    last_audio_probes_landed = landed;
+    // A reported change probes off this thread and the route follows when it lands; a lost sink probes again
+    // here, before it reopens.
     const xbox_audio_route route = resolve_xbox_audio_route(*cfg, core_key, invalidated);
     if (!invalidated && xbox_audio_route_initialized && route.signature() == last_applied_audio_route_sig)
         return;
-    apply_live_xbox_audio(*cfg, invalidated);
+    apply_live_xbox_audio(*cfg, invalidated, false);
 }
 
 bool five_one_output_supported()
@@ -2228,27 +2224,52 @@ bool five_one_wanted(const AppSettings &settings, const char *core_key, jsm::sys
     return resolve_xbox_audio_route(settings, core_key).ring_channels == 6;
 }
 
+namespace {
+// The hosts a default is for. The first row that matches the host, system and option gives its default.
+enum class host_match : u8 { any, steam_deck, android, low_power, windows_low_power };
+
+bool host_matches(host_match match)
+{
+    const host_profile &h = host();
+    switch (match) {
+        case host_match::any: return true;
+        case host_match::steam_deck: return h.steam_deck;
+        case host_match::android: return h.platform == host_platform::android;
+        case host_match::low_power: return h.low_power;
+        case host_match::windows_low_power: return h.low_power && h.platform == host_platform::windows;
+    }
+    return false;
+}
+
+struct host_option_default {
+    host_match match;
+    jsm::systems system;
+    std::string_view key;
+    i32 value;
+};
+
+constexpr host_option_default host_option_defaults[] = {
+    // Audio DSPs: Symphony (the DSPs off, the built-in reverb) with two cores or fewer.
+    {host_match::low_power, jsm::systems::XBOX, "xbox_dsp_emulation", 2},
+    {host_match::android, jsm::systems::XBOX, "xbox_fast_sse", 1},
+    {host_match::android, jsm::systems::XBOX, "render_scale", 1},
+    {host_match::steam_deck, jsm::systems::XBOX, "render_scale", 0},
+    {host_match::windows_low_power, jsm::systems::XBOX, "render_scale", 0},
+    {host_match::any, jsm::systems::XBOX, "render_scale", 99},
+    {host_match::steam_deck, jsm::systems::XBOX, "xbox_hd_modes", 3}, // 720p: 480p and 720p
+    {host_match::steam_deck, jsm::systems::XBOX, "xbox_av_pack", 2}, // hdtv: component, optical out
+};
+} // namespace
+
 i32 implied_option_default(const AppSettings &settings, const char *core_key, jsm::systems kind,
                            const char *key, i32 fallback)
 {
+    for (const host_option_default &row : host_option_defaults)
+        if (row.system == kind && row.key == key && host_matches(row.match)) return row.value;
     if (kind != jsm::systems::XBOX) return fallback;
-    // Audio DSPs: Symphony (the DSPs off, the built-in reverb) with two cores or fewer.
-    if (!strcmp(key, "xbox_dsp_emulation") && WorkPool::physical_cores() <= 2) return 2;
     // "Precise shader math" on, before "Rendering" took its place, was Accurate.
     if (!strcmp(key, "rendering") && settings.get_core_option(core_key, "precise_shader_math", 0)) return 1;
-    const bool deck = host_is_steam_deck();
-#if defined(_WIN32)
-    const bool few_cores = WorkPool::physical_cores() <= 2;
-#else
-    const bool few_cores = false;
-#endif
-#if defined(__ANDROID__)
-    if (!strcmp(key, "xbox_fast_sse")) return 1;
-    if (!strcmp(key, "render_scale")) return 1;
-#endif
-    if (!strcmp(key, "render_scale")) return deck || few_cores ? 0 : 99;
-    if (deck && !strcmp(key, "xbox_hd_modes")) return 3; // 720p: 480p and 720p
-    if (deck && !strcmp(key, "xbox_av_pack")) return 2; // hdtv: component, optical out
+    // The console's audio settings follow the route.
     if (strcmp(key, "xbox_audio_mode") && strcmp(key, "xbox_digital_audio") && strcmp(key, "xbox_av_pack"))
         return fallback;
     const xbox_audio_route route = resolve_xbox_audio_route(settings, core_key);

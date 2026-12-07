@@ -17,6 +17,7 @@
 #include "chd_source.h"
 #include "host_fs_dir.h"
 #include "bios_service.h"
+#include "host_profile.h"
 
 class AppSettings; // forward declaration — full definition in app_settings.h
 class voice_audio;
@@ -211,11 +212,6 @@ struct machine_bundle_manifest {
 bool read_machine_bundle(const char *path, machine_bundle_manifest &manifest);
 bool find_machine_bundle_for_anchor(jsm::systems system, std::string_view anchor_path, std::string &bundle_path);
 bool machine_container_disk_region(std::string_view path, u64 &offset, u64 &size);
-// A Steam Deck by its firmware's names: Valve's Jupiter, LCD, or Galileo, OLED; Steam sets
-// SteamDeck=1 on one.
-bool host_is_steam_deck();
-enum class host_platform { windows, macos, gnu_linux, android, steam_deck };
-bool host_is(host_platform platform);
 struct core_mode_description;
 struct core_family_description;
 bool core_mode_off_here(const core_mode_description &mode);
@@ -686,14 +682,16 @@ public:
     bool draw_waveform2(W2FORM& wf);
     void image_view_present(debugger_view &dview, my_texture &tex);
     void setup_audio(AppSettings *settings = nullptr);
-    void apply_live_xbox_audio(AppSettings &settings, bool force_reopen = false);
+    // reprobe: the output is probed again first (an Audio option changed); the per-frame poll reads it as cached.
+    void apply_live_xbox_audio(AppSettings &settings, bool force_reopen = false, bool reprobe = true);
     void poll_audio_backend(AppSettings *settings = nullptr);
     u32 active_audio_ring_channels{};
     u32 last_applied_audio_route_sig{};
     bool last_applied_mac_spatial{};
     bool xbox_audio_route_initialized{};
     i32 last_xbox_dsp_opt{-2};
-    std::chrono::steady_clock::time_point last_audio_backend_poll{};
+    u32 last_audio_output_generation{};
+    u32 last_audio_probes_landed{};
     void setup_tracing();
     void capture_screenshot_png(std::vector<u8> &out);
     bool set_port_device_type(device_instance_id parent_id, std::string_view port_id, std::string_view device_type_id);
