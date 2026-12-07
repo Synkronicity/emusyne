@@ -2105,6 +2105,17 @@ void core::profile_begin() {
     profile_renderer_wait = xenos_gpu.cp.renderer_ticks.load(std::memory_order_relaxed);
     profile_device = {device_runs.load(std::memory_order_relaxed), device_polls.load(std::memory_order_relaxed),
                       device_steps.load(std::memory_order_relaxed)};
+    {
+        const auto &s = ci.stats;
+        profile_ci = {s.blocks_built, s.invalidated_blocks, s.contexts, s.misses, s.interp_exits, s.native_blocks,
+                      s.native_queued, s.native_stale, s.native_window_maps, s.interpreted};
+        const auto l = PPC::host_mmu::counters();
+        profile_layer = {l.faults, l.read_maps, l.write_maps, l.evictions, l.publishes, l.dispatch_faults, l.code_invalidates};
+        if (xenos_gpu.cp.renderer.times)
+            xenos_gpu.cp.renderer.times(xenos_gpu.cp.renderer.context, profile_renderer[0], profile_renderer[1], profile_renderer[2]);
+        profile_tlb_precise = precise_tlb_changes;
+        profile_generations = mapping_changes;
+    }
     profile_began = std::chrono::steady_clock::now();
     profile_running.store(true, std::memory_order_release);
     profile_thread = std::thread([this] {
@@ -2161,6 +2172,31 @@ void core::profile_end() {
                          (device_runs.load(std::memory_order_relaxed) - profile_device[0]) / secs,
                          (device_polls.load(std::memory_order_relaxed) - profile_device[1]) / secs,
                          (device_steps.load(std::memory_order_relaxed) - profile_device[2]) / secs);
+        {
+            const auto &s = ci.stats;
+            const std::array<u64, 10> now = {s.blocks_built, s.invalidated_blocks, s.contexts, s.misses, s.interp_exits, s.native_blocks,
+                                             s.native_queued, s.native_stale, s.native_window_maps, s.interpreted};
+            const auto d = [&](size_t i) { return static_cast<double>(now[i] - profile_ci[i]) / secs; };
+            std::fprintf(stderr, "[xbox360 profile] the CI a second: %.0f blocks built, %.0f invalidated, %.0f context switches, "
+                                 "%.0f misses, %.0f exits to the interpreter (%.0f instructions interpreted)\n",
+                         d(0), d(1), d(2), d(3), d(4), d(9));
+            std::fprintf(stderr, "[xbox360 profile] the JIT a second: %.0f compiled, %.0f queued, %.0f stale, %.0f native faults mapping a page\n",
+                         d(5), d(6), d(7), d(8));
+            const auto l = PPC::host_mmu::counters();
+            const std::array<u64, 7> lnow = {l.faults, l.read_maps, l.write_maps, l.evictions, l.publishes, l.dispatch_faults, l.code_invalidates};
+            const auto e = [&](size_t i) { return static_cast<double>(lnow[i] - profile_layer[i]) / secs; };
+            if (xenos_gpu.cp.renderer.times) {
+                u64 busy = 0, jobs = 0, queue_wait = 0;
+                xenos_gpu.cp.renderer.times(xenos_gpu.cp.renderer.context, busy, jobs, queue_wait);
+                std::fprintf(stderr, "[xbox360 profile] the render worker: drawing %.0f ms a second, %.0f jobs a second; hand-overs waited for its queue %.0f ms a second\n",
+                             (busy - profile_renderer[0]) / 1e6 / secs, (jobs - profile_renderer[1]) / secs, (queue_wait - profile_renderer[2]) / 1e6 / secs);
+            }
+            std::fprintf(stderr, "[xbox360 profile] translation changes a second: %.0f TLB entries page by page, %.0f new generations\n",
+                         (precise_tlb_changes - profile_tlb_precise) / secs, (mapping_changes - profile_generations) / secs);
+            std::fprintf(stderr, "[xbox360 profile] the memory layer a second: %.0f faults (%.0f read maps, %.0f write maps), %.0f contexts evicted, "
+                                 "%.0f dispatch publishes, %.0f dispatch faults, %.0f code invalidations\n",
+                         e(0), e(1), e(2), e(3), e(4), e(5), e(6));
+        }
         const auto &ti = xenos_gpu.cp.texture_counts();
         std::fprintf(stderr, "[xbox360 profile] textures since the start: %llu hashed, %llu kept by the RAM write log, %llu it missed\n",
                      static_cast<unsigned long long>(ti.hashed), static_cast<unsigned long long>(ti.log_kept),

@@ -21,5 +21,7 @@ struct host_mmu_counters : policy_counters {
     u64 dispatch_global_invalidates{}, dispatch_hard_resets{};
     u64 dispatch_bank_invalidates{}, dispatch_bank_pages{}, dispatch_bank_slots{};
     u64 write_log_protections{}, write_log_stores{};
+    // RAM write faults another thread's fault had already cleared (page_table_write_fault).
+    u64 spurious_ram_faults{};
 };
 static host_mmu_counters g_counters;

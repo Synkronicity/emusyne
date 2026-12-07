@@ -39,6 +39,7 @@ private:
     static u64 flush_hook(void *context, std::vector<XBOX360::XENOS::render_command> &commands);
     static bool settle_hook(void *context, u64 job, u8 *ram, u64 ram_size, char *why, size_t why_size);
     static u64 write_later_hook(void *context, u32 at, u32 stored);
+    static void times_hook(void *context, u64 &busy, u64 &jobs, u64 &queue_wait);
     void host(int (*fn)(void *), void *context);
 
     XBOX360::XENOS::core *cp{};

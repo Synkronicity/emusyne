@@ -171,6 +171,13 @@ void core::tlb_commit_held() {
     }
 }
 
+u32 core::esids_for_vsid(u64 vsid, u64 *out, u32 most) const {
+    u32 n = 0;
+    for (const auto &e : regs.slb)
+        if ((e.esid & SLB_V) && ((e.vsid >> 12) & VSID_MASK) == vsid && n < most) out[n++] = e.esid >> 28;
+    return n;
+}
+
 bool core::segment_lookup(u64 ea, bool fetch, segment &out) {
     const u64 esid = ea >> 28;
     const auto matches = [&](u32 i) { return (regs.slb[i].esid & SLB_V) && (regs.slb[i].esid >> 28) == esid; };

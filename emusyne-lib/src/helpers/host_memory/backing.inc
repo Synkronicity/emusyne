@@ -118,7 +118,21 @@ bool page_table_write_fault(u32 physical) {
     const bool logged = write_log_protected_page(page);
     if (logged) write_log_store(page, true);
     const bool handled = policy_ram_write_fault(page);
-    return handled || logged;
+    if (handled || logged) return true;
+    // Two threads' stores to one protected page fault together; the first, under the lock, made it
+    // writable (its write-log entry taken), and the second finds nothing left to take. Nothing holds
+    // the page now, so its store retries. Bounded: the same page again and again on one thread is
+    // not that race, and stops as an unowned fault.
+    static thread_local u32 spurious_page = UINT32_MAX, spurious_runs = 0;
+    if (page < g_backing.protection.reasons.size() && !g_backing.protection.reasons[page]) {
+        spurious_runs = spurious_page == page ? spurious_runs + 1 : 1;
+        spurious_page = page;
+        if (spurious_runs < 64) {
+            g_counters.spurious_ram_faults++;
+            return true;
+        }
+    }
+    return false;
 }
 
 static void revoke_write_aliases(u32 page);

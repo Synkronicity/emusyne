@@ -673,6 +673,11 @@ struct core final : jsm_system {
     std::atomic<u64> gpu_write_wait_ticks{}, gpu_write_ticks{};
     u64 profile_write_wait{}, profile_write{}, profile_renderer_wait{};
     std::array<u64, 3> profile_device{};
+    // The CI's and JIT's counters and the memory layer's at the window's start, for its deltas.
+    std::array<u64, 10> profile_ci{};
+    std::array<u64, 7> profile_layer{};
+    std::array<u64, 3> profile_renderer{};
+    u64 profile_tlb_precise{}, profile_generations{};
     std::chrono::steady_clock::time_point profile_began{};
     // XBOX360_TRACE_AT=cycles: XBOX360_TRACE's thread traced from that machine time.
     u64 trace_at{};
@@ -722,6 +727,9 @@ private:
     void write_translated(u64 ea, u32 size, u64 value, const translation &t);
     void fault(const translation &t, u64 ea, u32 size, const char *what);
     void mapping_changed(const PPC::mapping_change &change);
+    bool precise_tlb_change(const PPC::mapping_change &change);
+    // TLB entry changes taken page by page, not as a new generation (precise_tlb_change).
+    u64 precise_tlb_changes{};
     void ctrl_written(PPC::core &who, u32 value);
     // Resumes a suspended thread at its system reset vector with SRR1's reason code.
     void wake_thread(u32 t, u32 reason);

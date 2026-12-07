@@ -429,6 +429,9 @@ struct core {
     // The SLB entry for ea's segment: its VSID, page size and keys.
     struct segment { u64 vsid{}; u32 shift{}; bool ks{}, kp{}, no_execute{}; };
     bool segment_lookup(u64 ea, bool fetch, segment &out);
+    // The ESIDs (EA >> 28) of this thread's valid SLB entries for `vsid`, up to `most`: where a TLB
+    // entry of that VSID is reached from. Returns how many.
+    u32 esids_for_vsid(u64 vsid, u64 *out, u32 most) const;
     void tlb_commit();      // a TLB_VPN write
     void tlb_select();      // a TLB_Index write: TLB_VPN and TLB_RPN read the entry it names
     void tlb_invalidate(u64 rb, bool large, bool local);

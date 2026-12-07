@@ -38,6 +38,7 @@ bool xenos_host_renderer::attach(X::core &core, void (*host_call)(int (*fn)(void
     cp->renderer.flush = &flush_hook;
     cp->renderer.settle = &settle_hook;
     cp->renderer.write_later = &write_later_hook;
+    cp->renderer.times = &times_hook;
     return true;
 }
 
@@ -80,6 +81,13 @@ u64 xenos_host_renderer::flush_hook(void *context, std::vector<X::render_command
         return 0;
     }, &r);
     return r.job;
+}
+
+void xenos_host_renderer::times_hook(void *context, u64 &busy, u64 &jobs, u64 &queue_wait) {
+    auto &self = *static_cast<xenos_host_renderer *>(context);
+    busy = self.busy_ns.load(std::memory_order_relaxed);
+    jobs = self.jobs_done.load(std::memory_order_relaxed);
+    queue_wait = self.worker ? self.worker->waited_ns() : 0;
 }
 
 u64 xenos_host_renderer::write_later_hook(void *context, u32 at, u32 stored) {

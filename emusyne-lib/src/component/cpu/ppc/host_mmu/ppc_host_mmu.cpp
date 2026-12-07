@@ -3,6 +3,7 @@
 // namespace. See ppc_host_mmu.h.
 #include "ppc_host_mmu.h"
 
+#include <map>
 #include <mutex>
 
 #if !defined(_WIN32)
@@ -174,6 +175,11 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out)
 
 bool active() { return g_backing.machine != nullptr; }
 
+// Contexts dropped for a new key (each then faults its pages in again), for the counters.
+static std::atomic<u64> g_context_evictions{0};
+// The keys a context was made or taken for, and how often (under the layer's lock).
+static std::map<u64, u64> g_context_keys;
+
 bool select_context(u64 key) {
     if (!g_backing.machine) return false;
     if (vcpu().current && vcpu().current->key == key) return true;
@@ -184,7 +190,15 @@ bool select_context(u64 key) {
             return true;
         }
     window_context *context = nullptr;
-    if (g_context_set.all.size() < MAX_CONTEXTS) context = allocate_context(key);
+    // PPC_HOST_CONTEXTS=n: at most n (up to 64, the layer's own limit), for measuring.
+    static const size_t most = [] {
+        const char *n = std::getenv("PPC_HOST_CONTEXTS");
+        return n ? std::min<size_t>(64, std::max<size_t>(1, std::strtoull(n, nullptr, 10))) : MAX_CONTEXTS;
+    }();
+    if (g_context_set.all.size() < most) {
+        context = allocate_context(key);
+        if (context) ++g_context_keys[key];
+    }
     if (!context) {
         // Reuse the least recently used context that no vCPU has current.
         for (window_context *candidate : g_context_set.all)
@@ -193,6 +207,8 @@ bool select_context(u64 key) {
         if (!context) return false;
         invalidate_context(context);
         context->key = key;
+        g_context_evictions.fetch_add(1, std::memory_order_relaxed);
+        ++g_context_keys[key];
     }
     activate_context(context);
     return true;
@@ -231,21 +247,46 @@ bool handle_resident_fault(u64 address, const u64 *gprs, u64 pc, u64 *resume_pc,
 void print_counters() {
     std::fprintf(stderr,
                  "[ppc-hostmmu] faults=%llu read-maps=%llu write-maps=%llu invalidations=%llu revokes=%llu "
-                 "contexts=%zu publishes=%llu slot-updates=%llu dispatch-faults=%llu code-invalidates=%llu\n",
+                 "contexts=%zu (evicted %llu) publishes=%llu slot-updates=%llu dispatch-faults=%llu code-invalidates=%llu\n",
                  static_cast<unsigned long long>(g_counters.faults),
                  static_cast<unsigned long long>(g_counters.read_maps),
                  static_cast<unsigned long long>(g_counters.write_maps),
                  static_cast<unsigned long long>(g_counters.invlpgs),
                  static_cast<unsigned long long>(g_counters.pending_revokes),
-                 g_context_set.all.size(),
+                 g_context_set.all.size(), static_cast<unsigned long long>(g_context_evictions.load()),
                  static_cast<unsigned long long>(g_counters.dispatch_publish_completions),
                  static_cast<unsigned long long>(g_counters.dispatch_slot_updates),
                  static_cast<unsigned long long>(g_counters.dispatch_fault_maps),
                  static_cast<unsigned long long>(g_counters.dispatch_invalidates));
+    std::fprintf(stderr, "[ppc-hostmmu] RAM write log: %llu protections, %llu stores, %llu spurious faults retried\n",
+                 static_cast<unsigned long long>(g_counters.write_log_protections),
+                 static_cast<unsigned long long>(g_counters.write_log_stores),
+                 static_cast<unsigned long long>(g_counters.spurious_ram_faults));
+    std::fprintf(stderr, "[ppc-hostmmu] %zu context keys (key: times a context was made or taken for it):", g_context_keys.size());
+    size_t shown = 0;
+    for (const auto &[key, n] : g_context_keys)
+        if (++shown <= 48) std::fprintf(stderr, " %llx:%llu", static_cast<unsigned long long>(key), static_cast<unsigned long long>(n));
+    std::fprintf(stderr, "\n");
 }
 
 void bind_thread(unsigned index) {
     if (index < VCPUS) bind_vcpu(index);
+}
+
+void invalidate_matching(u32 linear, u32 pages, bool (*match)(u64 key, void *arg), void *arg) {
+    [[maybe_unused]] const layer_guard held_layer;
+    if (!g_backing.machine) return;
+    const u32 first = linear >> 12;
+    for (window_context *context : g_context_set.all) {
+        if (!match(context->key, arg)) continue;
+        for (u32 i = 0; i < pages && first + i < LINEAR_PAGES; ++i) revoke_linear_view(context, first + i);
+    }
+    g_counters.invlpgs += pages;
+}
+
+counter_values counters() {
+    return {g_counters.faults, g_counters.read_maps, g_counters.write_maps, g_context_evictions.load(std::memory_order_relaxed),
+            g_counters.dispatch_publish_completions, g_counters.dispatch_fault_maps, g_counters.dispatch_invalidates};
 }
 
 } // namespace PPC::host_mmu
@@ -266,6 +307,7 @@ u8 *aperture() { return nullptr; }
 u8 *slow_aperture() { return nullptr; }
 bool map_page(u32, u32, bool) { return false; }
 void invalidate(u32) {}
+void invalidate_matching(u32, u32, bool (*)(u64, void *), void *) {}
 void revoke_physical(u32) {}
 void invalidate_all() {}
 void *publish(u8, u32, u32, void *) { return nullptr; }
@@ -273,6 +315,7 @@ void invalidate_code(u32) {}
 void invalidate_all_code() {}
 bool handle_resident_fault(u64, const u64 *, u64, u64 *, u64) { return false; }
 void print_counters() {}
+counter_values counters() { return {}; }
 bool write_log_fetch(u64 *, size_t) { return false; }
 bool write_log_reprotect(const u64 *, size_t) { return false; }
 bool write_log_take_foreign() { return false; }

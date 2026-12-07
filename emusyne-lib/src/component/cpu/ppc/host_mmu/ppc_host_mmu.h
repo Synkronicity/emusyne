@@ -45,6 +45,12 @@ bool active();
 bool select_context(u64 key);
 // The calling host thread runs on vCPU record `index` (0-5) from now on: its own current context.
 void bind_thread(unsigned index);
+// The layer's counters now (for a profiler's deltas): faults, read and write maps, contexts evicted,
+// dispatch publishes, dispatch fault maps, code invalidations.
+struct counter_values {
+    u64 faults, read_maps, write_maps, evictions, publishes, dispatch_faults, code_invalidates;
+};
+counter_values counters();
 u8 *window();
 u8 *aperture();
 u8 *slow_aperture();
@@ -56,6 +62,9 @@ void invalidate(u32 linear);
 void revoke_physical(u32 physical_page);
 // Every context's mappings.
 void invalidate_all();
+// `pages` linear pages from `linear` in every context whose key `match` accepts (other vCPUs'
+// current ones too): their window views and dispatch slots, as a translation they used changed.
+void invalidate_matching(u32 linear, u32 pages, bool (*match)(u64 key, void *arg), void *arg);
 
 // The aperture: the slot for `linear` (whose page is `physical`'s) holds `entry` in `bank`.
 // Returns the current aperture, or nullptr where the layer refuses.

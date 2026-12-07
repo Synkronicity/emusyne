@@ -9,6 +9,8 @@
 
 #include "helpers/report_unmodelled.h"
 #include "xbox360_bus.h"
+#include "component/cpu/ppc/host_mmu/ppc_host_mmu.h"
+#include "helpers/test_env.h"
 
 namespace XBOX360 {
 namespace {
@@ -159,13 +161,17 @@ translation core::classify(translation t, u64 physical) {
     return t;
 }
 
-// What the CPU's mapping changes would invalidate in a translation cache. There is none yet: every
-// access translates afresh. XBOX360_MMU_TRACE=1 prints them.
+// What the CPU's mapping changes invalidate: the threads' translation caches (xlat_epoch), the CI's
+// specialized device cells, and the host layer's contexts. A TLB entry's change (the hypervisor
+// reloads the TLB in software, hundreds of times a second in a game) revokes only the pages it
+// covers, in the translated contexts of the two threads sharing that core's TLB, at each EA their
+// SLBs reach its VSID from (precise_tlb_change); any other change starts a new generation of every
+// context (mapping_changes, in the CI's key). XBOX360_MMU_TRACE=1 prints them.
 void core::mapping_changed(const PPC::mapping_change &c) {
     const machine_guard guard(*this);
-    ++mapping_changes;
     ci.io_specs_stale(c); // a specialized device cell's address may reach elsewhere now
     xlat_epoch.fetch_add(1, std::memory_order_relaxed);
+    if (!precise_tlb_change(c)) ++mapping_changes;
     // HRMOR and HID6 are taken as one register each for the chip: a core's committed write reaches
     // every core. Only the boot loaders write them (CB and CD, on core 0: HRMOR at 0x30036A4,
     // 0x3003884 and 0x40005A0, HID6 at 0x3003484 to 0x3009844 in RAM after the boot), and the
@@ -195,6 +201,44 @@ void core::mapping_changed(const PPC::mapping_change &c) {
     std::fprintf(stderr, "[xbox360 mmu] %s changed: vsid %llx [%llx, %llx) at %016llx\n", kinds[c.kind],
                  static_cast<unsigned long long>(c.vsid), static_cast<unsigned long long>(c.begin),
                  static_cast<unsigned long long>(c.end), static_cast<unsigned long long>(cpu().cia));
+}
+
+// A TLB entry's change as the pages it covers (see mapping_changed): false where it needs a new
+// generation instead (no host layer, VSID 0, which real mode reaches below 256 MB too, a range
+// past a segment, or XBOX360_PRECISE_TLB=0).
+bool core::precise_tlb_change(const PPC::mapping_change &c) {
+    static const bool off = [] {
+        const char *v = test_env("XBOX360_PRECISE_TLB");
+        return v && v[0] == '0';
+    }();
+    if (off || c.kind != PPC::mapping_change::tlb_entry || !c.vsid || !ram_in_layer || !PPC::host_mmu::active() ||
+        c.end > (1ull << 28) || c.begin >= c.end)
+        return false;
+    const u32 first_thread = cpu().regs.pir & ~1u;
+    struct match_arg {
+        u64 generation;
+        u32 thread;
+    };
+    for (u32 t = first_thread; t < first_thread + 2 && t < THREADS; ++t) {
+        u64 esids[8];
+        const u32 n = threads[t].esids_for_vsid(c.vsid, esids, 8);
+        if (n == 8) return false; // more than it lists: a new generation instead
+        match_arg arg{mapping_changes, t};
+        for (u32 i = 0; i < n; ++i) {
+            const u64 ea = (esids[i] << 28) + c.begin;
+            // The layer's linear space is the low 32 bits of a translated EA (translate: t.linear).
+            if ((ea >> 32) != ((ea + (c.end - c.begin) - 1) >> 32)) return false;
+            PPC::host_mmu::invalidate_matching(static_cast<u32>(ea), static_cast<u32>((c.end - c.begin + 0xfff) >> 12),
+                                               [](u64 key, void *p) {
+                                                   const auto &a = *static_cast<const match_arg *>(p);
+                                                   // The CI's key: generation << 16 | PIR << 8 | SF HV PR IR DR.
+                                                   return (key >> 16) == a.generation && ((key >> 8) & 0xff) == a.thread && (key & 3) != 0;
+                                               },
+                                               &arg);
+        }
+    }
+    ++precise_tlb_changes;
+    return true;
 }
 
 // The bytes of a plain-memory region, or nullptr for registers and unmapped space.

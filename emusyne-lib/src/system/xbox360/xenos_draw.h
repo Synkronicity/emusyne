@@ -123,6 +123,9 @@ struct renderer_port {
     // A word for RAM at `at` (its bytes as RAM holds them), written once every job handed over
     // before it is done, as a GPU's fence lands when the GPU gets there: the job's number.
     u64 (*write_later)(void *context, u32 at, u32 stored){};
+    // For a profiler on the host: the render worker's time drawing jobs (nanoseconds), the jobs
+    // drawn, and the time hand-overs waited for room in its queue.
+    void (*times)(void *context, u64 &busy_ns, u64 &jobs, u64 &queue_wait_ns){};
 };
 
 // Records the draw or resolve the register file describes (RB_MODECONTROL). `recorded` false where
