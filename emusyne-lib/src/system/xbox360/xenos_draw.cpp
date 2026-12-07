@@ -195,6 +195,9 @@ bool copy_textures(const shader &s, const u8 *ram, u64 ram_size, render_command 
         if ((c[3] & 1) && format != TF_32_FLOAT)
             report_unmodelled("xenos draw", "a texture's integer number format: its 8-bit components' stored values (xenos_texel_signs)");
         if ((c[3] >> 13) & 0x3f) return fail(why, why_size, "a texture's exponent adjust", c[3]);
+        // The fetch constant's own swizzle (dword 3 bits 1-12, three bits a component: 0-3 X-W, 4 zero,
+        // 5 one; Xenia's TextureSwizzle) maps Direct3D's formats (A8, L8, the ARGB orders) onto the
+        // texels: applied by the renderer's views (xenos_renderer::swizzled_view).
         // 2D, or a cube map (its six faces one after another: face_stride).
         const u32 dimension = (c[5] >> 9) & 3;
         if (dimension == 0) return fail(why, why_size, "a 1D texture", c[5]);

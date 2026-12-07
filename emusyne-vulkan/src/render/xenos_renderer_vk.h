@@ -67,6 +67,8 @@ private:
         VkFormat format{};
         VkSampleCountFlagBits samples{};
         VkImageUsageFlags usage{};
+        // Views reading it through a texture fetch constant's swizzle (swizzled_view), by its key.
+        std::vector<std::pair<u32, VkImageView>> swizzled{};
     };
     // Freed buffers and images kept for later jobs, by usage and size class, and by size, format,
     // samples and usage: allocating afresh in every job made each submission make new memory
@@ -100,6 +102,11 @@ private:
     void free_buffer(buffer &b);
     bool make_image(u32 width, u32 height, VkFormat format, VkSampleCountFlagBits samples, VkImageUsageFlags usage, image &out);
     void free_image(image &i);
+    // A view of `img` as a texture fetch constant's swizzle (dword 3 bits 1-12) reads it: each output
+    // component the texel's X-W (`xyzw`: which of the image's components each is), zero or one.
+    // `plain` (whose components are `plain_map`) where the swizzle comes to the same.
+    VkImageView swizzled_view(image &img, VkImageView plain, const VkComponentSwizzle (&plain_map)[4],
+                              const VkComponentSwizzle (&xyzw)[4], u32 swizzle);
     // The render target for an EDRAM base, pitch and MSAA mode, at least `rows` tall (grown,
     // contents kept).
     target *target_for(bool depth, u32 base, u32 pitch, u32 msaa, u32 format, u32 rows, std::string &error);
