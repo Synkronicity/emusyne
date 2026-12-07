@@ -272,6 +272,9 @@ struct adpcm_block {
 struct voice_frame {
     std::array<u32, 32> record;
     voice_state state;
+#ifdef EMUSYNE_AUDIO_CAPTURE
+    bool starved{};
+#endif
     alignas(16) std::array<std::array<f32, 32>, 2> samples;
     u32 channels{}, played{};
     bool ended{}, audible{};
@@ -515,6 +518,9 @@ bool prepare_stream(const voice_job &job, voice_frame &out, void *context, sampl
         if (at == stream_at::bad) return false;
         if (at == stream_at::dry) {
             played = n;
+#ifdef EMUSYNE_AUDIO_CAPTURE
+            out.starved = persist;
+#endif
             if (persist) {
                 read_cursor.index = 0;
                 phase = 0;
@@ -1070,6 +1076,9 @@ bool render_frame(std::span<voice_job> jobs, std::array<i64, 1024> &mix, const s
     done.assign(jobs.size(), 0);
     for (size_t n = 0; n < jobs.size(); ++n) {
         const bool stream = (jobs[n].record[1] >> 24) & 1, multipass = (jobs[n].record[1] >> 21) & 1;
+#ifdef EMUSYNE_AUDIO_CAPTURE
+        frames[n].starved = false;
+#endif
         if ((jobs[n].three_d && !three_d) ||
             !(multipass      ? prepare_multipass(jobs[n], frames[n], mix)
               : stream ? prepare_stream(jobs[n], frames[n], context, physical, map, ssl_table, done[n])
@@ -1227,6 +1236,10 @@ bool render_frame(std::span<voice_job> jobs, std::array<i64, 1024> &mix, const s
         *jobs[n].state = frames[n].state;
         jobs[n].ended = frames[n].ended;
         jobs[n].ssl_done = done[n];
+#ifdef EMUSYNE_AUDIO_CAPTURE
+        jobs[n].starved = frames[n].starved;
+        jobs[n].played = static_cast<u8>(frames[n].played);
+#endif
     }
     return true;
 }

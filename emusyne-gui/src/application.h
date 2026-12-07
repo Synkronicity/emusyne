@@ -175,6 +175,17 @@ struct imgui_emusyne_app {
     void answer_xbox_disk_choice(xbox_disk_answer answer);
     static const char *xbox_disk_choice_text(bool change);
     static const char *xbox_disk_answer_label(xbox_disk_answer answer, bool change);
+    // 5.1 surround sound, asked once at the first Xbox start (not after a skip): preselected to the platform's
+    // default. answer: 1 yes, 0 no, -1 skipped (the default stays, unset).
+    bool surround_question_open{};
+    bool surround_question_yes{};
+    bool surround_question_due() const;
+    void render_surround_question();
+    // play false: the answer is kept, the game stays off, and Settings > Audio opens with Advanced shown.
+    void answer_surround_question(int answer, bool play = true);
+    bool audio_advanced_reveal{};
+    // A question before the machine starts (its hard disk, 5.1 surround sound) is open.
+    bool start_question_open() const { return xbox_disk_choice.open || surround_question_open; }
     // The Xbox's own hard disk: Xbox.qcow2 in the saves folder's Xbox folder.
     static std::string own_xbox_machine_path(const AppSettings &settings);
     void open_xbox_disk_change();
@@ -190,6 +201,18 @@ struct imgui_emusyne_app {
     // The Xbox's machine configuration, which its games start with (Settings > Options > Xbox).
     void render_xbox_hardware_settings();
     void do_pause();
+    // The core told whether the GUI runs its machine: play() when it starts running it, pause() when
+    // it stops (paused, a menu open). Cores keep their clocks by these, not by gaps between frames.
+    void tell_core_running(bool running);
+    jsm_system *core_told{};
+    bool core_told_running{};
+    u32 core_told_sleeps{};
+    // The host's sleep (host_profile.h: watch_host_sleep). The machine stops while the host sleeps; the notice's
+    // thread waits (host_will_sleep, up to a second) for the GUI to say no frame runs: sleep_ready = the sleep's
+    // number (ack_host_sleep, at the end of each GUI iteration while the host sleeps).
+    static void host_will_sleep(void *app);
+    void ack_host_sleep();
+    std::atomic<u32> sleep_ready{};
     // The host's keys go to the guest's keyboard (captured): the host's own keys on them stay off.
     [[nodiscard]] bool guest_has_keyboard() const;
     // The guest has the mouse (captured): the window's own mouse use stands down.
@@ -654,7 +677,11 @@ struct imgui_emusyne_app {
     int applied_ui_theme = -1;
     ImVec4 window_clear{0.03f, 0.03f, 0.035f, 1.0f};
     void apply_ui_theme();
-    int settings_nav = 0; // 0=General, 1=BIOS, 2=Hotkeys, 3=Input, 4=Options, 5=Compatibility, 6=Experimental Cores, 7=Systems
+    int settings_nav = 0; // 0=General, 1=BIOS, 2=Hotkeys, 3=Input, 4=Options, 5=Compatibility, 6=Experimental Cores, 7=Systems, 8=Audio
+    u32 audio_route_sig_seen = 0;
+    float audio_route_alpha = 1.0f;
+    int audio_status_kind = 0; // 0=none, 1=preset applied, 2=restart needed (EEPROM), 3=defaults restored
+    double audio_status_until = -9999.0;
     std::string pending_development_mode_id;   // a mode ID, or a hardware ID when the flag below is set
     std::string pending_development_mode_label;
     bool pending_development_hardware = false;
@@ -728,6 +755,7 @@ struct imgui_emusyne_app {
 
     void render_settings_window();
     void render_settings_page_general();
+    void render_settings_page_audio();
     void render_settings_page_bios();
     void render_settings_page_hotkeys();
     void render_settings_page_input();

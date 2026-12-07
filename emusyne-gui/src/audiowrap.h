@@ -8,6 +8,9 @@ struct wkrr;
 struct audiowrap_streams; // pimpl — keeps clownresampler out of this header
 struct ClownResampler_Precomputed;
 
+enum class audio_downmix_mode : u8 { itu_bs775 = 0, binaural = 1, macos_spatial = 2 };
+enum class audio_sink_preference : u8 { auto_detect = 0, miniaudio_out = 1, win_spatial_bed = 2 };
+
 // clownresampler's shared table (the program's one copy, audiowrap.cpp's), computed on the first call: make it on
 // the UI thread, before an audio callback uses it.
 const ClownResampler_Precomputed &clown_resampler_table();
@@ -41,16 +44,23 @@ struct audiowrap {
     // Set fps and output_rate before calling add_stream().
     float fps{};
     u32   output_rate{48000}; // target output sample rate; set from settings
+    audio_sink_preference sink_preference{audio_sink_preference::auto_detect};
+    bool  force_stereo_output{false};
 
     audio_output_ring* add_stream(u32 sample_rate, u32 num_channels,
-                                  f32 mix_volume, u32 low_pass_filter = 0, bool spatial = false);
+                                  f32 mix_volume, u32 low_pass_filter = 0, bool spatial = false,
+                                  audio_downmix_mode downmix = audio_downmix_mode::itu_bs775);
 
     // Drop all streams (call before reloading a core).
     void clear_streams();
 
+    void set_downmix_mode(audio_downmix_mode mode);
+
     void set_speed(f32 speed);
     void set_latency_cap_ms(u32 ms);
     void set_muted(bool muted);
+    // Every stream of every backend from now on plays unheard (a UI test script's run); capture still records.
+    static void mute_all();
     u64 latency_trims() const;
     void set_frame_rate(f32 frame_rate);
 
@@ -77,7 +87,11 @@ struct audiowrap {
     // Initialise and start miniaudio.  add_stream() must have been called first.
     int  init_backend();
     void shutdown_backend();
+    int  reopen_backend();
+    void update_live_routing(bool spatial, audio_downmix_mode downmix);
     bool backend_running() const { return started; }
+    bool spatial_sink_active() const noexcept;
+    bool backend_invalidated() const noexcept;
 
     // ── Lifecycle ──────────────────────────────────────────────────────────
     void shutdown(); // stop backend + free all streams

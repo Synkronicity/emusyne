@@ -7,7 +7,6 @@
 namespace DYNAMIC {
 struct service {
     static constexpr i64 unbounded_deadline = i64{1} << 62;
-    static constexpr u64 max_gap_ns = 100'000'000;
     static constexpr u64 service_after_ns = 50'000, service_limit_ns = 2'000'000;
     static constexpr u64 service_check_ns = 50'000;
 
@@ -33,11 +32,6 @@ struct service {
     }
 
     void arm(const host_timer &host, const clock &c) const { host.arm(timer_target(c)); }
-    [[nodiscard]] bool paused(const host_timer &host, u64 counter) const {
-        return static_cast<unsigned __int128>(counter - suspend_counter) * 1'000'000'000u >
-               static_cast<unsigned __int128>(max_gap_ns) * host.counter_hz;
-    }
-
     void interrupt_taken(u64 cycles, u64 nominal_hz) {
         if (!paced) return;
         in_service = true;

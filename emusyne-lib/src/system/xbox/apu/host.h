@@ -6,6 +6,10 @@
 #include "component/gpu/coherence/page_set.h"
 #include "helpers/int.h"
 #include "../xbox_diagnostics.h"
+#ifdef EMUSYNE_AUDIO_CAPTURE
+#include <unordered_map>
+#include "helpers/audio_ring.h"
+#endif
 
 namespace XBOX::APU {
 struct host_thread {
@@ -76,6 +80,7 @@ struct surround_tap {
     std::array<u32, 6> base{};
     u32 nodes{}, age{~0u};
     std::array<std::array<std::array<f64, 4>, 4>, 6> filter{};
+    std::array<std::array<f64, 4>, 4> lfe_without_dsps{}; // the LFE lowpass's state with the DSPs off
 };
 
 struct dsp_worker {
@@ -111,10 +116,41 @@ struct dsp_worker {
     u64 waits{}, touches{}, refreshes{}, closes{};
 };
 
+#ifdef EMUSYNE_AUDIO_CAPTURE
+// The audio watch's count of the APU's frames (helpers/audio_ring.h): what each GP frame sent the 5.1 ring, and
+// what it was given to mix.
+struct frame_watch {
+    // The thread that runs the DSPs:
+    u64 frame{};          // GP frames started
+    u32 blocks{};         // 5.1 blocks sent since the last frame start
+    u32 silent_frames{};  // frames since the last block, while live
+    bool live{};          // the frames before each sent a block
+    bool mixed_now{true}; // the frame the GP runs took a new voice mix
+    bool have_tail{};
+    std::array<f32, 12> tail{}; // the last block's last two frames
+    u32 busy_run[2]{};
+    audio_watch::limiter busy_lines[2], step_lines, chain_lines, stereo_lines;
+    // The thread that posts the frames:
+    u64 unmixed_first{};
+    u32 unmixed_run{};
+    bool unmixed_held{};
+    audio_watch::limiter wait_lines, unmixed_lines, owed_lines, starve_lines;
+    struct dry_run { u64 first{}, last{}, frames{}; u32 played{}; };
+    std::unordered_map<u16, dry_run> dry; // persisting streams out of packets, by voice
+    u64 voice_frames{};
+    std::array<std::array<u32, 3>, 4> methods_before{}; // off, pause, release in each of the last four frames, newest first
+    // The AC link's stereo frames that went into a 5.1 ring, from the thread that runs the link.
+    std::atomic<u32> stereo_frames{};
+};
+#endif
+
 struct host {
     host_thread thread;
     dsp_worker dsps;
     surround_tap surround;
+#ifdef EMUSYNE_AUDIO_CAPTURE
+    frame_watch watch;
+#endif
     bool aci_apu_fed{};
     struct { i16 left{}; bool have_left{}; } aci_tap_pair;
 };

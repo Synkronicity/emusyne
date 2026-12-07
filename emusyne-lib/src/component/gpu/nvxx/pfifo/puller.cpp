@@ -52,10 +52,17 @@ bool core::ramht_lookup(u32 handle, u32 chid, u32 &instance, u32 &engine) {
 // driver's interrupt handler, the resolved instance of any object it names in HASH. The
 // handler advances GET and turns PULL0 back on.
 template<bool observed>
-void core::puller_method(u32 subchannel, u32 method, u32 parameter) {
+bool core::puller_method(u32 subchannel, u32 method, u32 parameter) {
     auto &cache = pfifo.cache;
     const u32 chid = cache.push1 & 0x1f, shift = (subchannel & 7) * 4;
-    if (chid != graphics_channel) switch_graphics_channel(chid);
+    if (chid != context_channel && !graphics_context_ready(chid)) {
+        if (method == 0x50) { // REF_CNT is the FIFO's own
+            cache.ref = parameter;
+            return true;
+        }
+        request_graphics_context(chid, subchannel, method, parameter);
+        return false;
+    }
     if (method == 0) {
         u32 instance, engine;
         if (ramht_lookup(parameter, chid, instance, engine)) {
@@ -64,24 +71,25 @@ void core::puller_method(u32 subchannel, u32 method, u32 parameter) {
             cache.hash1 = instance >> 4;
             if (!engine) {
                 software_method(subchannel, method, parameter);
-                return;
+                return true;
             }
             parameter = instance;
         }
         pgraph_method_as<observed>(subchannel, 0, parameter);
-        return;
+        return true;
     }
     if (method == 0x50) {
         cache.ref = parameter;
-        return;
+        return true;
     }
     if (method >= 0x100 && (software_bound & (1u << subchannel)) && !((cache.engine >> shift) & 0xf)) {
         u32 instance, engine;
         if (method >= 0x180 && method < 0x200 && ramht_lookup(parameter, chid, instance, engine)) cache.hash1 = instance >> 4;
         software_method(subchannel, method, parameter);
-        return;
+        return true;
     }
     pgraph_method_as<observed>(subchannel, method, parameter);
+    return true;
 }
 
 // Methods that only accumulate: ARRAY_ELEMENT16/32, an indexed draw's index list, Xbox Direct3D
@@ -90,7 +98,7 @@ u32 core::puller_burst(u32 subchannel, u32 method, bool increments, const u8 *by
     if (pgraph.notify_pending || g2d.pending) return 0;
     const auto &cache = pfifo.cache;
     const u32 engine_shift = (subchannel & 7) * 4;
-    if ((cache.push1 & 0x1f) != graphics_channel || ((software_bound & (1u << subchannel)) && !((cache.engine >> engine_shift) & 0xf))) return 0;
+    if ((cache.push1 & 0x1f) != context_channel || ((software_bound & (1u << subchannel)) && !((cache.engine >> engine_shift) & 0xf))) return 0;
     const u32 object_class = pgraph.context_cache[subchannel & 7][0] & 0xfff;
     if (!object_class || is_2d_class(object_class)) return 0;
     const auto word = [bytes](u32 i) {
@@ -170,7 +178,7 @@ bool core::pull_job_takes(u32 subchannel, u32 method, u32 word, bool counted) {
     const auto &cache = pfifo.cache;
     const u32 shift = (subchannel & 7) * 4, cls = pgraph.context_cache[subchannel & 7][0] & 0xfff;
     u32 why = 0;
-    if ((cache.push1 & 0x1f) != graphics_channel) why = 1;
+    if ((cache.push1 & 0x1f) != context_channel) why = 1;
     else if ((software_bound & (1u << subchannel)) && !((cache.engine >> shift) & 0xf)) why = 2;
     else if (pgraph.notify_pending || g2d.pending) why = 3;
     else if (!cls || is_2d_class(cls)) why = 4;
@@ -217,7 +225,7 @@ bool core::present_holds(u32 subchannel, u32 method, u32 word) {
 bool core::flip_stall_holds(u32 subchannel) {
     if (!pgraph.flip_modulo || !pgraph.flip_stalled()) return false;
     const u32 chid = pfifo.cache.push1 & 0x1f;
-    if (chid != graphics_channel) switch_graphics_channel(chid);
+    if (chid != context_channel && !graphics_context_ready(chid)) return false;
     const u32 object_class = pgraph.context_cache[subchannel & 7][0] & 0xfff;
     return object_class && !is_2d_class(object_class);
 }
@@ -229,7 +237,7 @@ bool core::renderer_holds(u32 subchannel, u32 method) {
     if (method != 0x50) {
         if (method < 0x100) return false;
         const u32 chid = cache.push1 & 0x1f, shift = (subchannel & 7) * 4;
-        if (chid != graphics_channel) switch_graphics_channel(chid);
+        if (chid != context_channel && !graphics_context_ready(chid)) return false;
         if ((software_bound & (1u << subchannel)) && !((cache.engine >> shift) & 0xf)) return false;
         const u32 object_class = pgraph.context_cache[subchannel & 7][0] & 0xfff;
         if (is_2d_class(object_class) ? !waits_for_renderer_2d(subchannel, object_class, method)
@@ -503,7 +511,7 @@ void core::pfifo_pull_with() {
 #endif
                     get = (get + 4 > limit) ? 0 : get + 4;
                     if ((method == 0x17fc || method == 0x1800 || method == 0x1808) && !observed &&
-                       !pgraph.notify_pending && !g2d.pending && (cache.push1 & 0x1f) == graphics_channel &&
+                       !pgraph.notify_pending && !g2d.pending && (cache.push1 & 0x1f) == context_channel &&
                        !(software_bound & (1u << subchannel))) {
                         const u32 object_class = pgraph.context_cache[subchannel][0] & 0xfff;
                         if (object_class && !is_2d_class(object_class)) {
@@ -514,7 +522,7 @@ void core::pfifo_pull_with() {
                             goto consumed;
                         }
                     }
-                    puller_method<observed>(subchannel, method, word);
+                    if (!puller_method<observed>(subchannel, method, word)) return; // not taken: CONTEXT_SWITCH raised
                     consumed:
                     ++cache.dcount;
                     if (increments) cache.dma_state = (cache.dma_state & ~0x1ffcu) | ((method + 4) & 0x1ffcu);

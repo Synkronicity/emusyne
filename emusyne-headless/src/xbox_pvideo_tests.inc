@@ -66,7 +66,7 @@ template<class Check> bool gpu_video_tests(Check check) {
         if(!check(w1 && s1 && w2 && s2))return false;
     }
     gpu.pvideo.pending=0x11;gpu.set_engines(gpu.engines&~regs::engine_video);
-    if(!check(!read(0x88) && !write(0x88,3) && !gpu.pvideo.pending && !gpu.pvideo.buffers[0].configured && gpu.pcrtc.start==0x07ffffff))return false;
+    if(!check(read(0x88) && value==0 && !write(0x88,3) && !gpu.pvideo.pending && !gpu.pvideo.buffers[0].configured && gpu.pcrtc.start==0x07ffffff))return false;
     gpu.set_engines(regs::engine_mask);if(!check(read(0x88) && value==0 && !read(0x910)))return false;
     write(0x88,0xff);gpu.reset();
     return check(read(0x88) && value==0 && !gpu.pcrtc.start && !gpu.pcrtc.raster && !gpu.irq());

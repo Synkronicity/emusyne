@@ -69,7 +69,7 @@ struct run_state {
     // Key folding is exact in this chain (machine::fold_keys, asked at its entry in real mode).
     bool fold{};
     // Where a fault at a window access leaves the chain for (no signal mask is saved).
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
     jmp_buf jump{};
 #else
     sigjmp_buf jump{};

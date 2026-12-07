@@ -6,6 +6,7 @@
 #include "helpers/test_env.h"
 #include "helpers/work_pool.h"
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -247,6 +248,7 @@ u64 dsp_setup_ticks() {
 }
 
 struct scratch_reader { core &board; DSP56300::core &dsp; };
+bool read_scratch(void *opaque, u32 offset, u8 *out, u32 size);
 // DirectSound's mailbox, six words at scratch byte 800h that the GP reads every frame: the driver
 // writes a command into word 4: load so many words, word 3, from the scratch offset in word 2; and
 // waits for the GP to write the block back with word 4 cleared.
@@ -271,6 +273,28 @@ void answer_gp_mailbox(core &board) {
     u32 command;
     std::memcpy(&command, board.ram_data() + address, 4);
     if (!command) return;
+    scratch_reader reader{board, board.apu.gp};
+    std::array<u8, 6 * 4> header_bytes{};
+    if (read_scratch(&reader, 0x800, header_bytes.data(), static_cast<u32>(header_bytes.size()))) {
+        std::array<u32, 6> words{};
+        std::memcpy(words.data(), header_bytes.data(), sizeof(words));
+        const u32 dsp_addr = words[1];
+        const u32 scratch_off = words[2];
+        const u32 count = words[3];
+        const u32 cmd = words[4];
+        auto &x = board.apu.gp.x;
+        if (cmd != 0 && dsp_addr < x.size() && count > 0 && count <= 0x100 &&
+            dsp_addr + count <= x.size() && (scratch_off & 3u) == 0) {
+            std::array<u8, 0x100 * 4> payload{};
+            if (read_scratch(&reader, scratch_off, payload.data(), count * 4)) {
+                for (u32 i = 0; i < count; ++i) {
+                    u32 w = 0;
+                    std::memcpy(&w, payload.data() + i * 4, 4);
+                    x[dsp_addr + i] = w & 0x00ffffffu;
+                }
+            }
+        }
+    }
     ++gp_mailbox_answers;
     const u32 zero = 0;
     board.apu_store(address, &zero, 4);
@@ -433,6 +457,9 @@ bool core::run_dsps(u64 end) {
 
 // The GP's frame starts, and the EP's every eighth: the one whose frame it is sees FRAME and leaves its wait.
 void core::start_dsp_frame(u64 end, bool ep_frame) {
+#ifdef EMUSYNE_AUDIO_CAPTURE
+    watch_dsp_frame(ep_frame);
+#endif
     for (auto *dsp : {&apu.gp, &apu.ep}) {
         if (dsp->reset_control != 3 || (dsp != &apu.gp && !ep_frame)) continue;
         dsp->cpu.peripheral_status |= 2;
@@ -483,28 +510,44 @@ void core::advance_apu_work(u64 now) {
                         ~walk_mark() { on.store(false, std::memory_order_release); }
                     } walking(apu_host.thread.walking);
                     const u32 method_mode = __atomic_load_n(&apu.front_end.control, __ATOMIC_SEQ_CST) & APU::reg::fe_method_mode;
-                    rendering = frame && (method_mode == 0 || method_mode == APU::reg::fe_trapped);
+                    const bool voices_free = method_mode == 0 || method_mode == APU::reg::fe_trapped;
+                    rendering = frame && voices_free;
+                    const auto render = [&] {
+                        const jsm::stall::scope timed("voice frame");
+                        if (!process_voice_frame()) return false;
+                        // A trapped idle voice latches the front-end event.
+                        apu_irq_changed();
+                        if (dsps_off) mix_without_dsps(true);
+                        return true;
+                    };
+                    // The voices a hold kept from the frame's start render once the driver lets them go: the next
+                    // frame's start still gets them.
+                    if (apu.voice_render_owed && voices_free) {
+                        apu.voice_render_owed = false;
+#ifdef EMUSYNE_AUDIO_CAPTURE
+                        watch_owed_render(frame);
+#endif
+                        if (!render()) return;
+                    }
+                    // The GP gets the frame the voices rendered the frame before, a frame behind, held or not.
                     if (frame && worker) {
                         post_dsp_frame(end, ep_frame, rendering);
                         posted = true;
                     }
+#ifdef EMUSYNE_AUDIO_CAPTURE
+                    if (frame && !worker) {
+                        apu_host.watch.mixed_now = apu.voice_output_ready;
+                        watch_voice_mix(apu_host.watch.frame, apu_host.watch.mixed_now, rendering);
+                    }
+#endif
+                    if (frame && !worker) publish_voice_frame();
                     if (rendering) {
-                        // The GP gets the frame the voices rendered the frame before, a frame behind.
-                        if (!worker) publish_voice_frame();
-                        bool rendered;
-                        {
-                            const jsm::stall::scope timed("voice frame");
-                            rendered = process_voice_frame();
-                        }
-                        if (!rendered) return;
-                        // A trapped idle voice latches the front-end event.
-                        apu_irq_changed();
+                        if (!render()) return;
+                    } else if (frame) {
+                        apu.voice_render_owed = true;
                     }
                 }
-                if (frame && dsps_off) {
-                    mix_without_dsps(rendering);
-                    if (apu.gp.reset_control == 3 && !apu.gp.cpu.booted) answer_gp_mailbox(*this);
-                }
+                if (frame && dsps_off && apu.gp.reset_control == 3 && !apu.gp.cpu.booted) answer_gp_mailbox(*this);
                 if (frame && !worker) {
                     start_dsp_frame(end, ep_frame);
                     std::array<dsp_slice, 2> starting{};

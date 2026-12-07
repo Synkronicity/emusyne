@@ -23,9 +23,13 @@
 #include "emusyne_build_config.h"
 #include "render/vk_context.h"
 #include "gamepad_input.h"
+#include "input_layers.h"
 #include "helpers/hardware_catalog.h"
 #include "helpers/hardware_configuration.h"
 #include "helpers/sys_interface.h"
+#include "app_trace.h"
+#include "audio_ui_strings.h"
+#include "audio_signal_diagram.h"
 
 namespace {
 
@@ -1041,6 +1045,23 @@ void console_ui::choose_bios_folder(imgui_emusyne_app &app, jsm::systems system)
     bios_recheck = true;
 }
 
+void console_ui::choose_bios_file(imgui_emusyne_app &app, jsm::systems system, int index) {
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+    const std::vector<BIOSCheckResult> &files = bios_files(app, system);
+    if (!mode || !mode->firmware || index < 0 || index >= static_cast<int>(files.size())) return;
+    const firmware_file_description &file = *files[static_cast<size_t>(index)].file;
+    const std::string slug(mode->firmware->directory_id);
+    const std::string own = app.settings.get_bios_file(slug.c_str(), file.filename);
+    const std::string start = own.empty() ? bios_get_dir(system, app.settings) + "/" : own;
+    const std::string title = std::string(AppSettings::sys_to_label(system)) + " - " + std::string(file.filename);
+    const char *picked = tinyfd_openFileDialog(title.c_str(), start.c_str(), 0, nullptr, nullptr, 0);
+    if (!picked || !picked[0]) return;
+    const firmware_file_location where = bios_file_location(file, picked);
+    app.settings.set_bios_file(slug.c_str(), file.filename, where.path.c_str(), where.member.c_str());
+    bios_results_system = -1;
+    bios_recheck = true;
+}
+
 void console_ui::find_bios() {
     if (bios_scan.active()) return;
     const char *root = tinyfd_selectFolderDialog("Find BIOS files in a folder and the folders in it", "");
@@ -1094,8 +1115,16 @@ void console_ui::render_bios_warning(imgui_emusyne_app &app) {
     y += text_size(18 * s, where.c_str(), wrap).y + 18 * s;
     const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
     const std::vector<BIOSCheckResult> &files = bios_files(app, system);
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    int file_clicked = -1, file_wanted = -1;
     for (size_t i = 0; i < files.size(); ++i) {
         if (y > b.y - 110 * s) break;
+        if (file_wanted < 0 && files[i].status != bios_status::ok && !(files[i].file->optional && files[i].status == bios_status::missing))
+            file_wanted = static_cast<int>(i);
+        if (!first && mouse.x >= x && mouse.x < x + wrap && mouse.y >= y - 4 * s && mouse.y < y + 26 * s) {
+            dl->AddRectFilled({x - 10 * s, y - 4 * s}, {x + wrap, y + 26 * s}, COL_PANEL_FOCUS, 8 * s);
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) file_clicked = static_cast<int>(i);
+        }
         const settings_row row{settings_row::bios_file, std::string(files[i].file->filename), "", static_cast<int>(i)};
         unsigned int color = COL_DIM;
         const std::string state = bios_row_value(app, row, mode, color);
@@ -1110,11 +1139,13 @@ void console_ui::render_bios_warning(imgui_emusyne_app &app) {
         text(dl, 18 * s, {x, b.y - 92 * s}, COL_TEXT, toast.c_str());
     }
     const int clicked = clickable_hints(dl, {x, b.y - 50 * s}, s,
-        {{"A", "Choose the BIOS folder"}, {"Y", "Find BIOS files"}, {"B", "Close"}}, !first);
+        {{"A", "Choose the BIOS folder"}, {"X", "Choose a file"}, {"Y", "Find BIOS files"}, {"B", "Close"}}, !first);
     if (first) return;
-    if (nav.accept || clicked == 0) choose_bios_folder(app, system);
-    else if (nav.alt2 || clicked == 1) find_bios();
-    else if (nav.back || clicked == 2) {
+    if (file_clicked >= 0) choose_bios_file(app, system, file_clicked);
+    else if (nav.accept || clicked == 0) choose_bios_folder(app, system);
+    else if (nav.alt || clicked == 1) choose_bios_file(app, system, file_wanted >= 0 ? file_wanted : 0);
+    else if (nav.alt2 || clicked == 2) find_bios();
+    else if (nav.back || clicked == 3) {
         app.show_bios_warning = false;
         app.bios_resume = {};
         bios_panel_shown = false;
@@ -1220,6 +1251,73 @@ void console_ui::render_xbox_disk_choice(imgui_emusyne_app &app) {
     if (app.xbox_disk_choice.open) return;
     if (answer == answer_t::cancel) quit_game(app);
     else if (change && answer == answer_t::new_or_keep && !menu_open) resume_pending = true;
+}
+
+void console_ui::render_surround_question(imgui_emusyne_app &app) {
+    if (!app.surround_question_open) { surround_panel_shown = false; return; }
+    const audio_ui_strings &astr = get_audio_ui_strings();
+    const char *answers[2] = {astr.surround_question_yes, astr.surround_question_no};
+    const nav_input nav = read_nav();
+    const bool first = !surround_panel_shown;
+    if (first) surround_focus = app.surround_question_yes ? 0 : 1;
+    surround_panel_shown = true;
+    if (!first && (nav.up || nav.down)) surround_focus = 1 - surround_focus;
+
+    const ImGuiViewport *vp = ImGui::GetMainViewport();
+    const float s = std::max(0.5f, vp->Size.y / DESIGN_HEIGHT);
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    dl->AddRectFilled(vp->Pos, {vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y}, rgba(0, 0, 0, 170));
+    const float w = std::min(820 * s, vp->Size.x - 32 * s), h = std::min(460 * s, vp->Size.y - 32 * s);
+    const ImVec2 a{vp->Pos.x + (vp->Size.x - w) * 0.5f, vp->Pos.y + (vp->Size.y - h) * 0.5f}, b{a.x + w, a.y + h};
+    dl->AddRectFilled(a, b, rgba(14, 16, 20, 250), 14 * s);
+    const float x = a.x + 32 * s, wrap = w - 64 * s;
+    text(dl, 28 * s, {x, a.y + 28 * s}, COL_TEXT, astr.surround_question_title);
+    float y = a.y + 78 * s;
+    text(dl, 19 * s, {x, y}, COL_DIM, astr.surround_question_text, wrap);
+    y += text_size(19 * s, astr.surround_question_text, wrap).y + 18 * s;
+    const ImU32 accent = scaled(family_color("xbox"), 1.0f);
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const bool click = !first && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    bool chosen = !first && nav.accept;
+    const float row_h = 50 * s;
+    for (int i = 0; i < 2; ++i, y += row_h) {
+        const ImVec2 ra{a.x + 16 * s, y}, rb{b.x - 16 * s, y + row_h - 6 * s};
+        if (click && mouse.x >= ra.x && mouse.x < rb.x && mouse.y >= ra.y && mouse.y < rb.y) {
+            chosen = true;
+            surround_focus = i;
+        }
+        const bool focused = i == surround_focus;
+        if (focused) {
+            dl->AddRectFilled(ra, rb, COL_PANEL_FOCUS, 8 * s);
+            dl->AddRectFilled(ra, {ra.x + 5 * s, rb.y}, accent, 8 * s, ImDrawFlags_RoundCornersLeft);
+        }
+        text(dl, 22 * s, {ra.x + 22 * s, ra.y + (rb.y - ra.y - 22 * s) * 0.5f}, focused ? COL_TEXT : COL_DIM,
+             answers[i]);
+    }
+    const int clicked = clickable_hints(dl, {x, b.y - 50 * s}, s,
+                                        {{"A", "Choose"}, {"X", astr.surround_question_advanced}, {"B", "Skip"}}, !first);
+    if (first) return;
+    // Skipped: the default stays, and the question is not asked again.
+    if (chosen || clicked == 0) app.answer_surround_question(surround_focus == 0 ? 1 : 0);
+    else if (nav.alt || clicked == 1) app.answer_surround_question(surround_focus == 0 ? 1 : 0, false);
+    else if (nav.back || clicked == 2) app.answer_surround_question(-1);
+}
+
+void console_ui::open_audio_advanced(imgui_emusyne_app &app) {
+    audio_advanced_open = true;
+    settings_focus = 0;
+    list_scroll = 0;
+    if (!app.fsys || !app.fsys->machine) {
+        current = screen::audio_settings;
+        return;
+    }
+    // A loaded game: its menu's Audio page; leaving the menu starts the game.
+    menu_open = true;
+    audio_back = 0;
+    menu_page = 7;
+    menu_focus = 0;
+    resume_on_close = true;
+    resume_pending = false;
 }
 
 // ── Game saves (the Xbox's) ─────────────────────────────────────────────────────────────────────
@@ -1629,6 +1727,7 @@ void console_ui::launch(imgui_emusyne_app &app, const game_entry &game) {
             computer_asked = f;
             return;
         }
+    app_trace::mark("the menu launches %s", game.path.c_str());
     // An Xbox hard disk keeps no bundle: it starts as a disk does.
     if (game.machine && is_machine(std::filesystem::path(game.path).extension().string()))
         app.load_machine_bundle(game.path.c_str());
@@ -1703,6 +1802,21 @@ static bool listed_option(const jsm_core_option &opt, bool live) {
     return true;
 }
 
+static bool is_xbox_audio_choice_available(const jsm_core_option &opt, int idx,
+                                           const AppSettings &settings, const char *core_key) {
+    if (!opt.key[0] || idx < 0 || idx >= opt.num_choices) return true;
+    const i32 val = opt.choices[idx].value;
+    if (std::strcmp(opt.key, "headphones_spatial") == 0) {
+        if (val == 2) return resolve_xbox_audio_route(settings, core_key).os_spatial_available;
+        if (val == 3) return resolve_xbox_audio_route(settings, core_key).discrete_51_available;
+    } else if (std::strcmp(opt.key, "speakers_layout") == 0) {
+        if (val == 2) return resolve_xbox_audio_route(settings, core_key).speakers_51_available;
+    } else if (std::strcmp(opt.key, "headphones_downmix") == 0 || std::strcmp(opt.key, "speakers_downmix") == 0) {
+        if (val == xbox_audio_route::downmix_os) return resolve_xbox_audio_route(settings, core_key).os_spatial_available;
+    }
+    return true;
+}
+
 static bool option_available(imgui_emusyne_app &app, const jsm_core_option &opt);
 
 // The sticks a running game's own settings cover (AppSettings' input_game sections, the first controller's):
@@ -1732,9 +1846,9 @@ static void add_voice_rows(imgui_emusyne_app &app, std::vector<console_ui::setti
     }
     const auto heading = [](const row_t &r) { return r.kind == row_t::heading; };
     auto at = std::find_if(rows.begin(), rows.end(),
-                           [](const row_t &r) { return r.kind == row_t::heading && r.label == "Audio"; });
+                           [](const row_t &r) { return r.kind == row_t::heading && r.label == "Microphone"; });
     if (at == rows.end()) {
-        rows.push_back({row_t::heading, "Audio"});
+        rows.push_back({row_t::heading, "Microphone"});
         at = rows.end();
     } else {
         at = std::find_if(std::next(at), rows.end(), heading);
@@ -1755,14 +1869,29 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
                                                                 const std::vector<jsm_core_option> *options,
                                                                 const char *core_key) const {
     std::vector<settings_row> rows;
+    const char *xbox_ck = AppSettings::sys_to_core_key(jsm::systems::XBOX);
+    const bool is_xbox_core = (core_key && xbox_ck && std::strcmp(core_key, xbox_ck) == 0);
     const auto add_options = [&](bool developer) {
         if (!options) return;
         std::string_view category{"\x01"};
+        bool advanced_emitted = false;
         for (const jsm_core_option &opt : *options) {
-            // What this computer cannot do is not offered (AirPods head tracking off a Mac).
-            if (!listed_option(opt, settings_live) || developer_option(opt) != developer || !option_available(app, opt)) continue;
+            // What this computer cannot do is not offered (AirPods head tracking off a Mac), and
+            // conditional Xbox audio options follow the resolved endpoint and sub-mode.
+            if (!listed_option(opt, settings_live) || developer_option(opt) != developer ||
+                !option_available(app, opt) || !xbox_audio_option_visible(opt.key, app.settings, core_key))
+                continue;
+            if (is_xbox_core && is_xbox_audio_managed_option(opt))
+                continue;
             const std::string_view next = opt.description ? opt.description->category : std::string_view{};
-            if (next != category) {
+            if (next == "Advanced") {
+                if (!advanced_emitted) {
+                    advanced_emitted = true;
+                    rows.push_back({settings_row::heading, "Advanced"});
+                    rows.push_back({settings_row::advanced_toggle, "Advanced options"});
+                }
+                if (!advanced_options_open) continue;
+            } else if (next != category) {
                 category = next;
                 rows.push_back({settings_row::heading, developer ? "Developer" : next.empty() ? "Options" : std::string(next)});
             }
@@ -1792,7 +1921,6 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
             rows.push_back({settings_row::games_folder_add, folders.empty() ? "Choose a games folder…" : "Add a games folder…"});
         }
         add_options(false);
-        if (family && voice_audio::family_takes_voice(*family)) add_voice_rows(app, rows);
         if (family && std::string_view(family->id.value) == "xbox") {
             rows.push_back({settings_row::heading, "Saves"});
             rows.push_back({settings_row::xbox_saves, "Game saves"});
@@ -1810,8 +1938,45 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
             }
         }
         rows.push_back({settings_row::heading, ""});
+        rows.push_back({settings_row::audio, get_audio_ui_strings().page_title});
         rows.push_back({settings_row::controllers, "Controllers"});
         rows.push_back({settings_row::other_settings, "Other settings"});
+    } else if (page == settings_page::audio) {
+        const audio_ui_strings &astr = get_audio_ui_strings();
+        if (is_xbox_core && is_xbox_audio_core_available(app.settings)) {
+            rows.push_back({settings_row::heading, astr.presets_section});
+            rows.push_back({settings_row::audio_preset, "Audio preset"});
+            rows.push_back({settings_row::audio_reset, astr.reset_defaults});
+            if (options) {
+                std::vector<const jsm_core_option *> xbox_audio_opts;
+                std::vector<const jsm_core_option *> adv_audio_opts;
+                for (const jsm_core_option &opt : *options) {
+                    if (!listed_option(opt, settings_live) || developer_option(opt) ||
+                        !option_available(app, opt) || !is_xbox_audio_managed_option(opt) ||
+                        !xbox_audio_option_visible(opt.key, app.settings, core_key))
+                        continue;
+                    if (is_xbox_audio_advanced_key(opt.key)) adv_audio_opts.push_back(&opt);
+                    else xbox_audio_opts.push_back(&opt);
+                }
+                if (!xbox_audio_opts.empty()) {
+                    rows.push_back({settings_row::heading, astr.xbox_audio_section});
+                    for (const jsm_core_option *opt : xbox_audio_opts)
+                        rows.push_back({settings_row::option, opt->label, opt->key});
+                }
+                if (!adv_audio_opts.empty()) {
+                    rows.push_back({settings_row::heading, astr.advanced_section});
+                    rows.push_back({settings_row::advanced_toggle, astr.advanced_toggle_label});
+                    if (audio_advanced_open) {
+                        for (const jsm_core_option *opt : adv_audio_opts)
+                            rows.push_back({settings_row::option, opt->label, opt->key});
+                    }
+                }
+            }
+        }
+        rows.push_back({settings_row::heading, astr.host_output_section});
+        rows.push_back({settings_row::audio_rate, astr.output_sample_rate});
+        rows.push_back({settings_row::audio_ramp, astr.startup_ramp});
+        if (family && voice_audio::family_takes_voice(*family)) add_voice_rows(app, rows);
     } else if (page == settings_page::other) {
         rows.push_back({settings_row::heading, "Emulator"});
         // The systems offered: a build of one has none to choose, and they wait while a game runs.
@@ -1853,6 +2018,39 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
             }
             rows.push_back({settings_row::system, gui_family_list_label(*f), std::string(f->id.value)});
         }
+    } else if (page == settings_page::mapping_all) {
+        rows.push_back({settings_row::heading, "On a controller"});
+        for (int i = 0; i < input_layers::pad_place_count; ++i)
+            rows.push_back({settings_row::map_generic_pad, input_layers::pad_places[i].label, "", i});
+        rows.push_back({settings_row::heading, "On the keyboard"});
+        for (int i = 0; i < input_layers::key_place_count; ++i)
+            rows.push_back({settings_row::map_generic_key, input_layers::key_places[i].label, "", i});
+        rows.push_back({settings_row::heading, ""});
+        rows.push_back({settings_row::map_reset, "Reset all", "generic"});
+    } else if (page == settings_page::mapping_type) {
+        const std::vector<const device_type_description *> types = input_layers::controller_types(core_key);
+        const device_type_description *type = nullptr;
+        for (const device_type_description *t : types)
+            if (t->id.value == mapping_type_id) type = t;
+        const device_interface_description *interface = type ? input_layers::controller_interface(*type) : nullptr;
+        if (!interface) {
+            rows.push_back({settings_row::note, "This system has no controller to map"});
+            return rows;
+        }
+        if (types.size() > 1) {
+            rows.push_back({settings_row::heading, "Controller"});
+            rows.push_back({settings_row::map_type_choice, "Controller"});
+        }
+        rows.push_back({settings_row::heading, "On a controller"});
+        for (const hid_control_description &control : interface->controls)
+            if (input_layers::mappable(control))
+                rows.push_back({settings_row::map_type_pad, std::string(control.label), std::string(control.id.value)});
+        rows.push_back({settings_row::heading, "On the keyboard"});
+        for (const hid_control_description &control : interface->controls)
+            if (input_layers::mappable(control))
+                rows.push_back({settings_row::map_type_key, std::string(control.label), std::string(control.id.value)});
+        rows.push_back({settings_row::heading, ""});
+        rows.push_back({settings_row::map_reset, "Reset all", "type"});
     } else {
         rows.push_back({settings_row::heading, "Controllers"});
         if (!gp::count()) rows.push_back({settings_row::note, "No controller connected"});
@@ -1862,6 +2060,13 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
                             "", pad});
         }
         rows.push_back({settings_row::keyboard_player, "Keyboard"});
+        // Which host input each button takes: the user's own controller and keys for every system, and one
+        // controller type's own.
+        rows.push_back({settings_row::heading, "Button mapping"});
+        rows.push_back({settings_row::mapping_all, "All systems"});
+        if (const std::string type_id = default_mapping_type(app, core_key); !type_id.empty())
+            if (const device_type_description *type = get_hardware_catalog().find_device_type({type_id}))
+                rows.push_back({settings_row::mapping_type, std::string(type->label)});
         rows.push_back({settings_row::heading, "Every game"});
         rows.push_back({settings_row::stick_dpad, "Left stick as D-pad"});
         // A Steam Deck's own controller: its rumble as Steam plays it, or as two simulated motors (gp::set_deck_rumble).
@@ -1878,6 +2083,141 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
         }
     }
     return rows;
+}
+
+// The controller type player 1 has in the running game of the system `core_key` names, empty without one.
+static std::string live_controller_type(imgui_emusyne_app &app, const char *core_key) {
+    full_system *fsys = app.fsys;
+    if (!core_key || !fsys || !fsys->sys || !fsys->machine || !fsys->machine->devices || !fsys->io.controller1.vec)
+        return {};
+    const char *running = AppSettings::sys_to_core_key(fsys->sys->kind);
+    if (!running || std::strcmp(running, core_key) != 0) return {};
+    const device_interface_instance *interface =
+        fsys->machine->devices->find_interface(HID_CONTROLLER, &fsys->io.controller1.get());
+    const device_instance *owner = interface ? fsys->machine->devices->find_device(interface->owner_id) : nullptr;
+    return owner && owner->type ? std::string(owner->type->id.value) : std::string();
+}
+
+std::string console_ui::default_mapping_type(imgui_emusyne_app &app, const char *core_key) const {
+    const std::vector<const device_type_description *> types = input_layers::controller_types(core_key);
+    if (types.empty()) return {};
+    const auto offered = [&](std::string_view id) {
+        return std::any_of(types.begin(), types.end(), [&](const device_type_description *t) { return t->id.value == id; });
+    };
+    if (const std::string live = live_controller_type(app, core_key); !live.empty() && offered(live)) return live;
+    if (const std::string last = app.settings.get_port_type(core_key, 1); !last.empty() && offered(last)) return last;
+    return std::string(types.front()->id.value);
+}
+
+jsm::systems console_ui::mapping_system(imgui_emusyne_app &app) const {
+    if (settings_live && app.fsys && app.fsys->sys) return app.fsys->sys->kind;
+    if (const core_mode_description *mode = family ? model(app, *family) : nullptr) return mode->system;
+    return jsm::systems::NES;
+}
+
+// The control a "this controller" mapping row names.
+static const hid_control_description *mapping_control(std::string_view type_id, std::string_view control_id) {
+    const device_type_description *type = get_hardware_catalog().find_device_type({type_id});
+    const device_interface_description *interface = type ? input_layers::controller_interface(*type) : nullptr;
+    if (!interface) return nullptr;
+    for (const hid_control_description &control : interface->controls)
+        if (control.id.value == control_id) return &control;
+    return nullptr;
+}
+
+console_ui::mapping_state console_ui::mapping_row_state(imgui_emusyne_app &app, const settings_row &row,
+                                                         const char *core_key) const {
+    using input_layers::source;
+    mapping_state state;
+    switch (row.kind) {
+    case settings_row::map_generic_pad: case settings_row::map_generic_key: {
+        const bool pad = row.kind == settings_row::map_generic_pad;
+        const input_layers::place_binding p = input_layers::generic_place(app.settings, pad, row.index);
+        state.set_here = p.set;
+        state.value = p.set || p.swapped ? input_layers::binding_name(p.binding)
+                    : pad ? input_layers::pad_places[row.index].label : input_layers::key_places[row.index].label;
+        state.from = input_layers::source_label(p.set ? source::all_systems : source::built_in, p.swapped,
+                                                !p.binding.is_none());
+        break;
+    }
+    case settings_row::map_type_pad: case settings_row::map_type_key: {
+        const hid_control_description *control = mapping_control(mapping_type_id, row.key);
+        if (!control || !core_key) break;
+        const bool pad = row.kind == settings_row::map_type_pad;
+        const input_layers::resolved r =
+            input_layers::resolve(app.settings, core_key, mapping_system(app), 1, mapping_type_id, *control);
+        const source from = pad ? r.pad_from : r.key_from;
+        const Binding &b = pad ? r.pad : r.key;
+        if (!b.is_none()) state.value = input_layers::binding_name(b);
+        else if (pad && r.trigger_axis >= 0)
+            state.value = input_layers::pad_places[input_layers::pad_place_for_axis(r.trigger_axis)].label;
+        else state.value = "None";
+        const bool swapped = pad ? r.pad_swapped : r.key_swapped;
+        state.from = from == source::player ? "Player 1"
+                   : input_layers::source_label(from, swapped, !b.is_none() || (pad && r.trigger_axis >= 0));
+        state.set_here = from == source::controller || from == source::player;
+        break;
+    }
+    case settings_row::map_type_choice:
+        if (const device_type_description *type = get_hardware_catalog().find_device_type({mapping_type_id}))
+            state.value = std::string(type->label);
+        break;
+    default: break;
+    }
+    return state;
+}
+
+void console_ui::set_mapping(imgui_emusyne_app &app, const settings_row &row, const char *core_key, const Binding &b) {
+    switch (row.kind) {
+    case settings_row::map_generic_pad: case settings_row::map_generic_key:
+        input_layers::set_generic(app.settings, row.kind == settings_row::map_generic_pad, row.index, b);
+        break;
+    case settings_row::map_type_pad: case settings_row::map_type_key: {
+        const hid_control_description *control = mapping_control(mapping_type_id, row.key);
+        if (!control || !core_key) break;
+        const bool pad = row.kind == settings_row::map_type_pad;
+        app.settings.set_type_binding(mapping_type_id, control->id.value, pad, b);
+        // It takes the place of the players' own bindings for this button on this system.
+        input_layers::clear_player_bindings(app.settings, core_key, mapping_type_id, *control, pad);
+        break;
+    }
+    default: break;
+    }
+}
+
+void console_ui::clear_mapping(imgui_emusyne_app &app, const settings_row &row, const char *core_key) {
+    using input_layers::source;
+    bool cleared = false;
+    switch (row.kind) {
+    case settings_row::map_generic_pad:
+        cleared = !app.settings.get_generic_pad(row.index).is_none();
+        if (cleared) app.settings.clear_generic_pad(row.index);
+        break;
+    case settings_row::map_generic_key:
+        cleared = !app.settings.get_generic_key(row.index).is_none();
+        if (cleared) app.settings.clear_generic_key(row.index);
+        break;
+    case settings_row::map_type_pad: case settings_row::map_type_key: {
+        const hid_control_description *control = mapping_control(mapping_type_id, row.key);
+        if (!control || !core_key) break;
+        const bool pad = row.kind == settings_row::map_type_pad;
+        const input_layers::resolved r =
+            input_layers::resolve(app.settings, core_key, mapping_system(app), 1, mapping_type_id, *control);
+        const source from = pad ? r.pad_from : r.key_from;
+        if (from == source::player) {
+            input_layers::clear_player_bindings(app.settings, core_key, mapping_type_id, *control, pad);
+            cleared = true;
+        } else if (from == source::controller) {
+            app.settings.clear_type_binding(mapping_type_id, control->id.value, pad);
+            cleared = true;
+        }
+        break;
+    }
+    default: break;
+    }
+    const mapping_state now = mapping_row_state(app, row, core_key);
+    show_toast(row.label + (!cleared ? std::string(": nothing set here")
+                            : ": " + now.value + (now.from.empty() ? std::string() : " (" + now.from + ")")));
 }
 
 static jsm_core_option *find_option(std::vector<jsm_core_option> *options, const std::string &key) {
@@ -1960,14 +2300,87 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
             if (opt->consumer == COC_core) app.fsys->sys->option_changed(opt->key, opt->value);
             return;
         }
+        const i32 prev_value = opt->value;
         if (opt->kind == jsm_core_option::OPTION_BOOL) opt->value = opt->value ? 0 : 1;
         else if (opt->num_choices > 0) {
             const int n = opt->num_choices;
-            opt->value = opt->choices[((opt->choice_index() + (step ? step : 1)) % n + n) % n].value;
+            const int delta = step ? step : 1;
+            int idx = opt->choice_index();
+            for (int probe = 0; probe < n; ++probe) {
+                idx = ((idx + delta) % n + n) % n;
+                if (is_xbox_audio_choice_available(*opt, idx, app.settings, core_key)) break;
+            }
+            opt->value = opt->choices[idx].value;
         }
-        if (!opt->runtime_only) app.settings.set_core_option(core_key, opt->key, opt->value);
-        if (live && opt->consumer == COC_core && !opt->construct_only) app.fsys->sys->option_changed(opt->key, opt->value);
-        else if (live && opt->construct_only) show_toast("Takes effect the next time the game starts");
+        if (!opt->runtime_only) {
+            app.settings.set_core_option(core_key, opt->key, opt->value);
+            if (opt->value != prev_value)
+                sync_xbox_audio_option_change(app.settings, core_key, opt->key, opt->value,
+                                              live ? app.fsys->sys : nullptr);
+        }
+        const u32 active_ch = live ? app.fsys->active_audio_ring_channels : 0;
+        const bool is_live_audio = xbox_audio_option_live(opt->key, app.settings, core_key, active_ch);
+        if (live && opt->consumer == COC_core && !opt->construct_only && is_live_audio)
+            app.fsys->sys->option_changed(opt->key, opt->value);
+        else if (live && (opt->construct_only || !is_live_audio))
+            show_toast("Takes effect the next time the game starts");
+        if (live && is_live_audio &&
+            (xbox_audio_route_key(opt->key) || std::strcmp(opt->key, "head_tracking") == 0))
+            app.fsys->apply_live_xbox_audio(app.settings);
+        break;
+    }
+    case settings_row::advanced_toggle: {
+        const bool in_audio = settings_live ? (menu_page == 7) : (current == screen::audio_settings);
+        if (in_audio) audio_advanced_open = !audio_advanced_open;
+        else advanced_options_open = !advanced_options_open;
+        break;
+    }
+    case settings_row::audio:
+        if (step) return;
+        if (settings_live) { audio_back = menu_page; menu_page = 7; }
+        else current = screen::audio_settings;
+        settings_focus = 0;
+        list_scroll = 0;
+        break;
+    case settings_row::audio_preset: {
+        const audio_ui_strings &astr = get_audio_ui_strings();
+        const int cur = detect_xbox_audio_preset(app.settings, app.fsys);
+        const int n = static_cast<int>(astr.preset_names.size());
+        const int delta = step ? step : 1;
+        const int next = cur < 0 ? (delta < 0 ? n - 1 : 0) : ((cur + delta) % n + n) % n;
+        const audio_preset_result res = apply_xbox_audio_preset(app.settings, app.fsys, next);
+        if (res.applied) show_toast(res.restart_required ? astr.status_restart_eeprom : astr.status_preset_applied);
+        break;
+    }
+    case settings_row::audio_reset: {
+        if (step) return;
+        const audio_ui_strings &astr = get_audio_ui_strings();
+        const audio_preset_result res = reset_xbox_audio_defaults(app.settings, app.fsys);
+        if (res.applied) show_toast(res.restart_required ? astr.status_restart_eeprom : astr.status_defaults_restored);
+        break;
+    }
+    case settings_row::audio_rate: {
+        const std::vector<u32> &rates = host_audio_rates(app.fsys);
+        const u32 cur = app.settings.get_audio_output_rate();
+        const int count = static_cast<int>(rates.size()) + 1;
+        int idx = 0;
+        if (cur != 0) {
+            for (size_t i = 0; i < rates.size(); ++i) {
+                if (rates[i] == cur) { idx = static_cast<int>(i) + 1; break; }
+            }
+        }
+        const int delta = step ? step : 1;
+        const int next = ((idx + delta) % count + count) % count;
+        const u32 new_rate = next == 0 ? 0u : rates[static_cast<size_t>(next - 1)];
+        app.settings.set_audio_output_rate(new_rate);
+        if (app.fsys && app.fsys->sys && new_rate != 0)
+            show_toast("Takes effect the next time the game starts");
+        break;
+    }
+    case settings_row::audio_ramp: {
+        const int cur = std::clamp(app.settings.get_audio_prime_padding(), 0, 3);
+        const int delta = step ? step : 1;
+        app.settings.set_audio_prime_padding(((cur + delta) % 4 + 4) % 4);
         break;
     }
     case settings_row::fast_forward: {
@@ -1988,6 +2401,51 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         else current = screen::controllers;
         settings_focus = 0;
         list_scroll = 0;
+        break;
+    case settings_row::mapping_all: case settings_row::mapping_type:
+        if (step) return;
+        if (row.kind == settings_row::mapping_type) mapping_type_id = default_mapping_type(app, core_key);
+        if (settings_live) menu_page = row.kind == settings_row::mapping_all ? 5 : 6;
+        else current = row.kind == settings_row::mapping_all ? screen::mapping_all : screen::mapping_type;
+        settings_focus = 0;
+        list_scroll = 0;
+        break;
+    case settings_row::map_type_choice: {
+        const std::vector<const device_type_description *> types = input_layers::controller_types(core_key);
+        if (types.empty()) return;
+        size_t at = 0;
+        for (size_t i = 0; i < types.size(); ++i)
+            if (types[i]->id.value == mapping_type_id) at = i;
+        const auto n = static_cast<std::ptrdiff_t>(types.size());
+        mapping_type_id = types[static_cast<size_t>(((static_cast<std::ptrdiff_t>(at) + (step ? step : 1)) % n + n) % n)]->id.value;
+        break;
+    }
+    case settings_row::map_generic_pad: case settings_row::map_generic_key: case settings_row::map_type_pad:
+    case settings_row::map_type_key:
+        // A waits for the input that becomes the binding (render_settings), from the next frame: this frame's press
+        // is A's.
+        if (step) return;
+        binding_key = "mapping";
+        binding_row = row;
+        binding_label = row.label;
+        binding_until = ImGui::GetTime() + 5.0;
+        (void)Binding::capture_any();
+        break;
+    case settings_row::map_reset:
+        if (step) return;
+        if (row.key == "generic") {
+            app.settings.clear_generic_all();
+            show_toast("Every system's buttons are on their default places");
+        } else {
+            app.settings.clear_type_all(mapping_type_id);
+            if (const device_type_description *type = get_hardware_catalog().find_device_type({mapping_type_id}))
+                if (const device_interface_description *interface = input_layers::controller_interface(*type))
+                    for (const hid_control_description &control : interface->controls)
+                        if (input_layers::mappable(control))
+                            for (const bool pad : {false, true})
+                                input_layers::clear_player_bindings(app.settings, core_key, mapping_type_id, control, pad);
+            show_toast("This controller's buttons follow All systems again");
+        }
         break;
     case settings_row::pad_player:
         if (core_key)
@@ -2022,7 +2480,12 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         else find_bios();
         break;
     }
-    case settings_row::bios_file: break;
+    case settings_row::bios_file: {
+        if (step) return;
+        const core_mode_description *m = family ? model(app, *family) : nullptr;
+        if (m) choose_bios_file(app, m->system, row.index);
+        break;
+    }
     case settings_row::games_folder: case settings_row::games_folder_add:
         if (step || !family) return;
         if (row.kind == settings_row::games_folder) remove_folder(app, *family, row.index);
@@ -2171,7 +2634,7 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
 
 static std::string setting_value(imgui_emusyne_app &app, const console_ui::settings_row &row,
                                  const core_mode_description *model, std::vector<jsm_core_option> *options,
-                                 const char *core_key) {
+                                 const char *core_key, bool advanced_open = false) {
     switch (row.kind) {
     case console_ui::settings_row::model: return model ? std::string(model->label) : "";
     case console_ui::settings_row::option: {
@@ -2180,6 +2643,26 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
         if (opt->kind == jsm_core_option::OPTION_BUTTON) return "";
         if (opt->kind == jsm_core_option::OPTION_BOOL) return opt->value ? "On" : "Off";
         return opt->num_choices ? opt->choices[opt->choice_index()].label : "";
+    }
+    case console_ui::settings_row::advanced_toggle:
+        return advanced_open ? "Shown" : "Hidden";
+    case console_ui::settings_row::audio_preset: {
+        const audio_ui_strings &astr = get_audio_ui_strings();
+        const int preset = detect_xbox_audio_preset(app.settings, app.fsys);
+        return preset >= 0 && preset < static_cast<int>(astr.preset_names.size())
+            ? std::string(astr.preset_names[static_cast<size_t>(preset)])
+            : std::string("Custom");
+    }
+    case console_ui::settings_row::audio_rate: {
+        const audio_ui_strings &astr = get_audio_ui_strings();
+        const u32 rate = app.settings.get_audio_output_rate();
+        return rate == 0 ? std::string(astr.auto_detect) : std::to_string(rate) + " Hz";
+    }
+    case console_ui::settings_row::audio_ramp: {
+        const audio_ui_strings &astr = get_audio_ui_strings();
+        const int pad = std::clamp(app.settings.get_audio_prime_padding(), 0,
+                                   static_cast<int>(astr.ramp_labels.size()) - 1);
+        return std::string(astr.ramp_labels[static_cast<size_t>(pad)]);
     }
     case console_ui::settings_row::fast_forward: {
         char speed[16];
@@ -2273,12 +2756,13 @@ static bool cycles(const console_ui::settings_row &row, std::vector<jsm_core_opt
         return opt && opt->kind != jsm_core_option::OPTION_BUTTON;
     }
     switch (row.kind) {
-    case row_t::model: case row_t::fast_forward: case row_t::on_boot: case row_t::stick_dpad: case row_t::pad_player:
+    case row_t::model: case row_t::advanced_toggle: case row_t::audio_preset: case row_t::audio_rate: case row_t::audio_ramp:
+    case row_t::fast_forward: case row_t::on_boot: case row_t::stick_dpad: case row_t::pad_player:
     case row_t::keyboard_player: case row_t::deck_rumble: case row_t::invert_y: case row_t::stick_dead_zone:
     case row_t::trigger_dead_zone: case row_t::window_mode: case row_t::full_gui: case row_t::perf_log:
     case row_t::inspector_memory: case row_t::system: case row_t::xbox_hardware: case row_t::mic_enabled:
     case row_t::mic_mode: case row_t::mic_indicator: case row_t::mic_input: case row_t::mic_gain:
-    case row_t::voice_input: case row_t::voice_output:
+    case row_t::voice_input: case row_t::voice_output: case row_t::map_type_choice:
         return true;
     default: return false;
     }
@@ -2315,7 +2799,25 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
     // left click or five seconds keep the one it has. A stick or trigger is never a hotkey (a hotkey is pressed,
     // which they are not).
     const bool binding = !binding_key.empty();
-    if (binding) {
+    const bool mapping_wait = binding && binding_key == "mapping";
+    if (mapping_wait) {
+        // A mapping's wait: on a controller's row, the next button, trigger or stick push is the binding; on a key's
+        // row, the next key. Esc, a left click, the other kind of input or five seconds keep the one it has.
+        const Binding got = Binding::capture_any();
+        const bool pad_row = binding_row.kind == settings_row::map_generic_pad || binding_row.kind == settings_row::map_type_pad;
+        const bool pad_input = got.source == BindingSource::GamepadButton || got.source == BindingSource::GamepadAxis;
+        const bool escape = got.source == BindingSource::Keyboard && got.key == ImGuiKey_Escape;
+        if (!escape && (pad_row ? pad_input : got.source == BindingSource::Keyboard)) {
+            set_mapping(app, binding_row, core_key, got);
+            show_toast(binding_label + ": " + input_layers::binding_name(got));
+            binding_key.clear();
+            binding_row = {};
+        } else if (escape || (!pad_row && pad_input) || ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
+                   ImGui::GetTime() >= binding_until) {
+            binding_key.clear();
+            binding_row = {};
+        }
+    } else if (binding) {
         const Binding got = Binding::capture_any();
         if (!got.is_none() && got.source != BindingSource::GamepadAxis) {
             app.settings.set_hotkey(binding_key.c_str(), got);
@@ -2328,6 +2830,21 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
 
     const float help_h = 78 * s;
     const float row_h = 52 * s, heading_h = 40 * s;
+    const char *xbox_ck = AppSettings::sys_to_core_key(jsm::systems::XBOX);
+    const bool show_audio_diagram = (page == settings_page::audio && core_key && xbox_ck &&
+                                     std::strcmp(core_key, xbox_ck) == 0 &&
+                                     is_xbox_audio_core_available(app.settings));
+    if (show_audio_diagram) {
+        const xbox_audio_route route = resolve_xbox_audio_route(app.settings, xbox_ck);
+        const u32 sig = audio_route_signature(route);
+        step_audio_route_alpha(sig, audio_route_sig_seen, audio_route_alpha, ImGui::GetIO().DeltaTime);
+        const audio_ui_strings &astr = get_audio_ui_strings();
+        text(dl, 15 * s, {x0 + 24 * s, y0 + 2 * s}, scaled(family_color(family ? family->id.value : std::string_view{}), 1.0f),
+             astr.signal_path_section);
+        draw_audio_signal_path(dl, {x0 + 20 * s, y0 + 20 * s}, (x1 - x0) - 40 * s, route,
+                               {true, audio_route_alpha, s});
+    }
+    const float list_y0 = show_audio_diagram ? (y0 + 100 * s) : y0;
     const float list_y1 = y1 - help_h;
     // Rows' tops, and the scroll that keeps the focused one in view.
     std::vector<float> tops(rows.size());
@@ -2336,7 +2853,7 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
         tops[i] = y;
         y += rows[i].kind == settings_row::heading ? heading_h : row_h;
     }
-    const float view = list_y1 - y0;
+    const float view = list_y1 - list_y0;
     float follow = list_scroll;
     if (focusable(settings_focus)) {
         const float top = tops[settings_focus], bottom = top + row_h;
@@ -2345,7 +2862,7 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
     }
     const ImVec4 accent = family_color(family ? family->id.value : std::string_view{});
     const int list_id = 1 + static_cast<int>(page) + (settings_live ? 10 : 0);
-    scroll_bar(dl, s, list_id, x1 - 9 * s, y0, list_y1, y, list_scroll, scaled(accent, 1.0f));
+    scroll_bar(dl, s, list_id, x1 - 9 * s, list_y0, list_y1, y, list_scroll, scaled(accent, 1.0f));
     scroll_view(list_id, wheel, list_scroll, follow, y - view, row_h);
 
     // The input level's meter opens its input only while the selection is on that input's rows (its choice, its
@@ -2359,11 +2876,11 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
 
     const ImVec2 mouse = ImGui::GetIO().MousePos;
     const bool click = left_click();
-    dl->PushClipRect({x0, y0}, {x1, list_y1}, true);
+    dl->PushClipRect({x0, list_y0}, {x1, list_y1}, true);
     for (size_t i = 0; i < rows.size(); ++i) {
         const settings_row &row = rows[i];
-        const float top = y0 + tops[i] - list_scroll;
-        if (top > list_y1 || top + row_h < y0) continue;
+        const float top = list_y0 + tops[i] - list_scroll;
+        if (top > list_y1 || top + row_h < list_y0) continue;
         if (row.kind == settings_row::heading) {
             if (!row.label.empty()) text(dl, 16 * s, {x0 + 24 * s, top + 16 * s}, scaled(accent, 1.0f), row.label.c_str());
             continue;
@@ -2376,7 +2893,7 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
         const ImVec2 a{x0 + 12 * s, top + 2 * s}, b{x1 - 12 * s, top + row_h - 4 * s};
         // The mouse over a row focuses it; a click is A, a right click the value before. Not while a hotkey waits.
         const bool over = mouse_here && !binding && mouse.x >= a.x && mouse.x < b.x && mouse.y >= a.y && mouse.y < b.y &&
-                          mouse.y >= y0 && mouse.y < list_y1;
+                          mouse.y >= list_y0 && mouse.y < list_y1;
         if (over && (mouse_moved || wheel_view)) settings_focus = static_cast<int>(i);
         if (over && click) {
             settings_focus = static_cast<int>(i);
@@ -2399,7 +2916,8 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
             const float lw = std::min(text_size(22 * s, row.label.c_str()).x, label_room);
             dl->AddCircleFilled({a.x + 22 * s + lw + 14 * s, text_y + 11 * s}, 4.5f * s, scaled(accent, 1.0f));
         }
-        std::string value = setting_value(app, row, mode, options, core_key);
+        const bool adv_state = (page == settings_page::audio) ? audio_advanced_open : advanced_options_open;
+        std::string value = setting_value(app, row, mode, options, core_key, adv_state);
         unsigned int value_color = focused ? COL_TEXT : COL_DIM;
         if (row.kind == settings_row::bios_folder || row.kind == settings_row::bios_file || row.kind == settings_row::bios_find)
             value = bios_row_value(app, row, mode, value_color);
@@ -2407,6 +2925,24 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
             const int left = std::max(1, static_cast<int>(std::ceil(binding_until - ImGui::GetTime())));
             value = "Press a key or button…  " + std::to_string(left);
             value_color = scaled(accent, 1.0f);
+        }
+        // A mapping row: its binding, and where it comes from left of it (the page's own in the accent).
+        std::string from;
+        unsigned int from_color = COL_DIM;
+        if (row.kind == settings_row::map_generic_pad || row.kind == settings_row::map_generic_key ||
+            row.kind == settings_row::map_type_pad || row.kind == settings_row::map_type_key ||
+            row.kind == settings_row::map_type_choice) {
+            const mapping_state state = mapping_row_state(app, row, core_key);
+            value = state.value;
+            from = state.from;
+            if (state.set_here) from_color = scaled(accent, 1.0f);
+            if (mapping_wait && row.kind == binding_row.kind && row.key == binding_row.key && row.index == binding_row.index) {
+                const int left = std::max(1, static_cast<int>(std::ceil(binding_until - ImGui::GetTime())));
+                const bool pad_row = row.kind == settings_row::map_generic_pad || row.kind == settings_row::map_type_pad;
+                value = std::string(pad_row ? "Press a button…  " : "Press a key…  ") + std::to_string(left);
+                value_color = scaled(accent, 1.0f);
+                from.clear();
+            }
         }
         if (row.kind == settings_row::mic_level) {
             if (input_level >= 0.0f) {
@@ -2431,9 +2967,13 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
             const std::string shown = focused && cycles(row, options) ? "‹  " + value + "  ›" : value;
             const float w = std::min(text_size(22 * s, shown.c_str()).x, value_room);
             text_fit(dl, 22 * s, {b.x - 20 * s - w, text_y}, value_color, shown, value_room);
-        } else if (row.kind == settings_row::other_settings || row.kind == settings_row::controllers ||
-                   row.kind == settings_row::hotkeys || row.kind == settings_row::xbox_saves ||
-                   row.kind == settings_row::systems) {
+            if (!from.empty()) {
+                const float fw = text_size(16 * s, from.c_str()).x;
+                text(dl, 16 * s, {b.x - 20 * s - w - 22 * s - fw, text_y + 4 * s}, from_color, from.c_str());
+            }
+        } else if (row.kind == settings_row::other_settings || row.kind == settings_row::audio ||
+                   row.kind == settings_row::controllers || row.kind == settings_row::hotkeys ||
+                   row.kind == settings_row::xbox_saves || row.kind == settings_row::systems) {
             text(dl, 22 * s, {b.x - 36 * s, text_y}, COL_DIM, "›");
         }
     }
@@ -2446,6 +2986,22 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
         if (const jsm_core_option *opt = row.kind == settings_row::option ? find_option(options, row.key) : nullptr) {
             if (!option_available(app, *opt)) help = "Not available on this computer.";
             else if (opt->description) help = std::string(opt->description->help);
+        } else if (row.kind == settings_row::advanced_toggle) {
+            help = get_audio_ui_strings().console_advanced_toggle_help;
+        } else if (row.kind == settings_row::audio) {
+            help = get_audio_ui_strings().console_audio_row_help;
+        } else if (row.kind == settings_row::audio_preset) {
+            const audio_ui_strings &astr = get_audio_ui_strings();
+            const int preset = detect_xbox_audio_preset(app.settings, app.fsys);
+            help = (preset >= 0 && preset < static_cast<int>(astr.preset_helps.size()))
+                ? astr.preset_helps[static_cast<size_t>(preset)]
+                : "Custom Xbox audio settings. Left/right cycles a built-in preset.";
+        } else if (row.kind == settings_row::audio_reset) {
+            help = get_audio_ui_strings().reset_help;
+        } else if (row.kind == settings_row::audio_rate) {
+            help = "Output sample rate sent to the audio device (takes effect when the next core starts; 48000 Hz avoids resampling).";
+        } else if (row.kind == settings_row::audio_ramp) {
+            help = "Silent-to-audio fade-in length before the first sample when resuming play, preventing a startup click.";
         } else if (row.kind == settings_row::model) {
             help = "The model a game runs on when its file does not decide: a 32X game always runs on a 32X.";
         } else if (row.kind == settings_row::inspector_memory) {
@@ -2546,9 +3102,35 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
                    "changes.";
         } else if (row.kind == settings_row::hotkeys) {
             help = "The keys and buttons that act on a game whatever it is: the menu, fullscreen, save states and more.";
+        } else if (mapping_wait) {
+            const bool pad_row = binding_row.kind == settings_row::map_generic_pad || binding_row.kind == settings_row::map_type_pad;
+            help = pad_row ? "Press the controller's button, trigger or stick direction for " + binding_label +
+                                 ". Esc, a left click or waiting keeps " + mapping_row_state(app, binding_row, core_key).value + "."
+                           : "Press the key for " + binding_label + ". Esc, a controller's button, a left click or waiting "
+                                 "keeps " + mapping_row_state(app, binding_row, core_key).value + ".";
         } else if (binding) {
             help = "Press the key, mouse button or controller button for " + binding_label + ". A left click, or "
                    "waiting, keeps " + hotkey_name(app.settings.get_hotkey(binding_key.c_str())) + ".";
+        } else if (row.kind == settings_row::mapping_all) {
+            help = "Your own controller and keys for every system: a button each system puts on South, say, goes "
+                   "where you choose.";
+        } else if (row.kind == settings_row::mapping_type) {
+            help = "This controller's own buttons, for every system and player that has it. They come before All systems.";
+        } else if (row.kind == settings_row::map_generic_pad) {
+            help = std::string("Every system's button on ") + input_layers::pad_places[row.index].label +
+                   " goes here. " + hint_key("Y") + ": back to " + input_layers::pad_places[row.index].label + ".";
+        } else if (row.kind == settings_row::map_generic_key) {
+            help = std::string("Every system's button on ") + input_layers::key_places[row.index].label +
+                   " goes to this key. " + hint_key("Y") + ": back to " + input_layers::key_places[row.index].label + ".";
+        } else if (row.kind == settings_row::map_type_pad || row.kind == settings_row::map_type_key) {
+            help = std::string("For every system and player with this controller. ") + hint_key("Y") +
+                   ": back to All systems or the default.";
+        } else if (row.kind == settings_row::map_type_choice) {
+            help = "The controller type whose buttons show: the systems' controllers differ (a six-button pad, Steel "
+                   "Battalion's).";
+        } else if (row.kind == settings_row::map_reset) {
+            help = row.key == "generic" ? "Every place back to itself: each system's own layout."
+                                        : "Every button of this controller back to All systems or the default.";
         } else if (const hotkey_action *h = row.kind == settings_row::hotkey ? find_hotkey_action(row.key) : nullptr) {
             const Binding d = AppSettings::default_hotkey(h->key);
             help = std::string(h->help) + (d.is_none() ? " None at first." : " At first " + d.display_name() + ".");
@@ -2566,6 +3148,10 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
             toggle_quick_option(app, row.key);
             show_toast(row.label + (on_quick_menu(row) ? ": off the quick menu" : ": on the quick menu"));
         }
+        // A mapping: Y back to the layer below.
+        if (nav.alt2 && (row.kind == settings_row::map_generic_pad || row.kind == settings_row::map_generic_key ||
+                         row.kind == settings_row::map_type_pad || row.kind == settings_row::map_type_key))
+            clear_mapping(app, row, core_key);
         // A hotkey: X none, Y its default.
         if (row.kind == settings_row::hotkey && (nav.alt || nav.alt2)) {
             if (nav.alt) app.settings.set_hotkey(row.key.c_str(), Binding{});
@@ -3189,7 +3775,7 @@ void console_ui::render(imgui_emusyne_app &app) {
     if (!active) ImGui::BringWindowToDisplayBack(ImGui::GetCurrentWindow()); // under the full GUI's windows
     home_focused = !active && ImGui::IsWindowFocused();
     mouse_here = (active || ImGui::IsWindowHovered()) && !app.show_bios_warning && !app.show_load_error &&
-                 !app.xbox_disk_choice.open && !quit_asked && !computer_asked && !full_gui_asked && !report_shown &&
+                 !app.start_question_open() && !quit_asked && !computer_asked && !full_gui_asked && !report_shown &&
                  !(current == screen::xbox_saves && (app.xbox_saves.confirm_wanted || saves_delete_asked));
     read_wheel();
     ImDrawList *dl = ImGui::GetWindowDrawList();
@@ -3248,6 +3834,13 @@ void console_ui::render(imgui_emusyne_app &app) {
         render_settings(app, dl, s, nav, settings_page::system, vp->Pos.x + 16 * s, vp->Pos.y + 100 * s,
                         vp->Pos.x + vp->Size.x - 16 * s, vp->Pos.y + vp->Size.y - 64 * s);
         break;
+    case screen::audio_settings:
+        if (nav.back) { current = screen::settings; settings_focus = 0; list_scroll = 0; break; }
+        draw_header(dl, s, get_audio_ui_strings().page_title, std::string(family->label).c_str(), -1);
+        draw_footer(dl, s, {{"B", "Back"}, {"Y", "Quick menu"}, {"A", "Change"}});
+        render_settings(app, dl, s, nav, settings_page::audio, vp->Pos.x + 16 * s, vp->Pos.y + 100 * s,
+                        vp->Pos.x + vp->Size.x - 16 * s, vp->Pos.y + vp->Size.y - 64 * s);
+        break;
     case screen::other_settings:
         if (nav.back) { current = screen::settings; settings_focus = 0; list_scroll = 0; break; }
         draw_header(dl, s, "Other settings", std::string(family->label).c_str(), -1);
@@ -3292,6 +3885,19 @@ void console_ui::render(imgui_emusyne_app &app) {
         draw_header(dl, s, saves_importing ? "Import saves" : "Game saves", disk_name.c_str(), -1);
         render_xbox_saves(app, dl, s, nav, vp->Pos.x + 16 * s, vp->Pos.y + 100 * s, vp->Pos.x + vp->Size.x - 16 * s,
                           vp->Pos.y + vp->Size.y - 64 * s);
+        break;
+    }
+    case screen::mapping_all: case screen::mapping_type: {
+        if (nav.back) { current = screen::controllers; settings_focus = 0; list_scroll = 0; break; }
+        const device_type_description *type = current == screen::mapping_type
+            ? get_hardware_catalog().find_device_type({mapping_type_id}) : nullptr;
+        const std::string subtitle = current == screen::mapping_all ? "All systems" : type ? std::string(type->label) : "";
+        draw_header(dl, s, "Button mapping", subtitle.c_str(), -1);
+        if (binding_key.empty()) draw_footer(dl, s, {{"B", "Back"}, {"Y", "Clear"}, {"A", "Change"}});
+        else draw_footer(dl, s, {});
+        render_settings(app, dl, s, nav, current == screen::mapping_all ? settings_page::mapping_all : settings_page::mapping_type,
+                        vp->Pos.x + 16 * s, vp->Pos.y + 100 * s, vp->Pos.x + vp->Size.x - 16 * s,
+                        vp->Pos.y + vp->Size.y - 64 * s);
         break;
     }
     case screen::hotkeys:
@@ -3419,6 +4025,11 @@ void console_ui::render_full_gui_notice(imgui_emusyne_app &app, const nav_input 
 
 // The keys that open the menu over a game: the menu hotkey (Esc) and F1.
 static std::string menu_keys(imgui_emusyne_app &app) {
+#if defined(__ANDROID__)
+    // A phone's Back is the app's Escape (application.cpp), and it has no F1.
+    (void)app;
+    return "Back";
+#endif
     const Binding key = app.settings.get_hotkey("console_menu");
     if (key.is_none() || (key.source == BindingSource::Keyboard && key.key == ImGuiKey_F1)) return "F1";
     return key.display_name() + " or F1";
@@ -3445,9 +4056,15 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     const ImVec2 a = vp->Pos, b{vp->Pos.x + std::min(panel_w, vp->Size.x), vp->Pos.y + vp->Size.y};
     dl->AddRectFilled(a, b, rgba(14, 16, 20, 245));
     const std::string game = app.fsys ? app.fsys->display_name() : std::string();
-    const std::string system = family ? std::string(family->label) : std::string();
+    std::string system = family ? std::string(family->label) : std::string();
+    // The button mapping pages: what they map, under their title.
+    if (menu_page == 5) system = "All systems";
+    if (const device_type_description *type = menu_page == 6 ? get_hardware_catalog().find_device_type({mapping_type_id}) : nullptr)
+        system = std::string(type->label);
     text_fit(dl, 28 * s, {a.x + 32 * s, a.y + 28 * s}, COL_TEXT,
-             menu_page == 4 ? "Hotkeys" : menu_page == 3 ? "Controllers" : menu_page == 2 ? "Other settings" : game,
+             menu_page == 7 ? get_audio_ui_strings().page_title
+             : menu_page >= 5 ? "Button mapping" : menu_page == 4 ? "Hotkeys" : menu_page == 3 ? "Controllers"
+             : menu_page == 2 ? "Other settings" : game,
              b.x - a.x - 64 * s);
     text(dl, 17 * s, {a.x + 32 * s, a.y + 66 * s}, scaled(accent, 1.0f), system.c_str());
 
@@ -3468,12 +4085,15 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
 
     if (menu_page) {
         if (nav.back) {
-            menu_page = menu_page == 4 ? 2 : menu_page == 3 ? controllers_back : menu_page == 2 ? 1 : 0;
+            menu_page = menu_page == 7 ? audio_back : menu_page >= 5 ? 3 : menu_page == 4 ? 2 : menu_page == 3 ? controllers_back : menu_page == 2 ? 1 : 0;
             settings_focus = 0;
             list_scroll = 0;
             return;
         }
-        const settings_page page = menu_page == 4 ? settings_page::hotkeys
+        const settings_page page = menu_page == 7 ? settings_page::audio
+                                 : menu_page == 6 ? settings_page::mapping_type
+                                 : menu_page == 5 ? settings_page::mapping_all
+                                 : menu_page == 4 ? settings_page::hotkeys
                                  : menu_page == 3 ? settings_page::controllers
                                  : menu_page == 2 ? settings_page::other : settings_page::system;
         render_settings(app, dl, s, nav, page, a.x, a.y + 100 * s, b.x, hint_y - 16 * s);
@@ -3482,6 +4102,8 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         if (page == settings_page::hotkeys) {
             hint("Y", "Default");
             hint("X", "None");
+        } else if (page == settings_page::mapping_all || page == settings_page::mapping_type) {
+            hint("Y", "Clear");
         } else if (page != settings_page::controllers) {
             hint("Y", "Quick menu");
         }
@@ -3490,7 +4112,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     }
 
     // header: a section's title (empty: a divider), which the focus passes over.
-    enum menu_action { resume, save_state, load_state, header, quick_option, present_option, rumble, fullscreen, full_gui, game_scale, frame_limit, render_scale, scaling, stats, hard_disk, controllers, settings, save_report, quit };
+    enum menu_action { resume, save_state, load_state, header, quick_option, present_option, rumble, fullscreen, full_gui, game_scale, frame_limit, render_scale, scaling, stats, hard_disk, audio, controllers, settings, save_report, quit };
     const std::string game_id = app.fsys ? app.fsys->game_settings_id() : std::string();
     // The render scale, this game's own (Default: every game's) or every game's: Auto (Performance, Quality), or a
     // fixed multiple of the resolution, here up to 4x (xbox_catalog.cpp's values; 99 Auto (Quality), 109 1.5x and
@@ -3524,7 +4146,9 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     std::vector<jsm_core_option> *live_options = app.fsys->sys ? &app.fsys->sys->options : nullptr;
     for (const std::string &key : quick_options(app)) {
         const jsm_core_option *opt = find_option(live_options, key);
-        if (!opt || !listed_option(*opt, true) || !option_available(app, *opt)) continue;
+        if (!opt || !listed_option(*opt, true) || !option_available(app, *opt) ||
+            !xbox_audio_option_visible(opt->key, app.settings, core_key))
+            continue;
         items.push_back({quick_option, opt->label, key});
     }
     // The running machine's picture options (the Dreamcast's perceptual color, which the desktop has beside the
@@ -3596,6 +4220,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         if (app.can_change_xbox_disk()) items.push_back({hard_disk, "Change hard disk…"});
     }
     items.push_back({header, ""});
+    items.push_back({audio, get_audio_ui_strings().page_title});
     items.push_back({controllers, "Controllers"});
     items.push_back({settings, "Settings"});
     items.push_back({save_report, "Save bug report"});
@@ -3731,6 +4356,12 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     case quick_option: case present_option: case rumble: case fullscreen: step_item(item, 1); break;
     case full_gui: active ? full_gui_on(app) : set_full_gui(app, false); break;
     case hard_disk: app.open_xbox_disk_change(); break;
+    case audio:
+        audio_back = 0;
+        menu_page = 7;
+        settings_focus = 0;
+        list_scroll = 0;
+        break;
     case controllers:
         controllers_back = 0;
         menu_page = 3;
@@ -3749,7 +4380,12 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
 }
 
 int console_ui::perf_overlay(imgui_emusyne_app &app) const {
-    return std::clamp(app.settings.get_setting_int("perf_overlay", 0), 0, 4);
+#if defined(__ANDROID__)
+    constexpr int shown_first = 2; // the frame rate, on a phone with no keyboard to show it
+#else
+    constexpr int shown_first = 0;
+#endif
+    return std::clamp(app.settings.get_setting_int("perf_overlay", shown_first), 0, 4);
 }
 
 void console_ui::step_perf_overlay(imgui_emusyne_app &app) {
@@ -3816,7 +4452,7 @@ float console_ui::menu_strip_height() const {
 bool console_ui::menu_strip(imgui_emusyne_app &app, ImDrawList *dl, float s, double now) {
     const ImGuiViewport *vp = ImGui::GetMainViewport();
     const ImVec2 m = ImGui::GetIO().MousePos;
-    const bool panel = app.show_bios_warning || app.show_load_error || app.xbox_disk_choice.open;
+    const bool panel = app.show_bios_warning || app.show_load_error || app.start_question_open();
     const bool mouse_ok = ImGui::IsMousePosValid() && !app.guest_has_mouse() && !panel;
     const float h = 48 * s;
     const bool across = m.x >= vp->Pos.x && m.x < vp->Pos.x + vp->Size.x && m.y >= vp->Pos.y;
@@ -3849,7 +4485,7 @@ bool console_ui::menu_strip(imgui_emusyne_app &app, ImDrawList *dl, float s, dou
 void console_ui::render_paused_notice(imgui_emusyne_app &app) {
     full_system *fsys = app.fsys;
     if (!fsys || fsys->run_state != FSS_pause || menu_open || resume_pending || app.benchmark_mode) return;
-    if (app.show_bios_warning || app.show_load_error || app.xbox_disk_choice.open || fsys->is_loading()) return;
+    if (app.show_bios_warning || app.show_load_error || app.start_question_open() || fsys->is_loading()) return;
     if (!fsys->machine || !fsys->machine->devices || fsys->machine->devices->power_state() == SPS_off) return;
     if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) return; // a dialog says why
     std::string how;
@@ -3880,13 +4516,13 @@ void console_ui::render_in_game(imgui_emusyne_app &app) {
     // shows how to open the menu for its first seconds.
     if (app.fsys != hinted_machine) { hinted_machine = app.fsys; hint_until = ImGui::GetTime() + 5.0; }
     // The menu's: a full GUI's windows under it are shut out while it is open. Not while the full GUI's notice is up.
-    mouse_here = !app.show_bios_warning && !app.xbox_disk_choice.open && !full_gui_asked && !report_shown;
+    mouse_here = !app.show_bios_warning && !app.start_question_open() && !full_gui_asked && !report_shown;
     // The running machine's console, not the one browsed last (a game started from the desktop's recent
     // list or a command line): the menu's quick options, settings and controllers are that console's only.
     if (const core_mode_description *mode = get_hardware_catalog().find_core_mode(app.which))
         if (const core_family_description *running = get_hardware_catalog().find_core_family_for_mode(mode->id))
             family = running;
-    nav_input nav = app.xbox_disk_choice.open ? nav_input{} : read_nav();
+    nav_input nav = app.start_question_open() ? nav_input{} : read_nav();
     if (app.show_bios_warning) nav = {};
     // The full GUI's notice, asked on an earlier frame from the menu, answers the buttons over it.
     const bool asking_full_gui = full_gui_asked, showing_report = report_shown;
@@ -3917,7 +4553,15 @@ void console_ui::render_in_game(imgui_emusyne_app &app) {
         // View + Menu or L4 + R4 held together, the Guide button, F1, the menu hotkey (Esc) or a click on the strip
         // at the top opens the menu.
         const bool strip_clicked = active && menu_strip(app, dl, s, now);
-        bool chord = false, guide = asked || strip_clicked || (host_keys && ImGui::IsKeyPressed(ImGuiKey_F1, false));
+#if defined(__ANDROID__)
+        // An Xbox game has no use for a phone's screen: a tap on it opens the menu.
+        const bool tapped = active && !app.show_bios_warning && !app.show_load_error && !app.start_question_open() &&
+                            ImGui::GetIO().MouseSource == ImGuiMouseSource_TouchScreen && left_click();
+        if (tapped) app_trace::mark("a tap opens the menu");
+#else
+        const bool tapped = false;
+#endif
+        bool chord = false, guide = asked || strip_clicked || tapped || (host_keys && ImGui::IsKeyPressed(ImGuiKey_F1, false));
         for (int p = 0; p < gp::count(); ++p) {
             chord |= gp::button_idx(p, SDL_GAMEPAD_BUTTON_BACK) && gp::button_idx(p, SDL_GAMEPAD_BUTTON_START);
             guide |= gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_GUIDE);
@@ -3936,8 +4580,13 @@ void console_ui::render_in_game(imgui_emusyne_app &app) {
             nav = {}; // the press that opened it is not the menu's (Esc is its back)
         }
         if (!menu_open && now < hint_until) {
+#if defined(__ANDROID__)
+            const std::string keys = gp::any() ? "Hold View + Menu or L4 + R4 for the menu"
+                                               : "Tap the screen or press Back for the menu";
+#else
             const std::string keys = gp::any() ? "Hold View + Menu or L4 + R4 for the menu"
                                                : "Press " + menu_keys(app) + " for the menu";
+#endif
             const char *line = keys.c_str();
             const ImVec2 size = text_size(18 * s, line);
             const ImVec2 at{vp->Pos.x + vp->Size.x - size.x - 40 * s, vp->Pos.y + vp->Size.y - size.y - 32 * s};

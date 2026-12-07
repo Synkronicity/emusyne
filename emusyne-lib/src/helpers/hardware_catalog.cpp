@@ -840,7 +840,9 @@ bool core_mode_offered(const core_mode_description &mode, bool opted_in) {
 }
 
 std::string_view deprecated_core_option_replacement(std::string_view key) {
-    return key == "xbox_audio_dsp" ? std::string_view("xbox_dsp_emulation") : std::string_view();
+    if (key == "xbox_audio_dsp") return "xbox_dsp_emulation";
+    if (key == "spatial_audio") return "surround_51";
+    return {};
 }
 
 bool core_option_replace_deprecated(std::string &key, i32 &value, bool numeric, const char *where) {
@@ -848,9 +850,19 @@ bool core_option_replace_deprecated(std::string &key, i32 &value, bool numeric, 
     if (replacement.empty()) return false;
     const std::string deprecated = key;
     key = replacement;
-    if (numeric && (value == 0 || value == 1)) value = 1 - value;
-    std::fprintf(stderr, "[options] %s (%s) is deprecated: its numbers read backwards (1 = the DSPs off). "
-                 "Use %s (1 = emulated, 0 = off); taken as %s=%d\n", deprecated.c_str(), where,
-                 key.c_str(), key.c_str(), value);
+    if (deprecated == "xbox_audio_dsp") {
+        if (numeric && (value == 0 || value == 1)) value = 1 - value;
+        std::fprintf(stderr, "[options] %s (%s) is deprecated: its numbers read backwards (1 = the DSPs off). "
+                     "Use %s (1 = emulated, 0 = off); taken as %s=%d\n", deprecated.c_str(), where,
+                     key.c_str(), key.c_str(), value);
+        return true;
+    }
+    if (numeric) {
+        // "Spatial audio (5.1)": Off (0) and On (1) are 5.1 surround sound's; Automatic (2) its default, On (the
+        // frontend's settings leave it unset, for the platform's default).
+        if (deprecated == "spatial_audio") value = value == 0 ? 0 : 1;
+    }
+    std::fprintf(stderr, "[options] %s (%s) is deprecated; taken as %s=%d\n",
+                 deprecated.c_str(), where, key.c_str(), value);
     return true;
 }

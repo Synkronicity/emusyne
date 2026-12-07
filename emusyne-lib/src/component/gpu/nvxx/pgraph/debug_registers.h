@@ -19,6 +19,7 @@ struct graphics_control {
     };
     u32 values[slot_count]{};
     u16 written{};
+    u32 debug0{};
     bool reset_released{};
     bool read(u32 offset, u32 &value) const;
     bool write(u32 offset, u32 value);

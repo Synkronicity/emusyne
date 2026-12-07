@@ -1,5 +1,6 @@
 #include "xbox_bus.h"
 #include "helpers/hardware_catalog.h"
+#include "helpers/work_pool.h"
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -21,9 +22,13 @@ void core::option_changed(const char *key, i32 value) {
     }
     if (!std::strcmp(key, "xbox_cpu_cycles") && value >= 0 && value <= 1)
         cpu_cycles_request.store(value, std::memory_order_release);
-    if (!std::strcmp(key, "xbox_dsp_emulation") && value >= 0 && value <= 1) {
-        dsp_off_request.store(value == 0, std::memory_order_relaxed);
-        if (before_first_frame()) dsps_off = value == 0;
+    if (!std::strcmp(key, "xbox_dsp_emulation") && value >= -1 && value <= 2) {
+        // -1 Automatic: On, or Symphony with two cores or fewer (the frontend sends its own choice).
+        if (value == -1) value = WorkPool::physical_cores() <= 2 ? 2 : 1;
+        const bool off = value != 1;
+        symphony_reverb.store(value == 2, std::memory_order_relaxed);
+        dsp_off_request.store(off, std::memory_order_relaxed);
+        if (before_first_frame()) dsps_off = off;
     }
     if (!std::strcmp(key, "xbox_network") && value >= 0 && value <= 2)
         network_request.store(value, std::memory_order_release);

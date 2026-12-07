@@ -81,6 +81,14 @@ inline u32 auto_scale::follow(const counts &c, u32 fits, u32 limit) {
     const counts was = look;
     look = c;
     const u64 vblanks = c.frames >= was.frames ? c.frames - was.frames : 0;
+    // A window the machine hardly ran (paused): nothing to judge, and its time does not count toward a retry or
+    // a probe, or a pause would raise the scale and the game would drop it again once running.
+    if (vblanks < 30) {
+        quiet_ns += c.now_ns - was.now_ns;
+        probe_ns += c.now_ns - was.now_ns;
+        if (raised_ns) raised_ns += c.now_ns - was.now_ns;
+        return shown(fits);
+    }
     const u64 seen = c.vblanks >= was.vblanks && c.behind >= was.behind ? c.vblanks - was.vblanks : 0;
     const u64 late = seen ? c.behind - was.behind : 0;
     const bool behind = seen >= 30 && late * 4 > seen;

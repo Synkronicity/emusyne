@@ -16,7 +16,7 @@ template<class Check> bool gpu_engine_tests(XBOX::core &b,Check check) {
     if(!check(!b.gpu.ptimer.counter && !b.gpu.ptimer.pending && !b.gpu.ptimer.divisor && !b.gpu.ptimer.alarm_written &&
               b.gpu_deadline()==u64(XBOX::core::timing_hz/60) && b.gpu.irq() && read(PMC_INTR)==pmc_pcrtc))return false;
     if(!check(b.gpu.core_clock_hz()==233333333 && b.gpu.timer_clock_hz()==0 && read(PCRTC_INTR)==1))return false;
-    read(0x9400);if(!check(b.stopped.valid))return false;b.stopped={};
+    read(0x9400);if(!check(b.stopped.valid))return false;b.stopped={}; // no timer clock: TIME_0 is refused
     write(0x9200,3);if(!check(b.stopped.valid && !b.gpu.ptimer.divisor))return false;b.stopped={};
     b.master_cycles+=XBOX::core::timing_hz;b.advance_gpu(b.master_cycles); // a second of board time
     write(PMC_ENABLE,engine_mask);
@@ -34,9 +34,11 @@ template<class Check> bool gpu_engine_tests(XBOX::core &b,Check check) {
     write(PMC_ENABLE,engine_mask);write(0x100200,0x12345678);b.write_memory(0x300000,0xabcdef12,4);
     write(PMC_ENABLE,engine_mask&~engine_fb);
     if(!check(!b.gpu.pfb.written && b.read_memory(0x300000,4)==0xabcdef12 && b.gpu.ptimer.divisor==3))return false;
-    read(PFB_MEM_AMOUNT);if(!check(b.stopped.valid))return false;b.stopped={};
+    // A switched-off engine's register reads 0 (unmeasured; the console does not stop there); its writes stop.
+    if(!check(read(PFB_MEM_AMOUNT)==0 && !b.stopped.valid))return false;
     write(PMC_ENABLE,0xffffffff);
-    if(!check(read(PMC_ENABLE)==engine_mask && read(PFB_MEM_AMOUNT)==XBOX::core::ram_size && !b.stopped.valid))return false;
+    // The NV2A keeps 13111113h of FFFFFFFFh (console, probe v36); its engines are engine_mask's.
+    if(!check(read(PMC_ENABLE)==0x13111113u && b.gpu.engines==engine_mask && read(PFB_MEM_AMOUNT)==XBOX::core::ram_size && !b.stopped.valid))return false;
     read(0x100200);if(!check(b.stopped.valid))return false;b.stopped={}; // no fabricated post-reset configuration
     write(PMC_INTR_ENABLE,2);write(PMC_INTR,pmc_software);write(PMC_ENABLE,0);
     if(!check(b.gpu.irq() && read(PMC_INTR)==pmc_software && b.gpu_port.pci.mmio_bar==0xfd000000 && b.gpu.core_clock_hz()==233333333))return false;

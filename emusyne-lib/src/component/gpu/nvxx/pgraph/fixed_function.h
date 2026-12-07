@@ -57,6 +57,16 @@ f32 nonfinite_fog_factor(u32 fog_mode);
 // whatever a program wrote to oD1, and on, its alpha is 1 too unless LIGHT_CONTROL keeps it.
 std::array<f32, 4> specular_register(const fixed_function_state &state, const std::array<f32, 4> &specular);
 
+// The XF context: the transform constant rows some fixed-function methods also write, in either transform mode,
+// where vertex programs read them. Lights' local positions c40-c47 (w takes z), spot directions c48-c55, the eye
+// position c56, the fog plane c57, and per texture stage n texgen planes c(64+8n)-c(67+8n) and texture matrix
+// c(68+8n)-c(71+8n). The matrices and viewport are written by transform_method.
+struct transform_context {
+    std::array<u32, 192 * 4> &constants;
+    bool &written;
+};
+bool apply_fixed_function(fixed_function_state &state, u32 method, u32 parameter, transform_context context);
+// Without constants to write (tests of the fixed-function state alone).
 bool apply_fixed_function(fixed_function_state &state, u32 method, u32 parameter);
 
 struct fixed_function_vertex {

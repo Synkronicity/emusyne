@@ -1,4 +1,5 @@
 #include "debug_registers.h"
+#include "helpers/report_unmodelled.h"
 
 namespace NVxx {
 i32 graphics_control::index(u32 offset) {
@@ -20,7 +21,7 @@ i32 graphics_control::index(u32 offset) {
 bool graphics_control::read(u32 offset, u32 &value) const {
     if (offset == 0x080) {
         if (!reset_released) return false;
-        value = 0;
+        value = debug0;
         return true;
     }
     const i32 slot = index(offset);
@@ -31,16 +32,20 @@ bool graphics_control::read(u32 offset, u32 &value) const {
 
 bool graphics_control::write(u32 offset, u32 value) {
     if (offset == 0x080) {
-        // Zero releases the reset controls after PMC reset. Nonzero requests
-        // selective index/vertex/CAS reset.
-        if (value) return false;
-        reset_released = true;
+        // Zero releases the reset controls after PMC reset. Bits 16-18 request a selective reset of the index,
+        // vertex and CAS state, as the Xbox kernel's and nxdk's context-switch handlers do before loading a 3D
+        // context (and write zero after): pipeline state that does not outlive a method here.
+        if (value & ~0x70000u) return false;
+        if (value) report_unmodelled("NV2A", "PGRAPH DEBUG_0 selective index/vertex/CAS reset (no state of ours known to need it)");
+        else reset_released = true;
+        debug0 = value;
         return true;
     }
     const i32 slot = index(offset);
     if (slot < 0) return false;
-    // DEBUG_1 bit24 invalidates vertex caches.
-    if (offset == 0x084 && (value & 0x01000000)) return false;
+    // DEBUG_1 bit 24 invalidates the vertex cache (the context-switch handlers set it before a load): vertices are
+    // read from memory for each draw here, so there is nothing cached; it reads back clear.
+    if (offset == 0x084) value &= ~0x01000000u;
     values[slot] = value;
     written |= 1u << slot;
     return true;

@@ -62,6 +62,12 @@ endif()
 
 option(EMUSYNE_DREAMCAST "Build Dreamcast targets" OFF)
 option(EMUSYNE_ASAN "Enable AddressSanitizer" OFF)
+option(EMUSYNE_AUDIO_CAPTURE
+       "Build the audio watch: stderr lines for late, dropped and misplaced audio frames" OFF)
+if(EMUSYNE_AUDIO_CAPTURE)
+    # For every target: it adds fields to audio_output_ring.
+    add_compile_definitions(EMUSYNE_AUDIO_CAPTURE)
+endif()
 option(EMUSYNE_PC_LOCKSTEP_DIAG
        "Build the PC interpreter/JIT memory-access capture instrumentation" OFF)
 option(EMUSYNE_PC_MEMORY_TIMING

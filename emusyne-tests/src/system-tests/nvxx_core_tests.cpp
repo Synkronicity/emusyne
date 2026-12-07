@@ -86,6 +86,10 @@ void open_channel(board &b, u32 chid) {
             b.reg(PFIFO + 0x1200, 1) && b.reg(PFIFO + 0x1204, 0x100 | chid) &&
             b.reg(PFIFO + 0x1220, 1) && b.reg(PFIFO + 0x122c, push_object >> 4),
             b.gpu.model.name, "CACHE1 DMA channel setup");
+    // NV2A's driver loads the channel's graphics context itself and leaves PGRAPH naming it.
+    if (b.gpu.model.driver_switches_contexts)
+        require(b.reg(NVxx::regs::PGRAPH + 0x148, chid << 24) && b.reg(NVxx::regs::PGRAPH + 0x144, 0x10010100),
+                b.gpu.model.name, "the channel's graphics context current");
 }
 
 // Submit method/data pairs, one method per header, and let the pusher drain.
@@ -202,6 +206,52 @@ void cache1_switch_waits() {
 
 // PGRAPH keeps each channel's subchannel bindings while other channels run: the NV20 RM binds a
 // CLIP object on its own channel once and later sends only NOTIFY and NOP there.
+// NV2A: a method for a channel PGRAPH does not name raises CONTEXT_SWITCH and waits; the driver's handler loads the
+// channel's context image through CHANNEL_CTX_STATUS (788h). A 3D image (word 0 bit 0) brings its vertex constants
+// (192 rows at 231Ch, words w, z, y, x) into both RDI banks; one without the bit leaves them (console, probe v36). A
+// save of a 3D context writes them back.
+u32 rdi_constant(board &b, u32 select, u32 row, u32 component) {
+    b.reg(NVxx::regs::PGRAPH + 0x750, (select << 16) | (row * 16 + (3 - component) * 4));
+    return b.reg(NVxx::regs::PGRAPH + 0x754);
+}
+void driver_context_switch() {
+    constexpr u32 PGRAPH = NVxx::regs::PGRAPH, image = 0x10000, plain = 0x14000, rows = 0x231c;
+    board b(NVxx::nv2a, 16u << 20);
+    open_channel(b, 3);
+    require(b.reg(PGRAPH + 0x144, 0) && b.reg(PGRAPH + 0x140, 0x1000), "NV2A", "no context current, CONTEXT_SWITCH on");
+    const u32 put = b.gpu.pfifo.cache.dma_put;
+    b.ram32(pushbuffer + put, (1u << 18) | 0x100);
+    b.ram32(pushbuffer + put + 4, 0);
+    require(b.reg(PFIFO + 0x1240, put + 8), "NV2A", "DMA_PUT accepted");
+    b.gpu.pfifo_pull();
+    require(b.gpu.pfifo.cache.dma_get == put + 4, "NV2A", "the method (past its header) waits for its context");
+    require(b.reg(PGRAPH + 0x100) == 0x1000 && b.reg(PGRAPH + 0x704) == ((3u << 20) | 0x100), "NV2A",
+            "CONTEXT_SWITCH names the channel and the method");
+    for (u32 r = 0; r < 192; ++r)
+        for (u32 j = 0; j < 4; ++j) {
+            b.instance32(image + rows + r * 16 + j * 4, 0x5a000000u | r << 8 | j);
+            b.instance32(plain + rows + r * 16 + j * 4, 0xa5000000u | r << 8 | j);
+        }
+    b.instance32(image, 1);
+    b.instance32(plain, 0);
+    // The handler: name the channel, load its image, name it again, mark it current, acknowledge.
+    require(b.reg(PGRAPH + 0x148, 3u << 24) && b.reg(PGRAPH + 0x784, image >> 4) && b.reg(PGRAPH + 0x788, 1),
+            "NV2A", "context load");
+    require(b.reg(PGRAPH + 0x148) == 1, "NV2A", "a load sets CTX_USER from word 0");
+    require(b.reg(PGRAPH + 0x148, (3u << 24) | 1) && b.reg(PGRAPH + 0x144, 0x10010100) && b.reg(PGRAPH + 0x100, 0x1000),
+            "NV2A", "context current, interrupt acknowledged");
+    require(b.gpu.pfifo.cache.dma_get == put + 8, "NV2A", "the method runs once the context is loaded");
+    require(rdi_constant(b, 0x17, 96, 0) == 0x5a006003u && rdi_constant(b, 0xcc, 96, 3) == 0x5a006000u &&
+            rdi_constant(b, 0x17, 0, 1) == 0x5a000002u, "NV2A", "a 3D image's constants, both banks");
+    require(b.reg(PGRAPH + 0x784, plain >> 4) && b.reg(PGRAPH + 0x788, 1) && rdi_constant(b, 0x17, 96, 0) == 0x5a006003u,
+            "NV2A", "an image without the 3D bit leaves the constants");
+    b.instance32(image + rows + 96 * 16 + 12, 0);
+    require(b.reg(PGRAPH + 0x148, (3u << 24) | 1) && b.reg(PGRAPH + 0x784, image >> 4) && b.reg(PGRAPH + 0x788, 2),
+            "NV2A", "context save");
+    require(b.read_instance32(image) == ((3u << 24) | 1) && b.read_instance32(image + rows + 96 * 16 + 12) == 0x5a006003u,
+            "NV2A", "a 3D context's save writes CTX_USER and its constants");
+}
+
 void channel_bindings() {
     board b(NVxx::nv20(0x00016183), 16u << 20);
     open_channel(b, 0);
@@ -882,6 +932,37 @@ void vertex_state_program() {
     require(constants == before, "nv2a", "a write above c191 changes no constant");
 }
 
+// Fixed-function methods that also write XF context rows, as a console reads them back (probe v28 xf_context):
+// light n's local position to c(40+n) with z in w too, its spot direction to c(48+n), the eye position to c56, the
+// fog plane to c57, texture stage n's texgen planes to c(64+8n) on and its texture matrix to c(68+8n) on. Other
+// fixed-function state (here a light's diffuse color) writes no row.
+void fixed_function_context_rows() {
+    board b(NVxx::nv2a, 0x800000);
+    b.gpu.pgraph.context_cache[0][0] = 0x97;
+    const auto &constants = b.gpu.pgraph.transform_constants;
+    const auto row = [&](u32 r) { return std::array<u32, 4>{constants[r * 4], constants[r * 4 + 1], constants[r * 4 + 2], constants[r * 4 + 3]}; };
+    const auto send = [&](u32 method, u32 count, u32 first) {
+        for (u32 i = 0; i < count; ++i) b.gpu.pgraph_method(0, method + i * 4, first + i);
+    };
+    send(0x1000 + 2 * 0x80 + 0x5c, 3, 0x100); // light 2 local position
+    send(0x1000 + 2 * 0x80 + 0x4c, 4, 0x200); // light 2 spot direction
+    send(0x0a50, 4, 0x300);                   // eye position
+    send(0x09d0, 4, 0x400);                   // fog plane
+    send(0x0840 + 1 * 0x40, 16, 0x500);       // stage 1 texgen planes
+    send(0x06c0 + 3 * 0x40, 16, 0x600);       // stage 3 texture matrix
+    require(row(42) == std::array<u32, 4>{0x100, 0x101, 0x102, 0x102}, "nv2a", "a light's local position, z in w");
+    require(row(50) == std::array<u32, 4>{0x200, 0x201, 0x202, 0x203}, "nv2a", "a light's spot direction");
+    require(row(56) == std::array<u32, 4>{0x300, 0x301, 0x302, 0x303} &&
+            row(57) == std::array<u32, 4>{0x400, 0x401, 0x402, 0x403}, "nv2a", "the eye position and fog plane");
+    require(row(72) == std::array<u32, 4>{0x500, 0x501, 0x502, 0x503} &&
+            row(75) == std::array<u32, 4>{0x50c, 0x50d, 0x50e, 0x50f}, "nv2a", "a stage's texgen planes");
+    require(row(92) == std::array<u32, 4>{0x600, 0x601, 0x602, 0x603} &&
+            row(95) == std::array<u32, 4>{0x60c, 0x60d, 0x60e, 0x60f}, "nv2a", "a stage's texture matrix");
+    const auto before = constants;
+    send(0x1000 + 0x0c, 3, 0x700); // light 0 diffuse
+    require(constants == before, "nv2a", "a light's color writes no row");
+}
+
 // RCC, as a console measures it: the reciprocal's size held to [2^-64, 2^64], with the input's sign.
 void clamped_reciprocal() {
     NVxx::VSH::program_words program{};
@@ -1308,6 +1389,32 @@ void indexed_records(const NVxx::chip &model) {
     d = b.gpu.host.render_commands.size() == 1 ? std::get_if<NVxx::graphics::draw_capture_t>(&b.gpu.host.render_commands[0])
                                                : nullptr;
     require(d && d->count == 4, model.name, "a position written before the BEGIN leaves an inline-array quad its four vertices");
+    // Inline attributes fill whole dwords: an S32K x1 after a position takes a dword of its own (Murakumo's sparks,
+    // whose vertex is 28 bytes, the index's dword holding a float of which the S32K reads the low half).
+    b.gpu.host.render_commands.clear();
+    for (u32 a = 0; a < 16; ++a) b.gpu.pgraph_method(0, 0x1760 + 4 * a, 0x02);
+    b.gpu.pgraph_method(0, 0x1760, 16u << 8 | 3u << 4 | 2u); // v0: three floats
+    b.gpu.pgraph_method(0, 0x1768, 16u << 8 | 1u << 4 | 5u); // v2: one S32K
+    b.gpu.pgraph_method(0, 0x17fc, 5);
+    for (u32 n = 0; n < 3; ++n) {
+        for (u32 c = 0; c < 3; ++c) {
+            const float value = float(n * (c + 1));
+            u32 word;
+            std::memcpy(&word, &value, 4);
+            b.gpu.pgraph_method(0, 0x1818, word);
+        }
+        b.gpu.pgraph_method(0, 0x1818, 0x41600000u | n);
+    }
+    b.gpu.pgraph_method(0, 0x17fc, 0);
+    d = b.gpu.host.render_commands.size() == 1 ? std::get_if<NVxx::graphics::draw_capture_t>(&b.gpu.host.render_commands[0])
+                                               : nullptr;
+    bool padded = d && d->count == 3 && d->slot[0] >= 0 && d->slot[2] >= 0;
+    for (u32 n = 0; padded && n < 3; ++n) {
+        const auto &position = d->vertices[static_cast<size_t>(n) * d->stride + static_cast<u32>(d->slot[0])];
+        const auto &index = d->vertices[static_cast<size_t>(n) * d->stride + static_cast<u32>(d->slot[2])];
+        padded = position[0] == float(n) && position[1] == float(2 * n) && position[2] == float(3 * n) && index[0] == float(n);
+    }
+    require(padded, model.name, "an inline array's S32K x1 takes a whole dword");
 }
 
 // Indexed draws of one state, one after another, are one command (merge_draw), a part each, each
@@ -2199,6 +2306,7 @@ int main() {
     legacy_attributes(NVxx::nv2a);
     legacy_attributes(NVxx::nv20(0x00016183));
     vertex_state_program();
+    fixed_function_context_rows();
     clamped_reciprocal();
     render_flush(NVxx::nv2a);
     render_flush(NVxx::nv20(0x00016183));
@@ -2207,6 +2315,7 @@ int main() {
     set_object(NVxx::nv20(0x00016183), 0x011);
     channel_hash();
     channel_bindings();
+    driver_context_switch();
     cache1_switch_waits();
     reference_counter(NVxx::nv2a);
     reference_counter(NVxx::nv20(0x00016183));

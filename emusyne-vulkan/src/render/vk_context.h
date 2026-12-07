@@ -5,6 +5,7 @@
 #ifdef JSM_VULKAN
 #include <array>
 #include <vulkan/vulkan.h>
+#include <string>
 #include <vector>
 
 struct SDL_Window;
@@ -28,12 +29,18 @@ struct vk_context {
     VkSampler sampler_nearest{};
     VkSampler sampler_linear{};
     VkPhysicalDeviceProperties props{};
+    // The GPU to use, by its name (the app's "GPU to use" setting); empty, or no device by that name, picks the
+    // best: a discrete GPU before an integrated one. devices lists every usable GPU's name, as the pick found them.
+    std::string preferred_device;
+    std::vector<std::string> devices;
     bool frag_stores_atomics{};
     // Occlusion queries count exactly the samples that pass (VK_QUERY_CONTROL_PRECISE_BIT).
     bool occlusion_precise{};
     // Depth clamping instead of clipping (VkPipelineRasterizationStateCreateInfo::depthClampEnable).
     bool depth_clamp{};
     bool dual_source_blend{};
+    // Anisotropic filtering (VkSamplerCreateInfo::anisotropyEnable), up to props.limits.maxSamplerAnisotropy.
+    bool sampler_anisotropy{};
     bool texture_compression_bc{};
     bool frag_shader_interlock{};
     // VK_KHR_fragment_shader_barycentric: a fragment reads each of its primitive's vertices' values.
@@ -112,9 +119,12 @@ struct vk_context {
     bool swapchain_readable{};
     std::vector<VkImage> swapchain_images;
     std::vector<VkImageView> swapchain_views;
+    u32 swapchain_generation{}; // counts the swapchains made: views of an older one are gone
     u32 swapchain_min_images{};
     bool software_render{false};
     bool recreate_swapchain();
+    // Android destroys a window's surface while its activity is in the background; a new one comes with it back.
+    bool recreate_surface();
     // Wayland never reports the swapchain out of date when the window's size or scale changes: it follows the
     // window's pixel size itself.
     bool follow_window_size();

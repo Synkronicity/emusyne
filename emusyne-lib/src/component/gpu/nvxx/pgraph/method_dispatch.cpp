@@ -80,7 +80,8 @@ bool core::pgraph_apply(u32 subchannel, u32 method, u32 parameter) {
         if (outcome == method_outcome::not_mine) owner = 5;
     }
     if (outcome != method_outcome::not_mine) return outcome == method_outcome::applied;
-    if (apply_fixed_function(pgraph.fixed_function, method, parameter)) {
+    if (apply_fixed_function(pgraph.fixed_function, method, parameter,
+                             {pgraph.transform_constants, pgraph.constant_blocks.written})) {
         pgraph.fixed_blocks.written = true;
         return true;
     }

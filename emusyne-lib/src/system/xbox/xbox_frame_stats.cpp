@@ -67,7 +67,7 @@ void FRAME_STATS::note_frame() {
     const u64 cycles = (bus->dynamic.enabled ? bus->dynamic.cpu_cycles : bus->cpu.cpu_clock()) / 100;
     const u64 wait = bus->cpu.wait_idle_ticks / 100;
     const u64 idle = bus->dynamic.enabled ? bus->dynamic.idle_cycles / 100 : (bus->cpu.idle_ticks + bus->cpu.wait_idle_ticks) / 100;
-    const u64 fence = bus->dynamic.charged_cycles / 100, flips = bus->gpu.guest_flips;
+    const u64 fence = bus->dynamic.charged_cycles / 100, flips = bus->gpu.guest_frames();
     const u8 mode = bus->dynamic.enabled ? (bus->dynamic.paced ? 1 : 2) : 0;
     const bool counted = !bus->dynamic.enabled || bus->dynamic.cycles_counted();
     if (primed && mode == last_mode && counted == last_counted && !bus->stopped.valid &&

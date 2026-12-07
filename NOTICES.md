@@ -1,7 +1,8 @@
 # Third-Party Notices
 
 Emusyne is distributed under the PolyForm Noncommercial License 1.0.0, with an
-additional permission for videos, streams and other content (see `LICENSE`).
+additional permission for videos, streams and other content, and no license for
+machine-learning training (see `LICENSE`).
 That license covers Emusyne's own code only. The third-party code below keeps its
 original license, and the required copyright and permission notices are kept,
 either in the component's own license file or source headers or reproduced below.
@@ -24,10 +25,12 @@ Releases before this one were distributed under the MIT License, and stay so.
 | zstd, in libchdr (Meta Platforms, Inc. and affiliates) | `emusyne-gui/vendor/libchdr/deps/zstd-1.5.7` | BSD (below; chosen of its BSD or GPLv2 licenses) |
 | LZMA SDK, in libchdr (Igor Pavlov) | `emusyne-gui/vendor/libchdr/deps/lzma-25.01` | Public domain (`LICENSE`) |
 | miniz, in libchdr | `emusyne-gui/vendor/libchdr/deps/miniz-3.1.1` | MIT |
+| Freeverb (Jezar at Dreampoint), its comb and allpass design and tunings in Symphony's reverb | `emusyne-lib/src/system/xbox/apu/hle_freeverb.h` | Public domain |
 | clownresampler (Clownacy) | `emusyne-gui/vendor/clownresampler` | Zero-clause BSD (`LICENCE.txt`) |
 | stb_image, stb_image_write (Sean Barrett) | `emusyne-gui/vendor/stb_image.h`, `stb_image_write.h` | Public domain or MIT (end of each file) |
 | tinyfiledialogs (Guillaume Vareille) | `emusyne-gui/vendor/tinyfiledialogs` | zlib (in `tinyfiledialogs.h`) |
 | Vulkan Memory Allocator (Advanced Micro Devices) | `emusyne-gui/vendor/vma` | MIT (in `vk_mem_alloc.h`) |
+| Mesa's Turnip (freedreno's Vulkan driver), in the Android APK | built apart from Emusyne; packaged from `EMUSYNE_ANDROID_TURNIP` | MIT, with the other permissive licenses Mesa's `docs/license.rst` lists |
 | nxdk runtime, inside the Xbox dashboard `xboxdash.xbe` | `emusyne-lib/src/system/xbox/dashboard` | MIT; CC0-1.0 (PDCLib); Apache-2.0 with the LLVM exception (compiler-rt builtins) |
 
 Not bundled: the PC's Bochs system and VGA BIOS (LGPL) are downloaded by the user

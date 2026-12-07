@@ -21,6 +21,7 @@ struct core_family_description;
 struct core_mode_description;
 struct jsm_core_option;
 struct ImDrawList;
+struct Binding;
 union SDL_Event;
 
 struct console_ui {
@@ -58,6 +59,7 @@ struct console_ui {
     const std::vector<BIOSCheckResult> &bios_files(imgui_emusyne_app &app, jsm::systems system) const;
     void bios_files_changed() { bios_results_system = -1; }
     void choose_bios_folder(imgui_emusyne_app &app, jsm::systems system);
+    void choose_bios_file(imgui_emusyne_app &app, jsm::systems system, int index);
     void find_bios();
     void poll_bios_scan(imgui_emusyne_app &app);
     [[nodiscard]] bool take_bios_change() {
@@ -69,6 +71,8 @@ struct console_ui {
     [[nodiscard]] float bios_search_progress() const { return bios_scan.progress(); }
     [[nodiscard]] std::string recent_toast() const;
     void render_xbox_disk_choice(imgui_emusyne_app &app);
+    void render_surround_question(imgui_emusyne_app &app);
+    void open_audio_advanced(imgui_emusyne_app &app); // Audio settings, Advanced open (from the 5.1 question)
     // A load error (application.cpp's load_error_*), over the console: the desktop's modal takes a mouse.
     // One that refuse_off_on_host raised can turn its system on here.
     void render_load_error(imgui_emusyne_app &app);
@@ -106,27 +110,32 @@ struct console_ui {
 
     // One row of a settings list: a heading or a note (no option), an option, or an action.
     struct settings_row {
-        enum kind_t { heading, note, model, option, fast_forward, on_boot, stick_dpad, other_settings, controllers,
+        enum kind_t { heading, note, model, option, advanced_toggle, fast_forward, on_boot, stick_dpad, audio, audio_preset, audio_reset, audio_rate, audio_ramp, other_settings, controllers,
                       pad_player, keyboard_player, deck_rumble, invert_y, stick_dead_zone, trigger_dead_zone,
                       bios_folder, bios_file, bios_find, games_folder, games_folder_add, window_mode, full_gui, perf_log, inspector_memory, save_report, hotkeys, hotkey,
                       xbox_saves, xbox_disk, xbox_disk_new, xbox_disk_own, xbox_hardware, systems, system, systems_all, systems_none,
                       mic_enabled, mic_mode, mic_indicator, mic_input, mic_gain, mic_level, voice_input, voice_output,
+                      mapping_all, mapping_type, map_type_choice, map_generic_pad, map_generic_key, map_type_pad,
+                      map_type_key, map_reset,
                       quit } kind{heading};
         std::string label;
         std::string key;         // the option's key; hotkey: its action ([hotkeys]); system: its family's ID;
                                  // xbox_hardware: its machine configuration field; voice_input and voice_output: the
                                  // voice device's label
         int index{};             // pad_player: the pad; invert_y and the dead zones: 0 the left, 1 the right;
-                                 // bios_file: the file's place in the model's BIOS check; games_folder: its place
+                                 // bios_file: the file's place in the model's BIOS check; games_folder: its place;
+                                 // map_generic_pad and map_generic_key: the standard place (input_layers.h)
     };
-    // The settings lists: a system's, Other settings, Controllers, Hotkeys.
-    enum class settings_page { system, other, controllers, hotkeys, systems };
+    // The settings lists: a system's, Other settings, Controllers, Hotkeys, Systems, and Controllers' button
+    // mappings: all systems', and a controller type's.
+    enum class settings_page { system, audio, other, controllers, hotkeys, systems, mapping_all, mapping_type };
     // The orders the home's systems and a games list are in: the most recently used first, then those never
     // used in alphabetical order; alphabetical; the favorites first, then the rest, each part as Last used.
     enum class sort_mode { last_used, alphabetical, favorites };
 
 private:
-    enum class screen { home, games, settings, other_settings, controllers, hotkeys, xbox_saves, systems };
+    enum class screen { home, games, settings, audio_settings, other_settings, controllers, hotkeys, xbox_saves, systems, mapping_all,
+                        mapping_type };
     struct nav_input {
         bool up{}, down{}, left{}, right{}, accept{}, back{}, tab_prev{}, tab_next{}, alt{}, alt2{};
         bool letter_prev{}, letter_next{}; // the triggers: the games list's previous or next letter
@@ -190,8 +199,10 @@ private:
     bool menu_open{};
     bool menu_asked{};                        // open_menu
     double strip_until{};                     // menu_strip shows until then
-    int menu_page{};                        // 0 the menu, 1 settings, 2 Other settings, 3 Controllers, 4 Hotkeys
+    int menu_page{};                        // 0 the menu, 1 settings, 2 Other settings, 3 Controllers, 4 Hotkeys,
+                                            // 5 Button mapping (all systems), 6 Button mapping (this controller), 7 Audio
     int controllers_back{};                   // the page Controllers goes back to
+    int audio_back{};                         // the page Audio goes back to
     // One offered system scopes the session to it (render), as a build of one system is; the chosen systems'
     // revision (Settings > Systems) that was last looked at.
     bool scope_auto{};
@@ -235,8 +246,14 @@ private:
     bool bios_panel_shown{};                  // the missing-BIOS panel was up last frame
     bool load_error_shown{};                  // the load-error panel was up last frame
     bool bios_recheck{};                      // a folder was chosen or a search applied: may the launch go on?
+    bool advanced_options_open{};             // collapsible "Advanced" options section (collapsed by default)
+    bool audio_advanced_open{};               // collapsible "Advanced" options on the Audio page (collapsed by default)
+    u32 audio_route_sig_seen{};
+    float audio_route_alpha{1.0f};
     int disk_focus{};
     bool disk_panel_shown{};
+    int surround_focus{};
+    bool surround_panel_shown{};
     bool quit_asked{};                        // B on the first screen: "Quit?" is up
     // A computer's game chosen in this interface alone: the panel that says it needs the full GUI is up.
     const core_family_description *computer_asked{};
@@ -251,6 +268,26 @@ private:
     // buttons and keys are the wait's: nothing else reads them.
     std::string binding_key, binding_label;
     double binding_until{};                   // the wait ends with nothing chosen
+    // A button mapping row's wait (binding_key names it too): the row, whose kind says whether a controller's input
+    // or a key answers it.
+    settings_row binding_row;
+    // The controller type the "this controller" mapping page shows (a device type id).
+    std::string mapping_type_id;
+    // The controller type that page opens on: player 1's in the running game, else the one this system's player 1
+    // last had, else the system's first.
+    std::string default_mapping_type(imgui_emusyne_app &app, const char *core_key) const;
+    // The system whose built-in layout the mapping pages show.
+    jsm::systems mapping_system(imgui_emusyne_app &app) const;
+    // A mapping row's binding, where it comes from, and whether this page's layer set it.
+    struct mapping_state {
+        std::string value, from;
+        bool set_here{};
+    };
+    mapping_state mapping_row_state(imgui_emusyne_app &app, const settings_row &row, const char *core_key) const;
+    // Y on a mapping row: its binding on this page's layer goes, and the row shows the layer below.
+    void clear_mapping(imgui_emusyne_app &app, const settings_row &row, const char *core_key);
+    // The wait's answer, a controller's input or a key, becomes the row's binding.
+    void set_mapping(imgui_emusyne_app &app, const settings_row &row, const char *core_key, const Binding &b);
     nav_input clicked{};                      // a hint the mouse chose, answered as its button next frame
     nav_input scripted{};                     // a UI script's controller button, for the next frame
     bool scripted_any{};

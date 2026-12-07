@@ -37,6 +37,7 @@
 #include "xbox_titles.h"
 #include "apu/pci.h"
 #include "apu/host.h"
+#include "apu/hle_freeverb.h"
 #include "apu/xbox_aci.h"
 #include "apu/xbox_apu.h"
 #include "gpu/xbox_gpu.h"
@@ -163,6 +164,8 @@ struct core final : jsm_system {
     u64 apu_frame_deadline() const;
     bool walk_idle_voices(bool fresh);
     bool bootstrap_apu();
+    // Audio DSPs "Symphony": with the DSPs off, the built-in reverb fed by the effect sends.
+    std::atomic<bool> symphony_reverb{false};
     void advance_apu(u64 now);
     bool service_apu_dma(DSP56300::core &dsp, u64 now);
     bool run_dsps(u64 end);
@@ -190,6 +193,7 @@ struct core final : jsm_system {
     u64 apu_deadline() const;
     bool apu_memory_offset(u32 address, u32 width, u32 &offset) const;
     APU::host apu_host;
+    APU::hle_freeverb freeverb{};
     void set_apu_thread_host(void (*wait)(const volatile u64 *word, u64 seen, u32 us), void (*setup)() = nullptr,
                              bool (*nap)(u64 ticks) = nullptr,
                              void (*sleep)(const volatile u64 *word, u64 seen, u32 us) = nullptr,
@@ -334,6 +338,12 @@ struct core final : jsm_system {
     void dynamic_host_work(u64 began);
     void dynamic_charge(u64 began);
     void dynamic_resume();
+    // The frontend runs the machine again after stopping it: the next resume re-anchors the clock to now, so
+    // the stop is not guest time. Any other gap between frames (a slow host frame) is guest time. Keyed on
+    // play(), not pause(): play() comes while the machine is stopped, so the resume it marks follows the gap;
+    // a pause() can land just before one last frame, whose resume would take it too early.
+    std::atomic<bool> play_signaled{false};
+    void play() override { play_signaled.store(true, std::memory_order_release); }
     void dynamic_suspend();
     void begin_dynamic_slice(u64 event_board);
     [[nodiscard]] bool pace_dynamic_slice();
@@ -447,10 +457,18 @@ struct core final : jsm_system {
             return;
         }
         if (apu_host.surround.age <= 2 && apu.se_control == 0x0f) return;
+#ifdef EMUSYNE_AUDIO_CAPTURE
+        apu_host.watch.stereo_frames.fetch_add(1, std::memory_order_relaxed);
+#endif
         const f32 frame[6]{left, 0.0f, right, 0.0f, 0.0f, 0.0f};
         audio_ring->push_frames(frame, 1);
     }
     void attach_surround_tap();
+#ifdef EMUSYNE_AUDIO_CAPTURE
+    void watch_dsp_frame(bool ep_frame);
+    void watch_voice_mix(u64 frame, bool mixed, bool rendering);
+    void watch_owed_render(bool at_frame_start);
+#endif
     enum class timing : u8 { fixed, paced, uncapped };
     std::atomic<i32> timing_request{-1};
     u8 lockstep{};
@@ -517,6 +535,7 @@ struct core final : jsm_system {
     u32 dsp_held_phase{};
     void switch_dsps(u64 now);
     void mix_without_dsps(bool rendered);
+    void lfe_lowpass_without_dsps(std::array<f32, 32 * 6> &frames);
     bool enter_dynamic_timing(bool paced);
     void leave_dynamic_timing();
     void set_dynamic_pacing(bool paced);

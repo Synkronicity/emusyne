@@ -6,8 +6,11 @@ template<class Check> bool gpu_graph_control_tests(Check check) {
     gpu.write(0x400780,4,0x110a);
     if(!check(gpu.write(0x400080,4,0) && gpu.read(0x400080,4,value) && value==0 && gpu.pgraph.table_offset()==0x110a0))return false;
     gpu.write(0x400084,4,0x00118700);gpu.write(0x40008c,4,0xf3de0479);
-    if(!check(!gpu.write(0x400080,4,0x10000) && !gpu.write(0x400080,4,0xffffffff) && gpu.pgraph.control.values[graphics_control::debug1]==0x00118700 && gpu.pgraph.control.values[graphics_control::debug3]==0xf3de0479 && gpu.pgraph.table_offset()==0x110a0))return false;
-    if(!check(!gpu.write(0x400084,4,0x01118700) && gpu.read(0x400084,4,value) && value==0x00118700 && !gpu.write(0x40008c,2,0)))return false;
+    // DEBUG_0 bits 16-18: the context-switch handlers' selective resets, read back until zero is written again.
+    if(!check(gpu.write(0x400080,4,0x70000) && gpu.read(0x400080,4,value) && value==0x70000 && gpu.write(0x400080,4,0) && gpu.read(0x400080,4,value) && value==0))return false;
+    if(!check(!gpu.write(0x400080,4,0x80000) && !gpu.write(0x400080,4,0xffffffff) && gpu.pgraph.control.values[graphics_control::debug1]==0x00118700 && gpu.pgraph.control.values[graphics_control::debug3]==0xf3de0479 && gpu.pgraph.table_offset()==0x110a0))return false;
+    // DEBUG_1 bit 24 invalidates the vertex cache and reads back clear.
+    if(!check(gpu.write(0x400084,4,0x01118700) && gpu.read(0x400084,4,value) && value==0x00118700 && !gpu.write(0x40008c,2,0)))return false;
     gpu.write(0x400b80,4,0x45ead10e);gpu.write(0x400b84,4,0);gpu.write(0x400b88,4,0);
     if(!check(gpu.read(0x400b80,4,value) && value==0x45ead10e && gpu.read(0x400b84,4,value) && value==0 && gpu.read(0x400b8c,4,value) && value==0 && !gpu.read(0x400880,4,value))){std::printf("DBG gc11: %d %d %d\n",gpu.read(0x400b80,4,value),gpu.read(0x400b84,4,value),gpu.read(0x400b8c,4,value));return false;}
     if(!check(gpu.read(0x400700,4,value) && value==0 && gpu.read(0x400720,4,value) && value==0 && gpu.write(0x400720,4,1) && gpu.pgraph.fifo_access==1 && !gpu.write(0x400720,4,3) && !gpu.write(0x400788,4,1)))return false;

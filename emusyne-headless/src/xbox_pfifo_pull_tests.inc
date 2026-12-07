@@ -22,6 +22,8 @@ template<class Check> bool gpu_pfifo_pull_tests(XBOX::core &b,Check check) {
     b.write_memory(push+0x14,0xfeedbeef,4);
     // Enable CACHE1 DMA pushing on channel 0, and PGRAPH's FIFO access as the kernel does.
     write(0x400720,1);
+    // Channel 0's graphics context current, as the kernel's context-switch handler leaves it once it has loaded it.
+    write(0x400148,0);write(0x400144,0x10010100);
     write(0x2500,1);write(0x2504,1);write(0x2508,1);
     write(0x3200,1);write(0x3204,0x00000100);write(0x3220,1);
     write(0x322c,0x00000010); // dma instance 0x100 >> 4

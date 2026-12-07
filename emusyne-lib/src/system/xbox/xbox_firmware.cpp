@@ -24,8 +24,9 @@ void core::load_BIOS(multi_file_set &files) {
     apu.ep.y_rom_image.reset();
     apu.ep.y_rom = {};
     apu.ep.reset();
-    std::span<const u8> bios, boot, console, encoder;
-    bool console_supplied = false, encoder_supplied = false;
+    // No dolby_ep.bin: DirectSound loads the game's own Dolby program into the EP at boot.
+    std::span<const u8> bios, boot, console;
+    bool console_supplied = false;
     for (auto &file : files.files) {
         const auto bytes = std::span(static_cast<const u8 *>(file.buf.ptr), file.buf.size);
         if (!std::strcmp(file.name, "mcpx_1.0.bin")) boot = bytes;
@@ -33,9 +34,6 @@ void core::load_BIOS(multi_file_set &files) {
         else if (!std::strcmp(file.name, "eeprom.bin")) {
             console = bytes;
             console_supplied = true;
-        } else if (!std::strcmp(file.name, "dolby_ep.bin")) {
-            encoder = bytes;
-            encoder_supplied = true;
         }
     }
     smbus.eeprom = {};
@@ -49,10 +47,6 @@ void core::load_BIOS(multi_file_set &files) {
         smbus.eeprom.load(generated_eeprom);
     }
     bind_machine_nvram();
-    if (encoder_supplied && !apu.ep.load_encoder_rom(encoder)) {
-        firmware_ready = false;
-        return;
-    }
     // The EP's Y ROM: the Dolby Digital encoder's tables, from ATSC A/52.
     apu.ep.load_computed_y_rom();
     load_firmware(bios, boot);

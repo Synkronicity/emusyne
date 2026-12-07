@@ -2,6 +2,7 @@
 #include <string>
 #include <vector>
 #include "render/nvxx_renderer_vk.h"
+#include "render/vk_driver_info.h"
 #include "helpers/console_diagnostics.h"
 #include "helpers/report_unmodelled.h"
 #include "helpers/work_pool.h"
@@ -1038,6 +1039,18 @@ bool NVxx_renderer::setup(vk_context *context) {
     if (ctx->props.vendorID != 0x5143 && raw_pipeline) raw_fetch = 2;
 #endif
     if (const char *value = test_env("NVXX_RAW_FETCH")) raw_fetch = std::clamp(std::atoi(value), 0, 2);
+    if (ctx->props.vendorID == 0x5143) {
+        // Before E031.50 Qualcomm's compiler builds the generic pipelines alone (render/vk_driver_info.h).
+        VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
+        vkGetPhysicalDeviceProperties2(ctx->phys, &properties);
+        if (const unsigned compiler = qualcomm_compiler_version(driver.driverInfo);
+            compiler && compiler < qualcomm_compiler_specializes) {
+            specializing = false;
+            std::fprintf(stderr, "NVxx_renderer: Qualcomm shader compiler E%03u.%02u: the generic pipelines only\n",
+                         compiler / 100, compiler % 100);
+        }
+    }
     if (const char *value = test_env("NVXX_SPECIALIZE")) specializing = std::atoi(value) != 0;
     fold_key_modes = ctx->props.vendorID != 0x5143; // Qualcomm
     if (ctx->props.vendorID == 0x5143) transform_slots_max = 32;

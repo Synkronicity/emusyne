@@ -852,6 +852,8 @@ VkSampler NVxx_renderer::get_sampler(const NVxx::graphics::tex_stage_t &stage) {
     // FILTER (minify 21:16: nearest, linear, then the four mipmap modes; magnify 27:24; LOD bias
     // 12:0, signed 5.8), CONTROL0's LOD clamps (maximum 17:6, minimum 29:18, 4.8) and, for the
     // border, BORDER_COLOR (A8R8G8B8). A shadow map's border of FFFFFFFFh reads as the farthest depth.
+    // CONTROL0 bits 5:4 are the most anisotropy: 1, 2, 4 or 8 to 1. The GPU takes up to that many bilinear
+    // taps along the footprint's long axis, with the level of detail from its long side over the taps.
     // Vulkan without VK_EXT_custom_border_color, MoltenVK, has three border colours.
     const u32 border = stage.border_color;
     const VkBorderColor border_color = custom_border(border) || border == 0 ? VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK
@@ -860,7 +862,7 @@ VkSampler NVxx_renderer::get_sampler(const NVxx::graphics::tex_stage_t &stage) {
     const u64 key = static_cast<u64>(stage.address & 0xf) | static_cast<u64>(stage.address >> 4 & 0xf0) | static_cast<u64>(stage.address >> 8 & 0xf00) |
                     static_cast<u64>(stage.filter & 0x1fff) << 12 | static_cast<u64>(stage.filter >> 16 & 0x3f) << 25 |
                     static_cast<u64>(stage.filter >> 24 & 0xf) << 31 | static_cast<u64>(stage.control0 >> 6 & 0xffffff) << 35 |
-                    static_cast<u64>(border_color) << 59;
+                    static_cast<u64>(border_color) << 59 | static_cast<u64>(stage.control0 >> 4 & 3) << 62;
     if (auto found = samplers.find(key); found != samplers.end()) return found->second;
     const auto address = [](u32 mode) {
         switch (mode) {
@@ -891,6 +893,10 @@ VkSampler NVxx_renderer::get_sampler(const NVxx::graphics::tex_stage_t &stage) {
     // filter by: one clamped to 0 is magnified.
     info.maxLod = mipmapped ? std::max(info.minLod, static_cast<f32>(stage.control0 >> 6 & 0xfff) / 256.0f) : 0.25f;
     info.borderColor = border_color;
+    if (const u32 aniso = stage.control0 >> 4 & 3; aniso && ctx->sampler_anisotropy) {
+        info.anisotropyEnable = VK_TRUE;
+        info.maxAnisotropy = std::min(static_cast<f32>(1u << aniso), ctx->props.limits.maxSamplerAnisotropy);
+    }
     VkSampler sampler{};
     if (vkCreateSampler(ctx->device, &info, nullptr, &sampler) != VK_SUCCESS) return ctx->sampler_linear;
     samplers.emplace(key, sampler);

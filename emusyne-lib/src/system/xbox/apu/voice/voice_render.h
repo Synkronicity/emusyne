@@ -31,7 +31,13 @@ using page_map = const u8 *(*)(void *, u64);
 // A voice turned itself off at a one-shot buffer's end or when its amplitude envelope has
 // released, for the board to notify the host. A stream voice also reports the SSL lists it
 // finished, each for its own notifier. The first 64 voices are 3D voices.
-struct voice_job { std::array<u32, 32> record{}; voice_state *state{}; bool ended{}; u8 ssl_done{}; bool three_d{}; };
+struct voice_job {
+    std::array<u32, 32> record{}; voice_state *state{}; bool ended{}; u8 ssl_done{}; bool three_d{};
+#ifdef EMUSYNE_AUDIO_CAPTURE
+    // The audio watch: a persisting stream that ran dry in this frame, and the samples it played first.
+    bool starved{}; u8 played{};
+#endif
+};
 // 3D voices: their routes 0-3 go to the four HRTF submixes, SET_HRTF_SUBMIXES, rather than to
 // VBIN's bins, through the HRTF filter of the entry a voice names in the HRTF target table,
 // CFG_HRTF_TARGET 15:0; FFFFh, none, leaves those routes silent. The HRTF headroom,

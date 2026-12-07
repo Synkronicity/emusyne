@@ -9,12 +9,15 @@
 #include <memory>
 #include <optional>
 #include <atomic>
+#include <chrono>
+#include <string_view>
 #include "build.h"
 #include "helpers/int.h"
 #include "chd_loader.h"
 #include "chd_source.h"
 #include "host_fs_dir.h"
 #include "bios_service.h"
+#include "host_profile.h"
 
 class AppSettings; // forward declaration — full definition in app_settings.h
 class voice_audio;
@@ -209,11 +212,6 @@ struct machine_bundle_manifest {
 bool read_machine_bundle(const char *path, machine_bundle_manifest &manifest);
 bool find_machine_bundle_for_anchor(jsm::systems system, std::string_view anchor_path, std::string &bundle_path);
 bool machine_container_disk_region(std::string_view path, u64 &offset, u64 &size);
-// A Steam Deck by its firmware's names: Valve's Jupiter, LCD, or Galileo, OLED; Steam sets
-// SteamDeck=1 on one.
-bool host_is_steam_deck();
-enum class host_platform { windows, macos, gnu_linux, android, steam_deck };
-bool host_is(host_platform platform);
 struct core_mode_description;
 struct core_family_description;
 bool core_mode_off_here(const core_mode_description &mode);
@@ -232,10 +230,63 @@ bool gui_mode_available(const AppSettings &settings, const core_mode_description
 bool gui_mode_chosen(const AppSettings &settings, const core_mode_description &mode);
 i32 implied_option_default(const AppSettings &settings, const char *core_key, jsm::systems kind,
                            const char *key, i32 fallback);
-bool five_one_output_supported();
-// The default output has more than two channels: a 5.1 or 7.1 output, or headphones under
-// Windows Sonic or Dolby Atmos.
-bool five_one_wanted(const AppSettings &settings, const char *core_key, jsm::systems kind);
+// The Xbox's sound from the game to the host output, as the Audio settings and the output make it. Decided by,
+// first to last: an Advanced override (headphones_spatial, speakers_layout, xbox_sensaura_xtc), then 5.1 surround
+// sound with Listening on and its Headphones or Speakers downmix, then the platform's defaults for those.
+struct xbox_audio_route {
+    enum class endpoint_kind : u8 { headphones = 1, speakers = 2 };
+    // What the host does with the game's sound. The numbers are no option's.
+    enum class render_kind : u8 {
+        console_stereo = 0, // the console's own stereo, a 2-channel ring
+        discrete_51,        // the 5.1 to the output's own channels
+        fold,               // Symphony fold: the 5.1 folded to stereo (ITU-R BS.775)
+        binaural,           // Symphony binaural
+        os_mac,             // Apple's spatial mixer
+        os_windows,         // the Windows spatial bed (Sonic, Atmos)
+    };
+    // The Headphones and Speakers downmix choices (headphones_downmix, speakers_downmix).
+    static constexpr i32 downmix_binaural = 0, downmix_fold = 1, downmix_os = 2;
+
+    endpoint_kind endpoint{endpoint_kind::speakers};
+    render_kind render{render_kind::console_stereo};
+    bool surround{true};           // 5.1 surround sound, as set
+    bool advanced_override{false}; // an Advanced option decided the route, not the settings above
+    bool os_fallback{false};       // the downmix asked for the operating system's, which is off here
+    bool sensaura_xtc{false};
+    bool dsp_accurate{true};
+    i32 dsp_mode{1}; // xbox_dsp_emulation as the core takes it: 1 On, 2 Symphony, 0 Off
+    u32 ring_channels{6};
+    u32 host_channels{2};
+    bool os_spatial_available{false};
+    bool discrete_51_available{false}; // the output has more than two channels
+    bool wide_output{false};           // more than two speakers: not a 7.1 mix Windows renders for headphones
+    bool speakers_51_available{false}; // 5.1 Surround for speakers: discrete, or macOS's spatial mixer
+    bool mac_spatial{false};
+    audio_sink_preference sink_preference{audio_sink_preference::miniaudio_out};
+    bool force_stereo_output{false};
+    audio_downmix_mode downmix{audio_downmix_mode::itu_bs775};
+
+    [[nodiscard]] u32 signature() const noexcept {
+        return static_cast<u32>(endpoint)
+             | (static_cast<u32>(render) << 4)
+             | (static_cast<u32>(sensaura_xtc) << 12)
+             | (static_cast<u32>(mac_spatial) << 14)
+             | (static_cast<u32>(sink_preference) << 16)
+             | (static_cast<u32>(force_stereo_output) << 18)
+             | (static_cast<u32>(downmix) << 20);
+    }
+};
+xbox_audio_route resolve_xbox_audio_route(const AppSettings &settings, const char *core_key, bool force_probe = false);
+bool xbox_audio_option_visible(std::string_view key, const AppSettings &settings, const char *core_key);
+// The options that choose the host's route (Listening on, the downmixes, the Advanced routes): an apply_live_xbox_audio
+// after a change.
+bool xbox_audio_route_key(std::string_view key);
+bool xbox_audio_option_live(std::string_view key, const AppSettings &settings, const char *core_key,
+                            u32 active_ring_channels);
+void sync_xbox_audio_option_change(AppSettings &settings, const char *core_key, std::string_view key,
+                                   i32 new_value, jsm_system *sys = nullptr);
+// Audio DSPs as the core takes them (option_changed): 1 On, 2 Symphony, 0 Off; Automatic resolved.
+i32 xbox_dsp_mode(const AppSettings &settings, const char *core_key);
 bool create_blank_machine_container(std::string_view path, const blank_media_profile_description &profile,
     std::string &error);
 bool import_machine_container(std::string_view source_path, std::string_view destination_path,
@@ -642,6 +693,19 @@ public:
     bool draw_waveform2(W2FORM& wf);
     void image_view_present(debugger_view &dview, my_texture &tex);
     void setup_audio(AppSettings *settings = nullptr);
+    // The audio set up again, before the machine powers on: a route with other channels (5.1 surround sound
+    // answered at the first Xbox start).
+    void restart_audio(AppSettings &settings);
+    // reprobe: the output is probed again first (an Audio option changed); the per-frame poll reads it as cached.
+    void apply_live_xbox_audio(AppSettings &settings, bool force_reopen = false, bool reprobe = true);
+    void poll_audio_backend(AppSettings *settings = nullptr);
+    u32 active_audio_ring_channels{};
+    u32 last_applied_audio_route_sig{};
+    bool last_applied_mac_spatial{};
+    bool xbox_audio_route_initialized{};
+    i32 last_xbox_dsp_opt{-2};
+    u32 last_audio_output_generation{};
+    u32 last_audio_probes_landed{};
     void setup_tracing();
     void capture_screenshot_png(std::vector<u8> &out);
     bool set_port_device_type(device_instance_id parent_id, std::string_view port_id, std::string_view device_type_id);

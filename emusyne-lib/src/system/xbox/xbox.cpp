@@ -416,6 +416,7 @@ void core::reset() {
         apu_host.surround.nodes = 0;
         apu_pci = {};
         apu.reset();
+        freeverb.reset();
         rebase_apu_thread();
     }
     smbus.io = {};

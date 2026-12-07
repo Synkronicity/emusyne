@@ -342,7 +342,7 @@ void core::set_audio_ring(audio_output_ring *ring)
     audio_ring = ring;
 }
 
-void core::play() {}
+void core::play() { play_signaled.store(true, std::memory_order_release); }
 void core::pause() {}
 void core::stop() {}
 

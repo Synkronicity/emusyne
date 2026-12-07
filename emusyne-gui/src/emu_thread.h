@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <functional>
 #include <SDL3/SDL.h>
+#include "app_trace.h"
 
 class EmuThread {
 public:
@@ -19,8 +20,10 @@ public:
         owner_idle = std::move(idle);
         quit.store(false, std::memory_order_relaxed);
         th = std::thread([this, finish = std::move(finish)] {
+            app_trace::emu_thread_begin();
             run_loop();
             if (finish) finish();
+            app_trace::emu_thread_end();
         });
     }
 
@@ -37,7 +40,9 @@ public:
 
     bool running() const { return th.joinable(); }
 
-    void set_paused(bool p) { paused.store(p, std::memory_order_relaxed); }
+    void set_paused(bool p) { paused.store(p); }
+    // Read after set_paused(true): true once the thread has seen the pause; it runs no frame until it is lifted.
+    bool resting() const { return rests.load(); }
 
     void park() {
         if (!th.joinable()) { gui_owns = true; return; }
@@ -84,12 +89,19 @@ private:
             }
             if (quit.load(std::memory_order_relaxed)) break;
             if (owner_idle) owner_idle();
-            if (paused.load(std::memory_order_relaxed)) {
+            rests.store(false);
+            if (paused.load()) {
+                rests.store(true);
                 SDL_DelayNS(2'000'000ull);
                 continue;
             }
-            if (produce) produce();
-            else SDL_DelayNS(2'000'000ull);
+            if (produce) {
+                app_trace::emu_work(true);
+                produce();
+                app_trace::emu_work(false);
+            } else {
+                SDL_DelayNS(2'000'000ull);
+            }
         }
     }
 
@@ -99,6 +111,7 @@ private:
     produce_fn owner_idle;
     std::atomic<bool> quit{false};
     std::atomic<bool> paused{false};
+    std::atomic<bool> rests{false};
 
     std::mutex mtx;
     std::condition_variable cv;

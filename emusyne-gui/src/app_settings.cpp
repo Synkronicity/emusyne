@@ -20,6 +20,7 @@
 #include <mach-o/dyld.h>
 #endif
 #include "helpers/physical_io.h"
+#include "input_layers.h"
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -382,6 +383,7 @@ static void move_to_front(std::vector<std::string> &list, std::string value, siz
 
 void AppSettings::load()
 {
+    ++m_input_revision;
     namespace fs = std::filesystem;
     const std::string path     = ini_path();
     const std::string tmp_path = path + ".tmp";
@@ -517,8 +519,11 @@ void AppSettings::ensure_defaults()
         std::string key = deprecated;
         i32 value = 0;
         try { value = std::stoi(m_ini[section][deprecated]); } catch (...) { value = -1; }
+        const i32 old_value = value;
         core_option_replace_deprecated(key, value, true, "the settings");
-        if (value >= 0 && !m_ini[section].has(key)) m_ini[section][key] = std::to_string(value);
+        // "Spatial audio (5.1)" Automatic (2) leaves 5.1 surround sound at the platform's default.
+        const bool keep_default = deprecated == "spatial_audio" && old_value != 0 && old_value != 1;
+        if (value >= 0 && !keep_default && !m_ini[section].has(key)) m_ini[section][key] = std::to_string(value);
         m_ini[section].remove(deprecated);
         wrote_defaults = true;
     }
@@ -1645,8 +1650,22 @@ int AppSettings::get_setting_int(const char* key, int def) const
 }
 void AppSettings::set_setting_int(const char* key, int v)
 {
+    ++m_input_revision;
     if (!key) return;
     m_ini["settings"][key] = std::to_string(v);
+    save();
+}
+std::string AppSettings::get_setting_string(const char *key, const std::string &def) const
+{
+    if (!key || !m_ini.has("settings")) return def;
+    auto sec = m_ini.get("settings");
+    return sec.has(key) ? sec.get(key) : def;
+}
+void AppSettings::set_setting_string(const char *key, const std::string &value)
+{
+    ++m_input_revision;
+    if (!key) return;
+    m_ini["settings"][key] = value;
     save();
 }
 f32 AppSettings::get_setting_float(const char *key, f32 def) const
@@ -1967,6 +1986,7 @@ Binding AppSettings::get_input_axis(const char* core_key, int player, int axis_i
 
 void AppSettings::set_input_axis(const char* core_key, int player, int axis_id, bool positive, bool pad, const Binding& b)
 {
+    ++m_input_revision;
     if (!core_key || !core_key[0] || player < 1 || player > 4) return;
     std::string sec = std::string("input.") + core_key + ".p" + std::to_string(player);
     m_ini[sec][axis_ini_key(axis_id, positive, pad)] = b.to_ini();
@@ -1975,6 +1995,7 @@ void AppSettings::set_input_axis(const char* core_key, int player, int axis_id, 
 
 void AppSettings::clear_input_axis(const char* core_key, int player, int axis_id, bool positive, bool pad)
 {
+    ++m_input_revision;
     if (!core_key || !core_key[0] || player < 1 || player > 4) return;
     std::string sec = std::string("input.") + core_key + ".p" + std::to_string(player);
     if (m_ini.has(sec)) m_ini[sec].remove(axis_ini_key(axis_id, positive, pad));
@@ -2006,6 +2027,7 @@ Binding AppSettings::get_input_control(const char* core_key, int player, std::st
 void AppSettings::set_input_control(const char* core_key, int player, std::string_view device_type,
     std::string_view control, bool pad, const Binding& b)
 {
+    ++m_input_revision;
     const auto [sec, key] = control_ini_slot(core_key, player, device_type, control, pad);
     if (sec.empty()) return;
     m_ini[sec][key] = b.to_ini();
@@ -2015,9 +2037,143 @@ void AppSettings::set_input_control(const char* core_key, int player, std::strin
 void AppSettings::clear_input_control(const char* core_key, int player, std::string_view device_type,
     std::string_view control, bool pad)
 {
+    ++m_input_revision;
     const auto [sec, key] = control_ini_slot(core_key, player, device_type, control, pad);
     if (sec.empty() || !m_ini.has(sec)) return;
     m_ini[sec].remove(key);
+    save();
+}
+
+// --- All systems' layer and the controller types' ---
+
+static const char *const generic_section = "input.generic";
+
+static std::string generic_ini_key(bool pad, int place)
+{
+    if (pad ? place < 0 || place >= input_layers::pad_place_count : place < 0 || place >= input_layers::key_place_count)
+        return {};
+    return std::string(pad ? "pad_" : "key_") + (pad ? input_layers::pad_places[place].ini_key
+                                                      : input_layers::key_places[place].ini_key);
+}
+
+static Binding ini_binding(const mINI::INIStructure& ini, const std::string& sec, const std::string& key)
+{
+    if (sec.empty() || key.empty() || !ini.has(sec)) return Binding{};
+    auto s = ini.get(sec);
+    if (!s.has(key)) return Binding{};
+    return Binding::from_ini(s.get(key));
+}
+
+Binding AppSettings::get_generic_pad(int place) const { return ini_binding(m_ini, generic_section, generic_ini_key(true, place)); }
+Binding AppSettings::get_generic_key(int place) const { return ini_binding(m_ini, generic_section, generic_ini_key(false, place)); }
+
+void AppSettings::set_generic_pad(int place, const Binding& b)
+{
+    const std::string key = generic_ini_key(true, place);
+    if (key.empty()) return;
+    ++m_input_revision;
+    m_ini[generic_section][key] = b.to_ini();
+    save();
+}
+
+void AppSettings::set_generic_key(int place, const Binding& b)
+{
+    const std::string key = generic_ini_key(false, place);
+    if (key.empty()) return;
+    ++m_input_revision;
+    m_ini[generic_section][key] = b.to_ini();
+    save();
+}
+
+void AppSettings::clear_generic_pad(int place)
+{
+    const std::string key = generic_ini_key(true, place);
+    if (key.empty() || !m_ini.has(generic_section)) return;
+    ++m_input_revision;
+    m_ini[generic_section].remove(key);
+    save();
+}
+
+void AppSettings::clear_generic_key(int place)
+{
+    const std::string key = generic_ini_key(false, place);
+    if (key.empty() || !m_ini.has(generic_section)) return;
+    ++m_input_revision;
+    m_ini[generic_section].remove(key);
+    save();
+}
+
+void AppSettings::clear_generic_all()
+{
+    if (!m_ini.has(generic_section)) return;
+    ++m_input_revision;
+    m_ini.remove(generic_section);
+    save();
+}
+
+bool AppSettings::has_generic_bindings() const
+{
+    return m_ini.has(generic_section) && m_ini.get(generic_section).size() > 0;
+}
+
+static std::string type_section(std::string_view device_type)
+{
+    if (device_type.empty()) return {};
+    return "input.type." + std::string(device_type);
+}
+
+static std::string type_ini_key(std::string_view control, bool pad)
+{
+    if (control.empty()) return {};
+    return std::string(control) + (pad ? "_pad" : "_kbd");
+}
+
+Binding AppSettings::get_type_binding(std::string_view device_type, std::string_view control, bool pad) const
+{
+    return ini_binding(m_ini, type_section(device_type), type_ini_key(control, pad));
+}
+
+void AppSettings::set_type_binding(std::string_view device_type, std::string_view control, bool pad, const Binding& b)
+{
+    const std::string sec = type_section(device_type), key = type_ini_key(control, pad);
+    if (sec.empty() || key.empty()) return;
+    ++m_input_revision;
+    m_ini[sec][key] = b.to_ini();
+    save();
+}
+
+void AppSettings::clear_type_binding(std::string_view device_type, std::string_view control, bool pad)
+{
+    const std::string sec = type_section(device_type), key = type_ini_key(control, pad);
+    if (sec.empty() || key.empty() || !m_ini.has(sec)) return;
+    ++m_input_revision;
+    m_ini[sec].remove(key);
+    save();
+}
+
+void AppSettings::clear_type_all(std::string_view device_type)
+{
+    const std::string sec = type_section(device_type);
+    if (sec.empty() || !m_ini.has(sec)) return;
+    ++m_input_revision;
+    m_ini.remove(sec);
+    save();
+}
+
+std::string AppSettings::get_port_type(const char* core_key, int player) const
+{
+    if (!core_key || !core_key[0] || player < 1 || player > 4 || !m_ini.has("input.ports")) return {};
+    auto s = m_ini.get("input.ports");
+    const std::string key = std::string(core_key) + ".p" + std::to_string(player);
+    return s.has(key) ? s.get(key) : std::string();
+}
+
+void AppSettings::set_port_type(const char* core_key, int player, std::string_view device_type)
+{
+    if (!core_key || !core_key[0] || player < 1 || player > 4 || device_type.empty()) return;
+    const std::string key = std::string(core_key) + ".p" + std::to_string(player);
+    if (get_port_type(core_key, player) == device_type) return;
+    m_ini["input.ports"][key] = std::string(device_type);
     save();
 }
 
@@ -2139,12 +2295,14 @@ Binding AppSettings::get_input_kbd(const char* core_key, int player, int dbcid) 
 
 void AppSettings::set_input_kbd(const char* core_key, int player, int dbcid, const Binding& b)
 {
+    ++m_input_revision;
     input_set(m_ini, core_key, player, dbcid, "_kbd", b);
     save();
 }
 
 void AppSettings::clear_input_kbd(const char* core_key, int player, int dbcid)
 {
+    ++m_input_revision;
     input_clear(m_ini, core_key, player, dbcid, "_kbd");
     save();
 }
@@ -2158,12 +2316,14 @@ Binding AppSettings::get_input_pad(const char* core_key, int player, int dbcid) 
 
 void AppSettings::set_input_pad(const char* core_key, int player, int dbcid, const Binding& b)
 {
+    ++m_input_revision;
     input_set(m_ini, core_key, player, dbcid, "_pad", b);
     save();
 }
 
 void AppSettings::clear_input_pad(const char* core_key, int player, int dbcid)
 {
+    ++m_input_revision;
     input_clear(m_ini, core_key, player, dbcid, "_pad");
     save();
 }
@@ -2425,6 +2585,16 @@ void AppSettings::set_core_option(const char* core_key, const char* opt_key, i32
     if (!core_key || !core_key[0] || !opt_key || !opt_key[0]) return;
     m_transient_shadow.erase({std::string("core_opts.") + core_key, opt_key});
     m_ini[std::string("core_opts.") + core_key][opt_key] = std::to_string((int)value);
+    save();
+}
+
+void AppSettings::clear_core_option(const char* core_key, const char* opt_key)
+{
+    if (!core_key || !core_key[0] || !opt_key || !opt_key[0]) return;
+    const std::string sec = std::string("core_opts.") + core_key;
+    m_transient_shadow.erase({sec, opt_key});
+    if (!m_ini.has(sec) || !m_ini[sec].has(opt_key)) return;
+    m_ini[sec].remove(opt_key);
     save();
 }
 
@@ -2805,6 +2975,7 @@ int AppSettings::get_kbd_player(const char* core_key) const
 
 void AppSettings::set_kbd_player(const char* core_key, int player)
 {
+    ++m_input_revision;
     if (!core_key || !core_key[0] || player < 0 || player > 4) return;
     std::string sec = std::string("input.") + core_key + ".devices";
     m_ini[sec]["kbd_player"] = std::to_string(player);
@@ -2826,6 +2997,7 @@ int AppSettings::get_pad_player(const char* core_key, int pad_index) const
 
 void AppSettings::set_pad_player(const char* core_key, int pad_index, int player)
 {
+    ++m_input_revision;
     if (!core_key || !core_key[0] || pad_index < 0 || player < 0 || player > 4) return;
     std::string sec = std::string("input.") + core_key + ".devices";
     std::string key = std::string("pad") + std::to_string(pad_index) + "_player";
