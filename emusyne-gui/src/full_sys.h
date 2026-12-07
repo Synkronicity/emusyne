@@ -9,6 +9,8 @@
 #include <memory>
 #include <optional>
 #include <atomic>
+#include <chrono>
+#include <string_view>
 #include "build.h"
 #include "helpers/int.h"
 #include "chd_loader.h"
@@ -232,9 +234,45 @@ bool gui_mode_available(const AppSettings &settings, const core_mode_description
 bool gui_mode_chosen(const AppSettings &settings, const core_mode_description &mode);
 i32 implied_option_default(const AppSettings &settings, const char *core_key, jsm::systems kind,
                            const char *key, i32 fallback);
+struct xbox_audio_route {
+    enum class endpoint_kind : u8 { headphones = 1, speakers = 2 };
+    enum class hp_mode : u8 { binaural = 1, os_spatial = 2, discrete_51 = 3 };
+    enum class spk_mode : u8 { stereo = 1, surround_51 = 2 };
+
+    endpoint_kind endpoint{endpoint_kind::speakers};
+    hp_mode headphones{hp_mode::binaural};
+    spk_mode speakers{spk_mode::stereo};
+    bool sensaura_xtc{false};
+    bool eeprom_stereo{false};
+    bool dsp_accurate{true};
+    u32 ring_channels{6};
+    u32 host_channels{2};
+    bool os_spatial_available{false};
+    bool discrete_51_available{false};
+    bool mac_spatial{false};
+    audio_sink_preference sink_preference{audio_sink_preference::miniaudio_out};
+    bool force_stereo_output{false};
+    audio_downmix_mode downmix{audio_downmix_mode::itu_bs775};
+
+    [[nodiscard]] u32 signature() const noexcept {
+        return static_cast<u32>(endpoint)
+             | (static_cast<u32>(headphones) << 4)
+             | (static_cast<u32>(speakers) << 8)
+             | (static_cast<u32>(sensaura_xtc) << 12)
+             | (static_cast<u32>(eeprom_stereo) << 13)
+             | (static_cast<u32>(mac_spatial) << 14)
+             | (static_cast<u32>(sink_preference) << 16)
+             | (static_cast<u32>(force_stereo_output) << 18)
+             | (static_cast<u32>(downmix) << 20);
+    }
+};
+xbox_audio_route resolve_xbox_audio_route(const AppSettings &settings, const char *core_key, bool force_probe = false);
+bool xbox_audio_option_visible(std::string_view key, const AppSettings &settings, const char *core_key);
+bool xbox_audio_option_live(std::string_view key, const AppSettings &settings, const char *core_key,
+                            u32 active_ring_channels);
+void sync_xbox_audio_option_change(AppSettings &settings, const char *core_key, std::string_view key,
+                                   i32 new_value, jsm_system *sys = nullptr);
 bool five_one_output_supported();
-// The default output has more than two channels: a 5.1 or 7.1 output, or headphones under
-// Windows Sonic or Dolby Atmos.
 bool five_one_wanted(const AppSettings &settings, const char *core_key, jsm::systems kind);
 bool create_blank_machine_container(std::string_view path, const blank_media_profile_description &profile,
     std::string &error);
@@ -642,6 +680,14 @@ public:
     bool draw_waveform2(W2FORM& wf);
     void image_view_present(debugger_view &dview, my_texture &tex);
     void setup_audio(AppSettings *settings = nullptr);
+    void apply_live_xbox_audio(AppSettings &settings, bool force_reopen = false);
+    void poll_audio_backend(AppSettings *settings = nullptr);
+    u32 active_audio_ring_channels{};
+    u32 last_applied_audio_route_sig{};
+    bool last_applied_mac_spatial{};
+    bool xbox_audio_route_initialized{};
+    i32 last_xbox_dsp_opt{-2};
+    std::chrono::steady_clock::time_point last_audio_backend_poll{};
     void setup_tracing();
     void capture_screenshot_png(std::vector<u8> &out);
     bool set_port_device_type(device_instance_id parent_id, std::string_view port_id, std::string_view device_type_id);

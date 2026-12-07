@@ -1,4 +1,5 @@
 #include "xbox_apu.h"
+#include "symphony_ep_rom.h"
 #include "../xbox_bus.h"
 #include "component/cpu/dsp56300/jit.h"
 #include "helpers/scaled.h"
@@ -6,6 +7,7 @@
 #include "helpers/test_env.h"
 #include "helpers/work_pool.h"
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -247,6 +249,7 @@ u64 dsp_setup_ticks() {
 }
 
 struct scratch_reader { core &board; DSP56300::core &dsp; };
+bool read_scratch(void *opaque, u32 offset, u8 *out, u32 size);
 // DirectSound's mailbox, six words at scratch byte 800h that the GP reads every frame: the driver
 // writes a command into word 4: load so many words, word 3, from the scratch offset in word 2; and
 // waits for the GP to write the block back with word 4 cleared.
@@ -271,6 +274,28 @@ void answer_gp_mailbox(core &board) {
     u32 command;
     std::memcpy(&command, board.ram_data() + address, 4);
     if (!command) return;
+    scratch_reader reader{board, board.apu.gp};
+    std::array<u8, 6 * 4> header_bytes{};
+    if (read_scratch(&reader, 0x800, header_bytes.data(), static_cast<u32>(header_bytes.size()))) {
+        std::array<u32, 6> words{};
+        std::memcpy(words.data(), header_bytes.data(), sizeof(words));
+        const u32 dsp_addr = words[1];
+        const u32 scratch_off = words[2];
+        const u32 count = words[3];
+        const u32 cmd = words[4];
+        auto &x = board.apu.gp.x;
+        if (cmd != 0 && dsp_addr < x.size() && count > 0 && count <= 0x100 &&
+            dsp_addr + count <= x.size() && (scratch_off & 3u) == 0) {
+            std::array<u8, 0x100 * 4> payload{};
+            if (read_scratch(&reader, scratch_off, payload.data(), count * 4)) {
+                for (u32 i = 0; i < count; ++i) {
+                    u32 w = 0;
+                    std::memcpy(&w, payload.data() + i * 4, 4);
+                    x[dsp_addr + i] = w & 0x00ffffffu;
+                }
+            }
+        }
+    }
     ++gp_mailbox_answers;
     const u32 zero = 0;
     board.apu_store(address, &zero, 4);
@@ -560,6 +585,15 @@ bool core::choose_dsp_frame_start() {
     return on;
 }
 
+void core::install_builtin_ep_rom() {
+    for (u32 i = 0; i < APU::SYMPHONY_EP_SEG1.size(); ++i)
+        apu.ep.program[i] = APU::SYMPHONY_EP_SEG1[i] & 0x00ffffffu;
+    for (u32 i = 0; i < APU::SYMPHONY_EP_SEG2.size(); ++i)
+        apu.ep.program[0x0180u + i] = APU::SYMPHONY_EP_SEG2[i] & 0x00ffffffu;
+    ++apu.ep.program_revision;
+    if (apu.ep.jit) apu.ep.jit_program_changed(~0u);
+}
+
 bool core::bootstrap_apu() {
     if (!(apu_pci.command & 4)) return true;
     const u64 now = on_apu_thread() ? apu_host.thread.service_at : this->now();
@@ -567,6 +601,7 @@ bool core::bootstrap_apu() {
         if (!dsp->cpu.bootstrap_pending) continue;
         scratch_reader reader{*this, *dsp};
         if (!dsp->bootstrap(&reader, read_scratch)) return false;
+        if (dsp == &apu.ep && !has_external_ep_rom) install_builtin_ep_rom();
         dsp->cpu.observed_ticks = dsp->cpu.booted_at = now;
     }
     if (on_apu_thread()) return true;

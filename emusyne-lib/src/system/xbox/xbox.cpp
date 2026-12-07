@@ -416,6 +416,8 @@ void core::reset() {
         apu_host.surround.nodes = 0;
         apu_pci = {};
         apu.reset();
+        if (!has_external_ep_rom) install_builtin_ep_rom();
+        freeverb.reset();
         rebase_apu_thread();
     }
     smbus.io = {};

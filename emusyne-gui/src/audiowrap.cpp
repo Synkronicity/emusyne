@@ -21,7 +21,9 @@
 
 #include "helpers/int.h"
 #include "audiowrap.h"
+#include "hle_binaural.h"
 #include "spatial_audio_mac.h"
+#include "spatial_sound_win.h"
 #include "head_tracking.h"
 #include "helpers/test_env.h"
 
@@ -223,6 +225,8 @@ struct audio_stream {
     // A 5.1 stream (ring.channels 6): its frames reach the stereo pipeline below rendered around the
     // listener (spatial) or folded (audio_frame_to_stereo). Scratch for one chunk, audio thread only.
     std::unique_ptr<spatial_renderer> spatial;
+    hle_binaural_downmixer binaural{};
+    std::atomic<audio_downmix_mode> downmix_mode{audio_downmix_mode::itu_bs775};
     std::vector<f32> wide, planes, rendered;
     f32 dc_in[6]{}, dc_out[6]{}; // block_dc: each channel's last input and output, audio thread only
     bool holds_head{}; // its renderer follows the listener's head: the tracker runs while it lives
@@ -243,7 +247,10 @@ struct audio_stream {
 
 struct audiowrap_streams {
     std::vector<std::unique_ptr<audio_stream>> v;
+    std::unique_ptr<windows_spatial_sink> win_spatial;
     u32 device_channels{2}; // the open device's samples a frame; set before it starts
+    audio_sink_preference open_sink_preference{audio_sink_preference::auto_detect};
+    bool open_force_stereo_output{false};
     std::atomic<u32> latency_cap_ms{0};
     std::atomic<bool> muted{false};
     // Callback periods a playing stream could not fill (silence), and latency-cap skips.
@@ -333,6 +340,10 @@ static u32 pop_stereo(audio_stream &s, f32 *out, u32 want)
             return got;
         }
     }
+    if (channels == 6 && got && s.downmix_mode.load(std::memory_order_relaxed) == audio_downmix_mode::binaural) {
+        s.binaural.process(s.wide.data(), out, got);
+        return got;
+    }
     for (u32 k = 0; k < got; k++) audio_frame_to_stereo(s.wide.data() + k * channels, channels, out[k * 2], out[k * 2 + 1]);
     return got;
 }
@@ -359,7 +370,7 @@ static size_t stream_rsin_cb(void *ud, cc_s16l *buf, size_t frames)
 #endif
         }
         for (u32 i = 0; i < got * ch; i++)
-            buf[done * ch + i] = static_cast<cc_s16l>(tmp[i] * 32767.0f);
+            buf[done * ch + i] = static_cast<cc_s16l>(audio_soft_limit_c1(tmp[i]) * 32767.0f);
         done += got;
         d->seg_in_remaining -= got;
         if (got < want) break; // ring empty
@@ -440,13 +451,12 @@ static std::atomic<bool> g_mute_all{false}; // audiowrap::mute_all
 
 static f32 g_accum[4096 * 8]; // float accumulator in the device's frames (up to 8 channels), audio-thread-only
 
-static void data_callback(ma_device *device, void *output,
-                          const void * /*input*/, ma_uint32 frame_count)
+static void mix_active_streams_f32(audiowrap_streams *streams, f32 *accum, u32 frame_count, u32 device_rate)
 {
-    auto *streams = static_cast<audiowrap_streams *>(device->pUserData);
+    if (!streams || !accum || frame_count == 0) return;
     const u32 stride = streams->device_channels;
 
-    memset(g_accum, 0, frame_count * stride * sizeof(f32));
+    memset(accum, 0, static_cast<size_t>(frame_count) * stride * sizeof(f32));
 
     for (auto &sp : streams->v) {
         audio_stream &s = *sp;
@@ -501,7 +511,7 @@ static void data_callback(ma_device *device, void *output,
             {
                 const u32 level = s.ring.available();
                 const u32 period = static_cast<u32>(static_cast<f32>(frame_count) * static_cast<f32>(s.cur_base_rate) * sp /
-                                                    static_cast<f32>(device->sampleRate)) + 1;
+                                                    static_cast<f32>(device_rate)) + 1;
                 if (level < period + period / 2) s.drift = ask_lead(s, 1) ? 0 : -1;
                 else if (level > period * 4) s.drift = ask_lead(s, -1) ? 0 : 1;
                 else if (level >= period * 2 && level <= period * 3) s.drift = 0;
@@ -513,12 +523,12 @@ static void data_callback(ma_device *device, void *output,
                 u32 want = static_cast<u32>(static_cast<f32>(base) * sp * (1.0f + 0.001f * static_cast<f32>(s.drift)) + 0.5f);
                 if (want < 1) want = 1;
                 if (want != s.applied_in_rate &&
-                    ClownResampler_HighLevel_Adjust(&s.resampler, want, device->sampleRate, s.lpf))
+                    ClownResampler_HighLevel_Adjust(&s.resampler, want, device_rate, s.lpf))
                     s.applied_in_rate = want;
             };
             apply_rate(s.cur_base_rate);
 
-            u32 needed = static_cast<u32>(static_cast<u64>(frame_count) * s.applied_in_rate / device->sampleRate) + 1;
+            u32 needed = static_cast<u32>(static_cast<u64>(frame_count) * s.applied_in_rate / device_rate) + 1;
             if (const u32 wanted = s.refilling ? needed + needed / 2 : needed; s.ring.available() < wanted) {
                 s.refilling = true;
                 streams->underruns.fetch_add(1, std::memory_order_relaxed);
@@ -532,7 +542,7 @@ static void data_callback(ma_device *device, void *output,
 
             // Resample the period, splitting at rate markers so a mid-buffer native-rate change lands at its
             // exact sample. No markers (every fixed-rate stream) -> one Resample call.
-            StreamResamplerData d{g_accum, frame_count, &s, 0xFFFFFFFFu, stride};
+            StreamResamplerData d{accum, frame_count, &s, 0xFFFFFFFFu, stride};
             for (;;) {
                 audio_output_ring::rate_marker mk{};
                 bool have = s.ring.peek_rate_marker(mk);
@@ -571,19 +581,55 @@ static void data_callback(ma_device *device, void *output,
 #ifdef EMUSYNE_AUDIO_CAPTURE
             if (slip) s.ring.watch_slip(slip > 0 ? 0 : 1);
 #endif
-            drain_stream_to_accum(s, g_accum, frame_count, stride, slip);
+            drain_stream_to_accum(s, accum, frame_count, stride, slip);
         }
     }
+}
 
-    auto *out = static_cast<i16 *>(output);
-    for (u32 i = 0; i < frame_count * stride; i++) {
-        f32 f = g_accum[i];
-        if (f > 1.0f) f = 1.0f;
-        if (f < -1.0f) f = -1.0f;
-        out[i] = static_cast<i16>(f * 32767.0f);
-    }
+#if defined(_WIN32)
+static void win_spatial_mix_cb(void *ud, f32 *out_ac3_6ch, u32 frame_count, u32 sample_rate)
+{
+    auto *streams = static_cast<audiowrap_streams *>(ud);
+    mix_active_streams_f32(streams, out_ac3_6ch, frame_count, sample_rate);
+    const u32 total_samples = frame_count * 6;
+    for (u32 i = 0; i < total_samples; ++i)
+        out_ac3_6ch[i] = audio_soft_limit_c1(out_ac3_6ch[i]);
     if (g_audio_capture) {
-        g_audio_capture->device.push(out, frame_count * stride * sizeof(i16));
+        static thread_local std::vector<i16> cap_pcm;
+        if (cap_pcm.size() < total_samples) cap_pcm.resize(total_samples);
+        for (u32 i = 0; i < total_samples; ++i)
+            cap_pcm[i] = static_cast<i16>(out_ac3_6ch[i] * 32767.0f);
+        g_audio_capture->device.push(cap_pcm.data(), total_samples * sizeof(i16));
+        g_audio_capture->event('C', frame_count, g_audio_capture->device_frames);
+        g_audio_capture->device_frames += frame_count;
+#ifdef EMUSYNE_AUDIO_CAPTURE
+        if (!streams->v.empty() && streams->v[0]->capture_source)
+            g_audio_capture->event('S', streams->v[0]->ring.read_index(), g_audio_capture->source_frames);
+#endif
+    }
+}
+#endif
+
+static void data_callback(ma_device *device, void *output,
+                          const void * /*input*/, ma_uint32 frame_count)
+{
+    auto *streams = static_cast<audiowrap_streams *>(device->pUserData);
+    const u32 stride = streams->device_channels;
+    auto *out = static_cast<i16 *>(output);
+
+    u32 offset = 0;
+    while (offset < frame_count) {
+        const u32 chunk = std::min<u32>(frame_count - offset, 4096u);
+        mix_active_streams_f32(streams, g_accum, chunk, device->sampleRate);
+        i16 *dst = out + static_cast<size_t>(offset) * stride;
+        const u32 samples = chunk * stride;
+        for (u32 i = 0; i < samples; i++)
+            dst[i] = static_cast<i16>(audio_soft_limit_c1(g_accum[i]) * 32767.0f);
+        offset += chunk;
+    }
+
+    if (g_audio_capture) {
+        g_audio_capture->device.push(out, static_cast<size_t>(frame_count) * stride * sizeof(i16));
         g_audio_capture->event('C', frame_count, g_audio_capture->device_frames);
         g_audio_capture->device_frames += frame_count;
 #ifdef EMUSYNE_AUDIO_CAPTURE
@@ -675,7 +721,8 @@ std::vector<u32> audiowrap::probe_available_rates()
 // ── Stream management ─────────────────────────────────────────────────────────
 
 audio_output_ring *audiowrap::add_stream(u32 sample_rate, u32 num_channels,
-                                          f32 mix_volume, u32 low_pass_filter, bool spatial)
+                                          f32 mix_volume, u32 low_pass_filter, bool spatial,
+                                          audio_downmix_mode downmix)
 {
     assert(fps > 0.0f && "set audiowrap::fps before calling add_stream()");
 
@@ -684,6 +731,7 @@ audio_output_ring *audiowrap::add_stream(u32 sample_rate, u32 num_channels,
 
     s.sample_rate = sample_rate;
     s.mix_volume = mix_volume;
+    s.downmix_mode.store(downmix, std::memory_order_relaxed);
 
     // Size by time, not the construction-time display rate: display timing can change live.
     // One second is still small (<1 MiB for a stereo 48kHz stream) and covers low-refresh modes.
@@ -743,6 +791,22 @@ void audiowrap::clear_streams()
     for (auto &sp : impl->v) sp->ring.destroy();
     impl->v.clear();
     ok = false;
+}
+
+void audiowrap::set_downmix_mode(audio_downmix_mode mode)
+{
+    if (!impl) return;
+    for (auto &sp : impl->v) sp->downmix_mode.store(mode, std::memory_order_relaxed);
+}
+
+bool audiowrap::spatial_sink_active() const noexcept
+{
+    return started && impl && impl->win_spatial && impl->win_spatial->running();
+}
+
+bool audiowrap::backend_invalidated() const noexcept
+{
+    return started && impl && impl->win_spatial && impl->win_spatial->invalidated();
 }
 
 // Set the pace ratio (host_refresh / guest_refresh) used by the refresh-snap feature. The audio callback
@@ -887,21 +951,83 @@ static void route_stream(audio_stream &s, const ma_channel *map, u32 channels)
     add(5, device_channel(map, channels, MA_CHANNEL_LFE), 1.0f);
 }
 
+static void start_audio_capture(audiowrap_streams &streams, u32 dev_rate, u32 dev_channels)
+{
+    static bool capture_used = false;
+    if (const char *dir = getenv("EMUSYNE_AUDIO_CAPTURE"); dir && *dir && !capture_used && !streams.v.empty()) {
+        static audio_capture capture;
+        capture_used = true;
+        if (capture.start(dir, dev_rate, streams.v[0]->sample_rate, dev_channels, streams.v[0]->ring.channels)) {
+            streams.v[0]->capture_source = true;
+            g_audio_capture = &capture;
+        }
+    }
+}
+
 i32 audiowrap::init_backend()
 {
     if (!impl || impl->v.empty()) return -1;
     if (started) shutdown_backend();
 
+    impl->open_sink_preference = sink_preference;
+    impl->open_force_stereo_output = force_stereo_output;
+
     // A 5.1 stream nothing renders spatially (on macOS the spatial mixer does) goes to the device as it
     // is where the device has more than two channels: a 5.1 or 7.1 output, or headphones under Windows
-    // Sonic or Dolby Atmos (which take 7.1 and render it around the listener). The device then opens in
-    // its own channels and layout; everything else stays stereo. EMUSYNE_AUDIO_CHANNELS=<n> opens n
-    // channels in miniaudio's standard layout instead (miniaudio converts them for the device): a test
-    // of the routing on a stereo machine, with EMUSYNE_AUDIO_CAPTURE's device.wav.
+    // Sonic or Dolby Atmos. The device then opens in its own channels and layout; everything else stays
+    // stereo. EMUSYNE_AUDIO_CHANNELS=<n> opens n channels in miniaudio's standard layout instead.
     bool wide = false;
     for (auto &sp : impl->v) wide |= sp->ring.channels == 6 && !(sp->spatial && sp->spatial->ready());
+
+#if defined(_WIN32)
+    if (wide && sink_preference == audio_sink_preference::win_spatial_bed) {
+        impl->win_spatial = std::make_unique<windows_spatial_sink>();
+        if (impl->win_spatial->open(output_rate)) {
+            const u32 dev_rate = impl->win_spatial->sample_rate();
+            impl->device_channels = 6;
+            for (auto &sp : impl->v) {
+                audio_stream &s = *sp;
+                if (s.ring.channels == 6) {
+                    s.mix_channels = 6;
+                    s.taps = 6;
+                    for (u32 c = 0; c < 6; ++c)
+                        s.route[c] = {static_cast<u8>(c), static_cast<u8>(c), 1.0f};
+                } else {
+                    s.mix_channels = 2;
+                    s.taps = 2;
+                    s.route[0] = {0, 0, 1.0f};
+                    s.route[1] = {1, 2, 1.0f};
+                }
+                if (s.sample_rate != dev_rate) {
+                    const u32 lpf = s.lpf ? s.lpf : (s.sample_rate >> 1);
+                    ClownResampler_HighLevel_Init(&s.resampler, static_cast<cc_u8f>(s.mix_channels),
+                                                  s.sample_rate, dev_rate, lpf);
+                    s.lpf = lpf;
+                    s.applied_in_rate = s.sample_rate;
+                    s.cur_base_rate = s.sample_rate;
+                    s.resample = true;
+                } else {
+                    s.resample = false;
+                }
+            }
+            start_audio_capture(*impl, dev_rate, 6);
+            if (impl->win_spatial->start(&win_spatial_mix_cb, impl)) {
+                printf("\nAudio stream: 5.1 to Windows Spatial Audio 6ch static bed (%u Hz)", dev_rate);
+                started = true;
+                return 0;
+            }
+            if (g_audio_capture) {
+                g_audio_capture->stop();
+                g_audio_capture = nullptr;
+                impl->v[0]->capture_source = false;
+            }
+        }
+        impl->win_spatial.reset();
+    }
+#endif
+
     u32 ask = 2;
-    if (wide) {
+    if (wide && !force_stereo_output) {
         ask = 0; // the device's own
         if (const char *e = test_env("EMUSYNE_AUDIO_CHANNELS"); e && *e)
             ask = static_cast<u32>(std::clamp(atoi(e), 2, 8));
@@ -933,16 +1059,21 @@ i32 audiowrap::init_backend()
 
     // Each stream's mix frames and their route into the device's.
     const u32 device_channels = w->device.playback.channels;
+    const u32 dev_rate = w->device.sampleRate;
     impl->device_channels = device_channels;
     for (auto &sp : impl->v) {
         audio_stream &s = *sp;
         const bool discrete = s.ring.channels == 6 && !(s.spatial && s.spatial->ready()) && device_channels > 2;
         const u32 mix = discrete ? 6 : 2;
-        if (mix != s.mix_channels && s.resample) {
-            ClownResampler_HighLevel_Init(&s.resampler, static_cast<cc_u8f>(mix), s.sample_rate, output_rate, s.lpf);
+        const bool resamp = s.sample_rate != dev_rate;
+        if (resamp) {
+            const u32 lpf = s.lpf ? s.lpf : (s.sample_rate >> 1);
+            ClownResampler_HighLevel_Init(&s.resampler, static_cast<cc_u8f>(mix), s.sample_rate, dev_rate, lpf);
+            s.lpf = lpf;
             s.applied_in_rate = s.sample_rate;
             s.cur_base_rate = s.sample_rate;
         }
+        s.resample = resamp;
         s.mix_channels = mix;
         route_stream(s, w->device.playback.channelMap, device_channels);
         if (s.ring.channels == 6 && !(s.spatial && s.spatial->ready())) {
@@ -950,22 +1081,16 @@ i32 audiowrap::init_backend()
                 char map[256];
                 ma_channel_map_to_string(w->device.playback.channelMap, device_channels, map, sizeof map);
                 printf("\nAudio stream: 5.1 to the device's %u channels as they are (%s)", device_channels, map);
-            } else
-                printf("\nAudio stream: 5.1 folded to stereo");
+            } else if (s.downmix_mode.load(std::memory_order_relaxed) == audio_downmix_mode::binaural) {
+                printf("\nAudio stream: 5.1 rendered to headphones (Built-In Binaural)");
+            } else {
+                printf("\nAudio stream: 5.1 folded to stereo (ITU-R BS.775)");
+            }
         }
     }
 
     // One capture per process: the first backend with a stream records until its shutdown.
-    static bool capture_used = false;
-    if (const char *dir = getenv("EMUSYNE_AUDIO_CAPTURE"); dir && *dir && !capture_used) {
-        static audio_capture capture;
-        capture_used = true;
-        if (capture.start(dir, w->device.sampleRate, impl->v[0]->sample_rate, device_channels,
-                          impl->v[0]->ring.channels)) {
-            impl->v[0]->capture_source = true;
-            g_audio_capture = &capture;
-        }
-    }
+    start_audio_capture(*impl, w->device.sampleRate, device_channels);
 
     ma_device_start(&w->device);
     started = true;
@@ -974,6 +1099,11 @@ i32 audiowrap::init_backend()
 
 void audiowrap::shutdown_backend()
 {
+    if (impl && impl->win_spatial) {
+        impl->win_spatial->stop();
+        impl->win_spatial.reset();
+        started = false;
+    }
     if (started && w) {
         ma_device_stop(&w->device);
         started = false;
@@ -989,9 +1119,76 @@ void audiowrap::shutdown_backend()
     }
 }
 
+int audiowrap::reopen_backend()
+{
+    if (!impl || impl->v.empty()) return -1;
+    if (started || w || impl->win_spatial) shutdown_backend();
+    return init_backend();
+}
+
+void audiowrap::update_live_routing(bool spatial, audio_downmix_mode downmix)
+{
+    if (!impl) return;
+    bool spatial_changed = false;
+#if defined(__APPLE__)
+    for (auto &sp : impl->v) {
+        if (sp->ring.channels != 6) continue;
+        if ((sp->spatial != nullptr) != spatial) {
+            spatial_changed = true;
+            break;
+        }
+    }
+#endif
+    const bool reopen = impl->open_sink_preference != sink_preference
+                     || impl->open_force_stereo_output != force_stereo_output
+                     || spatial_changed
+                     || backend_invalidated();
+    if (!reopen) {
+        set_downmix_mode(downmix);
+        return;
+    }
+
+    const bool was_started = started;
+    if (was_started) shutdown_backend();
+#if defined(__APPLE__)
+    for (auto &sp : impl->v) {
+        audio_stream &s = *sp;
+        if (s.ring.channels != 6) continue;
+        s.binaural.reset();
+        if (spatial) {
+            if (!s.spatial) {
+                s.spatial = std::make_unique<spatial_renderer>();
+                const spatial_renderer::output kind = spatial_renderer::default_output();
+                if (s.spatial->init(s.sample_rate, 128, kind)) {
+                    s.spatial->follow_default_output();
+                    s.spatial->follow_head();
+                    if (!s.holds_head) {
+                        head_tracking::acquire();
+                        s.holds_head = true;
+                    }
+                } else {
+                    s.spatial.reset();
+                }
+            }
+        } else {
+            s.spatial.reset();
+            if (s.holds_head) {
+                head_tracking::release();
+                s.holds_head = false;
+            }
+        }
+    }
+#else
+    (void)spatial;
+    for (auto &sp : impl->v) sp->binaural.reset();
+#endif
+    set_downmix_mode(downmix);
+    if (was_started) reopen_backend();
+}
+
 void audiowrap::shutdown()
 {
-    if (impl && w && (impl->underruns.load() || impl->latency_trims.load()))
+    if (impl && (w || impl->win_spatial) && (impl->underruns.load() || impl->latency_trims.load()))
         std::fprintf(stderr, "[audio] underrun periods=%llu latency-cap skips=%llu\n",
                      static_cast<unsigned long long>(impl->underruns.load()),
                      static_cast<unsigned long long>(impl->latency_trims.load()));

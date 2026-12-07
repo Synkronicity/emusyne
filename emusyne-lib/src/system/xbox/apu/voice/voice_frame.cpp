@@ -325,28 +325,36 @@ void core::mix_without_dsps(bool rendered) {
         if (!rendered) return 0.0f;
         return static_cast<f32>(static_cast<i32>(apu.voice_output[b * 32 + k] << 8) >> 8) * (1.0f / 8388608.0f);
     };
+    std::array<f32, 32> wet_fl{}, wet_fr{}, wet_rl{}, wet_rr{};
+    if (rendered) freeverb.process_frame(apu.voice_output, wet_fl, wet_fr, wet_rl, wet_rr);
     constexpr f32 minus3 = 0.70710678f;
     if (audio_ring->channels == 6) {
         std::array<f32, 32 * 6> frames;
         for (u32 k = 0; k < 32; ++k) {
             f32 *f = &frames[k * 6]; // L C R Ls Rs LFE
-            f[0] = bin(0, k) + bin(6, k);
+            f[0] = bin(0, k) + bin(6, k) + wet_fl[k];
             f[1] = bin(2, k);
-            f[2] = bin(1, k) + bin(7, k);
-            f[3] = bin(4, k) + bin(8, k);
-            f[4] = bin(5, k) + bin(9, k);
+            f[2] = bin(1, k) + bin(7, k) + wet_fr[k];
+            f[3] = bin(4, k) + bin(8, k) + wet_rl[k];
+            f[4] = bin(5, k) + bin(9, k) + wet_rr[k];
             f[5] = bin(3, k);
             for (u32 c = 0; c < 6; ++c) f[c] = std::clamp(f[c], -1.0f, 1.0f);
         }
         audio_ring->push_frames(frames.data(), 32);
         return;
     }
+    if (audio_ring->channels != 2) return;
+    std::array<f32, 32 * 2> frames;
     for (u32 k = 0; k < 32; ++k) {
         const f32 centre = bin(2, k) * minus3;
-        const f32 left = bin(0, k) + bin(6, k) + centre + (bin(4, k) + bin(8, k)) * minus3;
-        const f32 right = bin(1, k) + bin(7, k) + centre + (bin(5, k) + bin(9, k)) * minus3;
-        push_audio(std::clamp(left, -1.0f, 1.0f), std::clamp(right, -1.0f, 1.0f));
+        const f32 left = bin(0, k) + bin(6, k) + centre + (bin(4, k) + bin(8, k)) * minus3 +
+                         wet_fl[k] + minus3 * wet_rl[k];
+        const f32 right = bin(1, k) + bin(7, k) + centre + (bin(5, k) + bin(9, k)) * minus3 +
+                          wet_fr[k] + minus3 * wet_rr[k];
+        frames[k * 2 + 0] = std::clamp(left, -1.0f, 1.0f);
+        frames[k * 2 + 1] = std::clamp(right, -1.0f, 1.0f);
     }
+    audio_ring->push_frames(frames.data(), 32);
 }
 
 void core::publish_voice_frame() {

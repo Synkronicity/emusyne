@@ -840,7 +840,12 @@ bool core_mode_offered(const core_mode_description &mode, bool opted_in) {
 }
 
 std::string_view deprecated_core_option_replacement(std::string_view key) {
-    return key == "xbox_audio_dsp" ? std::string_view("xbox_dsp_emulation") : std::string_view();
+    if (key == "xbox_audio_dsp") return "xbox_dsp_emulation";
+    if (key == "audio_headphones") return "audio_endpoint";
+    if (key == "spatial_audio") return "headphones_spatial";
+    if (key == "xbox_audio_mode") return "xbox_eeprom_audio";
+    if (key == "xbox_digital_audio") return "speakers_layout";
+    return {};
 }
 
 bool core_option_replace_deprecated(std::string &key, i32 &value, bool numeric, const char *where) {
@@ -848,9 +853,19 @@ bool core_option_replace_deprecated(std::string &key, i32 &value, bool numeric, 
     if (replacement.empty()) return false;
     const std::string deprecated = key;
     key = replacement;
-    if (numeric && (value == 0 || value == 1)) value = 1 - value;
-    std::fprintf(stderr, "[options] %s (%s) is deprecated: its numbers read backwards (1 = the DSPs off). "
-                 "Use %s (1 = emulated, 0 = off); taken as %s=%d\n", deprecated.c_str(), where,
-                 key.c_str(), key.c_str(), value);
+    if (deprecated == "xbox_audio_dsp") {
+        if (numeric && (value == 0 || value == 1)) value = 1 - value;
+        std::fprintf(stderr, "[options] %s (%s) is deprecated: its numbers read backwards (1 = the DSPs off). "
+                     "Use %s (1 = emulated, 0 = off); taken as %s=%d\n", deprecated.c_str(), where,
+                     key.c_str(), key.c_str(), value);
+        return true;
+    }
+    if (numeric) {
+        if (deprecated == "audio_headphones") value = value == 1 ? 1 : 0;
+        else if (deprecated == "spatial_audio") value = value == 0 ? 1 : 0;
+        else value = 0;
+    }
+    std::fprintf(stderr, "[options] %s (%s) is deprecated; taken as %s=%d\n",
+                 deprecated.c_str(), where, key.c_str(), value);
     return true;
 }
