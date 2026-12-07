@@ -2,6 +2,7 @@
 #include <optional>
 #include <algorithm>
 #include "helpers/host_call.h"
+#include "helpers/ram_write_log.h"
 #include <chrono>
 #include <thread>
 #include <cmath>
@@ -399,7 +400,10 @@ core::~core() {
         profile_thread.join();
     }
     stop_workers();
-    if (ram_in_layer) PPC::host_mmu::teardown();
+    if (ram_in_layer) {
+        jsm::g_ram_write_log.detach();
+        PPC::host_mmu::teardown();
+    }
 }
 
 // The workers asked to return: std::threads joined here; at EL1 the host adapter joins its own
@@ -1133,6 +1137,22 @@ bool core::take_ram_into_layer() {
     if (!zero || !PPC::host_mmu::setup(c, zero.get(), static_cast<u32>(RAM_SIZE), &layer_ram)) return false;
     ram = layer_ram;
     ram_in_layer = true;
+    // The RAM write log (helpers/ram_write_log.h): pages the GPU's command processor read from (its
+    // textures) armed read-only where the guest writes them, so a later read knows unchanged memory
+    // without hashing it again. Stores from inside the VM are caught by the layer; the renderer's
+    // own (host-thread) stores are noted. XBOX360_RAM_WRITE_LOG=0: off.
+    const char *log_setting = test_env("XBOX360_RAM_WRITE_LOG");
+    if (!(log_setting && log_setting[0] == '0') && !jsm::g_ram_write_log.active()) {
+        jsm::g_ram_write_log.attach(ram, RAM_SIZE,
+            {nullptr,
+             [](void *, uint64_t *bits, size_t pages, bool *all) {
+                 // Another thread's stores to an armed page are folded in as written, page by page.
+                 (void)PPC::host_mmu::write_log_take_foreign();
+                 *all = false;
+                 return PPC::host_mmu::write_log_fetch(bits, pages);
+             },
+             [](void *, const uint64_t *bits, size_t pages) { return PPC::host_mmu::write_log_reprotect(bits, pages); }});
+    }
     return true;
 }
 
@@ -1914,6 +1934,9 @@ void core::profile_begin() {
     for (auto &p : profile_samples) p = {};
     profile_capture_ticks = xenos_gpu.cp.capture_ticks.load(std::memory_order_relaxed);
     profile_capture_bytes = xenos_gpu.cp.capture_bytes.load(std::memory_order_relaxed);
+    profile_write_wait = gpu_write_wait_ticks.load(std::memory_order_relaxed);
+    profile_write = gpu_write_ticks.load(std::memory_order_relaxed);
+    profile_renderer_wait = xenos_gpu.cp.renderer_ticks.load(std::memory_order_relaxed);
     profile_began = std::chrono::steady_clock::now();
     profile_running.store(true, std::memory_order_release);
     profile_thread = std::thread([this] {
@@ -1953,6 +1976,22 @@ void core::profile_end() {
         const u64 bytes = xenos_gpu.cp.capture_bytes.load(std::memory_order_relaxed) - profile_capture_bytes;
         std::fprintf(stderr, "[xbox360 profile] %.1f s: the command processor's recording %.1f ms a second, copying %.1f MB a second\n",
                      secs, 1000.0 * ticks / hz / secs, bytes / 1e6 / secs);
+        std::fprintf(stderr, "[xbox360 profile] GPU register writes: %.1f ms a second waiting for the GPU's lock, %.1f ms inside; "
+                             "the renderer's hooks %.1f ms a second\n",
+                     1000.0 * (gpu_write_wait_ticks.load(std::memory_order_relaxed) - profile_write_wait) / hz / secs,
+                     1000.0 * (gpu_write_ticks.load(std::memory_order_relaxed) - profile_write) / hz / secs,
+                     1000.0 * (xenos_gpu.cp.renderer_ticks.load(std::memory_order_relaxed) - profile_renderer_wait) / hz / secs);
+        for (u32 k = 0; k < 3; ++k) {
+            static const char *const HOOK[3] = {"waits", "hand-overs", "writes after"};
+            const u64 n = xenos_gpu.cp.renderer_calls[k].load(std::memory_order_relaxed);
+            const u64 t = xenos_gpu.cp.renderer_call_ticks[k].load(std::memory_order_relaxed);
+            std::fprintf(stderr, "[xbox360 profile]   since the start: %llu %s, %.1f us each\n", static_cast<unsigned long long>(n), HOOK[k],
+                         n ? 1e6 * t / hz / n : 0.0);
+        }
+        const auto &ti = xenos_gpu.cp.texture_counts();
+        std::fprintf(stderr, "[xbox360 profile] textures since the start: %llu hashed, %llu kept by the RAM write log, %llu it missed\n",
+                     static_cast<unsigned long long>(ti.hashed), static_cast<unsigned long long>(ti.log_kept),
+                     static_cast<unsigned long long>(ti.log_missed));
     }
     // free_where's values: thread 0's timeline is 4 (advancing the machine's events), 10 (the GPU's
     // owed steps), 11 (audio) and 5 (collecting, then waiting for the next event).

@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "helpers/ram_write_log.h"
 #include "helpers/report_unmodelled.h"
 #include "render/vk_context.h"
 #include "system/xbox360/xenos_cp.h"
@@ -855,6 +856,8 @@ void xenos_renderer::retire(in_flight &slot) {
             if (deferred_error.empty()) deferred_error = "xenos renderer: a resolve's store is outside RAM";
         } else {
             std::memcpy(memory->ram + r.address, r.dest.data(), r.dest.size());
+            // A store from this host thread, which the layer's protection does not see: noted.
+            jsm::g_ram_write_log.note(memory->ram + r.address, r.dest.size());
         }
         free_buffer(r.data);
     }
@@ -905,12 +908,35 @@ void xenos_renderer::retire(in_flight &slot) {
     }
 }
 
+bool xenos_renderer::picture_for(u32 dest, u32 width, u32 height, VkFormat format, batch_resources &made) {
+    picture &kept = pictures[dest];
+    image &pic = kept.img;
+    if (pic.handle && pic.width == width && pic.height == height && pic.format == format) return true;
+    // The one it replaces may be bound earlier in this batch: freed with the batch.
+    if (kept.swapped) made.views.push_back(kept.swapped);
+    if (pic.handle) made.images.push_back(pic);
+    kept = {};
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = format;
+    vi.components = {VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_A};
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (!make_image(width, height, format, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, pic) ||
+        (vi.image = pic.handle, vkCreateImageView(device, &vi, nullptr, &kept.swapped) != VK_SUCCESS)) {
+        made.images.push_back(pic);
+        pictures.erase(dest);
+        return false;
+    }
+    return true;
+}
+
 void xenos_renderer::write_now(u32 at, u32 stored) {
     if (!memory || !memory->ram || u64{at} + 4 > memory->ram_size) {
         if (deferred_error.empty()) deferred_error = "xenos renderer: a write after the batches is outside RAM";
         return;
     }
     std::memcpy(memory->ram + at, &stored, 4);
+    jsm::g_ram_write_log.note(memory->ram + at, 4);
 }
 
 void xenos_renderer::write_after(u32 at, u32 stored) {
@@ -1035,6 +1061,16 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 texture_cache.erase(it);
             }
     };
+    // The pictures this batch's resolves keep, made before any draw of it binds one (a draw after a
+    // resolve in the same batch may read its picture).
+    for (const auto &c : commands)
+        if (c.what == X::render_command::kind::resolve && c.copy && c.keep_picture &&
+            !picture_for(c.reg(CTX::RB_COPY_DEST_BASE), c.rect_w, c.rect_h, color_format((c.reg(CTX::RB_COLOR_INFO) >> 16) & 0xf), made)) {
+            error = "xenos renderer: a resolve's picture could not be made";
+            release();
+            vkEndCommandBuffer(cb);
+            return false;
+        }
     for (size_t n = 0; n < commands.size(); ++n) {
         auto &bound = textures[n];
         bound.images.fill({dummy_sampler, dummy_texture.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
@@ -1057,8 +1093,9 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                     continue;
                 }
                 const picture &pic = found->second;
-                bound.images[used] = {sampler(&c.fetch[6 * slot]), pic.swap ? pic.swapped : pic.img.view,
-                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                const bool float_picture = pic.img.format == VK_FORMAT_R32_SFLOAT;
+                bound.images[used] = {sampler(&c.fetch[6 * slot], float_picture && !float_filterable()),
+                                      pic.swap ? pic.swapped : pic.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                 bound.binding[slot] = used++;
                 continue;
             }
@@ -1253,27 +1290,12 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             vkCmdCopyImageToBuffer(cb, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, r.readback.handle, 1, &copy);
             if (c.keep_picture) {
                 // Its picture kept for draws that read the destination before it is in RAM.
+                if (!picture_for(c.reg(CTX::RB_COPY_DEST_BASE), c.rect_w, c.rect_h, t->img.format, made))
+                    return fail("xenos renderer: a resolve's picture could not be made");
                 picture &kept = pictures[c.reg(CTX::RB_COPY_DEST_BASE)];
                 image &pic = kept.img;
-                const bool fresh = !pic.handle || pic.width != c.rect_w || pic.height != c.rect_h || pic.format != t->img.format;
-                if (fresh) {
-                    // The one it replaces may be bound earlier in this batch: freed with the batch.
-                    if (kept.swapped) made.views.push_back(kept.swapped);
-                    if (pic.handle) made.images.push_back(pic);
-                    kept = {};
-                    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-                    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-                    vi.format = t->img.format;
-                    vi.components = {VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_A};
-                    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-                    if (!make_image(c.rect_w, c.rect_h, t->img.format, VK_SAMPLE_COUNT_1_BIT,
-                                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, pic) ||
-                        (vi.image = pic.handle, vkCreateImageView(device, &vi, nullptr, &kept.swapped) != VK_SUCCESS)) {
-                        made.images.push_back(pic);
-                        pictures.erase(c.reg(CTX::RB_COPY_DEST_BASE));
-                        return fail("xenos renderer: a resolve's picture could not be made");
-                    }
-                }
+                const bool fresh = !kept.written;
+                kept.written = true;
                 kept.swap = (c.reg(CTX::RB_COPY_DEST_INFO) >> 24) & 1;
                 image_barrier(cb, pic.handle, fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, fresh ? 0 : VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,

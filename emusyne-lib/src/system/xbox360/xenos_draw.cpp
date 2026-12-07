@@ -5,9 +5,12 @@
 #include <cstring>
 
 #include "helpers/report_unmodelled.h"
+#include "helpers/test_env.h"
 #include "xenos_draw.h"
 #include "xenos_texture.h"
 #include "xenos_tiling.h"
+#include "component/gpu/coherence/source_check.h"
+#include "helpers/ram_write_log.h"
 #define XXH_INLINE_ALL
 #include "vendor/xxhash/xxhash.h"
 
@@ -221,8 +224,8 @@ bool copy_textures(const shader &s, const u8 *ram, u64 ram_size, render_command 
             // once the resolves are in RAM.
             const pending_surface *link = nullptr;
             for (const auto &p : unsettled)
-                if (p.begin == address && p.picture && format == TF_8_8_8_8 && dimension == 1 && tiled && pitch == p.pitch &&
-                    !p.rect_x && !p.rect_y && width == p.rect_w && height == p.rect_h && ((c[1] >> 6) & 3) == p.endian)
+                if (p.begin == address && p.picture && format == (p.is_float ? TF_32_FLOAT : TF_8_8_8_8) && dimension == 1 && tiled &&
+                    pitch == p.pitch && !p.rect_x && !p.rect_y && width == p.rect_w && height == p.rect_h && ((c[1] >> 6) & 3) == p.endian)
                     link = &p;
             if (!link) {
                 out.needs_settle = true;
@@ -252,11 +255,31 @@ bool copy_textures(const shader &s, const u8 *ram, u64 ram_size, render_command 
             const u64 seed = XXH3_64bits(layout_words, sizeof layout_words);
             const u64 where = seed ^ (u64{address} * 0x9E3779B97F4A7C15ull);
             u64 key;
-            if (const auto seen = idx->run.find(where); seen != idx->run.end()) {
-                key = seen->second;
+            auto &log = jsm::g_ram_write_log;
+            if (log.active() && !idx->session_open) {
+                log.begin_session();
+                idx->session_open = true;
+            }
+            const bool logged = log.in_session();
+            const auto seen = idx->run.find(where);
+            bool reuse = seen != idx->run.end() && (!logged || log.unwritten(ram + address, bytes, seen->second.stamp));
+            // XBOX360_VERIFY_WRITE_LOG=1: a key the log keeps is hashed anyway, and a write it missed said.
+            static const bool verify = test_env("XBOX360_VERIFY_WRITE_LOG") != nullptr;
+            if (reuse && logged && verify && XXH3_64bits_withSeed(ram + address, bytes, seed) != seen->second.key) {
+                ++idx->log_missed;
+                std::fprintf(stderr, "[xenos draw] the RAM write log missed a write: a texture at %08x (%u bytes)\n", address, bytes);
+                reuse = false;
+            }
+            if (reuse) {
+                key = seen->second.key;
+                ++idx->log_kept;
             } else {
+                // Watched before it is read: a store while it is hashed makes the next read hash again.
+                const u64 stamp = logged ? coherence::source_check::log_watch(ram, ram_size, address, bytes) : 0;
                 key = XXH3_64bits_withSeed(ram + address, bytes, seed);
-                idx->run[where] = key;
+                ++idx->hashed;
+                if (idx->run.size() > 65536) idx->run.clear();
+                idx->run[where] = {key, stamp};
             }
             out.texture_keys[slot] = key;
             if (const auto have = idx->held.find(key); have != idx->held.end()) {
@@ -477,8 +500,8 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
                          why_size))
             return false;
         // A picture kept for texture_links: an 8:8:8:8 target's (its red and blue swapped, where
-        // the resolve swaps them, by the view the renderer binds).
-        out.keep_picture = !float_target;
+        // the resolve swaps them, by the view the renderer binds) or a 32-bit float one's.
+        out.keep_picture = true;
     }
     out.what = render_command::kind::resolve;
     recorded = true;

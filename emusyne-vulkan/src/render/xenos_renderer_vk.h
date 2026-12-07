@@ -141,7 +141,12 @@ private:
         image img;
         VkImageView swapped{};
         bool swap{};
+        // Written by a resolve yet (its layout shader-readable); a new one is undefined.
+        bool written{};
     };
+    // A picture for `dest` of this size and format, made (or remade) where it has none such; false
+    // where it could not be made. What it replaces goes with the batch (`made`).
+    bool picture_for(u32 dest, u32 width, u32 height, VkFormat format, batch_resources &made);
     std::unordered_map<u32, picture> pictures;
 
     vk_context *vk{};

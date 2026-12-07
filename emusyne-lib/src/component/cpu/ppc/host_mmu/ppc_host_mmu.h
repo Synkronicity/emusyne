@@ -65,6 +65,15 @@ void invalidate_code(u32 physical_page);
 void invalidate_all_code();
 
 bool handle_resident_fault(u64 address, const u64 *gprs, u64 pc, u64 *resume_pc, u64 error);
+
+// The RAM write log's host side (helpers/host_memory/backing.inc, for helpers/ram_write_log.h):
+// the pages written since they were armed, arming pages again (read-only in every view the guest
+// writes through, so its next store there is caught), the pages other threads' stores reached, and
+// the layer's unprotected view of RAM.
+bool write_log_fetch(u64 *bits, size_t pages);
+bool write_log_reprotect(const u64 *bits, size_t pages);
+bool write_log_take_foreign();
+u8 *host_view();
 void print_counters();
 
 } // namespace PPC::host_mmu

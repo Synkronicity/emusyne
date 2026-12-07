@@ -272,6 +272,10 @@ void invalidate_code(u32) {}
 void invalidate_all_code() {}
 bool handle_resident_fault(u64, const u64 *, u64, u64 *, u64) { return false; }
 void print_counters() {}
+bool write_log_fetch(u64 *, size_t) { return false; }
+bool write_log_reprotect(const u64 *, size_t) { return false; }
+bool write_log_take_foreign() { return false; }
+u8 *host_view() { return nullptr; }
 }
 
 #endif

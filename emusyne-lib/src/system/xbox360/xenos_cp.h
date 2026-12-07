@@ -48,6 +48,12 @@ struct core {
     // For the guest profiler's report: the counter's ticks spent recording draws and resolves
     // (capture), and the bytes their copies took out of RAM.
     std::atomic<u64> capture_ticks{0}, capture_bytes{0};
+    // The counter's ticks in the renderer's hooks (handing a batch over, waiting for one, a write
+    // after it): host calls at EL1.
+    std::atomic<u64> renderer_ticks{0};
+    // By hook: 0 settle (a wait), 1 flush (a resolve's batch handed over), 2 write_later.
+    std::array<std::atomic<u64>, 3> renderer_calls{}, renderer_call_ticks{};
+    [[nodiscard]] const texture_index &texture_counts() const { return textures; }
     std::atomic<u32> front_address{0};
 
     void reset();
@@ -90,6 +96,12 @@ private:
     bool jobs_unsettled{};
     // Waits for every job handed over (their stores in RAM): false with `why` where one failed.
     bool settle_pending(const char *reason, char *why, size_t why_size);
+    // Real time: the batch being recorded holds resolves not handed over yet (flush_batch hands it).
+    bool batch_resolves{};
+    // The words handed to the renderer to write (write_later) since the last wait, by RAM address.
+    std::vector<u32> deferred_writes;
+    bool deferred_overflow{};
+    bool flush_batch();
     u32 draws_since{}, skipped_since{};
     bool waiting{};
     // The last IM_LOAD of each shader type (vertex, pixel).

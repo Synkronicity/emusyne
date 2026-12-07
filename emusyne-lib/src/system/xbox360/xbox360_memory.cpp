@@ -1008,8 +1008,12 @@ void core::write_translated(u64 ea, u32 size, u64 value, const translation &t) {
             char why[200];
             bool ok;
             {
+                const u64 t0 = machine_lock::ticks();
                 const gpu_guard held(*this);
+                const u64 t1 = machine_lock::ticks();
                 ok = xenos_gpu.write(io - base, static_cast<u32>(swap_lanes(value, 4)), why, sizeof why);
+                gpu_write_wait_ticks.fetch_add(t1 - t0, std::memory_order_relaxed);
+                gpu_write_ticks.fetch_add(machine_lock::ticks() - t1, std::memory_order_relaxed);
             }
             if (!ok) {
                 const machine_guard guard(*this);

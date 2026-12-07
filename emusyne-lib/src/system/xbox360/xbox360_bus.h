@@ -645,6 +645,9 @@ struct core final : jsm_system {
     void profile_begin();
     void profile_end();
     u64 profile_capture_ticks{}, profile_capture_bytes{};
+    // GPU register writes from guest code: the counter's ticks waiting for the GPU's lock, and inside.
+    std::atomic<u64> gpu_write_wait_ticks{}, gpu_write_ticks{};
+    u64 profile_write_wait{}, profile_write{}, profile_renderer_wait{};
     std::chrono::steady_clock::time_point profile_began{};
     // XBOX360_TRACE_AT=cycles: XBOX360_TRACE's thread traced from that machine time.
     u64 trace_at{};

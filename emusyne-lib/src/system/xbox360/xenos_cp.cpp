@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdio>
 
+#include "helpers/ram_write_log.h"
 #include "helpers/report_unmodelled.h"
 #include "helpers/test_env.h"
 #include "xenos_cp.h"
@@ -53,6 +54,7 @@ void core::reset() {
     pending_job = 0;
     jobs_unsettled = false;
     textures = {};
+    batch_resolves = false;
     resolve_trace = test_env("XBOX360_RESOLVE_TRACE") != nullptr;
     draw_trace = resolve_trace && test_env("XBOX360_RESOLVE_TRACE")[0] == '2';
     waiting = false;
@@ -100,12 +102,37 @@ double trace_ms() {
 }
 } // namespace
 
+bool core::flush_batch() {
+    if (commands.empty()) return true;
+    u64 f0, f1;
+    asm volatile("mrs %0, cntvct_el0" : "=r"(f0));
+    pending_job = renderer.flush(renderer.context, commands);
+    asm volatile("mrs %0, cntvct_el0" : "=r"(f1));
+    renderer_ticks.fetch_add(f1 - f0, std::memory_order_relaxed);
+    renderer_calls[1].fetch_add(1, std::memory_order_relaxed);
+    renderer_call_ticks[1].fetch_add(f1 - f0, std::memory_order_relaxed);
+    commands.clear();
+    batch_resolves = false;
+    return true;
+}
+
 bool core::settle_pending(const char *reason, char *why, size_t why_size) {
     if (!jobs_unsettled) return true;
+    deferred_writes.clear();
+    deferred_overflow = false;
+    // The resolves still being recorded go first.
+    if (batch_resolves) flush_batch();
     if (draw_trace && tracing.load(std::memory_order_relaxed)) std::fprintf(stderr, "[xenos cp] waits for the renderer: %s\n", reason);
     jobs_unsettled = false;
     pending.clear();
-    return renderer.settle(renderer.context, pending_job, port.ram, port.ram_size, why, why_size);
+    u64 t0, t1;
+    asm volatile("mrs %0, cntvct_el0" : "=r"(t0));
+    const bool ok = renderer.settle(renderer.context, pending_job, port.ram, port.ram_size, why, why_size);
+    asm volatile("mrs %0, cntvct_el0" : "=r"(t1));
+    renderer_ticks.fetch_add(t1 - t0, std::memory_order_relaxed);
+    renderer_calls[0].fetch_add(1, std::memory_order_relaxed);
+    renderer_call_ticks[0].fetch_add(t1 - t0, std::memory_order_relaxed);
+    return ok;
 }
 
 bool core::ram_write(u32 address, u32 value, char *why, size_t why_size) {
@@ -117,7 +144,17 @@ bool core::ram_write(u32 address, u32 value, char *why, size_t why_size) {
         if (async_resolves.load(std::memory_order_relaxed) && renderer.write_later) {
             if (draw_trace && tracing.load(std::memory_order_relaxed))
                 std::fprintf(stderr, "[xenos cp] memory write %08x = %08x (after the renderer)\n", address, value);
+            // After the batch being recorded, whose resolves come before it.
+            if (batch_resolves) flush_batch();
+            u64 w0, w1;
+            asm volatile("mrs %0, cntvct_el0" : "=r"(w0));
             pending_job = renderer.write_later(renderer.context, at, gpu_swap(value, address));
+            if (deferred_writes.size() < 256) deferred_writes.push_back(at & ~3u);
+            else deferred_overflow = true; // too many to list: any poll waits
+            asm volatile("mrs %0, cntvct_el0" : "=r"(w1));
+            renderer_ticks.fetch_add(w1 - w0, std::memory_order_relaxed);
+            renderer_calls[2].fetch_add(1, std::memory_order_relaxed);
+            renderer_call_ticks[2].fetch_add(w1 - w0, std::memory_order_relaxed);
             return true;
         }
         if (!settle_pending("a CPU-visible write", why, why_size)) return false;
@@ -324,8 +361,19 @@ bool core::read(stream &s, u32 &word, char *why, size_t why_size) {
 }
 
 bool core::run(char *why, size_t why_size) {
-    // Textures hashed in the last run may have been written since (by the CPU, between runs).
-    textures.run.clear();
+    // A session of the RAM write log, opened by the run's first texture (texture_index::session,
+    // capture): the pages written since the last folded in then, those its textures were read from
+    // armed at the run's end. A run that reads no texture (a held ring's poll) opens none. Without
+    // the log, textures hashed in the last run may have been written since: hashed again.
+    struct log_session {
+        texture_index &t;
+        ~log_session() {
+            if (t.session_open) jsm::g_ram_write_log.end_session();
+            t.session_open = false;
+        }
+    } session{textures};
+
+    if (!jsm::g_ram_write_log.active()) textures.run.clear();
     if (halted()) {
         report_unmodelled("xenos CP", "the ring written while the micro-engine is halted (CP_ME_CNTL bit 28): held");
         return true;
@@ -480,7 +528,14 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             if (opcode == COND_WRITE && !word(data)) return false;
             u32 v = 0;
             if (info & 0x10) {
-                if (!settle_pending("a memory poll", why, why_size) || !ram_read(poll, v, why, why_size)) return false;
+                // Waits for the renderer only where the word may be its to write: in a pending
+                // resolve's destination, or a write handed to it (a fence the GPU waits on itself).
+                u32 at = 0;
+                if (!physical(poll, at, why, why_size)) return false;
+                static const bool every_poll = test_env("XBOX360_POLL_SETTLE") != nullptr;
+                bool theirs = every_poll || deferred_overflow || std::find(deferred_writes.begin(), deferred_writes.end(), at & ~3u) != deferred_writes.end();
+                for (const auto &p : pending) theirs |= at < p.end && at + 4 > p.begin;
+                if ((theirs && !settle_pending("a memory poll", why, why_size)) || !ram_read(poll, v, why, why_size)) return false;
             } else if (!read_register(poll, v, why, why_size)) {
                 return false;
             }
@@ -731,7 +786,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             }
             if (c.needs_settle) {
                 // It reads a pending resolve's bytes: once they are in RAM, recorded again.
-                textures.run.clear(); // what the resolves wrote is in RAM now
+                if (!jsm::g_ram_write_log.active()) textures.run.clear(); // what the resolves wrote is in RAM now (noted where logged)
                 textures.take_back(); // this capture's copies are not sent
                 if (!settle_pending(c.needs_settle_why, why, why_size) ||
                     !capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded,
@@ -820,7 +875,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             // Textures the index dropped ride with this command; a resolve may write what this run
             // hashed.
             if (!textures.dropped.empty()) c.drop_textures = std::move(textures.dropped), textures.dropped.clear();
-            if (resolve) textures.run.clear();
+            if (resolve && !jsm::g_ram_write_log.active()) textures.run.clear();
             if (resolve && async_resolves.load(std::memory_order_relaxed)) {
                 // Handed over, not waited for: its destination pending until the next wait.
                 pending_surface p;
@@ -835,10 +890,13 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                     p.rect_h = c.rect_h;
                     p.endian = c.reg(CTX::RB_COPY_DEST_INFO) & 7;
                     p.picture = c.keep_picture;
+                    p.is_float = ((c.reg(CTX::RB_COLOR_INFO) >> 16) & 0xf) == 0xe;
                 }
+                // Handed over now (one batch per resolve: the renderer works while the CP records on;
+                // holding resolves for bigger batches measured slower).
                 commands.push_back(std::move(c));
-                pending_job = renderer.flush(renderer.context, commands);
-                commands.clear();
+                batch_resolves = true;
+                flush_batch();
                 jobs_unsettled = true;
                 if (p.end > p.begin) pending.push_back(p);
                 return true;

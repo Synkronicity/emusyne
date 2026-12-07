@@ -102,7 +102,7 @@ struct render_command {
 struct pending_surface {
     u32 begin{}, end{};
     u32 pitch{}, height{}, rect_x{}, rect_y{}, rect_w{}, rect_h{}, endian{};
-    bool picture{};
+    bool picture{}, is_float{};
 };
 
 // Bytes for guest RAM, as the GPU's bus writes them (the destination's endian swap applied).
@@ -137,9 +137,17 @@ struct texture_index {
     };
     std::unordered_map<u64, entry> held;
     u64 held_bytes{}, use{};
-    // This run's keys by address and layout: a texture the next draws read again is not hashed again
-    // (cleared at each run of the ring and at each resolve, which may write what it holds).
-    std::unordered_map<u64, u64> run;
+    // Keys by address and layout: a texture read again is not hashed again. With the RAM write log
+    // (helpers/ram_write_log.h) a key stands while the log says its pages are unwritten since its
+    // stamp; without it, only within a run of the ring (cleared then, and at each resolve).
+    struct seen_key {
+        u64 key{}, stamp{};
+    };
+    std::unordered_map<u64, seen_key> run;
+    // The RAM write log's session for this run of the ring: opened by its first texture.
+    bool session_open{};
+    // Textures hashed, kept by the log, and kept by it wrongly (XBOX360_VERIFY_WRITE_LOG).
+    u64 hashed{}, log_kept{}, log_missed{};
     // Dropped since the last command recorded: carried by the next one.
     std::vector<u64> dropped;
     // Counted as held by the capture in progress (its bytes in its copy): taken back where that
