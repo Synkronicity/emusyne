@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cstdio>
 
 #include "helpers/report_unmodelled.h"
@@ -89,6 +90,14 @@ bool core::ram_read(u32 address, u32 &value, char *why, size_t why_size) const {
     value = gpu_swap(u32{p[0]} | u32{p[1]} << 8 | u32{p[2]} << 16 | u32{p[3]} << 24, address);
     return true;
 }
+
+namespace {
+// The host's milliseconds since the first call: the traces' times.
+double trace_ms() {
+    static const auto start = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+} // namespace
 
 bool core::settle_pending(const char *reason, char *why, size_t why_size) {
     if (!jobs_unsettled) return true;
@@ -484,6 +493,9 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 case 6: match = v > ref; break;
                 default: match = true; break;
             }
+            if (opcode == WAIT_REG_MEM && draw_trace && tracing.load(std::memory_order_relaxed))
+                std::fprintf(stderr, "[xenos cp] %.3f ms WAIT_REG_MEM %s %08x = %08x (mask %08x, function %u, reference %08x): %s\n",
+                             trace_ms(), (info & 0x10) ? "memory" : "register", poll, v, mask, info & 7, ref, match ? "passes" : "holds");
             if (opcode == WAIT_REG_MEM) {
                 if (!match) {
                     held = true;
@@ -683,6 +695,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 return false;
             }
             cpu_int_status |= mask;
+            if (draw_trace && tracing.load(std::memory_order_relaxed)) std::fprintf(stderr, "[xenos cp] %.3f ms INTERRUPT %08x\n", trace_ms(), mask);
             if (!settle_pending("an interrupt", why, why_size)) return false;
             return port.interrupt(port.context, mask, why, why_size) && skip_rest();
         }
@@ -775,6 +788,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             if (resolve_trace && trace_now) {
                 if (resolve) {
                     const u32 offset = c.reg(CTX::PA_SC_WINDOW_OFFSET);
+                    std::fprintf(stderr, "[xenos resolve] %.3f ms ", trace_ms());
                     std::fprintf(stderr,
                                  "[xenos resolve] control %08x rect (%u,%u) %ux%u, window offset (%d,%d), dest %08x pitch %08x, copy %d clear %d%d; "
                                  "draws %u, skipped by bins %u, bins select %016llx; surface %08x color %08x depth %08x\n",
