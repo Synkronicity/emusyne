@@ -105,6 +105,21 @@ private:
     // XBOX360_RESOLVE_DUMP: a traced resolve's picture written to that folder (the count numbers them).
     void dump_resolve(const XBOX360::XENOS::render_command &c, const u32 *pixels);
     u32 dumped_resolves{};
+    // Textures decoded once: by their layout (format, endian, pitch, tiling, size, faces) and a hash
+    // of their bytes as the draw captured them. Dropped once unused for TEXTURE_IDLE batches, and
+    // the least recently used first past TEXTURE_CACHE_LIMIT bytes (trim_textures, between batches,
+    // when nothing in flight reads them).
+    struct cached_texture {
+        image img;
+        u64 used{};
+        size_t bytes{};
+    };
+    std::unordered_map<u64, cached_texture> texture_cache;
+    size_t texture_cache_bytes{};
+    u64 batch_number{};
+    static constexpr u64 TEXTURE_IDLE = 4096;
+    static constexpr size_t TEXTURE_CACHE_LIMIT = size_t{1} << 30;
+    void trim_textures();
 
     vk_context *vk{};
     VkDevice device{};

@@ -13,6 +13,8 @@
 #include "system/xbox360/xenos_texture.h"
 #include "system/xbox360/xenos_tiling.h"
 #include "vma/vk_mem_alloc.h"
+#define XXH_INLINE_ALL
+#include "vendor/xxhash/xxhash.h"
 
 namespace {
 
@@ -312,6 +314,9 @@ void xenos_renderer::teardown() {
     framebuffers.clear();
     for (auto &[key, t] : targets) free_image(t.img);
     targets.clear();
+    for (auto &[key, t] : texture_cache) free_image(t.img);
+    texture_cache.clear();
+    texture_cache_bytes = 0;
     edram_owner.fill(0);
     for (auto &[key, p] : pipelines) vkDestroyPipeline(device, p, nullptr);
     pipelines.clear();
@@ -747,6 +752,30 @@ VkSampler xenos_renderer::sampler(const u32 *fetch, bool nearest_only) {
     return samplers[key] = s;
 }
 
+void xenos_renderer::trim_textures() {
+    // Between batches (the last one's fence passed): those unused for TEXTURE_IDLE batches, then the
+    // least recently used while over the limit.
+    if (batch_number % 64 == 0)
+        for (auto it = texture_cache.begin(); it != texture_cache.end();) {
+            if (it->second.used + TEXTURE_IDLE < batch_number) {
+                texture_cache_bytes -= it->second.bytes;
+                free_image(it->second.img);
+                it = texture_cache.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    while (texture_cache_bytes > TEXTURE_CACHE_LIMIT) {
+        auto oldest = texture_cache.begin();
+        for (auto it = texture_cache.begin(); it != texture_cache.end(); ++it)
+            if (it->second.used < oldest->second.used) oldest = it;
+        if (oldest == texture_cache.end() || oldest->second.used == batch_number) break;
+        texture_cache_bytes -= oldest->second.bytes;
+        free_image(oldest->second.img);
+        texture_cache.erase(oldest);
+    }
+}
+
 // XBOX360_RESOLVE_DUMP=folder: a traced resolve's rectangle as a PPM there, in resolve order: an
 // 8:8:8:8 target's red, green and blue; a 32-bit float target's value as grey (0 to 1).
 void xenos_renderer::dump_resolve(const X::render_command &c, const u32 *pixels) {
@@ -803,10 +832,21 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
 
     const auto t1 = job_times::clock::now();
     batch_resources made;
+    // Textures this batch decoded into the cache: dropped again unless the batch completes.
+    std::vector<u64> fresh_textures;
+    bool batch_done = false;
     const auto release = [&] {
         for (auto &b : made.buffers) free_buffer(b);
         for (auto &i : made.images) free_image(i);
+        if (!batch_done)
+            for (u64 key : fresh_textures)
+                if (auto it = texture_cache.find(key); it != texture_cache.end()) {
+                    texture_cache_bytes -= it->second.bytes;
+                    free_image(it->second.img);
+                    texture_cache.erase(it);
+                }
     };
+    ++batch_number;
     vkResetDescriptorPool(device, pool, 0);
     vkResetCommandBuffer(commands_buffer, 0);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -863,10 +903,21 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             const bool cube = ((f[5] >> 9) & 3) == 3;
             const u32 faces = cube ? 6 : volume ? ((f[2] >> 22) & 0x3ff) + 1 : 1, rows = height * faces;
             const u32 stride = faces > 1 ? X::face_stride(X::surface_bytes(f[1] & 0x3f, pitch, height, tiled)) : 0;
-            image img;
-            buffer staging;
             // 32-bit float (k_32_FLOAT): its words as they are, one red float a texel; the rest as RGBA8.
             const bool float_texels = (f[1] & 0x3f) == X::TF_32_FLOAT;
+            // Decoded before where the same bytes had the same layout: the cached image.
+            const u64 layout_words[3] = {u64{f[1] & 0xff} | u64{pitch} << 8 | u64{tiled} << 40 | u64{faces} << 41,
+                                         u64{width} << 32 | height, stride};
+            const u64 key = XXH3_64bits_withSeed(bytes.data(), bytes.size(), XXH3_64bits(layout_words, sizeof layout_words));
+            if (const auto hit = texture_cache.find(key); hit != texture_cache.end()) {
+                hit->second.used = batch_number;
+                bound.images[used] = {sampler(f, float_texels && !float_filterable()), hit->second.img.view,
+                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                bound.binding[slot] = used++;
+                continue;
+            }
+            image img;
+            buffer staging;
             if (!make_image(width, rows, float_texels ? VK_FORMAT_R32_SFLOAT : TARGET_FORMAT, VK_SAMPLE_COUNT_1_BIT,
                             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                             img) ||
@@ -878,7 +929,9 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 vkEndCommandBuffer(cb);
                 return false;
             }
-            made.images.push_back(img);
+            texture_cache[key] = {img, batch_number, size_t{width} * rows * 4};
+            texture_cache_bytes += size_t{width} * rows * 4;
+            fresh_textures.push_back(key);
             made.buffers.push_back(staging);
             // 8:8:8:8, x in the low byte of the word the GPU reads (after the constant's swap): the
             // image's R8G8B8A8 bytes in memory order. 8 (format 2): one byte, read from its 32-bit
@@ -1290,7 +1343,9 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         stores.push_back({dest.address, std::move(dest.bytes)});
         free_buffer(r.readback);
     }
+    batch_done = true;
     release();
+    trim_textures();
     if (times.queries) {
         std::vector<u64> ts(commands.size() + 2);
         vkGetQueryPoolResults(device, times.queries, 0, static_cast<u32>(ts.size()), ts.size() * 8, ts.data(), 8, VK_QUERY_RESULT_64_BIT);
