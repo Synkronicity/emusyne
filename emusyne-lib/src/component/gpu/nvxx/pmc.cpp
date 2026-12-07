@@ -4,6 +4,7 @@
 namespace NVxx {
 void core::set_engines(u32 value) {
     const u32 next = value & regs::engine_mask, disabled = engines & ~next;
+    enable_kept = value & (model.pmc_enable_kept ? model.pmc_enable_kept : regs::engine_mask);
     // Board RAM, PCI configuration, oscillator coefficients and unrelated engines survive a local engine reset.
     if (disabled & regs::engine_timer) {
         const u64 observed = ptimer.observed;
@@ -22,7 +23,16 @@ void core::set_engines(u32 value) {
         // and then signals its own channel through objects bound, and notifiers set, before it.
         save_graphics_context();
         graphics_channel = context_channel = no_graphics_channel;
+        // The transform constants (both RDI banks) and the vertex program memory survive the reset, a quick one or
+        // 78.84 ms off (console, probes v32 and v36).
+        auto constants = pgraph.transform_constants;
+        auto program = pgraph.transform_program;
+        auto kept = std::move(pgraph.cc_kept);
         pgraph = {};
+        pgraph.transform_constants = constants;
+        pgraph.transform_program = program;
+        pgraph.cc_kept = std::move(kept);
+        pgraph.constant_blocks.written = true;
         ++draw_state_serial;
     }
     if (disabled & regs::engine_crtc) {
@@ -73,7 +83,7 @@ bool core::pmc_read(u32 offset, u8 width, u32 &value) const {
     }
     if (width != 4) return false;
     switch (offset) {
-        case regs::PMC_ENABLE: value = engines; return true;
+        case regs::PMC_ENABLE: value = enable_kept; return true;
         case regs::PMC_INTR: value = interrupt_status(); return true;
         case regs::PMC_INTR_ENABLE: value = pmc.enable; return true;
         default: return false;

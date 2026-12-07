@@ -192,6 +192,7 @@ struct core {
     bool dma_store(const dma_address &at, const void *data, u32 size);
     void system_access(const dma_address &at, u32 size, bool write);
     u32 engines{regs::engine_mask};
+    u32 enable_kept{regs::engine_mask}; // PMC_ENABLE as it reads back (chip::pmc_enable_kept)
     bool engine_enabled(u32 mask) const { return (engines & mask) == mask; }
     void set_engines(u32 value);
     bool engine_registers_enabled(u32 offset) const;

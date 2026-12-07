@@ -21,6 +21,8 @@ struct chip {
     // CONTEXT_SWITCH, and the handler saves and loads contexts through CHANNEL_CTX_STATUS (788h). The Xbox's Direct3D
     // and nxdk's pbkit both carry the handler. Otherwise PGRAPH switches itself.
     bool driver_switches_contexts{};
+    // PMC_ENABLE's bits the chip keeps of a write (the engines it resets are regs::engine_mask's); 0: those alone.
+    u32 pmc_enable_kept{};
 };
 
 // NV2A calibration inputs: not a ready/success status bit. Selector groups 0..3 / 4..7 feed
@@ -39,7 +41,8 @@ inline constexpr u32 nv2a_retained_registers[]{
 // hash; both use handles below 512, where a 9-bit fold agrees, so the width
 // is unproven for larger handles.
 inline constexpr chip nv2a{"NV2A", 0x02a000a3u, 50'000'000u, 3u, 11, regs::supported_clock_select,
-                           nv2a_retained_registers, nv2a_calibration_samples, true};
+                           nv2a_retained_registers, nv2a_calibration_samples, true,
+                           0x13111113u}; // PMC_ENABLE: FFFFFFFFh reads back 13111113h (console, probe v36)
 
 // Written by the Leadtek Ti 500 VBIOS 3.20.00.19 during POST: PBUS controls and PFB timing words.
 inline constexpr u32 nv20_retained_registers[]{

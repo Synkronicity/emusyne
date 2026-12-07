@@ -103,6 +103,7 @@ bool core::graphics_context_transfer(u32 value) {
         for (u32 r = 0; r < rows; ++r)
             for (u32 j = 0; j < 4; ++j) constants[r * 4 + 3 - j] = instance_dword(image + rows_at + r * 16 + j * 4);
         pgraph.constant_blocks.written = true;
+        pgraph.cc_kept.clear(); // both banks
         ++draw_state_serial;
     }
     pgraph.context.user = user;

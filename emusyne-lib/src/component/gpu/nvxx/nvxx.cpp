@@ -1,6 +1,7 @@
 #include "nvxx.h"
 #include <memory>
 #include "regs.h"
+#include "helpers/report_unmodelled.h"
 
 #include <iterator>
 
@@ -15,7 +16,7 @@ template<class T> void reinitialize(T &value) {
 }
 
 void core::reset() {
-    engines = regs::engine_mask;
+    engines = enable_kept = regs::engine_mask;
     reinitialize(pmc);
     reinitialize(ptimer);
     reinitialize(pcrtc);
@@ -64,8 +65,14 @@ bool user_space(u32 offset) { return offset >= regs::NV_USER && offset < regs::N
 
 // The pusher runs by itself on hardware.
 bool core::read(u32 offset, u8 width, u32 &value) {
-    if ((width != 1 && width != 2 && width != 4) ||
-        static_cast<u64>(offset) + width > regs::aperture_size || !engine_registers_enabled(offset)) return false;
+    if ((width != 1 && width != 2 && width != 4) || static_cast<u64>(offset) + width > regs::aperture_size) return false;
+    if (!engine_registers_enabled(offset)) {
+        // A register of an engine PMC_ENABLE holds off: the console goes on (pbkit's interrupt handler reads PFIFO's
+        // DEBUG_0 within its own PFIFO reset); what the read returns there is unmeasured.
+        report_unmodelled("NV2A", "a read of an engine's register while PMC_ENABLE holds the engine off (0 assumed)", offset);
+        value = 0;
+        return true;
+    }
     if (read_modelled(offset, width, value)) {
         if (pfifo_block(offset)) pfifo_pull();
         return true;

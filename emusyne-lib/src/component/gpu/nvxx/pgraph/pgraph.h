@@ -10,6 +10,7 @@
 #include <memory>
 #include <variant>
 #include <vector>
+#include <vector>
 
 namespace NVxx {
 // PGRAPH owns graphics context selection; PFIFO owns queued commands. Context
@@ -32,6 +33,12 @@ struct graphics {
     VSH::program_words transform_program{}; // dwords, 4 per instruction
     u32 transform_program_load{};
     std::array<u32, 192 * 4> transform_constants{}; // dwords, 4 per constant
+    // RDI 17h and CCh are two banks of the constants: method uploads and context loads write both, an RDI write to 17h
+    // that bank alone (console, probe v36). transform_constants is 17h, the bank draws use here; where an RDI write has
+    // made CCh differ, CCh's word is kept, while 17h still holds what that write left (an upload since wrote both).
+    struct bank_word { u32 index, kept, written; };
+    std::vector<bank_word> cc_kept;
+    bool rdi_constant_write(u32 value);
     u32 transform_constant_load{};
     u32 transform_execution_mode{}, transform_program_start{};
     // XVSS/vertex-state input (SET_TRANSFORM_DATA).

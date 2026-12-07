@@ -11,7 +11,11 @@ bool graphics::read(u32 offset, u8 width, u32 &value) {
             if (rdi.index_written && ((rdi.index >> 16) == 0x17 || (rdi.index >> 16) == 0xcc)) {
                 const u32 address = rdi.index & 0x1ffc, row = address >> 4;
                 if (row >= transform_constants.size() / 4) return false;
-                value = transform_constants[row * 4 + 3 - (address >> 2 & 3)];
+                const u32 word = row * 4 + 3 - (address >> 2 & 3);
+                value = transform_constants[word];
+                if ((rdi.index >> 16) == 0xcc)
+                    for (const bank_word &k : cc_kept)
+                        if (k.index == word && transform_constants[word] == k.written) value = k.kept;
                 rdi.index = (rdi.index & 0x01ff0000) | ((rdi.index + 4) & 0x1ffc);
                 return true;
             }
@@ -56,12 +60,31 @@ bool graphics::read(u32 offset, u8 width, u32 &value) {
     }
 }
 
+// A constant word written through RDI 17h: that bank alone (pgraph.h, cc_kept).
+bool graphics::rdi_constant_write(u32 value) {
+    const u32 address = rdi.index & 0x1ffc, row = address >> 4;
+    if (row >= transform_constants.size() / 4) return false;
+    const u32 word = row * 4 + 3 - (address >> 2 & 3);
+    auto found = std::find_if(cc_kept.begin(), cc_kept.end(), [word](const bank_word &k) { return k.index == word; });
+    if (found == cc_kept.end()) cc_kept.push_back({word, transform_constants[word], value});
+    else {
+        if (transform_constants[word] != found->written) found->kept = transform_constants[word]; // an upload wrote both
+        found->written = value;
+    }
+    transform_constants[word] = value;
+    constant_blocks.written = true;
+    rdi.index = (rdi.index & 0x01ff0000) | ((rdi.index + 4) & 0x1ffc);
+    return true;
+}
+
 bool graphics::write(u32 offset, u8 width, u32 value) {
     if (width != 4) return false;
     if (offset >= 0x900 && offset <= 0x9a8) return memory.write(offset - 0x900, value);
     switch (offset) {
         case 0x750: return rdi.select(value);
-        case 0x754: return rdi.write(value);
+        case 0x754:
+            if (rdi.index_written && (rdi.index >> 16) == 0x17) return rdi_constant_write(value);
+            return rdi.write(value);
         case 0x144: case 0x148: case 0x14c: case 0x150: case 0x154: case 0x158: case 0x15c:
             return context.write(offset, value);
         case 0x764: ffintfc_status = value; return true;

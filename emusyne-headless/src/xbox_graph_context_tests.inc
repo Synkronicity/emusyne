@@ -13,7 +13,7 @@ template<class Check> bool gpu_graph_context_tests(Check check) {
     if(!check(gpu.write(0x400720,4,0) && !gpu.pgraph.fifo_access && gpu.write(0x400720,4,1) && gpu.pgraph.fifo_access==1 && !gpu.write(0x400720,4,5) && gpu.read(0x401780,4,value) && value==0 && !gpu.write(0x410780,4,1)))return false;
     gpu.write(0x3210,4,0x20);gpu.pvideo.burst=0x04000400;
     gpu.set_engines(gpu.engines&~regs::engine_graph);
-    if(!check(!gpu.pgraph.table_written && !gpu.pgraph.pointer_written && !gpu.read(0x400780,4,value) && !gpu.write(0x400780,4,1) && gpu.pfifo.cache.put==0x20 && gpu.pvideo.burst==0x04000400))return false;
+    if(!check(!gpu.pgraph.table_written && !gpu.pgraph.pointer_written && gpu.read(0x400780,4,value) && value==0 && !gpu.write(0x400780,4,1) && gpu.pfifo.cache.put==0x20 && gpu.pvideo.burst==0x04000400))return false;
     gpu.set_engines(regs::engine_mask);gpu.write(0x400780,4,0x110a);gpu.set_engines(regs::engine_mask);
     if(!check(gpu.read(0x400780,4,value) && value==0x110a))return false;
     // CACHE and DMA pointers are distinct. None advances on configuration or reads.
