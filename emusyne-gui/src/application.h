@@ -373,6 +373,7 @@ struct imgui_emusyne_app {
     std::vector<std::pair<std::string, bool>> first_run_systems; // the picker's systems (family ID, on), kept at the pick
     int first_run_system_focus = -1; // the system a controller's D-pad is on; -1: the choice above the list
     int first_run_system_choice = 0; // 0 every system but the experimental ones, 1 the Xbox alone, 2 those chosen
+    int first_run_audio_endpoint = 0; // 0=Auto, 1=Headphones, 2=Speakers (persisted in first-run choose())
     int default_win_w = 0, default_win_h = 0; // normal window size, to restore after the first-run screen
     bool startup_has_load = false;
     bool startup_boot_bios = false;
@@ -647,7 +648,11 @@ struct imgui_emusyne_app {
     int applied_ui_theme = -1;
     ImVec4 window_clear{0.03f, 0.03f, 0.035f, 1.0f};
     void apply_ui_theme();
-    int settings_nav = 0; // 0=General, 1=BIOS, 2=Hotkeys, 3=Input, 4=Options, 5=Compatibility, 6=Experimental Cores, 7=Systems
+    int settings_nav = 0; // 0=General, 1=BIOS, 2=Hotkeys, 3=Input, 4=Options, 5=Compatibility, 6=Experimental Cores, 7=Systems, 8=Audio
+    u32 audio_route_sig_seen = 0;
+    float audio_route_alpha = 1.0f;
+    int audio_status_kind = 0; // 0=none, 1=preset applied, 2=restart needed (EEPROM), 3=defaults restored
+    double audio_status_until = -9999.0;
     std::string pending_development_mode_id;   // a mode ID, or a hardware ID when the flag below is set
     std::string pending_development_mode_label;
     bool pending_development_hardware = false;
@@ -721,6 +726,7 @@ struct imgui_emusyne_app {
 
     void render_settings_window();
     void render_settings_page_general();
+    void render_settings_page_audio();
     void render_settings_page_bios();
     void render_settings_page_hotkeys();
     void render_settings_page_input();

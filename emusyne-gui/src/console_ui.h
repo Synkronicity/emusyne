@@ -108,7 +108,7 @@ struct console_ui {
 
     // One row of a settings list: a heading or a note (no option), an option, or an action.
     struct settings_row {
-        enum kind_t { heading, note, model, option, advanced_toggle, fast_forward, on_boot, stick_dpad, other_settings, controllers,
+        enum kind_t { heading, note, model, option, advanced_toggle, fast_forward, on_boot, stick_dpad, audio, audio_preset, audio_reset, audio_rate, audio_ramp, other_settings, controllers,
                       pad_player, keyboard_player, deck_rumble, invert_y, stick_dead_zone, trigger_dead_zone,
                       bios_folder, bios_file, bios_find, games_folder, games_folder_add, window_mode, full_gui, perf_log, inspector_memory, save_report, hotkeys, hotkey,
                       xbox_saves, xbox_disk, xbox_disk_new, xbox_disk_own, xbox_hardware, systems, system, systems_all, systems_none,
@@ -126,13 +126,13 @@ struct console_ui {
     };
     // The settings lists: a system's, Other settings, Controllers, Hotkeys, Systems, and Controllers' button
     // mappings: all systems', and a controller type's.
-    enum class settings_page { system, other, controllers, hotkeys, systems, mapping_all, mapping_type };
+    enum class settings_page { system, audio, other, controllers, hotkeys, systems, mapping_all, mapping_type };
     // The orders the home's systems and a games list are in: the most recently used first, then those never
     // used in alphabetical order; alphabetical; the favorites first, then the rest, each part as Last used.
     enum class sort_mode { last_used, alphabetical, favorites };
 
 private:
-    enum class screen { home, games, settings, other_settings, controllers, hotkeys, xbox_saves, systems, mapping_all,
+    enum class screen { home, games, settings, audio_settings, other_settings, controllers, hotkeys, xbox_saves, systems, mapping_all,
                         mapping_type };
     struct nav_input {
         bool up{}, down{}, left{}, right{}, accept{}, back{}, tab_prev{}, tab_next{}, alt{}, alt2{};
@@ -198,8 +198,9 @@ private:
     bool menu_asked{};                        // open_menu
     double strip_until{};                     // menu_strip shows until then
     int menu_page{};                        // 0 the menu, 1 settings, 2 Other settings, 3 Controllers, 4 Hotkeys,
-                                            // 5 Button mapping (all systems), 6 Button mapping (this controller)
+                                            // 5 Button mapping (all systems), 6 Button mapping (this controller), 7 Audio
     int controllers_back{};                   // the page Controllers goes back to
+    int audio_back{};                         // the page Audio goes back to
     // One offered system scopes the session to it (render), as a build of one system is; the chosen systems'
     // revision (Settings > Systems) that was last looked at.
     bool scope_auto{};
@@ -244,6 +245,9 @@ private:
     bool load_error_shown{};                  // the load-error panel was up last frame
     bool bios_recheck{};                      // a folder was chosen or a search applied: may the launch go on?
     bool advanced_options_open{};             // collapsible "Advanced" options section (collapsed by default)
+    bool audio_advanced_open{};               // collapsible "Advanced" options on the Audio page (collapsed by default)
+    u32 audio_route_sig_seen{};
+    float audio_route_alpha{1.0f};
     int disk_focus{};
     bool disk_panel_shown{};
     bool quit_asked{};                        // B on the first screen: "Quit?" is up

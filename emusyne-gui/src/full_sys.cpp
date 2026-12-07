@@ -2132,7 +2132,7 @@ void sync_xbox_audio_option_change(AppSettings &settings, const char *core_key, 
         settings.set_core_option(core_key, k, v);
         if (sys) {
             for (auto &o : sys->options)
-                if (o.key && !std::strcmp(o.key, k)) o.value = v;
+                if (o.key[0] && !std::strcmp(o.key, k)) o.value = v;
         }
     };
     auto save_surround_snapshot = [&]() {

@@ -28,6 +28,8 @@
 #include "helpers/hardware_configuration.h"
 #include "helpers/sys_interface.h"
 #include "app_trace.h"
+#include "audio_ui_strings.h"
+#include "audio_signal_diagram.h"
 
 namespace {
 
@@ -1735,7 +1737,7 @@ static bool listed_option(const jsm_core_option &opt, bool live) {
 
 static bool is_os_spatial_choice_available(const jsm_core_option &opt, int idx,
                                            const AppSettings &settings, const char *core_key) {
-    if (!opt.key || idx < 0 || idx >= opt.num_choices) return true;
+    if (!opt.key[0] || idx < 0 || idx >= opt.num_choices) return true;
     if (std::strcmp(opt.key, "headphones_spatial") != 0) return true;
     if (opt.choices[idx].value != 2) return true;
     return resolve_xbox_audio_route(settings, core_key).os_spatial_available;
@@ -1770,9 +1772,9 @@ static void add_voice_rows(imgui_emusyne_app &app, std::vector<console_ui::setti
     }
     const auto heading = [](const row_t &r) { return r.kind == row_t::heading; };
     auto at = std::find_if(rows.begin(), rows.end(),
-                           [](const row_t &r) { return r.kind == row_t::heading && r.label == "Audio"; });
+                           [](const row_t &r) { return r.kind == row_t::heading && r.label == "Microphone"; });
     if (at == rows.end()) {
-        rows.push_back({row_t::heading, "Audio"});
+        rows.push_back({row_t::heading, "Microphone"});
         at = rows.end();
     } else {
         at = std::find_if(std::next(at), rows.end(), heading);
@@ -1793,6 +1795,8 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
                                                                 const std::vector<jsm_core_option> *options,
                                                                 const char *core_key) const {
     std::vector<settings_row> rows;
+    const char *xbox_ck = AppSettings::sys_to_core_key(jsm::systems::XBOX);
+    const bool is_xbox_core = (core_key && xbox_ck && std::strcmp(core_key, xbox_ck) == 0);
     const auto add_options = [&](bool developer) {
         if (!options) return;
         std::string_view category{"\x01"};
@@ -1802,6 +1806,8 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
             // conditional Xbox audio options follow the resolved endpoint and sub-mode.
             if (!listed_option(opt, settings_live) || developer_option(opt) != developer ||
                 !option_available(app, opt) || !xbox_audio_option_visible(opt.key, app.settings, core_key))
+                continue;
+            if (is_xbox_core && is_xbox_audio_managed_option(opt))
                 continue;
             const std::string_view next = opt.description ? opt.description->category : std::string_view{};
             if (next == "Advanced") {
@@ -1841,7 +1847,6 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
             rows.push_back({settings_row::games_folder_add, folders.empty() ? "Choose a games folder…" : "Add a games folder…"});
         }
         add_options(false);
-        if (family && voice_audio::family_takes_voice(*family)) add_voice_rows(app, rows);
         if (family && std::string_view(family->id.value) == "xbox") {
             rows.push_back({settings_row::heading, "Saves"});
             rows.push_back({settings_row::xbox_saves, "Game saves"});
@@ -1859,8 +1864,46 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
             }
         }
         rows.push_back({settings_row::heading, ""});
+        rows.push_back({settings_row::audio, get_audio_ui_strings().page_title});
         rows.push_back({settings_row::controllers, "Controllers"});
         rows.push_back({settings_row::other_settings, "Other settings"});
+    } else if (page == settings_page::audio) {
+        const audio_ui_strings &astr = get_audio_ui_strings();
+        if (is_xbox_core && is_xbox_audio_core_available(app.settings)) {
+            rows.push_back({settings_row::heading, astr.presets_section});
+            rows.push_back({settings_row::audio_preset, "Audio preset"});
+            rows.push_back({settings_row::audio_reset, astr.reset_defaults});
+            if (options) {
+                std::vector<const jsm_core_option *> xbox_audio_opts;
+                std::vector<const jsm_core_option *> adv_audio_opts;
+                for (const jsm_core_option &opt : *options) {
+                    if (!listed_option(opt, settings_live) || developer_option(opt) ||
+                        !option_available(app, opt) || !is_xbox_audio_managed_option(opt) ||
+                        !xbox_audio_option_visible(opt.key, app.settings, core_key))
+                        continue;
+                    const std::string_view cat = opt.description ? opt.description->category : std::string_view{};
+                    if (cat == "Advanced") adv_audio_opts.push_back(&opt);
+                    else xbox_audio_opts.push_back(&opt);
+                }
+                if (!xbox_audio_opts.empty()) {
+                    rows.push_back({settings_row::heading, astr.xbox_audio_section});
+                    for (const jsm_core_option *opt : xbox_audio_opts)
+                        rows.push_back({settings_row::option, opt->label, opt->key});
+                }
+                if (!adv_audio_opts.empty()) {
+                    rows.push_back({settings_row::heading, astr.advanced_section});
+                    rows.push_back({settings_row::advanced_toggle, astr.advanced_toggle_label});
+                    if (audio_advanced_open) {
+                        for (const jsm_core_option *opt : adv_audio_opts)
+                            rows.push_back({settings_row::option, opt->label, opt->key});
+                    }
+                }
+            }
+        }
+        rows.push_back({settings_row::heading, astr.host_output_section});
+        rows.push_back({settings_row::audio_rate, astr.output_sample_rate});
+        rows.push_back({settings_row::audio_ramp, astr.startup_ramp});
+        if (family && voice_audio::family_takes_voice(*family)) add_voice_rows(app, rows);
     } else if (page == settings_page::other) {
         rows.push_back({settings_row::heading, "Emulator"});
         // The systems offered: a build of one has none to choose, and they wait while a game runs.
@@ -2216,9 +2259,60 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
             app.fsys->apply_live_xbox_audio(app.settings);
         break;
     }
-    case settings_row::advanced_toggle:
-        advanced_options_open = !advanced_options_open;
+    case settings_row::advanced_toggle: {
+        const bool in_audio = settings_live ? (menu_page == 7) : (current == screen::audio_settings);
+        if (in_audio) audio_advanced_open = !audio_advanced_open;
+        else advanced_options_open = !advanced_options_open;
         break;
+    }
+    case settings_row::audio:
+        if (step) return;
+        if (settings_live) { audio_back = menu_page; menu_page = 7; }
+        else current = screen::audio_settings;
+        settings_focus = 0;
+        list_scroll = 0;
+        break;
+    case settings_row::audio_preset: {
+        const audio_ui_strings &astr = get_audio_ui_strings();
+        const int cur = detect_xbox_audio_preset(app.settings, app.fsys);
+        const int n = static_cast<int>(astr.preset_names.size());
+        const int delta = step ? step : 1;
+        const int next = cur < 0 ? (delta < 0 ? n - 1 : 0) : ((cur + delta) % n + n) % n;
+        const audio_preset_result res = apply_xbox_audio_preset(app.settings, app.fsys, next);
+        if (res.applied) show_toast(res.restart_required ? astr.status_restart_eeprom : astr.status_preset_applied);
+        break;
+    }
+    case settings_row::audio_reset: {
+        if (step) return;
+        const audio_ui_strings &astr = get_audio_ui_strings();
+        const audio_preset_result res = reset_xbox_audio_defaults(app.settings, app.fsys);
+        if (res.applied) show_toast(res.restart_required ? astr.status_restart_eeprom : astr.status_defaults_restored);
+        break;
+    }
+    case settings_row::audio_rate: {
+        const std::vector<u32> &rates = host_audio_rates(app.fsys);
+        const u32 cur = app.settings.get_audio_output_rate();
+        const int count = static_cast<int>(rates.size()) + 1;
+        int idx = 0;
+        if (cur != 0) {
+            for (size_t i = 0; i < rates.size(); ++i) {
+                if (rates[i] == cur) { idx = static_cast<int>(i) + 1; break; }
+            }
+        }
+        const int delta = step ? step : 1;
+        const int next = ((idx + delta) % count + count) % count;
+        const u32 new_rate = next == 0 ? 0u : rates[static_cast<size_t>(next - 1)];
+        app.settings.set_audio_output_rate(new_rate);
+        if (app.fsys && app.fsys->sys && new_rate != 0)
+            show_toast("Takes effect the next time the game starts");
+        break;
+    }
+    case settings_row::audio_ramp: {
+        const int cur = std::clamp(app.settings.get_audio_prime_padding(), 0, 3);
+        const int delta = step ? step : 1;
+        app.settings.set_audio_prime_padding(((cur + delta) % 4 + 4) % 4);
+        break;
+    }
     case settings_row::fast_forward: {
         const int speed = std::clamp(app.settings.get_ff_speed_global() + (step ? step : 1) * 100, 200, 1600);
         app.settings.set_ff_speed_global(speed);
@@ -2482,6 +2576,24 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
     }
     case console_ui::settings_row::advanced_toggle:
         return advanced_open ? "Shown" : "Hidden";
+    case console_ui::settings_row::audio_preset: {
+        const audio_ui_strings &astr = get_audio_ui_strings();
+        const int preset = detect_xbox_audio_preset(app.settings, app.fsys);
+        return preset >= 0 && preset < static_cast<int>(astr.preset_names.size())
+            ? std::string(astr.preset_names[static_cast<size_t>(preset)])
+            : std::string("Custom");
+    }
+    case console_ui::settings_row::audio_rate: {
+        const audio_ui_strings &astr = get_audio_ui_strings();
+        const u32 rate = app.settings.get_audio_output_rate();
+        return rate == 0 ? std::string(astr.auto_detect) : std::to_string(rate) + " Hz";
+    }
+    case console_ui::settings_row::audio_ramp: {
+        const audio_ui_strings &astr = get_audio_ui_strings();
+        const int pad = std::clamp(app.settings.get_audio_prime_padding(), 0,
+                                   static_cast<int>(astr.ramp_labels.size()) - 1);
+        return std::string(astr.ramp_labels[static_cast<size_t>(pad)]);
+    }
     case console_ui::settings_row::fast_forward: {
         char speed[16];
         std::snprintf(speed, sizeof(speed), "%gx", app.settings.get_ff_speed_global() / 100.0);
@@ -2574,7 +2686,8 @@ static bool cycles(const console_ui::settings_row &row, std::vector<jsm_core_opt
         return opt && opt->kind != jsm_core_option::OPTION_BUTTON;
     }
     switch (row.kind) {
-    case row_t::model: case row_t::advanced_toggle: case row_t::fast_forward: case row_t::on_boot: case row_t::stick_dpad: case row_t::pad_player:
+    case row_t::model: case row_t::advanced_toggle: case row_t::audio_preset: case row_t::audio_rate: case row_t::audio_ramp:
+    case row_t::fast_forward: case row_t::on_boot: case row_t::stick_dpad: case row_t::pad_player:
     case row_t::keyboard_player: case row_t::deck_rumble: case row_t::invert_y: case row_t::stick_dead_zone:
     case row_t::trigger_dead_zone: case row_t::window_mode: case row_t::full_gui: case row_t::perf_log:
     case row_t::inspector_memory: case row_t::system: case row_t::xbox_hardware: case row_t::mic_enabled:
@@ -2647,6 +2760,21 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
 
     const float help_h = 78 * s;
     const float row_h = 52 * s, heading_h = 40 * s;
+    const char *xbox_ck = AppSettings::sys_to_core_key(jsm::systems::XBOX);
+    const bool show_audio_diagram = (page == settings_page::audio && core_key && xbox_ck &&
+                                     std::strcmp(core_key, xbox_ck) == 0 &&
+                                     is_xbox_audio_core_available(app.settings));
+    if (show_audio_diagram) {
+        const xbox_audio_route route = resolve_xbox_audio_route(app.settings, xbox_ck);
+        const u32 sig = audio_route_signature(route);
+        step_audio_route_alpha(sig, audio_route_sig_seen, audio_route_alpha, ImGui::GetIO().DeltaTime);
+        const audio_ui_strings &astr = get_audio_ui_strings();
+        text(dl, 15 * s, {x0 + 24 * s, y0 + 2 * s}, scaled(family_color(family ? family->id.value : std::string_view{}), 1.0f),
+             astr.signal_path_section);
+        draw_audio_signal_path(dl, {x0 + 20 * s, y0 + 20 * s}, (x1 - x0) - 40 * s, route,
+                               {true, audio_route_alpha, s});
+    }
+    const float list_y0 = show_audio_diagram ? (y0 + 100 * s) : y0;
     const float list_y1 = y1 - help_h;
     // Rows' tops, and the scroll that keeps the focused one in view.
     std::vector<float> tops(rows.size());
@@ -2655,7 +2783,7 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
         tops[i] = y;
         y += rows[i].kind == settings_row::heading ? heading_h : row_h;
     }
-    const float view = list_y1 - y0;
+    const float view = list_y1 - list_y0;
     float follow = list_scroll;
     if (focusable(settings_focus)) {
         const float top = tops[settings_focus], bottom = top + row_h;
@@ -2664,7 +2792,7 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
     }
     const ImVec4 accent = family_color(family ? family->id.value : std::string_view{});
     const int list_id = 1 + static_cast<int>(page) + (settings_live ? 10 : 0);
-    scroll_bar(dl, s, list_id, x1 - 9 * s, y0, list_y1, y, list_scroll, scaled(accent, 1.0f));
+    scroll_bar(dl, s, list_id, x1 - 9 * s, list_y0, list_y1, y, list_scroll, scaled(accent, 1.0f));
     scroll_view(list_id, wheel, list_scroll, follow, y - view, row_h);
 
     // The input level's meter opens its input only while the selection is on that input's rows (its choice, its
@@ -2678,11 +2806,11 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
 
     const ImVec2 mouse = ImGui::GetIO().MousePos;
     const bool click = left_click();
-    dl->PushClipRect({x0, y0}, {x1, list_y1}, true);
+    dl->PushClipRect({x0, list_y0}, {x1, list_y1}, true);
     for (size_t i = 0; i < rows.size(); ++i) {
         const settings_row &row = rows[i];
-        const float top = y0 + tops[i] - list_scroll;
-        if (top > list_y1 || top + row_h < y0) continue;
+        const float top = list_y0 + tops[i] - list_scroll;
+        if (top > list_y1 || top + row_h < list_y0) continue;
         if (row.kind == settings_row::heading) {
             if (!row.label.empty()) text(dl, 16 * s, {x0 + 24 * s, top + 16 * s}, scaled(accent, 1.0f), row.label.c_str());
             continue;
@@ -2695,7 +2823,7 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
         const ImVec2 a{x0 + 12 * s, top + 2 * s}, b{x1 - 12 * s, top + row_h - 4 * s};
         // The mouse over a row focuses it; a click is A, a right click the value before. Not while a hotkey waits.
         const bool over = mouse_here && !binding && mouse.x >= a.x && mouse.x < b.x && mouse.y >= a.y && mouse.y < b.y &&
-                          mouse.y >= y0 && mouse.y < list_y1;
+                          mouse.y >= list_y0 && mouse.y < list_y1;
         if (over && (mouse_moved || wheel_view)) settings_focus = static_cast<int>(i);
         if (over && click) {
             settings_focus = static_cast<int>(i);
@@ -2718,7 +2846,8 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
             const float lw = std::min(text_size(22 * s, row.label.c_str()).x, label_room);
             dl->AddCircleFilled({a.x + 22 * s + lw + 14 * s, text_y + 11 * s}, 4.5f * s, scaled(accent, 1.0f));
         }
-        std::string value = setting_value(app, row, mode, options, core_key, advanced_options_open);
+        const bool adv_state = (page == settings_page::audio) ? audio_advanced_open : advanced_options_open;
+        std::string value = setting_value(app, row, mode, options, core_key, adv_state);
         unsigned int value_color = focused ? COL_TEXT : COL_DIM;
         if (row.kind == settings_row::bios_folder || row.kind == settings_row::bios_file || row.kind == settings_row::bios_find)
             value = bios_row_value(app, row, mode, value_color);
@@ -2772,9 +2901,9 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
                 const float fw = text_size(16 * s, from.c_str()).x;
                 text(dl, 16 * s, {b.x - 20 * s - w - 22 * s - fw, text_y + 4 * s}, from_color, from.c_str());
             }
-        } else if (row.kind == settings_row::other_settings || row.kind == settings_row::controllers ||
-                   row.kind == settings_row::hotkeys || row.kind == settings_row::xbox_saves ||
-                   row.kind == settings_row::systems) {
+        } else if (row.kind == settings_row::other_settings || row.kind == settings_row::audio ||
+                   row.kind == settings_row::controllers || row.kind == settings_row::hotkeys ||
+                   row.kind == settings_row::xbox_saves || row.kind == settings_row::systems) {
             text(dl, 22 * s, {b.x - 36 * s, text_y}, COL_DIM, "›");
         }
     }
@@ -2788,7 +2917,21 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
             if (!option_available(app, *opt)) help = "Not available on this computer.";
             else if (opt->description) help = std::string(opt->description->help);
         } else if (row.kind == settings_row::advanced_toggle) {
-            help = "Low-level Xbox EEPROM audio flags and AV pack overrides. Usually unnecessary.";
+            help = get_audio_ui_strings().console_advanced_toggle_help;
+        } else if (row.kind == settings_row::audio) {
+            help = get_audio_ui_strings().console_audio_row_help;
+        } else if (row.kind == settings_row::audio_preset) {
+            const audio_ui_strings &astr = get_audio_ui_strings();
+            const int preset = detect_xbox_audio_preset(app.settings, app.fsys);
+            help = (preset >= 0 && preset < static_cast<int>(astr.preset_helps.size()))
+                ? astr.preset_helps[static_cast<size_t>(preset)]
+                : "Custom Xbox audio settings. Left/right cycles a built-in preset.";
+        } else if (row.kind == settings_row::audio_reset) {
+            help = get_audio_ui_strings().reset_help;
+        } else if (row.kind == settings_row::audio_rate) {
+            help = "Output sample rate sent to the audio device (takes effect when the next core starts; 48000 Hz avoids resampling).";
+        } else if (row.kind == settings_row::audio_ramp) {
+            help = "Silent-to-audio fade-in length before the first sample when resuming play, preventing a startup click.";
         } else if (row.kind == settings_row::model) {
             help = "The model a game runs on when its file does not decide: a 32X game always runs on a 32X.";
         } else if (row.kind == settings_row::inspector_memory) {
@@ -3621,6 +3764,13 @@ void console_ui::render(imgui_emusyne_app &app) {
         render_settings(app, dl, s, nav, settings_page::system, vp->Pos.x + 16 * s, vp->Pos.y + 100 * s,
                         vp->Pos.x + vp->Size.x - 16 * s, vp->Pos.y + vp->Size.y - 64 * s);
         break;
+    case screen::audio_settings:
+        if (nav.back) { current = screen::settings; settings_focus = 0; list_scroll = 0; break; }
+        draw_header(dl, s, get_audio_ui_strings().page_title, std::string(family->label).c_str(), -1);
+        draw_footer(dl, s, {{"B", "Back"}, {"Y", "Quick menu"}, {"A", "Change"}});
+        render_settings(app, dl, s, nav, settings_page::audio, vp->Pos.x + 16 * s, vp->Pos.y + 100 * s,
+                        vp->Pos.x + vp->Size.x - 16 * s, vp->Pos.y + vp->Size.y - 64 * s);
+        break;
     case screen::other_settings:
         if (nav.back) { current = screen::settings; settings_focus = 0; list_scroll = 0; break; }
         draw_header(dl, s, "Other settings", std::string(family->label).c_str(), -1);
@@ -3842,7 +3992,8 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     if (const device_type_description *type = menu_page == 6 ? get_hardware_catalog().find_device_type({mapping_type_id}) : nullptr)
         system = std::string(type->label);
     text_fit(dl, 28 * s, {a.x + 32 * s, a.y + 28 * s}, COL_TEXT,
-             menu_page >= 5 ? "Button mapping" : menu_page == 4 ? "Hotkeys" : menu_page == 3 ? "Controllers"
+             menu_page == 7 ? get_audio_ui_strings().page_title
+             : menu_page >= 5 ? "Button mapping" : menu_page == 4 ? "Hotkeys" : menu_page == 3 ? "Controllers"
              : menu_page == 2 ? "Other settings" : game,
              b.x - a.x - 64 * s);
     text(dl, 17 * s, {a.x + 32 * s, a.y + 66 * s}, scaled(accent, 1.0f), system.c_str());
@@ -3864,12 +4015,13 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
 
     if (menu_page) {
         if (nav.back) {
-            menu_page = menu_page >= 5 ? 3 : menu_page == 4 ? 2 : menu_page == 3 ? controllers_back : menu_page == 2 ? 1 : 0;
+            menu_page = menu_page == 7 ? audio_back : menu_page >= 5 ? 3 : menu_page == 4 ? 2 : menu_page == 3 ? controllers_back : menu_page == 2 ? 1 : 0;
             settings_focus = 0;
             list_scroll = 0;
             return;
         }
-        const settings_page page = menu_page == 6 ? settings_page::mapping_type
+        const settings_page page = menu_page == 7 ? settings_page::audio
+                                 : menu_page == 6 ? settings_page::mapping_type
                                  : menu_page == 5 ? settings_page::mapping_all
                                  : menu_page == 4 ? settings_page::hotkeys
                                  : menu_page == 3 ? settings_page::controllers
@@ -3890,7 +4042,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     }
 
     // header: a section's title (empty: a divider), which the focus passes over.
-    enum menu_action { resume, save_state, load_state, header, quick_option, present_option, rumble, fullscreen, full_gui, game_scale, frame_limit, render_scale, scaling, stats, hard_disk, controllers, settings, save_report, quit };
+    enum menu_action { resume, save_state, load_state, header, quick_option, present_option, rumble, fullscreen, full_gui, game_scale, frame_limit, render_scale, scaling, stats, hard_disk, audio, controllers, settings, save_report, quit };
     const std::string game_id = app.fsys ? app.fsys->game_settings_id() : std::string();
     // The render scale, this game's own (Default: every game's) or every game's: Auto (Performance, Quality), or a
     // fixed multiple of the resolution, here up to 4x (xbox_catalog.cpp's values; 99 Auto (Quality), 109 1.5x and
@@ -3998,6 +4150,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         if (app.can_change_xbox_disk()) items.push_back({hard_disk, "Change hard disk…"});
     }
     items.push_back({header, ""});
+    items.push_back({audio, get_audio_ui_strings().page_title});
     items.push_back({controllers, "Controllers"});
     items.push_back({settings, "Settings"});
     items.push_back({save_report, "Save bug report"});
@@ -4133,6 +4286,12 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     case quick_option: case present_option: case rumble: case fullscreen: step_item(item, 1); break;
     case full_gui: active ? full_gui_on(app) : set_full_gui(app, false); break;
     case hard_disk: app.open_xbox_disk_change(); break;
+    case audio:
+        audio_back = 0;
+        menu_page = 7;
+        settings_focus = 0;
+        list_scroll = 0;
+        break;
     case controllers:
         controllers_back = 0;
         menu_page = 3;
