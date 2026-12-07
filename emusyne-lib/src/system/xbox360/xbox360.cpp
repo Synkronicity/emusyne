@@ -2286,6 +2286,12 @@ void core::profile_end() {
                                            "command processor", "GPU steps", "held ring's poll", "15"};
     std::vector<std::pair<u64, u32>> hottest; // (samples, block) over all threads
     std::unordered_map<u32, u64> all;
+    // The hypervisor's share: its code is the only code whose address's low word is below 1 MB (its
+    // image at RAM 0-0x40000, run at key 0 or through a keyed view, 0x4_0002_27xx; the kernel, XAM and
+    // titles are at 0x80000000 and up).
+    constexpr u32 HV_TOP = 0x100000;
+    u64 hv_all = 0, guest_all = 0;
+    double hv_cores = 0;
     for (u32 t = 0; t < HOST_THREADS; ++t) {
         const auto &p = profile_samples[t];
         u64 total = 0;
@@ -2296,6 +2302,16 @@ void core::profile_end() {
         for (u32 s = 0; s < 16; ++s)
             if (p.states[s]) std::fprintf(stderr, " %s %.1f%%", STATES[s], 100.0 * p.states[s] / total);
         std::fprintf(stderr, "\n");
+        if (t != DEVICE && p.states[2]) {
+            u64 hv = 0;
+            for (const auto &[pc, n] : p.blocks)
+                if (pc < HV_TOP) hv += n;
+            std::fprintf(stderr, "[xbox360 profile]   the hypervisor: %.1f%% of its guest samples, %.1f%% of its time\n",
+                         100.0 * hv / p.states[2], 100.0 * hv / total);
+            hv_all += hv;
+            guest_all += p.states[2];
+            hv_cores += static_cast<double>(hv) / static_cast<double>(total);
+        }
         std::vector<std::pair<u64, u32>> blocks;
         for (const auto &[pc, n] : p.blocks) {
             blocks.push_back({n, pc});
@@ -2305,6 +2321,9 @@ void core::profile_end() {
         for (size_t i = 0; i < blocks.size() && i < 25; ++i)
             std::fprintf(stderr, "[xbox360 profile]   %08x %6.2f%%\n", blocks[i].second, 100.0 * blocks[i].first / total);
     }
+    if (guest_all)
+        std::fprintf(stderr, "[xbox360 profile] the hypervisor: %.1f%% of the guest's samples over every thread, %.2f host cores' worth\n",
+                     100.0 * hv_all / guest_all, hv_cores);
     for (const auto &[pc, n] : all) hottest.push_back({n, pc});
     std::sort(hottest.rbegin(), hottest.rend());
     // The code round the hottest blocks: 1 KB before each (where its function starts, usually) and
