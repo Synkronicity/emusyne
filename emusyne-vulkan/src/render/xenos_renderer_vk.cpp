@@ -316,6 +316,8 @@ void xenos_renderer::teardown() {
     targets.clear();
     for (auto &[key, t] : texture_cache) free_image(t.img);
     texture_cache.clear();
+    for (auto &[key, p] : pictures) free_image(p);
+    pictures.clear();
     texture_cache_bytes = 0;
     edram_owner.fill(0);
     for (auto &[key, p] : pipelines) vkDestroyPipeline(device, p, nullptr);
@@ -881,6 +883,17 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         if (c.what != X::render_command::kind::draw) continue;
         u32 used = 0;
         for (u32 slot = 0; slot < 32; ++slot) {
+            if (c.texture_links[slot] && used < TEXTURE_BINDINGS) {
+                // A resolve's surface not in RAM yet: the picture the renderer kept of it.
+                const auto found = pictures.find(c.texture_links[slot] - 1);
+                if (found == pictures.end()) {
+                    report_unmodelled("xenos renderer", "a texture linked to a resolve with no picture kept: black");
+                    continue;
+                }
+                bound.images[used] = {sampler(&c.fetch[6 * slot]), found->second.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                bound.binding[slot] = used++;
+                continue;
+            }
             if (c.textures[slot] < 0) continue;
             if (used == TEXTURE_BINDINGS) {
                 error = "xenos renderer: a draw reads more than 16 textures";
@@ -1052,6 +1065,36 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             copy.imageOffset = at;
             copy.imageExtent = {c.rect_w, c.rect_h, 1};
             vkCmdCopyImageToBuffer(cb, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, r.readback.handle, 1, &copy);
+            if (c.keep_picture) {
+                // Its picture kept for draws that read the destination before it is in RAM.
+                image &pic = pictures[c.reg(CTX::RB_COPY_DEST_BASE)];
+                const bool fresh = !pic.handle || pic.width != c.rect_w || pic.height != c.rect_h || pic.format != t->img.format;
+                if (fresh) {
+                    // The one it replaces may be bound earlier in this batch: freed with the batch.
+                    if (pic.handle) made.images.push_back(pic);
+                    pic = {};
+                    if (!make_image(c.rect_w, c.rect_h, t->img.format, VK_SAMPLE_COUNT_1_BIT,
+                                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, pic)) {
+                        made.images.push_back(pic);
+                        pictures.erase(c.reg(CTX::RB_COPY_DEST_BASE));
+                        return fail("xenos renderer: a resolve's picture could not be made");
+                    }
+                }
+                image_barrier(cb, pic.handle, fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, fresh ? 0 : VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                              fresh ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+                                    : VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT);
+                VkImageCopy region{};
+                region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                region.srcOffset = at;
+                region.extent = {c.rect_w, c.rect_h, 1};
+                vkCmdCopyImage(cb, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, pic.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                               &region);
+                image_barrier(cb, pic.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                              VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            }
             image_barrier(cb, t->img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                           VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);

@@ -605,6 +605,8 @@ struct core final : jsm_system {
     u64 state_period{}, state_next{}, slice_log_from{}, slice_log_to{};
     // XBOX360_GPU_TRACE_FRAMES=from,to: XBOX360_RESOLVE_TRACE's lines only in those frames.
     u64 gpu_trace_from{}, gpu_trace_to{};
+    // XBOX360_SYNC_RESOLVES=1: the CP waits at every resolve in real time too (XENOS::core::async_resolves).
+    bool sync_resolves{};
     // XBOX360_TRACE_AT=cycles: XBOX360_TRACE's thread traced from that machine time.
     u64 trace_at{};
     void log_state(const PPC::core &c, const char *what) const;

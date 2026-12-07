@@ -2,6 +2,7 @@
 #include <array>
 #include <cstddef>
 #include <memory>
+#include <span>
 #include <vector>
 
 #include "helpers/int.h"
@@ -78,6 +79,22 @@ struct render_command {
     // Recorded while the CP's traces were on (XBOX360_GPU_TRACE_FRAMES): the renderer writes a
     // traced resolve's picture where XBOX360_RESOLVE_DUMP names a folder.
     bool traced{};
+    // A texture read from a resolve not yet in RAM (pending_surface): its destination's address +
+    // 1 (0 none). The renderer binds the picture it keeps of that resolve.
+    std::array<u32, 32> texture_links{};
+    // Memory the command reads overlaps a pending resolve it cannot read from the renderer's
+    // picture: the CP waits for the resolves and records it again.
+    bool needs_settle{};
+    // A resolve the renderer keeps a picture of, for texture_links: an 8:8:8:8 target's copy.
+    bool keep_picture{};
+};
+
+// A resolve handed to the renderer and not waited for (real time): the bytes its store will write,
+// and what a texture must match to read the renderer's picture of it instead (texture_links).
+struct pending_surface {
+    u32 begin{}, end{};
+    u32 pitch{}, height{}, rect_x{}, rect_y{}, rect_w{}, rect_h{}, endian{};
+    bool picture{};
 };
 
 // Bytes for guest RAM, as the GPU's bus writes them (the destination's endian swap applied).
@@ -100,8 +117,10 @@ struct renderer_port {
 // Records the draw or resolve the register file describes (RB_MODECONTROL). `recorded` false where
 // it has no effect (no colour written, no depth or stencil). False with `why` where the machine stops.
 // dma_base and dma_size: VGT_DMA_BASE and VGT_DMA_SIZE, for indices from memory.
+// `pending`: resolves not in RAM yet; where the command reads their bytes it is linked to their
+// pictures or marked needs_settle (and not recorded).
 bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr<const shader> &vs,
              const std::shared_ptr<const shader> &ps, u32 initiator, u32 dma_base, u32 dma_size, render_command &out,
-             bool &recorded, char *why, size_t why_size);
+             bool &recorded, char *why, size_t why_size, std::span<const pending_surface> pending = {});
 
 } // namespace XBOX360::XENOS

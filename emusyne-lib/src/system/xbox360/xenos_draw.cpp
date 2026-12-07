@@ -34,6 +34,15 @@ u32 swap(u32 v, u32 mode) {
     }
 }
 
+// The resolves not in RAM yet that this capture sees (capture sets it).
+std::span<const pending_surface> unsettled;
+
+bool overlaps_pending(u32 address, u32 bytes) {
+    for (const auto &p : unsettled)
+        if (u64{address} < p.end && u64{address} + bytes > p.begin) return true;
+    return false;
+}
+
 bool copy_memory(const u8 *ram, u64 ram_size, u32 address, u32 bytes, render_command &out, i32 &index, const char *what,
                  char *why, size_t why_size) {
     if (u64{address} + bytes > ram_size) {
@@ -150,6 +159,10 @@ bool copy_vertices(const shader &s, const u8 *ram, u64 ram_size, render_command 
         const u64 a = ranged ? std::min(first[slot], words) : 0, b = ranged ? std::min(end[slot], words) : words;
         const u32 address = (d0 & ~3u) + static_cast<u32>(4 * a), bytes = static_cast<u32>(4 * (b > a ? b - a : 0));
         out.vertex_skip[slot] = static_cast<u32>(a);
+        if (overlaps_pending(address, bytes)) {
+            out.needs_settle = true;
+            return true;
+        }
         if (!copy_memory(ram, ram_size, address, bytes, out, out.vertices[slot], "a vertex buffer", why, why_size))
             return false;
     }
@@ -161,7 +174,7 @@ bool copy_textures(const shader &s, const u8 *ram, u64 ram_size, render_command 
     for (const auto &st : s.program.steps) {
         if (st.what != UCODE::step::kind::texture_fetch) continue;
         const u32 slot = st.tfetch.slot;
-        if (out.textures[slot] >= 0) continue;
+        if (out.textures[slot] >= 0 || out.texture_links[slot]) continue;
         const u32 *c = &out.fetch[6 * slot];
         if ((c[0] & 3) != 2) return fail(why, why_size, "a texture fetch constant not of the texture type", c[0]);
         if ((c[0] >> 2) & 0xff) {
@@ -197,6 +210,22 @@ bool copy_textures(const shader &s, const u8 *ram, u64 ram_size, render_command 
                                             "boundaries (the XDK's 3D tiling, XGAddress3DTiledOffset, not modelled)", depth);
         const u32 slices = dimension == 3 ? 6 : dimension == 2 ? ((depth + 3) & ~3u) : 1;
         const u32 bytes = (slices - 1) * face_stride(face) + face;
+        if (overlaps_pending(address, bytes)) {
+            // A resolve's whole surface, read as it was written (8:8:8:8, 2D, tiled, the same pitch,
+            // size and byte order, from its origin): the renderer's picture of it. Else the bytes,
+            // once the resolves are in RAM.
+            const pending_surface *link = nullptr;
+            for (const auto &p : unsettled)
+                if (p.begin == address && p.picture && format == TF_8_8_8_8 && dimension == 1 && tiled && pitch == p.pitch &&
+                    !p.rect_x && !p.rect_y && width == p.rect_w && height == p.rect_h && ((c[1] >> 6) & 3) == p.endian)
+                    link = &p;
+            if (!link) {
+                out.needs_settle = true;
+                return true;
+            }
+            out.texture_links[slot] = address + 1;
+            continue;
+        }
         if (!copy_memory(ram, ram_size, address, bytes, out, out.textures[slot], "a texture", why, why_size)) return false;
     }
     return true;
@@ -251,8 +280,9 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
     if (prim == 8 && (out.initiator >> 16) % 3) return fail(why, why_size, "a rectangle list of a partial rectangle", out.initiator);
     if (!target_known(out, why, why_size)) return false;
     if (!copy_vertices(*out.vs, ram, ram_size, out, why, why_size)) return false;
-    if (!copy_textures(*out.ps, ram, ram_size, out, why, why_size)) return false;
-    if (!copy_textures(*out.vs, ram, ram_size, out, why, why_size)) return false;
+    if (!out.needs_settle && !copy_textures(*out.ps, ram, ram_size, out, why, why_size)) return false;
+    if (!out.needs_settle && !copy_textures(*out.vs, ram, ram_size, out, why, why_size)) return false;
+    if (out.needs_settle) return true;
     out.what = render_command::kind::draw;
     recorded = true;
     return true;
@@ -376,11 +406,21 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
             return fail(why, why_size, "a resolve larger than its destination", out.reg(CTX::RB_COPY_DEST_PITCH));
         if (out.reg(CTX::RB_COPY_DEST_BASE) & 0xfff)
             return fail(why, why_size, "a resolve destination not on a 4 KB boundary", out.reg(CTX::RB_COPY_DEST_BASE));
-        // The destination as it is: the rectangle is written into it, the rest kept.
+        // The destination as it is: the rectangle is written into it, the rest kept. Where a
+        // pending resolve's store covers it, only a rectangle over the whole surface may go on
+        // without it (nothing of the old surface is kept).
+        const u32 dest_bytes = tiled_bytes_2d(pitch, height, 2);
+        if (overlaps_pending(out.reg(CTX::RB_COPY_DEST_BASE), dest_bytes) &&
+            (out.rect_x || out.rect_y || out.rect_w < pitch || out.rect_h < height)) {
+            out.needs_settle = true;
+            return true;
+        }
         i32 index = 0;
-        if (!copy_memory(ram, ram_size, out.reg(CTX::RB_COPY_DEST_BASE), tiled_bytes_2d(pitch, height, 2), out, index,
-                         "a resolve's destination", why, why_size))
+        if (!copy_memory(ram, ram_size, out.reg(CTX::RB_COPY_DEST_BASE), dest_bytes, out, index, "a resolve's destination", why,
+                         why_size))
             return false;
+        // A picture kept for texture_links: an 8:8:8:8 target's, red and blue as they are.
+        out.keep_picture = !float_target && !((info >> 24) & 1);
     }
     out.what = render_command::kind::resolve;
     recorded = true;
@@ -402,9 +442,10 @@ std::shared_ptr<shader> load_shader(bool pixel, std::vector<u32> words) {
 
 bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr<const shader> &vs,
              const std::shared_ptr<const shader> &ps, u32 initiator, u32 dma_base, u32 dma_size, render_command &out,
-             bool &recorded, char *why, size_t why_size) {
+             bool &recorded, char *why, size_t why_size, std::span<const pending_surface> pending) {
     recorded = false;
     out = {};
+    unsettled = pending;
     out.initiator = initiator;
     out.context.assign(file + render_command::CONTEXT_BASE, file + render_command::CONTEXT_BASE + render_command::CONTEXT_COUNT);
     std::copy_n(file + render_command::FETCH_BASE, render_command::FETCH_COUNT, out.fetch.begin());
@@ -435,6 +476,10 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
             out.index_endian = dma_size >> 30;
             const u32 bytes = (initiator >> 16) * (out.index_32 ? 4u : 2u);
             if ((dma_size & 0xffffff) < (initiator >> 16)) return fail(why, why_size, "an index buffer shorter than its draw", dma_size);
+            if (overlaps_pending(dma_base & ~(out.index_32 ? 3u : 1u), bytes)) {
+                out.needs_settle = true;
+                return true;
+            }
             if (!copy_memory(ram, ram_size, dma_base & ~(out.index_32 ? 3u : 1u), bytes, out, out.indices, "an index buffer", why, why_size))
                 return false;
         }

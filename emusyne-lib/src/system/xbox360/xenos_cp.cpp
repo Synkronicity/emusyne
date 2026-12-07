@@ -48,6 +48,9 @@ void core::reset() {
     scratch_umsk = scratch_addr = 0;
     cpu_int_status = cpu_int_cntl = 0;
     bin_mask = bin_select = ~0ull;
+    pending.clear();
+    pending_job = 0;
+    jobs_unsettled = false;
     resolve_trace = test_env("XBOX360_RESOLVE_TRACE") != nullptr;
     draw_trace = resolve_trace && test_env("XBOX360_RESOLVE_TRACE")[0] == '2';
     waiting = false;
@@ -87,9 +90,21 @@ bool core::ram_read(u32 address, u32 &value, char *why, size_t why_size) const {
     return true;
 }
 
+bool core::settle_pending(char *why, size_t why_size) {
+    if (!jobs_unsettled) return true;
+    jobs_unsettled = false;
+    pending.clear();
+    return renderer.settle(renderer.context, pending_job, port.ram, port.ram_size, why, why_size);
+}
+
 bool core::ram_write(u32 address, u32 value, char *why, size_t why_size) {
     u32 at = 0;
     if (!physical(address, at, why, why_size)) return false;
+    // A write the CPU can see comes after the resolves before it, as the GPU's fences do.
+    if (address != rb_rptr_addr && !settle_pending(why, why_size)) return false;
+    // XBOX360_RESOLVE_TRACE=2: the CPU-visible writes packets make (not the read pointer's).
+    if (draw_trace && address != rb_rptr_addr && tracing.load(std::memory_order_relaxed))
+        std::fprintf(stderr, "[xenos cp] memory write %08x = %08x\n", address, value);
     const u32 v = gpu_swap(value, address);
     u8 *p = port.ram + at;
     for (u32 i = 0; i < 4; ++i) p[i] = static_cast<u8>(v >> (8 * i));
@@ -443,7 +458,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             if (opcode == COND_WRITE && !word(data)) return false;
             u32 v = 0;
             if (info & 0x10) {
-                if (!ram_read(poll, v, why, why_size)) return false;
+                if (!settle_pending(why, why_size) || !ram_read(poll, v, why, why_size)) return false;
             } else if (!read_register(poll, v, why, why_size)) {
                 return false;
             }
@@ -658,6 +673,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 return false;
             }
             cpu_int_status |= mask;
+            if (!settle_pending(why, why_size)) return false;
             return port.interrupt(port.context, mask, why, why_size) && skip_rest();
         }
         case DRAW_INDX:
@@ -675,9 +691,16 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             render_command c;
             bool recorded = false;
             if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded, why,
-                         why_size) ||
-                !skip_rest())
+                         why_size, pending))
                 return false;
+            if (c.needs_settle) {
+                // It reads a pending resolve's bytes: once they are in RAM, recorded again.
+                if (!settle_pending(why, why_size) ||
+                    !capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded,
+                             why, why_size))
+                    return false;
+            }
+            if (!skip_rest()) return false;
             if (recorded && c.what == render_command::kind::resolve) {
                 resolves_done.fetch_add(1, std::memory_order_relaxed);
                 if ((c.reg(CTX::RB_COPY_DEST_BASE) & 0x1ffff000u) == front_address.load(std::memory_order_relaxed))
@@ -711,6 +734,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                                  std::bit_cast<float>(r(CTX::PA_CL_VPORT_XSCALE + 4)), std::bit_cast<float>(r(CTX::PA_CL_VPORT_XSCALE + 5)),
                                  r(CTX::PA_CL_CLIP_CNTL), r(CTX::PA_SU_SC_MODE_CNTL));
                     for (u32 slot = 0; slot < c.textures.size(); ++slot) {
+                        if (c.texture_links[slot]) std::fprintf(stderr, "; t%u the picture of the resolve at %08x", slot, c.texture_links[slot] - 1);
                         if (c.textures[slot] < 0) continue;
                         const u32 *t = &c.fetch[6 * slot];
                         const u32 dim = (t[5] >> 9) & 3;
@@ -754,6 +778,28 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 }
             }
             c.traced = (resolve_trace || draw_trace) && trace_now;
+            if (resolve && async_resolves.load(std::memory_order_relaxed)) {
+                // Handed over, not waited for: its destination pending until the next wait.
+                pending_surface p;
+                if (c.copy && !c.memory.empty()) {
+                    p.begin = c.memory[0].address;
+                    p.end = p.begin + static_cast<u32>(c.memory[0].bytes.size());
+                    p.pitch = c.reg(CTX::RB_COPY_DEST_PITCH) & 0x3fff;
+                    p.height = (c.reg(CTX::RB_COPY_DEST_PITCH) >> 16) & 0x3fff;
+                    p.rect_x = c.rect_x;
+                    p.rect_y = c.rect_y;
+                    p.rect_w = c.rect_w;
+                    p.rect_h = c.rect_h;
+                    p.endian = c.reg(CTX::RB_COPY_DEST_INFO) & 7;
+                    p.picture = c.keep_picture;
+                }
+                commands.push_back(std::move(c));
+                pending_job = renderer.flush(renderer.context, commands);
+                commands.clear();
+                jobs_unsettled = true;
+                if (p.end > p.begin) pending.push_back(p);
+                return true;
+            }
             commands.push_back(std::move(c));
             if (resolve) return hand_over(true, why, why_size);
             return commands.size() < 256 || hand_over(false, why, why_size);

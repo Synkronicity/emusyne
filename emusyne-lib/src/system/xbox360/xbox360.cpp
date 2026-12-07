@@ -328,6 +328,7 @@ void core::reset() {
     state_next = state_period;
     slice_log_from = slice_log_to = 0;
     gpu_trace_from = gpu_trace_to = 0;
+    sync_resolves = test_env("XBOX360_SYNC_RESOLVES") != nullptr;
     if (const char *e = test_env("XBOX360_GPU_TRACE_FRAMES")) {
         char *end{};
         gpu_trace_from = std::strtoull(e, &end, 0);
@@ -1878,6 +1879,9 @@ u32 core::finish_frame() {
     run_cpu(CYCLES_PER_FRAME);
     ++frames;
     if (gpu_trace_to) xenos_gpu.cp.tracing.store(frames >= gpu_trace_from && frames < gpu_trace_to, std::memory_order_relaxed);
+    // Resolves not waited for in real time; the fixed clock waits at each (its order exact).
+    // XBOX360_SYNC_RESOLVES=1: waited for in real time too.
+    xenos_gpu.cp.async_resolves.store(real_time && !sync_resolves, std::memory_order_relaxed);
     if (real_time && rt_stats_every && frames % rt_stats_every == 0) {
         const u64 now = host_clock.counter();
         if (rt_stats_counter) {

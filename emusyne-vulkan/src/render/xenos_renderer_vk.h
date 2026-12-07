@@ -120,6 +120,9 @@ private:
     static constexpr u64 TEXTURE_IDLE = 4096;
     static constexpr size_t TEXTURE_CACHE_LIMIT = size_t{1} << 30;
     void trim_textures();
+    // Each resolve destination's last 8:8:8:8 picture (keep_picture), by its address: a draw's
+    // texture linked to a resolve not yet in RAM (texture_links) reads it.
+    std::unordered_map<u32, image> pictures;
 
     vk_context *vk{};
     VkDevice device{};

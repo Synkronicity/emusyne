@@ -72,7 +72,19 @@ public:
     // XBOX360_GPU_TRACE_FRAMES=from,to: the traces only while the machine's frame is in that range
     // (the machine sets it each frame); on throughout without it.
     std::atomic<bool> tracing{true};
+    // Real time (the machine sets it each frame): a resolve is handed to the renderer without
+    // waiting for it; its store reaches RAM when the renderer is done (from the renderer's thread,
+    // as the GPU's writes land on their own), and the CP waits only where it must: before a write
+    // the CPU can see (fences, scratch writebacks, query results), an interrupt, a memory poll, and
+    // a command that reads a pending resolve's bytes (other than a texture the renderer's picture
+    // of it stands for). The fixed clock waits at every resolve, so its order stays exact.
+    std::atomic<bool> async_resolves{false};
 private:
+    std::vector<pending_surface> pending;
+    u64 pending_job{};
+    bool jobs_unsettled{};
+    // Waits for every job handed over (their stores in RAM): false with `why` where one failed.
+    bool settle_pending(char *why, size_t why_size);
     u32 draws_since{}, skipped_since{};
     bool waiting{};
     // The last IM_LOAD of each shader type (vertex, pixel).

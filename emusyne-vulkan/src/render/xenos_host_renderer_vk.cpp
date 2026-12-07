@@ -61,10 +61,24 @@ u64 xenos_host_renderer::flush_hook(void *context, std::vector<X::render_command
         auto &q = *static_cast<request *>(p);
         xenos_host_renderer *s = q.self;
         const u64 number = ++s->queued;
-        q.job = s->worker->run([s, batch = q.batch, number](xenos_renderer &renderer) {
+        q.job = s->worker->run([s, batch = q.batch, number, core = s->cp](xenos_renderer &renderer) {
             job_result result;
             const auto from = std::chrono::steady_clock::now();
             result.ok = renderer.draw(*batch, result.stores, result.error);
+            // Its resolves into RAM here, as soon as they are done (a GPU's writes land on their
+            // own; the CP waits for them where it must: settle).
+            if (result.ok) {
+                // RAM as the machine has it now (EL1 may have moved it since the attach).
+                for (const auto &st : result.stores) {
+                    if (!core->port.ram || u64{st.address} + st.bytes.size() > core->port.ram_size) {
+                        result.ok = false;
+                        result.error = "xenos renderer: a resolve's store is outside RAM";
+                        break;
+                    }
+                    std::copy(st.bytes.begin(), st.bytes.end(), core->port.ram + st.address);
+                }
+                result.stores.clear();
+            }
             s->busy_ns.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                      std::chrono::steady_clock::now() - from).count()), std::memory_order_relaxed);
             s->jobs_done.fetch_add(1, std::memory_order_relaxed);
