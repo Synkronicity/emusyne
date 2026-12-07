@@ -61,18 +61,96 @@ bool vertex_format_known(u32 f) {
     }
 }
 
-// The vertex buffers a shader's fetches read.
+// Whether every vertex fetch's index is the vertex's own: r0.x as the vertex shader starts
+// (xenos_shader_spirv.cpp), nothing written to it before the fetch. Then a draw's fetches reach
+// only its index range of each buffer.
+bool fetches_by_vertex_index(const UCODE::program &p) {
+    bool intact = true;
+    for (const auto &st : p.steps) {
+        switch (st.what) {
+            case UCODE::step::kind::vertex_fetch:
+                if (!intact || st.vfetch.src_reg != 0 || st.vfetch.src_component != 0) return false;
+                if (st.vfetch.dst_reg == 0 && st.vfetch.dst_swizzle[0] != UCODE::KEEP) intact = false;
+                break;
+            case UCODE::step::kind::texture_fetch:
+                if (st.tfetch.dst_reg == 0 && st.tfetch.dst_swizzle[0] != UCODE::KEEP) intact = false;
+                break;
+            case UCODE::step::kind::alu:
+                if (!st.op.exporting && ((st.op.vector_dest == 0 && (st.op.vector_mask & 1)) || (st.op.scalar_dest == 0 && (st.op.scalar_mask & 1))))
+                    intact = false;
+                break;
+        }
+    }
+    return true;
+}
+
+// The vertex indices a draw reaches, VGT_INDX_OFFSET added (xenos.vert adds it to every index):
+// its indices' least and greatest, decoded as the renderer decodes them (24 bits, a reset index
+// left out where restart is on), or those it generates. False where it reaches none.
+bool index_range(const render_command &out, u32 &lo, u32 &hi) {
+    const u32 count = out.initiator >> 16, base = out.reg(CTX::VGT_INDX_OFFSET);
+    if (!count) return false;
+    if (out.indices < 0) {
+        lo = base;
+        hi = base + count - 1;
+        return hi >= lo;
+    }
+    const auto &bytes = out.memory[static_cast<size_t>(out.indices)].bytes;
+    const bool restart = (out.reg(CTX::PA_SU_SC_MODE_CNTL) >> 21) & 1;
+    const u32 reset = out.reg(CTX::VGT_MULTI_PRIM_IB_RESET_INDX) & 0xffffff;
+    u32 least = ~0u, most = 0;
+    for (u32 i = 0; i < count; ++i) {
+        u32 v = 0;
+        if (out.index_32) {
+            if (4 * size_t{i} + 4 > bytes.size()) break;
+            std::memcpy(&v, bytes.data() + 4 * i, 4);
+            v = swap(v, out.index_endian);
+        } else {
+            if (4 * size_t{i / 2} >= bytes.size()) break;
+            u32 w = 0;
+            std::memcpy(&w, bytes.data() + 4 * (i / 2), std::min<size_t>(4, bytes.size() - 4 * (i / 2)));
+            w = swap(w, out.index_endian);
+            v = (i & 1) ? w >> 16 : w & 0xffff;
+        }
+        v &= 0xffffff;
+        if (restart && v == reset) continue;
+        least = std::min(least, v);
+        most = std::max(most, v);
+    }
+    if (least > most) return false;
+    lo = least + base;
+    hi = most + base;
+    return hi >= lo;
+}
+
+// The vertex buffers a shader's fetches read: where every fetch is by the vertex's own index, only
+// the words the draw's index range reaches (from the least index's fetch to the greatest's, four
+// words past each fetch's offset), the rest left out (vertex_skip); else the whole buffer.
 bool copy_vertices(const shader &s, const u8 *ram, u64 ram_size, render_command &out, char *why, size_t why_size) {
+    u32 lo = 0, hi = 0;
+    const bool ranged = fetches_by_vertex_index(s.program) && index_range(out, lo, hi);
+    std::array<u64, 96> first, end;
+    first.fill(~0ull);
+    end.fill(0);
+    std::array<bool, 96> used{};
     for (const auto &st : s.program.steps) {
         if (st.what != UCODE::step::kind::vertex_fetch) continue;
         const auto &f = st.vfetch;
         if (!vertex_format_known(f.format)) return fail(why, why_size, "a vertex fetch's format", f.format);
         if (f.exp_adjust) return fail(why, why_size, "a vertex fetch's exponent adjust", static_cast<u32>(f.exp_adjust));
-        if (out.vertices[f.slot] >= 0) continue;
-        const u32 d0 = out.fetch[2 * f.slot], d1 = out.fetch[2 * f.slot + 1];
+        used[f.slot] = true;
+        first[f.slot] = std::min(first[f.slot], u64{lo} * f.stride + f.offset);
+        end[f.slot] = std::max(end[f.slot], u64{hi} * f.stride + f.offset + 4);
+    }
+    for (u32 slot = 0; slot < used.size(); ++slot) {
+        if (!used[slot]) continue;
+        const u32 d0 = out.fetch[2 * slot], d1 = out.fetch[2 * slot + 1];
         if ((d0 & 3) != 3) return fail(why, why_size, "a vertex fetch constant not of the vertex type", d0);
-        const u32 address = d0 & ~3u, bytes = ((d1 >> 2) & 0xffffff) * 4;
-        if (!copy_memory(ram, ram_size, address, bytes, out, out.vertices[f.slot], "a vertex buffer", why, why_size))
+        const u64 words = (d1 >> 2) & 0xffffff;
+        const u64 a = ranged ? std::min(first[slot], words) : 0, b = ranged ? std::min(end[slot], words) : words;
+        const u32 address = (d0 & ~3u) + static_cast<u32>(4 * a), bytes = static_cast<u32>(4 * (b > a ? b - a : 0));
+        out.vertex_skip[slot] = static_cast<u32>(a);
+        if (!copy_memory(ram, ram_size, address, bytes, out, out.vertices[slot], "a vertex buffer", why, why_size))
             return false;
     }
     return true;

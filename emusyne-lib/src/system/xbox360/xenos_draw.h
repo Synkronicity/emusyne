@@ -59,6 +59,9 @@ struct render_command {
     // A draw: its vertex buffers and textures, by fetch slot (an index into `memory`, -1 none).
     std::vector<memory_copy> memory;
     std::array<i32, 96> vertices{};
+    // A vertex slot's words left out before its copy's first (the draw reaches only part of the
+    // buffer): the renderer moves the slot's base back by them.
+    std::array<u32, 96> vertex_skip{};
     std::array<i32, 32> textures{};
     // Indices from memory (the initiator's source 0): their copy in `memory` (-1: generated), 32
     // bits each or 16, and their endian swap (VGT_DMA_SIZE bits 30-31).

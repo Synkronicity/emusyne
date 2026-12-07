@@ -1114,7 +1114,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 placed[static_cast<size_t>(m)] = static_cast<i32>(words);
                 words += static_cast<u32>(c.memory[static_cast<size_t>(m)].bytes.size() / 4);
             }
-            vertex_base[slot] = static_cast<u32>(placed[static_cast<size_t>(m)]);
+            // Moved back by the words the capture left out: the shader's word addresses wrap.
+            vertex_base[slot] = static_cast<u32>(placed[static_cast<size_t>(m)]) - c.vertex_skip[slot];
         }
         buffer vertices = dummy_vertices, constants;
         if (words) {
