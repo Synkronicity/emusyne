@@ -132,12 +132,11 @@ u16 core::read_counter() const
 {
     if (io.counter_latch) return io.counter_latch_value;
     u16 vcnt = bus->clock.vdp.vcount;
+    /*if (io.interlace_mode & 1) {
+        if (io.interlace_mode & 2) vcnt <<= 1;
+        vcnt = (vcnt & 0xFFFE) | ((vcnt >> 8) ^ 1);
+    }*/
     if (vcnt >= bus->clock.vdp.vcounter_jump_at) vcnt += bus->clock.vdp.vcounter_jump_add;
-    if (io.interlace_mode & 1) { // IM1, IM3: bit 0 shows bit 8 of the (IM3: doubled) counter
-        vcnt &= 0x1FF;
-        if (io.interlace_mode == IM_double_res) vcnt <<= 1;
-        vcnt = (vcnt & 0xFFFE) | ((vcnt >> 8) & 1);
-    }
     const u16 hcnt = bus->fast_vdp ? static_cast<u16>(fast_infer_slot() * 2)
                                    : bus->clock.vdp.hcount;
     return vcnt << 8 | hcnt;
