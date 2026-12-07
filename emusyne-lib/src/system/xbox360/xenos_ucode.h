@@ -97,9 +97,14 @@ int scalar_operands(u32 op);
 struct step {
     // export_end: the memory export open (eA and eM0-eM4 written since the last) is made here, at an
     // alloc or the program's end.
-    enum class kind : u8 { vertex_fetch, texture_fetch, alu, export_end } what{};
+    // save_predicate: p0 kept in saved slot `save` (a jump on p0, for the steps it jumps over).
+    enum class kind : u8 { vertex_fetch, texture_fetch, alu, export_end, save_predicate } what{};
     // Run only where p0 == condition: the instruction's own predicate, or its cond_pred_exec's.
     bool predicated{}, condition{};
+    // Run only where each saved predicate in `saved` (a bit a slot) is its bit of `saved_want`: the
+    // jumps on p0 that jump over this step taken nowhere it runs. Saved, not p0 now: the steps
+    // jumped over may set p0.
+    u8 saved{}, saved_want{}, save{};
     // Run only where the program's guard of this index holds (-1: always).
     i32 guard{-1};
     vertex_fetch vfetch{};

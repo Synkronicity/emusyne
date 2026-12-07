@@ -473,8 +473,17 @@ struct machine {
         em.fill({});
         ea_written = false;
         em_mask.fill(0);
+        std::array<float, 8> saved{};
         for (const auto &st : r.vs->steps) {
             if (!U::runs(st, r.met)) continue;
+            if (st.what == U::step::kind::save_predicate) {
+                saved[st.save & 7] = p0;
+                continue;
+            }
+            bool skipped = false;
+            for (u32 k = 0; k < 8; ++k)
+                if (((st.saved >> k) & 1) && saved[k] != (((st.saved_want >> k) & 1) ? 1.0f : 0.0f)) skipped = true;
+            if (skipped) continue;
             if (st.predicated && p0 != (st.condition ? 1.0f : 0.0f)) continue;
             switch (st.what) {
                 case U::step::kind::vertex_fetch: {
@@ -495,6 +504,7 @@ struct machine {
                 case U::step::kind::export_end:
                     if (!export_end()) return false;
                     break;
+                case U::step::kind::save_predicate: break; // kept above
             }
         }
         return true;

@@ -229,6 +229,9 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
 
     // Each guard's value at the draw (xenos_guard: 1 met, 0 not), read once.
     std::unordered_map<i32, u32> guard_values;
+    // p0 as each jump on it found it (step::save_predicate), for the steps it jumps over.
+    std::array<u32, 8> saved_p0;
+    saved_p0.fill(zero_float);
     for (const auto &st : program.steps) {
         // A predicated step's writes: the new value where p0 is its condition, the old elsewhere;
         // a guarded one's, the new value where its guard is met.
@@ -239,16 +242,28 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
             if (!held) held = call_typed(type_float, guard, {uint_constant(static_cast<u32>(st.guard) + (pixel ? 32u : 0u))});
             met = held;
         }
+        // The new value kept only where each saved predicate it asks for is that value (the jumps on
+        // p0 over it not taken there), then its own predicate, then its guard.
+        const auto saved_picks = [&](u32 v, u32 old, bool scalar) {
+            for (u32 k = 0; k < 8; ++k)
+                if ((st.saved >> k) & 1)
+                    v = scalar ? call_typed(type_float, pick_scalar, {v, old, saved_p0[k], ((st.saved_want >> k) & 1) ? one_float : zero_float})
+                               : call(pick, {v, old, saved_p0[k], ((st.saved_want >> k) & 1) ? one_float : zero_float});
+            return v;
+        };
         const auto keep = [&](u32 old, u32 value) {
-            const u32 v = st.predicated ? call(pick, {value, old, p_before, want}) : value;
+            u32 v = saved_picks(value, old, false);
+            v = st.predicated ? call(pick, {v, old, p_before, want}) : v;
             return met ? call(pick, {v, old, met, one_float}) : v;
         };
         const auto keep_scalar = [&](u32 old, u32 value) {
-            const u32 v = st.predicated ? call_typed(type_float, pick_scalar, {value, old, p_before, want}) : value;
+            u32 v = saved_picks(value, old, true);
+            v = st.predicated ? call_typed(type_float, pick_scalar, {v, old, p_before, want}) : v;
             return met ? call_typed(type_float, pick_scalar, {v, old, met, one_float}) : v;
         };
         switch (st.what) {
             case UCODE::step::kind::export_end: break;
+            case UCODE::step::kind::save_predicate: saved_p0[st.save & 7] = p0; break;
             case UCODE::step::kind::vertex_fetch: {
                 const auto &f = st.vfetch;
                 const u32 index = bound++;
@@ -280,7 +295,8 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                 // the helper discards only through it (a predicated call still runs, its result kept or not).
                 const auto gate = [&] {
                     const u32 one = call(splat, {one_float});
-                    const u32 g = st.predicated ? call(pick, {one, zero, p_before, want}) : one;
+                    u32 g = saved_picks(one, zero, false);
+                    g = st.predicated ? call(pick, {g, zero, p_before, want}) : g;
                     return met ? call(pick, {g, zero, met, one_float}) : g;
                 };
                 // a0 as this instruction sets it: written once its sources are all read.

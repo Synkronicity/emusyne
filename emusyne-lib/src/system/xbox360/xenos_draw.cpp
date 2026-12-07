@@ -98,7 +98,8 @@ bool fetches_by_vertex_index(const UCODE::program &p, u32 met) {
                 if (!st.op.exporting && ((st.op.vector_dest == 0 && (st.op.vector_mask & 1)) || (st.op.scalar_dest == 0 && (st.op.scalar_mask & 1))))
                     intact = false;
                 break;
-            case UCODE::step::kind::export_end: break;
+            case UCODE::step::kind::export_end:
+            case UCODE::step::kind::save_predicate: break;
         }
     }
     return true;

@@ -344,29 +344,30 @@ struct parser {
     struct skip {
         u32 from, to;
         bool condition;
+        u8 slot; // the saved predicate its jump kept
     };
+    u32 saved_slots{};
     std::vector<skip> skips;
     // Whether a skip covers instruction `at` (one starts after its `from`).
     [[nodiscard]] bool skipping(u32 at) const {
         return std::any_of(skips.begin(), skips.end(), [&](const skip &k) { return k.from < at; });
     }
 
-    // The steps from `first` on, made by instruction `at` inside the skips: predicated by them, or
-    // dropped where they ask p0 both ways.
+    // The steps from `first` on, made by instruction `at` inside the skips: run only where each
+    // skip's saved predicate is not its jump's condition, or dropped where they ask one both ways.
     bool skipped(size_t first, u32 at, u32 word) {
         if (!skipping(at)) return true;
         std::vector<step> kept;
         for (size_t n = first; n < out.steps.size(); ++n) {
             step st = out.steps[n];
-            if (st.what == step::kind::alu && (vector_sets_predicate(st.op.vector_op) || scalar_sets_predicate(st.op.scalar_op)))
-                return refuse("a jump on the predicate over an instruction that sets it", at, word);
             if (st.what == step::kind::export_end) return refuse("a jump on the predicate over a memory export's end", at, word);
             bool never = false;
             for (const skip &k : skips) {
                 if (k.from >= at) continue;
-                if (st.predicated && st.condition == k.condition) never = true;
-                st.predicated = true;
-                st.condition = !k.condition;
+                const u8 bit = static_cast<u8>(1u << k.slot), want = k.condition ? 0 : bit;
+                if ((st.saved & bit) && (st.saved_want & bit) != want) never = true;
+                st.saved |= bit;
+                st.saved_want = static_cast<u8>((st.saved_want & ~bit) | want);
             }
             if (!never) kept.push_back(st);
         }
@@ -381,6 +382,7 @@ struct parser {
         reach next = ALWAYS;
         std::map<u32, reach> jumps;
         skips.clear();
+        saved_slots = 0;
         for (u32 i = 0; i < limit; ++i) {
             std::erase_if(skips, [&](const skip &k) { return k.to <= i; });
             reach here = std::move(next);
@@ -467,7 +469,7 @@ struct parser {
                             return refuse("a jump out of a jump on the predicate's range", i, lo);
                         for (const auto &[at, r] : jumps)
                             if (at > k.to && at < to) return refuse("a jump into a jump on the predicate's range", i, lo);
-                        elses.push_back({k.to - 1, to, !k.condition});
+                        elses.push_back({k.to - 1, to, !k.condition, k.slot});
                     }
                     skips.insert(skips.end(), elses.begin(), elses.end());
                     if (!always && ((lo >> 14) & 1)) {
@@ -475,7 +477,15 @@ struct parser {
                         // only where p0 is not the condition.
                         for (const auto &[at, r] : jumps)
                             if (at > i && at < to) return refuse("a jump into a jump on the predicate's range", i, lo);
-                        skips.push_back({i, to, ((hi >> 10) & 1) != 0});
+                        // p0 kept here: the steps jumped over may set it.
+                        if (saved_slots == 8) return refuse("a ninth jump on the predicate", i, lo);
+                        step save;
+                        save.what = step::kind::save_predicate;
+                        save.save = static_cast<u8>(saved_slots);
+                        // Kept everywhere, inside another's range too: the steps that read it carry
+                        // that range's conditions as well.
+                        out.steps.push_back(save);
+                        skips.push_back({i, to, ((hi >> 10) & 1) != 0, static_cast<u8>(saved_slots++)});
                         reach &landing = jumps[to];
                         landing = either(std::move(landing), here);
                         next = std::move(here);

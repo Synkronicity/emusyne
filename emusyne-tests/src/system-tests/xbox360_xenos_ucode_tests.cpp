@@ -143,21 +143,24 @@ int main() {
     // A jump on p0 (bit 14) where it is 1: the exec it jumps over runs where p0 is 0, nothing guarded.
     std::vector<u32> on_p0 = skip;
     on_p0[0] = 0x00004002;
-    check(U::parse(on_p0, true, p, why, sizeof why) && p.steps.size() == 2 && p.guards.empty() && p.steps[0].predicated &&
-              !p.steps[0].condition && p.steps[0].guard == -1 && !p.steps[1].predicated,
-          "a jump on p0 over an exec: its steps run where p0 is 0");
+    check(U::parse(on_p0, true, p, why, sizeof why) && p.steps.size() == 3 && p.guards.empty() &&
+              p.steps[0].what == U::step::kind::save_predicate && p.steps[0].save == 0 && p.steps[1].saved == 1 &&
+              p.steps[1].saved_want == 0 && !p.steps[1].predicated && p.steps[1].guard == -1 && p.steps[2].saved == 0,
+          "a jump on p0 over an exec: p0 saved, its steps run where the saved p0 is 0");
     std::vector<u32> over_end = on_p0;
     over_end[0] = 0x00004003;
     check(!U::parse(over_end, true, p, why, sizeof why), "a jump on p0 over the program's end refused");
     std::vector<u32> over_setp = on_p0;
     over_setp[6] = (U::S_SETP_EQ << 26) | (A0 & 0x03ffffffu);
-    check(!U::parse(over_setp, true, p, why, sizeof why), "a jump on p0 over an instruction setting p0 refused");
+    check(U::parse(over_setp, true, p, why, sizeof why) && p.steps.size() == 3 && p.steps[1].saved == 1 && p.steps[1].saved_want == 0,
+          "a jump on p0 over an instruction setting p0: it runs where the saved p0 is 0");
     // If and else on p0: cond_jmp to 3 where p0 is 1; exec slot 3; jmp to 4; exec slot 4; exec_end.
     std::vector<u32> p0_branches = branches;
     p0_branches[0] = 0x00004003;
-    check(U::parse(p0_branches, true, p, why, sizeof why) && p.steps.size() == 3 && p.guards.empty() && p.steps[0].predicated &&
-              !p.steps[0].condition && p.steps[1].predicated && p.steps[1].condition && !p.steps[2].predicated,
-          "an if and else on p0: the then where p0 is 0, the else where it is 1, the rest always");
+    check(U::parse(p0_branches, true, p, why, sizeof why) && p.steps.size() == 4 && p.guards.empty() &&
+              p.steps[0].what == U::step::kind::save_predicate && p.steps[1].saved == 1 && p.steps[1].saved_want == 0 &&
+              p.steps[2].saved == 1 && p.steps[2].saved_want == 1 && p.steps[3].saved == 0,
+          "an if and else on p0: the then where the saved p0 is 0, the else where it is 1, the rest always");
     // A jump out of a p0 jump's range on a boolean is refused (the else would need p0 or the boolean).
     std::vector<u32> p0_bool_out = p0_branches;
     p0_bool_out[3] = 0x00000004;
