@@ -1,0 +1,199 @@
+#include "xenos_dump.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+
+#define XXH_INLINE_ALL
+#include "vendor/xxhash/xxhash.h"
+
+namespace XBOX360::XENOS {
+
+thread_local read_log *g_reads = nullptr;
+
+namespace {
+constexpr char MAGIC[8] = {'X', 'D', 'U', 'M', 'P', '3', '6', '0'};
+
+void put32(std::vector<u8> &to, u32 v) {
+    for (u32 i = 0; i < 4; ++i) to.push_back(static_cast<u8>(v >> (8 * i)));
+}
+void put64(std::vector<u8> &to, u64 v) {
+    put32(to, static_cast<u32>(v));
+    put32(to, static_cast<u32>(v >> 32));
+}
+
+// Ranges joined where they overlap or touch, in address order: each byte stored once an event.
+std::vector<std::pair<u32, u32>> joined(std::vector<std::pair<u32, u32>> ranges) {
+    std::sort(ranges.begin(), ranges.end());
+    std::vector<std::pair<u32, u32>> out;
+    for (const auto &[at, bytes] : ranges) {
+        const u64 end = u64{at} + bytes;
+        if (!out.empty() && at <= u64{out.back().first} + out.back().second) {
+            auto &last = out.back();
+            last.second = static_cast<u32>(std::max<u64>(u64{last.first} + last.second, end) - last.first);
+        } else {
+            out.emplace_back(at, bytes);
+        }
+    }
+    return out;
+}
+} // namespace
+
+dump_writer::~dump_writer() {
+    if (file) std::fclose(file);
+}
+
+bool dump_writer::open(const std::string &spec, u32 register_count, std::string &error) {
+    const size_t comma = spec.find(',');
+    path = spec.substr(0, comma);
+    if (comma != std::string::npos) {
+        const std::string rest = spec.substr(comma + 1);
+        first = std::strtoull(rest.c_str(), nullptr, 10);
+        if (const size_t second = rest.find(','); second != std::string::npos) count = std::strtoull(rest.c_str() + second + 1, nullptr, 10);
+    }
+    file = std::fopen(path.c_str(), "wb");
+    if (!file) {
+        error = "xenos dump: " + path + " could not be opened for writing";
+        return false;
+    }
+    std::vector<u8> header(MAGIC, MAGIC + 8);
+    put32(header, DUMP_VERSION);
+    put32(header, register_count);
+    std::fwrite(header.data(), 1, header.size(), file);
+    std::fflush(file);
+    shadow.assign(register_count, 0);
+    return true;
+}
+
+void dump_writer::record(u32 tag, const std::vector<u8> &payload) {
+    std::vector<u8> head;
+    put32(head, tag);
+    put32(head, static_cast<u32>(payload.size()));
+    std::fwrite(head.data(), 1, head.size(), file);
+    std::fwrite(payload.data(), 1, payload.size(), file);
+}
+
+u64 dump_writer::blob(const void *data, size_t size) {
+    const u64 hash = XXH3_64bits(data, size) | 1; // never 0 (none)
+    if (written.insert(hash).second) {
+        std::vector<u8> payload;
+        payload.reserve(size + 8);
+        put64(payload, hash);
+        const auto *bytes = static_cast<const u8 *>(data);
+        payload.insert(payload.end(), bytes, bytes + size);
+        record(DUMP_BLOB, payload);
+        blob_bytes += size;
+    }
+    return hash;
+}
+
+void dump_writer::begin(u64 frame, const u32 *registers, std::span<const u32> vs_words, std::span<const u32> ps_words, u32 initiator,
+                        u32 dma_base, u32 dma_size, u32 front) {
+    pending = {};
+    pending.frame = frame;
+    pending.initiator = initiator;
+    pending.dma_base = dma_base;
+    pending.dma_size = dma_size;
+    pending.front = front;
+    pending.vs = vs_words.empty() ? 0 : blob(vs_words.data(), vs_words.size_bytes());
+    pending.ps = ps_words.empty() ? 0 : blob(ps_words.data(), ps_words.size_bytes());
+    for (u32 i = 0; i < shadow.size(); ++i)
+        if (registers[i] != shadow[i]) {
+            pending.registers.emplace_back(i, registers[i]);
+            shadow[i] = registers[i];
+        }
+    reads.ranges.clear();
+    g_reads = &reads;
+}
+
+void dump_writer::finish(const u8 *ram, u64 ram_size, bool ran, const char *why) {
+    g_reads = nullptr;
+    pending.ran = ran;
+    if (!ran && why) pending.why = why;
+    for (const auto &[at, bytes] : joined(std::move(reads.ranges))) {
+        if (u64{at} + bytes > ram_size) continue;
+        pending.reads.push_back({at, bytes, blob(ram + at, bytes)});
+    }
+    std::vector<u8> payload;
+    put64(payload, pending.frame);
+    for (u32 v : {pending.initiator, pending.dma_base, pending.dma_size, pending.front}) put32(payload, v);
+    put64(payload, pending.vs);
+    put64(payload, pending.ps);
+    put32(payload, static_cast<u32>(pending.registers.size()));
+    for (const auto &[index, value] : pending.registers) put32(payload, index), put32(payload, value);
+    put32(payload, static_cast<u32>(pending.reads.size()));
+    for (const auto &r : pending.reads) put32(payload, r.address), put32(payload, r.bytes), put64(payload, r.blob);
+    put32(payload, pending.ran ? 1u : 0u);
+    put32(payload, static_cast<u32>(pending.why.size()));
+    payload.insert(payload.end(), pending.why.begin(), pending.why.end());
+    record(DUMP_EVENT, payload);
+    std::fflush(file);
+    ++events;
+}
+
+bool dump_file::load(const std::string &path, std::string &error) {
+    FILE *f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        error = "xenos dump: " + path + " could not be opened";
+        return false;
+    }
+    std::vector<u8> all;
+    u8 chunk[1 << 16];
+    for (size_t got; (got = std::fread(chunk, 1, sizeof chunk, f)) > 0;) all.insert(all.end(), chunk, chunk + got);
+    std::fclose(f);
+    size_t at = 0;
+    const auto have = [&](size_t n) { return at + n <= all.size(); };
+    const auto get32 = [&] {
+        u32 v = 0;
+        for (u32 i = 0; i < 4; ++i) v |= u32{all[at + i]} << (8 * i);
+        at += 4;
+        return v;
+    };
+    const auto get64 = [&] {
+        const u64 lo = get32();
+        return lo | u64{get32()} << 32;
+    };
+    if (!have(16) || std::memcmp(all.data(), MAGIC, 8) != 0) {
+        error = "xenos dump: " + path + " is not a dump";
+        return false;
+    }
+    at = 8;
+    if (const u32 version = get32(); version != DUMP_VERSION) {
+        error = "xenos dump: " + path + " is version " + std::to_string(version) + ", not " + std::to_string(DUMP_VERSION);
+        return false;
+    }
+    register_count = get32();
+    while (have(8)) {
+        const u32 tag = get32(), size = get32();
+        if (!have(size)) break; // cut short: the records before it stand
+        const size_t end = at + size;
+        if (tag == DUMP_BLOB && size >= 8) {
+            const u64 hash = get64();
+            blobs[hash].assign(all.begin() + static_cast<long>(at), all.begin() + static_cast<long>(end));
+        } else if (tag == DUMP_EVENT) {
+            dump_event e;
+            e.frame = get64();
+            e.initiator = get32(), e.dma_base = get32(), e.dma_size = get32(), e.front = get32();
+            e.vs = get64(), e.ps = get64();
+            const u32 changed = get32();
+            for (u32 n = 0; n < changed; ++n) {
+                const u32 index = get32();
+                e.registers.emplace_back(index, get32());
+            }
+            const u32 read_count = get32();
+            for (u32 n = 0; n < read_count; ++n) {
+                dump_event::read r;
+                r.address = get32(), r.bytes = get32(), r.blob = get64();
+                e.reads.push_back(r);
+            }
+            e.ran = get32() != 0;
+            const u32 why_size = get32();
+            e.why.assign(reinterpret_cast<const char *>(all.data() + at), why_size);
+            events.push_back(std::move(e));
+        }
+        at = end;
+    }
+    return true;
+}
+
+} // namespace XBOX360::XENOS

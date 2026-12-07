@@ -11,6 +11,7 @@
 
 #include "helpers/report_unmodelled.h"
 #include "xenos_draw.h"
+#include "xenos_dump.h"
 
 namespace XBOX360::XENOS {
 
@@ -519,6 +520,7 @@ bool run_memory_exports(const export_run &r, std::vector<std::pair<u32, u32>> &w
         const bool restart = (r.file[CTX::PA_SU_SC_MODE_CNTL] >> 21) & 1;
         const u32 reset = r.file[CTX::VGT_MULTI_PRIM_IB_RESET_INDX] & 0xffffff;
         std::unordered_set<u32> seen;
+        note_read(address, index_32 ? 4ull * count : 4ull * ((count + 1) / 2));
         for (u32 i = 0; i < count; ++i) {
             const u64 at = index_32 ? address + 4ull * i : address + 4ull * (i / 2);
             if (at + 4 > r.ram_size) return fail(why, why_size, "a memory export draw's indices outside RAM", static_cast<u32>(at));
@@ -533,6 +535,13 @@ bool run_memory_exports(const export_run &r, std::vector<std::pair<u32, u32>> &w
     } else {
         return fail(why, why_size, "a memory export draw's indices from the packet", r.initiator);
     }
+    // A dump's copy of the streams its vertex fetches read, whole.
+    if (g_reads)
+        for (const auto &st : r.vs->steps)
+            if (st.what == UCODE::step::kind::vertex_fetch) {
+                const u32 d0 = r.file[0x4800 + 2 * st.vfetch.slot], d1 = r.file[0x4800 + 2 * st.vfetch.slot + 1];
+                note_read((d0 & ~3u) & RAM_MASK, 4ull * ((d1 >> 2) & 0xffffff));
+            }
     machine m{r, written, why, why_size};
     for (const u32 i : indices) {
         if (!m.vertex(i)) return false;

@@ -1,0 +1,89 @@
+#pragma once
+// Xenos draw dumps: what each draw packet the command processor takes from the ring reads, as the
+// guest gave it: the registers it changed since the packet before, its shaders' words, and the RAM
+// ranges its capture and memory export read, each range's bytes stored once by their hash. A dump
+// is written as the packets run (XBOX360_DUMP), so a stop leaves it whole up to the packet that
+// stopped (that one recorded with why). emusyne-headless's xenos-replay runs the packets again on a
+// command processor and renderer of its own, from these inputs alone: a dump keeps working as the
+// capture and the renderer change, and shows what they now draw (a regression corpus; a stop's
+// draw tried again in seconds, not a boot).
+//
+// The file: "XDUMP360", the version (u32) and the register file's size (u32), then records, each
+// a tag, its payload's size and the payload (little-endian):
+//   1 a blob: its hash (u64, XXH3), its bytes;
+//   2 an event: the frame (u64); the initiator, VGT_DMA_BASE, VGT_DMA_SIZE and the front buffer's
+//     base (u32 each); the vertex and pixel shaders' blobs (u64 each, 0 none); the registers it
+//     changed (a count, then index and value); the ranges read (a count, then address, size and
+//     blob); whether it ran (u32 1) or stopped the machine (0), and why (a count, then its bytes).
+#include <cstdio>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "helpers/int.h"
+
+namespace XBOX360::XENOS {
+
+// The RAM ranges the capture and the memory export read, where a dump is being written: noted on
+// the command processor's thread as they read them.
+struct read_log {
+    std::vector<std::pair<u32, u32>> ranges;
+};
+extern thread_local read_log *g_reads;
+inline void note_read(u32 address, u64 bytes) {
+    if (g_reads && bytes) g_reads->ranges.emplace_back(address, static_cast<u32>(bytes));
+}
+
+constexpr u32 DUMP_VERSION = 1, DUMP_BLOB = 1, DUMP_EVENT = 2;
+
+struct dump_event {
+    u64 frame{};
+    u32 initiator{}, dma_base{}, dma_size{}, front{};
+    u64 vs{}, ps{};
+    std::vector<std::pair<u32, u32>> registers;
+    struct read {
+        u32 address{}, bytes{};
+        u64 blob{};
+    };
+    std::vector<read> reads;
+    bool ran{true};
+    std::string why;
+};
+
+struct dump_writer {
+    ~dump_writer();
+    // XBOX360_DUMP's form: path[,first frame[,frames]] (frames 0 or none: until the machine stops).
+    bool open(const std::string &spec, u32 register_count, std::string &error);
+    [[nodiscard]] bool wanted(u64 frame) const { return file && frame >= first && (!count || frame < first + count); }
+    // A draw packet's inputs before it runs; its reads are noted while it runs (g_reads).
+    void begin(u64 frame, const u32 *registers, std::span<const u32> vs_words, std::span<const u32> ps_words, u32 initiator,
+               u32 dma_base, u32 dma_size, u32 front);
+    // After it: the ranges' bytes as RAM holds them now, and the record written.
+    void finish(const u8 *ram, u64 ram_size, bool ran, const char *why);
+    std::string path;
+    u64 events{}, blob_bytes{};
+
+private:
+    u64 blob(const void *data, size_t size);
+    void record(u32 tag, const std::vector<u8> &payload);
+    FILE *file{};
+    u64 first{}, count{};
+    std::vector<u32> shadow;
+    std::unordered_set<u64> written;
+    dump_event pending;
+    read_log reads;
+};
+
+// A dump read whole: its blobs by hash and its events in order. False with `error` where the file
+// is not a dump (or not this version); a dump cut short ends at its last whole record.
+struct dump_file {
+    u32 register_count{};
+    std::unordered_map<u64, std::vector<u8>> blobs;
+    std::vector<dump_event> events;
+    bool load(const std::string &path, std::string &error);
+};
+
+} // namespace XBOX360::XENOS

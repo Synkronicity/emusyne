@@ -350,6 +350,10 @@ i32 inspect_pick(i32 argc, char **argv);
 i32 inspect_replay(i32 argc, char **argv);
 i32 inspect_replay_many(i32 argc, char **argv);
 #endif
+#if defined(JSM_VULKAN) && EMUSYNE_HAS_CORE(xbox360)
+// A Xenos draw dump (XBOX360_DUMP) drawn again: xenos_replay.cpp.
+i32 xenos_replay(i32 argc, char **argv);
+#endif
 
 void usage(const char *argv0);
 std::optional<i32> parse_command_line(i32 argc, char **argv, bool use_el1, run_config &cfg);

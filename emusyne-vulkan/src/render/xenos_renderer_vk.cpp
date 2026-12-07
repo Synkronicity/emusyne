@@ -475,10 +475,10 @@ bool xenos_renderer::blendable(VkFormat color) {
 }
 
 VkFormat xenos_renderer::color_format(u32 format) {
-    // Xenia's ColorRenderTargetFormat numbering: 0 k_8_8_8_8, 0xE k_32_FLOAT; 3 k_2_10_10_10_FLOAT
+    // Xenia's ColorRenderTargetFormat numbering: 0 k_8_8_8_8, 0xE k_32_FLOAT; 3 k_2_10_10_10_FLOAT and 0xC (as 16:16:16:16)
     // (7e3), 5 k_16_16_16_16 (fixed point, -32 to 32) and 7 k_16_16_16_16_FLOAT as half floats.
     return format == 0xe                             ? VK_FORMAT_R32_SFLOAT
-           : format == 3 || format == 5 || format == 7 ? VK_FORMAT_R16G16B16A16_SFLOAT
+           : format == 3 || format == 5 || format == 7 || format == 0xc ? VK_FORMAT_R16G16B16A16_SFLOAT
                                                        : TARGET_FORMAT;
 }
 
@@ -1624,7 +1624,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                     clears[count].colorAttachment = 0;
                     if (t->img.format == VK_FORMAT_R32_SFLOAT) {
                         clears[count].clearValue.color.float32[0] = std::bit_cast<float>(v); // the raw 32 bits
-                    } else if (((c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf) == 3) {
+                    } else if (const u32 g = (c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf; g == 3 || g == 0xc) {
                         // 2:10:10:10 float: red, green and blue 7e3 (bits 0-9, 10-19, 20-29), alpha 2 bits.
                         for (u32 i = 0; i < 3; ++i) clears[count].clearValue.color.float32[i] = from_7e3((v >> (10 * i)) & 0x3ff);
                         clears[count].clearValue.color.float32[3] = static_cast<float>(v >> 30) / 3.0f;
@@ -1925,7 +1925,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         b.depth = c.depth_resolve();
         b.float_depth = (c.reg(CTX::RB_DEPTH_INFO) >> 16) & 1;
         b.stencil = r.stencil;
-        if (const u32 sf = (c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf; !b.depth && (sf == 3 || sf == 5 || sf == 7)) b.wide = true;
+        if (const u32 sf = (c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf; !b.depth && (sf == 3 || sf == 5 || sf == 7 || sf == 0xc)) b.wide = true;
         slot.readbacks.push_back(std::move(b));
     }
     slot.kinds.clear();

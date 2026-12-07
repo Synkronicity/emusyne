@@ -8,6 +8,7 @@
 
 #include "helpers/int.h"
 #include "xenos_draw.h"
+#include "xenos_dump.h"
 #include "xenos_regs.h"
 
 // Xenos's command processor (XENOS_GPU_PLAN.md): the ring buffer the kernel and Direct3D feed, its
@@ -58,6 +59,22 @@ struct core {
     std::array<std::atomic<u64>, 3> renderer_calls{}, renderer_call_ticks{};
     [[nodiscard]] const texture_index &texture_counts() const { return textures; }
     std::atomic<u32> front_address{0};
+    // The machine's frame (set at each frame's end): which draws a dump takes.
+    std::atomic<u64> frame{0};
+    // XBOX360_DUMP: the draw packets dumped as they run (xenos_dump.h).
+    std::unique_ptr<dump_writer> dumper;
+    // A draw packet's draw or resolve (its words read), dumped where a dump wants it: replay calls it.
+    bool draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why_size);
+    // The last resolve's destination as recorded (its address and the bytes its store may change):
+    // for a replay to read what it wrote.
+    std::pair<u32, u32> last_resolve{};
+    // Hands the recorded commands to the renderer; with `settle`, waits for them and writes their
+    // bytes into RAM (replay's last step).
+    bool finish_commands(char *why, size_t why_size) { return hand_over(true, why, why_size); }
+    // A replay's: the shaders a draw packet uses, as the ring's loads would leave them; and the
+    // texture hashes kept for this run of the ring forgotten (it rewrites RAM behind them).
+    void set_shaders(std::shared_ptr<const shader> vs, std::shared_ptr<const shader> ps) { loaded = {std::move(vs), std::move(ps)}; }
+    void forget_texture_reads() { textures.run.clear(); }
 
     void reset();
     // The CP's own registers through BAR0 (index = offset / 4): true where it took the access,
@@ -141,6 +158,7 @@ private:
     // Hands the recorded commands to the renderer; with `settle`, waits for them and writes their
     // resolves into RAM (a resolve's, before the CP goes on: the fixed clock's order).
     bool hand_over(bool settle, char *why, size_t why_size);
+    bool draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why_size);
 
     [[nodiscard]] bool halted() const { return me_cntl & REG::ME_CNTL_HALT; }
     [[nodiscard]] u32 ring_dwords() const { return (8u << (rb_cntl & REG::CNTL_BUFSZ)) / 4; }

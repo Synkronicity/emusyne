@@ -7,6 +7,7 @@
 #include "helpers/report_unmodelled.h"
 #include "helpers/test_env.h"
 #include "xenos_cp.h"
+#include "xenos_dump.h"
 #include "xenos_export.h"
 
 namespace XBOX360::XENOS {
@@ -829,244 +830,261 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 report_unmodelled("xenos CP", "a draw: not drawn, no renderer attached (by opcode)", opcode);
                 return skip_rest();
             }
-            // A vertex shader that exports to memory: its exports made here, in the ring's order, after
-            // the resolves and writes before them (xenos_export.h).
-            if (loaded[0] && loaded[0]->parsed && loaded[0]->program.memory_export) {
-                if (jobs_unsettled && !settle_pending("a memory export", why, why_size)) return false;
-                export_run er;
-                er.vs = &loaded[0]->program;
-                er.met = UCODE::guards_met(loaded[0]->program, std::span<const u32, UCODE::BOOL_COUNT>(file.data() + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
-                er.file = file.data();
-                er.ram = port.ram;
-                er.ram_size = port.ram_size;
-                er.initiator = initiator;
-                er.dma_base = dma_base;
-                er.dma_size = dma_size;
-                std::vector<std::pair<u32, u32>> written;
-                u64 vertices = 0;
-                if (!run_memory_exports(er, written, vertices, why, why_size)) return false;
-                for (const auto &[at, bytes] : written) jsm::g_ram_write_log.note(port.ram + at, bytes);
-                if (!jsm::g_ram_write_log.active() && !written.empty()) textures.run.clear();
-                report_unmodelled("xenos CP", "a vertex shader's memory export: run on the CPU as its draw is taken from the ring, after the resolves before it (xenos_export.h)");
-                if (draw_trace && tracing.load(std::memory_order_relaxed)) {
-                    u64 bytes = 0;
-                    for (const auto &w : written) bytes += w.second;
-                    std::fprintf(stderr, "[xenos draw] memory export: %llu vertices, %llu bytes in %zu ranges, the first at %08x\n",
-                                 static_cast<unsigned long long>(vertices), static_cast<unsigned long long>(bytes), written.size(),
-                                 written.empty() ? 0u : written[0].first);
-                }
-            }
-            render_command c;
-            bool recorded = false;
-            u64 t0;
-            asm volatile("mrs %0, cntvct_el0" : "=r"(t0));
-            if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded, why,
-                         why_size, pending, &textures)) {
-                // The draw that stops the machine: its shaders' words and the boolean constants, to read
-                // what it asked for.
-                for (u32 n = 0; n < 2; ++n) {
-                    const auto &s = loaded[n];
-                    if (!s) continue;
-                    std::fprintf(stderr, "[xenos draw] the stopping draw's %s shader (%zu words, %zu steps, %zu guards):", n ? "pixel" : "vertex",
-                                 s->words.size(), s->program.steps.size(), s->program.guards.size());
-                    for (size_t i = 0; i < s->words.size(); ++i) std::fprintf(stderr, "%s%08x", i % 12 ? " " : "\n[xenos draw]   ", s->words[i]);
-                    std::fprintf(stderr, "\n");
-                }
-                const auto f = [&](u32 index) { return file[index]; };
-                std::fprintf(stderr, "[xenos draw]   mode %08x surface %08x colour %08x %08x %08x %08x depth %08x mask %08x depthcontrol %08x blend %08x %08x %08x %08x copy %08x %08x\n",
-                             f(CTX::RB_MODECONTROL), f(CTX::RB_SURFACE_INFO), f(CTX::color_info(0)), f(CTX::color_info(1)), f(CTX::color_info(2)),
-                             f(CTX::color_info(3)), f(CTX::RB_DEPTH_INFO), f(CTX::RB_COLOR_MASK), f(CTX::RB_DEPTHCONTROL), f(CTX::blend_control(0)),
-                             f(CTX::blend_control(1)), f(CTX::blend_control(2)), f(CTX::blend_control(3)), f(CTX::RB_COPY_CONTROL), f(CTX::RB_COPY_DEST_INFO));
-                std::fprintf(stderr, "[xenos draw]   booleans");
-                for (u32 i = 0; i < UCODE::BOOL_COUNT; ++i) std::fprintf(stderr, " %08x", file[UCODE::BOOL_BASE + i]);
-                std::fprintf(stderr, "\n");
-                return false;
-            }
-            {
-                u64 t1;
-                asm volatile("mrs %0, cntvct_el0" : "=r"(t1));
-                capture_ticks.fetch_add(t1 - t0, std::memory_order_relaxed);
-                u64 bytes = 0;
-                for (const auto &m : c.memory) bytes += m.bytes.size();
-                capture_bytes.fetch_add(bytes, std::memory_order_relaxed);
-            }
-            if (c.needs_settle) {
-                // It reads a pending resolve's bytes: once they are in RAM, recorded again.
-                if (!jsm::g_ram_write_log.active()) textures.run.clear(); // what the resolves wrote is in RAM now (noted where logged)
-                textures.take_back(); // this capture's copies are not sent
-                if (!settle_pending(c.needs_settle_why, why, why_size) ||
-                    !capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded,
-                             why, why_size, {}, &textures))
-                    return false;
-            }
-            if (!skip_rest()) return false;
-            if (recorded && c.what == render_command::kind::resolve) {
-                resolves_done.fetch_add(1, std::memory_order_relaxed);
-                if ((c.reg(CTX::RB_COPY_DEST_BASE) & 0x1ffff000u) == front_address.load(std::memory_order_relaxed))
-                    front_resolves.fetch_add(1, std::memory_order_relaxed);
-            } else if (recorded) {
-                draws_done.fetch_add(1, std::memory_order_relaxed);
-            }
-            const bool trace_now = tracing.load(std::memory_order_relaxed);
-            if (draw_trace && trace_now && (!recorded || c.what == render_command::kind::draw)) {
-                const u32 *f = file.data();
-                auto r = [&](u32 index) { return f[index]; };
-                const u32 offset = r(CTX::PA_SC_WINDOW_OFFSET), tl = r(CTX::PA_SC_WINDOW_SCISSOR_TL), br = r(CTX::PA_SC_WINDOW_SCISSOR_BR);
-                std::fprintf(stderr,
-                             "[xenos draw] %s: initiator %08x mode %08x depthcontrol %08x colormask %08x surface %08x color %08x depth "
-                             "%08x, window offset (%d,%d) scissor (%u,%u)-(%u,%u) screen scissor %08x %08x, vte %08x vport y %g %g, "
-                             "bins mask %016llx select %016llx, depth clear %08x, blend %08x colorcontrol %08x\n",
-                             recorded ? "drawn" : "no effect", initiator, r(CTX::RB_MODECONTROL), r(CTX::RB_DEPTHCONTROL),
-                             r(CTX::RB_COLOR_MASK), r(CTX::RB_SURFACE_INFO), r(CTX::RB_COLOR_INFO), r(CTX::RB_DEPTH_INFO),
-                             static_cast<i32>(offset << 17) >> 17, static_cast<i32>(offset << 1) >> 17, tl & 0x7fff, (tl >> 16) & 0x7fff,
-                             br & 0x7fff, (br >> 16) & 0x7fff, r(0x200e), r(0x200f), r(CTX::PA_CL_VTE_CNTL),
-                             std::bit_cast<float>(r(CTX::PA_CL_VPORT_XSCALE + 2)), std::bit_cast<float>(r(CTX::PA_CL_VPORT_XSCALE + 3)),
-                             static_cast<unsigned long long>(bin_mask), static_cast<unsigned long long>(bin_select), r(CTX::RB_DEPTH_CLEAR),
-                             r(CTX::RB_BLENDCONTROL0), r(CTX::RB_COLORCONTROL));
-                if (recorded) {
-                    // Its size, shaders, the viewport's x and z, clipping and culling, and its textures.
-                    std::fprintf(stderr,
-                                 "[xenos draw]   %u indices, primitive %u%s, vs %016llx ps %016llx, vport x %g %g z %g %g, clip %08x mode %08x",
-                                 initiator >> 16, initiator & 0x3f, c.indices >= 0 ? " indexed" : "",
-                                 static_cast<unsigned long long>(c.vs->hash), static_cast<unsigned long long>(c.ps->hash),
-                                 std::bit_cast<float>(r(CTX::PA_CL_VPORT_XSCALE)), std::bit_cast<float>(r(CTX::PA_CL_VPORT_XSCALE + 1)),
-                                 std::bit_cast<float>(r(CTX::PA_CL_VPORT_XSCALE + 4)), std::bit_cast<float>(r(CTX::PA_CL_VPORT_XSCALE + 5)),
-                                 r(CTX::PA_CL_CLIP_CNTL), r(CTX::PA_SU_SC_MODE_CNTL));
-                    // Every texture it samples: copied now, or already kept by the renderer ("kept");
-                    // the fetch constant's swizzle (dword 3 bits 1-12, three bits a component), and a
-                    // copy's byte range (least-greatest).
-                    for (u32 slot = 0; slot < c.textures.size(); ++slot) {
-                        if (c.texture_links[slot]) std::fprintf(stderr, "; t%u the picture of the resolve at %08x", slot, c.texture_links[slot] - 1);
-                        if (c.textures[slot] < 0 && !c.texture_keys[slot]) continue;
-                        const u32 *t = &c.fetch[6 * slot];
-                        const u32 dim = (t[5] >> 9) & 3, sw = (t[3] >> 1) & 0xfff;
-                        std::fprintf(stderr, "; t%u format %u dim %u %ux%u at %08x pitch %u%s signs %02x swizzle %o%o%o%o", slot, t[1] & 0x3f, dim,
-                                     dim == 2 ? (t[2] & 0x7ff) + 1 : (t[2] & 0x1fff) + 1,
-                                     dim == 2 ? ((t[2] >> 11) & 0x7ff) + 1 : ((t[2] >> 13) & 0x1fff) + 1, t[1] & ~0xfffu,
-                                     ((t[0] >> 22) & 0x1ff) * 32, (t[0] >> 31) ? " tiled" : "", (t[0] >> 2) & 0xff, sw & 7, (sw >> 3) & 7,
-                                     (sw >> 6) & 7, (sw >> 9) & 7);
-                        if (c.textures[slot] < 0) {
-                            // Kept: an 8-bit linear texture's bytes read from RAM as they are now.
-                            std::fprintf(stderr, " kept");
-                            const u32 height = dim == 2 ? ((t[2] >> 11) & 0x7ff) + 1 : ((t[2] >> 13) & 0x1fff) + 1;
-                            const u32 bytes = ((t[0] >> 22) & 0x1ff) * 32 * height;
-                            if ((t[1] & 0x3f) == 2 && !(t[0] >> 31) && bytes <= (1u << 22)) {
-                                // Its picture's bytes only (the rows' first `width`), not the pitch's padding.
-                                const u32 width = dim == 2 ? (t[2] & 0x7ff) + 1 : (t[2] & 0x1fff) + 1, pitch = ((t[0] >> 22) & 0x1ff) * 32;
-                                u8 lo = 255, hi = 0;
-                                u64 sum = 0, zeros = 0;
-                                char ignored[8];
-                                for (u32 y = 0; y < height; ++y)
-                                    for (u32 x = 0; x < width; x += 4) {
-                                        u32 v = 0;
-                                        if (!ram_read((t[1] & ~0xfffu) + y * pitch + x, v, ignored, sizeof ignored)) break;
-                                        for (u32 k = 0; k < 4; ++k) {
-                                            const u8 b = static_cast<u8>(v >> (8 * k));
-                                            lo = std::min(lo, b), hi = std::max(hi, b), sum += b, zeros += b == 0;
-                                        }
-                                    }
-                                std::fprintf(stderr, " picture %u-%u mean %.1f zeros %llu of %u", lo, hi, double(sum) / (width * height), static_cast<unsigned long long>(zeros),
-                                             width * height);
-                            }
-                            continue;
-                        }
-                        const auto &bytes = c.memory[static_cast<size_t>(c.textures[slot])].bytes;
-                        u8 lo = 255, hi = 0;
-                        for (u8 b : bytes) lo = std::min(lo, b), hi = std::max(hi, b);
-                        std::fprintf(stderr, " bytes %zu %u-%u", bytes.size(), lo, hi);
-                    }
-                    std::fprintf(stderr, "\n");
-                    // The vertex shader's fetches: slot, dword offset and stride, format (Xenia's
-                    // numbering), signed/integer/exponent, the fetch constant's endian and the register.
-                    std::fprintf(stderr, "[xenos draw]   vfetch");
-                    for (const auto &st : c.vs->program.steps) {
-                        if (st.what != UCODE::step::kind::vertex_fetch) continue;
-                        const auto &f = st.vfetch;
-                        const u32 *k = &c.fetch[2 * f.slot];
-                        std::fprintf(stderr, " [s%u +%u /%u f%u%s%s e%d end%u r%u]", f.slot, f.offset, f.stride, f.format, f.is_signed ? " s" : "",
-                                     f.integer ? " i" : "", f.exp_adjust, k[1] & 3, f.dst_reg);
-                    }
-                    std::fprintf(stderr, "\n");
-                }
-            }
-            if (draw_trace && trace_now && recorded && c.what == render_command::kind::draw && (initiator >> 16) <= 8) {
-                // A small draw's first vertex buffer, as big-endian floats.
-                for (u32 slot = 0; slot < c.vertices.size(); ++slot) {
-                    if (c.vertices[slot] < 0) continue;
-                    const memory_copy &m = c.memory[static_cast<size_t>(c.vertices[slot])];
-                    std::fprintf(stderr, "[xenos draw]   vertex slot %u at %08x:", slot, m.address);
-                    for (size_t i = 0; i + 4 <= m.bytes.size() && i < 4 * 24; i += 4) {
-                        const u32 v = (u32(m.bytes[i]) << 24) | (u32(m.bytes[i + 1]) << 16) | (u32(m.bytes[i + 2]) << 8) | m.bytes[i + 3];
-                        std::fprintf(stderr, " %g", std::bit_cast<float>(v));
-                    }
-                    std::fprintf(stderr, "\n");
-                    break;
-                }
-            }
-            if (!recorded) return true;
-            const bool resolve = c.what == render_command::kind::resolve;
-            if (resolve_trace && trace_now) {
-                if (resolve) {
-                    const u32 offset = c.reg(CTX::PA_SC_WINDOW_OFFSET);
-                    std::fprintf(stderr, "[xenos resolve] %.3f ms ", trace_ms());
-                    std::fprintf(stderr,
-                                 "[xenos resolve] control %08x rect (%u,%u) %ux%u, window offset (%d,%d), dest %08x pitch %08x, copy %d clear %d%d; "
-                                 "draws %u, skipped by bins %u, bins select %016llx; surface %08x color %08x depth %08x\n",
-                                 c.reg(CTX::RB_COPY_CONTROL), c.rect_x, c.rect_y, c.rect_w, c.rect_h, static_cast<i32>(offset << 17) >> 17, static_cast<i32>(offset << 1) >> 17,
-                                 c.reg(CTX::RB_COPY_DEST_BASE), c.reg(CTX::RB_COPY_DEST_PITCH), c.copy, c.clear_color, c.clear_depth, draws_since,
-                                 skipped_since, static_cast<unsigned long long>(bin_select), c.reg(CTX::RB_SURFACE_INFO), c.reg(CTX::RB_COLOR_INFO),
-                                 c.reg(CTX::RB_DEPTH_INFO));
-                    draws_since = skipped_since = 0;
-                } else {
-                    ++draws_since;
-                }
-            }
-            c.traced = (resolve_trace || draw_trace) && trace_now;
-            // Textures the index dropped ride with this command; a resolve may write what this run
-            // hashed.
-            if (!textures.dropped.empty()) c.drop_textures = std::move(textures.dropped), textures.dropped.clear();
-            if (resolve && !jsm::g_ram_write_log.active()) textures.run.clear();
-            if (resolve && async_resolves.load(std::memory_order_relaxed)) {
-                // Handed over, not waited for: its destination pending until the next wait.
-                pending_surface p;
-                if (c.copy && !c.memory.empty()) {
-                    p.begin = c.memory[0].address;
-                    p.end = p.begin + static_cast<u32>(c.memory[0].bytes.size());
-                    p.pitch = c.reg(CTX::RB_COPY_DEST_PITCH) & 0x3fff;
-                    p.height = (c.reg(CTX::RB_COPY_DEST_PITCH) >> 16) & 0x3fff;
-                    p.rect_x = c.rect_x;
-                    p.rect_y = c.rect_y;
-                    p.rect_w = c.rect_w;
-                    p.rect_h = c.rect_h;
-                    p.endian = c.reg(CTX::RB_COPY_DEST_INFO) & 7;
-                    p.picture = c.keep_picture;
-                    p.is_float = !c.depth_resolve() && ((c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf) == 0xe;
-                }
-                // Up to 8 resolves a batch (XBOX360_RESOLVE_BATCH=n), handed over earlier where a
-                // CPU-visible write, a wait or a full batch needs it (flush_batch's callers): each
-                // batch is a submission, a fence and a retirement on the render worker, which one a
-                // resolve saturated (CoD2's level: 1,700 a second). With the worker's deeper queue,
-                // ~43 frames a second there from ~33 (2026-12-07; holding resolves measured slower
-                // before the device thread, with the 4-deep queue).
-                static const u32 per_batch = [] {
-                    const char *n = test_env("XBOX360_RESOLVE_BATCH");
-                    return n ? std::max<u32>(1, static_cast<u32>(std::strtoul(n, nullptr, 10))) : 8u;
-                }();
-                commands.push_back(std::move(c));
-                batch_resolves = true;
-                if (++resolves_held >= per_batch || commands.size() >= 256) flush_batch();
-                jobs_unsettled = true;
-                if (p.end > p.begin) pending.push_back(p);
-                return true;
-            }
-            commands.push_back(std::move(c));
-            if (resolve) return hand_over(true, why, why_size);
-            return commands.size() < 256 || hand_over(false, why, why_size);
+            return draw(initiator, dma_base, dma_size, why, why_size) && skip_rest();
         }
         default:
             std::snprintf(why, why_size, "Xenos CP: type-3 opcode %02x (%u words, header %08x) is not modelled", opcode, count, header);
             return false;
     }
+}
+
+bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why_size) {
+    const u64 now = frame.load(std::memory_order_relaxed);
+    if (!dumper || !dumper->wanted(now)) return draw_packet(initiator, dma_base, dma_size, why, why_size);
+    // Dumped (xenos_dump.h): its inputs, then what it read once it has run.
+    const auto words = [&](u32 n) { return loaded[n] ? std::span<const u32>(loaded[n]->words) : std::span<const u32>(); };
+    dumper->begin(now, file.data(), words(0), words(1), initiator, dma_base, dma_size, front_address.load(std::memory_order_relaxed));
+    const bool ran = draw_packet(initiator, dma_base, dma_size, why, why_size);
+    dumper->finish(port.ram, port.ram_size, ran, why);
+    return ran;
+}
+
+// A draw packet's draw or resolve: a memory export first where its vertex shader makes one, then
+// recorded (capture) and handed to the renderer as batches fill or a resolve needs.
+bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why_size) {
+    // A vertex shader that exports to memory: its exports made here, in the ring's order, after
+    // the resolves and writes before them (xenos_export.h).
+    if (loaded[0] && loaded[0]->parsed && loaded[0]->program.memory_export) {
+        if (jobs_unsettled && !settle_pending("a memory export", why, why_size)) return false;
+        export_run er;
+        er.vs = &loaded[0]->program;
+        er.met = UCODE::guards_met(loaded[0]->program, std::span<const u32, UCODE::BOOL_COUNT>(file.data() + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
+        er.file = file.data();
+        er.ram = port.ram;
+        er.ram_size = port.ram_size;
+        er.initiator = initiator;
+        er.dma_base = dma_base;
+        er.dma_size = dma_size;
+        std::vector<std::pair<u32, u32>> written;
+        u64 vertices = 0;
+        if (!run_memory_exports(er, written, vertices, why, why_size)) return false;
+        for (const auto &[at, bytes] : written) jsm::g_ram_write_log.note(port.ram + at, bytes);
+        if (!jsm::g_ram_write_log.active() && !written.empty()) textures.run.clear();
+        report_unmodelled("xenos CP", "a vertex shader's memory export: run on the CPU as its draw is taken from the ring, after the resolves before it (xenos_export.h)");
+        if (draw_trace && tracing.load(std::memory_order_relaxed)) {
+            u64 bytes = 0;
+            for (const auto &w : written) bytes += w.second;
+            std::fprintf(stderr, "[xenos draw] memory export: %llu vertices, %llu bytes in %zu ranges, the first at %08x\n",
+                         static_cast<unsigned long long>(vertices), static_cast<unsigned long long>(bytes), written.size(),
+                         written.empty() ? 0u : written[0].first);
+        }
+    }
+    render_command c;
+    bool recorded = false;
+    u64 t0;
+    asm volatile("mrs %0, cntvct_el0" : "=r"(t0));
+    if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded, why,
+                 why_size, pending, &textures)) {
+        // The draw that stops the machine: its shaders' words and the boolean constants, to read
+        // what it asked for.
+        for (u32 n = 0; n < 2; ++n) {
+            const auto &s = loaded[n];
+            if (!s) continue;
+            std::fprintf(stderr, "[xenos draw] the stopping draw's %s shader (%zu words, %zu steps, %zu guards):", n ? "pixel" : "vertex",
+                         s->words.size(), s->program.steps.size(), s->program.guards.size());
+            for (size_t i = 0; i < s->words.size(); ++i) std::fprintf(stderr, "%s%08x", i % 12 ? " " : "\n[xenos draw]   ", s->words[i]);
+            std::fprintf(stderr, "\n");
+        }
+        const auto f = [&](u32 index) { return file[index]; };
+        std::fprintf(stderr, "[xenos draw]   mode %08x surface %08x colour %08x %08x %08x %08x depth %08x mask %08x depthcontrol %08x blend %08x %08x %08x %08x copy %08x %08x\n",
+                     f(CTX::RB_MODECONTROL), f(CTX::RB_SURFACE_INFO), f(CTX::color_info(0)), f(CTX::color_info(1)), f(CTX::color_info(2)),
+                     f(CTX::color_info(3)), f(CTX::RB_DEPTH_INFO), f(CTX::RB_COLOR_MASK), f(CTX::RB_DEPTHCONTROL), f(CTX::blend_control(0)),
+                     f(CTX::blend_control(1)), f(CTX::blend_control(2)), f(CTX::blend_control(3)), f(CTX::RB_COPY_CONTROL), f(CTX::RB_COPY_DEST_INFO));
+        std::fprintf(stderr, "[xenos draw]   booleans");
+        for (u32 i = 0; i < UCODE::BOOL_COUNT; ++i) std::fprintf(stderr, " %08x", file[UCODE::BOOL_BASE + i]);
+        std::fprintf(stderr, "\n");
+        return false;
+    }
+    {
+        u64 t1;
+        asm volatile("mrs %0, cntvct_el0" : "=r"(t1));
+        capture_ticks.fetch_add(t1 - t0, std::memory_order_relaxed);
+        u64 bytes = 0;
+        for (const auto &m : c.memory) bytes += m.bytes.size();
+        capture_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    }
+    if (c.needs_settle) {
+        // It reads a pending resolve's bytes: once they are in RAM, recorded again.
+        if (!jsm::g_ram_write_log.active()) textures.run.clear(); // what the resolves wrote is in RAM now (noted where logged)
+        textures.take_back(); // this capture's copies are not sent
+        if (!settle_pending(c.needs_settle_why, why, why_size) ||
+            !capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded,
+                     why, why_size, {}, &textures))
+            return false;
+    }
+    if (recorded && c.what == render_command::kind::resolve) {
+        if (c.copy && !c.memory.empty()) last_resolve = {c.memory[0].address, static_cast<u32>(c.memory[0].bytes.size())};
+        resolves_done.fetch_add(1, std::memory_order_relaxed);
+        if ((c.reg(CTX::RB_COPY_DEST_BASE) & 0x1ffff000u) == front_address.load(std::memory_order_relaxed))
+            front_resolves.fetch_add(1, std::memory_order_relaxed);
+    } else if (recorded) {
+        draws_done.fetch_add(1, std::memory_order_relaxed);
+    }
+    const bool trace_now = tracing.load(std::memory_order_relaxed);
+    if (draw_trace && trace_now && (!recorded || c.what == render_command::kind::draw)) {
+        const u32 *f = file.data();
+        auto r = [&](u32 index) { return f[index]; };
+        const u32 offset = r(CTX::PA_SC_WINDOW_OFFSET), tl = r(CTX::PA_SC_WINDOW_SCISSOR_TL), br = r(CTX::PA_SC_WINDOW_SCISSOR_BR);
+        std::fprintf(stderr,
+                     "[xenos draw] %s: initiator %08x mode %08x depthcontrol %08x colormask %08x surface %08x color %08x depth "
+                     "%08x, window offset (%d,%d) scissor (%u,%u)-(%u,%u) screen scissor %08x %08x, vte %08x vport y %g %g, "
+                     "bins mask %016llx select %016llx, depth clear %08x, blend %08x colorcontrol %08x\n",
+                     recorded ? "drawn" : "no effect", initiator, r(CTX::RB_MODECONTROL), r(CTX::RB_DEPTHCONTROL),
+                     r(CTX::RB_COLOR_MASK), r(CTX::RB_SURFACE_INFO), r(CTX::RB_COLOR_INFO), r(CTX::RB_DEPTH_INFO),
+                     static_cast<i32>(offset << 17) >> 17, static_cast<i32>(offset << 1) >> 17, tl & 0x7fff, (tl >> 16) & 0x7fff,
+                     br & 0x7fff, (br >> 16) & 0x7fff, r(0x200e), r(0x200f), r(CTX::PA_CL_VTE_CNTL),
+                     std::bit_cast<float>(r(CTX::PA_CL_VPORT_XSCALE + 2)), std::bit_cast<float>(r(CTX::PA_CL_VPORT_XSCALE + 3)),
+                     static_cast<unsigned long long>(bin_mask), static_cast<unsigned long long>(bin_select), r(CTX::RB_DEPTH_CLEAR),
+                     r(CTX::RB_BLENDCONTROL0), r(CTX::RB_COLORCONTROL));
+        if (recorded) {
+            // Its size, shaders, the viewport's x and z, clipping and culling, and its textures.
+            std::fprintf(stderr,
+                         "[xenos draw]   %u indices, primitive %u%s, vs %016llx ps %016llx, vport x %g %g z %g %g, clip %08x mode %08x",
+                         initiator >> 16, initiator & 0x3f, c.indices >= 0 ? " indexed" : "",
+                         static_cast<unsigned long long>(c.vs->hash), static_cast<unsigned long long>(c.ps->hash),
+                         std::bit_cast<float>(r(CTX::PA_CL_VPORT_XSCALE)), std::bit_cast<float>(r(CTX::PA_CL_VPORT_XSCALE + 1)),
+                         std::bit_cast<float>(r(CTX::PA_CL_VPORT_XSCALE + 4)), std::bit_cast<float>(r(CTX::PA_CL_VPORT_XSCALE + 5)),
+                         r(CTX::PA_CL_CLIP_CNTL), r(CTX::PA_SU_SC_MODE_CNTL));
+            // Every texture it samples: copied now, or already kept by the renderer ("kept");
+            // the fetch constant's swizzle (dword 3 bits 1-12, three bits a component), and a
+            // copy's byte range (least-greatest).
+            for (u32 slot = 0; slot < c.textures.size(); ++slot) {
+                if (c.texture_links[slot]) std::fprintf(stderr, "; t%u the picture of the resolve at %08x", slot, c.texture_links[slot] - 1);
+                if (c.textures[slot] < 0 && !c.texture_keys[slot]) continue;
+                const u32 *t = &c.fetch[6 * slot];
+                const u32 dim = (t[5] >> 9) & 3, sw = (t[3] >> 1) & 0xfff;
+                std::fprintf(stderr, "; t%u format %u dim %u %ux%u at %08x pitch %u%s signs %02x swizzle %o%o%o%o", slot, t[1] & 0x3f, dim,
+                             dim == 2 ? (t[2] & 0x7ff) + 1 : (t[2] & 0x1fff) + 1,
+                             dim == 2 ? ((t[2] >> 11) & 0x7ff) + 1 : ((t[2] >> 13) & 0x1fff) + 1, t[1] & ~0xfffu,
+                             ((t[0] >> 22) & 0x1ff) * 32, (t[0] >> 31) ? " tiled" : "", (t[0] >> 2) & 0xff, sw & 7, (sw >> 3) & 7,
+                             (sw >> 6) & 7, (sw >> 9) & 7);
+                if (c.textures[slot] < 0) {
+                    // Kept: an 8-bit linear texture's bytes read from RAM as they are now.
+                    std::fprintf(stderr, " kept");
+                    const u32 height = dim == 2 ? ((t[2] >> 11) & 0x7ff) + 1 : ((t[2] >> 13) & 0x1fff) + 1;
+                    const u32 bytes = ((t[0] >> 22) & 0x1ff) * 32 * height;
+                    if ((t[1] & 0x3f) == 2 && !(t[0] >> 31) && bytes <= (1u << 22)) {
+                        // Its picture's bytes only (the rows' first `width`), not the pitch's padding.
+                        const u32 width = dim == 2 ? (t[2] & 0x7ff) + 1 : (t[2] & 0x1fff) + 1, pitch = ((t[0] >> 22) & 0x1ff) * 32;
+                        u8 lo = 255, hi = 0;
+                        u64 sum = 0, zeros = 0;
+                        char ignored[8];
+                        for (u32 y = 0; y < height; ++y)
+                            for (u32 x = 0; x < width; x += 4) {
+                                u32 v = 0;
+                                if (!ram_read((t[1] & ~0xfffu) + y * pitch + x, v, ignored, sizeof ignored)) break;
+                                for (u32 k = 0; k < 4; ++k) {
+                                    const u8 b = static_cast<u8>(v >> (8 * k));
+                                    lo = std::min(lo, b), hi = std::max(hi, b), sum += b, zeros += b == 0;
+                                }
+                            }
+                        std::fprintf(stderr, " picture %u-%u mean %.1f zeros %llu of %u", lo, hi, double(sum) / (width * height), static_cast<unsigned long long>(zeros),
+                                     width * height);
+                    }
+                    continue;
+                }
+                const auto &bytes = c.memory[static_cast<size_t>(c.textures[slot])].bytes;
+                u8 lo = 255, hi = 0;
+                for (u8 b : bytes) lo = std::min(lo, b), hi = std::max(hi, b);
+                std::fprintf(stderr, " bytes %zu %u-%u", bytes.size(), lo, hi);
+            }
+            std::fprintf(stderr, "\n");
+            // The vertex shader's fetches: slot, dword offset and stride, format (Xenia's
+            // numbering), signed/integer/exponent, the fetch constant's endian and the register.
+            std::fprintf(stderr, "[xenos draw]   vfetch");
+            for (const auto &st : c.vs->program.steps) {
+                if (st.what != UCODE::step::kind::vertex_fetch) continue;
+                const auto &f = st.vfetch;
+                const u32 *k = &c.fetch[2 * f.slot];
+                std::fprintf(stderr, " [s%u +%u /%u f%u%s%s e%d end%u r%u]", f.slot, f.offset, f.stride, f.format, f.is_signed ? " s" : "",
+                             f.integer ? " i" : "", f.exp_adjust, k[1] & 3, f.dst_reg);
+            }
+            std::fprintf(stderr, "\n");
+        }
+    }
+    if (draw_trace && trace_now && recorded && c.what == render_command::kind::draw && (initiator >> 16) <= 8) {
+        // A small draw's first vertex buffer, as big-endian floats.
+        for (u32 slot = 0; slot < c.vertices.size(); ++slot) {
+            if (c.vertices[slot] < 0) continue;
+            const memory_copy &m = c.memory[static_cast<size_t>(c.vertices[slot])];
+            std::fprintf(stderr, "[xenos draw]   vertex slot %u at %08x:", slot, m.address);
+            for (size_t i = 0; i + 4 <= m.bytes.size() && i < 4 * 24; i += 4) {
+                const u32 v = (u32(m.bytes[i]) << 24) | (u32(m.bytes[i + 1]) << 16) | (u32(m.bytes[i + 2]) << 8) | m.bytes[i + 3];
+                std::fprintf(stderr, " %g", std::bit_cast<float>(v));
+            }
+            std::fprintf(stderr, "\n");
+            break;
+        }
+    }
+    if (!recorded) return true;
+    const bool resolve = c.what == render_command::kind::resolve;
+    if (resolve_trace && trace_now) {
+        if (resolve) {
+            const u32 offset = c.reg(CTX::PA_SC_WINDOW_OFFSET);
+            std::fprintf(stderr, "[xenos resolve] %.3f ms ", trace_ms());
+            std::fprintf(stderr,
+                         "[xenos resolve] control %08x rect (%u,%u) %ux%u, window offset (%d,%d), dest %08x pitch %08x, copy %d clear %d%d; "
+                         "draws %u, skipped by bins %u, bins select %016llx; surface %08x color %08x depth %08x\n",
+                         c.reg(CTX::RB_COPY_CONTROL), c.rect_x, c.rect_y, c.rect_w, c.rect_h, static_cast<i32>(offset << 17) >> 17, static_cast<i32>(offset << 1) >> 17,
+                         c.reg(CTX::RB_COPY_DEST_BASE), c.reg(CTX::RB_COPY_DEST_PITCH), c.copy, c.clear_color, c.clear_depth, draws_since,
+                         skipped_since, static_cast<unsigned long long>(bin_select), c.reg(CTX::RB_SURFACE_INFO), c.reg(CTX::RB_COLOR_INFO),
+                         c.reg(CTX::RB_DEPTH_INFO));
+            draws_since = skipped_since = 0;
+        } else {
+            ++draws_since;
+        }
+    }
+    c.traced = (resolve_trace || draw_trace) && trace_now;
+    // Textures the index dropped ride with this command; a resolve may write what this run
+    // hashed.
+    if (!textures.dropped.empty()) c.drop_textures = std::move(textures.dropped), textures.dropped.clear();
+    if (resolve && !jsm::g_ram_write_log.active()) textures.run.clear();
+    if (resolve && async_resolves.load(std::memory_order_relaxed)) {
+        // Handed over, not waited for: its destination pending until the next wait.
+        pending_surface p;
+        if (c.copy && !c.memory.empty()) {
+            p.begin = c.memory[0].address;
+            p.end = p.begin + static_cast<u32>(c.memory[0].bytes.size());
+            p.pitch = c.reg(CTX::RB_COPY_DEST_PITCH) & 0x3fff;
+            p.height = (c.reg(CTX::RB_COPY_DEST_PITCH) >> 16) & 0x3fff;
+            p.rect_x = c.rect_x;
+            p.rect_y = c.rect_y;
+            p.rect_w = c.rect_w;
+            p.rect_h = c.rect_h;
+            p.endian = c.reg(CTX::RB_COPY_DEST_INFO) & 7;
+            p.picture = c.keep_picture;
+            p.is_float = !c.depth_resolve() && ((c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf) == 0xe;
+        }
+        // Up to 8 resolves a batch (XBOX360_RESOLVE_BATCH=n), handed over earlier where a
+        // CPU-visible write, a wait or a full batch needs it (flush_batch's callers): each
+        // batch is a submission, a fence and a retirement on the render worker, which one a
+        // resolve saturated (CoD2's level: 1,700 a second). With the worker's deeper queue,
+        // ~43 frames a second there from ~33 (2026-12-07; holding resolves measured slower
+        // before the device thread, with the 4-deep queue).
+        static const u32 per_batch = [] {
+            const char *n = test_env("XBOX360_RESOLVE_BATCH");
+            return n ? std::max<u32>(1, static_cast<u32>(std::strtoul(n, nullptr, 10))) : 8u;
+        }();
+        commands.push_back(std::move(c));
+        batch_resolves = true;
+        if (++resolves_held >= per_batch || commands.size() >= 256) flush_batch();
+        jobs_unsettled = true;
+        if (p.end > p.begin) pending.push_back(p);
+        return true;
+    }
+    commands.push_back(std::move(c));
+    if (resolve) return hand_over(true, why, why_size);
+    return commands.size() < 256 || hand_over(false, why, why_size);
 }
 
 bool core::hand_over(bool settle, char *why, size_t why_size) {

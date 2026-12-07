@@ -362,6 +362,19 @@ void core::reset() {
         gpu_trace_to = end && *end == ',' ? std::strtoull(end + 1, nullptr, 0) : gpu_trace_from + 1;
     }
     xenos_gpu.cp.tracing.store(!gpu_trace_to, std::memory_order_relaxed);
+    // XBOX360_DUMP=path[,first frame[,frames]]: the draw packets dumped (xenos_dump.h) for xenos-replay.
+    xenos_gpu.cp.frame.store(0, std::memory_order_relaxed);
+    xenos_gpu.cp.dumper.reset();
+    if (const char *e = test_env("XBOX360_DUMP")) {
+        auto d = std::make_unique<XENOS::dump_writer>();
+        std::string error;
+        if (d->open(e, XENOS::REG::REGISTER_COUNT, error)) {
+            std::fprintf(stderr, "[xbox360] dumping draws to %s\n", d->path.c_str());
+            xenos_gpu.cp.dumper = std::move(d);
+        } else {
+            std::fprintf(stderr, "[xbox360] %s\n", error.c_str());
+        }
+    }
     if (const char *e = test_env("XBOX360_SLICE_LOG")) {
         char *end{};
         slice_log_from = std::strtoull(e, &end, 0);
@@ -2301,6 +2314,7 @@ void core::profile_end() {
 u32 core::finish_frame() {
     run_cpu(CYCLES_PER_FRAME);
     ++frames;
+    xenos_gpu.cp.frame.store(frames, std::memory_order_relaxed);
     if (gpu_trace_to) xenos_gpu.cp.tracing.store(frames >= gpu_trace_from && frames < gpu_trace_to, std::memory_order_relaxed);
     if (profile_to) {
         if (frames == profile_from) profile_start();

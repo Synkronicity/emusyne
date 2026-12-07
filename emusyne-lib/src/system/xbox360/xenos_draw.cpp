@@ -13,6 +13,7 @@
 #include "helpers/ram_write_log.h"
 #define XXH_INLINE_ALL
 #include "vendor/xxhash/xxhash.h"
+#include "xenos_dump.h"
 
 namespace XBOX360::XENOS {
 
@@ -62,6 +63,7 @@ bool copy_memory(const u8 *ram, u64 ram_size, u32 address, u32 bytes, render_com
             return true;
         }
     index = static_cast<i32>(out.memory.size());
+    note_read(address, bytes);
     out.memory.push_back({address, std::vector<u8>(ram + address, ram + address + bytes)});
     return true;
 }
@@ -280,6 +282,7 @@ bool copy_textures(const shader &s, u32 met, const u8 *ram, u64 ram_size, render
             const u64 layout_words[3] = {u64{c[1] & 0xff} | u64{pitch} << 8 | u64{tiled} << 40 | u64{faces} << 41,
                                          u64{width} << 32 | height, stride | texture_decode_bits(c) << 32};
             const u64 seed = XXH3_64bits(layout_words, sizeof layout_words);
+            note_read(address, bytes); // a dump's copy of it: the renderer may hold it, a replay's will not
             const u64 where = seed ^ (u64{address} * 0x9E3779B97F4A7C15ull);
             u64 key;
             auto &log = jsm::g_ram_write_log;
@@ -359,9 +362,11 @@ bool target_known(const render_command &c, char *why, size_t why_size) {
         if (!((c.color_targets() >> i) & 1)) continue;
         const u32 info = c.reg(CTX::color_info(i));
         const u32 f = (info >> 16) & 0xf;
-        if (f != 0 && f != 3 && f != 5 && f != 7 && f != 0xe)
+        // 0xC (k_2_10_10_10_FLOAT_AS_16_16_16_16): 2:10:10:10 float as its base format, 32 bits a
+        // pixel in EDRAM (Xenia's notes: not among the 64-bit formats).
+        if (f != 0 && f != 3 && f != 5 && f != 7 && f != 0xc && f != 0xe)
             return fail(why, why_size, "a render target format other than 8:8:8:8, 2:10:10:10 float, 16:16:16:16 (fixed or float) and 32-bit float", info);
-        if (f == 3)
+        if (f == 3 || f == 0xc)
             report_unmodelled("xenos draw", "a 2:10:10:10 float target (7e3 colour in [0, 32), 2-bit alpha): kept as half floats, "
                                             "neither clamped to its range nor rounded to its steps", info);
         if (f == 5)
@@ -453,6 +458,7 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
     for (u32 v = 0; v < 3; ++v) {
         const u32 at = (d0 & ~3u) + 4 * ((v + out.reg(CTX::VGT_INDX_OFFSET)) * f.stride + f.offset);
         if (u64{at} + 8 > ram_size) return fail(why, why_size, "a resolve's vertices outside RAM", at);
+        note_read(at, 8);
         for (u32 i = 0; i < 2; ++i) {
             u32 le = 0;
             std::memcpy(&le, ram + at + 4 * i, 4);
@@ -544,7 +550,7 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // float): into 16:16:16:16 (26), unsigned or signed normalised, or 16:16:16:16 float (32),
         // each value times 2^(the exponent bias, bits 16-21, signed) first: the renderer converts
         // them at retirement.
-        const bool wide_source = source_format == 3 || source_format == 5 || source_format == 7;
+        const bool wide_source = source_format == 3 || source_format == 5 || source_format == 7 || source_format == 0xc;
         if (wide_source) {
             if (!((dest_format == 26 && number <= 1) || (dest_format == 32 && number == 7)))
                 return fail(why, why_size, "a 16:16:16:16 or 2:10:10:10 float target resolved into a format other than 16:16:16:16 (normalised) or its float", info);

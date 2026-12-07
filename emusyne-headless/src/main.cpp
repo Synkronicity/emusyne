@@ -46,6 +46,9 @@ int main(int argc, char **argv)
     if (argc > 1 && std::strcmp(argv[1], "inspect-geometry") == 0) return inspect_geometry(argc, argv);
     if (argc > 1 && std::strcmp(argv[1], "inspect-vertices") == 0) return inspect_vertices(argc, argv);
 #endif
+#if defined(JSM_VULKAN) && EMUSYNE_HAS_CORE(xbox360)
+    if (argc > 1 && std::strcmp(argv[1], "xenos-replay") == 0) return xenos_replay(argc, argv);
+#endif
     setvbuf(stdout, nullptr, _IONBF, 0); // unbuffered so progress shows live
 #if defined(__ANDROID__)
     // bionic gives a freed page straight back to the kernel unless a decay time is set.
