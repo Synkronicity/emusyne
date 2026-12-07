@@ -2476,18 +2476,25 @@ void core::scan_out() {
     }
     report_unmodelled("xbox360 Xenos GPU",
                       "the scan-out: the primary surface (+0x6110) drawn at each frame's end, 32 bits a pixel, tiled (libxenon's layout), "
-                      "through the viewport and the scaler (a tent filter, not its own coefficients); no colour matrix, gamma or overlay");
+                      "through the viewport and the scaler (a tent filter, not its own coefficients), inside black borders (+0x6044-0x6050: "
+                      "inferred, their colour not modelled); no colour matrix, gamma or overlay");
+    if (s.border_top != s.border_bottom || s.border_left || s.border_right)
+        report_unmodelled("xbox360 Xenos GPU", "scan-out borders other than equal above and below (+0x6044, +0x6048): which is the top, and +0x604C/+0x6050 "
+                          "as left and right, are guesses", s.border_left | s.border_right << 16);
     // Printed where the surface's shape changes, or its address is neither of the last two shown (a
     // double buffer's flips are not).
     if ((s.address != shown_surface.address && s.address != flipped_from) || s.pitch != shown_surface.pitch || s.width != shown_surface.width ||
         s.height != shown_surface.height || s.x != shown_surface.x || s.y != shown_surface.y || s.view_x != shown_surface.view_x ||
         s.view_y != shown_surface.view_y || s.scaled != shown_surface.scaled || s.h_ratio != shown_surface.h_ratio ||
-        s.v_ratio != shown_surface.v_ratio || s.out_width != shown_surface.out_width || s.out_height != shown_surface.out_height)
+        s.v_ratio != shown_surface.v_ratio || s.out_width != shown_surface.out_width || s.out_height != shown_surface.out_height ||
+        s.border_left != shown_surface.border_left || s.border_right != shown_surface.border_right || s.border_top != shown_surface.border_top ||
+        s.border_bottom != shown_surface.border_bottom)
         std::fprintf(stderr,
                      "[xbox360] scan-out: surface %08x, pitch %u, %ux%u at (%u, %u), control %08x; viewport at (%u, %u); %s %.4f x %.4f; "
-                     "mode %ux%u (frame %llu)\n",
+                     "mode %ux%u, borders %u %u %u %u (frame %llu)\n",
                      s.address, s.pitch, s.width, s.height, s.x, s.y, s.control, s.view_x, s.view_y, s.scaled ? "scaled" : "unscaled",
-                     s.h_ratio / 16777216.0, s.v_ratio / 16777216.0, s.out_width, s.out_height, static_cast<unsigned long long>(frames));
+                     s.h_ratio / 16777216.0, s.v_ratio / 16777216.0, s.out_width, s.out_height, s.border_left, s.border_right, s.border_top,
+                     s.border_bottom, static_cast<unsigned long long>(frames));
     if (s.address != shown_surface.address) flipped_from = shown_surface.address;
     shown_surface = s;
     // The picture's shape: the source's (its pixels square) where the scaler is on, else the mode's.
@@ -2498,6 +2505,13 @@ void core::scan_out() {
         if (g && aw / g <= 0xffff && ah / g <= 0xffff) display.set_physical_aspect(static_cast<u32>(aw / g), static_cast<u32>(ah / g));
     }
     const u64 base = s.address & (RAM_SIZE - 1);
+    // The picture: the active area less the borders (none where they leave no picture); black round it.
+    u32 pic_x = 0, pic_y = 0, pic_w = out_w, pic_h = out_h;
+    if (s.border_left + s.border_right < out_w && s.border_top + s.border_bottom < out_h) {
+        pic_x = s.border_left, pic_y = s.border_top;
+        pic_w = out_w - s.border_left - s.border_right, pic_h = out_h - s.border_top - s.border_bottom;
+    }
+    u32 *const picture = out + static_cast<size_t>(pic_y) * MAX_PICTURE_WIDTH + pic_x;
     // The source: the window from the viewport's start to its end.
     const u32 src_x = s.view_x, src_y = s.view_y;
     const u32 avail_w = s.width > src_x ? s.width - src_x : 0, avail_h = s.height > src_y ? s.height - src_y : 0;
@@ -2511,28 +2525,28 @@ void core::scan_out() {
     std::vector<std::function<void()>> jobs;
     if (!s.scaled || !s.h_ratio || !s.v_ratio) {
         // 1:1 from the viewport's start.
-        const u32 width = std::min(out_w, avail_w), height = std::min(out_h, avail_h);
+        const u32 width = std::min(pic_w, avail_w), height = std::min(pic_h, avail_h);
         for (u32 y = 0; y < height; y += 48)
             jobs.push_back([&, y] {
                 for (u32 r = y; r < std::min(y + 48, height); ++r)
-                    for (u32 x = 0; x < width; ++x) out[static_cast<size_t>(r) * MAX_PICTURE_WIDTH + x] = pixel(src_x + x, src_y + r);
+                    for (u32 x = 0; x < width; ++x) picture[static_cast<size_t>(r) * MAX_PICTURE_WIDTH + x] = pixel(src_x + x, src_y + r);
             });
         run_shared(std::move(jobs));
         return;
     }
     // Scaled: the source the taps reach, read once; then across, then down.
-    const std::vector<taps> across = scale_axis(out_w, avail_w, s.h_ratio), down = scale_axis(out_h, avail_h, s.v_ratio);
+    const std::vector<taps> across = scale_axis(pic_w, avail_w, s.h_ratio), down = scale_axis(pic_h, avail_h, s.v_ratio);
     const u32 used_w = std::min(avail_w, across.back().first + static_cast<u32>(across.back().weight.size()));
     const u32 used_h = std::min(avail_h, down.back().first + static_cast<u32>(down.back().weight.size()));
     scan_source.resize(static_cast<size_t>(used_w) * used_h);
-    scan_across.resize(static_cast<size_t>(out_w) * used_h * 3);
+    scan_across.resize(static_cast<size_t>(pic_w) * used_h * 3);
     for (u32 y = 0; y < used_h; y += 48)
         jobs.push_back([&, y] {
             for (u32 r = y; r < std::min(y + 48, used_h); ++r) {
                 u32 *row = scan_source.data() + static_cast<size_t>(r) * used_w;
                 for (u32 x = 0; x < used_w; ++x) row[x] = pixel(src_x + x, src_y + r);
-                float *to = scan_across.data() + static_cast<size_t>(r) * out_w * 3;
-                for (u32 o = 0; o < out_w; ++o) {
+                float *to = scan_across.data() + static_cast<size_t>(r) * pic_w * 3;
+                for (u32 o = 0; o < pic_w; ++o) {
                     const taps &t = across[o];
                     float c[3]{};
                     for (size_t k = 0; k < t.weight.size(); ++k) {
@@ -2547,15 +2561,15 @@ void core::scan_out() {
         });
     run_shared(std::move(jobs));
     jobs.clear();
-    for (u32 y = 0; y < out_h; y += 48)
+    for (u32 y = 0; y < pic_h; y += 48)
         jobs.push_back([&, y] {
-            for (u32 o = y; o < std::min(y + 48, out_h); ++o) {
+            for (u32 o = y; o < std::min(y + 48, pic_h); ++o) {
                 const taps &t = down[o];
-                u32 *row = out + static_cast<size_t>(o) * MAX_PICTURE_WIDTH;
-                for (u32 x = 0; x < out_w; ++x) {
+                u32 *row = picture + static_cast<size_t>(o) * MAX_PICTURE_WIDTH;
+                for (u32 x = 0; x < pic_w; ++x) {
                     float c[3]{};
                     for (size_t k = 0; k < t.weight.size(); ++k) {
-                        const float *from = scan_across.data() + (static_cast<size_t>(std::min<u32>(t.first + static_cast<u32>(k), used_h - 1)) * out_w + x) * 3;
+                        const float *from = scan_across.data() + (static_cast<size_t>(std::min<u32>(t.first + static_cast<u32>(k), used_h - 1)) * pic_w + x) * 3;
                         c[0] += t.weight[k] * from[0], c[1] += t.weight[k] * from[1], c[2] += t.weight[k] * from[2];
                     }
                     const auto byte = [](float v) { return static_cast<u32>(std::clamp(v + 0.5f, 0.0f, 255.0f)); };

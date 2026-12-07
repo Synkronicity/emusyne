@@ -146,12 +146,19 @@ struct core {
     // +0x6584 size: x or width in bits 16-28, y or height in 0-12); and the scaler (+0x6590 bit 0
     // enables it), its ratios source pixels per output pixel in 2.24 fixed point (+0x65B4
     // horizontal, +0x65C4 vertical: 0x01800000, 1.5, for the dashboard's 960x720 on 640x480).
+    // The borders round the picture inside the active area (black), inferred from Ridge Racer 6's
+    // letterbox: with its 1280x720 at 2.0 on 640x480 it writes 60 to +0x6044 and +0x6048 (60 lines
+    // above and below a 360-line picture) and 0 to +0x604C and +0x6050; with the dashboard's 1.5
+    // crop, all four 0. Which of the first two is the top is not seen (both alike); the last two as
+    // left and right is the pattern's guess (zero in all seen). AVIVO's own (D1MODE_EXT_OVERSCAN at
+    // +0x6588, +0x658C) are not written.
     struct surface {
         u32 address, pitch, x, y, width, height, control;
         u32 out_width, out_height;
         u32 view_x, view_y, view_width, view_height;
         bool scaled;
         u32 h_ratio, v_ratio;
+        u32 border_left, border_right, border_top, border_bottom;
     };
     [[nodiscard]] bool scanout(surface &s) const;
     // A display register (+0x6000-0x65FF) as the CPU wrote it: false where never written.

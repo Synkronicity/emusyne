@@ -81,6 +81,10 @@ bool core::scanout(surface &s) const {
     s.scaled = reg(0x6590) & 1;
     s.h_ratio = reg(0x65b4) & 0x3ffffff;
     s.v_ratio = reg(0x65c4) & 0x3ffffff;
+    s.border_top = reg(0x6044) & 0x1fff;
+    s.border_bottom = reg(0x6048) & 0x1fff;
+    s.border_left = reg(0x604c) & 0x1fff;
+    s.border_right = reg(0x6050) & 0x1fff;
     return true;
 }
 

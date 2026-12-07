@@ -544,7 +544,14 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
         // Depth only (a Z pass): no colour target written whatever RB_COLOR_MASK says (Xenia's
         // GetNormalizedColorMask gives none outside colour-and-depth); the pixel shader still runs
         // for its kills.
-        if (mode == MODE_DEPTH) out.context[CTX::RB_COLOR_MASK - render_command::CONTEXT_BASE] = 0;
+        // Nor is its colour alpha-tested (RB_COLORCONTROL's bit 3 cleared in the command): Ridge
+        // Racer 6 clears its scene's depth with a depth-only rectangle whose alpha test (greater)
+        // its colour, -0.0 words, would fail everywhere (inferred: its scene draws test against
+        // that clear; Xenia keeps no pixel shader in this mode unless it writes depth).
+        if (mode == MODE_DEPTH) {
+            out.context[CTX::RB_COLOR_MASK - render_command::CONTEXT_BASE] = 0;
+            out.context[CTX::RB_COLORCONTROL - render_command::CONTEXT_BASE] &= ~0x8u;
+        }
         if (!(out.reg(CTX::RB_COLOR_MASK) & 0xffff) && !(out.reg(CTX::RB_DEPTHCONTROL) & 3)) return true; // nothing written
         if (!shader_usable(vs, "vertex", why, why_size) || !shader_usable(ps, "pixel", why, why_size)) return false;
         out.vs = vs;

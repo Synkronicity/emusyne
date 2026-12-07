@@ -876,6 +876,17 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                                      ((t[0] >> 22) & 0x1ff) * 32, (t[0] >> 31) ? " tiled" : "", (t[0] >> 2) & 0xff);
                     }
                     std::fprintf(stderr, "\n");
+                    // The vertex shader's fetches: slot, dword offset and stride, format (Xenia's
+                    // numbering), signed/integer/exponent, the fetch constant's endian and the register.
+                    std::fprintf(stderr, "[xenos draw]   vfetch");
+                    for (const auto &st : c.vs->program.steps) {
+                        if (st.what != UCODE::step::kind::vertex_fetch) continue;
+                        const auto &f = st.vfetch;
+                        const u32 *k = &c.fetch[2 * f.slot];
+                        std::fprintf(stderr, " [s%u +%u /%u f%u%s%s e%d end%u r%u]", f.slot, f.offset, f.stride, f.format, f.is_signed ? " s" : "",
+                                     f.integer ? " i" : "", f.exp_adjust, k[1] & 3, f.dst_reg);
+                    }
+                    std::fprintf(stderr, "\n");
                 }
             }
             if (draw_trace && trace_now && recorded && c.what == render_command::kind::draw && (initiator >> 16) <= 8) {
