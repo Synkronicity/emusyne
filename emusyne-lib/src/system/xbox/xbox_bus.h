@@ -164,8 +164,13 @@ struct core final : jsm_system {
     u64 apu_frame_deadline() const;
     bool walk_idle_voices(bool fresh);
     bool bootstrap_apu();
+    // Symphony's EP program (option xbox_symphony_ep, at the next start) in place of the game's Dolby program,
+    // without a dolby_ep.bin; with it, the 2-ring Stereo chain is played from the GP tap.
     void install_builtin_ep_rom();
-    bool has_external_ep_rom{};
+    bool has_external_ep_rom{}, builtin_ep{};
+    std::atomic<bool> builtin_ep_request{false};
+    // Audio DSPs "Symphony": with the DSPs off, the built-in reverb fed by the effect sends.
+    std::atomic<bool> symphony_reverb{false};
     void advance_apu(u64 now);
     bool service_apu_dma(DSP56300::core &dsp, u64 now);
     bool run_dsps(u64 end);
@@ -446,11 +451,12 @@ struct core final : jsm_system {
     }
 
     void push_audio(f32 left, f32 right) {
-        if (apu_host.surround.age <= 2 && apu.se_control == 0x0f) return;
+        const bool tapped = apu_host.surround.age <= 2 && apu.se_control == 0x0f;
         if (audio_ring->channels == 2) {
-            audio_ring->push(left, right);
+            if (!(tapped && builtin_ep)) audio_ring->push(left, right);
             return;
         }
+        if (tapped) return;
 #ifdef EMUSYNE_AUDIO_CAPTURE
         apu_host.watch.stereo_frames.fetch_add(1, std::memory_order_relaxed);
 #endif
@@ -483,7 +489,7 @@ struct core final : jsm_system {
     console_settings console_options;
     host_time_zone host_zone;
     bool host_zone_known{};
-    u8 av_pack{1};
+    u8 av_pack{6};
     void apply_console_options();
     // The game disc in the drive, default.xbe's certificate, and the x87 precision: FP32, the Xbox's own.
     u32 disc_title{};

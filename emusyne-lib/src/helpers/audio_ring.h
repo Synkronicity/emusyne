@@ -388,15 +388,24 @@ inline f32 audio_soft_limit_c1(f32 x) noexcept
 inline void audio_frame_to_stereo(const f32 *frame, u32 channels, f32 &l, f32 &r)
 {
     if (channels == 6) {
-        constexpr f32 kCenter   = 0.70710678f; // -3.01 dB
-        constexpr f32 kSurround = 0.70710678f; // -3.01 dB
-        constexpr f32 kGain     = 0.58578644f; // 1 / (1 + sqrt(0.5)) = -4.64 dB summing headroom
-        l = audio_soft_limit_c1((frame[0] + kCenter * frame[1] + kSurround * frame[3]) * kGain);
-        r = audio_soft_limit_c1((frame[2] + kCenter * frame[1] + kSurround * frame[4]) * kGain);
+        constexpr f32 k = 0.70710678f;
+        l = frame[0] + k * (frame[1] + frame[3]);
+        r = frame[2] + k * (frame[1] + frame[4]);
     } else {
         l = frame[0];
         r = channels > 1 ? frame[1] : frame[0];
     }
+}
+
+// The host's own stereo fold of the 5.1 (ITU-R BS.775 weights, as the console's) for the Audio page's
+// stereo routes: 1 / (1 + sqrt(0.5)) = -4.64 dB of summing headroom, then the soft limiter.
+inline void audio_frame_to_stereo_limited(const f32 *frame, u32 channels, f32 &l, f32 &r)
+{
+    if (channels == 6) {
+        constexpr f32 k = 0.70710678f, gain = 0.58578644f;
+        l = audio_soft_limit_c1((frame[0] + k * (frame[1] + frame[3])) * gain);
+        r = audio_soft_limit_c1((frame[2] + k * (frame[1] + frame[4])) * gain);
+    } else audio_frame_to_stereo(frame, channels, l, r);
 }
 
 // Return the smallest power of two >= n (minimum 1).

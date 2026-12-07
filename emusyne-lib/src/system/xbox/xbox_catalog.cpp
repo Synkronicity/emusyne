@@ -284,10 +284,8 @@ CT_OPTION_CHOICES(speakers_layout_choices,
 CT_OPTION_CHOICES(dsp_emulation_choices,
     CT_CHOICE("automatic", "Automatic", -1),
     CT_CHOICE("emulated", "On (accurate)", 1),
-    CT_CHOICE("off", "Off (performance)", 0));
-CT_OPTION_CHOICES(eeprom_audio_choices,
-    CT_CHOICE("surround", "Surround (Dolby Digital + Surround)", 0),
-    CT_CHOICE("stereo", "Stereo (2ch / Sensaura XTC)", 1));
+    CT_CHOICE("symphony", "Symphony (performance, built-in reverb)", 2),
+    CT_CHOICE("off", "Off (performance, dry)", 0));
 CT_OPTION_CHOICES(disc_loading_choices,
     CT_CHOICE("auto", "Automatic", 5),
     CT_CHOICE("async", "Into memory in the background", 0),
@@ -304,6 +302,16 @@ CT_OPTION_CHOICES(hd_mode_choices,
     CT_CHOICE("480p", "480p", 2),
     CT_CHOICE("720p", "480p and 720p", 3),
     CT_CHOICE("1080i", "480p, 720p and 1080i", 4));
+CT_OPTION_CHOICES(audio_mode_choices,
+    CT_CHOICE("dashboard", "Dashboard", 0),
+    CT_CHOICE("stereo", "Stereo", 1),
+    CT_CHOICE("mono", "Mono", 2),
+    CT_CHOICE("surround", "Dolby Surround", 3));
+CT_OPTION_CHOICES(digital_audio_choices,
+    CT_CHOICE("dashboard", "Dashboard", 0),
+    CT_CHOICE("off", "Off", 1),
+    CT_CHOICE("dolby_digital", "Dolby Digital", 2),
+    CT_CHOICE("dolby_digital_dts", "Dolby Digital and DTS", 3));
 CT_OPTION_CHOICES(time_zone_choices, CT_CHOICE("dashboard", "Dashboard", 0), CT_CHOICE("host", "This computer's", 1));
 CT_OPTION_CHOICES(cpu_choices,
     CT_CHOICE("recompiler", "Recompiler", 0),
@@ -428,11 +436,19 @@ CT_OPTIONS(options,
         CT_OPTION_CATEGORY("Audio"),
         CT_OPTION_HELP("Uses the Xbox's original 2-speaker 3D crosstalk cancellation instead of folding 5.1 "
                        "down to stereo. Best for desktop stereo speakers. Applies on next game start.")),
-    CT_CORE_OPTION_CHOICE("xbox_dsp_emulation", "Audio DSPs", -1, dsp_emulation_choices,
+    CT_CORE_OPTION_CHOICE("xbox_dsp_emulation", "Audio DSPs", 1, dsp_emulation_choices,
         CT_OPTION_CATEGORY("Audio"),
-        CT_OPTION_HELP("Emulates the Xbox's audio DSPs for accurate game reverb and effects. Automatic turns "
-                       "DSPs off on low-power devices (using lightweight reverb instead). Switches live."),
+        CT_OPTION_HELP("The console's two audio DSPs. On: the game's effects (reverb, filters) as the "
+                       "console plays them. Symphony, for slow computers: the DSPs off, and a built-in "
+                       "reverb (not the console's) fed by the game's effect sends. Off: the DSPs off, every "
+                       "sound plays without effects. Automatic: On, or Symphony on low-power computers. "
+                       "Switches at once; effects a game set while off return when it sets them again."),
         CT_OPTION_LEGACY_VALUE(1)),
+    CT_CORE_OPTION_BOOL("xbox_symphony_ep", "Built-in EP program (Symphony)", 0,
+        CT_OPTION_CATEGORY("Advanced"),
+        CT_OPTION_HELP("Runs Symphony's own small encoder-DSP program in place of the Dolby program the game "
+                       "loads. Not the console's: for comparison. Ignored with a dolby_ep.bin. Applies at the "
+                       "next start.")),
     CT_CORE_OPTION_CHOICE("xbox_region", "Console region", 4, region_choices,
         CT_OPTION_CATEGORY("Console"),
         CT_OPTION_HELP("The console's region and TV standard. Automatic: the region the game "
@@ -458,19 +474,25 @@ CT_OPTIONS(options,
         CT_OPTION_HELP("The progressive and HD modes the TV accepts (games use them only with "
                        "the HDTV pack). Applies at the next restart."),
         CT_OPTION_LEGACY_VALUE(0)),
+    CT_CORE_OPTION_CHOICE("xbox_audio_mode", "Audio mode", 1, audio_mode_choices,
+        CT_OPTION_CATEGORY("Dashboard Overrides"),
+        CT_OPTION_HELP("The dashboard's audio mode. Dolby Surround: surround mixed into the "
+                       "stereo (Pro Logic). Applies at the next restart."),
+        CT_OPTION_LEGACY_VALUE(0)),
+    CT_CORE_OPTION_CHOICE("xbox_digital_audio", "Digital audio", 1, digital_audio_choices,
+        CT_OPTION_CATEGORY("Dashboard Overrides"),
+        CT_OPTION_HELP("Dolby Digital and DTS on the optical output (needs an AV pack with "
+                       "one). Applies at the next restart."),
+        CT_OPTION_LEGACY_VALUE(0)),
     CT_CORE_OPTION_CHOICE("xbox_time_zone", "Time zone", 1, time_zone_choices,
         CT_OPTION_CATEGORY("Dashboard Overrides"),
         CT_OPTION_HELP("This computer's time zone and daylight-saving rules, or the "
                        "dashboard's. Applies at the next restart."),
         CT_OPTION_LEGACY_VALUE(0)),
-    CT_CORE_OPTION_CHOICE("xbox_eeprom_audio", "EEPROM audio mode", 0, eeprom_audio_choices,
+    CT_CORE_OPTION_CHOICE("xbox_av_pack", "AV pack", 0, av_pack_choices,
         CT_OPTION_CATEGORY("Advanced"),
-        CT_OPTION_HELP("Overrides the console's EEPROM audio flag (Surround vs. Stereo). Normally managed "
-                       "automatically by your Audio settings. Applies on next game start.")),
-    CT_CORE_OPTION_CHOICE("xbox_av_pack", "AV pack", 2, av_pack_choices,
-        CT_OPTION_CATEGORY("Advanced"),
-        CT_OPTION_HELP("The AV cable reported to games. HDTV (default) enables digital surround and HD video "
-                       "modes. Applies on next game start."),
+        CT_OPTION_HELP("The AV cable the console has. Digital audio needs the Advanced or HDTV pack, 480p "
+                       "and HD modes the HDTV pack. Applies at the next restart."),
         CT_OPTION_LEGACY_VALUE(0)));
 MODES(CT_CORE_MODE("xbox.lle", "Xbox", jsm::systems::XBOX, "xbox.console",
     CT_MODE_CONFIGURATION(configuration), CT_MODE_OPTIONS(options), CT_MODE_FIRMWARE(firmware),

@@ -592,6 +592,7 @@ void core::install_builtin_ep_rom() {
         apu.ep.program[0x0180u + i] = APU::SYMPHONY_EP_SEG2[i] & 0x00ffffffu;
     ++apu.ep.program_revision;
     if (apu.ep.jit) apu.ep.jit_program_changed(~0u);
+    builtin_ep = true;
 }
 
 bool core::bootstrap_apu() {
@@ -601,7 +602,7 @@ bool core::bootstrap_apu() {
         if (!dsp->cpu.bootstrap_pending) continue;
         scratch_reader reader{*this, *dsp};
         if (!dsp->bootstrap(&reader, read_scratch)) return false;
-        if (dsp == &apu.ep && !has_external_ep_rom) install_builtin_ep_rom();
+        if (dsp == &apu.ep && !has_external_ep_rom && builtin_ep_request.load(std::memory_order_relaxed)) install_builtin_ep_rom();
         dsp->cpu.observed_ticks = dsp->cpu.booted_at = now;
     }
     if (on_apu_thread()) return true;

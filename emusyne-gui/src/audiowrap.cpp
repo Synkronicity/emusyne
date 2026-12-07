@@ -344,7 +344,7 @@ static u32 pop_stereo(audio_stream &s, f32 *out, u32 want)
         s.binaural.process(s.wide.data(), out, got);
         return got;
     }
-    for (u32 k = 0; k < got; k++) audio_frame_to_stereo(s.wide.data() + k * channels, channels, out[k * 2], out[k * 2 + 1]);
+    for (u32 k = 0; k < got; k++) audio_frame_to_stereo_limited(s.wide.data() + k * channels, channels, out[k * 2], out[k * 2 + 1]);
     return got;
 }
 
@@ -370,7 +370,7 @@ static size_t stream_rsin_cb(void *ud, cc_s16l *buf, size_t frames)
 #endif
         }
         for (u32 i = 0; i < got * ch; i++)
-            buf[done * ch + i] = static_cast<cc_s16l>(audio_soft_limit_c1(tmp[i]) * 32767.0f);
+            buf[done * ch + i] = static_cast<cc_s16l>(std::clamp(tmp[i], -1.0f, 1.0f) * 32767.0f);
         done += got;
         d->seg_in_remaining -= got;
         if (got < want) break; // ring empty
@@ -624,7 +624,7 @@ static void data_callback(ma_device *device, void *output,
         i16 *dst = out + static_cast<size_t>(offset) * stride;
         const u32 samples = chunk * stride;
         for (u32 i = 0; i < samples; i++)
-            dst[i] = static_cast<i16>(audio_soft_limit_c1(g_accum[i]) * 32767.0f);
+            dst[i] = static_cast<i16>(std::clamp(g_accum[i], -1.0f, 1.0f) * 32767.0f);
         offset += chunk;
     }
 

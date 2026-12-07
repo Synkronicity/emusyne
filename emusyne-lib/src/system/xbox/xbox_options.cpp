@@ -22,15 +22,16 @@ void core::option_changed(const char *key, i32 value) {
     }
     if (!std::strcmp(key, "xbox_cpu_cycles") && value >= 0 && value <= 1)
         cpu_cycles_request.store(value, std::memory_order_release);
-    if (!std::strcmp(key, "xbox_dsp_emulation") && value >= -1 && value <= 1) {
-#if defined(__ANDROID__)
-        const bool off = value <= 0;
-#else
-        const bool off = value == -1 ? WorkPool::physical_cores() <= 2 : value == 0;
-#endif
+    if (!std::strcmp(key, "xbox_dsp_emulation") && value >= -1 && value <= 2) {
+        // -1 Automatic: On, or Symphony with two cores or fewer (the frontend sends its own choice).
+        if (value == -1) value = WorkPool::physical_cores() <= 2 ? 2 : 1;
+        const bool off = value != 1;
+        symphony_reverb.store(value == 2, std::memory_order_relaxed);
         dsp_off_request.store(off, std::memory_order_relaxed);
         if (before_first_frame()) dsps_off = off;
     }
+    if (!std::strcmp(key, "xbox_symphony_ep") && (value == 0 || value == 1))
+        builtin_ep_request.store(value == 1, std::memory_order_relaxed);
     if (!std::strcmp(key, "xbox_network") && value >= 0 && value <= 2)
         network_request.store(value, std::memory_order_release);
     if (!std::strcmp(key, "xbox_drive_timing") && value >= 0 && value <= 2) {
@@ -47,7 +48,8 @@ void core::option_changed(const char *key, i32 value) {
     static constexpr struct { const char *key; i32 console_settings::*field; i32 last; } settings[] = {
         {"xbox_video_mode", &console_settings::video_mode, 4},
         {"xbox_hd_modes", &console_settings::hd_modes, 4},
-        {"xbox_eeprom_audio", &console_settings::eeprom_audio, 1},
+        {"xbox_audio_mode", &console_settings::audio_mode, 3},
+        {"xbox_digital_audio", &console_settings::digital_audio, 3},
         {"xbox_time_zone", &console_settings::time_zone, 1},
         {"xbox_region", &console_settings::region, 4}};
     bool console_setting = false;
@@ -56,10 +58,6 @@ void core::option_changed(const char *key, i32 value) {
             console_options.*setting.field = value;
             console_setting = true;
         }
-    if (!std::strcmp(key, "xbox_sensaura_xtc") && (value == 0 || value == 1)) {
-        console_options.eeprom_audio = value;
-        console_setting = true;
-    }
     if (!std::strcmp(key, "xbox_av_pack") && value >= 0 && value <= 2) {
         static constexpr u8 packs[3]{6, 4, 1};
         av_pack = packs[value];

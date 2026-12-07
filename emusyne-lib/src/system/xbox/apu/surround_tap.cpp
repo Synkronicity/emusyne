@@ -34,7 +34,7 @@ void surround_node(void *opaque, u32 control, u32 base, u32 size, u32 count, u32
 // y = b0 x + b1 x1 + b2 x2 - a1 y1 - a2 y2.
 void encoder_input_filters(core &board, std::array<f32, 32 * 6> &frames) {
     const auto &ep = board.apu.ep;
-    if (ep.x[0xbc0] != 0x18) return;
+    if (!ep.has_y_rom() || ep.x[0xbc0] != 0x18) return;
     const auto run = [&](u32 channel, u32 rom, u32 sections) {
         std::array<f64, 32> v;
         for (u32 k = 0; k < 32; ++k) v[k] = frames[k * 6 + channel];
@@ -53,35 +53,8 @@ void encoder_input_filters(core &board, std::array<f32, 32 * 6> &frames) {
         }
         for (u32 k = 0; k < 32; ++k) frames[k * 6 + channel] = static_cast<f32>(v[k]);
     };
-    if (ep.x[0xbca] & 1) {
-        if (ep.has_y_rom()) {
-            run(5, 0x800, 4);
-        } else {
-            struct sos_section { f64 b0, b1, b2, a1, a2; };
-            static constexpr std::array<sos_section, 4> lfe_butterworth_120hz{{
-                {6.149531626834221e-05, 0.00012299063253668442, 6.149531626834221e-05, -1.9936440506040929, 0.99389003186916625},
-                {6.1150131450622084e-05, 0.00012230026290124417, 6.1150131450622084e-05, -1.9824533502391473, 0.98269795076494981},
-                {6.0888545207621553e-05, 0.00012177709041524311, 6.0888545207621553e-05, -1.973972869306222, 0.97421642348705262},
-                {6.0747906948168462e-05, 0.00012149581389633692, 6.0747906948168462e-05, -1.9694134549270443, 0.96965644655483685},
-            }};
-            std::array<f64, 32> v;
-            for (u32 k = 0; k < 32; ++k) v[k] = frames[k * 6 + 5];
-            for (u32 s = 0; s < 4; ++s) {
-                const auto &[b0, b1, b2, a1, a2] = lfe_butterworth_120hz[s];
-                auto &[x1, x2, y1, y2] = board.apu_host.surround.filter[5][s];
-                for (f64 &x : v) {
-                    const f64 y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
-                    x2 = x1;
-                    x1 = x;
-                    y2 = y1;
-                    y1 = y;
-                    x = y;
-                }
-            }
-            for (u32 k = 0; k < 32; ++k) frames[k * 6 + 5] = static_cast<f32>(v[k]);
-        }
-    }
-    if (ep.has_y_rom() && (ep.x[0xbc9] & 1)) {
+    if (ep.x[0xbca] & 1) run(5, 0x800, 4);
+    if (ep.x[0xbc9] & 1) {
         const u32 n = std::min(ep.x[0xbc8] & 15, 9u);
         if (n < 7) report_unmodelled("Xbox APU", "Dolby Digital encoder bandwidth lowpass below class 7 (read below Y:814)", n);
         else for (u32 c = 0; c < 5; ++c) run(c, 0x814 + 15 * (n - 7), 3);
@@ -94,7 +67,9 @@ void surround_chain_end(void *opaque) {
     auto &tap = board.apu_host.surround;
     const u32 nodes = tap.nodes;
     tap.nodes = 0;
-    if (nodes == 2 && !board.has_external_ep_rom && board.audio_ring && board.audio_ring->channels == 2) {
+    // A stereo host plays the EP's own analog output unless Symphony's EP program replaced it.
+    if (board.audio_ring && board.audio_ring->channels == 2 && !board.builtin_ep) return;
+    if (nodes == 2 && board.builtin_ep && board.audio_ring && board.audio_ring->channels == 2) {
         const u32 first = std::min(tap.base[0], tap.base[1]);
         std::array<i32, 2> slot{-1, -1};
         for (u32 node = 0; node < 2; ++node) {
@@ -186,7 +161,7 @@ void surround_chain_end(void *opaque) {
     }
     std::array<f32, 32 * 2> stereo;
     for (u32 k = 0; k < 32; ++k)
-        audio_frame_to_stereo(&frames[k * 6], 6, stereo[k * 2], stereo[k * 2 + 1]);
+        audio_frame_to_stereo_limited(&frames[k * 6], 6, stereo[k * 2], stereo[k * 2 + 1]);
     board.audio_ring->push_frames(stereo.data(), 32);
 }
 }
@@ -281,7 +256,7 @@ void core::watch_voice_mix(u64 frame, bool mixed, bool rendering) {
 void core::attach_surround_tap() {
     dsp_join();
     apu_host.surround = {};
-    if (audio_ring && (audio_ring->channels == 6 || audio_ring->channels == 2))
+    if (audio_ring && (audio_ring->channels == 6 || (audio_ring->channels == 2 && builtin_ep_request.load(std::memory_order_relaxed))))
         apu.gp.observer = {this, surround_node, surround_chain_end};
     else apu.gp.observer = {};
 }

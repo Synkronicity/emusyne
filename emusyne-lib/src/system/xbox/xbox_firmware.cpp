@@ -56,8 +56,6 @@ void core::load_BIOS(multi_file_set &files) {
             return;
         }
         has_external_ep_rom = true;
-    } else {
-        install_builtin_ep_rom();
     }
     // The EP's Y ROM: the Dolby Digital encoder's tables, from ATSC A/52.
     apu.ep.load_computed_y_rom();

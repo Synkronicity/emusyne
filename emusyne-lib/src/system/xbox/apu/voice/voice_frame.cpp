@@ -326,7 +326,7 @@ void core::mix_without_dsps(bool rendered) {
         return static_cast<f32>(static_cast<i32>(apu.voice_output[b * 32 + k] << 8) >> 8) * (1.0f / 8388608.0f);
     };
     std::array<f32, 32> wet_fl{}, wet_fr{}, wet_rl{}, wet_rr{};
-    if (rendered) freeverb.process_frame(apu.voice_output, wet_fl, wet_fr, wet_rl, wet_rr);
+    if (rendered && symphony_reverb.load(std::memory_order_relaxed)) freeverb.process_frame(apu.voice_output, wet_fl, wet_fr, wet_rl, wet_rr);
     constexpr f32 minus3 = 0.70710678f;
     if (audio_ring->channels == 6) {
         std::array<f32, 32 * 6> frames;

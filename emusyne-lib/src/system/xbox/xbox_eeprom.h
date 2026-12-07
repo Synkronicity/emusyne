@@ -29,7 +29,8 @@ std::array<u8, 256> default_eeprom();
 struct console_settings {
     i32 video_mode{}; // 1 normal, 2 letterbox, 3 widescreen
     i32 hd_modes{}; // 1 none, 2 480p, 3 480p and 720p, 4 480p, 720p and 1080i
-    i32 eeprom_audio{}; // 0 Surround (Dolby Digital + Dolby Surround), 1 Stereo (XC_AUDIO_FLAGS_STEREO)
+    i32 audio_mode{}; // 1 stereo, 2 mono, 3 Dolby Surround
+    i32 digital_audio{}; // 1 off, 2 Dolby Digital, 3 Dolby Digital and DTS
     i32 time_zone{};
     i32 region{}; // 1 North America (NTSC-M), 2 Japan (NTSC-J), 3 Europe (PAL-I, 60 Hz allowed)
 };

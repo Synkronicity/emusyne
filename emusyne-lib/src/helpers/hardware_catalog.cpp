@@ -841,10 +841,7 @@ bool core_mode_offered(const core_mode_description &mode, bool opted_in) {
 
 std::string_view deprecated_core_option_replacement(std::string_view key) {
     if (key == "xbox_audio_dsp") return "xbox_dsp_emulation";
-    if (key == "audio_headphones") return "audio_endpoint";
     if (key == "spatial_audio") return "headphones_spatial";
-    if (key == "xbox_audio_mode") return "xbox_eeprom_audio";
-    if (key == "xbox_digital_audio") return "speakers_layout";
     return {};
 }
 
@@ -861,9 +858,7 @@ bool core_option_replace_deprecated(std::string &key, i32 &value, bool numeric, 
         return true;
     }
     if (numeric) {
-        if (deprecated == "audio_headphones") value = value == 1 ? 1 : 0;
-        else if (deprecated == "spatial_audio") value = value == 0 ? 1 : 0;
-        else value = 0;
+        if (deprecated == "spatial_audio") value = value == 0 ? 1 : 0;
     }
     std::fprintf(stderr, "[options] %s (%s) is deprecated; taken as %s=%d\n",
                  deprecated.c_str(), where, key.c_str(), value);
