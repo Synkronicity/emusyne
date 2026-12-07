@@ -512,6 +512,21 @@ template<bool SF, cond_mode COND, bool LK> PPC_CI_CC void h_bcctr(CI_ARGS) {
     CI_DISPATCH(taken ? target : c[1].p.jump.next, SF);
 }
 
+// hostcall: the machine's call from the block (run_host_call, as the x86 tiers' 0F FF), then on to
+// the pc it set, as bclr goes on to LR (its upper word checked in 64-bit mode). Where the machine
+// has no such call, the interpreter runs it (and stops). The call's cycles come off the budget, as
+// the instructions it stands for would have. The extension cell: the word and its address.
+template<bool SF> PPC_CI_CC void h_hostcall(CI_ARGS) {
+    u64 cycles;
+    if (!run_host_call(*cpu, c[1].p.jump.target, c[1].p.jump.next, cycles)) [[unlikely]] {
+        rs->at = c;
+        rs->exit = exit_kind::interp;
+        return;
+    }
+    rs->budget -= static_cast<i64>(cycles); // the run loop counts it as run
+    CI_DISPATCH(cpu->regs.pc, SF);
+}
+
 // ---- The miss record: what an empty slot holds ----
 
 const cell miss_cell{&h_miss, {}};
@@ -689,6 +704,14 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false) {
     };
     const auto next_address = [&](u64 ea) { return sf ? ea : (ea & 0xffffffffull); };
 
+    if (name == "hostcall") {
+        c.fn = sf ? &h_hostcall<true> : &h_hostcall<false>;
+        out.extension.p.jump.target = op;
+        out.extension.p.jump.next = static_cast<u32>(cia);
+        out.uses_extension = true;
+        out.terminator = true;
+        return true;
+    }
     if (name == "addi" || name == "addis") {
         r3(f_rd(op), f_ra(op), 0);
         c.p.r.imm = name == "addi" ? f_simm(op) : static_cast<i32>(static_cast<u32>(f_simm(op)) << 16);
@@ -1536,6 +1559,7 @@ jit::trace engine::build_trace(core &c, const block &b) {
                 }
                 if (xo == 528) break; // bcctr
             }
+            if (word >> 26 == HOST_CALL >> 26) break; // hostcall: on where the machine's call sets the pc
             cia = wrap(cia + 4);
             at += 4;
             if (!(at & 0xfff)) {

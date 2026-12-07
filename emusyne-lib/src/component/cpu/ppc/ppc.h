@@ -100,6 +100,7 @@ enum class form : u8 {
     v128_sh,        // vD, vA, vB, SH (VX128_5)
     v128_permwi,    // vD, vB, PERM (VX128_P)
     v128_imm_z,     // vD, vB, IMM, z (VX128_4)
+    host_call,      // N (the emulator's own: HOST_CALL)
 };
 
 struct op_entry {
@@ -113,6 +114,12 @@ struct op_entry {
 const op_entry *decode(u32 op);
 // One instruction as text: its mnemonic and operands, or ".long 0x..." for an unknown word.
 void disassemble(u32 op, u64 pc, char *out, size_t out_size);
+// hostcall (HOST_CALL) at cia, as the cached interpreter and native code run it, from the block
+// (the x86 tiers' 0F FF, h_hypercall): the machine's call (bus::host_call) with the PC past it.
+// True where the machine ran it: the PC is where it goes on. False where the machine has no such
+// call: the PC is cia again, for the interpreter, which stops there. `cycles`: the call's charge
+// beyond its own instruction (bus::host_call), for the tier to take off its budget.
+bool run_host_call(struct core &c, u32 op, u64 cia, u64 &cycles);
 
 // What made translations stop holding, for whoever caches them (the shared host memory layer, in
 // time): a TLB entry replaced or invalidated (its VSID and its range of segment offsets), a
@@ -154,6 +161,12 @@ struct bus {
     // (stored says whether the store happened); false sends it down the read, compare and write.
     // Optional.
     bool (*store_conditional)(void *ctx, core &who, u64 ea, u32 size, u64 expected, u64 value, bool &stored){};
+    // hostcall N (HOST_CALL): the machine runs call N for thread `who`, whose PC is past the
+    // instruction, and sets where it goes on; `cycles` what the guest's own code would have taken
+    // beyond this one instruction (one cycle an instruction, as the core counts), which the tiers
+    // charge as if run. False where the machine has no call N: the word is an unknown instruction.
+    // Optional.
+    bool (*host_call)(void *ctx, core &who, u32 n, u64 &cycles){};
 };
 
 // The Cell-family PPE's TLB, which the Xenon shares: 256 congruence classes of 4 ways, loaded by
@@ -216,6 +229,10 @@ static constexpr u32 XER_CA = 0x20000000u;
 // Falcon or Jasper, up to 0x710800 (Vejle) a Trinity or Corona. 0x710700 is Xenia's default, a
 // slim's CPU.
 static constexpr u32 XENON_DD3_PVR = 0x00710300u;
+// The emulator's own instruction, hostcall N: primary opcode 1, which neither the architecture nor
+// the Xenon defines, with N in the low 26 bits. A machine puts it in guest code to run something
+// there natively (bus::host_call); no guest code has it.
+static constexpr u32 HOST_CALL = 1u << 26;
 
 // A vector register: four words, element 0 (the most significant, at the lowest address) first,
 // each as its own value (ppc_vmx.cpp reads bytes and halfwords out of them).
@@ -347,6 +364,9 @@ struct core {
 
     // Instructions run since reset: one cycle each until there is a timing model.
     u64 cycles{};
+    // A host call's cycles beyond its own instruction (bus::host_call), which run() counts after it
+    // as instructions retired.
+    u64 charge{};
     // Instructions to print as they run (a count), for following a boot, from this thread's
     // trace_from'th instruction on.
     u64 trace{}, trace_from{};

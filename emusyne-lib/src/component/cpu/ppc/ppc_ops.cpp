@@ -639,6 +639,14 @@ void op_sc(core &c, u32 op) {
     if (lev == 1) c.regs.msr = (c.regs.msr | MSR_HV) & ~MSR_LE;
 }
 
+// hostcall N (HOST_CALL): the machine's own call, placed in guest code by the machine. The cached
+// tiers run it from the block (run_host_call); here where they leave it to the interpreter.
+void op_hostcall(core &c, u32 op) {
+    u64 cycles = 0;
+    if (c.mem.host_call && c.mem.host_call(c.mem.ctx, c, op & 0x03ffffffu, cycles)) c.charge += cycles;
+    else c.stop("unknown instruction %08x at %016llx (a host call the machine has none for)", op, static_cast<unsigned long long>(c.cia));
+}
+
 // ---- Storage management ----
 
 // tlbie and tlbiel: L (bit 10) says RB names a large page.
@@ -940,6 +948,7 @@ constexpr op_entry table[] = {
     {M_PRIMARY, P(3), "twi", form::trap_imm, op_twi},
     {M_X, X(31, 68), "td", form::trap_reg, op_td},
     {M_PRIMARY, P(2), "tdi", form::trap_imm, op_tdi},
+    {M_PRIMARY, HOST_CALL, "hostcall", form::host_call, op_hostcall},
 };
 
 // Decode looks up the primary opcode, then the low eleven bits (the extended opcode and Rc); each
@@ -965,6 +974,15 @@ const lookup_t &lookup() {
 }
 
 } // namespace
+
+bool run_host_call(core &c, u32 op, u64 cia, u64 &cycles) {
+    c.cia = cia;
+    c.regs.pc = c.next_address(cia + 4);
+    cycles = 0;
+    if (c.mem.host_call && c.mem.host_call(c.mem.ctx, c, op & 0x03ffffffu, cycles)) return true;
+    c.regs.pc = cia;
+    return false;
+}
 
 const op_entry *decode(u32 op) {
     for (const op_entry *e : lookup().cells[op >> 26][op & 0x7ff])

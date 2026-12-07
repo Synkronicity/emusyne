@@ -97,6 +97,7 @@ core::core() {
         c.mem.store_conditional = [](void *ctx, PPC::core &who, u64 ea, u32 size, u64 expected, u64 value, bool &stored) {
             return static_cast<core *>(ctx)->store_conditional(who, ea, size, expected, value, stored);
         };
+        c.mem.host_call = [](void *ctx, PPC::core &who, u32 n, u64 &cycles) { return static_cast<core *>(ctx)->run_host_call(who, n, cycles); };
         c.shared = &cores[t / 2];
         c.second_thread = t & 1;
         c.own_time = false;
@@ -314,6 +315,8 @@ void core::reset() {
     }
     census.clear();
     guest_patched = 0;
+    host_calls_off = test_env("XBOX360_HOST_CALLS") && !std::strcmp(test_env("XBOX360_HOST_CALLS"), "0");
+    host_calls_verify = test_env("XBOX360_HOST_CALLS") && !std::strcmp(test_env("XBOX360_HOST_CALLS"), "verify");
     pc_sample_from = test_env("XBOX360_PC_SAMPLE") ? std::strtoull(test_env("XBOX360_PC_SAMPLE"), nullptr, 0) : 0;
     stop_at = test_env("XBOX360_STOP_AT") ? std::strtoull(test_env("XBOX360_STOP_AT"), nullptr, 0) : 0;
     // XBOX360_NO_PARK=1: threads in the idle loop spin through their slices, as before parking.
@@ -1041,6 +1044,7 @@ void core::free_stop() {
                      static_cast<double>(perf_run_ticks[t].load()) / static_cast<double>(host_clock.counter_hz),
                      static_cast<unsigned long long>(park_stats[t].ran), static_cast<unsigned long long>(park_stats[t].parked));
     if (ci_enabled) ci.print_stats();
+    print_host_calls();
 }
 
 // The blocks the cached interpreter dropped are freed once every thread inside a block when they
@@ -1966,6 +1970,7 @@ void core::report_stop() {
     stop_reported = true;
     if (!census.empty()) print_census();
     if (ci_enabled) ci.print_stats();
+    print_host_calls();
     const auto &r = cpu().regs;
     std::fprintf(stderr, "[xbox360] thread %u stopped after %llu of its instructions (%llu cycles in all): %s\n", r.pir,
                  static_cast<unsigned long long>(cpu().cycles), static_cast<unsigned long long>(machine_cycles),
@@ -2101,6 +2106,8 @@ void core::apply_guest_patches() {
     for (size_t n = 0; n < list.size(); ++n) {
         if (guest_patched >> n & 1) continue;
         const guest_patch &p = list[n];
+        if (host_calls_off && std::any_of(p.write.begin(), p.write.end(), [](const auto &w) { return (w.second >> 26) == (PPC::HOST_CALL >> 26); }))
+            continue;
         bool holds = true;
         for (const auto &[at, value] : p.expect) holds = holds && word(at) == value;
         if (!holds) continue;
@@ -2118,6 +2125,138 @@ void core::apply_guest_patches() {
         guest_patched |= u64{1} << n;
         report_unmodelled(p.component, p.report);
     }
+}
+
+bool core::ram_span(u64 ea, u64 bytes, access a, std::pair<u64, u64> avoid) {
+    while (bytes) {
+        const translation t = translate(ea, a);
+        if (t.what != translation::kind::ram || !t.page_bytes) return false;
+        const u64 take = std::min(bytes, t.page_bytes - (ea & (t.page_bytes - 1)));
+        if (t.physical + take > RAM_SIZE) return false;
+        if (avoid.second && t.physical < avoid.first + avoid.second && avoid.first < t.physical + take) return false;
+        ea = cpu().next_address(ea + take);
+        bytes -= take;
+    }
+    return true;
+}
+
+namespace {
+// Guest bytes for the native SHA-1, read where they lie: each piece the run of RAM to its page's end.
+// Checked as RAM beforehand (core::ram_span).
+struct guest_bytes final : sha_bytes {
+    core &m;
+    u64 ea;
+    guest_bytes(core &m, u64 ea) : m(m), ea(ea) {}
+    std::span<const u8> piece(u64 offset, u64 most) const override {
+        const u64 at = m.cpu().next_address(ea + offset);
+        const translation t = m.translate(at, access::read);
+        return {m.ram + t.physical, std::min(most, t.page_bytes - (at & (t.page_bytes - 1)))};
+    }
+};
+// The same bytes through the guest's own load path, a byte at a time (XBOX360_HOST_CALLS=verify).
+struct loaded_bytes final : sha_bytes {
+    core &m;
+    u64 ea;
+    mutable u8 bytes[64]{};
+    loaded_bytes(core &m, u64 ea) : m(m), ea(ea) {}
+    std::span<const u8> piece(u64 offset, u64 most) const override {
+        const u64 n = std::min<u64>(most, sizeof bytes);
+        for (u64 i = 0; i < n; ++i) bytes[i] = static_cast<u8>(m.read(m.cpu().next_address(ea + offset + i), 1));
+        return {bytes, n};
+    }
+};
+} // namespace
+
+// The hypervisor's SHA-1 (xbox360_patches.h): its state and bytes read through the thread's own
+// translation (its keyed and real-mode views), in place; the state copied out and back (it may lie
+// across two pages). Where any of it is not RAM, or the bytes overlap the state, the displaced mflr
+// r12 runs and the guest's own code goes on.
+bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
+    const auto call = static_cast<native_call>(n);
+    if (call != native_call::sha_update && call != native_call::sha_transform) return false;
+    const u64 state_ea = c.regs.gpr[3], data_ea = c.regs.gpr[4];
+    const bool update = call == native_call::sha_update;
+    const u32 state_bytes = update ? SHA_STATE_BYTES : 20, data_bytes = update ? static_cast<u32>(c.regs.gpr[5]) : 64;
+    // The state's RAM: one run, or two across a page's end.
+    std::pair<u64, u64> state_run[2]{};
+    bool usable = ram && &cpu() == &c;
+    if (usable) {
+        u64 at = state_ea, left = state_bytes;
+        for (u32 k = 0; k < 2 && left; ++k) {
+            const translation t = translate(at, access::write);
+            if (t.what != translation::kind::ram || !t.page_bytes) break;
+            const u64 take = std::min(left, t.page_bytes - (at & (t.page_bytes - 1)));
+            if (t.physical + take > RAM_SIZE) break;
+            state_run[k] = {t.physical, take};
+            at = c.next_address(at + take);
+            left -= take;
+        }
+        usable = !left && ram_span(data_ea, data_bytes, access::read, state_run[0]) &&
+                 (!state_run[1].second || ram_span(data_ea, data_bytes, access::read, state_run[1]));
+    }
+    if (!usable) {
+        // The first few said in full: which part was not RAM, or the overlap.
+        if (const u64 k = host_call_fallbacks.fetch_add(1, std::memory_order_relaxed); k < 8) {
+            const translation ts = translate(state_ea, access::write), td = translate(data_ea, access::read);
+            char why[256];
+            std::snprintf(why, sizeof why,
+                          "a SHA-1 host call the hypervisor's own code ran: state %016llx (%s %llx), %u bytes at %016llx "
+                          "(%s %llx)%s",
+                          static_cast<unsigned long long>(state_ea), ts.what == translation::kind::ram ? "RAM" : "not RAM",
+                          static_cast<unsigned long long>(ts.physical), data_bytes, static_cast<unsigned long long>(data_ea),
+                          td.what == translation::kind::ram ? "RAM" : "not RAM", static_cast<unsigned long long>(td.physical),
+                          ts.what == translation::kind::ram && td.what == translation::kind::ram ? ", overlapping or crossing out of RAM" : "");
+            report_unmodelled("xbox360 hypervisor", why);
+        }
+        PPC::decode(HOST_CALL_DISPLACED)->exec(c, HOST_CALL_DISPLACED);
+        cycles = 0;
+        return true;
+    }
+    u8 state[SHA_STATE_BYTES];
+    std::memcpy(state, ram + state_run[0].first, state_run[0].second);
+    std::memcpy(state + state_run[0].second, ram + state_run[1].first, state_run[1].second);
+    const guest_bytes data(*this, data_ea);
+    if (update) {
+        cycles = xecrypt_sha_update_cycles(u32{state[0]} << 24 | u32{state[1]} << 16 | u32{state[2]} << 8 | state[3], data_bytes, data_ea) - 1;
+        u8 check[SHA_STATE_BYTES];
+        if (host_calls_verify) std::memcpy(check, state, sizeof check);
+        xecrypt_sha_update(state, data, data_bytes, data_ea);
+        if (host_calls_verify) {
+            xecrypt_sha_update(check, loaded_bytes(*this, data_ea), data_bytes, data_ea);
+            if (std::memcmp(check, state, sizeof check) != 0) {
+                char why[200];
+                std::snprintf(why, sizeof why, "a native SHA-1 update differs from its bytes read by the guest's loads: state %016llx, %u bytes at %016llx",
+                              static_cast<unsigned long long>(state_ea), data_bytes, static_cast<unsigned long long>(data_ea));
+                report_unmodelled("xbox360 hypervisor", why);
+                std::fprintf(stderr, "[xbox360] %s\n", why);
+            }
+        }
+        host_sha_updates.fetch_add(1, std::memory_order_relaxed);
+        host_sha_bytes.fetch_add(data_bytes, std::memory_order_relaxed);
+    } else {
+        u8 block[64];
+        std::span<const u8> p = data.piece(0, 64);
+        if (p.size() < 64) {
+            std::memcpy(block, p.data(), p.size());
+            const std::span<const u8> rest = data.piece(p.size(), 64 - p.size());
+            std::memcpy(block + p.size(), rest.data(), rest.size());
+            p = {block, 64};
+        }
+        cycles = xecrypt_sha_transform_cycles() - 1;
+        xecrypt_sha_transform(state, p.data());
+        host_sha_transforms.fetch_add(1, std::memory_order_relaxed);
+    }
+    std::memcpy(ram + state_run[0].first, state, state_run[0].second);
+    std::memcpy(ram + state_run[1].first, state + state_run[0].second, state_run[1].second);
+    c.regs.pc = c.next_address(c.regs.lr & ~3ull);
+    return true;
+}
+
+void core::print_host_calls() const {
+    if (!host_sha_updates && !host_sha_transforms && !host_call_fallbacks) return;
+    std::fprintf(stderr, "[xbox360] host calls: SHA-1 %llu updates of %.1f MB, %llu blocks; %llu left to the guest's code\n",
+                 static_cast<unsigned long long>(host_sha_updates.load()), static_cast<double>(host_sha_bytes.load()) / 1e6,
+                 static_cast<unsigned long long>(host_sha_transforms.load()), static_cast<unsigned long long>(host_call_fallbacks.load()));
 }
 
 // The graphics interrupt (the display's vertical blank): the Xenos bridge's graphics routing

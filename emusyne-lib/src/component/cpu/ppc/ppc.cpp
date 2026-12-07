@@ -164,6 +164,18 @@ u64 core::run(u64 budget) {
         }
         ++done;
         ++cycles;
+        if (charge) [[unlikely]] {
+            // A host call's cycles (op_hostcall), as the instructions its guest code would have run.
+            const u64 before = cycles;
+            done += charge;
+            cycles += charge;
+            charge = 0;
+            if (own_time)
+                if (const u64 ticks = (cycles >> 6) - (before >> 6)) {
+                    shared->tick(ticks);
+                    tick(ticks);
+                }
+        }
         if (ee_check) [[unlikely]] {
             ee_check = false;
             if (mem.external_check) mem.external_check(mem.ctx, *this);

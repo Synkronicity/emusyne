@@ -7,9 +7,11 @@
 // keep the same list (X360_BRINGUP.md, "Guest patches").
 //
 // Applied once a millisecond (core::apply_guest_patches), in this order, each once.
+#include <span>
 #include <utility>
 #include <vector>
 
+#include "component/cpu/ppc/ppc.h"
 #include "helpers/int.h"
 
 namespace XBOX360 {
@@ -26,5 +28,46 @@ struct guest_patch {
 };
 
 const std::vector<guest_patch> &guest_patches();
+
+// The emulator's own calls in guest code (PPC::HOST_CALL): a guest patch puts `hostcall n` over a
+// function's first instruction, and the machine runs the function natively (core::run_host_call),
+// returning to its caller. Not a change in what the guest computes: each gives every byte the
+// guest's own code would leave (its stack below r1 and its volatile registers aside), only
+// faster. Each displaces an `mflr r12` (HOST_CALL_DISPLACED); where the machine cannot run the
+// call (its bytes not all RAM), that instruction runs and the guest's own code goes on.
+enum class native_call : u32 {
+    none,
+    // The hypervisor's XeCryptShaUpdate(state, bytes, count) and its block transform (h, block).
+    // Its hashes of images and their pages ran single-stepped (its keyed addresses leave the
+    // cached interpreter): ~10 s of a game's launch.
+    sha_update,
+    sha_transform,
+};
+constexpr u32 HOST_CALL_DISPLACED = 0x7d8802a6; // mflr r12
+constexpr u32 native_call_word(native_call n) { return PPC::HOST_CALL | static_cast<u32>(n); }
+
+// XeCryptSha's state as the hypervisors keep it, big-endian words: the bytes hashed so far (their
+// low 32 bits) at +0, SHA-1's five words at +4, the block being filled at +0x18.
+constexpr u32 SHA_STATE_BYTES = 0x58;
+// The bytes an update hashes, wherever they lie (the guest's pages, in pieces).
+struct sha_bytes {
+    // The contiguous bytes from `offset` on, at most `most` of them (at least one).
+    virtual std::span<const u8> piece(u64 offset, u64 most) const = 0;
+};
+// XeCryptShaUpdate on that state as the hypervisors' own code does it (1888's 0xCDA0, 17559's
+// 0x22BD0), the block buffer's bytes included: a partial block is filled first; whole blocks are
+// hashed where they are when the guest's address of them is a multiple of 4, else each copied into
+// the buffer first (the last stays there); what is left is copied in after the partial block's
+// bytes. `data_ea`: the guest's address of the bytes.
+void xecrypt_sha_update(u8 *state, const sha_bytes &data, u32 bytes, u64 data_ea);
+void xecrypt_sha_update(u8 *state, const u8 *data, u32 bytes, u64 data_ea);
+// The block transform (1888's 0xC908, 17559's 0x22738): SHA-1's five words at h (big-endian)
+// with one 64-byte block compressed into them.
+void xecrypt_sha_transform(u8 *h, const u8 *block);
+// What the hypervisors' own code takes, in instructions (the core's cycles), its call included: an
+// update of `bytes` onto a state that had hashed `count` (the guest's address of the bytes
+// `data_ea`), and a transform. Measured on the interpreter (x360-sha-hook-tests prints them).
+[[nodiscard]] u64 xecrypt_sha_update_cycles(u32 count, u32 bytes, u64 data_ea);
+[[nodiscard]] u64 xecrypt_sha_transform_cycles();
 
 } // namespace XBOX360

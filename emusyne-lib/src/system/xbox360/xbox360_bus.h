@@ -551,6 +551,21 @@ struct core final : jsm_system {
     // per patch applied.
     void apply_guest_patches();
     u64 guest_patched{};
+    // XBOX360_HOST_CALLS=0: the patches that put host calls in guest code are not applied (the
+    // guest's own code runs them), to measure them against. =verify: each SHA-1 update's result is
+    // checked against the same update over its bytes read one at a time through the guest's own
+    // load path (slow: to look for a host call reading guest memory wrongly).
+    bool host_calls_off{}, host_calls_verify{};
+    // hostcall n (xbox360_patches.h's native_call) on thread c, whose PC is past it: the call run
+    // natively, the PC set to its return, `cycles` the guest code's (the cycle model); false where
+    // there is no call n. Allocates nothing: native code calls it, at EL1 too.
+    bool run_host_call(PPC::core &c, u32 n, u64 &cycles);
+    // The RAM under the guest bytes [ea, ea + bytes) through the running thread's translation, its
+    // first page's run in `first`: false where any of it is not RAM. `avoid`: a RAM range none of it
+    // may overlap (none where its size is 0).
+    bool ram_span(u64 ea, u64 bytes, access a, std::pair<u64, u64> avoid = {});
+    std::atomic<u64> host_sha_updates{}, host_sha_bytes{}, host_sha_transforms{}, host_call_fallbacks{};
+    void print_host_calls() const;
     // The display's picture at each frame's end: the scan-out's primary surface (GPU::core::scanout)
     // drawn into the output buffer being composed.
     void scan_out();

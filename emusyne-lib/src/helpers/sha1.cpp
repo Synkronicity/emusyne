@@ -2,6 +2,11 @@
 
 #include "sha1.h"
 
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)
+#include <arm_neon.h>
+#define SHA1_ARM 1
+#endif
+
 namespace sha1 {
 
 namespace {
@@ -31,7 +36,55 @@ void compress(u32 (&h)[5], const u8 *block) {
     h[4] += e;
 }
 
+#if SHA1_ARM
+// ARMv8's SHA-1 instructions: four rounds an instruction (sha1c, sha1p, sha1m by the round's
+// function), the next rounds' e from sha1h, the message schedule four words at a time (sha1su0,
+// then sha1su1 with the four words before).
+void compress_arm(u32 (&h)[5], const u8 *blocks, size_t count) {
+    static constexpr u32 K[4] = {0x5a827999, 0x6ed9eba1, 0x8f1bbcdc, 0xca62c1d6};
+    uint32x4_t abcd = vld1q_u32(h);
+    u32 e = h[4];
+    for (; count; --count, blocks += 64) {
+        const uint32x4_t abcd_in = abcd;
+        const u32 e_in = e;
+        uint32x4_t w[4];
+        for (u32 i = 0; i < 4; ++i) w[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blocks + 16 * i)));
+        for (u32 g = 0; g < 20; ++g) {
+            if (g >= 4) w[g & 3] = vsha1su1q_u32(vsha1su0q_u32(w[g & 3], w[(g + 1) & 3], w[(g + 2) & 3]), w[(g + 3) & 3]);
+            const uint32x4_t wk = vaddq_u32(w[g & 3], vdupq_n_u32(K[g / 5]));
+            const u32 e_next = vsha1h_u32(vgetq_lane_u32(abcd, 0));
+            abcd = g < 5 ? vsha1cq_u32(abcd, e, wk) : (g >= 10 && g < 15) ? vsha1mq_u32(abcd, e, wk) : vsha1pq_u32(abcd, e, wk);
+            e = e_next;
+        }
+        abcd = vaddq_u32(abcd, abcd_in);
+        e += e_in;
+    }
+    vst1q_u32(h, abcd);
+    h[4] = e;
+}
+#endif
+
 } // namespace
+
+void compress_blocks_portable(u32 (&h)[5], const u8 *blocks, size_t count) {
+    for (; count; --count, blocks += 64) compress(h, blocks);
+}
+
+void compress_blocks(u32 (&h)[5], const u8 *blocks, size_t count) {
+#if SHA1_ARM
+    compress_arm(h, blocks, count);
+#else
+    compress_blocks_portable(h, blocks, count);
+#endif
+}
+
+bool compress_is_native() {
+#if SHA1_ARM
+    return true;
+#else
+    return false;
+#endif
+}
 
 void context::update(std::span<const u8> bytes) {
     total += bytes.size();
@@ -42,10 +95,12 @@ void context::update(std::span<const u8> bytes) {
         filled += static_cast<u32>(take);
         at = take;
         if (filled < 64) return;
-        compress(h, block);
+        compress_blocks(h, block, 1);
         filled = 0;
     }
-    for (; at + 64 <= bytes.size(); at += 64) compress(h, bytes.data() + at);
+    const size_t whole = (bytes.size() - at) / 64;
+    compress_blocks(h, bytes.data() + at, whole);
+    at += whole * 64;
     std::copy(bytes.begin() + static_cast<std::ptrdiff_t>(at), bytes.end(), block);
     filled = static_cast<u32>(bytes.size() - at);
 }

@@ -121,6 +121,15 @@ bool access_of(std::string_view name, access &k) {
 
 } // namespace
 
+// hostcall from native code (compiler::emit): the machine's call, its cycles off the budget, as the
+// CI's h_hostcall. 1 where it ran (the PC is where it goes on), 0 where the machine has none.
+static u64 host_call_from_native(core *c, u64 op, u64 cia, i64 *budget) {
+    u64 cycles;
+    if (!run_host_call(*c, static_cast<u32>(op), cia, cycles)) return 0;
+    *budget -= static_cast<i64>(cycles);
+    return 1;
+}
+
 bool describe_access(u32 op, access_desc &d) {
     const op_entry *e = PPC::decode(op);
     access k;
@@ -1564,6 +1573,53 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         if (r != result::end_before || fp_name(name)) return r;
         const result v = emit_vmx(op, name, index);
         if (v != result::end_before) return v;
+    }
+    // hostcall (HOST_CALL): the machine's call from native code, as the x86 tiers call h_hypercall
+    // for 0F FF; then on to the pc it set, as bclr goes on to LR. The guest registers to memory
+    // first (the call reads and may write them); its cycles off the budget in the run state. Where
+    // the machine has none, out to the interpreter at it, which stops there.
+    if (name == "hostcall") {
+        if (has_follow) return result::end_before; // the trace builder ends a segment at it
+        write_back();
+        dirty = 0;
+        vr_dirty[0] = vr_dirty[1] = vr_dirty[2] = 0;
+        for (u32 g = 0; g < 32; ++g)
+            if (host[g] != 0xff && host[g] <= 8) {
+                free_regs[free_count++] = host[g];
+                host[g] = 0xff;
+                loaded &= ~(1u << g);
+            }
+        evicted = true;
+        a.sub_imm(SP, SP, 16);
+        a.str_off(30, SP, 0, 8);
+        a.mrs_fpcr(T0);
+        a.str_off(T0, SP, 8, 8);
+        a.and_imm(T1, T0, ~(3ull << 22));
+        a.msr_fpcr(T1);
+        calls.push_back(op);
+        a.mov(0, CPU);
+        a.mov_imm(1, op);
+        a.mov_imm(2, cia);
+        a.add_imm(3, RS, L.rs_budget);
+        a.mov_imm(D0, reinterpret_cast<u64>(&host_call_from_native));
+        if (!free) a.str_off(BUD, RS, L.rs_budget, 8);
+        a.blr(D0);
+        if (!free) a.ldr_off(BUD, RS, L.rs_budget, 8);
+        a.ldr_off(T0, SP, 8, 8);
+        a.msr_fpcr(T0);
+        a.ldr_off(30, SP, 0, 8);
+        a.add_imm(SP, SP, 16);
+        vforget();
+        d1_vbase = false;
+        const u32 ran = a.cbnz(0);
+        refund(index - 1); // the hostcall, for the interpreter
+        a.mov_imm(T0, L.exit_interp);
+        a.str_off(T0, RS, L.rs_exit, 1);
+        leave();
+        a.bind(ran, a.pos());
+        a.ldr_off(D0, CPU, L.pc, 8);
+        dispatch_reg(sf);
+        return result::end_after;
     }
     // Branches end the block.
     if (name == "b" || name == "bc" || name == "bclr" || name == "bcctr") {

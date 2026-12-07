@@ -1,7 +1,9 @@
 // The guest patches (xbox360_patches.h): each with why it is there and what it leaves running.
 #include "xbox360_patches.h"
 
+#include <algorithm>
 #include <array>
+#include <cstring>
 
 #include "helpers/sha1.h"
 
@@ -189,6 +191,28 @@ std::vector<guest_patch> make() {
                     {{0x10c028, NOP}},
                     true});
 
+    // The hypervisors' SHA-1 run natively (the owner's decision, 2026-12-07: a native hash, not the
+    // checks skipped). The hypervisor hashes each image it loads and each page of it, an image's
+    // header for its signature, and keys; it runs at keyed addresses (bits 32-39 set: 17559's at
+    // 0x4_0002_2xxx), which leave the cached interpreter, so all of it ran single-stepped: about
+    // 10 s of a game's launch for its 20 MB. XeCryptShaUpdate and the block transform (which Final
+    // calls) start with `hostcall` (native_call); every byte they leave is the guest's own code's.
+    // 1888's: Init 0xC8C0, the transform 0xC908, Update 0xCDA0, Final 0xCEC0, the one-call XeCryptSha
+    // 0xCF88. 17559's: 0x226F0, 0x22738, 0x22BD0, 0x22CF0, 0x22DB8.
+    {
+        const auto hook = [&](const char *name, const char *report, u32 at, const std::array<u32, 6> &words, native_call n) {
+            list.push_back({name, "xbox360 hypervisor", report, run(at, words), {{at, native_call_word(n)}}, true});
+        };
+        hook("SHA-1 update (1888)", "the hypervisor's XeCryptShaUpdate (1888: 0xCDA0) runs natively", 0xcda0,
+             {HOST_CALL_DISPLACED, 0x48001789, 0xf821ff71, 0x7c7d1b78, 0x7cbf2b78, 0x7c9e2378}, native_call::sha_update);
+        hook("SHA-1 transform (1888)", "the hypervisor's SHA-1 block transform (1888: 0xC908) runs natively", 0xc908,
+             {HOST_CALL_DISPLACED, 0x48001c19, 0xf821fe21, 0x7c771b78, 0x7c832378, 0x38a00010}, native_call::sha_transform);
+        hook("SHA-1 update (17559)", "the hypervisor's XeCryptShaUpdate (17559: 0x22BD0) runs natively", 0x22bd0,
+             {HOST_CALL_DISPLACED, 0x4800a7ff, 0xf821ff71, 0x7c7d1b78, 0x7cbf2b78, 0x7c9e2378}, native_call::sha_update);
+        hook("SHA-1 transform (17559)", "the hypervisor's SHA-1 block transform (17559: 0x22738) runs natively", 0x22738,
+             {HOST_CALL_DISPLACED, 0x4800a7f7, 0xf821fe21, 0x7c771b78, 0x7c832378, 0x38a00010}, native_call::sha_transform);
+    }
+
     return list;
 }
 
@@ -198,5 +222,110 @@ const std::vector<guest_patch> &guest_patches() {
     static const std::vector<guest_patch> list = make();
     return list;
 }
+
+namespace {
+u32 load_be(const u8 *p) { return u32{p[0]} << 24 | u32{p[1]} << 16 | u32{p[2]} << 8 | p[3]; }
+void store_be(u8 *p, u32 v) {
+    for (u32 i = 0; i < 4; ++i) p[i] = static_cast<u8>(v >> (24 - 8 * i));
+}
+} // namespace
+
+namespace {
+// SHA-1 over bytes that come in pieces: whole blocks where they lie, the rest through a block of
+// its own.
+struct sha_feed {
+    u32 (&h)[5];
+    u8 block[64]{};
+    u32 have{};
+    void feed(const u8 *p, u64 n) {
+        if (have) {
+            const u64 take = std::min<u64>(64 - have, n);
+            std::memcpy(block + have, p, take);
+            have += static_cast<u32>(take), p += take, n -= take;
+            if (have < 64) return;
+            sha1::compress_blocks(h, block, 1);
+            have = 0;
+        }
+        sha1::compress_blocks(h, p, n / 64);
+        p += n / 64 * 64, n %= 64;
+        if (n) std::memcpy(block, p, n), have = static_cast<u32>(n);
+    }
+};
+// Bytes [offset, offset + n) of the data, copied to `to`.
+void copy_out(const sha_bytes &data, u64 offset, u64 n, u8 *to) {
+    while (n) {
+        const std::span<const u8> p = data.piece(offset, n);
+        std::memcpy(to, p.data(), p.size());
+        to += p.size(), offset += p.size(), n -= p.size();
+    }
+}
+struct flat_bytes final : sha_bytes {
+    const u8 *at;
+    explicit flat_bytes(const u8 *at) : at(at) {}
+    std::span<const u8> piece(u64 offset, u64 most) const override { return {at + offset, most}; }
+};
+} // namespace
+
+// The guest's update, as what it leaves: the SHA-1 words after the partial block's bytes and the
+// data's first `hashed` bytes (the partial fill, then whole blocks), and the buffer as its copies
+// leave it, in their order: the partial fill, the last whole block (unaligned only), the tail.
+void xecrypt_sha_update(u8 *state, const sha_bytes &data, u32 bytes, u64 data_ea) {
+    const u32 count = load_be(state);
+    store_be(state, count + bytes);
+    u8 *buffer = state + 0x18;
+    const u32 index = count & 63;
+    if (index && index + bytes < 64) {
+        copy_out(data, 0, bytes, buffer + index);
+        return;
+    }
+    const u32 fill = index ? 64 - index : 0, blocks = (bytes - fill) / 64, hashed = fill + 64 * blocks, tail = bytes - hashed;
+    u32 h[5];
+    for (u32 i = 0; i < 5; ++i) h[i] = load_be(state + 4 + 4 * i);
+    sha_feed f{h};
+    f.feed(buffer, index);
+    for (u64 at = 0; at < hashed;) {
+        const std::span<const u8> p = data.piece(at, hashed - at);
+        f.feed(p.data(), p.size());
+        at += p.size();
+    }
+    for (u32 i = 0; i < 5; ++i) store_be(state + 4 + 4 * i, h[i]);
+    if (fill) copy_out(data, 0, fill, buffer + index);
+    if (blocks && ((data_ea + fill) & 3)) copy_out(data, hashed - 64, 64, buffer);
+    if (tail) copy_out(data, hashed, tail, buffer);
+}
+
+void xecrypt_sha_update(u8 *state, const u8 *data, u32 bytes, u64 data_ea) { xecrypt_sha_update(state, flat_bytes{data}, bytes, data_ea); }
+
+void xecrypt_sha_transform(u8 *h, const u8 *block) {
+    u32 words[5];
+    for (u32 i = 0; i < 5; ++i) words[i] = load_be(h + 4 * i);
+    sha1::compress_blocks(words, block, 1);
+    for (u32 i = 0; i < 5; ++i) store_be(h + 4 * i, words[i]);
+}
+
+// The cycle model, from the instructions the hypervisors' own code retires on the interpreter
+// (1888's and 17559's alike; x360-sha-hook-tests): a call 40 (43 onto a partial block); a block's
+// transform 2860 with its call, 2868 with the update's loop; its memcpy 26 and 3 a byte where the
+// source and destination differ in their low two bits, else 3/4 of one (the state lies word-aligned:
+// the buffer's address is its fill's). Within 1% of every case over 2000 instructions.
+namespace {
+constexpr u64 SHA_TRANSFORM = 2860, SHA_BLOCK = 2868;
+u64 memcpy_cycles(u64 bytes, u64 source, u64 destination) {
+    if (!bytes) return 0;
+    return 26 + (((source - destination) & 3) ? 3 * bytes : 3 * bytes / 4);
+}
+} // namespace
+
+u64 xecrypt_sha_update_cycles(u32 count, u32 bytes, u64 data_ea) {
+    const u32 index = count & 63;
+    if (index && index + bytes < 64) return 43 + memcpy_cycles(bytes, data_ea, index);
+    const u32 fill = index ? 64 - index : 0, blocks = (bytes - fill) / 64, tail = bytes - fill - 64 * blocks;
+    u64 cycles = index ? 43 : 40;
+    if (fill) cycles += memcpy_cycles(fill, data_ea, index) + SHA_BLOCK;
+    const u64 at = data_ea + fill;
+    cycles += u64{blocks} * (SHA_BLOCK + ((at & 3) ? memcpy_cycles(64, at, 0) : 0));
+    return cycles + memcpy_cycles(tail, at + 64ull * blocks, 0);
+}
+u64 xecrypt_sha_transform_cycles() { return SHA_TRANSFORM; }
 
 } // namespace XBOX360
