@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <atomic>
 #include "ppc_jit.h"
 
 #include <algorithm>
@@ -20,6 +22,34 @@
 // handlers' (ci/ppc_ci.cpp), instruction for instruction: the same names chosen the same way, the
 // same results in the same order, so a run with native blocks is the CI's run exactly.
 namespace PPC::jit {
+// XBOX360_JIT_FCMP_CHECK=1: native fcmpu's result and operands against the registers in memory
+// (after its block's registers are written back), each difference printed (the first 64).
+// =2: also every FPR the cache holds clean, against memory (a stale copy is a difference): `held`
+// the guest FPRs stored after the two operands, in ascending order.
+void check_fcmp_cache(core &c, u32 held, u64 cia, const u64 *seen) {
+    static std::atomic<u32> told{0};
+    u32 i = 2;
+    for (u32 r = 0; r < 32; ++r)
+        if ((held >> r) & 1) {
+            if (seen[i] != c.regs.fpr[r] && told.fetch_add(1) < 64)
+                std::fprintf(stderr, "[jit fcache] %08llx f%u cached %016llx, memory %016llx (thread %u)\n",
+                             static_cast<unsigned long long>(cia), r, static_cast<unsigned long long>(seen[i]),
+                             static_cast<unsigned long long>(c.regs.fpr[r]), static_cast<unsigned>(c.regs.pir));
+            ++i;
+        }
+}
+void check_fcmp(core &c, u32 op, u64 cia, const u64 *seen) {
+    const u32 fa = (op >> 16) & 31, fb = (op >> 11) & 31, field = (op >> 23) & 7;
+    const u64 A = c.regs.fpr[fa], B = c.regs.fpr[fb];
+    const double a = std::bit_cast<double>(A), b = std::bit_cast<double>(B);
+    const u32 cc = (a != a || b != b) ? 1 : a < b ? 8 : a > b ? 4 : 2;
+    static std::atomic<u32> told{0};
+    if ((cc != c.regs.crf[field] || A != seen[0] || B != seen[1]) && told.fetch_add(1) < 64)
+        std::fprintf(stderr, "[jit fcmp] %08llx f%u f%u cr%u: native %x from %016llx %016llx, memory %x from %016llx %016llx (thread %u)\n",
+                     static_cast<unsigned long long>(cia), fa, fb, field, c.regs.crf[field], static_cast<unsigned long long>(seen[0]),
+                     static_cast<unsigned long long>(seen[1]), cc, static_cast<unsigned long long>(A), static_cast<unsigned long long>(B),
+                     static_cast<unsigned>(c.regs.pir));
+}
 namespace {
 using namespace a64;
 
@@ -639,6 +669,9 @@ struct compiler {
     // vector register's four words lie as element 0 first, each word's bytes big-endian, so a
     // quadword is the bytes rev32'd.
     result emit_vmx(u32 op, std::string_view name, u32 index);
+    // The interpreter's own handler for op, called from native code (its operands and result
+    // through the CPU's registers in memory), the host at nearest around it.
+    result call_interpreter(u32 op, const op_entry *e);
     // The vector registers' base (regs.vr need not be 16-aligned: vr128 is four u32s) into D1, and
     // a register's offset from it, a multiple of 16 that ldr/str q's scaled form takes exactly.
     void vbase() {
@@ -1562,6 +1595,16 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         }
         const bool trace_branch = has_follow || back;
         if (!trace_branch) write_back();
+        else {
+            // A trace's branch: the FPRs and VRs the cache holds dirty to memory here, on the way
+            // both sides take, not on the side exit only. CoD2's screen-bounds loop (0x8238BF30:
+            // fmr f0,f2; fcmpu cr6,f26,f0; bc) culled the courtyard by the truck in ~75% of frames
+            // when f0 was stored only on the side exit, though the code emitted for both looks
+            // equivalent (X360_NIGHT_2026-12-07.md; the cause not found). XBOX360_JIT_BRANCH_DIRTY=1:
+            // as before, to look for it.
+            static const bool dirty_exits = std::getenv("XBOX360_JIT_BRANCH_DIRTY") != nullptr;
+            if (!dirty_exits) vclean();
+        }
         if (kind == 3) {
             if (lk) a.mov_imm(T0, next), a.str_off(T0, CPU, L.lr, 8);
             if (back) {
@@ -1915,6 +1958,10 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
     // Compares: CR field BF and FPSCR[FPCC] (8 less, 4 greater, 2 equal, 1 unordered).
     if (name == "fcmpu" || name == "fcmpo") {
         uses_fp = true;
+        // XBOX360_JIT_FCMP_CALL=1: the interpreter's compare, called (to bisect).
+        static const bool by_call = std::getenv("XBOX360_JIT_FCMP_CALL") != nullptr;
+        if (by_call)
+            if (const op_entry *e = PPC::decode(op); e && e->exec) return call_interpreter(op, e);
         fld(0, fa);
         fld(1, fb);
         a.fcmp(0, 1);
@@ -1930,6 +1977,82 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
         a.ldr_off(T1, CPU, L.fpscr, 4);
         a.bfi(T1, T0, 12, 4, false);
         a.str_off(T1, CPU, L.fpscr, 4);
+        // XBOX360_JIT_FCMP_FLUSH=v: the FP and vector cache cleaned and forgotten after it; =g: the
+        // dirty GPRs stored and counted clean (the host registers kept). To bisect.
+        static const char *flush = std::getenv("XBOX360_JIT_FCMP_FLUSH");
+        // XBOX360_JIT_FCMP_FLUSH_RANGE=lo,hi (hex): the flush only at sites in [lo, hi).
+        static const std::pair<u64, u64> range = [] {
+            const char *r = std::getenv("XBOX360_JIT_FCMP_FLUSH_RANGE");
+            if (!r) return std::pair<u64, u64>{0, ~0ull};
+            char *end = nullptr;
+            const u64 lo = std::strtoull(r, &end, 16);
+            return std::pair<u64, u64>{lo, end && *end == ',' ? std::strtoull(end + 1, nullptr, 16) : ~0ull};
+        }();
+        // XBOX360_JIT_FCMP_LIST=1: each native fcmpu site printed as it is compiled.
+        static const bool list = std::getenv("XBOX360_JIT_FCMP_LIST") != nullptr;
+        if (list) std::fprintf(stderr, "[jit fcmp site] %08llx\n", static_cast<unsigned long long>(cia_now));
+        const bool in_range = cia_now >= range.first && cia_now < range.second;
+        if (flush && flush[0] == 'v' && in_range) {
+            vclean();
+            vforget();
+            d1_vbase = false;
+        } else if (flush && flush[0] == 'c' && in_range) {
+            vclean();
+        } else if (flush && flush[0] == 'g') {
+            for (u32 r = 0; r < 32; ++r)
+                if (dirty >> r & 1) a.str_off(host[r], CPU, L.gpr + 8 * r, 8);
+            dirty = 0;
+        }
+        static const bool check = std::getenv("XBOX360_JIT_FCMP_CHECK") != nullptr;
+        if (check) {
+            // The operands as native code compared them, on the stack for the check; =2 also every
+            // FPR the cache holds clean.
+            static const bool cache_check = std::getenv("XBOX360_JIT_FCMP_CHECK")[0] == '2';
+            u32 held = 0;
+            a.sub_imm(SP, SP, 304);
+            a.str_d(0, SP, 16);
+            a.str_d(1, SP, 24);
+            if (cache_check) {
+                u32 at = 32;
+                for (u32 r = 0; r < 32; ++r)
+                    if (vr_host[FKEY + r] != 0xff && !vdirty(FKEY + r)) {
+                        a.str_d(vr_host[FKEY + r], SP, at);
+                        at += 8;
+                        held |= 1u << r;
+                    }
+            }
+            write_back();
+            dirty = 0;
+            vr_dirty[0] = vr_dirty[1] = vr_dirty[2] = 0;
+            for (u32 g = 0; g < 32; ++g)
+                if (host[g] != 0xff && host[g] <= 8) {
+                    free_regs[free_count++] = host[g];
+                    host[g] = 0xff;
+                    loaded &= ~(1u << g);
+                }
+            evicted = true;
+            a.str_off(30, SP, 0, 8);
+            a.mov(0, CPU);
+            a.mov_imm(1, op);
+            a.mov_imm(2, cia_now);
+            a.add_imm(3, SP, 16);
+            a.mov_imm(D0, reinterpret_cast<u64>(&check_fcmp));
+            if (!free) a.str_off(BUD, RS, L.rs_budget, 8);
+            a.blr(D0);
+            if (cache_check && held) {
+                a.mov(0, CPU);
+                a.mov_imm(1, held);
+                a.mov_imm(2, cia_now);
+                a.add_imm(3, SP, 16);
+                a.mov_imm(D0, reinterpret_cast<u64>(&check_fcmp_cache));
+                a.blr(D0);
+            }
+            if (!free) a.ldr_off(BUD, RS, L.rs_budget, 8);
+            a.ldr_off(30, SP, 0, 8);
+            a.add_imm(SP, SP, 304);
+            vforget();
+            d1_vbase = false;
+        }
         return result::done;
     }
     return result::end_before;
@@ -2980,6 +3103,13 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         const op_entry *e = PPC::decode(op);
         if (!e || !e->exec || std::getenv("XBOX360_JIT_NO_VMX_CALLS")) return result::end_before;
         uses_vec = true;
+        return call_interpreter(op, e);
+    }
+    return result::end_before;
+}
+
+compiler::result compiler::call_interpreter(u32 op, const op_entry *e) {
+    {
         write_back();
         dirty = 0;
         vr_dirty[0] = vr_dirty[1] = vr_dirty[2] = 0;
@@ -3013,7 +3143,6 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         d1_vbase = false;
         return result::done;
     }
-    return result::end_before;
 }
 
 // ---- The code pool: chunks from the host's code allocator, bump-allocated, and freed blocks'
@@ -3141,6 +3270,35 @@ bool maybe_fp_or_vec(u32 op) {
 std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, bool sf, u32 *ends_at_op, bool free_layout) {
     MIR_code_alloc *alloc = jsm::mir_code::allocator();
     if (!alloc || !L.ready || t.segments.empty() || t.segments[0].words.empty()) return nullptr;
+    // XBOX360_JIT_DUMP_SITE=address (hex): a trace holding that address printed, instruction by
+    // instruction, each time one is compiled (to read what native code was made from).
+    static const u64 dump_at = [] {
+        const char *v = std::getenv("XBOX360_JIT_DUMP_SITE");
+        return v ? std::strtoull(v, nullptr, 16) : 0ull;
+    }();
+    bool dump_hit = false;
+    if (dump_at) {
+        bool hit = false;
+        for (const trace_segment &ts : t.segments) hit |= dump_at >= ts.ea && dump_at < ts.ea + 4 * ts.words.size();
+        dump_hit = hit;
+        if (hit) {
+            // One write, so traces compiled at once on other threads do not interleave.
+            std::string out;
+            char line[160];
+            std::snprintf(line, sizeof line, "[jit dump] a trace of %zu segments%s:\n", t.segments.size(), t.loops ? ", a loop" : "");
+            out += line;
+            for (size_t s = 0; s < t.segments.size(); ++s) {
+                const trace_segment &ts = t.segments[s];
+                for (size_t i = 0; i < ts.words.size(); ++i) {
+                    char text[96];
+                    PPC::disassemble(ts.words[i], ts.ea + 4 * i, text, sizeof text);
+                    std::snprintf(line, sizeof line, "[jit dump] s%zu %08llx %08x %s\n", s, static_cast<unsigned long long>(ts.ea + 4 * i), ts.words[i], text);
+                    out += line;
+                }
+            }
+            std::fputs(out.c_str(), stderr);
+        }
+    }
     // A loop: built once to learn its registers, then for real with them held across its back edges
     // where they all fit in the pool (XBOX360_JIT_NO_LOOP_REGS=1: never).
     static const bool no_loop_regs = std::getenv("XBOX360_JIT_NO_LOOP_REGS") != nullptr;
@@ -3157,7 +3315,19 @@ std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, boo
         compile_pass(L, t, sf, nullptr, nullptr, &plan, guarded, free_layout);
         if (plan.closed_loop && !plan.evicted && std::popcount(plan.touched) <= static_cast<int>(POOL_SIZE)) keep = &plan;
     }
-    return compile_pass(L, t, sf, ends_at_op, keep, nullptr, guarded, free_layout);
+    auto nb = compile_pass(L, t, sf, ends_at_op, keep, nullptr, guarded, free_layout);
+    // XBOX360_JIT_DUMP_CODE=folder: with XBOX360_JIT_DUMP_SITE, the native code made for it too
+    // (<first ea>_<n>.bin, for a disassembler).
+    if (static const char *folder = std::getenv("XBOX360_JIT_DUMP_CODE"); dump_hit && folder && nb) {
+        static std::atomic<u32> made{0};
+        char path[512];
+        std::snprintf(path, sizeof path, "%s/%08llx_%u.bin", folder, static_cast<unsigned long long>(t.segments[0].ea), made.fetch_add(1));
+        if (FILE *f = std::fopen(path, "wb")) {
+            std::fwrite(nb->code, 1, nb->code_bytes, f);
+            std::fclose(f);
+        }
+    }
+    return nb;
 }
 
 std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool sf, u32 *ends_at_op, const loop_plan *keep,
@@ -3272,6 +3442,14 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
         if (s > 0 && L.profile) {
             a.mov_imm(T0, ts.ea & 0xffffffffu);
             a.str_off(T0, CPU, L.profile_pc, 4);
+        }
+        // XBOX360_JIT_SEG_FORGET=1: each later segment starts with no FPR or VR cached, as a block's
+        // entry does (to bisect: CoD2's screen-bounds loop, 0x8238BF34).
+        static const bool seg_forget = std::getenv("XBOX360_JIT_SEG_FORGET") != nullptr;
+        if (s > 0 && seg_forget) {
+            c.vclean();
+            c.vforget();
+            c.d1_vbase = false;
         }
         for (u32 i = 0; i < ts.words.size(); ++i) {
             const bool io = i < ts.io.size() && ts.io[i];
