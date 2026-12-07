@@ -46,10 +46,11 @@ void core::disable_tracing()
 
 void core::play()
 {
+    // Runs at every resume. The flash syscfg rewrite (fixup) is left to reset and store binding: here it
+    // would erase the USER partition under a running guest.
     holly.cur_output = static_cast<u32 *>(holly.display->output[0]);
     flash.ensure_bound();
     rtc.sync();
-    flash.fixup();
 }
 
 void core::pause()
