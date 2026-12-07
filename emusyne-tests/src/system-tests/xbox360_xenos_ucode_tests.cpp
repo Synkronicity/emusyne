@@ -152,6 +152,17 @@ int main() {
     std::vector<u32> over_setp = on_p0;
     over_setp[6] = (U::S_SETP_EQ << 26) | (A0 & 0x03ffffffu);
     check(!U::parse(over_setp, true, p, why, sizeof why), "a jump on p0 over an instruction setting p0 refused");
+    // If and else on p0: cond_jmp to 3 where p0 is 1; exec slot 3; jmp to 4; exec slot 4; exec_end.
+    std::vector<u32> p0_branches = branches;
+    p0_branches[0] = 0x00004003;
+    check(U::parse(p0_branches, true, p, why, sizeof why) && p.steps.size() == 3 && p.guards.empty() && p.steps[0].predicated &&
+              !p.steps[0].condition && p.steps[1].predicated && p.steps[1].condition && !p.steps[2].predicated,
+          "an if and else on p0: the then where p0 is 0, the else where it is 1, the rest always");
+    // A jump out of a p0 jump's range on a boolean is refused (the else would need p0 or the boolean).
+    std::vector<u32> p0_bool_out = p0_branches;
+    p0_bool_out[3] = 0x00000004;
+    p0_bool_out[4] = (p0_bool_out[4] & 0xffff0000u) | 0xb414u;
+    check(!U::parse(p0_bool_out, true, p, why, sizeof why), "a boolean jump out of a p0 jump's range refused");
     // A jump backwards (a loop) is refused.
     std::vector<u32> back = skip;
     back[3] = 0x00002000; // the third instruction a jmp to 0

@@ -346,11 +346,15 @@ struct parser {
         bool condition;
     };
     std::vector<skip> skips;
+    // Whether a skip covers instruction `at` (one starts after its `from`).
+    [[nodiscard]] bool skipping(u32 at) const {
+        return std::any_of(skips.begin(), skips.end(), [&](const skip &k) { return k.from < at; });
+    }
 
     // The steps from `first` on, made by instruction `at` inside the skips: predicated by them, or
     // dropped where they ask p0 both ways.
     bool skipped(size_t first, u32 at, u32 word) {
-        if (skips.empty()) return true;
+        if (!skipping(at)) return true;
         std::vector<step> kept;
         for (size_t n = first; n < out.steps.size(); ++n) {
             step st = out.steps[n];
@@ -359,6 +363,7 @@ struct parser {
             if (st.what == step::kind::export_end) return refuse("a jump on the predicate over a memory export's end", at, word);
             bool never = false;
             for (const skip &k : skips) {
+                if (k.from >= at) continue;
                 if (st.predicated && st.condition == k.condition) never = true;
                 st.predicated = true;
                 st.condition = !k.condition;
@@ -411,7 +416,7 @@ struct parser {
                     }
                     // Any alloc ends the memory export open (Xenia's notes, from Microsoft's validator).
                     if (out.memory_export) {
-                        if (!skips.empty()) return refuse("a jump on the predicate over a memory export's end", i, lo);
+                        if (skipping(i)) return refuse("a jump on the predicate over a memory export's end", i, lo);
                         if (!guard_of(here, i, lo)) return false;
                         step s;
                         s.what = step::kind::export_end;
@@ -424,7 +429,7 @@ struct parser {
                 case CF_EXEC_END:
                 case CF_COND_PRED_EXEC: {
                     if ((hi >> 11) & 1) return refuse("an exec's absolute addressing mode", i, hi);
-                    if (op == CF_EXEC_END && !skips.empty()) return refuse("a jump on the predicate over the program's end", i, lo);
+                    if (op == CF_EXEC_END && skipping(i)) return refuse("a jump on the predicate over the program's end", i, lo);
                     if (!guard_of(here, i, lo)) return false;
                     // cond_pred_exec: its instructions run where p0 is its condition (bit 10).
                     const size_t first = out.steps.size();
@@ -439,7 +444,7 @@ struct parser {
                     // _end ends the program only there (Xenia's notes, from the sequencer's
                     // specification), else the next instruction runs.
                     if ((hi >> 11) & 1) return refuse("an exec's absolute addressing mode", i, hi);
-                    if ((op == CF_COND_EXEC_END || op == CF_COND_EXEC_PRED_CLEAN_END) && !skips.empty())
+                    if ((op == CF_COND_EXEC_END || op == CF_COND_EXEC_PRED_CLEAN_END) && skipping(i))
                         return refuse("a jump on the predicate over the program's end", i, lo);
                     const size_t first = out.steps.size();
                     if (!guard_of(both(here, literal), i, lo) || !exec(lo, false, false) || !skipped(first, i, lo)) return false;
@@ -452,8 +457,19 @@ struct parser {
                     const bool always = (lo >> 13) & 1;
                     if (to <= i) return refuse("a jump backwards", i, lo);
                     if (to >= limit) return refuse("a jump past the shader's end", i, lo);
-                    for (const skip &k : skips)
-                        if (to > k.to) return refuse("a jump out of a jump on the predicate's range", i, lo);
+                    // Out of a jump on p0's range: an else. Only where p0 is not that jump's condition
+                    // is this one reached, so jumping always it skips the range's end to here for
+                    // them: the steps there run where p0 is the condition (if, else, end on p0).
+                    std::vector<skip> elses;
+                    for (const skip &k : skips) {
+                        if (k.from >= i || to <= k.to) continue;
+                        if (!always || ((lo >> 14) & 1) || !elses.empty())
+                            return refuse("a jump out of a jump on the predicate's range", i, lo);
+                        for (const auto &[at, r] : jumps)
+                            if (at > k.to && at < to) return refuse("a jump into a jump on the predicate's range", i, lo);
+                        elses.push_back({k.to - 1, to, !k.condition});
+                    }
+                    skips.insert(skips.end(), elses.begin(), elses.end());
                     if (!always && ((lo >> 14) & 1)) {
                         // Both ways may be taken: the reach goes on to both; the steps between run
                         // only where p0 is not the condition.
