@@ -21,7 +21,6 @@ bool core::load_firmware(std::span<const u8> bios, std::span<const u8> boot) {
 
 void core::load_BIOS(multi_file_set &files) {
     apu.ep.encoder_rom.reset();
-    has_external_ep_rom = false;
     apu.ep.y_rom_image.reset();
     apu.ep.y_rom = {};
     apu.ep.reset();
@@ -50,12 +49,9 @@ void core::load_BIOS(multi_file_set &files) {
         smbus.eeprom.load(generated_eeprom);
     }
     bind_machine_nvram();
-    if (encoder_supplied) {
-        if (!apu.ep.load_encoder_rom(encoder)) {
-            firmware_ready = false;
-            return;
-        }
-        has_external_ep_rom = true;
+    if (encoder_supplied && !apu.ep.load_encoder_rom(encoder)) {
+        firmware_ready = false;
+        return;
     }
     // The EP's Y ROM: the Dolby Digital encoder's tables, from ATSC A/52.
     apu.ep.load_computed_y_rom();

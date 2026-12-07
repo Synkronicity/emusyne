@@ -452,11 +452,6 @@ CT_OPTIONS(options,
                        "sound plays without effects. Automatic: On, or Symphony on low-power computers. "
                        "Switches at once; effects a game set while off return when it sets them again."),
         CT_OPTION_LEGACY_VALUE(1)),
-    CT_CORE_OPTION_BOOL("xbox_symphony_ep", "Built-in EP program (Symphony)", 0,
-        CT_OPTION_CATEGORY("Advanced"),
-        CT_OPTION_HELP("Runs Symphony's own small encoder-DSP program in place of the Dolby program the game "
-                       "loads. Not the console's: for comparison. Ignored with a dolby_ep.bin. Applies at the "
-                       "next start.")),
     CT_CORE_OPTION_CHOICE("xbox_region", "Console region", 4, region_choices,
         CT_OPTION_CATEGORY("Console"),
         CT_OPTION_HELP("The console's region and TV standard. Automatic: the region the game "

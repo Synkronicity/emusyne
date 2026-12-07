@@ -96,7 +96,7 @@ inline std::pair<const char *, const char *> xbox_audio_processor_title(
 
 inline bool is_xbox_audio_or_advanced_key(std::string_view category, std::string_view key) noexcept {
     if (category == "Audio") return true;
-    return category == "Advanced" && (key == "xbox_av_pack" || key == "xbox_symphony_ep");
+    return category == "Advanced" && key == "xbox_av_pack";
 }
 
 inline bool is_xbox_audio_managed_option(const jsm_core_option &opt) noexcept {

@@ -1,5 +1,4 @@
 #include "../xbox_bus.h"
-#include "helpers/audio_ring.h"
 #include "helpers/report_unmodelled.h"
 #include <algorithm>
 #include <array>
@@ -61,34 +60,15 @@ void encoder_input_filters(core &board, std::array<f32, 32 * 6> &frames) {
     }
 }
 
-// six rings, bases b to b+2800h, make a 5.1 frame set (or two rings, 800h apart, for 2ch stereo XTC).
+// six rings, bases b to b+2800h, make a 5.1 frame set.
 void surround_chain_end(void *opaque) {
     auto &board = *static_cast<core *>(opaque);
     auto &tap = board.apu_host.surround;
     const u32 nodes = tap.nodes;
     tap.nodes = 0;
-    // A stereo host plays the EP's own analog output unless Symphony's EP program replaced it.
-    if (board.audio_ring && board.audio_ring->channels == 2 && !board.builtin_ep) return;
-    if (nodes == 2 && board.builtin_ep && board.audio_ring && board.audio_ring->channels == 2) {
-        const u32 first = std::min(tap.base[0], tap.base[1]);
-        std::array<i32, 2> slot{-1, -1};
-        for (u32 node = 0; node < 2; ++node) {
-            const u32 step = tap.base[node] - first;
-            if (step % 0x800 || step / 0x800 >= 2 || slot[step / 0x800] >= 0) return;
-            slot[step / 0x800] = static_cast<i32>(node);
-        }
-        tap.age = 0;
-        std::array<f32, 32 * 2> stereo;
-        for (u32 k = 0; k < 32; ++k) {
-            stereo[k * 2 + 0] = tap.words[static_cast<u32>(slot[0])][k];
-            stereo[k * 2 + 1] = tap.words[static_cast<u32>(slot[1])][k];
-        }
-        board.audio_ring->push_frames(stereo.data(), 32);
-        return;
-    }
 #ifdef EMUSYNE_AUDIO_CAPTURE
     auto &watch = board.apu_host.watch;
-    if (nodes && nodes != 6 && board.audio_ring && board.audio_ring->channels == 6 && watch.live && watch.chain_lines.pass())
+    if (nodes && nodes != 6 && watch.live && watch.chain_lines.pass())
         audio_watch::note("xbox: frame %llu: the 5.1 chain ended with %u nodes: no block sent",
                           static_cast<unsigned long long>(watch.frame), nodes);
 #endif
@@ -108,61 +88,54 @@ void surround_chain_end(void *opaque) {
         slot[step / 0x800] = static_cast<i32>(node);
     }
     tap.age = 0;
-    if (!board.audio_ring || (board.audio_ring->channels != 6 && board.audio_ring->channels != 2)) return;
+    if (!board.audio_ring || board.audio_ring->channels != 6) return;
     std::array<f32, 32 * 6> frames;
     for (u32 k = 0; k < 32; ++k)
-        for (u32 c = 0; c < 6; ++c) frames[k * 6 + c] = tap.words[static_cast<u32>(slot[c])][k];
+        for (u32 c = 0; c < 6; ++c) frames[k * 6 + c] = tap.words[slot[c]][k];
     encoder_input_filters(board, frames);
-    if (board.audio_ring->channels == 6) {
 #ifdef EMUSYNE_AUDIO_CAPTURE
-        // A step where this block joins the last one, far larger than any inside it: the second difference there,
-        // by channel. Music has its own steps, and those are no larger at a block's edge than within it.
-        {
-            static constexpr const char *names[6]{"L", "C", "R", "Ls", "Rs", "LFE"};
-            u32 worst = 6;
-            f32 worst_step = 0.0f, worst_inside = 0.0f;
-            for (u32 c = 0; c < 6 && watch.have_tail; ++c) {
-                const f32 step = std::abs(frames[c] - 2.0f * watch.tail[6 + c] + watch.tail[c]);
-                f32 inside = 0.0f;
-                for (u32 k = 2; k < 32; ++k)
-                    inside = std::max(inside, std::abs(frames[k * 6 + c] - 2.0f * frames[(k - 1) * 6 + c] + frames[(k - 2) * 6 + c]));
-                if (step > 0.12f && step > 4.0f * inside && step > worst_step) {
-                    worst = c;
-                    worst_step = step;
-                    worst_inside = inside;
-                }
+    // A step where this block joins the last one, far larger than any inside it: the second difference there,
+    // by channel. Music has its own steps, and those are no larger at a block's edge than within it.
+    {
+        static constexpr const char *names[6]{"L", "C", "R", "Ls", "Rs", "LFE"};
+        u32 worst = 6;
+        f32 worst_step = 0.0f, worst_inside = 0.0f;
+        for (u32 c = 0; c < 6 && watch.have_tail; ++c) {
+            const f32 step = std::abs(frames[c] - 2.0f * watch.tail[6 + c] + watch.tail[c]);
+            f32 inside = 0.0f;
+            for (u32 k = 2; k < 32; ++k)
+                inside = std::max(inside, std::abs(frames[k * 6 + c] - 2.0f * frames[(k - 1) * 6 + c] + frames[(k - 2) * 6 + c]));
+            if (step > 0.12f && step > 4.0f * inside && step > worst_step) {
+                worst = c;
+                worst_step = step;
+                worst_inside = inside;
             }
-            if (worst < 6 && watch.step_lines.pass()) {
-                const auto &w = board.apu_host.dsps;
-                audio_watch::note("xbox: STEP into the 5.1 block of frame %llu, %s: %.3f (%.3f at most inside it): last block "
-                                  "ended %.4f %.4f, this one starts %.4f %.4f; block %u of the frame, %s, DSP thread %lld frames "
-                                  "behind; voice off/pause/release by frame, this one then back: %u/%u/%u %u/%u/%u %u/%u/%u %u/%u/%u %u/%u/%u; ring pos %u "
-                                  "(%u more since the last line)",
-                                  static_cast<unsigned long long>(watch.frame), names[worst], worst_step, worst_inside,
-                                  watch.tail[worst], watch.tail[6 + worst], frames[worst], frames[6 + worst], watch.blocks + 1,
-                                  watch.mixed_now ? "new voice mix" : "NO new voice mix",
-                                  w.enabled ? static_cast<long long>(w.frames_posted - w.frames_run) : 0ll,
-                                  audio_watch::voice_offs.load(std::memory_order_relaxed),
-                                  audio_watch::voice_pauses.load(std::memory_order_relaxed),
-                                  audio_watch::voice_releases.load(std::memory_order_relaxed),
-                                  watch.methods_before[0][0], watch.methods_before[0][1], watch.methods_before[0][2],
-                                  watch.methods_before[1][0], watch.methods_before[1][1], watch.methods_before[1][2],
-                                  watch.methods_before[2][0], watch.methods_before[2][1], watch.methods_before[2][2],
-                                  watch.methods_before[3][0], watch.methods_before[3][1], watch.methods_before[3][2],
-                                  board.audio_ring->write_pos.load(std::memory_order_relaxed), watch.step_lines.take_held());
-            }
-            for (u32 c = 0; c < 12; ++c) watch.tail[c] = frames[30 * 6 + c];
-            watch.have_tail = true;
-            ++watch.blocks;
         }
-#endif
-        board.audio_ring->push_frames(frames.data(), 32);
-        return;
+        if (worst < 6 && watch.step_lines.pass()) {
+            const auto &w = board.apu_host.dsps;
+            audio_watch::note("xbox: STEP into the 5.1 block of frame %llu, %s: %.3f (%.3f at most inside it): last block "
+                              "ended %.4f %.4f, this one starts %.4f %.4f; block %u of the frame, %s, DSP thread %lld frames "
+                              "behind; voice off/pause/release by frame, this one then back: %u/%u/%u %u/%u/%u %u/%u/%u %u/%u/%u %u/%u/%u; ring pos %u "
+                              "(%u more since the last line)",
+                              static_cast<unsigned long long>(watch.frame), names[worst], worst_step, worst_inside,
+                              watch.tail[worst], watch.tail[6 + worst], frames[worst], frames[6 + worst], watch.blocks + 1,
+                              watch.mixed_now ? "new voice mix" : "NO new voice mix",
+                              w.enabled ? static_cast<long long>(w.frames_posted - w.frames_run) : 0ll,
+                              audio_watch::voice_offs.load(std::memory_order_relaxed),
+                              audio_watch::voice_pauses.load(std::memory_order_relaxed),
+                              audio_watch::voice_releases.load(std::memory_order_relaxed),
+                              watch.methods_before[0][0], watch.methods_before[0][1], watch.methods_before[0][2],
+                              watch.methods_before[1][0], watch.methods_before[1][1], watch.methods_before[1][2],
+                              watch.methods_before[2][0], watch.methods_before[2][1], watch.methods_before[2][2],
+                              watch.methods_before[3][0], watch.methods_before[3][1], watch.methods_before[3][2],
+                              board.audio_ring->write_pos.load(std::memory_order_relaxed), watch.step_lines.take_held());
+        }
+        for (u32 c = 0; c < 12; ++c) watch.tail[c] = frames[30 * 6 + c];
+        watch.have_tail = true;
+        ++watch.blocks;
     }
-    std::array<f32, 32 * 2> stereo;
-    for (u32 k = 0; k < 32; ++k)
-        audio_frame_to_stereo_limited(&frames[k * 6], 6, stereo[k * 2], stereo[k * 2 + 1]);
-    board.audio_ring->push_frames(stereo.data(), 32);
+#endif
+    board.audio_ring->push_frames(frames.data(), 32);
 }
 }
 
@@ -256,8 +229,7 @@ void core::watch_voice_mix(u64 frame, bool mixed, bool rendering) {
 void core::attach_surround_tap() {
     dsp_join();
     apu_host.surround = {};
-    if (audio_ring && (audio_ring->channels == 6 || (audio_ring->channels == 2 && builtin_ep_request.load(std::memory_order_relaxed))))
-        apu.gp.observer = {this, surround_node, surround_chain_end};
+    if (audio_ring && audio_ring->channels == 6) apu.gp.observer = {this, surround_node, surround_chain_end};
     else apu.gp.observer = {};
 }
 }

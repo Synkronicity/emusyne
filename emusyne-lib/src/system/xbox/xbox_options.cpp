@@ -30,8 +30,6 @@ void core::option_changed(const char *key, i32 value) {
         dsp_off_request.store(off, std::memory_order_relaxed);
         if (before_first_frame()) dsps_off = off;
     }
-    if (!std::strcmp(key, "xbox_symphony_ep") && (value == 0 || value == 1))
-        builtin_ep_request.store(value == 1, std::memory_order_relaxed);
     if (!std::strcmp(key, "xbox_network") && value >= 0 && value <= 2)
         network_request.store(value, std::memory_order_release);
     if (!std::strcmp(key, "xbox_drive_timing") && value >= 0 && value <= 2) {
