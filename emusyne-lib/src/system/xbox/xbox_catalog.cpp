@@ -196,8 +196,7 @@ CT_FIRMWARE_FILES(firmware_files,
         "Xbox flash BIOS"),
     CT_FIRMWARE_FILE("mcpx_1.0.bin", "e99e3a772bf5f5d262786aee895664eb96136196e37732fe66e14ae062f20335", "MCPX 1.0 boot ROM"),
     // Saves that cannot be copied to another console are signed with its HDD key.
-    CT_OPTIONAL_FIRMWARE_FILE("eeprom.bin", "", "Console EEPROM image (new machines generate one without it)"),
-    CT_OPTIONAL_FIRMWARE_FILE("dolby_ep.bin", "", "Dolby EP encoder ROM"));
+    CT_OPTIONAL_FIRMWARE_FILE("eeprom.bin", "", "Console EEPROM image (new machines generate one without it)"));
 CT_FIRMWARE(firmware, "xbox", firmware_files);
 // Settings shows them with the Xbox's options. They are machine configuration: read when a game starts, and part
 // of the machine's hash, which input recordings check.

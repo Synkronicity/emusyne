@@ -80,6 +80,7 @@ struct surround_tap {
     std::array<u32, 6> base{};
     u32 nodes{}, age{~0u};
     std::array<std::array<std::array<f64, 4>, 4>, 6> filter{};
+    std::array<std::array<f64, 4>, 4> lfe_without_dsps{}; // the LFE lowpass's state with the DSPs off
 };
 
 struct dsp_worker {

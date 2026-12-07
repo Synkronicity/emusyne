@@ -338,8 +338,9 @@ void core::mix_without_dsps(bool rendered) {
             f[3] = bin(4, k) + bin(8, k) + wet_rl[k];
             f[4] = bin(5, k) + bin(9, k) + wet_rr[k];
             f[5] = bin(3, k);
-            for (u32 c = 0; c < 6; ++c) f[c] = std::clamp(f[c], -1.0f, 1.0f);
         }
+        lfe_lowpass_without_dsps(frames);
+        for (f32 &sample : frames) sample = std::clamp(sample, -1.0f, 1.0f);
         audio_ring->push_frames(frames.data(), 32);
         return;
     }

@@ -529,6 +529,7 @@ struct core final : jsm_system {
     u32 dsp_held_phase{};
     void switch_dsps(u64 now);
     void mix_without_dsps(bool rendered);
+    void lfe_lowpass_without_dsps(std::array<f32, 32 * 6> &frames);
     bool enter_dynamic_timing(bool paced);
     void leave_dynamic_timing();
     void set_dynamic_pacing(bool paced);
