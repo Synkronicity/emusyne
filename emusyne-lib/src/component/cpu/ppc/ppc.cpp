@@ -44,13 +44,17 @@ bool core::tick(u64 n) {
     const u32 was = std::atomic_ref<u32>(regs.dec).fetch_sub(static_cast<u32>(n), std::memory_order_relaxed);
     if (was >= n) return false;
     std::atomic_ref<bool>(dec_pending).store(true, std::memory_order_release);
+    hint_interrupt();
     return true;
 }
 
 void core::tick() {
     // A Decrementer exception when DEC's bit 0 changes from 0 to 1 (Book III 7.3.4), pending until the
     // interrupt is taken (the machine takes it: take_decrementer_interrupt).
-    if (regs.dec-- == 0) dec_pending = true;
+    if (regs.dec-- == 0) {
+        dec_pending = true;
+        hint_interrupt();
+    }
 }
 
 void core::system_reset(u32 reason) {
@@ -268,7 +272,10 @@ bool core::write_spr(u32 spr, u64 v) {
         case 19: regs.dar = v; return true;
         case 22:
             // Software changing bit 0 from 0 to 1 also raises the exception (Book III 7.3.4).
-            if (!(read_dec() >> 31) && (v >> 31 & 1)) std::atomic_ref<bool>(dec_pending).store(true, std::memory_order_release);
+            if (!(read_dec() >> 31) && (v >> 31 & 1)) {
+                std::atomic_ref<bool>(dec_pending).store(true, std::memory_order_release);
+                hint_interrupt();
+            }
             std::atomic_ref<u32>(regs.dec).store(static_cast<u32>(v), std::memory_order_relaxed);
             if (dec_live) {
                 dec0 = static_cast<u32>(v);

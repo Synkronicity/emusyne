@@ -1291,7 +1291,8 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     }
     // mtmsrd L=1: EE and RI from rS. Where EE is then set, the interpreter asks the machine for a
     // pending interrupt right after (core::run, ee_check): native code leaves at the next
-    // instruction for the loop to ask the same.
+    // instruction for the loop to ask the same, where the thread's irq_hint says one may be pending
+    // (the kernel's spinlocks and IRQL changes set EE again each time: most find nothing).
     if (name == "mtmsrd" && ((op >> 16) & 1)) {
         if (!room({rd})) return result::end_before;
         const u32 v = R(rd);
@@ -1303,6 +1304,11 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         a.str_off(T0, CPU, L.msr, 8);
         a.tst_imm(T0, MSR_EE);
         const u32 stay = a.b_cond(EQ);
+        u32 quiet = ~0u;
+        if (L.irq_hint) {
+            a.ldr_off(T1, CPU, L.irq_hint, 1);
+            quiet = a.cbz(T1);
+        }
         write_back();
         refund(index);
         a.mov_imm(T0, next_address(cia + 4));
@@ -1311,6 +1317,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         a.str_off(T0, RS, L.rs_exit, 1);
         leave();
         a.bind(stay, a.pos());
+        if (quiet != ~0u) a.bind(quiet, a.pos());
         return result::done;
     }
     if (name == "mfmsr") {

@@ -326,6 +326,12 @@ struct core {
     // trace and segment entries, the CI's chain entries and the interpreter's steps store it), for a
     // sampler on another thread. Written only while the CI's `profile` is set.
     u32 profile_pc{};
+    // Whether an interrupt may be pending for this thread: set by whatever can make one pending (the
+    // decrementer here, the machine's interrupt controller there), cleared by the machine where it
+    // looks and finds none (its external_check). Native mtmsrd that sets EE leaves for the loop to
+    // take one only while this is set; 1 (look) until the machine has looked.
+    u8 irq_hint{1};
+    void hint_interrupt() { std::atomic_ref<u8>(irq_hint).store(1, std::memory_order_release); }
     // This thread's core's shared state: its own, unless the machine pairs it with a sibling.
     core_shared own_shared{};
     core_shared *shared{&own_shared};
@@ -464,6 +470,7 @@ struct core {
         if (!dec_live || dec_deadline == ~0ull || read_tb() < dec_deadline) return false;
         dec_deadline = ~0ull;
         std::atomic_ref<bool>(dec_pending).store(true, std::memory_order_release);
+        hint_interrupt();
         return true;
     }
     void mapping_changed(const mapping_change &change) {

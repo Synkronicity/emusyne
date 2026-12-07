@@ -42,6 +42,8 @@ struct layout {
     // address at core::profile_pc (offset profile_pc).
     bool profile{};
     u32 profile_pc{};
+    // core::irq_hint: native mtmsrd that sets EE leaves only while it is set (0: always leaves).
+    u32 irq_hint{};
     u32 rs_budget{}, rs_aperture{}, rs_window{}, rs_exit{};
     u8 exit_budget{}, exit_pc64{}, exit_ee{}, exit_interp{}, exit_mode{};
     bool ready{};

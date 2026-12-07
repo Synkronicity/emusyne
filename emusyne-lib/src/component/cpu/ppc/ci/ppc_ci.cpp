@@ -1679,6 +1679,9 @@ u64 engine::run(core &c, u64 budget) {
         L.census = census && L.rs_native % 8 == 0 && L.rs_native < 32768 && jit::executions_offset() % 8 == 0 &&
                    jit::executions_offset() < 32768;
         L.profile_pc = at(&c.profile_pc);
+        L.irq_hint = at(&c.irq_hint);
+        // XBOX360_JIT_EE_EXIT=1: native mtmsrd leaves at every EE set, as before the hint.
+        if (L.irq_hint >= 4096 || std::getenv("XBOX360_JIT_EE_EXIT")) L.irq_hint = 0;
         L.profile = profile && L.profile_pc % 4 == 0 && L.profile_pc < 16384;
         if (profile && !L.profile) std::fprintf(stderr, "[ppc-jit] XBOX360_GUEST_PROFILE: core::profile_pc out of reach (%u)\n", L.profile_pc);
         L.exit_budget = static_cast<u8>(exit_kind::budget), L.exit_pc64 = static_cast<u8>(exit_kind::pc64);

@@ -71,9 +71,19 @@ core::core() {
             // Free running (each thread's own decrementer), one pending since EE was clear: taken
             // now, after the instruction that set EE, not at the next chunk's start (a chunk of
             // native code ends only at a timer or a kick).
+            // The hint cleared first, then the state looked at: a touch or a decrementer after this
+            // sets it again (PPC::core::irq_hint).
+            std::atomic_ref<u8>(who.irq_hint).store(0, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
             const bool dec = m->dec_local && std::atomic_ref<bool>(who.dec_pending).load(std::memory_order_acquire);
+            const auto rehint = [&] {
+                if (!m->iic_none[t] || std::atomic_ref<bool>(who.dec_pending).load(std::memory_order_acquire)) who.hint_interrupt();
+            };
             // Nothing new at the controller for this thread since it found nothing there: nothing to do.
-            if (!dec && m->iic_none[t] && m->iic.version[t].load(std::memory_order_acquire) == m->iic_seen[t]) return;
+            if (!dec && m->iic_none[t] && m->iic.version[t].load(std::memory_order_acquire) == m->iic_seen[t]) {
+                rehint();
+                return;
+            }
             // Else the controller asked (its own lock) and the thread's own registers changed: the
             // machine's lock is not needed (XBOX360_LOCK_EVERY_TURN=1: taken, as before).
             std::optional<machine_guard> guard;
@@ -82,6 +92,7 @@ core::core() {
             m->take_external(who, dec);
             m->iic_seen[t] = version;
             m->iic_none[t] = m->iic.deliverable(t) == IIC::VECTOR_NONE;
+            rehint();
         };
         c.mem.store_conditional = [](void *ctx, PPC::core &who, u64 ea, u32 size, u64 expected, u64 value, bool &stored) {
             return static_cast<core *>(ctx)->store_conditional(who, ea, size, expected, value, stored);
@@ -100,6 +111,7 @@ core::core() {
             m->ci.invalidate_page(page);
             if (m->ram_in_layer) PPC::host_mmu::invalidate_code(page);
         };
+    for (u32 t = 0; t < THREADS; ++t) iic.hints[t] = &threads[t].irq_hint;
     setup_ci();
     XBOX360::USB::wire_controller_ports(*this);
     soc.fuses = &fuses;

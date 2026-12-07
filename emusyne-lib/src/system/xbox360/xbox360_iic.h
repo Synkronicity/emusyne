@@ -62,7 +62,12 @@ struct core {
     // move what deliverable(t) says, so a thread that found nothing deliverable at a version knows
     // without the lock that nothing changed (rule 5: a thread's own interrupts its own).
     std::array<std::atomic<u32>, THREADS> version{};
-    void touched(u32 t) { version[t].fetch_add(1, std::memory_order_release); }
+    void touched(u32 t) {
+        version[t].fetch_add(1, std::memory_order_release);
+        if (hints[t]) std::atomic_ref<u8>(*hints[t]).store(1, std::memory_order_release);
+    }
+    // Each thread's PPC::core::irq_hint (the machine sets them): set at every touch.
+    std::array<u8 *, THREADS> hints{};
     // The controller's own lock (rule 5: a thread's accesses to its own registers need not take the
     // machine's): every entry below takes it. A spin: what it guards is a few loads and stores. Taken
     // inside the machine's lock where a caller holds that, never the other way round.
