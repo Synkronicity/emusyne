@@ -201,6 +201,11 @@ struct imgui_emusyne_app {
     // The Xbox's machine configuration, which its games start with (Settings > Options > Xbox).
     void render_xbox_hardware_settings();
     void do_pause();
+    // The core told whether the GUI runs its machine: play() when it starts running it, pause() when
+    // it stops (paused, a menu open). Cores keep their clocks by these, not by gaps between frames.
+    void tell_core_running(bool running);
+    jsm_system *core_told{};
+    bool core_told_running{};
     // The host's keys go to the guest's keyboard (captured): the host's own keys on them stay off.
     [[nodiscard]] bool guest_has_keyboard() const;
     // The guest has the mouse (captured): the window's own mouse use stands down.

@@ -15794,6 +15794,20 @@ bool imgui_emusyne_app::guest_has_keyboard() const {
 
 bool imgui_emusyne_app::guest_has_mouse() const { return g_mouse_captured; }
 
+void imgui_emusyne_app::tell_core_running(bool running)
+{
+    jsm_system *sys = fsys ? fsys->sys : nullptr;
+    if (sys != core_told) {
+        // A machine not told yet has not been run: its first run is a play().
+        core_told = sys;
+        core_told_running = false;
+    }
+    if (!sys || running == core_told_running) return;
+    core_told_running = running;
+    if (running) sys->play();
+    else sys->pause();
+}
+
 void imgui_emusyne_app::do_pause()
 {
     if (!fsys) return;
@@ -16248,6 +16262,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                     "", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
                 const bool worker_paused =
                     fsys->run_state != FSS_play || (menu_open_now && !benchmark_mode);
+                tell_core_running(!worker_paused);
                 emu_thread.set_paused(worker_paused);
                 // A completed PC token is also the ownership barrier for VGA/core reads in this GUI
                 // iteration. Wait for it while continuing to service synchronous guest LFB requests.
@@ -16527,6 +16542,8 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         if (benchmark_mode && fsys) { fsys->run_state = FSS_play; menu_open = false; } // bench: force play, ignore focus/menu
         // Live MT: mirror the pause conditions onto the emu thread (it only checks run_state itself), and
         // publish the fast-forward speed so the emu thread's pacer can skip its sleep while FF is held.
+        // The core told first: a play() before the emu thread runs its next frame.
+        tell_core_running(fsys->run_state == FSS_play && !menu_open);
         if (gui_mt && emu_thread.running())
             emu_thread.set_paused(fsys->run_state != FSS_play || (menu_open && !benchmark_mode));
         if (gui_mt) {
