@@ -771,6 +771,16 @@ private:
     void fault(const translation &t, u64 ea, u32 size, const char *what);
     void mapping_changed(const PPC::mapping_change &change);
     bool precise_tlb_change(const PPC::mapping_change &change);
+    // New generations by cause (the profile and the stop report print them): a change of a segment,
+    // of every segment, of HRMOR or of the translation context (by mapping_change::kind), or a TLB
+    // entry's that could not be taken page by page: no host layer (or XBOX360_PRECISE_TLB=0), a VSID-0
+    // entry taking its core's count of them to or from 0, a range past its segment, a VSID more EAs
+    // reach than are listed, a range across a 4 GB line.
+    enum generation_cause : u8 { GEN_SEGMENT = 1, GEN_ALL_SEGMENTS, GEN_HRMOR, GEN_CONTEXT, GEN_TLB_NO_LAYER, GEN_TLB_VSID0,
+                                 GEN_TLB_PAST_SEGMENT, GEN_TLB_MANY_EAS, GEN_TLB_4GB, GEN_CAUSES };
+    std::array<u64, GEN_CAUSES> generation_causes{}, profile_generation_causes{};
+    u8 generation_cause_now{};
+    void print_generation_causes(const std::array<u64, GEN_CAUSES> *from, double secs);
     // TLB entry changes taken page by page, not as a new generation (precise_tlb_change).
     u64 precise_tlb_changes{};
     void ctrl_written(PPC::core &who, u32 value);

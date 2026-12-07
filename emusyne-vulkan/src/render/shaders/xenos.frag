@@ -53,10 +53,11 @@ void main() {
                           f == 4u ? a > ref : f == 5u ? a != ref : f == 6u ? a >= ref : true;
         if (!pass) discard;
     }
-    o_color0 = x_c0;
-    o_color1 = x_c1;
-    o_color2 = x_c2;
-    o_color3 = x_c3;
+    // Each target's exponent bias scales what goes into it (after the alpha test, before blending).
+    o_color0 = x_c0 * xenos_constants.color_scale[0];
+    o_color1 = x_c1 * xenos_constants.color_scale[1];
+    o_color2 = x_c2 * xenos_constants.color_scale[2];
+    o_color3 = x_c3 * xenos_constants.color_scale[3];
 #ifdef XENOS_DEPTH
     gl_FragDepth = clamp(x_depth.x, 0.0, 1.0);
 #endif

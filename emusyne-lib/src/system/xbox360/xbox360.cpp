@@ -411,6 +411,7 @@ void core::reset() {
     xlat = {};
     ++xlat_epoch;
     mapping_changes = 0;
+    generation_causes = {};
     hid6_seen = 0;
     xenos_gpu.connect(ram, RAM_SIZE);
     xenos_gpu.machine = this;
@@ -985,6 +986,7 @@ void core::free_stop() {
                          a.list, a.control, a.index, a.last_valid, a.remaining, a.length, a.waiting ? " waiting" : "",
                          static_cast<unsigned long long>(a.at));
         }
+        print_generation_causes(nullptr, 0);
         for (u32 slot = 0; slot < pci_reasserted.size(); ++slot)
             if (pci_reasserted[slot])
                 std::fprintf(stderr, "[xbox360] PCI routing slot %u's line raised again while high: %llu times\n", slot,
@@ -2075,11 +2077,32 @@ void core::print_back_chain(u64 frame) {
     std::fprintf(stderr, "\n");
 }
 
+// New translation generations by cause (generation_causes): since `from` a second over `secs`, or
+// in all where `from` is null.
+void core::print_generation_causes(const std::array<u64, GEN_CAUSES> *from, double secs) {
+    static constexpr const char *names[GEN_CAUSES] = {"",           "a segment",          "every segment",    "HRMOR",
+                                                      "the context", "TLB, no host layer", "TLB, VSID-0 count to or from 0",      "TLB, past its segment",
+                                                      "TLB, a VSID many EAs reach",              "TLB, across 4 GB"};
+    char line[600];
+    int n = std::snprintf(line, sizeof line, "%s", from ? "[xbox360 profile]   new generations a second by cause:" : "[xbox360] new translation generations by cause:");
+    bool any = false;
+    for (u32 k = 1; k < GEN_CAUSES; ++k) {
+        const u64 count = generation_causes[k] - (from ? (*from)[k] : 0);
+        if (!count || n >= static_cast<int>(sizeof line)) continue;
+        any = true;
+        n += from ? std::snprintf(line + n, sizeof line - n, " %s %.0f;", names[k], count / secs)
+                  : std::snprintf(line + n, sizeof line - n, " %s %llu;", names[k], static_cast<unsigned long long>(count));
+    }
+    if (any) std::fprintf(stderr, "%s\n", line);
+}
+
 void core::report_stop() {
     stop_reported = true;
     if (!census.empty()) print_census();
     if (ci_enabled) ci.print_stats();
     print_host_calls();
+    std::fprintf(stderr, "[xbox360] TLB entry changes taken page by page: %llu\n", static_cast<unsigned long long>(precise_tlb_changes));
+    print_generation_causes(nullptr, 0);
     const auto &r = cpu().regs;
     std::fprintf(stderr, "[xbox360] thread %u stopped after %llu of its instructions (%llu cycles in all): %s\n", r.pir,
                  static_cast<unsigned long long>(cpu().cycles), static_cast<unsigned long long>(machine_cycles),
@@ -2435,6 +2458,7 @@ void core::profile_begin() {
             xenos_gpu.cp.renderer.times(xenos_gpu.cp.renderer.context, profile_renderer[0], profile_renderer[1], profile_renderer[2]);
         profile_tlb_precise = precise_tlb_changes;
         profile_generations = mapping_changes;
+        profile_generation_causes = generation_causes;
         for (u32 k = 0; k < 3; ++k) {
             profile_hook_calls[k] = xenos_gpu.cp.renderer_calls[k].load(std::memory_order_relaxed);
             profile_hook_ticks[k] = xenos_gpu.cp.renderer_call_ticks[k].load(std::memory_order_relaxed);
@@ -2518,6 +2542,7 @@ void core::profile_end() {
             }
             std::fprintf(stderr, "[xbox360 profile] translation changes a second: %.0f TLB entries page by page, %.0f new generations\n",
                          (precise_tlb_changes - profile_tlb_precise) / secs, (mapping_changes - profile_generations) / secs);
+            print_generation_causes(&profile_generation_causes, secs);
             std::fprintf(stderr, "[xbox360 profile] the memory layer a second: %.0f faults (%.0f read maps, %.0f write maps), %.0f contexts evicted, "
                                  "%.0f dispatch publishes, %.0f dispatch faults, %.0f code invalidations\n",
                          e(0), e(1), e(2), e(3), e(4), e(5), e(6));

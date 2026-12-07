@@ -12,6 +12,7 @@ layout(std430, set = 0, binding = 1) readonly buffer xenos_constants_block {
     uint guards_met[2];       // the vertex shader's guards the boolean constants meet, the pixel shader's
     int window_offset[2];     // PA_SC_WINDOW_OFFSET where the draw's positions are moved by it, else 0
     uint primitive;           // 1 points, 2 lines, 0 the rest (the generated parameters' signs)
+    float color_scale[4];     // each colour target's 2^(RB_COLORn_INFO's exponent bias): its output times it
 } xenos_constants;
 
 layout(set = 0, binding = 2) uniform sampler2D xenos_textures[16];

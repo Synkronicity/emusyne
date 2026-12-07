@@ -171,7 +171,10 @@ void core::mapping_changed(const PPC::mapping_change &c) {
     const machine_guard guard(*this);
     ci.io_specs_stale(c); // a specialized device cell's address may reach elsewhere now
     xlat_epoch.fetch_add(1, std::memory_order_relaxed);
-    if (!precise_tlb_change(c)) ++mapping_changes;
+    if (!precise_tlb_change(c)) {
+        ++mapping_changes;
+        ++generation_causes[c.kind == PPC::mapping_change::tlb_entry ? generation_cause_now : c.kind];
+    }
     // HRMOR and HID6 are taken as one register each for the chip: a core's committed write reaches
     // every core. Only the boot loaders write them (CB and CD, on core 0: HRMOR at 0x30036A4,
     // 0x3003884 and 0x40005A0, HID6 at 0x3003484 to 0x3009844 in RAM after the boot), and the
@@ -204,16 +207,23 @@ void core::mapping_changed(const PPC::mapping_change &c) {
 }
 
 // A TLB entry's change as the pages it covers (see mapping_changed): false where it needs a new
-// generation instead (no host layer, VSID 0, which real mode reaches below 256 MB too, a range
-// past a segment, or XBOX360_PRECISE_TLB=0).
+// generation instead (no host layer, a range past a segment, a VSID-0 entry that took its core's
+// count of them to or from 0, or XBOX360_PRECISE_TLB=0). Real mode below 256 MB goes through VSID-0
+// entries (translate), its linear address the EA itself: a VSID-0 entry's pages are revoked in the
+// core's real-mode contexts too. A key-folded context is made only while its core has no VSID-0
+// entry (the fold gate, tlb_vsid0), so the first one's arrival starts a new generation, as does the
+// last one's going.
 bool core::precise_tlb_change(const PPC::mapping_change &c) {
     static const bool off = [] {
         const char *v = test_env("XBOX360_PRECISE_TLB");
         return v && v[0] == '0';
     }();
-    if (off || c.kind != PPC::mapping_change::tlb_entry || !c.vsid || !ram_in_layer || !PPC::host_mmu::active() ||
-        c.end > (1ull << 28) || c.begin >= c.end)
-        return false;
+    if (c.kind != PPC::mapping_change::tlb_entry) return false;
+    generation_cause_now = off || !ram_in_layer || !PPC::host_mmu::active() ? GEN_TLB_NO_LAYER
+                           : !c.vsid && c.vsid0_edge                         ? GEN_TLB_VSID0
+                           : c.end > (1ull << 28) || c.begin >= c.end        ? GEN_TLB_PAST_SEGMENT
+                                                                              : 0;
+    if (generation_cause_now) return false;
     const u32 first_thread = cpu().regs.pir & ~1u;
     struct match_arg {
         u64 generation;
@@ -222,12 +232,18 @@ bool core::precise_tlb_change(const PPC::mapping_change &c) {
     for (u32 t = first_thread; t < first_thread + 2 && t < THREADS; ++t) {
         u64 esids[8];
         const u32 n = threads[t].esids_for_vsid(c.vsid, esids, 8);
-        if (n == 8) return false; // more than it lists: a new generation instead
+        if (n == 8) { // more than it lists: a new generation instead
+            generation_cause_now = GEN_TLB_MANY_EAS;
+            return false;
+        }
         match_arg arg{mapping_changes, t};
         for (u32 i = 0; i < n; ++i) {
             const u64 ea = (esids[i] << 28) + c.begin;
             // The layer's linear space is the low 32 bits of a translated EA (translate: t.linear).
-            if ((ea >> 32) != ((ea + (c.end - c.begin) - 1) >> 32)) return false;
+            if ((ea >> 32) != ((ea + (c.end - c.begin) - 1) >> 32)) {
+                generation_cause_now = GEN_TLB_4GB;
+                return false;
+            }
             PPC::host_mmu::invalidate_matching(static_cast<u32>(ea), static_cast<u32>((c.end - c.begin + 0xfff) >> 12),
                                                [](u64 key, void *p) {
                                                    const auto &a = *static_cast<const match_arg *>(p);
@@ -236,6 +252,14 @@ bool core::precise_tlb_change(const PPC::mapping_change &c) {
                                                },
                                                &arg);
         }
+        // VSID 0: real mode's fetches or data (IR or DR clear) at the same addresses, below 256 MB.
+        if (!c.vsid)
+            PPC::host_mmu::invalidate_matching(static_cast<u32>(c.begin), static_cast<u32>((c.end - c.begin + 0xfff) >> 12),
+                                               [](u64 key, void *p) {
+                                                   const auto &a = *static_cast<const match_arg *>(p);
+                                                   return (key >> 16) == a.generation && ((key >> 8) & 0xff) == a.thread && (key & 3) != 3;
+                                               },
+                                               &arg);
     }
     ++precise_tlb_changes;
     return true;

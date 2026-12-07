@@ -373,7 +373,12 @@ bool target_known(const render_command &c, char *why, size_t why_size) {
         if (f == 5)
             report_unmodelled("xenos draw", "a 16:16:16:16 fixed-point target (-32 to 32): kept as half floats, neither clamped "
                                             "to its range nor rounded to its steps", info);
-        if ((info >> 20) & 0x3f) return fail(why, why_size, "a render target's exponent bias", info);
+        // The exponent bias (bits 20-25, signed): the pixel shader's colour into the target times
+        // 2^bias, all four components, after the alpha test and before blending (Xenia's notes give the
+        // scale; the components and the order are inferred).
+        if ((info >> 20) & 0x3f)
+            report_unmodelled("xenos draw", "a render target's exponent bias: the pixel shader's colour times 2^bias, all four "
+                                            "components, after the alpha test and before blending (inferred)", info);
     }
     if (!(c.reg(CTX::RB_SURFACE_INFO) & 0x3fff)) return fail(why, why_size, "a render target of no pitch", c.reg(CTX::RB_SURFACE_INFO));
     return true;

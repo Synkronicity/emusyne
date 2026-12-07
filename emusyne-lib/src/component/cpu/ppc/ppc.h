@@ -128,6 +128,9 @@ bool run_host_call(struct core &c, u32 op, u64 cia, u64 &cycles);
 struct mapping_change {
     enum kind_t : u8 { tlb_entry, segment, all_segments, real_mode_offset, context } kind{};
     u64 vsid{}, begin{}, end{}; // tlb_entry: VSID and [begin, end) within its segment; segment: ESID in begin
+    // tlb_entry: the change took the core's count of VSID-0 entries (core_shared::tlb_vsid0) to or from
+    // zero (real mode below 256 MB starts or stops going through the TLB).
+    bool vsid0_edge{};
 };
 
 // Big-endian accesses through the machine. The CPU hands over effective addresses; the machine

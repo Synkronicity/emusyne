@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -37,10 +38,11 @@ namespace CTX = XBOX360::XENOS::CTX;
 constexpr VkFormat TARGET_FORMAT = VK_FORMAT_R8G8B8A8_UNORM;
 // xenos_ops.glsl's constants block: alu[512] vec4, fetch[192], vertex_base[96], texture_binding[32],
 // the alpha test and its reference, the guards met (the vertex shader's, the pixel shader's), the
-// window offset the positions were moved by, the primitive's kind (xenos.frag's generated parameters).
+// window offset the positions were moved by, the primitive's kind (xenos.frag's generated parameters),
+// each colour target's scale (std430: a float array straight after the primitive's word).
 constexpr u32 ALU_BYTES = 512 * 16, FETCH_AT = ALU_BYTES, VERTEX_BASE_AT = FETCH_AT + 192 * 4,
               TEXTURE_BINDING_AT = VERTEX_BASE_AT + 96 * 4, ALPHA_AT = TEXTURE_BINDING_AT + 32 * 4, GUARDS_AT = ALPHA_AT + 8,
-              WINDOW_AT = ALPHA_AT + 16, PRIMITIVE_AT = ALPHA_AT + 24, CONSTANT_BYTES = ALPHA_AT + 32;
+              WINDOW_AT = ALPHA_AT + 16, PRIMITIVE_AT = ALPHA_AT + 24, COLOR_SCALE_AT = ALPHA_AT + 28, CONSTANT_BYTES = ALPHA_AT + 48;
 constexpr u32 TEXTURE_BINDINGS = 16, MAX_COMMANDS = 256;
 
 struct push_block {
@@ -1754,6 +1756,12 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             const u32 prim = c.initiator & 0x3f, kind = prim == 1 ? 1u : (prim == 2 || prim == 3) ? 2u : 0u;
             std::memcpy(k + WINDOW_AT, window, sizeof window);
             std::memcpy(k + PRIMITIVE_AT, &kind, 4);
+        }
+        {
+            // Each colour target's exponent bias (RB_COLORn_INFO bits 20-25, signed): its output times 2^bias.
+            float scale[4];
+            for (u32 i = 0; i < 4; ++i) scale[i] = std::ldexp(1.0f, static_cast<i32>(c.reg(CTX::color_info(i)) << 6) >> 26);
+            std::memcpy(k + COLOR_SCALE_AT, scale, sizeof scale);
         }
         vmaFlushAllocation(vk->allocator, constants.allocation, 0, VK_WHOLE_SIZE);
 
