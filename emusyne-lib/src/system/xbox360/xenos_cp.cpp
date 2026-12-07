@@ -90,8 +90,9 @@ bool core::ram_read(u32 address, u32 &value, char *why, size_t why_size) const {
     return true;
 }
 
-bool core::settle_pending(char *why, size_t why_size) {
+bool core::settle_pending(const char *reason, char *why, size_t why_size) {
     if (!jobs_unsettled) return true;
+    if (draw_trace && tracing.load(std::memory_order_relaxed)) std::fprintf(stderr, "[xenos cp] waits for the renderer: %s\n", reason);
     jobs_unsettled = false;
     pending.clear();
     return renderer.settle(renderer.context, pending_job, port.ram, port.ram_size, why, why_size);
@@ -100,8 +101,17 @@ bool core::settle_pending(char *why, size_t why_size) {
 bool core::ram_write(u32 address, u32 value, char *why, size_t why_size) {
     u32 at = 0;
     if (!physical(address, at, why, why_size)) return false;
-    // A write the CPU can see comes after the resolves before it, as the GPU's fences do.
-    if (address != rb_rptr_addr && !settle_pending(why, why_size)) return false;
+    // A write the CPU can see comes after the resolves before it, as the GPU's fences do: in real
+    // time handed to the renderer to make once they are done, else made once they are.
+    if (address != rb_rptr_addr && jobs_unsettled) {
+        if (async_resolves.load(std::memory_order_relaxed) && renderer.write_later) {
+            if (draw_trace && tracing.load(std::memory_order_relaxed))
+                std::fprintf(stderr, "[xenos cp] memory write %08x = %08x (after the renderer)\n", address, value);
+            pending_job = renderer.write_later(renderer.context, at, gpu_swap(value, address));
+            return true;
+        }
+        if (!settle_pending("a CPU-visible write", why, why_size)) return false;
+    }
     // XBOX360_RESOLVE_TRACE=2: the CPU-visible writes packets make (not the read pointer's).
     if (draw_trace && address != rb_rptr_addr && tracing.load(std::memory_order_relaxed))
         std::fprintf(stderr, "[xenos cp] memory write %08x = %08x\n", address, value);
@@ -458,7 +468,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             if (opcode == COND_WRITE && !word(data)) return false;
             u32 v = 0;
             if (info & 0x10) {
-                if (!settle_pending(why, why_size) || !ram_read(poll, v, why, why_size)) return false;
+                if (!settle_pending("a memory poll", why, why_size) || !ram_read(poll, v, why, why_size)) return false;
             } else if (!read_register(poll, v, why, why_size)) {
                 return false;
             }
@@ -673,7 +683,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 return false;
             }
             cpu_int_status |= mask;
-            if (!settle_pending(why, why_size)) return false;
+            if (!settle_pending("an interrupt", why, why_size)) return false;
             return port.interrupt(port.context, mask, why, why_size) && skip_rest();
         }
         case DRAW_INDX:
@@ -695,7 +705,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 return false;
             if (c.needs_settle) {
                 // It reads a pending resolve's bytes: once they are in RAM, recorded again.
-                if (!settle_pending(why, why_size) ||
+                if (!settle_pending(c.needs_settle_why, why, why_size) ||
                     !capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded,
                              why, why_size))
                     return false;

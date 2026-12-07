@@ -85,7 +85,9 @@ struct render_command {
     // Memory the command reads overlaps a pending resolve it cannot read from the renderer's
     // picture: the CP waits for the resolves and records it again.
     bool needs_settle{};
-    // A resolve the renderer keeps a picture of, for texture_links: an 8:8:8:8 target's copy.
+    const char *needs_settle_why{""};
+    // A resolve the renderer keeps a picture of, for texture_links: an 8:8:8:8 target's copy
+    // (RB_COPY_DEST_INFO's red and blue swap applied by the view it binds).
     bool keep_picture{};
 };
 
@@ -112,6 +114,9 @@ struct renderer_port {
     // allocates reaches the machine's thread, which on EL1 cannot free it). False with `why`
     // where the renderer failed.
     bool (*settle)(void *context, u64 job, u8 *ram, u64 ram_size, char *why, size_t why_size){};
+    // A word for RAM at `at` (its bytes as RAM holds them), written once every job handed over
+    // before it is done, as a GPU's fence lands when the GPU gets there: the job's number.
+    u64 (*write_later)(void *context, u32 at, u32 stored){};
 };
 
 // Records the draw or resolve the register file describes (RB_MODECONTROL). `recorded` false where

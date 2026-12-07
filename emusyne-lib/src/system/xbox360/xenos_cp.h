@@ -84,7 +84,7 @@ private:
     u64 pending_job{};
     bool jobs_unsettled{};
     // Waits for every job handed over (their stores in RAM): false with `why` where one failed.
-    bool settle_pending(char *why, size_t why_size);
+    bool settle_pending(const char *reason, char *why, size_t why_size);
     u32 draws_since{}, skipped_since{};
     bool waiting{};
     // The last IM_LOAD of each shader type (vertex, pixel).

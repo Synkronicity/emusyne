@@ -161,6 +161,7 @@ bool copy_vertices(const shader &s, const u8 *ram, u64 ram_size, render_command 
         out.vertex_skip[slot] = static_cast<u32>(a);
         if (overlaps_pending(address, bytes)) {
             out.needs_settle = true;
+            out.needs_settle_why = "a vertex buffer in a pending resolve";
             return true;
         }
         if (!copy_memory(ram, ram_size, address, bytes, out, out.vertices[slot], "a vertex buffer", why, why_size))
@@ -221,6 +222,17 @@ bool copy_textures(const shader &s, const u8 *ram, u64 ram_size, render_command 
                     link = &p;
             if (!link) {
                 out.needs_settle = true;
+                static char detail[256];
+                const pending_surface *near = nullptr;
+                for (const auto &p : unsettled)
+                    if (u64{address} < p.end && u64{address} + bytes > p.begin) near = &p;
+                std::snprintf(detail, sizeof detail,
+                              "a texture in a pending resolve, not its whole surface (texture %08x format %u dim %u %ux%u pitch %u%s "
+                              "endian %u; resolve %08x %ux%u at (%u,%u) pitch %u endian %u picture %d)",
+                              address, format, dimension, width, height, pitch, tiled ? " tiled" : "", (c[1] >> 6) & 3,
+                              near ? near->begin : 0, near ? near->rect_w : 0, near ? near->rect_h : 0, near ? near->rect_x : 0,
+                              near ? near->rect_y : 0, near ? near->pitch : 0, near ? near->endian : 0, near ? int(near->picture) : -1);
+                out.needs_settle_why = detail;
                 return true;
             }
             out.texture_links[slot] = address + 1;
@@ -413,14 +425,16 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         if (overlaps_pending(out.reg(CTX::RB_COPY_DEST_BASE), dest_bytes) &&
             (out.rect_x || out.rect_y || out.rect_w < pitch || out.rect_h < height)) {
             out.needs_settle = true;
+            out.needs_settle_why = "a resolve into part of a pending one's destination";
             return true;
         }
         i32 index = 0;
         if (!copy_memory(ram, ram_size, out.reg(CTX::RB_COPY_DEST_BASE), dest_bytes, out, index, "a resolve's destination", why,
                          why_size))
             return false;
-        // A picture kept for texture_links: an 8:8:8:8 target's, red and blue as they are.
-        out.keep_picture = !float_target && !((info >> 24) & 1);
+        // A picture kept for texture_links: an 8:8:8:8 target's (its red and blue swapped, where
+        // the resolve swaps them, by the view the renderer binds).
+        out.keep_picture = !float_target;
     }
     out.what = render_command::kind::resolve;
     recorded = true;
@@ -478,6 +492,7 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
             if ((dma_size & 0xffffff) < (initiator >> 16)) return fail(why, why_size, "an index buffer shorter than its draw", dma_size);
             if (overlaps_pending(dma_base & ~(out.index_32 ? 3u : 1u), bytes)) {
                 out.needs_settle = true;
+                out.needs_settle_why = "an index buffer in a pending resolve";
                 return true;
             }
             if (!copy_memory(ram, ram_size, dma_base & ~(out.index_32 ? 3u : 1u), bytes, out, out.indices, "an index buffer", why, why_size))

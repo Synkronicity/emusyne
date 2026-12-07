@@ -17,14 +17,19 @@
 #include "system/xbox360/xenos_draw.h"
 
 struct vk_context;
+namespace XBOX360::XENOS {
+struct cp_port;
+}
 struct VmaAllocation_T;
 using VmaAllocation = VmaAllocation_T *;
 
 // Xenos's renderer (XENOS_GPU_PLAN.md, "The renderer"): draws the command processor's recorded
 // draws into the EDRAM's render targets and resolves them into guest memory's layout. A render
 // target is a Vulkan image per (EDRAM base, pitch), kept between batches as the EDRAM keeps its
-// contents. Each batch is one submission the renderer waits for before it returns, so the resolves'
-// bytes are ready when its job finishes.
+// contents. Each batch is one submission, not waited for: up to IN_FLIGHT run at once, and each
+// retires once its fence passes, its resolves' bytes written into RAM then (`memory`). The worker
+// counts a job finished only when its batch has retired, so a wait for a job is a wait for its
+// bytes in RAM.
 struct xenos_renderer {
     bool setup(vk_context *context);
     void teardown();
@@ -32,13 +37,19 @@ struct xenos_renderer {
     bool draw(std::vector<XBOX360::XENOS::render_command> &commands, std::vector<XBOX360::XENOS::ram_store> &stores,
               std::string &error);
 
-    // render_worker's interface: each batch waits for its own submission.
-    [[nodiscard]] bool busy() const { return false; }
-    void complete(bool) {}
-    void complete_within(u64) {}
+    // render_worker's interface: batches in flight; those whose fences passed retired (all of
+    // them, waiting, with `wait`); complete_within waits up to that long for the oldest.
+    [[nodiscard]] bool busy() const { return completed < submissions; }
+    void complete(bool wait);
+    void complete_within(u64 timeout_ns);
     [[nodiscard]] u64 submissions_made() const { return submissions; }
-    [[nodiscard]] u64 submissions_completed() const { return submissions; }
+    [[nodiscard]] u64 submissions_completed() const { return completed; }
     size_t queued_behind{};
+    // Where a retired batch's resolves are written: the CP's view of RAM (set before each batch).
+    const XBOX360::XENOS::cp_port *memory{};
+    // A word for RAM (as RAM holds it) once every batch submitted so far has retired: at once
+    // where none is in flight.
+    void write_after(u32 at, u32 stored);
 
 private:
     struct buffer {
@@ -82,6 +93,7 @@ private:
     struct batch_resources {
         std::vector<buffer> buffers;
         std::vector<image> images;
+        std::vector<VkImageView> views;
     };
 
     bool make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, buffer &out);
@@ -103,7 +115,8 @@ private:
     // A colour target format's image format (the capture refused the rest).
     static VkFormat color_format(u32 format);
     // XBOX360_RESOLVE_DUMP: a traced resolve's picture written to that folder (the count numbers them).
-    void dump_resolve(const XBOX360::XENOS::render_command &c, const u32 *pixels);
+    struct readback;
+    void dump_resolve(const readback &r, const u32 *pixels);
     u32 dumped_resolves{};
     // Textures decoded once: by their layout (format, endian, pitch, tiling, size, faces) and a hash
     // of their bytes as the draw captured them. Dropped once unused for TEXTURE_IDLE batches, and
@@ -122,7 +135,14 @@ private:
     void trim_textures();
     // Each resolve destination's last 8:8:8:8 picture (keep_picture), by its address: a draw's
     // texture linked to a resolve not yet in RAM (texture_links) reads it.
-    std::unordered_map<u32, image> pictures;
+    // A picture: its image, and a view of it with red and blue swapped, bound where its resolve
+    // swaps them (RB_COPY_DEST_INFO bit 24).
+    struct picture {
+        image img;
+        VkImageView swapped{};
+        bool swap{};
+    };
+    std::unordered_map<u32, picture> pictures;
 
     vk_context *vk{};
     VkDevice device{};
@@ -137,9 +157,42 @@ private:
     std::map<VkFormat, bool> blend_support;
     VkFormat depth_format{};
     std::map<std::pair<VkImage, VkImage>, VkFramebuffer> framebuffers;
-    VkDescriptorPool pool{};
-    VkCommandBuffer commands_buffer{};
-    VkFence fence{};
+    // A submission and what it holds until it retires: its command buffer, fence, descriptor
+    // pool and timestamps, the buffers and images it made, and its resolves' readbacks (each with
+    // its destination as captured, the rectangle written into it at retirement).
+    struct readback {
+        buffer data;
+        std::vector<u8> dest;
+        u32 address{}, info{}, pitch{}, rect_x{}, rect_y{}, rect_w{}, rect_h{};
+        bool traced{}, is_float{};
+    };
+    struct in_flight {
+        VkCommandBuffer cb{};
+        VkFence fence{};
+        VkDescriptorPool pool{};
+        VkQueryPool queries{};
+        bool used{};
+        u64 number{};
+        batch_resources made;
+        std::vector<readback> readbacks;
+        // For XBOX360_RENDER_TIMES: each command's kind (0 draw, 1 resolve with a copy, 2 clear).
+        std::vector<u8> kinds;
+        bool traced{};
+    };
+    static constexpr u32 IN_FLIGHT = 8;
+    // write_after's words, each with the submission it follows, in order.
+    struct later_write {
+        u64 after{};
+        u32 at{}, stored{};
+    };
+    std::vector<later_write> later_writes;
+    void write_now(u32 at, u32 stored);
+    std::array<in_flight, IN_FLIGHT> slots{};
+    u32 next_slot{};
+    u64 completed{};
+    // A retirement's failure (a store outside RAM), returned by the next batch.
+    std::string deferred_error;
+    void retire(in_flight &s);
     std::optional<xenos_shader_generator> vertex_generator, pixel_generator;
     std::unordered_map<u64, VkShaderModule> modules;
     std::unordered_map<u64, VkPipeline> pipelines;
