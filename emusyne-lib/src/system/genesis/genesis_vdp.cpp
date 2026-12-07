@@ -132,11 +132,12 @@ u16 core::read_counter() const
 {
     if (io.counter_latch) return io.counter_latch_value;
     u16 vcnt = bus->clock.vdp.vcount;
-    /*if (io.interlace_mode & 1) {
-        if (io.interlace_mode & 2) vcnt <<= 1;
-        vcnt = (vcnt & 0xFFFE) | ((vcnt >> 8) ^ 1);
-    }*/
     if (vcnt >= bus->clock.vdp.vcounter_jump_at) vcnt += bus->clock.vdp.vcounter_jump_add;
+    if (io.interlace_mode & 1) { // IM1, IM3: bit 0 shows bit 8 of the (IM3: doubled) counter
+        vcnt &= 0x1FF;
+        if (io.interlace_mode == IM_double_res) vcnt <<= 1;
+        vcnt = (vcnt & 0xFFFE) | ((vcnt >> 8) & 1);
+    }
     const u16 hcnt = bus->fast_vdp ? static_cast<u16>(fast_infer_slot() * 2)
                                    : bus->clock.vdp.hcount;
     return vcnt << 8 | hcnt;
@@ -1423,12 +1424,16 @@ bool core::in_window() const
             ((row >= window.top_row) && (row < window.bottom_row)));
 }
 
-void core::fetch_slice(u32 nt_base_addr, u32 col, u32 row, slice *slice, u32 plane_num)
+void core::fetch_slice(u32 nt_base_addr, u32 col, u32 vscroll, slice *slice, u32 plane_num)
 {
-    // IM3: tiles are 8x16, vertical coord doubles with field as LSB.
+    // IM3: tiles are 8x16 (64 bytes, 10-bit index), the line number doubles with the field as LSB,
+    // and the 11-bit vscroll counts in those doubled lines.
     const u32 il = (io.interlace_mode == IM_double_res) ? 1u : 0u;
     const u32 fine_mask = 7u + (il << 3);
-    u32 vrow = il ? ((row << 1) | (bus->clock.vdp.field & 1u)) : row;
+    const u32 tile_index_mask = il ? 0x3FFu : 0x7FFu;
+    const u32 line_y = il ? ((static_cast<u32>(bus->clock.vdp.vcount) << 1) | (bus->clock.vdp.field & 1u))
+                          : static_cast<u32>(bus->clock.vdp.vcount);
+    const u32 vrow = line_y + vscroll;
     u32 tile_row = (vrow >> (3 + il)) & io.foreground_height_mask;
     u32 tile_col = (col >> 3) & io.foreground_width_mask;
     u32 fine_row = vrow & fine_mask;
@@ -1437,20 +1442,19 @@ void core::fetch_slice(u32 nt_base_addr, u32 col, u32 row, slice *slice, u32 pla
         // Replace with a window fetch!
         slice->plane = 2;
         nt_base_addr = window.nt_base;
-        const u32 wy = il ? ((static_cast<u32>(bus->clock.vdp.vcount) << 1) | (bus->clock.vdp.field & 1u))
-                          : static_cast<u32>(bus->clock.vdp.vcount);
+        const u32 wy = line_y;
         tile_row = wy >> (3 + il);
         tile_col = fetcher.column << 1;
         fine_row = wy & fine_mask;
         foreground_width = latch.h40 ? 64 : 32;
     }
     else slice->plane = plane_num;
-    slice->v = row & io.foreground_height_mask_pixels;
+    slice->v = (vrow >> il) & io.foreground_height_mask_pixels;
     slice->h = (tile_col << 3) & io.foreground_width_mask_pixels;
     const u32 foreground_width_mask = foreground_width - 1;
     u32 tile_data = VRAM_read(nt_base_addr + (tile_row * foreground_width) + tile_col);
     u32 vflip = (tile_data >> 12) & 1;
-    u32 tile_addr = (tile_data & 0x7FF) << (5 + il);
+    u32 tile_addr = (tile_data & tile_index_mask) << (5 + il);
     tile_addr += (vflip ? (fine_mask - fine_row) : fine_row) << 2;
 
     const u8 *ptr = reinterpret_cast<u8 *>(VRAM) + tile_addr;
@@ -1472,7 +1476,7 @@ void core::fetch_slice(u32 nt_base_addr, u32 col, u32 row, slice *slice, u32 pla
     tile_col = (tile_col + 1) & foreground_width_mask;
     tile_data = VRAM_read(nt_base_addr + (tile_row * foreground_width) + tile_col);
 
-    tile_addr = (tile_data & 0x7FF) << (5 + il);
+    tile_addr = (tile_data & tile_index_mask) << (5 + il);
     vflip = (tile_data >> 12) & 1;
     tile_addr += (vflip ? (fine_mask - fine_row) : fine_row) << 2;
 
@@ -1500,11 +1504,11 @@ struct spr_out {
     u32 gfx; // tile # in VRAM
 };
 
-u32 core::fetch_sprites(spr_out *sprites, u32 vcount, u32 sprites_max_on_line)
+u32 core::fetch_sprites(spr_out *sprites, u32 vcount, u32 field, u32 sprites_max_on_line)
 {
     // In interlace double-res the sprite Y space doubles: 10-bit Y, 256 offset, 16-line cells.
     const u32 il = (io.interlace_mode == IM_double_res) ? 1u : 0u;
-    const u32 compare_y = (il ? ((vcount << 1) | (bus->clock.vdp.field & 1u)) : vcount) + (128u << il);
+    const u32 compare_y = (il ? ((vcount << 1) | (field & 1u)) : vcount) + (128u << il);
     u16 *sprite_table_ptr = VRAM + io.sprite_table_addr;
     u32 num = 0;
     u16 next_sprite = 0;
@@ -1554,19 +1558,22 @@ static inline u32 sprite_tile_index(u32 tile_x, u32 tile_y, u32 hsize, u32 vsize
 void core::render_sprites()
 {
     // Render sprites for the next line!
-    const i32 vc = (bus->clock.vdp.vcount == (bus->clock.timing.frame.scanlines_per-1)) ? 0 : bus->clock.vdp.vcount + 1;
+    const bool wraps = bus->clock.vdp.vcount == (bus->clock.timing.frame.scanlines_per-1);
+    const i32 vc = wraps ? 0 : bus->clock.vdp.vcount + 1;
     if (vc > bus->clock.vdp.bottom_rendered_line) return;
+    const u32 field = (bus->clock.vdp.field ^ (wraps ? 1u : 0u)) & 1u;
 
     for (auto & s : sprite_line_buf) s = {};
 
     spr_out sprites[20]; // Up to 20 can be visible on a line!
 
-    const u32 num_sprites = fetch_sprites(&sprites[0], vc, line.sprite_mappings);
+    const u32 num_sprites = fetch_sprites(&sprites[0], vc, field, line.sprite_mappings);
 
     const i32 xmax = latch.h40 ? 320 : 256;
 
     const u32 il = (io.interlace_mode == IM_double_res) ? 1u : 0u;
-    const u32 cur_y = (il ? ((static_cast<u32>(vc) << 1) | (bus->clock.vdp.field & 1u)) : static_cast<u32>(vc)) + (128u << il);
+    const u32 cur_y = (il ? ((static_cast<u32>(vc) << 1) | field) : static_cast<u32>(vc)) + (128u << il);
+    const u32 sprite_tile_mask = il ? 0x3FFu : 0x7FFu; // pattern index wraps inside 64K VRAM
     u32 total_tiles = 0;
     u32 max_tiles = latch.h40 ? 40 : 32;
     u32 dot_overflow_amount = latch.h40 ? 40 : 32;
@@ -1587,7 +1594,7 @@ void core::render_sprites()
 
         //if (bus->clock.vdp.vcount == 80) printf("\nSPRITE NUM:%d HSIZE: %d VSIZE:%d", spr, sp->hsize, sp->vsize);
         for (u32 tx = 0; tx < sp->hsize; tx++) { // Render across tiles...
-            const u32 tile_num = sp->gfx + sprite_tile_index(tx, sp_ytile, sp->hsize, sp->vsize, sp->hflip, sp->vflip);
+            const u32 tile_num = (sp->gfx + sprite_tile_index(tx, sp_ytile, sp->hsize, sp->vsize, sp->hflip, sp->vflip)) & sprite_tile_mask;
             const u32 tile_addr = (tile_num << (5 + il)) + tile_y_addr_offset;
             i32 x = (static_cast<i32>(sp->hpos) - 128) + (static_cast<i32>(tx) * 8);
             const u8 *ptr = reinterpret_cast<u8 *>(VRAM) + tile_addr;
@@ -1752,7 +1759,7 @@ void core::render_16_more()
             ringbuf[0].head = (head + (fetcher.fine_x[0] + 1)) & 31;
         }
 
-        fetch_slice(plane == 0 ? io.plane_a_table_addr : io.plane_b_table_addr, fetcher.hscroll[plane], vscrolls[plane]+bus->clock.vdp.vcount, &slice, plane);
+        fetch_slice(plane == 0 ? io.plane_a_table_addr : io.plane_b_table_addr, fetcher.hscroll[plane], vscrolls[plane], &slice, plane);
         //u32 col = fetcher.column;
         fetcher.hscroll[plane] = (fetcher.hscroll[plane] + 16) & plane_wrap;
 
@@ -1785,7 +1792,7 @@ void core::render_left_column()
     for (u32 pl = 0; pl < 2; pl++) {
         const u32 plane = pl;
         const u32 hs = fetcher.hscroll[plane];
-        fetch_slice(plane == 0 ? io.plane_a_table_addr : io.plane_b_table_addr, hs & 0x3F0, vscrolls[plane]+bus->clock.vdp.vcount, &slice, plane);
+        fetch_slice(plane == 0 ? io.plane_a_table_addr : io.plane_b_table_addr, hs & 0x3F0, vscrolls[plane], &slice, plane);
         const u32 fine_x = fetcher.fine_x[plane];
         if ((((plane == 0) && (!in_window())) || (plane == 1)) && (fine_x > 0)) {
             render_to_ringbuffer(plane, &slice, 16 - fine_x, 15);

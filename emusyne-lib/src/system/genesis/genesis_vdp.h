@@ -133,8 +133,8 @@ private:
     [[nodiscard]] u32 window_transitions_off() const;
     [[nodiscard]] u32 window_transitions_on() const;
     [[nodiscard]] bool in_window() const;
-    void fetch_slice(u32 nt_base_addr, u32 col, u32 row, slice *slice, u32 plane_num);
-    u32 fetch_sprites(struct spr_out *sprites, u32 vcount, u32 sprites_max_on_line);
+    void fetch_slice(u32 nt_base_addr, u32 col, u32 vscroll, slice *slice, u32 plane_num);
+    u32 fetch_sprites(struct spr_out *sprites, u32 vcount, u32 field, u32 sprites_max_on_line);
     template<bool do_debug> void output_16();
     template<bool do_debug> void render_left_column();
     template<bool do_debug> void render_16_more();
