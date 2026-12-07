@@ -226,27 +226,16 @@ void core::watch_voice_mix(u64 frame, bool mixed, bool rendering) {
 }
 #endif
 
-// With the DSPs off no encoder filters the LFE bin, which runs 20-30 dB hot above 120 Hz. Off: the
-// encoder's own lowpass, Y:800's four sections, as the tap runs it. Symphony: its 8th-order Butterworth
-// at 120 Hz (48 kHz, four sections b0 b1 b2 a1 a2).
+// With the DSPs off no encoder filters the LFE bin, which runs 20-30 dB hot above 120 Hz: the encoder's own
+// lowpass, Y:800's four sections, as the tap runs it (Symphony and Off alike).
 void core::lfe_lowpass_without_dsps(std::array<f32, 32 * 6> &frames) {
-    static constexpr f64 butterworth[4][5]{
-        {6.149531626834221e-05, 0.00012299063253668442, 6.149531626834221e-05, -1.9936440506040929, 0.99389003186916625},
-        {6.1150131450622084e-05, 0.00012230026290124417, 6.1150131450622084e-05, -1.9824533502391473, 0.98269795076494981},
-        {6.0888545207621553e-05, 0.00012177709041524311, 6.0888545207621553e-05, -1.973972869306222, 0.97421642348705262},
-        {6.0747906948168462e-05, 0.00012149581389633692, 6.0747906948168462e-05, -1.9694134549270443, 0.96965644655483685}};
-    const bool symphony = symphony_reverb.load(std::memory_order_relaxed);
-    if (!symphony && !apu.ep.has_y_rom()) return;
+    const auto &ep = apu.ep;
+    if (!ep.has_y_rom()) return;
     std::array<f64, 32> v;
     for (u32 k = 0; k < 32; ++k) v[k] = frames[k * 6 + 5];
     for (u32 s = 0; s < 4; ++s) {
-        f64 b0, b1, b2, a1, a2;
-        if (symphony) {
-            b0 = butterworth[s][0], b1 = butterworth[s][1], b2 = butterworth[s][2], a1 = butterworth[s][3], a2 = butterworth[s][4];
-        } else {
-            const auto q = [&](u32 n) { return static_cast<f64>(static_cast<i32>(apu.ep.y_rom[s * 5 + n] << 8) >> 8) * (1.0 / 8388608.0); };
-            a1 = 2 * q(0), a2 = q(1), b0 = q(2), b1 = 2 * q(3), b2 = q(4);
-        }
+        const auto q = [&](u32 n) { return static_cast<f64>(static_cast<i32>(ep.y_rom[s * 5 + n] << 8) >> 8) * (1.0 / 8388608.0); };
+        const f64 a1 = 2 * q(0), a2 = q(1), b0 = q(2), b1 = 2 * q(3), b2 = q(4);
         auto &[x1, x2, y1, y2] = apu_host.surround.lfe_without_dsps[s];
         for (f64 &x : v) {
             const f64 y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
