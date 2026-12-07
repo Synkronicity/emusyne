@@ -384,6 +384,7 @@ void core::new_frame(void* ptr, u64 key, u64 cur_clock, u32 jitter)
     //printf("\nNEW FRAME clk:%lld", bus->clock.master_cycle_count);
     bus->clock.vdp.vcount = -1;
     bus->clock.vdp.vblank_active = 0;
+    if (bus->vdp.interlace_smooth && bus->vdp.io.interlace_mode == IM_double_res) bus->vdp.smooth_interlace_fields();
     bus->vdp.display->active_draw_buffer ^= 1;
     bus->clock.vdp.field = bus->vdp.display->active_draw_buffer;
     bus->clock.current_back_buffer = bus->vdp.display->active_draw_buffer;
@@ -413,6 +414,34 @@ void core::new_frame(void* ptr, u64 key, u64 cur_clock, u32 jitter)
     bus->vdp.set_clock_divisor();
 }
 
+
+// Runs once per field, after the field in the active buffer is complete. The present weaves the
+// two field buffers; where the newest field changed since the last field of its parity, the older
+// field's row is replaced with the newest field's row above it, so motion does not comb.
+void core::smooth_interlace_fields()
+{
+    const u32 rows = static_cast<u32>(bus->clock.vdp.bottom_rendered_line) + 1;
+    if (rows < 2 || rows > 240) return;
+    constexpr u32 W = 1280;
+    const u32 pa = display->active_draw_buffer & 1;
+    const u16 *a = static_cast<const u16 *>(display->output[pa]);
+    u16 *b = static_cast<u16 *>(display->output[pa ^ 1]);
+    std::vector<u16> &hist = field_history[pa];
+    if (hist.size() != W * 240) hist.assign(W * 240, 0xFFFF);
+
+    for (u32 y = 0; y < rows; y++) {
+        // Field 0 is on even output lines: B's row y lies between A's rows y-1 and y (A odd), or y and y+1 (A even).
+        const u32 up = pa ? (y ? y - 1 : 0) : y;
+        const u32 down = pa ? y : ((y + 1 < rows) ? y + 1 : y);
+        const u16 *a_up = a + up * W, *a_down = a + down * W;
+        const u16 *h_up = hist.data() + up * W, *h_down = hist.data() + down * W;
+        u16 *b_row = b + y * W;
+        for (u32 x = 0; x < W; x++) {
+            if ((a_up[x] != h_up[x]) || (a_down[x] != h_down[x])) b_row[x] = a_up[x];
+        }
+    }
+    memcpy(hist.data(), a, rows * W * sizeof(u16));
+}
 
 void core::print_scroll_info()
 {

@@ -361,6 +361,7 @@ core::core(jsm::systems in_kind) :
     create_scheduling_lookup_table();
     scheduler.max_block_size = 20;
     fast_vdp = core_option_default(kind, "fast_vdp") != 0;
+    vdp.interlace_smooth = core_option_default(kind, "interlace_smooth") != 0;
     scheduler.run.ptr = this;
     apply_vdp_mode();
     if (core_option_default(kind, "m68k_speed") != 0) set_m68k_speed_mode(true);
@@ -681,6 +682,7 @@ void core::option_changed(const char *key, i32 value)
         apply_vdp_mode();
     }
     else if (strcmp(key, "vdp_trace") == 0) v_opts.vdp.ex_trace = value != 0;
+    else if (strcmp(key, "interlace_smooth") == 0) vdp.interlace_smooth = value != 0;
     else if (strcmp(key, "sh2_cached") == 0) {
         if (mars) {
             bool on = value != 0;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vector>
+
 #include "helpers/int.h"
 #include "helpers/physical_io.h"
 
@@ -84,6 +86,7 @@ private:
     void recalc_window();
     template<bool do_debug> void write_vdp_reg(u16 rn, u16 val);
     void print_scroll_info();
+    void smooth_interlace_fields();
     template<bool do_debug> void dma_run_if_ready();
     template<bool do_debug> void write_data_port(u16 val, bool is_cpu);
     void render_sprites();
@@ -143,6 +146,8 @@ public:
     [[nodiscard]] bool hblank_now() const; // the HBLANK status bit, also the 32X's HBLK
     sprite_pixel sprite_line_buf[320];
     u16 *cur_output{};
+    bool interlace_smooth{}; // display option: no combing where the two double-res fields differ
+    std::vector<u16> field_history[2]; // last field of each parity, as rendered
     cvec_ptr<physical_io_device> display_ptr{};
     JSM_DISPLAY *display{};
     u32 cur_pixel{};

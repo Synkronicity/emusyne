@@ -132,6 +132,8 @@ CT_OPTION_CHOICES(sh2_mode_choices,
     CT_CHOICE("cached_interpreter", "Cached interpreter", 1));
 CT_OPTIONS(genesis_options,
     CT_CORE_OPTION_BOOL("fast_vdp", "Fast VDP (whole-line)", 0, CT_OPTION_CATEGORY("Graphics")),
+    CT_CORE_OPTION_BOOL("interlace_smooth", "Smooth interlaced video", 0, CT_OPTION_NOT_RECORDED,
+        CT_OPTION_CATEGORY("Graphics")),
     CT_CORE_OPTION_BOOL("vdp_trace", "VDP: trace", 0, CT_OPTION_VOLATILE,
         CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Debug")),
     CT_M68K_SPEED_OPTION(m68k_speed_choices));
@@ -139,6 +141,8 @@ CT_OPTIONS(mars_options,
     CT_CORE_OPTION_CHOICE("sh2_interleave", "SH-2 Interleave", 33, sh2_interleave_choices,
         CT_OPTION_CATEGORY("CPU")),
     CT_CORE_OPTION_BOOL("fast_vdp", "Fast VDP (whole-line)", 1, CT_OPTION_CATEGORY("Graphics")),
+    CT_CORE_OPTION_BOOL("interlace_smooth", "Smooth interlaced video", 0, CT_OPTION_NOT_RECORDED,
+        CT_OPTION_CATEGORY("Graphics")),
     CT_CORE_OPTION_CHOICE("sh2_cached", "SH-2 CPU Mode", 1, sh2_mode_choices, CT_OPTION_CATEGORY("CPU")),
     CT_M68K_SPEED_OPTION(m68k_speed_choices));
 
