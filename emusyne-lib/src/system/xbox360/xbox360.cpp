@@ -657,11 +657,20 @@ void core::run_parallel(u64 slice, const std::array<bool, 6> &runs) {
     ci.collect();
 }
 
-// The 1888 kernel's idle loop (0x8005F2A8 sets EE, then 0x8005F2AC-0x8005F2BC): two priority
-// hints (or r1,r1,r1 and or r31,r31,r31), the processor block's byte +8 loaded into r3, compared
-// with 0, and back while it is 0. An interrupt's DPC request or another processor sets the byte.
-static constexpr u64 IDLE_TOP = 0x8005f2ac, IDLE_END = 0x8005f2c0;
+// The kernel's idle loop: two priority hints (or r1,r1,r1 and or r31,r31,r31), the processor
+// block's byte +8 loaded into r3, compared with 0, and back while it is 0. An interrupt's DPC
+// request or another processor sets the byte. The same five words in each kernel seen, at 1888's
+// 0x8005F2AC (0x8005F2A8 sets EE) and 17559's 0x8007588C; a thread is parked only where RAM holds
+// them at its loop's top.
+static constexpr std::array<u64, 2> IDLE_TOPS{0x8005f2ac, 0x8007588c};
 static constexpr std::array<u32, 5> IDLE_WORDS{0x7c210b78, 0x7ffffb78, 0x886d0008, 0x28030000, 0x41e2fff0};
+static constexpr u64 IDLE_BYTES = 4 * IDLE_WORDS.size();
+// The top of the idle loop `pc` is in, or 0.
+static constexpr u64 idle_top_of(u64 pc) {
+    for (const u64 top : IDLE_TOPS)
+        if (pc >= top && pc < top + IDLE_BYTES) return top;
+    return 0;
+}
 
 // Free running (xbox360_bus.h): real time, every thread started, nothing that needs the fixed
 // interleaving, and not turned off (XBOX360_THREADED=0).
@@ -679,7 +688,7 @@ bool core::free_turn(PPC::core &c) {
     // found nothing deliverable there (or EE clear), no decrementer pending, and away from the idle
     // loop: the turn needs no machine lock. A change it misses here rings its bell and comes at the
     // next turn, as before.
-    const bool idle_pc = idle_parking && c.regs.pc >= IDLE_TOP && c.regs.pc < IDLE_END;
+    const bool idle_pc = idle_parking && idle_top_of(c.regs.pc);
     const bool quiet = !std::atomic_ref<bool>(c.dec_pending).load(std::memory_order_acquire) && !idle_pc &&
                        (!(c.regs.msr & PPC::MSR_EE) || (iic_none[t] && iic.version[t].load(std::memory_order_acquire) == iic_seen[t]));
     if (quiet && !lock_every_turn) parked = false;
@@ -1277,7 +1286,7 @@ void core::setup_ci() {
     // The kernel's idle loop stays the CI's free running: its cells charge the budget, so a chunk
     // spinning there ends within FREE_CHUNK and the next turn parks the thread (idle_parked).
     m.charged = [](void *opaque, u64 ea) {
-        return static_cast<core *>(opaque)->idle_parking && ea >= IDLE_TOP && ea < IDLE_END;
+        return static_cast<core *>(opaque)->idle_parking && idle_top_of(ea);
     };
     // The registers native code may do itself (jit::io_spec), free running: each thread's task
     // priority at the interrupt controller (+0x08 of its block, doublewords: the kernel's IRQL, read
@@ -1378,13 +1387,14 @@ void core::log_state(const PPC::core &c, const char *what) const {
 // until something changes. The loop would see another thread's store at its next slice start, as
 // the check does.
 bool core::idle_parked(PPC::core &c) {
-    if (!idle_parking || c.regs.pc < IDLE_TOP || c.regs.pc >= IDLE_END || (c.regs.pc & 3)) return false;
+    const u64 top = idle_parking && !(c.regs.pc & 3) ? idle_top_of(c.regs.pc) : 0;
+    if (!top) return false;
     if (!(c.regs.msr & PPC::MSR_EE) || std::atomic_ref<bool>(c.dec_pending).load(std::memory_order_acquire) ||
         iic.deliverable(c.regs.pir) != IIC::VECTOR_NONE)
         return false;
     if (!ram) return false;
     for (u32 i = 0; i < IDLE_WORDS.size(); ++i) {
-        const u8 *w = ram + (IDLE_TOP - 0x80000000u) + 4 * i;
+        const u8 *w = ram + (top - 0x80000000u) + 4 * i;
         if ((u32{w[0]} << 24 | u32{w[1]} << 16 | u32{w[2]} << 8 | w[3]) != IDLE_WORDS[i]) return false;
     }
     // Translated as thread c's (free running, its host thread already names it: tls_cpu).
@@ -1395,7 +1405,7 @@ bool core::idle_parked(PPC::core &c) {
     const translation t = translate(c.mode64() ? ea : ea & 0xffffffffu, access::read);
     running = was;
     if (t.what != translation::kind::ram || t.physical >= RAM_SIZE || ram[t.physical]) return false;
-    c.regs.pc = IDLE_TOP;
+    c.regs.pc = top;
     c.regs.gpr[3] = 0;
     c.regs.crf[0] = static_cast<u8>(2 | (c.regs.xer >> 31)); // EQ, and SO from XER
     return true;
@@ -1474,21 +1484,26 @@ void core::reboot() {
     rebooting = false;
 }
 
+// The frontend stopped running the machine (paused, a menu open): its next frame anchors the
+// real-time clock again, so the time it stood still is not caught up. Only a flag here: this is the
+// frontend's thread, maybe while a frame still runs on the machine's.
+void core::pause() { rt_paused.store(true, std::memory_order_release); }
+
 void core::run_cpu(u64 budget) {
     if (smc.reboot_asked.load(std::memory_order_acquire)) reboot();
     if (real_time && rt_unanchored) {
         rt_anchor_counter = host_clock.counter();
         rt_anchor_machine = machine_cycles;
         rt_unanchored = rt_suspended = false;
+        rt_paused.store(false, std::memory_order_relaxed);
     }
     if (real_time && rt_suspended) {
-        // Back from between frames: a pause longer than the service's gap (the frontend paused, a
-        // debugger) starts the clock again from where the machine is, as the Xbox's resume does.
-        const u64 counter = host_clock.counter();
-        if (static_cast<unsigned __int128>(counter - rt_suspend_counter) * 1'000'000'000u >
-            static_cast<unsigned __int128>(DYNAMIC::service::max_gap_ns) * host_clock.counter_hz) {
+        // Back from the frontend's pause: the clock starts again from where the machine stood when
+        // it stopped, as the Xbox's resume does. Any other gap between frames (a slow frame, a host
+        // hitch) is time the machine catches up.
+        if (rt_paused.exchange(false, std::memory_order_acq_rel)) {
             rt_anchor_machine = std::max(machine_cycles, rt_machine_at(rt_suspend_counter));
-            rt_anchor_counter = counter;
+            rt_anchor_counter = host_clock.counter();
         }
         rt_suspended = false;
     }

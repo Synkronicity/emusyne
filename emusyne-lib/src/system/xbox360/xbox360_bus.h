@@ -591,6 +591,7 @@ struct core final : jsm_system {
     void load_BIOS(multi_file_set &files) override;
     void describe_io() override;
     void get_framevars(framevars &out) override;
+    void pause() override;
 
     // xbox360_memory.cpp
     u64 read(u64 ea, u32 size);
@@ -625,9 +626,10 @@ struct core final : jsm_system {
     // Real-time timing, the default ("xbox360_timing"; XBOX360_TIMING=fixed for the fixed clock, which
     // is for reproducing and checking: it is the same every run). Machine time is the host's clock,
     // one for one: anchor + (host now - anchor) at 3.2 GHz, never slipping (audio plays at its rate:
-    // a host hitch is caught up, not dropped). Only a pause between frames longer than the Xbox
-    // service's gap (100 ms: the frontend paused, a debugger) starts the clock again from where the
-    // machine stands. The instructions run do not move it: each round the threads take their turns
+    // a host hitch is caught up, not dropped). Only the frontend's pause (jsm_system::pause: it
+    // stopped running the machine, paused or a menu open) starts the clock again from where the
+    // machine stands, at the next frame; a gap between frames is not taken for one, however long (a
+    // slow frame, a hitch). The instructions run do not move it: each round the threads take their turns
     // as in the fixed clock, then the machine is advanced to the clock's time event by event (each
     // millisecond's devices, each display event, each decrementer); with every thread idle it waits
     // in real time for the next event, as the original Xbox's uncapped timing parks
@@ -637,6 +639,8 @@ struct core final : jsm_system {
     u64 rt_anchor_counter{}, rt_anchor_machine{};
     u64 rt_suspend_counter{}, rt_waits{}, rt_wait_ticks{};
     bool rt_suspended{};
+    // The frontend paused the machine since its last frame (pause(), from the frontend's thread).
+    std::atomic<bool> rt_paused{false};
     // The clock is anchored by the machine's own thread at its first round: the counter read
     // outside the VM (where the board hands the timer over) runs without the VM's offset.
     bool rt_unanchored{true};
