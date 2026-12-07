@@ -1465,7 +1465,9 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                     current = VK_NULL_HANDLE;
                 }
             };
-            edram_sync(cb, *t, sx0, sy0, sx1, sy1, end_pass);
+            // A draw that writes no colour (a Z pass) leaves the colour target's tiles to whoever
+            // wrote them last: its target may share EDRAM with the depth.
+            if (c.reg(CTX::RB_COLOR_MASK) & 0xf) edram_sync(cb, *t, sx0, sy0, sx1, sy1, end_pass);
             edram_sync(cb, *zt, sx0, sy0, sx1, sy1, end_pass);
         }
         VkExtent2D extent{};

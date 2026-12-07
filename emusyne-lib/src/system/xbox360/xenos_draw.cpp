@@ -19,7 +19,7 @@ namespace XBOX360::XENOS {
 namespace {
 
 // RB_MODECONTROL's EDRAM modes (Xenia's ModeControl).
-constexpr u32 MODE_COLOR_DEPTH = 4, MODE_COPY = 6;
+constexpr u32 MODE_COLOR_DEPTH = 4, MODE_DEPTH = 5, MODE_COPY = 6;
 // VGT_DRAW_INITIATOR: the primitive (bits 0-5), where indices come from (6-7: 2 generated).
 constexpr u32 SOURCE_DMA = 0, SOURCE_AUTO_INDEX = 2;
 // Vertex formats (Xenia's VertexFormat) the renderer fetches.
@@ -537,7 +537,11 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
     const u32 mode = out.reg(CTX::RB_MODECONTROL) & 7;
     const u32 source = (initiator >> 6) & 3;
     if (source != SOURCE_AUTO_INDEX && source != SOURCE_DMA) return fail(why, why_size, "a draw's indices from the packet", initiator);
-    if (mode == MODE_COLOR_DEPTH) {
+    if (mode == MODE_COLOR_DEPTH || mode == MODE_DEPTH) {
+        // Depth only (a Z pass): no colour target written whatever RB_COLOR_MASK says (Xenia's
+        // GetNormalizedColorMask gives none outside colour-and-depth); the pixel shader still runs
+        // for its kills.
+        if (mode == MODE_DEPTH) out.context[CTX::RB_COLOR_MASK - render_command::CONTEXT_BASE] = 0;
         if (!(out.reg(CTX::RB_COLOR_MASK) & 0xffff) && !(out.reg(CTX::RB_DEPTHCONTROL) & 3)) return true; // nothing written
         if (!shader_usable(vs, "vertex", why, why_size) || !shader_usable(ps, "pixel", why, why_size)) return false;
         out.vs = vs;
@@ -574,7 +578,7 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
         out.vs = vs;
         return capture_resolve(ram, ram_size, out, recorded, why, why_size);
     }
-    return fail(why, why_size, "a draw in an EDRAM mode other than colour-and-depth and copy", out.reg(CTX::RB_MODECONTROL));
+    return fail(why, why_size, "a draw in an EDRAM mode other than colour-and-depth, depth and copy", out.reg(CTX::RB_MODECONTROL));
 }
 
 } // namespace XBOX360::XENOS
