@@ -1004,6 +1004,22 @@ void xenos_renderer::retire(in_flight &slot) {
                 }
             };
             u8 *const base = memory->ram + r.address;
+            if (format == 7) {
+                // 2:10:10:10, unsigned normalised: red bits 0-9, green 10-19, blue 20-29, alpha 30-31;
+                // one 32-bit word a pixel at its tiled place.
+                const auto unorm = [&](u16 h, float steps) {
+                    const float v = half_to_float(h) * scale;
+                    return static_cast<u32>(std::nearbyint(std::clamp(std::isnan(v) ? 0.0f : v, 0.0f, 1.0f) * steps));
+                };
+                for (u32 y = 0; y < r.rect_h; ++y)
+                    for (u32 x = 0; x < r.rect_w; ++x) {
+                        const u16 *p = halves + 4 * (size_t{y} * r.rect_w + x);
+                        const size_t at = 4 * size_t{X::tiled_offset_2d(r.rect_x + x, r.rect_y + y, r.pitch, 2)};
+                        if (at + 4 > r.dest.size()) continue;
+                        const u32 word = swapped(unorm(p[0], 1023.0f) | unorm(p[1], 1023.0f) << 10 | unorm(p[2], 1023.0f) << 20 | unorm(p[3], 3.0f) << 30);
+                        std::memcpy(base + at, &word, 4);
+                    }
+            } else
             for (u32 y = 0; y < r.rect_h; ++y)
                 for (u32 x = 0; x < r.rect_w; ++x) {
                     const u16 *p = halves + 4 * (size_t{y} * r.rect_w + x);

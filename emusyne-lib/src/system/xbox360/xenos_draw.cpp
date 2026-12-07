@@ -548,13 +548,14 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         const u32 source_format = depth_source ? 0 : (out.reg(CTX::color_info(out.resolve_source())) >> 16) & 0xf;
         const u32 dest_format = (info >> 7) & 0x3f, number = (info >> 13) & 7;
         // A target the renderer keeps as half floats (16:16:16:16, fixed point or float; 2:10:10:10
-        // float): into 16:16:16:16 (26), unsigned or signed normalised, or 16:16:16:16 float (32),
-        // each value times 2^(the exponent bias, bits 16-21, signed) first: the renderer converts
-        // them at retirement.
+        // float): into 16:16:16:16 (26), unsigned or signed normalised, 16:16:16:16 float (32), or
+        // 2:10:10:10 (7) unsigned normalised, each value times 2^(the exponent bias, bits 16-21,
+        // signed) first: the renderer converts them at retirement.
         const bool wide_source = source_format == 3 || source_format == 5 || source_format == 7 || source_format == 0xc;
         if (wide_source) {
-            if (!((dest_format == 26 && number <= 1) || (dest_format == 32 && number == 7)))
-                return fail(why, why_size, "a 16:16:16:16 or 2:10:10:10 float target resolved into a format other than 16:16:16:16 (normalised) or its float", info);
+            if (!((dest_format == 26 && number <= 1) || (dest_format == 32 && number == 7) || (dest_format == 7 && number == 0)))
+                return fail(why, why_size, "a 16:16:16:16 or 2:10:10:10 float target resolved into a format other than 16:16:16:16 "
+                                           "(normalised) or its float, or 2:10:10:10 unsigned", info);
             if ((info >> 24) & 1) return fail(why, why_size, "a 16:16:16:16 resolve swapping red and blue", info);
             if (command == 0 && !(source_format == 7 && dest_format == 32 && !((info >> 16) & 0x3f)))
                 return fail(why, why_size, "a raw resolve of a 16:16:16:16 target into another format", info);
@@ -583,7 +584,7 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // base down by whole bands for each tile: the 17559 kernel resolves a 1280x720 front
         // buffer as three 240-row tiles at bases 224 and 480 rows on, the last at 1fc9d000 with
         // 720 rows from there running past 512 MB.
-        const u32 dest_bytes = tiled_bytes_2d(pitch, std::min(height, out.rect_y + out.rect_h), wide_source ? 3 : 2);
+        const u32 dest_bytes = tiled_bytes_2d(pitch, std::min(height, out.rect_y + out.rect_h), wide_source && dest_format != 7 ? 3 : 2);
         if (overlaps_pending(out.reg(CTX::RB_COPY_DEST_BASE), dest_bytes) &&
             (out.rect_x || out.rect_y || out.rect_w < pitch || out.rect_h < height)) {
             out.needs_settle = true;
