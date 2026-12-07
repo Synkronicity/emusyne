@@ -377,17 +377,16 @@ inline void draw_audio_signal_path(ImDrawList *dl, ImVec2 origin, float avail_w,
         : str.bus_6ch_sub;
 
     const char *ep_title = hp ? str.ep_headphones : str.ep_speakers;
-    char ep_sub[40];
-    if (route.host_channels >= 6) {
-        if (hp && route.headphones == xbox_audio_route::hp_mode::os_spatial) {
-            std::snprintf(ep_sub, sizeof(ep_sub), "%s", route.mac_spatial ? "Spatial 6ch" : "Spatial 6ch Bed");
-        } else {
-            std::snprintf(ep_sub, sizeof(ep_sub), "5.1 Surround");
-        }
+    const char *ep_sub = "2.0 Stereo";
+    if (route.ring_channels == 2) {
+        ep_sub = "2.0 Stereo";
+    } else if (hp && route.headphones == xbox_audio_route::hp_mode::os_spatial) {
+        ep_sub = route.mac_spatial ? "Apple Spatial" : "Spatial 6ch Bed";
     } else if (hp && route.headphones == xbox_audio_route::hp_mode::binaural) {
-        std::snprintf(ep_sub, sizeof(ep_sub), "3D Binaural");
-    } else {
-        std::snprintf(ep_sub, sizeof(ep_sub), "2.0 Stereo");
+        ep_sub = "3D Binaural";
+    } else if ((hp && route.headphones == xbox_audio_route::hp_mode::discrete_51) ||
+               (!hp && route.speakers == xbox_audio_route::spk_mode::surround_51)) {
+        ep_sub = "5.1 Surround";
     }
 
     const char *proc_to_ep_badge = "2ch";

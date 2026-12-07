@@ -1735,12 +1735,17 @@ static bool listed_option(const jsm_core_option &opt, bool live) {
     return true;
 }
 
-static bool is_os_spatial_choice_available(const jsm_core_option &opt, int idx,
+static bool is_xbox_audio_choice_available(const jsm_core_option &opt, int idx,
                                            const AppSettings &settings, const char *core_key) {
     if (!opt.key[0] || idx < 0 || idx >= opt.num_choices) return true;
-    if (std::strcmp(opt.key, "headphones_spatial") != 0) return true;
-    if (opt.choices[idx].value != 2) return true;
-    return resolve_xbox_audio_route(settings, core_key).os_spatial_available;
+    const i32 val = opt.choices[idx].value;
+    if (std::strcmp(opt.key, "headphones_spatial") == 0) {
+        if (val == 2) return resolve_xbox_audio_route(settings, core_key).os_spatial_available;
+        if (val == 3) return resolve_xbox_audio_route(settings, core_key).discrete_51_available;
+    } else if (std::strcmp(opt.key, "speakers_layout") == 0) {
+        if (val == 2) return resolve_xbox_audio_route(settings, core_key).discrete_51_available;
+    }
+    return true;
 }
 
 static bool option_available(imgui_emusyne_app &app, const jsm_core_option &opt);
@@ -2235,7 +2240,7 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
             int idx = opt->choice_index();
             for (int probe = 0; probe < n; ++probe) {
                 idx = ((idx + delta) % n + n) % n;
-                if (is_os_spatial_choice_available(*opt, idx, app.settings, core_key)) break;
+                if (is_xbox_audio_choice_available(*opt, idx, app.settings, core_key)) break;
             }
             opt->value = opt->choices[idx].value;
         }

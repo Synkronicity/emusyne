@@ -1929,7 +1929,7 @@ host_audio_probe cached_host_audio_probe(bool force_refresh)
     host_audio_probe p{};
 #if defined(_WIN32)
     const windows_sound_output win = probe_windows_sound_output();
-    p.headphones = win.headphones;
+    p.headphones = win.headphones || win.spatial_objects;
     p.os_spatial_available = win.spatial_objects;
     p.host_channels = win.mix_channels;
     p.discrete_51_available = !win.spatial_objects && win.mix_channels >= 6;

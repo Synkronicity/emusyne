@@ -7212,12 +7212,20 @@ static void render_core_option_row(jsm_core_option& opt, full_system* fsys,
             : ImGui::GetContentRegionAvail().x * 0.5f;
         ImGui::SetNextItemWidth(combo_w > 80.0f ? combo_w : 80.0f);
         const bool is_hp_spatial = std::strcmp(opt.key, "headphones_spatial") == 0;
+        const bool is_spk_layout = std::strcmp(opt.key, "speakers_layout") == 0;
         std::optional<xbox_audio_route> cached_route;
-        if (is_hp_spatial)
+        if (is_hp_spatial || is_spk_layout)
             cached_route = resolve_xbox_audio_route(settings, ck);
         auto choice_available = [&](int ci) -> bool {
             if (!cached_route || ci < 0 || ci >= opt.num_choices) return true;
-            return opt.choices[ci].value != 2 || cached_route->os_spatial_available;
+            const i32 val = opt.choices[ci].value;
+            if (is_hp_spatial) {
+                if (val == 2) return cached_route->os_spatial_available;
+                if (val == 3) return cached_route->discrete_51_available;
+            } else if (is_spk_layout) {
+                if (val == 2) return cached_route->discrete_51_available;
+            }
+            return true;
         };
         bool changed = false;
         if (ImGui::BeginCombo(label_col_x > 0.0f ? "##opt_val" : opt.label, preview)) {
@@ -7232,13 +7240,21 @@ static void render_core_option_row(jsm_core_option& opt, full_system* fsys,
                 }
                 if (!item_avail) ImGui::EndDisabled();
                 if (!item_avail && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                    if (is_hp_spatial && opt.choices[ci].value == 2) {
 #if defined(_WIN32)
-                    ImGui::SetTooltip("Enable Windows Sonic for Headphones or Dolby Atmos in Windows Sound settings first.");
+                        ImGui::SetTooltip("Enable Windows Sonic for Headphones or Dolby Atmos in Windows Sound settings first.");
 #elif defined(__APPLE__)
-                    ImGui::SetTooltip("Requires macOS 12 or later.");
+                        ImGui::SetTooltip("Requires macOS 12 or later.");
 #else
-                    ImGui::SetTooltip("OS Spatial Audio is only available on Windows (Sonic / Atmos) and macOS.");
+                        ImGui::SetTooltip("OS Spatial Audio is only available on Windows (Sonic / Atmos) and macOS.");
 #endif
+                    } else {
+#if defined(_WIN32)
+                        ImGui::SetTooltip("Requires a 5.1 or 7.1 playback device with Windows Spatial Sound turned off.");
+#else
+                        ImGui::SetTooltip("Requires a 5.1 or 7.1 playback device.");
+#endif
+                    }
                 }
                 if (is_selected) ImGui::SetItemDefaultFocus();
             }
@@ -9794,6 +9810,27 @@ void imgui_emusyne_app::render_settings_page_audio()
                                    xbox_live, device && device->frag_stores_atomics, col_x);
             if (fade) {
                 ImGui::PopStyleVar();
+            }
+        }
+
+        if (!route.eeprom_stereo) {
+            const i32 hp_opt = xbox_audio_option_val(settings, xbox_ck, fsys, "headphones_spatial", 0);
+            const i32 spk_opt = xbox_audio_option_val(settings, xbox_ck, fsys, "speakers_layout", 0);
+            const char *fallback_note = nullptr;
+            if (route.endpoint == xbox_audio_route::endpoint_kind::headphones) {
+                if (hp_opt == 3 && !route.discrete_51_available) {
+                    fallback_note = "Note: Discrete 5.1 is unavailable on the active output \xe2\x80\x94 using Built-in Binaural.";
+                } else if (hp_opt == 2 && !route.os_spatial_available) {
+                    fallback_note = "Note: OS Spatial Audio is off in system settings \xe2\x80\x94 using Built-in Binaural.";
+                }
+            } else if (spk_opt == 2 && !route.discrete_51_available) {
+                fallback_note = "Note: 5.1 Surround is unavailable on the active output \xe2\x80\x94 using 2.0 Stereo.";
+            }
+            if (fallback_note) {
+                ImGui::Spacing();
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.72f, 0.30f, 1.0f));
+                ImGui::TextWrapped("%s", fallback_note);
+                ImGui::PopStyleColor();
             }
         }
 
