@@ -66,9 +66,11 @@ struct core {
     // here, so the two are equal. For a DMA of several pages, the first page's (inferred: the
     // kernel's only multi-page logical DMA has not been seen yet); after a read across a block
     // boundary their value has no source and reading them stops. Unset (and reading them stops)
-    // until a logical read.
+    // until a logical read. A physical read (to the buffer or by DMA) sets PHYSICAL to its address
+    // and leaves LOGICAL (inferred): the 17559 kernel reads both after a physical DMA (0x80095D88),
+    // keeps PHYSICAL and discards LOGICAL, which reads 0 (reported) before any logical read.
     u32 logical{}, physical{};
-    bool translated{}, translated_across_blocks{};
+    bool translated{}, translated_across_blocks{}, physical_read{};
 
     // The flash: its pages with their spare bytes (empty where the image had none), and RAM for DMA.
     // Writes and erases change it for the run; the image file is not written back.

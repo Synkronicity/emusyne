@@ -126,21 +126,23 @@ static constexpr declared bridge_registers[] = {
     {0x1060034, "+0x1060034", unwritten::rmw}, // sets bits 10-12 to 100b (step 5742)
 };
 
-// Before RAM is trained the script keeps its state in GPU registers. 0xE4000010-0x2C are written
-// before they are read (0x2C takes byte 4 of the SMC's version reply, whose bits 4-6 choose one of
+// Before RAM is trained the script keeps its state in GPU registers, plain storage: the kernel
+// copies +0x10-0x2C and +0x1600-0x161C into its globals (17559: 0x80069D00), and CB_B 1942 leaves
+// some unwritten, so one read before any write gives 0, reported. 0xE4000010-0x2C are written by
+// CB 1888 before they are read (0x2C takes byte 4 of the SMC's version reply, whose bits 4-6 choose one of
 // eight values for +0x210 and +0x284). 0x15E0-0x15EC are SCRATCH_REG0-3 (Xenos register 0x578 and
 // on; Xenia's register table, and where ATI's Radeons put them): +0x15E0 saves V0 across a
 // subroutine, +0x15E8's bits 0-4 and +0x15EC's nibbles hold flags, read-modify-written from the
 // start. The script's paired stores write 0x2000-0x20FF and the same at +0x100.
 static constexpr declared gpu_registers[] = {
-    {0x10, "+0x10", unwritten::stop},
-    {0x14, "+0x14", unwritten::stop},
-    {0x18, "+0x18", unwritten::stop},
-    {0x1c, "+0x1c", unwritten::stop},
-    {0x20, "+0x20", unwritten::stop},
-    {0x24, "+0x24", unwritten::stop},
-    {0x28, "+0x28", unwritten::stop},
-    {0x2c, "+0x2c", unwritten::stop},
+    {0x10, "+0x10", unwritten::scratch},
+    {0x14, "+0x14", unwritten::scratch},
+    {0x18, "+0x18", unwritten::scratch},
+    {0x1c, "+0x1c", unwritten::scratch},
+    {0x20, "+0x20", unwritten::scratch},
+    {0x24, "+0x24", unwritten::scratch},
+    {0x28, "+0x28", unwritten::scratch},
+    {0x2c, "+0x2c", unwritten::scratch},
     {0xf0, "+0xf0", unwritten::stop},
     {0x1a8, "+0x1a8", unwritten::stop},
     {0x200, "+0x200", unwritten::stop},
@@ -159,14 +161,14 @@ static constexpr declared gpu_registers[] = {
     {0x15ec, "+0x15ec (SCRATCH_REG3)", unwritten::scratch},
     // Training results per bank (steps 3779-3781 and 4004-4006 store them at +0x1600 and +0x1610 plus
     // four times the bank); not in Xenia's register table.
-    {0x1600, "+0x1600", unwritten::stop},
-    {0x1604, "+0x1604", unwritten::stop},
-    {0x1608, "+0x1608", unwritten::stop},
-    {0x160c, "+0x160c", unwritten::stop},
-    {0x1610, "+0x1610", unwritten::stop},
-    {0x1614, "+0x1614", unwritten::stop},
-    {0x1618, "+0x1618", unwritten::stop},
-    {0x161c, "+0x161c", unwritten::stop},
+    {0x1600, "+0x1600", unwritten::scratch},
+    {0x1604, "+0x1604", unwritten::scratch},
+    {0x1608, "+0x1608", unwritten::scratch},
+    {0x160c, "+0x160c", unwritten::scratch},
+    {0x1610, "+0x1610", unwritten::scratch},
+    {0x1614, "+0x1614", unwritten::scratch},
+    {0x1618, "+0x1618", unwritten::scratch},
+    {0x161c, "+0x161c", unwritten::scratch},
     {0x2000, "+0x2000", unwritten::stop},
     {0x2004, "+0x2004", unwritten::stop},
     {0x2008, "+0x2008", unwritten::stop},
@@ -448,6 +450,35 @@ static constexpr declared gpu_registers[] = {
     {0x7ec, "+0x7ec", unwritten::stop},
     // 0x800AB860: +0x704 read, bit 31 set and cleared around a reset, the rest passed on.
     {0x704, "+0x704", unwritten::rmw},
+    // CB_B 1942's reset of the command processor's state (its table at 0x6930, each value written
+    // then read back): these besides the ones above. Kept and read back; no effect modelled.
+    {0x720, "+0x720", unwritten::stop},
+    {0x724, "+0x724", unwritten::stop},
+    {0x730, "+0x730", unwritten::stop},
+    {0x738, "+0x738", unwritten::stop},
+    {0x754, "+0x754", unwritten::stop},
+    {0x758, "+0x758", unwritten::stop},
+    {0x768, "+0x768", unwritten::stop},
+    {0x778, "+0x778", unwritten::stop},
+    {0x77c, "+0x77c", unwritten::stop},
+    {0x790, "+0x790", unwritten::stop},
+    {0x7a4, "+0x7a4", unwritten::stop},
+    {0x7b0, "+0x7b0", unwritten::stop},
+    {0x7c8, "+0x7c8", unwritten::stop},
+    {0x112c, "+0x112c", unwritten::stop},
+    {0x1150, "+0x1150", unwritten::stop},
+    {0x1154, "+0x1154", unwritten::stop},
+    {0x1158, "+0x1158", unwritten::stop},
+    {0x115c, "+0x115c", unwritten::stop},
+    {0x28a4, "+0x28a4", unwritten::stop},
+    {0x28a8, "+0x28a8", unwritten::stop},
+    {0x28ac, "+0x28ac", unwritten::stop},
+    {0x28b0, "+0x28b0", unwritten::stop},
+    {0x28b4, "+0x28b4", unwritten::stop},
+    {0x28b8, "+0x28b8", unwritten::stop},
+    {0x28bc, "+0x28bc", unwritten::stop},
+    {0x28c0, "+0x28c0", unwritten::stop},
+    {0x28c4, "+0x28c4", unwritten::stop},
     // The 4532 kernel's video driver (0x800A0000-0x800C0000, and its set-up at 0x80109240): every
     // register it writes, found by reading its code (stores through the GPU's mapping, 0x7FC80000).
     // Written; kept, read back as written; their roles are not modelled.

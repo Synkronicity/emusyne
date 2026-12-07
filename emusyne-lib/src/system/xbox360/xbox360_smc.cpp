@@ -199,6 +199,12 @@ bool core::handle(const message &m, char *why, size_t why_size) {
                     // FDh is not 0; 1888's mode set reads register 0 before it writes it.
                     report_unmodelled("xbox360 SMC", "ANA register 00h/FCh/FDh read before written: 0, as both HANA dumps (unchecked on an ANA)", reg);
                     v = 0;
+                } else if (!ana_written[reg] && reg == 0xd9) {
+                    // The 17559 kernel only reads it to set or clear bit 18 and write it back
+                    // (0x800C04E0, 0x800C07C0, 0x800C0FE8). Its other bits' power-on value has no
+                    // source for an ANA (a Corona's HANA dump has 0, a Jasper's 20h): 0.
+                    report_unmodelled("xbox360 SMC", "ANA register D9h read before written, to set or clear bit 18: 0 (no source)", reg);
+                    v = 0;
                 } else if (ana_written[reg]) {
                     v = ana[reg];
                 } else {
@@ -259,6 +265,42 @@ bool core::handle(const message &m, char *why, size_t why_size) {
                                                       : "SMC 82h %02x: a power request other than reboot (04) and off (01)",
                           m[1]);
             return false;
+        case 0x1e: {
+            // Sent by the 17559 XAM (0x816B6B2C) after 12h where that reply's byte 1 high nibble is
+            // 4 or more (or 2 or 3 with a high enough bytes 2-3). It reads reply bytes 1-4 as a word:
+            // 0 ends there (the feature absent); else it sends 20h with bytes 1-12 back and goes on
+            // to what looks like a signed exchange. No source names the command: a reply of 1Eh and
+            // zeros, the feature absent.
+            message reply{0x1e};
+            report_unmodelled("xbox360 SMC", "command 1Eh (the 17559 XAM's; no source): replied 1Eh and zeros (taken as absent)");
+            print_message("->", reply);
+            queue_reply(reply);
+            return true;
+        }
+        case 0x9a:
+            // New in the 17559 kernel (0x800BDD40, from its EDRAM set-up at 0x800CBC18): bytes 1-3
+            // from its argument, byte 1 4Ah or 52h, sent with no reply asked (no reply buffer to
+            // 0x80067F48). No source names it; the bytes look like temperatures. Kept, no reply.
+            report_unmodelled("xbox360 SMC", "command 9Ah (the 17559 kernel's; no source, no reply asked): kept, no "
+                                             "effect (bytes 1-3)", static_cast<u32>(m[1]) << 16 | m[2] << 8 | m[3]);
+            return true;
+        case 0x90: {
+            // New in the 17559 kernel: its first, 90 81 (0x80069E20, between POST 78h and 79h, before
+            // XAM loads; skipped where XboxHardwareInfo's flags have bit 3), asks a reply and reads
+            // byte 2's bit 6 and byte 3, setting its flag at 0x8017CDF0 from them; its other two
+            // (0x8006A004, 0x8006A124) send 90 80|n with data. The kernel takes 90h's answer as an
+            // SMC event, not a reply: its sender (0x80067F48) parks a 90h's reply buffer and event
+            // apart from the others' and waits, and its dispatcher (0x80068C94) hands a message
+            // 83 44 (an event, code 44h) to that waiter (0x80068EFC); a 90h-led reply matches no
+            // waiter, and the boot waited there for good. No source names the command or the
+            // event's bytes: 83 44 and zeros, which leaves the flag clear, for each 90h (by byte 1);
+            // the dispatcher drops it where no 90h waits.
+            message reply{0x83, 0x44};
+            report_unmodelled("xbox360 SMC", "command 90h (the 17559 kernel's; no source): answered by event 83 44 and zeros, by byte 1", m[1]);
+            print_message("->", reply);
+            queue_reply(reply);
+            return true;
+        }
         default:
             std::snprintf(why, why_size, "SMC command %02xh: no documented reply is modelled", m[0]);
             return false;

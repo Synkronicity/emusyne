@@ -932,6 +932,22 @@ u64 core::load_translated(u64 ea, u32 size, access a, const translation &t) {
     io_hist_note(t.physical | 1ull << 60, false); // XBOX360_IO_HIST: those taking the machine's lock, marked
     const io_hist_timer timed(t.physical, false);
     const u64 physical = t.physical;
+    // The stand-in ROM's other bytes read as 0, reported with the first reader: the 17559
+    // hypervisor reads all of it 64 bytes at a time into a SHA-1 (HV 0x22BD0, from 0x22CAC), which
+    // no stand-in can match; CB and CD read only its keys.
+    if (physical >= ROM_BASE && physical + size <= ROM_BASE + ROM_WINDOW && !rom.empty() && rom_image.empty()) {
+        static bool told = false;
+        if (!told) {
+            told = true;
+            std::fprintf(stderr, "[xbox360] stand-in boot ROM: bytes it does not know first read at +0x%llx by pc %016llx (lr %016llx)\n",
+                         static_cast<unsigned long long>(physical - ROM_BASE), static_cast<unsigned long long>(cpu().cia),
+                         static_cast<unsigned long long>(cpu().regs.lr));
+        }
+        report_unmodelled("xbox360 stand-in boot ROM", "bytes it does not know read: 0 (no 1bl.bin; the real ROM's are not given)");
+        u64 v = 0;
+        for (u64 i = physical - ROM_BASE; i < physical - ROM_BASE + size; ++i) v = v << 8 | (i < rom.size() ? rom[i] : 0);
+        return v;
+    }
     if (physical >= ROM_BASE && physical < ROM_BASE + ROM_WINDOW) {
         cpu().stop("read of %u bytes at %016llx: boot ROM +0x%llx, %s", size, static_cast<unsigned long long>(ea),
                  static_cast<unsigned long long>(physical - ROM_BASE),
@@ -947,6 +963,7 @@ u64 core::load_translated(u64 ea, u32 size, access a, const translation &t) {
         return fuses[(physical - FUSE_BASE) / 0x200];
     if (u64 v{}; iic_access(physical, size, false, v)) return v;
     if (cpu().stopped) return 0;
+    if (u64 v{}; fuse_access(physical, size, false, v)) return v;
     if (u64 v{}; physical >= SOC::BASE && physical < SOC::END && soc.read(physical, size, v)) return v;
     if (u32 io{}; io_window(physical, size, io)) {
         u64 v{};
@@ -956,6 +973,28 @@ u64 core::load_translated(u64 ea, u32 size, access a, const translation &t) {
     cpu().stop("read of %u bytes at %016llx (physical %011llx): unmodelled", size, static_cast<unsigned long long>(ea),
              static_cast<unsigned long long>(physical));
     return 0;
+}
+
+// The fuse block's control doublewords (FUSE_BASE + 0x2000-0x2FFF): kept and read back, reported.
+bool core::fuse_access(u64 physical, u32 size, bool writing, u64 &value) {
+    if (physical < FUSE_BASE + 0x2000 || physical >= FUSE_BASE + 0x3000) return false;
+    if (size != 8 || (physical & 7)) {
+        cpu().stop("%s of %u bytes at the fuse block +0x%llx: not a whole doubleword", writing ? "write" : "read", size,
+                   static_cast<unsigned long long>(physical - FUSE_BASE));
+        return true;
+    }
+    if (writing) fuse_control[physical] = value;
+    else value = fuse_control.contains(physical) ? fuse_control[physical] : 0;
+    report_unmodelled("xbox360 fuses", "the fuse block's control doublewords (+0x2000-0x2FFF): kept and read back as written, "
+                                       "no fuse burned (no source describes them)", physical - FUSE_BASE);
+    static const bool trace = test_env("XBOX360_FUSE_TRACE") != nullptr;
+    if (trace) {
+        const PPC::core &c = cpu();
+        std::fprintf(stderr, "[fuse] thread %u pc %08llx: %s +0x%04llx %s %016llx\n", static_cast<unsigned>(&c - threads.data()),
+                     static_cast<unsigned long long>(c.cia), writing ? "write" : "read ", static_cast<unsigned long long>(physical - FUSE_BASE),
+                     writing ? "<-" : "->", static_cast<unsigned long long>(value));
+    }
+    return true;
 }
 
 u64 core::read(u64 ea, u32 size) {
@@ -1095,7 +1134,12 @@ void core::write_translated(u64 ea, u32 size, u64 value, const translation &t) {
     }
     if (physical == POST_REG && size == 8) {
         const u8 code = static_cast<u8>(value >> 56);
-        if (code != post) std::fprintf(stderr, "[xbox360] POST %02x\n", code);
+        // A code from 0x80 up is a fatal one (a panic): where it was written from is printed with it.
+        if (code != post && code >= 0x80)
+            std::fprintf(stderr, "[xbox360] POST %02x  thread %u pc %016llx lr %016llx\n", code,
+                         static_cast<unsigned>(&cpu() - threads.data()), static_cast<unsigned long long>(cpu().cia),
+                         static_cast<unsigned long long>(cpu().regs.lr));
+        else if (code != post) std::fprintf(stderr, "[xbox360] POST %02x\n", code);
         post = code;
         // 58h: the boot chain done (CD's update slot is 4Eh-52h), the hypervisor next (60h-77h). The
         // guest patches go in at once, here: free running, the device thread's next millisecond can
@@ -1108,6 +1152,7 @@ void core::write_translated(u64 ea, u32 size, u64 value, const translation &t) {
     }
     if (u64 v = value; iic_access(physical, size, true, v)) return;
     if (cpu().stopped) return;
+    if (u64 v = value; fuse_access(physical, size, true, v)) return;
     if (physical >= SOC::BASE && physical < SOC::END && soc.write(physical, size, value)) {
         cpu_power_settle();
         return;

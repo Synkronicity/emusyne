@@ -45,7 +45,7 @@ bool constant_base(u32 type, u32 &base) {
 
 void core::reset() {
     file.fill(0);
-    rb_base = rb_cntl = rb_rptr_addr = rb_wptr_delay = rptr = wptr = 0;
+    rb_base = rb_cntl = rb_rptr_addr = rb_wptr_delay = rptr = wptr = rb_rptr_wr = 0;
     me_cntl = REG::ME_CNTL_HALT;
     scratch_umsk = scratch_addr = 0;
     cpu_int_status = cpu_int_cntl = 0;
@@ -308,9 +308,12 @@ bool core::mmio(u32 index, bool writing, u32 &value, bool &handled, char *why, s
             // the Adreno 2xx's (the Xenos's line) triple of control, status and acknowledge, and
             // Linux's msm a2xx_gpu.c acknowledges its CP_INT_STATUS by writing what it read to
             // CP_INT_ACK, RBBM_INT_ACK the same.
+            // CB_B 1942 writes all ones and reads it back (its table at 0x6930), throwing the value
+            // away: a read gives 0, reported, as nothing says what it gives.
             if (!writing) {
-                std::snprintf(why, why_size, "Xenos CP: CP_CPU_INT_ACK read: what it reads has no source");
-                return false;
+                report_unmodelled("xenos CP", "CP_CPU_INT_ACK read: 0 (what it reads has no source)");
+                value = 0;
+                return true;
             }
             cpu_int_status &= ~value;
             return true;
@@ -339,13 +342,18 @@ bool core::mmio(u32 index, bool writing, u32 &value, bool &handled, char *why, s
             value = rptr;
             return true;
         case REG::CP_RB_RPTR_WR:
+            // CB_B 1942 clears it with the write enable off and reads it back (its table at 0x6930):
+            // kept and read back as written (inferred), the read pointer moved only when enabled.
             if (!writing) {
-                std::snprintf(why, why_size, "Xenos CP: CP_RB_RPTR_WR read: what it reads has no source");
-                return false;
+                report_unmodelled("xenos CP", "CP_RB_RPTR_WR read: what was last written (inferred; no source)");
+                value = rb_rptr_wr;
+                return true;
             }
+            rb_rptr_wr = value;
             if (!(rb_cntl & REG::CNTL_RPTR_WR_ENA)) {
-                std::snprintf(why, why_size, "Xenos CP: CP_RB_RPTR_WR written (%08x) without CP_RB_CNTL's write enable (bit 31)", value);
-                return false;
+                report_unmodelled("xenos CP", "CP_RB_RPTR_WR written without CP_RB_CNTL's write enable (bit 31): kept, "
+                                              "the read pointer left as it is", value);
+                return true;
             }
             rptr = value % ring_dwords();
             waiting = false;
@@ -693,11 +701,23 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             u32 initiator = 0, address = 0, v = 0;
             if (!word(initiator) || !word(address) || !word(v)) return false;
             if (initiator >> 31) {
-                std::snprintf(why, why_size, "Xenos CP: EVENT_WRITE_SHD writing its counter (initiator %08x): which counter has no source", initiator);
-                return false;
+                // Its counter in place of the value: the GPU's clock count, a guess the guest's use
+                // fits (no source documents the counter; Xenia's notes guess a vertical blank count).
+                // The 17559 dashboard's Direct3D (in XAM) writes it at each frame's start and end
+                // into a ring (0xDEADBEEF as the packet's value), takes end less start as the
+                // frame's GPU time, and subtracts that from a GPU performance counter's delta over
+                // the frame, so it counts what those count: GPU clocks.
+                if (!port.gpu_clocks) {
+                    std::snprintf(why, why_size, "Xenos CP: EVENT_WRITE_SHD writing its counter (initiator %08x, to %08x): no GPU clock connected",
+                                  initiator, address);
+                    return false;
+                }
+                report_unmodelled("xenos CP", "EVENT_WRITE_SHD's counter (initiator bit 31): the GPU's 500 MHz clock count, low 32 bits (inferred from its use)");
+                v = static_cast<u32>(port.gpu_clocks(port.context));
+            } else {
+                // The shaders' done event: nothing is drawn, so done at once, and its value written.
+                report_unmodelled("xenos CP", "EVENT_WRITE_SHD: the shaders done at once (nothing drawn), the value written");
             }
-            // The shaders' done event: nothing is drawn, so done at once, and its value written.
-            report_unmodelled("xenos CP", "EVENT_WRITE_SHD: the shaders done at once (nothing drawn), the value written");
             return write_register(REG::VGT_EVENT_INITIATOR, initiator & 0x3f, why, why_size) && ram_write(address, v, why, why_size) && skip_rest();
         }
         case SET_CONSTANT:

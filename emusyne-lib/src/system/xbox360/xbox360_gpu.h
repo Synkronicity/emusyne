@@ -77,6 +77,11 @@ struct core {
     // each back whole, discarding what it reads. Nothing runs the microcode.
     static constexpr u32 PFP_WORDS = 288, ME_WORDS = 2304;
     std::vector<u32> pfp_ucode = std::vector<u32>(PFP_WORDS), me_ucode = std::vector<u32>(ME_WORDS);
+    // +0x14000-0x1FFFF: 0x3000 dwords, 4096 96-bit shader instructions' worth, which CB_B 1942 clears
+    // (its table at 0x6A60) between +0x3408 writes of 0x800 and 0x1000800. Taken for a window on the
+    // shader instruction memory (inferred from its size); kept and read back, nothing else.
+    static constexpr u32 SHADER_WINDOW = 0x14000, SHADER_WINDOW_END = 0x20000;
+    std::vector<u32> shader_window = std::vector<u32>((SHADER_WINDOW_END - SHADER_WINDOW) / 4);
     u32 pfp_addr{}, me_waddr{}, me_raddr{};
 
     // The display controller (D1, AMD's AVIVO layout as the 1888 kernel uses it, 0x80093F28 and

@@ -172,11 +172,14 @@ bool core::config_write(u32 offset, u32 size, u32 value, char *why, size_t why_s
     return true;
 }
 
+// A set BAR decodes whatever its function's command register says: CB_B 1942 sets the BARs (its
+// table at 0x6810) and at once writes the host bridge's registers at 0xEA000000 and the
+// southbridge's (0x4268), with no command register written; CB 1888's script sets both. Where the
+// memory space bit is clear, the access is reported.
 const function *core::nearest_bar(u32 address, u32 &bar, u32 &offset) const {
     const function *best = nullptr;
     u32 best_base = 0;
     for (const auto &f : functions) {
-        if (!(f.command & 2)) continue; // memory space off
         for (u32 i = 0; i < (f.bridge ? 2u : 6u); ++i) {
             const u32 value = f.bars[i];
             if (!value || (value & 1)) continue; // unset, or I/O space
@@ -189,13 +192,16 @@ const function *core::nearest_bar(u32 address, u32 &bar, u32 &offset) const {
         }
     }
     if (best) offset = address - best_base;
+    if (best && !(best->command & 2))
+        report_unmodelled("xbox360 PCI: a BAR decoded with its function's memory space off (the command "
+                          "register's bit 1; CB_B 1942 writes there before any command write): reaches it",
+                          best->name);
     return best;
 }
 
 u32 core::base_above(u32 base) const {
     u32 above = 0xffffffffu;
     for (const auto &f : functions) {
-        if (!(f.command & 2)) continue;
         for (u32 i = 0; i < (f.bridge ? 2u : 6u); ++i) {
             const u32 value = f.bars[i];
             if (!value || (value & 1)) continue;

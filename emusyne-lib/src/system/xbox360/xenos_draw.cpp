@@ -490,8 +490,13 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
             return fail(why, why_size, "a resolve destination not on a 4 KB boundary", out.reg(CTX::RB_COPY_DEST_BASE));
         // The destination as it is: the rectangle is written into it, the rest kept. Where a
         // pending resolve's store covers it, only a rectangle over the whole surface may go on
-        // without it (nothing of the old surface is kept).
-        const u32 dest_bytes = tiled_bytes_2d(pitch, height, 2);
+        // without it (nothing of the old surface is kept). Its extent: from the base to the end
+        // of the rectangle's last 32-row band (each band's bytes follow the one before it), not
+        // the surface's height. A tiled resolve gives the whole surface's height and moves the
+        // base down by whole bands for each tile: the 17559 kernel resolves a 1280x720 front
+        // buffer as three 240-row tiles at bases 224 and 480 rows on, the last at 1fc9d000 with
+        // 720 rows from there running past 512 MB.
+        const u32 dest_bytes = tiled_bytes_2d(pitch, std::min(height, out.rect_y + out.rect_h), 2);
         if (overlaps_pending(out.reg(CTX::RB_COPY_DEST_BASE), dest_bytes) &&
             (out.rect_x || out.rect_y || out.rect_w < pitch || out.rect_h < height)) {
             out.needs_settle = true;
@@ -500,8 +505,12 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         }
         i32 index = 0;
         if (!copy_memory(ram, ram_size, out.reg(CTX::RB_COPY_DEST_BASE), dest_bytes, out, index, "a resolve's destination", why,
-                         why_size))
+                         why_size)) {
+            const size_t used = std::strlen(why);
+            std::snprintf(why + used, why_size - used, " (pitch %u, height %u, rectangle %u,%u %ux%u, info %08x)", pitch, height,
+                          out.rect_x, out.rect_y, out.rect_w, out.rect_h, info);
             return false;
+        }
         // A picture kept for texture_links: an 8:8:8:8 target's (its red and blue swapped, where
         // the resolve swaps them, by the view the renderer binds) or a 32-bit float one's.
         out.keep_picture = true;

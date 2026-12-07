@@ -93,9 +93,14 @@ bool edram::read_register(u32 index, u32 &value, char *why, size_t why_size) {
         value = crc_read(index == 0x41 ? 0 : 1);
         return true;
     }
+    // The 17559 kernel reads it once (0x800CBBB4) and keeps it (0x80186230) to pick its EDRAM
+    // tables: only on a Xenos of ID 0x5821 or later (0x8008ACA0), with the high half 0xD1 and a
+    // revision past 0x10 or 0x20. A Xenon's (0x5811) takes its default tables whatever it reads.
     if (index == ID) {
-        std::snprintf(why, why_size, "Xenos EDRAM: its ID (register 0x2000) read: which die and revision has no source");
-        return false;
+        report_unmodelled("xenos EDRAM", "its ID (register 0x2000) read: 0, as which die and revision has no source "
+                                         "(the 17559 kernel uses it only on a Xenos 0x5821 or later)");
+        value = 0;
+        return true;
     }
     std::snprintf(why, why_size, "Xenos EDRAM: register %04x read: not one known", index);
     return false;

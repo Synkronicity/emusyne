@@ -33,6 +33,9 @@ struct cp_port {
     // An INTERRUPT packet: the graphics interrupt at the hardware threads its mask names (a bit
     // each). False with `why` where the machine stops.
     bool (*interrupt)(void *, u32 cpu_mask, char *why, size_t why_size){};
+    // The GPU's clock count (its 500 MHz core clocks since power-on, from the machine's time):
+    // for EVENT_WRITE_SHD's counter. None connected: the packet stops the machine.
+    u64 (*gpu_clocks)(void *){};
 };
 
 struct core {
@@ -85,6 +88,7 @@ struct core {
 private:
     // The ring: CP_RB_BASE, CP_RB_CNTL, CP_RB_RPTR_ADDR; the pointers in dwords.
     u32 rb_base{}, rb_cntl{}, rb_rptr_addr{}, rb_wptr_delay{}, rptr{}, wptr{};
+    u32 rb_rptr_wr{}; // CP_RB_RPTR_WR as last written (read back by CB_B 1942)
     u32 me_cntl{REG::ME_CNTL_HALT};
     // CP_CPU_INT_STATUS: the CPUs INTERRUPT packets named, not acknowledged yet; CP_CPU_INT_CNTL.
     // The status an atomic: the CPUs read and acknowledge it without the GPU's lock (lock_free).

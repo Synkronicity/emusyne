@@ -39,6 +39,7 @@ void core::reset(size_t flash_bytes) {
     address = data = data_dma = spare_dma = 0;
     buffer.fill(0);
     logical = physical = 0;
+    physical_read = false;
     translated = translated_across_blocks = false;
     irq_raise = false;
     previous[0] = previous[1] = 0;
@@ -117,6 +118,10 @@ bool core::command(u32 cmd, char *why, size_t why_size) {
                 logical = physical = address;
                 translated = true;
                 translated_across_blocks = false;
+            } else {
+                physical = address;
+                physical_read = true;
+                translated_across_blocks = false;
             }
             complete();
             return true;
@@ -148,6 +153,12 @@ bool core::command(u32 cmd, char *why, size_t why_size) {
                 translated_across_blocks = address / BLOCK != (address + (pages - 1) * PAGE) / BLOCK;
                 if (pages > 1) report_unmodelled("xbox360 flash controller", "a logical DMA of several pages: the logical and physical "
                                                                              "registers name the first page (inferred)");
+            } else {
+                physical = address;
+                physical_read = true;
+                translated_across_blocks = false;
+                if (pages > 1) report_unmodelled("xbox360 flash controller", "a physical DMA of several pages: the physical register "
+                                                                             "names the first page (inferred)");
             }
             // The page buffer and the address after a DMA have no source; left as they were.
             report_unmodelled("xbox360 flash controller", "DMA from the flash: the page buffer and the address after it are not modelled");
@@ -245,8 +256,28 @@ bool core::read(u32 offset, u32 &value, char *why, size_t why_size) {
         case 0x10:
             value = data;
             return true;
+        case 0x1c:
+        case 0x20:
+            // CB_B 1942 writes 0 to both and reads them back (its list at 0x6898, at 0x4274).
+            report_unmodelled("xbox360 flash controller", "DMA address registers (+0x1C data, +0x20 spare) read: as "
+                                                          "written (inferred; no source gives a read of them)",
+                              offset);
+            value = offset == 0x1c ? data_dma : spare_dma;
+            return true;
         case 0x14:
+            if (!translated) {
+                report_unmodelled("xbox360 flash controller", "logical address register read before any logical read: 0 (no source; "
+                                                              "the 17559 kernel discards it, 0x80095D98)");
+                value = 0;
+                return true;
+            }
+            [[fallthrough]];
         case 0x18:
+            if (offset == 0x18 && physical_read && !translated_across_blocks) {
+                report_unmodelled("xbox360 flash controller", "physical address register: the last read's page, a physical read's own (inferred)");
+                value = physical;
+                return true;
+            }
             if (!translated || translated_across_blocks) {
                 std::snprintf(why, why_size, "flash controller +0x%x (the %s address register): %s", offset,
                               offset == 0x14 ? "logical" : "physical",

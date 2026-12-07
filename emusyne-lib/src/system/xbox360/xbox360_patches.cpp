@@ -67,6 +67,19 @@ std::vector<guest_patch> make() {
                         false});
     }
 
+    // The same comparison in the 17559 kernel, word for word the 1888 one's (0x800C8F68, its four
+    // mismatch stores at 0x800C8FA8, 0x800C8FF8, 0x800C9034, 0x800C906C). Unhooked, the 17559
+    // kernel stops at its EDRAM error, E74. The same decision (the owner's, 2026-12-02).
+    {
+        static constexpr u32 MISMATCH = 0x38600000;
+        list.push_back({"EDRAM CRC compare (17559)", "xbox360 kernel",
+                        "the EDRAM training's CRC comparison (17559: 0x800C8F68) hooked to pass: which test's CRCs the "
+                        "link holds has no source (the owner's decision)",
+                        {{0xc8f68, 0x38600001}, {0xc8fa8, MISMATCH}, {0xc8ff8, MISMATCH}, {0xc9034, MISMATCH}, {0xc906c, MISMATCH}},
+                        {{0xc8fa8, NOP}, {0xc8ff8, NOP}, {0xc9034, NOP}, {0xc906c, NOP}},
+                        true});
+    }
+
     // The controller security method's challenge rounds (1888 kernel): after a controller's
     // identification block passes (0x800A8AE0) and its category's protocol version matches its
     // security descriptor's (0x800A8BE4), the kernel would start the encrypted challenge and verify

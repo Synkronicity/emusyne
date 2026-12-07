@@ -34,6 +34,15 @@ int channel_of(const u32 (&offsets)[2], u32 offset) {
     return offset == offsets[0] ? 0 : offset == offsets[1] ? 1 : -1;
 }
 
+// The PFP microcode port's one address (+0x117C) past its last word, wrapped to the start. CB_B
+// 1942 clears the 288 words with each write read back (its table at 0x68F0, the helper at 0xEF4),
+// so, as both move the address here, its writes run past the end; the real port's behaviour there
+// (whether a read moves it, or it wraps) has no source.
+void wrap_pfp(u32 &at) {
+    report_unmodelled("xbox360 Xenos GPU", "PFP microcode address (+0x117C) past its 288 words: wrapped to the start (inferred)", at);
+    at %= 288;
+}
+
 } // namespace
 
 void core::connect(u8 *memory, u64 bytes) {
@@ -247,6 +256,9 @@ void core::reset() {
         }
         return self.interrupt(self.machine, mask, why, why_size);
     };
+    // The machine's time (3.2 GHz cycles, CYCLES_PER_FRAME's) at the latest access or tick, in the
+    // GPU's 500 MHz clocks.
+    cp.port.gpu_clocks = [](void *c) { return static_cast<core *>(c)->clock.load(std::memory_order_relaxed) * 5 / 32; };
     regs.reset();
     const display_hold hold(*this);
     display = {};
@@ -262,6 +274,7 @@ void core::reset() {
     xdvo_done = false;
     xdvo_index = 0;
     std::fill(pfp_ucode.begin(), pfp_ucode.end(), 0);
+    std::fill(shader_window.begin(), shader_window.end(), 0);
     std::fill(me_ucode.begin(), me_ucode.end(), 0);
     pfp_addr = me_waddr = me_raddr = 0;
     trace = test_env("XBOX360_MC_TRACE") != nullptr;
@@ -484,6 +497,11 @@ bool core::display_write(u32 offset, u32 value, char *why, size_t why_size) {
 bool core::read(u32 offset, u32 &value, u64 now, char *why, size_t why_size) {
     clock = now;
     if (is_display(offset)) return display_read(offset, value, now, why, why_size);
+    if (offset >= SHADER_WINDOW && offset < SHADER_WINDOW_END && !(offset & 3)) {
+        report_unmodelled("xbox360 Xenos GPU", "+0x14000-0x1FFFF read: as written (a shader instruction memory window, inferred)");
+        value = shader_window[(offset - SHADER_WINDOW) / 4];
+        return true;
+    }
     if (!(offset & 3)) {
         bool handled = false;
         u32 number = 0;
@@ -506,6 +524,7 @@ bool core::read(u32 offset, u32 &value, u64 now, char *why, size_t why_size) {
         const bool pfp = offset == 0x1180;
         u32 &at = pfp ? pfp_addr : me_raddr;
         const std::vector<u32> &ram = pfp ? pfp_ucode : me_ucode;
+        if (pfp && at >= ram.size()) wrap_pfp(at);
         if (at >= ram.size()) {
             std::snprintf(why, why_size, "Xenos GPU: %s microcode read at word %u, past its %zu", pfp ? "PFP" : "ME", at, ram.size());
             return false;
@@ -589,6 +608,11 @@ bool core::read(u32 offset, u32 &value, u64 now, char *why, size_t why_size) {
 
 bool core::write(u32 offset, u32 value, char *why, size_t why_size) {
     if (is_display(offset)) return display_write(offset, value, why, why_size);
+    if (offset >= SHADER_WINDOW && offset < SHADER_WINDOW_END && !(offset & 3)) {
+        report_unmodelled("xbox360 Xenos GPU", "+0x14000-0x1FFFF written: kept, no effect (a shader instruction memory window, inferred)");
+        shader_window[(offset - SHADER_WINDOW) / 4] = value;
+        return true;
+    }
     if (!(offset & 3)) {
         bool handled = false;
         u32 number = std::byteswap(value);
@@ -605,6 +629,7 @@ bool core::write(u32 offset, u32 value, char *why, size_t why_size) {
         const bool pfp = offset == 0x1180;
         u32 &at = pfp ? pfp_addr : me_waddr;
         std::vector<u32> &ram = pfp ? pfp_ucode : me_ucode;
+        if (pfp && at >= ram.size()) wrap_pfp(at);
         if (at >= ram.size()) {
             std::snprintf(why, why_size, "Xenos GPU: %s microcode written at word %u, past its %zu", pfp ? "PFP" : "ME", at, ram.size());
             return false;

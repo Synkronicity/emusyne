@@ -238,6 +238,7 @@ void core::reset() {
     sfcx.reset(nand.size());
     post = 0;
     chain_done = false;
+    fuse_control.clear();
     stop_reported = false;
     sram.fill(0);
     if (!firmware_ready) {
@@ -2322,7 +2323,9 @@ u32 core::finish_frame() {
         rt_stats_wait = rt_wait_ticks;
     }
     // XBOX360_PC_SAMPLE=frame: from that frame on, each frame's end prints every thread that is not
-    // in the kernel's idle loop (1888: 0x8005F2A0-0x8005F2C0), with its LR and stack pointer.
+    // in the kernel's idle loop (1888: 0x8005F2A0-0x8005F2C0; 17559: 0x8007588C), with its LR and
+    // stack pointer. XBOX360_PC_SAMPLE_CHAIN=1 adds each one's back chain, read through that
+    // thread's translation while it may be running (a test's: racy, its words may be stale).
     // XBOX360_PARK_STATS=N: every N frames, each thread's slices run and parked, and the machine time
     // skipped with every thread parked.
     if (park_stats_every && frames % park_stats_every == 0) {
@@ -2336,12 +2339,21 @@ u32 core::finish_frame() {
         park_skipped = 0;
         park_from = machine_cycles;
     }
-    if (pc_sample_from && frames >= pc_sample_from)
-        for (const auto &c : threads)
-            if (c.regs.pc < 0x8005f2a0 || c.regs.pc > 0x8005f2c0)
+    if (pc_sample_from && frames >= pc_sample_from) {
+        static const bool chain = test_env("XBOX360_PC_SAMPLE_CHAIN") != nullptr;
+        for (auto &c : threads)
+            if ((c.regs.pc < 0x8005f2a0 || c.regs.pc > 0x8005f2c0) && c.regs.pc != 0x8007588c) {
                 std::fprintf(stderr, "[xbox360 sample] frame %llu thread %u pc %08llx lr %08llx r1 %08llx\n", static_cast<unsigned long long>(frames),
                              c.regs.pir, static_cast<unsigned long long>(c.regs.pc), static_cast<unsigned long long>(c.regs.lr),
                              static_cast<unsigned long long>(c.regs.gpr[1]));
+                if (chain) {
+                    PPC::core *const was = tls_cpu;
+                    tls_cpu = &c;
+                    print_back_chain(c.regs.gpr[1]);
+                    tls_cpu = was;
+                }
+            }
+    }
     // Free running, the threads write the GPU's registers meanwhile: scan_out reads them under the
     // machine's lock and draws the picture after it (XBOX360_SCAN_OUT_LOCKED=1: all of it locked).
     static const bool locked = test_env("XBOX360_SCAN_OUT_LOCKED") != nullptr;

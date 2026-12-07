@@ -407,6 +407,11 @@ struct core final : jsm_system {
     // The same with their spare bytes, 0x210 a page, where the image had them (else empty).
     std::vector<u8> nand_physical{};
     std::array<u64, FUSE_LINES> fuses{};
+    // The fuse block past its lines (FUSE_BASE + 0x2000-0x2FFF, where the 5766 hypervisor writes
+    // before burning): no source describes it, so each doubleword written is kept, read back as
+    // written, and reported (XBOX360_FUSE_TRACE=1 prints each access with its thread and pc).
+    std::unordered_map<u64, u64> fuse_control{};
+    bool fuse_access(u64 physical, u32 size, bool writing, u64 &value);
     std::array<u8, 16> key_1bl{};
     bool firmware_ready{};
     SOC::core soc{};
