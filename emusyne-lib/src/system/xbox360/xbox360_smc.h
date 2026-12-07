@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <deque>
 #include <string>
@@ -56,6 +57,9 @@ struct core {
     u8 fan_algorithm{};
     u8 audio_mute{}; // byte 1 of the last 8Dh (bit 0: the kernel's argument non-zero)
     u8 power_led[2]{}; // bytes 1 and 2 of the last 8Ch (override and LED off; the boot animation)
+    // A reboot asked for (82h with byte 1 04): taken by the machine between frames (core::reboot in
+    // xbox360.cpp), cleared by the power-on it makes. Written on a CPU thread, read on the frontend's.
+    std::atomic<bool> reboot_asked{};
     // The ANA, the video chip on the SMC's I2C at 0x70, reached by command 11h (libxenon's
     // xenon_smc_ana_read and _write, documentation only): 32-bit registers by an 8-bit address.
     // Register 0xFE is its ID. The 4532 kernel (0x80109478) packs it as ((v >> 16) & 0xF) << 4 |

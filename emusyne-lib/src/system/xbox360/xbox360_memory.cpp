@@ -1097,6 +1097,8 @@ void core::write_translated(u64 ea, u32 size, u64 value, const translation &t) {
         const u8 code = static_cast<u8>(value >> 56);
         if (code != post) std::fprintf(stderr, "[xbox360] POST %02x\n", code);
         post = code;
+        // 58h: the boot chain done (CD's update slot is 4Eh-52h), the hypervisor next (60h-77h).
+        if (code >= 0x58 && code < 0x80) chain_done = true;
         return;
     }
     if (u64 v = value; iic_access(physical, size, true, v)) return;

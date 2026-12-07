@@ -22,6 +22,7 @@ void core::reset() {
     fan_algorithm = 0;
     audio_mute = 0;
     power_led[0] = power_led[1] = 0;
+    reboot_asked.store(false, std::memory_order_relaxed);
     ana.fill(0);
     ana_written.fill(false);
     uart_line.clear();
@@ -242,6 +243,22 @@ bool core::handle(const message &m, char *why, size_t why_size) {
             audio_mute = m[1];
             report_unmodelled("xbox360 SMC", "audio mute (8Dh): kept, no audio output modelled", m[1]);
             return true;
+        case 0x82:
+            // Power (libxenon's xenon_smc_power_reboot sends 82 04 30 00 and xenon_smc_power_shutdown
+            // 82 01 00 00; documentation only). The dashboard, rebooting after a system update, sends
+            // 82 04 30 64. Byte 1 04: a reboot, the machine powered on again between frames with the
+            // flash as this run wrote it (core::reboot); bytes 2-3 have no source (reported). 01:
+            // power off, a stop. No reply either way.
+            if (m[1] == 0x04) {
+                report_unmodelled("xbox360 SMC", "power (82h 04): a reboot, taken between frames; bytes 2-3 not modelled (byte 2 << 8 | byte 3)",
+                                  static_cast<u32>(m[2]) << 8 | m[3]);
+                reboot_asked.store(true, std::memory_order_release);
+                return true;
+            }
+            std::snprintf(why, why_size, m[1] == 0x01 ? "SMC 82h 01: the system powered itself off"
+                                                      : "SMC 82h %02x: a power request other than reboot (04) and off (01)",
+                          m[1]);
+            return false;
         default:
             std::snprintf(why, why_size, "SMC command %02xh: no documented reply is modelled", m[0]);
             return false;

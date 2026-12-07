@@ -237,13 +237,17 @@ void core::reset() {
     smc.reset();
     sfcx.reset(nand.size());
     post = 0;
+    chain_done = false;
     stop_reported = false;
     sram.fill(0);
     if (!firmware_ready) {
         threads[0].stop("no firmware: nand.bin, fuses.bin and key_1bl.bin are needed");
         return;
     }
-    apply_console_options();
+    // The options' settings into the flash at the first power-on; a reboot keeps the flash's own (the
+    // console may have changed them, and the host's time zone query, localtime_r, faults inside
+    // the EL1 host's run loop).
+    if (!rebooting) apply_console_options();
     // Fresh zero pages each power-on, which the system maps as they are touched.
     if (ram_in_layer) {
         std::memset(ram, 0, RAM_SIZE);
@@ -1435,7 +1439,29 @@ u64 core::rt_counter_at(u64 m) const {
                                                  3'200'000'000ull - 1) / 3'200'000'000ull);
 }
 
+// A reboot the SMC was asked for (82h 04): the machine powered on again, as at the start, with the
+// flash as this run wrote it (the image file is not written), the hard drive and the disc as they
+// are. A system update writes the flash, then asks for this.
+void core::reboot() {
+    std::fprintf(stderr, "[xbox360] reboot (SMC 82h 04) at %llu machine cycles: powered on again with the flash as written this run\n",
+                 static_cast<unsigned long long>(machine_cycles));
+    // XBOX360_FLASH_DUMP=path: the flash as this run left it, written there first (with its spare
+    // bytes where the image had them), to inspect what the system wrote (tools/x360_nand.py).
+    if (const char *path = test_env("XBOX360_FLASH_DUMP"); path && *path) {
+        const std::vector<u8> &image = nand_physical.empty() ? nand : nand_physical;
+        if (FILE *f = std::fopen(path, "wb")) {
+            std::fwrite(image.data(), 1, image.size(), f);
+            std::fclose(f);
+            std::fprintf(stderr, "[xbox360] flash written to %s (%zu bytes)\n", path, image.size());
+        }
+    }
+    rebooting = true;
+    reset();
+    rebooting = false;
+}
+
 void core::run_cpu(u64 budget) {
+    if (smc.reboot_asked.load(std::memory_order_acquire)) reboot();
     if (real_time && rt_unanchored) {
         rt_anchor_counter = host_clock.counter();
         rt_anchor_machine = machine_cycles;
@@ -2033,9 +2059,12 @@ void core::report_stop() {
         }
 }
 
-// The guest patches (xbox360_patches.h), each once its expected words hold.
+// The guest patches (xbox360_patches.h), each once its expected words hold and the boot chain has
+// handed over: before that the hypervisor and kernel in RAM are CD's base image, which an update's CF
+// hashes byte for byte (CF 5766 at 0x3C0638: SHA-1 of RAM from 0, against the hash CG carries) and
+// refuses where a patch has changed it.
 void core::apply_guest_patches() {
-    if (!ram) return;
+    if (!ram || !chain_done) return;
     const auto &list = guest_patches();
     const auto word = [&](u32 at) { return u32{ram[at]} << 24 | u32{ram[at + 1]} << 16 | u32{ram[at + 2]} << 8 | ram[at + 3]; };
     for (size_t n = 0; n < list.size(); ++n) {

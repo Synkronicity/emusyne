@@ -149,8 +149,9 @@ void core::load_BIOS(multi_file_set &files) {
 
 // The boot ROM's bytes as far as they are known. With an image, all of it. Without one, only what
 // CD reads (Microsoft's CD 8192, to check CF): a 32-bit offset at 0xFC, the RSA public key there
-// (pubkey_1bl.bin) and the 1BL key 0x148 past it. Where the real ROM keeps them is not known, so
-// the stand-in's offset is a choice; every other byte is unknown and a read of it stops.
+// (pubkey_1bl.bin) and the 1BL key 0x148 past it; and CB's signature salt 0x158 past it (below).
+// Where the real ROM keeps them is not known, so the stand-in's offset is a choice; every other byte
+// is unknown and a read of it stops.
 void core::build_rom() {
     rom.clear();
     rom_known.clear();
@@ -160,13 +161,20 @@ void core::build_rom() {
         return;
     }
     if (rom_pubkey.empty()) return;
-    rom.assign(ROM_STAND_IN_KEY + 0x148 + key_1bl.size(), 0);
+    // After the 1BL key, 0x158 past the offset, the 10-byte salt of CB's signature. The 5766
+    // hypervisor (Halo 3's system update) reads it there at its start (HV 0x175B4) to check CB's
+    // signature again; its value is inferred from the signature: the console's CB 1888 verifies under
+    // pubkey_1bl.bin with "XBOX_ROM_B" (RotSumSha of CB[0:0x10] and CB[0x140:], the signature at
+    // 0x40) and with no other XBOX_ROM_ salt tried.
+    static constexpr char CB_SALT[10] = {'X', 'B', 'O', 'X', '_', 'R', 'O', 'M', '_', 'B'};
+    rom.assign(ROM_STAND_IN_KEY + 0x158 + sizeof CB_SALT, 0);
     for (u32 i = 0; i < 4; ++i) rom[0xfc + i] = static_cast<u8>(ROM_STAND_IN_KEY >> (24 - 8 * i));
     std::copy(rom_pubkey.begin(), rom_pubkey.end(), rom.begin() + ROM_STAND_IN_KEY);
     std::copy(key_1bl.begin(), key_1bl.end(), rom.begin() + ROM_STAND_IN_KEY + 0x148);
+    std::copy(std::begin(CB_SALT), std::end(CB_SALT), rom.begin() + ROM_STAND_IN_KEY + 0x158);
     rom_known = {{0xfc, 0x100},
                  {ROM_STAND_IN_KEY, ROM_STAND_IN_KEY + ROM_PUBKEY_BYTES},
-                 {ROM_STAND_IN_KEY + 0x148, ROM_STAND_IN_KEY + 0x148 + static_cast<u32>(key_1bl.size())}};
+                 {ROM_STAND_IN_KEY + 0x148, ROM_STAND_IN_KEY + 0x158 + static_cast<u32>(sizeof CB_SALT)}};
 }
 
 // In place of the boot ROM, its steps after the CPU starts (Free60's 1BL pseudocode, version 0x583):

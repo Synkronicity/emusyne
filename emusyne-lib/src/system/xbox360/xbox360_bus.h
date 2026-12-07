@@ -561,6 +561,9 @@ struct core final : jsm_system {
     void ohci_interrupt(u32 which);
 
     u8 post{};
+    // The boot chain has handed over (POST 58h): the guest patches wait for it, since CF hashes the
+    // base image in RAM (the hypervisor and kernel as CD left them) before it applies an update.
+    bool chain_done{};
     u64 frames{};
     bool stop_reported{};
     bool io_described{};
@@ -754,6 +757,9 @@ private:
     // An EHCI controller's interrupt line, raised through its routing slot (5, 7) on a rising edge.
     void ehci_interrupt(u32 which);
     void run_cpu(u64 budget);
+    // The SMC's reboot (82h 04): power-on again between frames, the flash as this run wrote it.
+    void reboot();
+    bool rebooting{}; // inside reboot's reset: the flash's settings left as they are
     void report_stop();
 };
 
