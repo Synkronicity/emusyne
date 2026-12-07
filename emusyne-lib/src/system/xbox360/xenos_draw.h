@@ -30,14 +30,18 @@ std::shared_ptr<shader> load_shader(bool pixel, std::vector<u32> words);
 
 // Context registers by dword index (Xenia's register names).
 namespace CTX {
-constexpr u32 RB_SURFACE_INFO = 0x2000, RB_COLOR_INFO = 0x2001, RB_DEPTH_INFO = 0x2002, RB_STENCILREFMASK = 0x210d,
+constexpr u32 RB_SURFACE_INFO = 0x2000, RB_COLOR_INFO = 0x2001, RB_DEPTH_INFO = 0x2002, RB_STENCILREFMASK = 0x210d, RB_STENCILREFMASK_BF = 0x210c,
               PA_SC_WINDOW_OFFSET = 0x2080,
               PA_SC_WINDOW_SCISSOR_TL = 0x2081, PA_SC_WINDOW_SCISSOR_BR = 0x2082, VGT_INDX_OFFSET = 0x2102,
               RB_COLOR_MASK = 0x2104, PA_CL_VPORT_XSCALE = 0x210f, SQ_PROGRAM_CNTL = 0x2180, RB_DEPTHCONTROL = 0x2200,
               RB_BLENDCONTROL0 = 0x2201, RB_COLORCONTROL = 0x2202, PA_CL_CLIP_CNTL = 0x2204, PA_SU_SC_MODE_CNTL = 0x2205,
               PA_CL_VTE_CNTL = 0x2206, RB_MODECONTROL = 0x2208, PA_SU_VTX_CNTL = 0x2302, RB_COPY_CONTROL = 0x2318,
               RB_COPY_DEST_BASE = 0x2319, RB_COPY_DEST_PITCH = 0x231a, RB_COPY_DEST_INFO = 0x231b, RB_DEPTH_CLEAR = 0x231d,
-              RB_COLOR_CLEAR = 0x231e, VGT_MULTI_PRIM_IB_RESET_INDX = 0x2103, RB_ALPHA_REF = 0x210e;
+              RB_COLOR_CLEAR = 0x231e, RB_COLOR_CLEAR_LO = 0x231f, VGT_MULTI_PRIM_IB_RESET_INDX = 0x2103, RB_ALPHA_REF = 0x210e, RB_COLOR1_INFO = 0x2003,
+              RB_BLENDCONTROL1 = 0x2209, SQ_CONTEXT_MISC = 0x2181;
+// Render target i's RB_COLOR_INFO (RB_COLOR1_INFO-RB_COLOR3_INFO from 1) and RB_BLENDCONTROL (RB_BLENDCONTROL1-3 at 0x2209).
+constexpr u32 color_info(u32 i) { return i ? RB_COLOR1_INFO - 1 + i : RB_COLOR_INFO; }
+constexpr u32 blend_control(u32 i) { return i ? RB_BLENDCONTROL1 - 1 + i : RB_BLENDCONTROL0; }
 } // namespace CTX
 
 // Guest memory a command reads, copied when it is recorded.
@@ -59,6 +63,19 @@ struct render_command {
     // Which of each shader's guards the boolean constants meet at the command (UCODE::guards_met).
     u32 vs_met{}, ps_met{};
     [[nodiscard]] u32 reg(u32 index) const { return context[index - CONTEXT_BASE]; }
+    // The colour targets it uses, bit i for target i: a draw's target 0 and each its colour mask
+    // writes; a resolve's source (RB_COPY_CONTROL bits 0-2).
+    [[nodiscard]] u32 color_targets() const {
+        if (what == kind::resolve) return resolve_source() < 4 ? 1u << resolve_source() : 0u;
+        u32 used = 1;
+        for (u32 i = 1; i < 4; ++i)
+            if ((reg(CTX::RB_COLOR_MASK) >> (4 * i)) & 0xf) used |= 1u << i;
+        return used;
+    }
+    // A resolve's source (RB_COPY_CONTROL bits 0-2): colour targets 0-3, or 4 the depth target (its
+    // raw words: depth in bits 8-31, stencil 0-7). The capture refused the rest.
+    [[nodiscard]] u32 resolve_source() const { return reg(CTX::RB_COPY_CONTROL) & 7; }
+    [[nodiscard]] bool depth_resolve() const { return what == kind::resolve && resolve_source() == 4; }
     u32 initiator{};
     // A draw: its vertex buffers and textures, by fetch slot (an index into `memory`, -1 none).
     std::vector<memory_copy> memory;

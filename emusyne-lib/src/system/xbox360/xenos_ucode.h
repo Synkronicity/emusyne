@@ -120,6 +120,8 @@ struct program {
     // A vertex shader that exports to memory (an alloc of export memory): its eA (32) and eM0-eM4
     // (33-37) exports, which the CPU runs (xenos_export.h).
     bool memory_export{};
+    // A pixel shader that exports the fragment's depth (export 61, in x).
+    bool exports_depth{};
     std::vector<step> steps;
     // The steps' guards (at most 32, a draw's guards_met one bit each).
     std::vector<guard> guards;

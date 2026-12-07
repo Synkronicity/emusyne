@@ -872,6 +872,11 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                     for (size_t i = 0; i < s->words.size(); ++i) std::fprintf(stderr, "%s%08x", i % 12 ? " " : "\n[xenos draw]   ", s->words[i]);
                     std::fprintf(stderr, "\n");
                 }
+                const auto f = [&](u32 index) { return file[index]; };
+                std::fprintf(stderr, "[xenos draw]   mode %08x surface %08x colour %08x %08x %08x %08x depth %08x mask %08x depthcontrol %08x blend %08x %08x %08x %08x copy %08x %08x\n",
+                             f(CTX::RB_MODECONTROL), f(CTX::RB_SURFACE_INFO), f(CTX::color_info(0)), f(CTX::color_info(1)), f(CTX::color_info(2)),
+                             f(CTX::color_info(3)), f(CTX::RB_DEPTH_INFO), f(CTX::RB_COLOR_MASK), f(CTX::RB_DEPTHCONTROL), f(CTX::blend_control(0)),
+                             f(CTX::blend_control(1)), f(CTX::blend_control(2)), f(CTX::blend_control(3)), f(CTX::RB_COPY_CONTROL), f(CTX::RB_COPY_DEST_INFO));
                 std::fprintf(stderr, "[xenos draw]   booleans");
                 for (u32 i = 0; i < UCODE::BOOL_COUNT; ++i) std::fprintf(stderr, " %08x", file[UCODE::BOOL_BASE + i]);
                 std::fprintf(stderr, "\n");
@@ -1035,7 +1040,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                     p.rect_h = c.rect_h;
                     p.endian = c.reg(CTX::RB_COPY_DEST_INFO) & 7;
                     p.picture = c.keep_picture;
-                    p.is_float = ((c.reg(CTX::RB_COLOR_INFO) >> 16) & 0xf) == 0xe;
+                    p.is_float = !c.depth_resolve() && ((c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf) == 0xe;
                 }
                 // Up to 8 resolves a batch (XBOX360_RESOLVE_BATCH=n), handed over earlier where a
                 // CPU-visible write, a wait or a full batch needs it (flush_batch's callers): each

@@ -50,7 +50,7 @@ void colour_block(u32 w0, bool four_always, u32 colours[4]) {
 
 u32 surface_bytes(u32 format, u32 pitch, u32 height, bool tiled) {
     if (texture_compressed(format)) return compressed_bytes(format, pitch, height, tiled);
-    const u32 log2 = format == TF_8 ? 0 : 2;
+    const u32 log2 = texel_bytes_log2(format);
     return tiled ? tiled_bytes_2d(pitch, height, log2) : (pitch * height) << log2;
 }
 

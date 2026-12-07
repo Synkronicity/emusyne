@@ -4,6 +4,8 @@
 
 #include "xenos_ucode.h"
 
+#include "helpers/report_unmodelled.h"
+
 namespace XBOX360::XENOS::UCODE {
 
 namespace {
@@ -20,9 +22,10 @@ const char *const CF_NAMES[16] = {
 };
 // Alloc types: 1 position (vertex) or colours (pixel)... 2 the interpolators, 3 memory export.
 constexpr u32 ALLOC_MEMORY = 3;
-constexpr u32 FETCH_VERTEX = 0, FETCH_TEXTURE = 1;
+constexpr u32 FETCH_VERTEX = 0, FETCH_TEXTURE = 1, FETCH_SET_TEXTURE_LOD = 24;
 // Export registers.
-constexpr u32 EXPORT_POSITION = 62, EXPORT_INTERPOLATORS = 16, EXPORT_COLORS = 4, EXPORT_ADDRESS = 32, EXPORT_DATA_END = 38;
+constexpr u32 EXPORT_POSITION = 62, EXPORT_INTERPOLATORS = 16, EXPORT_COLORS = 4, EXPORT_DEPTH = 61, EXPORT_ADDRESS = 32,
+              EXPORT_DATA_END = 38;
 
 i32 sign_extend(u32 v, u32 bits) { return static_cast<i32>(v << (32 - bits)) >> (32 - bits); }
 
@@ -185,14 +188,24 @@ struct parser {
             // computed one, its bias, gradients and offsets: not parsed.
             if (((d[1] >> 12) & 0x3f) != 0x3f || ((d[1] >> 18) & 7) != 7)
                 return refuse("a texture fetch's own filters", at, d[1]);
-            if (!((d[1] >> 28) & 1) || ((d[1] >> 29) & 1)) return refuse("a texture fetch's LOD other than the computed one", at, d[1]);
+            // The LOD: computed (bit 28), or neither it nor a register's (bit 29), level 0 (plus the
+            // bias, refused below): every texture here has its first level alone, so both sample it.
+            if ((d[1] >> 29) & 1)
+                report_unmodelled("xenos shader", "a texture fetch at the LOD set_tex_lod gave: its first level (the textures have it alone)");
+            else if (!((d[1] >> 28) & 1))
+                report_unmodelled("xenos shader", "a texture fetch at LOD 0: as a computed one (the textures have their first level alone)");
             if ((d[2] & 1) || ((d[2] >> 2) & 0x7f) || ((d[2] >> 16) & 0x7fff))
                 return refuse("a texture fetch's gradients, LOD bias or offsets", at, d[2]);
             if (t.dimension == 0) return refuse("a 1D texture fetch", at, d[2]);
             for (u8 c : t.dst_swizzle)
                 if (c == 6) return refuse("a texture fetch's destination selector 6", at, d[1]);
+        } else if (opcode == FETCH_SET_TEXTURE_LOD) {
+            // The LOD later fetches use with their bit 29: nothing to do while every texture has its
+            // first level alone (those fetches sample it).
+            report_unmodelled("xenos shader", "set_tex_lod: not kept (the textures have their first level alone)");
+            return true;
         } else {
-            return refuse("a fetch other than vertex and texture fetches", at, d[0]);
+            return refuse("a fetch other than vertex and texture fetches and set_tex_lod", at, d[0]);
         }
         out.steps.push_back(s);
         return true;
@@ -225,11 +238,13 @@ struct parser {
         if (!pixel && (vector_kills(a.vector_op) || scalar_kills(a.scalar_op))) return refuse("a kill in a vertex shader", at, d[2]);
         if (a.exporting) {
             const u32 d0 = a.vector_dest;
-            // A vertex shader's eA and eM0-eM4 once it has allocated export memory.
-            const bool known = pixel ? d0 < EXPORT_COLORS
+            // A pixel shader's colours and depth; a vertex shader's position, interpolators, and its
+            // eA and eM0-eM4 once it has allocated export memory.
+            const bool known = pixel ? d0 < EXPORT_COLORS || d0 == EXPORT_DEPTH
                                      : (d0 == EXPORT_POSITION || d0 < EXPORT_INTERPOLATORS ||
                                         (out.memory_export && d0 >= EXPORT_ADDRESS && d0 < EXPORT_DATA_END));
             if (!known) return refuse("an export register", at, d[0]);
+            if (pixel && d0 == EXPORT_DEPTH) out.exports_depth = true;
         }
         const auto temporary = [](u32 i, const u32 *w) { return ((w[2] >> (31 - i)) & 1) != 0; };
         // Whether a constant source is addressed (Xenia's rule): const 0's flag for the first
@@ -323,12 +338,46 @@ struct parser {
         return true;
     }
 
+    // Jumps on the predicate ahead: the steps of the instructions in (from, to) run only where p0 is
+    // not the jump's condition. Exact while nothing in the range sets p0, ends the program, or jumps
+    // into or out of it (each refused).
+    struct skip {
+        u32 from, to;
+        bool condition;
+    };
+    std::vector<skip> skips;
+
+    // The steps from `first` on, made by instruction `at` inside the skips: predicated by them, or
+    // dropped where they ask p0 both ways.
+    bool skipped(size_t first, u32 at, u32 word) {
+        if (skips.empty()) return true;
+        std::vector<step> kept;
+        for (size_t n = first; n < out.steps.size(); ++n) {
+            step st = out.steps[n];
+            if (st.what == step::kind::alu && (vector_sets_predicate(st.op.vector_op) || scalar_sets_predicate(st.op.scalar_op)))
+                return refuse("a jump on the predicate over an instruction that sets it", at, word);
+            if (st.what == step::kind::export_end) return refuse("a jump on the predicate over a memory export's end", at, word);
+            bool never = false;
+            for (const skip &k : skips) {
+                if (st.predicated && st.condition == k.condition) never = true;
+                st.predicated = true;
+                st.condition = !k.condition;
+            }
+            if (!never) kept.push_back(st);
+        }
+        out.steps.resize(first);
+        out.steps.insert(out.steps.end(), kept.begin(), kept.end());
+        return true;
+    }
+
     bool flow() {
         const u32 limit = static_cast<u32>(w.size() / 3) * 2;
         // Where the next instruction is reached from the one before it, and the jumps ahead.
         reach next = ALWAYS;
         std::map<u32, reach> jumps;
+        skips.clear();
         for (u32 i = 0; i < limit; ++i) {
+            std::erase_if(skips, [&](const skip &k) { return k.to <= i; });
             reach here = std::move(next);
             next = NEVER;
             if (const auto j = jumps.find(i); j != jumps.end()) {
@@ -362,6 +411,7 @@ struct parser {
                     }
                     // Any alloc ends the memory export open (Xenia's notes, from Microsoft's validator).
                     if (out.memory_export) {
+                        if (!skips.empty()) return refuse("a jump on the predicate over a memory export's end", i, lo);
                         if (!guard_of(here, i, lo)) return false;
                         step s;
                         s.what = step::kind::export_end;
@@ -372,13 +422,15 @@ struct parser {
                     break;
                 case CF_EXEC:
                 case CF_EXEC_END:
-                case CF_COND_PRED_EXEC:
+                case CF_COND_PRED_EXEC: {
                     if ((hi >> 11) & 1) return refuse("an exec's absolute addressing mode", i, hi);
+                    if (op == CF_EXEC_END && !skips.empty()) return refuse("a jump on the predicate over the program's end", i, lo);
                     if (!guard_of(here, i, lo)) return false;
                     // cond_pred_exec: its instructions run where p0 is its condition (bit 10).
-                    if (!exec(lo, op == CF_COND_PRED_EXEC, (hi >> 10) & 1)) return false;
+                    const size_t first = out.steps.size();
+                    if (!exec(lo, op == CF_COND_PRED_EXEC, (hi >> 10) & 1) || !skipped(first, i, lo)) return false;
                     if (op != CF_EXEC_END) next = std::move(here);
-                    break;
+                } break;
                 case CF_COND_EXEC:
                 case CF_COND_EXEC_END:
                 case CF_COND_EXEC_PRED_CLEAN:
@@ -387,17 +439,32 @@ struct parser {
                     // _end ends the program only there (Xenia's notes, from the sequencer's
                     // specification), else the next instruction runs.
                     if ((hi >> 11) & 1) return refuse("an exec's absolute addressing mode", i, hi);
-                    if (!guard_of(both(here, literal), i, lo) || !exec(lo, false, false)) return false;
+                    if ((op == CF_COND_EXEC_END || op == CF_COND_EXEC_PRED_CLEAN_END) && !skips.empty())
+                        return refuse("a jump on the predicate over the program's end", i, lo);
+                    const size_t first = out.steps.size();
+                    if (!guard_of(both(here, literal), i, lo) || !exec(lo, false, false) || !skipped(first, i, lo)) return false;
                     next = op == CF_COND_EXEC_END || op == CF_COND_EXEC_PRED_CLEAN_END ? both(std::move(here), static_cast<u16>(literal ^ 1u)) : std::move(here);
                 } break;
                 case CF_COND_JMP: {
-                    // To the instruction at bits 0-12: always (bit 13), on p0 (bit 14), else where
-                    // the boolean is the value wanted.
+                    // To the instruction at bits 0-12: always (bit 13), on p0 (bit 14; where it is
+                    // the condition, bit 10), else where the boolean is the value wanted.
                     const u32 to = lo & 0x1fff;
                     const bool always = (lo >> 13) & 1;
-                    if (!always && ((lo >> 14) & 1)) return refuse("a jump on the predicate", i, lo);
                     if (to <= i) return refuse("a jump backwards", i, lo);
                     if (to >= limit) return refuse("a jump past the shader's end", i, lo);
+                    for (const skip &k : skips)
+                        if (to > k.to) return refuse("a jump out of a jump on the predicate's range", i, lo);
+                    if (!always && ((lo >> 14) & 1)) {
+                        // Both ways may be taken: the reach goes on to both; the steps between run
+                        // only where p0 is not the condition.
+                        for (const auto &[at, r] : jumps)
+                            if (at > i && at < to) return refuse("a jump into a jump on the predicate's range", i, lo);
+                        skips.push_back({i, to, ((hi >> 10) & 1) != 0});
+                        reach &landing = jumps[to];
+                        landing = either(std::move(landing), here);
+                        next = std::move(here);
+                        break;
+                    }
                     reach &landing = jumps[to];
                     landing = either(std::move(landing), always ? here : both(here, literal));
                     if (!always) next = both(std::move(here), static_cast<u16>(literal ^ 1u));

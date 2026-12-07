@@ -101,6 +101,13 @@ int main() {
     scalar[9] = (35u << 26) | (0x0f << 16);
     check(U::parse(scalar, true, p, why, sizeof why), "a pixel shader's kill parses");
     check(!U::parse(scalar, false, p, why, sizeof why), "a vertex shader's kill refused");
+    // A depth export (BioShock Infinite's): MAXs into export 61's x.
+    check(U::parse(PS, true, p, why, sizeof why) && !p.exports_depth, "colour 0 alone exports no depth");
+    scalar[9] = 0x1610803du;
+    check(U::parse(scalar, true, p, why, sizeof why) && p.exports_depth && p.steps[1].op.vector_dest == 61 &&
+              p.steps[1].op.scalar_mask == 1 && p.steps[1].op.vector_mask == 0,
+          "a pixel shader's depth export parses");
+    check(!U::parse(scalar, false, p, why, sizeof why), "a vertex shader's export 61 refused");
     check(U::scalar_operands(0) == 2 && U::scalar_operands(1) == 1 && U::scalar_operands(19) == 1 && U::scalar_operands(23) == 2 &&
               U::scalar_operands(25) == 2 && U::scalar_operands(26) == 1 && U::scalar_operands(27) == 1 && U::scalar_operands(33) == 0 &&
               U::scalar_operands(39) == 1 &&
@@ -133,6 +140,18 @@ int main() {
               p.guards[1].terms == std::vector<std::vector<u16>>{{(5u << 1) | 1}},
           "the then where b5 is 0, the else where it is 1, the rest always");
     check(U::guards_met(p, bools) == 2, "b5 set: the else's guard met");
+    // A jump on p0 (bit 14) where it is 1: the exec it jumps over runs where p0 is 0, nothing guarded.
+    std::vector<u32> on_p0 = skip;
+    on_p0[0] = 0x00004002;
+    check(U::parse(on_p0, true, p, why, sizeof why) && p.steps.size() == 2 && p.guards.empty() && p.steps[0].predicated &&
+              !p.steps[0].condition && p.steps[0].guard == -1 && !p.steps[1].predicated,
+          "a jump on p0 over an exec: its steps run where p0 is 0");
+    std::vector<u32> over_end = on_p0;
+    over_end[0] = 0x00004003;
+    check(!U::parse(over_end, true, p, why, sizeof why), "a jump on p0 over the program's end refused");
+    std::vector<u32> over_setp = on_p0;
+    over_setp[6] = (U::S_SETP_EQ << 26) | (A0 & 0x03ffffffu);
+    check(!U::parse(over_setp, true, p, why, sizeof why), "a jump on p0 over an instruction setting p0 refused");
     // A jump backwards (a loop) is refused.
     std::vector<u32> back = skip;
     back[3] = 0x00002000; // the third instruction a jmp to 0

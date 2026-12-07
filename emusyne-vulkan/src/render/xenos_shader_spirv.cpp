@@ -11,13 +11,13 @@ namespace {
 enum : u32 {
     OpName = 5, OpMemberName = 6, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpConstant = 43,
     OpConstantComposite = 44, OpConstantNull = 46, OpFunction = 54, OpFunctionParameter = 55, OpFunctionEnd = 56,
-    OpFunctionCall = 57, OpStore = 62, OpVectorShuffle = 79, OpCompositeConstruct = 80, OpCompositeExtract = 81,
+    OpFunctionCall = 57, OpLoad = 61, OpStore = 62, OpVectorShuffle = 79, OpCompositeConstruct = 80, OpCompositeExtract = 81,
     OpFNegate = 127, OpLabel = 248, OpReturn = 253
 };
 constexpr std::string_view base_names[] = {
     "xenos_constant", "xenos_abs", "xenos_saturate", "xenos_vertex_fetch", "xenos_texture_2d", "xenos_interpolator",
     "xenos_generated", "xenos_splat", "xenos_saturate_scalar", "xenos_pick", "xenos_pick_scalar", "xenos_texture_cube", "xenos_texture_3d",
-    "xenos_guard", "xenos_constant_relative", "xenos_a0_round", "xenos_a0_floor",
+    "xenos_guard", "xenos_constant_relative", "xenos_a0_round", "xenos_a0_floor", "xenos_param_gen",
 };
 // The vector operations by their opcode (UCODE::V_*); empty where not translated.
 constexpr std::string_view vector_names[UCODE::V_COUNT] = {
@@ -52,7 +52,9 @@ constexpr std::string_view vertex_outputs[] = {
     "x_pos", "x_i0", "x_i1", "x_i2", "x_i3", "x_i4", "x_i5", "x_i6", "x_i7", "x_i8", "x_i9", "x_i10", "x_i11",
     "x_i12", "x_i13", "x_i14", "x_i15",
 };
-constexpr std::string_view pixel_outputs[] = {"x_c0", "x_c1", "x_c2", "x_c3"};
+// The colours, and the depth (export 61) where the skeleton has it.
+constexpr std::string_view pixel_outputs[] = {"x_c0", "x_c1", "x_c2", "x_c3", "x_depth"};
+constexpr u32 PIXEL_DEPTH_OUTPUT = 4;
 } // namespace
 
 xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool is_pixel) : pixel(is_pixel), skeleton(code) {
@@ -107,7 +109,7 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
         at += count;
     }
     bool functions_found = ids[constant] && ids[absolute] && ids[saturate] && ids[texture_2d] && ids[texture_cube] && ids[texture_3d] && ids[generated] &&
-                           ids[splat] && ids[saturate_scalar] && ids[pick] && ids[pick_scalar] && ids[guard] && ids[constant_relative] && ids[a0_round] && ids[a0_floor] && (pixel ? ids[interpolator] != 0 : ids[vertex_fetch] != 0);
+                           ids[splat] && ids[saturate_scalar] && ids[pick] && ids[pick_scalar] && ids[guard] && ids[constant_relative] && ids[a0_round] && ids[a0_floor] && (pixel ? ids[interpolator] != 0 && ids[param_gen_fn] != 0 : ids[vertex_fetch] != 0);
     for (u32 n = 0; n < UCODE::V_COUNT; ++n)
         if (!vector_names[n].empty() && !ids[vector_first + n]) functions_found = false;
     for (u32 n = 0; n < UCODE::S_COUNT; ++n)
@@ -117,12 +119,13 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
     for (u32 n = 0; n < UCODE::S_COUNT; ++n)
         if (!scalar_predicate_names[n].empty() && !ids[scalar_predicate_first + n]) functions_found = false;
     bool outputs_found = true;
-    for (u32 n = 0; n < output_names.size(); ++n) outputs_found &= output_ids[n] != 0;
+    for (u32 n = 0; n < output_names.size(); ++n) outputs_found &= output_ids[n] != 0 || (pixel && n == PIXEL_DEPTH_OUTPUT);
+    exports_depth = pixel && output_ids[PIXEL_DEPTH_OUTPUT] != 0;
     good = type_uint && type_float && type_vec4 && declarations_end && body && body_end > body && functions_found &&
            outputs_found && parameters == (pixel ? 0u : 1u);
 }
 
-std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u32 interpolators) const {
+std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u32 interpolators, u32 param_gen) const {
     u32 bound = skeleton[3];
     std::vector<u32> constants, code;
     const auto put = [](std::vector<u32> &to, u32 op, std::initializer_list<u32> operands) {
@@ -184,8 +187,15 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
 
     std::array<u32, 64> r;
     r.fill(zero);
+    // A depth export starts from the rasterised depth the skeleton put in x_depth.
+    u32 depth_start = zero;
     if (pixel) {
         for (u32 i = 0; i < std::min(interpolators, 16u); ++i) r[i] = call(interpolator, {uint_constant(i)});
+        if (param_gen < 64) r[param_gen] = call(param_gen_fn, {});
+        if (program.exports_depth && output_ids[PIXEL_DEPTH_OUTPUT]) {
+            depth_start = bound++;
+            put(code, OpLoad, {type_vec4, depth_start, output_ids[PIXEL_DEPTH_OUTPUT]});
+        }
     } else {
         // The vertex shader starts with the vertex's index in r0.x.
         r[0] = bound++;
@@ -315,13 +325,15 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                 if (a.exporting && !pixel && a.vector_dest >= 32 && a.vector_dest < 62) {
                     // eA and eM0-eM4: the memory export, which the CPU makes (xenos_export.h).
                 } else if (a.exporting) {
-                    const u32 o = pixel ? a.vector_dest : a.vector_dest == 62 ? 0u : 1u + a.vector_dest;
-                    u32 e = out[o] ? out[o] : !pixel && o == 0 ? position_initial : zero;
+                    const u32 o = pixel ? (a.vector_dest == 61 ? PIXEL_DEPTH_OUTPUT : a.vector_dest)
+                                        : a.vector_dest == 62 ? 0u : 1u + a.vector_dest;
+                    const u32 initial = !pixel && o == 0 ? position_initial : pixel && o == PIXEL_DEPTH_OUTPUT ? depth_start : zero;
+                    u32 e = out[o] ? out[o] : initial;
                     if (vector_mask) e = masked(e, v, vector_mask);
                     if (scalar_mask) e = masked(e, sv, scalar_mask);
                     if (one_mask) e = masked(e, ones, one_mask);
                     if (zero_mask) e = masked(e, zero, zero_mask);
-                    if (vector_mask | scalar_mask | one_mask | zero_mask) out[o] = keep(out[o] ? out[o] : (!pixel && o == 0 ? position_initial : zero), e);
+                    if (vector_mask | scalar_mask | one_mask | zero_mask) out[o] = keep(out[o] ? out[o] : initial, e);
                 } else {
                     if (vector_mask) r[a.vector_dest] = keep(r[a.vector_dest], masked(r[a.vector_dest], v, vector_mask));
                     if (scalar_mask) r[a.scalar_dest] = keep(r[a.scalar_dest], masked(r[a.scalar_dest], sv, scalar_mask));

@@ -248,6 +248,15 @@ foreach(_stage vert frag)
             COMMENT "glslc xenos.${_stage} (skeleton) -> SPIR-V" VERBATIM)
     list(APPEND DC_SHADER_OUTS "${_out}")
 endforeach()
+# The pixel skeleton for shaders that export their depth (gl_FragDepth).
+set(_out "${DC_SHADER_GEN_DIR}/xenos_depth.frag.spv.inc")
+add_custom_command(OUTPUT "${_out}"
+        COMMAND ${GLSLC_EXECUTABLE} -O0 --target-env=vulkan1.2 -mfmt=num -DXENOS_DEPTH
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos.frag" -o "${_out}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_ops.glsl"
+        COMMENT "glslc xenos.frag (depth-exporting skeleton) -> SPIR-V" VERBATIM)
+list(APPEND DC_SHADER_OUTS "${_out}")
 add_custom_target(dc_vk_shaders DEPENDS ${DC_SHADER_OUTS})
 
 include_directories("${EMUSYNE_LOCAL_LIBS_DIR}/include")

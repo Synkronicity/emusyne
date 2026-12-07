@@ -14,13 +14,16 @@ class xenos_shader_generator {
 public:
     xenos_shader_generator(std::span<const u32> skeleton, bool pixel);
     [[nodiscard]] bool usable() const { return good; }
-    // interpolators: the pixel shader's registers loaded from them (r0 up).
-    [[nodiscard]] std::vector<u32> module(const XBOX360::XENOS::UCODE::program &program, u32 interpolators) const;
+    [[nodiscard]] bool depth_output() const { return exports_depth; }
+    // interpolators: the pixel shader's registers loaded from them (r0 up); param_gen: the register
+    // given the generated parameters (xenos.frag's xenos_param_gen), NO_PARAM_GEN for none.
+    static constexpr u32 NO_PARAM_GEN = 0xff;
+    [[nodiscard]] std::vector<u32> module(const XBOX360::XENOS::UCODE::program &program, u32 interpolators, u32 param_gen = NO_PARAM_GEN) const;
 
 private:
     enum function : u32 {
         constant, absolute, saturate, vertex_fetch, texture_2d, interpolator, generated, splat, saturate_scalar, pick,
-        pick_scalar, texture_cube, texture_3d, guard, constant_relative, a0_round, a0_floor,
+        pick_scalar, texture_cube, texture_3d, guard, constant_relative, a0_round, a0_floor, param_gen_fn,
         vector_first, scalar_first = vector_first + XBOX360::XENOS::UCODE::V_COUNT,
         // p0 after each predicate-setting operation, by its opcode.
         vector_predicate_first = scalar_first + XBOX360::XENOS::UCODE::S_COUNT,
@@ -34,6 +37,8 @@ private:
     // The exports: the vertex shader's position and interpolators, the pixel shader's colours.
     static constexpr u32 outputs = 17;
     std::array<u32, outputs> output_ids{};
+    // A pixel skeleton with the depth export (x_depth, gl_FragDepth).
+    bool exports_depth{};
     u32 parameter{}, type_float{}, type_vec4{}, type_uint{}, declarations_end{}, body{}, body_end{};
     bool good{};
 };

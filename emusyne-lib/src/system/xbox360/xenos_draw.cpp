@@ -203,15 +203,22 @@ bool copy_textures(const shader &s, u32 met, const u8 *ram, u64 ram_size, render
             continue;
         }
         if ((c[0] >> 2) & 0xff) {
-            if ((c[1] & 0x3f) != TF_32_FLOAT)
+            if (!texture_float_texels(c[1] & 0x3f) && !texture_float_vector(c[1] & 0x3f) && !texture_normalised16(c[1] & 0x3f))
                 report_unmodelled("xenos draw", "a texture's signed, biased or gamma components: from its 8-bit unsigned texels after "
                                             "filtering (gamma as 2.2; signed DXN's endpoints interpolated as unsigned)", (c[0] >> 2) & 0xff);
         }
         const u32 format = c[1] & 0x3f;
-        if (format != TF_8_8_8_8 && format != TF_8 && format != TF_32_FLOAT && !texture_compressed(format)) return fail(why, why_size, "a texture's format", format);
-        if ((c[3] & 1) && format != TF_32_FLOAT)
+        if (format != TF_8_8_8_8 && format != TF_8 && !texture_float_texels(format) && !texture_float_vector(format) &&
+            !texture_normalised16(format) && !texture_compressed(format))
+            return fail(why, why_size, "a texture's format", format);
+        if (texture_depth(format))
+            report_unmodelled("xenos draw", "a depth texture (24:8): its depth as one red float, the stencil not read", format);
+        if ((c[3] & 1) && texture_normalised16(format)) return fail(why, why_size, "a 16-bit texture's integer number format", c[3]);
+        if (texture_normalised16(format) && ((c[0] >> 2) & 0xff) && (((c[0] >> 2) & 0xaa) & (((c[0] >> 2) & 0x55) << 1)))
+            report_unmodelled("xenos draw", "a 16-bit texture's gamma components: read as unsigned", c[0]);
+        if ((c[3] & 1) && !texture_float_texels(format) && !texture_float_vector(format))
             report_unmodelled("xenos draw", "a texture's integer number format: its 8-bit components' stored values (xenos_texel_signs)");
-        if ((c[3] >> 13) & 0x3f) return fail(why, why_size, "a texture's exponent adjust", c[3]);
+        if (((c[3] >> 13) & 0x3f) && !texture_normalised16(format)) return fail(why, why_size, "a texture's exponent adjust", c[3]);
         // The fetch constant's own swizzle (dword 3 bits 1-12, three bits a component: 0-3 X-W, 4 zero,
         // 5 one; Xenia's TextureSwizzle) maps Direct3D's formats (A8, L8, the ARGB orders) onto the
         // texels: applied by the renderer's views (xenos_renderer::swizzled_view).
@@ -271,7 +278,7 @@ bool copy_textures(const shader &s, u32 met, const u8 *ram, u64 ram_size, render
             if (u64{address} + bytes > ram_size) return fail(why, why_size, "a texture outside RAM", address);
             const u32 faces = slices, stride = faces > 1 ? face_stride(face) : 0;
             const u64 layout_words[3] = {u64{c[1] & 0xff} | u64{pitch} << 8 | u64{tiled} << 40 | u64{faces} << 41,
-                                         u64{width} << 32 | height, stride};
+                                         u64{width} << 32 | height, stride | texture_decode_bits(c) << 32};
             const u64 seed = XXH3_64bits(layout_words, sizeof layout_words);
             const u64 where = seed ^ (u64{address} * 0x9E3779B97F4A7C15ull);
             u64 key;
@@ -345,33 +352,55 @@ bool shader_usable(const std::shared_ptr<const shader> &s, const char *which, ch
 // The render target's own state both draws and resolves need modelled.
 bool target_known(const render_command &c, char *why, size_t why_size) {
     if (((c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3) == 3) return fail(why, why_size, "an MSAA mode of 3", c.reg(CTX::RB_SURFACE_INFO));
-    // Colour formats (Xenia's ColorRenderTargetFormat): 0 k_8_8_8_8, 0xE k_32_FLOAT.
-    if (const u32 f = (c.reg(CTX::RB_COLOR_INFO) >> 16) & 0xf; f != 0 && f != 0xe)
-        return fail(why, why_size, "a render target format other than 8:8:8:8 and 32-bit float", c.reg(CTX::RB_COLOR_INFO));
-    if ((c.reg(CTX::RB_COLOR_INFO) >> 20) & 0x3f) return fail(why, why_size, "a render target's exponent bias", c.reg(CTX::RB_COLOR_INFO));
+    // Colour formats (Xenia's ColorRenderTargetFormat): 0 k_8_8_8_8, 5 k_16_16_16_16 (fixed point,
+    // -32 to 32), 7 k_16_16_16_16_FLOAT, 0xE k_32_FLOAT; each target the command uses. 5 and 7 take 64
+    // bits a pixel in EDRAM.
+    for (u32 i = 0; i < 4; ++i) {
+        if (!((c.color_targets() >> i) & 1)) continue;
+        const u32 info = c.reg(CTX::color_info(i));
+        const u32 f = (info >> 16) & 0xf;
+        if (f != 0 && f != 3 && f != 5 && f != 7 && f != 0xe)
+            return fail(why, why_size, "a render target format other than 8:8:8:8, 2:10:10:10 float, 16:16:16:16 (fixed or float) and 32-bit float", info);
+        if (f == 3)
+            report_unmodelled("xenos draw", "a 2:10:10:10 float target (7e3 colour in [0, 32), 2-bit alpha): kept as half floats, "
+                                            "neither clamped to its range nor rounded to its steps", info);
+        if (f == 5)
+            report_unmodelled("xenos draw", "a 16:16:16:16 fixed-point target (-32 to 32): kept as half floats, neither clamped "
+                                            "to its range nor rounded to its steps", info);
+        if ((info >> 20) & 0x3f) return fail(why, why_size, "a render target's exponent bias", info);
+    }
     if (!(c.reg(CTX::RB_SURFACE_INFO) & 0x3fff)) return fail(why, why_size, "a render target of no pitch", c.reg(CTX::RB_SURFACE_INFO));
     return true;
 }
 
 bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &recorded, char *why, size_t why_size) {
     const u32 color_mask = out.reg(CTX::RB_COLOR_MASK), depth = out.reg(CTX::RB_DEPTHCONTROL);
-    // Nothing written: no colour, no depth or stencil. Memory export, which would write, is refused
-    // where a shader uses it.
+    // Nothing written: no colour, no depth or stencil (a memory export is made before, xenos_cp).
     if (!(color_mask & 0xffff) && !(depth & 3)) {
         recorded = false;
         return true;
     }
-    if (color_mask & 0xfff0) return fail(why, why_size, "drawing to render targets 1-3", color_mask);
-    // Depth and stencil (RB_DEPTHCONTROL): the back faces' own stencil is not modelled yet.
-    if ((depth & 1) && (depth & 0x80)) return fail(why, why_size, "the back faces' own stencil", depth);
+    out.what = render_command::kind::draw; // color_targets reads it
+    if (color_mask & 0xfff0) report_unmodelled("xenos draw", "drawing to render targets 1-3: each its own image, by its RB_COLORn_INFO, blend and mask");
     if (out.reg(CTX::RB_COLORCONTROL) & 0x10) return fail(why, why_size, "alpha to mask", out.reg(CTX::RB_COLORCONTROL));
     if ((out.reg(CTX::PA_SU_SC_MODE_CNTL) >> 3) & 3) return fail(why, why_size, "polygon modes", out.reg(CTX::PA_SU_SC_MODE_CNTL));
-    if (out.reg(CTX::SQ_PROGRAM_CNTL) & (3u << 18)) return fail(why, why_size, "the pixel shader's generated parameters", out.reg(CTX::SQ_PROGRAM_CNTL));
-    const u32 blend = out.reg(CTX::RB_BLENDCONTROL0);
-    for (u32 factor : {blend & 0x1f, (blend >> 8) & 0x1f, (blend >> 16) & 0x1f, (blend >> 24) & 0x1f})
-        if ((factor >= 12 && factor <= 15) || factor == 2 || factor == 3 || factor > 16)
-            return fail(why, why_size, "a blend factor (constant colours or unknown)", blend);
-    if (((blend >> 5) & 7) > 4 || ((blend >> 21) & 7) > 4) return fail(why, why_size, "a blend function", blend);
+    // The pixel shader's generated parameters (param_gen, bit 18): its register SQ_CONTEXT_MISC
+    // bits 8-15 gets the pixel's position, facing and point coordinates (xenos.frag's
+    // xenos_param_gen). Its generated index (gen_index_pix, bit 19) is not modelled yet.
+    if (out.reg(CTX::SQ_PROGRAM_CNTL) & (1u << 19)) return fail(why, why_size, "the pixel shader's generated index", out.reg(CTX::SQ_PROGRAM_CNTL));
+    if ((out.reg(CTX::SQ_PROGRAM_CNTL) >> 18) & 1) {
+        if (((out.reg(CTX::SQ_CONTEXT_MISC) >> 8) & 0xff) >= 64)
+            return fail(why, why_size, "the pixel shader's generated parameters past its registers", out.reg(CTX::SQ_CONTEXT_MISC));
+        report_unmodelled("xenos draw", "the pixel shader's generated parameters: |xy| the pixel (less the window offset where applied), x negative on a back face, y on a point, z on a line; zw a point's coordinates, else 0 (Xenia's notes)");
+    }
+    for (u32 i = 0; i < 4; ++i) {
+        if (!((out.color_targets() >> i) & 1)) continue;
+        const u32 blend = out.reg(CTX::blend_control(i));
+        for (u32 factor : {blend & 0x1f, (blend >> 8) & 0x1f, (blend >> 16) & 0x1f, (blend >> 24) & 0x1f})
+            if ((factor >= 12 && factor <= 15) || factor == 2 || factor == 3 || factor > 16)
+                return fail(why, why_size, "a blend factor (constant colours or unknown)", blend);
+        if (((blend >> 5) & 7) > 4 || ((blend >> 21) & 7) > 4) return fail(why, why_size, "a blend function", blend);
+    }
     const u32 prim = out.initiator & 0x3f;
     if ((prim < 1 || prim > 6) && prim != 8 && prim != 13)
         return fail(why, why_size, "a primitive type other than lists, strips, fans, rectangles and quads", out.initiator);
@@ -406,9 +435,12 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         report_unmodelled("xenos draw", "a resolve's copy command 3 (null): no copy (inferred: its destination was RAM's start)");
         if (!out.clear_color && !out.clear_depth) return true;
     }
-    if (control & 7) return fail(why, why_size, "resolving a source other than render target 0", control);
+    if ((control & 7) > 4) return fail(why, why_size, "a resolve's source past the depth target", control);
+    out.what = render_command::kind::resolve; // color_targets reads it
+    const bool depth_source = out.depth_resolve();
+    if (depth_source && out.clear_color) return fail(why, why_size, "a depth resolve clearing colour", control);
     if (out.clear_depth && ((out.reg(CTX::RB_DEPTH_INFO) >> 16) & 1))
-        return fail(why, why_size, "clearing a floating-point depth target (D24FS8)", out.reg(CTX::RB_DEPTH_INFO));
+        report_unmodelled("xenos draw", "a floating-point depth target (D24FS8) cleared: RB_DEPTH_CLEAR's bits 8-31 as 20e4 (Xenia's notes)");
     if ((out.initiator & 0x3f) != 8 || (out.initiator >> 16) != 3)
         return fail(why, why_size, "a resolve drawn other than as one rectangle", out.initiator);
     if (!target_known(out, why, why_size)) return false;
@@ -484,20 +516,51 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // or 4 (k01) on a 2x target, where samples 0 and 1 are all of them. One sample, or a pair
         // of a 4x target's, is not modelled yet.
         const u32 msaa = (out.reg(CTX::RB_SURFACE_INFO) >> 16) & 3, select = (control >> 4) & 7;
+        if (depth_source && msaa) return fail(why, why_size, "resolving a multisampled depth target", control);
         if (msaa && select != 6 && !(msaa == 1 && select == 4))
             return fail(why, why_size, msaa == 1 ? "resolving one sample of a 2x target" : "resolving one or two samples of a 4x target", control);
-        if (((control >> 20) & 3) != 1) return fail(why, why_size, "a resolve's copy command other than convert", control);
+        // The copy command (bits 20-21): convert (1), or raw (0), the target's bits as they are: the
+        // same bits for every source and destination allowed below (each the source's own 32-bit
+        // layout), so long as a raw copy does not ask red and blue swapped.
+        const u32 command = (control >> 20) & 3;
+        if (command > 1) return fail(why, why_size, "a resolve's copy command other than convert or raw", control);
         if (info & 0x78) return fail(why, why_size, "a resolve into an array or slice", info);
+        if (command == 0) {
+            if ((info >> 24) & 1) return fail(why, why_size, "a raw resolve swapping red and blue", info);
+            report_unmodelled("xenos draw", "a raw resolve: copied as a conversion (the same bits for the formats allowed)");
+        }
         // The destination's format (Xenia's ColorFormat numbering): an 8:8:8:8 target's 8:8:8:8 (6), a
         // 32-bit float target's 32-bit float (k_32_FLOAT, 36): the same bits either way.
-        const bool float_target = ((out.reg(CTX::RB_COLOR_INFO) >> 16) & 0xf) == 0xe;
-        if (((info >> 7) & 0x3f) != (float_target ? 36u : 6u))
+        // A depth target's words go out as they are (8:8:8:8, its number type unsigned normalised or
+        // integer): depth in bits 8-31 (24-bit unsigned normalised, or 20e4 for D24FS8), stencil 0-7.
+        if (depth_source) {
+            if (((info >> 7) & 0x3f) != 6 || (((info >> 13) & 7) != 0 && ((info >> 13) & 7) != 2))
+                return fail(why, why_size, "a depth resolve's format other than 8:8:8:8", info);
+            report_unmodelled("xenos draw", "a depth resolve: the depth target's words (depth bits 8-31, stencil 0-7) as 8:8:8:8");
+        }
+        const u32 source_format = depth_source ? 0 : (out.reg(CTX::color_info(out.resolve_source())) >> 16) & 0xf;
+        const u32 dest_format = (info >> 7) & 0x3f, number = (info >> 13) & 7;
+        // A target the renderer keeps as half floats (16:16:16:16, fixed point or float; 2:10:10:10
+        // float): into 16:16:16:16 (26), unsigned or signed normalised, or 16:16:16:16 float (32),
+        // each value times 2^(the exponent bias, bits 16-21, signed) first: the renderer converts
+        // them at retirement.
+        const bool wide_source = source_format == 3 || source_format == 5 || source_format == 7;
+        if (wide_source) {
+            if (!((dest_format == 26 && number <= 1) || (dest_format == 32 && number == 7)))
+                return fail(why, why_size, "a 16:16:16:16 or 2:10:10:10 float target resolved into a format other than 16:16:16:16 (normalised) or its float", info);
+            if ((info >> 24) & 1) return fail(why, why_size, "a 16:16:16:16 resolve swapping red and blue", info);
+            if (command == 0 && !(source_format == 7 && dest_format == 32 && !((info >> 16) & 0x3f)))
+                return fail(why, why_size, "a raw resolve of a 16:16:16:16 target into another format", info);
+            report_unmodelled("xenos draw", "a 16:16:16:16 or 2:10:10:10 float target's resolve: from the renderer's half floats, converted on the CPU", info);
+        }
+        const bool float_target = source_format == 0xe;
+        if (!depth_source && !wide_source && dest_format != (float_target ? 36u : 6u))
             return fail(why, why_size, float_target ? "a 32-bit float target resolved into a format other than 32-bit float"
                                                     : "a resolve's format other than 8:8:8:8", info);
         if (float_target && ((info >> 24) & 1)) return fail(why, why_size, "a 32-bit float resolve swapping red and blue", info);
         // The number type (bits 13-15): unsigned normalised (0) for 8:8:8:8, float (7) for 32-bit float.
-        if (((info >> 13) & 7) != (float_target ? 7u : 0u)) return fail(why, why_size, "a resolve's number type", info);
-        if ((info >> 16) & 0x3f) return fail(why, why_size, "a resolve's exponent bias", info);
+        if (!depth_source && !wide_source && number != (float_target ? 7u : 0u)) return fail(why, why_size, "a resolve's number type", info);
+        if (!wide_source && ((info >> 16) & 0x3f)) return fail(why, why_size, "a resolve's exponent bias", info);
         if (((info >> 24) & 3) > 1) return fail(why, why_size, "a resolve's swap", info);
         if ((info & 7) > 3) return fail(why, why_size, "a resolve's 64- or 128-bit endian swap", info);
         const u32 pitch = out.reg(CTX::RB_COPY_DEST_PITCH) & 0x3fff, height = (out.reg(CTX::RB_COPY_DEST_PITCH) >> 16) & 0x3fff;
@@ -513,7 +576,7 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // base down by whole bands for each tile: the 17559 kernel resolves a 1280x720 front
         // buffer as three 240-row tiles at bases 224 and 480 rows on, the last at 1fc9d000 with
         // 720 rows from there running past 512 MB.
-        const u32 dest_bytes = tiled_bytes_2d(pitch, std::min(height, out.rect_y + out.rect_h), 2);
+        const u32 dest_bytes = tiled_bytes_2d(pitch, std::min(height, out.rect_y + out.rect_h), wide_source ? 3 : 2);
         if (overlaps_pending(out.reg(CTX::RB_COPY_DEST_BASE), dest_bytes) &&
             (out.rect_x || out.rect_y || out.rect_w < pitch || out.rect_h < height)) {
             out.needs_settle = true;
@@ -529,8 +592,10 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
             return false;
         }
         // A picture kept for texture_links: an 8:8:8:8 target's (its red and blue swapped, where
-        // the resolve swaps them, by the view the renderer binds) or a 32-bit float one's.
-        out.keep_picture = true;
+        // the resolve swaps them, by the view the renderer binds) or a 32-bit float one's. Not a
+        // depth resolve's: a draw reading it waits for it in RAM.
+        // Nor a 64-bit target's (converted on the CPU).
+        out.keep_picture = !depth_source && !wide_source;
     }
     out.what = render_command::kind::resolve;
     recorded = true;

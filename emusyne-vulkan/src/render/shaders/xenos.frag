@@ -1,23 +1,48 @@
 #version 450
 // Xenos's pixel shader skeleton: xenos_shader_spirv.cpp puts a translated program in place of
 // xenos_generated()'s body, which reads the interpolators (xenos_interpolator) and writes the colour
-// exports (x_c0-x_c3).
+// exports (x_c0-x_c3). Built twice: with XENOS_DEPTH, for the shaders that export their depth
+// (x_depth.x, which starts as the rasterised depth), and without, so the rest keep early depth tests.
 
 #include "xenos_ops.glsl"
 
 layout(location = 0) in vec4 i_interpolators[16];
+// The colour exports to render targets 0-3 (the render pass has an attachment for each the draw uses).
 layout(location = 0) out vec4 o_color0;
+layout(location = 1) out vec4 o_color1;
+layout(location = 2) out vec4 o_color2;
+layout(location = 3) out vec4 o_color3;
 
 vec4 x_c0, x_c1, x_c2, x_c3;
+#ifdef XENOS_DEPTH
+vec4 x_depth;
+#endif
 
 vec4 xenos_interpolator(const uint i) { return i_interpolators[i]; }
 
+// The generated parameters (SQ_PROGRAM_CNTL param_gen), by Xenia's notes: |xy| the pixel's position
+// on screen (whole numbers; less the window offset where the positions were moved by it), x negative
+// on a back face, y negative on a point; zw a point's coordinates (gl_PointCoord), else 0, z
+// negative on a line. A zero's sign carries it (-0.0).
+vec4 xenos_param_gen() {
+    const vec2 p = floor(gl_FragCoord.xy) - vec2(xenos_constants.window_offset[0], xenos_constants.window_offset[1]);
+    const uint prim = xenos_constants.primitive;
+    const vec2 zw = prim == 1u ? gl_PointCoord : vec2(0.0);
+    return vec4(gl_FrontFacing ? p.x : -p.x, prim == 1u ? -p.y : p.y, prim == 2u ? -zw.x : zw.x, zw.y);
+}
+
 void xenos_generated() {
-    x_c0 = xenos_every_op(xenos_interpolator(0u));
+    x_c0 = xenos_every_op(xenos_interpolator(0u)) + xenos_param_gen();
+#ifdef XENOS_DEPTH
+    x_depth = x_c0;
+#endif
 }
 
 void main() {
     x_c0 = vec4(0.0); x_c1 = x_c0; x_c2 = x_c0; x_c3 = x_c0;
+#ifdef XENOS_DEPTH
+    x_depth = vec4(gl_FragCoord.z);
+#endif
     xenos_generated();
     // The alpha test, on colour 0's alpha before blending: the functions are Vulkan's order.
     const uint test = xenos_constants.alpha_test;
@@ -29,4 +54,10 @@ void main() {
         if (!pass) discard;
     }
     o_color0 = x_c0;
+    o_color1 = x_c1;
+    o_color2 = x_c2;
+    o_color3 = x_c3;
+#ifdef XENOS_DEPTH
+    gl_FragDepth = clamp(x_depth.x, 0.0, 1.0);
+#endif
 }

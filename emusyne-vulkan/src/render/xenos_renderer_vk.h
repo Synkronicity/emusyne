@@ -103,11 +103,18 @@ private:
     // The render target for an EDRAM base, pitch and MSAA mode, at least `rows` tall (grown,
     // contents kept).
     target *target_for(bool depth, u32 base, u32 pitch, u32 msaa, u32 format, u32 rows, std::string &error);
-    VkFramebuffer framebuffer_for(const target &color, const target &depth, VkExtent2D &extent, std::string &error);
-    VkShaderModule shader_module(const XBOX360::XENOS::shader &s, u32 interpolators, std::string &error);
+    // A command's colour targets (by index, null where unused) and its depth target.
+    using colors = std::array<target *, 4>;
+    // The framebuffer of those colour targets and the depth target, its extent the least of theirs.
+    VkFramebuffer framebuffer_for(const colors &color, const target &depth, VkExtent2D &extent, std::string &error);
+    // A shader's module: interpolators and the generated parameters' register (a pixel shader's).
+    VkShaderModule shader_module(const XBOX360::XENOS::shader &s, u32 interpolators, u32 param_gen, std::string &error);
     VkPipeline pipeline(const XBOX360::XENOS::render_command &c, VkShaderModule vs, VkShaderModule ps, std::string &error);
     VkSampler sampler(const u32 *fetch, bool nearest_only = false);
     bool float_filterable();
+    // Whether the host filters the format linearly (asked once a format).
+    bool filterable(VkFormat format);
+    std::map<VkFormat, bool> filterable_formats;
     int float_filter{-1};
     static u64 target_key(bool depth, u32 base, u32 pitch, u32 msaa, u32 format) {
         return u64{depth} << 63 | u64{msaa} << 60 | u64{format & 0xf} << 52 | u64{base} << 32 | pitch;
@@ -153,15 +160,24 @@ private:
     VkDevice device{};
     VkDescriptorSetLayout set_layout{};
     VkPipelineLayout layout{};
-    // A render pass per colour format and MSAA mode (1, 2, 4 samples): colour and depth-stencil,
-    // both loaded and kept. Made when first needed.
-    std::map<std::pair<VkFormat, u32>, VkRenderPass> passes;
-    VkRenderPass pass_for(VkFormat color, u32 msaa);
+    // A render pass per colour targets' formats (VK_FORMAT_UNDEFINED where unused) and MSAA mode (1,
+    // 2, 4 samples): colours and depth-stencil, all loaded and kept; colour attachment i at fragment
+    // output i (unused ones VK_ATTACHMENT_UNUSED), up to the last used. Made when first needed.
+    using formats = std::array<VkFormat, 4>;
+    std::map<std::pair<formats, u32>, VkRenderPass> passes;
+    VkRenderPass pass_for(const formats &color, u32 msaa);
+    VkRenderPass pass_for(VkFormat color, u32 msaa) { return pass_for(formats{color}, msaa); }
+    static formats formats_of(const colors &color) {
+        formats f{};
+        for (u32 i = 0; i < 4; ++i) f[i] = color[i] ? color[i]->img.format : VK_FORMAT_UNDEFINED;
+        return f;
+    }
     // Colour formats the device cannot blend into (a draw that blends is drawn unblended, reported).
     bool blendable(VkFormat color);
     std::map<VkFormat, bool> blend_support;
     VkFormat depth_format{};
-    std::map<std::pair<VkImage, VkImage>, VkFramebuffer> framebuffers;
+    // By their colour images (null where unused) and the depth image.
+    std::map<std::array<VkImage, 5>, VkFramebuffer> framebuffers;
     // A submission and what it holds until it retires: its command buffer, fence, descriptor
     // pool and timestamps, the buffers and images it made, and its resolves' readbacks (each with
     // its destination as captured, the rectangle written into it at retirement).
@@ -170,6 +186,12 @@ private:
         std::vector<u8> dest;
         u32 address{}, info{}, pitch{}, rect_x{}, rect_y{}, rect_w{}, rect_h{};
         bool traced{}, is_float{};
+        // A depth resolve: `data` the depth aspect (the host's depth format), `stencil` a byte a
+        // pixel; made into the guest's words (depth bits 8-31, 20e4 where float_depth) at retirement.
+        bool depth{}, float_depth{};
+        buffer stencil;
+        // A 64-bit target's: four half floats a pixel, converted into the destination's format.
+        bool wide{};
     };
     struct in_flight {
         VkCommandBuffer cb{};
@@ -198,7 +220,8 @@ private:
     // A retirement's failure (a store outside RAM), returned by the next batch.
     std::string deferred_error;
     void retire(in_flight &s);
-    std::optional<xenos_shader_generator> vertex_generator, pixel_generator;
+    // The pixel shaders that export their depth from a skeleton of their own (gl_FragDepth).
+    std::optional<xenos_shader_generator> vertex_generator, pixel_generator, depth_pixel_generator;
     std::unordered_map<u64, VkShaderModule> modules;
     std::unordered_map<u64, VkPipeline> pipelines;
     std::unordered_map<u32, VkSampler> samplers;
