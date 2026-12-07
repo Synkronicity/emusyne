@@ -14498,6 +14498,9 @@ int imgui_emusyne_app::do_setup_before_mainloop()
     //which = jsm::systems::NEOGEO_AES;
     //dbg_enable_trace();
 
+    // The machine stops while the host sleeps, and its clock does not count the sleep.
+    watch_host_sleep(host_will_sleep, this);
+
     if (startup_benchmark_zip[0]) { // --benchmark <zip>: standardized run, quit when done
         setvbuf(stdout, nullptr, _IONBF, 0);
         // Automated benchmark runs must not inherit the user's saved fullscreen preference:
@@ -15797,15 +15800,33 @@ bool imgui_emusyne_app::guest_has_mouse() const { return g_mouse_captured; }
 void imgui_emusyne_app::tell_core_running(bool running)
 {
     jsm_system *sys = fsys ? fsys->sys : nullptr;
-    if (sys != core_told) {
-        // A machine not told yet has not been run: its first run is a play().
+    if (sys != core_told || host_sleeps() != core_told_sleeps) {
+        // A machine not told yet has not been run: its first run is a play(). After a host sleep, the first run
+        // is a play() too, though the GUI may not have run between the sleep's notice and the sleep.
         core_told = sys;
+        core_told_sleeps = host_sleeps();
         core_told_running = false;
     }
     if (!sys || running == core_told_running) return;
     core_told_running = running;
     if (running) sys->play();
     else sys->pause();
+}
+
+void imgui_emusyne_app::host_will_sleep(void *app)
+{
+    auto &self = *static_cast<imgui_emusyne_app *>(app);
+    const u32 sleep = host_sleeps();
+    for (u32 waited = 0; waited < 500 && self.sleep_ready.load() != sleep; waited++) SDL_DelayNS(2'000'000ull);
+}
+
+void imgui_emusyne_app::ack_host_sleep()
+{
+    if (emu_thread.running()) {
+        emu_thread.set_paused(true);
+        if (!emu_thread.resting()) return;
+    }
+    sleep_ready.store(host_sleeps());
 }
 
 void imgui_emusyne_app::do_pause()
@@ -16163,6 +16184,13 @@ void imgui_emusyne_app::apply_ui_theme() {
 }
 
 void imgui_emusyne_app::mainloop(ImGuiIO& io) {
+    // While the host sleeps no frame runs (the gates below); at the end of the iteration the sleep may go on.
+    const bool host_sleeping = host_asleep();
+    struct sleep_ack {
+        imgui_emusyne_app &app;
+        bool on;
+        ~sleep_ack() { if (on) app.ack_host_sleep(); }
+    } ack_sleep{*this, host_sleeping};
     apply_ui_theme();
     if (el1_stop_ends_app()) return;
     if (needs_first_run) { render_first_run_screen(); return; } // full-window mode until a profile is chosen
@@ -16237,7 +16265,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         which == jsm::systems::DREAMCAST;
     u64 perf_gpu_t0 = SDL_GetTicksNS();
     if (gui_mt) { // GUI thread: spawn the emu worker on the first play frame, then render its latest published slot
-        if (!emu_thread.running() && fsys && fsys->run_state == FSS_play) {
+        if (!emu_thread.running() && fsys && fsys->run_state == FSS_play && !host_sleeping) {
             // Install the PC LFB callback while the GUI still exclusively owns the core. Any later LFB
             // access from advance_time is bridged back to this thread instead of touching Vulkan directly.
             // Pass the debug flag through under gui_mt too: render_debug_window() self-gates on the
@@ -16261,7 +16289,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 const bool menu_open_now = ImGui::IsPopupOpen(
                     "", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
                 const bool worker_paused =
-                    fsys->run_state != FSS_play || (menu_open_now && !benchmark_mode);
+                    fsys->run_state != FSS_play || (menu_open_now && !benchmark_mode) || host_sleeping;
                 tell_core_running(!worker_paused);
                 emu_thread.set_paused(worker_paused);
                 // A completed PC token is also the ownership barrier for VGA/core reads in this GUI
@@ -16543,16 +16571,16 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // Live MT: mirror the pause conditions onto the emu thread (it only checks run_state itself), and
         // publish the fast-forward speed so the emu thread's pacer can skip its sleep while FF is held.
         // The core told first: a play() before the emu thread runs its next frame.
-        tell_core_running(fsys->run_state == FSS_play && !menu_open);
+        tell_core_running(fsys->run_state == FSS_play && !menu_open && !host_sleeping);
         if (gui_mt && emu_thread.running())
-            emu_thread.set_paused(fsys->run_state != FSS_play || (menu_open && !benchmark_mode));
+            emu_thread.set_paused(fsys->run_state != FSS_play || (menu_open && !benchmark_mode) || host_sleeping);
         if (gui_mt) {
             int ff_now = (ff_allowed && !suppress_kbd_hotkeys && settings.get_hotkey("fast_forward").is_held()) ? 1 : 0;
             if (!ff_now && mt_ff.load(std::memory_order_relaxed) && fsys) fsys->end_fastforward();
             mt_ff.store(ff_now, std::memory_order_relaxed);
         }
         unsigned rec_frames_this_iter = 0; // emulated frames advanced this iteration (for --record)
-        if (fsys->run_state == FSS_play && !menu_open && !gui_mt) { // gui_mt: the emu thread advances; main only renders/UI/presents
+        if (fsys->run_state == FSS_play && !menu_open && !gui_mt && !host_sleeping) { // gui_mt: the emu thread advances; main only renders/UI/presents
             u64 perf_emu_t0 = SDL_GetTicksNS(); // time the emulation run (CPU) for the perf advisor
             bool ran_any_frame = false;
             const bool dc_bench = benchmark_mode && fsys->sys && which == jsm::systems::DREAMCAST;

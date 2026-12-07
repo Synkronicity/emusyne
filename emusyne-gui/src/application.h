@@ -206,6 +206,13 @@ struct imgui_emusyne_app {
     void tell_core_running(bool running);
     jsm_system *core_told{};
     bool core_told_running{};
+    u32 core_told_sleeps{};
+    // The host's sleep (host_profile.h: watch_host_sleep). The machine stops while the host sleeps; the notice's
+    // thread waits (host_will_sleep, up to a second) for the GUI to say no frame runs: sleep_ready = the sleep's
+    // number (ack_host_sleep, at the end of each GUI iteration while the host sleeps).
+    static void host_will_sleep(void *app);
+    void ack_host_sleep();
+    std::atomic<u32> sleep_ready{};
     // The host's keys go to the guest's keyboard (captured): the host's own keys on them stay off.
     [[nodiscard]] bool guest_has_keyboard() const;
     // The guest has the mouse (captured): the window's own mouse use stands down.

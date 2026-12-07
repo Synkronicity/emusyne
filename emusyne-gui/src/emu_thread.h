@@ -40,7 +40,9 @@ public:
 
     bool running() const { return th.joinable(); }
 
-    void set_paused(bool p) { paused.store(p, std::memory_order_relaxed); }
+    void set_paused(bool p) { paused.store(p); }
+    // Read after set_paused(true): true once the thread has seen the pause; it runs no frame until it is lifted.
+    bool resting() const { return rests.load(); }
 
     void park() {
         if (!th.joinable()) { gui_owns = true; return; }
@@ -87,7 +89,9 @@ private:
             }
             if (quit.load(std::memory_order_relaxed)) break;
             if (owner_idle) owner_idle();
-            if (paused.load(std::memory_order_relaxed)) {
+            rests.store(false);
+            if (paused.load()) {
+                rests.store(true);
                 SDL_DelayNS(2'000'000ull);
                 continue;
             }
@@ -107,6 +111,7 @@ private:
     produce_fn owner_idle;
     std::atomic<bool> quit{false};
     std::atomic<bool> paused{false};
+    std::atomic<bool> rests{false};
 
     std::mutex mtx;
     std::condition_variable cv;

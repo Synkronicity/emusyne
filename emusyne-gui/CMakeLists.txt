@@ -41,6 +41,7 @@ target_sources(
         src/full_sys.h
         src/host_profile.cpp
         src/host_profile.h
+        src/host_sleep.cpp
         src/application.h
         src/application.cpp
         src/cpu_profile_controls.cpp
@@ -193,8 +194,12 @@ if(APPLE)
     target_sources(emusyne-gui PRIVATE src/head_tracking_mac.mm)
     set_source_files_properties(src/head_tracking_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     target_link_libraries(emusyne-gui PRIVATE "-framework CoreMotion" "-framework Foundation")
+    # The host's sleep and wake (host_sleep.cpp).
+    target_link_libraries(emusyne-gui PRIVATE "-framework IOKit")
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # The host's sleep and wake (host_sleep.cpp): libsystemd, loaded at run time.
+    target_link_libraries(emusyne-gui PRIVATE ${CMAKE_DL_LIBS})
     set_target_properties(emusyne-gui PROPERTIES
             BUILD_RPATH "\$ORIGIN"
             INSTALL_RPATH "\$ORIGIN")

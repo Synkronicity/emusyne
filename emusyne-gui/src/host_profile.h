@@ -25,3 +25,11 @@ bool host_is(host_platform platform);
 // output (another default device, its channels, a jack's headphones) adds one to the generation.
 void watch_audio_output(bool on);
 u32 audio_output_generation();
+
+// The host's sleep, from the OS's notices (host_sleep.cpp): before it sleeps, `prepare` runs on the notice's
+// thread, where it may wait a little (a second or so) for the machine to stop; host_asleep() is true from
+// then until the wake, and host_sleeps() counts the sleeps. Watching starts once; false where the OS gives
+// no notices (Android: its lifecycle events instead) or they could not be had.
+bool watch_host_sleep(void (*prepare)(void *), void *opaque);
+bool host_asleep();
+u32 host_sleeps();
