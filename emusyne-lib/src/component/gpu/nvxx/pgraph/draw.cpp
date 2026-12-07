@@ -757,6 +757,15 @@ void core::resolve_surface_addresses(graphics::surface_t &surface) {
     surface.zeta_offset = local_address(pgraph.context_dma[dma_zeta], surface.zeta_offset);
 }
 
+void core::note_color_surface() {
+    const bool front = local_address(pgraph.context_dma[dma_color], pgraph.surface.color_offset) == pcrtc.start;
+    if (front && !drawing_front) {
+        if (guest_flips == flips_at_front) ++front_presents;
+        flips_at_front = guest_flips;
+    }
+    drawing_front = front;
+}
+
 bool core::draw_object_words(std::array<u32, 12> &words) {
     const u8 *const memory = port.memory(port.context);
     const u32 objects[4] = {pgraph.context_dma[dma_color], pgraph.context_dma[dma_zeta],

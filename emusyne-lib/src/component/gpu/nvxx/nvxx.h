@@ -393,6 +393,13 @@ struct core {
     struct { u32 pending{}, enable{}, start{}, raster{}, cursor_address{}, cursor_config{}; } pcrtc;
     // FLIP_INCREMENT_WRITE, one per Direct3D Present.
     u64 guest_flips{}, scanout_starts{};
+    // A frame shown without a flip: drawing moved onto the surface being scanned out (a copy present, as NASCAR
+    // Heat 2002's races draw their AA downsample into the front buffer). Counted only when no flip came since
+    // the last move, so a frame that also flips counts once.
+    u64 front_presents{}, flips_at_front{};
+    bool drawing_front{};
+    void note_color_surface();
+    u64 guest_frames() const { return guest_flips + front_presents; }
     // A write callback is a trapping NOP 6 or 7.
     u32 present_interval{};
     u64 present_vblank{};
