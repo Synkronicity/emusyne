@@ -865,15 +865,48 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                                  std::bit_cast<float>(r(CTX::PA_CL_VPORT_XSCALE)), std::bit_cast<float>(r(CTX::PA_CL_VPORT_XSCALE + 1)),
                                  std::bit_cast<float>(r(CTX::PA_CL_VPORT_XSCALE + 4)), std::bit_cast<float>(r(CTX::PA_CL_VPORT_XSCALE + 5)),
                                  r(CTX::PA_CL_CLIP_CNTL), r(CTX::PA_SU_SC_MODE_CNTL));
+                    // Every texture it samples: copied now, or already kept by the renderer ("kept");
+                    // the fetch constant's swizzle (dword 3 bits 1-12, three bits a component), and a
+                    // copy's byte range (least-greatest).
                     for (u32 slot = 0; slot < c.textures.size(); ++slot) {
                         if (c.texture_links[slot]) std::fprintf(stderr, "; t%u the picture of the resolve at %08x", slot, c.texture_links[slot] - 1);
-                        if (c.textures[slot] < 0) continue;
+                        if (c.textures[slot] < 0 && !c.texture_keys[slot]) continue;
                         const u32 *t = &c.fetch[6 * slot];
-                        const u32 dim = (t[5] >> 9) & 3;
-                        std::fprintf(stderr, "; t%u format %u dim %u %ux%u at %08x pitch %u%s signs %02x", slot, t[1] & 0x3f, dim,
+                        const u32 dim = (t[5] >> 9) & 3, sw = (t[3] >> 1) & 0xfff;
+                        std::fprintf(stderr, "; t%u format %u dim %u %ux%u at %08x pitch %u%s signs %02x swizzle %o%o%o%o", slot, t[1] & 0x3f, dim,
                                      dim == 2 ? (t[2] & 0x7ff) + 1 : (t[2] & 0x1fff) + 1,
                                      dim == 2 ? ((t[2] >> 11) & 0x7ff) + 1 : ((t[2] >> 13) & 0x1fff) + 1, t[1] & ~0xfffu,
-                                     ((t[0] >> 22) & 0x1ff) * 32, (t[0] >> 31) ? " tiled" : "", (t[0] >> 2) & 0xff);
+                                     ((t[0] >> 22) & 0x1ff) * 32, (t[0] >> 31) ? " tiled" : "", (t[0] >> 2) & 0xff, sw & 7, (sw >> 3) & 7,
+                                     (sw >> 6) & 7, (sw >> 9) & 7);
+                        if (c.textures[slot] < 0) {
+                            // Kept: an 8-bit linear texture's bytes read from RAM as they are now.
+                            std::fprintf(stderr, " kept");
+                            const u32 height = dim == 2 ? ((t[2] >> 11) & 0x7ff) + 1 : ((t[2] >> 13) & 0x1fff) + 1;
+                            const u32 bytes = ((t[0] >> 22) & 0x1ff) * 32 * height;
+                            if ((t[1] & 0x3f) == 2 && !(t[0] >> 31) && bytes <= (1u << 22)) {
+                                // Its picture's bytes only (the rows' first `width`), not the pitch's padding.
+                                const u32 width = dim == 2 ? (t[2] & 0x7ff) + 1 : (t[2] & 0x1fff) + 1, pitch = ((t[0] >> 22) & 0x1ff) * 32;
+                                u8 lo = 255, hi = 0;
+                                u64 sum = 0, zeros = 0;
+                                char ignored[8];
+                                for (u32 y = 0; y < height; ++y)
+                                    for (u32 x = 0; x < width; x += 4) {
+                                        u32 v = 0;
+                                        if (!ram_read((t[1] & ~0xfffu) + y * pitch + x, v, ignored, sizeof ignored)) break;
+                                        for (u32 k = 0; k < 4; ++k) {
+                                            const u8 b = static_cast<u8>(v >> (8 * k));
+                                            lo = std::min(lo, b), hi = std::max(hi, b), sum += b, zeros += b == 0;
+                                        }
+                                    }
+                                std::fprintf(stderr, " picture %u-%u mean %.1f zeros %llu of %u", lo, hi, double(sum) / (width * height), static_cast<unsigned long long>(zeros),
+                                             width * height);
+                            }
+                            continue;
+                        }
+                        const auto &bytes = c.memory[static_cast<size_t>(c.textures[slot])].bytes;
+                        u8 lo = 255, hi = 0;
+                        for (u8 b : bytes) lo = std::min(lo, b), hi = std::max(hi, b);
+                        std::fprintf(stderr, " bytes %zu %u-%u", bytes.size(), lo, hi);
                     }
                     std::fprintf(stderr, "\n");
                     // The vertex shader's fetches: slot, dword offset and stride, format (Xenia's

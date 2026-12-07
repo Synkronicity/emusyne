@@ -221,51 +221,10 @@ void xenos_renderer::free_image(image &i) {
         image_pool[{i.width, i.height, i.format, i.samples, i.usage}].push_back(i);
     } else {
         if (i.view) vkDestroyImageView(device, i.view, nullptr);
-        for (const auto &[key, v] : i.swizzled) vkDestroyImageView(device, v, nullptr);
         vmaDestroyImage(vk->allocator, i.handle, i.allocation);
     }
     i = {};
 }
-
-VkImageView xenos_renderer::swizzled_view(image &img, VkImageView plain, const VkComponentSwizzle (&plain_map)[4],
-                                          const VkComponentSwizzle (&xyzw)[4], u32 swizzle) {
-    // Codes 0-3 the texel's X-W, 4 and 5 zero and one (Xenia's TextureSwizzle); 6 and 7 have no
-    // source: zero, reported.
-    VkComponentSwizzle out[4];
-    for (u32 i = 0; i < 4; ++i) {
-        const u32 code = (swizzle >> (3 * i)) & 7;
-        if (code > 5) report_unmodelled("xenos renderer", "a texture swizzle code 6 or 7 (no source): read as zero", code);
-        out[i] = code < 4 ? xyzw[code] : code == 5 ? VK_COMPONENT_SWIZZLE_ONE : VK_COMPONENT_SWIZZLE_ZERO;
-    }
-    if (std::equal(out, out + 4, plain_map)) return plain;
-    u32 key = 0;
-    for (u32 i = 0; i < 4; ++i) key |= static_cast<u32>(out[i]) << (3 * i);
-    for (const auto &[k, v] : img.swizzled)
-        if (k == key) return v;
-    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    vi.image = img.handle;
-    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    vi.format = img.format;
-    vi.components = {out[0], out[1], out[2], out[3]};
-    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    VkImageView v{};
-    if (vkCreateImageView(device, &vi, nullptr, &v) != VK_SUCCESS) {
-        report_unmodelled("xenos renderer", "a swizzled texture view could not be made: the texture read unswizzled");
-        return plain;
-    }
-    img.swizzled.emplace_back(key, v);
-    return v;
-}
-
-namespace {
-// The image's components, as a texture's view reads them plainly and as the texel's X-W. An
-// 8:8:8:8 texel's X is the image's blue and Z its red: what Direct3D's ARGB textures (swizzle ZYXW)
-// and the 1888 kernel's EDRAM training draw right with, read plainly (inferred: applying ZYXW to
-// red-first texels fails the training, fatal error 9Ah 4A 24 01). One-channel and float texels, and
-// DXT's decoded colours, are X first.
-constexpr VkComponentSwizzle RGBA[4] = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
-constexpr VkComponentSwizzle BGRA[4] = {VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_A};
-} // namespace
 
 void xenos_renderer::drain_pools() {
     for (auto &[key, pool] : buffer_pool)
@@ -274,7 +233,6 @@ void xenos_renderer::drain_pools() {
     for (auto &[key, pool] : image_pool)
         for (auto &i : pool) {
             if (i.view) vkDestroyImageView(device, i.view, nullptr);
-            for (const auto &[key, v] : i.swizzled) vkDestroyImageView(device, v, nullptr);
             vmaDestroyImage(vk->allocator, i.handle, i.allocation);
         }
     image_pool.clear();
@@ -1163,9 +1121,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 const picture &pic = found->second;
                 const bool float_picture = pic.img.format == VK_FORMAT_R32_SFLOAT;
                 bound.images[used] = {sampler(&c.fetch[6 * slot], float_picture && !float_filterable()),
-                                      swizzled_view(found->second.img, pic.swap ? pic.swapped : pic.img.view, pic.swap ? BGRA : RGBA,
-                                                    float_picture ? RGBA : pic.swap ? RGBA : BGRA, (c.fetch[6 * slot + 3] >> 1) & 0xfff),
-                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                                      pic.swap ? pic.swapped : pic.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                 bound.binding[slot] = used++;
                 continue;
             }
@@ -1179,9 +1135,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 }
                 hit->second.used = batch_number;
                 const bool float_texels = (f[1] & 0x3f) == X::TF_32_FLOAT;
-                bound.images[used] = {sampler(f, float_texels && !float_filterable()),
-                                      swizzled_view(hit->second.img, hit->second.img.view, RGBA, (f[1] & 0x3f) == X::TF_8_8_8_8 ? BGRA : RGBA,
-                                                    (f[3] >> 1) & 0xfff),
+                bound.images[used] = {sampler(f, float_texels && !float_filterable()), hit->second.img.view,
                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                 bound.binding[slot] = used++;
                 continue;
@@ -1217,9 +1171,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                                                  : XXH3_64bits_withSeed(bytes.data(), bytes.size(), XXH3_64bits(layout_words, sizeof layout_words));
             if (const auto hit = texture_cache.find(key); hit != texture_cache.end()) {
                 hit->second.used = batch_number;
-                bound.images[used] = {sampler(f, float_texels && !float_filterable()),
-                                      swizzled_view(hit->second.img, hit->second.img.view, RGBA, (f[1] & 0x3f) == X::TF_8_8_8_8 ? BGRA : RGBA,
-                                                    (f[3] >> 1) & 0xfff),
+                bound.images[used] = {sampler(f, float_texels && !float_filterable()), hit->second.img.view,
                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                 bound.binding[slot] = used++;
                 continue;
@@ -1279,10 +1231,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             image_barrier(cb, img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                           VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                           VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-            bound.images[used] = {sampler(f, float_texels && !float_filterable()),
-                                  swizzled_view(texture_cache[key].img, img.view, RGBA, (f[1] & 0x3f) == X::TF_8_8_8_8 ? BGRA : RGBA,
-                                                (f[3] >> 1) & 0xfff),
-                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            bound.images[used] = {sampler(f, float_texels && !float_filterable()), img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             bound.binding[slot] = used++;
         }
         drop(c);
