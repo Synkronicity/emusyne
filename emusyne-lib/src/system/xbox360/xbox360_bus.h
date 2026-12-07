@@ -152,15 +152,21 @@ struct core final : jsm_system {
         std::mutex lock;
         std::condition_variable cv;
     };
-    std::array<free_bell, THREADS> free_bells;
+    // The device thread (DEVICE, after the guest threads' host threads): free running, the GPU's
+    // command processor and its timed steps run on a host thread (a vCPU) of their own, not on the
+    // guest threads that store the ring's write pointer or on the timeline's (device_loop). It
+    // raises its interrupts at the guest threads as any device does. HOST_THREADS counts it in.
+    static constexpr u32 DEVICE = THREADS, HOST_THREADS = THREADS + 1;
+    std::array<free_bell, HOST_THREADS> free_bells;
     // Bumped as each thread enters and leaves a chunk: odd while it may be inside a block.
     std::array<std::atomic<u32>, THREADS> free_seq{};
     // The cached interpreter's dropped blocks counted, and each thread's free_seq then.
     size_t free_dead{};
     std::array<u32, THREADS> free_dead_seq{};
     // XBOX360_FREE_DEBUG: where each thread is (1 turn's lock, 2 a chunk, 3 asleep, 4 the timeline,
-    // 5 collecting, 6 compiling), the timeline's steps, and a watchdog's report when they stop.
-    std::array<std::atomic<u32>, THREADS> free_where{};
+    // 5 collecting, 6 compiling; the device thread's 12 the command processor, 13 the GPU's steps,
+    // 14 a held ring's poll), the timeline's steps, and a watchdog's report when they stop.
+    std::array<std::atomic<u32>, HOST_THREADS> free_where{};
     std::atomic<u64> free_steps{0}, free_watch_steps{0}, free_watch_at{0}, free_until0{0};
     void free_watchdog();
     void free_debug(u64 end);
@@ -181,11 +187,11 @@ struct core final : jsm_system {
     void arm_dec(PPC::core &c, bool fired = false);
     // The decrementer deadline (time base) each thread's timer is armed for: arming writes the
     // virtual timer's registers, which the hypervisor traps, so only when it changes (~0: none).
-    std::array<u64, THREADS> dec_armed{};
+    std::array<u64, HOST_THREADS> dec_armed{};
     // The host counter each thread's vCPU timer is armed for (0: not armed): a wait arms it only
     // where its deadline differs, and leaves it armed when woken before it (a later expiry while the
     // thread runs only wakes it); disarmed when free running stops.
-    std::array<u64, THREADS> timer_at{};
+    std::array<u64, HOST_THREADS> timer_at{};
     // Rule 5, a thread's own interrupts its own: the interrupt controller's version for the thread
     // when it last looked under the machine's lock, and whether nothing was deliverable to it then.
     // Written only by that thread; while its version stands, it looks again without the lock.
@@ -227,6 +233,24 @@ struct core final : jsm_system {
     } pool;
     void stop_workers();
     int worker_loop(unsigned index);
+    // The device thread (DEVICE): started with the workers where the host has a vCPU for it
+    // (g_cpu_workers.available) and XBOX360_DEVICE_THREAD is not 0; it works only free running.
+    bool device_thread{};
+    // The timeline on the device thread too (XBOX360_DEVICE_TIMELINE, on with it unless 0): the
+    // machine's events advanced there, never past the frame's end (free_end, which run_free sets
+    // and waits for), and thread 0's host thread runs only thread 0.
+    bool device_timeline{};
+    std::atomic<u64> free_end{0};
+    bool device_timeline_step(u64 &until);
+    int device_loop();
+    // Its turn: the GPU's owed steps, the ring's posted write pointer, a held ring's poll. False
+    // where the machine stops.
+    bool device_turn();
+    // A held ring's poll on the device thread every this many host counter ticks
+    // (XBOX360_DEVICE_POLL_US, default 20); due at device_poll_at.
+    u64 device_poll_ticks{}, device_poll_at{};
+    // For the profiler's report: the device thread's runs of the ring, polls and steps.
+    std::atomic<u64> device_runs{0}, device_polls{0}, device_steps{0};
     // The workers started (once per run): for quanta, and for the JIT's compiles in either mode.
     bool ensure_workers();
     // A compile was queued: wake a worker that may take it.
@@ -468,7 +492,7 @@ struct core final : jsm_system {
     std::atomic<u32> gpu_io{}, gpu_io_end{};
     // The timeline's GPU steps owed (free running: done after its steps, the machine's lock let go;
     // left owed where another thread holds the GPU's lock, for the timeline's next turn).
-    bool gpu_tick_owed{}, gpu_poll_owed{};
+    std::atomic<bool> gpu_tick_owed{}, gpu_poll_owed{};
     bool gpu_steps();
     u64 gpu_steps_deferred{};
     // Suspended threads an interrupt raised without the machine's lock would wake (the GPU's or
@@ -638,7 +662,7 @@ struct core final : jsm_system {
         std::array<u64, 16> states{};
         std::unordered_map<u32, u64> blocks;
     };
-    std::array<profile_counts, THREADS> profile_samples{};
+    std::array<profile_counts, HOST_THREADS> profile_samples{};
     // Start and stop on the host (host_call): profile_begin and profile_end are their work there.
     void profile_start();
     void profile_stop();
@@ -648,6 +672,7 @@ struct core final : jsm_system {
     // GPU register writes from guest code: the counter's ticks waiting for the GPU's lock, and inside.
     std::atomic<u64> gpu_write_wait_ticks{}, gpu_write_ticks{};
     u64 profile_write_wait{}, profile_write{}, profile_renderer_wait{};
+    std::array<u64, 3> profile_device{};
     std::chrono::steady_clock::time_point profile_began{};
     // XBOX360_TRACE_AT=cycles: XBOX360_TRACE's thread traced from that machine time.
     u64 trace_at{};

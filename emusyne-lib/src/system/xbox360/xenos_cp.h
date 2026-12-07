@@ -62,15 +62,34 @@ struct core {
     bool mmio(u32 index, bool writing, u32 &value, bool &handled, char *why, size_t why_size);
     // A held ring tried again (a WAIT_REG_MEM): polled by the board (GPU::core::poll).
     bool retry(char *why, size_t why_size);
+    // The device thread's command processor (the machine's, free running): a CPU's CP_RB_WPTR
+    // store is posted here without the GPU's lock (post_wptr; the board then wakes the device
+    // thread), as the hardware's register write only moves the pointer and the CP takes the ring on
+    // its own. Under the lock, the device thread runs what was posted (run_posted), and every other
+    // access of the CP's registers takes a posted pointer in first (mmio), so a store's order
+    // against the ring's other registers (a reset's CP_RB_CNTL) is kept. Without it (the fixed
+    // clock), a CP_RB_WPTR store runs the ring at once, on the storing thread.
+    void post_wptr(u32 value) {
+        posted_wptr.store(value, std::memory_order_relaxed);
+        posted.store(true, std::memory_order_release);
+    }
+    [[nodiscard]] bool has_posted() const { return posted.load(std::memory_order_acquire) || run_owed; }
+    bool run_posted(char *why, size_t why_size);
+    // The registers the CPUs reach without the GPU's lock (the graphics interrupt's handler, while
+    // the device thread holds it running the ring and waiting for the renderer): CP_CPU_INT_STATUS
+    // and the scratch registers read, CP_CPU_INT_ACK written. True where `index` is one (taken).
+    bool lock_free(u32 index, bool writing, u32 &value);
     [[nodiscard]] bool held() const { return waiting; }
-    [[nodiscard]] bool idle() const { return (rptr == wptr && !ib_held) || halted(); }
+    [[nodiscard]] bool idle() const { return (rptr == wptr && !ib_held && !run_owed && !posted.load(std::memory_order_acquire)) || halted(); }
 
 private:
     // The ring: CP_RB_BASE, CP_RB_CNTL, CP_RB_RPTR_ADDR; the pointers in dwords.
     u32 rb_base{}, rb_cntl{}, rb_rptr_addr{}, rb_wptr_delay{}, rptr{}, wptr{};
     u32 me_cntl{REG::ME_CNTL_HALT};
     // CP_CPU_INT_STATUS: the CPUs INTERRUPT packets named, not acknowledged yet; CP_CPU_INT_CNTL.
-    u32 cpu_int_status{}, cpu_int_cntl{};
+    // The status an atomic: the CPUs read and acknowledge it without the GPU's lock (lock_free).
+    std::atomic<u32> cpu_int_status{0};
+    u32 cpu_int_cntl{};
     u32 scratch_umsk{}, scratch_addr{};
     u64 bin_mask{~0ull}, bin_select{~0ull};
     // XBOX360_RESOLVE_TRACE set: each resolve printed (its rectangle, window offset, destination,
@@ -104,6 +123,12 @@ private:
     bool flush_batch();
     u32 draws_since{}, skipped_since{};
     bool waiting{};
+    // A posted CP_RB_WPTR (post_wptr): its value, whether one waits, and, once taken in under the
+    // lock (take_posted), whether the ring still owes the run it asked for.
+    std::atomic<u32> posted_wptr{0};
+    std::atomic<bool> posted{false};
+    bool run_owed{};
+    void take_posted();
     // The last IM_LOAD of each shader type (vertex, pixel).
     std::array<std::shared_ptr<const shader>, 2> loaded{};
     // Draws and resolves recorded, not handed to the renderer yet; a settle's bytes for RAM.

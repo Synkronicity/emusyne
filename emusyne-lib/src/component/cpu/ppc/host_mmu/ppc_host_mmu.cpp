@@ -81,8 +81,9 @@ static thread_local std::atomic<u64> fault_handler_thread{};
 static constexpr size_t MAX_CONTEXTS = 16;
 // A vCPU record for each of the Xbox 360's six threads: in lockstep one host thread runs them all
 // on record 0; in threaded mode each runs on a host thread of its own, bound to its own record
-// (bind_thread).
-static constexpr u32 VCPUS = 6;
+// (bind_thread). The seventh, the machine's device thread's (its command processor's RAM write log
+// sessions).
+static constexpr u32 VCPUS = 7;
 struct policy_context {};
 struct policy_context_set {};
 struct policy_counters {};

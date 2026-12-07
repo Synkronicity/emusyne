@@ -415,7 +415,7 @@ void core::stop_workers() {
     pool.generation.fetch_add(1, std::memory_order_release);
     pool.kick.fetch_add(1, std::memory_order_release);
     if (g_cpu_workers.start)
-        for (unsigned k = 1; k < THREADS; ++k) g_cpu_workers.wake(g_cpu_workers.host, k);
+        for (unsigned k = 1; k < (device_thread ? HOST_THREADS : THREADS); ++k) g_cpu_workers.wake(g_cpu_workers.host, k);
     else pool.kick.notify_all();
     for (auto &w : pool.workers) w.join();
     pool.workers.clear();
@@ -444,6 +444,7 @@ bool core::threads_may_split() const {
 // phase), then all meet here again. At EL1 the workers are the host adapter's (helpers/
 // cpu_workers.h: vCPUs of their own, asleep in WFI between quanta); elsewhere std::threads.
 int core::worker_loop(unsigned index) {
+    if (index == DEVICE) return device_loop();
     u32 seen = 0;
     bool bound = false;
     const bool el1 = g_cpu_workers.start != nullptr;
@@ -507,9 +508,19 @@ int core::worker_loop(unsigned index) {
 }
 
 bool core::ensure_workers() {
-    constexpr unsigned WORKERS = THREADS - 1;
     if (pool.started) return true;
     pool.quit = false;
+    // The device thread too, where the host has a vCPU for it (at EL1) and XBOX360_DEVICE_THREAD
+    // is not 0: then the guest threads' workers are 1-5 and it is DEVICE.
+    {
+        const char *device = test_env("XBOX360_DEVICE_THREAD");
+        device_thread = !(device && device[0] == '0') && (!g_cpu_workers.start || g_cpu_workers.available >= THREADS);
+        const char *timeline = test_env("XBOX360_DEVICE_TIMELINE");
+        device_timeline = device_thread && !(timeline && timeline[0] == '0');
+        const char *poll = test_env("XBOX360_DEVICE_POLL_US");
+        device_poll_ticks = std::max<u64>(1, host_clock.counter_hz * (poll ? std::strtoull(poll, nullptr, 10) : 20) / 1'000'000);
+    }
+    const unsigned WORKERS = device_thread ? THREADS : THREADS - 1;
     if (g_cpu_workers.start) {
         g_cpu_workers.stop = [](void *arg) { static_cast<core *>(arg)->stop_workers(); };
         g_cpu_workers.stop_arg = this;
@@ -767,7 +778,7 @@ void core::arm_dec(PPC::core &c, bool fired) {
     // Thread 0's one timer is for its decrementer or the timeline's next event, whichever comes
     // first: a decrementer written mid-chunk (mtdec, often its longest count, 43 s) must not put
     // the timeline's off, or thread 0's chunk, which only a timer or a kick ends, runs on that long.
-    if (c.regs.pir == 0) {
+    if (c.regs.pir == 0 && !device_timeline) {
         if (const u64 at = std::min(dec_counter(c), timeline_due ? timeline_due : ~0ull); at != ~0ull && (at != timer_at[0] || fired)) {
             host_clock.arm(at);
             timer_at[0] = at;
@@ -804,7 +815,7 @@ void core::free_wake(u32 t) {
         // Running: stopped at its next native block entry (its kick handler arms its event pages),
         // unless the caller is that thread (it looks between its chunks). Without kicks it takes
         // the interrupt at its chunk's end.
-        if (g_cpu_workers.kick && !kicks_off && tls_cpu != &threads[t]) {
+        if (t < THREADS && g_cpu_workers.kick && !kicks_off && tls_cpu != &threads[t]) {
             g_cpu_workers.kick(g_cpu_workers.host, t);
             ++free_kicks;
         }
@@ -824,12 +835,12 @@ void core::free_wait(u32 t, u64 until) {
     const auto done = [&] {
         return b.rung.load(std::memory_order_seq_cst) || !free_running.load(std::memory_order_acquire) || pool.quit ||
                (until && host_clock.counter() >= until) ||
-               (t && (ci.work_waiting() || work.waiting.load(std::memory_order_acquire)));
+               (t && t < THREADS && (ci.work_waiting() || work.waiting.load(std::memory_order_acquire)));
     };
     static const bool watch = test_env("XBOX360_FREE_DEBUG") != nullptr;
-    if (watch && !until && t) until = host_clock.counter() + host_clock.counter_hz;
+    if (watch && !until && t && t < THREADS) until = host_clock.counter() + host_clock.counter_hz;
     // Its own decrementer's expiry ends the sleep too (rule 5).
-    if (dec_local) {
+    if (dec_local && t < THREADS) {
         if (const u64 d = dec_counter(threads[t]); d != ~0ull && (!until || d < until)) until = d;
     }
     if (!t) {
@@ -856,7 +867,7 @@ void core::free_wait(u32 t, u64 until) {
             timer_at[t] = 0;
             dec_armed[t] = ~0ull;
         }
-        if (watch && t) free_watchdog();
+        if (watch && t && t < THREADS) free_watchdog();
     } else {
         // Process mode: a condition variable, a worker's sleep at most a millisecond (a queued
         // compile does not ring it).
@@ -876,12 +887,22 @@ void core::free_stop() {
     while (scan_busy.load(std::memory_order_acquire))
         if (!work_one()) __builtin_arm_yield();
     for (u32 t = 1; t < THREADS; ++t) free_wake(t);
+    if (device_thread) free_wake(DEVICE);
     // The audio's millisecond still queued: done here (its job, when a thread runs it, finds it done).
     audio_work();
     if (g_cpu_workers.start)
         while (free_inside.load(std::memory_order_acquire)) g_cpu_workers.sleep(g_cpu_workers.host);
     else
         for (u32 n; (n = free_inside.load(std::memory_order_acquire));) free_inside.wait(n, std::memory_order_acquire);
+    // A write pointer posted after the device thread's last turn: its ring run here.
+    if (device_thread && xenos_gpu.cp.has_posted()) {
+        char why[200];
+        const gpu_guard held(*this);
+        if (!xenos_gpu.cp.run_posted(why, sizeof why)) {
+            const machine_guard guard(*this);
+            cpu().stop("%s", why);
+        }
+    }
     if (g_cpu_workers.start && timer_at[0]) {
         host_clock.disarm();
         timer_at[0] = 0;
@@ -987,7 +1008,8 @@ void core::free_stop() {
 // were counted has left it (its free_seq moved on); the machine thread is outside one here.
 void core::free_collect() {
     if (free_dead) {
-        for (u32 t = 1; t < THREADS; ++t) {
+        // The device thread collects while thread 0 runs too: its blocks are checked then.
+        for (u32 t = device_timeline ? 0 : 1; t < THREADS; ++t) {
             const u32 seq = free_seq[t].load(std::memory_order_acquire);
             if ((seq & 1) && seq == free_dead_seq[t]) return;
         }
@@ -1057,16 +1079,32 @@ void core::run_free(u64 budget) {
         pool.generation.fetch_add(1, std::memory_order_release);
         pool.kick.fetch_add(1, std::memory_order_release);
         if (g_cpu_workers.start)
-            for (unsigned k = 1; k < THREADS; ++k) g_cpu_workers.wake(g_cpu_workers.host, k);
+            for (unsigned k = 1; k < (device_thread ? HOST_THREADS : THREADS); ++k) g_cpu_workers.wake(g_cpu_workers.host, k);
         else pool.kick.notify_all();
-        std::fprintf(stderr, "[xbox360] free running from %llu machine cycles: six threads on host threads of their own\n",
-                     static_cast<unsigned long long>(machine_cycles));
+        std::fprintf(stderr, "[xbox360] free running from %llu machine cycles: six threads on host threads of their own%s\n",
+                     static_cast<unsigned long long>(machine_cycles),
+                     device_timeline ? ", the timeline and the GPU on a device thread" : device_thread ? ", the GPU on a device thread" : "");
     }
     PPC::core &c0 = threads[0];
     tls_cpu = &c0;
     const u64 end = machine_cycles + budget;
     static const bool debug = test_env("XBOX360_FREE_DEBUG") != nullptr;
     bool ok = true;
+    if (device_timeline) {
+        // The device thread advances the machine to the frame's end, and rings thread 0 there:
+        // until then this host thread runs thread 0, asleep while it has nothing to run.
+        free_end.store(end, std::memory_order_release);
+        free_wake(DEVICE);
+        while (std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire) < end && !stopped_thread()) {
+            free_steps.fetch_add(1, std::memory_order_relaxed);
+            if (free_turn(c0)) continue;
+            const u64 now = host_clock.counter();
+            free_wait(0, free_parked[0] && idle_poll_ticks ? now + idle_poll_ticks : 0);
+            ++rt_waits;
+            rt_wait_ticks += host_clock.counter() - now;
+        }
+        ok = false;
+    }
     while (ok && machine_cycles < end && !stopped_thread()) {
         free_steps.fetch_add(1, std::memory_order_relaxed);
         if (!free_turn(c0)) {
@@ -1097,7 +1135,12 @@ void core::run_free(u64 budget) {
         // The GPU's steps the timeline owes, the machine's lock let go; the audio's millisecond
         // where no idle thread took it within 2 ms.
         free_where[0].store(10, std::memory_order_relaxed);
-        if (ok) ok = gpu_steps();
+        if (device_thread) {
+            // The device thread's: woken where the timeline owes the GPU a step.
+            if (gpu_tick_owed.load(std::memory_order_acquire) ||
+                std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire) >= xenos_gpu.display_due)
+                free_wake(DEVICE);
+        } else if (ok) ok = gpu_steps();
         free_where[0].store(11, std::memory_order_relaxed);
         if (audio_queued.load(std::memory_order_acquire) && host_clock.counter() - audio_queued_at > host_clock.counter_hz / 500) audio_work(true);
         free_where[0].store(5, std::memory_order_relaxed);
@@ -1333,8 +1376,10 @@ bool core::idle_parked(PPC::core &c) {
 // decrementer to pass zero, and the debug switches' points.
 u64 core::next_event() const {
     u64 next = (machine_cycles / CLOCK_PERIOD + 1) * CLOCK_PERIOD;
-    if (xenos_gpu.cp.held()) next = std::min(next, (machine_cycles / GPU::core::WAIT_POLL + 1) * GPU::core::WAIT_POLL);
-    if (xenos_gpu.display_due > machine_cycles) next = std::min(next, xenos_gpu.display_due);
+    // Free running with a device thread, it polls a held ring on its own timer (device_turn).
+    if (xenos_gpu.cp.held() && !(device_thread && free_running.load(std::memory_order_acquire)))
+        next = std::min(next, (machine_cycles / GPU::core::WAIT_POLL + 1) * GPU::core::WAIT_POLL);
+    if (const u64 due = xenos_gpu.display_due.load(std::memory_order_relaxed); due > machine_cycles) next = std::min(next, due);
     if (!dec_local)
         for (const auto &c : threads)
             if (!c.suspended) next = std::min(next, ((machine_cycles >> 6) + c.regs.dec + 1) << 6);
@@ -1587,6 +1632,127 @@ bool core::gpu_steps() {
     return ok;
 }
 
+// The device thread (DEVICE): asleep until free running, then the GPU's work as it comes
+// (device_turn) and asleep between (a vCPU's WFI; while a ring is held, until its next poll), until
+// free running stops. It runs no guest code: the guest threads' kicks and compiles are not its.
+int core::device_loop() {
+    // The host's vCPU for it, with the machine not asking for it (XBOX360_DEVICE_THREAD=0): done.
+    if (!device_thread) return 0;
+    const bool el1 = g_cpu_workers.start != nullptr;
+    bool bound = false;
+    for (;;) {
+        while (!pool.quit && !free_running.load(std::memory_order_acquire)) {
+            const u32 k = pool.kick.load(std::memory_order_acquire);
+            if (pool.quit || free_running.load(std::memory_order_acquire)) break;
+            if (el1) g_cpu_workers.sleep(g_cpu_workers.host);
+            else pool.kick.wait(k, std::memory_order_acquire);
+        }
+        if (pool.quit) return 0;
+        if (!bound) {
+            // A vCPU record of its own in the host memory layer (the RAM write log's sessions).
+            if (ram_in_layer) PPC::host_mmu::bind_thread(DEVICE);
+            bound = true;
+        }
+        free_inside.fetch_add(1, std::memory_order_acq_rel);
+        bool failed = false;
+        while (free_running.load(std::memory_order_acquire) && !pool.quit) {
+            // The machine stops (failed): free running ends.
+            u64 until = 0;
+            if (!failed && device_timeline && !device_timeline_step(until)) failed = true;
+            if (!failed && !device_turn()) failed = true;
+            free_where[DEVICE].store(3, std::memory_order_relaxed);
+            if (!failed && xenos_gpu.cp.held()) until = until ? std::min(until, device_poll_at) : device_poll_at;
+            free_wait(DEVICE, failed ? 0 : until);
+        }
+        if (el1 && timer_at[DEVICE]) {
+            host_clock.disarm();
+            timer_at[DEVICE] = 0;
+        }
+        if (free_inside.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            if (el1) g_cpu_workers.wake(g_cpu_workers.host, 0);
+            else free_inside.notify_all();
+        }
+    }
+}
+
+// The timeline on the device thread: the machine's events up to the host clock's time, never past
+// the frame's end (free_end: there thread 0's host thread is rung, and run_free returns), the
+// audio's millisecond where no idle thread took it within 2 ms, the dropped blocks freed. `until`:
+// the host counter at its next event (0: the frame's end reached, asleep until run_free's next).
+bool core::device_timeline_step(u64 &until) {
+    free_where[DEVICE].store(4, std::memory_order_relaxed);
+    const u64 end = free_end.load(std::memory_order_acquire);
+    bool ok = true;
+    u64 event;
+    {
+        const machine_guard guard(*this);
+        const u64 target = std::min(std::max(machine_cycles, rt_machine_at(host_clock.counter())), end);
+        // Wakes an interrupt raised without the machine's lock deferred (interrupt_wakes).
+        if (const u32 wakes = deferred_wakes.exchange(0, std::memory_order_acq_rel)) interrupt_wakes(wakes);
+        while (ok && machine_cycles < target) {
+            const u64 step = std::min(target - machine_cycles, std::max<u64>(next_event() - machine_cycles, 1));
+            ok = advance_machine(step);
+        }
+        event = std::min(next_event(), end);
+    }
+    if (!ok || std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire) >= end) free_wake(0);
+    if (!ok) return false;
+    until = std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire) >= end ? 0 : std::max<u64>(rt_counter_at(event), 1);
+    free_where[DEVICE].store(11, std::memory_order_relaxed);
+    if (audio_queued.load(std::memory_order_acquire) && host_clock.counter() - audio_queued_at > host_clock.counter_hz / 500) audio_work(true);
+    free_where[DEVICE].store(5, std::memory_order_relaxed);
+    free_collect();
+    return true;
+}
+
+// The device thread's turn, under the GPU's lock: the timeline's owed steps (the millisecond's tick,
+// the display's events at the timeline's time), the ring's posted write pointer run, and a held ring
+// polled where its poll is due on the host's clock (device_poll_ticks).
+bool core::device_turn() {
+    const u64 now = std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire);
+    const bool tick = gpu_tick_owed.exchange(false, std::memory_order_acq_rel);
+    const bool display = now >= xenos_gpu.display_due;
+    const bool poll = xenos_gpu.cp.held() && host_clock.counter() >= device_poll_at;
+    if (!tick && !display && !poll && !xenos_gpu.cp.has_posted()) return true;
+    char why[200];
+    bool ok = true;
+    {
+        const gpu_guard held(*this);
+        bool tried = false;
+        if (tick || display) {
+            free_where[DEVICE].store(13, std::memory_order_relaxed);
+            device_steps.fetch_add(1, std::memory_order_relaxed);
+            // The tick looks at the display's events and tries a held ring again.
+            if (tick) {
+                ok = xenos_gpu.tick(now, why, sizeof why);
+                tried = true;
+            }
+            if (ok && now >= xenos_gpu.display_due) ok = xenos_gpu.display_events(now, why, sizeof why);
+        }
+        if (ok && xenos_gpu.cp.has_posted()) {
+            free_where[DEVICE].store(12, std::memory_order_relaxed);
+            device_runs.fetch_add(1, std::memory_order_relaxed);
+            xenos_gpu.clock = now;
+            ok = xenos_gpu.cp.run_posted(why, sizeof why);
+            tried = true;
+        }
+        if (ok && poll && !tried && xenos_gpu.cp.held()) {
+            free_where[DEVICE].store(14, std::memory_order_relaxed);
+            device_polls.fetch_add(1, std::memory_order_relaxed);
+            ok = xenos_gpu.poll(now, why, sizeof why);
+        }
+        if (xenos_gpu.cp.held()) device_poll_at = host_clock.counter() + device_poll_ticks;
+    }
+    if (!ok) {
+        {
+            const machine_guard guard(*this);
+            cpu().stop("%s", why);
+        }
+        free_wake(0);
+    }
+    return ok;
+}
+
 bool core::advance_machine(u64 step) {
     // Suspended threads an interrupt raised without the machine's lock would have woken.
     if (const u32 wakes = deferred_wakes.exchange(0, std::memory_order_acq_rel)) interrupt_wakes(wakes);
@@ -1619,7 +1785,7 @@ bool core::advance_machine(u64 step) {
     // (gpu_steps): only owed here, so the timeline never runs the command processor (a held ring's
     // poll runs its commands on) or waits for it under the machine's lock.
     if (free_running.load(std::memory_order_acquire)) {
-        if (poll_crossed && xenos_gpu.cp.held()) gpu_poll_owed = true;
+        if (!device_thread && poll_crossed && xenos_gpu.cp.held()) gpu_poll_owed = true;
     } else if (gpu_tick_owed || gpu_poll_owed || display_now || (poll_crossed && xenos_gpu.cp.held())) {
         const gpu_guard held(*this);
         {
@@ -1937,6 +2103,8 @@ void core::profile_begin() {
     profile_write_wait = gpu_write_wait_ticks.load(std::memory_order_relaxed);
     profile_write = gpu_write_ticks.load(std::memory_order_relaxed);
     profile_renderer_wait = xenos_gpu.cp.renderer_ticks.load(std::memory_order_relaxed);
+    profile_device = {device_runs.load(std::memory_order_relaxed), device_polls.load(std::memory_order_relaxed),
+                      device_steps.load(std::memory_order_relaxed)};
     profile_began = std::chrono::steady_clock::now();
     profile_running.store(true, std::memory_order_release);
     profile_thread = std::thread([this] {
@@ -1945,11 +2113,11 @@ void core::profile_begin() {
         while (profile_running.load(std::memory_order_acquire)) {
             std::this_thread::sleep_until(next);
             next += every;
-            for (u32 t = 0; t < THREADS; ++t) {
+            for (u32 t = 0; t < (device_thread ? HOST_THREADS : THREADS); ++t) {
                 const u32 where = std::min<u32>(free_where[t].load(std::memory_order_relaxed), 15);
                 auto &p = profile_samples[t];
                 ++p.states[where];
-                if (where == 2) ++p.blocks[std::atomic_ref<u32>(threads[t].profile_pc).load(std::memory_order_relaxed)];
+                if (where == 2 && t < THREADS) ++p.blocks[std::atomic_ref<u32>(threads[t].profile_pc).load(std::memory_order_relaxed)];
             }
         }
     });
@@ -1988,6 +2156,11 @@ void core::profile_end() {
             std::fprintf(stderr, "[xbox360 profile]   since the start: %llu %s, %.1f us each\n", static_cast<unsigned long long>(n), HOOK[k],
                          n ? 1e6 * t / hz / n : 0.0);
         }
+        if (device_thread)
+            std::fprintf(stderr, "[xbox360 profile] the device thread: %.0f runs of the ring a second, %.0f polls of a held ring, %.0f GPU steps\n",
+                         (device_runs.load(std::memory_order_relaxed) - profile_device[0]) / secs,
+                         (device_polls.load(std::memory_order_relaxed) - profile_device[1]) / secs,
+                         (device_steps.load(std::memory_order_relaxed) - profile_device[2]) / secs);
         const auto &ti = xenos_gpu.cp.texture_counts();
         std::fprintf(stderr, "[xbox360 profile] textures since the start: %llu hashed, %llu kept by the RAM write log, %llu it missed\n",
                      static_cast<unsigned long long>(ti.hashed), static_cast<unsigned long long>(ti.log_kept),
@@ -1997,15 +2170,16 @@ void core::profile_end() {
     // owed steps), 11 (audio) and 5 (collecting, then waiting for the next event).
     static const char *const STATES[16] = {"none", "turn", "guest", "waiting", "timeline events", "timeline collect+wait",
                                            "compiling", "interrupts", "interrupts'", "9", "timeline GPU steps", "timeline audio",
-                                           "12", "13", "14", "15"};
+                                           "command processor", "GPU steps", "held ring's poll", "15"};
     std::vector<std::pair<u64, u32>> hottest; // (samples, block) over all threads
     std::unordered_map<u32, u64> all;
-    for (u32 t = 0; t < THREADS; ++t) {
+    for (u32 t = 0; t < HOST_THREADS; ++t) {
         const auto &p = profile_samples[t];
         u64 total = 0;
         for (u64 n : p.states) total += n;
         if (!total) continue;
-        std::fprintf(stderr, "[xbox360 profile] thread %u: %llu samples:", t, static_cast<unsigned long long>(total));
+        if (t == DEVICE) std::fprintf(stderr, "[xbox360 profile] the device thread: %llu samples:", static_cast<unsigned long long>(total));
+        else std::fprintf(stderr, "[xbox360 profile] thread %u: %llu samples:", t, static_cast<unsigned long long>(total));
         for (u32 s = 0; s < 16; ++s)
             if (p.states[s]) std::fprintf(stderr, " %s %.1f%%", STATES[s], 100.0 * p.states[s] / total);
         std::fprintf(stderr, "\n");

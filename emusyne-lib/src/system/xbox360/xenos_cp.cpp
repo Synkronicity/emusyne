@@ -58,6 +58,9 @@ void core::reset() {
     resolve_trace = test_env("XBOX360_RESOLVE_TRACE") != nullptr;
     draw_trace = resolve_trace && test_env("XBOX360_RESOLVE_TRACE")[0] == '2';
     waiting = false;
+    posted.store(false, std::memory_order_relaxed);
+    posted_wptr.store(0, std::memory_order_relaxed);
+    run_owed = false;
     loaded = {};
     held_ib = {};
     ib_held = false;
@@ -238,8 +241,43 @@ bool core::read_register(u32 index, u32 &value, char *why, size_t why_size) {
     return true;
 }
 
+void core::take_posted() {
+    if (!posted.exchange(false, std::memory_order_acq_rel)) return;
+    wptr = posted_wptr.load(std::memory_order_relaxed) % ring_dwords();
+    // As a CP_RB_WPTR store below: nothing runs while the pointers are being reset.
+    if (rb_cntl & REG::CNTL_RPTR_WR_ENA) return;
+    waiting = false;
+    run_owed = true;
+}
+
+bool core::lock_free(u32 index, bool writing, u32 &value) {
+    if (writing) {
+        if (index != REG::CP_CPU_INT_ACK) return false;
+        cpu_int_status.fetch_and(~value, std::memory_order_acq_rel);
+        return true;
+    }
+    if (index == REG::CP_CPU_INT_STATUS) {
+        value = cpu_int_status.load(std::memory_order_acquire);
+        return true;
+    }
+    if (index >= REG::SCRATCH_REG0 && index <= REG::SCRATCH_REG7) {
+        value = std::atomic_ref<u32>(file[index]).load(std::memory_order_relaxed);
+        return true;
+    }
+    return false;
+}
+
+bool core::run_posted(char *why, size_t why_size) {
+    take_posted();
+    if (!run_owed) return true;
+    run_owed = false;
+    return run(why, why_size);
+}
+
 bool core::mmio(u32 index, bool writing, u32 &value, bool &handled, char *why, size_t why_size) {
     handled = true;
+    // A CP_RB_WPTR posted before this access is in first (post_wptr).
+    if (posted.load(std::memory_order_acquire)) take_posted();
     if (index >= REG::SCRATCH_REG0 && index <= REG::SCRATCH_REG7) {
         if (writing) return write_register(index, value, why, why_size);
         value = file[index];
@@ -752,7 +790,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 std::snprintf(why, why_size, "Xenos CP: INTERRUPT (%08x) with no interrupt line connected", mask);
                 return false;
             }
-            cpu_int_status |= mask;
+            cpu_int_status.fetch_or(mask, std::memory_order_acq_rel);
             if (draw_trace && tracing.load(std::memory_order_relaxed)) std::fprintf(stderr, "[xenos cp] %.3f ms INTERRUPT %08x\n", trace_ms(), mask);
             if (!settle_pending("an interrupt", why, why_size)) return false;
             return port.interrupt(port.context, mask, why, why_size) && skip_rest();

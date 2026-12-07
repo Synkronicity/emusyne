@@ -642,6 +642,7 @@ void core::interrupt_wakes(u32 targets) {
         // change to the thread waits for the timeline's next step.
         if (threaded && machine_mutex.owner.load(std::memory_order_relaxed) != machine_lock::me()) {
             deferred_wakes.fetch_or(1u << t, std::memory_order_acq_rel);
+            if (device_timeline) free_wake(DEVICE);
             continue;
         }
         if (threads[t].shared->tscr & 0x100000u) {
@@ -866,13 +867,18 @@ u64 core::load_translated(u64 ea, u32 size, access a, const translation &t) {
             if (ok) return swap_lanes(reg, 4);
             // Refused: the locked path below stops the machine with its reason.
         }
-        // The GPU's registers: its own lock, not the machine's.
+        // The GPU's registers: its own lock, not the machine's. The CP's interrupt status and scratch
+        // registers without it (XENOS::core::lock_free), and the display block under its own lock
+        // only (GPU::core::display_hold): the kernel's graphics interrupt handler reaches them while
+        // the device thread holds the GPU's lock through a wait for the renderer.
         if (const u32 base = gpu_io.load(std::memory_order_acquire); base && io >= base && io < gpu_io_end.load(std::memory_order_relaxed)) {
+            if (u32 number{}; xenos_gpu.cp.lock_free((io - base) / 4, false, number)) return swap_lanes(std::byteswap(number), 4);
             char why[200];
             u32 reg{};
             bool ok;
             {
-                const gpu_guard held(*this);
+                std::optional<gpu_guard> held;
+                if (!GPU::core::is_display(io - base)) held.emplace(*this);
                 ok = xenos_gpu.read(io - base, reg, std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire), why, sizeof why);
             }
             if (ok) return swap_lanes(reg, 4);
@@ -1005,11 +1011,22 @@ void core::write_translated(u64 ea, u32 size, u64 value, const translation &t) {
     // runs the command processor; its interrupts go to the interrupt controller, its own lock).
     if (u32 io{}; size == 4 && !(t.physical & 3) && io_window(t.physical, 4, io)) {
         if (const u32 base = gpu_io.load(std::memory_order_acquire); base && io >= base && io < gpu_io_end.load(std::memory_order_relaxed)) {
+            // Free running with a device thread: the ring's write pointer posted without the GPU's
+            // lock and the device thread woken, whose command processor runs the ring; this thread
+            // goes on at once (XENOS::core::post_wptr).
+            if (io - base == XENOS::REG::CP_RB_WPTR * 4 && device_thread && free_running.load(std::memory_order_acquire)) {
+                xenos_gpu.cp.post_wptr(std::byteswap(static_cast<u32>(swap_lanes(value, 4))));
+                free_wake(DEVICE);
+                return;
+            }
+            if (u32 number = std::byteswap(static_cast<u32>(swap_lanes(value, 4))); xenos_gpu.cp.lock_free((io - base) / 4, true, number))
+                return;
             char why[200];
             bool ok;
             {
                 const u64 t0 = machine_lock::ticks();
-                const gpu_guard held(*this);
+                std::optional<gpu_guard> held;
+                if (!GPU::core::is_display(io - base)) held.emplace(*this);
                 const u64 t1 = machine_lock::ticks();
                 ok = xenos_gpu.write(io - base, static_cast<u32>(swap_lanes(value, 4)), why, sizeof why);
                 gpu_write_wait_ticks.fetch_add(t1 - t0, std::memory_order_relaxed);

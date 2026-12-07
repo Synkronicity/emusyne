@@ -54,6 +54,7 @@ bool core::display_access(u32 index, bool writing, u32 &value, bool &handled, ch
 }
 
 bool core::scanout(surface &s) const {
+    const display_hold hold(*this);
     const auto reg = [&](u32 offset) {
         const u32 i = (offset - DISPLAY_BASE) / 4;
         return display_written[i] ? std::byteswap(display[i]) : 0u;
@@ -132,12 +133,33 @@ bool core::crtc_lines(u64 &lines, u64 &first_active, u64 &blank_start) const {
 // they fall in (1024 cycles; a parallel quantum, 65,536): the board asks at display_due.
 bool core::display_events(u64 now, char *why, size_t why_size) {
     clock = now;
-    u64 lines = 0, first = 0, blank_start = 0;
-    const bool mode = crtc_lines(lines, first, blank_start);
-    if (!frame_cycles) return true;
-    const u64 vblank_offset = mode ? blank_start * frame_cycles / lines : 0;
-    const u32 mask_at = (INT_MASK - DISPLAY_BASE) / 4;
-    const u32 mask = display_written[mask_at] ? std::byteswap(display[mask_at]) : 0;
+    // The events under the display's lock; their interrupts raised after it is let go.
+    bool vblank_raise = false, vline_raise = false;
+    {
+        const display_hold hold(*this);
+        u64 lines = 0, first = 0, blank_start = 0;
+        const bool mode = crtc_lines(lines, first, blank_start);
+        if (!frame_cycles) return true;
+        const u64 vblank_offset = mode ? blank_start * frame_cycles / lines : 0;
+        const u32 mask_at = (INT_MASK - DISPLAY_BASE) / 4;
+        const u32 mask = display_written[mask_at] ? std::byteswap(display[mask_at]) : 0;
+        if (crossed(vblank_checked, now, vblank_offset, frame_cycles)) {
+            vblank_occurred = true;
+            vblank_raise = mask & 1;
+        }
+        vblank_checked = now;
+        u64 due = next_after(now, vblank_offset, frame_cycles);
+        u64 vline_offset = 0;
+        if (mode && vline_frame_offset(lines, first, blank_start, vline_offset)) {
+            if (crossed(vline_checked, now, vline_offset, frame_cycles)) {
+                vline_occurred = true;
+                vline_raise = mask & 0x10;
+            }
+            due = std::min(due, next_after(now, vline_offset, frame_cycles));
+        }
+        display_due.store(due);
+        vline_checked = now;
+    }
     const auto raise = [&](const char *what) {
         if (!graphics_interrupt) {
             std::snprintf(why, why_size, "Xenos GPU: a %s interrupt with no graphics interrupt connected", what);
@@ -145,21 +167,8 @@ bool core::display_events(u64 now, char *why, size_t why_size) {
         }
         return graphics_interrupt(machine, why, why_size);
     };
-    if (crossed(vblank_checked, now, vblank_offset, frame_cycles)) {
-        vblank_occurred = true;
-        if ((mask & 1) && !raise("vertical blank")) return false;
-    }
-    vblank_checked = now;
-    display_due = next_after(now, vblank_offset, frame_cycles);
-    u64 vline_offset = 0;
-    if (mode && vline_frame_offset(lines, first, blank_start, vline_offset)) {
-        if (crossed(vline_checked, now, vline_offset, frame_cycles)) {
-            vline_occurred = true;
-            if ((mask & 0x10) && !raise("line compare")) return false;
-        }
-        display_due = std::min(display_due, next_after(now, vline_offset, frame_cycles));
-    }
-    vline_checked = now;
+    if (vblank_raise && !raise("vertical blank")) return false;
+    if (vline_raise && !raise("line compare")) return false;
     return true;
 }
 
@@ -235,6 +244,7 @@ void core::reset() {
         return self.interrupt(self.machine, mask, why, why_size);
     };
     regs.reset();
+    const display_hold hold(*this);
     display = {};
     display_written = {};
     loaded = {};
@@ -378,8 +388,98 @@ bool core::command(int ch, u32 value, char *why, size_t why_size) {
 // from that check alone: the setting is loaded by a write whose low three bits are 6 (every
 // setting CB writes ends 306h), and bits 8-9 of the control register choose what the readback
 // shows. No document gives either.
+// The display block's registers (+0x6000-0x65FF), under its own lock.
+bool core::display_read(u32 offset, u32 &value, u64 now, char *why, size_t why_size) {
+    const display_hold hold(*this);
+    const u32 i = (offset - DISPLAY_BASE) / 4;
+    if (offset & 3) {
+        std::snprintf(why, why_size, "Xenos GPU +0x%x: an unaligned display register read", offset);
+        return false;
+    }
+    if (offset == V_COUNTER) {
+        // The line the display is scanning: where the machine's time falls in its frame, across
+        // the programmed vertical total (owner's decision, 2026-12-02: derived from the time,
+        // not counted). The kernel reads bits 0-13; the others have no source and read 0.
+        const u32 total_at = (V_TOTAL - DISPLAY_BASE) / 4;
+        if (!display_written[total_at]) {
+            std::snprintf(why, why_size, "Xenos GPU +0x%x (the display's line counter) read with no vertical total (+0x%x) programmed", offset, V_TOTAL);
+            return false;
+        }
+        if (!frame_cycles) {
+            std::snprintf(why, why_size, "Xenos GPU +0x%x (the display's line counter) read with no frame length set", offset);
+            return false;
+        }
+        u64 lines = 0;
+        value = std::byteswap(static_cast<u32>(line_counter(now, lines) & 0x3fff));
+        return true;
+    }
+    if (offset == VBLANK_STATUS || offset == VLINE_STATUS) {
+        // Bit 0: the event since the last acknowledge; bit 12 (AVIVO's STAT): in the vertical
+        // blank now, or on the line compare's line now. Bit 16 (the interrupt) is not modelled.
+        u64 lines = 0, first = 0, blank_start = 0;
+        bool now_in = false;
+        if (crtc_lines(lines, first, blank_start)) {
+            const u64 line = now % frame_cycles * lines / frame_cycles;
+            if (offset == VBLANK_STATUS) {
+                now_in = blank_start > first ? line >= blank_start || line < first : false;
+            } else {
+                u64 offset_in_frame = 0;
+                if (vline_frame_offset(lines, first, blank_start, offset_in_frame)) now_in = line == offset_in_frame * lines / frame_cycles;
+            }
+        }
+        value = std::byteswap(((offset == VBLANK_STATUS ? vblank_occurred : vline_occurred) ? 1u : 0u) | (now_in ? 0x1000u : 0u));
+        return true;
+    }
+    if (offset == INT_STATUS) {
+        // The summary: bit 0 the vertical blank, bit 16 the line compare (the kernel's DPC,
+        // 0x8009DB6C, tests these two).
+        value = std::byteswap((vblank_occurred ? 1u : 0u) | (vline_occurred ? 0x10000u : 0u));
+        return true;
+    }
+    if (!display_written[i]) {
+        // Read before written: the kernel reads some before its mode set writes them (1888: the
+        // frame buffer flip's vertical blank wait, 0x80093F00, the viewport size; 0x80095578,
+        // the surface's edges). 0 by the owner's decision.
+        report_unmodelled("xbox360 Xenos GPU: a display register read before written, 0 (no source for its power-on value; owner's decision), by offset",
+                          "+0x6000-0x65FF", offset);
+        value = 0;
+        return true;
+    }
+    value = display[i];
+    return true;
+}
+
+bool core::display_write(u32 offset, u32 value, char *why, size_t why_size) {
+    const display_hold hold(*this);
+    if (offset & 3) {
+        std::snprintf(why, why_size, "Xenos GPU +0x%x: an unaligned display register write (%08x)", offset, value);
+        return false;
+    }
+    const u32 i = (offset - DISPLAY_BASE) / 4;
+    display[i] = value;
+    display_written[i] = true;
+    if (display_trace)
+        std::fprintf(stderr, "[xbox360 display] +0x%04x = %08x (clock %llu)\n", offset, std::byteswap(value), static_cast<unsigned long long>(clock));
+    if (offset == VBLANK_STATUS && (std::byteswap(value) & 0x10)) vblank_occurred = false; // the acknowledge
+    if (offset == VLINE_STATUS && (std::byteswap(value) & 0x10)) vline_occurred = false;
+    // The line compare compared from here on; a change of the timing or the line looked at
+    // again at once.
+    if (offset == VLINE_START_END) vline_checked = clock;
+    display_due.store(clock.load());
+    report_unmodelled("xbox360 Xenos GPU: a display register written, kept (only the scan-out surface registers act), by offset", "+0x6000-0x65FF", offset);
+    // DC_LUT_AUTOFILL (+0x64A0, libxenon's name): bit 0 starts filling the colour lookup table,
+    // and libxenon and the 1888 kernel (0x80094A50) wait for bit 1. No table is modelled: the
+    // fill is done at once. Values here are as BAR0 holds them, byte-swapped.
+    if (offset == 0x64a0 && (std::byteswap(value) & 1)) {
+        display[i] |= std::byteswap(2u);
+        report_unmodelled("xbox360 Xenos GPU", "DC_LUT_AUTOFILL (+0x64A0): the lookup table's fill done at once (bit 1), no table modelled");
+    }
+    return true;
+}
+
 bool core::read(u32 offset, u32 &value, u64 now, char *why, size_t why_size) {
     clock = now;
+    if (is_display(offset)) return display_read(offset, value, now, why, why_size);
     if (!(offset & 3)) {
         bool handled = false;
         u32 number = 0;
@@ -393,64 +493,6 @@ bool core::read(u32 offset, u32 &value, u64 now, char *why, size_t why_size) {
             value = std::byteswap(number);
             return true;
         }
-    }
-    if (offset >= DISPLAY_BASE && offset < DISPLAY_END) {
-        const u32 i = (offset - DISPLAY_BASE) / 4;
-        if (offset & 3) {
-            std::snprintf(why, why_size, "Xenos GPU +0x%x: an unaligned display register read", offset);
-            return false;
-        }
-        if (offset == V_COUNTER) {
-            // The line the display is scanning: where the machine's time falls in its frame, across
-            // the programmed vertical total (owner's decision, 2026-12-02: derived from the time,
-            // not counted). The kernel reads bits 0-13; the others have no source and read 0.
-            const u32 total_at = (V_TOTAL - DISPLAY_BASE) / 4;
-            if (!display_written[total_at]) {
-                std::snprintf(why, why_size, "Xenos GPU +0x%x (the display's line counter) read with no vertical total (+0x%x) programmed", offset, V_TOTAL);
-                return false;
-            }
-            if (!frame_cycles) {
-                std::snprintf(why, why_size, "Xenos GPU +0x%x (the display's line counter) read with no frame length set", offset);
-                return false;
-            }
-            u64 lines = 0;
-            value = std::byteswap(static_cast<u32>(line_counter(now, lines) & 0x3fff));
-            return true;
-        }
-        if (offset == VBLANK_STATUS || offset == VLINE_STATUS) {
-            // Bit 0: the event since the last acknowledge; bit 12 (AVIVO's STAT): in the vertical
-            // blank now, or on the line compare's line now. Bit 16 (the interrupt) is not modelled.
-            u64 lines = 0, first = 0, blank_start = 0;
-            bool now_in = false;
-            if (crtc_lines(lines, first, blank_start)) {
-                const u64 line = now % frame_cycles * lines / frame_cycles;
-                if (offset == VBLANK_STATUS) {
-                    now_in = blank_start > first ? line >= blank_start || line < first : false;
-                } else {
-                    u64 offset_in_frame = 0;
-                    if (vline_frame_offset(lines, first, blank_start, offset_in_frame)) now_in = line == offset_in_frame * lines / frame_cycles;
-                }
-            }
-            value = std::byteswap(((offset == VBLANK_STATUS ? vblank_occurred : vline_occurred) ? 1u : 0u) | (now_in ? 0x1000u : 0u));
-            return true;
-        }
-        if (offset == INT_STATUS) {
-            // The summary: bit 0 the vertical blank, bit 16 the line compare (the kernel's DPC,
-            // 0x8009DB6C, tests these two).
-            value = std::byteswap((vblank_occurred ? 1u : 0u) | (vline_occurred ? 0x10000u : 0u));
-            return true;
-        }
-        if (!display_written[i]) {
-            // Read before written: the kernel reads some before its mode set writes them (1888: the
-            // frame buffer flip's vertical blank wait, 0x80093F00, the viewport size; 0x80095578,
-            // the surface's edges). 0 by the owner's decision.
-            report_unmodelled("xbox360 Xenos GPU: a display register read before written, 0 (no source for its power-on value; owner's decision), by offset",
-                              "+0x6000-0x65FF", offset);
-            value = 0;
-            return true;
-        }
-        value = display[i];
-        return true;
     }
     // +0x1740, the GPU's status (RBBM_STATUS, the Xenon emulator's register names). No GPU work is
     // modelled, so it reads idle: as the CPU sees it, bit 31 (busy: libxenon's Xe_pWaitReady
@@ -542,6 +584,7 @@ bool core::read(u32 offset, u32 &value, u64 now, char *why, size_t why_size) {
 }
 
 bool core::write(u32 offset, u32 value, char *why, size_t why_size) {
+    if (is_display(offset)) return display_write(offset, value, why, why_size);
     if (!(offset & 3)) {
         bool handled = false;
         u32 number = std::byteswap(value);
@@ -596,32 +639,6 @@ bool core::write(u32 offset, u32 value, char *why, size_t why_size) {
         }
         ana_write(machine, xdvo_index & 0xff, std::byteswap(value));
         report_unmodelled("xbox360 Xenos GPU", "an ANA register written through XDVO (+0x7950/+0x7954): done at once");
-    }
-    if (offset >= DISPLAY_BASE && offset < DISPLAY_END) {
-        if (offset & 3) {
-            std::snprintf(why, why_size, "Xenos GPU +0x%x: an unaligned display register write (%08x)", offset, value);
-            return false;
-        }
-        const u32 i = (offset - DISPLAY_BASE) / 4;
-        display[i] = value;
-        display_written[i] = true;
-        if (display_trace)
-            std::fprintf(stderr, "[xbox360 display] +0x%04x = %08x (clock %llu)\n", offset, std::byteswap(value), static_cast<unsigned long long>(clock));
-        if (offset == VBLANK_STATUS && (std::byteswap(value) & 0x10)) vblank_occurred = false; // the acknowledge
-        if (offset == VLINE_STATUS && (std::byteswap(value) & 0x10)) vline_occurred = false;
-        // The line compare compared from here on; a change of the timing or the line looked at
-        // again at once.
-        if (offset == VLINE_START_END) vline_checked = clock;
-        display_due = clock;
-        report_unmodelled("xbox360 Xenos GPU: a display register written, kept (only the scan-out surface registers act), by offset", "+0x6000-0x65FF", offset);
-        // DC_LUT_AUTOFILL (+0x64A0, libxenon's name): bit 0 starts filling the colour lookup table,
-        // and libxenon and the 1888 kernel (0x80094A50) wait for bit 1. No table is modelled: the
-        // fill is done at once. Values here are as BAR0 holds them, byte-swapped.
-        if (offset == 0x64a0 && (std::byteswap(value) & 1)) {
-            display[i] |= std::byteswap(2u);
-            report_unmodelled("xbox360 Xenos GPU", "DC_LUT_AUTOFILL (+0x64A0): the lookup table's fill done at once (bit 1), no table modelled");
-        }
-        return true;
     }
     if (const int ch = channel_of(CONTROL, offset); ch >= 0 && trace)
         std::fprintf(stderr, "[xbox360 mc] channel %d control %08x\n", ch, value);

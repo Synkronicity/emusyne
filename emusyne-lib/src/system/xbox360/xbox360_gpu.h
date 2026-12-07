@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <atomic>
 #include <bit>
 #include <vector>
 #include <cstddef>
@@ -122,7 +123,9 @@ struct core {
     bool vblank_occurred{};
     // The display's events (display_events): the times each was last looked for, and the machine
     // time of the next (the board calls display_events when it passes).
-    u64 vblank_checked{}, vline_checked{}, display_due{};
+    // display_due is read without the display's lock (the timeline asks whether it has passed).
+    u64 vblank_checked{}, vline_checked{};
+    std::atomic<u64> display_due{};
     bool display_events(u64 now, char *why, size_t why_size);
     [[nodiscard]] bool crtc_lines(u64 &lines, u64 &first_active, u64 &blank_start) const;
     [[nodiscard]] bool vline_frame_offset(u64 lines, u64 first, u64 blank_start, u64 &offset) const;
@@ -159,7 +162,24 @@ struct core {
     }
     // The machine's time at the latest access or tick: for the command processor's reads of the
     // display's line counter.
-    u64 clock{};
+    std::atomic<u64> clock{};
+    // The display block's own lock (a leaf: nothing is called out of it): its registers, its events'
+    // state and the scan-out's reads. The CPUs reach the block without the GPU's lock (the kernel's
+    // vertical blank handler acknowledges it while the device thread runs the ring and waits for the
+    // renderer under that lock); the CP's writes to it (board_register) and the device thread's
+    // events take this one inside the GPU's.
+    mutable std::atomic<bool> display_busy{false};
+    struct display_hold {
+        const core &g;
+        explicit display_hold(const core &k) : g(k) {
+            while (g.display_busy.exchange(true, std::memory_order_acquire)) __builtin_arm_yield();
+        }
+        ~display_hold() { g.display_busy.store(false, std::memory_order_release); }
+        display_hold(const display_hold &) = delete;
+        display_hold &operator=(const display_hold &) = delete;
+    };
+    // Whether a BAR0 offset is the display block's: reached under its own lock only.
+    static bool is_display(u32 offset) { return offset >= DISPLAY_BASE && offset < DISPLAY_END; }
 
     void reset();
     // now: the machine's cycle count, for the display's line counter.
@@ -168,6 +188,9 @@ struct core {
 
 private:
     bool command(int ch, u32 value, char *why, size_t why_size);
+    // The display block's registers, under its lock (read and write come here first).
+    bool display_read(u32 offset, u32 &value, u64 now, char *why, size_t why_size);
+    bool display_write(u32 offset, u32 value, char *why, size_t why_size);
     // A display register by the command processor (its value the CPU's number): `handled` false
     // where the index is not the display block's.
     bool display_access(u32 index, bool writing, u32 &value, bool &handled, char *why, size_t why_size);
