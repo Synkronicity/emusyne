@@ -52,6 +52,7 @@ void core::reset() {
     pending.clear();
     pending_job = 0;
     jobs_unsettled = false;
+    textures = {};
     resolve_trace = test_env("XBOX360_RESOLVE_TRACE") != nullptr;
     draw_trace = resolve_trace && test_env("XBOX360_RESOLVE_TRACE")[0] == '2';
     waiting = false;
@@ -323,6 +324,8 @@ bool core::read(stream &s, u32 &word, char *why, size_t why_size) {
 }
 
 bool core::run(char *why, size_t why_size) {
+    // Textures hashed in the last run may have been written since (by the CPU, between runs).
+    textures.run.clear();
     if (halted()) {
         report_unmodelled("xenos CP", "the ring written while the micro-engine is halted (CP_ME_CNTL bit 28): held");
         return true;
@@ -713,14 +716,26 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             }
             render_command c;
             bool recorded = false;
+            u64 t0;
+            asm volatile("mrs %0, cntvct_el0" : "=r"(t0));
             if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded, why,
-                         why_size, pending))
+                         why_size, pending, &textures))
                 return false;
+            {
+                u64 t1;
+                asm volatile("mrs %0, cntvct_el0" : "=r"(t1));
+                capture_ticks.fetch_add(t1 - t0, std::memory_order_relaxed);
+                u64 bytes = 0;
+                for (const auto &m : c.memory) bytes += m.bytes.size();
+                capture_bytes.fetch_add(bytes, std::memory_order_relaxed);
+            }
             if (c.needs_settle) {
                 // It reads a pending resolve's bytes: once they are in RAM, recorded again.
+                textures.run.clear(); // what the resolves wrote is in RAM now
+                textures.take_back(); // this capture's copies are not sent
                 if (!settle_pending(c.needs_settle_why, why, why_size) ||
                     !capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded,
-                             why, why_size))
+                             why, why_size, {}, &textures))
                     return false;
             }
             if (!skip_rest()) return false;
@@ -802,6 +817,10 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 }
             }
             c.traced = (resolve_trace || draw_trace) && trace_now;
+            // Textures the index dropped ride with this command; a resolve may write what this run
+            // hashed.
+            if (!textures.dropped.empty()) c.drop_textures = std::move(textures.dropped), textures.dropped.clear();
+            if (resolve) textures.run.clear();
             if (resolve && async_resolves.load(std::memory_order_relaxed)) {
                 // Handed over, not waited for: its destination pending until the next wait.
                 pending_surface p;

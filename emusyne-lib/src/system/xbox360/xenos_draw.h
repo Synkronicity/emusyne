@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <memory>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 #include "helpers/int.h"
@@ -64,6 +65,11 @@ struct render_command {
     // buffer): the renderer moves the slot's base back by them.
     std::array<u32, 96> vertex_skip{};
     std::array<i32, 32> textures{};
+    // A texture's cache key (its layout and an XXH3 hash of its bytes, texture_index): with no copy
+    // (textures -1) the renderer has it already.
+    std::array<u64, 32> texture_keys{};
+    // Textures the renderer drops once this command's batch is recorded (texture_index's choice).
+    std::vector<u64> drop_textures;
     // Indices from memory (the initiator's source 0): their copy in `memory` (-1: generated), 32
     // bits each or 16, and their endian swap (VGT_DMA_SIZE bits 30-31).
     i32 indices{-1};
@@ -122,10 +128,41 @@ struct renderer_port {
 // Records the draw or resolve the register file describes (RB_MODECONTROL). `recorded` false where
 // it has no effect (no colour written, no depth or stencil). False with `why` where the machine stops.
 // dma_base and dma_size: VGT_DMA_BASE and VGT_DMA_SIZE, for indices from memory.
+// The textures the renderer holds, as the command processor counts them: it alone decides what
+// the renderer drops (drop_textures, applied after the batch that carries it), so a key found here
+// is in the renderer's cache when the draw that names it is drawn. Kept under the GPU's lock.
+struct texture_index {
+    struct entry {
+        u64 bytes{}, used{};
+    };
+    std::unordered_map<u64, entry> held;
+    u64 held_bytes{}, use{};
+    // This run's keys by address and layout: a texture the next draws read again is not hashed again
+    // (cleared at each run of the ring and at each resolve, which may write what it holds).
+    std::unordered_map<u64, u64> run;
+    // Dropped since the last command recorded: carried by the next one.
+    std::vector<u64> dropped;
+    // Counted as held by the capture in progress (its bytes in its copy): taken back where that
+    // capture is made again (needs_settle), its copy gone.
+    std::vector<u64> added;
+    void take_back() {
+        for (u64 key : added)
+            if (const auto it = held.find(key); it != held.end()) {
+                held_bytes -= it->second.bytes;
+                held.erase(it);
+            }
+        added.clear();
+    }
+    // The decoded bytes the renderer may hold before the least recently used go.
+    static constexpr u64 LIMIT = u64{1} << 30;
+};
+
 // `pending`: resolves not in RAM yet; where the command reads their bytes it is linked to their
-// pictures or marked needs_settle (and not recorded).
+// pictures or marked needs_settle (and not recorded). `textures`: the renderer's textures, where
+// the command processor keeps count (a draw's copy is then made only of those it lacks).
 bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr<const shader> &vs,
              const std::shared_ptr<const shader> &ps, u32 initiator, u32 dma_base, u32 dma_size, render_command &out,
-             bool &recorded, char *why, size_t why_size, std::span<const pending_surface> pending = {});
+             bool &recorded, char *why, size_t why_size, std::span<const pending_surface> pending = {},
+             texture_index *textures = nullptr);
 
 } // namespace XBOX360::XENOS

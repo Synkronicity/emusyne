@@ -45,6 +45,9 @@ struct core {
     // resolves into the surface the display shows (front_address, its 4 KB-aligned base, set by the
     // machine at each frame's scan-out): the guest's frames, as its Present lands there.
     std::atomic<u64> draws_done{0}, resolves_done{0}, front_resolves{0};
+    // For the guest profiler's report: the counter's ticks spent recording draws and resolves
+    // (capture), and the bytes their copies took out of RAM.
+    std::atomic<u64> capture_ticks{0}, capture_bytes{0};
     std::atomic<u32> front_address{0};
 
     void reset();
@@ -81,6 +84,8 @@ public:
     std::atomic<bool> async_resolves{false};
 private:
     std::vector<pending_surface> pending;
+    // The renderer's textures as counted here (texture_index): what a draw need not copy.
+    texture_index textures;
     u64 pending_job{};
     bool jobs_unsettled{};
     // Waits for every job handed over (their stores in RAM): false with `why` where one failed.

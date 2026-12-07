@@ -8,6 +8,8 @@
 #include "xenos_draw.h"
 #include "xenos_texture.h"
 #include "xenos_tiling.h"
+#define XXH_INLINE_ALL
+#include "vendor/xxhash/xxhash.h"
 
 namespace XBOX360::XENOS {
 
@@ -34,8 +36,10 @@ u32 swap(u32 v, u32 mode) {
     }
 }
 
-// The resolves not in RAM yet that this capture sees (capture sets it).
+// The resolves not in RAM yet that this capture sees, and the renderer's textures as counted
+// (capture sets them).
 std::span<const pending_surface> unsettled;
+texture_index *held_textures{};
 
 bool overlaps_pending(u32 address, u32 bytes) {
     for (const auto &p : unsettled)
@@ -175,7 +179,7 @@ bool copy_textures(const shader &s, const u8 *ram, u64 ram_size, render_command 
     for (const auto &st : s.program.steps) {
         if (st.what != UCODE::step::kind::texture_fetch) continue;
         const u32 slot = st.tfetch.slot;
-        if (out.textures[slot] >= 0 || out.texture_links[slot]) continue;
+        if (out.textures[slot] >= 0 || out.texture_links[slot] || out.texture_keys[slot]) continue;
         const u32 *c = &out.fetch[6 * slot];
         if ((c[0] & 3) != 2) return fail(why, why_size, "a texture fetch constant not of the texture type", c[0]);
         if ((c[0] >> 2) & 0xff) {
@@ -236,6 +240,46 @@ bool copy_textures(const shader &s, const u8 *ram, u64 ram_size, render_command 
                 return true;
             }
             out.texture_links[slot] = address + 1;
+            continue;
+        }
+        if (texture_index *idx = held_textures) {
+            // Its key, as the renderer's cache keys it (xenos_renderer::draw): its layout (format and
+            // endian, pitch, tiling, size, faces and their stride) and its bytes, hashed where they lie.
+            if (u64{address} + bytes > ram_size) return fail(why, why_size, "a texture outside RAM", address);
+            const u32 faces = slices, stride = faces > 1 ? face_stride(face) : 0;
+            const u64 layout_words[3] = {u64{c[1] & 0xff} | u64{pitch} << 8 | u64{tiled} << 40 | u64{faces} << 41,
+                                         u64{width} << 32 | height, stride};
+            const u64 seed = XXH3_64bits(layout_words, sizeof layout_words);
+            const u64 where = seed ^ (u64{address} * 0x9E3779B97F4A7C15ull);
+            u64 key;
+            if (const auto seen = idx->run.find(where); seen != idx->run.end()) {
+                key = seen->second;
+            } else {
+                key = XXH3_64bits_withSeed(ram + address, bytes, seed);
+                idx->run[where] = key;
+            }
+            out.texture_keys[slot] = key;
+            if (const auto have = idx->held.find(key); have != idx->held.end()) {
+                have->second.used = ++idx->use;
+                continue;
+            }
+            if (!copy_memory(ram, ram_size, address, bytes, out, out.textures[slot], "a texture", why, why_size)) return false;
+            // The renderer's from this draw on; the least recently used dropped past the limit.
+            const u64 decoded = u64{width} * height * faces * 4;
+            idx->held[key] = {decoded, ++idx->use};
+            idx->held_bytes += decoded;
+            idx->added.push_back(key);
+            if (const auto again = std::find(idx->dropped.begin(), idx->dropped.end(), key); again != idx->dropped.end())
+                idx->dropped.erase(again);
+            while (idx->held_bytes > texture_index::LIMIT && idx->held.size() > 1) {
+                auto oldest = idx->held.begin();
+                for (auto it = idx->held.begin(); it != idx->held.end(); ++it)
+                    if (it->second.used < oldest->second.used) oldest = it;
+                if (oldest->first == key) break;
+                idx->held_bytes -= oldest->second.bytes;
+                idx->dropped.push_back(oldest->first);
+                idx->held.erase(oldest);
+            }
             continue;
         }
         if (!copy_memory(ram, ram_size, address, bytes, out, out.textures[slot], "a texture", why, why_size)) return false;
@@ -456,10 +500,12 @@ std::shared_ptr<shader> load_shader(bool pixel, std::vector<u32> words) {
 
 bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr<const shader> &vs,
              const std::shared_ptr<const shader> &ps, u32 initiator, u32 dma_base, u32 dma_size, render_command &out,
-             bool &recorded, char *why, size_t why_size, std::span<const pending_surface> pending) {
+             bool &recorded, char *why, size_t why_size, std::span<const pending_surface> pending, texture_index *textures) {
     recorded = false;
     out = {};
     unsettled = pending;
+    held_textures = textures;
+    if (textures) textures->added.clear();
     out.initiator = initiator;
     out.context.assign(file + render_command::CONTEXT_BASE, file + render_command::CONTEXT_BASE + render_command::CONTEXT_COUNT);
     std::copy_n(file + render_command::FETCH_BASE, render_command::FETCH_COUNT, out.fetch.begin());

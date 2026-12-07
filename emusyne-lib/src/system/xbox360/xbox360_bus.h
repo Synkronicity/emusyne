@@ -6,6 +6,7 @@
 #include <functional>
 #include <mutex>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <memory>
@@ -643,6 +644,8 @@ struct core final : jsm_system {
     void profile_stop();
     void profile_begin();
     void profile_end();
+    u64 profile_capture_ticks{}, profile_capture_bytes{};
+    std::chrono::steady_clock::time_point profile_began{};
     // XBOX360_TRACE_AT=cycles: XBOX360_TRACE's thread traced from that machine time.
     u64 trace_at{};
     void log_state(const PPC::core &c, const char *what) const;

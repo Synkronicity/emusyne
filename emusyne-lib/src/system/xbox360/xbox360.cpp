@@ -1912,6 +1912,9 @@ void core::profile_start() {
 void core::profile_begin() {
     if (profile_thread.joinable()) return;
     for (auto &p : profile_samples) p = {};
+    profile_capture_ticks = xenos_gpu.cp.capture_ticks.load(std::memory_order_relaxed);
+    profile_capture_bytes = xenos_gpu.cp.capture_bytes.load(std::memory_order_relaxed);
+    profile_began = std::chrono::steady_clock::now();
     profile_running.store(true, std::memory_order_release);
     profile_thread = std::thread([this] {
         const auto every = std::chrono::microseconds(profile_us);
@@ -1942,6 +1945,15 @@ void core::profile_stop() {
 void core::profile_end() {
     profile_running.store(false, std::memory_order_release);
     profile_thread.join();
+    {
+        u64 hz;
+        asm volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - profile_began).count();
+        const u64 ticks = xenos_gpu.cp.capture_ticks.load(std::memory_order_relaxed) - profile_capture_ticks;
+        const u64 bytes = xenos_gpu.cp.capture_bytes.load(std::memory_order_relaxed) - profile_capture_bytes;
+        std::fprintf(stderr, "[xbox360 profile] %.1f s: the command processor's recording %.1f ms a second, copying %.1f MB a second\n",
+                     secs, 1000.0 * ticks / hz / secs, bytes / 1e6 / secs);
+    }
     // free_where's values: thread 0's timeline is 4 (advancing the machine's events), 10 (the GPU's
     // owed steps), 11 (audio) and 5 (collecting, then waiting for the next event).
     static const char *const STATES[16] = {"none", "turn", "guest", "waiting", "timeline events", "timeline collect+wait",

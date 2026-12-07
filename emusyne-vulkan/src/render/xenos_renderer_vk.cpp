@@ -1025,13 +1025,30 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
     };
     std::vector<bound_textures> textures(commands.size());
     VkSampler dummy_sampler = vk->sampler_nearest;
+    // The textures the command processor dropped with a command, once that command's are bound
+    // (a later one naming the key again brought its bytes): freed when the batch retires.
+    const auto drop = [&](const X::render_command &c) {
+        for (u64 key : c.drop_textures)
+            if (const auto it = texture_cache.find(key); it != texture_cache.end()) {
+                texture_cache_bytes -= it->second.bytes;
+                made.images.push_back(it->second.img);
+                texture_cache.erase(it);
+            }
+    };
     for (size_t n = 0; n < commands.size(); ++n) {
         auto &bound = textures[n];
         bound.images.fill({dummy_sampler, dummy_texture.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
         const auto &c = commands[n];
-        if (c.what != X::render_command::kind::draw) continue;
+        if (c.what != X::render_command::kind::draw) {
+            drop(c);
+            continue;
+        }
         u32 used = 0;
-        for (u32 slot = 0; slot < 32; ++slot) {
+        // Two rounds: the slots with bytes (and links) first, then those that only name a key, which
+        // may be one an earlier slot of this draw brought.
+        for (u32 round = 0, slot = 0; round < 2; slot = (slot + 1) % 32, round += slot == 0) {
+            const bool key_only = c.textures[slot] < 0 && c.texture_keys[slot] && !c.texture_links[slot];
+            if (key_only != (round == 1)) continue;
             if (c.texture_links[slot] && used < TEXTURE_BINDINGS) {
                 // A resolve's surface not in RAM yet: the picture the renderer kept of it.
                 const auto found = pictures.find(c.texture_links[slot] - 1);
@@ -1041,6 +1058,21 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 }
                 const picture &pic = found->second;
                 bound.images[used] = {sampler(&c.fetch[6 * slot]), pic.swap ? pic.swapped : pic.img.view,
+                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                bound.binding[slot] = used++;
+                continue;
+            }
+            if (c.textures[slot] < 0 && c.texture_keys[slot] && used < TEXTURE_BINDINGS) {
+                // Not copied: the command processor counts it as held here (texture_index).
+                const u32 *f = &c.fetch[6 * slot];
+                const auto hit = texture_cache.find(c.texture_keys[slot]);
+                if (hit == texture_cache.end()) {
+                    report_unmodelled("xenos renderer", "a texture the command processor counts as cached is not: black");
+                    continue;
+                }
+                hit->second.used = batch_number;
+                const bool float_texels = (f[1] & 0x3f) == X::TF_32_FLOAT;
+                bound.images[used] = {sampler(f, float_texels && !float_filterable()), hit->second.img.view,
                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                 bound.binding[slot] = used++;
                 continue;
@@ -1072,7 +1104,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             // Decoded before where the same bytes had the same layout: the cached image.
             const u64 layout_words[3] = {u64{f[1] & 0xff} | u64{pitch} << 8 | u64{tiled} << 40 | u64{faces} << 41,
                                          u64{width} << 32 | height, stride};
-            const u64 key = XXH3_64bits_withSeed(bytes.data(), bytes.size(), XXH3_64bits(layout_words, sizeof layout_words));
+            const u64 key = c.texture_keys[slot] ? c.texture_keys[slot]
+                                                 : XXH3_64bits_withSeed(bytes.data(), bytes.size(), XXH3_64bits(layout_words, sizeof layout_words));
             if (const auto hit = texture_cache.find(key); hit != texture_cache.end()) {
                 hit->second.used = batch_number;
                 bound.images[used] = {sampler(f, float_texels && !float_filterable()), hit->second.img.view,
@@ -1138,6 +1171,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             bound.images[used] = {sampler(f, float_texels && !float_filterable()), img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             bound.binding[slot] = used++;
         }
+        drop(c);
     }
 
     struct pending_resolve {
@@ -1550,7 +1584,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             slot.traced |= c.traced;
         }
     batch_done = true;
-    trim_textures();
+    // What the cache keeps is the command processor's choice (texture_index, drop_textures):
+    // trim_textures is not used while it keeps count.
     if (times.on) {
         times.targets += job_times::ms(t0, t1);
         times.record += job_times::ms(t1, t2);
