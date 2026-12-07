@@ -230,6 +230,8 @@ struct engine {
     bool jit{}, jit_sync{};
     // XBOX360_JIT_CENSUS: native code counts what it runs (jit::layout::census).
     bool census{};
+    // XBOX360_GUEST_PROFILE: core::profile_pc kept as blocks are entered (jit::layout::profile).
+    bool profile{};
     // Traces (jit::trace): a hot block compiled along the branches it follows; off with
     // XBOX360_JIT_NO_TRACES (to bisect).
     bool traces{true};

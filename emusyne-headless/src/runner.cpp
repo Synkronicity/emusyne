@@ -1,3 +1,4 @@
+#include "helpers/host_call.h"
 #include "headless.h"
 #if EMUSYNE_HAS_CORE(xbox360)
 #include "system/xbox360/xbox360_bus.h"
@@ -659,6 +660,14 @@ i32 run_game(const run_config &input_config)
         fprintf(stderr, "[el1] could not install the Xbox 360 resident backend\n");
         return 1;
     }
+#endif
+#if EMUSYNE_HAS_CORE(xbox360)
+    // The machine's own host calls (helpers/host_call.h: its profiler's thread).
+    if (cfg.el1 && cfg.kind == jsm::XBOX360)
+        g_host_call = +[](int (*fn)(void *), void *context) {
+            el1::host_call_request request{fn, context};
+            el1::call_host_service(el1::host_service::host_call, &request);
+        };
 #endif
 #if defined(JSM_VULKAN) && EMUSYNE_HAS_CORE(xbox360)
     if (cfg.kind == jsm::XBOX360 && !cfg.no_render) {

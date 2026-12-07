@@ -1,6 +1,7 @@
 #include <dlfcn.h>
 #include <optional>
 #include <algorithm>
+#include "helpers/host_call.h"
 #include <chrono>
 #include <thread>
 #include <cmath>
@@ -329,6 +330,14 @@ void core::reset() {
     slice_log_from = slice_log_to = 0;
     gpu_trace_from = gpu_trace_to = 0;
     sync_resolves = test_env("XBOX360_SYNC_RESOLVES") != nullptr;
+    profile_stop();
+    profile_from = profile_to = 0;
+    if (const char *e = test_env("XBOX360_GUEST_PROFILE")) {
+        char *end{};
+        profile_from = std::strtoull(e, &end, 0);
+        profile_to = end && *end == ',' ? std::strtoull(end + 1, &end, 0) : profile_from + 600;
+        profile_us = end && *end == ',' ? std::max<u64>(10, std::strtoull(end + 1, nullptr, 0)) : 100;
+    }
     if (const char *e = test_env("XBOX360_GPU_TRACE_FRAMES")) {
         char *end{};
         gpu_trace_from = std::strtoull(e, &end, 0);
@@ -349,6 +358,9 @@ void core::reset() {
     ci.jit = test_env("XBOX360_NO_JIT") == nullptr && !ci.verify;
     // XBOX360_JIT_CENSUS=1: native code counts what it runs (printed with the CI's counters).
     ci.census = test_env("XBOX360_JIT_CENSUS") != nullptr;
+    // XBOX360_GUEST_PROFILE: blocks keep PPC::core::profile_pc (from the start: native code is
+    // built with the stores or without).
+    ci.profile = test_env("XBOX360_GUEST_PROFILE") != nullptr;
     // XBOX360_JIT_NO_TRACES=1: native code a block at a time, as before traces (to bisect).
     ci.traces = test_env("XBOX360_JIT_NO_TRACES") == nullptr;
     // Compiled where each block is built, on the running thread (for checking), or queued for the
@@ -381,6 +393,11 @@ void core::reset() {
 }
 
 core::~core() {
+    // A sampler still running (the run ended inside its window): stopped here, on the host.
+    if (profile_thread.joinable()) {
+        profile_running.store(false, std::memory_order_release);
+        profile_thread.join();
+    }
     stop_workers();
     if (ram_in_layer) PPC::host_mmu::teardown();
 }
@@ -1075,7 +1092,9 @@ void core::run_free(u64 budget) {
         }
         // The GPU's steps the timeline owes, the machine's lock let go; the audio's millisecond
         // where no idle thread took it within 2 ms.
+        free_where[0].store(10, std::memory_order_relaxed);
         if (ok) ok = gpu_steps();
+        free_where[0].store(11, std::memory_order_relaxed);
         if (audio_queued.load(std::memory_order_acquire) && host_clock.counter() - audio_queued_at > host_clock.counter_hz / 500) audio_work(true);
         free_where[0].store(5, std::memory_order_relaxed);
         free_collect();
@@ -1521,7 +1540,14 @@ void core::audio_work(bool by_thread0) {
 bool core::gpu_steps() {
     if (!gpu_tick_owed && !gpu_poll_owed && std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire) < xenos_gpu.display_due)
         return true;
-    const gpu_guard held(*this);
+    // Another thread runs the command processor (a write pointer's ring, under the GPU's lock): the
+    // steps stay owed, and this thread goes back to its own guest code rather than spin for the
+    // lock (thread 0, whose host thread the timeline rides, lost half its time so in CoD2's level).
+    const gpu_guard held(*this, gpu_guard::try_t{});
+    if (threaded && !held.locked) {
+        ++gpu_steps_deferred;
+        return true;
+    }
     const u64 now = std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire);
     char why[200];
     bool ok = true;
@@ -1875,10 +1901,103 @@ bool core::gpu_interrupt(u32 cpu_mask, char *why, size_t why_size) {
     return true;
 }
 
+void core::profile_start() {
+    // On the host (at EL1 the machine cannot start a thread, nor free what the sampler allocates).
+    host_call(+[](void *self) {
+        static_cast<core *>(self)->profile_begin();
+        return 0;
+    }, this);
+}
+
+void core::profile_begin() {
+    if (profile_thread.joinable()) return;
+    for (auto &p : profile_samples) p = {};
+    profile_running.store(true, std::memory_order_release);
+    profile_thread = std::thread([this] {
+        const auto every = std::chrono::microseconds(profile_us);
+        auto next = std::chrono::steady_clock::now() + every;
+        while (profile_running.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_until(next);
+            next += every;
+            for (u32 t = 0; t < THREADS; ++t) {
+                const u32 where = std::min<u32>(free_where[t].load(std::memory_order_relaxed), 15);
+                auto &p = profile_samples[t];
+                ++p.states[where];
+                if (where == 2) ++p.blocks[std::atomic_ref<u32>(threads[t].profile_pc).load(std::memory_order_relaxed)];
+            }
+        }
+    });
+    std::fprintf(stderr, "[xbox360 profile] sampling every %llu us from frame %llu\n", static_cast<unsigned long long>(profile_us),
+                 static_cast<unsigned long long>(frames));
+}
+
+void core::profile_stop() {
+    if (!profile_thread.joinable()) return;
+    host_call(+[](void *self) {
+        static_cast<core *>(self)->profile_end();
+        return 0;
+    }, this);
+}
+
+void core::profile_end() {
+    profile_running.store(false, std::memory_order_release);
+    profile_thread.join();
+    // free_where's values: thread 0's timeline is 4 (advancing the machine's events), 10 (the GPU's
+    // owed steps), 11 (audio) and 5 (collecting, then waiting for the next event).
+    static const char *const STATES[16] = {"none", "turn", "guest", "waiting", "timeline events", "timeline collect+wait",
+                                           "compiling", "interrupts", "interrupts'", "9", "timeline GPU steps", "timeline audio",
+                                           "12", "13", "14", "15"};
+    std::vector<std::pair<u64, u32>> hottest; // (samples, block) over all threads
+    std::unordered_map<u32, u64> all;
+    for (u32 t = 0; t < THREADS; ++t) {
+        const auto &p = profile_samples[t];
+        u64 total = 0;
+        for (u64 n : p.states) total += n;
+        if (!total) continue;
+        std::fprintf(stderr, "[xbox360 profile] thread %u: %llu samples:", t, static_cast<unsigned long long>(total));
+        for (u32 s = 0; s < 16; ++s)
+            if (p.states[s]) std::fprintf(stderr, " %s %.1f%%", STATES[s], 100.0 * p.states[s] / total);
+        std::fprintf(stderr, "\n");
+        std::vector<std::pair<u64, u32>> blocks;
+        for (const auto &[pc, n] : p.blocks) {
+            blocks.push_back({n, pc});
+            all[pc] += n;
+        }
+        std::sort(blocks.rbegin(), blocks.rend());
+        for (size_t i = 0; i < blocks.size() && i < 25; ++i)
+            std::fprintf(stderr, "[xbox360 profile]   %08x %6.2f%%\n", blocks[i].second, 100.0 * blocks[i].first / total);
+    }
+    for (const auto &[pc, n] : all) hottest.push_back({n, pc});
+    std::sort(hottest.rbegin(), hottest.rend());
+    // The code round the hottest blocks: 1 KB before each (where its function starts, usually) and
+    // 256 bytes after, as the CPU fetches it now.
+    if (const char *folder = test_env("XBOX360_GUEST_PROFILE_CODE"))
+        for (size_t i = 0; i < hottest.size() && i < 24; ++i) {
+            const u32 from = (hottest[i].second & ~3u) - 1024, to = (hottest[i].second & ~3u) + 256;
+            std::vector<u8> bytes;
+            for (u32 ea = from; ea < to; ea += 4) {
+                const translation tr = translate(ea, access::fetch);
+                if (tr.what != translation::kind::ram || tr.physical + 4 > RAM_SIZE) break;
+                bytes.insert(bytes.end(), ram + tr.physical, ram + tr.physical + 4);
+            }
+            if (bytes.size() < 1280) continue;
+            char path[512];
+            std::snprintf(path, sizeof path, "%s/%08x.bin", folder, from);
+            if (FILE *f = std::fopen(path, "wb")) {
+                std::fwrite(bytes.data(), 1, bytes.size(), f);
+                std::fclose(f);
+            }
+        }
+}
+
 u32 core::finish_frame() {
     run_cpu(CYCLES_PER_FRAME);
     ++frames;
     if (gpu_trace_to) xenos_gpu.cp.tracing.store(frames >= gpu_trace_from && frames < gpu_trace_to, std::memory_order_relaxed);
+    if (profile_to) {
+        if (frames == profile_from) profile_start();
+        if (frames == profile_to) profile_stop();
+    }
     // Resolves not waited for in real time; the fixed clock waits at each (its order exact).
     // XBOX360_SYNC_RESOLVES=1: waited for in real time too.
     xenos_gpu.cp.async_resolves.store(real_time && !sync_resolves, std::memory_order_relaxed);

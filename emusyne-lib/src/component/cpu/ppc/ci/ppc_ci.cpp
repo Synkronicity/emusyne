@@ -1074,6 +1074,7 @@ void engine::finish_slice(core &c, run_state &rs) {
 }
 
 u64 engine::step(core &c, run_state &rs) {
+    if (profile) c.profile_pc = static_cast<u32>(c.regs.pc);
     const u64 n = c.run(1);
     rs.budget -= static_cast<i64>(n);
     stats.interpreted += n;
@@ -1677,6 +1678,9 @@ u64 engine::run(core &c, u64 budget) {
         L.rs_native = rs_at(&rs.native);
         L.census = census && L.rs_native % 8 == 0 && L.rs_native < 32768 && jit::executions_offset() % 8 == 0 &&
                    jit::executions_offset() < 32768;
+        L.profile_pc = at(&c.profile_pc);
+        L.profile = profile && L.profile_pc % 4 == 0 && L.profile_pc < 16384;
+        if (profile && !L.profile) std::fprintf(stderr, "[ppc-jit] XBOX360_GUEST_PROFILE: core::profile_pc out of reach (%u)\n", L.profile_pc);
         L.exit_budget = static_cast<u8>(exit_kind::budget), L.exit_pc64 = static_cast<u8>(exit_kind::pc64);
         L.exit_ee = static_cast<u8>(exit_kind::ee), L.exit_interp = static_cast<u8>(exit_kind::interp);
         L.exit_mode = static_cast<u8>(exit_kind::mode);
@@ -1764,6 +1768,7 @@ u64 engine::run(core &c, u64 budget) {
         }
         void *const *p = *reinterpret_cast<void *const *const *>(aperture + (pc << 1));
         const i64 before = rs.budget;
+        if (profile) c.profile_pc = static_cast<u32>(pc);
         // A window fault the CI cannot finish there comes back here, rs set for an exit.
         enter(c, rs, reinterpret_cast<handler>(p[-1]), reinterpret_cast<const cell *>(p[-2]));
         if (mine.kicked) {

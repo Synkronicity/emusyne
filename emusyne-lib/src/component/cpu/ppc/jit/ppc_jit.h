@@ -38,6 +38,10 @@ struct layout {
     // counts its own executions (native_block::executions), to weigh where native code ends.
     bool census{};
     u32 rs_native{};
+    // XBOX360_GUEST_PROFILE: each trace's entry, segment entry and loop round stores its guest
+    // address at core::profile_pc (offset profile_pc).
+    bool profile{};
+    u32 profile_pc{};
     u32 rs_budget{}, rs_aperture{}, rs_window{}, rs_exit{};
     u8 exit_budget{}, exit_pc64{}, exit_ee{}, exit_interp{}, exit_mode{};
     bool ready{};

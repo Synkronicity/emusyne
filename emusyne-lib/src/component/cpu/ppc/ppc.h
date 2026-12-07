@@ -322,6 +322,10 @@ struct core {
     core &operator=(const core &) = delete;
 
     regs_t regs{};
+    // XBOX360_GUEST_PROFILE: the guest address of the block this thread entered last (native code's
+    // trace and segment entries, the CI's chain entries and the interpreter's steps store it), for a
+    // sampler on another thread. Written only while the CI's `profile` is set.
+    u32 profile_pc{};
     // This thread's core's shared state: its own, unless the machine pairs it with a sibling.
     core_shared own_shared{};
     core_shared *shared{&own_shared};

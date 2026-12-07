@@ -300,6 +300,19 @@ struct core final : jsm_system {
             owner.store(self, std::memory_order_relaxed);
             depth = 1;
         }
+        // The lock where nobody holds it or waits for it: true where taken.
+        bool try_lock() {
+            const void *self = me();
+            if (owner.load(std::memory_order_relaxed) == self) {
+                ++depth;
+                return true;
+            }
+            u32 ticket = serving.load(std::memory_order_acquire);
+            if (!next.compare_exchange_strong(ticket, ticket + 1, std::memory_order_acquire, std::memory_order_relaxed)) return false;
+            owner.store(self, std::memory_order_relaxed);
+            depth = 1;
+            return true;
+        }
         void unlock() {
             if (--depth) return;
             if (profile) note_release();
@@ -442,6 +455,9 @@ struct core final : jsm_system {
         explicit gpu_guard(core &k) : m(k), locked(k.threaded) {
             if (locked) m.gpu_mutex.lock();
         }
+        // Taken only where it is free now (`locked` false where not: nothing to release).
+        struct try_t {};
+        gpu_guard(core &k, try_t) : m(k), locked(k.threaded && k.gpu_mutex.try_lock()) {}
         ~gpu_guard() {
             if (locked) m.gpu_mutex.unlock();
         }
@@ -449,9 +465,11 @@ struct core final : jsm_system {
         gpu_guard &operator=(const gpu_guard &) = delete;
     };
     std::atomic<u32> gpu_io{}, gpu_io_end{};
-    // The timeline's GPU steps owed (free running: done after its steps, the machine's lock let go).
+    // The timeline's GPU steps owed (free running: done after its steps, the machine's lock let go;
+    // left owed where another thread holds the GPU's lock, for the timeline's next turn).
     bool gpu_tick_owed{}, gpu_poll_owed{};
     bool gpu_steps();
+    u64 gpu_steps_deferred{};
     // Suspended threads an interrupt raised without the machine's lock would wake (the GPU's or
     // the interrupt controller's own paths): woken at the timeline's next step, under it.
     std::atomic<u32> deferred_wakes{};
@@ -607,6 +625,24 @@ struct core final : jsm_system {
     u64 gpu_trace_from{}, gpu_trace_to{};
     // XBOX360_SYNC_RESOLVES=1: the CP waits at every resolve in real time too (XENOS::core::async_resolves).
     bool sync_resolves{};
+    // XBOX360_GUEST_PROFILE=from,to[,microseconds]: from frame `from` to `to`, a thread samples every
+    // guest thread each interval (100 us): where its worker is (free_where), and, where it runs guest
+    // code, the block it entered last (PPC::core::profile_pc). At `to` it prints each thread's
+    // states and hottest blocks; XBOX360_GUEST_PROFILE_CODE=folder also gets the code round the
+    // hottest (a .bin each, named by its first address, for a disassembler).
+    u64 profile_from{}, profile_to{}, profile_us{100};
+    std::thread profile_thread;
+    std::atomic<bool> profile_running{};
+    struct profile_counts {
+        std::array<u64, 16> states{};
+        std::unordered_map<u32, u64> blocks;
+    };
+    std::array<profile_counts, THREADS> profile_samples{};
+    // Start and stop on the host (host_call): profile_begin and profile_end are their work there.
+    void profile_start();
+    void profile_stop();
+    void profile_begin();
+    void profile_end();
     // XBOX360_TRACE_AT=cycles: XBOX360_TRACE's thread traced from that machine time.
     u64 trace_at{};
     void log_state(const PPC::core &c, const char *what) const;

@@ -399,6 +399,10 @@ struct compiler {
             a.add_imm(T0, T0, 0);
             a.str_off(T0, RS, L.rs_native, 8);
         }
+        if (L.profile) {
+            a.mov_imm(T0, trace_start & 0xffffffffu);
+            a.str_off(T0, CPU, L.profile_pc, 4);
+        }
         went_round = true;
         if (free) {
             // Free running: the block's guard (its page patched in at the end), as at its entry. A
@@ -3183,6 +3187,10 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
         a.add_imm(T2, T2, 1);
         a.str_off(T2, T1, executions_offset(), 8);
     }
+    if (L.profile) {
+        a.mov_imm(T0, t.segments[0].ea & 0xffffffffu);
+        a.str_off(T0, CPU, L.profile_pc, 4);
+    }
     // The window: x21 arrives holding the CI's cell pointer.
     a.ldr_off(WIN, RS, L.rs_window, 8);
     c.trace_start = t.segments[0].ea;
@@ -3253,6 +3261,10 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
             census_adds.push_back({a.pos(), s});
             a.add_imm(T0, T0, 0);
             a.str_off(T0, RS, L.rs_native, 8);
+        }
+        if (s > 0 && L.profile) {
+            a.mov_imm(T0, ts.ea & 0xffffffffu);
+            a.str_off(T0, CPU, L.profile_pc, 4);
         }
         for (u32 i = 0; i < ts.words.size(); ++i) {
             const bool io = i < ts.io.size() && ts.io[i];
