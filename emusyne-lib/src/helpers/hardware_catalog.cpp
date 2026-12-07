@@ -841,7 +841,7 @@ bool core_mode_offered(const core_mode_description &mode, bool opted_in) {
 
 std::string_view deprecated_core_option_replacement(std::string_view key) {
     if (key == "xbox_audio_dsp") return "xbox_dsp_emulation";
-    if (key == "spatial_audio") return "speakers_layout";
+    if (key == "spatial_audio") return "surround_51";
     return {};
 }
 
@@ -858,9 +858,9 @@ bool core_option_replace_deprecated(std::string &key, i32 &value, bool numeric, 
         return true;
     }
     if (numeric) {
-        // "Spatial audio (5.1)": Off (0) is the game's own stereo (3), On (1) 5.1 Surround (2), Automatic (2)
-        // Automatic (0). The frontend's settings take its headphones half too (headphones_spatial).
-        if (deprecated == "spatial_audio") value = value == 0 ? 3 : value == 1 ? 2 : 0;
+        // "Spatial audio (5.1)": Off (0) and On (1) are 5.1 surround sound's; Automatic (2) its default, On (the
+        // frontend's settings leave it unset, for the platform's default).
+        if (deprecated == "spatial_audio") value = value == 0 ? 0 : 1;
     }
     std::fprintf(stderr, "[options] %s (%s) is deprecated; taken as %s=%d\n",
                  deprecated.c_str(), where, key.c_str(), value);

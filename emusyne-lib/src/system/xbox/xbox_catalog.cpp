@@ -257,10 +257,29 @@ CT_OPTION_CHOICES(video_mode_choices,
     CT_CHOICE("letterbox", "Letterbox", 2),
     CT_CHOICE("widescreen", "Widescreen (anamorphic 16:9)", 3),
     CT_CHOICE("automatic", "Automatic (widescreen where the game supports it)", 4));
+CT_OPTION_CHOICES(surround_51_choices,
+    CT_CHOICE("on", "On", 1),
+    CT_CHOICE("off", "Off (stereo)", 0));
 CT_OPTION_CHOICES(audio_endpoint_choices,
-    CT_CHOICE("automatic", "Automatic", 0),
+    CT_CHOICE("automatic", "Automatic (detected)", 0),
     CT_CHOICE("headphones", "Headphones", 1),
     CT_CHOICE("speakers", "Speakers", 2));
+// How the 5.1 plays on two channels: Symphony's own renders, or the operating system's spatial audio.
+#if defined(_WIN32) || defined(__APPLE__)
+CT_OPTION_CHOICES(headphones_downmix_choices,
+    CT_CHOICE("binaural", "Symphony binaural", 0),
+    CT_CHOICE("fold", "Symphony fold", 1),
+    CT_CHOICE("os", "Operating system", 2));
+CT_OPTION_CHOICES(speakers_downmix_choices,
+    CT_CHOICE("fold", "Symphony fold", 1),
+    CT_CHOICE("os", "Operating system", 2));
+#else
+CT_OPTION_CHOICES(headphones_downmix_choices,
+    CT_CHOICE("binaural", "Symphony binaural", 0),
+    CT_CHOICE("fold", "Symphony fold", 1));
+CT_OPTION_CHOICES(speakers_downmix_choices,
+    CT_CHOICE("fold", "Symphony fold", 1));
+#endif
 #if defined(_WIN32) || defined(__APPLE__)
 CT_OPTION_CHOICES(headphones_spatial_choices,
     CT_CHOICE("automatic", "Automatic", 0),
@@ -414,36 +433,51 @@ CT_OPTIONS(options,
                        "less CPU work in scenes with many draws, a little more GPU work. The picture is "
                        "the same. Where the Xbox's CPU runs in a hypervisor (Windows, Linux). Applies "
                        "when a game next starts.")),
-    CT_FRONTEND_OPTION_CHOICE("audio_endpoint", "Audio endpoint", 0, audio_endpoint_choices,
+    CT_FRONTEND_OPTION_CHOICE("surround_51", "5.1 surround sound", 1, surround_51_choices,
         CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
-        CT_OPTION_HELP("Choose whether you are listening on headphones or speakers. Automatic detects your "
-                       "active device. Switches live.")),
-    CT_FRONTEND_OPTION_CHOICE("headphones_spatial", "Headphone audio", 0, headphones_spatial_choices,
+        CT_OPTION_HELP("On: the console says Dolby Digital and the game's 5.1 plays: as 5.1 on an output "
+                       "with more channels, folded to stereo on one with two (Headphones and Speakers "
+                       "below). Off: the console says Stereo and its own stereo plays. Changes the "
+                       "console's settings: applies when a game next starts.")),
+    CT_FRONTEND_OPTION_CHOICE("audio_endpoint", "Listening on", 0, audio_endpoint_choices,
         CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
-        CT_OPTION_HELP("How the game's sound plays on headphones.\n"
-                       "Automatic: on macOS the 5.1 through Apple's spatial audio; elsewhere the 5.1 where the "
-                       "output takes more than two channels (Windows Sonic, Dolby Atmos), otherwise the game's "
-                       "own stereo. Decided as the game starts.\n"
-                       "Built-in Binaural and OS Spatial Audio render the 5.1 around you. Discrete 5.1 sends "
-                       "raw surround to external sound cards or virtualizers. Stereo: the game's own mix. "
-                       "Switches live where the game's channels stay the same.")),
+        CT_OPTION_HELP("Headphones or speakers. Automatic: as Windows or macOS reports the output, and it "
+                       "follows a change; speakers on Linux and Android. Switches live.")),
+    CT_FRONTEND_OPTION_CHOICE("headphones_downmix", "Headphones", 0, headphones_downmix_choices,
+        CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
+        CT_OPTION_HELP("The 5.1 on headphones. Symphony binaural: around you, Emusyne's own render. "
+                       "Symphony fold: the 5.1 folded to stereo (ITU-R BS.775). Operating system: Apple's "
+                       "Spatial Audio (with head tracking) or Windows Sonic / Dolby Atmos; Symphony "
+                       "binaural where it is off. Switches live.")),
     CT_FRONTEND_OPTION_CHOICE("head_tracking", "Head tracking (AirPods)", 1, head_tracking_choices,
         CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
         CT_OPTION_HELP("With head-tracking headphones the sound stays put as you turn. macOS: "
                        "the system tracks and recentres. Emusyne: Emusyne tracks (it asks for "
                        "Motion access; Recenter Head Tracking sets the front)."),
         CT_OPTION_REQUIRES("frontend.head_tracking")),
-    CT_FRONTEND_OPTION_CHOICE("speakers_layout", "Speaker layout", 0, speakers_layout_choices,
+    CT_FRONTEND_OPTION_CHOICE("speakers_downmix", "Speakers", 1, speakers_downmix_choices,
         CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
-        CT_OPTION_HELP("Match your speaker setup. Automatic: 5.1 Surround where the output has more than two "
-                       "channels, otherwise the game's own stereo. Stereo (2.0, the 5.1 folded down): the game's "
-                       "5.1 folded to stereo by Emusyne. 5.1 Surround on macOS plays through Apple's spatial "
-                       "audio. Switches live where the game's channels stay the same.")),
+        CT_OPTION_HELP("The 5.1 on speakers. An output with more than two channels (5.1, 7.1) plays it as "
+                       "5.1. On two: Symphony fold, the 5.1 folded to stereo (ITU-R BS.775), or Operating "
+                       "system: Apple's spatial audio, or Windows' where the output offers it (else the "
+                       "fold). Switches live.")),
+    CT_FRONTEND_OPTION_CHOICE("headphones_spatial", "Headphone route", 0, headphones_spatial_choices,
+        CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
+        CT_OPTION_HELP("Overrides 5.1 surround sound and Headphones on headphones. Automatic: those decide.\n"
+                       "Built-in Binaural and OS Spatial Audio render the 5.1 around you. Discrete 5.1 sends "
+                       "raw surround to external sound cards or virtualizers. Stereo: the console's own stereo. "
+                       "Switches live where the game's channels stay the same.")),
+    CT_FRONTEND_OPTION_CHOICE("speakers_layout", "Speaker route", 0, speakers_layout_choices,
+        CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
+        CT_OPTION_HELP("Overrides 5.1 surround sound and Speakers on speakers. Automatic: those decide. "
+                       "Stereo (2.0, the 5.1 folded down): the 5.1 folded by Emusyne. 5.1 Surround: the "
+                       "output's channels (on macOS Apple's spatial audio). Stereo (the game's own mix): the "
+                       "console's stereo. Switches live where the game's channels stay the same.")),
     CT_CORE_OPTION_BOOL("xbox_sensaura_xtc", "Sensaura 3D Speaker XTC", 0,
         CT_OPTION_CATEGORY("Audio"),
-        CT_OPTION_HELP("The console set to Stereo, for the games that then use Sensaura's 2-speaker 3D "
-                       "crosstalk cancellation, played as the console's stereo instead of folding 5.1 down. "
-                       "Best for desktop stereo speakers. Applies on next game start.")),
+        CT_OPTION_HELP("On speakers: the console set to Stereo, for the games that then use Sensaura's "
+                       "2-speaker 3D crosstalk cancellation, played as the console's stereo instead of 5.1. "
+                       "Best for desktop stereo speakers. Applies when a game next starts.")),
     CT_CORE_OPTION_CHOICE("xbox_dsp_emulation", "Audio DSPs", 1, dsp_emulation_choices,
         CT_OPTION_CATEGORY("Audio"),
         CT_OPTION_HELP("The console's two audio DSPs. On: the game's effects (reverb, filters) as the "
@@ -479,13 +513,15 @@ CT_OPTIONS(options,
         CT_OPTION_LEGACY_VALUE(0)),
     CT_CORE_OPTION_CHOICE("xbox_audio_mode", "Audio mode", 1, audio_mode_choices,
         CT_OPTION_CATEGORY("Dashboard Overrides"),
-        CT_OPTION_HELP("The dashboard's audio mode. Dolby Surround: surround mixed into the "
-                       "stereo (Pro Logic). Applies at the next restart."),
+        CT_OPTION_HELP("The dashboard's audio mode; overrides 5.1 surround sound's. Dolby Surround: "
+                       "the stereo output carries the Lt/Rt surround matrix, for a Pro Logic decoder. "
+                       "Applies at the next restart."),
         CT_OPTION_LEGACY_VALUE(0)),
     CT_CORE_OPTION_CHOICE("xbox_digital_audio", "Digital audio", 1, digital_audio_choices,
         CT_OPTION_CATEGORY("Dashboard Overrides"),
-        CT_OPTION_HELP("Dolby Digital and DTS on the optical output (needs an AV pack with "
-                       "one). Applies at the next restart."),
+        CT_OPTION_HELP("Dolby Digital and DTS on the optical output (needs an AV pack with one); "
+                       "overrides 5.1 surround sound's. With Dolby Digital the stereo output carries the "
+                       "Lt/Rt surround matrix. Applies at the next restart."),
         CT_OPTION_LEGACY_VALUE(0)),
     CT_CORE_OPTION_CHOICE("xbox_time_zone", "Time zone", 1, time_zone_choices,
         CT_OPTION_CATEGORY("Dashboard Overrides"),

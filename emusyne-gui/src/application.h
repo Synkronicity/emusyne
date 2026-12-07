@@ -175,6 +175,15 @@ struct imgui_emusyne_app {
     void answer_xbox_disk_choice(xbox_disk_answer answer);
     static const char *xbox_disk_choice_text(bool change);
     static const char *xbox_disk_answer_label(xbox_disk_answer answer, bool change);
+    // 5.1 surround sound, asked once at the first Xbox start (not after a skip): preselected to the platform's
+    // default. answer: 1 yes, 0 no, -1 skipped (the default stays, unset).
+    bool surround_question_open{};
+    bool surround_question_yes{};
+    bool surround_question_due() const;
+    void render_surround_question();
+    void answer_surround_question(int answer);
+    // A question before the machine starts (its hard disk, 5.1 surround sound) is open.
+    bool start_question_open() const { return xbox_disk_choice.open || surround_question_open; }
     // The Xbox's own hard disk: Xbox.qcow2 in the saves folder's Xbox folder.
     static std::string own_xbox_machine_path(const AppSettings &settings);
     void open_xbox_disk_change();
@@ -373,7 +382,6 @@ struct imgui_emusyne_app {
     std::vector<std::pair<std::string, bool>> first_run_systems; // the picker's systems (family ID, on), kept at the pick
     int first_run_system_focus = -1; // the system a controller's D-pad is on; -1: the choice above the list
     int first_run_system_choice = 0; // 0 every system but the experimental ones, 1 the Xbox alone, 2 those chosen
-    int first_run_audio_endpoint = 0; // 0=Auto, 1=Headphones, 2=Speakers (persisted in first-run choose())
     int default_win_w = 0, default_win_h = 0; // normal window size, to restore after the first-run screen
     bool startup_has_load = false;
     bool startup_boot_bios = false;

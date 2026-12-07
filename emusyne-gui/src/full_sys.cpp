@@ -21,6 +21,7 @@
 #include <string>
 #include <system_error>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 #include "build.h"
@@ -705,6 +706,13 @@ void full_system::setup_audio(AppSettings *settings)
     sys->audio_rings_ready();
 
     audio.init_backend();
+}
+
+void full_system::restart_audio(AppSettings &settings)
+{
+    audio.shutdown();
+    audiochans.clear();
+    setup_audio(&settings);
 }
 
 void full_system::setup_bios()
@@ -1988,15 +1996,30 @@ i32 xbox_dsp_mode(const AppSettings &settings, const char *core_key)
     return mode >= 0 && mode <= 2 ? mode : 1;
 }
 
+// An option's value as set, else its default here (implied_option_default's).
+static i32 xbox_audio_setting(const AppSettings &settings, const char *core_key, const char *key)
+{
+    const i32 fallback = core_option_default(jsm::systems::XBOX, key, 0);
+    return settings.get_core_option(core_key, key,
+                                    implied_option_default(settings, core_key, jsm::systems::XBOX, key, fallback));
+}
+
 xbox_audio_route resolve_xbox_audio_route(const AppSettings &settings, const char *core_key, bool force_probe)
 {
     using route = xbox_audio_route;
+    using render = route::render_kind;
     route r{};
     if (!core_key || !core_key[0]) return r;
     const host_audio_probe probe = cached_host_audio_probe(force_probe);
     r.os_spatial_available = probe.os_spatial_available;
     r.host_channels = probe.host_channels;
     r.discrete_51_available = probe.host_channels > 2;
+#if defined(_WIN32)
+    // Windows Sonic and Dolby Atmos take a 7.1 mix for the headphones they render to: two channels.
+    r.wide_output = r.discrete_51_available && !probe.os_spatial_available;
+#else
+    r.wide_output = r.discrete_51_available;
+#endif
 #if defined(__APPLE__)
     // macOS plays 5.1 to speakers through its spatial mixer, as virtual speakers where there are two.
     r.speakers_51_available = probe.os_spatial_available;
@@ -2005,100 +2028,102 @@ xbox_audio_route resolve_xbox_audio_route(const AppSettings &settings, const cha
 #endif
     r.dsp_mode = xbox_dsp_mode(settings, core_key);
     r.dsp_accurate = r.dsp_mode == 1;
-
-    // Automatic: 5.1 where the output has more than two channels (a 5.1 or 7.1 output, or headphones under
-    // Windows Sonic or Dolby Atmos) or, on macOS, is headphones (the spatial mixer); otherwise the game's own stereo.
-#if defined(__APPLE__)
-    const bool auto_51 = five_one_output_supported() && (r.discrete_51_available || probe.headphones);
-#else
-    const bool auto_51 = five_one_output_supported() && r.discrete_51_available;
-#endif
+    r.surround = xbox_audio_setting(settings, core_key, "surround_51") != 0;
 
     const i32 endpoint_opt = settings.get_core_option(core_key, "audio_endpoint", 0);
-    const i32 hp_opt = settings.get_core_option(core_key, "headphones_spatial", 0);
-    const i32 spk_opt = settings.get_core_option(core_key, "speakers_layout", 0);
-    const bool xtc_opt = settings.get_core_option(core_key, "xbox_sensaura_xtc", 0) != 0;
-
     if (endpoint_opt == 1) r.endpoint = route::endpoint_kind::headphones;
     else if (endpoint_opt == 2) r.endpoint = route::endpoint_kind::speakers;
     else r.endpoint = probe.headphones ? route::endpoint_kind::headphones : route::endpoint_kind::speakers;
+    const bool headphones = r.endpoint == route::endpoint_kind::headphones;
 
-    if (hp_opt == 1) r.headphones = route::hp_mode::binaural;
-    else if (hp_opt == 2) r.headphones = r.os_spatial_available ? route::hp_mode::os_spatial : route::hp_mode::binaural;
-    else if (hp_opt == 3) r.headphones = r.discrete_51_available ? route::hp_mode::discrete_51 : route::hp_mode::binaural;
-    else if (hp_opt == 4 || !auto_51) r.headphones = route::hp_mode::game_stereo;
+    // The host's part, for each render.
+    const auto play = [&r](render kind) {
+        r.render = kind;
+        r.ring_channels = kind == render::console_stereo ? 2 : 6;
+        r.sink_preference = audio_sink_preference::miniaudio_out;
+        r.force_stereo_output = kind == render::fold || kind == render::binaural || kind == render::os_windows;
+        r.downmix = kind == render::binaural ? audio_downmix_mode::binaural
+                  : kind == render::os_mac ? audio_downmix_mode::macos_spatial
+                  : audio_downmix_mode::itu_bs775;
+        r.mac_spatial = kind == render::os_mac;
+        // A spatial bed that fails to open plays through the stereo output, folded.
+        if (kind == render::os_windows) r.sink_preference = audio_sink_preference::win_spatial_bed;
+    };
+    // The operating system's spatial audio, where it is on.
+    std::optional<render> os_render;
 #if defined(__APPLE__)
-    else r.headphones = route::hp_mode::os_spatial;
-#else
-    else r.headphones = route::hp_mode::discrete_51;
+    if (r.os_spatial_available) os_render = render::os_mac;
+#elif defined(_WIN32)
+    if (r.os_spatial_available) os_render = render::os_windows;
 #endif
 
-    if (spk_opt == 1) r.speakers = route::spk_mode::stereo;
-    else if (spk_opt == 2) r.speakers = r.speakers_51_available ? route::spk_mode::surround_51 : route::spk_mode::stereo;
-    else if (spk_opt == 3 || !auto_51) r.speakers = route::spk_mode::game_stereo;
-    else r.speakers = route::spk_mode::surround_51;
-
-    r.sink_preference = audio_sink_preference::miniaudio_out;
-    r.force_stereo_output = false;
-    r.downmix = audio_downmix_mode::itu_bs775;
-    r.mac_spatial = false;
-    // The game's own stereo: a 2-channel ring the console's analog output fills, nothing folded on the host.
-    const auto game_stereo = [&r] { r.ring_channels = 2; };
-
-    if (r.endpoint == route::endpoint_kind::headphones) {
-        switch (r.headphones) {
-            case route::hp_mode::game_stereo:
-                game_stereo();
-                break;
-            case route::hp_mode::binaural:
-                r.ring_channels = 6;
-                r.force_stereo_output = true;
-                r.downmix = audio_downmix_mode::binaural;
-                break;
-            case route::hp_mode::os_spatial:
-                r.ring_channels = 6;
-#if defined(_WIN32)
-                r.sink_preference = audio_sink_preference::win_spatial_bed;
-                r.force_stereo_output = true;
-                r.downmix = audio_downmix_mode::binaural;
-#elif defined(__APPLE__)
-                r.downmix = audio_downmix_mode::macos_spatial;
-                r.mac_spatial = true;
+    // Advanced overrides first.
+    if (headphones) {
+        const i32 hp_opt = settings.get_core_option(core_key, "headphones_spatial", 0);
+        if (hp_opt >= 1 && hp_opt <= 4) {
+            r.advanced_override = true;
+            if (hp_opt == 4) play(render::console_stereo);
+            else if (hp_opt == 3 && r.discrete_51_available) {
+                play(render::discrete_51);
+                r.downmix = audio_downmix_mode::binaural; // should the output turn out to have two channels
+            } else if (hp_opt == 2 && os_render) {
+                play(*os_render);
+                if (r.render == render::os_windows) r.downmix = audio_downmix_mode::binaural; // should the bed fail
+            } else {
+                play(render::binaural);
+            }
+            return r;
+        }
+    } else {
+        const i32 spk_opt = settings.get_core_option(core_key, "speakers_layout", 0);
+        const bool xtc = settings.get_core_option(core_key, "xbox_sensaura_xtc", 0) != 0;
+        const bool spk_51 = spk_opt == 2 && r.speakers_51_available;
+        // Sensaura XTC: the console says Stereo (implied_option_default) and its stereo plays as it is.
+        if (xtc && !spk_51) {
+            r.advanced_override = true;
+            r.sensaura_xtc = true;
+            play(render::console_stereo);
+            return r;
+        }
+        if (spk_opt >= 1 && spk_opt <= 3) {
+            r.advanced_override = true;
+            if (spk_opt == 3) play(render::console_stereo);
+#if defined(__APPLE__)
+            else if (spk_51) play(render::os_mac);
 #else
-                r.force_stereo_output = true;
-                r.downmix = audio_downmix_mode::binaural;
+            else if (spk_51) play(render::discrete_51);
 #endif
-                break;
-            case route::hp_mode::discrete_51:
-                r.ring_channels = 6;
-                r.downmix = audio_downmix_mode::binaural;
-                break;
+            else play(render::fold);
+            return r;
+        }
+    }
+
+    // 5.1 surround sound Off: the console's own stereo, nothing folded on the host.
+    if (!r.surround) {
+        play(render::console_stereo);
+        return r;
+    }
+    if (headphones) {
+        const i32 choice = xbox_audio_setting(settings, core_key, "headphones_downmix");
+        if (choice == route::downmix_os) {
+            r.os_fallback = !os_render;
+            play(os_render.value_or(render::binaural));
+            if (r.render == render::os_windows) r.downmix = audio_downmix_mode::binaural; // should the bed fail
+        } else {
+            play(choice == route::downmix_fold ? render::fold : render::binaural);
         }
         return r;
     }
-
-    // Sensaura XTC: the console says Stereo (implied_option_default) and its stereo plays as it is.
-    if (xtc_opt && r.speakers != route::spk_mode::surround_51) {
-        r.sensaura_xtc = true;
-        r.eeprom_stereo = true;
-        game_stereo();
+    // Speakers: more than two plays the 5.1 as it is, two the downmix chosen.
+    if (r.wide_output) {
+        play(render::discrete_51);
         return r;
     }
-    switch (r.speakers) {
-        case route::spk_mode::game_stereo:
-            game_stereo();
-            break;
-        case route::spk_mode::surround_51:
-            r.ring_channels = 6;
-#if defined(__APPLE__)
-            r.downmix = audio_downmix_mode::macos_spatial;
-            r.mac_spatial = true;
-#endif
-            break;
-        case route::spk_mode::stereo: // the host's own fold of the 5.1 (ITU-R BS.775)
-            r.ring_channels = 6;
-            r.force_stereo_output = true;
-            break;
+    if (xbox_audio_setting(settings, core_key, "speakers_downmix") == route::downmix_os) {
+        r.os_fallback = !os_render;
+        play(os_render.value_or(render::fold));
+    } else {
+        play(render::fold);
     }
     return r;
 }
@@ -2106,34 +2131,48 @@ xbox_audio_route resolve_xbox_audio_route(const AppSettings &settings, const cha
 bool xbox_audio_option_visible(std::string_view key, const AppSettings &settings, const char *core_key)
 {
     if (!core_key || !core_key[0]) return true;
-    if (key != "headphones_spatial" && key != "head_tracking" &&
-        key != "speakers_layout" && key != "xbox_sensaura_xtc")
+    if (key != "headphones_downmix" && key != "speakers_downmix" && key != "headphones_spatial" &&
+        key != "head_tracking" && key != "speakers_layout" && key != "xbox_sensaura_xtc")
         return true;
     const xbox_audio_route route = resolve_xbox_audio_route(settings, core_key);
-    if (key == "headphones_spatial")
-        return route.endpoint == xbox_audio_route::endpoint_kind::headphones;
+    const bool headphones = route.endpoint == xbox_audio_route::endpoint_kind::headphones;
+    // The downmixes are 5.1 surround sound's; both show, so either can be set before it is in use.
+    if (key == "headphones_downmix") return route.surround;
+#if defined(_WIN32) || defined(__APPLE__)
+    if (key == "speakers_downmix") return route.surround;
+#else
+    if (key == "speakers_downmix") return false; // the fold alone
+#endif
     if (key == "head_tracking") {
 #if defined(__APPLE__)
-        return route.endpoint == xbox_audio_route::endpoint_kind::headphones &&
-               route.headphones == xbox_audio_route::hp_mode::os_spatial;
+        return headphones && route.mac_spatial;
 #else
         return false;
 #endif
     }
-    if (key == "speakers_layout")
-        return route.endpoint == xbox_audio_route::endpoint_kind::speakers;
+    if (key == "headphones_spatial") return headphones;
+    if (key == "speakers_layout") return !headphones;
+    // Sensaura XTC gives way to the 5.1 Surround speaker route alone.
     if (key == "xbox_sensaura_xtc")
-        return route.endpoint == xbox_audio_route::endpoint_kind::speakers &&
-               route.speakers != xbox_audio_route::spk_mode::surround_51;
+        return !headphones && !(settings.get_core_option(core_key, "speakers_layout", 0) == 2 &&
+                                route.speakers_51_available);
     return true;
+}
+
+bool xbox_audio_route_key(std::string_view key)
+{
+    return key == "audio_endpoint" || key == "headphones_downmix" || key == "speakers_downmix" ||
+           key == "headphones_spatial" || key == "speakers_layout";
 }
 
 bool xbox_audio_option_live(std::string_view key, const AppSettings &settings, const char *core_key,
                             u32 active_ring_channels)
 {
-    if (key == "xbox_sensaura_xtc" || key == "xbox_av_pack")
+    // The console's audio settings: its EEPROM, read as the game starts.
+    if (key == "surround_51" || key == "xbox_sensaura_xtc" || key == "xbox_av_pack" || key == "xbox_audio_mode" ||
+        key == "xbox_digital_audio")
         return false;
-    if (key == "audio_endpoint" || key == "headphones_spatial" || key == "speakers_layout") {
+    if (xbox_audio_route_key(key)) {
         if (active_ring_channels == 0) return true;
         return resolve_xbox_audio_route(settings, core_key).ring_channels == active_ring_channels;
     }
@@ -2208,25 +2247,9 @@ void full_system::poll_audio_backend(AppSettings *settings)
     apply_live_xbox_audio(*cfg, invalidated, false);
 }
 
-bool five_one_output_supported()
-{
-#if defined(__APPLE__)
-    if (__builtin_available(macOS 12.0, *)) return true;
-#elif defined(_WIN32) || defined(__linux__) || defined(__ANDROID__)
-    return true;
-#endif
-    return false;
-}
-
-bool five_one_wanted(const AppSettings &settings, const char *core_key, jsm::systems kind)
-{
-    if (kind != jsm::systems::XBOX || !five_one_output_supported()) return false;
-    return resolve_xbox_audio_route(settings, core_key).ring_channels == 6;
-}
-
 namespace {
 // The hosts a default is for. The first row that matches the host, system and option gives its default.
-enum class host_match : u8 { any, steam_deck, android, low_power, windows_low_power };
+enum class host_match : u8 { any, steam_deck, android, macos, low_power, windows_low_power };
 
 bool host_matches(host_match match)
 {
@@ -2235,6 +2258,7 @@ bool host_matches(host_match match)
         case host_match::any: return true;
         case host_match::steam_deck: return h.steam_deck;
         case host_match::android: return h.platform == host_platform::android;
+        case host_match::macos: return h.platform == host_platform::macos;
         case host_match::low_power: return h.low_power;
         case host_match::windows_low_power: return h.low_power && h.platform == host_platform::windows;
     }
@@ -2258,6 +2282,12 @@ constexpr host_option_default host_option_defaults[] = {
     {host_match::any, jsm::systems::XBOX, "render_scale", 99},
     {host_match::steam_deck, jsm::systems::XBOX, "xbox_hd_modes", 3}, // 720p: 480p and 720p
     {host_match::steam_deck, jsm::systems::XBOX, "xbox_av_pack", 2}, // hdtv: component, optical out
+    // 5.1 surround sound: Off (the console's stereo) on the Deck and Android.
+    {host_match::steam_deck, jsm::systems::XBOX, "surround_51", 0},
+    {host_match::android, jsm::systems::XBOX, "surround_51", 0},
+    // The downmixes: Apple's spatial audio on macOS; elsewhere Symphony's (Windows Sonic is not as good).
+    {host_match::macos, jsm::systems::XBOX, "headphones_downmix", xbox_audio_route::downmix_os},
+    {host_match::macos, jsm::systems::XBOX, "speakers_downmix", xbox_audio_route::downmix_os},
 };
 } // namespace
 
@@ -2273,15 +2303,15 @@ i32 implied_option_default(const AppSettings &settings, const char *core_key, js
     if (strcmp(key, "xbox_audio_mode") && strcmp(key, "xbox_digital_audio") && strcmp(key, "xbox_av_pack"))
         return fallback;
     const xbox_audio_route route = resolve_xbox_audio_route(settings, core_key);
-    // Sensaura XTC: games use it where the console says Stereo.
-    if (route.eeprom_stereo) {
+    // The console's own stereo plays: the console says Stereo, so that stereo is a plain mix (with Dolby
+    // Digital or Dolby Surround it is the Lt/Rt matrix), and games use Sensaura XTC.
+    if (route.ring_channels != 6) {
         if (!strcmp(key, "xbox_audio_mode")) return 1; // stereo
         if (!strcmp(key, "xbox_digital_audio")) return 1; // off
         return fallback;
     }
     // The Xbox's 5.1 needs the console set up for it: games mix discrete 5.1 only when the console
     // says Dolby Digital, which takes an AV pack with a digital output.
-    if (route.ring_channels != 6) return fallback;
     if (!strcmp(key, "xbox_digital_audio")) return 2; // dolby_digital
     if (!strcmp(key, "xbox_av_pack")) return 1; // svideo: the Advanced pack, optical out
     return fallback;

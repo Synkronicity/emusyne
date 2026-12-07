@@ -71,6 +71,7 @@ struct console_ui {
     [[nodiscard]] float bios_search_progress() const { return bios_scan.progress(); }
     [[nodiscard]] std::string recent_toast() const;
     void render_xbox_disk_choice(imgui_emusyne_app &app);
+    void render_surround_question(imgui_emusyne_app &app);
     // A load error (application.cpp's load_error_*), over the console: the desktop's modal takes a mouse.
     // One that refuse_off_on_host raised can turn its system on here.
     void render_load_error(imgui_emusyne_app &app);
@@ -250,6 +251,8 @@ private:
     float audio_route_alpha{1.0f};
     int disk_focus{};
     bool disk_panel_shown{};
+    int surround_focus{};
+    bool surround_panel_shown{};
     bool quit_asked{};                        // B on the first screen: "Quit?" is up
     // A computer's game chosen in this interface alone: the panel that says it needs the full GUI is up.
     const core_family_description *computer_asked{};

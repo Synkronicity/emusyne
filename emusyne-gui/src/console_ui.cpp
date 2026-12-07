@@ -1253,6 +1253,54 @@ void console_ui::render_xbox_disk_choice(imgui_emusyne_app &app) {
     else if (change && answer == answer_t::new_or_keep && !menu_open) resume_pending = true;
 }
 
+void console_ui::render_surround_question(imgui_emusyne_app &app) {
+    if (!app.surround_question_open) { surround_panel_shown = false; return; }
+    const audio_ui_strings &astr = get_audio_ui_strings();
+    const char *answers[2] = {astr.surround_question_yes, astr.surround_question_no};
+    const nav_input nav = read_nav();
+    const bool first = !surround_panel_shown;
+    if (first) surround_focus = app.surround_question_yes ? 0 : 1;
+    surround_panel_shown = true;
+    if (!first && (nav.up || nav.down)) surround_focus = 1 - surround_focus;
+
+    const ImGuiViewport *vp = ImGui::GetMainViewport();
+    const float s = std::max(0.5f, vp->Size.y / DESIGN_HEIGHT);
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    dl->AddRectFilled(vp->Pos, {vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y}, rgba(0, 0, 0, 170));
+    const float w = std::min(820 * s, vp->Size.x - 32 * s), h = std::min(460 * s, vp->Size.y - 32 * s);
+    const ImVec2 a{vp->Pos.x + (vp->Size.x - w) * 0.5f, vp->Pos.y + (vp->Size.y - h) * 0.5f}, b{a.x + w, a.y + h};
+    dl->AddRectFilled(a, b, rgba(14, 16, 20, 250), 14 * s);
+    const float x = a.x + 32 * s, wrap = w - 64 * s;
+    text(dl, 28 * s, {x, a.y + 28 * s}, COL_TEXT, astr.surround_question_title);
+    float y = a.y + 78 * s;
+    text(dl, 19 * s, {x, y}, COL_DIM, astr.surround_question_text, wrap);
+    y += text_size(19 * s, astr.surround_question_text, wrap).y + 18 * s;
+    const ImU32 accent = scaled(family_color("xbox"), 1.0f);
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const bool click = !first && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    bool chosen = !first && nav.accept;
+    const float row_h = 50 * s;
+    for (int i = 0; i < 2; ++i, y += row_h) {
+        const ImVec2 ra{a.x + 16 * s, y}, rb{b.x - 16 * s, y + row_h - 6 * s};
+        if (click && mouse.x >= ra.x && mouse.x < rb.x && mouse.y >= ra.y && mouse.y < rb.y) {
+            chosen = true;
+            surround_focus = i;
+        }
+        const bool focused = i == surround_focus;
+        if (focused) {
+            dl->AddRectFilled(ra, rb, COL_PANEL_FOCUS, 8 * s);
+            dl->AddRectFilled(ra, {ra.x + 5 * s, rb.y}, accent, 8 * s, ImDrawFlags_RoundCornersLeft);
+        }
+        text(dl, 22 * s, {ra.x + 22 * s, ra.y + (rb.y - ra.y - 22 * s) * 0.5f}, focused ? COL_TEXT : COL_DIM,
+             answers[i]);
+    }
+    const int clicked = clickable_hints(dl, {x, b.y - 50 * s}, s, {{"A", "Choose"}, {"B", "Skip"}}, !first);
+    if (first) return;
+    // Skipped: the default stays, and the question is not asked again.
+    if (chosen || clicked == 0) app.answer_surround_question(surround_focus == 0 ? 1 : 0);
+    else if (nav.back || clicked == 1) app.answer_surround_question(-1);
+}
+
 // ── Game saves (the Xbox's) ─────────────────────────────────────────────────────────────────────
 
 namespace {
@@ -1744,6 +1792,8 @@ static bool is_xbox_audio_choice_available(const jsm_core_option &opt, int idx,
         if (val == 3) return resolve_xbox_audio_route(settings, core_key).discrete_51_available;
     } else if (std::strcmp(opt.key, "speakers_layout") == 0) {
         if (val == 2) return resolve_xbox_audio_route(settings, core_key).speakers_51_available;
+    } else if (std::strcmp(opt.key, "headphones_downmix") == 0 || std::strcmp(opt.key, "speakers_downmix") == 0) {
+        if (val == xbox_audio_route::downmix_os) return resolve_xbox_audio_route(settings, core_key).os_spatial_available;
     }
     return true;
 }
@@ -1886,8 +1936,7 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
                         !option_available(app, opt) || !is_xbox_audio_managed_option(opt) ||
                         !xbox_audio_option_visible(opt.key, app.settings, core_key))
                         continue;
-                    const std::string_view cat = opt.description ? opt.description->category : std::string_view{};
-                    if (cat == "Advanced") adv_audio_opts.push_back(&opt);
+                    if (is_xbox_audio_advanced_key(opt.key)) adv_audio_opts.push_back(&opt);
                     else xbox_audio_opts.push_back(&opt);
                 }
                 if (!xbox_audio_opts.empty()) {
@@ -2257,10 +2306,7 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         else if (live && (opt->construct_only || !is_live_audio))
             show_toast("Takes effect the next time the game starts");
         if (live && is_live_audio &&
-            (std::strcmp(opt->key, "audio_endpoint") == 0 ||
-             std::strcmp(opt->key, "headphones_spatial") == 0 ||
-             std::strcmp(opt->key, "speakers_layout") == 0 ||
-             std::strcmp(opt->key, "head_tracking") == 0))
+            (xbox_audio_route_key(opt->key) || std::strcmp(opt->key, "head_tracking") == 0))
             app.fsys->apply_live_xbox_audio(app.settings);
         break;
     }
@@ -3710,7 +3756,7 @@ void console_ui::render(imgui_emusyne_app &app) {
     if (!active) ImGui::BringWindowToDisplayBack(ImGui::GetCurrentWindow()); // under the full GUI's windows
     home_focused = !active && ImGui::IsWindowFocused();
     mouse_here = (active || ImGui::IsWindowHovered()) && !app.show_bios_warning && !app.show_load_error &&
-                 !app.xbox_disk_choice.open && !quit_asked && !computer_asked && !full_gui_asked && !report_shown &&
+                 !app.start_question_open() && !quit_asked && !computer_asked && !full_gui_asked && !report_shown &&
                  !(current == screen::xbox_saves && (app.xbox_saves.confirm_wanted || saves_delete_asked));
     read_wheel();
     ImDrawList *dl = ImGui::GetWindowDrawList();
@@ -4387,7 +4433,7 @@ float console_ui::menu_strip_height() const {
 bool console_ui::menu_strip(imgui_emusyne_app &app, ImDrawList *dl, float s, double now) {
     const ImGuiViewport *vp = ImGui::GetMainViewport();
     const ImVec2 m = ImGui::GetIO().MousePos;
-    const bool panel = app.show_bios_warning || app.show_load_error || app.xbox_disk_choice.open;
+    const bool panel = app.show_bios_warning || app.show_load_error || app.start_question_open();
     const bool mouse_ok = ImGui::IsMousePosValid() && !app.guest_has_mouse() && !panel;
     const float h = 48 * s;
     const bool across = m.x >= vp->Pos.x && m.x < vp->Pos.x + vp->Size.x && m.y >= vp->Pos.y;
@@ -4420,7 +4466,7 @@ bool console_ui::menu_strip(imgui_emusyne_app &app, ImDrawList *dl, float s, dou
 void console_ui::render_paused_notice(imgui_emusyne_app &app) {
     full_system *fsys = app.fsys;
     if (!fsys || fsys->run_state != FSS_pause || menu_open || resume_pending || app.benchmark_mode) return;
-    if (app.show_bios_warning || app.show_load_error || app.xbox_disk_choice.open || fsys->is_loading()) return;
+    if (app.show_bios_warning || app.show_load_error || app.start_question_open() || fsys->is_loading()) return;
     if (!fsys->machine || !fsys->machine->devices || fsys->machine->devices->power_state() == SPS_off) return;
     if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) return; // a dialog says why
     std::string how;
@@ -4451,13 +4497,13 @@ void console_ui::render_in_game(imgui_emusyne_app &app) {
     // shows how to open the menu for its first seconds.
     if (app.fsys != hinted_machine) { hinted_machine = app.fsys; hint_until = ImGui::GetTime() + 5.0; }
     // The menu's: a full GUI's windows under it are shut out while it is open. Not while the full GUI's notice is up.
-    mouse_here = !app.show_bios_warning && !app.xbox_disk_choice.open && !full_gui_asked && !report_shown;
+    mouse_here = !app.show_bios_warning && !app.start_question_open() && !full_gui_asked && !report_shown;
     // The running machine's console, not the one browsed last (a game started from the desktop's recent
     // list or a command line): the menu's quick options, settings and controllers are that console's only.
     if (const core_mode_description *mode = get_hardware_catalog().find_core_mode(app.which))
         if (const core_family_description *running = get_hardware_catalog().find_core_family_for_mode(mode->id))
             family = running;
-    nav_input nav = app.xbox_disk_choice.open ? nav_input{} : read_nav();
+    nav_input nav = app.start_question_open() ? nav_input{} : read_nav();
     if (app.show_bios_warning) nav = {};
     // The full GUI's notice, asked on an earlier frame from the menu, answers the buttons over it.
     const bool asking_full_gui = full_gui_asked, showing_report = report_shown;
@@ -4490,7 +4536,7 @@ void console_ui::render_in_game(imgui_emusyne_app &app) {
         const bool strip_clicked = active && menu_strip(app, dl, s, now);
 #if defined(__ANDROID__)
         // An Xbox game has no use for a phone's screen: a tap on it opens the menu.
-        const bool tapped = active && !app.show_bios_warning && !app.show_load_error && !app.xbox_disk_choice.open &&
+        const bool tapped = active && !app.show_bios_warning && !app.show_load_error && !app.start_question_open() &&
                             ImGui::GetIO().MouseSource == ImGuiMouseSource_TouchScreen && left_click();
         if (tapped) app_trace::mark("a tap opens the menu");
 #else

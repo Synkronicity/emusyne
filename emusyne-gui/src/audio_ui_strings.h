@@ -13,24 +13,26 @@ struct audio_ui_strings {
     const char *host_output_section = "Host Output";
     const char *advanced_section = "Advanced";
     const char *advanced_toggle_label = "Advanced options";
+    const char *restart_note = "5.1 surround sound changes the console's settings: it applies when a game next starts.";
+    const char *override_note = "An Advanced option decides the route: 5.1 surround sound and the downmixes wait.";
     const char *reset_defaults = "Reset Audio Defaults";
     const char *open_audio_settings = "Open Audio Settings...";
     const char *xbox_options_audio_note = "Xbox audio presets, routing, sample rate, and voice settings live in the Audio page.";
 
     std::array<const char *, 5> preset_names = {
-        "Auto (Recommended)",
-        "Headphones 3D",
-        "Home Theater 5.1",
-        "Stereo Speakers",
+        "Automatic (Recommended)",
+        "Headphones",
+        "5.1 Speakers",
+        "Stereo",
         "Low-Power (Symphony)",
     };
 
     std::array<const char *, 5> preset_helps = {
-        "Emusyne's defaults: 5.1 where the output takes it (on macOS, headphones through Apple's spatial audio), "
-        "otherwise the game's own stereo; the audio DSPs on, or Symphony on low-power computers.",
-        "Renders 5.1 console surround for headphones via OS spatial audio or built-in 3D binaural.",
-        "Outputs discrete 5.1 surround sound for multi-channel speakers and AV receivers.",
-        "Configures clean 2.0 stereo speaker output with smooth surround fold-down.",
+        "Emusyne's defaults for this computer: 5.1 surround sound (off on the Steam Deck and Android), the "
+        "output detected, its downmix, and no Advanced overrides.",
+        "5.1 surround sound for headphones, with the Headphones downmix.",
+        "5.1 surround sound for speakers: as 5.1 on an output with more channels, else the Speakers downmix.",
+        "5.1 surround sound off: the console says Stereo and its own stereo plays.",
         "Audio DSPs Symphony: the DSPs off, with lightweight mixing and Symphony's built-in reverb, for lower CPU load.",
     };
 
@@ -49,10 +51,10 @@ struct audio_ui_strings {
     const char *bus_6ch_sub = "L C R Ls Rs LFE";
     const char *bus_2ch_xtc = "2ch Sensaura XTC";
     const char *bus_2ch_sub = "EEPROM Stereo";
-    const char *bus_2ch_game = "2ch Game Stereo";
-    const char *bus_2ch_game_sub = "The game's own mix";
+    const char *bus_2ch_game = "2ch Console Stereo";
+    const char *bus_2ch_game_sub = "The console's own mix";
 
-    const char *proc_binaural = "Built-In Binaural HRTF";
+    const char *proc_binaural = "Symphony Binaural";
     const char *proc_binaural_sub = "Woodworth 3D HRTF";
     const char *proc_win_spatial = "Windows Spatial Bed";
     const char *proc_win_spatial_sub = "Sonic / Atmos 6ch";
@@ -60,8 +62,8 @@ struct audio_ui_strings {
     const char *proc_apple_spatial_sub = "AUSpatialMixer";
     const char *proc_direct_51 = "Direct 5.1 PCM";
     const char *proc_direct_51_sub = "Discrete 6ch Out";
-    const char *proc_bs775 = "ITU-R BS.775 + C1";
-    const char *proc_bs775_sub = "2.0 Soft-Limited";
+    const char *proc_bs775 = "Symphony Fold";
+    const char *proc_bs775_sub = "ITU-R BS.775, limited";
     const char *proc_direct_2ch = "Direct 2ch PCM";
     const char *proc_direct_2ch_sub = "Sensaura Passthrough";
 
@@ -82,24 +84,24 @@ struct audio_ui_strings {
     const char *takes_effect_next_core = "(takes effect on next core load)";
     std::array<const char *, 4> ramp_labels = { "None", "1/4 frame", "1/2 frame", "1 frame" };
 
-    // First-run pill
-    const char *first_run_audio_prefix = "Audio:";
-    const char *first_run_endpoint_auto = "Auto";
-    const char *first_run_endpoint_headphones = "Headphones";
-    const char *first_run_endpoint_speakers = "Speakers";
-    const char *first_run_hint_mouse = "Click or press Tab to cycle audio endpoint";
-    const char *first_run_hint_gamepad = "Click, Tab, or View to cycle audio endpoint";
+    // The question at the first Xbox start
+    const char *surround_question_title = "5.1 surround sound";
+    const char *surround_question_text =
+        "Enable 5.1 surround sound? The console then plays games in 5.1: as 5.1 on an output with more "
+        "channels, mixed down to stereo on headphones and stereo speakers. Settings > Audio changes it later.";
+    const char *surround_question_yes = "Yes, and down-mix to 2.0 when 5.1 isn't available";
+    const char *surround_question_no = "No, always use 2.0";
 
     // Status notices
     const char *status_preset_applied = "Audio preset applied";
-    const char *status_restart_eeprom = "Applied \xe2\x80\x94 restart the game to hear it (channels or EEPROM changed)";
+    const char *status_restart_eeprom = "Applied \xe2\x80\x94 the console's settings change when a game next starts";
     const char *status_defaults_restored = "Audio defaults restored";
 
     // Console UI row helps
     const char *console_audio_row_help =
-        "Presets, live 3D headphone/speaker routing, signal-path diagram, sample rate, and microphone settings.";
+        "5.1 surround sound, headphones or speakers and their downmix, signal path, sample rate, and microphones.";
     const char *console_advanced_toggle_help =
-        "The AV pack override and Symphony's built-in EP program. Usually unnecessary.";
+        "Route overrides, Sensaura XTC, and the console's own audio settings. Usually unnecessary.";
 };
 
 inline const audio_ui_strings &get_audio_ui_strings() noexcept {

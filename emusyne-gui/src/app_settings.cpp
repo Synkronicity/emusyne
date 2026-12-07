@@ -521,16 +521,9 @@ void AppSettings::ensure_defaults()
         try { value = std::stoi(m_ini[section][deprecated]); } catch (...) { value = -1; }
         const i32 old_value = value;
         core_option_replace_deprecated(key, value, true, "the settings");
-        if (value >= 0 && !m_ini[section].has(key)) m_ini[section][key] = std::to_string(value);
-        // "Spatial audio (5.1)" was one switch for headphones and speakers: Off the game's own stereo, On 5.1
-        // (on macOS the spatial mixer, as OS Spatial Audio; elsewhere the output's own channels, as Discrete 5.1).
-        if (deprecated == "spatial_audio" && (old_value == 0 || old_value == 1) && !m_ini[section].has("headphones_spatial")) {
-#if defined(__APPLE__)
-            m_ini[section]["headphones_spatial"] = old_value == 0 ? "4" : "2";
-#else
-            m_ini[section]["headphones_spatial"] = old_value == 0 ? "4" : "3";
-#endif
-        }
+        // "Spatial audio (5.1)" Automatic (2) leaves 5.1 surround sound at the platform's default.
+        const bool keep_default = deprecated == "spatial_audio" && old_value != 0 && old_value != 1;
+        if (value >= 0 && !keep_default && !m_ini[section].has(key)) m_ini[section][key] = std::to_string(value);
         m_ini[section].remove(deprecated);
         wrote_defaults = true;
     }

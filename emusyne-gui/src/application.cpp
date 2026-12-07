@@ -7215,8 +7215,10 @@ static void render_core_option_row(jsm_core_option& opt, full_system* fsys,
         ImGui::SetNextItemWidth(combo_w > 80.0f ? combo_w : 80.0f);
         const bool is_hp_spatial = std::strcmp(opt.key, "headphones_spatial") == 0;
         const bool is_spk_layout = std::strcmp(opt.key, "speakers_layout") == 0;
+        const bool is_downmix = std::strcmp(opt.key, "headphones_downmix") == 0 ||
+                                std::strcmp(opt.key, "speakers_downmix") == 0;
         std::optional<xbox_audio_route> cached_route;
-        if (is_hp_spatial || is_spk_layout)
+        if (is_hp_spatial || is_spk_layout || is_downmix)
             cached_route = resolve_xbox_audio_route(settings, ck);
         auto choice_available = [&](int ci) -> bool {
             if (!cached_route || ci < 0 || ci >= opt.num_choices) return true;
@@ -7226,6 +7228,8 @@ static void render_core_option_row(jsm_core_option& opt, full_system* fsys,
                 if (val == 3) return cached_route->discrete_51_available;
             } else if (is_spk_layout) {
                 if (val == 2) return cached_route->speakers_51_available;
+            } else if (is_downmix) {
+                if (val == xbox_audio_route::downmix_os) return cached_route->os_spatial_available;
             }
             return true;
         };
@@ -7242,7 +7246,7 @@ static void render_core_option_row(jsm_core_option& opt, full_system* fsys,
                 }
                 if (!item_avail) ImGui::EndDisabled();
                 if (!item_avail && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-                    if (is_hp_spatial && opt.choices[ci].value == 2) {
+                    if ((is_hp_spatial || is_downmix) && opt.choices[ci].value == 2) {
 #if defined(_WIN32)
                         ImGui::SetTooltip("Enable Windows Sonic for Headphones or Dolby Atmos in Windows Sound settings first.");
 #elif defined(__APPLE__)
@@ -7277,10 +7281,7 @@ static void render_core_option_row(jsm_core_option& opt, full_system* fsys,
             if (live && opt.consumer == COC_core && is_live_opt && fsys && fsys->sys)
                 fsys->sys->option_changed(opt.key, opt.value);
             if (live && fsys && is_live_opt &&
-                (std::strcmp(opt.key, "audio_endpoint") == 0 ||
-                 std::strcmp(opt.key, "headphones_spatial") == 0 ||
-                 std::strcmp(opt.key, "speakers_layout") == 0 ||
-                 std::strcmp(opt.key, "head_tracking") == 0))
+                (xbox_audio_route_key(opt.key) || std::strcmp(opt.key, "head_tracking") == 0))
                 fsys->apply_live_xbox_audio(settings);
         }
     }
@@ -9718,10 +9719,10 @@ void imgui_emusyne_app::render_settings_page_audio()
                 if (!xbox_live && opt.runtime_only) continue;
                 if (!is_xbox_audio_managed_option(opt)) continue;
                 if (!xbox_audio_option_visible(opt.key, settings, xbox_ck)) continue;
-                const std::string_view cat = opt.description ? opt.description->category : std::string_view{};
-                const float indent = (cat == "Advanced") ? ImGui::GetTreeNodeToLabelSpacing() : 0.0f;
+                const bool advanced = is_xbox_audio_advanced_key(opt.key);
+                const float indent = advanced ? ImGui::GetTreeNodeToLabelSpacing() : 0.0f;
                 widest_label = std::max(widest_label, indent + ImGui::CalcTextSize(opt.label).x);
-                if (cat == "Advanced") adv_audio_opts.push_back(&opt);
+                if (advanced) adv_audio_opts.push_back(&opt);
                 else main_audio_opts.push_back(&opt);
             }
         }
@@ -9823,7 +9824,8 @@ void imgui_emusyne_app::render_settings_page_audio()
         ImGui::SeparatorText(astr.xbox_audio_section);
 
         for (jsm_core_option *opt : main_audio_opts) {
-            const bool is_sub_control = std::strcmp(opt->key, "audio_endpoint") != 0 &&
+            const bool is_sub_control = std::strcmp(opt->key, "surround_51") != 0 &&
+                                        std::strcmp(opt->key, "audio_endpoint") != 0 &&
                                         std::strcmp(opt->key, "xbox_dsp_emulation") != 0;
             const bool fade = is_sub_control && audio_route_alpha < 0.999f;
             if (fade) {
@@ -9836,25 +9838,36 @@ void imgui_emusyne_app::render_settings_page_audio()
             }
         }
 
-        if (!route.eeprom_stereo) {
+        // Why the route is not what the settings above say, and when a change is heard.
+        std::vector<const char *> notes;
+        if (route.advanced_override) {
+            notes.push_back(astr.override_note);
+        } else if (route.os_fallback) {
+#if defined(_WIN32)
+            notes.push_back("Note: Windows Sonic / Dolby Atmos is off for this output \xe2\x80\x94 using Symphony's.");
+#else
+            notes.push_back("Note: the operating system's spatial audio is unavailable \xe2\x80\x94 using Symphony's.");
+#endif
+        }
+        if (route.advanced_override && route.endpoint == xbox_audio_route::endpoint_kind::headphones) {
             const i32 hp_opt = xbox_audio_option_val(settings, xbox_ck, fsys, "headphones_spatial", 0);
-            const i32 spk_opt = xbox_audio_option_val(settings, xbox_ck, fsys, "speakers_layout", 0);
-            const char *fallback_note = nullptr;
-            if (route.endpoint == xbox_audio_route::endpoint_kind::headphones) {
-                if (hp_opt == 3 && !route.discrete_51_available) {
-                    fallback_note = "Note: Discrete 5.1 is unavailable on the active output \xe2\x80\x94 using Built-in Binaural.";
-                } else if (hp_opt == 2 && !route.os_spatial_available) {
-                    fallback_note = "Note: OS Spatial Audio is off in system settings \xe2\x80\x94 using Built-in Binaural.";
-                }
-            } else if (spk_opt == 2 && !route.speakers_51_available) {
-                fallback_note = "Note: 5.1 Surround is unavailable on the active output \xe2\x80\x94 using Stereo (2.0, the 5.1 folded down).";
-            }
-            if (fallback_note) {
-                ImGui::Spacing();
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.72f, 0.30f, 1.0f));
-                ImGui::TextWrapped("%s", fallback_note);
-                ImGui::PopStyleColor();
-            }
+            if (hp_opt == 3 && !route.discrete_51_available)
+                notes.push_back("Note: Discrete 5.1 is unavailable on the active output \xe2\x80\x94 using Built-in Binaural.");
+            else if (hp_opt == 2 && !route.os_spatial_available)
+                notes.push_back("Note: OS Spatial Audio is off in system settings \xe2\x80\x94 using Built-in Binaural.");
+        } else if (route.advanced_override && !route.sensaura_xtc &&
+                   xbox_audio_option_val(settings, xbox_ck, fsys, "speakers_layout", 0) == 2 &&
+                   !route.speakers_51_available) {
+            notes.push_back("Note: 5.1 Surround is unavailable on the active output \xe2\x80\x94 using Stereo (2.0, the 5.1 folded down).");
+        }
+        if (xbox_live && fsys->active_audio_ring_channels &&
+            route.ring_channels != fsys->active_audio_ring_channels)
+            notes.push_back(astr.restart_note);
+        for (const char *note : notes) {
+            ImGui::Spacing();
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.72f, 0.30f, 1.0f));
+            ImGui::TextWrapped("%s", note);
+            ImGui::PopStyleColor();
         }
 
         if (!adv_audio_opts.empty()) {
@@ -15443,6 +15456,68 @@ void imgui_emusyne_app::render_xbox_disk_choice()
     ImGui::EndPopup();
 }
 
+bool imgui_emusyne_app::surround_question_due() const
+{
+    const char *ck = AppSettings::sys_to_core_key(jsm::systems::XBOX);
+    if (!ck || benchmark_mode || replaying.load(std::memory_order_relaxed) || surround_question_open) return false;
+    return !settings.get_core_option(ck, "surround_51_asked", 0) && !xbox_audio_option_set(settings, ck, "surround_51");
+}
+
+void imgui_emusyne_app::answer_surround_question(int answer)
+{
+    surround_question_open = false;
+    const char *ck = AppSettings::sys_to_core_key(jsm::systems::XBOX);
+    if (!ck) return;
+    settings.set_core_option(ck, "surround_51_asked", 1);
+    if (answer >= 0) settings.set_core_option(ck, "surround_51", answer);
+    // The game is loaded and not yet on: its console settings and the ring's channels follow the answer.
+    if (fsys && fsys->sys && fsys->sys->kind == jsm::systems::XBOX && fsys->machine && fsys->machine->devices &&
+        fsys->machine->devices->power_state() == SPS_off &&
+        resolve_xbox_audio_route(settings, ck).ring_channels != fsys->active_audio_ring_channels) {
+        fsys->apply_core_options(settings, ck);
+        fsys->restart_audio(settings);
+    }
+    do_play();
+}
+
+void imgui_emusyne_app::render_surround_question()
+{
+    if (console.active) {
+        console.render_surround_question(*this);
+        return;
+    }
+    if (!surround_question_open) return;
+    const audio_ui_strings &astr = get_audio_ui_strings();
+    ImGui::OpenPopup(astr.surround_question_title);
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    bool keep_open = true;
+    const bool shown = ImGui::BeginPopupModal(astr.surround_question_title, &keep_open,
+                                              ImGuiWindowFlags_AlwaysAutoResize);
+    // Closed or Esc: the default stays, and the question is not asked again.
+    if (!keep_open || (shown && ImGui::IsKeyPressed(ImGuiKey_Escape, false))) {
+        if (shown) {
+            ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+        answer_surround_question(-1);
+        return;
+    }
+    if (!shown) return;
+    const float width = ImGui::GetFontSize() * 30.0f;
+    ImGui::PushTextWrapPos(width);
+    ImGui::TextUnformatted(astr.surround_question_text);
+    ImGui::PopTextWrapPos();
+    ImGui::Spacing();
+    if (ImGui::RadioButton(astr.surround_question_yes, surround_question_yes)) surround_question_yes = true;
+    if (ImGui::RadioButton(astr.surround_question_no, !surround_question_yes)) surround_question_yes = false;
+    ImGui::Spacing();
+    const bool ok = ImGui::Button("OK", ImVec2(120, 0));
+    ImGui::SetItemDefaultFocus();
+    if (ok) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+    if (ok) answer_surround_question(surround_question_yes ? 1 : 0);
+}
+
 void imgui_emusyne_app::do_play()
 {
     if (!fsys || !fsys->machine || !fsys->machine->devices) return;
@@ -15460,6 +15535,15 @@ void imgui_emusyne_app::do_play()
         return;
     }
     if (fsys->machine->devices->power_state() == SPS_off) {
+#if EMUSYNE_HAS_CORE(xbox)
+        if (which == jsm::systems::XBOX && surround_question_due()) {
+            const char *ck = AppSettings::sys_to_core_key(jsm::systems::XBOX);
+            surround_question_yes = implied_option_default(settings, ck, jsm::systems::XBOX, "surround_51",
+                                                           core_option_default(jsm::systems::XBOX, "surround_51", 1)) != 0;
+            surround_question_open = true;
+            return;
+        }
+#endif
         if (fsys->machine_bundle_id.empty() && fsys->construction_request.mode) {
             const hardware_catalog &catalog = get_hardware_catalog();
             for (const resource_reference_description &reference : fsys->construction_request.mode->launch_resources) {
@@ -15814,12 +15898,6 @@ void imgui_emusyne_app::render_first_run_screen()
             settings.set_saves_dir(settings.portable_saves_dir().c_str());
         if (choosing_systems) settings.set_systems_enabled(choice_systems(first_run_system_choice));
         apply_compatibility_settings(settings);
-        if (first_run_audio_endpoint != 0) {
-            if (const char *xbox_ck = AppSettings::sys_to_core_key(jsm::systems::XBOX)) {
-                settings.set_core_option(xbox_ck, "audio_endpoint", first_run_audio_endpoint);
-                sync_xbox_audio_option_change(settings, xbox_ck, "audio_endpoint", first_run_audio_endpoint);
-            }
-        }
         needs_first_run = false;
         console_log::open(settings.ini_folder_path());
         // The Full GUI chosen with it, kept in the new profile (--console or --desktop still decides this launch).
@@ -15901,34 +15979,6 @@ void imgui_emusyne_app::render_first_run_screen()
         if (!any_system) ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "Choose at least one system.");
     }
     if (choosing_systems) ImGui::Spacing();
-    const bool show_first_run_audio = xbox_choice || is_xbox_audio_core_available(settings);
-    if (show_first_run_audio) {
-        const audio_ui_strings &astr = get_audio_ui_strings();
-        const char *ep_labels[3] = {
-            astr.first_run_endpoint_auto,
-            astr.first_run_endpoint_headphones,
-            astr.first_run_endpoint_speakers,
-        };
-        const int ep = std::clamp(first_run_audio_endpoint, 0, 2);
-        char pill_label[64];
-        std::snprintf(pill_label, sizeof(pill_label), "%s %s##first_run_audio",
-                      astr.first_run_audio_prefix, ep_labels[ep]);
-        ImGui::AlignTextToFramePadding();
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 12.0f);
-        if (ImGui::SmallButton(pill_label)) {
-            first_run_audio_endpoint = (first_run_audio_endpoint + 1) % 3;
-        }
-        ImGui::PopStyleVar();
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("%s", gp::any() ? astr.first_run_hint_gamepad : astr.first_run_hint_mouse);
-        }
-        ImGui::SameLine();
-        ImGui::TextDisabled("%s", gp::any() ? "(View/Tab)" : "(Tab)");
-        ImGui::Spacing();
-        if (!ImGui::IsAnyItemActive() && ImGui::IsKeyPressed(ImGuiKey_Tab, false)) {
-            first_run_audio_endpoint = (first_run_audio_endpoint + 1) % 3;
-        }
-    }
     ImGui::TextWrapped("Choose where to keep your settings and data:");
     ImGui::Spacing(); ImGui::Spacing();
     section("Installed", "Per-user system directory.", settings.installed_ini_path(),
@@ -15945,15 +15995,8 @@ void imgui_emusyne_app::render_first_run_screen()
     // the D-pad moves down into the list chosen from, where RB turns one on or off and LB all of them.
     if (gp::any()) {
         ImGui::SameLine();
-        if (console.available) {
-            ImGui::TextDisabled("%s", show_first_run_audio
-                                          ? "Controller: A Installed, X Portable, Y Full GUI, View Audio, B Quit"
-                                          : "Controller: A Installed, X Portable, Y Full GUI, B Quit");
-        } else {
-            ImGui::TextDisabled("%s", show_first_run_audio
-                                          ? "Controller: A Installed, X Portable, View Audio, B Quit"
-                                          : "Controller: A Installed, X Portable, B Quit");
-        }
+        ImGui::TextDisabled(console.available ? "Controller: A Installed, X Portable, Y Full GUI, B Quit"
+                                              : "Controller: A Installed, X Portable, B Quit");
         if (choosing_systems)
             ImGui::TextDisabled(first_run_system_choice == 2
                                     ? "Systems: the D-pad moves and picks, RB turns one on or off, LB all or none"
@@ -15990,8 +16033,6 @@ void imgui_emusyne_app::render_first_run_screen()
             any_system = any_system_on();
         }
         if (console.available && gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_NORTH)) first_run_full_gui = !first_run_full_gui;
-        if (show_first_run_audio && gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_BACK))
-            first_run_audio_endpoint = (first_run_audio_endpoint + 1) % 3;
         if (any_system && gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_SOUTH)) choose(AppSettings::ProfileMode::Installed);
         else if (any_system && gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_WEST)) choose(AppSettings::ProfileMode::Portable);
         else if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_EAST)) done = true;
@@ -16744,7 +16785,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // The menu hotkey (Esc): the console interface's menu over the game; the full GUI's fullscreen left. Not
         // while the console's menu, one of its panels or a dialog takes Esc itself (its back or cancel).
         if (!suppress_kbd_hotkeys && !esc_released_mouse && !console.in_menu() && !show_bios_warning &&
-            !show_load_error && !xbox_disk_choice.open &&
+            !show_load_error && !start_question_open() &&
             !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) &&
             settings.get_hotkey("console_menu").was_pressed()) {
             if (console.active) console.open_menu();
@@ -17048,7 +17089,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // A question before the game starts (its hard disk, its BIOS) is asked in the window it was launched
         // from: full screen once it is answered.
         static bool fs_applied = false;
-        const bool asking = xbox_disk_choice.open || show_bios_warning;
+        const bool asking = start_question_open() || show_bios_warning;
         if (fullscreen_mode != fs_applied && !(fullscreen_mode && asking)) {
             if (device && device->window) SDL_SetWindowFullscreen(device->window, fullscreen_mode);
             if (!fullscreen_mode) SDL_ShowCursor(); // never leave the cursor hidden after exiting fullscreen
@@ -17090,7 +17131,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 perf_overlay(console.menu_strip_height()); // below the strip that opens the menu while it shows
                 // A controller's interface: the cursor only while a menu or panel is open and the mouse has just moved,
                 // or the strip that opens the menu shows.
-                const bool panel = console.in_menu() || show_bios_warning || show_load_error || xbox_disk_choice.open;
+                const bool panel = console.in_menu() || show_bios_warning || show_load_error || start_question_open();
                 if ((panel && now - last_move < 2.5) || console.menu_strip_height() > 0.0f) SDL_ShowCursor();
                 else hide_cursor();
                 end_frame_ui();
@@ -17357,6 +17398,7 @@ void imgui_emusyne_app::end_frame_ui()
         do_power_off();
     render_bios_warning();
     render_xbox_disk_choice();
+    render_surround_question();
     render_load_error();
     render_machine_stopped();
 
