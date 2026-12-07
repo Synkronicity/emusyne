@@ -2,6 +2,7 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdio>
 
 #include <memory>
 #include <vector>
@@ -101,6 +102,14 @@ struct core {
     bool lock_free(u32 index, bool writing, u32 &value);
     [[nodiscard]] bool held() const { return waiting; }
     [[nodiscard]] bool idle() const { return (rptr == wptr && !ib_held && !run_owed && !posted.load(std::memory_order_acquire)) || halted(); }
+    // Its state in a line, for a run that ends stuck (read without the lock: a debug view).
+    void describe(char *out, size_t size) const {
+        std::snprintf(out, size,
+                      "ring base %08x rptr %x wptr %x%s%s posted %d (%x) owed %d held %d halted %d; CPU interrupts %08x (enabled %08x)",
+                      rb_base, rptr, wptr, ib_held ? " in an indirect buffer" : "", idle() ? " idle" : "",
+                      static_cast<int>(posted.load()), posted_wptr.load(), static_cast<int>(run_owed), static_cast<int>(waiting),
+                      static_cast<int>(halted()), cpu_int_status.load(), cpu_int_cntl);
+    }
 
 private:
     // The ring: CP_RB_BASE, CP_RB_CNTL, CP_RB_RPTR_ADDR; the pointers in dwords.

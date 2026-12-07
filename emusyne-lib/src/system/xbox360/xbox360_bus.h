@@ -515,8 +515,20 @@ struct core final : jsm_system {
         u32 frames{}, shown{};
     };
     std::array<audio_peak, 2> audio_stats{};
-    // The audio controller's interrupt line, raised through routing slot 12 on a rising edge.
-    void audio_interrupt();
+    // XBOX360_AUDIO_EVENTS=n: the controller's last n events kept (under its lock) and printed where
+    // the run stops: the guest's register accesses (but the engines' positions read), the status its
+    // playing set, and what the interrupt line did then.
+    struct audio_event {
+        u64 at{};
+        u32 control[2]{}, position[2]{};
+        u32 value{}, pending{};
+        u8 kind{}, offset{}, thread{}, line{}, priority{};
+    };
+    std::vector<audio_event> audio_events;
+    u64 audio_event_count{};
+    void audio_note(char kind, u32 offset, u32 value, bool raised);
+    // The audio controller's interrupt line, through routing slot 12 (pci_line): true where raised.
+    bool audio_interrupt();
     BAR::block xma{BAR::xma()};
     // The XMA decoder's contexts (xbox360_xma.h): kicked running (+0x140, ten words, a bit each),
     // stopped by a lock (+0x240) or clear (+0x280), served each millisecond.
@@ -775,6 +787,12 @@ private:
     bool graphics_interrupt(char *why, size_t why_size);
     // A device's interrupt through the PCI bridge's routing slot `slot`.
     void pci_interrupt(u32 slot);
+    // A device's interrupt line through routing slot `slot`, level-sensitive: raised as it rises, and
+    // while it stays high raised again once its vector is neither pending nor in service at its
+    // threads (IIC::core::reassert). `was` the line as last seen. True where raised.
+    bool pci_line(u32 slot, bool level, bool &was);
+    // How many times each slot's line was raised again while high (printed where the run stops).
+    std::array<u64, 16> pci_reasserted{};
     PPC::core *stopped_thread();
     bool io_read(u32 io, u32 size, u64 &value);
     bool io_write(u32 io, u32 size, u64 value);

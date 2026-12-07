@@ -372,9 +372,7 @@ void core::ohci_frames() {
 }
 
 void core::ohci_interrupt(u32 which) {
-    const bool level = ohci[which].irq();
-    if (level && !ohci_irq[which]) pci_interrupt(which ? 6 : 4);
-    ohci_irq[which] = level;
+    pci_line(which ? 6 : 4, ohci[which].irq(), ohci_irq[which]);
 }
 
 // The audio engines read their descriptors from RAM (little-endian words), and hand on the frames
@@ -487,10 +485,20 @@ bool core::native_register(PPC::core &c, u64 ea, u32 size, bool store, PPC::jit:
     return false;
 }
 
-void core::audio_interrupt() {
-    const bool level = audio.irq();
-    if (level && !audio_irq) pci_interrupt(12);
-    audio_irq = level;
+bool core::audio_interrupt() { return pci_line(12, audio.irq(), audio_irq); }
+
+void core::audio_note(char kind, u32 offset, u32 value, bool raised) {
+    if (audio_events.empty()) return;
+    audio_event &e = audio_events[audio_event_count++ % audio_events.size()];
+    e.at = machine_cycles;
+    for (u32 i = 0; i < 2; ++i) e.control[i] = audio.engines[i].control, e.position[i] = audio.position(i);
+    e.value = value;
+    e.pending = IIC::pending(iic.blocks[4]);
+    e.priority = static_cast<u8>(IIC::priority(iic.blocks[4]));
+    e.kind = static_cast<u8>(kind);
+    e.offset = static_cast<u8>(offset);
+    e.thread = tls_cpu ? static_cast<u8>(tls_cpu->regs.pir) : 9;
+    e.line = static_cast<u8>((audio_irq ? 1 : 0) | (raised ? 2 : 0));
 }
 
 // An EHCI controller's registers (component/usb/ehci.h), little-endian, against machine time.
@@ -510,23 +518,47 @@ bool core::ehci_access(u32 which, u32 offset, u32 io, u32 size, bool writing, u6
 }
 
 void core::ehci_interrupt(u32 which) {
-    const bool level = ehci[which].irq();
-    if (level && !ehci_irq[which]) pci_interrupt(which ? 7 : 5);
-    ehci_irq[which] = level;
+    pci_line(which ? 7 : 5, ehci[which].irq(), ehci_irq[which]);
 }
 
 // A device's interrupt line rising, through the PCI bridge's routing slot (xbox360_bar_registers.cpp,
-// pci_bridge): if the slot is enabled, its vector becomes pending at its target threads. Level
-// sensitivity (a line still high after its end of interrupt asking again) and the bridge's +0xC mask
-// are not modelled: reported.
+// pci_bridge): if the slot is enabled, its vector becomes pending at its target threads. The bridge's
+// +0xC mask is not modelled: reported. Lines that stay high go through pci_line.
 void core::pci_interrupt(u32 slot) {
     u32 route{};
     if (!pci_bridge.peek(0x10 + slot * 4, route) || !(route & 0x800000u)) {
         report_unmodelled("xbox360 PCI bridge", "an interrupt through a routing slot not enabled: dropped (by slot)", slot);
         return;
     }
-    report_unmodelled("xbox360 PCI bridge", "interrupts are routed edge by edge: level sensitivity and the +0xC mask are not applied");
+    report_unmodelled("xbox360 PCI bridge", "the +0xC mask is not applied to interrupts");
     interrupt_wakes(iic.raise(static_cast<u8>((route & 0x3f) << 2), (route >> 8) & 0x3f));
+}
+
+// Level sensitivity. Taken edge by edge, a line one status bit kept high while another set lost that
+// one for good: BioShock Infinite's launch hung so in most runs, the kernel's audio interrupt clearing
+// one engine's status while the other's stayed set, the first engine finishing a descriptor before
+// the second was cleared, and the line never falling again (the driver then waited on the engine
+// for ever). A line still high asks again once its vector is neither pending nor in service at its
+// threads, as a level-sensitive line does after the end of its interrupt; how the bridge does it (a
+// message again at the end of interrupt, or a resample) has no source: reported.
+bool core::pci_line(u32 slot, bool level, bool &was) {
+    const bool rising = level && !was;
+    was = level;
+    if (rising) {
+        pci_interrupt(slot);
+        return true;
+    }
+    if (!level) return false;
+    u32 route{};
+    if (!pci_bridge.peek(0x10 + slot * 4, route) || !(route & 0x800000u)) return false;
+    const u32 targets = iic.reassert(static_cast<u8>((route & 0x3f) << 2), (route >> 8) & 0x3f);
+    if (!targets) return false;
+    report_unmodelled("xbox360 PCI bridge",
+                      "a line still high is raised again once its vector is neither pending nor in service at its threads (level "
+                      "sensitivity; the bridge's own mechanism has no source)");
+    ++pci_reasserted[slot];
+    interrupt_wakes(targets);
+    return true;
 }
 
 // An access to a modelled device behind a BAR: true when one took it, false with the machine stopped
@@ -603,7 +635,7 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
             smc.smi_raise = false;
             pci_interrupt(3);
         }
-        if (device == audio_bar) audio_interrupt();
+        if (device == audio_bar) audio_note('w', offset, reg, audio_interrupt());
         // A flash command's completion with its interrupt enabled: routing slot 13.
         if (sfcx.irq_raise) {
             sfcx.irq_raise = false;
@@ -632,6 +664,10 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
              : device == xma_bar ? xma.read(offset, reg, why, sizeof why)
                               : smc.read(offset, reg, why, sizeof why);
         if (ok) value = swap_lanes(reg, 4);
+        if (device == audio_bar) {
+            const bool raised = audio_interrupt();
+            if ((offset & 0xc) != 0x4) audio_note('r', offset, reg, raised);
+        }
     }
     if (device == audio_bar) audio_publish();
     if (!ok) cpu().stop("%s at I/O %08x: %s", writing ? "write" : "read", io, why);
@@ -895,8 +931,8 @@ u64 core::load_translated(u64 ea, u32 size, access a, const translation &t) {
     // The interrupt controller's registers: its own lock, not the machine's (a read wakes nobody).
     if (t.physical >= IIC::BASE && t.physical < IIC::BASE + IIC::END && !iic_machine_locked)
         if (u64 v{}; iic_access(t.physical, size, false, v)) return v;
-    // The audio controller's registers: its own lock (a read plays the engines up to now and raises
-    // nothing, as the locked path's does), not the machine's.
+    // The audio controller's registers: its own lock (a read plays the engines up to now, and the
+    // line follows), not the machine's.
     if (u32 io{}; size == 4 && !(t.physical & 3) && io_window(t.physical, 4, io)) {
         if (const u32 base = audio_io.load(std::memory_order_acquire); base && io - base < 0x20) {
             char why[8];
@@ -907,6 +943,9 @@ u64 core::load_translated(u64 ea, u32 size, access a, const translation &t) {
                 ok = audio.read(io - base, reg, std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire), audio_memory(),
                                 why, sizeof why);
                 audio_publish();
+                // The engines played on: a status they set raises the line now.
+                const bool raised = audio_interrupt();
+                if (ok && ((io - base) & 0xc) != 0x4) audio_note('r', io - base, reg, raised);
             }
             if (ok) return swap_lanes(reg, 4);
             // Refused: the locked path below stops the machine with its reason.

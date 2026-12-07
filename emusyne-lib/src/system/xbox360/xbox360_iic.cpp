@@ -29,6 +29,16 @@ u32 core::raise(u8 vector, u32 mask) {
     return raise_held(vector, mask);
 }
 
+u32 core::reassert(u8 vector, u32 mask) {
+    const held lock(*this);
+    const u32 bit = 1u << (vector >> 2);
+    for (u32 t = 0; t < THREADS; ++t)
+        if ((blocks[t].logical_id & mask) &&
+            ((pending(blocks[t]) & bit) || std::atomic_ref<u32>(blocks[t].in_service_count).load(std::memory_order_acquire)))
+            return 0;
+    return raise_held(vector, mask);
+}
+
 u32 core::raise_held(u8 vector, u32 mask) {
     u32 targets = 0;
     for (u32 t = 0; t < THREADS; ++t)

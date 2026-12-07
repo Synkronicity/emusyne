@@ -117,6 +117,10 @@ struct core {
     // a bit per thread.
     u32 raise(u8 vector, u32 mask);
     u32 raise_held(u8 vector, u32 mask); // with the controller's lock held
+    // A line still high: `vector` raised as by raise, unless it is still pending at one of those
+    // threads or one of them has an interrupt in service (the line asks again after the end of its
+    // interrupt, not while it is being taken). Returns the threads raised at, a bit each.
+    u32 reassert(u8 vector, u32 mask);
     // The highest vector pending for thread t above its task priority (an IPI from this round's
     // other threads not yet), or VECTOR_NONE.
     u8 deliverable(u32 t) const;

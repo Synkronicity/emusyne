@@ -215,6 +215,7 @@ void core::reset() {
         ohci[i].reset();
     }
     ohci_irq = {};
+    pci_reasserted = {};
     soc.reset();
     pci.reset();
     xenos_bridge.reset();
@@ -307,6 +308,7 @@ void core::reset() {
     mmu_trace = test_env("XBOX360_MMU_TRACE") != nullptr;
     sata_trace = test_env("XBOX360_SATA_TRACE") != nullptr;
     audio_trace = test_env("XBOX360_AUDIO_TRACE") != nullptr;
+    if (const char *n = test_env("XBOX360_AUDIO_EVENTS")) audio_events.assign(std::max(1, std::atoi(n)), audio_event{});
     watch_physical = watch_length = watch_printed = 0;
     if (const char *w = test_env("XBOX360_WATCH"); w && *w) {
         char *end = nullptr;
@@ -973,6 +975,99 @@ void core::free_stop() {
     std::fprintf(stderr, "[xbox360] free running stopped at %llu machine cycles (%llu kicks); the audio's milliseconds: %llu by idle threads, %llu by thread 0\n",
                  static_cast<unsigned long long>(machine_cycles), static_cast<unsigned long long>(free_kicks.load()),
                  static_cast<unsigned long long>(audio_by_pool.load()), static_cast<unsigned long long>(audio_by_thread0.load()));
+    {
+        char cp_state[400];
+        xenos_gpu.cp.describe(cp_state, sizeof cp_state);
+        std::fprintf(stderr, "[xbox360] the GPU's command processor: %s\n", cp_state);
+        for (u32 e = 0; e < 2; ++e) {
+            const AUDIO::engine &a = audio.engines[e];
+            std::fprintf(stderr, "[xbox360] audio engine %u: ring %08x control %08x index %u last valid %u remaining %u of %u%s, at %llu\n", e,
+                         a.list, a.control, a.index, a.last_valid, a.remaining, a.length, a.waiting ? " waiting" : "",
+                         static_cast<unsigned long long>(a.at));
+        }
+        for (u32 slot = 0; slot < pci_reasserted.size(); ++slot)
+            if (pci_reasserted[slot])
+                std::fprintf(stderr, "[xbox360] PCI routing slot %u's line raised again while high: %llu times\n", slot,
+                             static_cast<unsigned long long>(pci_reasserted[slot]));
+        // The audio controller's last events (XBOX360_AUDIO_EVENTS), oldest first.
+        const u64 n = audio_events.size(), from = audio_event_count > n ? audio_event_count - n : 0;
+        for (u64 i = from; i < audio_event_count; ++i) {
+            const audio_event &e = audio_events[i % n];
+            std::fprintf(stderr, "[xbox360 audio event] %llu t%u %c +%02x %08x: control %08x %08x position %08x %08x; line %s%s; thread 4 pending %08x priority %02x\n",
+                         static_cast<unsigned long long>(e.at), e.thread, e.kind, e.offset, e.value, e.control[0], e.control[1], e.position[0],
+                         e.position[1], e.line & 1 ? "high" : "low", e.line & 2 ? " (raised)" : "", e.pending, e.priority);
+        }
+    }
+    // XBOX360_END_DUMP=address:bytes[,...] (as thread 0 translates, a fetch where a read does not:
+    // code pages; *address: at the word there): each word and its disassembly, for reading a stuck
+    // driver's code and data.
+    if (const char *list = test_env("XBOX360_END_DUMP")) {
+        PPC::core *const was = tls_cpu;
+        tls_cpu = &threads[0];
+        const auto word_at = [&](u64 ea, u32 &op) {
+            translation tr = translate(ea, access::read);
+            if (tr.what != translation::kind::ram) tr = translate(ea, access::fetch);
+            if (tr.what != translation::kind::ram) return false;
+            const u8 *w = ram + tr.physical;
+            op = u32{w[0]} << 24 | u32{w[1]} << 16 | u32{w[2]} << 8 | w[3];
+            return true;
+        };
+        for (const char *p = list; *p;) {
+            const bool indirect = *p == '*';
+            char *end{};
+            u64 from = std::strtoull(p + indirect, &end, 0);
+            const u64 bytes = *end == ':' ? std::strtoull(end + 1, &end, 0) : 0x40;
+            if (u32 v{}; indirect) from = word_at(from, v) ? v : 0;
+            for (u64 ea = from & ~3ull; ea < from + bytes; ea += 4) {
+                u32 op{};
+                if (!word_at(ea, op)) {
+                    std::fprintf(stderr, "[xbox360 end] %08llx does not translate\n", static_cast<unsigned long long>(ea));
+                    break;
+                }
+                char text[80];
+                PPC::disassemble(op, ea, text, sizeof text);
+                std::fprintf(stderr, "[xbox360 end] %08llx %08x %s\n", static_cast<unsigned long long>(ea), op, text);
+            }
+            if (*end != ',') break;
+            p = end + 1;
+        }
+        tls_cpu = was;
+    }
+    // Each thread as the run left it, with its interrupt controller block: a run that ends stuck
+    // (every thread idle) shows whether an interrupt is still pending for one, and why it is not taken.
+    for (u32 t = 0; t < THREADS; ++t) {
+        const PPC::core &c = threads[t];
+        const IIC::thread_block &b = iic.blocks[t];
+        std::fprintf(stderr,
+                     "[xbox360] thread %u: pc %016llx lr %016llx msr %016llx (EE %d)%s%s; interrupts pending %08x fresh %08x, "
+                     "in service %u, task priority %llx, deliverable %02x\n",
+                     t, static_cast<unsigned long long>(c.regs.pc), static_cast<unsigned long long>(c.regs.lr),
+                     static_cast<unsigned long long>(c.regs.msr), (c.regs.msr & PPC::MSR_EE) ? 1 : 0, c.suspended ? " suspended" : "",
+                     idle_top_of(c.regs.pc) ? " in the idle loop" : "", b.pending, b.fresh, b.in_service_count,
+                     static_cast<unsigned long long>(IIC::priority(b)), iic.deliverable(t));
+        // One that is not idle: its code about pc and lr, and its stack's back chain.
+        if (!idle_top_of(c.regs.pc) && !c.suspended) {
+            PPC::core *const was = tls_cpu;
+            tls_cpu = &threads[t];
+            for (const u64 at : {c.regs.pc, c.regs.lr}) {
+                for (u64 ea = (at & ~3ull) - 0xc0; ea < (at & ~3ull) + 0x80; ea += 4) {
+                    const translation tr = translate(ea, access::fetch);
+                    if (tr.what != translation::kind::ram) break;
+                    const u8 *w = ram + tr.physical;
+                    const u32 op = u32{w[0]} << 24 | u32{w[1]} << 16 | u32{w[2]} << 8 | w[3];
+                    char text[80];
+                    PPC::disassemble(op, ea, text, sizeof text);
+                    std::fprintf(stderr, "[xbox360]   %s%08llx %08x %s\n", ea == at ? ">" : " ", static_cast<unsigned long long>(ea), op, text);
+                }
+                std::fprintf(stderr, "[xbox360]   --\n");
+            }
+            std::fprintf(stderr, "[xbox360]   r3 %llx r4 %llx r5 %llx r31 %llx; back chain:\n", static_cast<unsigned long long>(c.regs.gpr[3]),
+                         static_cast<unsigned long long>(c.regs.gpr[4]), static_cast<unsigned long long>(c.regs.gpr[5]),
+                         static_cast<unsigned long long>(c.regs.gpr[31]));
+            print_back_chain(c.regs.gpr[1]);
+            tls_cpu = was;
+        }
+    }
     if (machine_lock::profile) {
         std::vector<machine_lock::hold> top;
         for (const auto &h : machine_lock::holds)
@@ -1664,9 +1759,11 @@ void core::audio_service(u64 now) {
         if (u32 contexts; xma.peek(0x0, contexts)) xmad.service(ram, RAM_SIZE, contexts, now);
     }
     const audio_guard held(*this);
+    const u32 before[2] = {audio.engines[0].control, audio.engines[1].control};
     audio.advance(now, audio_memory());
     audio_publish();
-    audio_interrupt();
+    const bool raised = audio_interrupt();
+    if (raised || before[0] != audio.engines[0].control || before[1] != audio.engines[1].control) audio_note('p', 0, 0, raised);
 }
 
 // Free running, the timeline's millisecond: the audio owed up to `now`, a job queued where none is.
