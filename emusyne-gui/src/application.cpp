@@ -7110,23 +7110,41 @@ bool frontend_capability_available(
 }
 
 static void render_core_option_row(jsm_core_option& opt, full_system* fsys,
-    AppSettings& settings, const char* ck, bool live, bool fragment_stores_atomics)
+    AppSettings& settings, const char* ck, bool live, bool fragment_stores_atomics,
+    float label_col_x = 0.0f)
 {
     if (!live && opt.runtime_only) return;
     ImGui::PushID(opt.key);
     bool available = !opt.description || frontend_capability_available(
         opt.description->required_capability_id, settings, fragment_stores_atomics);
     if (!available) ImGui::BeginDisabled();
+    const ImGuiHoveredFlags hover_flags = available
+        ? ImGuiHoveredFlags_None
+        : ImGuiHoveredFlags_AllowWhenDisabled;
+    const float ui_scale = std::max(0.75f, ImGui::GetFontSize() / 16.0f);
+    bool label_hovered = false;
+    auto emit_left_label = [&]() {
+        if (label_col_x > 0.0f) {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(opt.label);
+            label_hovered = ImGui::IsItemHovered(hover_flags);
+            ImGui::SameLine(label_col_x);
+        }
+    };
     bool combo_open = false;
     if (opt.kind == jsm_core_option::OPTION_BUTTON) {
+        if (label_col_x > 0.0f) {
+            ImGui::SetCursorPosX(label_col_x);
+        }
         if (ImGui::Button(opt.label)) {
             opt.value++; // latch; never persisted (runtime_only)
             if (live && opt.consumer == COC_core && fsys && fsys->sys)
                 fsys->sys->option_changed(opt.key, opt.value);
         }
     } else if (opt.kind == jsm_core_option::OPTION_BOOL) {
+        emit_left_label();
         bool val = (opt.value != 0);
-        if (ImGui::Checkbox(opt.label, &val)) {
+        if (ImGui::Checkbox(label_col_x > 0.0f ? "##opt_val" : opt.label, &val)) {
             opt.value = val ? 1 : 0;
             const u32 active_ch = live && fsys ? fsys->active_audio_ring_channels : 0;
             if (!opt.runtime_only) {
@@ -7140,7 +7158,10 @@ static void render_core_option_row(jsm_core_option& opt, full_system* fsys,
                 fsys->sys->option_changed(opt.key, opt.value);
         }
     } else if (opt.kind == jsm_core_option::OPTION_STRING) {
-        float input_w = ImGui::GetContentRegionAvail().x * 0.5f;
+        emit_left_label();
+        float input_w = label_col_x > 0.0f
+            ? std::min(220.0f * ui_scale, std::max(100.0f, ImGui::GetContentRegionAvail().x))
+            : ImGui::GetContentRegionAvail().x * 0.5f;
         ImGui::SetNextItemWidth(input_w > 80.0f ? input_w : 80.0f);
 
         struct TabCBData { std::string dir; };
@@ -7175,7 +7196,7 @@ static void render_core_option_row(jsm_core_option& opt, full_system* fsys,
             return 0;
         };
 
-        ImGui::InputText(opt.label, opt.str_value, sizeof(opt.str_value),
+        ImGui::InputText(label_col_x > 0.0f ? "##opt_val" : opt.label, opt.str_value, sizeof(opt.str_value),
                          ImGuiInputTextFlags_CallbackCompletion, tab_cb, &cb_data);
         if (ImGui::IsItemDeactivatedAfterEdit()) {
             if (!opt.runtime_only) settings.set_core_option_str(ck, opt.key, opt.str_value);
@@ -7183,9 +7204,12 @@ static void render_core_option_row(jsm_core_option& opt, full_system* fsys,
                 fsys->apply_core_options(settings, ck);
         }
     } else { // OPTION_ENUM
+        emit_left_label();
         int idx = opt.choice_index();
         const char *preview = (idx >= 0 && idx < opt.num_choices) ? opt.choices[idx].label : "";
-        float combo_w = ImGui::GetContentRegionAvail().x * 0.5f;
+        float combo_w = label_col_x > 0.0f
+            ? std::min(220.0f * ui_scale, std::max(100.0f, ImGui::GetContentRegionAvail().x))
+            : ImGui::GetContentRegionAvail().x * 0.5f;
         ImGui::SetNextItemWidth(combo_w > 80.0f ? combo_w : 80.0f);
         const bool is_hp_spatial = std::strcmp(opt.key, "headphones_spatial") == 0;
         std::optional<xbox_audio_route> cached_route;
@@ -7196,7 +7220,7 @@ static void render_core_option_row(jsm_core_option& opt, full_system* fsys,
             return opt.choices[ci].value != 2 || cached_route->os_spatial_available;
         };
         bool changed = false;
-        if (ImGui::BeginCombo(opt.label, preview)) {
+        if (ImGui::BeginCombo(label_col_x > 0.0f ? "##opt_val" : opt.label, preview)) {
             combo_open = true;
             for (int ci = 0; ci < opt.num_choices; ci++) {
                 const bool item_avail = choice_available(ci);
@@ -7241,7 +7265,7 @@ static void render_core_option_row(jsm_core_option& opt, full_system* fsys,
         }
     }
     if (!available) ImGui::EndDisabled();
-    if (!combo_open && ImGui::IsItemHovered(available ? ImGuiHoveredFlags_None : ImGuiHoveredFlags_AllowWhenDisabled)) {
+    if (!combo_open && (label_hovered || ImGui::IsItemHovered(hover_flags))) {
         const u32 active_ch = live && fsys ? fsys->active_audio_ring_channels : 0;
         const bool requires_restart = opt.construct_only ||
             !xbox_audio_option_live(opt.key, settings, ck, active_ch);
@@ -9629,6 +9653,42 @@ void imgui_emusyne_app::render_settings_page_audio()
     const char *xbox_ck = AppSettings::sys_to_core_key(jsm::systems::XBOX);
     const bool has_xbox = is_xbox_audio_core_available(settings) && xbox_ck != nullptr;
     const bool xbox_live = (fsys && fsys->sys && fsys->sys->kind == jsm::systems::XBOX);
+    const float ui_scale = std::max(0.75f, ImGui::GetFontSize() / 16.0f);
+
+    std::vector<jsm_core_option> opt_buf;
+    std::vector<jsm_core_option> *opts_ptr = nullptr;
+    std::vector<jsm_core_option *> main_audio_opts;
+    std::vector<jsm_core_option *> adv_audio_opts;
+    float widest_label = std::max(ImGui::CalcTextSize(astr.output_sample_rate).x,
+                                  ImGui::CalcTextSize(astr.startup_ramp).x);
+
+    if (has_xbox) {
+        if (xbox_live) {
+            opts_ptr = &fsys->sys->options;
+        } else {
+            populate_core_options(jsm::systems::XBOX, opt_buf);
+            for (jsm_core_option &opt : opt_buf) {
+                opt.value = settings.get_core_option(
+                    xbox_ck, opt.key,
+                    implied_option_default(settings, xbox_ck, jsm::systems::XBOX, opt.key, opt.value));
+            }
+            opts_ptr = &opt_buf;
+        }
+        if (opts_ptr) {
+            for (jsm_core_option &opt : *opts_ptr) {
+                if (!xbox_live && opt.runtime_only) continue;
+                if (!is_xbox_audio_managed_option(opt)) continue;
+                if (!xbox_audio_option_visible(opt.key, settings, xbox_ck)) continue;
+                const std::string_view cat = opt.description ? opt.description->category : std::string_view{};
+                const float indent = (cat == "Advanced") ? ImGui::GetTreeNodeToLabelSpacing() : 0.0f;
+                widest_label = std::max(widest_label, indent + ImGui::CalcTextSize(opt.label).x);
+                if (cat == "Advanced") adv_audio_opts.push_back(&opt);
+                else main_audio_opts.push_back(&opt);
+            }
+        }
+    }
+
+    const float col_x = std::max(180.0f * ui_scale, widest_label + ImGui::GetStyle().ItemSpacing.x * 2.0f);
 
     ImGui::Spacing();
 
@@ -9648,7 +9708,12 @@ void imgui_emusyne_app::render_settings_page_audio()
             }
             const bool active = (active_preset == i);
             if (active) {
-                ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.40f, 0.70f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.20f, 0.46f, 0.78f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.14f, 0.35f, 0.62f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.96f, 0.98f, 1.0f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.42f, 0.70f, 0.98f, 1.0f));
+                ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
             }
             if (ImGui::Button(astr.preset_names[ui])) {
                 const audio_preset_result res = apply_xbox_audio_preset(settings, fsys, i);
@@ -9658,7 +9723,8 @@ void imgui_emusyne_app::render_settings_page_audio()
                 }
             }
             if (active) {
-                ImGui::PopStyleColor();
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor(5);
             }
             prev_right = ImGui::GetItemRectMax().x;
             if (ImGui::IsItemHovered() && ImGui::BeginTooltip()) {
@@ -9707,53 +9773,27 @@ void imgui_emusyne_app::render_settings_page_audio()
         const u32 sig = audio_route_signature(route);
         step_audio_route_alpha(sig, audio_route_sig_seen, audio_route_alpha, ImGui::GetIO().DeltaTime);
 
-        const float scale = std::max(0.75f, ImGui::GetFontSize() / 16.0f);
-        const float diag_w = std::max(240.0f * scale, ImGui::GetContentRegionAvail().x);
-        const float diag_h = audio_signal_path_height(scale);
+        const float diag_w = std::max(240.0f * ui_scale, ImGui::GetContentRegionAvail().x);
+        const float diag_h = audio_signal_path_height(ui_scale);
         const ImVec2 diag_origin = ImGui::GetCursorScreenPos();
         ImGui::Dummy(ImVec2(diag_w, diag_h));
         draw_audio_signal_path(ImGui::GetWindowDrawList(), diag_origin, diag_w, route,
-                               {false, audio_route_alpha, scale});
+                               {false, audio_route_alpha, ui_scale});
 
         ImGui::Spacing();
         ImGui::SeparatorText(astr.xbox_audio_section);
 
-        std::vector<jsm_core_option> opt_buf;
-        std::vector<jsm_core_option> *opts_ptr = nullptr;
-        if (xbox_live) {
-            opts_ptr = &fsys->sys->options;
-        } else {
-            populate_core_options(jsm::systems::XBOX, opt_buf);
-            for (jsm_core_option &opt : opt_buf) {
-                opt.value = settings.get_core_option(
-                    xbox_ck, opt.key,
-                    implied_option_default(settings, xbox_ck, jsm::systems::XBOX, opt.key, opt.value));
+        for (jsm_core_option *opt : main_audio_opts) {
+            const bool is_sub_control = std::strcmp(opt->key, "audio_endpoint") != 0 &&
+                                        std::strcmp(opt->key, "xbox_dsp_emulation") != 0;
+            const bool fade = is_sub_control && audio_route_alpha < 0.999f;
+            if (fade) {
+                ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * audio_route_alpha);
             }
-            opts_ptr = &opt_buf;
-        }
-
-        std::vector<jsm_core_option *> adv_audio_opts;
-        if (opts_ptr) {
-            for (jsm_core_option &opt : *opts_ptr) {
-                if (!xbox_live && opt.runtime_only) continue;
-                if (!is_xbox_audio_managed_option(opt)) continue;
-                if (!xbox_audio_option_visible(opt.key, settings, xbox_ck)) continue;
-                const std::string_view cat = opt.description ? opt.description->category : std::string_view{};
-                if (cat == "Advanced") {
-                    adv_audio_opts.push_back(&opt);
-                    continue;
-                }
-                const bool is_sub_control = std::strcmp(opt.key, "audio_endpoint") != 0 &&
-                                            std::strcmp(opt.key, "xbox_dsp_emulation") != 0;
-                const bool fade = is_sub_control && audio_route_alpha < 0.999f;
-                if (fade) {
-                    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * audio_route_alpha);
-                }
-                render_core_option_row(opt, xbox_live ? fsys : nullptr, settings, xbox_ck,
-                                       xbox_live, device && device->frag_stores_atomics);
-                if (fade) {
-                    ImGui::PopStyleVar();
-                }
+            render_core_option_row(*opt, xbox_live ? fsys : nullptr, settings, xbox_ck,
+                                   xbox_live, device && device->frag_stores_atomics, col_x);
+            if (fade) {
+                ImGui::PopStyleVar();
             }
         }
 
@@ -9762,7 +9802,7 @@ void imgui_emusyne_app::render_settings_page_audio()
             if (ImGui::TreeNode(astr.advanced_section)) {
                 for (jsm_core_option *opt : adv_audio_opts) {
                     render_core_option_row(*opt, xbox_live ? fsys : nullptr, settings, xbox_ck,
-                                           xbox_live, device && device->frag_stores_atomics);
+                                           xbox_live, device && device->frag_stores_atomics, col_x);
                     if (opt->description && !opt->description->help.empty()) {
                         ImGui::PushTextWrapPos(0.0f);
                         ImGui::TextDisabled("%.*s", static_cast<int>(opt->description->help.size()),
@@ -9779,19 +9819,15 @@ void imgui_emusyne_app::render_settings_page_audio()
 
     ImGui::SeparatorText(astr.host_output_section);
     {
-        const float min_col = 180.0f * std::max(0.75f, ImGui::GetFontSize() / 16.0f);
-        const float label_w = std::max(ImGui::CalcTextSize(astr.output_sample_rate).x,
-                                       ImGui::CalcTextSize(astr.startup_ramp).x);
-        const float col_x = std::max(min_col, label_w + ImGui::GetStyle().ItemSpacing.x * 2.0f);
-
+        const float combo_w = std::min(220.0f * ui_scale, std::max(100.0f, ImGui::GetContentRegionAvail().x));
         const std::vector<u32> &rates = host_audio_rates(fsys);
         const u32 cur_rate = settings.get_audio_output_rate();
 
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(astr.output_sample_rate);
+        const bool rate_label_hovered = ImGui::IsItemHovered();
         ImGui::SameLine(col_x);
-        ImGui::SetNextItemWidth(std::min(160.0f * std::max(0.75f, ImGui::GetFontSize() / 16.0f),
-                                         std::max(100.0f, ImGui::GetContentRegionAvail().x)));
+        ImGui::SetNextItemWidth(combo_w);
 
         char preview[32];
         if (cur_rate == 0)
@@ -9815,7 +9851,7 @@ void imgui_emusyne_app::render_settings_page_audio()
             }
             ImGui::EndCombo();
         }
-        if (ImGui::IsItemHovered())
+        if (rate_label_hovered || ImGui::IsItemHovered())
             ImGui::SetTooltip("%s", astr.output_sample_rate_help);
         if (cur_rate != 0 && !rates.empty()) {
             ImGui::SameLine();
@@ -9826,9 +9862,9 @@ void imgui_emusyne_app::render_settings_page_audio()
                                        static_cast<int>(astr.ramp_labels.size()) - 1);
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(astr.startup_ramp);
+        const bool pad_label_hovered = ImGui::IsItemHovered();
         ImGui::SameLine(col_x);
-        ImGui::SetNextItemWidth(std::min(160.0f * std::max(0.75f, ImGui::GetFontSize() / 16.0f),
-                                         std::max(100.0f, ImGui::GetContentRegionAvail().x)));
+        ImGui::SetNextItemWidth(combo_w);
 
         if (ImGui::BeginCombo("##audio_pad", astr.ramp_labels[static_cast<size_t>(cur_pad)])) {
             for (int i = 0; i < static_cast<int>(astr.ramp_labels.size()); ++i) {
@@ -9840,7 +9876,7 @@ void imgui_emusyne_app::render_settings_page_audio()
             }
             ImGui::EndCombo();
         }
-        if (ImGui::IsItemHovered())
+        if (pad_label_hovered || ImGui::IsItemHovered())
             ImGui::SetTooltip("%s", astr.startup_ramp_help);
     }
 

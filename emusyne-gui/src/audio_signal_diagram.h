@@ -340,7 +340,7 @@ inline void draw_endpoint_glyph(ImDrawList *dl, ImVec2 center, float s, bool hea
 } // namespace audio_diagram_detail
 
 inline float audio_signal_path_height(float scale = 1.0f) noexcept {
-    return 76.0f * scale;
+    return 78.0f * scale;
 }
 
 inline void draw_audio_signal_path(ImDrawList *dl, ImVec2 origin, float avail_w,
@@ -355,10 +355,11 @@ inline void draw_audio_signal_path(ImDrawList *dl, ImVec2 origin, float avail_w,
 
     const float pad_x = 4.0f * s;
     const float inner_w = std::max(220.0f * s, avail_w - pad_x * 2.0f);
-    const float gap_w = std::clamp(inner_w * 0.042f, 10.0f * s, 26.0f * s);
+    const float gap_w = std::clamp(inner_w * 0.06f, 14.0f * s, 38.0f * s);
     const float box_w = (inner_w - 3.0f * gap_w) * 0.25f;
-    const float box_h = 64.0f * s;
+    const float box_h = 66.0f * s;
     const float box_y = origin.y + 6.0f * s;
+    const float bar_h = std::max(2.5f, 3.0f * s);
     const float mid_y = box_y + box_h * 0.5f;
     const float rounding = 7.0f * s;
 
@@ -389,59 +390,67 @@ inline void draw_audio_signal_path(ImDrawList *dl, ImVec2 origin, float avail_w,
         std::snprintf(ep_sub, sizeof(ep_sub), "2.0 Stereo");
     }
 
+    const char *proc_to_ep_badge = "2ch";
+    if (route.ring_channels != 2) {
+        if (hp) {
+            switch (route.headphones) {
+                case xbox_audio_route::hp_mode::os_spatial: proc_to_ep_badge = "Spatial"; break;
+                case xbox_audio_route::hp_mode::binaural: proc_to_ep_badge = "Binaural"; break;
+                case xbox_audio_route::hp_mode::discrete_51: proc_to_ep_badge = "5.1"; break;
+            }
+        } else if (route.speakers == xbox_audio_route::spk_mode::surround_51) {
+            proc_to_ep_badge = "5.1";
+        }
+    }
+
+    enum class stage_tone : u8 { source_green, active_blue, warm_amber };
     struct node_spec {
         const char *eyebrow;
         const char *title;
         const char *sub;
-        bool accent_tint;
-        bool warm_tint;
+        stage_tone tone;
         bool is_endpoint;
     };
 
     const std::array<node_spec, 4> nodes = {{
-        {"DSP SOURCE", src_title, src_sub, false, !route.dsp_accurate, false},
-        {"MIX BUS", bus_title, bus_sub, route.ring_channels == 6, route.ring_channels == 2, false},
-        {"PROCESSOR", proc.first, proc.second, true, false, false},
-        {nullptr, ep_title, ep_sub, true, false, true},
+        {"DSP SOURCE", src_title, src_sub, route.dsp_accurate ? stage_tone::source_green : stage_tone::warm_amber, false},
+        {"MIX BUS", bus_title, bus_sub, route.ring_channels == 6 ? stage_tone::active_blue : stage_tone::warm_amber, false},
+        {"PROCESSOR", proc.first, proc.second, stage_tone::active_blue, false},
+        {nullptr, ep_title, ep_sub, stage_tone::active_blue, true},
     }};
 
-    const ImU32 night_fill = IM_COL32(28, 34, 46, 240);
-    const ImU32 night_accent_fill = IM_COL32(34, 52, 76, 245);
-    const ImU32 night_warm_fill = IM_COL32(52, 42, 28, 240);
-    const ImU32 night_border = IM_COL32(72, 82, 102, 220);
-    const ImU32 night_accent = IM_COL32(92, 168, 242, 245);
-    const ImU32 night_warm = IM_COL32(224, 174, 82, 235);
-    const ImU32 night_main = IM_COL32(236, 240, 245, 255);
-    const ImU32 night_dim = IM_COL32(150, 162, 180, 255);
+    const ImU32 card_fill_dark = style.night_theme
+        ? IM_COL32(28, 33, 43, 245)
+        : IM_COL32(34, 39, 49, 245);
+    const ImU32 card_fill_endpoint = style.night_theme
+        ? IM_COL32(32, 39, 52, 248)
+        : IM_COL32(38, 44, 56, 248);
 
-    const ImU32 col_text = style.night_theme
-        ? night_main
-        : audio_diagram_detail::imgui_col_with_alpha(ImGuiCol_Text, 1.0f);
-    const ImU32 col_dim = style.night_theme
-        ? night_dim
-        : audio_diagram_detail::imgui_col_with_alpha(ImGuiCol_TextDisabled, 1.0f);
-    const ImU32 col_accent = style.night_theme
-        ? night_accent
-        : audio_diagram_detail::imgui_col_with_alpha(ImGuiCol_CheckMark, 0.95f);
-    const ImU32 col_warm = style.night_theme ? night_warm : IM_COL32(215, 152, 56, 235);
+    const ImU32 col_eyebrow = IM_COL32(158, 168, 184, 255);
+    const ImU32 col_title = IM_COL32(238, 241, 246, 255);
+    const ImU32 col_sub = IM_COL32(182, 190, 204, 255);
 
-    const ImU32 fill_base = style.night_theme
-        ? night_fill
-        : audio_diagram_detail::imgui_col_with_alpha(ImGuiCol_FrameBg, 0.72f);
-    const ImU32 fill_accent = style.night_theme
-        ? night_accent_fill
-        : audio_diagram_detail::imgui_col_with_alpha(ImGuiCol_FrameBgHovered, 0.85f);
-    const ImU32 fill_warm = style.night_theme
-        ? night_warm_fill
-        : IM_COL32(82, 64, 34, 165);
-    const ImU32 border_base = style.night_theme
-        ? night_border
-        : audio_diagram_detail::imgui_col_with_alpha(ImGuiCol_Border, 0.80f);
+    const ImU32 col_source = IM_COL32(72, 188, 92, 245);
+    const ImU32 col_blue = IM_COL32(84, 172, 244, 248);
+    const ImU32 col_warm = IM_COL32(226, 170, 68, 245);
+
+    bool dark_bg = style.night_theme;
+    if (!style.night_theme) {
+        const ImVec4 bg = ImGui::GetStyleColorVec4(ImGuiCol_WindowBg);
+        const float luma = 0.2126f * bg.x + 0.7152f * bg.y + 0.0722f * bg.z;
+        dark_bg = (luma < 0.5f);
+    }
+    const ImU32 col_arrow = style.night_theme
+        ? IM_COL32(152, 164, 184, 230)
+        : audio_diagram_detail::imgui_col_with_alpha(ImGuiCol_TextDisabled, 0.90f);
+    const ImU32 col_badge = dark_bg
+        ? IM_COL32(114, 190, 252, 255)
+        : IM_COL32(28, 102, 186, 255);
 
     const float fs_eye = 9.5f * s;
     const float fs_title = 13.0f * s;
     const float fs_sub = 11.0f * s;
-    const float fs_badge = 10.0f * s;
+    const float fs_badge = 9.5f * s;
     const float text_pad = 7.0f * s;
 
     for (size_t i = 0; i < nodes.size(); ++i) {
@@ -450,51 +459,61 @@ inline void draw_audio_signal_path(ImDrawList *dl, ImVec2 origin, float avail_w,
         const float cx = (x0 + x1) * 0.5f;
         const float node_alpha = (i == 0) ? 1.0f : a;
 
-        ImU32 fill = nodes[i].warm_tint ? fill_warm : (nodes[i].accent_tint ? fill_accent : fill_base);
-        ImU32 border = nodes[i].warm_tint ? col_warm : (nodes[i].accent_tint ? col_accent : border_base);
-        fill = audio_diagram_detail::mul_alpha(fill, node_alpha);
-        border = audio_diagram_detail::mul_alpha(border, node_alpha);
+        ImU32 accent = col_blue;
+        switch (nodes[i].tone) {
+            case stage_tone::source_green: accent = col_source; break;
+            case stage_tone::active_blue: accent = col_blue; break;
+            case stage_tone::warm_amber: accent = col_warm; break;
+        }
+        const ImU32 fill = audio_diagram_detail::mul_alpha(
+            nodes[i].is_endpoint ? card_fill_endpoint : card_fill_dark, node_alpha);
+        const ImU32 bar_col = audio_diagram_detail::mul_alpha(accent, node_alpha);
+        const ImU32 border = audio_diagram_detail::mul_alpha(accent, node_alpha * (nodes[i].is_endpoint ? 0.62f : 0.45f));
 
         dl->AddRectFilled(ImVec2(x0, box_y), ImVec2(x1, box_y + box_h), fill, rounding);
+        dl->PushClipRect(ImVec2(x0, box_y), ImVec2(x1, box_y + bar_h), true);
+        dl->AddRectFilled(ImVec2(x0, box_y), ImVec2(x1, box_y + rounding * 2.0f),
+                          bar_col, rounding, ImDrawFlags_RoundCornersTop);
+        dl->PopClipRect();
         dl->AddRect(ImVec2(x0, box_y), ImVec2(x1, box_y + box_h), border, rounding, 0,
-                    (nodes[i].is_endpoint ? 1.6f : 1.15f) * s);
+                    (nodes[i].is_endpoint ? 1.25f : 1.0f) * s);
 
         const float text_max_w = std::max(12.0f, box_w - text_pad * 2.0f);
         if (nodes[i].is_endpoint) {
             audio_diagram_detail::draw_endpoint_glyph(
-                dl, ImVec2(cx, box_y + 11.0f * s), s, hp,
-                audio_diagram_detail::mul_alpha(col_accent, node_alpha));
+                dl, ImVec2(cx, box_y + 13.0f * s), s, hp,
+                audio_diagram_detail::mul_alpha(accent, node_alpha));
         } else if (nodes[i].eyebrow) {
             audio_diagram_detail::draw_centered_fit_text(
-                dl, font, fs_eye, 7.5f * s, cx, box_y + 7.0f * s, text_max_w,
-                audio_diagram_detail::mul_alpha(col_dim, node_alpha), nodes[i].eyebrow);
+                dl, font, fs_eye, 7.5f * s, cx, box_y + 9.0f * s, text_max_w,
+                audio_diagram_detail::mul_alpha(col_eyebrow, node_alpha), nodes[i].eyebrow);
         }
 
         audio_diagram_detail::draw_centered_fit_text(
-            dl, font, fs_title, 9.0f * s, cx, box_y + 23.0f * s, text_max_w,
-            audio_diagram_detail::mul_alpha(col_text, node_alpha), nodes[i].title);
+            dl, font, fs_title, 9.0f * s, cx, box_y + 25.0f * s, text_max_w,
+            audio_diagram_detail::mul_alpha(col_title, node_alpha), nodes[i].title);
 
         audio_diagram_detail::draw_centered_fit_text(
-            dl, font, fs_sub, 8.0f * s, cx, box_y + 42.0f * s, text_max_w,
-            audio_diagram_detail::mul_alpha(col_dim, node_alpha), nodes[i].sub);
+            dl, font, fs_sub, 8.0f * s, cx, box_y + 44.0f * s, text_max_w,
+            audio_diagram_detail::mul_alpha(col_sub, node_alpha), nodes[i].sub);
 
         if (i + 1 < nodes.size()) {
             const float ax0 = x1 + 2.0f * s;
             const float ax1 = x1 + gap_w - 3.0f * s;
-            const ImU32 arrow_col = audio_diagram_detail::mul_alpha(col_dim, a);
+            const ImU32 arrow_col = audio_diagram_detail::mul_alpha(col_arrow, a);
             if (ax1 > ax0 + 4.0f * s) {
                 dl->AddLine(ImVec2(ax0, mid_y), ImVec2(ax1 - 4.0f * s, mid_y), arrow_col, 1.4f * s);
                 dl->AddTriangleFilled(ImVec2(ax1, mid_y),
                                       ImVec2(ax1 - 5.5f * s, mid_y - 3.6f * s),
                                       ImVec2(ax1 - 5.5f * s, mid_y + 3.6f * s), arrow_col);
-                if (i >= 1 && gap_w >= 13.0f * s) {
+                if (i >= 1 && gap_w >= 14.0f * s) {
                     const char *badge = (i == 1)
                         ? (route.ring_channels == 2 ? "2ch" : "6ch")
-                        : (route.host_channels >= 6 ? "6ch" : "2ch");
+                        : proc_to_ep_badge;
                     audio_diagram_detail::draw_centered_fit_text(
-                        dl, font, fs_badge, 7.5f * s, (ax0 + ax1) * 0.5f,
-                        mid_y - 15.0f * s, gap_w + 4.0f * s,
-                        audio_diagram_detail::mul_alpha(col_accent, a), badge);
+                        dl, font, fs_badge, 7.0f * s, (ax0 + ax1) * 0.5f,
+                        mid_y - 16.0f * s, std::max(8.0f, gap_w - 1.0f * s),
+                        audio_diagram_detail::mul_alpha(col_badge, a), badge);
                 }
             }
         }

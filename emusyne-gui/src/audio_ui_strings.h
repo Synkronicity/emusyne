@@ -26,15 +26,15 @@ struct audio_ui_strings {
     };
 
     std::array<const char *, 5> preset_helps = {
-        "Automatic endpoint detection, OS/binaural headphones or 5.1/2.0 speakers, HDTV AV pack, and Automatic Audio DSPs.",
-        "Routes 5.1 console sound for headphones (OS Spatial Audio if enabled, or Built-in 3D Binaural HRTF).",
-        "Outputs discrete 5.1 surround sound for multi-channel speakers and receivers (folds to stereo on 2ch outputs).",
-        "Configures 2.0 stereo speaker output with ITU-R BS.775 fold-down and C1 soft limiting.",
-        "Switches Xbox Audio DSP emulation to fast HLE voice mixing with built-in Freeverb reverb.",
+        "Automatically picks headphones or speakers, HDTV surround, and device-appropriate DSP emulation.",
+        "Renders 5.1 console surround for headphones via OS spatial audio or built-in 3D binaural.",
+        "Outputs discrete 5.1 surround sound for multi-channel speakers and AV receivers.",
+        "Configures clean 2.0 stereo speaker output with smooth surround fold-down.",
+        "Switches audio DSP emulation to lightweight mixing and reverb for lower CPU load.",
     };
 
     const char *reset_help =
-        "Restores all Xbox audio options, AV pack (HDTV), Audio DSPs (Automatic), output sample rate, and ramp cushion to defaults.";
+        "Restores all audio presets, routing, sample rate, ramp cushion, and advanced flags to defaults.";
 
     // Signal-path stages
     const char *src_gp_jit = "MCPX VP + GP JIT";
