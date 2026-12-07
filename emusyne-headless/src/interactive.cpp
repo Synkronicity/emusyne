@@ -301,14 +301,15 @@ i32 run_interactive(const run_config &cfg, machine_instance &machine, jsm_system
            << " px0=" << std::hex << std::uppercase << first << std::dec << (quitting ? " QUIT" : "");
         framevars fv;
         sys->get_framevars(fv);
-        st << " master_frame=" << fv.master_frame;
+        st << " master_frame=" << fv.master_frame << " master_cycle=" << fv.master_cycle;
         if (fv.cpu_cycle_valid) st << " cpu_cycle=" << fv.cpu_cycle << " cpu_idle=" << fv.cpu_idle_cycle;
 #if EMUSYNE_HAS_CORE(xbox)
         if (cfg.kind == jsm::XBOX)
             st << " guest_flips=" << static_cast<XBOX::core *>(sys)->gpu.guest_flips
                << " scanout_starts=" << static_cast<XBOX::core *>(sys)->gpu.scanout_starts
                << " front_presents=" << static_cast<XBOX::core *>(sys)->gpu.front_presents
-               << " overlay_frames=" << static_cast<XBOX::core *>(sys)->gpu.pvideo.frames_shown;
+               << " overlay_frames=" << static_cast<XBOX::core *>(sys)->gpu.pvideo.frames_shown
+               << " clock_anchors=" << static_cast<XBOX::core *>(sys)->dynamic.slips;
         if (cfg.kind == jsm::XBOX) {
             const auto w = static_cast<XBOX::core *>(sys)->frame_stats.take_window();
             if (w.frames) {
@@ -376,6 +377,8 @@ i32 run_interactive(const run_config &cfg, machine_instance &machine, jsm_system
     };
     auto advance = [&](const std::vector<std::string> &ctrl, const std::vector<std::string> &keys,
                        i32 mdx, i32 mdy, u32 mbtn, u64 n) {
+        // The machine stops between commands: told so, as the GUI tells it, so the wait is not guest time.
+        sys->play();
         in_guest([&] {
             for (u64 i = 0; i < n; i++) {
                 set_held(ctrl); set_keys(keys); set_mouse(mdx, mdy, mbtn);
@@ -392,6 +395,7 @@ i32 run_interactive(const run_config &cfg, machine_instance &machine, jsm_system
                 el1::note_progress();
             }
         }, "guest run");
+        sys->pause();
     };
 
     FILE *rec = nullptr;

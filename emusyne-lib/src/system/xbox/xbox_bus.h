@@ -338,6 +338,12 @@ struct core final : jsm_system {
     void dynamic_host_work(u64 began);
     void dynamic_charge(u64 began);
     void dynamic_resume();
+    // The frontend runs the machine again after stopping it: the next resume re-anchors the clock to now, so
+    // the stop is not guest time. Any other gap between frames (a slow host frame) is guest time. Keyed on
+    // play(), not pause(): play() comes while the machine is stopped, so the resume it marks follows the gap;
+    // a pause() can land just before one last frame, whose resume would take it too early.
+    std::atomic<bool> play_signaled{false};
+    void play() override { play_signaled.store(true, std::memory_order_release); }
     void dynamic_suspend();
     void begin_dynamic_slice(u64 event_board);
     [[nodiscard]] bool pace_dynamic_slice();

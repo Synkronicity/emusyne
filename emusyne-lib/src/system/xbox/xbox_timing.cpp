@@ -511,12 +511,13 @@ void core::dynamic_resume() {
     clock.display_refresh = host_counter_paired ? host_vsync : nullptr;
     clock.display_period = host_counter_paired ? host_vsync_period : nullptr;
     clock.display_offset = host_counter_offset + host_vsync_offset_us * static_cast<i64>(dynamic.host.counter_hz) / 1'000'000;
+    const bool resumed = play_signaled.exchange(false, std::memory_order_acq_rel);
     if (!clock.anchored) {
         clock.configure(dynamic.host.counter_hz, timing_hz, timing_hz / 60, 60, 1);
         dynamic.pacer.nominal_hz = cpu_tick_hz;
         clock.anchor(counter, master_cycles);
         dynamic_refresh_tsc();
-    } else if (dynamic.paused(dynamic.host, counter)) {
+    } else if (resumed) {
         clock.anchor(counter, std::max(master_cycles, board_at(dynamic.suspend_counter)));
         dynamic_refresh_tsc();
         dynamic.slips++;

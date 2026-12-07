@@ -1613,12 +1613,13 @@ void core::dynamic_resume() {
     const u64 counter = clock.host.counter();
     auto &grid = clock.dynamic_grid;
     s.pacer.nominal_hz = clock.nominal_cpu_hz;
+    const bool resumed = play_signaled.exchange(false, std::memory_order_acq_rel);
     if (!grid.anchored) {
         grid.configure(clock.host.counter_hz, CLOCK::BOARD_HZ, CLOCK::BOARD_HZ / 60, 60, 1);
         grid.anchor(counter, clock.master_cycles);
         s.pacer.frames = 0;
         dynamic_refresh_tsc();
-    } else if (s.paused(clock.host, counter)) {
+    } else if (resumed) {
         grid.anchor(counter, std::max(clock.master_cycles, clock.dynamic_board_at(s.suspend_counter)));
         s.pacer.frames = 0;
         dynamic_refresh_tsc();

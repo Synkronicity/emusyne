@@ -1004,6 +1004,10 @@ struct core : jsm_system {
     void setup_crt(JSM_DISPLAY &d);
     void set_display_size(u32 w, u32 h, bool graphics);
     u8 gameport_read();
+    // The frontend runs the machine again after stopping it: the next resume re-anchors the clock to now, so
+    // the stop is not guest time. Any other gap between frames (a slow host frame) is guest time. Keyed on
+    // play(), which comes while the machine is stopped, so the resume it marks follows the gap.
+    std::atomic<bool> play_signaled{false};
     void play() final;
     void pause() final;
     void stop() final;
