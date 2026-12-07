@@ -266,12 +266,14 @@ CT_OPTION_CHOICES(headphones_spatial_choices,
     CT_CHOICE("automatic", "Automatic", 0),
     CT_CHOICE("binaural", "Built-in Binaural", 1),
     CT_CHOICE("os_spatial", "OS Spatial Audio", 2),
-    CT_CHOICE("discrete_51", "Discrete 5.1 passthrough", 3));
+    CT_CHOICE("discrete_51", "Discrete 5.1 passthrough", 3),
+    CT_CHOICE("game_stereo", "Stereo (the game's own mix)", 4));
 #else
 CT_OPTION_CHOICES(headphones_spatial_choices,
     CT_CHOICE("automatic", "Automatic", 0),
     CT_CHOICE("binaural", "Built-in Binaural", 1),
-    CT_CHOICE("discrete_51", "Discrete 5.1 passthrough", 3));
+    CT_CHOICE("discrete_51", "Discrete 5.1 passthrough", 3),
+    CT_CHOICE("game_stereo", "Stereo (the game's own mix)", 4));
 #endif
 CT_OPTION_CHOICES(head_tracking_choices,
     CT_CHOICE("off", "Off", 0),
@@ -279,8 +281,9 @@ CT_OPTION_CHOICES(head_tracking_choices,
     CT_CHOICE("emusyne", "Emusyne (macOS 14+, Motion & Fitness access)", 2));
 CT_OPTION_CHOICES(speakers_layout_choices,
     CT_CHOICE("automatic", "Automatic", 0),
-    CT_CHOICE("stereo", "Stereo (2.0)", 1),
-    CT_CHOICE("surround_51", "5.1 Surround", 2));
+    CT_CHOICE("stereo", "Stereo (2.0, the 5.1 folded down)", 1),
+    CT_CHOICE("surround_51", "5.1 Surround", 2),
+    CT_CHOICE("game_stereo", "Stereo (the game's own mix)", 3));
 CT_OPTION_CHOICES(dsp_emulation_choices,
     CT_CHOICE("automatic", "Automatic", -1),
     CT_CHOICE("emulated", "On (accurate)", 1),
@@ -417,11 +420,13 @@ CT_OPTIONS(options,
                        "active device. Switches live.")),
     CT_FRONTEND_OPTION_CHOICE("headphones_spatial", "Headphone audio", 0, headphones_spatial_choices,
         CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
-        CT_OPTION_HELP("How surround sound is rendered for headphones.\n"
-                       "Automatic uses Windows Sonic, Dolby Atmos, or Apple Spatial Audio when enabled, "
-                       "otherwise Built-in Binaural.\n"
-                       "Discrete 5.1 sends raw surround to external sound cards or virtualizers. "
-                       "Switches live.")),
+        CT_OPTION_HELP("How the game's sound plays on headphones.\n"
+                       "Automatic: on macOS the 5.1 through Apple's spatial audio; elsewhere the 5.1 where the "
+                       "output takes more than two channels (Windows Sonic, Dolby Atmos), otherwise the game's "
+                       "own stereo. Decided as the game starts.\n"
+                       "Built-in Binaural and OS Spatial Audio render the 5.1 around you. Discrete 5.1 sends "
+                       "raw surround to external sound cards or virtualizers. Stereo: the game's own mix. "
+                       "Switches live where the game's channels stay the same.")),
     CT_FRONTEND_OPTION_CHOICE("head_tracking", "Head tracking (AirPods)", 1, head_tracking_choices,
         CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
         CT_OPTION_HELP("With head-tracking headphones the sound stays put as you turn. macOS: "
@@ -430,12 +435,15 @@ CT_OPTIONS(options,
         CT_OPTION_REQUIRES("frontend.head_tracking")),
     CT_FRONTEND_OPTION_CHOICE("speakers_layout", "Speaker layout", 0, speakers_layout_choices,
         CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
-        CT_OPTION_HELP("Match your speaker setup (Stereo 2.0 or 5.1 Surround). Automatic uses 5.1 on "
-                       "surround devices and Stereo otherwise. Switches live.")),
+        CT_OPTION_HELP("Match your speaker setup. Automatic: 5.1 Surround where the output has more than two "
+                       "channels, otherwise the game's own stereo. Stereo (2.0, the 5.1 folded down): the game's "
+                       "5.1 folded to stereo by Emusyne. 5.1 Surround on macOS plays through Apple's spatial "
+                       "audio. Switches live where the game's channels stay the same.")),
     CT_CORE_OPTION_BOOL("xbox_sensaura_xtc", "Sensaura 3D Speaker XTC", 0,
         CT_OPTION_CATEGORY("Audio"),
-        CT_OPTION_HELP("Uses the Xbox's original 2-speaker 3D crosstalk cancellation instead of folding 5.1 "
-                       "down to stereo. Best for desktop stereo speakers. Applies on next game start.")),
+        CT_OPTION_HELP("The console set to Stereo, for the games that then use Sensaura's 2-speaker 3D "
+                       "crosstalk cancellation, played as the console's stereo instead of folding 5.1 down. "
+                       "Best for desktop stereo speakers. Applies on next game start.")),
     CT_CORE_OPTION_CHOICE("xbox_dsp_emulation", "Audio DSPs", 1, dsp_emulation_choices,
         CT_OPTION_CATEGORY("Audio"),
         CT_OPTION_HELP("The console's two audio DSPs. On: the game's effects (reverb, filters) as the "

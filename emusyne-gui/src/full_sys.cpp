@@ -20,6 +20,8 @@
 #include <cstdio>
 #include <string>
 #include <system_error>
+#include <mutex>
+#include <thread>
 
 #include "build.h"
 #include "my_texture.h"
@@ -675,6 +677,7 @@ void full_system::setup_audio(AppSettings *settings)
             chan.ring = audio.add_stream(chan.sample_rate, chan.num,
                                         vol, chan.low_pass_filter, route.mac_spatial, route.downmix);
         } else {
+            chan.num = 2;
             chan.ring = audio.add_stream(chan.sample_rate, chan.num,
                                         vol, chan.low_pass_filter, false, audio_downmix_mode::itu_bs775);
         }
@@ -1911,179 +1914,200 @@ namespace {
 struct host_audio_probe {
     bool headphones{};
     bool os_spatial_available{};
-    bool discrete_51_available{};
     u32 host_channels{2};
 };
 
-host_audio_probe cached_host_audio_probe(bool force_refresh)
+host_audio_probe probe_host_audio()
 {
-    using clock = std::chrono::steady_clock;
-    static clock::time_point last_probe{};
-    static bool initialized = false;
-    static host_audio_probe cached{};
-    const auto now = clock::now();
-    if (!force_refresh && initialized && (now - last_probe) < std::chrono::milliseconds(1500))
-        return cached;
-    initialized = true;
-    last_probe = now;
     host_audio_probe p{};
 #if defined(_WIN32)
+    // The mix format is the shared-mode device's own (miniaudio's): headphones under Windows Sonic or Dolby
+    // Atmos take 7.1.
     const windows_sound_output win = probe_windows_sound_output();
     p.headphones = win.headphones || win.spatial_objects;
     p.os_spatial_available = win.spatial_objects;
     p.host_channels = win.mix_channels;
-    p.discrete_51_available = !win.spatial_objects && win.mix_channels >= 6;
 #elif defined(__APPLE__)
-    bool apple_ok = false;
-    if (__builtin_available(macOS 12.0, *)) apple_ok = true;
-    const spatial_renderer::output out = spatial_renderer::default_output();
-    p.headphones = (out == spatial_renderer::output::headphones);
-    p.os_spatial_available = apple_ok;
+    if (__builtin_available(macOS 12.0, *)) p.os_spatial_available = true;
+    p.headphones = spatial_renderer::default_output() == spatial_renderer::output::headphones;
     p.host_channels = audiowrap::probe_output_channels();
-    p.discrete_51_available = p.host_channels >= 6;
 #elif defined(__ANDROID__)
 #if defined(EMUSYNE_XR)
     p.headphones = true;
-#else
-    p.headphones = false;
 #endif
-    p.os_spatial_available = false;
-    p.discrete_51_available = false;
-    p.host_channels = 2;
 #else
-    p.headphones = false;
-    p.os_spatial_available = false;
-    p.host_channels = host_is_steam_deck() ? 2u : audiowrap::probe_output_channels();
-    p.discrete_51_available = p.host_channels >= 6;
+    p.host_channels = audiowrap::probe_output_channels();
 #endif
-    cached = p;
-    return cached;
+    return p;
+}
+
+// The output as last probed. A probe opens an audio context or endpoints (milliseconds to tens of them): the
+// first is made where it is asked, a stale one is refreshed on a thread of its own while it stays in use.
+struct host_audio_probe_cache {
+    std::mutex lock;
+    host_audio_probe value{};
+    std::chrono::steady_clock::time_point taken{};
+    bool valid{};
+    bool refreshing{};
+};
+
+host_audio_probe_cache &probe_cache()
+{
+    static auto *cache = new host_audio_probe_cache; // never destroyed: a refresh may outlive exit
+    return *cache;
+}
+
+host_audio_probe cached_host_audio_probe(bool force_refresh)
+{
+    using clock = std::chrono::steady_clock;
+    host_audio_probe_cache *cache = &probe_cache();
+    if (!force_refresh) {
+        std::lock_guard<std::mutex> hold(cache->lock);
+        if (cache->valid) {
+            if (!cache->refreshing && clock::now() - cache->taken >= std::chrono::milliseconds(1500)) {
+                cache->refreshing = true;
+                std::thread([cache] {
+                    const host_audio_probe fresh = probe_host_audio();
+                    std::lock_guard<std::mutex> hold_fresh(cache->lock);
+                    cache->value = fresh;
+                    cache->taken = clock::now();
+                    cache->refreshing = false;
+                }).detach();
+            }
+            return cache->value;
+        }
+    }
+    const host_audio_probe fresh = probe_host_audio();
+    std::lock_guard<std::mutex> hold(cache->lock);
+    cache->value = fresh;
+    cache->taken = clock::now();
+    cache->valid = true;
+    return fresh;
 }
 } // namespace
 
+i32 xbox_dsp_mode(const AppSettings &settings, const char *core_key)
+{
+    const i32 fallback = core_option_default(jsm::systems::XBOX, "xbox_dsp_emulation", 1);
+    i32 mode = settings.get_core_option(core_key, "xbox_dsp_emulation",
+        implied_option_default(settings, core_key, jsm::systems::XBOX, "xbox_dsp_emulation", fallback));
+    // Automatic: On, or Symphony with two cores or fewer (the default's rule).
+    if (mode == -1) mode = WorkPool::physical_cores() <= 2 ? 2 : 1;
+    return mode >= 0 && mode <= 2 ? mode : 1;
+}
+
 xbox_audio_route resolve_xbox_audio_route(const AppSettings &settings, const char *core_key, bool force_probe)
 {
-    xbox_audio_route r{};
+    using route = xbox_audio_route;
+    route r{};
     if (!core_key || !core_key[0]) return r;
     const host_audio_probe probe = cached_host_audio_probe(force_probe);
     r.os_spatial_available = probe.os_spatial_available;
-    r.discrete_51_available = probe.discrete_51_available;
     r.host_channels = probe.host_channels;
-
-    const i32 dsp_opt = settings.get_core_option(core_key, "xbox_dsp_emulation", -1);
-#if defined(__ANDROID__)
-    const bool auto_dsp_accurate = false;
+    r.discrete_51_available = probe.host_channels > 2;
+#if defined(__APPLE__)
+    // macOS plays 5.1 to speakers through its spatial mixer, as virtual speakers where there are two.
+    r.speakers_51_available = probe.os_spatial_available;
 #else
-    const bool auto_dsp_accurate = !host_is_steam_deck() && WorkPool::physical_cores() > 2;
+    r.speakers_51_available = r.discrete_51_available;
 #endif
-    r.dsp_accurate = (dsp_opt == -1) ? auto_dsp_accurate : (dsp_opt != 0);
+    r.dsp_mode = xbox_dsp_mode(settings, core_key);
+    r.dsp_accurate = r.dsp_mode == 1;
+
+    // Automatic: 5.1 where the output has more than two channels (a 5.1 or 7.1 output, or headphones under
+    // Windows Sonic or Dolby Atmos) or, on macOS, is headphones (the spatial mixer); otherwise the game's own stereo.
+#if defined(__APPLE__)
+    const bool auto_51 = five_one_output_supported() && (r.discrete_51_available || probe.headphones);
+#else
+    const bool auto_51 = five_one_output_supported() && r.discrete_51_available;
+#endif
 
     const i32 endpoint_opt = settings.get_core_option(core_key, "audio_endpoint", 0);
     const i32 hp_opt = settings.get_core_option(core_key, "headphones_spatial", 0);
     const i32 spk_opt = settings.get_core_option(core_key, "speakers_layout", 0);
     const bool xtc_opt = settings.get_core_option(core_key, "xbox_sensaura_xtc", 0) != 0;
-    const bool eeprom_stereo_opt = settings.get_core_option(core_key, "xbox_eeprom_audio", 0) == 1;
 
-    if (endpoint_opt == 1) r.endpoint = xbox_audio_route::endpoint_kind::headphones;
-    else if (endpoint_opt == 2) r.endpoint = xbox_audio_route::endpoint_kind::speakers;
-    else r.endpoint = probe.headphones ? xbox_audio_route::endpoint_kind::headphones
-                                       : xbox_audio_route::endpoint_kind::speakers;
+    if (endpoint_opt == 1) r.endpoint = route::endpoint_kind::headphones;
+    else if (endpoint_opt == 2) r.endpoint = route::endpoint_kind::speakers;
+    else r.endpoint = probe.headphones ? route::endpoint_kind::headphones : route::endpoint_kind::speakers;
 
-    if (hp_opt == 1) r.headphones = xbox_audio_route::hp_mode::binaural;
-    else if (hp_opt == 2) r.headphones = probe.os_spatial_available ? xbox_audio_route::hp_mode::os_spatial
-                                                                    : xbox_audio_route::hp_mode::binaural;
-    else if (hp_opt == 3) r.headphones = probe.discrete_51_available ? xbox_audio_route::hp_mode::discrete_51
-                                                                     : xbox_audio_route::hp_mode::binaural;
-    else r.headphones = probe.os_spatial_available ? xbox_audio_route::hp_mode::os_spatial
-                                                   : xbox_audio_route::hp_mode::binaural;
+    if (hp_opt == 1) r.headphones = route::hp_mode::binaural;
+    else if (hp_opt == 2) r.headphones = r.os_spatial_available ? route::hp_mode::os_spatial : route::hp_mode::binaural;
+    else if (hp_opt == 3) r.headphones = r.discrete_51_available ? route::hp_mode::discrete_51 : route::hp_mode::binaural;
+    else if (hp_opt == 4 || !auto_51) r.headphones = route::hp_mode::game_stereo;
+#if defined(__APPLE__)
+    else r.headphones = route::hp_mode::os_spatial;
+#else
+    else r.headphones = route::hp_mode::discrete_51;
+#endif
 
-    if (spk_opt == 1) r.speakers = xbox_audio_route::spk_mode::stereo;
-    else if (spk_opt == 2) r.speakers = probe.discrete_51_available ? xbox_audio_route::spk_mode::surround_51
-                                                                    : xbox_audio_route::spk_mode::stereo;
-    else r.speakers = probe.discrete_51_available ? xbox_audio_route::spk_mode::surround_51
-                                                  : xbox_audio_route::spk_mode::stereo;
+    if (spk_opt == 1) r.speakers = route::spk_mode::stereo;
+    else if (spk_opt == 2) r.speakers = r.speakers_51_available ? route::spk_mode::surround_51 : route::spk_mode::stereo;
+    else if (spk_opt == 3 || !auto_51) r.speakers = route::spk_mode::game_stereo;
+    else r.speakers = route::spk_mode::surround_51;
 
-    if (eeprom_stereo_opt) {
-        r.endpoint = xbox_audio_route::endpoint_kind::speakers;
-        r.speakers = xbox_audio_route::spk_mode::stereo;
-        r.sensaura_xtc = true;
-        r.eeprom_stereo = true;
-        r.ring_channels = 2;
-        r.sink_preference = audio_sink_preference::miniaudio_out;
-        r.force_stereo_output = true;
-        r.downmix = audio_downmix_mode::itu_bs775;
-        r.mac_spatial = false;
-        return r;
-    }
+    r.sink_preference = audio_sink_preference::miniaudio_out;
+    r.force_stereo_output = false;
+    r.downmix = audio_downmix_mode::itu_bs775;
+    r.mac_spatial = false;
+    // The game's own stereo: a 2-channel ring the console's analog output fills, nothing folded on the host.
+    const auto game_stereo = [&r] { r.ring_channels = 2; };
 
-    if (r.endpoint == xbox_audio_route::endpoint_kind::headphones) {
-        r.sensaura_xtc = false;
-        r.eeprom_stereo = false;
-        r.ring_channels = 6;
+    if (r.endpoint == route::endpoint_kind::headphones) {
         switch (r.headphones) {
-            case xbox_audio_route::hp_mode::binaural:
-                r.sink_preference = audio_sink_preference::miniaudio_out;
+            case route::hp_mode::game_stereo:
+                game_stereo();
+                break;
+            case route::hp_mode::binaural:
+                r.ring_channels = 6;
                 r.force_stereo_output = true;
                 r.downmix = audio_downmix_mode::binaural;
-                r.mac_spatial = false;
                 break;
-            case xbox_audio_route::hp_mode::os_spatial:
+            case route::hp_mode::os_spatial:
+                r.ring_channels = 6;
 #if defined(_WIN32)
                 r.sink_preference = audio_sink_preference::win_spatial_bed;
                 r.force_stereo_output = true;
                 r.downmix = audio_downmix_mode::binaural;
-                r.mac_spatial = false;
 #elif defined(__APPLE__)
-                r.sink_preference = audio_sink_preference::miniaudio_out;
-                r.force_stereo_output = false;
                 r.downmix = audio_downmix_mode::macos_spatial;
                 r.mac_spatial = true;
 #else
-                r.sink_preference = audio_sink_preference::miniaudio_out;
                 r.force_stereo_output = true;
                 r.downmix = audio_downmix_mode::binaural;
-                r.mac_spatial = false;
 #endif
                 break;
-            case xbox_audio_route::hp_mode::discrete_51:
-                r.sink_preference = audio_sink_preference::miniaudio_out;
-                r.force_stereo_output = false;
+            case route::hp_mode::discrete_51:
+                r.ring_channels = 6;
                 r.downmix = audio_downmix_mode::binaural;
-                r.mac_spatial = false;
                 break;
         }
         return r;
     }
 
-    if (r.speakers == xbox_audio_route::spk_mode::surround_51) {
-        r.sensaura_xtc = false;
-        r.eeprom_stereo = false;
-        r.ring_channels = 6;
-        r.sink_preference = audio_sink_preference::miniaudio_out;
-        r.force_stereo_output = false;
-        r.downmix = audio_downmix_mode::itu_bs775;
-        r.mac_spatial = false;
-        return r;
-    }
-
-    if (spk_opt != 2 && xtc_opt) {
+    // Sensaura XTC: the console says Stereo (implied_option_default) and its stereo plays as it is.
+    if (xtc_opt && r.speakers != route::spk_mode::surround_51) {
         r.sensaura_xtc = true;
         r.eeprom_stereo = true;
-        r.ring_channels = 2;
-        r.sink_preference = audio_sink_preference::miniaudio_out;
-        r.force_stereo_output = true;
-        r.downmix = audio_downmix_mode::itu_bs775;
-        r.mac_spatial = false;
+        game_stereo();
         return r;
     }
-
-    r.sensaura_xtc = false;
-    r.eeprom_stereo = false;
-    r.ring_channels = 6;
-    r.sink_preference = audio_sink_preference::miniaudio_out;
-    r.force_stereo_output = true;
-    r.downmix = audio_downmix_mode::itu_bs775;
-    r.mac_spatial = false;
+    switch (r.speakers) {
+        case route::spk_mode::game_stereo:
+            game_stereo();
+            break;
+        case route::spk_mode::surround_51:
+            r.ring_channels = 6;
+#if defined(__APPLE__)
+            r.downmix = audio_downmix_mode::macos_spatial;
+            r.mac_spatial = true;
+#endif
+            break;
+        case route::spk_mode::stereo: // the host's own fold of the 5.1 (ITU-R BS.775)
+            r.ring_channels = 6;
+            r.force_stereo_output = true;
+            break;
+    }
     return r;
 }
 
@@ -2108,14 +2132,14 @@ bool xbox_audio_option_visible(std::string_view key, const AppSettings &settings
         return route.endpoint == xbox_audio_route::endpoint_kind::speakers;
     if (key == "xbox_sensaura_xtc")
         return route.endpoint == xbox_audio_route::endpoint_kind::speakers &&
-               route.speakers == xbox_audio_route::spk_mode::stereo;
+               route.speakers != xbox_audio_route::spk_mode::surround_51;
     return true;
 }
 
 bool xbox_audio_option_live(std::string_view key, const AppSettings &settings, const char *core_key,
                             u32 active_ring_channels)
 {
-    if (key == "xbox_sensaura_xtc" || key == "xbox_eeprom_audio" || key == "xbox_av_pack")
+    if (key == "xbox_sensaura_xtc" || key == "xbox_av_pack")
         return false;
     if (key == "audio_endpoint" || key == "headphones_spatial" || key == "speakers_layout") {
         if (active_ring_channels == 0) return true;
@@ -2124,88 +2148,32 @@ bool xbox_audio_option_live(std::string_view key, const AppSettings &settings, c
     return true;
 }
 
+// Automatic Audio DSPs reach the core resolved. The console's own audio settings (audio mode, digital audio, AV
+// pack) follow the route as implied defaults (implied_option_default), never written here.
 void sync_xbox_audio_option_change(AppSettings &settings, const char *core_key, std::string_view key,
                                    i32 new_value, jsm_system *sys)
 {
-    if (!core_key || !core_key[0]) return;
-    auto set_opt = [&](const char *k, i32 v) {
-        settings.set_core_option(core_key, k, v);
-        if (sys) {
-            for (auto &o : sys->options)
-                if (o.key[0] && !std::strcmp(o.key, k)) o.value = v;
-        }
-    };
-    auto save_surround_snapshot = [&]() {
-        settings.set_core_option(core_key, "xbox_last_surround_endpoint",
-                                 settings.get_core_option(core_key, "audio_endpoint", 0));
-        settings.set_core_option(core_key, "xbox_last_surround_headphones",
-                                 settings.get_core_option(core_key, "headphones_spatial", 0));
-        settings.set_core_option(core_key, "xbox_last_surround_speakers",
-                                 settings.get_core_option(core_key, "speakers_layout", 0));
-    };
-
-    if (key == "xbox_eeprom_audio") {
-        if (new_value == 1) {
-            if (settings.get_core_option(core_key, "xbox_sensaura_xtc", 0) == 0)
-                save_surround_snapshot();
-            set_opt("audio_endpoint", 2);
-            set_opt("speakers_layout", 1);
-            set_opt("xbox_sensaura_xtc", 1);
-        } else {
-            set_opt("xbox_sensaura_xtc", 0);
-            set_opt("audio_endpoint", settings.get_core_option(core_key, "xbox_last_surround_endpoint", 0));
-            set_opt("headphones_spatial", settings.get_core_option(core_key, "xbox_last_surround_headphones", 0));
-            set_opt("speakers_layout", settings.get_core_option(core_key, "xbox_last_surround_speakers", 0));
-        }
-        return;
-    }
-
-    if (key == "xbox_sensaura_xtc") {
-        if (new_value != 0) {
-            set_opt("audio_endpoint", 2);
-            set_opt("speakers_layout", 1);
-            set_opt("xbox_eeprom_audio", 1);
-        } else {
-            set_opt("xbox_eeprom_audio", 0);
-            save_surround_snapshot();
-        }
-        return;
-    }
-
-    if (key == "xbox_dsp_emulation") {
-        if (sys) {
-            const bool acc = resolve_xbox_audio_route(settings, core_key).dsp_accurate;
-            sys->option_changed("xbox_dsp_emulation", acc ? 1 : 0);
-        }
-        return;
-    }
-
-    if (key == "audio_endpoint" || key == "speakers_layout" || key == "headphones_spatial") {
-        const i32 ep = settings.get_core_option(core_key, "audio_endpoint", 0);
-        const i32 spk = settings.get_core_option(core_key, "speakers_layout", 0);
-        if (ep != 2 || spk != 1) {
-            set_opt("xbox_sensaura_xtc", 0);
-            set_opt("xbox_eeprom_audio", 0);
-            save_surround_snapshot();
-        } else {
-            const bool xtc = settings.get_core_option(core_key, "xbox_sensaura_xtc", 0) != 0;
-            set_opt("xbox_eeprom_audio", xtc ? 1 : 0);
-            if (!xtc) save_surround_snapshot();
-        }
-    }
+    (void)new_value;
+    if (!core_key || !core_key[0] || !sys) return;
+    if (key == "xbox_dsp_emulation") sys->option_changed("xbox_dsp_emulation", xbox_dsp_mode(settings, core_key));
 }
 
 void full_system::apply_live_xbox_audio(AppSettings &settings, bool force_reopen)
 {
     if (!sys || sys->kind != jsm::systems::XBOX || !audio.ok) return;
     const char *core_key = AppSettings::sys_to_core_key(sys->kind);
-    const xbox_audio_route route = resolve_xbox_audio_route(settings, core_key, true);
-    if (active_audio_ring_channels && route.ring_channels != active_audio_ring_channels)
-        return;
-    const u32 sig = route.signature();
+    const xbox_audio_route route = resolve_xbox_audio_route(settings, core_key);
     const bool invalidated = audio.backend_invalidated();
+    // The ring's channels are the game's from its start: a route with others waits for the next one. A lost
+    // sink still reopens as it was.
+    if (active_audio_ring_channels && route.ring_channels != active_audio_ring_channels) {
+        if (force_reopen || invalidated) audio.reopen_backend();
+        return;
+    }
+    const u32 sig = route.signature();
     if (!force_reopen && !invalidated && xbox_audio_route_initialized && sig == last_applied_audio_route_sig)
         return;
+    // macOS: the spatial mixer follows the default output itself; a route that keeps it only changes the label.
     const bool mac_spatial_changed = xbox_audio_route_initialized && (last_applied_mac_spatial != route.mac_spatial);
     const bool need_reopen = force_reopen || invalidated || mac_spatial_changed
         || audio.sink_preference != route.sink_preference
@@ -2227,23 +2195,19 @@ void full_system::poll_audio_backend(AppSettings *settings)
     AppSettings *cfg = settings ? settings : app_settings;
     if (!cfg) return;
     const char *core_key = AppSettings::sys_to_core_key(sys->kind);
-    const i32 dsp_opt = cfg->get_core_option(core_key, "xbox_dsp_emulation", -1);
+    const i32 dsp_opt = cfg->get_core_option(core_key, "xbox_dsp_emulation", -2);
     if (dsp_opt != last_xbox_dsp_opt) {
         last_xbox_dsp_opt = dsp_opt;
-        if (dsp_opt == -1) {
-            const bool acc = resolve_xbox_audio_route(*cfg, core_key).dsp_accurate;
-            sys->option_changed("xbox_dsp_emulation", acc ? 1 : 0);
-        }
+        sys->option_changed("xbox_dsp_emulation", xbox_dsp_mode(*cfg, core_key));
     }
     const bool invalidated = audio.backend_invalidated();
     const auto now = std::chrono::steady_clock::now();
     if (!invalidated && (now - last_audio_backend_poll) < std::chrono::milliseconds(1500))
         return;
     last_audio_backend_poll = now;
+    // The output's probe refreshes off this thread; a lost sink probes again here, before it reopens.
     const xbox_audio_route route = resolve_xbox_audio_route(*cfg, core_key, invalidated);
     if (!invalidated && xbox_audio_route_initialized && route.signature() == last_applied_audio_route_sig)
-        return;
-    if (active_audio_ring_channels && route.ring_channels != active_audio_ring_channels)
         return;
     apply_live_xbox_audio(*cfg, invalidated);
 }
@@ -2268,6 +2232,8 @@ i32 implied_option_default(const AppSettings &settings, const char *core_key, js
                            const char *key, i32 fallback)
 {
     if (kind != jsm::systems::XBOX) return fallback;
+    // Audio DSPs: Symphony (the DSPs off, the built-in reverb) with two cores or fewer.
+    if (!strcmp(key, "xbox_dsp_emulation") && WorkPool::physical_cores() <= 2) return 2;
     // "Precise shader math" on, before "Rendering" took its place, was Accurate.
     if (!strcmp(key, "rendering") && settings.get_core_option(core_key, "precise_shader_math", 0)) return 1;
     const bool deck = host_is_steam_deck();
@@ -2282,7 +2248,21 @@ i32 implied_option_default(const AppSettings &settings, const char *core_key, js
 #endif
     if (!strcmp(key, "render_scale")) return deck || few_cores ? 0 : 99;
     if (deck && !strcmp(key, "xbox_hd_modes")) return 3; // 720p: 480p and 720p
-    if (!strcmp(key, "xbox_eeprom_audio")) return resolve_xbox_audio_route(settings, core_key).eeprom_stereo ? 1 : 0;
+    if (deck && !strcmp(key, "xbox_av_pack")) return 2; // hdtv: component, optical out
+    if (strcmp(key, "xbox_audio_mode") && strcmp(key, "xbox_digital_audio") && strcmp(key, "xbox_av_pack"))
+        return fallback;
+    const xbox_audio_route route = resolve_xbox_audio_route(settings, core_key);
+    // Sensaura XTC: games use it where the console says Stereo.
+    if (route.eeprom_stereo) {
+        if (!strcmp(key, "xbox_audio_mode")) return 1; // stereo
+        if (!strcmp(key, "xbox_digital_audio")) return 1; // off
+        return fallback;
+    }
+    // The Xbox's 5.1 needs the console set up for it: games mix discrete 5.1 only when the console
+    // says Dolby Digital, which takes an AV pack with a digital output.
+    if (route.ring_channels != 6) return fallback;
+    if (!strcmp(key, "xbox_digital_audio")) return 2; // dolby_digital
+    if (!strcmp(key, "xbox_av_pack")) return 1; // svideo: the Advanced pack, optical out
     return fallback;
 }
 
@@ -2305,8 +2285,8 @@ void full_system::apply_core_options(AppSettings &settings, const char *core_key
             if (opt.consumer == COC_core && !opt.construct_only) {
                 i32 core_value = opt.value;
                 if (sys->kind == jsm::systems::XBOX && !std::strcmp(opt.key, "xbox_dsp_emulation")) {
-                    last_xbox_dsp_opt = opt.value;
-                    core_value = resolve_xbox_audio_route(settings, core_key).dsp_accurate ? 1 : 0;
+                    last_xbox_dsp_opt = settings.get_core_option(core_key, opt.key, -2);
+                    core_value = xbox_dsp_mode(settings, core_key);
                 }
                 sys->option_changed(opt.key, core_value);
             }

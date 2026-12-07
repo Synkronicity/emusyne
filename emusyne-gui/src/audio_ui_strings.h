@@ -22,15 +22,16 @@ struct audio_ui_strings {
         "Headphones 3D",
         "Home Theater 5.1",
         "Stereo Speakers",
-        "Low-Power Fast DSP",
+        "Low-Power (Symphony)",
     };
 
     std::array<const char *, 5> preset_helps = {
-        "Automatically picks headphones or speakers, HDTV surround, and device-appropriate DSP emulation.",
+        "Emusyne's defaults: 5.1 where the output takes it (on macOS, headphones through Apple's spatial audio), "
+        "otherwise the game's own stereo; the audio DSPs on, or Symphony on low-power computers.",
         "Renders 5.1 console surround for headphones via OS spatial audio or built-in 3D binaural.",
         "Outputs discrete 5.1 surround sound for multi-channel speakers and AV receivers.",
         "Configures clean 2.0 stereo speaker output with smooth surround fold-down.",
-        "Switches audio DSP emulation to lightweight mixing and reverb for lower CPU load.",
+        "Audio DSPs Symphony: the DSPs off, with lightweight mixing and Symphony's built-in reverb, for lower CPU load.",
     };
 
     const char *reset_help =
@@ -38,14 +39,18 @@ struct audio_ui_strings {
 
     // Signal-path stages
     const char *src_gp_jit = "MCPX VP + GP JIT";
-    const char *src_gp_hle = "MCPX VP + HLE Freeverb";
+    const char *src_gp_hle = "MCPX VP + Symphony reverb";
+    const char *src_gp_off = "MCPX VP";
     const char *src_sub_jit = "Full DSPs";
-    const char *src_sub_hle = "Fast HLE DSP";
+    const char *src_sub_hle = "Symphony (DSPs off)";
+    const char *src_sub_off = "DSPs off, dry";
 
     const char *bus_6ch = "6ch Discrete Float";
     const char *bus_6ch_sub = "L C R Ls Rs LFE";
     const char *bus_2ch_xtc = "2ch Sensaura XTC";
     const char *bus_2ch_sub = "EEPROM Stereo";
+    const char *bus_2ch_game = "2ch Game Stereo";
+    const char *bus_2ch_game_sub = "The game's own mix";
 
     const char *proc_binaural = "Built-In Binaural HRTF";
     const char *proc_binaural_sub = "Woodworth 3D HRTF";
@@ -87,14 +92,14 @@ struct audio_ui_strings {
 
     // Status notices
     const char *status_preset_applied = "Audio preset applied";
-    const char *status_restart_eeprom = "Applied \xe2\x80\x94 restart game for EEPROM change";
+    const char *status_restart_eeprom = "Applied \xe2\x80\x94 restart the game to hear it (channels or EEPROM changed)";
     const char *status_defaults_restored = "Audio defaults restored";
 
     // Console UI row helps
     const char *console_audio_row_help =
         "Presets, live 3D headphone/speaker routing, signal-path diagram, sample rate, and microphone settings.";
     const char *console_advanced_toggle_help =
-        "Low-level Xbox EEPROM audio flags and AV pack overrides. Usually unnecessary.";
+        "The AV pack override and Symphony's built-in EP program. Usually unnecessary.";
 };
 
 inline const audio_ui_strings &get_audio_ui_strings() noexcept {

@@ -519,8 +519,18 @@ void AppSettings::ensure_defaults()
         std::string key = deprecated;
         i32 value = 0;
         try { value = std::stoi(m_ini[section][deprecated]); } catch (...) { value = -1; }
+        const i32 old_value = value;
         core_option_replace_deprecated(key, value, true, "the settings");
         if (value >= 0 && !m_ini[section].has(key)) m_ini[section][key] = std::to_string(value);
+        // "Spatial audio (5.1)" was one switch for headphones and speakers: Off the game's own stereo, On 5.1
+        // (on macOS the spatial mixer, as OS Spatial Audio; elsewhere the output's own channels, as Discrete 5.1).
+        if (deprecated == "spatial_audio" && (old_value == 0 || old_value == 1) && !m_ini[section].has("headphones_spatial")) {
+#if defined(__APPLE__)
+            m_ini[section]["headphones_spatial"] = old_value == 0 ? "4" : "2";
+#else
+            m_ini[section]["headphones_spatial"] = old_value == 0 ? "4" : "3";
+#endif
+        }
         m_ini[section].remove(deprecated);
         wrote_defaults = true;
     }
@@ -2582,6 +2592,16 @@ void AppSettings::set_core_option(const char* core_key, const char* opt_key, i32
     if (!core_key || !core_key[0] || !opt_key || !opt_key[0]) return;
     m_transient_shadow.erase({std::string("core_opts.") + core_key, opt_key});
     m_ini[std::string("core_opts.") + core_key][opt_key] = std::to_string((int)value);
+    save();
+}
+
+void AppSettings::clear_core_option(const char* core_key, const char* opt_key)
+{
+    if (!core_key || !core_key[0] || !opt_key || !opt_key[0]) return;
+    const std::string sec = std::string("core_opts.") + core_key;
+    m_transient_shadow.erase({sec, opt_key});
+    if (!m_ini.has(sec) || !m_ini[sec].has(opt_key)) return;
+    m_ini[sec].remove(opt_key);
     save();
 }
 

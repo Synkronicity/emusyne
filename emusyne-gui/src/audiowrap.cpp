@@ -227,6 +227,7 @@ struct audio_stream {
     std::unique_ptr<spatial_renderer> spatial;
     hle_binaural_downmixer binaural{};
     std::atomic<audio_downmix_mode> downmix_mode{audio_downmix_mode::itu_bs775};
+    audio_downmix_mode applied_downmix{audio_downmix_mode::itu_bs775}; // pop_stereo's last, audio thread only
     std::vector<f32> wide, planes, rendered;
     f32 dc_in[6]{}, dc_out[6]{}; // block_dc: each channel's last input and output, audio thread only
     bool holds_head{}; // its renderer follows the listener's head: the tracker runs while it lives
@@ -248,6 +249,8 @@ struct audio_stream {
 struct audiowrap_streams {
     std::vector<std::unique_ptr<audio_stream>> v;
     std::unique_ptr<windows_spatial_sink> win_spatial;
+    // The spatial sink failed on its own (not a device change, or its open hung): the miniaudio sink from then on.
+    bool win_spatial_disabled{};
     u32 device_channels{2}; // the open device's samples a frame; set before it starts
     audio_sink_preference open_sink_preference{audio_sink_preference::auto_detect};
     bool open_force_stereo_output{false};
@@ -340,7 +343,13 @@ static u32 pop_stereo(audio_stream &s, f32 *out, u32 want)
             return got;
         }
     }
-    if (channels == 6 && got && s.downmix_mode.load(std::memory_order_relaxed) == audio_downmix_mode::binaural) {
+    const audio_downmix_mode downmix = s.downmix_mode.load(std::memory_order_relaxed);
+    if (downmix != s.applied_downmix) {
+        // A live switch (set_downmix_mode): the binaural render starts again, without the old one's delays.
+        s.applied_downmix = downmix;
+        s.binaural.reset();
+    }
+    if (channels == 6 && got && downmix == audio_downmix_mode::binaural) {
         s.binaural.process(s.wide.data(), out, got);
         return got;
     }
@@ -732,6 +741,7 @@ audio_output_ring *audiowrap::add_stream(u32 sample_rate, u32 num_channels,
     s.sample_rate = sample_rate;
     s.mix_volume = mix_volume;
     s.downmix_mode.store(downmix, std::memory_order_relaxed);
+    s.applied_downmix = downmix;
 
     // Size by time, not the construction-time display rate: display timing can change live.
     // One second is still small (<1 MiB for a stereo 48kHz stream) and covers low-refresh modes.
@@ -804,9 +814,11 @@ bool audiowrap::spatial_sink_active() const noexcept
     return started && impl && impl->win_spatial && impl->win_spatial->running();
 }
 
+// The spatial sink stopped: its device changed, or it failed (then the next open takes the miniaudio sink).
 bool audiowrap::backend_invalidated() const noexcept
 {
-    return started && impl && impl->win_spatial && impl->win_spatial->invalidated();
+    return started && impl && impl->win_spatial &&
+           (impl->win_spatial->invalidated() || impl->win_spatial->failed());
 }
 
 // Set the pace ratio (host_refresh / guest_refresh) used by the refresh-snap feature. The audio callback
@@ -980,7 +992,7 @@ i32 audiowrap::init_backend()
     for (auto &sp : impl->v) wide |= sp->ring.channels == 6 && !(sp->spatial && sp->spatial->ready());
 
 #if defined(_WIN32)
-    if (wide && sink_preference == audio_sink_preference::win_spatial_bed) {
+    if (wide && sink_preference == audio_sink_preference::win_spatial_bed && !impl->win_spatial_disabled) {
         impl->win_spatial = std::make_unique<windows_spatial_sink>();
         if (impl->win_spatial->open(output_rate)) {
             const u32 dev_rate = impl->win_spatial->sample_rate();
@@ -1021,6 +1033,10 @@ i32 audiowrap::init_backend()
                 g_audio_capture = nullptr;
                 impl->v[0]->capture_source = false;
             }
+        }
+        if (impl->win_spatial->failed()) {
+            impl->win_spatial_disabled = true;
+            printf("\nAudio stream: Windows Spatial Audio failed, the 5.1 plays through the stereo output");
         }
         impl->win_spatial.reset();
     }
@@ -1100,6 +1116,11 @@ i32 audiowrap::init_backend()
 void audiowrap::shutdown_backend()
 {
     if (impl && impl->win_spatial) {
+        // A sink that stopped by itself, not for a device change, is not opened again: no reopen loop.
+        if (impl->win_spatial->failed()) {
+            impl->win_spatial_disabled = true;
+            printf("\nAudio stream: Windows Spatial Audio failed, the 5.1 plays through the stereo output");
+        }
         impl->win_spatial->stop();
         impl->win_spatial.reset();
         started = false;

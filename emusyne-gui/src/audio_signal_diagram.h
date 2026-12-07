@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cfloat>
+#include <cstdint>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -46,6 +47,7 @@ inline u32 audio_route_signature(const xbox_audio_route &route) noexcept {
     sig |= (route.host_channels & 0xFu) << 19;
     sig |= (static_cast<u32>(route.downmix) & 0x7u) << 23;
     if (route.force_stereo_output) sig |= (1u << 26);
+    sig |= (static_cast<u32>(route.dsp_mode) & 0x3u) << 27;
     return sig;
 }
 
@@ -69,8 +71,9 @@ inline void step_audio_route_alpha(u32 sig, u32 &last_sig, float &alpha, float d
 inline std::pair<const char *, const char *> xbox_audio_processor_title(
     const xbox_audio_route &route, const audio_ui_strings &s) noexcept {
     if (route.ring_channels == 2) {
-        return {s.proc_direct_2ch, route.sensaura_xtc ? s.proc_direct_2ch_sub : s.bus_2ch_sub};
+        return {s.proc_direct_2ch, route.sensaura_xtc ? s.proc_direct_2ch_sub : s.bus_2ch_game_sub};
     }
+    if (route.mac_spatial) return {s.proc_apple_spatial, s.proc_apple_spatial_sub};
     if (route.endpoint == xbox_audio_route::endpoint_kind::headphones) {
         switch (route.headphones) {
             case xbox_audio_route::hp_mode::binaural:
@@ -81,6 +84,8 @@ inline std::pair<const char *, const char *> xbox_audio_processor_title(
                     : std::pair<const char *, const char *>{s.proc_win_spatial, s.proc_win_spatial_sub};
             case xbox_audio_route::hp_mode::discrete_51:
                 return {s.proc_direct_51, s.proc_direct_51_sub};
+            case xbox_audio_route::hp_mode::game_stereo:
+                break;
         }
     }
     if (route.speakers == xbox_audio_route::spk_mode::surround_51) {
@@ -91,7 +96,7 @@ inline std::pair<const char *, const char *> xbox_audio_processor_title(
 
 inline bool is_xbox_audio_or_advanced_key(std::string_view category, std::string_view key) noexcept {
     if (category == "Audio") return true;
-    return category == "Advanced" && (key == "xbox_eeprom_audio" || key == "xbox_av_pack");
+    return category == "Advanced" && (key == "xbox_av_pack" || key == "xbox_symphony_ep");
 }
 
 inline bool is_xbox_audio_managed_option(const jsm_core_option &opt) noexcept {
@@ -127,36 +132,28 @@ inline i32 xbox_audio_option_val(const AppSettings &settings, const char *ck, co
     return settings.get_core_option(ck, key, implied);
 }
 
+// A preset's or Reset's value that clears the setting: the option's default (implied_option_default's) applies.
+constexpr i32 xbox_audio_default_value = INT32_MIN;
+
+inline bool xbox_audio_option_set(const AppSettings &settings, const char *ck, const char *key) {
+    return settings.get_core_option(ck, key, xbox_audio_default_value) != xbox_audio_default_value;
+}
+
 inline int detect_xbox_audio_preset(const AppSettings &settings, const full_system *fsys) {
     const char *ck = AppSettings::sys_to_core_key(jsm::systems::XBOX);
     if (!ck) return -1;
-
-    std::vector<jsm_core_option> defs;
-    populate_core_options(jsm::systems::XBOX, defs);
-    if (defs.empty()) return -1;
-
-    auto find_def = [&](const char *key, i32 fallback) -> i32 {
-        for (const jsm_core_option &opt : defs) {
-            if (opt.key[0] && std::strcmp(opt.key, key) == 0) return opt.value;
-        }
-        return fallback;
-    };
-
-    const i32 def_eeprom = find_def("xbox_eeprom_audio", -1);
-    const i32 def_av = find_def("xbox_av_pack", 1);
 
     const i32 endpoint = xbox_audio_option_val(settings, ck, fsys, "audio_endpoint", 0);
     const i32 hp_spatial = xbox_audio_option_val(settings, ck, fsys, "headphones_spatial", 0);
     const i32 spk_layout = xbox_audio_option_val(settings, ck, fsys, "speakers_layout", 0);
     const i32 xtc = xbox_audio_option_val(settings, ck, fsys, "xbox_sensaura_xtc", 0);
-    const i32 dsp = xbox_audio_option_val(settings, ck, fsys, "xbox_dsp_emulation", -1);
-    const i32 eeprom = xbox_audio_option_val(settings, ck, fsys, "xbox_eeprom_audio", def_eeprom);
-    const i32 av_pack = xbox_audio_option_val(settings, ck, fsys, "xbox_av_pack", def_av);
+    // Unset is Automatic: the low-power default (Symphony) is no choice of the user's.
+    const i32 dsp = settings.get_core_option(ck, "xbox_dsp_emulation", -1);
 
-    if (dsp == 0) return 4;
-    if (dsp != -1 || xtc != 0 || eeprom != def_eeprom || av_pack != def_av) return -1;
+    if (dsp == 2) return 4;
+    if (dsp != -1 || xtc != 0 || xbox_audio_option_set(settings, ck, "xbox_av_pack")) return -1;
     if (endpoint == 0 && hp_spatial == 0 && spk_layout == 0) return 0;
-    if (endpoint == 1 && hp_spatial == 0) return 1;
+    if (endpoint == 1 && hp_spatial == 2) return 1;
     if (endpoint == 2 && spk_layout == 2) return 2;
     if (endpoint == 2 && spk_layout == 1) return 3;
     return -1;
@@ -169,34 +166,34 @@ inline audio_preset_result commit_xbox_audio_updates(
     if (!ck) return res;
 
     const bool xbox_live = (fsys && fsys->sys && fsys->sys->kind == jsm::systems::XBOX);
-    const bool prev_eeprom_stereo = resolve_xbox_audio_route(settings, ck).eeprom_stereo;
-
-    auto apply_one = [&](const char *key, i32 value) {
-        settings.set_core_option(ck, key, value);
-        if (xbox_live) {
-            for (jsm_core_option &live_opt : fsys->sys->options) {
-                if (live_opt.key[0] && std::strcmp(live_opt.key, key) == 0) {
-                    live_opt.value = value;
-                    break;
-                }
-            }
-        }
-        sync_xbox_audio_option_change(settings, ck, key, value, xbox_live ? fsys->sys : nullptr);
-    };
+    const xbox_audio_route prev_route = resolve_xbox_audio_route(settings, ck);
 
     for (const auto &[key, value] : updates) {
-        apply_one(key, value);
+        if (value == xbox_audio_default_value) settings.clear_core_option(ck, key);
+        else settings.set_core_option(ck, key, value);
     }
+
+    // The values the options now have, defaults resolved after every update (they follow the route).
+    auto effective = [&](const char *key, i32 value) -> i32 {
+        if (value != xbox_audio_default_value) return value;
+        return settings.get_core_option(ck, key, implied_option_default(settings, ck, jsm::systems::XBOX, key,
+                                                                         core_option_default(jsm::systems::XBOX, key)));
+    };
 
     if (xbox_live) {
         const u32 active_ch = fsys->active_audio_ring_channels;
         for (const auto &[key, value] : updates) {
-            for (const jsm_core_option &live_opt : fsys->sys->options) {
+            const i32 now = effective(key, value);
+            for (jsm_core_option &live_opt : fsys->sys->options) {
                 if (!live_opt.key[0] || std::strcmp(live_opt.key, key) != 0) continue;
+                live_opt.value = now;
                 const bool is_live_opt = !live_opt.construct_only &&
                     xbox_audio_option_live(key, settings, ck, active_ch);
                 if (live_opt.consumer == COC_core && is_live_opt) {
-                    fsys->sys->option_changed(key, value);
+                    if (std::strcmp(key, "xbox_dsp_emulation") == 0)
+                        sync_xbox_audio_option_change(settings, ck, key, now, fsys->sys);
+                    else
+                        fsys->sys->option_changed(key, now);
                 }
                 break;
             }
@@ -204,9 +201,11 @@ inline audio_preset_result commit_xbox_audio_updates(
         fsys->apply_live_xbox_audio(settings);
     }
 
-    const bool new_eeprom_stereo = resolve_xbox_audio_route(settings, ck).eeprom_stereo;
+    const xbox_audio_route new_route = resolve_xbox_audio_route(settings, ck);
     res.applied = true;
-    res.restart_required = xbox_live && (prev_eeprom_stereo != new_eeprom_stereo);
+    // The console's audio settings follow the route (implied_option_default): they take a restart.
+    res.restart_required = xbox_live && (prev_route.eeprom_stereo != new_route.eeprom_stereo ||
+                                         prev_route.ring_channels != new_route.ring_channels);
     return res;
 }
 
@@ -215,34 +214,22 @@ inline audio_preset_result apply_xbox_audio_preset(
     const char *ck = AppSettings::sys_to_core_key(jsm::systems::XBOX);
     if (!ck || preset_index < 0 || preset_index > 4) return {};
 
-    std::vector<jsm_core_option> defs;
-    populate_core_options(jsm::systems::XBOX, defs);
-    if (defs.empty()) return {};
-
-    auto find_def = [&](const char *key, i32 fallback) -> i32 {
-        for (const jsm_core_option &opt : defs) {
-            if (opt.key[0] && std::strcmp(opt.key, key) == 0) return opt.value;
-        }
-        return fallback;
-    };
-
     std::vector<std::pair<const char *, i32>> updates;
     if (preset_index == 4) {
-        updates.push_back({"xbox_dsp_emulation", 0});
+        updates.push_back({"xbox_dsp_emulation", 2}); // Symphony
     } else {
-        updates.push_back({"xbox_dsp_emulation", -1});
-        updates.push_back({"xbox_sensaura_xtc", 0});
-        updates.push_back({"xbox_eeprom_audio", find_def("xbox_eeprom_audio", -1)});
-        updates.push_back({"xbox_av_pack", find_def("xbox_av_pack", 1)});
+        updates.push_back({"xbox_dsp_emulation", xbox_audio_default_value});
+        updates.push_back({"xbox_sensaura_xtc", xbox_audio_default_value});
+        updates.push_back({"xbox_av_pack", xbox_audio_default_value});
         switch (preset_index) {
             case 0:
-                updates.push_back({"audio_endpoint", 0});
-                updates.push_back({"headphones_spatial", 0});
-                updates.push_back({"speakers_layout", 0});
+                updates.push_back({"audio_endpoint", xbox_audio_default_value});
+                updates.push_back({"headphones_spatial", xbox_audio_default_value});
+                updates.push_back({"speakers_layout", xbox_audio_default_value});
                 break;
             case 1:
                 updates.push_back({"audio_endpoint", 1});
-                updates.push_back({"headphones_spatial", 0});
+                updates.push_back({"headphones_spatial", 2}); // OS Spatial Audio, else Built-in Binaural
                 break;
             case 2:
                 updates.push_back({"audio_endpoint", 2});
@@ -270,11 +257,12 @@ inline audio_preset_result reset_xbox_audio_defaults(AppSettings &settings, full
     populate_core_options(jsm::systems::XBOX, defs);
     if (defs.empty()) return {true, false};
 
+    // Every Audio option back to its default: unset, so the defaults that follow the computer apply.
     std::vector<std::pair<const char *, i32>> updates;
     updates.reserve(defs.size());
     for (const jsm_core_option &opt : defs) {
         if (opt.key[0] && !opt.runtime_only && is_xbox_audio_managed_option(opt)) {
-            updates.push_back({opt.key, opt.value});
+            updates.push_back({opt.key, xbox_audio_default_value});
         }
     }
     return commit_xbox_audio_updates(settings, fsys, ck, updates);
@@ -366,20 +354,22 @@ inline void draw_audio_signal_path(ImDrawList *dl, ImVec2 origin, float avail_w,
     const bool hp = route.endpoint == xbox_audio_route::endpoint_kind::headphones;
     const auto proc = xbox_audio_processor_title(route, str);
 
-    const char *src_title = route.dsp_accurate ? str.src_gp_jit : str.src_gp_hle;
-    const char *src_sub = route.dsp_accurate ? str.src_sub_jit : str.src_sub_hle;
+    const char *src_title = route.dsp_mode == 1 ? str.src_gp_jit : route.dsp_mode == 2 ? str.src_gp_hle : str.src_gp_off;
+    const char *src_sub = route.dsp_mode == 1 ? str.src_sub_jit : route.dsp_mode == 2 ? str.src_sub_hle : str.src_sub_off;
 
     const char *bus_title = route.ring_channels == 2
-        ? (route.sensaura_xtc ? str.bus_2ch_xtc : str.bus_2ch_sub)
+        ? (route.sensaura_xtc ? str.bus_2ch_xtc : str.bus_2ch_game)
         : str.bus_6ch;
     const char *bus_sub = route.ring_channels == 2
-        ? (route.sensaura_xtc ? str.bus_2ch_sub : "2ch Float")
+        ? (route.sensaura_xtc ? str.bus_2ch_sub : str.bus_2ch_game_sub)
         : str.bus_6ch_sub;
 
     const char *ep_title = hp ? str.ep_headphones : str.ep_speakers;
     const char *ep_sub = "2.0 Stereo";
     if (route.ring_channels == 2) {
         ep_sub = "2.0 Stereo";
+    } else if (route.mac_spatial) {
+        ep_sub = "Apple Spatial";
     } else if (hp && route.headphones == xbox_audio_route::hp_mode::os_spatial) {
         ep_sub = route.mac_spatial ? "Apple Spatial" : "Spatial 6ch Bed";
     } else if (hp && route.headphones == xbox_audio_route::hp_mode::binaural) {
@@ -391,11 +381,14 @@ inline void draw_audio_signal_path(ImDrawList *dl, ImVec2 origin, float avail_w,
 
     const char *proc_to_ep_badge = "2ch";
     if (route.ring_channels != 2) {
-        if (hp) {
+        if (route.mac_spatial) {
+            proc_to_ep_badge = "Spatial";
+        } else if (hp) {
             switch (route.headphones) {
                 case xbox_audio_route::hp_mode::os_spatial: proc_to_ep_badge = "Spatial"; break;
                 case xbox_audio_route::hp_mode::binaural: proc_to_ep_badge = "Binaural"; break;
                 case xbox_audio_route::hp_mode::discrete_51: proc_to_ep_badge = "5.1"; break;
+                case xbox_audio_route::hp_mode::game_stereo: break;
             }
         } else if (route.speakers == xbox_audio_route::spk_mode::surround_51) {
             proc_to_ep_badge = "5.1";
@@ -412,7 +405,7 @@ inline void draw_audio_signal_path(ImDrawList *dl, ImVec2 origin, float avail_w,
     };
 
     const std::array<node_spec, 4> nodes = {{
-        {"DSP SOURCE", src_title, src_sub, route.dsp_accurate ? stage_tone::source_green : stage_tone::warm_amber, false},
+        {"DSP SOURCE", src_title, src_sub, route.dsp_mode == 1 ? stage_tone::source_green : stage_tone::warm_amber, false},
         {"MIX BUS", bus_title, bus_sub, route.ring_channels == 6 ? stage_tone::active_blue : stage_tone::warm_amber, false},
         {"PROCESSOR", proc.first, proc.second, stage_tone::active_blue, false},
         {nullptr, ep_title, ep_sub, stage_tone::active_blue, true},

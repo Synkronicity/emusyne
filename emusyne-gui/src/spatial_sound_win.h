@@ -30,9 +30,12 @@ public:
     bool start(mix_callback_fn cb, void *user_data);
     void stop();
     bool running() const noexcept;
+    // Stopped for its device: the default output changed, or the stream's resources went.
     bool invalidated() const noexcept;
+    // Stopped by itself otherwise (a failed start or update), or its open hung: not worth opening again.
+    bool failed() const noexcept;
     u32  sample_rate() const noexcept;
 private:
     struct impl;
-    std::unique_ptr<impl> p;
+    std::shared_ptr<impl> p; // the worker holds it too: an open that hangs leaves it to the worker
 };

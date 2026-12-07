@@ -1743,7 +1743,7 @@ static bool is_xbox_audio_choice_available(const jsm_core_option &opt, int idx,
         if (val == 2) return resolve_xbox_audio_route(settings, core_key).os_spatial_available;
         if (val == 3) return resolve_xbox_audio_route(settings, core_key).discrete_51_available;
     } else if (std::strcmp(opt.key, "speakers_layout") == 0) {
-        if (val == 2) return resolve_xbox_audio_route(settings, core_key).discrete_51_available;
+        if (val == 2) return resolve_xbox_audio_route(settings, core_key).speakers_51_available;
     }
     return true;
 }

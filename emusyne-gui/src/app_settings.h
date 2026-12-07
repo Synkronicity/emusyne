@@ -357,6 +357,8 @@ public:
     // Per-core configurable options  (INI: [core_opts.{core_key}])
     i32  get_core_option(const char* core_key, const char* opt_key, i32 default_val) const;
     void set_core_option(const char* core_key, const char* opt_key, i32 value);
+    // Drops the option's setting: its default (implied_option_default's, where there is one) applies again.
+    void clear_core_option(const char* core_key, const char* opt_key);
     void set_core_option_transient(
             const char* core_key, const char* opt_key, i32 value);
     // String-valued options (used for OPTION_STRING kind, e.g. BIOS boot card name)

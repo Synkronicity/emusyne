@@ -7225,7 +7225,7 @@ static void render_core_option_row(jsm_core_option& opt, full_system* fsys,
                 if (val == 2) return cached_route->os_spatial_available;
                 if (val == 3) return cached_route->discrete_51_available;
             } else if (is_spk_layout) {
-                if (val == 2) return cached_route->discrete_51_available;
+                if (val == 2) return cached_route->speakers_51_available;
             }
             return true;
         };
@@ -7252,7 +7252,9 @@ static void render_core_option_row(jsm_core_option& opt, full_system* fsys,
 #endif
                     } else {
 #if defined(_WIN32)
-                        ImGui::SetTooltip("Requires a 5.1 or 7.1 playback device with Windows Spatial Sound turned off.");
+                        ImGui::SetTooltip("Requires an output with more than two channels: a 5.1 or 7.1 device, or Windows Sonic / Dolby Atmos.");
+#elif defined(__APPLE__)
+                        ImGui::SetTooltip(is_spk_layout ? "Requires macOS 12 or later." : "Requires a 5.1 or 7.1 playback device.");
 #else
                         ImGui::SetTooltip("Requires a 5.1 or 7.1 playback device.");
 #endif
@@ -9844,8 +9846,8 @@ void imgui_emusyne_app::render_settings_page_audio()
                 } else if (hp_opt == 2 && !route.os_spatial_available) {
                     fallback_note = "Note: OS Spatial Audio is off in system settings \xe2\x80\x94 using Built-in Binaural.";
                 }
-            } else if (spk_opt == 2 && !route.discrete_51_available) {
-                fallback_note = "Note: 5.1 Surround is unavailable on the active output \xe2\x80\x94 using 2.0 Stereo.";
+            } else if (spk_opt == 2 && !route.speakers_51_available) {
+                fallback_note = "Note: 5.1 Surround is unavailable on the active output \xe2\x80\x94 using Stereo (2.0, the 5.1 folded down).";
             }
             if (fallback_note) {
                 ImGui::Spacing();

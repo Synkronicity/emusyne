@@ -135,6 +135,7 @@ struct windows_spatial_sink::impl {
     std::atomic<bool> open_ok{false};
     std::atomic<bool> running{false};
     std::atomic<bool> invalidated{false};
+    std::atomic<bool> failed{false};
     std::atomic<bool> stop_requested{false};
     std::atomic<u32> rate{48000};
     mix_callback_fn cb{};
@@ -145,6 +146,7 @@ struct windows_spatial_sink::impl {
         if (go_event) { CloseHandle(go_event); go_event = nullptr; }
         if (stop_event) { CloseHandle(stop_event); stop_event = nullptr; }
     }
+    ~impl() { close_events(); }
 
     void thread_main(u32 preferred_rate) noexcept {
         using av_set_fn = HANDLE(WINAPI *)(LPCWSTR, LPDWORD);
@@ -296,6 +298,7 @@ struct windows_spatial_sink::impl {
             }
 
             if (FAILED(stream->Start())) {
+                failed.store(true, std::memory_order_release);
                 running.store(false, std::memory_order_release);
                 return;
             }
@@ -382,6 +385,9 @@ struct windows_spatial_sink::impl {
                 if (FAILED(end_hr) || !bed_ok) break;
             }
 
+            // Every way out but stop() and a lost device is a failure the owner reopens from (backend_invalidated).
+            if (!stop_requested.load(std::memory_order_acquire) && !invalidated.load(std::memory_order_acquire))
+                failed.store(true, std::memory_order_release);
             for (auto &obj : objects) obj.reset();
             stream->Stop();
             running.store(false, std::memory_order_release);
@@ -391,7 +397,7 @@ struct windows_spatial_sink::impl {
     }
 };
 
-windows_spatial_sink::windows_spatial_sink() : p(std::make_unique<impl>()) {}
+windows_spatial_sink::windows_spatial_sink() : p(std::make_shared<impl>()) {}
 
 windows_spatial_sink::~windows_spatial_sink() {
     stop();
@@ -401,6 +407,7 @@ bool windows_spatial_sink::open(u32 preferred_rate) {
     if (!p) return false;
     stop();
     p->invalidated.store(false, std::memory_order_relaxed);
+    p->failed.store(false, std::memory_order_relaxed);
     p->stop_requested.store(false, std::memory_order_relaxed);
     p->open_ok.store(false, std::memory_order_relaxed);
     p->running.store(false, std::memory_order_relaxed);
@@ -416,8 +423,17 @@ bool windows_spatial_sink::open(u32 preferred_rate) {
         return false;
     }
 
-    p->worker = std::thread([this, preferred_rate] { p->thread_main(preferred_rate); });
-    WaitForSingleObject(p->ready_event, INFINITE);
+    p->worker = std::thread([self = p, preferred_rate] { self->thread_main(preferred_rate); });
+    // Endpoint activation can hang in a broken audio driver: past a few seconds the worker is left to finish
+    // (or not) on its own, holding its own state, and the sink reports a failure.
+    if (WaitForSingleObject(p->ready_event, 5000) != WAIT_OBJECT_0) {
+        p->stop_requested.store(true, std::memory_order_release);
+        SetEvent(p->stop_event);
+        p->worker.detach();
+        p = std::make_shared<impl>();
+        p->failed.store(true, std::memory_order_release);
+        return false;
+    }
     if (!p->open_ok.load(std::memory_order_acquire)) {
         stop();
         return false;
@@ -450,6 +466,10 @@ bool windows_spatial_sink::running() const noexcept {
 
 bool windows_spatial_sink::invalidated() const noexcept {
     return p && p->invalidated.load(std::memory_order_acquire);
+}
+
+bool windows_spatial_sink::failed() const noexcept {
+    return p && p->failed.load(std::memory_order_acquire);
 }
 
 u32 windows_spatial_sink::sample_rate() const noexcept {
@@ -499,13 +519,14 @@ void open_windows_sound_settings() {
 }
 #else
 struct windows_spatial_sink::impl {};
-windows_spatial_sink::windows_spatial_sink() : p(std::make_unique<impl>()) {}
+windows_spatial_sink::windows_spatial_sink() : p(std::make_shared<impl>()) {}
 windows_spatial_sink::~windows_spatial_sink() = default;
 bool windows_spatial_sink::open(u32) { return false; }
 bool windows_spatial_sink::start(mix_callback_fn, void *) { return false; }
 void windows_spatial_sink::stop() {}
 bool windows_spatial_sink::running() const noexcept { return false; }
 bool windows_spatial_sink::invalidated() const noexcept { return false; }
+bool windows_spatial_sink::failed() const noexcept { return false; }
 u32 windows_spatial_sink::sample_rate() const noexcept { return 48000u; }
 windows_sound_output probe_windows_sound_output() { return {}; }
 void open_windows_sound_settings() {}
