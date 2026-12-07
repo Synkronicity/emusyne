@@ -1294,11 +1294,30 @@ void console_ui::render_surround_question(imgui_emusyne_app &app) {
         text(dl, 22 * s, {ra.x + 22 * s, ra.y + (rb.y - ra.y - 22 * s) * 0.5f}, focused ? COL_TEXT : COL_DIM,
              answers[i]);
     }
-    const int clicked = clickable_hints(dl, {x, b.y - 50 * s}, s, {{"A", "Choose"}, {"B", "Skip"}}, !first);
+    const int clicked = clickable_hints(dl, {x, b.y - 50 * s}, s,
+                                        {{"A", "Choose"}, {"X", astr.surround_question_advanced}, {"B", "Skip"}}, !first);
     if (first) return;
     // Skipped: the default stays, and the question is not asked again.
     if (chosen || clicked == 0) app.answer_surround_question(surround_focus == 0 ? 1 : 0);
-    else if (nav.back || clicked == 1) app.answer_surround_question(-1);
+    else if (nav.alt || clicked == 1) app.answer_surround_question(surround_focus == 0 ? 1 : 0, false);
+    else if (nav.back || clicked == 2) app.answer_surround_question(-1);
+}
+
+void console_ui::open_audio_advanced(imgui_emusyne_app &app) {
+    audio_advanced_open = true;
+    settings_focus = 0;
+    list_scroll = 0;
+    if (!app.fsys || !app.fsys->machine) {
+        current = screen::audio_settings;
+        return;
+    }
+    // A loaded game: its menu's Audio page; leaving the menu starts the game.
+    menu_open = true;
+    audio_back = 0;
+    menu_page = 7;
+    menu_focus = 0;
+    resume_on_close = true;
+    resume_pending = false;
 }
 
 // ── Game saves (the Xbox's) ─────────────────────────────────────────────────────────────────────

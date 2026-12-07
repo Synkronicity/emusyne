@@ -72,6 +72,7 @@ struct console_ui {
     [[nodiscard]] std::string recent_toast() const;
     void render_xbox_disk_choice(imgui_emusyne_app &app);
     void render_surround_question(imgui_emusyne_app &app);
+    void open_audio_advanced(imgui_emusyne_app &app); // Audio settings, Advanced open (from the 5.1 question)
     // A load error (application.cpp's load_error_*), over the console: the desktop's modal takes a mouse.
     // One that refuse_off_on_host raised can turn its system on here.
     void render_load_error(imgui_emusyne_app &app);

@@ -90,6 +90,7 @@ struct audio_ui_strings {
         "Enable 5.1 surround sound? You can change this later in Settings > Audio.";
     const char *surround_question_yes = "Yes, and down-mix to 2.0 when 5.1 isn't available";
     const char *surround_question_no = "No, always use 2.0";
+    const char *surround_question_advanced = "Advanced audio settings\xe2\x80\xa6";
 
     // Status notices
     const char *status_preset_applied = "Audio preset applied";

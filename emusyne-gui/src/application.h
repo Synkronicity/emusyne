@@ -181,7 +181,9 @@ struct imgui_emusyne_app {
     bool surround_question_yes{};
     bool surround_question_due() const;
     void render_surround_question();
-    void answer_surround_question(int answer);
+    // play false: the answer is kept, the game stays off, and Settings > Audio opens with Advanced shown.
+    void answer_surround_question(int answer, bool play = true);
+    bool audio_advanced_reveal{};
     // A question before the machine starts (its hard disk, 5.1 surround sound) is open.
     bool start_question_open() const { return xbox_disk_choice.open || surround_question_open; }
     // The Xbox's own hard disk: Xbox.qcow2 in the saves folder's Xbox folder.

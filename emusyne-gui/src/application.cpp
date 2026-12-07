@@ -9872,6 +9872,10 @@ void imgui_emusyne_app::render_settings_page_audio()
 
         if (!adv_audio_opts.empty()) {
             ImGui::Spacing();
+            if (audio_advanced_reveal) {
+                ImGui::SetNextItemOpen(true);
+                audio_advanced_reveal = false;
+            }
             if (ImGui::TreeNode(astr.advanced_section)) {
                 for (jsm_core_option *opt : adv_audio_opts) {
                     render_core_option_row(*opt, xbox_live ? fsys : nullptr, settings, xbox_ck,
@@ -15463,7 +15467,7 @@ bool imgui_emusyne_app::surround_question_due() const
     return !settings.get_core_option(ck, "surround_51_asked", 0) && !xbox_audio_option_set(settings, ck, "surround_51");
 }
 
-void imgui_emusyne_app::answer_surround_question(int answer)
+void imgui_emusyne_app::answer_surround_question(int answer, bool play)
 {
     surround_question_open = false;
     const char *ck = AppSettings::sys_to_core_key(jsm::systems::XBOX);
@@ -15477,7 +15481,17 @@ void imgui_emusyne_app::answer_surround_question(int answer)
         fsys->apply_core_options(settings, ck);
         fsys->restart_audio(settings);
     }
-    do_play();
+    if (play) {
+        do_play();
+        return;
+    }
+    if (console.active) {
+        console.open_audio_advanced(*this);
+        return;
+    }
+    show_settings_window = true;
+    settings_nav = 8;
+    audio_advanced_reveal = true;
 }
 
 void imgui_emusyne_app::render_surround_question()
@@ -15513,9 +15527,11 @@ void imgui_emusyne_app::render_surround_question()
     ImGui::Spacing();
     const bool ok = ImGui::Button("OK", ImVec2(120, 0));
     ImGui::SetItemDefaultFocus();
-    if (ok) ImGui::CloseCurrentPopup();
+    ImGui::SameLine();
+    const bool advanced = ImGui::Button(astr.surround_question_advanced);
+    if (ok || advanced) ImGui::CloseCurrentPopup();
     ImGui::EndPopup();
-    if (ok) answer_surround_question(surround_question_yes ? 1 : 0);
+    if (ok || advanced) answer_surround_question(surround_question_yes ? 1 : 0, ok);
 }
 
 void imgui_emusyne_app::do_play()
