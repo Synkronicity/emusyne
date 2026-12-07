@@ -142,6 +142,53 @@ std::vector<guest_patch> make() {
                     {{0xbc1bc, NOP}},
                     true});
 
+    // The same four in the 17559 kernel and hypervisor, each found by the same code (the owner's
+    // decisions above, 2026-12-03 and 2026-12-04, carried to the newer system). Without them its
+    // dashboard showed a disc title's Play Game and nothing came of pressing it.
+
+    // Controller security: the version compare's branch at 0x800DBBD8 and its failure (C0051012)
+    // before the completion; hooked to the completion with status 0 (0x800DBA54: mr r3,r31; bl
+    // 0x800D7468), as 1888's 0x800A8C3C.
+    list.push_back({"controller security (17559)", "xbox360 kernel",
+                    "the controller security method's challenge rounds (17559: 0x800DBBD8) hooked to pass after the "
+                    "identification block: no controller key (the owner's decision)",
+                    run(0xdbbd8, std::array<u32, 5>{0x40990010, 0x3c80c005, 0x60841012, 0x4bfffe74, 0x4bfffb91}),
+                    {{0xdbbd8, 0x38800000}, {0xdbbdc, 0x48000000u | ((0xdba54 - 0xdbbdc) & 0x03fffffc)}},
+                    true});
+
+    // The hard drive's security sector: after the sector-count checks (0x8015DA94), its hash
+    // (0x80114D78) and the RSA check with key 2 (0x80109C90); hooked from 0x8015DA9C to the success
+    // path (0x8015DAD8: the logo hash kept, the next request, the count returned), as 1888's 0x800DD874.
+    list.push_back({"hard drive security sector (17559)", "xbox360 kernel",
+                    "the hard drive security sector's signature check (17559: 0x8015DA9C) hooked to pass after its "
+                    "strings and sector count match: no signature (the owner's decision)",
+                    run(0x15da94, std::array<u32, 4>{0x2b1f015c, 0x419a0070, 0x39400014, 0x39210060}),
+                    {{0x15da9c, 0x48000000u | (0x15dad8 - 0x15da9c)}},
+                    true});
+
+    // The disc media check of XGD2-only titles in the 17559 hypervisor: 0x24D58 compares an
+    // authenticated disc's media ID with the image's; its failure (C0050002) at 0x2CC8C. The branch
+    // at 0x2CC88 made to take the passing path, as 1888's 0x3250.
+    list.push_back({"disc media check (17559)", "xbox360 hypervisor",
+                    "the disc media check of XGD2-only titles (17559: 0x2CC88) hooked to pass: no disc "
+                    "authenticates without its security sector (the owner's decision)",
+                    run(0x2cc80, std::array<u32, 5>{0x4bff80d9, 0x2b030000, 0x409a0010, 0x3fe0c005, 0x63ff0002}),
+                    {{0x2cc88, 0x48000000u | (0x2cc98 - 0x2cc88)}},
+                    true});
+
+    // A console certificate's Microsoft signature in the 17559 kernel's
+    // XeKeysConsoleSignatureVerification (export 0x257, 0x8010BF20): the certificate's 168 bytes hashed
+    // (0x80114D78), its signature checked with key 0x3C (or 0x3A for the other console type) at
+    // 0x8010C020; the failure branch at 0x8010C028 made a nop. The content's own signature is still
+    // checked with the certificate's key (0x8010C058), as 1888's 0x800BC1BC.
+    list.push_back({"console certificate signature (17559)", "xbox360 kernel",
+                    "a console certificate's Microsoft signature (17559: 0x8010C028, in "
+                    "XeKeysConsoleSignatureVerification) passed over; the signature it carries is still checked with "
+                    "its key: the made-up console's certificate cannot carry Microsoft's (the owner's decision)",
+                    run(0x10c018, std::array<u32, 5>{0x389f00a8, 0x38610060, 0x4bffdbf1, 0x28030000, 0x4182ff6c}),
+                    {{0x10c028, NOP}},
+                    true});
+
     return list;
 }
 
