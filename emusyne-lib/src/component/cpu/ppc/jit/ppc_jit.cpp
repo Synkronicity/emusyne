@@ -744,8 +744,8 @@ struct compiler {
         if (spec_done != ~0u) a.bind(spec_done, a.pos());
         return result::done;
     }
-    // The floating-point instructions (ppc_fpu.cpp's semantics), under the block's G_FP guard.
-    static bool fp_name(std::string_view n) { return n.size() > 1 && (n[0] == 'f' || n.substr(0, 2) == "lf" || n.substr(0, 3) == "stf"); }
+    // The floating-point instructions (ppc_fpu.cpp's semantics; fp_named: f*, lf*, stf*), under the
+    // block's G_FP guard.
     result emit_fp(u32 op, std::string_view name, op_id id, u32 index);
     // The vector unit's loads, stores, bitwise ops and permutes (ppc_vmx.cpp's), under G_VEC: a
     // vector register's four words lie as element 0 first, each word's bytes big-endian, so a
@@ -1670,7 +1670,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     }
     if (L.guards) {
         const result r = emit_fp(op, name, id, index);
-        if (r != result::end_before || fp_name(name)) return r;
+        if (r != result::end_before || fp_named(id)) return r;
         const result v = emit_vmx(op, name, id, index);
         if (v != result::end_before) return v;
     }
@@ -2219,8 +2219,8 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, op_id id, u32 
 }
 
 compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32 index) {
-    const bool v128 = name.size() > 3 && name.substr(name.size() - 3) == "128";
-    const std::string_view base = v128 ? name.substr(0, name.size() - 3) : name;
+    const bool v128 = vmx128(id);
+    const std::string_view base = v128 ? name.substr(0, name.size() - 3) : name; // for its letters, after an id matched
     const op_id bid = vmx_base(id);
     const u32 d = v128 ? (((op >> 21) & 31) | (((op >> 2) & 3) << 5)) : ((op >> 21) & 31);
     const u32 va = v128 ? (((op >> 16) & 31) | (((op >> 5) & 1) << 5) | (((op >> 10) & 1) << 6)) : ((op >> 16) & 31);
@@ -2504,14 +2504,14 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
         a.str_off(T1, CPU, L.vscr, 4);
         return result::done;
     }
-    // vcfsx/vcfux: words to floats scaled by 2^-UIMM (cfx: no result is denormal, so one rounding
-    // is the C code's two).
-    if (!v128 && (id == op_id::vcfsx || id == op_id::vcfux)) {
+    // vcfsx/vcfux, and VMX128's vcsxwfp128/vcuxwfp128 (VX128_3: UIMM in the same bits): words to
+    // floats scaled by 2^-UIMM (cfx: no result is denormal, so one rounding is the C code's two).
+    if ((!v128 && (id == op_id::vcfsx || id == op_id::vcfux)) || id == op_id::vcsxwfp128 || id == op_id::vcuxwfp128) {
         uses_vec = true;
         vbase();
         vld(0, vb);
         vmx_nearest_begin();
-        a.cvtf_4s(1, 0, id == op_id::vcfsx, (op >> 16) & 31);
+        a.cvtf_4s(1, 0, id == op_id::vcfsx || id == op_id::vcsxwfp128, (op >> 16) & 31);
         vmx_nearest_end();
         vst(1, d);
         return result::done;
@@ -2882,11 +2882,11 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
         return result::done;
     }
     // vperm: byte i of vD is byte (vC's byte i & 31) of vA then vB, big-endian: a two-register tbl
-    // of the big-endian bytes.
-    if (id == op_id::vperm) {
+    // of the big-endian bytes. vperm128 (VX128_2): the same, vC in bits 6-8 (v0-v7).
+    if (bid == op_id::vperm) {
         uses_vec = true;
         vbase();
-        const u32 vc = (op >> 6) & 31;
+        const u32 vc = v128 ? (op >> 6) & 7 : (op >> 6) & 31;
         vld(0, va);
         vld(1, vb);
         vld(2, vc);
@@ -3507,15 +3507,11 @@ struct loop_plan {
 std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool sf, u32 *ends_at_op, const loop_plan *keep,
                                            loop_plan *dry, bool guarded, bool free_layout);
 
-// An instruction FP's or VMX's emitter might take (a generous reading of its name: a block without
-// one needs no guard store).
+// An instruction FP's or VMX's emitter might take (a generous reading of its name, made once by
+// tools/ppc_op_ids.py: a block without one needs no guard store).
 bool maybe_fp_or_vec(u32 op) {
     const op_entry *e = PPC::decode(op);
-    if (!e) return false;
-    const std::string_view n = e->name;
-    return !n.empty() && (n[0] == 'f' || n[0] == 'v' || n.substr(0, 2) == "lf" || n.substr(0, 3) == "stf" ||
-                          n.substr(0, 2) == "lv" || n.substr(0, 3) == "stv" || n.substr(0, 3) == "mff" ||
-                          n.substr(0, 4) == "mtfs" || n == "mfvscr" || n == "mtvscr" || n.substr(0, 2) == "ds");
+    return e && fp_or_vec_named(e->id);
 }
 
 std::unique_ptr<native_block> compile_trace_direct(const layout &L, const trace &t, bool sf, u32 *ends_at_op, bool free_layout);

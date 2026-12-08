@@ -26,6 +26,15 @@ ROW = re.compile(r'^(\s*\{[^"]*"([^"]+)",\s*form::\w+,\s*[\w:]+)(,\s*op_id::\w+)
 VROW = re.compile(r'^\s*E\(\s*\w+,\s*[^,]+,\s*(\w+),\s*\w+\)', re.M)
 
 
+def flags(n):
+    f = 1 if n.endswith('128') else 0
+    if len(n) > 1 and (n[0] == 'f' or n.startswith(('lf', 'stf'))):
+        f |= 2
+    if n and (n[0] in 'fv' or n.startswith(('lf', 'stf', 'lv', 'stv', 'mff', 'mtfs', 'ds')) or n in ('mfvscr', 'mtvscr')):
+        f |= 4
+    return f
+
+
 def main():
     names = []
     lines = OPS.read_text().split('\n')
@@ -78,6 +87,17 @@ def main():
     h += [f'    op_id::{b},' for b in base]
     h += ['};',
           'constexpr op_id vmx_base(op_id o) { return op_id_vmx_base[static_cast<u16>(o)]; }', '',
+          '// Each op\'s class by its mnemonic, worked out here once so the JIT tests a bit, not a name:',
+          '// OP_VMX128 a VMX128 form (its own register fields), OP_FP an FP instruction (f*, lf*, stf*:',
+          '// the FP emitter\'s), OP_FP_OR_VEC one an FP or VMX emitter might take (a block with none',
+          '// needs no guard store).',
+          'enum : u8 { OP_VMX128 = 1, OP_FP = 2, OP_FP_OR_VEC = 4 };',
+          'inline constexpr u8 op_id_flags[] = {', '    0,']
+    h += [f'    {flags(n)},' for n in names]
+    h += ['};',
+          'constexpr bool vmx128(op_id o) { return op_id_flags[static_cast<u16>(o)] & OP_VMX128; }',
+          'constexpr bool fp_named(op_id o) { return op_id_flags[static_cast<u16>(o)] & OP_FP; }',
+          'constexpr bool fp_or_vec_named(op_id o) { return op_id_flags[static_cast<u16>(o)] & OP_FP_OR_VEC; }', '',
           '} // namespace PPC', '']
     OUT.write_text('\n'.join(h))
     print(f'{len(names)} ops: {OUT.relative_to(ROOT.parent.parent.parent.parent.parent)}')
