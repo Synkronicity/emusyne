@@ -70,7 +70,7 @@ modules:
         -DCMAKE_INSTALL_PREFIX=/app
         -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
         -DCMAKE_AR=/usr/lib/sdk/llvm23/bin/llvm-ar -DCMAKE_RANLIB=/usr/lib/sdk/llvm23/bin/llvm-ranlib
-        "-DCMAKE_CXX_FLAGS=-stdlib=libc++ -nostdinc++ -isystem /app/libcxx/include/c++/v1"
+        "-DCMAKE_CXX_FLAGS=-stdlib++-isystem /app/libcxx/include/c++/v1"
         "-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld -stdlib=libc++ -rdynamic -L/app/libcxx/lib"
         -DEMUSYNE_CORES=xbox
         -DEMUSYNE_PRODUCT_ID=emusyne-xbox
