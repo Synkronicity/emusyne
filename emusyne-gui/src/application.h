@@ -187,7 +187,7 @@ struct imgui_emusyne_app {
     bool audio_advanced_reveal{};
     // A question before the machine starts (its hard disk, 5.1 surround sound) is open.
     bool start_question_open() const { return xbox_disk_choice.open || surround_question_open; }
-    // The Xbox's own hard disk: Xbox.qcow2 in the saves folder's Xbox folder.
+    // The Xbox's own hard disk: Xbox.qcow2 in the saves folder's Xbox folder ("" in a build without the Xbox).
     static std::string own_xbox_machine_path(const AppSettings &settings);
     void open_xbox_disk_change();
     [[nodiscard]] bool can_change_xbox_disk() const;

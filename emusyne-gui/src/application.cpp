@@ -15322,9 +15322,12 @@ bool imgui_emusyne_app::tick_machine_import()
 
 std::string imgui_emusyne_app::own_xbox_machine_path(const AppSettings &settings)
 {
+    // A build without the Xbox core has no Xbox (its key is null), so no disk of its own.
+    const char *xbox = AppSettings::sys_to_core_key(jsm::systems::XBOX);
+    if (!xbox) return {};
     std::string saves = settings.get_saves_dir();
     if (saves.empty()) saves = AppSettings::default_saves_dir();
-    return (std::filesystem::path(saves) / AppSettings::sys_to_core_key(jsm::systems::XBOX) / "Xbox.qcow2").string();
+    return (std::filesystem::path(saves) / xbox / "Xbox.qcow2").string();
 }
 
 #if EMUSYNE_HAS_CORE(xbox)
