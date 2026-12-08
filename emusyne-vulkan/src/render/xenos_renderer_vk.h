@@ -87,10 +87,11 @@ private:
     std::map<std::pair<VkBufferUsageFlags, VkDeviceSize>, std::vector<buffer>> buffer_pool;
     std::map<std::tuple<u32, u32, VkFormat, VkSampleCountFlagBits, VkImageUsageFlags>, std::vector<image>> image_pool;
     size_t pooled_bytes{};
-    // XBOX360_POOL_MB=n: the bound (256 MB by default).
+    // XBOX360_POOL_MB=n: the bound (1 GB by default; 256 MB before 2026-12-08, when the helper and
+    // this together took BioShock Infinite's title screen from 12.2 to 17.7 resolves a second).
     const size_t pool_limit = [] {
         const char *mb = std::getenv("XBOX360_POOL_MB");
-        return size_t{mb ? std::max<unsigned long>(16, std::strtoul(mb, nullptr, 10)) : 256} << 20;
+        return size_t{mb ? std::max<unsigned long>(16, std::strtoul(mb, nullptr, 10)) : 1024} << 20;
     }();
     void drain_pools();
     // Past the bound the longest pooled go first (they had filled it with sizes no job asked for

@@ -169,11 +169,9 @@ private:
     // The renderer's textures as counted here (texture_index): what a draw need not copy.
     texture_index textures;
     u64 pending_job{};
-    // The newest job handed to the renderer, of any kind; and XBOX360_EAGER_FLUSH=n: a batch of n
-    // commands or more handed over at once where the renderer has finished that (else at 256);
-    // XBOX360_EAGER_IDLE=n: where the render worker has recorded it (eager_ready).
+    // The newest job handed to the renderer, of any kind. (XBOX360_EAGER_IDLE and _FLUSH, handing a
+    // batch over early where the renderer was idle, went 2026-12-08: no gain measured.)
     u64 handed_job{};
-    bool eager_ready() const;
     bool jobs_unsettled{};
     // Waits for every job handed over (their stores in RAM): false with `why` where one failed.
     bool settle_pending(const char *reason, char *why, size_t why_size);

@@ -259,7 +259,7 @@ struct core final : jsm_system {
     // The device thread (DEVICE): started with the workers where the host has a vCPU for it
     // (g_cpu_workers.available) and XBOX360_DEVICE_THREAD is not 0; it works only free running.
     bool device_thread{};
-    // The helper (HELPER): where the host has a vCPU for it and XBOX360_HELPER=1.
+    // The helper (HELPER): where the host has a vCPU for it, unless XBOX360_HELPER=0.
     bool helper_thread{};
     int helper_loop();
     // The timeline on the device thread too (XBOX360_DEVICE_TIMELINE, on with it unless 0): the

@@ -1323,7 +1323,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         }();
         commands.push_back(std::move(c));
         batch_resolves = true;
-        if (++resolves_held >= per_batch || commands.size() >= 256 || eager_ready()) flush_batch();
+        if (++resolves_held >= per_batch || commands.size() >= 256) flush_batch();
         jobs_unsettled = true;
         if (p.end > p.begin) {
             // Its region: a new one, or, carried on (chain), the one every pending resolve it
@@ -1353,22 +1353,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     c.gpu_memory = c.chain = false;
     commands.push_back(std::move(c));
     if (resolve) return hand_over(true, why, why_size);
-    return (commands.size() < 256 && !eager_ready()) || hand_over(false, why, why_size);
-}
-
-bool core::eager_ready() const {
-    // XBOX360_EAGER_FLUSH=n: once the renderer has finished all it was given (the host GPU too);
-    // XBOX360_EAGER_IDLE=n: once the render worker has recorded it all (the GPU may be busy yet).
-    static const u32 eager = [] {
-        const char *n = test_env("XBOX360_EAGER_FLUSH");
-        return n ? static_cast<u32>(std::strtoul(n, nullptr, 10)) : 0u;
-    }();
-    static const u32 idle = [] {
-        const char *n = test_env("XBOX360_EAGER_IDLE");
-        return n ? static_cast<u32>(std::strtoul(n, nullptr, 10)) : 0u;
-    }();
-    if (idle && commands.size() >= idle && renderer.recorded && renderer.recorded(renderer.context, handed_job)) return true;
-    return eager && commands.size() >= eager && renderer.finished && renderer.finished(renderer.context, handed_job);
+    return commands.size() < 256 || hand_over(false, why, why_size);
 }
 
 bool core::hand_over(bool settle, char *why, size_t why_size) {

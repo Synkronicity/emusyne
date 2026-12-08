@@ -588,8 +588,10 @@ bool core::ensure_workers() {
         device_poll_ticks = std::max<u64>(1, host_clock.counter_hz * (poll ? std::strtoull(poll, nullptr, 10) : 20) / 1'000'000);
     }
     {
+        // On by default (XBOX360_HELPER=0 turns it off): at BioShock Infinite's title screen, with the
+        // larger render pool, 12.2 -> 17.7 front-buffer resolves a second (2026-12-08).
         const char *helper = test_env("XBOX360_HELPER");
-        helper_thread = device_thread && helper && helper[0] == '1' && (!g_cpu_workers.start || g_cpu_workers.available >= HELPER);
+        helper_thread = device_thread && !(helper && helper[0] == '0') && (!g_cpu_workers.start || g_cpu_workers.available >= HELPER);
     }
     const unsigned WORKERS = helper_thread ? HELPER : device_thread ? THREADS : THREADS - 1;
     if (g_cpu_workers.start) {
