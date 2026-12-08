@@ -349,7 +349,17 @@ struct front {
 
     // ---- Fault sites ----
     // Before an access: every store to the machine's state done (MIR's DSE and GVN stop here), and
-    // the recipe naming each dirty guest register; the access carries the same id.
+    // the recipe naming each dirty guest register; the access carries the same id. Everything the
+    // access needs (its address, a store's value) is made before the recipe, and after the access
+    // keep_alive names the same registers again: they stay where the recipe found them through the
+    // access (else MIR may give their registers to the address or the value where they are not
+    // read again, and a fault there writes those back). The two must agree (compile_trace_mir).
+    static constexpr u64 AFTER = 1ull << 32;
+    void keep_alive(u32 id) {
+        std::vector<MIR_op_t> ops{KU(MIR_USE_CODE_MARKER), KU(id + AFTER)};
+        for (const u32 r : sites[id].order) ops.push_back(R(g[r]));
+        put(MIR_new_insn_arr(ctx, MIR_USE, ops.size(), ops.data()));
+    }
     u32 site(u32 instruction) {
         const u32 id = static_cast<u32>(sites.size());
         planned_site s{static_cast<u16>(instruction), static_cast<u16>(seg), dirty, {}};
@@ -394,14 +404,20 @@ front::result front::emit_access(u32 op, const access_desc &k, u32 index) {
     }
     const MIR_type_t type = k.size == 1 ? MIR_T_U8 : k.size == 2 ? MIR_T_U16 : k.size == 4 ? MIR_T_U32 : MIR_T_I64;
     const MIR_insn_code_t swap = k.size == 2 ? MIR_BSWAP16 : k.size == 4 ? MIR_BSWAP32 : MIR_BSWAP64;
+    // A store's value, made before the site (see site()).
+    MIR_op_t stored{};
+    if (k.store) {
+        stored = R(g[rd]);
+        if (k.size > 1 && !k.rev) stored = R(op2(swap, stored));
+    }
     const u32 id = site(index);
     const MIR_op_t at = marked(MIR_new_mem_op(ctx, type, 0, win, off, 1), id);
     if (k.store) {
-        MIR_op_t v = R(g[rd]);
-        if (k.size > 1 && !k.rev) v = R(op2(swap, v));
-        I2(MIR_MOV, at, v);
+        I2(MIR_MOV, at, stored);
+        keep_alive(id);
     } else {
         MIR_reg_t v = op2(MIR_MOV, at);
+        keep_alive(id);
         if (k.size > 1 && !k.rev) v = op2(swap, R(v));
         if (k.sign && k.size == 2) v = op2(MIR_EXT16, R(v));
         if (k.sign && k.size == 4) v = op2(MIR_EXT32, R(v));
@@ -418,11 +434,12 @@ front::result front::emit_access(u32 op, const access_desc &k, u32 index) {
 void front::back_edge() {
     went_round = true;
     if (free) {
+        const MIR_reg_t zero = op2(MIR_MOV, K(0));
         const u32 id = site(0);
         const MIR_label_t land = label();
-        const MIR_reg_t zero = op2(MIR_MOV, K(0));
         put(MIR_new_insn(ctx, MIR_FAULT_STORE, MIR_new_label_op(ctx, land),
                          marked(M(MIR_T_I64, 4096 * (1 + G_EVENT) + 8, rs), id), R(zero)));
+        keep_alive(id);
         const MIR_label_t go = label();
         jmp(go);
         bind(land);
@@ -841,13 +858,14 @@ front::result front::emit(u32 op, u32 index) {
 
 // The declines' tallies, printed at exit with XBOX360_JIT_MIR_REPORT=1.
 struct tallies {
-    std::atomic<u64> made{}, refused{}, framed{}, recipe{}, empty{};
+    std::atomic<u64> made{}, refused{}, framed{}, recipe{}, moved{}, empty{};
     ~tallies() {
         if (std::getenv("XBOX360_JIT_MIR_REPORT"))
-            std::fprintf(stderr, "[ppc-mir] made %llu; declined: MIR refused %llu, a frame %llu, a recipe %llu, nothing %llu\n",
+            std::fprintf(stderr, "[ppc-mir] made %llu; declined: MIR refused %llu, a frame %llu, a recipe %llu, a site's "
+                                 "registers moved across its access %llu, nothing %llu\n",
                          static_cast<unsigned long long>(made.load()), static_cast<unsigned long long>(refused.load()),
                          static_cast<unsigned long long>(framed.load()), static_cast<unsigned long long>(recipe.load()),
-                         static_cast<unsigned long long>(empty.load()));
+                         static_cast<unsigned long long>(moved.load()), static_cast<unsigned long long>(empty.load()));
     }
 };
 tallies g_tallies;
@@ -895,6 +913,13 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
         return std::pair<u32, u32>{a, b};
     }();
     static const bool log_made = std::getenv("XBOX360_JIT_MIR_LOG") != nullptr;
+    // XBOX360_JIT_MIR_DUMP=n: compile n's MIR (each pass), its machine code's words and its sites to
+    // stderr.
+    static const i64 dump_id = [] {
+        const char *v = std::getenv("XBOX360_JIT_MIR_DUMP");
+        return v && *v ? static_cast<i64>(std::strtoll(v, nullptr, 0)) : -1;
+    }();
+    const bool dumping = dump_id == static_cast<i64>(id);
     if (id < keep.first || id >= keep.second) return nullptr;
 
     // Two passes, as the direct tier's loops: a dry one for where native code ends, each segment's
@@ -1024,6 +1049,10 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
             c.leave();
             MIR_finish_func(ctx);
             MIR_finish_module(ctx);
+            if (dumping) {
+                std::fprintf(stderr, "[ppc-mir] compile #%u pass %d:\n", id, pass);
+                MIR_output_item(ctx, stderr, f);
+            }
             if (dry) {
                 MIR_remove_module(ctx, module);
                 if (n == 0) {
@@ -1061,13 +1090,24 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
             // Each access (and back edge) occurrence: its recipe, the one of its id nearest before it.
             for (const access_seen &a : markers.accesses) {
                 if (a.id >= sites.size()) continue;
-                const recipe_seen *best = nullptr;
-                for (const recipe_seen &r : markers.recipes)
+                const recipe_seen *best = nullptr, *after = nullptr;
+                for (const recipe_seen &r : markers.recipes) {
                     if (r.id == a.id && r.offset <= a.offset && (!best || r.offset > best->offset)) best = &r;
+                    if (r.id == a.id + front::AFTER && r.offset > a.offset && (!after || r.offset < after->offset)) after = &r;
+                }
                 const planned_site &ps = sites[a.id];
-                if (!best || best->where.size() != ps.order.size()) {
+                // Each register where the recipe found it, still there after the access: else a
+                // fault at the access would read what MIR put there in between.
+                const auto same = [](const MIR_op_t &x, const MIR_op_t &y) {
+                    if (x.mode == MIR_OP_VAR || y.mode == MIR_OP_VAR) return x.mode == y.mode && x.u.var == y.u.var;
+                    const bool xk = x.mode == MIR_OP_INT || x.mode == MIR_OP_UINT, yk = y.mode == MIR_OP_INT || y.mode == MIR_OP_UINT;
+                    return xk && yk && x.u.u == y.u.u;
+                };
+                bool agree = best && after && best->where.size() == after->where.size();
+                for (size_t k = 0; agree && k < best->where.size(); ++k) agree = same(best->where[k], after->where[k]);
+                if (!best || best->where.size() != ps.order.size() || !agree) {
                     MIR_remove_module(ctx, module);
-                    ++g_tallies.recipe;
+                    ++(best && best->where.size() == ps.order.size() ? g_tallies.moved : g_tallies.recipe);
                     return nullptr;
                 }
                 site s{static_cast<u32>(a.offset), ps.instruction, ps.segment, ps.dirty, {}};
@@ -1086,6 +1126,24 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                     }
                 }
                 b.sites.push_back(std::move(s));
+            }
+            if (dumping) {
+                std::fprintf(stderr, "[ppc-mir] compile #%u code (%zu bytes):", id, len);
+                for (size_t k = 0; k < len / 4; ++k) std::fprintf(stderr, "%s%08x", k % 8 ? " " : "\n  ", code[k]);
+                std::fprintf(stderr, "\n");
+                for (const site &s : b.sites) {
+                    std::fprintf(stderr, "  site at +%u: segment %u instruction %u, dirty %llx:", s.code_offset, s.segment,
+                                 s.instruction, static_cast<unsigned long long>(s.dirty));
+                    for (u32 r = 0; r < 32; ++r) {
+                        if (!(s.dirty >> r & 1)) continue;
+                        if (s.host[r] == site::CONSTANT) {
+                            for (const auto &[reg, value] : s.constants)
+                                if (reg == r) std::fprintf(stderr, " r%u=%#llx", r, static_cast<unsigned long long>(value));
+                        } else
+                            std::fprintf(stderr, " r%u:x%u", r, s.host[r]);
+                    }
+                    std::fprintf(stderr, "\n");
+                }
             }
             if (!place_code(b, code, len)) {
                 MIR_remove_module(ctx, module);
