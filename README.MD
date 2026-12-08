@@ -58,12 +58,18 @@ So...
 93.5% DMG (57.5% play) means 93.5% boot, 57.5% of which were nudged into gameplay by the automated button mashes, for the DMG.
 
 ## Apple IIe
+![Apple IIe game](images/apple2_1.png "Apple IIe game")![Apple IIe game](images/apple2_2.png "Apple IIe game")
+
 Boots to BASIC. Has Disc Drive support, and Mockingboard is coming soon. Honestly I stopped when I got Oregon Trail working well, I should come back. 
 
 ## Atari 2600
+![Atari 2600 game](images/a2600_1.png "Atari 2600 game")![Atari 2600 game](images/a2600_2.png "Atari 2600 game")
+
 You can play some games! Kinda! Not a great core really.
 
 ## Commodore 64
+![C64 game](images/c64_1.png "C64 game")![C64 game](images/c64_2.png "C64 game")
+
 Boots the BIOS to BASIC, and you can do some BASIC stuff. I've managed to get a few games in .prg format to run. I've not implemented a lot of hardware yet.
 
 To run a .PRG, do file...load with it. Then after it boots to BASIC, click the "Load selected file" button in the "Core Options" window. Now type run then enter.
@@ -79,6 +85,8 @@ Works with all games!
 Works great! Also sideloads chip8 programs great!
 
 ## Dreamcast
+![Dreamcast game](images/dc1.png "Dreamcast game")![Dreamcast game](images/dc2.png "Dreamcast game")![Dreamcast game](images/dc3.png "Dreamcast game")
+
 I wouldn't call the core mature, but it works across all the platforms, and fairly fast, and fairly accurately. I'm sure there's games I didn't try that have issues, my testing corpus is only 128 games.
 
 ## Galaksija
@@ -105,6 +113,8 @@ A FAIRLY competent core! 99.3% (93% play) compatibility!
 Runs all commerical 32X games. Some few have graphical issues still. 97.9% (75.1% play) compatibility! Also, for low-level timing of the CPU and graphics, this is likely the most accurate emulator available at release. Specifically I did some LLM-assisted research on CPU bus controller and timings under contention, among other things.
 
 ## IBM PC, 8086-486
+![PC game](images/pc1.png "PC game")![PC game](images/pc2.png "PC game")
+
 There is support for this, but setup is...not the best, now. I also haven't kept up with testing older configurations as I've done newer ones and added XBox support. You can try it, it's accurate and decent, but it's very much poorly documented for now. You're likely to need to open some Issues on it. But if there's a response to it and people want to use it, I will likely expand it!
 
 ### IBM PC, Pentium I-III, HW-accelerated Glide, and GeForce3
@@ -119,6 +129,8 @@ Mostly in the same spot as "IBM PC," but a few notable things:
 I really only worked on this as far as I did to boot Doom out of curiosity! It can kinda emulate a Mac Classic 512k and a Quadra 700. However you may need external tools to make a compatible HDD, which I may not even have provided in this repo. So uhh...if you really want this to work, maybe open an Issue requesting more work on the UI etc.
 
 ## Microsoft XBox
+![XBox game](images/xbox1.png "XBox game")![XBox game](images/xbox2.png "XBox game")![XBox game](images/xbox3.png "XBox game")![XBox game](images/xbox4.png "XBox game")
+
 This core is LLE-focused. Although uncapped (the default) mode uses a hybrid-HLE timing model that lets the CPU run as fast as it can, all the low-level hardware, OS, etc. is being emulated at a low level. I've managed to achieve what I believe is a speed comparable to or exceeding HLE emulators on many platforms while also pushing forward accuracy. On my MacBook Air M4, all games run 150+% speed, and on my Ryzen PRO 4650U 15W laptop chip, all games run 150+% speed. I've also got it running at least some games full-speed on a Kaby Lake dual-core tester's computer.
 
 It runs all games I've tested 100+% speed on Steam Deck as well. Not sure how to get that out to people yet but I'm working on it...
@@ -146,9 +158,13 @@ Plays roughly 40-60%? of the library fine? There's tons of accuracy issues with 
 - Various game issues, and plenty of them
 
 ## NeoGeo
+![NeoGeo game](images/neogeo1.png "NeoGeo game")![NeoGeo game](images/neogeo2.png "NeoGeo game")
+
 Plays a bunch of AES games well. Sound is WIP, graphical glitches present here and there. Only supports the single-file Geolith ROM format for now.
 
 ## NeoGeo Pocket/Color
+![NeoGeo Pocket Color game](images/ngp1.png "NeoGeo Pocket Color game")![NeoGeo Pocket Color game](images/ngp2.png "NeoGeo Pocket Color game")
+
 Seemingly can play every game!
 
 ## Master System/Game Gear/SG1000
@@ -164,6 +180,8 @@ Seemingly can play every game!
 114/114 work well. I combined a few internet top 100 lists to get my testing corpus.
 
 ## Super NES
+![SNES game](images/snes1.png "SNES game")![SNES game](images/snes2.png "SNES game")
+
 No enhancement chips are done! But 99.2% boot and render. No in-game test yet.
 
 ## TurboGraFX-16 & CD
