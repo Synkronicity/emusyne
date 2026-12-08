@@ -37,7 +37,9 @@ namespace PPC::ci {
 struct cell;
 struct run_state;
 struct machine;
-typedef void (*handler)(core *cpu, const cell *c, run_state *rs) PPC_CI_CC;
+// A handler: preserve-none, so its arguments are x20 (the CPU), x21 (the cell), x22 (the run state)
+// and x23 (the context's aperture, pinned for the chain: the dispatch needs no load of it).
+typedef void (*handler)(core *cpu, const cell *c, run_state *rs, u8 *ap) PPC_CI_CC;
 
 // 16 bytes: the handler and 8 bytes of operands, a layout per form. Four to a 64-byte line.
 struct alignas(16) cell {

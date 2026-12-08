@@ -100,6 +100,9 @@ struct buffer {
     // ---- Arithmetic and logic, register forms (shift: 0 LSL, 1 LSR, 2 ASR, 3 ROR) ----
     void op_reg(u32 base, u32 rd, u32 rn, u32 rm, u32 shift, u32 amount) { put(base | shift << 22 | rm << 16 | (amount & 63) << 10 | rn << 5 | rd); }
     void add(u32 rd, u32 rn, u32 rm, bool x = true, u32 lsl = 0) { op_reg(x ? 0x8B000000u : 0x0B000000u, rd, rn, rm, 0, lsl); }
+    // add xd, xn, wm, uxtw #shift (0-4): xn plus rm's low word zero-extended and shifted (the
+    // dispatch's slot from the aperture and the pc's low word, in one).
+    void add_uxtw(u32 rd, u32 rn, u32 rm, u32 shift = 0) { put(0x8B204000u | rm << 16 | (shift & 7) << 10 | rn << 5 | rd); }
     void sub(u32 rd, u32 rn, u32 rm, bool x = true) { op_reg(x ? 0xCB000000u : 0x4B000000u, rd, rn, rm, 0, 0); }
     void adds(u32 rd, u32 rn, u32 rm, bool x = true) { op_reg(x ? 0xAB000000u : 0x2B000000u, rd, rn, rm, 0, 0); }
     void subs(u32 rd, u32 rn, u32 rm, bool x = true) { op_reg(x ? 0xEB000000u : 0x6B000000u, rd, rn, rm, 0, 0); }

@@ -53,9 +53,10 @@ void check_fcmp(core &c, u32 op, u64 cia, const u64 *seen) {
 namespace {
 using namespace a64;
 
-// Pinned (section 5): the CPU, the window, the run state. 31 is SP in an add/sub immediate and as an
-// address's base.
-constexpr u32 CPU = 20, WIN = 21, RS = 22, SP = 31;
+// Pinned (section 5): the CPU, the window, the run state, and the aperture (the CI's handlers'
+// fourth preserve-none argument: entered with it, every way out leaves it there). 31 is SP in an
+// add/sub immediate and as an address's base.
+constexpr u32 CPU = 20, WIN = 21, RS = 22, AP = 23, SP = 31;
 // Scratch.
 constexpr u32 T0 = 9, T1 = 10, T2 = 11, T3 = 12, T4 = 13, D0 = 16, D1 = 17;
 // The budget (rule 1): the run state's, held in x15 while native code runs. A block's entry loads
@@ -63,7 +64,7 @@ constexpr u32 T0 = 9, T1 = 10, T2 = 11, T3 = 12, T4 = 13, D0 = 16, D1 = 17;
 // (an exit, the dispatch, a helper call, a fault, a guard's) stores it back.
 constexpr u32 BUD = 15;
 // The guest GPRs' host registers, in order of assignment.
-constexpr u32 POOL[] = {19, 23, 24, 25, 26, 27, 28, 0, 1, 2, 3, 4, 5, 6, 7, 8};
+constexpr u32 POOL[] = {19, 24, 25, 26, 27, 28, 0, 1, 2, 3, 4, 5, 6, 7, 8};
 constexpr u32 POOL_SIZE = sizeof POOL / sizeof POOL[0];
 
 inline u32 f_rd(u32 op) { return (op >> 21) & 31; }
@@ -358,12 +359,11 @@ struct compiler {
         }
         dispatch_tail();
     }
-    // The aperture's slot for the pc in D0, its P's [P-16] and [P-8] into x21 and x16, and on.
+    // The aperture's slot for the pc in D0 (its low word: aperture + low word * 2, one add from the
+    // pinned aperture), its P's [P-16] and [P-8] into x21 and x16, and on.
     void dispatch_tail() {
         if (!free) a.str_off(BUD, RS, L.rs_budget, 8);
-        a.ldr_off(D1, RS, L.rs_aperture, 8);
-        a.uxtw(D0, D0);
-        a.add(D1, D1, D0, true, 1);
+        a.add_uxtw(D1, AP, D0, 1);
         a.ldr_off(D1, D1, 0, 8);
         a.ldp(WIN, D0, D1, -16);
         a.br(D0);
@@ -3522,9 +3522,8 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
             // Into another page: on only where this context's slot there holds the code the trace
             // was built from (code_tag); else out through the dispatch, which takes the miss, the
             // TLB's fault or another block as the CI would.
-            a.ldr_off(D1, RS, L.rs_aperture, 8);
             a.mov_imm(D0, ts.ea);
-            a.add(D1, D1, D0, true, 1);
+            a.add_uxtw(D1, AP, D0, 1);
             a.ldr_off(D1, D1, 0, 8);
             a.ldr_off(T0, D1, 0, 8);
             a.mov_imm(T1, code_tag(ts.physical, sf));

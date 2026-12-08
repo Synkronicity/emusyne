@@ -38,10 +38,10 @@ namespace {
 #else
 #define CI_TAIL return
 #endif
-#define CI_ARGS core *cpu, const cell *c, run_state *rs
+#define CI_ARGS core *cpu, const cell *c, run_state *rs, u8 *ap
 // On to the next cell, or the one after an extension cell.
-#define CI_NEXT CI_TAIL c[1].fn(cpu, c + 1, rs)
-#define CI_NEXT2 CI_TAIL c[2].fn(cpu, c + 2, rs)
+#define CI_NEXT CI_TAIL c[1].fn(cpu, c + 1, rs, ap)
+#define CI_NEXT2 CI_TAIL c[2].fn(cpu, c + 2, rs, ap)
 
 // Key folding (the owner's choice, 2026-12-07: the key travels with the PC). The hypervisor runs
 // in real mode through RAM's hashed view, whose EA bits 32-39 are a key the memory controller takes
@@ -73,9 +73,9 @@ inline u64 key_of(const core *cpu) { return cpu->regs.pc & ~0xffffffffull; }
                 return;                                                                                    \
             }                                                                                              \
         }                                                                                                  \
-        void *const *p_ = *reinterpret_cast<void *const *const *>(rs->aperture +                         \
+        void *const *p_ = *reinterpret_cast<void *const *const *>(ap +                                   \
                                                                    (static_cast<u64>(static_cast<u32>(next_)) << 1)); \
-        CI_TAIL reinterpret_cast<handler>(p_[-1])(cpu, reinterpret_cast<const cell *>(p_[-2]), rs);        \
+        CI_TAIL reinterpret_cast<handler>(p_[-1])(cpu, reinterpret_cast<const cell *>(p_[-2]), rs, ap);    \
     } while (0)
 
 // As CI_DISPATCH, through a static branch's link cell (rule 7: the CI links its blocks as the JIT
@@ -90,10 +90,10 @@ inline u64 key_of(const core *cpu) { return cpu->regs.pc & ~0xffffffffull; }
         void *const *p_;                                                                                   \
         if (linked_ > 1) p_ = reinterpret_cast<void *const *>(linked_);                                    \
         else {                                                                                             \
-            p_ = *reinterpret_cast<void *const *const *>(rs->aperture + (static_cast<u64>(static_cast<u32>(next_)) << 1)); \
+            p_ = *reinterpret_cast<void *const *const *>(ap + (static_cast<u64>(static_cast<u32>(next_)) << 1)); \
             if (!linked_) [[unlikely]] engine::link_fill(l_, p_);                                         \
         }                                                                                                  \
-        CI_TAIL reinterpret_cast<handler>(p_[-1])(cpu, reinterpret_cast<const cell *>(p_[-2]), rs);        \
+        CI_TAIL reinterpret_cast<handler>(p_[-1])(cpu, reinterpret_cast<const cell *>(p_[-2]), rs, ap);    \
     } while (0)
 
 inline u64 &gpr(core *cpu, u32 r) { return cpu->regs.gpr[r]; }
@@ -141,7 +141,7 @@ PPC_CI_CC void h_entry_hot(CI_ARGS) {
         rs->exit = exit_kind::hot;
         return;
     }
-    CI_TAIL h_entry(cpu, c, rs);
+    CI_TAIL h_entry(cpu, c, rs, ap);
 }
 
 // XBOX360_KEY_STATS=1: a keyed block's entry, its first key kept in the cell after (key + 1; bit 63
@@ -200,7 +200,7 @@ PPC_CI_CC void h_interp(CI_ARGS) {
 // The page's end: on to the next block.
 PPC_CI_CC void h_fallthrough(CI_ARGS) { CI_DISPATCH(c->p.exit.next | key_of(cpu), false); }
 
-PPC_CI_CC void h_miss(core *, const cell *, run_state *rs) { rs->exit = exit_kind::miss; }
+PPC_CI_CC void h_miss(core *, const cell *, run_state *rs, u8 *) { rs->exit = exit_kind::miss; }
 
 // ---- Integer ----
 
@@ -446,7 +446,7 @@ struct nearest_scope {
 template<u32 SIZE, bool SIGN, bool REV, form F, bool SF> PPC_CI_CC void h_io_load(CI_ARGS) {
     const u64 ea = effective<F>(cpu, c);
     u64 raw;
-    if (!io_read_nearest(rs->m, *cpu, access_address<SF>(ea), SIZE, raw)) [[unlikely]] CI_TAIL h_io_exit(cpu, c, rs);
+    if (!io_read_nearest(rs->m, *cpu, access_address<SF>(ea), SIZE, raw)) [[unlikely]] CI_TAIL h_io_exit(cpu, c, rs, ap);
     if (cpu->stopped) [[unlikely]] {
         // The machine refused the access: the instruction did not complete, as the interpreter has it.
         rs->budget += c[1].p.exit.refund;
@@ -465,7 +465,7 @@ template<u32 SIZE, bool REV, form F, bool SF> PPC_CI_CC void h_io_store(CI_ARGS)
     const u64 v = gpr(cpu, c->p.r.rd);
     // As the interpreter hands it over: the whole register (the machine writes its low bytes).
     const u64 value = REV ? swap<SIZE>(v) : v;
-    if (!io_write_nearest(rs->m, *cpu, access_address<SF>(ea), SIZE, value)) [[unlikely]] CI_TAIL h_io_exit(cpu, c, rs);
+    if (!io_write_nearest(rs->m, *cpu, access_address<SF>(ea), SIZE, value)) [[unlikely]] CI_TAIL h_io_exit(cpu, c, rs, ap);
     if (cpu->stopped) [[unlikely]] {
         rs->budget += c[1].p.exit.refund;
         cpu->regs.pc = c[1].p.exit.next | key_of(cpu);
@@ -1401,7 +1401,7 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
     // chain is not entered (free running's native code would not see it).
     std::atomic_signal_fence(std::memory_order_seq_cst);
     if (!tls.kicked) {
-        if (!PPC_CI_SETJMP(er->jump)) h(&c, cells, er);
+        if (!PPC_CI_SETJMP(er->jump)) h(&c, cells, er, er->aperture);
     }
     std::atomic_signal_fence(std::memory_order_seq_cst);
     tls.in_chain = false;
