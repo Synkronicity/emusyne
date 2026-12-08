@@ -1,6 +1,7 @@
 #include "app_settings.h"
 #include "emusyne_build_config.h"
 #include "bios_service.h"
+#include "host_profile.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -155,6 +156,9 @@ static void write_machine_request(
 // Each product keeps its own settings, named by its id (cmake/EmusyneProduct.cmake).
 static const std::string product_dir = EMUSYNE_PRODUCT_ID;
 static const std::string product_ini = EMUSYNE_PRODUCT_ID ".ini";
+// A Flatpak's, the same for every product (installed_ini_path).
+static const std::string flatpak_dir = "emusyne";
+static const std::string flatpak_ini = "emusyne.ini";
 
 std::string AppSettings::installed_ini_path() const
 {
@@ -167,12 +171,15 @@ std::string AppSettings::installed_ini_path() const
     std::string base = home ? home : ".";
     return base + "/Library/Application Support/" + product_dir + "/" + product_ini;
 #else
-    // XDG Base Directory spec
+    // XDG Base Directory spec. A Flatpak's settings are its app's, one folder whatever product it was built
+    // as: the app keeps its ID when the cores it carries change, and its users keep their settings.
+    const std::string &dir = host().flatpak ? flatpak_dir : product_dir;
+    const std::string &ini = host().flatpak ? flatpak_ini : product_ini;
     const char* xdg = getenv("XDG_CONFIG_HOME");
-    if (xdg && xdg[0]) return std::string(xdg) + "/" + product_dir + "/" + product_ini;
+    if (xdg && xdg[0]) return std::string(xdg) + "/" + dir + "/" + ini;
     const char* home = getenv("HOME");
     std::string base = home ? home : ".";
-    return base + "/.config/" + product_dir + "/" + product_ini;
+    return base + "/.config/" + dir + "/" + ini;
 #endif
 }
 

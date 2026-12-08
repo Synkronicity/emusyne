@@ -9,6 +9,8 @@ struct host_profile {
     // A Steam Deck by its firmware's names: Valve's Jupiter, LCD, or Galileo, OLED; Steam sets SteamDeck=1 on one.
     bool steam_deck{};
     bool xr{};                // the Android XR build: its output is the headset's
+    // Run as a Flatpak (its sandbox has /.flatpak-info): settings stay in the app's own folder, as on Android.
+    bool flatpak{};
     u32 physical_cores{};
     bool low_power{};         // two physical cores or fewer
     // The OS reports default-output changes (Windows' endpoint notifications, CoreAudio's listeners); elsewhere

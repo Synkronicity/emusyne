@@ -7683,7 +7683,9 @@ void imgui_emusyne_app::render_settings_page_general()
         ImGui::PushTextWrapPos(0.0f);
         ImGui::TextDisabled("%s", settings.ini_path().c_str());
         ImGui::PopTextWrapPos();
-        if (ImGui::Button(portable ? "Make installed…" : "Make portable…")) ImGui::OpenPopup("Your saves");
+        // A Flatpak's settings stay in its own folder (do_setup_onstart): nothing to move them to.
+        if (!host().flatpak && ImGui::Button(portable ? "Make installed…" : "Make portable…"))
+            ImGui::OpenPopup("Your saves");
         if (!moved_note.empty()) {
             ImGui::PushTextWrapPos(0.0f);
             ImGui::TextDisabled("%s", moved_note.c_str());
@@ -14456,10 +14458,12 @@ void imgui_emusyne_app::do_setup_onstart()
 {
     // Resolve the profile mode from disk before any UI (this runs in main() before SDL/ImGui exist): prefer
     // a portable ini in the cwd, else the installed per-OS ini; load from whichever exists. If neither, defer
-    // the load and let render_first_run_modal() pick a mode + create the ini on first launch.
+    // the load and let render_first_run_modal() pick a mode + create the ini on first launch. A Flatpak keeps
+    // its settings in its own folder, as an Android app does: no portable ini is looked for, nothing to pick.
     namespace fs = std::filesystem;
     std::error_code ec;
-    if (fs::exists(settings.portable_ini_path(), ec) && !ec) {
+    const bool flatpak = host().flatpak;
+    if (!flatpak && fs::exists(settings.portable_ini_path(), ec) && !ec) {
         settings.set_profile_mode(AppSettings::ProfileMode::Portable);
         settings.load();
         apply_compatibility_settings(settings);
@@ -14474,7 +14478,13 @@ void imgui_emusyne_app::do_setup_onstart()
         settings.load();
         apply_compatibility_settings(settings);
 #else
-        needs_first_run = true; // nothing on disk yet -- settings stay at in-memory defaults until the pick
+        if (flatpak) { // as Android's
+            settings.set_profile_mode(AppSettings::ProfileMode::Installed);
+            settings.load();
+            apply_compatibility_settings(settings);
+        } else {
+            needs_first_run = true; // nothing on disk yet -- settings stay at in-memory defaults until the pick
+        }
 #endif
     }
     // "Async workers": configure the shared pool BEFORE any client lazily starts it (resizing a live pool
@@ -17867,6 +17877,10 @@ static int vulkan_main(imgui_emusyne_app &app) {
     // Android's Back (a phone's gesture, some pads' button) otherwise ends the activity.
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
 #endif
+    // A Flatpak's windows carry its app ID (Wayland's app_id, X11's class), so the desktop matches them to
+    // its desktop entry and icon.
+    if (const char *flatpak_id = std::getenv("FLATPAK_ID"); flatpak_id && *flatpak_id && host().flatpak)
+        SDL_SetHint(SDL_HINT_APP_ID, flatpak_id);
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) { printf("Error: SDL_Init(): %s\n", SDL_GetError()); return -1; }
 #if defined(__ANDROID__)
     // [settings] trace_log = 1: the steps, beats and watchdog in the log (app_trace.h), to find where the app stops.
