@@ -155,8 +155,12 @@ struct core final : jsm_system {
     // The device thread (DEVICE, after the guest threads' host threads): free running, the GPU's
     // command processor and its timed steps run on a host thread (a vCPU) of their own, not on the
     // guest threads that store the ring's write pointer or on the timeline's (device_loop). It
-    // raises its interrupts at the guest threads as any device does. HOST_THREADS counts it in.
-    static constexpr u32 DEVICE = THREADS, HOST_THREADS = THREADS + 1;
+    // raises its interrupts at the guest threads as any device does. The helper (HELPER, after it):
+    // the machine's shared jobs (submit_shared: the scan-out's picture, the audio's millisecond) on
+    // a host thread (a vCPU) of their own, not a guest thread's, where a job (the picture: ~1 ms)
+    // held off that thread's interrupts, and every processor's IPI rendezvous waits for its
+    // slowest. HOST_THREADS counts both in.
+    static constexpr u32 DEVICE = THREADS, HELPER = THREADS + 1, HOST_THREADS = THREADS + 2;
     std::array<free_bell, HOST_THREADS> free_bells;
     // Bumped as each thread enters and leaves a chunk: odd while it may be inside a block.
     std::array<std::atomic<u32>, THREADS> free_seq{};
@@ -255,6 +259,9 @@ struct core final : jsm_system {
     // The device thread (DEVICE): started with the workers where the host has a vCPU for it
     // (g_cpu_workers.available) and XBOX360_DEVICE_THREAD is not 0; it works only free running.
     bool device_thread{};
+    // The helper (HELPER): where the host has a vCPU for it and XBOX360_HELPER=1.
+    bool helper_thread{};
+    int helper_loop();
     // The timeline on the device thread too (XBOX360_DEVICE_TIMELINE, on with it unless 0): the
     // machine's events advanced there, never past the frame's end (free_end, which run_free sets
     // and waits for), and thread 0's host thread runs only thread 0.

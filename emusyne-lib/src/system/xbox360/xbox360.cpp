@@ -504,6 +504,8 @@ bool core::threads_may_split() const {
 // cpu_workers.h: vCPUs of their own, asleep in WFI between quanta); elsewhere std::threads.
 int core::worker_loop(unsigned index) {
     if (index == DEVICE) return device_loop();
+    // The helper, or a host vCPU past what the machine asked for: returns at once.
+    if (index >= HELPER) return index == HELPER && helper_thread ? helper_loop() : 0;
     u32 seen = 0;
     bool bound = false;
     const bool el1 = g_cpu_workers.start != nullptr;
@@ -535,7 +537,7 @@ int core::worker_loop(unsigned index) {
             while (free_running.load(std::memory_order_acquire) && !pool.quit) {
                 if (free_turn(c)) continue;
                 free_where[index].store(6, std::memory_order_relaxed);
-                if (work_one() || ci.work_one()) continue;
+                if ((!helper_thread && work_one()) || ci.work_one()) continue;
                 free_where[index].store(3, std::memory_order_relaxed);
                 free_wait(index, free_parked[index] && idle_poll_ticks ? host_clock.counter() + idle_poll_ticks : 0);
             }
@@ -579,7 +581,11 @@ bool core::ensure_workers() {
         const char *poll = test_env("XBOX360_DEVICE_POLL_US");
         device_poll_ticks = std::max<u64>(1, host_clock.counter_hz * (poll ? std::strtoull(poll, nullptr, 10) : 20) / 1'000'000);
     }
-    const unsigned WORKERS = device_thread ? THREADS : THREADS - 1;
+    {
+        const char *helper = test_env("XBOX360_HELPER");
+        helper_thread = device_thread && helper && helper[0] == '1' && (!g_cpu_workers.start || g_cpu_workers.available >= HELPER);
+    }
+    const unsigned WORKERS = helper_thread ? HELPER : device_thread ? THREADS : THREADS - 1;
     if (g_cpu_workers.start) {
         g_cpu_workers.stop = [](void *arg) { static_cast<core *>(arg)->stop_workers(); };
         g_cpu_workers.stop_arg = this;
@@ -612,9 +618,26 @@ bool core::work_one() {
 
 void core::wake_workers() {
     pool.kick.fetch_add(1, std::memory_order_release);
-    if (g_cpu_workers.start)
-        for (unsigned k = 1; k < THREADS; ++k) g_cpu_workers.wake(g_cpu_workers.host, k);
-    else pool.kick.notify_all();
+    if (g_cpu_workers.start) {
+        // The helper takes the shared jobs where there is one: the guest threads' hosts are left be.
+        if (helper_thread) g_cpu_workers.wake(g_cpu_workers.host, HELPER);
+        else
+            for (unsigned k = 1; k < THREADS; ++k) g_cpu_workers.wake(g_cpu_workers.host, k);
+    } else pool.kick.notify_all();
+}
+
+// The helper's loop: the shared jobs as they come, asleep between them, until the workers stop.
+int core::helper_loop() {
+    const bool el1 = g_cpu_workers.start != nullptr;
+    for (;;) {
+        if (pool.quit) return 0;
+        if (work_one()) continue;
+        const u32 k = pool.kick.load(std::memory_order_acquire);
+        if (pool.quit) return 0;
+        if (work.waiting.load(std::memory_order_acquire)) continue;
+        if (el1) g_cpu_workers.sleep(g_cpu_workers.host);
+        else pool.kick.wait(k, std::memory_order_acquire);
+    }
 }
 
 void core::submit_shared(std::function<void()> &&job) {
@@ -916,7 +939,7 @@ void core::free_wait(u32 t, u64 until) {
     const auto done = [&] {
         return b.rung.load(std::memory_order_seq_cst) || !free_running.load(std::memory_order_acquire) || pool.quit ||
                (until && host_clock.counter() >= until) ||
-               (t && t < THREADS && (ci.work_waiting() || work.waiting.load(std::memory_order_acquire)));
+               (t && t < THREADS && (ci.work_waiting() || (!helper_thread && work.waiting.load(std::memory_order_acquire))));
     };
     static const bool watch = test_env("XBOX360_FREE_DEBUG") != nullptr;
     if (watch && !until && t && t < THREADS) until = host_clock.counter() + host_clock.counter_hz;
@@ -2715,6 +2738,7 @@ void core::profile_end() {
         u64 total = 0;
         for (u64 n : p.states) total += n;
         if (!total) continue;
+        if (t == HELPER) continue;
         if (t == DEVICE) std::fprintf(stderr, "[xbox360 profile] the device thread: %llu samples:", static_cast<unsigned long long>(total));
         else std::fprintf(stderr, "[xbox360 profile] thread %u: %llu samples:", t, static_cast<unsigned long long>(total));
         for (u32 s = 0; s < 16; ++s)

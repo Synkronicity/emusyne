@@ -222,11 +222,12 @@ bool fault(void *opaque, uint64_t address, uint64_t syndrome, fault_context &con
 
 namespace {
 // The machine's CPU workers (helpers/cpu_workers.h): XBOX360_THREADED asks for them. The VM gets a
-// vCPU for each of the 360's threads and one for the machine's device thread before it exists, and
-// six host threads wait outside it until the machine, from inside, starts them; each then enters on
-// its own vCPU and runs its worker (1-5 the guest's threads, 6 the device thread). A worker sleeps
-// in WFI and is woken by el1::wake.
-constexpr unsigned WORKERS = 6;
+// vCPU for each of the 360's threads, one for the machine's device thread and one for its helper
+// (the shared jobs) before it exists, and seven host threads wait outside it until the machine,
+// from inside, starts them; each then enters on its own vCPU and runs its worker (1-5 the guest's
+// threads, 6 the device thread, 7 the helper; one the machine does not use returns at once). A
+// worker sleeps in WFI and is woken by el1::wake.
+constexpr unsigned WORKERS = 7;
 struct worker_hosts {
     std::array<std::thread, WORKERS> threads;
     std::atomic<bool> go{}, abandon{}, started{};
