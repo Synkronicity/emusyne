@@ -53,5 +53,15 @@ private:
     std::mutex results_lock;
     std::map<u64, job_result> results;
     u64 queued{};
+    // Words written once the batches before them are done, a job's worth: those that come one after
+    // another with no batch between share the one job still waiting (a menu's ~10,000 a second had
+    // each been a job, filling the queue behind a long batch and holding the command processor).
+    struct later_writes {
+        std::mutex lock;
+        bool started{};
+        std::vector<std::pair<u32, u32>> writes;
+    };
+    std::shared_ptr<later_writes> open_writes;
+    u64 open_writes_job{};
 };
 #endif

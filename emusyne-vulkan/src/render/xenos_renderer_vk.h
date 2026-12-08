@@ -61,6 +61,7 @@ private:
         void *mapped{};
         VkDeviceSize size{};
         VkBufferUsageFlags usage{};
+        u64 pooled_at{};
     };
     struct image {
         VkImage handle{};
@@ -70,6 +71,7 @@ private:
         VkFormat format{};
         VkSampleCountFlagBits samples{};
         VkImageUsageFlags usage{};
+        u64 pooled_at{};
     };
     // Freed buffers and images kept for later jobs, by usage and size class, and by size, format,
     // samples and usage: allocating afresh in every job made each submission make new memory
@@ -80,6 +82,13 @@ private:
     size_t pooled_bytes{};
     static constexpr size_t POOL_LIMIT = size_t{256} << 20;
     void drain_pools();
+    // Past the bound the longest pooled go first (they had filled it with sizes no job asked for
+    // again, and every buffer freed after was destroyed: ~13% of this thread at a menu).
+    u64 pool_clock{};
+    bool pool_room(size_t bytes);
+    // XBOX360_POOL_LOG=1: reuses, makes and destroys, now and then.
+    bool pool_log{};
+    u64 pool_counts[5]{}; // buffers reused, made, freed into the pool, destroyed, evicted
     // A render target in EDRAM: colour or depth and stencil, by base, pitch and samples.
     struct target {
         image img;
@@ -212,7 +221,9 @@ private:
 
     vk_context *vk{};
     VkDevice device{};
-    VkDescriptorSetLayout set_layout{};
+    // A draw's two sets: its vertices and constants (set 0), its textures (set 1: one a batch for
+    // each set of images and samplers its draws bind, written once).
+    VkDescriptorSetLayout set_layout{}, texture_set_layout{};
     VkPipelineLayout layout{};
     // A render pass per colour targets' formats (VK_FORMAT_UNDEFINED where unused) and MSAA mode (1,
     // 2, 4 samples): colours and depth-stencil, all loaded and kept; colour attachment i at fragment

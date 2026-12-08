@@ -17,7 +17,7 @@ layout(std430, set = 0, binding = 1) readonly buffer xenos_constants_block {
     uint color_clamp;         // target i held as half floats, its colour as its own format holds it: bit i 2:10:10:10 unsigned normalised, 4 + i 7e3, 8 + i 16:16:16:16 fixed
 } xenos_constants;
 
-layout(set = 0, binding = 2) uniform sampler2D xenos_textures[16];
+layout(set = 1, binding = 0) uniform sampler2D xenos_textures[16];
 
 vec4 xenos_constant(const uint index) { return xenos_constants.alu[index]; }
 // A constant addressed by a0: its index (the pixel shader's from 256) plus a0, wrapped within the

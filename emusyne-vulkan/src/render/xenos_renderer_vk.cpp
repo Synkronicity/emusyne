@@ -316,12 +316,20 @@ bool xenos_renderer::make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bu
     // A size class: the next power of two from 4 KB.
     VkDeviceSize cls = 4096;
     while (cls < size) cls <<= 1;
+    if (pool_log && !((pool_counts[0] + pool_counts[1]) % 20000) && pool_counts[1])
+        std::fprintf(stderr, "[xenos renderer] pools: buffers reused %llu, made %llu, pooled %llu, destroyed %llu, "
+                             "evicted %llu; %zu MB pooled\n",
+                     static_cast<unsigned long long>(pool_counts[0]), static_cast<unsigned long long>(pool_counts[1]),
+                     static_cast<unsigned long long>(pool_counts[2]), static_cast<unsigned long long>(pool_counts[3]),
+                     static_cast<unsigned long long>(pool_counts[4]), pooled_bytes >> 20);
     if (auto &pool = buffer_pool[{usage, cls}]; !pool.empty()) {
         out = pool.back();
         pool.pop_back();
         pooled_bytes -= static_cast<size_t>(out.size);
+        ++pool_counts[0];
         return true;
     }
+    ++pool_counts[1];
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = cls;
     bi.usage = usage;
@@ -336,13 +344,46 @@ bool xenos_renderer::make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bu
     return out.mapped != nullptr;
 }
 
+bool xenos_renderer::pool_room(size_t bytes) {
+    if (bytes > POOL_LIMIT / 4) return false;
+    while (pooled_bytes + bytes > POOL_LIMIT) {
+        // The pool whose first (longest pooled) entry is oldest gives it up.
+        std::vector<buffer> *bs = nullptr;
+        std::vector<image> *is = nullptr;
+        u64 oldest = ~u64{};
+        for (auto &[key, pool] : buffer_pool)
+            if (!pool.empty() && pool.front().pooled_at < oldest) oldest = pool.front().pooled_at, bs = &pool;
+        for (auto &[key, pool] : image_pool)
+            if (!pool.empty() && pool.front().pooled_at < oldest) oldest = pool.front().pooled_at, is = &pool, bs = nullptr;
+        if (is) {
+            image &i = is->front();
+            pooled_bytes -= size_t{i.width} * i.height * 4 * i.samples;
+            if (i.view) vkDestroyImageView(device, i.view, nullptr);
+            vmaDestroyImage(vk->allocator, i.handle, i.allocation);
+            is->erase(is->begin());
+        } else if (bs) {
+            buffer &b = bs->front();
+            pooled_bytes -= static_cast<size_t>(b.size);
+            vmaDestroyBuffer(vk->allocator, b.handle, b.allocation);
+            bs->erase(bs->begin());
+        } else {
+            return false;
+        }
+        ++pool_counts[4];
+    }
+    return true;
+}
+
 void xenos_renderer::free_buffer(buffer &b) {
     if (!b.handle) return;
-    if (pooled_bytes + b.size <= POOL_LIMIT && b.usage) {
+    if (b.usage && pool_room(static_cast<size_t>(b.size))) {
         pooled_bytes += static_cast<size_t>(b.size);
+        b.pooled_at = ++pool_clock;
         buffer_pool[{b.usage, b.size}].push_back(b);
+        ++pool_counts[2];
     } else {
         vmaDestroyBuffer(vk->allocator, b.handle, b.allocation);
+        ++pool_counts[3];
     }
     b = {};
 }
@@ -385,8 +426,9 @@ bool xenos_renderer::make_image(u32 width, u32 height, VkFormat format, VkSample
 void xenos_renderer::free_image(image &i) {
     if (!i.handle) return;
     const size_t bytes = size_t{i.width} * i.height * 4 * i.samples;
-    if (i.view && i.width && pooled_bytes + bytes <= POOL_LIMIT) {
+    if (i.view && i.width && pool_room(bytes)) {
         pooled_bytes += bytes;
+        i.pooled_at = ++pool_clock;
         image_pool[{i.width, i.height, i.format, i.samples, i.usage}].push_back(i);
     } else {
         if (i.view) vkDestroyImageView(device, i.view, nullptr);
@@ -419,19 +461,23 @@ bool xenos_renderer::setup(vk_context *context) {
         std::fprintf(stderr, "xenos renderer: the shader skeletons lack what the translator needs\n");
         return false;
     }
-    VkDescriptorSetLayoutBinding bindings[3]{};
+    VkDescriptorSetLayoutBinding bindings[2]{};
     bindings[0] = {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
     bindings[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-    bindings[2] = {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, TEXTURE_BINDINGS,
-                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    li.bindingCount = 3;
+    li.bindingCount = 2;
     li.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(device, &li, nullptr, &set_layout) != VK_SUCCESS) return false;
+    const VkDescriptorSetLayoutBinding texture_binding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, TEXTURE_BINDINGS,
+                                                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    li.bindingCount = 1;
+    li.pBindings = &texture_binding;
+    if (vkCreateDescriptorSetLayout(device, &li, nullptr, &texture_set_layout) != VK_SUCCESS) return false;
+    const VkDescriptorSetLayout draw_sets[2] = {set_layout, texture_set_layout};
     VkPushConstantRange range{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push_block)};
     VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    pli.setLayoutCount = 1;
-    pli.pSetLayouts = &set_layout;
+    pli.setLayoutCount = 2;
+    pli.pSetLayouts = draw_sets;
     pli.pushConstantRangeCount = 1;
     pli.pPushConstantRanges = &range;
     if (vkCreatePipelineLayout(device, &pli, nullptr, &layout) != VK_SUCCESS) return false;
@@ -505,6 +551,7 @@ bool xenos_renderer::setup(vk_context *context) {
     vkGetPhysicalDeviceFormatProperties(vk->phys, VK_FORMAT_D32_SFLOAT_S8_UINT, &fp);
     encoded_readback = !std::getenv("XBOX360_RESOLVE_ON_CPU");
     verify_encode = std::getenv("XBOX360_VERIFY_ENCODE") != nullptr;
+    pool_log = std::getenv("XBOX360_POOL_LOG") != nullptr;
     depth_format = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) ? VK_FORMAT_D32_SFLOAT_S8_UINT
                                                                                                : VK_FORMAT_D24_UNORM_S8_UINT;
     for (u32 msaa = 0; msaa < 3; ++msaa)
@@ -513,7 +560,7 @@ bool xenos_renderer::setup(vk_context *context) {
     VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * MAX_COMMANDS + 3 * COMPUTE_SETS + COPY_SETS},
                                      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, TEXTURE_BINDINGS * MAX_COMMANDS + 2 * COPY_SETS}};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpi.maxSets = MAX_COMMANDS + COMPUTE_SETS + COPY_SETS;
+    dpi.maxSets = 2 * MAX_COMMANDS + COMPUTE_SETS + COPY_SETS;
     dpi.poolSizeCount = 2;
     dpi.pPoolSizes = sizes;
     for (auto &slot : slots) {
@@ -606,8 +653,9 @@ void xenos_renderer::teardown() {
     blend_support.clear();
     if (layout) vkDestroyPipelineLayout(device, layout, nullptr);
     if (set_layout) vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
+    if (texture_set_layout) vkDestroyDescriptorSetLayout(device, texture_set_layout, nullptr);
     layout = {};
-    set_layout = {};
+    set_layout = texture_set_layout = {};
     for (VkPipeline *p : {&resolve_pipeline, &untile_pipeline})
         if (*p) vkDestroyPipeline(device, *p, nullptr), *p = {};
     for (VkPipelineLayout *l : {&resolve_layout, &untile_layout})
@@ -2008,6 +2056,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         std::array<u32, 32> binding{};
     };
     std::vector<bound_textures> textures(commands.size());
+    // The batch's texture sets, by what they hold.
+    std::vector<std::pair<std::array<VkDescriptorImageInfo, TEXTURE_BINDINGS>, VkDescriptorSet>> texture_sets;
     VkSampler dummy_sampler = vk->sampler_nearest;
     // The textures the command processor dropped with a command, once that command's are bound
     // (a later one naming the key again brought its bytes): freed when the batch retires.
@@ -2855,13 +2905,13 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         dai.descriptorPool = slot.pool;
         dai.descriptorSetCount = 1;
         dai.pSetLayouts = &set_layout;
-        VkDescriptorSet set{};
-        if (vkAllocateDescriptorSets(device, &dai, &set) != VK_SUCCESS) return fail("xenos renderer: a draw's descriptor set");
+        VkDescriptorSet sets[2]{};
+        if (vkAllocateDescriptorSets(device, &dai, &sets[0]) != VK_SUCCESS) return fail("xenos renderer: a draw's descriptor set");
         const VkDescriptorBufferInfo vertex_info{vertices.handle, 0, VK_WHOLE_SIZE}, constant_info{constants.handle, 0, CONSTANT_BYTES};
         VkWriteDescriptorSet writes[3]{};
         for (auto &w : writes) {
             w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            w.dstSet = set;
+            w.dstSet = sets[0];
         }
         writes[0].dstBinding = 0;
         writes[0].descriptorCount = 1;
@@ -2871,11 +2921,33 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         writes[1].descriptorCount = 1;
         writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         writes[1].pBufferInfo = &constant_info;
-        writes[2].dstBinding = 2;
-        writes[2].descriptorCount = TEXTURE_BINDINGS;
-        writes[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        writes[2].pImageInfo = textures[n].images.data();
-        vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
+        u32 write_count = 2;
+        const auto &images = textures[n].images;
+        const auto same = [&images](const std::array<VkDescriptorImageInfo, TEXTURE_BINDINGS> &held) {
+            for (u32 i = 0; i < TEXTURE_BINDINGS; ++i)
+                if (held[i].sampler != images[i].sampler || held[i].imageView != images[i].imageView ||
+                    held[i].imageLayout != images[i].imageLayout)
+                    return false;
+            return true;
+        };
+        for (const auto &[held, set] : texture_sets)
+            if (same(held)) {
+                sets[1] = set;
+                break;
+            }
+        if (!sets[1]) {
+            dai.pSetLayouts = &texture_set_layout;
+            if (vkAllocateDescriptorSets(device, &dai, &sets[1]) != VK_SUCCESS)
+                return fail("xenos renderer: a draw's texture descriptor set");
+            texture_sets.emplace_back(images, sets[1]);
+            writes[2].dstSet = sets[1];
+            writes[2].dstBinding = 0;
+            writes[2].descriptorCount = TEXTURE_BINDINGS;
+            writes[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[2].pImageInfo = images.data();
+            write_count = 3;
+        }
+        vkUpdateDescriptorSets(device, write_count, writes, 0, nullptr);
 
         {
             // The pixels it may write (the window scissor, moved by the window offset unless its bit
@@ -2976,7 +3048,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         const VkPipeline p = current_formats == own_formats ? own_pipeline : pipeline(c, vs, ps, error, &current_formats);
         if (!p) return fail("xenos renderer: a draw's pipeline in a pass of other targets");
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, sets, 0, nullptr);
         if (phase_now.kind == PHASE_PASS) ++phase_now.count;
         // The window transform's inputs (xenos.vert's main).
         const u32 offset = c.reg(CTX::PA_SC_WINDOW_OFFSET);
@@ -3053,21 +3125,36 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             const bool restart = ((c.reg(CTX::PA_SU_SC_MODE_CNTL) >> 21) & 1) != 0;
             const u32 reset = c.reg(CTX::VGT_MULTI_PRIM_IB_RESET_INDX) & 0xffffff;
             auto *out = static_cast<u32 *>(indices.mapped);
-            for (u32 i = 0; i < count; ++i) {
-                u32 v = 0;
-                if (c.index_32) {
-                    std::memcpy(&v, bytes.data() + 4 * i, 4);
-                    v = gpu_swap(v, c.index_endian);
-                } else {
-                    // A 16-bit index is half of the 32-bit word the swap applies to (8-in-32 moves
-                    // the halves too): the low half after the swap is the first.
-                    u32 w = 0;
-                    std::memcpy(&w, bytes.data() + 4 * (i / 2), std::min<size_t>(4, bytes.size() - 4 * (i / 2)));
-                    w = gpu_swap(w, c.index_endian);
-                    v = (i & 1) ? w >> 16 : w & 0xffff;
-                }
+            const auto put = [out, restart, reset](u32 i, u32 v) {
                 v &= 0xffffff;
                 out[i] = restart && v == reset ? 0xffffffffu : v;
+            };
+            u32 i = 0;
+            if (c.index_32) {
+                for (; i < count; ++i) {
+                    u32 v = 0;
+                    std::memcpy(&v, bytes.data() + 4 * i, 4);
+                    put(i, gpu_swap(v, c.index_endian));
+                }
+            } else {
+                // A 16-bit index is half of the 32-bit word the swap applies to (8-in-32 moves the
+                // halves too): the low half after the swap is the first. Whole words first, then a
+                // last one the capture may have cut short.
+                const u32 pairs = static_cast<u32>(std::min<size_t>(count / 2, bytes.size() / 4));
+                for (u32 j = 0; j < pairs; ++j, i += 2) {
+                    u32 w = 0;
+                    std::memcpy(&w, bytes.data() + 4 * j, 4);
+                    w = gpu_swap(w, c.index_endian);
+                    put(i, w & 0xffff);
+                    put(i + 1, w >> 16);
+                }
+                for (; i < count; ++i) {
+                    u32 w = 0;
+                    if (4 * (i / 2) < bytes.size())
+                        std::memcpy(&w, bytes.data() + 4 * (i / 2), std::min<size_t>(4, bytes.size() - 4 * (i / 2)));
+                    w = gpu_swap(w, c.index_endian);
+                    put(i, (i & 1) ? w >> 16 : w & 0xffff);
+                }
             }
             if (quads) {
                 if (!quad_indices(out, count)) return fail("xenos renderer: a quad list's index buffer could not be made");

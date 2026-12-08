@@ -112,10 +112,29 @@ u64 xenos_host_renderer::write_later_hook(void *context, u32 at, u32 stored) {
     self.host(+[](void *p) {
         auto &q = *static_cast<request *>(p);
         xenos_host_renderer *s = q.self;
+        // The last job queued is a list of these not yet begun: one more on it.
+        if (s->open_writes && s->open_writes_job == s->queued) {
+            std::lock_guard guard(s->open_writes->lock);
+            if (!s->open_writes->started) {
+                s->open_writes->writes.emplace_back(q.at, q.stored);
+                q.job = s->open_writes_job;
+                return 0;
+            }
+        }
+        auto list = std::make_shared<later_writes>();
+        list->writes.emplace_back(q.at, q.stored);
         const u64 number = ++s->queued;
-        q.job = s->worker->run([s, number, at = q.at, stored = q.stored, core = s->cp](xenos_renderer &renderer) {
+        s->open_writes = list;
+        s->open_writes_job = number;
+        q.job = s->worker->run([s, number, list, core = s->cp](xenos_renderer &renderer) {
+            std::vector<std::pair<u32, u32>> writes;
+            {
+                std::lock_guard guard(list->lock);
+                list->started = true;
+                writes.swap(list->writes);
+            }
             renderer.memory = &core->port;
-            renderer.write_after(at, stored);
+            for (const auto &[at, stored] : writes) renderer.write_after(at, stored);
             std::lock_guard guard(s->results_lock);
             s->results[number] = job_result{true, {}, {}};
         });
