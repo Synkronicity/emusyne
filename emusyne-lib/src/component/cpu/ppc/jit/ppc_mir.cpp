@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <bit>
 #include <cstdarg>
 #include <cstdio>
@@ -858,7 +859,7 @@ front::result front::emit(u32 op, u32 index) {
 
 // The declines' tallies, printed at exit with XBOX360_JIT_MIR_REPORT=1.
 struct tallies {
-    std::atomic<u64> made{}, refused{}, framed{}, recipe{}, moved{}, empty{};
+    std::atomic<u64> made{}, refused{}, framed{}, recipe{}, moved{}, empty{}, ns{};
     ~tallies() {
         if (std::getenv("XBOX360_JIT_MIR_REPORT"))
             std::fprintf(stderr, "[ppc-mir] made %llu; declined: MIR refused %llu, a frame %llu, a recipe %llu, a site's "
@@ -866,6 +867,9 @@ struct tallies {
                          static_cast<unsigned long long>(made.load()), static_cast<unsigned long long>(refused.load()),
                          static_cast<unsigned long long>(framed.load()), static_cast<unsigned long long>(recipe.load()),
                          static_cast<unsigned long long>(moved.load()), static_cast<unsigned long long>(empty.load()));
+        if (std::getenv("XBOX360_JIT_MIR_REPORT"))
+            std::fprintf(stderr, "[ppc-mir] compiling took %.1f ms (both passes, made or declined)\n",
+                         static_cast<double>(ns.load()) / 1e6);
     }
 };
 tallies g_tallies;
@@ -902,6 +906,14 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
     MIR_context_t ctx = tls_mir.get();
     static std::atomic<u32> serial{0};
     const u32 id = serial.fetch_add(1, std::memory_order_relaxed);
+    // Its time, however it ends (XBOX360_JIT_MIR_REPORT).
+    struct timed {
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        ~timed() {
+            g_tallies.ns += static_cast<u64>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+        }
+    } timer;
     // Bisecting (XBOX360_JIT_SYNC=1 keeps the compiles' order from run to run): XBOX360_JIT_MIR_KEEP=a,b
     // keeps compiles a to b-1 only (by this number); XBOX360_JIT_MIR_LOG=1 prints each one made.
     static const std::pair<u32, u32> keep = [] {
