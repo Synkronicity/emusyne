@@ -6,6 +6,9 @@
 #include <fstream>
 #include <string>
 #include "helpers/work_pool.h"
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <unistd.h>
+#endif
 
 namespace {
 bool detect_steam_deck()
@@ -37,6 +40,9 @@ host_profile detect_host()
     h.steam_deck = detect_steam_deck();
 #if defined(EMUSYNE_XR)
     h.xr = true;
+#endif
+#if defined(__linux__) && !defined(__ANDROID__)
+    h.flatpak = access("/.flatpak-info", F_OK) == 0;
 #endif
     h.physical_cores = static_cast<u32>(std::max(WorkPool::physical_cores(), 1));
     h.low_power = h.physical_cores <= 2;

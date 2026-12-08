@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The AppStream entry software centers (Discover, GNOME Software) and Flathub show, filled in by
+     emusyne-gui/CMakeLists.txt for the product built. -->
+<component type="desktop-application">
+  <id>@EMUSYNE_APP_ID@</id>
+  <name>@EMUSYNE_PRODUCT_NAME@</name>
+  <summary>@EMUSYNE_APP_SUMMARY@</summary>
+  <developer id="io.github.raddad772">
+    <name>raddad772</name>
+  </developer>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>PolyForm-Noncommercial-1.0.0</project_license>
+  <description>
+    <p>
+      Emusyne emulates the original Xbox at a low level: its processor, graphics, audio and the rest of
+      its hardware run as they would on the console, with the console's own software.
+    </p>
+    <p>
+      Its default timing runs the emulated processor on real time rather than at the console's 733 MHz, which
+      keeps the sound free of breaks and lets some games run at higher frame rates. A more exact timing mode
+      is there for faster machines.
+    </p>
+    <p>
+      A console-style interface is made for playing with a controller: holding Start and Back for three
+      seconds opens its menu. A full interface adds advanced setup and debugging tools.
+    </p>
+    <p>
+      An Xbox BIOS is needed and is not included. Emusyne can make its own hard disk with an open-source
+      dashboard replacement, or use a hard disk image from xemu.
+    </p>
+  </description>
+  <launchable type="desktop-id">@EMUSYNE_APP_ID@.desktop</launchable>
+  <url type="homepage">https://codeberg.org/raddad772/emusyne</url>
+  <url type="vcs-browser">https://codeberg.org/raddad772/emusyne</url>
+  <url type="bugtracker">https://codeberg.org/raddad772/emusyne/issues</url>
+  <categories>
+    <category>Game</category>
+    <category>Emulator</category>
+  </categories>
+  <keywords>
+    <keyword>emulator</keyword>
+    <keyword>Xbox</keyword>
+  </keywords>
+  <supports>
+    <control>gamepad</control>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </supports>
+  <recommends>
+    <control>gamepad</control>
+  </recommends>
+  <branding>
+    <color type="primary" scheme_preference="light">#E2B54A</color>
+    <color type="primary" scheme_preference="dark">#191C24</color>
+  </branding>
+  <!-- TODO: screenshots, each an image at a public URL, for example:
+  <screenshots>
+    <screenshot type="default">
+      <image>https://codeberg.org/raddad772/emusyne/raw/branch/main/images/....png</image>
+      <caption>...</caption>
+    </screenshot>
+  </screenshots>
+  -->
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="@EMUSYNE_PRODUCT_VERSION@" date="@EMUSYNE_RELEASE_DATE@"/>
+  </releases>
+</component>

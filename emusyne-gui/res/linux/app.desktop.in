@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=@EMUSYNE_PRODUCT_NAME@
+GenericName=Emulator
+Comment=@EMUSYNE_APP_SUMMARY@
+Exec=@EMUSYNE_GUI_EXE_NAME@
+Icon=@EMUSYNE_APP_ID@
+Terminal=false
+Categories=Game;Emulator;
+Keywords=@EMUSYNE_APP_KEYWORDS@
+StartupNotify=true

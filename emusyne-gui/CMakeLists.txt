@@ -233,6 +233,33 @@ endif()
 
 install(TARGETS emusyne-gui RUNTIME DESTINATION bin LIBRARY DESTINATION lib)
 
+# Linux desktop integration (a Flatpak, a distribution's package): the desktop entry, the icon and the
+# AppStream entry software centers show, each named by the app ID (res/linux).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
+    include(GNUInstallDirs)
+    set(EMUSYNE_APP_ID "io.github.raddad772.Emusyne" CACHE STRING
+        "Linux app ID: the desktop entry's, the icon's and the AppStream entry's name")
+    string(TIMESTAMP _emusyne_today "%Y-%m-%d" UTC)
+    set(EMUSYNE_RELEASE_DATE "${_emusyne_today}" CACHE STRING "The AppStream entry's release date (YYYY-MM-DD)")
+    if(EMUSYNE_PRODUCT_ID STREQUAL "emusyne-xbox")
+        set(EMUSYNE_APP_SUMMARY "Original Xbox emulator")
+        set(EMUSYNE_APP_KEYWORDS "emulator;Xbox;")
+    else()
+        set(EMUSYNE_APP_SUMMARY "Emulator of game consoles and computers")
+        set(EMUSYNE_APP_KEYWORDS "emulator;")
+    endif()
+    get_target_property(EMUSYNE_GUI_EXE_NAME emusyne-gui OUTPUT_NAME)
+    if(NOT EMUSYNE_GUI_EXE_NAME)
+        set(EMUSYNE_GUI_EXE_NAME emusyne-gui)
+    endif()
+    configure_file(res/linux/app.desktop.in ${CMAKE_CURRENT_BINARY_DIR}/${EMUSYNE_APP_ID}.desktop @ONLY)
+    configure_file(res/linux/app.metainfo.xml.in ${CMAKE_CURRENT_BINARY_DIR}/${EMUSYNE_APP_ID}.metainfo.xml @ONLY)
+    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/${EMUSYNE_APP_ID}.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/${EMUSYNE_APP_ID}.metainfo.xml DESTINATION ${CMAKE_INSTALL_DATADIR}/metainfo)
+    install(FILES ${EMUSYNE_ICON_DIR}/emusyne.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps
+            RENAME ${EMUSYNE_APP_ID}.svg)
+endif()
+
 if(APPLE)
     # The spatial renderer offline (5.1 WAV to binaural, or --test): no device, no window.
     add_executable(spatial-render EXCLUDE_FROM_ALL src/spatial_render_tool.cpp src/spatial_audio_mac.cpp)
