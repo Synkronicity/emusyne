@@ -1,0 +1,226 @@
+#include "render/xenos_replay_vk.h"
+
+#ifdef JSM_VULKAN
+#include <algorithm>
+#include <bit>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <unordered_map>
+
+#include "render/vk_context.h"
+#include "render/xenos_host_renderer_vk.h"
+#include "system/xbox360/xenos_cp.h"
+#include "system/xbox360/xenos_draw.h"
+#include "system/xbox360/xenos_dump.h"
+#include "system/xbox360/xenos_tiling.h"
+#define XXH_INLINE_ALL
+#include "vendor/xxhash/xxhash.h"
+
+namespace X = XBOX360::XENOS;
+
+namespace {
+constexpr u64 RAM_BYTES = 512ull << 20;
+
+// The front buffer as the scan-out reads it: 32-bit pixels, tiled, blue in the first byte.
+bool front_picture(const u8 *ram, u32 address, u32 pitch, u32 height, std::vector<u32> &rgba) {
+    if (!pitch || !height || pitch > 8192 || height > 8192) return false;
+    rgba.assign(size_t{pitch} * height, 0xff000000u);
+    for (u32 y = 0; y < height; ++y)
+        for (u32 x = 0; x < pitch; ++x) {
+            const u64 at = address + 4ull * X::tiled_offset_2d(x, y, pitch, 2);
+            if (at + 4 > RAM_BYTES) continue;
+            rgba[size_t{y} * pitch + x] = 0xff000000u | u32{ram[at]} << 16 | u32{ram[at + 1]} << 8 | ram[at + 2];
+        }
+    return true;
+}
+} // namespace
+
+int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summary, std::string &error) {
+    summary = {};
+    X::dump_file dump;
+    if (!dump.load(o.dump, error)) return 1;
+    if (dump.register_count != X::REG::REGISTER_COUNT) {
+        error = "the dump's register file is " + std::to_string(dump.register_count) + " words, this build's " +
+                std::to_string(X::REG::REGISTER_COUNT);
+        return 1;
+    }
+    std::fprintf(stderr, "xenos-replay: %zu events, %zu blobs\n", dump.events.size(), dump.blobs.size());
+    // RAM as the console's: zeros (pages made as written), each event's reads put back.
+    u8 *ram = static_cast<u8 *>(std::calloc(RAM_BYTES, 1));
+    if (!ram) {
+        error = "no memory for RAM";
+        return 1;
+    }
+    struct ram_owner {
+        u8 *p;
+        ~ram_owner() { std::free(p); }
+    } owner{ram};
+    auto cp = std::make_unique<X::core>();
+    cp->port.ram = ram;
+    cp->port.ram_size = RAM_BYTES;
+    cp->resolve_trace = o.resolve_trace;
+    cp->draw_trace = o.draw_trace;
+    xenos_host_renderer renderer;
+    if (!renderer.attach(*cp)) {
+        error = "no renderer";
+        return 1;
+    }
+    if (o.wireframe) renderer.set_wireframe(true);
+    // EDRAM as the dump began (edram_seeds), where it was written.
+    const std::string seeds_path = o.dump + ".seeds";
+    if (o.seeds && std::filesystem::exists(seeds_path)) {
+        auto seeds = std::make_shared<X::edram_seeds>();
+        std::string why;
+        if (!seeds->load(seeds_path, why) || !renderer.seed(seeds, why)) std::fprintf(stderr, "xenos-replay: not seeded: %s\n", why.c_str());
+        else summary.seeded = true;
+    }
+    std::unordered_map<u64, std::shared_ptr<const X::shader>> shaders;
+    const auto shader = [&](u64 blob, bool pixel) -> std::shared_ptr<const X::shader> {
+        if (!blob) return nullptr;
+        auto &s = shaders[blob ^ pixel];
+        if (!s) {
+            const auto &bytes = dump.blobs[blob];
+            std::vector<u32> words(bytes.size() / 4);
+            std::memcpy(words.data(), bytes.data(), words.size() * 4);
+            s = X::load_shader(pixel, std::move(words));
+        }
+        return s;
+    };
+    struct front_surface {
+        u32 address{}, pitch{}, height{};
+    } front, last_big;
+    u64 frame = dump.events.empty() ? 0 : dump.events[0].frame;
+    std::vector<u32> rgba;
+    const auto frame_done = [&] {
+        const front_surface &shown = front.pitch ? front : last_big;
+        ++summary.frames;
+        if (o.frame_done && shown.pitch && front_picture(ram, shown.address, shown.pitch, shown.height, rgba))
+            o.frame_done(frame, shown.pitch, shown.height, rgba);
+    };
+    const auto skipped = [&](size_t n) {
+        return std::any_of(o.skip.begin(), o.skip.end(), [&](const auto &r) { return n >= r.first && n <= r.second; });
+    };
+    std::vector<std::pair<u32, u32>> resolved;
+    char why[1024];
+    int status = 0;
+    for (size_t n = 0; n < dump.events.size(); ++n) {
+        if (o.cancel && o.cancel->load(std::memory_order_relaxed)) break;
+        const X::dump_event &e = dump.events[n];
+        ++summary.events;
+        if (e.frame != frame) {
+            char settle_why[512] = {};
+            if (!cp->finish_commands(settle_why, sizeof settle_why)) std::fprintf(stderr, "xenos-replay: %s\n", settle_why);
+            frame_done();
+            frame = e.frame;
+            front = last_big = {};
+        }
+        for (const auto &[index, value] : e.registers)
+            if (index < cp->file.size()) cp->file[index] = value;
+        cp->set_shaders(shader(e.vs, false), shader(e.ps, true));
+        for (const auto &r : e.reads) {
+            const auto found = dump.blobs.find(r.blob);
+            if (found == dump.blobs.end() || found->second.size() != r.bytes || u64{r.address} + r.bytes > RAM_BYTES) continue;
+            if (static_cast<long>(n) == o.show) {
+                // How the dumped run's bytes differ from what this replay's own work left there.
+                size_t differ = 0, first = ~size_t{0};
+                for (size_t i = 0; i < r.bytes; ++i)
+                    if (ram[r.address + i] != found->second[i]) {
+                        ++differ;
+                        if (first == ~size_t{0}) first = i;
+                    }
+                std::fprintf(stderr, "[replay show] event %zu reads %08x, %u bytes: %zu differ from the replay's RAM (first at +%zx)\n", n,
+                             r.address, r.bytes, differ, first == ~size_t{0} ? size_t{0} : first);
+            }
+            const bool own = std::any_of(resolved.begin(), resolved.end(), [&](const auto &d) {
+                return u64{r.address} < u64{d.first} + d.second && u64{d.first} < u64{r.address} + r.bytes;
+            });
+            if (own) {
+                ++summary.own_reads;
+                summary.own_bytes += r.bytes;
+                for (size_t i = 0; i < r.bytes; ++i) summary.own_differ += ram[r.address + i] != found->second[i];
+            }
+            if (own && o.own_resolves) continue;
+            std::memcpy(ram + r.address, found->second.data(), r.bytes);
+        }
+        cp->forget_texture_reads();
+        cp->last_resolve = {};
+        why[0] = 0;
+        const u32 mode = cp->file[X::CTX::RB_MODECONTROL] & 7;
+        if (static_cast<long>(n) == o.show) {
+            for (u32 k = 0; k < 2; ++k) {
+                const auto sh = shader(k ? e.ps : e.vs, k);
+                if (!sh) continue;
+                std::fprintf(stderr, "[replay show] event %zu %s shader, %zu words:", n, k ? "pixel" : "vertex", sh->words.size());
+                for (size_t i = 0; i < sh->words.size(); ++i) std::fprintf(stderr, "%s%08x", i % 12 ? " " : "\n", sh->words[i]);
+                std::fprintf(stderr, "\n");
+                for (const auto &st : sh->program.steps) {
+                    if (st.what != X::UCODE::step::kind::texture_fetch) continue;
+                    const u32 *f = &cp->file[X::render_command::FETCH_BASE + 6 * st.tfetch.slot];
+                    std::fprintf(stderr, "[replay show] %s texture fetch slot %u (dimension %u): %08x %08x %08x %08x %08x %08x\n",
+                                 k ? "pixel" : "vertex", st.tfetch.slot, st.tfetch.dimension, f[0], f[1], f[2], f[3], f[4], f[5]);
+                }
+            }
+            for (u32 c = 0; c < 32; ++c) {
+                const u32 *v = &cp->file[X::render_command::ALU_BASE + 4 * (256 + c)];
+                std::fprintf(stderr, "[replay show] ps c%u: %g %g %g %g\n", c, std::bit_cast<float>(v[0]), std::bit_cast<float>(v[1]),
+                             std::bit_cast<float>(v[2]), std::bit_cast<float>(v[3]));
+            }
+        }
+        if (mode != 6 && skipped(n)) {
+            if (o.results) std::fprintf(o.results, "%zu frame %llu draw (skipped)\n", n, static_cast<unsigned long long>(e.frame));
+            continue;
+        }
+        const bool ran = cp->draw(e.initiator, e.dma_base, e.dma_size, why, sizeof why);
+        if (!ran) {
+            const bool same = !e.ran && e.why == why;
+            if (o.results)
+                std::fprintf(o.results, "%zu frame %llu stopped: %s%s\n", n, static_cast<unsigned long long>(e.frame), why,
+                             e.ran ? " (the dump ran it)" : same ? " (as dumped)" : "");
+            std::fprintf(stderr, "xenos-replay: event %zu (frame %llu) stopped: %s%s\n", n, static_cast<unsigned long long>(e.frame), why,
+                         e.ran ? " (the dump ran it)" : same ? " (as the dump did)" : "");
+            if (!e.ran && !same) std::fprintf(stderr, "xenos-replay: the dump stopped it with: %s\n", e.why.c_str());
+            summary.stopped = "event " + std::to_string(n) + ": " + why;
+            status = e.ran ? 3 : 0;
+            break;
+        }
+        if (cp->last_resolve.second) {
+            // Its destination as it is now: waited for, its bytes in RAM (the replay's resolves are
+            // not left pending).
+            const auto [at, bytes] = cp->last_resolve;
+            resolved.emplace_back(at, bytes);
+            const u64 hash = u64{at} + bytes <= RAM_BYTES ? XXH3_64bits(ram + at, bytes) : 0;
+            if (o.results)
+                std::fprintf(o.results, "%zu frame %llu resolve %08x %u bytes %016llx\n", n, static_cast<unsigned long long>(e.frame), at, bytes,
+                             static_cast<unsigned long long>(hash));
+            ++summary.resolves;
+            const u32 base = cp->file[X::CTX::RB_COPY_DEST_BASE] & 0x1ffff000u, pitch = cp->file[X::CTX::RB_COPY_DEST_PITCH] & 0x3fff,
+                      height = (cp->file[X::CTX::RB_COPY_DEST_PITCH] >> 16) & 0x3fff;
+            const u32 info = cp->file[X::CTX::RB_COPY_DEST_INFO];
+            if (e.front && base == e.front) front = {base, pitch, height};
+            if (((info >> 7) & 0x3f) == 6 && pitch >= 640 && height >= 360) last_big = {base, pitch, height};
+            if (o.resolve_done && ((info >> 7) & 0x3f) == 6 && front_picture(ram, base, pitch, height, rgba)) {
+                if ((info >> 24) & 1)
+                    for (u32 &px : rgba) px = (px & 0xff00ff00u) | (px & 0xff) << 16 | (px >> 16 & 0xff);
+                o.resolve_done(n, e.frame, base, pitch, height, e.front && base == e.front, rgba);
+            }
+        } else {
+            if (o.results)
+                std::fprintf(o.results, "%zu frame %llu %s\n", n, static_cast<unsigned long long>(e.frame), mode == 6 ? "resolve (no copy)" : "draw");
+            ++summary.draws;
+        }
+        if (!e.ran) {
+            if (o.results) std::fprintf(o.results, "%zu: the dump stopped here (%s); the replay ran it\n", n, e.why.c_str());
+            std::fprintf(stderr, "xenos-replay: event %zu stopped the dumped run (%s); it runs now\n", n, e.why.c_str());
+        }
+    }
+    if (!cp->finish_commands(why, sizeof why)) {
+        error = why;
+        status = 1;
+    }
+    frame_done();
+    renderer.detach();
+    return status;
+}
+#endif

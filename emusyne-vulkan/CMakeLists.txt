@@ -338,7 +338,9 @@ if(_xenos_renderer)
         src/render/xenos_renderer_vk.cpp
         src/render/xenos_renderer_vk.h
         src/render/xenos_host_renderer_vk.cpp
-        src/render/xenos_host_renderer_vk.h)
+        src/render/xenos_host_renderer_vk.h
+        src/render/xenos_replay_vk.cpp
+        src/render/xenos_replay_vk.h)
 endif()
 if(ANDROID)
     list(APPEND EMUSYNE_VULKAN_SOURCES src/render/vk_dispatch.cpp src/render/vk_dispatch.h src/render/vk_dispatch_list.inc

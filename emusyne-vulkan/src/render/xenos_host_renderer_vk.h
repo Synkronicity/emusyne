@@ -3,6 +3,7 @@
 #ifdef JSM_VULKAN
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -31,6 +32,10 @@ struct xenos_host_renderer {
     std::atomic<u64> busy_ns{0}, wait_ns{0}, jobs_done{0};
     // The last resolve (render_command::serial) whose bytes are in RAM (xenos_renderer::retire).
     std::atomic<u64> retired_serial{0};
+    // A replay's (the 360 Render Inspector's, xenos-replay's), before its first draw: EDRAM from a
+    // dump's seeds, and draws as their edges (xenos_renderer::wireframe). Waited for.
+    bool seed(std::shared_ptr<const XBOX360::XENOS::edram_seeds> seeds, std::string &error);
+    void set_wireframe(bool on);
 
 private:
     struct job_result {
@@ -45,6 +50,10 @@ private:
     static u64 retired_serial_hook(void *context);
     static bool finished_hook(void *context, u64 job);
     static bool recorded_hook(void *context, u64 job);
+    static bool snapshot_hook(void *context, const char *path, char *why, size_t why_size);
+    // A job of the renderer's own on the worker, numbered with the hand-overs, waited for: false with
+    // `error` where it failed.
+    bool run_waited(std::function<bool(xenos_renderer &, std::string &)> job, std::string &error);
     void host(int (*fn)(void *), void *context);
 
     XBOX360::XENOS::core *cp{};

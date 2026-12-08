@@ -15,6 +15,7 @@
 //     base (u32 each); the vertex and pixel shaders' blobs (u64 each, 0 none); the registers it
 //     changed (a count, then index and value); the ranges read (a count, then address, size and
 //     blob); whether it ran (u32 1) or stopped the machine (0), and why (a count, then its bytes).
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <span>
@@ -64,6 +65,11 @@ struct dump_writer {
         const u64 from = first.load(std::memory_order_relaxed);
         return file && frame >= from && (!count || frame < from + count);
     }
+    // Its frames all dumped (a dump of so many frames): closed by the command processor (core::draw).
+    [[nodiscard]] bool over(u64 frame) const {
+        const u64 from = first.load(std::memory_order_relaxed);
+        return file && count && from != ~0ull && frame >= from + count;
+    }
     // At each frame's end (the machine's thread): looks for the trigger file.
     void frame_ended(u64 frame);
     // A draw packet's inputs before it runs; its reads are noted while it runs (g_reads).
@@ -73,6 +79,9 @@ struct dump_writer {
     void finish(const u8 *ram, u64 ram_size, bool ran, const char *why);
     std::string path;
     u64 events{}, blob_bytes{};
+    // EDRAM as the dump began has been written beside it (edram_seeds), or tried; a frontend's
+    // capture (core::request_capture), told when it closes.
+    bool seeded{}, frontend{};
 
 private:
     u64 blob(const void *data, size_t size);
@@ -93,6 +102,34 @@ struct dump_file {
     u32 register_count{};
     std::unordered_map<u64, std::vector<u8>> blobs;
     std::vector<dump_event> events;
+    bool load(const std::string &path, std::string &error);
+};
+
+// EDRAM as a dump begins: its seeds, "<dump>.seeds" beside it. Every target holding EDRAM's latest
+// contents somewhere, its pixels as the renderer keeps them, and each tile's holder. The renderer
+// writes it once all before the dump is drawn (a multisampled holder first copied, sample for sample,
+// into a single-sampled twin over the same tiles: a 4x target of pitch P is a 1x one of pitch 2P and
+// twice the rows, a 2x one of pitch P and twice the rows), and a replay's renderer starts from it:
+// the dump's first frame draws over what the console's EDRAM held, as the Xbox's inspector captures
+// carry their targets' pixels.
+//
+// The file: "XSEED360", the version (u32), the host's depth format (u32, a VkFormat), the target count
+// (u32); each target: depth (0 or 1), base (tiles), pitch, format (RB_COLOR_INFO's; 0 for depth),
+// depth format (RB_DEPTH_INFO bit 16), width, rows, its pixels' bytes a pixel (u32 each), its pixels
+// (width x rows, as the host's image holds them: a depth target's the depth aspect), a depth target's
+// stencil (a byte a pixel); then each of EDRAM's 2048 tiles' holder (u32: its target's index + 1, 0 none).
+constexpr u32 SEEDS_VERSION = 1, EDRAM_TILE_COUNT = 2048;
+struct edram_seeds {
+    struct target {
+        bool depth{};
+        u32 base{}, pitch{}, format{}, depth_format{}, width{}, rows{}, bytes_per_pixel{};
+        std::vector<u8> pixels, stencil;
+    };
+    u32 host_depth_format{};
+    std::vector<target> targets;
+    std::array<u32, EDRAM_TILE_COUNT> owner{};
+    bool save(const std::string &path, std::string &error) const;
+    // False with `error` where the file is not seeds (or not this version) or is cut short.
     bool load(const std::string &path, std::string &error);
 };
 

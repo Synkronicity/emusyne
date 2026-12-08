@@ -184,6 +184,9 @@ struct renderer_port {
     // Whether the render worker has recorded and submitted a job (its own part: the host GPU may
     // still be on it): not waited for.
     bool (*recorded)(void *context, u64 job){};
+    // EDRAM as it stands written to `path` (edram_seeds, xenos_dump.h) once every job handed over is
+    // done: a dump's seeds. Waited for; false with `why` where it could not be written.
+    bool (*snapshot)(void *context, const char *path, char *why, size_t why_size){};
 };
 
 // Records the draw or resolve the register file describes (RB_MODECONTROL). `recorded` false where

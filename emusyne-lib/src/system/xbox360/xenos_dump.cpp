@@ -212,3 +212,95 @@ bool dump_file::load(const std::string &path, std::string &error) {
 }
 
 } // namespace XBOX360::XENOS
+
+namespace XBOX360::XENOS {
+
+namespace {
+constexpr char SEEDS_MAGIC[8] = {'X', 'S', 'E', 'E', 'D', '3', '6', '0'};
+}
+
+bool edram_seeds::save(const std::string &path, std::string &error) const {
+    std::vector<u8> head(SEEDS_MAGIC, SEEDS_MAGIC + 8);
+    put32(head, SEEDS_VERSION);
+    put32(head, host_depth_format);
+    put32(head, static_cast<u32>(targets.size()));
+    FILE *f = std::fopen(path.c_str(), "wb");
+    if (!f) {
+        error = "xenos seeds: " + path + " could not be opened for writing";
+        return false;
+    }
+    bool ok = std::fwrite(head.data(), 1, head.size(), f) == head.size();
+    for (const target &t : targets) {
+        std::vector<u8> fields;
+        for (const u32 v : {u32{t.depth}, t.base, t.pitch, t.format, t.depth_format, t.width, t.rows, t.bytes_per_pixel}) put32(fields, v);
+        ok = ok && std::fwrite(fields.data(), 1, fields.size(), f) == fields.size();
+        ok = ok && std::fwrite(t.pixels.data(), 1, t.pixels.size(), f) == t.pixels.size();
+        if (t.depth) ok = ok && std::fwrite(t.stencil.data(), 1, t.stencil.size(), f) == t.stencil.size();
+    }
+    std::vector<u8> owners;
+    for (const u32 o : owner) put32(owners, o);
+    ok = ok && std::fwrite(owners.data(), 1, owners.size(), f) == owners.size();
+    ok = std::fclose(f) == 0 && ok;
+    if (!ok) error = "xenos seeds: " + path + " could not be written whole";
+    return ok;
+}
+
+bool edram_seeds::load(const std::string &path, std::string &error) {
+    FILE *f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        error = "xenos seeds: " + path + " could not be opened";
+        return false;
+    }
+    std::vector<u8> all;
+    u8 chunk[1 << 16];
+    for (size_t got; (got = std::fread(chunk, 1, sizeof chunk, f)) > 0;) all.insert(all.end(), chunk, chunk + got);
+    std::fclose(f);
+    size_t at = 0;
+    const auto have = [&](size_t n) { return at + n <= all.size(); };
+    const auto get32 = [&] {
+        u32 v = 0;
+        for (u32 i = 0; i < 4; ++i) v |= u32{all[at + i]} << (8 * i);
+        at += 4;
+        return v;
+    };
+    const auto cut = [&] {
+        error = "xenos seeds: " + path + " is cut short";
+        return false;
+    };
+    if (!have(20) || std::memcmp(all.data(), SEEDS_MAGIC, 8) != 0) {
+        error = "xenos seeds: " + path + " is not seeds";
+        return false;
+    }
+    at = 8;
+    if (const u32 version = get32(); version != SEEDS_VERSION) {
+        error = "xenos seeds: " + path + " is version " + std::to_string(version) + ", not " + std::to_string(SEEDS_VERSION);
+        return false;
+    }
+    host_depth_format = get32();
+    const u32 count = get32();
+    targets.clear();
+    for (u32 i = 0; i < count; ++i) {
+        if (!have(32)) return cut();
+        target t;
+        t.depth = get32() != 0;
+        t.base = get32(), t.pitch = get32(), t.format = get32(), t.depth_format = get32();
+        t.width = get32(), t.rows = get32(), t.bytes_per_pixel = get32();
+        const size_t pixels = size_t{t.width} * t.rows;
+        if (t.width > 16384 || t.rows > 32768 || t.bytes_per_pixel > 16 || !have(pixels * t.bytes_per_pixel + (t.depth ? pixels : 0))) return cut();
+        t.pixels.assign(all.begin() + static_cast<long>(at), all.begin() + static_cast<long>(at + pixels * t.bytes_per_pixel));
+        at += pixels * t.bytes_per_pixel;
+        if (t.depth) {
+            t.stencil.assign(all.begin() + static_cast<long>(at), all.begin() + static_cast<long>(at + pixels));
+            at += pixels;
+        }
+        targets.push_back(std::move(t));
+    }
+    if (!have(4 * owner.size())) return cut();
+    for (u32 &o : owner) {
+        o = get32();
+        if (o > targets.size()) o = 0;
+    }
+    return true;
+}
+
+} // namespace XBOX360::XENOS

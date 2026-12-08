@@ -1014,9 +1014,60 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
     }
 }
 
+bool core::request_capture(const char *path, u32 frames) {
+    if (capture_asked.load(std::memory_order_acquire) || capture_running.load(std::memory_order_acquire) || !frames) return false;
+    std::snprintf(capture_path, sizeof capture_path, "%s", path);
+    capture_frames = frames;
+    capture_running.store(true, std::memory_order_relaxed);
+    capture_asked.store(true, std::memory_order_release);
+    return true;
+}
+
 bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why_size) {
     const u64 now = frame.load(std::memory_order_relaxed);
+    const auto finished = [&](bool failed, const char *result) {
+        std::snprintf(capture_result, sizeof capture_result, "%s", result);
+        capture_failed.store(failed, std::memory_order_relaxed);
+        capture_running.store(false, std::memory_order_relaxed);
+        capture_finished.fetch_add(1, std::memory_order_release);
+    };
+    // A frontend's capture asked for: a dump from the next frame (any dump running ends first).
+    if (capture_asked.exchange(false, std::memory_order_acquire)) {
+        dumper.reset();
+        auto d = std::make_unique<dump_writer>();
+        std::string error;
+        if (d->open(std::string(capture_path) + "," + std::to_string(now + 1) + "," + std::to_string(capture_frames), REG::REGISTER_COUNT, error)) {
+            std::fprintf(stderr, "[xenos dump] capturing frames %llu-%llu to %s\n", static_cast<unsigned long long>(now + 1),
+                         static_cast<unsigned long long>(now + capture_frames), capture_path);
+            dumper = std::move(d);
+            dumper->frontend = true;
+        } else {
+            finished(true, error.c_str());
+        }
+    }
+    if (dumper && dumper->over(now)) {
+        // Its frames dumped: closed (a frontend's capture told it is done).
+        std::fprintf(stderr, "[xenos dump] %s: %llu events\n", dumper->path.c_str(), static_cast<unsigned long long>(dumper->events));
+        if (dumper->frontend) finished(false, dumper->path.c_str());
+        dumper.reset();
+    }
     if (!dumper || !dumper->wanted(now)) return draw_packet(initiator, dma_base, dma_size, why, why_size);
+    if (!dumper->seeded) {
+        // EDRAM as the dump begins, for its replay (edram_seeds): all before it drawn and its
+        // resolves in RAM, then the renderer's targets written beside the dump.
+        dumper->seeded = true;
+        if (renderer.snapshot) {
+            if (!finish_commands(why, why_size)) return false;
+            char failed[256] = {};
+            const std::string seeds = dumper->path + ".seeds";
+            if (renderer.snapshot(renderer.context, seeds.c_str(), failed, sizeof failed))
+                std::fprintf(stderr, "[xenos dump] EDRAM as the dump begins: %s\n", seeds.c_str());
+            else
+                std::fprintf(stderr, "[xenos dump] no seeds for %s: %s\n", dumper->path.c_str(), failed);
+        } else {
+            report_unmodelled("xenos dump", "a dump's seeds (EDRAM as it begins): the renderer takes no snapshot; its replay starts from zeros");
+        }
+    }
     // Dumped (xenos_dump.h): its inputs, then what it read once it has run.
     const auto words = [&](u32 n) { return loaded[n] ? std::span<const u32>(loaded[n]->words) : std::span<const u32>(); };
     dumper->begin(now, file.data(), words(0), words(1), initiator, dma_base, dma_size, front_address.load(std::memory_order_relaxed));

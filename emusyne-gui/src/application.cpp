@@ -16604,6 +16604,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
     if (!pc_gui_mt) render_pc_glide_view();
     render_xbox_gpu_view();
     render_xbox_inspector();
+    render_x360_inspector();
     if (!(benchmark_mode && pc_gui_mt))
         perf_gpu_ms = perf_gpu_ms * 0.9 +
             static_cast<double>(SDL_GetTicksNS() - perf_gpu_t0) * 1e-6 * 0.1; // EMA (DC render ~ GPU)
@@ -17791,6 +17792,7 @@ void imgui_emusyne_app::at_end()
     destroy_host_display_imports();
 #if EMUSYNE_HAS_CORE(xbox)
     destroy_xbox_inspector();
+    destroy_x360_inspector();
     if (xbox_renderer) {
         wait_gpu_idle();
         xbox_renderer->teardown();

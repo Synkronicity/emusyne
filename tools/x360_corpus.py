@@ -18,7 +18,7 @@ destination afterwards) and each frame's front buffer as a PNG. The same build r
 same every time, so any line that differs from the baseline is a change in what the capture or the
 renderer makes of the guest's draws: a regression, or an improvement to accept.
 
-The corpus: CORPUS/NAME.x3d, its baseline CORPUS/NAME/results.txt and front-buffer PNGs, and the
+The corpus: CORPUS/NAME.x3d (and NAME.x3d.seeds, EDRAM as the dump began, where it has them), its baseline CORPUS/NAME/results.txt and front-buffer PNGs, and the
 last check's under CORPUS/NAME/check/. CORPUS is X360_CORPUS or ~/Documents/emu/corpus/x360.
 """
 import argparse, os, shutil, struct, subprocess, sys
@@ -57,6 +57,9 @@ def cmd_add(args):
     CORPUS.mkdir(parents=True, exist_ok=True)
     dump = CORPUS / f"{args.name}.x3d"
     shutil.copyfile(args.dump, dump)
+    # Its seeds (EDRAM as it began), which the replay starts from, travel with it.
+    if Path(f"{args.dump}.seeds").exists():
+        shutil.copyfile(f"{args.dump}.seeds", f"{dump}.seeds")
     rc, results = replay(args.bin, dump, CORPUS / args.name / "base")
     for f in (CORPUS / args.name / "base").iterdir():
         shutil.move(str(f), CORPUS / args.name / f.name)

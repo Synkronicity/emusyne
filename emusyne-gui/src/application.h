@@ -325,6 +325,11 @@ struct imgui_emusyne_app {
     void take_xbox_capture(bool window_open);
     void render_xbox_inspector();
     void destroy_xbox_inspector();
+    // The Xbox 360's Render Inspector (x360_render_inspector.cpp): captures of the next frames (the
+    // command processor's dumps, with EDRAM's seeds) drawn again on a renderer of its own.
+    struct x360_inspector_state *x360_inspector{};
+    void render_x360_inspector();
+    void destroy_x360_inspector();
     void forget_xbox_inspector_frames();  // its machine's renderer going
     // Under dynamic timing the host renderer composes the display itself, and this window shows its
     // newest frame from an image of its own, copied on the GPU: each of the renderer's display slots

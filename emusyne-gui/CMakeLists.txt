@@ -86,6 +86,7 @@ target_sources(
         src/steel_battalion_panel.cpp
         src/steel_battalion_panel.h
         src/xbox_render_inspector.cpp
+        src/x360_render_inspector.cpp
         src/xbox_saves_page.cpp
         src/xbox360_title_updates_page.cpp
         src/xbox360_title_updates_page.h

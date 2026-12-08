@@ -22,6 +22,7 @@
 #include "render/render_worker.h"
 #include "render/xenos_shader_spirv.h"
 #include "system/xbox360/xenos_draw.h"
+#include "system/xbox360/xenos_dump.h"
 
 struct vk_context;
 namespace XBOX360::XENOS {
@@ -310,6 +311,18 @@ private:
     template <typename F>
     void dump_targets(VkCommandBuffer cb, in_flight &slot, u32 draw, target *colour, target *zt, F &&end_pass);
     void write_dumps(in_flight &slot);
+
+public:
+    // The 360 Render Inspector's: EDRAM as it stands written to `path` as a dump's seeds (edram_seeds,
+    // xenos_dump.h) once every batch before is done; and a replay's EDRAM set from such seeds before
+    // its first batch. On the render worker.
+    bool snapshot_edram(const std::string &path, std::string &error);
+    bool seed_edram(const XBOX360::XENOS::edram_seeds &seeds, std::string &error);
+    // The inspector's wireframe: a draw of triangles over more than six vertices (not a screen's
+    // quad: post-processing and the like stay whole) drawn as their edges. Set before any draw.
+    bool wireframe{};
+
+private:
     static constexpr u32 IN_FLIGHT = 8;
     // write_after's words, each with the submission it follows, in order.
     struct later_write {

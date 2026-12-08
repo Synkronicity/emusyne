@@ -74,6 +74,17 @@ struct core {
     std::atomic<u64> frame{0};
     // XBOX360_DUMP: the draw packets dumped as they run (xenos_dump.h).
     std::unique_ptr<dump_writer> dumper;
+    // A frontend's capture (the 360 Render Inspector): a dump of `frames` frames from the next frame
+    // begun, to `path`, with EDRAM's seeds beside it. Asked from the frontend's thread while no
+    // capture runs: the command processor's next draw opens it (on its own thread, which owns the
+    // dumper), and closes it once its frames are dumped; capture_finished then counts it, and
+    // capture_result holds its path, or why it failed where capture_failed. Plain arrays and atomics
+    // only: nothing either thread allocates reaches the other (the machine's runs at EL1).
+    bool request_capture(const char *path, u32 frames);
+    std::atomic<bool> capture_asked{false}, capture_running{false}, capture_failed{false};
+    std::atomic<u64> capture_finished{0};
+    char capture_path[1024]{}, capture_result[1024]{};
+    u32 capture_frames{};
     // A draw packet's draw or resolve (its words read), dumped where a dump wants it: replay calls it.
     bool draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why_size);
     // The last resolve's destination as recorded (its address and the bytes its store may change):

@@ -42,7 +42,62 @@ bool xenos_host_renderer::attach(X::core &core, void (*host_call)(int (*fn)(void
     cp->renderer.retired_serial = &retired_serial_hook;
     cp->renderer.finished = &finished_hook;
     cp->renderer.recorded = &recorded_hook;
+    cp->renderer.snapshot = &snapshot_hook;
     return true;
+}
+
+bool xenos_host_renderer::run_waited(std::function<bool(xenos_renderer &, std::string &)> job, std::string &error) {
+    if (!worker) {
+        error = "xenos renderer: not attached";
+        return false;
+    }
+    struct outcome {
+        bool ok{};
+        std::string error;
+    };
+    auto result = std::make_shared<outcome>();
+    const u64 number = ++queued;
+    const u64 ran = worker->run([this, number, result, job = std::move(job)](xenos_renderer &renderer) {
+        result->ok = job(renderer, result->error);
+        std::lock_guard guard(results_lock);
+        results[number] = job_result{true, {}, {}};
+    });
+    worker->wait_for(ran);
+    if (!result->ok) error = result->error;
+    return result->ok;
+}
+
+bool xenos_host_renderer::seed(std::shared_ptr<const X::edram_seeds> seeds, std::string &error) {
+    return run_waited([seeds](xenos_renderer &renderer, std::string &e) { return renderer.seed_edram(*seeds, e); }, error);
+}
+
+void xenos_host_renderer::set_wireframe(bool on) {
+    std::string unused;
+    run_waited([on](xenos_renderer &renderer, std::string &) {
+        renderer.wireframe = on;
+        return true;
+    }, unused);
+}
+
+bool xenos_host_renderer::snapshot_hook(void *context, const char *path, char *why, size_t why_size) {
+    auto &self = *static_cast<xenos_host_renderer *>(context);
+    // On the host, as settle: only this plain request crosses.
+    struct request {
+        xenos_host_renderer *self;
+        const char *path;
+        bool ok;
+        char error[240];
+    } r{&self, path, false, {}};
+    self.host(+[](void *p) {
+        auto &q = *static_cast<request *>(p);
+        std::string error;
+        const std::string where = q.path;
+        q.ok = q.self->run_waited([where](xenos_renderer &renderer, std::string &e) { return renderer.snapshot_edram(where, e); }, error);
+        if (!q.ok) std::snprintf(q.error, sizeof q.error, "%s", error.c_str());
+        return 0;
+    }, &r);
+    if (!r.ok) std::snprintf(why, why_size, "%s", r.error);
+    return r.ok;
 }
 
 void xenos_host_renderer::detach() {
