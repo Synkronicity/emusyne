@@ -4884,12 +4884,13 @@ static std::filesystem::path game_folder_under(std::filesystem::path dir, std::s
     return dir;
 }
 
-// A portable profile keeps its screenshots beside its settings, as it does its saves.
+// Screenshots sit beside the default saves: a portable profile's beside its settings, an installed one's in
+// Documents.
 static std::filesystem::path screenshots_root(const AppSettings *settings)
 {
     if (settings && settings->profile_mode() == AppSettings::ProfileMode::Portable)
         return std::filesystem::path(settings->portable_ini_path()).parent_path() / "screenshots";
-    return std::filesystem::path(get_user_dir()) / "dev" / "emusyne-emu" / "screenshots";
+    return std::filesystem::path(AppSettings::default_saves_dir()).parent_path() / "screenshots";
 }
 
 static void construct_ss_path(char *out, size_t out_sz, multi_file_set &ROMs, const char *label,
