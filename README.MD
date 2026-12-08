@@ -177,6 +177,16 @@ Comaptability report for non-CD says 93.7% (68.8% play). CD I haven't run compat
 
 Plays most? games fine, but not thoroughly tested. The only real thing that works at all is loading .tap file and doing the normal stuff to run it on ZX. This will automatically activate fast-load.
 
+## Special Thanks
+
+The following projects were of great help to us in making Emusyne:
+
+- [Mir](https://github.com/vnmakarov/mir): used to recompile and optimize code for Dreamcast, XBox, PC, and XBox360 on various hosts
+- Symphony (Synkronicity): good XBox sound for lower-end users and help with getting my audio DSPs up to snuff
+- [clownacy-resampler](https://github.com/Clownacy/clownresampler): super easy and high-quality fast audio resampling
+- [miniaudio](https://github.com/mackron/miniaudio): great easy-to-use multi-platform audio output library
+- [Dear ImGUI](https://github.com/ocornut/imgui): our whole GUI is built on it
+
 ## Build status
 
 Build instructions for macOS, Windows and Linux: [Building Emusyne](https://codeberg.org/raddad772/emusyne/wiki/Building)

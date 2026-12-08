@@ -36,6 +36,18 @@ Releases before this one were distributed under the MIT License, and stay so.
 Not bundled: the PC's Bochs system and VGA BIOS (LGPL) are downloaded by the user
 from the Bochs project when asked for, and never shipped with Emusyne.
 
+## Thanks
+
+Beyond the projects thanked in the README, these were of great help:
+
+- **ares** (https://github.com/ares-emulator/ares): several subsystems were modeled on it (below).
+- **mimalloc** (https://github.com/microsoft/mimalloc): the allocator, including the hypervisor (EL1) thread heaps.
+- **libchdr** (https://github.com/rtissera/libchdr): CHD disc images for Dreamcast, PS1 and others.
+- **nxdk** (https://github.com/XboxDev/nxdk): the built-in Xbox dashboard is built with it.
+- **Mesa's Turnip (freedreno)** (https://docs.mesa3d.org/drivers/freedreno.html): the Vulkan driver in the Android build.
+- **Bochs** (https://bochs.sourceforge.io): its BIOS is what the PC core downloads.
+- **Vulkan Memory Allocator** (https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator): all GPU memory in the Vulkan renderers.
+
 ---
 
 ## ares
