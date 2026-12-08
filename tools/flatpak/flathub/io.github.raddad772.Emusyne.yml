@@ -1,6 +1,7 @@
 # Flathub's copy of the manifest (the flathub/flathub submission): tools/flatpak/io.github.raddad772.Emusyne.yml
 # with the source a public release, its tag and commit, in place of this checkout. Keep the two in step.
-# Before submitting: the release's tag and commit below; screenshots in the metainfo (res/linux).
+# Before submitting: the release's tag, commit and date (YYYY-MM-DD, the AppStream release's; a build left to
+# pick the day would change it on every rebuild) below; screenshots in the metainfo (res/linux).
 id: io.github.raddad772.Emusyne
 runtime: org.freedesktop.Platform
 runtime-version: '26.08'
@@ -71,6 +72,7 @@ modules:
         -DEMUSYNE_CORES=xbox
         -DEMUSYNE_PRODUCT_ID=emusyne-xbox
         "-DEMUSYNE_PRODUCT_NAME=Emusyne Xbox"
+        -DEMUSYNE_RELEASE_DATE=TODO-release-date
         -DEMUSYNE_BUILD_GUI=ON
         -DEMUSYNE_BUILD_VULKAN=ON
         -DEMUSYNE_LINUX_DIST=ON
