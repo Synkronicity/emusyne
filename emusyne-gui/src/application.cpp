@@ -138,17 +138,6 @@ bool android_headset();
 #include "../libs/emscripten/emscripten_mainloop_stub.h"
 #endif
 
-// An app (Android's, a Flatpak's) keeps its settings in its own folder: there is no portable ini beside the
-// program, and no first-run choice of where they go.
-static bool settings_in_app_folder()
-{
-#if defined(__ANDROID__)
-    return true;
-#else
-    return host().flatpak;
-#endif
-}
-
 #ifndef NDEBUG
 static bool show_controller_catalog{};
 static bool show_keyboard_catalog{};
@@ -7694,8 +7683,8 @@ void imgui_emusyne_app::render_settings_page_general()
         ImGui::PushTextWrapPos(0.0f);
         ImGui::TextDisabled("%s", settings.ini_path().c_str());
         ImGui::PopTextWrapPos();
-        // An app's settings stay in its own folder (do_setup_onstart): nothing to move them to.
-        if (!settings_in_app_folder() && ImGui::Button(portable ? "Make installed…" : "Make portable…"))
+        // A Flatpak's settings stay in its own folder (do_setup_onstart): nothing to move them to.
+        if (!host().flatpak && ImGui::Button(portable ? "Make installed…" : "Make portable…"))
             ImGui::OpenPopup("Your saves");
         if (!moved_note.empty()) {
             ImGui::PushTextWrapPos(0.0f);
@@ -14448,21 +14437,34 @@ void imgui_emusyne_app::do_setup_onstart()
 {
     // Resolve the profile mode from disk before any UI (this runs in main() before SDL/ImGui exist): prefer
     // a portable ini in the cwd, else the installed per-OS ini; load from whichever exists. If neither, defer
-    // the load and let render_first_run_modal() pick a mode + create the ini on first launch. An app (Android,
-    // a Flatpak) has only its own folder: no portable ini is looked for, and there is nothing to pick.
+    // the load and let render_first_run_modal() pick a mode + create the ini on first launch. A Flatpak keeps
+    // its settings in its own folder, as an Android app does: no portable ini is looked for, nothing to pick.
     namespace fs = std::filesystem;
     std::error_code ec;
-    const bool app_folder = settings_in_app_folder();
-    if (!app_folder && fs::exists(settings.portable_ini_path(), ec) && !ec) {
+    const bool flatpak = host().flatpak;
+    if (!flatpak && fs::exists(settings.portable_ini_path(), ec) && !ec) {
         settings.set_profile_mode(AppSettings::ProfileMode::Portable);
         settings.load();
         apply_compatibility_settings(settings);
-    } else if (app_folder || (fs::exists(settings.installed_ini_path(), ec) && !ec)) {
+    } else if (fs::exists(settings.installed_ini_path(), ec) && !ec) {
         settings.set_profile_mode(AppSettings::ProfileMode::Installed);
         settings.load();
         apply_compatibility_settings(settings);
     } else {
-        needs_first_run = true; // nothing on disk yet -- settings stay at in-memory defaults until the pick
+#if defined(__ANDROID__)
+        // An app keeps its settings in its own folder: there is no other place to choose.
+        settings.set_profile_mode(AppSettings::ProfileMode::Installed);
+        settings.load();
+        apply_compatibility_settings(settings);
+#else
+        if (flatpak) { // as Android's
+            settings.set_profile_mode(AppSettings::ProfileMode::Installed);
+            settings.load();
+            apply_compatibility_settings(settings);
+        } else {
+            needs_first_run = true; // nothing on disk yet -- settings stay at in-memory defaults until the pick
+        }
+#endif
     }
     // "Async workers": configure the shared pool BEFORE any client lazily starts it (resizing a live pool
     // would break per-worker state like the SH4 JIT's async_ctxs). -1 auto / 0 off / N explicit.
