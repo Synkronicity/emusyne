@@ -23,6 +23,8 @@ bool core::irq() const {
     return false;
 }
 
+bool core::held(const engine &e) { return e.unanswered >= HOLD_AFTER && (e.control & (DONE << 24)); }
+
 void core::load(engine &e, const memory &m) {
     u32 word = 0;
     if (!m.read32 || !m.read32(m.context, e.list + e.index * 8 + 4, word) || !m.read32(m.context, e.list + e.index * 8, e.buffer)) {
@@ -40,6 +42,11 @@ void core::play(engine &e, u64 now, const memory &m) {
     const u64 elapsed = now - e.at;
     e.at = now;
     if (!(e.control & RUN) || e.waiting) return;
+    if (held(e)) {
+        // The time held is not played later: the engine falls behind the machine's clock.
+        e.fraction = 0;
+        return;
+    }
     e.fraction += elapsed * BYTES_NUM;
     u64 bytes = e.fraction / BYTES_DEN;
     e.fraction %= BYTES_DEN;
@@ -58,6 +65,7 @@ void core::play(engine &e, u64 now, const memory &m) {
         bytes -= take;
         if (e.remaining) break;
         // A descriptor finished: the next, unless this was the last valid one.
+        if (e.control & DONE) ++e.unanswered;
         e.control |= DONE;
         if (e.index == e.last_valid) {
             e.control |= WAITING;
@@ -66,6 +74,15 @@ void core::play(engine &e, u64 now, const memory &m) {
         }
         e.index = (e.index + 1) & 31;
         load(e, m);
+        if (held(e)) {
+            ++e.holds;
+            report_unmodelled("xbox360 audio",
+                              "an engine held: its \"descriptor finished\" interrupt unanswered through 16 descriptors (a host stall; "
+                              "the hardware plays on), by engine",
+                              which);
+            e.fraction = 0;
+            break;
+        }
         if (!e.remaining && bytes) {
             // An empty descriptor finishes at once.
             continue;
@@ -149,6 +166,7 @@ bool core::write(u32 offset, u32 value, u64 now, const memory &m, char *why, siz
         }
         case 0x8: {
             const bool was = e.control & RUN;
+            if (value & DONE) e.unanswered = 0;
             const u32 status = e.control & STATUS & ~(value & STATUS);
             e.control = (value & ~STATUS) | status;
             e.control_written = true;
@@ -156,6 +174,7 @@ bool core::write(u32 offset, u32 value, u64 now, const memory &m, char *why, siz
                 // Set running: from descriptor 0.
                 e.index = 0;
                 e.waiting = false;
+                e.unanswered = 0;
                 e.fraction = 0;
                 e.at = now;
                 e.control &= ~(STOPPED | WAITING);

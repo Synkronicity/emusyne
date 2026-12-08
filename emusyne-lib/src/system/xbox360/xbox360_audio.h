@@ -28,6 +28,17 @@
 // a second of machine time, the samples not heard. An engine starts at descriptor 0 when it is
 // set running (the kernel's bookkeeping starts there), plays each descriptor's length, and stops at
 // the last valid descriptor until a write of +0x4 moves it on.
+//
+// Not the hardware's: an engine whose "descriptor finished" interrupt is enabled and has gone
+// unanswered (bit 3 still set) through HOLD_AFTER more descriptors holds, playing nothing, until
+// bit 3 is written back (reported). The 17559 kernel's interrupt keeps the last valid descriptor
+// one behind the one it read (31 ahead) and writes back the status it read last; on the hardware it
+// runs within microseconds. A host stall of the thread running it (its lock waits, the host's
+// scheduling) lets machine time run on: 31 descriptors (165 ms of 1 KB ones) between its +0x4 write
+// and its write-back, and the write-back clears the "finished" the engine set on reaching the last
+// valid one, leaving "waiting" alone; the next interrupt, seeing no "finished", only clears that,
+// and the driver's submit spins for ever on an engine that waits (BioShock Infinite's loading
+// screens, about one run in three).
 namespace XBOX360::AUDIO {
 
 struct memory {
@@ -44,11 +55,15 @@ struct engine {
     u32 buffer{}, length{};
     bool list_written{}, control_written{};
     bool waiting{}; // at the last valid descriptor, its bytes played
+    u32 unanswered{}; // descriptors finished since "finished" (bit 3) was set and not written back
+    u32 holds{};      // times it held for an unanswered interrupt
     u64 at{};       // machine time played up to
     u64 fraction{}; // bytes owed, in units of 1/50000
 };
 
 struct core {
+    // Descriptors an engine plays past an unanswered "finished" interrupt before it holds.
+    static constexpr u32 HOLD_AFTER = 16;
     engine engines[2]{};
     // An engine's +0x4 as a read returns it: the descriptor played, the last valid one, the bytes left.
     u32 position(u32 e) const { return engines[e].index | (engines[e].last_valid << 8) | (engines[e].remaining << 16); }
@@ -67,6 +82,7 @@ struct core {
 
 private:
     void play(engine &e, u64 now, const memory &m);
+    static bool held(const engine &e);
     void load(engine &e, const memory &m);
 };
 
