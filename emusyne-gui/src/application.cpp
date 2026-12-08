@@ -13226,6 +13226,20 @@ static bool gui_system_chosen(jsm::systems system, const AppSettings &settings)
     return !family || gui_family_chosen(settings, *family);
 }
 
+// The PC and the Xbox run in the resident VM, as do the Dreamcast and the Xbox 360 on Apple Silicon. Without it
+// Emusyne still starts (its saves, settings and library need none); such a machine says why as it is loaded.
+bool imgui_emusyne_app::machine_can_run(jsm::systems system)
+{
+    const bool resident = jsm::pc_system(system) || system == jsm::systems::XBOX ||
+        ((system == jsm::systems::DREAMCAST || system == jsm::systems::XBOX360) && el1::dreamcast_resident());
+    if (!resident || resident_ready || legacy_requested) return true;
+    std::fprintf(stderr, "[emusyne] %s cannot run: %s\n", AppSettings::sys_to_label(system), el1::unavailable_reason);
+    load_error_title = std::string(AppSettings::sys_to_label(system)) + " cannot run on this PC yet.";
+    load_error_message = el1::unavailable_reason;
+    show_load_error = true;
+    return false;
+}
+
 void imgui_emusyne_app::refuse_system_off(jsm::systems system)
 {
     load_error_title = "That system is turned off.";
@@ -13261,6 +13275,7 @@ void imgui_emusyne_app::load_path_for_system(jsm::systems system, const char *pa
         settings_nav = 6;
         return;
     }
+    if (!machine_can_run(system)) return;
     if (!check_required_bios_or_warn(system)) {
         bios_resume = {bios_resume_kind::load_path, system, path_owned, is_folder};
         return;
@@ -13483,6 +13498,7 @@ void imgui_emusyne_app::boot_bios_for_system(jsm::systems system)
         settings_nav = 6;
         return;
     }
+    if (!machine_can_run(system)) return;
     if (!check_required_bios_or_warn(system)) {
         bios_resume = {bios_resume_kind::boot, system};
         return;
@@ -13767,6 +13783,7 @@ void imgui_emusyne_app::load_machine_bundle(const char *path, const char *media)
 void imgui_emusyne_app::build_machine_bundle(const char *path, const machine_bundle_manifest &manifest,
                                              const std::string &media_path)
 {
+    if (!machine_can_run(manifest.system)) return;
     windows.num = 0;
     which = manifest.system;
     fsys = create_fsys();
@@ -14542,6 +14559,7 @@ int imgui_emusyne_app::do_setup_before_mainloop()
                          "Startup core mode is disabled in Settings > Experimental Cores\n");
             return -1;
         }
+        if (!machine_can_run(which)) return 0; // the GUI stays up to say why
         if (!check_required_bios_or_warn(which))
             return 0;
         // As File → Load: an Xbox game disc opens in the most recently used Xbox machine, unless a
@@ -18942,8 +18960,14 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "--el1/--whp and --legacy are mutually exclusive\n");
         return 1;
     }
-    const bool request_el1 = !authoring && (explicit_el1 ||
-        (el1::default_resident() && !request_legacy));
+    bool request_el1 = !authoring && (explicit_el1 || (el1::default_resident() && !request_legacy));
+    // Without the hypervisor, Emusyne still starts: saves, settings and the library need none, and a machine that
+    // needs it says why as it is loaded (machine_can_run). Asked for by name (--el1, --whp), it must be there.
+    if (request_el1 && !explicit_el1 && !el1::available()) {
+        std::fprintf(stderr, "[emusyne] no resident VM; the machines that need one cannot run: %s\n",
+                     el1::unavailable_reason);
+        request_el1 = false;
+    }
     if (!authoring && !el1::allow_execution_mode(!request_el1)) {
         // Started from Explorer, its console closes with the process: say it in a window too.
         tinyfd_messageBox("Emusyne cannot start", el1::unavailable_reason, "ok", "error", 1);
@@ -18982,6 +19006,8 @@ int main(int argc, char** argv)
                 argv[2], argv[3], argv[4]) ? 0 : 1;
     imgui_emusyne_app app;
     app.el1_requested = request_el1;
+    app.resident_ready = request_el1;
+    app.legacy_requested = request_legacy;
     app.el1_preflight = test_env("EL1_PREFLIGHT_ONLY") && !std::strcmp(test_env("EL1_PREFLIGHT_ONLY"), "1");
     app.do_setup_onstart();
     if (!app.needs_first_run) console_log::open(app.settings.ini_folder_path());
