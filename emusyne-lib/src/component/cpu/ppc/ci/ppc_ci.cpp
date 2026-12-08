@@ -1869,6 +1869,79 @@ void engine::adopt() {
     }
 }
 
+// The JIT's layout from a real core and run state, as engine::run takes it (and a test harness):
+// every field's offset, the exits, the helpers; ready where each field is within its access's
+// reach and the host gave a code pool (else it says why).
+jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool profile) {
+    const auto at = [&](const void *field) {
+        return static_cast<u32>(reinterpret_cast<const u8 *>(field) - reinterpret_cast<const u8 *>(&c));
+    };
+    const auto rs_at = [&](const void *field) {
+        return static_cast<u32>(reinterpret_cast<const u8 *>(field) - reinterpret_cast<const u8 *>(&rs));
+    };
+    jit::layout L{};
+    L.gpr = at(&c.regs.gpr[0]), L.pc = at(&c.regs.pc), L.lr = at(&c.regs.lr), L.ctr = at(&c.regs.ctr), L.msr = at(&c.regs.msr);
+    L.crf = at(&c.regs.crf[0]), L.xer = at(&c.regs.xer), L.shared = at(&c.shared);
+    L.tb = static_cast<u32>(reinterpret_cast<const u8 *>(&c.shared->tb) - reinterpret_cast<const u8 *>(c.shared));
+    L.tb_seen = at(&c.tb_seen);
+    L.fpr = at(&c.regs.fpr[0]), L.fpscr = at(&c.regs.fpscr), L.vr = at(&c.regs.vr[0]);
+    L.vscr = at(&c.regs.vscr);
+    if (L.vscr % 4 || L.vscr >= 16384) L.vscr = 0;
+    L.reserve_ea = at(&c.regs.reserve_ea), L.reserve_value = at(&c.regs.reserve_value), L.reserved = at(&c.regs.reserved);
+    L.dsisr = at(&c.regs.dsisr), L.dar = at(&c.regs.dar), L.dec = at(&c.regs.dec), L.srr0 = at(&c.regs.srr0);
+    L.srr1 = at(&c.regs.srr1), L.sprg = at(&c.regs.sprg[0]), L.pvr = at(&c.pvr), L.hsprg = at(&c.regs.hsprg[0]);
+    L.hsrr0 = at(&c.regs.hsrr0), L.hsrr1 = at(&c.regs.hsrr1);
+    L.hrmor_staged = static_cast<u32>(reinterpret_cast<const u8 *>(&c.shared->hrmor_staged) - reinterpret_cast<const u8 *>(c.shared));
+    if (L.shared % 8) L.hrmor_staged = ~0u;
+    L.tlb_access = at(&c.regs.tlb_access[0]);
+    if (L.tlb_access % 8) L.tlb_access = 0;
+    if (!(L.shared % 8)) {
+        const auto sh_at = [&](const void *field) {
+            return static_cast<u32>(reinterpret_cast<const u8 *>(field) - reinterpret_cast<const u8 *>(c.shared));
+        };
+        L.sh_hid = sh_at(&c.shared->hid[0]), L.sh_lpcr = sh_at(&c.shared->lpcr), L.sh_lpidr = sh_at(&c.shared->lpidr);
+        L.sh_tscr = sh_at(&c.shared->tscr), L.sh_ttr = sh_at(&c.shared->ttr);
+    }
+    // Only fields the scaled forms reach (a word or doubleword below 16 KB, a byte below 4 KB).
+    for (u32 *f : {&L.reserve_ea, &L.reserve_value, &L.dsisr, &L.dar, &L.srr0, &L.srr1, &L.sprg, &L.hsprg, &L.hsrr0, &L.hsrr1})
+        if (*f % 8 || *f >= 16384) *f = 0;
+    for (u32 *f : {&L.dec, &L.pvr})
+        if (*f % 4 || *f >= 16384) *f = 0;
+    if (L.reserved >= 4096 || !L.reserve_ea || !L.reserve_value) L.reserve_ea = L.reserve_value = L.reserved = 0;
+    L.guards = guards && L.fpr + 256 < 32768 && L.fpscr < 16384 && L.vr + 128 * 16 < 65536;
+    L.rs_budget = rs_at(&rs.budget), L.rs_aperture = rs_at(&rs.aperture), L.rs_window = rs_at(&rs.window);
+    L.rs_exit = rs_at(&rs.exit);
+    L.rs_native = rs_at(&rs.native);
+    L.rs_calls = rs_at(&rs.calls[0]);
+    L.rs_count = rs_at(&rs.count);
+    if (const char *dc = std::getenv("XBOX360_DEVICE_CYCLES")) device_cycles = static_cast<u32>(std::strtoul(dc, nullptr, 10));
+    device_cycles = std::min<u32>(device_cycles, 4095);
+    L.device_cycles = device_cycles;
+    L.census = census && L.rs_native % 8 == 0 && L.rs_native < 32768 && jit::executions_offset() % 8 == 0 &&
+               jit::executions_offset() < 32768 && L.rs_calls % 8 == 0 && L.rs_calls + 32 < 32768 &&
+               jit::rounds_offset() % 8 == 0 && jit::rounds_offset() < 32768;
+    L.profile_pc = at(&c.profile_pc);
+    L.irq_hint = at(&c.irq_hint);
+    // XBOX360_JIT_EE_EXIT=1: native mtmsrd leaves at every EE set, as before the hint.
+    if (L.irq_hint >= 4096 || std::getenv("XBOX360_JIT_EE_EXIT")) L.irq_hint = 0;
+    L.profile = profile && L.profile_pc % 4 == 0 && L.profile_pc < 16384;
+    if (profile && !L.profile) std::fprintf(stderr, "[ppc-jit] XBOX360_GUEST_PROFILE: core::profile_pc out of reach (%u)\n", L.profile_pc);
+    L.exit_budget = static_cast<u8>(exit_kind::budget), L.exit_pc64 = static_cast<u8>(exit_kind::pc64);
+    L.exit_ee = static_cast<u8>(exit_kind::ee), L.exit_interp = static_cast<u8>(exit_kind::interp);
+    L.exit_mode = static_cast<u8>(exit_kind::mode);
+    L.io_access = reinterpret_cast<void *>(&jit_io_access);
+    L.read_tb = reinterpret_cast<void *>(&jit_read_tb);
+    // Every field within the unsigned-offset reach of its access, and the code pool there.
+    const bool reach = L.gpr + 256 < 32768 && L.pc < 32768 && L.lr < 32768 && L.ctr < 32768 && L.crf + 8 < 4096 &&
+                       L.xer < 16384 && L.rs_window < 32768 && L.rs_exit < 4096;
+    L.ready = reach && jit::code_pool_ready() && jit::ret_stub();
+    if (!L.ready)
+        std::fprintf(stderr, "[ppc-jit] off: %s (gpr %u pc %u lr %u ctr %u crf %u xer %u; rs window %u exit %u)\n",
+                     reach ? "no code pool from the host" : "a field out of reach", L.gpr, L.pc, L.lr, L.ctr, L.crf,
+                     L.xer, L.rs_window, L.rs_exit);
+    return L;
+}
+
 u64 engine::run(core &c, u64 budget) {
     run_state &rs = context_run_state();
     rs = run_state{};
@@ -1883,74 +1956,8 @@ u64 engine::run(core &c, u64 budget) {
     if (jit && !g_jit_guards.kick_budget && !std::getenv("XBOX360_JIT_KICK_PAGES")) g_jit_guards.kick_budget = &engine::kick_budget;
     g_jit_guards.describe = &engine::describe;
     if (jit && !jit_layout.ready) {
-        const auto at = [&](const void *field) {
-            return static_cast<u32>(reinterpret_cast<const u8 *>(field) - reinterpret_cast<const u8 *>(&c));
-        };
-        const auto rs_at = [&](const void *field) {
-            return static_cast<u32>(reinterpret_cast<const u8 *>(field) - reinterpret_cast<const u8 *>(&rs));
-        };
-        jit::layout &L = jit_layout;
-        L.gpr = at(&c.regs.gpr[0]), L.pc = at(&c.regs.pc), L.lr = at(&c.regs.lr), L.ctr = at(&c.regs.ctr), L.msr = at(&c.regs.msr);
-        L.crf = at(&c.regs.crf[0]), L.xer = at(&c.regs.xer), L.shared = at(&c.shared);
-        L.tb = static_cast<u32>(reinterpret_cast<const u8 *>(&c.shared->tb) - reinterpret_cast<const u8 *>(c.shared));
-        L.tb_seen = at(&c.tb_seen);
-        L.fpr = at(&c.regs.fpr[0]), L.fpscr = at(&c.regs.fpscr), L.vr = at(&c.regs.vr[0]);
-        L.vscr = at(&c.regs.vscr);
-        if (L.vscr % 4 || L.vscr >= 16384) L.vscr = 0;
-        L.reserve_ea = at(&c.regs.reserve_ea), L.reserve_value = at(&c.regs.reserve_value), L.reserved = at(&c.regs.reserved);
-        L.dsisr = at(&c.regs.dsisr), L.dar = at(&c.regs.dar), L.dec = at(&c.regs.dec), L.srr0 = at(&c.regs.srr0);
-        L.srr1 = at(&c.regs.srr1), L.sprg = at(&c.regs.sprg[0]), L.pvr = at(&c.pvr), L.hsprg = at(&c.regs.hsprg[0]);
-        L.hsrr0 = at(&c.regs.hsrr0), L.hsrr1 = at(&c.regs.hsrr1);
-        L.hrmor_staged = static_cast<u32>(reinterpret_cast<const u8 *>(&c.shared->hrmor_staged) - reinterpret_cast<const u8 *>(c.shared));
-        if (L.shared % 8) L.hrmor_staged = ~0u;
-        L.tlb_access = at(&c.regs.tlb_access[0]);
-        if (L.tlb_access % 8) L.tlb_access = 0;
-        if (!(L.shared % 8)) {
-            const auto sh_at = [&](const void *field) {
-                return static_cast<u32>(reinterpret_cast<const u8 *>(field) - reinterpret_cast<const u8 *>(c.shared));
-            };
-            L.sh_hid = sh_at(&c.shared->hid[0]), L.sh_lpcr = sh_at(&c.shared->lpcr), L.sh_lpidr = sh_at(&c.shared->lpidr);
-            L.sh_tscr = sh_at(&c.shared->tscr), L.sh_ttr = sh_at(&c.shared->ttr);
-        }
-        // Only fields the scaled forms reach (a word or doubleword below 16 KB, a byte below 4 KB).
-        for (u32 *f : {&L.reserve_ea, &L.reserve_value, &L.dsisr, &L.dar, &L.srr0, &L.srr1, &L.sprg, &L.hsprg, &L.hsrr0, &L.hsrr1})
-            if (*f % 8 || *f >= 16384) *f = 0;
-        for (u32 *f : {&L.dec, &L.pvr})
-            if (*f % 4 || *f >= 16384) *f = 0;
-        if (L.reserved >= 4096 || !L.reserve_ea || !L.reserve_value) L.reserve_ea = L.reserve_value = L.reserved = 0;
-        L.guards = guards_attached && L.fpr + 256 < 32768 && L.fpscr < 16384 && L.vr + 128 * 16 < 65536;
-        L.rs_budget = rs_at(&rs.budget), L.rs_aperture = rs_at(&rs.aperture), L.rs_window = rs_at(&rs.window);
-        L.rs_exit = rs_at(&rs.exit);
-        L.rs_native = rs_at(&rs.native);
-        L.rs_calls = rs_at(&rs.calls[0]);
-        L.rs_count = rs_at(&rs.count);
-        if (const char *dc = std::getenv("XBOX360_DEVICE_CYCLES")) device_cycles = static_cast<u32>(std::strtoul(dc, nullptr, 10));
-        device_cycles = std::min<u32>(device_cycles, 4095);
-        L.device_cycles = device_cycles;
-        L.census = census && L.rs_native % 8 == 0 && L.rs_native < 32768 && jit::executions_offset() % 8 == 0 &&
-                   jit::executions_offset() < 32768 && L.rs_calls % 8 == 0 && L.rs_calls + 32 < 32768 &&
-                   jit::rounds_offset() % 8 == 0 && jit::rounds_offset() < 32768;
-        L.profile_pc = at(&c.profile_pc);
-        L.irq_hint = at(&c.irq_hint);
-        // XBOX360_JIT_EE_EXIT=1: native mtmsrd leaves at every EE set, as before the hint.
-        if (L.irq_hint >= 4096 || std::getenv("XBOX360_JIT_EE_EXIT")) L.irq_hint = 0;
-        L.profile = profile && L.profile_pc % 4 == 0 && L.profile_pc < 16384;
-        if (profile && !L.profile) std::fprintf(stderr, "[ppc-jit] XBOX360_GUEST_PROFILE: core::profile_pc out of reach (%u)\n", L.profile_pc);
-        L.exit_budget = static_cast<u8>(exit_kind::budget), L.exit_pc64 = static_cast<u8>(exit_kind::pc64);
-        L.exit_ee = static_cast<u8>(exit_kind::ee), L.exit_interp = static_cast<u8>(exit_kind::interp);
-        L.exit_mode = static_cast<u8>(exit_kind::mode);
-        L.io_access = reinterpret_cast<void *>(&jit_io_access);
-        L.read_tb = reinterpret_cast<void *>(&jit_read_tb);
-        // Every field within the unsigned-offset reach of its access, and the code pool there.
-        const bool reach = L.gpr + 256 < 32768 && L.pc < 32768 && L.lr < 32768 && L.ctr < 32768 && L.crf + 8 < 4096 &&
-                           L.xer < 16384 && L.rs_window < 32768 && L.rs_exit < 4096;
-        L.ready = reach && jit::code_pool_ready() && jit::ret_stub();
-        if (!L.ready) {
-            std::fprintf(stderr, "[ppc-jit] off: %s (gpr %u pc %u lr %u ctr %u crf %u xer %u; rs window %u exit %u)\n",
-                         reach ? "no code pool from the host" : "a field out of reach", L.gpr, L.pc, L.lr, L.ctr, L.crf,
-                         L.xer, L.rs_window, L.rs_exit);
-            jit = false;
-        }
+        jit_layout = make_layout(c, rs, guards_attached, census, profile);
+        if (!jit_layout.ready) jit = false;
     }
     while (rs.budget > 0 && !c.stopped && !c.suspended) {
         // Free running, EE set by a chain's interpreter cell (rfid, mtmsr): the machine asked now,

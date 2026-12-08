@@ -218,6 +218,15 @@ struct engine_thread_state {
     bool exited{};
 };
 
+// The JIT's layout from a real core and run state, as engine::run takes it: every field's offset,
+// the exits and helpers; ready where each field is within reach and the host gave a code pool. A
+// test harness takes the same (emusyne-tests' ppc-jit-diff).
+jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool profile);
+// Whether native FP code may run for this core (MSR[FP] set, FPSCR[NI] clear) and native VMX code
+// (MSR[VEC] set, VSCR[NJ] set): engine::enter's choice of context, a test harness's too.
+bool fp_off(const core &c);
+bool vec_off(const core &c);
+
 struct engine {
     machine m{};
     bool verify{};
