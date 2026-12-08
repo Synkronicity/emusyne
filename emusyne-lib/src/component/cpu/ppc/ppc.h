@@ -328,6 +328,13 @@ struct core_shared {
     // Each class's 3-bit pseudo-LRU tree (CBE Handbook 4.2.7.3, Figure 4-7): bit 0 picks the pair
     // (0 ways A/B, 1 ways C/D), bit 1 within A/B, bit 2 within C/D.
     u8 tlb_lru[TLB_CLASSES]{};
+    // XBOX360_TLB_VICTIMS=1: entries a commit pushes out of their class (VSID 0's excepted) go on
+    // translating from here until an invalidation reaches them or more push them out: a victim
+    // buffer beside the TLB, not the hardware's (the hypervisor's reloads were mostly of entries
+    // the class had lost moments before). The TLB's own ways, LRU and reads are as before.
+    static constexpr u32 TLB_VICTIMS = 8;
+    tlb_entry tlb_victim[TLB_CLASSES][TLB_VICTIMS]{};
+    u8 tlb_victim_next[TLB_CLASSES]{};
 
     void reset() { *this = {}; }
     // One time base tick: the time base counts up and the hypervisor decrementer down.
@@ -459,6 +466,7 @@ struct core {
     bool tlb_translate(u64 vsid, u64 ea, u32 shift, bool fetch, tlb_hit &hit);
     // The lookup itself, between tlb_translate's checks of the TLB's sequence.
     bool tlb_lookup(u64 vsid, u64 ea, u32 shift, bool fetch, tlb_hit &hit);
+    void tlb_victim_drop(u32 cls, u32 i);
     // The SLB entry for ea's segment: its VSID, page size and keys.
     struct segment { u64 vsid{}; u32 shift{}; bool ks{}, kp{}, no_execute{}; };
     bool segment_lookup(u64 ea, bool fetch, segment &out);

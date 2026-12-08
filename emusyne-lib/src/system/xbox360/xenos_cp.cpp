@@ -447,9 +447,9 @@ bool core::mmio(u32 index, bool writing, u32 &value, bool &handled, char *why, s
 }
 
 namespace {
-// XBOX360_HOLD_LOG=n: the first n held WAIT_REG_MEMs, how long each held and when the interrupt
-// before it was raised.
-long hold_log = -1;
+// XBOX360_HOLD_LOG=n[,skip]: n held WAIT_REG_MEMs (after the first skip), how long each held and
+// when the interrupt before it was raised.
+long hold_log = -1, hold_skip = 0;
 std::chrono::steady_clock::time_point hold_since{}, interrupt_raised{};
 u32 hold_poll = 0;
 bool holding = false;
@@ -724,7 +724,11 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 std::fprintf(stderr, "[xenos cp] %.3f ms WAIT_REG_MEM %s %08x = %08x (mask %08x, function %u, reference %08x): %s\n",
                              trace_ms(), (info & 0x10) ? "memory" : "register", poll, v, mask, info & 7, ref, match ? "passes" : "holds");
             if (opcode == WAIT_REG_MEM) {
-                if (hold_log < 0) hold_log = test_env("XBOX360_HOLD_LOG") ? std::atol(test_env("XBOX360_HOLD_LOG")) : 0;
+                if (hold_log < 0) {
+                    const char *v = test_env("XBOX360_HOLD_LOG");
+                    hold_log = v ? std::atol(v) : 0;
+                    if (const char *comma = v ? std::strchr(v, ',') : nullptr) hold_skip = std::atol(comma + 1);
+                }
                 if (hold_log > 0) {
                     const auto now = std::chrono::steady_clock::now();
                     if (!match && !holding) {
@@ -733,10 +737,13 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                         hold_poll = poll;
                     } else if (match && holding && poll == hold_poll) {
                         holding = false;
-                        --hold_log;
                         const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
-                        std::fprintf(stderr, "[xenos cp] held on %08x %.3f ms; the last interrupt raised %.3f ms before it passed\n", poll,
-                                     ms(now - hold_since), ms(now - interrupt_raised));
+                        if (hold_skip > 0) --hold_skip;
+                        else {
+                            --hold_log;
+                            std::fprintf(stderr, "[xenos cp] held on %08x (function %u, reference %08x) %.3f ms; the last interrupt raised %.3f ms before it passed\n",
+                                         poll, info & 7, ref, ms(now - hold_since), ms(now - interrupt_raised));
+                        }
                     }
                 }
                 if (!match) {

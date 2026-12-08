@@ -1,5 +1,8 @@
 #include "helpers/report_unmodelled.h"
 #include "ppc.h"
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 
 // The Cell-family PPE's software-loaded TLB, as the Xenon's boot code uses it. Register layouts are
 // from CBE Registers v1.5 12.1.10-12.1.12 (IBM numbering: bit 0 is the most significant, so IBM bit
@@ -43,6 +46,10 @@ u8 lru_touch(u8 lru, u32 way) {
         default: return static_cast<u8>(lru & ~1 & ~4);       // to A/B, and to C
     }
 }
+const bool victims_on = [] {
+    const char *v = std::getenv("XBOX360_TLB_VICTIMS");
+    return v && *v && *v != '0';
+}();
 // A writer of the shared TLB (tlb_commit, tlb_invalidate): the writers' lock, then the sequence made
 // odd for the time of the write and even again after it, so a lookup on another host thread sees
 // a whole entry or tries again.
@@ -91,6 +98,14 @@ void core::tlb_drop(u32 slot) {
         if (last == slot) last = ~0u;
     const u64 begin = static_cast<u64>(e.offset_page) << e.shift;
     tlb_changed({mapping_change::tlb_entry, e.vsid, begin, begin + (1ull << e.shift), edge});
+}
+
+void core::tlb_victim_drop(u32 cls, u32 i) {
+    tlb_entry &e = shared->tlb_victim[cls][i];
+    if (!e.valid()) return;
+    e.vpn &= ~1ull;
+    const u64 begin = static_cast<u64>(e.offset_page) << e.shift;
+    tlb_changed({mapping_change::tlb_entry, e.vsid, begin, begin + (1ull << e.shift), false});
 }
 
 void core::send_tlb_notices() {
@@ -158,9 +173,73 @@ void core::tlb_commit_held() {
              static_cast<unsigned long long>(rpn), (1u << e.shift) >> 10);
         return;
     }
+    // XBOX360_TLB_RETURNS=1: how many commits bring back an entry this class lost to an earlier
+    // commit, among the last 32 it lost (what a larger TLB would have kept), now and then.
+    static const bool victim_stats = std::getenv("XBOX360_TLB_RETURNS") != nullptr;
+    if (victim_stats) {
+        struct lost { u64 vsid; u32 offset_page; u8 shift, lpid, used; };
+        // Each core's TLB its own (the pairs' writers hold their own TLB's lock only).
+        static std::atomic<const void *> owners[8];
+        static lost all_victims[8][256][32];
+        static u32 all_next[8][256];
+        static std::atomic<u64> commits, returns, by_age[4];
+        u32 core_index = 0;
+        for (; core_index < 7; ++core_index) {
+            const void *expected = nullptr;
+            if (owners[core_index].load() == shared || owners[core_index].compare_exchange_strong(expected, shared) ||
+                owners[core_index].load() == shared)
+                break;
+        }
+        auto &victims = all_victims[core_index];
+        auto &next_victim = all_next[core_index];
+        ++commits;
+        for (u32 i = 0; i < 32; ++i) {
+            lost &v = victims[ti][i];
+            if (v.used && v.vsid == e.vsid && v.offset_page == e.offset_page && v.shift == e.shift && v.lpid == e.lpid) {
+                ++returns;
+                const u32 age = (next_victim[ti] - i - 1) & 31;
+                ++by_age[age < 4 ? 0 : age < 8 ? 1 : age < 16 ? 2 : 3];
+                v.used = 0;
+                break;
+            }
+        }
+        for (u32 way = 0; way < TLB_WAYS; ++way) {
+            if (!(ts & (8u >> way))) continue;
+            const tlb_entry &old = shared->tlb[ti * TLB_WAYS + way];
+            if (!old.valid()) continue;
+            victims[ti][next_victim[ti]++ & 31] = {old.vsid, old.offset_page, old.shift, old.lpid, 1};
+        }
+        if (!(commits % 200000))
+            std::fprintf(stderr, "[ppc TLB] %llu commits, %llu (%.1f%%) bring back an entry the class lost: among its last 4 lost %llu, "
+                                 "5-8 %llu, 9-16 %llu, 17-32 %llu\n",
+                         static_cast<unsigned long long>(commits.load()), static_cast<unsigned long long>(returns.load()),
+                         100.0 * returns.load() / commits.load(), static_cast<unsigned long long>(by_age[0].load()),
+                         static_cast<unsigned long long>(by_age[1].load()), static_cast<unsigned long long>(by_age[2].load()),
+                         static_cast<unsigned long long>(by_age[3].load()));
+    }
+    if (victims_on && e.valid()) {
+        // The page coming back: its victim goes (the commit's notice covers the page).
+        for (tlb_entry &v : shared->tlb_victim[ti])
+            if (v.valid() && v.vsid == e.vsid && v.lpid == e.lpid && v.shift == e.shift && v.offset_page == e.offset_page)
+                v.vpn &= ~1ull;
+    }
     for (u32 way = 0; way < TLB_WAYS; ++way) {
         if (!(ts & (8u >> way))) continue;
         const u32 slot = ti * TLB_WAYS + way;
+        if (tlb_entry &old = shared->tlb[slot]; victims_on && old.valid() && old.vsid != 0) {
+            // Out of the class, on into its victims: no notice, it still translates.
+            const u32 at = shared->tlb_victim_next[ti]++ % core_shared::TLB_VICTIMS;
+            tlb_victim_drop(ti, at);
+            shared->tlb_victim[ti][at] = old;
+            old.vpn &= ~1ull;
+            for (u32 i = 0; i < shared->tlb_valid_count; ++i)
+                if (shared->tlb_valid[i] == slot) {
+                    shared->tlb_valid[i] = shared->tlb_valid[--shared->tlb_valid_count];
+                    break;
+                }
+            for (u32 &last : tlb_last)
+                if (last == slot) last = ~0u;
+        }
         tlb_drop(slot);
         shared->tlb[slot] = e;
         shared->tlb_lru[ti] = lru_touch(shared->tlb_lru[ti], way);
@@ -232,10 +311,19 @@ bool core::tlb_lookup(u64 vsid, u64 ea, u32 shift, bool fetch, tlb_hit &hit) {
         static constexpr u32 sizes[] = {12, 16, 20, 24};
         for (const u32 s : sizes) {
             if (shift && s != shift) continue;
-            const u32 base = tlb_class(vsid, static_cast<u32>(offset >> s), s) * TLB_WAYS;
+            const u32 cls = tlb_class(vsid, static_cast<u32>(offset >> s), s), base = cls * TLB_WAYS;
             for (u32 way = 0; way < TLB_WAYS && slot == ~0u; ++way)
                 if (matches(base + way)) slot = last = base + way;
             if (slot != ~0u) break;
+            if (victims_on)
+                for (const tlb_entry &v : shared->tlb_victim[cls])
+                    if (v.valid() && v.vsid == vsid && v.lpid == lpid && v.shift == s && (offset >> s) == v.offset_page) {
+                        const u64 page = 1ull << v.shift;
+                        hit.page_bytes = page;
+                        hit.rpn = v.rpn;
+                        hit.physical = (v.rpn & RPN_ADDRESS & ~(page - 1)) | (ea & (page - 1));
+                        return true;
+                    }
         }
     }
     if (slot == ~0u) return false;
@@ -282,14 +370,25 @@ void core::tlb_invalidate(u64 rb, bool large, bool) {
 
 void core::tlb_invalidate_held(u64 rb, bool large) {
     if ((rb >> 11) & 1) {
-        const u32 base = static_cast<u32>((rb >> 12) & 0xff) * TLB_WAYS;
+        const u32 cls = static_cast<u32>((rb >> 12) & 0xff), base = cls * TLB_WAYS;
         for (u32 way = 0; way < TLB_WAYS; ++way) tlb_drop(base + way);
+        if (victims_on)
+            for (u32 i = 0; i < core_shared::TLB_VICTIMS; ++i) tlb_victim_drop(cls, i);
         return;
     }
     const u32 shift = large ? large_page_shift(rb & RPN_LP) : 12;
     const u64 mask = (1ull << (42 - shift)) - 1;
     const u64 want = (rb >> shift) & mask;
     const u8 lpid = shared->lpidr & 31;
+    if (victims_on) {
+        // The page's class: its offset within the segment and the VSID's low bits are in RB.
+        const u32 cls = tlb_class(want >> (28 - shift), static_cast<u32>(want & ((1ull << (28 - shift)) - 1)), shift);
+        for (u32 i = 0; i < core_shared::TLB_VICTIMS; ++i) {
+            const tlb_entry &v = shared->tlb_victim[cls][i];
+            if (!v.valid() || v.shift != shift || v.lpid != lpid) continue;
+            if ((((v.vsid << (28 - shift)) | v.offset_page) & mask) == want) tlb_victim_drop(cls, i);
+        }
+    }
     for (u32 i = shared->tlb_valid_count; i-- > 0;) {
         const u32 slot = shared->tlb_valid[i];
         const tlb_entry &e = shared->tlb[slot];

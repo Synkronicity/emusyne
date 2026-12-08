@@ -2346,10 +2346,23 @@ void engine::dump_native_map(const char *path) {
         std::fprintf(stderr, "[ppc ci] could not write the native map %s\n", path);
         return;
     }
+    // XBOX360_JIT_MAP_CODE=ea[,ea...]: those blocks' code too, as path.EA.bin.
+    const char *code_of = std::getenv("XBOX360_JIT_MAP_CODE");
     const std::lock_guard held(lock);
-    for (const auto &[code, nb] : by_code)
+    for (const auto &[code, nb] : by_code) {
         std::fprintf(f, "%llx %x %llx %x %u\n", static_cast<unsigned long long>(code), nb->code_bytes,
                      static_cast<unsigned long long>(nb->ea), nb->physical, nb->n);
+        char ea[24];
+        std::snprintf(ea, sizeof ea, "%llx", static_cast<unsigned long long>(nb->ea));
+        if (code_of && std::strstr(code_of, ea)) {
+            char name[600];
+            std::snprintf(name, sizeof name, "%s.%s.bin", path, ea);
+            if (FILE *b = std::fopen(name, "wb")) {
+                std::fwrite(nb->code, 1, nb->code_bytes, b);
+                std::fclose(b);
+            }
+        }
+    }
     std::fclose(f);
     std::fprintf(stderr, "[ppc ci] %zu native blocks mapped to %s\n", by_code.size(), path);
 }
