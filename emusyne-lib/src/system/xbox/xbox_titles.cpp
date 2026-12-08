@@ -344,6 +344,7 @@ constexpr title_entry titles[] = {
     {0x5451000d, {.widescreen = true}}, // WWE Raw 2
     {0x4156001e, {.widescreen = true}}, // X-Men Legends
     {0x41560047, {.widescreen = true}}, // X-Men Legends 2: Rise of Apocalypse
+    {0x4b4e0038, {.drive_timing = 2}}, // Xiaolin Showdown
 };
 constexpr bool title_ids_unique() {
     for (size_t a = 0; a < std::size(titles); ++a)
