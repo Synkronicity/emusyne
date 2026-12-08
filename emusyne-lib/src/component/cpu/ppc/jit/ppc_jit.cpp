@@ -3428,20 +3428,26 @@ bool place_code(native_block &b, const void *code, size_t bytes) {
 bool link(native_block &b, u32 offset, const native_block &to) {
     static const bool dry = std::getenv("XBOX360_JIT_LINK_DRY") != nullptr;
     if (dry) return false;
-    u32 *slot = reinterpret_cast<u32 *>(b.code) + offset;
     // Where to enter. Exact: always past the budget's load (live in x15); the guard skipped where
     // the source runs only in contexts the target's guard passes (its class at least the target's:
     // FP 1, VMX 2). Free running: always past the count's reset (live in x15); a forward link past
     // the guard too where it is covered so; a backward one at the guard, so every cycle of links has
-    // one (time to exit). Layouts never mix.
+    // one (time to exit). Layouts never mix. A MIR block's prologue is this layout too, less the
+    // cycle tally's count (none links there).
     if (b.free_layout != to.free_layout) return false;
-    // A MIR block has no fixed entry layout to skip into (and makes no link slots).
-    if (b.mir || to.mir) return false;
+    if (cycle_tally && (b.mir || to.mir)) return false;
     const bool covered = (b.page & to.page) == to.page;
     u32 skip;
     if (!to.free_layout) skip = to.guarded && covered ? 8 : 4;
     else skip = (to.ea > b.ea && covered ? 4 : 0) + (cycle_tally ? 4 : 0);
     const u8 *target = to.code + skip;
+    // A MIR block's exit jumps to what its link word holds.
+    if (b.mir) {
+        if (!b.link_words) return false;
+        __atomic_store_n(&b.link_words[offset], reinterpret_cast<u64>(target), __ATOMIC_RELEASE);
+        return true;
+    }
+    u32 *slot = reinterpret_cast<u32 *>(b.code) + offset;
     const i64 delta = (reinterpret_cast<i64>(target) - reinterpret_cast<i64>(slot)) / 4;
     if (delta < -(1 << 25) || delta >= (1 << 25)) return false;
     __atomic_store_n(slot, 0x14000000u | (static_cast<u32>(delta) & 0x3ffffff), __ATOMIC_RELEASE);

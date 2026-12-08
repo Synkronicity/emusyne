@@ -237,7 +237,8 @@ struct native_block {
     // charges, so a kick still stops any loop).
     bool guarded{};
     bool free_layout{};
-    // Made by the MIR tier (ppc_mir.cpp): no fixed entry layout, so no link enters or leaves it.
+    // Made by the MIR tier (ppc_mir.cpp): the same entry layout (a prologue before its code), its
+    // exits linked through link words rather than `b` slots.
     bool mir{};
     std::vector<site> sites;
     // The instructions it calls C for (a device's access, a VMX op without an inline form), for the
@@ -249,13 +250,15 @@ struct native_block {
     u16 flag_branches{}, bit_branches{}, reg_branches{};
     // Hard links (rule 6): each static exit to a block in its own page, a `b` slot (an instruction
     // index into the code) that branches to the dispatch after it until linked to the target's
-    // native entry; the target's address and RAM offset.
+    // native entry; the target's address and RAM offset. A MIR block's: `offset` indexes its link
+    // words, each 0 until linked, then the target's native entry its exit jumps to.
     struct link {
         u32 offset{};
         u64 ea{};
         u32 physical{};
     };
     std::vector<link> links;
+    std::unique_ptr<u64[]> link_words;
     // The code: in the code pool, behind a 16-byte header (the guest address, this record).
     u8 *code{};
     u32 code_bytes{};

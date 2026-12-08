@@ -183,6 +183,13 @@ struct front {
     u64 cia{};
     // Why the compile ended where it did (the census's ends-before).
     u32 ended_at{};
+    // Hard links (rule 6, as the direct tier's, the SH4 MIR tier's way): a static exit from the
+    // first segment to a block in its page loads its link word, which the engine fills with the
+    // target's native entry (jit::link); until then, 0, the exit goes through the dispatch.
+    bool link_ok{};
+    u64 *link_words{};
+    u32 link_cap{}, first_physical{};
+    std::vector<native_block::link> links;
 
     front(const layout &l, bool mode64, bool free_layout, bool guard, bool dry_pass)
         : L(l), sf(mode64), free(free_layout), guarded(guard), dry(dry_pass) {}
@@ -247,9 +254,9 @@ struct front {
     }
     // The CI's dispatch: the aperture's slot for the pc (its low word), P's [P-16] into x21 and its
     // [P-8] the code to go on at.
+    // The aperture is x23's (pinned, as for the direct tier).
     void dispatch_tail(MIR_op_t low_word) {
         if (!free) st(MIR_T_I64, L.rs_budget, rs, R(bud));
-        const MIR_reg_t ap = ld(MIR_T_I64, L.rs_aperture, rs);
         const MIR_reg_t lw = op2(MIR_MOV, low_word);
         const MIR_reg_t p = op2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, 0, ap, lw, 2));
         I2(MIR_MOV, R(win), M(MIR_T_I64, -16, p));
@@ -258,6 +265,18 @@ struct front {
     }
     void dispatch(u64 target) {
         st(MIR_T_I64, L.pc, cpu, KU(target));
+        // Linked: on into the target's native entry, the budget live in x15 and x21 the window it
+        // shares (a target in the first segment's page runs in this context).
+        if (link_ok && seg == 0 && (target >> 12) == (trace_start >> 12) && links.size() < link_cap) {
+            const u32 k = static_cast<u32>(links.size());
+            links.push_back({k, target, (first_physical & ~0xfffu) | static_cast<u32>(target & 0xfff)});
+            const MIR_reg_t word = op2(MIR_MOV, KU(reinterpret_cast<u64>(link_words + k)));
+            const MIR_reg_t to = ld(MIR_T_I64, 0, word);
+            const MIR_label_t unlinked = label();
+            br3(MIR_BEQ, unlinked, R(to), K(0));
+            put(MIR_new_insn(ctx, MIR_JRET, R(to)));
+            bind(unlinked);
+        }
         dispatch_tail(KU(target & 0xffffffffull));
     }
     // To a pc in a register; above 4 GB (64-bit mode), out to the loop (exit_pc64).
@@ -942,6 +961,13 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
     std::unique_ptr<native_block> made;
     seen markers;
     std::vector<planned_site> sites;
+    // Its link words (front::dispatch), at a fixed address the code holds: the native block keeps
+    // them. Not under the cycle tally (a MIR block keeps no count to carry across a link).
+    static constexpr u32 LINK_WORDS = 16;
+    static const bool no_links = std::getenv("XBOX360_JIT_NO_LINKS") != nullptr;
+    const bool linking = can_link() && !no_links && !cycle_tally;
+    std::unique_ptr<u64[]> link_words;
+    if (linking) link_words.reset(new u64[LINK_WORDS]());
     try {
         for (int pass = 0; pass < 2; ++pass) {
             const bool dry = pass == 0;
@@ -968,15 +994,15 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                 std::snprintf(gn, sizeof gn, "g%u", r);
                 c.g[r] = MIR_new_func_reg(ctx, c.fn, MIR_T_I64, gn);
             }
-            // The entry. Exact: the budget into x15, the guard, the first segment's charge (out at a
-            // bail where it is spent: nothing has run). Free running: the guard alone.
-            const MIR_label_t bail = c.label(), guard_land = c.label();
-            if (!free_layout) c.I2(MIR_MOV, c.R(c.bud), c.M(MIR_T_I64, L.rs_budget, c.rs));
-            if (guarded) {
-                const MIR_reg_t zero = c.op2(MIR_MOV, c.K(0));
-                c.put(MIR_new_insn(ctx, MIR_FAULT_STORE, MIR_new_label_op(ctx, guard_land),
-                                   c.M(MIR_T_I64, 4096 * (1 + G_EVENT), c.rs), c.R(zero)));
-            }
+            // The entry, the direct tier's layout so links enter and leave alike: the budget's load
+            // into x15 (exact) and the guard are a prologue written before this code (place_mir), so
+            // x15 arrives live. Here, exact: the first segment's charge, out at a bail where it is
+            // spent (nothing has run).
+            const MIR_label_t bail = c.label();
+            c.link_ok = !dry && linking;
+            c.link_words = link_words.get();
+            c.link_cap = LINK_WORDS;
+            c.first_physical = t.segments[0].physical;
             if (!free_layout) {
                 const i64 n0 = counts.empty() ? 0 : counts[0];
                 c.I3(MIR_SUB, c.R(c.bud), c.R(c.bud), c.K(n0));
@@ -1005,9 +1031,8 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                 if (s > 0 && (ts.ea >> 12) != (t.segments[s - 1].ea >> 12)) {
                     // Into another page: on only where this context's slot there holds the code the
                     // trace was built from (code_tag); else out through the dispatch.
-                    const MIR_reg_t ap = c.ld(MIR_T_I64, L.rs_aperture, c.rs);
                     const MIR_reg_t low = c.op2(MIR_MOV, c.KU(ts.ea & 0xffffffffull));
-                    const MIR_reg_t p = c.op2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, 0, ap, low, 2));
+                    const MIR_reg_t p = c.op2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, 0, c.ap, low, 2));
                     const MIR_reg_t tag = c.ld(MIR_T_I64, 0, p);
                     const MIR_label_t same = c.label();
                     c.br3(MIR_BEQ, same, c.R(tag), c.KU(code_tag(ts.physical, sf)));
@@ -1056,9 +1081,6 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                 c.st(MIR_T_U8, L.rs_exit, c.rs, c.K(L.exit_budget));
                 c.leave();
             }
-            // The guard's landing: the handler resumes at the stub instead (nothing to do here).
-            c.bind(guard_land);
-            c.leave();
             MIR_finish_func(ctx);
             MIR_finish_module(ctx);
             if (dumping) {
@@ -1099,6 +1121,16 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
             b.guarded = guarded;
             b.free_layout = free_layout;
             b.mir = true;
+            b.links = std::move(c.links);
+            if (!b.links.empty()) b.link_words = std::move(link_words);
+            // The prologue before MIR's code, the direct tier's entry: exact, the budget's load
+            // (ldr x15, [x22, #rs_budget]); then the guard where it has one (str xzr, [x22, #4096 *
+            // (1 + G_EVENT)]). A link enters past the load, and past the guard where covered.
+            std::vector<u32> words;
+            if (!free_layout) words.push_back(0xF9400000u | (static_cast<u32>(L.rs_budget / 8) << 10) | (22u << 5) | 15u);
+            if (guarded) words.push_back(0xF9000000u | ((4096u * (1 + G_EVENT) / 8) << 10) | (22u << 5) | 31u);
+            const u32 prologue = static_cast<u32>(words.size() * 4);
+            words.insert(words.end(), code, code + len / 4);
             // Each access (and back edge) occurrence: its recipe, the one of its id nearest before it.
             for (const access_seen &a : markers.accesses) {
                 if (a.id >= sites.size()) continue;
@@ -1122,7 +1154,7 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                     ++(best && best->where.size() == ps.order.size() ? g_tallies.moved : g_tallies.recipe);
                     return nullptr;
                 }
-                site s{static_cast<u32>(a.offset), ps.instruction, ps.segment, ps.dirty, {}};
+                site s{static_cast<u32>(a.offset) + prologue, ps.instruction, ps.segment, ps.dirty, {}};
                 std::memset(s.host, 0xff, sizeof s.host);
                 for (size_t k = 0; k < ps.order.size(); ++k) {
                     const MIR_op_t &w = best->where[k];
@@ -1140,8 +1172,8 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                 b.sites.push_back(std::move(s));
             }
             if (dumping) {
-                std::fprintf(stderr, "[ppc-mir] compile #%u code (%zu bytes):", id, len);
-                for (size_t k = 0; k < len / 4; ++k) std::fprintf(stderr, "%s%08x", k % 8 ? " " : "\n  ", code[k]);
+                std::fprintf(stderr, "[ppc-mir] compile #%u code (%zu bytes, the prologue's first):", id, words.size() * 4);
+                for (size_t k = 0; k < words.size(); ++k) std::fprintf(stderr, "%s%08x", k % 8 ? " " : "\n  ", words[k]);
                 std::fprintf(stderr, "\n");
                 for (const site &s : b.sites) {
                     std::fprintf(stderr, "  site at +%u: segment %u instruction %u, dirty %llx:", s.code_offset, s.segment,
@@ -1157,7 +1189,7 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                     std::fprintf(stderr, "\n");
                 }
             }
-            if (!place_code(b, code, len)) {
+            if (!place_code(b, words.data(), words.size() * 4)) {
                 MIR_remove_module(ctx, module);
                 return nullptr;
             }
