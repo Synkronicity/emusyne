@@ -728,6 +728,7 @@ endif()
 set(EMUSYNE_FATX_FIXTURE "" CACHE FILEPATH "A qcow2 Xbox disk whose E: holds kernel-written saves (fatx-fixture)")
 set(_fatx_dir ${CMAKE_SOURCE_DIR}/emusyne-lib/src/helpers/fatx)
 add_executable(fatx-tests
+    src/system-tests/fatx/content_tests.cpp
     src/system-tests/fatx/fatx_tests.cpp
     src/system-tests/fatx/fixture_tests.cpp
     src/system-tests/fatx/hostile_tests.cpp
@@ -743,6 +744,7 @@ add_executable(fatx-tests
     ${_fatx_dir}/xbox_save_signing.cpp
     ${_fatx_dir}/xpr_icon.cpp
     ${_fatx_dir}/xbox360_content.cpp
+    ${_fatx_dir}/xbox_content.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-lib/src/helpers/sha1.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-lib/src/component/gpu/nvxx/texture/format.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/xbox_save_files.cpp

@@ -338,6 +338,7 @@ int run_unit() {
     read_only();
     checker_finds();
     xbox360_volumes();
+    xbox_content_tests();
     return finish("unit");
 }
 

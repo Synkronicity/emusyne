@@ -57,5 +57,8 @@ int run_hostile(bool long_run);
 int run_fixture(const std::string &path);
 int run_saves(const std::string &work, const std::string &fixture);
 int run_signing(const std::string &work, const std::string &fixture);
+// ContentMeta.xbx and content folders (content_tests.cpp); a ContentMeta.xbx from elsewhere described.
+void xbox_content_tests();
+int run_content(const std::string &path);
 
 } // namespace fatx_test
