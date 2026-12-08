@@ -7,7 +7,8 @@
 //
 // The contracts it keeps (X360_PPC_JIT_DESIGN.md):
 // - A preserve-none JRET function on the pinned registers, as MIR globals: x20 the CPU, x21 the
-//   window (the CI's cell on entry), x22 the run state, and on the fixed clock x15 the budget. x30,
+//   window (the CI's cell on entry), x22 the run state, x23 the aperture (kept for the CI's handlers),
+//   and on the fixed clock x15 the budget. x30,
 //   the loop's return, is one MIR cannot tie: a body without calls never touches it, and every exit
 //   to the loop JRETs to the shared `ret` stub (ret_stub()).
 // - Its one guard store at the entry, a MIR_FAULT_STORE (a fixed place), the guard fault's
@@ -161,7 +162,7 @@ struct front {
     MIR_context_t ctx{};
     MIR_item_t f{};
     MIR_func_t fn{};
-    MIR_reg_t cpu{}, win{}, rs{}, bud{};
+    MIR_reg_t cpu{}, win{}, rs{}, bud{}, ap{};
     MIR_reg_t g[32]{};
     u32 dirty{}, written{}, head_dirty{};
     u32 temps{};
@@ -572,10 +573,20 @@ front::result front::emit_branch(u32 op, std::string_view name) {
     return result::end_after;
 }
 
+// XBOX360_JIT_MIR_REFUSE=name,name...: those instructions left to the direct tier (bisecting).
+bool refused_by_name(std::string_view name) {
+    static const std::string list = [] {
+        const char *v = std::getenv("XBOX360_JIT_MIR_REFUSE");
+        return v ? "," + std::string(v) + "," : std::string();
+    }();
+    return !list.empty() && list.find("," + std::string(name) + ",") != std::string::npos;
+}
+
 front::result front::emit(u32 op, u32 index) {
     const op_entry *e = PPC::decode(op);
     if (!e || !e->name) return result::end_before;
     const std::string_view name = e->name;
+    if (refused_by_name(name)) return result::end_before;
     const u32 rd = f_rd(op), ra = f_ra(op), rb = f_rb(op);
     const bool rc = op & 1, oe = (op >> 10) & 1;
 
@@ -873,6 +884,18 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
     MIR_context_t ctx = tls_mir.get();
     static std::atomic<u32> serial{0};
     const u32 id = serial.fetch_add(1, std::memory_order_relaxed);
+    // Bisecting (XBOX360_JIT_SYNC=1 keeps the compiles' order from run to run): XBOX360_JIT_MIR_KEEP=a,b
+    // keeps compiles a to b-1 only (by this number); XBOX360_JIT_MIR_LOG=1 prints each one made.
+    static const std::pair<u32, u32> keep = [] {
+        const char *v = std::getenv("XBOX360_JIT_MIR_KEEP");
+        if (!v || !*v) return std::pair<u32, u32>{0, ~0u};
+        char *end = nullptr;
+        const u32 a = static_cast<u32>(std::strtoul(v, &end, 0));
+        const u32 b = end && *end == ',' ? static_cast<u32>(std::strtoul(end + 1, nullptr, 0)) : a + 1;
+        return std::pair<u32, u32>{a, b};
+    }();
+    static const bool log_made = std::getenv("XBOX360_JIT_MIR_LOG") != nullptr;
+    if (id < keep.first || id >= keep.second) return nullptr;
 
     // Two passes, as the direct tier's loops: a dry one for where native code ends, each segment's
     // count and the registers the loop writes; then the real one with them known.
@@ -900,6 +923,8 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
             c.cpu = MIR_new_global_func_reg(ctx, c.fn, MIR_T_I64, "cpu", "r20");
             c.win = MIR_new_global_func_reg(ctx, c.fn, MIR_T_I64, "win", "r21");
             c.rs = MIR_new_global_func_reg(ctx, c.fn, MIR_T_I64, "rs", "r22");
+            // x23 the aperture, pinned for the CI's handlers this code jumps into (never written here).
+            c.ap = MIR_new_global_func_reg(ctx, c.fn, MIR_T_I64, "ap", "r23");
             if (!free_layout) c.bud = MIR_new_global_func_reg(ctx, c.fn, MIR_T_I64, "bud", "r15");
             for (u32 r = 0; r < 32; ++r) {
                 char gn[8];
@@ -1077,6 +1102,10 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
     }
     if (ends_at_op) *ends_at_op = closed ? 0 : ended_at;
     ++g_tallies.made;
+    if (log_made)
+        std::fprintf(stderr, "[ppc-mir] #%u at %#llx: %u instructions, %zu segments%s, %zu sites\n", id,
+                     static_cast<unsigned long long>(made->ea), made->n, made->segments.size(), t.loops ? ", a loop" : "",
+                     made->sites.size());
     return made;
 }
 
