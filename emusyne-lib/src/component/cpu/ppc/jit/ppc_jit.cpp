@@ -3416,6 +3416,9 @@ bool place_code(native_block &b, const void *code, size_t bytes) {
     b.code = mem + 16;
     b.code_bytes = static_cast<u32>(bytes);
     const u64 header[2] = {b.ea, reinterpret_cast<u64>(&b)};
+    // Writable first: MIR's own code allocation may have left this thread's MAP_JIT pages
+    // execute-only (a host process's code memory, as the Xenia harness's).
+    if (alloc->mem_protect) alloc->mem_protect(mem, total, PROT_WRITE_EXEC, alloc->user_data);
     std::memcpy(mem, header, 16);
     std::memcpy(b.code, code, bytes);
     if (alloc->mem_protect) alloc->mem_protect(mem, total, PROT_READ_EXEC, alloc->user_data);
