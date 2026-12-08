@@ -728,6 +728,14 @@ NVxx_renderer::gpu_texture *NVxx_renderer::get_texture(const NVxx::graphics::tex
     }
     if (gpu_surface *surface = sampled ? sampled_surface(stage) : nullptr) {
         static gpu_texture rendered;
+        if (layout.levels > 1)
+            if (const mip_chain *chain = current_mip_chain(stage, color)) {
+                rendered = {chain->image, chain->view, nullptr, surface->width, surface->height, 1, chain->layout};
+                state.tex_info[slot][0] = surface->width;
+                state.tex_info[slot][1] = surface->height;
+                if (stereo) state.tex_info[slot][2] |= stage_eye_layer;
+                return &rendered;
+            }
         rendered = {surface->color, surface_sample_view(*surface, color), nullptr,
                     surface->width, surface->height, 1, surface->color_layout};
         state.tex_info[slot][0] = surface->width;

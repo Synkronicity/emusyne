@@ -903,6 +903,23 @@ private:
     gpu_surface *find_color_surface(u32 address, u32 width = 0, u32 height = 0);
     gpu_surface *latest_drawn(u32 offset);
     gpu_surface *sampled_surface(const NVxx::graphics::tex_stage_t &stage);
+    // A mipmapped texture over a render target whose smaller levels are render targets too, each drawn where the
+    // texture's layout puts that level (Halo's water draws its ripple normal map's levels one by one): the levels
+    // copied into one image, current while each level's target is the one copied, as drawn then.
+    struct mip_chain {
+        VkImage image{};
+        void *allocation{};
+        VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
+        VkImageView view{};
+        u32 width{}, height{}, levels{}, sixths{};
+        std::array<VkImage, 13> sources{};
+        std::array<u64, 13> drawn{};
+    };
+    std::unordered_map<u32, mip_chain> mip_chains;
+    u32 chain_levels(const NVxx::graphics::tex_stage_t &stage, u32 color, std::array<gpu_surface *, 13> &levels);
+    mip_chain *current_mip_chain(const NVxx::graphics::tex_stage_t &stage, u32 color);
+    void make_mip_chain(VkCommandBuffer command, const NVxx::graphics::tex_stage_t &stage, u32 color);
+    void destroy_mip_chains();
     void mark_brought(const NVxx::render_batch &batch, gpu_surface &surface);
     u64 draw_serial{};
     depth_target *find_depth_target(u32 address, u32 width = 0, u32 height = 0);

@@ -437,6 +437,112 @@ NVxx_renderer::gpu_surface *NVxx_renderer::sampled_surface(const NVxx::graphics:
     return latest && NVxx::texture_reads_target((stage.format >> 8) & 0xff, latest->format) ? latest : nullptr;
 }
 
+u32 NVxx_renderer::chain_levels(const NVxx::graphics::tex_stage_t &stage, u32 color,
+                                std::array<gpu_surface *, 13> &levels) {
+    const NVxx::texture_layout layout = NVxx::layout_of(stage);
+    // Signed channels read a copy of the target (sample_copy_view), of its first level only.
+    if (layout.levels < 2 || layout.linear || layout.cube || layout.volume || (stage.filter >> 28)) return 0;
+    gpu_surface *base = sampled_surface(stage);
+    if (!base || !base->color || base->width != layout.width || base->height != layout.height ||
+        surface_sample_view(*base, color) != base->color_sample_view)
+        return 0;
+    const u32 bytes = NVxx::texel_bytes(color);
+    levels[0] = base;
+    u32 count = 1, offset = stage.offset;
+    for (; count < layout.levels && count < levels.size(); ++count) {
+        offset += std::max(layout.width >> (count - 1), 1u) * std::max(layout.height >> (count - 1), 1u) * bytes;
+        // The format word's high half is a swizzled target's log2 size: the levels share the rest.
+        gpu_surface *level = latest_drawn(offset);
+        if (!level || !level->color || (level->format & 0xffff) != (base->format & 0xffff) || level->sixths != base->sixths ||
+            level->width != std::max(layout.width >> count, 1u) || level->height != std::max(layout.height >> count, 1u))
+            break;
+        levels[count] = level;
+    }
+    return count > 1 ? count : 0;
+}
+
+NVxx_renderer::mip_chain *NVxx_renderer::current_mip_chain(const NVxx::graphics::tex_stage_t &stage, u32 color) {
+    const auto found = mip_chains.find(stage.offset);
+    if (found == mip_chains.end()) return nullptr;
+    std::array<gpu_surface *, 13> levels{};
+    const u32 count = chain_levels(stage, color, levels);
+    mip_chain &chain = found->second;
+    if (!count || chain.levels != count || chain.width != levels[0]->width || chain.height != levels[0]->height ||
+        chain.sixths != levels[0]->sixths)
+        return nullptr;
+    for (u32 k = 0; k < count; ++k)
+        if (chain.sources[k] != levels[k]->color || chain.drawn[k] != levels[k]->drawn) return nullptr;
+    return &chain;
+}
+
+void NVxx_renderer::make_mip_chain(VkCommandBuffer command, const NVxx::graphics::tex_stage_t &stage, u32 color) {
+    std::array<gpu_surface *, 13> levels{};
+    const u32 count = chain_levels(stage, color, levels);
+    if (!count) return;
+    gpu_surface &base = *levels[0];
+    mip_chain &chain = mip_chains[stage.offset];
+    const u32 image_w = scaled(base.width, base.sixths), image_h = scaled(base.height, base.sixths);
+    if (chain.image && (chain.levels != count || chain.width != base.width || chain.height != base.height ||
+                        chain.sixths != base.sixths)) {
+        defer_destroy([this, image = chain.image, allocation = chain.allocation, view = chain.view] {
+            vkDestroyImageView(ctx->device, view, nullptr);
+            vmaDestroyImage(allocator, image, static_cast<VmaAllocation>(allocation));
+        });
+        chain = {};
+    }
+    if (!chain.image) {
+        VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        image.imageType = VK_IMAGE_TYPE_2D;
+        image.format = VK_FORMAT_R8G8B8A8_UNORM;
+        image.extent = {image_w, image_h, 1};
+        image.mipLevels = count;
+        image.arrayLayers = eye_layers();
+        image.samples = VK_SAMPLE_COUNT_1_BIT;
+        image.tiling = VK_IMAGE_TILING_OPTIMAL;
+        image.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        VmaAllocationCreateInfo allocation{};
+        allocation.usage = VMA_MEMORY_USAGE_AUTO;
+        VmaAllocation made{};
+        if (vmaCreateImage(allocator, &image, &allocation, &chain.image, &made, nullptr) != VK_SUCCESS) {
+            mip_chains.erase(stage.offset);
+            return;
+        }
+        chain.allocation = made;
+        chain.view = make_view(chain.image, image.format, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                               eye_layers(), count);
+        chain.levels = count;
+        chain.width = base.width;
+        chain.height = base.height;
+        chain.sixths = base.sixths;
+    }
+    image_barrier(command, chain.image, VK_IMAGE_ASPECT_COLOR_BIT, chain.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    for (u32 k = 0; k < count; ++k) {
+        gpu_surface &level = *levels[k];
+        image_barrier(command, level.color, VK_IMAGE_ASPECT_COLOR_BIT, level.color_layout,
+                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        // The level's own image and the chain's level can differ by a pixel at a fractional scale: a blit fits it.
+        VkImageBlit region{};
+        region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, eye_layers()};
+        region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, k, 0, eye_layers()};
+        region.srcOffsets[1] = {static_cast<i32>(scaled(level.width, level.sixths)),
+                                static_cast<i32>(scaled(level.height, level.sixths)), 1};
+        region.dstOffsets[1] = {static_cast<i32>(std::max(image_w >> k, 1u)), static_cast<i32>(std::max(image_h >> k, 1u)), 1};
+        vkCmdBlitImage(command, level.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, chain.image,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_NEAREST);
+        chain.sources[k] = level.color;
+        chain.drawn[k] = level.drawn;
+    }
+    image_barrier(command, chain.image, VK_IMAGE_ASPECT_COLOR_BIT, chain.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
+void NVxx_renderer::destroy_mip_chains() {
+    for (auto &[offset, chain] : mip_chains) {
+        if (chain.view) vkDestroyImageView(ctx->device, chain.view, nullptr);
+        if (chain.image) vmaDestroyImage(allocator, chain.image, static_cast<VmaAllocation>(chain.allocation));
+    }
+    mip_chains.clear();
+}
+
 // Memory holds the pixels drawn there last in the rows that drawing laid them out in: a texture at
 // that drawing's pitch reads them as drawn, one at another pitch reads the same bytes as other rows.
 void NVxx_renderer::mark_brought(const NVxx::render_batch &batch, gpu_surface &surface) {
@@ -1550,6 +1656,7 @@ void NVxx_renderer::forget_images() {
     textures.clear();
     for (auto &[key, surface] : surfaces) destroy_surface(surface);
     surfaces.clear();
+    destroy_mip_chains();
     for (auto &[key, depth] : depth_targets) destroy_depth(depth);
     depth_targets.clear();
     surface_extents.clear();
