@@ -1207,9 +1207,11 @@ VkShaderModule xenos_renderer::shader_module(const X::shader &s, u32 interpolato
     return modules[key] = m;
 }
 
-VkPipeline xenos_renderer::pipeline(const X::render_command &c, VkShaderModule vs, VkShaderModule ps, std::string &error) {
-    const u32 prim = c.initiator & 0x3f, mode = c.reg(CTX::PA_SU_SC_MODE_CNTL) & 7, mask = c.reg(CTX::RB_COLOR_MASK) & 0xffff,
-              depth = c.reg(CTX::RB_DEPTHCONTROL), msaa = (c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3;
+VkPipeline xenos_renderer::pipeline(const X::render_command &c, VkShaderModule vs, VkShaderModule ps, std::string &error,
+                                    const formats *in_pass) {
+    const u32 prim = c.initiator & 0x3f, mode = c.reg(CTX::PA_SU_SC_MODE_CNTL) & 7, depth = c.reg(CTX::RB_DEPTHCONTROL),
+              msaa = (c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3;
+    u32 mask = c.reg(CTX::RB_COLOR_MASK) & 0xffff;
     // Each colour target the draw uses: its format and blending.
     formats color{};
     std::array<u32, 4> blend{};
@@ -1218,6 +1220,15 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, VkShaderModule v
             color[i] = color_format((c.reg(CTX::color_info(i)) >> 16) & 0xf);
             blend[i] = c.reg(CTX::blend_control(i));
         }
+    // In a pass of other targets: the pass's attachments where the draw writes no colour (or uses no
+    // target), untouched.
+    if (in_pass)
+        for (u32 i = 0; i < 4; ++i)
+            if (!((c.color_targets() >> i) & 1) || !((mask >> (4 * i)) & 0xf)) {
+                color[i] = (*in_pass)[i];
+                blend[i] = 0x00010001;
+                mask &= ~(0xfu << (4 * i));
+            }
     // Primitive restart: indices from memory, PA_SU_SC_MODE_CNTL's multi_prim_ib_ena (bit 21), a
     // strip or fan (Vulkan restarts no lists).
     const bool restart = c.indices >= 0 && ((c.reg(CTX::PA_SU_SC_MODE_CNTL) >> 21) & 1) && (prim == 3 || prim == 5 || prim == 6);
@@ -1853,9 +1864,11 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             return false;
         }
     // The textures read from a resolve destination's GPU copy (texture_pending): each decoded there
-    // just before the first draw that binds it, from the copy as this batch's resolves before that
-    // draw leave it. Found by walking the copies through the batch as the command loop will change
-    // them (encode_resolve): the newest copy holding the texture's address is the pending one.
+    // from the copy as this batch's resolves before the first draw that binds it leave it. Found by
+    // walking the copies through the batch as the command loop will change them (encode_resolve):
+    // the newest copy holding the texture's address is the pending one. Decoded as soon as that copy
+    // is final for the draw, right after the resolve that last wrote it (or before the batch's first
+    // command): where no render pass is open, so none is broken for it.
     struct pending_decode {
         image img;
         buffer texels;
@@ -1872,6 +1885,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
     struct walked_memory {
         u32 size{};
         u64 written{};
+        size_t made_at = SIZE_MAX; // the resolve of this batch that last wrote it
     };
     std::map<u32, walked_memory> walked;
     for (const auto &[base, m] : memories) walked[base] = {m.size, m.written};
@@ -1885,7 +1899,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         const auto &c = commands[n];
         if (c.what == X::render_command::kind::resolve && c.copy && c.gpu_memory && !c.memory.empty()) {
             const auto [lo, hi] = place_resolve(walked, c.memory[0].address, static_cast<u32>(c.memory[0].bytes.size()), c.chain, walked_joined);
-            walked[static_cast<u32>(lo)] = {static_cast<u32>(hi - lo), ++walked_writes};
+            walked[static_cast<u32>(lo)] = {static_cast<u32>(hi - lo), ++walked_writes, n};
         }
         if (c.what != X::render_command::kind::draw) {
             drop(c);
@@ -1984,7 +1998,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 if (!overlay) decoded[key] = {d.img.view, host};
                 bound.images[used] = {sampler(f, !filterable(host)), d.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                 bound.binding[slot] = used++;
-                decodes[n].push_back(d);
+                decodes[home->made_at == SIZE_MAX ? 0 : home->made_at + 1].push_back(d);
                 continue;
             }
             if (c.texture_links[slot] && used < TEXTURE_BINDINGS) {
@@ -2208,6 +2222,11 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
     };
     std::vector<pending_resolve> resolves;
     VkFramebuffer current = VK_NULL_HANDLE;
+    // The open draw pass's targets, size and colour formats.
+    colors current_ts{};
+    const target *current_zt = nullptr;
+    VkExtent2D current_extent{};
+    formats current_formats{};
     if (queries) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, 1);
     const auto fail = [&](const char *what) {
         if (error.empty()) error = what;
@@ -2367,6 +2386,19 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             }
         } stamp{cb, queries, static_cast<u32>(n) + 2};
         const auto &c = commands[n];
+        // The textures whose copies the resolve before made final (or the batch's start), outside
+        // any pass (none is open after a resolve).
+        if (!decodes[n].empty()) {
+            if (current) {
+                vkCmdEndRenderPass(cb);
+                current = VK_NULL_HANDLE;
+                phase(PHASE_OTHER);
+                ++times.pass_ends[1];
+            }
+            phase(PHASE_DECODE);
+            if (!decode_textures(decodes[n])) return fail("xenos renderer: a pending texture's decode");
+            phase(PHASE_OTHER);
+        }
         colors ts{};
         target *zt = nullptr;
         if (!targets_of(c, ts, zt)) return fail("xenos renderer: a render target");
@@ -2558,26 +2590,15 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             continue;
         }
 
-        // A draw. Its textures from resolves' GPU copies first (outside any pass).
-        if (!decodes[n].empty()) {
-            if (current) {
-                vkCmdEndRenderPass(cb);
-                current = VK_NULL_HANDLE;
-                phase(PHASE_OTHER);
-                ++times.pass_ends[1];
-            }
-            phase(PHASE_DECODE);
-            if (!decode_textures(decodes[n])) return fail("xenos renderer: a pending texture's decode");
-            phase(PHASE_OTHER);
-        }
+        // A draw.
         // Its shaders, its pipeline.
         const u32 interpolators = std::min(16u, ((c.reg(CTX::SQ_PROGRAM_CNTL) >> 8) & 0x3f) + 1);
         // The generated parameters' register (SQ_CONTEXT_MISC bits 8-15) where SQ_PROGRAM_CNTL asks for them.
         const u32 param_gen = ((c.reg(CTX::SQ_PROGRAM_CNTL) >> 18) & 1) ? (c.reg(CTX::SQ_CONTEXT_MISC) >> 8) & 0xff : xenos_shader_generator::NO_PARAM_GEN;
         const VkShaderModule vs = shader_module(*c.vs, 0, xenos_shader_generator::NO_PARAM_GEN, error),
                              ps = vs ? shader_module(*c.ps, interpolators, param_gen, error) : VK_NULL_HANDLE;
-        const VkPipeline p = ps ? pipeline(c, vs, ps, error) : VK_NULL_HANDLE;
-        if (!p) return fail("xenos renderer: a draw's shaders or pipeline");
+        const VkPipeline own_pipeline = ps ? pipeline(c, vs, ps, error) : VK_NULL_HANDLE;
+        if (!own_pipeline) return fail("xenos renderer: a draw's shaders or pipeline");
 
         // Its vertex buffers, one after another in one buffer; its constants.
         std::array<u32, 96> vertex_base{};
@@ -2697,10 +2718,51 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             if (c.reg(CTX::RB_DEPTHCONTROL) & 3) edram_sync(cb, *zt, sx0, sy0, sx1, sy1, end_pass);
             sync_command = nullptr;
         }
-        VkExtent2D extent{};
-        const VkFramebuffer fb = framebuffer_for(ts, *zt, extent, error);
-        if (!fb) return fail("xenos renderer: a framebuffer");
+        // A draw writing no colour to a target needs it not bound: it stays in the pass open where
+        // its depth target and the colour targets it writes are that pass's, and the pass covers it
+        // (a light's stencil mark between its draws into two targets; shadow depth between colour
+        // targets it does not write).
+        const formats own_formats = formats_of(ts);
+        // Its viewport, scissor and window transform are its own targets' size either way (so it
+        // rasterises as in a pass of its own).
+        bool stays = current && current_zt == zt;
+        VkExtent2D own{zt->width, zt->height};
+        for (u32 i = 0; i < 4; ++i)
+            if (ts[i]) {
+                own = {std::min(own.width, ts[i]->width), std::min(own.height, ts[i]->height)};
+                if ((c.reg(CTX::RB_COLOR_MASK) >> (4 * i)) & 0xf) stays &= current_ts[i] == ts[i];
+            }
+        stays &= current_extent.width >= own.width && current_extent.height >= own.height;
+        if (stays && ts != current_ts) {
+            static long stay_log = std::getenv("XBOX360_PASS_LOG") ? std::atol(std::getenv("XBOX360_PASS_LOG")) : 0;
+            if (stay_log > 0) {
+                --stay_log;
+                std::fprintf(stderr, "[xenos pass] stays command %zu:", n);
+                for (u32 i = 0; i < 4; ++i)
+                    if (ts[i] != current_ts[i])
+                        std::fprintf(stderr, " c%u %d/%d -> pass %d/%d", i, ts[i] ? static_cast<int>(ts[i]->base) : -1, ts[i] ? static_cast<int>(ts[i]->pitch) : -1,
+                                     current_ts[i] ? static_cast<int>(current_ts[i]->base) : -1, current_ts[i] ? static_cast<int>(current_ts[i]->pitch) : -1);
+                std::fprintf(stderr, "; colour mask %08x targets %x depth %08x\n", c.reg(CTX::RB_COLOR_MASK), c.color_targets(), c.reg(CTX::RB_DEPTHCONTROL));
+            }
+        }
+        VkExtent2D extent = own;
+        VkFramebuffer fb = current;
+        if (!stays) {
+            fb = framebuffer_for(ts, *zt, extent, error);
+            if (!fb) return fail("xenos renderer: a framebuffer");
+        }
         if (current != fb) {
+            // XBOX360_PASS_LOG=n: the first n passes begun, each's targets (by EDRAM base, pitch,
+            // MSAA mode and format), and whether the one before ended for them.
+            static long pass_log = std::getenv("XBOX360_PASS_LOG") ? std::atol(std::getenv("XBOX360_PASS_LOG")) : 0;
+            if (pass_log > 0) {
+                --pass_log;
+                std::fprintf(stderr, "[xenos pass] %s command %zu:", current ? "after other targets" : "new", n);
+                for (u32 i = 0; i < 4; ++i)
+                    if (ts[i]) std::fprintf(stderr, " c%u %u/%u/%u/%u", i, ts[i]->base, ts[i]->pitch, ts[i]->msaa, ts[i]->format);
+                std::fprintf(stderr, " z %u/%u/%u; colour mask %08x depth %08x\n", zt->base, zt->pitch, zt->msaa, c.reg(CTX::RB_COLOR_MASK),
+                             c.reg(CTX::RB_DEPTHCONTROL));
+            }
             if (current) {
                 vkCmdEndRenderPass(cb);
                 phase(PHASE_OTHER);
@@ -2719,7 +2781,13 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             vkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
             ++recording_makeup[2];
             current = fb;
+            current_ts = ts;
+            current_zt = zt;
+            current_extent = extent;
+            current_formats = own_formats;
         }
+        const VkPipeline p = current_formats == own_formats ? own_pipeline : pipeline(c, vs, ps, error, &current_formats);
+        if (!p) return fail("xenos renderer: a draw's pipeline in a pass of other targets");
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
         if (phase_now.kind == PHASE_PASS) ++phase_now.count;

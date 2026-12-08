@@ -112,7 +112,10 @@ private:
     VkFramebuffer framebuffer_for(const colors &color, const target &depth, VkExtent2D &extent, std::string &error);
     // A shader's module: interpolators and the generated parameters' register (a pixel shader's).
     VkShaderModule shader_module(const XBOX360::XENOS::shader &s, u32 interpolators, u32 param_gen, std::string &error);
-    VkPipeline pipeline(const XBOX360::XENOS::render_command &c, VkShaderModule vs, VkShaderModule ps, std::string &error);
+    // A draw's pipeline; `in_pass`: for the pass open with those colour formats, where the draw writes
+    // no colour to the targets it differs in (those attachments masked off).
+    VkPipeline pipeline(const XBOX360::XENOS::render_command &c, VkShaderModule vs, VkShaderModule ps, std::string &error,
+                        const std::array<VkFormat, 4> *in_pass = nullptr);
     VkSampler sampler(const u32 *fetch, bool nearest_only = false);
     bool float_filterable();
     // Whether the host filters the format linearly (asked once a format).
