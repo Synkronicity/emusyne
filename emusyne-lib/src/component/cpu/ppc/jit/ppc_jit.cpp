@@ -3381,21 +3381,49 @@ u8 *code_alloc(size_t bytes, MIR_code_alloc *alloc) {
 
 bool code_pool_ready() { return jsm::mir_code::allocator() != nullptr; }
 
+namespace {
+// A few words of fixed code into the pool (16 bytes at most).
+void *pool_stub(std::initializer_list<u32> words) {
+    MIR_code_alloc *alloc = jsm::mir_code::allocator();
+    if (!alloc || words.size() > 4) return nullptr;
+    u8 *mem;
+    {
+        const std::lock_guard held(pool_lock);
+        mem = code_alloc(16, alloc);
+    }
+    if (!mem) return nullptr;
+    if (alloc->mem_protect) alloc->mem_protect(mem, 16, PROT_WRITE_EXEC, alloc->user_data);
+    std::memcpy(mem, words.begin(), words.size() * 4);
+    if (alloc->mem_protect) alloc->mem_protect(mem, 16, PROT_READ_EXEC, alloc->user_data);
+    __builtin___clear_cache(reinterpret_cast<char *>(mem), reinterpret_cast<char *>(mem) + 16);
+    return mem;
+}
+constexpr u32 RS_SP_WORD = RS_ENTRY_SP / 8, RS_LR_WORD = RS_ENTRY_LR / 8;
+static_assert(RS_ENTRY_SP % 8 == 0 && RS_ENTRY_LR == RS_ENTRY_SP + 8, "the entry words are a pair of u64s");
+} // namespace
+
 void *ret_stub() {
-    static void *stub = [] {
-        MIR_code_alloc *alloc = jsm::mir_code::allocator();
-        if (!alloc) return static_cast<void *>(nullptr);
-        u8 *mem;
-        {
-            const std::lock_guard held(pool_lock);
-            mem = code_alloc(16, alloc);
-        }
-        if (!mem) return static_cast<void *>(nullptr);
-        const u32 ret = 0xD65F03C0u;
-        std::memcpy(mem, &ret, 4);
-        if (alloc->mem_protect) alloc->mem_protect(mem, 16, PROT_READ_EXEC, alloc->user_data);
-        return static_cast<void *>(mem);
-    }();
+    static void *stub = pool_stub({0xD65F03C0u}); // ret
+    return stub;
+}
+
+void *entry_stub() {
+    static void *stub = pool_stub({
+        0x910003F0u,                                              // mov x16, sp
+        0xF9000000u | RS_SP_WORD << 10 | 22u << 5 | 16u,          // str x16, [x22, #entry_sp]
+        0xF9000000u | RS_LR_WORD << 10 | 22u << 5 | 30u,          // str x30, [x22, #entry_lr]
+        0xD61F0000u | 24u << 5,                                   // br x24
+    });
+    return stub;
+}
+
+void *unwind_stub() {
+    static void *stub = pool_stub({
+        0xF9400000u | RS_SP_WORD << 10 | 22u << 5 | 16u,          // ldr x16, [x22, #entry_sp]
+        0x9100021Fu,                                              // mov sp, x16
+        0xF9400000u | RS_LR_WORD << 10 | 22u << 5 | 30u,          // ldr x30, [x22, #entry_lr]
+        0xD65F03C0u,                                              // ret
+    });
     return stub;
 }
 

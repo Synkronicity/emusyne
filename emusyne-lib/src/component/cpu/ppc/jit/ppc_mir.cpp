@@ -8,18 +8,20 @@
 // The contracts it keeps (X360_PPC_JIT_DESIGN.md):
 // - A preserve-none JRET function on the pinned registers, as MIR globals: x20 the CPU, x21 the
 //   window (the CI's cell on entry), x22 the run state, x23 the aperture (kept for the CI's handlers),
-//   and on the fixed clock x15 the budget. x30,
-//   the loop's return, is one MIR cannot tie: a body without calls never touches it, and every exit
-//   to the loop JRETs to the shared `ret` stub (ret_stub()).
-// - Its one guard store at the entry, a MIR_FAULT_STORE (a fixed place), the guard fault's
-//   handler resuming at the `ret` stub as for the direct tier's code; free running, a loop's back
-//   edge stores 8 bytes into the page, with its site.
+//   and on the fixed clock x15 the budget. x30, the loop's return, is one MIR cannot tie: MIR keeps
+//   it in its frame where the body calls, and every exit to the loop JRETs (MIR's epilogue first)
+//   to the shared `ret` stub (ret_stub()).
+// - Its one guard store at the entry, in a prologue before MIR's code (a fixed place), the guard
+//   fault's handler resuming at the unwind stub as for the direct tier's code; free running, a
+//   loop's back edge stores 8 bytes into the page (a MIR_FAULT_STORE), with its site.
 // - A fault site per access: a MIR_USE code marker naming the guest registers dirty there, whose
 //   final locations (host registers, or constants) the marker callback reports; the access carries
 //   the marker too, for its host offset. MIR_USE_ASYNC_MEMORY before it keeps every store to the
 //   machine's state done before the access (DSE and GVN stop there).
-// - No stack frame: the guard handler and the back edge's resume at the `ret` stub with sp as the
-//   loop left it. A body MIR gave a frame is declined (the direct tier's code is used).
+// - A stack frame is MIR's to make (spills, callee-saved registers): a guard fault resumes at the
+//   unwind stub, which takes sp and x30 back to the chain's entry's (jit::entry_stub kept them in
+//   the run state); a fault at an access leaves by longjmp. A site's register in a frame slot is
+//   declined (its recipe reads host registers and constants only).
 // - Guest GPRs are MIR variables: each offered from memory at the entry (MIR drops the loads it
 //   does not need), written back at every exit where dirty. CR, XER, LR and CTR live in memory as
 //   in the direct tier; a bc on a field the trace compared branches on the compare's own operands.
@@ -987,7 +989,7 @@ struct tallies {
     std::atomic<u64> made{}, refused{}, framed{}, recipe{}, moved{}, empty{}, ns{};
     ~tallies() {
         if (std::getenv("XBOX360_JIT_MIR_REPORT"))
-            std::fprintf(stderr, "[ppc-mir] made %llu; declined: MIR refused %llu, a frame %llu, a recipe %llu, a site's "
+            std::fprintf(stderr, "[ppc-mir] made %llu; declined: MIR refused %llu, a relocation %llu, a recipe %llu, a site's "
                                  "registers moved across its access %llu, nothing %llu\n",
                          static_cast<unsigned long long>(made.load()), static_cast<unsigned long long>(refused.load()),
                          static_cast<unsigned long long>(framed.load()), static_cast<unsigned long long>(recipe.load()),
@@ -999,15 +1001,12 @@ struct tallies {
 };
 tallies g_tallies;
 
-// The body has a frame (sp written), calls (x30 written), or an address relocation (adrp): the
-// handlers' resumption at the `ret` stub and the copy into the pool need none.
+// The body's code survives the copy into the pool: no pc-relative call (bl), no address
+// relocation (adrp), no literal outside it. (A frame is allowed: the unwind stub undoes it.)
 bool plain_body(const u32 *w, size_t n) {
     for (size_t i = 0; i < n; ++i) {
         const u32 x = w[i];
-        if ((x & 0x7f8003ffu) == 0x510003ffu || (x & 0x7f8003ffu) == 0x110003ffu) return false; // sub/add sp, sp, #imm
-        if ((x & 0x7fc003e0u) == 0x298003e0u || (x & 0xffc003e0u) == 0xa98003e0u) return false; // stp pre-index on sp
-        if ((x & 0xffe00fe0u) == 0xf8000fe0u) return false;                                       // str pre-index on sp
-        if ((x & 0xfc000000u) == 0x94000000u || (x & 0xfffffc1fu) == 0xd63f0000u) return false;     // bl, blr
+        if ((x & 0xfc000000u) == 0x94000000u) return false;                                       // bl
         if ((x & 0x9f000000u) == 0x90000000u) return false;                                       // adrp
         if ((x & 0x3b000000u) == 0x18000000u) {                                                   // a literal load
             const i64 at = static_cast<i64>(i) + (static_cast<i32>(x << 8) >> 13);

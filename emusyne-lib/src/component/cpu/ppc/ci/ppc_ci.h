@@ -75,6 +75,9 @@ struct run_state {
     // Native code's calls into C by kind (the JIT's census only): a device's access, the time base,
     // the interpreter's handler, a host call.
     u64 calls[4]{};
+    // sp and x30 at the chain's entry (jit::entry_stub's), restored where a guard fault resumes
+    // (jit::unwind_stub): native code with a frame leaves cleanly.
+    u64 entry_sp{}, entry_lr{};
     // Key folding is exact in this chain (machine::fold_keys, asked at its entry in real mode).
     bool fold{};
     // Where a fault at a window access leaves the chain for (no signal mask is saved).

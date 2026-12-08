@@ -293,8 +293,18 @@ bool place_code(native_block &b, const void *code, size_t bytes);
 bool code_pool_ready();
 // Allocations of code memory reused, and native blocks freed.
 void pool_counts(u64 &reused, u64 &freed);
-// A `ret` in the code pool: where a guard fault resumes (x30 is still the run loop's).
+// A `ret` in the code pool: a dispatch's way out of a chain (sp and x30 are the entry's there).
 void *ret_stub();
+// The run state's words (ci::run_state's entry_sp, entry_lr) the entry stub keeps the chain's
+// entry sp and x30 in.
+constexpr u32 RS_ENTRY_SP = 104, RS_ENTRY_LR = 112;
+// A chain's entry (preserve-none, x20-x23 the handler's arguments, x24 the handler): sp and x30
+// into x22's run state, then on to the handler. Null where no pool.
+void *entry_stub();
+// Where a guard fault resumes: sp and x30 from x22's run state (as the entry stub left them), then
+// `ret`, so code with a frame or a call in progress (the MIR tier's) leaves as cleanly as code
+// with neither.
+void *unwind_stub();
 // Native code can be patched in place (the pool writable as it is executable: EL1's).
 bool can_link();
 // A link slot of b made a branch to the target's native code (false where out of a branch's reach).

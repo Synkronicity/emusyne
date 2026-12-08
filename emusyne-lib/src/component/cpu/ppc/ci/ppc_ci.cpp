@@ -1343,6 +1343,10 @@ bool vec_off(const core &c) { return !(c.regs.msr & MSR_VEC) || !(c.regs.vscr & 
 // finds the vCPU in native code switches x22 to the exit context (a copy of the chain's run state):
 // its next guard store, whatever the block's class, leaves for the loop, and no page is edited.
 constexpr unsigned EXIT_CONTEXT = 4;
+static_assert(offsetof(run_state, entry_sp) == jit::RS_ENTRY_SP && offsetof(run_state, entry_lr) == jit::RS_ENTRY_LR,
+              "the entry stub's words");
+// jit::entry_stub: the handler's arguments, then the handler (x24).
+typedef void (*entry_fn)(core *cpu, const cell *c, run_state *rs, u8 *ap, handler h) PPC_CI_CC;
 constexpr u8 ARMED[5] = {0, 0b1010, 0b1100, 0b1110, 0b1111};
 thread_local run_state *contexts[5]{};
 
@@ -1370,7 +1374,7 @@ bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
 #else
     else if ((address & 4095) == 8 && t.self) t.self->back_edge_event(context.gpr.data(), nullptr, context.pc);
 #endif
-    context.pc = reinterpret_cast<u64>(jit::ret_stub());
+    context.pc = reinterpret_cast<u64>(jit::unwind_stub());
     return true;
 }
 
@@ -1433,7 +1437,15 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
     // chain is not entered (free running's native code would not see it).
     std::atomic_signal_fence(std::memory_order_seq_cst);
     if (!tls.kicked) {
-        if (!PPC_CI_SETJMP(er->jump)) h(&c, cells, er, er->aperture);
+        if (!PPC_CI_SETJMP(er->jump)) {
+#if defined(__aarch64__)
+            // Through the entry stub where there is one: sp and x30 kept for a guard's resumption.
+            static const entry_fn through = reinterpret_cast<entry_fn>(jit::entry_stub());
+            if (through) through(&c, cells, er, er->aperture, h);
+            else
+#endif
+                h(&c, cells, er, er->aperture);
+        }
     }
     std::atomic_signal_fence(std::memory_order_seq_cst);
     tls.in_chain = false;
@@ -1952,7 +1964,7 @@ jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool p
     // Every field within the unsigned-offset reach of its access, and the code pool there.
     const bool reach = L.gpr + 256 < 32768 && L.pc < 32768 && L.lr < 32768 && L.ctr < 32768 && L.crf + 8 < 4096 &&
                        L.xer < 16384 && L.rs_window < 32768 && L.rs_exit < 4096;
-    L.ready = reach && jit::code_pool_ready() && jit::ret_stub();
+    L.ready = reach && jit::code_pool_ready() && jit::ret_stub() && jit::entry_stub() && jit::unwind_stub();
     if (!L.ready)
         std::fprintf(stderr, "[ppc-jit] off: %s (gpr %u pc %u lr %u ctr %u crf %u xer %u; rs window %u exit %u)\n",
                      reach ? "no code pool from the host" : "a field out of reach", L.gpr, L.pc, L.lr, L.ctr, L.crf,
