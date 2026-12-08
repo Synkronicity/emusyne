@@ -122,10 +122,10 @@ static void *policy_dispatch_fallback(u8 bank) {
     return c && c->fallback ? c->fallback(c->opaque, bank) : nullptr;
 }
 static void policy_lfb_attached(u8 *) {}
-static bool policy_fault(u32 linear, bool write, const u64 *gprs, u64 pc, const u64 *, u64 *resume_pc, bool outside,
+static bool policy_fault(u32 linear, bool write, const u64 *gprs, u64 pc, const u64 *simd, u64 *resume_pc, bool outside,
                          const u64 *, const void *) {
     const client *c = g_backing.machine;
-    return c && c->fault && c->fault(c->opaque, linear, write, outside, gprs, pc, resume_pc);
+    return c && c->fault && c->fault(c->opaque, linear, write, outside, gprs, simd, pc, resume_pc);
 }
 static i32 policy_view_for(bool) { return -1; }
 static u8 policy_view_alias(u32, bool) { return 0; }
@@ -240,8 +240,8 @@ void *publish(u8 bank, u32 linear, u32 physical, void *entry) {
 void invalidate_code(u32 physical_page) { host_dispatch_invalidate(physical_page); }
 void invalidate_all_code() { host_dispatch_invalidate_all(); }
 
-bool handle_resident_fault(u64 address, const u64 *gprs, u64 pc, u64 *resume_pc, u64 error) {
-    return handle_resident_fault(address, gprs, pc, nullptr, resume_pc, nullptr, nullptr, error);
+bool handle_resident_fault(u64 address, const u64 *gprs, u64 pc, u64 *resume_pc, u64 error, const u64 *simd) {
+    return handle_resident_fault(address, gprs, pc, simd, resume_pc, nullptr, nullptr, error);
 }
 
 void print_counters() {

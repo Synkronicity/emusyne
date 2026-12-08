@@ -407,10 +407,19 @@ struct compiler {
             a.csel(T1, T0, T2, EQ);
         }
     }
+    // An access's fault site. The FPRs and VRs the cache holds dirty stay in their NEON registers:
+    // the site names their homes, and a fault writes them from the fault context's SIMD registers
+    // (ci engine restore_vectors), so nothing is stored before the access (the owner, 2026-12-08).
     void note_site(u32 instruction) {
-        vclean(); // a fault leaves without the VR cache
         site s{a.pos() * 4, static_cast<u16>(instruction), static_cast<u16>(seg), dirty, {}};
         std::memcpy(s.host, host, sizeof s.host);
+        if (any_vdirty())
+            for (u32 k = 0; k < VKEYS && s.vcount < VCOUNT; ++k)
+                if (vdirty(k) && vr_host[k] != 0xff) {
+                    s.vkey[s.vcount] = static_cast<u8>(k);
+                    s.vhost[s.vcount] = vr_host[k];
+                    ++s.vcount;
+                }
         sites.push_back(s);
     }
     // A mid-block exit's refund of what it does not run (after instruction `last` of the segment),
@@ -691,10 +700,11 @@ struct compiler {
     // The vector-register cache (the register model's NEON half): v16-v27 hold guest VRs (keys
     // 0-127) and FPRs (keys 128-159) across a block's instructions. An emitter's operand read
     // (vld, fld) is a register move from its host register, loaded once; its result (vst, fst)
-    // stays in one, dirty. Dirty ones go to memory at every way out (write_back), before an
-    // instruction that can fault (a fault leaves without them), before a helper's call (which
-    // clobbers v16-v31: the cache is forgotten after it), at a loop's back edge (the loop's head
-    // starts with none), and before a partial read of a VR's memory (vsync).
+    // stays in one, dirty. Dirty ones go to memory at every way out (write_back), before a helper's
+    // call (which clobbers v16-v31: the cache is forgotten after it), at a loop's back edge (the
+    // loop's head starts with none), and before a partial read of a VR's memory (vsync). Not before
+    // an instruction that can fault: its site names their homes and the fault handler writes them
+    // from the fault context's SIMD registers (note_site).
     static constexpr u32 VFIRST = 16, VCOUNT = 12, VKEYS = 160, FKEY = 128;
     u8 vr_host[VKEYS];
     u8 vh_vr[VCOUNT];

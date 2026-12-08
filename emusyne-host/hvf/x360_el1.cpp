@@ -192,7 +192,7 @@ bool ensure_common() {
     // A fault in the layer's windows or aperture: its direction is the syndrome's WnR.
     if (PPC::host_mmu::active() &&
         PPC::host_mmu::handle_resident_fault(fault.address, saved.gpr.data(), saved.pc, &saved.pc,
-                                             ((fault.syndrome >> 6) & 1) << 1))
+                                             ((fault.syndrome >> 6) & 1) << 1, saved.simd_low.data()))
         el1_resume_fault_context(&saved);
     Dl_info symbol_info{};
     dladdr(reinterpret_cast<void *>(saved.pc), &symbol_info);

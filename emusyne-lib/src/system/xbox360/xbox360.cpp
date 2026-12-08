@@ -1406,8 +1406,8 @@ bool core::take_ram_into_layer() {
     c.windows = [](void *opaque, u8 *window) { static_cast<core *>(opaque)->layer_window = window; };
     c.fallback = [](void *, u8) -> void * { return PPC::ci::engine::miss_p(); };
     // A window fault: the cached interpreter's (a RAM page it maps, or an exit at the instruction).
-    c.fault = [](void *opaque, u32 linear, bool write, bool outside, const u64 *gprs, u64 pc, u64 *) {
-        return static_cast<core *>(opaque)->ci.window_fault(linear, write, outside, gprs, pc);
+    c.fault = [](void *opaque, u32 linear, bool write, bool outside, const u64 *gprs, const u64 *simd, u64 pc, u64 *) {
+        return static_cast<core *>(opaque)->ci.window_fault(linear, write, outside, gprs, simd, pc);
     };
     // The layer copies the RAM it is given; fresh RAM is zero.
     std::unique_ptr<u8[], free_deleter> zero(static_cast<u8 *>(std::calloc(RAM_SIZE, 1)));

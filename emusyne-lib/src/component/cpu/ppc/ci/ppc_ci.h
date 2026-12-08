@@ -235,7 +235,8 @@ struct engine {
     // chain at the instruction (it then runs in the interpreter) where the access is anything else;
     // false where the host pc is not a CI access site.
     bool demote(core &c, u32 at_physical, u32 word, u32 linear, bool write, bool outside);
-    bool window_fault(u32 linear, bool write, bool outside, const u64 *gprs, u64 pc);
+    // `simd`: the fault context's SIMD registers (32 low halves, then 32 high halves), or null.
+    bool window_fault(u32 linear, bool write, bool outside, const u64 *gprs, const u64 *simd, u64 pc);
 
     // Threaded mode (the machine's threads on host threads of their own): building, publishing and
     // invalidating blocks, and the window-fault lookup, take `lock`; running published blocks does
@@ -296,7 +297,7 @@ struct engine {
     static engine_thread_state &thread_state() { return tls; }
     // A back edge's guard (free running's layout) took an event: the registers its loop held back
     // to the core from the faulting context, the guest at the loop's start.
-    void back_edge_event(const u64 *gprs, u64 pc);
+    void back_edge_event(const u64 *gprs, const u64 *simd, u64 pc);
     // Native code built now takes free running's entry layout (the engine shared between threads;
     // XBOX360_JIT_EXACT_LAYOUT=1: never).
     bool free_layouts() const {
@@ -387,7 +388,7 @@ struct engine {
   public:
     u64 links_made{};
   private:
-    bool native_fault(u32 linear, bool write, bool outside, const u64 *gprs, u64 pc);
+    bool native_fault(u32 linear, bool write, bool outside, const u64 *gprs, const u64 *simd, u64 pc);
     // A chain entered with x22 the run-state context the core's state wants (section 3).
     void enter(core &c, run_state &home, handler h, const cell *cells);
     // A block run once as the CI's (a guard stopped its native code).

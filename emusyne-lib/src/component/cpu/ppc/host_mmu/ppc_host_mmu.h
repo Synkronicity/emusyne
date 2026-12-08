@@ -27,8 +27,10 @@ struct client {
     // What an empty slot of `bank` holds (the miss entry, a P).
     void *(*fallback)(void *opaque, u8 bank){};
     // A fault in a window: the 32-bit linear address (UINT32_MAX in the never-mapped half, with
-    // outside set), the direction and the host state. True when handled; resume_pc may move.
-    bool (*fault)(void *opaque, u32 linear, bool write, bool outside, const u64 *gprs, u64 pc,
+    // outside set), the direction and the host state: its GPRs, and its SIMD registers (the AArch64
+    // fault context's 32 low halves, then its 32 high halves; null where none was saved). True when
+    // handled; resume_pc may move.
+    bool (*fault)(void *opaque, u32 linear, bool write, bool outside, const u64 *gprs, const u64 *simd, u64 pc,
                   u64 *resume_pc){};
 };
 
@@ -73,7 +75,8 @@ void *publish(u8 bank, u32 linear, u32 physical, void *entry);
 void invalidate_code(u32 physical_page);
 void invalidate_all_code();
 
-bool handle_resident_fault(u64 address, const u64 *gprs, u64 pc, u64 *resume_pc, u64 error);
+// `simd`: the fault context's SIMD registers (32 low halves, then 32 high halves), or null.
+bool handle_resident_fault(u64 address, const u64 *gprs, u64 pc, u64 *resume_pc, u64 error, const u64 *simd = nullptr);
 
 // The RAM write log's host side (helpers/host_memory/backing.inc, for helpers/ram_write_log.h):
 // the pages written since they were armed, arming pages again (read-only in every view the guest

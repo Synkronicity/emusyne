@@ -89,6 +89,11 @@ struct site {
     u8 host[32]{};
     static constexpr u8 CONSTANT = 0xfe;
     std::vector<std::pair<u8, u64>> constants;
+    // The FPRs and VRs dirty in NEON registers there (the direct tier's cache, v16-v27): each one's
+    // key (0-127 a VR, 128-159 an FPR) and its host vector register. Native code stores none of
+    // them before an access; the fault handler writes them from the fault context's SIMD registers.
+    u8 vcount{};
+    u8 vkey[12]{}, vhost[12]{};
 };
 // A dirty guest register's value at a site, from the fault context's GPRs (or the site's constant).
 inline u64 site_value(const site &s, u32 r, const u64 *gprs) {

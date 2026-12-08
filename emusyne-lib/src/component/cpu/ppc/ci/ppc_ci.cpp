@@ -1332,7 +1332,11 @@ bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
     rs->exit = k < EXIT_CONTEXT && (ARMED[k] >> g & 1) ? exit_kind::guard : exit_kind::event;
     const engine_thread_state &t = engine::thread_state();
     if (!t.free) rs->budget = static_cast<i64>(context.gpr[15]);
-    else if ((address & 4095) == 8 && t.self) t.self->back_edge_event(context.gpr.data(), context.pc);
+#if defined(__aarch64__)
+    else if ((address & 4095) == 8 && t.self) t.self->back_edge_event(context.gpr.data(), context.simd_low.data(), context.pc);
+#else
+    else if ((address & 4095) == 8 && t.self) t.self->back_edge_event(context.gpr.data(), nullptr, context.pc);
+#endif
     context.pc = reinterpret_cast<u64>(jit::ret_stub());
     return true;
 }
@@ -1539,7 +1543,28 @@ void engine::forget_io_specs() {
     stats.io_specs_blocks += stats.invalidated_blocks - before;
 }
 
-void engine::back_edge_event(const u64 *gprs, u64 pc) {
+// The FPRs and VRs a native site held dirty in NEON registers, written from the fault context's
+// SIMD registers (its 32 low halves, then its 32 high halves: host_memory::aarch64_fault_context)
+// into the register file, as the JIT's str d / str q would have: native code stores none of them
+// before an access (the owner, 2026-12-08: no stores before accesses; the fault handler restores).
+static void restore_vectors(core &c, const jit::site &at, const u64 *simd) {
+    if (!at.vcount) return;
+    if (!simd) {
+        std::fprintf(stderr, "[ppc-jit] a native fault with %u vector registers dirty and no SIMD state saved\n", at.vcount);
+        std::abort();
+    }
+    for (u32 i = 0; i < at.vcount; ++i) {
+        const u32 k = at.vkey[i], h = at.vhost[i];
+        if (k >= 128) std::memcpy(&c.regs.fpr[k - 128], &simd[h], 8);
+        else {
+            u8 *const v = reinterpret_cast<u8 *>(&c.regs.vr[k]);
+            std::memcpy(v, &simd[h], 8);
+            std::memcpy(v + 8, &simd[32 + h], 8);
+        }
+    }
+}
+
+void engine::back_edge_event(const u64 *gprs, const u64 *simd, u64 pc) {
     const std::lock_guard held(lock);
     jit::native_block *nb = nullptr;
     if (auto found = by_code.upper_bound(static_cast<uintptr_t>(pc)); found != by_code.begin()) {
@@ -1561,6 +1586,7 @@ void engine::back_edge_event(const u64 *gprs, u64 pc) {
     core &c = *reinterpret_cast<core *>(gprs[20]);
     for (u32 r = 0; r < 32; ++r)
         if (at->dirty >> r & 1) c.regs.gpr[r] = jit::site_value(*at, r, gprs);
+    restore_vectors(c, *at, simd);
     c.regs.pc = nb->ea;
     ++stats.back_edge_events;
 }
@@ -2195,11 +2221,11 @@ bool engine::demote(core &c, u32 at_physical, u32 word, u32 linear, bool write, 
     return m.device && m.device(m.opaque, c, linear, write);
 }
 
-bool engine::window_fault(u32 linear, bool write, bool outside, const u64 *gprs, u64 pc) {
+bool engine::window_fault(u32 linear, bool write, bool outside, const u64 *gprs, const u64 *simd, u64 pc) {
     fault_map::identity who;
     run_state *const active = tls.active;
     if (!active) return false;
-    if (!fault_map::lookup(static_cast<uintptr_t>(pc), gprs, who)) return native_fault(linear, write, outside, gprs, pc);
+    if (!fault_map::lookup(static_cast<uintptr_t>(pc), gprs, who)) return native_fault(linear, write, outside, gprs, simd, pc);
     core &c = *reinterpret_cast<core *>(who.cpu);
     // RAM the guest may touch here: map the page, and the access retries.
     if (u32 physical{}; !outside && m.data_page(m.opaque, c, linear, write, physical) &&
@@ -2260,7 +2286,7 @@ bool engine::window_fault(u32 linear, bool write, bool outside, const u64 *gprs,
 // A fault at a native access site: as the CI's (a RAM page mapped and the access retried, else the
 // instruction left for the interpreter), the guest registers native code held dirty there first
 // written back from the faulting context's registers.
-bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs, u64 pc) {
+bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs, const u64 *simd, u64 pc) {
     run_state *const active = tls.active;
     lock.lock();
     jit::native_block *nb = nullptr;
@@ -2300,6 +2326,7 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     if (!nb->free_layout) active->budget = static_cast<i64>(gprs[15]);
     for (u32 r = 0; r < 32; ++r)
         if (at->dirty >> r & 1) c.regs.gpr[r] = jit::site_value(*at, r, gprs);
+    restore_vectors(c, *at, simd);
     const u32 instruction = at->instruction;
     // Its segment (a trace's: where it starts, its page, what it charged).
     const jit::native_block::segment sg =
