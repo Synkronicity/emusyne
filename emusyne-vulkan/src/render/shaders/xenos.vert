@@ -153,6 +153,13 @@ xenos_vertex xenos_combine(const xenos_vertex a, const xenos_vertex b, const xen
     return v;
 }
 
+// The position the same in every shader that computes it the same way (Metal's preserveInvariance,
+// which MoltenVK turns on for an invariant position): a depth pre-pass and the pass that draws again
+// with GEQUAL or EQUAL must agree to the bit, as the chip's do. With fast math each shader's position
+// had been fused and ordered its own way: BioShock Infinite's menu board, drawn in its depth pre-pass,
+// failed its G-buffer pass's GEQUAL everywhere and came out black.
+invariant gl_Position;
+
 void main() {
     // control.z 1: a rectangle list, drawn as two triangles per rectangle; control.w: the first
     // index (VGT_INDX_OFFSET).

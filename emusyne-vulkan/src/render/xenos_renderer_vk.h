@@ -295,6 +295,7 @@ private:
         struct target_dump {
             buffer depth, stencil, colour;
             u32 width{}, height{}, colour_width{}, colour_height{}, draw{};
+            bool colour_half{}; // 16:16:16:16 float (else 8:8:8:8)
         };
         std::vector<target_dump> dumps;
         // For XBOX360_RENDER_TIMES: each command's kind (0 draw, 1 resolve with a copy, 2 clear).

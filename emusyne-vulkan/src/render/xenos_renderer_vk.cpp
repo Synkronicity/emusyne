@@ -1889,9 +1889,10 @@ void xenos_renderer::dump_targets(VkCommandBuffer cb, in_flight &slot, u32 draw,
         depth_barrier(cb, zt->img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                       VK_ACCESS_TRANSFER_READ_BIT, ds, VK_PIPELINE_STAGE_TRANSFER_BIT, tests);
     }
-    if (colour && colour->samples == VK_SAMPLE_COUNT_1_BIT && colour->img.format == TARGET_FORMAT &&
-        make_buffer(VkDeviceSize{4} * colour->width * colour->height, VK_BUFFER_USAGE_TRANSFER_DST_BIT, d.colour)) {
-        d.colour_width = colour->width, d.colour_height = colour->height;
+    const bool half = colour && colour->img.format == VK_FORMAT_R16G16B16A16_SFLOAT;
+    if (colour && colour->samples == VK_SAMPLE_COUNT_1_BIT && (colour->img.format == TARGET_FORMAT || half) &&
+        make_buffer(VkDeviceSize{half ? 8u : 4u} * colour->width * colour->height, VK_BUFFER_USAGE_TRANSFER_DST_BIT, d.colour)) {
+        d.colour_width = colour->width, d.colour_height = colour->height, d.colour_half = half;
         const VkAccessFlags ca = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         image_barrier(cb, colour->img.handle, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ca,
                       VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -1943,7 +1944,18 @@ void xenos_renderer::write_dumps(in_flight &slot) {
             const size_t n = size_t{d.colour_width} * d.colour_height;
             const u8 *p = static_cast<const u8 *>(d.colour.mapped);
             std::vector<u8> rgb(3 * n);
-            for (size_t i = 0; i < n; ++i) rgb[3 * i] = p[4 * i], rgb[3 * i + 1] = p[4 * i + 1], rgb[3 * i + 2] = p[4 * i + 2];
+            if (d.colour_half) {
+                // Halves as 0-1 to 0-255 (clamped; the HDR's brighter values white).
+                const u16 *h = static_cast<const u16 *>(d.colour.mapped);
+                const auto to_float = [](u16 v) {
+                    const u32 sign = (v >> 15) & 1, e = (v >> 10) & 0x1f, m = v & 0x3ff;
+                    const float f = e == 0 ? std::ldexp(static_cast<float>(m), -24) : e == 31 ? 65504.0f : std::ldexp(static_cast<float>(m | 0x400), static_cast<int>(e) - 25);
+                    return sign ? -f : f;
+                };
+                for (size_t i = 0; i < 3 * n; ++i) rgb[i] = static_cast<u8>(std::clamp(to_float(h[4 * (i / 3) + i % 3]), 0.0f, 1.0f) * 255.0f + 0.5f);
+            } else {
+                for (size_t i = 0; i < n; ++i) rgb[3 * i] = p[4 * i], rgb[3 * i + 1] = p[4 * i + 1], rgb[3 * i + 2] = p[4 * i + 2];
+            }
             write("d" + std::to_string(d.draw) + "_colour.ppm", "P6", d.colour_width, d.colour_height, rgb);
             free_buffer(d.colour);
         }
