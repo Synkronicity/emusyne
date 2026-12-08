@@ -12,8 +12,8 @@
 // The instruction semantics and the opcode table that drives decode and disassembly.
 //
 // Fields are numbered as Book I numbers them, bit 0 the most significant. Where Book I leaves a
-// result's bits undefined (mulhw's upper word, divw's on overflow), the choice is Xenia's, so its
-// tests agree.
+// result's bits undefined, the choice follows Xenia, so its tests agree: mulhw's upper word as its
+// emitter sets it; divw's 0 on overflow or by zero as its tests expect (its emitter leaves that open).
 namespace PPC {
 namespace {
 
