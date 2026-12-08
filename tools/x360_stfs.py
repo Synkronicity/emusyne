@@ -76,6 +76,52 @@ def stfs_files(data):
             for i, e in enumerate(entries) if not e['folder']]
 
 
+def stfs_verify(data):
+    """The package's content ID (0x32C: the SHA-1 of the header from 0x344 to its size rounded up to
+    4 KiB, which XboxUnity lists as an update's hash), once its hashes check out from the header
+    down: the volume descriptor's top hash over the top table, each level-1 entry over its level-0
+    table, each level-0 entry over its data block (entries of 0x18 bytes: the SHA-1, then the
+    block's state and next block). The header's signature is the console's to check. A read-only
+    package of one hash table per level, as stfs_files reads."""
+    import hashlib
+    header_size = struct.unpack_from('>I', data, 0x340)[0]
+    content_id = data[0x32C:0x340]
+    base = (header_size + BLOCK - 1) & ~(BLOCK - 1)
+    if hashlib.sha1(data[0x344:base]).digest() != content_id:
+        raise SystemExit('the header does not hash to its content ID')
+    vd = data[0x379:0x379 + 0x24]
+    if not vd[2] & 1:
+        raise SystemExit('a package with two hash tables per level is not read here')
+    blocks = struct.unpack_from('>I', vd, 0x1C)[0]
+    if blocks > LEVEL1:
+        raise SystemExit('a package past 0x70E4 blocks is not read here')
+
+    def block(n):
+        if base + (n + 1) * BLOCK > len(data):
+            raise SystemExit('the package ends before its block %d' % n)
+        return data[base + n * BLOCK:base + (n + 1) * BLOCK]
+
+    def sha(n):
+        return hashlib.sha1(block(n)).digest()
+
+    groups = (blocks + GROUP - 1) // GROUP
+    tables0 = [0] if groups <= 1 else [g * (GROUP + 1) + (g > 0) for g in range(groups)]
+    top = 0 if groups <= 1 else GROUP + 1           # the level-1 table follows the first group
+    if sha(top) != vd[8:0x1C]:
+        raise SystemExit('the top hash table does not match the volume descriptor')
+    if groups > 1:
+        for g, t in enumerate(tables0):
+            if sha(t) != block(top)[0x18 * g:0x18 * g + 20]:
+                raise SystemExit('level-0 table %d does not match its level-1 entry' % g)
+    for n in range(blocks):
+        g = n // GROUP
+        entry = block(tables0[g])[0x18 * (n % GROUP):0x18 * (n % GROUP) + 20]
+        backing = n + (n + GROUP) // GROUP + ((n + LEVEL1) // LEVEL1 if n >= GROUP else 0)
+        if sha(backing) != entry:
+            raise SystemExit('data block %d does not match its hash' % n)
+    return content_id
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) not in (1, 2):
