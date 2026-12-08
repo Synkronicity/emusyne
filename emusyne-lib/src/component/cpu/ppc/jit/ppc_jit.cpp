@@ -3349,12 +3349,32 @@ bool maybe_fp_or_vec(u32 op) {
                           n.substr(0, 4) == "mtfs" || n == "mfvscr" || n == "mtvscr" || n.substr(0, 2) == "ds");
 }
 
+std::unique_ptr<native_block> compile_trace_direct(const layout &L, const trace &t, bool sf, u32 *ends_at_op, bool free_layout);
+
+// The tiers (X360_PPC_MIR_TIER.md). XBOX360_JIT_MIR=1: both compiled, MIR's kept where it runs at
+// least as much of the trace natively as this tier's (its first cut stops before FP, VMX and device
+// accesses, which this tier runs). XBOX360_JIT_MIR=only: CI + MIR alone (a port's path), this tier
+// only where MIR declines the trace outright.
 std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, bool sf, u32 *ends_at_op, bool free_layout) {
+    const int mir = mir_tier_mode();
+    if (mir == 2)
+        if (auto nb = compile_trace_mir(L, t, sf, ends_at_op, free_layout)) return nb;
+    u32 direct_end = 0;
+    auto nb = compile_trace_direct(L, t, sf, &direct_end, free_layout);
+    if (mir == 1 && nb) {
+        u32 mir_end = 0;
+        if (auto m = compile_trace_mir(L, t, sf, &mir_end, free_layout); m && m->n >= nb->n) {
+            if (ends_at_op) *ends_at_op = mir_end;
+            return m;
+        }
+    }
+    if (ends_at_op) *ends_at_op = direct_end;
+    return nb;
+}
+
+std::unique_ptr<native_block> compile_trace_direct(const layout &L, const trace &t, bool sf, u32 *ends_at_op, bool free_layout) {
     MIR_code_alloc *alloc = jsm::mir_code::allocator();
     if (!alloc || !L.ready || t.segments.empty() || t.segments[0].words.empty()) return nullptr;
-    // XBOX360_JIT_MIR=1: the MIR tier first (CI + MIR), this tier where it declines.
-    if (mir_tier_enabled())
-        if (auto nb = compile_trace_mir(L, t, sf, ends_at_op, free_layout)) return nb;
     // XBOX360_JIT_DUMP_SITE=address (hex): a trace holding that address printed, instruction by
     // instruction, each time one is compiled (to read what native code was made from).
     static const u64 dump_at = [] {

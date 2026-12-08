@@ -47,12 +47,13 @@
 
 namespace PPC::jit {
 
-bool mir_tier_enabled() {
-    static const bool on = [] {
+int mir_tier_mode() {
+    static const int mode = [] {
         const char *v = std::getenv("XBOX360_JIT_MIR");
-        return v && *v && *v != '0';
+        if (!v || !*v || *v == '0') return 0;
+        return std::string_view(v) == "only" ? 2 : 1;
     }();
-    return on;
+    return mode;
 }
 
 namespace {
