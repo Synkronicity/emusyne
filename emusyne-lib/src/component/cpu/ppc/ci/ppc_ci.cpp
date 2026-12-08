@@ -1567,6 +1567,23 @@ static void restore_vectors(core &c, const jit::site &at, const u64 *simd) {
     }
 }
 
+// A native site's dirty guest state into the register file, from the fault context (its GPRs, the
+// site's constants and compares, its SIMD registers): GPRs, LR, CTR, all of XER, then XER[CA], then
+// the CR fields (their SO is XER's there), then the FPRs and VRs (jit::site's keys).
+static void restore_site(core &c, const jit::site &at, const u64 *gprs, const u64 *simd) {
+    using S = jit::site;
+    for (u32 r = 0; r < 32; ++r)
+        if (at.dirty >> r & 1) c.regs.gpr[r] = jit::site_value(at, r, gprs);
+    if (at.dirty >> S::KEY_LR & 1) c.regs.lr = jit::site_value(at, S::KEY_LR, gprs);
+    if (at.dirty >> S::KEY_CTR & 1) c.regs.ctr = jit::site_value(at, S::KEY_CTR, gprs);
+    if (at.dirty >> S::KEY_XER & 1) c.regs.xer = static_cast<u32>(jit::site_value(at, S::KEY_XER, gprs));
+    if (at.dirty >> S::KEY_CA & 1)
+        c.regs.xer = (c.regs.xer & ~(1u << 29)) | static_cast<u32>(jit::site_value(at, S::KEY_CA, gprs) & 1) << 29;
+    for (u32 f = 0; f < 8; ++f)
+        if (at.dirty >> (S::KEY_CR + f) & 1) c.regs.crf[f] = jit::site_cr(at, f, gprs, c.regs.xer);
+    restore_vectors(c, at, simd);
+}
+
 void engine::back_edge_event(const u64 *gprs, const u64 *simd, u64 pc) {
     const std::lock_guard held(lock);
     jit::native_block *nb = nullptr;
@@ -1587,9 +1604,7 @@ void engine::back_edge_event(const u64 *gprs, const u64 *simd, u64 pc) {
         std::abort();
     }
     core &c = *reinterpret_cast<core *>(gprs[20]);
-    for (u32 r = 0; r < 32; ++r)
-        if (at->dirty >> r & 1) c.regs.gpr[r] = jit::site_value(*at, r, gprs);
-    restore_vectors(c, *at, simd);
+    restore_site(c, *at, gprs, simd);
     c.regs.pc = nb->ea;
     ++stats.back_edge_events;
 }
@@ -2329,9 +2344,7 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     else ++stats.slow_refused;
     // The exact layout's budget (x15) back to the run state, then the refund below.
     if (!nb->free_layout) active->budget = static_cast<i64>(gprs[15]);
-    for (u32 r = 0; r < 32; ++r)
-        if (at->dirty >> r & 1) c.regs.gpr[r] = jit::site_value(*at, r, gprs);
-    restore_vectors(c, *at, simd);
+    restore_site(c, *at, gprs, simd);
     const u32 instruction = at->instruction;
     // Its segment (a trace's: where it starts, its page, what it charged).
     const jit::native_block::segment sg =

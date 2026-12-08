@@ -439,7 +439,8 @@ struct compiler {
     // (ci engine restore_vectors), so nothing is stored before the access (the owner, 2026-12-08).
     void note_site(u32 instruction) {
         site s{a.pos() * 4, static_cast<u16>(instruction), static_cast<u16>(seg), dirty, {}};
-        std::memcpy(s.host, host, sizeof s.host);
+        std::memset(s.host, site::NONE, sizeof s.host);
+        std::memcpy(s.host, host, sizeof host); // the GPRs' (this tier holds CR, LR, CTR and XER in memory)
         if (any_vdirty())
             for (u32 k = 0; k < VKEYS && s.vcount < VCOUNT; ++k)
                 if (vdirty(k) && vr_host[k] != 0xff) {
@@ -3372,6 +3373,43 @@ bool link(native_block &b, u32 offset, const native_block &to) {
     __atomic_store_n(slot, 0x14000000u | (static_cast<u32>(delta) & 0x3ffffff), __ATOMIC_RELEASE);
     __builtin___clear_cache(reinterpret_cast<char *>(slot), reinterpret_cast<char *>(slot + 1));
     return true;
+}
+
+// A key's place at a site, or a stop (a recipe that restored a wrong value silently would be worse).
+static u64 site_place(const site &s, u32 key, u8 place, u64 constant, const u64 *gprs) {
+    if (place < 31) return gprs[place];
+    if (place == site::CONSTANT) return constant;
+    std::fprintf(stderr, "[ppc-jit] a fault site (instruction %u, segment %u) has key %u dirty with no place (%#x)\n", s.instruction,
+                 s.segment, key, place);
+    std::abort();
+}
+
+u64 site_value(const site &s, u32 key, const u64 *gprs) {
+    const u8 place = s.host[key];
+    if (place == site::CONSTANT) {
+        for (const auto &[k, value] : s.constants)
+            if (k == key) return value;
+        std::fprintf(stderr, "[ppc-jit] a fault site (instruction %u, segment %u) names a constant for key %u it does not list\n",
+                     s.instruction, s.segment, key);
+        std::abort();
+    }
+    return site_place(s, key, place, 0, gprs);
+}
+
+u8 site_cr(const site &s, u32 field, const u64 *gprs, u32 xer) {
+    const u32 key = site::KEY_CR + field;
+    const u8 so = (xer >> 31) & 1;
+    if (s.host[key] != site::COMPARE) return static_cast<u8>(site_value(s, key, gprs) & 0xf); // the tier's own byte
+    for (const site::compare &c : s.compares) {
+        if (c.key != key) continue;
+        const u64 a = site_place(s, key, c.a, c.ka, gprs), b = site_place(s, key, c.b, c.kb, gprs);
+        const bool lt = c.is_signed ? static_cast<i64>(a) < static_cast<i64>(b) : a < b;
+        const bool gt = c.is_signed ? static_cast<i64>(a) > static_cast<i64>(b) : a > b;
+        return static_cast<u8>((lt ? 8 : 0) | (gt ? 4 : 0) | (a == b ? 2 : 0) | so);
+    }
+    std::fprintf(stderr, "[ppc-jit] a fault site (instruction %u, segment %u) names a compare for cr%u it does not list\n", s.instruction,
+                 s.segment, field);
+    std::abort();
 }
 
 const site *site_at(const native_block &b, u64 pc) {

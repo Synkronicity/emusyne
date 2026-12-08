@@ -82,28 +82,43 @@ inline u64 io_shape(u32 op, const access_desc &k, bool sf) {
 // instruction (by its segment and its index there), and the guest registers held dirty in host
 // registers there.
 struct site {
+    // The guest state a site can hold outside the register file, by key (both tiers): GPRs 0-31,
+    // CR fields 32-39 (each the CR byte's LT GT EQ SO), LR 40, CTR 41, XER 42 (all of it), and
+    // XER[CA] alone 43 (0 or 1; the rest of XER from memory, or from key 42 where dirty).
+    static constexpr u32 KEY_CR = 32, KEY_LR = 40, KEY_CTR = 41, KEY_XER = 42, KEY_CA = 43, KEYS = 44;
+    // A key's place, past a host register's number: CONSTANT, the value the tier knew there (in
+    // `constants`); COMPARE, a CR field as the compare that sets it (in `compares`).
+    static constexpr u8 CONSTANT = 0xfe, COMPARE = 0xfc, NONE = 0xff;
     u32 code_offset{};
     u16 instruction{};
     u16 segment{};
-    u32 dirty{};
-    // Each guest GPR's host register there (0xff: not held); it changes along a block as
-    // registers are evicted. CONSTANT (the MIR tier's): the value MIR knew there, in `constants`.
-    u8 host[32]{};
-    static constexpr u8 CONSTANT = 0xfe;
+    // The keys dirty there (bit k): each written back from its place by the fault handler.
+    u64 dirty{};
+    // Each key's host register there (NONE: not held); it changes along a block as registers are
+    // evicted.
+    u8 host[KEYS]{};
     std::vector<std::pair<u8, u64>> constants;
+    // A CR field held as "a compared with b": each operand a host register or CONSTANT (then ka, kb),
+    // already narrowed to the compare's width (so compared as 64-bit values), signed or not. LT GT EQ
+    // from it; SO is XER's at the site. The MIR tier's fused bc keeps exactly these operands live.
+    struct compare {
+        u8 key{}, a{}, b{};
+        bool is_signed{};
+        u64 ka{}, kb{};
+    };
+    std::vector<compare> compares;
     // The FPRs and VRs dirty in NEON registers there (the direct tier's cache, v16-v27): each one's
     // key (0-127 a VR, 128-159 an FPR) and its host vector register. Native code stores none of
     // them before an access; the fault handler writes them from the fault context's SIMD registers.
     u8 vcount{};
     u8 vkey[12]{}, vhost[12]{};
 };
-// A dirty guest register's value at a site, from the fault context's GPRs (or the site's constant).
-inline u64 site_value(const site &s, u32 r, const u64 *gprs) {
-    if (s.host[r] != site::CONSTANT) return gprs[s.host[r]];
-    for (const auto &[reg, value] : s.constants)
-        if (reg == r) return value;
-    return 0;
-}
+// A dirty key's value at a site (a GPR, LR, CTR, all of XER, or CA), from the fault context's GPRs
+// (x0-x30) or the site's constant. A key with no place the tier reported, or a constant it did not
+// list, stops with a message: a recipe that silently restored a wrong value would be worse.
+u64 site_value(const site &s, u32 key, const u64 *gprs);
+// A dirty CR field's byte (LT GT EQ SO) at a site, SO from `xer` (XER there, restored first).
+u8 site_cr(const site &s, u32 field, const u64 *gprs, u32 xer);
 
 // What a dispatch record's p[0] holds (a CI block's and a native block's alike; the miss record 0):
 // the RAM offset of its first instruction, plus one, and the mode. A trace crossing into another
