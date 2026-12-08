@@ -1,0 +1,86 @@
+# Flathub's copy of the manifest (the flathub/flathub submission): tools/flatpak/io.github.raddad772.Emusyne.yml
+# with the source a public release, its tag and commit, in place of this checkout. Keep the two in step.
+# Before submitting: the release's tag and commit below; screenshots in the metainfo (res/linux).
+id: io.github.raddad772.Emusyne
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+# clang: the runtime's GCC is not the compiler the tree is tuned for (CMakeLists.txt asks for clang 21+).
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.llvm23
+command: emusyne-xbox
+finish-args:
+  # KVM for the resident runtime; hidraw and input for controllers, the Steam Deck's rumble and its rear
+  # buttons; the GPU for Vulkan.
+  - --device=all
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --socket=pulseaudio
+  # The emulated network adapter's router and the debugger stub.
+  - --share=network
+  # Games, BIOS and saves: the home folder (EmuDeck's ~/Emulation, ~/Documents/saves) and SD cards.
+  - --filesystem=home
+  - --filesystem=/run/media
+  # xemu's Flatpak folder, so its hard disk opens in place ("Use an xemu hard disk").
+  - --filesystem=~/.var/app/app.xemu.xemu
+build-options:
+  append-path: /usr/lib/sdk/llvm23/bin
+  prepend-ld-library-path: /usr/lib/sdk/llvm23/lib
+  env:
+    CC: clang
+    CXX: clang++
+modules:
+  # libc++ and libc++abi, static, for the executable to link in (EMUSYNE_LINUX_DIST): the LLVM extension
+  # ships clang without them. Gone from the app once it is built.
+  - name: libcxx
+    buildsystem: cmake-ninja
+    subdir: runtimes
+    builddir: true
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=Release
+      - -DCMAKE_INSTALL_PREFIX=/app/libcxx
+      - -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+      - -DLLVM_ENABLE_RUNTIMES=libcxx;libcxxabi
+      - -DLLVM_ENABLE_PER_TARGET_RUNTIME_DIR=OFF
+      - -DLIBCXX_ENABLE_SHARED=OFF
+      - -DLIBCXXABI_ENABLE_SHARED=OFF
+      - -DLIBCXXABI_USE_LLVM_UNWINDER=OFF
+      - -DLIBCXX_INCLUDE_TESTS=OFF
+      - -DLIBCXX_INCLUDE_BENCHMARKS=OFF
+      - -DLIBCXXABI_INCLUDE_TESTS=OFF
+    cleanup:
+      - /libcxx
+    sources:
+      - type: archive
+        url: https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/llvm-project-23.1.7.src.tar.xz
+        sha256: dad1251bcc0b96000c6dc68097b571b7de9794cb77c30c0adbd35d297de6923c
+
+  # SDL3 and the Vulkan loader are the runtime's (26.08: SDL 3.4).
+  - name: emusyne
+    buildsystem: simple
+    build-commands:
+      - >-
+        cmake -S . -B build -G Ninja
+        -DCMAKE_BUILD_TYPE=Release
+        -DCMAKE_INSTALL_PREFIX=/app
+        -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+        -DCMAKE_AR=/usr/lib/sdk/llvm23/bin/llvm-ar -DCMAKE_RANLIB=/usr/lib/sdk/llvm23/bin/llvm-ranlib
+        "-DCMAKE_CXX_FLAGS=-stdlib++-isystem /app/libcxx/include/c++/v1"
+        "-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld -stdlib=libc++ -rdynamic -L/app/libcxx/lib"
+        -DEMUSYNE_CORES=xbox
+        -DEMUSYNE_PRODUCT_ID=emusyne-xbox
+        "-DEMUSYNE_PRODUCT_NAME=Emusyne Xbox"
+        -DEMUSYNE_BUILD_GUI=ON
+        -DEMUSYNE_BUILD_VULKAN=ON
+        -DEMUSYNE_LINUX_DIST=ON
+        -DEMUSYNE_TEST_ENV=OFF
+        -DBUILD_TESTING=OFF
+      - cmake --build build --target emusyne-gui
+      # The GUI's own install rules: the executable, its desktop entry, icon and AppStream entry.
+      - cmake --install build/emusyne-gui
+    sources:
+      - type: git
+        url: https://codeberg.org/raddad772/emusyne.git
+        tag: TODO-release-tag
+        commit: TODO-release-commit

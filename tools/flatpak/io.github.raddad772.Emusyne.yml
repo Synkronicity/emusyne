@@ -1,7 +1,7 @@
 # The Linux Flatpak: Emusyne Xbox (the Xbox core alone) as io.github.raddad772.Emusyne.
-# Built from this checkout's committed HEAD (a git source by path; its submodules come from their own
-# URLs), so the build carries its commit; Flathub's copy of this manifest names a tagged release instead.
-# To build, install and bundle it:
+# Built from a branch of this checkout (a git source by path, so the build carries its commit; the submodules
+# come from their own URLs): the branch below, which flatpak-builder needs named (it takes no HEAD). Flathub's
+# copy, flathub/io.github.raddad772.Emusyne.yml, names a tagged release instead. To build, install and bundle:
 #   flatpak run org.flatpak.Builder --user --install-deps-from=flathub --force-clean --repo=REPO BUILD_DIR \
 #       tools/flatpak/io.github.raddad772.Emusyne.yml
 #   flatpak build-bundle REPO io.github.raddad772.Emusyne.flatpak io.github.raddad772.Emusyne
