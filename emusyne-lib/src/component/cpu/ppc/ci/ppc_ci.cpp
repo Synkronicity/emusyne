@@ -2062,6 +2062,11 @@ u64 engine::run(core &c, u64 budget) {
         switch (rs.exit) {
             case exit_kind::miss: {
                 ++stats.misses;
+                // A chain that spent the slice to exactly 0 and then dispatched to a miss: the slice
+                // ends here, as the interpreter's does (no instruction past it: a page that does not
+                // translate would have its fetch's ISI taken a slice early). The next slice misses
+                // again and builds.
+                if (rs.budget <= 0) break;
                 const u64 at = c.regs.pc;
                 u32 physical{};
                 const bool sf = c.mode64();
