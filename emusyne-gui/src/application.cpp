@@ -16865,8 +16865,10 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         }
         key_was_down = ff_held ? 1 : 0;
 
-        // Play / Pause toggle
-        if (!suppress_kbd_hotkeys && settings.get_hotkey("pause").was_pressed()) {
+        // Play / Pause toggle. Not while the console's menu or the Settings window takes the key (Space accepts
+        // there): the menu holds the game paused, and its Space would play it behind the menu.
+        if (!suppress_kbd_hotkeys && !console.in_menu() && !(show_settings_window && io.WantCaptureKeyboard) &&
+            settings.get_hotkey("pause").was_pressed()) {
             if (fsys->run_state == FSS_play) do_pause();
             else                             do_play();
         }
