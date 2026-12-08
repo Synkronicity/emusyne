@@ -624,14 +624,18 @@ struct engine {
     // mode (the fields EXTRACT and INSERT document at bits 13-8 and 21-16 there).
     u32 control_field(u32 r, u32 low) const { return ((sixteen() ? r >> 8 : r) >> low) & 63; }
 
+    // Sixteen-bit compatibility (SR.SC): a 16-bit data address in $FF80-$FFFF is the on-chip peripheral space,
+    // one-extended to $FFFF80-$FFFFFF. Program addresses stay zero-extended.
+    u32 data_address(u32 address) const { return compat() ? sc_data_address(address) : address; }
+
     bool read_memory(u32 space, u32 address, u32 &value) {
         if (space == 2) return dsp.read_program(address, value) || fail(fault::program_address);
-        return dsp.read_data(space == 1, address, value) || fail(fault::data_address);
+        return dsp.read_data(space == 1, data_address(address), value) || fail(fault::data_address);
     }
 
     bool write_memory(u32 space, u32 address, u32 value) {
         if (space == 2) return dsp.write_program(address, value & 0xffffff) || fail(fault::program_address);
-        return dsp.write_data(space == 1, address, value & 0xffffff) || fail(fault::data_address);
+        return dsp.write_data(space == 1, data_address(address), value & 0xffffff) || fail(fault::data_address);
     }
 
     bool read_operand(const operand &source, u32 space, u32 &value) {

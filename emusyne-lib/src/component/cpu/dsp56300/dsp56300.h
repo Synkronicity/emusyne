@@ -28,6 +28,9 @@ inline u64 census_ticks() {
 }
 
 enum class kind { general, encoder };
+// Sixteen-bit compatibility mode (SR.SC): a 16-bit data address in $FF80-$FFFF reaches the on-chip peripherals at
+// $FFFF80-$FFFFFF (the address is one-extended); every other 16-bit data address stays as it is.
+constexpr u32 sc_data_address(u32 a) { return (a & 0xffff) >= 0xff80 ? a | 0xff0000 : a; }
 // The data-ALU operations of a parallel instruction's low byte, manual 12.5.2: the 0JJJdkkk
 // operations. The multiply family is 1QQQdkkk.
 enum class alu_op : u8 {

@@ -3509,6 +3509,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !std::strcmp(argv[1], "--apu-test")) return apu_test();
     if ((argc == 3 || argc == 4) && !std::strcmp(argv[1], "--dsp-jit-fuzz"))
         return dsp_jit_fuzz(std::strtoull(argv[2], nullptr, 10), argc == 4 ? std::strtoull(argv[3], nullptr, 10) : 1);
+    if (argc == 2 && !std::strcmp(argv[1], "--dsp-sc-test")) return dsp_sc_peripheral_test();
     if (argc == 2 && !std::strcmp(argv[1], "--dsp-rom-probe")) {
         if (dolby_image.empty()) {
             std::fprintf(stderr, "--dsp-rom-probe requires --dolby-ep IMAGE\n");

@@ -372,6 +372,8 @@ if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND BUILD_TESTIN
             set_tests_properties(xbox-apu PROPERTIES LABELS "xbox;offline" TIMEOUT 30)
             # The DSP recompiler against the interpreter over random programs (xbox_dsp_jit_tests.inc);
             # seed 15 reaches a bit operation on SR in SC mode in its first 150 programs.
+            add_test(NAME xbox-dsp-sc COMMAND xbox-boot --dsp-sc-test)
+            set_tests_properties(xbox-dsp-sc PROPERTIES LABELS "xbox;offline" TIMEOUT 30)
             add_test(NAME xbox-dsp-jit-fuzz COMMAND xbox-boot --dsp-jit-fuzz 300 15)
             set_tests_properties(xbox-dsp-jit-fuzz PROPERTIES LABELS "xbox;offline" TIMEOUT 300)
             # Seed 8's first programs: loops whose DO wraps the stack inside code with no interpreter exit.
