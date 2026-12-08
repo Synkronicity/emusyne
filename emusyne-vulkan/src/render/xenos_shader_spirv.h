@@ -9,7 +9,8 @@
 // Xenos microcode to SPIR-V, as NV2X's programs are made (nvxx_program_spirv.cpp): a precompiled
 // skeleton (shaders/xenos.vert, xenos.frag) whose xenos_generated() body is replaced by calls to its
 // own operations, one per instruction, with the registers as SSA values. The parse (emusyne-lib's
-// xenos_ucode) has flattened the control flow and refused what this does not translate.
+// xenos_ucode) has flattened the control flow but for loops, and refused what this does not
+// translate; each loop is a structured loop, the registers its body writes phis at its header.
 class xenos_shader_generator {
 public:
     xenos_shader_generator(std::span<const u32> skeleton, bool pixel);
@@ -24,7 +25,7 @@ private:
     enum function : u32 {
         constant, absolute, saturate, vertex_fetch, texture_2d, interpolator, generated, splat, saturate_scalar, pick,
         pick_scalar, texture_cube, texture_3d, guard, constant_relative, a0_round, a0_floor, param_gen_fn,
-        vector_first, scalar_first = vector_first + XBOX360::XENOS::UCODE::V_COUNT,
+        loop_runs, loop_address, loop_next, vector_first, scalar_first = vector_first + XBOX360::XENOS::UCODE::V_COUNT,
         // p0 after each predicate-setting operation, by its opcode.
         vector_predicate_first = scalar_first + XBOX360::XENOS::UCODE::S_COUNT,
         scalar_predicate_first = vector_predicate_first + XBOX360::XENOS::UCODE::V_COUNT,
@@ -39,6 +40,8 @@ private:
     std::array<u32, outputs> output_ids{};
     // A pixel skeleton with the depth export (x_depth, gl_FragDepth).
     bool exports_depth{};
-    u32 parameter{}, type_float{}, type_vec4{}, type_uint{}, declarations_end{}, body{}, body_end{};
+    u32 parameter{}, type_float{}, type_vec4{}, type_uint{}, type_bool{}, declarations_end{}, body{}, body_end{};
+    // The label of xenos_generated()'s first block, where the translated code starts.
+    u32 entry_label{};
     bool good{};
 };

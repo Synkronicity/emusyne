@@ -51,6 +51,27 @@ const std::vector<u32> COPY_VS = {
     0x00000000, 0xe2030300, 0xc80f8023, 0x00000000, 0xe2020200, 0xc80f8024, 0x00000000, 0xe2010100, 0xc80f803e, 0x046c6c00,
     0xa580ff00, 0x00000000, 0x00000000, 0x00000000};
 
+// BioShock Infinite's loop (17559, a pixel shader at frame ~9900 free running): three execs, a
+// loop_start on loop constant 31 (skipping to 7), two execs (with two texture fetches), its
+// loop_end, an alloc and the exec_end.
+const std::vector<u32> LOOP_PS = {
+    0x00006005, 0x600b1200, 0x12000000, 0x00002011, 0x00071200, 0x7000001f, 0x02506013, 0x30191200, 0x12000000, 0x001f0004,
+    0x00008400, 0xc4000000, 0x0000201c, 0x00002200, 0x00000000, 0xc8030004, 0x006dc700, 0xa1000a00, 0xc8060001, 0x04bc6100,
+    0xa0040800, 0xc8040000, 0x00b2b26c, 0xd10101ff, 0xa04c0004, 0x0071dbc6, 0x210a0a80, 0xa8800000, 0x00000002, 0xc20000ff,
+    0x4c170102, 0x00b4b41b, 0x22ffff00, 0xa04f0003, 0x046c6c1b, 0xa580ff80, 0xa8430001, 0x00c56c02, 0xc10101ff, 0xc8040000,
+    0x00c61b00, 0xe3000000, 0xc80c0000, 0x00acc600, 0xe1010000, 0xc80f0001, 0x00cba000, 0xa100fe00, 0x14160000, 0x00cbbc1b,
+    0xe1040001, 0xa8830104, 0x006dc480, 0xc004010a, 0xac490100, 0x00b0b041, 0x81040a0a, 0x142f0104, 0x00f8a0c6, 0xa2000902,
+    0xc80f0005, 0x00000a00, 0xa3040900, 0x100840a1, 0x1f1ff688, 0x00004000, 0xb80850a1, 0x1f1ff688, 0x00004000, 0x14180102,
+    0x00b1c6b1, 0xe0020202, 0x14060002, 0x00bcc61b, 0xa101fe02, 0x041f0200, 0x0016006c, 0xe0010002, 0xc80f0003, 0x00006c00,
+    0xeb050103, 0xc80f0003, 0x0000b100, 0xeb040103, 0x4c100000, 0x0000006c, 0xe2000002, 0xc80f8000, 0x00006c00, 0xe1030000,
+    0x00000000, 0x00000000, 0x00000000};
+// Two loops, one in the other: loop_start 0 (skip to 6), loop_start 1 repeating aL (skip to 5);
+// exec mul r1 = c5[aL] * r0; exec max r2 = max(r2, r1); loop_end 1 breaking where p0 is 1;
+// loop_end 0; exec_end colour 0 = max(r2, r2).
+const std::vector<u32> NESTED_PS = {0x00000006, 0x20057000, 0x70000001, 0x00001004, 0x10051000, 0x10000000, 0x00210002,
+                                    0x00018400, 0x80000000, 0x00001006, 0x00002000, 0x00000000, 0xc80f0001, 0x80000000,
+                                    0x41050000, 0xc80f0002, 0x00000000, 0xc2020100, 0xc80f8000, 0x00000000, 0xc2020200};
+
 } // namespace
 
 int main() {
@@ -171,6 +192,34 @@ int main() {
     back[3] = 0x00002000; // the third instruction a jmp to 0
     back[4] = (back[4] & 0xffff0000u) | 0xb000u;
     check(!U::parse(back, true, p, why, sizeof why), "a jump backwards refused");
+
+    // Loops: a loop_start and a loop_end step round their body's steps.
+    check(U::parse(LOOP_PS, true, p, why, sizeof why), "BioShock Infinite's loop parses");
+    {
+        u32 fetches = 0;
+        for (size_t n = 15; n < p.steps.size() && n < 24; ++n) fetches += p.steps[n].what == U::step::kind::texture_fetch;
+        check(p.steps.size() == 27 && p.guards.empty() && p.steps[14].what == U::step::kind::loop_start && p.steps[14].loop == 31 &&
+                  !p.steps[14].repeat && p.steps[24].what == U::step::kind::loop_end && p.steps[24].loop == 31 &&
+                  !p.steps[24].loop_break && fetches == 2,
+              "its 14 steps, loop 31 round 9 (two texture fetches), its last 2");
+    }
+    check(U::parse(NESTED_PS, true, p, why, sizeof why), "two loops, one in the other, parse");
+    check(p.steps.size() == 7 && p.steps[0].what == U::step::kind::loop_start && p.steps[0].loop == 0 && !p.steps[0].repeat &&
+              p.steps[1].what == U::step::kind::loop_start && p.steps[1].loop == 1 && p.steps[1].repeat &&
+              p.steps[2].op.src[0].relative && p.steps[2].op.src[0].loop_relative && p.steps[2].op.src[0].index == 5 &&
+              p.steps[4].what == U::step::kind::loop_end && p.steps[4].loop == 1 && p.steps[4].loop_break && p.steps[4].condition &&
+              p.steps[5].what == U::step::kind::loop_end && p.steps[5].loop == 0 && !p.steps[5].loop_break,
+          "the inner loop repeats aL and breaks where p0 is 1; c5 addressed by aL");
+    // The inner loop's second exec made a jump past both loop_ends (to the exec_end): refused.
+    std::vector<u32> out_of_loop = NESTED_PS;
+    out_of_loop[4] = (out_of_loop[4] & 0xffffu) | (0x2006u << 16);
+    out_of_loop[5] = 0xb000u << 16;
+    check(!U::parse(out_of_loop, true, p, why, sizeof why), "a jump out of a loop refused");
+    // The outer loop_start made a nop: its loop_end has no loop.
+    std::vector<u32> no_start = NESTED_PS;
+    no_start[0] = 0;
+    no_start[1] &= 0xffff0000u;
+    check(!U::parse(no_start, true, p, why, sizeof why), "a loop_end outside a loop refused");
 
     // A memory export: the copy shader run on the CPU copies 64 bytes a vertex, byte for byte (its
     // fetches 8 in 32, its stream 8 in 16, the fetches' swizzle swapping halves between them).

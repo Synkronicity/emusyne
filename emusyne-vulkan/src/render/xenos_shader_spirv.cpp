@@ -9,15 +9,16 @@ namespace UCODE = XBOX360::XENOS::UCODE;
 
 namespace {
 enum : u32 {
-    OpName = 5, OpMemberName = 6, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpConstant = 43,
+    OpName = 5, OpMemberName = 6, OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpConstant = 43,
     OpConstantComposite = 44, OpConstantNull = 46, OpFunction = 54, OpFunctionParameter = 55, OpFunctionEnd = 56,
     OpFunctionCall = 57, OpLoad = 61, OpStore = 62, OpVectorShuffle = 79, OpCompositeConstruct = 80, OpCompositeExtract = 81,
-    OpFNegate = 127, OpLabel = 248, OpReturn = 253
+    OpFNegate = 127, OpPhi = 245, OpLoopMerge = 246, OpLabel = 248, OpBranch = 249, OpBranchConditional = 250, OpReturn = 253
 };
 constexpr std::string_view base_names[] = {
     "xenos_constant", "xenos_abs", "xenos_saturate", "xenos_vertex_fetch", "xenos_texture_2d", "xenos_interpolator",
     "xenos_generated", "xenos_splat", "xenos_saturate_scalar", "xenos_pick", "xenos_pick_scalar", "xenos_texture_cube", "xenos_texture_3d",
     "xenos_guard", "xenos_constant_relative", "xenos_a0_round", "xenos_a0_floor", "xenos_param_gen",
+    "xenos_loop_runs", "xenos_loop_address", "xenos_loop_next",
 };
 // The vector operations by their opcode (UCODE::V_*); empty where not translated.
 constexpr std::string_view vector_names[UCODE::V_COUNT] = {
@@ -87,6 +88,7 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
                         if (plain == output_names[n] && !output_ids[n]) output_ids[n] = w[1];
                 }
             } break;
+            case OpTypeBool: type_bool = w[1]; break;
             case OpTypeInt: if (w[2] == 32 && !w[3]) type_uint = w[1]; break;
             case OpTypeFloat: if (w[2] == 32) type_float = w[1]; break;
             case OpTypeVector: if (w[2] == type_float && w[3] == 4) type_vec4 = w[1]; break;
@@ -100,7 +102,12 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
                     ++parameters;
                 }
                 break;
-            case OpLabel: if (in_function == ids[generated] && !body) body = static_cast<u32>(at) + count; break;
+            case OpLabel:
+                if (in_function == ids[generated] && !body) {
+                    body = static_cast<u32>(at) + count;
+                    entry_label = w[1];
+                }
+                break;
             case OpFunctionEnd: if (in_function == ids[generated] && !body_end) body_end = static_cast<u32>(at); break;
             default: break;
         }
@@ -109,7 +116,7 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
         at += count;
     }
     bool functions_found = ids[constant] && ids[absolute] && ids[saturate] && ids[texture_2d] && ids[texture_cube] && ids[texture_3d] && ids[generated] &&
-                           ids[splat] && ids[saturate_scalar] && ids[pick] && ids[pick_scalar] && ids[guard] && ids[constant_relative] && ids[a0_round] && ids[a0_floor] && (pixel ? ids[interpolator] != 0 && ids[param_gen_fn] != 0 : ids[vertex_fetch] != 0);
+                           ids[splat] && ids[saturate_scalar] && ids[pick] && ids[pick_scalar] && ids[guard] && ids[constant_relative] && ids[a0_round] && ids[a0_floor] && ids[loop_runs] && ids[loop_address] && ids[loop_next] && (pixel ? ids[interpolator] != 0 && ids[param_gen_fn] != 0 : ids[vertex_fetch] != 0);
     for (u32 n = 0; n < UCODE::V_COUNT; ++n)
         if (!vector_names[n].empty() && !ids[vector_first + n]) functions_found = false;
     for (u32 n = 0; n < UCODE::S_COUNT; ++n)
@@ -121,7 +128,7 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
     bool outputs_found = true;
     for (u32 n = 0; n < output_names.size(); ++n) outputs_found &= output_ids[n] != 0 || (pixel && n == PIXEL_DEPTH_OUTPUT);
     exports_depth = pixel && output_ids[PIXEL_DEPTH_OUTPUT] != 0;
-    good = type_uint && type_float && type_vec4 && declarations_end && body && body_end > body && functions_found &&
+    good = type_uint && type_float && type_vec4 && type_bool && entry_label && declarations_end && body && body_end > body && functions_found &&
            outputs_found && parameters == (pixel ? 0u : 1u);
 }
 
@@ -201,16 +208,20 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
         r[0] = bound++;
         put(code, OpCompositeConstruct, {type_vec4, r[0], parameter, zero_float, zero_float, zero_float});
     }
-    // The previous scalar result (ps), the predicate p0 (0 or 1), and the address register a0.
-    u32 ps = zero_float, p0 = zero_float, a0 = zero_float;
+    // The previous scalar result (ps), the predicate p0 (0 or 1), the address register a0, and the
+    // loop's aL (0 outside any).
+    u32 ps = zero_float, p0 = zero_float, a0 = zero_float, aL = zero_float;
     std::array<u32, outputs> out{};
+    // An export's output, and its value before the program writes it.
+    const auto output_of = [&](u32 dest) { return pixel ? (dest == 61 ? PIXEL_DEPTH_OUTPUT : dest) : dest == 62 ? 0u : 1u + dest; };
+    const auto initial_of = [&](u32 o) { return !pixel && o == 0 ? position_initial : pixel && o == PIXEL_DEPTH_OUTPUT ? depth_start : zero; };
     std::unordered_map<u32, u32> constant_rows;
     const auto source = [&](const UCODE::alu::source &s) {
         u32 v;
         if (s.temporary) {
             v = r[s.index];
         } else if (s.relative) {
-            v = call(constant_relative, {uint_constant(s.index + (pixel ? 256u : 0u)), a0});
+            v = call(constant_relative, {uint_constant(s.index + (pixel ? 256u : 0u)), s.loop_relative ? aL : a0});
         } else {
             const u32 index = s.index + (pixel ? 256u : 0u);
             u32 &held = constant_rows[index];
@@ -232,7 +243,26 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
     // p0 as each jump on it found it (step::save_predicate), for the steps it jumps over.
     std::array<u32, 8> saved_p0;
     saved_p0.fill(zero_float);
-    for (const auto &st : program.steps) {
+    // The block being written (its label), and the loops open, innermost last: each one's header,
+    // continue and merge blocks, the phis at its header for what its body writes (each with where
+    // its value from the continue block goes, filled in at the loop's end), its counter (a float, 0
+    // up), the aL round it, and the values read once before it (those its body reads do not reach
+    // what follows the loop).
+    u32 block = entry_label;
+    struct phi {
+        u32 *slot, id;
+        size_t back;
+    };
+    struct open_loop {
+        u32 header{}, cont{}, merge{}, counter{}, outer_al{};
+        size_t counter_back{};
+        std::vector<phi> phis;
+        std::unordered_map<u32, u32> constant_rows;
+        std::unordered_map<i32, u32> guard_values;
+    };
+    std::vector<open_loop> loops;
+    for (size_t n = 0; n < program.steps.size(); ++n) {
+        const auto &st = program.steps[n];
         // A predicated step's writes: the new value where p0 is its condition, the old elsewhere;
         // a guarded one's, the new value where its guard is met.
         const u32 want = st.condition ? one_float : zero_float, p_before = p0;
@@ -264,6 +294,95 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
         switch (st.what) {
             case UCODE::step::kind::export_end: break;
             case UCODE::step::kind::save_predicate: saved_p0[st.save & 7] = p0; break;
+            case UCODE::step::kind::loop_start: {
+                // What the body writes, up to its loop_end (nested loops' bodies too).
+                u64 regs = 0;
+                u32 outs = 0;
+                u8 saves = 0;
+                bool writes_ps = false, writes_p0 = false, writes_a0 = false;
+                for (size_t k = n + 1, depth = 0; k < program.steps.size(); ++k) {
+                    const auto &b = program.steps[k];
+                    if (b.what == UCODE::step::kind::loop_start) ++depth;
+                    if (b.what == UCODE::step::kind::loop_end) {
+                        if (!depth) break;
+                        --depth;
+                    }
+                    if (b.what == UCODE::step::kind::vertex_fetch) regs |= u64{1} << b.vfetch.dst_reg;
+                    if (b.what == UCODE::step::kind::texture_fetch) regs |= u64{1} << b.tfetch.dst_reg;
+                    if (b.what == UCODE::step::kind::save_predicate) saves |= static_cast<u8>(1u << (b.save & 7));
+                    if (b.what != UCODE::step::kind::alu) continue;
+                    const auto &a = b.op;
+                    if (a.exporting) {
+                        if (pixel || a.vector_dest < 32 || a.vector_dest >= 62) outs |= 1u << output_of(a.vector_dest);
+                    } else {
+                        if (a.vector_mask) regs |= u64{1} << a.vector_dest;
+                        if (a.scalar_mask) regs |= u64{1} << a.scalar_dest;
+                    }
+                    writes_ps |= a.scalar_op != UCODE::S_RETAIN_PREV;
+                    writes_p0 |= UCODE::vector_sets_predicate(a.vector_op) || UCODE::scalar_sets_predicate(a.scalar_op);
+                    writes_a0 |= UCODE::sets_address(a.vector_op, a.scalar_op);
+                }
+                open_loop l;
+                l.header = bound++;
+                const u32 body_label = bound++;
+                l.cont = bound++;
+                l.merge = bound++;
+                put(code, OpBranch, {l.header});
+                put(code, OpLabel, {l.header});
+                const auto add_phi = [&](u32 &slot, u32 type) {
+                    const u32 id = bound++;
+                    l.phis.push_back({&slot, id, code.size() + 5});
+                    put(code, OpPhi, {type, id, slot, block, 0, l.cont});
+                    slot = id;
+                };
+                for (u32 i = 0; i < 64; ++i)
+                    if ((regs >> i) & 1) add_phi(r[i], type_vec4);
+                for (u32 o = 0; o < outputs; ++o)
+                    if ((outs >> o) & 1) {
+                        if (!out[o]) out[o] = initial_of(o);
+                        add_phi(out[o], type_vec4);
+                    }
+                if (writes_ps) add_phi(ps, type_float);
+                if (writes_p0) add_phi(p0, type_float);
+                if (writes_a0) add_phi(a0, type_float);
+                for (u32 k = 0; k < 8; ++k)
+                    if ((saves >> k) & 1) add_phi(saved_p0[k], type_float);
+                l.counter = bound++;
+                l.counter_back = code.size() + 5;
+                put(code, OpPhi, {type_float, l.counter, zero_float, block, 0, l.cont});
+                // aL for this iteration, and whether it runs: below the count, where the loop's guard is met.
+                l.outer_al = aL;
+                aL = call_typed(type_float, loop_address, {uint_constant(st.loop), l.counter, l.outer_al, st.repeat ? one_float : zero_float});
+                const u32 go = call_typed(type_bool, loop_runs, {uint_constant(st.loop), l.counter, met ? met : one_float});
+                put(code, OpLoopMerge, {l.merge, l.cont, 0});
+                put(code, OpBranchConditional, {go, body_label, l.merge});
+                put(code, OpLabel, {body_label});
+                block = body_label;
+                l.constant_rows = constant_rows;
+                l.guard_values = guard_values;
+                loops.push_back(std::move(l));
+            } break;
+            case UCODE::step::kind::loop_end: {
+                // The continue block: the next iteration (or past the count, at a predicated break),
+                // back to the header; the phis given what the body left. After the loop, its
+                // header's values.
+                open_loop l = std::move(loops.back());
+                loops.pop_back();
+                put(code, OpBranch, {l.cont});
+                put(code, OpLabel, {l.cont});
+                const u32 next = call_typed(type_float, loop_next, {l.counter, p0, uint_constant(st.loop_break ? (st.condition ? 2u : 1u) : 0u)});
+                code[l.counter_back] = next;
+                put(code, OpBranch, {l.header});
+                for (const phi &f : l.phis) {
+                    code[f.back] = *f.slot;
+                    *f.slot = f.id;
+                }
+                put(code, OpLabel, {l.merge});
+                block = l.merge;
+                aL = l.outer_al;
+                constant_rows = std::move(l.constant_rows);
+                guard_values = std::move(l.guard_values);
+            } break;
             case UCODE::step::kind::vertex_fetch: {
                 const auto &f = st.vfetch;
                 const u32 index = bound++;
@@ -341,9 +460,8 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                 if (a.exporting && !pixel && a.vector_dest >= 32 && a.vector_dest < 62) {
                     // eA and eM0-eM4: the memory export, which the CPU makes (xenos_export.h).
                 } else if (a.exporting) {
-                    const u32 o = pixel ? (a.vector_dest == 61 ? PIXEL_DEPTH_OUTPUT : a.vector_dest)
-                                        : a.vector_dest == 62 ? 0u : 1u + a.vector_dest;
-                    const u32 initial = !pixel && o == 0 ? position_initial : pixel && o == PIXEL_DEPTH_OUTPUT ? depth_start : zero;
+                    const u32 o = output_of(a.vector_dest);
+                    const u32 initial = initial_of(o);
                     u32 e = out[o] ? out[o] : initial;
                     if (vector_mask) e = masked(e, v, vector_mask);
                     if (scalar_mask) e = masked(e, sv, scalar_mask);

@@ -505,6 +505,10 @@ struct machine {
                     if (!export_end()) return false;
                     break;
                 case U::step::kind::save_predicate: break; // kept above
+                case U::step::kind::loop_start:
+                case U::step::kind::loop_end:
+                    // The parse refuses a memory export's loops.
+                    return fail(why, why_size, "a memory export shader's loop", st.loop);
             }
         }
         return true;

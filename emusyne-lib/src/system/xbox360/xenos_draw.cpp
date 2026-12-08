@@ -80,15 +80,16 @@ bool vertex_format_known(u32 f) {
 }
 
 // Whether every vertex fetch's index is the vertex's own: r0.x as the vertex shader starts
-// (xenos_shader_spirv.cpp), nothing written to it before the fetch. Then a draw's fetches reach
-// only its index range of each buffer.
+// (xenos_shader_spirv.cpp), nothing written to it before the fetch, and no fetch in a loop (a later
+// iteration's may follow a write). Then a draw's fetches reach only its index range of each buffer.
 bool fetches_by_vertex_index(const UCODE::program &p, u32 met) {
     bool intact = true;
+    u32 depth = 0;
     for (const auto &st : p.steps) {
         if (!UCODE::runs(st, met)) continue;
         switch (st.what) {
             case UCODE::step::kind::vertex_fetch:
-                if (!intact || st.vfetch.src_reg != 0 || st.vfetch.src_component != 0) return false;
+                if (!intact || depth || st.vfetch.src_reg != 0 || st.vfetch.src_component != 0) return false;
                 if (st.vfetch.dst_reg == 0 && st.vfetch.dst_swizzle[0] != UCODE::KEEP) intact = false;
                 break;
             case UCODE::step::kind::texture_fetch:
@@ -98,6 +99,8 @@ bool fetches_by_vertex_index(const UCODE::program &p, u32 met) {
                 if (!st.op.exporting && ((st.op.vector_dest == 0 && (st.op.vector_mask & 1)) || (st.op.scalar_dest == 0 && (st.op.scalar_mask & 1))))
                     intact = false;
                 break;
+            case UCODE::step::kind::loop_start: ++depth; break;
+            case UCODE::step::kind::loop_end: --depth; break;
             case UCODE::step::kind::export_end:
             case UCODE::step::kind::save_predicate: break;
         }
@@ -639,6 +642,7 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
     out.initiator = initiator;
     out.context.assign(file + render_command::CONTEXT_BASE, file + render_command::CONTEXT_BASE + render_command::CONTEXT_COUNT);
     std::copy_n(file + render_command::FETCH_BASE, render_command::FETCH_COUNT, out.fetch.begin());
+    std::copy_n(file + UCODE::LOOP_BASE, UCODE::LOOP_COUNT, out.loops.begin());
     out.vertices.fill(-1);
     out.textures.fill(-1);
     const u32 mode = out.reg(CTX::RB_MODECONTROL) & 7;

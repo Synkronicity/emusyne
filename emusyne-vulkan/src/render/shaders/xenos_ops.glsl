@@ -13,6 +13,7 @@ layout(std430, set = 0, binding = 1) readonly buffer xenos_constants_block {
     int window_offset[2];     // PA_SC_WINDOW_OFFSET where the draw's positions are moved by it, else 0
     uint primitive;           // 1 points, 2 lines, 0 the rest (the generated parameters' signs)
     float color_scale[4];     // each colour target's 2^(RB_COLORn_INFO's exponent bias): its output times it
+    uint loops[32];           // the loop constants (0x4908-0x4927): count bits 0-7, aL's start 8-15, its step 16-23
 } xenos_constants;
 
 layout(set = 0, binding = 2) uniform sampler2D xenos_textures[16];
@@ -30,6 +31,22 @@ float xenos_a0_floor(const float a) { return clamp(floor(a), -256.0, 255.0); }
 // 1 where guard `bit % 32` of the shader's (bit / 32: 0 the vertex shader's, 1 the pixel shader's)
 // is met at the draw, else 0.
 float xenos_guard(const uint bit) { return float((xenos_constants.guards_met[bit >> 5] >> (bit & 31u)) & 1u); }
+// Loops (the translator makes each a structured loop, its counter i a float from 0): iteration i of
+// loop constant `id` runs where i is below the constant's count and `live` (its guard) is not 0.
+bool xenos_loop_runs(const uint id, const float i, const float live) {
+    return live != 0.0 && i < float(xenos_constants.loops[id] & 255u);
+}
+// aL at iteration i: the constant's start, or `outer` (the enclosing loop's aL) where the loop
+// repeats it, plus i times its step (signed).
+float xenos_loop_address(const uint id, const float i, const float outer, const float repeat) {
+    const uint c = xenos_constants.loops[id];
+    return (repeat != 0.0 ? outer : float((c >> 8) & 255u)) + i * float(int(c << 8) >> 24);
+}
+// The next iteration, or 256 (past any count) where the loop_end's predicated break holds: brk 1
+// where p0 is 0, 2 where it is 1. Per pixel: the chip breaks only once all 64 of a vector's do.
+float xenos_loop_next(const float i, const float p0, const uint brk) {
+    return brk != 0u && p0 == float(brk - 1u) ? 256.0 : i + 1.0;
+}
 vec4 xenos_abs(const vec4 a) { return abs(a); }
 vec4 xenos_saturate(const vec4 a) { return clamp(a, 0.0, 1.0); }
 
@@ -285,6 +302,7 @@ vec4 xenos_texture_3d(const uint slot, const vec4 coord, const uint denormalized
 // Calls every operation, so that glslang keeps them for the translator.
 vec4 xenos_every_op(const vec4 v) {
     return xenos_constant(0u) + xenos_constant_relative(0u, v.x) + xenos_v_dst(v, v, v) + xenos_v_maxa(v, v, v) +
+           xenos_loop_address(0u, v.x, v.y, v.z) + xenos_loop_next(v.x, v.y, 1u) + (xenos_loop_runs(0u, v.x, v.y) ? 1.0 : 0.0) +
            xenos_guard(0u) + xenos_abs(v) + xenos_saturate(v) + xenos_v_add(v, v, v) + xenos_v_mul(v, v, v) +
            xenos_v_max(v, v, v) + xenos_v_min(v, v, v) + xenos_v_seq(v, v, v) + xenos_v_sgt(v, v, v) + xenos_v_sge(v, v, v) +
            xenos_v_sne(v, v, v) + xenos_v_frc(v, v, v) + xenos_v_trunc(v, v, v) + xenos_v_floor(v, v, v) +

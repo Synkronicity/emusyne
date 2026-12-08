@@ -42,7 +42,7 @@ constexpr VkFormat TARGET_FORMAT = VK_FORMAT_R8G8B8A8_UNORM;
 // each colour target's scale (std430: a float array straight after the primitive's word).
 constexpr u32 ALU_BYTES = 512 * 16, FETCH_AT = ALU_BYTES, VERTEX_BASE_AT = FETCH_AT + 192 * 4,
               TEXTURE_BINDING_AT = VERTEX_BASE_AT + 96 * 4, ALPHA_AT = TEXTURE_BINDING_AT + 32 * 4, GUARDS_AT = ALPHA_AT + 8,
-              WINDOW_AT = ALPHA_AT + 16, PRIMITIVE_AT = ALPHA_AT + 24, COLOR_SCALE_AT = ALPHA_AT + 28, CONSTANT_BYTES = ALPHA_AT + 48;
+              WINDOW_AT = ALPHA_AT + 16, PRIMITIVE_AT = ALPHA_AT + 24, COLOR_SCALE_AT = ALPHA_AT + 28, LOOPS_AT = ALPHA_AT + 44, CONSTANT_BYTES = LOOPS_AT + 32 * 4;
 constexpr u32 TEXTURE_BINDINGS = 16, MAX_COMMANDS = 256;
 
 struct push_block {
@@ -1763,6 +1763,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             for (u32 i = 0; i < 4; ++i) scale[i] = std::ldexp(1.0f, static_cast<i32>(c.reg(CTX::color_info(i)) << 6) >> 26);
             std::memcpy(k + COLOR_SCALE_AT, scale, sizeof scale);
         }
+        std::memcpy(k + LOOPS_AT, c.loops.data(), sizeof c.loops);
         vmaFlushAllocation(vk->allocator, constants.allocation, 0, VK_WHOLE_SIZE);
 
         VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};

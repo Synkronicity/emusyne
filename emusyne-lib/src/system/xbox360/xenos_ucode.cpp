@@ -12,7 +12,8 @@ namespace {
 
 // Control-flow opcodes (Xenia's ControlFlowOpcode numbering).
 enum : u32 {
-    CF_NOP = 0, CF_EXEC = 1, CF_EXEC_END = 2, CF_COND_EXEC = 3, CF_COND_EXEC_END = 4, CF_COND_PRED_EXEC = 5, CF_COND_JMP = 11,
+    CF_NOP = 0, CF_EXEC = 1, CF_EXEC_END = 2, CF_COND_EXEC = 3, CF_COND_EXEC_END = 4, CF_COND_PRED_EXEC = 5, CF_LOOP_START = 7,
+    CF_LOOP_END = 8, CF_COND_JMP = 11,
     CF_ALLOC = 12, CF_COND_EXEC_PRED_CLEAN = 13, CF_COND_EXEC_PRED_CLEAN_END = 14, CF_MARK_VS_FETCH_DONE = 15,
 };
 const char *const CF_NAMES[16] = {
@@ -265,10 +266,11 @@ struct parser {
                 src.index = reg & 0x3f;
                 src.absolute = reg & 0x80;
             } else {
-                // Addressed: by a0 (bit 29), else by the loop counter aL, which is not parsed.
+                // Addressed: by a0 (bit 29), else by the loop's aL.
                 if (addressed(i)) {
-                    if (!((d[1] >> 29) & 1)) return refuse("a constant addressed by the loop counter", at, d[1]);
                     src.relative = true;
+                    src.loop_relative = !((d[1] >> 29) & 1);
+                    loop_addressed |= src.loop_relative;
                 }
                 src.index = reg;
                 src.absolute = (d[0] >> 7) & 1;
@@ -289,12 +291,13 @@ struct parser {
             // The constant operations: src3's register is the constant (`a`, its W); the temporary
             // (`b`, its X) is the opcode's bit 0, src3's select bit and swizzle bits 2-5. Both
             // take src3's negate and the constants' absolute value.
-            if (addressed(2) && !((d[1] >> 29) & 1)) return refuse("a constant addressed by the loop counter", at, d[1]);
             const u32 swizzle = d[1] & 0xff;
             const auto lanes = alu_swizzle(swizzle);
             a.scalar_operands = 2;
             a.scalar_a.temporary = false;
             a.scalar_a.relative = addressed(2);
+            a.scalar_a.loop_relative = addressed(2) && !((d[1] >> 29) & 1);
+            loop_addressed |= a.scalar_a.loop_relative;
             a.scalar_a.index = d[2] & 0xff;
             a.scalar_b.temporary = true;
             a.scalar_b.index = (a.scalar_op & 1) | (((d[2] >> 29) & 1) << 1) | (swizzle & 0x3c);
@@ -328,7 +331,11 @@ struct parser {
         out.guards.clear();
         out.pixel = pixel;
         out.memory_export = false;
+        loop_addressed = looped = false;
         if (!flow()) return false;
+        // The CPU runs a memory export's shader (xenos_export.h), which has no loops.
+        if (out.memory_export && (looped || loop_addressed))
+            return refuse(looped ? "a memory-exporting shader's loop" : "a memory-exporting shader's constant addressed by aL", 0, 0);
         // The program's end ends the memory export open.
         if (out.memory_export) {
             step s;
@@ -348,6 +355,15 @@ struct parser {
     };
     u32 saved_slots{};
     std::vector<skip> skips;
+    // The loops open at the instruction being parsed, innermost last: its loop_start, the instruction
+    // after its loop_end (where the loop goes where its count is 0), its loop constant.
+    struct open_loop {
+        u32 start, skip;
+        u8 id;
+        i32 guard;
+    };
+    std::vector<open_loop> loops;
+    bool looped{}, loop_addressed{};
     // Whether a skip covers instruction `at` (one starts after its `from`).
     [[nodiscard]] bool skipping(u32 at) const {
         return std::any_of(skips.begin(), skips.end(), [&](const skip &k) { return k.from < at; });
@@ -383,8 +399,10 @@ struct parser {
         std::map<u32, reach> jumps;
         skips.clear();
         saved_slots = 0;
+        loops.clear();
         for (u32 i = 0; i < limit; ++i) {
             std::erase_if(skips, [&](const skip &k) { return k.to <= i; });
+            if (!loops.empty() && i >= loops.back().skip) return refuse("a loop whose loop_end is not reached", loops.back().start, 0);
             reach here = std::move(next);
             next = NEVER;
             if (const auto j = jumps.find(i); j != jumps.end()) {
@@ -431,6 +449,7 @@ struct parser {
                 case CF_EXEC_END:
                 case CF_COND_PRED_EXEC: {
                     if ((hi >> 11) & 1) return refuse("an exec's absolute addressing mode", i, hi);
+                    if (op == CF_EXEC_END && !loops.empty()) return refuse("a loop's body ending the program", i, lo);
                     if (op == CF_EXEC_END && skipping(i)) return refuse("a jump on the predicate over the program's end", i, lo);
                     if (!guard_of(here, i, lo)) return false;
                     // cond_pred_exec: its instructions run where p0 is its condition (bit 10).
@@ -446,6 +465,8 @@ struct parser {
                     // _end ends the program only there (Xenia's notes, from the sequencer's
                     // specification), else the next instruction runs.
                     if ((hi >> 11) & 1) return refuse("an exec's absolute addressing mode", i, hi);
+                    if ((op == CF_COND_EXEC_END || op == CF_COND_EXEC_PRED_CLEAN_END) && !loops.empty())
+                        return refuse("a loop's body ending the program", i, lo);
                     if ((op == CF_COND_EXEC_END || op == CF_COND_EXEC_PRED_CLEAN_END) && skipping(i))
                         return refuse("a jump on the predicate over the program's end", i, lo);
                     const size_t first = out.steps.size();
@@ -459,6 +480,8 @@ struct parser {
                     const bool always = (lo >> 13) & 1;
                     if (to <= i) return refuse("a jump backwards", i, lo);
                     if (to >= limit) return refuse("a jump past the shader's end", i, lo);
+                    // Within a loop: to its loop_end at most (a continue), not out of it.
+                    if (!loops.empty() && to >= loops.back().skip) return refuse("a jump out of a loop", i, lo);
                     // Out of a jump on p0's range: an else. Only where p0 is not that jump's condition
                     // is this one reached, so jumping always it skips the range's end to here for
                     // them: the steps there run where p0 is the condition (if, else, end on p0).
@@ -495,6 +518,53 @@ struct parser {
                     landing = either(std::move(landing), always ? here : both(here, literal));
                     if (!always) next = both(std::move(here), static_cast<u16>(literal ^ 1u));
                 } break;
+                case CF_LOOP_START: {
+                    // The body: the instructions up to the loop_end just before `skip`, where the loop
+                    // goes on to where its count is 0. Its steps run each iteration; the boolean
+                    // constants reach them as they reach the loop_start.
+                    const u32 skip = lo & 0x1fff;
+                    if ((hi >> 11) & 1) return refuse("a loop's absolute addressing mode", i, hi);
+                    if (loops.size() == 4) return refuse("a fifth nested loop", i, lo);
+                    if (skip <= i + 1 || skip >= limit) return refuse("a loop's skip address", i, lo);
+                    if (!loops.empty() && skip >= loops.back().skip) return refuse("a loop running past its enclosing loop's end", i, lo);
+                    if (skipping(i)) return refuse("a jump on the predicate over a loop", i, lo);
+                    for (const auto &[at, r] : jumps)
+                        if (at > i && at < skip) return refuse("a jump into a loop", i, lo);
+                    if (!guard_of(here, i, lo)) return false;
+                    step s;
+                    s.what = step::kind::loop_start;
+                    s.guard = block_guard;
+                    s.loop = static_cast<u8>((lo >> 16) & 0x1f);
+                    s.repeat = (lo >> 13) & 1;
+                    out.steps.push_back(s);
+                    loops.push_back({i, skip, s.loop, s.guard});
+                    looped = true;
+                    reach &landing = jumps[skip];
+                    landing = either(std::move(landing), here);
+                    next = std::move(here);
+                } break;
+                case CF_LOOP_END: {
+                    // Back to the body's first instruction while the count lasts; with a predicated
+                    // break (bit 21), out where p0 is the condition (bit 10).
+                    if (loops.empty()) return refuse("a loop_end outside a loop", i, lo);
+                    const open_loop l = loops.back();
+                    if ((hi >> 11) & 1) return refuse("a loop's absolute addressing mode", i, hi);
+                    if ((lo & 0x1fff) != l.start + 1) return refuse("a loop_end back to other than its loop's first instruction", i, lo);
+                    if (((lo >> 16) & 0x1f) != l.id) return refuse("a loop_end on another loop constant than its loop_start's", i, lo);
+                    if (i + 1 != l.skip) return refuse("a loop whose skip address is not just after its loop_end", i, lo);
+                    if (skipping(i)) return refuse("a jump on the predicate over a loop's end", i, lo);
+                    step s;
+                    s.what = step::kind::loop_end;
+                    s.loop = l.id;
+                    s.guard = l.guard; // its loop_start's: runs() keeps both or neither
+                    s.loop_break = (lo >> 21) & 1;
+                    s.condition = (hi >> 10) & 1;
+                    if (s.loop_break)
+                        report_unmodelled("xenos shader", "a loop's predicated break: per pixel (the chip breaks only once all 64 of a vector's pixels hold it)");
+                    out.steps.push_back(s);
+                    loops.pop_back();
+                    next = std::move(here);
+                } break;
                 default: {
                     char what[64];
                     std::snprintf(what, sizeof what, "control flow %s", CF_NAMES[op]);
@@ -502,6 +572,7 @@ struct parser {
                 }
             }
         }
+        if (!loops.empty()) return refuse("a loop with no loop_end", loops.back().start, 0);
         if (next == NEVER && jumps.empty()) return true;
         std::snprintf(why, why_size, "Xenos shader (%s): no exec_end in its %zu words", pixel ? "pixel" : "vertex", w.size());
         return false;

@@ -14,9 +14,11 @@
 // The parse flattens the control flow into the steps it runs. What the draw's boolean constants
 // decide (forward jumps, execs on a boolean) becomes a guard on the steps it reaches; the draw's
 // capture says which guards hold (guards_met), and steps under a guard that does not are left out.
-// Where the program uses what is not parsed yet (loops, calls, backward jumps or jumps on the
-// predicate, relative addressing, fetch instructions other than vertex and texture fetches), it
-// refuses with the reason, and the machine stops at the draw that uses it.
+// Loops stay loops: a loop_start step and a loop_end step around the steps of their body, which the
+// renderer runs as many times as the draw's loop constant says. Where the program uses what is not
+// parsed yet (calls, backward jumps other than a loop's, jumps out of or into a loop, a temporary's
+// relative addressing, fetch instructions other than vertex and texture fetches), it refuses with
+// the reason, and the machine stops at the draw that uses it.
 namespace XBOX360::XENOS::UCODE {
 
 // A destination swizzle's selector (fetches): 0-3 a fetched component, ZERO and ONE constants, KEEP
@@ -49,8 +51,9 @@ struct alu {
         bool temporary{};             // false: a float constant
         u32 index{};
         bool negate{}, absolute{};
-        // A constant's index relative to the address register a0 (index + a0).
-        bool relative{};
+        // A constant's index relative to the address register a0 (index + a0), or with loop_relative
+        // to the loop's aL (index + aL).
+        bool relative{}, loop_relative{};
         std::array<u8, 4> swizzle{}; // each a component 0-3
         u8 component{};              // a scalar operand's one component
     };
@@ -98,7 +101,11 @@ struct step {
     // export_end: the memory export open (eA and eM0-eM4 written since the last) is made here, at an
     // alloc or the program's end.
     // save_predicate: p0 kept in saved slot `save` (a jump on p0, for the steps it jumps over).
-    enum class kind : u8 { vertex_fetch, texture_fetch, alu, export_end, save_predicate } what{};
+    // loop_start: the steps up to its loop_end run for each iteration of loop constant `loop` (none
+    // where its count is 0 or its guard is not met); aL from the constant's start, or with `repeat`
+    // the enclosing loop's aL, stepped by its step each iteration. loop_end: the iteration's end;
+    // with loop_break the loop ends where p0 == condition.
+    enum class kind : u8 { vertex_fetch, texture_fetch, alu, export_end, save_predicate, loop_start, loop_end } what{};
     // Run only where p0 == condition: the instruction's own predicate, or its cond_pred_exec's.
     bool predicated{}, condition{};
     // Run only where each saved predicate in `saved` (a bit a slot) is its bit of `saved_want`: the
@@ -107,6 +114,8 @@ struct step {
     u8 saved{}, saved_want{}, save{};
     // Run only where the program's guard of this index holds (-1: always).
     i32 guard{-1};
+    u8 loop{};
+    bool repeat{}, loop_break{};
     vertex_fetch vfetch{};
     texture_fetch tfetch{};
     alu op{};
@@ -133,6 +142,9 @@ struct program {
 };
 
 constexpr u32 BOOL_BASE = 0x4900, BOOL_COUNT = 8;
+// The loop constants (SHADER_CONSTANT_LOOP_00-31): count in bits 0-7, aL's start in 8-15, its step
+// (signed) in 16-23; aL at iteration i is start + i * step.
+constexpr u32 LOOP_BASE = 0x4908, LOOP_COUNT = 32;
 // Which of the program's guards the boolean constants meet: bit n for guards[n].
 u32 guards_met(const program &p, std::span<const u32, BOOL_COUNT> bools);
 // Whether a step runs at a draw whose guards_met is `met`.
