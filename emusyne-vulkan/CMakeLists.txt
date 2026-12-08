@@ -88,16 +88,19 @@ foreach(_sh ${DC_SHADER_SRCS})
             COMMENT "glslc ${_name} -> SPIR-V" VERBATIM)
     list(APPEND DC_SHADER_OUTS "${_out}")
 endforeach()
-# The Xenos renderer's EDRAM copies by drawing: depth and stencil or colour, multisampled or not.
+# The Xenos renderer's EDRAM copies by drawing: depth and stencil or colour, the destination
+# multisampled or not, the source multisampled or not.
 foreach(_depth 0 1)
     foreach(_ms 0 1)
-        set(_out "${DC_SHADER_GEN_DIR}/xenos_edram_copy_d${_depth}m${_ms}.frag.spv.inc")
-        add_custom_command(OUTPUT "${_out}"
-                COMMAND ${GLSLC_EXECUTABLE} -O --target-env=vulkan1.2 -mfmt=num -fshader-stage=frag -DDEPTH=${_depth} -DMS=${_ms}
-                        "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_edram_copy.frag" -o "${_out}"
-                DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_edram_copy.frag"
-                COMMENT "glslc xenos_edram_copy.frag (depth ${_depth}, MSAA ${_ms}) -> SPIR-V" VERBATIM)
-        list(APPEND DC_SHADER_OUTS "${_out}")
+        foreach(_src 0 1)
+            set(_out "${DC_SHADER_GEN_DIR}/xenos_edram_copy_d${_depth}m${_ms}s${_src}.frag.spv.inc")
+            add_custom_command(OUTPUT "${_out}"
+                    COMMAND ${GLSLC_EXECUTABLE} -O --target-env=vulkan1.2 -mfmt=num -fshader-stage=frag -DDEPTH=${_depth} -DMS=${_ms} -DSOURCE_MS=${_src}
+                            "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_edram_copy.frag" -o "${_out}"
+                    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_edram_copy.frag"
+                    COMMENT "glslc xenos_edram_copy.frag (depth ${_depth}, MSAA ${_ms}, source MSAA ${_src}) -> SPIR-V" VERBATIM)
+            list(APPEND DC_SHADER_OUTS "${_out}")
+        endforeach()
     endforeach()
 endforeach()
 # The NVxx vertex stage for stereo (NVxx_renderer::set_stereo): multiview's second view, the right eye's,

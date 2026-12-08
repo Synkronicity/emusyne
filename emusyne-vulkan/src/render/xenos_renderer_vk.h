@@ -132,6 +132,12 @@ private:
     void dump_resolve(const readback &r, const u32 *pixels);
     void dump_wide_resolve(const readback &r, const u16 *halves, float scale);
     u32 dumped_resolves{};
+    // Resolves stored into RAM from the GPU's encoding of their destinations where it made one
+    // (XBOX360_RESOLVE_ON_CPU=1: converted from their pixels here, as before); XBOX360_VERIFY_ENCODE=1
+    // does both and compares them (resolves checked, those that differed).
+    bool encoded_readback{true}, verify_encode{};
+    u64 encode_checks[2]{};
+    u32 store_encoded(const readback &r, u8 *out, const u8 *check);
     // Textures decoded once: by their layout (format, endian, pitch, tiling, size, faces) and a hash
     // of their bytes as the draw captured them. Dropped once unused for TEXTURE_IDLE batches, and
     // the least recently used first past TEXTURE_CACHE_LIMIT bytes (trim_textures, between batches,
@@ -240,6 +246,10 @@ private:
         buffer stencil;
         // A 64-bit target's: four half floats a pixel, converted into the destination's format.
         bool wide{};
+        // The GPU's encoding of the destination over the rectangle's macro tiles (from byte
+        // encoded_from), where it made one: copied into RAM as it is, the pixels not converted.
+        buffer encoded;
+        u32 encoded_from{};
         // Its number from the command processor (render_command::serial).
         u64 serial{};
     };
@@ -293,12 +303,12 @@ private:
     // region (Metal's ~5 us a region, ~45 us a multisampled depth target's).
     VkDescriptorSetLayout copy_set_layout{};
     VkPipelineLayout copy_layout{};
-    std::array<VkShaderModule, 5> copy_modules{}; // the vertex stage, then fragment by depth * 2 + MSAA
-    std::map<std::tuple<bool, u32, VkFormat>, VkPipeline> copy_pipelines;
+    std::array<VkShaderModule, 9> copy_modules{}; // the vertex stage, then fragment by depth * 4 + MSAA * 2 + source MSAA
+    std::map<std::tuple<bool, u32, VkFormat, bool>, VkPipeline> copy_pipelines;
     std::map<std::pair<VkFormat, u32>, VkRenderPass> colour_passes;
     std::unordered_map<VkImage, VkImageView> stencil_views;
     // The pipeline drawing a copy into a depth target, or a colour target of `format`.
-    VkPipeline copy_pipeline(bool depth, u32 msaa, VkFormat format);
+    VkPipeline copy_pipeline(bool depth, u32 msaa, VkFormat format, bool source_ms);
     // A render pass of one colour target alone (an EDRAM copy into it).
     VkRenderPass colour_pass(VkFormat format, u32 msaa);
     // A depth target's stencil, for sampling.

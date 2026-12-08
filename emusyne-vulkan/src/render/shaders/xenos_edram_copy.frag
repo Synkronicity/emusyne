@@ -1,21 +1,22 @@
 #version 450
-// Variants by define: DEPTH (depth and stencil, else colour) and MS (multisampled, each sample from
-// the source's same sample, else one sample).
+// Variants by define: DEPTH (depth and stencil, else colour), MS (the destination multisampled: each
+// sample its own invocation) and SOURCE_MS (the source multisampled).
 #if DEPTH
 #extension GL_ARB_shader_stencil_export : require
 #endif
 
 // An EDRAM copy by drawing (xenos_edram_copy.vert): each pixel (each sample) of a region of the
-// destination target from the source target's pixel the tiles' places give, exactly: depth as its
-// float, stencil exported, colour as its value.
-#if MS
+// destination target from the source target's sample at the same place in EDRAM, exactly: depth as
+// its float, stencil exported, colour as its value. A target's samples in EDRAM (Xenia's notes on
+// the layout): an MSAA surface is a single-sampled one twice as tall (2x) and also twice as wide (4x),
+// a pixel's samples 1x2 or 2x2. Host samples by their standard places: 2x's sample 1 the upper
+// (0.25, 0.25), 0 the lower; 4x's 0 1 / 2 3, rows from the top.
+#if SOURCE_MS
 #define SOURCE sampler2DMS
 #define USOURCE usampler2DMS
-#define SAMPLE gl_SampleID
 #else
 #define SOURCE sampler2D
 #define USOURCE usampler2D
-#define SAMPLE 0
 #endif
 
 layout(set = 0, binding = 0) uniform SOURCE source;
@@ -24,14 +25,40 @@ layout(set = 0, binding = 1) uniform USOURCE source_stencil;
 #else
 layout(location = 0) out vec4 colour;
 #endif
-layout(location = 0) flat in ivec2 offset;
+layout(location = 0) flat in ivec4 offset;
+
+// A sample's place in its pixel's grid (scale: the grid's size, 1x1, 1x2 or 2x2).
+ivec2 place(int s, ivec2 scale) {
+    if (scale.x == 2) return ivec2(s & 1, s >> 1);
+    if (scale.y == 2) return ivec2(0, 1 - s);
+    return ivec2(0);
+}
+int index_of(ivec2 at, ivec2 scale) {
+    if (scale.x == 2) return at.y * 2 + at.x;
+    if (scale.y == 2) return 1 - at.y;
+    return 0;
+}
 
 void main() {
-    const ivec2 at = ivec2(floor(gl_FragCoord.xy)) + offset;
-#if DEPTH
-    gl_FragDepth = texelFetch(source, at, SAMPLE).r;
-    gl_FragStencilRefARB = int(texelFetch(source_stencil, at, SAMPLE).r);
+    const ivec2 source_scale = ivec2(offset.z & 15, (offset.z >> 4) & 15);
+    const ivec2 dest_scale = ivec2((offset.z >> 8) & 15, (offset.z >> 12) & 15);
+#if MS
+    const int s = gl_SampleID;
 #else
-    colour = texelFetch(source, at, SAMPLE);
+    const int s = 0;
+#endif
+    const ivec2 here = ivec2(floor(gl_FragCoord.xy)) * dest_scale + place(s, dest_scale) + offset.xy;
+    const ivec2 pixel = here / source_scale;
+    const int sample_index = index_of(here - pixel * source_scale, source_scale);
+#if SOURCE_MS
+#define FETCH(t) texelFetch(t, pixel, sample_index)
+#else
+#define FETCH(t) texelFetch(t, pixel, 0)
+#endif
+#if DEPTH
+    gl_FragDepth = FETCH(source).r;
+    gl_FragStencilRefARB = int(FETCH(source_stencil).r);
+#else
+    colour = FETCH(source);
 #endif
 }
