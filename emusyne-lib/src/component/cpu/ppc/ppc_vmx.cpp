@@ -1163,7 +1163,7 @@ constexpr u32 M_128 = 0xfc0003d0u, M_128_1 = 0xfc0007f3u, M_128_2 = 0xfc000210u,
 
 } // namespace
 
-#define E(mask, match, name, fmt) {mask, match, #name, form::fmt, op_##name}
+#define E(mask, match, name, fmt) {mask, match, #name, form::fmt, op_##name, op_id::name}
 extern const op_entry table[] = {
     // VMX128 loads and stores (primary 4, VX128_1).
     E(M_128_1, 0x10000003u, lvsl128, v128_mem),

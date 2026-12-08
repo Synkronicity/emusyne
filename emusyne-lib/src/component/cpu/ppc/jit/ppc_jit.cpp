@@ -83,36 +83,36 @@ struct access {
     u32 size{};
     bool sign{}, rev{}, store{}, ds{}, indexed{}, update{};
 };
-bool access_of(std::string_view name, access &k) {
-    struct row { const char *name; u32 size; bool sign, rev, store, ds, indexed, update; };
+bool access_of(op_id id, access &k) {
+    struct row { op_id id; u32 size; bool sign, rev, store, ds, indexed, update; };
     static constexpr row rows[] = {
-        {"lbz", 1, false, false, false, false, false, false}, {"lbzu", 1, false, false, false, false, false, true},
-        {"lbzx", 1, false, false, false, false, true, false}, {"lbzux", 1, false, false, false, false, true, true},
-        {"lhz", 2, false, false, false, false, false, false}, {"lhzu", 2, false, false, false, false, false, true},
-        {"lhzx", 2, false, false, false, false, true, false}, {"lhzux", 2, false, false, false, false, true, true},
-        {"lha", 2, true, false, false, false, false, false}, {"lhau", 2, true, false, false, false, false, true},
-        {"lhax", 2, true, false, false, false, true, false}, {"lhaux", 2, true, false, false, false, true, true},
-        {"lwz", 4, false, false, false, false, false, false}, {"lwzu", 4, false, false, false, false, false, true},
-        {"lwzx", 4, false, false, false, false, true, false}, {"lwzux", 4, false, false, false, false, true, true},
-        {"lwa", 4, true, false, false, true, false, false}, {"lwax", 4, true, false, false, false, true, false},
-        {"lwaux", 4, true, false, false, false, true, true},
-        {"ld", 8, false, false, false, true, false, false}, {"ldu", 8, false, false, false, true, false, true},
-        {"ldx", 8, false, false, false, false, true, false}, {"ldux", 8, false, false, false, false, true, true},
-        {"lhbrx", 2, false, true, false, false, true, false}, {"lwbrx", 4, false, true, false, false, true, false},
-        {"ldbrx", 8, false, true, false, false, true, false},
-        {"stb", 1, false, false, true, false, false, false}, {"stbu", 1, false, false, true, false, false, true},
-        {"stbx", 1, false, false, true, false, true, false}, {"stbux", 1, false, false, true, false, true, true},
-        {"sth", 2, false, false, true, false, false, false}, {"sthu", 2, false, false, true, false, false, true},
-        {"sthx", 2, false, false, true, false, true, false}, {"sthux", 2, false, false, true, false, true, true},
-        {"stw", 4, false, false, true, false, false, false}, {"stwu", 4, false, false, true, false, false, true},
-        {"stwx", 4, false, false, true, false, true, false}, {"stwux", 4, false, false, true, false, true, true},
-        {"std", 8, false, false, true, true, false, false}, {"stdu", 8, false, false, true, true, false, true},
-        {"stdx", 8, false, false, true, false, true, false}, {"stdux", 8, false, false, true, false, true, true},
-        {"sthbrx", 2, false, true, true, false, true, false}, {"stwbrx", 4, false, true, true, false, true, false},
-        {"stdbrx", 8, false, true, true, false, true, false},
+        {op_id::lbz, 1, false, false, false, false, false, false}, {op_id::lbzu, 1, false, false, false, false, false, true},
+        {op_id::lbzx, 1, false, false, false, false, true, false}, {op_id::lbzux, 1, false, false, false, false, true, true},
+        {op_id::lhz, 2, false, false, false, false, false, false}, {op_id::lhzu, 2, false, false, false, false, false, true},
+        {op_id::lhzx, 2, false, false, false, false, true, false}, {op_id::lhzux, 2, false, false, false, false, true, true},
+        {op_id::lha, 2, true, false, false, false, false, false}, {op_id::lhau, 2, true, false, false, false, false, true},
+        {op_id::lhax, 2, true, false, false, false, true, false}, {op_id::lhaux, 2, true, false, false, false, true, true},
+        {op_id::lwz, 4, false, false, false, false, false, false}, {op_id::lwzu, 4, false, false, false, false, false, true},
+        {op_id::lwzx, 4, false, false, false, false, true, false}, {op_id::lwzux, 4, false, false, false, false, true, true},
+        {op_id::lwa, 4, true, false, false, true, false, false}, {op_id::lwax, 4, true, false, false, false, true, false},
+        {op_id::lwaux, 4, true, false, false, false, true, true},
+        {op_id::ld, 8, false, false, false, true, false, false}, {op_id::ldu, 8, false, false, false, true, false, true},
+        {op_id::ldx, 8, false, false, false, false, true, false}, {op_id::ldux, 8, false, false, false, false, true, true},
+        {op_id::lhbrx, 2, false, true, false, false, true, false}, {op_id::lwbrx, 4, false, true, false, false, true, false},
+        {op_id::ldbrx, 8, false, true, false, false, true, false},
+        {op_id::stb, 1, false, false, true, false, false, false}, {op_id::stbu, 1, false, false, true, false, false, true},
+        {op_id::stbx, 1, false, false, true, false, true, false}, {op_id::stbux, 1, false, false, true, false, true, true},
+        {op_id::sth, 2, false, false, true, false, false, false}, {op_id::sthu, 2, false, false, true, false, false, true},
+        {op_id::sthx, 2, false, false, true, false, true, false}, {op_id::sthux, 2, false, false, true, false, true, true},
+        {op_id::stw, 4, false, false, true, false, false, false}, {op_id::stwu, 4, false, false, true, false, false, true},
+        {op_id::stwx, 4, false, false, true, false, true, false}, {op_id::stwux, 4, false, false, true, false, true, true},
+        {op_id::std, 8, false, false, true, true, false, false}, {op_id::stdu, 8, false, false, true, true, false, true},
+        {op_id::stdx, 8, false, false, true, false, true, false}, {op_id::stdux, 8, false, false, true, false, true, true},
+        {op_id::sthbrx, 2, false, true, true, false, true, false}, {op_id::stwbrx, 4, false, true, true, false, true, false},
+        {op_id::stdbrx, 8, false, true, true, false, true, false},
     };
     for (const row &r : rows)
-        if (name == r.name) {
+        if (id == r.id) {
             k = {r.size, r.sign, r.rev, r.store, r.ds, r.indexed, r.update};
             return true;
         }
@@ -133,7 +133,7 @@ static u64 host_call_from_native(core *c, u64 op, u64 cia, i64 *budget) {
 bool describe_access(u32 op, access_desc &d) {
     const op_entry *e = PPC::decode(op);
     access k;
-    if (!e || !access_of(e->name, k)) return false;
+    if (!e || !access_of(e->id, k)) return false;
     d = {k.size, k.sign, k.rev, k.store, k.ds, k.indexed, k.update};
     return true;
 }
@@ -489,7 +489,7 @@ struct compiler {
         access k;
         const op_entry *e = PPC::decode(op);
         static const bool no_call = std::getenv("XBOX360_JIT_NO_IO_CALL") != nullptr;
-        if (no_call || !L.io_access || !e || !access_of(e->name, k)) return result::end_before;
+        if (no_call || !L.io_access || !e || !access_of(e->id, k)) return result::end_before;
         const u32 rd = f_rd(op), ra = f_ra(op);
         // Every guest register to memory; those in caller-saved host registers let go, and those the
         // helper writes there (rD of a load, an update form's rA) too.
@@ -682,11 +682,11 @@ struct compiler {
     }
     // The floating-point instructions (ppc_fpu.cpp's semantics), under the block's G_FP guard.
     static bool fp_name(std::string_view n) { return n.size() > 1 && (n[0] == 'f' || n.substr(0, 2) == "lf" || n.substr(0, 3) == "stf"); }
-    result emit_fp(u32 op, std::string_view name, u32 index);
+    result emit_fp(u32 op, std::string_view name, op_id id, u32 index);
     // The vector unit's loads, stores, bitwise ops and permutes (ppc_vmx.cpp's), under G_VEC: a
     // vector register's four words lie as element 0 first, each word's bytes big-endian, so a
     // quadword is the bytes rev32'd.
-    result emit_vmx(u32 op, std::string_view name, u32 index);
+    result emit_vmx(u32 op, std::string_view name, op_id id, u32 index);
     // The interpreter's own handler for op, called from native code (its operands and result
     // through the CPU's registers in memory), the host at nearest around it.
     result call_interpreter(u32 op, const op_entry *e);
@@ -855,14 +855,15 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     const op_entry *e = PPC::decode(op);
     if (!e) return result::end_before;
     const std::string_view name = e->name;
+    const op_id id = e->id;
     if (skipped(name)) return result::end_before;
     // A fault leaves without the VR cache: an instruction that can fault (an access) has the dirty
     // VRs written back first, ahead of any branch in its code.
     if (any_vdirty()) {
         access probe{};
-        const bool access_op = access_of(name, probe) || name.substr(0, 2) == "lf" || name.substr(0, 3) == "stf" ||
-                               name.substr(0, 2) == "lv" || name.substr(0, 3) == "stv" || name == "dcbz" ||
-                               name == "lwarx" || name == "ldarx" || name == "stwcx." || name == "stdcx." ||
+        const bool access_op = access_of(id, probe) || name.substr(0, 2) == "lf" || name.substr(0, 3) == "stf" ||
+                               name.substr(0, 2) == "lv" || name.substr(0, 3) == "stv" || id == op_id::dcbz ||
+                               id == op_id::lwarx || id == op_id::ldarx || id == op_id::stwcx_rc || id == op_id::stdcx_rc ||
                                name.substr(0, 2) == "lm" || name.substr(0, 3) == "stm" || name.substr(0, 2) == "ls" ||
                                name.substr(0, 3) == "sts";
         if (access_op) vclean();
@@ -871,9 +872,9 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     const u32 rd = f_rd(op), ra = f_ra(op), rb = f_rb(op);
     const auto next_address = [&](u64 v) { return sf ? v : (v & 0xffffffffull); };
 
-    if (name == "addi" || name == "addis") {
+    if (id == op_id::addi || id == op_id::addis) {
         if (!room({rd, ra})) return result::end_before;
-        const i64 imm = name == "addi" ? f_simm(op) : static_cast<i64>(f_simm(op)) * 65536;
+        const i64 imm = id == op_id::addi ? f_simm(op) : static_cast<i64>(f_simm(op)) * 65536;
         if (ra == 0) {
             a.mov_imm(W(rd), static_cast<u64>(imm));
         } else {
@@ -882,14 +883,14 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         }
         return result::done;
     }
-    if (name == "mulli") {
+    if (id == op_id::mulli) {
         if (!room({rd, ra})) return result::end_before;
         const u32 s = R(ra);
         a.mov_imm(T0, static_cast<u64>(static_cast<i64>(f_simm(op))));
         a.mul(W(rd), s, T0);
         return result::done;
     }
-    if (name == "subfic") {
+    if (id == op_id::subfic) {
         if (!room({rd, ra})) return result::end_before;
         const u32 s = R(ra);
         a.mov_imm(T0, static_cast<u64>(static_cast<i64>(f_simm(op))));
@@ -901,9 +902,9 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         carry_pos = a.pos(); // C: the CA stored
         return result::done;
     }
-    if (name == "ori" || name == "oris" || name == "xori" || name == "xoris" || name == "andi." || name == "andis.") {
+    if (id == op_id::ori || id == op_id::oris || id == op_id::xori || id == op_id::xoris || id == op_id::andi_rc || id == op_id::andis_rc) {
         if (!room({rd, ra})) return result::end_before;
-        const bool shifted = name.back() == 's' || name == "andis.";
+        const bool shifted = name.back() == 's' || id == op_id::andis_rc;
         const u64 v = shifted ? static_cast<u64>(f_uimm(op)) << 16 : f_uimm(op);
         const u32 s = R(rd);
         if (name[0] == 'o') orr_const(W(ra), s, v);
@@ -917,18 +918,18 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     }
     {
         enum { none, AND, ANDC, OR, ORC, XOR, NAND, NOR, EQV, SLW, SRW, SLD, SRD } kind = none;
-        if (name == "and") kind = AND;
-        else if (name == "andc") kind = ANDC;
-        else if (name == "or") kind = OR;
-        else if (name == "orc") kind = ORC;
-        else if (name == "xor") kind = XOR;
-        else if (name == "nand") kind = NAND;
-        else if (name == "nor") kind = NOR;
-        else if (name == "eqv") kind = EQV;
-        else if (name == "slw") kind = SLW;
-        else if (name == "srw") kind = SRW;
-        else if (name == "sld") kind = SLD;
-        else if (name == "srd") kind = SRD;
+        if (id == op_id::and_) kind = AND;
+        else if (id == op_id::andc) kind = ANDC;
+        else if (id == op_id::or_) kind = OR;
+        else if (id == op_id::orc) kind = ORC;
+        else if (id == op_id::xor_) kind = XOR;
+        else if (id == op_id::nand) kind = NAND;
+        else if (id == op_id::nor) kind = NOR;
+        else if (id == op_id::eqv) kind = EQV;
+        else if (id == op_id::slw) kind = SLW;
+        else if (id == op_id::srw) kind = SRW;
+        else if (id == op_id::sld) kind = SLD;
+        else if (id == op_id::srd) kind = SRD;
         if (kind != none) {
             if (!room({rd, ra, rb})) return result::end_before;
             const u32 s = R(rd), b = R(rb);
@@ -967,27 +968,27 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
             return result::done;
         }
     }
-    if (name == "extsb" || name == "extsh" || name == "extsw" || name == "cntlzw" || name == "cntlzd") {
+    if (id == op_id::extsb || id == op_id::extsh || id == op_id::extsw || id == op_id::cntlzw || id == op_id::cntlzd) {
         if (!room({rd, ra})) return result::end_before;
         const u32 s = R(rd);
         const u32 d = W(ra);
-        if (name == "extsb") a.sxtb(d, s);
-        else if (name == "extsh") a.sxth(d, s);
-        else if (name == "extsw") a.sxtw(d, s);
-        else if (name == "cntlzw") a.clz(d, s, false); // a 32-bit result clears the upper word
+        if (id == op_id::extsb) a.sxtb(d, s);
+        else if (id == op_id::extsh) a.sxth(d, s);
+        else if (id == op_id::extsw) a.sxtw(d, s);
+        else if (id == op_id::cntlzw) a.clz(d, s, false); // a 32-bit result clears the upper word
         else a.clz(d, s);
         if (rc) record(d);
         return result::done;
     }
-    if (!f_oe(op) && (name == "add" || name == "subf" || name == "mullw" || name == "mulld" || name == "neg")) {
+    if (!f_oe(op) && (id == op_id::add || id == op_id::subf || id == op_id::mullw || id == op_id::mulld || id == op_id::neg)) {
         if (!room({rd, ra, rb})) return result::end_before;
         const u32 x = R(ra);
-        const u32 y = name == "neg" ? 0 : R(rb);
+        const u32 y = id == op_id::neg ? 0 : R(rb);
         const u32 d = W(rd);
-        if (name == "add") a.add(d, x, y);
-        else if (name == "subf") a.sub(d, y, x);
-        else if (name == "mullw") a.smull(d, x, y);
-        else if (name == "mulld") a.mul(d, x, y);
+        if (id == op_id::add) a.add(d, x, y);
+        else if (id == op_id::subf) a.sub(d, y, x);
+        else if (id == op_id::mullw) a.smull(d, x, y);
+        else if (id == op_id::mulld) a.mul(d, x, y);
         else a.neg(d, x);
         if (rc) record(d);
         return result::done;
@@ -996,15 +997,15 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     // carry, or the low words' (an adcs on the w registers). OE forms are the interpreter's.
     {
         enum operand { REG, NOT_REG, ZERO, ONES, IMM };
-        struct row { const char *name; operand a, b; int carry_in; bool record_always; };
+        struct row { op_id id; operand a, b; int carry_in; bool record_always; };
         static constexpr row rows[] = {
-            {"addc", REG, REG, 0, false}, {"adde", REG, REG, -1, false}, {"addze", REG, ZERO, -1, false},
-            {"addme", REG, ONES, -1, false}, {"subfc", NOT_REG, REG, 1, false}, {"subfe", NOT_REG, REG, -1, false},
-            {"subfze", NOT_REG, ZERO, -1, false}, {"subfme", NOT_REG, ONES, -1, false},
-            {"addic", REG, IMM, 0, false}, {"addic.", REG, IMM, 0, true},
+            {op_id::addc, REG, REG, 0, false}, {op_id::adde, REG, REG, -1, false}, {op_id::addze, REG, ZERO, -1, false},
+            {op_id::addme, REG, ONES, -1, false}, {op_id::subfc, NOT_REG, REG, 1, false}, {op_id::subfe, NOT_REG, REG, -1, false},
+            {op_id::subfze, NOT_REG, ZERO, -1, false}, {op_id::subfme, NOT_REG, ONES, -1, false},
+            {op_id::addic, REG, IMM, 0, false}, {op_id::addic_rc, REG, IMM, 0, true},
         };
         for (const row &r : rows) {
-            if (name != r.name) continue;
+            if (id != r.id) continue;
             const bool imm = r.b == IMM;
             if (!imm && f_oe(op)) return result::end_before;
             if (r.b == REG ? !room({rd, ra, rb}) : !room({rd, ra})) return result::end_before;
@@ -1040,21 +1041,21 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
             return result::done;
         }
     }
-    if (name == "dcbt" || name == "dcbtst" || name == "dcbf" || name == "dcbst") {
+    if (id == op_id::dcbt || id == op_id::dcbtst || id == op_id::dcbf || id == op_id::dcbst) {
         // The interpreter's no-op (no caches are modelled), reported as it reports it.
         report_unmodelled("ppc instruction run as a no-op (no caches are modelled)", e->name);
         return result::done;
     }
-    if (!f_oe(op) && (name == "mulhw" || name == "mulhwu" || name == "divw" || name == "divwu")) {
+    if (!f_oe(op) && (id == op_id::mulhw || id == op_id::mulhwu || id == op_id::divw || id == op_id::divwu)) {
         if (!room({rd, ra, rb})) return result::end_before;
         const u32 x = R(ra), y = R(rb);
-        if (name == "mulhw") {
+        if (id == op_id::mulhw) {
             a.smull(T0, x, y);
             a.asr_imm(W(rd), T0, 32);
-        } else if (name == "mulhwu") {
+        } else if (id == op_id::mulhwu) {
             a.umull(T0, x, y);
             a.lsr_imm(W(rd), T0, 32);
-        } else if (name == "divwu") {
+        } else if (id == op_id::divwu) {
             a.udiv(W(rd), x, y, false); // by zero: 0, as the interpreter's
         } else {
             // By zero: 0 (the host's too); the most negative by -1: 0, not the host's overflow.
@@ -1068,7 +1069,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         return result::done;
     }
     // sraw: as srawi by rB's low six bits; above 31 every bit is the sign (CA: the sign).
-    if (name == "sraw") {
+    if (id == op_id::sraw) {
         if (!room({rd, ra, rb})) return result::end_before;
         const u32 s = R(rd), b = R(rb);
         a.and_imm(T0, b, 63);
@@ -1092,10 +1093,10 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         if (rc) record(d);
         return result::done;
     }
-    if (!f_oe(op) && (name == "divd" || name == "divdu")) {
+    if (!f_oe(op) && (id == op_id::divd || id == op_id::divdu)) {
         if (!room({rd, ra, rb})) return result::end_before;
         const u32 x = R(ra), y = R(rb);
-        if (name == "divdu") a.udiv(W(rd), x, y); // by zero: 0
+        if (id == op_id::divdu) a.udiv(W(rd), x, y); // by zero: 0
         else {
             a.sdiv(T0, x, y);
             a.mov_imm(T1, 0x8000000000000000ull);
@@ -1106,10 +1107,10 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         if (rc) record(host[rd]);
         return result::done;
     }
-    if (name == "srad" || name == "sradi") {
-        if (name == "srad" ? !room({rd, ra, rb}) : !room({rd, ra})) return result::end_before;
+    if (id == op_id::srad || id == op_id::sradi) {
+        if (id == op_id::srad ? !room({rd, ra, rb}) : !room({rd, ra})) return result::end_before;
         const u32 s = R(rd);
-        if (name == "sradi") {
+        if (id == op_id::sradi) {
             const u32 n = rb | ((op & 2) << 4);
             if (n == 0) a.mov(T3, ZR, false);
             else {
@@ -1145,7 +1146,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         if (rc) record(d);
         return result::done;
     }
-    if (name == "mtcrf") {
+    if (id == op_id::mtcrf) {
         if (!room({rd})) return result::end_before;
         const u32 fxm = (op >> 12) & 0xff, v = R(rd);
         for (u32 f = 0; f < 8; ++f)
@@ -1158,7 +1159,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     // The traps: the condition (ppc_ops.cpp's trap_condition, words compared as their sign
     // extensions) computed here; where it holds, native code leaves at the trap, refunded, and the
     // interpreter runs it (the Program interrupt). Where it does not, nothing happens.
-    if (name == "tw" || name == "twi" || name == "td" || name == "tdi") {
+    if (id == op_id::tw || id == op_id::twi || id == op_id::td || id == op_id::tdi) {
         const bool imm = name.back() == 'i', dword = name[1] == 'd';
         if (imm ? !room({ra}) : !room({ra, rb})) return result::end_before;
         const u32 to = rd;
@@ -1194,9 +1195,9 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     // swap). A device or a page the window cannot hold faults there and leaves for the interpreter.
     // (stdcx. was the interpreter's until 2026-12-05: its width was taken from the name's second
     // letter, a 't', so it swapped a word; the 1888 boot diverged at 0x80053AE8.)
-    if (name == "lwarx" || name == "ldarx" || name == "stwcx." || name == "stdcx.") {
+    if (id == op_id::lwarx || id == op_id::ldarx || id == op_id::stwcx_rc || id == op_id::stdcx_rc) {
         if (!room({rd, ra, rb})) return result::end_before;
-        const bool dword = name == "ldarx" || name == "stdcx.";
+        const bool dword = id == op_id::ldarx || id == op_id::stdcx_rc;
         const u32 size = dword ? 8 : 4;
         access k{};
         k.size = size;
@@ -1246,7 +1247,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     // dcbz (dcbz128 with bit 21): 32 (128) zero bytes at the address aligned down to them, as the
     // interpreter's 8-byte writes; all in one aligned block, so the first store faults where any
     // would.
-    if (name == "dcbz") {
+    if (id == op_id::dcbz) {
         if (!room({ra, rb})) return result::end_before;
         const u32 size = (op & (1u << 21)) ? 128 : 32;
         access k{};
@@ -1263,7 +1264,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     }
     // isync (context_synchronize): a staged HRMOR takes effect there, a mapping change: out before it
     // for the interpreter where one is staged; else nothing to do.
-    if (name == "isync") {
+    if (id == op_id::isync) {
         if (L.hrmor_staged == ~0u) return result::end_before;
         load_far(T0, CPU, L.shared, 8);
         load_far(T0, T0, L.hrmor_staged, 1);
@@ -1279,7 +1280,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         return result::done;
     }
     // The SPRs that are only storage (no effect on the machine), read or written; DEC and PVR read.
-    if (name == "mfspr" || name == "mtspr") {
+    if (id == op_id::mfspr || id == op_id::mtspr) {
         struct row { u32 spr, off, size; bool write; };
         const row rows[] = {
             {1, L.xer, 4, true}, {18, L.dsisr, 8, true}, {19, L.dar, 8, true}, {22, L.dec, 4, false},
@@ -1293,7 +1294,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         // The TLB access registers: storage, but for 947's write (selects the entry) and 948's
         // (commits it), which stay the interpreter's.
         if (number >= 946 && number <= 951 && L.tlb_access) {
-            const bool write = name == "mtspr";
+            const bool write = id == op_id::mtspr;
             if (write && (number == 947 || number == 948)) return result::end_before;
             if (!room({rd})) return result::end_before;
             const u32 off = L.tlb_access + 8 * (number - 946);
@@ -1306,7 +1307,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         }
         // Reads of the thread pair's shared registers without effects: HID0/1/4/6, LPCR, LPIDR,
         // TSCR, TTR.
-        if (name == "mfspr") {
+        if (id == op_id::mfspr) {
             u32 off = ~0u;
             if (number == 1008 || number == 1009 || number == 1012 || number == 1017)
                 off = L.sh_hid == ~0u ? ~0u : L.sh_hid + 8 * (number == 1008 ? 0 : number == 1009 ? 1 : number == 1012 ? 4 : 6);
@@ -1323,7 +1324,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         }
         for (const row &r : rows) {
             if (r.spr != number || !r.off) continue;
-            const bool write = name == "mtspr";
+            const bool write = id == op_id::mtspr;
             if (write && !r.write) return result::end_before;
             if (!room({rd})) return result::end_before;
             if (write) {
@@ -1337,7 +1338,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
             return result::done;
         }
     }
-    if (name == "sync" || name == "eieio" || name == "tlbsync") {
+    if (id == op_id::sync || id == op_id::eieio || id == op_id::tlbsync) {
         a.dmb_ish();
         return result::done;
     }
@@ -1345,7 +1346,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     // pending interrupt right after (core::run, ee_check): native code leaves at the next
     // instruction for the loop to ask the same, where the thread's irq_hint says one may be pending
     // (the kernel's spinlocks and IRQL changes set EE again each time: most find nothing).
-    if (name == "mtmsrd" && ((op >> 16) & 1)) {
+    if (id == op_id::mtmsrd && ((op >> 16) & 1)) {
         if (!room({rd})) return result::end_before;
         const u32 v = R(rd);
         constexpr u64 EE_RI = MSR_EE | MSR_RI;
@@ -1372,12 +1373,12 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         if (quiet != ~0u) a.bind(quiet, a.pos());
         return result::done;
     }
-    if (name == "mfmsr") {
+    if (id == op_id::mfmsr) {
         if (!room({rd})) return result::end_before;
         a.ldr_off(W(rd), CPU, L.msr, 8);
         return result::done;
     }
-    if (name == "mulhdu") {
+    if (id == op_id::mulhdu) {
         if (!room({rd, ra, rb})) return result::end_before;
         const u32 x = R(ra), y = R(rb);
         const u32 d = W(rd);
@@ -1385,7 +1386,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         if (rc) record(d);
         return result::done;
     }
-    if (name == "srawi") {
+    if (id == op_id::srawi) {
         if (!room({rd, ra})) return result::end_before;
         const u32 n = rb;
         const u32 s = R(rd);
@@ -1404,10 +1405,10 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         if (rc) record(d);
         return result::done;
     }
-    if (name == "rlwinm" || name == "rlwnm" || name == "rlwimi") {
+    if (id == op_id::rlwinm || id == op_id::rlwnm || id == op_id::rlwimi) {
         const u32 mb = (op >> 6) & 31, me = (op >> 1) & 31, sh = rb;
         const u64 mask = mask64(mb + 32, me + 32);
-        const bool by_rb = name == "rlwnm", insert = name == "rlwimi";
+        const bool by_rb = id == op_id::rlwnm, insert = id == op_id::rlwimi;
         if (by_rb ? !room({rd, ra, rb}) : !room({rd, ra})) return result::end_before;
         const u32 s = R(rd);
         // rotl32: the low word rotated, duplicated into the upper word.
@@ -1434,16 +1435,16 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         }
         return result::done;
     }
-    if (name == "rldicl" || name == "rldicr" || name == "rldic" || name == "rldimi" || name == "rldcl" || name == "rldcr") {
+    if (id == op_id::rldicl || id == op_id::rldicr || id == op_id::rldic || id == op_id::rldimi || id == op_id::rldcl || id == op_id::rldcr) {
         const u32 sh = ((op >> 11) & 31) | ((op & 2) << 4);
         const u32 mb = ((op >> 6) & 31) | (op & 0x20);
         u64 mask;
         bool insert = false, by_rb = false;
-        if (name == "rldicl") mask = mask64(mb, 63);
-        else if (name == "rldicr") mask = mask64(0, mb);
-        else if (name == "rldic") mask = mask64(mb, 63 - sh);
-        else if (name == "rldimi") mask = mask64(mb, 63 - sh), insert = true;
-        else if (name == "rldcl") mask = mask64(mb, 63), by_rb = true;
+        if (id == op_id::rldicl) mask = mask64(mb, 63);
+        else if (id == op_id::rldicr) mask = mask64(0, mb);
+        else if (id == op_id::rldic) mask = mask64(mb, 63 - sh);
+        else if (id == op_id::rldimi) mask = mask64(mb, 63 - sh), insert = true;
+        else if (id == op_id::rldcl) mask = mask64(mb, 63), by_rb = true;
         else mask = mask64(0, mb), by_rb = true;
         if (by_rb ? !room({rd, ra, rb}) : !room({rd, ra})) return result::end_before;
         const u32 s = R(rd);
@@ -1470,7 +1471,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         }
         return result::done;
     }
-    if (name == "mfcr") {
+    if (id == op_id::mfcr) {
         if (!room({rd})) return result::end_before;
         // The eight fields, a byte each, assembled: field 0 the most significant nibble.
         a.movz(T0, 0, 0, false);
@@ -1481,9 +1482,9 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         a.uxtw(W(rd), T0);
         return result::done;
     }
-    if (name == "cmpi" || name == "cmpli" || name == "cmp" || name == "cmpl") {
+    if (id == op_id::cmpi || id == op_id::cmpli || id == op_id::cmp || id == op_id::cmpl) {
         const bool l = (op >> 21) & 1;
-        const bool imm = name == "cmpi" || name == "cmpli", logical = name == "cmpl" || name == "cmpli";
+        const bool imm = id == op_id::cmpi || id == op_id::cmpli, logical = id == op_id::cmpl || id == op_id::cmpli;
         if (imm ? !room({ra}) : !room({ra, rb})) return result::end_before;
         const u32 x = R(ra);
         if (imm) {
@@ -1501,7 +1502,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         return result::done;
     }
     const u32 spr = ((op >> 16) & 31) | (((op >> 11) & 31) << 5);
-    if (name == "mftb" && (spr == 268 || spr == 269)) {
+    if (id == op_id::mftb && (spr == 268 || spr == 269)) {
         // Free running, the machine keeps the time base live (bus::time_base): its function called
         // from native code (rule 1: a call, not an exit; it was free running's commonest end, ~15k
         // a second), the guest registers in memory over it and those in caller-saved host
@@ -1540,14 +1541,14 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         else a.mov(W(rd), T0);
         return result::done;
     }
-    if ((name == "mfspr" || name == "mtspr") && (spr == 8 || spr == 9)) {
+    if ((id == op_id::mfspr || id == op_id::mtspr) && (spr == 8 || spr == 9)) {
         if (!room({rd})) return result::end_before;
         const u32 at = spr == 8 ? L.lr : L.ctr;
-        if (name == "mfspr") a.ldr_off(W(rd), CPU, at, 8);
+        if (id == op_id::mfspr) a.ldr_off(W(rd), CPU, at, 8);
         else a.str_off(R(rd), CPU, at, 8);
         return result::done;
     }
-    if (access k; access_of(name, k)) {
+    if (access k; access_of(id, k)) {
         if (k.indexed ? !room({rd, ra, rb}) : !room({rd, ra})) return result::end_before;
         effective(op, k);
         if (k.store) {
@@ -1579,16 +1580,16 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         return result::done;
     }
     if (L.guards) {
-        const result r = emit_fp(op, name, index);
+        const result r = emit_fp(op, name, id, index);
         if (r != result::end_before || fp_name(name)) return r;
-        const result v = emit_vmx(op, name, index);
+        const result v = emit_vmx(op, name, id, index);
         if (v != result::end_before) return v;
     }
     // hostcall (HOST_CALL): the machine's call from native code, as the x86 tiers call h_hypercall
     // for 0F FF; then on to the pc it set, as bclr goes on to LR. The guest registers to memory
     // first (the call reads and may write them); its cycles off the budget in the run state. Where
     // the machine has none, out to the interpreter at it, which stops there.
-    if (name == "hostcall") {
+    if (id == op_id::hostcall) {
         if (has_follow) return result::end_before; // the trace builder ends a segment at it
         write_back();
         dirty = 0;
@@ -1632,20 +1633,20 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         return result::end_after;
     }
     // Branches end the block.
-    if (name == "b" || name == "bc" || name == "bclr" || name == "bcctr") {
+    if (id == op_id::b || id == op_id::bc || id == op_id::bclr || id == op_id::bcctr) {
         const bool lk = op & 1, aa = op & 2;
         const u64 next = next_address(cia + 4);
         u64 target = 0;
-        if (name == "b") {
+        if (id == op_id::b) {
             const u64 li = static_cast<u64>(static_cast<i64>(static_cast<i32>((op & 0x03fffffc) << 6) >> 6));
             target = next_address(aa ? li : cia + li);
-        } else if (name == "bc") {
+        } else if (id == op_id::bc) {
             const u64 bd = static_cast<u64>(static_cast<i64>(static_cast<i16>(op & 0xfffc)));
             target = next_address(aa ? bd : cia + bd);
         }
         if ((next >> 32) || (target >> 32)) return result::end_before;
         const u32 bo = (op >> 21) & 31, bi = (op >> 16) & 31;
-        const u32 kind = name == "b" ? 3 : name == "bc" ? 0 : name == "bclr" ? 1 : 2;
+        const u32 kind = id == op_id::b ? 3 : id == op_id::bc ? 0 : id == op_id::bclr ? 1 : 2;
         if (kind == 2 && !(bo & 4)) return result::end_before;
         // In a trace: the branch to the next segment (taken or not), or the loop's back edge. The
         // trace was built to match; where it does not, native code ends before the branch.
@@ -1786,12 +1787,12 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     return result::end_before;
 }
 
-compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
+compiler::result compiler::emit_fp(u32 op, std::string_view name, op_id id, u32 index) {
     const u32 ft = f_rd(op), fa = f_ra(op), fb = f_rb(op), fc = (op >> 6) & 31;
     const u32 ra = f_ra(op), rb = f_rb(op);
     // mffs: the FPSCR into FRT's low word, its upper word 0 (no status bit is computed in either
     // tier, so the FPSCR is as stored); CR1 for the record form.
-    if (name == "mffs") {
+    if (id == op_id::mffs) {
         uses_fp = true;
         a.ldr_off(T0, CPU, L.fpscr, 4);
         a.fmov_d_x(0, T0);
@@ -1802,7 +1803,7 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
     // mtfsf (op_mtfsf): FPSCR's fields FLM selects from FRB's low word, then VX and FEX summarised.
     // An enable set: out before it, for the interpreter (which reports it). RN or NI changed: on
     // past it to the loop (exit mode), whose next chain takes the context the new modes want.
-    if (name == "mtfsf" && L.exit_mode) {
+    if (id == op_id::mtfsf && L.exit_mode) {
         if (((op >> 25) & 1) || ((op >> 16) & 1)) return result::end_before;
         const u32 flm = (op >> 17) & 0xff;
         u32 mask = 0;
@@ -1854,17 +1855,17 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
         return result::done;
     }
     // Loads and stores: single (converted as the host converts) or double (the bits as they are).
-    struct fp_access { const char *name; bool store, single, indexed, update; };
+    struct fp_access { op_id id; bool store, single, indexed, update; };
     static constexpr fp_access table[] = {
-        {"lfs", false, true, false, false}, {"lfsu", false, true, false, true}, {"lfsx", false, true, true, false},
-        {"lfsux", false, true, true, true}, {"lfd", false, false, false, false}, {"lfdu", false, false, false, true},
-        {"lfdx", false, false, true, false}, {"lfdux", false, false, true, true}, {"stfs", true, true, false, false},
-        {"stfsu", true, true, false, true}, {"stfsx", true, true, true, false}, {"stfsux", true, true, true, true},
-        {"stfd", true, false, false, false}, {"stfdu", true, false, false, true}, {"stfdx", true, false, true, false},
-        {"stfdux", true, false, true, true},
+        {op_id::lfs, false, true, false, false}, {op_id::lfsu, false, true, false, true}, {op_id::lfsx, false, true, true, false},
+        {op_id::lfsux, false, true, true, true}, {op_id::lfd, false, false, false, false}, {op_id::lfdu, false, false, false, true},
+        {op_id::lfdx, false, false, true, false}, {op_id::lfdux, false, false, true, true}, {op_id::stfs, true, true, false, false},
+        {op_id::stfsu, true, true, false, true}, {op_id::stfsx, true, true, true, false}, {op_id::stfsux, true, true, true, true},
+        {op_id::stfd, true, false, false, false}, {op_id::stfdu, true, false, false, true}, {op_id::stfdx, true, false, true, false},
+        {op_id::stfdux, true, false, true, true},
     };
     for (const fp_access &f : table) {
-        if (name != f.name) continue;
+        if (id != f.id) continue;
         if (f.indexed ? !room({ra, rb}) : !room({ra})) return result::end_before;
         access k{};
         k.size = f.single ? 4 : 8;
@@ -1903,7 +1904,7 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
         return result::done;
     }
     // stfiwx: FRS's low word, as it is, at (rA|0) + rB.
-    if (name == "stfiwx") {
+    if (id == op_id::stfiwx) {
         if (!room({ra, rb})) return result::end_before;
         access k{};
         k.size = 4;
@@ -1918,18 +1919,18 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
         return result::done;
     }
     // Moves: the sign bit alone.
-    if (name == "fmr" || name == "fneg" || name == "fabs" || name == "fnabs") {
+    if (id == op_id::fmr || id == op_id::fneg || id == op_id::fabs || id == op_id::fnabs) {
         uses_fp = true;
         fld(0, fb);
-        if (name == "fneg") a.fneg(0, 0);
-        else if (name == "fabs") a.fabs(0, 0);
-        else if (name == "fnabs") a.fabs(0, 0), a.fneg(0, 0);
+        if (id == op_id::fneg) a.fneg(0, 0);
+        else if (id == op_id::fabs) a.fabs(0, 0);
+        else if (id == op_id::fnabs) a.fabs(0, 0), a.fneg(0, 0);
         fst(0, ft);
         fp_record(op);
         return result::done;
     }
     // fsel: FRA >= 0 (a NaN is not; -0 is) picks FRC, else FRB.
-    if (name == "fsel") {
+    if (id == op_id::fsel) {
         uses_fp = true;
         fld(0, fa);
         fld(1, fc);
@@ -1945,17 +1946,17 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
     {
         enum { none, ADD, SUB, MUL, DIV, SQRT, MADD, MSUB, RES, RSQRTE } k = none;
         bool single = false, negate = false;
-        struct row { const char *name; int kind; bool single, negate; };
+        struct row { op_id id; int kind; bool single, negate; };
         static constexpr row rows[] = {
-            {"fadd", ADD, false, false}, {"fadds", ADD, true, false}, {"fsub", SUB, false, false}, {"fsubs", SUB, true, false},
-            {"fmul", MUL, false, false}, {"fmuls", MUL, true, false}, {"fdiv", DIV, false, false}, {"fdivs", DIV, true, false},
-            {"fsqrt", SQRT, false, false}, {"fsqrts", SQRT, true, false}, {"fres", RES, true, false},
-            {"frsqrte", RSQRTE, false, false}, {"fmadd", MADD, false, false}, {"fmadds", MADD, true, false},
-            {"fmsub", MSUB, false, false}, {"fmsubs", MSUB, true, false}, {"fnmadd", MADD, false, true},
-            {"fnmadds", MADD, true, true}, {"fnmsub", MSUB, false, true}, {"fnmsubs", MSUB, true, true},
+            {op_id::fadd, ADD, false, false}, {op_id::fadds, ADD, true, false}, {op_id::fsub, SUB, false, false}, {op_id::fsubs, SUB, true, false},
+            {op_id::fmul, MUL, false, false}, {op_id::fmuls, MUL, true, false}, {op_id::fdiv, DIV, false, false}, {op_id::fdivs, DIV, true, false},
+            {op_id::fsqrt, SQRT, false, false}, {op_id::fsqrts, SQRT, true, false}, {op_id::fres, RES, true, false},
+            {op_id::frsqrte, RSQRTE, false, false}, {op_id::fmadd, MADD, false, false}, {op_id::fmadds, MADD, true, false},
+            {op_id::fmsub, MSUB, false, false}, {op_id::fmsubs, MSUB, true, false}, {op_id::fnmadd, MADD, false, true},
+            {op_id::fnmadds, MADD, true, true}, {op_id::fnmsub, MSUB, false, true}, {op_id::fnmsubs, MSUB, true, true},
         };
         for (const row &r : rows)
-            if (name == r.name) k = static_cast<decltype(k)>(r.kind), single = r.single, negate = r.negate;
+            if (id == r.id) k = static_cast<decltype(k)>(r.kind), single = r.single, negate = r.negate;
         if (k != none) {
             uses_fp = true;
             fld(0, fa);
@@ -1984,7 +1985,7 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
             return result::done;
         }
     }
-    if (name == "frsp") {
+    if (id == op_id::frsp) {
         uses_fp = true;
         fld(0, fb);
         a.fcvt_s_d(0, 0);
@@ -1993,7 +1994,7 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
         fp_record(op);
         return result::done;
     }
-    if (name == "fcfid") {
+    if (id == op_id::fcfid) {
         uses_fp = true;
         fld(0, fb);
         a.fmov_x_d(T0, 0);
@@ -2004,7 +2005,7 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
     }
     // To integer: saturating, a NaN 0x80000000 (word, nothing above) or the sign bit (doubleword);
     // a word result's upper word its sign extension.
-    if (name == "fctiw" || name == "fctiwz" || name == "fctid" || name == "fctidz") {
+    if (id == op_id::fctiw || id == op_id::fctiwz || id == op_id::fctid || id == op_id::fctidz) {
         uses_fp = true;
         const bool word = name[4] == 'w', zero = name.back() == 'z';
         fld(0, fb);
@@ -2022,7 +2023,7 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
         return result::done;
     }
     // Compares: CR field BF and FPSCR[FPCC] (8 less, 4 greater, 2 equal, 1 unordered).
-    if (name == "fcmpu" || name == "fcmpo") {
+    if (id == op_id::fcmpu || id == op_id::fcmpo) {
         uses_fp = true;
         // XBOX360_JIT_FCMP_CALL=1: the interpreter's compare, called (to bisect).
         static const bool by_call = std::getenv("XBOX360_JIT_FCMP_CALL") != nullptr;
@@ -2124,9 +2125,10 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, u32 index) {
     return result::end_before;
 }
 
-compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
+compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32 index) {
     const bool v128 = name.size() > 3 && name.substr(name.size() - 3) == "128";
     const std::string_view base = v128 ? name.substr(0, name.size() - 3) : name;
+    const op_id bid = vmx_base(id);
     const u32 d = v128 ? (((op >> 21) & 31) | (((op >> 2) & 3) << 5)) : ((op >> 21) & 31);
     const u32 va = v128 ? (((op >> 16) & 31) | (((op >> 5) & 1) << 5) | (((op >> 10) & 1) << 6)) : ((op >> 16) & 31);
     const u32 vb = v128 ? (((op >> 11) & 31) | ((op & 3) << 5)) : ((op >> 11) & 31);
@@ -2140,7 +2142,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         a.and_imm(T1, T1, ~15ull);
     };
     // Loads (lvebx, lvehx and lvewx load the whole aligned quadword: Xenia's choice, as ppc_vmx.cpp).
-    if (base == "lvx" || base == "lvxl" || (!v128 && (name == "lvewx" || name == "lvebx" || name == "lvehx"))) {
+    if (bid == op_id::lvx || bid == op_id::lvxl || (!v128 && (id == op_id::lvewx || id == op_id::lvebx || id == op_id::lvehx))) {
         if (!room({ra, rb})) return result::end_before;
         uses_vec = true;
         vbase();
@@ -2151,7 +2153,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         vst(0, d);
         return result::done;
     }
-    if (base == "stvx" || base == "stvxl") {
+    if (bid == op_id::stvx || bid == op_id::stvxl) {
         if (!room({ra, rb})) return result::end_before;
         uses_vec = true;
         vbase();
@@ -2163,7 +2165,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         return result::done;
     }
     // lvsl/lvsr: the permute control, bytes sh + i (or 16 - sh + i) in big-endian order.
-    if (base == "lvsl" || base == "lvsr") {
+    if (bid == op_id::lvsl || bid == op_id::lvsr) {
         if (!room({ra, rb})) return result::end_before;
         uses_vec = true;
         vbase();
@@ -2172,7 +2174,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         k.indexed = true;
         effective(op, k);
         a.and_imm(T2, T0, 15);
-        if (base == "lvsr") a.neg(T2, T2), a.add_imm(T2, T2, 16);
+        if (bid == op_id::lvsr) a.neg(T2, T2), a.add_imm(T2, T2, 16);
         // Bytes 0..15 as the register holds them: each word's bytes reversed.
         a.mov_imm(T3, 0x0405060700010203ull);
         a.mov_imm(T4, 0x0c0d0e0f08090a0bull);
@@ -2187,27 +2189,27 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     // reversed, which an element-wise op does not see. A saturating one also sets VSCR[SAT] where
     // any element saturated: the wrapping result beside it, compared, without a branch.
     if (!v128) {
-        struct vop { const char *name; u32 enc, size, wrap; };
+        struct vop { op_id id; u32 enc, size, wrap; };
         static constexpr vop ops[] = {
-            {"vaddubm", buffer::V_ADD, 0, 0}, {"vadduhm", buffer::V_ADD, 1, 0},
-            {"vsububm", buffer::V_SUB, 0, 0}, {"vsubuhm", buffer::V_SUB, 1, 0}, {"vsubuwm", buffer::V_SUB, 2, 0},
-            {"vaddubs", buffer::V_UQADD, 0, buffer::V_ADD}, {"vadduhs", buffer::V_UQADD, 1, buffer::V_ADD},
-            {"vadduws", buffer::V_UQADD, 2, buffer::V_ADD}, {"vaddsbs", buffer::V_SQADD, 0, buffer::V_ADD},
-            {"vaddshs", buffer::V_SQADD, 1, buffer::V_ADD}, {"vaddsws", buffer::V_SQADD, 2, buffer::V_ADD},
-            {"vsububs", buffer::V_UQSUB, 0, buffer::V_SUB}, {"vsubuhs", buffer::V_UQSUB, 1, buffer::V_SUB},
-            {"vsubuws", buffer::V_UQSUB, 2, buffer::V_SUB}, {"vsubsbs", buffer::V_SQSUB, 0, buffer::V_SUB},
-            {"vsubshs", buffer::V_SQSUB, 1, buffer::V_SUB}, {"vsubsws", buffer::V_SQSUB, 2, buffer::V_SUB},
-            {"vmaxub", buffer::V_UMAX, 0, 0}, {"vmaxuh", buffer::V_UMAX, 1, 0}, {"vmaxsb", buffer::V_SMAX, 0, 0},
-            {"vmaxsh", buffer::V_SMAX, 1, 0}, {"vminub", buffer::V_UMIN, 0, 0}, {"vminuh", buffer::V_UMIN, 1, 0},
-            {"vminsb", buffer::V_SMIN, 0, 0}, {"vminsh", buffer::V_SMIN, 1, 0},
-            {"vavgub", buffer::V_URHADD, 0, 0}, {"vavguh", buffer::V_URHADD, 1, 0}, {"vavguw", buffer::V_URHADD, 2, 0},
-            {"vavgsb", buffer::V_SRHADD, 0, 0}, {"vavgsh", buffer::V_SRHADD, 1, 0}, {"vavgsw", buffer::V_SRHADD, 2, 0},
-            {"vcmpequb", buffer::V_CMEQ, 0, 0}, {"vcmpequh", buffer::V_CMEQ, 1, 0}, {"vcmpequw", buffer::V_CMEQ, 2, 0},
-            {"vcmpgtub", buffer::V_CMHI, 0, 0}, {"vcmpgtuh", buffer::V_CMHI, 1, 0}, {"vcmpgtuw", buffer::V_CMHI, 2, 0},
-            {"vcmpgtsb", buffer::V_CMGT, 0, 0}, {"vcmpgtsh", buffer::V_CMGT, 1, 0}, {"vcmpgtsw", buffer::V_CMGT, 2, 0},
+            {op_id::vaddubm, buffer::V_ADD, 0, 0}, {op_id::vadduhm, buffer::V_ADD, 1, 0},
+            {op_id::vsububm, buffer::V_SUB, 0, 0}, {op_id::vsubuhm, buffer::V_SUB, 1, 0}, {op_id::vsubuwm, buffer::V_SUB, 2, 0},
+            {op_id::vaddubs, buffer::V_UQADD, 0, buffer::V_ADD}, {op_id::vadduhs, buffer::V_UQADD, 1, buffer::V_ADD},
+            {op_id::vadduws, buffer::V_UQADD, 2, buffer::V_ADD}, {op_id::vaddsbs, buffer::V_SQADD, 0, buffer::V_ADD},
+            {op_id::vaddshs, buffer::V_SQADD, 1, buffer::V_ADD}, {op_id::vaddsws, buffer::V_SQADD, 2, buffer::V_ADD},
+            {op_id::vsububs, buffer::V_UQSUB, 0, buffer::V_SUB}, {op_id::vsubuhs, buffer::V_UQSUB, 1, buffer::V_SUB},
+            {op_id::vsubuws, buffer::V_UQSUB, 2, buffer::V_SUB}, {op_id::vsubsbs, buffer::V_SQSUB, 0, buffer::V_SUB},
+            {op_id::vsubshs, buffer::V_SQSUB, 1, buffer::V_SUB}, {op_id::vsubsws, buffer::V_SQSUB, 2, buffer::V_SUB},
+            {op_id::vmaxub, buffer::V_UMAX, 0, 0}, {op_id::vmaxuh, buffer::V_UMAX, 1, 0}, {op_id::vmaxsb, buffer::V_SMAX, 0, 0},
+            {op_id::vmaxsh, buffer::V_SMAX, 1, 0}, {op_id::vminub, buffer::V_UMIN, 0, 0}, {op_id::vminuh, buffer::V_UMIN, 1, 0},
+            {op_id::vminsb, buffer::V_SMIN, 0, 0}, {op_id::vminsh, buffer::V_SMIN, 1, 0},
+            {op_id::vavgub, buffer::V_URHADD, 0, 0}, {op_id::vavguh, buffer::V_URHADD, 1, 0}, {op_id::vavguw, buffer::V_URHADD, 2, 0},
+            {op_id::vavgsb, buffer::V_SRHADD, 0, 0}, {op_id::vavgsh, buffer::V_SRHADD, 1, 0}, {op_id::vavgsw, buffer::V_SRHADD, 2, 0},
+            {op_id::vcmpequb, buffer::V_CMEQ, 0, 0}, {op_id::vcmpequh, buffer::V_CMEQ, 1, 0}, {op_id::vcmpequw, buffer::V_CMEQ, 2, 0},
+            {op_id::vcmpgtub, buffer::V_CMHI, 0, 0}, {op_id::vcmpgtuh, buffer::V_CMHI, 1, 0}, {op_id::vcmpgtuw, buffer::V_CMHI, 2, 0},
+            {op_id::vcmpgtsb, buffer::V_CMGT, 0, 0}, {op_id::vcmpgtsh, buffer::V_CMGT, 1, 0}, {op_id::vcmpgtsw, buffer::V_CMGT, 2, 0},
         };
         for (const vop &o : ops) {
-            if (name != o.name) continue;
+            if (id != o.id) continue;
             if (o.wrap && !L.vscr) return result::end_before;
             uses_vec = true;
             vbase();
@@ -2246,21 +2248,21 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
             return result::done;
         }
     }
-    if (base == "vand" || base == "vandc" || base == "vor" || base == "vnor" || base == "vxor") {
+    if (bid == op_id::vand || bid == op_id::vandc || bid == op_id::vor || bid == op_id::vnor || bid == op_id::vxor) {
         uses_vec = true;
         vbase();
         vld(0, va);
         vld(1, vb);
-        if (base == "vand") a.and_16b(0, 0, 1);
-        else if (base == "vandc") a.bic_16b(0, 0, 1);
-        else if (base == "vor") a.orr_16b(0, 0, 1);
-        else if (base == "vxor") a.eor_16b(0, 0, 1);
+        if (bid == op_id::vand) a.and_16b(0, 0, 1);
+        else if (bid == op_id::vandc) a.bic_16b(0, 0, 1);
+        else if (bid == op_id::vor) a.orr_16b(0, 0, 1);
+        else if (bid == op_id::vxor) a.eor_16b(0, 0, 1);
         else a.orr_16b(0, 0, 1), a.not_16b(0, 0);
         vst(0, d);
         return result::done;
     }
     // vspltw: vB's word UIMM (Book I: the vA field; VMX128: bits 16-20) in every word.
-    if (base == "vspltw") {
+    if (bid == op_id::vspltw) {
         uses_vec = true;
         vbase();
         const u32 element = ((op >> 16) & 31) % 4;
@@ -2272,7 +2274,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     // vspltisw: SIMM (the same field, sign-extended) in every word.
     // Float compares (fcmp: each input flushed in non-Java mode; NaN compares false), with the
     // record form's CR6.
-    if (base == "vcmpeqfp" || base == "vcmpgefp" || base == "vcmpgtfp") {
+    if (bid == op_id::vcmpeqfp || bid == op_id::vcmpgefp || bid == op_id::vcmpgtfp) {
         uses_vec = true;
         vbase();
         a.mov_imm(T0, 0x7f800000u);
@@ -2287,8 +2289,8 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
             a.bsl_16b(29, 28, r);
             a.orr_16b(r, 29, 29);
         }
-        if (base == "vcmpeqfp") a.fcmeq_4s(2, 0, 1);
-        else if (base == "vcmpgefp") a.fcmge_4s(2, 0, 1);
+        if (bid == op_id::vcmpeqfp) a.fcmeq_4s(2, 0, 1);
+        else if (bid == op_id::vcmpgefp) a.fcmge_4s(2, 0, 1);
         else a.fcmgt_4s(2, 0, 1);
         vst(2, d);
         if (op & (v128 ? 0x40u : 0x400u)) { // the record form (VMX128's Rc is bit 6)
@@ -2308,7 +2310,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     }
     // vsel: vA's bits where vC's are clear, vB's where set (a bsl with vC as the mask); vsel128's
     // mask is vD's old value.
-    if (base == "vsel") {
+    if (bid == op_id::vsel) {
         uses_vec = true;
         vbase();
         vld(0, va);
@@ -2319,7 +2321,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         return result::done;
     }
     // vcmpequw128 (cmp_eq on words), its record form's CR6 by bit 6.
-    if (name == "vcmpequw128") {
+    if (id == op_id::vcmpequw128) {
         uses_vec = true;
         vbase();
         vld(0, va);
@@ -2343,7 +2345,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     }
     // vsl/vsr: the whole register, as one big-endian 128-bit number, shifted left or right by vB's
     // byte 15's low three bits (shift_bits), in two general registers.
-    if (!v128 && (name == "vsl" || name == "vsr")) {
+    if (!v128 && (id == op_id::vsl || id == op_id::vsr)) {
         uses_vec = true;
         vbase();
         vld(0, va);
@@ -2358,7 +2360,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         a.mov_imm(T3, 64);
         a.sub(T3, T3, T2, false);          // 64 - n (64 where n is 0: a shift of 0 there, masked below)
         a.cmp_imm(T2, 0, false);
-        if (name == "vsl") {
+        if (id == op_id::vsl) {
             a.lsrv(T4, T1, T3);            // the low half's bits into the high
             a.csel(T4, ZR, T4, EQ);
             a.lslv(T0, T0, T2);
@@ -2383,8 +2385,8 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     // where an element saturated: judged on the input against the bounds scaled down (a result
     // of -2^31 is not saturated), signed: x >= 2^(31-s) or x < -2^(31-s); unsigned: x >= 2^(32-s)
     // or x <= -2^-s. NaN compares false. A denormal input truncates to 0 either way.
-    if (!v128 && (name == "vctsxs" || name == "vctuxs") && L.vscr) {
-        const bool sign = name == "vctsxs";
+    if (!v128 && (id == op_id::vctsxs || id == op_id::vctuxs) && L.vscr) {
+        const bool sign = id == op_id::vctsxs;
         const u32 s = (op >> 16) & 31;
         uses_vec = true;
         vbase();
@@ -2411,12 +2413,12 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     }
     // vcfsx/vcfux: words to floats scaled by 2^-UIMM (cfx: no result is denormal, so one rounding
     // is the C code's two).
-    if (!v128 && (name == "vcfsx" || name == "vcfux")) {
+    if (!v128 && (id == op_id::vcfsx || id == op_id::vcfux)) {
         uses_vec = true;
         vbase();
         vld(0, vb);
         vmx_nearest_begin();
-        a.cvtf_4s(1, 0, name == "vcfsx", (op >> 16) & 31);
+        a.cvtf_4s(1, 0, id == op_id::vcfsx, (op >> 16) & 31);
         vmx_nearest_end();
         vst(1, d);
         return result::done;
@@ -2424,7 +2426,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     // Element-order ops (rule 2). A VR's halfword element i is NEON lane i ^ 1 and byte element i
     // lane i ^ 3 (each word's bytes reversed): rev32 turns the storage into element order and back.
     if (!v128) {
-        if (name == "vupkhsh" || name == "vupklsh" || name == "vupkhsb" || name == "vupklsb") {
+        if (id == op_id::vupkhsh || id == op_id::vupklsh || id == op_id::vupkhsb || id == op_id::vupklsb) {
             uses_vec = true;
             vbase();
             vld(0, vb);
@@ -2442,12 +2444,12 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
             vst(1, d);
             return result::done;
         }
-        if (name == "vpkuwum" || name == "vpkuhum") {
+        if (id == op_id::vpkuwum || id == op_id::vpkuhum) {
             uses_vec = true;
             vbase();
             vld(0, va);
             vld(1, vb);
-            if (name == "vpkuwum") {
+            if (id == op_id::vpkuwum) {
                 a.xtn_4h(2, 0);
                 a.xtn2_8h(2, 1);
                 a.rev32_8h(2, 2);
@@ -2461,28 +2463,28 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
             vst(2, d);
             return result::done;
         }
-        if (name == "vsplth" || name == "vspltb") {
+        if (id == op_id::vsplth || id == op_id::vspltb) {
             uses_vec = true;
             vbase();
             vld(0, vb);
             const u32 element = (op >> 16) & 31;
-            if (name == "vsplth") a.dup_8h_lane(1, 0, (element & 7) ^ 1);
+            if (id == op_id::vsplth) a.dup_8h_lane(1, 0, (element & 7) ^ 1);
             else a.dup_16b_lane(1, 0, (element & 15) ^ 3);
             vst(1, d);
             return result::done;
         }
-        if (name == "vspltish" || name == "vspltisb") {
+        if (id == op_id::vspltish || id == op_id::vspltisb) {
             uses_vec = true;
             vbase();
             const i32 imm = static_cast<i32>(((op >> 16) & 31) << 27) >> 27;
             a.mov_imm(T0, static_cast<u64>(static_cast<i64>(imm)));
-            if (name == "vspltish") a.dup_8h_w(0, T0);
+            if (id == op_id::vspltish) a.dup_8h_w(0, T0);
             else a.dup_16b_w(0, T0);
             vst(0, d);
             return result::done;
         }
     }
-    if (base == "vspltisw") {
+    if (bid == op_id::vspltisw) {
         uses_vec = true;
         vbase();
         const i32 imm = static_cast<i32>(((op >> 16) & 31) << 27) >> 27;
@@ -2501,19 +2503,19 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         // The operands: x, y, z for madd(x, y, z) = x * y + z.
         u32 x = va, y = vb, z = vb;
         const u32 vc = (op >> 6) & 31;
-        if (base == "vaddfp") k = ADD;
-        else if (base == "vsubfp") k = SUB;
-        else if (name == "vmulfp128") k = MUL;
-        else if (name == "vmaddfp") k = MADD, x = va, y = vc, z = vb;
-        else if (name == "vnmsubfp") k = NMSUB, x = va, y = vc, z = vb;
-        else if (name == "vmaddfp128") k = MADD, x = va, y = vb, z = d;
-        else if (name == "vmaddcfp128") k = MADD, x = va, y = d, z = vb;
-        else if (name == "vnmsubfp128") k = NMSUB, x = va, y = vb, z = d;
-        else if (name == "vmsum3fp128") k = MSUM3;
-        else if (name == "vmsum4fp128") k = MSUM4;
+        if (bid == op_id::vaddfp) k = ADD;
+        else if (bid == op_id::vsubfp) k = SUB;
+        else if (id == op_id::vmulfp128) k = MUL;
+        else if (id == op_id::vmaddfp) k = MADD, x = va, y = vc, z = vb;
+        else if (id == op_id::vnmsubfp) k = NMSUB, x = va, y = vc, z = vb;
+        else if (id == op_id::vmaddfp128) k = MADD, x = va, y = vb, z = d;
+        else if (id == op_id::vmaddcfp128) k = MADD, x = va, y = d, z = vb;
+        else if (id == op_id::vnmsubfp128) k = NMSUB, x = va, y = vb, z = d;
+        else if (id == op_id::vmsum3fp128) k = MSUM3;
+        else if (id == op_id::vmsum4fp128) k = MSUM4;
         // The estimates are the host's exact functions here (ppc_vmx.cpp): 1/x and 1/sqrt(x).
-        else if (base == "vrefp") k = RECIP, x = vb, y = vb;
-        else if (base == "vrsqrtefp") k = RSQRT, x = vb, y = vb;
+        else if (bid == op_id::vrefp) k = RECIP, x = vb, y = vb;
+        else if (bid == op_id::vrsqrtefp) k = RSQRT, x = vb, y = vb;
         if (k != none) {
             uses_vec = true;
             vbase();
@@ -2567,7 +2569,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     // operation for operation (rule 2, and rule 7's lockstep): the inputs flushed as fp1's, the
     // polynomials' multiply-adds fused (fmla), the special lanes chosen by masks, the result
     // flushed. Scratch v0-v8.
-    if (base == "vexptefp" || base == "vlogefp") {
+    if (bid == op_id::vexptefp || bid == op_id::vlogefp) {
         uses_vec = true;
         vbase();
         const auto splat = [&](u32 v, u32 value) {
@@ -2597,7 +2599,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         flush(0);
         vmx_nearest_begin();
         u32 r;
-        if (base == "vexptefp") {
+        if (bid == op_id::vexptefp) {
             splat(6, fbits(0.5f));
             a.fadd_4s(1, 0, 6);
             a.frintm_4s(1, 1); // n
@@ -2675,7 +2677,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     // lvlx/lvrx: the quadword's bytes from the address on, at the left (lvlx), or those before it,
     // at the right (lvrx); zeros elsewhere. A tbl of the quadword as it lies (big-endian order)
     // with indices i + sh (lvlx) or i + sh - 16 (lvrx): those out of range give the zeros.
-    if (base == "lvlx" || base == "lvlxl" || base == "lvrx" || base == "lvrxl") {
+    if (bid == op_id::lvlx || bid == op_id::lvlxl || bid == op_id::lvrx || bid == op_id::lvrxl) {
         if (!room({ra, rb})) return result::end_before;
         uses_vec = true;
         vbase();
@@ -2700,7 +2702,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         return result::done;
     }
     // vmrghh/vmrglh/vmrghb/vmrglb: zip1 or zip2 in element order (rev32 there and back).
-    if (base == "vmrghh" || base == "vmrglh" || base == "vmrghb" || base == "vmrglb") {
+    if (bid == op_id::vmrghh || bid == op_id::vmrglh || bid == op_id::vmrghb || bid == op_id::vmrglb) {
         uses_vec = true;
         vbase();
         const bool bytes = base.back() == 'b';
@@ -2719,10 +2721,10 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     }
     // vrlh/vrlb: each element rotated left by its vB element's low bits (n): x << n | x >> (w - n),
     // element-wise (the lanes' order is no matter): ushl by n and by n - w.
-    if (base == "vrlh" || base == "vrlb") {
+    if (bid == op_id::vrlh || bid == op_id::vrlb) {
         uses_vec = true;
         vbase();
-        const bool bytes = base == "vrlb";
+        const bool bytes = bid == op_id::vrlb;
         const u32 size = bytes ? 0 : 1, w = bytes ? 8 : 16;
         vld(0, va);
         vld(1, vb);
@@ -2741,26 +2743,26 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         return result::done;
     }
     // Word-lane integer ops: a register's lane i is its word i, so these are NEON's .4s forms.
-    if (base == "vadduwm" || base == "vmaxuw" || base == "vminuw" || base == "vmaxsw" || base == "vminsw" ||
-        base == "vslw" || base == "vsrw" || base == "vsraw" || base == "vmrghw" || base == "vmrglw") {
+    if (bid == op_id::vadduwm || bid == op_id::vmaxuw || bid == op_id::vminuw || bid == op_id::vmaxsw || bid == op_id::vminsw ||
+        bid == op_id::vslw || bid == op_id::vsrw || bid == op_id::vsraw || bid == op_id::vmrghw || bid == op_id::vmrglw) {
         uses_vec = true;
         vbase();
         vld(0, va);
         vld(1, vb);
-        if (base == "vadduwm") a.add_4s(0, 0, 1);
-        else if (base == "vmaxuw") a.umax_4s(0, 0, 1);
-        else if (base == "vminuw") a.umin_4s(0, 0, 1);
-        else if (base == "vmaxsw") a.smax_4s(0, 0, 1);
-        else if (base == "vminsw") a.smin_4s(0, 0, 1);
-        else if (base == "vmrghw") a.zip1_4s(0, 0, 1);
-        else if (base == "vmrglw") a.zip2_4s(0, 0, 1);
+        if (bid == op_id::vadduwm) a.add_4s(0, 0, 1);
+        else if (bid == op_id::vmaxuw) a.umax_4s(0, 0, 1);
+        else if (bid == op_id::vminuw) a.umin_4s(0, 0, 1);
+        else if (bid == op_id::vmaxsw) a.smax_4s(0, 0, 1);
+        else if (bid == op_id::vminsw) a.smin_4s(0, 0, 1);
+        else if (bid == op_id::vmrghw) a.zip1_4s(0, 0, 1);
+        else if (bid == op_id::vmrglw) a.zip2_4s(0, 0, 1);
         else {
             // By each word of vB modulo 32: its low five bits, negated for the right shifts.
             a.movz(T0, 31, 0, false);
             a.dup_4s_w(2, T0);
             a.and_16b(1, 1, 2);
-            if (base != "vslw") a.neg_4s(1, 1);
-            if (base == "vsraw") a.sshl_4s(0, 0, 1);
+            if (bid != op_id::vslw) a.neg_4s(1, 1);
+            if (bid == op_id::vsraw) a.sshl_4s(0, 0, 1);
             else a.ushl_4s(0, 0, 1);
         }
         vst(0, d);
@@ -2768,7 +2770,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     }
     // vpermwi128: word i of vD is word (PERM >> (6 - 2i)) & 3 of vB, PERM's low five bits in 16-20,
     // its high three in 6-8: a tbl with constant indices.
-    if (name == "vpermwi128") {
+    if (id == op_id::vpermwi128) {
         uses_vec = true;
         vbase();
         const u32 perm = ((op >> 16) & 31) | (((op >> 6) & 7) << 5);
@@ -2788,7 +2790,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     }
     // vperm: byte i of vD is byte (vC's byte i & 31) of vA then vB, big-endian: a two-register tbl
     // of the big-endian bytes.
-    if (name == "vperm") {
+    if (id == op_id::vperm) {
         uses_vec = true;
         vbase();
         const u32 vc = (op >> 6) & 31;
@@ -2808,14 +2810,14 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     }
     // vslo/vsro: vA shifted by whole octets, (vB's byte 15 >> 3) & 15 of them, zeros in: a tbl of the
     // big-endian bytes with indices i + n or i - n (those out of range the zeros).
-    if (base == "vslo" || base == "vsro") {
+    if (bid == op_id::vslo || bid == op_id::vsro) {
         uses_vec = true;
         vbase();
         vld(0, va);
         vld(1, vb);
         a.umov_s3(T2, 1);
         a.ubfm(T2, T2, 3, 6, false);
-        if (base == "vsro") a.neg(T2, T2, false);
+        if (bid == op_id::vsro) a.neg(T2, T2, false);
         a.rev32_16b(0, 0);
         a.mov_imm(T3, 0x0706050403020100ull);
         a.mov_imm(T4, 0x0f0e0d0c0b0a0908ull);
@@ -2829,7 +2831,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         return result::done;
     }
     // stvewx: the word of vS the address names, at the address aligned to 4.
-    if (base == "stvewx") {
+    if (bid == op_id::stvewx) {
         if (!room({ra, rb})) return result::end_before;
         uses_vec = true;
         vbase();
@@ -2852,7 +2854,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     // as stores of 16, 8, 4, 2 and 1 bytes by the count's bits, never a byte outside them (no
     // read-modify-write of another thread's bytes). All in one quadword: the first store faults
     // where any would.
-    if (base == "stvlx" || base == "stvlxl" || base == "stvrx" || base == "stvrxl") {
+    if (bid == op_id::stvlx || bid == op_id::stvlxl || bid == op_id::stvrx || bid == op_id::stvrxl) {
         if (!room({ra, rb})) return result::end_before;
         uses_vec = true;
         vbase();
@@ -2906,7 +2908,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     }
     // vpkswss: words to halfwords with signed saturation, vA's then vB's (element i at lane i ^ 1);
     // VSCR[SAT] where any narrowed value differs from its word.
-    if (base == "vpkswss") {
+    if (bid == op_id::vpkswss) {
         if (!L.vscr) return result::end_before;
         uses_vec = true;
         vbase();
@@ -2932,7 +2934,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     }
     // stvehx: the halfword of vS the address names (element h at lane h ^ 1, as the words lie), at
     // the address aligned to 2.
-    if (name == "stvehx") {
+    if (id == op_id::stvehx) {
         if (!room({ra, rb})) return result::end_before;
         uses_vec = true;
         vbase();
@@ -2954,7 +2956,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     }
     // vupkd3d128 (ppc_vmx.cpp's unpack_d3d), its Direct3D type in IMM's high three bits: D3DCOLOR,
     // NORMSHORT2/4 and FLOAT16_2/4 (the packed 10- and 20-bit formats are the interpreter's).
-    if (name == "vupkd3d128") {
+    if (id == op_id::vupkd3d128) {
         const u32 type = ((op >> 16) & 31) >> 2;
         if (type != 0 && type != 1 && type != 3 && type != 4 && type != 5) return result::end_before;
         uses_vec = true;
@@ -3022,7 +3024,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     // vpkd3d128 (ppc_vmx.cpp's pack_d3d, place_d3d), its Direct3D type in IMM's high three bits,
     // its placement in IMM's low two (pack) and bits 6-7 (shift): D3DCOLOR, NORMSHORT2/4 and
     // FLOAT16_2/4 (the packed 10- and 20-bit formats, and pack 0, are the interpreter's).
-    if (name == "vpkd3d128") {
+    if (id == op_id::vpkd3d128) {
         const u32 imm = (op >> 16) & 31, type = imm >> 2, pack = imm & 3, shift = (op >> 6) & 3;
         if ((type != 0 && type != 1 && type != 3 && type != 4 && type != 5) || pack == 0) return result::end_before;
         uses_vec = true;
@@ -3073,7 +3075,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     }
     // vrfin/vrfiz/vrfip/vrfim (fp1 of nearbyint, trunc, ceil, floor): each input's denormal a zero
     // of its sign; no result is a denormal.
-    if (base == "vrfin" || base == "vrfiz" || base == "vrfip" || base == "vrfim") {
+    if (bid == op_id::vrfin || bid == op_id::vrfiz || bid == op_id::vrfip || bid == op_id::vrfim) {
         uses_vec = true;
         vbase();
         vld(0, vb);
@@ -3096,7 +3098,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     // vmaxfp/vminfp (ppc_vmx.cpp's fmax_vmx, fmin_vmx), in non-Java mode: each input's denormal a
     // zero of its sign; a NaN operand gives that NaN quieted, vA's first; +0 above -0 (the host's
     // fmax and fmin, whose NaN choice differs, for the rest).
-    if (base == "vmaxfp" || base == "vminfp") {
+    if (bid == op_id::vmaxfp || bid == op_id::vminfp) {
         uses_vec = true;
         vbase();
         vld(0, va);
@@ -3112,7 +3114,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
             a.bsl_16b(29, 28, r);
             a.orr_16b(r, 29, 29);
         }
-        if (base == "vmaxfp") a.fmax_4s(2, 0, 1);
+        if (bid == op_id::vmaxfp) a.fmax_4s(2, 0, 1);
         else a.fmin_4s(2, 0, 1);
         // The NaN lanes: vB's quieted where vB is one, then vA's where vA is one.
         a.movi_4s(5, 0x40, 16); // the quiet bit
@@ -3127,7 +3129,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
     }
     // vrlimi128: vB rotated left by z words, the words IMM selects (bit 3 word 0 ... bit 0 word 3)
     // put into vD.
-    if (name == "vrlimi128") {
+    if (id == op_id::vrlimi128) {
         uses_vec = true;
         vbase();
         const u32 mask = (op >> 16) & 15, z = (op >> 6) & 3;
@@ -3148,7 +3150,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, u32 index) {
         return result::done;
     }
     // vsldoi: bytes sh..sh+15 of vA then vB, big-endian: an ext between rev32s.
-    if (base == "vsldoi") {
+    if (bid == op_id::vsldoi) {
         uses_vec = true;
         vbase();
         const u32 sh = (op >> 6) & 15;

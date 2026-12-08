@@ -361,6 +361,7 @@ set(SOURCE_LIST
         "src/system/zxspectrum/zxspectrum_bus.cpp"
         "src/system/zxspectrum/zxspectrum_bus.h"
         "src/component/cpu/ppc/ppc.h"
+        "src/component/cpu/ppc/ppc_op_ids.h"
         "src/component/cpu/ppc/ppc.cpp"
         "src/component/cpu/ppc/ppc_ops.cpp"
         "src/component/cpu/ppc/ppc_fpu.cpp"

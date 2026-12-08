@@ -667,36 +667,36 @@ struct access_kind {
     char shape{}; // 'd' displacement, 'x' indexed
     bool update{};
 };
-bool access_of(std::string_view name, access_kind &k) {
-    struct row { const char *name; u32 size; bool sign, rev, store, ds; char shape; bool update; };
+bool access_of(op_id id, access_kind &k) {
+    struct row { op_id id; u32 size; bool sign, rev, store, ds; char shape; bool update; };
     static constexpr row rows[] = {
-        {"lbz", 1, false, false, false, false, 'd', false}, {"lbzu", 1, false, false, false, false, 'd', true},
-        {"lbzx", 1, false, false, false, false, 'x', false}, {"lbzux", 1, false, false, false, false, 'x', true},
-        {"lhz", 2, false, false, false, false, 'd', false}, {"lhzu", 2, false, false, false, false, 'd', true},
-        {"lhzx", 2, false, false, false, false, 'x', false}, {"lhzux", 2, false, false, false, false, 'x', true},
-        {"lha", 2, true, false, false, false, 'd', false}, {"lhau", 2, true, false, false, false, 'd', true},
-        {"lhax", 2, true, false, false, false, 'x', false}, {"lhaux", 2, true, false, false, false, 'x', true},
-        {"lwz", 4, false, false, false, false, 'd', false}, {"lwzu", 4, false, false, false, false, 'd', true},
-        {"lwzx", 4, false, false, false, false, 'x', false}, {"lwzux", 4, false, false, false, false, 'x', true},
-        {"lwa", 4, true, false, false, true, 'd', false}, {"lwax", 4, true, false, false, false, 'x', false},
-        {"lwaux", 4, true, false, false, false, 'x', true},
-        {"ld", 8, false, false, false, true, 'd', false}, {"ldu", 8, false, false, false, true, 'd', true},
-        {"ldx", 8, false, false, false, false, 'x', false}, {"ldux", 8, false, false, false, false, 'x', true},
-        {"lhbrx", 2, false, true, false, false, 'x', false}, {"lwbrx", 4, false, true, false, false, 'x', false},
-        {"ldbrx", 8, false, true, false, false, 'x', false},
-        {"stb", 1, false, false, true, false, 'd', false}, {"stbu", 1, false, false, true, false, 'd', true},
-        {"stbx", 1, false, false, true, false, 'x', false}, {"stbux", 1, false, false, true, false, 'x', true},
-        {"sth", 2, false, false, true, false, 'd', false}, {"sthu", 2, false, false, true, false, 'd', true},
-        {"sthx", 2, false, false, true, false, 'x', false}, {"sthux", 2, false, false, true, false, 'x', true},
-        {"stw", 4, false, false, true, false, 'd', false}, {"stwu", 4, false, false, true, false, 'd', true},
-        {"stwx", 4, false, false, true, false, 'x', false}, {"stwux", 4, false, false, true, false, 'x', true},
-        {"std", 8, false, false, true, true, 'd', false}, {"stdu", 8, false, false, true, true, 'd', true},
-        {"stdx", 8, false, false, true, false, 'x', false}, {"stdux", 8, false, false, true, false, 'x', true},
-        {"sthbrx", 2, false, true, true, false, 'x', false}, {"stwbrx", 4, false, true, true, false, 'x', false},
-        {"stdbrx", 8, false, true, true, false, 'x', false},
+        {op_id::lbz, 1, false, false, false, false, 'd', false}, {op_id::lbzu, 1, false, false, false, false, 'd', true},
+        {op_id::lbzx, 1, false, false, false, false, 'x', false}, {op_id::lbzux, 1, false, false, false, false, 'x', true},
+        {op_id::lhz, 2, false, false, false, false, 'd', false}, {op_id::lhzu, 2, false, false, false, false, 'd', true},
+        {op_id::lhzx, 2, false, false, false, false, 'x', false}, {op_id::lhzux, 2, false, false, false, false, 'x', true},
+        {op_id::lha, 2, true, false, false, false, 'd', false}, {op_id::lhau, 2, true, false, false, false, 'd', true},
+        {op_id::lhax, 2, true, false, false, false, 'x', false}, {op_id::lhaux, 2, true, false, false, false, 'x', true},
+        {op_id::lwz, 4, false, false, false, false, 'd', false}, {op_id::lwzu, 4, false, false, false, false, 'd', true},
+        {op_id::lwzx, 4, false, false, false, false, 'x', false}, {op_id::lwzux, 4, false, false, false, false, 'x', true},
+        {op_id::lwa, 4, true, false, false, true, 'd', false}, {op_id::lwax, 4, true, false, false, false, 'x', false},
+        {op_id::lwaux, 4, true, false, false, false, 'x', true},
+        {op_id::ld, 8, false, false, false, true, 'd', false}, {op_id::ldu, 8, false, false, false, true, 'd', true},
+        {op_id::ldx, 8, false, false, false, false, 'x', false}, {op_id::ldux, 8, false, false, false, false, 'x', true},
+        {op_id::lhbrx, 2, false, true, false, false, 'x', false}, {op_id::lwbrx, 4, false, true, false, false, 'x', false},
+        {op_id::ldbrx, 8, false, true, false, false, 'x', false},
+        {op_id::stb, 1, false, false, true, false, 'd', false}, {op_id::stbu, 1, false, false, true, false, 'd', true},
+        {op_id::stbx, 1, false, false, true, false, 'x', false}, {op_id::stbux, 1, false, false, true, false, 'x', true},
+        {op_id::sth, 2, false, false, true, false, 'd', false}, {op_id::sthu, 2, false, false, true, false, 'd', true},
+        {op_id::sthx, 2, false, false, true, false, 'x', false}, {op_id::sthux, 2, false, false, true, false, 'x', true},
+        {op_id::stw, 4, false, false, true, false, 'd', false}, {op_id::stwu, 4, false, false, true, false, 'd', true},
+        {op_id::stwx, 4, false, false, true, false, 'x', false}, {op_id::stwux, 4, false, false, true, false, 'x', true},
+        {op_id::std, 8, false, false, true, true, 'd', false}, {op_id::stdu, 8, false, false, true, true, 'd', true},
+        {op_id::stdx, 8, false, false, true, false, 'x', false}, {op_id::stdux, 8, false, false, true, false, 'x', true},
+        {op_id::sthbrx, 2, false, true, true, false, 'x', false}, {op_id::stwbrx, 4, false, true, true, false, 'x', false},
+        {op_id::stdbrx, 8, false, true, true, false, 'x', false},
     };
     for (const row &r : rows)
-        if (name == r.name) {
+        if (id == r.id) {
             k = {r.size, r.sign, r.rev, r.store, r.ds, r.shape, r.update};
             return true;
         }
@@ -779,13 +779,14 @@ template<bool SF> handler pick_bc_modes(u32 bo, u32 kind, bool lk, bool keyed) {
 bool io_capable(u32 op) {
     const op_entry *e = decode(op);
     access_kind k;
-    return e && fault_map::available && access_of(e->name, k);
+    return e && fault_map::available && access_of(e->id, k);
 }
 
 bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keyed = false) {
     const op_entry *e = decode(op);
     if (!e) return false;
     const std::string_view name = e->name;
+    const op_id id = e->id;
     cell &c = out.first;
     const bool rc = f_rc(op);
     const auto r3 = [&](u32 rd, u32 ra, u32 rb) {
@@ -795,7 +796,7 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keye
     };
     const auto next_address = [&](u64 ea) { return sf ? ea : (ea & 0xffffffffull); };
 
-    if (name == "hostcall") {
+    if (id == op_id::hostcall) {
         c.fn = sf ? &h_hostcall<true> : &h_hostcall<false>;
         out.extension.p.jump.target = op;
         out.extension.p.jump.next = static_cast<u32>(cia);
@@ -803,29 +804,29 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keye
         out.terminator = true;
         return true;
     }
-    if (name == "addi" || name == "addis") {
+    if (id == op_id::addi || id == op_id::addis) {
         r3(f_rd(op), f_ra(op), 0);
-        c.p.r.imm = name == "addi" ? f_simm(op) : static_cast<i32>(static_cast<u32>(f_simm(op)) << 16);
-        if (name == "addis" && static_cast<i64>(static_cast<i32>(c.p.r.imm)) != static_cast<i64>(f_simm(op)) * 65536)
+        c.p.r.imm = id == op_id::addi ? f_simm(op) : static_cast<i32>(static_cast<u32>(f_simm(op)) << 16);
+        if (id == op_id::addis && static_cast<i64>(static_cast<i32>(c.p.r.imm)) != static_cast<i64>(f_simm(op)) * 65536)
             return false; // the shifted immediate does not fit 32 bits signed (it always does: -2^31..2^31-2^16)
         c.fn = f_ra(op) ? &h_addi<false> : &h_addi<true>;
         return true;
     }
-    if (name == "mulli") {
+    if (id == op_id::mulli) {
         r3(f_rd(op), f_ra(op), 0);
         c.p.r.imm = f_simm(op);
         c.fn = &h_mulli;
         return true;
     }
-    if (name == "subfic") {
+    if (id == op_id::subfic) {
         r3(f_rd(op), f_ra(op), 0);
         c.p.r.imm = f_simm(op);
         c.fn = sf ? &h_subfic<true> : &h_subfic<false>;
         return true;
     }
-    if (name == "ori" || name == "oris" || name == "xori" || name == "xoris" || name == "andi." || name == "andis.") {
+    if (id == op_id::ori || id == op_id::oris || id == op_id::xori || id == op_id::xoris || id == op_id::andi_rc || id == op_id::andis_rc) {
         r3(f_rd(op), f_ra(op), 0);
-        const bool shifted = name.back() == 's' || name == "andis.";
+        const bool shifted = name.back() == 's' || id == op_id::andis_rc;
         c.p.r.imm = static_cast<i32>(shifted ? f_uimm(op) << 16 : f_uimm(op));
         if (name[0] == 'o') c.fn = &h_logic_imm<op_or, false, false>;
         else if (name[0] == 'x') c.fn = &h_logic_imm<op_xor, false, false>;
@@ -834,28 +835,28 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keye
     }
     {
         handler h = nullptr;
-        if (name == "and") h = PICK_RC_SF(h_logic, op_and);
-        else if (name == "andc") h = PICK_RC_SF(h_logic, op_andc);
-        else if (name == "or") h = PICK_RC_SF(h_logic, op_or);
-        else if (name == "orc") h = PICK_RC_SF(h_logic, op_orc);
-        else if (name == "xor") h = PICK_RC_SF(h_logic, op_xor);
-        else if (name == "nand") h = PICK_RC_SF(h_logic, op_nand);
-        else if (name == "nor") h = PICK_RC_SF(h_logic, op_nor);
-        else if (name == "eqv") h = PICK_RC_SF(h_logic, op_eqv);
-        else if (name == "slw") h = PICK_RC_SF(h_logic, op_slw);
-        else if (name == "srw") h = PICK_RC_SF(h_logic, op_srw);
-        else if (name == "sld") h = PICK_RC_SF(h_logic, op_sld);
-        else if (name == "srd") h = PICK_RC_SF(h_logic, op_srd);
+        if (id == op_id::and_) h = PICK_RC_SF(h_logic, op_and);
+        else if (id == op_id::andc) h = PICK_RC_SF(h_logic, op_andc);
+        else if (id == op_id::or_) h = PICK_RC_SF(h_logic, op_or);
+        else if (id == op_id::orc) h = PICK_RC_SF(h_logic, op_orc);
+        else if (id == op_id::xor_) h = PICK_RC_SF(h_logic, op_xor);
+        else if (id == op_id::nand) h = PICK_RC_SF(h_logic, op_nand);
+        else if (id == op_id::nor) h = PICK_RC_SF(h_logic, op_nor);
+        else if (id == op_id::eqv) h = PICK_RC_SF(h_logic, op_eqv);
+        else if (id == op_id::slw) h = PICK_RC_SF(h_logic, op_slw);
+        else if (id == op_id::srw) h = PICK_RC_SF(h_logic, op_srw);
+        else if (id == op_id::sld) h = PICK_RC_SF(h_logic, op_sld);
+        else if (id == op_id::srd) h = PICK_RC_SF(h_logic, op_srd);
         if (h) {
             r3(f_rd(op), f_ra(op), f_rb(op));
             c.fn = h;
             return true;
         }
-        if (name == "extsb") h = PICK_RC_SF(h_logic1, op_extsb);
-        else if (name == "extsh") h = PICK_RC_SF(h_logic1, op_extsh);
-        else if (name == "extsw") h = PICK_RC_SF(h_logic1, op_extsw);
-        else if (name == "cntlzw") h = PICK_RC_SF(h_logic1, op_cntlzw);
-        else if (name == "cntlzd") h = PICK_RC_SF(h_logic1, op_cntlzd);
+        if (id == op_id::extsb) h = PICK_RC_SF(h_logic1, op_extsb);
+        else if (id == op_id::extsh) h = PICK_RC_SF(h_logic1, op_extsh);
+        else if (id == op_id::extsw) h = PICK_RC_SF(h_logic1, op_extsw);
+        else if (id == op_id::cntlzw) h = PICK_RC_SF(h_logic1, op_cntlzw);
+        else if (id == op_id::cntlzd) h = PICK_RC_SF(h_logic1, op_cntlzd);
         if (h) {
             r3(f_rd(op), f_ra(op), 0);
             c.fn = h;
@@ -863,25 +864,25 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keye
         }
         // XO forms, only without OE (OE sets OV and SO: the interpreter's).
         if (!f_oe(op)) {
-            if (name == "add") h = PICK_RC_SF(h_xo, op_add);
-            else if (name == "subf") h = PICK_RC_SF(h_xo, op_subf);
-            else if (name == "mullw") h = PICK_RC_SF(h_xo, op_mullw);
-            else if (name == "mulld") h = PICK_RC_SF(h_xo, op_mulld);
-            else if (name == "neg") h = PICK_RC_SF(h_neg);
+            if (id == op_id::add) h = PICK_RC_SF(h_xo, op_add);
+            else if (id == op_id::subf) h = PICK_RC_SF(h_xo, op_subf);
+            else if (id == op_id::mullw) h = PICK_RC_SF(h_xo, op_mullw);
+            else if (id == op_id::mulld) h = PICK_RC_SF(h_xo, op_mulld);
+            else if (id == op_id::neg) h = PICK_RC_SF(h_neg);
         }
-        if (name == "mulhdu") h = PICK_RC_SF(h_xo, op_mulhdu);
+        if (id == op_id::mulhdu) h = PICK_RC_SF(h_xo, op_mulhdu);
         if (h) {
             r3(f_rd(op), f_ra(op), f_rb(op));
             c.fn = h;
             return true;
         }
     }
-    if (name == "srawi") {
+    if (id == op_id::srawi) {
         r3(f_rd(op), f_ra(op), (op >> 11) & 31);
         c.fn = PICK_RC_SF(h_srawi);
         return true;
     }
-    if (name == "rlwinm" || name == "rlwnm" || name == "rlwimi") {
+    if (id == op_id::rlwinm || id == op_id::rlwnm || id == op_id::rlwimi) {
         const u32 mb = (op >> 6) & 31, me = (op >> 1) & 31;
         const u64 mask = mask64(mb + 32, me + 32);
         const bool wrap = (mask >> 32) != 0;
@@ -893,20 +894,20 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keye
 #define PICK_ROT(T)                                                                                         \
     (wrap ? (rc ? (sf ? &T<true, true, true> : &T<true, false, true>) : (sf ? &T<false, true, true> : &T<false, false, true>)) \
           : (rc ? (sf ? &T<true, true, false> : &T<true, false, false>) : (sf ? &T<false, true, false> : &T<false, false, false>)))
-        c.fn = name == "rlwinm" ? PICK_ROT(h_rlwinm) : name == "rlwnm" ? PICK_ROT(h_rlwnm) : PICK_ROT(h_rlwimi);
+        c.fn = id == op_id::rlwinm ? PICK_ROT(h_rlwinm) : id == op_id::rlwnm ? PICK_ROT(h_rlwnm) : PICK_ROT(h_rlwimi);
 #undef PICK_ROT
         return true;
     }
-    if (name == "rldicl" || name == "rldicr" || name == "rldic" || name == "rldimi" || name == "rldcl" || name == "rldcr") {
+    if (id == op_id::rldicl || id == op_id::rldicr || id == op_id::rldic || id == op_id::rldimi || id == op_id::rldcl || id == op_id::rldcr) {
         const u32 sh = ((op >> 11) & 31) | ((op & 2) << 4);
         const u32 mb = ((op >> 6) & 31) | (op & 0x20);
         u64 mask;
         bool insert = false, by_rb = false;
-        if (name == "rldicl") mask = mask64(mb, 63);
-        else if (name == "rldicr") mask = mask64(0, mb);
-        else if (name == "rldic") mask = mask64(mb, 63 - sh);
-        else if (name == "rldimi") mask = mask64(mb, 63 - sh), insert = true;
-        else if (name == "rldcl") mask = mask64(mb, 63), by_rb = true;
+        if (id == op_id::rldicl) mask = mask64(mb, 63);
+        else if (id == op_id::rldicr) mask = mask64(0, mb);
+        else if (id == op_id::rldic) mask = mask64(mb, 63 - sh);
+        else if (id == op_id::rldimi) mask = mask64(mb, 63 - sh), insert = true;
+        else if (id == op_id::rldcl) mask = mask64(mb, 63), by_rb = true;
         else mask = mask64(0, mb), by_rb = true;
         c.p.m.rs = static_cast<u8>(f_rd(op));
         c.p.m.ra = static_cast<u8>(f_ra(op));
@@ -919,33 +920,33 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keye
 #undef PICK_RLD
         return true;
     }
-    if (name == "cmpi" || name == "cmpli" || name == "cmp" || name == "cmpl") {
+    if (id == op_id::cmpi || id == op_id::cmpli || id == op_id::cmp || id == op_id::cmpl) {
         const bool l = (op >> 21) & 1;
         r3(0, f_ra(op), f_rb(op));
         c.p.r.crf = static_cast<u8>(f_crf(op));
-        if (name == "cmpi") c.p.r.imm = f_simm(op), c.fn = l ? &h_cmp<true, true> : &h_cmp<false, true>;
-        else if (name == "cmp") c.fn = l ? &h_cmp<true, false> : &h_cmp<false, false>;
-        else if (name == "cmpli") c.p.r.imm = static_cast<i32>(f_uimm(op)), c.fn = l ? &h_cmpl<true, true> : &h_cmpl<false, true>;
+        if (id == op_id::cmpi) c.p.r.imm = f_simm(op), c.fn = l ? &h_cmp<true, true> : &h_cmp<false, true>;
+        else if (id == op_id::cmp) c.fn = l ? &h_cmp<true, false> : &h_cmp<false, false>;
+        else if (id == op_id::cmpli) c.p.r.imm = static_cast<i32>(f_uimm(op)), c.fn = l ? &h_cmpl<true, true> : &h_cmpl<false, true>;
         else c.fn = l ? &h_cmpl<true, false> : &h_cmpl<false, false>;
         return true;
     }
     const u32 spr = ((op >> 16) & 31) | (((op >> 11) & 31) << 5);
-    if (name == "mftb" && (spr == 268 || spr == 269)) {
+    if (id == op_id::mftb && (spr == 268 || spr == 269)) {
         r3(f_rd(op), 0, 0);
         c.fn = spr == 269 ? &h_mftb<true> : &h_mftb<false>;
         return true;
     }
-    if ((name == "mfspr" || name == "mtspr") && (spr == 8 || spr == 9)) {
+    if ((id == op_id::mfspr || id == op_id::mtspr) && (spr == 8 || spr == 9)) {
         r3(f_rd(op), 0, 0);
-        c.fn = name == "mfspr" ? (spr == 8 ? &h_mflr : &h_mfctr) : (spr == 8 ? &h_mtlr : &h_mtctr);
+        c.fn = id == op_id::mfspr ? (spr == 8 ? &h_mflr : &h_mfctr) : (spr == 8 ? &h_mtlr : &h_mtctr);
         return true;
     }
-    if (name == "mfcr") {
+    if (id == op_id::mfcr) {
         r3(f_rd(op), 0, 0);
         c.fn = &h_mfcr;
         return true;
     }
-    if (name == "mtcrf") {
+    if (id == op_id::mtcrf) {
         r3(f_rd(op), 0, 0);
         const u32 fxm = (op >> 12) & 0xff;
         u32 mask = 0;
@@ -955,14 +956,14 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keye
         c.fn = &h_mtcrf;
         return true;
     }
-    if (name == "sync" || name == "eieio") {
+    if (id == op_id::sync || id == op_id::eieio) {
         c.fn = &h_sync;
         return true;
     }
-    if (name == "mfspr" || name == "mtspr") {
+    if (id == op_id::mfspr || id == op_id::mtspr) {
         // Storage SPRs (core::read_spr, write_spr). Not: those whose writes have effects (TLB_Index
         // 947 selects, TLB_VPN 948 commits) or are reported (946, 950, 951, HIDs, LPCR...), DEC, XER.
-        const bool write = name == "mtspr";
+        const bool write = id == op_id::mtspr;
         handler h = nullptr;
         i32 index = 0;
         switch (spr) {
@@ -995,7 +996,7 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keye
             return true;
         }
     }
-    if (access_kind k; fault_map::available && access_of(name, k)) {
+    if (access_kind k; fault_map::available && access_of(id, k)) {
         // The interpreter's forms exactly: the update forms add to rA itself (no rA|0), and write
         // rA after rD.
         const bool zero = !k.update && f_ra(op) == 0;
@@ -1039,14 +1040,14 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keye
         return h != nullptr;
     }
     // Branches end the block.
-    if (name == "b" || name == "bc" || name == "bclr" || name == "bcctr") {
+    if (id == op_id::b || id == op_id::bc || id == op_id::bclr || id == op_id::bcctr) {
         const bool lk = op & 1, aa = op & 2;
         const u64 next = next_address(cia + 4);
         u64 target = 0;
-        if (name == "b") {
+        if (id == op_id::b) {
             const u64 li = static_cast<u64>(static_cast<i64>(static_cast<i32>((op & 0x03fffffc) << 6) >> 6));
             target = next_address(aa ? li : cia + li);
-        } else if (name == "bc") {
+        } else if (id == op_id::bc) {
             const u64 bd = static_cast<u64>(static_cast<i64>(static_cast<i16>(op & 0xfffc)));
             target = next_address(aa ? bd : cia + bd);
         }
@@ -1061,16 +1062,16 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keye
         out.link_init[0] = link_init(target);
         out.link_init[1] = link_init(next);
         c.p.bc.absolute = aa;
-        if (name == "b") {
+        if (id == op_id::b) {
             c.fn = keyed ? (lk ? &h_b<true, true> : &h_b<false, true>) : (lk ? &h_b<true, false> : &h_b<false, false>);
             out.links = 1;
             return true;
         }
-        if (name == "bc") out.links = 2;
+        if (id == op_id::bc) out.links = 2;
         const u32 bo = (op >> 21) & 31, bi = (op >> 16) & 31;
         c.p.bc.field = static_cast<u8>(bi >> 2);
         c.p.bc.bit_shift = static_cast<u8>(3 - (bi & 3));
-        const u32 kind = name == "bc" ? 0 : name == "bclr" ? 1 : 2;
+        const u32 kind = id == op_id::bc ? 0 : id == op_id::bclr ? 1 : 2;
         // bcctr that decrements CTR is an invalid form: the interpreter's.
         if (kind == 2 && !(bo & 4)) return false;
         c.fn = sf ? pick_bc_modes<true>(bo, kind, lk, keyed) : pick_bc_modes<false>(bo, kind, lk, false);

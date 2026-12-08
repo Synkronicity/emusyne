@@ -7,6 +7,7 @@
 #include <cstddef>
 
 #include "helpers/int.h"
+#include "ppc_op_ids.h"
 
 // A 64-bit PowerPC core: Book I's user instruction set and the parts of Book III the Xbox 360's
 // Xenon boot chain uses. Named for the architecture, not the chip, so a 32-bit Gekko/Espresso core
@@ -108,6 +109,9 @@ struct op_entry {
     const char *name{};
     form fmt{};
     exec_fn exec{};
+    // Its id (ppc_op_ids.h, generated from the tables by tools/ppc_op_ids.py): what the cached
+    // interpreter and the JIT switch on; the name is for text.
+    op_id id{};
 };
 
 // The opcode's entry, or nullptr where the table has none.
