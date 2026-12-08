@@ -13230,9 +13230,13 @@ static bool gui_system_chosen(jsm::systems system, const AppSettings &settings)
 // Emusyne still starts (its saves, settings and library need none); such a machine says why as it is loaded.
 bool imgui_emusyne_app::machine_can_run(jsm::systems system)
 {
-    const bool resident = jsm::pc_system(system) || system == jsm::systems::XBOX ||
-        ((system == jsm::systems::DREAMCAST || system == jsm::systems::XBOX360) && el1::dreamcast_resident());
-    if (!resident || resident_ready || legacy_requested) return true;
+    // A build whose host runs these machines in a VM (WHP, KVM, HVF) needs the VM for them, with no fallback.
+    // Android's process host runs them in the app itself; a Windows build without WHP support runs no x86 machine.
+    const bool x86 = jsm::pc_system(system) || system == jsm::systems::XBOX;
+    const bool needs_vm = el1::default_resident() &&
+        (x86 || ((system == jsm::systems::DREAMCAST || system == jsm::systems::XBOX360) && el1::dreamcast_resident()));
+    const bool cannot_run = x86 && el1::x86_machines_cannot_run();
+    if ((!needs_vm || resident_ready || legacy_requested) && !cannot_run) return true;
     std::fprintf(stderr, "[emusyne] %s cannot run: %s\n", AppSettings::sys_to_label(system), el1::unavailable_reason);
     load_error_title = std::string(AppSettings::sys_to_label(system)) + " cannot run on this PC yet.";
     load_error_message = el1::unavailable_reason;
