@@ -72,11 +72,14 @@ void core::update_usb_irq(u8 unit) {
     lpc.set_device_irq(unit ? irq_source::usb1 : irq_source::usb0, usb[unit].irq());
 }
 
-// The bus time of a CPU access to a device: hardware's CPU waits out each read's round trip, so a
-// loop polling a register runs at the bus's rate, not the host's. The legacy PIT, port 61h and RTC
-// take eight ISA clocks (960 ns) a byte, read or written; an IDE taskfile or status read one
-// programmed register cycle plus PCI overhead (250 ns), a data read 150 ns; any other device read
-// one PCI read, 300 ns. Other writes post.
+// The bus time of a CPU access to a device, in every timing mode: hardware's CPU waits out each read's round trip,
+// so a loop polling a register runs at the bus's rate, not the host's or the recompiler's. The legacy PIT, port 61h
+// and RTC take eight ISA clocks (960 ns) a byte, read or written; an IDE taskfile or status read one programmed
+// register cycle plus PCI overhead (250 ns), a data read 150 ns; a read of the MCPX's ACPI block (its LPC bridge
+// function's power management registers, the PM timer among them) about a microsecond, as on the PC chipsets of its
+// time; any other device read one PCI read, 300 ns. Other writes post. These are estimates until measured on the
+// console. A game that times a short wait by reading the PM timer back to back counts on them: 4x4 EVO 2 keeps whole
+// units of 0.35 ticks of 3.375 MHz per read and needs three ticks between reads.
 static u32 io_access_ns(u16 port, u8 width, bool write) {
     const u32 end = u32{port} + width;
     const auto overlap = [&](u32 first, u32 last) {
@@ -351,18 +354,11 @@ bool core::ide_decodes(u16 port) const {
     return (ide_pci.command & 1) && (ide_pci.channels & 2) && ((port >= 0x1f0 && port <= 0x1f7) || port == 0x3f6);
 }
 
-// A read of the MCPX's ACPI block (the PM timer among it) crosses the LPC bridge: about a microsecond, as on the
-// PC chipsets of its time (an estimate until it is measured on the console). It passes in every timing mode: a game
-// that times a short wait by reading the PM timer back to back counts on it (4x4 EVO 2 keeps whole units of 0.35
-// ticks of 3.375 MHz per read, and needs three ticks between reads).
 static constexpr u32 acpi_read_ns = 1000;
 
 u32 core::read_io(u16 port, u8 width) {
     const jsm::stall::scope timed("io read", port);
-    if (pm_decodes(port, width)) {
-        if (dynamic.enabled) access_wait(acpi_read_ns);
-        else cpu.charge_bus_wait((u64{acpi_read_ns} * cpu_tick_hz + 999'999'999) / 1'000'000'000);
-    } else access_wait(io_access_ns(port, width, false));
+    access_wait(pm_decodes(port, width) ? acpi_read_ns : io_access_ns(port, width, false));
     u32 value = 0xffffffff, aci_offset;
     diagnostics.access_trace(0x20000000 | port, 0, width, false, cpu.regs.EIP);
     if (port == 0x20 || port == 0x21 || port == 0xa0 || port == 0xa1 || port == 0x4d0 || port == 0x4d1) {

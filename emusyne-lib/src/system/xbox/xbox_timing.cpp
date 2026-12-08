@@ -431,10 +431,12 @@ u64 core::serve_in_place() {
     return 0;
 }
 
+// A device access's bus time (xbox_bus.cpp: io_access_ns), charged to the CPU in every timing mode; a dynamic slice
+// also waits it out against the host.
 void core::access_wait(u32 ns) {
-    if (!dynamic.enabled || !dynamic.slice_active || !ns) return;
+    if (!ns) return;
     cpu.charge_bus_wait((u64{ns} * cpu_tick_hz + 999'999'999) / 1'000'000'000);
-    DYNAMIC::wait_board(dynamic.clock, dynamic.host, ns);
+    if (dynamic.enabled && dynamic.slice_active) DYNAMIC::wait_board(dynamic.clock, dynamic.host, ns);
 }
 
 void core::dynamic_host_work(u64 began) {
