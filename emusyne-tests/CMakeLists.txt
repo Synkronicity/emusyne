@@ -406,6 +406,10 @@ if(_tests_xbox360)
     if(BUILD_TESTING)
         add_test(NAME ppc-xenia COMMAND ppc-xenia-tests)
         set_tests_properties(ppc-xenia PROPERTIES LABELS "cpu;offline" TIMEOUT 300 SKIP_RETURN_CODE 77)
+        # The same vectors with the direct JIT tier's native code, against the interpreter (--jit:
+        # AArch64 hosts; elsewhere it skips).
+        add_test(NAME ppc-xenia-jit COMMAND ppc-xenia-tests --jit)
+        set_tests_properties(ppc-xenia-jit PROPERTIES LABELS "cpu;offline" TIMEOUT 300 SKIP_RETURN_CODE 77)
     endif()
     # The hypervisors' SHA-1 run natively: SHA-1 itself, and with hypervisor images (X360_HV_IMAGES)
     # their own update and transform on the interpreter against the native ones and the cycle model.
