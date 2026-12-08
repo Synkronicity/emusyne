@@ -16,6 +16,9 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
+#include <array>
+#include <unordered_map>
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
@@ -516,6 +519,30 @@ PPC_CI_CC void h_mfctr(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->regs.ctr; CI_NEXT; 
 PPC_CI_CC void h_mtlr(CI_ARGS) { cpu->regs.lr = gpr(cpu, c->p.r.rd); CI_NEXT; }
 PPC_CI_CC void h_mtctr(CI_ARGS) { cpu->regs.ctr = gpr(cpu, c->p.r.rd); CI_NEXT; }
 PPC_CI_CC void h_mfcr(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->regs.cr_value(); CI_NEXT; }
+// mtcrf (and mtocrf): the fields FXM names, its mask in imm.
+PPC_CI_CC void h_mtcrf(CI_ARGS) {
+    const u32 mask = static_cast<u32>(c->p.r.imm);
+    cpu->regs.set_cr_value((cpu->regs.cr_value() & ~mask) | (static_cast<u32>(gpr(cpu, c->p.r.rd)) & mask));
+    CI_NEXT;
+}
+// SPRs that are only storage (core::read_spr and write_spr do no more than move the field): a
+// thread's own, or (read only) the core pair's shared. The hypervisor's vectors move these at every
+// interrupt and call; each had left the CI for the interpreter.
+template<u64 regs_t::*F> PPC_CI_CC void h_mfspr_own(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->regs.*F; CI_NEXT; }
+template<u64 regs_t::*F> PPC_CI_CC void h_mtspr_own(CI_ARGS) { cpu->regs.*F = gpr(cpu, c->p.r.rd); CI_NEXT; }
+PPC_CI_CC void h_mfsprg(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->regs.sprg[c->p.r.imm]; CI_NEXT; }
+PPC_CI_CC void h_mtsprg(CI_ARGS) { cpu->regs.sprg[c->p.r.imm] = gpr(cpu, c->p.r.rd); CI_NEXT; }
+PPC_CI_CC void h_mfhsprg(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->regs.hsprg[c->p.r.imm]; CI_NEXT; }
+PPC_CI_CC void h_mthsprg(CI_ARGS) { cpu->regs.hsprg[c->p.r.imm] = gpr(cpu, c->p.r.rd); CI_NEXT; }
+PPC_CI_CC void h_mftlba(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->regs.tlb_access[c->p.r.imm]; CI_NEXT; }
+PPC_CI_CC void h_mttlba(CI_ARGS) { cpu->regs.tlb_access[c->p.r.imm] = gpr(cpu, c->p.r.rd); CI_NEXT; }
+PPC_CI_CC void h_mfhid(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->shared->hid[c->p.r.imm]; CI_NEXT; }
+template<u64 core_shared::*F> PPC_CI_CC void h_mfspr_shared(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->shared->*F; CI_NEXT; }
+// sync (lwsync, ptesync), eieio: a host fence, as the interpreter's op_sync.
+PPC_CI_CC void h_sync(CI_ARGS) {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    CI_NEXT;
+}
 
 // ---- Branches: the block's last instruction; the extension cell holds the target and the next ----
 
@@ -917,6 +944,56 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keye
         r3(f_rd(op), 0, 0);
         c.fn = &h_mfcr;
         return true;
+    }
+    if (name == "mtcrf") {
+        r3(f_rd(op), 0, 0);
+        const u32 fxm = (op >> 12) & 0xff;
+        u32 mask = 0;
+        for (u32 f = 0; f < 8; ++f)
+            if (fxm & (0x80u >> f)) mask |= 0xf0000000u >> (f * 4);
+        c.p.r.imm = static_cast<i32>(mask);
+        c.fn = &h_mtcrf;
+        return true;
+    }
+    if (name == "sync" || name == "eieio") {
+        c.fn = &h_sync;
+        return true;
+    }
+    if (name == "mfspr" || name == "mtspr") {
+        // Storage SPRs (core::read_spr, write_spr). Not: those whose writes have effects (TLB_Index
+        // 947 selects, TLB_VPN 948 commits) or are reported (946, 950, 951, HIDs, LPCR...), DEC, XER.
+        const bool write = name == "mtspr";
+        handler h = nullptr;
+        i32 index = 0;
+        switch (spr) {
+            case 18: h = write ? &h_mtspr_own<&regs_t::dsisr> : &h_mfspr_own<&regs_t::dsisr>; break;
+            case 19: h = write ? &h_mtspr_own<&regs_t::dar> : &h_mfspr_own<&regs_t::dar>; break;
+            case 26: h = write ? &h_mtspr_own<&regs_t::srr0> : &h_mfspr_own<&regs_t::srr0>; break;
+            case 27: h = write ? &h_mtspr_own<&regs_t::srr1> : &h_mfspr_own<&regs_t::srr1>; break;
+            case 314: h = write ? &h_mtspr_own<&regs_t::hsrr0> : &h_mfspr_own<&regs_t::hsrr0>; break;
+            case 315: h = write ? &h_mtspr_own<&regs_t::hsrr1> : &h_mfspr_own<&regs_t::hsrr1>; break;
+            case 272: case 273: case 274: case 275: index = static_cast<i32>(spr - 272), h = write ? &h_mtsprg : &h_mfsprg; break;
+            case 304: case 305: index = static_cast<i32>(spr - 304), h = write ? &h_mthsprg : &h_mfhsprg; break;
+            case 946: case 947: case 948: case 949: case 950: case 951:
+                index = static_cast<i32>(spr - 946);
+                h = !write ? &h_mftlba : spr == 949 ? &h_mttlba : nullptr;
+                break;
+            case 1008: case 1009: case 1012: case 1017:
+                index = spr == 1008 ? 0 : spr == 1009 ? 1 : spr == 1012 ? 4 : 6;
+                h = write ? nullptr : &h_mfhid;
+                break;
+            case 318: h = write ? nullptr : &h_mfspr_shared<&core_shared::lpcr>; break;
+            case 319: h = write ? nullptr : &h_mfspr_shared<&core_shared::lpidr>; break;
+            case 921: h = write ? nullptr : &h_mfspr_shared<&core_shared::tscr>; break;
+            case 922: h = write ? nullptr : &h_mfspr_shared<&core_shared::ttr>; break;
+            default: break;
+        }
+        if (h) {
+            r3(f_rd(op), 0, 0);
+            c.p.r.imm = index;
+            c.fn = h;
+            return true;
+        }
     }
     if (access_kind k; fault_map::available && access_of(name, k)) {
         // The interpreter's forms exactly: the update forms add to rA itself (no rA|0), and write
@@ -1948,6 +2025,7 @@ u64 engine::run(core &c, u64 budget) {
             // (else the next slice starts with it).
             case exit_kind::interp:
                 ++stats.interp_exits;
+                if (exit_census) note_exit(c.regs.pc);
                 if (rs.budget > 0 && !step(c, rs)) return budget - static_cast<u64>(rs.budget);
                 break;
             case exit_kind::pc64:
@@ -2246,6 +2324,34 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     ++stats.native_slow;
     lock.unlock();
     PPC_CI_LONGJMP(active->jump);
+}
+
+// XBOX360_EXIT_CENSUS=1: every 16th exit to the interpreter's address, in a ring of the last 64K
+// (any thread's; a lost race costs a sample).
+namespace {
+constexpr size_t EXIT_RING = 1u << 16;
+std::array<std::atomic<u64>, EXIT_RING> exit_ring{};
+std::atomic<u64> exit_count{};
+} // namespace
+
+void engine::note_exit(u64 pc) {
+    const u64 n = exit_count.fetch_add(1, std::memory_order_relaxed);
+    if (n & 15) return;
+    exit_ring[(n >> 4) & (EXIT_RING - 1)].store(pc | 1, std::memory_order_relaxed);
+}
+
+void engine::print_exit_census() const {
+    std::unordered_map<u64, u64> by_pc;
+    u64 total = 0;
+    for (const auto &e : exit_ring)
+        if (const u64 v = e.load(std::memory_order_relaxed)) ++by_pc[v & ~1ull], ++total;
+    std::vector<std::pair<u64, u64>> top(by_pc.begin(), by_pc.end());
+    std::sort(top.begin(), top.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+    std::fprintf(stderr, "[ppc ci] exits to the interpreter by address (XBOX360_EXIT_CENSUS, %llu samples of the last):",
+                 static_cast<unsigned long long>(total));
+    for (size_t i = 0; i < top.size() && i < 40; ++i)
+        std::fprintf(stderr, "%s %08llx %.1f%%", i % 8 ? "" : "\n  ", static_cast<unsigned long long>(top[i].first), 100.0 * top[i].second / std::max<u64>(1, total));
+    std::fprintf(stderr, "\n");
 }
 
 void engine::print_stats() const {

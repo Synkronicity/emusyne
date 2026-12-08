@@ -415,6 +415,7 @@ void core::reset() {
     ci.jit = test_env("XBOX360_NO_JIT") == nullptr && !ci.verify;
     // XBOX360_JIT_CENSUS=1: native code counts what it runs (printed with the CI's counters).
     ci.census = test_env("XBOX360_JIT_CENSUS") != nullptr;
+    ci.exit_census = test_env("XBOX360_EXIT_CENSUS") != nullptr;
     // XBOX360_GUEST_PROFILE: blocks keep PPC::core::profile_pc (from the start: native code is
     // built with the stores or without).
     ci.profile = test_env("XBOX360_GUEST_PROFILE") != nullptr;
@@ -2648,6 +2649,7 @@ void core::profile_end() {
                          d(0), d(1), d(11), d(10), d(12), d(2), d(3), d(4), d(9), ci.spec_ea_count.load(std::memory_order_relaxed));
             std::fprintf(stderr, "[xbox360 profile] the JIT a second: %.0f compiled, %.0f queued, %.0f stale, %.0f native faults mapping a page\n",
                          d(5), d(6), d(7), d(8));
+            if (ci.exit_census) ci.print_exit_census();
             const auto l = PPC::host_mmu::counters();
             const std::array<u64, 7> lnow = {l.faults, l.read_maps, l.write_maps, l.evictions, l.publishes, l.dispatch_faults, l.code_invalidates};
             const auto e = [&](size_t i) { return static_cast<double>(lnow[i] - profile_layer[i]) / secs; };

@@ -222,6 +222,10 @@ struct engine {
     void invalidate_page(u32 physical_page);
     void invalidate_all();
     void print_stats() const;
+    // XBOX360_EXIT_CENSUS: where native code and the CI's chains leave for the interpreter.
+    bool exit_census{};
+    static void note_exit(u64 pc);
+    void print_exit_census() const;
     // What an empty aperture slot holds: the miss record's P.
     static void *miss_p();
     // A fault in the data window, from the host memory layer: linear and the direction (outside:
