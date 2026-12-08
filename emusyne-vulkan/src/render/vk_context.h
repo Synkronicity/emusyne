@@ -42,6 +42,10 @@ struct vk_context {
     // Anisotropic filtering (VkSamplerCreateInfo::anisotropyEnable), up to props.limits.maxSamplerAnisotropy.
     bool sampler_anisotropy{};
     bool texture_compression_bc{};
+    // A fragment shader run for each sample (gl_SampleID), and one that writes its stencil
+    // (VK_EXT_shader_stencil_export): the Xenos renderer's MSAA EDRAM copies.
+    bool sample_rate_shading{};
+    bool stencil_export{};
     bool frag_shader_interlock{};
     // VK_KHR_fragment_shader_barycentric: a fragment reads each of its primitive's vertices' values.
     bool fragment_barycentric{};

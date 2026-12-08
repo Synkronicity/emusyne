@@ -284,6 +284,15 @@ bool core::handle(const message &m, char *why, size_t why_size) {
             report_unmodelled("xbox360 SMC", "command 9Ah (the 17559 kernel's; no source, no reply asked): kept, no "
                                              "effect (bytes 1-3)", static_cast<u32>(m[1]) << 16 | m[2] << 8 | m[3]);
             return true;
+        case 0x9d:
+            // Seen once (2026-12-08), from thread 0 in the 17559 kernel's sender (0x80067F38) during
+            // BioShock Infinite's opening film, right after a 12h query: 9D 00 00 00 1E C0 00 00 05 82
+            // 2B C1 F8. Other runs sent the 12h there without it (a race). No source names it, and
+            // whether its sender waits for a reply is not known: kept, no reply, no effect.
+            report_unmodelled("xbox360 SMC", "command 9Dh (no source; seen from the 17559 kernel's sender in BioShock Infinite's "
+                                             "opening): kept, no reply (a waiting sender would time out), no effect (bytes 1-4)",
+                              static_cast<u32>(m[1]) << 24 | m[2] << 16 | m[3] << 8 | m[4]);
+            return true;
         case 0x90: {
             // New in the 17559 kernel: its first, 90 81 (0x80069E20, between POST 78h and 79h, before
             // XAM loads; skipped where XboxHardwareInfo's flags have bit 3), asks a reply and reads

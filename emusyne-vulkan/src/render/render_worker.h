@@ -9,6 +9,9 @@
 #include <thread>
 #include <utility>
 #include <pthread.h>
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
 
 #include "helpers/int.h"
 #include "helpers/render_census.h"
@@ -63,6 +66,9 @@ void render_worker<Renderer>::launch(const char *name) {
     thread = std::thread([this, name] {
 #if defined(__APPLE__)
         pthread_setname_np(name);
+        // The machine's threads wait on its jobs (a Xenos CP's settles): the performance cores'
+        // class, as theirs (a default-class thread may be put on an efficiency core).
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #elif !defined(_WIN32) // no pthreads on Windows
         pthread_setname_np(pthread_self(), name);
 #endif

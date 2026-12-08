@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "ata.h"
+#include "helpers/report_unmodelled.h"
 
 namespace ATA {
 
@@ -308,6 +309,7 @@ void core::write_reg(u8 idx, u8 val) {
                         set_irq();
                         return;
                     default:
+                        report_unmodelled("ATA", "a packet device's ATA command not modelled: aborted (ABRT)", val);
                         status = 0x51; error = 0x04; set_irq();
                         return;
                 }
@@ -390,6 +392,7 @@ void core::write_reg(u8 idx, u8 val) {
                     status = 0x50; set_irq();
                     return;
                 default:
+                    report_unmodelled("ATA", "a disk command not modelled: aborted (ABRT)", val);
                     status = 0x51; error = 0x04; set_irq(); // ABRT unsupported command
                     return;
             }

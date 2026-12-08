@@ -3,8 +3,10 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdio>
+#include <deque>
 
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 #include "helpers/int.h"
@@ -56,6 +58,10 @@ struct core {
     // The counter's ticks in the renderer's hooks (handing a batch over, waiting for one, a write
     // after it): host calls at EL1.
     std::atomic<u64> renderer_ticks{0};
+    // XBOX360_WAIT_REASONS=1: the waits' reasons (hex numbers blanked) counted with their time;
+    // printed and cleared by print_wait_reasons (the profile's end).
+    static void print_wait_reasons(double seconds);
+    static void clear_wait_reasons();
     // By hook: 0 settle (a wait), 1 flush (a resolve's batch handed over), 2 write_later.
     std::array<std::atomic<u64>, 3> renderer_calls{}, renderer_call_ticks{};
     [[nodiscard]] const texture_index &texture_counts() const { return textures; }
@@ -125,8 +131,8 @@ private:
     // XBOX360_RESOLVE_TRACE set: each resolve printed (its rectangle, window offset, destination,
     // and the draws captured and skipped by the bins since the one before); =2 each draw too (its
     // depth and mode registers, scissor, bins, and whether it was skipped or had no effect).
-    bool resolve_trace{}, draw_trace{};
 public:
+    bool resolve_trace{}, draw_trace{};
     // XBOX360_GPU_TRACE_FRAMES=from,to: the traces only while the machine's frame is in that range
     // (the machine sets it each frame); on throughout without it.
     std::atomic<bool> tracing{true};
@@ -139,18 +145,34 @@ public:
     std::atomic<bool> async_resolves{false};
 private:
     std::vector<pending_surface> pending;
+    // Resolves counted (render_command::serial).
+    u64 resolve_serial{};
+    // The renderer's count of retired resolves as last read (render_command::retired_seen), and the
+    // regions of GPU-kept destinations counted (pending_surface::region).
+    u64 retired_seen{};
+    u32 region_count{};
     // The renderer's textures as counted here (texture_index): what a draw need not copy.
     texture_index textures;
     u64 pending_job{};
     bool jobs_unsettled{};
     // Waits for every job handed over (their stores in RAM): false with `why` where one failed.
     bool settle_pending(const char *reason, char *why, size_t why_size);
+
     // Real time: the batch being recorded holds resolves not handed over yet (flush_batch hands it).
     bool batch_resolves{};
     u32 resolves_held{};
-    // The words handed to the renderer to write (write_later) since the last wait, by RAM address.
-    std::vector<u32> deferred_writes;
+    // The words handed to the renderer to write (write_later) since the last wait: each RAM
+    // address's last word as RAM will hold it (the endian swap applied). Past DEFERRED_LIMIT any
+    // poll waits.
+    std::unordered_map<u32, u32> deferred_writes;
     bool deferred_overflow{};
+    static constexpr size_t DEFERRED_LIMIT = 4096;
+    // Memory polls passed on a value the renderer will write (WAIT_REG_MEM, COND_WRITE).
+    u64 polls_assumed{};
+    // INTERRUPT packets raised once the renderer has done the work before them (renderer.finished):
+    // each with that job's number. raise_late raises those whose job has finished, in order.
+    std::deque<std::pair<u64, u32>> late_interrupts;
+    bool raise_late(char *why, size_t why_size);
     bool flush_batch();
     u32 draws_since{}, skipped_since{};
     bool waiting{};

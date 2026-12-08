@@ -167,6 +167,9 @@ struct counters {
     u64 back_edge_events{};
     // Device cells specialized (jit::io_spec), and the times a translation change forgot them all.
     u64 io_specs_made{}, io_specs_forgotten{};
+    // The blocks those forgettings invalidated, and the pages invalidated because a trace ran
+    // through a page that changed (invalidate_page's cover).
+    u64 io_specs_blocks{}, cover_pages{};
     // Free running's kicks: those that moved native code to the exit context, those that armed a
     // chain's pages (the vCPU stopped outside native code), and the time disarming took after (the
     // counter's ticks).
@@ -278,8 +281,10 @@ struct engine {
         }
         if (hit) specs_stale.store(true, std::memory_order_release);
     }
-    // The specialized cells' effective addresses' pages (up to 16; past that, every change counts).
-    std::array<std::atomic<u64>, 16> spec_eas{};
+    // A change the machine found reaches a specialized cell's page (its own, finer test).
+    void io_specs_hit() { specs_stale.store(true, std::memory_order_release); }
+    // The specialized cells' effective addresses' pages (up to 64; past that, every change counts).
+    std::array<std::atomic<u64>, 64> spec_eas{};
     std::atomic<u32> spec_ea_count{};
     // The calling thread's state (the guard handler's and the kick's, outside the engine).
     static engine_thread_state &thread_state() { return tls; }

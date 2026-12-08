@@ -2,6 +2,7 @@
 
 #ifdef JSM_VULKAN
 #include <array>
+#include <atomic>
 #include <map>
 #include <tuple>
 #include <memory>
@@ -50,6 +51,8 @@ struct xenos_renderer {
     // A word for RAM (as RAM holds it) once every batch submitted so far has retired: at once
     // where none is in flight.
     void write_after(u32 at, u32 stored);
+    // Where retire publishes the last resolve (render_command::serial) whose bytes are in RAM.
+    std::atomic<u64> *retired_out{};
 
 private:
     struct buffer {
@@ -124,6 +127,7 @@ private:
     // XBOX360_RESOLVE_DUMP: a traced resolve's picture written to that folder (the count numbers them).
     struct readback;
     void dump_resolve(const readback &r, const u32 *pixels);
+    void dump_wide_resolve(const readback &r, const u16 *halves, float scale);
     u32 dumped_resolves{};
     // Textures decoded once: by their layout (format, endian, pitch, tiling, size, faces) and a hash
     // of their bytes as the draw captured them. Dropped once unused for TEXTURE_IDLE batches, and
@@ -155,6 +159,47 @@ private:
     // where it could not be made. What it replaces goes with the batch (`made`).
     bool picture_for(u32 dest, u32 width, u32 height, VkFormat format, batch_resources &made);
     std::unordered_map<u32, picture> pictures;
+    // The renderer's copies of GPU-kept resolve destinations' memory (render_command::gpu_memory),
+    // by base: the captured bytes, each resolve's rectangle encoded into them as retire writes it
+    // into RAM (xenos_resolve.comp), so a texture read from them before it is in RAM
+    // (render_command::texture_pending) is decoded on the GPU (xenos_untile.comp), not waited for.
+    // A resolve over others' destinations (chain) joins their copies into one region over the
+    // union. `written` numbers each resolve into it (the newest copy holding an address is the
+    // pending one); `serial` is its newest resolve's (render_command::serial): the copy goes once
+    // the command processor counts that one retired (render_command::retired_seen).
+    struct gpu_memory {
+        buffer bytes;
+        u32 size{};
+        u64 written{}, serial{};
+    };
+    std::map<u32, gpu_memory> memories;
+    u64 memory_writes{};
+    // XBOX360_RENDER_TIMES=5: a timestamp wherever the batch's work changes kind with no render pass
+    // open (one inside a pass splits it on a tiling GPU): what each interval did, and its note (a
+    // pass's target and draws, an EDRAM copy's regions).
+    enum phase_kind : u8 { PHASE_OTHER, PHASE_PASS, PHASE_CLEAR, PHASE_EDRAM, PHASE_READBACK, PHASE_ENCODE, PHASE_DECODE, PHASE_KINDS };
+    struct phase_note {
+        u8 kind{};
+        u8 samples{};
+        u16 width{}, height{};
+        u32 count{}; // a pass's draws, an EDRAM copy's regions
+        u32 formats{}; // a pass's: its attachments' Vulkan formats, folded
+    };
+    static constexpr u32 PHASE_QUERIES = 2046; // the pool 2048 (MoltenVK times nothing in one of 4098)
+    VkCommandBuffer phase_cb{};
+    VkQueryPool phase_pool{};
+    std::vector<phase_note> phase_notes;
+    phase_note phase_now{};
+    // Why the next edram_sync runs, for its note: 1 a resolve's copy of colour, 2 a colour clear
+    // alone, 3 a depth resolve, 4 a depth clear alone, 5 a draw's colour, 6 a draw's depth.
+    u8 sync_cause{};
+    const XBOX360::XENOS::render_command *sync_command{}; // XBOX360_SYNC_LOG's
+    // Stamps the end of the interval now running and starts one of `next` (no pass may be open).
+    void phase(phase_note next);
+    void phase(phase_kind next) { phase(phase_note{next}); }
+    VkDescriptorSetLayout resolve_set_layout{}, untile_set_layout{};
+    VkPipelineLayout resolve_layout{}, untile_layout{};
+    VkPipeline resolve_pipeline{}, untile_pipeline{};
 
     vk_context *vk{};
     VkDevice device{};
@@ -192,6 +237,8 @@ private:
         buffer stencil;
         // A 64-bit target's: four half floats a pixel, converted into the destination's format.
         bool wide{};
+        // Its number from the command processor (render_command::serial).
+        u64 serial{};
     };
     struct in_flight {
         VkCommandBuffer cb{};
@@ -205,6 +252,11 @@ private:
         // For XBOX360_RENDER_TIMES: each command's kind (0 draw, 1 resolve with a copy, 2 clear).
         std::vector<u8> kinds;
         bool traced{};
+        // XBOX360_BATCH_LOG: what the batch's command buffer holds (draws, resolves, render passes
+        // begun, EDRAM copy regions and copies, texture decodes, resolve encodes, texture uploads).
+        std::array<u32, 8> makeup{};
+        // XBOX360_RENDER_TIMES=5: the intervals between the batch's timestamps, each's kind and note.
+        std::vector<phase_note> phases;
     };
     static constexpr u32 IN_FLIGHT = 8;
     // write_after's words, each with the submission it follows, in order.
@@ -233,10 +285,29 @@ private:
     // copied in from the targets that wrote them last (edram_sync), and become its.
     static constexpr u32 EDRAM_TILES = 2048;
     std::array<u64, EDRAM_TILES> edram_owner{};
+    // EDRAM copies by drawing (edram_sync's with many regions): the destination's regions drawn in one
+    // pass, each pixel (each sample) from the source's (xenos_edram_copy.vert/.frag), not a copy a
+    // region (Metal's ~5 us a region, ~45 us a multisampled depth target's).
+    VkDescriptorSetLayout copy_set_layout{};
+    VkPipelineLayout copy_layout{};
+    std::array<VkShaderModule, 5> copy_modules{}; // the vertex stage, then fragment by depth * 2 + MSAA
+    std::map<std::tuple<bool, u32, VkFormat>, VkPipeline> copy_pipelines;
+    std::map<std::pair<VkFormat, u32>, VkRenderPass> colour_passes;
+    std::unordered_map<VkImage, VkImageView> stencil_views;
+    // The pipeline drawing a copy into a depth target, or a colour target of `format`.
+    VkPipeline copy_pipeline(bool depth, u32 msaa, VkFormat format);
+    // A render pass of one colour target alone (an EDRAM copy into it).
+    VkRenderPass colour_pass(VkFormat format, u32 msaa);
+    // A depth target's stencil, for sampling.
+    VkImageView stencil_view(const target &t);
+    // The batch being recorded's descriptor pool and resources (edram_sync's draws).
+    VkDescriptorPool recording_pool{};
+    batch_resources *recording_made{};
     // The rectangle [x0, x1) x [y0, y1) of t brought up to date. `end_pass` is called before the first
-    // command it records (no render pass may be open across a copy).
+    // command it records (no render pass may be open across a copy). `overwritten`: the rectangle is
+    // about to be cleared, so the tiles wholly inside it become t's without their contents.
     template <typename F>
-    void edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i32 x1, i32 y1, F &&end_pass);
+    void edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i32 x1, i32 y1, F &&end_pass, bool overwritten = false);
     image dummy_texture;
     buffer dummy_vertices;
     u64 submissions{};

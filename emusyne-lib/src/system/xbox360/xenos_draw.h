@@ -116,6 +116,21 @@ struct render_command {
     // A resolve the renderer keeps a picture of, for texture_links: an 8:8:8:8 target's copy
     // (RB_COPY_DEST_INFO's red and blue swap applied by the view it binds).
     bool keep_picture{};
+    // A texture whose bytes lie in a pending resolve's destination, which the renderer keeps a copy
+    // of in GPU memory (gpu_memory): its address + 1 (0 none). Decoded there, not waited for.
+    std::array<u32, 32> texture_pending{};
+    // Where such a texture runs past the range its region's pending resolves span: its bytes copied
+    // as any texture's (textures[slot]), and [texture_overlay_begin, _end) the addresses within it
+    // whose bytes the renderer takes from its GPU copy instead (0, 0: all of them from the copy).
+    std::array<u32, 32> texture_overlay_begin{}, texture_overlay_end{};
+    // A resolve that also writes its rectangle into the renderer's GPU copy of its destination
+    // (memory[0]'s address and extent), as its retirement writes RAM; `chain`: its destination
+    // overlaps pending resolves' (all GPU-kept), whose copies it joins into one region over their
+    // union, else the renderer starts a copy from memory[0]'s bytes. `serial`: the CP's count of
+    // resolves, which the renderer reports as each retires. `retired_seen`: the serials the CP had
+    // stopped counting pending when it recorded this (the renderer's copies holding none newer go).
+    bool gpu_memory{}, chain{};
+    u64 serial{}, retired_seen{};
 };
 
 // A resolve handed to the renderer and not waited for (real time): the bytes its store will write,
@@ -124,6 +139,12 @@ struct pending_surface {
     u32 begin{}, end{};
     u32 pitch{}, height{}, rect_x{}, rect_y{}, rect_w{}, rect_h{}, endian{};
     bool picture{}, is_float{};
+    // The renderer keeps the destination in GPU memory (render_command::gpu_memory); the resolve's
+    // serial (the entry goes once it has retired). `region`: the renderer's copy it is in, shared by
+    // pending resolves whose destinations overlapped (render_command::chain), which span one range.
+    bool gpu{};
+    u64 serial{};
+    u32 region{};
 };
 
 // Bytes for guest RAM, as the GPU's bus writes them (the destination's endian swap applied).
@@ -147,6 +168,11 @@ struct renderer_port {
     // For a profiler on the host: the render worker's time drawing jobs (nanoseconds), the jobs
     // drawn, and the time hand-overs waited for room in its queue.
     void (*times)(void *context, u64 &busy_ns, u64 &jobs, u64 &queue_wait_ns){};
+    // The serial of the newest resolve whose bytes are in RAM (render_command::serial; retired in
+    // order): pending resolves up to it are pending no more.
+    u64 (*retired_serial)(void *context){};
+    // Whether a job has finished (its batch retired, its resolves in RAM): not waited for.
+    bool (*finished)(void *context, u64 job){};
 };
 
 // Records the draw or resolve the register file describes (RB_MODECONTROL). `recorded` false where

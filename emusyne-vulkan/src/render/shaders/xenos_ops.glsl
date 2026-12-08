@@ -14,7 +14,7 @@ layout(std430, set = 0, binding = 1) readonly buffer xenos_constants_block {
     uint primitive;           // 1 points, 2 lines, 0 the rest (the generated parameters' signs)
     float color_scale[4];     // each colour target's 2^(RB_COLORn_INFO's exponent bias): its output times it
     uint loops[32];           // the loop constants (0x4908-0x4927): count bits 0-7, aL's start 8-15, its step 16-23
-    uint color_clamp;         // bit i: target i unsigned normalised held as half floats (2:10:10:10), its colour clamped to [0, 1]
+    uint color_clamp;         // target i held as half floats, its colour as its own format holds it: bit i 2:10:10:10 unsigned normalised, 4 + i 7e3, 8 + i 16:16:16:16 fixed
 } xenos_constants;
 
 layout(set = 0, binding = 2) uniform sampler2D xenos_textures[16];

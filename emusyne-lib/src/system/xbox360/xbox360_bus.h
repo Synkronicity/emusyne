@@ -199,6 +199,14 @@ struct core final : jsm_system {
     std::array<bool, THREADS> iic_none{};
     // XBOX360_LOCK_EVERY_TURN=1: every turn under the lock, as before.
     bool lock_every_turn{};
+    // XBOX360_JITTER=permille[,max us[,seed]]: free running's pauses, to bring out races. Before a
+    // turn of a guest thread or the device thread, that many in a thousand spin a random time up to
+    // max us (default 2000). Each host thread its own random state (seed + its index).
+    u32 jitter_permille{};
+    u64 jitter_max_ticks{};
+    std::array<u64, HOST_THREADS> jitter_state{};
+    std::array<u64, HOST_THREADS> jitter_pauses{};
+    void jitter(u32 t);
     // XBOX360_IIC_MACHINE_LOCK=1: the interrupt controller's registers under the machine's lock too.
     bool iic_machine_locked{std::getenv("XBOX360_IIC_MACHINE_LOCK") != nullptr};
     bool arm_running{};
@@ -218,6 +226,10 @@ struct core final : jsm_system {
     // Thread t's host thread sleeps until its bell rings (or the host counter reaches `until`, if
     // not 0); a worker also wakes for queued compiles.
     void free_wait(u32 t, u64 until);
+    void late_interrupts();
+    // For XBOX360_LATE_IRQ: each thread's last ring (host counter << 1 | asleep then), when it last
+    // went to sleep, and its WFI exits.
+    std::array<std::atomic<u64>, THREADS> late_wake{}, late_slept{}, late_wfi{};
     void free_wake(u32 t);
     void free_stop();
     void free_collect();
@@ -526,6 +538,9 @@ struct core final : jsm_system {
     };
     std::vector<audio_event> audio_events;
     u64 audio_event_count{};
+    // The log stops once engine 0 has waited 100 ms of machine time (a stall's lead-up kept).
+    u64 audio_wait_since{};
+    bool audio_events_frozen{};
     void audio_note(char kind, u32 offset, u32 value, bool raised);
     // The audio controller's interrupt line, through routing slot 12 (pci_line): true where raised.
     bool audio_interrupt();
@@ -676,7 +691,7 @@ struct core final : jsm_system {
     bool rt_unanchored{true};
     // XBOX360_RT_STATS=N: every N frames, the wall time and machine time since the last line and the
     // share spent waiting idle.
-    u64 rt_stats_every{}, rt_stats_counter{}, rt_stats_machine{}, rt_stats_wait{};
+    u64 rt_stats_every{}, rt_stats_counter{}, rt_stats_machine{}, rt_stats_wait{}, rt_stats_flips{}, rt_stats_fronts{};
     void real_time_start();
     // The machine time the host's clock gives at `counter`, and the host counter of machine time `m`.
     [[nodiscard]] u64 rt_machine_at(u64 counter) const;
@@ -690,6 +705,9 @@ struct core final : jsm_system {
     u64 state_period{}, state_next{}, slice_log_from{}, slice_log_to{};
     // XBOX360_GPU_TRACE_FRAMES=from,to: XBOX360_RESOLVE_TRACE's lines only in those frames.
     u64 gpu_trace_from{}, gpu_trace_to{};
+    // XBOX360_GPU_TRACE_FRAMES=@file,n: the window starts at the frame after that file appears.
+    std::string gpu_trace_trigger;
+    u64 gpu_trace_count{};
     // XBOX360_SYNC_RESOLVES=1: the CP waits at every resolve in real time too (XENOS::core::async_resolves).
     bool sync_resolves{};
     // XBOX360_GUEST_PROFILE=from,to[,microseconds]: from frame `from` to `to`, a thread samples every
@@ -698,6 +716,9 @@ struct core final : jsm_system {
     // states and hottest blocks; XBOX360_GUEST_PROFILE_CODE=folder also gets the code round the
     // hottest (a .bin each, named by its first address, for a disassembler).
     u64 profile_from{}, profile_to{}, profile_us{100};
+    // XBOX360_GUEST_PROFILE=@file,frames[,us]: the window starts at the frame after that file appears.
+    std::string profile_trigger;
+    u64 profile_count{};
     std::thread profile_thread;
     std::atomic<bool> profile_running{};
     struct profile_counts {
@@ -716,7 +737,7 @@ struct core final : jsm_system {
     u64 profile_write_wait{}, profile_write{}, profile_renderer_wait{};
     std::array<u64, 3> profile_device{};
     // The CI's and JIT's counters and the memory layer's at the window's start, for its deltas.
-    std::array<u64, 10> profile_ci{};
+    std::array<u64, 13> profile_ci{};
     std::array<u64, 7> profile_layer{};
     std::array<u64, 3> profile_renderer{};
     u64 profile_tlb_precise{}, profile_generations{};
@@ -770,6 +791,15 @@ private:
     void write_translated(u64 ea, u32 size, u64 value, const translation &t);
     void fault(const translation &t, u64 ea, u32 size, const char *what);
     void mapping_changed(const PPC::mapping_change &change);
+    // The device-specialized cells' pages (the CI's native_io) reached through the TLB, with the raw
+    // physical page each reached when made (bit 0 set once written): a TLB change that leaves a page
+    // mapped as it was (the hypervisor reloading its entry) forgets none (mapping_changed).
+    static constexpr u32 SPEC_PAGES = 64;
+    std::array<std::atomic<u64>, SPEC_PAGES> spec_page_ea{}, spec_page_physical{};
+    std::atomic<u32> spec_page_count{};
+    void note_spec_page(PPC::core &c, u64 ea);
+    // Whether a specialized page `ea` (reached from thread t's SLB) maps elsewhere now.
+    bool spec_page_moved(u32 t, u64 ea);
     bool precise_tlb_change(const PPC::mapping_change &change);
     // New generations by cause (the profile and the stop report print them): a change of a segment,
     // of every segment, of HRMOR or of the translation context (by mapping_change::kind), or a TLB

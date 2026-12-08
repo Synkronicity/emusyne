@@ -48,7 +48,12 @@ bool dump_writer::open(const std::string &spec, u32 register_count, std::string 
     path = spec.substr(0, comma);
     if (comma != std::string::npos) {
         const std::string rest = spec.substr(comma + 1);
-        first = std::strtoull(rest.c_str(), nullptr, 10);
+        if (rest.starts_with('@')) {
+            trigger = rest.substr(1, rest.find(',') - 1);
+            first = ~0ull;
+        } else {
+            first = std::strtoull(rest.c_str(), nullptr, 10);
+        }
         if (const size_t second = rest.find(','); second != std::string::npos) count = std::strtoull(rest.c_str() + second + 1, nullptr, 10);
     }
     file = std::fopen(path.c_str(), "wb");
@@ -63,6 +68,16 @@ bool dump_writer::open(const std::string &spec, u32 register_count, std::string 
     std::fflush(file);
     shadow.assign(register_count, 0);
     return true;
+}
+
+void dump_writer::frame_ended(u64 frame) {
+    if (trigger.empty() || first.load(std::memory_order_relaxed) != ~0ull) return;
+    if (FILE *f = std::fopen(trigger.c_str(), "rb")) {
+        std::fclose(f);
+        first.store(frame + 1, std::memory_order_relaxed);
+        std::fprintf(stderr, "[xbox360] %s appeared: dumping from frame %llu\n", trigger.c_str(),
+                     static_cast<unsigned long long>(frame + 1));
+    }
 }
 
 void dump_writer::record(u32 tag, const std::vector<u8> &payload) {

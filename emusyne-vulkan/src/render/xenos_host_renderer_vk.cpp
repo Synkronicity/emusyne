@@ -39,6 +39,8 @@ bool xenos_host_renderer::attach(X::core &core, void (*host_call)(int (*fn)(void
     cp->renderer.settle = &settle_hook;
     cp->renderer.write_later = &write_later_hook;
     cp->renderer.times = &times_hook;
+    cp->renderer.retired_serial = &retired_serial_hook;
+    cp->renderer.finished = &finished_hook;
     return true;
 }
 
@@ -69,6 +71,7 @@ u64 xenos_host_renderer::flush_hook(void *context, std::vector<X::render_command
             // Its resolves reach RAM when the batch retires, on this thread (a GPU's writes land on
             // their own; the CP waits for them where it must: settle).
             renderer.memory = &core->port;
+            renderer.retired_out = &s->retired_serial;
             result.ok = renderer.draw(*batch, result.stores, result.error);
             s->busy_ns.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                      std::chrono::steady_clock::now() - from).count()), std::memory_order_relaxed);
@@ -88,6 +91,15 @@ void xenos_host_renderer::times_hook(void *context, u64 &busy, u64 &jobs, u64 &q
     busy = self.busy_ns.load(std::memory_order_relaxed);
     jobs = self.jobs_done.load(std::memory_order_relaxed);
     queue_wait = self.worker ? self.worker->waited_ns() : 0;
+}
+
+u64 xenos_host_renderer::retired_serial_hook(void *context) {
+    return static_cast<xenos_host_renderer *>(context)->retired_serial.load(std::memory_order_acquire);
+}
+
+bool xenos_host_renderer::finished_hook(void *context, u64 job) {
+    const auto &self = *static_cast<xenos_host_renderer *>(context);
+    return self.worker && self.worker->finished_jobs().load(std::memory_order_acquire) >= job;
 }
 
 u64 xenos_host_renderer::write_later_hook(void *context, u32 at, u32 stored) {

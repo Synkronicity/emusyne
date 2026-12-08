@@ -8,6 +8,8 @@
 #include "headless.h"
 
 #if defined(JSM_VULKAN) && EMUSYNE_HAS_CORE(xbox360)
+#include <algorithm>
+#include <bit>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -86,6 +88,10 @@ i32 xenos_replay(i32 argc, char **argv) {
     auto cp = std::make_unique<X::core>();
     cp->port.ram = ram;
     cp->port.ram_size = RAM_BYTES;
+    // XBOX360_RESOLVE_TRACE as the machine reads it at its reset (with XBOX360_RESOLVE_DUMP: each
+    // resolve's image).
+    cp->resolve_trace = std::getenv("XBOX360_RESOLVE_TRACE") != nullptr;
+    cp->draw_trace = cp->resolve_trace && std::getenv("XBOX360_RESOLVE_TRACE")[0] == '2';
     xenos_host_renderer renderer;
     if (!renderer.attach(*cp)) {
         std::fprintf(stderr, "xenos-replay: no renderer\n");
@@ -122,6 +128,26 @@ i32 xenos_replay(i32 argc, char **argv) {
         std::snprintf(name, sizeof name, "/frame_%06llu.png", static_cast<unsigned long long>(frame));
         if (write_front(out_dir + name, ram, shown.address, shown.pitch, shown.height)) ++pngs;
     };
+    // XBOX360_REPLAY_SKIP=a-b,c,...: the draws among those events not run (their registers and reads
+    // still set; resolves run): which draws make what, by halves.
+    std::vector<std::pair<size_t, size_t>> skip;
+    if (const char *e = std::getenv("XBOX360_REPLAY_SKIP")) {
+        for (const char *p = e; *p;) {
+            char *end{};
+            const size_t a = std::strtoull(p, &end, 10);
+            size_t b = a;
+            if (*end == '-') b = std::strtoull(end + 1, &end, 10);
+            skip.emplace_back(a, b);
+            p = *end == ',' ? end + 1 : end;
+            if (end == p && *p) break;
+        }
+    }
+    const auto skipped = [&](size_t n) {
+        for (const auto &[a, b] : skip)
+            if (n >= a && n <= b) return true;
+        return false;
+    };
+    std::vector<std::pair<u32, u32>> resolved;
     char why[1024];
     u64 resolves = 0, draws = 0;
     i32 status = 0;
@@ -137,16 +163,62 @@ i32 xenos_replay(i32 argc, char **argv) {
         for (const auto &[index, value] : e.registers)
             if (index < cp->file.size()) cp->file[index] = value;
         cp->set_shaders(shader(e.vs, false), shader(e.ps, true));
+        static const long show_reads = std::getenv("XBOX360_REPLAY_SHOW") ? std::atol(std::getenv("XBOX360_REPLAY_SHOW")) : -1;
         for (const auto &r : e.reads) {
             const auto found = dump.blobs.find(r.blob);
             if (found == dump.blobs.end() || found->second.size() != r.bytes || u64{r.address} + r.bytes > RAM_BYTES) continue;
+            if (static_cast<long>(n) == show_reads) {
+                // How the dumped run's bytes differ from what this replay's own work left there.
+                size_t differ = 0, first = ~size_t{0};
+                for (size_t i = 0; i < r.bytes; ++i)
+                    if (ram[r.address + i] != found->second[i]) {
+                        ++differ;
+                        if (first == ~size_t{0}) first = i;
+                    }
+                std::fprintf(stderr, "[replay show] event %zu reads %08x, %u bytes: %zu differ from the replay's RAM (first at +%zx)\n", n,
+                             r.address, r.bytes, differ, first == ~size_t{0} ? size_t{0} : first);
+            }
+            // XBOX360_REPLAY_OWN_RESOLVES=1: a read inside a destination this replay resolved keeps the
+            // replay's bytes (what its own resolves made), not the dumped run's.
+            static const bool own = std::getenv("XBOX360_REPLAY_OWN_RESOLVES") != nullptr;
+            if (own && std::any_of(resolved.begin(), resolved.end(), [&](const auto &d) {
+                    return u64{r.address} < u64{d.first} + d.second && u64{d.first} < u64{r.address} + r.bytes;
+                }))
+                continue;
             std::memcpy(ram + r.address, found->second.data(), r.bytes);
         }
         cp->forget_texture_reads();
         cp->last_resolve = {};
         why[0] = 0;
-        const bool ran = cp->draw(e.initiator, e.dma_base, e.dma_size, why, sizeof why);
         const u32 mode = cp->file[X::CTX::RB_MODECONTROL] & 7;
+        // XBOX360_REPLAY_SHOW=n: that event's shaders (their words, for a SPIR-V look), each texture
+        // fetch's constant, and the pixel shader's float constants it may read (c0-c31).
+        static const long show = std::getenv("XBOX360_REPLAY_SHOW") ? std::atol(std::getenv("XBOX360_REPLAY_SHOW")) : -1;
+        if (static_cast<long>(n) == show) {
+            for (u32 k = 0; k < 2; ++k) {
+                const auto sh = shader(k ? e.ps : e.vs, k);
+                if (!sh) continue;
+                std::fprintf(stderr, "[replay show] event %zu %s shader, %zu words:", n, k ? "pixel" : "vertex", sh->words.size());
+                for (size_t i = 0; i < sh->words.size(); ++i) std::fprintf(stderr, "%s%08x", i % 12 ? " " : "\n", sh->words[i]);
+                std::fprintf(stderr, "\n");
+                for (const auto &st : sh->program.steps) {
+                    if (st.what != X::UCODE::step::kind::texture_fetch) continue;
+                    const u32 *f = &cp->file[X::render_command::FETCH_BASE + 6 * st.tfetch.slot];
+                    std::fprintf(stderr, "[replay show] %s texture fetch slot %u (dimension %u): %08x %08x %08x %08x %08x %08x\n",
+                                 k ? "pixel" : "vertex", st.tfetch.slot, st.tfetch.dimension, f[0], f[1], f[2], f[3], f[4], f[5]);
+                }
+            }
+            for (u32 c = 0; c < 32; ++c) {
+                const u32 *v = &cp->file[X::render_command::ALU_BASE + 4 * (256 + c)];
+                std::fprintf(stderr, "[replay show] ps c%u: %g %g %g %g\n", c, std::bit_cast<float>(v[0]), std::bit_cast<float>(v[1]),
+                             std::bit_cast<float>(v[2]), std::bit_cast<float>(v[3]));
+            }
+        }
+        if (mode != 6 && skipped(n)) {
+            std::fprintf(results, "%zu frame %llu draw (skipped)\n", n, static_cast<unsigned long long>(e.frame));
+            continue;
+        }
+        const bool ran = cp->draw(e.initiator, e.dma_base, e.dma_size, why, sizeof why);
         if (!ran) {
             const bool same = !e.ran && e.why == why;
             std::fprintf(results, "%zu frame %llu stopped: %s%s\n", n, static_cast<unsigned long long>(e.frame), why,
@@ -161,6 +233,7 @@ i32 xenos_replay(i32 argc, char **argv) {
             // Its destination as it is now: waited for, its bytes in RAM (the replay's resolves are
             // not left pending).
             const auto [at, bytes] = cp->last_resolve;
+            resolved.emplace_back(at, bytes);
             const u64 hash = u64{at} + bytes <= RAM_BYTES ? XXH3_64bits(ram + at, bytes) : 0;
             std::fprintf(results, "%zu frame %llu resolve %08x %u bytes %016llx\n", n, static_cast<unsigned long long>(e.frame), at, bytes,
                          static_cast<unsigned long long>(hash));

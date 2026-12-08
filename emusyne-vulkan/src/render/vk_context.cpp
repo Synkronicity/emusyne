@@ -303,6 +303,7 @@ bool vk_context::pick_physical_device() {
     dual_source_blend = f.dualSrcBlend;
     sampler_anisotropy = f.samplerAnisotropy;
     texture_compression_bc = f.textureCompressionBC;
+    sample_rate_shading = f.sampleRateShading;
     static const char *type_name[] = {"other", "integrated GPU", "discrete GPU", "virtual GPU", "CPU (software)"};
     software_render = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU);
     static std::string named;
@@ -335,6 +336,10 @@ bool vk_context::create_logical_device() {
     if (device_ext_available(phys, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)) { exts.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME); dynamic_rendering = true; }
     if (surface && device_ext_available(phys, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)) { exts.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME); display_timing = true; }
     if (device_ext_available(phys, "VK_EXT_metal_objects")) { exts.push_back("VK_EXT_metal_objects"); metal_objects = true; }
+    if (device_ext_available(phys, VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME)) {
+        exts.push_back(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
+        stencil_export = true;
+    }
     // Through its memory's handle, a file descriptor, on Windows an NT handle: the two devices being
     // of one GPU.
     if (const char *shared = vk_external_memory::extension(); shared && device_ext_available(phys, shared)) {
@@ -420,6 +425,7 @@ bool vk_context::create_logical_device() {
     feats.textureCompressionBC = texture_compression_bc ? VK_TRUE : VK_FALSE;
     feats.depthClamp = depth_clamp ? VK_TRUE : VK_FALSE;
     feats.samplerAnisotropy = sampler_anisotropy ? VK_TRUE : VK_FALSE;
+    feats.sampleRateShading = sample_rate_shading ? VK_TRUE : VK_FALSE;
     feats.independentBlend = VK_TRUE;
     feats.fillModeNonSolid = VK_TRUE;
 

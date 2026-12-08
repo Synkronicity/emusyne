@@ -1451,6 +1451,7 @@ void engine::note_io_spec(core &c, u32 at_physical, u32 op, bool sf) {
 // A translation changed: every specialized cell forgotten, and the blocks built from its page (under
 // the lock, at the loop's top).
 void engine::forget_io_specs() {
+    const u64 before = stats.invalidated_blocks;
     std::unordered_set<u32> pages;
     pages.swap(spec_pages);
     for (u32 page : pages) {
@@ -1458,6 +1459,7 @@ void engine::forget_io_specs() {
         if (m.invalidate_code) m.invalidate_code(m.opaque, page);
     }
     ++stats.io_specs_forgotten;
+    stats.io_specs_blocks += stats.invalidated_blocks - before;
 }
 
 void engine::back_edge_event(const u64 *gprs, u64 pc) {
@@ -2038,6 +2040,7 @@ void engine::invalidate_page(u32 physical_page) {
             if (auto it = blocks.find(key); it != blocks.end() && it->second->native && (it->second->physical >> 12) != physical_page)
                 pages.push_back(it->second->physical >> 12);
         trace_cover.erase(cover);
+        stats.cover_pages += pages.size();
         for (const u32 page : pages) {
             invalidate_page(page);
             if (m.invalidate_code) m.invalidate_code(m.opaque, page);

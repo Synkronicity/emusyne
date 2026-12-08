@@ -55,6 +55,20 @@ constexpr u32 TF_8 = 2, TF_8_8_8_8 = 6, TF_8_8 = 10, TF_2_10_10_10 = 7, TF_DXT1 
 // The formats uploaded as one 32-bit float a texel (red; green and blue 0, alpha 1).
 [[nodiscard]] constexpr bool texture_float_texels(u32 format) { return format == TF_32_FLOAT || texture_depth(format); }
 
+// A texture the renderer decodes on the GPU from its copy of a pending resolve's destination
+// (xenos_untile.comp's kinds, into the CPU decode's layout for the format), or -1: 8:8:8:8 and
+// 32-bit float (the word as it is), 24:8 and 24:8 float, the 16-bit normalised formats, the float
+// vectors, 2:10:10:10.
+[[nodiscard]] constexpr int texture_gpu_kind(u32 format) {
+    return format == TF_8_8_8_8 || format == TF_32_FLOAT  ? 0
+           : format == TF_24_8                            ? 1
+           : format == TF_24_8_FLOAT                      ? 2
+           : texture_normalised16(format)                 ? 3
+           : texture_float_vector(format)                 ? 4
+           : texture_packed_2_10_10_10(format)            ? 5
+                                                          : -1;
+}
+
 // The block-compressed formats: DXT1, DXT2/3, DXT4/5; DXN (two DXT5 alpha blocks: red, then green,
 // as BC5); DXT3A (4-bit values) and DXT5A (a DXT5 alpha block, as BC4), one channel each.
 [[nodiscard]] constexpr bool texture_compressed(u32 format) {

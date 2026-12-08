@@ -50,6 +50,9 @@ set(DC_SHADER_SRCS
         src/render/shaders/nvxx_kept_gather.comp
         src/render/shaders/nvxx_copy_box.comp
         src/render/shaders/nvxx_copy_bounds.comp
+        src/render/shaders/xenos_resolve.comp
+        src/render/shaders/xenos_untile.comp
+        src/render/shaders/xenos_edram_copy.vert
         src/render/shaders/nvxx_display.vert
         src/render/shaders/nvxx_display.frag
         src/render/shaders/nvxx_clear.vert
@@ -84,6 +87,18 @@ foreach(_sh ${DC_SHADER_SRCS})
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_texel.glsl"
             COMMENT "glslc ${_name} -> SPIR-V" VERBATIM)
     list(APPEND DC_SHADER_OUTS "${_out}")
+endforeach()
+# The Xenos renderer's EDRAM copies by drawing: depth and stencil or colour, multisampled or not.
+foreach(_depth 0 1)
+    foreach(_ms 0 1)
+        set(_out "${DC_SHADER_GEN_DIR}/xenos_edram_copy_d${_depth}m${_ms}.frag.spv.inc")
+        add_custom_command(OUTPUT "${_out}"
+                COMMAND ${GLSLC_EXECUTABLE} -O --target-env=vulkan1.2 -mfmt=num -fshader-stage=frag -DDEPTH=${_depth} -DMS=${_ms}
+                        "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_edram_copy.frag" -o "${_out}"
+                DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_edram_copy.frag"
+                COMMENT "glslc xenos_edram_copy.frag (depth ${_depth}, MSAA ${_ms}) -> SPIR-V" VERBATIM)
+        list(APPEND DC_SHADER_OUTS "${_out}")
+    endforeach()
 endforeach()
 # The NVxx vertex stage for stereo (NVxx_renderer::set_stereo): multiview's second view, the right eye's,
 # moved across.

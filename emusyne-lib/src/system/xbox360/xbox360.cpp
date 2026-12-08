@@ -356,16 +356,35 @@ void core::reset() {
     sync_resolves = test_env("XBOX360_SYNC_RESOLVES") != nullptr;
     profile_stop();
     profile_from = profile_to = 0;
+    profile_trigger.clear();
     if (const char *e = test_env("XBOX360_GUEST_PROFILE")) {
         char *end{};
-        profile_from = std::strtoull(e, &end, 0);
-        profile_to = end && *end == ',' ? std::strtoull(end + 1, &end, 0) : profile_from + 600;
+        if (e[0] == '@') {
+            // The file, then the window's length in frames: from and to set when it appears.
+            const char *comma = std::strchr(e, ',');
+            profile_trigger.assign(e + 1, comma ? comma : e + std::strlen(e));
+            const u64 length = comma ? std::strtoull(comma + 1, &end, 0) : 600;
+            profile_from = ~0ull - 1;
+            profile_to = ~0ull - 1;
+            profile_count = length;
+        } else {
+            profile_from = std::strtoull(e, &end, 0);
+            profile_to = end && *end == ',' ? std::strtoull(end + 1, &end, 0) : profile_from + 600;
+        }
         profile_us = end && *end == ',' ? std::max<u64>(10, std::strtoull(end + 1, nullptr, 0)) : 100;
     }
+    gpu_trace_trigger.clear();
     if (const char *e = test_env("XBOX360_GPU_TRACE_FRAMES")) {
         char *end{};
-        gpu_trace_from = std::strtoull(e, &end, 0);
-        gpu_trace_to = end && *end == ',' ? std::strtoull(end + 1, nullptr, 0) : gpu_trace_from + 1;
+        if (e[0] == '@') {
+            const char *comma = std::strchr(e, ',');
+            gpu_trace_trigger.assign(e + 1, comma ? comma : e + std::strlen(e));
+            gpu_trace_count = comma ? std::strtoull(comma + 1, nullptr, 0) : 1;
+            gpu_trace_from = gpu_trace_to = ~0ull - 1; // off till the file appears
+        } else {
+            gpu_trace_from = std::strtoull(e, &end, 0);
+            gpu_trace_to = end && *end == ',' ? std::strtoull(end + 1, nullptr, 0) : gpu_trace_from + 1;
+        }
     }
     xenos_gpu.cp.tracing.store(!gpu_trace_to, std::memory_order_relaxed);
     // XBOX360_DUMP=path[,first frame[,frames]]: the draw packets dumped (xenos_dump.h) for xenos-replay.
@@ -684,6 +703,16 @@ static constexpr u64 idle_top_of(u64 pc) {
 // interleaving, and not turned off (XBOX360_THREADED=0).
 bool core::free_ready() const { return real_time && free_allowed && threads_may_split(); }
 
+void core::jitter(u32 t) {
+    u64 &x = jitter_state[t];
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    if (x % 1000 >= jitter_permille) return;
+    ++jitter_pauses[t];
+    host_clock.spin_until(host_clock.counter() + (x >> 20) % jitter_max_ticks);
+}
+
 bool core::free_turn(PPC::core &c) {
     if (g_jit_guards.count_turns) __atomic_add_fetch(&g_jit_guards.turns[c.regs.pir], 1, __ATOMIC_RELAXED);
     free_parked[c.regs.pir] = false;
@@ -731,6 +760,7 @@ bool core::free_turn(PPC::core &c) {
         // before the decrementer or the timeline counted it): chunks end only at timers and kicks.
         arm_dec(c, timer_at[t] && host_clock.counter() >= timer_at[t]);
     }
+    if (jitter_permille) jitter(t);
     const u64 run_from = host_clock.counter();
     if (ci_enabled) ci.run(c, FREE_CHUNK);
     else c.run(FREE_CHUNK);
@@ -858,7 +888,9 @@ u64 core::live_time_base(PPC::core &c) {
 void core::free_wake(u32 t) {
     free_bell &b = free_bells[t];
     b.rung.store(1, std::memory_order_seq_cst);
-    if (!b.sleeping.load(std::memory_order_seq_cst)) {
+    const bool asleep = b.sleeping.load(std::memory_order_seq_cst);
+    if (t < THREADS) late_wake[t].store(host_clock.counter() << 1 | (asleep ? 1 : 0), std::memory_order_relaxed);
+    if (!asleep) {
         // Running: stopped at its next native block entry (its kick handler arms its event pages),
         // unless the caller is that thread (it looks between its chunks). Without kicks it takes
         // the interrupt at its chunk's end.
@@ -907,7 +939,11 @@ void core::free_wait(u32 t, u64 until) {
             dec_armed[t] = ~0ull;
         }
         b.sleeping.store(1, std::memory_order_seq_cst);
-        while (!done()) g_cpu_workers.sleep(g_cpu_workers.host);
+        if (t < THREADS) late_slept[t].store(host_clock.counter(), std::memory_order_relaxed);
+        while (!done()) {
+            g_cpu_workers.sleep(g_cpu_workers.host);
+            if (t < THREADS) late_wfi[t].fetch_add(1, std::memory_order_relaxed);
+        }
         b.sleeping.store(0, std::memory_order_relaxed);
         if (until && churn) {
             host_clock.disarm();
@@ -982,10 +1018,24 @@ void core::free_stop() {
         std::fprintf(stderr, "[xbox360] the GPU's command processor: %s\n", cp_state);
         for (u32 e = 0; e < 2; ++e) {
             const AUDIO::engine &a = audio.engines[e];
-            std::fprintf(stderr, "[xbox360] audio engine %u: ring %08x control %08x index %u last valid %u remaining %u of %u%s, at %llu\n", e,
-                         a.list, a.control, a.index, a.last_valid, a.remaining, a.length, a.waiting ? " waiting" : "",
-                         static_cast<unsigned long long>(a.at));
+            std::fprintf(stderr,
+                         "[xbox360] audio engine %u: ring %08x control %08x index %u last valid %u remaining %u of %u%s, at %llu; "
+                         "held %u times for an unanswered interrupt\n",
+                         e, a.list, a.control, a.index, a.last_valid, a.remaining, a.length, a.waiting ? " waiting" : "",
+                         static_cast<unsigned long long>(a.at), a.holds);
         }
+        // XBOX360_RAM_DUMP_AT_END=path: RAM as free running left it (a hang's code and data).
+        if (const char *path = test_env("XBOX360_RAM_DUMP_AT_END"); path && ram)
+            if (FILE *f = std::fopen(path, "wb")) {
+                const size_t written = std::fwrite(ram, 1, RAM_SIZE, f);
+                std::fclose(f);
+                std::fprintf(stderr, "[xbox360] RAM written to %s (%zu bytes)\n", path, written);
+            }
+        for (const SATA::port *p : {&sata_dvd, &sata_hdd})
+            std::fprintf(stderr, "[xbox360] SATA %s: status %02x error %02x command count %02x, interrupt %d (seen %d, nIEN %d); "
+                                 "bus master command %02x status %02x\n",
+                         p->name, p->drive.status, p->drive.error, p->drive.sec_count, p->drive.irq, p->irq_seen, (p->drive.devctl >> 1) & 1,
+                         p->dma.command, p->dma.status);
         print_generation_causes(nullptr, 0);
         for (u32 slot = 0; slot < pci_reasserted.size(); ++slot)
             if (pci_reasserted[slot])
@@ -1181,6 +1231,16 @@ void core::run_free(u64 budget) {
             const char *poll = test_env("XBOX360_IDLE_POLL_US");
             idle_poll_ticks = poll ? std::max<u64>(1, host_clock.counter_hz * std::strtoull(poll, nullptr, 10) / 1'000'000) : 0;
             kicks_off = test_env("XBOX360_NO_KICKS") != nullptr;
+            if (const char *j = test_env("XBOX360_JITTER")) {
+                char *end{};
+                jitter_permille = static_cast<u32>(std::strtoul(j, &end, 10));
+                const u64 us = *end == ',' ? std::strtoull(end + 1, &end, 10) : 2000;
+                const u64 seed = *end == ',' ? std::strtoull(end + 1, nullptr, 10) : 1;
+                jitter_max_ticks = std::max<u64>(1, host_clock.counter_hz * us / 1'000'000);
+                for (u32 t = 0; t < HOST_THREADS; ++t) jitter_state[t] = (seed + t) * 0x9E3779B97F4A7C15ull | 1;
+                std::fprintf(stderr, "[xbox360] jitter: %u in 1000 turns paused up to %llu us (seed %llu)\n", jitter_permille,
+                             static_cast<unsigned long long>(us), static_cast<unsigned long long>(seed));
+            }
         }
         iic.new_round();
         for (auto &b : free_bells) b.rung.store(0, std::memory_order_relaxed);
@@ -1396,7 +1456,10 @@ void core::setup_ci() {
     // and written millions of times a second), and the audio engines' positions (+0x4, words: the
     // audio driver polls them). Found by the access's translation now; forgotten at any change.
     m.native_io = [](void *opaque, PPC::core &c, u64 ea, u32 size, bool store, PPC::jit::io_spec &s) {
-        return static_cast<core *>(opaque)->native_register(c, ea, size, store, s);
+        auto *self = static_cast<core *>(opaque);
+        if (!self->native_register(c, ea, size, store, s)) return false;
+        for (u32 r = 0; r < s.count; ++r) self->note_spec_page(c, s.ea + u64{r} * s.ea_stride);
+        return true;
     };
     m.code_page = [](void *opaque, PPC::core &, u64 ea, u32 &physical) {
         auto *self = static_cast<core *>(opaque);
@@ -1842,6 +1905,7 @@ int core::device_loop() {
         while (free_running.load(std::memory_order_acquire) && !pool.quit) {
             // The machine stops (failed): free running ends.
             u64 until = 0;
+            if (jitter_permille) jitter(DEVICE);
             if (!failed && device_timeline && !device_timeline_step(until)) failed = true;
             if (!failed && !device_turn()) failed = true;
             free_where[DEVICE].store(3, std::memory_order_relaxed);
@@ -1881,12 +1945,59 @@ bool core::device_timeline_step(u64 &until) {
     }
     if (!ok || std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire) >= end) free_wake(0);
     if (!ok) return false;
+    late_interrupts();
     until = std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire) >= end ? 0 : std::max<u64>(rt_counter_at(event), 1);
     free_where[DEVICE].store(11, std::memory_order_relaxed);
     if (audio_queued.load(std::memory_order_acquire) && host_clock.counter() - audio_queued_at > host_clock.counter_hz / 500) audio_work(true);
     free_where[DEVICE].store(5, std::memory_order_relaxed);
     free_collect();
     return true;
+}
+
+// XBOX360_LATE_IRQ=ms: a thread with an interrupt deliverable (pending above its priority) for that
+// long, its state printed (read without its lock: a diagnostic), every 20 ms while it lasts, at most
+// 400 lines.
+void core::late_interrupts() {
+    static const char *env = test_env("XBOX360_LATE_IRQ");
+    if (!env) return;
+    static const u64 after = host_clock.counter_hz * std::strtoull(env, nullptr, 10) / 1000;
+    static std::array<u64, THREADS> since{}, said{};
+    static u32 lines = 0;
+    const u64 now = host_clock.counter();
+    for (u32 t = 0; t < THREADS; ++t) {
+        const u8 v = iic.deliverable(t);
+        if (v == IIC::VECTOR_NONE) {
+            if (since[t] && said[t])
+                std::fprintf(stderr, "[xbox360 late interrupt] thread %u: taken after %.1f ms\n", t,
+                             1000.0 * static_cast<double>(now - since[t]) / static_cast<double>(host_clock.counter_hz));
+            since[t] = said[t] = 0;
+            continue;
+        }
+        if (!since[t]) since[t] = now;
+        if (now - since[t] < after || (said[t] && now - said[t] < host_clock.counter_hz / 50) || lines >= 400) continue;
+        said[t] = now;
+        ++lines;
+        PPC::core &c = threads[t];
+        std::fprintf(stderr,
+                     "[xbox360 late interrupt] thread %u: vector %02x deliverable %.1f ms; priority %02llx pending %08x, EE %d, pc %08llx lr "
+                     "%08llx, where %u, sleeping %d, parked %d, suspended %d, decrementer pending %d, controller version %u seen %u none %d; "
+                     "rung %d, last rung %.2f ms ago (asleep %d), asleep since %.2f ms ago, %llu WFI exits\n",
+                     t, v, 1000.0 * static_cast<double>(now - since[t]) / static_cast<double>(host_clock.counter_hz),
+                     static_cast<unsigned long long>(IIC::priority(iic.blocks[t])), IIC::pending(iic.blocks[t]),
+                     (c.regs.msr & PPC::MSR_EE) ? 1 : 0, static_cast<unsigned long long>(c.regs.pc & 0xffffffff),
+                     static_cast<unsigned long long>(c.regs.lr & 0xffffffff), free_where[t].load(std::memory_order_relaxed),
+                     free_bells[t].sleeping.load(std::memory_order_relaxed) ? 1 : 0, free_parked[t] ? 1 : 0,
+                     std::atomic_ref<bool>(c.suspended).load(std::memory_order_relaxed) ? 1 : 0,
+                     std::atomic_ref<bool>(c.dec_pending).load(std::memory_order_relaxed) ? 1 : 0,
+                     iic.version[t].load(std::memory_order_relaxed), iic_seen[t], iic_none[t] ? 1 : 0,
+                     free_bells[t].rung.load(std::memory_order_relaxed),
+                     1000.0 * static_cast<double>(now - std::min(now, late_wake[t].load(std::memory_order_relaxed) >> 1)) /
+                         static_cast<double>(host_clock.counter_hz),
+                     static_cast<int>(late_wake[t].load(std::memory_order_relaxed) & 1),
+                     1000.0 * static_cast<double>(now - std::min(now, late_slept[t].load(std::memory_order_relaxed))) /
+                         static_cast<double>(host_clock.counter_hz),
+                     static_cast<unsigned long long>(late_wfi[t].load(std::memory_order_relaxed)));
+    }
 }
 
 // The device thread's turn, under the GPU's lock: the timeline's owed steps (the millisecond's tick,
@@ -2380,6 +2491,8 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
     }
     std::memcpy(ram + state_run[0].first, state, state_run[0].second);
     std::memcpy(ram + state_run[1].first, state + state_run[0].second, state_run[1].second);
+    jsm::g_ram_write_log.note(ram + state_run[0].first, state_run[0].second);
+    if (state_run[1].second) jsm::g_ram_write_log.note(ram + state_run[1].first, state_run[1].second);
     c.regs.pc = c.next_address(c.regs.lr & ~3ull);
     return true;
 }
@@ -2446,12 +2559,13 @@ void core::profile_begin() {
     profile_write_wait = gpu_write_wait_ticks.load(std::memory_order_relaxed);
     profile_write = gpu_write_ticks.load(std::memory_order_relaxed);
     profile_renderer_wait = xenos_gpu.cp.renderer_ticks.load(std::memory_order_relaxed);
+    xenos_gpu.cp.clear_wait_reasons();
     profile_device = {device_runs.load(std::memory_order_relaxed), device_polls.load(std::memory_order_relaxed),
                       device_steps.load(std::memory_order_relaxed)};
     {
         const auto &s = ci.stats;
         profile_ci = {s.blocks_built, s.invalidated_blocks, s.contexts, s.misses, s.interp_exits, s.native_blocks,
-                      s.native_queued, s.native_stale, s.native_window_maps, s.interpreted};
+                      s.native_queued, s.native_stale, s.native_window_maps, s.interpreted, s.io_specs_forgotten, s.io_specs_blocks, s.cover_pages};
         const auto l = PPC::host_mmu::counters();
         profile_layer = {l.faults, l.read_maps, l.write_maps, l.evictions, l.publishes, l.dispatch_faults, l.code_invalidates};
         if (xenos_gpu.cp.renderer.times)
@@ -2508,6 +2622,7 @@ void core::profile_end() {
                      1000.0 * (gpu_write_wait_ticks.load(std::memory_order_relaxed) - profile_write_wait) / hz / secs,
                      1000.0 * (gpu_write_ticks.load(std::memory_order_relaxed) - profile_write) / hz / secs,
                      1000.0 * (xenos_gpu.cp.renderer_ticks.load(std::memory_order_relaxed) - profile_renderer_wait) / hz / secs);
+        xenos_gpu.cp.print_wait_reasons(secs);
         for (u32 k = 0; k < 3; ++k) {
             static const char *const HOOK[3] = {"waits", "hand-overs", "writes after"};
             const u64 n = xenos_gpu.cp.renderer_calls[k].load(std::memory_order_relaxed);
@@ -2523,12 +2638,14 @@ void core::profile_end() {
                          (device_steps.load(std::memory_order_relaxed) - profile_device[2]) / secs);
         {
             const auto &s = ci.stats;
-            const std::array<u64, 10> now = {s.blocks_built, s.invalidated_blocks, s.contexts, s.misses, s.interp_exits, s.native_blocks,
-                                             s.native_queued, s.native_stale, s.native_window_maps, s.interpreted};
+            const std::array<u64, 13> now = {s.blocks_built, s.invalidated_blocks, s.contexts, s.misses, s.interp_exits, s.native_blocks,
+                                             s.native_queued, s.native_stale, s.native_window_maps, s.interpreted, s.io_specs_forgotten,
+                                             s.io_specs_blocks, s.cover_pages};
             const auto d = [&](size_t i) { return static_cast<double>(now[i] - profile_ci[i]) / secs; };
-            std::fprintf(stderr, "[xbox360 profile] the CI a second: %.0f blocks built, %.0f invalidated, %.0f context switches, "
-                                 "%.0f misses, %.0f exits to the interpreter (%.0f instructions interpreted)\n",
-                         d(0), d(1), d(2), d(3), d(4), d(9));
+            std::fprintf(stderr, "[xbox360 profile] the CI a second: %.0f blocks built, %.0f invalidated (%.0f by %.0f translation changes "
+                                 "forgetting device specializations; %.0f pages for traces through a changed page), %.0f context switches, "
+                                 "%.0f misses, %.0f exits to the interpreter (%.0f instructions interpreted); %u device-specialized pages\n",
+                         d(0), d(1), d(11), d(10), d(12), d(2), d(3), d(4), d(9), ci.spec_ea_count.load(std::memory_order_relaxed));
             std::fprintf(stderr, "[xbox360 profile] the JIT a second: %.0f compiled, %.0f queued, %.0f stale, %.0f native faults mapping a page\n",
                          d(5), d(6), d(7), d(8));
             const auto l = PPC::host_mmu::counters();
@@ -2603,14 +2720,23 @@ void core::profile_end() {
     // 256 bytes after, as the CPU fetches it now.
     if (const char *folder = test_env("XBOX360_GUEST_PROFILE_CODE"))
         for (size_t i = 0; i < hottest.size() && i < 24; ++i) {
-            const u32 from = (hottest[i].second & ~3u) - 1024, to = (hottest[i].second & ~3u) + 256;
+            // Where the 1 KB before it does not translate (a page not in the TLB now), from its
+            // own 4 KB page's start.
+            const u32 pc = hottest[i].second & ~3u, to = pc + 256;
+            u32 from = pc - 1024;
             std::vector<u8> bytes;
             for (u32 ea = from; ea < to; ea += 4) {
                 const translation tr = translate(ea, access::fetch);
-                if (tr.what != translation::kind::ram || tr.physical + 4 > RAM_SIZE) break;
+                if (tr.what != translation::kind::ram || tr.physical + 4 > RAM_SIZE) {
+                    if (ea >= pc || from == std::max(pc - 1024, pc & ~0xfffu)) break;
+                    from = std::max(pc - 1024, pc & ~0xfffu);
+                    bytes.clear();
+                    ea = from - 4;
+                    continue;
+                }
                 bytes.insert(bytes.end(), ram + tr.physical, ram + tr.physical + 4);
             }
-            if (bytes.size() < 1280) continue;
+            if (bytes.size() < to - from) continue;
             char path[512];
             std::snprintf(path, sizeof path, "%s/%08x.bin", folder, from);
             if (FILE *f = std::fopen(path, "wb")) {
@@ -2624,6 +2750,20 @@ u32 core::finish_frame() {
     run_cpu(CYCLES_PER_FRAME);
     ++frames;
     xenos_gpu.cp.frame.store(frames, std::memory_order_relaxed);
+    if (xenos_gpu.cp.dumper) xenos_gpu.cp.dumper->frame_ended(frames);
+    if (!profile_trigger.empty() && profile_from == ~0ull - 1)
+        if (FILE *f = std::fopen(profile_trigger.c_str(), "rb")) {
+            std::fclose(f);
+            profile_from = frames + 1;
+            profile_to = profile_from + profile_count;
+        }
+    if (!gpu_trace_trigger.empty() && gpu_trace_from == ~0ull - 1)
+        if (FILE *f = std::fopen(gpu_trace_trigger.c_str(), "rb")) {
+            std::fclose(f);
+            gpu_trace_from = frames + 1;
+            gpu_trace_to = gpu_trace_from + gpu_trace_count;
+            std::fprintf(stderr, "[xbox360] GPU trace from frame %llu\n", static_cast<unsigned long long>(gpu_trace_from));
+        }
     if (gpu_trace_to) xenos_gpu.cp.tracing.store(frames >= gpu_trace_from && frames < gpu_trace_to, std::memory_order_relaxed);
     if (profile_to) {
         if (frames == profile_from) profile_start();
@@ -2638,9 +2778,18 @@ u32 core::finish_frame() {
             const double wall = static_cast<double>(now - rt_stats_counter) / static_cast<double>(host_clock.counter_hz);
             const double machine = static_cast<double>(machine_cycles - rt_stats_machine) / 3.2e9;
             const double waited = static_cast<double>(rt_wait_ticks - rt_stats_wait) / static_cast<double>(host_clock.counter_hz);
-            std::fprintf(stderr, "[xbox360 real time] frame %llu: %.2f s wall, %.2f s machine (%.0f%%), %.2f s waiting idle\n",
-                         static_cast<unsigned long long>(frames), wall, machine, 100.0 * machine / std::max(wall, 1e-9), waited);
+            // The game's frames: the scan-out's surface changing (a flip), or a resolve into the surface
+            // it shows (a game that copies each frame into one front buffer), a second of wall time.
+            const double flips = static_cast<double>(perf_flips.load(std::memory_order_relaxed) - rt_stats_flips);
+            const double fronts = static_cast<double>(xenos_gpu.cp.front_resolves.load(std::memory_order_relaxed) - rt_stats_fronts);
+            std::fprintf(stderr,
+                         "[xbox360 real time] frame %llu: %.2f s wall, %.2f s machine (%.0f%%), %.2f s waiting idle; %.1f flips a second, "
+                         "%.1f resolves into the front buffer\n",
+                         static_cast<unsigned long long>(frames), wall, machine, 100.0 * machine / std::max(wall, 1e-9), waited,
+                         flips / std::max(wall, 1e-9), fronts / std::max(wall, 1e-9));
         }
+        rt_stats_flips = perf_flips.load(std::memory_order_relaxed);
+        rt_stats_fronts = xenos_gpu.cp.front_resolves.load(std::memory_order_relaxed);
         rt_stats_counter = now;
         rt_stats_machine = machine_cycles;
         rt_stats_wait = rt_wait_ticks;

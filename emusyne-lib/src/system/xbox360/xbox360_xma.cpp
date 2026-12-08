@@ -1,5 +1,6 @@
 // The XMA decoder's contexts (xbox360_xma.h).
 #include "xbox360_xma.h"
+#include "helpers/ram_write_log.h"
 
 #include <cmath>
 #include <cstdio>
@@ -175,7 +176,10 @@ void xma_decoder::service(u8 *ram, u64 ram_size, u32 context_array, u64 at_time)
     // Their writes, in context order: the output rings, then the contexts' words.
     for (job &j : jobs) {
         context &c = *contexts[j.index];
-        for (const staged_block &b : c.staged) std::memcpy(ram + b.address, b.bytes, sizeof b.bytes);
+        for (const staged_block &b : c.staged) {
+            std::memcpy(ram + b.address, b.bytes, sizeof b.bytes);
+            jsm::g_ram_write_log.note(ram + b.address, sizeof b.bytes); // the emulator's store: the log's protection misses it
+        }
         c.staged.clear();
         frames += c.frames;
         broken += c.broken;

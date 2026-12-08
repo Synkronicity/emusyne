@@ -20,6 +20,16 @@ vec4 x_depth;
 
 vec4 xenos_interpolator(const uint i) { return i_interpolators[i]; }
 
+// A colour as its target's format holds it (color_clamp's bits for the target, shifted to bit 0:
+// bit 0 unsigned normalised, bit 4 7e3, bit 8 16:16:16:16 fixed): clamped, a NaN as 0 (the
+// hardware's conversions; tested by its bits, which a fast-math compiler cannot fold away).
+vec4 xenos_held(const vec4 v, const uint bits) {
+    if ((bits & 0x111u) == 0u) return v;
+    const vec2 range = (bits & 1u) != 0u ? vec2(0.0, 1.0) : (bits & 0x10u) != 0u ? vec2(0.0, 31.875) : vec2(-32.0, 32.0);
+    const bvec4 nan = greaterThan(floatBitsToUint(v) & 0x7fffffffu, uvec4(0x7f800000u));
+    return mix(clamp(v, range.x, range.y), vec4(0.0), nan);
+}
+
 // The generated parameters (SQ_PROGRAM_CNTL param_gen), by Xenia's notes: |xy| the pixel's position
 // on screen (whole numbers; less the window offset where the positions were moved by it), x negative
 // on a back face, y negative on a point; zw a point's coordinates (gl_PointCoord), else 0, z
@@ -54,16 +64,13 @@ void main() {
         if (!pass) discard;
     }
     // Each target's exponent bias scales what goes into it (after the alpha test, before blending).
-    // A 2:10:10:10 target held as half floats takes its colour clamped to [0, 1], as its own format would.
+    // A target held as half floats whose own format holds less takes its colour as that format
+    // would: 2:10:10:10 unsigned normalised [0, 1], 7e3 [0, 31.875], 16:16:16:16 fixed [-32, 32].
     const uint clamped = xenos_constants.color_clamp;
-    o_color0 = x_c0 * xenos_constants.color_scale[0];
-    o_color1 = x_c1 * xenos_constants.color_scale[1];
-    o_color2 = x_c2 * xenos_constants.color_scale[2];
-    o_color3 = x_c3 * xenos_constants.color_scale[3];
-    if ((clamped & 1u) != 0u) o_color0 = clamp(o_color0, 0.0, 1.0);
-    if ((clamped & 2u) != 0u) o_color1 = clamp(o_color1, 0.0, 1.0);
-    if ((clamped & 4u) != 0u) o_color2 = clamp(o_color2, 0.0, 1.0);
-    if ((clamped & 8u) != 0u) o_color3 = clamp(o_color3, 0.0, 1.0);
+    o_color0 = xenos_held(x_c0 * xenos_constants.color_scale[0], clamped);
+    o_color1 = xenos_held(x_c1 * xenos_constants.color_scale[1], clamped >> 1);
+    o_color2 = xenos_held(x_c2 * xenos_constants.color_scale[2], clamped >> 2);
+    o_color3 = xenos_held(x_c3 * xenos_constants.color_scale[3], clamped >> 3);
 #ifdef XENOS_DEPTH
     gl_FragDepth = clamp(x_depth.x, 0.0, 1.0);
 #endif

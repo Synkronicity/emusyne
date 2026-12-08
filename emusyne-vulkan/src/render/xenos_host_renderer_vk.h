@@ -29,6 +29,8 @@ struct xenos_host_renderer {
     // For a frontend's metrics: the render worker's time drawing jobs, and the machine's time
     // waiting on them to settle (host nanoseconds), and the jobs drawn.
     std::atomic<u64> busy_ns{0}, wait_ns{0}, jobs_done{0};
+    // The last resolve (render_command::serial) whose bytes are in RAM (xenos_renderer::retire).
+    std::atomic<u64> retired_serial{0};
 
 private:
     struct job_result {
@@ -40,6 +42,8 @@ private:
     static bool settle_hook(void *context, u64 job, u8 *ram, u64 ram_size, char *why, size_t why_size);
     static u64 write_later_hook(void *context, u32 at, u32 stored);
     static void times_hook(void *context, u64 &busy, u64 &jobs, u64 &queue_wait);
+    static u64 retired_serial_hook(void *context);
+    static bool finished_hook(void *context, u64 job);
     void host(int (*fn)(void *), void *context);
 
     XBOX360::XENOS::core *cp{};

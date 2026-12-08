@@ -1,7 +1,11 @@
 #include <algorithm>
 #include <bit>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <map>
+#include <mutex>
+#include <string>
 
 #include "helpers/ram_write_log.h"
 #include "helpers/report_unmodelled.h"
@@ -53,12 +57,13 @@ void core::reset() {
     cpu_int_status = cpu_int_cntl = 0;
     bin_mask = bin_select = ~0ull;
     pending.clear();
+    late_interrupts.clear();
     pending_job = 0;
     jobs_unsettled = false;
     textures = {};
     batch_resolves = false;
     resolve_trace = test_env("XBOX360_RESOLVE_TRACE") != nullptr;
-    draw_trace = resolve_trace && test_env("XBOX360_RESOLVE_TRACE")[0] == '2';
+    draw_trace = resolve_trace && (test_env("XBOX360_RESOLVE_TRACE")[0] == '2' || test_env("XBOX360_RESOLVE_TRACE")[0] == '3');
     waiting = false;
     posted.store(false, std::memory_order_relaxed);
     posted_wptr.store(0, std::memory_order_relaxed);
@@ -122,6 +127,48 @@ bool core::flush_batch() {
     return true;
 }
 
+namespace {
+struct wait_reason {
+    u64 count{}, ticks{};
+};
+std::mutex wait_reasons_lock;
+std::map<std::string, wait_reason> wait_reasons;
+// The reason with its hex numbers (4 digits or more) blanked: one line per kind of wait.
+std::string reason_kind(const char *reason) {
+    std::string out;
+    for (const char *p = reason; *p;) {
+        size_t n = 0;
+        while (std::isxdigit(static_cast<unsigned char>(p[n]))) ++n;
+        if (n >= 4 && (p == reason || !std::isalnum(static_cast<unsigned char>(p[-1])))) {
+            out += '#';
+            p += n;
+        } else if (n) {
+            out.append(p, n);
+            p += n;
+        } else out += *p++;
+    }
+    return out;
+}
+} // namespace
+
+void core::clear_wait_reasons() {
+    const std::lock_guard held(wait_reasons_lock);
+    wait_reasons.clear();
+}
+
+void core::print_wait_reasons(double seconds) {
+    const std::lock_guard held(wait_reasons_lock);
+    if (wait_reasons.empty()) return;
+    std::vector<std::pair<std::string, wait_reason>> v(wait_reasons.begin(), wait_reasons.end());
+    std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second.ticks > b.second.ticks; });
+    u64 hz;
+    asm volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    for (size_t i = 0; i < v.size() && i < 25; ++i)
+        std::fprintf(stderr, "[xbox360 profile]   wait: %.1f a second, %.0f us each: %s\n", v[i].second.count / seconds,
+                     1e6 * v[i].second.ticks / hz / v[i].second.count, v[i].first.c_str());
+    wait_reasons.clear();
+}
+
 bool core::settle_pending(const char *reason, char *why, size_t why_size) {
     if (!jobs_unsettled) return true;
     deferred_writes.clear();
@@ -138,7 +185,15 @@ bool core::settle_pending(const char *reason, char *why, size_t why_size) {
     renderer_ticks.fetch_add(t1 - t0, std::memory_order_relaxed);
     renderer_calls[0].fetch_add(1, std::memory_order_relaxed);
     renderer_call_ticks[0].fetch_add(t1 - t0, std::memory_order_relaxed);
-    return ok;
+    static const bool count_reasons = test_env("XBOX360_WAIT_REASONS") != nullptr;
+    if (count_reasons) {
+        const std::lock_guard held(wait_reasons_lock);
+        wait_reason &r = wait_reasons[reason_kind(reason)];
+        ++r.count;
+        r.ticks += t1 - t0;
+    }
+    // Everything handed over is done: the interrupts that waited for it raised.
+    return ok && (late_interrupts.empty() || raise_late(why, why_size));
 }
 
 bool core::ram_write(u32 address, u32 value, char *why, size_t why_size) {
@@ -155,7 +210,7 @@ bool core::ram_write(u32 address, u32 value, char *why, size_t why_size) {
             u64 w0, w1;
             asm volatile("mrs %0, cntvct_el0" : "=r"(w0));
             pending_job = renderer.write_later(renderer.context, at, gpu_swap(value, address));
-            if (deferred_writes.size() < 256) deferred_writes.push_back(at & ~3u);
+            if (deferred_writes.size() < DEFERRED_LIMIT || deferred_writes.contains(at & ~3u)) deferred_writes[at & ~3u] = gpu_swap(value, address);
             else deferred_overflow = true; // too many to list: any poll waits
             asm volatile("mrs %0, cntvct_el0" : "=r"(w1));
             renderer_ticks.fetch_add(w1 - w0, std::memory_order_relaxed);
@@ -194,6 +249,9 @@ bool core::write_register(u32 index, u32 value, char *why, size_t why_size) {
         if (!port.board_register(port.context, index, true, value, handled, why, why_size)) return false;
         if (handled) return true;
     }
+    static const bool packet_trace = test_env("XBOX360_RESOLVE_TRACE") && test_env("XBOX360_RESOLVE_TRACE")[0] == '3';
+    if (packet_trace && tracing.load(std::memory_order_relaxed) && ((index >= REG::SCRATCH_REG0 && index <= REG::SCRATCH_REG7) || index == 0x5c8))
+        std::fprintf(stderr, "[xenos cp] %.3f ms register %04x = %08x\n", trace_ms(), index, value);
     if (index >= REG::SCRATCH_REG0 && index <= REG::SCRATCH_REG7) {
         file[index] = value;
         const u32 n = index - REG::SCRATCH_REG0;
@@ -388,7 +446,18 @@ bool core::mmio(u32 index, bool writing, u32 &value, bool &handled, char *why, s
     return true;
 }
 
+bool core::raise_late(char *why, size_t why_size) {
+    while (!late_interrupts.empty() && (!renderer.finished || renderer.finished(renderer.context, late_interrupts.front().first))) {
+        const u32 mask = late_interrupts.front().second;
+        late_interrupts.pop_front();
+        cpu_int_status.fetch_or(mask, std::memory_order_acq_rel);
+        if (!port.interrupt || !port.interrupt(port.context, mask, why, why_size)) return false;
+    }
+    return true;
+}
+
 bool core::retry(char *why, size_t why_size) {
+    if (!late_interrupts.empty() && !raise_late(why, why_size)) return false;
     if (!waiting) return true;
     waiting = false;
     return run(why, why_size);
@@ -423,6 +492,7 @@ bool core::run(char *why, size_t why_size) {
     } session{textures};
 
     if (!jsm::g_ram_write_log.active()) textures.run.clear();
+    if (!late_interrupts.empty() && !raise_late(why, why_size)) return false;
     if (halted()) {
         report_unmodelled("xenos CP", "the ring written while the micro-engine is halted (CP_ME_CNTL bit 28): held");
         return true;
@@ -548,6 +618,10 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
         }
         return true;
     }
+    // XBOX360_RESOLVE_TRACE=3 in the traced frames: every packet.
+    static const bool packet_trace = test_env("XBOX360_RESOLVE_TRACE") && test_env("XBOX360_RESOLVE_TRACE")[0] == '3';
+    if (packet_trace && tracing.load(std::memory_order_relaxed))
+        std::fprintf(stderr, "[xenos cp] %.3f ms packet %02x, %u words\n", trace_ms(), opcode, count);
     switch (opcode) {
         case NOP:
         case ME_INIT:
@@ -575,6 +649,19 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             u32 info = 0, poll = 0, ref = 0, mask = 0, wait_or_reg = 0, data = 0;
             if (!word(info) || !word(poll) || !word(ref) || !word(mask) || !word(wait_or_reg)) return false;
             if (opcode == COND_WRITE && !word(data)) return false;
+            const auto passes = [&](u32 value) {
+                value &= mask;
+                switch (info & 7) {
+                    case 0: return false;
+                    case 1: return value < ref;
+                    case 2: return value <= ref;
+                    case 3: return value == ref;
+                    case 4: return value != ref;
+                    case 5: return value >= ref;
+                    case 6: return value > ref;
+                    default: return true;
+                }
+            };
             u32 v = 0;
             if (info & 0x10) {
                 // Waits for the renderer only where the word may be its to write: in a pending
@@ -582,24 +669,47 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 u32 at = 0;
                 if (!physical(poll, at, why, why_size)) return false;
                 static const bool every_poll = test_env("XBOX360_POLL_SETTLE") != nullptr;
-                bool theirs = every_poll || deferred_overflow || std::find(deferred_writes.begin(), deferred_writes.end(), at & ~3u) != deferred_writes.end();
-                for (const auto &p : pending) theirs |= at < p.end && at + 4 > p.begin;
-                if ((theirs && !settle_pending("a memory poll", why, why_size)) || !ram_read(poll, v, why, why_size)) return false;
+                bool resolve = false;
+                for (const auto &p : pending) resolve |= at < p.end && at + 4 > p.begin;
+                const auto later = deferred_writes.find(at & ~3u);
+                const bool theirs = every_poll || deferred_overflow || resolve || later != deferred_writes.end();
+                // A word only the renderer's later write sets, to a value that passes: on the
+                // hardware the CP waits until the work before that write is done, and the ring's
+                // next commands run after it there anyway; passed now. (A value that does not pass
+                // is waited for and read, in case the CPU writes the word meanwhile.)
+                if (!every_poll && !deferred_overflow && !resolve && later != deferred_writes.end() && passes(gpu_swap(later->second, poll))) {
+                    v = gpu_swap(later->second, poll);
+                    ++polls_assumed;
+                    static const bool count_reasons = test_env("XBOX360_WAIT_REASONS") != nullptr;
+                    if (count_reasons) {
+                        const std::lock_guard held(wait_reasons_lock);
+                        ++wait_reasons["(not waited: a memory poll passed on the renderer's later write)"].count;
+                    }
+                } else {
+                    // The reason by case (XBOX360_WAIT_REASONS): a pending resolve's destination, the
+                    // writes list overflowed, or the renderer's later write not passing (its distance
+                    // from the reference).
+                    char reason[160] = "a memory poll";
+                    if (resolve) std::snprintf(reason, sizeof reason, "a memory poll (in a pending resolve's destination)");
+                    else if (deferred_overflow) std::snprintf(reason, sizeof reason, "a memory poll (the later writes' list overflowed)");
+                    else if (later != deferred_writes.end())
+                        std::snprintf(reason, sizeof reason, "a memory poll (function %u; the reference less the renderer's later write %d)", info & 7,
+                                      std::clamp(static_cast<i32>(ref - (gpu_swap(later->second, poll) & mask)), -999, 999));
+                    if ((theirs && !settle_pending(reason, why, why_size)) || !ram_read(poll, v, why, why_size)) return false;
+                    // XBOX360_POLL_LOG=n: the first n polls that waited or read RAM, and what they found.
+                    static long poll_log = test_env("XBOX360_POLL_LOG") ? std::atol(test_env("XBOX360_POLL_LOG")) : 0;
+                    if (poll_log > 0 && theirs) {
+                        --poll_log;
+                        std::fprintf(stderr, "[xenos cp] poll %08x (function %u, reference %08x, mask %08x)%s: %s; read %08x, %s\n", poll, info & 7, ref,
+                                     mask, opcode == COND_WRITE ? " a COND_WRITE" : "", theirs ? reason : "not the renderer's", v & mask,
+                                     passes(v) ? "passes" : "holds");
+                    }
+                }
             } else if (!read_register(poll, v, why, why_size)) {
                 return false;
             }
+            const bool match = passes(v);
             v &= mask;
-            bool match = false;
-            switch (info & 7) {
-                case 0: match = false; break;
-                case 1: match = v < ref; break;
-                case 2: match = v <= ref; break;
-                case 3: match = v == ref; break;
-                case 4: match = v != ref; break;
-                case 5: match = v >= ref; break;
-                case 6: match = v > ref; break;
-                default: match = true; break;
-            }
             if (opcode == WAIT_REG_MEM && draw_trace && tracing.load(std::memory_order_relaxed))
                 std::fprintf(stderr, "[xenos cp] %.3f ms WAIT_REG_MEM %s %08x = %08x (mask %08x, function %u, reference %08x): %s\n",
                              trace_ms(), (info & 0x10) ? "memory" : "register", poll, v, mask, info & 7, ref, match ? "passes" : "holds");
@@ -813,9 +923,20 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 std::snprintf(why, why_size, "Xenos CP: INTERRUPT (%08x) with no interrupt line connected", mask);
                 return false;
             }
-            cpu_int_status.fetch_or(mask, std::memory_order_acq_rel);
             if (draw_trace && tracing.load(std::memory_order_relaxed)) std::fprintf(stderr, "[xenos cp] %.3f ms INTERRUPT %08x\n", trace_ms(), mask);
-            if (!settle_pending("an interrupt", why, why_size)) return false;
+            // With work handed to the renderer not done yet: raised once it is (raise_late, at each
+            // run and tick), the ring going on meanwhile, as the CP goes on past it on the hardware
+            // (its callback sees what came before it done either way). Waiting for the renderer here
+            // held the ring ~20 ms at a time, 13 times a second at BioShock Infinite's menu.
+            // XBOX360_INTERRUPT_SETTLE=1: waited for, as before.
+            static const bool settle_first = test_env("XBOX360_INTERRUPT_SETTLE") != nullptr;
+            if (!settle_first && jobs_unsettled && async_resolves.load(std::memory_order_relaxed) && renderer.finished) {
+                if (!flush_batch()) return false;
+                late_interrupts.emplace_back(pending_job, mask);
+                return raise_late(why, why_size) && skip_rest();
+            }
+            if (!settle_pending("an interrupt", why, why_size) || !raise_late(why, why_size)) return false;
+            cpu_int_status.fetch_or(mask, std::memory_order_acq_rel);
             return port.interrupt(port.context, mask, why, why_size) && skip_rest();
         }
         case DRAW_INDX:
@@ -910,6 +1031,12 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         std::fprintf(stderr, "\n");
         return false;
     };
+    // Pending resolves whose bytes the renderer has put in RAM since: pending no more.
+    if (!pending.empty() && renderer.retired_serial) {
+        const u64 retired = renderer.retired_serial(renderer.context);
+        std::erase_if(pending, [&](const pending_surface &p) { return p.serial && p.serial <= retired; });
+        retired_seen = std::max(retired_seen, retired);
+    }
     if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded, why,
                  why_size, pending, &textures))
         return stopping();
@@ -1053,13 +1180,18 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         }
     }
     c.traced = (resolve_trace || draw_trace) && trace_now;
+    c.retired_seen = retired_seen;
     // Textures the index dropped ride with this command; a resolve may write what this run
     // hashed.
     if (!textures.dropped.empty()) c.drop_textures = std::move(textures.dropped), textures.dropped.clear();
     if (resolve && !jsm::g_ram_write_log.active()) textures.run.clear();
     if (resolve && async_resolves.load(std::memory_order_relaxed)) {
-        // Handed over, not waited for: its destination pending until the next wait.
+        // Handed over, not waited for: its destination pending until it retires or the next wait.
+        c.serial = ++resolve_serial;
         pending_surface p;
+        p.serial = c.serial;
+        p.gpu = c.gpu_memory;
+        const bool chained = c.chain;
         if (c.copy && !c.memory.empty()) {
             p.begin = c.memory[0].address;
             p.end = p.begin + static_cast<u32>(c.memory[0].bytes.size());
@@ -1087,9 +1219,32 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         batch_resolves = true;
         if (++resolves_held >= per_batch || commands.size() >= 256) flush_batch();
         jobs_unsettled = true;
-        if (p.end > p.begin) pending.push_back(p);
+        if (p.end > p.begin) {
+            // Its region: a new one, or, carried on (chain), the one every pending resolve it
+            // overlaps is in now (theirs joined, as the renderer joins its copies).
+            p.region = ++region_count;
+            if (chained) {
+                std::vector<u32> joined;
+                for (const auto &q : pending)
+                    if (q.gpu && q.begin < p.end && q.end > p.begin) joined.push_back(q.region);
+                for (auto &q : pending)
+                    if (std::find(joined.begin(), joined.end(), q.region) != joined.end()) q.region = p.region;
+            }
+            // One entry a destination where carried on: the resolve into one pending already stands
+            // for both until it retires, and the copy holds more than one resolve (no picture of
+            // it). Else its own entry (a whole surface over a pending one not GPU-kept).
+            const auto same = std::find_if(pending.begin(), pending.end(), [&](const pending_surface &q) { return q.begin == p.begin; });
+            if (same == pending.end() || !chained) pending.push_back(p);
+            else {
+                p.end = std::max(p.end, same->end);
+                p.picture = false;
+                *same = p;
+            }
+        }
         return true;
     }
+    // Waited for: nothing reads its destination before it is in RAM (no GPU copy of it kept).
+    c.gpu_memory = c.chain = false;
     commands.push_back(std::move(c));
     if (resolve) return hand_over(true, why, why_size);
     return commands.size() < 256 || hand_over(false, why, why_size);

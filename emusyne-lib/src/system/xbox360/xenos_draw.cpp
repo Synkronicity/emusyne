@@ -45,6 +45,13 @@ u32 swap(u32 v, u32 mode) {
 std::span<const pending_surface> unsettled;
 texture_index *held_textures{};
 
+// The renderer's GPU copies of pending resolves' destinations (render_command::gpu_memory,
+// texture_pending); XBOX360_NO_GPU_MEMORY=1: none (textures from pending resolves waited for).
+bool gpu_memory_on() {
+    static const bool off = test_env("XBOX360_NO_GPU_MEMORY") != nullptr;
+    return !off;
+}
+
 bool overlaps_pending(u32 address, u32 bytes) {
     for (const auto &p : unsettled)
         if (u64{address} < p.end && u64{address} + bytes > p.begin) return true;
@@ -190,7 +197,7 @@ bool copy_textures(const shader &s, u32 met, const u8 *ram, u64 ram_size, render
     for (const auto &st : s.program.steps) {
         if (st.what != UCODE::step::kind::texture_fetch || !UCODE::runs(st, met)) continue;
         const u32 slot = st.tfetch.slot;
-        if (out.textures[slot] >= 0 || out.texture_links[slot] || out.texture_keys[slot]) continue;
+        if (out.textures[slot] >= 0 || out.texture_links[slot] || out.texture_keys[slot] || out.texture_pending[slot]) continue;
         const u32 *c = &out.fetch[6 * slot];
         if ((c[0] & 3) != 2) {
             // A fetch from a slot whose constant is not a texture's (BioShock Infinite's first draws
@@ -276,6 +283,33 @@ bool copy_textures(const shader &s, u32 met, const u8 *ram, u64 ram_size, render
                 if (p.begin == address && p.picture && format == (p.is_float ? TF_32_FLOAT : TF_8_8_8_8) && dimension == 1 && !stacked && tiled &&
                     pitch == p.pitch && !p.rect_x && !p.rect_y && width == p.rect_w && height == p.rect_h && ((c[1] >> 6) & 3) == p.endian)
                     link = &p;
+            if (!link && gpu_memory_on()) {
+                // Every pending resolve it overlaps kept in one of the renderer's GPU copies (one
+                // region), its bytes within the range that region's pending resolves span: decoded
+                // there from what the resolves wrote.
+                u32 region = 0;
+                bool one = true;
+                for (const auto &p : unsettled)
+                    if (u64{address} < p.end && u64{address} + bytes > p.begin) {
+                        one &= p.gpu && p.region && (!region || p.region == region);
+                        region = p.region;
+                    }
+                u64 lo = ~0ull, hi = 0;
+                if (one && region)
+                    for (const auto &p : unsettled)
+                        if (p.region == region) lo = std::min<u64>(lo, p.begin), hi = std::max<u64>(hi, p.end);
+                if (one && region && texture_gpu_kind(format) >= 0) {
+                    out.texture_pending[slot] = address + 1;
+                    if (lo <= address && u64{address} + bytes <= hi) continue;
+                    // Running past that range (rows past the resolves' extent, or earlier resolves'
+                    // strips retired since): the rest is in RAM. Its bytes as they are, the range's
+                    // laid over them from the copy.
+                    out.texture_overlay_begin[slot] = static_cast<u32>(std::max<u64>(lo, address));
+                    out.texture_overlay_end[slot] = static_cast<u32>(std::min<u64>(hi, u64{address} + bytes));
+                    if (!copy_memory(ram, ram_size, address, bytes, out, out.textures[slot], "a texture", why, why_size)) return false;
+                    continue;
+                }
+            }
             if (!link) {
                 out.needs_settle = true;
                 static char detail[256];
@@ -637,8 +671,21 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
             const u32 last = ((out.rect_y + out.rect_h - 1) >> 5) * (aligned_pitch >> 5) + ((out.rect_x + out.rect_w - 1) >> 5);
             dest_bytes = std::max(dest_bytes, (last + 1) << (10 + dest_log2));
         }
-        if (overlaps_pending(out.reg(CTX::RB_COPY_DEST_BASE), dest_bytes) &&
-            (out.rect_x || out.rect_y || out.rect_w < pitch || out.rect_h < height)) {
+        // Into the renderer's GPU copy of its destination too (every kind allowed above): a texture
+        // read from it before it is in RAM is decoded there (texture_pending). Over pending
+        // resolves' destinations all kept so, their copies are carried on, joined into one (chain);
+        // else it starts from the bytes captured here, and only a rectangle over the whole surface
+        // may go on past another pending resolve's (nothing of the old surface is kept).
+        const u32 dest = out.reg(CTX::RB_COPY_DEST_BASE);
+        bool overlapped = false, same = true;
+        for (const auto &p : unsettled)
+            if (u64{dest} < p.end && u64{dest} + dest_bytes > p.begin) {
+                overlapped = true;
+                same &= p.gpu;
+            }
+        out.gpu_memory = gpu_memory_on();
+        out.chain = out.gpu_memory && overlapped && same;
+        if (overlapped && !out.chain && (out.rect_x || out.rect_y || out.rect_w < pitch || out.rect_h < height)) {
             out.needs_settle = true;
             out.needs_settle_why = "a resolve into part of a pending one's destination";
             return true;
@@ -689,6 +736,11 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
     std::copy_n(file + UCODE::LOOP_BASE, UCODE::LOOP_COUNT, out.loops.begin());
     out.vertices.fill(-1);
     out.textures.fill(-1);
+    // Captured again after a wait: what linked to a pending resolve then is in RAM now.
+    out.texture_links.fill(0);
+    out.texture_pending.fill(0);
+    out.texture_overlay_begin.fill(0);
+    out.texture_overlay_end.fill(0);
     const u32 mode = out.reg(CTX::RB_MODECONTROL) & 7;
     const u32 source = (initiator >> 6) & 3;
     if (source != SOURCE_AUTO_INDEX && source != SOURCE_DMA) return fail(why, why_size, "a draw's indices from the packet", initiator);

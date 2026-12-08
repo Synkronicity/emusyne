@@ -15,6 +15,7 @@
 //     base (u32 each); the vertex and pixel shaders' blobs (u64 each, 0 none); the registers it
 //     changed (a count, then index and value); the ranges read (a count, then address, size and
 //     blob); whether it ran (u32 1) or stopped the machine (0), and why (a count, then its bytes).
+#include <atomic>
 #include <cstdio>
 #include <span>
 #include <string>
@@ -55,9 +56,16 @@ struct dump_event {
 
 struct dump_writer {
     ~dump_writer();
-    // XBOX360_DUMP's form: path[,first frame[,frames]] (frames 0 or none: until the machine stops).
+    // XBOX360_DUMP's form: path[,first frame[,frames]] (frames 0 or none: until the machine stops). The
+    // first frame may be @file instead: the dump starts at the frame after that file appears (a watcher
+    // makes it once the stills show the screen wanted, where a run's timing varies).
     bool open(const std::string &spec, u32 register_count, std::string &error);
-    [[nodiscard]] bool wanted(u64 frame) const { return file && frame >= first && (!count || frame < first + count); }
+    [[nodiscard]] bool wanted(u64 frame) const {
+        const u64 from = first.load(std::memory_order_relaxed);
+        return file && frame >= from && (!count || frame < from + count);
+    }
+    // At each frame's end (the machine's thread): looks for the trigger file.
+    void frame_ended(u64 frame);
     // A draw packet's inputs before it runs; its reads are noted while it runs (g_reads).
     void begin(u64 frame, const u32 *registers, std::span<const u32> vs_words, std::span<const u32> ps_words, u32 initiator,
                u32 dma_base, u32 dma_size, u32 front);
@@ -70,7 +78,9 @@ private:
     u64 blob(const void *data, size_t size);
     void record(u32 tag, const std::vector<u8> &payload);
     FILE *file{};
-    u64 first{}, count{};
+    std::atomic<u64> first{};
+    u64 count{};
+    std::string trigger;
     std::vector<u32> shadow;
     std::unordered_set<u64> written;
     dump_event pending;

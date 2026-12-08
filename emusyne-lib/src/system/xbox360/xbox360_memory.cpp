@@ -1,4 +1,5 @@
 #include <optional>
+#include "helpers/ram_write_log.h"
 #include <atomic>
 #include <bit>
 #include <cstdio>
@@ -169,7 +170,33 @@ translation core::classify(translation t, u64 physical) {
 // context (mapping_changes, in the CI's key). XBOX360_MMU_TRACE=1 prints them.
 void core::mapping_changed(const PPC::mapping_change &c) {
     const machine_guard guard(*this);
-    ci.io_specs_stale(c); // a specialized device cell's address may reach elsewhere now
+    // A specialized device cell's address may reach elsewhere now. A TLB entry's change reaches
+    // only the EAs the changing core's two threads' SLBs give its VSID (as precise_tlb_change finds
+    // them; real mode's below 256 MB for VSID 0): the cells' pages are compared with those, not
+    // with every segment's offset (the hypervisor reloads thousands of entries a second in a game,
+    // and the CI's own test, past its list's pages, forgot every cell at each; 2026-12-08).
+    static const bool coarse = test_env("XBOX360_COARSE_SPECS") != nullptr;
+    if (const u32 n = ci.spec_ea_count.load(std::memory_order_acquire); !coarse && c.kind == PPC::mapping_change::tlb_entry && n && n <= ci.spec_eas.size()) {
+        bool hit = false;
+        const u32 first = cpu().regs.pir & ~1u;
+        for (u32 t = first; t < first + 2 && t < THREADS && !hit; ++t) {
+            u64 esids[8];
+            const u32 k = threads[t].esids_for_vsid(c.vsid, esids, 8);
+            if (k == 8) hit = true; // more than it lists
+            for (u32 i = 0; i < k && !hit; ++i)
+                for (u32 j = 0; j < n && !hit; ++j) {
+                    const u64 ea = ci.spec_eas[j].load(std::memory_order_relaxed), at = (esids[i] << 28) + c.begin;
+                    // Reached, and mapped elsewhere now (not the same entry loaded again, nor gone:
+                    // a page reloaded later is looked at then).
+                    hit = ea + 0x1000 > at && ea < at + (c.end - c.begin) && spec_page_moved(t, ea);
+                }
+        }
+        for (u32 j = 0; j < n && !c.vsid && !hit; ++j) {
+            const u64 ea = ci.spec_eas[j].load(std::memory_order_relaxed);
+            hit = ea + 0x1000 > c.begin && ea < c.end;
+        }
+        if (hit) ci.io_specs_hit();
+    } else ci.io_specs_stale(c);
     xlat_epoch.fetch_add(1, std::memory_order_relaxed);
     if (!precise_tlb_change(c)) {
         ++mapping_changes;
@@ -323,6 +350,9 @@ bool core::sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, 
             auto *m = static_cast<core *>(ctx);
             if (!m->ram || address + bytes > RAM_SIZE) return false;
             std::memcpy(m->ram + address, in, bytes);
+            // A store from the emulator's own code, which the RAM write log's protection does not
+            // see: noted (a texture streamed from disc is read by the GPU after it).
+            jsm::g_ram_write_log.note(m->ram + address, bytes);
             return true;
         }};
     port.run_dma(mem);
@@ -382,6 +412,7 @@ bool core::ohci_bus_master(u32 which) const {
                 auto *m = static_cast<core *>(ctx);
                 if (!m->ram || static_cast<u64>(address) + size > RAM_SIZE) return false;
                 std::memcpy(m->ram + address, data, size);
+                jsm::g_ram_write_log.note(m->ram + address, size);
                 return true;
             }};
 }
@@ -447,6 +478,41 @@ void core::audio_publish() {
 // end of interrupt, +0x60 and +0x68 written, the latter setting the priority too), and the audio
 // engines' positions (+0x4, words: the audio driver polls them). Found by the access's translation now
 // (thread c's); forgotten at any change.
+void core::note_spec_page(PPC::core &c, u64 ea) {
+    // Translated pages only (real mode's do not go through the TLB, but for VSID 0, which
+    // mapping_changed takes as moved).
+    if (!(c.regs.msr & PPC::MSR_DR)) return;
+    PPC::core::segment seg;
+    PPC::core::tlb_hit hit;
+    if (!c.segment_lookup(ea, false, seg) || !c.tlb_translate(seg.vsid, ea, seg.shift, false, hit)) return;
+    const u64 page = ea & ~0xfffull;
+    const u32 n = std::min(spec_page_count.load(std::memory_order_acquire), SPEC_PAGES);
+    for (u32 i = 0; i < n; ++i)
+        if (spec_page_ea[i].load(std::memory_order_relaxed) == page) {
+            spec_page_physical[i].store((hit.physical & ~0xfffull) | 1, std::memory_order_release);
+            return;
+        }
+    const u32 i = spec_page_count.fetch_add(1, std::memory_order_acq_rel);
+    if (i >= SPEC_PAGES) return;
+    spec_page_ea[i].store(page, std::memory_order_relaxed);
+    spec_page_physical[i].store((hit.physical & ~0xfffull) | 1, std::memory_order_release);
+}
+
+bool core::spec_page_moved(u32 t, u64 ea) {
+    const u64 page = ea & ~0xfffull;
+    const u32 n = std::min(spec_page_count.load(std::memory_order_acquire), SPEC_PAGES);
+    for (u32 i = 0; i < n; ++i) {
+        if (spec_page_ea[i].load(std::memory_order_relaxed) != page) continue;
+        const u64 was = spec_page_physical[i].load(std::memory_order_acquire);
+        if (!(was & 1)) return true;
+        PPC::core::segment seg;
+        PPC::core::tlb_hit hit;
+        if (!threads[t].segment_lookup(ea, false, seg) || !threads[t].tlb_translate(seg.vsid, ea, seg.shift, false, hit)) return false;
+        return (hit.physical & ~0xfffull) != (was & ~0xfffull);
+    }
+    return true; // not noted (real mode, or past the list): taken as moved
+}
+
 bool core::native_register(PPC::core &c, u64 ea, u32 size, bool store, PPC::jit::io_spec &s) {
     // XBOX360_NO_IO_SPECS=1: none; =iic or =audio: that one's not.
     static const char *off = std::getenv("XBOX360_NO_IO_SPECS");
@@ -512,7 +578,17 @@ bool core::native_register(PPC::core &c, u64 ea, u32 size, bool store, PPC::jit:
 bool core::audio_interrupt() { return pci_line(12, audio.irq(), audio_irq); }
 
 void core::audio_note(char kind, u32 offset, u32 value, bool raised) {
-    if (audio_events.empty()) return;
+    if (audio_events.empty() || audio_events_frozen) return;
+    if (!audio.engines[0].waiting) {
+        audio_wait_since = 0;
+    } else if (!audio_wait_since) {
+        audio_wait_since = machine_cycles;
+    } else if (machine_cycles - audio_wait_since > 320'000'000) {
+        audio_events_frozen = true;
+        std::fprintf(stderr, "[xbox360] audio engine 0 waiting 100 ms since %llu: its event log stops\n",
+                     static_cast<unsigned long long>(audio_wait_since));
+        return;
+    }
     audio_event &e = audio_events[audio_event_count++ % audio_events.size()];
     e.at = machine_cycles;
     for (u32 i = 0; i < 2; ++i) e.control[i] = audio.engines[i].control, e.position[i] = audio.position(i);
