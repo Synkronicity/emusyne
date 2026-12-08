@@ -75,7 +75,7 @@ Boots the BIOS to BASIC, and you can do some BASIC stuff. I've managed to get a 
 To run a .PRG, do file...load with it. Then after it boots to BASIC, click the "Load selected file" button in the "Core Options" window. Now type run then enter.
 
 ## Casio PV-1000
-![PV-1000 game](images/pv1000_1.png "PV-1000 game")
+![PV-1000 game](images/pv1000_1.png "PV-1000 game")![PV-1000 game](images/pv1000_2.png "PV-1000 game")![PV-1000 game](images/pv1000_3.png "PV-1000 game")
 
 Works with all games!
 
@@ -158,12 +158,12 @@ Plays roughly 40-60%? of the library fine? There's tons of accuracy issues with 
 - Various game issues, and plenty of them
 
 ## NeoGeo
-![NeoGeo game](images/neogeo1.png "NeoGeo game")![NeoGeo game](images/neogeo2.png "NeoGeo game")
+![NeoGeo game](images/neogeo1.png "NeoGeo game")![NeoGeo game](images/neogeo2.png "NeoGeo game")![NeoGeo game](images/neogeo3.png "NeoGeo game")
 
 Plays a bunch of AES games well. Sound is WIP, graphical glitches present here and there. Only supports the single-file Geolith ROM format for now.
 
 ## NeoGeo Pocket/Color
-![NeoGeo Pocket Color game](images/ngp1.png "NeoGeo Pocket Color game")![NeoGeo Pocket Color game](images/ngp2.png "NeoGeo Pocket Color game")
+![NeoGeo Pocket Color game](images/ngp1.png "NeoGeo Pocket Color game")![NeoGeo Pocket Color game](images/ngp2.png "NeoGeo Pocket Color game")![NeoGeo Pocket Color game](images/ngp3.png "NeoGeo Pocket Color game")
 
 Seemingly can play every game!
 
@@ -180,7 +180,7 @@ Seemingly can play every game!
 114/114 work well. I combined a few internet top 100 lists to get my testing corpus.
 
 ## Super NES
-![SNES game](images/snes1.png "SNES game")![SNES game](images/snes2.png "SNES game")
+![SNES game](images/snes1.png "SNES game")![SNES game](images/snes2.png "SNES game")![SNES game](images/snes3.png "SNES game")
 
 No enhancement chips are done! But 99.2% boot and render. No in-game test yet.
 
