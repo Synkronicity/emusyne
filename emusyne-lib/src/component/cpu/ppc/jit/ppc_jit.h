@@ -30,10 +30,23 @@ inline constexpr bool cycle_tally = PPC_CYCLE_TALLY != 0;
 // mftb ends native code (its CI cell reads the machine's live time base, bus::time_base): set
 // once a machine keeps its time base live, before the blocks are built again.
 inline bool live_time_base{};
+// Free running's live time base computed by native mftb itself, with no call (point 22: it was ~197k
+// C calls a second at the dashboard), where the machine's host clock is the VM's virtual counter
+// (cntvct_el0): bus::live_time_base's sources, set by the machine as it starts free running.
+// anchor: the real-time anchor, its host counter then its machine cycles (two adjacent u64s);
+// timeline: the machine's cycles; mc_per_tick_q32: machine cycles a counter tick, 32.32 fixed point
+// (bus::live_time_base uses the same rate). Null anchor: native mftb calls read_tb.
+struct live_tb_source {
+    const u64 *anchor{}, *timeline{};
+    u64 mc_per_tick_q32{};
+};
+inline live_tb_source live_tb{};
 
 // Where things live, filled in once from a real core and the CI's run state.
 struct layout {
     u32 gpr{}, pc{}, lr{}, ctr{}, msr{}, crf{}, xer{}, shared{}, tb{}, fpr{}, fpscr{}, vr{}, vscr{};
+    // core::tb_seen: the live time base this thread read last (never read below it).
+    u32 tb_seen{};
     // The reservation, and the SPRs without side effects (0: none).
     u32 reserve_ea{}, reserve_value{}, reserved{};
     u32 dsisr{}, dar{}, dec{}, srr0{}, srr1{}, sprg{}, pvr{}, hsprg{}, hsrr0{}, hsrr1{};

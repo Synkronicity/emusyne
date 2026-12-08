@@ -1893,6 +1893,7 @@ u64 engine::run(core &c, u64 budget) {
         L.gpr = at(&c.regs.gpr[0]), L.pc = at(&c.regs.pc), L.lr = at(&c.regs.lr), L.ctr = at(&c.regs.ctr), L.msr = at(&c.regs.msr);
         L.crf = at(&c.regs.crf[0]), L.xer = at(&c.regs.xer), L.shared = at(&c.shared);
         L.tb = static_cast<u32>(reinterpret_cast<const u8 *>(&c.shared->tb) - reinterpret_cast<const u8 *>(c.shared));
+        L.tb_seen = at(&c.tb_seen);
         L.fpr = at(&c.regs.fpr[0]), L.fpscr = at(&c.regs.fpscr), L.vr = at(&c.regs.vr[0]);
         L.vscr = at(&c.regs.vscr);
         if (L.vscr % 4 || L.vscr >= 16384) L.vscr = 0;

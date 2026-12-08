@@ -620,6 +620,7 @@ bool install_x360_memory(jsm_system &machine) {
     if (const uint64_t hz = guest_counter_frequency()) {
         DYNAMIC::host_timer timer;
         timer.counter = &guest_counter;
+        timer.counter_is_cntvct = true; // el1_host_hvf.cpp: isb; mrs cntvct_el0
         timer.thread_counter = &host_thread_counter;
         timer.counter_hz = hz;
         timer.arm = &schedule_service_timer;

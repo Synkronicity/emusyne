@@ -15,6 +15,9 @@ inline void relax() {
 struct host_timer {
     u64 (*counter)(){};
     u64 counter_hz{};
+    // counter reads the VM's virtual counter (AArch64 cntvct_el0) on the calling vCPU: code that
+    // runs there (a JIT's) may read it itself.
+    bool counter_is_cntvct{};
     void (*arm)(u64 counter){};
     void (*disarm)(){};
     void (*wait_until)(u64 counter){};

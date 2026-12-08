@@ -919,7 +919,14 @@ void core::arm_dec(PPC::core &c, bool fired) {
 u64 core::live_time_base(PPC::core &c) {
     const u64 timeline = std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire);
     const u64 tb = std::atomic_ref<u64>(c.shared->tb).load(std::memory_order_acquire);
-    const u64 now = rt_machine_at(host_clock.counter());
+    // The machine cycles now: at native mftb's rate where it computes the time base itself
+    // (jit::live_tb), so the two never disagree; else rt_machine_at's.
+    const u64 counter = host_clock.counter();
+    u64 now = rt_machine_at(counter);
+    if (const u64 rate = PPC::jit::live_tb.mc_per_tick_q32; rate && PPC::jit::live_tb.anchor) {
+        now = rt_anchor_machine;
+        if (counter > rt_anchor_counter) now += static_cast<u64>((static_cast<unsigned __int128>(counter - rt_anchor_counter) * rate) >> 32);
+    }
     u64 live = tb + (now > timeline ? (now >> 6) - (timeline >> 6) : 0);
     // The timeline's step between the two loads can make it read ahead or behind by that step:
     // never below what this thread read before.
@@ -1301,6 +1308,14 @@ void core::run_free(u64 budget) {
         // (a guest's short mftb delay would otherwise wait for the timeline's next event). Native
         // code built so far reads the shared TB itself: dropped.
         PPC::jit::live_time_base = true;
+        // Native mftb computes it itself where the host clock is the VM's counter (cntvct_el0), from
+        // the real-time anchor (its two fields together, as its ldp reads them), the timeline and
+        // the counter's rate in 32.32 fixed point, which live_time_base uses too
+        // (XBOX360_JIT_MFTB_CALL=1: the call to read_tb, as before).
+        if (host_clock.counter_is_cntvct && host_clock.counter_hz && &rt_anchor_machine == &rt_anchor_counter + 1 &&
+            !test_env("XBOX360_JIT_MFTB_CALL"))
+            PPC::jit::live_tb = {&rt_anchor_counter, &machine_cycles,
+                                 static_cast<u64>((static_cast<unsigned __int128>(3'200'000'000ull) << 32) / host_clock.counter_hz)};
         ci.invalidate_all();
         if (ram_in_layer) PPC::host_mmu::invalidate_all_code();
         for (auto &c : threads) {

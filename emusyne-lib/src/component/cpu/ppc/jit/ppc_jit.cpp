@@ -1557,6 +1557,42 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         // from native code (rule 1: a call, not an exit; it was free running's commonest end, ~15k
         // a second), the guest registers in memory over it and those in caller-saved host
         // registers let go. On the fixed clock (live_time_base off) the shared one, loaded.
+        // The live time base inline where the machine gave its sources (live_tb): what
+        // bus::live_time_base computes, in scratch registers, no call and nothing written back.
+        // now = the anchor's machine cycles + (cntvct - its counter) * the rate (0 before it);
+        // live = the shared TB + (now > the timeline ? now / 64 - timeline / 64 : 0), never below
+        // what this thread read last (tb_seen, stored). Plain loads: a timeline step between them
+        // reads a step ahead or behind, as the C's acquire loads can.
+        if (live_time_base && free && live_tb.anchor && L.tb_seen && buffer::fits(8, L.tb_seen)) {
+            if (!room({rd})) return result::end_before;
+            a.put(0xD53BE040u | T0); // mrs T0, cntvct_el0
+            a.mov_imm(T1, reinterpret_cast<u64>(live_tb.anchor));
+            a.ldp(T2, T3, T1, 0); // the anchor's counter, its machine cycles
+            a.subs(T0, T0, T2);
+            a.csel(T0, T0, ZR, HI);
+            a.mov_imm(T4, live_tb.mc_per_tick_q32);
+            a.mul(T2, T0, T4);
+            a.umulh(T0, T0, T4);
+            a.extr(T0, T0, T2, 32);
+            a.add(T0, T0, T3); // now, in machine cycles
+            a.mov_imm(T1, reinterpret_cast<u64>(live_tb.timeline));
+            a.ldr_off(T1, T1, 0, 8);
+            load_far(T2, CPU, L.shared, 8);
+            load_far(T2, T2, L.tb, 8);
+            a.cmp(T0, T1);
+            a.lsr_imm(T0, T0, 6);
+            a.lsr_imm(T1, T1, 6);
+            a.sub(T0, T0, T1);
+            a.csel(T0, T0, ZR, HI);
+            a.add(T0, T0, T2);
+            load_far(T1, CPU, L.tb_seen, 8);
+            a.cmp(T0, T1);
+            a.csel(T0, T0, T1, HS);
+            a.str_off(T0, CPU, L.tb_seen, 8);
+            if (spr == 269) a.lsr_imm(W(rd), T0, 32);
+            else a.mov(W(rd), T0);
+            return result::done;
+        }
         if (live_time_base) {
             if (!free || !L.read_tb) return result::end_before;
             calls.push_back(op);
