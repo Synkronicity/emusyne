@@ -214,7 +214,7 @@ bool copy_textures(const shader &s, u32 met, const u8 *ram, u64 ram_size, render
                                             "filtering (gamma as 2.2; signed DXN's endpoints interpolated as unsigned)", (c[0] >> 2) & 0xff);
         }
         const u32 format = c[1] & 0x3f;
-        if (format != TF_8_8_8_8 && format != TF_8 && !texture_float_texels(format) && !texture_float_vector(format) &&
+        if (format != TF_8_8_8_8 && format != TF_8 && format != TF_8_8 && !texture_float_texels(format) && !texture_float_vector(format) &&
             !texture_normalised(format) && !texture_compressed(format))
             return fail(why, why_size, "a texture's format", format);
         if (texture_depth(format))
@@ -384,8 +384,13 @@ bool target_known(const render_command &c, char *why, size_t why_size) {
         const u32 f = (info >> 16) & 0xf;
         // 0xC (k_2_10_10_10_FLOAT_AS_16_16_16_16): 2:10:10:10 float as its base format, 32 bits a
         // pixel in EDRAM (Xenia's notes: not among the 64-bit formats).
-        if (f != 0 && f != 3 && f != 5 && f != 7 && f != 0xc && f != 0xe)
-            return fail(why, why_size, "a render target format other than 8:8:8:8, 2:10:10:10 float, 16:16:16:16 (fixed or float) and 32-bit float", info);
+        if (f != 0 && f != 2 && f != 3 && f != 5 && f != 7 && f != 0xc && f != 0xe)
+            return fail(why, why_size, "a render target format other than 8:8:8:8, 2:10:10:10 (unorm or float), 16:16:16:16 (fixed or float) and 32-bit float", info);
+        // 2 (k_2_10_10_10): unsigned normalised, 10 bits red, green and blue and 2 alpha, 32 bits a
+        // pixel in EDRAM.
+        if (f == 2)
+            report_unmodelled("xenos draw", "a 2:10:10:10 target: kept as half floats, the shader's colour clamped to [0, 1], neither "
+                                            "rounded to its steps nor clamped after blending", info);
         if (f == 3 || f == 0xc)
             report_unmodelled("xenos draw", "a 2:10:10:10 float target (7e3 colour in [0, 32), 2-bit alpha): kept as half floats, "
                                             "neither clamped to its range nor rounded to its steps", info);
@@ -575,7 +580,7 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // float): into 16:16:16:16 (26), unsigned or signed normalised, 16:16:16:16 float (32), or
         // 2:10:10:10 (7) unsigned normalised, each value times 2^(the exponent bias, bits 16-21,
         // signed) first: the renderer converts them at retirement.
-        const bool wide_source = source_format == 3 || source_format == 5 || source_format == 7 || source_format == 0xc;
+        const bool wide_source = source_format == 2 || source_format == 3 || source_format == 5 || source_format == 7 || source_format == 0xc;
         if (wide_source) {
             if (!((dest_format == 26 && number <= 1) || (dest_format == 32 && number == 7) || (dest_format == 7 && number == 0)))
                 return fail(why, why_size, "a 16:16:16:16 or 2:10:10:10 float target resolved into a format other than 16:16:16:16 "

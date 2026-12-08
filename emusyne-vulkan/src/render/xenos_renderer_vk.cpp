@@ -42,7 +42,7 @@ constexpr VkFormat TARGET_FORMAT = VK_FORMAT_R8G8B8A8_UNORM;
 // each colour target's scale (std430: a float array straight after the primitive's word).
 constexpr u32 ALU_BYTES = 512 * 16, FETCH_AT = ALU_BYTES, VERTEX_BASE_AT = FETCH_AT + 192 * 4,
               TEXTURE_BINDING_AT = VERTEX_BASE_AT + 96 * 4, ALPHA_AT = TEXTURE_BINDING_AT + 32 * 4, GUARDS_AT = ALPHA_AT + 8,
-              WINDOW_AT = ALPHA_AT + 16, PRIMITIVE_AT = ALPHA_AT + 24, COLOR_SCALE_AT = ALPHA_AT + 28, LOOPS_AT = ALPHA_AT + 44, CONSTANT_BYTES = LOOPS_AT + 32 * 4;
+              WINDOW_AT = ALPHA_AT + 16, PRIMITIVE_AT = ALPHA_AT + 24, COLOR_SCALE_AT = ALPHA_AT + 28, LOOPS_AT = ALPHA_AT + 44, CLAMP_AT = LOOPS_AT + 32 * 4, CONSTANT_BYTES = CLAMP_AT + 4;
 constexpr u32 TEXTURE_BINDINGS = 16, MAX_COMMANDS = 256;
 
 struct push_block {
@@ -478,9 +478,10 @@ bool xenos_renderer::blendable(VkFormat color) {
 
 VkFormat xenos_renderer::color_format(u32 format) {
     // Xenia's ColorRenderTargetFormat numbering: 0 k_8_8_8_8, 0xE k_32_FLOAT; 3 k_2_10_10_10_FLOAT and 0xC (as 16:16:16:16)
-    // (7e3), 5 k_16_16_16_16 (fixed point, -32 to 32) and 7 k_16_16_16_16_FLOAT as half floats.
+    // (7e3), 2 k_2_10_10_10 (unsigned normalised), 5 k_16_16_16_16 (fixed point, -32 to 32) and 7
+    // k_16_16_16_16_FLOAT as half floats.
     return format == 0xe                             ? VK_FORMAT_R32_SFLOAT
-           : format == 3 || format == 5 || format == 7 || format == 0xc ? VK_FORMAT_R16G16B16A16_SFLOAT
+           : format == 2 || format == 3 || format == 5 || format == 7 || format == 0xc ? VK_FORMAT_R16G16B16A16_SFLOAT
                                                        : TARGET_FORMAT;
 }
 
@@ -1402,8 +1403,9 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             made.buffers.push_back(staging);
             // 8:8:8:8, x in the low byte of the word the GPU reads (after the constant's swap): the
             // image's R8G8B8A8 bytes in memory order. 8 (format 2): one byte, read from its 32-bit
-            // word after the swap, as red (Xenia's R8 for k_8: 0 green and blue, 1 alpha).
-            const bool eight = (f[1] & 0x3f) == 2;
+            // word after the swap, as red (Xenia's R8 for k_8: 0 green and blue, 1 alpha). 8:8 (format
+            // 10): its 16 bits from their word after the swap, x red and y green (Xenia's R8G8).
+            const bool eight = (f[1] & 0x3f) == X::TF_8, eight_eight = (f[1] & 0x3f) == X::TF_8_8;
             // 24:8 and 24:8 float: a depth target's words, their depth (bits 8-31) made a float.
             const u32 depth_texels = X::texture_depth(f[1] & 0x3f) ? f[1] & 0x3f : 0;
             for (u32 face = 0; face < faces; ++face) {
@@ -1481,6 +1483,13 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                         u32 word = 0;
                         if ((at & ~3u) + 4 <= size) std::memcpy(&word, data + (at & ~3u), 4);
                         out[y * width + x] = 0xff000000u | ((gpu_swap(word, endian) >> (8 * (at & 3))) & 0xff);
+                        continue;
+                    }
+                    if (eight_eight) {
+                        const u32 at = 2 * (tiled ? X::tiled_offset_2d(x, y, pitch, 1) : y * pitch + x);
+                        u32 word = 0;
+                        if ((at & ~3u) + 4 <= size) std::memcpy(&word, data + (at & ~3u), 4);
+                        out[y * width + x] = 0xff000000u | ((gpu_swap(word, endian) >> (8 * (at & 2))) & 0xffff);
                         continue;
                     }
                     const u32 at = 4 * (tiled ? X::tiled_offset_2d(x, y, pitch, 2) : y * pitch + x);
@@ -1667,9 +1676,12 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                     clears[count].colorAttachment = 0;
                     if (t->img.format == VK_FORMAT_R32_SFLOAT) {
                         clears[count].clearValue.color.float32[0] = std::bit_cast<float>(v); // the raw 32 bits
-                    } else if (const u32 g = (c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf; g == 3 || g == 0xc) {
-                        // 2:10:10:10 float: red, green and blue 7e3 (bits 0-9, 10-19, 20-29), alpha 2 bits.
-                        for (u32 i = 0; i < 3; ++i) clears[count].clearValue.color.float32[i] = from_7e3((v >> (10 * i)) & 0x3ff);
+                    } else if (const u32 g = (c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf; g == 2 || g == 3 || g == 0xc) {
+                        // 2:10:10:10: red, green and blue (bits 0-9, 10-19, 20-29) 7e3, or unsigned
+                        // normalised (2); alpha 2 bits.
+                        for (u32 i = 0; i < 3; ++i)
+                            clears[count].clearValue.color.float32[i] =
+                                g == 2 ? static_cast<float>((v >> (10 * i)) & 0x3ff) / 1023.0f : from_7e3((v >> (10 * i)) & 0x3ff);
                         clears[count].clearValue.color.float32[3] = static_cast<float>(v >> 30) / 3.0f;
                     } else if (t->img.format == VK_FORMAT_R16G16B16A16_SFLOAT) {
                         // 64 bits: RB_COLOR_CLEAR_LO red (bits 0-15) and green, RB_COLOR_CLEAR blue and
@@ -1766,6 +1778,13 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             std::memcpy(k + COLOR_SCALE_AT, scale, sizeof scale);
         }
         std::memcpy(k + LOOPS_AT, c.loops.data(), sizeof c.loops);
+        {
+            // The unsigned normalised targets held as half floats (2:10:10:10): their colour clamped to [0, 1].
+            u32 clamped = 0;
+            for (u32 i = 0; i < 4; ++i)
+                if (((c.reg(CTX::color_info(i)) >> 16) & 0xf) == 2) clamped |= 1u << i;
+            std::memcpy(k + CLAMP_AT, &clamped, 4);
+        }
         vmaFlushAllocation(vk->allocator, constants.allocation, 0, VK_WHOLE_SIZE);
 
         VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -1975,7 +1994,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         b.depth = c.depth_resolve();
         b.float_depth = (c.reg(CTX::RB_DEPTH_INFO) >> 16) & 1;
         b.stencil = r.stencil;
-        if (const u32 sf = (c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf; !b.depth && (sf == 3 || sf == 5 || sf == 7 || sf == 0xc)) b.wide = true;
+        if (const u32 sf = (c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf; !b.depth && (sf == 2 || sf == 3 || sf == 5 || sf == 7 || sf == 0xc)) b.wide = true;
         slot.readbacks.push_back(std::move(b));
     }
     slot.kinds.clear();

@@ -54,10 +54,16 @@ void main() {
         if (!pass) discard;
     }
     // Each target's exponent bias scales what goes into it (after the alpha test, before blending).
+    // A 2:10:10:10 target held as half floats takes its colour clamped to [0, 1], as its own format would.
+    const uint clamped = xenos_constants.color_clamp;
     o_color0 = x_c0 * xenos_constants.color_scale[0];
     o_color1 = x_c1 * xenos_constants.color_scale[1];
     o_color2 = x_c2 * xenos_constants.color_scale[2];
     o_color3 = x_c3 * xenos_constants.color_scale[3];
+    if ((clamped & 1u) != 0u) o_color0 = clamp(o_color0, 0.0, 1.0);
+    if ((clamped & 2u) != 0u) o_color1 = clamp(o_color1, 0.0, 1.0);
+    if ((clamped & 4u) != 0u) o_color2 = clamp(o_color2, 0.0, 1.0);
+    if ((clamped & 8u) != 0u) o_color3 = clamp(o_color3, 0.0, 1.0);
 #ifdef XENOS_DEPTH
     gl_FragDepth = clamp(x_depth.x, 0.0, 1.0);
 #endif

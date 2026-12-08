@@ -12,7 +12,7 @@
 namespace XBOX360::XENOS {
 
 // Texture formats (Xenia's TextureFormat numbering).
-constexpr u32 TF_8 = 2, TF_8_8_8_8 = 6, TF_2_10_10_10 = 7, TF_DXT1 = 0x12, TF_DXT2_3 = 0x13, TF_DXT4_5 = 0x14, TF_24_8 = 22, TF_24_8_FLOAT = 23,
+constexpr u32 TF_8 = 2, TF_8_8_8_8 = 6, TF_8_8 = 10, TF_2_10_10_10 = 7, TF_DXT1 = 0x12, TF_DXT2_3 = 0x13, TF_DXT4_5 = 0x14, TF_24_8 = 22, TF_24_8_FLOAT = 23,
               TF_16_16 = 25, TF_16_16_16_16 = 26, TF_16_16_EXPAND = 28, TF_16_16_16_16_EXPAND = 29, TF_16_16_FLOAT = 31, TF_16_16_16_16_FLOAT = 32, TF_32_FLOAT = 36, TF_32_32_FLOAT = 37, TF_32_32_32_32_FLOAT = 38,
               TF_DXN = 0x31, TF_2_10_10_10_AS_16_16_16_16 = 0x36, TF_DXT3A = 0x3a, TF_DXT5A = 0x3b;
 
@@ -38,6 +38,7 @@ constexpr u32 TF_8 = 2, TF_8_8_8_8 = 6, TF_2_10_10_10 = 7, TF_DXT1 = 0x12, TF_DX
 // An uncompressed texel's size, log2 bytes.
 [[nodiscard]] constexpr u32 texel_bytes_log2(u32 format) {
     return format == TF_8                                                                          ? 0
+           : format == TF_8_8                                                                      ? 1
            : format == TF_16_16_16_16_FLOAT || format == TF_16_16_16_16_EXPAND || format == TF_32_32_FLOAT || format == TF_16_16_16_16 ? 3
            : format == TF_32_32_32_32_FLOAT                                                        ? 4
                                                                                                    : 2;
