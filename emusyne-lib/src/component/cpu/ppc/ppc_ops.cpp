@@ -959,7 +959,7 @@ constexpr op_entry table[] = {
     {M_X, X(31, 146), "mtmsr", form::msr_write, op_mtmsr, op_id::mtmsr},
     {M_X, X(19, 18), "rfid", form::none, op_rfid, op_id::rfid},
     {M_X, X(19, 274), "hrfid", form::none, op_hrfid, op_id::hrfid},
-    {0xfc000002u, P(17) | 2, "sc", form::none, op_sc},
+    {0xfc000002u, P(17) | 2, "sc", form::none, op_sc, op_id::sc},
     {M_X, X(31, 4), "tw", form::trap_reg, op_tw, op_id::tw},
     {M_PRIMARY, P(3), "twi", form::trap_imm, op_twi, op_id::twi},
     {M_X, X(31, 68), "td", form::trap_reg, op_td, op_id::td},

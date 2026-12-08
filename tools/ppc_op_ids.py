@@ -20,7 +20,8 @@ def ident(name):
     return i + '_' if i in RESERVED else i
 
 
-ROW = re.compile(r'^(\s*\{M_[^"]*"([^"]+)",\s*form::\w+,\s*[\w:]+)(,\s*op_id::\w+)?(\},.*)$')
+# A row of ppc_ops.cpp's table (inside it only): any mask and match, its name, form and handler.
+ROW = re.compile(r'^(\s*\{[^"]*"([^"]+)",\s*form::\w+,\s*[\w:]+)(,\s*op_id::\w+)?(\},.*)$')
 # A table row (the macro's own #define is not one).
 VROW = re.compile(r'^\s*E\(\s*\w+,\s*[^,]+,\s*(\w+),\s*\w+\)', re.M)
 
@@ -29,13 +30,27 @@ def main():
     names = []
     lines = OPS.read_text().split('\n')
     out = []
+    inside = False
     for line in lines:
-        m = ROW.match(line)
+        if line.startswith('constexpr op_entry table[] = {'):
+            inside = True
+        elif inside and line.startswith('};'):
+            inside = False
+        m = ROW.match(line) if inside else None
         if m:
             names.append(m.group(2))
             line = f'{m.group(1)}, op_id::{ident(m.group(2))}{m.group(4)}'
         out.append(line)
     OPS.write_text('\n'.join(out))
+    # Every row inside the table took an id (a row the pattern misses would abort the decoder).
+    inside = False
+    for line in out:
+        if line.startswith('constexpr op_entry table[] = {'):
+            inside = True
+        elif inside and line.startswith('};'):
+            inside = False
+        elif inside and '"' in line and 'form::' in line and 'op_id::' not in line:
+            sys.exit(f'a table row without an id: {line.strip()}')
     names += VROW.findall(VMX.read_text())
     if len(set(names)) != len(names):
         dup = sorted({n for n in names if names.count(n) > 1})
