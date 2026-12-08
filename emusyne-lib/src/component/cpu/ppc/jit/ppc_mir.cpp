@@ -43,6 +43,7 @@
 
 #include "component/cpu/ppc/ppc.h"
 #include "helpers/jit_guards.h"
+#include "helpers/report_unmodelled.h"
 #include "helpers/mir_code_allocator.h"
 #include "vendor/mir/mir.h"
 #include "vendor/mir/mir-gen.h"
@@ -246,6 +247,11 @@ struct front {
         if (!free) st(MIR_T_I64, L.rs_budget, rs, R(bud));
         const MIR_reg_t stub = op2(MIR_MOV, KU(reinterpret_cast<u64>(ret_stub())));
         put(MIR_new_insn(ctx, MIR_JRET, R(stub)));
+    }
+    // Out mid-segment: its charge back for the instruction at `index` and all after it (exact).
+    void refund(u32 index) {
+        if (free || seg >= counts.size() || counts[seg] <= index) return;
+        I3(MIR_ADD, R(bud), R(bud), K(counts[seg] - index));
     }
     void leave_with(u8 exit, u64 pc) {
         st(MIR_T_I64, L.pc, cpu, KU(pc));
@@ -693,6 +699,20 @@ front::result front::emit(u32 op, u32 index) {
         if (rc) record(v);
         return result::done;
     }
+    // The 128-bit product's high doubleword (the fork's UMULH/SMULH: umulh, smulh).
+    if (name == "mulhd" || name == "mulhdu") {
+        const MIR_reg_t v = op3(name == "mulhd" ? MIR_SMULH : MIR_UMULH, R(g[ra]), R(g[rb]));
+        wr(rd, R(v));
+        if (rc) record(v);
+        return result::done;
+    }
+    // Leading zeros of rS's low word or doubleword into rA (the fork's CLZS/CLZ: clz).
+    if (name == "cntlzw" || name == "cntlzd") {
+        const MIR_reg_t v = op2(name == "cntlzw" ? MIR_CLZS : MIR_CLZ, R(g[rd]));
+        wr(ra, R(v));
+        if (rc) record(v);
+        return result::done;
+    }
     if (name == "divw" || name == "divwu" || name == "divd" || name == "divdu") {
         if (oe) return result::end_before;
         const bool word = name == "divw" || name == "divwu", sign = name == "divw" || name == "divd";
@@ -871,6 +891,92 @@ front::result front::emit(u32 op, u32 index) {
         const MIR_type_t t = spr == 1 ? MIR_T_U32 : MIR_T_I64;
         if (name == "mfspr") wr(rd, R(ld(t, at, cpu)));
         else st(t, at, cpu, R(g[rd]));
+        return result::done;
+    }
+
+    // ---- Traps, the MSR, barriers, caches (the direct tier's, ppc_jit.cpp) ----
+    // A trap: where its condition holds, out before it for the interpreter to take the Program
+    // interrupt (the trap and everything after it refunded). tw's operands are the low words
+    // sign-extended, as the interpreter's (trap_condition).
+    if (name == "tw" || name == "twi" || name == "td" || name == "tdi") {
+        const u32 to = rd;
+        if (!to) return result::done;
+        const bool imm = name.back() == 'i', dword = name[1] == 'd';
+        const MIR_reg_t x = dword ? op2(MIR_MOV, R(g[ra])) : sext32(R(g[ra]));
+        const MIR_op_t y = imm ? K(f_simm(op)) : dword ? R(op2(MIR_MOV, R(g[rb]))) : R(sext32(R(g[rb])));
+        static constexpr MIR_insn_code_t conds[5] = {MIR_LT, MIR_GT, MIR_EQ, MIR_ULT, MIR_UGT};
+        MIR_reg_t hit = op2(MIR_MOV, K(0));
+        for (u32 i = 0; i < 5; ++i)
+            if (to & (0x10u >> i)) hit = op3(MIR_OR, R(hit), R(op3(conds[i], R(x), y)));
+        const MIR_label_t fine = label();
+        br3(MIR_BEQ, fine, R(hit), K(0));
+        write_back();
+        refund(index);
+        leave_with(L.exit_interp, cia);
+        bind(fine);
+        return result::done;
+    }
+    if (name == "mfmsr") {
+        wr(rd, R(ld(MIR_T_I64, L.msr, cpu)));
+        return result::done;
+    }
+    // mtmsrd L=1: EE and RI from rS. Where EE is then set and the thread's irq_hint says an
+    // interrupt may be pending, out at the next instruction for the loop to ask (the direct tier's).
+    if (name == "mtmsrd" && ((op >> 16) & 1)) {
+        constexpr u64 EE_RI = MSR_EE | MSR_RI;
+        const MIR_reg_t kept = op3(MIR_AND, R(ld(MIR_T_I64, L.msr, cpu)), KU(~EE_RI));
+        const MIR_reg_t msr = op3(MIR_OR, R(kept), R(op3(MIR_AND, R(g[rd]), KU(EE_RI))));
+        st(MIR_T_I64, L.msr, cpu, R(msr));
+        const MIR_label_t stay = label();
+        br3(MIR_BEQ, stay, R(op3(MIR_AND, R(msr), KU(MSR_EE))), K(0));
+        if (L.irq_hint) br3(MIR_BEQ, stay, R(ld(MIR_T_U8, L.irq_hint, cpu)), K(0));
+        write_back();
+        refund(index + 1);
+        leave_with(L.exit_ee, sf ? cia + 4 : ((cia + 4) & 0xffffffffull));
+        bind(stay);
+        return result::done;
+    }
+    // isync: a staged HRMOR takes effect there (out before it for the interpreter); else nothing.
+    if (name == "isync") {
+        if (L.hrmor_staged == ~0u) return result::end_before;
+        const MIR_reg_t shared = ld(MIR_T_I64, L.shared, cpu);
+        const MIR_label_t none = label();
+        br3(MIR_BEQ, none, R(ld(MIR_T_U8, L.hrmor_staged, shared)), K(0));
+        write_back();
+        refund(index);
+        leave_with(L.exit_interp, cia);
+        bind(none);
+        return result::done;
+    }
+    if (name == "sync" || name == "eieio" || name == "tlbsync") {
+        put(MIR_new_insn(ctx, MIR_FENCE));
+        return result::done;
+    }
+    // The cache hints: the interpreter's no-ops (no caches are modelled), reported as it does.
+    if (name == "dcbt" || name == "dcbtst" || name == "dcbf" || name == "dcbst") {
+        report_unmodelled("ppc instruction run as a no-op (no caches are modelled)", name.data());
+        return result::done;
+    }
+    // dcbz: the block (32 bytes, or 128 with bit 21, dcbz128) zeroed, a doubleword at a time, each
+    // store its own site (a fault re-runs the whole instruction in the interpreter).
+    if (name == "dcbz") {
+        const u64 size = (op & (1u << 21)) ? 128 : 32;
+        const MIR_reg_t ea = ra == 0 ? op2(MIR_MOV, R(g[rb])) : op3(MIR_ADD, R(g[ra]), R(g[rb]));
+        MIR_reg_t off;
+        if (!sf) off = op3(MIR_AND, R(zext32(R(ea))), KU(~(size - 1)));
+        else {
+            const MIR_reg_t at = op3(MIR_AND, R(ea), KU(~(size - 1)));
+            const MIR_reg_t nz = op3(MIR_NE, R(op3(MIR_URSH, R(at), K(32))), K(0));
+            const MIR_reg_t keep = op3(MIR_AND, R(at), R(op3(MIR_SUB, R(nz), K(1))));
+            off = op3(MIR_OR, R(keep), R(op3(MIR_LSH, R(nz), K(32))));
+        }
+        const MIR_reg_t base = op3(MIR_ADD, R(win), R(off));
+        const MIR_reg_t zero = op2(MIR_MOV, K(0));
+        for (u64 d = 0; d < size; d += 8) {
+            const u32 id = site(index);
+            I2(MIR_MOV, marked(M(MIR_T_I64, static_cast<i64>(d), base), id), R(zero));
+            keep_alive(id);
+        }
         return result::done;
     }
     return result::end_before;
