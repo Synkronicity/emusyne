@@ -4,6 +4,7 @@
 #include "system/xbox360/xbox360_bus.h"
 #endif
 #include "helpers/test_env.h"
+#include "xbox360_game_content.h"
 #include "stb_image_write.h"
 
 namespace headless {
@@ -522,6 +523,21 @@ i32 run_game(const run_config &input_config)
             return 1;
         }
         printf("[attach] %s <- %s\n", attachment.first.c_str(), attachment.second.c_str());
+    }
+
+    if (cfg.kind == jsm::systems::XBOX360 && !cfg.game_content.empty()) {
+        std::string drive, disc, error;
+        for (const auto &[slot, path] : cfg.resource_values) {
+            if (slot == "hard_disk") drive = path;
+            if (slot == "disc") disc = path;
+        }
+        std::vector<std::string> done;
+        if (!xbox360_game_content::sync_for_disc(drive, disc, cfg.game_content, done, error)) {
+            printf("[game content] the drive could not be brought in line: %s\n", error.c_str());
+            return 1;
+        }
+        for (const std::string &line : done) printf("[game content] %s\n", line.c_str());
+        if (done.empty()) printf("[game content] the drive already holds the game's content (or the library has none)\n");
     }
 
     session_error power_error;

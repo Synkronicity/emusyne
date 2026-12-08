@@ -317,6 +317,13 @@ void console_ui::set_full_gui(imgui_emusyne_app &app, bool on) {
     }
 }
 
+bool console_ui::shows_system(jsm::systems system) const {
+    if (!family) return false;
+    for (const core_mode_description &mode : family->modes)
+        if (mode.system == system) return true;
+    return false;
+}
+
 bool console_ui::set_scope(std::string_view name) {
     hardware_catalog &catalog = get_hardware_catalog();
     const core_family_description *f = catalog.find_core_family({name});

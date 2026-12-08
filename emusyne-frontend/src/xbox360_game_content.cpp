@@ -6,6 +6,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <thread>
 
 #ifndef _WIN32
@@ -16,11 +17,12 @@ extern char **environ;
 #endif
 
 #include "disc_image.h"
-#include "xbox360_title_update_files.h"
+#include "game_content.h"
+#include "xbox360_game_content.h"
 
 namespace fs = std::filesystem;
 
-namespace xbox360_title_update_files {
+namespace xbox360_game_content {
 
 namespace {
 
@@ -37,12 +39,6 @@ int seek(std::FILE *f, u64 at) {
 #endif
 }
 
-std::string hex_digest(const sha1::digest &d) {
-    static const char digits[] = "0123456789ABCDEF";
-    std::string out;
-    for (const u8 b : d) out += digits[b >> 4], out += digits[b & 15];
-    return out;
-}
 
 std::string hex8(u32 v) {
     char text[16];
@@ -251,31 +247,34 @@ raw_file_io::~raw_file_io() {
     if (file) std::fclose(file);
 }
 
-bool raw_file_io::open(const std::string &path, bool writable, std::string &error) {
+bool raw_file_io::open(const std::string &path, bool writable, std::string &error, u64 offset, u64 length) {
     file = std::fopen(path.c_str(), writable ? "r+b" : "rb");
     if (!file) return fail(error, std::string("it could not be opened") + (writable ? " to write" : ""));
     std::error_code ec;
-    bytes = fs::file_size(path, ec);
+    const u64 whole = fs::file_size(path, ec);
     can_write = writable;
     if (ec) return fail(error, "its size could not be read");
+    if (offset > whole || (length && length > whole - offset)) return fail(error, "the drive's place in the file is past its end");
+    base = offset;
+    bytes = length ? length : whole - offset;
     return true;
 }
 
 bool raw_file_io::read(u64 offset, std::span<u8> out) {
-    return file && offset <= bytes && out.size() <= bytes - offset && !seek(file, offset) &&
+    return file && offset <= bytes && out.size() <= bytes - offset && !seek(file, base + offset) &&
            std::fread(out.data(), 1, out.size(), file) == out.size();
 }
 
 bool raw_file_io::write(u64 offset, std::span<const u8> in) {
-    return file && can_write && offset <= bytes && in.size() <= bytes - offset && !seek(file, offset) &&
+    return file && can_write && offset <= bytes && in.size() <= bytes - offset && !seek(file, base + offset) &&
            std::fwrite(in.data(), 1, in.size(), file) == in.size();
 }
 
 bool raw_file_io::flush() { return file && !std::fflush(file); }
 
-std::unique_ptr<opened_drive> open_drive(const std::string &path, bool writable, std::string &error) {
+std::unique_ptr<opened_drive> open_drive(const std::string &path, bool writable, std::string &error, u64 offset, u64 length) {
     auto drive = std::make_unique<opened_drive>();
-    if (!drive->io.open(path, writable, error)) return nullptr;
+    if (!drive->io.open(path, writable, error, offset, length)) return nullptr;
     if (!drive->data.open_xbox360_partition(drive->io, "data")) {
         error = drive->data.error();
         return nullptr;
@@ -306,67 +305,93 @@ bool disc_title(const std::string &path, xbox360_content::execution &out, std::s
     return fail(error, "no Xbox 360 game partition on it");
 }
 
-bool read_title_update(const std::string &path, std::vector<u8> &bytes, xbox360_content::title_update &out,
-                       std::string &error) {
+bool read_package(const std::string &path, std::vector<u8> &bytes, xbox360_content::content_info &out, std::string &error) {
     std::error_code ec;
     const u64 size = fs::file_size(path, ec);
     if (ec) return fail(error, "it could not be read");
-    if (size > 0x80000000ull) return fail(error, "larger than a title update can be");
+    if (size > 0xFFFFFFFFull) return fail(error, "larger than the 360's drive holds in a file");
     std::ifstream in(path, std::ios::binary);
     bytes.resize(size);
     if (!in.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(size))) return fail(error, "it could not be read");
     xbox360_content::package p;
     return p.open(memory_reader(bytes), bytes.size(), error) && p.verify(error) &&
-           xbox360_content::describe_title_update(p, bytes.size(), fs::path(path).filename().string(), out, error);
+           xbox360_content::describe_content(p, bytes.size(), fs::path(path).filename().string(), out, error);
 }
 
-std::string library_folder(const std::string &base) { return (fs::path(base) / "title updates" / "xbox360").string(); }
-
-bool list_library(const std::string &folder, std::vector<library_update> &out, std::vector<std::string> &skipped) {
+bool list_library(const std::string &root, std::vector<library_item> &out, std::vector<std::string> &skipped) {
     out.clear();
     skipped.clear();
     std::error_code ec;
-    if (!fs::is_directory(folder, ec)) return true;
-    for (fs::recursive_directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
-        if (it.depth() > 2) {
-            it.disable_recursion_pending();
+    if (!fs::is_directory(root, ec)) return true;
+    for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end;
+         it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (name.starts_with(".")) {
+            if (it->is_directory(ec)) it.disable_recursion_pending();
             continue;
         }
-        if (!it->is_regular_file(ec) || it->path().filename().string().starts_with(".")) continue;
+        if (it.depth() >= 4) it.disable_recursion_pending();
+        if (!it->is_regular_file(ec) || name == game_content::choices_file) continue;
         host_file f;
+        u8 magic[4]{};
+        if (!f.open(it->path()) || f.bytes < xbox360_content::PACKAGE_HEADER_BYTES || !f.reader()(0, magic) ||
+            (std::memcmp(magic, "CON ", 4) && std::memcmp(magic, "LIVE", 4) && std::memcmp(magic, "PIRS", 4)))
+            continue; // not a 360 package: another console's, or notes
         xbox360_content::package p;
-        library_update u;
+        library_item item;
         std::string why;
-        if (!f.open(it->path()) || !p.open(f.reader(), f.bytes, why) ||
-            !xbox360_content::describe_title_update(p, f.bytes, it->path().filename().string(), u.update, why)) {
-            skipped.push_back(it->path().string() + ": " + (why.empty() ? "it could not be read" : why));
+        if (!p.open(f.reader(), f.bytes, why) || !xbox360_content::describe_content(p, f.bytes, name, item.info, why)) {
+            skipped.push_back(it->path().string() + ": " + why);
             continue;
         }
-        u.path = it->path().string();
-        out.push_back(std::move(u));
+        item.path = it->path().string();
+        out.push_back(std::move(item));
     }
-    std::sort(out.begin(), out.end(), [](const library_update &a, const library_update &b) {
-        return a.update.title_id != b.update.title_id ? a.update.title_id < b.update.title_id
-                                                      : a.update.target_version > b.update.target_version;
+    // Each title's folder: the deepest holding all of its files.
+    std::map<u32, std::vector<std::string>> files;
+    for (const library_item &item : out) files[item.info.title_id].push_back(item.path);
+    for (library_item &item : out) item.game_folder = game_content::common_folder(root, files[item.info.title_id]);
+    std::sort(out.begin(), out.end(), [](const library_item &a, const library_item &b) {
+        if (a.info.title_id != b.info.title_id) return a.info.title_id < b.info.title_id;
+        if (a.info.content_type != b.info.content_type) return a.info.content_type > b.info.content_type; // updates first
+        if (a.info.target_version != b.info.target_version) return a.info.target_version > b.info.target_version;
+        return a.info.file_name < b.info.file_name;
     });
     return true;
 }
 
-bool add_to_library(const std::string &folder, const std::vector<u8> &bytes, const std::string &file_name,
-                    library_update &out, std::string &error) {
+std::string game_folder_for(const std::string &root, const std::vector<library_item> &items, u32 title_id,
+                            const std::string &title_name) {
+    for (const library_item &item : items)
+        if (item.info.title_id == title_id && item.game_folder != fs::path(root).string()) return item.game_folder;
+    return (fs::path(root) / game_content::folder_name(title_name, title_id)).string();
+}
+
+bool add_to_library(const std::string &root, const std::vector<u8> &bytes, const std::string &file_name, library_item &out,
+                    std::string &error) {
     if (!fatx::valid_name(file_name)) return fail(error, "\"" + file_name + "\" is not a name the 360's drive takes");
     xbox360_content::package p;
     if (!p.open(memory_reader(bytes), bytes.size(), error) || !p.verify(error) ||
-        !xbox360_content::describe_title_update(p, bytes.size(), file_name, out.update, error))
+        !xbox360_content::describe_content(p, bytes.size(), file_name, out.info, error))
         return false;
-    const fs::path dir = fs::path(folder) / hex8(out.update.title_id) / hex_digest(out.update.content_id);
-    const fs::path target = dir / file_name;
+    std::vector<library_item> items;
+    std::vector<std::string> skipped;
+    static_cast<void>(list_library(root, items, skipped));
+    for (const library_item &item : items)
+        if (item.info.content_id == out.info.content_id) {
+            out = item; // already in the library
+            return true;
+        }
+    out.game_folder = game_folder_for(root, items, out.info.title_id, out.info.title_name);
+    const fs::path dir = out.game_folder;
+    fs::path target = dir / file_name;
     std::error_code ec;
+    for (u32 n = 2; fs::exists(target, ec); ++n) target = dir / (file_name + "_" + std::to_string(n));
     out.path = target.string();
-    if (fs::exists(target, ec) && fs::file_size(target, ec) == bytes.size()) return true;
+    out.info.file_name = target.filename().string();
     fs::create_directories(dir, ec);
     if (ec) return fail(error, dir.string() + " could not be made");
-    const fs::path partial = dir / (file_name + ".partial");
+    const fs::path partial = dir / ("." + target.filename().string() + ".partial");
     {
         std::ofstream o(partial, std::ios::binary | std::ios::trunc);
         if (!o.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size())))
@@ -377,14 +402,115 @@ bool add_to_library(const std::string &folder, const std::vector<u8> &bytes, con
     return true;
 }
 
-bool remove_from_library(const library_update &u, std::string &error) {
+bool remove_from_library(const library_item &item, std::string &error) {
     std::error_code ec;
-    const fs::path file = u.path, dir = file.parent_path();
-    fs::remove(file, ec);
-    if (ec) return fail(error, file.string() + " could not be removed");
-    if (fs::is_empty(dir, ec)) fs::remove(dir, ec);
-    if (fs::is_empty(dir.parent_path(), ec)) fs::remove(dir.parent_path(), ec);
+    fs::remove(item.path, ec);
+    if (ec) return fail(error, item.path + " could not be removed");
     return true;
+}
+
+wanted wanted_for(const std::string &root, const std::vector<library_item> &items, u32 title_id) {
+    wanted out;
+    std::vector<const library_item *> updates;
+    std::string folder;
+    for (const library_item &item : items) {
+        if (item.info.title_id != title_id) continue;
+        if (folder.empty()) folder = item.game_folder;
+        if (item.info.title_update()) updates.push_back(&item);
+    }
+    if (folder.empty()) return out;
+    const game_content::choices chosen = game_content::read_choices(root, folder);
+    if (chosen.update_chosen && chosen.update.empty()) {
+        out.update_none = true;
+    } else {
+        for (const library_item *u : updates) // newest first (list_library's order)
+            if (!chosen.update_chosen || u->info.file_name == chosen.update) {
+                out.update = u;
+                break;
+            }
+        if (!out.update && !updates.empty()) out.update = updates.front(); // the chosen one gone: the newest
+    }
+    for (const library_item &item : items)
+        if (item.info.title_id == title_id && item.info.downloadable())
+            (chosen.off.count(item.info.file_name) ? out.downloads_off : out.downloads).push_back(&item);
+    return out;
+}
+
+bool sync_title(fatx::volume &data, const std::string &root, const std::vector<library_item> &items, u32 title_id,
+                const fatx::times &stamps, std::vector<std::string> &done, std::string &error) {
+    const wanted want = wanted_for(root, items, title_id);
+    if (!want.update && !want.update_none && want.downloads.empty() && want.downloads_off.empty()) return true;
+    std::vector<xbox360_content::installed_content> there;
+    std::vector<std::string> skipped;
+    if (!xbox360_content::list_content(data, there, skipped, error)) return false;
+    const auto on_drive = [&](const library_item &item) {
+        for (const xbox360_content::installed_content &c : there)
+            if (c.info.content_id == item.info.content_id) return true;
+        return false;
+    };
+    const auto install = [&](const library_item &item) {
+        std::vector<u8> bytes;
+        xbox360_content::content_info checked;
+        xbox360_content::installed_content placed;
+        if (!read_package(item.path, bytes, checked, error) ||
+            !xbox360_content::install_content(data, bytes, item.info.file_name, stamps, placed, error)) {
+            error = item.path + ": " + error;
+            return false;
+        }
+        done.push_back("on the drive: " + placed.path);
+        return true;
+    };
+    // The update: the wanted one on (install_content takes the title's others off), or none.
+    if (want.update && !on_drive(*want.update)) {
+        if (!install(*want.update)) return false;
+    } else {
+        for (const xbox360_content::installed_content &c : there)
+            if (c.info.title_update() && c.info.title_id == title_id &&
+                (want.update_none || (want.update && c.info.content_id != want.update->info.content_id))) {
+                if (!xbox360_content::remove_content(data, c.path, error)) return false;
+                done.push_back("off the drive: " + c.path);
+            }
+    }
+    for (const library_item *d : want.downloads)
+        if (!on_drive(*d) && !install(*d)) return false;
+    for (const library_item *d : want.downloads_off)
+        for (const xbox360_content::installed_content &c : there)
+            if (c.info.content_id == d->info.content_id) {
+                if (!xbox360_content::remove_content(data, c.path, error)) return false;
+                done.push_back("off the drive: " + c.path);
+            }
+    return true;
+}
+
+bool sync_for_disc(const std::string &drive_path, const std::string &disc_path, const std::string &root,
+                   std::vector<std::string> &done, std::string &error, u64 drive_offset, u64 drive_length) {
+    done.clear();
+    if (drive_path.empty() || disc_path.empty() || root.empty()) return true;
+    xbox360_content::execution title;
+    std::string why;
+    if (!disc_title(disc_path, title, why)) return true; // not a 360 game disc: nothing of a game to bring
+    std::vector<library_item> items;
+    std::vector<std::string> skipped;
+    if (!list_library(root, items, skipped)) return true;
+    if (std::none_of(items.begin(), items.end(), [&](const library_item &i) { return i.info.title_id == title.title_id; }))
+        return true;
+    std::unique_ptr<opened_drive> drive = open_drive(drive_path, true, error, drive_offset, drive_length);
+    if (!drive) return false;
+    return sync_title(drive->data, root, items, title.title_id, now_stamps(), done, error) && close_drive(*drive, error);
+}
+
+fatx::times now_stamps() {
+    const std::time_t t = std::time(nullptr);
+    std::tm local{};
+#ifdef _WIN32
+    localtime_s(&local, &t);
+#else
+    localtime_r(&t, &local);
+#endif
+    const u32 stamp = fatx::encode_time({u32(local.tm_year + 1900), u32(local.tm_mon + 1), u32(local.tm_mday),
+                                         u32(local.tm_hour), u32(local.tm_min), u32(local.tm_sec)},
+                                        fatx::xbox360_epoch);
+    return {stamp, stamp, stamp};
 }
 
 namespace xboxunity {
@@ -480,4 +606,4 @@ std::string file_name_from_headers(const std::string &headers_path) {
 
 } // namespace xboxunity
 
-} // namespace xbox360_title_update_files
+} // namespace xbox360_game_content

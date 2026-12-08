@@ -10733,7 +10733,9 @@ void imgui_emusyne_app::render_main_menu_bar()
             show_xbox_saves = !show_xbox_saves;
 #endif
 #if EMUSYNE_HAS_CORE(xbox360)
-        if (which == jsm::systems::XBOX360 && ImGui::MenuItem("Title Updates", nullptr, show_xbox360_updates))
+        // With no machine, on the 360's screens too: content is chosen before a game starts.
+        if ((has_sys ? which == jsm::systems::XBOX360 : console.shows_system(jsm::systems::XBOX360)) &&
+            ImGui::MenuItem("Game Content", nullptr, show_xbox360_updates))
             show_xbox360_updates = !show_xbox360_updates;
 #endif
 
@@ -15887,6 +15889,9 @@ void imgui_emusyne_app::do_play()
             tinyfd_messageBox("Hard disk not written", detail.c_str(), "ok", "warning", 0);
             fsys->media_notes.clear();
         }
+#if EMUSYNE_HAS_CORE(xbox360)
+        if (which == jsm::systems::XBOX360) sync_xbox360_game_content();
+#endif
         session_error error;
         if (!fsys->machine->devices->power_on(error)) {
             std::fprintf(stderr, "\nCould not power on emulation session: %s\n", error.message.c_str());
@@ -18113,7 +18118,8 @@ static int vulkan_main(imgui_emusyne_app &app) {
     // that way round, either way up.
     if (!android_headset()) SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
 #endif
-    // A UI test script's window does not take the focus from what the user is doing.
+    // A UI test script's window does not take the focus from what the user is doing, nor show over it: it
+    // is drawn without being shown.
     const char *ui_script_path = test_env("EMUSYNE_UI_SCRIPT");
     const bool scripted = ui_script_path && *ui_script_path;
     if (scripted) {
@@ -18127,7 +18133,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
     set_window_icon(window);
 #endif
     SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
-    SDL_ShowWindow(window);
+    if (!scripted) SDL_ShowWindow(window);
 
     static vk_context vk;
     vk.preferred_device = app.settings.get_setting_string("gpu_device", "");

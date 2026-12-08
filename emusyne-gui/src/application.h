@@ -768,8 +768,10 @@ struct imgui_emusyne_app {
     // The Xbox's game saves (xbox_saves_page): System > Xbox Saves.
     void render_xbox_saves_window();
     void render_xbox_save_manager();
-    // The Xbox 360's title updates (xbox360_title_updates_page): System > Title Updates.
+    // The Xbox 360's title updates and downloads (xbox360_title_updates_page): System > Game Content.
     void render_xbox360_title_updates_window();
+    // Before a 360 starts: the disc's game brought in line on its drive from the game content library.
+    void sync_xbox360_game_content();
     xbox360_title_updates_page xbox360_updates;
     bool show_xbox360_updates{};
     bool xbox360_updates_was_showing{};

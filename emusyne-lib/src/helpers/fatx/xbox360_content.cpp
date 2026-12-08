@@ -11,7 +11,8 @@ namespace {
 constexpr u32 BLOCK = 0x1000;
 constexpr u32 GROUP = 0xAA;      // data blocks a level-0 table
 constexpr u32 LEVEL1 = 0x70E4;   // data blocks a level-1 table
-constexpr u32 HEADER_READ = 0x2000; // enough of a package's header for its fields and names
+constexpr u32 HEADER_READ = PACKAGE_HEADER_BYTES;
+constexpr u32 MAX_BLOCKS = LEVEL1 * GROUP; // what three levels of tables cover
 constexpr u32 XEX_HEADER_READ = 0x10000;
 constexpr u32 SECTOR = 2048;
 
@@ -155,11 +156,20 @@ bool read_package_header(std::span<const u8> head, package_header &out, std::str
     return true;
 }
 
+// A data block's place among the package's blocks: after the level-0 tables up to its group's, the
+// level-1 tables up to its (once past the first group) and the level-2 table (once past the first 0x70E4).
 u64 package::data_block(u32 n) const {
-    return n + (n + GROUP) / GROUP + (n >= GROUP ? (n + LEVEL1) / LEVEL1 : 0);
+    return n + u64(n / GROUP + 1) + (n >= GROUP ? n / LEVEL1 + 1 : 0) + (n >= LEVEL1 ? 1 : 0);
 }
 
-u64 package::level0_table(u32 n) const { return u64(n / GROUP) * (GROUP + 1) + (n >= GROUP ? (n + LEVEL1) / LEVEL1 : 0); }
+// A group's level-0 table comes right before its first block; a level-1 table before the level-0 table
+// of its first group (the first, after the first group: before the second group's); the level-2 table
+// before the second level-1 table.
+u64 package::level0_table(u32 n) const { return data_block(n / GROUP * GROUP) - 1; }
+
+u64 package::level1_table(u32 index) const { return data_block(index ? index * LEVEL1 : GROUP) - 2; }
+
+u64 package::level2_table() const { return data_block(LEVEL1) - 3; }
 
 bool package::block(u64 backing, std::span<u8> out, std::string &error) const {
     if (base + (backing + 1) * BLOCK > bytes || !read(base + backing * BLOCK, out))
@@ -187,7 +197,7 @@ bool package::open(reader r, u64 size, std::string &error) {
     if (vd[0] != 0x24) return fail(error, "its volume descriptor is not STFS's");
     if (!(vd[2] & 1)) return fail(error, "a package of two hash tables a level is not read here");
     allocated = be32(vd + 0x1C);
-    if (allocated > LEVEL1) return fail(error, "a package past 0x70E4 blocks (115 MB) is not read here yet");
+    if (allocated > MAX_BLOCKS) return fail(error, "more blocks than three levels of hash tables cover");
     const u32 table_blocks = le16(vd + 3);
     u32 at = le24(vd + 5);
     std::vector<u8> table;
@@ -264,20 +274,36 @@ bool package::verify(std::string &error) const {
     if (!read(0x344, head) || sha1::hash(head) != header.content_id) return fail(error, "its header does not hash to its content ID");
     u8 vd[0x24];
     if (!read(0x379, vd)) return fail(error, "its volume descriptor could not be read");
-    const u32 groups = (allocated + GROUP - 1) / GROUP;
+    if (!allocated) return true;
+    const u32 groups = (allocated + GROUP - 1) / GROUP, ones = (allocated + LEVEL1 - 1) / LEVEL1;
+    const u32 levels = allocated <= GROUP ? 1 : allocated <= LEVEL1 ? 2 : 3;
     std::vector<u8> top(BLOCK), table(BLOCK), data(BLOCK);
-    const u64 top_backing = groups <= 1 ? 0 : GROUP + 1; // the level-1 table follows the first group
-    if (groups && !block(top_backing, top, error)) return false;
-    if (groups && std::memcmp(sha1::hash(top).data(), vd + 8, 20))
-        return fail(error, "its top hash table does not match its volume descriptor");
+    const u64 top_backing = levels == 1 ? level0_table(0) : levels == 2 ? level1_table(0) : level2_table();
+    if (!block(top_backing, top, error)) return false;
+    if (std::memcmp(sha1::hash(top).data(), vd + 8, 20)) return fail(error, "its top hash table does not match its volume descriptor");
+    std::vector<u8> level1(BLOCK);
+    u32 level1_loaded = ~0u;
+    if (levels == 3)
+        for (u32 k = 0; k < ones; ++k) {
+            if (!block(level1_table(k), level1, error)) return false;
+            if (std::memcmp(sha1::hash(level1).data(), &top[0x18 * k], 20))
+                return fail(error, "its level-1 table " + std::to_string(k) + " does not match its level-2 entry");
+        }
     for (u32 g = 0; g < groups; ++g) {
         const u32 first = g * GROUP;
-        if (groups > 1) {
-            if (!block(level0_table(first), table, error)) return false;
-            if (std::memcmp(sha1::hash(table).data(), &top[0x18 * g], 20))
-                return fail(error, "its level-0 table " + std::to_string(g) + " does not match its level-1 entry");
-        } else {
+        if (levels == 1) {
             table = top;
+        } else {
+            const u32 k = first / LEVEL1;
+            if (levels == 2) {
+                level1 = top;
+            } else if (k != level1_loaded) {
+                if (!block(level1_table(k), level1, error)) return false;
+                level1_loaded = k;
+            }
+            if (!block(level0_table(first), table, error)) return false;
+            if (std::memcmp(sha1::hash(table).data(), &level1[0x18 * (g % GROUP)], 20))
+                return fail(error, "its level-0 table " + std::to_string(g) + " does not match its level-1 entry");
         }
         for (u32 n = first; n < std::min(allocated, first + GROUP); ++n) {
             if (!block(data_block(n), data, error)) return false;
@@ -288,16 +314,9 @@ bool package::verify(std::string &error) const {
     return true;
 }
 
-bool describe_title_update(const package &p, u64 size, std::string_view file_name, title_update &out,
-                           std::string &error) {
-    if (p.header.content_type != CT_title_update)
-        return fail(error, "content type " + hex8(p.header.content_type) + ", not a title update (000B0000)");
-    const package_file *xexp = p.find("default.xexp");
-    if (!xexp) return fail(error, "the package has no default.xexp");
-    std::vector<u8> head;
-    if (!p.read_file(*xexp, head, error, XEX_HEADER_READ)) return false;
+bool describe_content(const package &p, u64 size, std::string_view file_name, content_info &out, std::string &error) {
     out = {};
-    if (!read_patch_versions(head, out.target_version, out.source_version, error)) return false;
+    out.content_type = p.header.content_type;
     out.title_id = p.header.title_id;
     out.media_id = p.header.media_id;
     out.display_name = p.header.display_name;
@@ -305,17 +324,27 @@ bool describe_title_update(const package &p, u64 size, std::string_view file_nam
     out.content_id = p.header.content_id;
     out.size = size;
     out.file_name = std::string(file_name);
-    return true;
+    if (out.downloadable()) return true;
+    if (!out.title_update())
+        return fail(error, "content type " + hex8(p.header.content_type) +
+                               ", neither a title update (000B0000) nor downloadable content (00000002)");
+    const package_file *xexp = p.find("default.xexp");
+    if (!xexp) return fail(error, "the title update has no default.xexp");
+    std::vector<u8> head;
+    if (!p.read_file(*xexp, head, error, XEX_HEADER_READ)) return false;
+    return read_patch_versions(head, out.target_version, out.source_version, error);
 }
 
-std::string title_update_folder(u32 title_id) { return "Content/0000000000000000/" + hex8(title_id) + "/000B0000"; }
+std::string content_folder(u32 title_id, u32 content_type) {
+    return "Content/0000000000000000/" + hex8(title_id) + "/" + hex8(content_type);
+}
 
 bool is_cached_update_name(std::string_view name) { return name.size() > 3 && name.substr(0, 3) == "TU_"; }
 
 namespace {
 
-// The entries of a folder that may not be there: none when it isn't.
-bool list_if_there(fatx::volume &v, const std::string &path, std::vector<fatx::entry> &out, std::string &error) {
+// A folder's path with the names as they are on the volume, or "" when it isn't there.
+bool find_folder(fatx::volume &v, const std::string &path, std::string &out, std::string &error) {
     out.clear();
     std::vector<std::string> names;
     if (!fatx::split_path(path, names)) return fail(error, "\"" + path + "\" is not a FATX path");
@@ -327,58 +356,80 @@ bool list_if_there(fatx::volume &v, const std::string &path, std::vector<fatx::e
         if (it == here.end() || !it->directory()) return true;
         at += (at.empty() ? "" : "/") + it->name;
     }
-    if (!v.list(at, out)) return fail(error, v.error());
+    out = at.empty() ? std::string("/") : at;
     return true;
 }
 
-bool describe_on_volume(fatx::volume &v, const std::string &path, const fatx::entry &e, installed_update &out,
+bool list_folder(fatx::volume &v, const std::string &path, std::vector<fatx::entry> &out, std::string &error) {
+    out.clear();
+    std::string there;
+    if (!find_folder(v, path, there, error)) return false;
+    if (there.empty()) return true;
+    if (!v.list(there == "/" ? "" : there, out)) return fail(error, v.error());
+    return true;
+}
+
+bool describe_on_volume(fatx::volume &v, const std::string &path, const fatx::entry &e, installed_content &out,
                         std::string &error) {
     package p;
     const fatx::entry file = e;
     if (!p.open([&v, file](u64 offset, std::span<u8> bytes) { return v.read_at(file, offset, bytes); }, e.size, error))
         return false;
     out.path = path;
-    return describe_title_update(p, e.size, e.name, out.update, error);
+    return describe_content(p, e.size, e.name, out.info, error);
+}
+
+void take_folder(fatx::volume &v, const std::string &folder, bool cached_only, std::vector<installed_content> &out,
+                 std::vector<std::string> &skipped, std::string &error, bool &ok) {
+    std::vector<fatx::entry> files;
+    if (!list_folder(v, folder, files, error)) {
+        ok = false;
+        return;
+    }
+    for (const fatx::entry &f : files) {
+        if (f.directory() || (cached_only && !is_cached_update_name(f.name))) continue;
+        installed_content c;
+        std::string why;
+        if (describe_on_volume(v, folder + "/" + f.name, f, c, why))
+            out.push_back(std::move(c));
+        else if (!cached_only || f.size)
+            skipped.push_back(folder + "/" + f.name + ": " + why);
+    }
 }
 
 } // namespace
 
-bool list_title_updates(fatx::volume &data, std::vector<installed_update> &out, std::vector<std::string> &skipped,
-                        std::string &error) {
+bool list_content(fatx::volume &data, std::vector<installed_content> &out, std::vector<std::string> &skipped,
+                  std::string &error) {
     out.clear();
     skipped.clear();
     if (data.kind() != fatx::family::xbox360) return fail(error, "not a 360 volume");
-    std::vector<fatx::entry> titles, files;
-    if (!list_if_there(data, "Content/0000000000000000", titles, error)) return false;
-    for (const fatx::entry &title : titles) {
-        if (!title.directory()) continue;
-        const std::string folder = "Content/0000000000000000/" + title.name + "/000B0000";
-        if (!list_if_there(data, folder, files, error)) return false;
-        for (const fatx::entry &f : files) {
-            if (f.directory()) continue;
-            installed_update u;
-            std::string why;
-            if (describe_on_volume(data, folder + "/" + f.name, f, u, why))
-                out.push_back(std::move(u));
-            else
-                skipped.push_back(folder + "/" + f.name + ": " + why);
+    std::vector<fatx::entry> owners, titles;
+    if (!list_folder(data, "Content", owners, error)) return false;
+    bool ok = true;
+    for (const fatx::entry &owner : owners) {
+        if (!owner.directory()) continue;
+        if (!list_folder(data, "Content/" + owner.name, titles, error)) return false;
+        for (const fatx::entry &title : titles) {
+            if (!title.directory()) continue;
+            const std::string base = "Content/" + owner.name + "/" + title.name + "/";
+            // Title updates are the device's (owner 0000000000000000); downloadable content may be a profile's.
+            if (owner.name == "0000000000000000") take_folder(data, base + hex8(CT_title_update), false, out, skipped, error, ok);
+            take_folder(data, base + hex8(CT_marketplace), false, out, skipped, error, ok);
+            if (!ok) return false;
         }
     }
-    if (!list_if_there(data, "Cache", files, error)) return false;
-    for (const fatx::entry &f : files) {
-        if (f.directory() || !is_cached_update_name(f.name)) continue;
-        installed_update u;
-        std::string why;
-        if (describe_on_volume(data, "Cache/" + f.name, f, u, why))
-            out.push_back(std::move(u));
-        else
-            skipped.push_back("Cache/" + f.name + ": " + why);
-    }
+    take_folder(data, "Cache", true, out, skipped, error, ok);
+    return ok;
+}
+
+bool remove_content(fatx::volume &data, const std::string &path, std::string &error) {
+    if (!data.remove(path) || !data.flush()) return fail(error, path + ": " + data.error());
     return true;
 }
 
-bool install_title_update(fatx::volume &data, std::span<const u8> bytes, std::string_view file_name,
-                          const fatx::times &stamps, installed_update &out, std::string &error) {
+bool install_content(fatx::volume &data, std::span<const u8> bytes, std::string_view file_name, const fatx::times &stamps,
+                     installed_content &out, std::string &error) {
     if (data.kind() != fatx::family::xbox360) return fail(error, "not a 360 volume");
     if (!fatx::valid_name(file_name)) return fail(error, "\"" + std::string(file_name) + "\" is not a name FATX takes");
     package p;
@@ -387,18 +438,21 @@ bool install_title_update(fatx::volume &data, std::span<const u8> bytes, std::st
             std::memcpy(o.data(), bytes.data() + offset, o.size());
             return true;
         }, bytes.size(), error) ||
-        !p.verify(error) || !describe_title_update(p, bytes.size(), file_name, out.update, error))
+        !p.verify(error) || !describe_content(p, bytes.size(), file_name, out.info, error))
         return false;
-    const bool cached = is_cached_update_name(file_name);
-    const std::string folder = cached ? "Cache" : title_update_folder(out.update.title_id);
+    const bool cached = out.info.title_update() && is_cached_update_name(file_name);
+    const std::string folder = cached ? "Cache" : content_folder(out.info.title_id, out.info.content_type);
     out.path = folder + "/" + std::string(file_name);
-    // The title's other updates go: one is active at a time.
-    std::vector<installed_update> there;
-    std::vector<std::string> skipped;
-    if (!list_title_updates(data, there, skipped, error)) return false;
-    for (const installed_update &u : there)
-        if (u.update.title_id == out.update.title_id && !lower_equal(u.path, out.path) && !data.remove(u.path))
-            return fail(error, u.path + ": " + data.error());
+    if (out.info.title_update()) {
+        // The title's other updates go: one is active at a time.
+        std::vector<installed_content> there;
+        std::vector<std::string> skipped;
+        if (!list_content(data, there, skipped, error)) return false;
+        for (const installed_content &c : there)
+            if (c.info.title_update() && c.info.title_id == out.info.title_id && !fatx::same_name(c.path, out.path) &&
+                !data.remove(c.path))
+                return fail(error, c.path + ": " + data.error());
+    }
     if (!data.make_directories(folder, stamps) || !data.write_file(out.path, bytes, stamps) || !data.flush())
         return fail(error, data.error());
     return true;
@@ -406,12 +460,12 @@ bool install_title_update(fatx::volume &data, std::span<const u8> bytes, std::st
 
 bool remove_title_updates(fatx::volume &data, u32 title_id, u32 &removed, std::string &error) {
     removed = 0;
-    std::vector<installed_update> there;
+    std::vector<installed_content> there;
     std::vector<std::string> skipped;
-    if (!list_title_updates(data, there, skipped, error)) return false;
-    for (const installed_update &u : there) {
-        if (u.update.title_id != title_id) continue;
-        if (!data.remove(u.path)) return fail(error, u.path + ": " + data.error());
+    if (!list_content(data, there, skipped, error)) return false;
+    for (const installed_content &c : there) {
+        if (!c.info.title_update() || c.info.title_id != title_id) continue;
+        if (!data.remove(c.path)) return fail(error, c.path + ": " + data.error());
         ++removed;
     }
     if (!data.flush()) return fail(error, data.error());

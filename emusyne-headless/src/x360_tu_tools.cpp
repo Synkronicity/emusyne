@@ -1,21 +1,21 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "game_content.h"
 #include "helpers/fatx/xbox360_content.h"
-#include "xbox360_title_update_files.h"
+#include "xbox360_game_content.h"
 
-// Xbox 360 drives and title updates without the GUI (xbox360_title_update_files): the drive's
-// volumes, the title updates on it, the host's library of them, and XboxUnity's listing.
+// Xbox 360 drives and game content without the GUI (xbox360_game_content, game_content): the drive's
+// volumes, the title updates and downloads on it, the game content library, and XboxUnity's listing.
 namespace {
 
-namespace tu = xbox360_title_update_files;
+namespace gc = xbox360_game_content;
 using xbox360_content::version_text;
 
 std::string hex8(u32 v) {
@@ -31,25 +31,11 @@ std::string hex_digest(const sha1::digest &d) {
     return out;
 }
 
-fatx::times now_stamps() {
-    const std::time_t t = std::time(nullptr);
-    std::tm local{};
-#ifdef _WIN32
-    localtime_s(&local, &t);
-#else
-    localtime_r(&t, &local);
-#endif
-    const u32 stamp = fatx::encode_time({u32(local.tm_year + 1900), u32(local.tm_mon + 1), u32(local.tm_mday),
-                                         u32(local.tm_hour), u32(local.tm_min), u32(local.tm_sec)},
-                                        fatx::xbox360_epoch);
-    return {stamp, stamp, stamp};
-}
-
-void print_update(const xbox360_content::title_update &u, const std::string &where) {
-    std::printf("%s  %s -> %s  %10llu bytes  %s  \"%s\"  %s\n", hex8(u.title_id).c_str(), version_text(u.source_version).c_str(),
-                version_text(u.target_version).c_str(), static_cast<unsigned long long>(u.size),
-                hex_digest(u.content_id).c_str(), u.title_name.empty() ? u.display_name.c_str() : u.title_name.c_str(),
-                where.c_str());
+void print_content(const xbox360_content::content_info &c, const std::string &where) {
+    const std::string what = c.title_update() ? version_text(c.source_version) + " -> " + version_text(c.target_version)
+                                              : "download \"" + c.display_name + "\"";
+    std::printf("%s  %s  %10llu bytes  %s  \"%s\"  %s\n", hex8(c.title_id).c_str(), what.c_str(),
+                static_cast<unsigned long long>(c.size), hex_digest(c.content_id).c_str(), c.title_name.c_str(), where.c_str());
 }
 
 std::string split_part(const std::string &spec, std::string &path) {
@@ -62,6 +48,14 @@ std::string split_part(const std::string &spec, std::string &path) {
     return spec.substr(0, colon);
 }
 
+i32 check_volume(fatx::volume &v) {
+    const fatx::check_report r = v.check();
+    std::printf("data partition %s: %llu files, %llu folders\n", r.clean() ? "clean" : "PROBLEMS",
+                static_cast<unsigned long long>(r.files), static_cast<unsigned long long>(r.directories));
+    for (const std::string &m : r.messages) std::printf("    %s\n", m.c_str());
+    return r.clean() ? 0 : 1;
+}
+
 } // namespace
 
 i32 run_x360_tu_tool(i32 argc, char **argv) {
@@ -69,7 +63,7 @@ i32 run_x360_tu_tool(i32 argc, char **argv) {
     const std::string tool = argv[1];
     std::string error;
     if (tool == "--x360-fatx-ls" || tool == "--x360-fatx-check") {
-        tu::raw_file_io io;
+        gc::raw_file_io io;
         if (!io.open(argv[2], false, error)) {
             std::fprintf(stderr, "%s: %s\n", argv[2], error.c_str());
             return 1;
@@ -110,7 +104,7 @@ i32 run_x360_tu_tool(i32 argc, char **argv) {
     }
     if (tool == "--tu-disc") {
         xbox360_content::execution x;
-        if (!tu::disc_title(argv[2], x, error)) {
+        if (!gc::disc_title(argv[2], x, error)) {
             std::fprintf(stderr, "%s: %s\n", argv[2], error.c_str());
             return 1;
         }
@@ -121,80 +115,117 @@ i32 run_x360_tu_tool(i32 argc, char **argv) {
     }
     if (tool == "--tu-check") {
         std::vector<u8> bytes;
-        xbox360_content::title_update u;
-        if (!tu::read_title_update(argv[2], bytes, u, error)) {
+        xbox360_content::content_info c;
+        if (!gc::read_package(argv[2], bytes, c, error)) {
             std::fprintf(stderr, "%s: %s\n", argv[2], error.c_str());
             return 1;
         }
-        print_update(u, "hashes checked");
+        print_content(c, "hashes checked");
         return 0;
     }
     if (tool == "--tu-library") {
-        std::vector<tu::library_update> found;
+        std::vector<gc::library_item> items;
         std::vector<std::string> skipped;
-        if (!tu::list_library(argv[2], found, skipped)) return 1;
-        for (const tu::library_update &u : found) print_update(u.update, u.path);
-        for (const std::string &s : skipped) std::printf("not a title update: %s\n", s.c_str());
+        if (!gc::list_library(argv[2], items, skipped)) return 1;
+        std::string folder;
+        for (const gc::library_item &item : items) {
+            if (item.game_folder != folder) {
+                folder = item.game_folder;
+                std::printf("%s\n", folder.c_str());
+            }
+            print_content(item.info, std::filesystem::path(item.path).filename().string());
+        }
+        for (u32 title = 0; const gc::library_item &item : items) {
+            if (item.info.title_id == title) continue;
+            title = item.info.title_id;
+            const gc::wanted w = gc::wanted_for(argv[2], items, title);
+            std::printf("%s on the drive at play: update %s; %zu downloads on, %zu off\n", hex8(title).c_str(),
+                        w.update ? w.update->info.file_name.c_str() : "none", w.downloads.size(), w.downloads_off.size());
+        }
+        for (const std::string &s : skipped) std::printf("not handled: %s\n", s.c_str());
         return 0;
     }
     if (tool == "--tu-unity") {
         // A listing saved from XboxUnity (TitleUpdateInfo.php) read as the GUI reads it.
         std::ifstream in(argv[2]);
         const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        std::vector<tu::xboxunity::offer> offers;
-        if (!tu::xboxunity::parse_listing(text, offers, error)) {
+        std::vector<gc::xboxunity::offer> offers;
+        if (!gc::xboxunity::parse_listing(text, offers, error)) {
             std::fprintf(stderr, "%s: %s\n", argv[2], error.c_str());
             return 1;
         }
-        for (const tu::xboxunity::offer &o : offers)
+        for (const gc::xboxunity::offer &o : offers)
             std::printf("media %s  TU %u  id %s  %llu KiB  base %s  %s  %s  %s\n", hex8(o.media_id).c_str(), o.number,
                         o.id.c_str(), static_cast<unsigned long long>(o.kib), o.base_version.c_str(), o.uploaded.c_str(),
                         o.content_id.c_str(), o.name.c_str());
         return 0;
     }
+    if (tool == "--tu-add") {
+        // A package into the library (argv[2]), into its game's folder.
+        if (argc < 4) return -1;
+        std::vector<u8> bytes;
+        xbox360_content::content_info c;
+        gc::library_item kept;
+        if (!gc::read_package(argv[3], bytes, c, error) ||
+            !gc::add_to_library(argv[2], bytes, std::filesystem::path(argv[3]).filename().string(), kept, error)) {
+            std::fprintf(stderr, "%s: %s\n", argv[3], error.c_str());
+            return 1;
+        }
+        print_content(kept.info, kept.path);
+        return 0;
+    }
+    if (tool == "--tu-sync") {
+        // HDD DISC LIBRARY: the disc's title brought in line on the drive, as before a 360 starts.
+        if (argc < 5) return -1;
+        std::vector<std::string> done;
+        if (!gc::sync_for_disc(argv[2], argv[3], argv[4], done, error)) {
+            std::fprintf(stderr, "sync failed: %s\n", error.c_str());
+            return 1;
+        }
+        for (const std::string &line : done) std::printf("%s\n", line.c_str());
+        if (done.empty()) std::printf("nothing to change\n");
+        std::unique_ptr<gc::opened_drive> drive = gc::open_drive(argv[2], false, error);
+        return drive ? check_volume(drive->data) : 1;
+    }
     const bool writes = tool == "--tu-install" || tool == "--tu-remove";
     if (tool != "--tu-list" && !writes) return -1;
     if (writes && argc < 4) return -1;
-    std::unique_ptr<tu::opened_drive> drive = tu::open_drive(argv[2], writes, error);
+    std::unique_ptr<gc::opened_drive> drive = gc::open_drive(argv[2], writes, error);
     if (!drive) {
         std::fprintf(stderr, "%s: %s\n", argv[2], error.c_str());
         return 1;
     }
     if (tool == "--tu-install") {
         std::vector<u8> bytes;
-        xbox360_content::title_update u;
-        xbox360_content::installed_update done;
-        if (!tu::read_title_update(argv[3], bytes, u, error) ||
-            !xbox360_content::install_title_update(drive->data, bytes, std::filesystem::path(argv[3]).filename().string(),
-                                                   now_stamps(), done, error) ||
-            !tu::close_drive(*drive, error)) {
+        xbox360_content::content_info c;
+        xbox360_content::installed_content done;
+        if (!gc::read_package(argv[3], bytes, c, error) ||
+            !xbox360_content::install_content(drive->data, bytes, std::filesystem::path(argv[3]).filename().string(),
+                                              gc::now_stamps(), done, error) ||
+            !gc::close_drive(*drive, error)) {
             std::fprintf(stderr, "install failed: %s\n", error.c_str());
             return 1;
         }
-        print_update(done.update, "data:" + done.path);
+        print_content(done.info, "data:" + done.path);
     } else if (tool == "--tu-remove") {
         u32 removed = 0;
         if (!xbox360_content::remove_title_updates(drive->data, static_cast<u32>(std::strtoul(argv[3], nullptr, 16)), removed,
                                                    error) ||
-            !tu::close_drive(*drive, error)) {
+            !gc::close_drive(*drive, error)) {
             std::fprintf(stderr, "remove failed: %s\n", error.c_str());
             return 1;
         }
         std::printf("%u removed\n", removed);
     } else {
-        std::vector<xbox360_content::installed_update> found;
+        std::vector<xbox360_content::installed_content> found;
         std::vector<std::string> skipped;
-        if (!xbox360_content::list_title_updates(drive->data, found, skipped, error)) {
+        if (!xbox360_content::list_content(drive->data, found, skipped, error)) {
             std::fprintf(stderr, "%s: %s\n", argv[2], error.c_str());
             return 1;
         }
-        for (const xbox360_content::installed_update &u : found) print_update(u.update, "data:" + u.path);
-        for (const std::string &s : skipped) std::printf("not a title update: %s\n", s.c_str());
-        if (found.empty()) std::printf("no title updates on the drive\n");
+        for (const xbox360_content::installed_content &c : found) print_content(c.info, "data:" + c.path);
+        for (const std::string &s : skipped) std::printf("not handled: %s\n", s.c_str());
+        if (found.empty()) std::printf("no title updates or downloads on the drive\n");
     }
-    const fatx::check_report r = drive->data.check();
-    std::printf("data partition %s: %llu files, %llu folders\n", r.clean() ? "clean" : "PROBLEMS",
-                static_cast<unsigned long long>(r.files), static_cast<unsigned long long>(r.directories));
-    for (const std::string &m : r.messages) std::printf("    %s\n", m.c_str());
-    return r.clean() ? 0 : 1;
+    return check_volume(drive->data);
 }

@@ -178,6 +178,9 @@ struct run_config {
     bool gpu_load = false;
     CHD_LOAD_MODE chd_mode = CHD_ASYNC;
     bool session_disk = false;
+    // --game-content: the game content library; an Xbox 360's drive gets the disc's title's updates and
+    // downloads from it before power-on (game_content.h).
+    std::string game_content;
 #if DC_LOCKSTEP_DIAG
     bool dc_lockstep_null = false;
     i32 dc_lockstep_reference = 1;

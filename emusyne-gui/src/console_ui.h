@@ -44,6 +44,8 @@ struct console_ui {
     // message on stderr, for a name that is neither.
     bool set_scope(std::string_view name);
     [[nodiscard]] bool scoped() const { return scope != nullptr; }
+    // Whether the screens show this system's family (its games or settings).
+    [[nodiscard]] bool shows_system(jsm::systems system) const;
     // The window's title: the system's, a scoped session's; `fallback` otherwise.
     [[nodiscard]] std::string window_title(imgui_emusyne_app &app, std::string fallback) const;
     // The screens over an empty window (under the full GUI's windows while it is on): home, a system's games

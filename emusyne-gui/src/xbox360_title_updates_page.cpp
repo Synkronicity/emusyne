@@ -1,18 +1,18 @@
 #include <algorithm>
 #include <cstdio>
-#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <optional>
 
 #include "application.h"
+#include "game_content.h"
 #include "imgui.h"
 #include "tinyfiledialogs.h"
 #include "ui_script.h"
 #include "xbox360_title_updates_page.h"
 
-namespace tuf = xbox360_title_update_files;
+namespace gc = xbox360_game_content;
 using xbox360_content::version_text;
 
 namespace {
@@ -21,14 +21,19 @@ std::filesystem::path native_path(const std::string &path) {
     return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t *>(path.data()), path.size()));
 }
 
-std::string file_name(const std::string &path) {
-    const std::u8string name = native_path(path).filename().u8string();
-    return std::string(reinterpret_cast<const char *>(name.data()), name.size());
+std::string utf8(const std::filesystem::path &p) {
+    const std::u8string text = p.u8string();
+    return std::string(reinterpret_cast<const char *>(text.data()), text.size());
 }
 
-std::string folder_of(const std::string &path) {
-    const std::u8string folder = native_path(path).parent_path().u8string();
-    return std::string(reinterpret_cast<const char *>(folder.data()), folder.size());
+std::string file_name(const std::string &path) { return utf8(native_path(path).filename()); }
+
+std::string folder_of(const std::string &path) { return utf8(native_path(path).parent_path()); }
+
+// A game's folder as the library names it ("Skyrim [425307E6]", or "RPGs/Skyrim [425307E6]").
+std::string within(const std::string &root, const std::string &folder) {
+    const std::filesystem::path relative = native_path(folder).lexically_relative(native_path(root));
+    return relative.empty() || relative == "." ? std::string("(the library's top folder)") : utf8(relative);
 }
 
 std::string size_text(u64 bytes) {
@@ -59,23 +64,35 @@ std::string open_file_dialog(const char *title, const std::string &start, const 
     return picked ? picked : "";
 }
 
-fatx::times now_stamps() {
-    const std::time_t t = std::time(nullptr);
-    std::tm local{};
-#ifdef _WIN32
-    localtime_s(&local, &t);
-#else
-    localtime_r(&t, &local);
-#endif
-    const u32 stamp = fatx::encode_time({u32(local.tm_year + 1900), u32(local.tm_mon + 1), u32(local.tm_mday),
-                                         u32(local.tm_hour), u32(local.tm_min), u32(local.tm_sec)},
-                                        fatx::xbox360_epoch);
-    return {stamp, stamp, stamp};
+std::string folder_dialog(const char *title, const std::string &start) {
+    std::string answer;
+    if (ui_script_answer(answer)) return answer;
+    const char *picked = tinyfd_selectFolderDialog(title, start.c_str());
+    return picked ? picked : "";
 }
 
-std::string title_label(const xbox360_content::title_update &u) {
-    const std::string &name = u.title_name.empty() ? u.display_name : u.title_name;
-    return (name.empty() ? std::string("Title") : name) + " (" + hex8(u.title_id) + ")";
+std::string title_label(const xbox360_content::content_info &c) {
+    const std::string &name = c.title_name.empty() ? (c.title_update() ? c.display_name : std::string()) : c.title_name;
+    return (name.empty() ? std::string("Title") : name) + " (" + hex8(c.title_id) + ")";
+}
+
+std::string content_label(const xbox360_content::content_info &c) {
+    if (c.title_update()) return "Version " + version_text(c.target_version);
+    return c.display_name.empty() ? c.file_name : c.display_name;
+}
+
+// The sync's lines as a sentence ("On the drive: ...; off the drive: ...").
+std::string joined(const std::vector<std::string> &lines) {
+    std::string out;
+    for (const std::string &line : lines) out += (out.empty() ? "" : "; ") + line;
+    if (!out.empty() && out[0] >= 'a' && out[0] <= 'z') out[0] = static_cast<char>(out[0] - 'a' + 'A');
+    return out;
+}
+
+const gc::library_item *find_item(const std::vector<gc::library_item> &items, const std::string &path) {
+    for (const gc::library_item &item : items)
+        if (item.path == path) return &item;
+    return nullptr;
 }
 
 } // namespace
@@ -93,13 +110,17 @@ void xbox360_title_updates_page::say(std::string text, bool error) {
 std::string xbox360_title_updates_page::library_root(imgui_emusyne_app &app) const {
     std::string saves = app.settings.get_saves_dir();
     if (saves.empty()) saves = AppSettings::default_saves_dir();
-    return tuf::library_folder(saves);
+    return app.settings.get_setting_string("game_content_dir", game_content::default_root(saves));
 }
 
 bool xbox360_title_updates_page::machine_on(imgui_emusyne_app &app) const {
     const full_system *fsys = app.fsys;
     return fsys && fsys->sys && fsys->sys->kind == jsm::systems::XBOX360 && fsys->machine && fsys->machine->devices &&
            fsys->machine->devices->power_state() == SPS_on;
+}
+
+std::unique_ptr<gc::opened_drive> xbox360_title_updates_page::open_drive(bool writable, std::string &error) const {
+    return gc::open_drive(drive, writable, error, drive_offset, drive_length);
 }
 
 void xbox360_title_updates_page::refresh(imgui_emusyne_app &app) {
@@ -109,27 +130,32 @@ void xbox360_title_updates_page::refresh(imgui_emusyne_app &app) {
     blocked.clear();
     if (drive.empty()) drive = app.settings.get_resource_binding_path(jsm::systems::XBOX360, "hard_disk");
     if (disc.empty()) disc = app.settings.get_resource_binding_path(jsm::systems::XBOX360, "disc");
+    // A machine's drive is in its container's file.
+    drive_offset = drive_length = 0;
+    if (!drive.empty() && !machine_container_disk_region(drive, drive_offset, drive_length)) drive_offset = drive_length = 0;
     disc_known = false;
     disc_error.clear();
-    if (!disc.empty()) disc_known = tuf::disc_title(disc, disc_title, disc_error);
-    static_cast<void>(tuf::list_library(library_root(app), library, library_skipped));
+    if (!disc.empty()) disc_known = gc::disc_title(disc, disc_title, disc_error);
+    library.clear();
+    library_skipped.clear();
+    static_cast<void>(gc::list_library(library_root(app), library, library_skipped));
     if (drive.empty()) {
         blocked = "No 360 hard drive image is chosen: choose one, or bind one to the 360's hard drive and play once.";
         return;
     }
     if (machine_on(app)) {
-        blocked = "The 360 is on. Power it off to see or change its title updates: while it runs, it keeps its "
-                  "drive's files in memory.";
+        blocked = "The 360 is on: what is on its drive shows when it is off (it keeps the drive's files in memory "
+                  "while it runs). Choices made now go on the drive when the game next starts.";
         return;
     }
     std::string error;
-    std::unique_ptr<tuf::opened_drive> opened = tuf::open_drive(drive, false, error);
+    std::unique_ptr<gc::opened_drive> opened = open_drive(false, error);
     if (!opened) {
         blocked = file_name(drive) + ": " + error + ".";
         return;
     }
-    if (!xbox360_content::list_title_updates(opened->data, installed, skipped, error)) {
-        blocked = "The drive's title updates could not be read: " + error + ".";
+    if (!xbox360_content::list_content(opened->data, installed, skipped, error)) {
+        blocked = "The drive's content could not be read: " + error + ".";
         return;
     }
     listed = true;
@@ -151,73 +177,105 @@ void xbox360_title_updates_page::choose_disc(imgui_emusyne_app &app, const std::
     refresh(app);
 }
 
-void xbox360_title_updates_page::install_bytes(imgui_emusyne_app &app, const std::vector<u8> &bytes, const std::string &name) {
-    if (machine_on(app)) {
-        say("The 360 is on: power it off to change its title updates.", true);
-        return;
-    }
-    std::string error;
-    std::unique_ptr<tuf::opened_drive> opened = tuf::open_drive(drive, true, error);
-    xbox360_content::installed_update done;
-    if (!opened || !xbox360_content::install_title_update(opened->data, bytes, name, now_stamps(), done, error) ||
-        !tuf::close_drive(*opened, error)) {
-        say("The update was not put on the drive: " + error + ".", true);
-        return;
-    }
-    say(title_label(done.update) + ": version " + version_text(done.update.target_version) +
-            " is on the drive; the title loads it when it starts.",
-        false);
-}
-
-void xbox360_title_updates_page::activate(imgui_emusyne_app &app, const tuf::library_update &update) {
-    std::vector<u8> bytes;
-    xbox360_content::title_update checked;
-    std::string error;
-    if (!tuf::read_title_update(update.path, bytes, checked, error)) {
-        say(file_name(update.path) + " could not be read: " + error + ".", true);
-        return;
-    }
-    install_bytes(app, bytes, update.update.file_name);
+void xbox360_title_updates_page::choose_library(imgui_emusyne_app &app, const std::string &folder) {
+    app.settings.set_setting_string("game_content_dir", folder);
+    say("The library is " + folder + ".", false);
     refresh(app);
 }
 
-void xbox360_title_updates_page::deactivate(imgui_emusyne_app &app, u32 title_id) {
-    if (machine_on(app)) {
-        say("The 360 is on: power it off to change its title updates.", true);
+void xbox360_title_updates_page::sync(imgui_emusyne_app &app, u32 title_id) {
+    if (drive.empty() || machine_on(app)) {
+        message += " It goes on the drive when the game next starts.";
+        refresh(app);
         return;
     }
     std::string error;
-    u32 removed = 0;
-    std::unique_ptr<tuf::opened_drive> opened = tuf::open_drive(drive, true, error);
-    if (!opened || !xbox360_content::remove_title_updates(opened->data, title_id, removed, error) ||
-        !tuf::close_drive(*opened, error))
-        say("The drive could not be changed: " + error + ".", true);
-    else
-        say(hex8(title_id) + ": no title update on the drive (the library keeps its copies).", false);
+    std::vector<std::string> done;
+    std::vector<gc::library_item> items;
+    std::vector<std::string> passed_over;
+    const std::string root = library_root(app);
+    static_cast<void>(gc::list_library(root, items, passed_over));
+    std::unique_ptr<gc::opened_drive> opened = open_drive(true, error);
+    if (!opened || !gc::sync_title(opened->data, root, items, title_id, gc::now_stamps(), done, error) ||
+        !gc::close_drive(*opened, error)) {
+        say(message + " The drive was not changed: " + error + ".", true);
+    } else if (!done.empty()) {
+        message += " " + joined(done) + ".";
+    }
     refresh(app);
 }
 
-void xbox360_title_updates_page::add_file(imgui_emusyne_app &app, const std::string &path, bool install) {
-    std::vector<u8> bytes;
-    xbox360_content::title_update u;
+void xbox360_title_updates_page::choose_update(imgui_emusyne_app &app, u32 title_id, const std::string &chosen_file) {
+    const std::string root = library_root(app);
+    std::string folder, label;
+    for (const gc::library_item &item : library)
+        if (item.info.title_id == title_id) {
+            folder = item.game_folder;
+            label = title_label(item.info);
+            break;
+        }
+    if (folder.empty()) return;
+    game_content::choices chosen = game_content::read_choices(root, folder);
+    chosen.update_chosen = true;
+    chosen.update = chosen_file;
     std::string error;
-    tuf::library_update kept;
-    if (!tuf::read_title_update(path, bytes, u, error) ||
-        !tuf::add_to_library(library_root(app), bytes, file_name(path), kept, error)) {
+    if (!game_content::write_choices(root, folder, chosen, error)) {
+        say(error + ".", true);
+        return;
+    }
+    say(label + ": " + (chosen_file.empty() ? std::string("no title update") : chosen_file) + " chosen.", false);
+    sync(app, title_id);
+}
+
+void xbox360_title_updates_page::switch_download(imgui_emusyne_app &app, const gc::library_item &item, bool on) {
+    const std::string root = library_root(app);
+    game_content::choices chosen = game_content::read_choices(root, item.game_folder);
+    if (on) chosen.off.erase(item.info.file_name);
+    else chosen.off.insert(item.info.file_name);
+    std::string error;
+    if (!game_content::write_choices(root, item.game_folder, chosen, error)) {
+        say(error + ".", true);
+        return;
+    }
+    say(title_label(item.info) + ": \"" + content_label(item.info) + "\" " + (on ? "on." : "off."), false);
+    sync(app, item.info.title_id);
+}
+
+void xbox360_title_updates_page::add_file(imgui_emusyne_app &app, const std::string &path) {
+    std::vector<u8> bytes;
+    xbox360_content::content_info c;
+    std::string error;
+    gc::library_item kept;
+    if (!gc::read_package(path, bytes, c, error) || !gc::add_to_library(library_root(app), bytes, file_name(path), kept, error)) {
         say(file_name(path) + " was not taken: " + error + ".", true);
         return;
     }
-    say(title_label(u) + ": " + version_text(u.target_version) + " is in the library.", false);
-    if (install) install_bytes(app, bytes, kept.update.file_name);
-    refresh(app);
+    say(title_label(c) + ": \"" + content_label(c) + "\" is in " + within(library_root(app), kept.game_folder) + ".", false);
+    sync(app, c.title_id);
 }
 
-void xbox360_title_updates_page::forget(imgui_emusyne_app &app, const tuf::library_update &update) {
+void xbox360_title_updates_page::forget(imgui_emusyne_app &app, const gc::library_item &item) {
     std::string error;
-    if (!tuf::remove_from_library(update, error))
+    if (!gc::remove_from_library(item, error)) {
         say(error + ".", true);
+        refresh(app);
+        return;
+    }
+    say(file_name(item.path) + " is out of the library.", false);
+    sync(app, item.info.title_id);
+}
+
+void xbox360_title_updates_page::take_off(imgui_emusyne_app &app, const xbox360_content::installed_content &content) {
+    if (machine_on(app)) {
+        say("The 360 is on: power it off to change its drive.", true);
+        return;
+    }
+    std::string error;
+    std::unique_ptr<gc::opened_drive> opened = open_drive(true, error);
+    if (!opened || !xbox360_content::remove_content(opened->data, content.path, error) || !gc::close_drive(*opened, error))
+        say("The drive was not changed: " + error + ".", true);
     else
-        say(file_name(update.path) + " is out of the library (the drive keeps what is on it).", false);
+        say(title_label(content.info) + ": \"" + content_label(content.info) + "\" is off the drive.", false);
     refresh(app);
 }
 
@@ -231,12 +289,12 @@ void xbox360_title_updates_page::find_offers(imgui_emusyne_app &app) {
     static_cast<void>(app);
     worker = std::thread([this, title, scratch]() {
         std::string error, text;
-        std::vector<tuf::xboxunity::offer> found;
-        bool ok = tuf::xboxunity::fetch(tuf::xboxunity::list_url(title), scratch, "", &cancel, error);
+        std::vector<gc::xboxunity::offer> found;
+        bool ok = gc::xboxunity::fetch(gc::xboxunity::list_url(title), scratch, "", &cancel, error);
         if (ok) {
             std::ifstream in(scratch);
             text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-            ok = tuf::xboxunity::parse_listing(text, found, error);
+            ok = gc::xboxunity::parse_listing(text, found, error);
         }
         std::error_code ignored;
         std::filesystem::remove(scratch, ignored);
@@ -248,7 +306,7 @@ void xbox360_title_updates_page::find_offers(imgui_emusyne_app &app) {
     });
 }
 
-void xbox360_title_updates_page::download(imgui_emusyne_app &app, const tuf::xboxunity::offer &offer, bool install) {
+void xbox360_title_updates_page::download(imgui_emusyne_app &app, const gc::xboxunity::offer &offer, bool use) {
     if (job.load() == JS_listing || job.load() == JS_downloading) return;
     if (worker.joinable()) worker.join();
     static_cast<void>(app);
@@ -262,25 +320,29 @@ void xbox360_title_updates_page::download(imgui_emusyne_app &app, const tuf::xbo
         download_bytes = offer.kib * 1024;
         downloaded.clear();
         downloaded_name.clear();
-        install_when_done = install;
+        use_when_done = use;
     }
     cancel.store(false);
     job.store(JS_downloading);
-    const std::string url = tuf::xboxunity::download_url(offer.id), listed_id = offer.content_id;
+    const std::string url = gc::xboxunity::download_url(offer.id), listed_id = offer.content_id;
     const u32 number = offer.number;
     worker = std::thread([this, url, partial, headers, listed_id, number]() {
         std::string error, name;
         std::vector<u8> bytes;
-        bool ok = tuf::xboxunity::fetch(url, partial, headers, &cancel, error);
+        bool ok = gc::xboxunity::fetch(url, partial, headers, &cancel, error);
         if (ok) {
-            name = tuf::xboxunity::file_name_from_headers(headers);
+            name = gc::xboxunity::file_name_from_headers(headers);
             if (name.empty()) name = "tu_" + std::to_string(number);
-            xbox360_content::title_update u;
-            ok = tuf::read_title_update(partial, bytes, u, error);
-            // XboxUnity's hash is the package's content ID: the one it listed is the one that came.
-            if (ok && !listed_id.empty() && hex_digest(u.content_id) != listed_id) {
+            xbox360_content::content_info c;
+            ok = gc::read_package(partial, bytes, c, error);
+            if (ok && !c.title_update()) {
                 ok = false;
-                error = "the package is not the one XboxUnity listed (content ID " + hex_digest(u.content_id) + ")";
+                error = "the package is not a title update";
+            }
+            // XboxUnity's hash is the package's content ID: the one it listed is the one that came.
+            if (ok && !listed_id.empty() && hex_digest(c.content_id) != listed_id) {
+                ok = false;
+                error = "the package is not the one XboxUnity listed (content ID " + hex_digest(c.content_id) + ")";
             }
         }
         std::error_code ignored;
@@ -299,14 +361,14 @@ void xbox360_title_updates_page::collect(imgui_emusyne_app &app) {
     if (worker.joinable()) worker.join();
     std::vector<u8> bytes;
     std::string name, error, what;
-    bool install = false;
+    bool use = false;
     {
         std::lock_guard lock(results);
         bytes = std::move(downloaded);
         name = downloaded_name;
         error = job_error;
         what = downloading;
-        install = install_when_done;
+        use = use_when_done;
         downloaded.clear();
         downloading.clear();
     }
@@ -316,14 +378,43 @@ void xbox360_title_updates_page::collect(imgui_emusyne_app &app) {
         return;
     }
     if (bytes.empty()) return; // a listing: the window shows it
-    tuf::library_update kept;
-    if (!tuf::add_to_library(library_root(app), bytes, name, kept, error)) {
+    gc::library_item kept;
+    const std::string root = library_root(app);
+    if (!gc::add_to_library(root, bytes, name, kept, error)) {
         say(what + " was not kept: " + error + ".", true);
         return;
     }
-    say(what + " is in the library (" + file_name(kept.path) + ", " + size_text(bytes.size()) + ").", false);
-    if (install) install_bytes(app, bytes, kept.update.file_name);
-    refresh(app);
+    static_cast<void>(gc::list_library(root, library, library_skipped));
+    if (use) {
+        choose_update(app, kept.info.title_id, kept.info.file_name);
+        message = what + " is in " + within(root, kept.game_folder) + ". " + message;
+        return;
+    }
+    say(what + " is in " + within(root, kept.game_folder) + " (" + kept.info.file_name + ", " + size_text(bytes.size()) + ").",
+        false);
+    sync(app, kept.info.title_id);
+}
+
+void imgui_emusyne_app::sync_xbox360_game_content() {
+    if (!fsys || !fsys->machine || !fsys->machine->devices) return;
+    std::string drive, disc;
+    for (const resource_binding_instance &binding : fsys->machine->devices->resource_bindings()) {
+        if (binding.slot_id == "hard_disk") drive = binding.backing_path;
+        else if (binding.slot_id == "disc") disc = binding.backing_path;
+    }
+    u64 offset = 0, length = 0;
+    if (!drive.empty() && !machine_container_disk_region(drive, offset, length)) offset = length = 0;
+    std::vector<std::string> done;
+    std::string error;
+    xbox360_title_updates_page &page = xbox360_updates;
+    if (!gc::sync_for_disc(drive, disc, page.library_root(*this), done, error, offset, length)) {
+        // The game plays with what the drive holds.
+        std::fprintf(stderr, "[game content] the drive was not brought in line with the game's folder: %s\n", error.c_str());
+        page.say("When the game started, its drive was not brought in line with its folder: " + error + ".", true);
+        return;
+    }
+    for (const std::string &line : done) std::fprintf(stderr, "[game content] %s\n", line.c_str());
+    if (!done.empty()) page.say("As the game started: " + joined(done) + ".", false);
 }
 
 void imgui_emusyne_app::render_xbox360_title_updates_window() {
@@ -337,13 +428,17 @@ void imgui_emusyne_app::render_xbox360_title_updates_window() {
     xbox360_updates_power = power;
     xbox360_updates_was_showing = true;
     page.collect(*this);
-    ImGui::SetNextWindowSize(ImVec2(760, 520), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Xbox 360 Title Updates", &show_xbox360_updates)) {
+    ImGui::SetNextWindowSize(ImVec2(780, 560), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Xbox 360 Game Content", &show_xbox360_updates)) {
         ImGui::End();
         return;
     }
     const ImVec4 warning(1.0f, 0.75f, 0.3f, 1.0f), dim(0.6f, 0.6f, 0.6f, 1.0f);
+    const std::string root = page.library_root(*this);
     ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextDisabled("Library: %s", root.c_str());
+    ImGui::SameLine();
+    const bool pick_library = ImGui::SmallButton("Choose a folder...");
     ImGui::TextDisabled("Drive: %s", page.drive.empty() ? "(none)" : page.drive.c_str());
     ImGui::SameLine();
     const bool pick_drive = ImGui::SmallButton("Choose a drive image...");
@@ -362,63 +457,121 @@ void imgui_emusyne_app::render_xbox360_title_updates_window() {
     }
     ImGui::PopTextWrapPos();
 
-    // The library by title, each title's updates as choices (none, or one on the drive), with what is
-    // on the drive that the library lacks.
-    ImGui::SeparatorText("Title updates");
+    // Each game in the library: its folder, its title updates as choices (none, or one), its downloads each
+    // on or off, and what is on the drive for it that the library lacks.
+    ImGui::SeparatorText("Games");
     std::map<u32, std::string> titles;
-    for (const tuf::library_update &u : page.library) titles.emplace(u.update.title_id, title_label(u.update));
-    for (const xbox360_content::installed_update &u : page.installed) titles.emplace(u.update.title_id, title_label(u.update));
+    for (const gc::library_item &item : page.library) titles.emplace(item.info.title_id, title_label(item.info));
+    for (const xbox360_content::installed_content &c : page.installed) titles.emplace(c.info.title_id, title_label(c.info));
     if (page.disc_known) titles.emplace(page.disc_title.title_id, hex8(page.disc_title.title_id) + " (the disc)");
-    const tuf::library_update *activate = nullptr, *forget = nullptr;
-    u32 deactivate = 0;
-    bool deactivate_wanted = false;
-    if (titles.empty()) ImGui::TextDisabled("None in the library or on the drive yet.");
+    std::optional<std::pair<u32, std::string>> update_choice;
+    std::optional<std::pair<std::string, bool>> download_switch;
+    std::string forget_path;
+    std::optional<xbox360_content::installed_content> off_drive;
+    if (titles.empty()) ImGui::TextDisabled("Nothing in the library or on the drive yet.");
     for (const auto &[title, label] : titles) {
         ImGui::PushID(static_cast<int>(title));
-        ImGui::TextUnformatted(label.c_str());
+        std::string folder;
+        for (const gc::library_item &item : page.library)
+            if (item.info.title_id == title) {
+                folder = item.game_folder;
+                break;
+            }
+        const bool open = ImGui::CollapsingHeader(label.c_str(), page.disc_known && title == page.disc_title.title_id
+                                                                     ? ImGuiTreeNodeFlags_DefaultOpen
+                                                                     : 0);
+        if (!open) {
+            ImGui::PopID();
+            continue;
+        }
         ImGui::Indent();
-        const xbox360_content::installed_update *on_drive = nullptr;
-        for (const xbox360_content::installed_update &u : page.installed)
-            if (u.update.title_id == title) on_drive = &u;
-        const bool can_write = page.listed;
-        ImGui::BeginDisabled(!can_write);
-        if (ImGui::RadioButton("None on the drive", page.listed && !on_drive) && on_drive) deactivate = title, deactivate_wanted = true;
-        ImGui::EndDisabled();
-        bool drive_in_library = false;
-        for (const tuf::library_update &u : page.library) {
-            if (u.update.title_id != title) continue;
-            const bool active = on_drive && on_drive->update.content_id == u.update.content_id;
-            drive_in_library |= active;
-            ImGui::PushID(u.path.c_str());
-            ImGui::BeginDisabled(!can_write);
-            const std::string choice = "Version " + version_text(u.update.target_version) + "  (" + u.update.file_name + ", " +
-                                       size_text(u.update.size) + ")";
-            if (ImGui::RadioButton(choice.c_str(), active) && !active) activate = &u;
-            ImGui::EndDisabled();
+        if (!folder.empty()) ImGui::TextDisabled("Folder: %s", within(root, folder).c_str());
+        const gc::wanted want = gc::wanted_for(root, page.library, title);
+        const auto on_drive = [&](const sha1::digest &id) {
+            for (const xbox360_content::installed_content &c : page.installed)
+                if (c.info.content_id == id) return true;
+            return false;
+        };
+        // Where the drive is not as chosen yet (the 360 was on, or the choice was copied in), it is when the
+        // game starts.
+        const auto drive_state = [&](const sha1::digest &id, bool wanted) {
+            if (!page.listed) return;
+            const bool there = on_drive(id);
+            const char *text = there == wanted ? (there ? "on the drive" : nullptr)
+                               : there         ? "comes off the drive when the game starts"
+                                               : "goes on the drive when the game starts";
+            if (!text) return;
             ImGui::SameLine();
-            if (ImGui::SmallButton("Delete from library")) forget = &u;
+            ImGui::TextDisabled("%s", text);
+        };
+        bool any_update = false, any_download = false;
+        for (const gc::library_item &item : page.library) {
+            if (item.info.title_id != title) continue;
+            any_update |= item.info.title_update();
+            any_download |= item.info.downloadable();
+        }
+        if (any_update) {
+            ImGui::TextUnformatted("Title update");
+            if (ImGui::RadioButton("None", want.update_none) && !want.update_none) update_choice.emplace(title, "");
+            for (const gc::library_item &item : page.library) {
+                if (item.info.title_id != title || !item.info.title_update()) continue;
+                const bool chosen = want.update == &item;
+                ImGui::PushID(item.path.c_str());
+                const std::string choice = content_label(item.info) + "  (" + item.info.file_name + ", " + size_text(item.info.size) + ")";
+                if (ImGui::RadioButton(choice.c_str(), chosen) && !chosen) update_choice.emplace(title, item.info.file_name);
+                drive_state(item.info.content_id, chosen);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Delete from library")) forget_path = item.path;
+                ImGui::PopID();
+            }
+        }
+        if (any_download) {
+            ImGui::TextUnformatted("Downloadable content");
+            for (const gc::library_item &item : page.library) {
+                if (item.info.title_id != title || !item.info.downloadable()) continue;
+                bool on = std::find(want.downloads.begin(), want.downloads.end(), &item) != want.downloads.end();
+                ImGui::PushID(item.path.c_str());
+                const std::string what = content_label(item.info) + "  (" + item.info.file_name + ", " + size_text(item.info.size) + ")";
+                if (ImGui::Checkbox(what.c_str(), &on)) download_switch.emplace(item.path, on);
+                drive_state(item.info.content_id, on);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Delete from library")) forget_path = item.path;
+                ImGui::PopID();
+            }
+        }
+        if (!any_update && !any_download) ImGui::TextDisabled("Nothing for this game in the library.");
+        for (const xbox360_content::installed_content &c : page.installed) {
+            if (c.info.title_id != title) continue;
+            bool held = false;
+            for (const gc::library_item &item : page.library) held |= item.info.content_id == c.info.content_id;
+            if (held) continue;
+            ImGui::PushID(c.path.c_str());
+            ImGui::TextColored(dim, "On the drive, not in the library: %s (%s)", content_label(c.info).c_str(), c.info.file_name.c_str());
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Take off the drive")) off_drive = c;
             ImGui::PopID();
         }
-        if (on_drive && !drive_in_library)
-            ImGui::TextColored(dim, "On the drive, not in the library: version %s (%s)",
-                               version_text(on_drive->update.target_version).c_str(), on_drive->update.file_name.c_str());
         ImGui::Unindent();
         ImGui::PopID();
     }
-    for (const std::string &s : page.skipped) ImGui::TextColored(warning, "Not a title update: %s", s.c_str());
-    const bool add_wanted = ImGui::Button("Add an update from a file...");
-    ImGui::SameLine();
-    ImGui::TextDisabled("Library: %s", page.library_root(*this).c_str());
+    for (const std::string &s : page.skipped) ImGui::TextColored(warning, "On the drive, not handled: %s", s.c_str());
+    for (const std::string &s : page.library_skipped) ImGui::TextColored(dim, "In the library, not handled: %s", s.c_str());
+    const bool add_wanted = ImGui::Button("Add a title update or download from a file...");
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextDisabled("Each game's folder holds its files and its choices (%s): copy the folder to another computer's "
+                        "library to take them along.",
+                        game_content::choices_file);
+    ImGui::PopTextWrapPos();
 
     // XboxUnity, for the disc's title.
     ImGui::SeparatorText("XboxUnity");
     const int state = page.job.load();
     const bool busy = state == xbox360_title_updates_page::JS_listing || state == xbox360_title_updates_page::JS_downloading;
     ImGui::BeginDisabled(!page.disc_known || busy);
-    if (ImGui::Button("Find updates for the disc")) page.find_offers(*this);
+    if (ImGui::Button("Find title updates for the disc")) page.find_offers(*this);
     ImGui::EndDisabled();
-    std::optional<tuf::xboxunity::offer> fetch;
-    bool fetch_install = false;
+    std::optional<gc::xboxunity::offer> fetch;
+    bool fetch_use = false;
     {
         std::lock_guard lock(page.results);
         if (state == xbox360_title_updates_page::JS_listing) {
@@ -441,10 +594,10 @@ void imgui_emusyne_app::render_xbox360_title_updates_window() {
             ImGui::TableSetupColumn("");
             ImGui::TableSetupColumn("");
             ImGui::TableHeadersRow();
-            for (const tuf::xboxunity::offer &o : page.offers) {
+            for (const gc::xboxunity::offer &o : page.offers) {
                 const bool ours = o.media_id == page.disc_title.media_id;
                 bool have = false;
-                for (const tuf::library_update &u : page.library) have |= hex_digest(u.update.content_id) == o.content_id;
+                for (const gc::library_item &item : page.library) have |= hex_digest(item.info.content_id) == o.content_id;
                 ImGui::PushID(o.id.c_str());
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
@@ -461,8 +614,8 @@ void imgui_emusyne_app::render_xbox360_title_updates_window() {
                 if (ImGui::SmallButton(have ? "In the library" : "Download")) fetch = o;
                 ImGui::EndDisabled();
                 ImGui::TableNextColumn();
-                ImGui::BeginDisabled(busy || have || !ours || !page.listed);
-                if (ImGui::SmallButton("Download and install")) fetch = o, fetch_install = true;
+                ImGui::BeginDisabled(busy || have || !ours);
+                if (ImGui::SmallButton("Download and use")) fetch = o, fetch_use = true;
                 ImGui::EndDisabled();
                 ImGui::PopID();
             }
@@ -472,9 +625,13 @@ void imgui_emusyne_app::render_xbox360_title_updates_window() {
             ImGui::TextDisabled("XboxUnity lists none for this title (or it has not been asked).");
         }
     }
-    if (fetch) page.download(*this, *fetch, fetch_install);
+    if (fetch) page.download(*this, *fetch, fetch_use);
     ImGui::End();
 
+    if (pick_library) {
+        const std::string chosen = folder_dialog("Choose the game content library folder", root + "/");
+        if (!chosen.empty()) page.choose_library(*this, chosen);
+    }
     if (pick_drive) {
         const std::string chosen = open_file_dialog("Choose an Xbox 360 hard drive image", folder_of(page.drive) + "/", {"*.img", "*.bin", "*"},
                                                     "Xbox 360 hard drive image");
@@ -487,17 +644,23 @@ void imgui_emusyne_app::render_xbox360_title_updates_window() {
         if (!chosen.empty()) page.choose_disc(*this, chosen);
     }
     if (add_wanted) {
-        const std::string chosen = open_file_dialog("Add a title update (an STFS package)", page.library_root(*this) + "/", {},
-                                                    "Title update");
-        if (!chosen.empty()) page.add_file(*this, chosen, false);
+        const std::string chosen = open_file_dialog("Add a title update or download (an STFS package)", root + "/", {}, "Package");
+        if (!chosen.empty()) page.add_file(*this, chosen);
     }
-    if (activate) {
-        const tuf::library_update chosen = *activate;
-        page.activate(*this, chosen);
-    } else if (deactivate_wanted) {
-        page.deactivate(*this, deactivate);
-    } else if (forget) {
-        const tuf::library_update chosen = *forget;
-        page.forget(*this, chosen);
+    // One change a frame, after the window is drawn (each re-reads the library).
+    if (update_choice) {
+        page.choose_update(*this, update_choice->first, update_choice->second);
+    } else if (download_switch) {
+        if (const gc::library_item *item = find_item(page.library, download_switch->first)) {
+            const gc::library_item chosen = *item;
+            page.switch_download(*this, chosen, download_switch->second);
+        }
+    } else if (!forget_path.empty()) {
+        if (const gc::library_item *item = find_item(page.library, forget_path)) {
+            const gc::library_item chosen = *item;
+            page.forget(*this, chosen);
+        }
+    } else if (off_drive) {
+        page.take_off(*this, *off_drive);
     }
 }

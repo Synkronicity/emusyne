@@ -414,6 +414,8 @@ void usage(const char *argv0)
            "                     PC examples: floppy=boot.img hard_disk=hd.img\n"
            "    --resource-at <frame>:<slot>=<path>   bind media while running (an open tray stays open)\n"
            "    --drive <slot>:open|close:<frame>     open or close a drive's tray while running\n"
+           "    --game-content <dir>   the game content library: an Xbox 360's hard_disk gets the disc's\n"
+           "                     title's updates and downloads from the game's folder before power-on\n"
            "    --session-disk   a QCOW2 hard disk (xemu's) is read, not written: what the machine\n"
            "                     writes lasts until the run ends\n"
            "    --option <key>=<integer>    set a runtime emulator control after construction\n"
@@ -448,6 +450,7 @@ std::optional<i32> parse_command_line(i32 argc, char **argv, bool use_el1, run_c
         bool gpu_load = false;
         CHD_LOAD_MODE chd_mode = CHD_ASYNC;
         bool session_disk = false;
+        std::string game_content;
         bool jit_lockstep = false; u64 lockstep_start = 700;
 #if DC_LOCKSTEP_DIAG
         bool dc_lockstep_null = false;
@@ -654,6 +657,7 @@ std::optional<i32> parse_command_line(i32 argc, char **argv, bool use_el1, run_c
             cli.options.emplace_back("chd_mode", static_cast<i32>(cli.chd_mode));
         }
         else if (a == "--session-disk") cli.session_disk = true;
+        else if (a == "--game-content") cli.game_content = next("--game-content");
 #if defined(VK_NO_PROTOTYPES)
         else if (a == "--vulkan-driver") vk_dispatch_choose_driver(next("--vulkan-driver").c_str());
 #endif
@@ -784,6 +788,7 @@ std::optional<i32> parse_command_line(i32 argc, char **argv, bool use_el1, run_c
     cfg.rtc_epoch = cli.rtc_epoch;
     cfg.chd_mode = cli.chd_mode;
     cfg.session_disk = cli.session_disk;
+    cfg.game_content = cli.game_content;
     cfg.jit_lockstep = cli.jit_lockstep;
 #if DC_LOCKSTEP_DIAG
     cfg.dc_lockstep_null = cli.dc_lockstep_null;
