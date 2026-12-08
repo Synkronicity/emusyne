@@ -41,6 +41,7 @@ bool xenos_host_renderer::attach(X::core &core, void (*host_call)(int (*fn)(void
     cp->renderer.times = &times_hook;
     cp->renderer.retired_serial = &retired_serial_hook;
     cp->renderer.finished = &finished_hook;
+    cp->renderer.recorded = &recorded_hook;
     return true;
 }
 
@@ -100,6 +101,11 @@ u64 xenos_host_renderer::retired_serial_hook(void *context) {
 bool xenos_host_renderer::finished_hook(void *context, u64 job) {
     const auto &self = *static_cast<xenos_host_renderer *>(context);
     return self.worker && self.worker->finished_jobs().load(std::memory_order_acquire) >= job;
+}
+
+bool xenos_host_renderer::recorded_hook(void *context, u64 job) {
+    const auto &self = *static_cast<xenos_host_renderer *>(context);
+    return self.worker && self.worker->recorded_jobs().load(std::memory_order_acquire) >= job;
 }
 
 u64 xenos_host_renderer::write_later_hook(void *context, u32 at, u32 stored) {

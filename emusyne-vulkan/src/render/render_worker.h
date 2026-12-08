@@ -27,6 +27,8 @@ struct render_worker {
     [[nodiscard]] size_t room();
     void wait_for(u64 job);
     [[nodiscard]] const std::atomic<u64> &finished_jobs() const { return finished; }
+    // The jobs recorded and submitted (the worker's own part done; the GPU's may not be).
+    [[nodiscard]] const std::atomic<u64> &recorded_jobs() const { return recorded; }
     bool notify_finished(u64 job, void (*wake)());
     void settle();
     void release_queue();
@@ -53,7 +55,7 @@ private:
     bool busy{}, stopping{};
     u64 queued{}, started{};
     std::deque<std::pair<u64, u64>> completing;
-    std::atomic<u64> finished{};
+    std::atomic<u64> finished{}, recorded{};
     std::atomic<u64> notify_job{};
     std::atomic<void (*)()> notify_wake{};
     std::atomic<u64> busy_time{}, waited_time{};
@@ -191,6 +193,7 @@ void render_worker<Renderer>::loop() {
         guard.lock();
         busy = false;
         completing.emplace_back(number, renderer.submissions_made());
+        recorded.store(number, std::memory_order_release);
         finish_jobs();
     }
 }

@@ -44,6 +44,7 @@ private:
     static void times_hook(void *context, u64 &busy, u64 &jobs, u64 &queue_wait);
     static u64 retired_serial_hook(void *context);
     static bool finished_hook(void *context, u64 job);
+    static bool recorded_hook(void *context, u64 job);
     void host(int (*fn)(void *), void *context);
 
     XBOX360::XENOS::core *cp{};

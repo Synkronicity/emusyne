@@ -1,7 +1,8 @@
 #version 450
-// Variants by define: DEPTH (depth and stencil, else colour), MS (the destination multisampled: each
-// sample its own invocation) and SOURCE_MS (the source multisampled).
-#if DEPTH
+// Variants by define: DEPTH (1 depth and stencil; 2 a depth source's bits into an 8:8:8:8 colour
+// target; 0 colour), MS (the destination multisampled: each sample its own invocation) and SOURCE_MS
+// (the source multisampled).
+#if DEPTH == 1
 #extension GL_ARB_shader_stencil_export : require
 #endif
 
@@ -22,7 +23,8 @@
 layout(set = 0, binding = 0) uniform SOURCE source;
 #if DEPTH
 layout(set = 0, binding = 1) uniform USOURCE source_stencil;
-#else
+#endif
+#if DEPTH != 1
 layout(location = 0) out vec4 colour;
 #endif
 layout(location = 0) flat in ivec4 offset;
@@ -38,6 +40,21 @@ int index_of(ivec2 at, ivec2 scale) {
     if (scale.y == 2) return 1 - at.y;
     return 0;
 }
+
+#if DEPTH == 2
+// A float as the 20e4 depth format's 24 bits (RB_DEPTH_INFO bit 16): a 4-bit exponent biased by
+// 15 over a 20-bit mantissa, no sign, below 2; the mantissa rounded to nearest, ties to even.
+uint float24(float f) {
+    const uint bits = floatBitsToUint(clamp(f, 0.0, 1.9999999));
+    int e = int(bits >> 23) - 127 + 15;
+    uint m = bits & 0x7fffffu;
+    if (e <= 0) {
+        m = e < -23 ? 0u : (m | 0x800000u) >> uint(1 - e);
+        e = 0;
+    }
+    return min((uint(e) << 20) + ((m + 3u + ((m >> 3) & 1u)) >> 3), 0xffffffu);
+}
+#endif
 
 void main() {
     const ivec2 source_scale = ivec2(offset.z & 15, (offset.z >> 4) & 15);
@@ -55,9 +72,16 @@ void main() {
 #else
 #define FETCH(t) texelFetch(t, pixel, 0)
 #endif
-#if DEPTH
+#if DEPTH == 1
     gl_FragDepth = FETCH(source).r;
     gl_FragStencilRefARB = int(FETCH(source_stencil).r);
+#elif DEPTH == 2
+    // EDRAM's word for a depth sample: the depth's 24 bits over the stencil's 8 (Xenia's notes);
+    // an 8:8:8:8 colour's: red in the low byte. Direct3D clears a colour target by writing depth and
+    // stencil over its EDRAM (BioShock Infinite's light masks: stencil 0xFF, Z 1, white).
+    const uint d24 = offset.w == 1 ? float24(FETCH(source).r) : uint(clamp(FETCH(source).r, 0.0, 1.0) * 16777215.0 + 0.5);
+    const uint word = d24 << 8 | (FETCH(source_stencil).r & 0xffu);
+    colour = vec4(uvec4(word, word >> 8, word >> 16, word >> 24) & 0xffu) / 255.0;
 #else
     colour = FETCH(source);
 #endif

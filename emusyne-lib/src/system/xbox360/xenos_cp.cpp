@@ -197,12 +197,25 @@ bool core::settle_pending(const char *reason, char *why, size_t why_size) {
     return ok && (late_interrupts.empty() || raise_late(why, why_size));
 }
 
-bool core::ram_write(u32 address, u32 value, char *why, size_t why_size) {
+// Real time (XBOX360_PROMPT_INTERRUPTS=0 turns it off): Direct3D's interrupt handshake not held for
+// the host's GPU (Xenia's way). The scratch registers' writebacks land in RAM at once and an INTERRUPT is
+// raised as the CP reaches it, not once the renderer has done the work before it: what that work
+// read the CP captured as it recorded it, so only its writes into RAM (resolves, fences) come later,
+// and the fences (EVENT_WRITE, MEM_WRITE) still wait for it.
+bool core::prompt_interrupts() const {
+    static const bool prompt = [] {
+        const char *v = test_env("XBOX360_PROMPT_INTERRUPTS");
+        return !v || v[0] != '0';
+    }();
+    return prompt && async_resolves.load(std::memory_order_relaxed);
+}
+
+bool core::ram_write(u32 address, u32 value, char *why, size_t why_size, bool now) {
     u32 at = 0;
     if (!physical(address, at, why, why_size)) return false;
     // A write the CPU can see comes after the resolves before it, as the GPU's fences do: in real
     // time handed to the renderer to make once they are done, else made once they are.
-    if (address != rb_rptr_addr && jobs_unsettled) {
+    if (address != rb_rptr_addr && jobs_unsettled && !now) {
         if (async_resolves.load(std::memory_order_relaxed) && renderer.write_later) {
             if (draw_trace && tracing.load(std::memory_order_relaxed))
                 std::fprintf(stderr, "[xenos cp] memory write %08x = %08x (after the renderer)\n", address, value);
@@ -258,7 +271,7 @@ bool core::write_register(u32 index, u32 value, char *why, size_t why_size) {
         file[index] = value;
         const u32 n = index - REG::SCRATCH_REG0;
         // Written back where SCRATCH_UMSK has its bit (Xenia: big-endian, whatever SCRATCH_ADDR's low bits).
-        if (scratch_umsk & (1u << n)) return ram_write(((scratch_addr & ~3u) + 4 * n) | 2, value, why, why_size);
+        if (scratch_umsk & (1u << n)) return ram_write(((scratch_addr & ~3u) + 4 * n) | 2, value, why, why_size, prompt_interrupts());
         return true;
     }
     switch (index) {
@@ -966,6 +979,11 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             // (its callback sees what came before it done either way). Waiting for the renderer here
             // held the ring ~20 ms at a time, 13 times a second at BioShock Infinite's menu.
             // XBOX360_INTERRUPT_SETTLE=1: waited for, as before.
+            if (prompt_interrupts() && late_interrupts.empty()) {
+                interrupt_raised = std::chrono::steady_clock::now();
+                cpu_int_status.fetch_or(mask, std::memory_order_acq_rel);
+                return port.interrupt(port.context, mask, why, why_size) && skip_rest();
+            }
             static const bool settle_first = test_env("XBOX360_INTERRUPT_SETTLE") != nullptr;
             if (!settle_first && jobs_unsettled && async_resolves.load(std::memory_order_relaxed) && renderer.finished) {
                 if (!flush_batch()) return false;
@@ -1288,10 +1306,17 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
 }
 
 bool core::eager_ready() const {
+    // XBOX360_EAGER_FLUSH=n: once the renderer has finished all it was given (the host GPU too);
+    // XBOX360_EAGER_IDLE=n: once the render worker has recorded it all (the GPU may be busy yet).
     static const u32 eager = [] {
         const char *n = test_env("XBOX360_EAGER_FLUSH");
         return n ? static_cast<u32>(std::strtoul(n, nullptr, 10)) : 0u;
     }();
+    static const u32 idle = [] {
+        const char *n = test_env("XBOX360_EAGER_IDLE");
+        return n ? static_cast<u32>(std::strtoul(n, nullptr, 10)) : 0u;
+    }();
+    if (idle && commands.size() >= idle && renderer.recorded && renderer.recorded(renderer.context, handed_job)) return true;
     return eager && commands.size() >= eager && renderer.finished && renderer.finished(renderer.context, handed_job);
 }
 

@@ -4,7 +4,9 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 
 #include "helpers/report_unmodelled.h"
 #include "helpers/test_env.h"
@@ -40,6 +42,59 @@ u32 swap(u32 v, u32 mode) {
         case 3: return (v << 16) | (v >> 16);
         default: return v;
     }
+}
+
+template<u32 Mode>
+u32 swap_as(u32 v) {
+    if constexpr (Mode == 1) return ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
+    else if constexpr (Mode == 2) return std::byteswap(v);
+    else if constexpr (Mode == 3) return (v << 16) | (v >> 16);
+    else return v;
+}
+
+// index_range's scan, a swap mode a loop so it vectorizes: `reset` all ones where the strip does
+// not restart (no 24-bit index equals it), a reset index left out of both bounds.
+template<u32 Mode>
+void index_bounds(const u8 *p, size_t size, bool index_32, u32 count, u32 reset, u32 &least_out, u32 &most_out) {
+    u32 least = ~0u, most = 0;
+    const size_t whole = size / 4;
+    const auto low = [reset](u32 v) { return v == reset ? ~0u : v; };
+    const auto high = [reset](u32 v) { return v == reset ? 0u : v; };
+    if (index_32) {
+        const size_t n = std::min<size_t>(count, whole);
+        for (size_t i = 0; i < n; ++i) {
+            u32 v;
+            std::memcpy(&v, p + 4 * i, 4);
+            v = swap_as<Mode>(v) & 0xffffff;
+            least = std::min(least, low(v));
+            most = std::max(most, high(v));
+        }
+    } else {
+        const size_t pairs = std::min<size_t>(count / 2, whole);
+        for (size_t j = 0; j < pairs; ++j) {
+            u32 w;
+            std::memcpy(&w, p + 4 * j, 4);
+            w = swap_as<Mode>(w);
+            const u32 a = w & 0xffff, b = w >> 16;
+            least = std::min(least, std::min(low(a), low(b)));
+            most = std::max(most, std::max(high(a), high(b)));
+        }
+        // A last index alone (an odd count), or a word the capture cut short.
+        const u32 i = static_cast<u32>(2 * pairs);
+        if (i < count && 4 * pairs < size) {
+            u32 w = 0;
+            std::memcpy(&w, p + 4 * pairs, std::min<size_t>(4, size - 4 * pairs));
+            w = swap_as<Mode>(w);
+            least = std::min(least, low(w & 0xffff));
+            most = std::max(most, high(w & 0xffff));
+            if (i + 1 < count) {
+                least = std::min(least, low(w >> 16));
+                most = std::max(most, high(w >> 16));
+            }
+        }
+    }
+    least_out = least;
+    most_out = most;
 }
 
 // The resolves not in RAM yet that this capture sees, and the renderer's textures as counted
@@ -148,34 +203,13 @@ bool index_range(const render_command &out, u32 &lo, u32 &hi) {
     const bool restart = (out.reg(CTX::PA_SU_SC_MODE_CNTL) >> 21) & 1;
     const u32 reset = out.reg(CTX::VGT_MULTI_PRIM_IB_RESET_INDX) & 0xffffff;
     u32 least = ~0u, most = 0;
-    const auto take = [&](u32 v) {
-        v &= 0xffffff;
-        if (restart && v == reset) return;
-        least = std::min(least, v);
-        most = std::max(most, v);
-    };
-    // A word at a time (two 16-bit indices each); a variable-length copy an index had been most of
-    // the CP's vertex copy.
+    const u32 reset_as = restart ? reset : 0xffffffffu;
     const u8 *p = bytes.data();
-    const size_t whole = bytes.size() / 4;
-    if (out.index_32) {
-        const size_t n = std::min<size_t>(count, whole);
-        for (size_t i = 0; i < n; ++i) {
-            u32 v;
-            std::memcpy(&v, p + 4 * i, 4);
-            take(swap(v, out.index_endian));
-        }
-    } else {
-        for (u32 i = 0; i < count; i += 2) {
-            const size_t at = 4 * size_t{i / 2};
-            if (at >= bytes.size()) break;
-            u32 w = 0;
-            if (i / 2 < whole) std::memcpy(&w, p + at, 4);
-            else std::memcpy(&w, p + at, bytes.size() - at);
-            w = swap(w, out.index_endian);
-            take(w & 0xffff);
-            if (i + 1 < count) take(w >> 16);
-        }
+    switch (out.index_endian & 3) {
+        case 1: index_bounds<1>(p, bytes.size(), out.index_32, count, reset_as, least, most); break;
+        case 2: index_bounds<2>(p, bytes.size(), out.index_32, count, reset_as, least, most); break;
+        case 3: index_bounds<3>(p, bytes.size(), out.index_32, count, reset_as, least, most); break;
+        default: index_bounds<0>(p, bytes.size(), out.index_32, count, reset_as, least, most); break;
     }
     if (least > most) return false;
     lo = least + base;
@@ -218,6 +252,100 @@ bool copy_vertices(const shader &s, u32 met, const u8 *ram, u64 ram_size, render
         if (!copy_memory(ram, ram_size, address, bytes, out, out.vertices[slot], "a vertex buffer", why, why_size))
             return false;
     }
+    return true;
+}
+
+// A draw with no viewport transform (PA_CL_VTE_CNTL: screen-space positions, not divided by W)
+// under Direct3D's unbounded window scissor (8192): the pixels its vertices reach, where the vertex
+// shader passes a fetched 32-bit float position straight to its export (a max of one register with
+// itself: Direct3D's screen-space quads). Its target, pass and EDRAM claim are bounded by it; the
+// scissor alone had made BioShock Infinite's 128x128 targets 8192 rows tall, over every EDRAM tile.
+// (Xenia estimates the same extent by running the vertex shader on the CPU.) False where it cannot
+// say: the scissor bounds the draw then.
+bool screen_extent(const shader &s, u32 met, const render_command &out, u32 &x1, u32 &y1) {
+    const u32 vte = out.reg(CTX::PA_CL_VTE_CNTL), br = out.reg(CTX::PA_SC_WINDOW_SCISSOR_BR);
+    if ((vte & 0x3f) || !(vte & 0x100) || ((br >> 16) & 0x7fff) < 8192) return false;
+    const u32 prim = out.initiator & 0x3f;
+    if (prim == 1 || !s.parsed || !fetches_by_vertex_index(s.program, met)) return false;
+    const auto &steps = s.program.steps;
+    size_t at = steps.size();
+    for (size_t i = 0; i < steps.size(); ++i) {
+        const auto &st = steps[i];
+        if (st.what == UCODE::step::kind::loop_start) return false;
+        if (st.what != UCODE::step::kind::alu || !st.op.exporting || !UCODE::runs(st, met)) continue;
+        if (st.op.vector_dest == 63) return false; // a point size
+        if (st.op.vector_dest != 62) continue;
+        if (at != steps.size()) return false;
+        at = i;
+    }
+    if (at == steps.size()) return false;
+    const auto &a = steps[at].op;
+    const auto &p = a.src[0], &q = a.src[1];
+    if (a.vector_op != UCODE::V_MAX || (a.vector_mask & 3) != 3 || (a.scalar_mask & 3) || a.vector_clamp || !p.temporary || !q.temporary ||
+        p.index != q.index || p.negate || q.negate || p.absolute || q.absolute || p.relative || q.relative || p.swizzle[0] != 0 ||
+        p.swizzle[1] != 1 || q.swizzle[0] != 0 || q.swizzle[1] != 1)
+        return false;
+    // The fetch that last set its x and y, and nothing else setting them before the export.
+    const u32 reg = p.index;
+    const UCODE::vertex_fetch *f = nullptr;
+    for (size_t i = 0; i < at; ++i) {
+        const auto &st = steps[i];
+        if (!UCODE::runs(st, met)) continue;
+        if (st.what == UCODE::step::kind::vertex_fetch && st.vfetch.dst_reg == reg) {
+            const auto &v = st.vfetch;
+            if (v.dst_swizzle[0] == UCODE::KEEP && v.dst_swizzle[1] == UCODE::KEEP) continue;
+            if (v.dst_swizzle[0] != 0 || v.dst_swizzle[1] != 1 || st.predicated || st.saved) return false;
+            f = &v;
+        } else if (st.what == UCODE::step::kind::texture_fetch && st.tfetch.dst_reg == reg) {
+            if (st.tfetch.dst_swizzle[0] != UCODE::KEEP || st.tfetch.dst_swizzle[1] != UCODE::KEEP) return false;
+        } else if (st.what == UCODE::step::kind::alu && !st.op.exporting) {
+            if ((st.op.vector_dest == reg && (st.op.vector_mask & 3)) || (st.op.scalar_dest == reg && (st.op.scalar_mask & 3))) return false;
+        }
+    }
+    if (!f || (f->format != VF_32_32_FLOAT && f->format != VF_32_32_32_FLOAT && f->format != VF_32_32_32_32_FLOAT)) return false;
+    const i32 m = out.vertices[f->slot];
+    u32 lo = 0, hi = 0;
+    if (m < 0 || !index_range(out, lo, hi) || hi - lo > 65536) return false;
+    // Rectangles (a list of three corners each) not generated in order: their fourth corner is not
+    // among the vertices.
+    if (prim == 8 && out.indices >= 0) return false;
+    const auto &bytes = out.memory[static_cast<size_t>(m)].bytes;
+    const u32 endian = out.fetch[2 * f->slot + 1] & 3, skip = out.vertex_skip[f->slot];
+    std::vector<float> xs, ys;
+    xs.reserve(hi - lo + 1);
+    ys.reserve(hi - lo + 1);
+    for (u64 v = lo; v <= hi; ++v) {
+        const u64 w = v * f->stride + f->offset;
+        if (w < skip || 4 * (w - skip) + 8 > bytes.size()) return false;
+        u32 xw, yw;
+        std::memcpy(&xw, bytes.data() + 4 * (w - skip), 4);
+        std::memcpy(&yw, bytes.data() + 4 * (w - skip) + 4, 4);
+        const float x = std::bit_cast<float>(swap(xw, endian)), y = std::bit_cast<float>(swap(yw, endian));
+        if (!(x > -16384.0f && x < 16384.0f && y > -16384.0f && y < 16384.0f)) return false;
+        xs.push_back(x);
+        ys.push_back(y);
+    }
+    float mx = 0.0f, my = 0.0f;
+    for (size_t i = 0; i < xs.size(); ++i) mx = std::max(mx, xs[i]), my = std::max(my, ys[i]);
+    // A rectangle's fourth corner: its diagonal's ends less the third corner (the diagonal the
+    // longest of the three sides between them).
+    if (prim == 8)
+        for (size_t i = 0; i + 2 < xs.size(); i += 3) {
+            const auto d = [&](size_t a, size_t b) { return (xs[i + a] - xs[i + b]) * (xs[i + a] - xs[i + b]) + (ys[i + a] - ys[i + b]) * (ys[i + a] - ys[i + b]); };
+            const float d01 = d(0, 1), d12 = d(1, 2), d02 = d(0, 2);
+            const size_t c = d12 >= d01 && d12 >= d02 ? 0 : d02 >= d01 ? 1 : 2; // the corner off the diagonal
+            const size_t a = c == 0 ? 1 : 0, b = c == 2 ? 1 : 2;
+            mx = std::max(mx, xs[i + a] + xs[i + b] - xs[i + c]), my = std::max(my, ys[i + a] + ys[i + b] - ys[i + c]);
+        }
+    i32 ox = 0, oy = 0;
+    if ((out.reg(CTX::PA_SU_SC_MODE_CNTL) >> 16) & 1) {
+        const u32 off = out.reg(CTX::PA_SC_WINDOW_OFFSET);
+        ox = static_cast<i32>(off << 17) >> 17;
+        oy = static_cast<i32>(off << 1) >> 17;
+    }
+    // The last pixel a centre at most mx reaches, and one past it (half-pixel and MSAA slack).
+    x1 = static_cast<u32>(std::clamp(static_cast<i32>(mx) + 2 + ox, 1, 16384));
+    y1 = static_cast<u32>(std::clamp(static_cast<i32>(my) + 2 + oy, 1, 16384));
     return true;
 }
 
@@ -525,6 +653,43 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
     if (prim == 8 && (out.initiator >> 16) % 3) return fail(why, why_size, "a rectangle list of a partial rectangle", out.initiator);
     if (!target_known(out, why, why_size)) return false;
     if (!copy_vertices(*out.vs, out.vs_met, ram, ram_size, out, why, why_size)) return false;
+    if (!out.needs_settle) {
+        static const bool off = test_env("XBOX360_NO_SCREEN_EXTENT") != nullptr;
+        u32 x1 = 0, y1 = 0;
+        if (!off && screen_extent(*out.vs, out.vs_met, out, x1, y1)) out.extent_x1 = x1, out.extent_y1 = y1;
+        // XBOX360_EXTENT_LOG=n: the first n draws' extents (0 where none), by their order.
+        static long extent_log = test_env("XBOX360_EXTENT_LOG") ? std::atol(test_env("XBOX360_EXTENT_LOG")) : 0;
+        static long extent_draw = 0;
+        // XBOX360_EXTENT_ONLY=a,b (a bisecting aid): extents for draws a to b-1 only.
+        static long only_a = -1, only_b = -1;
+        static const bool only = [] {
+            const char *e = test_env("XBOX360_EXTENT_ONLY");
+            if (!e) return false;
+            only_a = std::atol(e);
+            const char *c = std::strchr(e, ',');
+            only_b = c ? std::atol(c + 1) : only_a + 1;
+            return true;
+        }();
+        if (only && (extent_draw < only_a || extent_draw >= only_b)) out.extent_x1 = out.extent_y1 = 0;
+        // XBOX360_TARGET_DUMP=folder,n,n...: the depth, stencil and first colour target the nth
+        // draws (by the same order) see, read back before they draw (the renderer's files).
+        static const std::vector<long> dumps = [] {
+            std::vector<long> v;
+            const char *e = test_env("XBOX360_TARGET_DUMP");
+            for (const char *c = e ? std::strchr(e, ',') : nullptr; c; c = std::strchr(c + 1, ',')) v.push_back(std::atol(c + 1));
+            return v;
+        }();
+        if (std::find(dumps.begin(), dumps.end(), extent_draw) != dumps.end()) out.dump = static_cast<u32>(extent_draw) + 1;
+        if (extent_log > 0) {
+            --extent_log;
+            std::fprintf(stderr, "[xenos extent] draw %ld: %u,%u prim %u count %u vte %08x br %08x mode %08x woff %08x color %08x depth %08x surface %08x zc %08x cm %08x st %08x bf %08x clip %08x vs %016llx\n",
+                         extent_draw, out.extent_x1, out.extent_y1, out.initiator & 0x3f, out.initiator >> 16, out.reg(CTX::PA_CL_VTE_CNTL),
+                         out.reg(CTX::PA_SC_WINDOW_SCISSOR_BR), out.reg(CTX::PA_SU_SC_MODE_CNTL), out.reg(CTX::PA_SC_WINDOW_OFFSET),
+                         out.reg(CTX::RB_COLOR_INFO), out.reg(CTX::RB_DEPTH_INFO), out.reg(CTX::RB_SURFACE_INFO), out.reg(CTX::RB_DEPTHCONTROL), out.reg(CTX::RB_COLOR_MASK), out.reg(CTX::RB_STENCILREFMASK),
+                         out.reg(CTX::RB_STENCILREFMASK_BF), out.reg(CTX::PA_CL_CLIP_CNTL), static_cast<unsigned long long>(out.vs->hash));
+        }
+        ++extent_draw;
+    }
     if (!out.needs_settle && !copy_textures(*out.ps, out.ps_met, ram, ram_size, out, why, why_size)) return false;
     if (!out.needs_settle && !copy_textures(*out.vs, out.vs_met, ram, ram_size, out, why, why_size)) return false;
     if (out.needs_settle) return true;
@@ -767,14 +932,28 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
 
 } // namespace
 
+// Parsed shaders by their words: Direct3D loads the same few again and again (IM_LOAD at each
+// change), and parsing each anew had been ~9% of the CP's thread at BioShock Infinite's title
+// screen. Shared, never changed once loaded; up to 8,192 kept (all dropped past that).
 std::shared_ptr<shader> load_shader(bool pixel, std::vector<u32> words) {
+    u64 h = 0xcbf29ce484222325ull ^ pixel;
+    for (u32 w : words) h = (h ^ w) * 0x100000001b3ull;
+    static std::mutex lock;
+    static std::unordered_multimap<u64, std::shared_ptr<shader>> parsed;
+    {
+        const std::lock_guard held(lock);
+        const auto [from, to] = parsed.equal_range(h);
+        for (auto it = from; it != to; ++it)
+            if (it->second->pixel == pixel && it->second->words == words) return it->second;
+    }
     auto s = std::make_shared<shader>();
     s->pixel = pixel;
     s->words = std::move(words);
-    u64 h = 0xcbf29ce484222325ull ^ pixel;
-    for (u32 w : s->words) h = (h ^ w) * 0x100000001b3ull;
     s->hash = h;
     s->parsed = UCODE::parse(s->words, pixel, s->program, s->refused, sizeof s->refused);
+    const std::lock_guard held(lock);
+    if (parsed.size() >= 8192) parsed.clear();
+    parsed.emplace(h, s);
     return s;
 }
 

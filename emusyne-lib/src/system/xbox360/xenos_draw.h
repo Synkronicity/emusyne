@@ -85,6 +85,11 @@ struct render_command {
     // A vertex slot's words left out before its copy's first (the draw reaches only part of the
     // buffer): the renderer moves the slot's base back by them.
     std::array<u32, 96> vertex_skip{};
+    // A screen-space draw under Direct3D's unbounded window scissor: the pixels its positions reach,
+    // x and y from 0 (exclusive; 0 where none was found: the scissor bounds it). screen_extent.
+    u32 extent_x1{}, extent_y1{};
+    // XBOX360_TARGET_DUMP: the draw's order + 1 where its targets are read back before it draws.
+    u32 dump{};
     std::array<i32, 32> textures{};
     // A texture's cache key (its layout and an XXH3 hash of its bytes, texture_index): with no copy
     // (textures -1) the renderer has it already.
@@ -176,6 +181,9 @@ struct renderer_port {
     u64 (*retired_serial)(void *context){};
     // Whether a job has finished (its batch retired, its resolves in RAM): not waited for.
     bool (*finished)(void *context, u64 job){};
+    // Whether the render worker has recorded and submitted a job (its own part: the host GPU may
+    // still be on it): not waited for.
+    bool (*recorded)(void *context, u64 job){};
 };
 
 // Records the draw or resolve the register file describes (RB_MODECONTROL). `recorded` false where

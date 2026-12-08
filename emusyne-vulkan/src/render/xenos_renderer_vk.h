@@ -4,12 +4,16 @@
 #include <array>
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <cstdlib>
 #include <map>
+#include <mutex>
 #include <tuple>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 #include <vulkan/vulkan.h>
@@ -103,11 +107,14 @@ private:
         bool depth{};
         // A colour target's format (RB_COLOR_INFO bits 16-19; 0 for depth).
         u32 format{};
+        // A depth target's format as its last draw had it (RB_DEPTH_INFO bit 16: 1 the 20e4 float).
+        u32 depth_format{};
         // Where it sits in EDRAM: its key in `targets`, its base (in tiles), pitch and MSAA mode.
         u64 key{};
         u32 base{}, pitch{}, msaa{};
         // Its last edram_sync's rectangle, every tile of it its own then, and edram_generation at
-        // that time: while no tile has changed hands since, a rectangle within it is its own still.
+        // that time (0 once another target takes one of its tiles): while it stands, a rectangle
+        // within it is its own still.
         u64 synced_at{};
         i32 synced_x0{}, synced_y0{}, synced_x1{}, synced_y1{};
     };
@@ -283,6 +290,13 @@ private:
         u64 number{};
         batch_resources made;
         std::vector<readback> readbacks;
+        // XBOX360_TARGET_DUMP: a draw's depth (floats), stencil and first colour target (8:8:8:8),
+        // copied out before it draws and written as files once the batch is done.
+        struct target_dump {
+            buffer depth, stencil, colour;
+            u32 width{}, height{}, colour_width{}, colour_height{}, draw{};
+        };
+        std::vector<target_dump> dumps;
         // For XBOX360_RENDER_TIMES: each command's kind (0 draw, 1 resolve with a copy, 2 clear).
         std::vector<u8> kinds;
         bool traced{};
@@ -292,6 +306,9 @@ private:
         // XBOX360_RENDER_TIMES=5: the intervals between the batch's timestamps, each's kind and note.
         std::vector<phase_note> phases;
     };
+    template <typename F>
+    void dump_targets(VkCommandBuffer cb, in_flight &slot, u32 draw, target *colour, target *zt, F &&end_pass);
+    void write_dumps(in_flight &slot);
     static constexpr u32 IN_FLIGHT = 8;
     // write_after's words, each with the submission it follows, in order.
     struct later_write {
@@ -305,6 +322,27 @@ private:
     u64 completed{};
     // A retirement's failure (a store outside RAM), returned by the next batch.
     std::string deferred_error;
+    // The submissions' thread (XBOX360_SUBMIT_THREAD, on unless 0): MoltenVK encodes a command
+    // buffer's Metal commands in vkQueueSubmit (~a quarter of the render worker's time at BioShock
+    // Infinite's title screen), so each batch goes to a thread of its own to submit, in order,
+    // while the next is recorded. Whatever else submits to the queue drains it first.
+    struct submitter {
+        std::thread thread;
+        std::mutex lock;
+        std::condition_variable wake, idle;
+        std::deque<std::pair<VkCommandBuffer, VkFence>> queue;
+        bool busy{}, stop{};
+        std::string error;
+    };
+    std::unique_ptr<submitter> submits;
+    // XBOX360_PASS_CENSUS=1: render passes begun by kind (0 EDRAM copies drawn, 1 a resolve's clear,
+    // 2 draws) and their attachments' bytes over the framebuffer (what a tiled GPU loads and stores
+    // each), printed each 600 batches.
+    void census_pass(u32 kind, VkExtent2D extent, const target *const *attachments, u32 count);
+    void submit_start();
+    void submit_stop();
+    void submit_drain();
+    bool submit(VkCommandBuffer cb, VkFence fence, std::string &error);
     void retire(in_flight &s);
     // The pixel shaders that export their depth from a skeleton of their own (gl_FragDepth).
     std::optional<xenos_shader_generator> vertex_generator, pixel_generator, depth_pixel_generator;
@@ -319,19 +357,20 @@ private:
     // copied in from the targets that wrote them last (edram_sync), and become its.
     static constexpr u32 EDRAM_TILES = 2048;
     std::array<u64, EDRAM_TILES> edram_owner{};
-    // Counts the syncs that moved any tile to another owner (target::synced_at).
+    // Bumped where every tile's owner is forgotten (target::synced_at).
     u64 edram_generation = 1;
     // EDRAM copies by drawing (edram_sync's with many regions): the destination's regions drawn in one
     // pass, each pixel (each sample) from the source's (xenos_edram_copy.vert/.frag), not a copy a
     // region (Metal's ~5 us a region, ~45 us a multisampled depth target's).
     VkDescriptorSetLayout copy_set_layout{};
     VkPipelineLayout copy_layout{};
-    std::array<VkShaderModule, 9> copy_modules{}; // the vertex stage, then fragment by depth * 4 + MSAA * 2 + source MSAA
-    std::map<std::tuple<bool, u32, VkFormat, bool>, VkPipeline> copy_pipelines;
+    std::array<VkShaderModule, 13> copy_modules{}; // the vertex stage, then fragment by kind * 4 + MSAA * 2 + source MSAA (kind: colour, depth, depth into colour)
+    std::map<std::tuple<bool, u32, VkFormat, bool, bool>, VkPipeline> copy_pipelines;
     std::map<std::pair<VkFormat, u32>, VkRenderPass> colour_passes;
     std::unordered_map<VkImage, VkImageView> stencil_views;
     // The pipeline drawing a copy into a depth target, or a colour target of `format`.
-    VkPipeline copy_pipeline(bool depth, u32 msaa, VkFormat format, bool source_ms);
+    // from_depth: a depth source's bits into a colour target.
+    VkPipeline copy_pipeline(bool depth, u32 msaa, VkFormat format, bool source_ms, bool from_depth = false);
     // A render pass of one colour target alone (an EDRAM copy into it).
     VkRenderPass colour_pass(VkFormat format, u32 msaa);
     // A depth target's stencil, for sampling.

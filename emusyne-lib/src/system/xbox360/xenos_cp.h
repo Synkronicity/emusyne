@@ -159,7 +159,8 @@ private:
     texture_index textures;
     u64 pending_job{};
     // The newest job handed to the renderer, of any kind; and XBOX360_EAGER_FLUSH=n: a batch of n
-    // commands or more handed over at once where the renderer has finished that (else at 256).
+    // commands or more handed over at once where the renderer has finished that (else at 256);
+    // XBOX360_EAGER_IDLE=n: where the render worker has recorded it (eager_ready).
     u64 handed_job{};
     bool eager_ready() const;
     bool jobs_unsettled{};
@@ -226,7 +227,9 @@ private:
     // A GPU address's place in RAM: false with `why` where it is in none known.
     bool physical(u32 address, u32 &at, char *why, size_t why_size) const;
     bool ram_read(u32 address, u32 &value, char *why, size_t why_size) const;
-    bool ram_write(u32 address, u32 value, char *why, size_t why_size);
+    // `now`: into RAM at once, not after the work handed to the renderer (prompt_interrupts).
+    bool ram_write(u32 address, u32 value, char *why, size_t why_size, bool now = false);
+    bool prompt_interrupts() const;
     void write_back_rptr();
 };
 

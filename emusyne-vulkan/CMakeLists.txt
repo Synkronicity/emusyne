@@ -88,9 +88,9 @@ foreach(_sh ${DC_SHADER_SRCS})
             COMMENT "glslc ${_name} -> SPIR-V" VERBATIM)
     list(APPEND DC_SHADER_OUTS "${_out}")
 endforeach()
-# The Xenos renderer's EDRAM copies by drawing: depth and stencil or colour, the destination
-# multisampled or not, the source multisampled or not.
-foreach(_depth 0 1)
+# The Xenos renderer's EDRAM copies by drawing: colour, depth and stencil, or a depth source's bits
+# into colour; the destination multisampled or not, the source multisampled or not.
+foreach(_depth 0 1 2)
     foreach(_ms 0 1)
         foreach(_src 0 1)
             set(_out "${DC_SHADER_GEN_DIR}/xenos_edram_copy_d${_depth}m${_ms}s${_src}.frag.spv.inc")
