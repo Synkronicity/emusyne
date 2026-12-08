@@ -1,9 +1,3 @@
-// WORK IN PROGRESS (2026-12-08): not yet in CMake nor called, never compiled. Still to do: site's
-// CONSTANT and constants (ppc_jit.h) and the two fault handlers' use of them (ppc_ci.cpp),
-// native_block::mir, place_code() and link()'s refusal of MIR blocks (ppc_jit.cpp), compile_trace
-// trying this first under XBOX360_JIT_MIR=1, the declaration in ppc_jit.h, CMake; then a build
-// and runs (the bring-up session's).
-//
 // The PowerPC JIT's MIR tier (X360_PPC_MIR_TIER.md, the notes): a trace through MIR, made into the
 // same native_block the direct emitter makes (ppc_jit.cpp compile_pass), so the engine enters,
 // leaves, faults and frees it the same way. Its first cut covers the integer instructions (ALU,
@@ -67,7 +61,7 @@ namespace {
 struct mir_refused : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
-[[noreturn]] void on_mir_error(MIR_error_type_t, const char *format, ...) {
+__attribute__((noreturn)) void on_mir_error(MIR_error_type_t, const char *format, ...) {
     char text[256];
     va_list args;
     va_start(args, format);
@@ -83,6 +77,12 @@ struct mir_thread {
     MIR_context_t ctx{};
     u32 compiles{};
     ~mir_thread() { drop(); }
+    // After MIR's error the context may hold an unfinished module, and finishing it could raise
+    // again: it is let go (leaked) instead. Its errors are forms this frontend did not foresee.
+    void abandon() {
+        ctx = nullptr;
+        compiles = 0;
+    }
     void drop() {
         if (!ctx) return;
         MIR_gen_finish(ctx);
@@ -133,7 +133,10 @@ void on_marker(void *data, uint64_t id, size_t offset, MIR_reg_t, MIR_insn_t ins
     auto *s = static_cast<seen *>(data);
     if (!insn) return;
     if (insn->code == MIR_USE) {
-        if (insn->nops < 2) return;
+        const MIR_op_t &tag = insn->ops[0];
+        const bool recipe = insn->nops >= 2 && ((tag.mode == MIR_OP_UINT && tag.u.u == MIR_USE_CODE_MARKER) ||
+                                                (tag.mode == MIR_OP_INT && static_cast<u64>(tag.u.i) == MIR_USE_CODE_MARKER));
+        if (!recipe) return;
         recipe_seen r{id, offset, {}};
         for (size_t n = 2; n < insn->nops; ++n) r.where.push_back(insn->ops[n]);
         s->recipes.push_back(std::move(r));
@@ -858,6 +861,9 @@ bool plain_body(const u32 *w, size_t n) {
 } // namespace
 
 std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t, bool sf, u32 *ends_at_op, bool free_layout) {
+#if !defined(__aarch64__)
+    return nullptr; // its pinned registers, fault stores and preserve-none functions are AArch64's
+#endif
     if (!L.ready || L.census || L.profile || t.segments.empty() || t.segments[0].words.empty() || !ret_stub()) return nullptr;
     static const bool all_guarded = std::getenv("XBOX360_JIT_ALL_GUARDED") != nullptr;
     // No FP or VMX in this tier yet: a guard only for free running's events, or where kicks do not
@@ -1064,7 +1070,7 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
     } catch (const mir_refused &e) {
         static std::atomic<u32> told{0};
         if (told.fetch_add(1) < 8) std::fprintf(stderr, "[ppc-mir] a trace at %#llx declined: %s\n", static_cast<unsigned long long>(t.segments[0].ea), e.what());
-        tls_mir.drop();
+        tls_mir.abandon();
         ++g_tallies.refused;
         return nullptr;
     }

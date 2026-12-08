@@ -3265,6 +3265,30 @@ void *ret_stub() {
 
 bool can_link() { return g_jit_guards.code_writable; }
 
+bool place_code(native_block &b, const void *code, size_t bytes) {
+    MIR_code_alloc *alloc = jsm::mir_code::allocator();
+    if (!alloc || !bytes) return false;
+    const size_t total = 16 + bytes;
+    u8 *mem;
+    {
+        const std::lock_guard held(pool_lock);
+        mem = code_alloc(total, alloc);
+    }
+    if (!mem) return false;
+    b.allocation = mem;
+    b.allocation_bytes = static_cast<u32>(total);
+    b.code = mem + 16;
+    b.code_bytes = static_cast<u32>(bytes);
+    const u64 header[2] = {b.ea, reinterpret_cast<u64>(&b)};
+    std::memcpy(mem, header, 16);
+    std::memcpy(b.code, code, bytes);
+    if (alloc->mem_protect) alloc->mem_protect(mem, total, PROT_READ_EXEC, alloc->user_data);
+    else __builtin___clear_cache(reinterpret_cast<char *>(mem), reinterpret_cast<char *>(mem + total));
+    b.rec.entry = b.code;
+    b.rec.p[0] = code_tag(b.physical, b.sf);
+    return true;
+}
+
 bool link(native_block &b, u32 offset, const native_block &to) {
     static const bool dry = std::getenv("XBOX360_JIT_LINK_DRY") != nullptr;
     if (dry) return false;
@@ -3274,6 +3298,8 @@ bool link(native_block &b, u32 offset, const native_block &to) {
     // FP 1, VMX 2). Free running: a forward link past the guard where it is covered so; a backward
     // one at the guard, so every cycle of links has one (time to exit). Layouts never mix.
     if (b.free_layout != to.free_layout) return false;
+    // A MIR block has no fixed entry layout to skip into (and makes no link slots).
+    if (b.mir || to.mir) return false;
     const bool covered = (b.page & to.page) == to.page;
     u32 skip;
     if (!to.free_layout) skip = to.guarded && covered ? 8 : 4;
@@ -3326,6 +3352,9 @@ bool maybe_fp_or_vec(u32 op) {
 std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, bool sf, u32 *ends_at_op, bool free_layout) {
     MIR_code_alloc *alloc = jsm::mir_code::allocator();
     if (!alloc || !L.ready || t.segments.empty() || t.segments[0].words.empty()) return nullptr;
+    // XBOX360_JIT_MIR=1: the MIR tier first (CI + MIR), this tier where it declines.
+    if (mir_tier_enabled())
+        if (auto nb = compile_trace_mir(L, t, sf, ends_at_op, free_layout)) return nb;
     // XBOX360_JIT_DUMP_SITE=address (hex): a trace holding that address printed, instruction by
     // instruction, each time one is compiled (to read what native code was made from).
     static const u64 dump_at = [] {

@@ -1560,7 +1560,7 @@ void engine::back_edge_event(const u64 *gprs, u64 pc) {
     }
     core &c = *reinterpret_cast<core *>(gprs[20]);
     for (u32 r = 0; r < 32; ++r)
-        if (at->dirty >> r & 1) c.regs.gpr[r] = gprs[at->host[r]];
+        if (at->dirty >> r & 1) c.regs.gpr[r] = jit::site_value(*at, r, gprs);
     c.regs.pc = nb->ea;
     ++stats.back_edge_events;
 }
@@ -2299,7 +2299,7 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     // The exact layout's budget (x15) back to the run state, then the refund below.
     if (!nb->free_layout) active->budget = static_cast<i64>(gprs[15]);
     for (u32 r = 0; r < 32; ++r)
-        if (at->dirty >> r & 1) c.regs.gpr[r] = gprs[at->host[r]];
+        if (at->dirty >> r & 1) c.regs.gpr[r] = jit::site_value(*at, r, gprs);
     const u32 instruction = at->instruction;
     // Its segment (a trace's: where it starts, its page, what it charged).
     const jit::native_block::segment sg =

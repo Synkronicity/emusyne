@@ -6,6 +6,7 @@
 // instructions from its start to the first it has no emitter for, and leaves there.
 #include <cstddef>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "helpers/int.h"
@@ -84,9 +85,18 @@ struct site {
     u16 segment{};
     u32 dirty{};
     // Each guest GPR's host register there (0xff: not held); it changes along a block as
-    // registers are evicted.
+    // registers are evicted. CONSTANT (the MIR tier's): the value MIR knew there, in `constants`.
     u8 host[32]{};
+    static constexpr u8 CONSTANT = 0xfe;
+    std::vector<std::pair<u8, u64>> constants;
 };
+// A dirty guest register's value at a site, from the fault context's GPRs (or the site's constant).
+inline u64 site_value(const site &s, u32 r, const u64 *gprs) {
+    if (s.host[r] != site::CONSTANT) return gprs[s.host[r]];
+    for (const auto &[reg, value] : s.constants)
+        if (reg == r) return value;
+    return 0;
+}
 
 // What a dispatch record's p[0] holds (a CI block's and a native block's alike; the miss record 0):
 // the RAM offset of its first instruction, plus one, and the mode. A trace crossing into another
@@ -173,6 +183,8 @@ struct native_block {
     // charges, so a kick still stops any loop).
     bool guarded{};
     bool free_layout{};
+    // Made by the MIR tier (ppc_mir.cpp): no fixed entry layout, so no link enters or leaves it.
+    bool mir{};
     std::vector<site> sites;
     // The instructions it calls C for (a device's access, a VMX op without an inline form), for the
     // census: what keeps native code calling out.
@@ -212,6 +224,13 @@ std::unique_ptr<native_block> compile(const layout &L, const std::vector<u32> &w
 // A trace's native code (its first segment's address and page the block's); null as above.
 std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, bool sf, u32 *ends_at_op = nullptr,
                                             bool free_layout = false);
+// The MIR tier (X360_PPC_MIR_TIER.md): the same native block from MIR, or null where it declines
+// (the direct tier's is used). On with XBOX360_JIT_MIR=1: compile_trace tries it first.
+std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t, bool sf, u32 *ends_at_op, bool free_layout);
+bool mir_tier_enabled();
+// A native block's code into the pool behind its 16-byte header, its P record filled (the MIR
+// tier's copy of MIR's code).
+bool place_code(native_block &b, const void *code, size_t bytes);
 // The code pool: false where none is available (the JIT then stays off).
 bool code_pool_ready();
 // Allocations of code memory reused, and native blocks freed.
