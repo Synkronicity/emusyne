@@ -4,9 +4,15 @@
 #include <cctype>
 #include <cstring>
 #include <functional>
+#include <unistd.h>
 
+#include <filesystem>
+#include <fstream>
+
+#include "game_content.h"
 #include "helpers/fatx/xbox_content.h"
 #include "support.h"
+#include "xbox_game_content.h"
 
 namespace fatx_test {
 
@@ -212,11 +218,120 @@ void folders_on_e() {
     check(e.v.check().clean(), "E: checks clean");
 }
 
+namespace fs = std::filesystem;
+
+void write_set(const fs::path &folder, const std::vector<built_file> &set) {
+    fs::create_directories(folder);
+    for (const built_file &f : set) {
+        std::ofstream out(folder / f.name, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char *>(f.bytes.data()), static_cast<std::streamsize>(f.bytes.size()));
+    }
+}
+
+// The game content library's Xbox folders: found by their ContentMeta.xbx, a game's folder for them, its choices,
+// and E: brought in line (on, off, signed again for this console); content kept from E: and added from elsewhere.
+void library_folders() {
+    namespace gc = xbox_game_content;
+    const fs::path work = fs::temp_directory_path() / ("emusyne-xbox-content-" + std::to_string(::getpid()));
+    fs::remove_all(work);
+    const fs::path root = work / "library";
+    xbox_saves::key16 here{}, elsewhere{};
+    for (u32 i = 0; i < 16; ++i) here[i] = u8(0x30 + i), elsewhere[i] = u8(0x70 + i);
+    const u32 halo2 = 0x4D530064;
+    const std::vector<built_file> maps{{"warlock.map", filled(70000, 7)}, {"ContentImage.xbx", filled(6144, 8)}};
+    std::vector<built_file> pack = maps;
+    pack.push_back({std::string(xbox_content::meta_name), build_meta(halo2, "Bonus Map Pack", maps, elsewhere)});
+    const std::vector<built_file> xbe{{"default.xbe", filled(40000, 9)}};
+    std::vector<built_file> update = xbe;
+    update.push_back({std::string(xbox_content::meta_name), build_meta(halo2, "Update", xbe, elsewhere)});
+    const fs::path game = root / "Games" / "Halo 2 [4D530064]";
+    write_set(game / "$c" / "26e9a226137e6e75", pack);
+    write_set(game / "$u", update);
+    write_set(root / "Loose" / "Bonus", pack); // not named for its offer ID
+
+    std::vector<gc::library_item> items;
+    std::vector<std::string> skipped;
+    check(gc::list_library(root.string(), items, skipped) && items.size() == 2 && skipped.size() == 1, "two folders, one passed over");
+    bool shape = items.size() == 2 && items[0].update && !items[1].update;
+    if (shape) {
+        shape = fs::path(items[0].game_folder) == fs::weakly_canonical(game) && items[0].choice_name == "$u" &&
+                items[1].choice_name == "$c/26e9a226137e6e75" && items[1].place == "$c/26e9a226137e6e75" &&
+                items[1].files.size() == 3;
+    }
+    if (!check(shape, "the update first, the game's folder above $c, their names and places"))
+        for (const gc::library_item &item : items)
+            std::printf("    %s | %s | %s | %s | %zu\n", item.folder.c_str(), item.game_folder.c_str(), item.choice_name.c_str(),
+                        item.place.c_str(), item.files.size());
+
+    memory_volume e(u64(64) << 20, 512, 32);
+    std::vector<std::string> done;
+    std::string error;
+    check(gc::sync_all(e.v, here, root.string(), done, error) && done.size() == 2, "both put on E: " + error);
+    std::vector<xbox_content::installed_content> there;
+    check(xbox_content::list_installed(e.v, &here, there, skipped, error) && there.size() == 2 && there[0].signed_here &&
+              there[1].signed_here,
+          "signed for this console there");
+    check(gc::sync_all(e.v, here, root.string(), done, error) && done.empty(), "nothing to do the second time");
+
+    game_content::choices chosen;
+    chosen.off.insert("$c/26e9a226137e6e75");
+    check(game_content::write_choices(root.string(), items[0].game_folder, chosen, error), "content switched off");
+    check(gc::sync_all(e.v, here, root.string(), done, error) && done.size() == 1 && done[0].starts_with("off E: "),
+          "taken off E:");
+    chosen = {};
+    chosen.update_chosen = true;
+    check(game_content::write_choices(root.string(), items[0].game_folder, chosen, error) &&
+              gc::sync_all(e.v, here, root.string(), done, error) && done.size() == 2,
+          "no update, the content on again");
+    check(xbox_content::list_installed(e.v, &here, there, skipped, error) && there.size() == 1 && !there[0].update,
+          "the content alone on E:");
+
+    // There, signed for another console: signed again, its files left as they are.
+    std::vector<u8> meta;
+    check(e.v.read(there[0].folder + "/ContentMeta.xbx", meta), "read it back");
+    check(xbox_content::sign(meta, elsewhere, error) && e.v.write_file(there[0].folder + "/ContentMeta.xbx", meta, gc::now_stamps()),
+          "signed for elsewhere");
+    check(gc::sync_all(e.v, here, root.string(), done, error) && done.size() == 1 && done[0].starts_with("signed for this console"),
+          "signed again here");
+
+    // Content on E: the library lacks, kept into it; a folder from elsewhere added.
+    const std::vector<built_file> other_maps{{"relic.map", filled(5000, 11)}};
+    std::vector<built_file> other = other_maps;
+    other.push_back({std::string(xbox_content::meta_name), build_meta(halo2, "Other Pack", other_maps, here)});
+    const auto reader = [&other](const std::string &name, std::vector<u8> &bytes, std::string &) {
+        for (const built_file &f : other)
+            if (f.name == name) bytes = f.bytes;
+        return true;
+    };
+    std::vector<std::string> names;
+    for (const built_file &f : other) names.push_back(f.name);
+    check(xbox_content::install(e.v, "TDATA/4D530064/$c/0123456789abcdef", names, reader, here, gc::now_stamps(), error),
+          "other content on E:");
+    check(xbox_content::list_installed(e.v, &here, there, skipped, error) && there.size() == 2, "listed");
+    gc::library_item kept;
+    const xbox_content::installed_content *loose = nullptr;
+    for (const xbox_content::installed_content &c : there)
+        if (c.meta.name == "Other Pack") loose = &c;
+    check(loose && gc::keep_from_disk(e.v, *loose, root.string(), "Halo 2", kept, error) &&
+              fs::path(kept.game_folder) == fs::weakly_canonical(game) && kept.choice_name == "0123456789abcdef",
+          "kept into the game's folder: " + error);
+    write_set(work / "elsewhere" / "fedcba9876543210", pack);
+    gc::library_item added;
+    check(gc::add_folder(root.string(), (work / "elsewhere" / "fedcba9876543210").string(), "Halo 2", added, error) &&
+              added.meta.content_id == items[1].meta.content_id,
+          "the same content added again is the one already there");
+    write_set(work / "elsewhere2" / "Pack", other);
+    check(!gc::add_folder(root.string(), (work / "elsewhere2" / "Pack").string(), "Halo 2", added, error), "a folder not named for its offer");
+    check(e.v.check().clean(), "E: clean after the syncs");
+    fs::remove_all(work);
+}
+
 } // namespace
 
 void xbox_content_tests() {
     keys_and_meta();
     folders_on_e();
+    library_folders();
 }
 
 // A ContentMeta.xbx from elsewhere, read and described (no key: its signature is not checked).

@@ -47,6 +47,9 @@ struct signing {
     bool console{};
     bool no_eeprom{};
     xbox_saves::key16 hdd_key{};
+    // XboxHDKey as the kernel holds it, which content (xbox_content.h) is signed with; hdd_key is what saves
+    // sign with (the EEPROM's bytes in its place when it is zero).
+    xbox_saves::key16 kernel_hdd_key{};
     std::function<bool(const std::string &title_id, xbox_saves::key16 &key, std::string &disc)> title_key;
 };
 signing signing_for_disk(const std::string &disk_path, std::vector<std::string> places);

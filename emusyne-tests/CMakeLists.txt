@@ -748,6 +748,8 @@ add_executable(fatx-tests
     ${CMAKE_SOURCE_DIR}/emusyne-lib/src/helpers/sha1.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-lib/src/component/gpu/nvxx/texture/format.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/xbox_save_files.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/game_content.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/xbox_game_content.cpp
     ${_qcow2_dir}/qcow2_cache.cpp
     ${_qcow2_dir}/qcow2_check.cpp
     ${_qcow2_dir}/qcow2_create.cpp
