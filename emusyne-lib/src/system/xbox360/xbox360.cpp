@@ -1633,6 +1633,17 @@ void core::log_state(const PPC::core &c, const char *what) const {
                  static_cast<unsigned long long>(c.regs.msr), static_cast<unsigned long long>(c.regs.lr), c.regs.dec,
                  c.dec_pending ? "*" : "", static_cast<unsigned long long>(state_hash(c)),
                  static_cast<unsigned long long>(c.cycles));
+    // XBOX360_SLICE_REGS=1: each logged state's registers too, to find which one two runs differ in.
+    static const bool regs = test_env("XBOX360_SLICE_REGS") != nullptr;
+    if (!regs) return;
+    std::fprintf(stderr, "[xbox360 regs] t%u cr %08x xer %08llx ctr %016llx srr0 %016llx srr1 %016llx", c.regs.pir,
+                 static_cast<u32>(c.regs.cr_value()), static_cast<unsigned long long>(c.regs.xer),
+                 static_cast<unsigned long long>(c.regs.ctr), static_cast<unsigned long long>(c.regs.srr0),
+                 static_cast<unsigned long long>(c.regs.srr1));
+    for (u32 i = 0; i < 32; ++i) std::fprintf(stderr, " r%u %llx", i, static_cast<unsigned long long>(c.regs.gpr[i]));
+    for (u32 i = 0; i < 32; ++i)
+        if (c.regs.fpr[i]) std::fprintf(stderr, " f%u %llx", i, static_cast<unsigned long long>(c.regs.fpr[i]));
+    std::fprintf(stderr, "\n");
 }
 
 

@@ -389,12 +389,14 @@ struct compiler {
         if (!free) a.ldr_off(BUD, RS, L.rs_budget, 8);
         else if (cycle_tally) a.movz(BUD, 0, 0);
     }
-    // XER[CA] from a host register holding 0 or 1.
+    // XER[CA] from a host register holding 0 or 1. XER's word goes through a scratch the bit
+    // isn't in (sraw and srad/sradi hand theirs over in T3).
     void set_ca(u32 bit) {
         use(USE_XER, true);
-        a.ldr_off(T3, CPU, L.xer, 4);
-        a.bfi(T3, bit, 29, 1, false);
-        a.str_off(T3, CPU, L.xer, 4);
+        const u32 x = bit == T3 ? T4 : T3;
+        a.ldr_off(x, CPU, L.xer, 4);
+        a.bfi(x, bit, 29, 1, false);
+        a.str_off(x, CPU, L.xer, 4);
     }
 
     // The end of native code: to the block at a guest address (in D0 when dynamic), as the CI's
@@ -1086,7 +1088,8 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
             set_ca(T4);
             const u32 d = W(rd);
             a.mov(d, T0);
-            if (rc || r.record_always) record(d);
+            // addic is a D-form: its bit 0 is the immediate's, not Rc (addic. is the opcode).
+            if ((rc && !imm) || r.record_always) record(d);
             else carry_pos = a.pos(); // C: the CA stored
             return result::done;
         }
