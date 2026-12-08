@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <array>
 #include <unordered_map>
 #include <bit>
@@ -1100,11 +1101,23 @@ inline u32 load_be32(const u8 *p) {
     return std::byteswap(v);
 }
 
+// A compile's host time, added to engine::compile_ns when it ends.
+struct compile_timer {
+    std::atomic<u64> &into;
+    const std::chrono::steady_clock::time_point from = std::chrono::steady_clock::now();
+    ~compile_timer() {
+        into.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                            std::chrono::steady_clock::now() - from).count()),
+                       std::memory_order_relaxed);
+    }
+};
+
 } // namespace
 
 void *engine::miss_p() { return const_cast<u64 *>(&miss_record.p[0]); }
 
 block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
+    const compile_timer timed{compile_ns};
     const u8 *ram = m.ram(m.opaque);
     if (!ram) return nullptr;
     // Real mode in 64-bit mode: a keyed block, built at the key-folded address (its low word: the
@@ -1676,6 +1689,7 @@ void *engine::best_p(block *b) {
     if (jit && jit_sync && !b->native_tried && !charged(b->ea)) {
         b->native_tried = true;
         u32 ended_at = 0;
+        const compile_timer timed{compile_ns};
         note_compiled(b, jit::compile(jit_layout, b->jit_words, b->jit_io, b->ea, b->physical, b->sf, &ended_at, free_layouts()), ended_at);
     }
     return b->native ? b->native->P() : b->P();
@@ -1829,8 +1843,12 @@ bool engine::work_one() {
     }
     queued.fetch_sub(1, std::memory_order_acq_rel);
     u32 ended_at = 0;
-    auto nb = job.traced ? jit::compile_trace(jit_layout, job.t, job.sf, &ended_at, job.free_layout)
-                         : jit::compile(jit_layout, job.words, job.io, job.ea, job.physical, job.sf, &ended_at, job.free_layout);
+    std::unique_ptr<jit::native_block> nb;
+    {
+        const compile_timer timed{compile_ns};
+        nb = job.traced ? jit::compile_trace(jit_layout, job.t, job.sf, &ended_at, job.free_layout)
+                        : jit::compile(jit_layout, job.words, job.io, job.ea, job.physical, job.sf, &ended_at, job.free_layout);
+    }
     {
         const std::lock_guard held(jobs_lock);
         done.push_back({job.serial, job.store_key, std::move(nb), ended_at, std::move(job.pages)});

@@ -235,6 +235,10 @@ struct engine {
     // say a block per key could be wanted (were the key baked into code).
     bool key_stats{};
     counters stats{};
+    // Host nanoseconds spent compiling, on any thread: blocks built and native code made (the
+    // direct tier and MIR). A JIT is judged by a span's time less its compiles (the bench lines
+    // beside XBOX360_STATE_HASH's hashes).
+    std::atomic<u64> compile_ns{0};
 
     // Runs c for up to budget instructions, as core::run(budget) would; returns those run.
     u64 run(core &c, u64 budget);

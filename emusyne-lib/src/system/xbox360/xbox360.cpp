@@ -1818,6 +1818,14 @@ void core::run_cpu(u64 budget) {
             for (const auto &c : threads) h = h * 31 + state_hash(c);
             std::fprintf(stderr, "[xbox360 state] hash %llu %016llx\n", static_cast<unsigned long long>(machine_cycles),
                          static_cast<unsigned long long>(h));
+            // The bench line: host time since the first hash, and the time spent compiling. A span's
+            // speed is its time less its compiles, exact with compiles synchronous (XBOX360_JIT_SYNC=1):
+            // compile_ms sums every thread's, so with async compiles it overlaps the run.
+            static const auto first = std::chrono::steady_clock::now();
+            std::fprintf(stderr, "[xbox360 bench] %llu wall_ms %.1f compile_ms %.1f\n",
+                         static_cast<unsigned long long>(machine_cycles),
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - first).count(),
+                         static_cast<double>(ci.compile_ns.load(std::memory_order_relaxed)) / 1e6);
             while (state_next <= machine_cycles) state_next += state_period;
         }
         bool any = all_parked;
