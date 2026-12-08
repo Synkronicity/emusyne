@@ -10732,6 +10732,10 @@ void imgui_emusyne_app::render_main_menu_bar()
         if (which == jsm::systems::XBOX && ImGui::MenuItem("Xbox Saves", nullptr, show_xbox_saves))
             show_xbox_saves = !show_xbox_saves;
 #endif
+#if EMUSYNE_HAS_CORE(xbox360)
+        if (which == jsm::systems::XBOX360 && ImGui::MenuItem("Title Updates", nullptr, show_xbox360_updates))
+            show_xbox360_updates = !show_xbox360_updates;
+#endif
 
         // Debugging (trace) toggle — mirrors the "Trace enabled" checkbox in the Play window
         bool dbg_on = dbg.do_debug;
@@ -17654,6 +17658,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         render_save_manager();
         render_xbox_saves_window();
         render_xbox_save_manager();
+        render_xbox360_title_updates_window();
         render_machine_configuration_window();
         render_settings_window();
         render_bug_report_window();

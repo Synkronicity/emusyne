@@ -28,6 +28,7 @@
 #include "emu_thread.h" // GUI multithread: run advance_time on a worker; GUI thread keeps all Vulkan
 #include "console_ui.h"
 #include "xbox_saves_page.h"
+#include "xbox360_title_updates_page.h"
 #include "bug_report.h"
 #include "voice_audio.h"
 
@@ -767,6 +768,12 @@ struct imgui_emusyne_app {
     // The Xbox's game saves (xbox_saves_page): System > Xbox Saves.
     void render_xbox_saves_window();
     void render_xbox_save_manager();
+    // The Xbox 360's title updates (xbox360_title_updates_page): System > Title Updates.
+    void render_xbox360_title_updates_window();
+    xbox360_title_updates_page xbox360_updates;
+    bool show_xbox360_updates{};
+    bool xbox360_updates_was_showing{};
+    int xbox360_updates_power{-1};
     void render_xbox_saves_page(xbox_saves_page &page);
     xbox_saves_page xbox_saves;
     bool show_xbox_saves{};

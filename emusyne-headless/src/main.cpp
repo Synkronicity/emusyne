@@ -30,6 +30,7 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1);
 #if EMUSYNE_HAS_CORE(xbox)
 i32 run_save_tool(i32 argc, char **argv);
 #endif
+i32 run_x360_tu_tool(i32 argc, char **argv);
 
 int main(int argc, char **argv)
 {
@@ -82,6 +83,17 @@ int main(int argc, char **argv)
         }
         std::printf("imported %s -> %s\n", argv[2], argv[3]);
         return 0;
+    }
+    if (argc > 2 && (!strncmp(argv[1], "--tu-", 5) || !strncmp(argv[1], "--x360-fatx-", 12))) {
+        const i32 status = run_x360_tu_tool(argc, argv);
+        if (status >= 0) return status;
+        std::fprintf(stderr, "usage: %s --tu-disc DISC | --tu-check PACKAGE | --tu-library FOLDER | --tu-unity LISTING.json | "
+                             "--tu-list HDD.img | --tu-install HDD.img PACKAGE | --tu-remove HDD.img TITLEID | "
+                             "--x360-fatx-ls HDD.img [PART:]PATH | --x360-fatx-check HDD.img [PART]; an Xbox 360 drive "
+                             "image is raw, its partitions data (Partition1), compat, cache0, cache1; --tu-install and "
+                             "--tu-remove write the image\n",
+                     argv[0]);
+        return 2;
     }
 #if EMUSYNE_HAS_CORE(xbox)
     if (argc > 2 && (!strncmp(argv[1], "--fatx-", 7) || !strncmp(argv[1], "--saves-", 8) ||

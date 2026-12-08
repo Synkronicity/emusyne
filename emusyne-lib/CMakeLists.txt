@@ -671,6 +671,8 @@ set(SOURCE_LIST
         "src/helpers/fatx/xbox_save_signing.h"
         "src/helpers/fatx/xpr_icon.cpp"
         "src/helpers/fatx/xpr_icon.h"
+        "src/helpers/fatx/xbox360_content.cpp"
+        "src/helpers/fatx/xbox360_content.h"
         "src/helpers/machine_container.h"
         "src/helpers/machine_container.cpp"
         "src/helpers/simplebuf.cpp"

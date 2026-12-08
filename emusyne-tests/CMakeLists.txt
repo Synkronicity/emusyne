@@ -742,6 +742,7 @@ add_executable(fatx-tests
     ${_fatx_dir}/xbox_saves.cpp
     ${_fatx_dir}/xbox_save_signing.cpp
     ${_fatx_dir}/xpr_icon.cpp
+    ${_fatx_dir}/xbox360_content.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-lib/src/helpers/sha1.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-lib/src/component/gpu/nvxx/texture/format.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/xbox_save_files.cpp
