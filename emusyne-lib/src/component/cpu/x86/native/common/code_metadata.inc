@@ -599,12 +599,10 @@
                 if (index == region::no_index) { lap.clear(); break; }
                 lap.push_back(index);
             }
-            if (lap.empty()) continue;
-            if (!whole(lap)) {
-                if (lap.size() != 2) continue;
-                std::swap(lap[0], lap[1]);
-                if (!whole(lap)) continue;
-            }
+            // In the order the wait was found in: its first block takes in what the rest test. Turned the other way
+            // round, a lap begins at a block whose state need not have come from that first block (a switch that leaves
+            // on its second pass: F1 2001's race), and its closing edge would park after one pass.
+            if (lap.empty() || !whole(lap)) continue;
             wait_loop found{{}, loop.window};
             for (u32 b : lap) found.pcs.push_back(graph.blocks[b].pc);
             bool again = false;
