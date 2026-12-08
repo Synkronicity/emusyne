@@ -7171,8 +7171,7 @@ static void render_core_option_row(jsm_core_option& opt, full_system* fsys,
         if (live && fsys)
             cb_data.dir = fsys->sram_save_dir;
         else {
-            std::string base = settings.get_saves_dir();
-            cb_data.dir = base.empty() ? std::string() : (base + "/" + ck);
+            cb_data.dir = settings.saves_dir_in_use() + "/" + ck;
         }
 
         auto tab_cb = [](ImGuiInputTextCallbackData *d) -> int {
@@ -7693,7 +7692,7 @@ void imgui_emusyne_app::render_settings_page_general()
         }
         // Asked on the way: the saves copied to the new place, or used where they are.
         if (ImGui::BeginPopupModal("Your saves", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-            const std::string here = settings.get_saves_dir().empty() ? AppSettings::default_saves_dir() : settings.get_saves_dir();
+            const std::string here = settings.saves_dir_in_use();
             const std::string there = portable ? AppSettings::default_saves_dir() : settings.portable_saves_dir();
             ImGui::Text(portable ? "Move your settings to your user folder." : "Move your settings beside the program.");
             ImGui::Spacing();
@@ -7878,12 +7877,12 @@ void imgui_emusyne_app::render_settings_page_general()
                 settings.set_saves_dir(saves_buf);
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Base folder for save states and SRAM files.\n"
-                                  "Leave empty for ~/Documents/saves.\n"
+                                  "Leave empty for the default: beside a portable profile's settings,\n"
+                                  "else ~/Documents/saves.\n"
                                   "Per-core sub-folders are created automatically.");
             ImGui::SameLine();
             if (ImGui::Button("Browse...##saves")) {
-                std::string cur = settings.get_saves_dir();
-                std::string start = existing_dialog_dir(cur, false);
+                std::string start = existing_dialog_dir(settings.saves_dir_in_use(), false);
                 const char* picked = tinyfd_selectFolderDialog("Saves Directory",
                                          start.c_str());
                 if (picked) {
@@ -7893,7 +7892,7 @@ void imgui_emusyne_app::render_settings_page_general()
             }
             ImGui::SameLine();
             if (ImGui::Button("Open##saves")) {
-                std::string path = settings.get_saves_dir();
+                const std::string path = settings.saves_dir_in_use();
                 if (!path.empty()) SDL_OpenURL(("file://" + path).c_str());
             }
         }
@@ -10287,8 +10286,7 @@ void imgui_emusyne_app::render_main_menu_bar()
 #endif
         ImGui::Separator();
         if (ImGui::MenuItem("Open Saves Folder")) {
-            std::string path = settings.get_saves_dir();
-            if (path.empty()) path = AppSettings::default_saves_dir();
+            const std::string path = settings.saves_dir_in_use();
             if (!path.empty()) SDL_OpenURL(("file://" + path).c_str());
         }
         if (ImGui::MenuItem("Performance Log", nullptr, settings.get_setting_int("perf_log", 1) != 0))
@@ -15135,8 +15133,7 @@ bool imgui_emusyne_app::tick_machine_import()
 
 std::string imgui_emusyne_app::own_xbox_machine_path(const AppSettings &settings)
 {
-    std::string saves = settings.get_saves_dir();
-    if (saves.empty()) saves = AppSettings::default_saves_dir();
+    const std::string saves = settings.saves_dir_in_use();
     return (std::filesystem::path(saves) / AppSettings::sys_to_core_key(jsm::systems::XBOX) / "Xbox.qcow2").string();
 }
 

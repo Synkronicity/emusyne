@@ -968,8 +968,7 @@ bool full_system::removable_storage_mounted(const physical_io_device &pio) const
 
 std::string full_system::removable_storage_dir() const {
     if (!sys) return "";
-    std::string base = app_settings ? app_settings->get_saves_dir() : std::string();
-    if (base.empty()) base = AppSettings::default_saves_dir();
+    const std::string base = app_settings ? app_settings->saves_dir_in_use() : AppSettings::default_saves_dir();
     const char *ck = !cur_core_key.empty() ? cur_core_key.c_str()
                                            : AppSettings::sys_to_core_key(sys->kind);
     return base + "/" + (ck ? ck : "");
@@ -2367,9 +2366,7 @@ void full_system::apply_core_options(AppSettings &settings, const char *core_key
 
     universal_memcard = (sys->kind == jsm::systems::DREAMCAST);
 
-    std::string global_saves = settings.get_saves_dir();
-    if (global_saves.empty())
-        global_saves = AppSettings::default_saves_dir();
+    const std::string global_saves = settings.saves_dir_in_use();
     choose_saves_dirs(global_saves, core_key);
 
     // Ensure core saves dir exists (best-effort)

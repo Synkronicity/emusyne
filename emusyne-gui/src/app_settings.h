@@ -92,8 +92,10 @@ public:
     int  get_state_slot(const char* core_key) const;
     void set_state_slot(const char* core_key, int slot);
 
-    // Global saves folder (empty = default ~/Documents/emu/saves)
+    // Global saves folder as set (empty = not chosen)
     std::string get_saves_dir() const;
+    // The saves folder in use: the one chosen, else beside a portable profile's settings, else Documents/saves.
+    std::string saves_dir_in_use() const;
     void        set_saves_dir(const char* dir);
     void        set_saves_dir_transient(const char* dir);
 

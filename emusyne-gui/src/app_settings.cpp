@@ -239,8 +239,7 @@ bool AppSettings::move_profile(ProfileMode to, bool copy_saves, std::string &err
     if (to == m_mode) return true;
     std::error_code ec;
     const fs::path from_ini = ini_path();
-    const std::string chosen_saves = get_saves_dir();
-    const std::string from_saves = chosen_saves.empty() ? default_saves_dir() : chosen_saves;
+    const std::string from_saves = saves_dir_in_use();
     const ProfileMode from = m_mode;
     set_profile_mode(to);
     const fs::path to_ini = ini_path();
@@ -1466,6 +1465,13 @@ std::string AppSettings::get_saves_dir() const
     auto s = m_ini.get("settings");
     if (!s.has("saves_dir")) return {};
     return s.get("saves_dir");
+}
+
+std::string AppSettings::saves_dir_in_use() const
+{
+    std::string dir = get_saves_dir();
+    if (!dir.empty()) return dir;
+    return m_mode == ProfileMode::Portable ? portable_saves_dir() : default_saves_dir();
 }
 
 void AppSettings::set_saves_dir(const char* dir)

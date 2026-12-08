@@ -325,14 +325,12 @@ void xbox_saves_page::choose_eeprom(imgui_emusyne_app &app, const std::string &p
 }
 
 std::string xbox_saves_page::export_folder(imgui_emusyne_app &app) const {
-    std::string saves = app.settings.get_saves_dir();
-    if (saves.empty()) saves = AppSettings::default_saves_dir();
+    const std::string saves = app.settings.saves_dir_in_use();
     return xbox_save_files::export_folder(saves);
 }
 
 std::string xbox_saves_page::archive_folder(imgui_emusyne_app &app) const {
-    std::string saves = app.settings.get_saves_dir();
-    if (saves.empty()) saves = AppSettings::default_saves_dir();
+    const std::string saves = app.settings.saves_dir_in_use();
     return xbox_save_files::archive_folder(saves);
 }
 
