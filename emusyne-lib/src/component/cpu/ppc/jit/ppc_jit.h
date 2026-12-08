@@ -39,6 +39,8 @@ struct layout {
     // counts its own executions (native_block::executions), to weigh where native code ends.
     bool census{};
     u32 rs_native{};
+    // The census's count of native code's calls into C, by kind (run_state::calls).
+    u32 rs_calls{};
     // XBOX360_GUEST_PROFILE: each trace's entry, segment entry and loop round stores its guest
     // address at core::profile_pc (offset profile_pc).
     bool profile{};
@@ -180,6 +182,11 @@ struct native_block {
     // was entered (counted only under the census).
     u32 end_op{};
     u64 executions{};
+    // The census's: its loop's rounds (each runs the whole trace again), and how often its code reads
+    // and writes each piece of guest state (compiler::use: GPRs, FPR/VR keys, CR fields, LR, CTR,
+    // XER), to weigh by entries plus rounds when choosing what to pin.
+    u64 rounds{};
+    std::vector<u32> use_r, use_w;
     guard page{};
     // Its entry: whether it has a guard store (it may use FP or VMX: its context's check), and its
     // layout. The exact one (the fixed clock's, the CI's shape): the budget's load, the guard, the
@@ -251,8 +258,15 @@ bool link(native_block &b, u32 offset, const native_block &target);
 // blocks; this only reads the header in front of a code start it knows).
 inline native_block *owner_of_code(u8 *code) { return *reinterpret_cast<native_block **>(code - 8); }
 
-// native_block::executions' offset in the record.
+// native_block::executions' and rounds' offsets in the record.
 u32 executions_offset();
+u32 rounds_offset();
+
+// The census's keys for guest state (native_block::use_r, use_w): GPRs 0-31, VRs 32-159 (the NEON
+// cache's keys 0-127), FPRs 160-191 (its keys 128-159), CR fields 192-199, LR 200, CTR 201, XER 202.
+namespace use_key {
+constexpr u32 VR = 32, FPR = 160, CR = 192, LR = 200, CTR = 201, XER = 202, COUNT = 203;
+}
 
 // The site at a host pc in b, or null.
 const site *site_at(const native_block &b, u64 pc);

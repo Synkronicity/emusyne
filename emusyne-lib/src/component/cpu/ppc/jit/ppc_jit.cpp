@@ -210,6 +210,28 @@ struct compiler {
         std::memset(host, 0xff, sizeof host);
         vforget();
         for (u32 i = 0; i < POOL_SIZE; ++i) free_regs[i] = static_cast<u8>(POOL[POOL_SIZE - 1 - i]);
+        if (L.census) use_r.assign(USE_KEYS, 0), use_w.assign(USE_KEYS, 0);
+    }
+    // The census (L.census): how often this block's code reads and writes each piece of guest state,
+    // for choosing which to pin (the report weighs them by the block's entries and loop rounds):
+    // GPRs 0-31, then the FPR/VR cache's keys (VRs at 32-159, FPRs at 160-191), CR fields 192-199,
+    // LR 200, CTR 201, XER 202.
+    static constexpr u32 USE_VKEY = use_key::VR, USE_CR = use_key::CR, USE_LR = use_key::LR, USE_CTR = use_key::CTR,
+                         USE_XER = use_key::XER, USE_KEYS = use_key::COUNT;
+    std::vector<u32> use_r, use_w;
+    void use(u32 key, bool write) {
+        if (L.census) ++(write ? use_w : use_r)[key];
+    }
+    // A call into C (blr D0, its arguments set), counted by kind under the census in the run state's
+    // calls (0 a device's access, 1 the time base, 2 the interpreter's handler, 3 a host call). T4
+    // is free here: scratch, and the call clobbers it.
+    void call_c(u32 kind) {
+        if (L.census) {
+            a.ldr_off(T4, RS, L.rs_calls + 8 * kind, 8);
+            a.add_imm(T4, T4, 1);
+            a.str_off(T4, RS, L.rs_calls + 8 * kind, 8);
+        }
+        a.blr(D0);
     }
 
     // The registers the next instruction touches: kept from eviction while it is emitted.
@@ -242,6 +264,7 @@ struct compiler {
     }
     // A guest register to read: loaded from the CPU on its first read.
     u32 R(u32 r) {
+        use(r, false);
         const u32 h = hold(r);
         if (!(loaded >> r & 1)) {
             a.ldr_off(h, CPU, L.gpr + 8 * r, 8);
@@ -251,6 +274,7 @@ struct compiler {
     }
     // A guest register to write: no load; dirty from here.
     u32 W(u32 r) {
+        use(r, true);
         const u32 h = hold(r);
         loaded |= 1u << r;
         dirty |= 1u << r;
@@ -304,6 +328,8 @@ struct compiler {
 
     // A CR field from the flags of the last compare: LT GT EQ from (lt, gt), EQ, then SO from XER.
     void cr_from_flags(u32 field, cond lt, cond gt) {
+        use(USE_CR + field, true);
+        use(USE_XER, false);
         a.cset(T0, lt);
         a.cset(T1, gt);
         a.cset(T2, EQ);
@@ -340,6 +366,7 @@ struct compiler {
     }
     // XER[CA] from a host register holding 0 or 1.
     void set_ca(u32 bit) {
+        use(USE_XER, true);
         a.ldr_off(T3, CPU, L.xer, 4);
         a.bfi(T3, bit, 29, 1, false);
         a.str_off(T3, CPU, L.xer, 4);
@@ -446,6 +473,12 @@ struct compiler {
             back_census.push_back(a.pos());
             a.add_imm(T0, T0, 0);
             a.str_off(T0, RS, L.rs_native, 8);
+            // Its round (the record from the code's header, 8 bytes before the first instruction).
+            a.adr(T1, -static_cast<i32>(a.pos() * 4 + 8));
+            a.ldr_off(T1, T1, 0, 8);
+            a.ldr_off(T2, T1, rounds_offset(), 8);
+            a.add_imm(T2, T2, 1);
+            a.str_off(T2, T1, rounds_offset(), 8);
         }
         if (L.profile) {
             a.mov_imm(T0, trace_start & 0xffffffffu);
@@ -663,7 +696,7 @@ struct compiler {
         a.mov_imm(2, io_shape(op, {k.size, k.sign, k.rev, k.store, k.ds, k.indexed, k.update}, sf));
         a.mov_imm(D0, reinterpret_cast<u64>(L.io_access));
         if (!free) a.str_off(BUD, RS, L.rs_budget, 8);
-        a.blr(D0);
+        call_c(0);
         if (!free) a.ldr_off(BUD, RS, L.rs_budget, 8);
         vforget(); // the call clobbered v16-v31
         d1_vbase = false;
@@ -758,10 +791,12 @@ struct compiler {
         return VFIRST + slot;
     }
     void vld(u32 q, u32 r) {
+        use(USE_VKEY + r, false);
         const u32 h = vhold(r, true);
         a.orr_16b(q, h, h);
     }
     void vst(u32 q, u32 r) {
+        use(USE_VKEY + r, true);
         const u32 h = vhold(r, false);
         a.orr_16b(h, q, q);
         vset_dirty(r, true);
@@ -1508,7 +1543,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
             a.str_off(30, SP, 0, 8);
             a.mov(0, CPU);
             a.mov_imm(D0, reinterpret_cast<u64>(L.read_tb));
-            a.blr(D0);
+            call_c(1);
             a.ldr_off(30, SP, 0, 8);
             a.add_imm(SP, SP, 16);
             vforget();
@@ -1527,6 +1562,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     }
     if ((id == op_id::mfspr || id == op_id::mtspr) && (spr == 8 || spr == 9)) {
         if (!room({rd})) return result::end_before;
+        use(spr == 8 ? USE_LR : USE_CTR, id == op_id::mtspr);
         const u32 at = spr == 8 ? L.lr : L.ctr;
         if (id == op_id::mfspr) a.ldr_off(W(rd), CPU, at, 8);
         else a.str_off(R(rd), CPU, at, 8);
@@ -1598,7 +1634,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         a.add_imm(3, RS, L.rs_budget);
         a.mov_imm(D0, reinterpret_cast<u64>(&host_call_from_native));
         if (!free) a.str_off(BUD, RS, L.rs_budget, 8);
-        a.blr(D0);
+        call_c(3);
         if (!free) a.ldr_off(BUD, RS, L.rs_budget, 8);
         a.ldr_off(T0, SP, 8, 8);
         a.msr_fpcr(T0);
@@ -1668,8 +1704,12 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         }
         const bool use_ctr = kind != 2 && !(bo & 4);
         const bool cond_always = bo & 0x10, cond_set = bo & 8;
+        if (!cond_always) use(USE_CR + (bi >> 2), false);
+        if (use_ctr) use(USE_CTR, false), use(USE_CTR, true);
+        if (lk) use(USE_LR, true);
         // The dynamic target first (bclr reads LR before LK writes it), into T3.
         if (kind == 1 || kind == 2) {
+            use(kind == 1 ? USE_LR : USE_CTR, false);
             a.ldr_off(T3, CPU, kind == 1 ? L.lr : L.ctr, 8);
             a.and_imm(T3, T3, ~3ull);
             if (!sf) a.uxtw(T3, T3);
@@ -2820,6 +2860,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
     if (bid == op_id::stvewx) {
         if (!room({ra, rb})) return result::end_before;
         uses_vec = true;
+        use(USE_VKEY + d, false);
         const u32 h = vr_host[d] != 0xff ? vhold(d, true) : 0xff;
         if (h == 0xff) vbase();
         access k{};
@@ -2934,6 +2975,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
     if (id == op_id::stvehx) {
         if (!room({ra, rb})) return result::end_before;
         uses_vec = true;
+        use(USE_VKEY + d, false);
         const u32 h = vr_host[d] != 0xff ? vhold(d, true) : 0xff;
         if (h == 0xff) vbase();
         access k{};
@@ -3209,7 +3251,7 @@ compiler::result compiler::call_interpreter(u32 op, const op_entry *e) {
         a.mov_imm(1, op);
         a.mov_imm(D0, reinterpret_cast<u64>(e->exec));
         if (!free) a.str_off(BUD, RS, L.rs_budget, 8);
-        a.blr(D0);
+        call_c(2);
         if (!free) a.ldr_off(BUD, RS, L.rs_budget, 8);
         a.ldr_off(T0, SP, 8, 8);
         a.msr_fpcr(T0);
@@ -3651,6 +3693,8 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     b->calls = std::move(c.calls);
     b->flag_branches = c.flag_branches, b->bit_branches = c.bit_branches, b->reg_branches = c.reg_branches;
     b->specialized = c.specialized;
+    b->use_r = std::move(c.use_r);
+    b->use_w = std::move(c.use_w);
     const size_t bytes = 16 + a.w.size() * 4;
     u8 *mem;
     {
@@ -3670,6 +3714,14 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     b->rec.entry = b->code;
     b->rec.p[0] = code_tag(b->physical, sf);
     return b;
+}
+
+u32 rounds_offset() {
+    static const u32 offset = [] {
+        native_block probe;
+        return static_cast<u32>(reinterpret_cast<const u8 *>(&probe.rounds) - reinterpret_cast<const u8 *>(&probe));
+    }();
+    return offset;
 }
 
 u32 executions_offset() {

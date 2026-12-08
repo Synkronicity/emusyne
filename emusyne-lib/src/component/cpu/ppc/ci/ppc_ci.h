@@ -68,6 +68,9 @@ struct run_state {
     const cell *at{};
     // Instructions run natively (the JIT's census only).
     u64 native{};
+    // Native code's calls into C by kind (the JIT's census only): a device's access, the time base,
+    // the interpreter's handler, a host call.
+    u64 calls[4]{};
     // Key folding is exact in this chain (machine::fold_keys, asked at its entry in real mode).
     bool fold{};
     // Where a fault at a window access leaves the chain for (no signal mask is saved).
@@ -159,6 +162,8 @@ struct counters {
         slow_accesses{}, slow_outside{}, slow_refused{}, io_rebuilds{}, io_cells{}, native_blocks{},
         native_instructions_compiled{}, native_refused{}, native_window_maps{}, native_slow{}, native_queued{},
         native_stale{}, native_published{}, guard_exits{}, event_exits{}, fp_off_entries{}, native_run{};
+    // Native code's calls into C by kind (census): device, time base, interpreter, host call.
+    u64 native_calls[4]{};
     u64 context_entries[4]{};
     // Guard exits by what made the context off: MSR[FP] clear, FPSCR[RN] not nearest, FPSCR[NI],
     // MSR[VEC] clear, VSCR[NJ] clear.

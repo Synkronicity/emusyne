@@ -1408,11 +1408,13 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
     if (rn) set_host_fpcr(fpcr);
     stats.native_run += er->native;
     er->native = 0;
+    for (u32 k = 0; k < 4; ++k) stats.native_calls[k] += er->calls[k], er->calls[k] = 0;
     // A kick moved the chain to the exit context: what native code counted there.
     if (tls.exited) {
         tls.exited = false;
         stats.native_run += contexts[EXIT_CONTEXT]->native;
         contexts[EXIT_CONTEXT]->native = 0;
+        for (u32 k = 0; k < 4; ++k) stats.native_calls[k] += contexts[EXIT_CONTEXT]->calls[k], contexts[EXIT_CONTEXT]->calls[k] = 0;
     }
     if (er != &home) home.budget = er->budget, home.exit = er->exit, home.at = er->at;
     tls.active = &home;
@@ -1879,8 +1881,10 @@ u64 engine::run(core &c, u64 budget) {
         L.rs_budget = rs_at(&rs.budget), L.rs_aperture = rs_at(&rs.aperture), L.rs_window = rs_at(&rs.window);
         L.rs_exit = rs_at(&rs.exit);
         L.rs_native = rs_at(&rs.native);
+        L.rs_calls = rs_at(&rs.calls[0]);
         L.census = census && L.rs_native % 8 == 0 && L.rs_native < 32768 && jit::executions_offset() % 8 == 0 &&
-                   jit::executions_offset() < 32768;
+                   jit::executions_offset() < 32768 && L.rs_calls % 8 == 0 && L.rs_calls + 32 < 32768 &&
+                   jit::rounds_offset() % 8 == 0 && jit::rounds_offset() < 32768;
         L.profile_pc = at(&c.profile_pc);
         L.irq_hint = at(&c.irq_hint);
         // XBOX360_JIT_EE_EXIT=1: native mtmsrd leaves at every EE set, as before the hint.
@@ -2546,6 +2550,44 @@ void engine::print_stats() const {
     for (size_t i = 0; i < hot.size() && i < 24; ++i)
         std::fprintf(stderr, " %s %llu", hot[i].first.c_str(), static_cast<unsigned long long>(hot[i].second));
     std::fprintf(stderr, "\n");
+    // Native code's calls into C as they ran (loop rounds included): divide by the run's guest
+    // seconds and frames for the rate (the owner's bound: a few thousand a second).
+    std::fprintf(stderr, "[ppc-jit census] native calls into C: device %llu, time base %llu, interpreter %llu, host call %llu\n",
+                 static_cast<unsigned long long>(s.native_calls[0]), static_cast<unsigned long long>(s.native_calls[1]),
+                 static_cast<unsigned long long>(s.native_calls[2]), static_cast<unsigned long long>(s.native_calls[3]));
+    // Each piece of guest state's reads and writes in native code, by each block's entries plus its
+    // loop's rounds (each round runs the whole trace again), the hottest first: what pinning it in
+    // a host register would save (and how much of all native traffic it is).
+    {
+        using namespace jit::use_key;
+        std::vector<u64> rd(COUNT), wr(COUNT);
+        u64 rounds = 0;
+        for (const auto &[code, nb] : by_code) {
+            rounds += nb->rounds;
+            const u64 weight = nb->executions + nb->rounds;
+            for (u32 k = 0; k < COUNT && k < nb->use_r.size(); ++k) rd[k] += weight * nb->use_r[k], wr[k] += weight * nb->use_w[k];
+        }
+        u64 all = 0;
+        std::vector<u32> keys(COUNT);
+        for (u32 k = 0; k < COUNT; ++k) keys[k] = k, all += rd[k] + wr[k];
+        std::sort(keys.begin(), keys.end(), [&](u32 x, u32 y) { return rd[x] + wr[x] > rd[y] + wr[y]; });
+        const auto name = [](u32 k) {
+            char b[8];
+            if (k < VR) std::snprintf(b, sizeof b, "r%u", k);
+            else if (k < FPR) std::snprintf(b, sizeof b, "v%u", k - VR);
+            else if (k < CR) std::snprintf(b, sizeof b, "f%u", k - FPR);
+            else if (k < LR) std::snprintf(b, sizeof b, "cr%u", k - CR);
+            else std::snprintf(b, sizeof b, "%s", k == LR ? "lr" : k == CTR ? "ctr" : "xer");
+            return std::string(b);
+        };
+        std::fprintf(stderr, "[ppc-jit census] loop rounds %llu; guest state uses by entries and rounds (reads/writes, share of all):",
+                     static_cast<unsigned long long>(rounds));
+        for (u32 i = 0; i < 24 && i < COUNT && rd[keys[i]] + wr[keys[i]]; ++i)
+            std::fprintf(stderr, " %s %llu/%llu %.1f%%", name(keys[i]).c_str(), static_cast<unsigned long long>(rd[keys[i]]),
+                         static_cast<unsigned long long>(wr[keys[i]]),
+                         all ? 100.0 * static_cast<double>(rd[keys[i]] + wr[keys[i]]) / static_cast<double>(all) : 0.0);
+        std::fprintf(stderr, "\n");
+    }
 }
 
 } // namespace PPC::ci
