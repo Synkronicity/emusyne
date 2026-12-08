@@ -4884,15 +4884,18 @@ static std::filesystem::path game_folder_under(std::filesystem::path dir, std::s
     return dir;
 }
 
-static std::filesystem::path screenshots_root()
+// A portable profile keeps its screenshots beside its settings, as it does its saves.
+static std::filesystem::path screenshots_root(const AppSettings *settings)
 {
+    if (settings && settings->profile_mode() == AppSettings::ProfileMode::Portable)
+        return std::filesystem::path(settings->portable_ini_path()).parent_path() / "screenshots";
     return std::filesystem::path(get_user_dir()) / "dev" / "emusyne-emu" / "screenshots";
 }
 
 static void construct_ss_path(char *out, size_t out_sz, multi_file_set &ROMs, const char *label,
-                              std::string_view system, std::string_view game)
+                              std::string_view system, std::string_view game, const AppSettings *settings)
 {
-    const std::filesystem::path base = screenshots_root();
+    const std::filesystem::path base = screenshots_root(settings);
     std::filesystem::path dir = game_folder_under(base, system, game);
 
     std::error_code ec;
@@ -4977,7 +4980,7 @@ void full_system::take_screenshot(void *where, u32 buf_width, u32 buf_height, bo
 
     char mpath[500];
     construct_ss_path(mpath, sizeof(mpath), ROMs, sys ? sys->label : "emusyne",
-                      sys ? AppSettings::sys_to_label(sys->kind) : "", screenshot_game());
+                      sys ? AppSettings::sys_to_label(sys->kind) : "", screenshot_game(), app_settings);
 
     // Dual-screen: stack both screens vertically (top screen above bottom screen)
     if (has_second_display() && output2.backbuffer_backer) {
@@ -5454,7 +5457,7 @@ std::filesystem::path full_system::game_folder(const std::filesystem::path &root
 
 std::filesystem::path full_system::screenshot_folder()
 {
-    return game_folder(screenshots_root());
+    return game_folder(screenshots_root(app_settings));
 }
 
 std::string full_system::numbered_dump_base(const std::string &root, std::initializer_list<const char *> extensions)
