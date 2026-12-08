@@ -15,7 +15,17 @@ namespace PPC {
 struct core;
 }
 
+// PPC_CYCLE_TALLY (#define to 1, as -DPPC_CYCLE_TALLY=1): free running counts cycles emulated into
+// core::cycles (native code's instructions in x15, each device access at its cost, time asleep at
+// the wall clock's rate), for the report's GHz against the Xenon's 3.2. Off (0, the default): none
+// of it is built.
+#ifndef PPC_CYCLE_TALLY
+#define PPC_CYCLE_TALLY 0
+#endif
+
 namespace PPC::jit {
+
+inline constexpr bool cycle_tally = PPC_CYCLE_TALLY != 0;
 
 // mftb ends native code (its CI cell reads the machine's live time base, bus::time_base): set
 // once a machine keeps its time base live, before the blocks are built again.
@@ -48,6 +58,10 @@ struct layout {
     // core::irq_hint: native mtmsrd that sets EE leaves only while it is set (0: always leaves).
     u32 irq_hint{};
     u32 rs_budget{}, rs_aperture{}, rs_window{}, rs_exit{};
+    // Free running's count of cycles emulated (run_state::count): x15 counts native code's
+    // instructions down from 0 at each entry and is added there at every way out and before a
+    // call. device_cycles: what one device access costs in it (XBOX360_DEVICE_CYCLES; at most 4095).
+    u32 rs_count{}, device_cycles{};
     u8 exit_budget{}, exit_pc64{}, exit_ee{}, exit_interp{}, exit_mode{};
     bool ready{};
     // A device's access from native code (rule 3: an I/O instruction stays in native code): the

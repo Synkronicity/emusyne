@@ -749,7 +749,10 @@ void core::jitter(u32 t) {
 bool core::free_turn(PPC::core &c) {
     if (g_jit_guards.count_turns) __atomic_add_fetch(&g_jit_guards.turns[c.regs.pir], 1, __ATOMIC_RELAXED);
     free_parked[c.regs.pir] = false;
-    if (c.stopped || std::atomic_ref<bool>(c.suspended).load(std::memory_order_acquire)) return false;
+    if (c.stopped || std::atomic_ref<bool>(c.suspended).load(std::memory_order_acquire)) {
+        if (PPC::jit::cycle_tally && !tally_idle_since[c.regs.pir]) tally_idle_since[c.regs.pir] = host_clock.counter();
+        return false;
+    }
     bool parked;
     free_where[c.regs.pir].store(1, std::memory_order_relaxed);
     if (dec_local) c.check_live_dec();
@@ -779,6 +782,7 @@ bool core::free_turn(PPC::core &c) {
     if (parked) {
         ++park_stats[t].parked;
         free_parked[t] = true;
+        if (PPC::jit::cycle_tally && !tally_idle_since[t]) tally_idle_since[t] = host_clock.counter();
         return false;
     }
     ++park_stats[t].ran;
@@ -795,9 +799,15 @@ bool core::free_turn(PPC::core &c) {
     }
     if (jitter_permille) jitter(t);
     const u64 run_from = host_clock.counter();
+    // The time it had nothing to run, at the wall clock's rate (PPC_CYCLE_TALLY).
+    if (PPC::jit::cycle_tally && tally_idle_since[t]) {
+        c.cycles += static_cast<u64>(static_cast<unsigned __int128>(run_from - tally_idle_since[t]) * 3'200'000'000ull / host_clock.counter_hz);
+        tally_idle_since[t] = 0;
+    }
     if (ci_enabled) ci.run(c, FREE_CHUNK);
     else c.run(FREE_CHUNK);
     perf_run_ticks[t].fetch_add(host_clock.counter() - run_from, std::memory_order_relaxed);
+    perf_cycles[t].store(c.cycles, std::memory_order_relaxed);
     free_seq[t].fetch_add(1, std::memory_order_release);
     // A stop is the machine thread's to report: at once, not at its next event.
     if (c.stopped && t) free_wake(0);
@@ -1220,11 +1230,21 @@ void core::free_stop() {
             std::fprintf(stderr, "\n");
         }
     }
-    // Each thread's host time running its chunks, its chunks, and the turns it was found parked.
-    for (u32 t = 0; t < THREADS; ++t)
-        std::fprintf(stderr, "[xbox360]   thread %u ran %.1f s in %llu chunks, parked at %llu turns\n", t,
-                     static_cast<double>(perf_run_ticks[t].load()) / static_cast<double>(host_clock.counter_hz),
+    // Each thread's host time running its chunks, its chunks, and the turns it was found parked;
+    // free running with PPC_CYCLE_TALLY, the cycles it emulated (instructions, each device access at
+    // its cost, time asleep at the wall clock's rate) a second of wall clock, against the Xenon's 3.2.
+    const double hz = static_cast<double>(host_clock.counter_hz);
+    const double wall = free_counter_from ? static_cast<double>(host_clock.counter() - free_counter_from) / hz : 0.0;
+    for (u32 t = 0; t < THREADS; ++t) {
+        const double ran = static_cast<double>(perf_run_ticks[t].load()) / hz;
+        const double cycles = free_counter_from ? static_cast<double>(threads[t].cycles - free_cycles_from[t]) : 0.0;
+        std::fprintf(stderr, "[xbox360]   thread %u ran %.1f s in %llu chunks, parked at %llu turns", t, ran,
                      static_cast<unsigned long long>(park_stats[t].ran), static_cast<unsigned long long>(park_stats[t].parked));
+        if (PPC::jit::cycle_tally && free_counter_from && ran > 0 && wall > 0)
+            std::fprintf(stderr, "; %.2fG cycles emulated (asleep at the wall clock's rate): %.2f GHz of %.1f s wall, 3.2 keeping up",
+                         cycles / 1e9, cycles / wall / 1e9, wall);
+        std::fprintf(stderr, "\n");
+    }
     if (ci_enabled) ci.print_stats();
     print_host_calls();
 }
@@ -1310,6 +1330,8 @@ void core::run_free(u64 budget) {
             // kick's): no page table edited (a sleeping one's wait ends by itself).
             g_jit_guards.timer_events = arm_running;
         }
+        for (u32 t = 0; t < THREADS; ++t) free_cycles_from[t] = threads[t].cycles;
+        free_counter_from = host_clock.counter();
         free_running.store(true, std::memory_order_release);
         pool.generation.fetch_add(1, std::memory_order_release);
         pool.kick.fetch_add(1, std::memory_order_release);

@@ -219,6 +219,17 @@ struct core final : jsm_system {
     // (host counter ticks; free running), the scan-out surface's changes (a guest's flips), and how
     // far machine time was behind the clock at the latest frame's end (machine cycles).
     std::array<std::atomic<u64>, THREADS> perf_run_ticks{};
+    // ... and each thread's cycles emulated (core::cycles, after each chunk): a frontend's MHz is
+    // its change over the host clock's.
+    std::array<std::atomic<u64>, THREADS> perf_cycles{};
+    // Free running's start: each thread's cycles emulated then (core::cycles: the CI's charges,
+    // native code's count, devices' costs) and the host clock, for the report's rates.
+    std::array<u64, THREADS> free_cycles_from{};
+    u64 free_counter_from{};
+    // PPC_CYCLE_TALLY: since when each thread has had nothing to run (parked, suspended: asleep for
+    // an event), 0 while it runs. That time counts in its cycles at the wall clock's rate, as the
+    // Xenon's thread would have spent it.
+    std::array<u64, THREADS> tally_idle_since{};
     std::atomic<u64> perf_flips{0}, perf_late_cycles{0};
     u32 perf_scan_address{};
     std::array<bool, THREADS> free_parked{};

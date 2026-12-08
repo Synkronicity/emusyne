@@ -435,18 +435,32 @@ struct nearest_scope {
     }
 #endif
 };
-[[gnu::noinline]] bool io_read_nearest(const machine *m, core &c, u64 at, u32 size, u64 &raw) {
-    const nearest_scope nearest;
-    return m->io_read(m->opaque, c, at, size, raw);
+// Free running, what one device access costs in the thread's tally of cycles emulated (not its time
+// base, which keeps to the wall clock): realistic polls, so the tally says how near 3.2 GHz the
+// thread's work runs (XBOX360_DEVICE_CYCLES; engine::run sets it). How many were charged.
+u32 device_cycles = 320;
+std::atomic<u64> device_charges{};
+inline void charge_device(run_state *rs) {
+    if constexpr (!jit::cycle_tally) return;
+    const engine_thread_state &t = engine::thread_state();
+    if (!t.self || !t.self->free_running) return;
+    rs->count -= device_cycles;
+    device_charges.fetch_add(1, std::memory_order_relaxed);
 }
-[[gnu::noinline]] bool io_write_nearest(const machine *m, core &c, u64 at, u32 size, u64 value) {
+[[gnu::noinline]] bool io_read_nearest(run_state *rs, core &c, u64 at, u32 size, u64 &raw) {
+    charge_device(rs);
     const nearest_scope nearest;
-    return m->io_write(m->opaque, c, at, size, value);
+    return rs->m->io_read(rs->m->opaque, c, at, size, raw);
+}
+[[gnu::noinline]] bool io_write_nearest(run_state *rs, core &c, u64 at, u32 size, u64 value) {
+    charge_device(rs);
+    const nearest_scope nearest;
+    return rs->m->io_write(rs->m->opaque, c, at, size, value);
 }
 template<u32 SIZE, bool SIGN, bool REV, form F, bool SF> PPC_CI_CC void h_io_load(CI_ARGS) {
     const u64 ea = effective<F>(cpu, c);
     u64 raw;
-    if (!io_read_nearest(rs->m, *cpu, access_address<SF>(ea), SIZE, raw)) [[unlikely]] CI_TAIL h_io_exit(cpu, c, rs, ap);
+    if (!io_read_nearest(rs, *cpu, access_address<SF>(ea), SIZE, raw)) [[unlikely]] CI_TAIL h_io_exit(cpu, c, rs, ap);
     if (cpu->stopped) [[unlikely]] {
         // The machine refused the access: the instruction did not complete, as the interpreter has it.
         rs->budget += c[1].p.exit.refund;
@@ -465,7 +479,7 @@ template<u32 SIZE, bool REV, form F, bool SF> PPC_CI_CC void h_io_store(CI_ARGS)
     const u64 v = gpr(cpu, c->p.r.rd);
     // As the interpreter hands it over: the whole register (the machine writes its low bytes).
     const u64 value = REV ? swap<SIZE>(v) : v;
-    if (!io_write_nearest(rs->m, *cpu, access_address<SF>(ea), SIZE, value)) [[unlikely]] CI_TAIL h_io_exit(cpu, c, rs, ap);
+    if (!io_write_nearest(rs, *cpu, access_address<SF>(ea), SIZE, value)) [[unlikely]] CI_TAIL h_io_exit(cpu, c, rs, ap);
     if (cpu->stopped) [[unlikely]] {
         rs->budget += c[1].p.exit.refund;
         cpu->regs.pc = c[1].p.exit.next | key_of(cpu);
@@ -495,10 +509,10 @@ u32 jit_io_access(core *cpu, run_state *rs, u64 shape) {
     };
     if (k.store) {
         const u64 v = cpu->regs.gpr[rd];
-        if (!io_write_nearest(rs->m, *cpu, at, k.size, k.rev ? reversed(v) : v) || cpu->stopped) return 0;
+        if (!io_write_nearest(rs, *cpu, at, k.size, k.rev ? reversed(v) : v) || cpu->stopped) return 0;
     } else {
         u64 raw;
-        if (!io_read_nearest(rs->m, *cpu, at, k.size, raw) || cpu->stopped) return 0;
+        if (!io_read_nearest(rs, *cpu, at, k.size, raw) || cpu->stopped) return 0;
         u64 v = k.rev ? reversed(raw) : raw;
         if (k.sign) v = k.size == 2 ? extend<2>(v) : k.size == 4 ? extend<4>(v) : v;
         cpu->regs.gpr[rd] = v;
@@ -1333,6 +1347,11 @@ bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
     rs->exit = k < EXIT_CONTEXT && (ARMED[k] >> g & 1) ? exit_kind::guard : exit_kind::event;
     const engine_thread_state &t = engine::thread_state();
     if (!t.free) rs->budget = static_cast<i64>(context.gpr[15]);
+    // Free running, a direct block's entry guard (the count's reset, movz x15, #0, just before it:
+    // x15 is 0 or a link's live count) adds x15 to the count; a MIR block's leaves it alone (its
+    // x15 is not a count). A back edge's (offset 8) does in back_edge_event.
+    else if (jit::cycle_tally && (address & 4095) != 8 && *reinterpret_cast<const u32 *>(context.pc - 4) == 0xD280000Fu)
+        rs->count += static_cast<i64>(context.gpr[15]);
 #if defined(__aarch64__)
     else if ((address & 4095) == 8 && t.self) t.self->back_edge_event(context.gpr.data(), context.simd_low.data(), context.pc);
 #else
@@ -1416,6 +1435,10 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
         contexts[EXIT_CONTEXT]->native = 0;
         for (u32 k = 0; k < 4; ++k) stats.native_calls[k] += contexts[EXIT_CONTEXT]->calls[k], contexts[EXIT_CONTEXT]->calls[k] = 0;
     }
+    // Free running's count (native code's instructions, devices' accesses), wherever native code
+    // added it (the chain's context, the exit context after a kick): into the thread's tally.
+    for (run_state *r : {er, contexts[EXIT_CONTEXT]})
+        if (r && r->count) c.cycles += static_cast<u64>(-r->count), r->count = 0;
     if (er != &home) home.budget = er->budget, home.exit = er->exit, home.at = er->at;
     tls.active = &home;
 }
@@ -1605,6 +1628,8 @@ void engine::back_edge_event(const u64 *gprs, const u64 *simd, u64 pc) {
     }
     core &c = *reinterpret_cast<core *>(gprs[20]);
     restore_site(c, *at, gprs, simd);
+    // The loop's count so far (a direct block's; the round it leaves at was not yet counted).
+    if (jit::cycle_tally && !nb->mir) reinterpret_cast<run_state *>(gprs[22])->count += static_cast<i64>(gprs[15]);
     c.regs.pc = nb->ea;
     ++stats.back_edge_events;
 }
@@ -1897,6 +1922,10 @@ u64 engine::run(core &c, u64 budget) {
         L.rs_exit = rs_at(&rs.exit);
         L.rs_native = rs_at(&rs.native);
         L.rs_calls = rs_at(&rs.calls[0]);
+        L.rs_count = rs_at(&rs.count);
+        if (const char *dc = std::getenv("XBOX360_DEVICE_CYCLES")) device_cycles = static_cast<u32>(std::strtoul(dc, nullptr, 10));
+        device_cycles = std::min<u32>(device_cycles, 4095);
+        L.device_cycles = device_cycles;
         L.census = census && L.rs_native % 8 == 0 && L.rs_native < 32768 && jit::executions_offset() % 8 == 0 &&
                    jit::executions_offset() < 32768 && L.rs_calls % 8 == 0 && L.rs_calls + 32 < 32768 &&
                    jit::rounds_offset() % 8 == 0 && jit::rounds_offset() < 32768;
@@ -2344,6 +2373,7 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     else ++stats.slow_refused;
     // The exact layout's budget (x15) back to the run state, then the refund below.
     if (!nb->free_layout) active->budget = static_cast<i64>(gprs[15]);
+    else if (jit::cycle_tally && !nb->mir) active->count += static_cast<i64>(gprs[15]); // free running's count
     restore_site(c, *at, gprs, simd);
     const u32 instruction = at->instruction;
     // Its segment (a trace's: where it starts, its page, what it charged).
@@ -2361,9 +2391,9 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
         }
         rebuild_page = at_physical >> 12;
     }
-    // What the segment did not run, back (the exact layout's: free running's charges are not exact,
-    // and a refund there could hand back budget a kick took).
+    // What the segment did not run, back (free running: to its count).
     if (!nb->free_layout) active->budget += static_cast<i64>(sg.n - instruction);
+    else if (jit::cycle_tally && !nb->mir) active->count += static_cast<i64>(sg.n - instruction);
     active->at = nullptr;
     active->exit = exit_kind::interp;
     ++stats.native_slow;
@@ -2428,6 +2458,9 @@ void engine::print_exit_census() const {
 
 void engine::print_stats() const {
     const counters &s = stats;
+    if (const u64 charged = device_charges.load(std::memory_order_relaxed))
+        std::fprintf(stderr, "[ppc-ci] free running: %llu device accesses through the machine charged %u cycles each (inline ones too, uncounted here)\n",
+                     static_cast<unsigned long long>(charged), device_cycles);
     std::fprintf(stderr,
                  "[ppc-ci] blocks %llu (cells %llu, interpreter cells %llu), chain instructions %llu, interpreted %llu; "
                  "exits: miss %llu budget %llu interp %llu pc64 %llu; invalidated %llu; context switches %llu; "

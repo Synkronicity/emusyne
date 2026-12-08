@@ -68,6 +68,10 @@ struct run_state {
     const cell *at{};
     // Instructions run natively (the JIT's census only).
     u64 native{};
+    // Free running's count of cycles emulated that the budget does not hold: native code's
+    // instructions (x15, added here at its ways out) and every device access's cost (the time base
+    // keeps to the wall clock; this is the tally's). Negative; engine::enter adds it to core::cycles.
+    i64 count{};
     // Native code's calls into C by kind (the JIT's census only): a device's access, the time base,
     // the interpreter's handler, a host call.
     u64 calls[4]{};

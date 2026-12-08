@@ -191,7 +191,7 @@ struct compiler {
     bool has_follow{}, loop_back{};
     u64 follow_ea{}, trace_start{};
     u32 loop_label{};
-    std::vector<u32> back_charges, back_refunds, back_census, back_guards;
+    std::vector<u32> back_charges, back_refunds, back_census, back_guards, back_counts;
     // A loop's guest registers kept in host registers across its back edges (rule 1): loaded once
     // before its head (loop_pre), and the head's state (each one's host register, those dirty); a
     // back edge in that state goes round with no stores or loads, one in another writes them back
@@ -361,8 +361,33 @@ struct compiler {
     }
     // Out of native code to the run loop: the budget back to the run state first.
     void leave() {
-        if (!free) a.str_off(BUD, RS, L.rs_budget, 8);
+        budget_out();
         a.ret();
+    }
+    // x15 out, before leaving native code or a call (which clobbers it). The exact layout's budget,
+    // stored. Free running's count of what ran (run_state::count: native code's instructions and
+    // its inline device accesses' cost, x15 counting down from 0 at each entry): added to the run
+    // state's, D1 the scratch (the VR base is formed again after).
+    void budget_out() {
+        if (!free) {
+            a.str_off(BUD, RS, L.rs_budget, 8);
+            return;
+        }
+        if (!cycle_tally) return;
+        a.ldr_off(D1, RS, L.rs_count, 8);
+        a.add(D1, D1, BUD);
+        a.str_off(D1, RS, L.rs_count, 8);
+        d1_vbase = false;
+    }
+    // A device access done inline (a specialized cell, free running): its cost in the count (the
+    // machine's path charges its own, in C).
+    void device_count() {
+        if (free && cycle_tally && L.device_cycles) a.sub_imm(BUD, BUD, L.device_cycles);
+    }
+    // ... and in again after a call: the budget reloaded; free running's count from 0.
+    void budget_in() {
+        if (!free) a.ldr_off(BUD, RS, L.rs_budget, 8);
+        else if (cycle_tally) a.movz(BUD, 0, 0);
     }
     // XER[CA] from a host register holding 0 or 1.
     void set_ca(u32 bit) {
@@ -389,7 +414,7 @@ struct compiler {
     // The aperture's slot for the pc in D0 (its low word: aperture + low word * 2, one add from the
     // pinned aperture), its P's [P-16] and [P-8] into x21 and x16, and on.
     void dispatch_tail() {
-        if (!free) a.str_off(BUD, RS, L.rs_budget, 8);
+        budget_out();
         a.add_uxtw(D1, AP, D0, 1);
         a.ldr_off(D1, D1, 0, 8);
         a.ldp(WIN, D0, D1, -16);
@@ -451,9 +476,9 @@ struct compiler {
         sites.push_back(s);
     }
     // A mid-block exit's refund of what it does not run (after instruction `last` of the segment),
-    // patched once the count is known: the exact layout's only (free running keeps no budget).
+    // patched once the count is known (free running: to its count, where PPC_CYCLE_TALLY keeps one).
     void refund(u32 last) {
-        if (free) return;
+        if (free && !cycle_tally) return;
         refunds.push_back({a.pos(), last, seg});
         a.add_imm(BUD, BUD, 0);
     }
@@ -493,6 +518,8 @@ struct compiler {
             note_site(0);
             back_guards.push_back(a.pos());
             a.str_off(ZR, RS, 4096 * (1 + G_EVENT) + 8, 8);
+            // The round's count, after the guard (an event there leaves before the round runs).
+            if (cycle_tally) back_counts.push_back(a.pos()), a.sub_imm(BUD, BUD, 0);
             const u32 jump = a.b();
             a.bind(jump, keep ? loop_label : loop_pre);
             return;
@@ -659,11 +686,13 @@ struct compiler {
                 a.stlr(T3, T2);
                 if (k.update) a.str_off(T0, CPU, L.gpr + 8 * ra, 8);
                 ++specialized;
+                device_count();
                 spec_done = a.b();
                 // An interrupt let through: the write, the thread's version incremented (so the loop
                 // looks at the controller again), and out after the instruction for the loop to take
                 // it (exit ee, as mtmsrd's), the registers already in memory.
                 a.bind(through, a.pos());
+                device_count();
                 a.stlr(T3, T2);
                 if (k.update) a.str_off(T0, CPU, L.gpr + 8 * ra, 8);
                 a.mov_imm(D0, reinterpret_cast<u64>(spec.signal));
@@ -682,6 +711,7 @@ struct compiler {
             }
             if (k.update) a.str_off(T0, CPU, L.gpr + 8 * ra, 8);
             ++specialized;
+            device_count();
             spec_done = a.b();
             a.bind(other, a.pos());
             if (other2 != ~0u) a.bind(other2, a.pos());
@@ -696,9 +726,9 @@ struct compiler {
         a.mov(1, RS);
         a.mov_imm(2, io_shape(op, {k.size, k.sign, k.rev, k.store, k.ds, k.indexed, k.update}, sf));
         a.mov_imm(D0, reinterpret_cast<u64>(L.io_access));
-        if (!free) a.str_off(BUD, RS, L.rs_budget, 8);
+        budget_out();
         call_c(0);
-        if (!free) a.ldr_off(BUD, RS, L.rs_budget, 8);
+        budget_in();
         vforget(); // the call clobbered v16-v31
         d1_vbase = false;
         a.ldr_off(30, SP, 0, 8);
@@ -1544,7 +1574,9 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
             a.str_off(30, SP, 0, 8);
             a.mov(0, CPU);
             a.mov_imm(D0, reinterpret_cast<u64>(L.read_tb));
+            budget_out();
             call_c(1);
+            budget_in();
             a.ldr_off(30, SP, 0, 8);
             a.add_imm(SP, SP, 16);
             vforget();
@@ -1634,9 +1666,9 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         a.mov_imm(2, cia);
         a.add_imm(3, RS, L.rs_budget);
         a.mov_imm(D0, reinterpret_cast<u64>(&host_call_from_native));
-        if (!free) a.str_off(BUD, RS, L.rs_budget, 8);
+        budget_out();
         call_c(3);
-        if (!free) a.ldr_off(BUD, RS, L.rs_budget, 8);
+        budget_in();
         a.ldr_off(T0, SP, 8, 8);
         a.msr_fpcr(T0);
         a.ldr_off(30, SP, 0, 8);
@@ -2129,7 +2161,7 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, op_id id, u32 
             a.mov_imm(2, cia_now);
             a.add_imm(3, SP, 16);
             a.mov_imm(D0, reinterpret_cast<u64>(&check_fcmp));
-            if (!free) a.str_off(BUD, RS, L.rs_budget, 8);
+            budget_out();
             a.blr(D0);
             if (cache_check && held) {
                 a.mov(0, CPU);
@@ -2139,7 +2171,7 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, op_id id, u32 
                 a.mov_imm(D0, reinterpret_cast<u64>(&check_fcmp_cache));
                 a.blr(D0);
             }
-            if (!free) a.ldr_off(BUD, RS, L.rs_budget, 8);
+            budget_in();
             a.ldr_off(30, SP, 0, 8);
             a.add_imm(SP, SP, 304);
             vforget();
@@ -3251,9 +3283,9 @@ compiler::result compiler::call_interpreter(u32 op, const op_entry *e) {
         a.mov(0, CPU);
         a.mov_imm(1, op);
         a.mov_imm(D0, reinterpret_cast<u64>(e->exec));
-        if (!free) a.str_off(BUD, RS, L.rs_budget, 8);
+        budget_out();
         call_c(2);
-        if (!free) a.ldr_off(BUD, RS, L.rs_budget, 8);
+        budget_in();
         a.ldr_off(T0, SP, 8, 8);
         a.msr_fpcr(T0);
         a.ldr_off(30, SP, 0, 8);
@@ -3358,15 +3390,16 @@ bool link(native_block &b, u32 offset, const native_block &to) {
     u32 *slot = reinterpret_cast<u32 *>(b.code) + offset;
     // Where to enter. Exact: always past the budget's load (live in x15); the guard skipped where
     // the source runs only in contexts the target's guard passes (its class at least the target's:
-    // FP 1, VMX 2). Free running: a forward link past the guard where it is covered so; a backward
-    // one at the guard, so every cycle of links has one (time to exit). Layouts never mix.
+    // FP 1, VMX 2). Free running: always past the count's reset (live in x15); a forward link past
+    // the guard too where it is covered so; a backward one at the guard, so every cycle of links has
+    // one (time to exit). Layouts never mix.
     if (b.free_layout != to.free_layout) return false;
     // A MIR block has no fixed entry layout to skip into (and makes no link slots).
     if (b.mir || to.mir) return false;
     const bool covered = (b.page & to.page) == to.page;
     u32 skip;
     if (!to.free_layout) skip = to.guarded && covered ? 8 : 4;
-    else skip = to.ea > b.ea && covered ? 4 : 0;
+    else skip = (to.ea > b.ea && covered ? 4 : 0) + (cycle_tally ? 4 : 0);
     const u8 *target = to.code + skip;
     const i64 delta = (reinterpret_cast<i64>(target) - reinterpret_cast<i64>(slot)) / 4;
     if (delta < -(1 << 25) || delta >= (1 << 25)) return false;
@@ -3544,10 +3577,13 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     buffer &a = c.a;
     // The entry. Exact: the budget into its register (a link enters one instruction on, the budget
     // live), the block's guard where it has one (its page patched in at the end), then the CI's
-    // budget charge for the first segment. Free running: the guard alone, every block's.
+    // budget charge for the first segment. Free running: its count from 0 (a link enters one
+    // instruction on, the count live), every block's guard, the first segment's count.
     u32 guard_at = ~0u, charge = ~0u, bail = ~0u;
     if (free_layout) {
+        if (cycle_tally) a.movz(BUD, 0, 0);
         guard_at = a.pos(), a.str_off(ZR, RS, 4096 * (1 + G_EVENT), 8);
+        if (cycle_tally) charge = a.pos(), a.sub_imm(BUD, BUD, 0); // patched with the first segment's count
     } else {
         a.ldr_off(BUD, RS, L.rs_budget, 8);
         if (guarded) guard_at = a.pos(), a.str_off(ZR, RS, 4096 * (1 + G_EVENT), 8);
@@ -3637,6 +3673,10 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
             c.leave();
             a.bind(ok, a.pos());
         }
+        if (s > 0 && free_layout && cycle_tally) {
+            seg_charges.push_back({a.pos(), s});
+            a.sub_imm(BUD, BUD, 0); // its count
+        }
         if (s > 0 && L.census) {
             a.ldr_off(T0, RS, L.rs_native, 8);
             census_adds.push_back({a.pos(), s});
@@ -3689,17 +3729,16 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     }
     // The charges (a segment's count), and the entry's bail: nothing has run, the CI's exit.
     const auto count = [](u32 v) { return (v & 0xfff) << 10; };
-    if (!free_layout) a.patch(charge, a.w[charge] | count(segs[0].n));
+    if (charge != ~0u) a.patch(charge, a.w[charge] | count(segs[0].n));
     for (const auto &[at, s] : seg_charges) a.patch(at, a.w[at] | count(segs[s].n));
     for (const auto &[at, s] : census_adds) a.patch(at, a.w[at] | count(segs[s].n));
     for (u32 at : c.back_charges) a.patch(at, a.w[at] | count(segs[0].n));
     for (u32 at : c.back_refunds) a.patch(at, a.w[at] | count(segs[0].n));
     for (u32 at : c.back_census) a.patch(at, a.w[at] | count(segs[0].n));
-    // A mid-block exit's refund of what it did not run, in the exact layout only: free running, a
-    // block entered by a forward link was never charged, and a refund would hand back budget a kick
-    // had taken (the chain would then not leave for its interrupt).
-    if (!free_layout)
-        for (const auto &r : c.refunds) a.patch(r[0], a.w[r[0]] | count(segs[r[2]].n - r[1] - 1));
+    for (u32 at : c.back_counts) a.patch(at, a.w[at] | count(segs[0].n));
+    // A mid-block exit's refund of what it did not run (free running: every entry, a link's too,
+    // counts the first segment, so a refund never gives back what was not counted).
+    for (const auto &r : c.refunds) a.patch(r[0], a.w[r[0]] | count(segs[r[2]].n - r[1] - 1)); // none free running without the tally
     if (!free_layout) {
         a.bind(bail, a.pos());
         const u32 bail_refund = a.pos();
