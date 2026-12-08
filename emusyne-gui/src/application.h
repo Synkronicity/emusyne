@@ -594,6 +594,10 @@ struct imgui_emusyne_app {
     EmuThread emu_thread;
     bool gui_mt = false;              // "Multi-thread UI/emulator cores": emu on its own thread, GUI thread renders+presents.
     bool el1_requested{}, el1_installed{}, el1_preflight{};
+    // The resident VM (the Windows Hypervisor Platform, KVM, or EL1 on a Mac) set up at the start, or the process
+    // backend asked for instead (--legacy): what the machines that run resident need (machine_can_run).
+    bool resident_ready{}, legacy_requested{};
+    bool machine_can_run(jsm::systems system);
     std::atomic<bool> el1_stopped{false}, el1_failed{false};
     // A debugger step (clocks, scanlines, frames) of an EL1 machine runs where its code does: inside EL1, on
     // the emulation thread that owns the VM (a vCPU belongs to its thread). The GUI posts it here and waits

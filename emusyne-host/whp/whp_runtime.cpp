@@ -817,7 +817,11 @@ resident_timer_stats get_resident_timer_stats() {
     return stats;
 }
 
+// WinHvPlatform.dll is delay-loaded (it comes with the Windows Hypervisor Platform feature): without it no WHv call
+// is made, as the first would end the process.
 bool available() {
+    static const bool loaded = LoadLibraryExW(L"WinHvPlatform.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32) != nullptr;
+    if (!loaded) return false;
     BOOL present{};
     return SUCCEEDED(WHvGetCapability(WHvCapabilityCodeHypervisorPresent, &present, sizeof(present), nullptr)) && present;
 }
