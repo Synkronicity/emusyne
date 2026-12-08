@@ -883,10 +883,9 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     bool recorded = false;
     u64 t0;
     asm volatile("mrs %0, cntvct_el0" : "=r"(t0));
-    if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded, why,
-                 why_size, pending, &textures)) {
-        // The draw that stops the machine: its shaders' words and the boolean constants, to read
-        // what it asked for.
+    // The draw that stops the machine: its shaders' words, the boolean constants and the texture
+    // fetch constants its shaders read, to read what it asked for.
+    const auto stopping = [&] {
         for (u32 n = 0; n < 2; ++n) {
             const auto &s = loaded[n];
             if (!s) continue;
@@ -894,6 +893,12 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                          s->words.size(), s->program.steps.size(), s->program.guards.size());
             for (size_t i = 0; i < s->words.size(); ++i) std::fprintf(stderr, "%s%08x", i % 12 ? " " : "\n[xenos draw]   ", s->words[i]);
             std::fprintf(stderr, "\n");
+            for (const auto &st : s->program.steps) {
+                if (st.what != UCODE::step::kind::texture_fetch) continue;
+                const u32 *k = &file[render_command::FETCH_BASE + 6 * st.tfetch.slot];
+                std::fprintf(stderr, "[xenos draw]   %s texture fetch slot %u (dimension %u): %08x %08x %08x %08x %08x %08x\n", n ? "pixel" : "vertex",
+                             st.tfetch.slot, st.tfetch.dimension, k[0], k[1], k[2], k[3], k[4], k[5]);
+            }
         }
         const auto f = [&](u32 index) { return file[index]; };
         std::fprintf(stderr, "[xenos draw]   mode %08x surface %08x colour %08x %08x %08x %08x depth %08x mask %08x depthcontrol %08x blend %08x %08x %08x %08x copy %08x %08x\n",
@@ -904,7 +909,10 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         for (u32 i = 0; i < UCODE::BOOL_COUNT; ++i) std::fprintf(stderr, " %08x", file[UCODE::BOOL_BASE + i]);
         std::fprintf(stderr, "\n");
         return false;
-    }
+    };
+    if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded, why,
+                 why_size, pending, &textures))
+        return stopping();
     {
         u64 t1;
         asm volatile("mrs %0, cntvct_el0" : "=r"(t1));
@@ -917,10 +925,10 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         // It reads a pending resolve's bytes: once they are in RAM, recorded again.
         if (!jsm::g_ram_write_log.active()) textures.run.clear(); // what the resolves wrote is in RAM now (noted where logged)
         textures.take_back(); // this capture's copies are not sent
-        if (!settle_pending(c.needs_settle_why, why, why_size) ||
-            !capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded,
+        if (!settle_pending(c.needs_settle_why, why, why_size)) return false;
+        if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded,
                      why, why_size, {}, &textures))
-            return false;
+            return stopping();
     }
     if (recorded && c.what == render_command::kind::resolve) {
         if (c.copy && !c.memory.empty()) last_resolve = {c.memory[0].address, static_cast<u32>(c.memory[0].bytes.size())};

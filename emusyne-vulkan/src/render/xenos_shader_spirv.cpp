@@ -147,6 +147,12 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
     };
     const u32 zero_float = bound++, one_float = bound++, zero = bound++, zero_one = bound++, position_initial = bound++,
               ones = bound++;
+    std::unordered_map<u32, u32> floats{{0u, zero_float}, {std::bit_cast<u32>(1.0f), one_float}};
+    const auto float_constant = [&](float value) {
+        auto [found, added] = floats.try_emplace(std::bit_cast<u32>(value), bound);
+        if (added) put(constants, OpConstant, {type_float, bound++, std::bit_cast<u32>(value)});
+        return found->second;
+    };
     put(constants, OpConstant, {type_float, zero_float, 0});
     put(constants, OpConstant, {type_float, one_float, std::bit_cast<u32>(1.0f)});
     put(constants, OpConstantNull, {type_vec4, zero});
@@ -395,7 +401,15 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
             case UCODE::step::kind::texture_fetch: {
                 const auto &f = st.tfetch;
                 const u32 coord = shuffle(r[f.src_reg], r[f.src_reg], {f.src_swizzle[0], f.src_swizzle[1], f.src_swizzle[2], f.src_swizzle[2]});
-                const u32 v = call(f.dimension == 3 ? texture_cube : f.dimension == 2 ? texture_3d : texture_2d, {uint_constant(f.slot), coord, uint_constant(f.denormalized ? 1u : 0u)});
+                // Its offsets, in texels (each in half texels).
+                u32 offset = zero;
+                if (f.offset != std::array<i8, 3>{}) {
+                    offset = bound++;
+                    put(constants, OpConstantComposite, {type_vec4, offset, float_constant(f.offset[0] * 0.5f), float_constant(f.offset[1] * 0.5f),
+                                                         float_constant(f.offset[2] * 0.5f), zero_float});
+                }
+                const u32 v = call(f.dimension == 3 ? texture_cube : f.dimension == 2 ? texture_3d : texture_2d,
+                                   {uint_constant(f.slot), coord, uint_constant(f.denormalized ? 1u : 0u), offset});
                 r[f.dst_reg] = keep(r[f.dst_reg], fetched(r[f.dst_reg], v, f.dst_swizzle));
             } break;
             case UCODE::step::kind::alu: {

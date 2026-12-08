@@ -195,9 +195,14 @@ struct parser {
                 report_unmodelled("xenos shader", "a texture fetch at the LOD set_tex_lod gave: its first level (the textures have it alone)");
             else if (!((d[1] >> 28) & 1))
                 report_unmodelled("xenos shader", "a texture fetch at LOD 0: as a computed one (the textures have their first level alone)");
-            if ((d[2] & 1) || ((d[2] >> 2) & 0x7f) || ((d[2] >> 16) & 0x7fff))
-                return refuse("a texture fetch's gradients, LOD bias or offsets", at, d[2]);
+            if ((d[2] & 1) || ((d[2] >> 2) & 0x7f)) return refuse("a texture fetch's gradients or LOD bias", at, d[2]);
+            // Its offsets (bits 16-30, three signed 5-bit halves of a texel; Xenia's notes): not a
+            // cube map's, which would move its face coordinates.
+            for (u32 i = 0; i < 3; ++i) t.offset[i] = static_cast<i8>(sign_extend((d[2] >> (16 + 5 * i)) & 0x1f, 5));
+            if (t.dimension == 3 && (t.offset[0] || t.offset[1] || t.offset[2])) return refuse("a cube map fetch's offsets", at, d[2]);
             if (t.dimension == 0) return refuse("a 1D texture fetch", at, d[2]);
+            // A 3D fetch's volume filters (bits 24-27): the constant's (3 each), not its own.
+            if (t.dimension == 2 && ((d[1] >> 24) & 0xf) != 0xf) return refuse("a 3D texture fetch's own volume filters", at, d[1]);
             for (u8 c : t.dst_swizzle)
                 if (c == 6) return refuse("a texture fetch's destination selector 6", at, d[1]);
         } else if (opcode == FETCH_SET_TEXTURE_LOD) {

@@ -219,19 +219,35 @@ bool copy_textures(const shader &s, u32 met, const u8 *ram, u64 ram_size, render
             return fail(why, why_size, "a texture's format", format);
         if (texture_depth(format))
             report_unmodelled("xenos draw", "a depth texture (24:8): its depth as one red float, the stencil not read", format);
+        if (texture_half_expand(format))
+            report_unmodelled("xenos draw", "a 16-bit _EXPAND texture: its texels as halves, as 16:16 or 16:16:16:16 float (Xenia's host formats; "
+                                            "what the expansion changes in filtering has no source)", format);
         if ((c[3] & 1) && texture_normalised(format)) return fail(why, why_size, "a 16-bit or 2:10:10:10 texture's integer number format", c[3]);
         if (texture_normalised(format) && ((c[0] >> 2) & 0xff) && (((c[0] >> 2) & 0xaa) & (((c[0] >> 2) & 0x55) << 1)))
             report_unmodelled("xenos draw", "a 16-bit or 2:10:10:10 texture's gamma components: read as unsigned", c[0]);
         if ((c[3] & 1) && !texture_float_texels(format) && !texture_float_vector(format))
             report_unmodelled("xenos draw", "a texture's integer number format: its 8-bit components' stored values (xenos_texel_signs)");
-        if (((c[3] >> 13) & 0x3f) && !texture_normalised(format)) return fail(why, why_size, "a texture's exponent adjust", c[3]);
+        // The exponent adjust (dword 3 bits 13-18, signed): what is fetched times 2^n, by the shader
+        // (xenos_texel_signs) where the renderer's decode has not applied it. A float format's too
+        // (inferred: whether the chip scales floats has no source).
+        if (((c[3] >> 13) & 0x3f) && (texture_float_texels(format) || texture_float_vector(format)))
+            report_unmodelled("xenos draw", "a float texture's exponent adjust: its values times 2^n as the others' (inferred)", c[3]);
         // The fetch constant's own swizzle (dword 3 bits 1-12, three bits a component: 0-3 X-W, 4 zero,
         // 5 one; Xenia's TextureSwizzle) maps Direct3D's formats (A8, L8, the ARGB orders) onto the
         // texels: applied by the renderer's views (xenos_renderer::swizzled_view).
         // 2D, or a cube map (its six faces one after another: face_stride).
         const u32 dimension = (c[5] >> 9) & 3;
         if (dimension == 0) return fail(why, why_size, "a 1D texture", c[5]);
-        if (dimension == 1 && ((c[1] >> 10) & 1)) return fail(why, why_size, "a stacked texture", c[1]);
+        // A stacked texture (a 2D array, dword 1 bit 10): its layers 2D surfaces one after another from
+        // 4 KB boundaries, as a cube's faces; fetched as a 3D texture (tfetch3D), its W the layer,
+        // normalised as a 3D texture's, filtered between layers by the volume filters (Xenia's
+        // notes). BioShock Infinite's colour grading: 16 layers of 16x16, each resolved from a 16x16
+        // block of one 512x16 target.
+        const bool stacked = dimension == 1 && ((c[1] >> 10) & 1);
+        if (stacked && st.tfetch.dimension != 2) return fail(why, why_size, "a stacked texture fetched other than as 3D", c[1]);
+        if ((dimension == 2 || stacked) && (c[4] & 1) != ((c[4] >> 1) & 1))
+            report_unmodelled("xenos draw", "a 3D or stacked texture's volume filters, magnifying and minifying, differing: "
+                                            "between layers by the minifying one", c[4]);
         if (((c[0] >> 10) & 7) > 2 || ((c[0] >> 13) & 7) > 2)
             return fail(why, why_size, "a texture's clamp modes other than repeat, mirrored repeat and clamp to edge", c[0]);
         if (((c[3] >> 19) & 3) > 1 || ((c[3] >> 21) & 3) > 1) return fail(why, why_size, "a texture's filters other than point and linear", c[3]);
@@ -239,7 +255,7 @@ bool copy_textures(const shader &s, u32 met, const u8 *ram, u64 ram_size, render
         // A 3D texture's size: 11, 11 and 10 bits (width, height, depth); 2D and cube: 13 and 13.
         const u32 width = dimension == 2 ? (c[2] & 0x7ff) + 1 : (c[2] & 0x1fff) + 1;
         const u32 height = dimension == 2 ? ((c[2] >> 11) & 0x7ff) + 1 : ((c[2] >> 13) & 0x1fff) + 1;
-        const u32 depth = dimension == 2 ? ((c[2] >> 22) & 0x3ff) + 1 : 1;
+        const u32 depth = dimension == 2 ? ((c[2] >> 22) & 0x3ff) + 1 : stacked ? ((c[2] >> 26) & 0x3f) + 1 : 1;
         if (!pitch || width > pitch) return fail(why, why_size, "a texture wider than its pitch", c[0]);
         const bool tiled = c[0] >> 31;
         const u32 face = surface_bytes(format, pitch, height, tiled);
@@ -249,7 +265,7 @@ bool copy_textures(const shader &s, u32 met, const u8 *ram, u64 ram_size, render
         if (dimension == 2)
             report_unmodelled("xenos draw", "a 3D texture: each slice read as a 2D tiled surface, one after another from 4 KB "
                                             "boundaries (the XDK's 3D tiling, XGAddress3DTiledOffset, not modelled)", depth);
-        const u32 slices = dimension == 3 ? 6 : dimension == 2 ? ((depth + 3) & ~3u) : 1;
+        const u32 slices = dimension == 3 ? 6 : dimension == 2 ? ((depth + 3) & ~3u) : depth;
         const u32 bytes = (slices - 1) * face_stride(face) + face;
         if (overlaps_pending(address, bytes)) {
             // A resolve's whole surface, read as it was written (8:8:8:8, 2D, tiled, the same pitch,
@@ -257,7 +273,7 @@ bool copy_textures(const shader &s, u32 met, const u8 *ram, u64 ram_size, render
             // once the resolves are in RAM.
             const pending_surface *link = nullptr;
             for (const auto &p : unsettled)
-                if (p.begin == address && p.picture && format == (p.is_float ? TF_32_FLOAT : TF_8_8_8_8) && dimension == 1 && tiled &&
+                if (p.begin == address && p.picture && format == (p.is_float ? TF_32_FLOAT : TF_8_8_8_8) && dimension == 1 && !stacked && tiled &&
                     pitch == p.pitch && !p.rect_x && !p.rect_y && width == p.rect_w && height == p.rect_h && ((c[1] >> 6) & 3) == p.endian)
                     link = &p;
             if (!link) {
@@ -580,8 +596,24 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         if (((info >> 24) & 3) > 1) return fail(why, why_size, "a resolve's swap", info);
         if ((info & 7) > 3) return fail(why, why_size, "a resolve's 64- or 128-bit endian swap", info);
         const u32 pitch = out.reg(CTX::RB_COPY_DEST_PITCH) & 0x3fff, height = (out.reg(CTX::RB_COPY_DEST_PITCH) >> 16) & 0x3fff;
-        if (out.rect_x + out.rect_w > ((pitch + 31) & ~31u) || out.rect_y + out.rect_h > ((height + 31) & ~31u))
-            return fail(why, why_size, "a resolve larger than its destination", out.reg(CTX::RB_COPY_DEST_PITCH));
+        // A rectangle past the destination's pitch: its texels go where the tiled layout puts them,
+        // past the macro tiles of the rectangle's rows (x's macro tile counts on from the row's).
+        // BioShock Infinite resolves 16x16 blocks from x = 32 of a 512x16 target into 16x16
+        // textures (pitch 32): with the rectangle at the same place in the destination, the base
+        // Direct3D gives puts the block one macro tile on (inferred: the texture's address a
+        // later fetch reads would settle it). Past its height: not seen.
+        const u32 aligned_pitch = (pitch + 31) & ~31u;
+        if (out.rect_y + out.rect_h > ((height + 31) & ~31u)) {
+            // The stop's reason is short (the CP's 200 bytes): the rest to the log.
+            std::fprintf(stderr,
+                         "[xenos draw] the resolve: rectangle %u,%u %ux%u, destination %ux%u at %08x info %08x; surface %08x colour %08x, "
+                         "window offset %08x, scissor %08x %08x, mode control %08x\n",
+                         out.rect_x, out.rect_y, out.rect_w, out.rect_h, pitch, height, out.reg(CTX::RB_COPY_DEST_BASE), info,
+                         out.reg(CTX::RB_SURFACE_INFO), out.reg(CTX::color_info(out.resolve_source() & 3)),
+                         out.reg(CTX::PA_SC_WINDOW_OFFSET), out.reg(CTX::PA_SC_WINDOW_SCISSOR_TL), out.reg(CTX::PA_SC_WINDOW_SCISSOR_BR),
+                         out.reg(CTX::PA_SU_SC_MODE_CNTL));
+            return fail(why, why_size, "a resolve past its destination's height", out.reg(CTX::RB_COPY_DEST_PITCH));
+        }
         if (out.reg(CTX::RB_COPY_DEST_BASE) & 0xfff)
             return fail(why, why_size, "a resolve destination not on a 4 KB boundary", out.reg(CTX::RB_COPY_DEST_BASE));
         // The destination as it is: the rectangle is written into it, the rest kept. Where a
@@ -591,8 +623,15 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // the surface's height. A tiled resolve gives the whole surface's height and moves the
         // base down by whole bands for each tile: the 17559 kernel resolves a 1280x720 front
         // buffer as three 240-row tiles at bases 224 and 480 rows on, the last at 1fc9d000 with
-        // 720 rows from there running past 512 MB.
-        const u32 dest_bytes = tiled_bytes_2d(pitch, std::min(height, out.rect_y + out.rect_h), wide_source && dest_format != 7 ? 3 : 2);
+        // 720 rows from there running past 512 MB. Past the pitch, to its last macro tile.
+        const u32 dest_log2 = wide_source && dest_format != 7 ? 3 : 2;
+        u32 dest_bytes = tiled_bytes_2d(pitch, std::min(height, out.rect_y + out.rect_h), dest_log2);
+        if (out.rect_x + out.rect_w > aligned_pitch) {
+            report_unmodelled("xenos draw", "a resolve rectangle past its destination's pitch: its texels where the tiled layout puts them, "
+                                            "macro tiles on from its rows' (inferred)");
+            const u32 last = ((out.rect_y + out.rect_h - 1) >> 5) * (aligned_pitch >> 5) + ((out.rect_x + out.rect_w - 1) >> 5);
+            dest_bytes = std::max(dest_bytes, (last + 1) << (10 + dest_log2));
+        }
         if (overlaps_pending(out.reg(CTX::RB_COPY_DEST_BASE), dest_bytes) &&
             (out.rect_x || out.rect_y || out.rect_w < pitch || out.rect_h < height)) {
             out.needs_settle = true;

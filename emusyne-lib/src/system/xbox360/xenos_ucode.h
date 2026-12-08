@@ -44,6 +44,8 @@ struct texture_fetch {
     u32 slot{};                      // the texture fetch constant: 0x4800 + 6 * slot
     u32 dimension{};                 // 0 1D, 1 2D, 2 3D, 3 cube
     bool denormalized{};
+    // Added to the texel address right before sampling (x, y, z), in half texels, -16..15.
+    std::array<i8, 3> offset{};
 };
 
 struct alu {
