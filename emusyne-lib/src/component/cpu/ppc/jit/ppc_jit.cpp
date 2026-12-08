@@ -702,9 +702,9 @@ struct compiler {
     // (vld, fld) is a register move from its host register, loaded once; its result (vst, fst)
     // stays in one, dirty. Dirty ones go to memory at every way out (write_back), before a helper's
     // call (which clobbers v16-v31: the cache is forgotten after it), at a loop's back edge (the
-    // loop's head starts with none), and before a partial read of a VR's memory (vsync). Not before
-    // an instruction that can fault: its site names their homes and the fault handler writes them
-    // from the fault context's SIMD registers (note_site).
+    // loop's head starts with none) and at a trace's conditional branch (CoD2's, below). Never
+    // before an access: its site names their homes and the fault handler writes them from the
+    // fault context's SIMD registers (note_site).
     static constexpr u32 VFIRST = 16, VCOUNT = 12, VKEYS = 160, FKEY = 128;
     u8 vr_host[VKEYS];
     u8 vh_vr[VCOUNT];
@@ -796,13 +796,6 @@ struct compiler {
         std::memset(vr_host, 0xff, sizeof vr_host);
         std::memset(vh_vr, 0xff, sizeof vh_vr);
     }
-    // One VR's memory current, before code reads part of it there.
-    void vsync(u32 r) {
-        if (!vdirty(r)) return;
-        vbase();
-        a.str_q(vr_host[r], D1, 16 * r);
-        vset_dirty(r, false);
-    }
     // VMX arithmetic rounds to nearest whatever FPSCR[RN] says; a chain in another RN runs the host's
     // FPCR in that mode (ci::engine::enter): around a VMX op that rounds, nearest where it is not
     // (the FPCR kept in D0, whether it was changed in T4).
@@ -857,17 +850,8 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     const std::string_view name = e->name;
     const op_id id = e->id;
     if (skipped(name)) return result::end_before;
-    // A fault leaves without the VR cache: an instruction that can fault (an access) has the dirty
-    // VRs written back first, ahead of any branch in its code.
-    if (any_vdirty()) {
-        access probe{};
-        const bool access_op = access_of(id, probe) || name.substr(0, 2) == "lf" || name.substr(0, 3) == "stf" ||
-                               name.substr(0, 2) == "lv" || name.substr(0, 3) == "stv" || id == op_id::dcbz ||
-                               id == op_id::lwarx || id == op_id::ldarx || id == op_id::stwcx_rc || id == op_id::stdcx_rc ||
-                               name.substr(0, 2) == "lm" || name.substr(0, 3) == "stm" || name.substr(0, 2) == "ls" ||
-                               name.substr(0, 3) == "sts";
-        if (access_op) vclean();
-    }
+    // Nothing is stored before an access: a fault's handler writes the dirty FPRs and VRs back
+    // from the NEON registers the abort vector saved, by the site's map (note_site: vkey/vhost).
     const bool rc = f_rc(op);
     const u32 rd = f_rd(op), ra = f_ra(op), rb = f_rb(op);
     const auto next_address = [&](u64 v) { return sf ? v : (v & 0xffffffffull); };
@@ -2830,20 +2814,32 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
         vst(0, d);
         return result::done;
     }
-    // stvewx: the word of vS the address names, at the address aligned to 4.
+    // stvewx: the word of vS the address names, at the address aligned to 4. Where the cache holds
+    // vS, from its register (word i of 4 is its d half i >> 1, shifted by 32 where i is odd): a
+    // dirty vS is not stored first. Else from its home.
     if (bid == op_id::stvewx) {
         if (!room({ra, rb})) return result::end_before;
         uses_vec = true;
-        vbase();
+        const u32 h = vr_host[d] != 0xff ? vhold(d, true) : 0xff;
+        if (h == 0xff) vbase();
         access k{};
         k.size = 4;
         k.indexed = true;
         effective(op, k);
         a.and_imm(T1, T1, ~3ull);
-        a.ubfm(T2, T0, 2, 3, false); // (ea >> 2) & 3
-        vsync(d);
-        add_const(T3, D1, vreg(d));
-        a.ldr_w_scaled(T2, T3, T2);
+        if (h != 0xff) {
+            a.fmov_x_d(T2, h);
+            a.umov_d1(T3, h);
+            a.tst_imm(T0, 8);
+            a.csel(T2, T3, T2, NE);
+            a.and_imm(T3, T0, 4);
+            a.lsl_imm(T3, T3, 3); // 32 for the half's upper word
+            a.lsrv(T2, T2, T3);
+        } else {
+            a.ubfm(T2, T0, 2, 3, false); // (ea >> 2) & 3
+            add_const(T3, D1, vreg(d));
+            a.ldr_w_scaled(T2, T3, T2);
+        }
         a.rev32(T2, T2);
         note_site(index);
         a.str_reg(T2, WIN, T1, 4);
@@ -2933,22 +2929,34 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
         return result::done;
     }
     // stvehx: the halfword of vS the address names (element h at lane h ^ 1, as the words lie), at
-    // the address aligned to 2.
+    // the address aligned to 2. Where the cache holds vS, from its register (lane L = h ^ 1 of 8 is
+    // its d half L >> 2, shifted by 16 * (L & 3)), as stvewx.
     if (id == op_id::stvehx) {
         if (!room({ra, rb})) return result::end_before;
         uses_vec = true;
-        vbase();
+        const u32 h = vr_host[d] != 0xff ? vhold(d, true) : 0xff;
+        if (h == 0xff) vbase();
         access k{};
         k.size = 2;
         k.indexed = true;
         effective(op, k);
         a.and_imm(T1, T1, ~1ull);
-        a.ubfm(T2, T0, 1, 3, false); // (ea >> 1) & 7
-        a.eor_imm(T2, T2, 1, false);
-        a.lsl_imm(T2, T2, 1, false);
-        vsync(d);
-        add_const(T3, D1, vreg(d));
-        a.ldr_reg(T2, T3, T2, 2);
+        if (h != 0xff) {
+            a.fmov_x_d(T2, h);
+            a.umov_d1(T3, h);
+            a.tst_imm(T0, 8);
+            a.csel(T2, T3, T2, NE);
+            a.ubfm(T3, T0, 1, 2, false); // (ea >> 1) & 3
+            a.eor_imm(T3, T3, 1, false);
+            a.lsl_imm(T3, T3, 4, false);
+            a.lsrv(T2, T2, T3);
+        } else {
+            a.ubfm(T2, T0, 1, 3, false); // (ea >> 1) & 7
+            a.eor_imm(T2, T2, 1, false);
+            a.lsl_imm(T2, T2, 1, false);
+            add_const(T3, D1, vreg(d));
+            a.ldr_reg(T2, T3, T2, 2);
+        }
         a.rev16(T2, T2);
         note_site(index);
         a.str_reg(T2, WIN, T1, 2);
