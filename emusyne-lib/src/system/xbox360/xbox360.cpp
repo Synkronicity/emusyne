@@ -2554,6 +2554,7 @@ void core::profile_start() {
 
 void core::profile_begin() {
     if (profile_thread.joinable()) return;
+    if (g_vcpu_sampling) g_vcpu_sampling(true);
     for (auto &p : profile_samples) p = {};
     profile_capture_ticks = xenos_gpu.cp.capture_ticks.load(std::memory_order_relaxed);
     profile_capture_bytes = xenos_gpu.cp.capture_bytes.load(std::memory_order_relaxed);
@@ -2610,6 +2611,10 @@ void core::profile_stop() {
 void core::profile_end() {
     profile_running.store(false, std::memory_order_release);
     profile_thread.join();
+    if (g_vcpu_sampling) g_vcpu_sampling(false);
+    // XBOX360_JIT_MAP=path: the JIT's native blocks as the profile ends (code, bytes, guest address),
+    // for the host sampler's addresses.
+    if (const char *map = std::getenv("XBOX360_JIT_MAP")) ci.dump_native_map(map);
     {
         u64 hz;
         asm volatile("mrs %0, cntfrq_el0" : "=r"(hz));

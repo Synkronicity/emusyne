@@ -431,6 +431,104 @@ static uint64_t deferred_identity_fills{}, identity_copied_bytes{}, demand_races
 // Kicks taken; kicks that found the vCPU inside an asm stub and were sent again.
 static std::atomic<uint64_t> kicks_taken{}, kick_retries{};
 static std::array<host_service_handler, static_cast<size_t>(host_service::count)> host_services{};
+// The vCPU sampler (vcpu_sampling). A row: its kind (1 in the VM: PC, LR and frames; 2 asleep;
+// 3 a system call, its number; 4 elsewhere outside the VM), then the addresses.
+namespace {
+struct vcpu_sampler {
+    std::atomic<bool> due{}, in_vm{};
+    std::atomic<int64_t> outside{4};
+    std::mutex lock;
+    std::vector<std::array<uint64_t, 20>> rows;
+};
+vcpu_sampler vcpu_samplers[max_vcpus];
+std::atomic<bool> vcpu_sampling_on{};
+std::jthread vcpu_sampling_thread;
+} // namespace
+
+void vcpu_sampling(bool on) {
+    static const char *const spec = getenv("EL1_VCPU_SAMPLE");
+    if (!spec) return;
+    char dir[512]{};
+    const double hz = strtod(spec, nullptr);
+    if (const char *comma = strchr(spec, ',')) snprintf(dir, sizeof dir, "%s", comma + 1);
+    if (hz <= 0 || hz > 20000 || !dir[0]) {
+        std::fprintf(stderr, "[el1] EL1_VCPU_SAMPLE=hz,dir: %s\n", spec);
+        return;
+    }
+    if (on) {
+        if (vcpu_sampling_on.exchange(true)) return;
+        for (auto &sm : vcpu_samplers) {
+            const std::lock_guard held(sm.lock);
+            sm.rows.clear();
+            sm.rows.reserve(1 << 16);
+        }
+        vcpu_sampling_thread = std::jthread([hz](std::stop_token stop) {
+            pthread_setname_np("el1-vcpu-sampler");
+            mach_timebase_info_data_t tb{};
+            mach_timebase_info(&tb);
+            const uint64_t period = static_cast<uint64_t>(1e9 / hz * tb.denom / tb.numer);
+            uint64_t next = mach_absolute_time() + period;
+            while (!stop.stop_requested()) {
+                mach_wait_until(next);
+                next += period;
+                const unsigned n = vcpus_created.load(std::memory_order_acquire);
+                for (unsigned i = 0; i < n && i < max_vcpus; ++i) {
+                    if (!vcpu_records[i].live) continue;
+                    vcpu_sampler &sm = vcpu_samplers[i];
+                    if (sm.in_vm.load(std::memory_order_acquire)) {
+                        sm.due.store(true, std::memory_order_release);
+                        hv_vcpu_t v = vcpu_records[i].vcpu;
+                        hv_vcpus_exit(&v, 1);
+                    } else {
+                        const int64_t what = sm.outside.load(std::memory_order_relaxed);
+                        std::array<uint64_t, 20> row{};
+                        row[0] = what == 1 ? 2 : what == 4 ? 4 : 3;
+                        row[1] = row[0] == 3 ? static_cast<uint64_t>(what >> 8) : 0;
+                        const std::lock_guard held(sm.lock);
+                        sm.rows.push_back(row);
+                    }
+                }
+            }
+        });
+        return;
+    }
+    if (!vcpu_sampling_on.exchange(false)) return;
+    vcpu_sampling_thread = {};
+    std::vector<uint64_t> addresses;
+    for (unsigned i = 0; i < max_vcpus; ++i) {
+        vcpu_sampler &sm = vcpu_samplers[i];
+        const std::lock_guard held(sm.lock);
+        if (sm.rows.empty()) continue;
+        char path[600];
+        snprintf(path, sizeof path, "%s/vcpu%u.csv", dir, i);
+        FILE *f = fopen(path, "w");
+        if (!f) { std::fprintf(stderr, "[el1] could not write %s\n", path); continue; }
+        for (const auto &row : sm.rows) {
+            fprintf(f, "%llu", static_cast<unsigned long long>(row[0]));
+            for (size_t k = 1; k < row.size() && (k < 2 || row[k]); ++k) {
+                fprintf(f, ",%llx", static_cast<unsigned long long>(row[k]));
+                if (row[0] == 1) addresses.push_back(row[k]);
+            }
+            fputc('\n', f);
+        }
+        fclose(f);
+        std::fprintf(stderr, "[el1] vCPU %u: %zu samples to %s\n", i, sm.rows.size(), path);
+    }
+    std::sort(addresses.begin(), addresses.end());
+    addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
+    char path[600];
+    snprintf(path, sizeof path, "%s/symbols.tsv", dir);
+    if (FILE *f = fopen(path, "w")) {
+        for (const uint64_t a : addresses) {
+            Dl_info info{};
+            if (a && dladdr(reinterpret_cast<void *>(a), &info) && info.dli_sname)
+                fprintf(f, "%llx\t%llx\t%s\n", static_cast<unsigned long long>(a),
+                        static_cast<unsigned long long>(a - reinterpret_cast<uint64_t>(info.dli_saddr)), info.dli_sname);
+        }
+        fclose(f);
+    }
+}
+
 bool set_host_service(host_service service, host_service_handler handler) {
     const auto index = static_cast<size_t>(service);
     if (vm_ever_created || index >= host_services.size() || !handler.invoke ||
@@ -1413,7 +1511,34 @@ int enter(int (*fn)(void *), void *arg) {
     for (;;) {
         if (first_vcpu) pc_profile::session.before_run(vcpu);
         if (several && signal.kicked.load(std::memory_order_relaxed)) take_kick(vcpu, vcpu_index);
+        vcpu_sampler &sampler = vcpu_samplers[vcpu_index];
+        const bool sampling_now = vcpu_sampling_on.load(std::memory_order_relaxed);
+        if (sampling_now) sampler.in_vm.store(true, std::memory_order_release);
         EL1_CHECK(hv_vcpu_run(vcpu));
+        if (sampling_now) {
+            sampler.in_vm.store(false, std::memory_order_release);
+            sampler.outside.store(4, std::memory_order_relaxed);
+            if (exit_info->reason == HV_EXIT_REASON_CANCELED && sampler.due.exchange(false, std::memory_order_acq_rel)) {
+                std::array<uint64_t, 20> row{};
+                row[0] = 1;
+                uint64_t fp{}, sp{};
+                EL1_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_PC, &row[1]));
+                EL1_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_LR, &row[2]));
+                EL1_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_FP, &fp));
+                EL1_CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SP_EL1, &sp));
+                const uint64_t top = this_vcpu->stack_top;
+                for (size_t k = 3; k < row.size() && fp >= sp && fp + 16 <= top && !(fp & 15); ++k) {
+                    uint64_t frame[2];
+                    std::memcpy(frame, reinterpret_cast<const void *>(fp), sizeof frame);
+                    if (!frame[1]) break;
+                    row[k] = frame[1] - 4;
+                    if (frame[0] <= fp) break;
+                    fp = frame[0];
+                }
+                const std::lock_guard held(sampler.lock);
+                sampler.rows.push_back(row);
+            }
+        }
         const bool profile_interrupt = first_vcpu && pc_profile::session.after_run(vcpu, *exit_info);
         uint64_t g_fpcr, g_fpsr;
         EL1_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_FPCR, &g_fpcr));
@@ -1458,7 +1583,9 @@ int enter(int (*fn)(void *), void *arg) {
             EL1_CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_CNTV_CVAL_EL0, &compare));
             EL1_CHECK(hv_vcpu_get_vtimer_offset(vcpu, &offset));
             if (several) {
+                vcpu_samplers[vcpu_index].outside.store(1, std::memory_order_relaxed);
                 sleep_until_wake(signal, (ctl & 1) && !(ctl & 2) ? compare + offset : 0);
+                vcpu_samplers[vcpu_index].outside.store(4, std::memory_order_relaxed);
             } else if ((ctl & 1) && !(ctl & 2)) {
                 const uint64_t target = compare + offset;
                 if (target > mach_absolute_time()) {
@@ -1699,15 +1826,50 @@ int enter(int (*fn)(void *), void *arg) {
             for (int i = 0; i < 8; i++)
                 EL1_CHECK(hv_vcpu_get_reg(vcpu, (hv_reg_t)(HV_REG_X0 + i), &f.x[i]));
             EL1_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_X16, &f.x16));
+            // EL1_SVC_CENSUS=seconds: the calls made since the last print, every so often.
+            static const uint64_t census_ticks = [] {
+                const char *v = getenv("EL1_SVC_CENSUS");
+                if (!v) return uint64_t{};
+                mach_timebase_info_data_t tb{};
+                mach_timebase_info(&tb);
+                return static_cast<uint64_t>(strtod(v, nullptr) * 1e9 * tb.denom / tb.numer);
+            }();
             {
                 const runtime_guard held;
                 svc_census[static_cast<int64_t>(f.x16)]++;
+                static uint64_t calls, census_at;
+                static std::map<int64_t, uint64_t> census_last;
+                if (census_ticks && !(++calls & 1023)) {
+                    const uint64_t now = mach_absolute_time();
+                    if (!census_at) census_at = now;
+                    if (now - census_at >= census_ticks) {
+                        std::fprintf(stderr, "[el1] svc census (%.1f s):",
+                                     static_cast<double>(now - census_at) / census_ticks *
+                                         strtod(getenv("EL1_SVC_CENSUS"), nullptr));
+                        for (auto &[nr, count] : svc_census)
+                            if (count != census_last[nr])
+                                std::fprintf(stderr, " %lld:%llu", static_cast<long long>(nr),
+                                             static_cast<unsigned long long>(count - census_last[nr]));
+                        std::fputc('\n', stderr);
+                        census_last = svc_census;
+                        census_at = now;
+                    }
+                }
             }
-            static const int64_t trace_svc = [] {
+            // EL1_TRACE_SVC=nr[/every]: a backtrace of the call (each every'th).
+            static int64_t trace_svc = INT64_MIN;
+            static uint64_t trace_every = 1;
+            static const bool trace_parsed = [] {
                 const char *v = getenv("EL1_TRACE_SVC");
-                return v ? strtoll(v, nullptr, 10) : static_cast<int64_t>(INT64_MIN);
+                if (!v) return true;
+                char *end = nullptr;
+                trace_svc = strtoll(v, &end, 10);
+                if (end && *end == '/') trace_every = std::max<uint64_t>(1, strtoull(end + 1, nullptr, 10));
+                return true;
             }();
-            if (static_cast<int64_t>(f.x16) == trace_svc) {
+            (void)trace_parsed;
+            static std::atomic<uint64_t> trace_seen{};
+            if (static_cast<int64_t>(f.x16) == trace_svc && trace_seen++ % trace_every == 0) {
                 uint64_t bfp = 0, blr = 0;
                 hv_vcpu_get_reg(vcpu, HV_REG_FP, &bfp);
                 hv_vcpu_get_reg(vcpu, HV_REG_LR, &blr);
@@ -1716,7 +1878,7 @@ int enter(int (*fn)(void *), void *arg) {
                 dladdr(reinterpret_cast<void *>(blr), &li);
                 fprintf(stderr, "[el1]   lr=%#llx (%s)\n", static_cast<unsigned long long>(blr),
                         li.dli_sname ? li.dli_sname : "?");
-                for (int d = 0; d < 10 && bfp >= 0x1000 && !(bfp & 7); d++) {
+                for (int d = 0; d < 16 && bfp >= 0x1000 && !(bfp & 7); d++) {
                     const uint64_t nfp = (reinterpret_cast<const uint64_t *>(bfp))[0];
                     const uint64_t rlr = (reinterpret_cast<const uint64_t *>(bfp))[1];
                     Dl_info fi{};
@@ -1730,7 +1892,9 @@ int enter(int (*fn)(void *), void *arg) {
                     bfp = nfp;
                 }
             }
+            vcpu_samplers[vcpu_index].outside.store(2 | (static_cast<int64_t>(f.x16) << 8), std::memory_order_relaxed);
             el1_do_svc(&f);
+            vcpu_samplers[vcpu_index].outside.store(4, std::memory_order_relaxed);
             // The guest's own unmaps, and mappings made over memory: what left the process leaves the VM.
             if (static_cast<int64_t>(f.x16) == SYS_munmap && !f.carry)
                 forget_memory(reinterpret_cast<void *>(f.x[0]), f.x[1]);

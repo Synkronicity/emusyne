@@ -226,6 +226,8 @@ struct engine {
     bool exit_census{};
     static void note_exit(u64 pc);
     void print_exit_census() const;
+    // Each native block's code, its bytes and guest address, a line each.
+    void dump_native_map(const char *path);
     // What an empty aperture slot holds: the miss record's P.
     static void *miss_p();
     // A fault in the data window, from the host memory layer: linear and the direction (outside:

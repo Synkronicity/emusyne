@@ -2340,6 +2340,20 @@ void engine::note_exit(u64 pc) {
     exit_ring[(n >> 4) & (EXIT_RING - 1)].store(pc | 1, std::memory_order_relaxed);
 }
 
+void engine::dump_native_map(const char *path) {
+    FILE *f = std::fopen(path, "w");
+    if (!f) {
+        std::fprintf(stderr, "[ppc ci] could not write the native map %s\n", path);
+        return;
+    }
+    const std::lock_guard held(lock);
+    for (const auto &[code, nb] : by_code)
+        std::fprintf(f, "%llx %x %llx %x %u\n", static_cast<unsigned long long>(code), nb->code_bytes,
+                     static_cast<unsigned long long>(nb->ea), nb->physical, nb->n);
+    std::fclose(f);
+    std::fprintf(stderr, "[ppc ci] %zu native blocks mapped to %s\n", by_code.size(), path);
+}
+
 void engine::print_exit_census() const {
     std::unordered_map<u64, u64> by_pc;
     u64 total = 0;

@@ -33,6 +33,10 @@ struct host_service_handler {
     int (*invoke)(void *, void *) noexcept {};
 };
 bool set_host_service(host_service service, host_service_handler handler);
+// EL1_VCPU_SAMPLE=hz,dir: from on to off, every vCPU's PC and frame chain at exits forced hz times a
+// second (in the VM), or what its thread does outside it, written to dir as vcpuN.csv with
+// symbols.tsv (each address dladdr names) when sampling stops.
+void vcpu_sampling(bool on);
 int call_host_service(host_service service, void *request);
 unsigned stage1_va_bits();
 // ACTLR_EL1.EnTSO bit

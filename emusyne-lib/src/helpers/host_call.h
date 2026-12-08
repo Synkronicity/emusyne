@@ -8,3 +8,6 @@ inline void host_call(int (*fn)(void *), void *context) {
     if (g_host_call) g_host_call(fn, context);
     else fn(context);
 }
+// The host's per-vCPU sampler (el1::vcpu_sampling) where the runner has one: on with a machine's
+// profile, off as it ends.
+inline void (*g_vcpu_sampling)(bool on){};

@@ -613,6 +613,7 @@ i32 run_game(const run_config &input_config)
         fprintf(stderr, "[el1] dynamic timing is unavailable here; the Xbox keeps the fixed clock\n");
     }
 #endif
+    if (cfg.el1) g_vcpu_sampling = &el1::vcpu_sampling;
     if (cfg.el1 && !el1::set_host_service(el1::host_service::shot_png,
                                           {nullptr, sizeof(shot_png_request), &serve_shot_png}))
         fprintf(stderr, "[el1] could not install the shot service\n");
