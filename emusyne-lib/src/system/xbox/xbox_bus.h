@@ -433,7 +433,12 @@ struct core final : jsm_system {
         return true;
     }
     u64 frame_event_at{};
-    static constexpr u64 frame_cycles = timing_hz / 60;
+    // A frame is one field of the TV encoder's mode: 50 Hz for 625-line PAL, 60 for every other mode (NTSC's
+    // 59.94 taken as 60). The encoder's lines-a-field registers (84h, 86h bit 7) say which (encoder_written).
+    u32 frame_hz{60};
+    u64 frame_cycles{timing_hz / 60};
+    void set_frame_rate(u32 hz);
+    void encoder_written(u8 reg);
     stop_record stopped{};
     void fail(access_kind kind, u32 address, u32 value, u8 width);
     struct { physical_io_device chassis{}, display{}, audio{}, optical_drive{}, hard_disk{}, rtc{}; } pios;

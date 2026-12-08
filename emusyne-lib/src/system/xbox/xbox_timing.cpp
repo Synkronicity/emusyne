@@ -494,6 +494,20 @@ void core::dynamic_refresh_tsc() {
 
 static constexpr i64 host_vsync_offset_us = 1000;
 
+void core::set_frame_rate(u32 hz) {
+    frame_hz = hz;
+    frame_cycles = timing_hz / hz;
+    pios.display.display.fps = hz; // the frontend paces by it
+}
+
+void core::encoder_written(u8 reg) {
+    if (reg != 0x84 && reg != 0x86) return;
+    const auto &r = smbus.encoder.registers;
+    const u32 field = r[0x84] | static_cast<u32>(r[0x86] >> 7) << 8;
+    const u32 hz = field >= 280 && field <= 290 ? 50 : 60; // PAL's 288 active lines a field
+    if (hz != frame_hz) set_frame_rate(hz);
+}
+
 void core::dynamic_resume() {
     if (!dynamic.enabled || dynamic.live) return;
     if (!dynamic.host.ready()) {
@@ -512,15 +526,19 @@ void core::dynamic_resume() {
     clock.display_period = host_counter_paired ? host_vsync_period : nullptr;
     clock.display_offset = host_counter_offset + host_vsync_offset_us * static_cast<i64>(dynamic.host.counter_hz) / 1'000'000;
     const bool resumed = play_signaled.exchange(false, std::memory_order_acq_rel);
+    // The encoder's frame rate changed (set_frame_rate): the clock's frames follow from here.
+    const bool reframed = clock.anchored && clock.board_frame != frame_cycles;
     if (!clock.anchored) {
-        clock.configure(dynamic.host.counter_hz, timing_hz, timing_hz / 60, 60, 1);
+        clock.configure(dynamic.host.counter_hz, timing_hz, frame_cycles, frame_hz, 1);
         dynamic.pacer.nominal_hz = cpu_tick_hz;
         clock.anchor(counter, master_cycles);
         dynamic_refresh_tsc();
-    } else if (resumed) {
-        clock.anchor(counter, std::max(master_cycles, board_at(dynamic.suspend_counter)));
+    } else if (resumed || reframed) {
+        const u64 board = std::max(master_cycles, board_at(resumed ? dynamic.suspend_counter : counter));
+        if (reframed) clock.configure(dynamic.host.counter_hz, timing_hz, frame_cycles, frame_hz, 1);
+        clock.anchor(counter, board);
         dynamic_refresh_tsc();
-        dynamic.slips++;
+        if (resumed) dynamic.slips++;
         dynamic.pacer.frames = 0;
     }
     dynamic.live = true;

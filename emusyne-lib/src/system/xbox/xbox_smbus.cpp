@@ -127,7 +127,10 @@ void SMBUS::complete(u64 now) {
             if (request.command == encoder_field) value = (value & ~3u) | (bus->gpu.vblank_count() & 3);
             io.data = (io.data & 0xff00) | value;
         }
-        else encoder.registers[request.command] = request.data;
+        else {
+            encoder.registers[request.command] = request.data;
+            bus->encoder_written(request.command);
+        }
         io.pending = false;
         io.status = (io.status & ~8u) | 0x10;
         io.completed_at = now;

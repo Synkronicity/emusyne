@@ -1312,7 +1312,7 @@ xbox_perf_rates xbox_perf_between(const XBOX::core &xbox, const xbox_perf_counts
                      : -1.0;
     if (now.frames > last.frames) {
         const double frames = static_cast<double>(now.frames - last.frames);
-        r.sim_speed = frames * static_cast<double>(XBOX::core::frame_cycles) / static_cast<double>(XBOX::core::timing_hz) / seconds * 100.0;
+        r.sim_speed = frames * static_cast<double>(xbox.frame_cycles) / static_cast<double>(XBOX::core::timing_hz) / seconds * 100.0;
         const double run = static_cast<double>(now.run - last.run) / 1e6;
         const double waited = static_cast<double>(now.wait - last.wait) / 1e6;
         const double tick_ms = xbox.dynamic.host.counter_hz ? 1e3 / static_cast<double>(xbox.dynamic.host.counter_hz) : 0.0;
@@ -1406,7 +1406,7 @@ void imgui_emusyne_app::update_perf_line()
     // An emulated frame's length in real time. Speed: emulated time per real second, at a fixed clock;
     // under dynamic timing board time is the host's (always 100%), so what varies is the CPU's rate
     // against its 733 MHz (halts credited, as a real CPU spends them).
-    const double frame_ms = static_cast<double>(XBOX::core::frame_cycles) * 1e3 /
+    const double frame_ms = static_cast<double>(xbox.frame_cycles) * 1e3 /
                             static_cast<double>(XBOX::core::timing_hz);
     const bool dynamic = xbox.dynamic.enabled;
     const double speed = dynamic ? fsys->actual_guest_mhz / 7.33 : fsys->actual_fps * frame_ms / 10.0;
