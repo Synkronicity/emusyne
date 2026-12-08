@@ -1566,7 +1566,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         // live = the shared TB + (now > the timeline ? now / 64 - timeline / 64 : 0), never below
         // what this thread read last (tb_seen, stored). Plain loads: a timeline step between them
         // reads a step ahead or behind, as the C's acquire loads can.
-        if (live_time_base && free && live_tb.anchor && L.tb_seen && buffer::fits(8, L.tb_seen)) {
+        if (live_time_base && free && live_tb.anchor && L.tb_seen) {
             if (!room({rd})) return result::end_before;
             a.put(0xD53BE040u | T0); // mrs T0, cntvct_el0
             a.mov_imm(T1, reinterpret_cast<u64>(live_tb.anchor));
@@ -1588,10 +1588,12 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
             a.sub(T0, T0, T1);
             a.csel(T0, T0, ZR, HI);
             a.add(T0, T0, T2);
-            load_far(T1, CPU, L.tb_seen, 8);
+            // tb_seen lies past a scaled offset's reach (core::tb_seen ~103 KB in): its address formed.
+            add_const(T4, CPU, L.tb_seen);
+            a.ldr_off(T1, T4, 0, 8);
             a.cmp(T0, T1);
             a.csel(T0, T0, T1, HS);
-            a.str_off(T0, CPU, L.tb_seen, 8);
+            a.str_off(T0, T4, 0, 8);
             if (spr == 269) a.lsr_imm(W(rd), T0, 32);
             else a.mov(W(rd), T0);
             return result::done;
