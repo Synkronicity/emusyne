@@ -351,9 +351,18 @@ bool core::ide_decodes(u16 port) const {
     return (ide_pci.command & 1) && (ide_pci.channels & 2) && ((port >= 0x1f0 && port <= 0x1f7) || port == 0x3f6);
 }
 
+// A read of the MCPX's ACPI block (the PM timer among it) crosses the LPC bridge: about a microsecond, as on the
+// PC chipsets of its time (an estimate until it is measured on the console). It passes in every timing mode: a game
+// that times a short wait by reading the PM timer back to back counts on it (4x4 EVO 2 keeps whole units of 0.35
+// ticks of 3.375 MHz per read, and needs three ticks between reads).
+static constexpr u32 acpi_read_ns = 1000;
+
 u32 core::read_io(u16 port, u8 width) {
     const jsm::stall::scope timed("io read", port);
-    access_wait(io_access_ns(port, width, false));
+    if (pm_decodes(port, width)) {
+        if (dynamic.enabled) access_wait(acpi_read_ns);
+        else cpu.charge_bus_wait((u64{acpi_read_ns} * cpu_tick_hz + 999'999'999) / 1'000'000'000);
+    } else access_wait(io_access_ns(port, width, false));
     u32 value = 0xffffffff, aci_offset;
     diagnostics.access_trace(0x20000000 | port, 0, width, false, cpu.regs.EIP);
     if (port == 0x20 || port == 0x21 || port == 0xa0 || port == 0xa1 || port == 0x4d0 || port == 0x4d1) {
