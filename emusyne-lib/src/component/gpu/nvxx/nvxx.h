@@ -395,8 +395,9 @@ struct core {
     u64 guest_flips{}, scanout_starts{};
     // A frame shown without a flip: drawing moved onto the surface being scanned out (a copy present, as NASCAR
     // Heat 2002's races draw their AA downsample into the front buffer). Counted only when no flip came since
-    // the last move, so a frame that also flips counts once.
-    u64 front_presents{}, flips_at_front{};
+    // the last move, so a frame that also flips counts once, and at most once a vblank: F1 2001 moves on and off
+    // the front buffer many times a frame while it loads.
+    u64 front_presents{}, flips_at_front{}, front_present_vblank{~0ull};
     bool drawing_front{};
     void note_color_surface();
     u64 guest_frames() const { return guest_flips + front_presents; }

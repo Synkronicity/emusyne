@@ -760,7 +760,10 @@ void core::resolve_surface_addresses(graphics::surface_t &surface) {
 void core::note_color_surface() {
     const bool front = local_address(pgraph.context_dma[dma_color], pgraph.surface.color_offset) == pcrtc.start;
     if (front && !drawing_front) {
-        if (guest_flips == flips_at_front) ++front_presents;
+        if (guest_flips == flips_at_front && vblanks != front_present_vblank) {
+            ++front_presents;
+            front_present_vblank = vblanks;
+        }
         flips_at_front = guest_flips;
     }
     drawing_front = front;
