@@ -68,8 +68,6 @@ Boots to BASIC. Has Disc Drive support, and Mockingboard is coming soon. Honestl
 You can play some games! Kinda! Not a great core really.
 
 ## Commodore 64
-![C64 game](images/c64_1.png "C64 game")![C64 game](images/c64_2.png "C64 game")
-
 Boots the BIOS to BASIC, and you can do some BASIC stuff. I've managed to get a few games in .prg format to run. I've not implemented a lot of hardware yet.
 
 To run a .PRG, do file...load with it. Then after it boots to BASIC, click the "Load selected file" button in the "Core Options" window. Now type run then enter.
