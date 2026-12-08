@@ -306,6 +306,7 @@ void core::reset() {
         }
     }
     mmu_trace = test_env("XBOX360_MMU_TRACE") != nullptr;
+    irq_latency = test_env("XBOX360_IRQ_LATENCY") != nullptr;
     sata_trace = test_env("XBOX360_SATA_TRACE") != nullptr;
     audio_trace = test_env("XBOX360_AUDIO_TRACE") != nullptr;
     if (const char *n = test_env("XBOX360_AUDIO_EVENTS")) audio_events.assign(std::max(1, std::atoi(n)), audio_event{});
@@ -1441,6 +1442,15 @@ void core::take_external(PPC::core &c, bool slice_start) {
         std::fprintf(stderr, "[xbox360 mmu] thread %u: external interrupt (vector %02x) at %016llx, MSR %016llx, r1 %016llx\n",
                      c.regs.pir, iic.deliverable(c.regs.pir), static_cast<unsigned long long>(c.regs.pc),
                      static_cast<unsigned long long>(c.regs.msr), static_cast<unsigned long long>(c.regs.gpr[1]));
+    if (irq_latency && c.regs.pir < THREADS)
+        if (const u64 raised = irq_raised[c.regs.pir].exchange(0, std::memory_order_relaxed)) {
+            const double us = 1e6 * static_cast<double>(host_clock.counter() - std::min(host_clock.counter(), raised >> 1)) /
+                              static_cast<double>(host_clock.counter_hz);
+            static constexpr double edges[7] = {5, 10, 25, 50, 100, 250, 1000};
+            u32 b = 0;
+            while (b < 7 && us >= edges[b]) ++b;
+            irq_hist[(raised & 1) * 8 + b].fetch_add(1, std::memory_order_relaxed);
+        }
     c.take_external_interrupt();
 }
 
@@ -2556,6 +2566,7 @@ void core::profile_begin() {
     if (profile_thread.joinable()) return;
     if (g_vcpu_sampling) g_vcpu_sampling(true);
     for (auto &p : profile_samples) p = {};
+    for (u32 i = 0; i < 16; ++i) irq_hist_printed[i] = irq_hist[i].load(std::memory_order_relaxed);
     profile_capture_ticks = xenos_gpu.cp.capture_ticks.load(std::memory_order_relaxed);
     profile_capture_bytes = xenos_gpu.cp.capture_bytes.load(std::memory_order_relaxed);
     profile_write_wait = gpu_write_wait_ticks.load(std::memory_order_relaxed);
@@ -2663,6 +2674,16 @@ void core::profile_end() {
                 xenos_gpu.cp.renderer.times(xenos_gpu.cp.renderer.context, busy, jobs, queue_wait);
                 std::fprintf(stderr, "[xbox360 profile] the render worker: drawing %.0f ms a second, %.0f jobs a second; hand-overs waited for its queue %.0f ms a second\n",
                              (busy - profile_renderer[0]) / 1e6 / secs, (jobs - profile_renderer[1]) / secs, (queue_wait - profile_renderer[2]) / 1e6 / secs);
+            }
+            if (irq_latency) {
+                std::array<u64, 16> d{};
+                for (u32 i = 0; i < 16; ++i) d[i] = irq_hist[i].load(std::memory_order_relaxed) - irq_hist_printed[i], irq_hist_printed[i] += d[i];
+                for (u32 asleep = 0; asleep < 2; ++asleep)
+                    std::fprintf(stderr, "[xbox360 profile] interrupts taken (%s when raised) a second, under 5/10/25/50/100/250/1000 us, more: "
+                                         "%.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f\n",
+                                 asleep ? "asleep" : "awake", d[8 * asleep] / secs, d[8 * asleep + 1] / secs, d[8 * asleep + 2] / secs,
+                                 d[8 * asleep + 3] / secs, d[8 * asleep + 4] / secs, d[8 * asleep + 5] / secs, d[8 * asleep + 6] / secs,
+                                 d[8 * asleep + 7] / secs);
             }
             std::fprintf(stderr, "[xbox360 profile] translation changes a second: %.0f TLB entries page by page, %.0f new generations\n",
                          (precise_tlb_changes - profile_tlb_precise) / secs, (mapping_changes - profile_generations) / secs);
@@ -2954,15 +2975,18 @@ void core::scan_out() {
         }
     }
     const u32 out_w = display.cur_output_width, out_h = display.cur_output_height;
-    static const bool no_picture = test_env("XBOX360_NO_SCAN_OUT") != nullptr; // a test: no picture drawn
+    if (shown) {
+        xenos_gpu.cp.front_address.store(s.address & 0x1ffff000u, std::memory_order_relaxed);
+        if (s.address != perf_scan_address) {
+            perf_scan_address = s.address;
+            perf_flips.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    // A test: no picture drawn (the frame counts above kept).
+    static const bool no_picture = test_env("XBOX360_NO_SCAN_OUT") != nullptr;
     if (no_picture) return;
     for (u32 y = 0; y < out_h; ++y) std::fill_n(out + static_cast<size_t>(y) * MAX_PICTURE_WIDTH, out_w, 0xff000000u);
     if (!shown) return;
-    xenos_gpu.cp.front_address.store(s.address & 0x1ffff000u, std::memory_order_relaxed);
-    if (s.address != perf_scan_address) {
-        perf_scan_address = s.address;
-        perf_flips.fetch_add(1, std::memory_order_relaxed);
-    }
     if ((s.control & 3) != 2) {
         report_unmodelled("xbox360 Xenos GPU", "the scan-out's surface depth (D1GRPH_CONTROL bits 0-1) not 32 bits: not drawn", s.control);
         return;

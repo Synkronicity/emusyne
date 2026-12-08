@@ -97,8 +97,11 @@ struct render_command {
     bool index_32{};
     u32 index_endian{};
     // A resolve: the rectangle of the render target it copies (whole pixels), and the destination's
-    // memory as it was (memory[0]), which the renderer writes the rectangle into.
+    // memory as it was (memory[0]), which the renderer writes the rectangle into. Its extent in
+    // bytes from memory[0]'s address: memory[0]'s bytes hold it as it was, or are left out (empty)
+    // where the rectangle covers every texel of it (nothing of the old surface is kept).
     u32 rect_x{}, rect_y{}, rect_w{}, rect_h{};
+    u32 dest_extent{};
     // A resolve's copy (copy command 3 makes none), and its clears of the rectangle afterwards:
     // colour (RB_COLOR_CLEAR, the target's own bits) and depth and stencil (RB_DEPTH_CLEAR, D24S8:
     // depth in bits 8-31, stencil in 0-7), as Xenia's resolve clears write them.

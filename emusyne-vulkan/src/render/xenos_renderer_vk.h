@@ -2,7 +2,9 @@
 
 #ifdef JSM_VULKAN
 #include <array>
+#include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <map>
 #include <tuple>
 #include <memory>
@@ -80,7 +82,11 @@ private:
     std::map<std::pair<VkBufferUsageFlags, VkDeviceSize>, std::vector<buffer>> buffer_pool;
     std::map<std::tuple<u32, u32, VkFormat, VkSampleCountFlagBits, VkImageUsageFlags>, std::vector<image>> image_pool;
     size_t pooled_bytes{};
-    static constexpr size_t POOL_LIMIT = size_t{256} << 20;
+    // XBOX360_POOL_MB=n: the bound (256 MB by default).
+    const size_t pool_limit = [] {
+        const char *mb = std::getenv("XBOX360_POOL_MB");
+        return size_t{mb ? std::max<unsigned long>(16, std::strtoul(mb, nullptr, 10)) : 256} << 20;
+    }();
     void drain_pools();
     // Past the bound the longest pooled go first (they had filled it with sizes no job asked for
     // again, and every buffer freed after was destroyed: ~13% of this thread at a menu).
@@ -100,6 +106,10 @@ private:
         // Where it sits in EDRAM: its key in `targets`, its base (in tiles), pitch and MSAA mode.
         u64 key{};
         u32 base{}, pitch{}, msaa{};
+        // Its last edram_sync's rectangle, every tile of it its own then, and edram_generation at
+        // that time: while no tile has changed hands since, a rectangle within it is its own still.
+        u64 synced_at{};
+        i32 synced_x0{}, synced_y0{}, synced_x1{}, synced_y1{};
     };
     // What a batch made for itself, released once it is done.
     struct batch_resources {
@@ -248,7 +258,7 @@ private:
     // its destination as captured, the rectangle written into it at retirement).
     struct readback {
         buffer data;
-        std::vector<u8> dest;
+        u32 extent{}; // the destination's extent from address (render_command::dest_extent)
         u32 address{}, info{}, pitch{}, rect_x{}, rect_y{}, rect_w{}, rect_h{};
         bool traced{}, is_float{};
         // A depth resolve: `data` the depth aspect (the host's depth format), `stencil` a byte a
@@ -309,6 +319,8 @@ private:
     // copied in from the targets that wrote them last (edram_sync), and become its.
     static constexpr u32 EDRAM_TILES = 2048;
     std::array<u64, EDRAM_TILES> edram_owner{};
+    // Counts the syncs that moved any tile to another owner (target::synced_at).
+    u64 edram_generation = 1;
     // EDRAM copies by drawing (edram_sync's with many regions): the destination's regions drawn in one
     // pass, each pixel (each sample) from the source's (xenos_edram_copy.vert/.frag), not a copy a
     // region (Metal's ~5 us a region, ~45 us a multisampled depth target's).

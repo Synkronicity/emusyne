@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <cstddef>
 #include <cstdio>
 #include <deque>
@@ -46,6 +47,9 @@ struct core {
     cp_port port;
     // The register file PM4 writes (context state, shader and fetch constants), by dword index.
     std::array<u32, REG::REGISTER_COUNT> file{};
+    // The indexes written that report_unmodelled has been told of: its own lookup, a hash and a
+    // probe of its table at every write, was ~2% of the CP's thread.
+    std::bitset<REG::REGISTER_COUNT> written_reported;
     // The host renderer (xenos_draw.h), filled by its attach. With none, draws are reported, not drawn.
     renderer_port renderer;
     // For a frontend's metrics, read from its own thread: draws and resolves recorded, and the
@@ -154,6 +158,10 @@ private:
     // The renderer's textures as counted here (texture_index): what a draw need not copy.
     texture_index textures;
     u64 pending_job{};
+    // The newest job handed to the renderer, of any kind; and XBOX360_EAGER_FLUSH=n: a batch of n
+    // commands or more handed over at once where the renderer has finished that (else at 256).
+    u64 handed_job{};
+    bool eager_ready() const;
     bool jobs_unsettled{};
     // Waits for every job handed over (their stores in RAM): false with `why` where one failed.
     bool settle_pending(const char *reason, char *why, size_t why_size);

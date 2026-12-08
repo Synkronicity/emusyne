@@ -58,7 +58,7 @@ void core::reset() {
     bin_mask = bin_select = ~0ull;
     pending.clear();
     late_interrupts.clear();
-    pending_job = 0;
+    pending_job = handed_job = 0;
     jobs_unsettled = false;
     textures = {};
     batch_resolves = false;
@@ -117,6 +117,7 @@ bool core::flush_batch() {
     u64 f0, f1;
     asm volatile("mrs %0, cntvct_el0" : "=r"(f0));
     pending_job = renderer.flush(renderer.context, commands);
+    handed_job = std::max(handed_job, pending_job);
     asm volatile("mrs %0, cntvct_el0" : "=r"(f1));
     renderer_ticks.fetch_add(f1 - f0, std::memory_order_relaxed);
     renderer_calls[1].fetch_add(1, std::memory_order_relaxed);
@@ -210,6 +211,7 @@ bool core::ram_write(u32 address, u32 value, char *why, size_t why_size) {
             u64 w0, w1;
             asm volatile("mrs %0, cntvct_el0" : "=r"(w0));
             pending_job = renderer.write_later(renderer.context, at, gpu_swap(value, address));
+            handed_job = std::max(handed_job, pending_job);
             if (deferred_writes.size() < DEFERRED_LIMIT || deferred_writes.contains(at & ~3u)) deferred_writes[at & ~3u] = gpu_swap(value, address);
             else deferred_overflow = true; // too many to list: any poll waits
             asm volatile("mrs %0, cntvct_el0" : "=r"(w1));
@@ -282,7 +284,10 @@ bool core::write_register(u32 index, u32 value, char *why, size_t why_size) {
             return false;
     }
     file[index] = value;
-    report_unmodelled("xenos CP", "a register written by a packet: kept in the register file (by index)", index);
+    if (!written_reported[index]) {
+        written_reported[index] = true;
+        report_unmodelled("xenos CP", "a register written by a packet: kept in the register file (by index)", index);
+    }
     return true;
 }
 
@@ -1090,7 +1095,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
             return stopping();
     }
     if (recorded && c.what == render_command::kind::resolve) {
-        if (c.copy && !c.memory.empty()) last_resolve = {c.memory[0].address, static_cast<u32>(c.memory[0].bytes.size())};
+        if (c.copy && !c.memory.empty()) last_resolve = {c.memory[0].address, c.dest_extent};
         resolves_done.fetch_add(1, std::memory_order_relaxed);
         if ((c.reg(CTX::RB_COPY_DEST_BASE) & 0x1ffff000u) == front_address.load(std::memory_order_relaxed))
             front_resolves.fetch_add(1, std::memory_order_relaxed);
@@ -1226,7 +1231,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         const bool chained = c.chain;
         if (c.copy && !c.memory.empty()) {
             p.begin = c.memory[0].address;
-            p.end = p.begin + static_cast<u32>(c.memory[0].bytes.size());
+            p.end = p.begin + c.dest_extent;
             p.pitch = c.reg(CTX::RB_COPY_DEST_PITCH) & 0x3fff;
             p.height = (c.reg(CTX::RB_COPY_DEST_PITCH) >> 16) & 0x3fff;
             p.rect_x = c.rect_x;
@@ -1249,7 +1254,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         }();
         commands.push_back(std::move(c));
         batch_resolves = true;
-        if (++resolves_held >= per_batch || commands.size() >= 256) flush_batch();
+        if (++resolves_held >= per_batch || commands.size() >= 256 || eager_ready()) flush_batch();
         jobs_unsettled = true;
         if (p.end > p.begin) {
             // Its region: a new one, or, carried on (chain), the one every pending resolve it
@@ -1279,7 +1284,15 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     c.gpu_memory = c.chain = false;
     commands.push_back(std::move(c));
     if (resolve) return hand_over(true, why, why_size);
-    return commands.size() < 256 || hand_over(false, why, why_size);
+    return (commands.size() < 256 && !eager_ready()) || hand_over(false, why, why_size);
+}
+
+bool core::eager_ready() const {
+    static const u32 eager = [] {
+        const char *n = test_env("XBOX360_EAGER_FLUSH");
+        return n ? static_cast<u32>(std::strtoul(n, nullptr, 10)) : 0u;
+    }();
+    return eager && commands.size() >= eager && renderer.finished && renderer.finished(renderer.context, handed_job);
 }
 
 bool core::hand_over(bool settle, char *why, size_t why_size) {
@@ -1291,6 +1304,7 @@ bool core::hand_over(bool settle, char *why, size_t why_size) {
         job = pending_job;
     } else {
         job = renderer.flush(renderer.context, commands);
+        handed_job = std::max(handed_job, job);
         commands.clear();
     }
     if (!settle) return true;

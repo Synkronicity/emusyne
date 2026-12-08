@@ -3,6 +3,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <string>
 
 #include "helpers/report_unmodelled.h"
 #include "helpers/test_env.h"
@@ -71,6 +73,22 @@ bool copy_memory(const u8 *ram, u64 ram_size, u32 address, u32 bytes, render_com
         }
     index = static_cast<i32>(out.memory.size());
     note_read(address, bytes);
+    // XBOX360_COPY_CENSUS=1: the bytes captured, by what, printed each 1 GB.
+    static const bool census = test_env("XBOX360_COPY_CENSUS") != nullptr;
+    if (census) {
+        static std::map<std::string, std::pair<u64, u64>> by_what;
+        static u64 total = 0;
+        auto &[n, b] = by_what[what];
+        ++n;
+        b += bytes;
+        if ((total += bytes) >= (u64{1} << 30)) {
+            std::fprintf(stderr, "[xenos copy] the last GB:");
+            for (const auto &[w, v] : by_what) std::fprintf(stderr, " %s %llu (%.0f MB);", w.c_str(), static_cast<unsigned long long>(v.first), v.second / 1048576.0);
+            std::fprintf(stderr, "\n");
+            by_what.clear();
+            total = 0;
+        }
+    }
     out.memory.push_back({address, std::vector<u8>(ram + address, ram + address + bytes)});
     return true;
 }
@@ -130,23 +148,34 @@ bool index_range(const render_command &out, u32 &lo, u32 &hi) {
     const bool restart = (out.reg(CTX::PA_SU_SC_MODE_CNTL) >> 21) & 1;
     const u32 reset = out.reg(CTX::VGT_MULTI_PRIM_IB_RESET_INDX) & 0xffffff;
     u32 least = ~0u, most = 0;
-    for (u32 i = 0; i < count; ++i) {
-        u32 v = 0;
-        if (out.index_32) {
-            if (4 * size_t{i} + 4 > bytes.size()) break;
-            std::memcpy(&v, bytes.data() + 4 * i, 4);
-            v = swap(v, out.index_endian);
-        } else {
-            if (4 * size_t{i / 2} >= bytes.size()) break;
-            u32 w = 0;
-            std::memcpy(&w, bytes.data() + 4 * (i / 2), std::min<size_t>(4, bytes.size() - 4 * (i / 2)));
-            w = swap(w, out.index_endian);
-            v = (i & 1) ? w >> 16 : w & 0xffff;
-        }
+    const auto take = [&](u32 v) {
         v &= 0xffffff;
-        if (restart && v == reset) continue;
+        if (restart && v == reset) return;
         least = std::min(least, v);
         most = std::max(most, v);
+    };
+    // A word at a time (two 16-bit indices each); a variable-length copy an index had been most of
+    // the CP's vertex copy.
+    const u8 *p = bytes.data();
+    const size_t whole = bytes.size() / 4;
+    if (out.index_32) {
+        const size_t n = std::min<size_t>(count, whole);
+        for (size_t i = 0; i < n; ++i) {
+            u32 v;
+            std::memcpy(&v, p + 4 * i, 4);
+            take(swap(v, out.index_endian));
+        }
+    } else {
+        for (u32 i = 0; i < count; i += 2) {
+            const size_t at = 4 * size_t{i / 2};
+            if (at >= bytes.size()) break;
+            u32 w = 0;
+            if (i / 2 < whole) std::memcpy(&w, p + at, 4);
+            else std::memcpy(&w, p + at, bytes.size() - at);
+            w = swap(w, out.index_endian);
+            take(w & 0xffff);
+            if (i + 1 < count) take(w >> 16);
+        }
     }
     if (least > most) return false;
     lo = least + base;
@@ -283,6 +312,25 @@ bool copy_textures(const shader &s, u32 met, const u8 *ram, u64 ram_size, render
                 if (p.begin == address && p.picture && format == (p.is_float ? TF_32_FLOAT : TF_8_8_8_8) && dimension == 1 && !stacked && tiled &&
                     pitch == p.pitch && !p.rect_x && !p.rect_y && width == p.rect_w && height == p.rect_h && ((c[1] >> 6) & 3) == p.endian)
                     link = &p;
+            // XBOX360_LINK_CENSUS=1: each kind of texture read from a pending resolve that its
+            // picture does not stand for (decoded from the GPU copy, or settled), at its 1st, 100th
+            // and 10,000th time: its layout and the resolve's it overlaps.
+            static const bool link_census = test_env("XBOX360_LINK_CENSUS") != nullptr;
+            if (link_census && !link) {
+                static std::map<std::string, u64> seen;
+                const pending_surface *near = nullptr;
+                for (const auto &p : unsettled)
+                    if (u64{address} < p.end && u64{address} + bytes > p.begin) near = &p;
+                char key[320];
+                std::snprintf(key, sizeof key,
+                              "format %u dim %u%s %ux%u pitch %u%s endian %u offset %d; resolve %ux%u at (%u,%u) pitch %u endian %u picture %d float %d",
+                              format, dimension, stacked ? " stacked" : "", width, height, pitch, tiled ? " tiled" : "", (c[1] >> 6) & 3,
+                              near ? static_cast<i32>(address - near->begin) : 0, near ? near->rect_w : 0, near ? near->rect_h : 0,
+                              near ? near->rect_x : 0, near ? near->rect_y : 0, near ? near->pitch : 0, near ? near->endian : 0,
+                              near ? int(near->picture) : -1, near ? int(near->is_float) : -1);
+                const u64 n = ++seen[key];
+                if (n == 1 || n == 100 || n == 10000) std::fprintf(stderr, "[xenos link] %llu: %s\n", static_cast<unsigned long long>(n), key);
+            }
             if (!link && gpu_memory_on()) {
                 // Every pending resolve it overlaps kept in one of the renderer's GPU copies (one
                 // region), its bytes within the range that region's pending resolves span: decoded
@@ -691,8 +739,16 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
             return true;
         }
         i32 index = 0;
-        if (!copy_memory(ram, ram_size, out.reg(CTX::RB_COPY_DEST_BASE), dest_bytes, out, index, "a resolve's destination", why,
-                         why_size)) {
+        // A rectangle over every texel its extent holds (from the origin, the pitch wide, to the
+        // surface's last row or a band's end): the old bytes are all overwritten, none captured
+        // (these had been about half of all the CP copied at BioShock Infinite's title screen,
+        // ~1 GB a second).
+        out.dest_extent = dest_bytes;
+        const bool covers = !out.rect_x && !out.rect_y && out.rect_w >= pitch && out.rect_w <= aligned_pitch &&
+                            (out.rect_h >= height || !(out.rect_h & 31)) && u64{dest} + dest_bytes <= ram_size;
+        if (covers) out.memory.push_back({dest, {}});
+        else if (!copy_memory(ram, ram_size, out.reg(CTX::RB_COPY_DEST_BASE), dest_bytes, out, index, "a resolve's destination", why,
+                              why_size)) {
             const size_t used = std::strlen(why);
             std::snprintf(why + used, why_size - used, " (pitch %u, height %u, rectangle %u,%u %ux%u, info %08x)", pitch, height,
                           out.rect_x, out.rect_y, out.rect_w, out.rect_h, info);

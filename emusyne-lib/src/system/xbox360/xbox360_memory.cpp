@@ -815,6 +815,11 @@ void core::cpu_power_settle() {
 void core::interrupt_wakes(u32 targets) {
     for (u32 t = 0; t < THREADS; ++t) {
         if (!((targets >> t) & 1)) continue;
+        if (irq_latency) {
+            u64 none = 0;
+            irq_raised[t].compare_exchange_strong(none, host_clock.counter() << 1 | (free_bells[t].sleeping.load(std::memory_order_relaxed) ? 1 : 0),
+                                                  std::memory_order_relaxed);
+        }
         // Free running: a thread parked or between chunks takes it at once (its bell).
         if (free_running.load(std::memory_order_acquire)) free_wake(t);
         if (!threads[t].suspended) continue;

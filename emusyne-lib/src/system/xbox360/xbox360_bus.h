@@ -230,6 +230,13 @@ struct core final : jsm_system {
     // For XBOX360_LATE_IRQ: each thread's last ring (host counter << 1 | asleep then), when it last
     // went to sleep, and its WFI exits.
     std::array<std::atomic<u64>, THREADS> late_wake{}, late_slept{}, late_wfi{};
+    // XBOX360_IRQ_LATENCY=1: from an interrupt raised at a thread (interrupt_wakes: host counter <<
+    // 1 | asleep then) to the thread taking it, in buckets (under 5, 10, 25, 50, 100, 250, 1000 us,
+    // more), awake then asleep; printed with the profile.
+    bool irq_latency{};
+    std::array<std::atomic<u64>, THREADS> irq_raised{};
+    std::array<std::atomic<u64>, 16> irq_hist{};
+    std::array<u64, 16> irq_hist_printed{};
     void free_wake(u32 t);
     void free_stop();
     void free_collect();

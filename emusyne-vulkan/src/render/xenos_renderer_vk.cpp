@@ -345,8 +345,8 @@ bool xenos_renderer::make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bu
 }
 
 bool xenos_renderer::pool_room(size_t bytes) {
-    if (bytes > POOL_LIMIT / 4) return false;
-    while (pooled_bytes + bytes > POOL_LIMIT) {
+    if (bytes > pool_limit / 4) return false;
+    while (pooled_bytes + bytes > pool_limit) {
         // The pool whose first (longest pooled) entry is oldest gives it up.
         std::vector<buffer> *bs = nullptr;
         std::vector<image> *is = nullptr;
@@ -617,6 +617,7 @@ void xenos_renderer::teardown() {
     pictures.clear();
     texture_cache_bytes = 0;
     edram_owner.fill(0);
+    ++edram_generation;
     for (auto &[key, p] : pipelines) vkDestroyPipeline(device, p, nullptr);
     pipelines.clear();
     for (auto &[key, m] : modules) vkDestroyShaderModule(device, m, nullptr);
@@ -1021,6 +1022,11 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
     y0 = std::clamp(y0, 0, static_cast<i32>(t.height));
     y1 = std::clamp(y1, y0, static_cast<i32>(t.height));
     if (x1 <= x0 || y1 <= y0 || !per_row) return;
+    // Every tile its own already (no tile changed hands since it synced a rectangle holding this
+    // one): nothing to copy. Walking the tiles each draw had been ~9% of the render thread at
+    // BioShock Infinite's title screen (its shadow targets 8192 rows tall, 7,000 tiles a draw).
+    if (t.synced_at == edram_generation && x0 >= t.synced_x0 && y0 >= t.synced_y0 && x1 <= t.synced_x1 && y1 <= t.synced_y1) return;
+    bool moved = false;
     // The copies, by the target they come from; those from targets of another MSAA mode.
     std::map<u64, std::vector<VkImageCopy>> copies;
     std::set<u64> reinterpreted;
@@ -1029,8 +1035,10 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
         for (u32 tx = static_cast<u32>(x0) / tw; tx * tw < static_cast<u32>(x1) && tx < per_row; ++tx) {
             const u32 k = (t.base + ty * per_row + tx) % EDRAM_TILES;
             const u64 from = edram_owner[k];
+            if (from == t.key) continue;
             edram_owner[k] = t.key;
-            if (!from || from == t.key) continue;
+            moved = true;
+            if (!from) continue;
             if (overwritten && tx * tw >= static_cast<u32>(x0) && ty * th >= static_cast<u32>(y0) &&
                 std::min(tx * tw + tw, t.width) <= static_cast<u32>(x1) && std::min(ty * th + th, t.height) <= static_cast<u32>(y1))
                 continue;
@@ -1095,6 +1103,9 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
             }
             list.push_back(r);
         }
+    if (moved) ++edram_generation;
+    t.synced_at = edram_generation;
+    t.synced_x0 = x0, t.synced_y0 = y0, t.synced_x1 = x1, t.synced_y1 = y1;
     if (copies.empty()) return;
     // Rows of the same span joined where both continue the one above: a few rectangles, not a
     // region per tile (each region is a copy of its own on Metal).
@@ -1626,7 +1637,7 @@ u32 xenos_renderer::store_encoded(const readback &r, u8 *out, const u8 *check) {
     const u32 format = (r.info >> 7) & 0x3f;
     const u32 log2b = r.wide && format != 7 ? 3 : 2, texel = 1u << log2b, tile = 1024u << log2b;
     const u32 per_row = ((r.pitch + 31) & ~31u) >> 5;
-    const size_t limit = r.dest.size(), from = r.encoded_from, end = from + r.encoded.size;
+    const size_t limit = size_t{r.extent}, from = r.encoded_from, end = from + r.encoded.size;
     const u32 x_end = r.rect_x + r.rect_w, y_end = r.rect_y + r.rect_h;
     u32 differ = 0;
     if (!r.rect_w || !r.rect_h) return 0;
@@ -1668,7 +1679,7 @@ void xenos_renderer::retire(in_flight &slot) {
         // into RAM from that; XBOX360_VERIFY_ENCODE=1 also converts the pixels here as before, into
         // a copy, and compares the two.
         const bool encoded = r.encoded.handle != VK_NULL_HANDLE;
-        const bool in_ram = memory && memory->ram && u64{r.address} + r.dest.size() <= memory->ram_size;
+        const bool in_ram = memory && memory->ram && u64{r.address} + size_t{r.extent} <= memory->ram_size;
         if (encoded && !verify_encode) {
             if (in_ram) store_encoded(r, memory->ram + r.address, nullptr);
             else if (deferred_error.empty()) deferred_error = "xenos renderer: a resolve's store is outside RAM";
@@ -1677,7 +1688,7 @@ void xenos_renderer::retire(in_flight &slot) {
             free_buffer(r.encoded);
             continue;
         }
-        std::vector<u8> check(encoded ? r.dest.size() : 0);
+        std::vector<u8> check(encoded ? size_t{r.extent} : 0);
         u8 *const out = encoded ? check.data() : in_ram ? memory->ram + r.address : nullptr;
         vmaInvalidateAllocation(vk->allocator, r.data.allocation, 0, VK_WHOLE_SIZE);
         const bool swap_red_blue = (r.info >> 24) & 1;
@@ -1739,7 +1750,7 @@ void xenos_renderer::retire(in_flight &slot) {
                     for (u32 x = 0; x < r.rect_w; ++x) {
                         const u16 *p = halves + 4 * (size_t{y} * r.rect_w + x);
                         const size_t at = 4 * size_t{X::tiled_offset_2d(r.rect_x + x, r.rect_y + y, r.pitch, 2)};
-                        if (at + 4 > r.dest.size()) continue;
+                        if (at + 4 > size_t{r.extent}) continue;
                         const u32 word = swapped(unorm(p[0], 1023.0f) | unorm(p[1], 1023.0f) << 10 | unorm(p[2], 1023.0f) << 20 | unorm(p[3], 3.0f) << 30);
                         std::memcpy(base + at, &word, 4);
                     }
@@ -1748,19 +1759,19 @@ void xenos_renderer::retire(in_flight &slot) {
                 for (u32 x = 0; x < r.rect_w; ++x) {
                     const u16 *p = halves + 4 * (size_t{y} * r.rect_w + x);
                     const size_t at = 8 * size_t{X::tiled_offset_2d(r.rect_x + x, r.rect_y + y, r.pitch, 3)};
-                    if (at + 8 > r.dest.size()) continue;
+                    if (at + 8 > size_t{r.extent}) continue;
                     const u32 words[2] = {swapped(component(p[0]) | component(p[1]) << 16), swapped(component(p[2]) | component(p[3]) << 16)};
                     std::memcpy(base + at, words, 8);
                 }
-            if (!encoded) jsm::g_ram_write_log.note(memory->ram + r.address, r.dest.size());
+            if (!encoded) jsm::g_ram_write_log.note(memory->ram + r.address, size_t{r.extent});
         } else {
             // The rectangle's pixels straight into RAM at their tiled places; the destination's
-            // other bytes are left as RAM has them (r.dest, as captured, gives only the extent).
+            // other bytes are left as RAM has them.
             // Four 32-bit texels whose x is aligned to 4 lie together in the layout (bits 2-3 of
             // the offset are x's low two bits: xenos_tiling.h), so each such run takes one offset.
             // The swaps chosen once, outside the loop.
             u8 *const base = out;
-            const size_t limit = r.dest.size();
+            const size_t limit = size_t{r.extent};
             const auto store = [&](auto convert) {
                 for (u32 y = 0; y < r.rect_h; ++y) {
                     const u32 gy = r.rect_y + y;
@@ -1790,7 +1801,7 @@ void xenos_renderer::retire(in_flight &slot) {
             if (swap_red_blue) by_mode([](u32 v) { return (v & 0xff00ff00u) | ((v & 0xffu) << 16) | ((v >> 16) & 0xffu); });
             else by_mode([](u32 v) { return v; });
             // A store from this host thread, which the layer's protection does not see: noted.
-            if (!encoded) jsm::g_ram_write_log.note(memory->ram + r.address, r.dest.size());
+            if (!encoded) jsm::g_ram_write_log.note(memory->ram + r.address, size_t{r.extent});
         }
         if (encoded) {
             if (in_ram) {
@@ -2114,7 +2125,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         bound.images.fill({dummy_sampler, dummy_texture.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
         const auto &c = commands[n];
         if (c.what == X::render_command::kind::resolve && c.copy && c.gpu_memory && !c.memory.empty()) {
-            const auto [lo, hi] = place_resolve(walked, c.memory[0].address, static_cast<u32>(c.memory[0].bytes.size()), c.chain, walked_joined);
+            const auto [lo, hi] = place_resolve(walked, c.memory[0].address, c.dest_extent, c.chain, walked_joined);
             walked[static_cast<u32>(lo)] = {static_cast<u32>(hi - lo), ++walked_writes, n};
         }
         if (c.what != X::render_command::kind::draw) {
@@ -2441,6 +2452,15 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         u32 encoded_from{};
     };
     std::vector<pending_resolve> resolves;
+    // The resolves' encoded tiles to read back, copied at the batch's end in one transfer (each had
+    // been its own, between the resolve's compute pass and the next render pass; Metal changes
+    // encoder for each). A later resolve over the same tiles in the batch may have written them by
+    // then: retire stores each rectangle in order, the last one's texels last, as before.
+    struct readback_copy {
+        VkBuffer from, to;
+        VkBufferCopy region;
+    };
+    std::vector<readback_copy> readback_copies;
     VkFramebuffer current = VK_NULL_HANDLE;
     // The open draw pass's targets, size and colour formats.
     colors current_ts{};
@@ -2486,7 +2506,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
     // or carried on from the pending resolves' before it: render_command::chain), as retire writes
     // it into RAM. After its readback's copy, which it reads.
     const auto encode_resolve = [&](const X::render_command &c, pending_resolve &r, bool depth) -> bool {
-        const u32 dest = c.memory[0].address, need = static_cast<u32>(c.memory[0].bytes.size());
+        const u32 dest = c.memory[0].address, need = c.dest_extent;
         std::vector<std::pair<u32, gpu_memory>> joined;
         const auto [lo, hi] = place_resolve(memories, dest, need, c.chain, joined);
         const u32 base = static_cast<u32>(lo), size = static_cast<u32>(hi - lo);
@@ -2502,9 +2522,12 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 for (auto &[b, old] : joined) memories[b] = std::move(old);
                 return false;
             }
-            // (The capture and the joined copies together cover the union: each overlaps it.)
-            std::memcpy(static_cast<u8 *>(m.bytes.mapped) + (dest - base), c.memory[0].bytes.data(), need);
-            vmaFlushAllocation(vk->allocator, m.bytes.allocation, 0, VK_WHOLE_SIZE);
+            // (The capture and the joined copies together cover the union: each overlaps it.) None
+            // captured where the rectangle covers it all.
+            if (c.memory[0].bytes.size() == need) {
+                std::memcpy(static_cast<u8 *>(m.bytes.mapped) + (dest - base), c.memory[0].bytes.data(), need);
+                vmaFlushAllocation(vk->allocator, m.bytes.allocation, 0, VK_WHOLE_SIZE);
+            }
             if (c.chain && !joined.empty())
                 memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -2559,9 +2582,14 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             const u32 lo = ((c.rect_x >> 5) + (c.rect_y >> 5) * per_row) * tile;
             const u32 hi = std::min(need, (((c.rect_x + c.rect_w - 1) >> 5) + ((c.rect_y + c.rect_h - 1) >> 5) * per_row + 1) * tile);
             if (c.rect_w && c.rect_h && hi > lo && make_buffer(hi - lo, VK_BUFFER_USAGE_TRANSFER_DST_BIT, r.encoded)) {
-                memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
                 const VkBufferCopy region{dest - base + lo, 0, hi - lo};
-                vkCmdCopyBuffer(cb, memories[base].bytes.handle, r.encoded.handle, 1, &region);
+                if (verify_encode) {
+                    // Compared with the CPU's conversion of this resolve's own pixels: read now.
+                    memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+                    vkCmdCopyBuffer(cb, memories[base].bytes.handle, r.encoded.handle, 1, &region);
+                } else {
+                    readback_copies.push_back({memories[base].bytes.handle, r.encoded.handle, region});
+                }
                 r.encoded_from = lo;
             }
         }
@@ -3176,6 +3204,13 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         phase(PHASE_OTHER);
         ++times.pass_ends[4];
     }
+    if (!readback_copies.empty()) {
+        phase(PHASE_READBACK);
+        memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        for (const auto &copy : readback_copies) vkCmdCopyBuffer(cb, copy.from, copy.to, 1, &copy.region);
+        phase(PHASE_OTHER);
+    }
     if (phase_pool) {
         // The last interval's, then the batch's end at the stamp after the phases'.
         phase_notes.push_back(phase_now);
@@ -3221,7 +3256,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         auto &c = commands[r.command];
         readback b;
         b.data = r.readback;
-        b.dest = std::move(c.memory[0].bytes);
+        b.extent = c.dest_extent;
         b.address = c.memory[0].address;
         b.info = c.reg(CTX::RB_COPY_DEST_INFO);
         b.pitch = c.reg(CTX::RB_COPY_DEST_PITCH) & 0x3fff;
