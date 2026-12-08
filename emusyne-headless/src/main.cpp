@@ -31,6 +31,7 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1);
 i32 run_save_tool(i32 argc, char **argv);
 #endif
 i32 run_x360_tu_tool(i32 argc, char **argv);
+i32 run_xbox_content_tool(i32 argc, char **argv);
 
 int main(int argc, char **argv)
 {
@@ -97,6 +98,18 @@ int main(int argc, char **argv)
         return 2;
     }
 #if EMUSYNE_HAS_CORE(xbox)
+    if (argc > 2 && !strncmp(argv[1], "--xbox-content-", 15)) {
+        const i32 status = run_xbox_content_tool(argc, argv);
+        if (status >= 0) return status;
+        std::fprintf(stderr, "usage: %s --xbox-content-meta ContentMeta.xbx [X.qcow2] | --xbox-content-list X.qcow2 | "
+                             "--xbox-content-library LIBRARY | --xbox-content-add LIBRARY FOLDER [GAME NAME] | "
+                             "--xbox-content-keep X.qcow2 TDATA/TITLE/$c/OFFER LIBRARY [GAME NAME] | "
+                             "--xbox-content-sync X.qcow2 LIBRARY; an Xbox game's downloadable content and updates "
+                             "(TDATA\\TITLE\\$c\\OFFER, $u), signed for the console whose EEPROM is in X.qcow2.nvram; "
+                             "--xbox-content-sync writes the disk\n",
+                     argv[0]);
+        return 2;
+    }
     if (argc > 2 && (!strncmp(argv[1], "--fatx-", 7) || !strncmp(argv[1], "--saves-", 8) ||
                      !strcmp(argv[1], "--nvram-hdd-key"))) {
         const i32 status = run_save_tool(argc, argv);

@@ -106,6 +106,7 @@ add_executable(emusyne-headless
         src/render_inspect.cpp
         src/save_tools.cpp
         src/x360_tu_tools.cpp
+        src/xbox_content_tools.cpp
         src/xenos_replay.cpp)
 emusyne_linux_dist_check(emusyne-headless)
 

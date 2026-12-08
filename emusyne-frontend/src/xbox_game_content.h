@@ -54,6 +54,12 @@ struct wanted {
 [[nodiscard]] bool sync_all(fatx::volume &e, const xbox_saves::key16 &hdd_key, const std::string &root,
                             std::vector<std::string> &done, std::string &error);
 
+// Before an Xbox starts: every title the library holds brought in line on the disk (a .qcow2) while nothing
+// holds it, signed for the console whose EEPROM is beside it (<disk>.nvram). A library with no Xbox content
+// leaves the disk unopened. (xbox_game_content_disk.cpp: the frontend's, with the Xbox core's EEPROM code.)
+[[nodiscard]] bool sync_disk(const std::string &disk_path, const std::string &root, std::vector<std::string> &done,
+                             std::string &error);
+
 // A content or update folder from elsewhere copied into its game's folder (made, named "<title> [<id>]",
 // when the library has none of the game yet). `title_name` names a new one; empty: the title ID alone.
 [[nodiscard]] bool add_folder(const std::string &root, const std::string &folder, const std::string &title_name,

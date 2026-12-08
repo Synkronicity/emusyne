@@ -30,6 +30,7 @@ add_library(emusyne-frontend STATIC
         src/xbox360_game_content.h
         src/xbox_game_content.cpp  # the Xbox's: content and update folders, signed for a console on its E:
         src/xbox_game_content.h
+        src/xbox_game_content_disk.cpp  # a disk file brought in line, with its console's key
         src/xbox_save_files.h
         src/xbox_save_console.cpp  # the console a disk's saves are signed on and the titles' keys (the Xbox core's EEPROM and certificate code)
         src/xbox_auto_scale.h

@@ -5,6 +5,7 @@
 #endif
 #include "helpers/test_env.h"
 #include "xbox360_game_content.h"
+#include "xbox_game_content.h"
 #include "stb_image_write.h"
 
 namespace headless {
@@ -422,6 +423,27 @@ i32 run_game(const run_config &input_config)
                 need.size() == 1 ? "" : "s");
         }
     }
+
+#if EMUSYNE_HAS_CORE(xbox)
+    // The game content library onto the Xbox's disk before the machine opens it (xbox_game_content).
+    if (cfg.kind == jsm::systems::XBOX && !cfg.game_content.empty()) {
+        std::string disk;
+        for (const auto &[slot, path] : cfg.resource_values)
+            if (slot == "hard_disk") disk = path;
+        if (disk.empty() && cfg.rom_path.ends_with(".qcow2")) disk = cfg.rom_path;
+        std::vector<std::string> done;
+        std::string error;
+        if (cfg.session_disk) {
+            printf("[game content] not brought onto the disk: --session-disk keeps it as it is\n");
+        } else if (!xbox_game_content::sync_disk(disk, cfg.game_content, done, error)) {
+            printf("[game content] the disk could not be brought in line: %s\n", error.c_str());
+            return 1;
+        } else {
+            for (const std::string &line : done) printf("[game content] %s\n", line.c_str());
+            if (done.empty()) printf("[game content] the disk already holds the library's content (or it has none)\n");
+        }
+    }
+#endif
 
     std::vector<std::unique_ptr<multi_file_set>> resource_backings;
     for (const auto &binding : cfg.resource_values) {
