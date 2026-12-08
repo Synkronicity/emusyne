@@ -27,6 +27,7 @@
 #include "bios_service.h"
 #include "emu_thread.h" // GUI multithread: run advance_time on a worker; GUI thread keeps all Vulkan
 #include "console_ui.h"
+#include "xbox_content_page.h"
 #include "xbox_saves_page.h"
 #include "xbox360_title_updates_page.h"
 #include "bug_report.h"
@@ -783,6 +784,10 @@ struct imgui_emusyne_app {
     int xbox360_updates_power{-1};
     void render_xbox_saves_page(xbox_saves_page &page);
     xbox_saves_page xbox_saves;
+    // Its Game Content tab (xbox_content_page): the library's content and updates and what the disk holds.
+    void render_xbox_content_tab();
+    xbox_content_page xbox_content;
+    bool xbox_content_listed{}; // read since the window opened or the Xbox powered on or off
     bool show_xbox_saves{};
     bool xbox_saves_was_showing{};
     int xbox_saves_power{-1}; // the machine's power state when the list was read

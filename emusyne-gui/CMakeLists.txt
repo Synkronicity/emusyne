@@ -88,6 +88,8 @@ target_sources(
         src/xbox_render_inspector.cpp
         src/x360_render_inspector.cpp
         src/xbox_saves_page.cpp
+        src/xbox_content_page.cpp
+        src/xbox_content_page.h
         src/xbox360_title_updates_page.cpp
         src/xbox360_title_updates_page.h
         src/xbox_saves_page.h

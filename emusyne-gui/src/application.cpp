@@ -10729,7 +10729,9 @@ void imgui_emusyne_app::render_main_menu_bar()
             ImGui::MenuItem("Configuration", nullptr, show_machine_configuration, has_sys))
             show_machine_configuration = !show_machine_configuration;
 #if EMUSYNE_HAS_CORE(xbox)
-        if (which == jsm::systems::XBOX && ImGui::MenuItem("Xbox Saves", nullptr, show_xbox_saves))
+        // With no machine, on the Xbox's screens too: saves and content are seen to before a game starts.
+        if ((has_sys ? which == jsm::systems::XBOX : console.shows_system(jsm::systems::XBOX)) &&
+            ImGui::MenuItem("Xbox Saves", nullptr, show_xbox_saves))
             show_xbox_saves = !show_xbox_saves;
 #endif
 #if EMUSYNE_HAS_CORE(xbox360)
@@ -15891,6 +15893,13 @@ void imgui_emusyne_app::do_play()
         }
 #if EMUSYNE_HAS_CORE(xbox360)
         if (which == jsm::systems::XBOX360) sync_xbox360_game_content();
+#endif
+#if EMUSYNE_HAS_CORE(xbox)
+        // The game content library's content and updates onto the Xbox's disk, signed for its console.
+        if (which == jsm::systems::XBOX) {
+            xbox_content.sync_at_start(*this, xbox_saves);
+            xbox_content_listed = false;
+        }
 #endif
         session_error error;
         if (!fsys->machine->devices->power_on(error)) {

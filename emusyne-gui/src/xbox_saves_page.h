@@ -80,6 +80,9 @@ struct xbox_saves_page {
     my_texture *save_icon(imgui_emusyne_app &app, const xbox_saves::title_info &title, const xbox_saves::save_info &save);
     static std::vector<std::string> xemu_folders();
 
+    // The Game Content tab reaches the disk as the saves do.
+    friend struct xbox_content_page;
+
 private:
     // The disk opened for the saves code, or null with blocked or message set.
     std::unique_ptr<xbox_save_files::opened_disk> open(imgui_emusyne_app &app, bool writable,
