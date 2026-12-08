@@ -247,6 +247,12 @@ void core::reset() {
         threads[0].stop("no firmware: nand.bin, fuses.bin and key_1bl.bin are needed");
         return;
     }
+    // The one kernel this core supports: another stops here, said (a 1888 flash had hung at frame 0).
+    if (kernel_build != SUPPORTED_KERNEL) {
+        threads[0].stop("the console's flash boots kernel 2.0.%u.0; only 2.0.%u.0 is supported: choose a firmware folder "
+                        "holding a %u console's flash (nand.bin)", kernel_build, SUPPORTED_KERNEL, SUPPORTED_KERNEL);
+        return;
+    }
     // The options' settings into the flash at the first power-on; a reboot keeps the flash's own (the
     // console may have changed them, and the host's time zone query, localtime_r, faults inside
     // the EL1 host's run loop).

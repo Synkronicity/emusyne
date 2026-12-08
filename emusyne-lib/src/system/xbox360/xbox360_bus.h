@@ -440,6 +440,10 @@ struct core final : jsm_system {
     bool fuse_access(u64 physical, u32 size, bool writing, u64 &value);
     std::array<u8, 16> key_1bl{};
     bool firmware_ready{};
+    // The kernel the flash boots (flash_kernel_build): the one this core supports is 2.0.17559.0;
+    // a flash of another stops at power-on, said, rather than hanging somewhere in its boot.
+    static constexpr u32 SUPPORTED_KERNEL = 17559;
+    u32 kernel_build{};
     SOC::core soc{};
     PCI::core pci{};
     // The devices behind the BARs CB's script sets.

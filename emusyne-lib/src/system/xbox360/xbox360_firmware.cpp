@@ -77,6 +77,24 @@ void page_ecc_set(u8 *page) {
     spare[15] = static_cast<u8>(value >> 18);
 }
 
+// The kernel a flash boots: its newest update loader's build (CF, which with CG patches the base
+// kernel up to its version), else its base kernel's (CE). A bootloader's header: its name ("CB" to
+// "CG"), build, QFE and flags (u16 each), entry and size (u32 each), big-endian, 16-byte aligned;
+// the loaders and the update's slots lie in the flash's first 2 MB (a 17559 console's CF at 0x6C000;
+// a 1888 one has no CF).
+static u32 flash_kernel_build(const std::vector<u8> &flash) {
+    u32 base = 0, update = 0;
+    for (size_t at = 0; at + 16 <= flash.size() && at < (2u << 20); at += 16) {
+        const u16 name = be16(&flash[at]);
+        if (name != 0x4345 && name != 0x4346) continue; // "CE", "CF"
+        const u32 build = be16(&flash[at + 2]), entry = be32(&flash[at + 8]), size = be32(&flash[at + 12]);
+        if (size < 0x100 || size > 0x200000 || entry >= size || (entry & 3) || build < 1000 || build > 30000) continue;
+        u32 &kept = name == 0x4346 ? update : base;
+        kept = std::max(kept, build);
+    }
+    return update ? update : base;
+}
+
 // A dump with its spare bytes (0x210 a page, the first page's check matching) or the logical bytes
 // alone. Remapped bad blocks are read in file order.
 bool core::load_firmware(std::span<const u8> nand_file, std::span<const u8> fuse_file, std::span<const u8> key) {
@@ -117,6 +135,7 @@ bool core::load_firmware(std::span<const u8> nand_file, std::span<const u8> fuse
     if (!physical.empty()) physical.resize(logical.size() / 0x200 * 0x210, 0xff);
     nand = std::move(logical);
     nand_physical = std::move(physical);
+    kernel_build = flash_kernel_build(nand);
     for (u32 n = 0; n < FUSE_LINES; ++n) fuses[n] = be64(fuse_file.data() + n * 8);
     std::copy(key.begin(), key.end(), key_1bl.begin());
     firmware_ready = true;

@@ -424,6 +424,18 @@ bool resolve_headless_construction(run_config &cfg)
     }
     cfg.construction_request = request;
     cfg.has_construction_request = true;
+    // No --bios: the firmware library's folder for this machine (~/Documents/emu/bios/<id>, as the
+    // GUI's settings lay them out; else ~/Documents/<id>, the GUI's own default), where it exists.
+    if (cfg.bios_dir.empty() && request.mode->firmware) {
+        const char *home = std::getenv("HOME");
+        const std::string id(request.mode->firmware->directory_id);
+        for (const char *under : {"/Documents/emu/bios/", "/Documents/"})
+            if (home && std::filesystem::is_directory(std::string(home) + under + id)) {
+                cfg.bios_dir = std::string(home) + under + id;
+                printf("firmware from %s (the library's; --bios picks another)\n", cfg.bios_dir.c_str());
+                break;
+            }
+    }
     printf("machine %.*s schema %u config=%016llx construction=%016llx\n",
            static_cast<i32>(request.mode->id.value.size()), request.mode->id.value.data(),
            request.configuration.schema_version,
