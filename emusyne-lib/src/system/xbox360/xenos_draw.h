@@ -54,7 +54,9 @@ struct memory_copy {
 };
 
 struct render_command {
-    enum class kind : u8 { draw, resolve } what{};
+    // zpd: an occlusion query's write (EVENT_WRITE_ZPD), where the renderer counts samples
+    // (renderer_port::counts_samples); it draws nothing.
+    enum class kind : u8 { draw, resolve, zpd } what{};
     std::shared_ptr<const shader> vs, ps;
     // The registers at the command: the context (0x2000-0x23FF), the float constants
     // (0x4000-0x47FF: the vertex shader's 0-255, the pixel shader's 256-511) and the fetch
@@ -147,6 +149,13 @@ struct render_command {
     // is read back for RAM until the CP asks (renderer_port::release_kept).
     bool keep{};
     u64 serial{}, retired_seen{};
+    // A draw inside an occlusion query (core::zpd_open): the renderer counts the samples that pass
+    // its depth and stencil tests into the running count the next query write writes.
+    bool count{};
+    // A query write (kind::zpd): its block's RAM offset, the GPU's endian swap for it (the block
+    // address's low bits), and samples added to the running count before it, for draws since the
+    // last write that the renderer did not count (every query they are in ends visible).
+    u32 zpd_at{}, zpd_endian{}, zpd_extra{};
 };
 
 // A resolve handed to the renderer and not waited for (real time): the bytes its store will write,
@@ -231,6 +240,9 @@ struct renderer_port {
     // (after every job handed over before) and let go; [*out_begin, *out_end) the span they covered
     // (empty: none). Waited for.
     bool (*release_kept)(void *context, u32 begin, u32 end, u32 *out_begin, u32 *out_end, char *why, size_t why_size){};
+    // The renderer counts occlusion queries' samples (render_command::count, kind::zpd): it writes
+    // each query block's running counts once the draws before it are done. Else the CP writes them.
+    bool counts_samples{};
 };
 
 // Records the draw or resolve the register file describes (RB_MODECONTROL). `recorded` false where

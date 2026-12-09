@@ -815,6 +815,7 @@ void xenos_renderer::teardown() {
         if (slot.cb) vkFreeCommandBuffers(device, vk->cmd_pool, 1, &slot.cb);
         if (slot.pool) vkDestroyDescriptorPool(device, slot.pool, nullptr);
         if (slot.queries) vkDestroyQueryPool(device, slot.queries, nullptr);
+        if (slot.samples) vkDestroyQueryPool(device, slot.samples, nullptr);
         slot = {};
     }
     next_slot = 0;
@@ -1608,10 +1609,10 @@ VkFramebuffer xenos_renderer::framebuffer_for(const colors &color, const target 
     return framebuffers[key] = f;
 }
 
-VkShaderModule xenos_renderer::shader_module(const X::shader &s, u32 interpolators, u32 param_gen, std::string &error) {
-    const u64 key = mix(s.hash, interpolators | param_gen << 8);
+VkShaderModule xenos_renderer::shader_module(const X::shader &s, u32 interpolators, u32 param_gen, bool depth_export, std::string &error) {
+    const u64 key = mix(s.hash, interpolators | param_gen << 8 | u32{depth_export} << 16);
     if (const auto found = modules.find(key); found != modules.end()) return found->second;
-    const auto &generator = !s.pixel ? *vertex_generator : s.program.exports_depth ? *depth_pixel_generator : *pixel_generator;
+    const auto &generator = !s.pixel ? *vertex_generator : s.program.exports_depth && depth_export ? *depth_pixel_generator : *pixel_generator;
     const std::vector<u32> code = generator.module(s.program, interpolators, param_gen);
     VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     mi.codeSize = code.size() * 4;
@@ -1666,6 +1667,20 @@ xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32
     // The inspector's wireframe: triangles over more than six vertices as their edges (a screen's
     // quad or triangle, post-processing's, stays whole).
     r.wire = wireframe && (r.prim == 4 || r.prim == 5 || r.prim == 6 || r.prim == 13) && (c.initiator >> 16) > 6;
+    // The pixel shader's depth export, where SQ_PROGRAM_CNTL's PS_EXPORT_MODE (bits 27-30, Xenia's
+    // name) turns it on: one shader can be drawn both ways. BioShock Infinite builds its half-size
+    // depth for occlusion queries with a shader that exports the scene's depth (mode 3) and draws
+    // its query boxes with the same shader, mode 0: with its export on there, each box took the
+    // depth under it, failed the test and its query counted none. Bit 0 taken as the switch
+    // (inferred: its modes 2, 4 and 6 come with shaders that export no depth, 3 with one that does).
+    const u32 export_mode = (c.reg(CTX::SQ_PROGRAM_CNTL) >> 27) & 0xf;
+    r.depth_export = c.ps->program.exports_depth && (export_mode & 1) ? 1u : 0u;
+    if (c.ps->program.exports_depth && !(export_mode & 1))
+        report_unmodelled("xenos renderer", "a pixel shader's depth export off (SQ_PROGRAM_CNTL PS_EXPORT_MODE bit 0 clear): the rasterised depth, by mode", export_mode);
+    if ((export_mode & 1) && !c.ps->program.exports_depth)
+        report_unmodelled("xenos renderer", "SQ_PROGRAM_CNTL PS_EXPORT_MODE bit 0 with a pixel shader that exports no depth: ignored, by mode", export_mode);
+    if (export_mode & ~1u)
+        report_unmodelled("xenos renderer", "SQ_PROGRAM_CNTL PS_EXPORT_MODE bits 1-3: not modelled, by mode", export_mode);
     return r;
 }
 
@@ -1678,8 +1693,8 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
     if (const VkPipeline p = pack_take(key)) return pipelines[key] = p;
     // Built here, the draw waiting: a stall the pack spares the next run.
     const auto start = std::chrono::steady_clock::now();
-    const VkShaderModule vs = shader_module(*c.vs, 0, xenos_shader_generator::NO_PARAM_GEN, error),
-                         ps = vs ? shader_module(*c.ps, interpolators, param_gen, error) : VK_NULL_HANDLE;
+    const VkShaderModule vs = shader_module(*c.vs, 0, xenos_shader_generator::NO_PARAM_GEN, false, error),
+                         ps = vs ? shader_module(*c.ps, interpolators, param_gen, r.depth_export != 0, error) : VK_NULL_HANDLE;
     if (!ps) return VK_NULL_HANDLE;
     formats color{};
     for (u32 i = 0; i < 4; ++i) color[i] = static_cast<VkFormat>(r.color[i]);
@@ -2353,6 +2368,7 @@ void xenos_renderer::retire(in_flight &slot) {
     vkWaitForFences(device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
     vkResetFences(device, 1, &slot.fence);
     if (!slot.dumps.empty()) write_dumps(slot);
+    if (!slot.zpd.empty()) settle_samples(slot);
     const auto t1 = job_times::clock::now();
     for (auto &r : slot.readbacks) {
         // Where the GPU encoded the destination (encode_resolve), the rectangle's bytes are copied
@@ -2648,6 +2664,51 @@ void xenos_renderer::write_now(u32 at, u32 stored) {
     jsm::g_ram_write_log.note(memory->ram + at, 4);
 }
 
+void xenos_renderer::settle_samples(in_flight &slot) {
+    u32 queries = 0;
+    for (const auto &s : slot.zpd)
+        if (!s.write) queries = std::max(queries, s.query + 1);
+    std::vector<u64> samples(queries);
+    if (queries && vkGetQueryPoolResults(device, slot.samples, 0, queries, queries * sizeof(u64), samples.data(), sizeof(u64),
+                                         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS) {
+        report_unmodelled("xenos renderer", "an occlusion query's results could not be read: its draws counted 1,000 samples each (visible)");
+        std::fill(samples.begin(), samples.end(), 1000);
+    }
+    // The GPU's endian swap of a word for the block (the CP's gpu_swap).
+    const auto swapped = [](u32 v, u32 mode) {
+        switch (mode & 3) {
+            case 1: return ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
+            case 2: return std::byteswap(v);
+            case 3: return (v << 16) | (v >> 16);
+            default: return v;
+        }
+    };
+    // XBOX360_ZPD_COUNTS=n: the first n blocks written (-1 all), with the samples since the one before.
+    static long shown = std::getenv("XBOX360_ZPD_COUNTS") ? std::atol(std::getenv("XBOX360_ZPD_COUNTS")) : 0;
+    static u64 last_written = 0;
+    for (const auto &s : slot.zpd) {
+        if (!s.write) {
+            zpass_count += samples[s.query];
+            continue;
+        }
+        zpass_count += s.extra;
+        constexpr u32 MARKER = 0xfffffeedu; // Direct3D's "not yet written", as the CPU reads it
+        if (std::byteswap(swapped(static_cast<u32>(zpass_count), s.endian)) == MARKER) ++zpass_count;
+        if (s.query == ~0u) continue; // a draw past the pool's queries (its 1,000 added)
+        const u32 v = static_cast<u32>(zpass_count);
+        if (shown) {
+            if (shown > 0) --shown;
+            std::fprintf(stderr, "[xenos zpd] block %08x: %llu samples since the last block (running %u)%s\n", s.at,
+                         static_cast<unsigned long long>(zpass_count - last_written), v, s.extra ? ", some draws not counted" : "");
+        }
+        last_written = zpass_count;
+        // Total and Z pass (the A words; B, Z fail and stencil fail 0).
+        const u32 words[8] = {v, 0, 0, 0, v, 0, 0, 0};
+        for (u32 n = 0; n < 8; ++n) write_now(s.at + 4 * n, swapped(words[n], s.endian));
+    }
+    slot.zpd.clear();
+}
+
 void xenos_renderer::write_after(u32 at, u32 stored) {
     if (completed >= submissions && later_writes.empty()) {
         write_now(at, stored);
@@ -2722,6 +2783,28 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         deferred_error.clear();
         return false;
     }
+    // Occlusion query writes (kind::zpd) taken out of the batch, each with the number of commands
+    // before it; the draws counted (render_command::count).
+    struct zpd_write {
+        size_t before{};
+        u32 at{}, endian{}, extra{};
+    };
+    std::vector<zpd_write> zpd_writes;
+    u32 counted = 0;
+    {
+        size_t kept = 0;
+        for (size_t n = 0; n < commands.size(); ++n) {
+            auto &c = commands[n];
+            if (c.what == X::render_command::kind::zpd) {
+                zpd_writes.push_back({kept, c.zpd_at, c.zpd_endian, c.zpd_extra});
+                continue;
+            }
+            if (c.count) ++counted;
+            if (kept != n) commands[kept] = std::move(c);
+            ++kept;
+        }
+        commands.resize(kept);
+    }
     const auto t0 = job_times::clock::now();
     if (commands.size() > MAX_COMMANDS) {
         error = "xenos renderer: a batch of more commands than a batch holds";
@@ -2788,6 +2871,27 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
     vkBeginCommandBuffer(slot.cb, &bi);
     VkCommandBuffer cb = slot.cb;
     recording_makeup.fill(0);
+    // The batch's occlusion queries: a pool as large as it needs (the slot's batch before it retired).
+    slot.zpd.clear();
+    if (counted > slot.samples_capacity) {
+        if (slot.samples) vkDestroyQueryPool(device, slot.samples, nullptr);
+        slot.samples = VK_NULL_HANDLE;
+        VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qi.queryType = VK_QUERY_TYPE_OCCLUSION;
+        qi.queryCount = std::max({counted, slot.samples_capacity * 2, 64u});
+        slot.samples_capacity = vkCreateQueryPool(device, &qi, nullptr, &slot.samples) == VK_SUCCESS ? qi.queryCount : 0;
+        if (!slot.samples_capacity) report_unmodelled("xenos renderer", "an occlusion query pool could not be made: the batch's queries end visible");
+    }
+    if (counted && slot.samples) vkCmdResetQueryPool(cb, slot.samples, 0, std::min(counted, slot.samples_capacity));
+    u32 next_query = 0;
+    size_t next_write = 0;
+    // The query writes before command n (all of them past the last), in order with its query.
+    const auto writes_before = [&](size_t n) {
+        for (; next_write < zpd_writes.size() && zpd_writes[next_write].before <= n; ++next_write) {
+            const zpd_write &w = zpd_writes[next_write];
+            slot.zpd.push_back({true, 0, w.at, w.endian, w.extra});
+        }
+    };
     if (times.on && !slot.queries) {
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
@@ -3462,6 +3566,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             }
         } stamp{cb, queries, static_cast<u32>(n) + 2};
         const auto &c = commands[n];
+        writes_before(n);
         // The textures whose copies the resolve before made final (or the batch's start), outside
         // any pass (none is open after a resolve).
         if (!decodes[n].empty()) {
@@ -3985,6 +4090,27 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         const VkRect2D scissor{{x0, y0}, {static_cast<u32>(x1 - x0), static_cast<u32>(y1 - y0)}};
         vkCmdSetScissor(cb, 0, 1, &scissor);
         const u32 count = c.initiator >> 16;
+        // Inside an occlusion query (render_command::count): its samples that pass the depth and
+        // stencil tests counted (settle_samples), the query ended once it is drawn.
+        struct query_end {
+            VkCommandBuffer cb;
+            VkQueryPool pool;
+            u32 index;
+            bool on;
+            ~query_end() {
+                if (on) vkCmdEndQuery(cb, pool, index);
+            }
+        } counting{cb, slot.samples, next_query, false};
+        if (c.count && slot.samples) {
+            if (next_query < slot.samples_capacity) {
+                vkCmdBeginQuery(cb, slot.samples, next_query, vk->occlusion_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+                slot.zpd.push_back({false, next_query, 0, 0, 0});
+                counting.on = true;
+                ++next_query;
+            } else {
+                slot.zpd.push_back({true, ~0u, 0, 0, 1000}); // past the pool: 1,000 more (visible)
+            }
+        }
         // A quad list (13, Xenia's kQuadList) is drawn as two triangles a quad, 0 1 2 and 0 2 3, by
         // indices made here (the capture took whole quads only).
         const bool quads = (c.initiator & 0x3f) == 13;
@@ -4040,6 +4166,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         phase(PHASE_OTHER);
         ++times.pass_ends[4];
     }
+    writes_before(~size_t{0});
     if (!readback_copies.empty()) {
         phase(PHASE_READBACK);
         memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,

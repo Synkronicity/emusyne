@@ -47,6 +47,7 @@ bool xenos_host_renderer::attach(X::core &core, void (*host_call)(int (*fn)(void
     cp->renderer.present = &present_hook;
     cp->renderer.take_picture = &take_picture_hook;
     cp->renderer.release_kept = &release_kept_hook;
+    cp->renderer.counts_samples = true;
     {
         std::lock_guard guard(display_lock);
         displays = {};

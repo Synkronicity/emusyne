@@ -147,10 +147,11 @@ private:
     using colors = std::array<target *, 4>;
     // The framebuffer of those colour targets and the depth target, its extent the least of theirs.
     VkFramebuffer framebuffer_for(const colors &color, const target &depth, VkExtent2D &extent, std::string &error);
-    // A shader's module: interpolators and the generated parameters' register (a pixel shader's).
-    VkShaderModule shader_module(const XBOX360::XENOS::shader &s, u32 interpolators, u32 param_gen, std::string &error);
-    static u64 module_key(u64 shader_hash, u32 interpolators, u32 param_gen) {
-        return (shader_hash ^ (interpolators | param_gen << 8)) * 0x100000001b3ull;
+    // A shader's module: interpolators and the generated parameters' register (a pixel shader's), and
+    // whether its depth export is on (recipe::depth_export).
+    VkShaderModule shader_module(const XBOX360::XENOS::shader &s, u32 interpolators, u32 param_gen, bool depth_export, std::string &error);
+    static u64 module_key(u64 shader_hash, u32 interpolators, u32 param_gen, bool depth_export) {
+        return (shader_hash ^ (interpolators | param_gen << 8 | u32{depth_export} << 16)) * 0x100000001b3ull;
     }
     // What makes a draw's pipeline, on any device: its shaders by their hashes (load_shader's), the
     // pixel shader's module's parameters, and the state the pipeline bakes in. A shader pack keeps
@@ -158,7 +159,11 @@ private:
     struct recipe {
         u64 vs{}, ps{};
         u32 interpolators{}, param_gen{};
-        u32 prim{}, mode{}, mask{}, depth{}, msaa{}, restart{}, wire{}, unused{};
+        u32 prim{}, mode{}, mask{}, depth{}, msaa{}, restart{}, wire{};
+        // The pixel shader writes the depth it exports: it has a depth export and the draw's
+        // SQ_PROGRAM_CNTL PS_EXPORT_MODE (bits 27-30) has bit 0 set (recipe_of). 0 in packs made before
+        // 2026-12-09 (the field was unused): their depth-exporting draws are made again.
+        u32 depth_export{};
         std::array<u32, 4> blend{}, color{}; // RB_BLENDCONTROL0-3; each colour attachment's VkFormat
         [[nodiscard]] u64 key() const;
     };
@@ -367,7 +372,21 @@ private:
         std::vector<phase_note> phases;
         // Run once it is done, at its retirement (a composed picture's publication).
         std::vector<std::function<void()>> on_retire;
+        // Occlusion queries (render_command::count, kind::zpd): the batch's pool and its size, and
+        // in order each counted draw's query and each query block to write (settle_samples).
+        VkQueryPool samples{};
+        u32 samples_capacity{};
+        struct zpd_step {
+            bool write{}; // a query block written (else a draw's samples added)
+            u32 query{}, at{}, endian{}, extra{};
+        };
+        std::vector<zpd_step> zpd;
     };
+    // A batch's occlusion queries into the running count, and its query blocks written with it, in
+    // the order the CP gave them, as the GPU's counter and its EVENT_WRITE_ZPD (at retirement).
+    void settle_samples(in_flight &slot);
+    // The samples counted in every batch so far (the GPU's running Z pass count).
+    u64 zpass_count{};
     template <typename F>
     void dump_targets(VkCommandBuffer cb, in_flight &slot, u32 draw, target *colour, target *zt, F &&end_pass);
     void write_dumps(in_flight &slot);

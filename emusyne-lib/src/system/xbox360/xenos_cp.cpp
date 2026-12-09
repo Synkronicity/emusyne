@@ -73,6 +73,8 @@ void core::reset() {
     jobs_unsettled = false;
     textures = {};
     batch_resolves = false;
+    zpd_count = zpd_draws = 0;
+    zpd_open = zpd_missed = zpd_unhanded = false;
     resolve_trace = test_env("XBOX360_RESOLVE_TRACE") != nullptr;
     keep_resolves = !(test_env("XBOX360_RESOLVE_READBACK") && test_env("XBOX360_RESOLVE_READBACK")[0] == '1');
     keep_paused = false;
@@ -139,6 +141,7 @@ bool core::flush_batch() {
     renderer_call_ticks[1].fetch_add(f1 - f0, std::memory_order_relaxed);
     commands.clear();
     batch_resolves = false;
+    zpd_unhanded = false;
     resolves_held = 0;
     return true;
 }
@@ -257,8 +260,8 @@ bool core::settle_pending(const char *reason, char *why, size_t why_size) {
     if (!jobs_unsettled) return true;
     deferred_writes.clear();
     deferred_overflow = false;
-    // The resolves still being recorded go first.
-    if (batch_resolves) flush_batch();
+    // The resolves and query writes still being recorded go first.
+    if (batch_resolves || zpd_unhanded) flush_batch();
     if (draw_trace && tracing.load(std::memory_order_relaxed)) std::fprintf(stderr, "[xenos cp] waits for the renderer: %s\n", reason);
     jobs_unsettled = false;
     // (Resolves kept on the GPU stay pending: their bytes go into RAM only when something else
@@ -310,8 +313,8 @@ bool core::ram_write(u32 address, u32 value, char *why, size_t why_size, bool no
         if (async_resolves.load(std::memory_order_relaxed) && renderer.write_later) {
             if (draw_trace && tracing.load(std::memory_order_relaxed))
                 std::fprintf(stderr, "[xenos cp] memory write %08x = %08x (after the renderer)\n", address, value);
-            // After the batch being recorded, whose resolves come before it.
-            if (batch_resolves) flush_batch();
+            // After the batch being recorded, whose resolves and query writes come before it.
+            if (batch_resolves || zpd_unhanded) flush_batch();
             u64 w0, w1;
             asm volatile("mrs %0, cntvct_el0" : "=r"(w0));
             pending_job = renderer.write_later(renderer.context, at, gpu_swap(value, address));
@@ -647,6 +650,9 @@ bool core::run(char *why, size_t why_size) {
         }
         rptr = s.at;
     }
+    // Query writes go to the renderer now, not with the next full batch: the CPU may be waiting
+    // for them with nothing more on the ring.
+    if (zpd_unhanded) flush_batch();
     write_back_rptr();
     return true;
 }
@@ -939,17 +945,23 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             // marks an end block's pass counts 0xFFFFFEED first and waits for the GPU's to replace
             // them; Dishonored's own query pool (its 17559 title: marked whole at 0x82742CDC, read
             // at 0x82742B18) marks every block and takes each query's end from the next query's
-            // begin, adding the pass words A and B over the blocks of each. No samples are counted
-            // here: each event adds SAMPLES drawn and passed, none failed, so every query ends
-            // visible. A fixed SAMPLES in each marked block (to 2026-12-09) made every one of
-            // Dishonored's queries end at none passed: whatever the camera did not stand in went
-            // undrawn after its first frame (the boat ride's two men among them).
+            // begin, adding the pass words A and B over the blocks of each. A fixed SAMPLES in each
+            // marked block (to 2026-12-09) made every one of Dishonored's queries end at none
+            // passed: whatever the camera did not stand in went undrawn after its first frame (the
+            // boat ride's two men among them).
+            // Counted by the renderer where it can (renderer_port::counts_samples): the draws after
+            // each write (core::zpd_open) in host occlusion queries, the block written when the
+            // draws before it are done, as the GPU's own. Else (and with XBOX360_ZPD_SAMPLES) each
+            // event adds SAMPLES drawn and passed, none failed: every query ends visible.
             u32 initiator = 0;
             if (count != 1 || !word(initiator)) {
                 if (count != 1) std::snprintf(why, why_size, "Xenos CP: EVENT_WRITE_ZPD of %u words, not 1", count);
                 return false;
             }
-            report_unmodelled("xenos CP", "EVENT_WRITE_ZPD: occlusion queries not counted: the running counts written, 1000 samples more drawn and passed at each event, none failed (every query visible)");
+            static const bool fixed = test_env("XBOX360_ZPD_SAMPLES") != nullptr;
+            const bool counted = renderer.counts_samples && renderer.flush && !fixed;
+            if (!counted)
+                report_unmodelled("xenos CP", "EVENT_WRITE_ZPD: occlusion queries not counted: the running counts written, 1000 samples more drawn and passed at each event, none failed (every query visible)");
             u32 block = 0;
             if (!read_register(0x2325, block, why, why_size)) return false;
             if (block) {
@@ -971,7 +983,25 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                         if (!ram_read(block + 4 * n, v, why, why_size)) return false;
                         std::fprintf(stderr, " %08x", v);
                     }
-                    std::fprintf(stderr, " (count before %08x)\n", zpd_count);
+                    if (counted) std::fprintf(stderr, " (%u draws counted since the last%s)\n", zpd_draws, zpd_missed ? ", some not" : "");
+                    else std::fprintf(stderr, " (count before %08x)\n", zpd_count);
+                }
+                if (counted) {
+                    // Total and Z pass the samples the renderer counted (none fail, the stencil's
+                    // nor Z's: not counted), written at the draws' retirement (render_command::zpd_at).
+                    u32 at = 0;
+                    if (!physical(block, at, why, why_size)) return false;
+                    render_command z;
+                    z.what = render_command::kind::zpd;
+                    z.zpd_at = at;
+                    z.zpd_endian = block & 3;
+                    z.zpd_extra = zpd_missed ? SAMPLES : 0;
+                    commands.push_back(std::move(z));
+                    zpd_open = zpd_unhanded = jobs_unsettled = true;
+                    zpd_missed = false;
+                    zpd_draws = 0;
+                    if (commands.size() >= 256 && !hand_over(false, why, why_size)) return false;
+                    return write_register(REG::VGT_EVENT_INITIATOR, initiator & 0x3f, why, why_size);
                 }
                 // XBOX360_ZPD_SAMPLES=n (a bisecting aid): n samples each event, not 1000.
                 static const u32 step = test_env("XBOX360_ZPD_SAMPLES") ? static_cast<u32>(std::strtoul(test_env("XBOX360_ZPD_SAMPLES"), nullptr, 0)) : SAMPLES;
@@ -1519,6 +1549,19 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                 return stopping();
         }
     }
+    // Inside an occlusion query (zpd_open): a draw counted, up to ZPD_DRAWS since the query's write.
+    // A draw that tests and writes nothing is not recorded: its samples (all pass) are not counted.
+    if (renderer.counts_samples && !(recorded && c.what == render_command::kind::resolve) && ((file[CTX::RB_MODECONTROL] & 7) == 4 || (file[CTX::RB_MODECONTROL] & 7) == 5)) {
+        if (recorded && zpd_open && zpd_draws < ZPD_DRAWS) {
+            c.count = true;
+            ++zpd_draws;
+        } else {
+            if (zpd_open && !recorded)
+                report_unmodelled("xenos CP", "a draw that tests and writes nothing inside an occlusion query: not drawn, its samples not counted (the query ends visible)");
+            if (zpd_open && recorded) zpd_open = false; // past ZPD_DRAWS: the query ends visible
+            zpd_missed = true;
+        }
+    }
     if (recorded && c.what == render_command::kind::resolve) {
         if (c.copy && !c.memory.empty()) last_resolve = {c.memory[0].address, c.dest_extent};
         resolves_done.fetch_add(1, std::memory_order_relaxed);
@@ -1725,7 +1768,7 @@ bool core::hand_over(bool settle, char *why, size_t why_size) {
     // A batch holding resolves (XBOX360_RESOLVE_BATCH) goes as flush_batch hands it: its job is
     // the one the next wait waits for.
     u64 job;
-    if (batch_resolves) {
+    if (batch_resolves || zpd_unhanded) {
         flush_batch();
         job = pending_job;
     } else {

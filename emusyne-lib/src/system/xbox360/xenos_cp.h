@@ -174,8 +174,15 @@ public:
     // cannot serve, a memory export, the CP's own write or poll. Kept past XBOX360_KEEP_MB (256 by
     // default) all go into RAM. While a dump runs none are kept (keep_paused).
     bool keep_resolves{};
-    // The GPU's running sample counts that EVENT_WRITE_ZPD writes (xenos_cp.cpp): total and Z pass, the same.
+    // The GPU's running sample counts that EVENT_WRITE_ZPD writes (xenos_cp.cpp), where the renderer
+    // does not count them: total and Z pass, the same.
     u32 zpd_count{};
+    // Where it does (renderer_port::counts_samples): the draws after a query write are counted
+    // (render_command::count) until the next, up to ZPD_DRAWS of them; `zpd_missed`: a draw since
+    // the last write went uncounted; `zpd_unhanded`: a write among the commands not handed over.
+    static constexpr u32 ZPD_DRAWS = 64;
+    bool zpd_open{}, zpd_missed{}, zpd_unhanded{};
+    u32 zpd_draws{};
     bool keep_paused{};
     u64 keep_budget{};
     bool keep_over_budget{};

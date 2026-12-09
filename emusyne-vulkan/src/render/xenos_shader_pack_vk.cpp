@@ -160,15 +160,15 @@ struct xenos_renderer::shader_pack {
     bool report{};
 
     void run(const xenos_renderer &renderer, size_t which);
-    VkShaderModule module_for(const xenos_renderer &renderer, u64 hash, u32 interpolators, u32 param_gen);
+    VkShaderModule module_for(const xenos_renderer &renderer, u64 hash, u32 interpolators, u32 param_gen, bool depth_export);
     // The file's bytes, or nothing while it is unchanged; under the lock.
     std::vector<u8> contents();
     void save(VkDevice device, VkPipelineCache worker_cache, u64 stamp, bool caches_too);
 };
 
 VkShaderModule xenos_renderer::shader_pack::module_for(const xenos_renderer &renderer, u64 hash, u32 interpolators,
-                                                       u32 param_gen) {
-    const u64 key = module_key(hash, interpolators, param_gen);
+                                                       u32 param_gen, bool depth_export) {
+    const u64 key = module_key(hash, interpolators, param_gen, depth_export);
     packed_shader shader;
     {
         const std::lock_guard held(lock);
@@ -183,7 +183,7 @@ VkShaderModule xenos_renderer::shader_pack::module_for(const xenos_renderer &ren
     const std::shared_ptr<X::shader> s = X::parse_shader(shader.pixel, std::move(shader.words));
     if (!s->parsed || s->hash != hash) return VK_NULL_HANDLE;
     const auto &generator = !s->pixel                     ? *renderer.vertex_generator
-                            : s->program.exports_depth ? *renderer.depth_pixel_generator
+                            : s->program.exports_depth && depth_export ? *renderer.depth_pixel_generator
                                                        : *renderer.pixel_generator;
     const std::vector<u32> code = generator.module(s->program, interpolators, param_gen);
     VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -228,8 +228,8 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             building.insert(j.key);
         }
         const auto start = clock_type::now();
-        const VkShaderModule vs = module_for(renderer, j.r.vs, 0, xenos_shader_generator::NO_PARAM_GEN),
-                             ps = vs ? module_for(renderer, j.r.ps, j.r.interpolators, j.r.param_gen) : VK_NULL_HANDLE;
+        const VkShaderModule vs = module_for(renderer, j.r.vs, 0, xenos_shader_generator::NO_PARAM_GEN, false),
+                             ps = vs ? module_for(renderer, j.r.ps, j.r.interpolators, j.r.param_gen, j.r.depth_export != 0) : VK_NULL_HANDLE;
         const VkPipeline p = ps ? renderer.make_pipeline(j.r, vs, ps, j.pass, j.unblended, caches[which]) : VK_NULL_HANDLE;
         const auto end = clock_type::now();
         const std::lock_guard held(lock);
