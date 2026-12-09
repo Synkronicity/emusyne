@@ -190,6 +190,8 @@ struct front {
     // it: its four words element 0 first, each word host-endian (a quadword load rev32'd).
     MIR_reg_t vrv[128]{};
     u64 vdirty[2]{}, vwritten[2]{};
+    // The device access being emitted's specialization (io_spec, free running).
+    io_spec cur_spec{};
     bool uses_vec{};
     MIR_insn_t entry_at{};
     guard page = G_EVENT;
@@ -570,9 +572,138 @@ front::result front::emit_io(u32 op, u32 index) {
     static const bool no_call = std::getenv("XBOX360_JIT_NO_IO_CALL") != nullptr;
     access_desc k;
     if (no_call || !L.io_access || !describe_access(op, k)) return result::end_before;
-    const u32 rd = f_rd(op), ra = f_ra(op);
+    const u32 rd = f_rd(op), ra = f_ra(op), rb = f_rb(op);
+    // A specialized access (io_spec, free running; the direct tier's): its address against the one
+    // it was specialized at; where they match, the register's word in host memory read (acquire)
+    // or, a task priority, written (release), with no call. Elsewhere, and where a task priority's
+    // write lets a pending interrupt through, the machine's path below. (Acquire and release are a
+    // full fence after the load and before the store here; the atomic updates CAS loops.)
+    const io_spec spec = cur_spec;
+    const auto offset_of = [&](const void *p) { return p ? static_cast<i64>(static_cast<const u8 *>(p) - static_cast<const u8 *>(spec.word)) : -1; };
+    const i64 off_check = offset_of(spec.check), off_tally = offset_of(spec.tally);
+    const bool iic_ok = (spec.kind == io_spec::READ || (off_check >= 0 && off_check < 4096 && off_check % 8 == 0)) &&
+                        (!spec.tally || (off_tally >= 0 && off_tally < 4096 && off_tally % 4 == 0)) &&
+                        ((spec.kind != io_spec::ACK && spec.kind != io_spec::EOI) || spec.tally);
+    const bool shape_ok = spec.kind == io_spec::READ ? !k.store
+                          : spec.kind == io_spec::ACK ? !k.store && !k.rev && !k.sign && k.size == 8
+                                                      : k.store && !k.rev && k.size == 8;
+    // XBOX360_JIT_MIR_SPEC=mask: only these kinds (bit 1 READ, 2 PRIORITY, 4 ACK, 8 EOI) take the
+    // fast path (to bisect); default all.
+    static const u32 spec_kinds = [] {
+        const char *v = std::getenv("XBOX360_JIT_MIR_SPEC");
+        return v ? static_cast<u32>(std::strtoul(v, nullptr, 0)) : 0xfu;
+    }();
+    const bool kind_on = spec.kind != io_spec::NONE && (spec_kinds >> (spec.kind - 1) & 1);
+    const bool fast = free && kind_on && shape_ok && iic_ok && (spec.count == 1 || std::has_single_bit(spec.ea_stride));
+    MIR_label_t spec_done{};
+    if (fast) {
+        spec_done = label();
+        const MIR_label_t to_machine = label();
+        const bool zero = ra == 0 && !k.update;
+        const i64 disp = k.ds ? static_cast<i16>(op & 0xfffc) : f_simm(op);
+        MIR_reg_t ea = zero ? op2(MIR_MOV, k.indexed ? R(g[rb]) : K(disp)) : op3(MIR_ADD, R(g[ra]), k.indexed ? R(g[rb]) : K(disp));
+        if (!sf) ea = zext32(R(ea));
+        MIR_reg_t word, index{};
+        if (spec.count > 1) {
+            // One of a run: the offset from the first, within the run and exactly on a register.
+            const MIR_reg_t rel = op3(MIR_SUB, R(ea), KU(spec.ea));
+            br3(MIR_UBGE, to_machine, R(rel), KU(static_cast<u64>(spec.count) * spec.ea_stride));
+            br3(MIR_BNE, to_machine, R(op3(MIR_AND, R(rel), KU(spec.ea_stride - 1))), K(0));
+            index = op3(MIR_URSH, R(rel), K(std::countr_zero(spec.ea_stride)));
+            word = op3(MIR_ADD, R(op3(MIR_MUL, R(index), KU(spec.word_stride))), KU(reinterpret_cast<u64>(spec.word)));
+        } else {
+            br3(MIR_BNE, to_machine, R(ea), KU(spec.ea));
+            word = op2(MIR_MOV, KU(reinterpret_cast<u64>(spec.word)));
+        }
+        const auto fence = [&] { put(MIR_new_insn(ctx, MIR_FENCE)); };
+        // An atomic update of the 32-bit word at p: new = f(old), by compare and swap.
+        const auto atomic32 = [&](MIR_reg_t p, auto &&f) {
+            const MIR_label_t again = label();
+            bind(again);
+            const MIR_reg_t old = ld(MIR_T_U32, 0, p);
+            const MIR_reg_t got = T();
+            put(MIR_new_insn(ctx, MIR_CASALS, R(got), R(old), R(f(old)), M(MIR_T_U32, 0, p)));
+            br3(MIR_BNE, again, R(got), R(old));
+        };
+        // An end of interrupt: one fewer in service (the thread's own count, so plain); with none,
+        // the machine's path (it reports that).
+        const auto end_of_interrupt = [&] {
+            const MIR_reg_t n = ld(MIR_T_U32, off_tally, word);
+            br3(MIR_BEQ, to_machine, R(n), K(0));
+            st(MIR_T_U32, off_tally, word, R(op3(MIR_SUB, R(n), K(1))));
+        };
+        // The highest pending vector not fresh (bit 0 none), its bit; 0 where none.
+        const auto pending = [&](bool skip_zero) {
+            const MIR_reg_t chk = ld(MIR_T_I64, off_check, word);
+            fence();
+            MIR_reg_t p = op3(MIR_AND, R(chk), R(op3(MIR_XOR, R(op3(MIR_URSH, R(chk), K(32))), K(-1))));
+            p = op3(MIR_AND, R(p), KU(skip_zero ? 0xfffffffeu : 0xffffffffu));
+            return p;
+        };
+        if (spec.kind == io_spec::READ) {
+            MIR_reg_t v = ld(k.size == 8 ? MIR_T_I64 : MIR_T_U32, 0, word);
+            fence();
+            if (k.rev) {
+                if (k.size == 4) v = op2(MIR_BSWAP32, R(v));
+                else if (k.size == 8) v = op2(MIR_BSWAP64, R(v));
+            }
+            if (k.sign && k.size == 4) v = sext32(R(v));
+            wr(rd, R(v));
+        } else if (spec.kind == io_spec::ACK) {
+            // The highest pending vector above the task priority's low byte leaves pending (an atomic
+            // clear), one more in service; else 0x7C.
+            const MIR_reg_t result = op2(MIR_MOV, K(0x7c));
+            const MIR_label_t none = label();
+            const MIR_reg_t p = pending(true);
+            br3(MIR_BEQ, none, R(p), K(0));
+            const MIR_reg_t bit = op3(MIR_SUB, K(31), R(op2(MIR_CLZS, R(p))));
+            const MIR_reg_t priority = op3(MIR_AND, R(ld(MIR_T_I64, 0, word)), K(0xff));
+            fence();
+            const MIR_reg_t vector = op3(MIR_LSH, R(bit), K(2));
+            br3(MIR_UBLE, none, R(vector), R(priority));
+            I2(MIR_MOV, R(result), R(vector));
+            const MIR_reg_t mask = op3(MIR_LSH, K(1), R(bit));
+            atomic32(op3(MIR_ADD, R(word), K(off_check)), [&](MIR_reg_t old) { return op3(MIR_AND, R(old), R(op3(MIR_XOR, R(mask), K(-1)))); });
+            st(MIR_T_U32, off_tally, word, R(op3(MIR_ADD, R(ld(MIR_T_U32, off_tally, word)), K(1))));
+            bind(none);
+            wr(rd, R(result));
+        } else if (spec.kind == io_spec::EOI) {
+            end_of_interrupt();
+        } else {
+            if (spec.tally) end_of_interrupt(); // an end of interrupt that sets the priority
+            // The highest pending vector not fresh, above the new priority's low byte: let through.
+            const MIR_reg_t v = op2(MIR_MOV, R(g[rd]));
+            const MIR_label_t none = label(), through = label();
+            const MIR_reg_t p = pending(false);
+            br3(MIR_BEQ, none, R(p), K(0));
+            const MIR_reg_t vector = op3(MIR_LSH, R(op3(MIR_SUB, K(31), R(op2(MIR_CLZS, R(p))))), K(2));
+            br3(MIR_UBGT, through, R(vector), R(op3(MIR_AND, R(v), K(0xff))));
+            bind(none);
+            fence();
+            st(MIR_T_I64, 0, word, R(v));
+            if (k.update) wr(ra, R(ea));
+            jmp(spec_done);
+            // An interrupt let through: the write, the thread's version incremented (so the loop looks
+            // at the controller again), and out after the instruction for the loop to take it (exit
+            // ee, as mtmsrd's).
+            bind(through);
+            fence();
+            st(MIR_T_I64, 0, word, R(v));
+            if (k.update) wr(ra, R(ea));
+            MIR_reg_t signal = op2(MIR_MOV, KU(reinterpret_cast<u64>(spec.signal)));
+            if (spec.count > 1) signal = op3(MIR_ADD, R(signal), R(op3(MIR_LSH, R(index), K(2))));
+            atomic32(signal, [&](MIR_reg_t old) { return op3(MIR_ADD, R(old), K(1)); });
+            write_back();
+            leave_with(L.exit_ee, sf ? cia + 4 : ((cia + 4) & 0xffffffffull));
+        }
+        if (spec.kind != io_spec::PRIORITY) {
+            if (k.update) wr(ra, R(ea));
+            jmp(spec_done);
+        }
+        bind(to_machine);
+    }
     write_back();
-    dirty = 0;
+    if (!fast) dirty = 0; // (with a fast path beside it, the registers it left dirty stay so)
     const MIR_reg_t ok = call(L.io_access, {R(cpu), R(rs), KU(io_shape(op, k, sf))});
     const MIR_label_t completed = label();
     br3(MIR_BNES, completed, R(ok), K(0)); // a u32: x0's upper half is not the helper's
@@ -581,6 +712,7 @@ front::result front::emit_io(u32 op, u32 index) {
     bind(completed);
     if (!k.store) I2(MIR_MOV, R(g[rd]), M(MIR_T_I64, L.gpr + 8 * rd, cpu));
     if (k.update) I2(MIR_MOV, R(g[ra]), M(MIR_T_I64, L.gpr + 8 * ra, cpu));
+    if (spec_done) bind(spec_done);
     return result::done;
 }
 
@@ -725,6 +857,16 @@ front::result front::emit_branch(u32 op, std::string_view name) {
                         : kind == 1 ? !lk && (bo & 0x14) == 0x14
                                     : false;
         if (!ok) return result::end_before;
+    }
+    // XBOX360_JIT_MIR_BRANCH_CLEAN=1: a trace's branch stores the dirty FPRs and VRs first (the
+    // direct tier's default since CoD2's screen-bounds loop, its cause not found), to compare.
+    static const bool branch_clean = std::getenv("XBOX360_JIT_MIR_BRANCH_CLEAN") != nullptr;
+    if (branch_clean && (has_follow || back)) {
+        for (u32 r = 0; r < 32; ++r)
+            if (fdirty >> r & 1) I2(MIR_DMOV, M(MIR_T_D, L.fpr + 8 * r, cpu), R(fr[r]));
+        for (u32 k = 0; k < 128; ++k)
+            if (vdirty[k / 64] >> (k % 64) & 1) I2(MIR_VMOV, VM(L.vr + 16 * k, cpu), R(vrv[k]));
+        fdirty = 0, vdirty[0] = vdirty[1] = 0;
     }
     if (kind == 3) {
         if (lk) st(MIR_T_I64, L.lr, cpu, KU(next));
@@ -2433,7 +2575,30 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
         const char *v = std::getenv("XBOX360_JIT_MIR_DUMP");
         return v && *v ? static_cast<i64>(std::strtoll(v, nullptr, 0)) : -1;
     }();
-    const bool dumping = dump_id == static_cast<i64>(id);
+    // XBOX360_JIT_MIR_DUMP=-2: the first 12 free-running compiles with a specialized device access.
+    bool spec_trace = false;
+    for (const auto &ts : t.segments)
+        for (const io_spec &sp : ts.specs) spec_trace = spec_trace || sp.kind != io_spec::NONE;
+    static std::atomic<u32> spec_dumps{0};
+    const bool dumping = dump_id == static_cast<i64>(id) ||
+                         (dump_id == -2 && free_layout && spec_trace && spec_dumps.fetch_add(1, std::memory_order_relaxed) < 12);
+    // A dump in one piece (compile threads print at once): into memory, out to stderr at the end.
+    struct dump_buffer {
+        char *buf = nullptr;
+        size_t len = 0;
+        FILE *f = nullptr;
+        ~dump_buffer() {
+            if (!f) return;
+            std::fclose(f);
+            static std::mutex m;
+            const std::lock_guard held(m);
+            std::fwrite(buf, 1, len, stderr);
+            std::fflush(stderr);
+            std::free(buf);
+        }
+    } dump;
+    if (dumping) dump.f = open_memstream(&dump.buf, &dump.len);
+    FILE *const dump_out = dump.f ? dump.f : stderr;
     if (id < keep.first || id >= keep.second) return nullptr;
 
     // Two passes, as the direct tier's loops: a dry one for where native code ends, each segment's
@@ -2516,7 +2681,12 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
             c.rs = MIR_new_global_func_reg(ctx, c.fn, MIR_T_I64, "rs", "r22");
             // x23 the aperture, pinned for the CI's handlers this code jumps into (never written here).
             c.ap = MIR_new_global_func_reg(ctx, c.fn, MIR_T_I64, "ap", "r23");
-            if (!free_layout) c.bud = MIR_new_global_func_reg(ctx, c.fn, MIR_T_I64, "bud", "r15");
+            // x15 the budget (exact). Free running it is no MIR value's either: a host's kick that
+            // finds native code already leaving through the exit context zeroes x15 there
+            // (jit_guards::kick_budget returns 0; emusyne-host's kick_by_budget), the direct tier's
+            // budget register. A value of MIR's in x15 was lost at random (the guest's bugchecks in
+            // free running, 2026-12-08).
+            c.bud = MIR_new_global_func_reg(ctx, c.fn, MIR_T_I64, "bud", "r15");
             for (u32 r = 0; r < 32; ++r) {
                 char gn[8];
                 std::snprintf(gn, sizeof gn, "g%u", r);
@@ -2568,7 +2738,10 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                 c.seg = s;
                 c.has_follow = s + 1 < t.segments.size();
                 c.follow_ea = c.has_follow ? t.segments[s + 1].ea : 0;
-                c.loop_back = t.loops && !c.has_follow;
+                // XBOX360_JIT_MIR_NO_LOOPS=1: no back edges (a branch to the start leaves), to look for
+                // a fault in free running's back-edge events.
+                static const bool no_loops = std::getenv("XBOX360_JIT_MIR_NO_LOOPS") != nullptr;
+                c.loop_back = t.loops && !c.has_follow && !no_loops;
                 cia = ts.ea;
                 segs.push_back({ts.ea, ts.physical, 0});
                 if (s > 0 && (ts.ea >> 12) != (t.segments[s - 1].ea >> 12)) {
@@ -2605,6 +2778,7 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                         if ((io && !std::strcmp(find, "io")) || (fe && fe->name && !std::strcmp(find, fe->name)))
                             std::fprintf(stderr, "[ppc-mir] compile #%u: %s at %#llx\n", id, find, static_cast<unsigned long long>(cia));
                     }
+                    c.cur_spec = io && i < ts.specs.size() ? ts.specs[i] : io_spec{};
                     const front::result r = io ? c.emit_io(ts.words[i], i) : c.emit(ts.words[i], i);
                     if (r == front::result::end_before) {
                         ended_at = ts.words[i];
@@ -2636,8 +2810,8 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
             MIR_finish_func(ctx);
             MIR_finish_module(ctx);
             if (dumping) {
-                std::fprintf(stderr, "[ppc-mir] compile #%u pass %d:\n", id, pass);
-                MIR_output_item(ctx, stderr, f);
+                std::fprintf(dump_out, "[ppc-mir] compile #%u pass %d:\n", id, pass);
+                MIR_output_item(ctx, dump_out, f);
             }
             if (dry) {
                 MIR_remove_module(ctx, module);
@@ -2740,21 +2914,21 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                 b.sites.push_back(std::move(s));
             }
             if (dumping) {
-                std::fprintf(stderr, "[ppc-mir] compile #%u code (%zu bytes, the prologue's first):", id, words.size() * 4);
-                for (size_t k = 0; k < words.size(); ++k) std::fprintf(stderr, "%s%08x", k % 8 ? " " : "\n  ", words[k]);
-                std::fprintf(stderr, "\n");
+                std::fprintf(dump_out, "[ppc-mir] compile #%u code (%zu bytes, the prologue's first):", id, words.size() * 4);
+                for (size_t k = 0; k < words.size(); ++k) std::fprintf(dump_out, "%s%08x", k % 8 ? " " : "\n  ", words[k]);
+                std::fprintf(dump_out, "\n");
                 for (const site &s : b.sites) {
-                    std::fprintf(stderr, "  site at +%u: segment %u instruction %u, dirty %llx:", s.code_offset, s.segment,
+                    std::fprintf(dump_out, "  site at +%u: segment %u instruction %u, dirty %llx:", s.code_offset, s.segment,
                                  s.instruction, static_cast<unsigned long long>(s.dirty));
                     for (u32 r = 0; r < 32; ++r) {
                         if (!(s.dirty >> r & 1)) continue;
                         if (s.host[r] == site::CONSTANT) {
                             for (const auto &[reg, value] : s.constants)
-                                if (reg == r) std::fprintf(stderr, " r%u=%#llx", r, static_cast<unsigned long long>(value));
+                                if (reg == r) std::fprintf(dump_out, " r%u=%#llx", r, static_cast<unsigned long long>(value));
                         } else
-                            std::fprintf(stderr, " r%u:x%u", r, s.host[r]);
+                            std::fprintf(dump_out, " r%u:x%u", r, s.host[r]);
                     }
-                    std::fprintf(stderr, "\n");
+                    std::fprintf(dump_out, "\n");
                 }
             }
             if (!place_code(b, words.data(), words.size() * 4)) {
