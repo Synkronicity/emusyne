@@ -114,7 +114,8 @@ void imgui_emusyne_app::update_microphone_notice() {
             n.device_label = std::string_view(n.device_type) == karaoke_type ? "a Karaoke Microphone" : "an Xbox Communicator";
         n.checked = !n.device_type;
     }
-    if (n.checked && !n.open) return;
+    // No Xbox (no machine, or another system's: the first state's pair matches it, unchecked).
+    if (!xbox || (n.checked && !n.open)) return;
     if (!fsys->machine || !fsys->machine->devices) return;
     if (!n.open) {
         // Once the game runs, with nothing else asking.
