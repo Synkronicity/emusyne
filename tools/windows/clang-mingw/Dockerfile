@@ -3,13 +3,16 @@ FROM ${LLVM_MINGW_IMAGE}
 
 ARG SDL3_VERSION=3.4.4
 ARG VULKAN_SDK_VERSION=1.3.290.0
+ARG LIBUSB_VERSION=1.0.30
 ARG MINGW_TARGET=x86_64-w64-mingw32
 
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        bzip2 \
         ca-certificates \
         curl \
         glslc \
+        make \
         pkg-config \
         python3-venv \
     && rm -rf /var/lib/apt/lists/*
@@ -38,6 +41,17 @@ RUN SYSROOT="/opt/llvm-mingw/${MINGW_TARGET}" \
         "https://raw.githubusercontent.com/KhronosGroup/Vulkan-Loader/vulkan-sdk-${VULKAN_SDK_VERSION}/loader/vulkan-1.def" \
     && llvm-dlltool -m i386:x86-64 -D vulkan-1.dll -d /tmp/vulkan-1.def -l "${SYSROOT}/lib/libvulkan-1.dll.a" \
     && rm -rf /tmp/vk-headers.tar.gz "/tmp/Vulkan-Headers-vulkan-sdk-${VULKAN_SDK_VERSION}" /tmp/vulkan-1.def
+
+# libusb-1.0 for a real Steel Battalion controller: built from its release source into the sysroot
+# (include/libusb-1.0, lib/libusb-1.0.dll.a, bin/libusb-1.0.dll), which the release zip ships beside the exe.
+RUN SYSROOT="/opt/llvm-mingw/${MINGW_TARGET}" \
+    && curl -L -o /tmp/libusb.tar.bz2 \
+        "https://github.com/libusb/libusb/releases/download/v${LIBUSB_VERSION}/libusb-${LIBUSB_VERSION}.tar.bz2" \
+    && tar -C /tmp -xjf /tmp/libusb.tar.bz2 \
+    && cd "/tmp/libusb-${LIBUSB_VERSION}" \
+    && ./configure --host="${MINGW_TARGET}" CC="${MINGW_TARGET}-clang" --prefix="${SYSROOT}" --disable-static \
+    && make -j"$(nproc)" install \
+    && cd / && rm -rf /tmp/libusb.tar.bz2 "/tmp/libusb-${LIBUSB_VERSION}"
 
 ENV PATH="/opt/cmake/bin:${PATH}"
 
