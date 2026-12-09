@@ -3,6 +3,7 @@
 #include <vector>
 #include "helpers/int.h"
 #include "helpers/audio_ring.h"
+#include "audio_dump.h"
 
 struct wkrr;
 struct audiowrap_streams; // pimpl — keeps clownresampler out of this header
@@ -51,8 +52,19 @@ struct audiowrap {
                                   f32 mix_volume, u32 low_pass_filter = 0, bool spatial = false,
                                   audio_downmix_mode downmix = audio_downmix_mode::itu_bs775);
 
-    // Drop all streams (call before reloading a core).
+    // Drop all streams (call before reloading a core). Stops a dump of them first.
     void clear_streams();
+
+    // The streams added, in order: their rings and the rates they were added at.
+    u32 stream_count() const;
+    audio_output_ring *stream_ring(u32 index) const;
+    u32 stream_sample_rate(u32 index) const;
+    // What the device plays: its rate and channels a frame, and whether those are in WAV order. False with no
+    // device open.
+    bool realtime_format(u32 &rate, u32 &channels, bool &wav_order) const;
+
+    // The Dump audio view's recorder of these streams (its own thread; see audio_dump.h).
+    audio_dump dump;
 
     void set_downmix_mode(audio_downmix_mode mode);
 

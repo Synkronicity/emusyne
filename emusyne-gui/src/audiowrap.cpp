@@ -252,6 +252,7 @@ struct audiowrap_streams {
     // The spatial sink failed on its own (not a device change, or its open hung): the miniaudio sink from then on.
     bool win_spatial_disabled{};
     u32 device_channels{2}; // the open device's samples a frame; set before it starts
+    u32 device_rate{}; // the open device's rate; set before it starts
     audio_sink_preference open_sink_preference{audio_sink_preference::auto_detect};
     bool open_force_stereo_output{false};
     std::atomic<u32> latency_cap_ms{0};
@@ -603,6 +604,9 @@ static void win_spatial_mix_cb(void *ud, f32 *out_ac3_6ch, u32 frame_count, u32 
     const u32 total_samples = frame_count * 6;
     for (u32 i = 0; i < total_samples; ++i)
         out_ac3_6ch[i] = audio_soft_limit_c1(out_ac3_6ch[i]);
+    if (audio_output_ring *realtime = g_audio_dump_realtime.load(std::memory_order_acquire);
+        realtime && realtime->channels == 6)
+        realtime->push_frames(out_ac3_6ch, frame_count);
     if (g_audio_capture) {
         static thread_local std::vector<i16> cap_pcm;
         if (cap_pcm.size() < total_samples) cap_pcm.resize(total_samples);
@@ -635,6 +639,15 @@ static void data_callback(ma_device *device, void *output,
         for (u32 i = 0; i < samples; i++)
             dst[i] = static_cast<i16>(std::clamp(g_accum[i], -1.0f, 1.0f) * 32767.0f);
         offset += chunk;
+    }
+
+    if (audio_output_ring *realtime = g_audio_dump_realtime.load(std::memory_order_acquire);
+        realtime && realtime->channels == stride) {
+        static thread_local std::vector<f32> heard;
+        const size_t samples = static_cast<size_t>(frame_count) * stride;
+        if (heard.size() < samples) heard.resize(samples);
+        for (size_t i = 0; i < samples; i++) heard[i] = static_cast<f32>(out[i]) * (1.0f / 32768.0f);
+        realtime->push_frames(heard.data(), frame_count);
     }
 
     if (g_audio_capture) {
@@ -798,9 +811,32 @@ audio_output_ring *audiowrap::add_stream(u32 sample_rate, u32 num_channels,
 
 void audiowrap::clear_streams()
 {
+    if (dump.running()) dump.stop("The game's audio closed (the game closed, or its audio was set up again).");
     for (auto &sp : impl->v) sp->ring.destroy();
     impl->v.clear();
     ok = false;
+}
+
+u32 audiowrap::stream_count() const { return impl ? static_cast<u32>(impl->v.size()) : 0u; }
+
+audio_output_ring *audiowrap::stream_ring(u32 index) const
+{
+    return impl && index < impl->v.size() ? &impl->v[index]->ring : nullptr;
+}
+
+bool audiowrap::realtime_format(u32 &rate, u32 &channels, bool &wav_order) const
+{
+    if (!impl || !started || !impl->device_rate) return false;
+    rate = impl->device_rate;
+    channels = impl->device_channels;
+    // The Windows spatial bed is fed AC-3 5.1, like the rings; a device's own frames are in WAV order.
+    wav_order = !(impl->win_spatial && impl->win_spatial->running());
+    return true;
+}
+
+u32 audiowrap::stream_sample_rate(u32 index) const
+{
+    return impl && index < impl->v.size() ? impl->v[index]->sample_rate : 0u;
 }
 
 void audiowrap::set_downmix_mode(audio_downmix_mode mode)
@@ -890,6 +926,9 @@ void audiowrap::begin_fadeout(u32 fade_steps)
 void audiowrap::prime_and_unlock(f32 pad_frac)
 {
     if (!impl) return;
+    // The ramp below is written into the slots of the frames just before the read position: a dump copies them
+    // first.
+    dump.catch_up();
     for (auto &sp : impl->v) {
         audio_stream &s = *sp;
 
@@ -997,6 +1036,7 @@ i32 audiowrap::init_backend()
         if (impl->win_spatial->open(output_rate)) {
             const u32 dev_rate = impl->win_spatial->sample_rate();
             impl->device_channels = 6;
+            impl->device_rate = dev_rate;
             for (auto &sp : impl->v) {
                 audio_stream &s = *sp;
                 if (s.ring.channels == 6) {
@@ -1077,6 +1117,7 @@ i32 audiowrap::init_backend()
     const u32 device_channels = w->device.playback.channels;
     const u32 dev_rate = w->device.sampleRate;
     impl->device_channels = device_channels;
+    impl->device_rate = dev_rate;
     for (auto &sp : impl->v) {
         audio_stream &s = *sp;
         const bool discrete = s.ring.channels == 6 && !(s.spatial && s.spatial->ready()) && device_channels > 2;

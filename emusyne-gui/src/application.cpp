@@ -7361,6 +7361,196 @@ static void render_opt_view(full_system *fsys, AppSettings& settings, const char
     ImGui::End();
 }
 
+namespace {
+// The Dump audio view's choices; they outlive a game.
+struct audio_dump_view_state {
+    char folder[1024]{}; // the recordings' folder (settings: audio_dump_dir; Documents when unset)
+    bool folder_loaded{};
+    char path[512]{}; // the file name in it
+    int stream{}; // a stream's index, or the stream count: every stream
+    int format{}; // audio_dump_format
+    bool split{};
+    bool realtime{}; // also what the device plays, crackles and all, to <stem>_realtime
+    std::vector<u32> masks; // each stream's channels, one mono file each (split)
+    bool auto_name{true}; // path is <system>-audio-<game>-NNN.wav, the first NNN not taken in the folder
+    std::string auto_key; // what the automatic path was made from
+    u32 started{}; // recordings started: a new one takes the next number
+};
+
+// <system>-audio-<game>-NNN.wav, the first NNN whose files (and its _realtime and _s1) aren't in `folder` yet.
+std::string next_audio_dump_name(const std::string &folder, const std::string &system, const std::string &game)
+{
+    std::string stem = system + "-audio";
+    if (!game.empty()) {
+        std::string clean = game;
+        for (char &c : clean)
+            if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
+                c = '_';
+        stem += "-" + clean;
+    }
+    std::error_code ec;
+    for (u32 n = 0; n < 1000; n++) {
+        char number[8];
+        snprintf(number, sizeof number, "-%03u", n);
+        const std::string candidate = stem + number;
+        const std::filesystem::path at = std::filesystem::path(folder) / candidate;
+        if (!std::filesystem::exists(at.string() + ".wav", ec) && !std::filesystem::exists(at.string() + "_realtime.wav", ec) &&
+            !std::filesystem::exists(at.string() + "_s1.wav", ec))
+            return candidate + ".wav";
+    }
+    return stem + ".wav";
+}
+audio_dump_view_state audio_dump_view;
+}
+
+// Dump audio: every core's output streams to WAV files, every frame the core wrote, at full rate whatever speed
+// the emulation runs (audio_dump.h).
+void imgui_emusyne_app::render_audio_dump_view()
+{
+    if (!fsys || !fsys->sys || !fsys->has_audio()) return;
+    managed_window *mw = register_managed_window(0xAD00, mwk_debug_sound, "Dump audio", 0);
+    audiowrap &audio = fsys->audio;
+    if (!mw->enabled) {
+        // Like the other debug views, a closed window stops what it was doing.
+        if (audio.dump.running()) audio.dump.stop("The Dump audio window was closed.");
+        return;
+    }
+    audio_dump_view_state &v = audio_dump_view;
+    ImGui::SetNextWindowSize(ImVec2(480, 0), ImGuiCond_FirstUseEver);
+    if (begin_managed_window(mw, "Dump audio")) {
+        const u32 count = audio.stream_count();
+        if (v.masks.size() < count) v.masks.resize(count, ~0u);
+        if (v.stream < 0 || v.stream > static_cast<int>(count) || (count == 1 && v.stream != 0)) v.stream = 0;
+        if (!v.folder_loaded) {
+            v.folder_loaded = true;
+            std::string folder = settings.get_setting_string("audio_dump_dir", "");
+            if (folder.empty()) {
+                char documents[512];
+                construct_path_with_home(documents, sizeof documents, "Documents");
+                folder = existing_dialog_dir(documents, true);
+            }
+            snprintf(v.folder, sizeof v.folder, "%s", folder.c_str());
+        }
+        if (!v.path[0]) v.auto_name = true;
+        if (v.auto_name && !audio.dump.running()) {
+            const std::string system = fsys->sys->label[0] ? fsys->sys->label : "emusyne";
+            const std::string game = fsys->display_name();
+            const std::string key = std::string(v.folder) + '|' + system + '|' + game + '|' + std::to_string(v.started);
+            if (key != v.auto_key) {
+                v.auto_key = key;
+                snprintf(v.path, sizeof v.path, "%s", next_audio_dump_name(v.folder, system, game).c_str());
+            }
+        }
+        const auto stream_label = [&audio](u32 i) {
+            const audio_output_ring *r = audio.stream_ring(i);
+            const u32 ch = r ? r->channels : 0;
+            char text[96];
+            snprintf(text, sizeof text, "Stream %u: %u Hz, %s", i + 1, audio.stream_sample_rate(i),
+                     ch == 6 ? "5.1" : ch == 2 ? "stereo" : "mono");
+            return std::string(text);
+        };
+
+        const bool recording = audio.dump.running();
+        ImGui::BeginDisabled(recording);
+        if (count > 1) {
+            const std::string current = v.stream == static_cast<int>(count) ? "Every stream, its own files" : stream_label(v.stream);
+            if (ImGui::BeginCombo("Stream", current.c_str())) {
+                for (u32 i = 0; i < count; i++)
+                    if (ImGui::Selectable(stream_label(i).c_str(), v.stream == static_cast<int>(i))) v.stream = static_cast<int>(i);
+                if (ImGui::Selectable("Every stream, its own files", v.stream == static_cast<int>(count)))
+                    v.stream = static_cast<int>(count);
+                ImGui::EndCombo();
+            }
+        } else
+            ImGui::TextUnformatted(stream_label(0).c_str());
+
+        ImGui::SetNextItemWidth(-90.0f);
+        ImGui::InputText("Folder", v.folder, sizeof v.folder);
+        if (ImGui::IsItemDeactivatedAfterEdit()) settings.set_setting_string("audio_dump_dir", v.folder);
+        ImGui::SameLine();
+        if (ImGui::Button("Change...")) {
+            if (const char *picked = select_folder_dialog("Record audio to this folder", v.folder); picked && picked[0]) {
+                snprintf(v.folder, sizeof v.folder, "%s", picked);
+                settings.set_setting_string("audio_dump_dir", v.folder);
+            }
+        }
+        ImGui::SetNextItemWidth(-90.0f);
+        if (ImGui::InputText("File", v.path, sizeof v.path)) v.auto_name = !v.path[0];
+        ImGui::RadioButton("32-bit float", &v.format, static_cast<int>(audio_dump_format::float32));
+        ImGui::SameLine();
+        ImGui::RadioButton("16-bit PCM", &v.format, static_cast<int>(audio_dump_format::pcm16));
+        if (ImGui::RadioButton("All channels in one file", !v.split)) v.split = false;
+        ImGui::SameLine();
+        if (ImGui::RadioButton("A mono file per channel", v.split)) v.split = true;
+        if (v.split) {
+            for (u32 i = 0; i < count; i++) {
+                if (v.stream != static_cast<int>(count) && v.stream != static_cast<int>(i)) continue;
+                const audio_output_ring *r = audio.stream_ring(i);
+                if (!r) continue;
+                ImGui::PushID(static_cast<int>(i));
+                if (count > 1) ImGui::TextUnformatted(stream_label(i).c_str());
+                bool first = true;
+                for (const audio_dump_channel &c : audio_dump_channels(r->channels)) {
+                    if (!first) ImGui::SameLine();
+                    first = false;
+                    ImGui::CheckboxFlags(c.label.c_str(), &v.masks[i], 1u << c.ring_index);
+                }
+                ImGui::PopID();
+            }
+        }
+        ImGui::Checkbox("Also record real-time output (captures audio crackling etc.)", &v.realtime);
+        ImGui::EndDisabled();
+
+        if (recording) {
+            if (ImGui::Button("Stop")) audio.dump.stop();
+        } else if (ImGui::Button("Start")) {
+            std::vector<audio_dump_stream> streams;
+            for (u32 i = 0; i < count; i++) {
+                if (v.stream != static_cast<int>(count) && v.stream != static_cast<int>(i)) continue;
+                streams.push_back({audio.stream_ring(i), audio.stream_sample_rate(i), v.split, v.masks[i]});
+            }
+            u32 rate = 0, channels = 0;
+            bool wav_order = false;
+            if (v.realtime && audio.realtime_format(rate, channels, wav_order))
+                if (audio_output_ring *heard = audio.dump.realtime_ring(channels, rate))
+                    streams.push_back({heard, rate, v.split, ~0u, "_realtime", wav_order, true});
+            const std::string target = (std::filesystem::path(v.folder) / v.path).string();
+            if (audio.dump.start(target, static_cast<audio_dump_format>(v.format), streams)) v.started++;
+        }
+
+        const audio_dump_status st = audio.dump.status();
+        if (st.running || !st.files.empty() || !st.message.empty()) {
+            ImGui::Separator();
+            ImGui::TextUnformatted(st.running ? "Recording" : st.files.empty() ? "Not recording" : "Stopped");
+            for (size_t i = 0; i < st.streams.size(); i++) {
+                const audio_dump_stream_status &s = st.streams[i];
+                const std::string which = s.realtime ? "Real-time: "
+                                          : st.streams.size() > 1 ? "Stream " + std::to_string(i + 1) + ": " : "";
+                ImGui::Text("%s%.2f s, %llu frames at %u Hz, %.1f MB%s", which.c_str(), s.seconds,
+                            static_cast<unsigned long long>(s.frames), s.rate, static_cast<f64>(s.bytes) / 1e6,
+                            s.part > 1 ? (" (part " + std::to_string(s.part) + ")").c_str() : "");
+            }
+            if (st.lost_frames)
+                ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.3f, 1.0f),
+                                   "%llu frames lost (the recorder fell a buffer behind; written as silence)",
+                                   static_cast<unsigned long long>(st.lost_frames));
+            if (st.full_checks)
+                ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.3f, 1.0f),
+                                   "The buffer was found full %llu times: frames pushed then were dropped, not dumped",
+                                   static_cast<unsigned long long>(st.full_checks));
+            if (st.lost_markers)
+                ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.3f, 1.0f), "%u sample rate changes could not be placed",
+                                   st.lost_markers);
+            if (!st.message.empty()) ImGui::TextWrapped("%s", st.message.c_str());
+            constexpr size_t shown_files = 8;
+            for (size_t i = 0; i < st.files.size() && i < shown_files; i++) ImGui::BulletText("%s", st.files[i].c_str());
+            if (st.files.size() > shown_files) ImGui::Text("and %zu more files", st.files.size() - shown_files);
+        }
+
+    }
+    ImGui::End();
+}
+
 void imgui_emusyne_app::render_debug_views(ImGuiIO& io, bool update_dasm_scroll)
 {
     render_event_view();
@@ -7381,6 +7571,7 @@ void imgui_emusyne_app::render_debug_views(ImGuiIO& io, bool update_dasm_scroll)
     for (auto &wv : fsys->waveform2_views) {
         render_waveform2_view(wv, i++);
     }
+    render_audio_dump_view();
     render_window_manager();
 }
 

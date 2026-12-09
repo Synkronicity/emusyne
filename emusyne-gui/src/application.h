@@ -238,6 +238,7 @@ struct imgui_emusyne_app {
 
     void render_waveform_view(struct WVIEW &wview, u32 num);
     void render_waveform2_view(struct W2VIEW &wview, u32 num);
+    void render_audio_dump_view();
     void render_disassembly_views(bool update_dasm_scroll);
     void render_disassembly_view(struct DVIEW &dview, bool update_dasm_scroll, u32 num);
     void render_dbglog_view(struct DLVIEW &dview, bool update_dasm_scoll, managed_window *mw);
