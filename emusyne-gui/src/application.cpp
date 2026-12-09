@@ -16012,8 +16012,8 @@ void imgui_emusyne_app::render_first_run_screen()
         ImGui::Spacing();
         ImGui::Checkbox("Full GUI", &first_run_full_gui);
         ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextDisabled("The desktop version's menu bar and windows over the console interface. "
-                            "Off: the console interface alone. Its quick menu switches this later.");
+        ImGui::TextDisabled("Advanced UI that has things most gamers don't need or want.");
+        ImGui::TextDisabled("Can be changed later in quick menu. Recommended: off");
         ImGui::PopTextWrapPos();
         ImGui::Spacing();
     }
