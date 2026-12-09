@@ -62,6 +62,9 @@ bool core::enter_dynamic_timing(bool paced) {
             board.start_apu_thread();
             return 0;
         }, this);
+    // The DSP thread's pages leave the CPU's pending set with it. Left there, every access to them, the APU
+    // thread's DMA through its tables included, waits on the CPU thread for a settle with nothing to settle.
+    publish_pending_pages();
     timing_generation.fetch_add(1, std::memory_order_release);
     if (frames || console_diagnostics)
         std::fprintf(stderr, "[xbox-clock] LLE gives way to HLE/%s (frame %llu)\n", paced ? "paced" : "uncapped",
