@@ -461,6 +461,8 @@ static bool catalog_lightgun_control_pressed(const JSM_LIGHTGUN &gun, std::strin
     if (semantic == "lightgun.trigger") return gun.aim.trigger != 0;
     if (semantic == "lightgun.start") return gun.aim.start != 0;
     if (semantic == "lightgun.b") return gun.aim.b != 0;
+    // A reload is the trigger pulled with the aim off the picture.
+    if (semantic == "lightgun.reload") return gun.aim.trigger != 0 && !gun.aim.onscreen;
     return false;
 }
 

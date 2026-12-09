@@ -37,6 +37,7 @@
 #include "helpers/debug.h"
 #include "helpers/buf.h"
 #include "full_sys.h"
+#include "virtual_input.h"
 #include "spatial_audio_mac.h"
 #include "spatial_sound_win.h"
 #include "voice_audio.h"
@@ -512,6 +513,10 @@ std::vector<physical_io_device *> full_system::live_pios() const {
 
 void full_system::setup_ios()
 {
+    // A controller is its port's player: controller port N's is io.controllerN, so a player's keyboard and pad
+    // drive the device on that port whatever else is plugged in. One with no port 1-4 takes a free player.
+    struct placed_controller { physical_io_device *pio; int port; };
+    std::vector<placed_controller> controllers;
     for (const device_interface_instance *interface : machine->devices->interfaces()) {
         auto *bound_pio = static_cast<physical_io_device *>(interface->resolved_object());
         if (!bound_pio) continue;
@@ -527,21 +532,9 @@ void full_system::setup_ios()
                     io.lightgun.bind(&pio);
                 }
                 continue;
-            case HID_CONTROLLER: {
-                if (!io.controller1.vec) {
-                    io.controller1.bind(&pio);
-                    setup_controller(&inputs, pio, 0);
-                } else if (!io.controller2.vec) {
-                    io.controller2.bind(&pio);
-                    setup_controller(&inputs, pio, 1);
-                } else if (!io.controller3.vec) {
-                    io.controller3.bind(&pio);
-                    setup_controller(&inputs, pio, 2);
-                } else if (!io.controller4.vec) {
-                    io.controller4.bind(&pio);
-                    setup_controller(&inputs, pio, 3);
-                }
-                continue; }
+            case HID_CONTROLLER:
+                controllers.push_back({&pio, catalog_interface_port(*machine->devices, *interface)});
+                continue;
             case HID_HEX_KEYPAD:
                 io.hex_keypad.bind(&pio);
                 break;
@@ -597,6 +590,24 @@ void full_system::setup_ios()
             default:
                 break;
         }
+    }
+    pio_ref *players[4] = {&io.controller1, &io.controller2, &io.controller3, &io.controller4};
+    const auto place = [&](physical_io_device &pio, int player) {
+        players[player]->bind(&pio);
+        setup_controller(&inputs, pio, player);
+    };
+    for (placed_controller &controller : controllers)
+        if (controller.port >= 1 && controller.port <= 4 && !players[controller.port - 1]->vec) {
+            place(*controller.pio, controller.port - 1);
+            controller.pio = nullptr;
+        }
+    for (const placed_controller &controller : controllers) {
+        if (!controller.pio) continue;
+        for (int player = 0; player < 4; ++player)
+            if (!players[player]->vec) {
+                place(*controller.pio, player);
+                break;
+            }
     }
     assert(io.display.vec);
     assert(io.chassis.vec);

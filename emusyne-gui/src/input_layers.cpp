@@ -373,6 +373,9 @@ resolved resolve(const AppSettings &settings, const char *core_key, jsm::systems
 const device_interface_description *controller_interface(const device_type_description &type) {
     for (const device_interface_description &interface : type.interfaces)
         if (interface.kind == HID_CONTROLLER) return &interface;
+    // A light gun's buttons map like a controller's.
+    for (const device_interface_description &interface : type.interfaces)
+        if (interface.kind == HID_LIGHTGUN) return &interface;
     return nullptr;
 }
 

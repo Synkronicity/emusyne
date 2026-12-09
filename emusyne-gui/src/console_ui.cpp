@@ -25,6 +25,7 @@
 #include "render/vk_context.h"
 #include "gamepad_input.h"
 #include "input_layers.h"
+#include "virtual_input.h"
 #include "helpers/hardware_catalog.h"
 #include "helpers/hardware_configuration.h"
 #include "helpers/sys_interface.h"
@@ -1895,6 +1896,60 @@ static std::string next_device(const std::vector<std::string> &names, const std:
     return next ? names[static_cast<size_t>(next - 1)] : std::string();
 }
 
+// A port of the running machine that takes a device now, and what it takes: the Peripherals page's choices.
+struct port_choice {
+    device_instance_id parent{};
+    std::string port_id, label;
+    const device_type_description *attached{};
+    std::vector<const device_type_description *> types;
+    bool empty_ok{};
+};
+
+static void add_live_ports(const emulation_session &session, device_instance_id parent_id, const std::string &prefix,
+                           std::vector<port_choice> &out) {
+    const device_instance *parent = session.find_device(parent_id);
+    if (!parent || !parent->type) return;
+    const hardware_catalog &catalog = get_hardware_catalog();
+    for (const device_port_description &port : parent->type->ports) {
+        if (port.attach_phase != CAP_runtime) continue;
+        port_choice choice;
+        for (const attachment_compatibility &candidate : catalog.find_compatible_endpoints(port))
+            if (candidate.device && candidate.device->factory &&
+                std::find(choice.types.begin(), choice.types.end(), candidate.device) == choice.types.end())
+                choice.types.push_back(candidate.device);
+        if (choice.types.empty()) continue;
+        const device_instance *child = nullptr;
+        for (const device_relationship &relationship : session.relationships())
+            if (relationship.relation != DR_contained && relationship.parent_id == parent_id &&
+                relationship.port_id == port.id.value) {
+                child = session.find_device(relationship.child_id);
+                break;
+            }
+        choice.parent = parent_id;
+        choice.port_id = std::string(port.id.value);
+        choice.label = prefix + std::string(port.label);
+        choice.attached = child ? child->type : nullptr;
+        choice.empty_ok = !port.min_occupants;
+        const std::string child_prefix = choice.label + ", ";
+        out.push_back(std::move(choice));
+        if (child) add_live_ports(session, child->id, child_prefix, out);
+    }
+}
+
+static std::vector<port_choice> live_ports(imgui_emusyne_app &app) {
+    std::vector<port_choice> ports;
+    const full_system *fsys = app.fsys;
+    if (fsys && fsys->sys && fsys->machine && fsys->machine->devices)
+        add_live_ports(*fsys->machine->devices, fsys->machine->root_device_id, "", ports);
+    return ports;
+}
+
+static const port_choice *find_port(const std::vector<port_choice> &ports, const console_ui::settings_row &row) {
+    for (const port_choice &port : ports)
+        if (port.parent == row.device && port.port_id == row.key) return &port;
+    return nullptr;
+}
+
 std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_app &app, settings_page page,
                                                                 const std::vector<jsm_core_option> *options,
                                                                 const char *core_key) const {
@@ -2093,6 +2148,13 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
                             "", pad});
         }
         rows.push_back({settings_row::keyboard_player, "Keyboard"});
+        // The running machine's ports: what is plugged into each, a controller's expansion slots under it.
+        if (settings_live) {
+            const std::vector<port_choice> ports = live_ports(app);
+            if (!ports.empty()) rows.push_back({settings_row::heading, "Ports"});
+            for (const port_choice &port : ports)
+                rows.push_back({settings_row::port_device, port.label, port.port_id, 0, port.parent});
+        }
         // Which host input each button takes: the user's own controller and keys for every system, and one
         // controller type's own.
         rows.push_back({settings_row::heading, "Button mapping"});
@@ -2118,16 +2180,21 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
     return rows;
 }
 
-// The controller type player 1 has in the running game of the system `core_key` names, empty without one.
+// The controller type player 1 (port 1) has in the running game of the system `core_key` names: its controller's or
+// its light gun's; empty without one.
 static std::string live_controller_type(imgui_emusyne_app &app, const char *core_key) {
     full_system *fsys = app.fsys;
-    if (!core_key || !fsys || !fsys->sys || !fsys->machine || !fsys->machine->devices || !fsys->io.controller1.vec)
-        return {};
+    if (!core_key || !fsys || !fsys->sys || !fsys->machine || !fsys->machine->devices) return {};
     const char *running = AppSettings::sys_to_core_key(fsys->sys->kind);
     if (!running || std::strcmp(running, core_key) != 0) return {};
+    const emulation_session &session = *fsys->machine->devices;
     const device_interface_instance *interface =
-        fsys->machine->devices->find_interface(HID_CONTROLLER, &fsys->io.controller1.get());
-    const device_instance *owner = interface ? fsys->machine->devices->find_device(interface->owner_id) : nullptr;
+        fsys->io.controller1.vec ? session.find_interface(HID_CONTROLLER, &fsys->io.controller1.get()) : nullptr;
+    if (!interface && fsys->io.lightgun.vec) {
+        interface = session.find_interface(HID_LIGHTGUN, &fsys->io.lightgun.get());
+        if (interface && catalog_interface_port(session, *interface) != 1) interface = nullptr;
+    }
+    const device_instance *owner = interface ? session.find_device(interface->owner_id) : nullptr;
     return owner && owner->type ? std::string(owner->type->id.value) : std::string();
 }
 
@@ -2488,6 +2555,24 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
     case settings_row::keyboard_player:
         if (core_key) app.settings.set_kbd_player(core_key, (app.settings.get_kbd_player(core_key) + (step ? step : 1) + 5) % 5);
         break;
+    case settings_row::port_device: {
+        const std::vector<port_choice> ports = live_ports(app);
+        const port_choice *port = find_port(ports, row);
+        if (!port) return;
+        // Its choices in order: nothing (where the port may be empty), then each device it takes.
+        std::vector<const device_type_description *> choices;
+        if (port->empty_ok) choices.push_back(nullptr);
+        choices.insert(choices.end(), port->types.begin(), port->types.end());
+        const auto at = std::find(choices.begin(), choices.end(), port->attached) - choices.begin();
+        const auto n = static_cast<std::ptrdiff_t>(choices.size());
+        const device_type_description *next = choices[static_cast<size_t>(((at + (step ? step : 1)) % n + n) % n)];
+        if (next == port->attached) return;
+        if (app.change_port_device(port->parent, port->port_id, next ? next->id.value : std::string_view{}))
+            show_toast(row.label + ": " + (next ? std::string(next->label) : std::string("None")));
+        else
+            show_toast(row.label + ": could not plug in " + (next ? std::string(next->label) : std::string("nothing")));
+        break;
+    }
     case settings_row::deck_rumble:
         app.settings.set_setting_int("deck_rumble", app.settings.get_setting_int("deck_rumble", 1) == 1 ? 0 : 1);
         break;
@@ -2718,6 +2803,11 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
                                                                            : app.settings.get_kbd_player(core_key);
         return player ? "Player " + std::to_string(player) : "Off";
     }
+    case console_ui::settings_row::port_device: {
+        const std::vector<port_choice> ports = live_ports(app);
+        const port_choice *port = find_port(ports, row);
+        return port && port->attached ? std::string(port->attached->label) : std::string("None");
+    }
     case console_ui::settings_row::deck_rumble:
         return app.settings.get_setting_int("deck_rumble", 1) == 1 ? "Simulated motors" : "Standard";
     case console_ui::settings_row::invert_y: case console_ui::settings_row::stick_dead_zone:
@@ -2797,7 +2887,7 @@ static bool cycles(const console_ui::settings_row &row, std::vector<jsm_core_opt
     switch (row.kind) {
     case row_t::model: case row_t::advanced_toggle: case row_t::audio_preset: case row_t::audio_rate: case row_t::audio_ramp:
     case row_t::fast_forward: case row_t::on_boot: case row_t::stick_dpad: case row_t::pad_player:
-    case row_t::keyboard_player: case row_t::deck_rumble: case row_t::invert_y: case row_t::stick_dead_zone:
+    case row_t::keyboard_player: case row_t::port_device: case row_t::deck_rumble: case row_t::invert_y: case row_t::stick_dead_zone:
     case row_t::trigger_dead_zone: case row_t::window_mode: case row_t::full_gui: case row_t::perf_log:
     case row_t::inspector_memory: case row_t::system: case row_t::xbox_hardware: case row_t::mic_enabled:
     case row_t::mic_mode: case row_t::mic_indicator: case row_t::mic_input: case row_t::mic_gain:
@@ -3107,9 +3197,13 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
             help = "Turns every system off, to turn on only the ones you want. With none on, the first screen "
                    "offers to turn them all on again.";
         } else if (row.kind == settings_row::controllers) {
-            help = "Which player each controller drives, the sticks and rumble.";
+            help = "Which player each controller drives, the sticks and rumble; over a game, what each port has.";
         } else if (row.kind == settings_row::pad_player || row.kind == settings_row::keyboard_player) {
             help = "The player it drives in this system's games.";
+        } else if (row.kind == settings_row::port_device) {
+            help = "What is plugged in here (a controller, a light gun, a memory unit...), at once. The game's "
+                   "peripheral profile keeps it. A light gun aims with the mouse: left click fires, right click "
+                   "reloads (a shot off the screen).";
         } else if (row.kind == settings_row::invert_y) {
             help = "This game's, for the first controller.";
         } else if (row.kind == settings_row::stick_dead_zone || row.kind == settings_row::trigger_dead_zone) {

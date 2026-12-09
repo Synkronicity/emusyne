@@ -91,8 +91,9 @@ resolved resolve(const AppSettings &settings, const char *core_key, jsm::systems
 // other analog controls keep the full GUI's per-player axis bindings.
 bool mappable(const hid_control_description &control);
 
-// The controller types a system's ports take (each device with a controller interface, in catalog order), and
-// its own controls first where the console has them (a Game Boy's keypad).
+// The controller types a system's ports take (each device with a controller or light gun interface, in catalog
+// order), and its own controls first where the console has them (a Game Boy's keypad). A type's controller
+// interface is its controller's, else its light gun's.
 std::vector<const device_type_description *> controller_types(const char *core_key);
 const device_interface_description *controller_interface(const device_type_description &type);
 

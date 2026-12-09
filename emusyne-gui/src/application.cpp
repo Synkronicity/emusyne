@@ -652,6 +652,8 @@ bool imgui_emusyne_app::apply_port_device_type(device_instance_id parent_id, std
 
     if (!fsys->set_port_device_type(parent_id, port_id, device_type_id)) return false;
     fsys->persist_machine_bundle();
+    // A Steel Battalion controller plugged in shows its panel, in place of a virtual controller.
+    if (device_type_id == "xbox.steel_battalion") set_steel_battalion_panel_open(settings, true);
     if (!rec_file) return true;
 
     input_record_header after;
@@ -663,6 +665,24 @@ bool imgui_emusyne_app::apply_port_device_type(device_instance_id parent_id, std
     record_topology.devices = std::move(after.devices);
     record_topology.relationships = std::move(after.relationships);
     fflush(static_cast<FILE *>(rec_file));
+    return true;
+}
+
+bool imgui_emusyne_app::change_port_device(device_instance_id parent_id, std::string_view port_id,
+    std::string_view device_type_id) {
+    if (!fsys || !fsys->sys || !fsys->machine || !fsys->machine->devices) return false;
+    {
+        EmuThread::Guard guard(emu_thread);
+        if (!apply_port_device_type(parent_id, port_id, device_type_id)) return false;
+    }
+    const std::string game_id = fsys->peripheral_profile_game_id();
+    const bool per_game = !game_id.empty() && settings.has_game_peripheral_profile_selection(fsys->sys->kind, game_id);
+    const std::string selected = settings.get_selected_peripheral_profile(fsys->sys->kind,
+        per_game ? std::string_view(game_id) : std::string_view{});
+    peripheral_profile profile;
+    session_error error;
+    if (fsys->machine->devices->capture_peripheral_profile(fsys->machine->root_device_id, profile, error))
+        settings.save_peripheral_profile(fsys->sys->kind, selected.c_str(), profile);
     return true;
 }
 
@@ -4911,6 +4931,100 @@ static void build_binding_cache(player_binding_cache &cache, AppSettings &settin
     }
 }
 
+// A button's binding held: its key while the keyboard drives the player, its pad button or trigger while pad `padix`
+// does.
+static bool button_binding_held(const player_binding_cache::button_entry &entry, bool kbd, int padix) {
+    if (kbd && !entry.key.is_none() && entry.key.is_held()) return true;
+    if (padix < 0) return false;
+    if (!entry.pad.is_none() && (entry.pad.source == BindingSource::GamepadButton
+                                     ? gp::button_for_game(padix, entry.pad.gamepad_btn)
+                                     : entry.pad.is_held(padix)))
+        return true;
+    return entry.trigger_axis >= 0 && gp::axis_idx(padix, entry.trigger_axis) >= 0.20f;
+}
+
+// The light gun's buttons through its player's keyboard and pad bindings (the controller's layers: its d-pad and
+// Start are a pad's), set by update_input and OR'd with the mouse and on-screen buttons by
+// update_display_pointer_devices.
+static struct {
+    bool up, down, left, right, trigger, start, b, reload;
+} g_gun_bound{};
+
+// The light gun's bindings, one entry per control of its interface's description (a gun's interface resolves no
+// control objects), made again when the settings, the system, the gun or its player change.
+static struct {
+    bool built{};
+    const device_interface_instance *interface{};
+    const device_interface_description *description{};
+    u32 revision{};
+    const char *core{};
+    jsm::systems system{};
+    int player{};
+    std::vector<player_binding_cache::button_entry> buttons;
+} gun_binding_cache;
+
+static void update_gun_bindings(full_system *fsys, AppSettings &settings, const char *core_key, jsm::systems system,
+                                int kbd_player, const int *pad_for_player, bool camera_has_input) {
+    g_gun_bound = {};
+    if (!fsys->io.lightgun.vec || !fsys->machine || !fsys->machine->devices) return;
+    physical_io_device &pio = fsys->io.lightgun.get();
+    if (!pio.connected || !pio.enabled) return;
+    const emulation_session &session = *fsys->machine->devices;
+    const device_interface_instance *interface = session.find_interface(HID_LIGHTGUN, &pio);
+    if (!interface || !interface->description) return;
+    const device_interface_description &description = *interface->description;
+    // The gun's player is its port's.
+    const int port = catalog_interface_port(session, *interface);
+    const int player = port >= 1 && port <= 4 ? port : 1;
+    auto &cache = gun_binding_cache;
+    if (!cache.built || cache.interface != interface || cache.description != &description ||
+        cache.revision != settings.input_revision() || cache.core != core_key || cache.system != system ||
+        cache.player != player) {
+        cache = {};
+        cache.built = true;
+        cache.interface = interface;
+        cache.description = &description;
+        cache.revision = settings.input_revision();
+        cache.core = core_key;
+        cache.system = system;
+        cache.player = player;
+        const device_instance *owner = session.find_device(interface->owner_id);
+        const std::string_view device_type = owner && owner->type ? owner->type->id.value : std::string_view{};
+        // The mapping pages open on the gun for its player, unless a controller has that player too.
+        const full_system::pio_ref *controllers[4] = {&fsys->io.controller1, &fsys->io.controller2,
+                                                      &fsys->io.controller3, &fsys->io.controller4};
+        if (!controllers[player - 1]->vec) settings.set_port_type(core_key, player, device_type);
+        cache.buttons.resize(description.controls.size());
+        for (size_t c = 0; c < description.controls.size(); ++c) {
+            const hid_control_description &control = description.controls[c];
+            if (control.kind == HCK_analog_axis) continue;
+            const input_layers::resolved r = input_layers::resolve(settings, core_key, system, player, device_type, control);
+            player_binding_cache::button_entry &entry = cache.buttons[c];
+            entry.button = true;
+            entry.semantic = jkey_for_hid_semantic(control.semantic_id.value);
+            entry.key = r.key;
+            entry.pad = r.pad;
+            entry.trigger_axis = r.trigger_axis;
+        }
+    }
+    if (camera_has_input) return;
+    const bool kbd = kbd_player == player;
+    const int padix = pad_for_player[player];
+    for (size_t c = 0; c < description.controls.size(); ++c) {
+        const player_binding_cache::button_entry &entry = cache.buttons[c];
+        if (!entry.button || !button_binding_held(entry, kbd, padix)) continue;
+        const std::string_view semantic = description.controls[c].semantic_id.value;
+        if (semantic == "lightgun.up") g_gun_bound.up = true;
+        else if (semantic == "lightgun.down") g_gun_bound.down = true;
+        else if (semantic == "lightgun.left") g_gun_bound.left = true;
+        else if (semantic == "lightgun.right") g_gun_bound.right = true;
+        else if (semantic == "lightgun.trigger") g_gun_bound.trigger = true;
+        else if (semantic == "lightgun.start") g_gun_bound.start = true;
+        else if (semantic == "lightgun.b") g_gun_bound.b = true;
+        else if (semantic == "lightgun.reload") g_gun_bound.reload = true;
+    }
+}
+
 static bool update_input(full_system *fsys, AppSettings &settings, const char *core_key, u32 *hotkeys, ImGuiIO &io,
     bool fullscreen = false, bool virtual_inputs = true) {
     bool reset_requested = false;
@@ -5011,6 +5125,7 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
     }
     const int kbd_player = assignment.kbd_player;
     const int *pad_for_player = assignment.pad_for_player;
+    update_gun_bindings(fsys, settings, core_key, sys_kind, kbd_player, pad_for_player, camera_has_input);
 
     for (int pnum = 0; pnum < 4; pnum++) {
         auto* cptr = controllers[pnum];
@@ -5082,15 +5197,7 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
                 const player_binding_cache::button_entry &entry = cache.buttons[c];
                 if (!entry.button || !control.object) continue;
                 auto *button = static_cast<HID_digital_button *>(control.object);
-                if (kbd_this && !entry.key.is_none() && entry.key.is_held()) button->physical_state = 1;
-                if (padix >= 0) {
-                    if (!entry.pad.is_none() && (entry.pad.source == BindingSource::GamepadButton
-                                                     ? gp::button_for_game(padix, entry.pad.gamepad_btn)
-                                                     : entry.pad.is_held(padix)))
-                        button->physical_state = 1;
-                    if (entry.trigger_axis >= 0 && gp::axis_idx(padix, entry.trigger_axis) >= 0.20f)
-                        button->physical_state = 1;
-                }
+                if (button_binding_held(entry, kbd_this, padix)) button->physical_state = 1;
                 if (entry.semantic == DBCID_co_up) {
                     button->physical_state |= sd_up;
                     dpad_up = button;
@@ -5465,10 +5572,22 @@ static bool g_gun_over_picture = false;
 
 // A light-gun button held (its binding, or its default mouse button: lightgun_buttons). While the mouse is a
 // finger (touch), mouse-button bindings stand down: the finger is the trigger.
-static bool lg_button_held(AppSettings &s, const char *action, bool touch)
+// The mouse is over an on-screen controller (a virtual controller or gun buttons, the Steel Battalion panel):
+// its clicks are that window's buttons, not the gun's. Anywhere else off the picture a click is a shot off the
+// screen, a reload.
+static bool mouse_over_virtual_input()
+{
+    const ImGuiWindow *hovered = ImGui::GetCurrentContext()->HoveredWindow;
+    if (!hovered || !hovered->RootWindow || !hovered->RootWindow->Name) return false;
+    const std::string_view name(hovered->RootWindow->Name);
+    return name.find("##catalog_") != std::string_view::npos || name.find("##steel_battalion_panel") != std::string_view::npos;
+}
+
+// mouse_ok false (a finger, or the mouse over an on-screen controller): mouse-button bindings stand down.
+static bool lg_button_held(AppSettings &s, const char *action, bool mouse_ok)
 {
     const Binding b = s.get_lightgun_binding(action);
-    return !b.is_none() && !(touch && b.source == BindingSource::MouseButton) && b.is_held();
+    return !b.is_none() && !(!mouse_ok && b.source == BindingSource::MouseButton) && b.is_held();
 }
 
 // The pointer over the game's picture feeds the touch screen, the light gun and the mouse. Called just after the
@@ -5478,27 +5597,49 @@ static void update_display_pointer_devices(full_system *fsys, AppSettings &setti
     if (!live) { hovered = false; button_down = false; }
     if (handle_touch) fsys->update_touch(pointer.x, pointer.y, button_down);
 
+    // A mouse button pressed while a menu was over the game stays the menu's until released: closing the menu
+    // with a click shoots nothing.
+    static bool mouse_from_menu = false;
+    const bool mouse_down = ImGui::IsMouseDown(ImGuiMouseButton_Left) || ImGui::IsMouseDown(ImGuiMouseButton_Right) ||
+                            ImGui::IsMouseDown(ImGuiMouseButton_Middle);
+    if (!live) mouse_from_menu = mouse_down;
+    else if (!mouse_down) mouse_from_menu = false;
+
     bool gun_hovered = false;
     if (lightgun_connected(fsys)) {
         // A finger on the picture aims there and holds the trigger until lifted; one elsewhere in the picture's
         // window, or over no window, is a shot off the screen (a reload). One on another window is that window's.
         const ImGuiIO &io = ImGui::GetIO();
         const bool touch = io.MouseSource == ImGuiMouseSource_TouchScreen;
-        const bool finger = touch && button_down && (hovered || ImGui::IsWindowHovered() || !io.WantCaptureMouse);
+        const bool ours = !mouse_over_virtual_input();
+        const bool finger = touch && button_down && !mouse_from_menu &&
+                            (hovered || ImGui::IsWindowHovered() || !io.WantCaptureMouse);
+        const bool mouse_ok = !touch && ours && !mouse_from_menu;
         const auto &pad = fsys->gun_virtual;
-        const bool reload = live && (lg_button_held(settings, "lg_reload", touch) || pad.reload);
-        const bool trigger = (live && (lg_button_held(settings, "lg_trigger", touch) || pad.trigger)) || reload || finger;
-        const bool start = live && (lg_button_held(settings, "lg_start", touch) || pad.start);
-        const bool b = live && (lg_button_held(settings, "lg_b", touch) || pad.b);
+        // A Reload from a key or pad is the same shot off the screen as the mouse's.
+        const auto &bound = g_gun_bound;
+        const bool reload = live && (lg_button_held(settings, "lg_reload", mouse_ok) || pad.reload || bound.reload);
+        const bool trigger =
+            (live && (lg_button_held(settings, "lg_trigger", mouse_ok) || pad.trigger || bound.trigger)) || reload ||
+            finger;
+        const bool start = live && (lg_button_held(settings, "lg_start", mouse_ok) || pad.start || bound.start);
+        const bool b = live && (lg_button_held(settings, "lg_b", mouse_ok) || pad.b || bound.b);
         gun_hovered = hovered && pointer.inside;
         const i32 x = gun_hovered && !reload ? pointer.x : -1;
         const i32 y = gun_hovered && !reload ? pointer.y : -1;
-        fsys->update_lightgun(x, y, trigger, start, b);
         JSM_LIGHTGUN &gun = fsys->io.lightgun.get().lightgun;
-        gun.aim.up = live && pad.up;
-        gun.aim.down = live && pad.down;
-        gun.aim.left = live && pad.left;
-        gun.aim.right = live && pad.right;
+        if (!ours && !reload) {
+            // The mouse is on an on-screen controller: the gun keeps its aim, so its Trigger shoots where the
+            // gun last pointed.
+            gun.aim.trigger = trigger;
+            gun.aim.start = start;
+            gun.aim.b = b;
+        } else
+            fsys->update_lightgun(x, y, trigger, start, b);
+        gun.aim.up = live && (pad.up || bound.up);
+        gun.aim.down = live && (pad.down || bound.down);
+        gun.aim.left = live && (pad.left || bound.left);
+        gun.aim.right = live && (pad.right || bound.right);
         if (gun_hovered && !get_gun_cursor()) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_None);
             draw_lightgun_crosshair(ImGui::GetIO().MousePos);
@@ -8808,11 +8949,18 @@ void imgui_emusyne_app::render_settings_page_input()
 
         int num_players = catalog_input.max_joypads;
         if (live) {
+            // Players are ports (full_system::setup_ios): tabs up to the highest port with a controller.
             num_players = 0;
-            if (fsys->io.controller1.vec) num_players++;
-            if (fsys->io.controller2.vec) num_players++;
-            if (fsys->io.controller3.vec) num_players++;
-            if (fsys->io.controller4.vec) num_players++;
+            const full_system::pio_ref *players[4] = {&fsys->io.controller1, &fsys->io.controller2,
+                                                      &fsys->io.controller3, &fsys->io.controller4};
+            for (int p = 0; p < 4; ++p)
+                if (players[p]->vec) num_players = p + 1;
+            // A light gun is its port's player.
+            if (fsys->io.lightgun.vec && fsys->machine && fsys->machine->devices)
+                if (const device_interface_instance *gun =
+                        fsys->machine->devices->find_interface(HID_LIGHTGUN, &fsys->io.lightgun.get()))
+                    num_players = std::max(num_players,
+                                           std::min(catalog_interface_port(*fsys->machine->devices, *gun), 4));
         }
 
         if (num_players == 0) {
@@ -8881,6 +9029,19 @@ void imgui_emusyne_app::render_settings_page_input()
                                 interface ? fsys->machine->devices->find_device(interface->owner_id) : nullptr;
                             if (owner && owner->type) device_type = owner->type->id.value;
                             if (interface && !device_type.empty()) controls = interface->description;
+                        }
+                        // No controller on this player: the light gun on its port.
+                        if (!controls && live && !cptrs[p-1]->vec && fsys->io.lightgun.vec && fsys->machine &&
+                            fsys->machine->devices) {
+                            const device_interface_instance *interface =
+                                fsys->machine->devices->find_interface(HID_LIGHTGUN, &fsys->io.lightgun.get());
+                            const device_instance *owner =
+                                interface ? fsys->machine->devices->find_device(interface->owner_id) : nullptr;
+                            if (owner && owner->type && interface->description &&
+                                catalog_interface_port(*fsys->machine->devices, *interface) == p) {
+                                device_type = owner->type->id.value;
+                                controls = interface->description;
+                            }
                         }
                         if (!controls) {
                             const std::vector<const device_type_description *> types = input_layers::controller_types(dck);
@@ -9031,7 +9192,7 @@ void imgui_emusyne_app::render_settings_page_input()
                                                 auto_map = control.semantic_id.value.starts_with("controller.");
                                     axlist[naxl++] = { (int)aa.id, aa.name, auto_map };
                                 }
-                            } else {
+                            } else if (!controls || controls->kind != HID_LIGHTGUN) { // a light gun has no axes
                                 for (const core_axis_def &axis : catalog_input.axes)
                                     if (naxl < 16)
                                         axlist[naxl++] = {
@@ -10824,41 +10985,51 @@ void imgui_emusyne_app::render_main_menu_bar()
             bool sys_has_controller = false;
             bool sys_has_keyboard   = false;
             if (fsys) {
-                sys_has_controller = fsys->io.controller1.vec;
+                sys_has_controller = fsys->io.controller1.vec || fsys->io.controller2.vec || fsys->io.controller3.vec ||
+                                     fsys->io.controller4.vec || fsys->io.lightgun.vec;
                 sys_has_keyboard = fsys->io.keyboard.vec;
             }
             if (sys_has_controller) {
-                // One entry per connected controller ("Virtual Controller 1/2/..."), each toggling that
-                // window's visibility (also closable via the window's [X]). Enabling one turns the overlay
-                // master on. Falls back to a single item if no per-port info is available.
+                // One entry per connected controller or light gun ("Virtual Controller 1", "Virtual Light Gun
+                // 2"...), by the port it is on as its window is, each toggling that port's window (also closable
+                // via the window's [X]). Enabling one turns the overlay master on. Follows the ports as the
+                // Peripherals pickers change them. Falls back to a single item with none connected.
                 bool master = settings.get_show_virtual_controller_global();
-                full_system::pio_ref *vports[4] = {
-                    &fsys->io.controller1, &fsys->io.controller2, &fsys->io.controller3, &fsys->io.controller4
-                };
-                int shown = 0;
+                struct virtual_item { int port; bool gun, steel_battalion; };
+                std::vector<virtual_item> items;
+                if (fsys->machine && fsys->machine->devices) {
+                    const emulation_session &session = *fsys->machine->devices;
+                    for (const device_interface_instance *interface : session.interfaces()) {
+                        if (interface->kind != HID_CONTROLLER && interface->kind != HID_LIGHTGUN) continue;
+                        const auto *cpio = static_cast<const physical_io_device *>(interface->resolved_object());
+                        if (!cpio || !cpio->connected || !cpio->enabled) continue;
+                        items.push_back({catalog_interface_port(session, *interface), interface->kind == HID_LIGHTGUN,
+                                         interface->kind == HID_CONTROLLER && steel_battalion_controls(fsys, cpio)});
+                    }
+                }
+                std::stable_sort(items.begin(), items.end(),
+                                 [](const virtual_item &a, const virtual_item &b) { return a.port < b.port; });
                 bool steel_battalion_shown = false;
-                for (int p = 0; p < 4; p++) {
-                    if (!vports[p]->vec) continue;
-                    physical_io_device& cpio = vports[p]->get();
-                    if (!cpio.connected || !cpio.enabled) continue;
-                    shown++;
+                for (const virtual_item &item : items) {
                     // A Steel Battalion controller has its panel instead, one item for them all.
-                    if (steel_battalion_controls(fsys, &cpio)) {
+                    if (item.steel_battalion) {
                         const bool open = steel_battalion_panel_open(settings);
                         if (!steel_battalion_shown && ImGui::MenuItem("Steel Battalion Panel", nullptr, open))
                             set_steel_battalion_panel_open(settings, !open);
                         steel_battalion_shown = true;
                         continue;
                     }
-                    bool* op = vctrl_open_ptr(p + 1);
+                    bool* op = vctrl_open_ptr(item.port);
                     bool vis = master && *op;
-                    char lbl[28]; snprintf(lbl, sizeof lbl, "Virtual Controller %d", p + 1);
+                    char lbl[40];
+                    snprintf(lbl, sizeof lbl, "%s %d##vctrl_%d", item.gun ? "Virtual Light Gun" : "Virtual Controller",
+                             item.port, item.port);
                     if (ImGui::MenuItem(lbl, nullptr, vis)) {
                         if (!vis) { settings.set_show_virtual_controller_global(true); *op = true; }
                         else      { *op = false; }
                     }
                 }
-                if (shown == 0) {
+                if (items.empty()) {
                     bool vc = master;
                     if (ImGui::MenuItem("Virtual Controller", nullptr, vc))
                         settings.set_show_virtual_controller_global(!vc);

@@ -449,6 +449,9 @@ struct imgui_emusyne_app {
     bool apply_port_device_type(device_instance_id parent_id, std::string_view port_id,
         std::string_view device_type_id);
     bool apply_peripheral_profile(const peripheral_profile &profile);
+    // Plugs `device_type_id` (empty: nothing) into a port of the running machine, and the peripheral profile in use
+    // keeps it, as the Peripherals page does.
+    bool change_port_device(device_instance_id parent_id, std::string_view port_id, std::string_view device_type_id);
     bool insert_media_with_recording(physical_io_device &pio, const char *path, bool is_folder);
     void eject_media_with_recording(physical_io_device &pio);
     void record_finish();              // flush the final run + close the file (on exit)
