@@ -113,7 +113,17 @@ set(SOURCE_LIST
 if(APPLE)
     list(REMOVE_ITEM SOURCE_LIST "src/cpu-tests/x86_native_tests.cpp")
 endif()
+# The x86 suites run every x86 CPU: a build without them all (no PC) leaves them out.
+if(NOT _tests_x86_every)
+    list(REMOVE_ITEM SOURCE_LIST "src/cpu-tests/x86_tests.cpp" "src/cpu-tests/x86_486_tests.cpp"
+         "src/cpu-tests/x86_fastmem_tests.cpp" "src/cpu-tests/x86_native_tests.cpp")
+endif()
 add_executable(emusyne-tests ${SOURCE_LIST})
+if(_tests_x86_every)
+    target_compile_definitions(emusyne-tests PRIVATE EMUSYNE_TESTS_X86=1)
+else()
+    target_compile_definitions(emusyne-tests PRIVATE EMUSYNE_TESTS_X86=0)
+endif()
 
 # The native-tier suite has its own runner, apart from the monolithic test binary.
 # macOS runs this suite under EL1 as el1-x86-native-tests (emusyne-headless).

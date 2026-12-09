@@ -100,6 +100,7 @@ int main()
     coverage_audit_if_requested();
     dbg_init();
     dbg.do_debug = 1;
+#if EMUSYNE_TESTS_X86
     if (getenv("PC_X86_DIRECTED_ONLY")) {
         test_x86_486();
         return 0;
@@ -117,6 +118,7 @@ int main()
         test_x86_fastmem();
         return 0;
     }
+#endif
     //test_cdp1802();
     // Left disabled; if it should run again, run it gated on !JOC_M68X_ONLY_GEN rather than
     // calling it unconditionally.
@@ -129,6 +131,7 @@ int main()
     //test_z80();
     //generate_sh4();
     //generate_sh4_tests(); // NOTE: reicast tests superceded these
+#if EMUSYNE_TESTS_X86
     test_x86_486();
     test_x86_fastmem();
 #if defined(__APPLE__)
@@ -137,6 +140,9 @@ int main()
     const int native_status = test_x86_native();
 #endif
     test_x86();
+#else
+    const int native_status = 0; // no x86 CPUs in this build
+#endif
     //test_sh4();   // enable + re-add sh4-tests.cpp to emusyne-tests/CMakeLists.txt to run the SH4 SST suite
     //test_m68000();
     // JOC_M68X_ONLY_GEN=68000|68010|68020|68040 (comma list ok) runs just those m68k suites

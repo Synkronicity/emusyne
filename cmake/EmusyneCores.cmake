@@ -19,12 +19,12 @@ set(EMUSYNE_KNOWN_CORES
     apple2 atari2600 commodore64 cosmac_vip dreamcast galaksija gb gba genesis mac nds neogeo nes ngp
     pc ps1 pv1000 sms_gg snes tg16 xbox xbox360 zxspectrum)
 
-# Cores still being brought up: "all" leaves them out, so a release never carries one. Name one to build it,
-# alone or after all (all;xbox360).
-set(EMUSYNE_UNRELEASED_CORES xbox360)
+# Cores left out of releases: "all" leaves them out, so a release never carries one. Name one to build it,
+# alone or after all (all;pc;xbox360).
+set(EMUSYNE_UNRELEASED_CORES pc xbox360)
 
 set(EMUSYNE_CORES "all" CACHE STRING
-    "Cores to build: a ;-separated list of core ids, or all (every released core; add xbox360 to it by name). Ids: apple2 atari2600 commodore64 cosmac_vip dreamcast galaksija gb gba genesis mac nds neogeo nes ngp pc ps1 pv1000 sms_gg snes tg16 xbox xbox360 zxspectrum; the pc's modes alone: pc.lle (Pentium+), pc.early (8086-486)")
+    "Cores to build: a ;-separated list of core ids, or all (every released core; add pc or xbox360 to it by name). Ids: apple2 atari2600 commodore64 cosmac_vip dreamcast galaksija gb gba genesis mac nds neogeo nes ngp pc ps1 pv1000 sms_gg snes tg16 xbox xbox360 zxspectrum; the pc's modes alone: pc.lle (Pentium+), pc.early (8086-486)")
 
 # The cores a build may take one mode at a time, and their mode ids (the catalog's).
 set(EMUSYNE_CORES_WITH_MODES pc)
@@ -92,14 +92,18 @@ set(EMUSYNE_SELECTED_CORES)
 set(EMUSYNE_SELECTED_MODES)
 set(EMUSYNE_RELEASED_CORES ${EMUSYNE_KNOWN_CORES})
 list(REMOVE_ITEM EMUSYNE_RELEASED_CORES ${EMUSYNE_UNRELEASED_CORES})
+set(EMUSYNE_RELEASED_MODES)
+foreach(core IN LISTS EMUSYNE_RELEASED_CORES)
+    list(APPEND EMUSYNE_RELEASED_MODES ${EMUSYNE_CORE_MODES_${core}})
+endforeach()
 if(EMUSYNE_CORES STREQUAL "all")
     set(EMUSYNE_SELECTED_CORES ${EMUSYNE_RELEASED_CORES})
-    set(EMUSYNE_SELECTED_MODES ${EMUSYNE_KNOWN_MODES})
+    set(EMUSYNE_SELECTED_MODES ${EMUSYNE_RELEASED_MODES})
 else()
     foreach(id IN LISTS EMUSYNE_CORES)
         if(id STREQUAL "all")
             list(APPEND EMUSYNE_SELECTED_CORES ${EMUSYNE_RELEASED_CORES})
-            list(APPEND EMUSYNE_SELECTED_MODES ${EMUSYNE_KNOWN_MODES})
+            list(APPEND EMUSYNE_SELECTED_MODES ${EMUSYNE_RELEASED_MODES})
         elseif(id IN_LIST EMUSYNE_KNOWN_CORES)
             list(APPEND EMUSYNE_SELECTED_CORES ${id})
             list(APPEND EMUSYNE_SELECTED_MODES ${EMUSYNE_CORE_MODES_${id}})
