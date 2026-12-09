@@ -1008,6 +1008,22 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
             }
         return v;
     }();
+    // XBOX360_DEBUG_SWIZZLE=address:swizzle (a debugging aid): that texture's swizzle (dword 3 bits
+    // 1-12, three bits a component: 0-3 x-w, 4 zero, 5 one) replaced, hex.
+    static const std::pair<u32, u32> swizzle_override = [] {
+        std::pair<u32, u32> r{0, 0};
+        if (const char *e = test_env("XBOX360_DEBUG_SWIZZLE")) {
+            char *colon{};
+            r.first = static_cast<u32>(std::strtoul(e, &colon, 16)) & ~0xfffu;
+            if (colon && *colon == ':') r.second = static_cast<u32>(std::strtoul(colon + 1, nullptr, 16)) & 0xfff;
+        }
+        return r;
+    }();
+    if (swizzle_override.first)
+        for (u32 slot = 0; slot < 32; ++slot) {
+            u32 *c = &out.fetch[6 * slot];
+            if ((c[0] & 3) == 2 && (c[1] & 0x3fu) == 6 && (c[1] & ~0xfffu) == swizzle_override.first) c[3] = (c[3] & ~(0xfffu << 1)) | (swizzle_override.second << 1);
+        }
     if (!one_textures.empty())
         for (u32 slot = 0; slot < 32; ++slot) {
             u32 *c = &out.fetch[6 * slot];

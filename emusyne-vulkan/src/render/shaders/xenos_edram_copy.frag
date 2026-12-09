@@ -103,13 +103,17 @@ void main() {
     gl_FragStencilRefARB = int(FETCH(source_stencil).r);
 #elif DEPTH == 2
     // EDRAM's word for a depth sample: the depth's 24 bits over the stencil's 8; an 8:8:8:8
-    // colour's: red in the high byte, alpha in the low. Direct3D clears a colour target by writing
-    // depth and stencil over its EDRAM, and BioShock Infinite's light masks show the stencil's byte
-    // is alpha: a mask cleared to (0, 0, 0, 1) has its 4x part written as stencil 0xFF and Z 0,
-    // its last rows as that colour. (Which way round the depth's bytes fall is inferred.)
+    // colour's: red in the low byte, alpha in the high (Xenia's layout notes), so the stencil's
+    // byte is red. Direct3D clears a colour target by writing depth and stencil over its EDRAM:
+    // Dishonored clears its light attenuation buffer with Z 0 and stencil 0xFF, then multiplies
+    // each shadow into its red (or green) and reads it back lit there: with the stencil as alpha
+    // (taken here before, from BioShock Infinite's light masks, to 2026-12-09) the buffer read 0,
+    // no sunlight reached the static world and no shadow showed. BioShock Infinite's menu scene
+    // gains the sunlight its masks had blocked on the street. (Which way round the depth's bytes
+    // fall is inferred.)
     const uint d24 = offset.w == 1 ? float24(FETCH(source).r) : uint(clamp(FETCH(source).r, 0.0, 1.0) * 16777215.0 + 0.5);
     const uint word = d24 << 8 | (FETCH(source_stencil).r & 0xffu);
-    colour = vec4(uvec4(word >> 24, word >> 16, word >> 8, word) & 0xffu) / 255.0;
+    colour = vec4(uvec4(word, word >> 8, word >> 16, word >> 24) & 0xffu) / 255.0;
 #else
     colour = FETCH(source);
     if (offset.w != 0) colour = recode(colour, offset.w & 15, (offset.w >> 4) & 15);

@@ -36,6 +36,8 @@ struct export_run {
     // A probe (XBOX360_VS_PROBE): the shader run for the first `probe_most` of the draw's vertices
     // only, each one's position export (62) appended here; nothing written to RAM.
     std::vector<std::array<float, 4>> *probe{};
+    // And its first interpolator (export 0), where set.
+    std::vector<std::array<float, 4>> *probe_interp{};
     u32 probe_most{};
 };
 
