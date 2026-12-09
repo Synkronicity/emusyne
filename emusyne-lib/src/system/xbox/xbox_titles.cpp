@@ -196,7 +196,7 @@ constexpr title_entry titles[] = {
     {0x4156004b, {.widescreen = true}}, // GUN
     {0x45410091, {.widescreen = true, .x87_follows_control_word = true}}, // Half-Life 2
     {0x4d530064, {.widescreen = true}}, // Halo 2
-    {0x45530009, {.widescreen = true}}, // Hitman 2: Silent Assassin
+    {0x45530009, {.widescreen = true, .drive_timing = 2}}, // Hitman 2: Silent Assassin
     {0x534300fa, {.widescreen = true}}, // Hitman: Blood Money
     {0x4e4d000f, {.widescreen = true}}, // I-Ninja
     {0x5655004b, {.widescreen = true}}, // Ice Age 2: The Meltdown
