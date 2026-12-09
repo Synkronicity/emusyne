@@ -969,10 +969,17 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 const auto marked = [&](u32 n) { return w[n] == MARKER || w[n] == std::byteswap(MARKER); };
                 const bool swapped = w[4] == std::byteswap(MARKER) || w[2] == std::byteswap(MARKER);
                 const bool done = (marked(4) && marked(5)) || (marked(2) && marked(3));
-                const u32 samples = done ? (swapped ? std::byteswap(SAMPLES) : SAMPLES) : 0u;
-                const std::array<u32, 8> out{samples, 0, 0, 0, samples, 0, 0, 0};
+                // XBOX360_ZPD_SAMPLES=n (a bisecting aid): n samples, not 1000; XBOX360_ZPD_BOTH=1:
+                // in the B words of total and pass too.
+                static const u32 count = test_env("XBOX360_ZPD_SAMPLES") ? static_cast<u32>(std::strtoul(test_env("XBOX360_ZPD_SAMPLES"), nullptr, 0)) : SAMPLES;
+                static const bool both = test_env("XBOX360_ZPD_BOTH") != nullptr;
+                const u32 samples = done ? (swapped ? std::byteswap(count) : count) : 0u, b = both ? samples : 0u;
+                const std::array<u32, 8> out{samples, b, 0, 0, samples, b, 0, 0};
+                // XBOX360_ZPD_NOW=1 (a bisecting aid): the result in RAM at once, not after the
+                // renderer's work before it.
+                static const bool now = test_env("XBOX360_ZPD_NOW") != nullptr;
                 for (u32 n = 0; n < 8; ++n)
-                    if (!ram_write(block + 4 * n, out[n], why, why_size)) return false;
+                    if (!ram_write(block + 4 * n, out[n], why, why_size, now)) return false;
             }
             return write_register(REG::VGT_EVENT_INITIATOR, initiator & 0x3f, why, why_size);
         }
