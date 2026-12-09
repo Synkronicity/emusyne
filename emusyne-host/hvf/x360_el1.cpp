@@ -32,6 +32,7 @@
 #include "component/timing/dynamic_host.h"
 #include "system/xbox360/xbox360.h"
 #include "helpers/cpu_workers.h"
+#include "helpers/host_debug.h"
 #include "helpers/mir_code_allocator.h"
 #include "helpers/jit_guards.h"
 #include <atomic>
@@ -317,6 +318,13 @@ void prepare_workers() {
     g_cpu_workers.sleep = &sleep_worker;
     g_cpu_workers.wake = &wake_worker;
     g_cpu_workers.kick = &kick_worker;
+    // The host CPU's watchpoints, for the machine's debugging switches (helpers/host_debug.h).
+    g_host_debug.watchpoints = &watchpoint_count;
+    g_host_debug.set_watchpoint = &set_watchpoint;
+    g_host_debug.clear_watchpoint = &clear_watchpoint;
+    g_host_debug.set_watch_handler = &set_watch_handler;
+    g_host_debug.set_watch_vcpus = &set_watch_vcpus;
+    g_host_debug.current_vcpu = &current_vcpu;
     std::fprintf(stderr, "[el1-x360] %u vCPUs: the 360's threads may run on vCPUs of their own\n", WORKERS + 1);
 }
 } // namespace

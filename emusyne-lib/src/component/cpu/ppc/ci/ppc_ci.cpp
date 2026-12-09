@@ -2388,6 +2388,31 @@ bool engine::window_fault(u32 linear, bool write, bool outside, const u64 *gprs,
 // A fault at a native access site: as the CI's (a RAM page mapped and the access retried, else the
 // instruction left for the interpreter), the guest registers native code held dirty there first
 // written back from the faulting context's registers.
+bool engine::guest_pc_at(u64 native_pc, u64 &guest_pc) {
+    if (!lock.try_lock()) return false;
+    jit::native_block *nb = nullptr;
+    if (auto found = by_code.upper_bound(static_cast<uintptr_t>(native_pc)); found != by_code.begin()) {
+        jit::native_block *candidate = std::prev(found)->second;
+        if (native_pc >= reinterpret_cast<uintptr_t>(candidate->code) &&
+            native_pc < reinterpret_cast<uintptr_t>(candidate->code) + candidate->code_bytes)
+            nb = candidate;
+    }
+    for (size_t g = graveyard.size(); !nb && g-- > 0;) {
+        jit::native_block *candidate = graveyard[g]->native.get();
+        if (candidate && native_pc >= reinterpret_cast<uintptr_t>(candidate->code) &&
+            native_pc < reinterpret_cast<uintptr_t>(candidate->code) + candidate->code_bytes)
+            nb = candidate;
+    }
+    const jit::site *at = nb ? jit::site_at(*nb, native_pc) : nullptr;
+    if (at) {
+        const jit::native_block::segment sg =
+            at->segment < nb->segments.size() ? nb->segments[at->segment] : jit::native_block::segment{nb->ea, nb->physical, nb->n};
+        guest_pc = nb->sf ? sg.ea + 4ull * at->instruction : zext32(sg.ea + 4ull * at->instruction);
+    }
+    lock.unlock();
+    return at != nullptr;
+}
+
 bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs, const u64 *simd, u64 pc) {
     run_state *const active = tls.active;
     lock.lock();

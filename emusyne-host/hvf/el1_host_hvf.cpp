@@ -210,6 +210,10 @@ struct vcpu_record {
     bool live{};
     void *stack{};
     uint64_t stack_top{};
+    // The watchpoint slots' generation this vCPU armed (0: none yet), and whether it is stepping
+    // past a hit (its watchpoints off until the step's exit).
+    uint64_t watch_applied{};
+    bool watch_stepping{};
 };
 static constexpr unsigned max_vcpus = 16;
 static unsigned vcpu_count = 1;
@@ -636,6 +640,115 @@ static void *in_place_opaque{};
 void set_in_place_service(in_place_service service, void *opaque) {
     in_place_handler = service;
     in_place_opaque = opaque;
+}
+
+// Hardware watchpoints (el1_host.h). The slots as every vCPU arms them: a vCPU loads them into its
+// debug registers before it next enters (apply_watchpoints) and, while one is armed, has its debug
+// exceptions trapped out to the run loop (hv_vcpu_set_trap_debug_exceptions). A watchpoint's exit
+// (EC 0x34, before the access) calls the handler, then the vCPU steps that one instruction with
+// its watchpoints off (MDSCR_EL1.SS and PSTATE.SS); the step's exit (EC 0x32) arms them again.
+struct watch_slot {
+    uint64_t value{}, control{};
+};
+static constexpr unsigned max_watch_slots = 16;
+static std::mutex watch_mutex;
+static watch_slot watch_slots[max_watch_slots];
+static std::atomic<uint64_t> watch_generation{1};
+static watch_handler watch_callback{};
+static void *watch_opaque{};
+static std::atomic<uint64_t> watch_hits{};
+static std::atomic<uint64_t> watch_vcpus{~0ull};
+// MDSCR_EL1: SS (software step) bit 0, MDE (breakpoints and watchpoints) bit 15. PSTATE.SS: bit 21.
+static constexpr uint64_t MDSCR_SS = 1, MDSCR_MDE = 1u << 15, PSTATE_SS = 1u << 21;
+
+// Read as the VM is made, outside it (a Hypervisor call from guest code is not one the VM forwards).
+static std::atomic<unsigned> watch_slot_count{};
+static void read_watchpoint_count() {
+    hv_vcpu_config_t config = hv_vcpu_config_create();
+    uint64_t dfr0{};
+    const bool ok = config && hv_vcpu_config_get_feature_reg(config, HV_FEATURE_REG_ID_AA64DFR0_EL1, &dfr0) == HV_SUCCESS;
+    if (config) os_release(config);
+    // ID_AA64DFR0_EL1.WRPs (bits 20-23): watchpoints less one.
+    watch_slot_count.store(ok ? std::min(static_cast<unsigned>((dfr0 >> 20) & 0xF) + 1, max_watch_slots) : 0u,
+                           std::memory_order_release);
+}
+
+static bool running_guest_code();
+unsigned watchpoint_count() {
+    // Asked outside the VM before it was made: read now (inside it, only what the VM's making read).
+    if (!watch_slot_count.load(std::memory_order_acquire) && !running_guest_code()) read_watchpoint_count();
+    return watch_slot_count.load(std::memory_order_acquire);
+}
+
+bool set_watchpoint(unsigned slot, uint64_t address, uint64_t bytes, bool read, bool write) {
+    if (slot >= watchpoint_count() || !bytes || (!read && !write)) return false;
+    // DBGWCRn_EL1: E (bit 0), PAC 0b11 (EL1 and EL0, bits 1-2), LSC (loads bit 3, stores bit 4), BAS
+    // (the doubleword's bytes, bits 5-12), MASK (low address bits ignored, bits 24-28; BAS all ones).
+    uint64_t value{}, bas{}, mask{};
+    if ((address & 7) + bytes <= 8) {
+        value = address & ~7ull;
+        bas = ((1ull << bytes) - 1) << (address & 7);
+    } else {
+        if (bytes < 8 || (bytes & (bytes - 1)) || (address & (bytes - 1)) || bytes > (1ull << 31)) return false;
+        value = address;
+        bas = 0xFF;
+        mask = static_cast<uint64_t>(__builtin_ctzll(bytes));
+    }
+    const uint64_t control = 1 | (3u << 1) | ((read ? 1u : 0u) << 3) | ((write ? 1u : 0u) << 4) | (bas << 5) | (mask << 24);
+    {
+        const std::lock_guard held(watch_mutex);
+        watch_slots[slot] = {value, control};
+    }
+    watch_generation.fetch_add(1, std::memory_order_acq_rel);
+    return true;
+}
+
+void clear_watchpoint(unsigned slot) {
+    if (slot >= max_watch_slots) return;
+    {
+        const std::lock_guard held(watch_mutex);
+        watch_slots[slot] = {};
+    }
+    watch_generation.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void set_watch_handler(watch_handler handler, void *opaque) {
+    watch_opaque = opaque;
+    watch_callback = handler;
+}
+
+void set_watch_vcpus(uint64_t mask) {
+    if (watch_vcpus.exchange(mask, std::memory_order_acq_rel) != mask) watch_generation.fetch_add(1, std::memory_order_acq_rel);
+}
+
+// The slots into this vCPU's debug registers (armed, or each off while it steps past a hit), and
+// its debug exceptions trapped while any is armed. On the vCPU's own thread.
+static bool apply_watchpoints(hv_vcpu_t vcpu, unsigned index, uint64_t &applied, bool armed) {
+    watch_slot slots[max_watch_slots];
+    uint64_t generation;
+    {
+        const std::lock_guard held(watch_mutex);
+        std::copy(std::begin(watch_slots), std::end(watch_slots), slots);
+        generation = watch_generation.load(std::memory_order_acquire);
+    }
+    // A vCPU left out (set_watch_vcpus) arms none.
+    if (index >= 64 || !((watch_vcpus.load(std::memory_order_acquire) >> index) & 1))
+        for (watch_slot &slot : slots) slot = {};
+    bool any = false;
+    const unsigned count = watchpoint_count();
+    for (unsigned n = 0; n < count; ++n) {
+        const auto wvr = static_cast<hv_sys_reg_t>(HV_SYS_REG_DBGWVR0_EL1 + 8 * n), wcr = static_cast<hv_sys_reg_t>(HV_SYS_REG_DBGWCR0_EL1 + 8 * n);
+        if (hv_vcpu_set_sys_reg(vcpu, wvr, slots[n].value) != HV_SUCCESS) return false;
+        if (hv_vcpu_set_sys_reg(vcpu, wcr, armed ? slots[n].control : slots[n].control & ~1ull) != HV_SUCCESS) return false;
+        any |= (slots[n].control & 1) != 0;
+    }
+    uint64_t mdscr{};
+    if (hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_MDSCR_EL1, &mdscr) != HV_SUCCESS) return false;
+    mdscr = any ? mdscr | MDSCR_MDE : mdscr & ~MDSCR_MDE;
+    if (hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_MDSCR_EL1, mdscr) != HV_SUCCESS) return false;
+    if (hv_vcpu_set_trap_debug_exceptions(vcpu, any) != HV_SUCCESS) return false;
+    applied = generation;
+    return true;
 }
 
 extern "C" void el1_in_place_service(const fault_context *context) {
@@ -1297,6 +1410,7 @@ int enter(int (*fn)(void *), void *arg) {
         EL1_CHECK(hv_vm_create(cfg));
         vm_live = true;
         os_release(cfg);
+        read_watchpoint_count();
         for (const auto &span : resident_backings)
             EL1_CHECK(mapping_audit::map(reinterpret_cast<void *>(span.host), span.ipa, span.bytes,
                                 HV_MEMORY_READ | HV_MEMORY_WRITE, "registered-backing"));
@@ -1510,6 +1624,8 @@ int enter(int (*fn)(void *), void *arg) {
     } running;
     for (;;) {
         if (first_vcpu) pc_profile::session.before_run(vcpu);
+        if (!this_vcpu->watch_stepping && this_vcpu->watch_applied != watch_generation.load(std::memory_order_acquire))
+            EL1_CHECK(apply_watchpoints(vcpu, vcpu_index, this_vcpu->watch_applied, true) ? HV_SUCCESS : HV_ERROR);
         if (several && signal.kicked.load(std::memory_order_relaxed)) take_kick(vcpu, vcpu_index);
         vcpu_sampler &sampler = vcpu_samplers[vcpu_index];
         const bool sampling_now = vcpu_sampling_on.load(std::memory_order_relaxed);
@@ -1576,6 +1692,30 @@ int enter(int (*fn)(void *), void *arg) {
         }
         const uint64_t syn = exit_info->exception.syndrome;
         const unsigned ec = static_cast<unsigned>(syn >> 26) & 0x3F;
+        // A watchpoint (from EL1, taken to EL2: EC 0x34), before the access: the handler, then a step
+        // past it with the watchpoints off; the step's exit (EC 0x32) arms them again.
+        if (exit_info->reason == HV_EXIT_REASON_EXCEPTION && ec == 0x34) {
+            ++watch_hits;
+            uint64_t pc{}, mdscr{}, cpsr{};
+            EL1_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_PC, &pc));
+            if (watch_callback)
+                watch_callback(watch_opaque, vcpu_index, pc, exit_info->exception.virtual_address, (syn & (1u << 6)) != 0);
+            EL1_CHECK(apply_watchpoints(vcpu, vcpu_index, this_vcpu->watch_applied, false) ? HV_SUCCESS : HV_ERROR);
+            EL1_CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_MDSCR_EL1, &mdscr));
+            EL1_CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_MDSCR_EL1, mdscr | MDSCR_SS));
+            EL1_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_CPSR, &cpsr));
+            EL1_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_CPSR, cpsr | PSTATE_SS));
+            this_vcpu->watch_stepping = true;
+            continue;
+        }
+        if (exit_info->reason == HV_EXIT_REASON_EXCEPTION && ec == 0x32 && this_vcpu->watch_stepping) {
+            uint64_t mdscr{};
+            this_vcpu->watch_stepping = false;
+            EL1_CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_MDSCR_EL1, &mdscr));
+            EL1_CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_MDSCR_EL1, mdscr & ~MDSCR_SS));
+            EL1_CHECK(apply_watchpoints(vcpu, vcpu_index, this_vcpu->watch_applied, true) ? HV_SUCCESS : HV_ERROR);
+            continue;
+        }
         if (exit_info->reason == HV_EXIT_REASON_EXCEPTION && ec == 0x01 && (service_timer_handler || several)) {
             // WFI/WFE: guest virtual counter + offset = host absolute time.
             uint64_t ctl{}, compare{}, offset{};

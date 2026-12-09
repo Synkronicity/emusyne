@@ -35,6 +35,12 @@ void timer_registers::timer_state(uint64_t &ctl, uint64_t &cval, uint64_t &count
     masked = false;
 }
 void set_in_place_service(in_place_service, void *) {}
+// No hardware watchpoints here yet (el1_host.h): set_watchpoint refuses.
+unsigned watchpoint_count() { return 0; }
+bool set_watchpoint(unsigned, uint64_t, uint64_t, bool, bool) { return false; }
+void clear_watchpoint(unsigned) {}
+void set_watch_handler(watch_handler, void *) {}
+void set_watch_vcpus(uint64_t) {}
 bool set_checkpoint_page(void *, checkpoint_handler, void *) { return false; }
 void unprotect_checkpoint() {}
 bool set_checkpoint_page(unsigned, void *, checkpoint_handler, void *) { return false; }
@@ -154,6 +160,12 @@ void timer_registers::timer_state(uint64_t &ctl, uint64_t &cval, uint64_t &count
     masked = false;
 }
 void set_in_place_service(in_place_service, void *) {}
+// No hardware watchpoints here yet (el1_host.h): set_watchpoint refuses.
+unsigned watchpoint_count() { return 0; }
+bool set_watchpoint(unsigned, uint64_t, uint64_t, bool, bool) { return false; }
+void clear_watchpoint(unsigned) {}
+void set_watch_handler(watch_handler, void *) {}
+void set_watch_vcpus(uint64_t) {}
 bool set_checkpoint_page(void *, checkpoint_handler, void *) { return false; }
 void unprotect_checkpoint() {}
 bool set_checkpoint_page(unsigned, void *, checkpoint_handler, void *) { return false; }
@@ -262,6 +274,12 @@ void timer_registers::timer_state(uint64_t &ctl, uint64_t &cval, uint64_t &count
     masked = false;
 }
 void set_in_place_service(in_place_service, void *) {}
+// No hardware watchpoints here yet (el1_host.h): set_watchpoint refuses.
+unsigned watchpoint_count() { return 0; }
+bool set_watchpoint(unsigned, uint64_t, uint64_t, bool, bool) { return false; }
+void clear_watchpoint(unsigned) {}
+void set_watch_handler(watch_handler, void *) {}
+void set_watch_vcpus(uint64_t) {}
 bool set_checkpoint_page(void *, checkpoint_handler, void *) { return false; }
 void unprotect_checkpoint() {}
 bool set_checkpoint_page(unsigned, void *, checkpoint_handler, void *) { return false; }

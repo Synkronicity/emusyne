@@ -417,6 +417,10 @@ struct engine {
     void link_native(block *b);
   public:
     u64 links_made{};
+    // The guest instruction native code at `native_pc` runs (a site's: a memory access's), or false
+    // where it is no native block's (the interpreter's own code, say) or the engine's lock is held
+    // elsewhere (tried, not waited for: a hardware watchpoint's handler asks, wherever it stopped).
+    bool guest_pc_at(u64 native_pc, u64 &guest_pc);
   private:
     bool native_fault(u32 linear, bool write, bool outside, const u64 *gprs, const u64 *simd, u64 pc);
     // A chain entered with x22 the run-state context the core's state wants (section 3).

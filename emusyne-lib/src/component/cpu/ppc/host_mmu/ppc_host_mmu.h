@@ -64,6 +64,15 @@ void invalidate(u32 linear);
 void revoke_physical(u32 physical_page);
 // Every mapping of the physical pages from `begin` to `end` (bytes), in every context.
 void revoke_physical_range(u32 begin, u32 end);
+// EMUSYNE_HW_WATCH builds (helpers/host_debug.h): the host CPU's watchpoints on `bytes` of RAM at
+// `physical` (one 4 KB page at most), through every view the layer has of them: RAM's own at once,
+// and each window page as it is mapped onto them, its watchpoint freed as it is revoked
+// (helpers/host_memory/watch.inc); the page is revoked from every window first, so each view in use
+// is mapped and armed again. False where not built in, the host gives none, or not one page's.
+bool watch(u32 physical, u32 bytes, bool read, bool write);
+void unwatch();
+// A watched view's address: the physical address it shows; and how many views found no watchpoint.
+bool watched_physical(u64 address, u32 &physical, u64 &unplaced);
 // Every context's mappings.
 void invalidate_all();
 // `pages` linear pages from `linear` in every context whose key `match` accepts (other vCPUs'

@@ -22,6 +22,7 @@
 #include "helpers/hardware_session.h"
 #include "helpers/host_language.h"
 #include "helpers/cpu_workers.h"
+#include "helpers/host_debug.h"
 #include "helpers/jit_guards.h"
 #include "helpers/host_time_zone.h"
 #include <ctime>
@@ -276,6 +277,32 @@ void core::reset() {
     if (!ram) {
         threads[0].stop("cannot allocate %llu MB of RAM", static_cast<unsigned long long>(RAM_SIZE >> 20));
         return;
+    }
+    // XBOX360_HW_WATCH=physical,bytes[,r|w|rw][,hits][,fFRAME] (xbox360_bus.h): parsed here, armed at
+    // FRAME by the host memory layer (PPC::host_mmu::watch).
+    if (const char *w = test_env("XBOX360_HW_WATCH"); w && *w && !hw_watch.bytes) {
+        char *end{};
+        hw_watch.physical = static_cast<u32>(std::strtoul(w, &end, 0));
+        hw_watch.bytes = end && *end == ',' ? static_cast<u32>(std::strtoul(end + 1, &end, 0)) : 8u;
+        while (end && *end == ',') {
+            ++end;
+            if (*end == 'r' || *end == 'w') {
+                hw_watch.read = hw_watch.write = false;
+                for (; *end == 'r' || *end == 'w'; ++end) (*end == 'r' ? hw_watch.read : hw_watch.write) = true;
+            } else if (*end == 'f') {
+                hw_watch.from_frame = std::strtoull(end + 1, &end, 0);
+            } else {
+                hw_watch.budget = std::strtoull(end, &end, 0);
+            }
+        }
+        if (!EMUSYNE_HW_WATCH) {
+            std::fprintf(stderr, "[xbox360] XBOX360_HW_WATCH: this build has no watch (build with -DEMUSYNE_HW_WATCH=1): nothing watched\n");
+            hw_watch.bytes = 0;
+        } else if (!hw_watch.bytes || (hw_watch.physical & 0xfff) + hw_watch.bytes > 0x1000 || hw_watch.physical + hw_watch.bytes > RAM_SIZE) {
+            std::fprintf(stderr, "[xbox360] XBOX360_HW_WATCH: %#x bytes at %#x: one 4 KB page of RAM at most; nothing watched\n",
+                         hw_watch.bytes, hw_watch.physical);
+            hw_watch.bytes = 0;
+        }
     }
     // XBOX360_TRACE=N prints thread XBOX360_TRACE_THREAD's (0 unless given) first N instructions,
     // or N from its XBOX360_TRACE_FROM'th on (through the interpreter: set XBOX360_NO_CI=1 to see
@@ -804,6 +831,76 @@ bool core::get_perf(perf_report &out) {
     return true;
 }
 
+// A watchpoint's hit, on the vCPU's thread outside the VM, before the access: its guest pc (a native
+// code site's, else the interpreter's instruction on this thread) and the doubleword there.
+void core::hw_watch_hit(void *opaque, unsigned vcpu, u64 pc, u64 address, bool write) {
+    auto &m = *static_cast<core *>(opaque);
+    auto &w = m.hw_watch;
+    u64 guest = 0;
+    const bool native = m.ci.guest_pc_at(pc, guest);
+    const PPC::core *c = tls_cpu;
+    if (!native && c) guest = c->cia;
+    const std::lock_guard held(w.lock);
+    if (w.off) return;
+    // No guest thread on this vCPU (the emulator's own work): counted apart, outside the budget.
+    if (!native && !c) {
+        ++w.own;
+        return;
+    }
+    u64 physical = ~0ull;
+    if (u32 at{}; PPC::host_mmu::watched_physical(address, at, w.unplaced)) physical = at;
+    u8 before[8]{};
+    if (physical != ~0ull && m.ram) std::memcpy(before, m.ram + (physical & ~7ull), 8);
+    ++w.hits;
+    const bool first = !w.by_pc.count(guest);
+    auto &counts = w.by_pc[guest];
+    ++counts[write ? 1 : 0];
+    // A guest pc's first hit: its code around it, read through the hitting thread's own translation
+    // (the thread stopped at the access: its state as it ran), and its registers.
+    if (first && c && w.by_pc.size() <= 64) {
+        std::fprintf(stderr, "[hw watch] guest pc %08llx's code (thread %u, msr %016llx):\n", static_cast<unsigned long long>(guest),
+                     static_cast<unsigned>(c->regs.pir), static_cast<unsigned long long>(c->regs.msr));
+        for (u64 ea = guest - 4 * 40; ea <= guest + 4 * 12; ea += 4) {
+            const translation tr = m.translate(ea, access::fetch);
+            if (tr.what != translation::kind::ram || tr.physical + 4 > RAM_SIZE) {
+                std::fprintf(stderr, "[hw watch]   %08llx (does not translate)\n", static_cast<unsigned long long>(ea));
+                continue;
+            }
+            const u8 *b = m.ram + tr.physical;
+            const u32 op = u32{b[0]} << 24 | u32{b[1]} << 16 | u32{b[2]} << 8 | b[3];
+            char text[80];
+            PPC::disassemble(op, ea, text, sizeof text);
+            std::fprintf(stderr, "[hw watch]   %s%08llx %08x %s\n", ea == guest ? ">" : " ", static_cast<unsigned long long>(ea), op, text);
+        }
+    }
+    // Each pc's first 8 hits.
+    if (counts[0] + counts[1] <= 8)
+        std::fprintf(stderr,
+                     "[hw watch] vcpu %u thread %d %s at guest pc %08llx (%s, host pc %#llx): physical %08llx, its doubleword before "
+                     "%02x%02x%02x%02x %02x%02x%02x%02x\n",
+                     vcpu, c ? static_cast<int>(c->regs.pir) : -1, write ? "write" : "read", static_cast<unsigned long long>(guest),
+                     native ? "native code" : "interpreter", static_cast<unsigned long long>(pc), static_cast<unsigned long long>(physical),
+                     before[0], before[1], before[2], before[3], before[4], before[5], before[6], before[7]);
+    if (w.hits >= w.budget) {
+        w.off = true;
+        PPC::host_mmu::unwatch();
+        std::fprintf(stderr, "[hw watch] %llu hits: the watchpoints cleared\n", static_cast<unsigned long long>(w.hits));
+    }
+}
+
+void core::hw_watch_report() {
+    const std::lock_guard held(hw_watch.lock);
+    if (!hw_watch.bytes) return;
+    std::vector<std::pair<u64, std::array<u64, 2>>> rows(hw_watch.by_pc.begin(), hw_watch.by_pc.end());
+    std::sort(rows.begin(), rows.end(), [](const auto &a, const auto &b) { return a.second[0] + a.second[1] > b.second[0] + b.second[1]; });
+    std::fprintf(stderr, "[xbox360] XBOX360_HW_WATCH: %llu hits by %zu guest pcs (%llu with no guest thread; %llu views found no watchpoint)%s\n",
+                 static_cast<unsigned long long>(hw_watch.hits), rows.size(), static_cast<unsigned long long>(hw_watch.own),
+                 static_cast<unsigned long long>(hw_watch.unplaced), hw_watch.off ? ", cleared at the budget" : "");
+    for (size_t k = 0; k < rows.size() && k < 60; ++k)
+        std::fprintf(stderr, "[xbox360]   pc %08llx: %llu reads, %llu writes\n", static_cast<unsigned long long>(rows[k].first),
+                     static_cast<unsigned long long>(rows[k].second[0]), static_cast<unsigned long long>(rows[k].second[1]));
+}
+
 bool core::free_turn(PPC::core &c) {
     if (g_jit_guards.count_turns) __atomic_add_fetch(&g_jit_guards.turns[c.regs.pir], 1, __ATOMIC_RELAXED);
     free_parked[c.regs.pir] = false;
@@ -874,6 +971,23 @@ bool core::free_turn(PPC::core &c) {
         perf_cycles[t].store(c.cycles, std::memory_order_release);
     }
     if (PPC::jit::cycle_tally && !smt_running[t]) smt_mark(t, true, run_from);
+    if (hw_watch.bytes && g_host_debug.current_vcpu && g_host_debug.set_watch_vcpus && frames >= hw_watch.from_frame) [[unlikely]] {
+        if (!hw_watch.active.load(std::memory_order_acquire)) {
+            const std::lock_guard held(hw_watch.lock);
+            if (!hw_watch.active.load(std::memory_order_relaxed)) {
+                // The host memory layer arms each view of the bytes as it maps it (watch.inc).
+                const bool armed = PPC::host_mmu::watch(hw_watch.physical, hw_watch.bytes, hw_watch.read, hw_watch.write);
+                std::fprintf(stderr, "[xbox360] XBOX360_HW_WATCH: %s at frame %llu\n", armed ? "armed" : "the host memory layer refused it",
+                             static_cast<unsigned long long>(frames));
+                if (!armed) hw_watch.off = true;
+                hw_watch.active.store(true, std::memory_order_release);
+            }
+        }
+        const unsigned v = g_host_debug.current_vcpu();
+        const u64 bit = v < 64 ? u64{1} << v : 0;
+        if (bit && !(hw_watch.vcpus.load(std::memory_order_relaxed) & bit))
+            g_host_debug.set_watch_vcpus(hw_watch.vcpus.fetch_or(bit, std::memory_order_acq_rel) | bit);
+    }
     if (ci_enabled) ci.run(c, FREE_CHUNK);
     else c.run(FREE_CHUNK);
     perf_run_ticks[t].fetch_add(host_clock.counter() - run_from, std::memory_order_relaxed);
@@ -1132,6 +1246,7 @@ void core::free_stop() {
     std::fprintf(stderr, "[xbox360] free running stopped at %llu machine cycles (%llu kicks); the audio's milliseconds: %llu by idle threads, %llu by thread 0\n",
                  static_cast<unsigned long long>(machine_cycles), static_cast<unsigned long long>(free_kicks.load()),
                  static_cast<unsigned long long>(audio_by_pool.load()), static_cast<unsigned long long>(audio_by_thread0.load()));
+    hw_watch_report();
     if (xenos_gpu.cp.keep_resolves)
     {
         const auto &k = xenos_gpu.cp.kept_release_causes;
@@ -1424,6 +1539,22 @@ void core::run_free(u64 budget) {
             // A running thread's expiry takes its chain's budget (jit_guards::kick_budget, as a
             // kick's): no page table edited (a sleeping one's wait ends by itself).
             g_jit_guards.timer_events = arm_running;
+        }
+        // XBOX360_HW_WATCH: the hit handler set here, inside the VM, the host's watchpoints known; the
+        // watch itself armed at its start frame (free_turn).
+        if (hw_watch.bytes && !hw_watch.active.load(std::memory_order_acquire) && !hw_watch.off) {
+            if (!g_host_debug.set_watchpoint || !g_host_debug.watchpoints || !g_host_debug.watchpoints()) {
+                std::fprintf(stderr, "[xbox360] XBOX360_HW_WATCH: this host gives no hardware watchpoints (EL1 under HVF only): nothing watched\n");
+                hw_watch.bytes = 0;
+            } else {
+                std::fprintf(stderr, "[xbox360] XBOX360_HW_WATCH: %#x bytes at physical %08x, %s%s, %llu hits; %u watchpoints\n", hw_watch.bytes,
+                             hw_watch.physical, hw_watch.read ? "reads" : "", hw_watch.write ? (hw_watch.read ? " and writes" : "writes") : "",
+                             static_cast<unsigned long long>(hw_watch.budget), g_host_debug.watchpoints());
+                g_host_debug.set_watch_handler(&core::hw_watch_hit, this);
+                // Only vCPUs a guest thread runs on arm them (free_turn adds each): the device
+                // thread's own reads of the same RAM are not the guest's.
+                if (g_host_debug.set_watch_vcpus) g_host_debug.set_watch_vcpus(0);
+            }
         }
         for (u32 t = 0; t < THREADS; ++t) free_cycles_from[t] = threads[t].cycles;
         free_counter_from = host_clock.counter();

@@ -829,6 +829,24 @@ struct core final : jsm_system {
     bool sata_trace{};
     // XBOX360_WATCH=physical,length (xbox360_memory.cpp, watch_write).
     u64 watch_physical{}, watch_length{}, watch_printed{};
+    // XBOX360_HW_WATCH=physical,bytes[,r|w|rw][,hits][,fFRAME] (EMUSYNE_HW_WATCH builds, where the host
+    // gives watchpoints: helpers/host_debug.h): the host CPU's watchpoints on those bytes of RAM (one
+    // 4 KB page at most) from that frame on, through every view the host memory layer has of them
+    // (PPC::host_mmu::watch), armed on the vCPUs the guest's threads run on (not the device thread's).
+    // Each guest pc's first 8 hits print its thread and the doubleword there before the access, its
+    // first one its code (a native code site's instruction, else the interpreter's); hits are counted
+    // by guest pc, printed at the stop. After `hits` hits (5000) the watch ends, the run back to speed.
+    struct hw_watch_state {
+        u32 physical{}, bytes{};
+        bool read{true}, write{true}, off{};
+        u64 budget{5000}, hits{}, unplaced{}, own{}, from_frame{};
+        std::atomic<u64> vcpus{}; // the vCPUs guest threads have run on: the ones that arm them
+        std::atomic<bool> active{}; // armed (or refused) at the start frame
+        std::mutex lock;
+        std::map<u64, std::array<u64, 2>> by_pc; // guest pc: reads, writes
+    } hw_watch;
+    static void hw_watch_hit(void *opaque, unsigned vcpu, u64 pc, u64 address, bool write);
+    void hw_watch_report();
     void watch_write(const u8 *p, u64 ea, u32 size, u64 value);
     // A cache of RAM translations in front of translate(): per thread and access kind, 256 4 KB pages
     // direct-mapped. An entry holds while its page, the MSR's translation bits (IR, DR, PR, HV) and

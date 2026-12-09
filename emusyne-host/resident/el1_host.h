@@ -153,6 +153,22 @@ unsigned current_vcpu();
 // Ends the vCPU's WFI sleep, from any thread. A wake that comes while it runs is kept and ends
 // its next WFI at once; wakes before it sleeps again are one wake.
 void wake(unsigned vcpu);
+// Hardware watchpoints: the host CPU's own (AArch64 DBGWVRn_EL1/DBGWCRn_EL1). A data access by
+// code in the VM that touches [address, address + bytes) of its virtual addresses stops before the
+// access; the watch handler (one per process) runs on that vCPU's thread outside the VM, given the
+// code's pc, the address the access touched and its direction; then the access runs, the
+// watchpoints off for that one step, and the vCPU goes on. `bytes`: within one aligned doubleword,
+// or a power of two from 8 to 2 GB at an address aligned to it. A slot set or cleared takes effect
+// on each vCPU when it next enters the VM (a running vCPU's next exit). watchpoint_count() slots
+// (the CPU's; 0 where the backend has none: KVM and WHP so far, whose set_watchpoint is false).
+using watch_handler = void (*)(void *opaque, unsigned vcpu, uint64_t pc, uint64_t address, bool write);
+unsigned watchpoint_count();
+bool set_watchpoint(unsigned slot, uint64_t address, uint64_t bytes, bool read, bool write);
+void clear_watchpoint(unsigned slot);
+void set_watch_handler(watch_handler handler, void *opaque);
+// The vCPUs that arm the watchpoints (bit n: vCPU n; all at first): a machine whose own device
+// threads touch what its guest's are watched for leaves theirs out.
+void set_watch_vcpus(uint64_t mask);
 // In-place service: it runs with C's floating-point control, FPCR 0.
 using in_place_service = void (*)(void *opaque, const fault_context &context);
 void set_in_place_service(in_place_service service, void *opaque);

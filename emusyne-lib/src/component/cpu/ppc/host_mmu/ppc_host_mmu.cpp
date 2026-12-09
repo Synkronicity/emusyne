@@ -8,6 +8,7 @@
 
 #if !defined(_WIN32)
 #include "helpers/console_diagnostics.h"
+#include "helpers/host_debug.h"
 #include "helpers/host_memory/runs.h"
 #include "helpers/host_memory/protection.h"
 #include <sys/mman.h>
@@ -161,6 +162,7 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical, void *ent
                                    const dispatch_source_span *sources, u32 source_count,
                                    validation_chain *validations);
 
+#include "helpers/host_memory/watch.inc"
 #include "helpers/host_memory/backing.inc"
 #include "helpers/host_memory/aperture.inc"
 #include "helpers/host_memory/window_set.inc"
@@ -224,6 +226,57 @@ void revoke_physical(u32 physical_page) {
 }
 
 void revoke_physical_range(u32 begin, u32 end) { revoke_pending_ram(begin & ~0xfffu, end, {}, nullptr); }
+
+bool watch(u32 physical, u32 bytes, bool read, bool write) {
+#if EMUSYNE_HW_WATCH
+    if (!g_host_debug.set_watchpoint || !g_host_debug.watchpoints || !g_host_debug.watchpoints() || !g_backing.ram) return false;
+    if (!bytes || (!read && !write) || (physical & 0xfffu) + bytes > 0x1000 || u64{physical} + bytes > g_backing.ram_bytes) return false;
+    unwatch();
+    {
+        const std::lock_guard held(g_hw_watch_lock);
+        g_hw_watch.physical = physical;
+        g_hw_watch.bytes = bytes;
+        g_hw_watch.read = read;
+        g_hw_watch.write = write;
+        g_hw_watch.unplaced = 0;
+        g_hw_watch.slots.clear();
+        hw_watch_arm(reinterpret_cast<u64>(g_backing.ram) + physical);
+        if (g_hw_watch.slots.empty()) return false;
+        g_hw_watch.on = true;
+    }
+    // The windows that show the page now: revoked, so each in use faults, is mapped again and armed.
+    revoke_physical_range(physical & ~0xfffu, (physical & ~0xfffu) + 0x1000);
+    return true;
+#else
+    (void)physical, (void)bytes, (void)read, (void)write;
+    return false;
+#endif
+}
+
+void unwatch() {
+#if EMUSYNE_HW_WATCH
+    const std::lock_guard held(g_hw_watch_lock);
+    for (size_t slot = 0; slot < g_hw_watch.slots.size(); ++slot)
+        if (g_hw_watch.slots[slot].live) g_host_debug.clear_watchpoint(static_cast<unsigned>(slot));
+    g_hw_watch.slots.clear();
+    g_hw_watch.on = false;
+#endif
+}
+
+bool watched_physical(u64 address, u32 &physical, u64 &unplaced) {
+#if EMUSYNE_HW_WATCH
+    const std::lock_guard held(g_hw_watch_lock);
+    unplaced = g_hw_watch.unplaced;
+    for (const auto &v : g_hw_watch.slots)
+        if (v.live && address >= v.address && address < v.address + g_hw_watch.bytes) {
+            physical = g_hw_watch.physical + static_cast<u32>(address - v.address);
+            return true;
+        }
+#else
+    (void)address, (void)physical, (void)unplaced;
+#endif
+    return false;
+}
 
 void invalidate_all() {
     [[maybe_unused]] const layer_guard held_layer;
@@ -312,6 +365,9 @@ void invalidate(u32) {}
 void invalidate_matching(u32, u32, bool (*)(u64, void *), void *) {}
 void revoke_physical(u32) {}
 void revoke_physical_range(u32, u32) {}
+bool watch(u32, u32, bool, bool) { return false; }
+void unwatch() {}
+bool watched_physical(u64, u32 &, u64 &) { return false; }
 void invalidate_all() {}
 void *publish(u8, u32, u32, void *) { return nullptr; }
 void invalidate_code(u32) {}

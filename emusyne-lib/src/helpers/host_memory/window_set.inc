@@ -31,6 +31,7 @@ static void publish_context_token(window_context *context) {
 }
 
 static void revoke_views(u8 *pool, u64 offset, size_t length, u8 flags) {
+    if (flags & 1) hw_watch_revoked(pool + offset, length);
     if (policy_revoke_views(pool, offset, length, flags)) return;
     if (flags & 1) revoke(pool + offset, length);
     else if ((flags & WRITE_VIEWS) && protect_memory(pool + offset, length, PROT_READ)) std::abort();
@@ -441,6 +442,7 @@ bool map_pages(u32 linear, u32 physical, u32 count, bool write) {
         publish_mapped_page(linear_page, mapped_physical_page, alias);
     }
     if (view >= 0 && !policy_map_views(static_cast<u32>(view), linear, offset, count)) std::abort();
+    if (!lfb) hw_watch_mapped(vcpu().window_pool, linear, physical, count);
     sync_current_context();
     if (write) g_counters.write_maps += count;
     else g_counters.read_maps += count;
