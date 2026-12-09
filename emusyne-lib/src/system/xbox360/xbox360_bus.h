@@ -872,6 +872,10 @@ private:
     enum generation_cause : u8 { GEN_SEGMENT = 1, GEN_ALL_SEGMENTS, GEN_HRMOR, GEN_CONTEXT, GEN_TLB_NO_LAYER, GEN_TLB_VSID0,
                                  GEN_TLB_PAST_SEGMENT, GEN_TLB_MANY_EAS, GEN_TLB_4GB, GEN_CAUSES };
     std::array<u64, GEN_CAUSES> generation_causes{}, profile_generation_causes{};
+    // LPCR, LPIDR and HID6 writes: [register][0 the same value, 1 changed]; the changes by the
+    // writer's PC (machine lock).
+    std::array<std::array<std::atomic<u64>, 2>, 3> context_writes{};
+    std::map<u64, u64> context_change_pcs;
     u8 generation_cause_now{};
     void print_generation_causes(const std::array<u64, GEN_CAUSES> *from, double secs);
     // TLB entry changes taken page by page, not as a new generation (precise_tlb_change).

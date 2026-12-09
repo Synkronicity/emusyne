@@ -169,6 +169,21 @@ translation core::classify(translation t, u64 physical) {
 // SLBs reach its VSID from (precise_tlb_change); any other change starts a new generation of every
 // context (mapping_changes, in the CI's key). XBOX360_MMU_TRACE=1 prints them.
 void core::mapping_changed(const PPC::mapping_change &c) {
+    if (c.kind == PPC::mapping_change::context) {
+        // LPCR, LPIDR or HID6 written: a new generation only where a bit translations depend on
+        // changed. Of LPCR that is TL alone (a store through an entry with C clear faults: translate);
+        // its interrupt routing (LPES) is read as each interrupt is taken, and RMI, RMLS and the rest
+        // are not modelled. The 17559 hypervisor flips LPCR's RMI (0x400 and 0x402) at its vector
+        // 0x380 (+0x28), ~10 times a second in Dishonored, each of which had started a new generation
+        // of every context: every thread's pages faulted in again (2026-12-09). Counted by register,
+        // and the changes by the writer's address (report_stop).
+        const u32 which = c.begin == 318 ? 0 : c.begin == 319 ? 1 : 2;
+        const bool matters = which == 0 ? (c.end & PPC::LPCR_TL) != 0 : c.end != 0;
+        context_writes[which][matters ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+        if (!matters) return;
+        const machine_guard guard(*this);
+        if (context_change_pcs.size() < 64 || context_change_pcs.contains(cpu().regs.pc)) ++context_change_pcs[cpu().regs.pc];
+    }
     const machine_guard guard(*this);
     // A specialized device cell's address may reach elsewhere now. A TLB entry's change reaches
     // only the EAs the changing core's two threads' SLBs give its VSID (as precise_tlb_change finds

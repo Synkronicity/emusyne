@@ -46,9 +46,11 @@ u8 lru_touch(u8 lru, u32 way) {
         default: return static_cast<u8>(lru & ~1 & ~4);       // to A/B, and to C
     }
 }
+// On by default (XBOX360_TLB_VICTIMS=0 turns it off): Dishonored's boat ran at a quarter of its
+// speed without it (2026-12-09).
 const bool victims_on = [] {
     const char *v = std::getenv("XBOX360_TLB_VICTIMS");
-    return v && *v && *v != '0';
+    return !v || *v != '0';
 }();
 // A writer of the shared TLB (tlb_commit, tlb_invalidate): the writers' lock, then the sequence made
 // odd for the time of the write and even again after it, so a lookup on another host thread sees
@@ -226,8 +228,9 @@ void core::tlb_commit_held() {
     for (u32 way = 0; way < TLB_WAYS; ++way) {
         if (!(ts & (8u >> way))) continue;
         const u32 slot = ti * TLB_WAYS + way;
-        if (tlb_entry &old = shared->tlb[slot]; victims_on && old.valid() && old.vsid != 0) {
-            // Out of the class, on into its victims: no notice, it still translates.
+        if (tlb_entry &old = shared->tlb[slot]; victims_on && e.valid() && old.valid() && old.vsid != 0) {
+            // Pushed out by another entry: on into the class's victims, no notice, it still
+            // translates. (An entry written invalid over it is an invalidation: it goes.)
             const u32 at = shared->tlb_victim_next[ti]++ % core_shared::TLB_VICTIMS;
             tlb_victim_drop(ti, at);
             shared->tlb_victim[ti][at] = old;

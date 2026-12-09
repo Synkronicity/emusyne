@@ -132,6 +132,7 @@ bool run_host_call(struct core &c, u32 op, u64 cia, u64 &cycles);
 struct mapping_change {
     enum kind_t : u8 { tlb_entry, segment, all_segments, real_mode_offset, context } kind{};
     u64 vsid{}, begin{}, end{}; // tlb_entry: VSID and [begin, end) within its segment; segment: ESID in begin
+    // context: the SPR in begin, the bits its write changed in end (0: the same value again).
     // tlb_entry: the change took the core's count of VSID-0 entries (core_shared::tlb_vsid0) to or from
     // zero (real mode below 256 MB starts or stops going through the TLB).
     bool vsid0_edge{};
@@ -332,10 +333,12 @@ struct core_shared {
     // Each class's 3-bit pseudo-LRU tree (CBE Handbook 4.2.7.3, Figure 4-7): bit 0 picks the pair
     // (0 ways A/B, 1 ways C/D), bit 1 within A/B, bit 2 within C/D.
     u8 tlb_lru[TLB_CLASSES]{};
-    // XBOX360_TLB_VICTIMS=1: entries a commit pushes out of their class (VSID 0's excepted) go on
-    // translating from here until an invalidation reaches them or more push them out: a victim
-    // buffer beside the TLB, not the hardware's (the hypervisor's reloads were mostly of entries
-    // the class had lost moments before). The TLB's own ways, LRU and reads are as before.
+    // Entries a commit pushes out of their class for another (VSID 0's excepted) go on translating
+    // from here until an invalidation reaches them or more push them out: a victim buffer beside
+    // the TLB, not the hardware's (a larger TLB, which Book III leaves to the implementation; the
+    // hypervisor's reloads were mostly of entries the class had lost moments before: 91% at
+    // Dishonored's boat, which ran four times faster with it). The TLB's own ways, LRU and reads are
+    // as before. On by default; XBOX360_TLB_VICTIMS=0 turns it off.
     static constexpr u32 TLB_VICTIMS = 8;
     tlb_entry tlb_victim[TLB_CLASSES][TLB_VICTIMS]{};
     u8 tlb_victim_next[TLB_CLASSES]{};

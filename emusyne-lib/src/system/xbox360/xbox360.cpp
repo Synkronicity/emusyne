@@ -2335,6 +2335,18 @@ void core::print_generation_causes(const std::array<u64, GEN_CAUSES> *from, doub
                   : std::snprintf(line + n, sizeof line - n, " %s %llu;", names[k], static_cast<unsigned long long>(count));
     }
     if (any) std::fprintf(stderr, "%s\n", line);
+    if (!from) {
+        static constexpr const char *regs[3] = {"LPCR", "LPIDR", "HID6"};
+        for (u32 r = 0; r < 3; ++r)
+            if (const u64 same = context_writes[r][0].load(), changed = context_writes[r][1].load(); same || changed)
+                std::fprintf(stderr, "[xbox360]   %s written %llu times: %llu changed what translations depend on (a new generation each)\n", regs[r],
+                             static_cast<unsigned long long>(same + changed), static_cast<unsigned long long>(changed));
+        std::vector<std::pair<u64, u64>> pcs(context_change_pcs.begin(), context_change_pcs.end());
+        std::sort(pcs.begin(), pcs.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+        for (size_t i = 0; i < pcs.size() && i < 6; ++i)
+            std::fprintf(stderr, "[xbox360]     changed at %016llx: %llu\n", static_cast<unsigned long long>(pcs[i].first),
+                         static_cast<unsigned long long>(pcs[i].second));
+    }
 }
 
 void core::report_stop() {
