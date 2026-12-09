@@ -433,11 +433,15 @@ public:
     bool get_game_port_layout(jsm::systems system, std::string_view game_key, peripheral_profile &profile) const;
     bool has_game_port_layout(jsm::systems system, std::string_view game_key) const;
     void save_game_port_layout(jsm::systems system, std::string_view game_key, const peripheral_profile &profile);
-    // Deletes the game's layout and its mouse port.
+    // Deletes the game's layout, its mouse port and its microphone's removal.
     void delete_game_port_layout(jsm::systems system, std::string_view game_key);
     // The port whose light gun the mouse aims in that game ([peripheral.<mode>.game_mouse]): 0..4, -1 not set.
     int get_game_mouse_port(jsm::systems system, std::string_view game_key) const;
     void set_game_mouse_port(jsm::systems system, std::string_view game_key, int port);
+    // The user took the microphone the game is played with out of its controller ([peripheral.<mode>.game_microphone]
+    // = none): it is not plugged in for the game again until they plug one in or reset the game's layout.
+    bool get_game_microphone_removed(jsm::systems system, std::string_view game_key) const;
+    void set_game_microphone_removed(jsm::systems system, std::string_view game_key, bool removed);
     std::vector<std::string> list_peripheral_profiles(jsm::systems system) const;
 
     // Per-mode release gate (INI: [development_modes], stable mode ID = 0/1).

@@ -2968,6 +2968,25 @@ void AppSettings::delete_game_port_layout(jsm::systems system, std::string_view 
     m_ini.remove(game_port_layout_section(mode->id.value, game_key));
     const std::string mouse = peripheral_section(mode->id.value) + ".game_mouse";
     if (m_ini.has(mouse)) m_ini[mouse].remove(peripheral_game_selection_key(game_key));
+    const std::string microphone = peripheral_section(mode->id.value) + ".game_microphone";
+    if (m_ini.has(microphone)) m_ini[microphone].remove(peripheral_game_selection_key(game_key));
+    save();
+}
+
+bool AppSettings::get_game_microphone_removed(jsm::systems system, std::string_view game_key) const {
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+    if (!mode || game_key.empty()) return false;
+    const std::string section = peripheral_section(mode->id.value) + ".game_microphone";
+    const std::string key = peripheral_game_selection_key(game_key);
+    return m_ini.has(section) && m_ini.get(section).has(key) && m_ini.get(section).get(key) == "none";
+}
+
+void AppSettings::set_game_microphone_removed(jsm::systems system, std::string_view game_key, bool removed) {
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+    if (!mode || game_key.empty() || get_game_microphone_removed(system, game_key) == removed) return;
+    const std::string section = peripheral_section(mode->id.value) + ".game_microphone";
+    if (removed) m_ini[section][peripheral_game_selection_key(game_key)] = "none";
+    else if (m_ini.has(section)) m_ini[section].remove(peripheral_game_selection_key(game_key));
     save();
 }
 

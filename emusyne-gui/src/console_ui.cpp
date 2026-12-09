@@ -1330,6 +1330,86 @@ void console_ui::render_surround_question(imgui_emusyne_app &app) {
     else if (nav.back || clicked == 2) app.answer_surround_question(-1);
 }
 
+void console_ui::render_microphone_notice(imgui_emusyne_app &app) {
+    if (!app.microphone_panel_open()) {
+        // Closed, or the full GUI's window has it: the game plays again as it was.
+        if (microphone_paused && microphone_paused == app.fsys && app.fsys && app.fsys->run_state == FSS_pause)
+            resume_pending = true;
+        microphone_paused = nullptr;
+        microphone_panel_shown = false;
+        return;
+    }
+    using answer_t = imgui_emusyne_app::microphone_answer;
+    const imgui_emusyne_app::microphone_notice_state &n = app.microphone_notice;
+    std::vector<std::pair<answer_t, std::string>> answers;
+    if (n.mic_off) answers.emplace_back(answer_t::turn_on, "Turn the microphone on");
+    if (n.can_plug) answers.emplace_back(answer_t::plug_in, std::string("Plug in ") + n.device_label);
+    answers.emplace_back(answer_t::guide, "How to set it up");
+    answers.emplace_back(answer_t::not_now, "Not now");
+    const int count = static_cast<int>(answers.size());
+    const nav_input nav = read_nav();
+    const bool first = !microphone_panel_shown;
+    if (first) {
+        microphone_focus = 0;
+        if (app.fsys && app.fsys->run_state == FSS_play) {
+            app.do_pause();
+            microphone_paused = app.fsys;
+        }
+    }
+    microphone_panel_shown = true;
+    if (!first && nav.up) microphone_focus = (microphone_focus + count - 1) % count;
+    if (!first && nav.down) microphone_focus = (microphone_focus + 1) % count;
+    microphone_focus = std::clamp(microphone_focus, 0, count - 1);
+
+    const ImGuiViewport *vp = ImGui::GetMainViewport();
+    const float s = std::max(0.5f, vp->Size.y / DESIGN_HEIGHT);
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    dl->AddRectFilled(vp->Pos, {vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y}, rgba(0, 0, 0, 170));
+    const float w = std::min(820 * s, vp->Size.x - 32 * s), h = std::min(520 * s, vp->Size.y - 32 * s);
+    const ImVec2 a{vp->Pos.x + (vp->Size.x - w) * 0.5f, vp->Pos.y + (vp->Size.y - h) * 0.5f}, b{a.x + w, a.y + h};
+    dl->AddRectFilled(a, b, rgba(14, 16, 20, 250), 14 * s);
+    const float x = a.x + 32 * s, wrap = w - 64 * s;
+    text(dl, 28 * s, {x, a.y + 28 * s}, COL_TEXT, "Microphone");
+    float y = a.y + 78 * s;
+    std::string body = n.game + " uses a microphone.";
+    if (n.mic_off) body += "\nThe microphone is off in Settings.";
+    if (n.unplugged) body += "\nNo microphone is plugged into a controller.";
+    text(dl, 19 * s, {x, y}, COL_DIM, body.c_str(), wrap);
+    y += text_size(19 * s, body.c_str(), wrap).y + 18 * s;
+    const ImU32 accent = scaled(family_color("xbox"), 1.0f);
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const bool click = !first && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    bool chosen = !first && nav.accept;
+    const float row_h = 50 * s;
+    for (int i = 0; i < count; ++i, y += row_h) {
+        const ImVec2 ra{a.x + 16 * s, y}, rb{b.x - 16 * s, y + row_h - 6 * s};
+        const bool over = mouse.x >= ra.x && mouse.x < rb.x && mouse.y >= ra.y && mouse.y < rb.y;
+        if (over && mouse_moved) microphone_focus = i; // the pointer picks as it moves, as the D-pad does
+        if (click && over) {
+            chosen = true;
+            microphone_focus = i;
+        }
+        const bool focused = i == microphone_focus;
+        if (focused) {
+            dl->AddRectFilled(ra, rb, COL_PANEL_FOCUS, 8 * s);
+            dl->AddRectFilled(ra, {ra.x + 5 * s, rb.y}, accent, 8 * s, ImDrawFlags_RoundCornersLeft);
+        }
+        text(dl, 22 * s, {ra.x + 22 * s, ra.y + (rb.y - ra.y - 22 * s) * 0.5f}, focused ? COL_TEXT : COL_DIM,
+             answers[static_cast<size_t>(i)].second.c_str());
+    }
+    if (ImGui::GetTime() < toast_until) text(dl, 18 * s, {x, b.y - 92 * s}, COL_TEXT, toast.c_str());
+    const int clicked = clickable_hints(dl, {x, b.y - 50 * s}, s, {{"A", "Choose"}, {"B", "Not now"}}, !first);
+    if (first) return;
+    answer_t answer{};
+    if (chosen || clicked == 0) answer = answers[static_cast<size_t>(microphone_focus)].first;
+    else if (nav.back || clicked == 1) answer = answer_t::not_now;
+    else return;
+    app.answer_microphone_notice(answer);
+    if (answer == answer_t::turn_on) show_toast("The microphone is on");
+    else if (answer == answer_t::plug_in) show_toast(std::string("Plugged in ") + n.device_label);
+    else if (answer == answer_t::guide) show_toast("The guide opened in your web browser");
+}
+
 void console_ui::open_audio_advanced(imgui_emusyne_app &app) {
     audio_advanced_open = true;
     settings_focus = 0;
@@ -4797,7 +4877,8 @@ float console_ui::menu_strip_height() const {
 bool console_ui::menu_strip(imgui_emusyne_app &app, ImDrawList *dl, float s, double now) {
     const ImGuiViewport *vp = ImGui::GetMainViewport();
     const ImVec2 m = ImGui::GetIO().MousePos;
-    const bool panel = app.show_bios_warning || app.show_load_error || app.start_question_open();
+    const bool panel = app.show_bios_warning || app.show_load_error || app.start_question_open() ||
+                       app.microphone_panel_open();
     // Not while a light gun aims at the picture: its mouse reaches the top edge as it aims (the strip opens from the
     // edge off the picture: a border's, a letterbox's).
     const bool mouse_ok = ImGui::IsMousePosValid() && !app.guest_has_mouse() && !app.gun_over_picture() && !panel;
@@ -4832,7 +4913,9 @@ bool console_ui::menu_strip(imgui_emusyne_app &app, ImDrawList *dl, float s, dou
 void console_ui::render_paused_notice(imgui_emusyne_app &app) {
     full_system *fsys = app.fsys;
     if (!fsys || fsys->run_state != FSS_pause || menu_open || resume_pending || app.benchmark_mode) return;
-    if (app.show_bios_warning || app.show_load_error || app.start_question_open() || fsys->is_loading()) return;
+    if (app.show_bios_warning || app.show_load_error || app.start_question_open() || app.microphone_panel_open() ||
+        fsys->is_loading())
+        return;
     if (!fsys->machine || !fsys->machine->devices || fsys->machine->devices->power_state() == SPS_off) return;
     if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) return; // a dialog says why
     std::string how;
@@ -4863,13 +4946,14 @@ void console_ui::render_in_game(imgui_emusyne_app &app) {
     // shows how to open the menu for its first seconds.
     if (app.fsys != hinted_machine) { hinted_machine = app.fsys; hint_until = ImGui::GetTime() + 5.0; }
     // The menu's: a full GUI's windows under it are shut out while it is open. Not while the full GUI's notice is up.
-    mouse_here = !app.show_bios_warning && !app.start_question_open() && !full_gui_asked && !report_shown;
+    mouse_here = !app.show_bios_warning && !app.start_question_open() && !app.microphone_panel_open() && !full_gui_asked &&
+                 !report_shown;
     // The running machine's console, not the one browsed last (a game started from the desktop's recent
     // list or a command line): the menu's quick options, settings and controllers are that console's only.
     if (const core_mode_description *mode = get_hardware_catalog().find_core_mode(app.which))
         if (const core_family_description *running = get_hardware_catalog().find_core_family_for_mode(mode->id))
             family = running;
-    nav_input nav = app.start_question_open() ? nav_input{} : read_nav();
+    nav_input nav = app.start_question_open() || app.microphone_panel_open() ? nav_input{} : read_nav();
     if (app.show_bios_warning) nav = {};
     // The full GUI's notice, asked on an earlier frame from the menu, answers the buttons over it.
     const bool asking_full_gui = full_gui_asked, showing_report = report_shown;
@@ -4896,6 +4980,7 @@ void console_ui::render_in_game(imgui_emusyne_app &app) {
     const bool host_keys = !ImGui::GetIO().WantTextInput && !app.guest_has_keyboard();
     const bool asked = menu_asked;
     menu_asked = false;
+    if (!menu_open && app.microphone_panel_open()) return; // its panel answers the buttons; B or Not now closes it
     if (!menu_open) {
         // View + Menu or L4 + R4 held together, the Guide button, F1, the menu hotkey (Esc) or a click on the strip
         // at the top opens the menu.

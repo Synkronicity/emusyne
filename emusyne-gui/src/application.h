@@ -199,6 +199,26 @@ struct imgui_emusyne_app {
     bool audio_advanced_reveal{};
     // A question before the machine starts (its hard disk, 5.1 surround sound) is open.
     bool start_question_open() const { return xbox_disk_choice.open || surround_question_open; }
+    // A game played with a microphone (XBOX::title_quirks::microphone) started with Settings' microphone off or none
+    // plugged into a controller: what is missing and the ways to fix it, once a game start (microphone_notice.cpp).
+    struct microphone_notice_state {
+        bool open{};
+        const void *for_machine{}; // the machine and title last looked up: a new pair is a new game start
+        u32 for_title{};
+        bool checked{};            // the running game was checked (a notice or not): not again until a new start
+        const char *device_type{}; // the device the title wants (a catalog id), null for none
+        const char *device_label{};
+        std::string game;
+        bool mic_off{}, unplugged{}, can_plug{};
+    } microphone_notice;
+    enum class microphone_answer { turn_on, plug_in, guide, not_now };
+    // Each frame: a lookup when the machine or its disc's title changes, else a compare.
+    void update_microphone_notice();
+    // The full GUI's window, or the console interface's panel.
+    void render_microphone_notice();
+    void answer_microphone_notice(microphone_answer answer);
+    // The console interface's panel is up (the game paused under it, its buttons the panel's).
+    [[nodiscard]] bool microphone_panel_open() const;
     // The Xbox's own hard disk: Xbox.qcow2 in the saves folder's Xbox folder.
     static std::string own_xbox_machine_path(const AppSettings &settings);
     void open_xbox_disk_change();

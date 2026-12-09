@@ -110,6 +110,7 @@ extern char **environ;
 #endif
 #include "virtual_input.h"
 #include "steel_battalion_panel.h"
+#include "microphone_notice.h"
 #include "helpers/path_util.h"
 #include "helpers/serialize/serialize.h"
 #include "helpers/build_info.h"
@@ -652,7 +653,17 @@ bool imgui_emusyne_app::apply_port_device_type(device_instance_id parent_id, std
 
     peripheral_profile layout_before, layout_after;
     fsys->capture_layout(layout_before);
+    // A microphone taken out (or put in) for this game: kept, so the title's own isn't plugged in over the choice.
+    std::string_view was;
+    for (const device_relationship &relationship : fsys->machine->devices->relationships())
+        if (relationship.relation != DR_contained && relationship.parent_id == parent_id && relationship.port_id == port_id) {
+            if (const device_instance *child = fsys->machine->devices->find_device(relationship.child_id); child && child->type)
+                was = child->type->id.value;
+            break;
+        }
     if (!fsys->set_port_device_type(parent_id, port_id, device_type_id)) return false;
+    if (microphone_device_type(was) != microphone_device_type(device_type_id) && title_microphone_type(*fsys))
+        settings.set_game_microphone_removed(fsys->sys->kind, fsys->port_layout_key, microphone_device_type(was));
     if (fsys->capture_layout(layout_after)) fsys->note_user_change(layout_before, layout_after);
     fsys->persist_machine_bundle();
     // A Steel Battalion controller plugged in shows its panel, in place of a virtual controller.
@@ -848,9 +859,10 @@ void reconcile_follow_plugs(full_system &fsys, const AppSettings &settings, cons
             if (port.number == number) return &port;
         return nullptr;
     };
-    // A plug nothing wants any more goes, if it is still what was plugged.
+    // A plug nothing wants any more goes, if it is still what was plugged. The title's microphone stays.
     std::vector<full_system::follow_plug> leaving;
     std::erase_if(fsys.auto_plugged, [&](const auto &entry) {
+        if (entry.second.for_title) return false;
         const int port = entry.second.port;
         if (port >= 1 && port <= 4 && (want_controller[port] || want_gun[port])) return false;
         leaving.push_back(entry.second);
@@ -874,6 +886,23 @@ void reconcile_follow_plugs(full_system &fsys, const AppSettings &settings, cons
         if (set_port(port->parent, port->port_id, type->id.value) && fsys.capture_layout(after))
             fsys.note_auto_plug(before, after, number);
     }
+    // A title played with a microphone gets its device in a free expansion slot where no microphone is, unless the
+    // user took it out for this game. Never in place of what a slot holds.
+    const char *microphone = title_microphone_type(fsys);
+    if (!microphone) return;
+    std::erase_if(fsys.auto_plugged, [&](const auto &entry) {
+        if (!entry.second.for_title) return false;
+        peripheral_profile now;
+        if (!fsys.capture_layout(now)) return true;
+        for (const peripheral_profile_entry &held : now.entries)
+            if (held.port_path == entry.first) return held.device_type_id != entry.second.type;
+        return true;
+    });
+    if (settings.get_game_microphone_removed(fsys.sys->kind, fsys.port_layout_key)) return;
+    const microphone_slots slots = scan_microphone_slots(*fsys.machine->devices, fsys.machine->root_device_id, microphone);
+    if (slots.microphone || slots.free_port.empty()) return;
+    if (set_port(slots.free_parent, slots.free_port, microphone))
+        fsys.auto_plugged[slots.free_path] = {microphone, slots.free_controller, true};
 }
 
 void imgui_emusyne_app::follow_inputs() {
@@ -17672,7 +17701,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // The menu hotkey (Esc): the console interface's menu over the game; the full GUI's fullscreen left. Not
         // while the console's menu, one of its panels or a dialog takes Esc itself (its back or cancel).
         if (!suppress_kbd_hotkeys && !esc_released_mouse && !console.in_menu() && !show_bios_warning &&
-            !show_load_error && !start_question_open() &&
+            !show_load_error && !start_question_open() && !microphone_panel_open() &&
             !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) &&
             settings.get_hotkey("console_menu").was_pressed()) {
             if (console.active) console.open_menu();
@@ -18021,7 +18050,8 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             if (console.active) {
                 // The pointer is the game's (a light gun's, a touch screen's) while no menu or panel is over it and
                 // it is not on the strip that opens the menu.
-                const bool panel = console.in_menu() || show_bios_warning || show_load_error || start_question_open();
+                const bool panel = console.in_menu() || show_bios_warning || show_load_error || start_question_open() ||
+                                   microphone_panel_open();
                 const float strip_h = console.menu_strip_height();
                 const bool on_strip = strip_h > 0.0f && io.MousePos.y < ImGui::GetMainViewport()->Pos.y + strip_h;
                 render_emu_fullscreen(fsys, io, nearest_sampler, settings, false, fs_tex, !panel && !on_strip);
@@ -18301,6 +18331,7 @@ void imgui_emusyne_app::end_frame_ui()
     render_bios_warning();
     render_xbox_disk_choice();
     render_surround_question();
+    render_microphone_notice();
     render_load_error();
     render_machine_stopped();
 

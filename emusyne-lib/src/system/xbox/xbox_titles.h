@@ -39,6 +39,11 @@ struct title_fix {
 
 enum class gpu_timing : u8 { automatic, instant, slow, host };
 
+// The microphone a title's play needs, in a controller's expansion slot: none, the karaoke microphone module
+// (xbox.karaoke_microphone), or the Communicator's headset (xbox.communicator). A title that only offers voice chat or
+// voice commands needs none.
+enum class microphone_need : u8 { none, karaoke, communicator };
+
 struct title_quirks {
     // It draws anamorphic 16:9 when the dashboard's video setting is Widescreen.
     bool widescreen{};
@@ -66,6 +71,8 @@ struct title_quirks {
     // Above 1x, a clip's edges sampled as at 1x, as under Accurate rendering: Blinx 2's movie, 640x480 of picture in
     // a 1024x512 buffer, otherwise bleeds a line in down the right and along the bottom from memory it never shows.
     bool exact_edges{};
+    // It is played by singing or speaking into a microphone: the frontend offers to turn the host's on and plug one in.
+    microphone_need microphone{microphone_need::none};
 };
 title_quirks quirks_of(u32 title_id);
 }

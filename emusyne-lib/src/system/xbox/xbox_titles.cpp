@@ -204,6 +204,7 @@ constexpr title_entry titles[] = {
     {0x56550039, {.widescreen = true}}, // The Incredible Hulk: Ultimate Destruction
     {0x4947007b, {.widescreen = true}}, // Indigo Prophecy/Fahrenheit
     {0x57520001, {.widescreen = true}}, // Justice League Heroes
+    {0x4b4e0025, {.microphone = microphone_need::karaoke}}, // Karaoke Revolution
     {0x4e4d000b, {.widescreen = true}}, // Kill Switch
     {0x534e0006, {.drive_timing = 2}}, // The King of Fighters 2002
     {0x534e0003, {.drive_timing = 2}}, // The King of Fighters 2003

@@ -632,6 +632,7 @@ public:
     struct follow_plug {
         std::string type;
         int port{};
+        bool for_title{}; // the microphone the running title is played with (microphone_notice.h), not an input's
     };
     std::map<std::string, follow_plug> auto_plugged;
     bool capture_layout(peripheral_profile &profile) const;

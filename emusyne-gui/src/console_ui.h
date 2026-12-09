@@ -73,6 +73,9 @@ struct console_ui {
     void render_xbox_disk_choice(imgui_emusyne_app &app);
     void render_surround_question(imgui_emusyne_app &app);
     void open_audio_advanced(imgui_emusyne_app &app); // Audio settings, Advanced open (from the 5.1 question)
+    // A microphone game's notice (imgui_emusyne_app::microphone_notice) in this interface alone: the game paused under
+    // it, played again once it closes. Called every frame, also to give the pause back when the full GUI takes it.
+    void render_microphone_notice(imgui_emusyne_app &app);
     // A load error (application.cpp's load_error_*), over the console: the desktop's modal takes a mouse.
     // One that refuse_off_on_host raised can turn its system on here.
     void render_load_error(imgui_emusyne_app &app);
@@ -258,6 +261,9 @@ private:
     bool disk_panel_shown{};
     int surround_focus{};
     bool surround_panel_shown{};
+    int microphone_focus{};
+    bool microphone_panel_shown{};
+    const void *microphone_paused{};          // the machine the notice paused, played again when it closes
     bool quit_asked{};                        // B on the first screen: "Quit?" is up
     // A computer's game chosen in this interface alone: the panel that says it needs the full GUI is up.
     const core_family_description *computer_asked{};

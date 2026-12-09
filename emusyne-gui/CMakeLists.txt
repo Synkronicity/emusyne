@@ -86,6 +86,7 @@ target_sources(
         src/audiowrap.h
         src/voice_audio.cpp
         src/voice_audio.h
+        src/microphone_notice.cpp
         src/virtual_input.cpp
         src/steel_battalion_panel.cpp
         src/steel_battalion_panel.h
