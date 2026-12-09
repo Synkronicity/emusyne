@@ -259,6 +259,10 @@ void core::reset() {
     // The machine's time (3.2 GHz cycles, CYCLES_PER_FRAME's) at the latest access or tick, in the
     // GPU's 500 MHz clocks.
     cp.port.gpu_clocks = [](void *c) { return static_cast<core *>(c)->clock.load(std::memory_order_relaxed) * 5 / 32; };
+    cp.port.kept_pages = [](void *c, u32 begin, u32 end, bool on) {
+        auto &self = *static_cast<core *>(c);
+        if (self.kept_pages) self.kept_pages(self.machine, begin, end, on);
+    };
     regs.reset();
     const display_hold hold(*this);
     display = {};

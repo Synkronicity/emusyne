@@ -292,9 +292,61 @@ bool core::precise_tlb_change(const PPC::mapping_change &c) {
     return true;
 }
 
+void core::mark_kept(u32 begin, u32 end, bool on) {
+    if (end <= begin || begin >= RAM_SIZE) return;
+    const u32 first = begin >> 12, last = static_cast<u32>(std::min<u64>(u64{end} - 1, RAM_SIZE - 1) >> 12);
+    u32 run = ~0u;
+    bool marked = false;
+    // The pages newly marked revoked from every CPU mapping, a run at a time (bits first: a fault
+    // after the revoke sees them).
+    const auto revoke_run = [&](u32 to) {
+        if (run == ~0u) return;
+        if (ram_in_layer) PPC::host_mmu::revoke_physical_range(run << 12, to << 12);
+        run = ~0u;
+    };
+    for (u32 page = first; page <= last; ++page) {
+        const u64 bit = u64{1} << (page & 63);
+        if (on) {
+            // (Most resolves go where the last went: their pages marked already, nothing written.)
+            if (!(kept_bits[page >> 6].load(std::memory_order_relaxed) & bit) &&
+                !(kept_bits[page >> 6].fetch_or(bit, std::memory_order_acq_rel) & bit)) {
+                kept_count.fetch_add(1, std::memory_order_acq_rel);
+                marked = true;
+                if (run == ~0u) run = page;
+            } else {
+                revoke_run(page);
+            }
+        } else if (kept_bits[page >> 6].fetch_and(~bit, std::memory_order_acq_rel) & bit) {
+            kept_count.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    }
+    revoke_run(last + 1);
+    if (marked) xlat_epoch.fetch_add(1, std::memory_order_acq_rel); // the interpreter's cached pointers dropped
+}
+
+void core::settle_kept_now(u32 physical, u32 bytes) {
+    kept_traps.fetch_add(1, std::memory_order_relaxed);
+    const u32 begin = physical & ~0xfffu;
+    const u32 end = static_cast<u32>(std::min<u64>((u64{physical} + bytes + 0xfff) & ~u64{0xfff}, RAM_SIZE));
+    char why[240];
+    bool ok;
+    {
+        const gpu_guard held(*this);
+        ok = xenos_gpu.cp.release_kept(begin, end, why, sizeof why);
+    }
+    if (!ok) {
+        const machine_guard guard(*this);
+        cpu().stop("%s", why);
+    }
+}
+
 // The bytes of a plain-memory region, or nullptr for registers and unmapped space.
 u8 *core::bytes_at(const translation &t, u32 size, bool writing) {
-    if (t.what == translation::kind::ram) return ram && t.physical + size <= RAM_SIZE ? ram + t.physical : nullptr;
+    if (t.what == translation::kind::ram) {
+        if (!ram || t.physical + size > RAM_SIZE) return nullptr;
+        settle_kept(static_cast<u32>(t.physical), size); // a resolve kept on the GPU there: into RAM first
+        return ram + t.physical;
+    }
     if (t.what != translation::kind::other) return nullptr;
     const u64 physical = t.physical;
     if (physical >= SRAM_BASE && physical + size <= SRAM_BASE + SRAM_SIZE) return sram.data() + (physical - SRAM_BASE);
@@ -343,12 +395,14 @@ bool core::sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, 
         [](void *ctx, u64 address, u8 *out, u32 bytes) {
             auto *m = static_cast<core *>(ctx);
             if (!m->ram || address + bytes > RAM_SIZE) return false;
+            m->settle_kept(static_cast<u32>(address), bytes);
             std::memcpy(out, m->ram + address, bytes);
             return true;
         },
         [](void *ctx, u64 address, const u8 *in, u32 bytes) {
             auto *m = static_cast<core *>(ctx);
             if (!m->ram || address + bytes > RAM_SIZE) return false;
+            m->settle_kept(static_cast<u32>(address), bytes);
             std::memcpy(m->ram + address, in, bytes);
             // A store from the emulator's own code, which the RAM write log's protection does not
             // see: noted (a texture streamed from disc is read by the GPU after it).
@@ -405,12 +459,14 @@ bool core::ohci_bus_master(u32 which) const {
             [](void *ctx, u32 address, void *data, u32 size) {
                 auto *m = static_cast<core *>(ctx);
                 if (!m->ram || static_cast<u64>(address) + size > RAM_SIZE) return false;
+                m->settle_kept(address, size);
                 std::memcpy(data, m->ram + address, size);
                 return true;
             },
             [](void *ctx, u32 address, const void *data, u32 size) {
                 auto *m = static_cast<core *>(ctx);
                 if (!m->ram || static_cast<u64>(address) + size > RAM_SIZE) return false;
+                m->settle_kept(address, size);
                 std::memcpy(m->ram + address, data, size);
                 jsm::g_ram_write_log.note(m->ram + address, size);
                 return true;
@@ -713,6 +769,8 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
         sfcx.window = &nand;
         sfcx.ram = ram;
         sfcx.ram_size = ram ? RAM_SIZE : 0;
+        sfcx.settle_context = this;
+        sfcx.settle_ram = [](void *m, u32 physical, u32 bytes) { static_cast<core *>(m)->settle_kept(physical, bytes); };
     }
     if (writing && device == xma_bar && offset >= 0x140 && offset <= 0x164 && !(offset & 3)) {
         // A kick: the contexts named run (xbox360_xma.h), served from the next millisecond.
@@ -927,10 +985,14 @@ void core::xlat_fill(u64 ea, access a, const translation &t) {
     if (a == access::write && !t.writable) return; // real mode's PP 11 store is reported each time
     const u64 page = t.physical & ~0xfffull;
     if (!ram || page + 0x1000 > RAM_SIZE) return;
+    // A page kept on the GPU is not cached: each access goes through bytes_at. (The epoch read first:
+    // mark_kept sets its bits before it moves the epoch on.)
+    const u64 epoch = xlat_epoch.load(std::memory_order_acquire);
+    if (kept_page(static_cast<u32>(page))) return;
     xlat_entry &e = xlat[cpu().regs.pir][static_cast<u32>(a)][(ea >> 12) & (XLAT_ENTRIES - 1)];
     e.vpage = ea >> 12;
     e.msr = cpu().regs.msr & XLAT_MSR;
-    e.epoch = xlat_epoch.load(std::memory_order_relaxed);
+    e.epoch = epoch;
     e.host = ram + page;
 }
 

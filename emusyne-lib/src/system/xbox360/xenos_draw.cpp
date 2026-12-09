@@ -247,6 +247,7 @@ bool copy_vertices(const shader &s, u32 met, const u8 *ram, u64 ram_size, render
         if (overlaps_pending(address, bytes)) {
             out.needs_settle = true;
             out.needs_settle_why = "a vertex buffer in a pending resolve";
+            out.needs_settle_begin = address, out.needs_settle_end = address + bytes;
             return true;
         }
         if (!copy_memory(ram, ram_size, address, bytes, out, out.vertices[slot], "a vertex buffer", why, why_size))
@@ -492,6 +493,7 @@ bool copy_textures(const shader &s, u32 met, const u8 *ram, u64 ram_size, render
             }
             if (!link) {
                 out.needs_settle = true;
+                out.needs_settle_begin = address, out.needs_settle_end = static_cast<u32>(std::min<u64>(u64{address} + bytes, 0xffffffffu));
                 static char detail[256];
                 const pending_surface *near = nullptr;
                 for (const auto &p : unsettled)
@@ -905,6 +907,7 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         if (overlapped && !out.chain && (out.rect_x || out.rect_y || out.rect_w < pitch || out.rect_h < height)) {
             out.needs_settle = true;
             out.needs_settle_why = "a resolve into part of a pending one's destination";
+            out.needs_settle_begin = dest, out.needs_settle_end = dest + dest_bytes;
             return true;
         }
         i32 index = 0;
@@ -1033,6 +1036,7 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
             if (overlaps_pending(dma_base & ~(out.index_32 ? 3u : 1u), bytes)) {
                 out.needs_settle = true;
                 out.needs_settle_why = "an index buffer in a pending resolve";
+                out.needs_settle_begin = dma_base & ~(out.index_32 ? 3u : 1u), out.needs_settle_end = out.needs_settle_begin + bytes;
                 return true;
             }
             if (!copy_memory(ram, ram_size, dma_base & ~(out.index_32 ? 3u : 1u), bytes, out, out.indices, "an index buffer", why, why_size))

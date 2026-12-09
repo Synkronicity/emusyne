@@ -62,6 +62,8 @@ bool map_page(u32 linear, u32 physical, bool write);
 void invalidate(u32 linear);
 // Every mapping of a physical page, in every context: its windows and its aperture pages.
 void revoke_physical(u32 physical_page);
+// Every mapping of the physical pages from `begin` to `end` (bytes), in every context.
+void revoke_physical_range(u32 begin, u32 end);
 // Every context's mappings.
 void invalidate_all();
 // `pages` linear pages from `linear` in every context whose key `match` accepts (other vCPUs'

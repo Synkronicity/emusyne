@@ -109,6 +109,8 @@ struct core {
     // the CP's INTERRUPT packets: kept across resets.
     void *machine{};
     bool (*interrupt)(void *machine, u32 cpu_mask, char *why, size_t why_size){};
+    // The command processor's resolves kept on the GPU (XENOS::cp_port::kept_pages), to the machine.
+    void (*kept_pages)(void *machine, u32 begin, u32 end, bool on){};
     // The display's events looked for, and a held ring tried again: each millisecond.
     bool tick(u64 now, char *why, size_t why_size);
     // A ring held by a WAIT_REG_MEM tried again: the board calls it every WAIT_POLL cycles while the

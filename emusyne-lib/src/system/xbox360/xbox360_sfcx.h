@@ -82,6 +82,13 @@ struct core {
     u32 previous[2]{};
     u8 *ram{};
     u64 ram_size{};
+    // Before it reads or writes RAM from `physical` (`bytes`): the machine puts bytes the GPU holds
+    // newer there into RAM first (resolves kept on the GPU, core::settle_kept). Unset: nothing.
+    void (*settle_ram)(void *context, u32 physical, u32 bytes){};
+    void *settle_context{};
+    void settle(u64 physical, u64 bytes) const {
+        if (settle_ram) settle_ram(settle_context, static_cast<u32>(physical), static_cast<u32>(bytes));
+    }
     // Set where a command's completion raised the controller's interrupt; the machine routes it
     // (the PCI bridge's slot 13) and clears this.
     bool irq_raise{};

@@ -56,6 +56,15 @@ void core::reset() {
     scratch_umsk = scratch_addr = 0;
     cpu_int_status = cpu_int_cntl = 0;
     bin_mask = bin_select = ~0ull;
+    // Resolves kept on the GPU: into RAM, as the hardware's RAM holds them through a reset (and
+    // the renderer's copies let go, so none stands for RAM after it).
+    if (renderer.release_kept) {
+        char failed[200] = {};
+        u32 b = 0, e = 0;
+        if (!renderer.release_kept(renderer.context, 0, ~0u, &b, &e, failed, sizeof failed))
+            std::fprintf(stderr, "[xenos CP] at a reset, kept resolves not put into RAM: %s\n", failed);
+    }
+    if (port.kept_pages) port.kept_pages(port.context, 0, static_cast<u32>(std::min<u64>(port.ram_size, 0xffffffffu)), false);
     pending.clear();
     late_interrupts.clear();
     pending_job = handed_job = 0;
@@ -63,7 +72,8 @@ void core::reset() {
     textures = {};
     batch_resolves = false;
     resolve_trace = test_env("XBOX360_RESOLVE_TRACE") != nullptr;
-    keep_resolves = test_env("XBOX360_RESOLVE_READBACK") && test_env("XBOX360_RESOLVE_READBACK")[0] == '0';
+    keep_resolves = !(test_env("XBOX360_RESOLVE_READBACK") && test_env("XBOX360_RESOLVE_READBACK")[0] == '1');
+    keep_paused = false;
     keep_budget = u64{test_env("XBOX360_KEEP_MB") ? static_cast<u64>(std::strtoull(test_env("XBOX360_KEEP_MB"), nullptr, 10)) : 256} << 20;
     keep_over_budget = false;
     draw_trace = resolve_trace && (test_env("XBOX360_RESOLVE_TRACE")[0] == '2' || test_env("XBOX360_RESOLVE_TRACE")[0] == '3');
@@ -173,17 +183,85 @@ void core::print_wait_reasons(double seconds) {
     wait_reasons.clear();
 }
 
+bool core::release_kept(u32 begin, u32 end, char *why, size_t why_size, u32 cause) {
+    if (!keep_resolves || end <= begin) return true;
+    const bool all = begin == 0 && end == ~0u;
+    // The batch being recorded handed over: its resolves come before the release.
+    if (batch_resolves) flush_batch();
+    // The kept resolves it touches, and every one their copies are joined with (a region).
+    std::vector<u32> regions;
+    const auto take = [&](u64 b, u64 e) {
+        bool grew = false;
+        for (const auto &p : pending)
+            if (p.kept && (all || (p.begin < e && p.end > b)) && std::find(regions.begin(), regions.end(), p.region) == regions.end())
+                regions.push_back(p.region), grew = true;
+        return grew;
+    };
+    take(begin, end);
+    u64 lo = begin, hi = end;
+    if (!regions.empty()) {
+        if (!renderer.release_kept) {
+            std::snprintf(why, why_size, "xenos CP: resolves kept on the GPU, and no renderer to put them into RAM");
+            return false;
+        }
+        for (u32 round = 0;; ++round) {
+            u64 from = ~0ull, to = 0;
+            for (const auto &p : pending)
+                if (std::find(regions.begin(), regions.end(), p.region) != regions.end()) from = std::min<u64>(from, p.begin), to = std::max<u64>(to, p.end);
+            if (all) from = 0, to = 0xffffffffu;
+            u32 out_begin = 0, out_end = 0;
+            u64 t0, t1;
+            asm volatile("mrs %0, cntvct_el0" : "=r"(t0));
+            if (!renderer.release_kept(renderer.context, static_cast<u32>(from), static_cast<u32>(std::min<u64>(to, 0xffffffffu)), &out_begin,
+                                       &out_end, why, why_size))
+                return false;
+            asm volatile("mrs %0, cntvct_el0" : "=r"(t1));
+            renderer_ticks.fetch_add(t1 - t0, std::memory_order_relaxed);
+            lo = std::min<u64>(lo, from), hi = std::max<u64>(hi, to);
+            if (out_end > out_begin) {
+                lo = std::min<u64>(lo, out_begin), hi = std::max<u64>(hi, out_end);
+                kept_release_bytes.fetch_add(out_end - out_begin, std::memory_order_relaxed);
+            }
+            // The renderer's copies reached kept resolves of other regions (joined there): theirs too.
+            if (all || round >= 16 || !(out_end > out_begin && take(out_begin, out_end))) break;
+        }
+        std::erase_if(pending, [&](const pending_surface &p) { return std::find(regions.begin(), regions.end(), p.region) != regions.end(); });
+        kept_releases.fetch_add(1, std::memory_order_relaxed);
+        kept_release_causes[std::min<u32>(cause, 5)].fetch_add(1, std::memory_order_relaxed);
+    }
+    // The pages no kept resolve covers now: not trapped.
+    if (port.kept_pages) {
+        const u64 first = lo >> 12, last = std::min<u64>((hi - 1) >> 12, (port.ram_size - 1) >> 12);
+        u64 run = ~0ull;
+        for (u64 page = first; page <= last + 1; ++page) {
+            bool covered = page > last;
+            if (!covered)
+                for (const auto &p : pending)
+                    if (p.kept && p.begin < ((page + 1) << 12) && p.end > (page << 12)) {
+                        covered = true;
+                        break;
+                    }
+            if (!covered && run == ~0ull) run = page;
+            if (covered && run != ~0ull) {
+                port.kept_pages(port.context, static_cast<u32>(run << 12), static_cast<u32>(std::min<u64>(page << 12, 0xffffffffu)), false);
+                run = ~0ull;
+            }
+        }
+    }
+    return true;
+}
+
 bool core::settle_pending(const char *reason, char *why, size_t why_size) {
-    // (Resolves kept on the GPU wait in pending for a settle to put them into RAM.)
-    if (!jobs_unsettled && !(keep_resolves && !pending.empty())) return true;
-    keep_over_budget = false;
+    if (!jobs_unsettled) return true;
     deferred_writes.clear();
     deferred_overflow = false;
     // The resolves still being recorded go first.
     if (batch_resolves) flush_batch();
     if (draw_trace && tracing.load(std::memory_order_relaxed)) std::fprintf(stderr, "[xenos cp] waits for the renderer: %s\n", reason);
     jobs_unsettled = false;
-    pending.clear();
+    // (Resolves kept on the GPU stay pending: their bytes go into RAM only when something else
+    // reaches them, release_kept.)
+    std::erase_if(pending, [](const pending_surface &p) { return !p.kept; });
     u64 t0, t1;
     asm volatile("mrs %0, cntvct_el0" : "=r"(t0));
     const bool ok = renderer.settle(renderer.context, pending_job, port.ram, port.ram_size, why, why_size);
@@ -218,6 +296,12 @@ bool core::prompt_interrupts() const {
 bool core::ram_write(u32 address, u32 value, char *why, size_t why_size, bool now) {
     u32 at = 0;
     if (!physical(address, at, why, why_size)) return false;
+    if (keep_resolves)
+        for (const auto &p : pending)
+            if (p.kept && at < p.end && at + 4 > p.begin) {
+                if (!release_kept(at & ~0xfffu, (at & ~0xfffu) + 0x1000, why, why_size, 4)) return false;
+                break;
+            }
     // A write the CPU can see comes after the resolves before it, as the GPU's fences do: in real
     // time handed to the renderer to make once they are done, else made once they are.
     if (address != rb_rptr_addr && jobs_unsettled && !now) {
@@ -704,6 +788,12 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 static const bool every_poll = test_env("XBOX360_POLL_SETTLE") != nullptr;
                 bool resolve = false;
                 for (const auto &p : pending) resolve |= at < p.end && at + 4 > p.begin;
+                if (resolve && keep_resolves) {
+                    // A kept resolve's word: its range into RAM (the poll reads it there).
+                    if (!release_kept(at & ~0xfffu, (at & ~0xfffu) + 0x1000, why, why_size, 5)) return false;
+                    resolve = false;
+                    for (const auto &p : pending) resolve |= at < p.end && at + 4 > p.begin;
+                }
                 const auto later = deferred_writes.find(at & ~3u);
                 const bool theirs = every_poll || deferred_overflow || resolve || later != deferred_writes.end();
                 // A word only the renderer's later write sets, to a value that passes: on the
@@ -1056,6 +1146,12 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
         if (dumper->frontend) finished(false, dumper->path.c_str());
         dumper.reset();
     }
+    // A dump running: nothing kept on the GPU (its replay reads RAM as the dump has it), the kept
+    // resolves put into RAM as it begins.
+    if (keep_resolves && !!dumper != keep_paused) {
+        keep_paused = !!dumper;
+        if (keep_paused && !release_kept(0, ~0u, why, why_size, 1)) return false;
+    }
     if (!dumper || !dumper->wanted(now)) return draw_packet(initiator, dma_base, dma_size, why, why_size);
     if (!dumper->seeded) {
         // EDRAM as the dump begins, for its replay (edram_seeds): all before it drawn and its
@@ -1088,6 +1184,9 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     // the resolves and writes before them (xenos_export.h).
     if (loaded[0] && loaded[0]->parsed && loaded[0]->program.memory_export) {
         if (jobs_unsettled && !settle_pending("a memory export", why, why_size)) return false;
+        // Its reads and writes are RAM's: every kept resolve put there first (where it writes is
+        // known only as it runs).
+        if (keep_resolves && !release_kept(0, ~0u, why, why_size, 2)) return false;
         export_run er;
         er.vs = &loaded[0]->program;
         er.met = UCODE::guards_met(loaded[0]->program, std::span<const u32, UCODE::BOOL_COUNT>(file.data() + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
@@ -1146,10 +1245,14 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     if (!pending.empty() && renderer.retired_serial) {
         const u64 retired = renderer.retired_serial(renderer.context);
         // (One kept on the GPU stays: its bytes are not in RAM.)
-        std::erase_if(pending, [&](const pending_surface &p) { return p.serial && p.serial <= retired && !(keep_resolves && p.gpu); });
+        std::erase_if(pending, [&](const pending_surface &p) { return p.serial && p.serial <= retired && !p.kept; });
         retired_seen = std::max(retired_seen, retired);
     }
-    if (keep_over_budget && !settle_pending("resolves kept on the GPU past their budget", why, why_size)) return stopping();
+    if (keep_over_budget) {
+        // Kept past their budget: all into RAM, the copies let go.
+        keep_over_budget = false;
+        if (!release_kept(0, ~0u, why, why_size, 3)) return stopping();
+    }
     if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded, why,
                  why_size, pending, &textures))
         return stopping();
@@ -1165,10 +1268,40 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         // It reads a pending resolve's bytes: once they are in RAM, recorded again.
         if (!jsm::g_ram_write_log.active()) textures.run.clear(); // what the resolves wrote is in RAM now (noted where logged)
         textures.take_back(); // this capture's copies are not sent
-        if (!settle_pending(c.needs_settle_why, why, why_size)) return false;
-        if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded,
-                     why, why_size, {}, &textures))
-            return stopping();
+        if (keep_resolves) {
+            // Kept resolves stay pending: the ones it reaches into RAM (with any not kept waited
+            // for), and recorded again against the rest; a few rounds, then all of them.
+            for (u32 round = 0; c.needs_settle; ++round) {
+                const u32 b = round < 8 ? c.needs_settle_begin : 0, e = round < 8 ? c.needs_settle_end : ~0u;
+                // XBOX360_KEPT_CENSUS=1: each kind of read that released kept resolves, at its 1st,
+                // 100th and 10,000th time.
+                static const bool census = test_env("XBOX360_KEPT_CENSUS") != nullptr;
+                if (census) {
+                    static std::map<std::string, u64> seen;
+                    // Kinds by the reason's words before its details (the first's details printed).
+                    const std::string why_text(c.needs_settle_why);
+                    const std::string why_kind = why_text.substr(0, why_text.find(" ("));
+                    const u64 n = ++seen[why_kind];
+                    if (n == 1 || n == 100 || n == 10000)
+                        std::fprintf(stderr, "[xenos kept] %llu: %s (%08x-%08x)\n", static_cast<unsigned long long>(n), n == 1 ? why_text.c_str() : why_kind.c_str(), b, e);
+                }
+                if (!release_kept(b & ~0xfffu, e > ~0xfffu ? ~0u : (e + 0xfff) & ~0xfffu, why, why_size, 1)) return false;
+                bool unkept = false;
+                for (const auto &p : pending) unkept |= !p.kept && (round >= 8 || (p.begin < e && p.end > b));
+                if (unkept && !settle_pending(c.needs_settle_why, why, why_size)) return false;
+                if (!jsm::g_ram_write_log.active()) textures.run.clear();
+                if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded,
+                             why, why_size, round < 8 ? std::span<const pending_surface>(pending) : std::span<const pending_surface>{}, &textures))
+                    return stopping();
+                if (c.needs_settle) textures.take_back();
+                if (round >= 8) break;
+            }
+        } else {
+            if (!settle_pending(c.needs_settle_why, why, why_size)) return false;
+            if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded,
+                         why, why_size, {}, &textures))
+                return stopping();
+        }
     }
     if (recorded && c.what == render_command::kind::resolve) {
         if (c.copy && !c.memory.empty()) last_resolve = {c.memory[0].address, c.dest_extent};
@@ -1301,9 +1434,11 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     if (resolve && async_resolves.load(std::memory_order_relaxed)) {
         // Handed over, not waited for: its destination pending until it retires or the next wait.
         c.serial = ++resolve_serial;
+        c.keep = keep_resolves && !keep_paused && c.gpu_memory && c.copy && !c.memory.empty();
         pending_surface p;
         p.serial = c.serial;
         p.gpu = c.gpu_memory;
+        p.kept = c.keep;
         const bool chained = c.chain;
         if (c.copy && !c.memory.empty()) {
             p.begin = c.memory[0].address;
@@ -1353,10 +1488,11 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                 p.picture = false;
                 *same = p;
             }
+            if (p.kept && port.kept_pages) port.kept_pages(port.context, p.begin, static_cast<u32>(std::min<u64>(p.end, 0xffffffffu)), true);
             if (keep_resolves && !keep_over_budget) {
                 u64 kept = 0;
                 for (const auto &q : pending)
-                    if (q.gpu) kept += q.end - q.begin;
+                    if (q.kept) kept += q.end - q.begin;
                 keep_over_budget = kept > keep_budget;
             }
         }

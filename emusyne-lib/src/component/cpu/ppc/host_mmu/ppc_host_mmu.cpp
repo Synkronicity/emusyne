@@ -223,6 +223,8 @@ void revoke_physical(u32 physical_page) {
     revoke_pending_ram(begin, begin + 4096, {}, nullptr);
 }
 
+void revoke_physical_range(u32 begin, u32 end) { revoke_pending_ram(begin & ~0xfffu, end, {}, nullptr); }
+
 void invalidate_all() {
     [[maybe_unused]] const layer_guard held_layer;
     for (window_context *context : g_context_set.all) {
@@ -309,6 +311,7 @@ bool map_page(u32, u32, bool) { return false; }
 void invalidate(u32) {}
 void invalidate_matching(u32, u32, bool (*)(u64, void *), void *) {}
 void revoke_physical(u32) {}
+void revoke_physical_range(u32, u32) {}
 void invalidate_all() {}
 void *publish(u8, u32, u32, void *) { return nullptr; }
 void invalidate_code(u32) {}

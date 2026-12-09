@@ -154,6 +154,7 @@ void xma_decoder::service(u8 *ram, u64 ram_size, u32 context_array, u64 at_time)
             job &j = jobs.emplace_back();
             j.index = index;
             j.at = at;
+            settle(at, CONTEXT_BYTES);
             for (u32 i = 0; i < 16; ++i) j.w[i] = be32(ram + at + 4 * i);
             std::memcpy(j.before, j.w, sizeof j.w);
             if (!contexts[index]) contexts[index] = std::make_unique<context>();
@@ -177,6 +178,7 @@ void xma_decoder::service(u8 *ram, u64 ram_size, u32 context_array, u64 at_time)
     for (job &j : jobs) {
         context &c = *contexts[j.index];
         for (const staged_block &b : c.staged) {
+            settle(b.address, sizeof b.bytes);
             std::memcpy(ram + b.address, b.bytes, sizeof b.bytes);
             jsm::g_ram_write_log.note(ram + b.address, sizeof b.bytes); // the emulator's store: the log's protection misses it
         }
@@ -301,6 +303,7 @@ bool xma_decoder::next_frame(u32 index, context &c, u32 w[16], u8 *ram, u64 ram_
             done_with_buffer();
             continue;
         }
+        settle(address, u64(packets) * PACKET_BYTES);
         const input in{ram + address, packets};
         if (dump_dir && c.dumped_address != address) {
             c.dumped_address = static_cast<u32>(address);

@@ -124,6 +124,8 @@ struct render_command {
     // picture: the CP waits for the resolves and records it again.
     bool needs_settle{};
     const char *needs_settle_why{""};
+    // The bytes it wanted (the CP releases the kept resolves there first: core::keep_resolves).
+    u32 needs_settle_begin{}, needs_settle_end{};
     // A resolve the renderer keeps a picture of, for texture_links: an 8:8:8:8 target's copy
     // (RB_COPY_DEST_INFO's red and blue swap applied by the view it binds).
     bool keep_picture{};
@@ -141,6 +143,9 @@ struct render_command {
     // resolves, which the renderer reports as each retires. `retired_seen`: the serials the CP had
     // stopped counting pending when it recorded this (the renderer's copies holding none newer go).
     bool gpu_memory{}, chain{};
+    // Kept on the GPU (the CP's keep_resolves): its copy stays its range's newest bytes and nothing
+    // is read back for RAM until the CP asks (renderer_port::release_kept).
+    bool keep{};
     u64 serial{}, retired_seen{};
 };
 
@@ -154,6 +159,8 @@ struct pending_surface {
     // serial (the entry goes once it has retired). `region`: the renderer's copy it is in, shared by
     // pending resolves whose destinations overlapped (render_command::chain), which span one range.
     bool gpu{};
+    // Kept on the GPU (render_command::keep): pending until released, not once retired.
+    bool kept{};
     u64 serial{};
     u32 region{};
 };
@@ -209,6 +216,10 @@ struct renderer_port {
     // The newest composed picture's pixels (0xAARRGGBB) into `out`, `stride` pixels a row, black past
     // it; `wait`: the one presented last, waited for. False where none is ready.
     bool (*take_picture)(void *context, u32 *out, u32 stride, u32 width, u32 height, bool wait){};
+    // Resolves kept on the GPU: the renderer's copies that overlap [begin, end) written into RAM
+    // (after every job handed over before) and let go; [*out_begin, *out_end) the span they covered
+    // (empty: none). Waited for.
+    bool (*release_kept)(void *context, u32 begin, u32 end, u32 *out_begin, u32 *out_end, char *why, size_t why_size){};
 };
 
 // Records the draw or resolve the register file describes (RB_MODECONTROL). `recorded` false where

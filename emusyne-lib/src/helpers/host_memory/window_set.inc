@@ -193,7 +193,9 @@ static void revoke_linear_view(window_context *context, u32 page) {
 
 void revoke_pending_ram(u32 begin, u32 end, const std::vector<u64> &pages, const std::vector<u64> *write_only) {
     [[maybe_unused]] const layer_guard held_layer;
-    if (!vcpu().window_pool || end <= begin) return;
+    // (A thread that runs no guest code has no window pool of its own, the 360's device thread
+    // whose command processor revokes: the contexts are every vCPU's.)
+    if ((!vcpu().window_pool && g_context_set.all.empty()) || end <= begin) return;
     const u32 first = begin >> 12, last = std::min<u32>((end - 1) >> 12, ram_page_count() - 1);
     if (first > last) return;
     if (write_only)

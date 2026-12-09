@@ -231,6 +231,8 @@ void core::reset() {
     xma.reset();
     xmad.reset();
     xmad.run_jobs = [this](std::vector<std::function<void()>> &&jobs) { run_shared(std::move(jobs)); };
+    xmad.settle_context = this;
+    xmad.settle_ram = [](void *m, u32 physical, u32 bytes) { static_cast<core *>(m)->settle_kept(physical, bytes); };
     {
         const gpu_guard held(*this);
         xenos_gpu.reset();
@@ -456,6 +458,7 @@ void core::reset() {
     xenos_gpu.interrupt = [](void *m, u32 mask, char *why, size_t why_size) {
         return static_cast<core *>(m)->gpu_interrupt(mask, why, why_size);
     };
+    xenos_gpu.kept_pages = [](void *m, u32 begin, u32 end, bool on) { static_cast<core *>(m)->mark_kept(begin, end, on); };
     xenos_gpu.frame_cycles = CYCLES_PER_FRAME;
     boot_stand_in();
 }
@@ -1078,6 +1081,16 @@ void core::free_stop() {
     std::fprintf(stderr, "[xbox360] free running stopped at %llu machine cycles (%llu kicks); the audio's milliseconds: %llu by idle threads, %llu by thread 0\n",
                  static_cast<unsigned long long>(machine_cycles), static_cast<unsigned long long>(free_kicks.load()),
                  static_cast<unsigned long long>(audio_by_pool.load()), static_cast<unsigned long long>(audio_by_thread0.load()));
+    if (xenos_gpu.cp.keep_resolves)
+    {
+        const auto &k = xenos_gpu.cp.kept_release_causes;
+        std::fprintf(stderr, "[xbox360] resolves kept on the GPU: %llu accesses reached them (CPU or device), %llu releases into RAM (%.1f MB; "
+                             "%llu trapped, %llu draws, %llu memory exports, %llu budget, %llu CP writes, %llu polls); %u pages kept now\n",
+                     static_cast<unsigned long long>(kept_traps.load()), static_cast<unsigned long long>(xenos_gpu.cp.kept_releases.load()),
+                     xenos_gpu.cp.kept_release_bytes.load() / 1048576.0, static_cast<unsigned long long>(k[0].load()),
+                     static_cast<unsigned long long>(k[1].load()), static_cast<unsigned long long>(k[2].load()), static_cast<unsigned long long>(k[3].load()),
+                     static_cast<unsigned long long>(k[4].load()), static_cast<unsigned long long>(k[5].load()), kept_count.load());
+    }
     {
         char cp_state[400];
         xenos_gpu.cp.describe(cp_state, sizeof cp_state);
@@ -1598,6 +1611,9 @@ void core::setup_ci() {
         auto *self = static_cast<core *>(opaque);
         const translation t = self->translate(ea, write ? access::write : access::read);
         if (t.what != translation::kind::ram || (t.physical | 0xfff) >= RAM_SIZE || (write && !t.writable)) return false;
+        // A page a resolve kept on the GPU holds newer bytes of: not mapped; the interpreter takes
+        // the access, which puts them into RAM first (bytes_at), outside the CI's lock.
+        if (self->kept_page(static_cast<u32>(t.physical))) return false;
         physical = static_cast<u32>(t.physical);
         return true;
     };
@@ -3165,6 +3181,8 @@ void core::scan_out() {
             return;
         }
     }
+    // From RAM here: a resolve kept on the GPU there put in first.
+    settle_kept(static_cast<u32>(base), static_cast<u32>(std::min<u64>(u64{(s.pitch + 31) & ~31u} * ((s.y + s.height + 31) & ~31u) * 4, RAM_SIZE)));
     u32 *const picture = out + static_cast<size_t>(pic_y) * MAX_PICTURE_WIDTH + pic_x;
     // The source: the window from the viewport's start to its end.
     const u32 src_x = s.view_x, src_y = s.view_y;

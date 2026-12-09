@@ -630,6 +630,32 @@ struct core final : jsm_system {
     // The display's picture at each frame's end: the scan-out's primary surface (GPU::core::scanout)
     // drawn into the output buffer being composed.
     void scan_out();
+    // Resolves kept on the GPU (XBOX360_RESOLVE_READBACK=0): the RAM pages whose newest bytes are the
+    // renderer's copy's, not RAM's. Each was revoked from every CPU mapping as it was marked (a
+    // window access faults; data_page refuses it, so the interpreter takes it), and the
+    // interpreter's translation caches dropped. A CPU's access through bytes_at, and a device's
+    // DMA, call settle_kept first, which has the command processor put the kept resolves there
+    // into RAM (XENOS::core::release_kept) and unmark them.
+    std::array<std::atomic<u64>, RAM_SIZE / 4096 / 64> kept_bits{};
+    std::atomic<u32> kept_count{0};
+    std::atomic<u64> kept_traps{0};
+    [[nodiscard]] bool kept_page(u32 physical) const {
+        return kept_count.load(std::memory_order_acquire) && physical < RAM_SIZE &&
+               ((kept_bits[physical >> 18].load(std::memory_order_acquire) >> ((physical >> 12) & 63)) & 1);
+    }
+    [[nodiscard]] bool kept_any(u32 physical, u32 bytes) const {
+        if (!kept_count.load(std::memory_order_acquire) || !bytes) return false;
+        const u32 last = static_cast<u32>(std::min<u64>(u64{physical} + bytes - 1, RAM_SIZE - 1));
+        for (u32 page = physical >> 12; page <= last >> 12; ++page)
+            if ((kept_bits[page >> 6].load(std::memory_order_acquire) >> (page & 63)) & 1) return true;
+        return false;
+    }
+    void mark_kept(u32 begin, u32 end, bool on);
+    // Before an access to [physical, physical + bytes) that RAM must hold: kept bytes there put in.
+    void settle_kept(u32 physical, u32 bytes) {
+        if (kept_any(physical, bytes)) [[unlikely]] settle_kept_now(physical, bytes);
+    }
+    void settle_kept_now(u32 physical, u32 bytes);
     // A frontend that shows the host renderer's composed picture itself (the GUI importing its
     // display slot): the scan-out copies no pixels into the display's buffers.
     std::atomic<bool> frontend_shows_renderer_display{false};

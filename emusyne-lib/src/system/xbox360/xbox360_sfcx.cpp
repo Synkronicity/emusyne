@@ -143,11 +143,13 @@ bool core::command(u32 cmd, char *why, size_t why_size) {
             for (u32 n = 0; n < pages; ++n) {
                 const u8 *p = page_for_read(address / PAGE + n, !spare, why, why_size);
                 if (!p) return false;
+                settle(data_dma + n * PAGE, PAGE);
                 std::memcpy(ram + data_dma + n * PAGE, p, PAGE);
                 jsm::g_ram_write_log.note(ram + data_dma + n * PAGE, PAGE);
                 // A logical DMA's spare bytes go nowhere: the kernel leaves +0x20 at 0 for one
                 // (0x80087608), and RAM at 0 is the hypervisor's (inferred).
                 if (spare) {
+                    settle(spare_dma + n * SPARE, SPARE);
                     std::memcpy(ram + spare_dma + n * SPARE, p + PAGE, SPARE);
                     jsm::g_ram_write_log.note(ram + spare_dma + n * SPARE, SPARE);
                 }

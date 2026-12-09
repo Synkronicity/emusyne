@@ -42,6 +42,10 @@ struct cp_port {
     // The GPU's clock count (its 500 MHz core clocks since power-on, from the machine's time):
     // for EVENT_WRITE_SHD's counter. None connected: the packet stops the machine.
     u64 (*gpu_clocks)(void *){};
+    // Resolves kept on the GPU (keep_resolves): the RAM pages from `begin` to `end` hold bytes older
+    // than the renderer's copy (on), or no longer (off). The machine traps its CPUs' and devices'
+    // accesses to them while on and asks for them (core::release_kept).
+    void (*kept_pages)(void *, u32 begin, u32 end, bool on){};
 };
 
 struct core {
@@ -162,13 +166,25 @@ public:
     // a command that reads a pending resolve's bytes (other than a texture the renderer's picture
     // of it stands for). The fixed clock waits at every resolve, so its order stays exact.
     std::atomic<bool> async_resolves{false};
-    // XBOX360_RESOLVE_READBACK=0: a resolve kept on the GPU is not read back when it retires (the
-    // renderer's resolve_readback): its destination stays pending (its copy the newest bytes, which
-    // textures and the display read) until a settle puts every such range into RAM. Kept past
-    // XBOX360_KEEP_MB (256 by default) the next draw settles first.
+    // Resolves kept on the GPU (XBOX360_RESOLVE_READBACK=1 turns it off): one the renderer holds a
+    // copy of (render_command::gpu_memory) is not read back into RAM when it retires
+    // (render_command::keep): its destination stays pending, its copy the newest bytes, which
+    // textures and the display read, until something else reaches them (release_kept): the CPU or a
+    // device (the machine traps their accesses to its pages: cp_port::kept_pages), a draw the copy
+    // cannot serve, a memory export, the CP's own write or poll. Kept past XBOX360_KEEP_MB (256 by
+    // default) all go into RAM. While a dump runs none are kept (keep_paused).
     bool keep_resolves{};
+    bool keep_paused{};
     u64 keep_budget{};
     bool keep_over_budget{};
+    // A CPU's or device's access reached bytes from `begin` to `end` that a kept resolve's copy holds
+    // newer than RAM: every kept range it touches (with the copies joined to it) put into RAM and no
+    // longer pending. Under the GPU's lock (the CP not running). (0, ~0u): all of them.
+    // `cause` counts it (kept_release_causes): 0 an access the machine trapped, 1 a draw or resolve
+    // reading the bytes, 2 a memory export, 3 the budget, 4 the CP's own write, 5 a memory poll.
+    bool release_kept(u32 begin, u32 end, char *why, size_t why_size, u32 cause = 0);
+    std::atomic<u64> kept_releases{0}, kept_release_bytes{0};
+    std::array<std::atomic<u64>, 6> kept_release_causes{};
 private:
     std::vector<pending_surface> pending;
     // Resolves counted (render_command::serial).

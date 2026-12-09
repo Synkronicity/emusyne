@@ -614,7 +614,6 @@ bool xenos_renderer::setup(vk_context *context) {
     VkFormatProperties fp{};
     vkGetPhysicalDeviceFormatProperties(vk->phys, VK_FORMAT_D32_SFLOAT_S8_UINT, &fp);
     encoded_readback = !std::getenv("XBOX360_RESOLVE_ON_CPU");
-    if (const char *e = std::getenv("XBOX360_RESOLVE_READBACK")) resolve_readback = e[0] != '0';
     verify_encode = std::getenv("XBOX360_VERIFY_ENCODE") != nullptr;
     pool_log = std::getenv("XBOX360_POOL_LOG") != nullptr;
     depth_format = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) ? VK_FORMAT_D32_SFLOAT_S8_UINT
@@ -776,8 +775,8 @@ void xenos_renderer::teardown() {
     complete(true);
     vkDeviceWaitIdle(device);
     print_phase_times(); // the last jobs' (a replay's few)
-    if (!resolve_readback)
-        std::fprintf(stderr, "[xenos renderer] resolves kept on the GPU: %llu ranges put into RAM at settles, %.1f MB\n",
+    if (kept_released)
+        std::fprintf(stderr, "[xenos renderer] resolves kept on the GPU: %llu copies put into RAM when reached, %.1f MB\n",
                      static_cast<unsigned long long>(kept_released), kept_bytes_released / 1048576.0);
     close_pack();
     destroy_displays();
@@ -2664,11 +2663,25 @@ void xenos_renderer::complete(bool wait) {
     }
 }
 
-bool xenos_renderer::release_kept(std::string &error) {
-    // Every batch done (their encodes into the copies among them), then each copy into RAM as it is
-    // (its bytes are the range's as RAM holds them) and let go.
+bool xenos_renderer::release_kept(u32 begin, u32 end, u32 &out_begin, u32 &out_end, std::string &error) {
+    out_begin = out_end = 0;
+    // (Kept copies only: one a readback still writes into RAM goes by the retired-serial rule.)
+    bool any = false;
+    for (const auto &[base, m] : memories)
+        if (m.kept && base < end && u64{base} + m.size > begin) any = true;
+    if (!any) return true;
+    // Every batch done (their encodes into the copies among them, and every draw and picture that
+    // reads them), then each copy there into RAM as it is (its bytes are the range's as RAM holds
+    // them) and let go.
     complete(true);
-    for (auto &[base, m] : memories) {
+    u64 lo = ~0ull, hi = 0;
+    for (auto it = memories.begin(); it != memories.end();) {
+        const u32 base = it->first;
+        gpu_memory &m = it->second;
+        if (!m.kept || !(base < end && u64{base} + m.size > begin)) {
+            ++it;
+            continue;
+        }
         if (!memory || !memory->ram || u64{base} + m.size > memory->ram_size) {
             if (error.empty()) error = "xenos renderer: a kept resolve's range is outside RAM";
         } else {
@@ -2678,9 +2691,11 @@ bool xenos_renderer::release_kept(std::string &error) {
             ++kept_released;
             kept_bytes_released += m.size;
         }
+        lo = std::min<u64>(lo, base), hi = std::max<u64>(hi, u64{base} + m.size);
         free_buffer(m.bytes);
+        it = memories.erase(it);
     }
-    memories.clear();
+    if (hi > lo) out_begin = static_cast<u32>(lo), out_end = static_cast<u32>(std::min<u64>(hi, 0xffffffffu));
     return error.empty();
 }
 
@@ -3268,11 +3283,12 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         std::vector<std::pair<u32, gpu_memory>> joined;
         const auto [lo, hi] = place_resolve(memories, dest, need, c.chain, joined);
         const u32 base = static_cast<u32>(lo), size = static_cast<u32>(hi - lo);
-        gpu_memory m{{}, size, ++memory_writes, c.serial};
+        gpu_memory m{{}, size, ++memory_writes, c.serial, c.keep};
         if (c.chain && joined.size() == 1 && joined[0].first == base && joined[0].second.size == size) {
             // Within the one copy it carries on: written in place.
             m.bytes = joined[0].second.bytes;
             m.serial = std::max(m.serial, joined[0].second.serial);
+            m.kept |= joined[0].second.kept;
         } else {
             // A new copy: the captured bytes, the joined copies' own over them (the newest last);
             // those it replaces freed once this batch (and so every one before) retires.
@@ -3297,6 +3313,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                     const VkBufferCopy region{0, b - base, old.size};
                     vkCmdCopyBuffer(cb, old.bytes.handle, m.bytes.handle, 1, &region);
                     m.serial = std::max(m.serial, old.serial);
+                    m.kept |= old.kept;
                 }
                 made.buffers.push_back(old.bytes);
             }
@@ -3335,7 +3352,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         // The bytes of the macro tiles the rectangle reaches (each 32x32 texels, contiguous, in
         // row-major order: xenos_tiling.h), read back for retire, which then converts nothing (a
         // traced resolve's pictures come from its pixels: the CPU's path).
-        if (!c.traced && encoded_readback && (resolve_readback || !c.gpu_memory)) {
+        if (!c.traced && encoded_readback && !c.keep) {
             const u32 log2b = push.kind >= 1 && push.kind <= 3 ? 3 : 2, tile = 1024u << log2b;
             const u32 per_row = ((push.pitch + 31) & ~31u) >> 5;
             const u32 lo = ((c.rect_x >> 5) + (c.rect_y >> 5) * per_row) * tile;
@@ -4006,8 +4023,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         u64 seen = 0;
         for (const auto &c : commands) seen = std::max(seen, c.retired_seen);
         // (Kept on the GPU, a copy goes only at release_kept.)
-        if (resolve_readback) std::erase_if(memories, [&](auto &entry) {
-            if (!entry.second.serial || entry.second.serial > seen) return false;
+        std::erase_if(memories, [&](auto &entry) {
+            if (entry.second.kept || !entry.second.serial || entry.second.serial > seen) return false;
             made.buffers.push_back(entry.second.bytes);
             return true;
         });
@@ -4052,7 +4069,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         b.encoded = r.encoded;
         b.encoded_from = r.encoded_from;
         b.serial = c.serial;
-        b.kept = !resolve_readback && c.gpu_memory;
+        b.kept = c.keep;
         if (const u32 sf = (c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf; !b.depth && (sf == 2 || sf == 3 || sf == 5 || sf == 7 || sf == 0xc)) {
             b.wide = true;
             b.packed10 = sf == 2;
