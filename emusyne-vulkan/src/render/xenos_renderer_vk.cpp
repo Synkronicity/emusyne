@@ -86,6 +86,10 @@ namespace X = XBOX360::XENOS;
 namespace CTX = XBOX360::XENOS::CTX;
 
 constexpr VkFormat TARGET_FORMAT = VK_FORMAT_R8G8B8A8_UNORM;
+// 2:10:10:10 unsigned normalised targets (format 2): the host's own 10:10:10:2, whose word is the
+// Xenos's (red bits 0-9, green 10-19, blue 20-29, alpha 30-31). Every Vulkan device renders and
+// blends into it, at 32 bits a pixel, rounding as the chip does.
+constexpr VkFormat PACKED10_FORMAT = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
 // xenos_ops.glsl's constants block: alu[512] vec4, fetch[192], vertex_base[96], texture_binding[32],
 // the alpha test and its reference, the guards met (the vertex shader's, the pixel shader's), the
 // window offset the positions were moved by, the primitive's kind (xenos.frag's generated parameters),
@@ -894,23 +898,24 @@ bool xenos_renderer::blendable(VkFormat color) {
     return blend_support[color] = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0;
 }
 
-// A colour target's tiles into another's where the two keep the same host format but EDRAM's bits
-// mean other values in them: 2:10:10:10 unsigned normalised (format 2) and 7e3 (3, 0xC), both half
-// floats here. The code the copy's draw takes (xenos_edram_copy.frag): the source's encoding in bits
-// 0-3, the destination's in 4-7 (1 unsigned normalised, 2 7e3); 0 where the values carry over as they are.
+// A colour target's tiles into another's where EDRAM's same bits mean other values: 2:10:10:10
+// unsigned normalised (format 2, the host's 10:10:10:2) and 7e3 (3, 0xC, half floats here). The code
+// the copy's draw takes (xenos_edram_copy.frag): the source's encoding in bits 0-3, the
+// destination's in 4-7 (1 unsigned normalised, 2 7e3); 0 where none is needed.
 u32 xenos_renderer::colour_recode(const target &from, const target &to) {
-    if (from.depth || to.depth || from.img.format != to.img.format || from.samples != to.samples) return 0;
+    if (from.depth || to.depth || from.samples != to.samples) return 0;
     const auto encoding = [](u32 format) -> u32 { return format == 2 ? 1 : format == 3 || format == 0xc ? 2 : 0; };
     const u32 a = encoding(from.format), b = encoding(to.format);
     return a && b && a != b ? a | b << 4 : 0;
 }
 
 VkFormat xenos_renderer::color_format(u32 format) {
-    // Xenia's ColorRenderTargetFormat numbering: 0 k_8_8_8_8, 0xE k_32_FLOAT; 3 k_2_10_10_10_FLOAT and 0xC (as 16:16:16:16)
-    // (7e3), 2 k_2_10_10_10 (unsigned normalised), 5 k_16_16_16_16 (fixed point, -32 to 32) and 7
-    // k_16_16_16_16_FLOAT as half floats.
+    // Xenia's ColorRenderTargetFormat numbering: 0 k_8_8_8_8, 0xE k_32_FLOAT; 2 k_2_10_10_10 (unsigned
+    // normalised) as the host's 10:10:10:2; 3 k_2_10_10_10_FLOAT and 0xC (as 16:16:16:16) (7e3, which no
+    // host has), 5 k_16_16_16_16 (fixed point, -32 to 32) and 7 k_16_16_16_16_FLOAT as half floats.
     return format == 0xe                             ? VK_FORMAT_R32_SFLOAT
-           : format == 2 || format == 3 || format == 5 || format == 7 || format == 0xc ? VK_FORMAT_R16G16B16A16_SFLOAT
+           : format == 2                             ? PACKED10_FORMAT
+           : format == 3 || format == 5 || format == 7 || format == 0xc ? VK_FORMAT_R16G16B16A16_SFLOAT
                                                        : TARGET_FORMAT;
 }
 
@@ -1249,7 +1254,9 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
                                     (u.samples == t.samples || vk->sample_rate_shading);
             // (A 64-bit target's tiles hold half the samples a 32-bit one's do: between those the
             // bits would have to be reinterpreted, which is not modelled; nor colour into depth.)
-            if (!depth_bits && (u.depth != t.depth || u.img.format != t.img.format || wide_target(u.depth, u.format) != wide_target(t.depth, t.format) ||
+            // The other 2:10:10:10 encoding's tiles: carried over as bits, by drawing (colour_recode).
+            const u32 recode = colour_recode(u, t);
+            if (!depth_bits && !recode && (u.depth != t.depth || u.img.format != t.img.format || wide_target(u.depth, u.format) != wide_target(t.depth, t.format) ||
                                 (u.samples != t.samples && !vk->sample_rate_shading))) {
                 report_unmodelled("xenos renderer", "EDRAM tiles a target of another kind, host format or bit width wrote last: not carried over (no reinterpretation of the bits modelled)");
                 // XBOX360_SYNC_LOG: each pair of targets once, with the cause.
@@ -1261,10 +1268,10 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
                                  t.depth ? "depth" : "colour", t.base, t.pitch, t.msaa, t.format, t.width, t.height);
                 continue;
             }
-            // Two 2:10:10:10 encodings kept alike as half floats (unsigned normalised, 7e3): their 10-bit
-            // fields carried over as bits, not values, by drawing (Dishonored's distortion writes its 7e3
-            // scene's bits back as 2:10:10:10 inside its particles' stencil, then draws on as 7e3).
-            if (const u32 code = colour_recode(u, t)) recoded[from] = code;
+            // The two 2:10:10:10 encodings: their 10-bit fields carried over as bits, not values
+            // (Dishonored's distortion writes its 7e3 scene's bits back as 2:10:10:10 inside its
+            // particles' stencil, then draws on as 7e3).
+            if (recode) recoded[from] = recode;
             const u32 utw = tile_width(u.msaa, wide_target(u.depth, u.format)), uth = tile_height(u.msaa), u_row = (u.pitch + utw - 1) / utw;
             const u32 uk = (k + EDRAM_TILES - u.base % EDRAM_TILES) % EDRAM_TILES;
             const u32 ux = uk % u_row * utw, uy = uk / u_row * uth, dx = tx * tw, dy = ty * th;
@@ -1515,9 +1522,16 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
         phase(PHASE_OTHER);
         return;
     }
-    if (!recoded.empty())
-        report_unmodelled("xenos renderer", "EDRAM tiles a 2:10:10:10 target of the other encoding wrote last: carried over as values, not bits "
+    // The other encoding's tiles are another host format: they can only be drawn.
+    for (const auto &[from, code] : recoded) {
+        report_unmodelled("xenos renderer", "EDRAM tiles a 2:10:10:10 target of the other encoding wrote last: not carried over "
                                             "(it can only be drawn here, and that could not be done)");
+        copies.erase(from);
+    }
+    if (copies.empty()) {
+        phase(PHASE_OTHER);
+        return;
+    }
     for (const u64 from : reinterpreted) {
         report_unmodelled("xenos renderer", "EDRAM tiles a target of another MSAA mode wrote last: not carried over (it can only be drawn here, and that could not be done)");
         copies.erase(from);
@@ -1969,9 +1983,10 @@ void xenos_renderer::dump_targets(VkCommandBuffer cb, in_flight &slot, u32 draw,
                       VK_ACCESS_TRANSFER_READ_BIT, ds, VK_PIPELINE_STAGE_TRANSFER_BIT, tests);
     }
     const bool half = colour && colour->img.format == VK_FORMAT_R16G16B16A16_SFLOAT;
-    if (colour && colour->samples == VK_SAMPLE_COUNT_1_BIT && (colour->img.format == TARGET_FORMAT || half) &&
+    if (colour && colour->samples == VK_SAMPLE_COUNT_1_BIT && (colour->img.format == TARGET_FORMAT || colour->img.format == PACKED10_FORMAT || half) &&
         make_buffer(VkDeviceSize{half ? 8u : 4u} * colour->width * colour->height, VK_BUFFER_USAGE_TRANSFER_DST_BIT, d.colour)) {
         d.colour_width = colour->width, d.colour_height = colour->height, d.colour_half = half;
+        d.colour_packed10 = colour->img.format == PACKED10_FORMAT;
         const VkAccessFlags ca = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         image_barrier(cb, colour->img.handle, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ca,
                       VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -2032,6 +2047,11 @@ void xenos_renderer::write_dumps(in_flight &slot) {
                     return sign ? -f : f;
                 };
                 for (size_t i = 0; i < 3 * n; ++i) rgb[i] = static_cast<u8>(std::clamp(to_float(h[4 * (i / 3) + i % 3]), 0.0f, 1.0f) * 255.0f + 0.5f);
+            } else if (d.colour_packed10) {
+                // 10:10:10:2 words: each 10-bit value's top 8 bits.
+                const u32 *w = static_cast<const u32 *>(d.colour.mapped);
+                for (size_t i = 0; i < n; ++i)
+                    for (u32 k = 0; k < 3; ++k) rgb[3 * i + k] = static_cast<u8>((w[i] >> (10 * k + 2)) & 0xff);
             } else {
                 for (size_t i = 0; i < n; ++i) rgb[3 * i] = p[4 * i], rgb[3 * i + 1] = p[4 * i + 1], rgb[3 * i + 2] = p[4 * i + 2];
             }
@@ -2217,9 +2237,11 @@ bool xenos_renderer::seed_edram(const X::edram_seeds &seeds, std::string &error)
     for (size_t n = 0; n < seeds.targets.size(); ++n) {
         const X::edram_seeds::target &s = seeds.targets[n];
         const size_t count = size_t{s.width} * s.rows;
+        // (A 2:10:10:10 unsigned normalised target's seeds from before its host format was 10:10:10:2:
+        // half floats, packed as they are put in.)
         const bool fits = s.rows && s.width == s.pitch && s.pixels.size() == count * s.bytes_per_pixel &&
                           (s.depth ? seeds.host_depth_format == static_cast<u32>(depth_format) && s.stencil.size() == count
-                                   : host_bytes(color_format(s.format)) == s.bytes_per_pixel);
+                                   : host_bytes(color_format(s.format)) == s.bytes_per_pixel || (s.format == 2 && s.bytes_per_pixel == 8));
         if (!fits) {
             report_unmodelled("xenos renderer", "a dump's seed target this host cannot take (another depth format or pixel size): left out, its tiles zeros");
             ++left_out;
@@ -2247,7 +2269,21 @@ bool xenos_renderer::seed_edram(const X::edram_seeds &seeds, std::string &error)
         if (!keys[n]) continue;
         const X::edram_seeds::target &s = seeds.targets[n];
         const target &t = targets.find(keys[n])->second;
-        const VkBuffer pixels = upload(s.pixels), stencil = s.depth ? upload(s.stencil) : VK_NULL_HANDLE;
+        std::vector<u8> packed;
+        if (!s.depth && t.img.format == PACKED10_FORMAT && s.bytes_per_pixel == 8) {
+            packed.resize(s.pixels.size() / 2);
+            const auto unorm = [](u16 h, float steps) {
+                const float v = half_to_float(h);
+                return static_cast<u32>(std::nearbyint(std::clamp(std::isnan(v) ? 0.0f : v, 0.0f, 1.0f) * steps));
+            };
+            for (size_t i = 0; i < packed.size() / 4; ++i) {
+                u16 h[4];
+                std::memcpy(h, s.pixels.data() + 8 * i, 8);
+                const u32 word = unorm(h[0], 1023.0f) | unorm(h[1], 1023.0f) << 10 | unorm(h[2], 1023.0f) << 20 | unorm(h[3], 3.0f) << 30;
+                std::memcpy(packed.data() + 4 * i, &word, 4);
+            }
+        }
+        const VkBuffer pixels = upload(packed.empty() ? s.pixels : packed), stencil = s.depth ? upload(s.stencil) : VK_NULL_HANDLE;
         if (!pixels || (s.depth && !stencil)) {
             vk->end_oneshot(cb);
             free_staging();
@@ -2338,16 +2374,31 @@ void xenos_renderer::retire(in_flight &slot) {
         if (!in_ram) {
             if (deferred_error.empty()) deferred_error = "xenos renderer: a resolve's store is outside RAM";
         } else if (r.wide) {
-            // A 64-bit target's four half floats a pixel, each times 2^bias, into 16:16:16:16
-            // (unsigned or signed normalised) or its float: x and y in the first 32-bit word (x the
-            // low half), z and w the second, each word swapped by the endian mode, at the pixel's
-            // tiled place for 8-byte texels.
+            // A half-float target's four halves a pixel (a 2:10:10:10 unsigned normalised target's
+            // 10:10:10:2 word), each value times 2^bias, into 16:16:16:16 (unsigned or signed
+            // normalised) or its float: x and y in the first 32-bit word (x the low half), z and w the
+            // second, each word swapped by the endian mode, at the pixel's tiled place for 8-byte
+            // texels; or into 2:10:10:10.
             const auto *halves = static_cast<const u16 *>(r.data.mapped);
+            const auto *words = static_cast<const u32 *>(r.data.mapped);
             const u32 format = (r.info >> 7) & 0x3f, number = (r.info >> 13) & 7, mode = r.info & 3;
             const float scale = std::ldexp(1.0f, static_cast<i32>(r.info << 10) >> 26);
-            if (r.traced) dump_wide_resolve(r, halves, scale);
-            const auto component = [&](u16 h) -> u32 {
-                const float v = half_to_float(h) * scale;
+            // Component k of pixel i, times 2^bias.
+            const auto value = [&](size_t i, u32 k) -> float {
+                if (!r.packed10) return half_to_float(halves[4 * i + k]) * scale;
+                const u32 w = words[i];
+                return (k == 3 ? static_cast<float>(w >> 30) / 3.0f : static_cast<float>((w >> (10 * k)) & 0x3ff) / 1023.0f) * scale;
+            };
+            if (r.traced) {
+                if (!r.packed10) dump_wide_resolve(r, halves, scale);
+                else {
+                    std::vector<u16> as_halves(size_t{r.rect_w} * r.rect_h * 4);
+                    for (size_t i = 0; i < as_halves.size() / 4; ++i)
+                        for (u32 k = 0; k < 4; ++k) as_halves[4 * i + k] = static_cast<u16>(float_to_half(value(i, k) / scale));
+                    dump_wide_resolve(r, as_halves.data(), scale);
+                }
+            }
+            const auto component = [&](float v) -> u32 {
                 if (format == 32) return float_to_half(v);
                 if (number == 1) return static_cast<u16>(static_cast<i16>(std::nearbyint(std::clamp(std::isnan(v) ? 0.0f : v, -1.0f, 1.0f) * 32767.0f)));
                 return static_cast<u32>(std::nearbyint(std::clamp(std::isnan(v) ? 0.0f : v, 0.0f, 1.0f) * 65535.0f));
@@ -2363,27 +2414,30 @@ void xenos_renderer::retire(in_flight &slot) {
             u8 *const base = out;
             if (format == 7) {
                 // 2:10:10:10, unsigned normalised: red bits 0-9, green 10-19, blue 20-29, alpha 30-31;
-                // one 32-bit word a pixel at its tiled place.
-                const auto unorm = [&](u16 h, float steps) {
-                    const float v = half_to_float(h) * scale;
+                // one 32-bit word a pixel at its tiled place (a 10:10:10:2 target's own word where no
+                // bias scales it).
+                const auto unorm = [&](float v, float steps) {
                     return static_cast<u32>(std::nearbyint(std::clamp(std::isnan(v) ? 0.0f : v, 0.0f, 1.0f) * steps));
                 };
+                const bool as_is = r.packed10 && scale == 1.0f;
                 for (u32 y = 0; y < r.rect_h; ++y)
                     for (u32 x = 0; x < r.rect_w; ++x) {
-                        const u16 *p = halves + 4 * (size_t{y} * r.rect_w + x);
+                        const size_t i = size_t{y} * r.rect_w + x;
                         const size_t at = 4 * size_t{X::tiled_offset_2d(r.rect_x + x, r.rect_y + y, r.pitch, 2)};
                         if (at + 4 > size_t{r.extent}) continue;
-                        const u32 word = swapped(unorm(p[0], 1023.0f) | unorm(p[1], 1023.0f) << 10 | unorm(p[2], 1023.0f) << 20 | unorm(p[3], 3.0f) << 30);
+                        const u32 word = swapped(as_is ? words[i]
+                                                       : unorm(value(i, 0), 1023.0f) | unorm(value(i, 1), 1023.0f) << 10 | unorm(value(i, 2), 1023.0f) << 20 |
+                                                             unorm(value(i, 3), 3.0f) << 30);
                         std::memcpy(base + at, &word, 4);
                     }
             } else
             for (u32 y = 0; y < r.rect_h; ++y)
                 for (u32 x = 0; x < r.rect_w; ++x) {
-                    const u16 *p = halves + 4 * (size_t{y} * r.rect_w + x);
+                    const size_t i = size_t{y} * r.rect_w + x;
                     const size_t at = 8 * size_t{X::tiled_offset_2d(r.rect_x + x, r.rect_y + y, r.pitch, 3)};
                     if (at + 8 > size_t{r.extent}) continue;
-                    const u32 words[2] = {swapped(component(p[0]) | component(p[1]) << 16), swapped(component(p[2]) | component(p[3]) << 16)};
-                    std::memcpy(base + at, words, 8);
+                    const u32 pair[2] = {swapped(component(value(i, 0)) | component(value(i, 1)) << 16), swapped(component(value(i, 2)) | component(value(i, 3)) << 16)};
+                    std::memcpy(base + at, pair, 8);
                 }
             if (!encoded) jsm::g_ram_write_log.note(memory->ram + r.address, size_t{r.extent});
         } else {
@@ -3217,6 +3271,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         } else if (sf == 2 || sf == 3 || sf == 5 || sf == 7 || sf == 0xc) {
             const u32 format = (info >> 7) & 0x3f, number = (info >> 13) & 7;
             push.kind = format == 7 ? 4 : format == 32 ? 3 : number == 1 ? 2 : 1;
+            if (sf == 2) push.flags |= 8u; // its pixels 10:10:10:2 words, not halves
         }
         const VkDescriptorSet set = compute_set(resolve_set_layout, {r.readback.handle, r.stencil.handle ? r.stencil.handle : dummy_vertices.handle, memories[base].bytes.handle});
         if (!set) return false;
@@ -3946,7 +4001,10 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         b.encoded = r.encoded;
         b.encoded_from = r.encoded_from;
         b.serial = c.serial;
-        if (const u32 sf = (c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf; !b.depth && (sf == 2 || sf == 3 || sf == 5 || sf == 7 || sf == 0xc)) b.wide = true;
+        if (const u32 sf = (c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf; !b.depth && (sf == 2 || sf == 3 || sf == 5 || sf == 7 || sf == 0xc)) {
+            b.wide = true;
+            b.packed10 = sf == 2;
+        }
         slot.readbacks.push_back(std::move(b));
     }
     slot.kinds.clear();

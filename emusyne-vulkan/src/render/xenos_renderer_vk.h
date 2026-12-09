@@ -319,6 +319,8 @@ private:
         buffer stencil;
         // A 64-bit target's: four half floats a pixel, converted into the destination's format.
         bool wide{};
+        // ... from a 2:10:10:10 unsigned normalised target: its pixels the host's 10:10:10:2 words, 4 bytes, not halves.
+        bool packed10{};
         // The GPU's encoding of the destination over the rectangle's macro tiles (from byte
         // encoded_from), where it made one: copied into RAM as it is, the pixels not converted.
         buffer encoded;
@@ -341,6 +343,7 @@ private:
             buffer depth, stencil, colour;
             u32 width{}, height{}, colour_width{}, colour_height{}, draw{};
             bool colour_half{}; // 16:16:16:16 float (else 8:8:8:8)
+            bool colour_packed10{}; // 10:10:10:2 words
         };
         std::vector<target_dump> dumps;
         // For XBOX360_RENDER_TIMES: each command's kind (0 draw, 1 resolve with a copy, 2 clear).

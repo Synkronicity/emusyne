@@ -603,8 +603,8 @@ bool target_known(const render_command &c, char *why, size_t why_size) {
         // 2 (k_2_10_10_10): unsigned normalised, 10 bits red, green and blue and 2 alpha, 32 bits a
         // pixel in EDRAM.
         if (f == 2)
-            report_unmodelled("xenos draw", "a 2:10:10:10 target: kept as half floats, the shader's colour clamped to [0, 1], neither "
-                                            "rounded to its steps nor clamped after blending", info);
+            report_unmodelled("xenos draw", "a 2:10:10:10 target: the host's 10:10:10:2, rounded and clamped by the host's own unsigned "
+                                            "normalised rules", info);
         if (f == 3 || f == 0xc)
             report_unmodelled("xenos draw", "a 2:10:10:10 float target (7e3 colour in [0, 32), 2-bit alpha): kept as half floats, "
                                             "neither clamped to its range nor rounded to its steps", info);
