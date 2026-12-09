@@ -86,7 +86,8 @@ jobs:
           llvm="$(brew --prefix llvm)/bin"
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER="$llvm/clang" -DCMAKE_CXX_COMPILER="$llvm/clang++" \
-            -DEMUSYNE_TEST_ENV=OFF -DBUILD_TESTING=OFF -DEMUSYNE_MOLTENVK_ICD="$HOME/moltenvk/MoltenVK_icd.json"
+            -DEMUSYNE_TEST_ENV=OFF -DBUILD_TESTING=OFF -DEMUSYNE_LOCAL_LIBS_DIR="$(brew --prefix)" \
+            -DEMUSYNE_MOLTENVK_ICD="$HOME/moltenvk/MoltenVK_icd.json"
           cmake --build build --target emusyne-gui
       - name: Package
         run: |
