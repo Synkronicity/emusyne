@@ -5,39 +5,6 @@ Emusyne is a rename of JSMooCh.
 ## What you're probably here for
 If you're just here for an emulator to play on, check out Releases (coming soon). This file details some history and general compatibility and statuses.
 
-## History
-
-JSMooCh started as C ports of my JavaScript emulators from JSMoo. It has since then expanded into more emulators. It WAS not really meant for the public to use, despite having some fairly accurate and good cores, until the upcoming releases.
-
-I also eventually ported to C++, because I missed features like basic templating. This made it a lot easier to do things like combine my ARM7TDMI/ARM946ES cores into one and cache them without a BUNCH of duplicated code.
-
-There is a fairly heavy emphasis on debugging, with cores offering different features as they make sense for a platform.
-
-emusyne-gui is the front-end GUI app.
-emusyne-lib is the C11 library of emulators, agnostic to front-end.
-emusyne-tests are some tests for emusyne-lib
-emusyne-headless is headless test harness
-emusyne-vulkan is a middleware where the 3d hardware renderers live.
-emusyne-android is the android build
-emusyne-frontend is some shared disk loading type stuff
-emusyne-host is some shared and similar code such as virtual machine interfaces for all the different platforms
-
-## But does it run DOOM?
-Yes, actually, many times over: on GBA, PlayStation 1, 32x, PC, Mac Quadra, Dreamcast, and XBox (Doom 3 is the only Doom I've tried there though). I'm sure there's a homebrew port that would run on the NDS core.
-
-## Who is this for?
-People who want to play games! And also, people who want to understand how they work and write new games.
-All cores have a focus on accuracy, though a few (NDS!) don't really reach it very well. Most cores are not *THE* most-accurate emulators out there, but most should be useful. I have some neat debug views that may be helpful.
-
-I have an upcoming focus on the debugging tools to make them MORE useful. Source views, struct inspection, stack following, and much better disassembly views and general debugging features are planned.
-
-## emusyne-gui progress
-emusyne-gui is ugly and functional. Ish. There's two interfaces: The default "console" retroarch-style one, and the "full GUI" which has the advanced debugging and configuration. 
-
-It really does need a lot of work, though.
-
-It DOES have support for compiling with less or even only one core, to make single-system builds.
-
 ## emusyne-lib/core progress
 All of the emulator cores share a common interface based around describing the phyiscal I/O needed.
 
@@ -198,7 +165,7 @@ Plays most? games fine, but not thoroughly tested. The only real thing that work
 The following projects were of great help to us in making Emusyne:
 
 - [Mir](https://github.com/vnmakarov/mir): used to recompile and optimize code for Dreamcast, XBox, PC, and XBox360 on various hosts
-- Symphony (Synkronicity): good XBox sound for lower-end users and help with getting my audio DSPs up to snuff
+- Symphony ([Synkronicity](https://github.com/Synkronicity)): good XBox sound for lower-end users and help with getting my audio DSPs up to snuff
 - [clownacy-resampler](https://github.com/Clownacy/clownresampler): super easy and high-quality fast audio resampling
 - [miniaudio](https://github.com/mackron/miniaudio): great easy-to-use multi-platform audio output library
 - [Dear ImGUI](https://github.com/ocornut/imgui): our whole GUI is built on it
@@ -206,6 +173,41 @@ The following projects were of great help to us in making Emusyne:
 ## Build status
 
 Build instructions for macOS, Windows and Linux: [Building Emusyne](https://codeberg.org/raddad772/emusyne/wiki/Building)
+
+## History
+JSMooCh started as C ports of my JavaScript emulators from JSMoo. It has since then expanded into more emulators. It WAS not really meant for the public to use, despite having some fairly accurate and good cores, until the upcoming releases.
+
+I also eventually ported to C++, because I missed features like basic templating. This made it a lot easier to do things like combine my ARM7TDMI/ARM946ES cores into one and cache them without a BUNCH of duplicated code.
+
+There is a fairly heavy emphasis on debugging, with cores offering different features as they make sense for a platform.
+
+## Code layout
+emusyne-gui is the front-end GUI app.
+emusyne-lib is the C11 library of emulators, agnostic to front-end.
+emusyne-tests are some tests for emusyne-lib
+emusyne-headless is headless test harness
+emusyne-vulkan is a middleware where the 3d hardware renderers live.
+emusyne-android is the android build
+emusyne-frontend is some shared disk loading type stuff
+emusyne-host is some shared and similar code such as virtual machine interfaces for all the different platforms
+
+## But does it run DOOM?
+Yes, actually, many times over: on GBA, PlayStation 1, 32x, PC, Mac Quadra, Dreamcast, and XBox (Doom 3 is the only Doom I've tried there though). I'm sure there's a homebrew port that would run on the NDS core.
+
+## Who is this for?
+People who want to play games! And also, people who want to understand how they work and write new games.
+All cores have a focus on accuracy, though a few (NDS!) don't really reach it very well. Most cores are not *THE* most-accurate emulators out there, but most should be useful. I have some neat debug views that may be helpful.
+
+I have an upcoming focus on the debugging tools to make them MORE useful. Source views, struct inspection, stack following, and much better disassembly views and general debugging features are planned.
+
+## emusyne-gui progress
+emusyne-gui is ugly and functional. Ish. There's two interfaces: The default "console" retroarch-style one, and the "full GUI" which has the advanced debugging and configuration.
+
+It really does need a lot of work, though.
+
+It DOES have support for compiling with less or even only one core, to make single-system builds.
+
+
 
 ## A note on AI use
 https://raddad772.github.io/2026/09/28/stance_on_ai_and_emusyne.html
