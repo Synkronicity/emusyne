@@ -12451,6 +12451,7 @@ void imgui_emusyne_app::start_benchmark(const char *zip_path, bool exit_on_end)
     }
     const char *ck = AppSettings::sys_to_core_key(spec.system);
     bench_saved_settings = settings; // restored in finalize_benchmark (NOT mid-run -- see application.h)
+    settings.set_transient_session(true); // the run's media paths (removable_storage_last_*) never reach the ini
     // Force a native 1:1 render target (640x480, no SSAA) so a .zip result is comparable across users
     // regardless of their window size / 4K session. The zip's own options apply AFTER, so a stress-test .zip
     // can still deliberately override. The actual target size is recorded in the result either way.

@@ -2633,6 +2633,11 @@ std::string AppSettings::get_core_option_str(const char* core_key, const char* o
 void AppSettings::set_core_option_str(const char* core_key, const char* opt_key, const char* value)
 {
     if (!core_key || !core_key[0] || !opt_key || !opt_key[0]) return;
+    if (m_transient_session) {
+        shadow_transient(std::string("core_opts.") + core_key, opt_key);
+        m_ini[std::string("core_opts.") + core_key][opt_key] = value ? value : "";
+        return;
+    }
     m_transient_shadow.erase({std::string("core_opts.") + core_key, opt_key});
     m_ini[std::string("core_opts.") + core_key][opt_key] = value ? value : "";
     save();

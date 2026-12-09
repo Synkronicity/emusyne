@@ -366,6 +366,8 @@ public:
     // String-valued options (used for OPTION_STRING kind, e.g. BIOS boot card name)
     std::string get_core_option_str(const char* core_key, const char* opt_key, const char* default_val) const;
     void        set_core_option_str(const char* core_key, const char* opt_key, const char* value);
+    // A benchmark's run: string core options set meanwhile (the media a run inserts) last for the run only.
+    void        set_transient_session(bool on) { m_transient_session = on; }
 
     // Catalog-owned installed-machine configuration (INI: [machine.{stable_mode_id}]).
     bool get_machine_construction_request(
@@ -441,6 +443,7 @@ private:
     // these values, so a run's overrides (a benchmark's saves folder and options) never reach the ini
     // through some other setting's save. A persistent set of the same key ends its shadow.
     std::map<std::pair<std::string, std::string>, std::optional<std::string>> m_transient_shadow;
+    bool m_transient_session{};
     void shadow_transient(const std::string &section, const std::string &key);
     std::vector<RecentEntry> recent_entries;
     std::vector<RecentMachineEntry> recent_machine_entries;
