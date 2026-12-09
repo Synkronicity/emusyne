@@ -4,6 +4,7 @@ FROM ${LLVM_MINGW_IMAGE}
 ARG SDL3_VERSION=3.4.4
 ARG VULKAN_SDK_VERSION=1.3.290.0
 ARG LIBUSB_VERSION=1.0.30
+ARG LIBUSB_SHA256=fea36f34f9156400209595e300840767ab1a385ede1dc7ee893015aea9c6dbaf
 ARG MINGW_TARGET=x86_64-w64-mingw32
 
 RUN apt-get update \
@@ -47,6 +48,7 @@ RUN SYSROOT="/opt/llvm-mingw/${MINGW_TARGET}" \
 RUN SYSROOT="/opt/llvm-mingw/${MINGW_TARGET}" \
     && curl -L -o /tmp/libusb.tar.bz2 \
         "https://github.com/libusb/libusb/releases/download/v${LIBUSB_VERSION}/libusb-${LIBUSB_VERSION}.tar.bz2" \
+    && echo "${LIBUSB_SHA256}  /tmp/libusb.tar.bz2" | sha256sum -c - \
     && tar -C /tmp -xjf /tmp/libusb.tar.bz2 \
     && cd "/tmp/libusb-${LIBUSB_VERSION}" \
     && ./configure --host="${MINGW_TARGET}" CC="${MINGW_TARGET}-clang" --prefix="${SYSROOT}" --disable-static \
