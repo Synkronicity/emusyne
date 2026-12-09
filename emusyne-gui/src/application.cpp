@@ -15996,10 +15996,9 @@ void imgui_emusyne_app::render_first_run_screen()
     const auto chosen_mode = [&] {
         return first_run_portable ? AppSettings::ProfileMode::Portable : AppSettings::ProfileMode::Installed;
     };
-    auto place = [&](const char *title, const char *desc, const std::string &path, bool portable) {
+    auto place = [&](const char *title, const std::string &path, bool portable) {
         if (ImGui::RadioButton(title, first_run_portable == portable)) first_run_portable = portable;
         ImGui::Indent();
-        ImGui::TextWrapped("%s", desc);
         ImGui::PushTextWrapPos(0.0f);
         ImGui::TextDisabled("%s", path.c_str());
         ImGui::PopTextWrapPos();
@@ -16058,29 +16057,40 @@ void imgui_emusyne_app::render_first_run_screen()
     }
     if (choosing_systems) ImGui::Spacing();
     ImGui::SeparatorText("Settings and data");
-    place("Portable", "Next to the program, saves included: for a copy kept on a USB drive.",
-          settings.portable_ini_path(), true);
+    place("Portable", settings.portable_ini_path(), true);
     ImGui::Spacing();
-    place("Installed", "Per-user system directory.", settings.installed_ini_path(), false);
+    place("Installed", settings.installed_ini_path(), false);
     ImGui::Dummy(ImVec2(0.0f, 10.0f));
     ImGui::Separator();
     ImGui::Dummy(ImVec2(0.0f, 10.0f));
-    ImGui::BeginDisabled(!any_system);
-    if (ImGui::Button("Next", ImVec2(120, 0))) choose(chosen_mode());
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    if (ImGui::Button("Cancel", ImVec2(120, 0))) done = true; // quit
     // A controller alone (a Steam Deck in its game mode): A goes on, B quits, X switches between Portable
     // and Installed, Y switches Full GUI. Left and right pick among All systems, Xbox only and Choose systems;
     // the D-pad moves down into the list chosen from, where RB turns one on or off and LB all of them.
     if (gp::any()) {
-        ImGui::SameLine();
         ImGui::TextDisabled(console.available ? "Controller: A Next, X Portable/Installed, Y Full GUI, B Quit"
                                               : "Controller: A Next, X Portable/Installed, B Quit");
         if (choosing_systems)
             ImGui::TextDisabled(first_run_system_choice == 2
                                     ? "Systems: the D-pad moves and picks, RB turns one on or off, LB all or none"
                                     : "Systems: left and right pick");
+    }
+    // The buttons where the platform puts them: at the right, the default last on macOS, first on Windows
+    // and on Linux as KDE (the Steam Deck's desktop) does.
+    {
+        const ImVec2 size(120.0f, 0.0f);
+        const float gap = ImGui::GetStyle().ItemSpacing.x;
+        ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), ImGui::GetWindowContentRegionMax().x - 2.0f * size.x - gap));
+        const auto next = [&] {
+            ImGui::BeginDisabled(!any_system);
+            if (ImGui::Button("Next", size)) choose(chosen_mode());
+            ImGui::EndDisabled();
+        };
+        const auto cancel = [&] { if (ImGui::Button("Cancel", size)) done = true; }; // quit
+#if defined(__APPLE__)
+        cancel(); ImGui::SameLine(); next();
+#else
+        next(); ImGui::SameLine(); cancel();
+#endif
     }
     for (int p = 0; needs_first_run && !done && p < gp::count(); ++p) {
         if (choosing_systems) {
