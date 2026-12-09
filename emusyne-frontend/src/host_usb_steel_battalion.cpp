@@ -61,7 +61,7 @@ const char *transfer_status_name(libusb_transfer_status status) {
     return "unknown";
 }
 
-// libusb's words for an error, and what the tester does about it on this host.
+// libusb's words for an error, and what the user does about it on this host.
 std::string error_text(const char *step, int error) {
     std::string text = std::string(step) + ": " + libusb_error_name(error) + " (" + libusb_strerror(error) + ")";
     switch (error) {
