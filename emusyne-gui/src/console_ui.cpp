@@ -4817,7 +4817,7 @@ void console_ui::render_paused_notice(imgui_emusyne_app &app) {
     std::string how;
     if (const Binding pause = app.settings.get_hotkey("pause"); !pause.is_none()) how = pause.display_name() + ": play";
     if (!how.empty()) how += "      ";
-    if (active) how += (gp::any() ? std::string("Hold View + Menu") : menu_keys(app)) + ": the menu, to resume or quit the game";
+    if (active) how += (gp::any() ? std::string("Hold View + Menu") : menu_keys(app)) + ": Emulator menu";
     else if (const Binding full = app.settings.get_hotkey("fullscreen"); !full.is_none())
         how += full.display_name() + ": leave full screen";
     else how += "The menu bar, at the top: play or leave";
