@@ -1950,6 +1950,39 @@ static const port_choice *find_port(const std::vector<port_choice> &ports, const
     return nullptr;
 }
 
+// The ports the host's inputs are assigned to: the running machine's when it is the system `core_key` names, else
+// the catalog's.
+static std::vector<controller_port> assignable_ports(imgui_emusyne_app &app, const char *core_key) {
+    const full_system *fsys = app.fsys;
+    const char *running = fsys && fsys->sys ? AppSettings::sys_to_core_key(fsys->sys->kind) : nullptr;
+    if (core_key && running && std::strcmp(running, core_key) == 0 && fsys->machine && fsys->machine->devices)
+        return controller_ports(core_key, fsys->machine->devices.get(), fsys->machine->root_device_id);
+    return controller_ports(core_key, nullptr, 0);
+}
+
+// The system has a keyboard of its own (a computer's), built in or for a port.
+static bool system_has_keyboard(const char *core_key) {
+    if (!core_key) return false;
+    const hardware_catalog &catalog = get_hardware_catalog();
+    const core_mode_description *mode = catalog.find_core_mode({core_key});
+    const device_type_description *root = mode ? catalog.find_device_type(mode->root_device_type_id) : nullptr;
+    if (!root) return false;
+    for (const device_interface_description &interface : root->interfaces)
+        if (interface.kind == HID_KEYBOARD) return true;
+    for (const device_port_description &port : root->ports)
+        for (const attachment_compatibility &compatible : catalog.find_compatible_endpoints(port))
+            for (const device_interface_description &interface : compatible.device->interfaces)
+                if (interface.kind == HID_KEYBOARD) return true;
+    return false;
+}
+
+static std::string port_name(const std::vector<controller_port> &ports, int number) {
+    if (number <= 0) return "None";
+    for (const controller_port &port : ports)
+        if (port.number == number) return port.label;
+    return "Port " + std::to_string(number);
+}
+
 std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_app &app, settings_page page,
                                                                 const std::vector<jsm_core_option> *options,
                                                                 const char *core_key) const {
@@ -2140,7 +2173,8 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
         rows.push_back({settings_row::heading, ""});
         rows.push_back({settings_row::map_reset, "Reset all", "type"});
     } else {
-        rows.push_back({settings_row::heading, "Controllers"});
+        // Each host input's port: port N's controller or light gun is player N.
+        rows.push_back({settings_row::heading, "Which port each drives"});
         if (!gp::count()) rows.push_back({settings_row::note, "No controller connected"});
         for (int pad = 0; pad < gp::count(); ++pad) {
             const char *name = gp::name_idx(pad);
@@ -2148,10 +2182,24 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
                             "", pad});
         }
         rows.push_back({settings_row::keyboard_player, "Keyboard"});
+        // The mouse aims the light gun on its port, on systems that take one.
+        {
+            const std::vector<controller_port> ports = assignable_ports(app, core_key);
+            if (std::any_of(ports.begin(), ports.end(), [](const controller_port &port) { return port.gun; })) {
+                rows.push_back({settings_row::mouse_port, "Mouse (light gun)"});
+                const int at = core_key ? app.mouse_port(core_key) : 0;
+                for (const controller_port &port : ports)
+                    if (settings_live && port.number == at && port.gun && port.occupant && !port.built_in &&
+                        !light_gun_type(*port.occupant))
+                        rows.push_back({settings_row::mouse_gun_replace,
+                                        "Replace the " + std::string(port.occupant->label) + " with a light gun", "",
+                                        port.number});
+            }
+        }
         // The running machine's ports: what is plugged into each, a controller's expansion slots under it.
         if (settings_live) {
             const std::vector<port_choice> ports = live_ports(app);
-            if (!ports.empty()) rows.push_back({settings_row::heading, "Ports"});
+            if (!ports.empty()) rows.push_back({settings_row::heading, "What is plugged in"});
             for (const port_choice &port : ports)
                 rows.push_back({settings_row::port_device, port.label, port.port_id, 0, port.parent});
         }
@@ -2190,10 +2238,8 @@ static std::string live_controller_type(imgui_emusyne_app &app, const char *core
     const emulation_session &session = *fsys->machine->devices;
     const device_interface_instance *interface =
         fsys->io.controller1.vec ? session.find_interface(HID_CONTROLLER, &fsys->io.controller1.get()) : nullptr;
-    if (!interface && fsys->io.lightgun.vec) {
-        interface = session.find_interface(HID_LIGHTGUN, &fsys->io.lightgun.get());
-        if (interface && catalog_interface_port(session, *interface) != 1) interface = nullptr;
-    }
+    if (!interface && fsys->io.lightguns[0].vec)
+        interface = session.find_interface(HID_LIGHTGUN, &fsys->io.lightguns[0].get());
     const device_instance *owner = interface ? session.find_device(interface->owner_id) : nullptr;
     return owner && owner->type ? std::string(owner->type->id.value) : std::string();
 }
@@ -2253,7 +2299,7 @@ console_ui::mapping_state console_ui::mapping_row_state(imgui_emusyne_app &app, 
             state.value = input_layers::pad_places[input_layers::pad_place_for_axis(r.trigger_axis)].label;
         else state.value = "None";
         const bool swapped = pad ? r.pad_swapped : r.key_swapped;
-        state.from = from == source::player ? "Player 1"
+        state.from = from == source::player ? port_name(assignable_ports(app, core_key), 1)
                    : input_layers::source_label(from, swapped, !b.is_none() || (pad && r.trigger_axis >= 0));
         state.set_here = from == source::controller || from == source::player;
         break;
@@ -2547,13 +2593,35 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
             show_toast("This controller's buttons follow All systems again");
         }
         break;
-    case settings_row::pad_player:
-        if (core_key)
-            app.settings.set_pad_player(core_key, row.index,
-                                        (app.settings.get_pad_player(core_key, row.index) + (step ? step : 1) + 5) % 5);
+    case settings_row::pad_player: case settings_row::keyboard_player: {
+        if (!core_key) return;
+        // None, then the system's ports in order; an empty port of the running machine gets its controller.
+        const int pad = row.kind == settings_row::pad_player ? row.index : -1;
+        std::vector<int> choices{0};
+        for (const controller_port &port : assignable_ports(app, core_key)) choices.push_back(port.number);
+        const int now = pad >= 0 ? app.settings.get_pad_player(core_key, pad) : app.settings.get_kbd_player(core_key);
+        const auto at = std::find(choices.begin(), choices.end(), now) - choices.begin();
+        const auto n = static_cast<std::ptrdiff_t>(choices.size());
+        const std::ptrdiff_t from = at == n ? 0 : at;
+        app.assign_input_port(core_key, pad, choices[static_cast<size_t>(((from + (step ? step : 1)) % n + n) % n)]);
         break;
-    case settings_row::keyboard_player:
-        if (core_key) app.settings.set_kbd_player(core_key, (app.settings.get_kbd_player(core_key) + (step ? step : 1) + 5) % 5);
+    }
+    case settings_row::mouse_port: {
+        if (!core_key) return;
+        // None, then the ports that take a light gun; an empty port of the running machine gets one.
+        std::vector<int> choices{0};
+        for (const controller_port &port : assignable_ports(app, core_key))
+            if (port.gun) choices.push_back(port.number);
+        const auto at = std::find(choices.begin(), choices.end(), app.mouse_port(core_key)) - choices.begin();
+        const auto n = static_cast<std::ptrdiff_t>(choices.size());
+        const std::ptrdiff_t from = at == n ? 0 : at;
+        app.assign_mouse_port(core_key, choices[static_cast<size_t>(((from + (step ? step : 1)) % n + n) % n)], false);
+        break;
+    }
+    case settings_row::mouse_gun_replace:
+        if (step || !core_key) return;
+        app.assign_mouse_port(core_key, row.index, true);
+        show_toast(port_name(assignable_ports(app, core_key), row.index) + ": a light gun");
         break;
     case settings_row::port_device: {
         const std::vector<port_choice> ports = live_ports(app);
@@ -2799,9 +2867,19 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
     case console_ui::settings_row::stick_dpad: return app.settings.get_stick_as_dpad() ? "On" : "Off";
     case console_ui::settings_row::pad_player: case console_ui::settings_row::keyboard_player: {
         if (!core_key) return "";
-        const int player = row.kind == console_ui::settings_row::pad_player ? app.settings.get_pad_player(core_key, row.index)
-                                                                           : app.settings.get_kbd_player(core_key);
-        return player ? "Player " + std::to_string(player) : "Off";
+        const int port = row.kind == console_ui::settings_row::pad_player ? app.settings.get_pad_player(core_key, row.index)
+                                                                         : app.settings.get_kbd_player(core_key);
+        return port_name(assignable_ports(app, core_key), port);
+    }
+    case console_ui::settings_row::mouse_port: {
+        if (!core_key) return "";
+        const std::vector<controller_port> ports = assignable_ports(app, core_key);
+        const int at = app.mouse_port(core_key);
+        std::string value = port_name(ports, at);
+        for (const controller_port &port : ports)
+            if (port.number == at && port.parent && port.occupant && !light_gun_type(*port.occupant))
+                value += " (no light gun)";
+        return value;
     }
     case console_ui::settings_row::port_device: {
         const std::vector<port_choice> ports = live_ports(app);
@@ -2887,7 +2965,7 @@ static bool cycles(const console_ui::settings_row &row, std::vector<jsm_core_opt
     switch (row.kind) {
     case row_t::model: case row_t::advanced_toggle: case row_t::audio_preset: case row_t::audio_rate: case row_t::audio_ramp:
     case row_t::fast_forward: case row_t::on_boot: case row_t::stick_dpad: case row_t::pad_player:
-    case row_t::keyboard_player: case row_t::port_device: case row_t::deck_rumble: case row_t::invert_y: case row_t::stick_dead_zone:
+    case row_t::keyboard_player: case row_t::mouse_port: case row_t::port_device: case row_t::deck_rumble: case row_t::invert_y: case row_t::stick_dead_zone:
     case row_t::trigger_dead_zone: case row_t::window_mode: case row_t::full_gui: case row_t::perf_log:
     case row_t::inspector_memory: case row_t::system: case row_t::xbox_hardware: case row_t::mic_enabled:
     case row_t::mic_mode: case row_t::mic_indicator: case row_t::mic_input: case row_t::mic_gain:
@@ -3197,9 +3275,20 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
             help = "Turns every system off, to turn on only the ones you want. With none on, the first screen "
                    "offers to turn them all on again.";
         } else if (row.kind == settings_row::controllers) {
-            help = "Which player each controller drives, the sticks and rumble; over a game, what each port has.";
+            help = "Which port each controller and the keyboard drive, the sticks and rumble; over a game, what each "
+                   "port has.";
         } else if (row.kind == settings_row::pad_player || row.kind == settings_row::keyboard_player) {
-            help = "The player it drives in this system's games.";
+            help = "The port whose controller it drives in this system's games. Over a game, an empty port gets the "
+                   "system's controller; leaving a port unplugs nothing.";
+            if (row.kind == settings_row::keyboard_player && system_has_keyboard(core_key))
+                help += " Only its controller keys go there: the system's own keyboard types while keyboard capture "
+                        "is on.";
+        } else if (row.kind == settings_row::mouse_port) {
+            help = "The port whose light gun the mouse aims: left click fires, right click reloads (a shot off the "
+                   "screen). Over a game, an empty port gets the system's light gun; a controller there stays until "
+                   "you replace it.";
+        } else if (row.kind == settings_row::mouse_gun_replace) {
+            help = "Unplugs what is on the mouse's port and plugs in a light gun there.";
         } else if (row.kind == settings_row::port_device) {
             help = "What is plugged in here (a controller, a light gun, a memory unit...), at once. The game's "
                    "peripheral profile keeps it. A light gun aims with the mouse: left click fires, right click "
@@ -3248,7 +3337,7 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
             help = "Your own controller and keys for every system: a button each system puts on South, say, goes "
                    "where you choose.";
         } else if (row.kind == settings_row::mapping_type) {
-            help = "This controller's own buttons, for every system and player that has it. They come before All systems.";
+            help = "This controller's own buttons, for every system and port that has it. They come before All systems.";
         } else if (row.kind == settings_row::map_generic_pad) {
             help = std::string("Every system's button on ") + input_layers::pad_places[row.index].label +
                    " goes here. " + hint_key("Y") + ": back to " + input_layers::pad_places[row.index].label + ".";
@@ -3256,7 +3345,7 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
             help = std::string("Every system's button on ") + input_layers::key_places[row.index].label +
                    " goes to this key. " + hint_key("Y") + ": back to " + input_layers::key_places[row.index].label + ".";
         } else if (row.kind == settings_row::map_type_pad || row.kind == settings_row::map_type_key) {
-            help = std::string("For every system and player with this controller. ") + hint_key("Y") +
+            help = std::string("For every system and port with this controller. ") + hint_key("Y") +
                    ": back to All systems or the default.";
         } else if (row.kind == settings_row::map_type_choice) {
             help = "The controller type whose buttons show: the systems' controllers differ (a six-button pad, Steel "

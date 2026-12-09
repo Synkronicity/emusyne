@@ -516,7 +516,7 @@ void full_system::setup_ios()
     // A controller is its port's player: controller port N's is io.controllerN, so a player's keyboard and pad
     // drive the device on that port whatever else is plugged in. One with no port 1-4 takes a free player.
     struct placed_controller { physical_io_device *pio; int port; };
-    std::vector<placed_controller> controllers;
+    std::vector<placed_controller> controllers, guns;
     for (const device_interface_instance *interface : machine->devices->interfaces()) {
         auto *bound_pio = static_cast<physical_io_device *>(interface->resolved_object());
         if (!bound_pio) continue;
@@ -528,9 +528,7 @@ void full_system::setup_ios()
                 }
                 continue;
             case HID_LIGHTGUN:
-                if (!io.lightgun.vec) {
-                    io.lightgun.bind(&pio);
-                }
+                guns.push_back({&pio, catalog_interface_port(*machine->devices, *interface)});
                 continue;
             case HID_CONTROLLER:
                 controllers.push_back({&pio, catalog_interface_port(*machine->devices, *interface)});
@@ -609,6 +607,21 @@ void full_system::setup_ios()
                 break;
             }
     }
+    // Light guns by port the same way; the mouse's port picks the one it aims (io.lightgun).
+    for (placed_controller &gun : guns)
+        if (gun.port >= 1 && gun.port <= 4 && !io.lightguns[gun.port - 1].vec) {
+            io.lightguns[gun.port - 1].bind(gun.pio);
+            gun.pio = nullptr;
+        }
+    for (const placed_controller &gun : guns) {
+        if (!gun.pio) continue;
+        for (pio_ref &slot : io.lightguns)
+            if (!slot.vec) {
+                slot.bind(gun.pio);
+                break;
+            }
+    }
+    set_mouse_gun_port(mouse_gun_port);
     assert(io.display.vec);
     assert(io.chassis.vec);
 
@@ -2464,6 +2477,28 @@ void full_system::update_touch(i32 x, i32 y, i32 button_down)
             ts.touch.y = y;
         }
     }
+}
+
+void full_system::set_mouse_gun_port(int port)
+{
+    mouse_gun_port = port;
+    io.lightgun = {};
+    if (port >= 1 && port <= 4) {
+        io.lightgun = io.lightguns[port - 1];
+    } else if (port < 0) {
+        for (const pio_ref &gun : io.lightguns)
+            if (gun.vec) {
+                io.lightgun = gun;
+                break;
+            }
+    }
+}
+
+int full_system::lightgun_port(const physical_io_device *pio) const
+{
+    for (int port = 1; port <= 4; ++port)
+        if (pio && io.lightguns[port - 1].vec == pio) return port;
+    return 0;
 }
 
 void full_system::update_lightgun(i32 x, i32 y, i32 trigger, i32 start, i32 b)

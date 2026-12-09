@@ -111,7 +111,7 @@ struct console_ui {
     // One row of a settings list: a heading or a note (no option), an option, or an action.
     struct settings_row {
         enum kind_t { heading, note, model, option, advanced_toggle, fast_forward, on_boot, stick_dpad, audio, audio_preset, audio_reset, audio_rate, audio_ramp, other_settings, controllers,
-                      pad_player, keyboard_player, port_device, deck_rumble, invert_y, stick_dead_zone, trigger_dead_zone,
+                      pad_player, keyboard_player, mouse_port, mouse_gun_replace, port_device, deck_rumble, invert_y, stick_dead_zone, trigger_dead_zone,
                       bios_folder, bios_file, bios_find, games_folder, games_folder_add, window_mode, full_gui, perf_log, inspector_memory, save_report, hotkeys, hotkey,
                       xbox_saves, xbox_disk, xbox_disk_new, xbox_disk_own, xbox_hardware, systems, system, systems_all, systems_none,
                       lightgun_border,
@@ -123,7 +123,7 @@ struct console_ui {
         std::string key;         // the option's key; hotkey: its action ([hotkeys]); system: its family's ID;
                                  // xbox_hardware: its machine configuration field; voice_input and voice_output: the
                                  // voice device's label
-        int index{};             // pad_player: the pad; invert_y and the dead zones: 0 the left, 1 the right;
+        int index{};             // pad_player: the pad; mouse_gun_replace: the port; invert_y and the dead zones: 0 the left, 1 the right;
                                  // bios_file: the file's place in the model's BIOS check; games_folder: its place;
                                  // map_generic_pad and map_generic_key: the standard place (input_layers.h)
         u64 device{};            // port_device: the device whose port it is (key: the port's id)

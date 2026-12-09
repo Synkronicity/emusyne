@@ -3033,6 +3033,25 @@ int AppSettings::get_pad_player(const char* core_key, int pad_index) const
     return (v >= 0 && v <= 4) ? v : def;
 }
 
+int AppSettings::get_mouse_port(const char* core_key) const
+{
+    if (!core_key || !core_key[0]) return -1;
+    const std::string sec = std::string("input.") + core_key + ".devices";
+    if (!m_ini.has(sec)) return -1;
+    auto s = m_ini.get(sec);
+    if (!s.has("mouse_port")) return -1;
+    const int v = atoi(s.get("mouse_port").c_str());
+    return v >= 0 && v <= 4 ? v : -1;
+}
+
+void AppSettings::set_mouse_port(const char* core_key, int port)
+{
+    ++m_input_revision;
+    if (!core_key || !core_key[0] || port < 0 || port > 4) return;
+    m_ini[std::string("input.") + core_key + ".devices"]["mouse_port"] = std::to_string(port);
+    save();
+}
+
 void AppSettings::set_pad_player(const char* core_key, int pad_index, int player)
 {
     ++m_input_revision;

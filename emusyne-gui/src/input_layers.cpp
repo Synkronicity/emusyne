@@ -93,7 +93,7 @@ const char *source_label(source s, bool swapped, bool bound) {
 
 const char *source_label(source s) {
     switch (s) {
-    case source::player: return "Player";
+    case source::player: return "Port";
     case source::controller: return "This controller";
     case source::all_systems: return "All systems";
     case source::built_in: return "Default";

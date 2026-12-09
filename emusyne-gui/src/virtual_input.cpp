@@ -13,6 +13,8 @@
 #include "keymap_translate.h"
 #include "helpers/physical_io.h"
 #include "helpers/enums.h"
+#include "helpers/hardware_catalog.h"
+#include "helpers/hardware_session.h"
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Shared helpers
@@ -272,29 +274,32 @@ static void render_catalog_controller_layout(const device_interface_description 
     ImGui::End();
 }
 
+int catalog_port_number(const device_type_description &parent, std::string_view port_id) {
+    const size_t separator = port_id.rfind('.');
+    if (separator == std::string_view::npos || separator + 1 == port_id.size()) return 0;
+    int port = 0;
+    for (char digit : port_id.substr(separator + 1)) {
+        if (digit < '0' || digit > '9') {
+            port = 0;
+            break;
+        }
+        port = port * 10 + (digit - '0');
+    }
+    if (port > 0) return port;
+    int ordinal = 1;
+    for (const device_port_description &candidate : parent.ports) {
+        if (candidate.id.value == port_id) return ordinal;
+        ++ordinal;
+    }
+    return 0;
+}
+
 int catalog_interface_port(const emulation_session &session, const device_interface_instance &interface) {
     for (const device_relationship &relationship : session.relationships()) {
         if (relationship.relation == DR_contained || relationship.child_id != interface.owner_id) continue;
-        const std::string_view port_id = relationship.port_id;
-        const size_t separator = port_id.rfind('.');
-        if (separator == std::string_view::npos || separator + 1 == port_id.size()) continue;
-        int port = 0;
-        for (char digit : port_id.substr(separator + 1)) {
-            if (digit < '0' || digit > '9') {
-                port = 0;
-                break;
-            }
-            port = port * 10 + (digit - '0');
-        }
-        if (port > 0) return port;
-
         const device_instance *parent = session.find_device(relationship.parent_id);
         if (!parent || !parent->type) continue;
-        int ordinal = 1;
-        for (const device_port_description &candidate : parent->type->ports) {
-            if (candidate.id.value == relationship.port_id) return ordinal;
-            ++ordinal;
-        }
+        if (const int port = catalog_port_number(*parent->type, relationship.port_id); port > 0) return port;
     }
     const device_instance *owner = session.find_device(interface.owner_id);
     if (owner) {
@@ -306,6 +311,105 @@ int catalog_interface_port(const emulation_session &session, const device_interf
         }
     }
     return 1;
+}
+
+// A device type a player holds: one with a controller or light gun interface.
+static bool player_device(const device_type_description &type) {
+    for (const device_interface_description &interface : type.interfaces)
+        if (interface.kind == HID_CONTROLLER || interface.kind == HID_LIGHTGUN) return true;
+    return false;
+}
+
+bool light_gun_type(const device_type_description &type) {
+    for (const device_interface_description &interface : type.interfaces)
+        if (interface.kind == HID_LIGHTGUN) return true;
+    return false;
+}
+
+static bool player_controller(const device_type_description &type) {
+    for (const device_interface_description &interface : type.interfaces)
+        if (interface.kind == HID_CONTROLLER) return true;
+    return false;
+}
+
+static void add_controller_ports(const device_type_description &parent_type, const device_instance *parent,
+                                 const emulation_session *session, std::vector<controller_port> &out) {
+    const hardware_catalog &catalog = get_hardware_catalog();
+    for (const device_port_description &port : parent_type.ports) {
+        if (port.attach_phase != CAP_runtime) continue;
+        bool takes_player = false;
+        const device_type_description *standard = nullptr, *gun = nullptr;
+        for (const attachment_compatibility &candidate : catalog.find_compatible_endpoints(port)) {
+            if (!candidate.device || !player_device(*candidate.device)) continue;
+            takes_player = true;
+            if (!standard && candidate.device->factory && player_controller(*candidate.device))
+                standard = candidate.device;
+            if (!gun && candidate.device->factory && light_gun_type(*candidate.device)) gun = candidate.device;
+        }
+        if (!takes_player) continue;
+        const device_instance *child = nullptr;
+        if (parent && session)
+            for (const device_relationship &relationship : session->relationships())
+                if (relationship.relation != DR_contained && relationship.parent_id == parent->id &&
+                    relationship.port_id == port.id.value) {
+                    child = session->find_device(relationship.child_id);
+                    break;
+                }
+        // A hub (a TurboTap): its own ports are the players'.
+        if (child && child->type && !player_device(*child->type)) {
+            const size_t before = out.size();
+            add_controller_ports(*child->type, child, session, out);
+            if (out.size() != before) continue;
+        }
+        const int number = catalog_port_number(parent_type, port.id.value);
+        controller_port entry;
+        entry.number = number > 0 ? number : 1;
+        entry.label = std::string(port.label);
+        entry.parent = parent ? parent->id : 0;
+        entry.port_id = std::string(port.id.value);
+        entry.occupant = child ? child->type : nullptr;
+        entry.standard = standard;
+        entry.gun = gun;
+        if (entry.number > 4) continue;
+        if (std::none_of(out.begin(), out.end(), [&](const controller_port &p) { return p.number == entry.number; }))
+            out.push_back(std::move(entry));
+    }
+}
+
+std::vector<controller_port> controller_ports(const char *core_key, const emulation_session *session,
+                                              device_instance_id root_id) {
+    std::vector<controller_port> ports;
+    const device_instance *root = session ? session->find_device(root_id) : nullptr;
+    const device_type_description *root_type = root ? root->type : nullptr;
+    if (!root_type && core_key) {
+        const hardware_catalog &catalog = get_hardware_catalog();
+        if (const core_mode_description *mode = catalog.find_core_mode({core_key}))
+            root_type = catalog.find_device_type(mode->root_device_type_id);
+    }
+    if (!root_type) return ports;
+    // Controls built into the machine (a Game Boy's) are player 1's.
+    for (const device_interface_description &interface : root_type->interfaces)
+        if (interface.kind == HID_CONTROLLER) {
+            ports.push_back({.number = 1, .label = "Built-in controls", .built_in = true});
+            break;
+        }
+    add_controller_ports(*root_type, root, root ? session : nullptr, ports);
+    // A running machine's controllers on ports fixed when it was built (a PC's gameport joystick): by their number.
+    if (root)
+        for (const device_interface_instance *interface : session->interfaces()) {
+            if (interface->kind != HID_CONTROLLER && interface->kind != HID_LIGHTGUN) continue;
+            const int number = catalog_interface_port(*session, *interface);
+            const device_instance *owner = session->find_device(interface->owner_id);
+            if (number < 1 || number > 4 || !owner || !owner->type || owner->root) continue;
+            if (std::any_of(ports.begin(), ports.end(), [&](const controller_port &p) { return p.number == number; }))
+                continue;
+            ports.push_back({.number = number, .label = std::string(owner->type->label), .occupant = owner->type,
+                             .built_in = true});
+        }
+    std::sort(ports.begin(), ports.end(), [](const controller_port &a, const controller_port &b) {
+        return a.number < b.number;
+    });
+    return ports;
 }
 
 static bool render_catalog_controller_surfaces(full_system *fsys) {
@@ -521,7 +625,9 @@ static bool render_catalog_lightgun_surfaces(full_system *fsys) {
         auto *pio = static_cast<physical_io_device *>(interface->resolved_object());
         if (!pio || !pio->connected || !pio->enabled) continue;
         const int port = catalog_interface_port(*fsys->machine->devices, *interface);
-        const lightgun_virtual_controls controls = catalog_lightgun_controls(fsys->gun_virtual);
+        const int slot = fsys->lightgun_port(pio);
+        if (!slot) continue;
+        const lightgun_virtual_controls controls = catalog_lightgun_controls(fsys->gun_virtual[slot - 1]);
         render_catalog_lightgun_layout(controls, *interface->description, pio->lightgun, port,
             "catalog_lightgun_" + std::to_string(interface->owner_id));
     }

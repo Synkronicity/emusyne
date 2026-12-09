@@ -449,6 +449,10 @@ public:
     void set_kbd_player(const char* core_key, int player);
     int get_pad_player(const char* core_key, int pad_index) const;
     void set_pad_player(const char* core_key, int pad_index, int player);
+    // The port whose light gun the host mouse aims ("mouse_port"): 1..4, 0 none, -1 not set (the first light gun
+    // plugged in).
+    int get_mouse_port(const char* core_key) const;
+    void set_mouse_port(const char* core_key, int port);
 
     static const char* sys_to_cli(jsm::systems sys);
     static const char* sys_to_label(jsm::systems sys);

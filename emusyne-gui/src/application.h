@@ -452,6 +452,15 @@ struct imgui_emusyne_app {
     // Plugs `device_type_id` (empty: nothing) into a port of the running machine, and the peripheral profile in use
     // keeps it, as the Peripherals page does.
     bool change_port_device(device_instance_id parent_id, std::string_view port_id, std::string_view device_type_id);
+    // Assigns the keyboard (pad_index < 0) or host pad `pad_index` to port `port` (0: none) of the system `core_key`
+    // names. On the running machine an empty port gets the system's standard controller; leaving a port unplugs
+    // nothing.
+    void assign_input_port(const char *core_key, int pad_index, int port);
+    // Assigns the host mouse to the light gun on port `port` (0: none). On the running machine an empty port gets the
+    // system's light gun; one holding another device gets it only with `replace` (the user chose to replace it).
+    void assign_mouse_port(const char *core_key, int port, bool replace);
+    // The port whose light gun the mouse aims: the setting, else the first light gun plugged in (0: none).
+    [[nodiscard]] int mouse_port(const char *core_key) const;
     bool insert_media_with_recording(physical_io_device &pio, const char *path, bool is_folder);
     void eject_media_with_recording(physical_io_device &pio);
     void record_finish();              // flush the final run + close the file (on exit)

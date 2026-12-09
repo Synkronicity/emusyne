@@ -366,7 +366,8 @@ public:
 
     struct fsio {
         pio_ref touchscreen{};
-        pio_ref lightgun{};
+        pio_ref lightgun{};       // the light gun the host mouse aims: one of lightguns, or none
+        pio_ref lightguns[4]{};   // by port, as the controllers (port N's gun is player N's)
         pio_ref controller1{};
         pio_ref controller2{};
         pio_ref controller3{};
@@ -485,10 +486,17 @@ public:
     void on_media_inserted(physical_io_device &pio, const char *path, bool is_folder);
     void update_touch(i32 x, i32 y, i32 button_down);
     void update_lightgun(i32 x, i32 y, i32 trigger, i32 start, i32 b);
-    struct {
+    // The port whose light gun the host mouse aims (io.lightgun): 1..4, 0 none, -1 the first gun plugged in.
+    // Kept across refresh_live_hardware.
+    int mouse_gun_port{-1};
+    void set_mouse_gun_port(int port);
+    // The port of a light gun's pio (io.lightguns), 0 if none.
+    int lightgun_port(const physical_io_device *pio) const;
+    // Each port's on-screen gun buttons (its virtual gun window), by port - 1.
+    struct gun_virtual_state {
         u32 trigger{}, reload{}, start{}, b{};
         u32 up{}, down{}, left{}, right{};
-    } gun_virtual{};
+    } gun_virtual[4]{};
     void update_mouse(i32 x, i32 y, i32 button_down, bool valid);
     void blank_display();
 
