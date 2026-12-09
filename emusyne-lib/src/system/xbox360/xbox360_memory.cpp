@@ -406,6 +406,25 @@ bool core::sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, 
             std::printf("[sata] %s packet data %0*llx\n", port.name, static_cast<int>(2 * size),
                         static_cast<unsigned long long>(swap_lanes(value, size)));
     }
+    // XBOX360_SATA_DELAY_US=n (a test of timing; none by default): a transfer the driver starts moves,
+    // and its interrupt comes, n microseconds of machine time later (advance_machine), not at once.
+    static const u64 delay = test_env("XBOX360_SATA_DELAY_US") ? std::strtoull(test_env("XBOX360_SATA_DELAY_US"), nullptr, 0) * 3200 : 0;
+    if (delay) {
+        sata_delay &d = sata_delays[&port == &sata_dvd ? 0 : 1];
+        if (!(port.dma.command & 1)) {
+            d.due = 0;
+            d.released = false;
+        } else {
+            if (!d.due) d.due = machine_cycles + delay, d.released = false;
+            if (!d.released) return true;
+        }
+    }
+    sata_move(port);
+    return true;
+}
+
+// A SATA port's bus master moves what it is ready to, and its interrupt goes to the PCI line.
+void core::sata_move(SATA::port &port) {
     const ATA::bus_master::memory mem{this,
         [](void *ctx, u64 address, u8 *out, u32 bytes) {
             auto *m = static_cast<core *>(ctx);
@@ -429,7 +448,6 @@ bool core::sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, 
         if (sata_trace) std::printf("[sata] %s interrupt (status %02x)\n", port.name, port.drive.status);
         pci_interrupt(&port == &sata_dvd ? 1 : 2);
     }
-    return true;
 }
 
 // The Fast Ethernet controller's registers (xbox360_ethernet.h), little-endian.

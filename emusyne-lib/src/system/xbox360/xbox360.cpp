@@ -28,6 +28,7 @@
 #include <ctime>
 #if !defined(_WIN32)
 #include <unistd.h>
+#include <fcntl.h>
 #endif
 #include "component/cpu/ppc/host_mmu/ppc_host_mmu.h"
 #include "component/cpu/ppc/jit/ppc_jit.h"
@@ -793,6 +794,76 @@ u64 core::rt_tally(u32 t, u64 now) {
     return cycles + static_cast<u64>(static_cast<unsigned __int128>(now - since) * 3'200'000'000ull / host_clock.counter_hz);
 }
 
+// A page's translation the TLB does not hold (a memory dump's): the hypervisor's own miss handler
+// run for it on a scratch thread, a copy of `with`'s registers and its core's settings with an empty
+// TLB, RAM read as real mode's (the address's view and key bits dropped), its stores dropped, until
+// it commits a TLB entry (the page's real address and size: true) or returns to the guest without
+// one (no mapping: false).
+bool core::probe_page(const PPC::core &with, u64 ea, u64 &real, u32 &shift) {
+    static PPC::core *probe = new PPC::core;
+    PPC::core &p = *probe;
+    p.own_shared.reset();
+    for (u32 i = 0; i < 7; ++i) p.own_shared.hid[i] = with.shared->hid[i];
+    p.own_shared.lpcr = with.shared->lpcr;
+    p.own_shared.lpidr = with.shared->lpidr;
+    p.own_shared.hrmor = with.shared->hrmor;
+    p.own_shared.ctrl = with.shared->ctrl;
+    p.shared = &p.own_shared;
+    p.regs = with.regs;
+    p.second_thread = with.second_thread;
+    p.own_time = false;
+    p.stopped = p.suspended = false;
+    p.trace = 0;
+    p.hit_count = 0;
+    p.census = nullptr;
+    p.mem = {};
+    p.mem.ctx = this;
+    p.mem.read = [](void *ctx, u64 a, u32 size) -> u64 {
+        const core &m = *static_cast<core *>(ctx);
+        const u64 at = a & 0x1fffffffull;
+        u64 v = 0;
+        for (u32 i = 0; i < size && at + i < RAM_SIZE; ++i) v = (v << 8) | m.ram[at + i];
+        return v;
+    };
+    p.mem.write = [](void *, u64, u32, u64) {};
+    p.mem.fetch = [](void *ctx, u64 a) -> u32 {
+        const core &m = *static_cast<core *>(ctx);
+        const u64 at = a & 0x1fffffffull;
+        return at + 4 <= RAM_SIZE ? u32{m.ram[at]} << 24 | u32{m.ram[at + 1]} << 16 | u32{m.ram[at + 2]} << 8 | m.ram[at + 3] : 0;
+    };
+    p.mem.mapping_changed = [](void *, const PPC::mapping_change &) {};
+    p.mem.time_base = [](void *, PPC::core &) -> u64 { return 0; };
+    p.mem.dec_written = [](void *, PPC::core &) {};
+    p.mem.code_invalidated = [](void *, u64) {};
+    p.mem.external_check = [](void *, PPC::core &) {};
+    p.mem.ctrl_written = [](void *, PPC::core &, u32) {};
+    p.mem.store_conditional = [](void *, PPC::core &, u64, u32, u64, u64, bool &stored) {
+        stored = true;
+        return true;
+    };
+    p.mem.host_call = [](void *, PPC::core &, u32, u64 &) { return false; };
+    PPC::core::segment seg;
+    if (!p.segment_lookup(ea, false, seg)) return false;
+    p.regs.dar = ea;
+    p.regs.dsisr = PPC::DSISR_NOT_FOUND;
+    p.tlb_miss_hint(seg.vsid, ea, seg.shift);
+    p.interrupt(PPC::VEC_DSI, p.regs.pc, 0);
+    for (u32 n = 0; n < 4096 && !p.stopped; ++n) {
+        p.run(1);
+        if (p.own_shared.tlb_valid_count) {
+            for (const PPC::tlb_entry &e : p.own_shared.tlb)
+                if (e.valid()) {
+                    shift = e.shift;
+                    real = e.rpn & 0x3fffffff000ull & ~((u64{1} << e.shift) - 1);
+                    return true;
+                }
+            return false;
+        }
+        if (!(p.regs.msr & PPC::MSR_HV)) return false; // back to the guest: its own page fault
+    }
+    return false;
+}
+
 void core::smt_mark(u32 t, bool running, u64 now) {
     smt_running[t] = running;
     smt_core &k = smt[t / 2];
@@ -1276,6 +1347,56 @@ void core::free_stop() {
                 std::fclose(f);
                 std::fprintf(stderr, "[xbox360] RAM written to %s (%zu bytes)\n", path, written);
             }
+        // XBOX360_VMEM_DUMP_AT_END=path: the guest's 32-bit virtual memory (the heap, the images and the
+        // kernel's views of RAM) as a sparse file at each page's virtual address, through a thread's translation with data relocation on (the title's address space),
+        // and path.map: each run of mapped pages (first and last address). To read a game's objects.
+        if (const char *path = test_env("XBOX360_VMEM_DUMP_AT_END"); path && ram) {
+            PPC::core *with = nullptr;
+            for (u32 t = 1; t < THREADS && !with; ++t)
+                if (threads[t].regs.msr & PPC::MSR_DR) with = &threads[t];
+            if (!with && (threads[0].regs.msr & PPC::MSR_DR)) with = &threads[0];
+            const int fd = with ? ::open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644) : -1;
+            const std::string map_path = std::string(path) + ".map";
+            FILE *map = fd >= 0 ? std::fopen(map_path.c_str(), "w") : nullptr;
+            if (fd >= 0 && map) {
+                PPC::core *const saved = tls_cpu;
+                tls_cpu = with;
+                u64 pages = 0, run_from = 0;
+                bool in_run = false;
+                u64 probed = 0;
+                for (u64 ea = 0; ea < 0x100000000ull; ea += 0x1000) {
+                    const translation tr = translate(ea, access::read);
+                    u64 physical = tr.physical;
+                    bool mapped = tr.what == translation::kind::ram && tr.physical + 0x1000 <= RAM_SIZE;
+                    // A page the TLB does not hold: the hypervisor's own miss handler asked (probe_page).
+                    if (!mapped && tr.what == translation::kind::fault && tr.fault == translation::cause::not_found) {
+                        u64 real = 0;
+                        u32 shift = 0;
+                        if (probe_page(*with, ea, real, shift)) {
+                            ++probed;
+                            physical = (real & 0x1fffffffull) + (ea & ((u64{1} << shift) - 1) & ~0xfffull);
+                            mapped = physical + 0x1000 <= RAM_SIZE;
+                        }
+                    }
+                    if (mapped && ::pwrite(fd, ram + (physical & ~0xfffull), 0x1000, static_cast<off_t>(ea)) == 0x1000) {
+                        ++pages;
+                        if (!in_run) run_from = ea, in_run = true;
+                    } else if (in_run) {
+                        std::fprintf(map, "%08llx %08llx\n", static_cast<unsigned long long>(run_from), static_cast<unsigned long long>(ea - 1));
+                        in_run = false;
+                    }
+                }
+                if (in_run) std::fprintf(map, "%08llx %08llx\n", static_cast<unsigned long long>(run_from), 0xffffffffull);
+                tls_cpu = saved;
+                std::fprintf(stderr, "[xbox360] virtual memory written to %s (%llu pages, %llu of them by the hypervisor's miss handler, "
+                             "through thread %u's translation; runs in %s)\n", path, static_cast<unsigned long long>(pages),
+                             static_cast<unsigned long long>(probed), static_cast<unsigned>(with->regs.pir), map_path.c_str());
+            } else {
+                std::fprintf(stderr, "[xbox360] XBOX360_VMEM_DUMP_AT_END: %s\n", with ? "cannot write the file" : "no thread with data relocation on");
+            }
+            if (map) std::fclose(map);
+            if (fd >= 0) ::close(fd);
+        }
         for (const SATA::port *p : {&sata_dvd, &sata_hdd})
             std::fprintf(stderr, "[xbox360] SATA %s: status %02x error %02x command count %02x, interrupt %d (seen %d, nIEN %d); "
                                  "bus master command %02x status %02x\n",
@@ -1905,6 +2026,8 @@ u64 core::next_event() const {
             if (!c.suspended) next = std::min(next, ((machine_cycles >> 6) + c.regs.dec + 1) << 6);
     for (u64 at : {stop_at, hits_from, state_period ? state_next : 0, trace_at, slice_log_from, slice_log_to})
         if (at > machine_cycles) next = std::min(next, at);
+    for (const sata_delay &d : sata_delays)
+        if (d.due > machine_cycles && !d.released) next = std::min(next, d.due);
     return next;
 }
 
@@ -2365,6 +2488,12 @@ bool core::advance_machine(u64 step) {
     if (const u32 wakes = deferred_wakes.exchange(0, std::memory_order_acq_rel)) interrupt_wakes(wakes);
     const u64 before = machine_cycles;
     std::atomic_ref<u64>(machine_cycles).store(before + step, std::memory_order_release);
+    // XBOX360_SATA_DELAY_US: a held transfer whose time has come moves now.
+    for (u32 n = 0; n < 2; ++n)
+        if (sata_delay &d = sata_delays[n]; d.due && !d.released && machine_cycles >= d.due) {
+            d.released = true;
+            sata_move(n ? sata_hdd : sata_dvd);
+        }
     // The SMC's clock interrupt, each millisecond of machine time (smc.h).
     if (machine_cycles / CLOCK_PERIOD != before / CLOCK_PERIOD) {
         if (smc.clock_tick()) pci_interrupt(0);

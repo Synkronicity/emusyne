@@ -250,6 +250,8 @@ struct core final : jsm_system {
     void smt_mark(u32 t, bool running, u64 now);
     u64 smt_both(u32 core_index, u64 now);
     bool get_perf(perf_report &out) override;
+    // A memory dump's: a page the TLB does not hold, through the hypervisor's own miss handler.
+    bool probe_page(const PPC::core &with, u64 ea, u64 &real, u32 &shift);
     std::atomic<u64> perf_flips{0}, perf_late_cycles{0};
     u32 perf_scan_address{};
     std::array<bool, THREADS> free_parked{};
@@ -938,6 +940,13 @@ private:
     bool io_write(u32 io, u32 size, u64 value);
     bool bar_access(u32 io, u32 size, bool writing, u64 &value);
     bool sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, bool writing, u64 &value);
+    void sata_move(SATA::port &port);
+    // XBOX360_SATA_DELAY_US: each port's started transfer, held until its machine time (DVD, disk).
+    struct sata_delay {
+        u64 due{};
+        bool released{};
+    };
+    std::array<sata_delay, 2> sata_delays{};
     bool ehci_access(u32 which, u32 offset, u32 io, u32 size, bool writing, u64 &value);
     // An EHCI controller's interrupt line, raised through its routing slot (5, 7) on a rising edge.
     void ehci_interrupt(u32 which);
