@@ -82,20 +82,20 @@ bool read_at(const disc_image &image, u64 at, void *into, size_t bytes) { return
 // binary tree of entries, each at a four-byte boundary: the left and right subtrees' offsets in
 // four-byte units (16 bits each, zero for none), the file's first sector and its bytes, its
 // attributes, its name's length and the name. default.xbe's header gives its base address (104h)
-// and its certificate's address (118h); the certificate holds the title at 0Ch.
-std::string xiso_title(const char *path) {
+// and its certificate's address (118h); the certificate holds the title id at 08h and the title at 0Ch.
+static bool xiso_certificate(const char *path, u8 (&certificate_head)[0x5c]) {
     u64 partition{}, length{};
-    if (!xiso_game_partition(path, partition, length)) return {};
+    if (!xiso_game_partition(path, partition, length)) return false;
     std::string error;
     const std::unique_ptr<disc_image> image = open_disc_image(path, error);
-    if (!image) return {};
+    if (!image) return false;
     const disc_image &file = *image;
     u8 descriptor[sector_bytes];
-    if (!read_at(file, partition + descriptor_offset, descriptor, sizeof descriptor)) return {};
+    if (!read_at(file, partition + descriptor_offset, descriptor, sizeof descriptor)) return false;
     const u64 root_sector = le32(descriptor + 0x14), root_bytes = le32(descriptor + 0x18);
-    if (!root_bytes || root_bytes > (1u << 20) || (root_sector + 1) * sector_bytes > length) return {};
+    if (!root_bytes || root_bytes > (1u << 20) || (root_sector + 1) * sector_bytes > length) return false;
     std::vector<u8> root(root_bytes);
-    if (!read_at(file, partition + root_sector * sector_bytes, root.data(), root.size())) return {};
+    if (!read_at(file, partition + root_sector * sector_bytes, root.data(), root.size())) return false;
     u64 xbe_sector = 0, xbe_bytes = 0;
     std::vector<u32> pending{0};
     for (u32 visited = 0; !pending.empty() && visited < 4096 && !xbe_bytes; ++visited) {
@@ -117,18 +117,29 @@ std::string xiso_title(const char *path) {
             if (child && child != 0xffff) pending.push_back(static_cast<u32>(child) * 4);
     }
     u8 header[0x11c];
-    if (xbe_bytes < sizeof header || xbe_sector * sector_bytes + xbe_bytes > length) return {};
+    if (xbe_bytes < sizeof header || xbe_sector * sector_bytes + xbe_bytes > length) return false;
     const u64 xbe = partition + xbe_sector * sector_bytes;
-    if (!read_at(file, xbe, header, sizeof header) || std::memcmp(header, "XBEH", 4)) return {};
+    if (!read_at(file, xbe, header, sizeof header) || std::memcmp(header, "XBEH", 4)) return false;
     const u32 base = le32(header + 0x104), certificate = le32(header + 0x118);
-    u8 name[80];
-    if (certificate < base || certificate - base + 0x0c + sizeof name > xbe_bytes ||
-        !read_at(file, xbe + (certificate - base) + 0x0c, name, sizeof name)) return {};
+    return certificate >= base && certificate - base + sizeof certificate_head <= xbe_bytes &&
+           read_at(file, xbe + (certificate - base), certificate_head, sizeof certificate_head);
+}
+
+u32 xiso_title_id(const char *path) {
+    u8 certificate[0x5c];
+    return xiso_certificate(path, certificate) ? le32(certificate + 0x08) : 0;
+}
+
+std::string xiso_title(const char *path) {
+    u8 certificate[0x5c];
+    if (!xiso_certificate(path, certificate)) return {};
+    const u8 *name = certificate + 0x0c;
+    constexpr size_t name_bytes = 80;
     std::string title;
-    for (size_t n = 0; n < sizeof name; n += 2) {
+    for (size_t n = 0; n < name_bytes; n += 2) {
         u32 code = le16(name + n);
         if (!code) break;
-        if (code >= 0xd800 && code < 0xdc00 && n + 2 < sizeof name) { // a surrogate pair
+        if (code >= 0xd800 && code < 0xdc00 && n + 2 < name_bytes) { // a surrogate pair
             const u32 low = le16(name + n + 2);
             if (low >= 0xdc00 && low < 0xe000) { code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00); n += 2; }
         }

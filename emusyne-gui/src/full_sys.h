@@ -612,6 +612,25 @@ public:
     const resource_reference_description *launch_resource_for_media(const physical_io_device &pio) const;
     const resource_reference_description *launch_resource_for_path(std::string_view path) const;
     std::string peripheral_profile_game_id() const;
+    // The game whose port layout this is (AppSettings::get_game_port_layout), set when the layout is applied
+    // (apply_core_options): an Xbox disc's title id ("xbox.title:4d530004"), else the game's media identity
+    // (game_settings_id: its disc or ROM path); empty with no game (a BIOS). Never the machine bundle's id.
+    std::string port_layout_key;
+    [[nodiscard]] std::string compute_port_layout_key() const;
+    // The machine's own layout before a saved machine's peripherals were restored: a game with no layout and no
+    // system profile starts from it, not from what the bundle last held.
+    peripheral_profile construction_layout;
+    bool has_construction_layout{};
+    // Ports a connected pad's controller was plugged into (port path -> its device type): they follow the pads each
+    // run, so a saved layout holds the port as it was before (empty).
+    std::map<std::string, std::string> auto_plugged;
+    bool capture_layout(peripheral_profile &profile) const;
+    // Notes the ports a pad's plug filled between two captures.
+    void note_auto_plug(const peripheral_profile &before, const peripheral_profile &after);
+    // A user's change between two captures: those ports are the user's now.
+    void note_user_change(const peripheral_profile &before, const peripheral_profile &after);
+    // The layout to save: `captured` with the pads' plugs taken back out.
+    [[nodiscard]] peripheral_profile layout_to_save(const peripheral_profile &captured) const;
 
     // Eject / remove the medium in the given IO device
     // (calls unload_cart / remove_disc / remove_tape as appropriate).

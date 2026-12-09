@@ -650,7 +650,10 @@ bool imgui_emusyne_app::apply_port_device_type(device_instance_id parent_id, std
         input_record_set_hardware_topology(before, *fsys->machine->devices);
     }
 
+    peripheral_profile layout_before, layout_after;
+    fsys->capture_layout(layout_before);
     if (!fsys->set_port_device_type(parent_id, port_id, device_type_id)) return false;
+    if (fsys->capture_layout(layout_after)) fsys->note_user_change(layout_before, layout_after);
     fsys->persist_machine_bundle();
     // A Steel Battalion controller plugged in shows its panel, in place of a virtual controller.
     if (device_type_id == "xbox.steel_battalion") set_steel_battalion_panel_open(settings, true);
@@ -675,20 +678,60 @@ bool imgui_emusyne_app::change_port_device(device_instance_id parent_id, std::st
         EmuThread::Guard guard(emu_thread);
         if (!apply_port_device_type(parent_id, port_id, device_type_id)) return false;
     }
-    const std::string game_id = fsys->peripheral_profile_game_id();
-    const bool per_game = !game_id.empty() && settings.has_game_peripheral_profile_selection(fsys->sys->kind, game_id);
-    const std::string selected = settings.get_selected_peripheral_profile(fsys->sys->kind,
-        per_game ? std::string_view(game_id) : std::string_view{});
-    peripheral_profile profile;
-    session_error error;
-    if (fsys->machine->devices->capture_peripheral_profile(fsys->machine->root_device_id, profile, error))
-        settings.save_peripheral_profile(fsys->sys->kind, selected.c_str(), profile);
+    save_port_layout();
     return true;
+}
+
+bool imgui_emusyne_app::port_layout_saved_for_game(std::string *game_name) {
+    if (!fsys || !fsys->sys || fsys->port_layout_key.empty()) return false;
+    if (game_name) *game_name = fsys->display_name();
+    const std::string game_id = fsys->peripheral_profile_game_id();
+    if (settings.has_game_peripheral_profile_selection(fsys->sys->kind, game_id)) return false;
+    return settings.has_game_port_layout(fsys->sys->kind, fsys->port_layout_key);
+}
+
+void imgui_emusyne_app::save_port_layout() {
+    if (!fsys || !fsys->sys || !fsys->machine || !fsys->machine->devices) return;
+    peripheral_profile captured;
+    if (!fsys->capture_layout(captured)) return;
+    const peripheral_profile profile = fsys->layout_to_save(captured);
+    const jsm::systems kind = fsys->sys->kind;
+    // A game that chose a named profile (Remember profile for this game) keeps saving there; another game saves
+    // its own layout; with no game (a BIOS) the system's selected profile.
+    const std::string game_id = fsys->peripheral_profile_game_id();
+    if (settings.has_game_peripheral_profile_selection(kind, game_id))
+        settings.save_peripheral_profile(kind, settings.get_selected_peripheral_profile(kind, game_id).c_str(), profile);
+    else if (!fsys->port_layout_key.empty())
+        settings.save_game_port_layout(kind, fsys->port_layout_key, profile);
+    else
+        settings.save_peripheral_profile(kind, settings.get_selected_peripheral_profile(kind).c_str(), profile);
+}
+
+void imgui_emusyne_app::reset_port_layout() {
+    if (!fsys || !fsys->sys || !fsys->machine || !fsys->machine->devices || fsys->port_layout_key.empty()) return;
+    const jsm::systems kind = fsys->sys->kind;
+    settings.delete_game_port_layout(kind, fsys->port_layout_key);
+    peripheral_profile profile;
+    if (!settings.get_peripheral_profile(kind, profile) && fsys->has_construction_layout) profile = fsys->construction_layout;
+    EmuThread::Guard guard(emu_thread);
+    if (!profile.entries.empty()) apply_peripheral_profile(profile);
+    if (const char *core_key = AppSettings::sys_to_core_key(kind)) plug_connected_pads(*fsys, settings, core_key);
+}
+
+// The running game's key when it is the system `core_key` names, else empty.
+static std::string running_layout_key(const full_system *fsys, const char *core_key) {
+    if (!core_key || !fsys || !fsys->sys) return {};
+    const char *running = AppSettings::sys_to_core_key(fsys->sys->kind);
+    return running && std::strcmp(running, core_key) == 0 ? fsys->port_layout_key : std::string();
 }
 
 void imgui_emusyne_app::assign_mouse_port(const char *core_key, int port, bool replace) {
     if (!core_key || !core_key[0]) return;
-    settings.set_mouse_port(core_key, port);
+    // A game's own (it describes the game's ports); with no game, the system's.
+    if (const std::string key = running_layout_key(fsys, core_key); !key.empty())
+        settings.set_game_mouse_port(fsys->sys->kind, key, port);
+    else
+        settings.set_mouse_port(core_key, port);
     if (fsys) fsys->set_mouse_gun_port(port);
     if (port < 1 || !fsys || !fsys->sys || !fsys->machine || !fsys->machine->devices) return;
     const char *running = AppSettings::sys_to_core_key(fsys->sys->kind);
@@ -704,7 +747,8 @@ void imgui_emusyne_app::assign_mouse_port(const char *core_key, int port, bool r
 }
 
 int imgui_emusyne_app::mouse_port(const char *core_key) const {
-    const int port = settings.get_mouse_port(core_key);
+    const std::string key = running_layout_key(fsys, core_key);
+    const int port = key.empty() ? settings.get_mouse_port(core_key) : settings.get_game_mouse_port(fsys->sys->kind, key);
     if (port >= 0) return port;
     // Not set: the first light gun plugged in.
     if (!fsys || !fsys->sys || !core_key) return 0;
@@ -792,7 +836,11 @@ static void plug_standard_controller(imgui_emusyne_app &app, const char *core_ke
         app.change_port_device(empty->parent, empty->port_id, empty->standard->id.value);
     } else {
         EmuThread::Guard guard(app.emu_thread);
-        app.apply_port_device_type(empty->parent, empty->port_id, empty->standard->id.value);
+        peripheral_profile before, after;
+        app.fsys->capture_layout(before);
+        if (app.apply_port_device_type(empty->parent, empty->port_id, empty->standard->id.value) &&
+            app.fsys->capture_layout(after))
+            app.fsys->note_auto_plug(before, after);
     }
 }
 
@@ -800,8 +848,13 @@ void plug_connected_pads(full_system &fsys, const AppSettings &settings, const c
     for (const int port : resolve_pad_ports(settings, core_key, &fsys)) {
         if (port < 1) continue;
         const std::vector<controller_port> ports = running_controller_ports(&fsys, core_key);
-        if (const controller_port *empty = empty_controller_port(ports, port))
-            fsys.set_port_device_type(empty->parent, empty->port_id, empty->standard->id.value);
+        if (const controller_port *empty = empty_controller_port(ports, port)) {
+            peripheral_profile before, after;
+            fsys.capture_layout(before);
+            if (fsys.set_port_device_type(empty->parent, empty->port_id, empty->standard->id.value) &&
+                fsys.capture_layout(after))
+                fsys.note_auto_plug(before, after);
+        }
     }
 }
 
@@ -5258,13 +5311,18 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
         int kbd_player{};
         int pad_for_player[5]{};
         int mouse_port{-1};
+        std::string layout_key;
     } assignment;
-    if (assignment.revision != settings.input_revision() || assignment.core != core_key || assignment.pads != gp::count()) {
+    if (assignment.revision != settings.input_revision() || assignment.core != core_key || assignment.pads != gp::count() ||
+        assignment.layout_key != fsys->port_layout_key) {
+        assignment.layout_key = fsys->port_layout_key;
         assignment.revision = settings.input_revision();
         assignment.core = core_key;
         assignment.pads = gp::count();
         assignment.kbd_player = settings.get_kbd_player(core_key); // 1..4, or 0 = none
-        assignment.mouse_port = settings.get_mouse_port(core_key); // 1..4, 0 none, -1 the first gun
+        // 1..4, 0 none, -1 the first gun: the game's own, else (no game) the system's.
+        assignment.mouse_port = fsys->port_layout_key.empty() || !fsys->sys
+            ? settings.get_mouse_port(core_key) : settings.get_game_mouse_port(fsys->sys->kind, fsys->port_layout_key);
         for (int &pad : assignment.pad_for_player) pad = -1;
         const std::vector<int> pad_ports = resolve_pad_ports(settings, core_key, fsys);
         for (int i = static_cast<int>(pad_ports.size()) - 1; i >= 0; i--) {
@@ -11834,13 +11892,16 @@ void imgui_emusyne_app::render_peripheral_tree()
                 profile_game_id);
             selected_profile = settings.get_selected_peripheral_profile(fsys->sys->kind,
                 game_profile_selection ? std::string_view(profile_game_id) : std::string_view{});
+            // A first Default: the machine's own layout (not a game's, nor the pads' plugs).
             peripheral_profile existing_default;
             if (selected_profile == "Default" &&
                 !settings.get_peripheral_profile(fsys->sys->kind, "Default", existing_default)) {
-                session_error capture_error;
-                if (session.capture_peripheral_profile(fsys->machine->root_device_id, existing_default,
-                        capture_error))
-                    settings.save_peripheral_profile(fsys->sys->kind, "Default", existing_default);
+                if (fsys->has_construction_layout) {
+                    settings.save_peripheral_profile(fsys->sys->kind, "Default", fsys->construction_layout);
+                } else if (!settings.has_game_port_layout(fsys->sys->kind, fsys->port_layout_key) &&
+                           fsys->capture_layout(existing_default)) {
+                    settings.save_peripheral_profile(fsys->sys->kind, "Default", fsys->layout_to_save(existing_default));
+                }
             }
 
             if (!profile_game_id.empty()) {
@@ -11957,11 +12018,17 @@ void imgui_emusyne_app::render_peripheral_tree()
             }
         };
         if (!topology_changed) render_ports(fsys->machine->root_device_id, 0);
-        if (topology_changed) {
-            peripheral_profile profile;
-            session_error profile_error;
-            if (session.capture_peripheral_profile(fsys->machine->root_device_id, profile, profile_error))
-                settings.save_peripheral_profile(fsys->sys->kind, selected_profile.c_str(), profile);
+        if (topology_changed) save_port_layout();
+        // Where a change here is kept: the game's own layout, made by its first change.
+        if (drew_peripherals && !fsys->port_layout_key.empty() &&
+            !settings.has_game_peripheral_profile_selection(fsys->sys->kind, fsys->peripheral_profile_game_id())) {
+            std::string game;
+            if (port_layout_saved_for_game(&game)) {
+                ImGui::TextDisabled("Saved for %s", game.c_str());
+                if (ImGui::Button("Reset to the default layout")) reset_port_layout();
+            } else {
+                ImGui::TextDisabled("The default layout; a change here is saved for %s", game.c_str());
+            }
         }
         if (drew_peripherals) ImGui::Spacing();
 }

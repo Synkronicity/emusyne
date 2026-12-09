@@ -10,3 +10,5 @@ bool xiso_game_partition(const char *path, u64 &offset, u64 &length);
 bool mfs_add_xiso_path(multi_file_set *ROMs, const char *path);
 // default.xbe's certificate gives the title, forty UTF-16 characters at most.
 std::string xiso_title(const char *path);
+// The certificate's title id (the number the disc's saves and quirks go by); 0 if none is found.
+u32 xiso_title_id(const char *path);

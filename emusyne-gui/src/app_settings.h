@@ -425,6 +425,16 @@ public:
     void clear_game_peripheral_profile_selection(jsm::systems system, std::string_view game_id);
     void save_peripheral_profile(jsm::systems system, const char *name, const peripheral_profile &profile);
     void delete_peripheral_profile(jsm::systems system, const char *name);
+    // A game's own port layout ([peripheral.<mode>.game.<key hash>]), saved when its ports change while it runs;
+    // `game_key` is full_system::port_layout_key. Not a named profile: the profile lists don't show it.
+    bool get_game_port_layout(jsm::systems system, std::string_view game_key, peripheral_profile &profile) const;
+    bool has_game_port_layout(jsm::systems system, std::string_view game_key) const;
+    void save_game_port_layout(jsm::systems system, std::string_view game_key, const peripheral_profile &profile);
+    // Deletes the game's layout and its mouse port.
+    void delete_game_port_layout(jsm::systems system, std::string_view game_key);
+    // The port whose light gun the mouse aims in that game ([peripheral.<mode>.game_mouse]): 0..4, -1 not set.
+    int get_game_mouse_port(jsm::systems system, std::string_view game_key) const;
+    void set_game_mouse_port(jsm::systems system, std::string_view game_key, int port);
     std::vector<std::string> list_peripheral_profiles(jsm::systems system) const;
 
     // Per-mode release gate (INI: [development_modes], stable mode ID = 0/1).

@@ -2202,6 +2202,19 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
             if (!ports.empty()) rows.push_back({settings_row::heading, "What is plugged in"});
             for (const port_choice &port : ports)
                 rows.push_back({settings_row::port_device, port.label, port.port_id, 0, port.parent});
+            // Where a change is kept: the game's own layout, made by its first change.
+            const full_system *running = app.fsys;
+            if (!ports.empty() && running && running->sys && !running->port_layout_key.empty() &&
+                !app.settings.has_game_peripheral_profile_selection(running->sys->kind,
+                                                                    running->peripheral_profile_game_id())) {
+                std::string game;
+                if (app.port_layout_saved_for_game(&game)) {
+                    rows.push_back({settings_row::note, "Saved for " + game});
+                    rows.push_back({settings_row::port_layout_reset, "Reset to the default layout"});
+                } else {
+                    rows.push_back({settings_row::note, "The default layout; a change is saved for " + game});
+                }
+            }
         }
         // Which host input each button takes: the user's own controller and keys for every system, and one
         // controller type's own.
@@ -2618,6 +2631,11 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         app.assign_mouse_port(core_key, choices[static_cast<size_t>(((from + (step ? step : 1)) % n + n) % n)], false);
         break;
     }
+    case settings_row::port_layout_reset:
+        if (step) return;
+        app.reset_port_layout();
+        show_toast("This game's ports follow the default layout again");
+        break;
     case settings_row::mouse_gun_replace:
         if (step || !core_key) return;
         app.assign_mouse_port(core_key, row.index, true);
@@ -3287,6 +3305,9 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
             help = "The port whose light gun the mouse aims: left click fires, right click reloads (a shot off the "
                    "screen). Over a game, an empty port gets the system's light gun; a controller there stays until "
                    "you replace it.";
+        } else if (row.kind == settings_row::port_layout_reset) {
+            help = "Forgets this game's own layout: its ports go back to the system's default, and connected pads "
+                   "get their controllers again.";
         } else if (row.kind == settings_row::mouse_gun_replace) {
             help = "Unplugs what is on the mouse's port and plugs in a light gun there.";
         } else if (row.kind == settings_row::port_device) {

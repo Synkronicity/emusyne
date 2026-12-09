@@ -457,6 +457,13 @@ struct imgui_emusyne_app {
     // Plugs `device_type_id` (empty: nothing) into a port of the running machine, and the peripheral profile in use
     // keeps it, as the Peripherals page does.
     bool change_port_device(device_instance_id parent_id, std::string_view port_id, std::string_view device_type_id);
+    // The running machine's ports saved as the user left them (a connected pad's plug left out): into the game's
+    // named profile where it chose one, else the game's own layout, else (no game) the system's selected profile.
+    void save_port_layout();
+    // The game's own layout goes; the ports go back to the system's (and the pads' controllers).
+    void reset_port_layout();
+    // The running game has a layout of its own (not a named profile); `game_name` its name.
+    bool port_layout_saved_for_game(std::string *game_name = nullptr);
     // Assigns the keyboard (pad_index < 0) or host pad `pad_index` to port `port` (0: none) of the system `core_key`
     // names. On the running machine an empty port gets the system's standard controller; leaving a port unplugs
     // nothing.

@@ -1645,8 +1645,58 @@ void full_system::refresh_live_hardware(bool mount_unready) {
     reconcile_attached_persistent_stores(mount_unready);
 }
 
+bool full_system::capture_layout(peripheral_profile &profile) const {
+    if (!machine || !machine->devices) return false;
+    session_error error;
+    return machine->devices->capture_peripheral_profile(machine->root_device_id, profile, error);
+}
+
+static const peripheral_profile_entry *layout_entry(const peripheral_profile &profile, std::string_view path) {
+    for (const peripheral_profile_entry &entry : profile.entries)
+        if (entry.port_path == path) return &entry;
+    return nullptr;
+}
+
+void full_system::note_auto_plug(const peripheral_profile &before, const peripheral_profile &after) {
+    for (const peripheral_profile_entry &entry : after.entries) {
+        if (entry.device_type_id.empty()) continue;
+        const peripheral_profile_entry *was = layout_entry(before, entry.port_path);
+        if (was && was->device_type_id.empty()) auto_plugged[entry.port_path] = entry.device_type_id;
+    }
+}
+
+void full_system::note_user_change(const peripheral_profile &before, const peripheral_profile &after) {
+    for (const peripheral_profile_entry &entry : after.entries) {
+        const peripheral_profile_entry *was = layout_entry(before, entry.port_path);
+        if (was && was->device_type_id == entry.device_type_id) continue;
+        std::erase_if(auto_plugged, [&](const auto &plug) {
+            return plug.first == entry.port_path || entry.port_path.starts_with(plug.first + "/");
+        });
+    }
+}
+
+peripheral_profile full_system::layout_to_save(const peripheral_profile &captured) const {
+    peripheral_profile result;
+    // The pads' plugs still in place.
+    std::vector<std::string> plugged;
+    for (const auto &[path, type] : auto_plugged)
+        if (const peripheral_profile_entry *now = layout_entry(captured, path); now && now->device_type_id == type)
+            plugged.push_back(path);
+    for (const peripheral_profile_entry &entry : captured.entries) {
+        bool inside = false, plug = false;
+        for (const std::string &path : plugged) {
+            plug = plug || entry.port_path == path;
+            inside = inside || entry.port_path.starts_with(path + "/");
+        }
+        if (inside) continue;
+        result.entries.push_back(plug ? peripheral_profile_entry{.port_path = entry.port_path} : entry);
+    }
+    return result;
+}
+
 bool full_system::apply_peripheral_profile(const peripheral_profile &profile) {
     if (!machine || !machine->devices) return false;
+    auto_plugged.clear();
     close_persistent_storage();
     release_voices();
     session_error error;
@@ -2367,9 +2417,23 @@ void full_system::apply_core_options(AppSettings &settings, const char *core_key
         }
     }
 
+    // The ports' layout: a game's named profile where it chose one (Remember profile for this game), else the
+    // game's own layout, else the system's selected profile, else the machine's own (never a saved machine's last
+    // peripherals: a light gun from one game must not ride into the next).
     peripheral_profile profile;
+    port_layout_key = compute_port_layout_key();
     const std::string game_id = peripheral_profile_game_id();
-    if (settings.get_peripheral_profile(sys->kind, game_id, profile)) {
+    bool have_layout = false;
+    if (settings.has_game_peripheral_profile_selection(sys->kind, game_id))
+        have_layout = settings.get_peripheral_profile(sys->kind, game_id, profile);
+    if (!have_layout) have_layout = settings.get_game_port_layout(sys->kind, port_layout_key, profile);
+    if (!have_layout) have_layout = settings.get_peripheral_profile(sys->kind, profile);
+    if (!have_layout && has_construction_layout) {
+        profile = construction_layout;
+        have_layout = !profile.entries.empty();
+    }
+    auto_plugged.clear();
+    if (have_layout) {
         session_error profile_error;
         release_voices();
         if (machine->devices->apply_peripheral_profile(machine->root_device_id, profile, profile_error)) {
@@ -3319,6 +3383,9 @@ bool full_system::setup_system_from_machine_bundle(const char *path, const machi
     machine_anchor_path = manifest.anchor_path;
 
     session_error error;
+    session_error layout_error;
+    has_construction_layout = machine->devices->capture_peripheral_profile(machine->root_device_id,
+                                                                           construction_layout, layout_error);
     release_voices();
     if (!input_record_apply_hardware_topology(*machine->devices, manifest.topology, error)) {
         last_setup_error = "Could not restore the saved peripherals: " + error.message;
@@ -4076,6 +4143,32 @@ const resource_reference_description *full_system::launch_resource_for_path(std:
     if (!match && construction_request.mode->launch_resources.size() == 1)
         match = &construction_request.mode->launch_resources.front();
     return match;
+}
+
+std::string full_system::compute_port_layout_key() const {
+    if (!sys) return {};
+#if EMUSYNE_HAS_CORE(xbox)
+    // The disc's title id, from its certificate: read from the image, else as the machine read it when the disc
+    // went in.
+    if (sys->kind == jsm::systems::XBOX) {
+        u32 title = 0;
+        if (const std::string disc = xbox_disc_path(sys, machine.get(), construction_request); !disc.empty())
+            title = xiso_title_id(disc.c_str());
+        if (!title) {
+            const auto *xbox = static_cast<const XBOX::core *>(sys);
+            const u32 serial = xbox->disc_title_serial.load(std::memory_order_acquire);
+            const u32 seen = xbox->disc_title;
+            if (!(serial & 1) && xbox->disc_title_serial.load(std::memory_order_acquire) == serial) title = seen;
+        }
+        if (title) {
+            char key[32];
+            std::snprintf(key, sizeof key, "xbox.title:%08x", title);
+            return key;
+        }
+    }
+#endif
+    const std::string media = game_settings_id();
+    return media.empty() ? std::string() : "game:" + media;
 }
 
 std::string full_system::peripheral_profile_game_id() const {

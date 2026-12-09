@@ -2912,6 +2912,67 @@ void AppSettings::set_peripheral_profile(jsm::systems system, const peripheral_p
     save_peripheral_profile(system, get_selected_peripheral_profile(system).c_str(), profile);
 }
 
+static std::string game_port_layout_section(std::string_view mode_id, std::string_view game_key) {
+    return peripheral_section(mode_id) + ".game." + peripheral_game_selection_key(game_key);
+}
+
+bool AppSettings::get_game_port_layout(jsm::systems system, std::string_view game_key,
+    peripheral_profile &profile) const {
+    profile.entries.clear();
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+    if (!mode || game_key.empty()) return false;
+    const std::string section = game_port_layout_section(mode->id.value, game_key);
+    if (!m_ini.has(section)) return false;
+    for (const auto &value : m_ini.get(section))
+        profile.entries.push_back({
+            .port_path = value.first,
+            .device_type_id = value.second == "none" ? std::string{} : value.second,
+        });
+    return !profile.entries.empty();
+}
+
+bool AppSettings::has_game_port_layout(jsm::systems system, std::string_view game_key) const {
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+    return mode && !game_key.empty() && m_ini.has(game_port_layout_section(mode->id.value, game_key));
+}
+
+void AppSettings::save_game_port_layout(jsm::systems system, std::string_view game_key,
+    const peripheral_profile &profile) {
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+    if (!mode || game_key.empty()) return;
+    write_peripheral_profile(m_ini, game_port_layout_section(mode->id.value, game_key), profile);
+    save();
+}
+
+void AppSettings::delete_game_port_layout(jsm::systems system, std::string_view game_key) {
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+    if (!mode || game_key.empty()) return;
+    ++m_input_revision;
+    m_ini.remove(game_port_layout_section(mode->id.value, game_key));
+    const std::string mouse = peripheral_section(mode->id.value) + ".game_mouse";
+    if (m_ini.has(mouse)) m_ini[mouse].remove(peripheral_game_selection_key(game_key));
+    save();
+}
+
+int AppSettings::get_game_mouse_port(jsm::systems system, std::string_view game_key) const {
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+    if (!mode || game_key.empty()) return -1;
+    const std::string section = peripheral_section(mode->id.value) + ".game_mouse";
+    const std::string key = peripheral_game_selection_key(game_key);
+    if (!m_ini.has(section) || !m_ini.get(section).has(key)) return -1;
+    const int port = atoi(m_ini.get(section).get(key).c_str());
+    return port >= 0 && port <= 4 ? port : -1;
+}
+
+void AppSettings::set_game_mouse_port(jsm::systems system, std::string_view game_key, int port) {
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+    if (!mode || game_key.empty() || port < 0 || port > 4) return;
+    ++m_input_revision;
+    m_ini[peripheral_section(mode->id.value) + ".game_mouse"][peripheral_game_selection_key(game_key)] =
+        std::to_string(port);
+    save();
+}
+
 void AppSettings::delete_peripheral_profile(jsm::systems system, const char *name) {
     const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
     if (!mode || !name || !name[0] || std::strcmp(name, "Default") == 0) return;
