@@ -20,6 +20,9 @@ public:
     // given the generated parameters (xenos.frag's xenos_param_gen), NO_PARAM_GEN for none.
     static constexpr u32 NO_PARAM_GEN = 0xff;
     [[nodiscard]] std::vector<u32> module(const XBOX360::XENOS::UCODE::program &program, u32 interpolators, u32 param_gen = NO_PARAM_GEN) const;
+    // When the translator was built: a driver's pipeline cache made before is dropped (its pipelines
+    // hold another build's code, and MoltenVK would compile them all at every start).
+    static u64 build_stamp();
 
 private:
     enum function : u32 {

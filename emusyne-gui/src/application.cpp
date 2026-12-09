@@ -4329,6 +4329,10 @@ void imgui_emusyne_app::gui_mt_start()
         // gets one of its own.
         if (x360_host_renderer && x360_host_renderer_core != fsys->sys) retire_x360_host_renderer();
         if (!x360_host_renderer) {
+            // The game's shader pack: the pipelines it drew with before built ahead, the new ones kept.
+            auto &cp = static_cast<XBOX360::core *>(fsys->sys)->xenos_gpu.cp;
+            const std::u8string pack = fsys->game_folder(std::filesystem::path(settings.ini_folder_path()) / "shaders").u8string();
+            cp.shader_pack_folder.assign(pack.begin(), pack.end());
             x360_host_renderer = new xenos_host_renderer();
             x360_host_renderer->attach(static_cast<XBOX360::core *>(fsys->sys)->xenos_gpu.cp,
                                        !el1_requested ? nullptr : +[](int (*fn)(void *), void *context) {

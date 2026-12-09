@@ -1,0 +1,481 @@
+#include "render/xenos_renderer_vk.h"
+
+#ifdef JSM_VULKAN
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <system_error>
+#include <unordered_set>
+#include <vector>
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
+#endif
+
+#include "helpers/test_env.h"
+#include "render/vk_context.h"
+
+// The Xbox 360 renderer's shader packs and saved pipeline caches.
+//
+// A Vulkan pipeline is built the first time a draw needs it, and the draw waits for it: on MoltenVK
+// tens of milliseconds, a stutter. A game's shader pack (xenos-shader-pack.bin in its folder) keeps
+// what made each pipeline it drew with, on any device: the Xenos shaders' words and the state a
+// pipeline bakes in (xenos_renderer::recipe), never a device's handles. As the renderer starts,
+// compile threads build them all again, in the order the game first drew with them: a driver or
+// emulator update only means they are built again, and a pack works on another machine. A draw takes
+// theirs (waiting where one is half built) and builds what they have not reached; what the pack
+// lacks is added, and the pack written again a while after it grows, and at the end.
+//
+// The driver's own pipeline caches are saved as well, per game and device in the user's cache folder,
+// so the threads build quicker after the first run. MoltenVK compiles under a cache's lock, so there
+// each compile thread has its own and the worker its own; elsewhere they share the worker's.
+namespace X = XBOX360::XENOS;
+
+namespace {
+using clock_type = std::chrono::steady_clock;
+
+u64 fnv(u64 h, const void *data, size_t bytes) {
+    const auto *b = static_cast<const u8 *>(data);
+    for (size_t i = 0; i < bytes; ++i) h = (h ^ b[i]) * 0x100000001b3ull;
+    return h;
+}
+
+u64 nanoseconds(clock_type::duration d) {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
+}
+
+// The pack's file: this header, then its shaders (a word that is 1 for a pixel shader, a count of
+// words, the words), then its recipes, all as the host stores them. A file that is anything else is
+// not used, and the next save replaces it. A change to what a recipe means takes a new magic.
+struct pack_header {
+    char magic[8]{'X', 'E', 'N', 'O', 'S', 'P', '0', '1'};
+    u32 shaders{}, recipes{};
+    u64 check{}; // FNV-1a over the bytes after the header
+};
+static_assert(sizeof(pack_header) == 24);
+
+// The driver's caches' file: this header, then each cache's data in turn (the worker's, then each
+// compile thread's where they have their own).
+constexpr u32 MAX_CACHES = 8;
+struct cache_header {
+    char magic[8]{'X', 'E', 'N', 'O', 'S', 'C', '0', '1'};
+    u64 stamp{}; // xenos_renderer::translator_stamp
+    u32 caches{}, unused{};
+    u64 bytes[MAX_CACHES]{};
+};
+
+std::string cache_folder() {
+    std::string base;
+#if defined(_WIN32)
+    if (const char *local = std::getenv("LOCALAPPDATA")) base = std::string(local) + "\\emusyne\\cache";
+#elif defined(__APPLE__)
+    if (const char *home = std::getenv("HOME")) base = std::string(home) + "/Library/Caches/emusyne";
+#else
+    if (const char *xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg) base = std::string(xdg) + "/emusyne";
+    else if (const char *home = std::getenv("HOME")) base = std::string(home) + "/.cache/emusyne";
+#endif
+    return base;
+}
+
+bool read_file(const std::string &path, std::vector<u8> &out) {
+    out.clear();
+    FILE *file = std::fopen(path.c_str(), "rb");
+    if (!file) return false;
+    std::fseek(file, 0, SEEK_END);
+    const long size = std::ftell(file);
+    std::fseek(file, 0, SEEK_SET);
+    if (size > 0) {
+        out.resize(static_cast<size_t>(size));
+        if (std::fread(out.data(), 1, out.size(), file) != out.size()) out.clear();
+    }
+    std::fclose(file);
+    return !out.empty();
+}
+
+// Whole, or not at all: written beside, then renamed over it.
+void write_file(const std::string &path, const std::vector<u8> &data) {
+    std::error_code ignored;
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ignored);
+    const std::string partial = path + ".part";
+    FILE *file = std::fopen(partial.c_str(), "wb");
+    if (!file) return;
+    const bool written = std::fwrite(data.data(), 1, data.size(), file) == data.size();
+    if (std::fclose(file) == 0 && written) std::filesystem::rename(partial, path, ignored);
+    else ignored = std::make_error_code(std::errc::io_error);
+    if (ignored) std::remove(partial.c_str());
+}
+
+bool cache_data(VkDevice device, VkPipelineCache cache, std::vector<u8> &data) {
+    data.clear();
+    if (!cache) return true;
+    VkResult result = VK_INCOMPLETE;
+    for (int tries = 0; tries < 3 && result == VK_INCOMPLETE; ++tries) {
+        size_t size = 0;
+        if (vkGetPipelineCacheData(device, cache, &size, nullptr) != VK_SUCCESS) return false;
+        data.resize(size + size / 8);
+        size = data.size();
+        result = vkGetPipelineCacheData(device, cache, &size, data.data());
+        data.resize(size);
+    }
+    return result == VK_SUCCESS;
+}
+} // namespace
+
+struct xenos_renderer::shader_pack {
+    std::string path, cache_path;
+    std::mutex lock;
+    std::condition_variable changed;
+    // What the file holds: the shaders by load_shader's hash, in the order they came; the recipes.
+    struct packed_shader {
+        bool pixel{};
+        std::vector<u32> words;
+    };
+    std::unordered_map<u64, packed_shader> shaders;
+    std::vector<u64> shader_order;
+    std::vector<recipe> recipes;
+    std::unordered_set<u64> known;
+    bool dirty{};
+    clock_type::time_point grew{};
+    // The compile threads': their jobs (a recipe's render pass and unblendable targets found on the
+    // worker as the pack opened), each thread its share by key; the keys queued and not begun
+    // (`pending`; a draw that takes one first builds it itself), begun, and built and not yet taken.
+    struct job {
+        recipe r;
+        u64 key{};
+        VkRenderPass pass{};
+        u32 unblended{};
+    };
+    std::vector<std::deque<job>> queues;
+    std::unordered_set<u64> pending, building;
+    std::unordered_map<u64, VkPipeline> built;
+    std::unordered_map<u64, VkShaderModule> modules; // the threads'
+    std::vector<std::thread> threads;
+    std::vector<VkPipelineCache> caches; // the threads' (the worker's where they share it)
+    bool stopping{};
+    // What the threads did: pipelines built, failed; when they began, the last finished.
+    u64 thread_builds{}, thread_failures{}, thread_ns{};
+    clock_type::time_point began{}, finished{};
+    bool report{};
+
+    void run(const xenos_renderer &renderer, size_t which);
+    VkShaderModule module_for(const xenos_renderer &renderer, u64 hash, u32 interpolators, u32 param_gen);
+    // The file's bytes, or nothing while it is unchanged; under the lock.
+    std::vector<u8> contents();
+    void save(VkDevice device, VkPipelineCache worker_cache, u64 stamp, bool caches_too);
+};
+
+VkShaderModule xenos_renderer::shader_pack::module_for(const xenos_renderer &renderer, u64 hash, u32 interpolators,
+                                                       u32 param_gen) {
+    const u64 key = module_key(hash, interpolators, param_gen);
+    packed_shader shader;
+    {
+        const std::lock_guard held(lock);
+        if (const auto found = modules.find(key); found != modules.end()) return found->second;
+        const auto it = shaders.find(hash);
+        if (it == shaders.end()) return VK_NULL_HANDLE;
+        shader = it->second;
+    }
+    // A parse of this thread's own, not load_shader's: what a host thread allocates must not be freed
+    // in the VM, and the machine's cache drops its shaders there (xenos_draw.cpp). The game's own
+    // loads parse each once again.
+    const std::shared_ptr<X::shader> s = X::parse_shader(shader.pixel, std::move(shader.words));
+    if (!s->parsed || s->hash != hash) return VK_NULL_HANDLE;
+    const auto &generator = !s->pixel                     ? *renderer.vertex_generator
+                            : s->program.exports_depth ? *renderer.depth_pixel_generator
+                                                       : *renderer.pixel_generator;
+    const std::vector<u32> code = generator.module(s->program, interpolators, param_gen);
+    VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    mi.codeSize = code.size() * 4;
+    mi.pCode = code.data();
+    VkShaderModule m{};
+    if (vkCreateShaderModule(renderer.device, &mi, nullptr, &m) != VK_SUCCESS) return VK_NULL_HANDLE;
+    const std::lock_guard held(lock);
+    const auto [at, made] = modules.emplace(key, m);
+    if (!made) vkDestroyShaderModule(renderer.device, m, nullptr); // another thread's first
+    return at->second;
+}
+
+void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t which) {
+#if defined(__APPLE__)
+    pthread_setname_np("xenos-pipelines");
+    // Off the emulation's cores where it can be: the efficiency cores take these.
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
+    for (;;) {
+        job j;
+        {
+            std::unique_lock held(lock);
+            for (;;) {
+                if (stopping) return;
+                auto &queue = queues[which];
+                while (!queue.empty() && !pending.count(queue.front().key)) queue.pop_front();
+                if (!queue.empty()) break;
+                // Idle: the first thread writes the pack (and the driver's caches) half a minute
+                // after it grew.
+                if (which == 0 && dirty && clock_type::now() - grew >= std::chrono::seconds(30)) {
+                    held.unlock();
+                    save(renderer.device, renderer.pipeline_cache, renderer.translator_stamp, true);
+                    held.lock();
+                    continue;
+                }
+                changed.wait_for(held, std::chrono::seconds(5));
+            }
+            j = queues[which].front();
+            queues[which].pop_front();
+            pending.erase(j.key);
+            building.insert(j.key);
+        }
+        const auto start = clock_type::now();
+        const VkShaderModule vs = module_for(renderer, j.r.vs, 0, xenos_shader_generator::NO_PARAM_GEN),
+                             ps = vs ? module_for(renderer, j.r.ps, j.r.interpolators, j.r.param_gen) : VK_NULL_HANDLE;
+        const VkPipeline p = ps ? renderer.make_pipeline(j.r, vs, ps, j.pass, j.unblended, caches[which]) : VK_NULL_HANDLE;
+        const auto end = clock_type::now();
+        const std::lock_guard held(lock);
+        building.erase(j.key);
+        if (p) {
+            built[j.key] = p;
+            ++thread_builds;
+        } else
+            ++thread_failures;
+        thread_ns += nanoseconds(end - start);
+        finished = end;
+        changed.notify_all();
+    }
+}
+
+std::vector<u8> xenos_renderer::shader_pack::contents() {
+    std::vector<u8> data(sizeof(pack_header));
+    pack_header header;
+    header.shaders = static_cast<u32>(shader_order.size());
+    header.recipes = static_cast<u32>(recipes.size());
+    const auto put = [&](const void *bytes, size_t n) {
+        const auto *b = static_cast<const u8 *>(bytes);
+        data.insert(data.end(), b, b + n);
+    };
+    for (const u64 hash : shader_order) {
+        const packed_shader &s = shaders.at(hash);
+        const u32 head[2] = {s.pixel ? 1u : 0u, static_cast<u32>(s.words.size())};
+        put(head, sizeof head);
+        put(s.words.data(), s.words.size() * 4);
+    }
+    put(recipes.data(), recipes.size() * sizeof(recipe));
+    header.check = fnv(0xcbf29ce484222325ull, data.data() + sizeof header, data.size() - sizeof header);
+    std::memcpy(data.data(), &header, sizeof header);
+    return data;
+}
+
+void xenos_renderer::shader_pack::save(VkDevice device, VkPipelineCache worker_cache, u64 stamp, bool caches_too) {
+    std::vector<u8> data;
+    {
+        const std::lock_guard held(lock);
+        if (dirty && !path.empty()) data = contents();
+        dirty = false;
+    }
+    if (!data.empty()) write_file(path, data);
+    if (!caches_too || cache_path.empty()) return;
+    cache_header header;
+    header.stamp = stamp;
+    std::vector<VkPipelineCache> all{worker_cache};
+    for (const VkPipelineCache c : caches)
+        if (c != worker_cache && all.size() < MAX_CACHES) all.push_back(c);
+    header.caches = static_cast<u32>(all.size());
+    std::vector<u8> out(sizeof header), part;
+    for (size_t i = 0; i < all.size(); ++i) {
+        if (!cache_data(device, all[i], part)) return;
+        header.bytes[i] = part.size();
+        out.insert(out.end(), part.begin(), part.end());
+    }
+    std::memcpy(out.data(), &header, sizeof header);
+    write_file(cache_path, out);
+}
+
+void xenos_renderer::open_pack() {
+    const std::string folder = shader_pack_folder;
+    if (folder.empty() || folder == "0") return;
+    pack = std::make_shared<shader_pack>();
+    shader_pack &p = *pack;
+    p.report = test_env("XBOX360_PIPELINE_REPORT") != nullptr;
+    p.path = (std::filesystem::path(folder) / "xenos-shader-pack.bin").string();
+
+    // The pack: its shaders and recipes, where the file is whole.
+    std::vector<u8> file;
+    if (read_file(p.path, file) && file.size() >= sizeof(pack_header)) {
+        pack_header header;
+        std::memcpy(&header, file.data(), sizeof header);
+        bool good = !std::memcmp(header.magic, pack_header{}.magic, sizeof header.magic) &&
+                    header.check == fnv(0xcbf29ce484222325ull, file.data() + sizeof header, file.size() - sizeof header);
+        size_t at = sizeof header;
+        for (u32 i = 0; good && i < header.shaders; ++i) {
+            u32 head[2];
+            if (file.size() - at < sizeof head) {
+                good = false;
+                break;
+            }
+            std::memcpy(head, file.data() + at, sizeof head);
+            at += sizeof head;
+            if ((file.size() - at) / 4 < head[1]) {
+                good = false;
+                break;
+            }
+            shader_pack::packed_shader s{head[0] != 0, std::vector<u32>(head[1])};
+            std::memcpy(s.words.data(), file.data() + at, head[1] * 4u);
+            at += head[1] * 4u;
+            // load_shader's hash.
+            u64 h = 0xcbf29ce484222325ull ^ s.pixel;
+            for (const u32 w : s.words) h = (h ^ w) * 0x100000001b3ull;
+            if (p.shaders.emplace(h, std::move(s)).second) p.shader_order.push_back(h);
+        }
+        if (good && (file.size() - at) == size_t{header.recipes} * sizeof(recipe)) {
+            p.recipes.resize(header.recipes);
+            std::memcpy(p.recipes.data(), file.data() + at, file.size() - at);
+            for (const recipe &r : p.recipes) p.known.insert(r.key());
+        } else {
+            if (file.size()) std::fprintf(stderr, "xenos renderer: the shader pack %s is not one this build reads; a new one replaces it\n", p.path.c_str());
+            p.shaders.clear();
+            p.shader_order.clear();
+        }
+    }
+
+    // The driver's caches: this game's on this device, made by this translator.
+    const char *given = test_env("XBOX360_PIPELINE_CACHE");
+    if (!given || std::strcmp(given, "0")) {
+        if (given && *given) p.cache_path = given;
+        else if (const std::string base = cache_folder(); !base.empty()) {
+            char name[96];
+            const VkPhysicalDeviceProperties &props = vk->props;
+            std::snprintf(name, sizeof name, "xenos-pipelines-%08x-%04x-%04x-%02x%02x%02x%02x.bin",
+                          static_cast<u32>(fnv(0xcbf29ce484222325ull, folder.data(), folder.size())), props.vendorID,
+                          props.deviceID, props.pipelineCacheUUID[0], props.pipelineCacheUUID[1], props.pipelineCacheUUID[2],
+                          props.pipelineCacheUUID[3]);
+            p.cache_path = (std::filesystem::path(base) / name).string();
+        }
+    }
+#if defined(__APPLE__)
+    const bool own_caches = true;
+#else
+    const bool own_caches = false;
+#endif
+    const char *wanted = test_env("XBOX360_PIPELINE_THREADS");
+    const size_t threads = std::clamp<size_t>(wanted && *wanted ? std::strtoull(wanted, nullptr, 10) : 2, 1, MAX_CACHES - 1);
+    std::vector<u8> cached;
+    cache_header ch;
+    bool cache_good = !p.cache_path.empty() && read_file(p.cache_path, cached) && cached.size() >= sizeof ch;
+    if (cache_good) {
+        std::memcpy(&ch, cached.data(), sizeof ch);
+        u64 total = 0;
+        for (u32 i = 0; i < MAX_CACHES; ++i) total += ch.bytes[i];
+        cache_good = !std::memcmp(ch.magic, cache_header{}.magic, sizeof ch.magic) && ch.stamp == translator_stamp &&
+                     ch.caches <= MAX_CACHES && total == cached.size() - sizeof ch;
+    }
+    size_t at = sizeof ch;
+    const auto make_cache = [&](u32 part) {
+        VkPipelineCacheCreateInfo create{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        if (cache_good && part < ch.caches) {
+            create.initialDataSize = static_cast<size_t>(ch.bytes[part]);
+            create.pInitialData = create.initialDataSize ? cached.data() + at : nullptr;
+            at += create.initialDataSize;
+        }
+        VkPipelineCache cache{};
+        if (vkCreatePipelineCache(device, &create, nullptr, &cache) == VK_SUCCESS) return cache;
+        create.initialDataSize = 0;
+        create.pInitialData = nullptr;
+        return vkCreatePipelineCache(device, &create, nullptr, &cache) == VK_SUCCESS ? cache : VK_NULL_HANDLE;
+    };
+    pipeline_cache = make_cache(0);
+    for (size_t i = 0; i < threads; ++i) p.caches.push_back(own_caches ? make_cache(static_cast<u32>(i + 1)) : pipeline_cache);
+
+    // The jobs, each recipe to a thread by its key: its render pass made here, before the worker runs.
+    p.queues.resize(threads);
+    size_t queued = 0;
+    for (const recipe &r : p.recipes) {
+        if (r.wire || !p.shaders.count(r.vs) || !p.shaders.count(r.ps)) continue;
+        formats color{};
+        for (u32 i = 0; i < 4; ++i) color[i] = static_cast<VkFormat>(r.color[i]);
+        const VkRenderPass pass = pass_for(color, r.msaa);
+        if (!pass) continue;
+        const u64 key = r.key();
+        if (!p.pending.insert(key).second) continue;
+        p.queues[key % threads].push_back({r, key, pass, unblended_of(r)});
+        ++queued;
+    }
+    p.began = p.finished = clock_type::now();
+    if (p.report)
+        std::fprintf(stderr, "[xenos] shader pack %s: %zu pipelines, %zu shaders; driver caches %s (%zu bytes%s)\n", p.path.c_str(),
+                     p.recipes.size(), p.shaders.size(), p.cache_path.empty() ? "(none)" : p.cache_path.c_str(),
+                     cache_good ? cached.size() : size_t{0}, cache_good || cached.empty() ? "" : ", another build's: dropped");
+    (void)queued; // the threads run without jobs too: the first saves the pack as it grows
+    for (size_t i = 0; i < threads; ++i)
+        p.threads.emplace_back([pack = pack, this, i] { pack->run(*this, i); });
+}
+
+VkPipeline xenos_renderer::pack_take(u64 key) {
+    if (!pack) return VK_NULL_HANDLE;
+    shader_pack &p = *pack;
+    std::unique_lock held(p.lock);
+    if (p.pending.erase(key)) return VK_NULL_HANDLE; // not begun: the draw builds it
+    if (p.building.count(key)) {
+        const auto start = clock_type::now();
+        p.changed.wait(held, [&] { return !p.building.count(key); });
+        ++pack_waits;
+        pack_wait_ns += nanoseconds(clock_type::now() - start);
+    }
+    const auto found = p.built.find(key);
+    if (found == p.built.end()) return VK_NULL_HANDLE;
+    const VkPipeline made = found->second;
+    p.built.erase(found);
+    ++pack_hits;
+    return made;
+}
+
+void xenos_renderer::pack_note(const recipe &r, const X::shader &vs, const X::shader &ps) {
+    if (!pack) return;
+    shader_pack &p = *pack;
+    const std::lock_guard held(p.lock);
+    if (!p.known.insert(r.key()).second) return;
+    p.recipes.push_back(r);
+    for (const X::shader *s : {&vs, &ps})
+        if (p.shaders.emplace(s->hash, shader_pack::packed_shader{s->pixel, s->words}).second) p.shader_order.push_back(s->hash);
+    if (!p.dirty) p.grew = clock_type::now();
+    p.dirty = true;
+}
+
+void xenos_renderer::close_pack() {
+    if (!pack) {
+        if (pipeline_cache) vkDestroyPipelineCache(device, pipeline_cache, nullptr);
+        pipeline_cache = VK_NULL_HANDLE;
+        return;
+    }
+    shader_pack &p = *pack;
+    {
+        const std::lock_guard held(p.lock);
+        p.stopping = true;
+        p.changed.notify_all();
+    }
+    for (std::thread &t : p.threads) t.join();
+    p.threads.clear();
+    p.save(device, pipeline_cache, translator_stamp, true);
+    if (p.report) {
+        const auto ms = [](u64 ns) { return static_cast<double>(ns) / 1e6; };
+        std::fprintf(stderr,
+                     "[xenos] pipelines: %llu built at draws (%.1f ms, the longest %.1f ms); %llu built ahead by the pack's "
+                     "threads, %llu waited for (%.1f ms); the threads built %llu (%llu failed) in %.1f ms of work, the last "
+                     "%.1f s after the start; the pack now %zu pipelines, %zu shaders\n",
+                     static_cast<unsigned long long>(draw_builds), ms(draw_build_ns), ms(draw_build_max_ns),
+                     static_cast<unsigned long long>(pack_hits), static_cast<unsigned long long>(pack_waits), ms(pack_wait_ns),
+                     static_cast<unsigned long long>(p.thread_builds), static_cast<unsigned long long>(p.thread_failures),
+                     ms(p.thread_ns), ms(nanoseconds(p.finished - p.began)) / 1000.0, p.recipes.size(), p.shaders.size());
+    }
+    for (auto &[key, made] : p.built) vkDestroyPipeline(device, made, nullptr);
+    p.built.clear();
+    for (auto &[key, m] : p.modules) vkDestroyShaderModule(device, m, nullptr);
+    p.modules.clear();
+    for (VkPipelineCache c : p.caches)
+        if (c && c != pipeline_cache) vkDestroyPipelineCache(device, c, nullptr);
+    p.caches.clear();
+    if (pipeline_cache) vkDestroyPipelineCache(device, pipeline_cache, nullptr);
+    pipeline_cache = VK_NULL_HANDLE;
+    pack.reset();
+}
+#endif

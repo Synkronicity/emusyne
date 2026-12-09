@@ -312,6 +312,8 @@ bool bind_headless_resource(machine_instance &machine, const run_config &cfg, st
     chd_async_owner *async_owner = nullptr);
 void apply_live_rtc_epoch(headless_machine_owner &machine, i64 epoch);
 std::string headless_game_stem(const run_config &cfg);
+// The 360 game's shader pack folder: XBOX360_SHADER_PACK (0: none), else the GUI's for its disc.
+std::string headless_x360_shader_pack(const run_config &cfg);
 std::vector<std::pair<std::string, i32>> recording_options(const run_config &cfg);
 i32 run_option_value(const run_config &cfg, std::string_view id, i32 fallback);
 void reconcile_headless_stores(headless_machine_owner &machine, const run_config &cfg,

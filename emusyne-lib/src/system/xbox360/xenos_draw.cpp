@@ -935,9 +935,25 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
 // Parsed shaders by their words: Direct3D loads the same few again and again (IM_LOAD at each
 // change), and parsing each anew had been ~9% of the CP's thread at BioShock Infinite's title
 // screen. Shared, never changed once loaded; up to 8,192 kept (all dropped past that).
-std::shared_ptr<shader> load_shader(bool pixel, std::vector<u32> words) {
+// Only the machine's threads load here: what they drop is freed on them, and in the VM a block a
+// host thread allocated cannot be (its heap's memory is not mapped there: the device thread's free
+// of a shader pack thread's shader at the clear past 8,192 was a data abort in mimalloc's delayed
+// free, Dishonored's first loading screen). A host thread parses its own (parse_shader).
+static u64 shader_hash(bool pixel, std::span<const u32> words) {
     u64 h = 0xcbf29ce484222325ull ^ pixel;
     for (u32 w : words) h = (h ^ w) * 0x100000001b3ull;
+    return h;
+}
+std::shared_ptr<shader> parse_shader(bool pixel, std::vector<u32> words) {
+    auto s = std::make_shared<shader>();
+    s->pixel = pixel;
+    s->words = std::move(words);
+    s->hash = shader_hash(pixel, s->words);
+    s->parsed = UCODE::parse(s->words, pixel, s->program, s->refused, sizeof s->refused);
+    return s;
+}
+std::shared_ptr<shader> load_shader(bool pixel, std::vector<u32> words) {
+    const u64 h = shader_hash(pixel, words);
     static std::mutex lock;
     static std::unordered_multimap<u64, std::shared_ptr<shader>> parsed;
     {
@@ -946,11 +962,7 @@ std::shared_ptr<shader> load_shader(bool pixel, std::vector<u32> words) {
         for (auto it = from; it != to; ++it)
             if (it->second->pixel == pixel && it->second->words == words) return it->second;
     }
-    auto s = std::make_shared<shader>();
-    s->pixel = pixel;
-    s->words = std::move(words);
-    s->hash = h;
-    s->parsed = UCODE::parse(s->words, pixel, s->program, s->refused, sizeof s->refused);
+    auto s = parse_shader(pixel, std::move(words));
     const std::lock_guard held(lock);
     if (parsed.size() >= 8192) parsed.clear();
     parsed.emplace(h, s);

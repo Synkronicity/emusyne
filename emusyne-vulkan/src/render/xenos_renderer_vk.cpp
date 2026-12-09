@@ -12,6 +12,7 @@
 #include <set>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 
 #include "helpers/ram_write_log.h"
@@ -363,8 +364,9 @@ void depth_barrier(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImag
 
 template struct render_worker<xenos_renderer>;
 
-bool xenos_render_worker::start(vk_context *context) {
+bool xenos_render_worker::start(vk_context *context, const std::string &shader_pack) {
     if (running()) return true;
+    renderer.set_shader_pack(shader_pack);
     if (!renderer.setup(context)) return false;
     launch("xenos-render");
     return true;
@@ -648,6 +650,11 @@ bool xenos_renderer::setup(vk_context *context) {
                   VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                   VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
     vk->end_oneshot(cb);
+    translator_stamp = xenos_shader_generator::build_stamp();
+    for (const std::span<const u32> skeleton : {std::span<const u32>(xenos_vs_spv), std::span<const u32>(xenos_fs_spv),
+                                                std::span<const u32>(xenos_fs_depth_spv)})
+        for (const u32 w : skeleton) translator_stamp = mix(translator_stamp, w);
+    open_pack();
     submit_start();
     return true;
 }
@@ -764,6 +771,7 @@ void xenos_renderer::teardown() {
     complete(true);
     vkDeviceWaitIdle(device);
     print_phase_times(); // the last jobs' (a replay's few)
+    close_pack();
     for (auto &[key, f] : framebuffers) vkDestroyFramebuffer(device, f, nullptr);
     framebuffers.clear();
     for (auto &[key, t] : targets) free_image(t.img);
@@ -1162,7 +1170,7 @@ VkPipeline xenos_renderer::copy_pipeline(bool depth, u32 msaa, VkFormat format, 
     gi.layout = copy_layout;
     gi.renderPass = pass;
     VkPipeline p{};
-    if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gi, nullptr, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+    if (vkCreateGraphicsPipelines(device, pipeline_cache, 1, &gi, nullptr, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
     return copy_pipelines[key] = p;
 }
 
@@ -1559,41 +1567,99 @@ VkShaderModule xenos_renderer::shader_module(const X::shader &s, u32 interpolato
     return modules[key] = m;
 }
 
-VkPipeline xenos_renderer::pipeline(const X::render_command &c, VkShaderModule vs, VkShaderModule ps, std::string &error,
-                                    const formats *in_pass) {
-    const u32 prim = c.initiator & 0x3f, mode = c.reg(CTX::PA_SU_SC_MODE_CNTL) & 7, depth = c.reg(CTX::RB_DEPTHCONTROL),
-              msaa = (c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3;
-    u32 mask = c.reg(CTX::RB_COLOR_MASK) & 0xffff;
+u64 xenos_renderer::recipe::key() const {
+    static_assert(sizeof(recipe) == 88 && std::is_trivially_copyable_v<recipe>);
+    u32 words[sizeof(recipe) / 4];
+    std::memcpy(words, this, sizeof words);
+    u64 h = 0xcbf29ce484222325ull;
+    for (const u32 w : words) h = mix(h, w);
+    return h;
+}
+
+xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32 interpolators, u32 param_gen,
+                                                 const formats *in_pass) const {
+    recipe r;
+    r.vs = c.vs->hash;
+    r.ps = c.ps->hash;
+    r.interpolators = interpolators;
+    r.param_gen = param_gen;
+    r.prim = c.initiator & 0x3f;
+    r.mode = c.reg(CTX::PA_SU_SC_MODE_CNTL) & 7;
+    r.depth = c.reg(CTX::RB_DEPTHCONTROL);
+    r.msaa = (c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3;
+    r.mask = c.reg(CTX::RB_COLOR_MASK) & 0xffff;
     // Each colour target the draw uses: its format and blending.
-    formats color{};
-    std::array<u32, 4> blend{};
     for (u32 i = 0; i < 4; ++i)
         if ((c.color_targets() >> i) & 1) {
-            color[i] = color_format((c.reg(CTX::color_info(i)) >> 16) & 0xf);
-            blend[i] = c.reg(CTX::blend_control(i));
+            r.color[i] = color_format((c.reg(CTX::color_info(i)) >> 16) & 0xf);
+            r.blend[i] = c.reg(CTX::blend_control(i));
         }
     // In a pass of other targets: the pass's attachments where the draw writes no colour (or uses no
     // target), untouched.
     if (in_pass)
         for (u32 i = 0; i < 4; ++i)
-            if (!((c.color_targets() >> i) & 1) || !((mask >> (4 * i)) & 0xf)) {
-                color[i] = (*in_pass)[i];
-                blend[i] = 0x00010001;
-                mask &= ~(0xfu << (4 * i));
+            if (!((c.color_targets() >> i) & 1) || !((r.mask >> (4 * i)) & 0xf)) {
+                r.color[i] = (*in_pass)[i];
+                r.blend[i] = 0x00010001;
+                r.mask &= ~(0xfu << (4 * i));
             }
     // Primitive restart: indices from memory, PA_SU_SC_MODE_CNTL's multi_prim_ib_ena (bit 21), a
     // strip or fan (Vulkan restarts no lists).
-    const bool restart = c.indices >= 0 && ((c.reg(CTX::PA_SU_SC_MODE_CNTL) >> 21) & 1) && (prim == 3 || prim == 5 || prim == 6);
+    r.restart = c.indices >= 0 && ((c.reg(CTX::PA_SU_SC_MODE_CNTL) >> 21) & 1) && (r.prim == 3 || r.prim == 5 || r.prim == 6);
     // The inspector's wireframe: triangles over more than six vertices as their edges (a screen's
     // quad or triangle, post-processing's, stays whole).
-    const bool wire = wireframe && (prim == 4 || prim == 5 || prim == 6 || prim == 13) && (c.initiator >> 16) > 6;
-    u64 key = 0xcbf29ce484222325ull;
-    for (u64 v : {reinterpret_cast<u64>(vs), reinterpret_cast<u64>(ps), u64{prim}, u64{mode}, u64{mask}, u64{depth}, u64{msaa},
-                  u64{restart}, u64{wire}})
-        key = mix(key, v);
-    for (u32 i = 0; i < 4; ++i) key = mix(mix(key, u64{blend[i]}), u64{color[i]});
-    if (const auto found = pipelines.find(key); found != pipelines.end()) return found->second;
+    r.wire = wireframe && (r.prim == 4 || r.prim == 5 || r.prim == 6 || r.prim == 13) && (c.initiator >> 16) > 6;
+    return r;
+}
 
+VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolators, u32 param_gen, std::string &error,
+                                    const formats *in_pass) {
+    const recipe r = recipe_of(c, interpolators, param_gen, in_pass);
+    const u64 key = r.key();
+    if (const auto found = pipelines.find(key); found != pipelines.end()) return found->second;
+    // Built ahead by the shader pack's threads.
+    if (const VkPipeline p = pack_take(key)) return pipelines[key] = p;
+    // Built here, the draw waiting: a stall the pack spares the next run.
+    const auto start = std::chrono::steady_clock::now();
+    const VkShaderModule vs = shader_module(*c.vs, 0, xenos_shader_generator::NO_PARAM_GEN, error),
+                         ps = vs ? shader_module(*c.ps, interpolators, param_gen, error) : VK_NULL_HANDLE;
+    if (!ps) return VK_NULL_HANDLE;
+    formats color{};
+    for (u32 i = 0; i < 4; ++i) color[i] = static_cast<VkFormat>(r.color[i]);
+    const VkRenderPass pass = pass_for(color, r.msaa);
+    if (!pass) {
+        error = "xenos renderer: a render pass could not be made";
+        return VK_NULL_HANDLE;
+    }
+    const VkPipeline p = make_pipeline(r, vs, ps, pass, unblended_of(r), pipeline_cache);
+    if (!p) {
+        error = "xenos renderer: a draw's pipeline could not be made";
+        return VK_NULL_HANDLE;
+    }
+    const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+    ++draw_builds;
+    draw_build_ns += ns;
+    draw_build_max_ns = std::max(draw_build_max_ns, ns);
+    if (!r.wire) pack_note(r, *c.vs, *c.ps);
+    return pipelines[key] = p;
+}
+
+u32 xenos_renderer::unblended_of(const recipe &r) {
+    u32 unblended = 0;
+    for (u32 i = 0; i < 4; ++i) {
+        const u32 b = r.blend[i];
+        const VkFormat color = static_cast<VkFormat>(r.color[i]);
+        if (color != VK_FORMAT_UNDEFINED && (b & 0x1fff1fff) != 0x00010001 && !blendable(color)) {
+            report_unmodelled("xenos renderer", "a draw blending into a colour format the device cannot blend: drawn unblended");
+            unblended |= 1u << i;
+        }
+    }
+    return unblended;
+}
+
+VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkShaderModule ps, VkRenderPass pass, u32 unblended,
+                                         VkPipelineCache cache) const {
+    const u32 prim = r.prim, mode = r.mode, depth = r.depth, mask = r.mask;
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main", nullptr};
     stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, ps, "main", nullptr};
@@ -1601,17 +1667,17 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, VkShaderModule v
     VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     // A rectangle list is drawn as two triangles a rectangle (xenos.vert).
     assembly.topology = prim == 8 ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : topology(prim);
-    assembly.primitiveRestartEnable = restart;
+    assembly.primitiveRestartEnable = r.restart != 0;
     VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
     viewport.viewportCount = viewport.scissorCount = 1;
     // PA_SU_SC_MODE_CNTL: bit 0 culls front faces, bit 1 back faces; bit 2 front faces are clockwise.
     VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-    raster.polygonMode = wire ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
+    raster.polygonMode = r.wire ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
     raster.cullMode = ((mode & 1) ? VK_CULL_MODE_FRONT_BIT : 0) | ((mode & 2) ? VK_CULL_MODE_BACK_BIT : 0);
     raster.frontFace = (mode & 4) ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
     raster.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-    multisample.rasterizationSamples = samples_of(msaa);
+    multisample.rasterizationSamples = samples_of(r.msaa);
     // RB_DEPTHCONTROL: stencil 0, z 1, z write 2, z function 4-6, stencil function 8-10, its fail,
     // pass and depth-fail operations 11-13, 14-16, 17-19 (Xenos's numbering is Vulkan's for both).
     VkPipelineDepthStencilStateCreateInfo depth_stencil{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
@@ -1637,21 +1703,17 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, VkShaderModule v
     std::array<VkPipelineColorBlendAttachmentState, 4> attachments{};
     u32 attachment_count = 0;
     for (u32 i = 0; i < 4; ++i) {
-        if (color[i] == VK_FORMAT_UNDEFINED) continue;
+        if (static_cast<VkFormat>(r.color[i]) == VK_FORMAT_UNDEFINED) continue;
         attachment_count = i + 1;
         VkPipelineColorBlendAttachmentState &attachment = attachments[i];
-        const u32 b = blend[i];
+        const u32 b = r.blend[i];
         attachment.srcColorBlendFactor = blend_factor(b & 0x1f);
         attachment.colorBlendOp = blend_op((b >> 5) & 7);
         attachment.dstColorBlendFactor = blend_factor((b >> 8) & 0x1f);
         attachment.srcAlphaBlendFactor = blend_factor((b >> 16) & 0x1f);
         attachment.alphaBlendOp = blend_op((b >> 21) & 7);
         attachment.dstAlphaBlendFactor = blend_factor((b >> 24) & 0x1f);
-        attachment.blendEnable = (b & 0x1fff1fff) != 0x00010001;
-        if (attachment.blendEnable && !blendable(color[i])) {
-            report_unmodelled("xenos renderer", "a draw blending into a colour format the device cannot blend: drawn unblended");
-            attachment.blendEnable = VK_FALSE;
-        }
+        attachment.blendEnable = (b & 0x1fff1fff) != 0x00010001 && !((unblended >> i) & 1);
         attachment.colorWriteMask = (mask >> (4 * i)) & 0xf;
     }
     VkPipelineColorBlendStateCreateInfo blending{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
@@ -1674,17 +1736,10 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, VkShaderModule v
     gi.pDepthStencilState = &depth_stencil;
     gi.pDynamicState = &dynamic;
     gi.layout = layout;
-    gi.renderPass = pass_for(color, msaa);
-    if (!gi.renderPass) {
-        error = "xenos renderer: a render pass could not be made";
-        return VK_NULL_HANDLE;
-    }
+    gi.renderPass = pass;
     VkPipeline p{};
-    if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gi, nullptr, &p) != VK_SUCCESS) {
-        error = "xenos renderer: a draw's pipeline could not be made";
-        return VK_NULL_HANDLE;
-    }
-    return pipelines[key] = p;
+    if (vkCreateGraphicsPipelines(device, cache, 1, &gi, nullptr, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return p;
 }
 
 bool xenos_renderer::filterable(VkFormat format) {
@@ -3444,9 +3499,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         const u32 interpolators = std::min(16u, ((c.reg(CTX::SQ_PROGRAM_CNTL) >> 8) & 0x3f) + 1);
         // The generated parameters' register (SQ_CONTEXT_MISC bits 8-15) where SQ_PROGRAM_CNTL asks for them.
         const u32 param_gen = ((c.reg(CTX::SQ_PROGRAM_CNTL) >> 18) & 1) ? (c.reg(CTX::SQ_CONTEXT_MISC) >> 8) & 0xff : xenos_shader_generator::NO_PARAM_GEN;
-        const VkShaderModule vs = shader_module(*c.vs, 0, xenos_shader_generator::NO_PARAM_GEN, error),
-                             ps = vs ? shader_module(*c.ps, interpolators, param_gen, error) : VK_NULL_HANDLE;
-        const VkPipeline own_pipeline = ps ? pipeline(c, vs, ps, error) : VK_NULL_HANDLE;
+        const VkPipeline own_pipeline = pipeline(c, interpolators, param_gen, error);
         if (!own_pipeline) return fail("xenos renderer: a draw's shaders or pipeline");
 
         // Its vertex buffers, one after another in one buffer; its constants.
@@ -3699,7 +3752,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             current_extent = extent;
             current_formats = own_formats;
         }
-        const VkPipeline p = current_formats == own_formats ? own_pipeline : pipeline(c, vs, ps, error, &current_formats);
+        const VkPipeline p = current_formats == own_formats ? own_pipeline : pipeline(c, interpolators, param_gen, error, &current_formats);
         if (!p) return fail("xenos renderer: a draw's pipeline in a pass of other targets");
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, sets, 0, nullptr);

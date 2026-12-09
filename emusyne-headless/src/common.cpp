@@ -2,6 +2,7 @@
 #include "stb_image_write.h"
 
 #include "headless.h"
+#include "helpers/test_env.h"
 #include "disc_image.h"
 
 namespace headless {
@@ -601,6 +602,41 @@ void apply_live_rtc_epoch(headless_machine_owner &machine, i64 epoch) {
     pio->rtc.source = RTC_SOURCE_USER;
     pio->rtc.wall_valid = true;
     pio->rtc.reseed = true;
+}
+
+std::string headless_x360_shader_pack(const run_config &cfg) {
+    if (const char *given = test_env("XBOX360_SHADER_PACK")) return std::strcmp(given, "0") ? given : "";
+    // The GUI's: <its settings folder>/shaders/<the system's label>/<the disc's name>, each name with
+    // what a file name cannot hold made '_' (full_sys.cpp game_folder), so both build ahead what
+    // either drew. A boot with no disc has none.
+    std::string disc, dir, name, stem;
+    for (const auto &[slot, path] : cfg.resource_values)
+        if (slot == "disc") disc = path;
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(cfg.kind);
+    if (disc.empty() || !mode) return {};
+    // app_settings.cpp installed_ini_path's folder.
+#if defined(_WIN32)
+    const char *base = std::getenv("APPDATA");
+    if (!base || !*base) return {};
+    std::string folder = std::string(base) + "/emusyne-emu/shaders";
+#elif defined(__APPLE__)
+    const char *home = std::getenv("HOME");
+    if (!home || !*home) return {};
+    std::string folder = std::string(home) + "/Library/Application Support/emusyne-emu/shaders";
+#else
+    const char *xdg = std::getenv("XDG_CONFIG_HOME"), *home = std::getenv("HOME");
+    if ((!xdg || !*xdg) && (!home || !*home)) return {};
+    std::string folder = xdg && *xdg ? std::string(xdg) + "/emusyne-emu/shaders" : std::string(home) + "/.config/emusyne-emu/shaders";
+#endif
+    split_path(disc, dir, name, stem);
+    for (const std::string_view piece : {std::string_view(mode->label), std::string_view(stem)}) {
+        std::string out;
+        for (const char c : piece) out += static_cast<u8>(c) < 0x20 || c == 0x7f || std::strchr("<>:\"/\\|?*", c) ? '_' : c;
+        out.erase(0, out.find_first_not_of(' ') == std::string::npos ? out.size() : out.find_first_not_of(' '));
+        if (out.size() > 100) out.resize(100);
+        if (!out.empty()) folder += "/" + out;
+    }
+    return folder;
 }
 
 std::string headless_game_stem(const run_config &cfg) {

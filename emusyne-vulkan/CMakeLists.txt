@@ -340,6 +340,7 @@ if(_xenos_renderer)
         src/render/xenos_host_renderer_vk.cpp
         src/render/xenos_host_renderer_vk.h
         src/render/xenos_replay_vk.cpp
+        src/render/xenos_shader_pack_vk.cpp
         src/render/xenos_replay_vk.h)
 endif()
 if(ANDROID)

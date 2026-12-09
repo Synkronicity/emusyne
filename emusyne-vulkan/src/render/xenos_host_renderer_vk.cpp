@@ -24,7 +24,7 @@ bool xenos_host_renderer::attach(X::core &core, void (*host_call)(int (*fn)(void
         return false;
     }
     worker = std::make_unique<xenos_render_worker>();
-    if (!worker->start(vk.get())) {
+    if (!worker->start(vk.get(), core.shader_pack_folder)) {
         std::fprintf(stderr, "xenos renderer: the renderer could not be set up; draws are reported, not drawn\n");
         worker.reset();
         vk->destroy();

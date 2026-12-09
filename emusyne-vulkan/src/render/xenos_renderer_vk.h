@@ -41,6 +41,8 @@ using VmaAllocation = VmaAllocation_T *;
 struct xenos_renderer {
     bool setup(vk_context *context);
     void teardown();
+    // The game's shader pack folder, before setup (xenos_shader_pack_vk.cpp): none, no pack.
+    void set_shader_pack(std::string folder) { shader_pack_folder = std::move(folder); }
     // A batch drawn; its resolves' bytes for RAM, in order. False with `error` where it failed.
     bool draw(std::vector<XBOX360::XENOS::render_command> &commands, std::vector<XBOX360::XENOS::ram_store> &stores,
               std::string &error);
@@ -140,10 +142,49 @@ private:
     VkFramebuffer framebuffer_for(const colors &color, const target &depth, VkExtent2D &extent, std::string &error);
     // A shader's module: interpolators and the generated parameters' register (a pixel shader's).
     VkShaderModule shader_module(const XBOX360::XENOS::shader &s, u32 interpolators, u32 param_gen, std::string &error);
-    // A draw's pipeline; `in_pass`: for the pass open with those colour formats, where the draw writes
-    // no colour to the targets it differs in (those attachments masked off).
-    VkPipeline pipeline(const XBOX360::XENOS::render_command &c, VkShaderModule vs, VkShaderModule ps, std::string &error,
+    static u64 module_key(u64 shader_hash, u32 interpolators, u32 param_gen) {
+        return (shader_hash ^ (interpolators | param_gen << 8)) * 0x100000001b3ull;
+    }
+    // What makes a draw's pipeline, on any device: its shaders by their hashes (load_shader's), the
+    // pixel shader's module's parameters, and the state the pipeline bakes in. A shader pack keeps
+    // these (xenos_shader_pack_vk.cpp); 88 bytes, no padding, written as they are.
+    struct recipe {
+        u64 vs{}, ps{};
+        u32 interpolators{}, param_gen{};
+        u32 prim{}, mode{}, mask{}, depth{}, msaa{}, restart{}, wire{}, unused{};
+        std::array<u32, 4> blend{}, color{}; // RB_BLENDCONTROL0-3; each colour attachment's VkFormat
+        [[nodiscard]] u64 key() const;
+    };
+    recipe recipe_of(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen,
+                     const std::array<VkFormat, 4> *in_pass) const;
+    // A draw's pipeline, its shaders' modules made with it; `in_pass`: for the pass open with those
+    // colour formats, where the draw writes no colour to the targets it differs in (those attachments
+    // masked off).
+    VkPipeline pipeline(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen, std::string &error,
                         const std::array<VkFormat, 4> *in_pass = nullptr);
+    // A recipe's pipeline from its modules and render pass, the targets in `unblended` (a bit each)
+    // drawn unblended as the device cannot blend their formats. Any thread; into `cache`.
+    VkPipeline make_pipeline(const recipe &r, VkShaderModule vs, VkShaderModule ps, VkRenderPass pass, u32 unblended,
+                             VkPipelineCache cache) const;
+    // The targets of a recipe the device cannot blend into while it asks to blend (reported).
+    u32 unblended_of(const recipe &r);
+    // The game's shader pack (shader_pack_folder, set before setup): the pipelines the game drew with
+    // in earlier runs built by compile threads from the start, the new ones kept. With it, the
+    // driver's pipeline caches, saved per game and device. xenos_shader_pack_vk.cpp.
+    std::string shader_pack_folder;
+    struct shader_pack;
+    std::shared_ptr<shader_pack> pack;
+    VkPipelineCache pipeline_cache{}; // the worker's
+    u64 translator_stamp{};           // the skeletons and the translator's build: a cache made by another is dropped
+    void open_pack();
+    void close_pack();
+    // A pipeline the pack's compile threads built or are building: theirs, waited for; null where
+    // the worker is to build it (they then will not).
+    VkPipeline pack_take(u64 key);
+    void pack_note(const recipe &r, const XBOX360::XENOS::shader &vs, const XBOX360::XENOS::shader &ps);
+    // Pipelines the worker built at a draw (each a stall) and their time; those the pack's threads
+    // built, and the waits for them (XBOX360_PIPELINE_REPORT=1 prints them at teardown).
+    u64 draw_builds{}, draw_build_ns{}, draw_build_max_ns{}, pack_hits{}, pack_waits{}, pack_wait_ns{};
     VkSampler sampler(const u32 *fetch, bool nearest_only = false);
     bool float_filterable();
     // Whether the host filters the format linearly (asked once a format).
@@ -412,7 +453,8 @@ struct xenos_render_worker : render_worker<xenos_renderer> {
         const char *n = std::getenv("XBOX360_RENDER_QUEUE");
         return n ? std::max<size_t>(1, std::strtoull(n, nullptr, 10)) : 64;
     }
-    bool start(vk_context *context);
+    // `shader_pack`: the game's shader pack folder (none: no pack, no saved pipeline cache).
+    bool start(vk_context *context, const std::string &shader_pack = {});
     ~xenos_render_worker() { stop(); }
 };
 extern template struct render_worker<xenos_renderer>;

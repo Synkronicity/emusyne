@@ -503,3 +503,9 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
     made[3] = bound;
     return made;
 }
+
+u64 xenos_shader_generator::build_stamp() {
+    u64 h = 0xcbf29ce484222325ull;
+    for (const char *c = __DATE__ " " __TIME__; *c; ++c) h = (h ^ static_cast<u8>(*c)) * 0x100000001b3ull;
+    return h;
+}

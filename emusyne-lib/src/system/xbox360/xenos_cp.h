@@ -7,6 +7,7 @@
 #include <deque>
 
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -52,6 +53,9 @@ struct core {
     std::bitset<REG::REGISTER_COUNT> written_reported;
     // The host renderer (xenos_draw.h), filled by its attach. With none, draws are reported, not drawn.
     renderer_port renderer;
+    // The game's shader pack folder, which a host renderer takes as it attaches (the GUI's under its
+    // settings folder, as the inspector's captures are; empty: none).
+    std::string shader_pack_folder;
     // For a frontend's metrics, read from its own thread: draws and resolves recorded, and the
     // resolves into the surface the display shows (front_address, its 4 KB-aligned base, set by the
     // machine at each frame's scan-out): the guest's frames, as its Present lands there.

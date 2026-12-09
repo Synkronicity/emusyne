@@ -710,6 +710,7 @@ i32 run_game(const run_config &input_config)
 #endif
 #if defined(JSM_VULKAN) && EMUSYNE_HAS_CORE(xbox360)
     if (cfg.kind == jsm::XBOX360 && !cfg.no_render) {
+        static_cast<XBOX360::core *>(sys)->xenos_gpu.cp.shader_pack_folder = headless_x360_shader_pack(cfg);
         xenos_live = std::make_unique<xenos_host_renderer>();
         xenos_live->attach(static_cast<XBOX360::core *>(sys)->xenos_gpu.cp, !cfg.el1 ? nullptr : +[](int (*fn)(void *), void *context) {
             el1::host_call_request request{fn, context};
