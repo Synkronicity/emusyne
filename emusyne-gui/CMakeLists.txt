@@ -90,6 +90,7 @@ target_sources(
         src/virtual_input.cpp
         src/steel_battalion_panel.cpp
         src/steel_battalion_panel.h
+        src/steel_battalion_notice.cpp
         src/xbox_render_inspector.cpp
         src/xbox_saves_page.cpp
         src/xbox_saves_page.h

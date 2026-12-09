@@ -11,6 +11,8 @@ struct emulation_session;
 struct full_system;
 using device_instance_id = u64;
 
+// The running Xbox disc's title id, else 0.
+u32 running_xbox_title(const full_system &fsys);
 // The device type the running title's play needs (xbox.karaoke_microphone, xbox.communicator), else null.
 const char *title_microphone_type(const full_system &fsys);
 // A Karaoke Microphone or a Communicator.

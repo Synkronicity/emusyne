@@ -17701,7 +17701,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // The menu hotkey (Esc): the console interface's menu over the game; the full GUI's fullscreen left. Not
         // while the console's menu, one of its panels or a dialog takes Esc itself (its back or cancel).
         if (!suppress_kbd_hotkeys && !esc_released_mouse && !console.in_menu() && !show_bios_warning &&
-            !show_load_error && !start_question_open() && !microphone_panel_open() &&
+            !show_load_error && !start_question_open() && !notice_panel_open() &&
             !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) &&
             settings.get_hotkey("console_menu").was_pressed()) {
             if (console.active) console.open_menu();
@@ -18051,7 +18051,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 // The pointer is the game's (a light gun's, a touch screen's) while no menu or panel is over it and
                 // it is not on the strip that opens the menu.
                 const bool panel = console.in_menu() || show_bios_warning || show_load_error || start_question_open() ||
-                                   microphone_panel_open();
+                                   notice_panel_open();
                 const float strip_h = console.menu_strip_height();
                 const bool on_strip = strip_h > 0.0f && io.MousePos.y < ImGui::GetMainViewport()->Pos.y + strip_h;
                 render_emu_fullscreen(fsys, io, nearest_sampler, settings, false, fs_tex, !panel && !on_strip);
@@ -18332,6 +18332,7 @@ void imgui_emusyne_app::end_frame_ui()
     render_xbox_disk_choice();
     render_surround_question();
     render_microphone_notice();
+    render_steel_battalion_notice();
     render_load_error();
     render_machine_stopped();
 

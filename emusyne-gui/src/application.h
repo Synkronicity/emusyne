@@ -219,6 +219,23 @@ struct imgui_emusyne_app {
     void answer_microphone_notice(microphone_answer answer);
     // The console interface's panel is up (the game paused under it, its buttons the panel's).
     [[nodiscard]] bool microphone_panel_open() const;
+    // The first Steel Battalion game (Steel Battalion, Line of Contact) shown: a real controller can play it, and the
+    // wiki's guide. Once ever, kept as it shows ([settings] steel_battalion_guide_shown) (steel_battalion_notice.cpp).
+    struct steel_battalion_notice_state {
+        bool open{};
+        const void *for_machine{}; // the machine and title last looked up, as microphone_notice's
+        u32 for_title{};
+        bool checked{};
+    } steel_battalion_notice;
+    enum class steel_battalion_answer { guide, not_now };
+    void update_steel_battalion_notice();
+    void render_steel_battalion_notice();
+    void answer_steel_battalion_notice(steel_battalion_answer answer);
+    [[nodiscard]] bool steel_battalion_notice_panel_open() const;
+    // A notice's console panel is up (the microphone's, the Steel Battalion controller's).
+    [[nodiscard]] bool notice_panel_open() const {
+        return microphone_panel_open() || steel_battalion_notice_panel_open();
+    }
     // The Xbox's own hard disk: Xbox.qcow2 in the saves folder's Xbox folder.
     static std::string own_xbox_machine_path(const AppSettings &settings);
     void open_xbox_disk_change();

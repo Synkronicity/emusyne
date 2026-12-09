@@ -76,6 +76,8 @@ struct console_ui {
     // A microphone game's notice (imgui_emusyne_app::microphone_notice) in this interface alone: the game paused under
     // it, played again once it closes. Called every frame, also to give the pause back when the full GUI takes it.
     void render_microphone_notice(imgui_emusyne_app &app);
+    // The first Steel Battalion game's notice (imgui_emusyne_app::steel_battalion_notice), the same way.
+    void render_steel_battalion_notice(imgui_emusyne_app &app);
     // A load error (application.cpp's load_error_*), over the console: the desktop's modal takes a mouse.
     // One that refuse_off_on_host raised can turn its system on here.
     void render_load_error(imgui_emusyne_app &app);
@@ -261,9 +263,17 @@ private:
     bool disk_panel_shown{};
     int surround_focus{};
     bool surround_panel_shown{};
-    int microphone_focus{};
-    bool microphone_panel_shown{};
-    const void *microphone_paused{};          // the machine the notice paused, played again when it closes
+    // A notice's panel over a running game (the microphone's, the Steel Battalion controller's).
+    struct notice_panel {
+        int focus{};
+        bool shown{};          // up last frame
+        const void *paused{};  // the machine it paused, played again when it closes
+    };
+    notice_panel microphone_panel, steel_battalion_panel;
+    // A frame of a notice's panel: drawn while open (the game paused under it), its pause given back once closed. The
+    // answer chosen (an index into answers, B the last), else -1.
+    int notice_panel_frame(imgui_emusyne_app &app, notice_panel &panel, bool open, const char *title,
+                           const std::string &body, const std::vector<std::string> &answers);
     bool quit_asked{};                        // B on the first screen: "Quit?" is up
     // A computer's game chosen in this interface alone: the panel that says it needs the full GUI is up.
     const core_family_description *computer_asked{};

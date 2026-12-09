@@ -65,6 +65,12 @@ bool steel_battalion_controls(const full_system *fsys, const physical_io_device 
     return interface && is_steel_battalion(session, *interface);
 }
 
+// The wiki's guide to a real controller: the Xbox-to-USB cable, and per OS what lets Emusyne use it (Zadig's WinUSB
+// on Windows, nothing on macOS, a udev rule on Linux).
+void open_real_steel_battalion_guide() {
+    SDL_OpenURL("https://github.com/raddad772/emusyne/wiki/Real-Steel-Battalion-Controller");
+}
+
 #if EMUSYNE_HAS_CORE(xbox)
 namespace {
 using sbc = XBOX::USB::steel_battalion;
@@ -768,32 +774,6 @@ bool usb_wanted(const AppSettings &settings, int port) {
 
 constexpr const char *usb_raw_key = "steel_battalion_usb_raw_log";
 
-// The wiki's guide to a real controller: the Xbox-to-USB cable, and per OS what lets Emusyne use it (Zadig's WinUSB
-// on Windows, nothing on macOS, a udev rule on Linux).
-constexpr const char *real_controller_guide = "https://github.com/raddad772/emusyne/wiki/Real-Steel-Battalion-Controller";
-bool guide_notice = false; // the first Steel Battalion game's notice, shown once ([settings] steel_battalion_guide_offered)
-
-void open_real_controller_guide() { SDL_OpenURL(real_controller_guide); }
-
-// The first time a Steel Battalion game runs: a real controller can play it, and where the guide is.
-void draw_guide_notice() {
-    if (!guide_notice) return;
-    const ImGuiViewport *viewport = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos({viewport->Pos.x + viewport->Size.x * 0.5f, viewport->Pos.y + viewport->Size.y * 0.4f},
-                            ImGuiCond_Appearing, {0.5f, 0.5f});
-    if (ImGui::Begin("A real Steel Battalion controller", &guide_notice,
-                     ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) {
-        ImGui::TextUnformatted("Emusyne can use a real Steel Battalion controller, plugged in through an Xbox-to-USB adapter.");
-        if (ImGui::Button("How to plug in a real controller")) {
-            open_real_controller_guide();
-            guide_notice = false;
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Not now")) guide_notice = false;
-    }
-    ImGui::End();
-}
-
 // The menu bar's Real controller menu and the USB status after it, details in its tooltip.
 void usb_menu(const panel_state &state, AppSettings &settings, const JSM_CONTROLLER &controller) {
     const host_usb::steel_battalion_status status = host_usb::steel_battalion_status_now();
@@ -849,7 +829,7 @@ void usb_menu(const panel_state &state, AppSettings &settings, const JSM_CONTROL
         const bool raw = settings.get_setting_bool(usb_raw_key, false);
         if (ImGui::MenuItem("Log raw reports", nullptr, raw, status.built))
             settings.set_setting_bool(usb_raw_key, !raw);
-        if (ImGui::MenuItem("How to plug in a real controller")) open_real_controller_guide();
+        if (ImGui::MenuItem("How to plug in a real controller")) open_real_steel_battalion_guide();
         ImGui::Separator();
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(color), "%s", line);
         ImGui::TextUnformatted(tip.c_str());
@@ -857,7 +837,7 @@ void usb_menu(const panel_state &state, AppSettings &settings, const JSM_CONTROL
     }
     ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(color), "%s", line);
     tooltip(tip);
-    if (!mine && ImGui::SmallButton("How to plug in a real controller")) open_real_controller_guide();
+    if (!mine && ImGui::SmallButton("How to plug in a real controller")) open_real_steel_battalion_guide();
 }
 
 void draw_panel(panel_state &state, AppSettings &settings, const JSM_CONTROLLER &controller, int port, u64 frames) {
@@ -964,12 +944,6 @@ void steel_battalion_panels(full_system *fsys, AppSettings &settings, bool draw)
     // The ports whose controller takes a real one, in port order.
     std::vector<std::pair<int, std::shared_ptr<device_report_link>>> usb;
     const emulation_session &session = *fsys->machine->devices;
-    if (fsys->sys->kind == jsm::systems::XBOX && !settings.get_setting_bool("steel_battalion_guide_offered", false) &&
-        fsys->display_name().find("Steel Battalion") != std::string::npos) {
-        settings.set_setting_bool("steel_battalion_guide_offered", true);
-        guide_notice = true;
-    }
-    if (draw) draw_guide_notice();
     const u64 frames = fsys->get_framevars().master_frame;
     for (auto &[id, state] : panels) state.seen = false;
     for (const device_interface_instance *interface : session.interfaces(HID_CONTROLLER)) {

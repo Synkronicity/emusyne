@@ -35,21 +35,24 @@ bool microphone_device_type(std::string_view device_type_id) {
     return device_type_id == karaoke_type || device_type_id == communicator_type;
 }
 
-#if EMUSYNE_HAS_CORE(xbox)
 // The running disc's title: the layout's key (xbox.title:<id>, read from the image before the machine reads the
 // disc), else the machine's.
-static u32 running_title(const full_system &fsys) {
+u32 running_xbox_title(const full_system &fsys) {
+#if EMUSYNE_HAS_CORE(xbox)
     if (!fsys.sys || fsys.sys->kind != jsm::systems::XBOX) return 0;
     constexpr std::string_view prefix = "xbox.title:";
     if (fsys.port_layout_key.starts_with(prefix))
         return static_cast<u32>(std::strtoul(fsys.port_layout_key.c_str() + prefix.size(), nullptr, 16));
     return static_cast<const XBOX::core *>(fsys.sys)->disc_title;
-}
+#else
+    (void)fsys;
+    return 0;
 #endif
+}
 
 const char *title_microphone_type(const full_system &fsys) {
 #if EMUSYNE_HAS_CORE(xbox)
-    const u32 title = running_title(fsys);
+    const u32 title = running_xbox_title(fsys);
     switch (title ? XBOX::quirks_of(title).microphone : XBOX::microphone_need::none) {
     case XBOX::microphone_need::karaoke: return karaoke_type.data();
     case XBOX::microphone_need::communicator: return communicator_type.data();
@@ -104,7 +107,7 @@ void imgui_emusyne_app::update_microphone_notice() {
 #if EMUSYNE_HAS_CORE(xbox)
     const XBOX::core *xbox = fsys && fsys->sys && fsys->sys->kind == jsm::systems::XBOX
                                  ? static_cast<const XBOX::core *>(fsys->sys) : nullptr;
-    const u32 title = xbox ? running_title(*fsys) : 0;
+    const u32 title = xbox ? running_xbox_title(*fsys) : 0;
     if (xbox != n.for_machine || title != n.for_title) {
         n = {};
         n.for_machine = xbox;
@@ -121,7 +124,7 @@ void imgui_emusyne_app::update_microphone_notice() {
         // Once the game runs, with nothing else asking.
         if (benchmark_mode || replaying.load(std::memory_order_relaxed) || fsys->is_loading() ||
             fsys->run_state != FSS_play || fsys->machine->devices->power_state() != SPS_on || show_bios_warning ||
-            show_load_error || start_question_open() || console.in_menu())
+            show_load_error || start_question_open() || console.in_menu() || steel_battalion_notice.open)
             return;
         n.checked = true;
         // The disc's name as its certificate gives it (disc_title_serial: odd while it is written).
