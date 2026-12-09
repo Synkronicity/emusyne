@@ -39,6 +39,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <mutex>
 #include <unordered_map>
 #include <string>
 #include <string_view>
@@ -177,6 +178,12 @@ struct front {
     // Prototypes for calls into C: protos[n] takes n 64-bit integers and returns one.
     MIR_item_t protos[5]{};
     u32 dirty{}, written{}, head_dirty{};
+    // The FPRs as double variables (where the trace has FP: fp_vars), dirty and written as the GPRs;
+    // uses_fp once an FP instruction is emitted (the block's guard then G_FP: page).
+    MIR_reg_t fr[32]{};
+    u32 fdirty{}, fwritten{};
+    bool fp_vars{}, uses_fp{};
+    guard page = G_EVENT;
     u32 temps{};
     // The trace being compiled, as compile_pass keeps it.
     u32 seg{};
@@ -214,6 +221,36 @@ struct front {
         char name[16];
         std::snprintf(name, sizeof name, "t%u", temps++);
         return MIR_new_func_reg(ctx, fn, MIR_T_I64, name);
+    }
+    MIR_reg_t DT() {
+        char name[16];
+        std::snprintf(name, sizeof name, "d%u", temps++);
+        return MIR_new_func_reg(ctx, fn, MIR_T_D, name);
+    }
+    MIR_reg_t dop2(MIR_insn_code_t c, MIR_op_t b) {
+        const MIR_reg_t t = DT();
+        I2(c, R(t), b);
+        return t;
+    }
+    MIR_reg_t dop3(MIR_insn_code_t c, MIR_op_t b, MIR_op_t d) {
+        const MIR_reg_t t = DT();
+        I3(c, R(t), b, d);
+        return t;
+    }
+    // A double constant from its bits (mov + fmov): MIR keeps a double immediate as a data item in
+    // the module, which goes when the module is removed (the code is our copy; it would read it).
+    MIR_op_t KD(double v) { return R(dop2(MIR_I2DB, KU(std::bit_cast<u64>(v)))); }
+    MIR_reg_t op2f(MIR_insn_code_t c, MIR_op_t b) {
+        char name[16];
+        std::snprintf(name, sizeof name, "s%u", temps++);
+        const MIR_reg_t t = MIR_new_func_reg(ctx, fn, MIR_T_F, name);
+        I2(c, R(t), b);
+        return t;
+    }
+    void fwr(u32 r, MIR_op_t v) {
+        I2(MIR_DMOV, R(fr[r]), v);
+        fdirty |= 1u << r;
+        fwritten |= 1u << r;
     }
     void put(MIR_insn_t i) { MIR_append_insn(ctx, f, i); }
     void I2(MIR_insn_code_t c, MIR_op_t a, MIR_op_t b) { put(MIR_new_insn(ctx, c, a, b)); }
@@ -266,7 +303,8 @@ struct front {
     void write_back() {
         for (u32 r = 0; r < 32; ++r)
             if (dirty >> r & 1) st(MIR_T_I64, L.gpr + 8 * r, cpu, R(g[r]));
-
+        for (u32 r = 0; r < 32; ++r)
+            if (fdirty >> r & 1) I2(MIR_DMOV, M(MIR_T_D, L.fpr + 8 * r, cpu), R(fr[r]));
     }
     // Out to the run loop at the `ret` stub (x30 the loop's): the budget back to the run state first.
     void leave() {
@@ -409,9 +447,12 @@ struct front {
     static constexpr u64 AFTER = 1ull << 32;
     void keep_alive(u32 id) {
         std::vector<MIR_op_t> ops{KU(MIR_USE_CODE_MARKER), KU(id + AFTER)};
-        for (const u32 r : sites[id].order) ops.push_back(R(g[r]));
+        for (const u32 r : sites[id].order) ops.push_back(R(key_var(r)));
         put(MIR_new_insn_arr(ctx, MIR_USE, ops.size(), ops.data()));
     }
+    // A site's key: a GPR (0-31) or an FPR (FKEY + r, the site's vkey numbering).
+    static constexpr u32 FKEY = 128;
+    MIR_reg_t key_var(u32 k) const { return k >= FKEY ? fr[k - FKEY] : g[k]; }
     u32 site(u32 instruction) {
         const u32 id = static_cast<u32>(sites.size());
         planned_site s{static_cast<u16>(instruction), static_cast<u16>(seg), dirty, {}};
@@ -420,6 +461,8 @@ struct front {
         ops = {KU(MIR_USE_CODE_MARKER), KU(id)};
         for (u32 r = 0; r < 32; ++r)
             if (dirty >> r & 1) ops.push_back(R(g[r])), s.order.push_back(r);
+        for (u32 r = 0; r < 32; ++r)
+            if (fdirty >> r & 1) ops.push_back(R(fr[r])), s.order.push_back(FKEY + r);
         put(MIR_new_insn_arr(ctx, MIR_USE, ops.size(), ops.data()));
         sites.push_back(std::move(s));
         return id;
@@ -434,6 +477,13 @@ struct front {
     result emit_access(u32 op, const access_desc &k, u32 index);
     result emit_io(u32 op, u32 index);
     result emit_reservation(u32 op, std::string_view name, u32 index);
+    result emit_fp(u32 op, std::string_view name, u32 index);
+    // Rc=1 on an FP instruction: CR1 from FPSCR[FX FEX VX OX].
+    void fp_record(u32 op) {
+        if (!(op & 1)) return;
+        st(MIR_T_U8, L.crf + 1, cpu, R(op3(MIR_URSH, R(ld(MIR_T_U32, L.fpscr, cpu)), K(28))));
+        cmp[1].valid = false;
+    }
     // An address's window offset: 32-bit mode, the low word; 64-bit mode, the address below 4 GB,
     // above it the window's never-mapped upper half (its start: the access faults as one above 4 GB).
     MIR_reg_t window_offset(MIR_reg_t ea) {
@@ -563,7 +613,7 @@ void front::back_edge() {
         const u32 id = site(0);
         const MIR_label_t land = label();
         put(MIR_new_insn(ctx, MIR_FAULT_STORE, MIR_new_label_op(ctx, land),
-                         marked(M(MIR_T_I64, 4096 * (1 + G_EVENT) + 8, rs), id), R(zero)));
+                         marked(M(MIR_T_I64, 4096 * (1 + page) + 8, rs), id), R(zero)));
         keep_alive(id);
         const MIR_label_t go = label();
         jmp(go);
@@ -1160,13 +1210,252 @@ front::result front::emit(u32 op, u32 index) {
         }
         return result::done;
     }
+    // FP, under the block's G_FP guard (only where the host can arm guard pages, as the direct tier).
+    if (L.guards && fp_vars) return emit_fp(op, name, index);
+    return result::end_before;
+}
+
+// The floating-point instructions, the direct tier's semantics (ppc_jit.cpp emit_fp, after
+// ppc_fpu.cpp): no FPSCR status bits are computed in either tier; the host runs in FPSCR[RN]'s
+// mode (engine::enter). The FPRs are double variables; a single result is rounded to single and
+// back.
+front::result front::emit_fp(u32 op, std::string_view name, u32 index) {
+    const u32 ft = f_rd(op), fa = f_ra(op), fb = f_rb(op), fc = (op >> 6) & 31;
+    const u32 ra = f_ra(op), rb = f_rb(op);
+    const auto single_round = [&](MIR_reg_t d) { return dop2(MIR_F2D, R(op2f(MIR_D2F, R(d)))); };
+    // mffs: the FPSCR into FRT's low word, its upper word 0.
+    if (name == "mffs") {
+        uses_fp = true;
+        fwr(ft, R(dop2(MIR_I2DB, R(ld(MIR_T_U32, L.fpscr, cpu)))));
+        fp_record(op);
+        return result::done;
+    }
+    // mtfsf: FPSCR's fields FLM selects from FRB's low word, then VX and FEX summarised. An enable
+    // set: out before it, for the interpreter. RN or NI changed: on past it to the loop (exit_mode),
+    // whose next chain takes the context the new modes want.
+    if (name == "mtfsf") {
+        if (!L.exit_mode || ((op >> 25) & 1) || ((op >> 16) & 1)) return result::end_before;
+        const u32 flm = (op >> 17) & 0xff;
+        u32 mask = 0;
+        for (u32 i = 0; i < 8; ++i)
+            if ((flm >> (7 - i)) & 1) mask |= 0xfu << (4 * (7 - i));
+        uses_fp = true;
+        constexpr u32 VX = 1u << 29, FEX = 1u << 30, VX_ALL = 0x01f80700u, ENABLES = 0xf8u;
+        const MIR_reg_t old = ld(MIR_T_U32, L.fpscr, cpu);
+        const MIR_reg_t low = zext32(R(op2(MIR_D2IB, R(fr[fb]))));
+        MIR_reg_t v = op3(MIR_OR, R(op3(MIR_AND, R(old), KU(~mask & 0xffffffffu))), R(op3(MIR_AND, R(low), KU(mask))));
+        v = op3(MIR_AND, R(v), KU(~(VX | FEX) & 0xffffffffu));
+        v = op3(MIR_OR, R(v), R(op3(MIR_LSH, R(op3(MIR_NE, R(op3(MIR_AND, R(v), KU(VX_ALL))), K(0))), K(29))));
+        const MIR_reg_t over = op3(MIR_AND, R(op3(MIR_URSH, R(v), K(22))), R(v));
+        v = op3(MIR_OR, R(v), R(op3(MIR_LSH, R(op3(MIR_NE, R(op3(MIR_AND, R(over), KU(ENABLES))), K(0))), K(30))));
+        const MIR_label_t plain = label();
+        br3(MIR_BEQ, plain, R(op3(MIR_AND, R(v), KU(ENABLES))), K(0));
+        write_back();
+        refund(index);
+        leave_with(L.exit_interp, cia);
+        bind(plain);
+        st(MIR_T_U32, L.fpscr, cpu, R(v));
+        fp_record(op);
+        const MIR_label_t same = label();
+        br3(MIR_BEQ, same, R(op3(MIR_AND, R(op3(MIR_XOR, R(old), R(v))), K(7))), K(0));
+        write_back();
+        refund(index + 1);
+        leave_with(L.exit_mode, sf ? cia + 4 : ((cia + 4) & 0xffffffffull));
+        bind(same);
+        return result::done;
+    }
+    // Loads and stores: single (converted as the host converts) or double (the bits as they are).
+    const bool lf = name.starts_with("lf"), stf = name.starts_with("stf");
+    if ((lf || stf) && name != "stfiwx") {
+        const std::string_view rest = name.substr(lf ? 2 : 3); // s|d, then u, x, ux
+        if (rest.empty() || (rest[0] != 's' && rest[0] != 'd')) return result::end_before;
+        const bool single = rest[0] == 's', update = rest.find('u') != std::string_view::npos,
+                   indexed = rest.find('x') != std::string_view::npos;
+        uses_fp = true;
+        const bool zero = !update && ra == 0;
+        MIR_reg_t ea;
+        if (indexed) ea = zero ? op2(MIR_MOV, R(g[rb])) : op3(MIR_ADD, R(g[ra]), R(g[rb]));
+        else ea = zero ? op2(MIR_MOV, K(f_simm(op))) : op3(MIR_ADD, R(g[ra]), K(f_simm(op)));
+        const MIR_reg_t off = window_offset(ea);
+        const MIR_type_t type = single ? MIR_T_U32 : MIR_T_I64;
+        if (stf) {
+            // The value made before the site (see site()).
+            const MIR_reg_t bits = single ? op2(MIR_F2IB, R(op2f(MIR_D2F, R(fr[ft])))) : op2(MIR_D2IB, R(fr[ft]));
+            const MIR_reg_t v = op2(single ? MIR_BSWAP32 : MIR_BSWAP64, R(bits));
+            const u32 id = site(index);
+            I2(MIR_MOV, marked(MIR_new_mem_op(ctx, type, 0, win, off, 1), id), R(v));
+            keep_alive(id);
+        } else {
+            const u32 id = site(index);
+            const MIR_reg_t raw = op2(MIR_MOV, marked(MIR_new_mem_op(ctx, type, 0, win, off, 1), id));
+            keep_alive(id);
+            const MIR_reg_t bits = op2(single ? MIR_BSWAP32 : MIR_BSWAP64, R(raw));
+            fwr(ft, single ? R(dop2(MIR_F2D, R(op2f(MIR_I2FB, R(bits))))) : R(dop2(MIR_I2DB, R(bits))));
+        }
+        if (update) wr(ra, R(ea));
+        return result::done;
+    }
+    // stfiwx: FRS's low word, as it is, at (rA|0) + rB.
+    if (name == "stfiwx") {
+        uses_fp = true;
+        const MIR_reg_t ea = ra == 0 ? op2(MIR_MOV, R(g[rb])) : op3(MIR_ADD, R(g[ra]), R(g[rb]));
+        const MIR_reg_t off = window_offset(ea);
+        const MIR_reg_t v = op2(MIR_BSWAP32, R(op2(MIR_D2IB, R(fr[ft]))));
+        const u32 id = site(index);
+        I2(MIR_MOV, marked(MIR_new_mem_op(ctx, MIR_T_U32, 0, win, off, 1), id), R(v));
+        keep_alive(id);
+        return result::done;
+    }
+    // Moves: the sign bit alone (on the bits: exact for NaNs too).
+    if (name == "fmr" || name == "fneg" || name == "fabs" || name == "fnabs") {
+        uses_fp = true;
+        constexpr u64 SIGN = 1ull << 63;
+        MIR_reg_t x = op2(MIR_D2IB, R(fr[fb]));
+        if (name == "fneg") x = op3(MIR_XOR, R(x), KU(SIGN));
+        else if (name == "fabs") x = op3(MIR_AND, R(x), KU(~SIGN));
+        else if (name == "fnabs") x = op3(MIR_OR, R(x), KU(SIGN));
+        fwr(ft, R(dop2(MIR_I2DB, R(x))));
+        fp_record(op);
+        return result::done;
+    }
+    // fsel: FRA >= 0 (a NaN is not; -0 is) picks FRC, else FRB.
+    if (name == "fsel") {
+        uses_fp = true;
+        const MIR_reg_t res = dop2(MIR_DMOV, R(fr[fb]));
+        const MIR_label_t pick_c = label(), done = label();
+        br3(MIR_DBGE, pick_c, R(fr[fa]), KD(0.0));
+        jmp(done);
+        bind(pick_c);
+        I2(MIR_DMOV, R(res), R(fr[fc]));
+        bind(done);
+        fwr(ft, R(res));
+        fp_record(op);
+        return result::done;
+    }
+    // Arithmetic: the host's double result, a single one rounded to single after, a negative
+    // multiply-add's rounded result negated unless a NaN.
+    {
+        enum kind { none, ADD, SUB, MUL, DIV, SQRT, MADD, MSUB, RES, RSQRTE };
+        struct row { std::string_view name; kind k; bool single, negate; };
+        static constexpr row rows[] = {
+            {"fadd", ADD, false, false}, {"fadds", ADD, true, false}, {"fsub", SUB, false, false}, {"fsubs", SUB, true, false},
+            {"fmul", MUL, false, false}, {"fmuls", MUL, true, false}, {"fdiv", DIV, false, false}, {"fdivs", DIV, true, false},
+            {"fsqrt", SQRT, false, false}, {"fsqrts", SQRT, true, false}, {"fres", RES, true, false},
+            {"frsqrte", RSQRTE, false, false}, {"fmadd", MADD, false, false}, {"fmadds", MADD, true, false},
+            {"fmsub", MSUB, false, false}, {"fmsubs", MSUB, true, false}, {"fnmadd", MADD, false, true},
+            {"fnmadds", MADD, true, true}, {"fnmsub", MSUB, false, true}, {"fnmsubs", MSUB, true, true},
+        };
+        // The decoder's names carry no '.' (Rc is the op's bit 0).
+        const row *r = nullptr;
+        for (const row &x : rows)
+            if (x.name == name) r = &x;
+        if (r) {
+            uses_fp = true;
+            const MIR_op_t a = R(fr[fa]), b = R(fr[fb]), c = R(fr[fc]);
+            MIR_reg_t v;
+            switch (r->k) {
+                case ADD: v = dop3(MIR_DADD, a, b); break;
+                case SUB: v = dop3(MIR_DSUB, a, b); break;
+                case MUL: v = dop3(MIR_DMUL, a, c); break;
+                case DIV: v = dop3(MIR_DDIV, a, b); break;
+                case SQRT: v = dop2(MIR_DSQRT, b); break;
+                case MADD: v = DT(), put(MIR_new_insn(ctx, MIR_DFMA, R(v), a, c, b)); break;  // a * c + b
+                case MSUB: v = DT(), put(MIR_new_insn(ctx, MIR_DFNMS, R(v), a, c, b)); break; // a * c - b
+                case RES: v = dop3(MIR_DDIV, KD(1.0), b); break;
+                case RSQRTE: v = dop3(MIR_DDIV, KD(1.0), R(dop2(MIR_DSQRT, b))); break;
+                default: return result::end_before;
+            }
+            if (r->single) v = single_round(v);
+            if (r->negate) {
+                const MIR_label_t nan = label();
+                br3(MIR_DBNE, nan, R(v), R(v));
+                I2(MIR_DNEG, R(v), R(v));
+                bind(nan);
+            }
+            fwr(ft, R(v));
+            fp_record(op);
+            return result::done;
+        }
+    }
+    if (name == "frsp") {
+        uses_fp = true;
+        fwr(ft, R(single_round(fr[fb])));
+        fp_record(op);
+        return result::done;
+    }
+    if (name == "fcfid") {
+        uses_fp = true;
+        fwr(ft, R(dop2(MIR_I2D, R(op2(MIR_D2IB, R(fr[fb]))))));
+        fp_record(op);
+        return result::done;
+    }
+    // To integer: saturating, a NaN 0x80000000 (word, nothing above) or the sign bit (doubleword);
+    // a word result's upper word its sign extension. fctiw/fctid round in FPSCR[RN]'s mode (the
+    // host's in the chain), the z forms toward zero.
+    if (name == "fctiw" || name == "fctiwz" || name == "fctid" || name == "fctidz") {
+        uses_fp = true;
+        const bool word = name[4] == 'w', zero = name.back() == 'z';
+        const MIR_reg_t v = zero ? fr[fb] : dop2(MIR_DRINTI, R(fr[fb]));
+        const MIR_reg_t x = op2(MIR_D2I, R(v)); // fcvtzs: saturating, a NaN 0
+        if (word) {
+            const MIR_label_t low_ok = label(), high_ok = label();
+            br3(MIR_BGE, low_ok, R(x), K(INT32_MIN));
+            I2(MIR_MOV, R(x), K(INT32_MIN));
+            bind(low_ok);
+            br3(MIR_BLE, high_ok, R(x), K(INT32_MAX));
+            I2(MIR_MOV, R(x), K(INT32_MAX));
+            bind(high_ok);
+        }
+        const MIR_label_t number = label();
+        br3(MIR_DBEQ, number, R(v), R(v));
+        I2(MIR_MOV, R(x), KU(word ? 0x80000000ull : 0x8000000000000000ull));
+        bind(number);
+        fwr(ft, R(dop2(MIR_I2DB, R(x))));
+        fp_record(op);
+        return result::done;
+    }
+    // Compares: CR field BF and FPSCR[FPCC] (8 less, 4 greater, 2 equal, 1 unordered).
+    if (name == "fcmpu" || name == "fcmpo") {
+        uses_fp = true;
+        const u32 field = (op >> 23) & 7;
+        const MIR_op_t a = R(fr[fa]), b = R(fr[fb]);
+        const MIR_reg_t lt = op3(MIR_DLT, a, b), gt = op3(MIR_DGT, a, b), eq = op3(MIR_DEQ, a, b);
+        const MIR_reg_t ordered = op3(MIR_OR, R(op3(MIR_OR, R(lt), R(gt))), R(eq));
+        MIR_reg_t v = op3(MIR_OR, R(op3(MIR_LSH, R(lt), K(3))), R(op3(MIR_LSH, R(gt), K(2))));
+        v = op3(MIR_OR, R(v), R(op3(MIR_LSH, R(eq), K(1))));
+        v = op3(MIR_OR, R(v), R(op3(MIR_XOR, R(ordered), K(1))));
+        st(MIR_T_U8, L.crf + field, cpu, R(v));
+        cmp[field].valid = false;
+        const MIR_reg_t fpscr = op3(MIR_AND, R(ld(MIR_T_U32, L.fpscr, cpu)), KU(~0xf000u & 0xffffffffu));
+        st(MIR_T_U32, L.fpscr, cpu, R(op3(MIR_OR, R(fpscr), R(op3(MIR_LSH, R(v), K(12))))));
+        return result::done;
+    }
     return result::end_before;
 }
 
 // The declines' tallies, printed at exit with XBOX360_JIT_MIR_REPORT=1.
 struct tallies {
     std::atomic<u64> made{}, refused{}, framed{}, recipe{}, moved{}, empty{}, ns{};
+    // Where compiles stopped (the instruction MIR had no emitter for), by name: the parity work's
+    // list (compiles, not executions).
+    std::mutex ends_lock;
+    std::unordered_map<std::string, u64> ends;
+    void ended(u32 op) {
+        const op_entry *e = PPC::decode(op);
+        std::string key = e && e->name ? e->name : "(unknown)";
+        if (key == "mfspr" || key == "mtspr") key += ":" + std::to_string(((op >> 16) & 31) | (((op >> 11) & 31) << 5));
+        const std::lock_guard held(ends_lock);
+        ++ends[key];
+    }
     ~tallies() {
+        if (std::getenv("XBOX360_JIT_MIR_REPORT") && !ends.empty()) {
+            std::vector<std::pair<u64, std::string>> v;
+            for (const auto &[k, n] : ends) v.push_back({n, k});
+            std::sort(v.rbegin(), v.rend());
+            std::fprintf(stderr, "[ppc-mir] compiles stopped before:");
+            for (size_t i = 0; i < v.size() && i < 30; ++i) std::fprintf(stderr, " %s %llu", v[i].second.c_str(), static_cast<unsigned long long>(v[i].first));
+            std::fprintf(stderr, "\n");
+        }
         if (std::getenv("XBOX360_JIT_MIR_REPORT"))
             std::fprintf(stderr, "[ppc-mir] made %llu; declined: MIR refused %llu, a relocation %llu, a recipe %llu, a site's "
                                  "registers moved across its access %llu, nothing %llu\n",
@@ -1240,7 +1529,16 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
     // Two passes, as the direct tier's loops: a dry one for where native code ends, each segment's
     // count and the registers the loop writes; then the real one with them known.
     std::vector<u32> counts;
-    u32 loop_written = 0, ended_at = 0;
+    u32 loop_written = 0, loop_fwritten = 0, ended_at = 0;
+    // FP: its FPR variables only where the trace has an instruction FP's emitter might take; the
+    // block's guard G_FP where the dry pass emitted one (then guarded whatever the layout).
+    bool has_fp = false, fp_used = false;
+    for (const trace_segment &ts : t.segments)
+        for (const u32 w : ts.words)
+            if (const op_entry *e = PPC::decode(w); e && e->name) {
+                const std::string_view nm = e->name;
+                has_fp |= nm[0] == 'f' || nm.starts_with("lf") || nm.starts_with("stf") || nm == "mffs" || nm == "mtfsf";
+            }
     bool closed = false;
     std::unique_ptr<native_block> made;
     seen markers;
@@ -1269,7 +1567,8 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                 }
             }
             MIR_item_t f = MIR_new_func(ctx, name, 0, nullptr, 0);
-            front c(L, sf, free_layout, guarded, dry);
+            front c(L, sf, free_layout, guarded || fp_used, dry);
+            c.page = fp_used ? G_FP : G_EVENT;
             c.ctx = ctx, c.f = f, c.fn = f->u.func;
             std::copy(std::begin(protos), std::end(protos), std::begin(c.protos));
             c.counts = counts;
@@ -1328,10 +1627,19 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
             // The window (x21 arrives holding the CI's cell), the guest registers offered.
             c.I2(MIR_MOV, c.R(c.win), c.M(MIR_T_I64, L.rs_window, c.rs));
             for (u32 r = 0; r < 32; ++r) c.I2(MIR_MOV, c.R(c.g[r]), c.M(MIR_T_I64, L.gpr + 8 * r, c.cpu));
+            if (has_fp && L.guards) {
+                c.fp_vars = true;
+                for (u32 r = 0; r < 32; ++r) {
+                    char fname[8];
+                    std::snprintf(fname, sizeof fname, "f%u", r);
+                    c.fr[r] = MIR_new_func_reg(ctx, c.fn, MIR_T_D, fname);
+                    c.I2(MIR_DMOV, c.R(c.fr[r]), c.M(MIR_T_D, L.fpr + 8 * r, c.cpu));
+                }
+            }
             c.head = c.label();
             c.bind(c.head);
             c.trace_start = t.segments[0].ea;
-            if (t.loops) c.dirty = loop_written; // the head's: what the loop writes, written back on any exit
+            if (t.loops) c.dirty = loop_written, c.fdirty = loop_fwritten; // the head's: what the loop writes, written back on any exit
             std::vector<native_block::segment> segs;
             u32 n = 0;
             bool stopped = false;
@@ -1382,6 +1690,7 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                     const front::result r = io ? c.emit_io(ts.words[i], i) : c.emit(ts.words[i], i);
                     if (r == front::result::end_before) {
                         ended_at = ts.words[i];
+                        if (dry) g_tallies.ended(ended_at); // (every compile runs the dry pass)
                         stopped = true;
                         break;
                     }
@@ -1422,6 +1731,8 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                 counts.clear();
                 for (const auto &sg : segs) counts.push_back(sg.n);
                 loop_written = c.written;
+                loop_fwritten = c.fwritten;
+                fp_used = c.uses_fp;
                 continue;
             }
             // The real pass: generated, its sites from the markers, its code into the pool.
@@ -1442,8 +1753,8 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
             b.sf = sf;
             b.n = n;
             b.segments = std::move(segs);
-            b.page = G_EVENT;
-            b.guarded = guarded;
+            b.page = c.page;
+            b.guarded = guarded || fp_used;
             b.free_layout = free_layout;
             b.mir = true;
             b.links = std::move(c.links);
@@ -1453,7 +1764,7 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
             // (1 + G_EVENT)]). A link enters past the load, and past the guard where covered.
             std::vector<u32> words;
             if (!free_layout) words.push_back(0xF9400000u | (static_cast<u32>(L.rs_budget / 8) << 10) | (22u << 5) | 15u);
-            if (guarded) words.push_back(0xF9000000u | ((4096u * (1 + G_EVENT) / 8) << 10) | (22u << 5) | 31u);
+            if (guarded || fp_used) words.push_back(0xF9000000u | ((4096u * (1 + c.page) / 8) << 10) | (22u << 5) | 31u);
             const u32 prologue = static_cast<u32>(words.size() * 4);
             words.insert(words.end(), code, code + len / 4);
             // Each access (and back edge) occurrence: its recipe, the one of its id nearest before it.
@@ -1484,6 +1795,18 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                 for (size_t k = 0; k < ps.order.size(); ++k) {
                     const MIR_op_t &w = best->where[k];
                     const u32 r = ps.order[k];
+                    // An FPR: in a NEON register (V0 is MIR's hard register 32), through the site's
+                    // vector map; else (a frame slot, a constant) declined.
+                    if (r >= front::FKEY) {
+                        if (w.mode != MIR_OP_VAR || w.u.var < 32 || w.u.var >= 64 || s.vcount >= sizeof s.vkey) {
+                            MIR_remove_module(ctx, module);
+                            ++g_tallies.recipe;
+                            return nullptr;
+                        }
+                        s.vkey[s.vcount] = static_cast<u8>(r);
+                        s.vhost[s.vcount++] = static_cast<u8>(w.u.var - 32);
+                        continue;
+                    }
                     if (w.mode == MIR_OP_VAR && w.u.var < 31) s.host[r] = static_cast<u8>(w.u.var);
                     else if (w.mode == MIR_OP_INT || w.mode == MIR_OP_UINT) {
                         s.host[r] = site::CONSTANT;
