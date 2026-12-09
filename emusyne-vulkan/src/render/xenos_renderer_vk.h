@@ -63,6 +63,13 @@ struct xenos_renderer {
     void write_after(u32 at, u32 stored);
     // Where retire publishes the last resolve (render_command::serial) whose bytes are in RAM.
     std::atomic<u64> *retired_out{};
+    // XBOX360_RESOLVE_READBACK=0: a resolve kept on the GPU (render_command::gpu_memory) is not read
+    // back into RAM when its batch retires; its copy (memories) stays the newest bytes of its range,
+    // which draws and the display read, until release_kept puts every such range into RAM (the
+    // command processor's settle) and lets them go.
+    bool resolve_readback{true};
+    bool release_kept(std::string &error);
+    u64 kept_released{}, kept_bytes_released{};
 
 private:
     struct buffer {
@@ -320,6 +327,8 @@ private:
         buffer stencil;
         // A 64-bit target's: four half floats a pixel, converted into the destination's format.
         bool wide{};
+        // Kept on the GPU (resolve_readback off): nothing for RAM at retirement.
+        bool kept{};
         // ... from a 2:10:10:10 unsigned normalised target: its pixels the host's 10:10:10:2 words, 4 bytes, not halves.
         bool packed10{};
         // The GPU's encoding of the destination over the rectangle's macro tiles (from byte

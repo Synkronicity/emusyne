@@ -94,6 +94,8 @@ private:
     // Held while a job is numbered and queued: the CP's hand-overs and the scan-out's pictures come
     // from different threads, and the worker numbers jobs in the order they are queued.
     std::mutex submit_lock;
+    // XBOX360_RESOLVE_READBACK=0: resolves kept on the GPU, put into RAM at a settle.
+    bool keep_resolves{};
     // Words written once the batches before them are done, a job's worth: those that come one after
     // another with no batch between share the one job still waiting (a menu's ~10,000 a second had
     // each been a job, filling the queue behind a long batch and holding the command processor).

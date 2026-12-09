@@ -162,6 +162,13 @@ public:
     // a command that reads a pending resolve's bytes (other than a texture the renderer's picture
     // of it stands for). The fixed clock waits at every resolve, so its order stays exact.
     std::atomic<bool> async_resolves{false};
+    // XBOX360_RESOLVE_READBACK=0: a resolve kept on the GPU is not read back when it retires (the
+    // renderer's resolve_readback): its destination stays pending (its copy the newest bytes, which
+    // textures and the display read) until a settle puts every such range into RAM. Kept past
+    // XBOX360_KEEP_MB (256 by default) the next draw settles first.
+    bool keep_resolves{};
+    u64 keep_budget{};
+    bool keep_over_budget{};
 private:
     std::vector<pending_surface> pending;
     // Resolves counted (render_command::serial).

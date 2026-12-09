@@ -34,6 +34,7 @@ bool xenos_host_renderer::attach(X::core &core, void (*host_call)(int (*fn)(void
     }
     cp = &core;
     call_host = host_call;
+    keep_resolves = std::getenv("XBOX360_RESOLVE_READBACK") && std::getenv("XBOX360_RESOLVE_READBACK")[0] == '0';
     queued = 0;
     cp->renderer.context = this;
     cp->renderer.flush = &flush_hook;
@@ -396,6 +397,15 @@ bool xenos_host_renderer::settle_hook(void *context, u64 job, u8 *ram, u64 ram_s
                 return 0;
             }
             std::copy(st.bytes.begin(), st.bytes.end(), q.ram + st.address);
+        }
+        // Resolves kept on the GPU (XBOX360_RESOLVE_READBACK=0): a settle is RAM made whole, so
+        // every kept range goes into RAM now and is let go.
+        if (q.self->keep_resolves) {
+            std::string error;
+            if (!q.self->run_waited([](xenos_renderer &renderer, std::string &e) { return renderer.release_kept(e); }, error)) {
+                std::snprintf(q.error, sizeof q.error, "%s", error.c_str());
+                return 0;
+            }
         }
         q.ok = true;
         return 0;

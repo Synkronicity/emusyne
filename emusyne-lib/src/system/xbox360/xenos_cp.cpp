@@ -63,6 +63,9 @@ void core::reset() {
     textures = {};
     batch_resolves = false;
     resolve_trace = test_env("XBOX360_RESOLVE_TRACE") != nullptr;
+    keep_resolves = test_env("XBOX360_RESOLVE_READBACK") && test_env("XBOX360_RESOLVE_READBACK")[0] == '0';
+    keep_budget = u64{test_env("XBOX360_KEEP_MB") ? static_cast<u64>(std::strtoull(test_env("XBOX360_KEEP_MB"), nullptr, 10)) : 256} << 20;
+    keep_over_budget = false;
     draw_trace = resolve_trace && (test_env("XBOX360_RESOLVE_TRACE")[0] == '2' || test_env("XBOX360_RESOLVE_TRACE")[0] == '3');
     waiting = false;
     posted.store(false, std::memory_order_relaxed);
@@ -171,7 +174,9 @@ void core::print_wait_reasons(double seconds) {
 }
 
 bool core::settle_pending(const char *reason, char *why, size_t why_size) {
-    if (!jobs_unsettled) return true;
+    // (Resolves kept on the GPU wait in pending for a settle to put them into RAM.)
+    if (!jobs_unsettled && !(keep_resolves && !pending.empty())) return true;
+    keep_over_budget = false;
     deferred_writes.clear();
     deferred_overflow = false;
     // The resolves still being recorded go first.
@@ -1140,9 +1145,11 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     // Pending resolves whose bytes the renderer has put in RAM since: pending no more.
     if (!pending.empty() && renderer.retired_serial) {
         const u64 retired = renderer.retired_serial(renderer.context);
-        std::erase_if(pending, [&](const pending_surface &p) { return p.serial && p.serial <= retired; });
+        // (One kept on the GPU stays: its bytes are not in RAM.)
+        std::erase_if(pending, [&](const pending_surface &p) { return p.serial && p.serial <= retired && !(keep_resolves && p.gpu); });
         retired_seen = std::max(retired_seen, retired);
     }
+    if (keep_over_budget && !settle_pending("resolves kept on the GPU past their budget", why, why_size)) return stopping();
     if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded, why,
                  why_size, pending, &textures))
         return stopping();
@@ -1345,6 +1352,12 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                 p.end = std::max(p.end, same->end);
                 p.picture = false;
                 *same = p;
+            }
+            if (keep_resolves && !keep_over_budget) {
+                u64 kept = 0;
+                for (const auto &q : pending)
+                    if (q.gpu) kept += q.end - q.begin;
+                keep_over_budget = kept > keep_budget;
             }
         }
         return true;
