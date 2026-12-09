@@ -1228,6 +1228,9 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
     std::set<u64> reinterpreted, from_depth;
     // Sources whose bits go into this target in another encoding: colour_recode's code.
     std::map<u64, u32> recoded;
+    // XBOX360_SYNC_TILES=1: each sync's tiles by source, copied and not carried over.
+    static const bool tiles_log = std::getenv("XBOX360_SYNC_TILES") != nullptr;
+    std::map<u64, std::pair<u32, u32>> tile_counts;
     const VkImageAspectFlags aspect = t.depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
     for (u32 ty = static_cast<u32>(y0) / th; ty * th < static_cast<u32>(y1); ++ty)
         for (u32 tx = static_cast<u32>(x0) / tw; tx * tw < static_cast<u32>(x1) && tx < per_row; ++tx) {
@@ -1259,6 +1262,7 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
             if (!depth_bits && !recode && (u.depth != t.depth || u.img.format != t.img.format || wide_target(u.depth, u.format) != wide_target(t.depth, t.format) ||
                                 (u.samples != t.samples && !vk->sample_rate_shading))) {
                 report_unmodelled("xenos renderer", "EDRAM tiles a target of another kind, host format or bit width wrote last: not carried over (no reinterpretation of the bits modelled)");
+                if (tiles_log) ++tile_counts[from].second;
                 // XBOX360_SYNC_LOG: each pair of targets once, with the cause.
                 static const bool log = std::getenv("XBOX360_SYNC_LOG") != nullptr;
                 static std::set<std::pair<u64, u64>> logged;
@@ -1301,6 +1305,7 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
                 r.extent = {wx / dsx, wy / dsy, 1};
                 if (!r.extent.width || !r.extent.height) continue;
             }
+            if (tiles_log) ++tile_counts[from].first;
             // Joined to the region before where both continue it along a row (the source's place
             // less the destination's the same).
             auto &list = copies[from];
@@ -1316,6 +1321,16 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
                 }
             }
             list.push_back(r);
+        }
+    if (tiles_log)
+        for (const auto &[from, n] : tile_counts) {
+            const auto found = targets.find(from);
+            const target *u = found != targets.end() ? &found->second : nullptr;
+            std::fprintf(stderr, "[edram tiles] batch %llu cause %u: into %s fmt %u base %u pitch %u msaa %u rect %d,%d-%d,%d from %s fmt %u base %u pitch %u msaa %u: "
+                                 "%u copied%s, %u not carried over\n",
+                         static_cast<unsigned long long>(batch_number), sync_cause, t.depth ? "depth" : "colour", t.format, t.base, t.pitch, t.msaa, x0, y0, x1, y1,
+                         u && u->depth ? "depth" : "colour", u ? u->format : 0, u ? u->base : 0, u ? u->pitch : 0, u ? u->msaa : 0, n.first,
+                         recoded.count(from) ? " (recoded)" : "", n.second);
         }
     t.synced_at = edram_generation;
     t.synced_x0 = x0, t.synced_y0 = y0, t.synced_x1 = x1, t.synced_y1 = y1;
