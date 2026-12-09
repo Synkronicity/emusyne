@@ -2247,6 +2247,23 @@ static std::string game_input_section(const char* core_key, const char* game_id,
     return std::string("input_game.") + core_key + "." + game_id + ".p" + std::to_string(player);
 }
 
+void AppSettings::move_game_settings(const char *core_key, const char *from, const char *to)
+{
+    if (!core_key || !from || !to || !from[0] || !to[0] || !std::strcmp(from, to)) return;
+    std::vector<std::pair<std::string, std::string>> moves{{game_video_section(core_key, from),
+                                                            game_video_section(core_key, to)}};
+    for (int player = 1; player <= 4; ++player)
+        moves.emplace_back(game_input_section(core_key, from, player), game_input_section(core_key, to, player));
+    bool moved = false;
+    for (const auto &[old_section, new_section] : moves) {
+        if (!m_ini.has(old_section) || m_ini.has(new_section)) continue;
+        m_ini[new_section] = m_ini.get(old_section);
+        m_ini.remove(old_section);
+        moved = true;
+    }
+    if (moved) save();
+}
+
 bool AppSettings::get_game_input_invert_y(const char* core_key, const char* game_id, int player) const
 {
     std::string sec = game_input_section(core_key, game_id, player);

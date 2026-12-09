@@ -313,7 +313,11 @@ public:
     multi_file_set ROMs;
     multi_file_set BIOSes;
     std::string launch_path{};
+    // The running game's settings id: a hash of its port_layout_key (the Xbox disc's title id, else the game
+    // file's name), so moving the library keeps a game's settings. Empty with no game.
     [[nodiscard]] std::string game_settings_id() const;
+    // The id before 12-09 (a hash of the game file's full path), to carry its settings over.
+    [[nodiscard]] std::string legacy_game_settings_id() const;
     [[nodiscard]] std::string xbox_disc() const;
     std::vector<WVIEW> waveform_views;
     std::vector<W2VIEW> waveform2_views;
@@ -614,7 +618,7 @@ public:
     std::string peripheral_profile_game_id() const;
     // The game whose port layout this is (AppSettings::get_game_port_layout), set when the layout is applied
     // (apply_core_options): an Xbox disc's title id ("xbox.title:4d530004"), else the game's media identity
-    // (game_settings_id: its disc or ROM path); empty with no game (a BIOS). Never the machine bundle's id.
+    // (its file's name, a multi-file image's folder); empty with no game (a BIOS). Never the machine bundle's id.
     std::string port_layout_key;
     [[nodiscard]] std::string compute_port_layout_key() const;
     // The machine's own layout before a saved machine's peripherals were restored: a game with no layout and no

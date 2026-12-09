@@ -71,7 +71,22 @@ static std::string xbox_disc_path(const jsm_system *sys, const machine_instance 
     return {};
 }
 
+static std::string hash16(std::string_view identity)
+{
+    u64 hash = 1469598103934665603ull;
+    for (u8 c : identity) { hash ^= c; hash *= 1099511628211ull; }
+    char out[17];
+    snprintf(out, sizeof(out), "%016llx", static_cast<unsigned long long>(hash));
+    return out;
+}
+
 std::string full_system::game_settings_id() const
+{
+    const std::string key = port_layout_key.empty() ? compute_port_layout_key() : port_layout_key;
+    return key.empty() ? std::string() : hash16(key);
+}
+
+std::string full_system::legacy_game_settings_id() const
 {
     const std::string disc = xbox_disc_path(sys, machine.get(), construction_request);
     std::error_code ec;
@@ -90,11 +105,7 @@ std::string full_system::game_settings_id() const
     std::transform(identity.begin(), identity.end(), identity.begin(),
                    [](u8 c) { return static_cast<char>(std::tolower(c)); });
 #endif
-    u64 hash = 1469598103934665603ull;
-    for (u8 c : identity) { hash ^= c; hash *= 1099511628211ull; }
-    char out[17];
-    snprintf(out, sizeof(out), "%016llx", static_cast<unsigned long long>(hash));
-    return out;
+    return hash16(identity);
 }
 
 #if defined(__clang__)
@@ -2422,6 +2433,8 @@ void full_system::apply_core_options(AppSettings &settings, const char *core_key
     // peripherals: a light gun from one game must not ride into the next).
     peripheral_profile profile;
     port_layout_key = compute_port_layout_key();
+    if (!port_layout_key.empty())
+        settings.move_game_settings(core_key, legacy_game_settings_id().c_str(), game_settings_id().c_str());
     const std::string game_id = peripheral_profile_game_id();
     bool have_layout = false;
     if (settings.has_game_peripheral_profile_selection(sys->kind, game_id))

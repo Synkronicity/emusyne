@@ -331,6 +331,9 @@ public:
     void set_game_video_option(const char* core_key, const char* game_id, const char* key, int value);
     // Back to the core's own (the game follows it again).
     void clear_game_video_option(const char* core_key, const char* game_id, const char* key);
+    // Moves a game's settings ([video_game.{core}.{from}], [input_game.{core}.{from}.p{N}]) to a new id, where
+    // the new id has none yet.
+    void move_game_settings(const char *core_key, const char *from, const char *to);
     // Per-game, per-controller stick options. game_id is the stable identifier supplied by full_system.
     // INI: [input_game.{core}.{game_id}.p{N}]
     bool get_game_input_invert_y(const char* core_key, const char* game_id, int player) const;
