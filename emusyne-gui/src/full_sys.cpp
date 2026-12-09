@@ -2380,6 +2380,8 @@ void full_system::apply_core_options(AppSettings &settings, const char *core_key
             std::fprintf(stderr, "\nPeripheral profile rejected: %s\n", profile_error.message.c_str());
         }
     }
+    // A pad already connected gets a controller on its empty port before the game first looks at its ports.
+    plug_connected_pads(*this, settings, core_key);
 
     // Sync save/SRAM directory preferences
     restore_persistent_stores_from_state = settings.effective_restore_persistent_stores_from_state(core_key);

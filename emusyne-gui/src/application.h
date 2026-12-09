@@ -87,6 +87,11 @@ void set_xbox_frame_limit_setting(AppSettings &settings, const std::string &game
 int xbox_display_frame_limit(double machine_fps);
 // The vblanks a frame a game is held to under its setting (XBOX::core::frame_limit; 0 not held).
 int xbox_frame_limit_vblanks(AppSettings &settings, const std::string &game_id, double machine_fps);
+// Each connected host pad's port (resolve_pad_ports) that is empty on `fsys`'s machine gets the system's standard
+// controller, over what the peripheral profile left empty; nothing there is replaced. Not saved in the profile: it
+// follows the pads each run. Called when the profile is applied (full_system::apply_core_options).
+void plug_connected_pads(full_system &fsys, const AppSettings &settings, const char *core_key);
+
 struct imgui_emusyne_app {
     void render_source_list_view(bool update_dasm_scroll);
     managed_windows windows{};

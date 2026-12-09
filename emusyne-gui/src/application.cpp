@@ -763,17 +763,45 @@ int imgui_emusyne_app::pad_port(const char *core_key, int pad_index) const {
 }
 
 // The running machine's port `port` gets the system's standard controller when nothing is plugged in there.
-static void plug_standard_controller(imgui_emusyne_app &app, const char *core_key, int port) {
-    full_system *fsys = app.fsys;
-    if (port < 1 || !fsys || !fsys->sys || !fsys->machine || !fsys->machine->devices) return;
+// The empty port `port` of the running machine, where the system's standard controller can plug in: null if the
+// machine isn't that system's or the port holds something.
+static const controller_port *empty_controller_port(const std::vector<controller_port> &ports, int port) {
+    for (const controller_port &candidate : ports)
+        if (candidate.number == port)
+            return !candidate.occupant && !candidate.built_in && candidate.standard && candidate.parent ? &candidate
+                                                                                                         : nullptr;
+    return nullptr;
+}
+
+static std::vector<controller_port> running_controller_ports(const full_system *fsys, const char *core_key) {
+    if (!core_key || !fsys || !fsys->sys || !fsys->machine || !fsys->machine->devices) return {};
     const char *running = AppSettings::sys_to_core_key(fsys->sys->kind);
-    if (!running || std::strcmp(running, core_key) != 0) return;
-    for (const controller_port &candidate :
-         controller_ports(core_key, fsys->machine->devices.get(), fsys->machine->root_device_id)) {
-        if (candidate.number != port) continue;
-        if (!candidate.occupant && !candidate.built_in && candidate.standard && candidate.parent)
-            app.change_port_device(candidate.parent, candidate.port_id, candidate.standard->id.value);
-        break;
+    if (!running || std::strcmp(running, core_key) != 0) return {};
+    return controller_ports(core_key, fsys->machine->devices.get(), fsys->machine->root_device_id);
+}
+
+// The running machine's port `port` gets the system's standard controller when nothing is plugged in there. A
+// user's assignment keeps it in the peripheral profile (save_profile); a connected pad's plug follows the pads
+// each run and is not saved.
+static void plug_standard_controller(imgui_emusyne_app &app, const char *core_key, int port, bool save_profile) {
+    if (port < 1) return;
+    const std::vector<controller_port> ports = running_controller_ports(app.fsys, core_key);
+    const controller_port *empty = empty_controller_port(ports, port);
+    if (!empty) return;
+    if (save_profile) {
+        app.change_port_device(empty->parent, empty->port_id, empty->standard->id.value);
+    } else {
+        EmuThread::Guard guard(app.emu_thread);
+        app.apply_port_device_type(empty->parent, empty->port_id, empty->standard->id.value);
+    }
+}
+
+void plug_connected_pads(full_system &fsys, const AppSettings &settings, const char *core_key) {
+    for (const int port : resolve_pad_ports(settings, core_key, &fsys)) {
+        if (port < 1) continue;
+        const std::vector<controller_port> ports = running_controller_ports(&fsys, core_key);
+        if (const controller_port *empty = empty_controller_port(ports, port))
+            fsys.set_port_device_type(empty->parent, empty->port_id, empty->standard->id.value);
     }
 }
 
@@ -792,7 +820,7 @@ void imgui_emusyne_app::plug_new_pads() {
     }
     const std::vector<int> ports = pad_ports(core_key);
     for (int i = std::max(last_pads, 0); i < pads; ++i)
-        if (!settings.has_pad_player(core_key, i)) plug_standard_controller(*this, core_key, ports[i]);
+        if (!settings.has_pad_player(core_key, i)) plug_standard_controller(*this, core_key, ports[i], false);
     last_pads = pads;
 }
 
@@ -800,7 +828,7 @@ void imgui_emusyne_app::assign_input_port(const char *core_key, int pad_index, i
     if (!core_key || !core_key[0]) return;
     if (pad_index < 0) settings.set_kbd_player(core_key, port);
     else settings.set_pad_player(core_key, pad_index, port);
-    plug_standard_controller(*this, core_key, port);
+    plug_standard_controller(*this, core_key, port, true);
 }
 
 bool imgui_emusyne_app::apply_peripheral_profile(const peripheral_profile &profile) {
