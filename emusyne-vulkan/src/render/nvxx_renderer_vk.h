@@ -37,6 +37,11 @@
 struct vk_context;
 struct VmaAllocator_T;
 using VmaAllocator = VmaAllocator_T *;
+struct VmaPool_T;
+using VmaPool = VmaPool_T *;
+struct VmaAllocation_T;
+using VmaAllocation = VmaAllocation_T *;
+struct VmaAllocationCreateInfo;
 
 struct NVxx_renderer {
     NVxx_renderer();
@@ -184,6 +189,7 @@ struct NVxx_renderer {
 
     static constexpr u32 scale_one = scales::one, scale_most = scales::most;
     void set_render_scale(u32 sixths) { requested_sixths = std::clamp<u32>(sixths, scale_one, scale_most); }
+    void set_pool_targets(bool on);
     static constexpr u32 scaled(u32 samples, u32 sixths) { return scales::scaled(samples, sixths); }
     // IEEE arithmetic rather than Metal's fast math, which rounds the same arithmetic differently
     // in each pipeline it compiles.
@@ -224,6 +230,15 @@ private:
     NVxx::render_source source;
     vk_context *ctx{};
     VmaAllocator allocator{};
+    // With render scale Auto following the GPU's load, render targets come out of pooled blocks that are kept, so a
+    // scale change remakes them without a device allocation each.
+    std::unordered_map<u32, VmaPool> target_pools;
+    bool pool_targets{};
+    VmaPool target_pool(const VkImageCreateInfo &image);
+    // The pools keep the blocks they hold now, so the next scale change finds them (returns their bytes).
+    u64 hold_target_pools();
+    VkResult create_target_image(const VkImageCreateInfo &image, const VmaAllocationCreateInfo &allocation, VkImage &made,
+                                 VmaAllocation &memory);
     VkCommandPool command_pool{};
     bool initialized{};
 
@@ -885,7 +900,7 @@ private:
         }
     };
     depth_target *get_depth(const NVxx::graphics::surface_t &state, u32 width, u32 height);
-    bool make_depth_image(depth_target &depth);
+    bool make_depth_image(depth_target &depth, VkCommandBuffer into = VK_NULL_HANDLE);
     void destroy_depth(depth_target &depth);
     bool fits_device(VkExtent3D extent) const;
     bool make_color_image(gpu_surface &surface, u32 width, u32 height, u32 sixths);

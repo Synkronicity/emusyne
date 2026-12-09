@@ -134,6 +134,8 @@ struct console_ui {
     // The orders the home's systems and a games list are in: the most recently used first, then those never
     // used in alphabetical order; alphabetical; the favorites first, then the rest, each part as Last used.
     enum class sort_mode { last_used, alphabetical, favorites };
+    // A short line at the top right for a few seconds, over the game too.
+    void notify(std::string text) { show_toast(std::move(text)); toast_until += 3.0; }
 
 private:
     enum class screen { home, games, search_all, settings, audio_settings, other_settings, controllers, hotkeys, xbox_saves, systems, mapping_all,

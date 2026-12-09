@@ -1898,6 +1898,10 @@ VMA_CALL_PRE void VMA_CALL_POST vmaDestroyPool(
 Note that when using the pool from multiple threads, returned information may immediately
 become outdated.
 */
+/// Emusyne: the pool keeps at least this many blocks from now on (its empty blocks above it are freed as before).
+VMA_CALL_PRE void VMA_CALL_POST vmaSetPoolMinBlockCount(VmaAllocator VMA_NOT_NULL allocator, VmaPool VMA_NOT_NULL pool,
+                                                         size_t minBlockCount);
+
 VMA_CALL_PRE void VMA_CALL_POST vmaGetPoolStatistics(
     VmaAllocator VMA_NOT_NULL allocator,
     VmaPool VMA_NOT_NULL pool,
@@ -9854,7 +9858,7 @@ private:
     const VmaPool m_hParentPool;
     const uint32_t m_MemoryTypeIndex;
     const VkDeviceSize m_PreferredBlockSize;
-    const size_t m_MinBlockCount;
+    size_t m_MinBlockCount;
     const size_t m_MaxBlockCount;
     const VkDeviceSize m_BufferImageGranularity;
     const bool m_ExplicitBlockSize;
@@ -9877,6 +9881,9 @@ private:
     // Performs single step in sorting m_Blocks. They may not be fully sorted
     // after this call.
     void IncrementallySortBlocks();
+public:
+    void SetMinBlockCount(size_t count) { m_MinBlockCount = count; } // the caller owns the pool's use
+private:
     void SortByFreeSize();
 
     VkResult AllocatePage(
@@ -15663,6 +15670,13 @@ VMA_CALL_PRE void VMA_CALL_POST vmaDestroyPool(
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
     allocator->DestroyPool(pool);
+}
+
+VMA_CALL_PRE void VMA_CALL_POST vmaSetPoolMinBlockCount(VmaAllocator allocator, VmaPool pool, size_t minBlockCount)
+{
+    VMA_ASSERT(allocator && pool);
+    VMA_DEBUG_GLOBAL_MUTEX_LOCK
+    pool->m_BlockVector.SetMinBlockCount(minBlockCount);
 }
 
 VMA_CALL_PRE void VMA_CALL_POST vmaGetPoolStatistics(

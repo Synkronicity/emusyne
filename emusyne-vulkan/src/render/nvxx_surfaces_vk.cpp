@@ -3,11 +3,13 @@
 
 #ifdef JSM_VULKAN
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 #include "render/vk_context.h"
 #include "component/gpu/nvxx/texture/format.h"
 #include "vma/vk_mem_alloc.h"
+#include "helpers/render_census.h"
 
 NVxx_renderer::gpu_surface *NVxx_renderer::get_surface(
     const NVxx::graphics::surface_t &state) {
@@ -72,7 +74,56 @@ NVxx_renderer::depth_target *NVxx_renderer::get_depth(const NVxx::graphics::surf
     return make_depth_image(depth) ? &depth : nullptr;
 }
 
-bool NVxx_renderer::make_depth_image(depth_target &depth) {
+VmaPool NVxx_renderer::target_pool(const VkImageCreateInfo &image) {
+    if (!pool_targets) return VK_NULL_HANDLE;
+    VmaAllocationCreateInfo want{};
+    want.usage = VMA_MEMORY_USAGE_AUTO;
+    u32 type = 0;
+    if (vmaFindMemoryTypeIndexForImageInfo(allocator, &image, &want, &type) != VK_SUCCESS) return VK_NULL_HANDLE;
+    if (const auto it = target_pools.find(type); it != target_pools.end()) return it->second;
+    VmaPoolCreateInfo info{};
+    info.memoryTypeIndex = type;
+    info.blockSize = 64ull << 20;
+    info.minBlockCount = 1;
+    VmaPool pool{};
+    if (vmaCreatePool(allocator, &info, &pool) != VK_SUCCESS) pool = VK_NULL_HANDLE;
+    target_pools[type] = pool;
+    return pool;
+}
+
+void NVxx_renderer::set_pool_targets(bool on) {
+    if (on == pool_targets) return;
+    pool_targets = on;
+    if (on) return;
+    // The held blocks go as their images do.
+    for (auto &[type, pool] : target_pools)
+        if (pool) vmaSetPoolMinBlockCount(allocator, pool, 0);
+}
+
+u64 NVxx_renderer::hold_target_pools() {
+    u64 bytes = 0;
+    if (!pool_targets) return 0;
+    for (auto &[type, pool] : target_pools) {
+        if (!pool) continue;
+        VmaStatistics stats{};
+        vmaGetPoolStatistics(allocator, pool, &stats);
+        vmaSetPoolMinBlockCount(allocator, pool, stats.blockCount);
+        bytes += stats.blockBytes;
+    }
+    return bytes;
+}
+
+VkResult NVxx_renderer::create_target_image(const VkImageCreateInfo &image, const VmaAllocationCreateInfo &allocation,
+                                            VkImage &made, VmaAllocation &memory) {
+    if (VmaPool pool = target_pool(image)) {
+        VmaAllocationCreateInfo pooled = allocation;
+        pooled.pool = pool;
+        if (vmaCreateImage(allocator, &image, &pooled, &made, &memory, nullptr) == VK_SUCCESS) return VK_SUCCESS;
+    }
+    return vmaCreateImage(allocator, &image, &allocation, &made, &memory, nullptr);
+}
+
+bool NVxx_renderer::make_depth_image(depth_target &depth, VkCommandBuffer into) {
     depth.sixths = render_sixths;
     VmaAllocationCreateInfo allocation{};
     allocation.usage = VMA_MEMORY_USAGE_AUTO;
@@ -90,7 +141,7 @@ bool NVxx_renderer::make_depth_image(depth_target &depth) {
                   VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                   VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     VmaAllocation made{};
-    if (vmaCreateImage(allocator, &image, &allocation, &depth.image, &made, nullptr) != VK_SUCCESS) {
+    if (create_target_image(image, allocation, depth.image, made) != VK_SUCCESS) {
         depth.image = VK_NULL_HANDLE;
         return false;
     }
@@ -105,7 +156,7 @@ bool NVxx_renderer::make_depth_image(depth_target &depth) {
     if (stereo)
         depth.eyes_view = make_view(depth.image, image.format, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
                                     VK_IMAGE_VIEW_TYPE_2D_ARRAY, 2);
-    VkCommandBuffer initialize = begin_command();
+    VkCommandBuffer initialize = into ? into : begin_command();
     image_barrier(initialize, depth.image, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, depth.layout,
                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     const VkClearDepthStencilValue far_depth{1.f, 0};
@@ -113,7 +164,7 @@ bool NVxx_renderer::make_depth_image(depth_target &depth) {
         VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
     vkCmdClearDepthStencilImage(initialize, depth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                 &far_depth, 1, &depth_range);
-    submit_and_wait(initialize);
+    if (!into) submit_and_wait(initialize);
     return true;
 }
 
@@ -206,7 +257,7 @@ bool NVxx_renderer::make_color_image(gpu_surface &surface, u32 width, u32 height
                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (shader_blends()) image.usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
     VmaAllocation ca{};
-    if (vmaCreateImage(allocator, &image, &allocation, &surface.color, &ca, nullptr) != VK_SUCCESS) return false;
+    if (create_target_image(image, allocation, surface.color, ca) != VK_SUCCESS) return false;
     surface.color_allocation = ca;
     surface.color_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     surface.width = width;
@@ -1399,6 +1450,14 @@ void NVxx_renderer::render_scale_now() {
     if (!initialized) return;
     const u32 sixths = std::min(requested_sixths, fit_sixths);
     if (sixths == render_sixths) return;
+    struct census_time {
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ~census_time() {
+            jsm::render_census.scale_change_ns.store(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t0).count()), std::memory_order_relaxed);
+            jsm::render_census.scale_changes.fetch_add(1, std::memory_order_release);
+        }
+    } census;
     finish_render();
     render_sixths = sixths;
     std::vector<gpu_surface> old;
@@ -1436,10 +1495,12 @@ void NVxx_renderer::render_scale_now() {
         old.push_back(was);
     }
     submit_and_wait(command);
+    hold_target_pools();
     for (gpu_surface &was : old) destroy_surface(was);
     // Depth targets keep their depths and stencil too: a game may draw a buffer once and only read it after (Links
     // 2004 draws its shadow map at a hole's start and samples it all through the hole).
     std::vector<std::pair<depth_target, depth_target *>> carried;
+    VkCommandBuffer carry = begin_command();
     for (auto &[key, depth] : depth_targets) {
         if (!depth.image) continue;
         const depth_target was = depth;
@@ -1452,19 +1513,27 @@ void NVxx_renderer::render_scale_now() {
         depth.width = was.width;
         depth.height = was.height;
         depth.written = was.written;
-        if (!make_depth_image(depth)) {
+        if (!make_depth_image(depth, carry)) {
             depth = was;
             continue;
         }
         carried.emplace_back(was, &depth);
     }
-    if (carried.empty()) return;
+    // The clears land before the carries write the same images.
+    VkMemoryBarrier cleared{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    cleared.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    cleared.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    vkCmdPipelineBarrier(carry, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &cleared,
+                         0, nullptr, 0, nullptr);
+    if (carried.empty()) {
+        submit_and_wait(carry);
+        return;
+    }
     VkFormatProperties properties{};
     vkGetPhysicalDeviceFormatProperties(ctx->phys, VK_FORMAT_D32_SFLOAT_S8_UINT, &properties);
     constexpr VkFormatFeatureFlags blit_both = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
     const bool blits = (properties.optimalTilingFeatures & blit_both) == blit_both;
     std::vector<gpu_surface> words;
-    VkCommandBuffer carry = begin_command();
     for (auto &[was, depth] : carried) {
         const VkImageAspectFlags both = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
         const VkOffset3D from{static_cast<i32>(scaled(was.width, was.sixths)), static_cast<i32>(scaled(was.height, was.sixths)), 1};
@@ -1506,6 +1575,7 @@ void NVxx_renderer::render_scale_now() {
         new_words.drawn = was.written;
         colour_as_zeta(carry, *depth, new_words);
     }
+    hold_target_pools();
     submit_and_wait(carry);
     for (auto &[was, depth] : carried) {
         depth_target gone = was;

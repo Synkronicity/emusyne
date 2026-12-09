@@ -118,6 +118,7 @@ extern char **environ;
 #include "helpers/host_info.h"
 #include "perf_log.h"
 #include "console_log.h"
+#include "helpers/render_census.h"
 #include "helpers/test_env.h"
 
 #include "tinyfiledialogs.h"
@@ -2223,7 +2224,9 @@ void imgui_emusyne_app::follow_xbox_render_scale()
 #if defined(__linux__)
     constexpr bool auto_follows_load = false;
 #elif defined(_WIN32)
-    const bool auto_follows_load = !device || device->props.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    // EMUSYNE_AUTO_FOLLOWS_LOAD (testing): Auto steps with the load on an integrated GPU too.
+    static const bool forced_follow = test_env("EMUSYNE_AUTO_FOLLOWS_LOAD") != nullptr;
+    const bool auto_follows_load = forced_follow || !device || device->props.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
 #else
     constexpr bool auto_follows_load = true;
 #endif
@@ -2259,6 +2262,51 @@ void imgui_emusyne_app::follow_xbox_render_scale()
         counts.starts = xbox.gpu.scanout_starts;
         counts.overlay = xbox.gpu.pvideo.frames_shown;
         g_xbox_render_scale_shown = xbox_auto_scale.follow(counts, fits, frame_limit);
+    }
+    // Auto stepping with the GPU's load changes scale as the game plays: its targets come from kept, pooled memory.
+    xbox_host_renderer->pool_targets.store(!fixed && auto_follows_load, std::memory_order_relaxed);
+    // A scale change remakes every target at the new size, and the game waits for it. When a second one Auto made in
+    // this game takes over 100 ms, Auto is turned off for the game: its scale stays at the fixed step at or below
+    // Auto's. A change with the window's size (fits) is not Auto's.
+    {
+        static std::string game;
+        static u32 stalls = 0;
+        static u64 seen = 0;
+        static u32 fits_seen = 0;
+        const std::string &id = xbox_game_id(fsys);
+        const u64 changes = jsm::render_census.scale_changes.load(std::memory_order_acquire);
+        if (id != game) {
+            game = id;
+            stalls = 0;
+            seen = changes;
+            fits_seen = fits;
+        }
+        if (changes != seen) {
+            seen = changes;
+            const bool resized = fits != fits_seen;
+            fits_seen = fits;
+            const f64 ms = static_cast<f64>(jsm::render_census.scale_change_ns.load(std::memory_order_relaxed)) / 1e6;
+            // EMUSYNE_SCALE_STALL_MS (testing): the stall that counts, 100 ms otherwise.
+            static const f64 limit_ms = [] { const char *v = test_env("EMUSYNE_SCALE_STALL_MS"); return v ? std::atof(v) : 100.0; }();
+            if (!fixed && auto_follows_load && !id.empty() && !resized && ms > limit_ms && ++stalls == 2) {
+                i32 option = 1;
+                u32 sixths = 6;
+                for (const i32 value : {1, 109, 110, 2, 3, 4, 5, 6, 7, 8}) {
+                    const u32 step = XBOX::render_scale_option_sixths(value);
+                    if (step <= g_xbox_render_scale_shown && step >= sixths) {
+                        sixths = step;
+                        option = value;
+                    }
+                }
+                set_xbox_render_scale_setting(settings, id, option);
+                g_xbox_render_scale_shown = sixths;
+                char scale[16];
+                std::snprintf(scale, sizeof scale, "%.3gx", sixths / 6.0);
+                std::fprintf(stderr, "[xbox] render scale Auto turned off for this game: a scale change stalled it %.0f ms "
+                             "(the second over 100 ms); fixed at %s\n", ms, scale);
+                console.notify(std::string("Auto resolution caused stutter: turned off, now ") + scale);
+            }
+        }
     }
     const u32 samples = u32(std::clamp(mode_option_value(settings, jsm::systems::XBOX, "ssaa"), 1, 4));
     const u32 wanted = std::min(NVxx_renderer::scale_most, g_xbox_render_scale_shown * samples);
