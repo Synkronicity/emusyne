@@ -193,6 +193,7 @@ constexpr title_entry titles[] = {
     {0x545400a4, {.widescreen = true}}, // Grand Theft Auto: San Andreas
     {0x5454000f, {.widescreen = true}}, // Grand Theft Auto: Vice City
     {0x54540073, {.widescreen = true}}, // Grand Theft Auto: Vice City
+    {0x4d57000d, {.drive_timing = 2}}, // Gravity Games Bike: Street. Vert. Dirt.
     {0x4156004b, {.widescreen = true}}, // GUN
     {0x45410091, {.widescreen = true, .x87_follows_control_word = true}}, // Half-Life 2
     {0x4d530064, {.widescreen = true}}, // Halo 2
