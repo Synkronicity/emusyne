@@ -1,6 +1,6 @@
 #version 450
 // Variants by define: DEPTH (1 depth and stencil; 2 a depth source's bits into an 8:8:8:8 colour
-// target; 0 colour), MS (the destination multisampled: each sample its own invocation) and SOURCE_MS
+// target; 0 colour, 2:10:10:10's bits into the other encoding where offset.w says), MS (the destination multisampled: each sample its own invocation) and SOURCE_MS
 // (the source multisampled).
 #if DEPTH == 1
 #extension GL_ARB_shader_stencil_export : require
@@ -56,6 +56,32 @@ uint float24(float f) {
 }
 #endif
 
+#if DEPTH == 0
+// A 2:10:10:10 colour's red, green and blue as EDRAM holds them: 10 bits each, unsigned normalised
+// (encoding 1) or 7e3 (2: a 3-bit exponent biased by 3 over a 7-bit mantissa, [0, 32), 0 the
+// denormals, the mantissa times 2^-9). Both kinds of target keep half floats here, so a tile going
+// from one to the other is carried as its bits (offset.w: the source's encoding, the destination's
+// in bits 4-7); alpha's 2 bits are the same in both.
+uint to_7e3(float f) {
+    f = clamp(f, 0.0, 31.875);
+    const uint bits = floatBitsToUint(f);
+    const int e = int(bits >> 23) - 127;
+    if (e < -2) return uint(roundEven(f * 512.0));
+    const uint m = bits & 0x7fffffu;
+    // The mantissa to 7 bits, to nearest (ties to even); a carry goes into the exponent.
+    return min((uint(e + 3) << 7) + ((m + 0x7fffu + ((m >> 16) & 1u)) >> 16), 0x3ffu);
+}
+float from_7e3(uint v) {
+    const uint e = (v >> 7) & 7u, m = v & 0x7fu;
+    return e != 0u ? ldexp(1.0 + float(m) / 128.0, int(e) - 3) : float(m) / 512.0;
+}
+uint field_of(float c, int encoding) { return encoding == 1 ? uint(roundEven(clamp(c, 0.0, 1.0) * 1023.0)) : to_7e3(c); }
+float value_of(uint v, int encoding) { return encoding == 1 ? float(v) / 1023.0 : from_7e3(v); }
+vec4 recode(vec4 c, int from, int to) {
+    return vec4(value_of(field_of(c.r, from), to), value_of(field_of(c.g, from), to), value_of(field_of(c.b, from), to), c.a);
+}
+#endif
+
 void main() {
     const ivec2 source_scale = ivec2(offset.z & 15, (offset.z >> 4) & 15);
     const ivec2 dest_scale = ivec2((offset.z >> 8) & 15, (offset.z >> 12) & 15);
@@ -86,5 +112,6 @@ void main() {
     colour = vec4(uvec4(word >> 24, word >> 16, word >> 8, word) & 0xffu) / 255.0;
 #else
     colour = FETCH(source);
+    if (offset.w != 0) colour = recode(colour, offset.w & 15, (offset.w >> 4) & 15);
 #endif
 }

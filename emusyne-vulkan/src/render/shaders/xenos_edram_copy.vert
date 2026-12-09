@@ -8,7 +8,8 @@ struct region {
     // xy: the source's sample-space place less the destination's (EDRAM is 80x16 samples a tile: a
     // pixel 1x1 samples, 1x2 with 2x MSAA, 2x2 with 4x); z: the sample grids, the source's x and y
     // scale in bits 0-3 and 4-7, the destination's in 8-11 and 12-15; w: a depth source's format
-    // where its bits go into colour (RB_DEPTH_INFO bit 16: 1 the 20e4 float).
+    // where its bits go into colour (RB_DEPTH_INFO bit 16: 1 the 20e4 float), or for a colour
+    // source the 2:10:10:10 encodings its bits go between (xenos_renderer::colour_recode; 0 none).
     ivec4 offset;
 };
 layout(set = 0, binding = 2) readonly buffer Regions { region regions[]; };

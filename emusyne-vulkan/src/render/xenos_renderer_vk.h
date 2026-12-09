@@ -196,6 +196,8 @@ private:
     }
     // A colour target format's image format (the capture refused the rest).
     static VkFormat color_format(u32 format);
+    // edram_sync: a colour target's bits into another of the other 2:10:10:10 encoding (xenos_edram_copy.frag's code; 0 none).
+    static u32 colour_recode(const target &from, const target &to);
     // XBOX360_RESOLVE_DUMP: a traced resolve's picture written to that folder (the count numbers them).
     struct readback;
     void dump_resolve(const readback &r, const u32 *pixels);

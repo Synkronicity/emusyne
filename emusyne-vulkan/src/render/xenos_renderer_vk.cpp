@@ -894,6 +894,17 @@ bool xenos_renderer::blendable(VkFormat color) {
     return blend_support[color] = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0;
 }
 
+// A colour target's tiles into another's where the two keep the same host format but EDRAM's bits
+// mean other values in them: 2:10:10:10 unsigned normalised (format 2) and 7e3 (3, 0xC), both half
+// floats here. The code the copy's draw takes (xenos_edram_copy.frag): the source's encoding in bits
+// 0-3, the destination's in 4-7 (1 unsigned normalised, 2 7e3); 0 where the values carry over as they are.
+u32 xenos_renderer::colour_recode(const target &from, const target &to) {
+    if (from.depth || to.depth || from.img.format != to.img.format || from.samples != to.samples) return 0;
+    const auto encoding = [](u32 format) -> u32 { return format == 2 ? 1 : format == 3 || format == 0xc ? 2 : 0; };
+    const u32 a = encoding(from.format), b = encoding(to.format);
+    return a && b && a != b ? a | b << 4 : 0;
+}
+
 VkFormat xenos_renderer::color_format(u32 format) {
     // Xenia's ColorRenderTargetFormat numbering: 0 k_8_8_8_8, 0xE k_32_FLOAT; 3 k_2_10_10_10_FLOAT and 0xC (as 16:16:16:16)
     // (7e3), 2 k_2_10_10_10 (unsigned normalised), 5 k_16_16_16_16 (fixed point, -32 to 32) and 7
@@ -1210,6 +1221,8 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
     // The copies, by the target they come from; those from targets of another MSAA mode.
     std::map<u64, std::vector<VkImageCopy>> copies;
     std::set<u64> reinterpreted, from_depth;
+    // Sources whose bits go into this target in another encoding: colour_recode's code.
+    std::map<u64, u32> recoded;
     const VkImageAspectFlags aspect = t.depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
     for (u32 ty = static_cast<u32>(y0) / th; ty * th < static_cast<u32>(y1); ++ty)
         for (u32 tx = static_cast<u32>(x0) / tw; tx * tw < static_cast<u32>(x1) && tx < per_row; ++tx) {
@@ -1248,6 +1261,10 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
                                  t.depth ? "depth" : "colour", t.base, t.pitch, t.msaa, t.format, t.width, t.height);
                 continue;
             }
+            // Two 2:10:10:10 encodings kept alike as half floats (unsigned normalised, 7e3): their 10-bit
+            // fields carried over as bits, not values, by drawing (Dishonored's distortion writes its 7e3
+            // scene's bits back as 2:10:10:10 inside its particles' stencil, then draws on as 7e3).
+            if (const u32 code = colour_recode(u, t)) recoded[from] = code;
             const u32 utw = tile_width(u.msaa, wide_target(u.depth, u.format)), uth = tile_height(u.msaa), u_row = (u.pitch + utw - 1) / utw;
             const u32 uk = (k + EDRAM_TILES - u.base % EDRAM_TILES) % EDRAM_TILES;
             const u32 ux = uk % u_row * utw, uy = uk / u_row * uth, dx = tx * tw, dy = ty * th;
@@ -1446,7 +1463,8 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
                 w[4] = other_mode ? r.srcOffset.x : (r.srcOffset.x - r.dstOffset.x) * dsx;
                 w[5] = other_mode ? r.srcOffset.y : (r.srcOffset.y - r.dstOffset.y) * dsy;
                 w[6] = usx | usy << 4 | dsx << 8 | dsy << 12;
-                w[7] = static_cast<i32>(u.depth_format);
+                const auto code = recoded.find(from);
+                w[7] = static_cast<i32>(u.depth ? u.depth_format : code != recoded.end() ? code->second : 0);
                 bx0 = std::min(bx0, r.dstOffset.x);
                 by0 = std::min(by0, r.dstOffset.y);
                 bx1 = std::max(bx1, r.dstOffset.x + static_cast<i32>(r.extent.width));
@@ -1493,10 +1511,13 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
     // Copies from another MSAA mode can only be drawn: dropped (reported) where they cannot be.
     const bool can_draw = recording_pool && (t.depth ? vk->stencil_export : t.img.format != VK_FORMAT_R32_SFLOAT) &&
                           (vk->sample_rate_shading || (!t.msaa && reinterpreted.empty()));
-    if ((!reinterpreted.empty() || (!blits && total >= 8)) && can_draw && draw_copies()) {
+    if ((!reinterpreted.empty() || !recoded.empty() || (!blits && total >= 8)) && can_draw && draw_copies()) {
         phase(PHASE_OTHER);
         return;
     }
+    if (!recoded.empty())
+        report_unmodelled("xenos renderer", "EDRAM tiles a 2:10:10:10 target of the other encoding wrote last: carried over as values, not bits "
+                                            "(it can only be drawn here, and that could not be done)");
     for (const u64 from : reinterpreted) {
         report_unmodelled("xenos renderer", "EDRAM tiles a target of another MSAA mode wrote last: not carried over (it can only be drawn here, and that could not be done)");
         copies.erase(from);
