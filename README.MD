@@ -6,9 +6,7 @@ Emusyne is a rename of JSMooCh.
 If you're just here for an emulator to play on, check out Releases (coming soon). This file details some history and general compatibility and statuses.
 
 ## emusyne-lib/core progress
-All of the emulator cores share a common interface based around describing the phyiscal I/O needed.
-
-The emulators are not all the fastest. The emphasis has been on making them fast enough for me (on my AMD Ryzen PRO 4650U and later on my Macbook Air M4) while also being very accurate and easy to understand. With that said, many of them are not total slouches in speed either, it just wasn't the emphasis.
+The emulators cores are not all the fastest. The emphasis has been on making them fast enough for me (on my AMD Ryzen PRO 4650U and later on my Macbook Air M4) while also being very accurate and easy to understand. With that said, many of them are not total slouches in speed either, it just wasn't the emphasis.
 
 "Fast enough" depends on the core. On my MacBook Air M4, NDS runs at ~150-200FPS depending on the 3d scene. Sega Genesis around 270FPS, GBA around 700FPS. It's all tradeoffs made usually toward accuracy in the cores. Here's a core-by-core progress list with some screenshots.
 
@@ -172,7 +170,7 @@ The following projects were of great help to us in making Emusyne:
 
 ## Build status
 
-Build instructions for macOS, Windows and Linux: [Building Emusyne](https://codeberg.org/raddad772/emusyne/wiki/Building)
+Build instructions for macOS, Windows and Linux: [Building Emusyne](https://github.com/raddad772/emusyne/wiki/Building)
 
 ## History
 JSMooCh started as C ports of my JavaScript emulators from JSMoo. It has since then expanded into more emulators. It WAS not really meant for the public to use, despite having some fairly accurate and good cores, until the upcoming releases.
@@ -206,8 +204,6 @@ emusyne-gui is ugly and functional. Ish. There's two interfaces: The default "co
 It really does need a lot of work, though.
 
 It DOES have support for compiling with less or even only one core, to make single-system builds.
-
-
 
 ## A note on AI use
 https://raddad772.github.io/2026/09/28/stance_on_ai_and_emusyne.html

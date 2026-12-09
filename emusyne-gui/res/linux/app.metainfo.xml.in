@@ -30,9 +30,9 @@
     </p>
   </description>
   <launchable type="desktop-id">@EMUSYNE_APP_ID@.desktop</launchable>
-  <url type="homepage">https://codeberg.org/raddad772/emusyne</url>
-  <url type="vcs-browser">https://codeberg.org/raddad772/emusyne</url>
-  <url type="bugtracker">https://codeberg.org/raddad772/emusyne/issues</url>
+  <url type="homepage">https://github.com/raddad772/emusyne</url>
+  <url type="vcs-browser">https://github.com/raddad772/emusyne</url>
+  <url type="bugtracker">https://github.com/raddad772/emusyne/issues</url>
   <categories>
     <category>Game</category>
     <category>Emulator</category>
@@ -56,7 +56,7 @@
   <!-- TODO: screenshots, each an image at a public URL, for example:
   <screenshots>
     <screenshot type="default">
-      <image>https://codeberg.org/raddad772/emusyne/raw/branch/main/images/....png</image>
+      <image>https://raw.githubusercontent.com/raddad772/emusyne/main/images/....png</image>
       <caption>...</caption>
     </screenshot>
   </screenshots>

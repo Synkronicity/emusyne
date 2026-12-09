@@ -1,12 +1,12 @@
-name: Graphics problem
-about: Something draws wrong, flickers, is missing or is the wrong size.
-title: "[System] Game: what draws wrong"
-labels: ["kind/graphics", "status/needs-triage"]
+name: Bug report
+about: A game, or Emusyne itself, does something wrong.
+title: "[System] Game: what goes wrong"
+labels: ["kind/bug", "status/needs-triage"]
 body:
   - type: markdown
     attributes:
       value: |
-        A frame capture lets us replay the exact frame and find the draw that goes wrong. It is the best thing you can attach to a graphics report.
+        One problem per report, please. The log is the most useful thing you can send: it names the build, your hardware and what the emulator saw.
   - type: dropdown
     id: system
     attributes:
@@ -58,30 +58,30 @@ body:
     attributes:
       label: Game image and its SHA-1
       description: |
-        Windows: `certutil -hashfile "game.iso" SHA1`. macOS: `shasum "game.iso"`. Linux: `sha1sum "game.iso"`.
+        The file name and its SHA-1. Windows: `certutil -hashfile "game.iso" SHA1`. macOS: `shasum "game.iso"`. Linux: `sha1sum "game.iso"`.
+      placeholder: "Tomb Raider - Legend.iso 1ff16005..."
+  - type: textarea
+    id: xbox
+    attributes:
+      label: "Xbox only: BIOS, EEPROM and hard disk"
+      description: Which BIOS file you use, where your eeprom.bin came from (Emusyne's own, xemu, a console), and whether the hard disk was made by Emusyne or is an xemu disk.
   - type: textarea
     id: what
     attributes:
-      label: What looks wrong, and where in the game
-      description: A screenshot of the problem, and one of how it should look if you have it.
-    validations:
-      required: true
-  - type: dropdown
-    id: scale
-    attributes:
-      label: Does it change at render scale 1x?
-      options:
-        - It goes away at 1x
-        - It stays at 1x
-        - Didn't try
+      label: What happened, and what you expected
     validations:
       required: true
   - type: textarea
-    id: capture
+    id: steps
     attributes:
-      label: Frame capture
-      description: |
-        Full GUI: Debug > Render Inspector, pause on a bad frame, then Save frame. It writes a .nvxf and a .txt into `inspector/<system>/<game>/` next to your settings (see the folder in the log section). Zip both and drag the zip here. If it is too big for Codeberg, link it instead.
+      label: How to make it happen
+      description: From starting the game. A save from just before it happens helps a lot.
+    validations:
+      required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: Settings you changed from the defaults
   - type: textarea
     id: log
     attributes:
@@ -90,9 +90,11 @@ body:
     validations:
       required: true
   - type: textarea
-    id: settings
+    id: files
     attributes:
-      label: Settings you changed from the defaults
+      label: Perf log, screenshots, saves
+      description: |
+        `perf_log.txt` is in the folder File > Open Performance Log Folder opens: `%APPDATA%\emusyne-emu` on Windows, `~/Library/Application Support/emusyne-emu` on macOS, `~/.config/emusyne-emu` on Linux. Drag files here. Zip anything GitHub won't take.
   - type: checkboxes
     id: latest
     attributes:

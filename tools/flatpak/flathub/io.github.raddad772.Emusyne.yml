@@ -83,6 +83,6 @@ modules:
       - cmake --install build/emusyne-gui
     sources:
       - type: git
-        url: https://codeberg.org/raddad772/emusyne.git
+        url: https://github.com/raddad772/emusyne.git
         tag: TODO-release-tag
         commit: TODO-release-commit
