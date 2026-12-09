@@ -479,7 +479,7 @@ struct compiler {
         sites.push_back(s);
     }
     // A mid-block exit's refund of what it does not run (after instruction `last` of the segment),
-    // patched once the count is known (free running: to its count, where PPC_CYCLE_TALLY keeps one).
+    // patched once the count is known (free running: to its count, where the cycle tally keeps one).
     void refund(u32 last) {
         if (free && !cycle_tally) return;
         refunds.push_back({a.pos(), last, seg});

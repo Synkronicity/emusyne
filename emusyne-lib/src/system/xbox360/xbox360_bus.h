@@ -226,15 +226,30 @@ struct core final : jsm_system {
     // native code's count, devices' costs) and the host clock, for the report's rates.
     std::array<u64, THREADS> free_cycles_from{};
     u64 free_counter_from{};
-    // PPC_CYCLE_TALLY: since when each thread has had nothing to run (parked, suspended: asleep for
-    // an event), 0 while it runs. That time counts in its cycles at the wall clock's rate, as the
-    // Xenon's thread would have spent it.
+    // The cycle tally (PPC::jit::cycle_tally): since when each thread has had nothing to run
+    // (parked, suspended: asleep for an event), 0 while it runs. That time counts in its cycles at
+    // the wall clock's rate, as the Xenon's thread would have spent it.
     std::array<u64, THREADS> tally_idle_since{};
-    // PPC_CYCLE_TALLY: each thread's cycles emulated at the real-time stats' last look
+    // The cycle tally: each thread's cycles emulated at the real-time stats' last look
     // (XBOX360_RT_STATS: its GHz over each stretch, against the Xenon's 3.2).
     std::array<u64, THREADS> rt_stats_cycles{};
     // ... a thread's cycles emulated as of host counter `now`, its time idle so far counted in.
     u64 rt_tally(u32 t, u64 now);
+    // A core's two threads share its pipeline: each issues on alternate cycles while both run, so
+    // a thread whose sibling runs too has half the core, 1.6 GHz. Free running with the tally, each
+    // core's host time with both its threads running (host counter ticks), for the threads'
+    // capacity (perf_report): free_turn marks a thread running at the turn it runs and idle at the
+    // first it finds nothing, under the core's lock; a frontend reads it under the same lock.
+    struct smt_core {
+        std::mutex lock;
+        std::array<bool, 2> running{};
+        u64 both_since{}, both_ticks{};
+    };
+    std::array<smt_core, THREADS / 2> smt{};
+    std::array<bool, THREADS> smt_running{}; // each thread's own copy (its host thread's), to mark changes only
+    void smt_mark(u32 t, bool running, u64 now);
+    u64 smt_both(u32 core_index, u64 now);
+    bool get_perf(perf_report &out) override;
     std::atomic<u64> perf_flips{0}, perf_late_cycles{0};
     u32 perf_scan_address{};
     std::array<bool, THREADS> free_parked{};

@@ -15,17 +15,15 @@ namespace PPC {
 struct core;
 }
 
-// PPC_CYCLE_TALLY (#define to 1, as -DPPC_CYCLE_TALLY=1): free running counts cycles emulated into
-// core::cycles (native code's instructions in x15, each device access at its cost, time asleep at
-// the wall clock's rate), for the report's GHz against the Xenon's 3.2. Off (0, the default): none
-// of it is built.
-#ifndef PPC_CYCLE_TALLY
-#define PPC_CYCLE_TALLY 0
-#endif
-
 namespace PPC::jit {
 
-inline constexpr bool cycle_tally = PPC_CYCLE_TALLY != 0;
+// The cycle tally: free running counts cycles emulated into core::cycles (native code's
+// instructions in x15, each device access at its cost, time asleep at the wall clock's rate), for
+// each thread's speed against the Xenon's (a frontend's on-screen CPU speed, the report's GHz).
+// Process-wide and set once, before any code is compiled (the 360's construction:
+// XBOX360_CYCLE_TALLY, on unless 0): every block's layout depends on it. Off, native code counts
+// nothing and the C paths' checks of it are all that is left.
+inline bool cycle_tally = true;
 
 // mftb ends native code (its CI cell reads the machine's live time base, bus::time_base): set
 // once a machine keeps its time base live, before the blocks are built again.

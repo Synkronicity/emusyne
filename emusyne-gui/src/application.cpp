@@ -1278,14 +1278,105 @@ void imgui_emusyne_app::update_pc_glide_output_views() {}
 // The performance lines render_emu_window shows under the display (rates, then per-frame costs);
 // the first empty for none.
 static char g_perf_lines[2][256];
-static double g_perf_guest_fps, g_perf_cpu_speed, g_perf_late_ms, g_perf_idle = -1.0;
-// A machine without the lines (not an Xbox): the overlay shows its frame rate alone, g_perf_guest_fps.
+// The overlay's figures: the guest's frame rate; the CPU's speed (-1: none), with its best and worst
+// thread's where it has more than one (-1: none); how late it runs (-1: not measured); its idle share.
+static double g_perf_guest_fps, g_perf_cpu_speed = -1.0, g_perf_best = -1.0, g_perf_worst = -1.0, g_perf_late_ms = -1.0,
+              g_perf_idle = -1.0;
+// A machine without the lines (not an Xbox): the overlay shows its frame rate, and its CPU's speed
+// where its core gives one (jsm_system::get_perf).
 static bool g_perf_fps_only;
-// The overlay's middle figure's name (the Xbox's CPU speed; the 360's threads' busy share), and
-// whether the render scale follows it (the Xbox's).
+// The overlay's middle figure's name (the CPU's speed; the 360's threads' busy share without the
+// cycle tally), and whether the render scale follows it (the Xbox's).
 static const char *g_perf_speed_label = "CPU speed";
 static bool g_perf_show_scale = true;
 static char g_perf_small[256];
+
+namespace {
+// Any core's on-screen stats (jsm_system::get_perf) over half-second windows: the guest's pictures a
+// second (the largest change of its counts), and each CPU thread's speed, its cycles emulated over
+// the real thread's capacity, and that capacity as GHz (a 360 thread's 3.2 alone on its core, 1.6
+// sharing it). The CPU's speed: the threads' mean, each capped at 100% (one running ahead does not
+// make up for another behind); best and worst uncapped.
+struct perf_generic {
+    bool have{};
+    double fps{};
+    u32 threads{};
+    std::array<double, perf_report::MAX_THREADS> speed{}, target_ghz{};
+    double mean{}, best{}, worst{};
+};
+struct perf_generic_state {
+    const jsm_system *sys{};
+    u64 ns{};
+    perf_report last{};
+    perf_generic shown{};
+};
+perf_generic_state g_perf_generic;
+
+const perf_generic &perf_generic_update(jsm_system *sys) {
+    perf_generic_state &st = g_perf_generic;
+    perf_report now{};
+    if (!sys || !sys->get_perf(now)) {
+        st = {};
+        return st.shown;
+    }
+    now.picture_counts = std::min(now.picture_counts, perf_report::MAX_PICTURE_COUNTS);
+    now.threads = std::min(now.threads, perf_report::MAX_THREADS);
+    const u64 ns = SDL_GetTicksNS();
+    // A new machine, a reset or a change of what it counts (free running starting) starts again.
+    bool again = st.sys != sys || !st.ns || now.picture_counts != st.last.picture_counts || now.threads != st.last.threads;
+    for (u32 i = 0; !again && i < now.picture_counts; ++i) again = now.pictures[i] < st.last.pictures[i];
+    for (u32 t = 0; !again && t < now.threads; ++t)
+        again = now.thread[t].cycles < st.last.thread[t].cycles || now.thread[t].capacity < st.last.thread[t].capacity;
+    if (again) {
+        st.sys = sys;
+        st.ns = ns;
+        st.last = now;
+        st.shown = {};
+        st.shown.have = true;
+        return st.shown;
+    }
+    if (ns < st.ns + 500'000'000ull) return st.shown;
+    const double seconds = static_cast<double>(ns - st.ns) / 1e9;
+    perf_generic g;
+    g.have = true;
+    u64 most = 0;
+    for (u32 i = 0; i < now.picture_counts; ++i) most = std::max(most, now.pictures[i] - st.last.pictures[i]);
+    g.fps = static_cast<double>(most) / seconds;
+    double sum = 0.0;
+    for (u32 t = 0; t < now.threads; ++t) {
+        const u64 capacity = now.thread[t].capacity - st.last.thread[t].capacity;
+        const double speed = capacity ? 100.0 * static_cast<double>(now.thread[t].cycles - st.last.thread[t].cycles) /
+                                            static_cast<double>(capacity)
+                                      : 0.0;
+        g.speed[t] = speed;
+        g.target_ghz[t] = static_cast<double>(capacity) / seconds / 1e9;
+        g.best = t ? std::max(g.best, speed) : speed;
+        g.worst = t ? std::min(g.worst, speed) : speed;
+        sum += std::min(speed, 100.0);
+    }
+    g.threads = now.threads;
+    g.mean = now.threads ? sum / now.threads : 0.0;
+    st.ns = ns;
+    st.last = now;
+    st.shown = g;
+    return st.shown;
+}
+
+// A machine without its own lines: its frame rate (its pictures where its core counts them, else
+// the frontend's frames) and its CPU's speed where its core gives one.
+void perf_generic_show(full_system *fsys) {
+    g_perf_lines[0][0] = g_perf_lines[1][0] = g_perf_small[0] = 0;
+    g_perf_cpu_speed = g_perf_best = g_perf_worst = g_perf_late_ms = g_perf_idle = -1.0;
+    g_perf_show_scale = false;
+    g_perf_fps_only = fsys && fsys->sys;
+    if (!g_perf_fps_only) return;
+    const perf_generic &g = perf_generic_update(fsys->sys);
+    g_perf_guest_fps = g.have && g_perf_generic.last.picture_counts ? g.fps : fsys->actual_fps;
+    if (!g.threads) return;
+    g_perf_cpu_speed = g.mean;
+    if (g.threads > 1) g_perf_best = g.best, g_perf_worst = g.worst;
+}
+}
 
 #if EMUSYNE_HAS_CORE(xbox)
 namespace {
@@ -1354,10 +1445,13 @@ void imgui_emusyne_app::update_perf_line()
 
 void imgui_emusyne_app::update_perf_line_others()
 {
+    if (!fsys || !fsys->sys || which != jsm::systems::XBOX) {
+        perf_generic_show(fsys);
+        return;
+    }
     g_perf_lines[0][0] = g_perf_lines[1][0] = 0;
-    g_perf_fps_only = fsys && fsys->sys && which != jsm::systems::XBOX;
-    if (g_perf_fps_only) g_perf_guest_fps = fsys->actual_fps;
-    if (!fsys || !fsys->sys || which != jsm::systems::XBOX) return;
+    g_perf_fps_only = false;
+    g_perf_best = g_perf_worst = -1.0;
     const auto &xbox = *static_cast<XBOX::core *>(fsys->sys);
     const u64 now = SDL_GetTicksNS();
     // Guest frames: what the game queued for display (Direct3D's FLIP_INCREMENT_WRITE, one per
@@ -1498,9 +1592,7 @@ void imgui_emusyne_app::update_perf_line()
 
 void imgui_emusyne_app::update_perf_line_others()
 {
-    g_perf_lines[0][0] = g_perf_lines[1][0] = 0;
-    g_perf_fps_only = fsys && fsys->sys;
-    if (g_perf_fps_only) g_perf_guest_fps = fsys->actual_fps;
+    perf_generic_show(fsys);
 }
 #endif
 
@@ -1569,31 +1661,54 @@ void imgui_emusyne_app::update_perf_line_x360()
         last = now;
     }
     const double late_ms = static_cast<double>(m.perf_late_cycles.load(std::memory_order_relaxed)) / 3.2e6;
+    // Free running with the cycle tally, the CPU's speed (perf_generic: each thread's cycles over
+    // its capacity, 3.2 GHz alone on its core and 1.6 sharing it); without it, the threads' busy
+    // share; taking turns on one host thread, the machine's speed.
+    const perf_generic &g = perf_generic_update(fsys->sys);
+    if (g.have) guest_fps = g.fps;
     g_perf_guest_fps = guest_fps;
     g_perf_late_ms = late_ms;
     g_perf_idle = -1.0;
     g_perf_show_scale = false;
-    // Free running, the threads' busy share; taking turns on one host thread, the machine's speed.
-    g_perf_speed_label = free ? "busy" : "speed";
-    g_perf_cpu_speed = free ? busy_avg : sim_speed;
-    char threads[96] = "-";
-    if (free)
-        snprintf(threads, sizeof threads, "%.0f %.0f %.0f %.0f %.0f %.0f%%", busy[0], busy[1], busy[2], busy[3], busy[4], busy[5]);
-    snprintf(g_perf_small, sizeof g_perf_small, "Host %.1f fps  |  Sim speed %.0f%%  |  threads %s", fsys->actual_fps,
-             sim_speed, threads);
+    g_perf_best = g_perf_worst = -1.0;
+    char threads[160] = "-", targets[160] = "";
+    if (g.threads == XBOX360::core::THREADS) {
+        g_perf_speed_label = "CPU speed";
+        g_perf_cpu_speed = g.mean;
+        g_perf_best = g.best;
+        g_perf_worst = g.worst;
+        snprintf(threads, sizeof threads, "%.0f %.0f %.0f %.0f %.0f %.0f%%", g.speed[0], g.speed[1], g.speed[2], g.speed[3],
+                 g.speed[4], g.speed[5]);
+        snprintf(targets, sizeof targets, "  |  targets %.1f %.1f %.1f %.1f %.1f %.1f GHz", g.target_ghz[0], g.target_ghz[1],
+                 g.target_ghz[2], g.target_ghz[3], g.target_ghz[4], g.target_ghz[5]);
+    } else {
+        g_perf_speed_label = free ? "busy" : "speed";
+        g_perf_cpu_speed = free ? busy_avg : sim_speed;
+        if (free)
+            snprintf(threads, sizeof threads, "%.0f %.0f %.0f %.0f %.0f %.0f%% busy", busy[0], busy[1], busy[2], busy[3], busy[4],
+                     busy[5]);
+    }
+    snprintf(g_perf_small, sizeof g_perf_small, "Host %.1f fps  |  Sim speed %.0f%%  |  threads %s%s", fsys->actual_fps,
+             sim_speed, threads, targets);
     snprintf(g_perf_lines[0], sizeof g_perf_lines[0],
-             "Host %.1f fps  |  Guest %.1f fps  |  Busy %.0f%% (threads %s)  |  Sim speed %.0f%%  |  %.1f ms late",
-             fsys->actual_fps, guest_fps, busy_avg, threads, sim_speed, late_ms);
-    snprintf(g_perf_lines[1], sizeof g_perf_lines[1],
-             "CPU %.0f MIPS  |  GPU %.1f ms (wait %.1f)  |  %.0f draws, %.1f resolves a frame  |  %.0f kicks/s", mips, gpu_ms,
-             wait_ms, draws_f, resolves_f, kicks_s);
+             "Host %.1f fps  |  Guest %.1f fps  |  %s %.0f%% (threads %s)  |  Busy %.0f%%  |  Sim speed %.0f%%  |  %.1f ms late",
+             fsys->actual_fps, guest_fps, g_perf_speed_label, g_perf_cpu_speed, threads, busy_avg, sim_speed, late_ms);
+    // With the tally, a thread's cycles count its time asleep too: no instruction rate.
+    if (g.threads)
+        snprintf(g_perf_lines[1], sizeof g_perf_lines[1], "GPU %.1f ms (wait %.1f)  |  %.0f draws, %.1f resolves a frame  |  %.0f kicks/s",
+                 gpu_ms, wait_ms, draws_f, resolves_f, kicks_s);
+    else
+        snprintf(g_perf_lines[1], sizeof g_perf_lines[1],
+                 "CPU %.0f MIPS  |  GPU %.1f ms (wait %.1f)  |  %.0f draws, %.1f resolves a frame  |  %.0f kicks/s", mips, gpu_ms,
+                 wait_ms, draws_f, resolves_f, kicks_s);
     // EMUSYNE_PERF_PRINT=1: the lines to the log every 5 s (checking them unattended).
     if (static const bool print = std::getenv("EMUSYNE_PERF_PRINT") != nullptr; print) {
         static u64 printed_ns;
         if (now.ns >= printed_ns + 5'000'000'000ull) {
             printed_ns = now.ns;
-            std::fprintf(stderr, "[perf] %s\n[perf] %s\n[perf] overlay: %.1f  |  %03.0f%% %s  |  %.1f ms late  ||  %s\n", g_perf_lines[0],
-                         g_perf_lines[1], g_perf_guest_fps, g_perf_cpu_speed, g_perf_speed_label, g_perf_late_ms, g_perf_small);
+            std::fprintf(stderr, "[perf] %s\n[perf] %s\n[perf] overlay: %.1f  |  %s %03.0f%% (best %.0f%% worst %.0f%%)  |  %.1f ms late  ||  %s\n",
+                         g_perf_lines[0], g_perf_lines[1], g_perf_guest_fps, g_perf_speed_label, g_perf_cpu_speed, g_perf_best,
+                         g_perf_worst, g_perf_late_ms, g_perf_small);
         }
     }
 }
@@ -1923,11 +2038,13 @@ void imgui_emusyne_app::tick_perf_log(const ImGuiIO &io)
     g_perf_log.add_second(second);
 }
 // The performance overlay across the top, `top` below the window's: the guest's frame rate big, on the left;
-// from level 2 the CPU's speed and how late it runs beside it; at level 3 the rest small, cut down to fit. A
-// machine without the lines, its frame rate alone.
+// from level 2 the CPU's speed (with its best and worst thread's where it has several) and how late it
+// runs beside it; at level 3 the rest small, cut down to fit. A machine with neither, its frame rate alone.
 static void draw_console_perf_lines(int level, float top) {
-    if (!g_perf_lines[0][0] && !g_perf_fps_only) return;
-    if (!g_perf_lines[0][0]) level = 1;
+    const bool middle_figures = g_perf_cpu_speed >= 0.0 || g_perf_late_ms >= 0.0;
+    if (!g_perf_lines[0][0] && !g_perf_fps_only && !middle_figures) return;
+    if (!middle_figures) level = 1;
+    else if (!g_perf_lines[0][0] && !g_perf_small[0]) level = std::min(level, 2);
     const ImGuiViewport *vp = ImGui::GetMainViewport();
     const ImVec2 at{vp->Pos.x, vp->Pos.y + top};
     ImDrawList *dl = ImGui::GetForegroundDrawList();
@@ -1940,13 +2057,20 @@ static void draw_console_perf_lines(int level, float top) {
     char fps[32];
     snprintf(fps, sizeof fps, "%.1f", g_perf_guest_fps);
     const float height = big + 2.0f * pad, right = at.x + vp->Size.x;
-    // Three digits for the CPU's speed (099%), so the line doesn't jump at 100; then the idle share and the render scale.
-    char idle[24] = "", line[128];
-    if (g_perf_idle >= 0.0) snprintf(idle, sizeof idle, "  |  %02.0f%% idle", std::min(g_perf_idle, 99.0));
-    char render_scale[24] = "";
-    if (g_perf_show_scale) snprintf(render_scale, sizeof render_scale, "  |  %.3gx", g_xbox_render_scale_shown / 6.0);  // the scale in sixths
-    snprintf(line, sizeof line, level >= 3 ? "  |  %03.0f%% %s  |  %.1f ms late%s%s  |  " : "  |  %03.0f%% %s  |  %.1f ms late%s%s",
-             g_perf_cpu_speed, g_perf_speed_label, g_perf_late_ms, idle, render_scale);
+    // Three digits for the CPU's speed (099%), so the line doesn't jump at 100; then how late, the idle
+    // share and the render scale.
+    char line[192];
+    int used = 0;
+    const auto add = [&](const char *format, auto... values) {
+        if (used >= 0 && used < int(sizeof line)) used += snprintf(line + used, sizeof line - used, format, values...);
+    };
+    line[0] = 0;
+    if (g_perf_cpu_speed >= 0.0) add("  |  %s %03.0f%%", g_perf_speed_label, g_perf_cpu_speed);
+    if (g_perf_best >= 0.0 && g_perf_worst >= 0.0) add(" (best %.0f%% worst %.0f%%)", g_perf_best, g_perf_worst);
+    if (g_perf_late_ms >= 0.0) add("  |  %.1f ms late", g_perf_late_ms);
+    if (g_perf_idle >= 0.0) add("  |  %02.0f%% idle", std::min(g_perf_idle, 99.0));
+    if (g_perf_show_scale) add("  |  %.3gx", g_xbox_render_scale_shown / 6.0); // the scale in sixths
+    if (level >= 3) add("  |  ");
     const float strip = level >= 3 ? right : at.x + width(big, fps) + (level >= 2 ? width(middle, line) : 0.0f) + 2.0f * pad;
     dl->AddRectFilled(at, {strip, at.y + height}, IM_COL32(0, 0, 0, 170));
     float x = at.x + pad;

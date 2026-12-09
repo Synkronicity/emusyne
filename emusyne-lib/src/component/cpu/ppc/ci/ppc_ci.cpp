@@ -442,7 +442,7 @@ struct nearest_scope {
 u32 device_cycles = 320;
 std::atomic<u64> device_charges{};
 inline void charge_device(run_state *rs) {
-    if constexpr (!jit::cycle_tally) return;
+    if (!jit::cycle_tally) return;
     const engine_thread_state &t = engine::thread_state();
     if (!t.self || !t.self->free_running) return;
     rs->count -= device_cycles;
