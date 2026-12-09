@@ -112,7 +112,7 @@ void imgui_emusyne_app::update_microphone_notice() {
         n = {};
         n.for_machine = xbox;
         n.for_title = title;
-        n.device_type = title_microphone_type(*fsys);
+        n.device_type = xbox ? title_microphone_type(*fsys) : nullptr;
         if (n.device_type)
             n.device_label = std::string_view(n.device_type) == karaoke_type ? "a Karaoke Microphone" : "an Xbox Communicator";
         n.checked = !n.device_type;
