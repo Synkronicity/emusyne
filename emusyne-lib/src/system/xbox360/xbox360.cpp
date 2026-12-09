@@ -3497,6 +3497,7 @@ void core::scan_out() {
         if (s.scaled && s.h_ratio && s.v_ratio) r.h_ratio = static_cast<float>(s.h_ratio / 16777216.0), r.v_ratio = static_cast<float>(s.v_ratio / 16777216.0);
         r.out_width = out_w, r.out_height = out_h;
         r.pic_x = pic_x, r.pic_y = pic_y, r.pic_w = pic_w, r.pic_h = pic_h;
+        xenos_gpu.lut_copy(r.lut);
         if (xenos_gpu.cp.renderer.present(xenos_gpu.cp.renderer.context, r)) {
             if (!frontend_shows_renderer_display.load(std::memory_order_relaxed))
                 xenos_gpu.cp.renderer.take_picture(xenos_gpu.cp.renderer.context, out, MAX_PICTURE_WIDTH, out_w, out_h,
@@ -3511,11 +3512,17 @@ void core::scan_out() {
     const u32 src_x = s.view_x, src_y = s.view_y;
     const u32 avail_w = s.width > src_x ? s.width - src_x : 0, avail_h = s.height > src_y ? s.height - src_y : 0;
     if (!avail_w || !avail_h) return;
-    const auto pixel = [this, base, &s](u32 x, u32 y) -> u32 {
+    // Each pixel through the display's lookup table (xbox360_gpu.h core::lut), 10 bits to 8.
+    std::array<u32, GPU::core::LUT_ENTRIES> lut{};
+    xenos_gpu.lut_copy(lut);
+    std::array<u8, 3 * GPU::core::LUT_ENTRIES> lut8{};
+    for (u32 n = 0; n < GPU::core::LUT_ENTRIES; ++n)
+        for (u32 c = 0; c < 3; ++c) lut8[3 * n + c] = static_cast<u8>((((lut[n] >> (20 - 10 * c)) & 1023) * 255 + 511) / 1023);
+    const auto pixel = [this, base, &s, &lut8](u32 x, u32 y) -> u32 {
         const u64 at = base + 4ull * XENOS::tiled_offset_2d(s.x + x, s.y + y, s.pitch, 2);
         if (at + 4 > RAM_SIZE) return 0xff000000u;
         const u8 *p = ram + at;
-        return 0xff000000u | u32{p[2]} << 16 | u32{p[1]} << 8 | p[0];
+        return 0xff000000u | u32{lut8[3 * p[2]]} << 16 | u32{lut8[3 * p[1] + 1]} << 8 | lut8[3 * p[0] + 2];
     };
     std::vector<std::function<void()>> jobs;
     if (!s.scaled || !s.h_ratio || !s.v_ratio) {

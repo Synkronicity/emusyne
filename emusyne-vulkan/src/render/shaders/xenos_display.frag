@@ -8,6 +8,9 @@
 
 // The surface's memory: the GPU's copy of it where the renderer holds one, else RAM's bytes.
 layout(set = 0, binding = 0) readonly buffer Source { uint words[]; };
+// The display's colour lookup table (present_request::lut): 10-bit red in bits 20-29, green 10-19,
+// blue 0-9, by each 8-bit channel; before the scaler.
+layout(set = 0, binding = 1) readonly buffer Lut { uint lut[256]; };
 
 layout(push_constant) uniform Push {
     uint base;      // the surface's first word in `words`
@@ -37,7 +40,7 @@ vec3 texel(int sx, int sy) {
     const uint at = p.base + tiled_offset_2d(p.x + x, p.y + y, p.pitch, 2u);
     if (at >= p.limit) return vec3(0.0);
     const uint v = words[at];
-    return vec3(float((v >> 16) & 255u), float((v >> 8) & 255u), float(v & 255u)) / 255.0;
+    return vec3(float((lut[(v >> 16) & 255u] >> 20) & 1023u), float((lut[(v >> 8) & 255u] >> 10) & 1023u), float(lut[v & 255u] & 1023u)) / 1023.0;
 }
 
 // The scaler's taps along one axis for output pixel o: the first source index, how many, the centre

@@ -267,6 +267,11 @@ void core::reset() {
     const display_hold hold(*this);
     display = {};
     display_written = {};
+    for (u32 i = 0; i < LUT_ENTRIES; ++i) {
+        const u32 v = (i * 1023 + 127) / 255;
+        lut[i] = v << 20 | v << 10 | v;
+    }
+    lut_index = 0;
     loaded = {};
     has_loaded = {};
     channels = {};
@@ -487,13 +492,42 @@ bool core::display_write(u32 offset, u32 value, char *why, size_t why_size) {
     // again at once.
     if (offset == VLINE_START_END) vline_checked = clock;
     display_due.store(clock.load());
-    report_unmodelled("xbox360 Xenos GPU: a display register written, kept (only the scan-out surface registers act), by offset", "+0x6000-0x65FF", offset);
-    // DC_LUT_AUTOFILL (+0x64A0, libxenon's name): bit 0 starts filling the colour lookup table,
-    // and libxenon and the 1888 kernel (0x80094A50) wait for bit 1. No table is modelled: the
-    // fill is done at once. Values here are as BAR0 holds them, byte-swapped.
-    if (offset == 0x64a0 && (std::byteswap(value) & 1)) {
-        display[i] |= std::byteswap(2u);
-        report_unmodelled("xbox360 Xenos GPU", "DC_LUT_AUTOFILL (+0x64A0): the lookup table's fill done at once (bit 1), no table modelled");
+    if (offset < 0x6480 || offset > 0x64a0)
+        report_unmodelled("xbox360 Xenos GPU: a display register written, kept (only the scan-out surface and lookup table registers act), by offset",
+                          "+0x6000-0x65FF", offset);
+    // The colour lookup table (core::lut). Values here are as BAR0 holds them, byte-swapped.
+    const u32 v = std::byteswap(value);
+    switch (offset) {
+        case 0x6484: // DC_LUT_RW_MODE: 0 the 256-entry table, 1 the piecewise-linear one
+            if (v & 1) report_unmodelled("xbox360 Xenos GPU", "DC_LUT_RW_MODE 1 (the piecewise-linear lookup table): its writes not kept, the 256-entry table used");
+            break;
+        case 0x6488: lut_index = v & (LUT_ENTRIES - 1); break; // DC_LUT_RW_INDEX
+        case 0x648c: // DC_LUT_SEQ_COLOR
+            report_unmodelled("xbox360 Xenos GPU", "DC_LUT_SEQ_COLOR (the lookup table's 16-bit sequential writes): not kept");
+            break;
+        case 0x6490: // DC_LUT_PWL_DATA
+            report_unmodelled("xbox360 Xenos GPU", "DC_LUT_PWL_DATA (the piecewise-linear lookup table): not kept");
+            break;
+        case 0x6494: { // DC_LUT_30_COLOR: the entry at the index, the index moved on
+            // DC_LUT_WRITE_EN_MASK (+0x649C): which of the three it writes (7 all; the bits' order
+            // has no source here: any other mask is reported and written whole).
+            const u32 mask = display_written[(0x649c - DISPLAY_BASE) / 4] ? std::byteswap(display[(0x649c - DISPLAY_BASE) / 4]) & 7 : 7;
+            if (mask != 7) report_unmodelled("xbox360 Xenos GPU", "DC_LUT_WRITE_EN_MASK other than 7: the entry written whole", mask);
+            lut[lut_index] = v & 0x3fffffffu;
+            lut_index = (lut_index + 1) & (LUT_ENTRIES - 1);
+            break;
+        }
+        case 0x64a0: // DC_LUT_AUTOFILL: bit 0 fills the table as a straight line; libxenon and the
+            // 1888 kernel (0x80094A50) wait for bit 1 (done at once here)
+            if (v & 1) {
+                for (u32 n = 0; n < LUT_ENTRIES; ++n) {
+                    const u32 e = (n * 1023 + 127) / 255;
+                    lut[n] = e << 20 | e << 10 | e;
+                }
+                display[i] |= std::byteswap(2u);
+            }
+            break;
+        default: break;
     }
     return true;
 }

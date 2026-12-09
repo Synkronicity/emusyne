@@ -60,10 +60,12 @@ bool xenos_renderer::make_display_pipeline() {
     if (!display_modules[0] && !module(xenos_display_vs_spv, sizeof xenos_display_vs_spv, display_modules[0])) return false;
     if (!display_modules[1] && !module(xenos_display_fs_spv, sizeof xenos_display_fs_spv, display_modules[1])) return false;
     if (!display_set_layout) {
-        VkDescriptorSetLayoutBinding b{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        // The surface's memory (0) and the display's lookup table (1).
+        const VkDescriptorSetLayoutBinding b[2] = {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                                   {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
         VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        li.bindingCount = 1;
-        li.pBindings = &b;
+        li.bindingCount = 2;
+        li.pBindings = b;
         if (vkCreateDescriptorSetLayout(device, &li, nullptr, &display_set_layout) != VK_SUCCESS) return false;
     }
     if (!display_layout) {
@@ -327,15 +329,28 @@ bool xenos_renderer::present(const X::present_request &r, u32 slot_index, bool s
         error = "xenos display: no descriptor set";
         return false;
     }
+    // The display's lookup table, the batch's own copy.
+    buffer lut;
+    if (!make_buffer(sizeof r.lut, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, lut)) {
+        vkEndCommandBuffer(cb);
+        error = "xenos display: no memory for the lookup table";
+        return false;
+    }
+    std::memcpy(lut.mapped, r.lut.data(), sizeof r.lut);
+    vmaFlushAllocation(vk->allocator, lut.allocation, 0, VK_WHOLE_SIZE);
+    made.buffers.push_back(lut);
     // Bound from its start (a storage buffer's offset must be aligned; the surface's word is pushed).
-    const VkDescriptorBufferInfo bufinfo{source, 0, VK_WHOLE_SIZE};
-    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    w.dstSet = set;
-    w.dstBinding = 0;
-    w.descriptorCount = 1;
-    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    w.pBufferInfo = &bufinfo;
-    vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
+    const VkDescriptorBufferInfo bufinfo[2] = {{source, 0, VK_WHOLE_SIZE}, {lut.handle, 0, VK_WHOLE_SIZE}};
+    VkWriteDescriptorSet w[2]{};
+    for (u32 k = 0; k < 2; ++k) {
+        w[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w[k].dstSet = set;
+        w[k].dstBinding = k;
+        w[k].descriptorCount = 1;
+        w[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        w[k].pBufferInfo = &bufinfo[k];
+    }
+    vkUpdateDescriptorSets(device, 2, w, 0, nullptr);
     layout_barrier(cb, d.image, d.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
                    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);

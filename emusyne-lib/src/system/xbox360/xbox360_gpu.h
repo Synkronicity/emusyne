@@ -97,6 +97,27 @@ struct core {
     static constexpr u32 DISPLAY_BASE = 0x6000, DISPLAY_END = 0x6600;
     std::array<u32, (DISPLAY_END - DISPLAY_BASE) / 4> display{};
     std::array<bool, (DISPLAY_END - DISPLAY_BASE) / 4> display_written{};
+    // The display's colour lookup table (libxenon's DC_LUT_* names, at AVIVO's offsets): 256 entries
+    // of 10-bit red, green and blue (DC_LUT_30_COLOR: red in bits 20-29, green 10-19, blue 0-9),
+    // each written at DC_LUT_RW_INDEX (+0x6488), which moves on by one after each; DC_LUT_AUTOFILL
+    // (+0x64A0) bit 0 fills it as a straight line. The scan-out looks each pixel's 8-bit red, green
+    // and blue up in it before the scaler. The kernel loads one at boot (a 2.5/2.2 power, about) and
+    // games load their own (Dishonored's fades, frame by frame). A straight line until written.
+    static constexpr u32 LUT_ENTRIES = 256;
+    std::array<u32, LUT_ENTRIES> lut = [] {
+        std::array<u32, LUT_ENTRIES> t{};
+        for (u32 i = 0; i < LUT_ENTRIES; ++i) {
+            const u32 v = (i * 1023 + 127) / 255;
+            t[i] = v << 20 | v << 10 | v;
+        }
+        return t;
+    }();
+    u32 lut_index{};
+    // The table as the scan-out takes it (under the display's lock).
+    void lut_copy(std::array<u32, LUT_ENTRIES> &out) const {
+        const display_hold hold(*this);
+        out = lut;
+    }
 
     // The command processor (xenos_cp.h): its registers in BAR0 go to it, and its writes to the
     // display block come back here (board_register).

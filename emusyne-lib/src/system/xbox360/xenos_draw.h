@@ -181,6 +181,17 @@ struct present_request {
     float h_ratio{}, v_ratio{}; // source pixels an output pixel along each axis; 0: 1:1
     u32 out_width{}, out_height{};           // the picture (the CRTC's active area)
     u32 pic_x{}, pic_y{}, pic_w{}, pic_h{};  // the part inside the borders
+    // The display's colour lookup table (xbox360_gpu.h core::lut): each pixel's 8-bit red, green and
+    // blue looked up in it, before the scaler: 10-bit red in bits 20-29, green 10-19, blue 0-9. A
+    // straight line unless the machine gives its own.
+    std::array<u32, 256> lut = [] {
+        std::array<u32, 256> t{};
+        for (u32 i = 0; i < 256; ++i) {
+            const u32 v = (i * 1023 + 127) / 255;
+            t[i] = v << 20 | v << 10 | v;
+        }
+        return t;
+    }();
 };
 
 // The host renderer's slots, filled by its attach (xenos_host_renderer_vk.cpp).
