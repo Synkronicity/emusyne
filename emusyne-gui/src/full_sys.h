@@ -625,12 +625,21 @@ public:
     // system profile starts from it, not from what the bundle last held.
     peripheral_profile construction_layout;
     bool has_construction_layout{};
-    // Ports a connected pad's controller was plugged into (port path -> its device type): they follow the pads each
-    // run, so a saved layout holds the port as it was before (empty).
-    std::map<std::string, std::string> auto_plugged;
+    bool from_machine_bundle{}; // started from a saved machine: its ports are the bundle's while no game is in
+    // A device plugged in only because an input (the keyboard, a pad, the mouse) is assigned to its port: it follows
+    // the input (reconcile_follow_plugs unplugs it when nothing is assigned there any more) and a saved layout holds
+    // the port as it was before (empty). By port path.
+    struct follow_plug {
+        std::string type;
+        int port{};
+    };
+    std::map<std::string, follow_plug> auto_plugged;
     bool capture_layout(peripheral_profile &profile) const;
-    // Notes the ports a pad's plug filled between two captures.
-    void note_auto_plug(const peripheral_profile &before, const peripheral_profile &after);
+    // Notes the ports an input's plug on port `port` filled between two captures.
+    void note_auto_plug(const peripheral_profile &before, const peripheral_profile &after, int port);
+    // A layout that is not one the user chose for this game: its light guns become the port's standard controller,
+    // or nothing where the port may be empty (a gun is only ever the user's choice for a game).
+    void strip_light_guns(peripheral_profile &profile) const;
     // A user's change between two captures: those ports are the user's now.
     void note_user_change(const peripheral_profile &before, const peripheral_profile &after);
     // The layout to save: `captured` with the pads' plugs taken back out.

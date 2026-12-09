@@ -713,9 +713,12 @@ void imgui_emusyne_app::reset_port_layout() {
     settings.delete_game_port_layout(kind, fsys->port_layout_key);
     peripheral_profile profile;
     if (!settings.get_peripheral_profile(kind, profile) && fsys->has_construction_layout) profile = fsys->construction_layout;
-    EmuThread::Guard guard(emu_thread);
-    if (!profile.entries.empty()) apply_peripheral_profile(profile);
-    if (const char *core_key = AppSettings::sys_to_core_key(kind)) plug_connected_pads(*fsys, settings, core_key);
+    if (!fsys->port_layout_key.empty()) fsys->strip_light_guns(profile);
+    {
+        EmuThread::Guard guard(emu_thread);
+        if (!profile.entries.empty()) apply_peripheral_profile(profile);
+    }
+    if (const char *core_key = AppSettings::sys_to_core_key(kind)) reconcile_follow_plugs(*fsys, settings, core_key, this);
 }
 
 // The running game's key when it is the system `core_key` names, else empty.
@@ -725,6 +728,9 @@ static std::string running_layout_key(const full_system *fsys, const char *core_
     return running && std::strcmp(running, core_key) == 0 ? fsys->port_layout_key : std::string();
 }
 
+static std::vector<controller_port> running_controller_ports(const full_system *fsys, const char *core_key);
+static int effective_mouse_port(const full_system *fsys, const AppSettings &settings, const char *core_key);
+
 void imgui_emusyne_app::assign_mouse_port(const char *core_key, int port, bool replace) {
     if (!core_key || !core_key[0]) return;
     // A game's own (it describes the game's ports); with no game, the system's.
@@ -733,24 +739,24 @@ void imgui_emusyne_app::assign_mouse_port(const char *core_key, int port, bool r
     else
         settings.set_mouse_port(core_key, port);
     if (fsys) fsys->set_mouse_gun_port(port);
-    if (port < 1 || !fsys || !fsys->sys || !fsys->machine || !fsys->machine->devices) return;
-    const char *running = AppSettings::sys_to_core_key(fsys->sys->kind);
-    if (!running || std::strcmp(running, core_key) != 0) return;
-    for (const controller_port &candidate :
-         controller_ports(core_key, fsys->machine->devices.get(), fsys->machine->root_device_id)) {
-        if (candidate.number != port) continue;
-        const bool has_gun = candidate.occupant && light_gun_type(*candidate.occupant);
-        if (!has_gun && (!candidate.occupant || replace) && !candidate.built_in && candidate.gun && candidate.parent)
-            change_port_device(candidate.parent, candidate.port_id, candidate.gun->id.value);
-        break;
-    }
+    if (!fsys || !fsys->sys) return;
+    // Replacing what is there is the user's choice of a gun for this game: saved with its layout.
+    if (replace && port >= 1)
+        for (const controller_port &candidate : running_controller_ports(fsys, core_key))
+            if (candidate.number == port) {
+                if (candidate.occupant && !light_gun_type(*candidate.occupant) && !candidate.built_in &&
+                    candidate.gun && candidate.parent)
+                    change_port_device(candidate.parent, candidate.port_id, candidate.gun->id.value);
+                break;
+            }
+    // An empty port gets a gun that follows the mouse; the one it leaves goes if nothing else wants it.
+    reconcile_follow_plugs(*fsys, settings, core_key, this);
 }
 
 int imgui_emusyne_app::mouse_port(const char *core_key) const {
-    const std::string key = running_layout_key(fsys, core_key);
-    const int port = key.empty() ? settings.get_mouse_port(core_key) : settings.get_game_mouse_port(fsys->sys->kind, key);
+    const int port = effective_mouse_port(fsys, settings, core_key);
     if (port >= 0) return port;
-    // Not set: the first light gun plugged in.
+    // Not set, with no game: the first light gun plugged in.
     if (!fsys || !fsys->sys || !core_key) return 0;
     const char *running = AppSettings::sys_to_core_key(fsys->sys->kind);
     if (!running || std::strcmp(running, core_key) != 0) return 0;
@@ -806,17 +812,6 @@ int imgui_emusyne_app::pad_port(const char *core_key, int pad_index) const {
     return pad_index >= 0 && pad_index < static_cast<int>(ports.size()) ? ports[pad_index] : 0;
 }
 
-// The running machine's port `port` gets the system's standard controller when nothing is plugged in there.
-// The empty port `port` of the running machine, where the system's standard controller can plug in: null if the
-// machine isn't that system's or the port holds something.
-static const controller_port *empty_controller_port(const std::vector<controller_port> &ports, int port) {
-    for (const controller_port &candidate : ports)
-        if (candidate.number == port)
-            return !candidate.occupant && !candidate.built_in && candidate.standard && candidate.parent ? &candidate
-                                                                                                         : nullptr;
-    return nullptr;
-}
-
 static std::vector<controller_port> running_controller_ports(const full_system *fsys, const char *core_key) {
     if (!core_key || !fsys || !fsys->sys || !fsys->machine || !fsys->machine->devices) return {};
     const char *running = AppSettings::sys_to_core_key(fsys->sys->kind);
@@ -824,64 +819,88 @@ static std::vector<controller_port> running_controller_ports(const full_system *
     return controller_ports(core_key, fsys->machine->devices.get(), fsys->machine->root_device_id);
 }
 
-// The running machine's port `port` gets the system's standard controller when nothing is plugged in there. A
-// user's assignment keeps it in the peripheral profile (save_profile); a connected pad's plug follows the pads
-// each run and is not saved.
-static void plug_standard_controller(imgui_emusyne_app &app, const char *core_key, int port, bool save_profile) {
-    if (port < 1) return;
-    const std::vector<controller_port> ports = running_controller_ports(app.fsys, core_key);
-    const controller_port *empty = empty_controller_port(ports, port);
-    if (!empty) return;
-    if (save_profile) {
-        app.change_port_device(empty->parent, empty->port_id, empty->standard->id.value);
-    } else {
-        EmuThread::Guard guard(app.emu_thread);
+// The port whose light gun the mouse aims: the game's own setting (none until set), else with no game the system's
+// (unset: the first gun plugged in, -1).
+static int effective_mouse_port(const full_system *fsys, const AppSettings &settings, const char *core_key) {
+    const std::string key = running_layout_key(fsys, core_key);
+    if (key.empty()) return settings.get_mouse_port(core_key);
+    return std::max(settings.get_game_mouse_port(fsys->sys->kind, key), 0);
+}
+
+void reconcile_follow_plugs(full_system &fsys, const AppSettings &settings, const char *core_key,
+                            imgui_emusyne_app *app) {
+    if (!core_key || !fsys.sys || !fsys.machine || !fsys.machine->devices) return;
+    // What the inputs want: a controller on the keyboard's and each connected pad's port, the light gun on the mouse's.
+    bool want_controller[5]{}, want_gun[5]{};
+    if (const int kbd = settings.get_kbd_player(core_key); kbd >= 1 && kbd <= 4) want_controller[kbd] = true;
+    for (const int pad : resolve_pad_ports(settings, core_key, &fsys))
+        if (pad >= 1 && pad <= 4) want_controller[pad] = true;
+    if (const int mouse = effective_mouse_port(&fsys, settings, core_key); mouse >= 1 && mouse <= 4) want_gun[mouse] = true;
+    // A running machine changes with the emulation thread parked and the change recorded; one being set up directly.
+    const auto set_port = [&](device_instance_id parent, const std::string &port_id, std::string_view type) {
+        if (!app) return fsys.set_port_device_type(parent, port_id, type);
+        EmuThread::Guard guard(app->emu_thread);
+        return app->apply_port_device_type(parent, port_id, type);
+    };
+    std::vector<controller_port> ports = running_controller_ports(&fsys, core_key);
+    const auto port_numbered = [&](int number) -> const controller_port * {
+        for (const controller_port &port : ports)
+            if (port.number == number) return &port;
+        return nullptr;
+    };
+    // A plug nothing wants any more goes, if it is still what was plugged.
+    std::vector<full_system::follow_plug> leaving;
+    std::erase_if(fsys.auto_plugged, [&](const auto &entry) {
+        const int port = entry.second.port;
+        if (port >= 1 && port <= 4 && (want_controller[port] || want_gun[port])) return false;
+        leaving.push_back(entry.second);
+        return true;
+    });
+    for (const full_system::follow_plug &plug : leaving) {
+        const controller_port *port = port_numbered(plug.port);
+        if (port && port->occupant && port->occupant->id.value == plug.type && port->parent && !port->built_in)
+            set_port(port->parent, port->port_id, "");
+    }
+    if (!leaving.empty()) ports = running_controller_ports(&fsys, core_key);
+    // Empty ports an input wants get its device.
+    for (int number = 1; number <= 4; ++number) {
+        const controller_port *port = port_numbered(number);
+        if (!port || port->occupant || port->built_in || !port->parent) continue;
+        const device_type_description *type = want_gun[number] ? port->gun : want_controller[number] ? port->standard
+                                                                                                     : nullptr;
+        if (!type) continue;
         peripheral_profile before, after;
-        app.fsys->capture_layout(before);
-        if (app.apply_port_device_type(empty->parent, empty->port_id, empty->standard->id.value) &&
-            app.fsys->capture_layout(after))
-            app.fsys->note_auto_plug(before, after);
+        fsys.capture_layout(before);
+        if (set_port(port->parent, port->port_id, type->id.value) && fsys.capture_layout(after))
+            fsys.note_auto_plug(before, after, number);
     }
 }
 
-void plug_connected_pads(full_system &fsys, const AppSettings &settings, const char *core_key) {
-    for (const int port : resolve_pad_ports(settings, core_key, &fsys)) {
-        if (port < 1) continue;
-        const std::vector<controller_port> ports = running_controller_ports(&fsys, core_key);
-        if (const controller_port *empty = empty_controller_port(ports, port)) {
-            peripheral_profile before, after;
-            fsys.capture_layout(before);
-            if (fsys.set_port_device_type(empty->parent, empty->port_id, empty->standard->id.value) &&
-                fsys.capture_layout(after))
-                fsys.note_auto_plug(before, after);
-        }
-    }
-}
-
-void imgui_emusyne_app::plug_new_pads() {
-    static int last_pads = -1;
-    static const void *last_machine = nullptr;
-    const int pads = gp::count();
-    const void *machine = fsys && fsys->machine ? fsys->machine.get() : nullptr;
+void imgui_emusyne_app::follow_inputs() {
+    static u32 revision = ~0u;
+    static int pads = -1;
+    static const void *machine = nullptr;
+    static std::string key;
+    const void *now = fsys && fsys->machine ? fsys->machine.get() : nullptr;
     const char *core_key = fsys && fsys->sys ? AppSettings::sys_to_core_key(fsys->sys->kind) : nullptr;
-    // Pads connected before the machine started are not new to it.
-    if (machine != last_machine) last_pads = pads;
-    last_machine = machine;
-    if (pads <= last_pads || !core_key) {
-        last_pads = pads;
+    if (!now || !core_key) {
+        machine = nullptr;
         return;
     }
-    const std::vector<int> ports = pad_ports(core_key);
-    for (int i = std::max(last_pads, 0); i < pads; ++i)
-        if (!settings.has_pad_player(core_key, i)) plug_standard_controller(*this, core_key, ports[i], false);
-    last_pads = pads;
+    if (revision == settings.input_revision() && pads == gp::count() && machine == now && key == fsys->port_layout_key)
+        return;
+    revision = settings.input_revision();
+    pads = gp::count();
+    machine = now;
+    key = fsys->port_layout_key;
+    reconcile_follow_plugs(*fsys, settings, core_key, this);
 }
 
 void imgui_emusyne_app::assign_input_port(const char *core_key, int pad_index, int port) {
     if (!core_key || !core_key[0]) return;
     if (pad_index < 0) settings.set_kbd_player(core_key, port);
     else settings.set_pad_player(core_key, pad_index, port);
-    plug_standard_controller(*this, core_key, port, true);
+    if (fsys) reconcile_follow_plugs(*fsys, settings, core_key, this);
 }
 
 bool imgui_emusyne_app::apply_peripheral_profile(const peripheral_profile &profile) {
@@ -5321,8 +5340,7 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
         assignment.pads = gp::count();
         assignment.kbd_player = settings.get_kbd_player(core_key); // 1..4, or 0 = none
         // 1..4, 0 none, -1 the first gun: the game's own, else (no game) the system's.
-        assignment.mouse_port = fsys->port_layout_key.empty() || !fsys->sys
-            ? settings.get_mouse_port(core_key) : settings.get_game_mouse_port(fsys->sys->kind, fsys->port_layout_key);
+        assignment.mouse_port = effective_mouse_port(fsys, settings, core_key);
         for (int &pad : assignment.pad_for_player) pad = -1;
         const std::vector<int> pad_ports = resolve_pad_ports(settings, core_key, fsys);
         for (int i = static_cast<int>(pad_ports.size()) - 1; i >= 0; i--) {
@@ -17218,7 +17236,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         { u64 _in0=SDL_GetTicksNS();
             bool chassis_reset = false;
             if (!(gui_mt && replaying)) {
-                plug_new_pads(); // before the input lock: plugging waits for the emulation thread
+                follow_inputs(); // before the input lock: plugging waits for the emulation thread
                 std::unique_lock<std::mutex> input_lock;
                 if (pc_gui_mt || xbox_gui_mt)
                     input_lock = std::unique_lock<std::mutex>(

@@ -87,10 +87,14 @@ void set_xbox_frame_limit_setting(AppSettings &settings, const std::string &game
 int xbox_display_frame_limit(double machine_fps);
 // The vblanks a frame a game is held to under its setting (XBOX::core::frame_limit; 0 not held).
 int xbox_frame_limit_vblanks(AppSettings &settings, const std::string &game_id, double machine_fps);
-// Each connected host pad's port (resolve_pad_ports) that is empty on `fsys`'s machine gets the system's standard
-// controller, over what the peripheral profile left empty; nothing there is replaced. Not saved in the profile: it
-// follows the pads each run. Called when the profile is applied (full_system::apply_core_options).
-void plug_connected_pads(full_system &fsys, const AppSettings &settings, const char *core_key);
+struct imgui_emusyne_app;
+// Plugs and unplugs what follows the inputs: the keyboard's and each connected pad's port gets the system's standard
+// controller, the mouse's port its light gun, where empty; a device plugged in only for an input goes when nothing
+// is assigned to its port any more. Never touches what the user put there. Not saved in a layout. `app` given: a
+// running machine (the emulation thread parked, the change recorded); null: one being set up
+// (full_system::apply_core_options).
+void reconcile_follow_plugs(full_system &fsys, const AppSettings &settings, const char *core_key,
+                            imgui_emusyne_app *app);
 
 struct imgui_emusyne_app {
     void render_source_list_view(bool update_dasm_scroll);
@@ -472,9 +476,9 @@ struct imgui_emusyne_app {
     // lowest of the system's ports no other pad has, in pad order.
     [[nodiscard]] std::vector<int> pad_ports(const char *core_key) const;
     [[nodiscard]] int pad_port(const char *core_key, int pad_index) const;
-    // A pad newly connected that lands on an empty port of the running machine by that default gets the system's
-    // standard controller plugged in there. Once a frame, before update_input.
-    void plug_new_pads();
+    // Once a frame, before update_input: when the inputs' assignments, the pads or the game change,
+    // reconcile_follow_plugs.
+    void follow_inputs();
     // Assigns the host mouse to the light gun on port `port` (0: none). On the running machine an empty port gets the
     // system's light gun; one holding another device gets it only with `replace` (the user chose to replace it).
     void assign_mouse_port(const char *core_key, int port, bool replace);

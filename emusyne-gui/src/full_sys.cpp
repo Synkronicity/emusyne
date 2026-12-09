@@ -1668,12 +1668,66 @@ static const peripheral_profile_entry *layout_entry(const peripheral_profile &pr
     return nullptr;
 }
 
-void full_system::note_auto_plug(const peripheral_profile &before, const peripheral_profile &after) {
+void full_system::note_auto_plug(const peripheral_profile &before, const peripheral_profile &after, int port) {
     for (const peripheral_profile_entry &entry : after.entries) {
         if (entry.device_type_id.empty()) continue;
         const peripheral_profile_entry *was = layout_entry(before, entry.port_path);
-        if (was && was->device_type_id.empty()) auto_plugged[entry.port_path] = entry.device_type_id;
+        if (was && was->device_type_id.empty()) auto_plugged[entry.port_path] = {entry.device_type_id, port};
     }
+}
+
+// Titles known to need a light gun, by port_layout_key: they start with one where the system's profile has it. None
+// yet.
+static bool title_wants_light_gun(std::string_view layout_key) {
+    static constexpr std::string_view titles[] = {""};
+    if (layout_key.empty()) return false;
+    for (const std::string_view title : titles)
+        if (!title.empty() && title == layout_key) return true;
+    return false;
+}
+
+void full_system::strip_light_guns(peripheral_profile &profile) const {
+    if (!machine || !machine->devices) return;
+    const device_instance *root = machine->devices->find_device(machine->root_device_id);
+    if (!root || !root->type) return;
+    const hardware_catalog &catalog = get_hardware_catalog();
+    std::vector<std::string> removed; // guns' paths: what sits under them goes too
+    peripheral_profile result;
+    for (const peripheral_profile_entry &entry : profile.entries) {
+        if (std::any_of(removed.begin(), removed.end(),
+                        [&](const std::string &gun) { return entry.port_path.starts_with(gun + "/"); }))
+            continue;
+        const device_type_description *type =
+            entry.device_type_id.empty() ? nullptr : catalog.find_device_type({entry.device_type_id});
+        if (!type || !light_gun_type(*type)) {
+            result.entries.push_back(entry);
+            continue;
+        }
+        // The port's description: on the root, or on the device the profile puts at the parent path.
+        const size_t slash = entry.port_path.rfind('/');
+        const device_type_description *parent = root->type;
+        if (slash != std::string::npos) {
+            const peripheral_profile_entry *above = layout_entry(profile, entry.port_path.substr(0, slash));
+            parent = above && !above->device_type_id.empty() ? catalog.find_device_type({above->device_type_id})
+                                                              : nullptr;
+        }
+        const std::string_view port_id =
+            slash == std::string::npos ? std::string_view(entry.port_path)
+                                       : std::string_view(entry.port_path).substr(slash + 1);
+        std::string replacement;
+        if (parent)
+            for (const device_port_description &port : parent->ports) {
+                if (port.id.value != port_id || !port.min_occupants) continue;
+                for (const attachment_compatibility &candidate : catalog.find_compatible_endpoints(port))
+                    if (candidate.device && candidate.device->factory && !light_gun_type(*candidate.device)) {
+                        replacement = std::string(candidate.device->id.value);
+                        break;
+                    }
+            }
+        removed.push_back(entry.port_path);
+        result.entries.push_back({.port_path = entry.port_path, .device_type_id = replacement});
+    }
+    profile = std::move(result);
 }
 
 void full_system::note_user_change(const peripheral_profile &before, const peripheral_profile &after) {
@@ -1690,8 +1744,8 @@ peripheral_profile full_system::layout_to_save(const peripheral_profile &capture
     peripheral_profile result;
     // The pads' plugs still in place.
     std::vector<std::string> plugged;
-    for (const auto &[path, type] : auto_plugged)
-        if (const peripheral_profile_entry *now = layout_entry(captured, path); now && now->device_type_id == type)
+    for (const auto &[path, plug] : auto_plugged)
+        if (const peripheral_profile_entry *now = layout_entry(captured, path); now && now->device_type_id == plug.type)
             plugged.push_back(path);
     for (const peripheral_profile_entry &entry : captured.entries) {
         bool inside = false, plug = false;
@@ -2435,16 +2489,20 @@ void full_system::apply_core_options(AppSettings &settings, const char *core_key
     port_layout_key = compute_port_layout_key();
     if (!port_layout_key.empty())
         settings.move_game_settings(core_key, legacy_game_settings_id().c_str(), game_settings_id().c_str());
+    // A saved machine started with no game keeps its own last ports (its dashboard's); with a game in, the bundle's
+    // ports never count. Only a layout the user chose for this game may hold a light gun.
     const std::string game_id = peripheral_profile_game_id();
-    bool have_layout = false;
+    bool have_layout = false, users_layout = false;
     if (settings.has_game_peripheral_profile_selection(sys->kind, game_id))
-        have_layout = settings.get_peripheral_profile(sys->kind, game_id, profile);
-    if (!have_layout) have_layout = settings.get_game_port_layout(sys->kind, port_layout_key, profile);
-    if (!have_layout) have_layout = settings.get_peripheral_profile(sys->kind, profile);
-    if (!have_layout && has_construction_layout) {
+        users_layout = have_layout = settings.get_peripheral_profile(sys->kind, game_id, profile);
+    if (!have_layout) users_layout = have_layout = settings.get_game_port_layout(sys->kind, port_layout_key, profile);
+    const bool bundle_ports = from_machine_bundle && port_layout_key.empty();
+    if (!have_layout && !bundle_ports) have_layout = settings.get_peripheral_profile(sys->kind, profile);
+    if (!have_layout && !bundle_ports && has_construction_layout) {
         profile = construction_layout;
         have_layout = !profile.entries.empty();
     }
+    if (have_layout && !users_layout && !title_wants_light_gun(port_layout_key)) strip_light_guns(profile);
     auto_plugged.clear();
     if (have_layout) {
         session_error profile_error;
@@ -2457,8 +2515,9 @@ void full_system::apply_core_options(AppSettings &settings, const char *core_key
             std::fprintf(stderr, "\nPeripheral profile rejected: %s\n", profile_error.message.c_str());
         }
     }
-    // A pad already connected gets a controller on its empty port before the game first looks at its ports.
-    plug_connected_pads(*this, settings, core_key);
+    // The keyboard's and connected pads' ports get a controller, the mouse's its gun, where empty, before the game
+    // first looks at its ports.
+    reconcile_follow_plugs(*this, settings, core_key, nullptr);
 
     // Sync save/SRAM directory preferences
     restore_persistent_stores_from_state = settings.effective_restore_persistent_stores_from_state(core_key);
@@ -3399,6 +3458,7 @@ bool full_system::setup_system_from_machine_bundle(const char *path, const machi
     session_error layout_error;
     has_construction_layout = machine->devices->capture_peripheral_profile(machine->root_device_id,
                                                                            construction_layout, layout_error);
+    from_machine_bundle = true;
     release_voices();
     if (!input_record_apply_hardware_topology(*machine->devices, manifest.topology, error)) {
         last_setup_error = "Could not restore the saved peripherals: " + error.message;
