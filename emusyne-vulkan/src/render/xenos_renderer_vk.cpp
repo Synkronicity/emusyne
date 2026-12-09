@@ -131,7 +131,10 @@ std::pair<u64, u64> place_resolve(std::map<u32, V> &copies, u32 base, u32 need, 
     joined.clear();
     u64 lo = base, hi = u64{base} + need;
     for (auto it = copies.begin(); it != copies.end();) {
-        const bool overlaps = it->first < hi && u64{it->first} + it->second.size > base;
+        // (Carried on, one that only touches its own range is joined too: capture's chain. Touching
+        // the union grown from others does not join: no run of neighbours.)
+        const u64 end = u64{it->first} + it->second.size;
+        const bool overlaps = (it->first < hi && end > base) || (chain && (it->first == u64{base} + need || end == base));
         if ((chain && overlaps) || it->first == base) {
             if (chain) lo = std::min<u64>(lo, it->first), hi = std::max<u64>(hi, u64{it->first} + it->second.size);
             joined.emplace_back(it->first, std::move(it->second));
@@ -2848,10 +2851,15 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         u64 written{};
         untile_push push{};
         u32 rows{};
-        // A texture running past its copy's pending range (texture_overlay_begin): its captured bytes,
-        // the copy's [seed_from, + seed_bytes) laid over them at seed_to; decoded from these.
+        // A texture running past its copy's pending range, or over several copies
+        // (texture_overlay_begin): its captured bytes, each copy's [from, + bytes) laid over them at
+        // `to` (the newest last); decoded from these.
         buffer seed;
-        u32 seed_from{}, seed_to{}, seed_bytes{};
+        struct lay {
+            u32 base{}, from{}, to{}, bytes{};
+            u64 written{};
+        };
+        std::vector<lay> lays;
     };
     std::vector<std::vector<pending_decode>> decodes(commands.size());
     struct walked_memory {
@@ -2958,9 +2966,29 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                     made.buffers.push_back(d.seed);
                     std::memcpy(d.seed.mapped, bytes.data(), bytes.size());
                     vmaFlushAllocation(vk->allocator, d.seed.allocation, 0, VK_WHOLE_SIZE);
-                    d.seed_from = from - home_base;
-                    d.seed_to = from - address;
-                    d.seed_bytes = std::min<u32>(c.texture_overlay_end[slot] - from, static_cast<u32>(bytes.size()) - d.seed_to);
+                    // Every copy over the range, the newest last; decoded after the last of them made.
+                    const u32 ob = c.texture_overlay_begin[slot], oe = c.texture_overlay_end[slot];
+                    size_t after = home->made_at == SIZE_MAX ? 0 : home->made_at + 1;
+                    for (const auto &[b, m] : walked) {
+                        if (b >= oe) break;
+                        if (u64{b} + m.size <= ob) continue;
+                        const u32 at = std::max(ob, b), end = static_cast<u32>(std::min<u64>(oe, u64{b} + m.size));
+                        if (at - address >= bytes.size()) continue;
+                        const u32 n = std::min<u32>(end - at, static_cast<u32>(bytes.size()) - (at - address));
+                        if (!n) continue;
+                        d.lays.push_back({b, at - b, at - address, n, m.written});
+                        if (m.made_at != SIZE_MAX) after = std::max(after, m.made_at + 1);
+                    }
+                    std::sort(d.lays.begin(), d.lays.end(), [](const auto &x, const auto &y) { return x.written < y.written; });
+                    d.base = home_base;
+                    d.written = home->written;
+                    d.rows = rows;
+                    d.push = {0u, width, height, pitch, faces, stride, tiled ? 1u : 0u, (f[1] >> 6) & 3, static_cast<u32>(kind), texel_log2, f[0],
+                              home->size, std::ldexp(1.0f, static_cast<i32>(f[3] << 13) >> 26), 0, 0, 0};
+                    bound.images[used] = {sampler(f, !filterable(host)), d.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                    bound.binding[slot] = used++;
+                    decodes[after].push_back(std::move(d));
+                    continue;
                 }
                 d.base = home_base;
                 d.written = home->written;
@@ -3375,15 +3403,24 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
     const auto decode_textures = [&](std::vector<pending_decode> &list) -> bool {
         memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
-        // The copies' bytes over the captured ones first, where a texture runs past them.
+        // The copies' bytes over the captured ones first, where a texture runs past them or over
+        // several (one after another where they may overlap: the newest last).
         bool laid = false;
         for (auto &d : list) {
-            const auto m = memories.find(d.base);
-            if (!d.seed.handle || m == memories.end() || d.seed_from >= m->second.size) continue;
-            const VkBufferCopy region{d.seed_from, d.seed_to, std::min(d.seed_bytes, m->second.size - d.seed_from)};
-            if (!region.size) continue;
-            vkCmdCopyBuffer(cb, m->second.bytes.handle, d.seed.handle, 1, &region);
-            laid = true;
+            if (!d.seed.handle) continue;
+            for (size_t k = 0; k < d.lays.size(); ++k) {
+                const auto &l = d.lays[k];
+                const auto m = memories.find(l.base);
+                if (m == memories.end() || l.from >= m->second.size) {
+                    report_unmodelled("xenos renderer", "a pending texture's GPU copy gone before its decode: RAM's bytes there", l.base);
+                    continue;
+                }
+                const VkBufferCopy region{l.from, l.to, std::min(l.bytes, m->second.size - l.from)};
+                if (!region.size) continue;
+                if (laid && k) memory_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+                vkCmdCopyBuffer(cb, m->second.bytes.handle, d.seed.handle, 1, &region);
+                laid = true;
+            }
         }
         if (laid) memory_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, untile_pipeline);

@@ -28,6 +28,11 @@ struct export_run {
     u64 ram_size{};
     // The draw: its initiator, and its indices' base and size (VGT_DMA_BASE, VGT_DMA_SIZE).
     u32 initiator{}, dma_base{}, dma_size{};
+    // Before it reads RAM (its indices and vertex streams, first) or writes it (each export): the
+    // command processor puts there what the GPU holds newer (resolves kept on the GPU). False with
+    // `why` where the machine stops. Unset: nothing.
+    bool (*touch)(void *context, u32 at, u32 bytes, char *why, size_t why_size){};
+    void *touch_context{};
 };
 
 // Runs the shader for each of the draw's vertices and makes its memory exports: false with `why`

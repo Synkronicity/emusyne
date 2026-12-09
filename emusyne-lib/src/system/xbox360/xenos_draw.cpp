@@ -895,15 +895,22 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // resolves' destinations all kept so, their copies are carried on, joined into one (chain);
         // else it starts from the bytes captured here, and only a rectangle over the whole surface
         // may go on past another pending resolve's (nothing of the old surface is kept).
+        // One that only touches a pending one's (ends where it begins, or begins where it ends) is
+        // carried on with it too: the 17559 kernel resolves a 1280x720 front buffer as three bands,
+        // the second's extent ending where the third begins, and a texture over the whole surface
+        // (Dishonored reads it every frame) finds it in one copy (2026-12-09).
         const u32 dest = out.reg(CTX::RB_COPY_DEST_BASE);
-        bool overlapped = false, same = true;
-        for (const auto &p : unsettled)
-            if (u64{dest} < p.end && u64{dest} + dest_bytes > p.begin) {
-                overlapped = true;
+        bool overlapped = false, reached = false, same = true;
+        for (const auto &p : unsettled) {
+            const bool over = u64{dest} < p.end && u64{dest} + dest_bytes > p.begin;
+            if (over || u64{dest} == p.end || u64{dest} + dest_bytes == p.begin) {
+                overlapped |= over;
+                reached = true;
                 same &= p.gpu;
             }
+        }
         out.gpu_memory = gpu_memory_on();
-        out.chain = out.gpu_memory && overlapped && same;
+        out.chain = out.gpu_memory && reached && same;
         if (overlapped && !out.chain && (out.rect_x || out.rect_y || out.rect_w < pitch || out.rect_h < height)) {
             out.needs_settle = true;
             out.needs_settle_why = "a resolve into part of a pending one's destination";

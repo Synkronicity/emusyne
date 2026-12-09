@@ -1184,9 +1184,6 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     // the resolves and writes before them (xenos_export.h).
     if (loaded[0] && loaded[0]->parsed && loaded[0]->program.memory_export) {
         if (jobs_unsettled && !settle_pending("a memory export", why, why_size)) return false;
-        // Its reads and writes are RAM's: every kept resolve put there first (where it writes is
-        // known only as it runs).
-        if (keep_resolves && !release_kept(0, ~0u, why, why_size, 2)) return false;
         export_run er;
         er.vs = &loaded[0]->program;
         er.met = UCODE::guards_met(loaded[0]->program, std::span<const u32, UCODE::BOOL_COUNT>(file.data() + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
@@ -1196,6 +1193,19 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         er.initiator = initiator;
         er.dma_base = dma_base;
         er.dma_size = dma_size;
+        // Its reads and writes are RAM's: kept resolves where it reads (its indices and streams)
+        // and where each export writes put there first (export_run::touch).
+        if (keep_resolves) {
+            er.touch_context = this;
+            er.touch = [](void *c, u32 at, u32 bytes, char *why, size_t why_size) {
+                auto &self = *static_cast<core *>(c);
+                for (const auto &p : self.pending)
+                    if (p.kept && at < p.end && u64{at} + bytes > p.begin)
+                        return self.release_kept(at & ~0xfffu, static_cast<u32>(std::min<u64>((u64{at} + bytes + 0xfff) & ~u64{0xfff}, 0xffffffffu)),
+                                                 why, why_size, 2);
+                return true;
+            };
+        }
         std::vector<std::pair<u32, u32>> written;
         u64 vertices = 0;
         if (!run_memory_exports(er, written, vertices, why, why_size)) return false;
@@ -1474,7 +1484,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
             if (chained) {
                 std::vector<u32> joined;
                 for (const auto &q : pending)
-                    if (q.gpu && q.begin < p.end && q.end > p.begin) joined.push_back(q.region);
+                    if (q.gpu && q.begin <= p.end && q.end >= p.begin) joined.push_back(q.region); // touching too (capture's chain)
                 for (auto &q : pending)
                     if (std::find(joined.begin(), joined.end(), q.region) != joined.end()) q.region = p.region;
             }

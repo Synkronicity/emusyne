@@ -226,6 +226,8 @@ struct machine {
     std::array<vec, EXPORT_ELEMENTS> em{};
     bool ea_written{};
     std::array<u32, EXPORT_ELEMENTS> em_mask{};
+    // The last page an export's write found holding nothing kept on the GPU (export_run::touch).
+    u32 clean_page{~0u};
 
     vec constant(u32 index) const {
         const u32 *c = r.file + 0x4000 + 4 * index;
@@ -387,6 +389,10 @@ struct machine {
         }
         const u64 at = (4ull * (x & 0x3fffffff) + u64{index} * size) & RAM_MASK;
         if (at + size > r.ram_size) return fail(why, why_size, "a memory export outside RAM", static_cast<u32>(at));
+        if (r.touch && ((at >> 12) != clean_page || ((at + size - 1) >> 12) != clean_page)) {
+            if (!r.touch(r.touch_context, static_cast<u32>(at), size, why, why_size)) return false;
+            if ((at >> 12) == ((at + size - 1) >> 12)) clean_page = static_cast<u32>(at >> 12);
+        }
         std::memcpy(r.ram + at, bytes.data(), size);
         if (!written.empty() && written.back().first + written.back().second == at) written.back().second += size;
         else written.emplace_back(static_cast<u32>(at), size);
@@ -535,6 +541,8 @@ bool run_memory_exports(const export_run &r, std::vector<std::pair<u32, u32>> &w
         const u32 reset = r.file[CTX::VGT_MULTI_PRIM_IB_RESET_INDX] & 0xffffff;
         std::unordered_set<u32> seen;
         note_read(address, index_32 ? 4ull * count : 4ull * ((count + 1) / 2));
+        if (r.touch && !r.touch(r.touch_context, address, static_cast<u32>(index_32 ? 4ull * count : 4ull * ((count + 1) / 2)), why, why_size))
+            return false;
         for (u32 i = 0; i < count; ++i) {
             const u64 at = index_32 ? address + 4ull * i : address + 4ull * (i / 2);
             if (at + 4 > r.ram_size) return fail(why, why_size, "a memory export draw's indices outside RAM", static_cast<u32>(at));
@@ -549,12 +557,15 @@ bool run_memory_exports(const export_run &r, std::vector<std::pair<u32, u32>> &w
     } else {
         return fail(why, why_size, "a memory export draw's indices from the packet", r.initiator);
     }
-    // A dump's copy of the streams its vertex fetches read, whole.
-    if (g_reads)
+    // A dump's copy of the streams its vertex fetches read, whole; what the GPU holds newer there
+    // put into RAM first.
+    if (g_reads || r.touch)
         for (const auto &st : r.vs->steps)
             if (st.what == UCODE::step::kind::vertex_fetch) {
                 const u32 d0 = r.file[0x4800 + 2 * st.vfetch.slot], d1 = r.file[0x4800 + 2 * st.vfetch.slot + 1];
-                note_read((d0 & ~3u) & RAM_MASK, 4ull * ((d1 >> 2) & 0xffffff));
+                const u32 at = (d0 & ~3u) & RAM_MASK, bytes = static_cast<u32>(std::min<u64>(4ull * ((d1 >> 2) & 0xffffff), RAM_MASK + 1ull - at));
+                if (g_reads) note_read(at, bytes);
+                if (r.touch && !r.touch(r.touch_context, at, bytes, why, why_size)) return false;
             }
     machine m{r, written, why, why_size};
     for (const u32 i : indices) {
