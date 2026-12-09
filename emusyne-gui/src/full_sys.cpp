@@ -4167,8 +4167,24 @@ std::string full_system::compute_port_layout_key() const {
         }
     }
 #endif
-    const std::string media = game_settings_id();
-    return media.empty() ? std::string() : "game:" + media;
+    // The game file's own name, so moving the library keeps its layout: a multi-file image (a sheet and its
+    // tracks) by the folder that holds it; a game launched from a folder by that folder's name.
+    std::filesystem::path media;
+    if (const std::string disc = xbox_disc_path(sys, machine.get(), construction_request); !disc.empty()) media = disc;
+    else if (!ROMs.files.empty()) media = std::filesystem::path(ROMs.files[0].path) / ROMs.files[0].name;
+    else if (!launch_path.empty()) media = launch_path;
+    else return {};
+    media = media.lexically_normal();
+    if (!media.has_filename()) media = media.parent_path();
+    std::string ext = media.extension().generic_string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](u8 c) { return static_cast<char>(std::tolower(c)); });
+    static constexpr std::string_view multi_file[]{".cue", ".gdi", ".ccd", ".mds", ".toc", ".m3u",
+                                                   ".bin", ".img", ".sub", ".raw", ".mdf"};
+    const bool in_set = std::find(std::begin(multi_file), std::end(multi_file), ext) != std::end(multi_file);
+    std::string name = (in_set && media.has_parent_path() ? media.parent_path().filename() : media.filename()).generic_string();
+    if (name.empty()) return {};
+    std::transform(name.begin(), name.end(), name.begin(), [](u8 c) { return static_cast<char>(std::tolower(c)); });
+    return "file:" + name;
 }
 
 std::string full_system::peripheral_profile_game_id() const {
