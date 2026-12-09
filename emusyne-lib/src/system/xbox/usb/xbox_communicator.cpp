@@ -112,26 +112,32 @@ std::span<const u8> communicator::descriptor(u8 type, u8 index) const {
 
 // SET_FEATURE (03h), vendor, to an interface: wIndex 0 the sample rate (wValue 100h | its index), wIndex 1 the
 // microphone's AGC (wValue 1 on, 0 off). The index is the feature, not the interface, so either takes both.
+// The karaoke module takes the rate request past the Communicator's five indices: Karaoke Revolution opens it with
+// index 7, the 48 kHz its endpoint is sized for (96-byte packets; RESEARCH F2, F3). Indices 5 and 6 are not known.
+// Its other requests are not documented: a zero-length class or vendor request it does not know is acknowledged and
+// reported once, by its type, request, value and index (RESEARCH F4).
 bool communicator::request(const ::USB::setup_packet &s, std::span<const u8>, std::vector<u8> &) {
-    // The karaoke module's requests are not documented: a zero-length class or vendor request it does not know is
-    // acknowledged and reported once, by its type, request, value and index.
-    if (kind == variant::karaoke && !(s.request_type == 0x41 && s.request == 0x03)) {
-        if ((s.request_type & 0x80) || s.length || !(s.request_type & 0x60)) return false;
-        report_unmodelled("xbox-karaoke-mic", "request (type<<56 | request<<48 | value<<32 | index)",
-                          static_cast<u64>(s.request_type) << 56 | static_cast<u64>(s.request) << 48 |
-                              static_cast<u64>(s.value) << 32 | s.index);
+    const bool set_feature = s.request_type == 0x41 && s.request == 0x03;
+    if (set_feature && s.index == 0 && (s.value & 0xff00) == 0x0100) {
+        const u8 index = static_cast<u8>(s.value);
+        if (index <= 4) {
+            set_rate(index);
+            return true;
+        }
+        if (kind != variant::karaoke) return false;
+        if (index == 7) set_rate_hz(48000);
+        else report_unmodelled("xbox-karaoke-mic", "rate index (the rate it runs at kept)", index);
         return true;
     }
-    if (s.request_type != 0x41 || s.request != 0x03) return false;
-    if (s.index == 0 && (s.value & 0xff00) == 0x0100 && (s.value & 0xff) <= 4) {
-        set_rate(static_cast<u8>(s.value & 0xff));
-        return true;
-    }
-    if (s.index == 1) {
+    if (set_feature && s.index == 1) {
         agc = s.value & 1;
         return true;
     }
-    return false;
+    if (kind != variant::karaoke || (s.request_type & 0x80) || s.length || !(s.request_type & 0x60)) return false;
+    report_unmodelled("xbox-karaoke-mic", "request (type<<56 | request<<48 | value<<32 | index)",
+                      static_cast<u64>(s.request_type) << 56 | static_cast<u64>(s.request) << 48 |
+                          static_cast<u64>(s.value) << 32 | s.index);
+    return true;
 }
 
 void communicator::take_from_host() {

@@ -668,6 +668,10 @@ void karaoke_microphone() {
             "one class-79h interface, isochronous IN 81h, 96 bytes");
     require(h.control(6, 8, setup(0, 9, 1, 0, 0)).status_code == 0, "SET_CONFIGURATION");
     require(h.control(6, 8, setup(0x41, 0x0b, 1, 0, 0)).status_code == 0, "an unknown zero-length vendor request is acknowledged");
+    require(h.control(6, 8, setup(0x41, 3, 0x0101, 0, 0)).status_code == 0 && mic.rate() == 11025,
+            "the Communicator's rate request");
+    require(h.control(6, 8, setup(0x41, 3, 0x0107, 0, 0)).status_code == 0 && mic.rate() == 48000,
+            "rate index 7, Karaoke Revolution's: 48 kHz");
     const auto iso = [&](u32 buffer, u32 packet) {
         const u32 dummy = h.alloc(32), at = (h.alloc(64) + 31) & ~31u;
         h.w32(at, (not_accessed << 28) | (0u << 24) | ((h.hc.frame_number + 1) & 0xffff));
