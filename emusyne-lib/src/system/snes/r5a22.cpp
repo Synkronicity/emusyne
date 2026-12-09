@@ -739,12 +739,33 @@ u32 core::dma_run()
 
 template<bool do_debug>
 static void do_run_dma(void *ptr, u64 key, u64 clock, u32 jitter);
+template<bool do_debug>
+static void do_run_cpu(void *ptr, u64 key, u64 clock, u32 jitter);
+
+// DRAM refresh: the bus cycle in progress finishes, then the CPU or DMA waits 40 master clocks
+// (five 8-clock steps; the multiply/divide unit keeps counting through them).
+template<bool do_debug, bool dma>
+static void dram_refresh_stall(SNES::core *snes, core *th, u64 clock)
+{
+    th->sch.dram_refresh_pending = 0;
+    for (u32 i = 0; i < 5; i++) th->cycle_alu();
+    th->sch.cpu_next_fire = clock + 40;
+    th->sch.cpu_is_dma = dma;
+    if constexpr (dma)
+        snes->scheduler.only_add_abs(static_cast<i64>(clock) + 40, 0, snes, &do_run_dma<false>, &do_run_dma<true>, nullptr);
+    else
+        snes->scheduler.only_add_abs(static_cast<i64>(clock) + 40, 0, snes, &do_run_cpu<false>, &do_run_cpu<true>, nullptr);
+}
 
 template<bool do_debug>
 static void do_run_cpu(void *ptr, u64 key, u64 clock, u32 jitter)
 {
     auto *snes = static_cast<SNES::core *>(ptr);
     core *th = &snes->r5a22;
+    if (th->sch.dram_refresh_pending) {
+        dram_refresh_stall<do_debug, false>(snes, th, clock);
+        return;
+    }
     if (th->status.dma_running) {
         do_run_dma<do_debug>(ptr, key, clock, jitter);
         return;
@@ -762,6 +783,10 @@ static void do_run_dma(void *ptr, u64 key, u64 clock, u32 jitter)
 {
     auto *snes = static_cast<SNES::core *>(ptr);
     core *th = &snes->r5a22;
+    if (th->sch.dram_refresh_pending) {
+        dram_refresh_stall<do_debug, true>(snes, th, clock);
+        return;
+    }
     u32 cost = th->dma_run<do_debug>();
     th->cycle_alu();
     th->sch.cpu_next_fire = static_cast<u64>(clock) + cost;
