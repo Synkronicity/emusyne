@@ -13,11 +13,26 @@ body:
       label: System
       options:
         - Xbox
-        - PC
+        - Apple IIe
+        - Apple Macintosh (Classic / Quadra)
+        - Atari 2600
+        - Casio PV-1000
+        - Commodore 64
+        - COSMAC VIP
         - Dreamcast
-        - PlayStation
+        - Galaksija
+        - Game Boy / Game Boy Color
+        - Game Boy Advance
         - Genesis / Mega Drive / 32X
-        - Other (say which in the title)
+        - Master System / Game Gear / SG-1000
+        - Neo Geo
+        - Neo Geo Pocket / Color
+        - NES
+        - Nintendo DS
+        - PC Engine / TurboGrafx-16
+        - PlayStation
+        - Super NES
+        - ZX Spectrum
     validations:
       required: true
   - type: dropdown
