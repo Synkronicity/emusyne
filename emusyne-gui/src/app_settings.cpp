@@ -3052,6 +3052,13 @@ void AppSettings::set_mouse_port(const char* core_key, int port)
     save();
 }
 
+bool AppSettings::has_pad_player(const char* core_key, int pad_index) const
+{
+    if (!core_key || !core_key[0] || pad_index < 0) return false;
+    const std::string sec = std::string("input.") + core_key + ".devices";
+    return m_ini.has(sec) && m_ini.get(sec).has(std::string("pad") + std::to_string(pad_index) + "_player");
+}
+
 void AppSettings::set_pad_player(const char* core_key, int pad_index, int player)
 {
     ++m_input_revision;

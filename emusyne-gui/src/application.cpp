@@ -715,10 +715,56 @@ int imgui_emusyne_app::mouse_port(const char *core_key) const {
     return 0;
 }
 
-void imgui_emusyne_app::assign_input_port(const char *core_key, int pad_index, int port) {
-    if (!core_key || !core_key[0]) return;
-    if (pad_index < 0) settings.set_kbd_player(core_key, port);
-    else settings.set_pad_player(core_key, pad_index, port);
+// Each connected pad's port (0: none): its saved one, else the lowest of the system's ports no other pad has, in pad
+// order, so two new pads take two ports. The keyboard and mouse don't count; with every port taken a pad gets none.
+// The running machine's ports when it is the system `core_key` names, else the catalog's.
+static std::vector<int> resolve_pad_ports(const AppSettings &settings, const char *core_key, const full_system *fsys) {
+    const int pads = gp::count();
+    std::vector<int> result(static_cast<size_t>(std::max(pads, 0)), 0);
+    if (!core_key || !core_key[0]) return result;
+    std::vector<int> saved(result.size(), -1);
+    bool taken[5]{};
+    for (int i = 0; i < pads; ++i)
+        if (settings.has_pad_player(core_key, i)) {
+            saved[i] = settings.get_pad_player(core_key, i);
+            if (saved[i] >= 1 && saved[i] <= 4) taken[saved[i]] = true;
+        }
+    std::vector<controller_port> ports;
+    bool resolved_ports = false;
+    for (int i = 0; i < pads; ++i) {
+        if (saved[i] >= 0) {
+            result[i] = saved[i];
+            continue;
+        }
+        if (!resolved_ports) {
+            const char *running = fsys && fsys->sys ? AppSettings::sys_to_core_key(fsys->sys->kind) : nullptr;
+            ports = running && std::strcmp(running, core_key) == 0 && fsys->machine && fsys->machine->devices
+                ? controller_ports(core_key, fsys->machine->devices.get(), fsys->machine->root_device_id)
+                : controller_ports(core_key, nullptr, 0);
+            resolved_ports = true;
+        }
+        for (const controller_port &port : ports) // by number
+            if (port.number >= 1 && port.number <= 4 && !taken[port.number]) {
+                result[i] = port.number;
+                taken[port.number] = true;
+                break;
+            }
+    }
+    return result;
+}
+
+std::vector<int> imgui_emusyne_app::pad_ports(const char *core_key) const {
+    return resolve_pad_ports(settings, core_key, fsys);
+}
+
+int imgui_emusyne_app::pad_port(const char *core_key, int pad_index) const {
+    const std::vector<int> ports = pad_ports(core_key);
+    return pad_index >= 0 && pad_index < static_cast<int>(ports.size()) ? ports[pad_index] : 0;
+}
+
+// The running machine's port `port` gets the system's standard controller when nothing is plugged in there.
+static void plug_standard_controller(imgui_emusyne_app &app, const char *core_key, int port) {
+    full_system *fsys = app.fsys;
     if (port < 1 || !fsys || !fsys->sys || !fsys->machine || !fsys->machine->devices) return;
     const char *running = AppSettings::sys_to_core_key(fsys->sys->kind);
     if (!running || std::strcmp(running, core_key) != 0) return;
@@ -726,9 +772,35 @@ void imgui_emusyne_app::assign_input_port(const char *core_key, int pad_index, i
          controller_ports(core_key, fsys->machine->devices.get(), fsys->machine->root_device_id)) {
         if (candidate.number != port) continue;
         if (!candidate.occupant && !candidate.built_in && candidate.standard && candidate.parent)
-            change_port_device(candidate.parent, candidate.port_id, candidate.standard->id.value);
+            app.change_port_device(candidate.parent, candidate.port_id, candidate.standard->id.value);
         break;
     }
+}
+
+void imgui_emusyne_app::plug_new_pads() {
+    static int last_pads = -1;
+    static const void *last_machine = nullptr;
+    const int pads = gp::count();
+    const void *machine = fsys && fsys->machine ? fsys->machine.get() : nullptr;
+    const char *core_key = fsys && fsys->sys ? AppSettings::sys_to_core_key(fsys->sys->kind) : nullptr;
+    // Pads connected before the machine started are not new to it.
+    if (machine != last_machine) last_pads = pads;
+    last_machine = machine;
+    if (pads <= last_pads || !core_key) {
+        last_pads = pads;
+        return;
+    }
+    const std::vector<int> ports = pad_ports(core_key);
+    for (int i = std::max(last_pads, 0); i < pads; ++i)
+        if (!settings.has_pad_player(core_key, i)) plug_standard_controller(*this, core_key, ports[i]);
+    last_pads = pads;
+}
+
+void imgui_emusyne_app::assign_input_port(const char *core_key, int pad_index, int port) {
+    if (!core_key || !core_key[0]) return;
+    if (pad_index < 0) settings.set_kbd_player(core_key, port);
+    else settings.set_pad_player(core_key, pad_index, port);
+    plug_standard_controller(*this, core_key, port);
 }
 
 bool imgui_emusyne_app::apply_peripheral_profile(const peripheral_profile &profile) {
@@ -5166,8 +5238,9 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
         assignment.kbd_player = settings.get_kbd_player(core_key); // 1..4, or 0 = none
         assignment.mouse_port = settings.get_mouse_port(core_key); // 1..4, 0 none, -1 the first gun
         for (int &pad : assignment.pad_for_player) pad = -1;
-        for (int i = gp::count() - 1; i >= 0; i--) {
-            int pl = settings.get_pad_player(core_key, i);
+        const std::vector<int> pad_ports = resolve_pad_ports(settings, core_key, fsys);
+        for (int i = static_cast<int>(pad_ports.size()) - 1; i >= 0; i--) {
+            const int pl = pad_ports[i];
             if (pl >= 1 && pl <= 4) assignment.pad_for_player[pl] = i; // reverse loop -> lowest index wins
         }
     }
@@ -9121,7 +9194,7 @@ void imgui_emusyne_app::render_settings_page_input()
                         ImGui::PushID(pi + 3000);
                         char label[96];
                         snprintf(label, sizeof(label), "Gamepad %d: %s", pi + 1, gp::name_idx(pi));
-                        port_row(label, "##pad_assign", settings.get_pad_player(dck, pi), pi);
+                        port_row(label, "##pad_assign", pad_port(dck, pi), pi);
                         ImGui::PopID();
                     }
                 }
@@ -17050,6 +17123,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         { u64 _in0=SDL_GetTicksNS();
             bool chassis_reset = false;
             if (!(gui_mt && replaying)) {
+                plug_new_pads(); // before the input lock: plugging waits for the emulation thread
                 std::unique_lock<std::mutex> input_lock;
                 if (pc_gui_mt || xbox_gui_mt)
                     input_lock = std::unique_lock<std::mutex>(

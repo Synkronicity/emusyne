@@ -456,6 +456,13 @@ struct imgui_emusyne_app {
     // names. On the running machine an empty port gets the system's standard controller; leaving a port unplugs
     // nothing.
     void assign_input_port(const char *core_key, int pad_index, int port);
+    // Each connected host pad's port on the system `core_key` names (0: none), by pad: its saved one, else the
+    // lowest of the system's ports no other pad has, in pad order.
+    [[nodiscard]] std::vector<int> pad_ports(const char *core_key) const;
+    [[nodiscard]] int pad_port(const char *core_key, int pad_index) const;
+    // A pad newly connected that lands on an empty port of the running machine by that default gets the system's
+    // standard controller plugged in there. Once a frame, before update_input.
+    void plug_new_pads();
     // Assigns the host mouse to the light gun on port `port` (0: none). On the running machine an empty port gets the
     // system's light gun; one holding another device gets it only with `replace` (the user chose to replace it).
     void assign_mouse_port(const char *core_key, int port, bool replace);

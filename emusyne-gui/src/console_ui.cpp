@@ -2599,7 +2599,7 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         const int pad = row.kind == settings_row::pad_player ? row.index : -1;
         std::vector<int> choices{0};
         for (const controller_port &port : assignable_ports(app, core_key)) choices.push_back(port.number);
-        const int now = pad >= 0 ? app.settings.get_pad_player(core_key, pad) : app.settings.get_kbd_player(core_key);
+        const int now = pad >= 0 ? app.pad_port(core_key, pad) : app.settings.get_kbd_player(core_key);
         const auto at = std::find(choices.begin(), choices.end(), now) - choices.begin();
         const auto n = static_cast<std::ptrdiff_t>(choices.size());
         const std::ptrdiff_t from = at == n ? 0 : at;
@@ -2867,7 +2867,7 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
     case console_ui::settings_row::stick_dpad: return app.settings.get_stick_as_dpad() ? "On" : "Off";
     case console_ui::settings_row::pad_player: case console_ui::settings_row::keyboard_player: {
         if (!core_key) return "";
-        const int port = row.kind == console_ui::settings_row::pad_player ? app.settings.get_pad_player(core_key, row.index)
+        const int port = row.kind == console_ui::settings_row::pad_player ? app.pad_port(core_key, row.index)
                                                                          : app.settings.get_kbd_player(core_key);
         return port_name(assignable_ports(app, core_key), port);
     }
