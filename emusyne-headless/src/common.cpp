@@ -451,6 +451,16 @@ const resource_description *launch_resource_description(const run_config &cfg, s
     return reference ? catalog.find_resource(reference->device_type_id, reference->resource_id) : nullptr;
 }
 
+bool set_headless_port_device(emulation_session &devices, device_instance_id root_id, const std::string &port_path,
+    const std::string &device_type_id, session_error &error) {
+    if (port_path.find('/') == std::string::npos)
+        return devices.set_port_device_type(root_id, catalog_id{port_path.c_str()}, catalog_id{device_type_id.c_str()},
+                                            error);
+    peripheral_profile profile;
+    profile.entries.push_back({.port_path = port_path, .device_type_id = device_type_id});
+    return devices.apply_peripheral_profile(root_id, profile, error);
+}
+
 bool attach_headless_resource(machine_instance &machine, const run_config &cfg, std::string_view slot_id,
     const std::string &path, config_apply_phase phase, multi_file_set &backing) {
     if (!machine.system || !machine.devices || !cfg.construction_request.mode) {

@@ -512,10 +512,8 @@ i32 run_game(const run_config &input_config)
     for (const auto &attachment : cfg.attachments) {
         if (!machine.cataloged || !machine.cataloged->devices) break;
         session_error attach_error;
-        if (!machine.cataloged->devices->set_port_device_type(
-                machine.cataloged->root_device_id,
-                catalog_id{attachment.first.c_str()},
-                catalog_id{attachment.second.c_str()}, attach_error)) {
+        if (!set_headless_port_device(*machine.cataloged->devices, machine.cataloged->root_device_id,
+                                      attachment.first, attachment.second, attach_error)) {
             printf("--attach %s=%s failed: %s\n", attachment.first.c_str(),
                    attachment.second.c_str(), attach_error.message.c_str());
             return 1;

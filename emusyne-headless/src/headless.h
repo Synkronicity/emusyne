@@ -307,6 +307,10 @@ bool attach_headless_resource(machine_instance &machine, const run_config &cfg, 
 bool bind_headless_resource(machine_instance &machine, const run_config &cfg, std::string_view slot_id,
     const std::string &path, config_apply_phase phase, std::vector<std::unique_ptr<multi_file_set>> &backings,
     chd_async_owner *async_owner = nullptr);
+// --attach / REPL attach: a port of the root device ("controller.1") or a path through attached devices
+// ("controller.1/slot.1", a controller's expansion slot).
+bool set_headless_port_device(emulation_session &devices, device_instance_id root_id, const std::string &port_path,
+    const std::string &device_type_id, session_error &error);
 void apply_live_rtc_epoch(headless_machine_owner &machine, i64 epoch);
 std::string headless_game_stem(const run_config &cfg);
 std::vector<std::pair<std::string, i32>> recording_options(const run_config &cfg);
