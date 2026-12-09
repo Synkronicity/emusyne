@@ -39,6 +39,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <unordered_map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -82,18 +83,23 @@ constexpr u32 RECYCLE = 256;
 struct mir_thread {
     MIR_context_t ctx{};
     u32 compiles{};
+    // The context's native seam thunks (calls into C go through them) -> their copies in the
+    // pool (jit::pool_keep), which the code calls: MIR's go with the context's code.
+    std::unordered_map<void *, void *> seams;
     ~mir_thread() { drop(); }
     // After MIR's error the context may hold an unfinished module, and finishing it could raise
     // again: it is let go (leaked) instead. Its errors are forms this frontend did not foresee.
     void abandon() {
         ctx = nullptr;
         compiles = 0;
+        seams.clear();
     }
     void drop() {
         if (!ctx) return;
         MIR_gen_finish(ctx);
         MIR_finish(ctx);
         ctx = nullptr;
+        seams.clear();
     }
     MIR_context_t get() {
         if (ctx && compiles >= RECYCLE) drop();
@@ -168,6 +174,8 @@ struct front {
     MIR_func_t fn{};
     MIR_reg_t cpu{}, win{}, rs{}, bud{}, ap{};
     MIR_reg_t g[32]{};
+    // Prototypes for calls into C: protos[n] takes n 64-bit integers and returns one.
+    MIR_item_t protos[5]{};
     u32 dirty{}, written{}, head_dirty{};
     u32 temps{};
     // The trace being compiled, as compile_pass keeps it.
@@ -223,6 +231,21 @@ struct front {
     MIR_reg_t notv(MIR_op_t x) { return op3(MIR_XOR, x, K(-1)); }
     MIR_reg_t ld(MIR_type_t t, i64 disp, MIR_reg_t base) { return op2(MIR_MOV, M(t, disp, base)); }
     void st(MIR_type_t t, i64 disp, MIR_reg_t base, MIR_op_t v) { I2(MIR_MOV, M(t, disp, base), v); }
+    // A call into C (AAPCS: x19-x28 kept, so the pinned registers are), its result. On the fixed
+    // clock the budget to the run state over it and back (x15 is caller-saved; a helper may charge
+    // it). The guest registers stay in their variables (MIR keeps them across the call, in
+    // callee-saved registers or its frame); a helper that reads or writes them is given them in
+    // memory by the caller (write_back) and its results read back.
+    MIR_reg_t call(const void *fn_address, std::initializer_list<MIR_op_t> args) {
+        const MIR_reg_t res = T();
+        const MIR_reg_t addr = op2(MIR_MOV, KU(reinterpret_cast<u64>(fn_address)));
+        if (!free) st(MIR_T_I64, L.rs_budget, rs, R(bud));
+        std::vector<MIR_op_t> ops{MIR_new_ref_op(ctx, protos[args.size()]), R(addr), R(res)};
+        ops.insert(ops.end(), args.begin(), args.end());
+        put(MIR_new_insn_arr(ctx, MIR_CALL, ops.size(), ops.data()));
+        if (!free) I2(MIR_MOV, R(bud), M(MIR_T_I64, L.rs_budget, rs));
+        return res;
+    }
     MIR_label_t label() { return MIR_new_label(ctx); }
     void bind(MIR_label_t l) { put(l); }
     void jmp(MIR_label_t l) { put(MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, l))); }
@@ -243,6 +266,7 @@ struct front {
     void write_back() {
         for (u32 r = 0; r < 32; ++r)
             if (dirty >> r & 1) st(MIR_T_I64, L.gpr + 8 * r, cpu, R(g[r]));
+
     }
     // Out to the run loop at the `ret` stub (x30 the loop's): the budget back to the run state first.
     void leave() {
@@ -408,9 +432,90 @@ struct front {
     enum class result { done, end_before, end_after, follow };
     result emit(u32 op, u32 index);
     result emit_access(u32 op, const access_desc &k, u32 index);
+    result emit_io(u32 op, u32 index);
+    result emit_reservation(u32 op, std::string_view name, u32 index);
+    // An address's window offset: 32-bit mode, the low word; 64-bit mode, the address below 4 GB,
+    // above it the window's never-mapped upper half (its start: the access faults as one above 4 GB).
+    MIR_reg_t window_offset(MIR_reg_t ea) {
+        if (!sf) return zext32(R(ea));
+        const MIR_reg_t nz = op3(MIR_NE, R(op3(MIR_URSH, R(ea), K(32))), K(0));
+        const MIR_reg_t keep = op3(MIR_AND, R(ea), R(op3(MIR_SUB, R(nz), K(1))));
+        return op3(MIR_OR, R(keep), R(op3(MIR_LSH, R(nz), K(32))));
+    }
     result emit_branch(u32 op, std::string_view name);
     void back_edge();
 };
+
+// A device's access (the CI's I/O cell, the direct tier's machine path): the layout's io_access
+// helper, called with the guest registers in memory (all written back first); rD of a load and an
+// update form's rA read back from there. Where it does not complete, out at the instruction for
+// the interpreter (it and everything after it refunded).
+front::result front::emit_io(u32 op, u32 index) {
+    static const bool no_call = std::getenv("XBOX360_JIT_NO_IO_CALL") != nullptr;
+    access_desc k;
+    if (no_call || !L.io_access || !describe_access(op, k)) return result::end_before;
+    const u32 rd = f_rd(op), ra = f_ra(op);
+    write_back();
+    dirty = 0;
+    const MIR_reg_t ok = call(L.io_access, {R(cpu), R(rs), KU(io_shape(op, k, sf))});
+    const MIR_label_t completed = label();
+    br3(MIR_BNES, completed, R(ok), K(0)); // a u32: x0's upper half is not the helper's
+    refund(index);
+    leave_with(L.exit_interp, cia);
+    bind(completed);
+    if (!k.store) I2(MIR_MOV, R(g[rd]), M(MIR_T_I64, L.gpr + 8 * rd, cpu));
+    if (k.update) I2(MIR_MOV, R(g[ra]), M(MIR_T_I64, L.gpr + 8 * ra, cpu));
+    return result::done;
+}
+
+// The reservation (ppc_ops.cpp's reserve_load and store_conditional, the direct tier's): the
+// load-and-reserve records the address (in the mode's width) and the value; the store-conditional,
+// where its thread holds the reservation on that address, swaps the value read for its own if
+// memory still holds it (one casal on the window, a site of its own: a fault there leaves the
+// reservation as it was, for the interpreter's run of the instruction). CR0: EQ where stored, SO.
+front::result front::emit_reservation(u32 op, std::string_view name, u32 index) {
+    const u32 rd = f_rd(op), ra = f_ra(op), rb = f_rb(op);
+    const bool dword = name == "ldarx" || name == "stdcx."; // (not the second letter: stdcx.'s is a 't')
+    const MIR_type_t type = dword ? MIR_T_I64 : MIR_T_U32;
+    const MIR_insn_code_t swap = dword ? MIR_BSWAP64 : MIR_BSWAP32;
+    const MIR_reg_t ea = ra == 0 ? op2(MIR_MOV, R(g[rb])) : op3(MIR_ADD, R(g[ra]), R(g[rb]));
+    const MIR_reg_t off = window_offset(ea);
+    const MIR_reg_t key = sf ? ea : off;
+    if (name[0] == 'l') {
+        const u32 id = site(index);
+        MIR_reg_t v = op2(MIR_MOV, marked(MIR_new_mem_op(ctx, type, 0, win, off, 1), id));
+        keep_alive(id);
+        v = op2(swap, R(v));
+        wr(rd, R(v));
+        st(MIR_T_I64, L.reserve_ea, cpu, R(key));
+        st(MIR_T_I64, L.reserve_value, cpu, R(v));
+        st(MIR_T_U8, L.reserved, cpu, K(1));
+        return result::done;
+    }
+    const MIR_reg_t stored = op2(MIR_MOV, K(0));
+    const MIR_label_t fail = label(), done = label();
+    br3(MIR_BEQ, fail, R(ld(MIR_T_U8, L.reserved, cpu)), K(0));
+    br3(MIR_BNE, fail, R(ld(MIR_T_I64, L.reserve_ea, cpu)), R(key));
+    {
+        const MIR_reg_t expected = op2(swap, R(ld(MIR_T_I64, L.reserve_value, cpu)));
+        const MIR_reg_t value = op2(swap, R(g[rd]));
+        const MIR_reg_t at = op3(MIR_ADD, R(win), R(off));
+        const MIR_reg_t old = T();
+        const u32 id = site(index);
+        put(MIR_new_insn(ctx, dword ? MIR_CASAL : MIR_CASALS, R(old), R(expected), R(value), marked(M(type, 0, at), id)));
+        keep_alive(id);
+        I3(MIR_EQ, R(stored), R(old), R(expected));
+        jmp(done);
+    }
+    bind(fail);
+    I2(MIR_MOV, R(stored), K(0));
+    bind(done);
+    st(MIR_T_U8, L.reserved, cpu, K(0));
+    const MIR_reg_t so = op3(MIR_URSH, R(ld(MIR_T_U32, L.xer, cpu)), K(31));
+    st(MIR_T_U8, L.crf, cpu, R(op3(MIR_OR, R(op3(MIR_LSH, R(stored), K(1))), R(so))));
+    cmp[0].valid = false;
+    return result::done;
+}
 
 front::result front::emit_access(u32 op, const access_desc &k, u32 index) {
     const u32 rd = f_rd(op), ra = f_ra(op), rb = f_rb(op);
@@ -421,15 +526,7 @@ front::result front::emit_access(u32 op, const access_desc &k, u32 index) {
         const i64 d = k.ds ? static_cast<i16>(op & 0xfffc) : f_simm(op);
         ea = zero ? op2(MIR_MOV, K(d)) : op3(MIR_ADD, R(g[ra]), K(d));
     }
-    // Its window offset: 32-bit mode, the low word; 64-bit mode, the address below 4 GB, above it
-    // the window's never-mapped upper half (its start: the access faults as one above 4 GB).
-    MIR_reg_t off;
-    if (!sf) off = zext32(R(ea));
-    else {
-        const MIR_reg_t nz = op3(MIR_NE, R(op3(MIR_URSH, R(ea), K(32))), K(0));
-        const MIR_reg_t keep = op3(MIR_AND, R(ea), R(op3(MIR_SUB, R(nz), K(1))));
-        off = op3(MIR_OR, R(keep), R(op3(MIR_LSH, R(nz), K(32))));
-    }
+    const MIR_reg_t off = window_offset(ea);
     const MIR_type_t type = k.size == 1 ? MIR_T_U8 : k.size == 2 ? MIR_T_U16 : k.size == 4 ? MIR_T_U32 : MIR_T_I64;
     const MIR_insn_code_t swap = k.size == 2 ? MIR_BSWAP16 : k.size == 4 ? MIR_BSWAP32 : MIR_BSWAP64;
     // A store's value, made before the site (see site()).
@@ -619,6 +716,24 @@ front::result front::emit_branch(u32 op, std::string_view name) {
 }
 
 // XBOX360_JIT_MIR_REFUSE=name,name...: those instructions left to the direct tier (bisecting).
+// hostcall from MIR code: the machine's call (run_host_call), its cycles off the budget, the host
+// at nearest around it (the chain may run in the guest's FPSCR[RN] mode), as the direct tier's.
+// 1 where it ran (the PC is where it goes on), 0 where the machine has none.
+u64 host_call_from_mir(core *c, u64 op, u64 cia, i64 *budget) {
+    u64 fpcr = 0;
+#if defined(__aarch64__)
+    asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+    if (fpcr & (3ull << 22)) asm volatile("msr fpcr, %0" ::"r"(fpcr & ~(3ull << 22)));
+#endif
+    u64 cycles = 0;
+    const bool ran = run_host_call(*c, static_cast<u32>(op), cia, cycles);
+    if (ran) *budget -= static_cast<i64>(cycles);
+#if defined(__aarch64__)
+    if (fpcr & (3ull << 22)) asm volatile("msr fpcr, %0" ::"r"(fpcr));
+#endif
+    return ran ? 1 : 0;
+}
+
 bool refused_by_name(std::string_view name) {
     static const std::string list = [] {
         const char *v = std::getenv("XBOX360_JIT_MIR_REFUSE");
@@ -885,6 +1000,70 @@ front::result front::emit(u32 op, u32 index) {
         return result::done;
     }
 
+    if (name == "lwarx" || name == "ldarx" || name == "stwcx." || name == "stdcx.") return emit_reservation(op, name, index);
+
+    // ---- hostcall (HOST_CALL): the machine's call, then on to the pc it set (as bclr to LR) ----
+    // Every guest register to memory first (the call reads and may write them) and back from it
+    // after; its cycles off the budget in the run state. Where the machine has none, out to the
+    // interpreter at it, which stops there. Not where the trace goes on past it (the trace builder
+    // ends a segment at it), as the direct tier.
+    if (name == "hostcall") {
+        if (has_follow) return result::end_before;
+        write_back();
+        dirty = 0;
+        const MIR_reg_t budget_at = op3(MIR_ADD, R(rs), K(L.rs_budget));
+        const MIR_reg_t ran = call(reinterpret_cast<const void *>(&host_call_from_mir), {R(cpu), KU(op), KU(cia), R(budget_at)});
+        const MIR_label_t went = label();
+        br3(MIR_BNE, went, R(ran), K(0));
+        refund(index);
+        leave_with(L.exit_interp, cia);
+        bind(went);
+        dispatch_reg(ld(MIR_T_I64, L.pc, cpu), sf);
+        return result::end_after;
+    }
+
+    // ---- The time base (the direct tier's three ways) ----
+    if (name == "mftb") {
+        const u32 spr = ((op >> 16) & 31) | (((op >> 11) & 31) << 5);
+        if (spr != 268 && spr != 269) return result::end_before;
+        MIR_reg_t tb;
+        if (live_time_base && free && live_tb.anchor && L.tb_seen) {
+            // Free running, inline where the machine gave its sources: what bus::live_time_base
+            // computes. now = the anchor's machine cycles + (cntvct - its counter) * the rate (0
+            // before it); live = the shared TB + (now > the timeline ? now / 64 - timeline / 64 :
+            // 0), never below what this thread read last (tb_seen, stored).
+            const MIR_reg_t counter = T();
+            put(MIR_new_insn(ctx, MIR_READ_COUNTER, R(counter)));
+            const MIR_reg_t anchor = op2(MIR_MOV, KU(reinterpret_cast<u64>(live_tb.anchor)));
+            const MIR_reg_t a0 = ld(MIR_T_I64, 0, anchor);
+            const MIR_reg_t after = op3(MIR_UGT, R(counter), R(a0));
+            const MIR_reg_t ticks = op3(MIR_AND, R(op3(MIR_SUB, R(counter), R(a0))), R(op2(MIR_NEG, R(after))));
+            const MIR_reg_t rate = op2(MIR_MOV, KU(live_tb.mc_per_tick_q32));
+            const MIR_reg_t lo = op3(MIR_MUL, R(ticks), R(rate)), hi = op3(MIR_UMULH, R(ticks), R(rate));
+            const MIR_reg_t scaled = op3(MIR_OR, R(op3(MIR_LSH, R(hi), K(32))), R(op3(MIR_URSH, R(lo), K(32))));
+            const MIR_reg_t now = op3(MIR_ADD, R(scaled), R(ld(MIR_T_I64, 8, anchor)));
+            const MIR_reg_t timeline = ld(MIR_T_I64, 0, op2(MIR_MOV, KU(reinterpret_cast<u64>(live_tb.timeline))));
+            const MIR_reg_t shared_tb = ld(MIR_T_I64, L.tb, ld(MIR_T_I64, L.shared, cpu));
+            const MIR_reg_t ahead = op3(MIR_UGT, R(now), R(timeline));
+            const MIR_reg_t step = op3(MIR_SUB, R(op3(MIR_URSH, R(now), K(6))), R(op3(MIR_URSH, R(timeline), K(6))));
+            const MIR_reg_t live = op3(MIR_ADD, R(shared_tb), R(op3(MIR_AND, R(step), R(op2(MIR_NEG, R(ahead))))));
+            const MIR_reg_t seen = ld(MIR_T_I64, L.tb_seen, cpu);
+            const MIR_reg_t below = op3(MIR_ULT, R(live), R(seen));
+            // max(live, seen): live + (seen - live) where below.
+            tb = op3(MIR_ADD, R(live), R(op3(MIR_AND, R(op3(MIR_SUB, R(seen), R(live))), R(op2(MIR_NEG, R(below))))));
+            st(MIR_T_I64, L.tb_seen, cpu, R(tb));
+        } else if (live_time_base) {
+            // Free running, no sources: the machine's function called (rule 1: a call, not an exit).
+            if (!free || !L.read_tb) return result::end_before;
+            tb = call(L.read_tb, {R(cpu)});
+        } else {
+            // The fixed clock: the shared time base, loaded.
+            tb = ld(MIR_T_I64, L.tb, ld(MIR_T_I64, L.shared, cpu));
+        }
+        wr(rd, spr == 269 ? R(op3(MIR_URSH, R(tb), K(32))) : R(tb));
+        return result::done;
+    }
+
     // ---- LR, CTR, XER ----
     if (name == "mfspr" || name == "mtspr") {
         const u32 spr = ((op >> 16) & 31) | (((op >> 11) & 31) << 5);
@@ -1079,14 +1258,47 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
             char name[32];
             std::snprintf(name, sizeof name, "ppc%u_%d", id, pass);
             MIR_module_t module = MIR_new_module(ctx, name);
+            MIR_item_t protos[5];
+            {
+                MIR_type_t r64 = MIR_T_I64;
+                MIR_var_t args[4] = {{MIR_T_I64, "a", 0}, {MIR_T_I64, "b", 0}, {MIR_T_I64, "c", 0}, {MIR_T_I64, "d", 0}};
+                for (u32 k = 0; k < 5; ++k) {
+                    char pn[40];
+                    std::snprintf(pn, sizeof pn, "%s_p%u", name, k);
+                    protos[k] = MIR_new_proto_arr(ctx, pn, 1, &r64, k, args);
+                }
+            }
             MIR_item_t f = MIR_new_func(ctx, name, 0, nullptr, 0);
             front c(L, sf, free_layout, guarded, dry);
             c.ctx = ctx, c.f = f, c.fn = f->u.func;
+            std::copy(std::begin(protos), std::end(protos), std::begin(c.protos));
             c.counts = counts;
             c.fn->aarch64_preserve_none_p = TRUE;
+            // x30 is the loop's through the chain (the direct tier's exits, the CI's cells and the
+            // exit stub return by it): kept over each call into C.
+            c.fn->aarch64_seam_keeps_lr_p = TRUE;
             c.fn->machine_code_fault_store = on_fault_store;
             c.fn->machine_code_fault_store_data = nullptr;
             c.fn->machine_code_marker = on_marker;
+            // Calls into C go through MIR's native seam thunks, which go with the context (remade
+            // every RECYCLE compiles): each copied into the pool as MIR makes it, the code made to
+            // call the copy. XBOX360_JIT_MIR_SEAMS=1 prints each (its words).
+            c.fn->machine_code_seam_data = &tls_mir.seams;
+            c.fn->machine_code_seam = [](void *data, void *code, size_t bytes, uint64_t live, size_t stack_args) {
+                static const bool log_seams = std::getenv("XBOX360_JIT_MIR_SEAMS") != nullptr;
+                void *kept = pool_keep(code, bytes);
+                (*static_cast<std::unordered_map<void *, void *> *>(data))[code] = kept;
+                if (!log_seams) return;
+                std::fprintf(stderr, "[ppc-mir] seam thunk at %p, kept at %p (%zu bytes, live %#llx, %zu stack args):", code, kept,
+                             bytes, static_cast<unsigned long long>(live), stack_args);
+                for (size_t k = 0; k < bytes / 4; ++k) std::fprintf(stderr, "%s%08x", k % 8 ? " " : "\n  ", static_cast<const u32 *>(code)[k]);
+                std::fprintf(stderr, "\n");
+            };
+            c.fn->machine_code_seam_target = [](void *data, void *thunk) -> void * {
+                const auto &m = *static_cast<std::unordered_map<void *, void *> *>(data);
+                const auto found = m.find(thunk);
+                return found == m.end() ? nullptr : found->second; // none: MIR's error, the trace declined
+            };
             c.fn->machine_code_marker_data = &markers;
             c.cpu = MIR_new_global_func_reg(ctx, c.fn, MIR_T_I64, "cpu", "r20");
             c.win = MIR_new_global_func_reg(ctx, c.fn, MIR_T_I64, "win", "r21");
@@ -1159,7 +1371,15 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                 for (u32 i = 0; i < ts.words.size(); ++i) {
                     const bool io = i < ts.io.size() && ts.io[i];
                     c.cia = cia;
-                    const front::result r = io ? front::result::end_before : c.emit(ts.words[i], i);
+                    // XBOX360_JIT_MIR_FIND=name: each compile holding that instruction printed (to pick one
+                    // for XBOX360_JIT_MIR_DUMP); "io" for a device access.
+                    static const char *find = std::getenv("XBOX360_JIT_MIR_FIND");
+                    if (find && !dry) {
+                        const op_entry *fe = PPC::decode(ts.words[i]);
+                        if ((io && !std::strcmp(find, "io")) || (fe && fe->name && !std::strcmp(find, fe->name)))
+                            std::fprintf(stderr, "[ppc-mir] compile #%u: %s at %#llx\n", id, find, static_cast<unsigned long long>(cia));
+                    }
+                    const front::result r = io ? c.emit_io(ts.words[i], i) : c.emit(ts.words[i], i);
                     if (r == front::result::end_before) {
                         ended_at = ts.words[i];
                         stopped = true;

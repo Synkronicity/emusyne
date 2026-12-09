@@ -9,6 +9,7 @@
 #include <cstring>
 #include <string>
 #include <mutex>
+#include <unordered_map>
 #include <string_view>
 
 #include "a64.h"
@@ -3402,9 +3403,28 @@ constexpr u32 RS_SP_WORD = RS_ENTRY_SP / 8, RS_LR_WORD = RS_ENTRY_LR / 8;
 static_assert(RS_ENTRY_SP % 8 == 0 && RS_ENTRY_LR == RS_ENTRY_SP + 8, "the entry words are a pair of u64s");
 } // namespace
 
-void *ret_stub() {
-    static void *stub = pool_stub({0xD65F03C0u}); // ret
-    return stub;
+void *ret_stub() { return unwind_stub(); }
+
+void *pool_keep(const void *code, size_t bytes) {
+    static std::mutex kept_lock;
+    static std::unordered_map<std::string, void *> kept;
+    MIR_code_alloc *alloc = jsm::mir_code::allocator();
+    if (!alloc || !code || !bytes) return nullptr;
+    std::string key(static_cast<const char *>(code), bytes);
+    const std::lock_guard held(kept_lock);
+    if (auto found = kept.find(key); found != kept.end()) return found->second;
+    u8 *mem;
+    {
+        const std::lock_guard pool_held(pool_lock);
+        mem = code_alloc(bytes, alloc);
+    }
+    if (!mem) return nullptr;
+    if (alloc->mem_protect) alloc->mem_protect(mem, bytes, PROT_WRITE_EXEC, alloc->user_data);
+    std::memcpy(mem, code, bytes);
+    if (alloc->mem_protect) alloc->mem_protect(mem, bytes, PROT_READ_EXEC, alloc->user_data);
+    __builtin___clear_cache(reinterpret_cast<char *>(mem), reinterpret_cast<char *>(mem) + bytes);
+    kept.emplace(std::move(key), mem);
+    return mem;
 }
 
 void *entry_stub() {

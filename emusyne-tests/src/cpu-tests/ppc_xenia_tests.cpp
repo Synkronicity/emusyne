@@ -20,7 +20,7 @@
 // expectations and with the interpreter's own run, every register and every byte of memory either
 // touched. A difference is a failure. The JIT's code runs in this process as engine::enter runs it at
 // EL1: guest memory a 4 GB window, dispatch an aperture whose slots for the test's code and the
-// return address end the native run (jit::ret_stub), a run state with its guard pages writable (none
+// return address end the native run (jit::ret_stub, entered through jit::entry_stub), a run state with its guard pages writable (none
 // armed), the engine's own layout (ci::make_layout) and its choice of FP and VMX contexts.
 // mir-code-alloc.h defines MAP_FAILED as NULL: taken first, and its definition dropped for mman's.
 #include <cstddef>
@@ -500,7 +500,9 @@ result run_native(const test_case &t, PPC::core &cpu, u8 *window, tally &n) {
                 return {outcome::fail, text};
             }
             in_native = 1;
-            reinterpret_cast<PPC::ci::handler>(nb->code)(&cpu, nullptr, e.rs, e.aperture);
+            // Through the entry stub, as engine::enter: the exit stub takes sp and x30 back from it.
+            typedef void (*entry_fn)(PPC::core *, const PPC::ci::cell *, PPC::ci::run_state *, u8 *, PPC::ci::handler) PPC_CI_CC;
+            reinterpret_cast<entry_fn>(PPC::jit::entry_stub())(&cpu, nullptr, e.rs, e.aperture, reinterpret_cast<PPC::ci::handler>(nb->code));
             in_native = 0;
             asm volatile("msr fpcr, %0" ::"r"(fpcr));
             const u64 ran = static_cast<u64>(BUDGET - e.rs->budget);
