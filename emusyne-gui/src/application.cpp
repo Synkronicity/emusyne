@@ -120,6 +120,7 @@ extern char **environ;
 #include "helpers/test_env.h"
 
 #include "tinyfiledialogs.h"
+#include "folder_dialog.h"
 #if defined(__ANDROID__)
 bool android_headset();
 #endif
@@ -7883,7 +7884,7 @@ void imgui_emusyne_app::render_settings_page_general()
             ImGui::SameLine();
             if (ImGui::Button("Browse...##saves")) {
                 std::string start = existing_dialog_dir(settings.saves_dir_in_use(), false);
-                const char* picked = tinyfd_selectFolderDialog("Saves Directory",
+                const char* picked = select_folder_dialog("Saves Directory",
                                          start.c_str());
                 if (picked) {
                     snprintf(saves_buf, sizeof(saves_buf), "%s", picked);
@@ -8029,7 +8030,7 @@ void imgui_emusyne_app::render_settings_page_bios()
     ImGui::SameLine();
     ImGui::BeginDisabled(bios_scan.active());
     if (ImGui::SmallButton("Scan folder for BIOSes...")) {
-        const char* root = tinyfd_selectFolderDialog("Scan a folder (recursively) for BIOS files", "");
+        const char* root = select_folder_dialog("Scan a folder (recursively) for BIOS files", "");
         if (root && root[0]) { scan_summary.clear(); bios_scan.start(root); }
     }
     ImGui::EndDisabled();
@@ -8139,7 +8140,7 @@ void imgui_emusyne_app::render_settings_page_bios()
                 std::string start = existing_dialog_dir(effective, false);
                 char title[128];
                 snprintf(title, sizeof(title), "BIOS Directory - %s", first->label.data());
-                const char* picked = tinyfd_selectFolderDialog(title, start.c_str());
+                const char* picked = select_folder_dialog(title, start.c_str());
                 if (picked) { settings.set_bios_dir(sc.slug.c_str(), picked); invalidate(); }
             }
             ImGui::SameLine();
@@ -11073,7 +11074,7 @@ void imgui_emusyne_app::render_media_window()
         if (ImGui::Button("Choose Folder...")) {
             std::string start = fsys->shared_folder_path.empty() ? std::string()
                                                                  : fsys->shared_folder_path;
-            const char *p = tinyfd_selectFolderDialog("Share Folder With Guest",
+            const char *p = select_folder_dialog("Share Folder With Guest",
                                                       start.empty() ? nullptr : start.c_str());
             if (p) fsys->mount_shared_folder(p, share_folder_read_only);
         }
@@ -13621,7 +13622,7 @@ void imgui_emusyne_app::load_machine_bundle(const char *path, const char *media)
         const std::string start = previous.has_parent_path() ? previous.parent_path().string() : std::string();
         const char *replacement{};
         if (directory)
-            replacement = tinyfd_selectFolderDialog(("Locate " + label).c_str(), start.c_str());
+            replacement = select_folder_dialog(("Locate " + label).c_str(), start.c_str());
         else if (resource) {
             dialog_filter_list filters;
             filters.add_extensions(resource->accepted_file_extensions);
@@ -13645,7 +13646,7 @@ void imgui_emusyne_app::load_machine_bundle(const char *path, const char *media)
             if (choice == 2)
                 manifest.shared_folder_path.clear();
             else {
-                const char *replacement = tinyfd_selectFolderDialog("Locate shared folder",
+                const char *replacement = select_folder_dialog("Locate shared folder",
                     std::filesystem::path(manifest.shared_folder_path).parent_path().string().c_str());
                 if (!replacement || !replacement[0]) return;
                 manifest.shared_folder_path = replacement;

@@ -12,6 +12,7 @@
 #include "raw_disc_source.h"
 #include "render/vk_context.h"
 #include "tinyfiledialogs.h"
+#include "folder_dialog.h"
 #include "ui_script.h"
 #include "xbox_saves_page.h"
 
@@ -120,7 +121,7 @@ std::vector<std::string> open_files_dialog(const char *title, const std::string 
 std::string folder_dialog(const char *title, const std::string &start) {
     std::string answer;
     if (ui_script_answer(answer)) return answer;
-    const char *picked = tinyfd_selectFolderDialog(title, start.c_str());
+    const char *picked = select_folder_dialog(title, start.c_str());
     return picked ? picked : "";
 }
 

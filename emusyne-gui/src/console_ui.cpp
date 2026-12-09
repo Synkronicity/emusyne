@@ -18,6 +18,7 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "tinyfiledialogs.h"
+#include "folder_dialog.h"
 
 #include "application.h"
 #include "emusyne_build_config.h"
@@ -777,7 +778,7 @@ void console_ui::choose_folder(imgui_emusyne_app &app, const core_family_descrip
     const std::string title = folders.empty() ? "Choose the folder your " + std::string(f.label) + " games are in"
                                               : "Add a folder of " + std::string(f.label) + " games";
     const std::string start = folders.empty() ? std::string() : folders.back();
-    const char *picked = tinyfd_selectFolderDialog(title.c_str(), start.empty() ? nullptr : start.c_str());
+    const char *picked = select_folder_dialog(title.c_str(), start.empty() ? nullptr : start.c_str());
     if (!picked || !picked[0]) return;
     std::string folder(picked);
     while (folder.size() > 1 && (folder.back() == '/' || folder.back() == '\\')) folder.pop_back();
@@ -1049,7 +1050,7 @@ static std::string dialog_start(const std::string &path) {
 void console_ui::choose_bios_folder(imgui_emusyne_app &app, jsm::systems system) {
     const std::string start = dialog_start(bios_get_dir(system, app.settings));
     const std::string title = std::string(AppSettings::sys_to_label(system)) + " BIOS folder";
-    const char *picked = tinyfd_selectFolderDialog(title.c_str(), start.empty() ? nullptr : start.c_str());
+    const char *picked = select_folder_dialog(title.c_str(), start.empty() ? nullptr : start.c_str());
     if (!picked || !picked[0]) return;
     bios_set_dir(system, picked, app.settings);
     bios_results_system = -1;
@@ -1075,7 +1076,7 @@ void console_ui::choose_bios_file(imgui_emusyne_app &app, jsm::systems system, i
 
 void console_ui::find_bios() {
     if (bios_scan.active()) return;
-    const char *root = tinyfd_selectFolderDialog("Find BIOS files in a folder and the folders in it", "");
+    const char *root = select_folder_dialog("Find BIOS files in a folder and the folders in it", "");
     if (root && root[0]) bios_scan.start(root);
 }
 

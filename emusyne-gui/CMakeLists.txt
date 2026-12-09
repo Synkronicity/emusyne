@@ -75,6 +75,8 @@ target_sources(
         src/fps_camera_controls.h
         src/audiowrap.cpp
         src/spatial_audio_mac.cpp
+        src/folder_dialog.cpp
+        src/folder_dialog.h
         src/spatial_sound_win.cpp
         src/spatial_sound_win.h
         src/head_tracking.cpp
