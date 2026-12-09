@@ -1,0 +1,155 @@
+# Release builds on GitHub's machines: Windows (x64, cross-built with llvm-mingw), macOS (Apple Silicon) and the
+# Linux Flatpak (x86_64). A tag v* builds all three and makes a draft release with them; a manual run builds
+# them and keeps them as the run's artifacts.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # The MoltenVK the Mac build ships: the fork's branch with framebuffer-fetch local read.
+  MOLTENVK_REPO: https://github.com/raddad772/MoltenVK.git
+  MOLTENVK_REF: framebuffer-fetch-local-read
+
+jobs:
+  windows:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Build
+        run: |
+          docker build -t emusyne/windows-clang-mingw:local tools/windows/clang-mingw
+          EMUSYNE_PRESETS=windows-clang-mingw-release bash tools/windows/clang-mingw/build-emusyne-gui.sh
+      - name: Check the hypervisor is built in
+        # libc++ is linked statically when Windows Hypervisor Platform support is in; a libc++.dll import
+        # means it was not found.
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work emusyne/windows-clang-mingw:local \
+            llvm-objdump -p cmake-build-windows-clang-mingw-release/emusyne-gui/emusyne-gui.exe | grep 'DLL Name' | tee imports.txt
+          ! grep -qi 'libc++' imports.txt
+      - name: Package
+        run: |
+          name="Emusyne-${GITHUB_REF_NAME//\//-}-windows-x64"
+          mkdir -p "pkg/$name"
+          unzip -q artifacts/emusyne-gui-windows-clang-mingw-release.zip -d "pkg/$name"
+          cp LICENSE NOTICES.md docs/README-XBOX.txt "pkg/$name/"
+          (cd pkg && zip -qr "../$name.zip" "$name")
+          echo "PACKAGE=$name.zip" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: ${{ env.PACKAGE }}
+
+  macos:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Tools
+        run: brew install llvm sdl3 vulkan-loader shaderc ninja
+      - name: MoltenVK revision
+        run: echo "MOLTENVK_SHA=$(git ls-remote "$MOLTENVK_REPO" "refs/heads/$MOLTENVK_REF" | cut -f1)" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        id: moltenvk
+        with:
+          path: ~/moltenvk
+          key: moltenvk-${{ env.MOLTENVK_SHA }}
+      - name: Build MoltenVK
+        if: steps.moltenvk.outputs.cache-hit != 'true'
+        run: |
+          git clone -q --branch "$MOLTENVK_REF" "$MOLTENVK_REPO" "$RUNNER_TEMP/MoltenVK"
+          cd "$RUNNER_TEMP/MoltenVK"
+          ./fetchDependencies --macos
+          make macos
+          mkdir -p ~/moltenvk
+          cp Package/Release/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib ~/moltenvk/
+          cat > ~/moltenvk/MoltenVK_icd.json <<'EOF'
+          {
+              "file_format_version" : "1.0.0",
+              "ICD": {
+                  "library_path": "./libMoltenVK.dylib",
+                  "api_version" : "1.4.0",
+                  "is_portability_driver" : true
+              }
+          }
+          EOF
+      - name: Build
+        run: |
+          llvm="$(brew --prefix llvm)/bin"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$llvm/clang" -DCMAKE_CXX_COMPILER="$llvm/clang++" \
+            -DEMUSYNE_TEST_ENV=OFF -DBUILD_TESTING=OFF -DEMUSYNE_MOLTENVK_ICD="$HOME/moltenvk/MoltenVK_icd.json"
+          cmake --build build --target emusyne-gui
+      - name: Package
+        run: |
+          zsh tools/package-macos-app.zsh build out
+          made=$(ls out/*.zip)
+          name="Emusyne-${GITHUB_REF_NAME//\//-}-macos-arm64.zip"
+          mv "$made" "$name"
+          echo "PACKAGE=$name" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: ${{ env.PACKAGE }}
+
+  flatpak:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - name: Tools
+        # Ubuntu 24.04 keeps unprivileged user namespaces from bubblewrap unless told otherwise.
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q flatpak flatpak-builder librsvg2-common
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+      - name: Build from this commit
+        # The manifest builds a named branch of the checkout; here, the commit checked out.
+        run: |
+          git branch -f nv2x-gpu HEAD
+      - uses: actions/cache@v4
+        with:
+          path: .flatpak-builder
+          key: flatpak-${{ hashFiles('tools/flatpak/io.github.raddad772.Emusyne.yml') }}-${{ github.sha }}
+          restore-keys: flatpak-${{ hashFiles('tools/flatpak/io.github.raddad772.Emusyne.yml') }}-
+      - name: Build
+        run: |
+          flatpak-builder --user --install-deps-from=flathub --force-clean --disable-rofiles-fuse \
+            --repo=repo build tools/flatpak/io.github.raddad772.Emusyne.yml
+      - name: Bundle
+        run: |
+          name="Emusyne-Xbox-${GITHUB_REF_NAME//\//-}-linux-x86_64.flatpak"
+          flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
+            repo "$name" io.github.raddad772.Emusyne
+          echo "PACKAGE=$name" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flatpak
+          path: ${{ env.PACKAGE }}
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos, flatpak]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --title "Emusyne $GITHUB_REF_NAME" \
+            --notes "Release notes to come." dist/*
