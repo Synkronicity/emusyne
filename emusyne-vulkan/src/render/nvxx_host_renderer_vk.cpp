@@ -456,13 +456,15 @@ void NVxx_host_renderer::flush(NVxx::core &gpu) {
     if (!lazy_stores) handed.stores = std::make_shared<std::vector<NVxx::stored_target>>();
     const bool full = full_precision && !displaying;
     const u32 sixths = render_sixths.load(std::memory_order_relaxed);
+    const bool pooled = pool_targets.load(std::memory_order_relaxed);
     const bool timed = time_gpu.load(std::memory_order_relaxed);
     const f32 separation = stereo_separation.load(std::memory_order_relaxed);
     const f32 convergence = stereo_convergence.load(std::memory_order_relaxed);
     batches_waiting.fetch_add(1, std::memory_order_acq_rel);
-    handed.job = worker.run([this, shared, stores = handed.stores ? handed.stores : early, full, sixths, timed,
+    handed.job = worker.run([this, shared, stores = handed.stores ? handed.stores : early, full, sixths, pooled, timed,
                              separation, convergence](NVxx_renderer &renderer) {
         batches_waiting.fetch_sub(1, std::memory_order_acq_rel);
+        renderer.set_pool_targets(pooled);
         renderer.set_render_scale(sixths);
         renderer.set_gpu_timing(timed);
         renderer.set_stereo_view(separation, convergence);

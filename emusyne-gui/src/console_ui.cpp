@@ -4944,6 +4944,14 @@ void console_ui::render_in_game(imgui_emusyne_app &app) {
                               rgba(14, 16, 20, 200), 10 * s);
             text(dl, 18 * s, at, COL_TEXT, line);
         }
+        // A notice over the game (notify), below the performance overlay.
+        if (!menu_open && now < toast_until && !toast.empty()) {
+            const ImVec2 size = text_size(20 * s, toast.c_str());
+            const ImVec2 at{vp->Pos.x + vp->Size.x - size.x - 40 * s, vp->Pos.y + 96 * s};
+            dl->AddRectFilled({at.x - 16 * s, at.y - 10 * s}, {at.x + size.x + 16 * s, at.y + size.y + 10 * s},
+                              rgba(14, 16, 20, 220), 10 * s);
+            text(dl, 20 * s, at, COL_TEXT, toast.c_str());
+        }
         if (!menu_open) return;
     }
     if (!active) {

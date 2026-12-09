@@ -3744,6 +3744,9 @@ void NVxx_renderer::teardown() {
     raw_ring.clear();
 #endif
     if (command_pool) vkDestroyCommandPool(ctx->device, command_pool, nullptr);
+    for (auto &[type, pool] : target_pools)
+        if (pool) vmaDestroyPool(allocator, pool);
+    target_pools.clear();
     if (allocator) vmaDestroyAllocator(allocator);
     *this = {};
 }
