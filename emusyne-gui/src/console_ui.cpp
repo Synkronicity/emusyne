@@ -1239,7 +1239,9 @@ void console_ui::render_xbox_disk_choice(imgui_emusyne_app &app) {
     const float row_h = 50 * s;
     for (int i = 0; i < count; ++i, y += row_h) {
         const ImVec2 ra{a.x + 16 * s, y}, rb{b.x - 16 * s, y + row_h - 6 * s};
-        if (click && mouse.x >= ra.x && mouse.x < rb.x && mouse.y >= ra.y && mouse.y < rb.y) {
+        const bool over = mouse.x >= ra.x && mouse.x < rb.x && mouse.y >= ra.y && mouse.y < rb.y;
+        if (over && mouse_moved) disk_focus = i; // the pointer picks as it moves, as the D-pad does
+        if (click && over) {
             chosen = true;
             disk_focus = i;
         }
@@ -1293,7 +1295,9 @@ void console_ui::render_surround_question(imgui_emusyne_app &app) {
     const float row_h = 50 * s;
     for (int i = 0; i < 2; ++i, y += row_h) {
         const ImVec2 ra{a.x + 16 * s, y}, rb{b.x - 16 * s, y + row_h - 6 * s};
-        if (click && mouse.x >= ra.x && mouse.x < rb.x && mouse.y >= ra.y && mouse.y < rb.y) {
+        const bool over = mouse.x >= ra.x && mouse.x < rb.x && mouse.y >= ra.y && mouse.y < rb.y;
+        if (over && mouse_moved) surround_focus = i; // the pointer picks as it moves, as the D-pad does
+        if (click && over) {
             chosen = true;
             surround_focus = i;
         }
@@ -1643,7 +1647,9 @@ void console_ui::render_xbox_saves_delete(imgui_emusyne_app &app, const nav_inpu
     const float row_h = 50 * s;
     for (int i = 0; i < 2; ++i, y += row_h) {
         const ImVec2 ra{a.x + 16 * s, y}, rb{b.x - 16 * s, y + row_h - 6 * s};
-        if (click && mouse.x >= ra.x && mouse.x < rb.x && mouse.y >= ra.y && mouse.y < rb.y) {
+        const bool over = mouse.x >= ra.x && mouse.x < rb.x && mouse.y >= ra.y && mouse.y < rb.y;
+        if (over && mouse_moved) saves_delete_focus = i; // the pointer picks as it moves, as the D-pad does
+        if (click && over) {
             chosen = true;
             saves_delete_focus = i;
         }
@@ -1700,7 +1706,9 @@ void console_ui::render_xbox_saves_answer(imgui_emusyne_app &app, const nav_inpu
     const float row_h = 50 * s;
     for (int i = 0; i < 3; ++i, y += row_h) {
         const ImVec2 ra{a.x + 16 * s, y}, rb{b.x - 16 * s, y + row_h - 6 * s};
-        if (click && mouse.x >= ra.x && mouse.x < rb.x && mouse.y >= ra.y && mouse.y < rb.y) {
+        const bool over = mouse.x >= ra.x && mouse.x < rb.x && mouse.y >= ra.y && mouse.y < rb.y;
+        if (over && mouse_moved) saves_answer_focus = i; // the pointer picks as it moves, as the D-pad does
+        if (click && over) {
             chosen = true;
             saves_answer_focus = i;
         }
