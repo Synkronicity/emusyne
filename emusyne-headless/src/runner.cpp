@@ -1155,6 +1155,8 @@ i32 run_game(const run_config &input_config)
     } window{bench_t0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     XBOX::auto_scale auto_scale;
 #endif
+    // The 360's dump of the run's last pictures (the frame loop): pictures counted from a second before it.
+    struct { u64 mark{}, frames{}, at{~0ull}; } end_dump;
     auto el1_frame_loop = [&]() -> i32 {
     for (u64 f = 0; f < cfg.frames; f++) {
         if (frame_cycles_log) {
@@ -1209,6 +1211,31 @@ i32 run_game(const run_config &input_config)
             bool shown = f + 1 == cfg.frames || (cfg.interval && f % cfg.interval == 0);
             for (u64 s : cfg.shots) shown = shown || s == f;
             static_cast<XBOX::core *>(sys)->skip_frame_output = !shown && !g_xbox_scans_every_frame;
+        }
+#endif
+#if defined(JSM_VULKAN) && EMUSYNE_HAS_CORE(xbox360)
+        // A 360 run's last pictures dumped by default (xenos_dump.h, beside the stills as <out>_end.x3d): their
+        // draws replayed with xenos-replay or the Render Inspector, without booting again. A dump is tens of MB
+        // a frame, so it covers two of the game's pictures and a frame: its pictures (flips and resolves into
+        // the front buffer) counted over the second before, k frames a picture (at most 30), 2k + 1 frames
+        // dumped, ending a frame before the last so it closes whole. XBOX360_DUMP_END=0: none; not where
+        // XBOX360_DUMP names its own.
+        if (cfg.kind == jsm::XBOX360 && xenos_live && !cfg.out_prefix.empty() && !test_env("XBOX360_DUMP") &&
+            !(test_env("XBOX360_DUMP_END") && !std::strcmp(test_env("XBOX360_DUMP_END"), "0")) && cfg.frames > 130) {
+            auto *x = static_cast<XBOX360::core *>(sys);
+            const u64 pictures = x->perf_flips.load(std::memory_order_relaxed) + x->xenos_gpu.cp.front_resolves.load(std::memory_order_relaxed);
+            if (f == cfg.frames - 130) end_dump.mark = pictures;
+            if (f == cfg.frames - 70) {
+                const u64 seen = pictures - end_dump.mark;
+                const u64 k = seen ? std::clamp<u64>((60 + seen - 1) / seen, 1, 30) : 30;
+                end_dump.frames = 2 * k + 1;
+                end_dump.at = cfg.frames - 3 - end_dump.frames;
+            }
+            if (end_dump.frames && f == end_dump.at) {
+                const std::string path = cfg.out_prefix + "_end.x3d";
+                if (!x->xenos_gpu.cp.request_capture(path.c_str(), static_cast<u32>(end_dump.frames)))
+                    std::fprintf(stderr, "[xenos dump] the run's last pictures not dumped: a capture is already running\n");
+            }
         }
 #endif
         auto ft_t0 = std::chrono::steady_clock::now();
