@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <initializer_list>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -15,6 +16,7 @@
 #include "helpers/enums.h"
 #include "helpers/int.h"
 #include "bios_service.h"
+#include "library_scan.h"
 
 struct imgui_emusyne_app;
 struct core_family_description;
@@ -104,14 +106,7 @@ struct console_ui {
     bool script_pad(std::string_view button);
     void note_mouse(const SDL_Event &event);
 
-    struct game_entry {
-        std::string label;
-        std::string path;
-        std::string detail;      // the model it runs on, and where it is
-        jsm::systems system{};
-        bool machine{};          // a saved machine (.emachine) or an Xbox hard disk (.qcow2), not media
-        std::string key;         // the path as the used and favorite lists hold it (AppSettings::usage_path)
-    };
+    using game_entry = library_entry;
 
     // One row of a settings list: a heading or a note (no option), an option, or an action.
     struct settings_row {
@@ -141,12 +136,12 @@ struct console_ui {
     enum class sort_mode { last_used, alphabetical, favorites };
 
 private:
-    enum class screen { home, games, settings, audio_settings, other_settings, controllers, hotkeys, xbox_saves, systems, mapping_all,
+    enum class screen { home, games, search_all, settings, audio_settings, other_settings, controllers, hotkeys, xbox_saves, systems, mapping_all,
                         mapping_type };
     struct nav_input {
         bool up{}, down{}, left{}, right{}, accept{}, back{}, tab_prev{}, tab_next{}, alt{}, alt2{};
         bool letter_prev{}, letter_next{}; // the triggers: the games list's previous or next letter
-        bool search{};                     // View: the games list's search
+        bool search{};                     // View: the games list's search, or from the home every system's
         bool favorite{};                   // Menu: the focused system or game a favorite, or not
         bool sort{};                       // R3: the next order of the systems or the games
         bool step_back{};                  // a right click: a setting's previous value
@@ -244,7 +239,18 @@ private:
     bool held[4]{};
     std::vector<std::string> scanned_family_ids;
     std::vector<std::vector<game_entry>> scanned_games;
-    u32 scan_count{};                         // each scan of a games folder
+    u32 scan_count{};                         // each list that came from the scan's thread
+    // The scan's thread (library_scan.h), made when a list is first asked for; the systems asked for whose lists
+    // have not come yet; and the chosen systems' revision whose every list was asked for.
+    std::unique_ptr<library_scanner> scanner;
+    std::vector<std::string> scans_pending;
+    u32 scans_asked_systems{~0u};
+    bool scan_hold{};                         // a heavy system's game runs: the scan waits (family_scan_pauses)
+    std::vector<library_result> scans_taken;  // take_scans' buffer
+    void ask_scan(imgui_emusyne_app &app, const core_family_description &f, bool rescan);
+    // The lists finished: each its system's, a toast for a rescan of the one shown.
+    void take_scans(imgui_emusyne_app &app);
+    [[nodiscard]] bool scanning(const core_family_description &f) const;
     games_order shown_order;
     // A system's BIOS files as found in its folder, checked again only when the system or the folder changes
     // (a check hashes them).
@@ -334,6 +340,43 @@ private:
     int focus_game{-1};                       // the focused row's game (its place in the games), kept by a search
     int list_top_row{-1};                     // the row the list is scrolling to the top of, -1 none
 
+    // Search from the home: the offered systems and their games in one list, found by name. Its index copies the
+    // games lists' own (games()), again whenever one comes from the scan's thread or the chosen systems change.
+    struct library_item {
+        game_entry game;
+        const core_family_description *family{};
+        std::string system;       // the family's short label
+        std::string folded;       // the name as matched (fold_name), and without its spaces
+        std::string compact;
+    };
+    std::vector<library_item> library_index;  // by name, then system
+    // A system the search finds (ahead of the games): its names folded (label, maker's, models', synonyms; and
+    // each without its spaces), and what its row says.
+    struct library_system {
+        const core_family_description *family{};
+        std::vector<std::string> names, compacts;
+        std::string models, detail;
+    };
+    std::vector<library_system> library_systems; // as library_families
+    std::vector<int> library_system_results;  // the places in it the query finds
+    std::vector<const core_family_description *> library_families; // the systems it gathers
+    size_t library_gathered{};                // how many of them it has
+    u32 library_scan_seen{}, library_systems_seen{};
+    bool library_valid{};
+    std::string library_query;
+    std::vector<int> library_results;         // the index's places the query finds
+    bool library_results_stale{true};
+    bool library_typing{};                    // the search shows: the keys type into it
+    bool library_keys_typed{};                // the keyboard typed into it: the on-screen keyboard hides
+    bool library_in_keys{};                   // the focus is on the on-screen keyboard, not the games
+    int osk_focus{};                          // the on-screen keyboard's focused key
+    int library_focus{};
+    float library_scroll{};
+    void open_library_search(bool from_keys);
+    void leave_library_search();
+    void gather_library(imgui_emusyne_app &app);
+    void render_library_search(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav);
+
     // `keyboard` false: the controllers' buttons only (the keys are a full GUI window's). `letters_type`: the
     // letters type a search, not Q E R F's shortcuts.
     nav_input read_nav(bool keyboard = true, bool letters_type = false);
@@ -353,6 +396,10 @@ private:
     void press_hint(const char *button);
     void start_search(bool typed);
     void stop_search();
+    // SDL's text (a Steam Deck shows its keyboard) for `into`; `typed`: the letter or digit pressed this frame
+    // goes in too. Ended by stop_text.
+    void start_text(std::string &into, bool typed);
+    void stop_text();
     std::vector<const core_family_description *> offered_families(imgui_emusyne_app &app) const;
     std::vector<const core_mode_description *> offered_modes(imgui_emusyne_app &app,
                                                              const core_family_description &f) const;

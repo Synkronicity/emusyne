@@ -47,6 +47,8 @@ target_sources(
         src/cpu_profile_controls.cpp
         src/console_ui.cpp
         src/console_ui.h
+        src/library_scan.cpp
+        src/library_scan.h
         src/ui_script.cpp
         src/ui_script.h
         src/app_settings.cpp
