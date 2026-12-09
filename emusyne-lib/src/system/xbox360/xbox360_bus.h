@@ -230,6 +230,11 @@ struct core final : jsm_system {
     // an event), 0 while it runs. That time counts in its cycles at the wall clock's rate, as the
     // Xenon's thread would have spent it.
     std::array<u64, THREADS> tally_idle_since{};
+    // PPC_CYCLE_TALLY: each thread's cycles emulated at the real-time stats' last look
+    // (XBOX360_RT_STATS: its GHz over each stretch, against the Xenon's 3.2).
+    std::array<u64, THREADS> rt_stats_cycles{};
+    // ... a thread's cycles emulated as of host counter `now`, its time idle so far counted in.
+    u64 rt_tally(u32 t, u64 now);
     std::atomic<u64> perf_flips{0}, perf_late_cycles{0};
     u32 perf_scan_address{};
     std::array<bool, THREADS> free_parked{};

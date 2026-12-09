@@ -748,11 +748,22 @@ void core::jitter(u32 t) {
     host_clock.spin_until(host_clock.counter() + (x >> 20) % jitter_max_ticks);
 }
 
+// The cycles published first, then whether it is idle: the credit's publication clears the mark
+// before it publishes the cycles, so this can miss a credit for an instant (the next look has it)
+// but never counts one twice.
+u64 core::rt_tally(u32 t, u64 now) {
+    const u64 cycles = perf_cycles[t].load(std::memory_order_acquire);
+    const u64 since = std::atomic_ref<u64>(tally_idle_since[t]).load(std::memory_order_acquire);
+    if (!since || now <= since) return cycles;
+    return cycles + static_cast<u64>(static_cast<unsigned __int128>(now - since) * 3'200'000'000ull / host_clock.counter_hz);
+}
+
 bool core::free_turn(PPC::core &c) {
     if (g_jit_guards.count_turns) __atomic_add_fetch(&g_jit_guards.turns[c.regs.pir], 1, __ATOMIC_RELAXED);
     free_parked[c.regs.pir] = false;
     if (c.stopped || std::atomic_ref<bool>(c.suspended).load(std::memory_order_acquire)) {
-        if (PPC::jit::cycle_tally && !tally_idle_since[c.regs.pir]) tally_idle_since[c.regs.pir] = host_clock.counter();
+        if (PPC::jit::cycle_tally && !tally_idle_since[c.regs.pir])
+            std::atomic_ref<u64>(tally_idle_since[c.regs.pir]).store(host_clock.counter(), std::memory_order_release);
         return false;
     }
     bool parked;
@@ -784,7 +795,7 @@ bool core::free_turn(PPC::core &c) {
     if (parked) {
         ++park_stats[t].parked;
         free_parked[t] = true;
-        if (PPC::jit::cycle_tally && !tally_idle_since[t]) tally_idle_since[t] = host_clock.counter();
+        if (PPC::jit::cycle_tally && !tally_idle_since[t]) std::atomic_ref<u64>(tally_idle_since[t]).store(host_clock.counter(), std::memory_order_release);
         return false;
     }
     ++park_stats[t].ran;
@@ -802,9 +813,12 @@ bool core::free_turn(PPC::core &c) {
     if (jitter_permille) jitter(t);
     const u64 run_from = host_clock.counter();
     // The time it had nothing to run, at the wall clock's rate (PPC_CYCLE_TALLY).
+    // The real-time stats read the time since it went idle as asleep too (rt_tally): cleared before
+    // the credit is published, so they can miss it for an instant but never count it twice.
     if (PPC::jit::cycle_tally && tally_idle_since[t]) {
         c.cycles += static_cast<u64>(static_cast<unsigned __int128>(run_from - tally_idle_since[t]) * 3'200'000'000ull / host_clock.counter_hz);
-        tally_idle_since[t] = 0;
+        std::atomic_ref<u64>(tally_idle_since[t]).store(0, std::memory_order_release);
+        perf_cycles[t].store(c.cycles, std::memory_order_release);
     }
     if (ci_enabled) ci.run(c, FREE_CHUNK);
     else c.run(FREE_CHUNK);
@@ -2905,7 +2919,18 @@ u32 core::finish_frame() {
                          "%.1f resolves into the front buffer\n",
                          static_cast<unsigned long long>(frames), wall, machine, 100.0 * machine / std::max(wall, 1e-9), waited,
                          flips / std::max(wall, 1e-9), fronts / std::max(wall, 1e-9));
+            // PPC_CYCLE_TALLY: each thread's cycles emulated over the stretch (its instructions, each
+            // device access at its cost, time asleep at the wall clock's rate), GHz of wall against
+            // the Xenon's 3.2.
+            if constexpr (PPC::jit::cycle_tally) {
+                std::fprintf(stderr, "[xbox360 real time]   GHz (3.2 keeping up):");
+                for (u32 t = 0; t < THREADS; ++t)
+                    std::fprintf(stderr, " t%u %.2f", t, static_cast<double>(rt_tally(t, now) - rt_stats_cycles[t]) / std::max(wall, 1e-9) / 1e9);
+                std::fprintf(stderr, "\n");
+            }
         }
+        if constexpr (PPC::jit::cycle_tally)
+            for (u32 t = 0; t < THREADS; ++t) rt_stats_cycles[t] = rt_tally(t, now);
         rt_stats_flips = perf_flips.load(std::memory_order_relaxed);
         rt_stats_fronts = xenos_gpu.cp.front_resolves.load(std::memory_order_relaxed);
         rt_stats_counter = now;
