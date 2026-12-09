@@ -179,6 +179,10 @@ struct front {
     // Prototypes for calls into C: protos[n] takes n 64-bit integers and returns one.
     MIR_item_t protos[5]{};
     u32 dirty{}, written{}, head_dirty{};
+    // A trace with no loop (lazy): each GPR loaded where an instruction first names it (load_named),
+    // not at the entry; loaded, those so far (a write counts).
+    bool lazy{};
+    u32 loaded{};
     // The FPRs as double variables (where the trace has FP: fp_vars), dirty and written as the GPRs;
     // uses_fp once an FP instruction is emitted (the block's guard then G_FP: page).
     MIR_reg_t fr[32]{};
@@ -358,6 +362,34 @@ struct front {
         I2(MIR_MOV, R(g[r]), v);
         dirty |= 1u << r;
         written |= 1u << r;
+        loaded |= 1u << r;
+    }
+    // Before an instruction of a trace with no loop: the GPRs its rS/rD, rA and rB fields name, loaded
+    // where not yet, by the form (named_gprs; more than it reads at times: a destination, an X-form
+    // FPR's number; MIR drops a load nothing reads). Loaded at the entry, every live one held a
+    // register from there to its first use, and MIR spilled them to its frame (it cannot reload
+    // from the CPU). No instruction here reads a GPR outside those fields (lmw, stmw and the string
+    // forms end a trace before them), and a call that changes one in memory is followed by its read
+    // (emit_io).
+    static u32 named_gprs(u32 w) {
+        const u32 p = w >> 26, S = 1u << ((w >> 21) & 31), A = 1u << ((w >> 16) & 31), B = 1u << ((w >> 11) & 31);
+        switch (p) {
+        case 16: case 17: case 18: case 19: case 59: case 63: return 0; // branches, sc, the CR's, FP arithmetic
+        case 48: case 49: case 50: case 51: case 52: case 53: case 54: case 55: return A; // FP loads, stores
+        case 2: case 3: case 10: case 11: return A;                       // tdi, twi, cmpli, cmpi
+        case 20: case 21: return S | A;                                   // rlwimi, rlwinm: rB's place the shift
+        case 30: return ((w >> 1) & 0xf) >= 8 ? S | A | B : S | A;        // rldcl/rldcr by rB; the MD forms by sh
+        case 4: case 23: case 31: return S | A | B;
+        default: return p >= 7 ? S | A : S | A | B;                       // D and DS forms: rB's place the immediate
+        }
+    }
+    void load_named(u32 word) {
+        if (!lazy) return;
+        for (u32 want = named_gprs(word) & ~loaded; want; want &= want - 1) {
+            const u32 r = static_cast<u32>(std::countr_zero(want));
+            I2(MIR_MOV, R(g[r]), M(MIR_T_I64, L.gpr + 8 * r, cpu));
+            loaded |= 1u << r;
+        }
     }
     MIR_op_t mode_word(MIR_reg_t v) { return sf ? R(v) : R(op2(MIR_EXT32, R(v))); }
     MIR_reg_t zext32(MIR_op_t v) { return op2(MIR_UEXT32, v); }
@@ -493,6 +525,18 @@ struct front {
         const MIR_reg_t s = op3(MIR_AND, n, K(63));
         const MIR_reg_t back = op3(MIR_AND, R(op2(MIR_NEG, R(s))), K(63));
         return op3(MIR_OR, R(op3(MIR_LSH, R(x), R(s))), R(op3(MIR_URSH, R(x), R(back))));
+    }
+    // x rotated left by a constant sh within a width (32: the low word's rotate; 64), masked by m (at
+    // most the width's bits): a shift and the mask where m takes bits from one side of the rotate only
+    // (the other side's bits never reach m), else both shifts. The direct tier's ror and and in two or
+    // three of MIR's, not the doubled word's seven.
+    MIR_reg_t rot_masked(MIR_reg_t x, u32 sh, u32 width, u64 m) {
+        const u64 low = sh ? (1ull << sh) - 1 : 0; // the bits the rotate brings round from the top
+        if (!sh) return op3(MIR_AND, R(x), KU(m));
+        if (!(m & low)) return op3(MIR_AND, R(op3(MIR_LSH, R(x), K(sh))), KU(m));
+        if (!(m & ~low)) return op3(MIR_AND, R(op3(MIR_URSH, R(x), K(width - sh))), KU(m));
+        const MIR_reg_t top = width == 32 ? zext32(R(x)) : x;
+        return op3(MIR_AND, R(op3(MIR_OR, R(op3(MIR_LSH, R(x), K(sh))), R(op3(MIR_URSH, R(top), K(width - sh))))), KU(m));
     }
     // The 32-bit rotates: the low word doubled, rotated.
     MIR_reg_t rotl32(MIR_reg_t x, MIR_op_t n) {
@@ -1057,6 +1101,13 @@ front::result front::emit(u32 op, u32 index) {
     for (const xo &x : xos) {
         if (name != x.name) continue;
         if (oe) return result::end_before;
+        // subf and neg with no carry: rB - rA and -rA (~rA + rB + 1 is three of MIR's).
+        if (x.a == 1 && x.cin == 1 && !x.carry) {
+            const MIR_reg_t v = x.b == 0 ? op3(MIR_SUB, R(g[rb]), R(g[ra])) : op2(MIR_NEG, R(g[ra]));
+            wr(rd, R(v));
+            if (rc) record(v);
+            return result::done;
+        }
         const MIR_op_t a = x.a ? R(notv(R(g[ra]))) : R(g[ra]);
         const MIR_op_t b = x.b == 0 ? R(g[rb]) : x.b == 1 ? K(0) : K(-1);
         const MIR_op_t cin = x.cin == 2 ? R(get_ca()) : K(x.cin);
@@ -1173,7 +1224,10 @@ front::result front::emit(u32 op, u32 index) {
         const u32 mb = (op >> 6) & 31, me = (op >> 1) & 31;
         const u64 m = mask64(mb + 32, me + 32);
         const MIR_op_t n = name == "rlwnm" ? R(g[rb]) : K((op >> 11) & 31);
-        MIR_reg_t v = op3(MIR_AND, R(rotl32(g[rd], n)), KU(m));
+        // A constant rotate under a mask within the low word (mb <= me): its shifts (rot_masked). A
+        // mask that wraps takes the high word's bits too: the doubled word's rotate.
+        MIR_reg_t v = name != "rlwnm" && mb <= me ? rot_masked(g[rd], (op >> 11) & 31, 32, m)
+                                                  : op3(MIR_AND, R(rotl32(g[rd], n)), KU(m));
         if (name == "rlwimi") v = op3(MIR_OR, R(v), R(op3(MIR_AND, R(g[ra]), KU(~m))));
         wr(ra, R(v));
         if (rc) record(v);
@@ -1185,7 +1239,7 @@ front::result front::emit(u32 op, u32 index) {
         const u64 m = name == "rldicl" || name == "rldcl" ? mask64(mb, 63)
                       : name == "rldicr" || name == "rldcr" ? mask64(0, mb)
                                                             : mask64(mb, 63 - sh);
-        MIR_reg_t v = op3(MIR_AND, R(rotl64(g[rd], by_reg ? R(g[rb]) : K(sh))), KU(m));
+        MIR_reg_t v = by_reg ? op3(MIR_AND, R(rotl64(g[rd], R(g[rb]))), KU(m)) : rot_masked(g[rd], sh, 64, m);
         if (name == "rldimi") v = op3(MIR_OR, R(v), R(op3(MIR_AND, R(g[ra]), KU(~m))));
         wr(ra, R(v));
         if (rc) record(v);
@@ -2708,7 +2762,11 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
             }
             // The window (x21 arrives holding the CI's cell), the guest registers offered.
             c.I2(MIR_MOV, c.R(c.win), c.M(MIR_T_I64, L.rs_window, c.rs));
-            for (u32 r = 0; r < 32; ++r) c.I2(MIR_MOV, c.R(c.g[r]), c.M(MIR_T_I64, L.gpr + 8 * r, c.cpu));
+            // A loop's GPRs here, before its head (each iteration reads what the last left); else each
+            // where the trace first names it (load_named).
+            c.lazy = !t.loops;
+            if (!c.lazy)
+                for (u32 r = 0; r < 32; ++r) c.I2(MIR_MOV, c.R(c.g[r]), c.M(MIR_T_I64, L.gpr + 8 * r, c.cpu));
             if (has_fp && L.guards) {
                 c.fp_vars = true;
                 for (u32 r = 0; r < 32; ++r) {
@@ -2779,6 +2837,7 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                             std::fprintf(stderr, "[ppc-mir] compile #%u: %s at %#llx\n", id, find, static_cast<unsigned long long>(cia));
                     }
                     c.cur_spec = io && i < ts.specs.size() ? ts.specs[i] : io_spec{};
+                    c.load_named(ts.words[i]);
                     const front::result r = io ? c.emit_io(ts.words[i], i) : c.emit(ts.words[i], i);
                     if (r == front::result::end_before) {
                         ended_at = ts.words[i];
