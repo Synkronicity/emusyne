@@ -7,6 +7,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "helpers/report_unmodelled.h"
 #include "helpers/test_env.h"
@@ -380,7 +381,7 @@ bool copy_textures(const shader &s, u32 met, const u8 *ram, u64 ram_size, render
         if ((c[0] >> 2) & 0xff) {
             if (!texture_float_texels(c[1] & 0x3f) && !texture_float_vector(c[1] & 0x3f) && !texture_normalised(c[1] & 0x3f))
                 report_unmodelled("xenos draw", "a texture's signed, biased or gamma components: from its 8-bit unsigned texels after "
-                                            "filtering (gamma as 2.2; signed DXN's endpoints interpolated as unsigned)", (c[0] >> 2) & 0xff);
+                                            "filtering (gamma by Xenos's piecewise-linear curve; signed DXN's endpoints interpolated as unsigned)", (c[0] >> 2) & 0xff);
         }
         const u32 format = c[1] & 0x3f;
         if (format != TF_8_8_8_8 && format != TF_8 && format != TF_8_8 && !texture_float_texels(format) && !texture_float_vector(format) &&
@@ -994,6 +995,25 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
     out.initiator = initiator;
     out.context.assign(file + render_command::CONTEXT_BASE, file + render_command::CONTEXT_BASE + render_command::CONTEXT_COUNT);
     std::copy_n(file + render_command::FETCH_BASE, render_command::FETCH_COUNT, out.fetch.begin());
+    // XBOX360_DEBUG_ONE_TEXTURE=address[,address...] (a debugging aid): a texture whose base is one
+    // of these (dword 1 bits 12-31) reads 1 in every component (its swizzle's selectors all 5).
+    static const std::vector<u32> one_textures = [] {
+        std::vector<u32> v;
+        if (const char *e = test_env("XBOX360_DEBUG_ONE_TEXTURE"))
+            for (const char *p = e; *p;) {
+                char *end{};
+                v.push_back(static_cast<u32>(std::strtoul(p, &end, 16)) & ~0xfffu);
+                if (end == p) break;
+                p = *end == ',' ? end + 1 : end;
+            }
+        return v;
+    }();
+    if (!one_textures.empty())
+        for (u32 slot = 0; slot < 32; ++slot) {
+            u32 *c = &out.fetch[6 * slot];
+            if ((c[0] & 3) == 2 && std::find(one_textures.begin(), one_textures.end(), c[1] & ~0xfffu) != one_textures.end())
+                c[3] = (c[3] & ~(0xfffu << 1)) | (0xb6du << 1);
+        }
     std::copy_n(file + UCODE::LOOP_BASE, UCODE::LOOP_COUNT, out.loops.begin());
     out.vertices.fill(-1);
     out.textures.fill(-1);

@@ -217,12 +217,22 @@ float xenos_select(const vec4 v, const uint s) {
 // The fetch constant's component signs (dword 0, bits 2-9: X, Y, Z, W, two bits each) and number
 // format (dword 3, bit 0: integer), on what the image holds (8 bits a component, read as unsigned):
 // 0 unsigned; 1 signed (the stored byte as two's complement, over 127 and clamped at -1 unless
-// integer); 2 unsigned biased (2 v - 1); 3 gamma (as 2.2: Xenos's own curve not modelled). Integer:
+// integer); 2 unsigned biased (2 v - 1); 3 gamma (xenos_gamma_to_linear). Integer:
 // the stored byte itself, not over 255. After filtering, so texels either side of 0x80 filter as
 // unsigned. Then the exponent adjust (dword 3 bits 13-18, signed): times 2^n.
 // The renderer decodes 16:16, 16:16:16:16 and 2:10:10:10 (and as 16:16:16:16) to floats with
 // their signs and exponent adjust already; float formats (16-bit float and _EXPAND, 32-bit float,
 // 24:8 depth) carry their own sign and value, so the signs mean nothing there.
+// Xenos's gamma (a component's sign 3) to linear: a piecewise-linear curve over the 8-bit code g,
+// each segment twice the slope of the one before (Xenia's notes give the curve): g / 1024 below 64,
+// (g - 32) / 512 to 95, (g - 64) / 256 to 191, (g - 128) / 128 from 192. Near linear in the darks,
+// where 2.2 (taken here before, to 2026-12-09) made them up to four times darker. Applied after
+// filtering (the hardware converts each texel before): exact within a segment.
+float xenos_gamma_to_linear(const float t) {
+    const float g = clamp(t, 0.0, 1.0) * 255.0;
+    return g < 64.0 ? g / 1024.0 : g < 96.0 ? (g - 32.0) / 512.0 : g < 192.0 ? (g - 64.0) / 256.0 : (g - 128.0) / 128.0;
+}
+
 vec4 xenos_texel_signs(const uint slot, const vec4 t) {
     const uint format = xenos_constants.fetch[6u * slot + 1u] & 0x3fu;
     if (format == 25u || format == 26u || format == 7u || format == 54u) return t;
@@ -245,7 +255,7 @@ vec4 xenos_texel_signs(const uint slot, const vec4 t) {
         } else if (m == 2u) {
             r[i] = t[i] * 2.0 - 1.0;
         } else if (m == 3u) {
-            r[i] = pow(max(t[i], 0.0), 2.2);
+            r[i] = xenos_gamma_to_linear(t[i]);
         }
     }
     return r * scale;
