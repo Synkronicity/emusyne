@@ -2189,13 +2189,22 @@ void imgui_emusyne_app::follow_xbox_render_scale()
     const bool quality = chosen == XBOX::render_scale_auto_quality;
     const u32 fits = quality ? XBOX::scale_step_fitting(g_play_pixels_per_frame_pixel)
                              : XBOX::scale_sixth_fitting(g_play_pixels_per_frame_pixel);
-    // Auto reads the GPU's own time on the renders.
-    xbox_host_renderer->time_gpu.store(!fixed, std::memory_order_relaxed);
+    // On Linux Auto follows the window's size only: stepping with the GPU's load (xbox_auto_scale) misbehaved there.
+#if defined(__linux__)
+    constexpr bool auto_follows_load = false;
+#else
+    constexpr bool auto_follows_load = true;
+#endif
+    xbox_host_renderer->time_gpu.store(!fixed && auto_follows_load, std::memory_order_relaxed);
     static i32 auto_mode = -1;  // the Auto that follow last ran: another one starts over
     if (fixed) {
         xbox_auto_scale.reset();
         auto_mode = -1;
         g_xbox_render_scale_shown = fixed;
+    } else if (!auto_follows_load) {
+        xbox_auto_scale.reset();
+        auto_mode = chosen;
+        g_xbox_render_scale_shown = fits;
     } else {
         if (auto_mode != chosen) xbox_auto_scale.reset();
         auto_mode = chosen;
@@ -6278,7 +6287,8 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
                                       "Default: the Render scale every game takes (Settings).\n"
                                       "Auto (Performance): this window's own pixels, to the nearest sixth over them.\n"
                                       "Auto (Quality): the smallest of 1x, 1.5x, 1.67x, 2x, 3x and 4x that covers them.\n"
-                                      "Either goes a step lower while the GPU cannot keep up. 1x-8x: fixed, however the GPU copes.");
+                                      "Either goes a step lower while the GPU cannot keep up (on Linux it follows the window's size only).\n"
+                                      "1x-8x: fixed, however the GPU copes.");
             }
             if (!composite && fsys->can_hide_overscan()) {
                 ImGui::SameLine();
