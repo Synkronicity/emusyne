@@ -3,7 +3,7 @@
 # product also reports the engine it was built from: emusyne-lib's version and the commit (stamped at
 # build time by EmusyneCommit.cmake), so two products of the same engine say so.
 
-set(EMUSYNE_ENGINE_VERSION 0.1.0) # emusyne-lib and its cores
+set(EMUSYNE_ENGINE_VERSION 0.1.1) # emusyne-lib and its cores
 
 set(EMUSYNE_PRODUCT_NAME "Emusyne" CACHE STRING "Product name: title bar, About and --version")
 set(EMUSYNE_PRODUCT_ID "emusyne-emu" CACHE STRING
