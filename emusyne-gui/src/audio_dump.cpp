@@ -225,8 +225,10 @@ bool audio_dump::start(const std::string &path, audio_dump_format fmt, const std
         std::lock_guard g(work);
         publish_status();
     }
+    realtime_tap = nullptr;
     for (const auto &t : taps)
-        if (t->stream.realtime) g_audio_dump_realtime.store(t->stream.ring, std::memory_order_release);
+        if (t->stream.realtime) realtime_tap = t->stream.ring;
+    g_audio_dump_realtime.store(realtime_tap, std::memory_order_release);
     thread = std::thread([this] { run(); });
     return true;
 }
@@ -478,4 +480,10 @@ audio_output_ring *audio_dump::realtime_ring(u32 channels, u32 rate)
         realtime->init(audio_ring_next_pow2(rate * 2), channels);
     }
     return realtime.get();
+}
+
+void audio_dump::set_realtime_paused(bool paused) noexcept
+{
+    if (!running() || !realtime_tap) return;
+    g_audio_dump_realtime.store(paused ? nullptr : realtime_tap, std::memory_order_release);
 }

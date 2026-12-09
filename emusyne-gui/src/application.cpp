@@ -7417,6 +7417,7 @@ void imgui_emusyne_app::render_audio_dump_view()
     }
     audio_dump_view_state &v = audio_dump_view;
     ImGui::SetNextWindowSize(ImVec2(480, 0), ImGuiCond_FirstUseEver);
+    audio.dump.set_realtime_paused(fsys->run_state != FSS_play);
     if (begin_managed_window(mw, "Dump audio")) {
         const u32 count = audio.stream_count();
         if (v.masks.size() < count) v.masks.resize(count, ~0u);

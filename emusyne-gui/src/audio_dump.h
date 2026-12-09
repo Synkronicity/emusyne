@@ -90,6 +90,8 @@ public:
     [[nodiscard]] audio_dump_status status() const;
     // The ring the audio callback fills for a real-time stream: `channels` a frame, a couple of seconds long.
     audio_output_ring *realtime_ring(u32 channels, u32 rate);
+    // While the emulation is paused the real-time stream records nothing: the silence then isn't the game's.
+    void set_realtime_paused(bool paused) noexcept;
 
 private:
     struct wav_file;
@@ -106,6 +108,7 @@ private:
 
     std::atomic<bool> active{false};
     std::unique_ptr<audio_output_ring> realtime;
+    audio_output_ring *realtime_tap{}; // the real-time stream's ring while one records
     std::vector<std::unique_ptr<tap>> taps;
     std::string stem, extension;
     audio_dump_format format{audio_dump_format::float32};
