@@ -88,7 +88,7 @@ extern char **environ;
 #include "render/vk_external_memory.h"
 #include "vma/vk_mem_alloc.h"
 #ifdef __APPLE__
-#if EMUSYNE_HAS_CORE(xbox) || EMUSYNE_HAS_CORE(dreamcast)
+#if EMUSYNE_HAS_CORE(xbox) || EMUSYNE_HAS_CORE(dreamcast) || (EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN))
 #include <vulkan/vulkan_metal.h>  // a host renderer's display, shared from its own device
 #endif
 #endif
@@ -2138,6 +2138,10 @@ bool imgui_emusyne_app::host_display_sharing() const
     if (which == jsm::systems::XBOX && xbox_host_renderer)
         return xbox_host_renderer->share_display.load(std::memory_order_relaxed);
 #endif
+#if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
+    if (which == jsm::systems::XBOX360 && x360_host_renderer)
+        return x360_host_renderer->share_display.load(std::memory_order_relaxed);
+#endif
 #if EMUSYNE_HAS_CORE(dreamcast)
     if (which == jsm::systems::DREAMCAST && dc_host && dc_host->attached())
         return dc_host->share_display.load(std::memory_order_relaxed);
@@ -2147,6 +2151,12 @@ bool imgui_emusyne_app::host_display_sharing() const
 
 bool imgui_emusyne_app::acquire_host_display([[maybe_unused]] host_shown_display &shown)
 {
+#if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
+    if (which == jsm::systems::XBOX360 && x360_host_renderer && x360_host_renderer->acquire_display(shown)) {
+        host_display_owner = jsm::systems::XBOX360;
+        return true;
+    }
+#endif
 #if EMUSYNE_HAS_CORE(xbox)
     if (which == jsm::systems::XBOX && xbox_host_renderer && xbox_host_renderer->acquire_display(shown)) {
         host_display_owner = jsm::systems::XBOX;
@@ -2164,6 +2174,9 @@ bool imgui_emusyne_app::acquire_host_display([[maybe_unused]] host_shown_display
 
 void imgui_emusyne_app::release_host_display_slot([[maybe_unused]] u32 slot)
 {
+#if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
+    if (host_display_owner == jsm::systems::XBOX360 && x360_host_renderer) x360_host_renderer->release_display(slot);
+#endif
 #if EMUSYNE_HAS_CORE(xbox)
     if (host_display_owner == jsm::systems::XBOX && xbox_host_renderer) xbox_host_renderer->release_display(slot);
 #endif
@@ -2174,6 +2187,9 @@ void imgui_emusyne_app::release_host_display_slot([[maybe_unused]] u32 slot)
 
 void imgui_emusyne_app::stop_sharing_host_display()
 {
+#if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
+    if (which == jsm::systems::XBOX360 && x360_host_renderer) x360_host_renderer->share_display.store(false, std::memory_order_relaxed);
+#endif
 #if EMUSYNE_HAS_CORE(xbox)
     if (which == jsm::systems::XBOX && xbox_host_renderer) {
         xbox_host_renderer->share_display.store(false, std::memory_order_relaxed);
@@ -2193,7 +2209,7 @@ void imgui_emusyne_app::stop_sharing_host_display()
 // The host renderer's newest display frame, copied from its own device through the slot image's
 // Metal texture into the window's image (record_host_display_copy), which is what the window samples.
 // A slot this window copied from three frames ago is done on the GPU: it goes back.
-#if EMUSYNE_HAS_CORE(xbox) || EMUSYNE_HAS_CORE(dreamcast)
+#if EMUSYNE_HAS_CORE(xbox) || EMUSYNE_HAS_CORE(dreamcast) || (EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN))
 static void destroy_display_image(vk_context *device, imgui_emusyne_app::host_display_image &image)
 {
     if (image.descriptor) ImGui_ImplVulkan_RemoveTexture(static_cast<VkDescriptorSet>(image.descriptor));
@@ -2524,7 +2540,7 @@ bool imgui_emusyne_app::make_host_display_image(u32, u32, u32, bool) { return fa
 void imgui_emusyne_app::record_host_display_copy(void *) {}
 #endif
 
-#if EMUSYNE_HAS_CORE(xbox) || EMUSYNE_HAS_CORE(dreamcast)
+#if EMUSYNE_HAS_CORE(xbox) || EMUSYNE_HAS_CORE(dreamcast) || (EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN))
 void imgui_emusyne_app::release_host_display()
 {
     for (int &held : host_display_held) {
@@ -2538,7 +2554,7 @@ void imgui_emusyne_app::release_host_display()
 void imgui_emusyne_app::release_host_display() {}
 #endif
 
-#if EMUSYNE_HAS_CORE(xbox) || EMUSYNE_HAS_CORE(dreamcast)
+#if EMUSYNE_HAS_CORE(xbox) || EMUSYNE_HAS_CORE(dreamcast) || (EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN))
 void imgui_emusyne_app::destroy_host_display_imports()
 {
     release_host_display();
@@ -4324,9 +4340,11 @@ void imgui_emusyne_app::gui_mt_start()
     attach_dc_host();
 #if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
     if (fsys && fsys->sys && which == jsm::systems::XBOX360) {
-        // Xenos draws through its host renderer, as in headless: resolves land in guest RAM and the
-        // machine's scan-out shows them. A renderer holds its machine's targets: another machine
-        // gets one of its own.
+        // Xenos draws through its host renderer, as in headless, which also composes the scan-out's
+        // picture (renderer_port::present): the window shows that image itself where the devices can
+        // share one, as the OG Xbox's (the machine still copies each picture into its display
+        // buffers, for screenshots and recordings). A renderer holds its machine's targets: another
+        // machine gets one of its own.
         if (x360_host_renderer && x360_host_renderer_core != fsys->sys) retire_x360_host_renderer();
         if (!x360_host_renderer) {
             // The game's shader pack: the pipelines it drew with before built ahead, the new ones kept.
@@ -4340,6 +4358,9 @@ void imgui_emusyne_app::gui_mt_start()
                                            el1::call_host_service(el1::host_service::host_call, &request);
                                        });
             x360_host_renderer_core = fsys->sys;
+            const bool share = device && (device->metal_objects || device->external_memory_fd) && x360_host_renderer->attached();
+            x360_host_renderer->share_display.store(share, std::memory_order_relaxed);
+            fsys->host_display = share;
         }
     }
 #endif
@@ -4583,6 +4604,7 @@ void imgui_emusyne_app::retire_xbox_host_renderer()
 void imgui_emusyne_app::retire_x360_host_renderer()
 {
 #if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
+    if (x360_host_renderer && fsys && fsys->sys == x360_host_renderer_core) fsys->host_display = false;
     if (x360_host_renderer) x360_host_renderer->detach();
     delete x360_host_renderer;
 #endif

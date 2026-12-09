@@ -1,14 +1,18 @@
 #pragma once
 
 #ifdef JSM_VULKAN
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
+
+#include "render/host_display.h"
 
 #include "render/xenos_renderer_vk.h"
 #include "system/xbox360/xenos_cp.h"
@@ -37,6 +41,15 @@ struct xenos_host_renderer {
     bool seed(std::shared_ptr<const XBOX360::XENOS::edram_seeds> seeds, std::string &error);
     void set_wireframe(bool on);
 
+    // The scan-out's picture, composed on the GPU (renderer_port::present): a frontend that imports
+    // the display slot's image (the GUI, as the OG Xbox's) sets share_display; acquire_display gives
+    // the newest published slot, held until release_display. Headless takes its pixels
+    // (take_picture). Pictures composed and those drawn from the GPU's copy, for metrics.
+    std::atomic<bool> share_display{false};
+    bool acquire_display(host_shown_display &shown);
+    void release_display(u32 slot);
+    std::atomic<u64> presented{0}, presented_from_gpu{0};
+
 private:
     struct job_result {
         bool ok{};
@@ -51,6 +64,21 @@ private:
     static bool finished_hook(void *context, u64 job);
     static bool recorded_hook(void *context, u64 job);
     static bool snapshot_hook(void *context, const char *path, char *why, size_t why_size);
+    static bool present_hook(void *context, const XBOX360::XENOS::present_request &r);
+    static bool take_picture_hook(void *context, u32 *out, u32 stride, u32 width, u32 height, bool wait);
+    // The display slots: composing (on the worker), held (by the frontend), their pictures.
+    struct display_record {
+        bool composing{};
+        u32 held{};
+        u64 sequence{};
+        xenos_renderer::display_image image;
+    };
+    std::mutex display_lock;
+    std::condition_variable display_published;
+    std::array<display_record, xenos_renderer::display_slots> displays{};
+    i32 newest_display{-1};
+    u64 present_sequence{}, published_sequence{};
+    i32 claim_display();
     // A job of the renderer's own on the worker, numbered with the hand-overs, waited for: false with
     // `error` where it failed.
     bool run_waited(std::function<bool(xenos_renderer &, std::string &)> job, std::string &error);
@@ -63,6 +91,9 @@ private:
     std::mutex results_lock;
     std::map<u64, job_result> results;
     u64 queued{};
+    // Held while a job is numbered and queued: the CP's hand-overs and the scan-out's pictures come
+    // from different threads, and the worker numbers jobs in the order they are queued.
+    std::mutex submit_lock;
     // Words written once the batches before them are done, a job's worth: those that come one after
     // another with no batch between share the one job still waiting (a menu's ~10,000 a second had
     // each been a job, filling the queue behind a long batch and holding the command processor).

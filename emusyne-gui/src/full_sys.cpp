@@ -5140,7 +5140,8 @@ void full_system::present()
         output.blank_until_next_frame = false;
     }
 
-    if (host_display && (sys->kind == jsm::systems::XBOX || sys->kind == jsm::systems::DREAMCAST) && !screenshot) {
+    if (host_display && (sys->kind == jsm::systems::XBOX || sys->kind == jsm::systems::DREAMCAST || sys->kind == jsm::systems::XBOX360) &&
+        !screenshot) {
         const u32 cols = output.display->cur_output_width, rows = output.display->cur_output_height;
         if (cols && rows && (cols != output.layout_width || rows != output.layout_height)) update_display_layout(cols, rows);
         present2();

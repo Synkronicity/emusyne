@@ -6,6 +6,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <cstdlib>
 #include <map>
 #include <mutex>
@@ -354,6 +355,8 @@ private:
         std::array<u32, 8> makeup{};
         // XBOX360_RENDER_TIMES=5: the intervals between the batch's timestamps, each's kind and note.
         std::vector<phase_note> phases;
+        // Run once it is done, at its retirement (a composed picture's publication).
+        std::vector<std::function<void()>> on_retire;
     };
     template <typename F>
     void dump_targets(VkCommandBuffer cb, in_flight &slot, u32 draw, target *colour, target *zt, F &&end_pass);
@@ -369,8 +372,57 @@ public:
     // quad: post-processing and the like stay whole) drawn as their edges. Set before any draw.
     bool wireframe{};
 
+    // The scan-out's picture composed on the GPU (xenos_display_vk.cpp): display slot `slot` drawn as
+    // a batch of its own after every batch before it, from the GPU's copy of the front buffer's memory
+    // where the renderer holds one, else from RAM's bytes; `ready` runs on this thread once it is done
+    // (at its retirement). `share`: the slot's image one the frontend imports (a Metal texture on
+    // Apple, an exported memory handle elsewhere), as the OG Xbox's display slots are.
+    static constexpr u32 display_slots = 6;
+    bool present(const XBOX360::XENOS::present_request &r, u32 slot, bool share, std::function<void()> ready, std::string &error);
+    struct display_image {
+        u32 width{}, height{};
+        u64 generation{};
+        void *texture{};
+        i32 memory_fd{-1};
+        u64 memory_size{};
+        u32 memory_type{};
+        std::array<u8, 32> device_uuid{};
+        const u32 *pixels{}; // width x height, 0xAARRGGBB
+    };
+    [[nodiscard]] display_image display_info(u32 slot) const;
+    // Composed pictures, and those whose source was the GPU's copy (not RAM).
+    u64 presents{}, presents_from_gpu{};
+
 private:
     static constexpr u32 IN_FLIGHT = 8;
+    // The display slots (present): each an image the size of the picture, its framebuffer, and a
+    // host-visible copy of its pixels.
+    struct display_slot {
+        VkImage image{};
+        VmaAllocation allocation{};
+        VkDeviceMemory shared_memory{};
+        i32 memory_fd{-1};
+        u64 shared_size{};
+        u32 shared_type{};
+        VkImageView view{};
+        VkFramebuffer framebuffer{};
+        VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
+        void *texture{};
+        buffer pixels;
+        u32 width{}, height{};
+        u64 generation{};
+        bool shared{};
+    };
+    std::array<display_slot, display_slots> displays;
+    u64 display_generation{};
+    VkShaderModule display_modules[2]{};
+    VkDescriptorSetLayout display_set_layout{};
+    VkPipelineLayout display_layout{};
+    VkPipeline display_pipeline{};
+    bool make_display_pipeline();
+    bool make_display_image(display_slot &d, u32 width, u32 height, bool share);
+    void release_display_image(display_slot &d);
+    void destroy_displays();
     // write_after's words, each with the submission it follows, in order.
     struct later_write {
         u64 after{};

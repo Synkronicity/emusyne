@@ -3,6 +3,7 @@
 #ifdef JSM_VULKAN
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 
 #include "render/vk_context.h"
 
@@ -43,7 +44,144 @@ bool xenos_host_renderer::attach(X::core &core, void (*host_call)(int (*fn)(void
     cp->renderer.finished = &finished_hook;
     cp->renderer.recorded = &recorded_hook;
     cp->renderer.snapshot = &snapshot_hook;
+    cp->renderer.present = &present_hook;
+    cp->renderer.take_picture = &take_picture_hook;
+    {
+        std::lock_guard guard(display_lock);
+        displays = {};
+        newest_display = -1;
+        present_sequence = published_sequence = 0;
+    }
     return true;
+}
+
+i32 xenos_host_renderer::claim_display() {
+    std::lock_guard guard(display_lock);
+    i32 best = -1;
+    for (i32 slot = 0; slot < static_cast<i32>(displays.size()); ++slot) {
+        const display_record &d = displays[slot];
+        if (d.composing || d.held || slot == newest_display) continue;
+        if (best < 0 || d.sequence < displays[best].sequence) best = slot;
+    }
+    if (best >= 0) displays[best].composing = true;
+    return best;
+}
+
+bool xenos_host_renderer::present_hook(void *context, const X::present_request &r) {
+    auto &self = *static_cast<xenos_host_renderer *>(context);
+    struct request {
+        xenos_host_renderer *self;
+        X::present_request r;
+        bool ok;
+    } q{&self, r, false};
+    self.host(+[](void *p) {
+        auto &q = *static_cast<request *>(p);
+        xenos_host_renderer *s = q.self;
+        if (!s->worker) return 0;
+        // Every slot composing or held: this frame's picture not composed (the last one stays shown).
+        const i32 slot = s->claim_display();
+        if (slot < 0) return 0;
+        u64 sequence;
+        {
+            std::lock_guard guard(s->display_lock);
+            sequence = ++s->present_sequence;
+        }
+        const bool share = s->share_display.load(std::memory_order_relaxed);
+        // Numbered with the hand-overs (the scan-out's job queues this while the CP hands over).
+        const std::lock_guard numbering(s->submit_lock);
+        ++s->queued;
+        s->worker->run([s, slot, sequence, share, r = q.r, core = s->cp](xenos_renderer &renderer) {
+            renderer.memory = &core->port;
+            std::string error;
+            const bool ok = renderer.present(r, static_cast<u32>(slot), share, [s, slot, sequence, &renderer] {
+                {
+                    std::lock_guard guard(s->display_lock);
+                    display_record &d = s->displays[slot];
+                    d.composing = false;
+                    d.sequence = sequence;
+                    d.image = renderer.display_info(static_cast<u32>(slot));
+                    if (s->newest_display < 0 || sequence > s->displays[s->newest_display].sequence) s->newest_display = slot;
+                    s->published_sequence = std::max(s->published_sequence, sequence);
+                }
+                s->display_published.notify_all();
+            }, error);
+            if (!ok) {
+                static bool told = false;
+                if (!told) told = true, std::fprintf(stderr, "%s\n", error.c_str());
+                std::lock_guard guard(s->display_lock);
+                s->displays[slot].composing = false;
+            }
+            s->presented.store(renderer.presents, std::memory_order_relaxed);
+            s->presented_from_gpu.store(renderer.presents_from_gpu, std::memory_order_relaxed);
+        });
+        q.ok = true;
+        return 0;
+    }, &q);
+    return q.ok;
+}
+
+bool xenos_host_renderer::take_picture_hook(void *context, u32 *out, u32 stride, u32 width, u32 height, bool wait) {
+    auto &self = *static_cast<xenos_host_renderer *>(context);
+    struct request {
+        xenos_host_renderer *self;
+        u32 *out;
+        u32 stride, width, height;
+        bool wait, ok;
+    } q{&self, out, stride, width, height, wait, false};
+    self.host(+[](void *p) {
+        auto &q = *static_cast<request *>(p);
+        xenos_host_renderer *s = q.self;
+        if (!s->worker || !q.out) return 0;
+        if (q.wait) {
+            // The last picture presented, done: every batch before it retired.
+            u64 last;
+            {
+                std::lock_guard guard(s->display_lock);
+                last = s->present_sequence;
+            }
+            u64 ran;
+            {
+                const std::lock_guard numbering(s->submit_lock);
+                ++s->queued;
+                ran = s->worker->run([](xenos_renderer &renderer) { renderer.complete(true); });
+            }
+            s->worker->wait_for(ran);
+            std::unique_lock guard(s->display_lock);
+            s->display_published.wait_for(guard, std::chrono::milliseconds(200), [&] { return s->published_sequence >= last; });
+        }
+        std::lock_guard guard(s->display_lock);
+        if (s->newest_display < 0) return 0;
+        const xenos_renderer::display_image &image = s->displays[s->newest_display].image;
+        if (!image.pixels) return 0;
+        const u32 columns = std::min(q.width, image.width);
+        for (u32 y = 0; y < q.height; ++y) {
+            u32 *row = q.out + static_cast<size_t>(y) * q.stride;
+            if (y < image.height) {
+                std::memcpy(row, image.pixels + static_cast<size_t>(y) * image.width, static_cast<size_t>(columns) * 4);
+                std::fill(row + columns, row + q.width, 0xff000000u);
+            } else {
+                std::fill(row, row + q.width, 0xff000000u);
+            }
+        }
+        q.ok = true;
+        return 0;
+    }, &q);
+    return q.ok;
+}
+
+bool xenos_host_renderer::acquire_display(host_shown_display &shown) {
+    std::lock_guard guard(display_lock);
+    if (newest_display < 0) return false;
+    display_record &d = displays[newest_display];
+    ++d.held;
+    shown = {static_cast<u32>(newest_display), d.sequence, d.image.generation, d.image.texture, d.image.memory_fd, d.image.memory_size,
+             d.image.memory_type, d.image.device_uuid, d.image.width, d.image.height, host_shown_display::sixths_one};
+    return true;
+}
+
+void xenos_host_renderer::release_display(u32 slot) {
+    std::lock_guard guard(display_lock);
+    if (slot < displays.size() && displays[slot].held) --displays[slot].held;
 }
 
 bool xenos_host_renderer::run_waited(std::function<bool(xenos_renderer &, std::string &)> job, std::string &error) {
@@ -56,12 +194,14 @@ bool xenos_host_renderer::run_waited(std::function<bool(xenos_renderer &, std::s
         std::string error;
     };
     auto result = std::make_shared<outcome>();
+    std::unique_lock numbering(submit_lock);
     const u64 number = ++queued;
     const u64 ran = worker->run([this, number, result, job = std::move(job)](xenos_renderer &renderer) {
         result->ok = job(renderer, result->error);
         std::lock_guard guard(results_lock);
         results[number] = job_result{true, {}, {}};
     });
+    numbering.unlock();
     worker->wait_for(ran);
     if (!result->ok) error = result->error;
     return result->ok;
@@ -101,6 +241,9 @@ bool xenos_host_renderer::snapshot_hook(void *context, const char *path, char *w
 }
 
 void xenos_host_renderer::detach() {
+    if (const u64 n = presented.load(std::memory_order_relaxed))
+        std::fprintf(stderr, "[xenos display] %llu pictures composed on the GPU, %llu of them from the renderer's own copy of the front buffer\n",
+                     static_cast<unsigned long long>(n), static_cast<unsigned long long>(presented_from_gpu.load(std::memory_order_relaxed)));
     if (cp) cp->renderer = {};
     cp = nullptr;
     worker.reset();
@@ -120,6 +263,7 @@ u64 xenos_host_renderer::flush_hook(void *context, std::vector<X::render_command
     self.host(+[](void *p) {
         auto &q = *static_cast<request *>(p);
         xenos_host_renderer *s = q.self;
+        const std::lock_guard numbering(s->submit_lock);
         const u64 number = ++s->queued;
         q.job = s->worker->run([s, batch = q.batch, number, core = s->cp](xenos_renderer &renderer) {
             job_result result;
@@ -173,6 +317,7 @@ u64 xenos_host_renderer::write_later_hook(void *context, u32 at, u32 stored) {
     self.host(+[](void *p) {
         auto &q = *static_cast<request *>(p);
         xenos_host_renderer *s = q.self;
+        const std::lock_guard numbering(s->submit_lock);
         // The last job queued is a list of these not yet begun: one more on it.
         if (s->open_writes && s->open_writes_job == s->queued) {
             std::lock_guard guard(s->open_writes->lock);

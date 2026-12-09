@@ -3143,6 +3143,28 @@ void core::scan_out() {
         pic_x = s.border_left, pic_y = s.border_top;
         pic_w = out_w - s.border_left - s.border_right, pic_h = out_h - s.border_top - s.border_bottom;
     }
+    // Composed on the GPU where a renderer is attached (XENOS::present_request), from the renderer's
+    // own copy of the surface's memory where it holds one, else RAM's bytes: a frontend that shows
+    // the renderer's image takes nothing here; one that wants pixels gets the newest composed
+    // picture (free running not waited for: a frame or two behind; else this frame's).
+    // XBOX360_CPU_SCAN_OUT=1: drawn from RAM here, as before.
+    static const bool cpu_scan = test_env("XBOX360_CPU_SCAN_OUT") != nullptr;
+    if (!cpu_scan && xenos_gpu.cp.renderer.present) {
+        XENOS::present_request r{};
+        r.address = static_cast<u32>(base);
+        r.pitch = s.pitch;
+        r.x = s.x, r.y = s.y, r.width = s.width, r.height = s.height;
+        r.view_x = s.view_x, r.view_y = s.view_y;
+        if (s.scaled && s.h_ratio && s.v_ratio) r.h_ratio = static_cast<float>(s.h_ratio / 16777216.0), r.v_ratio = static_cast<float>(s.v_ratio / 16777216.0);
+        r.out_width = out_w, r.out_height = out_h;
+        r.pic_x = pic_x, r.pic_y = pic_y, r.pic_w = pic_w, r.pic_h = pic_h;
+        if (xenos_gpu.cp.renderer.present(xenos_gpu.cp.renderer.context, r)) {
+            if (!frontend_shows_renderer_display.load(std::memory_order_relaxed))
+                xenos_gpu.cp.renderer.take_picture(xenos_gpu.cp.renderer.context, out, MAX_PICTURE_WIDTH, out_w, out_h,
+                                                   !free_running.load(std::memory_order_acquire));
+            return;
+        }
+    }
     u32 *const picture = out + static_cast<size_t>(pic_y) * MAX_PICTURE_WIDTH + pic_x;
     // The source: the window from the viewport's start to its end.
     const u32 src_x = s.view_x, src_y = s.view_y;

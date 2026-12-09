@@ -164,6 +164,18 @@ struct ram_store {
     std::vector<u8> bytes;
 };
 
+// The scan-out's picture as the host renderer composes it on the GPU (core::scan_out): the primary
+// surface (32 bits a pixel, B, G, R, A in memory, tiled in 32x32 blocks), its window from the
+// viewport, through the scaler where it is on, inside the borders, black round it.
+struct present_request {
+    u32 address{}, pitch{};     // the surface's first byte and its pitch in pixels
+    u32 x{}, y{}, width{}, height{}; // its window into the surface
+    u32 view_x{}, view_y{};     // the viewport's start in the window
+    float h_ratio{}, v_ratio{}; // source pixels an output pixel along each axis; 0: 1:1
+    u32 out_width{}, out_height{};           // the picture (the CRTC's active area)
+    u32 pic_x{}, pic_y{}, pic_w{}, pic_h{};  // the part inside the borders
+};
+
 // The host renderer's slots, filled by its attach (xenos_host_renderer_vk.cpp).
 struct renderer_port {
     void *context{};
@@ -190,6 +202,13 @@ struct renderer_port {
     // EDRAM as it stands written to `path` (edram_seeds, xenos_dump.h) once every job handed over is
     // done: a dump's seeds. Waited for; false with `why` where it could not be written.
     bool (*snapshot)(void *context, const char *path, char *why, size_t why_size){};
+    // The scan-out's picture composed on the GPU, after every job handed over before it (from the
+    // GPU's copy of the surface's memory where it holds one, else from RAM). False where it was not
+    // queued (the machine draws it from RAM itself).
+    bool (*present)(void *context, const present_request &r){};
+    // The newest composed picture's pixels (0xAARRGGBB) into `out`, `stride` pixels a row, black past
+    // it; `wait`: the one presented last, waited for. False where none is ready.
+    bool (*take_picture)(void *context, u32 *out, u32 stride, u32 width, u32 height, bool wait){};
 };
 
 // Records the draw or resolve the register file describes (RB_MODECONTROL). `recorded` false where

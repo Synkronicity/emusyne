@@ -53,6 +53,8 @@ set(DC_SHADER_SRCS
         src/render/shaders/xenos_resolve.comp
         src/render/shaders/xenos_untile.comp
         src/render/shaders/xenos_edram_copy.vert
+        src/render/shaders/xenos_display.vert
+        src/render/shaders/xenos_display.frag
         src/render/shaders/nvxx_display.vert
         src/render/shaders/nvxx_display.frag
         src/render/shaders/nvxx_clear.vert
@@ -341,6 +343,7 @@ if(_xenos_renderer)
         src/render/xenos_host_renderer_vk.h
         src/render/xenos_replay_vk.cpp
         src/render/xenos_shader_pack_vk.cpp
+        src/render/xenos_display_vk.cpp
         src/render/xenos_replay_vk.h)
 endif()
 if(ANDROID)

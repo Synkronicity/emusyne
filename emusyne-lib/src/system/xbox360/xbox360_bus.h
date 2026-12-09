@@ -630,6 +630,9 @@ struct core final : jsm_system {
     // The display's picture at each frame's end: the scan-out's primary surface (GPU::core::scanout)
     // drawn into the output buffer being composed.
     void scan_out();
+    // A frontend that shows the host renderer's composed picture itself (the GUI importing its
+    // display slot): the scan-out copies no pixels into the display's buffers.
+    std::atomic<bool> frontend_shows_renderer_display{false};
     GPU::core::surface shown_surface{};
     // The scaler's working rows: the source read once, and its rows scaled across (R, G, B).
     std::vector<u32> scan_source;

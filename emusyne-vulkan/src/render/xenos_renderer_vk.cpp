@@ -776,6 +776,7 @@ void xenos_renderer::teardown() {
     vkDeviceWaitIdle(device);
     print_phase_times(); // the last jobs' (a replay's few)
     close_pack();
+    destroy_displays();
     for (auto &[key, f] : framebuffers) vkDestroyFramebuffer(device, f, nullptr);
     framebuffers.clear();
     for (auto &[key, t] : targets) free_image(t.img);
@@ -2586,6 +2587,9 @@ void xenos_renderer::retire(in_flight &slot) {
     slot.made.images.clear();
     slot.used = false;
     completed = slot.number;
+    // A composed picture's publication (present), once its batch is done.
+    for (auto &ready : slot.on_retire) ready();
+    slot.on_retire.clear();
     // The words waiting for this batch (and those before it).
     size_t done = 0;
     while (done < later_writes.size() && later_writes[done].after <= completed) {

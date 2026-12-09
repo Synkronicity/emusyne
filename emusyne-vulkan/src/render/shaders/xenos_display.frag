@@ -1,0 +1,79 @@
+#version 450
+
+// The Xbox 360's scan-out composed on the GPU (xenos_renderer::present), as the machine's own
+// scan-out draws it from RAM (xbox360.cpp core::scan_out): the primary surface's pixels (32 bits,
+// B, G, R, A in memory, tiled in 32x32 blocks as the GPU's 2D textures are), its window from the
+// viewport's start, 1:1 or through the scaler, inside the borders, black round it. The scaler is the
+// machine's stand-in: a tent as wide as a source pixel or the ratio, whichever is wider, centred.
+
+// The surface's memory: the GPU's copy of it where the renderer holds one, else RAM's bytes.
+layout(set = 0, binding = 0) readonly buffer Source { uint words[]; };
+
+layout(push_constant) uniform Push {
+    uint base;      // the surface's first word in `words`
+    uint limit;     // the words there are
+    uint pitch;     // the surface's pitch in pixels
+    uint x, y;      // the window's place in the surface
+    uint view_x, view_y;
+    uint avail_w, avail_h; // the window from the viewport's start
+    uint pic_x, pic_y, pic_w, pic_h;
+    float h_ratio, v_ratio; // 0: 1:1
+} p;
+
+layout(location = 0) out vec4 colour;
+
+uint tiled_offset_2d(uint x, uint y, uint pitch, uint log2b) {
+    const uint aligned = (pitch + 31u) & ~31u;
+    const uint macro = ((x >> 5) + (y >> 5) * (aligned >> 5)) << (log2b + 7u);
+    const uint micro = ((x & 7u) + ((y & 6u) << 2)) << log2b;
+    const uint offset = macro + ((micro & ~15u) << 1) + (micro & 15u) + ((y & 8u) << (3u + log2b)) + ((y & 1u) << 4);
+    return (((offset & ~511u) << 3) + ((offset & 448u) << 2) + (offset & 63u) + ((y & 16u) << 7) +
+            (((((y & 8u) >> 2) + (x >> 3)) & 3u) << 6)) >> log2b;
+}
+
+// A source pixel of the window from the viewport's start (each index clamped to the window).
+vec3 texel(int sx, int sy) {
+    const uint x = p.view_x + uint(clamp(sx, 0, int(p.avail_w) - 1)), y = p.view_y + uint(clamp(sy, 0, int(p.avail_h) - 1));
+    const uint at = p.base + tiled_offset_2d(p.x + x, p.y + y, p.pitch, 2u);
+    if (at >= p.limit) return vec3(0.0);
+    const uint v = words[at];
+    return vec3(float((v >> 16) & 255u), float((v >> 8) & 255u), float(v & 255u)) / 255.0;
+}
+
+// The scaler's taps along one axis for output pixel o: the first source index, how many, the centre
+// and the radius (xbox360.cpp scale_axis).
+void taps(uint o, float ratio, out int first, out int count, out float centre, out float radius) {
+    centre = (float(o) + 0.5) * ratio - 0.5;
+    radius = max(1.0, ratio);
+    first = int(floor(centre - radius)) + 1;
+    count = int(floor(centre + radius)) - first + 1;
+}
+
+void main() {
+    const uint ox = uint(gl_FragCoord.x), oy = uint(gl_FragCoord.y);
+    colour = vec4(0.0, 0.0, 0.0, 1.0);
+    if (ox < p.pic_x || oy < p.pic_y || ox >= p.pic_x + p.pic_w || oy >= p.pic_y + p.pic_h || p.avail_w == 0u || p.avail_h == 0u) return;
+    const uint px = ox - p.pic_x, py = oy - p.pic_y;
+    if (p.h_ratio <= 0.0 || p.v_ratio <= 0.0) {
+        // 1:1 from the viewport's start.
+        if (px < p.avail_w && py < p.avail_h) colour.rgb = texel(int(px), int(py));
+        return;
+    }
+    int fx, nx, fy, ny;
+    float cx, rx, cy, ry;
+    taps(px, p.h_ratio, fx, nx, cx, rx);
+    taps(py, p.v_ratio, fy, ny, cy, ry);
+    vec3 sum = vec3(0.0);
+    float total = 0.0;
+    for (int j = 0; j < ny; ++j) {
+        const float wy = max(0.0, 1.0 - abs(float(fy + j) - cy) / ry);
+        if (wy <= 0.0) continue;
+        for (int i = 0; i < nx; ++i) {
+            const float wx = max(0.0, 1.0 - abs(float(fx + i) - cx) / rx);
+            if (wx <= 0.0) continue;
+            sum += wx * wy * texel(fx + i, fy + j);
+            total += wx * wy;
+        }
+    }
+    if (total > 0.0) colour.rgb = sum / total;
+}
