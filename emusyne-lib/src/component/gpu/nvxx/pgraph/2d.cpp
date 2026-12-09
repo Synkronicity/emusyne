@@ -311,6 +311,28 @@ struct target {
             remaining -= chunk;
         }
     }
+
+    void copy_row(s32 x, s32 y, u32 count, const u8 *source) {
+        if (y < y0 || y >= y1) return;
+        const s32 first = std::max(x, x0);
+        const s32 last = static_cast<s32>(std::min<s64>(static_cast<s64>(x) + count, x1));
+        if (first >= last) return;
+        const s64 start = static_cast<s64>(offset) + static_cast<s64>(y) * pitch + static_cast<s64>(first) * bytes;
+        if (start < 0 || start % bytes || start + static_cast<s64>(last - first) * bytes > 0x100000000ll) return;
+        u32 position = static_cast<u32>(start), remaining = static_cast<u32>(last - first) * bytes;
+        const u8 *from = source + static_cast<size_t>(first - x) * bytes;
+        while (remaining) {
+            u32 chunk = std::min(remaining, page_room(dma, position));
+            chunk -= chunk % bytes;
+            if (!chunk) return;
+            dma_address at;
+            if (!gpu.dma_translate(dma, position, chunk, at) || !gpu.dma_bytes(at, chunk)) return;
+            gpu.dma_store(at, from, chunk);
+            position += chunk;
+            remaining -= chunk;
+            from += chunk;
+        }
+    }
 };
 
 bool prepare(core &gpu, const object_2d &object, target &t) {
@@ -935,6 +957,54 @@ void discard_covered(core &gpu, const target &t, s32 out_x, s32 out_y, u32 w, u3
     gpu.host.renderer.discard(gpu.host.renderer.context, static_cast<u32>(base), static_cast<u32>(base + length));
 }
 
+// Overlapping copies see the original pixels, as the hardware's direction-aware copy does.
+bool blit_bytes(core &gpu, target &t, const object_2d &surface, const dma_object &source, s32 in_x, s32 in_y,
+                s32 out_x, s32 out_y, u32 w, u32 h) {
+    if (t.swizzle || t.patterned || t.spare.mask || !(t.operation == SRCCOPY || (t.operation == ROP_AND && t.rop == 0xcc)))
+        return false;
+    const u32 bytes = t.bytes;
+    const u64 row_bytes = static_cast<u64>(w) * bytes;
+    const s32 pitch = static_cast<s16>(surface.method[SURF_PITCH >> 2]);
+    const u32 offset = surface.method[SURF_OFFSET_SOURCE >> 2];
+    const u64 total = row_bytes * h;
+    if (!total) return false;
+    std::vector<u8> pixels(total);
+    const auto whole = [&](const dma_object &dma, s64 start, dma_address &at) {
+        return start >= 0 && !(start % bytes) && start + static_cast<s64>(total) <= 0x100000000ll && total <= 0xffffffffu &&
+               gpu.dma_translate(dma, static_cast<u32>(start), static_cast<u32>(total), at) &&
+               (at.target == dma_target::local || at.target == dma_target::local_tiled);
+    };
+    const s64 source_start = static_cast<s64>(offset) + static_cast<s64>(in_y) * pitch + static_cast<s64>(in_x) * bytes;
+    dma_address at;
+    const u8 *memory = nullptr;
+    const bool source_whole = static_cast<u64>(pitch) == row_bytes && whole(source, source_start, at) &&
+                              (memory = gpu.dma_bytes(at, static_cast<u32>(total)));
+    if (source_whole) std::memcpy(pixels.data(), memory, total);
+    for (u32 row = 0; row < h && !source_whole; ++row) {
+        s64 position = static_cast<s64>(offset) + (static_cast<s64>(in_y) + row) * pitch + static_cast<s64>(in_x) * bytes;
+        u8 *into = &pixels[row * row_bytes];
+        for (u64 done = 0; done < row_bytes;) {
+            if (position < 0 || position % bytes || position + bytes > 0x100000000ll) return false;
+            const u32 room = page_room(source, static_cast<u32>(position));
+            const u32 n = static_cast<u32>(std::min<u64>(row_bytes - done, room - room % bytes));
+            if (!n) return false;
+            if (!gpu.dma_translate(source, static_cast<u32>(position), n, at) || !(memory = gpu.dma_bytes(at, n))) return false;
+            std::memcpy(into + done, memory, n);
+            done += n;
+            position += n;
+        }
+    }
+    discard_covered(gpu, t, out_x, out_y, w, h, std::vector<u8>(static_cast<size_t>(w) * h, 1));
+    const s64 destination_start = static_cast<s64>(t.offset) + static_cast<s64>(out_y) * t.pitch + static_cast<s64>(out_x) * bytes;
+    if (static_cast<u64>(t.pitch) == row_bytes && out_x >= t.x0 && out_y >= t.y0 && static_cast<s64>(out_x) + w <= t.x1 &&
+        static_cast<s64>(out_y) + h <= t.y1 && whole(t.dma, destination_start, at) && gpu.dma_bytes(at, static_cast<u32>(total))) {
+        gpu.dma_store(at, pixels.data(), static_cast<u32>(total));
+        return true;
+    }
+    for (u32 row = 0; row < h; ++row) t.copy_row(out_x, out_y + static_cast<s32>(row), w, &pixels[row * row_bytes]);
+    return true;
+}
+
 // BLIT: a rectangle from the surface's source to its destination, in the surface format.
 bool blit(core &gpu, const object_2d &object) {
     target t{gpu};
@@ -946,6 +1016,9 @@ bool blit(core &gpu, const object_2d &object) {
     const u32 in = object.method[BLIT_POINT_IN >> 2], out = object.method[BLIT_POINT_OUT >> 2], size = object.method[BLIT_SIZE >> 2];
     const u32 w = size & 0xffff, h = size >> 16;
     if (blit_on_renderer(gpu, t, surface, source, static_cast<s16>(in), static_cast<s16>(in >> 16), static_cast<s16>(out), static_cast<s16>(out >> 16), w, h)) return true;
+    if (blit_bytes(gpu, t, surface, source, static_cast<s16>(in), static_cast<s16>(in >> 16), static_cast<s16>(out),
+                   static_cast<s16>(out >> 16), w, h))
+        return true;
     // Overlapping copies see the original pixels, as the hardware's direction-aware copy does.
     std::vector<u32> pixels(static_cast<size_t>(w) * h);
     std::vector<u8> readable(static_cast<size_t>(w) * h);
