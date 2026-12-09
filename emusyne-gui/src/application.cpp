@@ -2236,25 +2236,30 @@ void imgui_emusyne_app::follow_xbox_render_scale()
     }
     // Auto stepping with the GPU's load changes scale as the game plays: its targets come from kept, pooled memory.
     xbox_host_renderer->pool_targets.store(!fixed && auto_follows_load, std::memory_order_relaxed);
-    // A scale change remakes every target at the new size, and the game waits for it. When a second one in this game
-    // takes over 100 ms, Auto is turned off for the game: its scale stays at the fixed step at or below Auto's.
+    // A scale change remakes every target at the new size, and the game waits for it. When a second one Auto made in
+    // this game takes over 100 ms, Auto is turned off for the game: its scale stays at the fixed step at or below
+    // Auto's. A change with the window's size (fits) is not Auto's.
     {
         static std::string game;
         static u32 stalls = 0;
         static u64 seen = 0;
+        static u32 fits_seen = 0;
         const std::string &id = xbox_game_id(fsys);
         const u64 changes = jsm::render_census.scale_changes.load(std::memory_order_acquire);
         if (id != game) {
             game = id;
             stalls = 0;
             seen = changes;
+            fits_seen = fits;
         }
         if (changes != seen) {
             seen = changes;
+            const bool resized = fits != fits_seen;
+            fits_seen = fits;
             const f64 ms = static_cast<f64>(jsm::render_census.scale_change_ns.load(std::memory_order_relaxed)) / 1e6;
             // EMUSYNE_SCALE_STALL_MS (testing): the stall that counts, 100 ms otherwise.
             static const f64 limit_ms = [] { const char *v = test_env("EMUSYNE_SCALE_STALL_MS"); return v ? std::atof(v) : 100.0; }();
-            if (!fixed && auto_follows_load && !id.empty() && ms > limit_ms && ++stalls == 2) {
+            if (!fixed && auto_follows_load && !id.empty() && !resized && ms > limit_ms && ++stalls == 2) {
                 i32 option = 1;
                 u32 sixths = 6;
                 for (const i32 value : {1, 109, 110, 2, 3, 4, 5, 6, 7, 8}) {
