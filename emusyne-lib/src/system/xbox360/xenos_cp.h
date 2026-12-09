@@ -174,6 +174,8 @@ public:
     // cannot serve, a memory export, the CP's own write or poll. Kept past XBOX360_KEEP_MB (256 by
     // default) all go into RAM. While a dump runs none are kept (keep_paused).
     bool keep_resolves{};
+    // The GPU's running sample counts that EVENT_WRITE_ZPD writes (xenos_cp.cpp): total and Z pass, the same.
+    u32 zpd_count{};
     bool keep_paused{};
     u64 keep_budget{};
     bool keep_over_budget{};

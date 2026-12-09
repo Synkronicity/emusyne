@@ -931,18 +931,25 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             return write_register(REG::VGT_EVENT_INITIATOR, initiator & 0x3f, why, why_size);
         }
         case EVENT_WRITE_ZPD: {
-            // An occlusion query's begin or end (Xenia's notes, documentation only): Direct3D
-            // points RB_SAMPLE_COUNT_ADDR (0x2325, by the R6xx-style map RB_COPY_* follow) at its
-            // block of eight sample counts and, before a query's end, writes 0xFFFFFEED into the
-            // block's pass counts; the GPU's counts replacing that marker tell it the query is
-            // done. No samples are counted here: the block cleared, and where the marker was a
-            // fixed count, so every query ends visible.
+            // An occlusion query's sample counts (Xenia's notes, documentation only): Direct3D
+            // points RB_SAMPLE_COUNT_ADDR (0x2325, by the R6xx-style map RB_COPY_* follow) at a
+            // block of eight counts (total, Z fail, Z pass and stencil fail, each an A and a B
+            // word, little-endian: the readers swap them), and the GPU writes its running counts
+            // there. A query's samples are its end block's counts less its begin block's: Direct3D
+            // marks an end block's pass counts 0xFFFFFEED first and waits for the GPU's to replace
+            // them; Dishonored's own query pool (its 17559 title: marked whole at 0x82742CDC, read
+            // at 0x82742B18) marks every block and takes each query's end from the next query's
+            // begin, adding the pass words A and B over the blocks of each. No samples are counted
+            // here: each event adds SAMPLES drawn and passed, none failed, so every query ends
+            // visible. A fixed SAMPLES in each marked block (to 2026-12-09) made every one of
+            // Dishonored's queries end at none passed: whatever the camera did not stand in went
+            // undrawn after its first frame (the boat ride's two men among them).
             u32 initiator = 0;
             if (count != 1 || !word(initiator)) {
                 if (count != 1) std::snprintf(why, why_size, "Xenos CP: EVENT_WRITE_ZPD of %u words, not 1", count);
                 return false;
             }
-            report_unmodelled("xenos CP", "EVENT_WRITE_ZPD: occlusion queries not counted: each query's end written as 1000 samples drawn and passed, none failed (visible)");
+            report_unmodelled("xenos CP", "EVENT_WRITE_ZPD: occlusion queries not counted: the running counts written, 1000 samples more drawn and passed at each event, none failed (every query visible)");
             u32 block = 0;
             if (!read_register(0x2325, block, why, why_size)) return false;
             if (block) {
@@ -964,28 +971,16 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                         if (!ram_read(block + 4 * n, v, why, why_size)) return false;
                         std::fprintf(stderr, " %08x", v);
                     }
-                    std::fprintf(stderr, "\n");
+                    std::fprintf(stderr, " (count before %08x)\n", zpd_count);
                 }
-                // The block (Xenia's notes): total, Z fail, Z pass and stencil fail, each an A and a B
-                // word. Direct3D marks the pass pair (an older one the Z fail pair; Dishonored's 17559
-                // title marks all eight); a finished query: SAMPLES drawn and passed (the A words),
-                // nothing failed. Each word had been given SAMPLES where marked, and every query
-                // then counted its samples failed as often as drawn: Dishonored's characters (the
-                // boat ride's two) were never drawn (2026-12-09).
-                std::array<u32, 8> w{};
-                for (u32 n = 0; n < 8; ++n)
-                    if (!ram_read(block + 4 * n, w[n], why, why_size)) return false;
-                const auto marked = [&](u32 n) { return w[n] == MARKER || w[n] == std::byteswap(MARKER); };
-                const bool swapped = w[4] == std::byteswap(MARKER) || w[2] == std::byteswap(MARKER);
-                const bool done = (marked(4) && marked(5)) || (marked(2) && marked(3));
-                // XBOX360_ZPD_SAMPLES=n (a bisecting aid): n samples, not 1000; XBOX360_ZPD_BOTH=1:
-                // in the B words of total and pass too.
-                static const u32 count = test_env("XBOX360_ZPD_SAMPLES") ? static_cast<u32>(std::strtoul(test_env("XBOX360_ZPD_SAMPLES"), nullptr, 0)) : SAMPLES;
-                static const bool both = test_env("XBOX360_ZPD_BOTH") != nullptr;
-                const u32 samples = done ? (swapped ? std::byteswap(count) : count) : 0u, b = both ? samples : 0u;
-                const std::array<u32, 8> out{samples, b, 0, 0, samples, b, 0, 0};
-                // XBOX360_ZPD_NOW=1 (a bisecting aid): the result in RAM at once, not after the
-                // renderer's work before it.
+                // XBOX360_ZPD_SAMPLES=n (a bisecting aid): n samples each event, not 1000.
+                static const u32 step = test_env("XBOX360_ZPD_SAMPLES") ? static_cast<u32>(std::strtoul(test_env("XBOX360_ZPD_SAMPLES"), nullptr, 0)) : SAMPLES;
+                zpd_count += step;
+                // Never the marker as the CPU reads it, or the query would look unfinished.
+                if (std::byteswap(gpu_swap(zpd_count, block)) == MARKER) zpd_count += step;
+                const std::array<u32, 8> out{zpd_count, 0, 0, 0, zpd_count, 0, 0, 0};
+                // XBOX360_ZPD_NOW=1 (a bisecting aid): the counts in RAM at once, not after the
+                // renderer's work before them.
                 static const bool now = test_env("XBOX360_ZPD_NOW") != nullptr;
                 for (u32 n = 0; n < 8; ++n)
                     if (!ram_write(block + 4 * n, out[n], why, why_size, now)) return false;
