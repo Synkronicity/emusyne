@@ -377,6 +377,15 @@ inline std::string_view core_family_maker(const core_family_description &family)
     return family.maker.empty() ? family.label : family.maker;
 }
 
+// The label without its maker's name in front ("Microsoft Xbox" -> "Xbox"): for titles, which keep makers'
+// names out.
+inline std::string_view core_family_short_label(const core_family_description &family) {
+    const std::string_view label = family.label, maker = family.maker;
+    if (!maker.empty() && label.size() > maker.size() + 1 && label.starts_with(maker) && label[maker.size()] == ' ')
+        return label.substr(maker.size() + 1);
+    return label;
+}
+
 struct attachment_compatibility {
     const device_type_description *device{};
     const device_endpoint_description *endpoint{};

@@ -15909,9 +15909,14 @@ std::vector<const core_family_description *> imgui_emusyne_app::offered_families
 std::string imgui_emusyne_app::idle_window_title() const
 {
     if (std::strcmp(EMUSYNE_PRODUCT_ID, "emusyne-emu")) return EMUSYNE_PRODUCT_NAME;
-    if (const auto families = offered_families(); families.size() == 1)
-        return "Emusyne " + std::string(families.front()->label);
+    if (const auto families = offered_families(); families.size() == 1) return family_window_title(*families.front());
     return "Emusyne Emulators";
+}
+
+std::string imgui_emusyne_app::family_window_title(const core_family_description &family) const
+{
+    if (std::strcmp(EMUSYNE_PRODUCT_ID, "emusyne-emu")) return EMUSYNE_PRODUCT_NAME;
+    return std::string(EMUSYNE_PRODUCT_NAME) + " - " + std::string(core_family_short_label(family));
 }
 
 void imgui_emusyne_app::render_first_run_screen()
@@ -15943,10 +15948,6 @@ void imgui_emusyne_app::render_first_run_screen()
     const bool xbox_choice = std::any_of(systems.begin(), systems.end(),
                                          [](const core_family_description *family) { return family->id.value == "xbox"; });
     if (!xbox_choice && first_run_system_choice == 1) first_run_system_choice = 0;
-    std::string experimental_names;
-    for (const core_family_description *family : systems)
-        if (gui_family_experimental(*family))
-            experimental_names += (experimental_names.empty() ? "" : ", ") + std::string(family->label);
     // The systems a choice turns on.
     const auto choice_systems = [&](int choice) {
         std::vector<std::pair<std::string, bool>> out;
@@ -15992,17 +15993,17 @@ void imgui_emusyne_app::render_first_run_screen()
             SDL_SetWindowPosition(device->window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
         }
     };
-    auto section = [&](const char *title, const char *desc, const std::string &path,
-                       const char *button, AppSettings::ProfileMode m) {
-        ImGui::SeparatorText(title);
+    const auto chosen_mode = [&] {
+        return first_run_portable ? AppSettings::ProfileMode::Portable : AppSettings::ProfileMode::Installed;
+    };
+    auto place = [&](const char *title, const char *desc, const std::string &path, bool portable) {
+        if (ImGui::RadioButton(title, first_run_portable == portable)) first_run_portable = portable;
+        ImGui::Indent();
         ImGui::TextWrapped("%s", desc);
         ImGui::PushTextWrapPos(0.0f);
         ImGui::TextDisabled("%s", path.c_str());
         ImGui::PopTextWrapPos();
-        ImGui::Spacing();
-        ImGui::BeginDisabled(!any_system);
-        if (ImGui::Button(button, ImVec2(ImGui::GetContentRegionAvail().x, 0))) choose(m);
-        ImGui::EndDisabled();
+        ImGui::Unindent();
     };
 
     ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.5f); // larger heading
@@ -16013,15 +16014,14 @@ void imgui_emusyne_app::render_first_run_screen()
         ImGui::Checkbox("Full GUI", &first_run_full_gui);
         ImGui::PushTextWrapPos(0.0f);
         ImGui::TextDisabled("Advanced UI that has things most gamers don't need or want.");
-        ImGui::TextDisabled("Can be changed later in quick menu. Recommended: off");
+        ImGui::TextDisabled("Can be changed later in quick menu. Not recommended for most.");
         ImGui::PopTextWrapPos();
         ImGui::Spacing();
     }
     if (choosing_systems) {
         ImGui::SeparatorText("Systems");
         ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextDisabled("The systems to offer. With one, this is that system's emulator: it opens on its "
-                            "games. Settings > Systems changes them later.");
+        ImGui::TextDisabled("Settings > Systems to change these later.");
         ImGui::PopTextWrapPos();
         static const char *const choices[] = {"All systems", "Xbox only", "Choose systems"};
         for (int choice = 0; choice < 3; ++choice) {
@@ -16032,8 +16032,6 @@ void imgui_emusyne_app::render_first_run_screen()
                 ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
                                                     ImGui::GetColorU32(ImGuiCol_CheckMark), 3.0f, 0, 2.0f);
         }
-        if (first_run_system_choice == 0 && !experimental_names.empty())
-            ImGui::TextDisabled("Leaves out the experimental: %s.", experimental_names.c_str());
     }
     if (choosing_systems && first_run_system_choice == 2) {
         if (ImGui::SmallButton("All")) for (auto &system : first_run_systems) system.second = true;
@@ -16059,24 +16057,26 @@ void imgui_emusyne_app::render_first_run_screen()
         if (!any_system) ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "Choose at least one system.");
     }
     if (choosing_systems) ImGui::Spacing();
-    ImGui::TextWrapped("Choose where to keep your settings and data:");
-    ImGui::Spacing(); ImGui::Spacing();
-    section("Installed", "Per-user system directory.", settings.installed_ini_path(),
-            "Use Installed", AppSettings::ProfileMode::Installed);
-    ImGui::Dummy(ImVec2(0.0f, 12.0f)); // gap between sections
-    section("Portable", "Next to the program, saves included: for a copy kept on a USB drive.", settings.portable_ini_path(),
-            "Use Portable", AppSettings::ProfileMode::Portable);
+    ImGui::SeparatorText("Settings and data");
+    place("Portable", "Next to the program, saves included: for a copy kept on a USB drive.",
+          settings.portable_ini_path(), true);
+    ImGui::Spacing();
+    place("Installed", "Per-user system directory.", settings.installed_ini_path(), false);
     ImGui::Dummy(ImVec2(0.0f, 10.0f));
     ImGui::Separator();
     ImGui::Dummy(ImVec2(0.0f, 10.0f));
+    ImGui::BeginDisabled(!any_system);
+    if (ImGui::Button("Next", ImVec2(120, 0))) choose(chosen_mode());
+    ImGui::EndDisabled();
+    ImGui::SameLine();
     if (ImGui::Button("Cancel", ImVec2(120, 0))) done = true; // quit
-    // A controller alone (a Steam Deck in its game mode): A keeps the settings installed, X next to the
-    // program, Y switches Full GUI, B quits. Left and right pick among All systems, Xbox only and Choose systems;
+    // A controller alone (a Steam Deck in its game mode): A goes on, B quits, X switches between Portable
+    // and Installed, Y switches Full GUI. Left and right pick among All systems, Xbox only and Choose systems;
     // the D-pad moves down into the list chosen from, where RB turns one on or off and LB all of them.
     if (gp::any()) {
         ImGui::SameLine();
-        ImGui::TextDisabled(console.available ? "Controller: A Installed, X Portable, Y Full GUI, B Quit"
-                                              : "Controller: A Installed, X Portable, B Quit");
+        ImGui::TextDisabled(console.available ? "Controller: A Next, X Portable/Installed, Y Full GUI, B Quit"
+                                              : "Controller: A Next, X Portable/Installed, B Quit");
         if (choosing_systems)
             ImGui::TextDisabled(first_run_system_choice == 2
                                     ? "Systems: the D-pad moves and picks, RB turns one on or off, LB all or none"
@@ -16113,8 +16113,8 @@ void imgui_emusyne_app::render_first_run_screen()
             any_system = any_system_on();
         }
         if (console.available && gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_NORTH)) first_run_full_gui = !first_run_full_gui;
-        if (any_system && gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_SOUTH)) choose(AppSettings::ProfileMode::Installed);
-        else if (any_system && gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_WEST)) choose(AppSettings::ProfileMode::Portable);
+        if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_WEST)) first_run_portable = !first_run_portable;
+        if (any_system && gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_SOUTH)) choose(chosen_mode());
         else if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_EAST)) done = true;
     }
 

@@ -126,6 +126,8 @@ struct imgui_emusyne_app {
     [[nodiscard]] std::vector<const core_family_description *> offered_families() const;
     // The window's title with no machine open.
     [[nodiscard]] std::string idle_window_title() const;
+    // The window's title for one system's emulator: "Emusyne - Xbox".
+    [[nodiscard]] std::string family_window_title(const core_family_description &family) const;
     void render_perf_advice_modal(); // "running below full speed" advisor (CPU/GPU-bound recommendations)
     void render_spatial_sound_hint(); // Windows: an Xbox game on headphones without spatial sound, once ever
     void render_cpu_profile_controls();
@@ -395,7 +397,8 @@ struct imgui_emusyne_app {
     bool first_run_full_gui = false; // the picker's Full GUI: the desktop's menus and windows over the console
     std::vector<std::pair<std::string, bool>> first_run_systems; // the picker's systems (family ID, on), kept at the pick
     int first_run_system_focus = -1; // the system a controller's D-pad is on; -1: the choice above the list
-    int first_run_system_choice = 0; // 0 every system but the experimental ones, 1 the Xbox alone, 2 those chosen
+    int first_run_system_choice = 1; // 0 every system but the experimental ones, 1 the Xbox alone, 2 those chosen
+    bool first_run_portable = true; // the picker's place for the settings: beside the program, else the user's
     int default_win_w = 0, default_win_h = 0; // normal window size, to restore after the first-run screen
     bool startup_has_load = false;
     bool startup_boot_bios = false;

@@ -339,9 +339,9 @@ bool console_ui::set_scope(std::string_view name) {
 
 std::string console_ui::window_title(imgui_emusyne_app &app, std::string fallback) const {
     if (!scope) return fallback;
-    const std::string system(scope->label);
-    if (app.fsys && !app.fsys->display_name().empty()) return app.fsys->display_name() + " — " + system;
-    return system;
+    const std::string title = app.family_window_title(*scope);
+    if (app.fsys && !app.fsys->display_name().empty()) return app.fsys->display_name() + " — " + title;
+    return title;
 }
 
 console_ui::nav_input console_ui::read_nav(bool keyboard, bool letters_type) {
