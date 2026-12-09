@@ -1242,7 +1242,7 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
         b->cells[0].fn = &h_entry_verify;
         b->cells[1].p.raw = reinterpret_cast<u64>(b.get());
     } else if (keyed && key_stats) b->cells[0].fn = &h_entry_key;
-    else if (jit && !jit_sync && !keyed) b->cells[0].fn = &h_entry_hot;
+    else if (jit && (!jit_sync || jit_sync_hot) && !keyed) b->cells[0].fn = &h_entry_hot;
     // The JIT does not carry keys yet: a keyed block stays the CI's.
     b->keyed = b->native_tried = keyed;
     stats.keyed_blocks += keyed;
@@ -1698,7 +1698,7 @@ void engine::run_ci_once(core &c, run_state &rs, block *b) {
 }
 
 void *engine::best_p(block *b) {
-    if (jit && jit_sync && !b->native_tried && !charged(b->ea)) {
+    if (jit && jit_sync && !jit_sync_hot && !b->native_tried && !charged(b->ea)) {
         b->native_tried = true;
         u32 ended_at = 0;
         const compile_timer timed{compile_ns};
@@ -2157,18 +2157,28 @@ u64 engine::run(core &c, u64 budget) {
                 if (!m.code_page(m.opaque, c, at, physical)) break;
                 const bool sf = c.mode64();
                 const u64 store_key = (static_cast<u64>(static_cast<u32>(at)) << 32) | physical | (sf ? 1ull << 31 : 0);
-                const std::lock_guard held(lock);
-                auto found = blocks.find(store_key);
-                if (found == blocks.end()) break;
-                block *b = found->second.get();
-                if (b->native) {
-                    m.publish(m.opaque, static_cast<u32>(at), physical, b->native->P());
-                    ++stats.native_published;
-                    // Another context may still hold the CI's P: its next entry leaves once too.
-                    b->cells[0].p.entry.unused = HOT - 1;
-                } else if (!b->native_tried) {
-                    b->native_tried = true;
-                    if (!charged(b->ea)) enqueue(c, b, store_key);
+                bool queued_here = false;
+                {
+                    const std::lock_guard held(lock);
+                    auto found = blocks.find(store_key);
+                    if (found == blocks.end()) break;
+                    block *b = found->second.get();
+                    if (b->native) {
+                        m.publish(m.opaque, static_cast<u32>(at), physical, b->native->P());
+                        ++stats.native_published;
+                        // Another context may still hold the CI's P: its next entry leaves once too.
+                        b->cells[0].p.entry.unused = HOT - 1;
+                    } else if (!b->native_tried) {
+                        b->native_tried = true;
+                        if (!charged(b->ea)) enqueue(c, b, store_key), queued_here = true;
+                    }
+                }
+                // XBOX360_JIT_SYNC=hot: compiled here and now, then adopted as a worker's would be (its
+                // entry count just below HOT): the block's next entry publishes it.
+                if (queued_here && jit_sync_hot) {
+                    while (work_one()) {
+                    }
+                    adopt();
                 }
                 break;
             }

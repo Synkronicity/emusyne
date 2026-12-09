@@ -278,8 +278,11 @@ struct engine {
 
     // The JIT (XBOX360_JIT=1 for now). Async (the default): a block's entries are counted, and at
     // HOT it is queued; whoever has nothing better to do compiles (work_one), and the CPU threads
-    // adopt the results at their loops. jit_sync: compiled as each block is built.
-    bool jit{}, jit_sync{};
+    // adopt the results at their loops. jit_sync: compiled as each block is built. jit_sync_hot
+    // (XBOX360_JIT_SYNC=hot): the default's tiering and traces, each compile done at once on the
+    // thread that queued it and adopted there, no workers: the code the default runs, made at a fixed
+    // point (speed benches take compile time out of the run).
+    bool jit{}, jit_sync{}, jit_sync_hot{};
     // XBOX360_JIT_CENSUS: native code counts what it runs (jit::layout::census).
     bool census{};
     // XBOX360_GUEST_PROFILE: core::profile_pc kept as blocks are entered (jit::layout::profile).

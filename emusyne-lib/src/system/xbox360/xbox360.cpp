@@ -429,8 +429,10 @@ void core::reset() {
     // XBOX360_JIT_NO_TRACES=1: native code a block at a time, as before traces (to bisect).
     ci.traces = test_env("XBOX360_JIT_NO_TRACES") == nullptr;
     // Compiled where each block is built, on the running thread (for checking), or queued for the
-    // workers (the default).
+    // workers (the default). XBOX360_JIT_SYNC=hot: where the default compiles (hot entries, traces),
+    // but at once on the running thread (the bench's mode).
     ci.jit_sync = test_env("XBOX360_JIT_SYNC") != nullptr;
+    ci.jit_sync_hot = ci.jit_sync && !std::strcmp(test_env("XBOX360_JIT_SYNC"), "hot");
     ci.wake_worker = [](void *opaque) { static_cast<core *>(opaque)->wake_compiler(); };
     ci.wake_opaque = this;
     for (auto &c : threads) c.census = test_env("XBOX360_CENSUS") ? &census : nullptr;
