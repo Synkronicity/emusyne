@@ -2,6 +2,8 @@
 #include <bit>
 #include <cctype>
 #include <chrono>
+#include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <map>
 #include <mutex>
@@ -945,11 +947,18 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             if (!read_register(0x2325, block, why, why_size)) return false;
             if (block) {
                 constexpr u32 MARKER = 0xfffffeedu, SAMPLES = 1000;
-                // XBOX360_ZPD_LOG=n: the first n queries' blocks as the CP finds them.
+                // XBOX360_ZPD_LOG=n[,frame]: the first n queries' blocks as the CP finds them (from that
+                // frame on).
                 static long zpd_log = test_env("XBOX360_ZPD_LOG") ? std::atol(test_env("XBOX360_ZPD_LOG")) : 0;
-                if (zpd_log > 0) {
+                static const u64 zpd_log_from = [] {
+                    const char *e = test_env("XBOX360_ZPD_LOG");
+                    const char *comma = e ? std::strchr(e, ',') : nullptr;
+                    return comma ? std::strtoull(comma + 1, nullptr, 0) : 0ull;
+                }();
+                if (zpd_log > 0 && frame.load(std::memory_order_relaxed) >= zpd_log_from) {
                     --zpd_log;
-                    std::fprintf(stderr, "[xenos zpd] initiator %08x block %08x:", initiator, block);
+                    std::fprintf(stderr, "[xenos zpd] frame %llu initiator %08x block %08x:", static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)),
+                                 initiator, block);
                     for (u32 n = 0; n < 8; ++n) {
                         u32 v = 0;
                         if (!ram_read(block + 4 * n, v, why, why_size)) return false;
@@ -1252,12 +1261,18 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     // XBOX360_VS_PROBE=hash[,n]: a draw whose vertex shader has that hash (the draw trace's "vs") run
     // on the CPU (xenos_export.cpp's interpreter) for its first n vertices (6), each one's position
     // export and where the viewport puts it: an implementation apart from the host shader's.
+    // XBOX360_VS_PROBE=all[,n]: every draw, its first n vertices (64), a line each: how many land
+    // inside the clip volume, behind the eye (w <= 0), not finite, and how many distinct positions
+    // (geometry collapsed to a point shows as 1), with their box on screen.
     static const char *probe_env = test_env("XBOX360_VS_PROBE");
     if (probe_env && loaded[0] && loaded[0]->parsed) {
         char *end{};
-        static const u64 probe_hash = std::strtoull(probe_env, &end, 16);
-        static const u32 probe_most = end && *end == ',' ? static_cast<u32>(std::strtoul(end + 1, nullptr, 0)) : 6u;
-        if (loaded[0]->hash == probe_hash) {
+        static const bool probe_all = std::strncmp(probe_env, "all", 3) == 0;
+        static const u64 probe_hash = probe_all ? 0 : std::strtoull(probe_env, &end, 16);
+        static const char *const probe_rest = probe_all ? probe_env + 3 : end;
+        static const u32 probe_most = probe_rest && *probe_rest == ',' ? static_cast<u32>(std::strtoul(probe_rest + 1, nullptr, 0))
+                                                                      : (probe_all ? 64u : 6u);
+        if (probe_all || loaded[0]->hash == probe_hash) {
             export_run er;
             er.vs = &loaded[0]->program;
             er.met = UCODE::guards_met(loaded[0]->program, std::span<const u32, UCODE::BOOL_COUNT>(file.data() + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
@@ -1275,6 +1290,35 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
             char failed[240] = {};
             const bool ok = run_memory_exports(er, written, vertices, failed, sizeof failed);
             const auto f = [&](u32 reg) { return std::bit_cast<float>(file[reg]); };
+            if (probe_all) {
+                // Divided by w where the VTE says the position is homogeneous (VTX_XY_FMT clear).
+                const bool divide = !(file[CTX::PA_CL_VTE_CNTL] & 0x100);
+                u32 inside = 0, behind = 0, odd = 0;
+                float x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f;
+                std::vector<std::array<u32, 4>> seen;
+                for (const auto &p : positions) {
+                    if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]) || !std::isfinite(p[3])) {
+                        ++odd;
+                        continue;
+                    }
+                    const std::array<u32, 4> key{std::bit_cast<u32>(p[0]), std::bit_cast<u32>(p[1]), std::bit_cast<u32>(p[2]), std::bit_cast<u32>(p[3])};
+                    if (std::find(seen.begin(), seen.end(), key) == seen.end()) seen.push_back(key);
+                    if (divide && p[3] <= 0.0f) {
+                        ++behind;
+                        continue;
+                    }
+                    const float w = divide ? p[3] : 1.0f;
+                    if (std::fabs(p[0]) <= w && std::fabs(p[1]) <= w && p[2] >= 0.0f && p[2] <= w) ++inside;
+                    const float sx = p[0] / w * f(CTX::PA_CL_VPORT_XSCALE) + f(CTX::PA_CL_VPORT_XSCALE + 1);
+                    const float sy = p[1] / w * f(CTX::PA_CL_VPORT_XSCALE + 2) + f(CTX::PA_CL_VPORT_XSCALE + 3);
+                    x0 = std::min(x0, sx), x1 = std::max(x1, sx), y0 = std::min(y0, sy), y1 = std::max(y1, sy);
+                }
+                std::fprintf(stderr, "[xenos probe all] draw %llu vs %016llx prim %u indices %u vte %08x colormask %08x depthcontrol %08x: %s %zu sampled, "
+                             "%u inside, %u behind, %u not finite, %zu distinct; screen x %g..%g y %g..%g\n",
+                             static_cast<unsigned long long>(draws_done.load(std::memory_order_relaxed)), static_cast<unsigned long long>(loaded[0]->hash),
+                             initiator & 0x3f, initiator >> 16, file[CTX::PA_CL_VTE_CNTL], file[CTX::RB_COLOR_MASK], file[CTX::RB_DEPTHCONTROL],
+                             ok ? "ran," : failed, positions.size(), inside, behind, odd, seen.size(), x0, x1, y0, y1);
+            } else {
             std::fprintf(stderr, "[xenos probe] vs %016llx, %u indices: %s; viewport x %g %g y %g %g z %g %g, vte %08x\n",
                          static_cast<unsigned long long>(probe_hash), initiator >> 16, ok ? "ran" : failed, f(CTX::PA_CL_VPORT_XSCALE),
                          f(CTX::PA_CL_VPORT_XSCALE + 1), f(CTX::PA_CL_VPORT_XSCALE + 2), f(CTX::PA_CL_VPORT_XSCALE + 3),
@@ -1290,6 +1334,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                              p[0] / w * f(CTX::PA_CL_VPORT_XSCALE) + f(CTX::PA_CL_VPORT_XSCALE + 1),
                              p[1] / w * f(CTX::PA_CL_VPORT_XSCALE + 2) + f(CTX::PA_CL_VPORT_XSCALE + 3),
                              p[2] / w * f(CTX::PA_CL_VPORT_XSCALE + 4) + f(CTX::PA_CL_VPORT_XSCALE + 5));
+            }
             }
         }
     }
