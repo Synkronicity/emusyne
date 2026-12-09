@@ -2312,7 +2312,11 @@ void imgui_emusyne_app::release_host_display_slot([[maybe_unused]] u32 slot)
 void imgui_emusyne_app::stop_sharing_host_display()
 {
 #if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
-    if (which == jsm::systems::XBOX360 && x360_host_renderer) x360_host_renderer->share_display.store(false, std::memory_order_relaxed);
+    if (which == jsm::systems::XBOX360 && x360_host_renderer) {
+        x360_host_renderer->share_display.store(false, std::memory_order_relaxed);
+        if (fsys && fsys->sys)
+            static_cast<XBOX360::core *>(fsys->sys)->frontend_shows_renderer_display.store(false, std::memory_order_relaxed);
+    }
 #endif
 #if EMUSYNE_HAS_CORE(xbox)
     if (which == jsm::systems::XBOX && xbox_host_renderer) {
@@ -4482,8 +4486,13 @@ void imgui_emusyne_app::gui_mt_start()
                                            el1::call_host_service(el1::host_service::host_call, &request);
                                        });
             x360_host_renderer_core = fsys->sys;
-            const bool share = device && (device->metal_objects || device->external_memory_fd) && x360_host_renderer->attached();
+            // The window shows the renderer's own display image (no pixels copied out each frame,
+            // take_picture); EMUSYNE_X360_COPIED_DISPLAY=1 copies them instead, as headless runs do.
+            static const bool copied_display = std::getenv("EMUSYNE_X360_COPIED_DISPLAY") != nullptr;
+            const bool share = !copied_display && device && (device->metal_objects || device->external_memory_fd) &&
+                               x360_host_renderer->attached();
             x360_host_renderer->share_display.store(share, std::memory_order_relaxed);
+            static_cast<XBOX360::core *>(fsys->sys)->frontend_shows_renderer_display.store(share, std::memory_order_relaxed);
             fsys->host_display = share;
         }
     }
@@ -15992,6 +16001,11 @@ void imgui_emusyne_app::do_play()
                 // A container's disk and a QCOW2 (xemu's) are written in place; a raw disk is imported
                 // into a new machine, whose disk keeps what the machine writes. An Xbox's .qcow2 keeps
                 // no machine bundle: its games play on it from now on.
+#if EMUSYNE_HAS_CORE(xbox360)
+                // An Xbox 360's raw disk image too, for now: its slot takes only .img (no container),
+                // and its flash is not yet one of a machine's stores.
+                if (which == jsm::systems::XBOX360) break;
+#endif
                 if (machine_container::is_qcow2(binding->backing_path)) {
                     if (which == jsm::systems::XBOX && !fsys->bench_isolate_saves)
                         settings.set_xbox_hard_disk(binding->backing_path);
@@ -16762,6 +16776,10 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
     }
     if (!pc_gui_mt) render_pc_glide_view();
     render_xbox_gpu_view();
+#if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
+    // The Xbox 360's display: its host renderer's newest composed picture, where the window shares it.
+    if (device && fsys && fsys->sys && which == jsm::systems::XBOX360 && x360_host_renderer) show_host_display();
+#endif
     render_xbox_inspector();
     render_x360_inspector();
     if (!(benchmark_mode && pc_gui_mt))
@@ -17565,7 +17583,8 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             bool show_ui = (io.MousePos.y >= 0.0f && io.MousePos.y < ImGui::GetFrameHeight() * 1.5f)
                            || (now - last_move < 2.5);
 
-            ImTextureID fs_tex = fsys->sys && (which == jsm::systems::XBOX || which == jsm::systems::DREAMCAST)
+            ImTextureID fs_tex = fsys->sys && (which == jsm::systems::XBOX || which == jsm::systems::DREAMCAST ||
+                                               which == jsm::systems::XBOX360)
                                  ? (ImTextureID)host_display_ds : 0;
             // In the headset the eyes' frames (the right's put in as that eye draws: xr_vulkan_main).
             if (g_xr_mode && g_xr_eye_textures[0] && fsys->sys && which == jsm::systems::XBOX)
@@ -17618,8 +17637,9 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             fsys->sys && which == jsm::systems::XBOX)
             hw_main = (ImTextureID)xbox_hw_ds;
 #endif
-        // A host renderer's display (the Xbox's, the Dreamcast's).
-        if (host_display_ds && fsys->sys && (which == jsm::systems::XBOX || which == jsm::systems::DREAMCAST))
+        // A host renderer's display (the Xbox's, the Xbox 360's, the Dreamcast's).
+        if (host_display_ds && fsys->sys &&
+            (which == jsm::systems::XBOX || which == jsm::systems::DREAMCAST || which == jsm::systems::XBOX360))
             hw_main = (ImTextureID)host_display_ds;
         render_pc_vga_view();
         u64 _uw0 = SDL_GetTicksNS();

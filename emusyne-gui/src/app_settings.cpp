@@ -2468,6 +2468,15 @@ Binding AppSettings::get_default_kbd(const char* core_key, int dbcid) const
             case DBCID_co_shoulder_right: return kb(ImGuiKey_W);
             default: break;
         }
+    } else if (family_id == "xbox360") {
+        // Its Guide button is fire1 (xbox360_controller.cpp): G, not the fallback's Z, the X button's
+        // (face west) key.
+        switch (dbcid) {
+            case DBCID_co_fire1: return kb(ImGuiKey_G); // Guide
+            case DBCID_co_shoulder_left: return kb(ImGuiKey_Q);
+            case DBCID_co_shoulder_right: return kb(ImGuiKey_W);
+            default: break;
+        }
     } else {
         // Sensible defaults for newly cataloged controller families that do
         // not need a positional override.

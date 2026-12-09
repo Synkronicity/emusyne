@@ -97,6 +97,12 @@ i32 jk_to_sdl_gp_button_sys(jsm::systems sys, enum JKEYS key_id) {
             if (key_id == DBCID_co_fire6) return SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER; // Black
             break;
 
+        // Xbox 360: its Guide button is the controller's fire1 (xbox360_controller.cpp), which the
+        // common mapping puts on the pad's south button, A's (A opened the Guide, 2026-12-09).
+        case jsm::systems::XBOX360:
+            if (key_id == DBCID_co_fire1) return SDL_GAMEPAD_BUTTON_GUIDE;
+            break;
+
         default:
             break;
     }
