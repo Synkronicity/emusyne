@@ -1035,10 +1035,21 @@ std::string console_ui::bios_row_value(imgui_emusyne_app &app, const settings_ro
     return "";
 }
 
+// Where a file dialog starts: the path itself, else its nearest folder that is there. macOS's dialog opens
+// nothing at all when told to start in a folder that does not exist (a new profile's BIOS folder).
+static std::string dialog_start(const std::string &path) {
+    std::error_code ec;
+    std::filesystem::path at(path);
+    if (!path.empty() && std::filesystem::exists(at, ec)) return path;
+    for (at = at.parent_path(); !at.empty() && at != at.root_path(); at = at.parent_path())
+        if (std::filesystem::is_directory(at, ec)) return at.string() + "/";
+    return {};
+}
+
 void console_ui::choose_bios_folder(imgui_emusyne_app &app, jsm::systems system) {
-    const std::string start = bios_get_dir(system, app.settings);
+    const std::string start = dialog_start(bios_get_dir(system, app.settings));
     const std::string title = std::string(AppSettings::sys_to_label(system)) + " BIOS folder";
-    const char *picked = tinyfd_selectFolderDialog(title.c_str(), start.c_str());
+    const char *picked = tinyfd_selectFolderDialog(title.c_str(), start.empty() ? nullptr : start.c_str());
     if (!picked || !picked[0]) return;
     bios_set_dir(system, picked, app.settings);
     bios_results_system = -1;
@@ -1052,9 +1063,9 @@ void console_ui::choose_bios_file(imgui_emusyne_app &app, jsm::systems system, i
     const firmware_file_description &file = *files[static_cast<size_t>(index)].file;
     const std::string slug(mode->firmware->directory_id);
     const std::string own = app.settings.get_bios_file(slug.c_str(), file.filename);
-    const std::string start = own.empty() ? bios_get_dir(system, app.settings) + "/" : own;
+    const std::string start = dialog_start(own.empty() ? bios_get_dir(system, app.settings) + "/" : own);
     const std::string title = std::string(AppSettings::sys_to_label(system)) + " - " + std::string(file.filename);
-    const char *picked = tinyfd_openFileDialog(title.c_str(), start.c_str(), 0, nullptr, nullptr, 0);
+    const char *picked = tinyfd_openFileDialog(title.c_str(), start.empty() ? nullptr : start.c_str(), 0, nullptr, nullptr, 0);
     if (!picked || !picked[0]) return;
     const firmware_file_location where = bios_file_location(file, picked);
     app.settings.set_bios_file(slug.c_str(), file.filename, where.path.c_str(), where.member.c_str());
