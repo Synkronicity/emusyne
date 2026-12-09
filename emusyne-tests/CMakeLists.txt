@@ -583,7 +583,8 @@ if(MINGW)
 endif()
 add_executable(usb-tests src/system-tests/usb_tests.cpp)
 target_link_libraries(usb-tests PRIVATE emusyne-lib)
-target_include_directories(usb-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+target_include_directories(usb-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src
+        ${CMAKE_SOURCE_DIR}/emusyne-frontend/src)  # host_usb_steel_battalion.h's report checks
 set_property(TARGET usb-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
 if(BUILD_TESTING)
     add_test(NAME piix4-smbus COMMAND piix4-smbus-tests)

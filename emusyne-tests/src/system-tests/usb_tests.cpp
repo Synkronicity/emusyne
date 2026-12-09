@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -7,6 +8,8 @@
 #include "component/usb/hub.h"
 #include "component/usb/ohci.h"
 #include "system/xbox/usb/xbox_controller.h"
+#include "helpers/device_report_link.h"
+#include "host_usb_steel_battalion.h"
 
 // The shared OHCI controller driven the way a host driver drives it, with EDs and TDs in flat
 // memory, and the launch Xbox's wiring: its internal hub on root port 1, an Xbox controller (a
@@ -698,6 +701,127 @@ void karaoke_microphone() {
     require((h.r32(td + 16) & 0x7ff) == 16 && mic.rate() == 8000, "a 16-byte packet: the title opened it at 8 kHz");
 }
 
+// A real Steel Battalion controller on the host feeding the emulated one (host_usb_steel_battalion's path, without
+// the hardware): its reports are what the game reads on endpoint 2 and by GET_REPORT, the panel sees its switches,
+// tuner and gear lever, the bound controls' presses are added, and the game's lamp reports come out for it.
+void steel_battalion_passthrough() {
+    using sbc = XBOX::USB::steel_battalion;
+    host h;
+    USB::hub internal{0x045e, 0x0287, 4, 0, false};
+    sbc pad{0};
+    h.hc.attach(0, &internal);
+    internal.attach(3, &pad);
+    h.start();
+    h.reg(0x54, 0x10);
+    h.frames(10);
+    require(h.control(0, 8, setup(0, 5, 1, 0, 0)).status_code == 0, "hub SET_ADDRESS");
+    require(h.control(1, 8, setup(0, 9, 1, 0, 0)).status_code == 0, "hub SET_CONFIGURATION");
+    for (u16 port = 1; port <= 4; ++port)
+        require(h.control(1, 8, setup(0x23, 3, 8, port, 0)).status_code == 0, "SET_FEATURE(PORT_POWER)");
+    require(h.control(1, 8, setup(0x23, 3, 4, 3, 0)).status_code == 0, "SET_FEATURE(PORT_RESET)");
+    h.frames(10);
+    require(h.control(0, 8, setup(0, 5, 3, 0, 0)).status_code == 0, "controller SET_ADDRESS");
+    require(h.control(3, 8, setup(0, 9, 1, 0, 0)).status_code == 0, "controller SET_CONFIGURATION");
+    auto &c = pad.hid.controller;
+    h.reg(0x04, h.reg(0x04) | 0x20); // bulk list: the interrupt endpoints read and written as bulk transfers
+    require(c.report_link && c.report_link == pad.link, "the device's link is published for the frontend");
+    device_report_link &link = *c.report_link;
+
+    // A report as the controller would send it: eject (byte 2 bit 3), comm 5 (byte 6 bit 0), the filter control
+    // and VT-location switches on (byte 6 bits 2 and 6), aiming lever right and up, rotation lever half left,
+    // the accelerator half down, the tuner at 9 and the gear lever in third.
+    std::array<u8, 26> real{};
+    real[1] = 26;
+    real[2] = 0x08;
+    real[6] = 0x01 | 0x04 | 0x40;
+    real[8] = 0xff; real[9] = 0xff;   // aim X right
+    real[10] = 0x00; real[11] = 0x10; // aim Y near the top
+    real[12] = 0x00; real[13] = 0xc0; // rotation -16384
+    real[22] = 0x00; real[23] = 0x80; // right pedal half down
+    real[24] = 9;
+    real[25] = 3;
+    require(host_usb::check_steel_battalion_report(real).empty(), "the frontend takes it as the documented report");
+    link.post_input(real);
+    std::array<u8, 26> seen{};
+    require(link.input(seen) == 0, "nothing reaches the device until the frontend says a real one feeds it");
+    link.set_live(true);
+    pad.frame();
+    auto d = h.control(3, 8, setup(0xa1, 1, 0x0100, 0, 26), {}, 26);
+    require(d.data.size() == 26 && std::equal(d.data.begin(), d.data.end(), real.begin()),
+            "GET_REPORT gives the real controller's report, byte for byte");
+    d = h.bulk(3, 2, {}, 26);
+    require(d.data_code == 0 && d.data.size() == 26 && std::equal(d.data.begin(), d.data.end(), real.begin()),
+            "endpoint 2 IN gives the real controller's report");
+    require(c.indicators[sbc::toggle_indicator] == 1 && c.indicators[sbc::toggle_indicator + 4] == 1 &&
+            c.indicators[sbc::toggle_indicator + 1] == 0, "the panel sees the real switches");
+    require(c.indicators[sbc::tuner_indicator] == 9 && c.indicators[sbc::gear_indicator] == 4,
+            "the panel sees the real tuner and gear lever (third is 4: R, N, 1, 2, 3)");
+    require(sbc::report_axis(real, sbc::aim_x) == 0xffff && sbc::report_axis(real, sbc::aim_y) == 0x1000 &&
+            sbc::report_axis(real, sbc::rotation) == 16384 && sbc::report_axis(real, sbc::pedal_right) == 32896 &&
+            sbc::report_button(real, 3) && sbc::report_button(real, 32) && !sbc::report_button(real, 33),
+            "the panel decodes the real axes and buttons");
+
+    // A bound control's press is added; the real controller's own bits stay.
+    c.digital_buttons[6].state = 1; // start
+    pad.frame();
+    d = h.bulk(3, 2, {}, 26);
+    require(d.data.size() == 26 && d.data[2] == (0x08 | 0x40) && d.data[6] == real[6] && d.data[25] == 3,
+            "start from a bound control joins the real report");
+    c.digital_buttons[6].state = 0;
+
+    // The game's report as the frame latched it, whatever the controller sends later in the frame.
+    pad.frame();
+    pad.latch();
+    real[25] = 0; // between gears
+    real[2] = 0;
+    link.post_input(real);
+    d = h.control(3, 8, setup(0xa1, 1, 0x0100, 0, 26), {}, 26);
+    require(d.data.size() == 26 && d.data[2] == 0x08 && d.data[25] == 3, "a latched frame keeps its report");
+    pad.unlatch();
+    pad.frame();
+    require(c.indicators[sbc::gear_indicator] == 4, "between gears the lever stays in the gear it left");
+    d = h.bulk(3, 2, {}, 26);
+    require(d.data.size() == 26 && d.data[2] == 0 && d.data[25] == 0, "the game reads between gears as sent");
+
+    // Lamps: the game's report goes out as it sent it, the latest once.
+    std::vector<u8> lamps(22, 0);
+    lamps[1] = 22;
+    lamps[2] = 0xf0;  // cockpit hatch full
+    lamps[17] = 0x70; // gear R at 7
+    require(h.bulk(3, 1, lamps).data_code == 0, "the game's lamp report on endpoint 1 OUT");
+    std::array<u8, 64> out{};
+    u64 lamp_seen = 0;
+    require(link.take_output(out, lamp_seen) == 22 && std::equal(lamps.begin(), lamps.end(), out.begin()),
+            "the frontend takes the lamp report as the game sent it");
+    require(link.take_output(out, lamp_seen) == 0, "and only once");
+    require(c.indicators[5] == 15 && c.indicators[35] == 7, "the panel's lamps light too");
+    lamps[2] = 0x0f;
+    require(h.control(3, 8, setup(0x21, 9, 0x0200, 0, 22), lamps).status_code == 0, "SET_REPORT lights lamps");
+    require(link.take_output(out, lamp_seen) == 22 && out[2] == 0x0f, "a SET_REPORT's lamps go out too");
+
+    // Unplugged: the emulated controls take over, the switches, tuner and gear where the real ones left them.
+    link.set_live(false);
+    pad.frame();
+    d = h.bulk(3, 2, {}, 26);
+    require(d.data.size() == 26 && d.data[2] == 0 && d.data[6] == 0x44 && d.data[8] == 0x00 && d.data[9] == 0x80 &&
+            d.data[24] == 9 && d.data[25] == 3, "without the real controller: centered levers, its switches kept");
+    // A short report (an adapter that cuts it) fills in from the emulated controls.
+    link.set_live(true);
+    link.post_input(std::span<const u8>(real.data(), 8));
+    pad.frame();
+    d = h.control(3, 8, setup(0xa1, 1, 0x0100, 0, 26), {}, 26);
+    require(d.data.size() == 26 && d.data[9] == 0x80 && d.data[25] == 3,
+            "a short report's missing bytes are the device's");
+    require(!host_usb::check_steel_battalion_report(std::span<const u8>(real.data(), 8)).empty(),
+            "and the frontend says it is not as documented");
+    // Power off: the real controller's lamps go dark.
+    pad.bus_reset();
+    require(link.take_output(out, lamp_seen) == 22 && out[1] == 22 &&
+            std::all_of(out.begin() + 2, out.begin() + 22, [](u8 b) { return b == 0; }),
+            "a reset darkens the real lamps");
+    require(host_usb::hex_bytes(std::span<const u8>(real.data(), 3)) == "00 1a 00", "raw logging's hex");
+}
+
 int main() {
     root_hub();
     gamepad_reports();
@@ -706,6 +830,7 @@ int main() {
     light_gun();
     communicator();
     steel_battalion();
+    steel_battalion_passthrough();
     karaoke_microphone();
     std::puts("usb: all checks passed");
     return 0;

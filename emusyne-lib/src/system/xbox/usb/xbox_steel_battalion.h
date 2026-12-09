@@ -1,5 +1,6 @@
 #pragma once
 #include "component/usb/device.h"
+#include "helpers/device_report_link.h"
 #include "helpers/hardware_catalog.h"
 #include "helpers/physical_io.h"
 #include "xbox_memory_unit.h"
@@ -24,7 +25,12 @@ struct steel_battalion final : ::USB::device {
     // indicators: 0-41 the lamps by output nibble (4-33 the lit buttons, 35-41 the gear lamps R, N, 1-5), 48-52 the
     // toggle switches (1 on), 56 the tuner, 57 the gear lever as gear_axis counts it.
     static constexpr u32 toggle_indicator = 48, tuner_indicator = 56, gear_indicator = 57, indicator_count = 64;
+    // A real controller on the host: hid.controller.report_link, this link. While the frontend feeds it, its
+    // reports are the game's, with the momentary buttons of the bound controls and the panel added, and the game's
+    // lamp reports go out to it.
+    static constexpr u32 lamp_report_size = 22;
     physical_io_device hid{};
+    std::shared_ptr<device_report_link> link{std::make_shared<device_report_link>()};
 
     explicit steel_battalion(u32 instance);
     // Once a frame: the toggles, tuner and gear lever take the presses and panel settings since the last.
@@ -33,6 +39,11 @@ struct steel_battalion final : ::USB::device {
     void latch() { latched = controls(); latched_valid = true; }
     void unlatch() { latched_valid = false; }
     void bus_reset() override;
+    // A report's control, as the device reports it: a button or switch (HID order) pressed or on, and an axis in
+    // the axis's own units (as analog_axes counts them). The gear lever between gears reads as gear_between.
+    static constexpr u32 gear_between = ~0u;
+    static bool report_button(std::span<const u8> report, u32 button);
+    static u32 report_axis(std::span<const u8> report, u32 axis);
 protected:
     u8 control_packet_size() const override { return 8; }
     std::span<const u8> descriptor(u8 type, u8 index) const override;

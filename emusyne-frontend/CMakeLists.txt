@@ -42,3 +42,49 @@ if(NOT TARGET chdr-static)
 endif()
 
 target_link_libraries(emusyne-frontend PUBLIC emusyne-lib miniz PRIVATE chdr-static)
+
+# A real Steel Battalion controller on the host's USB (host_usb_steel_battalion), the GUI's alone: libusb-1.0,
+# linked dynamically (LGPL-2.1; NOTICES.md). Found by pkg-config, else by its header and library
+# (EMUSYNE_LOCAL_LIBS_DIR, Homebrew); without it the GUI builds and runs, with no real controller.
+add_library(emusyne-host-usb STATIC
+        src/host_usb_steel_battalion.cpp
+        src/host_usb_steel_battalion.h)
+target_include_directories(emusyne-host-usb PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_include_directories(emusyne-host-usb PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set(_emusyne_libusb_found OFF)
+if(NOT ANDROID AND NOT EMSCRIPTEN)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(EMUSYNE_LIBUSB_PC QUIET IMPORTED_TARGET libusb-1.0)
+    endif()
+    if(EMUSYNE_LIBUSB_PC_FOUND)
+        set(_emusyne_libusb_found ON)
+    else()
+        find_path(EMUSYNE_LIBUSB_INCLUDE_DIR libusb.h
+                PATH_SUFFIXES libusb-1.0
+                HINTS "${EMUSYNE_LOCAL_LIBS_DIR}/include" /opt/homebrew/include /usr/local/include)
+        find_library(EMUSYNE_LIBUSB_LIBRARY NAMES usb-1.0 libusb-1.0
+                HINTS "${EMUSYNE_LOCAL_LIBS_DIR}/lib" "${EMUSYNE_LOCAL_LIBS_DIR}/bin" /opt/homebrew/lib /usr/local/lib)
+        if(EMUSYNE_LIBUSB_INCLUDE_DIR AND EMUSYNE_LIBUSB_LIBRARY)
+            set(_emusyne_libusb_found ON)
+        endif()
+    endif()
+endif()
+option(EMUSYNE_LIBUSB "A real Steel Battalion controller on the host's USB (libusb-1.0)" ${_emusyne_libusb_found})
+if(EMUSYNE_LIBUSB AND NOT _emusyne_libusb_found)
+    message(WARNING "EMUSYNE_LIBUSB: libusb-1.0 not found; building without a real Steel Battalion controller")
+    set(EMUSYNE_LIBUSB OFF)
+endif()
+if(EMUSYNE_LIBUSB)
+    target_compile_definitions(emusyne-host-usb PRIVATE EMUSYNE_LIBUSB=1)
+    if(EMUSYNE_LIBUSB_PC_FOUND)
+        target_link_libraries(emusyne-host-usb PRIVATE PkgConfig::EMUSYNE_LIBUSB_PC)
+        message(STATUS "libusb-1.0 ${EMUSYNE_LIBUSB_PC_VERSION}: a real Steel Battalion controller")
+    else()
+        target_include_directories(emusyne-host-usb PRIVATE ${EMUSYNE_LIBUSB_INCLUDE_DIR})
+        target_link_libraries(emusyne-host-usb PRIVATE ${EMUSYNE_LIBUSB_LIBRARY})
+        message(STATUS "libusb-1.0 (${EMUSYNE_LIBUSB_LIBRARY}): a real Steel Battalion controller")
+    endif()
+else()
+    message(STATUS "No libusb-1.0: no real Steel Battalion controller")
+endif()

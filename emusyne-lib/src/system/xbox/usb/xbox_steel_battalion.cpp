@@ -46,6 +46,7 @@ steel_battalion::steel_battalion(u32 instance) {
     }
     c.indicators.assign(indicator_count, 0);
     c.indicators[gear_indicator] = gear;
+    c.report_link = link;
 }
 
 void steel_battalion::frame() {
@@ -72,6 +73,13 @@ void steel_battalion::frame() {
     };
     take(tuner_axis, 0, tuner, 15);
     take(gear_axis, 1, gear, 6);
+    // A real controller's switches, tuner and gear lever are where it has them; they stay there if it goes.
+    std::array<u8, report_size> real{};
+    if (link->input(real) >= report_size) {
+        for (u32 t = 0; t < toggles; ++t) switched[t] = report_button(real, momentary_buttons + t);
+        tuner = static_cast<u8>(report_axis(real, tuner_axis));
+        if (const u32 g = report_axis(real, gear_axis); g != gear_between) gear = static_cast<u8>(g);
+    }
     for (u32 t = 0; t < toggles; ++t) c.indicators[toggle_indicator + t] = switched[t];
     c.indicators[tuner_indicator] = tuner;
     c.indicators[gear_indicator] = gear;
@@ -103,13 +111,48 @@ std::array<u8, steel_battalion::report_size> steel_battalion::controls() const {
         put(18 + 2 * (n - pedal_left), std::min<u32>(axis(n), 65535) * 0xff00u / 65535u);
     r[24] = tuner;
     r[25] = static_cast<u8>(gear == 0 ? 0xfe : gear == 1 ? 0xff : gear - 1);
+    // A real controller's report as it gave it (the bytes it gave), with the bound controls' and panel's presses.
+    std::array<u8, report_size> real{};
+    if (const u32 size = link->input(real)) {
+        std::copy_n(real.begin(), std::min(size, report_size), r.begin());
+        for (u32 n = 0; n < momentary_buttons; ++n)
+            if (n < c.digital_buttons.size() && c.digital_buttons[n].state) set(n);
+    }
     return r;
+}
+
+bool steel_battalion::report_button(std::span<const u8> report, u32 button) {
+    const u32 at = 2 + button / 8;
+    return button < momentary_buttons + toggles && at < report.size() && (report[at] >> (button & 7) & 1);
+}
+
+// The report's fields back into the axes' units, as controls() makes them.
+u32 steel_battalion::report_axis(std::span<const u8> report, u32 axis) {
+    if (report.size() < report_size) return axis == gear_axis ? gear_between : 0;
+    const auto word = [&](u32 at) { return static_cast<u32>(report[at] | report[at + 1] << 8); };
+    switch (axis) {
+    case aim_x: case aim_y: return word(8 + 2 * (axis - aim_x));
+    case rotation: case sight_x: case sight_y:
+        return static_cast<u32>(std::clamp<i32>(static_cast<i16>(word(12 + 2 * (axis - rotation))) + 32768, 0, 65535));
+    case pedal_left: case pedal_middle: case pedal_right:
+        return std::min<u32>(word(18 + 2 * (axis - pedal_left)) * 65535u / 0xff00u, 65535);
+    case tuner_axis: return report[24] & 15u;
+    case gear_axis: {
+        // R -2, N -1, first to fifth 1-5; 0 between gears.
+        const u8 g = report[25];
+        return g == 0xfe ? 0 : g == 0xff ? 1 : g >= 1 && g <= 5 ? g + 1u : gear_between;
+    }
+    default: return 0;
+    }
 }
 
 void steel_battalion::bus_reset() {
     device::bus_reset();
     reported = false;
     std::fill_n(hid.controller.indicators.begin(), std::min<size_t>(42, hid.controller.indicators.size()), 0);
+    // A real controller's lamps go out with the emulated ones.
+    std::array<u8, lamp_report_size> dark{0, lamp_report_size};
+    link->post_output(dark);
 }
 
 bool steel_battalion::configure(u8 value) {
@@ -126,6 +169,7 @@ std::span<const u8> steel_battalion::descriptor(u8 type, u8) const {
 // Output report: 0, its length (16h), then a 4-bit brightness for each lamp, two to a byte, the even-numbered lamp
 // in the low nibble.
 void steel_battalion::set_lamps(std::span<const u8> data) {
+    link->post_output(data);
     auto &lamps = hid.controller.indicators;
     for (u32 k = 4; k < 42 && k / 2 < data.size(); ++k)
         lamps[k] = (k & 1) ? data[k / 2] >> 4 : data[k / 2] & 15;

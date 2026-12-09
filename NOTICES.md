@@ -32,6 +32,7 @@ Releases before this one were distributed under the MIT License, and stay so.
 | Vulkan Memory Allocator (Advanced Micro Devices) | `emusyne-gui/vendor/vma` | MIT (in `vk_mem_alloc.h`) |
 | Mesa's Turnip (freedreno's Vulkan driver), in the Android APK | built apart from Emusyne; packaged from `EMUSYNE_ANDROID_TURNIP` | MIT, with the other permissive licenses Mesa's `docs/license.rst` lists |
 | nxdk runtime, inside the Xbox dashboard `xboxdash.xbe` | `emusyne-lib/src/system/xbox/dashboard` | MIT; CC0-1.0 (PDCLib); Apache-2.0 with the LLVM exception (compiler-rt builtins) |
+| libusb-1.0 (the libusb project), for a real Steel Battalion controller on USB | not in this tree: linked dynamically; a release ships its unmodified shared library (`libusb-1.0.dylib`, `libusb-1.0.dll`) beside the app, or uses the system's | LGPL-2.1-or-later (its `COPYING`, shipped with it). Its source: https://github.com/libusb/libusb; replacing the shared library with another build of it is permitted and works |
 
 Not bundled: the PC's Bochs system and VGA BIOS (LGPL) are downloaded by the user
 from the Bochs project when asked for, and never shipped with Emusyne.

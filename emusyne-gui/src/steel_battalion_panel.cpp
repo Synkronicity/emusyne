@@ -7,7 +7,9 @@
 #include <cstdio>
 #include <map>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include "emusyne_build_config.h"
 #include "app_settings.h"
@@ -15,6 +17,8 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "virtual_input.h"
+#include "host_usb_steel_battalion.h"
+#include "helpers/device_report_link.h"
 #include "helpers/hardware_session.h"
 #include "helpers/physical_io.h"
 #if EMUSYNE_HAS_CORE(xbox)
@@ -126,6 +130,10 @@ struct panel_state {
     ImVec2 grab{};
     bool cover_open{};
     bool seen{};
+    // A real controller on the host's USB feeding the device: its latest report, shown in place of the controls.
+    bool real_live{};
+    std::array<u8, sbc::report_size> real{};
+    int port{};
 };
 
 void bind(panel_state &state, const device_interface_instance &interface, const physical_io_device *pio) {
@@ -143,6 +151,13 @@ void bind(panel_state &state, const device_interface_instance &interface, const 
 
 u8 indicator(const JSM_CONTROLLER &controller, u32 index) {
     return index < controller.indicators.size() ? controller.indicators[index] : 0;
+}
+
+// An axis's value as shown: a real controller's, else the device's (centered, or released, without either).
+u32 shown_value(const panel_state &state, u32 a) {
+    if (state.real_live) return sbc::report_axis(state.real, a);
+    if (state.axes[a]) return state.axes[a]->value;
+    return a <= sbc::sight_y ? 32768u : 0u;
 }
 
 // A toggle as it is about to be: its position, flipped by a press the device has not taken yet and by each click
@@ -362,7 +377,8 @@ void momentary(panel_state &state, const canvas &c, u32 b, f32 x, f32 y, f32 w, 
 }
 
 bool shown_pressed(const panel_state &state, u32 b) {
-    return state.mouse[b] || (state.buttons[b] && state.buttons[b]->state);
+    return state.mouse[b] || (state.buttons[b] && state.buttons[b]->state) ||
+           (state.real_live && sbc::report_button(state.real, b));
 }
 
 struct lamp_key {
@@ -450,12 +466,10 @@ void gear_lever(panel_state &state, const canvas &c, const JSM_CONTROLLER &contr
 void rotation_lever(panel_state &state, const canvas &c, u64 frames) {
     constexpr f32 slot_center = 230.0f, slot_y = 104.0f, travel = 64.0f, stick_well = 22.0f;
     text(c, 128, 18, 12, print, "ROTATION LEVER");
-    HID_analog_axis *rotation = state.axes[sbc::rotation];
-    HID_analog_axis *sight_x = state.axes[sbc::sight_x], *sight_y = state.axes[sbc::sight_y];
-    const auto deflection = [](const HID_analog_axis *axis) {
-        return axis ? std::clamp((static_cast<f32>(axis->value) - 32768.0f) / 32767.0f, -1.0f, 1.0f) : 0.0f;
+    const auto deflection = [&](u32 a) {
+        return std::clamp((static_cast<f32>(shown_value(state, a)) - 32768.0f) / 32767.0f, -1.0f, 1.0f);
     };
-    const ImVec2 grip{slot_center + deflection(rotation) * travel, slot_y};
+    const ImVec2 grip{slot_center + deflection(sbc::rotation) * travel, slot_y};
     hit(c, "grip", 124, 60, 212, 90, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
     const ImVec2 m = c.pointer();
     if (ImGui::IsItemActivated()) {
@@ -502,7 +516,7 @@ void rotation_lever(panel_state &state, const canvas &c, u64 frames) {
     c.dl->AddPolyline(plate.data(), static_cast<int>(plate.size()), state.grip_mode == 1 ? pressed_edge : metal_dark,
                       ImDrawFlags_Closed, c.len(state.grip_mode == 1 ? 2.5f : 2.0f));
     c.dl->AddCircleFilled(c.at(grip.x, grip.y), c.len(stick_well), slot_fill);
-    const ImVec2 cap{grip.x + deflection(sight_x) * 9.0f, grip.y + deflection(sight_y) * 9.0f};
+    const ImVec2 cap{grip.x + deflection(sbc::sight_x) * 9.0f, grip.y + deflection(sbc::sight_y) * 9.0f};
     const bool pressed = shown_pressed(state, sight_change);
     c.dl->AddCircleFilled(c.at(cap.x, cap.y), c.len(14), pressed ? metal_light : metal);
     c.dl->AddCircle(c.at(cap.x, cap.y), c.len(14), state.grip_mode >= 2 || pressed ? pressed_edge : metal_dark, 0,
@@ -599,12 +613,10 @@ void tuner_dial(panel_state &state, const canvas &c, const JSM_CONTROLLER &contr
 void aiming_lever(panel_state &state, const canvas &c) {
     constexpr f32 x0 = 702.0f, y0 = 36.0f, size = 160.0f, inset = 12.0f;
     text(c, x0, 18, 12, print, "AIMING LEVER");
-    HID_analog_axis *ax = state.axes[sbc::aim_x], *ay = state.axes[sbc::aim_y];
-    const auto place = [&](const HID_analog_axis *axis) {
-        return inset + (axis ? static_cast<f32>(std::min<u32>(axis->value, 65535)) / 65535.0f : 0.5f) *
-                           (size - 2.0f * inset);
+    const auto place = [&](u32 a) {
+        return inset + static_cast<f32>(std::min<u32>(shown_value(state, a), 65535)) / 65535.0f * (size - 2.0f * inset);
     };
-    const ImVec2 knob{x0 + place(ax), y0 + place(ay)};
+    const ImVec2 knob{x0 + place(sbc::aim_x), y0 + place(sbc::aim_y)};
     hit(c, "aim", x0, y0, size, size);
     const ImVec2 m = c.pointer();
     if (ImGui::IsItemActivated())
@@ -633,7 +645,7 @@ void aiming_lever(panel_state &state, const canvas &c) {
         c.dl->AddLine(c.at(x, y), c.at(x, y + sy), print_dim, c.len(2));
     }
     // The grip from above, where it was put.
-    const ImVec2 shown{x0 + place(ax), y0 + place(ay)};
+    const ImVec2 shown{x0 + place(sbc::aim_x), y0 + place(sbc::aim_y)};
     const bool active = ImGui::IsItemActive();
     c.dl->AddLine(c.at(x0 + size * 0.5f, y0 + size * 0.5f), c.at(shown.x, shown.y), IM_COL32(100, 106, 112, 255),
                   c.len(3.0f));
@@ -726,9 +738,8 @@ void pedals(panel_state &state, const canvas &c) {
             state.drag[pedal.axis] = static_cast<i64>(depth * 65535.0f);
         }
         tooltip("Drag down to press; it springs back when let go");
-        const HID_analog_axis *axis = state.axes[pedal.axis];
         const f32 depth = state.drag[pedal.axis] >= 0 ? static_cast<f32>(state.drag[pedal.axis]) / 65535.0f
-                        : axis ? static_cast<f32>(std::min<u32>(axis->value, 65535)) / 65535.0f : 0.0f;
+                        : static_cast<f32>(std::min<u32>(shown_value(state, pedal.axis), 65535)) / 65535.0f;
         const f32 top = pedal.y0 + depth * height * 0.35f;
         c.dl->AddRectFilled(c.at(pedal.x0 - 3, pedal.y0 - 3), c.at(pedal.x1 + 3, pedal.y1 + 3), recess, c.len(10));
         c.dl->AddRectFilled(c.at(pedal.x0, top), c.at(pedal.x1, pedal.y1),
@@ -743,6 +754,81 @@ void pedals(panel_state &state, const canvas &c) {
                                 c.lamp, c.len(2));
         text(c, (pedal.x0 + pedal.x1) * 0.5f, 546, 11, print, pedal.label, 0.5f);
     }
+}
+
+// A real controller on the host's USB (host_usb_steel_battalion): a port takes one unless its setting says not.
+std::string usb_key(int port) {
+    return "steel_battalion_usb_port" + std::to_string(port);
+}
+
+bool usb_wanted(const AppSettings &settings, int port) {
+    return settings.get_setting_bool(usb_key(port).c_str(), true);
+}
+
+constexpr const char *usb_raw_key = "steel_battalion_usb_raw_log";
+
+// The menu bar's Real controller menu and the USB status after it, details in its tooltip.
+void usb_menu(const panel_state &state, AppSettings &settings, const JSM_CONTROLLER &controller) {
+    const host_usb::steel_battalion_status status = host_usb::steel_battalion_status_now();
+    const bool wanted = usb_wanted(settings, state.port);
+    const host_usb::steel_battalion_device *mine{}, *failed{};
+    u32 claimed = 0;
+    for (const host_usb::steel_battalion_device &d : status.devices) {
+        if (d.feeds && d.feeds == controller.report_link.get()) mine = &d;
+        if (d.now == host_usb::steel_battalion_device::state::failed && !failed) failed = &d;
+        if (d.now == host_usb::steel_battalion_device::state::claimed) ++claimed;
+    }
+    char line[128];
+    std::string tip;
+    ImU32 color = IM_COL32(170, 176, 182, 255);
+    if (!status.built) {
+        std::snprintf(line, sizeof line, "USB: not in this build");
+        tip = "This build has no libusb, so it cannot use a real Steel Battalion controller.";
+    } else if (!wanted) {
+        std::snprintf(line, sizeof line, "USB: off");
+        tip = "This port does not take a real controller (Real controller menu).";
+    } else if (mine) {
+        std::snprintf(line, sizeof line, "USB: real controller, %u reports/s", mine->reports_per_second);
+        color = IM_COL32(120, 230, 140, 255);
+        char counts[160];
+        std::snprintf(counts, sizeof counts, "\n%llu input reports, %llu lamp reports, %llu errors",
+                      static_cast<unsigned long long>(mine->reports),
+                      static_cast<unsigned long long>(mine->lamp_reports),
+                      static_cast<unsigned long long>(mine->errors));
+        tip = "Claimed at " + mine->where + counts;
+        if (!mine->last_report.empty()) {
+            tip += "\nLast report: " + host_usb::hex_bytes(mine->last_report);
+            if (const std::string check = host_usb::check_steel_battalion_report(mine->last_report); !check.empty())
+                tip += "\nNot as documented: " + check;
+        }
+    } else if (failed) {
+        std::snprintf(line, sizeof line, "USB: found, cannot use it");
+        color = IM_COL32(255, 140, 110, 255);
+        tip = failed->where + ": " + failed->detail;
+    } else if (!status.error.empty()) {
+        std::snprintf(line, sizeof line, "USB: error");
+        color = IM_COL32(255, 140, 110, 255);
+        tip = status.error;
+    } else if (claimed) {
+        std::snprintf(line, sizeof line, "USB: each real controller is in use");
+        tip = "Every real controller found feeds a lower-numbered port.";
+    } else {
+        std::snprintf(line, sizeof line, "USB: searching");
+        tip = "Plug the controller in through an Xbox-to-USB adapter.";
+    }
+    if (ImGui::BeginMenu("Real controller")) {
+        if (ImGui::MenuItem("Use a real controller on this port (USB)", nullptr, wanted, status.built))
+            settings.set_setting_bool(usb_key(state.port).c_str(), !wanted);
+        const bool raw = settings.get_setting_bool(usb_raw_key, false);
+        if (ImGui::MenuItem("Log raw reports", nullptr, raw, status.built))
+            settings.set_setting_bool(usb_raw_key, !raw);
+        ImGui::Separator();
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(color), "%s", line);
+        ImGui::TextUnformatted(tip.c_str());
+        ImGui::EndMenu();
+    }
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(color), "%s", line);
+    tooltip(tip);
 }
 
 void draw_panel(panel_state &state, AppSettings &settings, const JSM_CONTROLLER &controller, int port, u64 frames) {
@@ -786,6 +872,7 @@ void draw_panel(panel_state &state, AppSettings &settings, const JSM_CONTROLLER 
                 if (ImGui::MenuItem("Close the eject cover", nullptr, false, state.cover_open)) state.cover_open = false;
                 ImGui::EndMenu();
             }
+            usb_menu(state, settings, controller);
             ImGui::EndMenuBar();
         }
         const ImVec2 start = ImGui::GetCursorScreenPos(), avail = ImGui::GetContentRegionAvail();
@@ -842,8 +929,11 @@ void steel_battalion_panels(full_system *fsys, AppSettings &settings, bool draw)
     static std::map<device_instance_id, panel_state> panels;
     if (!fsys || !fsys->sys || !fsys->machine || !fsys->machine->devices) {
         panels.clear();
+        host_usb::steel_battalion_route({});
         return;
     }
+    // The ports whose controller takes a real one, in port order.
+    std::vector<std::pair<int, std::shared_ptr<device_report_link>>> usb;
     const emulation_session &session = *fsys->machine->devices;
     const u64 frames = fsys->get_framevars().master_frame;
     for (auto &[id, state] : panels) state.seen = false;
@@ -858,11 +948,20 @@ void steel_battalion_panels(full_system *fsys, AppSettings &settings, bool draw)
         state.seen = true;
         state.mouse.fill(false);
         state.drag.fill(-1);
+        state.port = catalog_interface_port(session, *interface);
+        const std::shared_ptr<device_report_link> &link = pio->controller.report_link;
+        if (link && usb_wanted(settings, state.port)) usb.emplace_back(state.port, link);
+        state.real_live = link && link->input(state.real) >= sbc::report_size;
         if (draw && steel_battalion_panel_open(settings))
-            draw_panel(state, settings, pio->controller, catalog_interface_port(session, *interface), frames);
+            draw_panel(state, settings, pio->controller, state.port, frames);
         service(state, pio->controller, frames);
     }
     std::erase_if(panels, [](const auto &entry) { return !entry.second.seen; });
+    std::sort(usb.begin(), usb.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    std::vector<std::shared_ptr<device_report_link>> links;
+    for (auto &[port, link] : usb) links.push_back(std::move(link));
+    host_usb::steel_battalion_route(links);
+    if (!links.empty()) host_usb::steel_battalion_raw_log(settings.get_setting_bool(usb_raw_key, false));
     if (raise_frames) {
         const bool used = ImGui::IsMouseClicked(ImGuiMouseButton_Left) || ImGui::IsMouseClicked(ImGuiMouseButton_Right);
         raise_frames = used ? 0 : raise_frames - 1;
