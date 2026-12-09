@@ -343,9 +343,13 @@ bool screen_extent(const shader &s, u32 met, const render_command &out, u32 &x1,
         ox = static_cast<i32>(off << 17) >> 17;
         oy = static_cast<i32>(off << 1) >> 17;
     }
-    // The last pixel a centre at most mx reaches, and one past it (half-pixel and MSAA slack).
-    x1 = static_cast<u32>(std::clamp(static_cast<i32>(mx) + 2 + ox, 1, 16384));
-    y1 = static_cast<u32>(std::clamp(static_cast<i32>(my) + 2 + oy, 1, 16384));
+    // One past the last pixel a sample at most mx reaches: a pixel's samples lie within 0.375 of its
+    // centre, whichever half-pixel convention, so none of pixel ceil(mx + 0.375) is covered. Tight,
+    // not a pixel over: a 4x-MSAA surface's EDRAM rows are 8 pixels, so a rectangle to 359.5 taken
+    // as reaching 361 claimed a tile row past the surface (Dishonored's 640x360 4x depth clear over
+    // its 8:8:8:8 colour target's first row of tiles, whose bits then came back as a red bar).
+    x1 = static_cast<u32>(std::clamp(static_cast<i32>(std::ceil(mx + 0.375f)) + ox, 1, 16384));
+    y1 = static_cast<u32>(std::clamp(static_cast<i32>(std::ceil(my + 0.375f)) + oy, 1, 16384));
     return true;
 }
 
