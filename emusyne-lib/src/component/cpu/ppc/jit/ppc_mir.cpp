@@ -850,6 +850,8 @@ front::result front::emit_access(u32 op, const access_desc &k, u32 index) {
 // the registers still in their variables (the head's dirty set is the loop's written).
 void front::back_edge() {
     went_round = true;
+    // XBOX360_GUEST_PROFILE: the trace's address again at each round, as the direct tier's.
+    if (L.profile) st(MIR_T_U32, L.profile_pc, cpu, KU(trace_start & 0xffffffffull));
     if (free) {
         const MIR_reg_t zero = op2(MIR_MOV, K(0));
         const u32 id = site(0);
@@ -2596,7 +2598,7 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
 #if !defined(__aarch64__)
     return nullptr; // its pinned registers, fault stores and preserve-none functions are AArch64's
 #endif
-    if (!L.ready || L.census || L.profile || t.segments.empty() || t.segments[0].words.empty() || !ret_stub()) return nullptr;
+    if (!L.ready || L.census || t.segments.empty() || t.segments[0].words.empty() || !ret_stub()) return nullptr;
     static const bool all_guarded = std::getenv("XBOX360_JIT_ALL_GUARDED") != nullptr;
     // No FP or VMX in this tier yet: a guard only for free running's events, or where kicks do not
     // take the budget (as compile_trace decides it, less FP and VMX's contexts).
@@ -2762,6 +2764,9 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
             }
             // The window (x21 arrives holding the CI's cell), the guest registers offered.
             c.I2(MIR_MOV, c.R(c.win), c.M(MIR_T_I64, L.rs_window, c.rs));
+            // XBOX360_GUEST_PROFILE: the trace's address in core::profile_pc (at the entry, each later
+            // segment and each round of a loop), as the direct tier's.
+            if (L.profile) c.st(MIR_T_U32, L.profile_pc, c.cpu, c.KU(t.segments[0].ea & 0xffffffffull));
             // A loop's GPRs here, before its head (each iteration reads what the last left); else each
             // where the trace first names it (load_named).
             c.lazy = !t.loops;
@@ -2802,6 +2807,7 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                 c.loop_back = t.loops && !c.has_follow && !no_loops;
                 cia = ts.ea;
                 segs.push_back({ts.ea, ts.physical, 0});
+                if (s > 0 && L.profile) c.st(MIR_T_U32, L.profile_pc, c.cpu, c.KU(ts.ea & 0xffffffffull));
                 if (s > 0 && (ts.ea >> 12) != (t.segments[s - 1].ea >> 12)) {
                     // Into another page: on only where this context's slot there holds the code the
                     // trace was built from (code_tag); else out through the dispatch.
