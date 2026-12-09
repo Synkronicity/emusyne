@@ -277,6 +277,16 @@ const hotkey_action *find_hotkey_action(std::string_view key) {
 }
 // A hotkey as a row shows it.
 std::string hotkey_name(const Binding &b) { return b.is_none() ? "None" : b.display_name(); }
+// A light gun's button ([hotkeys] lg_*), or null.
+const lightgun_button *find_lightgun_button(std::string_view key) {
+    for (const lightgun_button &b : lightgun_buttons)
+        if (key == b.key) return &b;
+    return nullptr;
+}
+// The binding a Hotkeys row shows: a light gun's button takes its default mouse button while unbound.
+Binding row_binding(const AppSettings &settings, const std::string &key) {
+    return find_lightgun_button(key) ? settings.get_lightgun_binding(key.c_str()) : settings.get_hotkey(key.c_str());
+}
 
 // The rect the screens fill: the window, or below the menu bar under the full GUI.
 struct view_rect { ImVec2 Pos, Size; };
@@ -2015,6 +2025,9 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
     } else if (page == settings_page::hotkeys) {
         rows.push_back({settings_row::heading, "Hotkeys"});
         for (const hotkey_action &h : hotkey_actions) rows.push_back({settings_row::hotkey, h.label, h.key});
+        rows.push_back({settings_row::heading, "Light gun"});
+        for (const lightgun_button &b : lightgun_buttons) rows.push_back({settings_row::hotkey, b.label, b.key});
+        rows.push_back({settings_row::lightgun_border, "White border"});
     } else if (page == settings_page::systems) {
         rows.push_back({settings_row::heading, "Every system"});
         rows.push_back({settings_row::systems_all, "All"});
@@ -2628,6 +2641,11 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
     case settings_row::mic_enabled: app.settings.set_mic_enabled(!app.settings.get_mic_enabled()); break;
     case settings_row::mic_mode: app.settings.set_mic_push_to_talk(!app.settings.get_mic_push_to_talk()); break;
     case settings_row::mic_indicator: app.settings.set_mic_indicator(!app.settings.get_mic_indicator()); break;
+    case settings_row::lightgun_border: {
+        const int n = static_cast<int>(std::size(lightgun_border_names));
+        app.settings.set_lightgun_border(((app.settings.get_lightgun_border() + (step ? step : 1)) % n + n) % n);
+        break;
+    }
     case settings_row::mic_input:
         app.voice.selected_input = next_device(app.voice.inputs(), app.voice.selected_input, step ? step : 1);
         break;
@@ -2720,7 +2738,8 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
         std::snprintf(text, sizeof text, "%s (%.0f GB)", shares[quarters - 1], double(host_memory_quarters(quarters)) / 1073741824.0);
         return text;
     }
-    case console_ui::settings_row::hotkey: return hotkey_name(app.settings.get_hotkey(row.key.c_str()));
+    case console_ui::settings_row::hotkey: return hotkey_name(row_binding(app.settings, row.key));
+    case console_ui::settings_row::lightgun_border: return lightgun_border_names[app.settings.get_lightgun_border()];
     case console_ui::settings_row::xbox_saves: return app.fsys ? "After the game" : "";
     case console_ui::settings_row::xbox_disk: {
         const std::string disk = app.xbox_default_disk();
@@ -2782,7 +2801,7 @@ static bool cycles(const console_ui::settings_row &row, std::vector<jsm_core_opt
     case row_t::trigger_dead_zone: case row_t::window_mode: case row_t::full_gui: case row_t::perf_log:
     case row_t::inspector_memory: case row_t::system: case row_t::xbox_hardware: case row_t::mic_enabled:
     case row_t::mic_mode: case row_t::mic_indicator: case row_t::mic_input: case row_t::mic_gain:
-    case row_t::voice_input: case row_t::voice_output: case row_t::map_type_choice:
+    case row_t::voice_input: case row_t::voice_output: case row_t::map_type_choice: case row_t::lightgun_border:
         return true;
     default: return false;
     }
@@ -3130,7 +3149,7 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
                                  "keeps " + mapping_row_state(app, binding_row, core_key).value + ".";
         } else if (binding) {
             help = "Press the key, mouse button or controller button for " + binding_label + ". A left click, or "
-                   "waiting, keeps " + hotkey_name(app.settings.get_hotkey(binding_key.c_str())) + ".";
+                   "waiting, keeps " + hotkey_name(row_binding(app.settings, binding_key)) + ".";
         } else if (row.kind == settings_row::mapping_all) {
             help = "Your own controller and keys for every system: a button each system puts on South, say, goes "
                    "where you choose.";
@@ -3151,9 +3170,17 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
         } else if (row.kind == settings_row::map_reset) {
             help = row.key == "generic" ? "Every place back to itself: each system's own layout."
                                         : "Every button of this controller back to All systems or the default.";
+        } else if (row.kind == settings_row::lightgun_border) {
+            help = "A white frame around the game's picture while a light gun is connected, for guns whose camera finds "
+                   "the screen by it (Sinden). Thin, Medium, Thick: 2, 4, 6% of the picture's height; the picture "
+                   "shrinks to fit inside it.";
         } else if (const hotkey_action *h = row.kind == settings_row::hotkey ? find_hotkey_action(row.key) : nullptr) {
             const Binding d = AppSettings::default_hotkey(h->key);
             help = std::string(h->help) + (d.is_none() ? " None at first." : " At first " + d.display_name() + ".");
+        } else if (const lightgun_button *g = row.kind == settings_row::hotkey ? find_lightgun_button(row.key) : nullptr) {
+            help = std::string("The light gun's ") + g->label + " button; the mouse or a finger aims it at the picture. "
+                   "Unbound: " + g->default_name + "." +
+                   (std::string_view(g->key) == "lg_reload" ? " IR guns send a right click for a shot off the screen." : "");
         }
         if (!help.empty()) text(dl, 17 * s, {x0 + 24 * s, list_y1 + 14 * s}, COL_DIM, help.c_str(), x1 - x0 - 48 * s);
     }
@@ -3173,10 +3200,11 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
                          row.kind == settings_row::map_type_pad || row.kind == settings_row::map_type_key))
             clear_mapping(app, row, core_key);
         // A hotkey: X none, Y its default.
-        if (row.kind == settings_row::hotkey && (nav.alt || nav.alt2)) {
+        // A light gun's button has no None: unbound is its default mouse button.
+        if (row.kind == settings_row::hotkey && (nav.alt2 || (nav.alt && !find_lightgun_button(row.key)))) {
             if (nav.alt) app.settings.set_hotkey(row.key.c_str(), Binding{});
             else app.settings.clear_hotkey(row.key.c_str());
-            show_toast(row.label + ": " + hotkey_name(app.settings.get_hotkey(row.key.c_str())));
+            show_toast(row.label + ": " + hotkey_name(row_binding(app.settings, row.key)));
         }
     }
 }
@@ -4058,6 +4086,9 @@ static std::string menu_keys(imgui_emusyne_app &app) {
 static bool any_button_held() {
     if (ImGui::IsKeyDown(ImGuiKey_Enter) || ImGui::IsKeyDown(ImGuiKey_Escape) || ImGui::IsKeyDown(ImGuiKey_Space))
         return true;
+    // The click that closed the menu is not a light gun's shot.
+    for (int b = 0; b < ImGuiMouseButton_COUNT; ++b)
+        if (ImGui::IsMouseDown(b)) return true;
     for (int p = 0; p < gp::count(); ++p)
         for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b)
             if (gp::button_idx(p, b)) return true;
@@ -4563,7 +4594,9 @@ bool console_ui::menu_strip(imgui_emusyne_app &app, ImDrawList *dl, float s, dou
     const ImGuiViewport *vp = ImGui::GetMainViewport();
     const ImVec2 m = ImGui::GetIO().MousePos;
     const bool panel = app.show_bios_warning || app.show_load_error || app.start_question_open();
-    const bool mouse_ok = ImGui::IsMousePosValid() && !app.guest_has_mouse() && !panel;
+    // Not while a light gun aims at the picture: its mouse reaches the top edge as it aims (the strip opens from the
+    // edge off the picture: a border's, a letterbox's).
+    const bool mouse_ok = ImGui::IsMousePosValid() && !app.guest_has_mouse() && !app.gun_over_picture() && !panel;
     const float h = 48 * s;
     const bool across = m.x >= vp->Pos.x && m.x < vp->Pos.x + vp->Size.x && m.y >= vp->Pos.y;
     const bool at_edge = mouse_ok && across && m.y < vp->Pos.y + std::max(2.0f, 6 * s);
@@ -4665,8 +4698,10 @@ void console_ui::render_in_game(imgui_emusyne_app &app) {
         const bool strip_clicked = active && menu_strip(app, dl, s, now);
 #if defined(__ANDROID__)
         // An Xbox game has no use for a phone's screen: a tap on it opens the menu.
+        // Not with a light gun connected: a tap aims and shoots it.
         const bool tapped = active && !app.show_bios_warning && !app.show_load_error && !app.start_question_open() &&
-                            ImGui::GetIO().MouseSource == ImGuiMouseSource_TouchScreen && left_click();
+                            !app.lightgun_connected() && ImGui::GetIO().MouseSource == ImGuiMouseSource_TouchScreen &&
+                            left_click();
         if (tapped) app_trace::mark("a tap opens the menu");
 #else
         const bool tapped = false;
@@ -4692,7 +4727,8 @@ void console_ui::render_in_game(imgui_emusyne_app &app) {
         if (!menu_open && now < hint_until) {
 #if defined(__ANDROID__)
             const std::string keys = gp::any() ? "Hold View + Menu or L4 + R4 for the menu"
-                                               : "Tap the screen or press Back for the menu";
+                                   : app.lightgun_connected() ? "Press Back for the menu"
+                                                              : "Tap the screen or press Back for the menu";
 #else
             const std::string keys = gp::any() ? "Hold View + Menu or L4 + R4 for the menu"
                                                : "Press " + menu_keys(app) + " for the menu";

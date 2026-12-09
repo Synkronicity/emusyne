@@ -221,6 +221,9 @@ struct imgui_emusyne_app {
     [[nodiscard]] bool guest_has_keyboard() const;
     // The guest has the mouse (captured): the window's own mouse use stands down.
     [[nodiscard]] bool guest_has_mouse() const;
+    // The running machine has a light gun connected; the mouse aims it at the game's picture (this frame).
+    [[nodiscard]] bool lightgun_connected() const;
+    [[nodiscard]] bool gun_over_picture() const;
     void do_power_off(bool keep_machine = true); // false: the caller closes or replaces the machine next
     // Closes the machine: its core is destroyed a frame later (reap_fsys), once the GPU is done with it.
     void close_machine();
@@ -674,6 +677,7 @@ struct imgui_emusyne_app {
     bool share_folder_read_only = true; // shared folder: safe default, the guest cannot alter the host
     bool show_core_options = false;
     bool show_machine_configuration = false;
+    bool show_xbox_peripherals = false; // the Xbox's controllers and what is in their ports (light guns, headsets)
     std::string applied_window_title;
     // The interface theme (setting ui_theme): its colours, and the window's background behind the game.
     static constexpr int ui_theme_day = 0, ui_theme_night = 1;
@@ -788,6 +792,7 @@ struct imgui_emusyne_app {
     void render_media_window();
     void render_peripheral_tree();
     void render_machine_configuration_window();
+    void render_xbox_peripherals_window();
 
     char *debugger_cols[3];
     constexpr static size_t debugger_col_sizes[3] = { 10 * 1024, 100 * 1024, 500 * 1024 };

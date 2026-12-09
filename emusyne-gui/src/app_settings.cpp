@@ -1449,6 +1449,26 @@ Binding AppSettings::default_hotkey(const char* action)
     return Binding{};
 }
 
+Binding AppSettings::get_lightgun_binding(const char *action) const
+{
+    Binding b = get_hotkey(action);
+    if (!b.is_none()) return b;
+    for (const lightgun_button &button : lightgun_buttons)
+        if (action && std::string_view(action) == button.key && button.default_mouse >= 0)
+            return Binding::make_mouse_button(button.default_mouse);
+    return b;
+}
+
+int AppSettings::get_lightgun_border() const
+{
+    return std::clamp(get_setting_int("lightgun_border", 0), 0, static_cast<int>(std::size(lightgun_border_names)) - 1);
+}
+
+void AppSettings::set_lightgun_border(int border)
+{
+    set_setting_int("lightgun_border", border);
+}
+
 const char* AppSettings::sys_to_core_key(jsm::systems sys)
 {
     const core_mode_description *mode = get_hardware_catalog().find_core_mode(sys);

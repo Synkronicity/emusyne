@@ -5440,62 +5440,102 @@ static void hide_cursor()
 
 // SDL's cursor is global and nothing else in the app ever sets it, so a crosshair left in place outlives the
 // light gun: unplug the gun (or just move off the game) and the pointer stays a crosshair everywhere, for the
-// rest of the session. Only touch SDL on a transition, so ImGui keeps managing the cursor the rest of the time.
+// rest of the session. The crosshair is put back while wanted (ImGui's backend sets its own cursor when ImGui asks
+// for another shape, as over a window's edge); the default goes back once, when no longer wanted.
 static void want_gun_cursor(bool want)
 {
     static bool active = false;
-    if (want == active) return;
-    if (want) {
-        SDL_Cursor* gc = get_gun_cursor();
-        if (!gc) return; // no hardware cursor: caller falls back to the drawn overlay
-        SDL_SetCursor(gc);
-    } else {
+    SDL_Cursor *gc = want ? get_gun_cursor() : nullptr;
+    if (gc) { // no hardware cursor: the caller falls back to the drawn overlay
+        if (SDL_GetCursor() != gc) SDL_SetCursor(gc);
+        active = true;
+    } else if (active) {
         SDL_SetCursor(SDL_GetDefaultCursor());
+        active = false;
     }
-    active = want;
 }
 
-// A light-gun button's effective binding: the user's custom binding, or a default mouse button when unset
-// (trigger->left, Start->right, Reload->middle). def_mouse < 0 means "no default" (unbound = off).
-static Binding lg_effective_binding(AppSettings& s, const char* action, int def_mouse) {
-    Binding b = s.get_hotkey(action);
-    if (b.is_none() && def_mouse >= 0) b = Binding::make_mouse_button(def_mouse);
-    return b;
-}
-static bool lg_button_held(AppSettings& s, const char* action, int def_mouse) {
-    Binding b = lg_effective_binding(s, action, def_mouse);
-    return !b.is_none() && b.is_held();
+static bool lightgun_connected(const full_system *fsys)
+{
+    return fsys && fsys->io.lightgun.vec && fsys->io.lightgun.get().connected;
 }
 
+// The mouse aims a connected light gun at the game's picture: set by update_display_pointer_devices each frame.
+static bool g_gun_over_picture = false;
+
+// A light-gun button held (its binding, or its default mouse button: lightgun_buttons). While the mouse is a
+// finger (touch), mouse-button bindings stand down: the finger is the trigger.
+static bool lg_button_held(AppSettings &s, const char *action, bool touch)
+{
+    const Binding b = s.get_lightgun_binding(action);
+    return !b.is_none() && !(touch && b.source == BindingSource::MouseButton) && b.is_held();
+}
+
+// The pointer over the game's picture feeds the touch screen, the light gun and the mouse. Called just after the
+// picture's item in the picture's window. live false (a console menu over the game): nothing aims or is held.
 static void update_display_pointer_devices(full_system *fsys, AppSettings &settings,
-    const display_pointer_position &pointer, bool hovered, bool button_down, bool handle_touch) {
+    const display_pointer_position &pointer, bool hovered, bool button_down, bool handle_touch, bool live = true) {
+    if (!live) { hovered = false; button_down = false; }
     if (handle_touch) fsys->update_touch(pointer.x, pointer.y, button_down);
 
     bool gun_hovered = false;
-    if (fsys->io.lightgun.vec && fsys->io.lightgun.get().connected) {
-        const bool reload = lg_button_held(settings, "lg_reload", 2) || fsys->gun_virtual.reload;
-        const bool trigger = lg_button_held(settings, "lg_trigger", 0) || fsys->gun_virtual.trigger || reload;
-        const bool start = lg_button_held(settings, "lg_start", 1) || fsys->gun_virtual.start;
-        const bool b = lg_button_held(settings, "lg_b", -1) || fsys->gun_virtual.b;
-        const i32 x = hovered && pointer.inside && !reload ? pointer.x : -1;
-        const i32 y = hovered && pointer.inside && !reload ? pointer.y : -1;
+    if (lightgun_connected(fsys)) {
+        // A finger on the picture aims there and holds the trigger until lifted; one elsewhere in the picture's
+        // window, or over no window, is a shot off the screen (a reload). One on another window is that window's.
+        const ImGuiIO &io = ImGui::GetIO();
+        const bool touch = io.MouseSource == ImGuiMouseSource_TouchScreen;
+        const bool finger = touch && button_down && (hovered || ImGui::IsWindowHovered() || !io.WantCaptureMouse);
+        const auto &pad = fsys->gun_virtual;
+        const bool reload = live && (lg_button_held(settings, "lg_reload", touch) || pad.reload);
+        const bool trigger = (live && (lg_button_held(settings, "lg_trigger", touch) || pad.trigger)) || reload || finger;
+        const bool start = live && (lg_button_held(settings, "lg_start", touch) || pad.start);
+        const bool b = live && (lg_button_held(settings, "lg_b", touch) || pad.b);
+        gun_hovered = hovered && pointer.inside;
+        const i32 x = gun_hovered && !reload ? pointer.x : -1;
+        const i32 y = gun_hovered && !reload ? pointer.y : -1;
         fsys->update_lightgun(x, y, trigger, start, b);
         JSM_LIGHTGUN &gun = fsys->io.lightgun.get().lightgun;
-        gun.aim.up = fsys->gun_virtual.up;
-        gun.aim.down = fsys->gun_virtual.down;
-        gun.aim.left = fsys->gun_virtual.left;
-        gun.aim.right = fsys->gun_virtual.right;
-        gun_hovered = hovered && pointer.inside;
+        gun.aim.up = live && pad.up;
+        gun.aim.down = live && pad.down;
+        gun.aim.left = live && pad.left;
+        gun.aim.right = live && pad.right;
         if (gun_hovered && !get_gun_cursor()) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_None);
             draw_lightgun_crosshair(ImGui::GetIO().MousePos);
         }
     }
+    g_gun_over_picture = gun_hovered;
     want_gun_cursor(gun_hovered);
     // Always publish, even while captured -- with valid=false. Capture switches the guest to the
     // relative/poll path, and the device only asks the poll callback for a delta when the
     // absolute position is NOT valid.
-    fsys->update_mouse(pointer.x, pointer.y, button_down, pointer.inside && !g_mouse_captured);
+    fsys->update_mouse(pointer.x, pointer.y, button_down, live && pointer.inside && !g_mouse_captured);
+}
+
+// The light gun's white border (Settings > Hotkeys > Light Gun): its thickness as a share of the picture's height
+// while a gun is connected, else 0.
+static float lightgun_border_share(const full_system *fsys, const AppSettings &settings)
+{
+    return lightgun_connected(fsys) ? lightgun_border_shares[settings.get_lightgun_border()] : 0.0f;
+}
+
+// The scale that fits a native-size picture and a border of `share` of its height on each side into `avail`.
+static float fit_bordered_picture(ImVec2 avail, ImVec2 native, float share)
+{
+    if (native.x <= 0.0f || native.y <= 0.0f) return 0.0f;
+    return std::min(avail.x / (native.x + 2.0f * share * native.y), avail.y / (native.y * (1.0f + 2.0f * share)));
+}
+
+// A solid white frame `thickness` wide around the picture, outside it: the picture and its aim stay as drawn.
+static void draw_lightgun_border(ImDrawList *dl, ImVec2 min, ImVec2 size, float thickness)
+{
+    if (thickness <= 0.0f) return;
+    const ImU32 white = IM_COL32(255, 255, 255, 255);
+    const ImVec2 max{min.x + size.x, min.y + size.y};
+    dl->AddRectFilled({min.x - thickness, min.y - thickness}, {max.x + thickness, min.y}, white);
+    dl->AddRectFilled({min.x - thickness, max.y}, {max.x + thickness, max.y + thickness}, white);
+    dl->AddRectFilled({min.x - thickness, min.y}, {min.x, max.y}, white);
+    dl->AddRectFilled({max.x, min.y}, {max.x + thickness, max.y}, white);
 }
 
 static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io, void *nearest_sampler, AppSettings& settings, const char* core_key, bool handle_touch = true, ImTextureID hw_tex = 0)
@@ -5711,6 +5751,14 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
             if (native.x > 0.0f && native.y > 0.0f)
                 scale = std::min(avail.x / native.x, avail.y / native.y);
             if (scale <= 0.0f) scale = 1.0f;
+            // A light gun's white border: the picture shrinks to fit inside it; scale stays the window's zoom.
+            float picture_scale = scale, border = 0.0f;
+            const ImVec2 picture_area = ImGui::GetCursorScreenPos();
+            if (const float share = lightgun_border_share(fsys, settings); share > 0.0f) {
+                if (const float fit = fit_bordered_picture(avail, native, share); fit > 0.0f) picture_scale = fit;
+                border = std::floor(share * native.y * picture_scale);
+                ImGui::SetCursorScreenPos({picture_area.x + border, picture_area.y + border});
+            }
 
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {0,0});
             if (fsys->output.nearest_neighbor) push_nearest_sampler(nearest_sampler);
@@ -5721,8 +5769,8 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
             const bool perceptual_color = dreamcast_perceptual_color_enabled(fsys);
             begin_perceptual_color(perceptual_color);
             ImGui::ImageButton("RENDER GAME", game_tex,
-                               ImVec2(native.x * scale, native.y * scale), g_uv0, g_uv1);
-            g_play_pixels_per_frame_pixel = scale * io.DisplayFramebufferScale.y;
+                               ImVec2(native.x * picture_scale, native.y * picture_scale), g_uv0, g_uv1);
+            g_play_pixels_per_frame_pixel = picture_scale * io.DisplayFramebufferScale.y;
             end_perceptual_color(perceptual_color);
             if (fsys->output.nearest_neighbor) pop_sampler();
             ImGui::PopStyleVar();
@@ -5736,6 +5784,10 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
             native_y = pointer.y;
             update_display_pointer_devices(fsys, settings, pointer, ImGui::IsItemHovered(), btn_down, handle_touch);
             draw_microphone_indicator(fsys, settings, img_min, img_size);
+            if (border > 0.0f) {
+                draw_lightgun_border(ImGui::GetWindowDrawList(), img_min, img_size, border);
+                ImGui::SetCursorScreenPos({picture_area.x, img_min.y + img_size.y + border + style.ItemSpacing.y});
+            }
         }
 
         if (scale <= 0.0f) scale = 1.0f;
@@ -5961,9 +6013,12 @@ static void render_emu_window2(full_system *fsys, ImGuiIO& io, void *nearest_sam
     ImGui::End();
 }
 
+// menu_visible: the menu bar's strip is kept clear above the picture. pointer_live false: a console menu or panel is
+// over the game, and the pointer aims or presses nothing in it.
 static void render_emu_fullscreen(full_system *fsys, ImGuiIO& io, void *nearest_sampler,
-    AppSettings &settings, bool menu_visible, ImTextureID hw_tex = 0)
+    AppSettings &settings, bool menu_visible, ImTextureID hw_tex = 0, bool pointer_live = true)
 {
+    g_gun_over_picture = false;
     if (!fsys || !fsys->sys) return;
 
     // Reserve the top menu strip only while the menu is shown; when it auto-hides, use the whole screen so
@@ -6029,6 +6084,13 @@ static void render_emu_fullscreen(full_system *fsys, ImGuiIO& io, void *nearest_
         float img_w = avail_w;
         float img_h = avail_w / aspect;
         if (img_h > avail_h) { img_h = avail_h; img_w = avail_h * aspect; }
+        // A light gun's white border: the picture shrinks to fit inside it.
+        float border = 0.0f;
+        if (const float share = lightgun_border_share(fsys, settings); share > 0.0f) {
+            img_h = fit_bordered_picture({avail_w, avail_h}, {aspect, 1.0f}, share);
+            img_w = img_h * aspect;
+            border = std::floor(share * img_h);
+        }
         float off_x = floorf((avail_w - img_w) * 0.5f);
         float off_y = floorf((avail_h - img_h) * 0.5f);
         if (v.y_size > 0.0f) g_play_pixels_per_frame_pixel = img_h / v.y_size * io.DisplayFramebufferScale.y;
@@ -6050,8 +6112,9 @@ static void render_emu_fullscreen(full_system *fsys, ImGuiIO& io, void *nearest_
         const display_pointer_position pointer = map_display_pointer(io.MousePos, picture_min, picture_size,
             fsys->output_uv0(), fsys->output_uv1(),
             fsys->output.backbuffer_texture.width, fsys->output.backbuffer_texture.height);
-        update_display_pointer_devices(fsys, settings, pointer, ImGui::IsItemHovered(), btn_down, true);
+        update_display_pointer_devices(fsys, settings, pointer, ImGui::IsItemHovered(), btn_down, true, pointer_live);
         draw_microphone_indicator(fsys, settings, picture_min, picture_size);
+        draw_lightgun_border(ImGui::GetWindowDrawList(), picture_min, picture_size, border);
 
         // Status message overlay (bottom-left of the image)
         if (fsys->status_msg[0]) {
@@ -8542,41 +8605,54 @@ void imgui_emusyne_app::render_settings_page_hotkeys()
         }
     }
 
-    // Light gun (Dreamcast). Aim is the mouse over the game picture; these are the gun's body buttons.
-    // They default to mouse buttons and only do anything when a port is set to Light Gun. D-pad + Start
-    // also come from the port's mapped controller, so a pad/keyboard can share menu duty.
+    // Light gun (Dreamcast, Xbox). Aim is the mouse (or a finger) over the game picture; these are the gun's body
+    // buttons. Unbound, they take mouse buttons (lightgun_buttons) and only do anything while a light gun is
+    // connected. D-pad + Start also come from the port's mapped controller, so a pad/keyboard can share menu duty.
     ImGui::SeparatorText("Light Gun");
     {
-        struct LgRow { const char* label; const char* key; int def_mouse; };
-        static const LgRow lg_rows[] = {
-            { "Trigger (A)", "lg_trigger", 0 },
-            { "Start", "lg_start", 1 },
-            { "B", "lg_b", -1 },
-            { "Reload (off-screen shot)", "lg_reload", 2 },
-        };
         static int capturing_lg = -1;
         float lg_col = key_col;
-        for (const LgRow &row : lg_rows) lg_col = std::max(lg_col, ImGui::CalcTextSize(row.label).x + ImGui::GetStyle().ItemSpacing.x * 2.f);
-        for (int li = 0; li < (int)(sizeof(lg_rows)/sizeof(lg_rows[0])); li++) {
+        for (const lightgun_button &row : lightgun_buttons)
+            lg_col = std::max(lg_col, ImGui::CalcTextSize(row.label).x + ImGui::GetStyle().ItemSpacing.x * 2.f);
+        for (int li = 0; li < static_cast<int>(std::size(lightgun_buttons)); li++) {
+            const lightgun_button &row = lightgun_buttons[li];
             ImGui::PushID(li + 400);
             ImGui::AlignTextToFramePadding();
-            ImGui::Text("%s", lg_rows[li].label);
+            ImGui::Text("%s", row.label);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Unbound: %s.", row.default_name);
             ImGui::SameLine(lg_col);
             if (capturing_lg == li) {
                 ImGui::Button("Press input...", ImVec2(160, 0));
                 Binding cap = Binding::capture_any();
-                if (!cap.is_none()) { settings.set_hotkey(lg_rows[li].key, cap); capturing_lg = -1; }
+                if (!cap.is_none()) { settings.set_hotkey(row.key, cap); capturing_lg = -1; }
                 if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) capturing_lg = -1;
             } else {
-                Binding b = lg_effective_binding(settings, lg_rows[li].key, lg_rows[li].def_mouse);
+                Binding b = settings.get_lightgun_binding(row.key);
                 if (ImGui::Button(b.is_none() ? "(unbound)" : b.display_name().c_str(), ImVec2(160, 0)))
                     capturing_lg = li;
                 ImGui::SameLine();
-                if (ImGui::SmallButton("Reset")) { settings.clear_hotkey(lg_rows[li].key); capturing_lg = -1; }
+                if (ImGui::SmallButton("Reset")) { settings.clear_hotkey(row.key); capturing_lg = -1; }
             }
             ImGui::PopID();
         }
-        ImGui::TextDisabled("Aim with the mouse over the game picture. Set a port to Light Gun in the core's Maple ports option.");
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("White border");
+        ImGui::SameLine(lg_col);
+        const int border = settings.get_lightgun_border();
+        ImGui::SetNextItemWidth(160);
+        if (ImGui::BeginCombo("##lightgun_border", lightgun_border_names[border])) {
+            for (int n = 0; n < static_cast<int>(std::size(lightgun_border_names)); ++n)
+                if (ImGui::Selectable(lightgun_border_names[n], n == border)) settings.set_lightgun_border(n);
+            ImGui::EndCombo();
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("A white frame around the game's picture while a light gun is connected, for guns whose "
+                              "camera finds the screen by it (Sinden).\nThin, Medium, Thick: 2%%, 4%%, 6%% of the "
+                              "picture's height. The picture shrinks to fit inside it.");
+        ImGui::TextDisabled("Aim with the mouse or a finger over the game picture; a finger holds the trigger. Unbound: "
+                            "trigger left click, Reload right click (IR guns send it for a shot off the screen), Start "
+                            "middle click.\nA light gun is connected in a controller port (the Dreamcast's Maple ports "
+                            "option, the Xbox's controller ports).");
     }
 
     // Keyboard/mouse input capture (Dreamcast keyboard + mouse). Capture is entered by clicking the game
@@ -10718,6 +10794,8 @@ void imgui_emusyne_app::render_main_menu_bar()
 #if EMUSYNE_HAS_CORE(xbox)
         if (which == jsm::systems::XBOX && ImGui::MenuItem("Xbox Saves", nullptr, show_xbox_saves))
             show_xbox_saves = !show_xbox_saves;
+        if (which == jsm::systems::XBOX && ImGui::MenuItem("Controllers and Peripherals", nullptr, show_xbox_peripherals, has_sys))
+            show_xbox_peripherals = !show_xbox_peripherals;
 #endif
 
         // Debugging (trace) toggle — mirrors the "Trace enabled" checkbox in the Play window
@@ -11661,6 +11739,18 @@ void imgui_emusyne_app::render_machine_configuration_window()
         render_peripheral_tree();
         ImGui::EndTable();
     }
+    ImGui::End();
+}
+
+// The Xbox's ports and what is plugged into them: a controller or a light gun in each, a Communicator or memory unit
+// in a controller's slots. The Xbox has no Machine Configuration window (its disk is in Settings, its disc in Media).
+void imgui_emusyne_app::render_xbox_peripherals_window()
+{
+    if (!show_xbox_peripherals || !fsys || !fsys->sys || fsys->sys->kind != jsm::systems::XBOX || !fsys->machine ||
+        !fsys->machine->devices)
+        return;
+    ImGui::SetNextWindowSize(ImVec2(520, 0), ImGuiCond_Appearing);
+    if (ImGui::Begin("Controllers and Peripherals", &show_xbox_peripherals)) render_peripheral_tree();
     ImGui::End();
 }
 
@@ -16026,6 +16116,8 @@ bool imgui_emusyne_app::guest_has_keyboard() const {
 }
 
 bool imgui_emusyne_app::guest_has_mouse() const { return g_mouse_captured; }
+bool imgui_emusyne_app::lightgun_connected() const { return ::lightgun_connected(fsys); }
+bool imgui_emusyne_app::gun_over_picture() const { return g_gun_over_picture; }
 
 void imgui_emusyne_app::tell_core_running(bool running)
 {
@@ -17406,8 +17498,15 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             static double last_move = 0.0; static ImVec2 last_pos{ -1.0f, -1.0f };
             double now = ImGui::GetTime();
             if (io.MousePos.x != last_pos.x || io.MousePos.y != last_pos.y) { last_move = now; last_pos = io.MousePos; }
-            bool show_ui = (io.MousePos.y >= 0.0f && io.MousePos.y < ImGui::GetFrameHeight() * 1.5f)
-                           || (now - last_move < 2.5);
+            const bool near_top = io.MousePos.y >= 0.0f && io.MousePos.y < ImGui::GetFrameHeight() * 1.5f;
+            bool show_ui = near_top || (now - last_move < 2.5);
+            // A light gun's mouse moves all the time and its picture must not move under it: the menu bar comes only
+            // from the screen's top edge, stays while the mouse is on it or a menu is open, and covers the picture.
+            const bool gun = ::lightgun_connected(fsys);
+            static bool gun_menu_bar = false;
+            gun_menu_bar = gun && ((near_top && (gun_menu_bar || io.MousePos.y < 4.0f)) ||
+                                   ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel));
+            if (gun) show_ui = gun_menu_bar;
 
             ImTextureID fs_tex = fsys->sys && (which == jsm::systems::XBOX || which == jsm::systems::DREAMCAST)
                                  ? (ImTextureID)host_display_ds : 0;
@@ -17428,23 +17527,30 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 draw_console_perf_lines(stats, top);
             };
             if (console.active) {
-                render_emu_fullscreen(fsys, io, nearest_sampler, settings, false, fs_tex);
+                // The pointer is the game's (a light gun's, a touch screen's) while no menu or panel is over it and
+                // it is not on the strip that opens the menu.
+                const bool panel = console.in_menu() || show_bios_warning || show_load_error || start_question_open();
+                const float strip_h = console.menu_strip_height();
+                const bool on_strip = strip_h > 0.0f && io.MousePos.y < ImGui::GetMainViewport()->Pos.y + strip_h;
+                render_emu_fullscreen(fsys, io, nearest_sampler, settings, false, fs_tex, !panel && !on_strip);
                 console.render_in_game(*this);
                 console.render_paused_notice(*this);
                 perf_overlay(console.menu_strip_height()); // below the strip that opens the menu while it shows
                 // A controller's interface: the cursor only while a menu or panel is open and the mouse has just moved,
-                // or the strip that opens the menu shows.
-                const bool panel = console.in_menu() || show_bios_warning || show_load_error || start_question_open();
-                if ((panel && now - last_move < 2.5) || console.menu_strip_height() > 0.0f) SDL_ShowCursor();
+                // or the strip that opens the menu shows; a light gun's crosshair while it aims at the picture.
+                if ((panel && now - last_move < 2.5) || console.menu_strip_height() > 0.0f ||
+                    (g_gun_over_picture && get_gun_cursor()))
+                    SDL_ShowCursor();
                 else hide_cursor();
                 end_frame_ui();
                 return;
             }
-            render_emu_fullscreen(fsys, io, nearest_sampler, settings, show_ui, fs_tex);
+            render_emu_fullscreen(fsys, io, nearest_sampler, settings, show_ui && !gun, fs_tex, !console.in_menu());
             perf_overlay(show_ui ? ImGui::GetFrameHeight() : 0.0f); // under the menu bar while it shows
             render_settings_window();
             if (show_ui) { SDL_ShowCursor(); render_main_menu_bar(); }
-            else         { hide_cursor(); }
+            else if (g_gun_over_picture && get_gun_cursor()) SDL_ShowCursor(); // the light gun's crosshair
+            else hide_cursor();
             if (console.available) console.render_in_game(*this); // the console's menu, over the full GUI
             console.render_paused_notice(*this);
             end_frame_ui();
@@ -17671,6 +17777,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         render_xbox_saves_window();
         render_xbox_save_manager();
         render_machine_configuration_window();
+        render_xbox_peripherals_window();
         render_settings_window();
         render_bug_report_window();
         UIPROF(g_ui_menu_ns, render_main_menu_bar());

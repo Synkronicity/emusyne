@@ -25,6 +25,21 @@ struct RecentMachineEntry {
     std::string path;
 };
 
+// A light gun's body buttons ([hotkeys] keys) and the mouse button each takes while unbound (ImGui's numbering:
+// 0 left, 1 right, 2 middle; -1 none). Right is Reload: IR guns (AimTrak, Wiimote) send a right click for a shot
+// off the screen.
+struct lightgun_button { const char *key, *label; int default_mouse; const char *default_name; };
+inline constexpr lightgun_button lightgun_buttons[] = {
+    {"lg_trigger", "Trigger (A)", 0, "the left mouse button"},
+    {"lg_start", "Start", 2, "the middle mouse button"},
+    {"lg_b", "B", -1, "none"},
+    {"lg_reload", "Reload (off-screen shot)", 1, "the right mouse button"},
+};
+// The white frame around the game's picture while a light gun is connected ([settings] lightgun_border): its
+// thickness as a share of the picture's height, Off first.
+inline constexpr const char *lightgun_border_names[] = {"Off", "Thin", "Medium", "Thick"};
+inline constexpr float lightgun_border_shares[] = {0.0f, 0.02f, 0.04f, 0.06f};
+
 class AppSettings {
 public:
     void load();
@@ -261,6 +276,11 @@ public:
     void    clear_hotkey(const char* action); // back to default_hotkey
     // An action's hotkey until one is chosen: none for an action without one.
     static Binding default_hotkey(const char* action);
+    // A light gun button's binding: the user's, or its default mouse button while none is saved (lightgun_buttons).
+    Binding get_lightgun_binding(const char *action) const;
+    // The light gun's white border, an index into lightgun_border_names.
+    int get_lightgun_border() const;
+    void set_lightgun_border(int border);
 
     // Controller input bindings  (INI: [input.{core_key}.p{N}], player is 1-based)
     // Keyboard column (INI key suffix "_kbd")
