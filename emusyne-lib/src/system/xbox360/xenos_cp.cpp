@@ -940,17 +940,39 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 if (count != 1) std::snprintf(why, why_size, "Xenos CP: EVENT_WRITE_ZPD of %u words, not 1", count);
                 return false;
             }
-            report_unmodelled("xenos CP", "EVENT_WRITE_ZPD: occlusion queries not counted: each query's end written as 1000 samples (visible)");
+            report_unmodelled("xenos CP", "EVENT_WRITE_ZPD: occlusion queries not counted: each query's end written as 1000 samples drawn and passed, none failed (visible)");
             u32 block = 0;
             if (!read_register(0x2325, block, why, why_size)) return false;
             if (block) {
                 constexpr u32 MARKER = 0xfffffeedu, SAMPLES = 1000;
-                for (u32 n = 0; n < 8; ++n) {
-                    u32 v = 0;
-                    if (!ram_read(block + 4 * n, v, why, why_size)) return false;
-                    const u32 out = v == MARKER ? SAMPLES : v == std::byteswap(MARKER) ? std::byteswap(SAMPLES) : 0u;
-                    if (!ram_write(block + 4 * n, out, why, why_size)) return false;
+                // XBOX360_ZPD_LOG=n: the first n queries' blocks as the CP finds them.
+                static long zpd_log = test_env("XBOX360_ZPD_LOG") ? std::atol(test_env("XBOX360_ZPD_LOG")) : 0;
+                if (zpd_log > 0) {
+                    --zpd_log;
+                    std::fprintf(stderr, "[xenos zpd] initiator %08x block %08x:", initiator, block);
+                    for (u32 n = 0; n < 8; ++n) {
+                        u32 v = 0;
+                        if (!ram_read(block + 4 * n, v, why, why_size)) return false;
+                        std::fprintf(stderr, " %08x", v);
+                    }
+                    std::fprintf(stderr, "\n");
                 }
+                // The block (Xenia's notes): total, Z fail, Z pass and stencil fail, each an A and a B
+                // word. Direct3D marks the pass pair (an older one the Z fail pair; Dishonored's 17559
+                // title marks all eight); a finished query: SAMPLES drawn and passed (the A words),
+                // nothing failed. Each word had been given SAMPLES where marked, and every query
+                // then counted its samples failed as often as drawn: Dishonored's characters (the
+                // boat ride's two) were never drawn (2026-12-09).
+                std::array<u32, 8> w{};
+                for (u32 n = 0; n < 8; ++n)
+                    if (!ram_read(block + 4 * n, w[n], why, why_size)) return false;
+                const auto marked = [&](u32 n) { return w[n] == MARKER || w[n] == std::byteswap(MARKER); };
+                const bool swapped = w[4] == std::byteswap(MARKER) || w[2] == std::byteswap(MARKER);
+                const bool done = (marked(4) && marked(5)) || (marked(2) && marked(3));
+                const u32 samples = done ? (swapped ? std::byteswap(SAMPLES) : SAMPLES) : 0u;
+                const std::array<u32, 8> out{samples, 0, 0, 0, samples, 0, 0, 0};
+                for (u32 n = 0; n < 8; ++n)
+                    if (!ram_write(block + 4 * n, out[n], why, why_size)) return false;
             }
             return write_register(REG::VGT_EVENT_INITIATOR, initiator & 0x3f, why, why_size);
         }
@@ -1218,6 +1240,50 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
             std::fprintf(stderr, "[xenos draw] memory export: %llu vertices, %llu bytes in %zu ranges, the first at %08x\n",
                          static_cast<unsigned long long>(vertices), static_cast<unsigned long long>(bytes), written.size(),
                          written.empty() ? 0u : written[0].first);
+        }
+    }
+    // XBOX360_VS_PROBE=hash[,n]: a draw whose vertex shader has that hash (the draw trace's "vs") run
+    // on the CPU (xenos_export.cpp's interpreter) for its first n vertices (6), each one's position
+    // export and where the viewport puts it: an implementation apart from the host shader's.
+    static const char *probe_env = test_env("XBOX360_VS_PROBE");
+    if (probe_env && loaded[0] && loaded[0]->parsed) {
+        char *end{};
+        static const u64 probe_hash = std::strtoull(probe_env, &end, 16);
+        static const u32 probe_most = end && *end == ',' ? static_cast<u32>(std::strtoul(end + 1, nullptr, 0)) : 6u;
+        if (loaded[0]->hash == probe_hash) {
+            export_run er;
+            er.vs = &loaded[0]->program;
+            er.met = UCODE::guards_met(loaded[0]->program, std::span<const u32, UCODE::BOOL_COUNT>(file.data() + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
+            er.file = file.data();
+            er.ram = port.ram;
+            er.ram_size = port.ram_size;
+            er.initiator = initiator;
+            er.dma_base = dma_base;
+            er.dma_size = dma_size;
+            std::vector<std::array<float, 4>> positions;
+            er.probe = &positions;
+            er.probe_most = probe_most;
+            std::vector<std::pair<u32, u32>> written;
+            u64 vertices = 0;
+            char failed[240] = {};
+            const bool ok = run_memory_exports(er, written, vertices, failed, sizeof failed);
+            const auto f = [&](u32 reg) { return std::bit_cast<float>(file[reg]); };
+            std::fprintf(stderr, "[xenos probe] vs %016llx, %u indices: %s; viewport x %g %g y %g %g z %g %g, vte %08x\n",
+                         static_cast<unsigned long long>(probe_hash), initiator >> 16, ok ? "ran" : failed, f(CTX::PA_CL_VPORT_XSCALE),
+                         f(CTX::PA_CL_VPORT_XSCALE + 1), f(CTX::PA_CL_VPORT_XSCALE + 2), f(CTX::PA_CL_VPORT_XSCALE + 3),
+                         f(CTX::PA_CL_VPORT_XSCALE + 4), f(CTX::PA_CL_VPORT_XSCALE + 5), file[CTX::PA_CL_VTE_CNTL]);
+            // XBOX360_VS_PROBE_CONSTANTS=n: its first n vertex shader constants too.
+            static const long probe_constants = test_env("XBOX360_VS_PROBE_CONSTANTS") ? std::atol(test_env("XBOX360_VS_PROBE_CONSTANTS")) : 0;
+            for (long k = 0; k < std::min<long>(probe_constants, 256); ++k)
+                std::fprintf(stderr, "[xenos probe]   c%ld %g %g %g %g\n", k, std::bit_cast<float>(file[0x4000 + 4 * k]), std::bit_cast<float>(file[0x4000 + 4 * k + 1]),
+                             std::bit_cast<float>(file[0x4000 + 4 * k + 2]), std::bit_cast<float>(file[0x4000 + 4 * k + 3]));
+            for (const auto &p : positions) {
+                const float w = p[3] != 0.0f ? p[3] : 1.0f;
+                std::fprintf(stderr, "[xenos probe]   position %g %g %g %g: screen %g %g depth %g\n", p[0], p[1], p[2], p[3],
+                             p[0] / w * f(CTX::PA_CL_VPORT_XSCALE) + f(CTX::PA_CL_VPORT_XSCALE + 1),
+                             p[1] / w * f(CTX::PA_CL_VPORT_XSCALE + 2) + f(CTX::PA_CL_VPORT_XSCALE + 3),
+                             p[2] / w * f(CTX::PA_CL_VPORT_XSCALE + 4) + f(CTX::PA_CL_VPORT_XSCALE + 5));
+            }
         }
     }
     render_command c;

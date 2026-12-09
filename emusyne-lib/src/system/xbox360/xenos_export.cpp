@@ -228,6 +228,8 @@ struct machine {
     std::array<u32, EXPORT_ELEMENTS> em_mask{};
     // The last page an export's write found holding nothing kept on the GPU (export_run::touch).
     u32 clean_page{~0u};
+    // The position export (a probe's).
+    vec position{};
 
     vec constant(u32 index) const {
         const u32 *c = r.file + 0x4000 + 4 * index;
@@ -456,6 +458,8 @@ struct machine {
             } else if (a.vector_dest >= EXPORT_DATA && a.vector_dest < EXPORT_DATA + EXPORT_ELEMENTS) {
                 e = &em[a.vector_dest - EXPORT_DATA];
                 em_mask[a.vector_dest - EXPORT_DATA] |= vector_mask | scalar_mask | one_mask | zero_mask;
+            } else if (a.vector_dest == 62 && r.probe) {
+                e = &position;
             }
             // The position and interpolators: the renderer's.
             if (e) {
@@ -569,7 +573,10 @@ bool run_memory_exports(const export_run &r, std::vector<std::pair<u32, u32>> &w
             }
     machine m{r, written, why, why_size};
     for (const u32 i : indices) {
+        if (r.probe && vertices >= r.probe_most) break;
+        m.position = {};
         if (!m.vertex(i)) return false;
+        if (r.probe) r.probe->push_back({m.position[0], m.position[1], m.position[2], m.position[3]});
         ++vertices;
     }
     return true;

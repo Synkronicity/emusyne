@@ -33,6 +33,10 @@ struct export_run {
     // `why` where the machine stops. Unset: nothing.
     bool (*touch)(void *context, u32 at, u32 bytes, char *why, size_t why_size){};
     void *touch_context{};
+    // A probe (XBOX360_VS_PROBE): the shader run for the first `probe_most` of the draw's vertices
+    // only, each one's position export (62) appended here; nothing written to RAM.
+    std::vector<std::array<float, 4>> *probe{};
+    u32 probe_most{};
 };
 
 // Runs the shader for each of the draw's vertices and makes its memory exports: false with `why`
