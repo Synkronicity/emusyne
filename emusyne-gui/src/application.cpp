@@ -2189,9 +2189,12 @@ void imgui_emusyne_app::follow_xbox_render_scale()
     const bool quality = chosen == XBOX::render_scale_auto_quality;
     const u32 fits = quality ? XBOX::scale_step_fitting(g_play_pixels_per_frame_pixel)
                              : XBOX::scale_sixth_fitting(g_play_pixels_per_frame_pixel);
-    // On Linux Auto follows the window's size only: stepping with the GPU's load (xbox_auto_scale) misbehaved there.
+    // On Linux, and on an integrated GPU on Windows, Auto follows the window's size only: stepping with the GPU's load
+    // (xbox_auto_scale) misbehaved there.
 #if defined(__linux__)
     constexpr bool auto_follows_load = false;
+#elif defined(_WIN32)
+    const bool auto_follows_load = !device || device->props.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
 #else
     constexpr bool auto_follows_load = true;
 #endif
@@ -6287,7 +6290,7 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
                                       "Default: the Render scale every game takes (Settings).\n"
                                       "Auto (Performance): this window's own pixels, to the nearest sixth over them.\n"
                                       "Auto (Quality): the smallest of 1x, 1.5x, 1.67x, 2x, 3x and 4x that covers them.\n"
-                                      "Either goes a step lower while the GPU cannot keep up (on Linux it follows the window's size only).\n"
+                                      "Either goes a step lower while the GPU cannot keep up (on Linux and Windows integrated GPUs it follows the window's size only).\n"
                                       "1x-8x: fixed, however the GPU copes.");
             }
             if (!composite && fsys->can_hide_overscan()) {
