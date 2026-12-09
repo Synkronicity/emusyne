@@ -4063,6 +4063,79 @@ static bool any_button_held() {
     return false;
 }
 
+void console_ui::render_state_slots(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav, float left, float top,
+                                    float right, float bottom) {
+    const ImVec2 a{left, top}, b{right, bottom};
+    const char *core_key = AppSettings::sys_to_core_key(app.which);
+    if (!core_key || !app.fsys) return;
+    app.load_state_slot_previews();
+    const int current = app.settings.get_state_slot(core_key);
+    const ImU32 accent = scaled(family_color(family ? family->id.value : std::string_view{}), 1.0f);
+    // Two rows of five, each a slot's screenshot over its number and time.
+    constexpr int columns = 5, rows = 2;
+    if (nav.left) slots_focus = (slots_focus + 9) % 10;
+    if (nav.right) slots_focus = (slots_focus + 1) % 10;
+    if (nav.up || nav.down) slots_focus = (slots_focus + columns) % 10;
+    slots_focus = std::clamp(slots_focus, 0, 9);
+    const float gap = 14 * s, cell_w = (b.x - a.x - gap * (columns - 1)) / columns;
+    const float text_h = 52 * s, cell_h = std::min((b.y - a.y - gap * (rows - 1)) / rows, cell_w * 0.75f + text_h);
+    const float image_h = cell_h - text_h;
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const bool click = left_click();
+    bool chosen = nav.accept;
+    for (int slot = 0; slot < 10; ++slot) {
+        const ImVec2 ca{a.x + (slot % columns) * (cell_w + gap), a.y + (slot / columns) * (cell_h + gap)};
+        const ImVec2 cb{ca.x + cell_w, ca.y + cell_h};
+        const bool over = mouse_here && mouse.x >= ca.x && mouse.x < cb.x && mouse.y >= ca.y && mouse.y < cb.y;
+        if (over && mouse_moved) slots_focus = slot;
+        if (over && click) {
+            slots_focus = slot;
+            chosen = true;
+        }
+        const bool focused = slot == slots_focus;
+        dl->AddRectFilled(ca, cb, focused ? COL_PANEL_FOCUS : COL_PANEL, 8 * s);
+        if (focused) dl->AddRect(ca, cb, accent, 8 * s, 0, 3 * s);
+        const auto &preview = app.save_manager_slot_cache[static_cast<size_t>(slot)];
+        // The screenshot, its shape kept, in the cell's top.
+        const ImVec2 ia{ca.x + 8 * s, ca.y + 8 * s}, ib{cb.x - 8 * s, ca.y + image_h};
+        if (preview.thumb && preview.thumb->is_good && preview.thumb->width && preview.thumb->height) {
+            const float fit = std::min((ib.x - ia.x) / preview.thumb->width, (ib.y - ia.y) / preview.thumb->height);
+            const float w = preview.thumb->width * fit, h = preview.thumb->height * fit;
+            const ImVec2 pa{ia.x + (ib.x - ia.x - w) * 0.5f, ia.y + (ib.y - ia.y - h) * 0.5f};
+            dl->AddImage(preview.thumb->for_image(false), pa, {pa.x + w, pa.y + h});
+        } else {
+            dl->AddRectFilled(ia, ib, rgba(10, 11, 14), 6 * s);
+        }
+        const std::string label = "Slot " + std::to_string(slot) + (slot == current ? "  (in use)" : "");
+        text_fit(dl, 18 * s, {ca.x + 10 * s, cb.y - text_h + 4 * s}, focused ? COL_TEXT : COL_DIM, label, cell_w - 20 * s);
+        // The time it was saved, as "2026-12-08 19:42".
+        std::string when = preview.populated ? preview.timestamp : std::string("Empty");
+        if (preview.populated) {
+            std::replace(when.begin(), when.end(), 'T', ' ');
+            if (when.size() > 16) when.resize(16);
+            if (when.empty()) when = "Saved";
+        }
+        text_fit(dl, 15 * s, {ca.x + 10 * s, cb.y - text_h + 26 * s}, COL_DIM, when, cell_w - 20 * s);
+    }
+    if (chosen) {
+        app.settings.set_state_slot(core_key, slots_focus);
+        show_toast("Slot " + std::to_string(slots_focus));
+        menu_page = 0;
+    } else if (nav.alt) {
+        if (!app.save_manager_slot_cache[static_cast<size_t>(slots_focus)].populated) {
+            show_toast("Slot " + std::to_string(slots_focus) + " is empty");
+            return;
+        }
+        app.settings.set_state_slot(core_key, slots_focus);
+        {
+            EmuThread::Guard guard(app.emu_thread);
+            app.fsys->load_state_from_slot(slots_focus);
+        }
+        show_toast("Loaded");
+        menu_page = 0;
+    }
+}
+
 void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav) {
     const ImGuiViewport *vp = ImGui::GetMainViewport();
     const char *core_key = AppSettings::sys_to_core_key(app.which);
@@ -4081,7 +4154,8 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     if (const device_type_description *type = menu_page == 6 ? get_hardware_catalog().find_device_type({mapping_type_id}) : nullptr)
         system = std::string(type->label);
     text_fit(dl, 28 * s, {a.x + 32 * s, a.y + 28 * s}, COL_TEXT,
-             menu_page == 7 ? get_audio_ui_strings().page_title
+             menu_page == 8 ? "Save slots"
+             : menu_page == 7 ? get_audio_ui_strings().page_title
              : menu_page >= 5 ? "Button mapping" : menu_page == 4 ? "Hotkeys" : menu_page == 3 ? "Controllers"
              : menu_page == 2 ? "Other settings" : game,
              b.x - a.x - 64 * s);
@@ -4102,6 +4176,17 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         hx += text_size(18 * s, what).x + 24 * s;
     };
 
+    if (menu_page == 8) {
+        if (nav.back) {
+            menu_page = 0;
+            return;
+        }
+        render_state_slots(app, dl, s, nav, a.x + 32 * s, a.y + 110 * s, b.x - 32 * s, hint_y - 16 * s);
+        hint("A", "Use this slot");
+        hint("X", "Load");
+        hint("B", "Back");
+        return;
+    }
     if (menu_page) {
         if (nav.back) {
             menu_page = menu_page == 7 ? audio_back : menu_page >= 5 ? 3 : menu_page == 4 ? 2 : menu_page == 3 ? controllers_back : menu_page == 2 ? 1 : 0;
@@ -4131,7 +4216,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     }
 
     // header: a section's title (empty: a divider), which the focus passes over.
-    enum menu_action { resume, save_state, load_state, header, quick_option, present_option, rumble, fullscreen, full_gui, game_scale, frame_limit, render_scale, scaling, stats, hard_disk, audio, controllers, settings, save_report, quit };
+    enum menu_action { resume, save_state, load_state, view_slots, header, quick_option, present_option, rumble, fullscreen, full_gui, game_scale, frame_limit, render_scale, scaling, stats, hard_disk, audio, controllers, settings, save_report, quit };
     const std::string game_id = app.fsys ? app.fsys->game_settings_id() : std::string();
     // The render scale, this game's own (Default: every game's) or every game's: Auto (Performance, Quality), or a
     // fixed multiple of the resolution, here up to 4x (xbox_catalog.cpp's values; 99 Auto (Quality), 109 1.5x and
@@ -4155,6 +4240,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     if (app.fsys->sys && app.fsys->sys->has.save_state) { // an Xbox has none: its disk would have to go with them
         items.push_back({save_state, save});
         items.push_back({load_state, load});
+        items.push_back({view_slots, "View slots"});
     }
     // The quick menu's options: fullscreen and the full GUI, always here, then the running machine's own (Y on
     // one in the settings puts it here), changed here as in the settings.
@@ -4368,6 +4454,10 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         show_toast("Loaded");
         break;
     }
+    case view_slots:
+        menu_page = 8;
+        slots_focus = slot;
+        break;
     case stats: step_item(item, 1); break;
     case game_scale: case render_scale: step_scale(action == game_scale, 1); break;
     case frame_limit: set_xbox_frame_limit_setting(app.settings, game_id, (xbox_frame_limit_setting(app.settings, game_id) + 1) % 4); break;

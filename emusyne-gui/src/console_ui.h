@@ -200,7 +200,9 @@ private:
     bool menu_asked{};                        // open_menu
     double strip_until{};                     // menu_strip shows until then
     int menu_page{};                        // 0 the menu, 1 settings, 2 Other settings, 3 Controllers, 4 Hotkeys,
-                                            // 5 Button mapping (all systems), 6 Button mapping (this controller), 7 Audio
+                                            // 5 Button mapping (all systems), 6 Button mapping (this controller), 7 Audio,
+                                            // 8 Save slots
+    int slots_focus{};                        // the Save slots page's focused slot
     int controllers_back{};                   // the page Controllers goes back to
     int audio_back{};                         // the page Audio goes back to
     // One offered system scopes the session to it (render), as a build of one system is; the chosen systems'
@@ -413,4 +415,7 @@ private:
     bool saves_delete_shown{};
     int saves_delete_focus{};
     void render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav);
+    // The Save slots page: the ten slots' screenshots and times; A uses one, X loads it.
+    void render_state_slots(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav, float left, float top,
+                            float right, float bottom);
 };

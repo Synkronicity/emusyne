@@ -169,6 +169,8 @@ struct imgui_emusyne_app {
     void render_machine_stopped();
     void resume_after_bios_download();
     void invalidate_save_manager_cache();
+    // The state slots' screenshots and times (save_manager_slot_cache), read once for the running game.
+    void load_state_slot_previews();
     void do_play();
     void start_machine_import(std::string source, std::string destination, std::string slot_id, u64 disk_size);
     bool tick_machine_import();

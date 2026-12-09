@@ -11099,6 +11099,32 @@ void imgui_emusyne_app::render_media_window()
     show_media = open;
 }
 
+void imgui_emusyne_app::load_state_slot_previews()
+{
+    if (!fsys) return;
+    if (save_manager_cache_owner != fsys) invalidate_save_manager_cache();
+    // One attempt per slot until the cache is invalidated (a save, another game).
+    for (int s = 0; s <= 9; s++) {
+        auto &sc = save_manager_slot_cache[s];
+        if (sc.attempted) continue;
+        sc.attempted = true;
+
+        slot_thumbnail info;
+        if (fsys->read_slot_thumbnail(s, info)) {
+            sc.populated  = true;
+            sc.timestamp  = std::move(info.timestamp);
+            if (info.valid && info.width > 0 && info.height > 0) {
+                sc.thumb = std::make_unique<my_texture>();
+                char lbl[32];
+                snprintf(lbl, sizeof(lbl), "savemgr_slot%d", s);
+                sc.thumb->setup(device, lbl, info.width, info.height);
+                sc.thumb->upload_data(info.rgba.data(), info.rgba.size(),
+                                      info.width, info.height);
+            }
+        }
+    }
+}
+
 void imgui_emusyne_app::invalidate_save_manager_cache()
 {
     for (auto &sc : save_manager_slot_cache) {
@@ -11480,26 +11506,7 @@ void imgui_emusyne_app::render_save_manager()
     const char *ck    = AppSettings::sys_to_core_key(which);
     int  cur_slot     = settings.get_state_slot(ck);
 
-    // Lazy-load slot thumbnails (one attempt per slot per cache lifetime)
-    for (int s = 0; s <= 9; s++) {
-        auto &sc = save_manager_slot_cache[s];
-        if (sc.attempted) continue;
-        sc.attempted = true;
-
-        slot_thumbnail info;
-        if (fsys->read_slot_thumbnail(s, info)) {
-            sc.populated  = true;
-            sc.timestamp  = std::move(info.timestamp);
-            if (info.valid && info.width > 0 && info.height > 0) {
-                sc.thumb = std::make_unique<my_texture>();
-                char lbl[32];
-                snprintf(lbl, sizeof(lbl), "savemgr_slot%d", s);
-                sc.thumb->setup(device, lbl, info.width, info.height);
-                sc.thumb->upload_data(info.rgba.data(), info.rgba.size(),
-                                      info.width, info.height);
-            }
-        }
-    }
+    load_state_slot_previews();
 
     // Layout: 5-column grid; thumbnails scale to fill each cell
     const float lhs     = ImGui::GetTextLineHeightWithSpacing();
