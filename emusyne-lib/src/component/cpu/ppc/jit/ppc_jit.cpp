@@ -3878,6 +3878,9 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     b->code = mem + 16;
     b->code_bytes = static_cast<u32>(a.w.size() * 4);
     const u64 header[2] = {b->ea, reinterpret_cast<u64>(b.get())};
+    // Writable first (a process host's pool is not while executable: the MIR tier's seam thunk copy
+    // may have made it executable in this same compile, before it declined to this tier).
+    if (alloc->mem_protect) alloc->mem_protect(mem, bytes, PROT_WRITE_EXEC, alloc->user_data);
     std::memcpy(mem, header, 16);
     std::memcpy(b->code, a.w.data(), b->code_bytes);
     if (alloc->mem_protect) alloc->mem_protect(mem, bytes, PROT_READ_EXEC, alloc->user_data);
