@@ -1644,7 +1644,9 @@ xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32
     r.interpolators = interpolators;
     r.param_gen = param_gen;
     r.prim = c.initiator & 0x3f;
-    r.mode = c.reg(CTX::PA_SU_SC_MODE_CNTL) & 7;
+    // PA_SU_SC_MODE_CNTL's culling and winding (bits 0-2); bit 3 alpha to mask (RB_COLORCONTROL bit 4:
+    // the multisample state's alpha to coverage; packs made before had it 0, their meaning kept).
+    r.mode = (c.reg(CTX::PA_SU_SC_MODE_CNTL) & 7) | ((c.reg(CTX::RB_COLORCONTROL) & 0x10) ? 8u : 0u);
     r.depth = c.reg(CTX::RB_DEPTHCONTROL);
     r.msaa = (c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3;
     r.mask = c.reg(CTX::RB_COLOR_MASK) & 0xffff;
@@ -1752,6 +1754,7 @@ VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkS
     raster.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     multisample.rasterizationSamples = samples_of(r.msaa);
+    multisample.alphaToCoverageEnable = (r.mode & 8) != 0;
     // RB_DEPTHCONTROL: stencil 0, z 1, z write 2, z function 4-6, stencil function 8-10, its fail,
     // pass and depth-fail operations 11-13, 14-16, 17-19 (Xenos's numbering is Vulkan's for both).
     VkPipelineDepthStencilStateCreateInfo depth_stencil{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
@@ -2439,7 +2442,10 @@ void xenos_renderer::retire(in_flight &slot) {
             const u32 format = (r.info >> 7) & 0x3f, number = (r.info >> 13) & 7, mode = r.info & 3;
             const float scale = std::ldexp(1.0f, static_cast<i32>(r.info << 10) >> 26);
             // Component k of pixel i, times 2^bias.
+            // Red and blue exchanged where the resolve asks (RB_COPY_DEST_INFO bit 24).
+            const bool swap_rb = (r.info >> 24) & 1;
             const auto value = [&](size_t i, u32 k) -> float {
+                if (swap_rb && k != 1 && k != 3) k ^= 2;
                 if (!r.packed10) return half_to_float(halves[4 * i + k]) * scale;
                 const u32 w = words[i];
                 return (k == 3 ? static_cast<float>(w >> 30) / 3.0f : static_cast<float>((w >> (10 * k)) & 0x3ff) / 1023.0f) * scale;
@@ -2467,7 +2473,21 @@ void xenos_renderer::retire(in_flight &slot) {
                 }
             };
             u8 *const base = out;
-            if (format == 25 || format == 31) {
+            if (format == 30) {
+                // 16-bit float, red alone: its half at the texel's two bytes within its swapped word
+                // (as a 32-bit float target's, below).
+                for (u32 y = 0; y < r.rect_h; ++y)
+                    for (u32 x = 0; x < r.rect_w; ++x) {
+                        const size_t i = size_t{y} * r.rect_w + x;
+                        const size_t at = 2 * size_t{X::tiled_offset_2d(r.rect_x + x, r.rect_y + y, r.pitch, 1)};
+                        if ((at & ~size_t{3}) + 4 > size_t{r.extent}) continue;
+                        const u32 shift = 8 * static_cast<u32>(at & 2), half = float_to_half(value(i, 0));
+                        u32 word;
+                        std::memcpy(&word, base + (at & ~size_t{3}), 4);
+                        word = (word & ~swapped(0xffffu << shift)) | swapped(half << shift);
+                        std::memcpy(base + (at & ~size_t{3}), &word, 4);
+                    }
+            } else if (format == 25 || format == 31) {
                 // 16:16 (normalised) or its float: x the low half of one 32-bit word a texel.
                 for (u32 y = 0; y < r.rect_h; ++y)
                     for (u32 x = 0; x < r.rect_w; ++x) {
@@ -2484,7 +2504,7 @@ void xenos_renderer::retire(in_flight &slot) {
                 const auto unorm = [&](float v, float steps) {
                     return static_cast<u32>(std::nearbyint(std::clamp(std::isnan(v) ? 0.0f : v, 0.0f, 1.0f) * steps));
                 };
-                const bool as_is = r.packed10 && scale == 1.0f;
+                const bool as_is = r.packed10 && scale == 1.0f && !swap_rb;
                 for (u32 y = 0; y < r.rect_h; ++y)
                     for (u32 x = 0; x < r.rect_w; ++x) {
                         const size_t i = size_t{y} * r.rect_w + x;
@@ -3580,8 +3600,9 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             push.kind = 6;
         } else if (sf == 2 || sf == 3 || sf == 4 || sf == 5 || sf == 6 || sf == 7 || sf == 0xc) {
             const u32 format = (info >> 7) & 0x3f, number = (info >> 13) & 7;
-            push.kind = format == 7 ? 4 : format == 32 || format == 31 ? 3 : number == 1 ? 2 : 1;
+            push.kind = format == 7 ? 4 : format == 32 || format == 31 || format == 30 ? 3 : number == 1 ? 2 : 1;
             if (format == 25 || format == 31) push.flags |= 16u; // two components, 32 bits a texel
+            if (format == 30) push.flags |= 32u;                 // red alone, 16 bits a texel
             if (sf == 2) push.flags |= 8u; // its pixels 10:10:10:2 words, not halves
         }
         const VkDescriptorSet set = compute_set(resolve_set_layout, {r.readback.handle, r.stencil.handle ? r.stencil.handle : dummy_vertices.handle, memories[base].bytes.handle});

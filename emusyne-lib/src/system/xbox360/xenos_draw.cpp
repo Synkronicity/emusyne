@@ -686,7 +686,11 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
     }
     out.what = render_command::kind::draw; // color_targets reads it
     if (color_mask & 0xfff0) report_unmodelled("xenos draw", "drawing to render targets 1-3: each its own image, by its RB_COLORn_INFO, blend and mask");
-    if (out.reg(CTX::RB_COLORCONTROL) & 0x10) return fail(why, why_size, "alpha to mask", out.reg(CTX::RB_COLORCONTROL));
+    // Alpha to mask (RB_COLORCONTROL bit 4): the host's alpha to coverage on colour 0's alpha; its
+    // dither offsets (bits 24-31) not modelled, a single-sampled target's coverage by the host's rule.
+    if (out.reg(CTX::RB_COLORCONTROL) & 0x10)
+        report_unmodelled("xenos draw", "alpha to mask: the host's alpha to coverage (its dither offsets, bits 24-31, not modelled)",
+                          out.reg(CTX::RB_COLORCONTROL) >> 24);
     if ((out.reg(CTX::PA_SU_SC_MODE_CNTL) >> 3) & 3) return fail(why, why_size, "polygon modes", out.reg(CTX::PA_SU_SC_MODE_CNTL));
     // The pixel shader's generated parameters (param_gen, bit 18): its register SQ_CONTEXT_MISC
     // bits 8-15 gets the pixel's position, facing and point coordinates (xenos.frag's
@@ -891,8 +895,9 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
                                  source_format == 6 || source_format == 7 || source_format == 0xc;
         const bool two_source = source_format == 4 || source_format == 6;
         if (two_source) {
-            if (!((dest_format == 25 && number <= 1) || (dest_format == 31 && number == 7)))
-                return fail(why, why_size, "a 16:16 target resolved into a format other than 16:16 (normalised) or its float", info);
+            // Or into 16-bit float (30): red alone, two bytes a texel (Skyrim's).
+            if (!((dest_format == 25 && number <= 1) || ((dest_format == 31 || dest_format == 30) && number == 7)))
+                return fail(why, why_size, "a 16:16 target resolved into a format other than 16:16 (normalised), its float or 16-bit float", info);
             if ((info >> 24) & 1) return fail(why, why_size, "a 16:16 resolve swapping red and blue", info);
             if (command == 0 && !(source_format == 6 && dest_format == 31 && !((info >> 16) & 0x3f)))
                 return fail(why, why_size, "a raw resolve of a 16:16 target into another format", info);
@@ -901,7 +906,10 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
             if (!((dest_format == 26 && number <= 1) || (dest_format == 32 && number == 7) || (dest_format == 7 && number == 0)))
                 return fail(why, why_size, "a 16:16:16:16 or 2:10:10:10 float target resolved into a format other than 16:16:16:16 "
                                            "(normalised) or its float, or 2:10:10:10 unsigned", info);
-            if ((info >> 24) & 1) return fail(why, why_size, "a 16:16:16:16 resolve swapping red and blue", info);
+            // Red and blue swapped (bit 24, Halo 3's 2:10:10:10 into 2:10:10:10): as the renderer converts.
+            if ((info >> 24) & 1)
+                report_unmodelled("xenos draw", "a 16:16:16:16 or 2:10:10:10 resolve swapping red and blue: red and blue exchanged before "
+                                                "the conversion", info);
             if (command == 0 && !(source_format == 7 && dest_format == 32 && !((info >> 16) & 0x3f)))
                 return fail(why, why_size, "a raw resolve of a 16:16:16:16 target into another format", info);
             report_unmodelled("xenos draw", "a 16:16:16:16 or 2:10:10:10 float target's resolve: from the renderer's half floats, converted on the CPU", info);
@@ -952,7 +960,8 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // base down by whole bands for each tile: the 17559 kernel resolves a 1280x720 front
         // buffer as three 240-row tiles at bases 224 and 480 rows on, the last at 1fc9d000 with
         // 720 rows from there running past 512 MB. Past the pitch, to its last macro tile.
-        const u32 dest_log2 = half_dest ? 1 : wide_source && dest_format != 7 && dest_format != 25 && dest_format != 31 ? 3 : 2;
+        const u32 dest_log2 = half_dest || (wide_source && dest_format == 30) ? 1
+                              : wide_source && dest_format != 7 && dest_format != 25 && dest_format != 31 ? 3 : 2;
         u32 dest_bytes = tiled_bytes_2d(pitch, std::min(height, out.rect_y + out.rect_h), dest_log2);
         if (out.rect_x + out.rect_w > aligned_pitch) {
             report_unmodelled("xenos draw", "a resolve rectangle past its destination's pitch: its texels where the tiled layout puts them, "
@@ -1063,6 +1072,16 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
     if (textures) textures->added.clear();
     out.initiator = initiator;
     out.context.assign(file + render_command::CONTEXT_BASE, file + render_command::CONTEXT_BASE + render_command::CONTEXT_COUNT);
+    // A colour target in format 0xA (Xenia's k_2_10_10_10_AS_10_10_10_10: 2:10:10:10 unsigned
+    // normalised, the same bits, filtered at 10 bits; Halo 3's): kept as format 2 in the command, so
+    // the renderer and resolves take it as that target. A shared EDRAM's bits are the same.
+    for (u32 i = 0; i < 4; ++i) {
+        u32 &info = out.context[CTX::color_info(i) - render_command::CONTEXT_BASE];
+        if (((info >> 16) & 0xf) == 0xa) {
+            report_unmodelled("xenos draw", "a 2:10:10:10 \"as 10:10:10:10\" target (0xA): taken as 2:10:10:10 (2)", info);
+            info = (info & ~(0xfu << 16)) | (2u << 16);
+        }
+    }
     std::copy_n(file + render_command::FETCH_BASE, render_command::FETCH_COUNT, out.fetch.begin());
     // XBOX360_DEBUG_ONE_TEXTURE=address[,address...] (a debugging aid): a texture whose base is one
     // of these (dword 1 bits 12-31) reads 1 in every component (its swizzle's selectors all 5).

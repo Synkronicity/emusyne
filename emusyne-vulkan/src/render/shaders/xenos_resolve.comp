@@ -26,7 +26,9 @@ layout(push_constant) uniform Push {
     // mode: the endian swap (RB_COPY_DEST_INFO bits 0-1). flags: 1 red and blue swapped, 2 the
     // host's depth 32-bit float (else 24-bit normalised in the low bits), 4 the guest's depth 20e4,
     // 8 (kinds 1-4) the pixels 10:10:10:2 words (red bits 0-9 ... alpha 30-31), not halves; 16
-    // (kinds 1-3) 16:16: red and green only, one 32-bit word a texel.
+    // (kinds 1-3) 16:16: red and green only, one 32-bit word a texel; 32 (kind 3) 16-bit float, red
+    // alone, two bytes a texel (written into its word atomically). For kinds 1-4 flag 1 exchanges red
+    // and blue before the conversion.
     uint pitch, kind, mode, flags;
     uint memory_bytes; // the destination's extent
     float scale; // 2^(the exponent bias), the half-float kinds'
@@ -143,9 +145,19 @@ void main() {
         const uint lo = pixels[2u * i], hi = pixels[2u * i + 1u];
         v = vec4(half_value(lo, 0u), half_value(lo, 1u), half_value(hi, 0u), half_value(hi, 1u));
     }
+    if ((p.flags & 1u) != 0u) v = v.zyxw;
+    if ((p.flags & 32u) != 0u) {
+        const uint at = 2u * tiled_offset_2d(gx, gy, p.pitch, 1u);
+        if ((at & ~3u) + 4u > p.memory_bytes) return;
+        const uint shift = 8u * ((p.dest_offset + at) & 2u), h16 = component16(v.x);
+        const uint w = (p.dest_offset + at) >> 2;
+        atomicAnd(memory[w], ~swap_word(0xffffu << shift, p.mode));
+        atomicOr(memory[w], swap_word(h16 << shift, p.mode));
+        return;
+    }
     if (p.kind == 4u) {
         // A 10:10:10:2 target's own word where no bias scales it.
-        const uint word = packed && p.scale == 1.0 ? pixels[i]
+        const uint word = packed && p.scale == 1.0 && (p.flags & 1u) == 0u ? pixels[i]
                                                    : unorm(v.x, 1023.0) | unorm(v.y, 1023.0) << 10 | unorm(v.z, 1023.0) << 20 | unorm(v.w, 3.0) << 30;
         const uint at = 4u * tiled_offset_2d(gx, gy, p.pitch, 2u);
         if (at + 4u <= p.memory_bytes) memory[(p.dest_offset + at) >> 2] = swap_word(word, p.mode);
