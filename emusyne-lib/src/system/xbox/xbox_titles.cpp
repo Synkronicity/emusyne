@@ -206,8 +206,6 @@ constexpr title_entry titles[] = {
     {0x57520001, {.widescreen = true}}, // Justice League Heroes
     {0x4b4e0025, {.microphone = microphone_need::karaoke}}, // Karaoke Revolution
     {0x4e4d000b, {.widescreen = true}}, // Kill Switch
-    {0x534e0006, {.drive_timing = 2}}, // The King of Fighters 2002
-    {0x534e0003, {.drive_timing = 2}}, // The King of Fighters 2003
     {0x504c0006, {.widescreen = true}}, // Kingdom Under Fire: Heroes
     {0x4d490004, {.fixes = knights_fixes}}, // Knight's Apprentice: Memorick's Adventures
     {0x4553000f, {.widescreen = true}}, // Legacy of Kain: Defiance
@@ -271,7 +269,6 @@ constexpr title_entry titles[] = {
     {0x52410007, {.widescreen = true}}, // Rocky
     {0x55530014, {.widescreen = true}}, // Rocky
     {0x49500006, {.widescreen = true}}, // Run Like Hell
-    {0x534e0004, {.drive_timing = 2}}, // Samurai Shodown V
     {0x5655003f, {.widescreen = true}}, // Scarface
     {0x5451001f, {.widescreen = true}}, // Scooby-Doo! Night of 100 Frights
     {0x454c0001, {.widescreen = true}}, // Scrapland
@@ -455,6 +452,10 @@ title_info read_disc_title(const partition_reader &read, u64 size) {
 title_quirks quirks_of(u32 title_id) {
     for (const auto &title : titles)
         if (title.id == title_id) return title.quirks;
+    // SNK's titles (publisher SN) load big images while the boot animation still holds its memory, and a drive that
+    // answers sooner than the console's leaves the animation's last effect none (Samurai Shodown V, The King of
+    // Fighters 2002 and 2003): they all get the drives' real timing.
+    if (title_id >> 16 == 0x534e) return {.drive_timing = 2};
     return {};
 }
 
