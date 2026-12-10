@@ -135,6 +135,8 @@ private:
         std::vector<buffer> buffers;
         std::vector<image> images;
         std::vector<VkImageView> views;
+        // A grown target's old framebuffers (target_for), which the batch being recorded may use.
+        std::vector<VkFramebuffer> framebuffers;
     };
 
     bool make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, buffer &out);

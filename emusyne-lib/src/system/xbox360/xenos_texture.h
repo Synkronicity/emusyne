@@ -12,7 +12,7 @@
 namespace XBOX360::XENOS {
 
 // Texture formats (Xenia's TextureFormat numbering).
-constexpr u32 TF_8 = 2, TF_8_8_8_8 = 6, TF_8_8 = 10, TF_2_10_10_10 = 7, TF_DXT1 = 0x12, TF_DXT2_3 = 0x13, TF_DXT4_5 = 0x14, TF_24_8 = 22, TF_24_8_FLOAT = 23,
+constexpr u32 TF_8 = 2, TF_1_5_5_5 = 3, TF_5_6_5 = 4, TF_6_5_5 = 5, TF_4_4_4_4 = 15, TF_8_8_8_8 = 6, TF_8_8 = 10, TF_2_10_10_10 = 7, TF_DXT1 = 0x12, TF_DXT2_3 = 0x13, TF_DXT4_5 = 0x14, TF_24_8 = 22, TF_24_8_FLOAT = 23,
               TF_16_16 = 25, TF_16_16_16_16 = 26, TF_16_EXPAND = 27, TF_16_16_EXPAND = 28, TF_16_16_16_16_EXPAND = 29, TF_16_FLOAT = 30, TF_16_16_FLOAT = 31, TF_16_16_16_16_FLOAT = 32, TF_32_FLOAT = 36, TF_32_32_FLOAT = 37, TF_32_32_32_32_FLOAT = 38,
               TF_DXN = 0x31, TF_2_10_10_10_AS_16_16_16_16 = 0x36, TF_DXT3A = 0x3a, TF_DXT5A = 0x3b, TF_CTX1 = 0x3c;
 
@@ -39,10 +39,16 @@ constexpr u32 TF_8 = 2, TF_8_8_8_8 = 6, TF_8_8 = 10, TF_2_10_10_10 = 7, TF_DXT1 
 [[nodiscard]] constexpr bool texture_packed_2_10_10_10(u32 format) { return format == TF_2_10_10_10 || format == TF_2_10_10_10_AS_16_16_16_16; }
 // The formats decoded to floats by their components' signs and the exponent adjust.
 [[nodiscard]] constexpr bool texture_normalised(u32 format) { return texture_normalised16(format) || texture_packed_2_10_10_10(format); }
+// The 16-bit packed formats, each component unsigned normalised from bit 0 up (Xenia's notes on
+// the layouts: 1:5:5:5 is R5 G5 B5 A1, 5:6:5 R5 G6 B5, 6:5:5 R5 G5 B6, 4:4:4:4 R4 G4 B4 A4); the
+// renderer widens them to 8:8:8:8 (the two without alpha reading blue there, as Xenia's swizzles).
+[[nodiscard]] constexpr bool texture_packed16(u32 format) {
+    return format == TF_1_5_5_5 || format == TF_5_6_5 || format == TF_6_5_5 || format == TF_4_4_4_4;
+}
 // An uncompressed texel's size, log2 bytes.
 [[nodiscard]] constexpr u32 texel_bytes_log2(u32 format) {
     return format == TF_8                                                                          ? 0
-           : format == TF_8_8 || format == TF_16_FLOAT || format == TF_16_EXPAND                   ? 1
+           : format == TF_8_8 || format == TF_16_FLOAT || format == TF_16_EXPAND || texture_packed16(format) ? 1
            : format == TF_16_16_16_16_FLOAT || format == TF_16_16_16_16_EXPAND || format == TF_32_32_FLOAT || format == TF_16_16_16_16 ? 3
            : format == TF_32_32_32_32_FLOAT                                                        ? 4
                                                                                                    : 2;

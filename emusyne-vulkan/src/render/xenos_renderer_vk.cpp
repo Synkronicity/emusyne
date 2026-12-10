@@ -339,10 +339,14 @@ VkPrimitiveTopology topology(u32 prim) {
         default: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     }
 }
+// Xenia's ClampMode: 0 repeat, 1 mirrored repeat, 2 clamp to edge, 3 mirror clamp to edge, 4 clamp to
+// half way, 5 mirror clamp to half way, 6 clamp to border, 7 mirror clamp to border; those the host
+// lacks as its nearest (the capture reports them).
 VkSamplerAddressMode address_mode(u32 clamp) {
     switch (clamp) {
-        case 1: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
-        case 2: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        case 1: case 3: case 5: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+        case 2: case 4: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        case 6: case 7: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
         default: return VK_SAMPLER_ADDRESS_MODE_REPEAT;
     }
 }
@@ -1046,20 +1050,27 @@ xenos_renderer::target *xenos_renderer::target_for(bool depth, u32 base, u32 pit
             VK_PIPELINE_STAGE_TRANSFER_BIT, kept_stage);
     vk->end_oneshot(cb);
     if (found != targets.end()) {
+        // Its framebuffers, stencil view and image: freed now, or, where a batch is being recorded
+        // (a target grown in the middle of one), with that batch, which may already use them (a
+        // driver that encodes at submission, as MoltenVK does, would read them freed: Halo 3's
+        // crash in MVKCommandEncoder::endRenderpass).
         const VkImage gone = found->second.img.handle;
         for (auto it = framebuffers.begin(); it != framebuffers.end();) {
             if (std::find(it->first.begin(), it->first.end(), gone) != it->first.end()) {
-                vkDestroyFramebuffer(device, it->second, nullptr);
+                if (recording_made) recording_made->framebuffers.push_back(it->second);
+                else vkDestroyFramebuffer(device, it->second, nullptr);
                 it = framebuffers.erase(it);
             } else {
                 ++it;
             }
         }
         if (const auto view = stencil_views.find(gone); view != stencil_views.end()) {
-            vkDestroyImageView(device, view->second, nullptr);
+            if (recording_made) recording_made->views.push_back(view->second);
+            else vkDestroyImageView(device, view->second, nullptr);
             stencil_views.erase(view);
         }
-        free_image(found->second.img);
+        if (recording_made) recording_made->images.push_back(found->second.img);
+        else free_image(found->second.img);
         targets.erase(found);
     }
     return &(targets[key] = made);
@@ -1894,6 +1905,10 @@ VkSampler xenos_renderer::sampler(const u32 *fetch, bool nearest_only) {
     // image view's, which clamps the level of detail to them (one where it has its base alone).
     u32 key = ((fetch[0] >> 10) & 0x3f) | (((fetch[3] >> 19) & 0xf) << 6) | (((fetch[3] >> 23) & 1) << 10) |
               (std::min<u32>((fetch[3] >> 25) & 7, 5) << 11);
+    // A border clamp's colour (dword 5 bits 0-1: 0 black, 1 white, 2 and 3 the YUV blacks, taken as
+    // black), keyed only where a border is sampled.
+    const bool border = ((fetch[0] >> 10) & 7) >= 6 || ((fetch[0] >> 13) & 7) >= 6;
+    if (border) key |= ((fetch[5] & 3) == 1 ? 1u : 0u) << 14 | 1u << 15;
     if (nearest_only && ((key >> 6) & 0x1f)) {
         report_unmodelled("xenos renderer", "a 32-bit float texture filtered linearly where the device cannot: sampled nearest");
         key &= ~(0x1fu << 6);
@@ -1906,6 +1921,7 @@ VkSampler xenos_renderer::sampler(const u32 *fetch, bool nearest_only) {
     si.addressModeU = address_mode((fetch[0] >> 10) & 7);
     si.addressModeV = address_mode((fetch[0] >> 13) & 7);
     si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    si.borderColor = (key >> 14) & 1 ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
     si.maxLod = VK_LOD_CLAMP_NONE;
     if (const u32 aniso = (key >> 11) & 7; aniso > 1 && vk->sampler_anisotropy && si.minFilter == VK_FILTER_LINEAR) {
         si.anisotropyEnable = VK_TRUE;
@@ -2234,6 +2250,7 @@ bool xenos_renderer::snapshot_edram(const std::string &path, std::string &error)
         }
         vk->end_oneshot(cb);
         for (VkImageView v : slot.made.views) vkDestroyImageView(device, v, nullptr);
+        for (VkFramebuffer f : slot.made.framebuffers) vkDestroyFramebuffer(device, f, nullptr);
         for (auto &b : slot.made.buffers) free_buffer(b);
         for (auto &i : slot.made.images) free_image(i);
         slot.made = {};
@@ -2722,6 +2739,8 @@ void xenos_renderer::retire(in_flight &slot) {
     }
     slot.kinds.clear();
     for (VkImageView v : slot.made.views) vkDestroyImageView(device, v, nullptr);
+    for (VkFramebuffer f : slot.made.framebuffers) vkDestroyFramebuffer(device, f, nullptr);
+    slot.made.framebuffers.clear();
     for (auto &b : slot.made.buffers) free_buffer(b);
     for (auto &i : slot.made.images) free_image(i);
     slot.made.views.clear();
@@ -2964,6 +2983,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
     const auto release = [&] {
         for (VkImageView v : made.views) vkDestroyImageView(device, v, nullptr);
         made.views.clear();
+        for (VkFramebuffer f : made.framebuffers) vkDestroyFramebuffer(device, f, nullptr);
+        made.framebuffers.clear();
         for (auto &b : made.buffers) free_buffer(b);
         for (auto &i : made.images) free_image(i);
         made.buffers.clear();
@@ -3339,6 +3360,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             // word after the swap, as red (Xenia's R8 for k_8: 0 green and blue, 1 alpha). 8:8 (format
             // 10): its 16 bits from their word after the swap, x red and y green (Xenia's R8G8).
             const bool eight = (f[1] & 0x3f) == X::TF_8, eight_eight = (f[1] & 0x3f) == X::TF_8_8;
+            const u32 packed16 = X::texture_packed16(f[1] & 0x3f) ? f[1] & 0x3f : 0;
             // 24:8 and 24:8 float: a depth target's words, their depth (bits 8-31) made a float.
             const u32 depth_texels = X::texture_depth(f[1] & 0x3f) ? f[1] & 0x3f : 0;
             // One 2D surface (a face, a slice or a mip level) decoded into `dst`: its bytes, its row pitch
@@ -3426,11 +3448,20 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                         if ((at & ~3u) + 4 <= size) std::memcpy(&word, data + (at & ~3u), 4);
                         return 0xff000000u | ((gpu_swap(word, endian) >> (8 * (at & 3))) & 0xff);
                     }
-                    if (eight_eight) {
+                    if (eight_eight || packed16) {
                         at *= 2;
                         u32 word = 0;
                         if ((at & ~3u) + 4 <= size) std::memcpy(&word, data + (at & ~3u), 4);
-                        return 0xff000000u | ((gpu_swap(word, endian) >> (8 * (at & 2))) & 0xffff);
+                        const u32 v = (gpu_swap(word, endian) >> (8 * (at & 2))) & 0xffff;
+                        if (!packed16) return 0xff000000u | v;
+                        // Each component widened to 8 bits by repeating its high bits.
+                        const auto widen = [](u32 c, u32 bits) { return bits == 1 ? c * 255 : bits == 4 ? c * 17 : (c << (8 - bits)) | (c >> (2 * bits - 8)); };
+                        u32 r, g, b, a;
+                        if (packed16 == X::TF_4_4_4_4) r = widen(v & 15, 4), g = widen((v >> 4) & 15, 4), b = widen((v >> 8) & 15, 4), a = widen(v >> 12, 4);
+                        else if (packed16 == X::TF_1_5_5_5) r = widen(v & 31, 5), g = widen((v >> 5) & 31, 5), b = widen((v >> 10) & 31, 5), a = widen(v >> 15, 1);
+                        else if (packed16 == X::TF_5_6_5) r = widen(v & 31, 5), g = widen((v >> 5) & 63, 6), b = widen(v >> 11, 5), a = b;
+                        else r = widen(v & 31, 5), g = widen((v >> 5) & 31, 5), b = widen(v >> 10, 6), a = b;
+                        return r | g << 8 | b << 16 | a << 24;
                     }
                     at *= 4;
                     u32 word = 0;

@@ -19,6 +19,9 @@ layout(push_constant) uniform xenos_draw_block {
 layout(location = 0) out vec4 o_interpolators[16];
 
 vec4 x_pos, x_i0, x_i1, x_i2, x_i3, x_i4, x_i5, x_i6, x_i7, x_i8, x_i9, x_i10, x_i11, x_i12, x_i13, x_i14, x_i15;
+// Export 63: the point size (x), the edge flag (y, not modelled) and the vertex's kill (z non-zero)
+// (Xenia's notes). 0 where the shader does not write it.
+vec4 x_psize;
 
 uint xenos_swap(const uint v, const uint mode) {
     if (mode == 1u) return ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
@@ -109,18 +112,21 @@ void xenos_generated(const float vertex_index) {
 struct xenos_vertex {
     vec4 pos;
     vec4 i[16];
+    vec4 psize;
 };
 
 xenos_vertex xenos_run(const float index) {
     x_pos = vec4(0.0, 0.0, 0.0, 1.0);
     x_i0 = vec4(0.0); x_i1 = x_i0; x_i2 = x_i0; x_i3 = x_i0; x_i4 = x_i0; x_i5 = x_i0; x_i6 = x_i0; x_i7 = x_i0;
     x_i8 = x_i0; x_i9 = x_i0; x_i10 = x_i0; x_i11 = x_i0; x_i12 = x_i0; x_i13 = x_i0; x_i14 = x_i0; x_i15 = x_i0;
+    x_psize = vec4(0.0);
     xenos_generated(index);
     xenos_vertex v;
     v.pos = x_pos;
     v.i[0] = x_i0; v.i[1] = x_i1; v.i[2] = x_i2; v.i[3] = x_i3; v.i[4] = x_i4; v.i[5] = x_i5; v.i[6] = x_i6; v.i[7] = x_i7;
     v.i[8] = x_i8; v.i[9] = x_i9; v.i[10] = x_i10; v.i[11] = x_i11; v.i[12] = x_i12; v.i[13] = x_i13; v.i[14] = x_i14;
     v.i[15] = x_i15;
+    v.psize = x_psize;
     return v;
 }
 
@@ -150,6 +156,7 @@ xenos_vertex xenos_combine(const xenos_vertex a, const xenos_vertex b, const xen
     xenos_vertex v;
     v.pos = -a.pos + b.pos + c.pos;
     for (int n = 0; n < 16; ++n) v.i[n] = -a.i[n] + b.i[n] + c.i[n];
+    v.psize = a.psize;
     return v;
 }
 
@@ -186,5 +193,8 @@ void main() {
     const vec4 p = xenos_window(v.pos);
     const vec2 ndc = p.xy / xenos_draw.target.xy * 2.0 - 1.0;
     gl_Position = vec4(ndc * p.w, p.z * p.w, p.w);
-    gl_PointSize = 1.0;
+    // Export 63's point size where written (else 1), and its kill: a killed vertex's position NaN,
+    // which drops each primitive using it (the host's; the chip kills them: Xenia's notes).
+    gl_PointSize = v.psize.x > 0.0 ? clamp(v.psize.x, 1.0, 256.0) : 1.0;
+    if (v.psize.z != 0.0) gl_Position = vec4(uintBitsToFloat(0x7fc00000u));
 }

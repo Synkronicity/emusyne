@@ -18,7 +18,7 @@ constexpr std::string_view base_names[] = {
     "xenos_constant", "xenos_abs", "xenos_saturate", "xenos_vertex_fetch", "xenos_texture_2d", "xenos_interpolator",
     "xenos_generated", "xenos_splat", "xenos_saturate_scalar", "xenos_pick", "xenos_pick_scalar", "xenos_texture_cube", "xenos_texture_3d",
     "xenos_guard", "xenos_constant_relative", "xenos_a0_round", "xenos_a0_floor", "xenos_param_gen",
-    "xenos_loop_runs", "xenos_loop_address", "xenos_loop_next",
+    "xenos_loop_runs", "xenos_loop_address", "xenos_loop_next", "xenos_texture_lod", "xenos_texture_weights", "xenos_gradients",
 };
 // The vector operations by their opcode (UCODE::V_*); empty where not translated.
 constexpr std::string_view vector_names[UCODE::V_COUNT] = {
@@ -51,7 +51,7 @@ constexpr std::string_view scalar_names[UCODE::S_COUNT] = {
 };
 constexpr std::string_view vertex_outputs[] = {
     "x_pos", "x_i0", "x_i1", "x_i2", "x_i3", "x_i4", "x_i5", "x_i6", "x_i7", "x_i8", "x_i9", "x_i10", "x_i11",
-    "x_i12", "x_i13", "x_i14", "x_i15",
+    "x_i12", "x_i13", "x_i14", "x_i15", "x_psize",
 };
 // The colours, and the depth (export 61) where the skeleton has it.
 constexpr std::string_view pixel_outputs[] = {"x_c0", "x_c1", "x_c2", "x_c3", "x_depth"};
@@ -116,7 +116,7 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
         at += count;
     }
     bool functions_found = ids[constant] && ids[absolute] && ids[saturate] && ids[texture_2d] && ids[texture_cube] && ids[texture_3d] && ids[generated] &&
-                           ids[splat] && ids[saturate_scalar] && ids[pick] && ids[pick_scalar] && ids[guard] && ids[constant_relative] && ids[a0_round] && ids[a0_floor] && ids[loop_runs] && ids[loop_address] && ids[loop_next] && (pixel ? ids[interpolator] != 0 && ids[param_gen_fn] != 0 : ids[vertex_fetch] != 0);
+                           ids[splat] && ids[saturate_scalar] && ids[pick] && ids[pick_scalar] && ids[guard] && ids[constant_relative] && ids[a0_round] && ids[a0_floor] && ids[loop_runs] && ids[loop_address] && ids[loop_next] && ids[texture_lod] && ids[texture_weights] && ids[gradients] && (pixel ? ids[interpolator] != 0 && ids[param_gen_fn] != 0 : ids[vertex_fetch] != 0);
     for (u32 n = 0; n < UCODE::V_COUNT; ++n)
         if (!vector_names[n].empty() && !ids[vector_first + n]) functions_found = false;
     for (u32 n = 0; n < UCODE::S_COUNT; ++n)
@@ -219,7 +219,8 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
     u32 ps = zero_float, p0 = zero_float, a0 = zero_float, aL = zero_float;
     std::array<u32, outputs> out{};
     // An export's output, and its value before the program writes it.
-    const auto output_of = [&](u32 dest) { return pixel ? (dest == 61 ? PIXEL_DEPTH_OUTPUT : dest) : dest == 62 ? 0u : 1u + dest; };
+    // A vertex shader's 62 the position, 0-15 the interpolators, 63 x_psize (point size, edge flag, kill).
+    const auto output_of = [&](u32 dest) { return pixel ? (dest == 61 ? PIXEL_DEPTH_OUTPUT : dest) : dest == 62 ? 0u : dest == 63 ? 17u : 1u + dest; };
     const auto initial_of = [&](u32 o) { return !pixel && o == 0 ? position_initial : pixel && o == PIXEL_DEPTH_OUTPUT ? depth_start : zero; };
     std::unordered_map<u32, u32> constant_rows;
     const auto source = [&](const UCODE::alu::source &s) {
@@ -414,7 +415,8 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                     put(constants, OpConstantComposite, {type_vec4, offset, float_constant(f.offset[0] * 0.5f), float_constant(f.offset[1] * 0.5f),
                                                          float_constant(f.offset[2] * 0.5f), zero_float});
                 }
-                const u32 v = call(f.dimension == 3 ? texture_cube : f.dimension == 2 ? texture_3d : texture_2d,
+                const u32 v = call(f.query == 1 ? texture_lod : f.query == 2 ? texture_weights : f.query == 3 ? gradients
+                                   : f.dimension == 3 ? texture_cube : f.dimension == 2 ? texture_3d : texture_2d,
                                    {uint_constant(f.slot), coord, uint_constant(f.denormalized ? 1u : 0u), offset});
                 r[f.dst_reg] = keep(r[f.dst_reg], fetched(r[f.dst_reg], v, f.dst_swizzle));
             } break;

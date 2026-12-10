@@ -46,6 +46,11 @@ struct texture_fetch {
     bool denormalized{};
     // Added to the texel address right before sampling (x, y, z), in half texels, -16..15.
     std::array<i8, 3> offset{};
+    // What it fetches (Xenia's FetchOpcode): 0 the texture (tfetch); 1 the LOD the texture unit
+    // computes at the coordinates, in x (getCompTexLOD, 17: pixel shaders); 2 a bilinear fetch's
+    // weights there, x and y (getWeights, 19); 3 the source's screen derivatives (getGradients, 18:
+    // x and z its x's and y's along x, y and w along y; no texture read).
+    u8 query{};
 };
 
 struct alu {
@@ -149,20 +154,23 @@ struct program {
     // The texture fetches' own filters, a texture slot's where its fetches agree (Xenia's notes: the
     // fetch's dword 1 bits 12-13 magnification, 14-15 minification, 16-17 mip, 18-20 anisotropy; 3, 3,
     // 3 and 7 the fetch constant's): bit 15 set where any is its own, then the four fields as the
-    // fetch constant's dword 3 holds them from bit 19 (mag 0-1, min 2-3, mip 4-5, aniso 6-8), a field
-    // the fetch constant's where all ones. Their fetch constants' filters replaced at each draw
-    // (xenos_draw.cpp apply_fetch_filters). 0: none.
+    // fetch constant's dword 3 holds them from bit 19 (mag 0-1, min 2-3, mip 4-5, aniso 6-8), and a 3D
+    // fetch's volume filters (its bits 24-27: magnifying 9-10, minifying 11-12; dword 4 bits 0 and 1),
+    // a field the fetch constant's where all ones. Their fetch constants' filters replaced at each
+    // draw (apply_fetch_filters). 0: none.
     std::array<u16, 32> slot_filters{};
 };
-// The fetch constant's dword 3 with a program's own filters for `slot` in place of its own.
-[[nodiscard]] constexpr u32 with_fetch_filters(u32 dword3, u16 filters) {
-    if (!(filters & 0x8000u)) return dword3;
+// A texture fetch constant (its six dwords) with a program's own filters for its slot in place of its own.
+constexpr void apply_fetch_filters(u32 *c, u16 filters) {
+    if (!(filters & 0x8000u)) return;
     const u32 mag = filters & 3, min = (filters >> 2) & 3, mip = (filters >> 4) & 3, aniso = (filters >> 6) & 7;
-    if (mag != 3) dword3 = (dword3 & ~(3u << 19)) | (mag << 19);
-    if (min != 3) dword3 = (dword3 & ~(3u << 21)) | (min << 21);
-    if (mip != 3) dword3 = (dword3 & ~(3u << 23)) | (mip << 23);
-    if (aniso != 7) dword3 = (dword3 & ~(7u << 25)) | (aniso << 25);
-    return dword3;
+    if (mag != 3) c[3] = (c[3] & ~(3u << 19)) | (mag << 19);
+    if (min != 3) c[3] = (c[3] & ~(3u << 21)) | (min << 21);
+    if (mip != 3) c[3] = (c[3] & ~(3u << 23)) | (mip << 23);
+    if (aniso != 7) c[3] = (c[3] & ~(7u << 25)) | (aniso << 25);
+    const u32 vol_mag = (filters >> 9) & 3, vol_min = (filters >> 11) & 3;
+    if (vol_mag != 3) c[4] = (c[4] & ~1u) | (vol_mag & 1);
+    if (vol_min != 3) c[4] = (c[4] & ~2u) | ((vol_min & 1) << 1);
 }
 
 constexpr u32 BOOL_BASE = 0x4900, BOOL_COUNT = 8;

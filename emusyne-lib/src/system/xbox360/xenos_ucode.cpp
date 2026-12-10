@@ -174,8 +174,12 @@ struct parser {
             if (static_cast<i32>(v.offset) < 0) return refuse("a vertex fetch's negative offset", at, d[2]);
             for (u8 c : v.dst_swizzle)
                 if (c == 6) return refuse("a vertex fetch's destination selector 6", at, d[1]);
-        } else if (opcode == FETCH_TEXTURE) {
+        } else if (opcode == FETCH_TEXTURE || opcode == 17 || opcode == 18 || opcode == 19) {
             auto &t = s.tfetch;
+            // getCompTexLOD (17), getGradients (18) and getWeights (19): a texture fetch's own fields,
+            // the result its query's (texture_fetch::query); 2D textures alone here.
+            t.query = opcode == 17 ? 1 : opcode == 19 ? 2 : opcode == 18 ? 3 : 0;
+            if ((t.query == 1 || t.query == 3) && !pixel) return refuse("a vertex shader's getCompTexLOD or getGradients", at, d[0]);
             s.what = step::kind::texture_fetch;
             t.src_reg = (d[0] >> 5) & 0x3f;
             t.dst_reg = (d[0] >> 12) & 0x3f;
@@ -185,16 +189,27 @@ struct parser {
             t.src_swizzle = {static_cast<u8>(src & 3), static_cast<u8>((src >> 2) & 3), static_cast<u8>((src >> 4) & 3)};
             t.dst_swizzle = fetch_swizzle(d[1] & 0xfff);
             t.dimension = (d[2] >> 14) & 3;
+            // getGradients reads no texture: none of a fetch's texture fields apply.
+            if (t.query == 3) {
+                for (u8 c : t.dst_swizzle)
+                    if (c == 6) return refuse("a texture fetch's destination selector 6", at, d[1]);
+                report_unmodelled("xenos shader", "getGradients: the host's derivatives (fine or coarse, its choice)");
+                out.steps.push_back(s);
+                return true;
+            }
             // Its own filters (3 each, 7 anisotropy: the fetch constant's): the slot's for the program
             // where its fetches agree (program::slot_filters), else the constant's. A minification
             // or magnification of 2 (no source for what it is): refused. The basemap mip filter (2)
             // as point between levels (reported).
-            if (((d[1] >> 12) & 0x3f) != 0x3f || ((d[1] >> 18) & 7) != 7) {
+            // A 3D fetch's own volume filters (bits 24-27) the same way (dword 4's).
+            const u32 vol = t.dimension == 2 ? (d[1] >> 24) & 0xf : 0xf;
+            if (((d[1] >> 12) & 0x3f) != 0x3f || ((d[1] >> 18) & 7) != 7 || vol != 0xf) {
                 const u32 mag = (d[1] >> 12) & 3, min = (d[1] >> 14) & 3, mip = (d[1] >> 16) & 3, aniso = (d[1] >> 18) & 7;
                 if (mag == 2 || min == 2) return refuse("a texture fetch's own filter of 2", at, d[1]);
                 if (aniso == 6) return refuse("a texture fetch's own anisotropy of 6", at, d[1]);
                 if (mip == 2) report_unmodelled("xenos shader", "a texture fetch's basemap mip filter: taken as point between levels, not the base level alone");
-                const u16 mine = static_cast<u16>(0x8000u | mag | min << 2 | (mip == 2 ? 0u : mip) << 4 | aniso << 6);
+                if ((vol & 3) == 2 || (vol >> 2) == 2) return refuse("a 3D texture fetch's own volume filter of 2", at, d[1]);
+                const u16 mine = static_cast<u16>(0x8000u | mag | min << 2 | (mip == 2 ? 0u : mip) << 4 | aniso << 6 | vol << 9);
                 u16 &slot = out.slot_filters[t.slot];
                 if (!slot) slot = mine;
                 else if (slot != mine && slot != 0xffffu) {
@@ -214,10 +229,11 @@ struct parser {
             for (u32 i = 0; i < 3; ++i) t.offset[i] = static_cast<i8>(sign_extend((d[2] >> (16 + 5 * i)) & 0x1f, 5));
             if (t.dimension == 3 && (t.offset[0] || t.offset[1] || t.offset[2])) return refuse("a cube map fetch's offsets", at, d[2]);
             if (t.dimension == 0) return refuse("a 1D texture fetch", at, d[2]);
-            // A 3D fetch's volume filters (bits 24-27): the constant's (3 each), not its own.
-            if (t.dimension == 2 && ((d[1] >> 24) & 0xf) != 0xf) return refuse("a 3D texture fetch's own volume filters", at, d[1]);
             for (u8 c : t.dst_swizzle)
                 if (c == 6) return refuse("a texture fetch's destination selector 6", at, d[1]);
+            if ((t.query == 1 || t.query == 2) && t.dimension != 1) return refuse("getCompTexLOD or getWeights on a texture other than 2D", at, d[0]);
+            if (t.query == 1) report_unmodelled("xenos shader", "getCompTexLOD: the host's computed LOD (textureQueryLod), unclamped");
+            if (t.query == 2) report_unmodelled("xenos shader", "getWeights: the bilinear lerp factors at the base level (x, y); z and the mip factor 0");
         } else if (opcode == FETCH_SET_TEXTURE_LOD) {
             // The LOD later fetches use with their bit 29: nothing to do while every texture has its
             // first level alone (those fetches sample it).
@@ -259,8 +275,10 @@ struct parser {
             const u32 d0 = a.vector_dest;
             // A pixel shader's colours and depth; a vertex shader's position, interpolators, and its
             // eA and eM0-eM4 once it has allocated export memory.
+            // A vertex shader's 63: its point size (x), edge flag (y) and kill (z) (Xenia's notes;
+            // Halo 3's), the renderer's x_psize.
             const bool known = pixel ? d0 < EXPORT_COLORS || d0 == EXPORT_DEPTH
-                                     : (d0 == EXPORT_POSITION || d0 < EXPORT_INTERPOLATORS ||
+                                     : (d0 == EXPORT_POSITION || d0 == 63 || d0 < EXPORT_INTERPOLATORS ||
                                         (out.memory_export && d0 >= EXPORT_ADDRESS && d0 < EXPORT_DATA_END));
             if (!known) return refuse("an export register", at, d[0]);
             if (pixel && d0 == EXPORT_DEPTH) out.exports_depth = true;

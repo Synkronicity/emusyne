@@ -359,7 +359,7 @@ bool screen_extent(const shader &s, u64 met, const render_command &out, u32 &x1,
 // The textures a shader's fetches read: 2D, 8, 8:8:8:8, DXT or 32-bit float, unsigned and normalised so far.
 bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render_command &out, char *why, size_t why_size) {
     for (const auto &st : s.program.steps) {
-        if (st.what != UCODE::step::kind::texture_fetch || !UCODE::runs(st, met)) continue;
+        if (st.what != UCODE::step::kind::texture_fetch || !UCODE::runs(st, met) || st.tfetch.query == 3) continue;
         const u32 slot = st.tfetch.slot;
         if (out.textures[slot] >= 0 || out.texture_links[slot] || out.texture_keys[slot] || out.texture_pending[slot]) continue;
         const u32 *c = &out.fetch[6 * slot];
@@ -385,7 +385,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                                             "filtering (gamma by Xenos's piecewise-linear curve; signed DXN's endpoints interpolated as unsigned)", (c[0] >> 2) & 0xff);
         }
         const u32 format = c[1] & 0x3f;
-        if (format != TF_8_8_8_8 && format != TF_8 && format != TF_8_8 && !texture_float_texels(format) && !texture_float_vector(format) &&
+        if (format != TF_8_8_8_8 && format != TF_8 && format != TF_8_8 && !texture_packed16(format) && !texture_float_texels(format) && !texture_float_vector(format) &&
             !texture_normalised(format) && !texture_compressed(format))
             return fail(why, why_size, "a texture's format", format);
         if (texture_depth(format))
@@ -419,8 +419,12 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
         if ((dimension == 2 || stacked) && (c[4] & 1) != ((c[4] >> 1) & 1))
             report_unmodelled("xenos draw", "a 3D or stacked texture's volume filters, magnifying and minifying, differing: "
                                             "between layers by the minifying one", c[4]);
-        if (((c[0] >> 10) & 7) > 2 || ((c[0] >> 13) & 7) > 2)
-            return fail(why, why_size, "a texture's clamp modes other than repeat, mirrored repeat and clamp to edge", c[0]);
+        // Clamp modes (Xenia's ClampMode): 0-2 and 6 (clamp to border, its colour dword 5 bits 0-1) the
+        // host's own; 3 and 5 (mirror clamp to edge, to half way) as mirrored repeat, 4 (clamp to half
+        // way) as clamp to edge, 7 (mirror clamp to border) as clamp to border (reported).
+        for (u32 clamp : {(c[0] >> 10) & 7, (c[0] >> 13) & 7})
+            if (clamp == 3 || clamp == 4 || clamp == 5 || clamp == 7)
+                report_unmodelled("xenos draw", "a texture's clamp mode the host lacks (mirror clamp, half way): the nearest host mode", clamp);
         if (((c[3] >> 19) & 3) > 1 || ((c[3] >> 21) & 3) > 1) return fail(why, why_size, "a texture's filters other than point and linear", c[3]);
         const u32 address = c[1] & ~0xfffu, pitch = ((c[0] >> 22) & 0x1ff) * 32;
         // A 3D texture's size: 11, 11 and 10 bits (width, height, depth); 2D and cube: 13 and 13.
@@ -681,6 +685,14 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
     const u32 color_mask = out.reg(CTX::RB_COLOR_MASK), depth = out.reg(CTX::RB_DEPTHCONTROL);
     // Nothing written: no colour, no depth or stencil (a memory export is made before, xenos_cp).
     if (!(color_mask & 0xffff) && !(depth & 3)) {
+        recorded = false;
+        return true;
+    }
+    // A tessellated draw (VGT_OUTPUT_PATH_CNTL 0x2284's path_select 1, line, triangle or quad patches
+    // 0x10-0x12; Halo 3's water, by Xenia's notes): tessellation is not modelled. Not drawn, loudly,
+    // the game going on without it.
+    if ((out.reg(0x2284) & 3) == 1 && (out.initiator & 0x3f) >= 0x10 && (out.initiator & 0x3f) <= 0x12) {
+        report_unmodelled("xenos draw", "a tessellated draw (patches): not drawn (tessellation is not modelled)", out.initiator & 0x3f);
         recorded = false;
         return true;
     }
@@ -1194,7 +1206,7 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
         for (u32 slot = 0; slot < 32; ++slot) {
             const u16 f = ps->program.slot_filters[slot] ? ps->program.slot_filters[slot] : vs->program.slot_filters[slot];
             u32 *c = &out.fetch[6 * slot];
-            if (f && (c[0] & 3) == 2) c[3] = UCODE::with_fetch_filters(c[3], f);
+            if (f && (c[0] & 3) == 2) UCODE::apply_fetch_filters(c, f);
         }
         // A render target counts only where the pixel shader writes its colour (Xenia's
         // GetNormalizedColorMask): Direct3D leaves RB_COLOR_MASK at 0xFFFF with one target bound.

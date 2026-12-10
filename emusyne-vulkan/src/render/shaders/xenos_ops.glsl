@@ -285,6 +285,42 @@ vec4 xenos_texture_2d(const uint slot, const vec4 coord, const uint denormalized
                 xenos_select(t, (swizzle >> 9) & 7u));
 }
 
+// getCompTexLOD (fetch opcode 17): the LOD the texture unit computes at the coordinates, in x
+// (Xenia's notes: for the quad, from implicit gradients, likely unclamped): the host's, unclamped.
+// Pixel shaders only (the parse refuses a vertex shader's); 0 in the vertex skeleton.
+vec4 xenos_texture_lod(const uint slot, const vec4 coord, const uint denormalized, const vec4 offset) {
+#ifdef XENOS_VERTEX
+    return vec4(0.0);
+#else
+    const uint b = xenos_constants.texture_binding[slot];
+    vec2 uv = coord.xy;
+    if (denormalized != 0u) uv /= vec2(textureSize(xenos_textures[b], 0));
+    return vec4(textureQueryLod(xenos_textures[b], uv).y, 0.0, 0.0, 0.0);
+#endif
+}
+
+// getGradients (fetch opcode 18): the source's derivatives across the screen (Xenia's notes: XZ its x
+// and y along x, YW along y), the host's own; no texture read. Pixel shaders only (0 in the vertex
+// skeleton).
+vec4 xenos_gradients(const uint slot, const vec4 coord, const uint denormalized, const vec4 offset) {
+#ifdef XENOS_VERTEX
+    return vec4(0.0);
+#else
+    const vec2 dx = dFdx(coord.xy), dy = dFdy(coord.xy);
+    return vec4(dx.x, dy.x, dx.y, dy.y);
+#endif
+}
+
+// getWeights (fetch opcode 19): a bilinear fetch's lerp factors at the coordinates (Xenia's notes:
+// x horizontal, y vertical, z depth, w between levels), the offsets applied: each axis's fraction
+// past the texel centre before it, at the base level; z and w 0.
+vec4 xenos_texture_weights(const uint slot, const vec4 coord, const uint denormalized, const vec4 offset) {
+    const uint b = xenos_constants.texture_binding[slot];
+    const vec2 size = vec2(textureSize(xenos_textures[b], 0));
+    const vec2 t = (denormalized != 0u ? coord.xy : coord.xy * size) + offset.xy;
+    return vec4(fract(t - 0.5), 0.0, 0.0);
+}
+
 // A cube map's fetch: the coordinates are (s, t, face), s and t in [1, 2] (the shader's scale and
 // bias of the cube operation's results: s - 1 is the face's u). The renderer stacks the six faces
 // in one image, face n in its rows n h to (n + 1) h - 1; v is kept within the face's own rows'
@@ -343,7 +379,8 @@ vec4 xenos_every_op(const vec4 v) {
            xenos_v_sne(v, v, v) + xenos_v_frc(v, v, v) + xenos_v_trunc(v, v, v) + xenos_v_floor(v, v, v) +
            xenos_v_mad(v, v, v) + xenos_v_cnd_eq(v, v, v) + xenos_v_cnd_ge(v, v, v) + xenos_v_cnd_gt(v, v, v) +
            xenos_v_dp4(v, v, v) + xenos_v_dp3(v, v, v) + xenos_v_dp2add(v, v, v) + xenos_v_max4(v, v, v) + xenos_v_cube(v, v, v) +
-           xenos_texture_2d(0u, v, 0u, v) + xenos_texture_cube(0u, v, 0u, v) + xenos_texture_3d(0u, v, 0u, v) + xenos_splat(xenos_every_scalar(v.x) + xenos_every_predicate(v)) +
+           xenos_texture_2d(0u, v, 0u, v) + xenos_texture_cube(0u, v, 0u, v) + xenos_texture_3d(0u, v, 0u, v) +
+           xenos_texture_lod(0u, v, 0u, v) + xenos_texture_weights(0u, v, 0u, v) + xenos_gradients(0u, v, 0u, v) + xenos_splat(xenos_every_scalar(v.x) + xenos_every_predicate(v)) +
            xenos_v_kill_eq(v, v, vec4(0.0)) + xenos_v_kill_gt(v, v, vec4(0.0)) + xenos_v_kill_ge(v, v, vec4(0.0)) +
            xenos_v_kill_ne(v, v, vec4(0.0)) +
            xenos_splat(xenos_s_kills_eq(v.x, 0.0, v.x) + xenos_s_kills_gt(v.x, 0.0, v.x) + xenos_s_kills_ge(v.x, 0.0, v.x) +
