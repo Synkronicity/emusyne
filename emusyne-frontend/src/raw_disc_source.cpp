@@ -221,6 +221,27 @@ struct raw_disc {
     std::condition_variable wake;
     u64 last_read{};
     late_answers late;
+    // The copy or the read-ahead begun at the first read (begin_copy), not at attach: a machine that
+    // reads the image itself (the Xbox 360's drive maps the file) never asks, and none is made. One
+    // made for it had held up to 8 GB of memory and read the whole disc at its power-on for nothing.
+    enum class deferred : u8 { none, read_ahead, copy } waiting{deferred::none};
+    std::once_flag begun;
+    void begin_copy() {
+        if (waiting == deferred::none) return;
+        std::call_once(begun, [this] {
+            if (waiting == deferred::read_ahead) {
+                std::fprintf(stderr, "[disc] %s: %.1f GB, read ahead into the system's file cache\n", what.c_str(),
+                             static_cast<f64>(size) / (1 << 30));
+                loader = std::thread([this] { read_ahead(); });
+            } else {
+                std::fprintf(stderr, "[disc] %s: loading what %.1f GB hold into memory\n", what.c_str(), static_cast<f64>(size) / (1 << 30));
+                loader = std::thread([this] {
+                    load();
+                    watch();
+                });
+            }
+        });
+    }
     ~raw_disc() {
         late.stop();
         {
@@ -249,6 +270,7 @@ struct raw_disc {
     bool read(u64 offset, u8 *out, u64 bytes) {
         if (offset > size || bytes > size - offset) return false;
         if (!bytes) return true;
+        begin_copy();
         if (memory) {
             const std::lock_guard<std::mutex> hold(pages);
             last_read = offset / chunk;
@@ -263,6 +285,7 @@ struct raw_disc {
     disc_answers start(u64 offset, u8 *out, u64 bytes) {
         if (offset > size || bytes > size - offset) return DA_failed;
         if (!bytes) return DA_done;
+        begin_copy();
         if (memory) {
             const std::lock_guard<std::mutex> hold(pages);
             if (known(offset, bytes)) {
@@ -430,9 +453,7 @@ bool attach_disc(multi_file_set *mfs, const char *path, u64 offset, u64 size, co
             disc->ahead = true;
             disc->done.assign((size + chunk - 1) / chunk, 0);
             disc->loading.low_priority();
-            std::fprintf(stderr, "[disc] %s: %.1f GB, read ahead into the system's file cache\n", what,
-                         static_cast<f64>(size) / (1 << 30));
-            disc->loader = std::thread([raw = disc.get()] { raw->read_ahead(); });
+            disc->waiting = raw_disc::deferred::read_ahead;
         }
     } else if (mode != CHD_STREAM) {
         const u64 spare = spare_memory();
@@ -444,17 +465,14 @@ bool attach_disc(multi_file_set *mfs, const char *path, u64 offset, u64 size, co
         else {
             disc->state = std::vector<std::atomic<u8>>((size + block - 1) / block);
             disc->done.assign((size + chunk - 1) / chunk, 0);
-            std::fprintf(stderr, "[disc] %s: loading what %.1f GB hold into memory%s\n", what, static_cast<f64>(size) / (1 << 30),
-                         mode == CHD_TO_RAM ? " before it starts" : "");
             if (mode == CHD_TO_RAM) {
+                std::fprintf(stderr, "[disc] %s: loading what %.1f GB hold into memory before it starts\n", what,
+                             static_cast<f64>(size) / (1 << 30));
                 disc->load();
                 disc->loader = std::thread([raw = disc.get()] { raw->watch(); });
             } else {
                 disc->loading.low_priority();
-                disc->loader = std::thread([raw = disc.get()] {
-                    raw->load();
-                    raw->watch();
-                });
+                disc->waiting = raw_disc::deferred::copy;
             }
         }
     }
