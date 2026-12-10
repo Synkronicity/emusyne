@@ -37,6 +37,7 @@ void core::option_changed(const char *key, i32 value) {
         drive_timing_option = static_cast<drive_timing>(value);
         drive_timing_mode = title_drive_timing >= 0 ? static_cast<drive_timing>(title_drive_timing) : drive_timing_option;
     }
+    // No setting offers the interpreter: games always run on the recompiler; tests name the CPU by its number.
     if (!std::strcmp(key, "xbox_cpu") && value >= 0 && value <= 1 && before_first_frame()) {
         auto execution = cpu.execution_configuration();
         if (execution.native != (value == 0)) {

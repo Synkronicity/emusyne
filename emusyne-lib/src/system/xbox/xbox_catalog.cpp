@@ -329,9 +329,6 @@ CT_OPTION_CHOICES(digital_audio_choices,
     CT_CHOICE("dolby_digital", "Dolby Digital", 2),
     CT_CHOICE("dolby_digital_dts", "Dolby Digital and DTS", 3));
 CT_OPTION_CHOICES(time_zone_choices, CT_CHOICE("dashboard", "Dashboard", 0), CT_CHOICE("host", "This computer's", 1));
-CT_OPTION_CHOICES(cpu_choices,
-    CT_CHOICE("recompiler", "Recompiler", 0),
-    CT_CHOICE("interpreter", "Interpreter (slow, for troubleshooting)", 1));
 CT_OPTION_CHOICES(region_choices,
     CT_CHOICE("automatic", "Automatic (the game's)", 4),
     CT_CHOICE("machine", "Machine's own", 0),
@@ -490,10 +487,6 @@ CT_OPTIONS(options,
         CT_OPTION_HELP("This computer's time zone and daylight-saving rules, or the "
                        "dashboard's. Applies at the next restart."),
         CT_OPTION_LEGACY_VALUE(0)),
-    CT_CORE_OPTION_CHOICE("xbox_cpu", "CPU", 0, cpu_choices,
-        CT_OPTION_CATEGORY("Advanced"),
-        CT_OPTION_HELP("Recompiler: fast. Interpreter: much slower, for telling whether a "
-                       "problem is the recompiler's. Applies at the next start.")),
     CT_CORE_OPTION_BOOL("xbox_fast_sse", "Fast SSE", 0, CT_OPTION_NOT_RECORDED,
         CT_OPTION_CATEGORY("Advanced"),
         CT_OPTION_HELP("Skip the rare SSE exception flags the Xbox's CPU would set: a little "
