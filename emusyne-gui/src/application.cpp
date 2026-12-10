@@ -5358,10 +5358,11 @@ static void update_gun_bindings(full_system *fsys, AppSettings &settings, const 
 }
 
 static bool update_input(full_system *fsys, AppSettings &settings, const char *core_key, u32 *hotkeys, ImGuiIO &io,
-    bool fullscreen = false, bool virtual_inputs = true) {
+    bool fullscreen = false, bool virtual_inputs = true, bool menu_holds_input = false) {
     bool reset_requested = false;
-    // A free camera with focus takes the host keyboard and pads: the machine sees them released.
-    const bool camera_has_input = fps_camera::owns_input();
+    // A free camera with focus takes the host keyboard and pads, and so does a menu open over a game that keeps
+    // running online (menu_over_running_game): the machine sees them released.
+    const bool input_withheld = fps_camera::owns_input() || menu_holds_input;
     // Virtual keys are always a valid emulated-keyboard source. Physical
     // host keys only join them while keyboard capture is enabled.
     if (fsys->io.keyboard.vec) {
@@ -5378,7 +5379,7 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
                 g_capture_swallow_key = ImGuiKey_None;
             for (u32 i = 0; i < kbd->num_keys; i++) {
                 int sc = (kbd->key_defs[i] != JK_NONE) ? jk_to_sdl_scancode(kbd->key_defs[i]) : 0;
-                u32 physical = !camera_has_input && g_keyboard_captured && sc && sdl_kb[sc];
+                u32 physical = !input_withheld && g_keyboard_captured && sc && sdl_kb[sc];
                 if (physical && g_capture_swallow_key != ImGuiKey_None &&
                     jk_to_imgui(kbd->key_defs[i]) == g_capture_swallow_key) physical = 0;
                 kbd->physical_key_states[i] = physical;
@@ -5466,7 +5467,7 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
     const int *pad_for_player = assignment.pad_for_player;
     // The mouse aims the light gun on its port.
     if (fsys->mouse_gun_port != assignment.mouse_port) fsys->set_mouse_gun_port(assignment.mouse_port);
-    update_gun_bindings(fsys, settings, core_key, sys_kind, kbd_player, pad_for_player, camera_has_input);
+    update_gun_bindings(fsys, settings, core_key, sys_kind, kbd_player, pad_for_player, input_withheld);
 
     for (int pnum = 0; pnum < 4; pnum++) {
         auto* cptr = controllers[pnum];
@@ -5474,8 +5475,8 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
         auto &pio = cptr->get();
         if (!pio.connected || !pio.enabled) continue;
         JSM_CONTROLLER *ctr = &pio.controller;
-        const int padix = camera_has_input ? -1 : pad_for_player[pnum + 1]; // host gamepad driving this player, or -1
-        const bool kbd_this = !camera_has_input && kbd_player == pnum + 1;
+        const int padix = input_withheld ? -1 : pad_for_player[pnum + 1]; // host gamepad driving this player, or -1
+        const bool kbd_this = !input_withheld && kbd_player == pnum + 1;
 
         // Force feedback: when the core posts a new rumble command (e.g. the DC Puru Puru Pack), fire it
         // on the host pad assigned to this player. A command with no duration (the Xbox's motors) holds
@@ -5538,7 +5539,7 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
                 const player_binding_cache::button_entry &entry = cache.buttons[c];
                 if (!entry.button || !control.object) continue;
                 auto *button = static_cast<HID_digital_button *>(control.object);
-                if (button_binding_held(entry, kbd_this, padix, !camera_has_input)) button->physical_state = 1;
+                if (button_binding_held(entry, kbd_this, padix, !input_withheld)) button->physical_state = 1;
                 if (entry.semantic == DBCID_co_up) {
                     button->physical_state |= sd_up;
                     dpad_up = button;
@@ -5589,7 +5590,7 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
             settings.get_game_input_trigger_dead_zone(core_key, game_input_id.c_str(), pnum + 1, false) / 100.0f,
             settings.get_game_input_trigger_dead_zone(core_key, game_input_id.c_str(), pnum + 1, true) / 100.0f};
         // Named devices reach the machine unless the free camera has the host's input.
-        const bool devices_on = !camera_has_input;
+        const bool devices_on = !input_withheld;
         for (size_t axis_place = 0; axis_place < ctr->analog_axes.size(); ++axis_place) {
             auto &aa = ctr->analog_axes[axis_place];
             if (!aa.enabled) {
@@ -5686,11 +5687,11 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
 
                 if (db.kind == DBK_SWITCH) {
                     // Toggle on rising edge only
-                    if ((!camera_has_input && hk.was_pressed()) || gui)
+                    if ((!input_withheld && hk.was_pressed()) || gui)
                         db.state ^= 1u;
                 } else {
                     // Momentary: high while hotkey held, or for one frame on GUI click
-                    db.physical_state = !camera_has_input && hk.is_held() ? 1u : 0u;
+                    db.physical_state = !input_withheld && hk.is_held() ? 1u : 0u;
                     db.virtual_state = gui ? 1u : 0u;
                     db.resolve_input();
                 }
@@ -11436,7 +11437,7 @@ void imgui_emusyne_app::render_main_menu_bar()
         // Play / Pause toggle
         bool is_playing = has_sys && (fsys->run_state == FSS_play);
         if (ImGui::MenuItem(is_playing ? "Pause" : "Play", nullptr, false, has_sys)) {
-            if (is_playing) do_pause();
+            if (is_playing) pause_unless_online();
             else            do_play();
         }
         const bool powered_on = has_sys && fsys->machine && fsys->machine->devices &&
@@ -16865,6 +16866,35 @@ void imgui_emusyne_app::do_pause()
     fsys->persist_machine_bundle();
 }
 
+bool imgui_emusyne_app::online() const
+{
+    if (!fsys || !fsys->network || !fsys->machine || !fsys->machine->system) return false;
+    const NET::link *cable = fsys->machine->system->network_link();
+    if (!cable || !cable->plugged.load(std::memory_order_relaxed)) return false;
+    // EMUSYNE_TEST_ONLINE (test builds): the cable alone makes the machine online, to test what the GUI does online
+    // without a server to play on (the router's part: net-router-smoke).
+    static const bool test_online = test_env("EMUSYNE_TEST_ONLINE") != nullptr;
+    if (test_online) return true;
+    const i64 at = fsys->network->last_outside_ns();
+    const i64 now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    return at != 0 && now - at < 10'000'000'000;
+}
+
+bool imgui_emusyne_app::pause_unless_online()
+{
+    if (!online()) {
+        do_pause();
+        return true;
+    }
+    if (fsys) {
+        snprintf(fsys->status_msg, sizeof(fsys->status_msg), "%s", online_keeps_running);
+        fsys->status_msg_time = ImGui::GetTime();
+    }
+    if (console.active) console.notify(online_keeps_running);
+    return false;
+}
+
 bool imgui_emusyne_app::mode_available(const core_mode_description &mode) const
 {
     return gui_mode_available(settings, mode);
@@ -17320,7 +17350,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 // forever against a worker still parked by the previous pause once the token
                 // pipeline has drained (pause -> drain -> play deadlock).
                 const bool menu_open_now = ImGui::IsPopupOpen(
-                    "", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+                    "", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) && !online();
                 const bool worker_paused =
                     fsys->run_state != FSS_play || (menu_open_now && !benchmark_mode) || host_sleeping;
                 tell_core_running(!worker_paused);
@@ -17456,6 +17486,17 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         const bool mouse_capturable = has_live_mouse;
         if (!has_live_keyboard) g_keyboard_captured = false;
 
+        // Online, a menu, popup or notice opens over the running game: the game sees the host's input released.
+        // The log says as it changes, so a tester's log shows when menus stopped pausing the game.
+        const bool is_online = online();
+        if (static bool was_online = false; is_online != was_online) {
+            was_online = is_online;
+            std::fprintf(stderr, "[gui] %s\n", is_online ? "online: menus open over the running game, nothing pauses it"
+                                                         : "offline: menus pause the game again");
+        }
+        menu_over_running_game = !benchmark_mode && is_online &&
+            (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) || console.holds_input() ||
+             notice_panel_open());
         { u64 _in0=SDL_GetTicksNS();
             bool chassis_reset = false;
             if (!(gui_mt && replaying)) {
@@ -17466,7 +17507,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                         pc_frame_input_mutex);
                 chassis_reset = update_input(
                     fsys, settings, core_key ? core_key : "", hotkeys, io,
-                    fullscreen_mode, !console.active);
+                    fullscreen_mode, !console.active, menu_over_running_game);
             }
             if (chassis_reset && fsys->machine && fsys->machine->devices &&
                 fsys->machine->devices->power_state() == SPS_on) {
@@ -17599,8 +17640,9 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // write and the consume stay on one thread.
         if (!gui_mt) fsys->update_rtc(ff_held);
 
-        // Pause emulation while any menu is open (avoids missed inputs / desyncs)
-        bool menu_open = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+        // Pause emulation while any menu is open (avoids missed inputs / desyncs). Online it keeps running: a pause
+        // would drop the game from its match, so the menu opens over it (menu_over_running_game).
+        bool menu_open = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) && !online();
         if (benchmark_mode && fsys) { fsys->run_state = FSS_play; menu_open = false; } // bench: force play, ignore focus/menu
         // Live MT: mirror the pause conditions onto the emu thread (it only checks run_state itself), and
         // publish the fast-forward speed so the emu thread's pacer can skip its sleep while FF is held.
@@ -17871,7 +17913,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // there): the menu holds the game paused, and its Space would play it behind the menu.
         if (!suppress_kbd_hotkeys && !console.in_menu() && !(show_settings_window && io.WantCaptureKeyboard) &&
             settings.get_hotkey("pause").was_pressed()) {
-            if (fsys->run_state == FSS_play) do_pause();
+            if (fsys->run_state == FSS_play) pause_unless_online();
             else                             do_play();
         }
 
@@ -18370,7 +18412,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
 
             if (play_pause) {
                 if (fsys->run_state == FSS_pause) do_play();
-                else                              do_pause();
+                else                              pause_unless_online();
             }
             bool stepped = false;
             if (step_scanlines) { dbg_unbreak(); step_machine(0, steps[1], 0); last_frame_was_whole = false; stepped = true; }

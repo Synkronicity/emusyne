@@ -251,6 +251,19 @@ struct imgui_emusyne_app {
     // The Xbox's machine configuration, which its games start with (Settings > Options > Xbox).
     void render_xbox_hardware_settings();
     void do_pause();
+    // Online: the machine's network cable is in, and in the last 10 seconds its router handed the guest data
+    // from outside (NET::router::last_outside_ns: not its own DHCP, ARP or DNS answers). A pause would drop the
+    // game from its match (Insignia), so while online nothing pauses it: menus and notices open over the running
+    // game, which sees the host's input released meanwhile.
+    [[nodiscard]] bool online() const;
+    // A pause asked for (the Pause hotkey, menu item or button): paused, or online a notice that the game keeps
+    // running instead. False when online.
+    bool pause_unless_online();
+    // A menu, popup or notice is open over a game that keeps running online: the machine sees the host's
+    // input released (update_input), so the presses that work the menu do not reach the game.
+    bool menu_over_running_game{};
+    // The console UI's notice when online refused a pause (console_ui::notify), shown by the full GUI's status line too.
+    static constexpr const char *online_keeps_running = "Online: the game keeps running";
     // The core told whether the GUI runs its machine: play() when it starts running it, pause() when
     // it stops (paused, a menu open). Cores keep their clocks by these, not by gaps between frames.
     void tell_core_running(bool running);

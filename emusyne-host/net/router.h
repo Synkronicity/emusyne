@@ -23,6 +23,10 @@ struct router {
 
     bool start();
     [[nodiscard]] statistics stats() const;
+    // When the guest was last handed data from outside the router, on std::chrono::steady_clock in
+    // nanoseconds (0: never): a UDP datagram other than a DNS answer, or TCP data. The router's own
+    // answers (DHCP, ARP, DNS asked of it) are not from outside.
+    [[nodiscard]] i64 last_outside_ns() const;
 
 private:
     struct impl;

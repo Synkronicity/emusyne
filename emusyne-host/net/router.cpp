@@ -154,6 +154,8 @@ struct router::impl {
     std::deque<std::vector<u8>> to_guest;
     size_t to_guest_bytes{};
     statistics counters{};
+    // When the guest was last handed data from outside (last_outside_ns), read without the lock.
+    std::atomic<i64> outside_at{};
     u8 guest_mac[6]{};
     bool guest_known{};
     u32 guest_ip{guest_address};
@@ -221,6 +223,11 @@ struct router::impl {
         if (wake_socket == no_socket) return;
         const char byte = 0;
         sendto(wake_socket, &byte, 1, 0, reinterpret_cast<const sockaddr *>(&wake_address), sizeof wake_address);
+    }
+
+    void note_outside(time_point at) {
+        outside_at.store(std::chrono::duration_cast<std::chrono::nanoseconds>(at.time_since_epoch()).count(),
+                         std::memory_order_relaxed);
     }
 
     void queue(std::vector<u8> &&frame) {
@@ -458,6 +465,8 @@ struct router::impl {
             b.last = clock_type::now();
             ++counters.udp_datagrams_in;
             emit_udp(source, ntohs(from.sin_port), guest_ip, b.guest_port, buffer, static_cast<size_t>(got));
+            // A DNS server's answer is a lookup, not play: it does not make the machine online.
+            if (ntohs(from.sin_port) != 53) note_outside(b.last);
             if (to_guest_bytes > guest_queue_limit) return;
         }
     }
@@ -753,6 +762,7 @@ struct router::impl {
             c.sent += part;
             sent_any = true;
         }
+        if (sent_any) note_outside(clock_type::now());
         if (c.host_eof && !c.fin_sent && !c.fin_acked && c.sent == c.inbound.size()) {
             emit_tcp(c, c.snd_una + c.sent, tcp_fin | tcp_ack);
             c.fin_sent = true;
@@ -1017,5 +1027,7 @@ router::statistics router::stats() const {
     std::lock_guard<std::mutex> hold(state->lock);
     return state->counters;
 }
+
+i64 router::last_outside_ns() const { return state->outside_at.load(std::memory_order_relaxed); }
 
 } // namespace NET

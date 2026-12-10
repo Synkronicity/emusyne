@@ -89,6 +89,8 @@ struct console_ui {
     void toggle_fullscreen(imgui_emusyne_app &app);
     // The menu over a running game is open.
     [[nodiscard]] bool in_menu() const { return menu_open; }
+    // The pads are this interface's: its menu is open, or it waits for the buttons that closed it to come up.
+    [[nodiscard]] bool holds_input() const { return menu_open || resume_pending; }
     // The strip across the top of a running game that a click opens the menu from (the mouse went to the top
     // edge): its height while it shows, else 0.
     [[nodiscard]] float menu_strip_height() const;
