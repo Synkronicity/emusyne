@@ -587,6 +587,26 @@ PPC_CI_CC void h_mttlb_vpn(CI_ARGS) {
     rs->at = c;
     rs->exit = exit_kind::mode;
 }
+// An instruction that changes the MSR (rfid, hrfid, sc with LEV 0 or 1, mtmsr, mtmsrd), run in place
+// by the interpreter's own function (its table entry's, kept in the cell) with CIA and the PC as
+// core::run sets them, then the block ends and the chain leaves for the run loop: the context the
+// loop selects next follows the new MSR, and where EE is now set the machine is asked first for a
+// pending interrupt (exit_kind::ee), as core::run asks after the instruction. None of them accesses
+// memory, so none faults; nothing is fetched or decoded again. The hypervisor's returns (rfid at
+// 0x11F0, 0xA0C, 0x578), the kernel's system calls (sc at 0x8007613C) and its mtmsr (0x8007545C) had
+// been ~45% of the interpreter's exits at Dishonored's boat. The extension cell: the word and its
+// address.
+PPC_CI_CC void h_msr_leave(CI_ARGS) {
+    const u64 here = c[1].p.jump.next | key_of(cpu);
+    cpu->cia = here;
+    cpu->regs.pc = cpu->next_address(here + 4);
+    reinterpret_cast<exec_fn>(c->p.raw)(*cpu, c[1].p.jump.target);
+    rs->at = c;
+    if (cpu->ee_check) {
+        cpu->ee_check = false;
+        rs->exit = exit_kind::ee;
+    } else rs->exit = exit_kind::mode;
+}
 PPC_CI_CC void h_mfhid(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->shared->hid[c->p.r.imm]; CI_NEXT; }
 template<u64 core_shared::*F> PPC_CI_CC void h_mfspr_shared(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->shared->*F; CI_NEXT; }
 // sync (lwsync, ptesync), eieio: a host fence, as the interpreter's op_sync.
@@ -1009,6 +1029,15 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keye
     }
     if (id == op_id::sync || id == op_id::eieio) {
         c.fn = &h_sync;
+        return true;
+    }
+    if (id == op_id::rfid || id == op_id::hrfid || id == op_id::mtmsr || id == op_id::mtmsrd || (id == op_id::sc && ((op >> 5) & 0x7f) <= 1)) {
+        c.fn = &h_msr_leave;
+        c.p.raw = reinterpret_cast<u64>(e->exec);
+        out.extension.p.jump.target = op;
+        out.extension.p.jump.next = static_cast<u32>(cia);
+        out.uses_extension = true;
+        out.terminator = true;
         return true;
     }
     if (id == op_id::dcbz && fault_map::available) {
