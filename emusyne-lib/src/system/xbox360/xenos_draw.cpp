@@ -385,7 +385,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                                             "filtering (gamma by Xenos's piecewise-linear curve; signed DXN's endpoints interpolated as unsigned)", (c[0] >> 2) & 0xff);
         }
         const u32 format = c[1] & 0x3f;
-        if (format != TF_8_8_8_8 && format != TF_8 && format != TF_8_8 && !texture_packed16(format) && !texture_float_texels(format) && !texture_float_vector(format) &&
+        if (format != TF_8_8_8_8 && format != TF_8 && format != TF_8_8 && !texture_as16(format) && !texture_packed16(format) && !texture_float_texels(format) && !texture_float_vector(format) &&
             !texture_normalised(format) && !texture_compressed(format))
             return fail(why, why_size, "a texture's format", format);
         if (texture_depth(format))
@@ -1172,15 +1172,18 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
             if ((c[0] & 3) == 2 && std::find(one_textures.begin(), one_textures.end(), c[1] & ~0xfffu) != one_textures.end())
                 c[3] = (c[3] & ~(0xfffu << 1)) | (0xb6du << 1);
         }
-    // The "as 16:16:16:16" formats (Xenia's TextureFormat 0x32-0x35: 8:8:8:8, DXT1, DXT2/3, DXT4/5
-    // laid out as those, filtered at 16 bits a component): taken as their base formats, filtered
-    // at 8 bits. (2:10:10:10's, 0x36, the decoders take as it is.)
+    // The "as 16:16:16:16" formats (0x32-0x35) stay as they are: the renderer decodes them to 16-bit
+    // texels and filters those (texture_as16). Unsigned, biased and gamma components keep that
+    // precision (xenos_texel_signs converts the filtered value itself); signed ones and the integer
+    // number format are taken from the filtered value rounded to a byte, as the 8-bit formats' are.
     for (u32 slot = 0; slot < 32; ++slot) {
-        u32 *c = &out.fetch[6 * slot];
-        const u32 f = c[1] & 0x3fu;
-        if ((c[0] & 3) != 2 || f < 0x32 || f > 0x35) continue;
-        report_unmodelled("xenos draw", "an \"as 16:16:16:16\" texture format: read as its base format, filtered at 8 bits a component", f);
-        c[1] = (c[1] & ~0x3fu) | (f == 0x32 ? TF_8_8_8_8 : TF_DXT1 + (f - 0x33));
+        const u32 *c = &out.fetch[6 * slot];
+        if ((c[0] & 3) != 2 || !texture_as16(c[1] & 0x3f)) continue;
+        bool rounded = c[3] & 1;
+        for (u32 k = 0; k < 4; ++k) rounded |= ((c[0] >> (2 + 2 * k)) & 3) == 1;
+        if (rounded)
+            report_unmodelled("xenos draw", "an \"as 16:16:16:16\" texture's signed components or integer number format: from the "
+                                            "filtered value rounded to a byte (its other components filtered at 16 bits)", (c[0] >> 2) & 0xff);
     }
     std::copy_n(file + UCODE::LOOP_BASE, UCODE::LOOP_COUNT, out.loops.begin());
     out.vertices.fill(-1);

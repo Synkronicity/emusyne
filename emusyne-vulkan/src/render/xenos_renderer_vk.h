@@ -211,6 +211,10 @@ private:
     u64 draw_builds{}, draw_build_ns{}, draw_build_max_ns{}, pack_hits{}, pack_waits{}, pack_wait_ns{};
     VkSampler sampler(const u32 *fetch, bool nearest_only = false);
     bool float_filterable();
+    // The host format of the "as 16:16:16:16" textures: 16-bit unsigned normalised where the device
+    // filters it, else 16-bit float (reported).
+    VkFormat as16_format();
+    int as16_filter{-1};
     // Whether the host filters the format linearly (asked once a format).
     bool filterable(VkFormat format);
     std::map<VkFormat, bool> filterable_formats;

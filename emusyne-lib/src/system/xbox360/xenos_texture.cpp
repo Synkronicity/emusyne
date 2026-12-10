@@ -21,30 +21,33 @@ u32 swap_word(u32 v, u32 mode) {
     }
 }
 
-// A 5:6:5 colour widened to 8 bits a channel by repeating its top bits.
-void expand565(u32 c, u32 rgb[3]) {
-    const u32 r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
-    rgb[0] = (r << 3) | (r >> 2);
-    rgb[1] = (g << 2) | (g >> 4);
-    rgb[2] = (b << 3) | (b >> 2);
+// A component of `bits` bits widened to `top` (255 or 65535): to 8 bits by repeating its top bits,
+// to 16 exactly (rounded to nearest).
+u32 widen(u32 v, u32 bits, u32 top) {
+    const u32 max = (1u << bits) - 1;
+    if (top == 255 && bits >= 4) return (v << (8 - bits)) | (v >> (2 * bits - 8));
+    return (v * top + max / 2) / max;
 }
 
-// The colour block's first word (after the swap): its endpoints' four colours, RGBA8.
-void colour_block(u32 w0, bool four_always, u32 colours[4]) {
+// The colour block's first word (after the swap): its endpoints' four colours, each as red, green,
+// blue and alpha from 0 to `top`, the steps between them rounded to nearest at that precision.
+void colour_block(u32 w0, bool four_always, u32 top, u32 colours[4][4]) {
     const u32 c0 = w0 & 0xffff, c1 = w0 >> 16;
-    u32 a[3], b[3];
-    expand565(c0, a);
-    expand565(c1, b);
-    const auto pack = [](u32 r, u32 g, u32 bl, u32 al) { return r | (g << 8) | (bl << 16) | (al << 24); };
-    colours[0] = pack(a[0], a[1], a[2], 255);
-    colours[1] = pack(b[0], b[1], b[2], 255);
-    if (four_always || c0 > c1) {
-        colours[2] = pack((2 * a[0] + b[0] + 1) / 3, (2 * a[1] + b[1] + 1) / 3, (2 * a[2] + b[2] + 1) / 3, 255);
-        colours[3] = pack((a[0] + 2 * b[0] + 1) / 3, (a[1] + 2 * b[1] + 1) / 3, (a[2] + 2 * b[2] + 1) / 3, 255);
-    } else {
-        colours[2] = pack((a[0] + b[0] + 1) / 2, (a[1] + b[1] + 1) / 2, (a[2] + b[2] + 1) / 2, 255);
-        colours[3] = 0;
+    const u32 a[3] = {widen((c0 >> 11) & 31, 5, top), widen((c0 >> 5) & 63, 6, top), widen(c0 & 31, 5, top)};
+    const u32 b[3] = {widen((c1 >> 11) & 31, 5, top), widen((c1 >> 5) & 63, 6, top), widen(c1 & 31, 5, top)};
+    for (u32 k = 0; k < 3; ++k) {
+        colours[0][k] = a[k];
+        colours[1][k] = b[k];
+        if (four_always || c0 > c1) {
+            colours[2][k] = (2 * a[k] + b[k] + 1) / 3;
+            colours[3][k] = (a[k] + 2 * b[k] + 1) / 3;
+        } else {
+            colours[2][k] = (a[k] + b[k] + 1) / 2;
+            colours[3][k] = 0;
+        }
     }
+    colours[0][3] = colours[1][3] = colours[2][3] = top;
+    colours[3][3] = four_always || c0 > c1 ? top : 0;
 }
 
 } // namespace
@@ -95,25 +98,27 @@ u32 compressed_bytes(u32 format, u32 pitch, u32 height, bool tiled) {
     return tiled ? tiled_bytes_2d(blocks_wide, blocks_high, log2) : (blocks_wide * blocks_high) << log2;
 }
 
-// A DXT5 alpha block (its two words after the swap): the eight values and the 3-bit indices.
-static void alpha_block(u32 w0, u32 w1, u32 values[8], u64 &bits) {
-    const u32 a0 = w0 & 0xff, a1 = (w0 >> 8) & 0xff;
+// A DXT5 alpha block (its two words after the swap): the eight values (0 to `top`) and the 3-bit
+// indices; the endpoints compared as stored, the steps rounded to nearest at `top`'s precision.
+static void alpha_block(u32 w0, u32 w1, u32 top, u32 values[8], u64 &bits) {
+    const u32 s0 = w0 & 0xff, s1 = (w0 >> 8) & 0xff, a0 = s0 * (top / 255), a1 = s1 * (top / 255);
     bits = (u64{w0} >> 16) | (u64{w1} << 16);
     values[0] = a0;
     values[1] = a1;
-    if (a0 > a1) {
+    if (s0 > s1) {
         for (u32 k = 1; k < 7; ++k) values[k + 1] = ((7 - k) * a0 + k * a1 + 3) / 7;
     } else {
         for (u32 k = 1; k < 5; ++k) values[k + 1] = ((5 - k) * a0 + k * a1 + 2) / 5;
         values[6] = 0;
-        values[7] = 255;
+        values[7] = top;
     }
 }
 
-void decode_compressed(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 width, u32 height, u32 endian, bool tiled,
-                       u32 *out) {
-    report_unmodelled("xbox360 Xenos GPU",
-                      "DXT colours and alphas between the endpoints rounded to nearest (the S3TC formulas); Xenos's own rounding is not sourced");
+// The blocks decoded into texels of T (u32: RGBA8; u64: RGBA16), red in the lowest component.
+template <typename T>
+static void decode_blocks(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 width, u32 height, u32 endian, bool tiled, T *out) {
+    constexpr u32 shift = sizeof(T) == 8 ? 16 : 8, top = sizeof(T) == 8 ? 65535 : 255;
+    const auto pack = [](u32 r, u32 g, u32 b, u32 a) { return T{r} | T{g} << shift | T{b} << (2 * shift) | T{a} << (3 * shift); };
     const u32 log2 = block_bytes_log2(format), block = 1u << log2, blocks_wide = (pitch + 3) / 4;
     for (u32 by = 0; by * 4 < height; ++by)
         for (u32 bx = 0; bx * 4 < width; ++bx) {
@@ -132,7 +137,8 @@ void decode_compressed(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 
                 report_unmodelled("xbox360 Xenos GPU", "CTX1: its endpoints' byte order and the palette's rounding from Xenia's notes, "
                                                        "not checked on a console");
                 u32 xs[4], ys[4];
-                xs[0] = (w[0] >> 8) & 0xff, ys[0] = w[0] & 0xff, xs[1] = w[0] >> 24, ys[1] = (w[0] >> 16) & 0xff;
+                xs[0] = ((w[0] >> 8) & 0xff) * (top / 255), ys[0] = (w[0] & 0xff) * (top / 255);
+                xs[1] = (w[0] >> 24) * (top / 255), ys[1] = ((w[0] >> 16) & 0xff) * (top / 255);
                 xs[2] = (2 * xs[0] + xs[1] + 1) / 3, ys[2] = (2 * ys[0] + ys[1] + 1) / 3;
                 xs[3] = (xs[0] + 2 * xs[1] + 1) / 3, ys[3] = (ys[0] + 2 * ys[1] + 1) / 3;
                 for (u32 ty = 0; ty < 4; ++ty)
@@ -140,7 +146,7 @@ void decode_compressed(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 
                         const u32 x = bx * 4 + tx, y = by * 4 + ty;
                         if (x >= width || y >= height) continue;
                         const u32 i = (w[1] >> (2 * (ty * 4 + tx))) & 3;
-                        out[y * width + x] = 0xff000000u | (ys[i] << 8) | xs[i];
+                        out[y * width + x] = pack(xs[i], ys[i], 0, top);
                     }
                 continue;
             }
@@ -148,43 +154,54 @@ void decode_compressed(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 
             if (format == TF_DXN || format == TF_DXT3A || format == TF_DXT5A) {
                 u32 red[8]{}, green[8]{};
                 u64 red_bits = 0, green_bits = 0;
-                if (format != TF_DXT3A) alpha_block(w[0], w[1], red, red_bits);
-                if (format == TF_DXN) alpha_block(w[2], w[3], green, green_bits);
+                if (format != TF_DXT3A) alpha_block(w[0], w[1], top, red, red_bits);
+                if (format == TF_DXN) alpha_block(w[2], w[3], top, green, green_bits);
                 for (u32 ty = 0; ty < 4; ++ty)
                     for (u32 tx = 0; tx < 4; ++tx) {
                         const u32 x = bx * 4 + tx, y = by * 4 + ty;
                         if (x >= width || y >= height) continue;
                         const u32 t = ty * 4 + tx;
-                        const u32 r = format == TF_DXT3A ? ((t < 8 ? w[0] >> (4 * t) : w[1] >> (4 * (t - 8))) & 15) * 17
+                        const u32 r = format == TF_DXT3A ? ((t < 8 ? w[0] >> (4 * t) : w[1] >> (4 * (t - 8))) & 15) * (top / 15)
                                                          : red[(red_bits >> (3 * t)) & 7];
                         const u32 g = format == TF_DXN ? green[(green_bits >> (3 * t)) & 7] : 0;
-                        out[y * width + x] = 0xff000000u | (g << 8) | r;
+                        out[y * width + x] = pack(r, g, 0, top);
                     }
                 continue;
             }
             // The colour block is the last 8 bytes; DXT2/3's alpha (4 bits a texel) or DXT4/5's
             // (two endpoints and 3-bit indices) the first 8.
             const u32 cw0 = format == TF_DXT1 ? w[0] : w[2], cw1 = format == TF_DXT1 ? w[1] : w[3];
-            u32 colours[4];
-            colour_block(cw0, format != TF_DXT1, colours);
+            u32 colours[4][4];
+            colour_block(cw0, format != TF_DXT1, top, colours);
             u32 alphas[8]{};
             u64 alpha_bits = 0;
-            if (format == TF_DXT4_5) alpha_block(w[0], w[1], alphas, alpha_bits);
+            if (format == TF_DXT4_5) alpha_block(w[0], w[1], top, alphas, alpha_bits);
             for (u32 ty = 0; ty < 4; ++ty)
                 for (u32 tx = 0; tx < 4; ++tx) {
                     const u32 x = bx * 4 + tx, y = by * 4 + ty;
                     if (x >= width || y >= height) continue;
                     const u32 t = ty * 4 + tx;
-                    u32 texel = colours[(cw1 >> (2 * t)) & 3];
-                    if (format == TF_DXT2_3) {
-                        const u32 nibble = (t < 8 ? w[0] >> (4 * t) : w[1] >> (4 * (t - 8))) & 15;
-                        texel = (texel & 0xffffffu) | ((nibble * 17) << 24);
-                    } else if (format == TF_DXT4_5) {
-                        texel = (texel & 0xffffffu) | (alphas[(alpha_bits >> (3 * t)) & 7] << 24);
-                    }
-                    out[y * width + x] = texel;
+                    const u32 *c = colours[(cw1 >> (2 * t)) & 3];
+                    u32 alpha = c[3];
+                    if (format == TF_DXT2_3) alpha = ((t < 8 ? w[0] >> (4 * t) : w[1] >> (4 * (t - 8))) & 15) * (top / 15);
+                    else if (format == TF_DXT4_5) alpha = alphas[(alpha_bits >> (3 * t)) & 7];
+                    out[y * width + x] = pack(c[0], c[1], c[2], alpha);
                 }
         }
+}
+
+void decode_compressed(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 width, u32 height, u32 endian, bool tiled,
+                       u32 *out) {
+    report_unmodelled("xbox360 Xenos GPU",
+                      "DXT colours and alphas between the endpoints rounded to nearest (the S3TC formulas); Xenos's own rounding is not sourced");
+    decode_blocks<u32>(as16_base(format), bytes, size, pitch, width, height, endian, tiled, out);
+}
+
+void decode_compressed16(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 width, u32 height, u32 endian, bool tiled,
+                         u64 *out) {
+    report_unmodelled("xbox360 Xenos GPU", "\"as 16:16:16:16\" DXT: the palette's steps rounded to nearest at 16 bits (inferred: the "
+                                           "chip filters these at 16 bits; its palette's precision is not sourced)");
+    decode_blocks<u64>(as16_base(format), bytes, size, pitch, width, height, endian, tiled, out);
 }
 
 } // namespace XBOX360::XENOS

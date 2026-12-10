@@ -12,6 +12,7 @@
 namespace XBOX360::XENOS {
 
 // Texture formats (Xenia's TextureFormat numbering).
+constexpr u32 TF_8_8_8_8_AS_16_16_16_16 = 0x32, TF_DXT1_AS_16_16_16_16 = 0x33, TF_DXT2_3_AS_16_16_16_16 = 0x34, TF_DXT4_5_AS_16_16_16_16 = 0x35;
 constexpr u32 TF_10_11_11 = 16, TF_11_11_10 = 17, TF_10_11_11_AS_16_16_16_16 = 55, TF_11_11_10_AS_16_16_16_16 = 56;
 constexpr u32 TF_8 = 2, TF_1_5_5_5 = 3, TF_5_6_5 = 4, TF_6_5_5 = 5, TF_4_4_4_4 = 15, TF_8_8_8_8 = 6, TF_8_8 = 10, TF_2_10_10_10 = 7, TF_DXT1 = 0x12, TF_DXT2_3 = 0x13, TF_DXT4_5 = 0x14, TF_24_8 = 22, TF_24_8_FLOAT = 23,
               TF_16 = 24, TF_16_16 = 25, TF_16_16_16_16 = 26, TF_16_EXPAND = 27, TF_16_16_EXPAND = 28, TF_16_16_16_16_EXPAND = 29, TF_16_FLOAT = 30, TF_16_16_FLOAT = 31, TF_16_16_16_16_FLOAT = 32, TF_32_FLOAT = 36, TF_32_32_FLOAT = 37, TF_32_32_32_32_FLOAT = 38,
@@ -92,16 +93,28 @@ constexpr u32 TF_8 = 2, TF_1_5_5_5 = 3, TF_5_6_5 = 4, TF_6_5_5 = 5, TF_4_4_4_4 =
            : texture_packed_2_10_10_10(format)            ? 5
            : format == TF_10_11_11 || format == TF_10_11_11_AS_16_16_16_16 ? 6
            : texture_packed_11(format)                    ? 7
+           : format == TF_8_8_8_8_AS_16_16_16_16          ? 8
                                                           : -1;
 }
 
-// The block-compressed formats: DXT1, DXT2/3, DXT4/5; DXN (two DXT5 alpha blocks: red, then green,
-// as BC5); DXT3A (4-bit values) and DXT5A (a DXT5 alpha block, as BC4), one channel each.
+// The "as 16:16:16:16" formats (Xenia's TextureFormat 0x32-0x35): 8:8:8:8, DXT1, DXT2/3 and DXT4/5
+// laid out as those, filtered at 16 bits a component. The renderer decodes them to 16-bit unsigned
+// normalised texels (8:8:8:8's bytes exactly, the DXT palettes computed at 16 bits) and filters
+// those. Their base formats' layout:
+[[nodiscard]] constexpr bool texture_as16(u32 format) { return format >= TF_8_8_8_8_AS_16_16_16_16 && format <= TF_DXT4_5_AS_16_16_16_16; }
+[[nodiscard]] constexpr u32 as16_base(u32 format) {
+    return format == TF_8_8_8_8_AS_16_16_16_16 ? TF_8_8_8_8 : texture_as16(format) ? TF_DXT1 + (format - TF_DXT1_AS_16_16_16_16) : format;
+}
+// The block-compressed formats: DXT1, DXT2/3, DXT4/5 (and each "as 16:16:16:16"); DXN (two DXT5 alpha
+// blocks: red, then green, as BC5); DXT3A (4-bit values) and DXT5A (a DXT5 alpha block, as BC4), one
+// channel each.
 [[nodiscard]] constexpr bool texture_compressed(u32 format) {
+    format = as16_base(format);
     return (format >= TF_DXT1 && format <= TF_DXT4_5) || format == TF_DXN || format == TF_DXT3A || format == TF_DXT5A || format == TF_CTX1;
 }
 // A compressed format's block size, log2 bytes.
 [[nodiscard]] constexpr u32 block_bytes_log2(u32 format) {
+    format = as16_base(format);
     return format == TF_DXT1 || format == TF_DXT3A || format == TF_DXT5A || format == TF_CTX1 ? 3 : 4;
 }
 
@@ -115,6 +128,10 @@ u32 compressed_bytes(u32 format, u32 pitch, u32 height, bool tiled);
 // same texels.
 void decode_compressed(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 width, u32 height, u32 endian, bool tiled,
                        u32 *out);
+// The same at 16 bits a component (RGBA16, red in the low half): the endpoints widened exactly and
+// the palette's steps computed at 16 bits ("as 16:16:16:16" DXT).
+void decode_compressed16(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 width, u32 height, u32 endian, bool tiled,
+                         u64 *out);
 
 // The bytes one 2D surface of the base level spans (a 2D texture, or one face of a cube map), for
 // the formats the draws take (8, 8:8:8:8, 32-bit float, DXT).

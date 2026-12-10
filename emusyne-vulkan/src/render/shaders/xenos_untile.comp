@@ -69,6 +69,21 @@ void main() {
                        << p.texel_log2;
     const uint at = p.offset + face * p.stride + texel;
     const uint out_index = (face * p.height + y) * p.width + x;
+    if (p.kind == 8u || p.kind == 9u) {
+        // "8:8:8:8 as 16:16:16:16": each byte widened to 16 bits, unsigned normalised (8, times 257) or
+        // as a half (9, where the device cannot filter the former); two words a texel.
+        const uint w = word_at(at);
+        const vec4 c = vec4(w & 255u, (w >> 8) & 255u, (w >> 16) & 255u, w >> 24);
+        if (p.kind == 8u) {
+            const uvec4 u = uvec4(c) * 257u;
+            texels[out_index * 2u] = u.x | u.y << 16;
+            texels[out_index * 2u + 1u] = u.z | u.w << 16;
+        } else {
+            texels[out_index * 2u] = packHalf2x16(c.xy / 255.0);
+            texels[out_index * 2u + 1u] = packHalf2x16(c.zw / 255.0);
+        }
+        return;
+    }
     if (p.kind == 0u || p.kind == 1u || p.kind == 2u) {
         const uint w = word_at(at);
         texels[out_index] = p.kind == 0u ? w

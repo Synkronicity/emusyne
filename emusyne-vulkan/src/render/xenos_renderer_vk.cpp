@@ -1906,6 +1906,17 @@ bool xenos_renderer::float_filterable() {
     return float_filter == 1;
 }
 
+VkFormat xenos_renderer::as16_format() {
+    if (as16_filter < 0) {
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(vk->phys, VK_FORMAT_R16G16B16A16_UNORM, &fp);
+        as16_filter = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ? 1 : 0;
+        if (!as16_filter)
+            report_unmodelled("xenos renderer", "\"as 16:16:16:16\" textures as 16-bit float: the device cannot filter 16-bit unsigned normalised");
+    }
+    return as16_filter ? VK_FORMAT_R16G16B16A16_UNORM : VK_FORMAT_R16G16B16A16_SFLOAT;
+}
+
 VkSampler xenos_renderer::sampler(const u32 *fetch, bool nearest_only) {
     // Clamps (dword 0, bits 10-12 x, 13-15 y) and filters (dword 3, bits 19-20 magnification,
     // 21-22 minification): the capture refused the rest. `nearest_only`: a format the device
@@ -3196,7 +3207,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 const int kind = X::texture_gpu_kind(tf);
                 const bool float_vector = X::texture_float_vector(tf), normalised16 = X::texture_normalised16(tf),
                            packed10 = X::texture_packed_word(tf);
-                const VkFormat host = tf == X::TF_16 ? VK_FORMAT_R32_SFLOAT : tf == X::TF_16_16 ? VK_FORMAT_R32G32_SFLOAT
+                const VkFormat host = X::texture_as16(tf) ? as16_format() : tf == X::TF_16 ? VK_FORMAT_R32_SFLOAT : tf == X::TF_16_16 ? VK_FORMAT_R32G32_SFLOAT
                                       : tf == X::TF_16_16_16_16 || packed10 ? VK_FORMAT_R32G32B32A32_SFLOAT
                                       : X::texture_half_single(tf)     ? VK_FORMAT_R32_SFLOAT
                                       : tf == X::TF_16_16_FLOAT || tf == X::TF_16_16_EXPAND ? VK_FORMAT_R16G16_SFLOAT
@@ -3205,7 +3216,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                                       : tf == X::TF_32_32_32_32_FLOAT  ? VK_FORMAT_R32G32B32A32_SFLOAT
                                       : X::texture_float_texels(tf)    ? VK_FORMAT_R32_SFLOAT
                                                                        : TARGET_FORMAT;
-                const size_t texel_bytes = X::texture_half_single(tf) ? 4 : float_vector ? size_t{1} << texel_log2 : normalised16 ? size_t{2} << texel_log2 : packed10 ? 16 : 4;
+                const size_t texel_bytes = X::texture_as16(tf) ? 8 : X::texture_half_single(tf) ? 4 : float_vector ? size_t{1} << texel_log2 : normalised16 ? size_t{2} << texel_log2 : packed10 ? 16 : 4;
                 if (kind < 0) {
                     report_unmodelled("xenos renderer", "a texture read from a resolve's GPU copy in a format not decoded there: black", tf);
                     continue;
@@ -3258,7 +3269,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                     d.base = home_base;
                     d.written = home->written;
                     d.rows = rows;
-                    d.push = {0u, width, height, pitch, faces, stride, tiled ? 1u : 0u, (f[1] >> 6) & 3, static_cast<u32>(kind), texel_log2, (f[0] & ~3u) | (f[3] & 1),
+                    d.push = {0u, width, height, pitch, faces, stride, tiled ? 1u : 0u, (f[1] >> 6) & 3, static_cast<u32>(kind == 8 && host != VK_FORMAT_R16G16B16A16_UNORM ? 9 : kind), texel_log2, (f[0] & ~3u) | (f[3] & 1),
                               home->size, std::ldexp(1.0f, static_cast<i32>(f[3] << 13) >> 26), 0, 0, 0};
                     bound.images[used] = {sampler(f, !filterable(host)), d.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                     bound.binding[slot] = used++;
@@ -3269,7 +3280,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 d.written = home->written;
                 d.rows = rows;
                 d.push = {overlay ? 0u : address - home_base, width, height, pitch, faces, stride, tiled ? 1u : 0u, (f[1] >> 6) & 3,
-                          static_cast<u32>(kind), texel_log2, (f[0] & ~3u) | (f[3] & 1), home->size, std::ldexp(1.0f, static_cast<i32>(f[3] << 13) >> 26), 0, 0, 0};
+                          static_cast<u32>(kind == 8 && host != VK_FORMAT_R16G16B16A16_UNORM ? 9 : kind), texel_log2, (f[0] & ~3u) | (f[3] & 1), home->size, std::ldexp(1.0f, static_cast<i32>(f[3] << 13) >> 26), 0, 0, 0};
                 if (!overlay) decoded[key] = {d.img.view, host};
                 bound.images[used] = {sampler(f, !filterable(host)), d.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                 bound.binding[slot] = used++;
@@ -3335,7 +3346,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             const u32 tf = f[1] & 0x3f, texel_log2 = X::texel_bytes_log2(tf);
             const bool float_vector = X::texture_float_vector(tf), normalised16 = X::texture_normalised16(tf),
                        packed10 = X::texture_packed_word(tf);
-            const VkFormat host = tf == X::TF_16 ? VK_FORMAT_R32_SFLOAT : tf == X::TF_16_16 ? VK_FORMAT_R32G32_SFLOAT
+            const VkFormat host = X::texture_as16(tf) ? as16_format() : tf == X::TF_16 ? VK_FORMAT_R32_SFLOAT : tf == X::TF_16_16 ? VK_FORMAT_R32G32_SFLOAT
                                   : tf == X::TF_16_16_16_16 || packed10 ? VK_FORMAT_R32G32B32A32_SFLOAT
                                   : X::texture_half_single(tf)     ? VK_FORMAT_R32_SFLOAT
                                   : tf == X::TF_16_16_FLOAT || tf == X::TF_16_16_EXPAND ? VK_FORMAT_R16G16_SFLOAT
@@ -3346,7 +3357,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                                                                    : TARGET_FORMAT;
             // The host's texel: the source's own size, a 16-bit normalised one's floats twice it,
             // 2:10:10:10's four floats.
-            const size_t texel_bytes = X::texture_half_single(tf) ? 4 : float_vector ? size_t{1} << texel_log2 : normalised16 ? size_t{2} << texel_log2 : packed10 ? 16 : 4;
+            const size_t texel_bytes = X::texture_as16(tf) ? 8 : X::texture_half_single(tf) ? 4 : float_vector ? size_t{1} << texel_log2 : normalised16 ? size_t{2} << texel_log2 : packed10 ? 16 : 4;
             // Decoded before where the same bytes had the same layout: the cached image.
             const u64 layout_words[3] = {u64{f[1] & 0xff} | u64{pitch} << 8 | u64{tiled} << 40 | u64{faces} << 41,
                                          u64{width} << 32 | height, stride | X::texture_decode_bits(f) << 32};
@@ -3402,7 +3413,33 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             // and size in texels.
             const auto decode_surface = [&](const u8 *data, size_t size, u32 pitch, u32 width, u32 height, u8 *dst) {
             auto *out = reinterpret_cast<u32 *>(dst);
-            if (X::texture_compressed(f[1] & 0x3f)) {
+            if (X::texture_as16(tf)) {
+                // "As 16:16:16:16": 16 bits a component (RGBA16, red in the low half), filtered at that:
+                // 8:8:8:8's bytes widened exactly (times 257), DXT's palettes computed at 16 bits; as
+                // halves where the device cannot filter 16-bit unsigned normalised.
+                auto *texels = reinterpret_cast<u64 *>(dst);
+                if (tf == X::TF_8_8_8_8_AS_16_16_16_16) {
+                    for (u32 y = 0; y < height; ++y)
+                        for (u32 x = 0; x < width; ++x) {
+                            const size_t at = 4 * (tiled ? X::tiled_offset_2d(x, y, pitch, 2) : size_t{y} * pitch + x);
+                            u32 word = 0;
+                            if (at + 4 <= size) std::memcpy(&word, data + at, 4);
+                            word = gpu_swap(word, endian);
+                            u64 v = 0;
+                            for (u32 k = 0; k < 4; ++k) v |= u64{((word >> (8 * k)) & 0xff) * 257} << (16 * k);
+                            texels[size_t{y} * width + x] = v;
+                        }
+                } else {
+                    X::decode_compressed16(tf, data, size, pitch, width, height, endian, tiled, texels);
+                }
+                if (host != VK_FORMAT_R16G16B16A16_UNORM)
+                    for (size_t i = 0; i < size_t{width} * height; ++i) {
+                        u64 h = 0;
+                        for (u32 k = 0; k < 4; ++k)
+                            h |= u64{float_to_half(static_cast<float>((texels[i] >> (16 * k)) & 0xffff) / 65535.0f)} << (16 * k);
+                        texels[i] = h;
+                    }
+            } else if (X::texture_compressed(f[1] & 0x3f)) {
                 // DXT: its blocks decoded to RGBA8 here (xenos_texture.h).
                 X::decode_compressed(f[1] & 0x3f, data, size, pitch, width, height, endian, tiled, out);
             } else if (tf == X::TF_16) {
