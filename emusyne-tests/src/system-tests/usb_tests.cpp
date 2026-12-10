@@ -548,26 +548,30 @@ void communicator() {
     h.alloc(4096);
     const u32 in_buffer = (h.alloc(8192) + 4095) & ~4095u;
     std::vector<f32> spoken(64, 0.5f);
+    const auto sample = [&](u32 n) { return i16(h.ram[in_buffer + 2 * n] | h.ram[in_buffer + 2 * n + 1] << 8); };
     voice.mic.push(spoken.data(), 24);
     voice.frame_boundary(false);
     u32 td = iso(5, true, in_buffer);
     h.frames(2);
     require((h.r32(td) >> 28) == 0, "the microphone's TD retires after its two packets");
     require((h.r32(td + 16) & 0xffff) == 32 && (h.r32(td + 16) >> 16) == 32, "each packet: no error, 32 bytes");
-    const i16 first = i16(h.ram[in_buffer] | h.ram[in_buffer + 1] << 8);
-    const i16 last = i16(h.ram[in_buffer + 62] | h.ram[in_buffer + 63] << 8);
-    require(first > 16000 && first < 16500, "host samples reach the packet as 16-bit PCM");
-    require(last == 0, "past what the host delivered the packet is silence");
-    // Fixed timing: samples the host delivers mid-frame wait for the next frame's start.
-    voice.frame_boundary(true);
-    voice.mic.push(spoken.data(), 32);
+    require(sample(0) == 0 && sample(31) == 0, "silence until a 2 ms cushion waits past a packet's samples");
+    voice.mic.push(spoken.data(), 24);
     td = iso(5, true, in_buffer);
     h.frames(2);
-    require(h.ram[in_buffer] == 0 && h.ram[in_buffer + 1] == 0, "a frame uses what was there at its start");
+    require(sample(0) > 0 && sample(0) < 2000 && sample(15) > 15000, "then host samples come, faded in over 1 ms");
+    require(sample(16) > 16000 && sample(16) < 16500 && sample(31) == sample(16), "as 16-bit PCM");
+    // Fixed timing: samples the host delivers mid-frame wait for the next frame's start; past what was there the
+    // microphone runs dry, and comes back faded in once a larger cushion waits.
+    voice.frame_boundary(true);
+    voice.mic.push(spoken.data(), 64);
+    td = iso(5, true, in_buffer);
+    h.frames(2);
+    require(sample(0) > 16000 && sample(16) == 0 && sample(31) == 0, "a frame uses what was there at its start");
     voice.frame_boundary(true);
     td = iso(5, true, in_buffer);
     h.frames(2);
-    require(i16(h.ram[in_buffer] | h.ram[in_buffer + 1] << 8) > 16000, "the next frame has them");
+    require(sample(0) < 2000 && sample(16) > 16000, "the next frame has them");
     // The earpiece: an OUT TD's samples reach the host at the next frame's start (fixed timing).
     for (u32 n = 0; n < 32; ++n) { h.ram[in_buffer + 2 * n] = 0; h.ram[in_buffer + 2 * n + 1] = 0x40; }
     td = iso(4, false, in_buffer);
@@ -689,13 +693,35 @@ void karaoke_microphone() {
     };
     h.alloc(4096);
     const u32 buffer = (h.alloc(8192) + 4095) & ~4095u;
-    std::vector<f32> sung(96, 0.25f);
-    mic.mic.push(sung.data(), 96);
+    std::vector<f32> sung(160, 0.25f);
+    mic.mic.push(sung.data(), 160);
     mic.frame_boundary(false);
     u32 td = iso(buffer, 96);
     h.frames(1);
     require((h.r32(td) >> 28) == 0 && (h.r32(td + 16) & 0x7ff) == 96, "a 1 ms packet of 48 samples");
-    require(i16(h.ram[buffer] | h.ram[buffer + 1] << 8) > 8000, "the host's samples, as 16-bit PCM");
+    require(i16(h.ram[buffer] | h.ram[buffer + 1] << 8) < 1000 && i16(h.ram[buffer + 94] | h.ram[buffer + 95] << 8) > 7500,
+            "the host's samples, as 16-bit PCM, faded in");
+    // A packet that crosses from BP0's page into BE's, a page below it (Karaoke Revolution's 7680-byte ring does,
+    // once a lap): its 48 bytes at BP0's page's end, the rest from the start of BE's page.
+    {
+        const u32 base = (h.alloc(0x5000) + 0xfff) & ~0xfffu, high = base + 0x2000;
+        const u32 dummy = h.alloc(32), at = (h.alloc(64) + 31) & ~31u;
+        h.w32(at, (not_accessed << 28) | (0u << 24) | ((h.hc.frame_number + 1) & 0xffff));
+        h.w32(at + 4, high);
+        h.w32(at + 8, dummy);
+        h.w32(at + 12, base + 0x2f);
+        h.w32(at + 16, 0xe000u | 0xfd0);
+        const u32 list = h.ed(6, 1, 96, at, dummy);
+        h.w32(list, h.r32(list) | (1u << 15) | (2u << 11));
+        for (u32 n = 0; n < 32; ++n) h.w32(hcca + n * 4, list);
+        h.frames(1);
+        const auto sample_at = [&](u32 a) { return i16(h.ram[a] | h.ram[a + 1] << 8); };
+        require((h.r32(at + 16) & 0xffff) == 96, "the crossing packet: no error, 96 bytes");
+        require(sample_at(high + 0xfd0) > 7500 && sample_at(high + 0xffe) > 7500 && sample_at(base) > 7500 &&
+                    sample_at(base + 0x2e) > 7500, "its samples on both sides of the crossing");
+        require(sample_at(high + 0xfce) == 0 && sample_at(base + 0x30) == 0 && sample_at(high + 0x1000) == 0,
+                "and nothing outside them");
+    }
     td = iso(buffer, 16);
     h.frames(1);
     require((h.r32(td + 16) & 0x7ff) == 16 && mic.rate() == 8000, "a 16-byte packet: the title opened it at 8 kHz");

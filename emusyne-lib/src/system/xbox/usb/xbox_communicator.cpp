@@ -47,6 +47,14 @@ constexpr auto karaoke_maker = usb_string("Licensed 3PP Vendor");
 constexpr auto karaoke_product = usb_string("Karaoke Microphone Module");
 // Below this a sample counts as silence when the microphone catches up.
 constexpr f32 silence_level = 1.0f / 256.0f;
+// The jitter buffer's window of packets, over which the fewest samples left waiting are counted (long enough to
+// see every phase of the host's chunks and the machine's frames), and the most samples it drops or repeats one by
+// one in a window (one every other packet: 1% at 48 kHz, a sixth of a semitone).
+constexpr u32 window_packets_long = 256;
+constexpr i32 trim_most = 128;
+// Over a short window (two of the machine's frames: a frame's samples come over at once with fixed timing) the
+// floor shows a backlog too large to trim, which a skip takes away at once.
+constexpr u32 window_packets_short = 32;
 }
 
 communicator::communicator(u32 instance, variant k) : kind(k) {
@@ -56,8 +64,7 @@ communicator::communicator(u32 instance, variant k) : kind(k) {
     voice.id = instance;
     voice.voice.mic = &mic;
     voice.voice.headset = kind == variant::karaoke ? nullptr : &headset;
-    rate_hz = kind == variant::karaoke ? 48000 : 16000;
-    voice.voice.sample_rate = rate_hz;
+    set_rate_hz(kind == variant::karaoke ? 48000 : 16000);
     std::snprintf(voice.voice.label, sizeof voice.voice.label, kind == variant::karaoke ? "Xbox Karaoke Microphone" :
                                                                                          "Xbox Communicator");
 }
@@ -80,7 +87,18 @@ void communicator::set_rate_hz(u32 hz) {
     backlog.clear();
     earpiece.clear();
     mic.clear();
-    host_chunk = 0;
+    restart_flow();
+    cushion = hz / 500; // 2 ms to start with
+    calm_windows = 0;
+    since_growth = window_packets_long;
+}
+
+// Silence goes out again until the cushion waits.
+void communicator::restart_flow() {
+    flowing = false;
+    trim = 0;
+    window_packets = 0;
+    floor_seen = floor_short = ~0u;
 }
 
 void communicator::bus_reset() {
@@ -142,50 +160,160 @@ bool communicator::request(const ::USB::setup_packet &s, std::span<const u8>, st
 
 void communicator::take_from_host() {
     const u32 waiting = mic.available();
-    host_chunk = std::max(waiting, host_chunk - (host_chunk >> 8));
     if (!waiting) return;
     const size_t at = backlog.size();
     backlog.resize(at + waiting);
     backlog.resize(at + mic.pop(backlog.data() + at, waiting));
 }
 
-// More microphone samples waiting than `keep`: silent stretches longer than 1 ms shrink to 1 ms first, the oldest
-// first; then, if `drop_voiced`, the oldest samples go until `keep` are left.
-void communicator::catch_up(u32 keep, bool drop_voiced) {
-    if (backlog.size() <= keep) return;
-    size_t excess = backlog.size() - keep;
+// Up to `excess` samples of silence go: silent stretches longer than 1 ms shrink toward 1 ms, the oldest first.
+void communicator::drop_silence(size_t excess) {
     const size_t run_limit = std::max<u32>(1, rate() / 1000);
-    std::vector<f32> kept;
-    kept.reserve(backlog.size());
-    size_t run = 0;
-    for (const f32 sample : backlog) {
+    size_t run = 0, kept = 0;
+    for (size_t n = 0; n < backlog.size(); ++n) {
+        const f32 sample = backlog[n];
         run = std::fabs(sample) < silence_level ? run + 1 : 0;
         if (run > run_limit && excess) { --excess; continue; }
-        kept.push_back(sample);
+        backlog[kept++] = sample;
     }
-    backlog.swap(kept);
-    if (drop_voiced && backlog.size() > keep) backlog.erase(backlog.begin(), backlog.end() - keep);
+    backlog.resize(kept);
 }
 
-// The frame's start. Fixed timing: the microphone's samples since the last frame come over from the host, then
-// a backlog over two frames' worth drops silence to catch up (voiced samples go only past a quarter second); the
-// earpiece's frame goes to the host. Host timing takes samples packet by packet instead.
+// Up to `excess` of the oldest samples waiting go, sound or not: the stretch skipped ends where what follows best
+// continues what came before (within 10 ms of `excess`: a voice's pitch period), the two crossfaded over 2 ms.
+void communicator::skip_voiced(size_t excess) {
+    const size_t fade = std::max<u32>(1, rate() / 500), span = std::max<u32>(1, rate() / 100);
+    if (backlog.size() < fade + 1) return;
+    excess = std::min(excess, backlog.size() - fade);
+    if (!excess) return;
+    const f32 *a = backlog.data();
+    size_t skip = excess;
+    f32 best = -1.0f;
+    for (size_t d = excess > span ? excess - span : 1; d <= excess; ++d) {
+        f32 dot = 0.0f, energy = 1e-9f;
+        for (size_t k = 0; k < fade; ++k) {
+            dot += a[k] * a[d + k];
+            energy += a[d + k] * a[d + k];
+        }
+        if (const f32 score = dot / std::sqrt(energy); score > best) {
+            best = score;
+            skip = d;
+        }
+    }
+    for (size_t k = 0; k < fade; ++k) {
+        const f32 w = (static_cast<f32>(k) + 0.5f) / static_cast<f32>(fade);
+        backlog[skip + k] = backlog[k] * (1.0f - w) + backlog[skip + k] * w;
+    }
+    backlog.erase(backlog.begin(), backlog.begin() + static_cast<std::ptrdiff_t>(skip));
+}
+
+// The frame's start. Fixed timing: the microphone's samples since the last frame come over from the host (past a
+// quarter second waiting, a game that reads no packets or a machine far below speed, the oldest eighth of a second
+// is skipped), and the earpiece's frame goes to the host. Host timing takes samples packet by packet instead.
 void communicator::frame_boundary(bool by_frame) {
     frame_by_frame = by_frame;
     if (!by_frame) return;
     take_from_host();
-    const u32 two_frames = rate() / 30, cap = rate() / 4;
-    catch_up(two_frames, false);
-    if (backlog.size() > cap) catch_up(two_frames, true);
+    if (const size_t cap = rate() / 4; backlog.size() > cap) skip_voiced(backlog.size() - cap / 2);
     if (!earpiece.empty()) {
         headset.push(earpiece.data(), static_cast<u32>(earpiece.size()));
         earpiece.clear();
     }
 }
 
-// The microphone's packet for this frame: the frame's count of samples, 16-bit little-endian; silence where the
-// host has delivered none. Host timing keeps at most 3 ms waiting, or twice the host's chunk, dropping silence
-// first.
+// A packet's `samples` from the jitter buffer.
+void communicator::fill_packet(f32 *out, u32 samples) {
+    if (!samples) return; // a zero-length packet
+    since_growth += since_growth < window_packets_long;
+    if (!flowing) {
+        if (backlog.size() < samples + cushion) {
+            std::fill(out, out + samples, 0.0f);
+            return;
+        }
+        flowing = true;
+        fade_in_left = std::max<u32>(1, rate() / 1000);
+    }
+    // A sample dropped or repeated this packet, while the floor is off the cushion.
+    i32 step = (frame_count & 1) ? (trim > 0) - (trim < 0) : 0;
+    if ((step > 0 && backlog.size() < samples + 1u) || samples < 3) step = 0;
+    if (backlog.size() < samples) {
+        // Run dry: what waits fades out, then silence until the cushion waits again, a millisecond more of it (once
+        // a long window: a burst of them, the machine running ahead a while, is one).
+        const u32 have = static_cast<u32>(std::min<size_t>(backlog.size(), samples));
+        for (u32 k = 0; k < have; ++k) out[k] = backlog[k] * static_cast<f32>(have - k) / static_cast<f32>(have + 1);
+        std::fill(out + have, out + samples, 0.0f);
+        backlog.erase(backlog.begin(), backlog.begin() + have);
+        if (since_growth >= window_packets_long) {
+            cushion = std::min(cushion + rate() / 1000, rate() * 16 / 1000);
+            since_growth = 0;
+        }
+        calm_windows = 0;
+        restart_flow();
+        return;
+    }
+    // Where the sound changes least.
+    u32 at = samples;
+    if (step) {
+        f32 least = 3.0f;
+        for (u32 k = 1; k + 1 < samples; ++k)
+            if (const f32 change = std::fabs(backlog[k + 1] - backlog[k]); change < least) {
+                least = change;
+                at = k;
+            }
+    }
+    size_t from = 0;
+    for (u32 k = 0; k < samples; ++k) {
+        if (step > 0 && k == at) ++from;
+        out[k] = backlog[from];
+        if (step >= 0 || k != at) ++from;
+    }
+    trim -= step;
+    backlog.erase(backlog.begin(), backlog.begin() + static_cast<std::ptrdiff_t>(from));
+    const u32 fade = std::max<u32>(1, rate() / 1000);
+    for (u32 k = 0; k < samples && fade_in_left; ++k, --fade_in_left)
+        out[k] *= static_cast<f32>(fade - fade_in_left + 1) / static_cast<f32>(fade + 1);
+
+    // A window's floor steers the buffer to the cushion: a cushion that has not run dry for 16 long windows (4 s)
+    // shrinks by a quarter millisecond, to 1 ms.
+    floor_seen = std::min<u32>(floor_seen, static_cast<u32>(backlog.size()));
+    floor_short = std::min<u32>(floor_short, static_cast<u32>(backlog.size()));
+    if (++window_packets % window_packets_short == 0) {
+        const u32 floor = floor_short;
+        floor_short = ~0u;
+        if (floor > cushion + rate() / 100) {
+            // Past 10 ms too many: silence goes first, then a stretch of sound; the long window starts again.
+            const size_t before = backlog.size();
+            drop_silence(floor - cushion);
+            if (const size_t excess = floor - cushion - (before - backlog.size()); excess > rate() / 1000)
+                skip_voiced(excess);
+            window_packets = 0;
+            floor_seen = ~0u;
+            trim = 0;
+            return;
+        }
+    }
+    if (window_packets < window_packets_long) return;
+    const u32 floor = floor_seen;
+    window_packets = 0;
+    floor_seen = ~0u;
+    if (++calm_windows >= 16 && cushion > rate() / 1000) {
+        cushion = std::max(rate() / 1000, cushion - std::max<u32>(1, rate() / 4000));
+        calm_windows = 0;
+    }
+    const u32 dead_band = std::max<u32>(1, rate() / 1000);
+    trim = 0;
+    if (floor > cushion + dead_band) {
+        // Too much waiting: silence goes first, else a sample at a time.
+        const size_t before = backlog.size();
+        drop_silence(floor - cushion);
+        trim = static_cast<i32>(std::min<size_t>(floor - cushion - (before - backlog.size()), trim_most));
+    } else if (floor + dead_band < cushion) {
+        trim = -std::min<i32>(static_cast<i32>(cushion - floor), trim_most);
+    }
+}
+
+// The microphone's packet for this frame: the frame's count of samples, 16-bit little-endian, from the jitter
+// buffer.
 ::USB::handshake communicator::data_in(u8 endpoint, std::span<u8> data, u32 &count) {
     if (endpoint != (kind == variant::karaoke ? 1 : 5)) return ::USB::handshake::stall;
     // The karaoke module follows the packets the host asks for: a size that is no frame of the rate it runs at
@@ -195,20 +323,16 @@ void communicator::frame_boundary(bool by_frame) {
         report_unmodelled("xbox-karaoke-mic", "rate taken from the host's packet size (Hz)", data.size() / 2 * 1000);
         set_rate_hz(static_cast<u32>(data.size() / 2 * 1000));
     }
-    const u32 samples = std::min<u32>(packet_samples(), static_cast<u32>(data.size() / 2));
-    if (!frame_by_frame) {
-        take_from_host();
-        catch_up(samples + std::max(rate() * 3 / 1000, 2 * host_chunk), true);
-    }
+    f32 packet[512];
+    const u32 samples = std::min<u32>({packet_samples(), static_cast<u32>(data.size() / 2), 512});
+    if (!frame_by_frame) take_from_host();
     std::atomic_ref<u32>(voice.voice.mic_reads).store(voice.voice.mic_reads + 1, std::memory_order_relaxed);
-    const u32 have = std::min<u32>(samples, static_cast<u32>(backlog.size()));
+    fill_packet(packet, samples);
     for (u32 n = 0; n < samples; ++n) {
-        const f32 sample = n < have ? std::clamp(backlog[n], -1.0f, 1.0f) : 0.0f;
-        const i16 value = static_cast<i16>(std::lrint(sample * 32767.0f));
+        const i16 value = static_cast<i16>(std::lrint(std::clamp(packet[n], -1.0f, 1.0f) * 32767.0f));
         data[2 * n] = static_cast<u8>(value);
         data[2 * n + 1] = static_cast<u8>(static_cast<u16>(value) >> 8);
     }
-    backlog.erase(backlog.begin(), backlog.begin() + have);
     count = samples * 2;
     return ::USB::handshake::ack;
 }
