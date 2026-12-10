@@ -21,6 +21,7 @@ layout(push_constant) uniform Push {
     uint avail_w, avail_h; // the window from the viewport's start
     uint pic_x, pic_y, pic_w, pic_h;
     float h_ratio, v_ratio; // 0: 1:1
+    uint format;            // 0 ARGB8888, 1 ARGB2101010 (D1GRPH_CONTROL bits 8-10)
 } p;
 
 layout(location = 0) out vec4 colour;
@@ -40,6 +41,14 @@ vec3 texel(int sx, int sy) {
     const uint at = p.base + tiled_offset_2d(p.x + x, p.y + y, p.pitch, 2u);
     if (at >= p.limit) return vec3(0.0);
     const uint v = words[at];
+    if (p.format == 1u) {
+        // ARGB2101010: each 10-bit channel through the table between its two 8-bit entries.
+        const uvec3 c = uvec3((v >> 20) & 1023u, (v >> 10) & 1023u, v & 1023u), i = c >> 2u, j = min(i + 1u, uvec3(255u));
+        const vec3 f = vec3(c & 3u) / 4.0;
+        const vec3 a = vec3(float((lut[i.x] >> 20) & 1023u), float((lut[i.y] >> 10) & 1023u), float(lut[i.z] & 1023u));
+        const vec3 b = vec3(float((lut[j.x] >> 20) & 1023u), float((lut[j.y] >> 10) & 1023u), float(lut[j.z] & 1023u));
+        return mix(a, b, f) / 1023.0;
+    }
     return vec3(float((lut[(v >> 16) & 255u] >> 20) & 1023u), float((lut[(v >> 8) & 255u] >> 10) & 1023u), float(lut[v & 255u] & 1023u)) / 1023.0;
 }
 

@@ -3494,6 +3494,17 @@ void core::scan_out() {
         report_unmodelled("xbox360 Xenos GPU", "the scan-out's surface depth (D1GRPH_CONTROL bits 0-1) not 32 bits: not drawn", s.control);
         return;
     }
+    // The surface's 32-bit format (D1GRPH_CONTROL bits 8-10; AVIVO's numbering, the Radeon register
+    // documentation's): 0 ARGB8888, 1 ARGB2101010 (Halo 3's front buffer, control 0x102). Its 10-bit
+    // channels through the 8-bit-indexed lookup table, between neighbouring entries by their low two
+    // bits (inferred). The others drawn as ARGB8888, reported.
+    const u32 scan_format = (s.control >> 8) & 7;
+    if (scan_format == 1)
+        report_unmodelled("xbox360 Xenos GPU", "an ARGB2101010 scan-out: each 10-bit channel through the lookup table between its "
+                                               "neighbouring 8-bit entries (inferred)");
+    else if (scan_format)
+        report_unmodelled("xbox360 Xenos GPU", "a scan-out surface format other than ARGB8888 and ARGB2101010 (D1GRPH_CONTROL bits 8-10): "
+                                               "drawn as ARGB8888", scan_format);
     report_unmodelled("xbox360 Xenos GPU",
                       "the scan-out: the primary surface (+0x6110) drawn at each frame's end, 32 bits a pixel, tiled (libxenon's layout), "
                       "through the viewport and the scaler (a tent filter, not its own coefficients), inside black borders (+0x6044-0x6050: "
@@ -3546,6 +3557,7 @@ void core::scan_out() {
         if (s.scaled && s.h_ratio && s.v_ratio) r.h_ratio = static_cast<float>(s.h_ratio / 16777216.0), r.v_ratio = static_cast<float>(s.v_ratio / 16777216.0);
         r.out_width = out_w, r.out_height = out_h;
         r.pic_x = pic_x, r.pic_y = pic_y, r.pic_w = pic_w, r.pic_h = pic_h;
+        r.format = scan_format == 1 ? 1u : 0u;
         xenos_gpu.lut_copy(r.lut);
         if (xenos_gpu.cp.renderer.present(xenos_gpu.cp.renderer.context, r)) {
             if (!frontend_shows_renderer_display.load(std::memory_order_relaxed))
@@ -3567,10 +3579,25 @@ void core::scan_out() {
     std::array<u8, 3 * GPU::core::LUT_ENTRIES> lut8{};
     for (u32 n = 0; n < GPU::core::LUT_ENTRIES; ++n)
         for (u32 c = 0; c < 3; ++c) lut8[3 * n + c] = static_cast<u8>((((lut[n] >> (20 - 10 * c)) & 1023) * 255 + 511) / 1023);
-    const auto pixel = [this, base, &s, &lut8](u32 x, u32 y) -> u32 {
+    // ARGB2101010: each 10-bit value between its two entries.
+    std::vector<u8> lut10;
+    if (scan_format == 1) {
+        lut10.resize(3 * 1024);
+        for (u32 v = 0; v < 1024; ++v)
+            for (u32 c = 0; c < 3; ++c) {
+                const u32 i = v >> 2, j = std::min<u32>(i + 1, GPU::core::LUT_ENTRIES - 1), f = v & 3;
+                const u32 a = (lut[i] >> (20 - 10 * c)) & 1023, b = (lut[j] >> (20 - 10 * c)) & 1023;
+                lut10[3 * v + c] = static_cast<u8>(((a * (4 - f) + b * f) * 255 + 2046) / 4092);
+            }
+    }
+    const auto pixel = [this, base, &s, &lut8, &lut10](u32 x, u32 y) -> u32 {
         const u64 at = base + 4ull * XENOS::tiled_offset_2d(s.x + x, s.y + y, s.pitch, 2);
         if (at + 4 > RAM_SIZE) return 0xff000000u;
         const u8 *p = ram + at;
+        if (!lut10.empty()) {
+            const u32 w = u32{p[0]} | u32{p[1]} << 8 | u32{p[2]} << 16 | u32{p[3]} << 24;
+            return 0xff000000u | u32{lut10[3 * ((w >> 20) & 1023)]} << 16 | u32{lut10[3 * ((w >> 10) & 1023) + 1]} << 8 | lut10[3 * (w & 1023) + 2];
+        }
         return 0xff000000u | u32{lut8[3 * p[2]]} << 16 | u32{lut8[3 * p[1] + 1]} << 8 | lut8[3 * p[0] + 2];
     };
     std::vector<std::function<void()>> jobs;

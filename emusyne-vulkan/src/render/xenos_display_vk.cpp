@@ -33,6 +33,7 @@ const u32 xenos_display_fs_spv[] = {
 struct display_push {
     u32 base, limit, pitch, x, y, view_x, view_y, avail_w, avail_h, pic_x, pic_y, pic_w, pic_h;
     float h_ratio, v_ratio;
+    u32 format; // present_request::format
 };
 
 void layout_barrier(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImageLayout to, VkAccessFlags src, VkAccessFlags dst,
@@ -380,6 +381,7 @@ bool xenos_renderer::present(const X::present_request &r, u32 slot_index, bool s
     push.pic_h = r.pic_h;
     push.h_ratio = r.h_ratio;
     push.v_ratio = r.v_ratio;
+    push.format = r.format;
     vkCmdPushConstants(cb, display_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
     vkCmdDraw(cb, 3, 1, 0, 0);
     vkCmdEndRenderPass(cb);

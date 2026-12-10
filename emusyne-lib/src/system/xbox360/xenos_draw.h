@@ -193,6 +193,9 @@ struct present_request {
     float h_ratio{}, v_ratio{}; // source pixels an output pixel along each axis; 0: 1:1
     u32 out_width{}, out_height{};           // the picture (the CRTC's active area)
     u32 pic_x{}, pic_y{}, pic_w{}, pic_h{};  // the part inside the borders
+    // The surface's 32-bit format (D1GRPH_CONTROL bits 8-10, AVIVO's): 0 ARGB8888, 1 ARGB2101010
+    // (Halo 3's: red bits 20-29, green 10-19, blue 0-9 of the little-endian word).
+    u32 format{};
     // The display's colour lookup table (xbox360_gpu.h core::lut): each pixel's 8-bit red, green and
     // blue looked up in it, before the scaler: 10-bit red in bits 20-29, green 10-19, blue 0-9. A
     // straight line unless the machine gives its own.
