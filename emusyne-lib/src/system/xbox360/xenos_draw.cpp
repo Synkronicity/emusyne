@@ -5,6 +5,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -526,6 +527,18 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             mip_count = mip_levels(format, width, height, tiled, (c[5] >> 11) & 1, (c[4] >> 6) & 0xf, levels);
             if (mip_count) mip_bytes = levels[mip_count - 1].offset + levels[mip_count - 1].bytes;
             if (mip_count && (u64{mip_address} + mip_bytes > ram_size || overlaps_pending(mip_address, mip_bytes))) mip_count = mip_bytes = 0;
+        }
+        // XBOX360_TEXTURE_LOG=1 (a debugging aid): each texture a draw binds, the first time its
+        // address, format and size are seen: what XBOX360_DEBUG_ONE_TEXTURE's addresses pick from.
+        static const bool texture_log = test_env("XBOX360_TEXTURE_LOG") != nullptr;
+        if (texture_log) {
+            static std::set<std::tuple<u32, u32, u32, u32>> seen;
+            if (seen.emplace(address, format, width, height).second)
+                std::fprintf(stderr, "[xenos draw] texture %08x format %02x %ux%u pitch %u%s dimension %u%s endian %u signs %02x swizzle %03x "
+                                     "exp %d filters %02x aniso %u mips %08x..%u (%u levels) in the %s shader's slot %u\n",
+                             address, format, width, height, pitch, tiled ? " tiled" : "", dimension, stacked ? " stacked" : "", c[1] & 3,
+                             (c[0] >> 2) & 0xff, (c[3] >> 1) & 0xfff, static_cast<i32>(c[3] << 13) >> 26, (c[3] >> 19) & 0x3f,
+                             (c[3] >> 25) & 7, mip_address, (c[4] >> 6) & 0xf, mip_count, s.pixel ? "pixel" : "vertex", slot);
         }
         if (texture_index *idx = held_textures) {
             // Its key, as the renderer's cache keys it (xenos_renderer::draw): its layout (format and

@@ -116,16 +116,17 @@ void decode_compressed(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 
             u32 w[4]{};
             if (at + block <= size) std::memcpy(w, bytes + at, block);
             for (u32 i = 0; i < block / 4; ++i) w[i] = swap_word(w[i], endian);
-            // CTX1 (a two-channel normal map's): its endpoints x0, y0, x1, y1 a byte each in the first
-            // word after the swap, 2-bit indices in the second (texel t at bits 2t), the palette
-            // the endpoints and the points a third and two thirds between them, always four (Xenia's
-            // notes on the layout, documentation only; not checked on a console). x red, y green,
+            // CTX1 (a two-channel normal map's): its two endpoints in the first word after the swap,
+            // each 16 bits with red in the high byte and green the low (endpoint 0 the low half),
+            // 2-bit indices in the second (texel t at bits 2t), the palette the endpoints and the
+            // points a third and two thirds between them, always four (Xenia's notes on the layout,
+            // from a game's use of it; documentation only, not checked on a console). Red, green,
             // blue 0, alpha 1, as the other two-channel formats.
             if (format == TF_CTX1) {
                 report_unmodelled("xbox360 Xenos GPU", "CTX1: its endpoints' byte order and the palette's rounding from Xenia's notes, "
                                                        "not checked on a console");
                 u32 xs[4], ys[4];
-                xs[0] = w[0] & 0xff, ys[0] = (w[0] >> 8) & 0xff, xs[1] = (w[0] >> 16) & 0xff, ys[1] = w[0] >> 24;
+                xs[0] = (w[0] >> 8) & 0xff, ys[0] = w[0] & 0xff, xs[1] = w[0] >> 24, ys[1] = (w[0] >> 16) & 0xff;
                 xs[2] = (2 * xs[0] + xs[1] + 1) / 3, ys[2] = (2 * ys[0] + ys[1] + 1) / 3;
                 xs[3] = (xs[0] + 2 * xs[1] + 1) / 3, ys[3] = (ys[0] + 2 * ys[1] + 1) / 3;
                 for (u32 ty = 0; ty < 4; ++ty)
