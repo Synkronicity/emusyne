@@ -399,6 +399,9 @@ struct parser {
         u32 from, to;
         bool condition;
         u8 slot; // the saved predicate its jump kept
+        // An else's (made by an unconditional jump out of a range): where the threads it skips went,
+        // that jump's target; ~0 for a jump on p0's own range (they go to its end).
+        u32 target = ~0u;
     };
     u32 saved_slots{};
     std::vector<skip> skips;
@@ -427,7 +430,7 @@ struct parser {
                 if (open) return refuse("a program end inside two jumps on the predicate", at, word);
                 open = &k;
             }
-        if (open) skips.push_back({open->to - 1, limit, !open->condition, open->slot});
+        if (open) skips.push_back({open->to - 1, limit, !open->condition, open->slot, limit});
         return true;
     }
 
@@ -552,17 +555,37 @@ struct parser {
                     // them: the steps there run where p0 is the condition (if, else, end on p0).
                     std::vector<skip> elses;
                     const bool on_p0 = !always && ((lo >> 14) & 1);
-                    for (const skip &k : skips) {
-                        if (k.from >= i || to <= k.to) continue;
-                        // A jump on p0 out of another's range (Tomb Raider's pixel shaders): a range of
-                        // its own past that one's end, its saved p0 neutral where that range's steps
-                        // do not run (below), so that what follows its end runs there.
-                        if (on_p0) continue;
-                        if (!always || ((lo >> 14) & 1) || !elses.empty())
-                            return refuse("a jump out of a jump on the predicate's range", i, lo);
+                    // The ranges it leaves. A jump on p0 out of another's range (Tomb Raider's pixel
+                    // shaders): a range of its own past that one's end, its saved p0 neutral where
+                    // that range's steps do not run (below), so that what follows its end runs there.
+                    // An else whose skipped threads went to this jump's own target: nothing of it
+                    // follows its end for them, so it asks nothing here.
+                    std::vector<const skip *> left;
+                    for (const skip &k : skips)
+                        if (k.from < i && to > k.to && !on_p0 && k.target != to) left.push_back(&k);
+                    if (!left.empty() && (!always || ((lo >> 14) & 1)))
+                        return refuse("a jump out of a jump on the predicate's range", i, lo);
+                    std::sort(left.begin(), left.end(), [](const skip *a, const skip *b) { return a->to < b->to; });
+                    if (!left.empty()) {
+                        // The innermost range's else: from its end to the next range's (several left
+                        // at once: Far Cry 3's, a jump threaded through an inner else's end to the
+                        // outer if's), or to the target. Past the next range's end, the steps run where
+                        // either range was skipped, which one saved predicate cannot say: only where
+                        // that range's own last instruction jumps to the same target (its else made
+                        // there) is nothing of the inner one's left to run.
+                        const skip &k = *left.front();
+                        u32 end = to;
+                        if (left.size() > 1) {
+                            end = left[1]->to;
+                            const u32 at = end - 1, q = (at / 2) * 3;
+                            const u32 at_lo = (at & 1) ? (w[q + 1] >> 16) | (w[q + 2] << 16) : w[q];
+                            const u32 at_hi = (at & 1) ? w[q + 2] >> 16 : w[q + 1] & 0xffff;
+                            if (end <= k.to || ((at_hi >> 12) & 0xf) != CF_COND_JMP || !((at_lo >> 13) & 1) || (at_lo & 0x1fff) != to)
+                                return refuse("a jump out of nested jumps on the predicate's ranges, the outer not ending in the same jump", i, lo);
+                        }
                         for (const auto &[at, r] : jumps)
-                            if (at > k.to && at < to) return refuse("a jump into a jump on the predicate's range", i, lo);
-                        elses.push_back({k.to - 1, to, !k.condition, k.slot});
+                            if (at > k.to && at < end) return refuse("a jump into a jump on the predicate's range", i, lo);
+                        elses.push_back({k.to - 1, end, !k.condition, k.slot, to});
                     }
                     skips.insert(skips.end(), elses.begin(), elses.end());
                     if (!always && ((lo >> 14) & 1)) {
