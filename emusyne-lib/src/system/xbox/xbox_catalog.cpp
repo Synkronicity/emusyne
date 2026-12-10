@@ -403,8 +403,8 @@ CT_OPTIONS(options,
                        "game, 1.67x for a 4:3 one), the least work and battery that fills the screen. Auto "
                        "(Quality): the smallest of 1x, 1.5x, 1.67x, 2x, 3x and 4x that covers the window, "
                        "which may draw more than it shows. Either goes a step lower while the GPU cannot keep "
-                       "up (on Linux and on Windows integrated GPUs it follows the window's size only, on an integrated "
-                       "GPU up to the step at or over 720 lines). A fixed "
+                       "up (on Linux it follows the window's size only); if its changes cause stutter it turns itself off for the "
+                       "game (on an integrated GPU at the step at or over 720 lines). A fixed "
                        "scale (up to 8x) stays put "
                        "however the GPU copes. Chosen while a game "
                        "runs, it is that game's.")),

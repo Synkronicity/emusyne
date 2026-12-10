@@ -2221,14 +2221,9 @@ void imgui_emusyne_app::follow_xbox_render_scale()
     const bool quality = chosen == XBOX::render_scale_auto_quality;
     const u32 fits = quality ? XBOX::scale_step_fitting(g_play_pixels_per_frame_pixel)
                              : XBOX::scale_sixth_fitting(g_play_pixels_per_frame_pixel);
-    // On Linux, and on an integrated GPU on Windows, Auto follows the window's size only: stepping with the GPU's load
-    // (xbox_auto_scale) misbehaved there.
+    // On Linux Auto follows the window's size only: stepping with the GPU's load (xbox_auto_scale) misbehaved there.
 #if defined(__linux__)
     constexpr bool auto_follows_load = false;
-#elif defined(_WIN32)
-    // EMUSYNE_AUTO_FOLLOWS_LOAD (testing): Auto steps with the load on an integrated GPU too.
-    static const bool forced_follow = test_env("EMUSYNE_AUTO_FOLLOWS_LOAD") != nullptr;
-    const bool auto_follows_load = forced_follow || !device || device->props.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
 #else
     constexpr bool auto_follows_load = true;
 #endif
@@ -2242,11 +2237,6 @@ void imgui_emusyne_app::follow_xbox_render_scale()
         xbox_auto_scale.reset();
         auto_mode = chosen;
         g_xbox_render_scale_shown = fits;
-        // A built-in (integrated) GPU goes no higher than the step at or over 720 lines: 1.5x for a 480-line game.
-        if (device && device->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU && g_play_frame_height >= 1.0f) {
-            const u32 to_720 = static_cast<u32>(std::ceil(720.0f * 6.0f / g_play_frame_height - 0.01f));
-            g_xbox_render_scale_shown = std::min(fits, XBOX::scale_step_covering(std::max<u32>(6, to_720)));
-        }
     } else {
         if (auto_mode != chosen) xbox_auto_scale.reset();
         auto_mode = chosen;
@@ -2296,11 +2286,17 @@ void imgui_emusyne_app::follow_xbox_render_scale()
             // EMUSYNE_SCALE_STALL_MS (testing): the stall that counts, 100 ms otherwise.
             static const f64 limit_ms = [] { const char *v = test_env("EMUSYNE_SCALE_STALL_MS"); return v ? std::atof(v) : 100.0; }();
             if (!fixed && auto_follows_load && !id.empty() && !resized && ms > limit_ms && ++stalls == 2) {
+                // The fixed step at or below Auto's; on a built-in (integrated) GPU the step at or over 720 lines
+                // (1.5x for a 480-line game).
+                u32 most = g_xbox_render_scale_shown;
+                if (device && device->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU && g_play_frame_height >= 1.0f)
+                    most = XBOX::scale_step_covering(std::max<u32>(6, static_cast<u32>(
+                        std::ceil(720.0f * 6.0f / g_play_frame_height - 0.01f))));
                 i32 option = 1;
                 u32 sixths = 6;
                 for (const i32 value : {1, 109, 110, 2, 3, 4, 5, 6, 7, 8}) {
                     const u32 step = XBOX::render_scale_option_sixths(value);
-                    if (step <= g_xbox_render_scale_shown && step >= sixths) {
+                    if (step <= most && step >= sixths) {
                         sixths = step;
                         option = value;
                     }
@@ -6375,7 +6371,7 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
                                       "Default: the Render scale every game takes (Settings).\n"
                                       "Auto (Performance): this window's own pixels, to the nearest sixth over them.\n"
                                       "Auto (Quality): the smallest of 1x, 1.5x, 1.67x, 2x, 3x and 4x that covers them.\n"
-                                      "Either goes a step lower while the GPU cannot keep up (on Linux and Windows integrated GPUs it follows the window's size only).\n"
+                                      "Either goes a step lower while the GPU cannot keep up (on Linux it follows the window's size only).\n"
                                       "1x-8x: fixed, however the GPU copes.");
             }
             if (!composite && fsys->can_hide_overscan()) {
