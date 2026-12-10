@@ -11,6 +11,7 @@
 #include "qcow2_host.h"
 #if EMUSYNE_HAS_CORE(xbox)
 #include "system/xbox/xbox_eeprom.h"
+#include "system/xbox/xbox_new_machine.h"
 #include "system/xbox/xbox_titles.h"
 #include "xiso_loader.h"
 #endif
@@ -781,6 +782,41 @@ bool nvram_with_eeprom([[maybe_unused]] const std::string &disk_path, [[maybe_un
     if (machine_nvram::stored(record.data()) >= eeprom.size()) std::copy(eeprom.begin(), eeprom.end(), machine_nvram::bytes(record.data()));
     else machine_nvram::store(record.data(), eeprom);
     return qcow2_host::save_file(path, record, error);
+#else
+    error = "this build has no Xbox";
+    return false;
+#endif
+}
+
+bool xemu_placeholder_on_disk([[maybe_unused]] const std::string &disk_path) {
+#if EMUSYNE_HAS_CORE(xbox)
+    bool in_use = false;
+    std::string note, error;
+    const std::unique_ptr<qcow2::image> image = qcow2_host::open_disk(disk_path, false, note, error, in_use);
+    if (!image) return false;
+    fatx::qcow2_io io(*image);
+    return XBOX::xemu_placeholder_dashboard(io);
+#else
+    return false;
+#endif
+}
+
+bool replace_xemu_placeholder_on_disk([[maybe_unused]] const std::string &disk_path, std::string &error) {
+#if EMUSYNE_HAS_CORE(xbox)
+    bool in_use = false;
+    std::string note;
+    const std::unique_ptr<qcow2::image> image = qcow2_host::open_disk(disk_path, true, note, error, in_use);
+    if (!image || !image->writable()) {
+        if (error.empty()) error = in_use ? "another program has it open" : note.empty() ? "it cannot be written" : note;
+        return false;
+    }
+    fatx::qcow2_io io(*image);
+    if (!XBOX::replace_xemu_placeholder_dashboard(io, std::time(nullptr), error)) return false;
+    if (!image->flush()) {
+        error = "the disk could not be written";
+        return false;
+    }
+    return true;
 #else
     error = "this build has no Xbox";
     return false;

@@ -94,6 +94,9 @@ struct save_key_check {
 bool check_save_keys(const std::string &disk_path, const console_eeprom &ours,
                      const std::function<bool(const std::string &, xbox_saves::key16 &, std::string &)> &title_key,
                      const std::vector<std::string> &xemu_folders, save_key_check &out, std::string &error);
+// The disk's C:\xboxdash.xbe is xemu's placeholder (XBOX::xemu_placeholder_dashboard); replacing it with the stand-in.
+bool xemu_placeholder_on_disk(const std::string &disk_path);
+bool replace_xemu_placeholder_on_disk(const std::string &disk_path, std::string &error);
 // The disk's NVRAM file with this EEPROM: its other bytes (the CMOS) kept when there is one.
 bool nvram_with_eeprom(const std::string &disk_path, const std::array<u8, 256> &eeprom, std::string &error);
 

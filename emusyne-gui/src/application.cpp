@@ -16794,6 +16794,31 @@ void imgui_emusyne_app::do_play()
                         return;
 #endif
                     }
+                    // xemu's placeholder dashboard only says no dashboard is installed: asked once per disk whether
+                    // the stand-in that starts the disc's game (and is the Xbox Live dashboard) takes its place.
+                    if (!settings.xemu_dashboard_answered(path) && xbox_save_files::xemu_placeholder_on_disk(path)) {
+                        show_app_notice("xemu's placeholder dashboard",
+                            "This hard disk's dashboard is xemu's placeholder, which only says that no dashboard is "
+                            "installed. Emusyne can put its own small dashboard in its place: it starts the game in "
+                            "the drive, and Xbox Live games' online menus go back to the game instead of failing.\n\n"
+                            "The placeholder is kept on the disk as C:\\xboxdash.xbe.xemu.",
+                            {"Replace", "Keep"}, [this, path](int answer) {
+                                settings.note_xemu_dashboard_answered(path);
+                                if (answer == 0) {
+                                    std::string why;
+                                    if (xbox_save_files::replace_xemu_placeholder_on_disk(path, why))
+                                        std::fprintf(stderr, "[xbox] xemu's placeholder dashboard replaced (kept as "
+                                                             "C:\\xboxdash.xbe.xemu): %s\n", path.c_str());
+                                    else
+                                        show_app_notice("xemu's placeholder dashboard",
+                                                        "The dashboard could not be replaced: " + why + ".");
+                                }
+                                if (!fsys) return;
+                                xbox_disk_override = path;
+                                do_play();
+                            });
+                        return;
+                    }
                     if (!fsys->bind_launch_resource(reference.id.value, path.c_str(), CAP_power_on, false, false)) {
                         const std::string detail =
                             fsys->media_refusal.empty() ? path : path + "\n\n" + fsys->media_refusal + ".";

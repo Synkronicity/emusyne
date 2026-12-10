@@ -28,4 +28,10 @@ bool new_disk(const disk_stamps &stamps, std::vector<disk_piece> &pieces, std::s
 // dashboard's fonts (Phantasy Star Online bug-checks). Such a disk gets new_disk's layout; any other C: is
 // left alone. `note` says what was done, empty when nothing was.
 bool refresh_stand_in_dashboard(fatx::block_io &io, std::time_t now, std::string &note);
+// xemu's placeholder dashboard (the xemu-hdd-image's C:\xboxdash.xbe, 172032 bytes): it only says that no
+// dashboard is installed. Whether C: holds it.
+bool xemu_placeholder_dashboard(fatx::block_io &io);
+// It kept as C:\xboxdash.xbe.xemu, and the stand-in dashboard written as new_disk writes it: C:\xboxdash.xbe, and
+// C:\XODASH\xonlinedash.xbe when the disk has none.
+bool replace_xemu_placeholder_dashboard(fatx::block_io &io, std::time_t now, std::string &error);
 }
