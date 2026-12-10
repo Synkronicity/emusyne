@@ -233,6 +233,7 @@ constexpr title_entry titles[] = {
     {0x54510021, {.widescreen = true}}, // MX Unleashed
     {0x545100ed, {.widescreen = true}}, // MX vs. ATV Unleashed
     {0x45410053, {.widescreen = true}}, // NASCAR 2005: Chase for the Cup
+    {0x4d570024, {.drive_timing = 2}}, // Narc
     {0x45410002, {.widescreen = true}}, // NASCAR Thunder 2002
     {0x53450013, {.widescreen = true}}, // NBA 2K3
     {0x5345001e, {.widescreen = true}}, // NBA 2K3
