@@ -461,7 +461,7 @@ void core::start_dsp_frame(u64 end, bool ep_frame) {
     watch_dsp_frame(ep_frame);
 #endif
     for (auto *dsp : {&apu.gp, &apu.ep}) {
-        if (dsp->reset_control != 3 || (dsp != &apu.gp && !ep_frame)) continue;
+        if (dsp->reset_control != 3 || !dsp->cpu.booted || (dsp != &apu.gp && !ep_frame)) continue;
         dsp->cpu.peripheral_status |= 2;
         dsp->cpu.frame_wait = false;
         dsp->census_second = static_cast<u32>(end / timing_hz);
@@ -626,7 +626,9 @@ void core::switch_dsps(u64 now) {
             auto &dsp = *dsps[n];
             if (dsp_held[n]) {
                 dsp.cpu.booted = true;
-                dsp.cpu.anchor_pending = true;
+                dsp.cpu.observed_ticks = now;
+                dsp.cpu.clock_remainder = 0;
+                dsp.cpu.anchor_pending = false;
                 dsp.budget_debt = 0;
             }
             dsp_held[n] = false;
