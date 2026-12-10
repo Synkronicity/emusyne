@@ -4759,8 +4759,9 @@ private:
     using wait_code = std::map<u32, decoded_region_instruction>;
     [[nodiscard]] bool follow_wait_instruction(const decoded_cell_build &cell, wait_path &path, u32 &taken, bool &forks);
     [[nodiscard]] const decoded_region_instruction *wait_instruction(u32 pc, wait_code &code);
-    [[nodiscard]] u32 wait_call_cost(u32 head, u32 closing, wait_code &code);
-    void note_wait_calls(decoded_region &region);
+    [[nodiscard]] u32 wait_call_cost(u32 head, u32 closing, wait_code &code, u32 *calls = nullptr,
+                                     const char **reason = nullptr);
+    void note_wait_calls(decoded_region &region, bool para);
     [[nodiscard]] decoded_region discover_cached_region(
         u32 start_eip, const region::snapshot &source, region::limits budget,
         const std::vector<u32> &excluded = {});

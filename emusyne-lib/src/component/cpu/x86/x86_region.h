@@ -4,16 +4,37 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <deque>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
+#include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 namespace X86::region {
+
+// Every wait a compiler finds, and every loop around a call the follower turns down, once per site, at compile time, on
+// stderr; a script compares the sorted lines of two builds, so the wording stays. kind: loop (one block), cycle (two
+// blocks), chain, lap (a CFG unit's own), call (around a call, decode/wait_calls.inc). A reason marks one turned down.
+inline void note_wait_site(const char *kind, uint32_t head, uint32_t close, uint64_t cost, uint32_t calls,
+                           const char *tier, const char *reason = nullptr) {
+    static std::mutex lock;
+    static std::set<std::tuple<std::string, uint32_t, uint32_t, std::string>> seen;
+    const std::lock_guard held(lock);
+    if (!seen.emplace(reason ? std::string(kind) + "-rejected" : kind, head, close, tier).second) return;
+    if (reason)
+        std::fprintf(stderr, "[x86-wait] %s-rejected head=%08x close=%08x reason=%s tier=%s\n", kind, head, close,
+                     reason, tier);
+    else
+        std::fprintf(stderr, "[x86-wait] %s head=%08x close=%08x laps-cost=%llu calls=%u tier=%s\n", kind, head, close,
+                     static_cast<unsigned long long>(cost), calls, tier);
+}
 
 struct snapshot_page {
     uint32_t linear{}, physical{};

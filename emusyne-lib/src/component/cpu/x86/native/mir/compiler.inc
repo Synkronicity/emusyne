@@ -1697,6 +1697,7 @@
                 e.br(MIR_BNE, Lnot_self, e.r(e.t4), e.r(e.veip));
 #endif
                 if (wait_loop_idles(st, *nb)) {
+                    note_block_wait(*nb, "loop", "mir");
                     if (st->dynamic_timing) {
                         e.commit_deferred_nzcv(ectx::NZR_BRANCH);
                         e.e2(MIR_MOV, e.m(MIR_T_U8, L.wait_parked, e.cpu), e.i(1));
@@ -1738,6 +1739,7 @@
                 e.place(Lnot_self);
             }
             if (wait_cycle_idles(st, *nb)) {
+                note_block_wait(*nb, "cycle", "mir");
                 MIR_label_t Lnot_waiting = e.lab(), Lother = e.lab(), Lmarked = e.lab();
                 e.e3(MIR_ADD, e.r(e.t3), e.r(e.veip), e.i(nb->wait_cycle_delta));
 #if X86_JIT_PC_RESIDENT

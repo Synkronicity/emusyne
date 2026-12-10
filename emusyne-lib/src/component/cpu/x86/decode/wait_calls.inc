@@ -25,7 +25,7 @@ struct core<V>::wait_path {
     std::array<value, 8> r;
     std::array<u8, 8> computed{}; // the parts of it computed since it was written whole
     std::array<slot, 16> slots;
-    u32 slot_count{}, pc{}, cost{}, steps{};
+    u32 slot_count{}, pc{}, cost{}, steps{}, calls{};
     u32 uses{}; // the parts of the registers at the head the lap depends on, three bits each
     u8 flags{}; // set since the head
     bool pure{true}, polls{}, loose{};
@@ -279,6 +279,7 @@ bool core<V>::follow_wait_instruction(const decoded_cell_build &c, wait_path &p,
             return true;
         case 0xe8:
             if (!c.osize32) return false;
+            ++p.calls;
             push({kind::constant, next});
             taken = near_target(false);
             return true;
@@ -382,11 +383,16 @@ const typename core<V>::decoded_region_instruction *core<V>::wait_instruction(u3
     return nullptr;
 }
 
-// The cycles of the lap that waits, from `head` around to the conditional jump at `closing` back to it; 0 for none.
+// The cycles of the lap that waits, from `head` around to the conditional jump at `closing` back to it; 0 for none,
+// and then why in `reason`. `calls`: the calls on that lap.
 template<variants V>
-u32 core<V>::wait_call_cost(u32 head, u32 closing, wait_code &code) {
+u32 core<V>::wait_call_cost(u32 head, u32 closing, wait_code &code, u32 *calls, const char **reason) {
     using kind = typename wait_path::kind;
-    u32 wait = 0, left = 4096;
+    u32 wait = 0, left = 4096, wait_calls = 0;
+    const auto refuse = [&](const char *why) {
+        if (reason) *reason = why;
+        return 0u;
+    };
     for (u32 pass = 0; pass < 2; ++pass) {
         std::vector<wait_path> paths(1);
         paths[0].pc = head;
@@ -399,7 +405,7 @@ u32 core<V>::wait_call_cost(u32 head, u32 closing, wait_code &code) {
                 const u32 at = p.pc;
                 const decoded_region_instruction *i = left ? wait_instruction(at, code) : nullptr;
                 if (!i || paths.size() > 64) {
-                    if (pass || !left) return 0;
+                    if (pass || !left) return refuse(!left || paths.size() > 64 ? "budget" : "unfollowable");
                     break;
                 }
                 --left;
@@ -408,7 +414,7 @@ u32 core<V>::wait_call_cost(u32 head, u32 closing, wait_code &code) {
                 bool forks = false;
                 if (!follow_wait_instruction(i->cell, p, taken, forks)) {
                     if (!pass) break;
-                    if (p.cost <= wait) return 0;
+                    if (p.cost <= wait) return refuse("unfollowable");
                     break;
                 }
                 if (!forks) {
@@ -417,10 +423,13 @@ u32 core<V>::wait_call_cost(u32 head, u32 closing, wait_code &code) {
                 }
                 if (at == closing && taken == head) {
                     if (!pass) {
-                        if (p.returns_to_head() && !p.loose && (!wait || p.cost < wait)) wait = p.cost;
+                        if (p.returns_to_head() && !p.loose && (!wait || p.cost < wait)) {
+                            wait = p.cost;
+                            wait_calls = p.calls;
+                        }
                         break;
                     }
-                    if (p.cost <= wait && !p.returns_to_head() && (p.loose || p.cost == wait)) return 0;
+                    if (p.cost <= wait && !p.returns_to_head() && (p.loose || p.cost == wait)) return refuse("impure");
                 } else {
                     paths.push_back(p);
                     paths.back().pc = taken;
@@ -428,15 +437,16 @@ u32 core<V>::wait_call_cost(u32 head, u32 closing, wait_code &code) {
                 p.pc = at + i->cell.length;
             }
         }
-        if (!wait) return 0;
+        if (!wait) return refuse("impure");
     }
+    if (calls) *calls = wait_calls;
     return wait;
 }
 
 // The unit's edges that close such a loop: back past its own start to a head whose last instruction before the unit
 // is a call.
 template<variants V>
-void core<V>::note_wait_calls(decoded_region &region) {
+void core<V>::note_wait_calls(decoded_region &region, bool para) {
     if (!wait_loops_idle || region.graph.entry_failure != region::stop::none || region.graph.blocks.empty()) return;
     const u32 entry = region.graph.blocks.front().pc;
     for (auto &block : region.graph.blocks) {
@@ -456,7 +466,10 @@ void core<V>::note_wait_calls(decoded_region &region) {
             pc += instruction->cell.length;
         }
         if (pc != entry || !called) continue;
-        const u32 cost = wait_call_cost(head, last.pc, code);
+        u32 calls = 0;
+        const char *reason = nullptr;
+        const u32 cost = wait_call_cost(head, last.pc, code, &calls, &reason);
+        region::note_wait_site("call", head, last.pc, cost, calls, para ? "para" : "cfg", cost ? nullptr : reason);
         if (!cost) continue;
         edge.wait_cost = cost;
         edge.wait_mark = last.pc + 1;

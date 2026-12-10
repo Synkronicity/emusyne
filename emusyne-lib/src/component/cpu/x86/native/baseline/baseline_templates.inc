@@ -3152,6 +3152,7 @@
             const bool wait_cycle = plain && !self_loop && build_state &&
                                     wait_cycle_idles(build_state, artifact);
             if (wait_loop || wait_cycle) {
+                note_block_wait(artifact, wait_loop ? "loop" : "cycle", "copied");
                 using lib = baseline_template_library;
                 std::vector<native_ci::parameter> wait_bindings(suffix_bindings.begin(),
                                                                 suffix_bindings.end());

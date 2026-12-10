@@ -883,6 +883,19 @@
                !any_checked_cell(nb.checked_write_cells);
     }
 
+    // A wait a tier compiles into a block, for region::note_wait_site: loop, cycle or chain.
+    static void note_block_wait(const native_block &nb, const char *kind, const char *tier) {
+        const u32 at = nb.dbg_eip, last = nb.icount ? at + nb.cells[nb.icount - 1].pc_offset : at;
+        if (kind[1] == 'o')
+            region::note_wait_site(kind, at, last, nb.modeled_sum, 0, tier);
+        else if (kind[1] == 'y')
+            region::note_wait_site(kind, at, at + static_cast<u32>(nb.wait_cycle_delta),
+                                   nb.modeled_sum + nb.wait_cycle_cost, 0, tier);
+        else
+            region::note_wait_site(kind, nb.wait_chain_role == 2 ? at + static_cast<u32>(nb.wait_chain_head) : at,
+                                   last, nb.wait_chain_cost, 0, tier);
+    }
+
     // An edge that closes a loop around a call that waits (decode/wait_calls.inc), on a fixed clock. A lap that reached
     // a device or a page the GPU has work on lost its mark there.
     static bool wait_call_idles(const state *st, const native_region_layout::edge &edge) {

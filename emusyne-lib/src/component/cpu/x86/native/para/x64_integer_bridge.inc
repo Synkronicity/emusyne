@@ -416,6 +416,11 @@ bool x86_native_jit<V>::compile_pinned_integer(MIR_context_t mc, state *st, nati
                         raw = raw && !checked_write_cell(nb->checked_memory_cells, nb->ci_cell(n)) &&
                             !checked_write_cell(nb->checked_write_cells, nb->ci_cell(n));
                 lap_parks.push_back(raw);
+                if (raw && !lap.empty()) {
+                    const auto &last = region->blocks[lap.back()];
+                    region::note_wait_site("lap", nb->dbg_eip + region->sites[region->blocks[lap.front()].first].guest_offset,
+                                           nb->dbg_eip + region->sites[last.first + last.count - 1].guest_offset, 0, 0, "para");
+                }
             }
         std::vector<i64> bb_label(region ? region->blocks.size() : 0, -1);
         std::vector<std::pair<size_t, u32>> bb_jumps;
@@ -2172,6 +2177,7 @@ bool x86_native_jit<V>::compile_pinned_integer(MIR_context_t mc, state *st, nati
                     dues.push_back(a.deadline_neutral());
                 }
                 if (wait_loop_idles(st, *nb)) {
+                    note_block_wait(*nb, "loop", "para");
                     // Guest RFLAGS stay: LEA, MULX, SHRX.
                     const u64 cost = nb->modeled_sum;
                     a.bytes({0x50, 0x52}); // push rax; push rdx
@@ -2192,6 +2198,7 @@ bool x86_native_jit<V>::compile_pinned_integer(MIR_context_t mc, state *st, nati
             X64_PARA_PROFILE_AT(PM_PARA_LOOP_BOOKKEEPING);
             count_iteration();
             if (!exit_deadline && wait_loop_idles(st, *nb)) {
+                note_block_wait(*nb, "loop", "para");
                 a.store8(l.wait_parked, 1);
                 a.mem(0x89, 11, 15, l.eip);
                 a.store8(l.vbe, 1);
@@ -2297,6 +2304,7 @@ bool x86_native_jit<V>::compile_pinned_integer(MIR_context_t mc, state *st, nati
                     }
                 };
                 if (!ip16 && taken == nb->wait_cycle_delta && wait_cycle_idles(st, *nb)) {
+                    note_block_wait(*nb, "cycle", "para");
                     a.byte(0x9c); // pushfq
                     a.mem(0x8b, 8, 15, l.wait_cycle_from); // mov r8d,[wait_cycle_from]
                     a.rr(0x39, 11, 8); // cmp r8d,r11d
@@ -2309,6 +2317,7 @@ bool x86_native_jit<V>::compile_pinned_integer(MIR_context_t mc, state *st, nati
                     a.bind(done);
                     a.byte(0x9d); // popfq
                 } else if (!ip16 && nb->wait_chain_role == 2 && taken == nb->wait_chain_head && wait_chain_idles(st, *nb)) {
+                    note_block_wait(*nb, "chain", "para");
                     a.byte(0x9c); // pushfq
                     a.mem(0x8b, 8, 15, l.wait_cycle_from); // mov r8d,[wait_cycle_from]
                     a.mem(0x8d, 9, 11, static_cast<i64>(nb->wait_chain_pred) - taken); // lea r9d,[r11-taken+pred]
@@ -2330,6 +2339,7 @@ bool x86_native_jit<V>::compile_pinned_integer(MIR_context_t mc, state *st, nati
                 for (const auto patch : not_taken) a.bind(patch);
                 a.mem(0x8d, 11, 11, next);
                 if (!ip16 && nb->wait_chain_role == 1 && wait_chain_idles(st, *nb)) {
+                    note_block_wait(*nb, "chain", "para");
                     a.byte(0x9c); // pushfq
                     a.mem(0x8b, 8, 15, l.wait_cycle_from); // mov r8d,[wait_cycle_from]
                     a.mem(0x8d, 9, 11, static_cast<i64>(nb->wait_chain_pred) - static_cast<i64>(next)); // lea r9d,[r11-next+pred]
