@@ -206,6 +206,7 @@ u32 core::read_memory(u32 address, u8 width) {
 
 void core::write_memory(u32 address, u32 value, u8 width) {
     const jsm::stall::scope timed("memory write (device)", address);
+    cpu.clear_wait_mark();
     diagnostics.access_trace(address, value, width, true, cpu.regs.EIP);
     if (address >= ram_size) {
         u32 offset;

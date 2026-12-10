@@ -24568,6 +24568,130 @@ static void run_wait_cycle_idle_contract() {
 #endif
 }
 
+// A wait around a call, as decode/wait_calls.inc finds it (shape B, a frame limiter): while (now < end) { prev = now;
+// now = poll(); }, poll() a divide of a polled word. On a fixed clock the closing edge passes over whole laps: master,
+// the clock, EIP, registers and the frame are the CI's at every deadline, the cycles idle; a changed end lets the loop
+// out. A lap that counts is not a wait. Under dynamic timing the edge parks at the callee.
+static void run_wait_call_idle_contract() {
+#if defined(__APPLE__) && defined(__aarch64__)
+    const auto saved_execution = x86_test::execution;
+    const auto program = [](bool counts) {
+        std::vector<u8> code(0x120, 0x90);
+        const std::vector<u8> loop = counts ?
+            std::vector<u8>{0x8b, 0x55, 0xf4, 0x3b, 0x55, 0xfc, 0x7c, 0x03, 0x41, 0xeb, 0xfd, // 100: head; 108: count
+                            0x8b, 0x45, 0xf0, 0x40, 0x89, 0x45, 0xf0,                     // 10b: [ebp-16] += 1
+                            0xe8, 0xe9, 0x00, 0x00, 0x00, 0x89, 0x45, 0xf4, 0xeb, 0xe4} :  // 112: call 200
+            std::vector<u8>{0x8b, 0x55, 0xf4, 0x3b, 0x55, 0xfc, 0x7c, 0x03, 0x41, 0xeb, 0xfd, // 100: head; 108: count
+                            0x8b, 0x45, 0xf4, 0x89, 0x45, 0xf0,                           // 10b: prev = now
+                            0xe8, 0xea, 0x00, 0x00, 0x00, 0x89, 0x45, 0xf4, 0xeb, 0xe5};   // 111: call 200
+        std::copy(loop.begin(), loop.end(), code.begin());
+        return code;
+    };
+    // 200: mov eax,[7000h]; xor edx,edx; mov ebx,10; div ebx; ret
+    const u8 poll[] = {0xa1, 0x00, 0x70, 0x00, 0x00, 0x33, 0xd2, 0xbb, 0x0a, 0x00, 0x00, 0x00, 0xf7, 0xf3, 0xc3};
+    enum { CI, MIR_IDLE, COPIED_IDLE };
+    static const char *const tier_name[] = {"ci", "mir-idle", "copied-idle"};
+    constexpr u32 frame = 0x6040;
+    struct result { u64 master, cycles; u32 eip, eax, ecx, now, prev; bool operator==(const result &) const = default; };
+    for (const bool counts : {false, true}) {
+        std::vector<result> oracle;
+        for (const u32 tier : {CI, MIR_IDLE, COPIED_IDLE}) {
+            const bool copied = tier == COPIED_IDLE, idle = tier != CI;
+            x86_test::execution = saved_execution;
+            x86_test::execution.native = tier != CI;
+            x86_test::execution.asynchronous = copied;
+            x86_test::execution.tiered_compilation = copied;
+            x86_test::execution.mir_upgrades = false;
+            x86_test::execution.shared_cfg = true;
+            x86_test::execution.hot_threshold = copied ? 64 : 2;
+            simd_core_bench<v80686_p3> m;
+            const auto code = program(counts);
+            m.prime(code.data(), code.size());
+            memcpy(m.mem + 0x200, poll, sizeof poll);
+            x86_test::execution = saved_execution;
+            (void)m.cpu.configure_cached_block_clock(733'333'333); // CFG units, as the Xbox's
+            m.cpu.set_wait_loops_idle(idle);
+            const auto word = [&](u32 at) { u32 v; memcpy(&v, m.mem + at, 4); return v; };
+            const auto poke = [&](u32 at, u32 v) { memcpy(m.mem + at, &v, 4); };
+            m.cpu.regs.EBP = frame;
+            m.cpu.regs.ECX = 0;
+            poke(0x7000, 50);
+            poke(frame - 4, 0x7fff'ffffu); // the end, not reached
+            poke(frame - 12, 0);
+            m.cpu.native_mask_refresh();
+            u64 master = 1000;
+            const auto run_slice = [&](u64 slice) {
+                const i64 event = static_cast<i64>(master + slice);
+                const int reason = X86_FAULT_SETJMP(m.cpu.fault_context());
+                if (!reason) {
+                    m.cpu.begin_virtual_block();
+                    m.cpu.run_virtual_block(&master, &event, master - 1, 100000);
+                    m.cpu.end_virtual_block();
+                }
+                return reason;
+            };
+            for (u32 n = 0; n < 200; ++n) run_slice(300); // round the loop until its units are built and hot
+            const u64 idle_before = m.cpu.wait_idle_ticks;
+            static constexpr u64 slices[]{100'000, 1, 52, 99'999, 7, 100'003, 4'000'001, 13};
+            for (u32 n = 0; n < std::size(slices); ++n) {
+                const int reason = run_slice(slices[n]);
+                const result got{master, m.cpu.cycles, m.cpu.regs.EIP, m.cpu.regs.EAX, m.cpu.regs.ECX, word(frame - 12),
+                                 word(frame - 16)};
+                if (tier == CI) oracle.push_back(got);
+                const result &want = oracle[n];
+                ++checks;
+                if (reason || got != want || got.ecx || got.now != 5) {
+                    ++failures;
+                    printf("FAIL wait-call-idle %s%s slice=%llu reason=%d master=%llu/%llu cycles=%llu/%llu eip=%x/%x "
+                           "eax=%x/%x exits=%u now=%u prev=%u/%u\n", tier_name[tier], counts ? " counting" : "",
+                           (unsigned long long)slices[n], reason, (unsigned long long)got.master,
+                           (unsigned long long)want.master, (unsigned long long)got.cycles,
+                           (unsigned long long)want.cycles, got.eip, want.eip, got.eax, want.eax, got.ecx, got.now,
+                           got.prev, want.prev);
+                }
+            }
+            // Only the idle tiers leave cycles unrun, and not for a lap that counts.
+            const bool idled = m.cpu.wait_idle_ticks - idle_before > 1'000'000;
+            ++checks;
+            if (idled != (idle && !counts)) {
+                ++failures;
+                printf("FAIL wait-call-idle %s%s idle ticks +%llu\n", tier_name[tier], counts ? " counting" : "",
+                       (unsigned long long)(m.cpu.wait_idle_ticks - idle_before));
+            }
+            // An end already passed lets it out, idle or not.
+            poke(frame - 4, 3);
+            run_slice(100'000);
+            ++checks;
+            if (!m.cpu.regs.ECX) {
+                ++failures;
+                printf("FAIL wait-call-idle %s%s did not leave\n", tier_name[tier], counts ? " counting" : "");
+            }
+            // Dynamic timing: the edge parks at the callee's entry.
+            if (idle && !counts) {
+                poke(frame - 4, 0x7fff'ffffu);
+                m.cpu.regs.EIP = 0x100;
+                m.cpu.set_dynamic_timing(true, false);
+                u32 parks = 0;
+                for (u32 pass = 0; pass < 6 && !parks; ++pass) {
+                    m.cpu.wait_parked = 0;
+                    const int reason = run_slice(100'000'000);
+                    if (reason) break;
+                    parks += m.cpu.wait_parked == 1 && m.cpu.regs.EIP == 0x200;
+                }
+                ++checks;
+                if (!parks) {
+                    ++failures;
+                    printf("FAIL wait-call-idle %s dynamic: no park at the callee (parked=%u eip=%x)\n",
+                           tier_name[tier], unsigned(m.cpu.wait_parked), m.cpu.regs.EIP);
+                }
+                m.cpu.set_dynamic_timing(false, false);
+            }
+        }
+    }
+    x86_test::execution = saved_execution;
+#endif
+}
+
 // Conker: Live & Reloaded's timers turn RDTSC into microseconds at 733 MHz (default.xbe, 2527F0h and
 // 2A7B60h): __allmul(tsc, 3) (470A00h) and then __alldiv(that, 2200) (470D50h), the C runtime's
 // 64-bit helpers of MUL, DIV, NEG/SBB and a SHR/RCR normalisation loop. The caller and both helpers'
@@ -25796,6 +25920,7 @@ static void run_shared_validation_fault_contract() {
     run_xbox_rdtsc_prologue_contract();
     run_wait_loop_idle_contract();
     run_wait_cycle_idle_contract();
+    run_wait_call_idle_contract();
     run_checked_demotion_contract();
     run_xbox_tsc_time_contract();
     run_xbox_lower_irql_contract();
@@ -32288,6 +32413,10 @@ void run_all() {
     if (scenario_filter && strcmp(scenario_filter, "wait-loop-idle") == 0) {
         run_wait_loop_idle_contract();
         run_wait_cycle_idle_contract();
+        return;
+    }
+    if (scenario_filter && strcmp(scenario_filter, "wait-call-idle") == 0) {
+        run_wait_call_idle_contract();
         return;
     }
     if (scenario_filter && strcmp(scenario_filter, "xbox-tsc-time") == 0) {

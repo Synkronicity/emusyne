@@ -1444,7 +1444,8 @@ public:
     u8 wait_parked{};
     u32 wait_cycle_from{};
     i64 wait_cycle_budget{};
-    // The lap under way did something a later one might not: a wait's laps are not told alike by their cycles.
+    // The lap under way did something a later one might not (read or wrote a device, touched a page the GPU has work
+    // on): a wait's laps are not told alike by their cycles.
     void clear_wait_mark() { wait_cycle_from = 0; }
     REGS regs{};
     X87::core fpu{};
@@ -2614,7 +2615,7 @@ private:
         std::vector<region_source_span> sources;
         std::vector<u32> page_offsets;
         region_source_table validation;
-        // Code outside the unit that an edge's wait_cost depends on.
+        // Code outside the unit, and import slots jumped through, that a wait's closing edge depends on.
         struct wait_byte { u32 pc{}, physical{}; u8 value{}; };
         std::vector<wait_byte> wait_bytes;
     };
@@ -4756,11 +4757,21 @@ private:
         u32 instruction_eip, decoded_cell_build &cell, const region::snapshot &source,
         std::array<u32, 15> &physical_bytes, std::array<u8, 15> &code_bytes);
     struct wait_path;
-    using wait_code = std::map<u32, decoded_region_instruction>;
-    [[nodiscard]] bool follow_wait_instruction(const decoded_cell_build &cell, wait_path &path, u32 &taken, bool &forks);
+    // What a wait's follower read: code, and the import slots it jumped through, with their physical addresses.
+    struct wait_code {
+        std::map<u32, decoded_region_instruction> code;
+        std::map<u32, std::pair<u32, u8>> data;
+    };
+    // A loop around a call (decode/wait_calls.inc): its head, the closing instruction, the unit's start, the call's
+    // return, and whether that call closes it (B).
+    struct wait_shape {
+        u32 head{}, closing{}, entry{}, back{};
+        bool call_closes{};
+    };
+    [[nodiscard]] bool follow_wait_instruction(const decoded_cell_build &cell, wait_path &path, u32 &taken, bool &forks,
+                                               wait_code &code);
     [[nodiscard]] const decoded_region_instruction *wait_instruction(u32 pc, wait_code &code);
-    [[nodiscard]] u32 wait_call_cost(u32 head, u32 closing, wait_code &code, u32 *calls = nullptr,
-                                     const char **reason = nullptr);
+    [[nodiscard]] u32 wait_call_cost(const wait_shape &shape, wait_code &code, u32 &calls, const char *&reason);
     void note_wait_calls(decoded_region &region, bool para);
     [[nodiscard]] decoded_region discover_cached_region(
         u32 start_eip, const region::snapshot &source, region::limits budget,

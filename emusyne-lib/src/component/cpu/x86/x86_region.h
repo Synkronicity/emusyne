@@ -102,6 +102,8 @@ struct basic_block {
     std::vector<uint32_t> nodes;
     std::vector<block_edge> successors;
     uint32_t raw_cycles{};
+    // Its last instruction is a call that closes such a loop, as an edge does: its lap's cycles and mark.
+    uint32_t wait_cost{}, wait_mark{};
 };
 struct source_span { uint32_t pc{}, length{}; };
 struct graph {

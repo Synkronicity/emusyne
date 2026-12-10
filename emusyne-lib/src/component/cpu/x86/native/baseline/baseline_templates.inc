@@ -2139,8 +2139,10 @@
                     word(0x0b0a0114u); // add w20,w8,w10
                 }
             }
-            if (edge && edge->wait_cost && wait_idles) {
-                // As emit_wait_call_edge; the host's flags may be the guest's and stay.
+            const u32 wait_cost = edge ? edge->wait_cost : block.wait_cost;
+            const u32 wait_mark = edge ? edge->wait_mark : block.wait_mark;
+            if (wait_cost && wait_idles) {
+                // As emit_wait_call_edge; the host's flags may be the guest's and stay. EIP is in w20.
                 const auto constant = [&](u32 reg, u32 value) {
                     word(0x52800000u | ((value & 0xffffu) << 5) | reg);
                     word(0x72a00000u | (((value >> 16) & 0xffffu) << 5) | reg);
@@ -2155,40 +2157,65 @@
                 field(0xf9400000u, layout.wait_cycle_budget, 3, 10); // ldr x10,[budget]
                 field(0xf9000000u, layout.wait_cycle_budget, 3, budget); // str R,[budget]
                 field(0xb9400000u, layout.wait_cycle_from, 2, 11); // ldr w11,[from]
-                constant(9, edge->wait_cost);
+                constant(9, wait_cost);
                 word(0xcb0a000au | (budget << 5)); // sub x10,R,x10
                 word(0xcb09014au); // sub x10,x10,x9
                 const size_t lap = branch(0xb500000au); // cbnz x10,first
-                constant(10, edge->wait_mark);
+                constant(10, wait_mark);
                 word(0x4a0a016bu); // eor w11,w11,w10
                 const size_t again = branch(0x3400000bu); // cbz w11,second
                 word(0x5280000au | (0x8000u << 5) | 0x00200000u); // movz w10,#0x8000,lsl #16
                 word(0x4a0a016bu); // eor w11,w11,w10
                 const size_t other = branch(0x3500000bu); // cbnz w11,first
                 field(0xb9000000u, layout.wait_cycle_from, 2, 31); // str wzr,[from]
-                const size_t due = branch(0xb6f80000u | budget); // tbz R,#63,done
-                word(0xcb0003eau | (budget << 16)); // neg x10,R
-                word(0xd100054au); // sub x10,x10,#1
-                word(0x9ac9094bu); // udiv x11,x10,x9
-                word(0x9b097d6au); // mul x10,x11,x9
-                word(0x8b0a0000u | (budget << 5) | budget); // add R,R,x10
-                field(0xf9400000u, layout.wait_idle_ticks, 3, 11);
-                word(0x8b0a016bu); // add x11,x11,x10
-                field(0xf9000000u, layout.wait_idle_ticks, 3, 11);
-                field(0xf9400000u, layout.wait_idles, 3, 11);
-                word(0x9100056bu); // add x11,x11,#1
-                field(0xf9000000u, layout.wait_idles, 3, 11);
-                const size_t passed = branch(0x14000000u); // b done
+                size_t due = SIZE_MAX, passed = SIZE_MAX;
+                if (!dynamic) {
+                    due = branch(0xb6f80000u | budget); // tbz R,#63,done
+                    word(0xcb0003eau | (budget << 16)); // neg x10,R
+                    word(0xd100054au); // sub x10,x10,#1
+                    word(0x9ac9094bu); // udiv x11,x10,x9
+                    word(0x9b097d6au); // mul x10,x11,x9
+                    word(0x8b0a0000u | (budget << 5) | budget); // add R,R,x10
+                    field(0xf9400000u, layout.wait_idle_ticks, 3, 11);
+                    word(0x8b0a016bu); // add x11,x11,x10
+                    field(0xf9000000u, layout.wait_idle_ticks, 3, 11);
+                    field(0xf9400000u, layout.wait_idles, 3, 11);
+                    word(0x9100056bu); // add x11,x11,#1
+                    field(0xf9000000u, layout.wait_idles, 3, 11);
+                    passed = branch(0x14000000u); // b done
+                } else {
+                    // Dynamic timing: out at the head (w20) with the board told to park, as the forced exit leaves.
+                    const u32 ret = baseline_host_register(X86_JIT_HR_RET);
+                    word(0x52800029u); // mov w9,#1
+                    field(0x39000000u, layout.wait_parked, 0, 9); // strb w9,[wait_parked]
+                    field(0xf9400000u, layout.ccdl, 3, 10); // ldr x10,[deadline]
+                    word(0x8b00014au | (budget << 16)); // add x10,x10,R
+                    field(0xf9400000u, layout.clock_bias, 3, 11); // ldr x11,[bias]
+                    word(0x8b0b014au); // add x10,x10,x11
+                    field(0xf9000000u, layout.cycles, 3, 10); // str x10,[cycles]
+                    const u64 vbe = static_cast<u64>(layout.vbe);
+                    word(0xd280000au | static_cast<u32>(vbe & 0xffffu) << 5);
+                    word(0xf2a0000au | static_cast<u32>((vbe >> 16) & 0xffffu) << 5);
+                    word(0xf2c0000au | static_cast<u32>((vbe >> 32) & 0xffffu) << 5);
+                    word(0xf2e0000au | static_cast<u32>((vbe >> 48) & 0xffffu) << 5);
+                    word(0x8b0a026au); // add x10,x19,x10
+                    word(0x39000149u); // strb w9,[x10]
+                    field(0xf9400000u, layout.host_dispatch_forced_boundary, 3, ret); // ldr ret,[forced]
+                    word(0xd2800017u); // mov x23,#0
+                    word(0xd61f0000u | (ret << 5)); // br ret
+                }
                 land(again);
-                constant(10, wait_call_second_mark(edge->wait_mark));
+                constant(10, wait_call_second_mark(wait_mark));
                 field(0xb9000000u, layout.wait_cycle_from, 2, 10);
                 const size_t marked = branch(0x14000000u); // b done
                 land(lap);
                 land(other);
-                constant(10, edge->wait_mark);
+                constant(10, wait_mark);
                 field(0xb9000000u, layout.wait_cycle_from, 2, 10);
-                words[due] |= (static_cast<u32>(words.size() - due) & 0x3fffu) << 5;
-                words[passed] |= static_cast<u32>(words.size() - passed);
+                if (due != SIZE_MAX) {
+                    words[due] |= (static_cast<u32>(words.size() - due) & 0x3fffu) << 5;
+                    words[passed] |= static_cast<u32>(words.size() - passed);
+                }
                 words[marked] |= static_cast<u32>(words.size() - marked);
             }
             if (external) {
@@ -3037,7 +3064,8 @@
                     artifact, artifact.region->sites[n].block, result, suffix_edges,
                     graph_edges, control_falls_through, *layout, !terminal_eip_written,
                     build_state && build_state->dynamic_timing,
-                    build_state && build_state->wait_loops_idle && !build_state->dynamic_timing, error,
+                    build_state && build_state->wait_loops_idle &&
+                        (!build_state->dynamic_timing || build_state->dynamic_charges), error,
                     build_state ? &build_state->baseline_host_conditions : nullptr)) {
                 if (error.empty()) error = "Copied CFG control append failed";
                 return false;

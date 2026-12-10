@@ -1534,7 +1534,8 @@
                     e.e3(MIR_ADD, e.r(e.region_retired), e.r(e.region_retired), e.i(block.count));
 #endif
                     const auto edge = [&](const native_region_layout::edge &target) {
-                        if (wait_call_idles(st, target)) emit_wait_call_edge(e, target);
+                        if (wait_call_idles(st, target.wait_cost))
+                            emit_wait_call_edge(e, target.wait_cost, target.wait_mark, static_pc, target.guest_offset);
 #if defined(__aarch64__)
                         if (target.checkpoint && target.block != region::no_index && st->dynamic_timing) {
                             const MIR_label_t armed = e.lab();
@@ -1578,7 +1579,12 @@
                         e.place(taken);
                         edge(block.successors[1]);
                     } else if (!block.successors.empty()) edge(block.successors[0]);
-                    else edge({e.next_offset(), region::no_index, region::stop::none, true});
+                    else {
+                        // A call that closes a wait leaves EIP at its target, the head.
+                        if (wait_call_idles(st, block.wait_cost))
+                            emit_wait_call_edge(e, block.wait_cost, block.wait_mark, static_pc, e.next_offset());
+                        edge({e.next_offset(), region::no_index, region::stop::none, true});
+                    }
                 }
             }
         }

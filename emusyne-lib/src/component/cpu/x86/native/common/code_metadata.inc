@@ -896,10 +896,11 @@
                                    last, nb.wait_chain_cost, 0, tier);
     }
 
-    // An edge that closes a loop around a call that waits (decode/wait_calls.inc), on a fixed clock. A lap that reached
-    // a device or a page the GPU has work on lost its mark there.
-    static bool wait_call_idles(const state *st, const native_region_layout::edge &edge) {
-        return edge.wait_cost && st->wait_loops_idle && !st->dynamic_timing;
+    // An edge (or a block's closing call) that closes a loop around a call that waits (decode/wait_calls.inc): after
+    // two laps of its cycles it passes to the next event on a fixed clock, or parks under dynamic timing, where it needs
+    // the cycles counted to know its laps. A lap that reached a device or a page the GPU has work on lost its mark.
+    static bool wait_call_idles(const state *st, u32 cost) {
+        return cost && st->wait_loops_idle && (!st->dynamic_timing || st->dynamic_charges);
     }
     // The mark after one lap of the wait's cycles: inside the conditional jump that closes it, as the first mark is,
     // which no block's start is.
