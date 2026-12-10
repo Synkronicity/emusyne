@@ -16887,12 +16887,17 @@ bool imgui_emusyne_app::pause_unless_online()
         do_pause();
         return true;
     }
+    online_notice(online_no_pause);
+    return false;
+}
+
+void imgui_emusyne_app::online_notice(const char *text)
+{
     if (fsys) {
-        snprintf(fsys->status_msg, sizeof(fsys->status_msg), "%s", online_keeps_running);
+        snprintf(fsys->status_msg, sizeof(fsys->status_msg), "%s", text);
         fsys->status_msg_time = ImGui::GetTime();
     }
-    if (console.active) console.notify(online_keeps_running);
-    return false;
+    if (console.active) console.notify(text);
 }
 
 bool imgui_emusyne_app::mode_available(const core_mode_description &mode) const
@@ -17493,6 +17498,8 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             was_online = is_online;
             std::fprintf(stderr, "[gui] %s\n", is_online ? "online: menus open over the running game, nothing pauses it"
                                                          : "offline: menus pause the game again");
+            // Online a break the guest hits (a breakpoint) does not stop the machine: dbg_break logs it instead.
+            ::dbg.suppress_break = is_online;
         }
         menu_over_running_game = !benchmark_mode && is_online &&
             (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) || console.holds_input() ||
@@ -17629,8 +17636,12 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // (detected by the fsys pointer change, handled at the top of
         //  this block — just zero the statics defensively here too)
         u32 ff_speed    = (u32)settings.effective_ff_speed(core_key);
-        // No fast forward for a system whose time is the host's (the Xbox in HLE timing).
-        const bool ff_allowed = !fsys->sys || fsys->sys->can_fast_forward();
+        // No fast forward for a system whose time is the host's (the Xbox in HLE timing), nor online on any clock: the
+        // match runs in real time. Online the hotkey's press says so.
+        const bool ff_online = online();
+        const bool ff_allowed = (!fsys->sys || fsys->sys->can_fast_forward()) && !ff_online;
+        if (ff_online && !suppress_kbd_hotkeys && settings.get_hotkey("fast_forward").was_pressed())
+            online_notice(online_no_fast_forward);
         bool ff_held    = ff_allowed && !suppress_kbd_hotkeys && settings.get_hotkey("fast_forward").is_held();
         u32 frame_multi = ff_held ? (ff_speed / 100u) : 1u;
 
@@ -18413,6 +18424,11 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             if (play_pause) {
                 if (fsys->run_state == FSS_pause) do_play();
                 else                              pause_unless_online();
+            }
+            // Online no step runs: a step leaves the machine stopped, and a stop drops the game from its match.
+            if ((step_scanlines || step_clocks || step_frames || step_render) && online()) {
+                online_notice(online_no_step);
+                step_scanlines = step_clocks = step_frames = step_render = false;
             }
             bool stepped = false;
             if (step_scanlines) { dbg_unbreak(); step_machine(0, steps[1], 0); last_frame_was_whole = false; stepped = true; }
