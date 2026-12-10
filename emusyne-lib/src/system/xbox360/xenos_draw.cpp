@@ -1089,6 +1089,32 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
             u32 *c = &out.fetch[6 * slot];
             if ((c[0] & 3) == 2 && (c[1] & 0x3fu) == 6 && (c[1] & ~0xfffu) == swizzle_override.first) c[3] = (c[3] & ~(0xfffu << 1)) | (swizzle_override.second << 1);
         }
+    // XBOX360_DEBUG_ZERO=f3c,d3,... (a debugging aid): textures of a format (fNN, hex) or dimension
+    // (dN) read as zeros (unsigned, the swizzle all zero): a normal map flat, a reflection gone.
+    static const std::vector<u32> zero_kinds = [] {
+        std::vector<u32> v;
+        if (const char *e = test_env("XBOX360_DEBUG_ZERO"))
+            for (const char *p = e; *p;) {
+                char *end{};
+                const char kind = *p++;
+                const u32 n = static_cast<u32>(std::strtoul(p, &end, 16));
+                if (end == p || (kind != 'f' && kind != 'd')) break;
+                v.push_back((kind == 'd' ? 0x100u : 0u) | n);
+                p = *end == ',' ? end + 1 : end;
+            }
+        return v;
+    }();
+    if (!zero_kinds.empty())
+        for (u32 slot = 0; slot < 32; ++slot) {
+            u32 *c = &out.fetch[6 * slot];
+            if ((c[0] & 3) != 2) continue;
+            const u32 f = c[1] & 0x3f, d = 0x100u | ((c[5] >> 9) & 3);
+            if (std::find(zero_kinds.begin(), zero_kinds.end(), f) == zero_kinds.end() &&
+                std::find(zero_kinds.begin(), zero_kinds.end(), d) == zero_kinds.end())
+                continue;
+            c[0] &= ~(0xffu << 2);
+            c[3] = (c[3] & ~(0xfffu << 1)) | (0x924u << 1);
+        }
     if (!one_textures.empty())
         for (u32 slot = 0; slot < 32; ++slot) {
             u32 *c = &out.fetch[6 * slot];
