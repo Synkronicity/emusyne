@@ -7864,6 +7864,10 @@ static void render_core_option_row(jsm_core_option& opt, full_system* fsys,
             ImGui::EndCombo();
         }
         if (changed && idx >= 0 && idx < opt.num_choices) {
+            // Off the default of an option that warns about it: the warning, once each time.
+            if (opt.description && !opt.description->leave_warning.empty() &&
+                opt.value == opt.description->default_integer && opt.choices[idx].value != opt.value)
+                tinyfd_messageBox(opt.label, std::string(opt.description->leave_warning).c_str(), "ok", "warning", 1);
             opt.value = opt.choices[idx].value;
             const u32 active_ch = live && fsys ? fsys->active_audio_ring_channels : 0;
             if (!opt.runtime_only) {

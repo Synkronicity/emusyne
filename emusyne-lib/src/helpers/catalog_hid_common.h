@@ -477,6 +477,7 @@
 #define CT_OPTION_HELP(value) .help = value
 #define CT_OPTION_REQUIRES(value) .required_capability_id = {value}
 #define CT_OPTION_LEGACY_VALUE(value) .has_legacy_value = true, .legacy_integer = value
+#define CT_OPTION_LEAVE_WARNING(value) .leave_warning = value
 
 #define CT_OPTIONS(variable_name, ...) \
     static constexpr core_option_description variable_name[]{__VA_ARGS__}

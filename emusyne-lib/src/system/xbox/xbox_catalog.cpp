@@ -216,11 +216,6 @@ CT_OPTION_CHOICES(timing_choices,
     CT_CHOICE("lle", "LLE", 0),
     CT_CHOICE("hle_uncapped", "HLE/uncapped", 2),
     CT_CHOICE("hle_paced", "HLE/paced", 1));
-CT_OPTION_CHOICES(gpu_timing_choices,
-    CT_CHOICE("auto", "Automatic", 0),
-    CT_CHOICE("instant", "Simulated (instant)", 1),
-    CT_CHOICE("slow", "Simulated (slow)", 2),
-    CT_CHOICE("host", "Your GPU", 3));
 CT_OPTION_CHOICES(drive_timing_choices,
     CT_CHOICE("instant", "Instant (buggy)", 0),
     CT_CHOICE("fast", "Fast", 1),
@@ -359,37 +354,8 @@ CT_OPTIONS(options,
     CT_CORE_OPTION_CHOICE("xbox_timing", "Timing", 2, timing_choices,
         CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Timing"),
         CT_OPTION_HELP("LLE: exact device timing, slower. HLE: real time, uncapped or held to "
-                       "the Xbox's speed (paced). Applies at the next frame.")),
-    CT_CORE_OPTION_CHOICE("xbox_gpu_speed", "GPU speed (testing)", 1, gpu_speed_choices,
-        CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Timing"),
-        CT_OPTION_HELP("For testing: the game sees the GPU's work done this many times faster "
-                       "than this computer's GPU does it, in HLE timing. What the GPU really "
-                       "takes beyond that falls behind. Applies at once.")),
-    CT_CORE_OPTION_CHOICE("xbox_gpu_timing", "GPU timing", 0, gpu_timing_choices,
-        CT_OPTION_CATEGORY("Timing"),
-        CT_OPTION_HELP("What a game sees its GPU take. Automatic: your GPU in HLE/uncapped, simulated (instant) "
-                       "in LLE and HLE/paced, unless a game needs another. Simulated (slow): nearer a console, "
-                       "for games that wait on it. Your GPU: as instant in LLE. Applies at the next frame.")),
-    CT_CORE_OPTION_BOOL("xbox_cpu_cycles", "Count CPU cycles (uncapped)", 1,
-        CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Timing"),
-        CT_OPTION_HELP("Uncapped HLE: count the CPU's modeled cycles, for measuring its speed (MHz, "
-                       "behind). The game never sees them either way. Applies at the next frame.")),
-    CT_CORE_OPTION_CHOICE("xbox_cpu", "CPU", 0, cpu_choices,
-        CT_OPTION_CATEGORY("CPU"),
-        CT_OPTION_HELP("Recompiler: fast. Interpreter: much slower, for telling whether a "
-                       "problem is the recompiler's. Applies at the next start.")),
-    CT_CORE_OPTION_BOOL("xbox_fast_sse", "Fast SSE", 0, CT_OPTION_NOT_RECORDED,
-        CT_OPTION_CATEGORY("CPU"),
-        CT_OPTION_HELP("Skip the rare SSE exception flags the Xbox's CPU would set: a little "
-                       "faster; a game that reads them can go wrong. Applies at the next "
-                       "frame.")),
-    CT_CORE_OPTION_CHOICE("xbox_drive_timing", "Drive timing", 1, drive_timing_choices,
-        CT_OPTION_CATEGORY("Storage"),
-        CT_OPTION_HELP("When hard disk and DVD reads finish. Fast: right after the request. "
-                       "Realistic: as slow as the console's drives: the hard disk's seeks and "
-                       "spin, and the DVD's, which also spins up before it reads a disc (after "
-                       "power-on and when its tray closes). Instant: inside the request (breaks "
-                       "some loading screens).")),
+                       "the Xbox's speed (paced). Applies at the next frame."),
+        CT_OPTION_LEAVE_WARNING("Uncapped is the intended experience and this may degrade your performance.")),
     CT_FRONTEND_OPTION_CHOICE("chd_mode", "Game disc loading", 5, disc_loading_choices, CT_OPTION_POWER_ON,
         CT_OPTION_CATEGORY("Storage"),
         CT_OPTION_HELP("How the game disc reaches memory. Automatic: in the background if the disc is under "
@@ -429,13 +395,6 @@ CT_OPTIONS(options,
                        "the edges of what a game draws sampled as at 1x, so no line of stray colour "
                        "along them. About 10% more GPU time. Blinx 2 gets the edges under Fast too. "
                        "Applies when Emusyne next starts.")),
-    CT_FRONTEND_OPTION_BOOL("gpu_vertex_copies", "Vertex copies on the GPU", 0, CT_OPTION_NOT_RECORDED,
-        CT_OPTION_CATEGORY("Graphics"),
-        CT_OPTION_HELP("Vertices a game has not changed since an earlier frame stay on the GPU, which "
-                       "copies them where the draws need them, instead of the CPU copying them again: "
-                       "less CPU work in scenes with many draws, a little more GPU work. The picture is "
-                       "the same. Where the Xbox's CPU runs in a hypervisor (Windows, Linux). Applies "
-                       "when a game next starts.")),
     CT_FRONTEND_OPTION_CHOICE("surround_51", "5.1 surround sound", 1, surround_51_choices,
         CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
         CT_OPTION_HELP("On: the console says Dolby Digital and the game's 5.1 plays: as 5.1 on an output "
@@ -531,6 +490,38 @@ CT_OPTIONS(options,
         CT_OPTION_HELP("This computer's time zone and daylight-saving rules, or the "
                        "dashboard's. Applies at the next restart."),
         CT_OPTION_LEGACY_VALUE(0)),
+    CT_CORE_OPTION_CHOICE("xbox_cpu", "CPU", 0, cpu_choices,
+        CT_OPTION_CATEGORY("Advanced"),
+        CT_OPTION_HELP("Recompiler: fast. Interpreter: much slower, for telling whether a "
+                       "problem is the recompiler's. Applies at the next start.")),
+    CT_CORE_OPTION_BOOL("xbox_fast_sse", "Fast SSE", 0, CT_OPTION_NOT_RECORDED,
+        CT_OPTION_CATEGORY("Advanced"),
+        CT_OPTION_HELP("Skip the rare SSE exception flags the Xbox's CPU would set: a little "
+                       "faster; a game that reads them can go wrong. Applies at the next "
+                       "frame.")),
+    CT_CORE_OPTION_CHOICE("xbox_drive_timing", "Drive timing", 1, drive_timing_choices,
+        CT_OPTION_CATEGORY("Advanced"),
+        CT_OPTION_HELP("When hard disk and DVD reads finish. Fast: right after the request. "
+                       "Realistic: as slow as the console's drives: the hard disk's seeks and "
+                       "spin, and the DVD's, which also spins up before it reads a disc (after "
+                       "power-on and when its tray closes). Instant: inside the request (breaks "
+                       "some loading screens).")),
+    CT_FRONTEND_OPTION_BOOL("gpu_vertex_copies", "Vertex copies on the GPU", 0, CT_OPTION_NOT_RECORDED,
+        CT_OPTION_CATEGORY("Advanced"),
+        CT_OPTION_HELP("Vertices a game has not changed since an earlier frame stay on the GPU, which "
+                       "copies them where the draws need them, instead of the CPU copying them again: "
+                       "less CPU work in scenes with many draws, a little more GPU work. The picture is "
+                       "the same. Where the Xbox's CPU runs in a hypervisor (Windows, Linux). Applies "
+                       "when a game next starts.")),
+    CT_CORE_OPTION_CHOICE("xbox_gpu_speed", "GPU speed (testing)", 1, gpu_speed_choices,
+        CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Advanced"),
+        CT_OPTION_HELP("For testing: the game sees the GPU's work done this many times faster "
+                       "than this computer's GPU does it, in HLE timing. What the GPU really "
+                       "takes beyond that falls behind. Applies at once.")),
+    CT_CORE_OPTION_BOOL("xbox_cpu_cycles", "Count CPU cycles (uncapped)", 1,
+        CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Advanced"),
+        CT_OPTION_HELP("Uncapped HLE: count the CPU's modeled cycles, for measuring its speed (MHz, "
+                       "behind). The game never sees them either way. Applies at the next frame.")),
     CT_CORE_OPTION_CHOICE("xbox_av_pack", "AV pack", 0, av_pack_choices,
         CT_OPTION_CATEGORY("Advanced"),
         CT_OPTION_HELP("The AV cable the console has. Digital audio needs the Advanced or HDTV pack, 480p "

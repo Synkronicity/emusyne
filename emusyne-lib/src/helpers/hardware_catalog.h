@@ -147,6 +147,8 @@ struct core_option_description {
     catalog_id required_capability_id{};
     bool has_legacy_value{false};
     i64 legacy_integer{};
+    // What a settings screen tells the user who moves the option off its default.
+    std::string_view leave_warning{};
 };
 inline i64 core_option_unrecorded_value(const core_option_description &option) {
     return option.has_legacy_value ? option.legacy_integer : option.default_integer;

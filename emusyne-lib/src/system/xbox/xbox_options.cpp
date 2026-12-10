@@ -16,6 +16,7 @@ void core::option_changed(const char *key, i32 value) {
     if (!std::strcmp(key, "xbox_fast_sse")) sse_exact_request.store(value == 0, std::memory_order_release);
     if (!std::strcmp(key, "xbox_gpu_speed") && value >= 1 && value <= 8)
         gpu_speed.store(static_cast<u32>(value), std::memory_order_relaxed);
+    // No setting offers the GPU's timing: tests and recordings name it by its number.
     if (!std::strcmp(key, "xbox_gpu_timing") && value >= 0 && value <= 3) {
         gpu_timing_option.store(static_cast<gpu_timing>(value), std::memory_order_relaxed);
         gpu_timing_changed.store(true, std::memory_order_release);

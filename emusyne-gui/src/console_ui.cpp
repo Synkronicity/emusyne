@@ -2636,6 +2636,10 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         if (live && is_live_audio &&
             (xbox_audio_route_key(opt->key) || std::strcmp(opt->key, "head_tracking") == 0))
             app.fsys->apply_live_xbox_audio(app.settings);
+        // Off the default of an option that warns about it.
+        if (opt->description && !opt->description->leave_warning.empty() &&
+            prev_value == opt->description->default_integer && opt->value != prev_value)
+            notify(std::string(opt->description->leave_warning));
         break;
     }
     case settings_row::advanced_toggle: {
