@@ -445,7 +445,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
         // A small texture with a packed tail (its smaller side 16 texels or less): its base at its place
         // in the tail (xenos_texture.h packed_place), the rows above it copied too.
         u32 base_x = 0, base_y = 0;
-        if (dimension == 1 && !stacked && ((c[5] >> 11) & 1) && packed_place(width, height, 0, texture_compressed(format) ? 4 : 1, base_x, base_y)) {
+        if ((dimension == 1 || dimension == 3) && ((c[5] >> 11) & 1) && packed_place(width, height, 0, texture_compressed(format) ? 4 : 1, base_x, base_y)) {
             report_unmodelled("xenos draw", "a texture with packed mips small enough to sit in its tail: its base at its place there, "
                                             "its other levels not read (the base's own surface)");
         }
@@ -535,8 +535,8 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             out.texture_links[slot] = address + 1;
             continue;
         }
-        // Its mip levels (a 2D texture's, those stored on their own and a packed tail's; not a cube's
-        // or a stacked or 3D texture's): their bytes from the mip address, copied beside the base's,
+        // Its mip levels (a 2D, cube or stacked texture's, those stored on their own and a packed tail's;
+        // not a 3D texture's): their bytes from the mip address, copied beside the base's,
         // the renderer's image given those levels. None where they lie in a pending resolve, or
         // with XBOX360_MIPS=0 (the base alone, as before 2026-12-09).
         static const bool mips_off = [] {
@@ -545,10 +545,11 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
         }();
         const u32 mip_address = c[5] & ~0xfffu;
         u32 mip_count = 0, mip_bytes = 0;
-        if (!mips_off && dimension == 1 && !stacked && mip_address && ((c[4] >> 6) & 0xf)) {
+        if (!mips_off && (dimension == 1 || dimension == 3) && mip_address && ((c[4] >> 6) & 0xf)) {
             mip_level levels[MAX_MIP_LEVELS];
-            mip_count = mip_levels(format, width, height, tiled, (c[5] >> 11) & 1, (c[4] >> 6) & 0xf, levels);
-            if (mip_count) mip_bytes = levels[mip_count - 1].offset + levels[mip_count - 1].bytes;
+            const u32 layers = dimension == 3 ? 6 : depth;
+            mip_count = mip_levels(format, width, height, tiled, (c[5] >> 11) & 1, (c[4] >> 6) & 0xf, levels, layers);
+            if (mip_count) mip_bytes = levels[mip_count - 1].offset + levels[mip_count - 1].bytes * layers;
             if (mip_count && (u64{mip_address} + mip_bytes > ram_size || overlaps_pending(mip_address, mip_bytes))) mip_count = mip_bytes = 0;
         }
         // XBOX360_TEXTURE_LOG=1 (a debugging aid): each texture a draw binds, the first time its
@@ -975,19 +976,15 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // BioShock Infinite resolves 16x16 blocks from x = 32 of a 512x16 target into 16x16
         // textures (pitch 32): with the rectangle at the same place in the destination, the base
         // Direct3D gives puts the block one macro tile on (inferred: the texture's address a
-        // later fetch reads would settle it). Past its height: not seen.
+        // later fetch reads would settle it). Past its height the same, bands on from the
+        // surface's: Ridge Racer 6 resolves 32x32 blocks from (208,312) of a 1440-wide target
+        // into 64x40 textures (Xenia's notes give the destination as the source's rectangle at the
+        // same place, its address the tiled layout's from the base, its height no bound).
         const u32 aligned_pitch = (pitch + 31) & ~31u;
-        if (out.rect_y + out.rect_h > ((height + 31) & ~31u)) {
-            // The stop's reason is short (the CP's 200 bytes): the rest to the log.
-            std::fprintf(stderr,
-                         "[xenos draw] the resolve: rectangle %u,%u %ux%u, destination %ux%u at %08x info %08x; surface %08x colour %08x, "
-                         "window offset %08x, scissor %08x %08x, mode control %08x\n",
-                         out.rect_x, out.rect_y, out.rect_w, out.rect_h, pitch, height, out.reg(CTX::RB_COPY_DEST_BASE), info,
-                         out.reg(CTX::RB_SURFACE_INFO), out.reg(CTX::color_info(out.resolve_source() & 3)),
-                         out.reg(CTX::PA_SC_WINDOW_OFFSET), out.reg(CTX::PA_SC_WINDOW_SCISSOR_TL), out.reg(CTX::PA_SC_WINDOW_SCISSOR_BR),
-                         out.reg(CTX::PA_SU_SC_MODE_CNTL));
-            return fail(why, why_size, "a resolve past its destination's height", out.reg(CTX::RB_COPY_DEST_PITCH));
-        }
+        const bool past_height = out.rect_y + out.rect_h > ((height + 31) & ~31u);
+        if (past_height)
+            report_unmodelled("xenos draw", "a resolve rectangle past its destination's height: its texels where the tiled layout puts them, "
+                                            "bands on from the surface's (Xenia's notes)");
         if (out.reg(CTX::RB_COPY_DEST_BASE) & 0xfff)
             return fail(why, why_size, "a resolve destination not on a 4 KB boundary", out.reg(CTX::RB_COPY_DEST_BASE));
         // The destination as it is: the rectangle is written into it, the rest kept. Where a
@@ -999,7 +996,7 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // buffer as three 240-row tiles at bases 224 and 480 rows on, the last at 1fc9d000 with
         // 720 rows from there running past 512 MB. Past the pitch, to its last macro tile.
         const u32 dest_log2 = half_dest || (wide_source && dest_format == 30) ? 1 : wide_source && (dest_format == 26 || dest_format == 32) ? 3 : 2;
-        u32 dest_bytes = tiled_bytes_2d(pitch, std::min(height, out.rect_y + out.rect_h), dest_log2);
+        u32 dest_bytes = tiled_bytes_2d(pitch, past_height ? out.rect_y + out.rect_h : std::min(height, out.rect_y + out.rect_h), dest_log2);
         if (out.rect_x + out.rect_w > aligned_pitch) {
             report_unmodelled("xenos draw", "a resolve rectangle past its destination's pitch: its texels where the tiled layout puts them, "
                                             "macro tiles on from its rows' (inferred)");

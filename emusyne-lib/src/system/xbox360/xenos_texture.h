@@ -159,9 +159,11 @@ struct mip_level {
 bool packed_place(u32 width, u32 height, u32 level, u32 block, u32 &x, u32 &y);
 constexpr u32 MAX_MIP_LEVELS = 13;
 // Levels 1 up to `max_level` (dword 4 bits 6-9), into `out` (level 1 first; those stored on their own,
-// then a packed tail's after level 0, all at the tail's offset, each at its place). Formerly
-// first); their count.
-u32 mip_levels(u32 format, u32 width, u32 height, bool tiled, bool packed, u32 max_level, mip_level *out);
+// then a packed tail's after level 0, all at the tail's offset, each at its place); their count. A
+// cube's or stacked texture's (`layers` of them): each level's layers one after another, `bytes`
+// apart, then the next level (Xenia's notes on the layout: the level's slice stride times the array
+// size).
+u32 mip_levels(u32 format, u32 width, u32 height, bool tiled, bool packed, u32 max_level, mip_level *out, u32 layers = 1);
 
 // A cube map's faces follow each other, each from a 4 KB boundary (Xenia's subresource alignment,
 // documentation only): face n at n times this from the texture's address.

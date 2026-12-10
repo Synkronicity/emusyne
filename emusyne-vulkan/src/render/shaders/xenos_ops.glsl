@@ -371,13 +371,37 @@ vec4 xenos_texture_weights(const uint slot, const vec4 coord, const uint denorma
 // bias of the cube operation's results: s - 1 is the face's u). The renderer stacks the six faces
 // in one image, face n in its rows n h to (n + 1) h - 1; v is kept within the face's own rows'
 // centres, so filtering takes nothing from the next face (seams are not filtered across faces).
+// Its levels stacked the same way (the renderer's), so a sample's level comes from the face's own
+// coordinates: in a pixel shader their gradients (v's a sixth, the image six faces tall), where the
+// quad stays on one face; where it crosses to another along one axis, the other axis's gradient
+// stands for both (along both, none: the top level). The stacked image's own gradient jumps a face
+// there, and with it the level, which drew the seams of the coarsest. v is kept half a texel of the
+// coarser level sampled from the face's edges, so a level does not blend in the next face's rows.
 vec4 xenos_texture_cube(const uint slot, const vec4 coord, const uint denormalized, const vec4 offset, const vec4 lod, const vec4 reg) {
     const uint b = xenos_constants.texture_binding[slot];
-    const float rows = float(textureSize(xenos_textures[b], 0).y) / 6.0;
+    const vec2 size = vec2(textureSize(xenos_textures[b], 0));
+    const float rows = size.y / 6.0, top = float(textureQueryLevels(xenos_textures[b]) - 1);
     const float face = clamp(floor(coord.z + 0.5), 0.0, 5.0);
-    const vec2 st = vec2(coord.x - 1.0, clamp(coord.y - 1.0, 0.5 / rows, 1.0 - 0.5 / rows));
+    const float l = xenos_lod(slot, lod, reg);
+#ifdef XENOS_VERTEX
+    const float level = clamp(l, 0.0, top);
+#else
+    vec2 dx = vec2(dFdx(coord.x), dFdx(coord.y) / 6.0), dy = vec2(dFdy(coord.x), dFdy(coord.y) / 6.0);
+    const bool across_x = dFdx(face) != 0.0, across_y = dFdy(face) != 0.0;
+    const vec2 own_x = dx;
+    if (across_x) dx = across_y ? vec2(0.0) : dy;
+    if (across_y) dy = across_x ? vec2(0.0) : own_x;
+    const float level = clamp(lod.y != 0.0 ? l : l + log2(max(max(length(dx * size), length(dy * size)), 1e-8)), 0.0, top);
+#endif
+    const float margin = min(0.5 * exp2(ceil(level)) / rows, 0.5);
+    const vec2 st = vec2(coord.x - 1.0, clamp(coord.y - 1.0, margin, 1.0 - margin));
     const vec2 uv = vec2(st.x, (face + st.y) / 6.0);
-    const vec4 t = xenos_texel_signs(slot, xenos_sample(b, slot, uv, lod, reg));
+#ifdef XENOS_VERTEX
+    const vec4 sampled = textureLod(xenos_textures[b], uv, l);
+#else
+    const vec4 sampled = lod.y != 0.0 ? textureLod(xenos_textures[b], uv, l) : textureGrad(xenos_textures[b], uv, dx * exp2(l), dy * exp2(l));
+#endif
+    const vec4 t = xenos_texel_signs(slot, sampled);
     const uint swizzle = xenos_constants.fetch[6u * slot + 3u] >> 1;
     return vec4(xenos_select(t, swizzle & 7u), xenos_select(t, (swizzle >> 3) & 7u), xenos_select(t, (swizzle >> 6) & 7u),
                 xenos_select(t, (swizzle >> 9) & 7u));
@@ -400,7 +424,20 @@ vec4 xenos_texture_3d(const uint slot, const vec4 coord, const uint denormalized
     if (denormalized != 0u) c /= vec3(size.x, rows, depth);
     c += offset.xyz / vec3(size.x, rows, depth);
     const float w = clamp(c.z * depth - 0.5, 0.0, depth - 1.0), s0 = between ? floor(w) : floor(w + 0.5), s1 = min(s0 + 1.0, depth - 1.0);
-    const float v = clamp(c.y, 0.5 / rows, 1.0 - 0.5 / rows);
+    // A stacked texture's levels are stacked the same way: v half a texel of the coarser level
+    // sampled from its slice's edges (the level the image's own gradients give; within a slice
+    // they are the slice's).
+    float level = 0.0;
+    if (textureQueryLevels(xenos_textures[b]) > 1) {
+#ifdef XENOS_VERTEX
+        level = xenos_lod(slot, lod, reg);
+#else
+        level = lod.y != 0.0 ? xenos_lod(slot, lod, reg) : textureQueryLod(xenos_textures[b], vec2(c.x, (s0 + c.y) / depth)).y + xenos_lod(slot, lod, reg);
+#endif
+        level = clamp(level, 0.0, float(textureQueryLevels(xenos_textures[b]) - 1));
+    }
+    const float margin = min(0.5 * exp2(ceil(level)) / rows, 0.5);
+    const float v = clamp(c.y, margin, 1.0 - margin);
     const vec2 uv0 = vec2(c.x, (s0 + v) / depth), uv1 = vec2(c.x, (s1 + v) / depth);
     const vec4 t = xenos_texel_signs(slot, mix(xenos_sample(b, slot, uv0, lod, reg), xenos_sample(b, slot, uv1, lod, reg), between ? w - s0 : 0.0));
     const uint swizzle = xenos_constants.fetch[6u * slot + 3u] >> 1;

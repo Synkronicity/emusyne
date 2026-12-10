@@ -3401,12 +3401,16 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             const std::vector<u8> *mip_bytes = nullptr;
             std::array<size_t, X::MAX_MIP_LEVELS> mip_staging{};
             size_t staging_bytes = size_t{width} * rows * texel_bytes;
-            if (c.texture_mips[slot] >= 0 && faces == 1) {
+            // A cube's or stacked texture's levels: each its faces or layers stacked as the base's are,
+            // so only those levels whose faces are whole rows of the image's own level (its height
+            // halved that many times without a remainder).
+            if (c.texture_mips[slot] >= 0 && !volume) {
                 mip_bytes = &c.memory[static_cast<size_t>(c.texture_mips[slot])].bytes;
-                mip_count = X::mip_levels(f[1] & 0x3f, width, height, tiled, (f[5] >> 11) & 1, (f[4] >> 6) & 0xf, mips);
+                mip_count = X::mip_levels(f[1] & 0x3f, width, height, tiled, (f[5] >> 11) & 1, (f[4] >> 6) & 0xf, mips, faces);
+                if (faces > 1) mip_count = std::min<u32>(mip_count, static_cast<u32>(std::countr_zero(height)));
                 for (u32 level = 0; level < mip_count; ++level) {
                     mip_staging[level] = staging_bytes;
-                    staging_bytes += size_t{mips[level].width} * mips[level].height * texel_bytes;
+                    staging_bytes += size_t{mips[level].width} * mips[level].height * faces * texel_bytes;
                 }
             }
             image img;
@@ -3640,8 +3644,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             };
             // A small texture with a packed tail: its base at its place there (the capture's).
             u32 base_x = 0, base_y = 0;
-            if (faces == 1 && !volume && ((f[5] >> 11) & 1))
-                X::packed_place(width, height, 0, X::texture_compressed(f[1] & 0x3f) ? 4 : 1, base_x, base_y);
+            if (!volume && ((f[5] >> 11) & 1)) X::packed_place(width, height, 0, X::texture_compressed(f[1] & 0x3f) ? 4 : 1, base_x, base_y);
             for (u32 face = 0; face < faces; ++face) {
                 const size_t from = size_t{face} * stride;
                 decode_at(bytes.data() + std::min(from, bytes.size()), bytes.size() > from ? bytes.size() - from : 0, pitch, base_x, base_y,
@@ -3668,8 +3671,11 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             for (u32 level = 0; level < mip_count; ++level) {
                 const X::mip_level &m = mips[level];
                 const size_t avail = mip_bytes ? mip_bytes->size() : 0;
-                decode_at(mip_bytes->data() + std::min<size_t>(m.offset, avail), avail > m.offset ? avail - m.offset : 0, m.pitch, m.x, m.y,
-                          m.width, m.height, static_cast<u8 *>(staging.mapped) + mip_staging[level]);
+                for (u32 face = 0; face < faces; ++face) {
+                    const size_t from = m.offset + size_t{face} * m.bytes;
+                    decode_at(mip_bytes->data() + std::min(from, avail), avail > from ? avail - from : 0, m.pitch, m.x, m.y, m.width, m.height,
+                              static_cast<u8 *>(staging.mapped) + mip_staging[level] + size_t{face} * m.width * m.height * texel_bytes);
+                }
             }
             // XBOX360_MIP_CHECK=1: a small texture whose base sits in its packed tail, its level 1 there (the
             // same surface) against a 2x2 box of the base at its place (the first 30).
@@ -3702,8 +3708,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             // a level read from the wrong place (another level, or none) differs far more than a
             // filtered one.
             if (static const bool mip_check = std::getenv("XBOX360_MIP_CHECK") != nullptr; mip_check && mip_count && host == VK_FORMAT_R8G8B8A8_UNORM) {
-                static u32 checked = 0;
-                if (const u32 k = checked++; k < 40 || (k >= 1000 && k < 1030) || (k >= 3000 && k < 3030)) {
+                static u32 checked = 0, layered = 0;
+                if (const u32 k = faces > 1 ? 0 : checked++; faces > 1 ? layered++ < 30 : k < 40 || (k >= 1000 && k < 1030) || (k >= 3000 && k < 3030)) {
                     std::string line;
                     u32 pw = width, ph = height;
                     const u8 *prev = static_cast<const u8 *>(staging.mapped);
@@ -3756,8 +3762,9 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                         }
                         prev = cur, pw = m.width, ph = m.height;
                     }
-                    std::fprintf(stderr, "[xenos renderer] XBOX360_MIP_CHECK %08x format %u %ux%u%s levels %u-%u:%s\n", f[1] & ~0xfffu, f[1] & 0x3f, width,
-                                 height, (f[5] >> 11) & 1 ? " packed" : "", (f[4] >> 2) & 0xf, (f[4] >> 6) & 0xf, line.c_str());
+                    std::fprintf(stderr, "[xenos renderer] XBOX360_MIP_CHECK %08x format %u %ux%u%s%s levels %u-%u:%s\n", f[1] & ~0xfffu, f[1] & 0x3f, width,
+                                 height, cube ? " cube" : stacked ? " stacked" : "", (f[5] >> 11) & 1 ? " packed" : "", (f[4] >> 2) & 0xf, (f[4] >> 6) & 0xf,
+                                 line.c_str());
                 }
             }
             vmaFlushAllocation(vk->allocator, staging.allocation, 0, VK_WHOLE_SIZE);
@@ -3770,7 +3777,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 VkBufferImageCopy &m = copies[1 + level];
                 m.bufferOffset = mip_staging[level];
                 m.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level + 1, 0, 1};
-                m.imageExtent = {mips[level].width, mips[level].height, 1};
+                m.imageExtent = {mips[level].width, mips[level].height * faces, 1};
             }
             vkCmdCopyBufferToImage(cb, staging.handle, img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1 + mip_count, copies.data());
             ++recording_makeup[7];

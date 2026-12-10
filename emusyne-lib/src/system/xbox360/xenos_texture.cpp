@@ -85,7 +85,7 @@ bool packed_place(u32 width, u32 height, u32 level, u32 block, u32 &x_blocks, u3
     return true;
 }
 
-u32 mip_levels(u32 format, u32 width, u32 height, bool tiled, bool packed, u32 max_level, mip_level *out) {
+u32 mip_levels(u32 format, u32 width, u32 height, bool tiled, bool packed, u32 max_level, mip_level *out, u32 layers) {
     if (!width || !height) return 0;
     const bool compressed = texture_compressed(format);
     const u32 block = compressed ? 4 : 1, block_bytes = 1u << (compressed ? block_bytes_log2(format) : texel_bytes_log2(format));
@@ -109,7 +109,7 @@ u32 mip_levels(u32 format, u32 width, u32 height, bool tiled, bool packed, u32 m
         m.width = std::max(width >> level, 1u);
         m.height = std::max(height >> level, 1u);
         m.bytes = (row_bytes * rows_blocks + 0xfffu) & ~0xfffu;
-        offset += m.bytes;
+        offset += m.bytes * layers;
     }
     // The packed tail after level 0: one surface from where its first level would start (its size
     // and pitch that level's), each of its levels at its place. (A tail from level 0, the base's own
