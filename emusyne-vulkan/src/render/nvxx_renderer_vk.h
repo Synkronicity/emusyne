@@ -277,6 +277,8 @@ private:
     };
     static fragment_words fragment_words_of(const draw_state_gpu &state);
     static void add_lod_biases(draw_state_gpu &state, const NVxx::graphics::draw_capture_t &draw);
+    void add_scale_lod_bias(draw_state_gpu &state, const NVxx::graphics::draw_capture_t &draw, u8 sampled,
+                            i32 scale_bias) const;
     VkPipeline get_generic_pipeline(const NVxx::graphics::render_state_t &state, topology assembly, NVxx::target_blend blend,
                                     u32 features);
     VkPipeline get_pipeline(const NVxx::graphics::render_state_t &state, topology assembly,

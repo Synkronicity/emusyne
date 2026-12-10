@@ -1343,6 +1343,32 @@ void NVxx_renderer::add_lod_biases(draw_state_gpu &state, const NVxx::graphics::
     if (state.window[18] | state.window[19]) state.params[15] |= biased_bit;
 }
 
+// Above 1x a draw's pixels are smaller than the console's, and a texture's level of detail, from its texels a pixel,
+// comes out lower by log2 of the scale. A swizzled target is a texture, its pixels the console's texels: there a
+// mipmapped stage reading memory, whose texels are the console's, takes the level the console does (Yager draws its
+// water's height map level by level from a mipmapped memory texture, each level from the one of its size; above 1x
+// each read a larger one, and the normal map made from them changed strength from level to level, a seam across the
+// water at each change: issue 85). A stage reading a target's image needs none, the image is at the scale too. The
+// shader adds the bias on every device (add_lod_biases): FILTER's own is in the sampler where the device has it.
+void NVxx_renderer::add_scale_lod_bias(draw_state_gpu &state, const NVxx::graphics::draw_capture_t &draw, u8 sampled,
+                                       i32 scale_bias) const {
+    if (draw.surface_state.type != 2) return;
+    bool any = false;
+    for (u32 stage = 0; stage < 4; ++stage) {
+        const auto &read = draw.stages[stage];
+        const u32 minify = read.filter >> 16 & 0x3f;
+        if (!(read.control0 & (1u << 30)) || ((sampled >> stage) & 1) || minify < 3 || minify > 6 ||
+            NVxx::depth_texture_bits((read.format >> 8) & 0xff) || NVxx::layout_of(read).levels < 2)
+            continue;
+        const i32 own = ctx->sampler_lod_bias ? 0 : NVxx::lod_bias_of(read);
+        u32 &word = state.window[18 + stage / 2];
+        const u32 shift = stage % 2 * 16;
+        word = (word & ~(0xffffu << shift)) | (static_cast<u32>(own + scale_bias) & 0xffff) << shift;
+        any = true;
+    }
+    if (any) state.params[15] |= biased_bit;
+}
+
 void NVxx_renderer::set_depth(draw_push &push, const NVxx::graphics::draw_capture_t &draw,
                               const NVxx::graphics::render_state_t &state, VkCommandBuffer command) {
     const f32 scale = push.depth_scale;
@@ -2911,6 +2937,8 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     std::vector<prepared_draw> &draws = prepared_draws;
     draws.clear();
     states.reserve(commands.size()); draws.reserve(commands.size());
+    // A level of detail as the console's in draws into swizzled targets above 1x (add_scale_lod_bias), in 1/256.
+    const i32 scale_bias = render_sixths > 6 ? static_cast<i32>(std::lround(256.0 * std::log2(render_sixths / 6.0))) : 0;
     const auto prepare_all = [&]<bool debug, bool check, bool lod_bias>() {
         for (const auto &command : commands) {
             const auto *draw_command = std::get_if<NVxx::graphics::draw_capture_t>(&command);
@@ -2920,6 +2948,11 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
             prepared.state_index = static_cast<u32>(states.size());
             states.push_back(make_state(*draw_command));
             if constexpr (lod_bias) add_lod_biases(states.back(), *draw_command);
+            if (scale_bias)
+                add_scale_lod_bias(states.back(), *draw_command,
+                                   work.sampled_targets.empty() ? 0xff
+                                                                : work.sampled_targets[static_cast<size_t>(&command - commands.data())],
+                                   scale_bias);
             draws.push_back(prepared);
         }
     };
