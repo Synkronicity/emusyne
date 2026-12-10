@@ -442,7 +442,14 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
         const u32 depth = dimension == 2 ? ((c[2] >> 22) & 0x3ff) + 1 : stacked ? ((c[2] >> 26) & 0x3f) + 1 : 1;
         if (!pitch || width > pitch) return fail(why, why_size, "a texture wider than its pitch", c[0]);
         const bool tiled = c[0] >> 31;
-        const u32 face = surface_bytes(format, pitch, height, tiled);
+        // A small texture with a packed tail (its smaller side 16 texels or less): its base at its place
+        // in the tail (xenos_texture.h packed_place), the rows above it copied too.
+        u32 base_x = 0, base_y = 0;
+        if (dimension == 1 && !stacked && ((c[5] >> 11) & 1) && packed_place(width, height, 0, texture_compressed(format) ? 4 : 1, base_x, base_y)) {
+            report_unmodelled("xenos draw", "a texture with packed mips small enough to sit in its tail: its base at its place there, "
+                                            "its other levels not read (the base's own surface)");
+        }
+        const u32 face = surface_bytes(format, pitch, height + base_y, tiled);
         // A 3D texture: copied as its slices rounded up to four, each a 2D surface (the XDK's 3D tiling
         // groups slices by four), so the copy spans it whatever its true layout; the renderer reads
         // each slice as a 2D surface, which the 3D tiling is not.
@@ -528,7 +535,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             out.texture_links[slot] = address + 1;
             continue;
         }
-        // Its mip levels stored on their own (a 2D texture's; the packed tail not yet, nor a cube's
+        // Its mip levels (a 2D texture's, those stored on their own and a packed tail's; not a cube's
         // or a stacked or 3D texture's): their bytes from the mip address, copied beside the base's,
         // the renderer's image given those levels. None where they lie in a pending resolve, or
         // with XBOX360_MIPS=0 (the base alone, as before 2026-12-09).

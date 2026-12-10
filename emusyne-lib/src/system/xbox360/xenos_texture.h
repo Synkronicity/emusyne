@@ -149,9 +149,17 @@ struct mip_level {
     u32 rows{};    // stored rows in texels
     u32 width{}, height{};
     u32 bytes{};   // to the next level
+    u32 x{}, y{};  // its place in the stored surface, in texels (a packed tail's level; else 0)
 };
+// The packed mip tail (dword 5 bit 11): the levels whose smaller side (in texels) is 16 or less share
+// one surface, each at a place of its own (Xenia's notes on the layout, texture_util's
+// GetPackedMipOffset; documentation only). Level `level`'s place there in texels, for a 2D texture
+// of `width` x `height`, rounded down to the format's block (`block`: 4 a compressed format's, else 1);
+// false where the level is not in the tail (its smaller side over 16).
+bool packed_place(u32 width, u32 height, u32 level, u32 block, u32 &x, u32 &y);
 constexpr u32 MAX_MIP_LEVELS = 13;
-// Levels 1 up to `max_level` (dword 4 bits 6-9) that are stored on their own, into `out` (level 1
+// Levels 1 up to `max_level` (dword 4 bits 6-9), into `out` (level 1 first; those stored on their own,
+// then a packed tail's after level 0, all at the tail's offset, each at its place). Formerly
 // first); their count.
 u32 mip_levels(u32 format, u32 width, u32 height, bool tiled, bool packed, u32 max_level, mip_level *out);
 

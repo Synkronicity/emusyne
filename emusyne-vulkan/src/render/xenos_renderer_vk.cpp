@@ -3629,10 +3629,23 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 }
             }
             };
+            // A surface decoded from its place in the stored one (a packed tail's: x, y in texels): the
+            // region up to it decoded, then its rectangle kept.
+            const auto decode_at = [&](const u8 *data, size_t size, u32 pitch_at, u32 x, u32 y, u32 w, u32 h, u8 *dst) {
+                if (!x && !y) return decode_surface(data, size, pitch_at, w, h, dst);
+                std::vector<u8> region(size_t{x + w} * (y + h) * texel_bytes);
+                decode_surface(data, size, pitch_at, x + w, y + h, region.data());
+                for (u32 r = 0; r < h; ++r)
+                    std::memcpy(dst + size_t{r} * w * texel_bytes, region.data() + (size_t{y + r} * (x + w) + x) * texel_bytes, size_t{w} * texel_bytes);
+            };
+            // A small texture with a packed tail: its base at its place there (the capture's).
+            u32 base_x = 0, base_y = 0;
+            if (faces == 1 && !volume && ((f[5] >> 11) & 1))
+                X::packed_place(width, height, 0, X::texture_compressed(f[1] & 0x3f) ? 4 : 1, base_x, base_y);
             for (u32 face = 0; face < faces; ++face) {
                 const size_t from = size_t{face} * stride;
-                decode_surface(bytes.data() + std::min(from, bytes.size()), bytes.size() > from ? bytes.size() - from : 0, pitch, width,
-                               height, static_cast<u8 *>(staging.mapped) + size_t{face} * width * height * texel_bytes);
+                decode_at(bytes.data() + std::min(from, bytes.size()), bytes.size() > from ? bytes.size() - from : 0, pitch, base_x, base_y,
+                          width, height, static_cast<u8 *>(staging.mapped) + size_t{face} * width * height * texel_bytes);
             }
             // XBOX360_TEXTURE_DUMP=address[,address...] (a debugging aid): that texture's decoded base
             // (its faces or slices stacked), its host texels as they are, written to
@@ -3655,8 +3668,97 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             for (u32 level = 0; level < mip_count; ++level) {
                 const X::mip_level &m = mips[level];
                 const size_t avail = mip_bytes ? mip_bytes->size() : 0;
-                decode_surface(mip_bytes->data() + std::min<size_t>(m.offset, avail), avail > m.offset ? avail - m.offset : 0, m.pitch,
-                               m.width, m.height, static_cast<u8 *>(staging.mapped) + mip_staging[level]);
+                decode_at(mip_bytes->data() + std::min<size_t>(m.offset, avail), avail > m.offset ? avail - m.offset : 0, m.pitch, m.x, m.y,
+                          m.width, m.height, static_cast<u8 *>(staging.mapped) + mip_staging[level]);
+            }
+            // XBOX360_MIP_CHECK=1: a small texture whose base sits in its packed tail, its level 1 there (the
+            // same surface) against a 2x2 box of the base at its place (the first 30).
+            if (static const bool mip_check = std::getenv("XBOX360_MIP_CHECK") != nullptr;
+                mip_check && (base_x || base_y) && ((f[4] >> 6) & 0xf) >= 1 && host == VK_FORMAT_R8G8B8A8_UNORM && faces == 1) {
+                static u32 checked = 0;
+                u32 x1 = 0, y1 = 0;
+                const u32 block = X::texture_compressed(f[1] & 0x3f) ? 4 : 1;
+                if (checked++ < 30 && X::packed_place(width, height, 1, block, x1, y1)) {
+                    const u32 w1 = std::max(width >> 1, 1u), h1 = std::max(height >> 1, 1u);
+                    std::vector<u8> one(size_t{w1} * h1 * 4);
+                    decode_at(bytes.data(), bytes.size(), pitch, x1, y1, w1, h1, one.data());
+                    const u8 *b0 = static_cast<const u8 *>(staging.mapped);
+                    double sum = 0;
+                    for (u32 y = 0; y < h1; ++y)
+                        for (u32 x = 0; x < w1; ++x)
+                            for (u32 ch = 0; ch < 4; ++ch) {
+                                u32 total = 0;
+                                for (u32 dy = 0; dy < 2; ++dy)
+                                    for (u32 dx = 0; dx < 2; ++dx)
+                                        total += b0[(size_t{std::min(height - 1, y * 2 + dy)} * width + std::min(width - 1, x * 2 + dx)) * 4 + ch];
+                                sum += std::abs(total / 4.0 - one[(size_t{y} * w1 + x) * 4 + ch]);
+                            }
+                    std::fprintf(stderr, "[xenos renderer] XBOX360_MIP_CHECK small %08x format %u %ux%u base at (%u,%u), level 1 at (%u,%u): %.1f\n",
+                                 f[1] & ~0xfffu, f[1] & 0x3f, width, height, base_x, base_y, x1, y1, sum / (double(w1) * h1 * 4));
+                }
+            }
+            // XBOX360_MIP_CHECK=1 (a debugging aid): each R8G8B8A8 texture's levels against a 2x2 box of the
+            // level before, as a mean difference a channel (0-255), the first 60 textures with levels:
+            // a level read from the wrong place (another level, or none) differs far more than a
+            // filtered one.
+            if (static const bool mip_check = std::getenv("XBOX360_MIP_CHECK") != nullptr; mip_check && mip_count && host == VK_FORMAT_R8G8B8A8_UNORM) {
+                static u32 checked = 0;
+                if (const u32 k = checked++; k < 40 || (k >= 1000 && k < 1030) || (k >= 3000 && k < 3030)) {
+                    std::string line;
+                    u32 pw = width, ph = height;
+                    const u8 *prev = static_cast<const u8 *>(staging.mapped);
+                    for (u32 level = 0; level < mip_count; ++level) {
+                        const X::mip_level &m = mips[level];
+                        const u8 *cur = static_cast<const u8 *>(staging.mapped) + mip_staging[level];
+                        double sum = 0;
+                        for (u32 y = 0; y < m.height; ++y)
+                            for (u32 x = 0; x < m.width; ++x)
+                                for (u32 ch = 0; ch < 4; ++ch) {
+                                    u32 total = 0, n = 0;
+                                    for (u32 dy = 0; dy < 2; ++dy)
+                                        for (u32 dx = 0; dx < 2; ++dx) {
+                                            const u32 sx = std::min(pw - 1, x * 2 + dx), sy = std::min(ph - 1, y * 2 + dy);
+                                            total += prev[(size_t{sy} * pw + sx) * 4 + ch], ++n;
+                                        }
+                                    sum += std::abs(double(total) / n - cur[(size_t{y} * m.width + x) * 4 + ch]);
+                                }
+                        char part[96];
+                        const double mean = sum / (double(m.width) * m.height * 4);
+                        std::snprintf(part, sizeof part, " %u:%ux%u%s %.1f", level + 1, m.width, m.height, m.x || m.y ? "t" : "", mean);
+                        line += part;
+                        // A packed level far off: where in its tail surface (up to 128 texels square) the
+                        // box of the level before matches best.
+                        if (mean > 6 && (m.x || m.y) && mip_bytes) {
+                            const u32 tw = std::min(m.pitch, 128u), th = std::min(m.rows, 128u), step = X::texture_compressed(f[1] & 0x3f) ? 4 : 1;
+                            std::vector<u8> tail(size_t{tw} * th * 4);
+                            const size_t avail = mip_bytes->size();
+                            decode_surface(mip_bytes->data() + std::min<size_t>(m.offset, avail), avail > m.offset ? avail - m.offset : 0, m.pitch, tw, th,
+                                           tail.data());
+                            double best = 1e9;
+                            u32 bx = 0, by = 0;
+                            for (u32 oy = 0; oy + m.height <= th; oy += step)
+                                for (u32 ox = 0; ox + m.width <= tw; ox += step) {
+                                    double d = 0;
+                                    for (u32 y = 0; y < m.height; ++y)
+                                        for (u32 x = 0; x < m.width; ++x)
+                                            for (u32 ch = 0; ch < 4; ++ch) {
+                                                u32 total = 0;
+                                                for (u32 dy = 0; dy < 2; ++dy)
+                                                    for (u32 dx = 0; dx < 2; ++dx)
+                                                        total += prev[(size_t{std::min(ph - 1, y * 2 + dy)} * pw + std::min(pw - 1, x * 2 + dx)) * 4 + ch];
+                                                d += std::abs(total / 4.0 - tail[(size_t{oy + y} * tw + ox + x) * 4 + ch]);
+                                            }
+                                    d /= double(m.width) * m.height * 4;
+                                    if (d < best) best = d, bx = ox, by = oy;
+                                }
+                            std::snprintf(part, sizeof part, " [at (%u,%u), best (%u,%u) %.1f]", m.x, m.y, bx, by, best);
+                            line += part;
+                        }
+                        prev = cur, pw = m.width, ph = m.height;
+                    }
+                    std::fprintf(stderr, "[xenos renderer] XBOX360_MIP_CHECK %08x format %u %ux%u%s levels %u-%u:%s\n", f[1] & ~0xfffu, f[1] & 0x3f, width,
+                                 height, (f[5] >> 11) & 1 ? " packed" : "", (f[4] >> 2) & 0xf, (f[4] >> 6) & 0xf, line.c_str());
+                }
             }
             vmaFlushAllocation(vk->allocator, staging.allocation, 0, VK_WHOLE_SIZE);
             image_barrier(cb, img.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,

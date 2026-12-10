@@ -64,6 +64,27 @@ u32 slice_stride(u32 format, u32 pitch, u32 height, bool tiled) {
     return face_stride(surface_bytes(format, pitch, rows * block, tiled));
 }
 
+bool packed_place(u32 width, u32 height, u32 level, u32 block, u32 &x_blocks, u32 &y_blocks) {
+    const auto log2_ceil = [](u32 v) { return v <= 1 ? 0u : 32u - static_cast<u32>(std::countl_zero(v - 1)); };
+    const u32 lw = log2_ceil(width), lh = log2_ceil(height), smaller = std::min(lw, lh);
+    x_blocks = y_blocks = 0;
+    if (smaller > 4 + level) return false;
+    const u32 first = smaller > 4 ? smaller - 4 : 0, n = level - first;
+    // The first three: 16, 8, 4 blocks along the shorter side's axis from the origin (a wider than
+    // tall tail stacks them down, the rest across); then each half the one before along the longer
+    // side's.
+    if (n < 3) {
+        if (lw > lh) y_blocks = 16u >> n;
+        else x_blocks = 16u >> n;
+    } else if (lw > lh) {
+        x_blocks = (1u << (lw - first)) >> (n - 2);
+    } else {
+        y_blocks = (1u << (lh - first)) >> (n - 2);
+    }
+    x_blocks -= x_blocks % block, y_blocks -= y_blocks % block;
+    return true;
+}
+
 u32 mip_levels(u32 format, u32 width, u32 height, bool tiled, bool packed, u32 max_level, mip_level *out) {
     if (!width || !height) return 0;
     const bool compressed = texture_compressed(format);
@@ -89,6 +110,31 @@ u32 mip_levels(u32 format, u32 width, u32 height, bool tiled, bool packed, u32 m
         m.height = std::max(height >> level, 1u);
         m.bytes = (row_bytes * rows_blocks + 0xfffu) & ~0xfffu;
         offset += m.bytes;
+    }
+    // The packed tail after level 0: one surface from where its first level would start (its size
+    // and pitch that level's), each of its levels at its place. (A tail from level 0, the base's own
+    // surface, holds its levels there: not listed.)
+    if (packed && packed_level >= 1 && packed_level < 32) {
+        const u32 tail_last = std::min({max_level, levels_for_size, MAX_MIP_LEVELS});
+        const u32 w = std::max(pow2_w >> packed_level, 1u), h = std::max(pow2_h >> packed_level, 1u);
+        u32 pitch_blocks = ((w + block - 1) / block + 31) & ~31u;
+        const u32 rows_blocks = ((h + block - 1) / block + 31) & ~31u;
+        u32 row_bytes = pitch_blocks * block_bytes;
+        if (!tiled) row_bytes = (row_bytes + 255) & ~255u, pitch_blocks = row_bytes / block_bytes;
+        const u32 bytes = (row_bytes * rows_blocks + 0xfffu) & ~0xfffu;
+        for (u32 level = packed_level; level <= tail_last && n < MAX_MIP_LEVELS; ++level) {
+            u32 xb = 0, yb = 0;
+            packed_place(width, height, level, block, xb, yb);
+            mip_level &m = out[n++];
+            m.offset = offset;
+            m.pitch = pitch_blocks * block;
+            m.rows = rows_blocks * block;
+            m.width = std::max(width >> level, 1u);
+            m.height = std::max(height >> level, 1u);
+            m.bytes = bytes;
+            m.x = xb;
+            m.y = yb;
+        }
     }
     return n;
 }
