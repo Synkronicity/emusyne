@@ -5,6 +5,14 @@
 #include "helpers/test_env.h"
 #include "disc_image.h"
 
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
 namespace headless {
 
 // ---- small helpers ---------------------------------------------------------
@@ -230,8 +238,78 @@ const bool g_xbox_scans_every_frame = [] {
     return eyes && std::atoi(eyes) > 0;
 }();
 #endif
+namespace {
+struct png_job {
+    std::string path;
+    u32 width{}, height{};
+    std::vector<u8> rgba;
+};
+// The writer: one thread, started at the first still, never torn down (flushed at exit). At most
+// MAX_QUEUED stills wait (~3.7 MB each at 720p); more, and the caller waits for room.
+struct png_writer {
+    static constexpr size_t MAX_QUEUED = 24;
+    std::mutex lock;
+    std::condition_variable changed;
+    std::deque<png_job> jobs;
+    bool writing{};
+    png_writer() {
+        std::thread([this] { run(); }).detach();
+        std::atexit([] { flush_png_writes(); });
+    }
+    void run() {
+        for (;;) {
+            png_job job;
+            {
+                std::unique_lock held(lock);
+                changed.wait(held, [&] { return !jobs.empty(); });
+                job = std::move(jobs.front());
+                jobs.pop_front();
+                writing = true;
+            }
+            changed.notify_all();
+            if (!stbi_write_png(job.path.c_str(), static_cast<i32>(job.width), static_cast<i32>(job.height), 4, job.rgba.data(),
+                                static_cast<i32>(job.width * 4)))
+                fprintf(stderr, "[headless] could not write the still %s\n", job.path.c_str());
+            {
+                const std::lock_guard held(lock);
+                writing = false;
+            }
+            changed.notify_all();
+        }
+    }
+};
+png_writer &writer() {
+    static png_writer *w = new png_writer; // never destroyed: its thread outlives static destruction
+    return *w;
+}
+} // namespace
+
+bool write_png_later(const char *path, u32 width, u32 height, const void *rgba) {
+    if (!path || !rgba || !width || !height) return false;
+    png_job job;
+    job.path = path;
+    job.width = width;
+    job.height = height;
+    job.rgba.resize(size_t{width} * height * 4);
+    std::memcpy(job.rgba.data(), rgba, job.rgba.size());
+    png_writer &w = writer();
+    {
+        std::unique_lock held(w.lock);
+        w.changed.wait(held, [&] { return w.jobs.size() < png_writer::MAX_QUEUED; });
+        w.jobs.push_back(std::move(job));
+    }
+    w.changed.notify_all();
+    return true;
+}
+
+void flush_png_writes() {
+    png_writer &w = writer();
+    std::unique_lock held(w.lock);
+    w.changed.wait(held, [&] { return w.jobs.empty() && !w.writing; });
+}
+
 bool write_png(const char *path, u32 width, u32 height, const void *rgba) {
-    if (!g_shots_through_host) return stbi_write_png(path, static_cast<i32>(width), static_cast<i32>(height), 4, rgba, static_cast<i32>(width * 4)) != 0;
+    if (!g_shots_through_host) return write_png_later(path, width, height, rgba);
     shot_png_request request{};
     snprintf(request.path, sizeof(request.path), "%s", path);
     request.rgba = rgba;

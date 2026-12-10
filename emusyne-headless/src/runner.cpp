@@ -154,8 +154,9 @@ static bool apply_replay_topology(jsm_system *system, emulation_session *devices
 }
 
 static i32 serve_shot_png(void *, void *request) noexcept {
+    // Queued for the writer thread (headless.h write_png_later): the encode off the guest's thread.
     auto &r = *static_cast<shot_png_request *>(request);
-    r.ok = stbi_write_png(r.path, r.width, r.height, 4, r.rgba, r.width * 4);
+    r.ok = r.width > 0 && r.height > 0 && write_png_later(r.path, static_cast<u32>(r.width), static_cast<u32>(r.height), r.rgba);
     return 0;
 }
 
@@ -267,6 +268,10 @@ static bool unbind_headless_resource(machine_instance &machine, const run_config
 
 i32 run_game(const run_config &input_config)
 {
+    // Every still queued (write_png_later) on disk before the run returns.
+    struct flush_stills {
+        ~flush_stills() { flush_png_writes(); }
+    } stills_written;
     run_config cfg = input_config;
     if (!el1::allow_execution_mode(!cfg.el1)) return 1;
     if (el1::x86_machines_cannot_run() && (jsm::pc_system(cfg.kind) || cfg.kind == jsm::systems::XBOX)) {

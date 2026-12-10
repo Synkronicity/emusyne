@@ -299,6 +299,12 @@ void apply_inputs(const std::vector<physical_io_device *> &pads, const run_confi
 void apply_inputs(const std::vector<physical_io_device *> &pads, const run_config &cfg, u64 frame);
 void apply_inputs(physical_io_device *pad, const run_config &cfg, u64 frame);
 bool write_png(const char *path, u32 width, u32 height, const void *rgba);
+// A still's PNG encoded and written on a writer thread of its own (the pixels copied first): a
+// 720p deflate took ~100 ms of the thread that called it, which for the 360 is the host thread
+// running its thread 0, so stills every few frames slowed the game being watched. Failures print.
+// write_png_later queues it (false: not queued); flush_png_writes waits for every queued one.
+bool write_png_later(const char *path, u32 width, u32 height, const void *rgba);
+void flush_png_writes();
 void save_shot(jsm_system *sys, const std::vector<physical_io_device *> &disps, const run_config &cfg,
                u64 frame, void *rgba, u32 &out_w, u32 &out_h);
 bool build_rom_mfs(multi_file_set *mfs, const std::string &path, chd_async_owner *owner = nullptr);
