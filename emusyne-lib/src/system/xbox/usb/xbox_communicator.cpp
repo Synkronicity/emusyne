@@ -108,7 +108,15 @@ void communicator::bus_reset() {
     frame_count = 0;
 }
 
-bool communicator::configure(u8 value) { return value <= 1; }
+// A driver that sets the device up a second time took it for removed and found it again (after a reset of its port,
+// or of the controller's hub after failed transfers): a game drops what it had open on it. Said in the log.
+bool communicator::configure(u8 value) {
+    if (value > 1) return false;
+    if (value && configurations++)
+        std::fprintf(stderr, "[xbox-usb] %s: set up again by the console's USB driver (a game sees the device removed "
+                             "and plugged back in)\n", voice.voice.label);
+    return true;
+}
 
 void communicator::start_of_frame() { ++frame_count; }
 

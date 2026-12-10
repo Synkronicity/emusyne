@@ -869,10 +869,13 @@ void reconcile_follow_plugs(full_system &fsys, const AppSettings &settings, cons
         leaving.push_back(entry.second);
         return true;
     });
+    // Each change is logged: a game sees a device it holds go away (a microphone game says its microphone is gone).
     for (const full_system::follow_plug &plug : leaving) {
         const controller_port *port = port_numbered(plug.port);
-        if (port && port->occupant && port->occupant->id.value == plug.type && port->parent && !port->built_in)
-            set_port(port->parent, port->port_id, "");
+        if (port && port->occupant && port->occupant->id.value == plug.type && port->parent && !port->built_in &&
+            set_port(port->parent, port->port_id, ""))
+            std::printf("\n[peripherals] port %d: %s taken out, as no input uses the port now\n", plug.port,
+                        plug.type.c_str());
     }
     if (!leaving.empty()) ports = running_controller_ports(&fsys, core_key);
     // Empty ports an input wants get its device.
@@ -884,8 +887,10 @@ void reconcile_follow_plugs(full_system &fsys, const AppSettings &settings, cons
         if (!type) continue;
         peripheral_profile before, after;
         fsys.capture_layout(before);
-        if (set_port(port->parent, port->port_id, type->id.value) && fsys.capture_layout(after))
-            fsys.note_auto_plug(before, after, number);
+        if (!set_port(port->parent, port->port_id, type->id.value)) continue;
+        std::printf("\n[peripherals] port %d: %s plugged in for the %s that uses the port\n", number,
+                    std::string(type->id.value).c_str(), want_gun[number] ? "mouse" : "keyboard or pad");
+        if (fsys.capture_layout(after)) fsys.note_auto_plug(before, after, number);
     }
     // A title played with a microphone gets its device in a free expansion slot where no microphone is, unless the
     // user took it out for this game. Never in place of what a slot holds.
@@ -902,8 +907,11 @@ void reconcile_follow_plugs(full_system &fsys, const AppSettings &settings, cons
     if (settings.get_game_microphone_removed(fsys.sys->kind, fsys.port_layout_key)) return;
     const microphone_slots slots = scan_microphone_slots(*fsys.machine->devices, fsys.machine->root_device_id, microphone);
     if (slots.microphone || slots.free_port.empty()) return;
-    if (set_port(slots.free_parent, slots.free_port, microphone))
+    if (set_port(slots.free_parent, slots.free_port, microphone)) {
         fsys.auto_plugged[slots.free_path] = {microphone, slots.free_controller, true};
+        std::printf("\n[peripherals] %s: %s plugged in, as the game is played with one\n", slots.free_path.c_str(),
+                    microphone);
+    }
 }
 
 void imgui_emusyne_app::follow_inputs() {

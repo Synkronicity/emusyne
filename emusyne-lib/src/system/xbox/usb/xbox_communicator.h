@@ -53,6 +53,7 @@ private:
     bool agc{};
     bool frame_by_frame{};
     u32 frame_count{};
+    u32 configurations{}; // SET_CONFIGURATIONs that set it up, over its life
     // Microphone samples taken from the host and not yet sent, and the earpiece's received this frame.
     std::vector<f32> backlog, earpiece;
     // The jitter buffer. Silence goes out until `cushion` samples wait past a packet's own; then the samples

@@ -58,7 +58,12 @@ void controller::refresh_slots() {
     for (u8 n = 0; n < 2; ++n) {
         ::USB::device *present = slots[n] && slots[n]->mounted() ? static_cast<::USB::device *>(slots[n])
                                  : voices[n] && voices[n]->voice.enabled ? voices[n] : nullptr;
-        if (hub.ports[n + 1].attached != present) hub.attach(static_cast<u8>(n + 2), present);
+        if (hub.ports[n + 1].attached == present) continue;
+        // A device leaving its slot is a removal the game sees (a microphone game says its microphone is gone).
+        if (hub.ports[n + 1].attached)
+            std::fprintf(stderr, "[xbox-usb] controller %u slot %c: its device is out (the game sees it removed)\n",
+                         console_port ? console_port : 1u, n ? 'B' : 'A');
+        hub.attach(static_cast<u8>(n + 2), present);
     }
 }
 

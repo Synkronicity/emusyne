@@ -2,6 +2,7 @@
 #include "helpers/report_unmodelled.h"
 #include "device.h"
 #include <algorithm>
+#include <cstdio>
 
 namespace USB::OHCI {
 namespace {
@@ -173,8 +174,20 @@ device *core::find(u8 address) const {
 // A bus-master access host memory refuses: the controller reports an unrecoverable error and
 // stops (USBSUSPEND) until software resets it.
 void core::fault() {
+    std::fprintf(stderr, "[usb-ohci] unrecoverable error: host memory refused a list or buffer access; the controller "
+                         "stops until its driver resets it (and finds every device again)\n");
     interrupt_status |= unrecoverable_error;
     control = (control & ~0xc0u) | 0xc0u;
+}
+
+// A data endpoint's STALL or a device that does not answer: a driver retries a few times, then resets the device or
+// the hub it is behind, and a game sees the device removed. The first few since the controller's reset are said.
+void core::say_failure(u8 function, u8 endpoint, u32 code, bool isochronous) {
+    if (failures_said >= 16) return;
+    ++failures_said;
+    std::fprintf(stderr, "[usb-ohci] device %u endpoint %u: %s %s at frame %u%s\n", function, endpoint,
+                 isochronous ? "an isochronous packet" : "a transfer", code == stall ? "stalled" : "got no answer",
+                 frame_number, failures_said == 16 ? " (no more said)" : "");
 }
 
 void core::write_done_queue(const memory &m) {
@@ -332,6 +345,7 @@ core::outcome core::service_td(const memory &m, u32 ed_address, u32 (&ed)[4]) {
         return outcome::nak;
     }
     const bool error = code != no_error;
+    if (error && endpoint && (code == stall || code == device_not_responding)) say_failure(function, endpoint, code, false);
     td[0] = (td[0] & ~((15u << 28) | (3u << 26) | (3u << 24))) | (code << 28) | toggle_bits;
     td[1] = done == length ? 0 : at(done);
     const u32 next = td[2] & ~15u;
@@ -407,6 +421,7 @@ bool core::service_isochronous_td(const memory &m, u32 ed_address, u32 (&ed)[4])
             const auto answer = target->transaction(token::out, endpoint, std::span<u8>(data.data(), size), count);
             if (answer == handshake::stall) status = stall;
         }
+        if (status == stall || status == device_not_responding) say_failure(function, endpoint, status, true);
         set_status(packet, status, in ? count : 0);
         if (packet + 1 < frames) {
             if (!m.write(m.context, td_address + 16, &td[4], 16)) { fault(); return false; }
