@@ -1643,24 +1643,28 @@ void AppSettings::set_xbox_hard_disk(const std::string &path)
     else if (m_ini.has("xbox_hard_disk")) m_ini["xbox_hard_disk"].remove("path");
     save();
 }
-bool AppSettings::xbox_disk_made_here(const std::string &path) const
+bool AppSettings::disk_listed(const char *section, const std::string &path) const
 {
-    if (path.empty() || !m_ini.has("xbox_made_disks")) return false;
+    if (path.empty() || !m_ini.has(section)) return false;
     const std::string wanted = usage_path(path.c_str());
-    for (const auto &entry : m_ini.get("xbox_made_disks"))
+    for (const auto &entry : m_ini.get(section))
         if (entry.second == wanted) return true;
     return false;
 }
-void AppSettings::note_xbox_disk_made(const std::string &path)
+void AppSettings::note_disk(const char *section_name, const std::string &path)
 {
-    const std::string made = usage_path(path.c_str());
-    if (made.empty() || made.find_first_of("\r\n") != std::string::npos || xbox_disk_made_here(made)) return;
-    auto &section = m_ini["xbox_made_disks"];
+    const std::string kept = usage_path(path.c_str());
+    if (kept.empty() || kept.find_first_of("\r\n") != std::string::npos || disk_listed(section_name, kept)) return;
+    auto &section = m_ini[section_name];
     size_t index = 0;
     while (section.has(std::to_string(index))) ++index;
-    section[std::to_string(index)] = made;
+    section[std::to_string(index)] = kept;
     save();
 }
+bool AppSettings::xbox_disk_made_here(const std::string &path) const { return disk_listed("xbox_made_disks", path); }
+void AppSettings::note_xbox_disk_made(const std::string &path) { note_disk("xbox_made_disks", path); }
+bool AppSettings::xbox_disk_from_xemu(const std::string &path) const { return disk_listed("xbox_xemu_disks", path); }
+void AppSettings::note_xbox_disk_from_xemu(const std::string &path) { note_disk("xbox_xemu_disks", path); }
 bool AppSettings::get_setting_bool(const char* key, bool def) const
 {
     if (!key || !m_ini.has("settings")) return def;

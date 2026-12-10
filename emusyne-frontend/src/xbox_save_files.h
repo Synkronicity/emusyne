@@ -77,6 +77,16 @@ console_eeprom find_eeprom(const std::string &disk_path, const std::vector<std::
 std::string console_of(const console_eeprom &eeprom);
 signing signing_for(const console_eeprom &eeprom, std::vector<std::string> places);
 
+// A new machine's NVRAM file beside its disk, its EEPROM with a console identity of its own
+// (XBOX::new_console_eeprom). One already there is kept.
+bool new_machine_nvram(const std::string &disk_path, std::string &error);
+// The EEPROM has the identity every Emusyne Xbox once shared (XBOX::eeprom_identity_shared).
+bool identity_shared(const std::array<u8, 256> &eeprom);
+// The same, of the EEPROM in the disk's NVRAM file; false when it has none.
+bool identity_shared_of_disk(const std::string &disk_path);
+// The serial number at 34h.
+std::string serial_of(const std::array<u8, 256> &eeprom);
+
 enum resign_state {
     RS_same_console,
     RS_not_needed,
@@ -153,5 +163,23 @@ bool archive_restore(fatx::volume &e, const std::string &folder, const std::stri
                      const signing *keys, xbox_saves::apply_result &result, resign_outcome &outcome,
                      std::string &error);
 bool archive_delete(const std::string &folder, const std::string &manifest, std::string &error);
+
+struct identity_change {
+    std::vector<std::string> no_disc; // games with saves or title data whose disc was not found
+    u32 games{}; // games whose saves or title data were signed again
+    u32 files{}; // files signed again, of saves (UDATA) and title data (TDATA)
+    std::string serial; // the new serial number
+    std::string old_nvram; // where the old NVRAM file is kept
+    backup_result backup;
+};
+// The disk's console (the EEPROM in its NVRAM file) given an identity of its own (XBOX::random_console_identity),
+// and the files on E: signed for the old console, saves and title data, signed again for the new one, as an import
+// re-signs them. They go to the archive first, and the old NVRAM file is kept beside the disk (X.qcow2.nvram.old).
+// The files of a game whose disc title_key does not find cannot be checked for the console's signatures: unless
+// missing_discs_ok, nothing changes and those games are named in out.no_disc (error left empty).
+bool give_console_identity(fatx::volume &e, const std::string &disk_path,
+                           const std::function<bool(const std::string &, xbox_saves::key16 &, std::string &)> &title_key,
+                           const std::string &archive, std::time_t now, bool missing_discs_ok, identity_change &out,
+                           std::string &error);
 
 } // namespace xbox_save_files

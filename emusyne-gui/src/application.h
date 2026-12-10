@@ -232,6 +232,37 @@ struct imgui_emusyne_app {
     void render_steel_battalion_notice();
     void answer_steel_battalion_notice(steel_battalion_answer answer);
     [[nodiscard]] bool steel_battalion_notice_panel_open() const;
+    // Insignia (Xbox Live) chosen for an Xbox whose console has the identity every Emusyne Xbox once shared, which
+    // Insignia refuses: the way to give it its own, shown once each start of the machine (xbox_identity_notice.cpp).
+    struct insignia_notice_state {
+        bool open{};
+        const void *for_machine{}; // the machine last looked at: each start is a new one, checked again
+        bool checked{}; // this start was checked (a notice or not)
+        std::string disk;
+    } insignia_notice;
+    void update_insignia_notice();
+    void render_insignia_notice();
+    static constexpr const char *xbox_identity_action = "Give this Xbox its own serial number and HDD key...";
+    static constexpr const char *xbox_identity_shared_text =
+        "This Xbox has the serial number and HDD key that every new Emusyne Xbox had until now. "
+        "Insignia, the Xbox Live revival, refuses a console like that, and two of them on one network share a "
+        "network address.";
+    static constexpr const char *xbox_identity_change_text =
+        "Emusyne gives this Xbox a serial number, network address, HDD key and online key of its own, as each "
+        "console has from the factory. Insignia, the Xbox Live revival, needs this: it refuses the serial number "
+        "and HDD key every new Emusyne Xbox had until now.\n\nThe HDD key signs the saves that stay on the "
+        "console, so Emusyne signs this hard disk's saves again with the new key, and their games keep accepting "
+        "them. Register the console with Insignia's Setup Assistant afterwards.";
+    // The Save Manager opened on the disk, asking to give its console its own identity.
+    void offer_xbox_identity(const std::string &disk);
+    // Settings > Options > Xbox: the hard disk's console and, when it has the shared identity, the way to change it.
+    void render_xbox_identity_settings(const std::string &disk);
+    struct {
+        std::string disk;
+        f64 read_at{-1};
+        bool known{}, shared{};
+        std::string serial;
+    } xbox_identity_view;
     // A notice's console panel is up (the microphone's, the Steel Battalion controller's).
     [[nodiscard]] bool notice_panel_open() const {
         return microphone_panel_open() || steel_battalion_notice_panel_open();

@@ -261,6 +261,7 @@ my_texture *xbox_saves_page::save_icon(imgui_emusyne_app &app, const xbox_saves:
 
 void xbox_saves_page::refresh(imgui_emusyne_app &app) {
     listed = false;
+    identity_shared = false;
     titles.clear();
     ++list_generation;
     std::shared_ptr<void> owner;
@@ -292,6 +293,7 @@ void xbox_saves_page::refresh(imgui_emusyne_app &app) {
             eeprom = xbox_save_files::find_eeprom(disk, xemu_folders());
         }
         console = xbox_save_files::console_of(eeprom);
+        identity_shared = eeprom.where == xbox_save_files::EW_nvram && xbox_save_files::identity_shared(eeprom.bytes);
     }
     listed = true;
     // A selected save no longer on the disk is no longer selected.
@@ -699,6 +701,60 @@ void xbox_saves_page::back_up(imgui_emusyne_app &app) {
     }
 }
 
+void xbox_saves_page::give_identity(imgui_emusyne_app &app, bool missing_discs_ok) {
+    identity_no_disc.clear();
+    if (!manager) return;
+    {
+        std::shared_ptr<void> owner;
+        disc_reader reader;
+        std::unique_ptr<xbox_save_files::opened_disk> opened = open(app, true, owner, reader);
+        if (!opened) {
+            say(blocked.empty() ? message : blocked, true);
+            return;
+        }
+        xbox_save_files::identity_change change;
+        std::string error;
+        const std::vector<std::string> places = disc_places(app);
+        const auto title_key = [&places](const std::string &id, xbox_saves::key16 &key, std::string &disc) {
+            return xbox_save_files::find_title_key(places, id, key, disc);
+        };
+        const bool ok = xbox_save_files::give_console_identity(opened->e, disk, title_key, archive_folder(app),
+                                                               std::time(nullptr), missing_discs_ok, change, error);
+        const bool flushed = finish(*opened, reader);
+        if (!ok && error.empty()) {
+            identity_no_disc = change.no_disc;
+            return;
+        }
+        if (!ok) {
+            say("This Xbox keeps its serial number and HDD key: " + error + ".", true);
+        } else if (flushed) {
+            std::string text = "This Xbox has its own serial number now, " + change.serial + ", and its own HDD key.";
+            if (change.files)
+                text += " " + std::to_string(change.files) + (change.files == 1 ? " file" : " files") +
+                        " of saves and title data of " + std::to_string(change.games) +
+                        (change.games == 1 ? " game" : " games") + " were signed again for the new key.";
+            else
+                text += " None of its saves or title data were signed for the old key.";
+            if (!change.no_disc.empty()) {
+                std::string list;
+                for (size_t n = 0; n < change.no_disc.size() && n < 4; ++n) list += (n ? ", " : "") + change.no_disc[n];
+                if (change.no_disc.size() > 4) list += " and " + std::to_string(change.no_disc.size() - 4) + " more";
+                text += " The saves and title data of " + list + " were left as they were (no disc found): if a "
+                        "game calls them damaged, that is why.";
+            }
+            if (change.backup.versions)
+                text += " The saves and title data were backed up to " + archive_folder(app) + " first.";
+            text += " The old EEPROM is kept in " + change.old_nvram + ". Insignia's Setup Assistant can register "
+                    "this Xbox now.";
+            say(text, false);
+        }
+    }
+    const std::string kept = message;
+    const bool kept_failed = failed;
+    refresh(app);
+    say(kept, kept_failed);
+}
+
 bool xbox_saves_page::list_versions(imgui_emusyne_app &app) {
     versions.clear();
     std::string error;
@@ -835,6 +891,10 @@ void imgui_emusyne_app::render_xbox_saves_page(xbox_saves_page &page) {
             ImGui::TextColored(warning, "No EEPROM of this hard disk's console was found%s, so saves from another "
                                         "Xbox are imported without being re-signed.",
                                eeprom.xemu_other_disk.empty() ? "" : " (xemu's settings name another hard disk)");
+        if (page.identity_shared) {
+            ImGui::TextColored(warning, "%s", imgui_emusyne_app::xbox_identity_shared_text);
+            if (ImGui::Button(imgui_emusyne_app::xbox_identity_action)) page.identity_wanted = true;
+        }
     }
     if (page.manager) {
         choose_disk = ImGui::Button("Choose a hard disk...");
@@ -1063,6 +1123,50 @@ void imgui_emusyne_app::render_xbox_saves_page(xbox_saves_page &page) {
         }
         ImGui::SameLine();
         if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    if (page.identity_wanted && page.listed && page.blocked.empty()) {
+        page.identity_wanted = false;
+        if (page.identity_shared) ImGui::OpenPopup("Give this Xbox its own identity?");
+    }
+    if (ImGui::BeginPopupModal("Give this Xbox its own identity?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 32.0f);
+        ImGui::TextUnformatted(xbox_identity_change_text);
+        ImGui::Spacing();
+        ImGui::TextDisabled("Every save and the games' title data are backed up to the save archive first (%s), and "
+                            "the old EEPROM is kept as %s.nvram.old.", page.archive_folder(*this).c_str(),
+                            file_name(page.disk).c_str());
+        ImGui::PopTextWrapPos();
+        bool asked = false;
+        if (ImGui::Button("Give it its own identity")) {
+            page.give_identity(*this, false);
+            asked = !page.identity_no_disc.empty();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        if (asked) ImGui::OpenPopup("Some games' discs were not found");
+    }
+    if (ImGui::BeginPopupModal("Some games' discs were not found", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 32.0f);
+        ImGui::TextUnformatted("No disc of these games was found among your Xbox games, so Emusyne cannot tell "
+                               "whether their saves and title data are signed for this console:");
+        for (size_t n = 0; n < page.identity_no_disc.size() && n < 10; ++n)
+            ImGui::BulletText("%s", page.identity_no_disc[n].c_str());
+        if (page.identity_no_disc.size() > 10) ImGui::TextDisabled("and %zu more", page.identity_no_disc.size() - 10);
+        ImGui::TextUnformatted("If they are, those games will call them damaged after the change. To keep them, put "
+                               "the games in your Xbox games folder (or start each once), then try again.");
+        ImGui::PopTextWrapPos();
+        if (ImGui::Button("Go on anyway")) {
+            page.give_identity(*this, true);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) {
+            page.identity_no_disc.clear();
+            ImGui::CloseCurrentPopup();
+        }
         ImGui::EndPopup();
     }
     if (restore_wanted) ImGui::OpenPopup("Restore a backup");
