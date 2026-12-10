@@ -502,6 +502,8 @@ private:
     };
     std::vector<later_write> later_writes;
     void write_now(u32 at, u32 stored);
+    // A query's eight-word count block, its pass counts last and whole (xenos_renderer_vk.cpp).
+    void write_count_block(u32 at, const u32 (&w)[8]);
     std::array<in_flight, IN_FLIGHT> slots{};
     u32 next_slot{};
     u64 completed{};

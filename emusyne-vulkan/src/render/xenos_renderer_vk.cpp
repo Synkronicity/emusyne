@@ -3,6 +3,7 @@
 #ifdef JSM_VULKAN
 #include <algorithm>
 #include <bit>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -3023,9 +3024,59 @@ void xenos_renderer::settle_samples(in_flight &slot) {
         last_written = zpass_count;
         // Total and Z pass (the A words; B, Z fail and stencil fail 0).
         const u32 words[8] = {v, 0, 0, 0, v, 0, 0, 0};
-        for (u32 n = 0; n < 8; ++n) write_now(s.at + 4 * n, swapped(words[n], s.endian));
+        u32 out[8];
+        for (u32 n = 0; n < 8; ++n) out[n] = swapped(words[n], s.endian);
+        write_count_block(s.at, out);
     }
     slot.zpd.clear();
+}
+
+// A query's block as the CPU sees the GPU's burst: whole once anything a reader waits on shows.
+// Dishonored's pool (17559 title, 0x82742B18) spins while its last block's words 4 and 7 both hold
+// the marker, then sums words 4 and 5 (the pass counts A and B) of every block; Direct3D waits on
+// the pass counts. Written a word at a time in order, word 4 showed before word 5 (read as the
+// marker, -275), and ARM lets other cores see stores in another order, so a query could sum
+// markers and read hidden: the boat ride's heads came and went frame to frame (more in the GUI,
+// whose renderer runs further behind). So: the words nobody waits on first; then, released, the
+// pass counts as one 64-bit store; then word 7. XBOX360_ZPD_WORDWISE=1 (a test's): a word at a
+// time in order, as before 2026-12-10. XBOX360_ZPD_DELAY_US=n (a test's): n microseconds between
+// the stores, to widen the window a reader could fall into.
+void xenos_renderer::write_count_block(u32 at, const u32 (&w)[8]) {
+    static const bool wordwise = std::getenv("XBOX360_ZPD_WORDWISE") != nullptr;
+    static const long delay_us = std::getenv("XBOX360_ZPD_DELAY_US") ? std::atol(std::getenv("XBOX360_ZPD_DELAY_US")) : 0;
+    const auto pause = [] {
+        if (delay_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
+    };
+    if (!memory || !memory->ram || u64{at} + 32 > memory->ram_size) {
+        if (deferred_error.empty()) deferred_error = "xenos renderer: a query's count block outside RAM";
+        return;
+    }
+    u8 *const p = memory->ram + at;
+    if (wordwise || (at & 7)) {
+        if (!wordwise) report_unmodelled("xenos renderer", "a query's count block not 8-byte aligned: its words in order", at);
+        for (u32 n = 0; n < 8; ++n) {
+            // Word 5 about to go in: the guest's marker back in word 4 means it read the block
+            // (and marked it again) with word 5 still unwritten.
+            if (n == 5 && std::memcmp(p + 16, &w[4], 4) != 0) {
+                static std::atomic<u32> raced{0};
+                const u32 k = raced.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (k <= 20 || (k & (k - 1)) == 0)
+                    std::fprintf(stderr, "[xenos zpd] block %08x read by the guest before its word 5 was written (%u so far)\n", at, k);
+            }
+            std::memcpy(p + 4 * n, &w[n], 4);
+            pause();
+        }
+    } else {
+        std::memcpy(p, &w[0], 16);
+        std::memcpy(p + 24, &w[6], 4);
+        pause();
+        u64 pass;
+        std::memcpy(&pass, &w[4], 8);
+        std::atomic_ref<u64>(*reinterpret_cast<u64 *>(p + 16)).store(pass, std::memory_order_release);
+        pause();
+        std::atomic_ref<u32>(*reinterpret_cast<u32 *>(p + 28)).store(w[7], std::memory_order_release);
+    }
+    jsm::g_ram_write_log.note(p, 32);
 }
 
 void xenos_renderer::write_after(u32 at, u32 stored) {
