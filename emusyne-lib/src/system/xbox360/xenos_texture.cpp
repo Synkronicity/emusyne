@@ -1,6 +1,7 @@
 // Xenos's block-compressed textures (xenos_texture.h).
 #include "xenos_texture.h"
 
+#include <algorithm>
 #include <bit>
 #include <cstring>
 
@@ -52,6 +53,35 @@ u32 surface_bytes(u32 format, u32 pitch, u32 height, bool tiled) {
     if (texture_compressed(format)) return compressed_bytes(format, pitch, height, tiled);
     const u32 log2 = texel_bytes_log2(format);
     return tiled ? tiled_bytes_2d(pitch, height, log2) : (pitch * height) << log2;
+}
+
+u32 mip_levels(u32 format, u32 width, u32 height, bool tiled, bool packed, u32 max_level, mip_level *out) {
+    if (!width || !height) return 0;
+    const bool compressed = texture_compressed(format);
+    const u32 block = compressed ? 4 : 1, block_bytes = 1u << (compressed ? block_bytes_log2(format) : texel_bytes_log2(format));
+    const auto log2_ceil = [](u32 v) { return v <= 1 ? 0u : 32u - static_cast<u32>(std::countl_zero(v - 1)); };
+    const u32 smaller = log2_ceil(std::min(width, height));
+    const u32 packed_level = packed ? (smaller > 4 ? smaller - 4 : 0) : 32;
+    const u32 levels_for_size = 31u - static_cast<u32>(std::countl_zero(std::max(width, height)));
+    const u32 last = std::min({max_level, levels_for_size, packed_level ? packed_level - 1 : 0u, MAX_MIP_LEVELS});
+    const u32 pow2_w = std::bit_ceil(width), pow2_h = std::bit_ceil(height);
+    u32 n = 0, offset = 0;
+    for (u32 level = 1; level <= last; ++level) {
+        const u32 w = std::max(pow2_w >> level, 1u), h = std::max(pow2_h >> level, 1u);
+        u32 pitch_blocks = ((w + block - 1) / block + 31) & ~31u;
+        const u32 rows_blocks = ((h + block - 1) / block + 31) & ~31u;
+        u32 row_bytes = pitch_blocks * block_bytes;
+        if (!tiled) row_bytes = (row_bytes + 255) & ~255u, pitch_blocks = row_bytes / block_bytes;
+        mip_level &m = out[n++];
+        m.offset = offset;
+        m.pitch = pitch_blocks * block;
+        m.rows = rows_blocks * block;
+        m.width = std::max(width >> level, 1u);
+        m.height = std::max(height >> level, 1u);
+        m.bytes = (row_bytes * rows_blocks + 0xfffu) & ~0xfffu;
+        offset += m.bytes;
+    }
+    return n;
 }
 
 u32 compressed_bytes(u32 format, u32 pitch, u32 height, bool tiled) {

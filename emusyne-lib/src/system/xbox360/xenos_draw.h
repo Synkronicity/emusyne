@@ -96,6 +96,9 @@ struct render_command {
     // XBOX360_TARGET_DUMP: the draw's order + 1 where its targets are read back before it draws.
     u32 dump{};
     std::array<i32, 32> textures{};
+    // A texture's mip levels stored on their own (xenos_texture.h mip_levels), their bytes from the
+    // mip address: its memory entry (-1 none: the base level alone).
+    std::array<i32, 32> texture_mips{};
     // A texture's cache key (its layout and an XXH3 hash of its bytes, texture_index): with no copy
     // (textures -1) the renderer has it already.
     std::array<u64, 32> texture_keys{};

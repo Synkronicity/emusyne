@@ -91,6 +91,25 @@ void decode_compressed(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 
 // The bytes one 2D surface of the base level spans (a 2D texture, or one face of a cube map), for
 // the formats the draws take (8, 8:8:8:8, 32-bit float, DXT).
 u32 surface_bytes(u32 format, u32 pitch, u32 height, bool tiled);
+// A 2D texture's mip levels after the base, those stored on their own from the fetch constant's
+// mip address (dword 5 bits 12-31), not in the packed tail (Xenia's texture_util notes,
+// documentation only): level L's rows as a texture whose base is the next power of two of the
+// base's size would have them (that size >> L, at least 1), in blocks rounded up to 32 each way,
+// a linear one's rows to 256 bytes, each level's from a 4 KB boundary after the one before; its
+// texels the base's size >> L (at least 1). With packed mips (dword 5 bit 11), the levels from
+// log2(the smaller side, rounded up) - 4 on share one tail: not listed here.
+struct mip_level {
+    u32 offset{};  // from the mip address
+    u32 pitch{};   // row pitch in texels, as the decoders take it
+    u32 rows{};    // stored rows in texels
+    u32 width{}, height{};
+    u32 bytes{};   // to the next level
+};
+constexpr u32 MAX_MIP_LEVELS = 13;
+// Levels 1 up to `max_level` (dword 4 bits 6-9) that are stored on their own, into `out` (level 1
+// first); their count.
+u32 mip_levels(u32 format, u32 width, u32 height, bool tiled, bool packed, u32 max_level, mip_level *out);
+
 // A cube map's faces follow each other, each from a 4 KB boundary (Xenia's subresource alignment,
 // documentation only): face n at n times this from the texture's address.
 [[nodiscard]] constexpr u32 face_stride(u32 surface) { return (surface + 0xfffu) & ~0xfffu; }

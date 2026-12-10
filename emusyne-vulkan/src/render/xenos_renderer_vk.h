@@ -88,6 +88,7 @@ private:
         VkSampleCountFlagBits samples{};
         VkImageUsageFlags usage{};
         u64 pooled_at{};
+        u32 levels{1}; // mip levels (a texture's: never pooled)
     };
     // Freed buffers and images kept for later jobs, by usage and size class, and by size, format,
     // samples and usage: allocating afresh in every job made each submission make new memory
@@ -138,7 +139,8 @@ private:
 
     bool make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, buffer &out);
     void free_buffer(buffer &b);
-    bool make_image(u32 width, u32 height, VkFormat format, VkSampleCountFlagBits samples, VkImageUsageFlags usage, image &out);
+    bool make_image(u32 width, u32 height, VkFormat format, VkSampleCountFlagBits samples, VkImageUsageFlags usage, image &out,
+                    u32 levels = 1);
     void free_image(image &i);
     // The render target for an EDRAM base, pitch and MSAA mode, at least `rows` tall (grown,
     // contents kept).

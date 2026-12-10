@@ -511,51 +511,74 @@ bool copy_textures(const shader &s, u32 met, const u8 *ram, u64 ram_size, render
             out.texture_links[slot] = address + 1;
             continue;
         }
+        // Its mip levels stored on their own (a 2D texture's; the packed tail not yet, nor a cube's
+        // or a stacked or 3D texture's): their bytes from the mip address, copied beside the base's,
+        // the renderer's image given those levels. None where they lie in a pending resolve, or
+        // with XBOX360_MIPS=0 (the base alone, as before 2026-12-09).
+        static const bool mips_off = [] {
+            const char *v = test_env("XBOX360_MIPS");
+            return v && v[0] == '0';
+        }();
+        const u32 mip_address = c[5] & ~0xfffu;
+        u32 mip_count = 0, mip_bytes = 0;
+        if (!mips_off && dimension == 1 && !stacked && mip_address && ((c[4] >> 6) & 0xf)) {
+            mip_level levels[MAX_MIP_LEVELS];
+            mip_count = mip_levels(format, width, height, tiled, (c[5] >> 11) & 1, (c[4] >> 6) & 0xf, levels);
+            if (mip_count) mip_bytes = levels[mip_count - 1].offset + levels[mip_count - 1].bytes;
+            if (mip_count && (u64{mip_address} + mip_bytes > ram_size || overlaps_pending(mip_address, mip_bytes))) mip_count = mip_bytes = 0;
+        }
         if (texture_index *idx = held_textures) {
             // Its key, as the renderer's cache keys it (xenos_renderer::draw): its layout (format and
-            // endian, pitch, tiling, size, faces and their stride) and its bytes, hashed where they lie.
+            // endian, pitch, tiling, size, faces and their stride, its mip levels) and its bytes (its
+            // mips' too), hashed where they lie.
             if (u64{address} + bytes > ram_size) return fail(why, why_size, "a texture outside RAM", address);
             const u32 faces = slices, stride = faces > 1 ? face_stride(face) : 0;
-            const u64 layout_words[3] = {u64{c[1] & 0xff} | u64{pitch} << 8 | u64{tiled} << 40 | u64{faces} << 41,
+            const u64 layout_words[3] = {u64{c[1] & 0xff} | u64{pitch} << 8 | u64{tiled} << 40 | u64{faces} << 41 | u64{mip_count} << 52,
                                          u64{width} << 32 | height, stride | texture_decode_bits(c) << 32};
             const u64 seed = XXH3_64bits(layout_words, sizeof layout_words);
-            note_read(address, bytes); // a dump's copy of it: the renderer may hold it, a replay's will not
-            const u64 where = seed ^ (u64{address} * 0x9E3779B97F4A7C15ull);
-            u64 key;
             auto &log = jsm::g_ram_write_log;
             if (log.active() && !idx->session_open) {
                 log.begin_session();
                 idx->session_open = true;
             }
             const bool logged = log.in_session();
-            const auto seen = idx->run.find(where);
-            bool reuse = seen != idx->run.end() && (!logged || log.unwritten(ram + address, bytes, seen->second.stamp));
-            // XBOX360_VERIFY_WRITE_LOG=1: a key the log keeps is hashed anyway, and a write it missed said.
-            static const bool verify = test_env("XBOX360_VERIFY_WRITE_LOG") != nullptr;
-            if (reuse && logged && verify && XXH3_64bits_withSeed(ram + address, bytes, seed) != seen->second.key) {
-                ++idx->log_missed;
-                std::fprintf(stderr, "[xenos draw] the RAM write log missed a write: a texture at %08x (%u bytes)\n", address, bytes);
-                reuse = false;
-            }
-            if (reuse) {
-                key = seen->second.key;
-                ++idx->log_kept;
-            } else {
+            // A region's bytes hashed, or its last hash kept where the RAM write log saw no store to it.
+            const auto region_key = [&](u32 at, u32 n, u64 region_seed) {
+                note_read(at, n); // a dump's copy of it: the renderer may hold it, a replay's will not
+                const u64 where = region_seed ^ (u64{at} * 0x9E3779B97F4A7C15ull);
+                const auto seen = idx->run.find(where);
+                bool reuse = seen != idx->run.end() && (!logged || log.unwritten(ram + at, n, seen->second.stamp));
+                // XBOX360_VERIFY_WRITE_LOG=1: a key the log keeps is hashed anyway, and a write it missed said.
+                static const bool verify = test_env("XBOX360_VERIFY_WRITE_LOG") != nullptr;
+                if (reuse && logged && verify && XXH3_64bits_withSeed(ram + at, n, region_seed) != seen->second.key) {
+                    ++idx->log_missed;
+                    std::fprintf(stderr, "[xenos draw] the RAM write log missed a write: a texture at %08x (%u bytes)\n", at, n);
+                    reuse = false;
+                }
+                if (reuse) {
+                    ++idx->log_kept;
+                    return seen->second.key;
+                }
                 // Watched before it is read: a store while it is hashed makes the next read hash again.
-                const u64 stamp = logged ? coherence::source_check::log_watch(ram, ram_size, address, bytes) : 0;
-                key = XXH3_64bits_withSeed(ram + address, bytes, seed);
+                const u64 stamp = logged ? coherence::source_check::log_watch(ram, ram_size, at, n) : 0;
+                const u64 k = XXH3_64bits_withSeed(ram + at, n, region_seed);
                 ++idx->hashed;
                 if (idx->run.size() > 65536) idx->run.clear();
-                idx->run[where] = {key, stamp};
-            }
+                idx->run[where] = {k, stamp};
+                return k;
+            };
+            u64 key = region_key(address, bytes, seed);
+            if (mip_count) key ^= region_key(mip_address, mip_bytes, seed + 1) * 0xC2B2AE3D27D4EB4Full + mip_count;
             out.texture_keys[slot] = key;
             if (const auto have = idx->held.find(key); have != idx->held.end()) {
                 have->second.used = ++idx->use;
                 continue;
             }
             if (!copy_memory(ram, ram_size, address, bytes, out, out.textures[slot], "a texture", why, why_size)) return false;
+            if (mip_count && !copy_memory(ram, ram_size, mip_address, mip_bytes, out, out.texture_mips[slot], "a texture's mips", why, why_size))
+                return false;
             // The renderer's from this draw on; the least recently used dropped past the limit.
-            const u64 decoded = u64{width} * height * faces * 4;
+            const u64 decoded = u64{width} * height * faces * 4 * (mip_count ? 4 : 3) / 3;
             idx->held[key] = {decoded, ++idx->use};
             idx->held_bytes += decoded;
             idx->added.push_back(key);
@@ -573,6 +596,8 @@ bool copy_textures(const shader &s, u32 met, const u8 *ram, u64 ram_size, render
             continue;
         }
         if (!copy_memory(ram, ram_size, address, bytes, out, out.textures[slot], "a texture", why, why_size)) return false;
+        if (mip_count && !copy_memory(ram, ram_size, mip_address, mip_bytes, out, out.texture_mips[slot], "a texture's mips", why, why_size))
+            return false;
     }
     return true;
 }
@@ -1033,6 +1058,7 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
     std::copy_n(file + UCODE::LOOP_BASE, UCODE::LOOP_COUNT, out.loops.begin());
     out.vertices.fill(-1);
     out.textures.fill(-1);
+    out.texture_mips.fill(-1);
     // Captured again after a wait: what linked to a pending resolve then is in RAM now.
     out.texture_links.fill(0);
     out.texture_pending.fill(0);

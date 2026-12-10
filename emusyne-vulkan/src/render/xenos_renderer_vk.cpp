@@ -343,7 +343,7 @@ void image_barrier(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImag
     b.dstAccessMask = dst_access;
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = image;
-    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, 1};
     vkCmdPipelineBarrier(cb, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 
@@ -456,8 +456,8 @@ void xenos_renderer::free_buffer(buffer &b) {
 }
 
 bool xenos_renderer::make_image(u32 width, u32 height, VkFormat format, VkSampleCountFlagBits samples, VkImageUsageFlags usage,
-                                image &out) {
-    if (auto &pool = image_pool[{width, height, format, samples, usage}]; !pool.empty()) {
+                                image &out, u32 levels) {
+    if (auto &pool = image_pool[{width, height, format, samples, usage}]; levels == 1 && !pool.empty()) {
         out = pool.back();
         pool.pop_back();
         pooled_bytes -= size_t{width} * height * 4 * samples;
@@ -467,7 +467,8 @@ bool xenos_renderer::make_image(u32 width, u32 height, VkFormat format, VkSample
     ii.imageType = VK_IMAGE_TYPE_2D;
     ii.format = format;
     ii.extent = {width, height, 1};
-    ii.mipLevels = ii.arrayLayers = 1;
+    ii.mipLevels = levels;
+    ii.arrayLayers = 1;
     ii.samples = samples;
     ii.tiling = VK_IMAGE_TILING_OPTIMAL;
     ii.usage = usage;
@@ -480,20 +481,21 @@ bool xenos_renderer::make_image(u32 width, u32 height, VkFormat format, VkSample
     out.format = format;
     out.samples = samples;
     out.usage = usage;
+    out.levels = levels;
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vi.image = out.handle;
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
     vi.format = format;
     vi.subresourceRange = {format != depth_format ? VkImageAspectFlags{VK_IMAGE_ASPECT_COLOR_BIT}
                                                   : VkImageAspectFlags{VK_IMAGE_ASPECT_DEPTH_BIT},
-                           0, 1, 0, 1};
+                           0, levels, 0, 1};
     return vkCreateImageView(device, &vi, nullptr, &out.view) == VK_SUCCESS;
 }
 
 void xenos_renderer::free_image(image &i) {
     if (!i.handle) return;
     const size_t bytes = size_t{i.width} * i.height * 4 * i.samples;
-    if (i.view && i.width && pool_room(bytes)) {
+    if (i.view && i.width && i.levels == 1 && pool_room(bytes)) {
         pooled_bytes += bytes;
         i.pooled_at = ++pool_clock;
         image_pool[{i.width, i.height, i.format, i.samples, i.usage}].push_back(i);
@@ -1835,20 +1837,28 @@ VkSampler xenos_renderer::sampler(const u32 *fetch, bool nearest_only) {
     // Clamps (dword 0, bits 10-12 x, 13-15 y) and filters (dword 3, bits 19-20 magnification,
     // 21-22 minification): the capture refused the rest. `nearest_only`: a format the device
     // cannot filter (32-bit float on some), sampled nearest (reported).
-    u32 key = ((fetch[0] >> 10) & 0x3f) | (((fetch[3] >> 19) & 0xf) << 6);
-    if (nearest_only && (key >> 6)) {
+    // The mip filter (dword 3 bits 23-24: 0 point, 1 linear) and the anisotropy (bits 25-27: 0
+    // off, 1-5 up to 1, 2, 4, 8, 16 to 1; Xenia's AnisoFilter) too: a texture's levels are its
+    // image view's, which clamps the level of detail to them (one where it has its base alone).
+    u32 key = ((fetch[0] >> 10) & 0x3f) | (((fetch[3] >> 19) & 0xf) << 6) | (((fetch[3] >> 23) & 1) << 10) |
+              (std::min<u32>((fetch[3] >> 25) & 7, 5) << 11);
+    if (nearest_only && ((key >> 6) & 0x1f)) {
         report_unmodelled("xenos renderer", "a 32-bit float texture filtered linearly where the device cannot: sampled nearest");
-        key &= 0x3f;
+        key &= ~(0x1fu << 6);
     }
     if (const auto found = samplers.find(key); found != samplers.end()) return found->second;
     VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     si.magFilter = ((key >> 6) & 3) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     si.minFilter = ((key >> 8) & 3) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-    si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    si.mipmapMode = ((key >> 10) & 1) ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
     si.addressModeU = address_mode((fetch[0] >> 10) & 7);
     si.addressModeV = address_mode((fetch[0] >> 13) & 7);
     si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    si.maxLod = 0.0f;
+    si.maxLod = VK_LOD_CLAMP_NONE;
+    if (const u32 aniso = (key >> 11) & 7; aniso > 1 && vk->sampler_anisotropy && si.minFilter == VK_FILTER_LINEAR) {
+        si.anisotropyEnable = VK_TRUE;
+        si.maxAnisotropy = std::min(static_cast<float>(1u << (aniso - 1)), vk->props.limits.maxSamplerAnisotropy);
+    }
     VkSampler s{};
     vkCreateSampler(device, &si, nullptr, &s);
     return samplers[key] = s;
@@ -3186,10 +3196,26 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 bound.binding[slot] = used++;
                 continue;
             }
+            // Its mip levels the CP copied (a 2D texture's stored on their own: xenos_texture.h
+            // mip_levels), each in the staging buffer after the base.
+            X::mip_level mips[X::MAX_MIP_LEVELS];
+            u32 mip_count = 0;
+            const std::vector<u8> *mip_bytes = nullptr;
+            std::array<size_t, X::MAX_MIP_LEVELS> mip_staging{};
+            size_t staging_bytes = size_t{width} * rows * texel_bytes;
+            if (c.texture_mips[slot] >= 0 && faces == 1) {
+                mip_bytes = &c.memory[static_cast<size_t>(c.texture_mips[slot])].bytes;
+                mip_count = X::mip_levels(f[1] & 0x3f, width, height, tiled, (f[5] >> 11) & 1, (f[4] >> 6) & 0xf, mips);
+                for (u32 level = 0; level < mip_count; ++level) {
+                    mip_staging[level] = staging_bytes;
+                    staging_bytes += size_t{mips[level].width} * mips[level].height * texel_bytes;
+                }
+            }
             image img;
             buffer staging;
-            if (!make_image(width, rows, host, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, img) ||
-                !make_buffer(VkDeviceSize{width} * rows * texel_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, staging)) {
+            if (!make_image(width, rows, host, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, img,
+                            1 + mip_count) ||
+                !make_buffer(staging_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, staging)) {
                 error = "xenos renderer: a texture's image could not be made";
                 made.images.push_back(img);
                 made.buffers.push_back(staging);
@@ -3197,8 +3223,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 vkEndCommandBuffer(cb);
                 return false;
             }
-            texture_cache[key] = {img, batch_number, size_t{width} * rows * texel_bytes};
-            texture_cache_bytes += size_t{width} * rows * texel_bytes;
+            texture_cache[key] = {img, batch_number, staging_bytes};
+            texture_cache_bytes += staging_bytes;
             fresh_textures.push_back(key);
             made.buffers.push_back(staging);
             // 8:8:8:8, x in the low byte of the word the GPU reads (after the constant's swap): the
@@ -3208,11 +3234,10 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             const bool eight = (f[1] & 0x3f) == X::TF_8, eight_eight = (f[1] & 0x3f) == X::TF_8_8;
             // 24:8 and 24:8 float: a depth target's words, their depth (bits 8-31) made a float.
             const u32 depth_texels = X::texture_depth(f[1] & 0x3f) ? f[1] & 0x3f : 0;
-            for (u32 face = 0; face < faces; ++face) {
-            auto *out = static_cast<u32 *>(staging.mapped) + size_t{face} * width * height;
-            const size_t from = size_t{face} * stride;
-            const u8 *data = bytes.data() + std::min(from, bytes.size());
-            const size_t size = bytes.size() > from ? bytes.size() - from : 0;
+            // One 2D surface (a face, a slice or a mip level) decoded into `dst`: its bytes, its row pitch
+            // and size in texels.
+            const auto decode_surface = [&](const u8 *data, size_t size, u32 pitch, u32 width, u32 height, u8 *dst) {
+            auto *out = reinterpret_cast<u32 *>(dst);
             if (X::texture_compressed(f[1] & 0x3f)) {
                 // DXT: its blocks decoded to RGBA8 here (xenos_texture.h).
                 X::decode_compressed(f[1] & 0x3f, data, size, pitch, width, height, endian, tiled, out);
@@ -3223,7 +3248,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 const float scale = std::ldexp(1.0f, static_cast<i32>(f[3] << 13) >> 26);
                 u32 sign[4];
                 for (u32 k = 0; k < 4; ++k) sign[k] = (f[0] >> (2 + 2 * k)) & 3;
-                auto *texels = static_cast<float *>(staging.mapped) + size_t{face} * width * height * count;
+                auto *texels = reinterpret_cast<float *>(dst);
                 for (u32 y = 0; y < height; ++y)
                     for (u32 x = 0; x < width; ++x) {
                         const size_t at = (size_t{4} << (texel_log2 - 2)) * (tiled ? X::tiled_offset_2d(x, y, pitch, texel_log2) : size_t{y} * pitch + x);
@@ -3245,7 +3270,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 // 2:10:10:10: x in bits 0-9, y 10-19, z 20-29, w 30-31 of the word after the swap,
                 // each by its sign as the 16-bit formats', times 2^(the exponent adjust).
                 const float scale = std::ldexp(1.0f, static_cast<i32>(f[3] << 13) >> 26);
-                auto *texels = static_cast<float *>(staging.mapped) + size_t{face} * width * height * 4;
+                auto *texels = reinterpret_cast<float *>(dst);
                 for (u32 y = 0; y < height; ++y)
                     for (u32 x = 0; x < width; ++x) {
                         const size_t at = 4 * (tiled ? X::tiled_offset_2d(x, y, pitch, 2) : size_t{y} * pitch + x);
@@ -3265,7 +3290,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             } else if (float_vector) {
                 // 8 or 16 bytes a texel: each 32-bit word after the swap, in memory order.
                 const u32 words = static_cast<u32>(texel_bytes / 4);
-                auto *texels = static_cast<u32 *>(staging.mapped) + size_t{face} * width * height * words;
+                auto *texels = reinterpret_cast<u32 *>(dst);
                 for (u32 y = 0; y < height; ++y)
                     for (u32 x = 0; x < width; ++x) {
                         const size_t at = texel_bytes * (tiled ? X::tiled_offset_2d(x, y, pitch, texel_log2) : size_t{y} * pitch + x);
@@ -3329,14 +3354,33 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                         for (u32 x = 0; x < width; ++x) out[y * width + x] = texel(y * pitch + x);
                 }
             }
+            };
+            for (u32 face = 0; face < faces; ++face) {
+                const size_t from = size_t{face} * stride;
+                decode_surface(bytes.data() + std::min(from, bytes.size()), bytes.size() > from ? bytes.size() - from : 0, pitch, width,
+                               height, static_cast<u8 *>(staging.mapped) + size_t{face} * width * height * texel_bytes);
+            }
+            // Its mip levels (stored on their own: xenos_texture.h mip_levels), each after the last in the
+            // staging buffer, from the mip bytes the CP copied.
+            for (u32 level = 0; level < mip_count; ++level) {
+                const X::mip_level &m = mips[level];
+                const size_t avail = mip_bytes ? mip_bytes->size() : 0;
+                decode_surface(mip_bytes->data() + std::min<size_t>(m.offset, avail), avail > m.offset ? avail - m.offset : 0, m.pitch,
+                               m.width, m.height, static_cast<u8 *>(staging.mapped) + mip_staging[level]);
             }
             vmaFlushAllocation(vk->allocator, staging.allocation, 0, VK_WHOLE_SIZE);
             image_barrier(cb, img.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
                           VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-            VkBufferImageCopy copy{};
-            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            copy.imageExtent = {width, rows, 1};
-            vkCmdCopyBufferToImage(cb, staging.handle, img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+            std::array<VkBufferImageCopy, 1 + X::MAX_MIP_LEVELS> copies{};
+            copies[0].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            copies[0].imageExtent = {width, rows, 1};
+            for (u32 level = 0; level < mip_count; ++level) {
+                VkBufferImageCopy &m = copies[1 + level];
+                m.bufferOffset = mip_staging[level];
+                m.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level + 1, 0, 1};
+                m.imageExtent = {mips[level].width, mips[level].height, 1};
+            }
+            vkCmdCopyBufferToImage(cb, staging.handle, img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1 + mip_count, copies.data());
             ++recording_makeup[7];
             image_barrier(cb, img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                           VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
