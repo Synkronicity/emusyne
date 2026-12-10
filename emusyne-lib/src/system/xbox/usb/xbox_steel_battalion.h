@@ -61,6 +61,7 @@ private:
     u8 tuner{};
     u8 gear{1}; // N
     std::array<u32, 2> panel_seen{~0u, ~0u}; // the tuner's and gear lever's panel settings, as last taken
+    std::array<u32, 2> host_seen{0, 1}; // the tuner's and gear lever's host input, as last taken: at rest
 };
 inline constexpr endpoint_operations steel_battalion_operations{};
 namespace DEVICE {

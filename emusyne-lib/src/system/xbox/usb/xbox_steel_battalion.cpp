@@ -63,6 +63,16 @@ void steel_battalion::frame() {
     if (pressed(tuner_right)) tuner = (tuner + 1) & 15;
     if (pressed(gear_down) && gear > 0) --gear;
     if (pressed(gear_up) && gear < 6) ++gear;
+    // A host axis or input bound to the tuner or the gear lever sets it outright when it moves (its axis's
+    // physical value, in the axis's own units).
+    const auto follow = [&](u32 axis, u32 seen, u8 &position, u32 limit) {
+        const u32 now = c.analog_axes[axis].physical_value;
+        if (now == host_seen[seen]) return;
+        host_seen[seen] = now;
+        position = static_cast<u8>(std::min(now, limit));
+    };
+    follow(tuner_axis, 0, tuner, 15);
+    follow(gear_axis, 1, gear, 6);
     // A panel sets the tuner or the gear lever outright: its axis's on-screen value, when that changes.
     const auto take = [&](u32 axis, u32 seen, u8 &position, u32 limit) {
         const auto &a = c.analog_axes[axis];
