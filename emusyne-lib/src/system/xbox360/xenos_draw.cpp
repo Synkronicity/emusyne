@@ -861,8 +861,14 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // or 4 (k01) on a 2x target, where samples 0 and 1 are all of them. One sample, or a pair
         // of a 4x target's, is not modelled yet.
         const u32 msaa = (out.reg(CTX::RB_SURFACE_INFO) >> 16) & 3, select = (control >> 4) & 7;
-        if (depth_source && msaa) return fail(why, why_size, "resolving a multisampled depth target", control);
-        if (msaa && select != 6 && !(msaa == 1 && select == 4))
+        // A multisampled depth target: one sample of each pixel (select 0-3, below its count), read
+        // by the renderer's compute pass (xenos_depth_sample.comp); Mirror's Edge, Mass Effect 2 and Halo
+        // 3 resolve sample 0. The guest's sample numbering taken as the host's.
+        if (depth_source && msaa) {
+            if (select >= (msaa == 1 ? 2u : 4u)) return fail(why, why_size, "resolving a multisampled depth target's samples averaged", control);
+            report_unmodelled("xenos draw", "a multisampled depth target's resolve: one sample, the host's of that number", select);
+        }
+        if (msaa && !depth_source && select != 6 && !(msaa == 1 && select == 4))
             return fail(why, why_size, msaa == 1 ? "resolving one sample of a 2x target" : "resolving one or two samples of a 4x target", control);
         // The copy command (bits 20-21): convert (1), or raw (0), the target's bits as they are: the
         // same bits for every source and destination allowed below (each the source's own 32-bit

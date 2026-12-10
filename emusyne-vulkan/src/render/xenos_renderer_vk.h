@@ -296,6 +296,11 @@ private:
     VkDescriptorSetLayout resolve_set_layout{}, untile_set_layout{};
     VkPipelineLayout resolve_layout{}, untile_layout{};
     VkPipeline resolve_pipeline{}, untile_pipeline{};
+    // A multisampled depth target's resolve: one sample's depth and stencil read out
+    // (xenos_depth_sample.comp): the target's depth and stencil views, the two readback buffers.
+    VkDescriptorSetLayout depth_sample_set_layout{};
+    VkPipelineLayout depth_sample_layout{};
+    VkPipeline depth_sample_pipeline{};
 
     vk_context *vk{};
     VkDevice device{};

@@ -42,6 +42,9 @@ const u32 xenos_resolve_spv[] = {
 const u32 xenos_untile_spv[] = {
 #include "xenos_untile.comp.spv.inc"
 };
+const u32 xenos_depth_sample_spv[] = {
+#include "xenos_depth_sample.comp.spv.inc"
+};
 const u32 xenos_edram_copy_vs_spv[] = {
 #include "xenos_edram_copy.vert.spv.inc"
 };
@@ -105,6 +108,11 @@ constexpr u32 COMPUTE_SETS = 8 * MAX_COMMANDS;
 constexpr u32 COPY_SETS = 4 * MAX_COMMANDS;
 
 // xenos_resolve.comp's and xenos_untile.comp's push constants.
+// xenos_depth_sample.comp's push constants.
+struct depth_sample_push {
+    u32 rect_x, rect_y, rect_w, rect_h;
+    u32 sample_index, host_float;
+};
 struct resolve_push {
     u32 rect_x, rect_y, rect_w, rect_h;
     u32 pitch, kind, mode, flags;
@@ -589,6 +597,41 @@ bool xenos_renderer::setup(vk_context *context) {
         return false;
     }
     {
+        // A multisampled depth target's resolve: its depth and stencil (sampled), the readback buffers.
+        VkDescriptorSetLayoutBinding b[4]{};
+        b[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[1] = {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[2] = {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[3] = {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo sli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        sli.bindingCount = 4;
+        sli.pBindings = b;
+        const VkPushConstantRange r{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(depth_sample_push)};
+        VkPipelineLayoutCreateInfo cli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        cli.setLayoutCount = 1;
+        cli.pSetLayouts = &depth_sample_set_layout;
+        cli.pushConstantRangeCount = 1;
+        cli.pPushConstantRanges = &r;
+        VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        mi.codeSize = sizeof xenos_depth_sample_spv;
+        mi.pCode = xenos_depth_sample_spv;
+        VkShaderModule module{};
+        bool ok = vkCreateDescriptorSetLayout(device, &sli, nullptr, &depth_sample_set_layout) == VK_SUCCESS &&
+                  vkCreatePipelineLayout(device, &cli, nullptr, &depth_sample_layout) == VK_SUCCESS &&
+                  vkCreateShaderModule(device, &mi, nullptr, &module) == VK_SUCCESS;
+        if (ok) {
+            VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main", nullptr};
+            ci.layout = depth_sample_layout;
+            ok = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &depth_sample_pipeline) == VK_SUCCESS;
+        }
+        if (module) vkDestroyShaderModule(device, module, nullptr);
+        if (!ok) {
+            std::fprintf(stderr, "xenos renderer: the multisampled depth resolve's compute pipeline could not be made\n");
+            return false;
+        }
+    }
+    {
         // EDRAM copies by drawing: the source's image (its depth), its stencil, the regions.
         VkDescriptorSetLayoutBinding b[3]{};
         b[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -846,11 +889,11 @@ void xenos_renderer::teardown() {
     if (texture_set_layout) vkDestroyDescriptorSetLayout(device, texture_set_layout, nullptr);
     layout = {};
     set_layout = texture_set_layout = {};
-    for (VkPipeline *p : {&resolve_pipeline, &untile_pipeline})
+    for (VkPipeline *p : {&resolve_pipeline, &untile_pipeline, &depth_sample_pipeline})
         if (*p) vkDestroyPipeline(device, *p, nullptr), *p = {};
-    for (VkPipelineLayout *l : {&resolve_layout, &untile_layout})
+    for (VkPipelineLayout *l : {&resolve_layout, &untile_layout, &depth_sample_layout})
         if (*l) vkDestroyPipelineLayout(device, *l, nullptr), *l = {};
-    for (VkDescriptorSetLayout *l : {&resolve_set_layout, &untile_set_layout})
+    for (VkDescriptorSetLayout *l : {&resolve_set_layout, &untile_set_layout, &depth_sample_set_layout})
         if (*l) vkDestroyDescriptorSetLayout(device, *l, nullptr), *l = {};
     device = {};
 }
@@ -3747,7 +3790,9 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 // words when the batch retires.
                 pending_resolve r{n, {}, {}};
                 const VkDeviceSize pixels = VkDeviceSize{c.rect_w} * c.rect_h;
-                const VkBufferUsageFlags usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | (c.gpu_memory ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0);
+                const bool multisampled = zt->samples != VK_SAMPLE_COUNT_1_BIT;
+                const VkBufferUsageFlags usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                                 (c.gpu_memory || multisampled ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0);
                 if (!make_buffer(pixels * 4, usage, r.readback) || !make_buffer((pixels + 3) & ~VkDeviceSize{3}, usage, r.stencil)) {
                     free_buffer(r.readback);
                     return fail("xenos renderer: a depth resolve's readback buffers could not be made");
@@ -3755,6 +3800,57 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 constexpr VkAccessFlags ds_access = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
                 constexpr VkPipelineStageFlags ds_stages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
                 phase(PHASE_READBACK);
+                if (multisampled) {
+                    // One sample of each pixel (the capture's select: xenos_draw.cpp), read by a compute
+                    // pass (a multisampled image is not copied to a buffer), as a copy would leave it.
+                    const VkImageView stencil = stencil_view(*zt);
+                    VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+                    dai.descriptorPool = recording_pool;
+                    dai.descriptorSetCount = 1;
+                    dai.pSetLayouts = &depth_sample_set_layout;
+                    VkDescriptorSet set{};
+                    if (!stencil || vkAllocateDescriptorSets(device, &dai, &set) != VK_SUCCESS) {
+                        free_buffer(r.readback);
+                        free_buffer(r.stencil);
+                        return fail("xenos renderer: a multisampled depth resolve's descriptors");
+                    }
+                    const VkImageLayout readable = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+                    const VkDescriptorImageInfo images[2] = {{vk->sampler_nearest, zt->img.view, readable}, {vk->sampler_nearest, stencil, readable}};
+                    const VkDescriptorBufferInfo buffers[2] = {{r.readback.handle, 0, VK_WHOLE_SIZE}, {r.stencil.handle, 0, VK_WHOLE_SIZE}};
+                    VkWriteDescriptorSet writes[4]{};
+                    for (u32 i = 0; i < 4; ++i) {
+                        writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                        writes[i].dstSet = set;
+                        writes[i].dstBinding = i;
+                        writes[i].descriptorCount = 1;
+                        writes[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                        if (i < 2) writes[i].pImageInfo = &images[i];
+                        else writes[i].pBufferInfo = &buffers[i - 2];
+                    }
+                    vkUpdateDescriptorSets(device, 4, writes, 0, nullptr);
+                    vkCmdFillBuffer(cb, r.stencil.handle, 0, VK_WHOLE_SIZE, 0);
+                    memory_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+                    depth_barrier(cb, zt->img.handle, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, readable, ds_access,
+                                  VK_ACCESS_SHADER_READ_BIT, ds_stages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                    const depth_sample_push push{c.rect_x, c.rect_y, c.rect_w, c.rect_h, (c.reg(CTX::RB_COPY_CONTROL) >> 4) & 7,
+                                                 depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT ? 1u : 0u};
+                    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, depth_sample_pipeline);
+                    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, depth_sample_layout, 0, 1, &set, 0, nullptr);
+                    vkCmdPushConstants(cb, depth_sample_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+                    vkCmdDispatch(cb, (c.rect_w + 7) / 8, (c.rect_h + 7) / 8, 1);
+                    depth_barrier(cb, zt->img.handle, readable, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+                                  ds_access, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ds_stages);
+                    memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT);
+                    phase(PHASE_ENCODE);
+                    const bool encoded = !c.gpu_memory || encode_resolve(c, r, true);
+                    resolves.push_back(r);
+                    if (!encoded) return fail("xenos renderer: a depth resolve's GPU copy");
+                    phase(PHASE_OTHER);
+                    goto clears;
+                }
                 depth_barrier(cb, zt->img.handle, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                               ds_access, VK_ACCESS_TRANSFER_READ_BIT, ds_stages, VK_PIPELINE_STAGE_TRANSFER_BIT);
                 VkBufferImageCopy copy{};
