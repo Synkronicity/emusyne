@@ -673,12 +673,14 @@ bool target_known(const render_command &c, char *why, size_t why_size) {
         if (f == 2)
             report_unmodelled("xenos draw", "a 2:10:10:10 target: the host's 10:10:10:2, rounded and clamped by the host's own unsigned "
                                             "normalised rules", info);
+        // Each clamped to its range as the pixel shader writes it (xenos.frag's xenos_held), its values
+        // finer than the chip's steps (not rounded to them; nor blending's results).
         if (f == 3 || f == 0xc)
             report_unmodelled("xenos draw", "a 2:10:10:10 float target (7e3 colour in [0, 32), 2-bit alpha): kept as half floats, "
-                                            "neither clamped to its range nor rounded to its steps", info);
-        if (f == 5)
-            report_unmodelled("xenos draw", "a 16:16:16:16 fixed-point target (-32 to 32): kept as half floats, neither clamped "
-                                            "to its range nor rounded to its steps", info);
+                                            "clamped to its range as written, not rounded to its steps", info);
+        if (f == 4 || f == 5)
+            report_unmodelled("xenos draw", "a 16:16 or 16:16:16:16 fixed-point target (-32 to 32): kept as 32-bit floats (half floats "
+                                            "where the device cannot), clamped to its range as written, not rounded to its steps", info);
         // The exponent bias (bits 20-25, signed): the pixel shader's colour into the target times
         // 2^bias, all four components, after the alpha test and before blending (Xenia's notes give the
         // scale; the components and the order are inferred).
