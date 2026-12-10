@@ -1,6 +1,7 @@
 #include "xenos_shader_spirv.h"
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
 #include <string_view>
 #include <unordered_map>
@@ -70,6 +71,7 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
         const u32 *w = &code[at];
         switch (op) {
             case OpName: {
+                if (!names_at) names_at = declarations.size();
                 const std::string_view name(reinterpret_cast<const char *>(w + 2), strnlen(reinterpret_cast<const char *>(w + 2), (count - 2) * 4));
                 const std::string_view plain = name.substr(0, name.find('('));
                 if (name.size() != plain.size()) {
@@ -114,6 +116,17 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
         // SPIR-V may not name an id that is not there, as the replaced body's are not.
         if (!declarations_end && op != OpName && op != OpMemberName) declarations.insert(declarations.end(), w, w + count);
         at += count;
+    }
+    // XBOX360_SHADER_SALT (a test's): the generated function named after it, so the driver and Metal see
+    // every shader as new (a first run's pipeline builds, measured with their caches warm).
+    static const char *const salt = std::getenv("XBOX360_SHADER_SALT");
+    if (salt && *salt && names_at && ids[generated]) {
+        const std::string name = std::string("xenos_generated_") + salt;
+        std::vector<u32> op(2 + (name.size() + 4) / 4, 0);
+        op[0] = static_cast<u32>(op.size()) << 16 | OpName;
+        op[1] = ids[generated];
+        std::memcpy(op.data() + 2, name.data(), name.size());
+        declarations.insert(declarations.begin() + static_cast<std::ptrdiff_t>(names_at), op.begin(), op.end());
     }
     bool functions_found = ids[constant] && ids[absolute] && ids[saturate] && ids[texture_2d] && ids[texture_cube] && ids[texture_3d] && ids[generated] &&
                            ids[splat] && ids[saturate_scalar] && ids[pick] && ids[pick_scalar] && ids[guard] && ids[constant_relative] && ids[a0_round] && ids[a0_floor] && ids[loop_runs] && ids[loop_address] && ids[loop_next] && ids[texture_lod] && ids[texture_weights] && ids[gradients] && ids[texture_2d_grad] && (pixel ? ids[interpolator] != 0 && ids[param_gen_fn] != 0 : ids[vertex_fetch] != 0);

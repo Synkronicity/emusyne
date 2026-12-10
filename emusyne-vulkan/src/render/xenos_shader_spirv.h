@@ -37,6 +37,7 @@ private:
     bool pixel{};
     std::span<const u32> skeleton;
     std::vector<u32> declarations;
+    size_t names_at{}; // where the skeleton's names were (dropped), in `declarations`
     std::array<u32, functions> ids{};
     // The exports: the vertex shader's position and interpolators, the pixel shader's colours.
     static constexpr u32 outputs = 18;

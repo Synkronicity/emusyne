@@ -1747,13 +1747,23 @@ xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32
     return r;
 }
 
+void xenos_renderer::draw_inputs(const X::render_command &c, u32 &interpolators, u32 &param_gen) {
+    interpolators = std::min(16u, ((c.reg(CTX::SQ_PROGRAM_CNTL) >> 8) & 0x3f) + 1);
+    // The generated parameters' register (SQ_CONTEXT_MISC bits 8-15) where SQ_PROGRAM_CNTL asks for them.
+    param_gen = ((c.reg(CTX::SQ_PROGRAM_CNTL) >> 18) & 1) ? (c.reg(CTX::SQ_CONTEXT_MISC) >> 8) & 0xff : xenos_shader_generator::NO_PARAM_GEN;
+}
+
 VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolators, u32 param_gen, std::string &error,
                                     const formats *in_pass) {
     const recipe r = recipe_of(c, interpolators, param_gen, in_pass);
     const u64 key = r.key();
     if (const auto found = pipelines.find(key); found != pipelines.end()) return found->second;
-    // Built ahead by the shader pack's threads.
-    if (const VkPipeline p = pack_take(key)) return pipelines[key] = p;
+    // Built ahead by the shader pack's threads (from an earlier run's pack, or this batch's lookahead,
+    // whose recipe the pack keeps now).
+    if (const VkPipeline p = pack_take(key)) {
+        if (!r.wire) pack_note(r, *c.vs, *c.ps);
+        return pipelines[key] = p;
+    }
     // Built here, the draw waiting: a stall the pack spares the next run.
     const auto start = std::chrono::steady_clock::now();
     const VkShaderModule vs = shader_module(*c.vs, 0, xenos_shader_generator::NO_PARAM_GEN, false, error),
@@ -2991,6 +3001,10 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         target *depth = nullptr;
         if (!targets_of(c, color, depth)) return false;
     }
+    // The draws' new pipelines to the compile threads, the first draw's first.
+    if (pack)
+        for (auto it = commands.rbegin(); it != commands.rend(); ++it)
+            if (it->what == X::render_command::kind::draw) pack_ahead(*it);
 
     // The slot: free once the batch that used it last has retired.
     in_flight &slot = slots[next_slot];
@@ -4107,9 +4121,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
 
         // A draw.
         // Its shaders, its pipeline.
-        const u32 interpolators = std::min(16u, ((c.reg(CTX::SQ_PROGRAM_CNTL) >> 8) & 0x3f) + 1);
-        // The generated parameters' register (SQ_CONTEXT_MISC bits 8-15) where SQ_PROGRAM_CNTL asks for them.
-        const u32 param_gen = ((c.reg(CTX::SQ_PROGRAM_CNTL) >> 18) & 1) ? (c.reg(CTX::SQ_CONTEXT_MISC) >> 8) & 0xff : xenos_shader_generator::NO_PARAM_GEN;
+        u32 interpolators, param_gen;
+        draw_inputs(c, interpolators, param_gen);
         const VkPipeline own_pipeline = pipeline(c, interpolators, param_gen, error);
         if (!own_pipeline) return fail("xenos renderer: a draw's shaders or pipeline");
 

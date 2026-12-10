@@ -198,6 +198,14 @@ private:
     // the worker is to build it (they then will not).
     VkPipeline pack_take(u64 key);
     void pack_note(const recipe &r, const XBOX360::XENOS::shader &vs, const XBOX360::XENOS::shader &ps);
+    // A batch's draws whose pipelines are new, before it is recorded: each to the front of the pack's
+    // compile threads' queues, so a level's first pipelines build side by side rather than one at a
+    // time at their draws (Deus Ex: Human Revolution's first load, 70 s). Its draws' pipelines are
+    // taken from the threads as the pack's (pack_take).
+    void pack_ahead(const XBOX360::XENOS::render_command &c);
+    u64 ahead_queued{};
+    // A draw's interpolator count and generated-parameter register (its pipeline's inputs).
+    static void draw_inputs(const XBOX360::XENOS::render_command &c, u32 &interpolators, u32 &param_gen);
     // Pipelines the worker built at a draw (each a stall) and their time; those the pack's threads
     // built, and the waits for them (XBOX360_PIPELINE_REPORT=1 prints them at teardown).
     u64 draw_builds{}, draw_build_ns{}, draw_build_max_ns{}, pack_hits{}, pack_waits{}, pack_wait_ns{};

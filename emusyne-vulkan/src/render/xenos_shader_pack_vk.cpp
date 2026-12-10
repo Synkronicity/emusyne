@@ -146,6 +146,7 @@ struct xenos_renderer::shader_pack {
         u64 key{};
         VkRenderPass pass{};
         u32 unblended{};
+        bool ahead{}; // a batch's lookahead: a draw waits for it soon
     };
     std::vector<std::deque<job>> queues;
     std::unordered_set<u64> pending, building;
@@ -227,6 +228,10 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             pending.erase(j.key);
             building.insert(j.key);
         }
+#if defined(__APPLE__)
+        // A lookahead's job on the faster cores where it can be: its draw is about to wait for it.
+        pthread_set_qos_class_self_np(j.ahead ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY, 0);
+#endif
         const auto start = clock_type::now();
         const VkShaderModule vs = module_for(renderer, j.r.vs, 0, xenos_shader_generator::NO_PARAM_GEN, false),
                              ps = vs ? module_for(renderer, j.r.ps, j.r.interpolators, j.r.param_gen, j.r.depth_export != 0) : VK_NULL_HANDLE;
@@ -358,7 +363,10 @@ void xenos_renderer::open_pack() {
     const bool own_caches = false;
 #endif
     const char *wanted = test_env("XBOX360_PIPELINE_THREADS");
-    const size_t threads = std::clamp<size_t>(wanted && *wanted ? std::strtoull(wanted, nullptr, 10) : 2, 1, MAX_CACHES - 1);
+    // Half the host's cores (two at least): a level's first pipelines come many at once (pack_ahead).
+    const size_t threads = std::clamp<size_t>(wanted && *wanted ? std::strtoull(wanted, nullptr, 10)
+                                                                : std::max<size_t>(2, std::thread::hardware_concurrency() / 2),
+                                              1, MAX_CACHES - 1);
     std::vector<u8> cached;
     cache_header ch;
     bool cache_good = !p.cache_path.empty() && read_file(p.cache_path, cached) && cached.size() >= sizeof ch;
@@ -441,6 +449,33 @@ void xenos_renderer::pack_note(const recipe &r, const X::shader &vs, const X::sh
     p.dirty = true;
 }
 
+void xenos_renderer::pack_ahead(const X::render_command &c) {
+    if (!pack || !c.vs || !c.ps) return;
+    shader_pack &p = *pack;
+    u32 interpolators, param_gen;
+    draw_inputs(c, interpolators, param_gen);
+    const recipe r = recipe_of(c, interpolators, param_gen, nullptr);
+    const u64 key = r.key();
+    if (r.wire || pipelines.count(key)) return;
+    {
+        const std::lock_guard held(p.lock);
+        if (p.queues.empty() || p.known.count(key) || p.pending.count(key) || p.building.count(key) || p.built.count(key)) return;
+    }
+    formats color{};
+    for (u32 i = 0; i < 4; ++i) color[i] = static_cast<VkFormat>(r.color[i]);
+    const VkRenderPass pass = pass_for(color, r.msaa);
+    if (!pass) return;
+    const u32 unblended = unblended_of(r);
+    const std::lock_guard held(p.lock);
+    // Its shaders' words for the threads' modules (kept in the pack's file with them).
+    for (const X::shader *s : {&*c.vs, &*c.ps})
+        if (p.shaders.emplace(s->hash, shader_pack::packed_shader{s->pixel, s->words}).second) p.shader_order.push_back(s->hash);
+    p.pending.insert(key);
+    p.queues[key % p.queues.size()].push_front({r, key, pass, unblended, true});
+    ++ahead_queued;
+    p.changed.notify_all();
+}
+
 void xenos_renderer::close_pack() {
     if (!pack) {
         if (pipeline_cache) vkDestroyPipelineCache(device, pipeline_cache, nullptr);
@@ -461,11 +496,12 @@ void xenos_renderer::close_pack() {
         std::fprintf(stderr,
                      "[xenos] pipelines: %llu built at draws (%.1f ms, the longest %.1f ms); %llu built ahead by the pack's "
                      "threads, %llu waited for (%.1f ms); the threads built %llu (%llu failed) in %.1f ms of work, the last "
-                     "%.1f s after the start; the pack now %zu pipelines, %zu shaders\n",
+                     "%.1f s after the start (%llu of them a batch's lookahead); the pack now %zu pipelines, %zu shaders\n",
                      static_cast<unsigned long long>(draw_builds), ms(draw_build_ns), ms(draw_build_max_ns),
                      static_cast<unsigned long long>(pack_hits), static_cast<unsigned long long>(pack_waits), ms(pack_wait_ns),
                      static_cast<unsigned long long>(p.thread_builds), static_cast<unsigned long long>(p.thread_failures),
-                     ms(p.thread_ns), ms(nanoseconds(p.finished - p.began)) / 1000.0, p.recipes.size(), p.shaders.size());
+                     ms(p.thread_ns), ms(nanoseconds(p.finished - p.began)) / 1000.0, static_cast<unsigned long long>(ahead_queued),
+                     p.recipes.size(), p.shaders.size());
     }
     for (auto &[key, made] : p.built) vkDestroyPipeline(device, made, nullptr);
     p.built.clear();

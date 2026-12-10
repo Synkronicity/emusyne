@@ -2116,6 +2116,19 @@ void core::run_cpu(u64 budget) {
         }
         rt_suspended = false;
     }
+    if (real_time && !rt_unanchored) {
+        // A host stall (a first pipeline build, a slow read) leaves the machine behind the clock: past
+        // RT_MAX_LAG the clock drops the rest, as a pause's gap is dropped, rather than the machine
+        // racing through it with every thread idle (Deus Ex's first load: 22 s behind, then nothing
+        // drawn for as long while it caught up). A shorter hitch is still caught up.
+        const u64 now = host_clock.counter(), clock = rt_machine_at(now);
+        const u64 at = std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire);
+        if (clock > at + RT_MAX_LAG) {
+            rt_dropped += clock - at - RT_MAX_LAG;
+            rt_anchor_machine = at + RT_MAX_LAG;
+            rt_anchor_counter = now;
+        }
+    }
     if (real_time && !stopped_thread() && (free_running.load(std::memory_order_acquire) || free_ready())) {
         run_free(budget);
         rt_suspend_counter = host_clock.counter();
@@ -3262,6 +3275,9 @@ u32 core::finish_frame() {
                          "%.1f resolves into the front buffer\n",
                          static_cast<unsigned long long>(frames), wall, machine, 100.0 * machine / std::max(wall, 1e-9), waited,
                          flips / std::max(wall, 1e-9), fronts / std::max(wall, 1e-9));
+            if (rt_dropped != rt_stats_dropped)
+                std::fprintf(stderr, "[xbox360 real time]   the machine fell behind the clock: %.2f s dropped rather than caught up\n",
+                             static_cast<double>(rt_dropped - rt_stats_dropped) / 3.2e9);
             // The cycle tally: each thread's cycles emulated over the stretch (its instructions, each
             // device access at its cost, time asleep at the wall clock's rate), GHz of wall against
             // the Xenon's 3.2.
@@ -3307,6 +3323,7 @@ u32 core::finish_frame() {
         rt_stats_counter = now;
         rt_stats_machine = machine_cycles;
         rt_stats_wait = rt_wait_ticks;
+        rt_stats_dropped = rt_dropped;
     }
     // XBOX360_PC_SAMPLE=frame: from that frame on, each frame's end prints every thread that is not
     // in the kernel's idle loop (1888: 0x8005F2A0-0x8005F2C0; 17559: 0x8007588C), with its LR and

@@ -773,6 +773,10 @@ struct core final : jsm_system {
     u64 rt_anchor_counter{}, rt_anchor_machine{};
     u64 rt_suspend_counter{}, rt_waits{}, rt_wait_ticks{};
     bool rt_suspended{};
+    // The most the machine may fall behind the clock and catch up (a quarter second): past it, at a
+    // frame's start, the clock drops the rest (rt_dropped, machine cycles), as a pause's gap is.
+    static constexpr u64 RT_MAX_LAG = 800'000'000;
+    u64 rt_dropped{}, rt_stats_dropped{};
     // The frontend ran the machine again since its last frame (play(), from the frontend's thread):
     // the frames' gap before it was a pause.
     std::atomic<bool> rt_resumed{false};
