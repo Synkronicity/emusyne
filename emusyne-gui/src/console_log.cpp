@@ -277,8 +277,10 @@ void stop() {
     s.file = nullptr;
 }
 
-void on_abort(i32) {
+void on_abort(i32 signal) {
     log_state &s = state();
+    // An abort says so: the log never just stops.
+    if (signal == SIGABRT) std::fputs("[log] Emusyne aborted (SIGABRT)\n", stderr);
     // What the streams hold in their buffers goes out first: on Windows that is up to the last 5 ms of the log.
     std::fflush(stdout);
     std::fflush(stderr);
