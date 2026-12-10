@@ -1,5 +1,6 @@
 #include <cassert>
 #include <cstdio>
+#include "qcow2_host.h"
 #include "helpers/console_diagnostics.h"
 #include <iostream>
 #include <filesystem>
@@ -4009,14 +4010,16 @@ static bool add_resource_backing(multi_file_set &mfs, const char *path, bool is_
     if (is_folder) return false;
     std::filesystem::path file_path(path);
     std::error_code error;
+    // A hard disk xemu keeps raw (.bin, .img) is taken whatever its extension.
     if (!std::filesystem::is_regular_file(file_path, error) || error ||
-        !get_hardware_catalog().resource_accepts_file_extension(resource, file_path.extension().string()))
+        !(get_hardware_catalog().resource_accepts_file_extension(resource, file_path.extension().string()) ||
+          (resource.frontend_disk && qcow2_host::is_raw_xbox_disk(path))))
         return false;
     std::filesystem::path parent = file_path.parent_path();
     if (parent.empty()) parent = ".";
     if (resource.frontend_disk) {
-        if (!machine_container::is_qcow2(path)) {
-            refusal = "it is not a QCOW2 image";
+        if (!qcow2_host::is_xbox_hard_disk(path)) {
+            refusal = "it is not an Xbox hard disk (QCOW2, or a raw image)";
             return false;
         }
         mfs.add_reference(file_path.filename().string().c_str(), parent.string().c_str());

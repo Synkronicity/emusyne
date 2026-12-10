@@ -3444,7 +3444,7 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
                               "saves from another Xbox, from xemu or from a save site.";
         } else if (row.kind == settings_row::xbox_disk) {
             help = "The Xbox's games play on " + app.xbox_default_disk() + ", from a game's next start. A chooses "
-                   "another: Emusyne's, or xemu's (.qcow2), played in place.";
+                   "another: Emusyne's, or xemu's (.qcow2 or .bin), played in place.";
         } else if (row.kind == settings_row::xbox_disk_new) {
             help = "A new hard disk with a small dashboard that starts your games, for the games from their next "
                    "start. The one they play on now is kept.";

@@ -277,5 +277,10 @@ private:
 // The image qemu-img create -f qcow2 makes: version 3 with 64 KiB clusters and 16-bit refcounts,
 // no lazy refcounts.
 [[nodiscard]] bool create(file_io &file, u64 size, std::string &error);
+// A raw disk image seen through a qcow2 image (an Xbox hard disk xemu keeps as a .bin): an image of `size` bytes whose
+// data is the external raw file `data_name` (named as open_options.open_file resolves it), every cluster mapped to the
+// same offset in it, so a read or write of the disk is a read or write of the raw file in place. Written into `file`,
+// which only holds the tables: memory_file, made anew each time the raw file is opened.
+[[nodiscard]] bool create_raw_view(file_io &file, u64 size, std::string_view data_name, std::string &error);
 
 } // namespace qcow2

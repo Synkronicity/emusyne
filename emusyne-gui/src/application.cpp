@@ -16241,16 +16241,16 @@ bool imgui_emusyne_app::choose_xbox_disk(std::string &error)
 {
     error.clear();
     const std::string start = existing_dialog_dir(xbox_default_disk(), true);
-    const char *patterns[]{"*.qcow2"};
+    const char *patterns[]{"*.qcow2", "*.bin", "*.img", "*.raw"};
     std::string chosen; // a UI script's answer (ui_script_answer), else the dialog's
     if (!ui_script_answer(chosen)) {
-        const char *picked = tinyfd_openFileDialog("Choose the Xbox hard disk", start.c_str(), 1, patterns,
-                                                   "Xbox hard disk (.qcow2)", 0);
+        const char *picked = tinyfd_openFileDialog("Choose the Xbox hard disk", start.c_str(), 4, patterns,
+                                                   "Xbox hard disk (.qcow2, or xemu's raw .bin, .img)", 0);
         chosen = picked ? picked : "";
     }
     if (chosen.empty()) return false;
-    if (!machine_container::is_qcow2(chosen)) {
-        error = "That file is not a .qcow2 hard disk.";
+    if (!qcow2_host::is_xbox_hard_disk(chosen)) {
+        error = "That file is not an Xbox hard disk (a .qcow2, or a raw image xemu keeps as .bin or .img).";
         return false;
     }
     if (!settings.xbox_disk_made_here(chosen)) {
@@ -16412,10 +16412,10 @@ const char *imgui_emusyne_app::xbox_disk_choice_text(bool change)
 {
     return change
         ? "This game plays on the hard disk Emusyne made. To play your xemu saves, use xemu's hard disk "
-          "(.qcow2) instead. The game starts again on that disk; this one is kept."
+          "(.qcow2 or .bin) instead. The game starts again on that disk; this one is kept."
         : "This Xbox has no hard disk yet. Emusyne can make one with a small dashboard that starts your "
           "games: that is all you need to play. It takes up little space on your drive.\n\nTo keep playing "
-          "your xemu saves, use xemu's hard disk (.qcow2) instead.";
+          "your xemu saves, use xemu's hard disk (.qcow2 or .bin) instead.";
 }
 
 const char *imgui_emusyne_app::xbox_disk_answer_label(xbox_disk_answer answer, bool change)
@@ -16423,7 +16423,7 @@ const char *imgui_emusyne_app::xbox_disk_answer_label(xbox_disk_answer answer, b
     switch (answer) {
     case xbox_disk_answer::new_or_keep:
         return change ? "Keep this hard disk" : "Make a new hard disk";
-    case xbox_disk_answer::use_xemu: return "Use an xemu hard disk (.qcow2)…";
+    case xbox_disk_answer::use_xemu: return "Use an xemu hard disk (.qcow2 or .bin)…";
     case xbox_disk_answer::cancel: return "Cancel";
     }
     return "";
@@ -16477,16 +16477,16 @@ void imgui_emusyne_app::answer_xbox_disk_choice(xbox_disk_answer answer)
     }
     if (disc.empty()) disc = settings.get_console_value("folder.xbox");
     const std::string start = existing_dialog_dir(disc, true);
-    const char *patterns[]{"*.qcow2"};
+    const char *patterns[]{"*.qcow2", "*.bin", "*.img", "*.raw"};
     std::string source; // a UI script's answer (ui_script_answer), else the dialog's
     if (!ui_script_answer(source)) {
-        const char *picked =
-            tinyfd_openFileDialog("Use an xemu hard disk", start.c_str(), 1, patterns, "xemu hard disk (.qcow2)", 0);
+        const char *picked = tinyfd_openFileDialog("Use an xemu hard disk", start.c_str(), 4, patterns,
+                                                   "xemu hard disk (.qcow2, .bin, .img)", 0);
         source = picked ? picked : "";
     }
     if (source.empty()) return;
-    if (!machine_container::is_qcow2(source)) {
-        choice.error = "That file is not a .qcow2 hard disk.";
+    if (!qcow2_host::is_xbox_hard_disk(source)) {
+        choice.error = "That file is not an Xbox hard disk (a .qcow2, or a raw image xemu keeps as .bin or .img).";
         return;
     }
     // Asked in the GUI itself (show_app_notice): on OK the game plays on it; Cancel goes back to the choice.
@@ -16756,7 +16756,7 @@ void imgui_emusyne_app::do_play()
                 // A container's disk and a QCOW2 (xemu's) are written in place; a raw disk is imported
                 // into a new machine, whose disk keeps what the machine writes. An Xbox's .qcow2 keeps
                 // no machine bundle: its games play on it from now on.
-                if (machine_container::is_qcow2(binding->backing_path)) {
+                if (qcow2_host::is_xbox_hard_disk(binding->backing_path)) {
                     if (which == jsm::systems::XBOX && !fsys->bench_isolate_saves)
                         settings.set_xbox_hard_disk(binding->backing_path);
                     break;

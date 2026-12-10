@@ -6,6 +6,7 @@
 #include <optional>
 #include <set>
 
+#include "qcow2_host.h"
 #include "application.h"
 #include "helpers/machine_container.h"
 #include "imgui.h"
@@ -305,8 +306,8 @@ void xbox_saves_page::refresh(imgui_emusyne_app &app) {
 }
 
 void xbox_saves_page::open_disk_file(imgui_emusyne_app &app, const std::string &path) {
-    if (!machine_container::is_qcow2(path)) {
-        say(file_name(path) + " is not a .qcow2 hard disk.", true);
+    if (!qcow2_host::is_xbox_hard_disk(path)) {
+        say(file_name(path) + " is not an Xbox hard disk (a .qcow2, or a raw image xemu keeps as .bin or .img).", true);
         return;
     }
     picked = path;
@@ -881,7 +882,7 @@ void imgui_emusyne_app::render_xbox_saves_page(xbox_saves_page &page) {
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
     if (!page.disk.empty()) ImGui::TextDisabled("Hard disk: %s", page.disk.c_str());
     else if (page.manager)
-        ImGui::TextDisabled("Choose an Xbox hard disk (.qcow2), Emusyne's or xemu's, to see its saves. It is opened "
+        ImGui::TextDisabled("Choose an Xbox hard disk (.qcow2, or xemu's raw .bin), Emusyne's or xemu's, to see its saves. It is opened "
                             "only while no machine and no other program has it open.");
     if (page.manager && page.listed) {
         const xbox_save_files::console_eeprom &eeprom = page.eeprom;
@@ -918,8 +919,9 @@ void imgui_emusyne_app::render_xbox_saves_page(xbox_saves_page &page) {
     if (choose_disk) {
         std::string start = page.picked.empty() ? settings.get_xbox_hard_disk() : page.picked;
         if (start.empty()) start = own_xbox_machine_path(settings);
-        const std::string disk = open_file_dialog("Choose an Xbox hard disk", folder_of(start) + "/", {"*.qcow2"},
-                                                  "Xbox hard disk (.qcow2)");
+        const std::string disk = open_file_dialog("Choose an Xbox hard disk", folder_of(start) + "/",
+                                                  {"*.qcow2", "*.bin", "*.img", "*.raw"},
+                                                  "Xbox hard disk (.qcow2, or xemu's raw .bin, .img)");
         if (!disk.empty()) page.open_disk_file(*this, disk);
     }
     if (choose_eeprom) {

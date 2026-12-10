@@ -502,6 +502,10 @@ struct qcow2_disk {
     std::string what;
     u64 size{};
     bool in_place{};
+    // A raw disk (qcow2_host::is_raw_xbox_disk), seen through tables made in memory that map every cluster: it is not
+    // copied into memory (all of it would count as data) and keeps what a discard would drop, which the next start's
+    // tables would map again.
+    bool raw{};
     u8 *changed{};
     std::vector<u8> dirty;
     bool failed{};
@@ -998,7 +1002,7 @@ struct qcow2_disk {
     // A disk not written in place keeps the bytes: its writes last only until the machine closes.
     bool discard(u64 offset, u64 bytes) {
         if (offset > size || bytes > size - offset) return false;
-        if (!in_place || !bytes) return true;
+        if (!in_place || !bytes || raw) return true;
         if (!drain(false)) return false;
         begin_use();
         bool ok;
@@ -1077,6 +1081,8 @@ bool qcow2_disk_attach(multi_file_set *mfs, const char *path, const char *what, 
     }
     disk->size = disk->image->size();
     disk->in_place = disk->image->writable();
+    disk->raw = (disk->image->info().autoclear_features & qcow2::AUTOCLEAR_data_file_raw) != 0;
+    const char *kind = disk->raw ? "a raw image" : "QCOW2";
     if (session_only) note = "it was opened to be read only";
     if (!disk->in_place) {
         if (!(disk->changed = reserve(disk->size))) {
@@ -1085,10 +1091,10 @@ bool qcow2_disk_attach(multi_file_set *mfs, const char *path, const char *what, 
             return false;
         }
         disk->dirty.assign((disk->size + block - 1) / block, 0);
-        std::fprintf(stderr, "[disc] %s: QCOW2, %s; not written (%s): what the machine writes lasts until it closes\n",
-                     what, size_text(disk->size).c_str(), note.c_str());
+        std::fprintf(stderr, "[disc] %s: %s, %s; not written (%s): what the machine writes lasts until it closes\n",
+                     what, kind, size_text(disk->size).c_str(), note.c_str());
     } else {
-        std::fprintf(stderr, "[disc] %s: QCOW2, %s, written in place\n", what, size_text(disk->size).c_str());
+        std::fprintf(stderr, "[disc] %s: %s, %s, written in place\n", what, kind, size_text(disk->size).c_str());
         disk->start_writer();
         bool created = false;
         std::string why;
@@ -1111,7 +1117,7 @@ bool qcow2_disk_attach(multi_file_set *mfs, const char *path, const char *what, 
     }
     if (disk->in_place) {
         disk->start_pusher();
-        disk->start_copy();
+        if (!disk->raw) disk->start_copy();
         qcow2_disk *raw = disk.get();
         raw->late.start(
             [raw](u64 id, bool writing, u64 offset, u8 *data, u64 bytes) {

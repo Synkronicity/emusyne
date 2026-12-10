@@ -476,6 +476,30 @@ qcow2::open_options options() {
     return result;
 }
 
+bool is_raw_xbox_disk(const std::string &path, u64 *bytes) {
+    // Partition C, the system partition, begins at 8CA80000h on every retail disk and xemu's.
+    constexpr u64 partition_c = 0x8ca80000;
+    std::error_code fs_error;
+    const std::filesystem::path native = native_path(path);
+    const u64 size = std::filesystem::file_size(native, fs_error);
+    if (fs_error || size % 512 || size < partition_c + 4096) return false;
+    std::string why;
+    const std::unique_ptr<qcow2::file_io> file = open_file(path, false, why, true);
+    u8 magic[4]{};
+    if (!file || !file->read_at(partition_c, magic) || std::memcmp(magic, "FATX", 4) != 0) return false;
+    if (bytes) *bytes = size;
+    return true;
+}
+
+bool is_xbox_hard_disk(const std::string &path) {
+    std::string why;
+    const std::unique_ptr<qcow2::file_io> file = open_file(path, false, why, true);
+    u8 magic[4]{};
+    if (file && file->read_at(0, magic) && magic[0] == 'Q' && magic[1] == 'F' && magic[2] == 'I' && magic[3] == 0xfb)
+        return true;
+    return is_raw_xbox_disk(path);
+}
+
 std::unique_ptr<qcow2::image> open_disk(const std::string &path, bool writable, std::string &note,
                                         std::string &error, bool &in_use) {
     note.clear();
@@ -483,6 +507,30 @@ std::unique_ptr<qcow2::image> open_disk(const std::string &path, bool writable, 
     in_use = false;
     const std::string name = utf8_path(native_path(path).filename());
     const std::string busy = name + " is open in another program (xemu or QEMU) or elsewhere in Emusyne";
+    // A raw disk is the data file of an image whose tables are made here, in memory, every cluster at its own
+    // offset in it: what the machine writes goes to the raw file as it is.
+    u64 raw_bytes = 0;
+    const bool raw = is_raw_xbox_disk(path, &raw_bytes);
+    const auto open_image = [&](std::unique_ptr<qcow2::file_io> file, bool open_writable,
+                                std::string &why) -> std::unique_ptr<qcow2::image> {
+        auto image = std::make_unique<qcow2::image>();
+        qcow2::open_options opened = options();
+        opened.writable = open_writable;
+        if (!raw) return image->open(std::move(file), path, opened, why) ? std::move(image) : nullptr;
+        auto tables = std::make_unique<qcow2::memory_file>();
+        if (!qcow2::create_raw_view(*tables, raw_bytes, name, why)) return nullptr;
+        auto data = std::make_shared<std::unique_ptr<qcow2::file_io>>(std::move(file));
+        opened.open_file = [data, path](const qcow2::file_request &request, std::string &opened_path,
+                                        std::string &failure) -> std::unique_ptr<qcow2::file_io> {
+            if (request.role != qcow2::FR_data || !*data) {
+                failure = "a raw disk has no other files";
+                return nullptr;
+            }
+            opened_path = path;
+            return std::move(*data);
+        };
+        return image->open(std::move(tables), path, opened, why) ? std::move(image) : nullptr;
+    };
     std::string why;
     if (writable) {
         // A process without open file description locks loses every lock on a file when it closes
@@ -493,21 +541,16 @@ std::unique_ptr<qcow2::image> open_disk(const std::string &path, bool writable, 
             return nullptr;
         }
         if (!file) note = "its file cannot be written (" + why + ")";
-        else {
-            auto image = std::make_unique<qcow2::image>();
-            qcow2::open_options opened = options();
-            opened.writable = true;
-            if (image->open(std::move(file), path, opened, why)) return image;
-            note = why;
-        }
+        else if (auto image = open_image(std::move(file), true, why)) return image;
+        else note = why;
     }
     std::unique_ptr<qcow2::file_io> file = open_file(path, false, why, false, &in_use);
     if (!file) {
         error = in_use ? busy : why;
         return nullptr;
     }
-    auto image = std::make_unique<qcow2::image>();
-    if (!image->open(std::move(file), path, options(), why)) {
+    auto image = open_image(std::move(file), false, why);
+    if (!image) {
         error = why;
         note.clear();
         return nullptr;

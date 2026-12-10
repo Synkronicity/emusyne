@@ -4,6 +4,8 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
+#include <algorithm>
 
 #include "helpers/int.h"
 
@@ -18,6 +20,32 @@ struct file_io {
     [[nodiscard]] virtual u64 size() const = 0;
     virtual bool set_size(u64 bytes) = 0;
     virtual bool punch_hole(u64 offset, u64 bytes) = 0;
+};
+
+// A file held in memory: the tables of create_raw_view.
+struct memory_file final : file_io {
+    std::vector<u8> bytes;
+    bool read_at(u64 offset, std::span<u8> out) override {
+        if (offset > bytes.size() || out.size() > bytes.size() - offset) return false;
+        std::copy_n(bytes.begin() + static_cast<std::ptrdiff_t>(offset), out.size(), out.begin());
+        return true;
+    }
+    bool write_at(u64 offset, std::span<const u8> in) override {
+        if (offset + in.size() > bytes.size()) bytes.resize(offset + in.size());
+        std::copy(in.begin(), in.end(), bytes.begin() + static_cast<std::ptrdiff_t>(offset));
+        return true;
+    }
+    bool flush() override { return true; }
+    [[nodiscard]] u64 size() const override { return bytes.size(); }
+    bool set_size(u64 size) override {
+        bytes.resize(size);
+        return true;
+    }
+    bool punch_hole(u64 offset, u64 count) override {
+        if (offset < bytes.size()) std::fill_n(bytes.begin() + static_cast<std::ptrdiff_t>(offset),
+                                               std::min<u64>(count, bytes.size() - offset), u8{0});
+        return true;
+    }
 };
 
 enum file_roles {

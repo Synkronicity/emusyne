@@ -3,6 +3,7 @@
 
 #include "headless.h"
 #include "disc_image.h"
+#include "qcow2_host.h"
 
 namespace headless {
 
@@ -440,6 +441,12 @@ const resource_reference_description *launch_resource_for_path(const run_config 
         catalog.find_launch_resource_for_file_extension(*cfg.construction_request.mode, extension);
     if (!match && cfg.construction_request.mode->launch_resources.size() == 1)
         match = &cfg.construction_request.mode->launch_resources.front();
+    // A hard disk xemu keeps raw (.bin, .img): the slot for the machine's own disk, whatever the extension.
+    if (!match && qcow2_host::is_raw_xbox_disk(std::string(path)))
+        for (const resource_reference_description &reference : cfg.construction_request.mode->launch_resources)
+            if (const resource_description *resource = catalog.find_resource(reference.device_type_id, reference.resource_id);
+                resource && resource->frontend_disk)
+                return &reference;
     return match;
 }
 
@@ -535,8 +542,10 @@ bool bind_headless_resource(machine_instance &machine, const run_config &cfg, st
     if (target.resource->map_host_file) {
         std::filesystem::path file_path(path);
         std::error_code path_error;
+        // A hard disk xemu keeps raw (.bin, .img) is taken whatever its extension.
         if (std::filesystem::is_regular_file(file_path, path_error) && !path_error &&
-            get_hardware_catalog().resource_accepts_file_extension(*target.resource, file_path.extension().string())) {
+            (get_hardware_catalog().resource_accepts_file_extension(*target.resource, file_path.extension().string()) ||
+             (target.resource->frontend_disk && qcow2_host::is_raw_xbox_disk(path)))) {
             std::filesystem::path parent = file_path.parent_path();
             if (parent.empty()) parent = ".";
             u64 offset = 0;
@@ -545,7 +554,7 @@ bool bind_headless_resource(machine_instance &machine, const run_config &cfg, st
             if (machine_container::is_container_path(path))
                 valid = machine_container::disk_region(path, offset, size);
             if (target.resource->frontend_disk) {
-                if (!machine_container::is_qcow2(path)) refusal = "it is not a QCOW2 image";
+                if (!qcow2_host::is_xbox_hard_disk(path)) refusal = "it is not an Xbox hard disk (QCOW2, or a raw image)";
                 else {
                     backing->add_reference(file_path.filename().string().c_str(), parent.string().c_str());
                     std::string note;
