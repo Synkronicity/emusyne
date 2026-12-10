@@ -63,6 +63,8 @@ struct core {
     // A reboot asked for (82h with byte 1 04): taken by the machine between frames (core::reboot in
     // xbox360.cpp), cleared by the power-on it makes. Written on a CPU thread, read on the frontend's.
     std::atomic<bool> reboot_asked{};
+    // The kernel's bug check as its 9Dh message gave it (code, parameters 1 and 2), for 9Fh's stop.
+    u32 bug_check[3]{};
     // The ANA, the video chip on the SMC's I2C at 0x70, reached by command 11h (libxenon's
     // xenon_smc_ana_read and _write, documentation only): 32-bit registers by an 8-bit address.
     // Register 0xFE is its ID. The 4532 kernel (0x80109478) packs it as ((v >> 16) & 0xF) << 4 |

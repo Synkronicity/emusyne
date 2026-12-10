@@ -285,14 +285,27 @@ bool core::handle(const message &m, char *why, size_t why_size) {
                                              "effect (bytes 1-3)", static_cast<u32>(m[1]) << 16 | m[2] << 8 | m[3]);
             return true;
         case 0x9d:
-            // Seen once (2026-12-08), from thread 0 in the 17559 kernel's sender (0x80067F38) during
-            // BioShock Infinite's opening film, right after a 12h query: 9D 00 00 00 1E C0 00 00 05 82
-            // 2B C1 F8. Other runs sent the 12h there without it (a race). No source names it, and
-            // whether its sender waits for a reply is not known: kept, no reply, no effect.
-            report_unmodelled("xbox360 SMC", "command 9Dh (no source; seen from the 17559 kernel's sender in BioShock Infinite's "
-                                             "opening): kept, no reply (a waiting sender would time out), no effect (bytes 1-4)",
-                              static_cast<u32>(m[1]) << 24 | m[2] << 16 | m[3] << 8 | m[4]);
-            return true;
+        case 0x9f: {
+            // The 17559 kernel's bug check (0x800716E8: its code and four parameters kept at
+            // 0x801A5920) tells the SMC of itself where the SMC's 12h version is recent enough:
+            // 9D with the code and parameters 1 and 2, then 9F with parameters 3 and 4 and a word
+            // from 0x80071690, each a big-endian word from byte 1, no reply asked (the sender at
+            // 0x80067F48 given no reply buffer). Read from the kernel's code; no source names
+            // either. So the guest crashed: 9D printed, 9F stops the machine with the bug check
+            // (which would otherwise halt the console). Dishonored's 1Eh (an exception not
+            // handled): C0000005, an access violation, at 8273B748, writing (1) address 0.
+            const auto word = [&](u32 at) { return static_cast<u32>(m[at]) << 24 | m[at + 1] << 16 | m[at + 2] << 8 | m[at + 3]; };
+            if (m[0] == 0x9d) {
+                bug_check[0] = word(1), bug_check[1] = word(5), bug_check[2] = word(9);
+                std::fprintf(stderr, "[xbox360] the guest crashed: the kernel's bug check %Xh (%08X, %08X, ...), told the SMC (9Dh)\n",
+                             bug_check[0], bug_check[1], bug_check[2]);
+                return true;
+            }
+            std::snprintf(why, why_size, "the guest crashed: the kernel's bug check %Xh (%08X, %08X, %08X, %08X)%s", bug_check[0],
+                          bug_check[1], bug_check[2], word(1), word(5),
+                          bug_check[0] == 0x1e ? ": an exception not handled (its code, its address, then its information)" : "");
+            return false;
+        }
         case 0x90: {
             // New in the 17559 kernel: its first, 90 81 (0x80069E20, between POST 78h and 79h, before
             // XAM loads; skipped where XboxHardwareInfo's flags have bit 3), asks a reply and reads
