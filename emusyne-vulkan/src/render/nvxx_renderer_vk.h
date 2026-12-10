@@ -938,6 +938,24 @@ private:
     mip_chain *current_mip_chain(const NVxx::graphics::tex_stage_t &stage, u32 color);
     void make_mip_chain(VkCommandBuffer command, const NVxx::graphics::tex_stage_t &stage, u32 color);
     void destroy_mip_chains();
+    // A cube map whose six faces are render targets, each drawn where the texture's layout puts that face (Project
+    // Gotham Racing 2's car reflections, drawn every frame): the faces copied into the layers of one image, current
+    // while each face's target is the one copied, as drawn then.
+    struct cube_image {
+        VkImage image{};
+        void *allocation{};
+        VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
+        std::array<VkImageView, 5> views{}; // by surface_sample_view's channel order
+        u32 width{}, height{}, sixths{}, format{}; // the faces' SET_SURFACE_FORMAT bits 3:0
+        std::array<VkImage, 6> sources{};
+        std::array<u64, 6> drawn{};
+    };
+    std::unordered_map<u32, cube_image> cube_images;
+    bool cube_faces(const NVxx::graphics::tex_stage_t &stage, u32 color, std::array<gpu_surface *, 6> &faces);
+    cube_image *current_cube(const NVxx::graphics::tex_stage_t &stage, u32 color);
+    void make_cube(VkCommandBuffer command, const NVxx::graphics::tex_stage_t &stage, u32 color);
+    VkImageView cube_view(cube_image &cube, u32 color);
+    void destroy_cube_images();
     void mark_brought(const NVxx::render_batch &batch, gpu_surface &surface);
     u64 draw_serial{};
     depth_target *find_depth_target(u32 address, u32 width = 0, u32 height = 0);

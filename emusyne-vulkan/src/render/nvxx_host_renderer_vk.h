@@ -210,6 +210,7 @@ private:
     void settle_shared_memory(NVxx::core &gpu);
     bool settle_first_shared(NVxx::core &gpu, bool overlays);
     bool memory_texture(const NVxx::graphics::tex_stage_t &stage, const NVxx::texture_layout &layout);
+    bool cube_face(const target_key &key, const NVxx::texture_layout &layout);
     std::unordered_set<target_key, target_key_hash> overlay_targets;
     std::unordered_set<NVxx::texture_key, NVxx::texture_key_hash> overlay_textures;
     std::vector<std::pair<u64, u64>> overlay_spans;

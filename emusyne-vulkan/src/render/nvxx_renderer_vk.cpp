@@ -3271,6 +3271,16 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
             end_pass();
             make_mip_chain(command_buffer, read, color);
         }
+        // Cube maps over render targets: their faces drawn as targets copied into one image (get_texture).
+        for (u32 stage = 0; stage < 4; ++stage) {
+            const auto &read = command.stages[stage];
+            if (!((sampled >> stage) & 1) || !(read.control0 & (1u << 30)) || !(read.format & (1u << 2))) continue;
+            const u32 color = (read.format >> 8) & 0xff;
+            std::array<gpu_surface *, 6> faces{};
+            if (current_cube(read, color) || !cube_faces(read, color, faces)) continue;
+            end_pass();
+            make_cube(command_buffer, read, color);
+        }
         std::array<VkImageView, 4> views{}, volumes{}, signed_views{};
         std::array<VkSampler, 4> samplers{};
         const fragment_words fragment = fragment_words_of(states[draw.state_index]);
@@ -3335,10 +3345,30 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                         views[stage] = view;
                 }
             }
-            if (((sampled >> stage) & 1) && texture && !texture->volume && !sampled_surface(command.stages[stage])) {
+            if (((sampled >> stage) & 1) && texture && !texture->volume) {
+                const NVxx::graphics::tex_stage_t &read = command.stages[stage];
                 u32 x = 0, y = 0;
-                if (gpu_surface *source = region_surface(command.stages[stage], x, y)) {
-                    const NVxx::texture_layout layout = NVxx::layout_of(command.stages[stage]);
+                if (gpu_surface *source = sampled_surface(read)) {
+                    // A swizzled texture's coordinates span its 2^u by 2^v texels, of which a target drawn with a
+                    // smaller clip covers the top-left corner: the texture reads a copy of the target's image in that
+                    // corner of an image of the texture's size. Volvo: Drive for Life draws its 640x480 scene into the
+                    // first 320x240 pixels of a 512x256 target and blurs the next frame with it at coordinates up to
+                    // 320/512; the target's own image, read so, stretched the scene 512/320 times across (issue 84).
+                    if (source != target && texture->image == source->color && views[stage] == texture->view &&
+                        !(read.filter >> 28) && !NVxx::linear_format((read.format >> 8) & 0xff)) {
+                        const NVxx::texture_layout layout = NVxx::layout_of(read);
+                        if (layout.width > source->width || layout.height > source->height) [[unlikely]] {
+                            if (region_stale(*source, 0, 0, layout.width, layout.height)) end_pass();
+                            if (const VkImageView view = region_copy_view(command_buffer, *source, 0, 0, layout.width,
+                                                                          layout.height, layout.color)) {
+                                views[stage] = view;
+                                states[draw.state_index].tex_info[stage][0] = layout.width;
+                                states[draw.state_index].tex_info[stage][1] = layout.height;
+                            }
+                        }
+                    }
+                } else if ((source = region_surface(read, x, y))) {
+                    const NVxx::texture_layout layout = NVxx::layout_of(read);
                     if (region_stale(*source, x, y, layout.width, layout.height)) end_pass();
                     if (const VkImageView view = region_copy_view(command_buffer, *source, x, y, layout.width,
                                                                   layout.height, layout.color))
@@ -3665,6 +3695,7 @@ void NVxx_renderer::teardown() {
     destroy_surface(scanout);
     surfaces.clear();
     destroy_mip_chains();
+    destroy_cube_images();
     for (auto &[key, depth] : depth_targets) destroy_depth(depth);
     depth_targets.clear();
     release_compose();

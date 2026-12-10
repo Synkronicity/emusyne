@@ -461,7 +461,8 @@ void NVxx_renderer::find_unread_textures(const NVxx::render_batch &batch, std::v
                 const NVxx::texture_layout layout = NVxx::layout_of(stage);
                 if (samples_white(stage, layout) || NVxx::depth_texture_bits(layout.color)) continue;
                 const targets_at &there = at[stage.offset];
-                bool target = ((sampled >> n) & 1) && there.sure;
+                // A cube map's memory is made ready: its faces may not all be targets when the draw comes (current_cube).
+                bool target = ((sampled >> n) & 1) && there.sure && !layout.cube;
                 for (u32 format = 0; format < 16 && target; ++format)
                     if (((there.newest >> format) & 1) && !NVxx::texture_reads_target(layout.color, format)) target = false;
                 if (target) continue;

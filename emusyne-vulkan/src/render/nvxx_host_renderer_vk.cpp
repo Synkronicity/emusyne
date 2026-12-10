@@ -657,6 +657,20 @@ void NVxx_host_renderer::resolve_sampled_targets(NVxx::core &gpu, NVxx::render_b
         return false;
     };
     const auto samples_target = [&](const NVxx::graphics::tex_stage_t &stage, u32 color) {
+        // A cube map's six faces are six targets: it reads their images when each was drawn in the batch so far or
+        // waits to be stored (NVxx_renderer::current_cube), else memory.
+        if (stage.format & (1u << 2)) {
+            const NVxx::texture_layout layout = NVxx::layout_of(stage);
+            for (u32 k = 0; k < 6; ++k) {
+                const u32 offset = stage.offset + static_cast<u32>(k * layout.face_bytes);
+                const target_key *face = nullptr;
+                if (auto found = drawn.find(offset); found != drawn.end()) face = &found->second;
+                else if (auto last = latest.find(offset); last != latest.end() && targets[*last->second].pending)
+                    face = last->second;
+                if (!face || !cube_face(*face, layout)) return false;
+            }
+            return true;
+        }
         const target_key *owner = nullptr;
         if (auto found = drawn.find(stage.offset); found != drawn.end()) owner = &found->second;
         else if (auto last = latest.find(stage.offset); last != latest.end() && live(*last->second))
@@ -989,8 +1003,41 @@ bool NVxx_host_renderer::settle_first_shared(NVxx::core &gpu, bool overlays) {
                 if (!layout.width || !layout.height) continue;
                 const target_key *owner = nullptr;
                 bool image = false;
-                if (auto found = drawn.find(stage.offset);
-                    found != drawn.end() && NVxx::texture_reads_target(color, found->second.format)) {
+                const u64 base = gpu.port.backing_address(gpu.port.context, stage.offset);
+                if (layout.cube) {
+                    // A cube map reads its six faces' images when each was drawn in the batch so far or the newest target
+                    // there waits to be stored (resolve_sampled_targets), each face then owned by its target; else its
+                    // memory, which no target owns.
+                    std::array<const target_key *, 6> faces{};
+                    std::array<bool, 6> images{};
+                    bool targets_read = true;
+                    for (u32 k = 0; k < 6 && targets_read; ++k) {
+                        const u32 offset = stage.offset + static_cast<u32>(k * layout.face_bytes);
+                        if (auto found = drawn.find(offset); found != drawn.end()) {
+                            faces[k] = &found->second;
+                            images[k] = true;
+                        } else {
+                            const target_key *newest = nullptr;
+                            u64 serial = 0;
+                            for (const auto &[key, record] : targets)
+                                if (key.color == offset && record.serial > serial) {
+                                    newest = &key;
+                                    serial = record.serial;
+                                }
+                            if (newest && targets[*newest].pending) faces[k] = newest;
+                        }
+                        targets_read = faces[k] && cube_face(*faces[k], layout);
+                    }
+                    if (targets_read) {
+                        for (u32 k = 0; k < 6; ++k) {
+                            const u64 begin = base + k * layout.face_bytes, end = begin + layout.face_bytes;
+                            if (shared(begin, end, faces[k], size_of(*faces[k]), images[k])) return settle_span(begin, end);
+                        }
+                        if (check.stored_epoch == stored_epoch) unshared_stages[slot] = check;
+                        continue;
+                    }
+                } else if (auto found = drawn.find(stage.offset);
+                           found != drawn.end() && NVxx::texture_reads_target(color, found->second.format)) {
                     owner = &found->second;
                     image = true;
                 } else
@@ -999,7 +1046,6 @@ bool NVxx_host_renderer::settle_first_shared(NVxx::core &gpu, bool overlays) {
                             owner = key;
                             break;
                         }
-                const u64 base = gpu.port.backing_address(gpu.port.context, stage.offset);
                 const u64 begin = base, end = base + static_cast<u64>(layout.face_bytes) * layout.faces;
                 if (shared(begin, end, owner, owner ? size_of(*owner) : std::pair{0u, 0u}, image)) {
                     if (!overlays || image || !memory_texture(stage, layout)) return settle_span(begin, end);
@@ -1057,6 +1103,15 @@ bool NVxx_host_renderer::settle_first_shared(NVxx::core &gpu, bool overlays) {
             write_unshared = std::tuple{width, height, stored_epoch};
     }
     return false;
+}
+
+// A target a cube map reads as one of its faces' images (NVxx_renderer::cube_faces): swizzled as a face is, of the face's
+// size and in a format the texture reads. A cube map of more than one level reads memory.
+bool NVxx_host_renderer::cube_face(const target_key &key, const NVxx::texture_layout &layout) {
+    const auto found = targets.find(key);
+    return layout.levels == 1 && found != targets.end() && found->second.state.type == 2 &&
+           found->second.width == layout.width && found->second.height == layout.height &&
+           NVxx::texture_reads_target(layout.color, key.format);
 }
 
 bool NVxx_host_renderer::memory_texture(const NVxx::graphics::tex_stage_t &stage, const NVxx::texture_layout &layout) {

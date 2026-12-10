@@ -778,6 +778,13 @@ NVxx_renderer::gpu_texture *NVxx_renderer::get_texture(const NVxx::graphics::tex
             return &rendered;
         }
     }
+    if (cube_image *cube = sampled && layout.cube ? current_cube(stage, color) : nullptr) {
+        static gpu_texture rendered;
+        rendered = {cube->image, cube_view(*cube, color), nullptr, cube->width, cube->height, 1, cube->layout};
+        state.tex_info[slot][0] = cube->width;
+        state.tex_info[slot][1] = cube->height;
+        return &rendered;
+    }
     if (gpu_surface *surface = sampled ? sampled_surface(stage) : nullptr) {
         static gpu_texture rendered;
         if (layout.levels > 1)
