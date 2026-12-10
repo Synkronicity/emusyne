@@ -385,10 +385,11 @@ CT_OPTIONS(options,
                        "frame.")),
     CT_CORE_OPTION_CHOICE("xbox_drive_timing", "Drive timing", 1, drive_timing_choices,
         CT_OPTION_CATEGORY("Storage"),
-        CT_OPTION_HELP("When disk reads finish. Fast: right after the request. Realistic: as "
-                       "slow as the console's drives, the DVD spinning up before it reads a disc "
-                       "(after power-on and when its tray closes). Instant: inside the request "
-                       "(breaks some loading screens).")),
+        CT_OPTION_HELP("When hard disk and DVD reads finish. Fast: right after the request. "
+                       "Realistic: as slow as the console's drives: the hard disk's seeks and "
+                       "spin, and the DVD's, which also spins up before it reads a disc (after "
+                       "power-on and when its tray closes). Instant: inside the request (breaks "
+                       "some loading screens).")),
     CT_FRONTEND_OPTION_CHOICE("chd_mode", "Game disc loading", 5, disc_loading_choices, CT_OPTION_POWER_ON,
         CT_OPTION_CATEGORY("Storage"),
         CT_OPTION_HELP("How the game disc reaches memory. Automatic: in the background if the disc is under "
