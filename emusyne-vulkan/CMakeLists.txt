@@ -96,8 +96,12 @@ add_custom_command(OUTPUT "${_out}"
         COMMENT "glslc nvxx.vert (stereo) -> SPIR-V" VERBATIM)
 list(APPEND DC_SHADER_OUTS "${_out}")
 # Both again giving each vertex's place and 1/w to the fragment stage, for a w-buffer's depth from the
-# triangle's plane (nvxx.frag pixel_w).
-foreach(_variant "plane;-DNVXX_W_PLANE=1" "stereo_plane;-DNVXX_STEREO=1;-DNVXX_W_PLANE=1")
+# triangle's plane (nvxx.frag pixel_w). And each for the triangle draws with cylinder-wrapped texture coordinates
+# (NVxx_renderer::make_state), the only ones that read a triangle's other corners.
+foreach(_variant "plane;-DNVXX_W_PLANE=1" "stereo_plane;-DNVXX_STEREO=1;-DNVXX_W_PLANE=1"
+                 "wrap;-DNVXX_CYLINDER_WRAP=1" "stereo_wrap;-DNVXX_STEREO=1;-DNVXX_CYLINDER_WRAP=1"
+                 "plane_wrap;-DNVXX_W_PLANE=1;-DNVXX_CYLINDER_WRAP=1"
+                 "stereo_plane_wrap;-DNVXX_STEREO=1;-DNVXX_W_PLANE=1;-DNVXX_CYLINDER_WRAP=1")
     list(GET _variant 0 _name)
     list(SUBLIST _variant 1 -1 _defines)
     set(_out "${DC_SHADER_GEN_DIR}/nvxx_${_name}.vert.spv.inc")
