@@ -800,7 +800,8 @@ private:
         } box;
         // Sub-rectangles of it pitch-linear textures read inside its memory, at its pitch:
         // Prince of Persia's glow chain draws each smaller image below the last in one target and
-        // reads it back so.
+        // reads it back so. And its pixels in the top-left corner of a swizzled texture larger than
+        // its clip, the rest clear.
         struct region {
             u32 x{}, y{}, width{}, height{};
             VkImage image{};
@@ -1005,7 +1006,9 @@ private:
     std::unordered_map<NVxx::texture_key, NVxx::texture_content, NVxx::texture_key_hash> switched_content;
     size_t kept_version_bytes{};
     u64 version_serial{};
-    static constexpr size_t version_budget = static_cast<size_t>(64) << 20;
+    // Kept versions are capped by count as well as bytes: each is an image of its own, and a driver allows a
+    // process a few thousand device memory allocations (4096 on AMD's Windows driver).
+    static constexpr size_t version_budget = static_cast<size_t>(64) << 20, version_count_budget = 1024;
     void keep_version(const version_key &version, gpu_texture &&texture);
     void stage_textures(const NVxx::render_batch &batch);
     gpu_texture make_texture(u32 width, u32 height, u32 layers,

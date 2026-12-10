@@ -695,13 +695,13 @@ const NVxx::graphics::render_command *NVxx_renderer::switch_textures(NVxx::rende
             texture.source = std::move(image.bytes);
         }
     }
-    if (kept_version_bytes > version_budget) {
+    if (kept_version_bytes > version_budget || kept_versions.size() > version_count_budget) {
         std::vector<std::pair<u64, version_key>> by_use;
         by_use.reserve(kept_versions.size());
         for (const auto &[key, version] : kept_versions) by_use.emplace_back(version.used, key);
         std::sort(by_use.begin(), by_use.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
         for (const auto &[used, key] : by_use) {
-            if (kept_version_bytes <= version_budget / 4 * 3) break;
+            if (kept_version_bytes <= version_budget / 4 * 3 && kept_versions.size() <= version_count_budget / 4 * 3) break;
             const auto found = kept_versions.find(key);
             kept_version_bytes -= texture_image_bytes(found->second.texture);
             defer_destroy([this, old = found->second.texture]() mutable { destroy_texture(old); });
