@@ -3625,7 +3625,8 @@ void core::option_changed(const char *key, i32 value) {
     static constexpr struct { const char *key; i32 console_settings::*field; i32 last; } settings[] = {
         {"xbox360_settings", &console_settings::apply, 1},
         {"xbox360_language", &console_settings::language, 10},
-        {"xbox360_time_zone", &console_settings::time_zone, 1}};
+        {"xbox360_time_zone", &console_settings::time_zone, 1},
+        {"xbox360_video", &console_settings::video, 2}};
     for (const auto &setting : settings)
         if (!std::strcmp(key, setting.key) && value >= 0 && value <= setting.last) {
             console_options.*setting.field = value;
@@ -3636,6 +3637,9 @@ void core::option_changed(const char *key, i32 value) {
 // The options' settings written into the flash's MobileB.dat (xbox360_settings.cpp), where the
 // kernel reads them, with the dashboard's first-run setup marked done.
 void core::apply_console_options() {
+    // The cable: component (HD) or composite (libxenon's codes 0Ch and 57h; the kernel's type in
+    // bits 2-4), whatever the settings choice.
+    smc.av_pack = console_options.video == 0 ? 0x0c : 0x57;
     host_time_zone zone{};
     std::time_t now = std::time(nullptr);
     std::tm local{};

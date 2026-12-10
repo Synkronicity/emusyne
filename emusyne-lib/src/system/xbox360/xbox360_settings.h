@@ -15,6 +15,10 @@ struct console_settings {
     i32 language{1};
     // 0 the console's own, 1 this computer's.
     i32 time_zone{1};
+    // The video output: 0 720p (a component cable, a 1280x720 widescreen display), 1 SD widescreen,
+    // 2 SD 4:3 (the composite cable). The cable is the SMC's AV pack; the display the user settings'
+    // video flags and component screen size, written with these settings.
+    i32 video{0};
 };
 
 // Writes the settings into a flash image of 0x210-byte pages (data and spare bytes) and its

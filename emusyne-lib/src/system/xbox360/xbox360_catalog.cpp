@@ -95,6 +95,10 @@ CT_OPTION_CHOICES(language_choices,
     CT_CHOICE("ko", "Korean", 8), CT_CHOICE("zh", "Chinese (traditional)", 9), CT_CHOICE("pt", "Portuguese", 10));
 CT_OPTION_CHOICES(time_zone_choices, CT_CHOICE("console", "The console's", 0), CT_CHOICE("host", "This computer's", 1));
 CT_OPTION_CHOICES(timing_choices, CT_CHOICE("fixed", "Fixed", 0), CT_CHOICE("real_time", "Real time", 1));
+// The video cable the console has (the SMC's AV pack) and, from these settings, its picture's shape.
+CT_OPTION_CHOICES(video_choices,
+    CT_CHOICE("720p", "720p, widescreen (HD cable)", 0), CT_CHOICE("sd_wide", "SD, widescreen (composite)", 1),
+    CT_CHOICE("sd_4x3", "SD, 4:3 (composite)", 2));
 CT_OPTIONS(options,
     CT_CORE_OPTION_CHOICE("xbox360_settings", "Console settings", 1, settings_choices,
         CT_OPTION_POWER_ON, CT_OPTION_CATEGORY("Dashboard Overrides"),
@@ -105,6 +109,12 @@ CT_OPTIONS(options,
         CT_OPTION_POWER_ON, CT_OPTION_CATEGORY("Dashboard Overrides"),
         CT_OPTION_HELP("The dashboard's language: this computer's (English where the 1888 dashboard has "
                        "none of its), a choice, or the console's own. Applies at the next restart.")),
+    CT_CORE_OPTION_CHOICE("xbox360_video", "Video output", 0, video_choices,
+        CT_OPTION_POWER_ON, CT_OPTION_CATEGORY("Dashboard Overrides"),
+        CT_OPTION_HELP("The console's video cable and display. 720p: a component (HD) cable and a 1280x720 "
+                       "widescreen display, so a game's 720p frames are shown as drawn. SD: the composite cable a "
+                       "console came with, at 640x480; widescreen shows the whole 16:9 frame squeezed, 4:3 its "
+                       "middle. The display is set with these settings. Applies at the next restart.")),
     CT_CORE_OPTION_CHOICE("xbox360_time_zone", "Time zone", 1, time_zone_choices,
         CT_OPTION_POWER_ON, CT_OPTION_CATEGORY("Dashboard Overrides"),
         CT_OPTION_HELP("This computer's time zone and daylight-saving rules, or the console's own. "

@@ -135,11 +135,11 @@ bool core::handle(const message &m, char *why, size_t why_size) {
             // normal composite cable, 0x47 SCART, 0x54 composite and S-video, 0x0F/0x0C
             // component, 0x5B/0x59 VGA, 0x1E/0x1F HDMI (no HDMI port on a Xenon board). The 4532
             // kernel (0x80107868) takes bits 2-4 as the pack's type, bits 0-1 and bit 6 apart. The
-            // cable is the machine's set-up, not a value to find: the composite cable a console
-            // came with unless XBOX360_AVPACK (hex) names another.
-            u8 pack = 0x57;
+            // cable is the machine's set-up, not a value to find: the video output option's
+            // (av_pack: component HD by default), unless XBOX360_AVPACK (hex) names another.
+            u8 pack = av_pack;
             if (const char *env = std::getenv("XBOX360_AVPACK")) pack = static_cast<u8>(std::strtoul(env, nullptr, 16));
-            report_unmodelled("xbox360 SMC", "AV pack (0Fh): the cable is a set-up choice (XBOX360_AVPACK), composite 57h by default", pack);
+            report_unmodelled("xbox360 SMC", "AV pack (0Fh): the cable is a set-up choice (the video output option, XBOX360_AVPACK)", pack);
             message reply{0x0f, pack};
             print_message("->", reply);
             queue_reply(reply);

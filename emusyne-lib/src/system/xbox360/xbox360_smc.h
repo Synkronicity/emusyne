@@ -57,6 +57,9 @@ struct core {
     u8 fan_algorithm{};
     u8 audio_mute{}; // byte 1 of the last 8Dh (bit 0: the kernel's argument non-zero)
     u8 power_led[2]{}; // bytes 1 and 2 of the last 8Ch (override and LED off; the boot animation)
+    // The video cable the AV pack query (0Fh) reports: the machine's set-up (core::console_options'
+    // video output), 0x0C component HD by default; XBOX360_AVPACK (hex) overrides it.
+    u8 av_pack{0x0c};
     // A reboot asked for (82h with byte 1 04): taken by the machine between frames (core::reboot in
     // xbox360.cpp), cleared by the power-on it makes. Written on a CPU thread, read on the frontend's.
     std::atomic<bool> reboot_asked{};

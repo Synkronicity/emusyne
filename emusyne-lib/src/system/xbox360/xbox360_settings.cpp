@@ -1,8 +1,11 @@
 #include "xbox360_settings.h"
 #include "helpers/report_unmodelled.h"
+#include "helpers/test_env.h"
 #include "xbox360_sfcx.h"
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 // Sources (documentation only): the small-block flash's spare bytes and the file system's root
@@ -152,6 +155,21 @@ bool apply_console_settings(std::vector<u8> &physical, std::vector<u8> &logical,
         }
     } else if (settings.language >= 2) language = static_cast<u32>(settings.language - 1);
     if (language) put32(user + LANGUAGE, language);
+    // The display. The video flags (XConfig's XCONFIG_USER_VIDEO_FLAGS, setting 10, +0x30): bit 16
+    // widescreen (seen in the 17559 kernel's scan-out: the whole 16:9 frame scaled into the mode, not
+    // its 4:3 middle; no other bit alone changed the mode). The component cable's screen size
+    // (setting 20, +0x160: width and height, 16 bits each): the mode the kernel asks its mode table
+    // for with that cable (0x800C1108, called from 0x800C1570 after reading setting 20; setting 21,
+    // +0x164, for a VGA cable), 0 x 0 its 640x480 (576 lines in PAL regions). 1280x720 gives 720p,
+    // the scan-out unscaled. XBOX360_VIDEO_FLAGS=hex: the flags written whole (a test).
+    {
+        constexpr u32 VIDEO_FLAGS = 0x30, WIDESCREEN = 0x00010000, COMPONENT_SCREEN_SIZE = 0x160;
+        u32 video = get32(user + VIDEO_FLAGS);
+        video = settings.video <= 1 ? video | WIDESCREEN : video & ~WIDESCREEN;
+        if (const char *v = test_env("XBOX360_VIDEO_FLAGS")) video = static_cast<u32>(std::strtoul(v, nullptr, 16));
+        put32(user + VIDEO_FLAGS, video);
+        if (settings.video == 0) put32(user + COMPONENT_SCREEN_SIZE, (1280u << 16) | 720u);
+    }
     if (settings.time_zone == 1 && zone) {
         put32(user + TZ_BIAS, static_cast<u32>(zone->bias));
         std::memset(user + TZ_STD_NAME, 0, 8);
@@ -167,7 +185,35 @@ bool apply_console_settings(std::vector<u8> &physical, std::vector<u8> &logical,
         flags = zone->daylight() ? flags & ~FLAG_DONT_USE_DST : flags | FLAG_DONT_USE_DST;
     }
     put32(user + RETAIL_FLAGS, flags);
-    if (!made && std::equal(before.begin(), before.end(), user)) return false;
+    // Experiments: XBOX360_USER_SET and XBOX360_CONSOLE_SET=offset:hex[,...], bytes written into the
+    // user settings (the record's first sector) or the console settings (its second: category 7,
+    // 0x1F9 bytes, its version word 0x0B at +4, the 17559 kernel's table at 0x800406FC; the version
+    // word set where it is not).
+    bool console_changed = false;
+    const auto poke = [&](u8 *sector, const char *e, const char *what) {
+        for (const char *c = e; *c;) {
+            char *end{};
+            const u32 at = static_cast<u32>(std::strtoul(c, &end, 16));
+            if (*end != ':') break;
+            const char *h = end + 1;
+            u32 n = 0;
+            while (std::isxdigit(static_cast<unsigned char>(h[0])) && std::isxdigit(static_cast<unsigned char>(h[1])) && at + n < DATA) {
+                const char pair[3]{h[0], h[1], 0};
+                sector[at + n++] = static_cast<u8>(std::strtoul(pair, nullptr, 16));
+                h += 2;
+            }
+            console_changed = console_changed || n;
+            std::fprintf(stderr, "[xbox360] settings: %s settings +%x: %u bytes written\n", what, at, n);
+            c = *h == ',' ? h + 1 : h;
+        }
+    };
+    if (const char *e = test_env("XBOX360_USER_SET")) poke(user, e, "user");
+    if (const char *e = test_env("XBOX360_CONSOLE_SET"); e && mobile.length >= 2 * DATA) {
+        u8 *console = physical.data() + size_t(mobile.page + 1) * PAGE;
+        if (get32(console + 4) != 0x0b) put32(console + 4, 0x0b), console_changed = true;
+        poke(console, e, "console");
+    }
+    if (!made && !console_changed && std::equal(before.begin(), before.end(), user)) return false;
 
     // Each page of the record sealed again, and the logical copy kept in step.
     for (u32 i = 0; i < (mobile.length + DATA - 1) / DATA; ++i) {
