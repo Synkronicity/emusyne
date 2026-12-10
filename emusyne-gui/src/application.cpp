@@ -1361,6 +1361,8 @@ int xbox_frame_limit_vblanks(AppSettings &settings, const std::string &game_id, 
 // The game image's size as the window last drew it, in the display's own pixels for each of the
 // frame's (the Play window, or the fullscreen view): the Xbox's render scale follows it.
 static float g_play_pixels_per_frame_pixel = 1.0f;
+// The game image's height in its own pixels, as the window last drew it (0: not drawn yet).
+static float g_play_frame_height = 0.0f;
 // The running Xbox game's settings id (full_system::game_settings_id, which reads the disc's path), made again
 // only when the system or its disc title changes.
 [[maybe_unused]] static const std::string &xbox_game_id(full_system *fsys)
@@ -2240,6 +2242,11 @@ void imgui_emusyne_app::follow_xbox_render_scale()
         xbox_auto_scale.reset();
         auto_mode = chosen;
         g_xbox_render_scale_shown = fits;
+        // A built-in (integrated) GPU goes no higher than the step at or over 720 lines: 1.5x for a 480-line game.
+        if (device && device->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU && g_play_frame_height >= 1.0f) {
+            const u32 to_720 = static_cast<u32>(std::ceil(720.0f * 6.0f / g_play_frame_height - 0.01f));
+            g_xbox_render_scale_shown = std::min(fits, XBOX::scale_step_covering(std::max<u32>(6, to_720)));
+        }
     } else {
         if (auto_mode != chosen) xbox_auto_scale.reset();
         auto_mode = chosen;
@@ -6249,6 +6256,7 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
             ImGui::ImageButton("RENDER GAME", game_tex,
                                ImVec2(native.x * picture_scale, native.y * picture_scale), g_uv0, g_uv1);
             g_play_pixels_per_frame_pixel = picture_scale * io.DisplayFramebufferScale.y;
+            g_play_frame_height = native.y;
             end_perceptual_color(perceptual_color);
             if (fsys->output.nearest_neighbor) pop_sampler();
             ImGui::PopStyleVar();
@@ -6573,7 +6581,10 @@ static void render_emu_fullscreen(full_system *fsys, ImGuiIO& io, void *nearest_
         }
         float off_x = floorf((avail_w - img_w) * 0.5f);
         float off_y = floorf((avail_h - img_h) * 0.5f);
-        if (v.y_size > 0.0f) g_play_pixels_per_frame_pixel = img_h / v.y_size * io.DisplayFramebufferScale.y;
+        if (v.y_size > 0.0f) {
+            g_play_pixels_per_frame_pixel = img_h / v.y_size * io.DisplayFramebufferScale.y;
+            g_play_frame_height = v.y_size;
+        }
 
         ImGui::SetCursorPos(ImVec2(off_x, off_y));
         if (fsys->output.nearest_neighbor) push_nearest_sampler(nearest_sampler);
