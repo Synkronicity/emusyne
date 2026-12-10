@@ -1,5 +1,6 @@
 #pragma once
 #include <cstddef>
+#include <functional>
 
 #include "helpers/int.h"
 
@@ -27,6 +28,13 @@ enum : u32 { PREPARED_SECURITY = 1, PREPARED_COMPAT = 2, PREPARED_DATA = 4, PREP
 // header is still all zeros (on any image) gets an empty FATX volume. volume_id numbers the
 // volumes (volume_id, + 1, ...). Returns what it did.
 u32 prepare_drive(u8 *image, u64 bytes, u32 volume_id);
+// The same through a reader: the drive's bytes read and written by offset (a QCOW2 image's), each
+// region the preparation looks at or writes read into memory, made there and written back.
+struct drive_io {
+    std::function<bool(u64 offset, u8 *out, u64 bytes)> read;
+    std::function<bool(u64 offset, const u8 *in, u64 bytes)> write;
+};
+u32 prepare_drive(const drive_io &io, u64 bytes, u32 volume_id);
 
 // The checks a prepared image passes: the security sector's strings and sector count, its logo
 // hash against the logo area, and each FATX volume's header, chain map start and empty root.

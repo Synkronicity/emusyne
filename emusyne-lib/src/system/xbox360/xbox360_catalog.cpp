@@ -49,14 +49,16 @@ CT_PORTS(ports,
     CT_PORT("usb.front.2", "Front USB port 2", "xbox360.usb_port", XBOX360::USB::bind_controller_port),
     CT_PORT("usb.rear", "Rear USB port", "xbox360.usb_port", XBOX360::USB::bind_controller_port));
 // The hard disk: a raw image of the drive, from sector 0 (the 20 GB launch drive's size for a new one).
-CT_EXTENSIONS(hard_disk_extensions, ".img");
+// The hard drive: a QCOW2 image (as the Xbox's), opened by the frontend and written in place; a new
+// one is prepared at its first start (its security sector and FATX volumes: xbox360_hdd.cpp).
+CT_EXTENSIONS(hard_disk_extensions, ".qcow2");
 CT_BLANK_MEDIA_PROFILES(hard_disk_blank_media,
-    CT_SPARSE_BLANK_MEDIA("20g", "20 GB hard drive", ".img", 39070080ull * 512, 512));
+    CT_SPARSE_BLANK_MEDIA("20g", "20 GB hard drive", ".qcow2", 39070080ull * 512, 512));
 // A game disc: a full image (a Redump dump) or its game partition alone (an XISO).
 CT_EXTENSIONS(dvd_extensions, ".iso", ".xiso");
 CT_RESOURCES(resources, CT_FIRMWARE_RESOURCE("firmware", "Xbox 360 firmware"),
     CT_MEDIA_RESOURCE("optical_disc", "DVD image", dvd_extensions),
-    CT_MAPPED_BLOCK_RESOURCE("hard_disk", "Xbox 360 hard drive image", CAP_power_on,
+    CT_FRONTEND_DISK_RESOURCE("hard_disk", "Xbox 360 hard drive", CAP_power_on,
         hard_disk_extensions, hard_disk_blank_media));
 CT_INTERFACES(interfaces,
     CT_RESOURCE_INTERFACE("optical_drive", "DVD drive", HID_DISC_DRIVE,

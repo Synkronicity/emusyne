@@ -1,8 +1,11 @@
 #include <cstdio>
 #include <cstring>
+#include <vector>
 #include <ctime>
 #include <string>
 
+#include "helpers/host_call.h"
+#include "helpers/report_unmodelled.h"
 #include "helpers/sha1.h"
 #include "xbox360_bus.h"
 #include "xbox360_hdd.h"
@@ -91,6 +94,43 @@ bool fatx_ok(const u8 *volume, u64 bytes, const char *name, char *why, size_t wh
 // data partitions. The two 2 GB caches are FATX volumes too, which the kernel mounts as Cache0
 // and Cache1 (aerosoul94's 1888 table: the partitions it mounts; Free60's HDD page); either still
 // all zeros, on this or an older image, gets an empty one.
+// A FATX volume's bytes a format writes: its header page, its chain map and its root's cluster.
+u64 format_extent(u64 volume_bytes) { return 0x1000 + shape_of(volume_bytes).bytes + CLUSTER; }
+
+u32 prepare_drive(const drive_io &io, u64 bytes, u32 volume_id) {
+    if (bytes < MIN_BYTES) return 0;
+    u32 did = 0;
+    std::vector<u8> sector(0x200), header(0x1000);
+    if (!io.read(SECURITY_SECTOR, sector.data(), sector.size())) return 0;
+    const auto format = [&](u64 start, u64 volume, u32 id) {
+        std::vector<u8> region(static_cast<size_t>(format_extent(volume)));
+        format_fatx(region.data(), volume, id);
+        return io.write(start, region.data(), region.size());
+    };
+    if (blank(sector.data(), sector.size())) {
+        std::vector<u8> logo(LOGO_BYTES);
+        if (!io.read(LOGO_AREA, logo.data(), logo.size())) return 0;
+        std::memcpy(sector.data(), SERIAL, 0x14);
+        std::memcpy(sector.data() + 0x14, FIRMWARE, 8);
+        std::memcpy(sector.data() + 0x1c, MODEL, 0x28);
+        const sha1::digest hash = sha1::hash(std::span<const u8>(logo.data(), logo.size()));
+        std::memcpy(sector.data() + 0x44, hash.data(), hash.size());
+        const u32 sectors = static_cast<u32>(bytes / 512);
+        sector[0x58] = u8(sectors), sector[0x59] = u8(sectors >> 8), sector[0x5a] = u8(sectors >> 16), sector[0x5b] = u8(sectors >> 24);
+        if (!io.write(SECURITY_SECTOR, sector.data(), sector.size()) || !format(COMPAT_START, COMPAT_BYTES, volume_id) ||
+            !format(DATA_START, bytes - DATA_START, volume_id + 1))
+            return did;
+        did |= PREPARED_SECURITY | PREPARED_COMPAT | PREPARED_DATA;
+    }
+    if (io.read(CACHE0_START, header.data(), header.size()) && blank(header.data(), header.size()) &&
+        format(CACHE0_START, CACHE_BYTES, volume_id + 2))
+        did |= PREPARED_CACHE0;
+    if (io.read(CACHE1_START, header.data(), header.size()) && blank(header.data(), header.size()) &&
+        format(CACHE1_START, CACHE_BYTES, volume_id + 3))
+        did |= PREPARED_CACHE1;
+    return did;
+}
+
 u32 prepare_drive(u8 *image, u64 bytes, u32 volume_id) {
     if (bytes < MIN_BYTES) return 0;
     u32 did = 0;
@@ -166,7 +206,83 @@ bool core::attach_hard_disk(read_file_buf &file) {
     return true;
 }
 
+// A QCOW2 disk's requests, out of the VM (the guest runs at EL1; the image's file and cache are
+// the host's): the drive's buffers are the machine's own memory, which the host reaches as it is.
+namespace {
+struct hdd_request {
+    const disc_reader *reader;
+    u64 offset;
+    u8 *out;
+    const u8 *in;
+    u64 bytes;
+    bool ok;
+};
+bool hdd_call(hdd_request &r) {
+    host_call(+[](void *context) {
+        auto &q = *static_cast<hdd_request *>(context);
+        const disc_reader &d = *q.reader;
+        q.ok = q.out ? d.read_bytes(d.ctx, q.offset, q.out, q.bytes)
+             : q.in  ? d.write_bytes && d.write_bytes(d.ctx, q.offset, q.in, q.bytes)
+                     : !d.flush || d.flush(d.ctx);
+        return 0;
+    }, &r);
+    return r.ok;
+}
+bool read_hdd(void *opaque, u64 offset, u8 *out, u64 bytes) {
+    hdd_request r{&static_cast<core *>(opaque)->hdd_rd, offset, out, nullptr, bytes, false};
+    return hdd_call(r);
+}
+bool write_hdd(void *opaque, u64 offset, const u8 *in, u64 bytes) {
+    hdd_request r{&static_cast<core *>(opaque)->hdd_rd, offset, nullptr, in, bytes, false};
+    return hdd_call(r);
+}
+bool flush_hdd(void *opaque) {
+    hdd_request r{&static_cast<core *>(opaque)->hdd_rd, 0, nullptr, nullptr, 0, false};
+    return hdd_call(r);
+}
+} // namespace
+
+bool core::attach_hard_disk_reader(const disc_reader &reader, std::shared_ptr<void> owner, const char *name) {
+    detach_hard_disk();
+    if (!reader.read_bytes || reader.bytes < 0x10000 || reader.bytes % 512) {
+        std::fprintf(stderr, "[xbox360] hard drive %s: %llu bytes is not a drive (whole 512-byte sectors, 64 KB at least)\n", name,
+                     static_cast<unsigned long long>(reader.bytes));
+        return false;
+    }
+    if (!reader.write_bytes) report_unmodelled("xbox360 hard drive", "a disk the frontend opened read-only: the console's writes fail");
+    hdd_rd = reader;
+    hdd_owner = std::move(owner);
+    ATA::core &drive = sata_hdd.drive;
+    drive.image = nullptr;
+    drive.image_size = reader.bytes;
+    drive.read_at = &read_hdd;
+    drive.write_at = &write_hdd;
+    drive.flush_at = &flush_hdd;
+    drive.io_context = this;
+    drive.identity_serial = SERIAL;
+    drive.identity_firmware = FIRMWARE;
+    drive.identity_model = MODEL;
+    const drive_io io{[this](u64 at, u8 *out, u64 n) { return read_hdd(this, at, out, n); },
+                      [this](u64 at, const u8 *in, u64 n) { return write_hdd(this, at, in, n); }};
+    if (const u32 did = prepare_drive(io, reader.bytes, static_cast<u32>(std::time(nullptr))))
+        std::fprintf(stderr, "[xbox360] hard drive: prepared%s%s%s%s\n", (did & PREPARED_SECURITY) ? " its security sector," : "",
+                     (did & PREPARED_COMPAT) ? " FATX on the compatibility and data partitions," : "",
+                     (did & PREPARED_CACHE0) ? " Cache0 (FATX)," : "", (did & PREPARED_CACHE1) ? " Cache1 (FATX)" : "");
+    drive.endpoint = ATA::core::endpoint_kind::disk;
+    drive.dma_supported = true;
+    drive.cyls = 16383, drive.heads = 16, drive.spt = 63;
+    sata_hdd.link.device_attached = true;
+    std::fprintf(stderr, "[xbox360] hard drive: %s (QCOW2, %llu sectors)\n", name, static_cast<unsigned long long>(reader.bytes / 512));
+    return true;
+}
+
 void core::detach_hard_disk() {
+    if (hdd_rd.flush && sata_hdd.drive.read_at) flush_hdd(this);
+    sata_hdd.drive.read_at = nullptr;
+    sata_hdd.drive.write_at = nullptr;
+    sata_hdd.drive.flush_at = nullptr;
+    hdd_rd = {};
+    hdd_owner.reset();
     sata_hdd.drive.image = nullptr;
     sata_hdd.drive.image_size = 0;
     sata_hdd.link.device_attached = false;

@@ -145,7 +145,11 @@ void core::describe_io() {
     pios.hard_disk.disc_drive.mechanism = DDM_generic_attach;
     pios.hard_disk.disc_drive.insert_disc = [](jsm_system *system, physical_io_device &device, multi_file_set &files) {
         auto &machine = *static_cast<core *>(system);
-        device.disc_drive.media_present = !files.files.empty() && machine.attach_hard_disk(files.files.front());
+        // A QCOW2 image the frontend opened (its reader), else a raw image mapped here.
+        if (files.disc_rd.read_bytes)
+            device.disc_drive.media_present =
+                machine.attach_hard_disk_reader(files.disc_rd, files.disc_source, files.files.empty() ? "QCOW2" : files.files.front().name);
+        else device.disc_drive.media_present = !files.files.empty() && machine.attach_hard_disk(files.files.front());
     };
     pios.hard_disk.disc_drive.remove_disc = [](jsm_system *system) {
         auto &machine = *static_cast<core *>(system);
@@ -3266,10 +3270,38 @@ u32 core::finish_frame() {
                 for (u32 t = 0; t < THREADS; ++t)
                     std::fprintf(stderr, " t%u %.2f", t, static_cast<double>(rt_tally(t, now) - rt_stats_cycles[t]) / std::max(wall, 1e-9) / 1e9);
                 std::fprintf(stderr, "\n");
+                // The cores' sharing: each thread's share of wall time running guest code (not parked
+                // or asleep), each core's with both its threads running (each then has half the core,
+                // 1.6 GHz), and each thread's speed against that capacity (the GUI's per-thread figure:
+                // 3.2 GHz alone, 1.6 sharing; asleep counts as keeping up).
+                const double hz = static_cast<double>(host_clock.counter_hz);
+                std::fprintf(stderr, "[xbox360 real time]   SMT: busy");
+                for (u32 t = 0; t < THREADS; ++t)
+                    std::fprintf(stderr, " t%u %.0f%%", t,
+                                 100.0 * static_cast<double>(perf_run_ticks[t].load(std::memory_order_relaxed) - rt_stats_run[t]) / hz / std::max(wall, 1e-9));
+                std::fprintf(stderr, "; both busy");
+                for (u32 k = 0; k < THREADS / 2; ++k)
+                    std::fprintf(stderr, " c%u %.0f%%", k, 100.0 * static_cast<double>(smt_both(k, now) - rt_stats_both[k]) / hz / std::max(wall, 1e-9));
+                std::fprintf(stderr, "; speed");
+                const u64 whole = static_cast<u64>(static_cast<unsigned __int128>(now) * 3'200'000'000ull / host_clock.counter_hz);
+                for (u32 t = 0; t < THREADS; ++t) {
+                    const u64 capacity = whole - static_cast<u64>(static_cast<unsigned __int128>(smt_both(t / 2, now)) * 1'600'000'000ull / host_clock.counter_hz);
+                    const double share = capacity > rt_stats_capacity[t] ? 100.0 * static_cast<double>(rt_tally(t, now) - rt_stats_cycles[t]) /
+                                                                            static_cast<double>(capacity - rt_stats_capacity[t]) : 0.0;
+                    std::fprintf(stderr, " t%u %.0f%%", t, share);
+                }
+                std::fprintf(stderr, "\n");
             }
         }
-        if (PPC::jit::cycle_tally)
-            for (u32 t = 0; t < THREADS; ++t) rt_stats_cycles[t] = rt_tally(t, now);
+        if (PPC::jit::cycle_tally) {
+            const u64 whole = static_cast<u64>(static_cast<unsigned __int128>(now) * 3'200'000'000ull / host_clock.counter_hz);
+            for (u32 t = 0; t < THREADS; ++t) {
+                rt_stats_cycles[t] = rt_tally(t, now);
+                rt_stats_run[t] = perf_run_ticks[t].load(std::memory_order_relaxed);
+                rt_stats_capacity[t] = whole - static_cast<u64>(static_cast<unsigned __int128>(smt_both(t / 2, now)) * 1'600'000'000ull / host_clock.counter_hz);
+            }
+            for (u32 k = 0; k < THREADS / 2; ++k) rt_stats_both[k] = smt_both(k, now);
+        }
         rt_stats_flips = perf_flips.load(std::memory_order_relaxed);
         rt_stats_fronts = xenos_gpu.cp.front_resolves.load(std::memory_order_relaxed);
         rt_stats_counter = now;

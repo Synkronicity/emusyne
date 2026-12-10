@@ -20,6 +20,7 @@
 #include "component/usb/ehci.h"
 #include "component/usb/ohci.h"
 #include "helpers/int.h"
+#include "helpers/disc_reader.h"
 #include "component/timing/dynamic_clock.h"
 #include "component/timing/dynamic_host.h"
 #include "component/timing/dynamic_service.h"
@@ -233,6 +234,10 @@ struct core final : jsm_system {
     // The cycle tally: each thread's cycles emulated at the real-time stats' last look
     // (XBOX360_RT_STATS: its GHz over each stretch, against the Xenon's 3.2).
     std::array<u64, THREADS> rt_stats_cycles{};
+    // ... and each thread's host time running guest code (perf_run_ticks), each core's with both its
+    // threads running (smt_both), and each thread's capacity (get_perf's), for the SMT line.
+    std::array<u64, THREADS> rt_stats_run{}, rt_stats_capacity{};
+    std::array<u64, THREADS / 2> rt_stats_both{};
     // ... a thread's cycles emulated as of host counter `now`, its time idle so far counted in.
     u64 rt_tally(u32 t, u64 now);
     // A core's two threads share its pipeline: each issues on alternate cycles while both run, so
@@ -705,6 +710,11 @@ struct core final : jsm_system {
     // The hard disk's image, mapped (xbox360_hdd.cpp), and what the drive is to report.
     simplebuf8 hdd_mapping{};
     bool attach_hard_disk(read_file_buf &file);
+    // A QCOW2 hard disk: the frontend's reader (its bytes by offset), each read, write and flush a
+    // host call out of the VM; `owner` keeps the image open while the drive holds it.
+    disc_reader hdd_rd{};
+    std::shared_ptr<void> hdd_owner;
+    bool attach_hard_disk_reader(const disc_reader &reader, std::shared_ptr<void> owner, const char *name);
     void detach_hard_disk();
 
     // jsm_system

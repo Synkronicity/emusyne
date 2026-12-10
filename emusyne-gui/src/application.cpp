@@ -4898,8 +4898,11 @@ static std::optional<std::string> create_blank_media_dialog(const resource_descr
     else if (machine_container && std::filesystem::path(output).extension() != extension)
         output = std::filesystem::path(output).replace_extension(extension).string();
     std::string error;
-    const bool created = machine_container
-        ? create_blank_machine_container(output, profile, error) : create_blank_media_file(output, profile, error);
+    // A QCOW2 disk's blank (the Xbox 360's): an empty image of that size, as qemu-img makes one.
+    const bool qcow2 = !machine_container && std::string_view(profile.file_extension) == ".qcow2";
+    const bool created = machine_container ? create_blank_machine_container(output, profile, error)
+                         : qcow2           ? qcow2_host::create_disk(output, profile.size_bytes, {}, error)
+                                           : create_blank_media_file(output, profile, error);
     if (!created) {
         tinyfd_messageBox("Could not create blank media", error.c_str(), "ok", "error", 0);
         return std::nullopt;
@@ -16001,11 +16004,6 @@ void imgui_emusyne_app::do_play()
                 // A container's disk and a QCOW2 (xemu's) are written in place; a raw disk is imported
                 // into a new machine, whose disk keeps what the machine writes. An Xbox's .qcow2 keeps
                 // no machine bundle: its games play on it from now on.
-#if EMUSYNE_HAS_CORE(xbox360)
-                // An Xbox 360's raw disk image too, for now: its slot takes only .img (no container),
-                // and its flash is not yet one of a machine's stores.
-                if (which == jsm::systems::XBOX360) break;
-#endif
                 if (machine_container::is_qcow2(binding->backing_path)) {
                     if (which == jsm::systems::XBOX && !fsys->bench_isolate_saves)
                         settings.set_xbox_hard_disk(binding->backing_path);
