@@ -18,6 +18,9 @@ static bool whp_in_arena(const void *pointer, size_t bytes) {
 }
 
 static uint32_t whp_commit_outside(void *pointer, size_t bytes);
+size_t whp_release_memory(void *pointer, size_t bytes);
+// While the arena is released between machines (whp_purge_held_segments), a decommit in it is real.
+static bool whp_releasing;
 static LPVOID whp_virtual_alloc(LPVOID pointer, SIZE_T bytes, DWORD type, DWORD protect) {
     if (pointer && whp_arena_start) {
         if (type == MEM_RESET) return pointer;
@@ -33,7 +36,10 @@ static LPVOID whp_virtual_alloc(LPVOID pointer, SIZE_T bytes, DWORD type, DWORD 
 }
 
 static BOOL whp_virtual_free(LPVOID pointer, SIZE_T bytes, DWORD type) {
-    if (type == MEM_DECOMMIT && whp_in_arena(pointer, bytes)) return TRUE;
+    if (type == MEM_DECOMMIT && whp_in_arena(pointer, bytes)) {
+        if (whp_releasing) whp_release_memory(pointer, bytes);
+        return TRUE;
+    }
     return VirtualFree(pointer, bytes, type);
 }
 #define VirtualAlloc whp_virtual_alloc
@@ -135,4 +141,46 @@ bool whp_visit_allocator_metadata(whp_memory_visitor visit) {
         if (part && !visit(part, sizeof(*part))) return false;
     }
     return true;
+}
+
+// Between machines (the VM gone), the free spans of the segments this thread owns, and of abandoned ones, are decommitted.
+// A machine's threads end with it; their segments come to this thread (mi_collect's reclaim), and a few blocks that
+// outlive the machine keep each one, with all it ever committed: neither purges (purge_delay -1) nor decommits (above)
+// happen while machines run, and the arena's release takes whole free blocks only. Each machine switch kept a few more
+// such segments, ~65 MiB, until the arena was full and malloc failed (issue 79). Segments other threads own are theirs.
+// This reads mimalloc's segments directly (mi_segment_t's slices, a free span's block_size 0, commit_mask,
+// mi_segment_purge): a mimalloc update must recheck it.
+size_t whp_purge_held_segments(void) {
+    size_t before = 0, after = 0;
+    const uintptr_t me = _mi_thread_id();
+    // _mi_os_purge does nothing while purge_delay is negative, as the arena keeps it while machines run.
+    const long delay = mi_option_get(mi_option_purge_delay);
+    mi_option_set(mi_option_purge_delay, 0);
+    whp_releasing = true;
+    for (size_t i = 0; i < mi_arena_get_count(); ++i) {
+        mi_arena_t *arena = mi_arena_from_index(i);
+        if (!arena || !whp_in_arena(arena->start, MI_ARENA_BLOCK_SIZE)) continue;
+        for (size_t block = 0; block < arena->block_count; ++block) {
+            if (!_mi_bitmap_is_claimed(arena->blocks_inuse, arena->field_count, 1, mi_bitmap_index_create_from_bit(block))) continue;
+            mi_segment_t *segment = (mi_segment_t *)mi_arena_block_start(arena, block);
+            if (_mi_ptr_cookie(segment) != segment->cookie || segment->kind != MI_SEGMENT_NORMAL) continue;
+            const uintptr_t owner = mi_atomic_load_relaxed(&segment->thread_id);
+            if (owner != me && owner != 0) continue;
+            before += _mi_commit_mask_committed_size(&segment->commit_mask, MI_SEGMENT_SIZE);
+            const mi_slice_t *end = mi_segment_slices_end(segment);
+            for (mi_slice_t *slice = &segment->slices[segment->segment_info_slices]; slice < end && slice->slice_count;
+                 slice += slice->slice_count) {
+                if (slice->block_size) continue;
+                const size_t index = (size_t)(slice - segment->slices);
+                const bool allow = segment->allow_purge;
+                segment->allow_purge = true;
+                mi_segment_purge(segment, (uint8_t *)segment + index * MI_SEGMENT_SLICE_SIZE, slice->slice_count * MI_SEGMENT_SLICE_SIZE);
+                segment->allow_purge = allow;
+            }
+            after += _mi_commit_mask_committed_size(&segment->commit_mask, MI_SEGMENT_SIZE);
+        }
+    }
+    whp_releasing = false;
+    mi_option_set(mi_option_purge_delay, delay);
+    return before - after;
 }
