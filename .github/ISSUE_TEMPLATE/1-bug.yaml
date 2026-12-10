@@ -1,5 +1,5 @@
 name: Bug report
-about: A game, or Emusyne itself, does something wrong.
+description: A game, or Emusyne itself, does something wrong.
 title: "[System] Game: what goes wrong"
 labels: ["kind/bug", "status/needs-triage"]
 body:

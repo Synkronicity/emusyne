@@ -1,5 +1,5 @@
 name: Graphics problem
-about: Something draws wrong, flickers, is missing or is the wrong size.
+description: Something draws wrong, flickers, is missing or is the wrong size.
 title: "[System] Game: what draws wrong"
 labels: ["kind/graphics", "status/needs-triage"]
 body:

@@ -1,5 +1,5 @@
 name: Speed problem
-about: A game runs slow, stutters or loses audio.
+description: A game runs slow, stutters or loses audio.
 title: "[System] Game: where it slows down"
 labels: ["kind/performance", "status/needs-triage"]
 body:
