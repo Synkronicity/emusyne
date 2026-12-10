@@ -240,8 +240,24 @@ float xenos_gamma_to_linear(const float t) {
     return g < 64.0 ? g / 1024.0 : g < 96.0 ? (g - 32.0) / 512.0 : g < 192.0 ? (g - 64.0) / 256.0 : (g - 128.0) / 128.0;
 }
 
-vec4 xenos_texel_signs(const uint slot, const vec4 t) {
+// What the chip returns in a format's missing components (Xenia's host swizzles for its formats):
+// a one-component format's X in all four (RRRR: 8, 16, 32-bit, the depth formats, DXT3A, DXT5A), a
+// two-component format's X Y Y Y (RGGG: 8:8, 16:16, 32:32, DXN, CTX1), the three-component packed
+// formats' X Y Z Z (RGBB: 5:6:5, 6:5:5, 10:11:11, 11:11:10, 32:32:32 float). The host's images hold
+// 0 and 1 there: a greyscale texture read red (Halo 3's bark and ground).
+vec4 xenos_format_channels(const uint format, const vec4 t) {
+    if (format <= 2u || format == 8u || format == 9u || (format >= 22u && format <= 24u) || format == 27u || format == 30u ||
+        format == 33u || format == 36u || format == 58u || format == 59u)
+        return t.xxxx;
+    if (format == 10u || format == 25u || format == 28u || format == 31u || format == 34u || format == 37u || format == 49u || format == 60u)
+        return t.xyyy;
+    if (format == 4u || format == 5u || format == 16u || format == 17u || format == 55u || format == 56u || format == 57u) return t.xyzz;
+    return t;
+}
+
+vec4 xenos_texel_signs(const uint slot, const vec4 texel) {
     const uint format = xenos_constants.fetch[6u * slot + 1u] & 0x3fu;
+    const vec4 t = xenos_format_channels(format, texel);
     if (format == 24u || format == 25u || format == 26u || format == 7u || format == 54u || format == 16u || format == 17u || format == 55u || format == 56u) return t;
     const int adjust = int(xenos_constants.fetch[6u * slot + 3u] << 13) >> 26;
     const float scale = adjust != 0 ? exp2(float(adjust)) : 1.0;
