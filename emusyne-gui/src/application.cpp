@@ -14171,8 +14171,7 @@ void imgui_emusyne_app::load_media_into_slot(physical_io_device &pio, const char
     jsm::systems system = fsys->sys->kind;
     EmuThread::Guard mtg(emu_thread); // MT: tray cycle + store rebind must not race the emu worker
     if (!insert_media_with_recording(pio, path, false)) {
-        tinyfd_messageBox("Could not attach media", "The selected file could not be attached to this device.",
-            "ok", "error", 0);
+        show_app_notice("Could not attach media", "The selected file could not be attached to this device.");
         return;
     }
     const resource_description *resource = fsys->machine && fsys->machine->devices
@@ -14446,7 +14445,7 @@ void imgui_emusyne_app::finish_load_post_steps(jsm::systems system, const char *
     // A hard disk another program has open (xemu) is not opened, and the machine does not start.
     if (!fsys->worked && !fsys->media_refusal.empty()) {
         const std::string detail = std::string(path) + "\n\n" + fsys->media_refusal + ".";
-        tinyfd_messageBox("Could not open the hard disk", detail.c_str(), "ok", "error", 0);
+        show_app_notice("Could not open the hard disk", detail);
         return;
     }
     // Apply saved runtime core options.
@@ -14527,6 +14526,10 @@ void imgui_emusyne_app::boot_bios_for_system(jsm::systems system)
 void imgui_emusyne_app::load_machine_bundle(const char *path, const char *media)
 {
     app_trace::mark("loading the machine %s", path ? path : "(none)");
+    if (bundle_answers.bundle != (path ? path : "")) {
+        bundle_answers = {};
+        bundle_answers.bundle = path ? path : "";
+    }
     machine_bundle_manifest manifest;
     if (path && std::filesystem::path(path).extension() == ".xmachine") {
         load_error_title = "Xbox .xmachine files are retired.";
@@ -14589,55 +14592,88 @@ void imgui_emusyne_app::load_machine_bundle(const char *path, const char *media)
             continue;
         }
 
-        const std::string label = reference ? std::string(reference->label) : binding->slot_id;
-        const std::string message = label + " was mounted from:\n" + binding->backing_path +
-            "\n\nYes: locate it\nNo: continue with this slot empty\nCancel: cancel opening the machine";
-        const int choice = tinyfd_messageBox("Mounted media is missing", message.c_str(), "yesnocancel", "warning", 1);
-        if (!choice) {
-            std::fprintf(stderr, "[gui] the machine was not opened: its %s is missing (%s)\n", label.c_str(),
-                         binding->backing_path.c_str());
-            return;
-        }
-        if (choice == 2) {
-            binding = manifest.topology.resource_bindings.erase(binding);
+        // Answered already (bundle_answers): the file found instead, or the slot left empty.
+        if (const auto known = bundle_answers.media.find(binding->slot_id); known != bundle_answers.media.end()) {
+            if (known->second.empty()) {
+                binding = manifest.topology.resource_bindings.erase(binding);
+                continue;
+            }
+            binding->backing_path = known->second;
+            ++binding;
             continue;
         }
 
-        const std::filesystem::path previous(binding->backing_path);
-        const std::string start = previous.has_parent_path() ? previous.parent_path().string() : std::string();
-        const char *replacement{};
-        if (directory)
-            replacement = select_folder_dialog(("Locate " + label).c_str(), start.c_str());
-        else if (resource) {
-            dialog_filter_list filters;
-            filters.add_extensions(resource->accepted_file_extensions);
-            filters.finish(false);
-            replacement = tinyfd_openFileDialog(("Locate " + label).c_str(), start.c_str(), filters.count(),
-                filters.data(), nullptr, 0);
-        }
-        if (!replacement || !replacement[0]) return;
-        binding->backing_path = replacement;
-        ++binding;
+        // Asked in the GUI itself (show_app_notice); its answer opens the machine again from the top.
+        const std::string label = reference ? std::string(reference->label) : binding->slot_id;
+        const std::string missing = binding->backing_path;
+        show_app_notice("Mounted media is missing", label + " was mounted from:\n" + missing,
+            {"Locate it", "Continue with this slot empty", "Cancel opening the machine"},
+            [this, bundle = std::string(path ? path : ""), launch = std::string(media ? media : ""), slot = binding->slot_id,
+             label, missing, directory, resource](int answer) {
+                if (answer == 2) {
+                    std::fprintf(stderr, "[gui] the machine was not opened: its %s is missing (%s)\n", label.c_str(),
+                                 missing.c_str());
+                    bundle_answers = {};
+                    return;
+                }
+                std::string found;
+                if (answer == 0) {
+                    const std::filesystem::path previous(missing);
+                    const std::string start = previous.has_parent_path() ? previous.parent_path().string() : std::string();
+                    const char *replacement{};
+                    if (directory)
+                        replacement = select_folder_dialog(("Locate " + label).c_str(), start.c_str());
+                    else if (resource) {
+                        dialog_filter_list filters;
+                        filters.add_extensions(resource->accepted_file_extensions);
+                        filters.finish(false);
+                        replacement = tinyfd_openFileDialog(("Locate " + label).c_str(), start.c_str(),
+                                                            filters.count(), filters.data(), nullptr, 0);
+                    }
+                    if (!replacement || !replacement[0]) {
+                        bundle_answers = {};
+                        return;
+                    }
+                    found = replacement;
+                }
+                bundle_answers.media[slot] = found;
+                load_machine_bundle(bundle.c_str(), launch.empty() ? nullptr : launch.c_str());
+            });
+        return;
     }
 
     if (!manifest.shared_folder_path.empty()) {
         std::error_code error;
-        if (!std::filesystem::is_directory(manifest.shared_folder_path, error) || error) {
-            const std::string message = "The shared folder could not be found:\n" + manifest.shared_folder_path +
-                "\n\nYes: locate it\nNo: continue without a shared folder\nCancel: cancel opening the machine";
-            const int choice =
-                tinyfd_messageBox("Shared folder is missing", message.c_str(), "yesnocancel", "warning", 1);
-            if (!choice) return;
-            if (choice == 2)
-                manifest.shared_folder_path.clear();
-            else {
-                const char *replacement = select_folder_dialog("Locate shared folder",
-                    std::filesystem::path(manifest.shared_folder_path).parent_path().string().c_str());
-                if (!replacement || !replacement[0]) return;
-                manifest.shared_folder_path = replacement;
-            }
+        if (bundle_answers.shared_answered) {
+            manifest.shared_folder_path = bundle_answers.shared_folder;
+        } else if (!std::filesystem::is_directory(manifest.shared_folder_path, error) || error) {
+            // Asked in the GUI itself, as the missing media above: its answer opens the machine again.
+            const std::string missing = manifest.shared_folder_path;
+            show_app_notice("Shared folder is missing", "The shared folder could not be found:\n" + missing,
+                {"Locate it", "Continue without a shared folder", "Cancel opening the machine"},
+                [this, bundle = std::string(path ? path : ""), launch = std::string(media ? media : ""), missing](int answer) {
+                    if (answer == 2) {
+                        bundle_answers = {};
+                        return;
+                    }
+                    std::string found;
+                    if (answer == 0) {
+                        const char *replacement = select_folder_dialog("Locate shared folder",
+                            std::filesystem::path(missing).parent_path().string().c_str());
+                        if (!replacement || !replacement[0]) {
+                            bundle_answers = {};
+                            return;
+                        }
+                        found = replacement;
+                    }
+                    bundle_answers.shared_answered = true;
+                    bundle_answers.shared_folder = found;
+                    load_machine_bundle(bundle.c_str(), launch.empty() ? nullptr : launch.c_str());
+                });
+            return;
         }
     }
+    bundle_answers = {}; // every question answered: the next opening asks again
 
     // PC_CPU_MHZ=N: deliberate experiment override for machine bundles — rebuild the bundle's
     // construction at a different guest CPU clock, keeping the disk, hardware topology, and
@@ -16110,13 +16146,13 @@ bool imgui_emusyne_app::tick_machine_import()
     }
     if (!succeeded) {
         fsys->bind_launch_resource(machine_import.slot_id, machine_import.source.c_str(), CAP_power_on, false, false);
-        tinyfd_messageBox("Could not import hard disk", machine_import.error.c_str(), "ok", "error", 0);
+        show_app_notice("Could not import hard disk", machine_import.error);
         return true;
     }
     if (!fsys->bind_launch_resource(machine_import.slot_id, machine_import.destination.c_str(), CAP_power_on,
         false, false)) {
         fsys->bind_launch_resource(machine_import.slot_id, machine_import.source.c_str(), CAP_power_on, false, false);
-        tinyfd_messageBox("Could not attach machine", "The imported disk could not be attached.", "ok", "error", 0);
+        show_app_notice("Could not attach machine", "The imported disk could not be attached.");
         return true;
     }
     remember_media_directory(settings, fsys->sys->kind, machine_import.destination.c_str());
@@ -16206,19 +16242,29 @@ bool imgui_emusyne_app::choose_xbox_disk(std::string &error)
     error.clear();
     const std::string start = existing_dialog_dir(xbox_default_disk(), true);
     const char *patterns[]{"*.qcow2"};
-    const char *picked = tinyfd_openFileDialog("Choose the Xbox hard disk", start.c_str(), 1, patterns, "Xbox hard disk (.qcow2)", 0);
-    if (!picked || !picked[0]) return false;
-    const std::string chosen = picked;
+    std::string chosen; // a UI script's answer (ui_script_answer), else the dialog's
+    if (!ui_script_answer(chosen)) {
+        const char *picked = tinyfd_openFileDialog("Choose the Xbox hard disk", start.c_str(), 1, patterns,
+                                                   "Xbox hard disk (.qcow2)", 0);
+        chosen = picked ? picked : "";
+    }
+    if (chosen.empty()) return false;
     if (!machine_container::is_qcow2(chosen)) {
         error = "That file is not a .qcow2 hard disk.";
         return false;
     }
-    if (!settings.xbox_disk_made_here(chosen) &&
-        !tinyfd_messageBox("Use this hard disk",
+    if (!settings.xbox_disk_made_here(chosen)) {
+        // Another emulator's disk: asked first in the GUI itself (show_app_notice), and chosen on its OK.
+        show_app_notice("Use this hard disk",
             "Emusyne plays on this hard disk and writes to it, as xemu does. To keep the disk as it is now, choose "
             "Cancel, make a copy of it, and use the copy.\n\nClose xemu first: a disk cannot be open in both.",
-            "okcancel", "warning", 0))
+            {"OK", "Cancel"}, [this, chosen](int answer) {
+                if (answer != 0) return;
+                settings.set_xbox_hard_disk(chosen);
+                if (console.active && fsys) console.notify("The game playing now keeps its hard disk until it starts again");
+            });
         return false;
+    }
     settings.set_xbox_hard_disk(chosen);
     return true;
 }
@@ -16432,34 +16478,40 @@ void imgui_emusyne_app::answer_xbox_disk_choice(xbox_disk_answer answer)
     if (disc.empty()) disc = settings.get_console_value("folder.xbox");
     const std::string start = existing_dialog_dir(disc, true);
     const char *patterns[]{"*.qcow2"};
-    const char *picked =
-        tinyfd_openFileDialog("Use an xemu hard disk", start.c_str(), 1, patterns, "xemu hard disk (.qcow2)", 0);
-    if (!picked || !picked[0]) return;
-    const std::string source = picked;
+    std::string source; // a UI script's answer (ui_script_answer), else the dialog's
+    if (!ui_script_answer(source)) {
+        const char *picked =
+            tinyfd_openFileDialog("Use an xemu hard disk", start.c_str(), 1, patterns, "xemu hard disk (.qcow2)", 0);
+        source = picked ? picked : "";
+    }
+    if (source.empty()) return;
     if (!machine_container::is_qcow2(source)) {
         choice.error = "That file is not a .qcow2 hard disk.";
         return;
     }
-    if (!tinyfd_messageBox("Use an xemu hard disk",
-            "Emusyne plays on this hard disk and writes to it, as xemu does. To keep the disk as it is now, "
-            "choose Cancel, make a copy of it, and use the copy.\n\n"
-            "Close xemu first: a disk cannot be open in both.\n\n"
-            "The save states xemu keeps in the disk stay as they are.\n\n"
-            "Saves that cannot be copied to another console are signed with the key in the console EEPROM. "
-            "For them, put the eeprom.bin from xemu in your Xbox BIOS folder before you start.",
-            "okcancel", "warning", 0))
-        return;
-    std::fprintf(stderr, "[xbox] playing on xemu's hard disk in place: %s\n", source.c_str());
-    settings.note_xbox_disk_from_xemu(source);
-    choice.open = false;
-    xbox_disk_override = source;
-    if (choice.change) {
-        console.leave_menu();
-        do_power_off(false);
-        pending_xbox_launch = choice.media;
-    } else {
-        do_play();
-    }
+    // Asked in the GUI itself (show_app_notice): on OK the game plays on it; Cancel goes back to the choice.
+    show_app_notice("Use an xemu hard disk",
+        "Emusyne plays on this hard disk and writes to it, as xemu does. To keep the disk as it is now, "
+        "choose Cancel, make a copy of it, and use the copy.\n\n"
+        "Close xemu first: a disk cannot be open in both.\n\n"
+        "The save states xemu keeps in the disk stay as they are.\n\n"
+        "Saves that cannot be copied to another console are signed with the key in the console EEPROM. "
+        "For them, put the eeprom.bin from xemu in your Xbox BIOS folder before you start.",
+        {"OK", "Cancel"}, [this, source](int answer) {
+            auto &choice = xbox_disk_choice;
+            if (answer != 0 || !choice.open || !fsys) return;
+            std::fprintf(stderr, "[xbox] playing on xemu's hard disk in place: %s\n", source.c_str());
+            settings.note_xbox_disk_from_xemu(source);
+            choice.open = false;
+            xbox_disk_override = source;
+            if (choice.change) {
+                console.leave_menu();
+                do_power_off(false);
+                pending_xbox_launch = choice.media;
+            } else {
+                do_play();
+            }
+        });
 #else
     (void)answer;
     choice.open = false;
@@ -16472,7 +16524,8 @@ void imgui_emusyne_app::render_xbox_disk_choice()
         console.render_xbox_disk_choice(*this);
         return;
     }
-    if (!xbox_disk_choice.open) return;
+    // An app notice over it (Use an xemu hard disk's question) answers first: then this comes back as it was.
+    if (!xbox_disk_choice.open || app_notice_open()) return;
     ImGui::OpenPopup("Xbox hard disk");
     if (!ImGui::BeginPopupModal("Xbox hard disk", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
     const bool change = xbox_disk_choice.change;
@@ -16531,6 +16584,59 @@ void imgui_emusyne_app::answer_surround_question(int answer, bool play)
     audio_advanced_reveal = true;
 }
 
+void imgui_emusyne_app::show_app_notice(std::string title, std::string text, std::vector<std::string> answers,
+                                        std::function<void(int)> answered)
+{
+    if (answers.empty()) answers.emplace_back("OK");
+    std::fprintf(stderr, "[gui] %s\n", title.c_str());
+    app_notices.push_back({std::move(title), std::move(text), std::move(answers), std::move(answered)});
+}
+
+void imgui_emusyne_app::answer_app_notice(int chosen)
+{
+    if (app_notices.empty()) return;
+    app_notice notice = std::move(app_notices.front());
+    app_notices.pop_front();
+    const int last = static_cast<int>(notice.answers.size()) - 1;
+    if (chosen < 0 || chosen > last) chosen = last;
+    std::fprintf(stderr, "[gui] %s: %s\n", notice.title.c_str(), notice.answers[static_cast<size_t>(chosen)].c_str());
+    if (notice.answered) notice.answered(chosen);
+}
+
+void imgui_emusyne_app::render_app_notice()
+{
+    if (console.active) {
+        console.render_app_notice(*this);
+        return;
+    }
+    if (app_notices.empty()) return;
+    const app_notice &notice = app_notices.front();
+    const int last = static_cast<int>(notice.answers.size()) - 1;
+    const std::string id = notice.title + "##app_notice";
+    ImGui::OpenPopup(id.c_str());
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    bool keep_open = true;
+    if (!ImGui::BeginPopupModal(id.c_str(), &keep_open, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (!keep_open) answer_app_notice(last);
+        return;
+    }
+    // Closed or Esc: the last button's answer (Cancel, or the notice's OK).
+    int chosen = !keep_open || ImGui::IsKeyPressed(ImGuiKey_Escape, false) ? last : -1;
+    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 32.0f);
+    ImGui::TextUnformatted(notice.text.c_str());
+    ImGui::PopTextWrapPos();
+    ImGui::Spacing();
+    for (int i = 0; i <= last; ++i) {
+        if (i) ImGui::SameLine();
+        if (ImGui::Button(notice.answers[static_cast<size_t>(i)].c_str(), ImVec2(ImGui::GetFontSize() * 7.0f, 0)))
+            chosen = i;
+        if (i == 0) ImGui::SetItemDefaultFocus();
+    }
+    if (chosen >= 0) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+    if (chosen >= 0) answer_app_notice(chosen);
+}
+
 void imgui_emusyne_app::render_surround_question()
 {
     if (console.active) {
@@ -16584,7 +16690,7 @@ void imgui_emusyne_app::do_play()
         detail += "\nAttach the missing media, or point the slot at a file that exists.";
         std::fprintf(stderr, "[machine] refusing to power on: %zu missing resource(s)\n",
                      fsys->missing_resources.size());
-        tinyfd_messageBox("Missing media", detail.c_str(), "ok", "error", 0);
+        show_app_notice("Missing media", detail);
         return;
     }
     if (fsys->machine->devices->power_state() == SPS_off) {
@@ -16637,7 +16743,7 @@ void imgui_emusyne_app::do_play()
                     if (!fsys->bind_launch_resource(reference.id.value, path.c_str(), CAP_power_on, false, false)) {
                         const std::string detail =
                             fsys->media_refusal.empty() ? path : path + "\n\n" + fsys->media_refusal + ".";
-                        tinyfd_messageBox("Could not attach the Xbox hard disk", detail.c_str(), "ok", "error", 0);
+                        show_app_notice("Could not attach the Xbox hard disk", detail);
                         return;
                     }
                     if (!fsys->bench_isolate_saves) settings.set_xbox_hard_disk(path);
@@ -16673,8 +16779,7 @@ void imgui_emusyne_app::do_play()
                 const u64 source_size = machine_container::import_bytes(source);
                 if (size_error || !source_size) {
                     fsys->bind_launch_resource(reference.id.value, source.c_str(), CAP_power_on, false, false);
-                    tinyfd_messageBox("Could not import hard disk", "The source disk size could not be read.",
-                        "ok", "error", 0);
+                    show_app_notice("Could not import hard disk", "The source disk size could not be read.");
                     return;
                 }
                 start_machine_import(source, destination.string(), std::string(reference.id.value), source_size);
@@ -16696,7 +16801,7 @@ void imgui_emusyne_app::do_play()
             std::string detail;
             for (const std::string &note : fsys->media_notes) detail += note + "\n";
             detail += "\nThe machine runs, and what it writes to this disk lasts until the machine closes.";
-            tinyfd_messageBox("Hard disk not written", detail.c_str(), "ok", "warning", 0);
+            show_app_notice("Hard disk not written", detail);
             fsys->media_notes.clear();
         }
         session_error error;
@@ -18587,6 +18692,7 @@ void imgui_emusyne_app::end_frame_ui()
     render_insignia_notice();
     render_load_error();
     render_machine_stopped();
+    render_app_notice(); // last: over whatever asked it
 
     // Software-Vulkan warning
     // If no hardware GPU was found and a CPU (software) Vulkan implementation got selected, rendering will

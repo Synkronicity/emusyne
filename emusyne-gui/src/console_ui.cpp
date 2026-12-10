@@ -1256,7 +1256,8 @@ void console_ui::render_load_error(imgui_emusyne_app &app) {
 }
 
 void console_ui::render_xbox_disk_choice(imgui_emusyne_app &app) {
-    if (!app.xbox_disk_choice.open) { disk_panel_shown = false; return; }
+    // An app notice over it (Use an xemu hard disk's question) answers first: then this comes back as it was.
+    if (!app.xbox_disk_choice.open || app.app_notice_open()) { disk_panel_shown = false; return; }
     using answer_t = imgui_emusyne_app::xbox_disk_answer;
     const bool change = app.xbox_disk_choice.change;
     std::vector<answer_t> answers{answer_t::new_or_keep, answer_t::use_xemu};
@@ -1375,7 +1376,8 @@ void console_ui::render_surround_question(imgui_emusyne_app &app) {
 }
 
 int console_ui::notice_panel_frame(imgui_emusyne_app &app, notice_panel &panel, bool open, const char *title,
-                                   const std::string &body, const std::vector<std::string> &answers) {
+                                   const std::string &body, const std::vector<std::string> &answers,
+                                   const char *back) {
     if (!open) {
         // Closed, or the full GUI's window has it: the game plays again as it was. One that kept running
         // (online) waits all the same for the buttons that answered to come up before it sees the pads again.
@@ -1437,7 +1439,7 @@ int console_ui::notice_panel_frame(imgui_emusyne_app &app, notice_panel &panel, 
              answers[static_cast<size_t>(i)].c_str());
     }
     if (ImGui::GetTime() < toast_until) text(dl, 18 * s, {x, b.y - 92 * s}, COL_TEXT, toast.c_str());
-    const int clicked = clickable_hints(dl, {x, b.y - 50 * s}, s, {{"A", "Choose"}, {"B", "Not now"}}, !first);
+    const int clicked = clickable_hints(dl, {x, b.y - 50 * s}, s, {{"A", "Choose"}, {"B", back}}, !first);
     if (first) return -1;
     if (chosen || clicked == 0) return panel.focus;
     if (nav.back || clicked == 1) return count - 1;
@@ -1481,6 +1483,17 @@ void console_ui::render_steel_battalion_notice(imgui_emusyne_app &app) {
     const answer_t answer = chosen == 0 ? answer_t::guide : answer_t::not_now;
     app.answer_steel_battalion_notice(answer);
     if (answer == answer_t::guide) show_toast("The guide opened in your web browser");
+}
+
+void console_ui::render_app_notice(imgui_emusyne_app &app) {
+    const bool open = app.app_notice_open();
+    static const imgui_emusyne_app::app_notice none{};
+    const imgui_emusyne_app::app_notice &n = open ? app.app_notices.front() : none;
+    const int chosen = notice_panel_frame(app, app_notice_panel, open, n.title.c_str(), n.text, n.answers,
+                                          n.answers.size() > 1 ? n.answers.back().c_str() : "Close");
+    if (chosen < 0) return;
+    app_notice_panel.shown = false; // the next one, if any, starts as its own (the game stays paused for it)
+    app.answer_app_notice(chosen);
 }
 
 void console_ui::open_audio_advanced(imgui_emusyne_app &app) {
@@ -4614,7 +4627,8 @@ void console_ui::render(imgui_emusyne_app &app) {
     // On the games list the letters type its search; on the home and the search of every system's, that one.
     library_typing = current == screen::search_all;
     nav_input nav = read_nav(keys_ours, current == screen::games || current == screen::home || library_typing);
-    if (app.show_bios_warning || app.show_load_error) nav = {}; // the panel over this answers the buttons
+    // The panel over this answers the buttons: the BIOS's, a load error's, an app notice's (show_app_notice).
+    if (app.show_bios_warning || app.show_load_error || app.app_notice_open()) nav = {};
     const bool asking_quit = quit_asked;  // asked on an earlier frame: the press that asked is not its answer
     const bool asking_computer = computer_asked, asking_full_gui = full_gui_asked, showing_report = report_shown;
     const nav_input quit_nav = nav;
@@ -4634,6 +4648,7 @@ void console_ui::render(imgui_emusyne_app &app) {
     if (!active) ImGui::BringWindowToDisplayBack(ImGui::GetCurrentWindow()); // under the full GUI's windows
     home_focused = !active && ImGui::IsWindowFocused();
     mouse_here = (active || ImGui::IsWindowHovered()) && !app.show_bios_warning && !app.show_load_error &&
+                 !app.app_notice_open() &&
                  !app.start_question_open() && !quit_asked && !computer_asked && !full_gui_asked && !report_shown &&
                  !(current == screen::xbox_saves && (app.xbox_saves.confirm_wanted || saves_delete_asked));
     read_wheel();

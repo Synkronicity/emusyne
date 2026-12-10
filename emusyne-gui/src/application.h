@@ -3,6 +3,8 @@
 #include <optional>
 
 #include <array>
+#include <deque>
+#include <map>
 #include <atomic>
 #include <memory>
 #include <set>
@@ -263,10 +265,32 @@ struct imgui_emusyne_app {
         bool known{}, shared{};
         std::string serial;
     } xbox_identity_view;
-    // A notice's console panel is up (the microphone's, the Steel Battalion controller's).
+    // A notice's console panel is up (the microphone's, the Steel Battalion controller's, an app notice's).
     [[nodiscard]] bool notice_panel_open() const {
-        return microphone_panel_open() || steel_battalion_notice_panel_open();
+        return microphone_panel_open() || steel_battalion_notice_panel_open() || app_notice_open();
     }
+    // A notice or question the GUI draws itself: the console UI's panel, or the full GUI's modal window. Not a system
+    // dialog (tinyfd_messageBox): one of those can come up behind a full-screen window (on macOS, on another Space)
+    // and never be seen, while what asked waits on it. One at a time, in the order asked.
+    struct app_notice {
+        std::string title, text;
+        std::vector<std::string> answers;   // its buttons, in order; B, Esc or closing picks the last
+        std::function<void(int)> answered;  // given the button picked, once; may be empty (a notice)
+    };
+    std::deque<app_notice> app_notices;
+    void show_app_notice(std::string title, std::string text, std::vector<std::string> answers = {"OK"},
+                         std::function<void(int)> answered = {});
+    [[nodiscard]] bool app_notice_open() const { return !app_notices.empty(); }
+    void render_app_notice();
+    void answer_app_notice(int chosen);
+    // A machine bundle's questions about its missing media, answered one at a time (app notices): each answer loads
+    // it again from the top with the answers so far. By slot: the file found instead, or empty to start without it.
+    struct {
+        std::string bundle;
+        std::map<std::string, std::string> media;
+        bool shared_answered{};
+        std::string shared_folder; // empty: without it
+    } bundle_answers;
     // The Xbox's own hard disk: Xbox.qcow2 in the saves folder's Xbox folder.
     static std::string own_xbox_machine_path(const AppSettings &settings);
     void open_xbox_disk_change();
