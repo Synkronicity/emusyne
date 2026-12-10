@@ -65,7 +65,8 @@ std::vector<u32> NVxx_inspector::unseeded(const NVxx_inspect_frame &frame, const
     return wanted;
 }
 
-// The targets the frame's draws read, a cube map's six faces among them.
+// The targets the frame's draws read, a cube map's six faces and a mipmapped texture's levels among them (Yager's
+// water reads its normal map's levels, each a target drawn while the game runs, not while it is paused).
 std::vector<u32> NVxx_inspector::sampled(const NVxx_inspect_frame &frame) {
     std::vector<u32> offsets;
     for (const auto &batch : frame.batches) {
@@ -78,8 +79,11 @@ std::vector<u32> NVxx_inspector::sampled(const NVxx_inspect_frame &frame) {
                     if (!((work.sampled_targets[c] >> stage) & 1) || !(read.control0 & (1u << 30))) continue;
                     const NVxx::texture_layout layout = NVxx::layout_of(read);
                     for (u32 face = 0; face < layout.faces; ++face) {
-                        const u32 offset = read.offset + static_cast<u32>(face * layout.face_bytes);
-                        if (std::find(offsets.begin(), offsets.end(), offset) == offsets.end()) offsets.push_back(offset);
+                        size_t at = face * layout.face_bytes;
+                        for (u32 level = 0; level < std::max(layout.levels, 1u); at += layout.level_bytes(level++)) {
+                            const u32 offset = read.offset + static_cast<u32>(at);
+                            if (std::find(offsets.begin(), offsets.end(), offset) == offsets.end()) offsets.push_back(offset);
+                        }
                     }
                 }
     }
