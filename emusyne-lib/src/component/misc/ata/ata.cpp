@@ -150,6 +150,7 @@ void core::atapi_run_cdb() {
     const u8 st = cd->command(cdb, static_cast<u32>(sizeof cdb), data_in, data_out);
     if (st == SCSI::device::status_late) {
         late = late_kinds::packet;
+        late_begun();
         status = 0xD0; // BSY | DRDY | DSC
         return;
     }
@@ -174,6 +175,14 @@ void core::atapi_run_cdb() {
 void core::finish_packet(u8 st) {
     late = late_kinds::none;
     std::vector<u8> &data_in = cdb_in;
+    // A read the drive could not answer: told (the guest sees a read error; a game may call its disc
+    // unreadable).
+    if (st != 0 && (cdb[0] == 0x28 || cdb[0] == 0xa8 || cdb[0] == 0xbe)) {
+        static u32 told = 0;
+        if (++told <= 40)
+            std::fprintf(stderr, "[ATAPI] a read failed: cdb %02x, block %u, sense %02x/%02x/%02x\n", cdb[0],
+                         static_cast<u32>(cdb[2]) << 24 | cdb[3] << 16 | cdb[4] << 8 | cdb[5], cd->sense_key, cd->sense_asc, cd->sense_ascq);
+    }
     if (st != 0) { // CHECK CONDITION: the sense key rides in the top nibble of the error register
         error = static_cast<u8>((cd->sense_key << 4) | 0x04);
         status = 0x51; // DRDY | ERR
@@ -403,11 +412,14 @@ void core::write_reg(u8 idx, u8 val) {
 
 void core::finish_read(disc_answers answer) {
     late = answer == DA_started ? late_kinds::read : late_kinds::none;
+    late_begun();
     if (answer == DA_started) {
         status = 0xD0; // BSY | DRDY | DSC
         return;
     }
     if (answer == DA_failed) {
+        static u32 told = 0;
+        if (++told <= 40) std::fprintf(stderr, "[ATA] a DMA read failed on the host (the guest sees an uncorrectable read)\n");
         status = 0x51; error = 0x40; set_irq();
         return;
     }
@@ -416,6 +428,7 @@ void core::finish_read(disc_answers answer) {
 
 void core::finish_flush(disc_answers answer) {
     late = answer == DA_started ? late_kinds::flush : late_kinds::none;
+    late_begun();
     if (answer == DA_started) {
         status = 0xD0;
         return;
@@ -425,17 +438,35 @@ void core::finish_flush(disc_answers answer) {
     set_irq();
 }
 
+void core::late_report(const char *what) const {
+    static const char *const kinds[] = {"none", "read", "write", "flush", "packet command"};
+    static u32 told = 0;
+    if (++told > 40) return;
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - late_since).count();
+    std::fprintf(stderr, "[ATA] a %s %s, after %lld ms of host time%s\n", kinds[static_cast<u32>(late)], what, static_cast<long long>(ms),
+                 late == late_kinds::packet ? " (its command's opcode in the next line)" : "");
+    if (late == late_kinds::packet)
+        std::fprintf(stderr, "[ATA]   cdb %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n", cdb[0], cdb[1], cdb[2], cdb[3], cdb[4], cdb[5],
+                     cdb[6], cdb[7], cdb[8], cdb[9]);
+}
+
 bool core::take_late() {
     if (late == late_kinds::none) return false;
+    // The host slow to answer (a guest's driver may time out and reset the drive meanwhile).
+    const auto slow = [this] {
+        if (std::chrono::steady_clock::now() - late_since > std::chrono::milliseconds(500)) late_report("took the host over half a second");
+    };
     if (late == late_kinds::packet) {
         const u8 st = cd->take_read(cdb_in);
         if (st == SCSI::device::status_late) return false;
+        slow();
         finish_packet(st);
         return true;
     }
     const bool read = late == late_kinds::read;
     const disc_answers answer = take_at(io_context, read ? dma_data.data() : nullptr, read ? dma_data.size() : 0);
     if (answer == DA_started) return false;
+    slow();
     if (read) finish_read(answer);
     else if (late == late_kinds::write) finish_write(answer);
     else finish_flush(answer);
@@ -467,6 +498,7 @@ void core::finish_dma() {
 
 void core::finish_write(disc_answers answer) {
     late = answer == DA_started ? late_kinds::write : late_kinds::none;
+    late_begun();
     if (answer == DA_started) {
         status = 0xD0; // BSY | DRDY | DSC
         return;
