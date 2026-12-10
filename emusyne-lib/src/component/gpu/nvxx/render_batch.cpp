@@ -274,14 +274,19 @@ void render_source::add_snapshots(core &gpu, render_batch &batch) {
         at->second.until = snapshot.until;
     }
     for (size_t n = 0; n < batch.commands.size(); ++n)
-        if (const auto *draw = std::get_if<graphics::draw_capture_t>(&batch.commands[n]))
-            for (const auto &stage : draw->stages) {
+        if (const auto *draw = std::get_if<graphics::draw_capture_t>(&batch.commands[n])) {
+            u8 kept_mask = 0;
+            for (u32 s = 0; s < 4; ++s) {
+                const auto &stage = draw->stages[s];
                 if (!(stage.control0 & (1u << 30))) continue;
-                if (const auto found = kept_keys.find(texture_key_of(stage)); found != kept_keys.end())
-                    found->second.read_after |= n >= found->second.until;
-                else if (!draw->alike_last)
+                if (const auto found = kept_keys.find(texture_key_of(stage)); found != kept_keys.end()) {
+                    if (n >= found->second.until) found->second.read_after = true;
+                    else kept_mask |= static_cast<u8>(1u << s);
+                } else if (!draw->alike_last)
                     note_texture(gpu, stage);
             }
+            if (kept_mask) batch.kept_stages.emplace_back(static_cast<u32>(n), kept_mask);
+        }
     const u8 *const memory = gpu.port.memory(gpu.port.context);
     for (const auto &[key, state] : kept_keys) {
         auto [record, added] = textures.try_emplace(key);

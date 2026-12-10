@@ -317,6 +317,7 @@ void NVxx_host_renderer::flush(NVxx::core &gpu) {
         }
     }
     resolve_sampled_targets(gpu, batch);
+    for (const auto &[command, stages] : batch.kept_stages) batch.sampled_targets[command] &= static_cast<u8>(~stages);
     // A command that writes no colour has no colour target, whatever its colour offset says: the Xbox
     // kernel's boot animation draws its shadow maps with the offset left at 0.
     std::vector<u32> first_layout;

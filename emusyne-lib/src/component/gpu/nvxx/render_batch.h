@@ -79,6 +79,9 @@ struct render_batch {
         texture_image image;
     };
     std::vector<texture_switch> texture_switches;
+    // The stages (bit n: stage n) of a command that sample a texture's snapshot: memory then held no target's
+    // pixels (core::keep_texture_reads), so they read the snapshot's bytes, whatever memory holds now.
+    std::vector<std::pair<u32, u8>> kept_stages;
     // A draw's raw vertex bytes (commands[command]'s, from raw_at) that memory at base held, the overlays' pixels to
     // compose over them before the draw is decoded (core::gather_composed).
     struct vertex_overlay {

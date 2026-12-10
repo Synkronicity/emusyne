@@ -945,6 +945,9 @@ void texture_snapshots(const NVxx::chip &model) {
                 switches[1].image.bytes[0x1010] == 0x22 && switches[2].image.bytes[0x1010] == 0x33 &&
                 host.texture_snapshots.empty() && host.texture_reads.empty(),
             model.name, "the batch switches each draw to its bytes, the last draw to memory's");
+    require(batch.kept_stages.size() == 2 && batch.kept_stages[0] == std::pair<u32, u8>{0, 1} &&
+                batch.kept_stages[1] == std::pair<u32, u8>{1, 1},
+            model.name, "the draws that read kept bytes are named, the one reading memory is not");
     record();
     b.gpu.hand_over_for(0x201010, 0x201014, true, false);
     require(flushes == 1 && host.render_commands.empty(), model.name, "a write by bus access hands over first");
