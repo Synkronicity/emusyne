@@ -103,6 +103,12 @@ EOF
 # macOS refuses an app without it by ending the app.
 bundle_id=dev.emusyne.${id//_/-}
 minos=$(vtool -show-build $exe | awk '$1 == "minos" {print $2; exit}')
+# The libraries brought in may need a newer macOS than the executable (Homebrew's are built for the macOS they
+# were bottled on): the app's minimum is the newest of them.
+for lib in $C/Frameworks/*.dylib; do
+    need=$(vtool -show-build $lib | awk '$1 == "minos" {print $2; exit}')
+    [[ -n $need ]] && [[ $(printf '%s\n%s\n' $minos $need | sort -V | tail -1) == $need ]] && minos=$need
+done
 cat > $C/Info.plist <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

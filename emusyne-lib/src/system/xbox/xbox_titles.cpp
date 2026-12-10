@@ -193,19 +193,19 @@ constexpr title_entry titles[] = {
     {0x545400a4, {.widescreen = true}}, // Grand Theft Auto: San Andreas
     {0x5454000f, {.widescreen = true}}, // Grand Theft Auto: Vice City
     {0x54540073, {.widescreen = true}}, // Grand Theft Auto: Vice City
+    {0x4d57000d, {.drive_timing = 2}}, // Gravity Games Bike: Street. Vert. Dirt.
     {0x4156004b, {.widescreen = true}}, // GUN
     {0x45410091, {.widescreen = true, .x87_follows_control_word = true}}, // Half-Life 2
     {0x4d530064, {.widescreen = true}}, // Halo 2
-    {0x45530009, {.widescreen = true}}, // Hitman 2: Silent Assassin
+    {0x45530009, {.widescreen = true, .drive_timing = 2}}, // Hitman 2: Silent Assassin
     {0x534300fa, {.widescreen = true}}, // Hitman: Blood Money
     {0x4e4d000f, {.widescreen = true}}, // I-Ninja
     {0x5655004b, {.widescreen = true}}, // Ice Age 2: The Meltdown
     {0x56550039, {.widescreen = true}}, // The Incredible Hulk: Ultimate Destruction
     {0x4947007b, {.widescreen = true}}, // Indigo Prophecy/Fahrenheit
     {0x57520001, {.widescreen = true}}, // Justice League Heroes
+    {0x4b4e0025, {.microphone = microphone_need::karaoke}}, // Karaoke Revolution
     {0x4e4d000b, {.widescreen = true}}, // Kill Switch
-    {0x534e0006, {.drive_timing = 2}}, // The King of Fighters 2002
-    {0x534e0003, {.drive_timing = 2}}, // The King of Fighters 2003
     {0x504c0006, {.widescreen = true}}, // Kingdom Under Fire: Heroes
     {0x4d490004, {.fixes = knights_fixes}}, // Knight's Apprentice: Memorick's Adventures
     {0x4553000f, {.widescreen = true}}, // Legacy of Kain: Defiance
@@ -233,6 +233,7 @@ constexpr title_entry titles[] = {
     {0x54510021, {.widescreen = true}}, // MX Unleashed
     {0x545100ed, {.widescreen = true}}, // MX vs. ATV Unleashed
     {0x45410053, {.widescreen = true}}, // NASCAR 2005: Chase for the Cup
+    {0x4d570024, {.drive_timing = 2}}, // Narc
     {0x45410002, {.widescreen = true}}, // NASCAR Thunder 2002
     {0x53450013, {.widescreen = true}}, // NBA 2K3
     {0x5345001e, {.widescreen = true}}, // NBA 2K3
@@ -269,7 +270,6 @@ constexpr title_entry titles[] = {
     {0x52410007, {.widescreen = true}}, // Rocky
     {0x55530014, {.widescreen = true}}, // Rocky
     {0x49500006, {.widescreen = true}}, // Run Like Hell
-    {0x534e0004, {.drive_timing = 2}}, // Samurai Shodown V
     {0x5655003f, {.widescreen = true}}, // Scarface
     {0x5451001f, {.widescreen = true}}, // Scooby-Doo! Night of 100 Frights
     {0x454c0001, {.widescreen = true}}, // Scrapland
@@ -283,6 +283,7 @@ constexpr title_entry titles[] = {
     {0x4541038b, {.widescreen = true}}, // Sims 2, The
     {0x45410043, {.widescreen = true}}, // Sims, The: Bustin' Out
     {0x4d49000d, {.widescreen = true}}, // Sniper Elite
+    {0x534e0001, {.drive_timing = 2, .gpu_time = gpu_timing::instant, .keep_texture_versions = true}}, // SNK vs. Capcom: SVC Chaos
     {0x4e4d0003, {.widescreen = true}}, // Soul Calibur II
     {0x4143000b, {.widescreen = true}}, // Speed Kings
     {0x54510023, {.widescreen = true}}, // Sphinx and the Cursed Mummy
@@ -344,6 +345,7 @@ constexpr title_entry titles[] = {
     {0x5451000d, {.widescreen = true}}, // WWE Raw 2
     {0x4156001e, {.widescreen = true}}, // X-Men Legends
     {0x41560047, {.widescreen = true}}, // X-Men Legends 2: Rise of Apocalypse
+    {0x4b4e0038, {.drive_timing = 2}}, // Xiaolin Showdown
 };
 constexpr bool title_ids_unique() {
     for (size_t a = 0; a < std::size(titles); ++a)
@@ -452,6 +454,10 @@ title_info read_disc_title(const partition_reader &read, u64 size) {
 title_quirks quirks_of(u32 title_id) {
     for (const auto &title : titles)
         if (title.id == title_id) return title.quirks;
+    // SNK's titles (publisher SN) load big images while the boot animation still holds its memory, and a drive that
+    // answers sooner than the console's leaves the animation's last effect none (Samurai Shodown V, The King of
+    // Fighters 2002 and 2003): they all get the drives' real timing.
+    if (title_id >> 16 == 0x534e) return {.drive_timing = 2, .keep_texture_versions = true};
     return {};
 }
 
@@ -471,13 +477,14 @@ void core::set_disc_title(const title_info &title) {
     title_gpu_timing.store(quirks_of(title.id).gpu_time, std::memory_order_relaxed);
     gpu_timing_changed.store(true, std::memory_order_release);
     gpu.zeta_stores.store(quirks_of(title.id).zeta_stores, std::memory_order_relaxed);
+    gpu.keep_texture_versions.store(quirks_of(title.id).keep_texture_versions, std::memory_order_relaxed);
     drive_timing_mode = title_drive_timing >= 0 ? static_cast<drive_timing>(title_drive_timing) : drive_timing_option;
     static const char *const timing_names[3] = {"Instant", "Fast", "Realistic"};
     std::string regions;
     for (const auto &[bit, place] : {std::pair{1u, "North America"}, {2u, "Japan"}, {4u, "Europe/rest of the world"}})
         if (title.regions & bit) regions += (regions.empty() ? ", for " : " and ") + std::string(place);
     if (title.id)
-        std::fprintf(stderr, "[xbox] disc: %s (title %08x)%s%s%s%s%s%s%s%s%s%s\n", title.name.c_str(), title.id, regions.c_str(),
+        std::fprintf(stderr, "[xbox] disc: %s (title %08x)%s%s%s%s%s%s%s%s%s%s%s\n", title.name.c_str(), title.id, regions.c_str(),
                      title.widescreen ? ", draws widescreen" : "",
                      follows ? ", x87 at the control word's precision" : "",
                      quirks_of(title.id).fixes.empty() ? "" : ", fixes to its code",
@@ -486,7 +493,8 @@ void core::set_disc_title(const title_info &title) {
                      title_drive_timing >= 0 ? timing_names[title_drive_timing] : "",
                      quirks_of(title.id).gpu_time == gpu_timing::slow ? ", simulated GPU (slow)" : "",
                      quirks_of(title.id).zeta_stores ? ", depth buffers stored when read" : "",
-                     quirks_of(title.id).exact_edges ? ", edges sampled as at 1x" : "");
+                     quirks_of(title.id).exact_edges ? ", edges sampled as at 1x" : "",
+                     quirks_of(title.id).keep_texture_versions ? ", textures kept as drawn for CPU writes over them" : "");
     if (before_first_frame()) apply_console_options();
 }
 

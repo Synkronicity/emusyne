@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <memory>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -19,6 +20,7 @@
 #include "helpers/cvec.h"
 
 struct physical_io_device;
+struct device_report_link; // helpers/device_report_link.h
 
 enum JKEYS : i32 {
     JK_NONE,
@@ -222,6 +224,8 @@ struct JSM_CONTROLLER {
     // What a device shows or keeps itself, by its own numbering: lamps a game lights (0 off to 15 full) and the
     // positions of latching switches, dials and levers (the Steel Battalion controller's: steel_battalion.h).
     std::vector<u8> indicators{};
+    // A device that speaks its own reports to a real one on the host: the frontend feeds this link (none for most).
+    std::shared_ptr<device_report_link> report_link{};
 };
 
 struct JSM_HEX_KEYPAD {

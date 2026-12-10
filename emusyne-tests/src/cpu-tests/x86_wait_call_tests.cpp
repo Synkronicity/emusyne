@@ -1,16 +1,23 @@
 // Waits around a call, as the CFG finds them (decode/wait_calls.inc): what is one, for the cycles a lap takes when
-// the CPU is stepped around it, and what is not. No JIT, no EL1.
+// the CPU is stepped around it (and each lap on unchanged memory leaves the machine as the one before), and what is
+// not. No JIT, no EL1.
 #include "component/cpu/x86/x86.h"
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <set>
 #include <vector>
 
 namespace X86 {
 template<variants V> struct x86_region_test_access {
-    static u32 cost(core<V> &cpu, u32 head, u32 closing) {
+    // The waiting lap's cycles, else 0. `back`: shape B, the call at `closing` returns there (and comes back to `entry`).
+    static u32 cost(core<V> &cpu, u32 head, u32 closing, u32 back = 0, u32 entry = 0, const char **why = nullptr) {
         typename core<V>::wait_code code;
-        return cpu.wait_call_cost(head, closing, code);
+        u32 calls = 0;
+        const char *reason = nullptr;
+        const u32 found = cpu.wait_call_cost({head, closing, back ? entry : 0, back, back != 0}, code, calls, reason);
+        if (why) *why = reason;
+        return found;
     }
 };
 } // namespace X86
@@ -91,14 +98,65 @@ void wait(const char *name, const Bytes &loop, const Bytes &called, const Bytes 
     }
 }
 
-void none(const char *name, const Bytes &loop, const Bytes &called) {
+void none(const char *name, const Bytes &loop, const Bytes &called, const char *expected = nullptr) {
     const auto m = std::make_unique<machine>();
     m->place(code, loop);
     m->place(callee, called);
-    const u32 found = X86::x86_region_test_access<X86::v80686_p3>::cost(m->cpu, code, closing_of(loop));
+    const char *why = nullptr;
+    const u32 found = X86::x86_region_test_access<X86::v80686_p3>::cost(m->cpu, code, closing_of(loop), 0, 0, &why);
     ++checks;
     if (found) {
         std::fprintf(stderr, "%s: taken for a wait of %u\n", name, found);
+        ++failures;
+    } else if (expected && (!why || std::strcmp(why, expected))) {
+        std::fprintf(stderr, "%s: turned down for %s, not %s\n", name, why ? why : "nothing", expected);
+        ++failures;
+    }
+}
+// B, a frame limiter's shape: while (now < end) { body; now = callee(); }, the lap from the callee round to the call.
+// head: mov edx,[ebp-12]; cmp edx,[ebp-4]; jl body; jmp $; body: ...; call callee; mov [ebp-12],eax; jmp head.
+void limiter(const char *name, const std::vector<Bytes> &body, const Bytes &called, bool waits, const char *expected = nullptr) {
+    const auto m = std::make_unique<machine>();
+    Bytes loop{0x8b, 0x55, 0xf4, 0x3b, 0x55, 0xfc, 0x7c, 0x02, 0xeb, 0xfe};
+    for (const auto &instruction : body) loop.insert(loop.end(), instruction.begin(), instruction.end());
+    const u32 closing = code + static_cast<u32>(loop.size()), entry = closing + 5;
+    const u32 relative = callee - entry;
+    loop.insert(loop.end(), {0xe8, static_cast<u8>(relative), static_cast<u8>(relative >> 8), static_cast<u8>(relative >> 16),
+                             static_cast<u8>(relative >> 24), 0x89, 0x45, 0xf4, 0xeb, static_cast<u8>(code - (entry + 5))});
+    m->place(code, loop);
+    m->place(callee, called);
+    m->cpu.regs.EBP = stack + 0x40;
+    m->poke(stack + 0x40 - 4, 0x7fff'ffffu); // the end, never reached
+    m->poke(polled, 5);
+    m->poke(polled + 4, 7);
+    const char *why = nullptr;
+    const u32 found = X86::x86_region_test_access<X86::v80686_p3>::cost(m->cpu, callee, closing, entry, code, &why);
+    ++checks;
+    if (!waits) {
+        if (found || (expected && (!why || std::strcmp(why, expected)))) {
+            std::fprintf(stderr, "%s: %s\n", name, found ? "taken for a wait" : why ? why : "turned down for nothing");
+            ++failures;
+        }
+        return;
+    }
+    // Laps from the callee round: the third leaves all as the second did.
+    const auto lap = [&] {
+        u32 ticks = 0;
+        for (u32 n = 0; n < 400; ++n) {
+            ticks += m->cpu.step();
+            if (m->cpu.regs.EIP == callee) return ticks;
+        }
+        return 0u;
+    };
+    (void)lap();
+    (void)lap();
+    const u32 next = lap();
+    const auto registers = m->registers();
+    const Bytes memory = m->ram;
+    const u32 last = lap();
+    if (!found || !next || found != next || next != last || m->registers() != registers || m->ram != memory) {
+        std::fprintf(stderr, "%s: found %u (%s), laps of %u and %u, %s\n", name, found, why ? why : "", next, last,
+                     m->registers() == registers && m->ram == memory ? "all alike" : "not alike");
         ++failures;
     }
 }
@@ -166,29 +224,59 @@ int main() {
     none("a counter in a register", join({{0x46}, call(code + 1), close(code + 6)}), {0xc3});
     none("a register changed in the callee", join({call(code), close(code + 5)}), {0x8d, 0x76, 0x01, 0xc3});
     none("a counter below the stack", join({{0x8b, 0x44, 0x24, 0xf4, 0x40, 0x50, 0x59}, call(code + 7), close(code + 12)}), {0xc3});
-    none("a store", join({call(code), close(code + 5)}), join({{0xa3}, word(polled + 0x40), {0xc3}}));
-    none("a computed argument", join({{0xa1}, word(polled + 4), {0x50}, call(code + 6), {0x59}, close(code + 12)}), {0xc3});
+    // What it stores it stores alike each time round: EAX as the lap began, or what it loaded.
+    wait("a store", join({call(code), close(code + 5)}), join({{0xa3}, word(polled + 0x40), {0xc3}}));
+    wait("a loaded argument", join({{0xa1}, word(polled + 4), {0x50}, call(code + 6), {0x59}, close(code + 12)}), {0xc3});
     none("a clock", join({call(code), close(code + 5)}), {0x0f, 0x31, 0xc3});
     none("an interrupt window", join({call(code), close(code + 5)}), {0xfb, 0xfa, 0xc3});
-    none("a call through memory", join({{0xff, 0x15}, word(other), close(code + 6)}), {0xc3});
+    // Through a fixed slot, as an import's thunk: the slot is part of what the unit depends on.
+    wait("a call through memory", join({{0xff, 0x15}, word(other), close(code + 6)}), {0xc3});
     none("an SSE load", join({call(code), close(code + 5)}), join({{0xf3, 0x0f, 0x10, 0x05}, word(polled), {0xc3}}));
     // mov esi,ebp; mov ebp,edx; mov edx,[polled+4]: what is loaded takes laps to reach ESI.
     none("values passed along", join({call(code), close(code + 5)}),
          join({{0x8b, 0xf5, 0x8b, 0xea, 0x8b, 0x15}, word(polled + 4), {0xc3}}));
     // cmp dword [polled+8],0; jne +6; mov ecx,[polled+4]; ret; mov [polled+4],ecx; ret: two ways of the same cycles,
     // one of which stores.
-    none("another way of the same cycles", join({call(code), close(code + 5)}),
+    wait("another way of the same cycles", join({call(code), close(code + 5)}),
          join({{0x83, 0x3d}, word(polled + 8), {0x00, 0x75, 0x07, 0x8b, 0x0d}, word(polled + 4), {0xc3, 0x89, 0x0d}, word(polled + 4), {0xc3}}));
-    // The same with a longer way that stores: they are told apart.
-    wait("a longer way that stores", join({call(code), close(code + 5)}),
+    // Two ways of the same cycles, one storing through a pointer it loaded: not told apart.
+    none("an impure way of the same cycles", join({call(code), close(code + 5)}),
+         join({{0x83, 0x3d}, word(polled + 8), {0x00, 0x75, 0x0d, 0x8b, 0x0d}, word(polled + 4), {0x8b, 0x15}, word(polled + 4),
+               {0xc3, 0x8b, 0x0d}, word(pointer), {0x89, 0x01, 0xc3}}), "store-address");
+    // The same with a longer way that works EAX back to itself, which is not known to settle: told apart.
+    wait("a longer way that changes a register", join({call(code), close(code + 5)}),
          join({{0x83, 0x3d}, word(polled + 8), {0x00, 0x75, 0x07, 0x8b, 0x0d}, word(polled + 4), {0xc3, 0x40, 0x48, 0x40, 0x48, 0x89, 0x0d}, word(polled + 4), {0xc3}}));
-    // A way that cannot be followed and is shorter.
-    none("a shorter way unknown", join({call(code), close(code + 5)}),
+    // A way that jumps through a slot back into itself goes round for ever on unchanged memory: never a lap.
+    wait("a way round for ever", join({call(code), close(code + 5)}),
          join({{0x83, 0x3d}, word(polled + 8), {0x00, 0x75, 0x0b, 0xa1}, word(polled + 4), {0xa1}, word(polled + 4), {0xc3, 0xff, 0x25}, word(other)}));
     // The flags of the lap before.
     none("a read below the stack", join({{0x8b, 0x44, 0x24, 0xe0}, call(code + 4), close(code + 9)}), {0xc3});
     none("a jump on flags from before the head", join({{0x74, 0x00}, call(code + 2), close(code + 7)}), {0xc3});
     none("flags from before the head", join({{0x0f, 0x94, 0xc2, 0x0f, 0xb6, 0xd2}, call(code + 6), close(code + 11)}), {0xc3});
+
+    // The frame limiter: prev = now; now = poll / 10000. The lap asks first and decides after, on what it asked.
+    const Bytes divides = join({{0xa1}, word(polled), {0x33, 0xd2, 0xb9, 0x10, 0x27, 0, 0, 0xf7, 0xf1, 0xc3}});
+    limiter("a frame limiter", {{0x8b, 0x45, 0xf4}, {0x89, 0x45, 0xf0}}, divides, true);
+    // A multiply and a divide of what it loaded: mov eax,[polled]; mul dword [polled+4]; mov ecx,10000; div ecx.
+    limiter("a multiply and a divide", {{0x8b, 0x45, 0xf4}, {0x89, 0x45, 0xf0}},
+            join({{0xa1}, word(polled), {0xf7, 0x25}, word(polled + 4), {0xb9, 0x10, 0x27, 0, 0, 0xf7, 0xf1, 0xc3}}), true);
+    // A chain: [ebp-20] = [ebp-16] = [ebp-12], each the lap before's.
+    limiter("a copy chain", {{0x8b, 0x4d, 0xf0}, {0x89, 0x4d, 0xec}, {0x8b, 0x45, 0xf4}, {0x89, 0x45, 0xf0}}, divides, true);
+    // The callee keeps a base the first time and returns the time since: a store on one way only.
+    limiter("a base kept once", {{0x8b, 0x45, 0xf4}, {0x89, 0x45, 0xf0}},
+            join({{0xa1}, word(polled), {0x80, 0x3d}, word(polled + 0x20), {0x00, 0x75, 0x0c, 0xa3}, word(polled + 0x24),
+                  {0xc6, 0x05}, word(polled + 0x20), {0x01, 0x2b, 0x05}, word(polled + 0x24), {0xc3}}), true);
+    // A count of laps: mov eax,[ebp-16]; inc eax; mov [ebp-16],eax.
+    limiter("a counted lap", {{0x8b, 0x45, 0xf0}, {0x40}, {0x89, 0x45, 0xf0}}, divides, false, "counter");
+    // Two places that swap each time round.
+    limiter("a swap", {{0x8b, 0x45, 0xf0}, {0x8b, 0x4d, 0xec}, {0x89, 0x4d, 0xf0}, {0x89, 0x45, 0xec}}, divides, false,
+            "counter");
+    // A counter in the callee's global: inc dword [polled+0x40].
+    limiter("a counter in the callee", {{0x8b, 0x45, 0xf4}, {0x89, 0x45, 0xf0}},
+            join({{0xff, 0x05}, word(polled + 0x40), {0xa1}, word(polled), {0xc3}}), false, "counter");
+    // A store through a pointer it loaded: where it goes is not known.
+    limiter("a store through a pointer", {{0x8b, 0x45, 0xf4}, {0x89, 0x45, 0xf0}},
+            join({{0x8b, 0x0d}, word(pointer), {0x89, 0x01, 0xa1}, word(polled), {0xc3}}), false, "store-address");
     std::printf("x86 wait calls: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
 }

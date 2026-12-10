@@ -1,6 +1,7 @@
 #include "app_settings.h"
 #include "emusyne_build_config.h"
 #include "bios_service.h"
+#include "host_profile.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -155,6 +156,9 @@ static void write_machine_request(
 // Each product keeps its own settings, named by its id (cmake/EmusyneProduct.cmake).
 static const std::string product_dir = EMUSYNE_PRODUCT_ID;
 static const std::string product_ini = EMUSYNE_PRODUCT_ID ".ini";
+// A Flatpak's, the same for every product (installed_ini_path).
+static const std::string flatpak_dir = "emusyne";
+static const std::string flatpak_ini = "emusyne.ini";
 
 std::string AppSettings::installed_ini_path() const
 {
@@ -167,12 +171,15 @@ std::string AppSettings::installed_ini_path() const
     std::string base = home ? home : ".";
     return base + "/Library/Application Support/" + product_dir + "/" + product_ini;
 #else
-    // XDG Base Directory spec
+    // XDG Base Directory spec. A Flatpak's settings are its app's, one folder whatever product it was built
+    // as: the app keeps its ID when the cores it carries change, and its users keep their settings.
+    const std::string &dir = host().flatpak ? flatpak_dir : product_dir;
+    const std::string &ini = host().flatpak ? flatpak_ini : product_ini;
     const char* xdg = getenv("XDG_CONFIG_HOME");
-    if (xdg && xdg[0]) return std::string(xdg) + "/" + product_dir + "/" + product_ini;
+    if (xdg && xdg[0]) return std::string(xdg) + "/" + dir + "/" + ini;
     const char* home = getenv("HOME");
     std::string base = home ? home : ".";
-    return base + "/.config/" + product_dir + "/" + product_ini;
+    return base + "/.config/" + dir + "/" + ini;
 #endif
 }
 
@@ -232,8 +239,7 @@ bool AppSettings::move_profile(ProfileMode to, bool copy_saves, std::string &err
     if (to == m_mode) return true;
     std::error_code ec;
     const fs::path from_ini = ini_path();
-    const std::string chosen_saves = get_saves_dir();
-    const std::string from_saves = chosen_saves.empty() ? default_saves_dir() : chosen_saves;
+    const std::string from_saves = saves_dir_in_use();
     const ProfileMode from = m_mode;
     set_profile_mode(to);
     const fs::path to_ini = ini_path();
@@ -1443,6 +1449,26 @@ Binding AppSettings::default_hotkey(const char* action)
     return Binding{};
 }
 
+Binding AppSettings::get_lightgun_binding(const char *action) const
+{
+    Binding b = get_hotkey(action);
+    if (!b.is_none()) return b;
+    for (const lightgun_button &button : lightgun_buttons)
+        if (action && std::string_view(action) == button.key && button.default_mouse >= 0)
+            return Binding::make_mouse_button(button.default_mouse);
+    return b;
+}
+
+int AppSettings::get_lightgun_border() const
+{
+    return std::clamp(get_setting_int("lightgun_border", 0), 0, static_cast<int>(std::size(lightgun_border_names)) - 1);
+}
+
+void AppSettings::set_lightgun_border(int border)
+{
+    set_setting_int("lightgun_border", border);
+}
+
 const char* AppSettings::sys_to_core_key(jsm::systems sys)
 {
     const core_mode_description *mode = get_hardware_catalog().find_core_mode(sys);
@@ -1459,6 +1485,13 @@ std::string AppSettings::get_saves_dir() const
     auto s = m_ini.get("settings");
     if (!s.has("saves_dir")) return {};
     return s.get("saves_dir");
+}
+
+std::string AppSettings::saves_dir_in_use() const
+{
+    std::string dir = get_saves_dir();
+    if (!dir.empty()) return dir;
+    return m_mode == ProfileMode::Portable ? portable_saves_dir() : default_saves_dir();
 }
 
 void AppSettings::set_saves_dir(const char* dir)
@@ -1610,24 +1643,28 @@ void AppSettings::set_xbox_hard_disk(const std::string &path)
     else if (m_ini.has("xbox_hard_disk")) m_ini["xbox_hard_disk"].remove("path");
     save();
 }
-bool AppSettings::xbox_disk_made_here(const std::string &path) const
+bool AppSettings::disk_listed(const char *section, const std::string &path) const
 {
-    if (path.empty() || !m_ini.has("xbox_made_disks")) return false;
+    if (path.empty() || !m_ini.has(section)) return false;
     const std::string wanted = usage_path(path.c_str());
-    for (const auto &entry : m_ini.get("xbox_made_disks"))
+    for (const auto &entry : m_ini.get(section))
         if (entry.second == wanted) return true;
     return false;
 }
-void AppSettings::note_xbox_disk_made(const std::string &path)
+void AppSettings::note_disk(const char *section_name, const std::string &path)
 {
-    const std::string made = usage_path(path.c_str());
-    if (made.empty() || made.find_first_of("\r\n") != std::string::npos || xbox_disk_made_here(made)) return;
-    auto &section = m_ini["xbox_made_disks"];
+    const std::string kept = usage_path(path.c_str());
+    if (kept.empty() || kept.find_first_of("\r\n") != std::string::npos || disk_listed(section_name, kept)) return;
+    auto &section = m_ini[section_name];
     size_t index = 0;
     while (section.has(std::to_string(index))) ++index;
-    section[std::to_string(index)] = made;
+    section[std::to_string(index)] = kept;
     save();
 }
+bool AppSettings::xbox_disk_made_here(const std::string &path) const { return disk_listed("xbox_made_disks", path); }
+void AppSettings::note_xbox_disk_made(const std::string &path) { note_disk("xbox_made_disks", path); }
+bool AppSettings::xbox_disk_from_xemu(const std::string &path) const { return disk_listed("xbox_xemu_disks", path); }
+void AppSettings::note_xbox_disk_from_xemu(const std::string &path) { note_disk("xbox_xemu_disks", path); }
 bool AppSettings::get_setting_bool(const char* key, bool def) const
 {
     if (!key || !m_ini.has("settings")) return def;
@@ -2214,6 +2251,23 @@ static std::string game_input_section(const char* core_key, const char* game_id,
     return std::string("input_game.") + core_key + "." + game_id + ".p" + std::to_string(player);
 }
 
+void AppSettings::move_game_settings(const char *core_key, const char *from, const char *to)
+{
+    if (!core_key || !from || !to || !from[0] || !to[0] || !std::strcmp(from, to)) return;
+    std::vector<std::pair<std::string, std::string>> moves{{game_video_section(core_key, from),
+                                                            game_video_section(core_key, to)}};
+    for (int player = 1; player <= 4; ++player)
+        moves.emplace_back(game_input_section(core_key, from, player), game_input_section(core_key, to, player));
+    bool moved = false;
+    for (const auto &[old_section, new_section] : moves) {
+        if (!m_ini.has(old_section) || m_ini.has(new_section)) continue;
+        m_ini[new_section] = m_ini.get(old_section);
+        m_ini.remove(old_section);
+        moved = true;
+    }
+    if (moved) save();
+}
+
 bool AppSettings::get_game_input_invert_y(const char* core_key, const char* game_id, int player) const
 {
     std::string sec = game_input_section(core_key, game_id, player);
@@ -2629,6 +2683,11 @@ std::string AppSettings::get_core_option_str(const char* core_key, const char* o
 void AppSettings::set_core_option_str(const char* core_key, const char* opt_key, const char* value)
 {
     if (!core_key || !core_key[0] || !opt_key || !opt_key[0]) return;
+    if (m_transient_session) {
+        shadow_transient(std::string("core_opts.") + core_key, opt_key);
+        m_ini[std::string("core_opts.") + core_key][opt_key] = value ? value : "";
+        return;
+    }
     m_transient_shadow.erase({std::string("core_opts.") + core_key, opt_key});
     m_ini[std::string("core_opts.") + core_key][opt_key] = value ? value : "";
     save();
@@ -2883,6 +2942,86 @@ void AppSettings::set_peripheral_profile(jsm::systems system, const peripheral_p
     save_peripheral_profile(system, get_selected_peripheral_profile(system).c_str(), profile);
 }
 
+static std::string game_port_layout_section(std::string_view mode_id, std::string_view game_key) {
+    return peripheral_section(mode_id) + ".game." + peripheral_game_selection_key(game_key);
+}
+
+bool AppSettings::get_game_port_layout(jsm::systems system, std::string_view game_key,
+    peripheral_profile &profile) const {
+    profile.entries.clear();
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+    if (!mode || game_key.empty()) return false;
+    const std::string section = game_port_layout_section(mode->id.value, game_key);
+    if (!m_ini.has(section)) return false;
+    for (const auto &value : m_ini.get(section))
+        profile.entries.push_back({
+            .port_path = value.first,
+            .device_type_id = value.second == "none" ? std::string{} : value.second,
+        });
+    return !profile.entries.empty();
+}
+
+bool AppSettings::has_game_port_layout(jsm::systems system, std::string_view game_key) const {
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+    return mode && !game_key.empty() && m_ini.has(game_port_layout_section(mode->id.value, game_key));
+}
+
+void AppSettings::save_game_port_layout(jsm::systems system, std::string_view game_key,
+    const peripheral_profile &profile) {
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+    if (!mode || game_key.empty()) return;
+    write_peripheral_profile(m_ini, game_port_layout_section(mode->id.value, game_key), profile);
+    save();
+}
+
+void AppSettings::delete_game_port_layout(jsm::systems system, std::string_view game_key) {
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+    if (!mode || game_key.empty()) return;
+    ++m_input_revision;
+    m_ini.remove(game_port_layout_section(mode->id.value, game_key));
+    const std::string mouse = peripheral_section(mode->id.value) + ".game_mouse";
+    if (m_ini.has(mouse)) m_ini[mouse].remove(peripheral_game_selection_key(game_key));
+    const std::string microphone = peripheral_section(mode->id.value) + ".game_microphone";
+    if (m_ini.has(microphone)) m_ini[microphone].remove(peripheral_game_selection_key(game_key));
+    save();
+}
+
+bool AppSettings::get_game_microphone_removed(jsm::systems system, std::string_view game_key) const {
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+    if (!mode || game_key.empty()) return false;
+    const std::string section = peripheral_section(mode->id.value) + ".game_microphone";
+    const std::string key = peripheral_game_selection_key(game_key);
+    return m_ini.has(section) && m_ini.get(section).has(key) && m_ini.get(section).get(key) == "none";
+}
+
+void AppSettings::set_game_microphone_removed(jsm::systems system, std::string_view game_key, bool removed) {
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+    if (!mode || game_key.empty() || get_game_microphone_removed(system, game_key) == removed) return;
+    const std::string section = peripheral_section(mode->id.value) + ".game_microphone";
+    if (removed) m_ini[section][peripheral_game_selection_key(game_key)] = "none";
+    else if (m_ini.has(section)) m_ini[section].remove(peripheral_game_selection_key(game_key));
+    save();
+}
+
+int AppSettings::get_game_mouse_port(jsm::systems system, std::string_view game_key) const {
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+    if (!mode || game_key.empty()) return -1;
+    const std::string section = peripheral_section(mode->id.value) + ".game_mouse";
+    const std::string key = peripheral_game_selection_key(game_key);
+    if (!m_ini.has(section) || !m_ini.get(section).has(key)) return -1;
+    const int port = atoi(m_ini.get(section).get(key).c_str());
+    return port >= 0 && port <= 4 ? port : -1;
+}
+
+void AppSettings::set_game_mouse_port(jsm::systems system, std::string_view game_key, int port) {
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+    if (!mode || game_key.empty() || port < 0 || port > 4) return;
+    ++m_input_revision;
+    m_ini[peripheral_section(mode->id.value) + ".game_mouse"][peripheral_game_selection_key(game_key)] =
+        std::to_string(port);
+    save();
+}
+
 void AppSettings::delete_peripheral_profile(jsm::systems system, const char *name) {
     const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
     if (!mode || !name || !name[0] || std::strcmp(name, "Default") == 0) return;
@@ -3002,6 +3141,32 @@ int AppSettings::get_pad_player(const char* core_key, int pad_index) const
     if (!s.has(key)) return def;
     int v = atoi(s.get(key).c_str());
     return (v >= 0 && v <= 4) ? v : def;
+}
+
+int AppSettings::get_mouse_port(const char* core_key) const
+{
+    if (!core_key || !core_key[0]) return -1;
+    const std::string sec = std::string("input.") + core_key + ".devices";
+    if (!m_ini.has(sec)) return -1;
+    auto s = m_ini.get(sec);
+    if (!s.has("mouse_port")) return -1;
+    const int v = atoi(s.get("mouse_port").c_str());
+    return v >= 0 && v <= 4 ? v : -1;
+}
+
+void AppSettings::set_mouse_port(const char* core_key, int port)
+{
+    ++m_input_revision;
+    if (!core_key || !core_key[0] || port < 0 || port > 4) return;
+    m_ini[std::string("input.") + core_key + ".devices"]["mouse_port"] = std::to_string(port);
+    save();
+}
+
+bool AppSettings::has_pad_player(const char* core_key, int pad_index) const
+{
+    if (!core_key || !core_key[0] || pad_index < 0) return false;
+    const std::string sec = std::string("input.") + core_key + ".devices";
+    return m_ini.has(sec) && m_ini.get(sec).has(std::string("pad") + std::to_string(pad_index) + "_player");
 }
 
 void AppSettings::set_pad_player(const char* core_key, int pad_index, int player)

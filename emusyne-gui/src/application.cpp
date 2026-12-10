@@ -118,6 +118,7 @@ extern char **environ;
 #endif
 #include "virtual_input.h"
 #include "steel_battalion_panel.h"
+#include "microphone_notice.h"
 #include "helpers/path_util.h"
 #include "helpers/serialize/serialize.h"
 #include "helpers/build_info.h"
@@ -125,9 +126,11 @@ extern char **environ;
 #include "helpers/host_info.h"
 #include "perf_log.h"
 #include "console_log.h"
+#include "helpers/render_census.h"
 #include "helpers/test_env.h"
 
 #include "tinyfiledialogs.h"
+#include "folder_dialog.h"
 #if defined(__ANDROID__)
 bool android_headset();
 #endif
@@ -657,8 +660,23 @@ bool imgui_emusyne_app::apply_port_device_type(device_instance_id parent_id, std
         input_record_set_hardware_topology(before, *fsys->machine->devices);
     }
 
+    peripheral_profile layout_before, layout_after;
+    fsys->capture_layout(layout_before);
+    // A microphone taken out (or put in) for this game: kept, so the title's own isn't plugged in over the choice.
+    std::string_view was;
+    for (const device_relationship &relationship : fsys->machine->devices->relationships())
+        if (relationship.relation != DR_contained && relationship.parent_id == parent_id && relationship.port_id == port_id) {
+            if (const device_instance *child = fsys->machine->devices->find_device(relationship.child_id); child && child->type)
+                was = child->type->id.value;
+            break;
+        }
     if (!fsys->set_port_device_type(parent_id, port_id, device_type_id)) return false;
+    if (microphone_device_type(was) != microphone_device_type(device_type_id) && title_microphone_type(*fsys))
+        settings.set_game_microphone_removed(fsys->sys->kind, fsys->port_layout_key, microphone_device_type(was));
+    if (fsys->capture_layout(layout_after)) fsys->note_user_change(layout_before, layout_after);
     fsys->persist_machine_bundle();
+    // A Steel Battalion controller plugged in shows its panel, in place of a virtual controller.
+    if (device_type_id == "xbox.steel_battalion") set_steel_battalion_panel_open(settings, true);
     if (!rec_file) return true;
 
     input_record_header after;
@@ -671,6 +689,264 @@ bool imgui_emusyne_app::apply_port_device_type(device_instance_id parent_id, std
     record_topology.relationships = std::move(after.relationships);
     fflush(static_cast<FILE *>(rec_file));
     return true;
+}
+
+bool imgui_emusyne_app::change_port_device(device_instance_id parent_id, std::string_view port_id,
+    std::string_view device_type_id) {
+    if (!fsys || !fsys->sys || !fsys->machine || !fsys->machine->devices) return false;
+    {
+        EmuThread::Guard guard(emu_thread);
+        if (!apply_port_device_type(parent_id, port_id, device_type_id)) return false;
+    }
+    save_port_layout();
+    return true;
+}
+
+bool imgui_emusyne_app::port_layout_saved_for_game(std::string *game_name) {
+    if (!fsys || !fsys->sys || fsys->port_layout_key.empty()) return false;
+    if (game_name) *game_name = fsys->display_name();
+    const std::string game_id = fsys->peripheral_profile_game_id();
+    if (settings.has_game_peripheral_profile_selection(fsys->sys->kind, game_id)) return false;
+    return settings.has_game_port_layout(fsys->sys->kind, fsys->port_layout_key);
+}
+
+void imgui_emusyne_app::save_port_layout() {
+    if (!fsys || !fsys->sys || !fsys->machine || !fsys->machine->devices) return;
+    peripheral_profile captured;
+    if (!fsys->capture_layout(captured)) return;
+    const peripheral_profile profile = fsys->layout_to_save(captured);
+    const jsm::systems kind = fsys->sys->kind;
+    // A game that chose a named profile (Remember profile for this game) keeps saving there; another game saves
+    // its own layout; with no game (a BIOS) the system's selected profile.
+    const std::string game_id = fsys->peripheral_profile_game_id();
+    if (settings.has_game_peripheral_profile_selection(kind, game_id))
+        settings.save_peripheral_profile(kind, settings.get_selected_peripheral_profile(kind, game_id).c_str(), profile);
+    else if (!fsys->port_layout_key.empty())
+        settings.save_game_port_layout(kind, fsys->port_layout_key, profile);
+    else
+        settings.save_peripheral_profile(kind, settings.get_selected_peripheral_profile(kind).c_str(), profile);
+}
+
+void imgui_emusyne_app::reset_port_layout() {
+    if (!fsys || !fsys->sys || !fsys->machine || !fsys->machine->devices || fsys->port_layout_key.empty()) return;
+    const jsm::systems kind = fsys->sys->kind;
+    settings.delete_game_port_layout(kind, fsys->port_layout_key);
+    peripheral_profile profile;
+    if (!settings.get_peripheral_profile(kind, profile) && fsys->has_construction_layout) profile = fsys->construction_layout;
+    if (!fsys->port_layout_key.empty()) fsys->strip_light_guns(profile);
+    {
+        EmuThread::Guard guard(emu_thread);
+        if (!profile.entries.empty()) apply_peripheral_profile(profile);
+    }
+    if (const char *core_key = AppSettings::sys_to_core_key(kind)) reconcile_follow_plugs(*fsys, settings, core_key, this);
+}
+
+// The running game's key when it is the system `core_key` names, else empty.
+static std::string running_layout_key(const full_system *fsys, const char *core_key) {
+    if (!core_key || !fsys || !fsys->sys) return {};
+    const char *running = AppSettings::sys_to_core_key(fsys->sys->kind);
+    return running && std::strcmp(running, core_key) == 0 ? fsys->port_layout_key : std::string();
+}
+
+static std::vector<controller_port> running_controller_ports(const full_system *fsys, const char *core_key);
+static int effective_mouse_port(const full_system *fsys, const AppSettings &settings, const char *core_key);
+
+void imgui_emusyne_app::assign_mouse_port(const char *core_key, int port, bool replace) {
+    if (!core_key || !core_key[0]) return;
+    // A game's own (it describes the game's ports); with no game, the system's.
+    if (const std::string key = running_layout_key(fsys, core_key); !key.empty())
+        settings.set_game_mouse_port(fsys->sys->kind, key, port);
+    else
+        settings.set_mouse_port(core_key, port);
+    if (fsys) fsys->set_mouse_gun_port(port);
+    if (!fsys || !fsys->sys) return;
+    // Replacing what is there is the user's choice of a gun for this game: saved with its layout.
+    if (replace && port >= 1)
+        for (const controller_port &candidate : running_controller_ports(fsys, core_key))
+            if (candidate.number == port) {
+                if (candidate.occupant && !light_gun_type(*candidate.occupant) && !candidate.built_in &&
+                    candidate.gun && candidate.parent)
+                    change_port_device(candidate.parent, candidate.port_id, candidate.gun->id.value);
+                break;
+            }
+    // An empty port gets a gun that follows the mouse; the one it leaves goes if nothing else wants it.
+    reconcile_follow_plugs(*fsys, settings, core_key, this);
+}
+
+int imgui_emusyne_app::mouse_port(const char *core_key) const {
+    const int port = effective_mouse_port(fsys, settings, core_key);
+    if (port >= 0) return port;
+    // Not set, with no game: the first light gun plugged in.
+    if (!fsys || !fsys->sys || !core_key) return 0;
+    const char *running = AppSettings::sys_to_core_key(fsys->sys->kind);
+    if (!running || std::strcmp(running, core_key) != 0) return 0;
+    for (int candidate = 1; candidate <= 4; ++candidate)
+        if (fsys->io.lightguns[candidate - 1].vec) return candidate;
+    return 0;
+}
+
+// Each connected pad's port (0: none): its saved one, else the lowest of the system's ports no other pad has, in pad
+// order, so two new pads take two ports. The keyboard and mouse don't count; with every port taken a pad gets none.
+// The running machine's ports when it is the system `core_key` names, else the catalog's.
+static std::vector<int> resolve_pad_ports(const AppSettings &settings, const char *core_key, const full_system *fsys) {
+    const int pads = gp::count();
+    std::vector<int> result(static_cast<size_t>(std::max(pads, 0)), 0);
+    if (!core_key || !core_key[0]) return result;
+    std::vector<int> saved(result.size(), -1);
+    bool taken[5]{};
+    for (int i = 0; i < pads; ++i)
+        if (settings.has_pad_player(core_key, i)) {
+            saved[i] = settings.get_pad_player(core_key, i);
+            if (saved[i] >= 1 && saved[i] <= 4) taken[saved[i]] = true;
+        }
+    std::vector<controller_port> ports;
+    bool resolved_ports = false;
+    for (int i = 0; i < pads; ++i) {
+        if (saved[i] >= 0) {
+            result[i] = saved[i];
+            continue;
+        }
+        if (!resolved_ports) {
+            const char *running = fsys && fsys->sys ? AppSettings::sys_to_core_key(fsys->sys->kind) : nullptr;
+            ports = running && std::strcmp(running, core_key) == 0 && fsys->machine && fsys->machine->devices
+                ? controller_ports(core_key, fsys->machine->devices.get(), fsys->machine->root_device_id)
+                : controller_ports(core_key, nullptr, 0);
+            resolved_ports = true;
+        }
+        for (const controller_port &port : ports) // by number
+            if (port.number >= 1 && port.number <= 4 && !taken[port.number]) {
+                result[i] = port.number;
+                taken[port.number] = true;
+                break;
+            }
+    }
+    return result;
+}
+
+std::vector<int> imgui_emusyne_app::pad_ports(const char *core_key) const {
+    return resolve_pad_ports(settings, core_key, fsys);
+}
+
+int imgui_emusyne_app::pad_port(const char *core_key, int pad_index) const {
+    const std::vector<int> ports = pad_ports(core_key);
+    return pad_index >= 0 && pad_index < static_cast<int>(ports.size()) ? ports[pad_index] : 0;
+}
+
+static std::vector<controller_port> running_controller_ports(const full_system *fsys, const char *core_key) {
+    if (!core_key || !fsys || !fsys->sys || !fsys->machine || !fsys->machine->devices) return {};
+    const char *running = AppSettings::sys_to_core_key(fsys->sys->kind);
+    if (!running || std::strcmp(running, core_key) != 0) return {};
+    return controller_ports(core_key, fsys->machine->devices.get(), fsys->machine->root_device_id);
+}
+
+// The port whose light gun the mouse aims: the game's own setting (none until set), else with no game the system's
+// (unset: the first gun plugged in, -1).
+static int effective_mouse_port(const full_system *fsys, const AppSettings &settings, const char *core_key) {
+    const std::string key = running_layout_key(fsys, core_key);
+    if (key.empty()) return settings.get_mouse_port(core_key);
+    return std::max(settings.get_game_mouse_port(fsys->sys->kind, key), 0);
+}
+
+void reconcile_follow_plugs(full_system &fsys, const AppSettings &settings, const char *core_key,
+                            imgui_emusyne_app *app) {
+    if (!core_key || !fsys.sys || !fsys.machine || !fsys.machine->devices) return;
+    // What the inputs want: a controller on the keyboard's and each connected pad's port, the light gun on the mouse's.
+    bool want_controller[5]{}, want_gun[5]{};
+    if (const int kbd = settings.get_kbd_player(core_key); kbd >= 1 && kbd <= 4) want_controller[kbd] = true;
+    for (const int pad : resolve_pad_ports(settings, core_key, &fsys))
+        if (pad >= 1 && pad <= 4) want_controller[pad] = true;
+    if (const int mouse = effective_mouse_port(&fsys, settings, core_key); mouse >= 1 && mouse <= 4) want_gun[mouse] = true;
+    // A running machine changes with the emulation thread parked and the change recorded; one being set up directly.
+    const auto set_port = [&](device_instance_id parent, const std::string &port_id, std::string_view type) {
+        if (!app) return fsys.set_port_device_type(parent, port_id, type);
+        EmuThread::Guard guard(app->emu_thread);
+        return app->apply_port_device_type(parent, port_id, type);
+    };
+    std::vector<controller_port> ports = running_controller_ports(&fsys, core_key);
+    const auto port_numbered = [&](int number) -> const controller_port * {
+        for (const controller_port &port : ports)
+            if (port.number == number) return &port;
+        return nullptr;
+    };
+    // A plug nothing wants any more goes, if it is still what was plugged. The title's microphone stays.
+    std::vector<full_system::follow_plug> leaving;
+    std::erase_if(fsys.auto_plugged, [&](const auto &entry) {
+        if (entry.second.for_title) return false;
+        const int port = entry.second.port;
+        if (port >= 1 && port <= 4 && (want_controller[port] || want_gun[port])) return false;
+        leaving.push_back(entry.second);
+        return true;
+    });
+    // Each change is logged: a game sees a device it holds go away (a microphone game says its microphone is gone).
+    for (const full_system::follow_plug &plug : leaving) {
+        const controller_port *port = port_numbered(plug.port);
+        if (port && port->occupant && port->occupant->id.value == plug.type && port->parent && !port->built_in &&
+            set_port(port->parent, port->port_id, ""))
+            std::printf("\n[peripherals] port %d: %s taken out, as no input uses the port now\n", plug.port,
+                        plug.type.c_str());
+    }
+    if (!leaving.empty()) ports = running_controller_ports(&fsys, core_key);
+    // Empty ports an input wants get its device.
+    for (int number = 1; number <= 4; ++number) {
+        const controller_port *port = port_numbered(number);
+        if (!port || port->occupant || port->built_in || !port->parent) continue;
+        const device_type_description *type = want_gun[number] ? port->gun : want_controller[number] ? port->standard
+                                                                                                     : nullptr;
+        if (!type) continue;
+        peripheral_profile before, after;
+        fsys.capture_layout(before);
+        if (!set_port(port->parent, port->port_id, type->id.value)) continue;
+        std::printf("\n[peripherals] port %d: %s plugged in for the %s that uses the port\n", number,
+                    std::string(type->id.value).c_str(), want_gun[number] ? "mouse" : "keyboard or pad");
+        if (fsys.capture_layout(after)) fsys.note_auto_plug(before, after, number);
+    }
+    // A title played with a microphone gets its device in a free expansion slot where no microphone is, unless the
+    // user took it out for this game. Never in place of what a slot holds.
+    const char *microphone = title_microphone_type(fsys);
+    if (!microphone) return;
+    std::erase_if(fsys.auto_plugged, [&](const auto &entry) {
+        if (!entry.second.for_title) return false;
+        peripheral_profile now;
+        if (!fsys.capture_layout(now)) return true;
+        for (const peripheral_profile_entry &held : now.entries)
+            if (held.port_path == entry.first) return held.device_type_id != entry.second.type;
+        return true;
+    });
+    if (settings.get_game_microphone_removed(fsys.sys->kind, fsys.port_layout_key)) return;
+    const microphone_slots slots = scan_microphone_slots(*fsys.machine->devices, fsys.machine->root_device_id, microphone);
+    if (slots.microphone || slots.free_port.empty()) return;
+    if (set_port(slots.free_parent, slots.free_port, microphone)) {
+        fsys.auto_plugged[slots.free_path] = {microphone, slots.free_controller, true};
+        std::printf("\n[peripherals] %s: %s plugged in, as the game is played with one\n", slots.free_path.c_str(),
+                    microphone);
+    }
+}
+
+void imgui_emusyne_app::follow_inputs() {
+    static u32 revision = ~0u;
+    static int pads = -1;
+    static const void *machine = nullptr;
+    static std::string key;
+    const void *now = fsys && fsys->machine ? fsys->machine.get() : nullptr;
+    const char *core_key = fsys && fsys->sys ? AppSettings::sys_to_core_key(fsys->sys->kind) : nullptr;
+    if (!now || !core_key) {
+        machine = nullptr;
+        return;
+    }
+    if (revision == settings.input_revision() && pads == gp::count() && machine == now && key == fsys->port_layout_key)
+        return;
+    revision = settings.input_revision();
+    pads = gp::count();
+    machine = now;
+    key = fsys->port_layout_key;
+    reconcile_follow_plugs(*fsys, settings, core_key, this);
+}
+
+void imgui_emusyne_app::assign_input_port(const char *core_key, int pad_index, int port) {
+    if (!core_key || !core_key[0]) return;
+    if (pad_index < 0) settings.set_kbd_player(core_key, port);
+    else settings.set_pad_player(core_key, pad_index, port);
+    if (fsys) reconcile_follow_plugs(*fsys, settings, core_key, this);
 }
 
 bool imgui_emusyne_app::apply_peripheral_profile(const peripheral_profile &profile) {
@@ -1101,6 +1377,8 @@ int xbox_frame_limit_vblanks(AppSettings &settings, const std::string &game_id, 
 // The game image's size as the window last drew it, in the display's own pixels for each of the
 // frame's (the Play window, or the fullscreen view): the Xbox's render scale follows it.
 static float g_play_pixels_per_frame_pixel = 1.0f;
+// The game image's height in its own pixels, as the window last drew it (0: not drawn yet).
+static float g_play_frame_height = 0.0f;
 // The running Xbox game's settings id (full_system::game_settings_id, which reads the disc's path), made again
 // only when the system or its disc title changes.
 [[maybe_unused]] static const std::string &xbox_game_id(full_system *fsys)
@@ -1415,7 +1693,7 @@ xbox_perf_rates xbox_perf_between(const XBOX::core &xbox, const xbox_perf_counts
                      : -1.0;
     if (now.frames > last.frames) {
         const double frames = static_cast<double>(now.frames - last.frames);
-        r.sim_speed = frames * static_cast<double>(XBOX::core::frame_cycles) / static_cast<double>(XBOX::core::timing_hz) / seconds * 100.0;
+        r.sim_speed = frames * static_cast<double>(xbox.frame_cycles) / static_cast<double>(XBOX::core::timing_hz) / seconds * 100.0;
         const double run = static_cast<double>(now.run - last.run) / 1e6;
         const double waited = static_cast<double>(now.wait - last.wait) / 1e6;
         const double tick_ms = xbox.dynamic.host.counter_hz ? 1e3 / static_cast<double>(xbox.dynamic.host.counter_hz) : 0.0;
@@ -1525,7 +1803,7 @@ void imgui_emusyne_app::update_perf_line_others()
     // An emulated frame's length in real time. Speed: emulated time per real second, at a fixed clock;
     // under dynamic timing board time is the host's (always 100%), so what varies is the CPU's rate
     // against its 733 MHz (halts credited, as a real CPU spends them).
-    const double frame_ms = static_cast<double>(XBOX::core::frame_cycles) * 1e3 /
+    const double frame_ms = static_cast<double>(xbox.frame_cycles) * 1e3 /
                             static_cast<double>(XBOX::core::timing_hz);
     const bool dynamic = xbox.dynamic.enabled;
     const double speed = dynamic ? fsys->actual_guest_mhz / 7.33 : fsys->actual_fps * frame_ms / 10.0;
@@ -2212,13 +2490,22 @@ void imgui_emusyne_app::follow_xbox_render_scale()
     const bool quality = chosen == XBOX::render_scale_auto_quality;
     const u32 fits = quality ? XBOX::scale_step_fitting(g_play_pixels_per_frame_pixel)
                              : XBOX::scale_sixth_fitting(g_play_pixels_per_frame_pixel);
-    // Auto reads the GPU's own time on the renders.
-    xbox_host_renderer->time_gpu.store(!fixed, std::memory_order_relaxed);
+    // On Linux Auto follows the window's size only: stepping with the GPU's load (xbox_auto_scale) misbehaved there.
+#if defined(__linux__)
+    constexpr bool auto_follows_load = false;
+#else
+    constexpr bool auto_follows_load = true;
+#endif
+    xbox_host_renderer->time_gpu.store(!fixed && auto_follows_load, std::memory_order_relaxed);
     static i32 auto_mode = -1;  // the Auto that follow last ran: another one starts over
     if (fixed) {
         xbox_auto_scale.reset();
         auto_mode = -1;
         g_xbox_render_scale_shown = fixed;
+    } else if (!auto_follows_load) {
+        xbox_auto_scale.reset();
+        auto_mode = chosen;
+        g_xbox_render_scale_shown = fits;
     } else {
         if (auto_mode != chosen) xbox_auto_scale.reset();
         auto_mode = chosen;
@@ -2241,6 +2528,57 @@ void imgui_emusyne_app::follow_xbox_render_scale()
         counts.starts = xbox.gpu.scanout_starts;
         counts.overlay = xbox.gpu.pvideo.frames_shown;
         g_xbox_render_scale_shown = xbox_auto_scale.follow(counts, fits, frame_limit);
+    }
+    // Auto stepping with the GPU's load changes scale as the game plays: its targets come from kept, pooled memory.
+    xbox_host_renderer->pool_targets.store(!fixed && auto_follows_load, std::memory_order_relaxed);
+    // A scale change remakes every target at the new size, and the game waits for it. When a second one Auto made in
+    // this game takes over 100 ms, Auto is turned off for the game: its scale stays at the fixed step at or below
+    // Auto's. A change with the window's size (fits) is not Auto's.
+    {
+        static std::string game;
+        static u32 stalls = 0;
+        static u64 seen = 0;
+        static u32 fits_seen = 0;
+        const std::string &id = xbox_game_id(fsys);
+        const u64 changes = jsm::render_census.scale_changes.load(std::memory_order_acquire);
+        if (id != game) {
+            game = id;
+            stalls = 0;
+            seen = changes;
+            fits_seen = fits;
+        }
+        if (changes != seen) {
+            seen = changes;
+            const bool resized = fits != fits_seen;
+            fits_seen = fits;
+            const f64 ms = static_cast<f64>(jsm::render_census.scale_change_ns.load(std::memory_order_relaxed)) / 1e6;
+            // EMUSYNE_SCALE_STALL_MS (testing): the stall that counts, 100 ms otherwise.
+            static const f64 limit_ms = [] { const char *v = test_env("EMUSYNE_SCALE_STALL_MS"); return v ? std::atof(v) : 100.0; }();
+            if (!fixed && auto_follows_load && !id.empty() && !resized && ms > limit_ms && ++stalls == 2) {
+                // The fixed step at or below Auto's; on a built-in (integrated) GPU the step at or over 720 lines
+                // (1.5x for a 480-line game).
+                u32 most = g_xbox_render_scale_shown;
+                if (device && device->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU && g_play_frame_height >= 1.0f)
+                    most = XBOX::scale_step_covering(std::max<u32>(6, static_cast<u32>(
+                        std::ceil(720.0f * 6.0f / g_play_frame_height - 0.01f))));
+                i32 option = 1;
+                u32 sixths = 6;
+                for (const i32 value : {1, 109, 110, 2, 3, 4, 5, 6, 7, 8}) {
+                    const u32 step = XBOX::render_scale_option_sixths(value);
+                    if (step <= most && step >= sixths) {
+                        sixths = step;
+                        option = value;
+                    }
+                }
+                set_xbox_render_scale_setting(settings, id, option);
+                g_xbox_render_scale_shown = sixths;
+                char scale[16];
+                std::snprintf(scale, sizeof scale, "%.3gx", sixths / 6.0);
+                std::fprintf(stderr, "[xbox] render scale Auto turned off for this game: a scale change stalled it %.0f ms "
+                             "(the second over 100 ms); fixed at %s\n", ms, scale);
+                console.notify(std::string("Auto resolution caused stutter: turned off, now ") + scale);
+            }
+        }
     }
     const u32 samples = u32(std::clamp(mode_option_value(settings, jsm::systems::XBOX, "ssaa"), 1, 4));
     const u32 wanted = std::min(NVxx_renderer::scale_most, g_xbox_render_scale_shown * samples);
@@ -3956,9 +4294,10 @@ void imgui_emusyne_app::emu_thread_produce()
         const u64 consumed = mt_cons.load(std::memory_order_acquire);
         if (produced == consumed) {
             // The PC handoff slot is free.
-        } else if ((pc_mt || xbox_mt || x360_mt) && real_time() &&
+        } else if ((pc_mt || xbox_mt || x360_mt) && (real_time() || (!benchmark_mode && mt_ff.load(std::memory_order_relaxed))) &&
                    (!benchmark_mode || (xbox_mt && !bench_spec.render_off))) {
-            // An uncapped Xbox benchmark measures real time as it is played: likewise.
+            // An uncapped Xbox benchmark measures real time as it is played: likewise. Fast forward too: waiting
+            // for each present would hold it to the display's refresh rate.
             skip_output = true;
         } else {
             // A single outstanding token keeps the worker at a frame boundary until the GUI has consumed
@@ -5207,9 +5546,11 @@ struct player_binding_cache {
     std::vector<button_entry> buttons; // by the control's place in the interface's controls
     struct axis_entry {
         bool is_trig{};
-        Binding pos_key, neg_key; // the player's keys for the axis's ends (the full GUI's)
+        Binding key[2];           // keys that push it to its low ([0]) and high ([1]) ends (input_layers::resolve_axis)
+        Binding pad[2];           // device inputs that push it to its ends
         Binding trigger_key;      // a trigger's key, through the layers
-        Binding pad;              // the pad axis it follows, or a trigger's pad button; none: the auto-map
+        Binding trigger_pad;      // a trigger's pad button or other device input, through the layers: pulls it all the way
+        Binding proportional;     // the device axis it follows; none: the auto-map
         bool auto_map{};          // the pad's own stick or trigger drives it with no binding
         int auto_axis{-1};
     };
@@ -5257,13 +5598,18 @@ static void build_binding_cache(player_binding_cache &cache, AppSettings &settin
             for (const resolved_device_control &c : interface->controls)
                 if (c.description && c.description->kind == HCK_analog_axis && c.object == &aa) { control = c.description; break; }
         const JKEYS semantic = control ? jkey_for_hid_semantic(control->semantic_id.value) : JK_NONE;
-        entry.pos_key = settings.get_input_axis(core_key, player, (int)aa.id, true, false);
-        entry.neg_key = settings.get_input_axis(core_key, player, (int)aa.id, false, false);
-        // The player's pad axis for it (the full GUI's) comes first.
-        const Binding axis_pad = settings.get_input_axis(core_key, player, (int)aa.id, true, /*pad=*/true);
-        if (axis_pad.source == BindingSource::GamepadAxis) entry.pad = axis_pad;
+        // Its keys, device inputs and proportional axis: the player's (the full GUI's) come first, then the
+        // controller type's.
+        const input_layers::resolved_axis ra = input_layers::resolve_axis(
+            settings, core_key, player, static_cast<int>(aa.id), device_type,
+            control ? control->id.value : std::string_view{});
+        for (int end = 0; end < 2; ++end) {
+            entry.key[end] = ra.key[end];
+            entry.pad[end] = ra.pad[end];
+        }
+        entry.proportional = ra.proportional;
         // The auto-map follows a pad's own sticks and triggers, by name; another device's axes (a Steel
-        // Battalion controller's aiming lever and sight stick) take only the pad axes bound to them.
+        // Battalion controller's aiming lever and sight stick) take only the axes bound to them.
         entry.auto_map = !control || control->semantic_id.value.starts_with("controller.");
         entry.auto_axis = gp_auto_axis(aa.name);
         if (control && input_layers::mappable(*control)) {
@@ -5272,9 +5618,11 @@ static void build_binding_cache(player_binding_cache &cache, AppSettings &settin
             const input_layers::resolved r = input_layers::resolve(settings, core_key, system, player, device_type, *control);
             entry.trigger_key = r.key;
             // A pad binding through the layers, or a swap's, is the trigger's whole binding: its own axis, which
-            // another place may now take, no longer pulls it.
-            if (entry.pad.is_none() && (r.pad_from != input_layers::source::built_in || r.pad_swapped)) {
-                entry.pad = r.pad;
+            // another place may now take, no longer pulls it. An axis follows in proportion; a button pulls it
+            // all the way.
+            if (entry.proportional.is_none() && (r.pad_from != input_layers::source::built_in || r.pad_swapped)) {
+                if (r.pad.is_axis()) entry.proportional = r.pad;
+                else entry.trigger_pad = r.pad;
                 entry.auto_map = false;
             }
         } else if (entry.is_trig && semantic != JK_NONE) {
@@ -5287,11 +5635,111 @@ static void build_binding_cache(player_binding_cache &cache, AppSettings &settin
     }
 }
 
+// A device binding held: a gamepad's on the port's pad `padix` unless it names its device, a raw joystick's on the
+// device it names. Back and Start wait out the menu chord.
+static bool device_binding_held(const Binding &b, int padix) {
+    if (b.is_none()) return false;
+    if (b.source == BindingSource::GamepadButton) return gp::button_for_game(b.pad_index(padix), b.gamepad_btn);
+    return (b.named() || padix >= 0) && b.is_held(padix);
+}
+
+// A button's binding held: its key while the keyboard drives the player, its pad button or trigger while pad `padix`
+// does, and a device input that names its device whenever host input reaches the machine (`devices`).
+static bool button_binding_held(const player_binding_cache::button_entry &entry, bool kbd, int padix, bool devices) {
+    if (kbd && !entry.key.is_none() && entry.key.is_held()) return true;
+    if (devices && device_binding_held(entry.pad, padix)) return true;
+    return padix >= 0 && entry.trigger_axis >= 0 && gp::axis_idx(padix, entry.trigger_axis) >= 0.20f;
+}
+
+// Each port's light gun buttons through that port's keyboard and pad bindings (the controller's layers: its d-pad
+// and Start are a pad's), by port - 1: set by update_input and OR'd with the mouse and on-screen buttons by
+// update_display_pointer_devices.
+struct gun_bound_state {
+    bool up, down, left, right, trigger, start, b, reload;
+};
+static gun_bound_state g_gun_bound[4]{};
+
+// A light gun's bindings, one entry per control of its interface's description (a gun's interface resolves no
+// control objects), made again when the settings, the system or the gun change. By port - 1.
+struct gun_binding_cache_entry {
+    bool built{};
+    const device_interface_instance *interface{};
+    const device_interface_description *description{};
+    u32 revision{};
+    const char *core{};
+    jsm::systems system{};
+    std::vector<player_binding_cache::button_entry> buttons;
+};
+static gun_binding_cache_entry gun_binding_cache[4];
+
+static void update_gun_bindings(full_system *fsys, AppSettings &settings, const char *core_key, jsm::systems system,
+                                int kbd_player, const int *pad_for_player, bool camera_has_input) {
+    for (gun_bound_state &bound : g_gun_bound) bound = {};
+    if (!fsys->machine || !fsys->machine->devices) return;
+    const emulation_session &session = *fsys->machine->devices;
+    for (int player = 1; player <= 4; ++player) {
+        if (!fsys->io.lightguns[player - 1].vec) continue;
+        physical_io_device &pio = fsys->io.lightguns[player - 1].get();
+        if (!pio.connected || !pio.enabled) continue;
+        const device_interface_instance *interface = session.find_interface(HID_LIGHTGUN, &pio);
+        if (!interface || !interface->description) continue;
+        const device_interface_description &description = *interface->description;
+        gun_binding_cache_entry &cache = gun_binding_cache[player - 1];
+        if (!cache.built || cache.interface != interface || cache.description != &description ||
+            cache.revision != settings.input_revision() || cache.core != core_key || cache.system != system) {
+            cache = {};
+            cache.built = true;
+            cache.interface = interface;
+            cache.description = &description;
+            cache.revision = settings.input_revision();
+            cache.core = core_key;
+            cache.system = system;
+            const device_instance *owner = session.find_device(interface->owner_id);
+            const std::string_view device_type = owner && owner->type ? owner->type->id.value : std::string_view{};
+            // The mapping pages open on the gun for its port, unless a controller has that port too.
+            const full_system::pio_ref *controllers[4] = {&fsys->io.controller1, &fsys->io.controller2,
+                                                          &fsys->io.controller3, &fsys->io.controller4};
+            if (!controllers[player - 1]->vec) settings.set_port_type(core_key, player, device_type);
+            cache.buttons.resize(description.controls.size());
+            for (size_t c = 0; c < description.controls.size(); ++c) {
+                const hid_control_description &control = description.controls[c];
+                if (control.kind == HCK_analog_axis) continue;
+                const input_layers::resolved r =
+                    input_layers::resolve(settings, core_key, system, player, device_type, control);
+                player_binding_cache::button_entry &entry = cache.buttons[c];
+                entry.button = true;
+                entry.semantic = jkey_for_hid_semantic(control.semantic_id.value);
+                entry.key = r.key;
+                entry.pad = r.pad;
+                entry.trigger_axis = r.trigger_axis;
+            }
+        }
+        if (camera_has_input) continue;
+        const bool kbd = kbd_player == player;
+        const int padix = pad_for_player[player];
+        gun_bound_state &bound = g_gun_bound[player - 1];
+        for (size_t c = 0; c < description.controls.size(); ++c) {
+            const player_binding_cache::button_entry &entry = cache.buttons[c];
+            if (!entry.button || !button_binding_held(entry, kbd, padix, true)) continue;
+            const std::string_view semantic = description.controls[c].semantic_id.value;
+            if (semantic == "lightgun.up") bound.up = true;
+            else if (semantic == "lightgun.down") bound.down = true;
+            else if (semantic == "lightgun.left") bound.left = true;
+            else if (semantic == "lightgun.right") bound.right = true;
+            else if (semantic == "lightgun.trigger") bound.trigger = true;
+            else if (semantic == "lightgun.start") bound.start = true;
+            else if (semantic == "lightgun.b") bound.b = true;
+            else if (semantic == "lightgun.reload") bound.reload = true;
+        }
+    }
+}
+
 static bool update_input(full_system *fsys, AppSettings &settings, const char *core_key, u32 *hotkeys, ImGuiIO &io,
-    bool fullscreen = false, bool virtual_inputs = true) {
+    bool fullscreen = false, bool virtual_inputs = true, bool menu_holds_input = false) {
     bool reset_requested = false;
-    // A free camera with focus takes the host keyboard and pads: the machine sees them released.
-    const bool camera_has_input = fps_camera::owns_input();
+    // A free camera with focus takes the host keyboard and pads, and so does a menu open over a game that keeps
+    // running online (menu_over_running_game): the machine sees them released.
+    const bool input_withheld = fps_camera::owns_input() || menu_holds_input;
     // Virtual keys are always a valid emulated-keyboard source. Physical
     // host keys only join them while keyboard capture is enabled.
     if (fsys->io.keyboard.vec) {
@@ -5308,7 +5756,7 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
                 g_capture_swallow_key = ImGuiKey_None;
             for (u32 i = 0; i < kbd->num_keys; i++) {
                 int sc = (kbd->key_defs[i] != JK_NONE) ? jk_to_sdl_scancode(kbd->key_defs[i]) : 0;
-                u32 physical = !camera_has_input && g_keyboard_captured && sc && sdl_kb[sc];
+                u32 physical = !input_withheld && g_keyboard_captured && sc && sdl_kb[sc];
                 if (physical && g_capture_swallow_key != ImGuiKey_None &&
                     jk_to_imgui(kbd->key_defs[i]) == g_capture_swallow_key) physical = 0;
                 kbd->physical_key_states[i] = physical;
@@ -5373,20 +5821,30 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
         int pads{-1};
         int kbd_player{};
         int pad_for_player[5]{};
+        int mouse_port{-1};
+        std::string layout_key;
     } assignment;
-    if (assignment.revision != settings.input_revision() || assignment.core != core_key || assignment.pads != gp::count()) {
+    if (assignment.revision != settings.input_revision() || assignment.core != core_key || assignment.pads != gp::count() ||
+        assignment.layout_key != fsys->port_layout_key) {
+        assignment.layout_key = fsys->port_layout_key;
         assignment.revision = settings.input_revision();
         assignment.core = core_key;
         assignment.pads = gp::count();
         assignment.kbd_player = settings.get_kbd_player(core_key); // 1..4, or 0 = none
+        // 1..4, 0 none, -1 the first gun: the game's own, else (no game) the system's.
+        assignment.mouse_port = effective_mouse_port(fsys, settings, core_key);
         for (int &pad : assignment.pad_for_player) pad = -1;
-        for (int i = gp::count() - 1; i >= 0; i--) {
-            int pl = settings.get_pad_player(core_key, i);
+        const std::vector<int> pad_ports = resolve_pad_ports(settings, core_key, fsys);
+        for (int i = static_cast<int>(pad_ports.size()) - 1; i >= 0; i--) {
+            const int pl = pad_ports[i];
             if (pl >= 1 && pl <= 4) assignment.pad_for_player[pl] = i; // reverse loop -> lowest index wins
         }
     }
     const int kbd_player = assignment.kbd_player;
     const int *pad_for_player = assignment.pad_for_player;
+    // The mouse aims the light gun on its port.
+    if (fsys->mouse_gun_port != assignment.mouse_port) fsys->set_mouse_gun_port(assignment.mouse_port);
+    update_gun_bindings(fsys, settings, core_key, sys_kind, kbd_player, pad_for_player, input_withheld);
 
     for (int pnum = 0; pnum < 4; pnum++) {
         auto* cptr = controllers[pnum];
@@ -5394,8 +5852,8 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
         auto &pio = cptr->get();
         if (!pio.connected || !pio.enabled) continue;
         JSM_CONTROLLER *ctr = &pio.controller;
-        const int padix = camera_has_input ? -1 : pad_for_player[pnum + 1]; // host gamepad driving this player, or -1
-        const bool kbd_this = !camera_has_input && kbd_player == pnum + 1;
+        const int padix = input_withheld ? -1 : pad_for_player[pnum + 1]; // host gamepad driving this player, or -1
+        const bool kbd_this = !input_withheld && kbd_player == pnum + 1;
 
         // Force feedback: when the core posts a new rumble command (e.g. the DC Puru Puru Pack), fire it
         // on the host pad assigned to this player. A command with no duration (the Xbox's motors) holds
@@ -5458,15 +5916,7 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
                 const player_binding_cache::button_entry &entry = cache.buttons[c];
                 if (!entry.button || !control.object) continue;
                 auto *button = static_cast<HID_digital_button *>(control.object);
-                if (kbd_this && !entry.key.is_none() && entry.key.is_held()) button->physical_state = 1;
-                if (padix >= 0) {
-                    if (!entry.pad.is_none() && (entry.pad.source == BindingSource::GamepadButton
-                                                     ? gp::button_for_game(padix, entry.pad.gamepad_btn)
-                                                     : entry.pad.is_held(padix)))
-                        button->physical_state = 1;
-                    if (entry.trigger_axis >= 0 && gp::axis_idx(padix, entry.trigger_axis) >= 0.20f)
-                        button->physical_state = 1;
-                }
+                if (button_binding_held(entry, kbd_this, padix, !input_withheld)) button->physical_state = 1;
                 if (entry.semantic == DBCID_co_up) {
                     button->physical_state |= sd_up;
                     dpad_up = button;
@@ -5489,11 +5939,11 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
             if (dpad_left && dpad_right && dpad_left->state && dpad_right->state)
                 dpad_left->state = dpad_right->state = 0;
         }
-        // Analog axes: 16-bit value (get_condition uses the high byte). Sticks rest centred (0x8000),
-        // triggers rest at 0; high end 0xFFFF, low end 0x0000. Sources, in increasing priority:
-        // 1) keyboard +/- bindings (digital -> full deflection)
-        // 2) real gamepad axis (proportional) -- explicit pad binding, else the SDL standard auto-map
-        // for P1. Merged by MAX DEFLECTION so whichever of kbd/pad is pushed further from rest wins.
+        // Analog axes, each from its min to its max (a stick's 16-bit value: get_condition uses the high byte).
+        // Sticks rest centred (0x8000), triggers and pedals at their low end. Sources, in increasing priority:
+        // 1) keys and device inputs bound to its ends (digital -> full deflection)
+        // 2) a device axis (proportional) -- a bound gamepad or joystick axis, else the SDL standard auto-map
+        // for the port's pad. Merged by MAX DEFLECTION so whichever is pushed further from rest wins.
         // 3) virtual controller (drag pad / thermometer trigger / "D-pad keys -> stick") -- final override.
         // Dead-zone elimination (per game): a pad stick's push past its rest band lands outside the
         // game's own dead zone, radially with the stick's other axis, so the smallest push moves (Thief:
@@ -5501,7 +5951,7 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
         const float skip_dead_zone[2] = {
             settings.get_game_input_dead_zone(core_key, game_input_id.c_str(), pnum + 1, false) / 100.0f,
             settings.get_game_input_dead_zone(core_key, game_input_id.c_str(), pnum + 1, true) / 100.0f};
-        const auto eliminate_dead_zone = [&](float v, int axis) {
+        const auto eliminate_dead_zone = [&](float v, int pad, int axis) {
             const int other = axis == SDL_GAMEPAD_AXIS_LEFTX ? SDL_GAMEPAD_AXIS_LEFTY
                             : axis == SDL_GAMEPAD_AXIS_LEFTY ? SDL_GAMEPAD_AXIS_LEFTX
                             : axis == SDL_GAMEPAD_AXIS_RIGHTX ? SDL_GAMEPAD_AXIS_RIGHTY
@@ -5509,13 +5959,15 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
             if (other < 0) return v;
             const float skip = skip_dead_zone[axis == SDL_GAMEPAD_AXIS_RIGHTX || axis == SDL_GAMEPAD_AXIS_RIGHTY];
             if (skip <= 0.0f) return v;
-            const float w = gp::axis_idx(padix, other), length = std::sqrt(v * v + w * w);
+            const float w = gp::axis_idx(pad, other), length = std::sqrt(v * v + w * w);
             const float reach = AppSettings::dead_zone_reach(length, skip);
             return reach > 0.0f ? v * reach / length : 0.0f;
         };
         const float skip_trigger_dead_zone[2] = {
             settings.get_game_input_trigger_dead_zone(core_key, game_input_id.c_str(), pnum + 1, false) / 100.0f,
             settings.get_game_input_trigger_dead_zone(core_key, game_input_id.c_str(), pnum + 1, true) / 100.0f};
+        // Named devices reach the machine unless the free camera has the host's input.
+        const bool devices_on = !input_withheld;
         for (size_t axis_place = 0; axis_place < ctr->analog_axes.size(); ++axis_place) {
             auto &aa = ctr->analog_axes[axis_place];
             if (!aa.enabled) {
@@ -5526,37 +5978,58 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
             }
             const player_binding_cache::axis_entry &entry = cache.axes[axis_place];
             const bool is_trig = entry.is_trig;
-            // An axis that rests at its low end (a trigger, a pedal): a pad axis presses it from there.
+            // An axis that rests at its low end (a trigger, a pedal): a device axis presses it from there.
             const bool one_sided = is_trig || aa.neutral == aa.min;
-            const u32 rest = aa.neutral;
+            const u32 rest = aa.neutral, low = aa.min, high = aa.max ? aa.max : 0xFFFFu;
+            const float span = static_cast<float>(high - low);
             u32 value = rest;
-            if (kbd_this) {
-                bool ph = !entry.pos_key.is_none() && entry.pos_key.is_held();
-                bool nh = !entry.neg_key.is_none() && entry.neg_key.is_held();
-                if (ph != nh) value = ph ? 0xFFFFu : 0x0000u;
-                if (is_trig && !entry.trigger_key.is_none() && entry.trigger_key.is_held()) value = 0xffff;
+            // Digital: keys while the keyboard drives the port, device inputs while their pad or device does.
+            bool held[2]{};
+            for (int end = 0; end < 2; ++end) {
+                held[end] = (kbd_this && !entry.key[end].is_none() && entry.key[end].is_held()) ||
+                            (devices_on && device_binding_held(entry.pad[end], padix));
             }
-            // real gamepad axis (proportional), from the pad assigned to this player
-            int gpax = -1; bool gpinv = false;
-            if (entry.pad.source == BindingSource::GamepadAxis) { gpax = entry.pad.gamepad_axis; gpinv = !entry.pad.axis_positive; }
-            else if (padix >= 0 && entry.auto_map) gpax = entry.auto_axis;
+            if (held[0] != held[1]) value = held[1] ? high : low;
+            if (kbd_this && is_trig && !entry.trigger_key.is_none() && entry.trigger_key.is_held()) value = high;
             // A trigger bound to a pad's button is pulled all the way while the button is held.
-            if (padix >= 0 && one_sided && entry.pad.source != BindingSource::GamepadAxis && !entry.pad.is_none() &&
-                (entry.pad.source == BindingSource::GamepadButton ? gp::button_for_game(padix, entry.pad.gamepad_btn)
-                                                                  : entry.pad.is_held(padix)))
-                value = 0xffff;
-            if (gpax >= 0 && padix >= 0) {
-                float v = gp::axis_idx(padix, gpax);
-                if (!one_sided) v = eliminate_dead_zone(v, gpax);
-                if (gpinv) v = -v;
+            if (devices_on && one_sided && device_binding_held(entry.trigger_pad, padix)) value = high;
+            // A device axis (proportional): a bound one, from its own device or the port's pad, else the port pad's
+            // own stick or trigger. A gamepad's sticks take the dead-zone elimination.
+            float v = 0.0f;
+            bool moved = false, inverted = false, full = false;
+            int stick_pad = -1, stick_axis = -1;
+            if (devices_on && entry.proportional.is_axis()) {
+                const Binding &b = entry.proportional;
+                const bool reachable = b.source == BindingSource::GamepadAxis ? b.pad_index(padix) >= 0 : b.device_index() >= 0;
+                if (reachable) {
+                    v = b.axis_value(padix);
+                    moved = true;
+                    inverted = !b.axis_positive;
+                    full = b.axis_full;
+                    if (b.source == BindingSource::GamepadAxis) {
+                        stick_pad = b.pad_index(padix);
+                        stick_axis = b.gamepad_axis;
+                    }
+                }
+            } else if (padix >= 0 && entry.auto_map && entry.auto_axis >= 0) {
+                v = gp::axis_idx(padix, entry.auto_axis);
+                moved = true;
+                stick_pad = padix;
+                stick_axis = entry.auto_axis;
+            }
+            if (moved) {
+                if (!one_sided && stick_pad >= 0) v = eliminate_dead_zone(v, stick_pad, stick_axis);
+                if (inverted) v = -v;
                 u32 gval;
                 if (one_sided) {
+                    // An axis that rests at one end (a pedal) presses it over its whole travel.
+                    if (full) v = (v + 1.0f) * 0.5f;
                     v = v < 0 ? 0 : v > 1 ? 1 : v;
                     const float skip = is_trig ? skip_trigger_dead_zone[strstr(aa.name, "right") != nullptr] : 0.0f;
                     if (skip > 0.0f) v = AppSettings::dead_zone_reach(v, skip);
-                    gval = static_cast<u32>(v * 0xFFFF);
+                    gval = low + static_cast<u32>(v * span);
                 }
-                else         { v = v < -1 ? -1 : v > 1 ? 1 : v; gval = static_cast<u32>((v * 0.5f + 0.5f) * 0xFFFF); }
+                else { v = v < -1 ? -1 : v > 1 ? 1 : v; gval = low + static_cast<u32>((v * 0.5f + 0.5f) * span); }
                 if (abs(static_cast<int>(gval) - static_cast<int>(rest)) >
                     abs(static_cast<int>(value) - static_cast<int>(rest)))
                     value = gval;
@@ -5591,11 +6064,11 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
 
                 if (db.kind == DBK_SWITCH) {
                     // Toggle on rising edge only
-                    if ((!camera_has_input && hk.was_pressed()) || gui)
+                    if ((!input_withheld && hk.was_pressed()) || gui)
                         db.state ^= 1u;
                 } else {
                     // Momentary: high while hotkey held, or for one frame on GUI click
-                    db.physical_state = !camera_has_input && hk.is_held() ? 1u : 0u;
+                    db.physical_state = !input_withheld && hk.is_held() ? 1u : 0u;
                     db.virtual_state = gui ? 1u : 0u;
                     db.resolve_input();
                 }
@@ -5816,62 +6289,157 @@ static void hide_cursor()
 
 // SDL's cursor is global and nothing else in the app ever sets it, so a crosshair left in place outlives the
 // light gun: unplug the gun (or just move off the game) and the pointer stays a crosshair everywhere, for the
-// rest of the session. Only touch SDL on a transition, so ImGui keeps managing the cursor the rest of the time.
+// rest of the session. The crosshair is put back while wanted (ImGui's backend sets its own cursor when ImGui asks
+// for another shape, as over a window's edge); the default goes back once, when no longer wanted.
 static void want_gun_cursor(bool want)
 {
     static bool active = false;
-    if (want == active) return;
-    if (want) {
-        SDL_Cursor* gc = get_gun_cursor();
-        if (!gc) return; // no hardware cursor: caller falls back to the drawn overlay
-        SDL_SetCursor(gc);
-    } else {
+    SDL_Cursor *gc = want ? get_gun_cursor() : nullptr;
+    if (gc) { // no hardware cursor: the caller falls back to the drawn overlay
+        if (SDL_GetCursor() != gc) SDL_SetCursor(gc);
+        active = true;
+    } else if (active) {
         SDL_SetCursor(SDL_GetDefaultCursor());
+        active = false;
     }
-    active = want;
 }
 
-// A light-gun button's effective binding: the user's custom binding, or a default mouse button when unset
-// (trigger->left, Start->right, Reload->middle). def_mouse < 0 means "no default" (unbound = off).
-static Binding lg_effective_binding(AppSettings& s, const char* action, int def_mouse) {
-    Binding b = s.get_hotkey(action);
-    if (b.is_none() && def_mouse >= 0) b = Binding::make_mouse_button(def_mouse);
-    return b;
-}
-static bool lg_button_held(AppSettings& s, const char* action, int def_mouse) {
-    Binding b = lg_effective_binding(s, action, def_mouse);
-    return !b.is_none() && b.is_held();
+static bool lightgun_connected(const full_system *fsys)
+{
+    return fsys && fsys->io.lightgun.vec && fsys->io.lightgun.get().connected;
 }
 
+// The mouse aims a connected light gun at the game's picture: set by update_display_pointer_devices each frame.
+static bool g_gun_over_picture = false;
+
+// A light-gun button held (its binding, or its default mouse button: lightgun_buttons). While the mouse is a
+// finger (touch), mouse-button bindings stand down: the finger is the trigger.
+// The mouse is over an on-screen controller (a virtual controller or gun buttons, the Steel Battalion panel):
+// its clicks are that window's buttons, not the gun's. Anywhere else off the picture a click is a shot off the
+// screen, a reload.
+static bool mouse_over_virtual_input()
+{
+    const ImGuiWindow *hovered = ImGui::GetCurrentContext()->HoveredWindow;
+    if (!hovered || !hovered->RootWindow || !hovered->RootWindow->Name) return false;
+    const std::string_view name(hovered->RootWindow->Name);
+    return name.find("##catalog_") != std::string_view::npos || name.find("##steel_battalion_panel") != std::string_view::npos;
+}
+
+// mouse_ok false (a finger, or the mouse over an on-screen controller): mouse-button bindings stand down.
+static bool lg_button_held(AppSettings &s, const char *action, bool mouse_ok)
+{
+    const Binding b = s.get_lightgun_binding(action);
+    return !b.is_none() && !(!mouse_ok && b.source == BindingSource::MouseButton) && b.is_held();
+}
+
+// The pointer over the game's picture feeds the touch screen, the light gun and the mouse. Called just after the
+// picture's item in the picture's window. live false (a console menu over the game): nothing aims or is held.
 static void update_display_pointer_devices(full_system *fsys, AppSettings &settings,
-    const display_pointer_position &pointer, bool hovered, bool button_down, bool handle_touch) {
+    const display_pointer_position &pointer, bool hovered, bool button_down, bool handle_touch, bool live = true) {
+    if (!live) { hovered = false; button_down = false; }
     if (handle_touch) fsys->update_touch(pointer.x, pointer.y, button_down);
 
+    // A mouse button pressed while a menu was over the game stays the menu's until released: closing the menu
+    // with a click shoots nothing.
+    static bool mouse_from_menu = false;
+    const bool mouse_down = ImGui::IsMouseDown(ImGuiMouseButton_Left) || ImGui::IsMouseDown(ImGuiMouseButton_Right) ||
+                            ImGui::IsMouseDown(ImGuiMouseButton_Middle);
+    if (!live) mouse_from_menu = mouse_down;
+    else if (!mouse_down) mouse_from_menu = false;
+
+    // Guns the mouse doesn't aim (on other ports): their keyboard and pad bindings and their own on-screen buttons.
+    // They keep their aim; a reload is a shot off the screen.
+    const physical_io_device *mouse_gun = lightgun_connected(fsys) ? fsys->io.lightgun.vec : nullptr;
+    for (int port = 1; port <= 4; ++port) {
+        full_system::pio_ref &ref = fsys->io.lightguns[port - 1];
+        if (!ref.vec || ref.vec == mouse_gun || !ref.get().connected) continue;
+        JSM_LIGHTGUN &other = ref.get().lightgun;
+        const auto &own = fsys->gun_virtual[port - 1];
+        const gun_bound_state &keys = g_gun_bound[port - 1];
+        const bool reload = live && (own.reload || keys.reload);
+        if (reload) other.aim.onscreen = 0;
+        other.aim.trigger = reload || (live && (own.trigger || keys.trigger));
+        other.aim.start = live && (own.start || keys.start);
+        other.aim.b = live && (own.b || keys.b);
+        other.aim.up = live && (own.up || keys.up);
+        other.aim.down = live && (own.down || keys.down);
+        other.aim.left = live && (own.left || keys.left);
+        other.aim.right = live && (own.right || keys.right);
+    }
+
     bool gun_hovered = false;
-    if (fsys->io.lightgun.vec && fsys->io.lightgun.get().connected) {
-        const bool reload = lg_button_held(settings, "lg_reload", 2) || fsys->gun_virtual.reload;
-        const bool trigger = lg_button_held(settings, "lg_trigger", 0) || fsys->gun_virtual.trigger || reload;
-        const bool start = lg_button_held(settings, "lg_start", 1) || fsys->gun_virtual.start;
-        const bool b = lg_button_held(settings, "lg_b", -1) || fsys->gun_virtual.b;
-        const i32 x = hovered && pointer.inside && !reload ? pointer.x : -1;
-        const i32 y = hovered && pointer.inside && !reload ? pointer.y : -1;
-        fsys->update_lightgun(x, y, trigger, start, b);
-        JSM_LIGHTGUN &gun = fsys->io.lightgun.get().lightgun;
-        gun.aim.up = fsys->gun_virtual.up;
-        gun.aim.down = fsys->gun_virtual.down;
-        gun.aim.left = fsys->gun_virtual.left;
-        gun.aim.right = fsys->gun_virtual.right;
+    if (mouse_gun) {
+        const int gun_port = std::max(fsys->lightgun_port(mouse_gun), 1);
+        // A finger on the picture aims there and holds the trigger until lifted; one elsewhere in the picture's
+        // window, or over no window, is a shot off the screen (a reload). One on another window is that window's.
+        const ImGuiIO &io = ImGui::GetIO();
+        const bool touch = io.MouseSource == ImGuiMouseSource_TouchScreen;
+        const bool ours = !mouse_over_virtual_input();
+        const bool finger = touch && button_down && !mouse_from_menu &&
+                            (hovered || ImGui::IsWindowHovered() || !io.WantCaptureMouse);
+        const bool mouse_ok = !touch && ours && !mouse_from_menu;
+        const auto &pad = fsys->gun_virtual[gun_port - 1];
+        // A Reload from a key or pad is the same shot off the screen as the mouse's.
+        const gun_bound_state &bound = g_gun_bound[gun_port - 1];
+        const bool reload = live && (lg_button_held(settings, "lg_reload", mouse_ok) || pad.reload || bound.reload);
+        const bool trigger =
+            (live && (lg_button_held(settings, "lg_trigger", mouse_ok) || pad.trigger || bound.trigger)) || reload ||
+            finger;
+        const bool start = live && (lg_button_held(settings, "lg_start", mouse_ok) || pad.start || bound.start);
+        const bool b = live && (lg_button_held(settings, "lg_b", mouse_ok) || pad.b || bound.b);
         gun_hovered = hovered && pointer.inside;
+        const i32 x = gun_hovered && !reload ? pointer.x : -1;
+        const i32 y = gun_hovered && !reload ? pointer.y : -1;
+        JSM_LIGHTGUN &gun = fsys->io.lightgun.get().lightgun;
+        if (!ours && !reload) {
+            // The mouse is on an on-screen controller: the gun keeps its aim, so its Trigger shoots where the
+            // gun last pointed.
+            gun.aim.trigger = trigger;
+            gun.aim.start = start;
+            gun.aim.b = b;
+        } else
+            fsys->update_lightgun(x, y, trigger, start, b);
+        gun.aim.up = live && (pad.up || bound.up);
+        gun.aim.down = live && (pad.down || bound.down);
+        gun.aim.left = live && (pad.left || bound.left);
+        gun.aim.right = live && (pad.right || bound.right);
         if (gun_hovered && !get_gun_cursor()) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_None);
             draw_lightgun_crosshair(ImGui::GetIO().MousePos);
         }
     }
+    g_gun_over_picture = gun_hovered;
     want_gun_cursor(gun_hovered);
     // Always publish, even while captured -- with valid=false. Capture switches the guest to the
     // relative/poll path, and the device only asks the poll callback for a delta when the
     // absolute position is NOT valid.
-    fsys->update_mouse(pointer.x, pointer.y, button_down, pointer.inside && !g_mouse_captured);
+    fsys->update_mouse(pointer.x, pointer.y, button_down, live && pointer.inside && !g_mouse_captured);
+}
+
+// The light gun's white border (Settings > Hotkeys > Light Gun): its thickness as a share of the picture's height
+// while a gun is connected, else 0.
+static float lightgun_border_share(const full_system *fsys, const AppSettings &settings)
+{
+    return lightgun_connected(fsys) ? lightgun_border_shares[settings.get_lightgun_border()] : 0.0f;
+}
+
+// The scale that fits a native-size picture and a border of `share` of its height on each side into `avail`.
+static float fit_bordered_picture(ImVec2 avail, ImVec2 native, float share)
+{
+    if (native.x <= 0.0f || native.y <= 0.0f) return 0.0f;
+    return std::min(avail.x / (native.x + 2.0f * share * native.y), avail.y / (native.y * (1.0f + 2.0f * share)));
+}
+
+// A solid white frame `thickness` wide around the picture, outside it: the picture and its aim stay as drawn.
+static void draw_lightgun_border(ImDrawList *dl, ImVec2 min, ImVec2 size, float thickness)
+{
+    if (thickness <= 0.0f) return;
+    const ImU32 white = IM_COL32(255, 255, 255, 255);
+    const ImVec2 max{min.x + size.x, min.y + size.y};
+    dl->AddRectFilled({min.x - thickness, min.y - thickness}, {max.x + thickness, min.y}, white);
+    dl->AddRectFilled({min.x - thickness, max.y}, {max.x + thickness, max.y + thickness}, white);
+    dl->AddRectFilled({min.x - thickness, min.y}, {min.x, max.y}, white);
+    dl->AddRectFilled({max.x, min.y}, {max.x + thickness, max.y}, white);
 }
 
 static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io, void *nearest_sampler, AppSettings& settings, const char* core_key, bool handle_touch = true, ImTextureID hw_tex = 0)
@@ -6087,6 +6655,14 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
             if (native.x > 0.0f && native.y > 0.0f)
                 scale = std::min(avail.x / native.x, avail.y / native.y);
             if (scale <= 0.0f) scale = 1.0f;
+            // A light gun's white border: the picture shrinks to fit inside it; scale stays the window's zoom.
+            float picture_scale = scale, border = 0.0f;
+            const ImVec2 picture_area = ImGui::GetCursorScreenPos();
+            if (const float share = lightgun_border_share(fsys, settings); share > 0.0f) {
+                if (const float fit = fit_bordered_picture(avail, native, share); fit > 0.0f) picture_scale = fit;
+                border = std::floor(share * native.y * picture_scale);
+                ImGui::SetCursorScreenPos({picture_area.x + border, picture_area.y + border});
+            }
 
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {0,0});
             if (fsys->output.nearest_neighbor) push_nearest_sampler(nearest_sampler);
@@ -6097,8 +6673,9 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
             const bool perceptual_color = dreamcast_perceptual_color_enabled(fsys);
             begin_perceptual_color(perceptual_color);
             ImGui::ImageButton("RENDER GAME", game_tex,
-                               ImVec2(native.x * scale, native.y * scale), g_uv0, g_uv1);
-            g_play_pixels_per_frame_pixel = scale * io.DisplayFramebufferScale.y;
+                               ImVec2(native.x * picture_scale, native.y * picture_scale), g_uv0, g_uv1);
+            g_play_pixels_per_frame_pixel = picture_scale * io.DisplayFramebufferScale.y;
+            g_play_frame_height = native.y;
             end_perceptual_color(perceptual_color);
             if (fsys->output.nearest_neighbor) pop_sampler();
             ImGui::PopStyleVar();
@@ -6112,6 +6689,10 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
             native_y = pointer.y;
             update_display_pointer_devices(fsys, settings, pointer, ImGui::IsItemHovered(), btn_down, handle_touch);
             draw_microphone_indicator(fsys, settings, img_min, img_size);
+            if (border > 0.0f) {
+                draw_lightgun_border(ImGui::GetWindowDrawList(), img_min, img_size, border);
+                ImGui::SetCursorScreenPos({picture_area.x, img_min.y + img_size.y + border + style.ItemSpacing.y});
+            }
         }
 
         if (scale <= 0.0f) scale = 1.0f;
@@ -6213,7 +6794,8 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
                                       "Default: the Render scale every game takes (Settings).\n"
                                       "Auto (Performance): this window's own pixels, to the nearest sixth over them.\n"
                                       "Auto (Quality): the smallest of 1x, 1.5x, 1.67x, 2x, 3x and 4x that covers them.\n"
-                                      "Either goes a step lower while the GPU cannot keep up. 1x-8x: fixed, however the GPU copes.");
+                                      "Either goes a step lower while the GPU cannot keep up (on Linux it follows the window's size only).\n"
+                                      "1x-8x: fixed, however the GPU copes.");
             }
             if (!composite && fsys->can_hide_overscan()) {
                 ImGui::SameLine();
@@ -6233,8 +6815,9 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
                     settings.set_core_option(core_key, pw.ini_key, (i32)new_val);
             }
             // Clear host-side virtual gun latches after unplugging the device.
-            if (!fsys->io.lightgun.vec || !fsys->io.lightgun.get().connected)
-                fsys->gun_virtual = {};
+            for (int port = 0; port < 4; ++port)
+                if (!fsys->io.lightguns[port].vec || !fsys->io.lightguns[port].get().connected)
+                    fsys->gun_virtual[port] = {};
         }
 
 #ifndef NDEBUG
@@ -6337,9 +6920,12 @@ static void render_emu_window2(full_system *fsys, ImGuiIO& io, void *nearest_sam
     ImGui::End();
 }
 
+// menu_visible: the menu bar's strip is kept clear above the picture. pointer_live false: a console menu or panel is
+// over the game, and the pointer aims or presses nothing in it.
 static void render_emu_fullscreen(full_system *fsys, ImGuiIO& io, void *nearest_sampler,
-    AppSettings &settings, bool menu_visible, ImTextureID hw_tex = 0)
+    AppSettings &settings, bool menu_visible, ImTextureID hw_tex = 0, bool pointer_live = true)
 {
+    g_gun_over_picture = false;
     if (!fsys || !fsys->sys) return;
 
     // Reserve the top menu strip only while the menu is shown; when it auto-hides, use the whole screen so
@@ -6405,9 +6991,19 @@ static void render_emu_fullscreen(full_system *fsys, ImGuiIO& io, void *nearest_
         float img_w = avail_w;
         float img_h = avail_w / aspect;
         if (img_h > avail_h) { img_h = avail_h; img_w = avail_h * aspect; }
+        // A light gun's white border: the picture shrinks to fit inside it.
+        float border = 0.0f;
+        if (const float share = lightgun_border_share(fsys, settings); share > 0.0f) {
+            img_h = fit_bordered_picture({avail_w, avail_h}, {aspect, 1.0f}, share);
+            img_w = img_h * aspect;
+            border = std::floor(share * img_h);
+        }
         float off_x = floorf((avail_w - img_w) * 0.5f);
         float off_y = floorf((avail_h - img_h) * 0.5f);
-        if (v.y_size > 0.0f) g_play_pixels_per_frame_pixel = img_h / v.y_size * io.DisplayFramebufferScale.y;
+        if (v.y_size > 0.0f) {
+            g_play_pixels_per_frame_pixel = img_h / v.y_size * io.DisplayFramebufferScale.y;
+            g_play_frame_height = v.y_size;
+        }
 
         ImGui::SetCursorPos(ImVec2(off_x, off_y));
         if (fsys->output.nearest_neighbor) push_nearest_sampler(nearest_sampler);
@@ -6426,8 +7022,9 @@ static void render_emu_fullscreen(full_system *fsys, ImGuiIO& io, void *nearest_
         const display_pointer_position pointer = map_display_pointer(io.MousePos, picture_min, picture_size,
             fsys->output_uv0(), fsys->output_uv1(),
             fsys->output.backbuffer_texture.width, fsys->output.backbuffer_texture.height);
-        update_display_pointer_devices(fsys, settings, pointer, ImGui::IsItemHovered(), btn_down, true);
+        update_display_pointer_devices(fsys, settings, pointer, ImGui::IsItemHovered(), btn_down, true, pointer_live);
         draw_microphone_indicator(fsys, settings, picture_min, picture_size);
+        draw_lightgun_border(ImGui::GetWindowDrawList(), picture_min, picture_size, border);
 
         // Status message overlay (bottom-left of the image)
         if (fsys->status_msg[0]) {
@@ -7548,8 +8145,7 @@ static void render_core_option_row(jsm_core_option& opt, full_system* fsys,
         if (live && fsys)
             cb_data.dir = fsys->sram_save_dir;
         else {
-            std::string base = settings.get_saves_dir();
-            cb_data.dir = base.empty() ? std::string() : (base + "/" + ck);
+            cb_data.dir = settings.saves_dir_in_use() + "/" + ck;
         }
 
         auto tab_cb = [](ImGuiInputTextCallbackData *d) -> int {
@@ -7646,6 +8242,10 @@ static void render_core_option_row(jsm_core_option& opt, full_system* fsys,
             ImGui::EndCombo();
         }
         if (changed && idx >= 0 && idx < opt.num_choices) {
+            // Off the default of an option that warns about it: the warning, once each time.
+            if (opt.description && !opt.description->leave_warning.empty() &&
+                opt.value == opt.description->default_integer && opt.choices[idx].value != opt.value)
+                tinyfd_messageBox(opt.label, std::string(opt.description->leave_warning).c_str(), "ok", "warning", 1);
             opt.value = opt.choices[idx].value;
             const u32 active_ch = live && fsys ? fsys->active_audio_ring_channels : 0;
             if (!opt.runtime_only) {
@@ -7738,6 +8338,197 @@ static void render_opt_view(full_system *fsys, AppSettings& settings, const char
     ImGui::End();
 }
 
+namespace {
+// The Dump audio view's choices; they outlive a game.
+struct audio_dump_view_state {
+    char folder[1024]{}; // the recordings' folder (settings: audio_dump_dir; Documents when unset)
+    bool folder_loaded{};
+    char path[512]{}; // the file name in it
+    int stream{}; // a stream's index, or the stream count: every stream
+    int format{}; // audio_dump_format
+    bool split{};
+    bool realtime{}; // also what the device plays, crackles and all, to <stem>_realtime
+    std::vector<u32> masks; // each stream's channels, one mono file each (split)
+    bool auto_name{true}; // path is <system>-audio-<game>-NNN.wav, the first NNN not taken in the folder
+    std::string auto_key; // what the automatic path was made from
+    u32 started{}; // recordings started: a new one takes the next number
+};
+
+// <system>-audio-<game>-NNN.wav, the first NNN whose files (and its _realtime and _s1) aren't in `folder` yet.
+std::string next_audio_dump_name(const std::string &folder, const std::string &system, const std::string &game)
+{
+    std::string stem = system + "-audio";
+    if (!game.empty()) {
+        std::string clean = game;
+        for (char &c : clean)
+            if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
+                c = '_';
+        stem += "-" + clean;
+    }
+    std::error_code ec;
+    for (u32 n = 0; n < 1000; n++) {
+        char number[8];
+        snprintf(number, sizeof number, "-%03u", n);
+        const std::string candidate = stem + number;
+        const std::filesystem::path at = std::filesystem::path(folder) / candidate;
+        if (!std::filesystem::exists(at.string() + ".wav", ec) && !std::filesystem::exists(at.string() + "_realtime.wav", ec) &&
+            !std::filesystem::exists(at.string() + "_s1.wav", ec))
+            return candidate + ".wav";
+    }
+    return stem + ".wav";
+}
+audio_dump_view_state audio_dump_view;
+}
+
+// Dump audio: every core's output streams to WAV files, every frame the core wrote, at full rate whatever speed
+// the emulation runs (audio_dump.h).
+void imgui_emusyne_app::render_audio_dump_view()
+{
+    if (!fsys || !fsys->sys || !fsys->has_audio()) return;
+    managed_window *mw = register_managed_window(0xAD00, mwk_debug_sound, "Dump audio", 0);
+    audiowrap &audio = fsys->audio;
+    if (!mw->enabled) {
+        // Like the other debug views, a closed window stops what it was doing.
+        if (audio.dump.running()) audio.dump.stop("The Dump audio window was closed.");
+        return;
+    }
+    audio_dump_view_state &v = audio_dump_view;
+    ImGui::SetNextWindowSize(ImVec2(480, 0), ImGuiCond_FirstUseEver);
+    audio.dump.set_realtime_paused(fsys->run_state != FSS_play);
+    if (begin_managed_window(mw, "Dump audio")) {
+        const u32 count = audio.stream_count();
+        if (v.masks.size() < count) v.masks.resize(count, ~0u);
+        if (v.stream < 0 || v.stream > static_cast<int>(count) || (count == 1 && v.stream != 0)) v.stream = 0;
+        if (!v.folder_loaded) {
+            v.folder_loaded = true;
+            std::string folder = settings.get_setting_string("audio_dump_dir", "");
+            if (folder.empty()) {
+                char documents[512];
+                construct_path_with_home(documents, sizeof documents, "Documents");
+                folder = existing_dialog_dir(documents, true);
+            }
+            snprintf(v.folder, sizeof v.folder, "%s", folder.c_str());
+        }
+        if (!v.path[0]) v.auto_name = true;
+        if (v.auto_name && !audio.dump.running()) {
+            const std::string system = fsys->sys->label[0] ? fsys->sys->label : "emusyne";
+            const std::string game = fsys->display_name();
+            const std::string key = std::string(v.folder) + '|' + system + '|' + game + '|' + std::to_string(v.started);
+            if (key != v.auto_key) {
+                v.auto_key = key;
+                snprintf(v.path, sizeof v.path, "%s", next_audio_dump_name(v.folder, system, game).c_str());
+            }
+        }
+        const auto stream_label = [&audio](u32 i) {
+            const audio_output_ring *r = audio.stream_ring(i);
+            const u32 ch = r ? r->channels : 0;
+            char text[96];
+            snprintf(text, sizeof text, "Stream %u: %u Hz, %s", i + 1, audio.stream_sample_rate(i),
+                     ch == 6 ? "5.1" : ch == 2 ? "stereo" : "mono");
+            return std::string(text);
+        };
+
+        const bool recording = audio.dump.running();
+        ImGui::BeginDisabled(recording);
+        if (count > 1) {
+            const std::string current = v.stream == static_cast<int>(count) ? "Every stream, its own files" : stream_label(v.stream);
+            if (ImGui::BeginCombo("Stream", current.c_str())) {
+                for (u32 i = 0; i < count; i++)
+                    if (ImGui::Selectable(stream_label(i).c_str(), v.stream == static_cast<int>(i))) v.stream = static_cast<int>(i);
+                if (ImGui::Selectable("Every stream, its own files", v.stream == static_cast<int>(count)))
+                    v.stream = static_cast<int>(count);
+                ImGui::EndCombo();
+            }
+        } else
+            ImGui::TextUnformatted(stream_label(0).c_str());
+
+        ImGui::SetNextItemWidth(-90.0f);
+        ImGui::InputText("Folder", v.folder, sizeof v.folder);
+        if (ImGui::IsItemDeactivatedAfterEdit()) settings.set_setting_string("audio_dump_dir", v.folder);
+        ImGui::SameLine();
+        if (ImGui::Button("Change...")) {
+            if (const char *picked = select_folder_dialog("Record audio to this folder", v.folder); picked && picked[0]) {
+                snprintf(v.folder, sizeof v.folder, "%s", picked);
+                settings.set_setting_string("audio_dump_dir", v.folder);
+            }
+        }
+        ImGui::SetNextItemWidth(-90.0f);
+        if (ImGui::InputText("File", v.path, sizeof v.path)) v.auto_name = !v.path[0];
+        ImGui::RadioButton("32-bit float", &v.format, static_cast<int>(audio_dump_format::float32));
+        ImGui::SameLine();
+        ImGui::RadioButton("16-bit PCM", &v.format, static_cast<int>(audio_dump_format::pcm16));
+        if (ImGui::RadioButton("All channels in one file", !v.split)) v.split = false;
+        ImGui::SameLine();
+        if (ImGui::RadioButton("A mono file per channel", v.split)) v.split = true;
+        if (v.split) {
+            for (u32 i = 0; i < count; i++) {
+                if (v.stream != static_cast<int>(count) && v.stream != static_cast<int>(i)) continue;
+                const audio_output_ring *r = audio.stream_ring(i);
+                if (!r) continue;
+                ImGui::PushID(static_cast<int>(i));
+                if (count > 1) ImGui::TextUnformatted(stream_label(i).c_str());
+                bool first = true;
+                for (const audio_dump_channel &c : audio_dump_channels(r->channels)) {
+                    if (!first) ImGui::SameLine();
+                    first = false;
+                    ImGui::CheckboxFlags(c.label.c_str(), &v.masks[i], 1u << c.ring_index);
+                }
+                ImGui::PopID();
+            }
+        }
+        ImGui::Checkbox("Also record real-time output (captures audio crackling etc.)", &v.realtime);
+        ImGui::EndDisabled();
+
+        if (recording) {
+            if (ImGui::Button("Stop")) audio.dump.stop();
+        } else if (ImGui::Button("Start")) {
+            std::vector<audio_dump_stream> streams;
+            for (u32 i = 0; i < count; i++) {
+                if (v.stream != static_cast<int>(count) && v.stream != static_cast<int>(i)) continue;
+                streams.push_back({audio.stream_ring(i), audio.stream_sample_rate(i), v.split, v.masks[i]});
+            }
+            u32 rate = 0, channels = 0;
+            bool wav_order = false;
+            if (v.realtime && audio.realtime_format(rate, channels, wav_order))
+                if (audio_output_ring *heard = audio.dump.realtime_ring(channels, rate))
+                    streams.push_back({heard, rate, v.split, ~0u, "_realtime", wav_order, true});
+            const std::string target = (std::filesystem::path(v.folder) / v.path).string();
+            if (audio.dump.start(target, static_cast<audio_dump_format>(v.format), streams)) v.started++;
+        }
+
+        const audio_dump_status st = audio.dump.status();
+        if (st.running || !st.files.empty() || !st.message.empty()) {
+            ImGui::Separator();
+            ImGui::TextUnformatted(st.running ? "Recording" : st.files.empty() ? "Not recording" : "Stopped");
+            for (size_t i = 0; i < st.streams.size(); i++) {
+                const audio_dump_stream_status &s = st.streams[i];
+                const std::string which = s.realtime ? "Real-time: "
+                                          : st.streams.size() > 1 ? "Stream " + std::to_string(i + 1) + ": " : "";
+                ImGui::Text("%s%.2f s, %llu frames at %u Hz, %.1f MB%s", which.c_str(), s.seconds,
+                            static_cast<unsigned long long>(s.frames), s.rate, static_cast<f64>(s.bytes) / 1e6,
+                            s.part > 1 ? (" (part " + std::to_string(s.part) + ")").c_str() : "");
+            }
+            if (st.lost_frames)
+                ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.3f, 1.0f),
+                                   "%llu frames lost (the recorder fell a buffer behind; written as silence)",
+                                   static_cast<unsigned long long>(st.lost_frames));
+            if (st.full_checks)
+                ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.3f, 1.0f),
+                                   "The buffer was found full %llu times: frames pushed then were dropped, not dumped",
+                                   static_cast<unsigned long long>(st.full_checks));
+            if (st.lost_markers)
+                ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.3f, 1.0f), "%u sample rate changes could not be placed",
+                                   st.lost_markers);
+            if (!st.message.empty()) ImGui::TextWrapped("%s", st.message.c_str());
+            constexpr size_t shown_files = 8;
+            for (size_t i = 0; i < st.files.size() && i < shown_files; i++) ImGui::BulletText("%s", st.files[i].c_str());
+            if (st.files.size() > shown_files) ImGui::Text("and %zu more files", st.files.size() - shown_files);
+        }
+
+    }
+    ImGui::End();
+}
+
 void imgui_emusyne_app::render_debug_views(ImGuiIO& io, bool update_dasm_scroll)
 {
     render_event_view();
@@ -7758,6 +8549,7 @@ void imgui_emusyne_app::render_debug_views(ImGuiIO& io, bool update_dasm_scroll)
     for (auto &wv : fsys->waveform2_views) {
         render_waveform2_view(wv, i++);
     }
+    render_audio_dump_view();
     render_window_manager();
 }
 
@@ -7821,6 +8613,7 @@ static std::vector<CoreEntry> chosen_settings_cores(const AppSettings &settings)
 
 struct catalog_core_input_description {
     int max_joypads{};
+    bool has_keyboard{}; // the machine has a keyboard of its own (a computer's)
     std::vector<CoreButtonDef> buttons{};
     std::vector<ChassisDef> chassis{};
     std::vector<core_axis_def> axes{};
@@ -7838,6 +8631,12 @@ static catalog_core_input_description catalog_core_input_data(const CoreEntry &e
     const device_type_description *root = mode ? catalog.find_device_type(mode->root_device_type_id) : nullptr;
     if (!root) return result;
 
+    for (const device_interface_description &interface : root->interfaces)
+        if (interface.kind == HID_KEYBOARD) result.has_keyboard = true;
+    for (const device_port_description &port : root->ports)
+        for (const attachment_compatibility &compatible : catalog.find_compatible_endpoints(port))
+            for (const device_interface_description &interface : compatible.device->interfaces)
+                if (interface.kind == HID_KEYBOARD) result.has_keyboard = true;
     for (const device_interface_description &interface : root->interfaces) {
         if (interface.kind != HID_CHASSIS) continue;
         for (const hid_control_description &control : interface.controls) {
@@ -8060,7 +8859,9 @@ void imgui_emusyne_app::render_settings_page_general()
         ImGui::PushTextWrapPos(0.0f);
         ImGui::TextDisabled("%s", settings.ini_path().c_str());
         ImGui::PopTextWrapPos();
-        if (ImGui::Button(portable ? "Make installed…" : "Make portable…")) ImGui::OpenPopup("Your saves");
+        // A Flatpak's settings stay in its own folder (do_setup_onstart): nothing to move them to.
+        if (!host().flatpak && ImGui::Button(portable ? "Make installed…" : "Make portable…"))
+            ImGui::OpenPopup("Your saves");
         if (!moved_note.empty()) {
             ImGui::PushTextWrapPos(0.0f);
             ImGui::TextDisabled("%s", moved_note.c_str());
@@ -8068,7 +8869,7 @@ void imgui_emusyne_app::render_settings_page_general()
         }
         // Asked on the way: the saves copied to the new place, or used where they are.
         if (ImGui::BeginPopupModal("Your saves", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-            const std::string here = settings.get_saves_dir().empty() ? AppSettings::default_saves_dir() : settings.get_saves_dir();
+            const std::string here = settings.saves_dir_in_use();
             const std::string there = portable ? AppSettings::default_saves_dir() : settings.portable_saves_dir();
             ImGui::Text(portable ? "Move your settings to your user folder." : "Move your settings beside the program.");
             ImGui::Spacing();
@@ -8253,13 +9054,13 @@ void imgui_emusyne_app::render_settings_page_general()
                 settings.set_saves_dir(saves_buf);
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Base folder for save states and SRAM files.\n"
-                                  "Leave empty for ~/Documents/saves.\n"
+                                  "Leave empty for the default: beside a portable profile's settings,\n"
+                                  "else ~/Documents/saves.\n"
                                   "Per-core sub-folders are created automatically.");
             ImGui::SameLine();
             if (ImGui::Button("Browse...##saves")) {
-                std::string cur = settings.get_saves_dir();
-                std::string start = existing_dialog_dir(cur, false);
-                const char* picked = tinyfd_selectFolderDialog("Saves Directory",
+                std::string start = existing_dialog_dir(settings.saves_dir_in_use(), false);
+                const char* picked = select_folder_dialog("Saves Directory",
                                          start.c_str());
                 if (picked) {
                     snprintf(saves_buf, sizeof(saves_buf), "%s", picked);
@@ -8268,7 +9069,7 @@ void imgui_emusyne_app::render_settings_page_general()
             }
             ImGui::SameLine();
             if (ImGui::Button("Open##saves")) {
-                std::string path = settings.get_saves_dir();
+                const std::string path = settings.saves_dir_in_use();
                 if (!path.empty()) SDL_OpenURL(("file://" + path).c_str());
             }
         }
@@ -8405,7 +9206,7 @@ void imgui_emusyne_app::render_settings_page_bios()
     ImGui::SameLine();
     ImGui::BeginDisabled(bios_scan.active());
     if (ImGui::SmallButton("Scan folder for BIOSes...")) {
-        const char* root = tinyfd_selectFolderDialog("Scan a folder (recursively) for BIOS files", "");
+        const char* root = select_folder_dialog("Scan a folder (recursively) for BIOS files", "");
         if (root && root[0]) { scan_summary.clear(); bios_scan.start(root); }
     }
     ImGui::EndDisabled();
@@ -8515,7 +9316,7 @@ void imgui_emusyne_app::render_settings_page_bios()
                 std::string start = existing_dialog_dir(effective, false);
                 char title[128];
                 snprintf(title, sizeof(title), "BIOS Directory - %s", first->label.data());
-                const char* picked = tinyfd_selectFolderDialog(title, start.c_str());
+                const char* picked = select_folder_dialog(title, start.c_str());
                 if (picked) { settings.set_bios_dir(sc.slug.c_str(), picked); invalidate(); }
             }
             ImGui::SameLine();
@@ -8725,41 +9526,54 @@ void imgui_emusyne_app::render_settings_page_hotkeys()
         }
     }
 
-    // Light gun (Dreamcast). Aim is the mouse over the game picture; these are the gun's body buttons.
-    // They default to mouse buttons and only do anything when a port is set to Light Gun. D-pad + Start
-    // also come from the port's mapped controller, so a pad/keyboard can share menu duty.
+    // Light gun (Dreamcast, Xbox). Aim is the mouse (or a finger) over the game picture; these are the gun's body
+    // buttons. Unbound, they take mouse buttons (lightgun_buttons) and only do anything while a light gun is
+    // connected. D-pad + Start also come from the port's mapped controller, so a pad/keyboard can share menu duty.
     ImGui::SeparatorText("Light Gun");
     {
-        struct LgRow { const char* label; const char* key; int def_mouse; };
-        static const LgRow lg_rows[] = {
-            { "Trigger (A)", "lg_trigger", 0 },
-            { "Start", "lg_start", 1 },
-            { "B", "lg_b", -1 },
-            { "Reload (off-screen shot)", "lg_reload", 2 },
-        };
         static int capturing_lg = -1;
         float lg_col = key_col;
-        for (const LgRow &row : lg_rows) lg_col = std::max(lg_col, ImGui::CalcTextSize(row.label).x + ImGui::GetStyle().ItemSpacing.x * 2.f);
-        for (int li = 0; li < (int)(sizeof(lg_rows)/sizeof(lg_rows[0])); li++) {
+        for (const lightgun_button &row : lightgun_buttons)
+            lg_col = std::max(lg_col, ImGui::CalcTextSize(row.label).x + ImGui::GetStyle().ItemSpacing.x * 2.f);
+        for (int li = 0; li < static_cast<int>(std::size(lightgun_buttons)); li++) {
+            const lightgun_button &row = lightgun_buttons[li];
             ImGui::PushID(li + 400);
             ImGui::AlignTextToFramePadding();
-            ImGui::Text("%s", lg_rows[li].label);
+            ImGui::Text("%s", row.label);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Unbound: %s.", row.default_name);
             ImGui::SameLine(lg_col);
             if (capturing_lg == li) {
                 ImGui::Button("Press input...", ImVec2(160, 0));
                 Binding cap = Binding::capture_any();
-                if (!cap.is_none()) { settings.set_hotkey(lg_rows[li].key, cap); capturing_lg = -1; }
+                if (!cap.is_none()) { settings.set_hotkey(row.key, cap); capturing_lg = -1; }
                 if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) capturing_lg = -1;
             } else {
-                Binding b = lg_effective_binding(settings, lg_rows[li].key, lg_rows[li].def_mouse);
+                Binding b = settings.get_lightgun_binding(row.key);
                 if (ImGui::Button(b.is_none() ? "(unbound)" : b.display_name().c_str(), ImVec2(160, 0)))
                     capturing_lg = li;
                 ImGui::SameLine();
-                if (ImGui::SmallButton("Reset")) { settings.clear_hotkey(lg_rows[li].key); capturing_lg = -1; }
+                if (ImGui::SmallButton("Reset")) { settings.clear_hotkey(row.key); capturing_lg = -1; }
             }
             ImGui::PopID();
         }
-        ImGui::TextDisabled("Aim with the mouse over the game picture. Set a port to Light Gun in the core's Maple ports option.");
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("White border");
+        ImGui::SameLine(lg_col);
+        const int border = settings.get_lightgun_border();
+        ImGui::SetNextItemWidth(160);
+        if (ImGui::BeginCombo("##lightgun_border", lightgun_border_names[border])) {
+            for (int n = 0; n < static_cast<int>(std::size(lightgun_border_names)); ++n)
+                if (ImGui::Selectable(lightgun_border_names[n], n == border)) settings.set_lightgun_border(n);
+            ImGui::EndCombo();
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("A white frame around the game's picture while a light gun is connected, for guns whose "
+                              "camera finds the screen by it (Sinden).\nThin, Medium, Thick: 2%%, 4%%, 6%% of the "
+                              "picture's height. The picture shrinks to fit inside it.");
+        ImGui::TextDisabled("Aim with the mouse or a finger over the game picture; a finger holds the trigger. Unbound: "
+                            "trigger left click, Reload right click (IR guns send it for a shot off the screen), Start "
+                            "middle click.\nA light gun is connected in a controller port (the Dreamcast's Maple ports "
+                            "option, the Xbox's controller ports).");
     }
 
     // Keyboard/mouse input capture (Dreamcast keyboard + mouse). Capture is entered by clicking the game
@@ -8867,7 +9681,7 @@ void imgui_emusyne_app::render_settings_page_input()
         int  dbcid  = -1;
         bool is_pad = false;
         int axis_id = -1; // >=0 while capturing an analog axis (dbcid then -1)
-        bool axis_pos = false;
+        int axis_end = -1; // the axis's slot: -1 its proportional axis, 0 its low end, 1 its high end
     };
     static InputCapture ic;
     static int selected_core = 0;
@@ -8915,11 +9729,13 @@ void imgui_emusyne_app::render_settings_page_input()
 
         int num_players = catalog_input.max_joypads;
         if (live) {
+            // Players are ports (full_system::setup_ios): tabs up to the highest port with a controller.
             num_players = 0;
-            if (fsys->io.controller1.vec) num_players++;
-            if (fsys->io.controller2.vec) num_players++;
-            if (fsys->io.controller3.vec) num_players++;
-            if (fsys->io.controller4.vec) num_players++;
+            const full_system::pio_ref *players[4] = {&fsys->io.controller1, &fsys->io.controller2,
+                                                      &fsys->io.controller3, &fsys->io.controller4};
+            // A light gun is its port's player.
+            for (int p = 0; p < 4; ++p)
+                if (players[p]->vec || fsys->io.lightguns[p].vec) num_players = p + 1;
         }
 
         if (num_players == 0) {
@@ -8927,29 +9743,76 @@ void imgui_emusyne_app::render_settings_page_input()
         } else {
             const char* dck = settings_cores[i].key;
 
-            // Device -> player assignment: bind the keyboard to any player, and route each
-            // connected gamepad to a controller. (0 = None, 1..num_players = P1..Pn.)
-            ImGui::SeparatorText("Device Assignment");
+            // Host input -> port: the keyboard's controller keys and each connected gamepad drive the device on a
+            // port (port N's is player N). Assigning one to an empty port of the running machine plugs in the
+            // system's standard controller there.
+            const std::vector<controller_port> ports = live && fsys->machine && fsys->machine->devices
+                ? controller_ports(dck, fsys->machine->devices.get(), fsys->machine->root_device_id)
+                : controller_ports(dck, nullptr, 0);
+            const auto port_name = [&](int number) -> std::string {
+                if (number <= 0) return "None";
+                for (const controller_port &port : ports)
+                    if (port.number == number) return port.label;
+                return "Port " + std::to_string(number);
+            };
+            ImGui::SeparatorText("Ports");
             {
-                static const char* pl_names[5] = { "None", "P1", "P2", "P3", "P4" };
-                const float combo_w = 130.0f;
+                const float combo_w = 220.0f;
                 // Label on the left, combo pulled to the right edge of the panel (settings-row style).
-                auto player_row = [&](const char* label, const char* id, int cur, auto&& set) {
+                auto port_row = [&](const char* label, const char* id, int cur, int pad_index) {
                     ImGui::AlignTextToFramePadding();
                     ImGui::TextUnformatted(label);
                     ImGui::SameLine();
                     float avail = ImGui::GetContentRegionAvail().x;
                     if (avail > combo_w) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + avail - combo_w);
                     ImGui::SetNextItemWidth(combo_w);
-                    int shown = (cur >= 0 && cur <= 4) ? cur : 0;
-                    if (ImGui::BeginCombo(id, pl_names[shown])) {
-                        for (int q = 0; q <= num_players; q++)
-                            if (ImGui::Selectable(pl_names[q], cur == q)) set(q);
+                    if (ImGui::BeginCombo(id, port_name(cur).c_str())) {
+                        if (ImGui::Selectable("None", cur == 0)) assign_input_port(dck, pad_index, 0);
+                        for (const controller_port &port : ports) {
+                            std::string item = port.label;
+                            if (live && !port.occupant && !port.built_in)
+                                item += port.standard ? " (plugs in " + std::string(port.standard->label) + ")"
+                                                      : " (empty)";
+                            if (ImGui::Selectable(item.c_str(), cur == port.number))
+                                assign_input_port(dck, pad_index, port.number);
+                        }
                         ImGui::EndCombo();
                     }
                 };
-                player_row("Keyboard", "##kbd_assign", settings.get_kbd_player(dck),
-                           [&](int q){ settings.set_kbd_player(dck, q); });
+                port_row("Keyboard", "##kbd_assign", settings.get_kbd_player(dck), -1);
+                if (catalog_input.has_keyboard)
+                    ImGui::TextDisabled("The keyboard's controller keys go to its port; the system's own keyboard "
+                                        "types while keyboard capture is on.");
+
+                // The mouse aims the light gun on its port, on systems that take one.
+                if (std::any_of(ports.begin(), ports.end(), [](const controller_port &port) { return port.gun; })) {
+                    const int cur = mouse_port(dck);
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextUnformatted("Mouse (light gun)");
+                    ImGui::SameLine();
+                    float avail = ImGui::GetContentRegionAvail().x;
+                    if (avail > combo_w) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + avail - combo_w);
+                    ImGui::SetNextItemWidth(combo_w);
+                    if (ImGui::BeginCombo("##mouse_assign", port_name(cur).c_str())) {
+                        if (ImGui::Selectable("None", cur == 0)) assign_mouse_port(dck, 0, false);
+                        for (const controller_port &port : ports) {
+                            if (!port.gun) continue;
+                            std::string item = port.label;
+                            bool replace = false;
+                            if (live && !port.built_in) {
+                                if (!port.occupant) {
+                                    item += " (plugs in a light gun)";
+                                } else if (!light_gun_type(*port.occupant)) {
+                                    item += " (replaces the " + std::string(port.occupant->label) + " with a light gun)";
+                                    replace = true;
+                                }
+                            }
+                            if (ImGui::Selectable(item.c_str(), cur == port.number))
+                                assign_mouse_port(dck, port.number, replace);
+                        }
+                        ImGui::EndCombo();
+                    }
+                }
 
                 int npads = gp::count();
                 if (npads == 0) {
@@ -8959,9 +9822,26 @@ void imgui_emusyne_app::render_settings_page_input()
                         ImGui::PushID(pi + 3000);
                         char label[96];
                         snprintf(label, sizeof(label), "Gamepad %d: %s", pi + 1, gp::name_idx(pi));
-                        player_row(label, "##pad_assign", settings.get_pad_player(dck, pi),
-                                   [&, pi](int q){ settings.set_pad_player(dck, pi, q); });
+                        port_row(label, "##pad_assign", pad_port(dck, pi), pi);
                         ImGui::PopID();
+                    }
+                }
+                // Joysticks with no gamepad layout (flight sticks, pedals, wheels) take no port: their inputs are
+                // bound to controls below, each naming its device. Hovered: where their axes are now.
+                for (int d = 0; d < gp::device_count(); ++d) {
+                    const gp::device_info &info = gp::device(d);
+                    if (info.pad >= 0) continue;
+                    ImGui::BulletText("%s%s: %d axes, %d buttons, %d hats", info.name.c_str(),
+                                      info.ordinal ? (" (" + std::to_string(info.ordinal + 1) + ")").c_str() : "",
+                                      info.axes, info.buttons, info.hats);
+                    if (ImGui::IsItemHovered()) {
+                        std::string axes;
+                        for (int a = 0; a < info.axes; ++a) {
+                            char value[32];
+                            snprintf(value, sizeof(value), "%sAxis %d: %+.2f", a ? "\n" : "", a + 1, gp::joy_axis(d, a));
+                            axes += value;
+                        }
+                        ImGui::SetTooltip("%s", axes.empty() ? "No axes" : axes.c_str());
                     }
                 }
                 ImGui::Spacing();
@@ -8973,9 +9853,9 @@ void imgui_emusyne_app::render_settings_page_input()
             };
 
             if (ImGui::BeginTabBar("##players")) {
-                static const char* player_labels[] = { "P1", "P2", "P3", "P4" };
                 for (int p = 1; p <= num_players; p++) {
-                    if (ImGui::BeginTabItem(player_labels[p - 1])) {
+                    const std::string tab = port_name(p) + "##port_tab_" + std::to_string(p);
+                    if (ImGui::BeginTabItem(tab.c_str())) {
                         // The buttons of the controller type on this player's port: the running game's, else the
                         // one chosen here (at first the type this player last had).
                         std::string device_type;
@@ -8988,6 +9868,18 @@ void imgui_emusyne_app::render_settings_page_input()
                                 interface ? fsys->machine->devices->find_device(interface->owner_id) : nullptr;
                             if (owner && owner->type) device_type = owner->type->id.value;
                             if (interface && !device_type.empty()) controls = interface->description;
+                        }
+                        // No controller on this player: the light gun on its port.
+                        if (!controls && live && !cptrs[p-1]->vec && fsys->io.lightguns[p-1].vec && fsys->machine &&
+                            fsys->machine->devices) {
+                            const device_interface_instance *interface =
+                                fsys->machine->devices->find_interface(HID_LIGHTGUN, &fsys->io.lightguns[p-1].get());
+                            const device_instance *owner =
+                                interface ? fsys->machine->devices->find_device(interface->owner_id) : nullptr;
+                            if (owner && owner->type && interface->description) {
+                                device_type = owner->type->id.value;
+                                controls = interface->description;
+                            }
                         }
                         if (!controls) {
                             const std::vector<const device_type_description *> types = input_layers::controller_types(dck);
@@ -9028,15 +9920,23 @@ void imgui_emusyne_app::render_settings_page_input()
                             for (const hid_control_description &control : controls->controls)
                                 if (input_layers::mappable(control)) rows.push_back(&control);
                         const int nrows = static_cast<int>(rows.size());
-                        ImGui::TextDisabled("For every system and player with this controller; grey: from All systems "
+                        ImGui::TextDisabled("For every system and port with this controller; grey: from All systems "
                                             "or the default.");
+                        // The pad this port has: a gamepad input bound here names its pad only when it is another
+                        // (a second pad, kept to one port's controls), and a joystick's always names its device.
+                        int port_pad = -1;
+                        {
+                            const std::vector<int> assigned = pad_ports(dck);
+                            for (size_t pi = 0; pi < assigned.size() && port_pad < 0; ++pi)
+                                if (assigned[pi] == p) port_pad = static_cast<int>(pi);
+                        }
 
                         if (ImGui::BeginTable("##btntbl", 5,
                                 ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchProp)) {
                             ImGui::TableSetupColumn("Button",   ImGuiTableColumnFlags_WidthStretch, 1.0f);
                             ImGui::TableSetupColumn("Keyboard", ImGuiTableColumnFlags_WidthStretch, 2.0f);
                             ImGui::TableSetupColumn("##clrkbd", ImGuiTableColumnFlags_WidthFixed, 22.0f);
-                            ImGui::TableSetupColumn("Gamepad",  ImGuiTableColumnFlags_WidthStretch, 2.0f);
+                            ImGui::TableSetupColumn("Controller", ImGuiTableColumnFlags_WidthStretch, 2.0f);
                             ImGui::TableSetupColumn("##clrpad", ImGuiTableColumnFlags_WidthFixed, 22.0f);
                             ImGui::TableHeadersRow();
 
@@ -9060,11 +9960,10 @@ void imgui_emusyne_app::render_settings_page_input()
                                     ImGui::TableSetColumnIndex(col_binding);
                                     if (capturing) {
                                         ImGui::Button(is_pad ? "Press a button..." : "Press a key...", ImVec2(-1, 0));
-                                        // A controller's slot takes a pad's input, a keyboard's a key or a mouse
-                                        // button; Esc keeps the binding.
-                                        const Binding captured = Binding::capture_any();
-                                        const bool pad_input = captured.source == BindingSource::GamepadButton ||
-                                                               captured.source == BindingSource::GamepadAxis;
+                                        // A controller's slot takes a pad's or joystick's input, a keyboard's a key
+                                        // or a mouse button; Esc keeps the binding.
+                                        const Binding captured = Binding::capture_any(port_pad);
+                                        const bool pad_input = captured.is_device_input();
                                         if (captured.source == BindingSource::Keyboard && captured.key == ImGuiKey_Escape) {
                                             ic.player = -1;
                                         } else if (!captured.is_none() && pad_input == is_pad) {
@@ -9090,7 +9989,7 @@ void imgui_emusyne_app::render_settings_page_input()
                                         const bool swapped = is_pad ? r.pad_swapped : r.key_swapped;
                                         if ((from != input_layers::source::none || swapped) && ImGui::IsItemHovered())
                                             ImGui::SetTooltip("From: %s", from == input_layers::source::player
-                                                                  ? ("Player " + std::to_string(p) + " on this system").c_str()
+                                                                  ? (port_name(p) + " on this system").c_str()
                                                                   : input_layers::source_label(from, swapped, !b.is_none() ||
                                                                         (is_pad && r.trigger_axis >= 0)));
                                     }
@@ -9115,126 +10014,178 @@ void imgui_emusyne_app::render_settings_page_input()
                             ImGui::EndTable();
                         }
 
-                        // Analog axes: keyboard -/+ (and proportional pad-axis) binding. From the LIVE controller
-                        // when a game is running, else the static per-core descriptor -- so axes stay bindable and
-                        // clearable WITHOUT a game loaded, like the digital buttons above.
-                        {
-                            // auto_map: P1's pad drives the axis with no binding (a pad's own sticks and triggers).
-                            struct AxRow { int id; const char* name; bool auto_map; };
-                            AxRow axlist[16]; int naxl = 0;
-                            if (live && cptrs[p-1]->vec) {
-                                physical_io_device &controller = cptrs[p-1]->get();
-                                const device_interface_instance *interface = fsys->machine && fsys->machine->devices
-                                    ? fsys->machine->devices->find_interface(HID_CONTROLLER, &controller) : nullptr;
-                                // An axis that counts positions (the Steel Battalion's tuner and gear lever) is
-                                // set from its panel; its step buttons are what bind.
-                                for (auto& aa : controller.controller.analog_axes) {
-                                    if (naxl >= 16 || (aa.max && aa.max < 0x100)) continue;
-                                    bool auto_map = true;
-                                    if (interface && interface->description)
-                                        for (const hid_control_description &control : interface->description->controls)
-                                            if (control.kind == HCK_analog_axis &&
-                                                interface->resolved_control(control.id.value) == &aa)
-                                                auto_map = control.semantic_id.value.starts_with("controller.");
-                                    axlist[naxl++] = { (int)aa.id, aa.name, auto_map };
+                        // Analog controls: the controller type's axes (input_layers::resolve_axis), bindable without
+                        // a game running. Each takes a device axis in proportion, and keys or device inputs that push
+                        // it to either end; the player's own from the full GUI's earlier pages still come first.
+                        if (controls && controls->kind != HID_LIGHTGUN) {
+                            const device_interface_instance *live_interface = nullptr;
+                            if (live && cptrs[p-1]->vec && fsys->machine && fsys->machine->devices)
+                                live_interface = fsys->machine->devices->find_interface(HID_CONTROLLER, &cptrs[p-1]->get());
+                            struct axis_row {
+                                const hid_control_description *control;
+                                int axis_id;
+                                const HID_analog_axis *live;
+                            };
+                            std::vector<axis_row> axis_rows;
+                            int next_axis = 0;
+                            for (const hid_control_description &control : controls->controls) {
+                                if (control.kind != HCK_analog_axis) continue;
+                                axis_row row{&control, next_axis++, nullptr};
+                                if (live_interface && live_interface->description == controls) {
+                                    row.live = static_cast<const HID_analog_axis *>(live_interface->resolved_control(control.id.value));
+                                    if (row.live) row.axis_id = static_cast<int>(row.live->id);
                                 }
-                            } else {
-                                for (const core_axis_def &axis : catalog_input.axes)
-                                    if (naxl < 16)
-                                        axlist[naxl++] = {
-                                            axis.id,
-                                            axis.name,
-                                            true,
-                                        };
+                                axis_rows.push_back(row);
                             }
-                            const char* ckey = settings_cores[i].key;
-                            if (naxl > 0) {
+                            if (!axis_rows.empty()) {
                                 ImGui::Spacing();
-                                ImGui::TextDisabled("Analog axes: keyboard \xC2\xB1 (digital), or bind a real pad axis/trigger (proportional).");
-                                if (ImGui::BeginTable("##axtbl", 7,
-                                        ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchProp)) {
-                                    ImGui::TableSetupColumn("Axis", ImGuiTableColumnFlags_WidthStretch, 1.0f);
-                                    ImGui::TableSetupColumn("Key -", ImGuiTableColumnFlags_WidthStretch, 2.0f);
-                                    ImGui::TableSetupColumn("##cn", ImGuiTableColumnFlags_WidthFixed, 22.0f);
-                                    ImGui::TableSetupColumn("Key +", ImGuiTableColumnFlags_WidthStretch, 2.0f);
-                                    ImGui::TableSetupColumn("##cp", ImGuiTableColumnFlags_WidthFixed, 22.0f);
-                                    ImGui::TableSetupColumn("Pad", ImGuiTableColumnFlags_WidthStretch, 2.0f);
-                                    ImGui::TableSetupColumn("##cpad",ImGuiTableColumnFlags_WidthFixed, 22.0f);
+                                ImGui::SeparatorText("Analog controls");
+                                ImGui::TextDisabled("Axis: a stick, pedal or lever from any controller, in proportion. Ends: "
+                                                    "a key, button, hat or axis push that moves it all the way.");
+                                if (ImGui::BeginTable("##axtbl", 4, ImGuiTableFlags_BordersInnerV |
+                                                      ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp)) {
+                                    ImGui::TableSetupColumn("Control", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+                                    ImGui::TableSetupColumn("Axis", ImGuiTableColumnFlags_WidthStretch, 1.6f);
+                                    ImGui::TableSetupColumn("Low end", ImGuiTableColumnFlags_WidthStretch, 1.6f);
+                                    ImGui::TableSetupColumn("High end", ImGuiTableColumnFlags_WidthStretch, 1.6f);
                                     ImGui::TableHeadersRow();
-                                    for (int axrow = 0; axrow < naxl; axrow++) {
-                                        int axid = axlist[axrow].id;
-                                        ImGui::PushID(5000 + axrow + p * 100);
+                                    const float clear_w = ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.x;
+                                    for (size_t ri = 0; ri < axis_rows.size(); ++ri) {
+                                        const axis_row &row = axis_rows[ri];
+                                        const hid_control_description &control = *row.control;
+                                        const int axid = row.axis_id;
+                                        const input_layers::resolved_axis ra =
+                                            input_layers::resolve_axis(settings, dck, p, axid, device_type, control.id.value);
+                                        // A trigger's pull is its button row's; it rests at its low end, as an axis
+                                        // that rests at its minimum does.
+                                        const bool trigger = input_layers::mappable(control);
+                                        const bool one_sided = trigger || (row.live && row.live->neutral == row.live->min);
+                                        ImGui::PushID(7000 + static_cast<int>(ri) + p * 100);
                                         ImGui::TableNextRow();
                                         ImGui::TableSetColumnIndex(0);
                                         ImGui::AlignTextToFramePadding();
-                                        ImGui::TextUnformatted(axlist[axrow].name);
-                                        auto axslot = [&](bool positive, int colb, int colc) {
-                                            ImGui::PushID(positive ? 1 : 0); // unique IDs for the two "(none)" slots
-                                            bool capturing = (ic.player == p && ic.axis_id == axid && !ic.is_pad &&
-                                                              ic.axis_pos == positive && strcmp(ic.core_key, ckey) == 0);
-                                            ImGui::TableSetColumnIndex(colb);
-                                            if (capturing) {
-                                                ImGui::Button("Press a key...", ImVec2(-1, 0));
-                                                Binding cap = Binding::capture_any();
-                                                if (!cap.is_none()) { settings.set_input_axis(ckey, p, axid, positive, false, cap); ic.player = -1; ic.axis_id = -1; }
-                                                if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ic.player = -1;
+                                        ImGui::TextUnformatted(std::string(control.label).c_str());
+
+                                        const auto capturing = [&](int end, bool pad) {
+                                            return ic.player == p && ic.axis_id == axid && ic.axis_end == end &&
+                                                   ic.is_pad == pad && strcmp(ic.core_key, dck) == 0;
+                                        };
+                                        const auto start_capture = [&](int end, bool pad) {
+                                            snprintf(ic.core_key, sizeof(ic.core_key), "%s", dck);
+                                            ic.player = p; ic.dbcid = -1; ic.axis_id = axid; ic.axis_end = end; ic.is_pad = pad;
+                                        };
+                                        const auto stop_capture = [&] { ic.player = -1; ic.axis_id = -1; ic.axis_end = -1; ic.is_pad = false; };
+                                        const auto from_tooltip = [&](input_layers::source from) {
+                                            if (from == input_layers::source::none || !ImGui::IsItemHovered()) return;
+                                            ImGui::SetTooltip("From: %s", from == input_layers::source::player
+                                                                  ? (port_name(p) + " on this system").c_str()
+                                                                  : input_layers::source_label(from));
+                                        };
+                                        // One binding slot: its button (grey unless set on this page or the port's own),
+                                        // and x to clear it.
+                                        const auto slot = [&](int end, bool pad, input_layers::source from,
+                                                              const std::string &shown, const char *prompt) {
+                                            ImGui::PushID(end * 2 + (pad ? 1 : 0) + 2);
+                                            const bool own = from == input_layers::source::player ||
+                                                             from == input_layers::source::controller;
+                                            const float w = own ? ImGui::GetContentRegionAvail().x - clear_w : -1.0f;
+                                            if (capturing(end, pad)) {
+                                                ImGui::Button(prompt, ImVec2(w, 0));
+                                                const Binding got = Binding::capture_any(port_pad);
+                                                const bool accepted = end < 0 ? got.is_axis()
+                                                                    : pad ? got.is_device_input()
+                                                                          : got.source == BindingSource::Keyboard ||
+                                                                            got.source == BindingSource::MouseButton;
+                                                if (got.source == BindingSource::Keyboard && got.key == ImGuiKey_Escape) {
+                                                    stop_capture();
+                                                } else if (accepted) {
+                                                    settings.set_type_binding(device_type, input_layers::axis_type_control(control.id.value, end),
+                                                                              end < 0 || pad, got);
+                                                    input_layers::clear_player_axis_bindings(settings, dck, axid, end, end < 0 || pad);
+                                                    stop_capture();
+                                                }
                                             } else {
-                                                Binding b = settings.get_input_axis(ckey, p, axid, positive, false);
-                                                std::string nm = b.is_none() ? "(none)" : b.display_name();
-                                                if (b.is_none()) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-                                                if (ImGui::Button(nm.c_str(), ImVec2(-1, 0))) {
-                                                    snprintf(ic.core_key, sizeof(ic.core_key), "%s", ckey);
-                                                    ic.player = p; ic.dbcid = -1; ic.axis_id = axid; ic.axis_pos = positive; ic.is_pad = false;
-                                                }
-                                                if (b.is_none()) ImGui::PopStyleColor();
+                                                if (!own) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                                                if (ImGui::Button(shown.c_str(), ImVec2(w, 0))) start_capture(end, pad);
+                                                if (!own) ImGui::PopStyleColor();
+                                                from_tooltip(from);
                                             }
-                                            ImGui::TableSetColumnIndex(colc);
-                                            if (!settings.get_input_axis(ckey, p, axid, positive, false).is_none())
-                                                if (ImGui::SmallButton(positive ? "x##axp" : "x##axn")) {
-                                                    settings.clear_input_axis(ckey, p, axid, positive, false);
-                                                    if (ic.player == p && ic.axis_id == axid && ic.axis_pos == positive) ic.player = -1;
+                                            if (own) {
+                                                ImGui::SameLine();
+                                                if (ImGui::Button("x", ImVec2(ImGui::GetFrameHeight(), 0))) {
+                                                    if (from == input_layers::source::player)
+                                                        input_layers::clear_player_axis_bindings(settings, dck, axid, end, end < 0 || pad, p);
+                                                    else
+                                                        settings.clear_type_binding(device_type, input_layers::axis_type_control(control.id.value, end),
+                                                                                    end < 0 || pad);
+                                                    if (capturing(end, pad)) stop_capture();
                                                 }
+                                            }
                                             ImGui::PopID();
                                         };
-                                        // Proportional gamepad-axis slot (sticks + triggers). Stored once at positive=true,pad=true;
-                                        // axis_positive encodes "not inverted". Capture accepts ONLY a real pad axis deflection.
-                                        auto pad_axslot = [&](int colb, int colc) {
-                                            ImGui::PushID(2); // distinct from the two keyboard slots (0/1)
-                                            bool capturing = (ic.player == p && ic.axis_id == axid && ic.is_pad &&
-                                                              strcmp(ic.core_key, ckey) == 0);
-                                            ImGui::TableSetColumnIndex(colb);
-                                            if (capturing) {
-                                                ImGui::Button("Move an axis...", ImVec2(-1, 0));
-                                                Binding cap = Binding::capture_any();
-                                                if (cap.source == BindingSource::GamepadAxis) {
-                                                    settings.set_input_axis(ckey, p, axid, true, /*pad=*/true, cap);
-                                                    ic.player = -1; ic.axis_id = -1; ic.is_pad = false;
+
+                                        // The axis that follows in proportion.
+                                        ImGui::TableSetColumnIndex(1);
+                                        {
+                                            input_layers::source from = ra.proportional_from;
+                                            std::string shown = input_layers::binding_name(ra.proportional);
+                                            if (ra.proportional.is_none()) {
+                                                shown = "(none)";
+                                                // Unbound, a pad's own stick or trigger drives it from the port's pad,
+                                                // unless the trigger's button row bound its pull.
+                                                bool pulled_elsewhere = false;
+                                                if (trigger) {
+                                                    const input_layers::resolved r =
+                                                        input_layers::resolve(settings, dck, row_system, p, device_type, control);
+                                                    if (r.pad_from != input_layers::source::built_in || r.pad_swapped) {
+                                                        pulled_elsewhere = true;
+                                                        if (r.pad.is_axis()) shown = input_layers::binding_name(r.pad) + " (pull)";
+                                                    }
                                                 }
-                                                if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) { ic.player = -1; ic.is_pad = false; }
-                                            } else {
-                                                Binding b = settings.get_input_axis(ckey, p, axid, true, /*pad=*/true);
-                                                bool none = b.is_none();
-                                                std::string nm = none ? (p == 1 && axlist[axrow].auto_map ? "(auto)" : "(none)")
-                                                                      : b.display_name();
-                                                if (none) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-                                                if (ImGui::Button(nm.c_str(), ImVec2(-1, 0))) {
-                                                    snprintf(ic.core_key, sizeof(ic.core_key), "%s", ckey);
-                                                    ic.player = p; ic.dbcid = -1; ic.axis_id = axid; ic.axis_pos = true; ic.is_pad = true;
+                                                const int auto_axis = gp_auto_axis(row.live ? row.live->name : std::string(control.id.value).c_str());
+                                                if (!pulled_elsewhere && auto_axis >= 0 && control.semantic_id.value.starts_with("controller.")) {
+                                                    const char *n = SDL_GetGamepadStringForAxis(static_cast<SDL_GamepadAxis>(auto_axis));
+                                                    shown = std::string("Pad ") + (n ? n : "?");
+                                                    from = input_layers::source::built_in;
                                                 }
-                                                if (none) ImGui::PopStyleColor();
                                             }
-                                            ImGui::TableSetColumnIndex(colc);
-                                            if (!settings.get_input_axis(ckey, p, axid, true, /*pad=*/true).is_none())
-                                                if (ImGui::SmallButton("x##axpad")) {
-                                                    settings.clear_input_axis(ckey, p, axid, true, /*pad=*/true);
-                                                    if (ic.player == p && ic.axis_id == axid && ic.is_pad) ic.player = -1;
+                                            slot(-1, true, from, shown,
+                                                 one_sided ? "Press it..." : "Move to the high end...");
+                                            if (!ra.proportional.is_none()) {
+                                                bool inverted = !ra.proportional.axis_positive;
+                                                if (ImGui::Checkbox("Invert", &inverted)) {
+                                                    Binding flipped = ra.proportional;
+                                                    flipped.axis_positive = !inverted;
+                                                    if (ra.proportional_from == input_layers::source::player)
+                                                        settings.set_input_axis(dck, p, axid, true, true, flipped);
+                                                    else
+                                                        settings.set_type_binding(device_type, input_layers::axis_type_control(control.id.value, -1),
+                                                                                  true, flipped);
                                                 }
-                                            ImGui::PopID();
-                                        };
-                                        bool is_trig = strstr(axlist[axrow].name, "trig") != nullptr;
-                                        if (!is_trig) axslot(false, 1, 2); // sticks: Key - (low). Triggers rest at 0 -> no Key -.
-                                        axslot(true, 3, 4); // Key + (high / trigger press = full 0xFF)
-                                        pad_axslot(5, 6); // real gamepad axis (proportional)
+                                                if (ImGui::IsItemHovered())
+                                                    ImGui::SetTooltip("Turn the axis over: its other end is the control's high end.");
+                                            }
+                                        }
+                                        // The ends: a key on the first line, a controller's input on the second.
+                                        for (int end = 0; end < 2; ++end) {
+                                            ImGui::TableSetColumnIndex(2 + end);
+                                            if (trigger) {
+                                                ImGui::AlignTextToFramePadding();
+                                                ImGui::TextDisabled(end ? "Pull: the button rows above" : "Rests here");
+                                                continue;
+                                            }
+                                            if (one_sided && end == 0) {
+                                                ImGui::AlignTextToFramePadding();
+                                                ImGui::TextDisabled("Rests here");
+                                                continue;
+                                            }
+                                            slot(end, false, ra.key_from[end],
+                                                 ra.key[end].is_none() ? std::string("Key: (none)") : "Key: " + input_layers::binding_name(ra.key[end]),
+                                                 "Press a key...");
+                                            slot(end, true, ra.pad_from[end],
+                                                 ra.pad[end].is_none() ? std::string("Controller: (none)") : input_layers::binding_name(ra.pad[end]),
+                                                 "Press a button...");
+                                        }
                                         ImGui::PopID();
                                     }
                                     ImGui::EndTable();
@@ -10662,8 +11613,7 @@ void imgui_emusyne_app::render_main_menu_bar()
 #endif
         ImGui::Separator();
         if (ImGui::MenuItem("Open Saves Folder")) {
-            std::string path = settings.get_saves_dir();
-            if (path.empty()) path = AppSettings::default_saves_dir();
+            const std::string path = settings.saves_dir_in_use();
             if (!path.empty()) SDL_OpenURL(("file://" + path).c_str());
         }
         if (ImGui::MenuItem("Performance Log", nullptr, settings.get_setting_int("perf_log", 1) != 0))
@@ -10864,7 +11814,7 @@ void imgui_emusyne_app::render_main_menu_bar()
         // Play / Pause toggle
         bool is_playing = has_sys && (fsys->run_state == FSS_play);
         if (ImGui::MenuItem(is_playing ? "Pause" : "Play", nullptr, false, has_sys)) {
-            if (is_playing) do_pause();
+            if (is_playing) pause_unless_online();
             else            do_play();
         }
         const bool powered_on = has_sys && fsys->machine && fsys->machine->devices &&
@@ -10904,6 +11854,8 @@ void imgui_emusyne_app::render_main_menu_bar()
         if ((has_sys ? which == jsm::systems::XBOX : console.shows_system(jsm::systems::XBOX)) &&
             ImGui::MenuItem("Xbox Saves", nullptr, show_xbox_saves))
             show_xbox_saves = !show_xbox_saves;
+        if (which == jsm::systems::XBOX && ImGui::MenuItem("Controllers and Peripherals", nullptr, show_xbox_peripherals, has_sys))
+            show_xbox_peripherals = !show_xbox_peripherals;
 #endif
 #if EMUSYNE_HAS_CORE(xbox360)
         // With no machine, on the 360's screens too: content is chosen before a game starts.
@@ -10938,41 +11890,53 @@ void imgui_emusyne_app::render_main_menu_bar()
             bool sys_has_controller = false;
             bool sys_has_keyboard   = false;
             if (fsys) {
-                sys_has_controller = fsys->io.controller1.vec;
+                sys_has_controller = fsys->io.controller1.vec || fsys->io.controller2.vec || fsys->io.controller3.vec ||
+                                     fsys->io.controller4.vec || fsys->io.lightguns[0].vec ||
+                                     fsys->io.lightguns[1].vec || fsys->io.lightguns[2].vec ||
+                                     fsys->io.lightguns[3].vec;
                 sys_has_keyboard = fsys->io.keyboard.vec;
             }
             if (sys_has_controller) {
-                // One entry per connected controller ("Virtual Controller 1/2/..."), each toggling that
-                // window's visibility (also closable via the window's [X]). Enabling one turns the overlay
-                // master on. Falls back to a single item if no per-port info is available.
+                // One entry per connected controller or light gun ("Virtual Controller 1", "Virtual Light Gun
+                // 2"...), by the port it is on as its window is, each toggling that port's window (also closable
+                // via the window's [X]). Enabling one turns the overlay master on. Follows the ports as the
+                // Peripherals pickers change them. Falls back to a single item with none connected.
                 bool master = settings.get_show_virtual_controller_global();
-                full_system::pio_ref *vports[4] = {
-                    &fsys->io.controller1, &fsys->io.controller2, &fsys->io.controller3, &fsys->io.controller4
-                };
-                int shown = 0;
+                struct virtual_item { int port; bool gun, steel_battalion; };
+                std::vector<virtual_item> items;
+                if (fsys->machine && fsys->machine->devices) {
+                    const emulation_session &session = *fsys->machine->devices;
+                    for (const device_interface_instance *interface : session.interfaces()) {
+                        if (interface->kind != HID_CONTROLLER && interface->kind != HID_LIGHTGUN) continue;
+                        const auto *cpio = static_cast<const physical_io_device *>(interface->resolved_object());
+                        if (!cpio || !cpio->connected || !cpio->enabled) continue;
+                        items.push_back({catalog_interface_port(session, *interface), interface->kind == HID_LIGHTGUN,
+                                         interface->kind == HID_CONTROLLER && steel_battalion_controls(fsys, cpio)});
+                    }
+                }
+                std::stable_sort(items.begin(), items.end(),
+                                 [](const virtual_item &a, const virtual_item &b) { return a.port < b.port; });
                 bool steel_battalion_shown = false;
-                for (int p = 0; p < 4; p++) {
-                    if (!vports[p]->vec) continue;
-                    physical_io_device& cpio = vports[p]->get();
-                    if (!cpio.connected || !cpio.enabled) continue;
-                    shown++;
+                for (const virtual_item &item : items) {
                     // A Steel Battalion controller has its panel instead, one item for them all.
-                    if (steel_battalion_controls(fsys, &cpio)) {
+                    if (item.steel_battalion) {
                         const bool open = steel_battalion_panel_open(settings);
                         if (!steel_battalion_shown && ImGui::MenuItem("Steel Battalion Panel", nullptr, open))
                             set_steel_battalion_panel_open(settings, !open);
                         steel_battalion_shown = true;
                         continue;
                     }
-                    bool* op = vctrl_open_ptr(p + 1);
+                    bool* op = vctrl_open_ptr(item.port);
                     bool vis = master && *op;
-                    char lbl[28]; snprintf(lbl, sizeof lbl, "Virtual Controller %d", p + 1);
+                    char lbl[40];
+                    snprintf(lbl, sizeof lbl, "%s %d##vctrl_%d", item.gun ? "Virtual Light Gun" : "Virtual Controller",
+                             item.port, item.port);
                     if (ImGui::MenuItem(lbl, nullptr, vis)) {
                         if (!vis) { settings.set_show_virtual_controller_global(true); *op = true; }
                         else      { *op = false; }
                     }
                 }
-                if (shown == 0) {
+                if (items.empty()) {
                     bool vc = master;
                     if (ImGui::MenuItem("Virtual Controller", nullptr, vc))
                         settings.set_show_virtual_controller_global(!vc);
@@ -11458,7 +12422,7 @@ void imgui_emusyne_app::render_media_window()
         if (ImGui::Button("Choose Folder...")) {
             std::string start = fsys->shared_folder_path.empty() ? std::string()
                                                                  : fsys->shared_folder_path;
-            const char *p = tinyfd_selectFolderDialog("Share Folder With Guest",
+            const char *p = select_folder_dialog("Share Folder With Guest",
                                                       start.empty() ? nullptr : start.c_str());
             if (p) fsys->mount_shared_folder(p, share_folder_read_only);
         }
@@ -11482,6 +12446,32 @@ void imgui_emusyne_app::render_media_window()
     ImGui::End();
     if (show_media != open) settings.set_show_media(open); // X button closed it
     show_media = open;
+}
+
+void imgui_emusyne_app::load_state_slot_previews()
+{
+    if (!fsys) return;
+    if (save_manager_cache_owner != fsys) invalidate_save_manager_cache();
+    // One attempt per slot until the cache is invalidated (a save, another game).
+    for (int s = 0; s <= 9; s++) {
+        auto &sc = save_manager_slot_cache[s];
+        if (sc.attempted) continue;
+        sc.attempted = true;
+
+        slot_thumbnail info;
+        if (fsys->read_slot_thumbnail(s, info)) {
+            sc.populated  = true;
+            sc.timestamp  = std::move(info.timestamp);
+            if (info.valid && info.width > 0 && info.height > 0) {
+                sc.thumb = std::make_unique<my_texture>();
+                char lbl[32];
+                snprintf(lbl, sizeof(lbl), "savemgr_slot%d", s);
+                sc.thumb->setup(device, lbl, info.width, info.height);
+                sc.thumb->upload_data(info.rgba.data(), info.rgba.size(),
+                                      info.width, info.height);
+            }
+        }
+    }
 }
 
 void imgui_emusyne_app::invalidate_save_manager_cache()
@@ -11529,13 +12519,16 @@ void imgui_emusyne_app::render_peripheral_tree()
                 profile_game_id);
             selected_profile = settings.get_selected_peripheral_profile(fsys->sys->kind,
                 game_profile_selection ? std::string_view(profile_game_id) : std::string_view{});
+            // A first Default: the machine's own layout (not a game's, nor the pads' plugs).
             peripheral_profile existing_default;
             if (selected_profile == "Default" &&
                 !settings.get_peripheral_profile(fsys->sys->kind, "Default", existing_default)) {
-                session_error capture_error;
-                if (session.capture_peripheral_profile(fsys->machine->root_device_id, existing_default,
-                        capture_error))
-                    settings.save_peripheral_profile(fsys->sys->kind, "Default", existing_default);
+                if (fsys->has_construction_layout) {
+                    settings.save_peripheral_profile(fsys->sys->kind, "Default", fsys->construction_layout);
+                } else if (!settings.has_game_port_layout(fsys->sys->kind, fsys->port_layout_key) &&
+                           fsys->capture_layout(existing_default)) {
+                    settings.save_peripheral_profile(fsys->sys->kind, "Default", fsys->layout_to_save(existing_default));
+                }
             }
 
             if (!profile_game_id.empty()) {
@@ -11652,11 +12645,17 @@ void imgui_emusyne_app::render_peripheral_tree()
             }
         };
         if (!topology_changed) render_ports(fsys->machine->root_device_id, 0);
-        if (topology_changed) {
-            peripheral_profile profile;
-            session_error profile_error;
-            if (session.capture_peripheral_profile(fsys->machine->root_device_id, profile, profile_error))
-                settings.save_peripheral_profile(fsys->sys->kind, selected_profile.c_str(), profile);
+        if (topology_changed) save_port_layout();
+        // Where a change here is kept: the game's own layout, made by its first change.
+        if (drew_peripherals && !fsys->port_layout_key.empty() &&
+            !settings.has_game_peripheral_profile_selection(fsys->sys->kind, fsys->peripheral_profile_game_id())) {
+            std::string game;
+            if (port_layout_saved_for_game(&game)) {
+                ImGui::TextDisabled("Saved for %s", game.c_str());
+                if (ImGui::Button("Reset to the default layout")) reset_port_layout();
+            } else {
+                ImGui::TextDisabled("The default layout; a change here is saved for %s", game.c_str());
+            }
         }
         if (drew_peripherals) ImGui::Spacing();
 }
@@ -11830,6 +12829,18 @@ void imgui_emusyne_app::render_machine_configuration_window()
     ImGui::End();
 }
 
+// The Xbox's ports and what is plugged into them: a controller or a light gun in each, a Communicator or memory unit
+// in a controller's slots. The Xbox has no Machine Configuration window (its disk is in Settings, its disc in Media).
+void imgui_emusyne_app::render_xbox_peripherals_window()
+{
+    if (!show_xbox_peripherals || !fsys || !fsys->sys || fsys->sys->kind != jsm::systems::XBOX || !fsys->machine ||
+        !fsys->machine->devices)
+        return;
+    ImGui::SetNextWindowSize(ImVec2(520, 0), ImGuiCond_Appearing);
+    if (ImGui::Begin("Controllers and Peripherals", &show_xbox_peripherals)) render_peripheral_tree();
+    ImGui::End();
+}
+
 void imgui_emusyne_app::render_save_manager()
 {
     // Gate on real save-state support: DC (has.save_state=false) must never show it, even if a stale
@@ -11865,26 +12876,7 @@ void imgui_emusyne_app::render_save_manager()
     const char *ck    = AppSettings::sys_to_core_key(which);
     int  cur_slot     = settings.get_state_slot(ck);
 
-    // Lazy-load slot thumbnails (one attempt per slot per cache lifetime)
-    for (int s = 0; s <= 9; s++) {
-        auto &sc = save_manager_slot_cache[s];
-        if (sc.attempted) continue;
-        sc.attempted = true;
-
-        slot_thumbnail info;
-        if (fsys->read_slot_thumbnail(s, info)) {
-            sc.populated  = true;
-            sc.timestamp  = std::move(info.timestamp);
-            if (info.valid && info.width > 0 && info.height > 0) {
-                sc.thumb = std::make_unique<my_texture>();
-                char lbl[32];
-                snprintf(lbl, sizeof(lbl), "savemgr_slot%d", s);
-                sc.thumb->setup(device, lbl, info.width, info.height);
-                sc.thumb->upload_data(info.rgba.data(), info.rgba.size(),
-                                      info.width, info.height);
-            }
-        }
-    }
+    load_state_slot_previews();
 
     // Layout: 5-column grid; thumbnails scale to fill each cell
     const float lhs     = ImGui::GetTextLineHeightWithSpacing();
@@ -12636,6 +13628,7 @@ void imgui_emusyne_app::start_benchmark(const char *zip_path, bool exit_on_end)
     }
     const char *ck = AppSettings::sys_to_core_key(spec.system);
     bench_saved_settings = settings; // restored in finalize_benchmark (NOT mid-run -- see application.h)
+    settings.set_transient_session(true); // the run's media paths (removable_storage_last_*) never reach the ini
     // Force a native 1:1 render target (640x480, no SSAA) so a .zip result is comparable across users
     // regardless of their window size / 4K session. The zip's own options apply AFTER, so a stress-test .zip
     // can still deliberately override. The actual target size is recorded in the result either way.
@@ -13563,8 +14556,7 @@ void imgui_emusyne_app::load_media_into_slot(physical_io_device &pio, const char
     jsm::systems system = fsys->sys->kind;
     EmuThread::Guard mtg(emu_thread); // MT: tray cycle + store rebind must not race the emu worker
     if (!insert_media_with_recording(pio, path, false)) {
-        tinyfd_messageBox("Could not attach media", "The selected file could not be attached to this device.",
-            "ok", "error", 0);
+        show_app_notice("Could not attach media", "The selected file could not be attached to this device.");
         return;
     }
     const resource_description *resource = fsys->machine && fsys->machine->devices
@@ -13611,6 +14603,24 @@ static bool gui_system_chosen(jsm::systems system, const AppSettings &settings)
     return !family || gui_family_chosen(settings, *family);
 }
 
+// The PC and the Xbox run in the resident VM, as do the Dreamcast and the Xbox 360 on Apple Silicon. Without it
+// Emusyne still starts (its saves, settings and library need none); such a machine says why as it is loaded.
+bool imgui_emusyne_app::machine_can_run(jsm::systems system)
+{
+    // A build whose host runs these machines in a VM (WHP, KVM, HVF) needs the VM for them, with no fallback.
+    // Android's process host runs them in the app itself; a Windows build without WHP support runs no x86 machine.
+    const bool x86 = jsm::pc_system(system) || system == jsm::systems::XBOX;
+    const bool needs_vm = el1::default_resident() &&
+        (x86 || ((system == jsm::systems::DREAMCAST || system == jsm::systems::XBOX360) && el1::dreamcast_resident()));
+    const bool cannot_run = x86 && el1::x86_machines_cannot_run();
+    if ((!needs_vm || resident_ready || legacy_requested) && !cannot_run) return true;
+    std::fprintf(stderr, "[emusyne] %s cannot run: %s\n", AppSettings::sys_to_label(system), el1::unavailable_reason);
+    load_error_title = std::string(AppSettings::sys_to_label(system)) + " cannot run on this PC yet.";
+    load_error_message = el1::unavailable_reason;
+    show_load_error = true;
+    return false;
+}
+
 void imgui_emusyne_app::refuse_system_off(jsm::systems system)
 {
     load_error_title = "That system is turned off.";
@@ -13646,6 +14656,7 @@ void imgui_emusyne_app::load_path_for_system(jsm::systems system, const char *pa
         settings_nav = 6;
         return;
     }
+    if (!machine_can_run(system)) return;
     if (!check_required_bios_or_warn(system)) {
         bios_resume = {bios_resume_kind::load_path, system, path_owned, is_folder};
         return;
@@ -13819,7 +14830,7 @@ void imgui_emusyne_app::finish_load_post_steps(jsm::systems system, const char *
     // A hard disk another program has open (xemu) is not opened, and the machine does not start.
     if (!fsys->worked && !fsys->media_refusal.empty()) {
         const std::string detail = std::string(path) + "\n\n" + fsys->media_refusal + ".";
-        tinyfd_messageBox("Could not open the hard disk", detail.c_str(), "ok", "error", 0);
+        show_app_notice("Could not open the hard disk", detail);
         return;
     }
     // Apply saved runtime core options.
@@ -13868,6 +14879,7 @@ void imgui_emusyne_app::boot_bios_for_system(jsm::systems system)
         settings_nav = 6;
         return;
     }
+    if (!machine_can_run(system)) return;
     if (!check_required_bios_or_warn(system)) {
         bios_resume = {bios_resume_kind::boot, system};
         return;
@@ -13899,6 +14911,10 @@ void imgui_emusyne_app::boot_bios_for_system(jsm::systems system)
 void imgui_emusyne_app::load_machine_bundle(const char *path, const char *media)
 {
     app_trace::mark("loading the machine %s", path ? path : "(none)");
+    if (bundle_answers.bundle != (path ? path : "")) {
+        bundle_answers = {};
+        bundle_answers.bundle = path ? path : "";
+    }
     machine_bundle_manifest manifest;
     if (path && std::filesystem::path(path).extension() == ".xmachine") {
         load_error_title = "Xbox .xmachine files are retired.";
@@ -13961,55 +14977,88 @@ void imgui_emusyne_app::load_machine_bundle(const char *path, const char *media)
             continue;
         }
 
-        const std::string label = reference ? std::string(reference->label) : binding->slot_id;
-        const std::string message = label + " was mounted from:\n" + binding->backing_path +
-            "\n\nYes: locate it\nNo: continue with this slot empty\nCancel: cancel opening the machine";
-        const int choice = tinyfd_messageBox("Mounted media is missing", message.c_str(), "yesnocancel", "warning", 1);
-        if (!choice) {
-            std::fprintf(stderr, "[gui] the machine was not opened: its %s is missing (%s)\n", label.c_str(),
-                         binding->backing_path.c_str());
-            return;
-        }
-        if (choice == 2) {
-            binding = manifest.topology.resource_bindings.erase(binding);
+        // Answered already (bundle_answers): the file found instead, or the slot left empty.
+        if (const auto known = bundle_answers.media.find(binding->slot_id); known != bundle_answers.media.end()) {
+            if (known->second.empty()) {
+                binding = manifest.topology.resource_bindings.erase(binding);
+                continue;
+            }
+            binding->backing_path = known->second;
+            ++binding;
             continue;
         }
 
-        const std::filesystem::path previous(binding->backing_path);
-        const std::string start = previous.has_parent_path() ? previous.parent_path().string() : std::string();
-        const char *replacement{};
-        if (directory)
-            replacement = tinyfd_selectFolderDialog(("Locate " + label).c_str(), start.c_str());
-        else if (resource) {
-            dialog_filter_list filters;
-            filters.add_extensions(resource->accepted_file_extensions);
-            filters.finish(false);
-            replacement = tinyfd_openFileDialog(("Locate " + label).c_str(), start.c_str(), filters.count(),
-                filters.data(), nullptr, 0);
-        }
-        if (!replacement || !replacement[0]) return;
-        binding->backing_path = replacement;
-        ++binding;
+        // Asked in the GUI itself (show_app_notice); its answer opens the machine again from the top.
+        const std::string label = reference ? std::string(reference->label) : binding->slot_id;
+        const std::string missing = binding->backing_path;
+        show_app_notice("Mounted media is missing", label + " was mounted from:\n" + missing,
+            {"Locate it", "Continue with this slot empty", "Cancel opening the machine"},
+            [this, bundle = std::string(path ? path : ""), launch = std::string(media ? media : ""), slot = binding->slot_id,
+             label, missing, directory, resource](int answer) {
+                if (answer == 2) {
+                    std::fprintf(stderr, "[gui] the machine was not opened: its %s is missing (%s)\n", label.c_str(),
+                                 missing.c_str());
+                    bundle_answers = {};
+                    return;
+                }
+                std::string found;
+                if (answer == 0) {
+                    const std::filesystem::path previous(missing);
+                    const std::string start = previous.has_parent_path() ? previous.parent_path().string() : std::string();
+                    const char *replacement{};
+                    if (directory)
+                        replacement = select_folder_dialog(("Locate " + label).c_str(), start.c_str());
+                    else if (resource) {
+                        dialog_filter_list filters;
+                        filters.add_extensions(resource->accepted_file_extensions);
+                        filters.finish(false);
+                        replacement = tinyfd_openFileDialog(("Locate " + label).c_str(), start.c_str(),
+                                                            filters.count(), filters.data(), nullptr, 0);
+                    }
+                    if (!replacement || !replacement[0]) {
+                        bundle_answers = {};
+                        return;
+                    }
+                    found = replacement;
+                }
+                bundle_answers.media[slot] = found;
+                load_machine_bundle(bundle.c_str(), launch.empty() ? nullptr : launch.c_str());
+            });
+        return;
     }
 
     if (!manifest.shared_folder_path.empty()) {
         std::error_code error;
-        if (!std::filesystem::is_directory(manifest.shared_folder_path, error) || error) {
-            const std::string message = "The shared folder could not be found:\n" + manifest.shared_folder_path +
-                "\n\nYes: locate it\nNo: continue without a shared folder\nCancel: cancel opening the machine";
-            const int choice =
-                tinyfd_messageBox("Shared folder is missing", message.c_str(), "yesnocancel", "warning", 1);
-            if (!choice) return;
-            if (choice == 2)
-                manifest.shared_folder_path.clear();
-            else {
-                const char *replacement = tinyfd_selectFolderDialog("Locate shared folder",
-                    std::filesystem::path(manifest.shared_folder_path).parent_path().string().c_str());
-                if (!replacement || !replacement[0]) return;
-                manifest.shared_folder_path = replacement;
-            }
+        if (bundle_answers.shared_answered) {
+            manifest.shared_folder_path = bundle_answers.shared_folder;
+        } else if (!std::filesystem::is_directory(manifest.shared_folder_path, error) || error) {
+            // Asked in the GUI itself, as the missing media above: its answer opens the machine again.
+            const std::string missing = manifest.shared_folder_path;
+            show_app_notice("Shared folder is missing", "The shared folder could not be found:\n" + missing,
+                {"Locate it", "Continue without a shared folder", "Cancel opening the machine"},
+                [this, bundle = std::string(path ? path : ""), launch = std::string(media ? media : ""), missing](int answer) {
+                    if (answer == 2) {
+                        bundle_answers = {};
+                        return;
+                    }
+                    std::string found;
+                    if (answer == 0) {
+                        const char *replacement = select_folder_dialog("Locate shared folder",
+                            std::filesystem::path(missing).parent_path().string().c_str());
+                        if (!replacement || !replacement[0]) {
+                            bundle_answers = {};
+                            return;
+                        }
+                        found = replacement;
+                    }
+                    bundle_answers.shared_answered = true;
+                    bundle_answers.shared_folder = found;
+                    load_machine_bundle(bundle.c_str(), launch.empty() ? nullptr : launch.c_str());
+                });
+            return;
         }
     }
+    bundle_answers = {}; // every question answered: the next opening asks again
 
     // PC_CPU_MHZ=N: deliberate experiment override for machine bundles — rebuild the bundle's
     // construction at a different guest CPU clock, keeping the disk, hardware topology, and
@@ -14152,6 +15201,7 @@ void imgui_emusyne_app::load_machine_bundle(const char *path, const char *media)
 void imgui_emusyne_app::build_machine_bundle(const char *path, const machine_bundle_manifest &manifest,
                                              const std::string &media_path)
 {
+    if (!machine_can_run(manifest.system)) return;
     windows.num = 0;
     which = manifest.system;
     fsys = create_fsys();
@@ -14820,10 +15870,12 @@ void imgui_emusyne_app::do_setup_onstart()
 {
     // Resolve the profile mode from disk before any UI (this runs in main() before SDL/ImGui exist): prefer
     // a portable ini in the cwd, else the installed per-OS ini; load from whichever exists. If neither, defer
-    // the load and let render_first_run_modal() pick a mode + create the ini on first launch.
+    // the load and let render_first_run_modal() pick a mode + create the ini on first launch. A Flatpak keeps
+    // its settings in its own folder, as an Android app does: no portable ini is looked for, nothing to pick.
     namespace fs = std::filesystem;
     std::error_code ec;
-    if (fs::exists(settings.portable_ini_path(), ec) && !ec) {
+    const bool flatpak = host().flatpak;
+    if (!flatpak && fs::exists(settings.portable_ini_path(), ec) && !ec) {
         settings.set_profile_mode(AppSettings::ProfileMode::Portable);
         settings.load();
         apply_compatibility_settings(settings);
@@ -14838,7 +15890,13 @@ void imgui_emusyne_app::do_setup_onstart()
         settings.load();
         apply_compatibility_settings(settings);
 #else
-        needs_first_run = true; // nothing on disk yet -- settings stay at in-memory defaults until the pick
+        if (flatpak) { // as Android's
+            settings.set_profile_mode(AppSettings::ProfileMode::Installed);
+            settings.load();
+            apply_compatibility_settings(settings);
+        } else {
+            needs_first_run = true; // nothing on disk yet -- settings stay at in-memory defaults until the pick
+        }
 #endif
     }
     // "Async workers": configure the shared pool BEFORE any client lazily starts it (resizing a live pool
@@ -14927,6 +15985,7 @@ int imgui_emusyne_app::do_setup_before_mainloop()
                          "Startup core mode is disabled in Settings > Experimental Cores\n");
             return -1;
         }
+        if (!machine_can_run(which)) return 0; // the GUI stays up to say why
         if (!check_required_bios_or_warn(which))
             return 0;
         // SYSTEM:- powers the machine on with no media, as the menu's boot of its BIOS does (a
@@ -15481,13 +16540,13 @@ bool imgui_emusyne_app::tick_machine_import()
     }
     if (!succeeded) {
         fsys->bind_launch_resource(machine_import.slot_id, machine_import.source.c_str(), CAP_power_on, false, false);
-        tinyfd_messageBox("Could not import hard disk", machine_import.error.c_str(), "ok", "error", 0);
+        show_app_notice("Could not import hard disk", machine_import.error);
         return true;
     }
     if (!fsys->bind_launch_resource(machine_import.slot_id, machine_import.destination.c_str(), CAP_power_on,
         false, false)) {
         fsys->bind_launch_resource(machine_import.slot_id, machine_import.source.c_str(), CAP_power_on, false, false);
-        tinyfd_messageBox("Could not attach machine", "The imported disk could not be attached.", "ok", "error", 0);
+        show_app_notice("Could not attach machine", "The imported disk could not be attached.");
         return true;
     }
     remember_media_directory(settings, fsys->sys->kind, machine_import.destination.c_str());
@@ -15500,8 +16559,7 @@ std::string imgui_emusyne_app::own_xbox_machine_path(const AppSettings &settings
     // A build without the Xbox core has no Xbox (its key is null), so no disk of its own.
     const char *xbox = AppSettings::sys_to_core_key(jsm::systems::XBOX);
     if (!xbox) return {};
-    std::string saves = settings.get_saves_dir();
-    if (saves.empty()) saves = AppSettings::default_saves_dir();
+    const std::string saves = settings.saves_dir_in_use();
     return (std::filesystem::path(saves) / xbox / "Xbox.qcow2").string();
 }
 
@@ -15519,6 +16577,14 @@ static bool make_xbox_disk(AppSettings &settings, const std::string &path, std::
     }
     std::fprintf(stderr, "[xbox] a new hard disk: %s\n", path.c_str());
     settings.note_xbox_disk_made(path);
+    // A console of its own, unless the BIOS folder's eeprom.bin is to be every machine's.
+    bool console_supplied = false;
+    for (const BIOSCheckResult &r : bios_check(jsm::systems::XBOX, bios_get_sources(jsm::systems::XBOX, settings)))
+        if (r.file && r.file->filename == "eeprom.bin") console_supplied = r.status != bios_status::missing;
+    std::string why;
+    if (!console_supplied && !xbox_save_files::new_machine_nvram(path, why))
+        std::fprintf(stderr, "[xbox] the new machine's EEPROM was not written (%s): it starts from the shared one\n",
+                     why.c_str());
     return true;
 }
 
@@ -15573,19 +16639,29 @@ bool imgui_emusyne_app::choose_xbox_disk(std::string &error)
     error.clear();
     const std::string start = existing_dialog_dir(xbox_default_disk(), true);
     const char *patterns[]{"*.qcow2"};
-    const char *picked = tinyfd_openFileDialog("Choose the Xbox hard disk", start.c_str(), 1, patterns, "Xbox hard disk (.qcow2)", 0);
-    if (!picked || !picked[0]) return false;
-    const std::string chosen = picked;
+    std::string chosen; // a UI script's answer (ui_script_answer), else the dialog's
+    if (!ui_script_answer(chosen)) {
+        const char *picked = tinyfd_openFileDialog("Choose the Xbox hard disk", start.c_str(), 1, patterns,
+                                                   "Xbox hard disk (.qcow2)", 0);
+        chosen = picked ? picked : "";
+    }
+    if (chosen.empty()) return false;
     if (!machine_container::is_qcow2(chosen)) {
         error = "That file is not a .qcow2 hard disk.";
         return false;
     }
-    if (!settings.xbox_disk_made_here(chosen) &&
-        !tinyfd_messageBox("Use this hard disk",
+    if (!settings.xbox_disk_made_here(chosen)) {
+        // Another emulator's disk: asked first in the GUI itself (show_app_notice), and chosen on its OK.
+        show_app_notice("Use this hard disk",
             "Emusyne plays on this hard disk and writes to it, as xemu does. To keep the disk as it is now, choose "
             "Cancel, make a copy of it, and use the copy.\n\nClose xemu first: a disk cannot be open in both.",
-            "okcancel", "warning", 0))
+            {"OK", "Cancel"}, [this, chosen](int answer) {
+                if (answer != 0) return;
+                settings.set_xbox_hard_disk(chosen);
+                if (console.active && fsys) console.notify("The game playing now keeps its hard disk until it starts again");
+            });
         return false;
+    }
     settings.set_xbox_hard_disk(chosen);
     return true;
 }
@@ -15629,8 +16705,11 @@ void imgui_emusyne_app::render_xbox_disk_settings()
     if (own_disk)
         ImGui::TextDisabled(std::filesystem::exists(own, exists_error) ? "Emusyne's own hard disk."
                                                                         : "Emusyne's own hard disk, made when a game first starts.");
-    else if (!settings.xbox_disk_made_here(current))
+    else if (settings.xbox_disk_from_xemu(current))
         ImGui::TextDisabled("Another emulator's hard disk (xemu's), played in place.");
+#if EMUSYNE_HAS_CORE(xbox)
+    render_xbox_identity_settings(current);
+#endif
     std::string &error = xbox_disk_settings_error;
     if (ImGui::Button("Choose a hard disk...")) choose_xbox_disk(error);
     ImGui::SameLine();
@@ -15796,33 +16875,40 @@ void imgui_emusyne_app::answer_xbox_disk_choice(xbox_disk_answer answer)
     if (disc.empty()) disc = settings.get_console_value("folder.xbox");
     const std::string start = existing_dialog_dir(disc, true);
     const char *patterns[]{"*.qcow2"};
-    const char *picked =
-        tinyfd_openFileDialog("Use an xemu hard disk", start.c_str(), 1, patterns, "xemu hard disk (.qcow2)", 0);
-    if (!picked || !picked[0]) return;
-    const std::string source = picked;
+    std::string source; // a UI script's answer (ui_script_answer), else the dialog's
+    if (!ui_script_answer(source)) {
+        const char *picked =
+            tinyfd_openFileDialog("Use an xemu hard disk", start.c_str(), 1, patterns, "xemu hard disk (.qcow2)", 0);
+        source = picked ? picked : "";
+    }
+    if (source.empty()) return;
     if (!machine_container::is_qcow2(source)) {
         choice.error = "That file is not a .qcow2 hard disk.";
         return;
     }
-    if (!tinyfd_messageBox("Use an xemu hard disk",
-            "Emusyne plays on this hard disk and writes to it, as xemu does. To keep the disk as it is now, "
-            "choose Cancel, make a copy of it, and use the copy.\n\n"
-            "Close xemu first: a disk cannot be open in both.\n\n"
-            "The save states xemu keeps in the disk stay as they are.\n\n"
-            "Saves that cannot be copied to another console are signed with the key in the console EEPROM. "
-            "For them, put the eeprom.bin from xemu in your Xbox BIOS folder before you start.",
-            "okcancel", "warning", 0))
-        return;
-    std::fprintf(stderr, "[xbox] playing on xemu's hard disk in place: %s\n", source.c_str());
-    choice.open = false;
-    xbox_disk_override = source;
-    if (choice.change) {
-        console.leave_menu();
-        do_power_off(false);
-        pending_xbox_launch = choice.media;
-    } else {
-        do_play();
-    }
+    // Asked in the GUI itself (show_app_notice): on OK the game plays on it; Cancel goes back to the choice.
+    show_app_notice("Use an xemu hard disk",
+        "Emusyne plays on this hard disk and writes to it, as xemu does. To keep the disk as it is now, "
+        "choose Cancel, make a copy of it, and use the copy.\n\n"
+        "Close xemu first: a disk cannot be open in both.\n\n"
+        "The save states xemu keeps in the disk stay as they are.\n\n"
+        "Saves that cannot be copied to another console are signed with the key in the console EEPROM. "
+        "For them, put the eeprom.bin from xemu in your Xbox BIOS folder before you start.",
+        {"OK", "Cancel"}, [this, source](int answer) {
+            auto &choice = xbox_disk_choice;
+            if (answer != 0 || !choice.open || !fsys) return;
+            std::fprintf(stderr, "[xbox] playing on xemu's hard disk in place: %s\n", source.c_str());
+            settings.note_xbox_disk_from_xemu(source);
+            choice.open = false;
+            xbox_disk_override = source;
+            if (choice.change) {
+                console.leave_menu();
+                do_power_off(false);
+                pending_xbox_launch = choice.media;
+            } else {
+                do_play();
+            }
+        });
 #else
     (void)answer;
     choice.open = false;
@@ -15835,7 +16921,8 @@ void imgui_emusyne_app::render_xbox_disk_choice()
         console.render_xbox_disk_choice(*this);
         return;
     }
-    if (!xbox_disk_choice.open) return;
+    // An app notice over it (Use an xemu hard disk's question) answers first: then this comes back as it was.
+    if (!xbox_disk_choice.open || app_notice_open()) return;
     ImGui::OpenPopup("Xbox hard disk");
     if (!ImGui::BeginPopupModal("Xbox hard disk", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
     const bool change = xbox_disk_choice.change;
@@ -15894,6 +16981,59 @@ void imgui_emusyne_app::answer_surround_question(int answer, bool play)
     audio_advanced_reveal = true;
 }
 
+void imgui_emusyne_app::show_app_notice(std::string title, std::string text, std::vector<std::string> answers,
+                                        std::function<void(int)> answered)
+{
+    if (answers.empty()) answers.emplace_back("OK");
+    std::fprintf(stderr, "[gui] %s\n", title.c_str());
+    app_notices.push_back({std::move(title), std::move(text), std::move(answers), std::move(answered)});
+}
+
+void imgui_emusyne_app::answer_app_notice(int chosen)
+{
+    if (app_notices.empty()) return;
+    app_notice notice = std::move(app_notices.front());
+    app_notices.pop_front();
+    const int last = static_cast<int>(notice.answers.size()) - 1;
+    if (chosen < 0 || chosen > last) chosen = last;
+    std::fprintf(stderr, "[gui] %s: %s\n", notice.title.c_str(), notice.answers[static_cast<size_t>(chosen)].c_str());
+    if (notice.answered) notice.answered(chosen);
+}
+
+void imgui_emusyne_app::render_app_notice()
+{
+    if (console.active) {
+        console.render_app_notice(*this);
+        return;
+    }
+    if (app_notices.empty()) return;
+    const app_notice &notice = app_notices.front();
+    const int last = static_cast<int>(notice.answers.size()) - 1;
+    const std::string id = notice.title + "##app_notice";
+    ImGui::OpenPopup(id.c_str());
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    bool keep_open = true;
+    if (!ImGui::BeginPopupModal(id.c_str(), &keep_open, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (!keep_open) answer_app_notice(last);
+        return;
+    }
+    // Closed or Esc: the last button's answer (Cancel, or the notice's OK).
+    int chosen = !keep_open || ImGui::IsKeyPressed(ImGuiKey_Escape, false) ? last : -1;
+    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 32.0f);
+    ImGui::TextUnformatted(notice.text.c_str());
+    ImGui::PopTextWrapPos();
+    ImGui::Spacing();
+    for (int i = 0; i <= last; ++i) {
+        if (i) ImGui::SameLine();
+        if (ImGui::Button(notice.answers[static_cast<size_t>(i)].c_str(), ImVec2(ImGui::GetFontSize() * 7.0f, 0)))
+            chosen = i;
+        if (i == 0) ImGui::SetItemDefaultFocus();
+    }
+    if (chosen >= 0) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+    if (chosen >= 0) answer_app_notice(chosen);
+}
+
 void imgui_emusyne_app::render_surround_question()
 {
     if (console.active) {
@@ -15947,7 +17087,7 @@ void imgui_emusyne_app::do_play()
         detail += "\nAttach the missing media, or point the slot at a file that exists.";
         std::fprintf(stderr, "[machine] refusing to power on: %zu missing resource(s)\n",
                      fsys->missing_resources.size());
-        tinyfd_messageBox("Missing media", detail.c_str(), "ok", "error", 0);
+        show_app_notice("Missing media", detail);
         return;
     }
     if (fsys->machine->devices->power_state() == SPS_off) {
@@ -16000,7 +17140,7 @@ void imgui_emusyne_app::do_play()
                     if (!fsys->bind_launch_resource(reference.id.value, path.c_str(), CAP_power_on, false, false)) {
                         const std::string detail =
                             fsys->media_refusal.empty() ? path : path + "\n\n" + fsys->media_refusal + ".";
-                        tinyfd_messageBox("Could not attach the Xbox hard disk", detail.c_str(), "ok", "error", 0);
+                        show_app_notice("Could not attach the Xbox hard disk", detail);
                         return;
                     }
                     if (!fsys->bench_isolate_saves) settings.set_xbox_hard_disk(path);
@@ -16036,8 +17176,7 @@ void imgui_emusyne_app::do_play()
                 const u64 source_size = machine_container::import_bytes(source);
                 if (size_error || !source_size) {
                     fsys->bind_launch_resource(reference.id.value, source.c_str(), CAP_power_on, false, false);
-                    tinyfd_messageBox("Could not import hard disk", "The source disk size could not be read.",
-                        "ok", "error", 0);
+                    show_app_notice("Could not import hard disk", "The source disk size could not be read.");
                     return;
                 }
                 start_machine_import(source, destination.string(), std::string(reference.id.value), source_size);
@@ -16059,7 +17198,7 @@ void imgui_emusyne_app::do_play()
             std::string detail;
             for (const std::string &note : fsys->media_notes) detail += note + "\n";
             detail += "\nThe machine runs, and what it writes to this disk lasts until the machine closes.";
-            tinyfd_messageBox("Hard disk not written", detail.c_str(), "ok", "warning", 0);
+            show_app_notice("Hard disk not written", detail);
             fsys->media_notes.clear();
         }
 #if EMUSYNE_HAS_CORE(xbox360)
@@ -16203,6 +17342,8 @@ bool imgui_emusyne_app::guest_has_keyboard() const {
 }
 
 bool imgui_emusyne_app::guest_has_mouse() const { return g_mouse_captured; }
+bool imgui_emusyne_app::lightgun_connected() const { return ::lightgun_connected(fsys); }
+bool imgui_emusyne_app::gun_over_picture() const { return g_gun_over_picture; }
 
 void imgui_emusyne_app::tell_core_running(bool running)
 {
@@ -16249,6 +17390,40 @@ void imgui_emusyne_app::do_pause()
     fsys->persist_machine_bundle();
 }
 
+bool imgui_emusyne_app::online() const
+{
+    if (!fsys || !fsys->network || !fsys->machine || !fsys->machine->system) return false;
+    const NET::link *cable = fsys->machine->system->network_link();
+    if (!cable || !cable->plugged.load(std::memory_order_relaxed)) return false;
+    // EMUSYNE_TEST_ONLINE (test builds): the cable alone makes the machine online, to test what the GUI does online
+    // without a server to play on (the router's part: net-router-smoke).
+    static const bool test_online = test_env("EMUSYNE_TEST_ONLINE") != nullptr;
+    if (test_online) return true;
+    const i64 at = fsys->network->last_outside_ns();
+    const i64 now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    return at != 0 && now - at < 10'000'000'000;
+}
+
+bool imgui_emusyne_app::pause_unless_online()
+{
+    if (!online()) {
+        do_pause();
+        return true;
+    }
+    online_notice(online_no_pause);
+    return false;
+}
+
+void imgui_emusyne_app::online_notice(const char *text)
+{
+    if (fsys) {
+        snprintf(fsys->status_msg, sizeof(fsys->status_msg), "%s", text);
+        fsys->status_msg_time = ImGui::GetTime();
+    }
+    if (console.active) console.notify(text);
+}
+
 bool imgui_emusyne_app::mode_available(const core_mode_description &mode) const
 {
     return gui_mode_available(settings, mode);
@@ -16287,9 +17462,14 @@ std::vector<const core_family_description *> imgui_emusyne_app::offered_families
 std::string imgui_emusyne_app::idle_window_title() const
 {
     if (std::strcmp(EMUSYNE_PRODUCT_ID, "emusyne-emu")) return EMUSYNE_PRODUCT_NAME;
-    if (const auto families = offered_families(); families.size() == 1)
-        return "Emusyne " + std::string(families.front()->label);
+    if (const auto families = offered_families(); families.size() == 1) return family_window_title(*families.front());
     return "Emusyne Emulators";
+}
+
+std::string imgui_emusyne_app::family_window_title(const core_family_description &family) const
+{
+    if (std::strcmp(EMUSYNE_PRODUCT_ID, "emusyne-emu")) return EMUSYNE_PRODUCT_NAME;
+    return std::string(EMUSYNE_PRODUCT_NAME) + " - " + std::string(core_family_short_label(family));
 }
 
 void imgui_emusyne_app::render_first_run_screen()
@@ -16321,10 +17501,6 @@ void imgui_emusyne_app::render_first_run_screen()
     const bool xbox_choice = std::any_of(systems.begin(), systems.end(),
                                          [](const core_family_description *family) { return family->id.value == "xbox"; });
     if (!xbox_choice && first_run_system_choice == 1) first_run_system_choice = 0;
-    std::string experimental_names;
-    for (const core_family_description *family : systems)
-        if (gui_family_experimental(*family))
-            experimental_names += (experimental_names.empty() ? "" : ", ") + std::string(family->label);
     // The systems a choice turns on.
     const auto choice_systems = [&](int choice) {
         std::vector<std::pair<std::string, bool>> out;
@@ -16370,17 +17546,16 @@ void imgui_emusyne_app::render_first_run_screen()
             SDL_SetWindowPosition(device->window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
         }
     };
-    auto section = [&](const char *title, const char *desc, const std::string &path,
-                       const char *button, AppSettings::ProfileMode m) {
-        ImGui::SeparatorText(title);
-        ImGui::TextWrapped("%s", desc);
+    const auto chosen_mode = [&] {
+        return first_run_portable ? AppSettings::ProfileMode::Portable : AppSettings::ProfileMode::Installed;
+    };
+    auto place = [&](const char *title, const std::string &path, bool portable) {
+        if (ImGui::RadioButton(title, first_run_portable == portable)) first_run_portable = portable;
+        ImGui::Indent();
         ImGui::PushTextWrapPos(0.0f);
         ImGui::TextDisabled("%s", path.c_str());
         ImGui::PopTextWrapPos();
-        ImGui::Spacing();
-        ImGui::BeginDisabled(!any_system);
-        if (ImGui::Button(button, ImVec2(ImGui::GetContentRegionAvail().x, 0))) choose(m);
-        ImGui::EndDisabled();
+        ImGui::Unindent();
     };
 
     ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.5f); // larger heading
@@ -16390,16 +17565,15 @@ void imgui_emusyne_app::render_first_run_screen()
         ImGui::Spacing();
         ImGui::Checkbox("Full GUI", &first_run_full_gui);
         ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextDisabled("The desktop version's menu bar and windows over the console interface. "
-                            "Off: the console interface alone. Its quick menu switches this later.");
+        ImGui::TextDisabled("Advanced UI that has things most gamers don't need or want.");
+        ImGui::TextDisabled("Can be changed later in quick menu. Not recommended for most.");
         ImGui::PopTextWrapPos();
         ImGui::Spacing();
     }
     if (choosing_systems) {
         ImGui::SeparatorText("Systems");
         ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextDisabled("The systems to offer. With one, this is that system's emulator: it opens on its "
-                            "games. Settings > Systems changes them later.");
+        ImGui::TextDisabled("Settings > Systems to change these later.");
         ImGui::PopTextWrapPos();
         static const char *const choices[] = {"All systems", "Xbox only", "Choose systems"};
         for (int choice = 0; choice < 3; ++choice) {
@@ -16410,8 +17584,6 @@ void imgui_emusyne_app::render_first_run_screen()
                 ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
                                                     ImGui::GetColorU32(ImGuiCol_CheckMark), 3.0f, 0, 2.0f);
         }
-        if (first_run_system_choice == 0 && !experimental_names.empty())
-            ImGui::TextDisabled("Leaves out the experimental: %s.", experimental_names.c_str());
     }
     if (choosing_systems && first_run_system_choice == 2) {
         if (ImGui::SmallButton("All")) for (auto &system : first_run_systems) system.second = true;
@@ -16437,28 +17609,41 @@ void imgui_emusyne_app::render_first_run_screen()
         if (!any_system) ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "Choose at least one system.");
     }
     if (choosing_systems) ImGui::Spacing();
-    ImGui::TextWrapped("Choose where to keep your settings and data:");
-    ImGui::Spacing(); ImGui::Spacing();
-    section("Installed", "Per-user system directory.", settings.installed_ini_path(),
-            "Use Installed", AppSettings::ProfileMode::Installed);
-    ImGui::Dummy(ImVec2(0.0f, 12.0f)); // gap between sections
-    section("Portable", "Next to the program, saves included: for a copy kept on a USB drive.", settings.portable_ini_path(),
-            "Use Portable", AppSettings::ProfileMode::Portable);
+    ImGui::SeparatorText("Settings and data");
+    place("Portable", settings.portable_ini_path(), true);
+    ImGui::Spacing();
+    place("Installed", settings.installed_ini_path(), false);
     ImGui::Dummy(ImVec2(0.0f, 10.0f));
     ImGui::Separator();
     ImGui::Dummy(ImVec2(0.0f, 10.0f));
-    if (ImGui::Button("Cancel", ImVec2(120, 0))) done = true; // quit
-    // A controller alone (a Steam Deck in its game mode): A keeps the settings installed, X next to the
-    // program, Y switches Full GUI, B quits. Left and right pick among All systems, Xbox only and Choose systems;
+    // A controller alone (a Steam Deck in its game mode): A goes on, B quits, X switches between Portable
+    // and Installed, Y switches Full GUI. Left and right pick among All systems, Xbox only and Choose systems;
     // the D-pad moves down into the list chosen from, where RB turns one on or off and LB all of them.
     if (gp::any()) {
-        ImGui::SameLine();
-        ImGui::TextDisabled(console.available ? "Controller: A Installed, X Portable, Y Full GUI, B Quit"
-                                              : "Controller: A Installed, X Portable, B Quit");
+        ImGui::TextDisabled(console.available ? "Controller: A Next, X Portable/Installed, Y Full GUI, B Quit"
+                                              : "Controller: A Next, X Portable/Installed, B Quit");
         if (choosing_systems)
             ImGui::TextDisabled(first_run_system_choice == 2
                                     ? "Systems: the D-pad moves and picks, RB turns one on or off, LB all or none"
                                     : "Systems: left and right pick");
+    }
+    // The buttons where the platform puts them: at the right, the default last on macOS, first on Windows
+    // and on Linux as KDE (the Steam Deck's desktop) does.
+    {
+        const ImVec2 size(120.0f, 0.0f);
+        const float gap = ImGui::GetStyle().ItemSpacing.x;
+        ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), ImGui::GetWindowContentRegionMax().x - 2.0f * size.x - gap));
+        const auto next = [&] {
+            ImGui::BeginDisabled(!any_system);
+            if (ImGui::Button("Next", size)) choose(chosen_mode());
+            ImGui::EndDisabled();
+        };
+        const auto cancel = [&] { if (ImGui::Button("Cancel", size)) done = true; }; // quit
+#if defined(__APPLE__)
+        cancel(); ImGui::SameLine(); next();
+#else
+        next(); ImGui::SameLine(); cancel();
+#endif
     }
     for (int p = 0; needs_first_run && !done && p < gp::count(); ++p) {
         if (choosing_systems) {
@@ -16491,8 +17676,8 @@ void imgui_emusyne_app::render_first_run_screen()
             any_system = any_system_on();
         }
         if (console.available && gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_NORTH)) first_run_full_gui = !first_run_full_gui;
-        if (any_system && gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_SOUTH)) choose(AppSettings::ProfileMode::Installed);
-        else if (any_system && gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_WEST)) choose(AppSettings::ProfileMode::Portable);
+        if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_WEST)) first_run_portable = !first_run_portable;
+        if (any_system && gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_SOUTH)) choose(chosen_mode());
         else if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_EAST)) done = true;
     }
 
@@ -16694,7 +17879,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 // forever against a worker still parked by the previous pause once the token
                 // pipeline has drained (pause -> drain -> play deadlock).
                 const bool menu_open_now = ImGui::IsPopupOpen(
-                    "", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+                    "", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) && !online();
                 const bool worker_paused =
                     fsys->run_state != FSS_play || (menu_open_now && !benchmark_mode) || host_sleeping;
                 tell_core_running(!worker_paused);
@@ -16835,16 +18020,30 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         const bool mouse_capturable = has_live_mouse;
         if (!has_live_keyboard) g_keyboard_captured = false;
 
+        // Online, a menu, popup or notice opens over the running game: the game sees the host's input released.
+        // The log says as it changes, so a bug report's log shows when menus stopped pausing the game.
+        const bool is_online = online();
+        if (static bool was_online = false; is_online != was_online) {
+            was_online = is_online;
+            std::fprintf(stderr, "[gui] %s\n", is_online ? "online: menus open over the running game, nothing pauses it"
+                                                         : "offline: menus pause the game again");
+            // Online a break the guest hits (a breakpoint) does not stop the machine: dbg_break logs it instead.
+            ::dbg.suppress_break = is_online;
+        }
+        menu_over_running_game = !benchmark_mode && is_online &&
+            (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) || console.holds_input() ||
+             notice_panel_open());
         { u64 _in0=SDL_GetTicksNS();
             bool chassis_reset = false;
             if (!(gui_mt && replaying)) {
+                follow_inputs(); // before the input lock: plugging waits for the emulation thread
                 std::unique_lock<std::mutex> input_lock;
                 if (pc_gui_mt || xbox_gui_mt)
                     input_lock = std::unique_lock<std::mutex>(
                         pc_frame_input_mutex);
                 chassis_reset = update_input(
                     fsys, settings, core_key ? core_key : "", hotkeys, io,
-                    fullscreen_mode, !console.active);
+                    fullscreen_mode, !console.active, menu_over_running_game);
             }
             if (chassis_reset && fsys->machine && fsys->machine->devices &&
                 fsys->machine->devices->power_state() == SPS_on) {
@@ -16976,8 +18175,12 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // (detected by the fsys pointer change, handled at the top of
         //  this block — just zero the statics defensively here too)
         u32 ff_speed    = (u32)settings.effective_ff_speed(core_key);
-        // No fast forward for a system whose time is the host's (the Xbox in HLE timing).
-        const bool ff_allowed = !fsys->sys || fsys->sys->can_fast_forward();
+        // No fast forward for a system whose time is the host's (the Xbox in HLE timing), nor online on any clock: the
+        // match runs in real time. Online the hotkey's press says so.
+        const bool ff_online = online();
+        const bool ff_allowed = (!fsys->sys || fsys->sys->can_fast_forward()) && !ff_online;
+        if (ff_online && !suppress_kbd_hotkeys && settings.get_hotkey("fast_forward").was_pressed())
+            online_notice(online_no_fast_forward);
         bool ff_held    = ff_allowed && !suppress_kbd_hotkeys && settings.get_hotkey("fast_forward").is_held();
         u32 frame_multi = ff_held ? (ff_speed / 100u) : 1u;
 
@@ -16987,8 +18190,9 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // write and the consume stay on one thread.
         if (!gui_mt) fsys->update_rtc(ff_held);
 
-        // Pause emulation while any menu is open (avoids missed inputs / desyncs)
-        bool menu_open = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+        // Pause emulation while any menu is open (avoids missed inputs / desyncs). Online it keeps running: a pause
+        // would drop the game from its match, so the menu opens over it (menu_over_running_game).
+        bool menu_open = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) && !online();
         if (benchmark_mode && fsys) { fsys->run_state = FSS_play; menu_open = false; } // bench: force play, ignore focus/menu
         // Live MT: mirror the pause conditions onto the emu thread (it only checks run_state itself), and
         // publish the fast-forward speed so the emu thread's pacer can skip its sleep while FF is held.
@@ -17255,9 +18459,11 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         }
         key_was_down = ff_held ? 1 : 0;
 
-        // Play / Pause toggle
-        if (!suppress_kbd_hotkeys && settings.get_hotkey("pause").was_pressed()) {
-            if (fsys->run_state == FSS_play) do_pause();
+        // Play / Pause toggle. Not while the console's menu or the Settings window takes the key (Space accepts
+        // there): the menu holds the game paused, and its Space would play it behind the menu.
+        if (!suppress_kbd_hotkeys && !console.in_menu() && !(show_settings_window && io.WantCaptureKeyboard) &&
+            settings.get_hotkey("pause").was_pressed()) {
+            if (fsys->run_state == FSS_play) pause_unless_online();
             else                             do_play();
         }
 
@@ -17268,7 +18474,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // The menu hotkey (Esc): the console interface's menu over the game; the full GUI's fullscreen left. Not
         // while the console's menu, one of its panels or a dialog takes Esc itself (its back or cancel).
         if (!suppress_kbd_hotkeys && !esc_released_mouse && !console.in_menu() && !show_bios_warning &&
-            !show_load_error && !start_question_open() &&
+            !show_load_error && !start_question_open() && !notice_panel_open() &&
             !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) &&
             settings.get_hotkey("console_menu").was_pressed()) {
             if (console.active) console.open_menu();
@@ -17587,8 +18793,15 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             static double last_move = 0.0; static ImVec2 last_pos{ -1.0f, -1.0f };
             double now = ImGui::GetTime();
             if (io.MousePos.x != last_pos.x || io.MousePos.y != last_pos.y) { last_move = now; last_pos = io.MousePos; }
-            bool show_ui = (io.MousePos.y >= 0.0f && io.MousePos.y < ImGui::GetFrameHeight() * 1.5f)
-                           || (now - last_move < 2.5);
+            const bool near_top = io.MousePos.y >= 0.0f && io.MousePos.y < ImGui::GetFrameHeight() * 1.5f;
+            bool show_ui = near_top || (now - last_move < 2.5);
+            // A light gun's mouse moves all the time and its picture must not move under it: the menu bar comes only
+            // from the screen's top edge, stays while the mouse is on it or a menu is open, and covers the picture.
+            const bool gun = ::lightgun_connected(fsys);
+            static bool gun_menu_bar = false;
+            gun_menu_bar = gun && ((near_top && (gun_menu_bar || io.MousePos.y < 4.0f)) ||
+                                   ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel));
+            if (gun) show_ui = gun_menu_bar;
 
             ImTextureID fs_tex = fsys->sys && (which == jsm::systems::XBOX || which == jsm::systems::DREAMCAST ||
                                                which == jsm::systems::XBOX360)
@@ -17610,23 +18823,31 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 draw_console_perf_lines(stats, top);
             };
             if (console.active) {
-                render_emu_fullscreen(fsys, io, nearest_sampler, settings, false, fs_tex);
+                // The pointer is the game's (a light gun's, a touch screen's) while no menu or panel is over it and
+                // it is not on the strip that opens the menu.
+                const bool panel = console.in_menu() || show_bios_warning || show_load_error || start_question_open() ||
+                                   notice_panel_open();
+                const float strip_h = console.menu_strip_height();
+                const bool on_strip = strip_h > 0.0f && io.MousePos.y < ImGui::GetMainViewport()->Pos.y + strip_h;
+                render_emu_fullscreen(fsys, io, nearest_sampler, settings, false, fs_tex, !panel && !on_strip);
                 console.render_in_game(*this);
                 console.render_paused_notice(*this);
                 perf_overlay(console.menu_strip_height()); // below the strip that opens the menu while it shows
                 // A controller's interface: the cursor only while a menu or panel is open and the mouse has just moved,
-                // or the strip that opens the menu shows.
-                const bool panel = console.in_menu() || show_bios_warning || show_load_error || start_question_open();
-                if ((panel && now - last_move < 2.5) || console.menu_strip_height() > 0.0f) SDL_ShowCursor();
+                // or the strip that opens the menu shows; a light gun's crosshair while it aims at the picture.
+                if ((panel && now - last_move < 2.5) || console.menu_strip_height() > 0.0f ||
+                    (g_gun_over_picture && get_gun_cursor()))
+                    SDL_ShowCursor();
                 else hide_cursor();
                 end_frame_ui();
                 return;
             }
-            render_emu_fullscreen(fsys, io, nearest_sampler, settings, show_ui, fs_tex);
+            render_emu_fullscreen(fsys, io, nearest_sampler, settings, show_ui && !gun, fs_tex, !console.in_menu());
             perf_overlay(show_ui ? ImGui::GetFrameHeight() : 0.0f); // under the menu bar while it shows
             render_settings_window();
             if (show_ui) { SDL_ShowCursor(); render_main_menu_bar(); }
-            else         { hide_cursor(); }
+            else if (g_gun_over_picture && get_gun_cursor()) SDL_ShowCursor(); // the light gun's crosshair
+            else hide_cursor();
             if (console.available) console.render_in_game(*this); // the console's menu, over the full GUI
             console.render_paused_notice(*this);
             end_frame_ui();
@@ -17744,7 +18965,12 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
 
             if (play_pause) {
                 if (fsys->run_state == FSS_pause) do_play();
-                else                              do_pause();
+                else                              pause_unless_online();
+            }
+            // Online no step runs: a step leaves the machine stopped, and a stop drops the game from its match.
+            if ((step_scanlines || step_clocks || step_frames || step_render) && online()) {
+                online_notice(online_no_step);
+                step_scanlines = step_clocks = step_frames = step_render = false;
             }
             bool stepped = false;
             if (step_scanlines) { dbg_unbreak(); step_machine(0, steps[1], 0); last_frame_was_whole = false; stepped = true; }
@@ -17855,6 +19081,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         render_xbox_save_manager();
         render_xbox360_title_updates_window();
         render_machine_configuration_window();
+        render_xbox_peripherals_window();
         render_settings_window();
         render_bug_report_window();
         UIPROF(g_ui_menu_ns, render_main_menu_bar());
@@ -17886,8 +19113,12 @@ void imgui_emusyne_app::end_frame_ui()
     render_bios_warning();
     render_xbox_disk_choice();
     render_surround_question();
+    render_microphone_notice();
+    render_steel_battalion_notice();
+    render_insignia_notice();
     render_load_error();
     render_machine_stopped();
+    render_app_notice(); // last: over whatever asked it
 
     // Software-Vulkan warning
     // If no hardware GPU was found and a CPU (software) Vulkan implementation got selected, rendering will
@@ -18272,6 +19503,10 @@ static int vulkan_main(imgui_emusyne_app &app) {
     // Android's Back (a phone's gesture, some pads' button) otherwise ends the activity.
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
 #endif
+    // A Flatpak's windows carry its app ID (Wayland's app_id, X11's class), so the desktop matches them to
+    // its desktop entry and icon.
+    if (const char *flatpak_id = std::getenv("FLATPAK_ID"); flatpak_id && *flatpak_id && host().flatpak)
+        SDL_SetHint(SDL_HINT_APP_ID, flatpak_id);
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) { printf("Error: SDL_Init(): %s\n", SDL_GetError()); return -1; }
 #if defined(__ANDROID__)
     // [settings] trace_log = 1: the steps, beats and watchdog in the log (app_trace.h), to find where the app stops.
@@ -19375,8 +20610,14 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "--el1/--whp and --legacy are mutually exclusive\n");
         return 1;
     }
-    const bool request_el1 = !authoring && (explicit_el1 ||
-        (el1::default_resident() && !request_legacy));
+    bool request_el1 = !authoring && (explicit_el1 || (el1::default_resident() && !request_legacy));
+    // Without the hypervisor, Emusyne still starts: saves, settings and the library need none, and a machine that
+    // needs it says why as it is loaded (machine_can_run). Asked for by name (--el1, --whp), it must be there.
+    if (request_el1 && !explicit_el1 && !el1::available()) {
+        std::fprintf(stderr, "[emusyne] no resident VM; the machines that need one cannot run: %s\n",
+                     el1::unavailable_reason);
+        request_el1 = false;
+    }
     if (!authoring && !el1::allow_execution_mode(!request_el1)) {
         // Started from Explorer, its console closes with the process: say it in a window too.
         tinyfd_messageBox("Emusyne cannot start", el1::unavailable_reason, "ok", "error", 1);
@@ -19420,6 +20661,8 @@ int main(int argc, char** argv)
                 argv[2], argv[3], argv[4]) ? 0 : 1;
     imgui_emusyne_app app;
     app.el1_requested = request_el1;
+    app.resident_ready = request_el1;
+    app.legacy_requested = request_legacy;
     app.el1_preflight = test_env("EL1_PREFLIGHT_ONLY") && !std::strcmp(test_env("EL1_PREFLIGHT_ONLY"), "1");
     app.do_setup_onstart();
     if (!app.needs_first_run) console_log::open(app.settings.ini_folder_path());

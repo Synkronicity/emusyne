@@ -46,17 +46,31 @@ layout(push_constant) uniform Push {
     float eye_shift, convergence;
 #endif
     layout(offset = 60) float depth_rcp; // 1 / depth_scale, rounded once
+#ifdef NVXX_CYLINDER_WRAP
+    // The draw's cylinder-wrapped coordinates, 4 bits a stage (s, t, r, q), and its first index.
+    layout(offset = 72) uint wrap;
+    uint wrap_first;
+#endif
 } pc;
 
 layout(set=1,binding=6) readonly buffer Transformed { vec4 transformed[]; };
 layout(set=1,binding=7) readonly buffer LineSegments { uvec2 segments[]; };
+#ifdef NVXX_CYLINDER_WRAP
+layout(set=1,binding=12) readonly buffer Indices { uint indices[]; };
+#endif
 
 void main() {
     const bool widened = (pc.flags & 64u) != 0u;
     const uint corner = uint(gl_VertexIndex) % 6u;
     const uvec2 segment = widened ? segments[uint(gl_VertexIndex) / 6u] : uvec2(0u);
     const bool far_end = corner == 2u || corner == 4u || corner == 5u;
+#ifdef NVXX_CYLINDER_WRAP
+    // A triangle draw with cylinder-wrapped coordinates goes unindexed, each corner of each triangle its own vertex,
+    // its record from the indices.
+    const uint record = indices[gl_VertexIndex];
+#else
     const uint record = widened ? (far_end ? segment.y : segment.x) : uint(gl_VertexIndex);
+#endif
     const uint at = (pc.vertex_base + record) * 9u;
     // Kelvin positions are in surface pixels (x, y) and depth units (z), divided; w restores the
     // clip-space position so the interpolation stays perspective-correct.
@@ -169,4 +183,22 @@ void main() {
     v_tex1 = transformed[at + 5u] * q;
     v_tex2 = transformed[at + 6u] * q;
     v_tex3 = transformed[at + 7u] * q;
+#ifdef NVXX_CYLINDER_WRAP
+    {
+        // SET_TEXTURE_ADDRESS's cylinder wrap: each wrapped coordinate within a half of the triangle's first corner's,
+        // whole turns of the texture added or taken, so the triangle spans the short way round.
+        const uint first = pc.wrap_first + (uint(gl_VertexIndex) - pc.wrap_first) / 3u * 3u;
+        const uint from = (pc.vertex_base + indices[first]) * 9u;
+        vec4 turns[4];
+        for (uint s = 0u; s < 4u; ++s) {
+            const uint axes = (pc.wrap >> (s * 4u)) & 15u;
+            turns[s] = mix(vec4(0.0), round(transformed[from + 4u + s] - transformed[at + 4u + s]),
+                           notEqual(uvec4(axes) & uvec4(1u, 2u, 4u, 8u), uvec4(0u)));
+        }
+        v_tex0 += turns[0] * q;
+        v_tex1 += turns[1] * q;
+        v_tex2 += turns[2] * q;
+        v_tex3 += turns[3] * q;
+    }
+#endif
 }

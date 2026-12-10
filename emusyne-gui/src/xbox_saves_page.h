@@ -25,6 +25,12 @@ struct xbox_saves_page {
     xbox_save_files::console_eeprom eeprom;
     std::string chosen_eeprom;
     std::vector<xbox_saves::title_info> titles;
+    // The EEPROM in the disk's NVRAM file has the identity every Emusyne Xbox once shared, which Insignia refuses.
+    bool identity_shared{};
+    // Asked (from Settings or the Insignia notice) to give the console its own identity: confirmed once listed.
+    bool identity_wanted{};
+    // The last try stopped to ask: these games' discs were not found.
+    std::vector<std::string> identity_no_disc;
     std::string blocked; // why the disk cannot be read now; empty when it can
     std::string message; // the last action's outcome, in plain words
     bool failed{}; // it failed
@@ -71,6 +77,9 @@ struct xbox_saves_page {
     // Every save on the disk, or none.
     void select_all(bool on);
     void back_up(imgui_emusyne_app &app);
+    // The console given its own serial number and HDD key, its saves signed again for it
+    // (xbox_save_files::give_console_identity). Stops to ask, filling identity_no_disc, unless missing_discs_ok.
+    void give_identity(imgui_emusyne_app &app, bool missing_discs_ok);
     bool list_versions(imgui_emusyne_app &app);
     void restore(imgui_emusyne_app &app, const xbox_save_files::archived_version &version);
     [[nodiscard]] std::string archive_folder(imgui_emusyne_app &app) const;

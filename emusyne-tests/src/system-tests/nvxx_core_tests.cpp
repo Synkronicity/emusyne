@@ -169,6 +169,11 @@ void reference_counter(const NVxx::chip &model) {
     submit(b, {{0x0050, 0x00c0ffee}});
     require(b.gpu.pgraph.evidence.methods == methods, model.name, "REF_CNT stays in PFIFO");
     require(b.reg(NVxx::regs::NV_USER + NVxx::regs::USER_REF) == 0x00c0ffee, model.name, "USER reference readback");
+    // Strides 32-127 fill the rest of the aperture and answer as channel (stride & 31) (inferred; issue 14).
+    const u32 get = b.reg(NVxx::regs::NV_USER + NVxx::regs::USER_DMA_GET);
+    require(b.reg(NVxx::regs::NV_USER + 32 * 0x10000 + NVxx::regs::USER_REF) == 0x00c0ffee &&
+            b.reg(NVxx::regs::NV_USER + 96 * 0x10000 + NVxx::regs::USER_DMA_GET) == get && get != 0xdeadbeef,
+            model.name, "USER above channel 31 aliases channels 0-31");
 }
 
 // PFIFO gives CACHE1 to another channel only once it is empty. A PUT for channel 1 while channel 0's
@@ -878,6 +883,158 @@ void render_flush(const NVxx::chip &model) {
     b.gpu.dma_store({NVxx::dma_target::agp, 0x100100}, &word, 4);
     require(flushes == 3 && b.gpu.host.render_commands.empty(), model.name,
             "an AGP target aliasing the card's memory hands recorded 3D over as a local one does");
+}
+
+// The CPU's write fault on a texture recorded draws sample keeps the texture's bytes for them, the commands still
+// recorded; the draws after it sample the bytes written. A write by bus access, one over a recorded target and one
+// while the Render Inspector captures hand the commands over first.
+void texture_snapshots(const NVxx::chip &model) {
+    board b(model, 0x800000);
+    static u32 flushes;
+    flushes = 0;
+    static std::atomic<bool> inspecting{false};
+    b.gpu.keep_texture_versions = true; // a title's quirk: off for every other title
+    b.gpu.host.flush_at_flip = &inspecting;
+    b.gpu.host.renderer.context = &b.gpu;
+    b.gpu.host.renderer.flush = [](void *context) {
+        ++flushes;
+        static_cast<NVxx::core *>(context)->drop_render_commands();
+    };
+    // Draws into a 64x64 A8R8G8B8 target at 100000h sampling a swizzled 256x256 A8R8G8B8 texture at 200000h (256 KiB:
+    // over record_snapshot_most, so its bytes are kept at the write fault, not as each draw is recorded).
+    NVxx::graphics::surface_t target{};
+    target.color_offset = 0x100000;
+    target.type = 1;
+    target.pitch = 256;
+    target.format = 8;
+    target.clip_w = target.clip_h = 64;
+    NVxx::graphics::tex_stage_t stage{};
+    stage.offset = 0x200000;
+    stage.format = 0x08810600;
+    stage.control0 = 1u << 30;
+    const auto record = [&] {
+        b.gpu.note_recorded(target, true, &stage, 1);
+        NVxx::graphics::draw_capture_t draw{};
+        draw.stages[0] = stage;
+        b.gpu.host.render_commands.emplace_back(std::move(draw));
+    };
+    const auto &host = b.gpu.host;
+    std::memset(b.memory.data() + 0x200000, 0x11, 0x40000);
+    record();
+    b.gpu.hand_over_for(0x201010, 0x201014, true, true);
+    require(flushes == 0 && host.render_commands.size() == 1 && host.texture_snapshots.size() == 1 &&
+            host.texture_snapshots[0].until == 1 && host.texture_snapshots[0].bytes.size() == 0x40000 &&
+            host.texture_snapshots[0].bytes[0x1010] == 0x11, model.name, "a write fault over a sampled texture keeps its bytes");
+    require(!host.recorded_reads.overlaps(0x201000, 0x202000) && host.recorded_reads.overlaps(0x200000, 0x201000), model.name,
+            "the page written leaves the recorded reads, the texture's others stay");
+    b.memory[0x201010] = 0x22;
+    record();
+    require(host.render_commands.size() == 2 && host.recorded_reads.overlaps(0x201000, 0x202000), model.name,
+            "a draw after it reads the page again");
+    b.gpu.hand_over_for(0x201010, 0x201014, true, true);
+    require(flushes == 0 && host.texture_snapshots.size() == 2 && host.texture_snapshots[1].until == 2 &&
+            host.texture_snapshots[1].bytes[0x1010] == 0x22, model.name, "a second write keeps the second draw's bytes");
+    b.gpu.hand_over_for(0x200000, 0x200004, true, true);
+    require(flushes == 0 && host.texture_snapshots.size() == 2 && !host.recorded_reads.overlaps(0x200000, 0x201000),
+            model.name, "a page whose recorded reads are all kept leaves with nothing more kept");
+    b.memory[0x201010] = 0x33;
+    record();
+    NVxx::render_source source;
+    NVxx::render_batch batch = source.take(b.gpu, false);
+    const auto &switches = batch.texture_switches;
+    require(batch.commands.size() == 3 && batch.textures.empty() && switches.size() == 3 && switches[0].command == 0 &&
+                switches[1].command == 1 && switches[2].command == 2 && switches[0].image.bytes[0x1010] == 0x11 &&
+                switches[1].image.bytes[0x1010] == 0x22 && switches[2].image.bytes[0x1010] == 0x33 &&
+                host.texture_snapshots.empty() && host.texture_reads.empty(),
+            model.name, "the batch switches each draw to its bytes, the last draw to memory's");
+    require(batch.kept_stages.size() == 2 && batch.kept_stages[0] == std::pair<u32, u8>{0, 1} &&
+                batch.kept_stages[1] == std::pair<u32, u8>{1, 1},
+            model.name, "the draws that read kept bytes are named, the one reading memory is not");
+    require(switches[0].content == NVxx::texture_content_of(switches[0].image.bytes) &&
+                switches[2].content == NVxx::texture_content_of(switches[2].image.bytes) &&
+                !(switches[0].content == switches[1].content),
+            model.name, "each switch names its bytes' content");
+    record();
+    b.gpu.hand_over_for(0x201010, 0x201014, true, false);
+    require(flushes == 1 && host.render_commands.empty(), model.name, "a write by bus access hands over first");
+    record();
+    b.gpu.hand_over_for(0x100000, 0x100004, true, true);
+    require(flushes == 2 && host.render_commands.empty(), model.name, "a write fault over the target hands over first");
+    record();
+    inspecting = true;
+    b.gpu.hand_over_for(0x201010, 0x201014, true, true);
+    inspecting = false;
+    require(flushes == 3 && host.render_commands.empty(), model.name, "a write fault while the inspector captures hands over");
+}
+
+// A small texture (record_snapshot_most or less) a title's quirk keeps is kept as each draw that reads it is recorded:
+// its pages stay out of the recorded reads, so the CPU writes the next sprite there with no fault and no hand-over;
+// the next draw keeps the new bytes, or extends the last snapshot when they are the same; a draw does not join a command
+// whose kept bytes memory no longer holds. Without the quirk the draw reads memory, as recorded_reads hands it over.
+void texture_kept_at_record(const NVxx::chip &model) {
+    board b(model, 0x800000);
+    static u32 flushes;
+    flushes = 0;
+    static std::atomic<bool> inspecting{false};
+    b.gpu.keep_texture_versions = true;
+    b.gpu.host.flush_at_flip = &inspecting;
+    b.gpu.host.renderer.context = &b.gpu;
+    b.gpu.host.renderer.flush = [](void *context) {
+        ++flushes;
+        static_cast<NVxx::core *>(context)->drop_render_commands();
+    };
+    // Draws into a 64x64 A8R8G8B8 target at 100000h sampling a swizzled 64x64 A8R8G8B8 texture at 200000h (16 KiB).
+    NVxx::graphics::surface_t target{};
+    target.color_offset = 0x100000;
+    target.type = 1;
+    target.pitch = 256;
+    target.format = 8;
+    target.clip_w = target.clip_h = 64;
+    NVxx::graphics::tex_stage_t stage{};
+    stage.offset = 0x200000;
+    stage.format = 0x06610600;
+    stage.control0 = 1u << 30;
+    const auto record = [&] {
+        b.gpu.note_recorded(target, true, &stage, 1);
+        NVxx::graphics::draw_capture_t draw{};
+        draw.stages[0] = stage;
+        b.gpu.host.render_commands.emplace_back(std::move(draw));
+    };
+    const auto &host = b.gpu.host;
+    const NVxx::texture_key key = NVxx::texture_key_of(stage);
+    std::memset(b.memory.data() + 0x200000, 0x11, 0x4000);
+    record();
+    require(host.texture_snapshots.size() == 1 && host.texture_snapshots[0].until == 1 &&
+                host.texture_snapshots[0].bytes.size() == 0x4000 && host.texture_snapshots[0].bytes[0x1010] == 0x11 &&
+                host.recorded_snapshots.count(key) == 1,
+            model.name, "a recorded draw keeps its small texture's bytes");
+    require(!host.recorded_reads.overlaps(0x200000, 0x204000), model.name, "its pages stay out of the recorded reads");
+    require(b.gpu.kept_at_record_unchanged(), model.name, "a draw may join it while memory holds its bytes");
+    b.memory[0x201010] = 0x22;
+    b.gpu.hand_over_for(0x201010, 0x201014, true, true);
+    require(flushes == 0 && host.render_commands.size() == 1 && host.texture_snapshots.size() == 1, model.name,
+            "a CPU write over it hands nothing over and keeps nothing more");
+    require(!b.gpu.kept_at_record_unchanged(), model.name, "a draw does not join it once memory holds other bytes");
+    record();
+    require(host.texture_snapshots.size() == 2 && host.texture_snapshots[1].until == 2 &&
+                host.texture_snapshots[1].bytes[0x1010] == 0x22,
+            model.name, "the next draw keeps the new bytes");
+    record();
+    require(host.texture_snapshots.size() == 2 && host.texture_snapshots[1].until == 3, model.name,
+            "a draw that reads the same bytes extends the last snapshot");
+    NVxx::render_source source;
+    NVxx::render_batch batch = source.take(b.gpu, false);
+    const auto &switches = batch.texture_switches;
+    require(batch.commands.size() == 3 && batch.textures.empty() && switches.size() == 2 && switches[0].command == 0 &&
+                switches[1].command == 1 && switches[0].image.bytes[0x1010] == 0x11 &&
+                switches[1].image.bytes[0x1010] == 0x22 && host.texture_snapshots.empty() && host.recorded_snapshots.empty(),
+            model.name, "the batch switches each draw to the bytes kept for it");
+    require(batch.kept_stages.size() == 3, model.name, "every draw reads kept bytes");
+    b.gpu.keep_texture_versions = false;
+    record();
+    require(host.texture_snapshots.empty() && host.recorded_reads.overlaps(0x200000, 0x204000), model.name,
+            "without the quirk the draw reads memory, as the recorded reads hand it over");
+    (void)flushes;
 }
 
 // The immediate attribute methods set the values draws take for attributes their arrays leave out
@@ -2310,6 +2467,8 @@ int main() {
     clamped_reciprocal();
     render_flush(NVxx::nv2a);
     render_flush(NVxx::nv20(0x00016183));
+    texture_snapshots(NVxx::nv2a);
+    texture_kept_at_record(NVxx::nv2a);
     identity_and_clocks();
     set_object(NVxx::nv2a, 0x201);
     set_object(NVxx::nv20(0x00016183), 0x011);

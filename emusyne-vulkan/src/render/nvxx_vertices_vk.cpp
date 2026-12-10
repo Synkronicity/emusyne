@@ -59,7 +59,7 @@ void NVxx_renderer::vertex_batch::clear() {
     raw_regions.clear();
 #endif
     decode_chunks.clear(); decode_count = 0; raw_states.clear(); raw_inputs = 0;
-    index_end = gpu_triangles = 0; index_runs.clear(); index_records.clear(); index_elements.clear(); expected.clear();
+    index_end = gpu_triangles = 0; wraps = false; index_runs.clear(); index_records.clear(); index_elements.clear(); expected.clear();
     grouping.clear();
     indices.clear(); segments.clear(); parts.clear();
     vertices = 0;
@@ -801,12 +801,15 @@ void NVxx_renderer::assemble_indices(VkCommandBuffer command, VkDescriptorSet ve
     }
     VkBufferMemoryBarrier written{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
     written.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    written.dstAccessMask = VK_ACCESS_INDEX_READ_BIT | (index_check ? VK_ACCESS_HOST_READ_BIT : 0);
+    // A cylinder-wrapped draw's vertex stage reads them too (nvxx.vert NVXX_CYLINDER_WRAP).
+    written.dstAccessMask = VK_ACCESS_INDEX_READ_BIT | (batch.wraps ? VK_ACCESS_SHADER_READ_BIT : 0) |
+                            (index_check ? VK_ACCESS_HOST_READ_BIT : 0);
     written.srcQueueFamilyIndex = written.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     written.buffer = index_buffer.buffer;
     written.size = VK_WHOLE_SIZE;
     vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | (index_check ? VK_PIPELINE_STAGE_HOST_BIT : 0), 0, 0, nullptr, 1,
+                         VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | (batch.wraps ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT : 0) |
+                             (index_check ? VK_PIPELINE_STAGE_HOST_BIT : 0), 0, 0, nullptr, 1,
                          &written, 0, nullptr);
 }
 

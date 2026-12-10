@@ -1,4 +1,5 @@
 #include "gamepad_input.h"
+#include <algorithm>
 #include <vector>
 #if defined(__linux__)
 #include <cerrno>
@@ -40,14 +41,107 @@ namespace {
     SDL_Gamepad *pad_h(i32 p) { return (p >= 0 && p < static_cast<i32>(pads.size())) ? pads[p].h : nullptr; }
     SDL_Gamepad *pad0() { return pad_h(0); }
 
+    // A joystick SDL has no gamepad mapping for, read raw: its buttons and hats as this frame and the last saw them.
+    struct Joy {
+        SDL_JoystickID id;
+        SDL_Joystick *h;
+        std::vector<u8> cur_btn, prev_btn, cur_hat, prev_hat;
+    };
+    std::vector<Joy> joys;
+
+    struct device_entry {
+        gp::device_info info;
+        SDL_JoystickID id{};
+        i32 joy{-1}; // its place in joys, -1 for a gamepad
+    };
+    std::vector<device_entry> devices;
+    u32 devices_rev = 1;
+
+    std::string guid_text(SDL_JoystickID id) {
+        char text[64]{};
+        SDL_GUIDToString(SDL_GetJoystickGUIDForID(id), text, static_cast<int>(sizeof text));
+        return text;
+    }
+
+    // The device list, in the order SDL numbered the devices, each with its place among those with its GUID.
+    void rebuild_devices() {
+        devices.clear();
+        for (size_t p = 0; p < pads.size(); ++p) {
+            device_entry e;
+            e.id = pads[p].id;
+            const char *n = SDL_GetGamepadName(pads[p].h);
+            e.info.name = n ? n : "Gamepad";
+            e.info.pad = static_cast<i32>(p);
+            e.info.axes = SDL_GAMEPAD_AXIS_COUNT;
+            e.info.buttons = SDL_GAMEPAD_BUTTON_COUNT;
+            devices.push_back(std::move(e));
+        }
+        for (size_t j = 0; j < joys.size(); ++j) {
+            device_entry e;
+            e.id = joys[j].id;
+            const char *n = SDL_GetJoystickName(joys[j].h);
+            e.info.name = n ? n : "Joystick";
+            e.joy = static_cast<i32>(j);
+            e.info.axes = std::max(SDL_GetNumJoystickAxes(joys[j].h), 0);
+            e.info.buttons = std::max(SDL_GetNumJoystickButtons(joys[j].h), 0);
+            e.info.hats = std::max(SDL_GetNumJoystickHats(joys[j].h), 0);
+            devices.push_back(std::move(e));
+        }
+        std::sort(devices.begin(), devices.end(), [](const device_entry &a, const device_entry &b) { return a.id < b.id; });
+        for (size_t d = 0; d < devices.size(); ++d) {
+            devices[d].info.guid = guid_text(devices[d].id);
+            for (size_t e = 0; e < d; ++e)
+                if (devices[e].info.guid == devices[d].info.guid) ++devices[d].info.ordinal;
+        }
+        if (++devices_rev == 0) devices_rev = 1;
+    }
+
+    void size_joy(Joy &j) {
+        j.cur_btn.assign(static_cast<size_t>(std::max(SDL_GetNumJoystickButtons(j.h), 0)), 0);
+        j.prev_btn = j.cur_btn;
+        j.cur_hat.assign(static_cast<size_t>(std::max(SDL_GetNumJoystickHats(j.h), 0)), 0);
+        j.prev_hat = j.cur_hat;
+    }
+    bool close_joy_only(SDL_JoystickID id) {
+        for (size_t i = 0; i < joys.size(); i++)
+            if (joys[i].id == id) { SDL_CloseJoystick(joys[i].h); joys.erase(joys.begin() + static_cast<std::ptrdiff_t>(i)); return true; }
+        return false;
+    }
+    void open_joy(SDL_JoystickID id) {
+        if (SDL_IsGamepad(id)) return;
+        for (auto &p : pads) if (p.id == id) return;
+        for (auto &j : joys) if (j.id == id) return;
+        SDL_Joystick *h = SDL_OpenJoystick(id);
+        if (!h) return;
+        joys.push_back({id, h, {}, {}, {}, {}});
+        size_joy(joys.back());
+        rebuild_devices();
+    }
+    void close_joy(SDL_JoystickID id) {
+        if (close_joy_only(id)) rebuild_devices();
+    }
+
     void open_pad(SDL_JoystickID id) {
         for (auto &p : pads) if (p.id == id) return;
+        // A joystick SDL has just found a mapping for becomes a gamepad.
+        close_joy_only(id);
         SDL_Gamepad *h = SDL_OpenGamepad(id);
         if (h) pads.push_back({id, h});
+        rebuild_devices();
     }
     void close_pad(SDL_JoystickID id) {
         for (size_t i = 0; i < pads.size(); i++)
-            if (pads[i].id == id) { SDL_CloseGamepad(pads[i].h); pads.erase(pads.begin() + i); return; }
+            if (pads[i].id == id) {
+                SDL_CloseGamepad(pads[i].h);
+                pads.erase(pads.begin() + static_cast<std::ptrdiff_t>(i));
+                rebuild_devices();
+                return;
+            }
+    }
+
+    const Joy *joy_of(i32 device) {
+        if (device < 0 || device >= static_cast<i32>(devices.size()) || devices[device].joy < 0) return nullptr;
+        return &joys[static_cast<size_t>(devices[device].joy)];
     }
 }
 
@@ -57,16 +151,23 @@ void init() {
     i32 n = 0;
     SDL_JoystickID *ids = SDL_GetGamepads(&n);
     if (ids) { for (i32 i = 0; i < n; i++) open_pad(ids[i]); SDL_free(ids); }
+    ids = SDL_GetJoysticks(&n);
+    if (ids) { for (i32 i = 0; i < n; i++) open_joy(ids[i]); SDL_free(ids); }
 }
 
 void handle_event(const SDL_Event &e) {
     if (e.type == SDL_EVENT_GAMEPAD_ADDED) open_pad(e.gdevice.which);
     else if (e.type == SDL_EVENT_GAMEPAD_REMOVED) close_pad(e.gdevice.which);
+    else if (e.type == SDL_EVENT_JOYSTICK_ADDED) open_joy(e.jdevice.which);
+    else if (e.type == SDL_EVENT_JOYSTICK_REMOVED) close_joy(e.jdevice.which);
 }
 
 void shutdown() {
     for (auto &p : pads) SDL_CloseGamepad(p.h);
     pads.clear();
+    for (auto &j : joys) SDL_CloseJoystick(j.h);
+    joys.clear();
+    rebuild_devices();
 }
 
 i32 count() { return static_cast<i32>(pads.size()); }
@@ -211,6 +312,12 @@ void rumble(i32 pad, f32 low, f32 high, u32 duration_ms) {
 }
 
 void new_frame() {
+    for (Joy &j : joys) {
+        j.prev_btn.swap(j.cur_btn);
+        for (size_t b = 0; b < j.cur_btn.size(); ++b) j.cur_btn[b] = SDL_GetJoystickButton(j.h, static_cast<int>(b)) ? 1 : 0;
+        j.prev_hat.swap(j.cur_hat);
+        for (size_t h = 0; h < j.cur_hat.size(); ++h) j.cur_hat[h] = SDL_GetJoystickHat(j.h, static_cast<int>(h));
+    }
     for (i32 p = 0; p < MAXPADS; p++) {
         SDL_Gamepad *h = pad_h(p);
         for (i32 b = 0; b < NB; b++) {
@@ -309,23 +416,105 @@ bool button_idx(i32 b) { return button_idx(0, b); }
 bool button_pressed_idx(i32 b) { return button_pressed_idx(0, b); }
 f32 axis_idx(i32 a) { return axis_idx(0, a); }
 
-i32 captured_button() {
-    for (i32 p = 0; p < static_cast<i32>(pads.size()); p++)
-        for (i32 b = 0; b < NB; b++) if (cur_btn[p][b] && !prev_btn[p][b]) return b;
+i32 device_count() { return static_cast<i32>(devices.size()); }
+
+const device_info &device(i32 index) {
+    static const device_info none{};
+    return index >= 0 && index < device_count() ? devices[static_cast<size_t>(index)].info : none;
+}
+
+u32 devices_revision() { return devices_rev; }
+
+i32 find_device(std::string_view guid, i32 ordinal) {
+    for (size_t d = 0; d < devices.size(); ++d)
+        if (devices[d].info.ordinal == ordinal && devices[d].info.guid == guid) return static_cast<i32>(d);
     return -1;
 }
 
-bool captured_axis(i32 &axis_out, bool &positive_out) {
-    for (i32 p = 0; p < static_cast<i32>(pads.size()); p++) {
-        SDL_Gamepad *h = pad_h(p);
-        if (!h) continue;
-        for (i32 a = 0; a < NA; a++) {
-            f32 v = SDL_GetGamepadAxis(h, static_cast<SDL_GamepadAxis>(a)) / 32767.0f;
-            if (v > CAP_THRESH) { axis_out = a; positive_out = true; return true; }
-            if (v < -CAP_THRESH) { axis_out = a; positive_out = false; return true; }
+i32 device_for_pad(i32 pad) {
+    for (size_t d = 0; d < devices.size(); ++d)
+        if (devices[d].info.pad == pad && pad >= 0) return static_cast<i32>(d);
+    return -1;
+}
+
+f32 joy_axis(i32 device, i32 axis) {
+    const Joy *j = joy_of(device);
+    if (!j || axis < 0) return 0.0f;
+    const f32 v = SDL_GetJoystickAxis(j->h, axis) / 32767.0f;
+    return v < -1.0f ? -1.0f : v;
+}
+
+bool joy_button(i32 device, i32 button) {
+    const Joy *j = joy_of(device);
+    return j && button >= 0 && button < static_cast<i32>(j->cur_btn.size()) && j->cur_btn[static_cast<size_t>(button)];
+}
+
+bool joy_button_pressed(i32 device, i32 button) {
+    const Joy *j = joy_of(device);
+    if (!j || button < 0 || button >= static_cast<i32>(j->cur_btn.size())) return false;
+    return j->cur_btn[static_cast<size_t>(button)] && !j->prev_btn[static_cast<size_t>(button)];
+}
+
+u8 joy_hat(i32 device, i32 hat) {
+    const Joy *j = joy_of(device);
+    return j && hat >= 0 && hat < static_cast<i32>(j->cur_hat.size()) ? j->cur_hat[static_cast<size_t>(hat)] : 0;
+}
+
+u8 joy_hat_pressed(i32 device, i32 hat) {
+    const Joy *j = joy_of(device);
+    if (!j || hat < 0 || hat >= static_cast<i32>(j->cur_hat.size())) return 0;
+    return static_cast<u8>(j->cur_hat[static_cast<size_t>(hat)] & ~j->prev_hat[static_cast<size_t>(hat)]);
+}
+
+captured_input capture(bool fresh) {
+    // Each device's axes where the wait began, taken again when the devices change.
+    static std::vector<std::vector<f32>> rest;
+    static u32 rest_rev = 0;
+    const auto axis_value = [](const device_entry &e, i32 a) {
+        return e.info.pad >= 0 ? axis_idx(e.info.pad, a) : joy_axis(static_cast<i32>(&e - devices.data()), a);
+    };
+    if (fresh || rest_rev != devices_rev) {
+        rest.assign(devices.size(), {});
+        for (size_t d = 0; d < devices.size(); ++d)
+            for (i32 a = 0; a < devices[d].info.axes; ++a) rest[d].push_back(axis_value(devices[d], a));
+        rest_rev = devices_rev;
+    }
+    captured_input got;
+    for (size_t d = 0; d < devices.size(); ++d) {
+        const device_entry &e = devices[d];
+        got.device = static_cast<i32>(d);
+        got.pad = e.info.pad;
+        if (e.info.pad >= 0) {
+            for (i32 b = 0; b < NB && e.info.pad < MAXPADS; b++)
+                if (cur_btn[e.info.pad][b] && !prev_btn[e.info.pad][b]) { got.kind = captured_input::pad_button; got.index = b; return got; }
+            continue;
+        }
+        for (i32 b = 0; b < e.info.buttons; ++b)
+            if (joy_button_pressed(got.device, b)) { got.kind = captured_input::joy_button; got.index = b; return got; }
+        for (i32 h = 0; h < e.info.hats; ++h)
+            if (const u8 on = joy_hat_pressed(got.device, h)) {
+                got.kind = captured_input::joy_hat;
+                got.index = h;
+                got.hat = on & SDL_HAT_UP ? SDL_HAT_UP : on & SDL_HAT_RIGHT ? SDL_HAT_RIGHT : on & SDL_HAT_DOWN ? SDL_HAT_DOWN : SDL_HAT_LEFT;
+                return got;
+            }
+    }
+    for (size_t d = 0; d < devices.size() && d < rest.size(); ++d) {
+        const device_entry &e = devices[d];
+        for (i32 a = 0; a < e.info.axes && a < static_cast<i32>(rest[d].size()); ++a) {
+            const f32 v = axis_value(e, a), from = rest[d][static_cast<size_t>(a)];
+            if (v - from > CAP_THRESH || from - v > CAP_THRESH) {
+                got.kind = e.info.pad >= 0 ? captured_input::pad_axis : captured_input::joy_axis;
+                got.device = static_cast<i32>(d);
+                got.pad = e.info.pad;
+                got.index = a;
+                got.positive = v > from;
+                got.rest = from;
+                return got;
+            }
         }
     }
-    return false;
+    return {};
 }
 
 } // namespace gp

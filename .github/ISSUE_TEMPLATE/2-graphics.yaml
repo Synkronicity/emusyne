@@ -1,5 +1,5 @@
 name: Graphics problem
-about: Something draws wrong, flickers, is missing or is the wrong size.
+description: Something draws wrong, flickers, is missing or is the wrong size.
 title: "[System] Game: what draws wrong"
 labels: ["kind/graphics", "status/needs-triage"]
 body:
@@ -13,11 +13,26 @@ body:
       label: System
       options:
         - Xbox
-        - PC
+        - Apple IIe
+        - Apple Macintosh (Classic / Quadra)
+        - Atari 2600
+        - Casio PV-1000
+        - Commodore 64
+        - COSMAC VIP
         - Dreamcast
-        - PlayStation
+        - Galaksija
+        - Game Boy / Game Boy Color
+        - Game Boy Advance
         - Genesis / Mega Drive / 32X
-        - Other (say which in the title)
+        - Master System / Game Gear / SG-1000
+        - Neo Geo
+        - Neo Geo Pocket / Color
+        - NES
+        - Nintendo DS
+        - PC Engine / TurboGrafx-16
+        - PlayStation
+        - Super NES
+        - ZX Spectrum
     validations:
       required: true
   - type: dropdown
@@ -66,7 +81,7 @@ body:
     attributes:
       label: Frame capture
       description: |
-        Full GUI: Debug > Render Inspector, pause on a bad frame, then Save frame. It writes a .nvxf and a .txt into `inspector/<system>/<game>/` next to your settings (see the folder in the log section). Zip both and drag the zip here. If it is too big for Codeberg, link it instead.
+        Full GUI: Debug > Render Inspector, pause on a bad frame, then Save frame. It writes a .nvxf and a .txt into `inspector/<system>/<game>/` next to your settings (see the folder in the log section). Zip both and drag the zip here. If it is too big for GitHub, link it instead.
   - type: textarea
     id: log
     attributes:

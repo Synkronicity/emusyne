@@ -7,8 +7,29 @@
 
 namespace XBOX {
 // Its protected factory section is sealed with the version 1.0 EEPROM key, the one the
-// Complex 4627 BIOS reads.
+// Complex 4627 BIOS reads. Its identity is fixed: serial number 000000000000, HDD key zero,
+// MAC address 00:50:F2:00:00:01.
 std::array<u8, 256> default_eeprom();
+
+// What makes each console its own, set at the factory: in the protected section the confounder
+// (14h) and HDD key (1Ch); in the factory section the serial number (34h, twelve ASCII digits),
+// the MAC address (40h, under Microsoft's OUI 00:50:F2) and the online key (48h-57h), with which
+// Xbox Live knows the console.
+struct console_identity {
+    std::array<u8, 8> confounder{};
+    std::array<u8, 16> hdd_key{};
+    std::array<u8, 12> serial{};
+    std::array<u8, 6> mac{};
+    std::array<u8, 16> online_key{};
+};
+console_identity random_console_identity();
+// The protected section is resealed under the key that sealed it; region, video standard and the
+// user section are kept.
+bool set_console_identity(std::array<u8, 256> &eeprom, const console_identity &identity);
+// default_eeprom() with a random identity: a new machine's.
+std::array<u8, 256> new_console_eeprom();
+// default_eeprom()'s identity, or any all-zero serial number or HDD key: one many consoles share.
+bool eeprom_identity_shared(const std::array<u8, 256> &eeprom);
 
 // The console settings the dashboard keeps in the EEPROM's user section (its checksum at 60h covers
 // 64h-BFh), as the 4034 dashboard writes each switch:

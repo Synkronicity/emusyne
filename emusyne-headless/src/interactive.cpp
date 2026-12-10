@@ -207,6 +207,75 @@ i32 run_interactive(const run_config &cfg, machine_instance &machine, jsm_system
     const std::string cmd_path = dir + "/cmd.txt", png_path = dir + "/frame.png", status_path = dir + "/status.txt";
     u64 abs_frame = 0;
 
+    // A test microphone for voice peripherals (the Communicator, the karaoke module): REPL "mic tone <Hz> [level]",
+    // "mic wav <file>" (16-bit PCM, looped) or "mic off". Each emulated frame the host side of every voice device's
+    // microphone ring gets a frame's samples at the device's current rate, as the GUI's capture would deliver.
+    struct test_mic {
+        enum { off, tone, wav } source{off};
+        f64 hz{}, level{0.3}, phase{}, wav_pos{}, carry{};
+        u32 wav_rate{};
+        std::vector<f32> wav_samples;
+    } mic_source;
+    const auto feed_mic = [&] {
+        if (mic_source.source == test_mic::off) return;
+        for (physical_io_device *pio : devices->physical_io_devices(HID_VOICE)) {
+            JSM_VOICE &v = pio->voice;
+            if (!pio->enabled || !v.mic || !v.sample_rate) continue;
+            // An emulated frame is 1/59.94 s; a hair more than that keeps the device's backlog from running dry.
+            mic_source.carry += v.sample_rate / 59.9;
+            const u32 count = static_cast<u32>(mic_source.carry);
+            mic_source.carry -= count;
+            std::vector<f32> block(count);
+            for (f32 &sample : block) {
+                if (mic_source.source == test_mic::tone) {
+                    sample = static_cast<f32>(mic_source.level * std::sin(mic_source.phase));
+                    mic_source.phase += 2.0 * M_PI * mic_source.hz / v.sample_rate;
+                    if (mic_source.phase > 2.0 * M_PI) mic_source.phase -= 2.0 * M_PI;
+                } else if (!mic_source.wav_samples.empty()) {
+                    sample = mic_source.wav_samples[static_cast<size_t>(mic_source.wav_pos)];
+                    mic_source.wav_pos += static_cast<f64>(mic_source.wav_rate) / v.sample_rate;
+                    if (mic_source.wav_pos >= mic_source.wav_samples.size()) mic_source.wav_pos = 0;
+                }
+            }
+            if (count) v.mic->push(block.data(), count);
+            break;
+        }
+    };
+    const auto load_mic_wav = [&](const std::string &path) {
+        FILE *f = fopen(path.c_str(), "rb");
+        if (!f) return false;
+        std::vector<u8> bytes;
+        u8 chunk[65536];
+        for (size_t got; (got = fread(chunk, 1, sizeof chunk, f)) > 0;) bytes.insert(bytes.end(), chunk, chunk + got);
+        fclose(f);
+        if (bytes.size() < 12 || std::memcmp(bytes.data(), "RIFF", 4) || std::memcmp(bytes.data() + 8, "WAVE", 4)) return false;
+        u16 channels = 0, bits = 0;
+        u32 rate = 0;
+        for (size_t at = 12; at + 8 <= bytes.size();) {
+            u32 size;
+            std::memcpy(&size, bytes.data() + at + 4, 4);
+            const u8 *body = bytes.data() + at + 8;
+            if (!std::memcmp(bytes.data() + at, "fmt ", 4) && size >= 16) {
+                std::memcpy(&channels, body + 2, 2);
+                std::memcpy(&rate, body + 4, 4);
+                std::memcpy(&bits, body + 14, 2);
+            } else if (!std::memcmp(bytes.data() + at, "data", 4) && channels && bits == 16) {
+                const size_t frames = std::min<size_t>(size, bytes.size() - at - 8) / (2u * channels);
+                mic_source.wav_samples.resize(frames);
+                for (size_t n = 0; n < frames; ++n) {
+                    i16 value;
+                    std::memcpy(&value, body + n * 2 * channels, 2);
+                    mic_source.wav_samples[n] = value / 32768.0f;
+                }
+                mic_source.wav_rate = rate;
+                mic_source.wav_pos = 0;
+                return frames > 0;
+            }
+            at += 8 + size + (size & 1);
+        }
+        return false;
+    };
+
     physical_io_device *kbd = nullptr;
     std::vector<physical_io_device *> mice;
     for (physical_io_device *pio : devices->physical_io_devices()) {
@@ -321,6 +390,10 @@ i32 run_interactive(const run_config &cfg, machine_instance &machine, jsm_system
                 st << text;
             }
         }
+        for (physical_io_device *pio : devices->physical_io_devices(HID_VOICE))
+            if (pio->enabled)
+                st << " voice=" << pio->voice.label << ",rate:" << pio->voice.sample_rate
+                   << ",mic_reads:" << pio->voice.mic_reads << ",earpiece_writes:" << pio->voice.earpiece_writes;
         if (cfg.kind == jsm::XBOX)
             if (const auto &stop = static_cast<XBOX::core *>(sys)->stopped; stop.valid) {
                 char text[128];
@@ -391,6 +464,7 @@ i32 run_interactive(const run_config &cfg, machine_instance &machine, jsm_system
                 if (cfg.kind == jsm::XBOX)
                     static_cast<XBOX::core *>(sys)->skip_frame_output = i + 1 < n && !g_xbox_scans_every_frame;
 #endif
+                feed_mic();
                 sys->finish_frame(); capture_frame(); abs_frame++;
                 el1::note_progress();
             }
@@ -465,15 +539,35 @@ i32 run_interactive(const run_config &cfg, machine_instance &machine, jsm_system
                 }
                 quit = true; break; }
             if (line == "reset") { in_guest([&] { sys->reset(); }, "reset"); abs_frame = 0; continue; }
+            if (line.rfind("mic ", 0) == 0) {
+                std::istringstream words(line.substr(4));
+                std::string verb, arg;
+                words >> verb >> arg;
+                if (verb == "tone" && !arg.empty()) {
+                    mic_source.source = test_mic::tone;
+                    mic_source.hz = std::atof(arg.c_str());
+                    if (std::string level; words >> level) mic_source.level = std::atof(level.c_str());
+                    printf("interactive: mic tone %.1f Hz level %.2f\n", mic_source.hz, mic_source.level);
+                } else if (verb == "wav" && !arg.empty()) {
+                    if (load_mic_wav(arg)) {
+                        mic_source.source = test_mic::wav;
+                        printf("interactive: mic wav %s (%zu samples at %u Hz)\n", arg.c_str(),
+                               mic_source.wav_samples.size(), mic_source.wav_rate);
+                    } else printf("interactive: mic wav cannot read %s (16-bit PCM WAV)\n", arg.c_str());
+                } else if (verb == "off") {
+                    mic_source.source = test_mic::off;
+                    printf("interactive: mic off\n");
+                } else printf("interactive: mic tone <Hz> [level] | mic wav <file> | mic off\n");
+                continue;
+            }
             if (line.rfind("attach ", 0) == 0) {
                 const std::string assignment = line.substr(7);
                 const size_t equals = assignment.find('=');
                 session_error attach_error;
                 if (equals == std::string::npos)
                     printf("interactive: attach <port>=<device-type>\n");
-                else if (!devices->set_port_device_type(machine.root_device_id,
-                             catalog_id{assignment.substr(0, equals).c_str()},
-                             catalog_id{assignment.substr(equals + 1).c_str()}, attach_error))
+                else if (!set_headless_port_device(*devices, machine.root_device_id, assignment.substr(0, equals),
+                                                   assignment.substr(equals + 1), attach_error))
                     printf("interactive: attach %s failed: %s\n", assignment.c_str(), attach_error.message.c_str());
                 else
                     printf("interactive: attach %s\n", assignment.c_str());

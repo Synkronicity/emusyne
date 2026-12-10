@@ -37,6 +37,10 @@ fi
 if [[ -n "${EMUSYNE_SDL3_LIBRARY:-}" ]]; then
     CMAKE_DEP_ARGS+=("-DEMUSYNE_SDL3_LIBRARY=${EMUSYNE_SDL3_LIBRARY}")
 fi
+# libusb-1.0 in the image's sysroot (a real Steel Battalion controller).
+LIBUSB_SYSROOT=/opt/llvm-mingw/${LLVM_MINGW_TARGET}
+CMAKE_DEP_ARGS+=("-DEMUSYNE_LIBUSB_INCLUDE_DIR=${LIBUSB_SYSROOT}/include/libusb-1.0"
+                 "-DEMUSYNE_LIBUSB_LIBRARY=${LIBUSB_SYSROOT}/lib/libusb-1.0.dll.a")
 # Extra configure arguments, space-separated (the release presets already set EMUSYNE_TEST_ENV=OFF).
 if [[ -n "${EMUSYNE_CMAKE_ARGS:-}" ]]; then
     read -r -a extra_args <<< "${EMUSYNE_CMAKE_ARGS}"
@@ -58,11 +62,12 @@ for preset in ${EMUSYNE_PRESETS:-windows-clang-mingw-debug windows-clang-mingw-r
     if [[ ${status} -eq 0 ]]; then
         "${DOCKER_BIN}" run --rm --platform "${DOCKER_PLATFORM}" "${DOCKER_MOUNTS[@]}" -w /work "${IMAGE}" \
             cp -f "${CONTAINER_DEPS_DIR}/bin/SDL3.dll" "${LLVM_MINGW_RUNTIME_DIR}/libc++.dll" "${LLVM_MINGW_RUNTIME_DIR}/libunwind.dll" \
-                "${LLVM_MINGW_RUNTIME_DIR}/libwinpthread-1.dll" "cmake-build-${preset}/emusyne-gui/" || status=1
+                "${LLVM_MINGW_RUNTIME_DIR}/libwinpthread-1.dll" "${LLVM_MINGW_RUNTIME_DIR}/libusb-1.0.dll" \
+                "cmake-build-${preset}/emusyne-gui/" || status=1
     fi
     if [[ ${status} -eq 0 ]]; then
         "${DOCKER_BIN}" run --rm --platform "${DOCKER_PLATFORM}" "${DOCKER_MOUNTS[@]}" -w /work "${IMAGE}" \
-            sh -lc "cd cmake-build-${preset}/emusyne-gui && cmake -E tar cf /work/artifacts/${artifact_name} --format=zip -- emusyne-gui.exe SDL3.dll libc++.dll libunwind.dll libwinpthread-1.dll" || status=1
+            sh -lc "cd cmake-build-${preset}/emusyne-gui && cmake -E tar cf /work/artifacts/${artifact_name} --format=zip -- emusyne-gui.exe SDL3.dll libc++.dll libunwind.dll libwinpthread-1.dll libusb-1.0.dll" || status=1
     fi
     if [[ ${status} -ne 0 ]]; then
         had_failure=1

@@ -25,6 +25,21 @@ struct RecentMachineEntry {
     std::string path;
 };
 
+// A light gun's body buttons ([hotkeys] keys) and the mouse button each takes while unbound (ImGui's numbering:
+// 0 left, 1 right, 2 middle; -1 none). Right is Reload: IR guns (AimTrak, Wiimote) send a right click for a shot
+// off the screen.
+struct lightgun_button { const char *key, *label; int default_mouse; const char *default_name; };
+inline constexpr lightgun_button lightgun_buttons[] = {
+    {"lg_trigger", "Trigger (A)", 0, "the left mouse button"},
+    {"lg_start", "Start", 2, "the middle mouse button"},
+    {"lg_b", "B", -1, "none"},
+    {"lg_reload", "Reload (off-screen shot)", 1, "the right mouse button"},
+};
+// The white frame around the game's picture while a light gun is connected ([settings] lightgun_border): its
+// thickness as a share of the picture's height, Off first.
+inline constexpr const char *lightgun_border_names[] = {"Off", "Thin", "Medium", "Thick"};
+inline constexpr float lightgun_border_shares[] = {0.0f, 0.02f, 0.04f, 0.06f};
+
 class AppSettings {
 public:
     void load();
@@ -92,8 +107,10 @@ public:
     int  get_state_slot(const char* core_key) const;
     void set_state_slot(const char* core_key, int slot);
 
-    // Global saves folder (empty = default ~/Documents/emu/saves)
+    // Global saves folder as set (empty = not chosen)
     std::string get_saves_dir() const;
+    // The saves folder in use: the one chosen, else beside a portable profile's settings, else Documents/saves.
+    std::string saves_dir_in_use() const;
     void        set_saves_dir(const char* dir);
     void        set_saves_dir_transient(const char* dir);
 
@@ -225,6 +242,9 @@ public:
     // Whether the Xbox hard disk at path is one Emusyne made (Make a new hard disk), and noting one.
     bool xbox_disk_made_here(const std::string &path) const;
     void note_xbox_disk_made(const std::string &path);
+    // Whether it was chosen as xemu's (Use an xemu hard disk), and noting one.
+    bool xbox_disk_from_xemu(const std::string &path) const;
+    void note_xbox_disk_from_xemu(const std::string &path);
 
     // Global UI state
     bool get_fullscreen() const;
@@ -259,6 +279,11 @@ public:
     void    clear_hotkey(const char* action); // back to default_hotkey
     // An action's hotkey until one is chosen: none for an action without one.
     static Binding default_hotkey(const char* action);
+    // A light gun button's binding: the user's, or its default mouse button while none is saved (lightgun_buttons).
+    Binding get_lightgun_binding(const char *action) const;
+    // The light gun's white border, an index into lightgun_border_names.
+    int get_lightgun_border() const;
+    void set_lightgun_border(int border);
 
     // Controller input bindings  (INI: [input.{core_key}.p{N}], player is 1-based)
     // Keyboard column (INI key suffix "_kbd")
@@ -309,6 +334,9 @@ public:
     void set_game_video_option(const char* core_key, const char* game_id, const char* key, int value);
     // Back to the core's own (the game follows it again).
     void clear_game_video_option(const char* core_key, const char* game_id, const char* key);
+    // Moves a game's settings ([video_game.{core}.{from}], [input_game.{core}.{from}.p{N}]) to a new id, where
+    // the new id has none yet.
+    void move_game_settings(const char *core_key, const char *from, const char *to);
     // Per-game, per-controller stick options. game_id is the stable identifier supplied by full_system.
     // INI: [input_game.{core}.{game_id}.p{N}]
     bool get_game_input_invert_y(const char* core_key, const char* game_id, int player) const;
@@ -364,6 +392,8 @@ public:
     // String-valued options (used for OPTION_STRING kind, e.g. BIOS boot card name)
     std::string get_core_option_str(const char* core_key, const char* opt_key, const char* default_val) const;
     void        set_core_option_str(const char* core_key, const char* opt_key, const char* value);
+    // A benchmark's run: string core options set meanwhile (the media a run inserts) last for the run only.
+    void        set_transient_session(bool on) { m_transient_session = on; }
 
     // Catalog-owned installed-machine configuration (INI: [machine.{stable_mode_id}]).
     bool get_machine_construction_request(
@@ -401,6 +431,20 @@ public:
     void clear_game_peripheral_profile_selection(jsm::systems system, std::string_view game_id);
     void save_peripheral_profile(jsm::systems system, const char *name, const peripheral_profile &profile);
     void delete_peripheral_profile(jsm::systems system, const char *name);
+    // A game's own port layout ([peripheral.<mode>.game.<key hash>]), saved when its ports change while it runs;
+    // `game_key` is full_system::port_layout_key. Not a named profile: the profile lists don't show it.
+    bool get_game_port_layout(jsm::systems system, std::string_view game_key, peripheral_profile &profile) const;
+    bool has_game_port_layout(jsm::systems system, std::string_view game_key) const;
+    void save_game_port_layout(jsm::systems system, std::string_view game_key, const peripheral_profile &profile);
+    // Deletes the game's layout, its mouse port and its microphone's removal.
+    void delete_game_port_layout(jsm::systems system, std::string_view game_key);
+    // The port whose light gun the mouse aims in that game ([peripheral.<mode>.game_mouse]): 0..4, -1 not set.
+    int get_game_mouse_port(jsm::systems system, std::string_view game_key) const;
+    void set_game_mouse_port(jsm::systems system, std::string_view game_key, int port);
+    // The user took the microphone the game is played with out of its controller ([peripheral.<mode>.game_microphone]
+    // = none): it is not plugged in for the game again until they plug one in or reset the game's layout.
+    bool get_game_microphone_removed(jsm::systems system, std::string_view game_key) const;
+    void set_game_microphone_removed(jsm::systems system, std::string_view game_key, bool removed);
     std::vector<std::string> list_peripheral_profiles(jsm::systems system) const;
 
     // Per-mode release gate (INI: [development_modes], stable mode ID = 0/1).
@@ -424,7 +468,13 @@ public:
     int get_kbd_player(const char* core_key) const;
     void set_kbd_player(const char* core_key, int player);
     int get_pad_player(const char* core_key, int pad_index) const;
+    // A pad's port was chosen (padN_player saved); without one it takes the lowest free port (resolve_pad_ports).
+    bool has_pad_player(const char* core_key, int pad_index) const;
     void set_pad_player(const char* core_key, int pad_index, int player);
+    // The port whose light gun the host mouse aims ("mouse_port"): 1..4, 0 none, -1 not set (the first light gun
+    // plugged in).
+    int get_mouse_port(const char* core_key) const;
+    void set_mouse_port(const char* core_key, int port);
 
     static const char* sys_to_cli(jsm::systems sys);
     static const char* sys_to_label(jsm::systems sys);
@@ -439,6 +489,7 @@ private:
     // these values, so a run's overrides (a benchmark's saves folder and options) never reach the ini
     // through some other setting's save. A persistent set of the same key ends its shadow.
     std::map<std::pair<std::string, std::string>, std::optional<std::string>> m_transient_shadow;
+    bool m_transient_session{};
     void shadow_transient(const std::string &section, const std::string &key);
     std::vector<RecentEntry> recent_entries;
     std::vector<RecentMachineEntry> recent_machine_entries;
@@ -453,4 +504,6 @@ public:
 
 private:
     static std::string section_for(jsm::systems sys);
+    bool disk_listed(const char *section, const std::string &path) const;
+    void note_disk(const char *section_name, const std::string &path);
 };

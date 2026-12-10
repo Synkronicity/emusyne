@@ -33,6 +33,16 @@ static constexpr hid_semantic_mapping hid_semantic_mappings[]{
     {"controller.select", DBCID_co_select},
     {"controller.stick_left_click", DBCID_co_stick_left},
     {"controller.stick_right_click", DBCID_co_stick_right},
+    // A light gun's buttons take a pad's meanings, so their bindings and defaults are a controller's: its
+    // d-pad and Start, the trigger on A (south), B on B (east), Reload on X (west).
+    {"lightgun.up", DBCID_co_up},
+    {"lightgun.down", DBCID_co_down},
+    {"lightgun.left", DBCID_co_left},
+    {"lightgun.right", DBCID_co_right},
+    {"lightgun.start", DBCID_co_start},
+    {"lightgun.trigger", DBCID_co_face_south},
+    {"lightgun.b", DBCID_co_face_east},
+    {"lightgun.reload", DBCID_co_face_west},
     {"chassis.power", DBCID_ch_power},
     {"chassis.reset", DBCID_ch_reset},
     {"chassis.pause", DBCID_ch_pause},

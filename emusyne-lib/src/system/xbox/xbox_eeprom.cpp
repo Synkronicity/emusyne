@@ -1,6 +1,7 @@
 #include "xbox_eeprom.h"
 #include "helpers/sha1.h"
 #include <algorithm>
+#include <random>
 
 namespace XBOX {
 namespace {
@@ -77,6 +78,8 @@ const sha1::hmac_key *open_protected(const std::array<u8, 256> &eeprom, protecte
 }
 }
 
+constexpr u8 default_mac[6]{0x00, 0x50, 0xf2, 0x00, 0x00, 0x01};
+
 std::array<u8, 256> default_eeprom() {
     std::array<u8, 256> eeprom{};
     // The region North America.
@@ -85,14 +88,70 @@ std::array<u8, 256> default_eeprom() {
     seal_protected(eeprom, plain, eeprom_keys()[0]);
     // The factory section (its checksum at 30h covers 34h-5Fh).
     for (u32 n = 0; n < 12; ++n) eeprom[0x34 + n] = '0'; // serial number
-    static constexpr u8 mac_address[6]{0x00, 0x50, 0xf2, 0x00, 0x00, 0x01};
-    std::copy(std::begin(mac_address), std::end(mac_address), eeprom.begin() + 0x40);
+    std::copy(std::begin(default_mac), std::end(default_mac), eeprom.begin() + 0x40);
     put32(&eeprom[0x58], 0x00400100); // video standard: NTSC-M
     put32(&eeprom[0x30], eeprom_checksum(&eeprom[0x34], 0x60 - 0x34));
     // The user section (its checksum at 60h covers 64h-BFh): English; the dashboard asks the rest.
     put32(&eeprom[0x90], 1);
     put32(&eeprom[0x60], eeprom_checksum(&eeprom[0x64], 0xc0 - 0x64));
     return eeprom;
+}
+
+console_identity random_console_identity() {
+    std::random_device entropy;
+    std::uniform_int_distribution<u32> byte(0, 255), digit(0, 9);
+    console_identity id;
+    const auto fill = [&](auto &bytes) {
+        for (u8 &b : bytes) b = static_cast<u8>(byte(entropy));
+    };
+    const auto all = [](const auto &bytes, u8 value) {
+        return std::all_of(bytes.begin(), bytes.end(), [value](u8 b) { return b == value; });
+    };
+    fill(id.confounder);
+    fill(id.online_key);
+    do {
+        fill(id.hdd_key);
+    } while (all(id.hdd_key, 0));
+    do {
+        for (u8 &c : id.serial) c = static_cast<u8>('0' + digit(entropy));
+    } while (all(id.serial, '0'));
+    // Neither default_eeprom()'s address nor 00:50:F2:00:00:00.
+    id.mac = {0x00, 0x50, 0xf2, 0, 0, 0};
+    do {
+        for (u32 n = 3; n < 6; ++n) id.mac[n] = static_cast<u8>(byte(entropy));
+    } while (id.mac[3] == 0 && id.mac[4] == 0 && id.mac[5] <= 1);
+    return id;
+}
+
+bool set_console_identity(std::array<u8, 256> &eeprom, const console_identity &identity) {
+    protected_section plain;
+    const sha1::hmac_key *sealed_with = open_protected(eeprom, plain);
+    if (!sealed_with) return false;
+    std::copy(identity.confounder.begin(), identity.confounder.end(), plain.begin());
+    std::copy(identity.hdd_key.begin(), identity.hdd_key.end(), plain.begin() + (0x1c - 0x14));
+    seal_protected(eeprom, plain, *sealed_with);
+    std::copy(identity.serial.begin(), identity.serial.end(), eeprom.begin() + 0x34);
+    std::copy(identity.mac.begin(), identity.mac.end(), eeprom.begin() + 0x40);
+    std::copy(identity.online_key.begin(), identity.online_key.end(), eeprom.begin() + 0x48);
+    put32(&eeprom[0x30], eeprom_checksum(&eeprom[0x34], 0x60 - 0x34));
+    return true;
+}
+
+std::array<u8, 256> new_console_eeprom() {
+    std::array<u8, 256> eeprom = default_eeprom();
+    set_console_identity(eeprom, random_console_identity());
+    return eeprom;
+}
+
+bool eeprom_identity_shared(const std::array<u8, 256> &eeprom) {
+    const auto all = [](auto first, auto last, u8 value) {
+        return std::all_of(first, last, [value](u8 b) { return b == value; });
+    };
+    const auto serial = eeprom.begin() + 0x34;
+    if (all(serial, serial + 12, '0') || all(serial, serial + 12, 0)) return true;
+    std::array<u8, 16> key{};
+    if (eeprom_hdd_key(eeprom, key) && all(key.begin(), key.end(), 0)) return true;
+    return std::equal(std::begin(default_mac), std::end(default_mac), eeprom.begin() + 0x40);
 }
 
 bool eeprom_region(const std::array<u8, 256> &eeprom, u32 &region) {

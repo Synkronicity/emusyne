@@ -1,35 +1,67 @@
-    // The edge that closes a wait around a call: after two laps of its cycles, one after the other, the laps up to the
-    // next event are passed over, as a one-block wait's are.
-    static void emit_wait_call_edge(ectx &e, const native_region_layout::edge &edge) {
+    // The edge that closes a wait around a call (decode/wait_calls.inc): after two laps of its cycles, one after the
+    // other, the laps up to the next event are passed over on a fixed clock, as a one-block wait's are; under dynamic
+    // timing the lap parks at the head instead. `static_pc`: the head is the unit's start plus `head`, else EIP holds it.
+    static void emit_wait_call_edge(ectx &e, u32 cost, u32 mark, bool static_pc, i64 head) {
         const x86_mir_layout &L = *e.L;
         const MIR_label_t first = e.lab(), second = e.lab(), done = e.lab();
         e.e2(MIR_MOV, e.r(e.t2), e.m(MIR_T_I64, L.wait_cycle_budget, e.cpu));
         e.e2(MIR_MOV, e.m(MIR_T_I64, L.wait_cycle_budget, e.cpu), e.r(e.gbudget));
         e.e2(MIR_MOV, e.r(e.t1), e.m(MIR_T_U32, L.wait_cycle_from, e.cpu));
         e.e3(MIR_SUB, e.r(e.t2), e.r(e.gbudget), e.r(e.t2));
-        e.br(MIR_BNE, first, e.r(e.t2), e.i(edge.wait_cost));
-        e.br(MIR_BEQ, second, e.r(e.t1), e.i(edge.wait_mark));
-        e.br(MIR_BNE, first, e.r(e.t1), e.i(wait_call_second_mark(edge.wait_mark)));
+        e.br(MIR_BNE, first, e.r(e.t2), e.i(cost));
+        e.br(MIR_BEQ, second, e.r(e.t1), e.i(mark));
+        e.br(MIR_BNE, first, e.r(e.t1), e.i(wait_call_second_mark(mark)));
         e.e2(MIR_MOV, e.m(MIR_T_U32, L.wait_cycle_from, e.cpu), e.i(0));
-        e.br(MIR_BGE, done, e.r(e.gbudget), e.i(0));
-        e.e2(MIR_NEG, e.r(e.t0), e.r(e.gbudget));
-        e.e3(MIR_SUB, e.r(e.t0), e.r(e.t0), e.i(1));
-        e.e2(MIR_MOV, e.r(e.t2), e.i(edge.wait_cost));
-        e.e3(MIR_UDIV, e.r(e.t1), e.r(e.t0), e.r(e.t2));
-        e.e3(MIR_MUL, e.r(e.t0), e.r(e.t1), e.r(e.t2));
-        e.e3(MIR_ADD, e.r(e.gbudget), e.r(e.gbudget), e.r(e.t0));
-        e.e2(MIR_MOV, e.r(e.t2), e.m(MIR_T_I64, L.wait_idle_ticks, e.cpu));
-        e.e3(MIR_ADD, e.r(e.t2), e.r(e.t2), e.r(e.t0));
-        e.e2(MIR_MOV, e.m(MIR_T_I64, L.wait_idle_ticks, e.cpu), e.r(e.t2));
-        e.e2(MIR_MOV, e.r(e.t2), e.m(MIR_T_I64, L.wait_idles, e.cpu));
-        e.e3(MIR_ADD, e.r(e.t2), e.r(e.t2), e.i(1));
-        e.e2(MIR_MOV, e.m(MIR_T_I64, L.wait_idles, e.cpu), e.r(e.t2));
-        e.jmp(done);
+        if (e.st->dynamic_timing) {
+            // Out of the unit at the head, as its exit would leave, with the board told to park.
+            ectx arm = e;
+            arm.commit_deferred_nzcv(ectx::NZR_BOUNDARY);
+            arm.mmx_spill(false);
+            arm.xmm_spill(false);
+            arm.x87_spill(false);
+            if (arm.nb->checked_write && arm.x87_inline) arm.clear_staged_adj(true);
+            arm.flush_gregs();
+#if !X86_JIT_FLAG_NZCV
+            arm.fstore_written();
+#endif
+            if (static_pc) {
+                arm.e3(MIR_ADD, arm.r(arm.t5), arm.r(arm.veip), arm.i(head));
+                if (!(arm.snap & (C::NSM_FLAT0 << SEG_CS))) arm.e2(MIR_UEXT32, arm.r(arm.t5), arm.r(arm.t5));
+            } else {
+#if X86_JIT_PC_RESIDENT
+                arm.e2(MIR_MOV, arm.r(arm.t5), arm.r(arm.gpc));
+#else
+                arm.e2(MIR_MOV, arm.r(arm.t5), arm.r(arm.region_pc));
+#endif
+            }
+            arm.e2(MIR_MOV, arm.m(MIR_T_I32, L.eip, arm.cpu), arm.r(arm.t5));
+            arm.e2(MIR_MOV, arm.r(arm.t0), arm.i(1));
+            arm.e2(MIR_MOV, arm.m(MIR_T_U8, L.wait_parked, arm.cpu), arm.r(arm.t0));
+            arm.e2(MIR_MOV, arm.m(MIR_T_U8, L.vbe, arm.cpu), arm.r(arm.t0));
+            arm.e2(MIR_MOV, arm.r(arm.gret), arm.m(MIR_T_I64, L.host_dispatch_forced_boundary, arm.cpu));
+            arm.store_boundary_cycles();
+            arm.jmp(e.Lexit);
+        } else {
+            e.br(MIR_BGE, done, e.r(e.gbudget), e.i(0));
+            e.e2(MIR_NEG, e.r(e.t0), e.r(e.gbudget));
+            e.e3(MIR_SUB, e.r(e.t0), e.r(e.t0), e.i(1));
+            e.e2(MIR_MOV, e.r(e.t2), e.i(cost));
+            e.e3(MIR_UDIV, e.r(e.t1), e.r(e.t0), e.r(e.t2));
+            e.e3(MIR_MUL, e.r(e.t0), e.r(e.t1), e.r(e.t2));
+            e.e3(MIR_ADD, e.r(e.gbudget), e.r(e.gbudget), e.r(e.t0));
+            e.e2(MIR_MOV, e.r(e.t2), e.m(MIR_T_I64, L.wait_idle_ticks, e.cpu));
+            e.e3(MIR_ADD, e.r(e.t2), e.r(e.t2), e.r(e.t0));
+            e.e2(MIR_MOV, e.m(MIR_T_I64, L.wait_idle_ticks, e.cpu), e.r(e.t2));
+            e.e2(MIR_MOV, e.r(e.t2), e.m(MIR_T_I64, L.wait_idles, e.cpu));
+            e.e3(MIR_ADD, e.r(e.t2), e.r(e.t2), e.i(1));
+            e.e2(MIR_MOV, e.m(MIR_T_I64, L.wait_idles, e.cpu), e.r(e.t2));
+            e.jmp(done);
+        }
         e.place(second);
-        e.e2(MIR_MOV, e.m(MIR_T_U32, L.wait_cycle_from, e.cpu), e.i(wait_call_second_mark(edge.wait_mark)));
+        e.e2(MIR_MOV, e.m(MIR_T_U32, L.wait_cycle_from, e.cpu), e.i(wait_call_second_mark(mark)));
         e.jmp(done);
         e.place(first);
-        e.e2(MIR_MOV, e.m(MIR_T_U32, L.wait_cycle_from, e.cpu), e.i(edge.wait_mark));
+        e.e2(MIR_MOV, e.m(MIR_T_U32, L.wait_cycle_from, e.cpu), e.i(mark));
         e.place(done);
     }
 

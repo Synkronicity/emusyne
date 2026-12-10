@@ -599,12 +599,10 @@
                 if (index == region::no_index) { lap.clear(); break; }
                 lap.push_back(index);
             }
-            if (lap.empty()) continue;
-            if (!whole(lap)) {
-                if (lap.size() != 2) continue;
-                std::swap(lap[0], lap[1]);
-                if (!whole(lap)) continue;
-            }
+            // In the order the wait was found in: its first block takes in what the rest test. Turned the other way
+            // round, a lap begins at a block whose state need not have come from that first block (a switch that leaves
+            // on its second pass: F1 2001's race), and its closing edge would park after one pass.
+            if (lap.empty() || !whole(lap)) continue;
             wait_loop found{{}, loop.window};
             for (u32 b : lap) found.pcs.push_back(graph.blocks[b].pc);
             bool again = false;
@@ -885,10 +883,24 @@
                !any_checked_cell(nb.checked_write_cells);
     }
 
-    // An edge that closes a loop around a call that waits (decode/wait_calls.inc), on a fixed clock. A lap that reached
-    // a device or a page the GPU has work on lost its mark there.
-    static bool wait_call_idles(const state *st, const native_region_layout::edge &edge) {
-        return edge.wait_cost && st->wait_loops_idle && !st->dynamic_timing;
+    // A wait a tier compiles into a block, for region::note_wait_site: loop, cycle or chain.
+    static void note_block_wait(const native_block &nb, const char *kind, const char *tier) {
+        const u32 at = nb.dbg_eip, last = nb.icount ? at + nb.cells[nb.icount - 1].pc_offset : at;
+        if (kind[1] == 'o')
+            region::note_wait_site(kind, at, last, nb.modeled_sum, 0, tier);
+        else if (kind[1] == 'y')
+            region::note_wait_site(kind, at, at + static_cast<u32>(nb.wait_cycle_delta),
+                                   nb.modeled_sum + nb.wait_cycle_cost, 0, tier);
+        else
+            region::note_wait_site(kind, nb.wait_chain_role == 2 ? at + static_cast<u32>(nb.wait_chain_head) : at,
+                                   last, nb.wait_chain_cost, 0, tier);
+    }
+
+    // An edge (or a block's closing call) that closes a loop around a call that waits (decode/wait_calls.inc): after
+    // two laps of its cycles it passes to the next event on a fixed clock, or parks under dynamic timing, where it needs
+    // the cycles counted to know its laps. A lap that reached a device or a page the GPU has work on lost its mark.
+    static bool wait_call_idles(const state *st, u32 cost) {
+        return cost && st->wait_loops_idle && (!st->dynamic_timing || st->dynamic_charges);
     }
     // The mark after one lap of the wait's cycles: inside the conditional jump that closes it, as the first mark is,
     // which no block's start is.

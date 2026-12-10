@@ -1,0 +1,35 @@
+# Labels an issue by the system its form names ("### System" in the body): system/Xbox, system/Super NES, ...
+# Forms cannot set a label from an answer themselves. Runs on GitHub's machines; it only reads and labels issues.
+name: Issue system label
+
+on:
+  issues:
+    types: [opened, edited]
+
+permissions:
+  issues: write
+
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const body = context.payload.issue.body || "";
+            const match = body.match(/^### System\s*\n\s*\n([^\n]+)/m);
+            if (!match) return;
+            const system = match[1].trim();
+            if (!system || system === "_No response_") return;
+            const label = "system/" + system;
+            const labels = (context.payload.issue.labels || []).map(l => l.name);
+            // An edit that changed the answer: the old system's label goes.
+            for (const old of labels.filter(l => l.startsWith("system/") && l !== label))
+              await github.rest.issues.removeLabel({...context.repo, issue_number: context.issue.number, name: old});
+            if (labels.includes(label)) return;
+            try {
+              await github.rest.issues.getLabel({...context.repo, name: label});
+            } catch {
+              await github.rest.issues.createLabel({...context.repo, name: label, color: "5319e7"});
+            }
+            await github.rest.issues.addLabels({...context.repo, issue_number: context.issue.number, labels: [label]});

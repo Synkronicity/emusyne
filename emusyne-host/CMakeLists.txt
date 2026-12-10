@@ -236,7 +236,10 @@ int main() {
         if(_whp_include)
             target_compile_options(emusyne-whp-runtime PRIVATE "SHELL:-idirafter \"${_whp_include}\"")
         endif()
-        target_link_libraries(emusyne-whp-runtime PUBLIC "${_whp_library}" advapi32)
+        target_link_libraries(emusyne-whp-runtime PUBLIC "${_whp_library}" advapi32 delayimp)
+        # WinHvPlatform.dll comes with the Windows Hypervisor Platform feature. Loaded only when a machine needs it
+        # (whp::available looks for it first), Emusyne starts without the feature and says why where it matters.
+        target_link_options(emusyne-whp-runtime INTERFACE "-Wl,--delayload=winhvplatform.dll")
         # The runtime owns libc++ system_clock even for standalone WHP probes.
         target_link_options(emusyne-whp-runtime INTERFACE "-Wl,--wrap=_ZNSt3__16chrono12system_clock3nowEv")
         add_library(emusyne-whp-allocator STATIC whp/whp_allocator.c)

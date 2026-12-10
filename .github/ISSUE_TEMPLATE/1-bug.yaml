@@ -1,5 +1,5 @@
 name: Bug report
-about: A game, or Emusyne itself, does something wrong.
+description: A game, or Emusyne itself, does something wrong.
 title: "[System] Game: what goes wrong"
 labels: ["kind/bug", "status/needs-triage"]
 body:
@@ -13,11 +13,26 @@ body:
       label: System
       options:
         - Xbox
-        - PC
+        - Apple IIe
+        - Apple Macintosh (Classic / Quadra)
+        - Atari 2600
+        - Casio PV-1000
+        - Commodore 64
+        - COSMAC VIP
         - Dreamcast
-        - PlayStation
+        - Galaksija
+        - Game Boy / Game Boy Color
+        - Game Boy Advance
         - Genesis / Mega Drive / 32X
-        - Other (say which in the title)
+        - Master System / Game Gear / SG-1000
+        - Neo Geo
+        - Neo Geo Pocket / Color
+        - NES
+        - Nintendo DS
+        - PC Engine / TurboGrafx-16
+        - PlayStation
+        - Super NES
+        - ZX Spectrum
     validations:
       required: true
   - type: dropdown
@@ -79,7 +94,7 @@ body:
     attributes:
       label: Perf log, screenshots, saves
       description: |
-        `perf_log.txt` is in the folder File > Open Performance Log Folder opens: `%APPDATA%\emusyne-emu` on Windows, `~/Library/Application Support/emusyne-emu` on macOS, `~/.config/emusyne-emu` on Linux. Drag files here. Zip anything Codeberg won't take.
+        `perf_log.txt` is in the folder File > Open Performance Log Folder opens: `%APPDATA%\emusyne-emu` on Windows, `~/Library/Application Support/emusyne-emu` on macOS, `~/.config/emusyne-emu` on Linux. Drag files here. Zip anything GitHub won't take.
   - type: checkboxes
     id: latest
     attributes:

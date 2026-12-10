@@ -1,6 +1,7 @@
 #include "headless.h"
 #include "stb_image_write.h"
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <thread>
 #include "helpers/test_env.h"
@@ -291,9 +292,27 @@ i32 inspect_replay(i32 argc, char **argv) {
     }
     if (!seeds.empty()) printf("inspect-replay: %zu target%s from earlier frames\n", seeds.size(), seeds.size() == 1 ? "" : "s");
     size_t chosen_frame = frames.size() - 1;
-    if (const char *wanted = std::getenv("INSPECT_FRAME"))
+    // INSPECT_FRAME=n: the capture's frame n. A number that is malformed or not in the capture is an error, so a
+    // script never takes another frame's exports for it.
+    if (const char *wanted = std::getenv("INSPECT_FRAME")) {
+        char *end = nullptr;
+        errno = 0;
+        const unsigned long long number = std::strtoull(wanted, &end, 10);
+        if (!*wanted || *end || errno == ERANGE || *wanted == '-' || *wanted == '+' || *wanted == ' ') {
+            fprintf(stderr, "inspect-replay: INSPECT_FRAME=%s is not a frame number\n", wanted);
+            return 1;
+        }
+        size_t found = frames.size();
         for (size_t i = 0; i < frames.size(); ++i)
-            if (frames[i]->number == std::strtoull(wanted, nullptr, 10)) chosen_frame = i;
+            if (frames[i]->number == number) found = i;
+        if (found == frames.size()) {
+            fprintf(stderr, "inspect-replay: the capture holds no frame %llu (it holds frames", number);
+            for (const auto &f : frames) fprintf(stderr, " %llu", static_cast<unsigned long long>(f->number));
+            fprintf(stderr, ")\n");
+            return 1;
+        }
+        chosen_frame = found;
+    }
     if (chosen_frame != frames.size() - 1) seeds.clear();
     const auto &frame = *frames[chosen_frame];
     const NVxx_inspect_frame *warm = chosen_frame > 0 && frames[chosen_frame - 1]->number + 1 == frame.number

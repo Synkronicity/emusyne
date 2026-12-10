@@ -1780,6 +1780,20 @@ struct emitter {
     }
 
     void fault(core::fault why) { jmp(fault_exit(why)); }
+    // Sixteen-bit compatibility (SR.SC, fixed for the block): a data address in $FF80-$FFFF is the on-chip peripheral
+    // space, one-extended to $FFFF80-$FFFFFF (program addresses stay 16-bit). The access address only: the Rn update
+    // keeps its 16 bits. Applying it twice changes nothing.
+    address_t data_address(address_t a) {
+        if (!compat()) return a;
+        if (!a.dynamic) a.value = sc_data_address(a.value);
+        else {
+            const MIR_reg_t high = compute(MIR_UGE, reg_op(a.reg), int_op(0xff80));
+            emit(MIR_MUL, reg_op(high), reg_op(high), int_op(0xff0000));
+            a.reg = compute(MIR_OR, reg_op(a.reg), reg_op(high));
+        }
+        return a;
+    }
+
     bool address_of(const operand &o, address_t &a) {
         if (effective(o, a)) return true;
         fault(core::fault::mode);
@@ -1791,7 +1805,8 @@ struct emitter {
     bool may_interpret() const { return !in_rep && !vector_words && !cur_checked; }
     MIR_label_t interpret_exit() { return exit_to(cur->pc, static_cast<i64>(cur_len - cur_index), exit::interpret); }
     bool past_gp_memory(bool y, u32 a) const { return dsp.model == kind::general && core::past_gp_memory(y, a); }
-    MIR_reg_t load_data(bool y, const address_t &a, bool before = false) {
+    MIR_reg_t load_data(bool y, const address_t &given, bool before = false) {
+        const address_t a = data_address(given);
         if (!a.dynamic) {
             const place_t p = static_place(y, a.value);
             if (p.where == place_t::ram || p.where == place_t::rom) return mov(ram(p));
@@ -1837,7 +1852,8 @@ struct emitter {
         emit(MIR_OR, reg_op(leave_after), reg_op(leave_after), reg_op(after));
     }
 
-    void store_data(bool y, const address_t &a, MIR_reg_t v) {
+    void store_data(bool y, const address_t &given, MIR_reg_t v) {
+        const address_t a = data_address(given);
         if (!a.dynamic) {
             const place_t p = static_place(y, a.value);
             if (p.where == place_t::ram) {
@@ -2618,7 +2634,7 @@ struct emitter {
     void emit_parallel(const instruction &ins) {
         bool peripheral_store = false;
         for (const transfer &tr : ins.moves)
-            if (tr.kind == transfer::form::memory && !tr.load && tr.at.mode == operand::absolute && is_peripheral(tr.at.value & address_mask()))
+            if (tr.kind == transfer::form::memory && !tr.load && tr.at.mode == operand::absolute && is_peripheral(compat() ? sc_data_address(tr.at.value & 0xffff) : tr.at.value))
                 peripheral_store = true;
         struct move_plan { address_t address; MIR_reg_t value{}, value2{}; bool placed{}, early{}; place_t at, at2; } plan[2];
         for (u32 n = 0; n < 2; ++n) {
@@ -2631,6 +2647,7 @@ struct emitter {
                 case transfer::form::reg: p.value = mov(reg_op(register_value(tr.source))); break;
                 case transfer::form::memory:
                     if (!address_of(tr.at, p.address)) return;
+                    p.address = data_address(p.address);
                     if (tr.load) p.value = load_data(tr.y, p.address, true);
                     else {
                         p.value = mov(reg_op(register_value(tr.reg)));
@@ -2643,6 +2660,7 @@ struct emitter {
                     break;
                 case transfer::form::long_memory:
                     if (!address_of(tr.at, p.address)) return;
+                    p.address = data_address(p.address);
                     if (tr.load) {
                         p.value = load_data(false, p.address, true);
                         p.value2 = load_data(true, p.address, true);
@@ -2744,6 +2762,7 @@ struct emitter {
         bool placed = false, early = false;
         if (in_memory) {
             if (!address_of(ins.at, address)) return;
+            address = data_address(address);
             if (address.dynamic && unchecked(ins.c == 1)) {
                 early = true;
                 value = unchecked_load(ins.c == 1, address.reg);
@@ -2771,6 +2790,7 @@ struct emitter {
     void emit_move_disp(const instruction &ins) {
         address_t address;
         if (!address_of(ins.at, address)) return;
+        address = data_address(address);
         if (ins.flags & 1) {
             write_register(ins.a, load_data(ins.c == 1, address, true));
             return;

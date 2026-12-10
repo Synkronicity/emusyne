@@ -311,6 +311,7 @@ void dhcp_arp_icmp_dns() {
                    get32(p.payload.data() + p.payload.size() - 4) == host;
     }
     check(answered, "DNS at the router answers localhost with the host's address, .2");
+    check(r.router.last_outside_ns() == 0, "the router's own DHCP, ARP, ping and DNS answers are not data from outside");
 }
 
 void dns_setting() {
@@ -359,6 +360,10 @@ void udp_round_trip() {
               get16(p.payload.data() + 2) == 40001 && std::equal(data.begin(), data.end(), p.payload.begin() + 8) &&
               transport_sum(17, host, guest, p.payload) == 0,
           "the host's reply reaches the guest, fragmented, from .2, checksummed");
+    const i64 now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const i64 outside = r.router.last_outside_ns();
+    check(outside != 0 && now - outside < 5'000'000'000, "a datagram from outside is noted as the latest from outside");
     close_socket(server);
 }
 
@@ -410,6 +415,7 @@ void tcp_life() {
         }
     }
     check(received == "world" && fin, "the host's data and its close reach the guest");
+    check(r.router.last_outside_ns() != 0, "TCP data from outside is noted as the latest from outside");
     auto finack = ip_frame(6, guest, host, tcp(40002, host, port, iss + 6, next, 0x11));
     r.send(finack.data(), finack.size());
     check(next_packet(r, p) && p.protocol == 6 && get32(p.payload.data() + 8) == iss + 7, "the guest's FIN is acknowledged");

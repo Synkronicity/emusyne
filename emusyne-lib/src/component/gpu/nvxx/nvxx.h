@@ -21,6 +21,7 @@
 #include "dma_object.h"
 #include "component/gpu/coherence/board.h"
 #include "component/gpu/coherence/page_set.h"
+#include "render_batch.h"
 
 namespace NVxx {
 struct pusher_fault {
@@ -189,6 +190,10 @@ struct core {
     dma_object dma_decode(const u8 *memory, u32 instance) const;
     bool dma_translate(const dma_object &object, u32 offset, u32 size, dma_address &out);
     const u8 *dma_bytes(const dma_address &at, u32 size);
+    // How a vertex read meets memory pending stores cover: settled; refused (no bytes); or, where only colour
+    // targets' stores are pending, left for the renderer to compose (composed set).
+    enum class pending_vertices : u8 { settle, refuse, compose };
+    const u8 *vertex_dma_bytes(const dma_address &at, u32 size, pending_vertices pending, bool &composed);
     bool dma_store(const dma_address &at, const void *data, u32 size);
     void system_access(const dma_address &at, u32 size, bool write);
     u32 engines{regs::engine_mask};
@@ -251,12 +256,55 @@ struct core {
         u64 stored{};
         using page_set = coherence::page_set;
         page_set recorded_writes, recorded_reads;
+        // A draw's vertex bytes from memory pending colour targets cover (a target drawn, then read as a vertex
+        // buffer): the batch's renderer composes the targets' pixels into them before it decodes the draw
+        // (render_batch::vertex_overlay), so the draw waits for no target. command: the draw's place in
+        // render_commands; raw_at: where its raw bytes hold them. owed_reads: the next draw's, until it is submitted.
+        struct composed_read {
+            u32 command{}, raw_at{}, bytes{}, base{};
+        };
+        std::vector<composed_read> composed_reads, owed_reads;
+        bool raw_owed{};
+        // As the renderer publishes them: whether the pending colour targets' pixels can be composed into a later
+        // batch's memory, and the pending zetas' memory, which cannot.
+        bool compose_reads{};
+        std::vector<std::pair<u32, u32>> zeta_ranges;
         struct recorded_target {
             u32 color, pitch, format;
             u64 begin, end;
             size_t last;
         };
         std::vector<recorded_target> recorded_targets;
+        // Recorded reads of memory other than draws' textures and palettes: blits' sources and the vertex bytes
+        // composed_reads name. recorded_reads holds them too.
+        page_set recorded_other_reads;
+        // A recorded draw's texture (its bytes, then its palette's) as it was when the CPU wrote over its memory
+        // (core::keep_texture_reads): the draws before command `until` that read it, and since its last snapshot,
+        // sample these bytes; the draws after the last sample memory as the batch takes it.
+        struct texture_snapshot {
+            texture_key key;
+            u32 until{};
+            std::vector<u8> bytes;
+            texture_content content;
+        };
+        std::vector<texture_snapshot> texture_snapshots;
+        u64 snapshot_bytes{}, kept_textures{};
+        // No draw joins the command before this one: commands before it sample the snapshots taken there.
+        u32 snapshot_until{};
+        // The textures and palettes the draws read since their texture's last snapshot, from commands before
+        // texture_reads_scanned.
+        struct texture_read {
+            u64 base{}, end{}, palette{}, palette_end{};
+        };
+        std::unordered_map<texture_key, texture_read, texture_key_hash> texture_reads;
+        size_t texture_reads_scanned{};
+        // Small textures kept as each draw that reads them is recorded (keep_texture_at_record): their pages stay
+        // out of recorded_reads, so the CPU writes them without a fault. Each key's last snapshot, and the keys the
+        // last recorded command kept, whose bytes a draw that joins it must still hold.
+        std::unordered_map<texture_key, size_t, texture_key_hash> recorded_snapshots;
+        std::unordered_set<texture_key, texture_key_hash> recorded_from_memory; // read as recorded_reads hands them over
+        std::vector<texture_key> last_command_kept;
+        std::vector<u8> record_scratch;
         page_set report_pages;
         u64 pending_generation{};
         // The folder of the game's shader pack, which the frontend names and the host renderer reads and
@@ -267,10 +315,33 @@ struct core {
     bool hand_over_by_progress{};
     void drop_render_commands() {
         host.render_commands.clear();
+        host.composed_reads.clear();
 #if defined(NVXX_KEPT_VERTICES)
         host.raw_table.clear();
 #endif
+        forget_texture_reads();
     }
+    void forget_texture_reads() {
+        host.recorded_other_reads.clear();
+        host.texture_snapshots.clear();
+        host.texture_reads.clear();
+        host.texture_reads_scanned = 0;
+        host.snapshot_bytes = 0;
+        host.snapshot_until = 0;
+        host.recorded_snapshots.clear();
+        host.recorded_from_memory.clear();
+        host.last_command_kept.clear();
+    }
+    // The most bytes of texture snapshots a recording holds before a write over its textures hands it over.
+    static constexpr u64 snapshot_budget = static_cast<u64>(32) << 20;
+    // The most bytes of a texture and its palette kept as a draw is recorded (keep_texture_at_record).
+    static constexpr u64 record_snapshot_most = static_cast<u64>(64) << 10;
+    bool keep_texture_reads(u64 begin, u64 end);
+    enum at_record : u8 { at_record_memory, at_record_kept, at_record_hand_over };
+    at_record keep_texture_at_record(const graphics::tex_stage_t &stage, const texture_layout &layout, u64 base, u64 palette,
+                                     u64 palette_bytes);
+    [[nodiscard]] bool kept_at_record_unchanged();
+    std::vector<texture_key> kept_scratch;
     void flush_render_commands() {
         pull_job_tripwire("flush_render_commands");
         if (host.renderer.flush && !host.render_commands.empty()) {
@@ -320,7 +391,11 @@ struct core {
         const auto recorded = [&](const auto &set) {
             return whole_page ? set.overlaps(begin, end) : set.touches(begin, end);
         };
-        if (recorded(host.recorded_writes) || (write && recorded(host.recorded_reads))) flush_render_commands();
+        // A page fault's write over memory the recorded draws read as textures alone keeps their bytes for them.
+        if (recorded(host.recorded_writes) ||
+            (write && recorded(host.recorded_reads) &&
+             !(whole_page && keep_texture_versions.load(std::memory_order_relaxed) && keep_texture_reads(begin, end))))
+            flush_render_commands();
     }
     void advance_renderer();
     [[nodiscard]] bool renderer_waiting() const;
@@ -331,18 +406,31 @@ struct core {
     }
     u64 renderer_wake_job{};
     void settle_memory(u32 begin, u32 end) const {
-        if (begin < host.store_end && end > host.store_begin && host.renderer.settle && stores_pending(begin, end)) {
+        if (stores_waiting(begin, end)) settle_now(begin, end);
+    }
+    [[nodiscard]] bool stores_waiting(u32 begin, u32 end) const {
+        return begin < host.store_end && end > host.store_begin && host.renderer.settle && stores_pending(begin, end);
+    }
+    // Memory whose pending stores are colour targets' alone, which the renderer can compose into a batch's memory.
+    [[nodiscard]] bool composable(u32 begin, u32 end) const {
+        if (!host.compose_reads) return false;
+        for (const auto &[from, to] : host.zeta_ranges)
+            if (from < end && begin < to) return false;
+        return true;
+    }
+    // An attribute a composed draw left fetched (pgraph.fetched_at): its bytes once the targets that cover them are stored.
+    void refetch_composed(u32 attribute);
+    void settle_now(u32 begin, u32 end) const {
 #if defined(XBOX_DIAG)
-            const u64 t0 = on_pull_job ? job_wait_now() : 0;
+        const u64 t0 = on_pull_job ? job_wait_now() : 0;
 #endif
-            host.renderer.settle(host.renderer.context, begin, end);
+        host.renderer.settle(host.renderer.context, begin, end);
 #if defined(XBOX_DIAG)
-            if (t0) {
-                job_waits[1].ns += job_wait_now() - t0;
-                job_waits[1].n++;
-            }
-#endif
+        if (t0) {
+            job_waits[1].ns += job_wait_now() - t0;
+            job_waits[1].n++;
         }
+#endif
     }
     // fault: the CPU's page fault on a read, which its bus access follows while the page is still pending.
     enum class report_access : u8 { read, write, fault };
@@ -395,8 +483,9 @@ struct core {
     u64 guest_flips{}, scanout_starts{};
     // A frame shown without a flip: drawing moved onto the surface being scanned out (a copy present, as NASCAR
     // Heat 2002's races draw their AA downsample into the front buffer). Counted only when no flip came since
-    // the last move, so a frame that also flips counts once.
-    u64 front_presents{}, flips_at_front{};
+    // the last move, so a frame that also flips counts once, and at most once a vblank: F1 2001 moves on and off
+    // the front buffer many times a frame while it loads.
+    u64 front_presents{}, flips_at_front{}, front_present_vblank{~0ull};
     bool drawing_front{};
     void note_color_surface();
     u64 guest_frames() const { return guest_flips + front_presents; }
@@ -490,6 +579,9 @@ struct core {
     // Zeta memory outside compressed tiles gets the depths and stencils the draws wrote when something reads it
     // (note_recorded, the host renderer's zeta stores): a title's quirk, for what a CPU read of one costs.
     std::atomic<bool> zeta_stores{};
+    // A CPU write over a texture recorded draws read keeps its bytes for them instead of handing the draws over
+    // (keep_texture_reads): a title's quirk, the titles that stream sprites through one texture.
+    std::atomic<bool> keep_texture_versions{};
     // The flat-panel timing a mode set programs, the Xbox's encoder takes its output: each count
     // less one.
     struct { u32 vdisplay_end{}, vtotal{}, vcrtc{}, vsync_start{}, vsync_end{}, vvalid_start{}, vvalid_end{},
@@ -754,7 +846,11 @@ private:
         } objects;
         u32 count{};
     };
-    const u8 *vertex_bytes(draw_objects &objects, u32 offset, u32 size);
+    const u8 *vertex_bytes(draw_objects &objects, u32 offset, u32 size,
+                           pending_vertices pending = pending_vertices::settle, bool *composed = nullptr);
+    bool gather_composed(graphics::draw_capture_t &capture, u32 count, u32 first, const u32 *elements,
+                         const std::array<bool, 16> &supplied);
+    void take_owed_reads(graphics::draw_capture_t &draw);
     u32 local_address(u32 dma, u32 offset);
     void resolve_surface_addresses(graphics::surface_t &surface);
     void resolve_draw_addresses(graphics::draw_capture_t &draw);

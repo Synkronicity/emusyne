@@ -16,6 +16,7 @@ void core::option_changed(const char *key, i32 value) {
     if (!std::strcmp(key, "xbox_fast_sse")) sse_exact_request.store(value == 0, std::memory_order_release);
     if (!std::strcmp(key, "xbox_gpu_speed") && value >= 1 && value <= 8)
         gpu_speed.store(static_cast<u32>(value), std::memory_order_relaxed);
+    // No setting offers the GPU's timing: tests and recordings name it by its number.
     if (!std::strcmp(key, "xbox_gpu_timing") && value >= 0 && value <= 3) {
         gpu_timing_option.store(static_cast<gpu_timing>(value), std::memory_order_relaxed);
         gpu_timing_changed.store(true, std::memory_order_release);
@@ -36,6 +37,7 @@ void core::option_changed(const char *key, i32 value) {
         drive_timing_option = static_cast<drive_timing>(value);
         drive_timing_mode = title_drive_timing >= 0 ? static_cast<drive_timing>(title_drive_timing) : drive_timing_option;
     }
+    // No setting offers the interpreter: games always run on the recompiler; tests name the CPU by its number.
     if (!std::strcmp(key, "xbox_cpu") && value >= 0 && value <= 1 && before_first_frame()) {
         auto execution = cpu.execution_configuration();
         if (execution.native != (value == 0)) {

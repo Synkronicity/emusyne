@@ -31,6 +31,12 @@ struct texture_key_hash {
     }
 };
 texture_key texture_key_of(const graphics::tex_stage_t &stage);
+// A texture's bytes by XXH3-128 over them, seeded with their count: what names a version of a texture.
+struct texture_content {
+    u64 low{}, high{};
+    bool operator==(const texture_content &) const = default;
+};
+texture_content texture_content_of(const std::vector<u8> &bytes);
 
 struct command_spares {
     static constexpr size_t kept = 3;
@@ -72,6 +78,25 @@ struct render_batch {
         std::vector<overlay_source> overlays;
     };
     std::vector<texture_image> textures;
+    // A texture's bytes from command `command` on, by command (render_source::add_snapshots): the draws before it
+    // read the bytes the CPU then wrote over.
+    struct texture_switch {
+        u32 command{};
+        texture_image image;
+        texture_content content;
+    };
+    std::vector<texture_switch> texture_switches;
+    // The stages (bit n: stage n) of a command that sample a texture's snapshot: memory then held no target's
+    // pixels (core::keep_texture_reads), so they read the snapshot's bytes, whatever memory holds now.
+    std::vector<std::pair<u32, u8>> kept_stages;
+    // A draw's raw vertex bytes (commands[command]'s, from raw_at) that memory at base held, the overlays' pixels to
+    // compose over them before the draw is decoded (core::gather_composed).
+    struct vertex_overlay {
+        u32 command{}, raw_at{}, bytes{};
+        u64 base{};
+        std::vector<overlay_source> overlays;
+    };
+    std::vector<vertex_overlay> vertex_overlays;
     std::vector<texture_key> evictions;
     // PCRTC's start, the CRTC's geometry
     struct display_state {
@@ -261,7 +286,7 @@ struct render_source {
         for (auto &[key, record] : textures) record.resend = true;
     }
     u64 log_unhashed{};
-    u64 draws{}, same_state_joins{}, compared_joins{};
+    u64 draws{}, same_state_joins{}, compared_joins{}, kept_textures{};
     void resend_texture(const texture_key &key) {
         if (auto found = textures.find(key); found != textures.end()) found->second.resend = true;
     }
@@ -290,6 +315,8 @@ private:
     u64 display_content{};
     scanout_geometry display_geometry{};
     void note_texture(core &gpu, const graphics::tex_stage_t &stage);
+    bool locate_texture(core &gpu, const graphics::tex_stage_t &stage, texture_read &read) const;
+    void add_snapshots(core &gpu, render_batch &batch);
     void read_textures(core &gpu, render_batch &batch);
     void add_display(core &gpu, render_batch &batch);
 };

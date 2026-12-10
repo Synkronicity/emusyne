@@ -14,3 +14,5 @@ bool steel_battalion_controls(const full_system *fsys, const physical_io_device 
 // The panel's window is open (the View menu's check), and opening or closing it (kept in the settings).
 bool steel_battalion_panel_open(const AppSettings &settings);
 void set_steel_battalion_panel_open(AppSettings &settings, bool open);
+// The wiki's guide to a real controller, in the web browser.
+void open_real_steel_battalion_guide();

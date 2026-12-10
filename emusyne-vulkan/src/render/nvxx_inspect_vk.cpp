@@ -65,6 +65,8 @@ std::vector<u32> NVxx_inspector::unseeded(const NVxx_inspect_frame &frame, const
     return wanted;
 }
 
+// The targets the frame's draws read, a cube map's six faces and a mipmapped texture's levels among them (Yager's
+// water reads its normal map's levels, each a target drawn while the game runs, not while it is paused).
 std::vector<u32> NVxx_inspector::sampled(const NVxx_inspect_frame &frame) {
     std::vector<u32> offsets;
     for (const auto &batch : frame.batches) {
@@ -72,10 +74,18 @@ std::vector<u32> NVxx_inspector::sampled(const NVxx_inspect_frame &frame) {
         if (work.sampled_targets.size() != work.commands.size()) continue;
         for (u32 c = batch.first; c < batch.end; ++c)
             if (const auto *draw = std::get_if<NVxx::graphics::draw_capture_t>(&work.commands[c]))
-                for (u32 stage = 0; stage < 4; ++stage)
-                    if (((work.sampled_targets[c] >> stage) & 1) && (draw->stages[stage].control0 & (1u << 30)) &&
-                        std::find(offsets.begin(), offsets.end(), draw->stages[stage].offset) == offsets.end())
-                        offsets.push_back(draw->stages[stage].offset);
+                for (u32 stage = 0; stage < 4; ++stage) {
+                    const auto &read = draw->stages[stage];
+                    if (!((work.sampled_targets[c] >> stage) & 1) || !(read.control0 & (1u << 30))) continue;
+                    const NVxx::texture_layout layout = NVxx::layout_of(read);
+                    for (u32 face = 0; face < layout.faces; ++face) {
+                        size_t at = face * layout.face_bytes;
+                        for (u32 level = 0; level < std::max(layout.levels, 1u); at += layout.level_bytes(level++)) {
+                            const u32 offset = read.offset + static_cast<u32>(at);
+                            if (std::find(offsets.begin(), offsets.end(), offset) == offsets.end()) offsets.push_back(offset);
+                        }
+                    }
+                }
     }
     return offsets;
 }

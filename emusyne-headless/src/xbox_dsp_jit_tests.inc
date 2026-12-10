@@ -341,3 +341,45 @@ int dsp_jit_fuzz(u64 programs,u64 seed) {
         (unsigned long long)fault_kinds[4],(unsigned long long)fault_kinds[5]);
     return mismatches?1:0;
 }
+
+// Sixteen-bit compatibility mode (SR.SC, issue 74): a data address in $FF80-$FFFF reaches the peripherals at
+// $FFFF80-$FFFFFF, by MOVEP and by an address register alike; addresses below stay as they are. Interpreter and JIT.
+int dsp_sc_peripheral_test() {
+    using namespace DSP56300;
+    static const u32 program[]={
+        0x0020f8,           // ORI #$20,MR: SR.SC
+        0x08f485,0x000fff,  // MOVEP #$000FFF,X:$FFFFC5: clears the status bits it names
+        0x446000,           // MOVE X0,X:(R0): R0 = $FFB0, processor control 0
+        0x456100,           // MOVE X1,X:(R1): R1 = $0010, plain memory
+        0x0c0000,           // JMP $0
+    };
+    int failures=0;
+    for(const bool jit:{false,true}) {
+        auto d=std::make_unique<core>(kind::general);
+        if(jit)JIT::enable(*d,false,false);
+        for(u32 i=0;i<std::size(program);++i)d->program[i]=program[i];
+        auto &c=d->cpu;
+        c.sr=0xc00300;c.r[0]=0xffb0;c.r[1]=0x0010;c.data[0]=0x00abcd;c.data[1]=0x001234;
+        if(!jit)for(u32 pc=0;pc<std::size(program);) {
+            instruction ins;core::fault why{};
+            const bool ok=d->decode(pc,program[pc],false,ins,why);
+            std::printf("  %04x %06x %s\n",pc,program[pc],ok?disassemble(ins,pc).c_str():"(undecodable)");
+            pc+=ok?ins.words:1;
+        }
+        bool ok=true;
+        for(u32 call=0;call<24 && ok;++call) {
+            c.peripheral_status=0xfff;c.processor_control[0]=0;d->x[0x10]=0;
+            u64 executed=0;
+            if(!d->run(5,executed)) {std::printf("  %s: fault %u at %04x\n",jit?"JIT":"interpreter",u32(c.stopped),c.pc);ok=false;break;}
+            if(c.peripheral_status!=0 || c.processor_control[0]!=0x00abcd || d->x[0x10]!=0x001234) {
+                std::printf("  %s run %u: status %06x (want 0), control %06x (want 00abcd), x:$10 %06x (want 001234)\n",
+                    jit?"JIT":"interpreter",call,c.peripheral_status,c.processor_control[0],d->x[0x10]);
+                ok=false;
+            }
+        }
+        if(jit && ok && !d->jit->stats.entries_run) {std::printf("  JIT: no compiled region ran\n");ok=false;}
+        std::printf("DSP SC peripheral test (%s): %s\n",jit?"JIT":"interpreter",ok?"ok":"FAILED");
+        failures+=!ok;
+    }
+    return failures?1:0;
+}

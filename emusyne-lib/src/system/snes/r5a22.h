@@ -61,6 +61,8 @@ public:
     struct {
         u64 cpu_next_fire{};
         u32 cpu_is_dma{};
+        // Set by the scanline's DRAM refresh; the CPU (or DMA) stalls 40 master clocks once its bus cycle ends.
+        u32 dram_refresh_pending{};
     } sch{};
 
     SNES::core *snes;

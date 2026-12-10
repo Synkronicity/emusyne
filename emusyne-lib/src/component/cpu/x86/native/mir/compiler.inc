@@ -1534,7 +1534,8 @@
                     e.e3(MIR_ADD, e.r(e.region_retired), e.r(e.region_retired), e.i(block.count));
 #endif
                     const auto edge = [&](const native_region_layout::edge &target) {
-                        if (wait_call_idles(st, target)) emit_wait_call_edge(e, target);
+                        if (wait_call_idles(st, target.wait_cost))
+                            emit_wait_call_edge(e, target.wait_cost, target.wait_mark, static_pc, target.guest_offset);
 #if defined(__aarch64__)
                         if (target.checkpoint && target.block != region::no_index && st->dynamic_timing) {
                             const MIR_label_t armed = e.lab();
@@ -1578,7 +1579,12 @@
                         e.place(taken);
                         edge(block.successors[1]);
                     } else if (!block.successors.empty()) edge(block.successors[0]);
-                    else edge({e.next_offset(), region::no_index, region::stop::none, true});
+                    else {
+                        // A call that closes a wait leaves EIP at its target, the head.
+                        if (wait_call_idles(st, block.wait_cost))
+                            emit_wait_call_edge(e, block.wait_cost, block.wait_mark, static_pc, e.next_offset());
+                        edge({e.next_offset(), region::no_index, region::stop::none, true});
+                    }
                 }
             }
         }
@@ -1697,6 +1703,7 @@
                 e.br(MIR_BNE, Lnot_self, e.r(e.t4), e.r(e.veip));
 #endif
                 if (wait_loop_idles(st, *nb)) {
+                    note_block_wait(*nb, "loop", "mir");
                     if (st->dynamic_timing) {
                         e.commit_deferred_nzcv(ectx::NZR_BRANCH);
                         e.e2(MIR_MOV, e.m(MIR_T_U8, L.wait_parked, e.cpu), e.i(1));
@@ -1738,6 +1745,7 @@
                 e.place(Lnot_self);
             }
             if (wait_cycle_idles(st, *nb)) {
+                note_block_wait(*nb, "cycle", "mir");
                 MIR_label_t Lnot_waiting = e.lab(), Lother = e.lab(), Lmarked = e.lab();
                 e.e3(MIR_ADD, e.r(e.t3), e.r(e.veip), e.i(nb->wait_cycle_delta));
 #if X86_JIT_PC_RESIDENT

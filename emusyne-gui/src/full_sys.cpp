@@ -37,6 +37,7 @@
 #include "helpers/debug.h"
 #include "helpers/buf.h"
 #include "full_sys.h"
+#include "virtual_input.h"
 #include "spatial_audio_mac.h"
 #include "spatial_sound_win.h"
 #include "voice_audio.h"
@@ -70,7 +71,22 @@ static std::string xbox_disc_path(const jsm_system *sys, const machine_instance 
     return {};
 }
 
+static std::string hash16(std::string_view identity)
+{
+    u64 hash = 1469598103934665603ull;
+    for (u8 c : identity) { hash ^= c; hash *= 1099511628211ull; }
+    char out[17];
+    snprintf(out, sizeof(out), "%016llx", static_cast<unsigned long long>(hash));
+    return out;
+}
+
 std::string full_system::game_settings_id() const
+{
+    const std::string key = port_layout_key.empty() ? compute_port_layout_key() : port_layout_key;
+    return key.empty() ? std::string() : hash16(key);
+}
+
+std::string full_system::legacy_game_settings_id() const
 {
     const std::string disc = xbox_disc_path(sys, machine.get(), construction_request);
     std::error_code ec;
@@ -89,11 +105,7 @@ std::string full_system::game_settings_id() const
     std::transform(identity.begin(), identity.end(), identity.begin(),
                    [](u8 c) { return static_cast<char>(std::tolower(c)); });
 #endif
-    u64 hash = 1469598103934665603ull;
-    for (u8 c : identity) { hash ^= c; hash *= 1099511628211ull; }
-    char out[17];
-    snprintf(out, sizeof(out), "%016llx", static_cast<unsigned long long>(hash));
-    return out;
+    return hash16(identity);
 }
 
 #if defined(__clang__)
@@ -512,6 +524,10 @@ std::vector<physical_io_device *> full_system::live_pios() const {
 
 void full_system::setup_ios()
 {
+    // A controller is its port's player: controller port N's is io.controllerN, so a player's keyboard and pad
+    // drive the device on that port whatever else is plugged in. One with no port 1-4 takes a free player.
+    struct placed_controller { physical_io_device *pio; int port; };
+    std::vector<placed_controller> controllers, guns;
     for (const device_interface_instance *interface : machine->devices->interfaces()) {
         auto *bound_pio = static_cast<physical_io_device *>(interface->resolved_object());
         if (!bound_pio) continue;
@@ -523,25 +539,11 @@ void full_system::setup_ios()
                 }
                 continue;
             case HID_LIGHTGUN:
-                if (!io.lightgun.vec) {
-                    io.lightgun.bind(&pio);
-                }
+                guns.push_back({&pio, catalog_interface_port(*machine->devices, *interface)});
                 continue;
-            case HID_CONTROLLER: {
-                if (!io.controller1.vec) {
-                    io.controller1.bind(&pio);
-                    setup_controller(&inputs, pio, 0);
-                } else if (!io.controller2.vec) {
-                    io.controller2.bind(&pio);
-                    setup_controller(&inputs, pio, 1);
-                } else if (!io.controller3.vec) {
-                    io.controller3.bind(&pio);
-                    setup_controller(&inputs, pio, 2);
-                } else if (!io.controller4.vec) {
-                    io.controller4.bind(&pio);
-                    setup_controller(&inputs, pio, 3);
-                }
-                continue; }
+            case HID_CONTROLLER:
+                controllers.push_back({&pio, catalog_interface_port(*machine->devices, *interface)});
+                continue;
             case HID_HEX_KEYPAD:
                 io.hex_keypad.bind(&pio);
                 break;
@@ -598,6 +600,39 @@ void full_system::setup_ios()
                 break;
         }
     }
+    pio_ref *players[4] = {&io.controller1, &io.controller2, &io.controller3, &io.controller4};
+    const auto place = [&](physical_io_device &pio, int player) {
+        players[player]->bind(&pio);
+        setup_controller(&inputs, pio, player);
+    };
+    for (placed_controller &controller : controllers)
+        if (controller.port >= 1 && controller.port <= 4 && !players[controller.port - 1]->vec) {
+            place(*controller.pio, controller.port - 1);
+            controller.pio = nullptr;
+        }
+    for (const placed_controller &controller : controllers) {
+        if (!controller.pio) continue;
+        for (int player = 0; player < 4; ++player)
+            if (!players[player]->vec) {
+                place(*controller.pio, player);
+                break;
+            }
+    }
+    // Light guns by port the same way; the mouse's port picks the one it aims (io.lightgun).
+    for (placed_controller &gun : guns)
+        if (gun.port >= 1 && gun.port <= 4 && !io.lightguns[gun.port - 1].vec) {
+            io.lightguns[gun.port - 1].bind(gun.pio);
+            gun.pio = nullptr;
+        }
+    for (const placed_controller &gun : guns) {
+        if (!gun.pio) continue;
+        for (pio_ref &slot : io.lightguns)
+            if (!slot.vec) {
+                slot.bind(gun.pio);
+                break;
+            }
+    }
+    set_mouse_gun_port(mouse_gun_port);
     assert(io.display.vec);
     assert(io.chassis.vec);
 
@@ -968,8 +1003,7 @@ bool full_system::removable_storage_mounted(const physical_io_device &pio) const
 
 std::string full_system::removable_storage_dir() const {
     if (!sys) return "";
-    std::string base = app_settings ? app_settings->get_saves_dir() : std::string();
-    if (base.empty()) base = AppSettings::default_saves_dir();
+    const std::string base = app_settings ? app_settings->saves_dir_in_use() : AppSettings::default_saves_dir();
     const char *ck = !cur_core_key.empty() ? cur_core_key.c_str()
                                            : AppSettings::sys_to_core_key(sys->kind);
     return base + "/" + (ck ? ck : "");
@@ -1622,8 +1656,112 @@ void full_system::refresh_live_hardware(bool mount_unready) {
     reconcile_attached_persistent_stores(mount_unready);
 }
 
+bool full_system::capture_layout(peripheral_profile &profile) const {
+    if (!machine || !machine->devices) return false;
+    session_error error;
+    return machine->devices->capture_peripheral_profile(machine->root_device_id, profile, error);
+}
+
+static const peripheral_profile_entry *layout_entry(const peripheral_profile &profile, std::string_view path) {
+    for (const peripheral_profile_entry &entry : profile.entries)
+        if (entry.port_path == path) return &entry;
+    return nullptr;
+}
+
+void full_system::note_auto_plug(const peripheral_profile &before, const peripheral_profile &after, int port) {
+    for (const peripheral_profile_entry &entry : after.entries) {
+        if (entry.device_type_id.empty()) continue;
+        const peripheral_profile_entry *was = layout_entry(before, entry.port_path);
+        if (was && was->device_type_id.empty()) auto_plugged[entry.port_path] = {entry.device_type_id, port};
+    }
+}
+
+// Titles known to need a light gun, by port_layout_key: they start with one where the system's profile has it. None
+// yet.
+static bool title_wants_light_gun(std::string_view layout_key) {
+    static constexpr std::string_view titles[] = {""};
+    if (layout_key.empty()) return false;
+    for (const std::string_view title : titles)
+        if (!title.empty() && title == layout_key) return true;
+    return false;
+}
+
+void full_system::strip_light_guns(peripheral_profile &profile) const {
+    if (!machine || !machine->devices) return;
+    const device_instance *root = machine->devices->find_device(machine->root_device_id);
+    if (!root || !root->type) return;
+    const hardware_catalog &catalog = get_hardware_catalog();
+    std::vector<std::string> removed; // guns' paths: what sits under them goes too
+    peripheral_profile result;
+    for (const peripheral_profile_entry &entry : profile.entries) {
+        if (std::any_of(removed.begin(), removed.end(),
+                        [&](const std::string &gun) { return entry.port_path.starts_with(gun + "/"); }))
+            continue;
+        const device_type_description *type =
+            entry.device_type_id.empty() ? nullptr : catalog.find_device_type({entry.device_type_id});
+        if (!type || !light_gun_type(*type)) {
+            result.entries.push_back(entry);
+            continue;
+        }
+        // The port's description: on the root, or on the device the profile puts at the parent path.
+        const size_t slash = entry.port_path.rfind('/');
+        const device_type_description *parent = root->type;
+        if (slash != std::string::npos) {
+            const peripheral_profile_entry *above = layout_entry(profile, entry.port_path.substr(0, slash));
+            parent = above && !above->device_type_id.empty() ? catalog.find_device_type({above->device_type_id})
+                                                              : nullptr;
+        }
+        const std::string_view port_id =
+            slash == std::string::npos ? std::string_view(entry.port_path)
+                                       : std::string_view(entry.port_path).substr(slash + 1);
+        std::string replacement;
+        if (parent)
+            for (const device_port_description &port : parent->ports) {
+                if (port.id.value != port_id || !port.min_occupants) continue;
+                for (const attachment_compatibility &candidate : catalog.find_compatible_endpoints(port))
+                    if (candidate.device && candidate.device->factory && !light_gun_type(*candidate.device)) {
+                        replacement = std::string(candidate.device->id.value);
+                        break;
+                    }
+            }
+        removed.push_back(entry.port_path);
+        result.entries.push_back({.port_path = entry.port_path, .device_type_id = replacement});
+    }
+    profile = std::move(result);
+}
+
+void full_system::note_user_change(const peripheral_profile &before, const peripheral_profile &after) {
+    for (const peripheral_profile_entry &entry : after.entries) {
+        const peripheral_profile_entry *was = layout_entry(before, entry.port_path);
+        if (was && was->device_type_id == entry.device_type_id) continue;
+        std::erase_if(auto_plugged, [&](const auto &plug) {
+            return plug.first == entry.port_path || entry.port_path.starts_with(plug.first + "/");
+        });
+    }
+}
+
+peripheral_profile full_system::layout_to_save(const peripheral_profile &captured) const {
+    peripheral_profile result;
+    // The pads' plugs still in place.
+    std::vector<std::string> plugged;
+    for (const auto &[path, plug] : auto_plugged)
+        if (const peripheral_profile_entry *now = layout_entry(captured, path); now && now->device_type_id == plug.type)
+            plugged.push_back(path);
+    for (const peripheral_profile_entry &entry : captured.entries) {
+        bool inside = false, plug = false;
+        for (const std::string &path : plugged) {
+            plug = plug || entry.port_path == path;
+            inside = inside || entry.port_path.starts_with(path + "/");
+        }
+        if (inside) continue;
+        result.entries.push_back(plug ? peripheral_profile_entry{.port_path = entry.port_path} : entry);
+    }
+    return result;
+}
+
 bool full_system::apply_peripheral_profile(const peripheral_profile &profile) {
     if (!machine || !machine->devices) return false;
+    auto_plugged.clear();
     close_persistent_storage();
     release_voices();
     session_error error;
@@ -2344,9 +2482,29 @@ void full_system::apply_core_options(AppSettings &settings, const char *core_key
         }
     }
 
+    // The ports' layout: a game's named profile where it chose one (Remember profile for this game), else the
+    // game's own layout, else the system's selected profile, else the machine's own (never a saved machine's last
+    // peripherals: a light gun from one game must not ride into the next).
     peripheral_profile profile;
+    port_layout_key = compute_port_layout_key();
+    if (!port_layout_key.empty())
+        settings.move_game_settings(core_key, legacy_game_settings_id().c_str(), game_settings_id().c_str());
+    // A saved machine started with no game keeps its own last ports (its dashboard's); with a game in, the bundle's
+    // ports never count. Only a layout the user chose for this game may hold a light gun.
     const std::string game_id = peripheral_profile_game_id();
-    if (settings.get_peripheral_profile(sys->kind, game_id, profile)) {
+    bool have_layout = false, users_layout = false;
+    if (settings.has_game_peripheral_profile_selection(sys->kind, game_id))
+        users_layout = have_layout = settings.get_peripheral_profile(sys->kind, game_id, profile);
+    if (!have_layout) users_layout = have_layout = settings.get_game_port_layout(sys->kind, port_layout_key, profile);
+    const bool bundle_ports = from_machine_bundle && port_layout_key.empty();
+    if (!have_layout && !bundle_ports) have_layout = settings.get_peripheral_profile(sys->kind, profile);
+    if (!have_layout && !bundle_ports && has_construction_layout) {
+        profile = construction_layout;
+        have_layout = !profile.entries.empty();
+    }
+    if (have_layout && !users_layout && !title_wants_light_gun(port_layout_key)) strip_light_guns(profile);
+    auto_plugged.clear();
+    if (have_layout) {
         session_error profile_error;
         release_voices();
         if (machine->devices->apply_peripheral_profile(machine->root_device_id, profile, profile_error)) {
@@ -2357,6 +2515,9 @@ void full_system::apply_core_options(AppSettings &settings, const char *core_key
             std::fprintf(stderr, "\nPeripheral profile rejected: %s\n", profile_error.message.c_str());
         }
     }
+    // The keyboard's and connected pads' ports get a controller, the mouse's its gun, where empty, before the game
+    // first looks at its ports.
+    reconcile_follow_plugs(*this, settings, core_key, nullptr);
 
     // Sync save/SRAM directory preferences
     restore_persistent_stores_from_state = settings.effective_restore_persistent_stores_from_state(core_key);
@@ -2367,9 +2528,7 @@ void full_system::apply_core_options(AppSettings &settings, const char *core_key
 
     universal_memcard = (sys->kind == jsm::systems::DREAMCAST);
 
-    std::string global_saves = settings.get_saves_dir();
-    if (global_saves.empty())
-        global_saves = AppSettings::default_saves_dir();
+    const std::string global_saves = settings.saves_dir_in_use();
     choose_saves_dirs(global_saves, core_key);
 
     // Ensure core saves dir exists (best-effort)
@@ -2456,6 +2615,28 @@ void full_system::update_touch(i32 x, i32 y, i32 button_down)
             ts.touch.y = y;
         }
     }
+}
+
+void full_system::set_mouse_gun_port(int port)
+{
+    mouse_gun_port = port;
+    io.lightgun = {};
+    if (port >= 1 && port <= 4) {
+        io.lightgun = io.lightguns[port - 1];
+    } else if (port < 0) {
+        for (const pio_ref &gun : io.lightguns)
+            if (gun.vec) {
+                io.lightgun = gun;
+                break;
+            }
+    }
+}
+
+int full_system::lightgun_port(const physical_io_device *pio) const
+{
+    for (int port = 1; port <= 4; ++port)
+        if (pio && io.lightguns[port - 1].vec == pio) return port;
+    return 0;
 }
 
 void full_system::update_lightgun(i32 x, i32 y, i32 trigger, i32 start, i32 b)
@@ -3274,6 +3455,10 @@ bool full_system::setup_system_from_machine_bundle(const char *path, const machi
     machine_anchor_path = manifest.anchor_path;
 
     session_error error;
+    session_error layout_error;
+    has_construction_layout = machine->devices->capture_peripheral_profile(machine->root_device_id,
+                                                                           construction_layout, layout_error);
+    from_machine_bundle = true;
     release_voices();
     if (!input_record_apply_hardware_topology(*machine->devices, manifest.topology, error)) {
         last_setup_error = "Could not restore the saved peripherals: " + error.message;
@@ -4031,6 +4216,48 @@ const resource_reference_description *full_system::launch_resource_for_path(std:
     if (!match && construction_request.mode->launch_resources.size() == 1)
         match = &construction_request.mode->launch_resources.front();
     return match;
+}
+
+std::string full_system::compute_port_layout_key() const {
+    if (!sys) return {};
+#if EMUSYNE_HAS_CORE(xbox)
+    // The disc's title id, from its certificate: read from the image, else as the machine read it when the disc
+    // went in.
+    if (sys->kind == jsm::systems::XBOX) {
+        u32 title = 0;
+        if (const std::string disc = xbox_disc_path(sys, machine.get(), construction_request); !disc.empty())
+            title = xiso_title_id(disc.c_str());
+        if (!title) {
+            const auto *xbox = static_cast<const XBOX::core *>(sys);
+            const u32 serial = xbox->disc_title_serial.load(std::memory_order_acquire);
+            const u32 seen = xbox->disc_title;
+            if (!(serial & 1) && xbox->disc_title_serial.load(std::memory_order_acquire) == serial) title = seen;
+        }
+        if (title) {
+            char key[32];
+            std::snprintf(key, sizeof key, "xbox.title:%08x", title);
+            return key;
+        }
+    }
+#endif
+    // The game file's own name, so moving the library keeps its layout: a multi-file image (a sheet and its
+    // tracks) by the folder that holds it; a game launched from a folder by that folder's name.
+    std::filesystem::path media;
+    if (const std::string disc = xbox_disc_path(sys, machine.get(), construction_request); !disc.empty()) media = disc;
+    else if (!ROMs.files.empty()) media = std::filesystem::path(ROMs.files[0].path) / ROMs.files[0].name;
+    else if (!launch_path.empty()) media = launch_path;
+    else return {};
+    media = media.lexically_normal();
+    if (!media.has_filename()) media = media.parent_path();
+    std::string ext = media.extension().generic_string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](u8 c) { return static_cast<char>(std::tolower(c)); });
+    static constexpr std::string_view multi_file[]{".cue", ".gdi", ".ccd", ".mds", ".toc", ".m3u",
+                                                   ".bin", ".img", ".sub", ".raw", ".mdf"};
+    const bool in_set = std::find(std::begin(multi_file), std::end(multi_file), ext) != std::end(multi_file);
+    std::string name = (in_set && media.has_parent_path() ? media.parent_path().filename() : media.filename()).generic_string();
+    if (name.empty()) return {};
+    std::transform(name.begin(), name.end(), name.begin(), [](u8 c) { return static_cast<char>(std::tolower(c)); });
+    return "file:" + name;
 }
 
 std::string full_system::peripheral_profile_game_id() const {
@@ -4884,15 +5111,19 @@ static std::filesystem::path game_folder_under(std::filesystem::path dir, std::s
     return dir;
 }
 
-static std::filesystem::path screenshots_root()
+// Screenshots sit beside the default saves: a portable profile's beside its settings, an installed one's in
+// Documents.
+static std::filesystem::path screenshots_root(const AppSettings *settings)
 {
-    return std::filesystem::path(get_user_dir()) / "dev" / "emusyne-emu" / "screenshots";
+    if (settings && settings->profile_mode() == AppSettings::ProfileMode::Portable)
+        return std::filesystem::path(settings->portable_ini_path()).parent_path() / "screenshots";
+    return std::filesystem::path(AppSettings::default_saves_dir()).parent_path() / "screenshots";
 }
 
 static void construct_ss_path(char *out, size_t out_sz, multi_file_set &ROMs, const char *label,
-                              std::string_view system, std::string_view game)
+                              std::string_view system, std::string_view game, const AppSettings *settings)
 {
-    const std::filesystem::path base = screenshots_root();
+    const std::filesystem::path base = screenshots_root(settings);
     std::filesystem::path dir = game_folder_under(base, system, game);
 
     std::error_code ec;
@@ -4977,7 +5208,7 @@ void full_system::take_screenshot(void *where, u32 buf_width, u32 buf_height, bo
 
     char mpath[500];
     construct_ss_path(mpath, sizeof(mpath), ROMs, sys ? sys->label : "emusyne",
-                      sys ? AppSettings::sys_to_label(sys->kind) : "", screenshot_game());
+                      sys ? AppSettings::sys_to_label(sys->kind) : "", screenshot_game(), app_settings);
 
     // Dual-screen: stack both screens vertically (top screen above bottom screen)
     if (has_second_display() && output2.backbuffer_backer) {
@@ -5455,7 +5686,7 @@ std::filesystem::path full_system::game_folder(const std::filesystem::path &root
 
 std::filesystem::path full_system::screenshot_folder()
 {
-    return game_folder(screenshots_root());
+    return game_folder(screenshots_root(app_settings));
 }
 
 std::string full_system::numbered_dump_base(const std::string &root, std::initializer_list<const char *> extensions)

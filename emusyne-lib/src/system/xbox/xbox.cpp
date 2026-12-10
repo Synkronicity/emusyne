@@ -387,6 +387,7 @@ void core::reset() {
     lpc_link = {};
     gpu_vblank_at = 0;
     gpu_renderer_poll_at = 0;
+    set_frame_rate(60); // the encoder's registers clear below
     frame_event_at = frame_cycles;
     host_boot = {};
     lpc_boot = {};

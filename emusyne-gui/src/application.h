@@ -3,6 +3,8 @@
 #include <optional>
 
 #include <array>
+#include <deque>
+#include <map>
 #include <atomic>
 #include <memory>
 #include <set>
@@ -89,6 +91,15 @@ void set_xbox_frame_limit_setting(AppSettings &settings, const std::string &game
 int xbox_display_frame_limit(double machine_fps);
 // The vblanks a frame a game is held to under its setting (XBOX::core::frame_limit; 0 not held).
 int xbox_frame_limit_vblanks(AppSettings &settings, const std::string &game_id, double machine_fps);
+struct imgui_emusyne_app;
+// Plugs and unplugs what follows the inputs: the keyboard's and each connected pad's port gets the system's standard
+// controller, the mouse's port its light gun, where empty; a device plugged in only for an input goes when nothing
+// is assigned to its port any more. Never touches what the user put there. Not saved in a layout. `app` given: a
+// running machine (the emulation thread parked, the change recorded); null: one being set up
+// (full_system::apply_core_options).
+void reconcile_follow_plugs(full_system &fsys, const AppSettings &settings, const char *core_key,
+                            imgui_emusyne_app *app);
+
 struct imgui_emusyne_app {
     void render_source_list_view(bool update_dasm_scroll);
     managed_windows windows{};
@@ -128,6 +139,8 @@ struct imgui_emusyne_app {
     [[nodiscard]] std::vector<const core_family_description *> offered_families() const;
     // The window's title with no machine open.
     [[nodiscard]] std::string idle_window_title() const;
+    // The window's title for one system's emulator: "Emusyne - Xbox".
+    [[nodiscard]] std::string family_window_title(const core_family_description &family) const;
     void render_perf_advice_modal(); // "running below full speed" advisor (CPU/GPU-bound recommendations)
     void render_spatial_sound_hint(); // Windows: an Xbox game on headphones without spatial sound, once ever
     void render_cpu_profile_controls();
@@ -169,6 +182,8 @@ struct imgui_emusyne_app {
     void render_machine_stopped();
     void resume_after_bios_download();
     void invalidate_save_manager_cache();
+    // The state slots' screenshots and times (save_manager_slot_cache), read once for the running game.
+    void load_state_slot_previews();
     void do_play();
     void start_machine_import(std::string source, std::string destination, std::string slot_id, u64 disk_size);
     bool tick_machine_import();
@@ -188,6 +203,96 @@ struct imgui_emusyne_app {
     bool audio_advanced_reveal{};
     // A question before the machine starts (its hard disk, 5.1 surround sound) is open.
     bool start_question_open() const { return xbox_disk_choice.open || surround_question_open; }
+    // A game played with a microphone (XBOX::title_quirks::microphone) started with Settings' microphone off or none
+    // plugged into a controller: what is missing and the ways to fix it, once a game start (microphone_notice.cpp).
+    struct microphone_notice_state {
+        bool open{};
+        const void *for_machine{}; // the machine and title last looked up: a new pair is a new game start
+        u32 for_title{};
+        bool checked{};            // the running game was checked (a notice or not): not again until a new start
+        const char *device_type{}; // the device the title wants (a catalog id), null for none
+        const char *device_label{};
+        std::string game;
+        bool mic_off{}, unplugged{}, can_plug{};
+    } microphone_notice;
+    enum class microphone_answer { turn_on, plug_in, guide, not_now };
+    // Each frame: a lookup when the machine or its disc's title changes, else a compare.
+    void update_microphone_notice();
+    // The full GUI's window, or the console interface's panel.
+    void render_microphone_notice();
+    void answer_microphone_notice(microphone_answer answer);
+    // The console interface's panel is up (the game paused under it, its buttons the panel's).
+    [[nodiscard]] bool microphone_panel_open() const;
+    // The first Steel Battalion game (Steel Battalion, Line of Contact) shown: a real controller can play it, and the
+    // wiki's guide. Once ever, kept as it shows ([settings] steel_battalion_guide_shown) (steel_battalion_notice.cpp).
+    struct steel_battalion_notice_state {
+        bool open{};
+        const void *for_machine{}; // the machine and title last looked up, as microphone_notice's
+        u32 for_title{};
+        bool checked{};
+    } steel_battalion_notice;
+    enum class steel_battalion_answer { guide, not_now };
+    void update_steel_battalion_notice();
+    void render_steel_battalion_notice();
+    void answer_steel_battalion_notice(steel_battalion_answer answer);
+    [[nodiscard]] bool steel_battalion_notice_panel_open() const;
+    // Insignia (Xbox Live) chosen for an Xbox whose console has the identity every Emusyne Xbox once shared, which
+    // Insignia refuses: the way to give it its own, shown once each start of the machine (xbox_identity_notice.cpp).
+    struct insignia_notice_state {
+        bool open{};
+        const void *for_machine{}; // the machine last looked at: each start is a new one, checked again
+        bool checked{}; // this start was checked (a notice or not)
+        std::string disk;
+    } insignia_notice;
+    void update_insignia_notice();
+    void render_insignia_notice();
+    static constexpr const char *xbox_identity_action = "Give this Xbox its own serial number and HDD key...";
+    static constexpr const char *xbox_identity_shared_text =
+        "This Xbox has the serial number and HDD key that every new Emusyne Xbox had until now. "
+        "Insignia, the Xbox Live revival, refuses a console like that, and two of them on one network share a "
+        "network address.";
+    static constexpr const char *xbox_identity_change_text =
+        "Emusyne gives this Xbox a serial number, network address, HDD key and online key of its own, as each "
+        "console has from the factory. Insignia, the Xbox Live revival, needs this: it refuses the serial number "
+        "and HDD key every new Emusyne Xbox had until now.\n\nThe HDD key signs the saves that stay on the "
+        "console, so Emusyne signs this hard disk's saves again with the new key, and their games keep accepting "
+        "them. Register the console with Insignia's Setup Assistant afterwards.";
+    // The Save Manager opened on the disk, asking to give its console its own identity.
+    void offer_xbox_identity(const std::string &disk);
+    // Settings > Options > Xbox: the hard disk's console and, when it has the shared identity, the way to change it.
+    void render_xbox_identity_settings(const std::string &disk);
+    struct {
+        std::string disk;
+        f64 read_at{-1};
+        bool known{}, shared{};
+        std::string serial;
+    } xbox_identity_view;
+    // A notice's console panel is up (the microphone's, the Steel Battalion controller's, an app notice's).
+    [[nodiscard]] bool notice_panel_open() const {
+        return microphone_panel_open() || steel_battalion_notice_panel_open() || app_notice_open();
+    }
+    // A notice or question the GUI draws itself: the console UI's panel, or the full GUI's modal window. Not a system
+    // dialog (tinyfd_messageBox): one of those can come up behind a full-screen window (on macOS, on another Space)
+    // and never be seen, while what asked waits on it. One at a time, in the order asked.
+    struct app_notice {
+        std::string title, text;
+        std::vector<std::string> answers;   // its buttons, in order; B, Esc or closing picks the last
+        std::function<void(int)> answered;  // given the button picked, once; may be empty (a notice)
+    };
+    std::deque<app_notice> app_notices;
+    void show_app_notice(std::string title, std::string text, std::vector<std::string> answers = {"OK"},
+                         std::function<void(int)> answered = {});
+    [[nodiscard]] bool app_notice_open() const { return !app_notices.empty(); }
+    void render_app_notice();
+    void answer_app_notice(int chosen);
+    // A machine bundle's questions about its missing media, answered one at a time (app notices): each answer loads
+    // it again from the top with the answers so far. By slot: the file found instead, or empty to start without it.
+    struct {
+        std::string bundle;
+        std::map<std::string, std::string> media;
+        bool shared_answered{};
+        std::string shared_folder; // empty: without it
+    } bundle_answers;
     // The Xbox's own hard disk: Xbox.qcow2 in the saves folder's Xbox folder ("" in a build without the Xbox).
     static std::string own_xbox_machine_path(const AppSettings &settings);
     void open_xbox_disk_change();
@@ -203,6 +308,22 @@ struct imgui_emusyne_app {
     // The Xbox's machine configuration, which its games start with (Settings > Options > Xbox).
     void render_xbox_hardware_settings();
     void do_pause();
+    // Online: the machine's network cable is in, and in the last 10 seconds its router handed the guest data
+    // from outside (NET::router::last_outside_ns: not its own DHCP, ARP or DNS answers). A pause would drop the
+    // game from its match (Insignia), so while online nothing pauses it: menus and notices open over the running
+    // game, which sees the host's input released meanwhile.
+    [[nodiscard]] bool online() const;
+    // A pause asked for (the Pause hotkey, menu item or button): paused, or online a notice instead. False when online.
+    bool pause_unless_online();
+    // What online refuses, said where the user asked for it: the status line, and the console UI's toast.
+    void online_notice(const char *text);
+    // A menu, popup or notice is open over a game that keeps running online: the machine sees the host's
+    // input released (update_input), so the presses that work the menu do not reach the game.
+    bool menu_over_running_game{};
+    // The notices of what online refuses (online_notice): a pause, fast-forward (on any clock), the Play window's steps.
+    static constexpr const char *online_no_pause = "No pause while online";
+    static constexpr const char *online_no_fast_forward = "No fast-forward while online";
+    static constexpr const char *online_no_step = "No stepping while online";
     // The core told whether the GUI runs its machine: play() when it starts running it, pause() when
     // it stops (paused, a menu open). Cores keep their clocks by these, not by gaps between frames.
     void tell_core_running(bool running);
@@ -219,6 +340,9 @@ struct imgui_emusyne_app {
     [[nodiscard]] bool guest_has_keyboard() const;
     // The guest has the mouse (captured): the window's own mouse use stands down.
     [[nodiscard]] bool guest_has_mouse() const;
+    // The running machine has a light gun connected; the mouse aims it at the game's picture (this frame).
+    [[nodiscard]] bool lightgun_connected() const;
+    [[nodiscard]] bool gun_over_picture() const;
     void do_power_off(bool keep_machine = true); // false: the caller closes or replaces the machine next
     // Closes the machine: its core is destroyed a frame later (reap_fsys), once the GPU is done with it.
     void close_machine();
@@ -236,6 +360,7 @@ struct imgui_emusyne_app {
 
     void render_waveform_view(struct WVIEW &wview, u32 num);
     void render_waveform2_view(struct W2VIEW &wview, u32 num);
+    void render_audio_dump_view();
     void render_disassembly_views(bool update_dasm_scroll);
     void render_disassembly_view(struct DVIEW &dview, bool update_dasm_scroll, u32 num);
     void render_dbglog_view(struct DLVIEW &dview, bool update_dasm_scoll, managed_window *mw);
@@ -409,7 +534,8 @@ struct imgui_emusyne_app {
     bool first_run_full_gui = false; // the picker's Full GUI: the desktop's menus and windows over the console
     std::vector<std::pair<std::string, bool>> first_run_systems; // the picker's systems (family ID, on), kept at the pick
     int first_run_system_focus = -1; // the system a controller's D-pad is on; -1: the choice above the list
-    int first_run_system_choice = 0; // 0 every system but the experimental ones, 1 the Xbox alone, 2 those chosen
+    int first_run_system_choice = 1; // 0 every system but the experimental ones, 1 the Xbox alone, 2 those chosen
+    bool first_run_portable = true; // the picker's place for the settings: beside the program, else the user's
     int default_win_w = 0, default_win_h = 0; // normal window size, to restore after the first-run screen
     bool startup_has_load = false;
     bool startup_boot_bios = false;
@@ -454,6 +580,32 @@ struct imgui_emusyne_app {
     bool apply_port_device_type(device_instance_id parent_id, std::string_view port_id,
         std::string_view device_type_id);
     bool apply_peripheral_profile(const peripheral_profile &profile);
+    // Plugs `device_type_id` (empty: nothing) into a port of the running machine, and the peripheral profile in use
+    // keeps it, as the Peripherals page does.
+    bool change_port_device(device_instance_id parent_id, std::string_view port_id, std::string_view device_type_id);
+    // The running machine's ports saved as the user left them (a connected pad's plug left out): into the game's
+    // named profile where it chose one, else the game's own layout, else (no game) the system's selected profile.
+    void save_port_layout();
+    // The game's own layout goes; the ports go back to the system's (and the pads' controllers).
+    void reset_port_layout();
+    // The running game has a layout of its own (not a named profile); `game_name` its name.
+    bool port_layout_saved_for_game(std::string *game_name = nullptr);
+    // Assigns the keyboard (pad_index < 0) or host pad `pad_index` to port `port` (0: none) of the system `core_key`
+    // names. On the running machine an empty port gets the system's standard controller; leaving a port unplugs
+    // nothing.
+    void assign_input_port(const char *core_key, int pad_index, int port);
+    // Each connected host pad's port on the system `core_key` names (0: none), by pad: its saved one, else the
+    // lowest of the system's ports no other pad has, in pad order.
+    [[nodiscard]] std::vector<int> pad_ports(const char *core_key) const;
+    [[nodiscard]] int pad_port(const char *core_key, int pad_index) const;
+    // Once a frame, before update_input: when the inputs' assignments, the pads or the game change,
+    // reconcile_follow_plugs.
+    void follow_inputs();
+    // Assigns the host mouse to the light gun on port `port` (0: none). On the running machine an empty port gets the
+    // system's light gun; one holding another device gets it only with `replace` (the user chose to replace it).
+    void assign_mouse_port(const char *core_key, int port, bool replace);
+    // The port whose light gun the mouse aims: the setting, else the first light gun plugged in (0: none).
+    [[nodiscard]] int mouse_port(const char *core_key) const;
     bool insert_media_with_recording(physical_io_device &pio, const char *path, bool is_folder);
     void eject_media_with_recording(physical_io_device &pio);
     void record_finish();              // flush the final run + close the file (on exit)
@@ -608,6 +760,10 @@ struct imgui_emusyne_app {
     EmuThread emu_thread;
     bool gui_mt = false;              // "Multi-thread UI/emulator cores": emu on its own thread, GUI thread renders+presents.
     bool el1_requested{}, el1_installed{}, el1_preflight{};
+    // The resident VM (the Windows Hypervisor Platform, KVM, or EL1 on a Mac) set up at the start, or the process
+    // backend asked for instead (--legacy): what the machines that run resident need (machine_can_run).
+    bool resident_ready{}, legacy_requested{};
+    bool machine_can_run(jsm::systems system);
     std::atomic<bool> el1_stopped{false}, el1_failed{false};
     // A debugger step (clocks, scanlines, frames) of an EL1 machine runs where its code does: inside EL1, on
     // the emulation thread that owns the VM (a vCPU belongs to its thread). The GUI posts it here and waits
@@ -678,6 +834,7 @@ struct imgui_emusyne_app {
     bool share_folder_read_only = true; // shared folder: safe default, the guest cannot alter the host
     bool show_core_options = false;
     bool show_machine_configuration = false;
+    bool show_xbox_peripherals = false; // the Xbox's controllers and what is in their ports (light guns, headsets)
     std::string applied_window_title;
     // The interface theme (setting ui_theme): its colours, and the window's background behind the game.
     static constexpr int ui_theme_day = 0, ui_theme_night = 1;
@@ -804,6 +961,7 @@ struct imgui_emusyne_app {
     void render_media_window();
     void render_peripheral_tree();
     void render_machine_configuration_window();
+    void render_xbox_peripherals_window();
 
     char *debugger_cols[3];
     constexpr static size_t debugger_col_sizes[3] = { 10 * 1024, 100 * 1024, 500 * 1024 };

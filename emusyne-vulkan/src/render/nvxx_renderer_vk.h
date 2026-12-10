@@ -37,6 +37,11 @@
 struct vk_context;
 struct VmaAllocator_T;
 using VmaAllocator = VmaAllocator_T *;
+struct VmaPool_T;
+using VmaPool = VmaPool_T *;
+struct VmaAllocation_T;
+using VmaAllocation = VmaAllocation_T *;
+struct VmaAllocationCreateInfo;
 
 struct NVxx_renderer {
     NVxx_renderer();
@@ -119,6 +124,8 @@ struct NVxx_renderer {
     counter draw_cpu_ns;
     counter generic_pipeline_ns{jsm::render_census.generic_pipeline_ns},
         generic_pipeline_count{jsm::render_census.generic_pipelines};
+    // Texture switches (switch_textures), and those to bytes an image kept from an earlier one holds.
+    counter switched_textures, reused_versions;
     // MoltenVK compiles under its pipeline cache's lock, so the threads that build specialized pipelines
     // have caches of their own there (pipeline_compiler::kind); elsewhere all three are the one.
     VkPipelineCache pipeline_cache{}, compile_caches[2]{};
@@ -184,6 +191,7 @@ struct NVxx_renderer {
 
     static constexpr u32 scale_one = scales::one, scale_most = scales::most;
     void set_render_scale(u32 sixths) { requested_sixths = std::clamp<u32>(sixths, scale_one, scale_most); }
+    void set_pool_targets(bool on);
     static constexpr u32 scaled(u32 samples, u32 sixths) { return scales::scaled(samples, sixths); }
     // IEEE arithmetic rather than Metal's fast math, which rounds the same arithmetic differently
     // in each pipeline it compiles.
@@ -224,6 +232,19 @@ private:
     NVxx::render_source source;
     vk_context *ctx{};
     VmaAllocator allocator{};
+    // With render scale Auto following the GPU's load, render targets come out of pooled blocks that are kept, so a
+    // scale change remakes them without a device allocation each.
+    std::unordered_map<u32, VmaPool> target_pools;
+    bool pool_targets{};
+    VmaPool target_pool(const VkImageCreateInfo &image);
+    // Textures' images up to pooled_texture_most bytes, by memory type (make_texture_image).
+    std::unordered_map<u32, VmaPool> texture_pools;
+    static constexpr VkDeviceSize pooled_texture_most = VkDeviceSize{4} << 20, pooled_texture_block = VkDeviceSize{32} << 20;
+    VmaPool texture_pool(const VkImageCreateInfo &image);
+    // The pools keep the blocks they hold now, so the next scale change finds them (returns their bytes).
+    u64 hold_target_pools();
+    VkResult create_target_image(const VkImageCreateInfo &image, const VmaAllocationCreateInfo &allocation, VkImage &made,
+                                 VmaAllocation &memory);
     VkCommandPool command_pool{};
     bool initialized{};
 
@@ -248,11 +269,13 @@ private:
         u32 first_part{}, part_count{};
         topology assembly{};
         bool alone{}; // not for one draw with the next: back faces' vertices
+        u8 scaled_stages{}; // stages whose sampler adds the render scale's LOD bias (add_scale_lod_biases)
+        u16 wrap{}; // the cylinder-wrapped coordinates (make_state), 4 bits a stage: s, t, r, q
         u32 back_records{}; // that many after the front ones'
     };
     using finish_step = void (NVxx_renderer::*)(NVxx::render_batch &batch, VkCommandBuffer command);
     void draw(NVxx::render_batch &work, finish_step finish);
-    draw_state_gpu make_state(const NVxx::graphics::draw_capture_t &draw);
+    draw_state_gpu make_state(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared);
     void ensure_state_buffer(size_t bytes);
     struct fragment_words {
         std::array<u32, 43> words{};
@@ -260,6 +283,8 @@ private:
     };
     static fragment_words fragment_words_of(const draw_state_gpu &state);
     static void add_lod_biases(draw_state_gpu &state, const NVxx::graphics::draw_capture_t &draw);
+    void add_scale_lod_biases(const NVxx::render_batch &work, std::vector<draw_state_gpu> &states,
+                              std::vector<prepared_draw> &draws, i32 scale_bias);
     VkPipeline get_generic_pipeline(const NVxx::graphics::render_state_t &state, topology assembly, NVxx::target_blend blend,
                                     u32 features);
     VkPipeline get_pipeline(const NVxx::graphics::render_state_t &state, topology assembly,
@@ -381,6 +406,8 @@ private:
     // and 1/w, and the fragment variants taking w from them.
     VkShaderModule plane_vertex_shader{}, depth_plane_fragment_shader{}, blend_depth_plane_fragment_shader{},
                    reads_depth_plane_fragment_shader{};
+    // The vertex stage for the triangle draws with cylinder-wrapped texture coordinates (make_state), and with the plane.
+    VkShaderModule wrap_vertex_shader{}, plane_wrap_vertex_shader{};
     [[nodiscard]] bool shader_blends() const { return reads_fragment_shader && reads_depth_fragment_shader; }
     bool precise_math{};
     bool exact_edges{};
@@ -408,7 +435,8 @@ private:
     [[nodiscard]] colour_write writing_of(const NVxx::graphics::render_state_t &state, NVxx::target_blend target,
                                           bool blender = false) const;
     struct fixed_set {
-        static constexpr u32 count = 4 * 2 * 2 * 2 * 2;
+        // The second half for the triangle draws with cylinder-wrapped coordinates (fixed_index).
+        static constexpr u32 count = 4 * 2 * 2 * 2 * 2 * 2;
         enum : u8 { waiting, building, built };
         std::array<std::atomic<u8>, count> progress{};
         std::array<VkPipeline, count> pipelines{};
@@ -422,7 +450,8 @@ private:
         std::atomic<u32> finished{};
     };
     std::unique_ptr<fixed_set> fixed{};
-    u32 fixed_index(const NVxx::graphics::render_state_t &state, topology assembly, colour_write writing, bool biased) const;
+    u32 fixed_index(const NVxx::graphics::render_state_t &state, topology assembly, colour_write writing, bool biased,
+                    bool wrap) const;
     VkPipeline fixed_pipeline(u32 index);
     void build_fixed(u32 index);
     void start_fixed();
@@ -483,13 +512,16 @@ private:
         f32 eye_shift, convergence;
         f32 depth_rcp; // 1 / depth_scale, rounded once, for the vertex stage's exact depth quotient
         f32 viewport[2];
-        f32 unused[2]; // edges is a vec4 in nvxx.frag, 16-byte aligned
+        // A triangle draw's cylinder-wrapped coordinates, 4 bits a stage, and its first index, for nvxx.vert's variant
+        // (NVXX_CYLINDER_WRAP); edges is a vec4 in nvxx.frag, 16-byte aligned.
+        u32 wrap, wrap_first;
         // Above 1x, the clip's edges in the image's pixels and half a sample at 1x (nvxx_stage.glsl texture_stage).
         f32 edges[4];
         f32 edge_half;
     };
     // nvxx.vert's and nvxx.frag's explicit offsets.
-    static_assert(offsetof(draw_push, depth_rcp) == 60 && offsetof(draw_push, viewport) == 64 && offsetof(draw_push, edges) == 80);
+    static_assert(offsetof(draw_push, depth_rcp) == 60 && offsetof(draw_push, viewport) == 64 && offsetof(draw_push, wrap) == 72 &&
+                  offsetof(draw_push, edges) == 80);
     void set_depth(draw_push &push, const NVxx::graphics::draw_capture_t &draw,
                    const NVxx::graphics::render_state_t &state, VkCommandBuffer command);
     VkDescriptorSetLayout descriptor_layout{};
@@ -621,6 +653,7 @@ private:
         std::vector<u32> raw_states;
         u32 raw_inputs{};
         u32 index_end{}, gpu_triangles{};
+        bool wraps{}; // a draw whose coordinates wrap around a cylinder, its vertex stage reading the indices (make_state)
         struct index_run { u32 at, from, count; };
         std::vector<index_run> index_runs;
         std::vector<std::array<u32, 8>> index_records;
@@ -783,7 +816,8 @@ private:
         } box;
         // Sub-rectangles of it pitch-linear textures read inside its memory, at its pitch:
         // Prince of Persia's glow chain draws each smaller image below the last in one target and
-        // reads it back so.
+        // reads it back so. And its pixels in the top-left corner of a swizzled texture larger than
+        // its clip, the rest clear.
         struct region {
             u32 x{}, y{}, width{}, height{};
             VkImage image{};
@@ -885,7 +919,7 @@ private:
         }
     };
     depth_target *get_depth(const NVxx::graphics::surface_t &state, u32 width, u32 height);
-    bool make_depth_image(depth_target &depth);
+    bool make_depth_image(depth_target &depth, VkCommandBuffer into = VK_NULL_HANDLE);
     void destroy_depth(depth_target &depth);
     bool fits_device(VkExtent3D extent) const;
     bool make_color_image(gpu_surface &surface, u32 width, u32 height, u32 sixths);
@@ -903,6 +937,41 @@ private:
     gpu_surface *find_color_surface(u32 address, u32 width = 0, u32 height = 0);
     gpu_surface *latest_drawn(u32 offset);
     gpu_surface *sampled_surface(const NVxx::graphics::tex_stage_t &stage);
+    // A mipmapped texture over a render target whose smaller levels are render targets too, each drawn where the
+    // texture's layout puts that level (Halo's water draws its ripple normal map's levels one by one): the levels
+    // copied into one image, current while each level's target is the one copied, as drawn then.
+    struct mip_chain {
+        VkImage image{};
+        void *allocation{};
+        VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
+        VkImageView view{};
+        u32 width{}, height{}, levels{}, sixths{};
+        std::array<VkImage, 13> sources{};
+        std::array<u64, 13> drawn{};
+    };
+    std::unordered_map<u32, mip_chain> mip_chains;
+    u32 chain_levels(const NVxx::graphics::tex_stage_t &stage, u32 color, std::array<gpu_surface *, 13> &levels);
+    mip_chain *current_mip_chain(const NVxx::graphics::tex_stage_t &stage, u32 color);
+    void make_mip_chain(VkCommandBuffer command, const NVxx::graphics::tex_stage_t &stage, u32 color);
+    void destroy_mip_chains();
+    // A cube map whose six faces are render targets, each drawn where the texture's layout puts that face (Project
+    // Gotham Racing 2's car reflections, drawn every frame): the faces copied into the layers of one image, current
+    // while each face's target is the one copied, as drawn then.
+    struct cube_image {
+        VkImage image{};
+        void *allocation{};
+        VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
+        std::array<VkImageView, 5> views{}; // by surface_sample_view's channel order
+        u32 width{}, height{}, sixths{}, format{}; // the faces' SET_SURFACE_FORMAT bits 3:0
+        std::array<VkImage, 6> sources{};
+        std::array<u64, 6> drawn{};
+    };
+    std::unordered_map<u32, cube_image> cube_images;
+    bool cube_faces(const NVxx::graphics::tex_stage_t &stage, u32 color, std::array<gpu_surface *, 6> &faces);
+    cube_image *current_cube(const NVxx::graphics::tex_stage_t &stage, u32 color);
+    void make_cube(VkCommandBuffer command, const NVxx::graphics::tex_stage_t &stage, u32 color);
+    VkImageView cube_view(cube_image &cube, u32 color);
+    void destroy_cube_images();
     void mark_brought(const NVxx::render_batch &batch, gpu_surface &surface);
     u64 draw_serial{};
     depth_target *find_depth_target(u32 address, u32 width = 0, u32 height = 0);
@@ -946,6 +1015,35 @@ private:
     gpu_texture *decode_volume(gpu_texture &texture, const NVxx::texture_layout &layout,
                                const NVxx::graphics::tex_stage_t &stage);
     void apply_textures(NVxx::render_batch &batch);
+    // The batch's texture switches at the command next names (render_batch::texture_switches); the command of the
+    // switches after them, or none.
+    const NVxx::graphics::render_command *switch_textures(NVxx::render_batch &batch, size_t &next);
+    // The images switches replaced, by texture and bytes, for a later switch to the same bytes: a game that writes
+    // each sprite into one texture before it draws it (SNK vs. Capcom: SVC Chaos) writes the same pixels there again
+    // and again. The least recently switched to go once they pass the budget.
+    struct version_key {
+        NVxx::texture_key key;
+        NVxx::texture_content content;
+        bool operator==(const version_key &) const = default;
+    };
+    struct version_key_hash {
+        size_t operator()(const version_key &v) const {
+            return NVxx::texture_key_hash{}(v.key) ^ static_cast<size_t>(v.content.low);
+        }
+    };
+    struct kept_version {
+        gpu_texture texture;
+        u64 used{};
+    };
+    std::unordered_map<version_key, kept_version, version_key_hash> kept_versions;
+    // The content a switch gave a texture, while it holds it.
+    std::unordered_map<NVxx::texture_key, NVxx::texture_content, NVxx::texture_key_hash> switched_content;
+    size_t kept_version_bytes{};
+    u64 version_serial{};
+    // Kept versions are capped by count as well as bytes: each is an image of its own, and a driver allows a
+    // process a few thousand device memory allocations (4096 on AMD's Windows driver).
+    static constexpr size_t version_budget = static_cast<size_t>(64) << 20, version_count_budget = 1024;
+    void keep_version(const version_key &version, gpu_texture &&texture);
     void stage_textures(const NVxx::render_batch &batch);
     gpu_texture make_texture(u32 width, u32 height, u32 layers,
                              const std::vector<u8> &rgba, u32 levels = 1, u32 depth = 0,
@@ -969,7 +1067,9 @@ private:
     // S3TC decoded to R8G8B8A8 where the device samples BC images too (test_env NVXX_DECODE_BLOCKS).
     bool decode_blocks{};
     // The sampler a texture stage's WRAP, FILTER and CONTROL0 LOD clamps describe.
-    VkSampler get_sampler(const NVxx::graphics::tex_stage_t &stage);
+    VkSampler get_sampler(const NVxx::graphics::tex_stage_t &stage) { return get_sampler_biased(stage, stage.filter & 0x1fff); }
+    VkSampler get_sampler(const NVxx::graphics::tex_stage_t &stage, i32 scale_bias);
+    VkSampler get_sampler_biased(const NVxx::graphics::tex_stage_t &stage, u32 bias_bits);
     // A border colour the device's samplers cannot give: all but transparent black, opaque black
     // and white.
     static bool custom_border(u32 color) { return color != 0 && color != 0xff000000u && color != 0xffffffffu; }

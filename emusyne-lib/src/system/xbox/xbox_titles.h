@@ -39,6 +39,11 @@ struct title_fix {
 
 enum class gpu_timing : u8 { automatic, instant, slow, host };
 
+// The microphone a title's play needs, in a controller's expansion slot: none, the karaoke microphone module
+// (xbox.karaoke_microphone), or the Communicator's headset (xbox.communicator). A title that only offers voice chat or
+// voice commands needs none.
+enum class microphone_need : u8 { none, karaoke, communicator };
+
 struct title_quirks {
     // It draws anamorphic 16:9 when the dashboard's video setting is Widescreen.
     bool widescreen{};
@@ -50,7 +55,8 @@ struct title_quirks {
     // still holds its memory, leaves the animation's last effect none.
     i8 drive_timing{-1};
     // It loads while a busier thread waits for the GPU, which Direct3D does asleep or spinning by how far behind the
-    // GPU's GET is: slow.
+    // GPU's GET is: slow. It waits for the GPU's pushbuffer progress (PATT_COLOR0) between its sprites, hundreds of
+    // times a frame, each wait a round trip to this computer's GPU: instant.
     gpu_timing gpu_time{gpu_timing::automatic};
     // The variable its own vblank handler paces its flips by, in vblanks a frame (1 or 2), where it flips by itself:
     // its own 30 a second. Held in the push buffer, the frame reads to the title as a GPU over its time and its
@@ -66,6 +72,12 @@ struct title_quirks {
     // Above 1x, a clip's edges sampled as at 1x, as under Accurate rendering: Blinx 2's movie, 640x480 of picture in
     // a 1024x512 buffer, otherwise bleeds a line in down the right and along the bottom from memory it never shows.
     bool exact_edges{};
+    // It streams its sprites through one texture it rewrites between draws (SNK's 2D engine: SVC Chaos, The King of
+    // Fighters): a CPU write over a texture recorded draws read keeps its bytes for them (NVxx
+    // core::keep_texture_versions) instead of handing the draws over. Only its titles take that path.
+    bool keep_texture_versions{};
+    // It is played by singing or speaking into a microphone: the frontend offers to turn the host's on and plug one in.
+    microphone_need microphone{microphone_need::none};
 };
 title_quirks quirks_of(u32 title_id);
 }

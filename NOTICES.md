@@ -32,9 +32,22 @@ Releases before this one were distributed under the MIT License, and stay so.
 | Vulkan Memory Allocator (Advanced Micro Devices) | `emusyne-gui/vendor/vma` | MIT (in `vk_mem_alloc.h`) |
 | Mesa's Turnip (freedreno's Vulkan driver), in the Android APK | built apart from Emusyne; packaged from `EMUSYNE_ANDROID_TURNIP` | MIT, with the other permissive licenses Mesa's `docs/license.rst` lists |
 | nxdk runtime, inside the Xbox dashboard `xboxdash.xbe` | `emusyne-lib/src/system/xbox/dashboard` | MIT; CC0-1.0 (PDCLib); Apache-2.0 with the LLVM exception (compiler-rt builtins) |
+| libusb-1.0 (the libusb project), for a real Steel Battalion controller on USB | not in this tree: linked dynamically; a release ships its unmodified shared library (`libusb-1.0.dylib`, `libusb-1.0.dll`) beside the app, or uses the system's | LGPL-2.1-or-later (its `COPYING`, shipped with it). Its source: https://github.com/libusb/libusb; replacing the shared library with another build of it is permitted and works |
 
 Not bundled: the PC's Bochs system and VGA BIOS (LGPL) are downloaded by the user
 from the Bochs project when asked for, and never shipped with Emusyne.
+
+## Thanks
+
+Beyond the projects thanked in the README, these were of great help:
+
+- **ares** (https://github.com/ares-emulator/ares): several subsystems were modeled on it (below).
+- **mimalloc** (https://github.com/microsoft/mimalloc): the allocator, including the hypervisor (EL1) thread heaps.
+- **libchdr** (https://github.com/rtissera/libchdr): CHD disc images for Dreamcast, PS1 and others.
+- **nxdk** (https://github.com/XboxDev/nxdk): the built-in Xbox dashboard is built with it.
+- **Mesa's Turnip (freedreno)** (https://docs.mesa3d.org/drivers/freedreno.html): the Vulkan driver in the Android build.
+- **Bochs** (https://bochs.sourceforge.io): its BIOS is what the PC core downloads.
+- **Vulkan Memory Allocator** (https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator): all GPU memory in the Vulkan renderers.
 
 ---
 

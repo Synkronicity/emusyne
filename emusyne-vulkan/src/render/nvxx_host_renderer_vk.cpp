@@ -276,7 +276,10 @@ void NVxx_host_renderer::flush(NVxx::core &gpu) {
     inspect_follow();
     const u32 flipped_at = gpu.host.flipped_at;
     for (const NVxx::texture_key &key : overlay_textures) source.resend_texture(key);
+    std::vector<NVxx::render_batch::vertex_overlay> vertex_overlays;
+    if (!gpu.host.composed_reads.empty()) vertex_overlays = compose_vertex_reads(gpu);
     NVxx::render_batch batch = source.take(gpu, false);
+    batch.vertex_overlays = std::move(vertex_overlays);
     if (batch.commands.empty()) {
         // A flip with nothing drawn since the last batch: the frame ends here, its targets read before the next batch.
         if (inspect_on && flipped_at != ~0u) inspect_close(gpu);
@@ -314,6 +317,7 @@ void NVxx_host_renderer::flush(NVxx::core &gpu) {
         }
     }
     resolve_sampled_targets(gpu, batch);
+    for (const auto &[command, stages] : batch.kept_stages) batch.sampled_targets[command] &= static_cast<u8>(~stages);
     // A command that writes no colour has no colour target, whatever its colour offset says: the Xbox
     // kernel's boot animation draws its shadow maps with the offset left at 0.
     std::vector<u32> first_layout;
@@ -456,13 +460,15 @@ void NVxx_host_renderer::flush(NVxx::core &gpu) {
     if (!lazy_stores) handed.stores = std::make_shared<std::vector<NVxx::stored_target>>();
     const bool full = full_precision && !displaying;
     const u32 sixths = render_sixths.load(std::memory_order_relaxed);
+    const bool pooled = pool_targets.load(std::memory_order_relaxed);
     const bool timed = time_gpu.load(std::memory_order_relaxed);
     const f32 separation = stereo_separation.load(std::memory_order_relaxed);
     const f32 convergence = stereo_convergence.load(std::memory_order_relaxed);
     batches_waiting.fetch_add(1, std::memory_order_acq_rel);
-    handed.job = worker.run([this, shared, stores = handed.stores ? handed.stores : early, full, sixths, timed,
+    handed.job = worker.run([this, shared, stores = handed.stores ? handed.stores : early, full, sixths, pooled, timed,
                              separation, convergence](NVxx_renderer &renderer) {
         batches_waiting.fetch_sub(1, std::memory_order_acq_rel);
+        renderer.set_pool_targets(pooled);
         renderer.set_render_scale(sixths);
         renderer.set_gpu_timing(timed);
         renderer.set_stereo_view(separation, convergence);
@@ -651,6 +657,20 @@ void NVxx_host_renderer::resolve_sampled_targets(NVxx::core &gpu, NVxx::render_b
         return false;
     };
     const auto samples_target = [&](const NVxx::graphics::tex_stage_t &stage, u32 color) {
+        // A cube map's six faces are six targets: it reads their images when each was drawn in the batch so far or
+        // waits to be stored (NVxx_renderer::current_cube), else memory.
+        if (stage.format & (1u << 2)) {
+            const NVxx::texture_layout layout = NVxx::layout_of(stage);
+            for (u32 k = 0; k < 6; ++k) {
+                const u32 offset = stage.offset + static_cast<u32>(k * layout.face_bytes);
+                const target_key *face = nullptr;
+                if (auto found = drawn.find(offset); found != drawn.end()) face = &found->second;
+                else if (auto last = latest.find(offset); last != latest.end() && targets[*last->second].pending)
+                    face = last->second;
+                if (!face || !cube_face(*face, layout)) return false;
+            }
+            return true;
+        }
         const target_key *owner = nullptr;
         if (auto found = drawn.find(stage.offset); found != drawn.end()) owner = &found->second;
         else if (auto last = latest.find(stage.offset); last != latest.end() && live(*last->second))
@@ -781,7 +801,7 @@ void NVxx_host_renderer::settle_shared_memory(NVxx::core &gpu) {
     }
     overlay_pool.clear();
     overlay_dead.clear();
-    if (overlay_targets.empty() && overlay_textures.empty()) return;
+    if (overlay_targets.empty() && overlay_textures.empty() && gpu.host.composed_reads.empty()) return;
     std::unordered_set<target_key, target_key_hash> seen;
     for (const auto &batch : targets.pending)
         for (const target_key &key : batch.keys) {
@@ -821,6 +841,29 @@ void NVxx_host_renderer::settle_shared_memory(NVxx::core &gpu) {
                 break;
             }
     }
+}
+
+// The vertex bytes the batch's draws read from memory pending colour targets covered (NVxx::core::gather_composed):
+// memory as it is now, a target stored since the read included, with the targets still pending to compose over it
+// (apply_overlays). Without overlays (eager stores, the Render Inspector's capture) the targets are stored first.
+std::vector<NVxx::render_batch::vertex_overlay> NVxx_host_renderer::compose_vertex_reads(NVxx::core &gpu) {
+    const bool overlays = lazy_stores && !inspect_on;
+    const u8 *const memory = gpu.port.memory(gpu.port.context);
+    std::vector<NVxx::render_batch::vertex_overlay> composed;
+    for (const auto &read : gpu.host.composed_reads) {
+        auto *draw = read.command < gpu.host.render_commands.size()
+                         ? std::get_if<NVxx::graphics::draw_capture_t>(&gpu.host.render_commands[read.command])
+                         : nullptr;
+        const u64 end = static_cast<u64>(read.base) + read.bytes;
+        if (!draw || static_cast<u64>(read.raw_at) + read.bytes > draw->raw.size() || end > gpu.memory_size) continue;
+        if (!overlays) settle(gpu, read.base, static_cast<u32>(end));
+        std::memcpy(draw->raw.data() + read.raw_at, memory + read.base, read.bytes);
+        if (!overlays) continue;
+        auto over = overlays_over(read.base, end);
+        if (!over.empty()) composed.push_back({read.command, read.raw_at, read.bytes, read.base, std::move(over)});
+    }
+    gpu.host.composed_reads.clear();
+    return composed;
 }
 
 std::vector<NVxx::render_batch::overlay_source> NVxx_host_renderer::overlays_over(u64 begin, u64 end) const {
@@ -960,8 +1003,41 @@ bool NVxx_host_renderer::settle_first_shared(NVxx::core &gpu, bool overlays) {
                 if (!layout.width || !layout.height) continue;
                 const target_key *owner = nullptr;
                 bool image = false;
-                if (auto found = drawn.find(stage.offset);
-                    found != drawn.end() && NVxx::texture_reads_target(color, found->second.format)) {
+                const u64 base = gpu.port.backing_address(gpu.port.context, stage.offset);
+                if (layout.cube) {
+                    // A cube map reads its six faces' images when each was drawn in the batch so far or the newest target
+                    // there waits to be stored (resolve_sampled_targets), each face then owned by its target; else its
+                    // memory, which no target owns.
+                    std::array<const target_key *, 6> faces{};
+                    std::array<bool, 6> images{};
+                    bool targets_read = true;
+                    for (u32 k = 0; k < 6 && targets_read; ++k) {
+                        const u32 offset = stage.offset + static_cast<u32>(k * layout.face_bytes);
+                        if (auto found = drawn.find(offset); found != drawn.end()) {
+                            faces[k] = &found->second;
+                            images[k] = true;
+                        } else {
+                            const target_key *newest = nullptr;
+                            u64 serial = 0;
+                            for (const auto &[key, record] : targets)
+                                if (key.color == offset && record.serial > serial) {
+                                    newest = &key;
+                                    serial = record.serial;
+                                }
+                            if (newest && targets[*newest].pending) faces[k] = newest;
+                        }
+                        targets_read = faces[k] && cube_face(*faces[k], layout);
+                    }
+                    if (targets_read) {
+                        for (u32 k = 0; k < 6; ++k) {
+                            const u64 begin = base + k * layout.face_bytes, end = begin + layout.face_bytes;
+                            if (shared(begin, end, faces[k], size_of(*faces[k]), images[k])) return settle_span(begin, end);
+                        }
+                        if (check.stored_epoch == stored_epoch) unshared_stages[slot] = check;
+                        continue;
+                    }
+                } else if (auto found = drawn.find(stage.offset);
+                           found != drawn.end() && NVxx::texture_reads_target(color, found->second.format)) {
                     owner = &found->second;
                     image = true;
                 } else
@@ -970,7 +1046,6 @@ bool NVxx_host_renderer::settle_first_shared(NVxx::core &gpu, bool overlays) {
                             owner = key;
                             break;
                         }
-                const u64 base = gpu.port.backing_address(gpu.port.context, stage.offset);
                 const u64 begin = base, end = base + static_cast<u64>(layout.face_bytes) * layout.faces;
                 if (shared(begin, end, owner, owner ? size_of(*owner) : std::pair{0u, 0u}, image)) {
                     if (!overlays || image || !memory_texture(stage, layout)) return settle_span(begin, end);
@@ -1028,6 +1103,15 @@ bool NVxx_host_renderer::settle_first_shared(NVxx::core &gpu, bool overlays) {
             write_unshared = std::tuple{width, height, stored_epoch};
     }
     return false;
+}
+
+// A target a cube map reads as one of its faces' images (NVxx_renderer::cube_faces): swizzled as a face is, of the face's
+// size and in a format the texture reads. A cube map of more than one level reads memory.
+bool NVxx_host_renderer::cube_face(const target_key &key, const NVxx::texture_layout &layout) {
+    const auto found = targets.find(key);
+    return layout.levels == 1 && found != targets.end() && found->second.state.type == 2 &&
+           found->second.width == layout.width && found->second.height == layout.height &&
+           NVxx::texture_reads_target(layout.color, key.format);
 }
 
 bool NVxx_host_renderer::memory_texture(const NVxx::graphics::tex_stage_t &stage, const NVxx::texture_layout &layout) {
@@ -1601,6 +1685,11 @@ void NVxx_host_renderer::publish_pending(NVxx::core &gpu) {
     ++gpu.host.pending_generation;
     targets.pending_memory(gpu.memory_size, gpu.host.store_pages, gpu.host.store_ranges, gpu.host.store_begin,
                            gpu.host.store_end);
+    // A batch's memory the pending colour targets cover takes their pixels composed in (apply_overlays), as its
+    // textures' does: the draws that read it as vertices wait for nothing (compose_vertex_reads).
+    gpu.host.compose_reads = lazy_stores && !inspect_on;
+    gpu.host.zeta_ranges.clear();
+    for (const auto &[offset, zeta] : pending_zetas) gpu.host.zeta_ranges.emplace_back(zeta.base, zeta.base + zeta.length);
     if (!pending_zetas.empty()) {
         auto &ranges = gpu.host.store_ranges;
         auto &pages = gpu.host.store_pages;
@@ -1683,12 +1772,18 @@ NVxx_host_renderer::~NVxx_host_renderer() {
                 std::fprintf(stderr, "[nvxx-host] draws=%llu joined: same state=%llu, compared=%llu\n",
                     static_cast<unsigned long long>(source.draws), static_cast<unsigned long long>(source.same_state_joins),
                     static_cast<unsigned long long>(source.compared_joins));
+            if (source.kept_textures)
+                std::fprintf(stderr, "[nvxx-host] textures kept as drawn for CPU writes over them=%llu\n",
+                    static_cast<unsigned long long>(source.kept_textures));
             if (worker.running()) {
                 const auto &r = worker.settled_renderer();
                 std::fprintf(stderr, "[nvxx-host] render thread: gpu-fence-waits=%.1fms pipelines=%llu/%.1fms "
                                      "(generic, built while drawing: %llu/%.1fms)\n",
                     r.gpu_wait_ns.load() / 1e6, static_cast<unsigned long long>(r.pipeline_count.load()), r.pipeline_ns.load() / 1e6,
                     static_cast<unsigned long long>(r.generic_pipeline_count.load()), r.generic_pipeline_ns.load() / 1e6);
+                if (const u64 switched = r.switched_textures.load())
+                    std::fprintf(stderr, "[nvxx-host] render thread: texture switches=%llu, to images kept=%llu\n",
+                        static_cast<unsigned long long>(switched), static_cast<unsigned long long>(r.reused_versions.load()));
             }
         }
     }

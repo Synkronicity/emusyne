@@ -31,8 +31,9 @@ inline constexpr u32 PSTRAPS = 0x101000;
 inline constexpr u32 PRAMIN = 0x700000, instance_bytes = 0x100000;
 inline constexpr u32 PRAMDAC = 0x680000;
 inline constexpr u32 PRMDIO = 0x681000;
-// NV10-class channel control area: 32 channels, each on a 64 KiB stride.
-inline constexpr u32 NV_USER = 0x800000, user_bytes = 0x200000;
+// NV10-class channel control area: 32 channels, each on a 64 KiB stride, in a window that runs to the aperture's end
+// (800000h-FFFFFFh: 128 strides); see user_offset in nvxx.cpp.
+inline constexpr u32 NV_USER = 0x800000, user_bytes = 0x200000, user_window = 0x800000;
 inline constexpr u32 USER_DMA_PUT = 0x40;
 inline constexpr u32 USER_DMA_GET = 0x44;
 inline constexpr u32 USER_REF = 0x48;

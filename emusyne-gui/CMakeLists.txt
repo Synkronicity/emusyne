@@ -47,6 +47,8 @@ target_sources(
         src/cpu_profile_controls.cpp
         src/console_ui.cpp
         src/console_ui.h
+        src/library_scan.cpp
+        src/library_scan.h
         src/ui_script.cpp
         src/ui_script.h
         src/app_settings.cpp
@@ -74,7 +76,11 @@ target_sources(
         src/fps_camera_controls.cpp
         src/fps_camera_controls.h
         src/audiowrap.cpp
+        src/audio_dump.cpp
+        src/audio_dump.h
         src/spatial_audio_mac.cpp
+        src/folder_dialog.cpp
+        src/folder_dialog.h
         src/spatial_sound_win.cpp
         src/spatial_sound_win.h
         src/head_tracking.cpp
@@ -82,9 +88,12 @@ target_sources(
         src/audiowrap.h
         src/voice_audio.cpp
         src/voice_audio.h
+        src/microphone_notice.cpp
         src/virtual_input.cpp
         src/steel_battalion_panel.cpp
         src/steel_battalion_panel.h
+        src/steel_battalion_notice.cpp
+        src/xbox_identity_notice.cpp
         src/xbox_render_inspector.cpp
         src/x360_render_inspector.cpp
         src/xbox_saves_page.cpp
@@ -153,6 +162,8 @@ target_compile_definitions(emusyne-gui PRIVATE JSM_VULKAN)
 # MIR headers leak into dc_aica.h consumers via the ARM7 JIT (arm32_mir.h); SYSTEM so MIR's warnings don't trip -Werror.
 target_include_directories(emusyne-gui SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src/vendor/mir)
 target_link_libraries(emusyne-gui PRIVATE emusyne-vulkan emusyne-frontend emusyne-lib ${EMUSYNE_SDL3_LIBRARY} emusyne-pc-el1 emusyne-net)
+# A real Steel Battalion controller on the host's USB (emusyne-frontend's emusyne-host-usb, libusb when found).
+target_link_libraries(emusyne-gui PRIVATE emusyne-host-usb)
 # A headset's view on Android (src/xr_quest.cpp, the GUI's --xr): the Khronos OpenXR loader's AAR, unpacked
 # (prefab/modules/headers/include and jni/<abi>/libopenxr_loader.so), packaged beside libmain.so.
 set(EMUSYNE_OPENXR_ANDROID_DIR "" CACHE PATH "The Khronos OpenXR loader for Android, unpacked (the GUI's --xr)")
@@ -237,6 +248,33 @@ elseif(NOT ANDROID)
 endif()
 
 install(TARGETS emusyne-gui RUNTIME DESTINATION bin LIBRARY DESTINATION lib)
+
+# Linux desktop integration (a Flatpak, a distribution's package): the desktop entry, the icon and the
+# AppStream entry software centers show, each named by the app ID (res/linux).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
+    include(GNUInstallDirs)
+    set(EMUSYNE_APP_ID "io.github.raddad772.Emusyne" CACHE STRING
+        "Linux app ID: the desktop entry's, the icon's and the AppStream entry's name")
+    string(TIMESTAMP _emusyne_today "%Y-%m-%d" UTC)
+    set(EMUSYNE_RELEASE_DATE "${_emusyne_today}" CACHE STRING "The AppStream entry's release date (YYYY-MM-DD)")
+    if(EMUSYNE_PRODUCT_ID STREQUAL "emusyne-xbox")
+        set(EMUSYNE_APP_SUMMARY "Original Xbox emulator")
+        set(EMUSYNE_APP_KEYWORDS "emulator;Xbox;")
+    else()
+        set(EMUSYNE_APP_SUMMARY "Emulator of game consoles and computers")
+        set(EMUSYNE_APP_KEYWORDS "emulator;")
+    endif()
+    get_target_property(EMUSYNE_GUI_EXE_NAME emusyne-gui OUTPUT_NAME)
+    if(NOT EMUSYNE_GUI_EXE_NAME)
+        set(EMUSYNE_GUI_EXE_NAME emusyne-gui)
+    endif()
+    configure_file(res/linux/app.desktop.in ${CMAKE_CURRENT_BINARY_DIR}/${EMUSYNE_APP_ID}.desktop @ONLY)
+    configure_file(res/linux/app.metainfo.xml.in ${CMAKE_CURRENT_BINARY_DIR}/${EMUSYNE_APP_ID}.metainfo.xml @ONLY)
+    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/${EMUSYNE_APP_ID}.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/${EMUSYNE_APP_ID}.metainfo.xml DESTINATION ${CMAKE_INSTALL_DATADIR}/metainfo)
+    install(FILES ${EMUSYNE_ICON_DIR}/emusyne.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps
+            RENAME ${EMUSYNE_APP_ID}.svg)
+endif()
 
 if(APPLE)
     # The spatial renderer offline (5.1 WAV to binaural, or --test): no device, no window.

@@ -3,11 +3,13 @@
 
 #ifdef JSM_VULKAN
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 #include "render/vk_context.h"
 #include "component/gpu/nvxx/texture/format.h"
 #include "vma/vk_mem_alloc.h"
+#include "helpers/render_census.h"
 
 NVxx_renderer::gpu_surface *NVxx_renderer::get_surface(
     const NVxx::graphics::surface_t &state) {
@@ -72,7 +74,56 @@ NVxx_renderer::depth_target *NVxx_renderer::get_depth(const NVxx::graphics::surf
     return make_depth_image(depth) ? &depth : nullptr;
 }
 
-bool NVxx_renderer::make_depth_image(depth_target &depth) {
+VmaPool NVxx_renderer::target_pool(const VkImageCreateInfo &image) {
+    if (!pool_targets) return VK_NULL_HANDLE;
+    VmaAllocationCreateInfo want{};
+    want.usage = VMA_MEMORY_USAGE_AUTO;
+    u32 type = 0;
+    if (vmaFindMemoryTypeIndexForImageInfo(allocator, &image, &want, &type) != VK_SUCCESS) return VK_NULL_HANDLE;
+    if (const auto it = target_pools.find(type); it != target_pools.end()) return it->second;
+    VmaPoolCreateInfo info{};
+    info.memoryTypeIndex = type;
+    info.blockSize = 64ull << 20;
+    info.minBlockCount = 1;
+    VmaPool pool{};
+    if (vmaCreatePool(allocator, &info, &pool) != VK_SUCCESS) pool = VK_NULL_HANDLE;
+    target_pools[type] = pool;
+    return pool;
+}
+
+void NVxx_renderer::set_pool_targets(bool on) {
+    if (on == pool_targets) return;
+    pool_targets = on;
+    if (on) return;
+    // The held blocks go as their images do.
+    for (auto &[type, pool] : target_pools)
+        if (pool) vmaSetPoolMinBlockCount(allocator, pool, 0);
+}
+
+u64 NVxx_renderer::hold_target_pools() {
+    u64 bytes = 0;
+    if (!pool_targets) return 0;
+    for (auto &[type, pool] : target_pools) {
+        if (!pool) continue;
+        VmaStatistics stats{};
+        vmaGetPoolStatistics(allocator, pool, &stats);
+        vmaSetPoolMinBlockCount(allocator, pool, stats.blockCount);
+        bytes += stats.blockBytes;
+    }
+    return bytes;
+}
+
+VkResult NVxx_renderer::create_target_image(const VkImageCreateInfo &image, const VmaAllocationCreateInfo &allocation,
+                                            VkImage &made, VmaAllocation &memory) {
+    if (VmaPool pool = target_pool(image)) {
+        VmaAllocationCreateInfo pooled = allocation;
+        pooled.pool = pool;
+        if (vmaCreateImage(allocator, &image, &pooled, &made, &memory, nullptr) == VK_SUCCESS) return VK_SUCCESS;
+    }
+    return vmaCreateImage(allocator, &image, &allocation, &made, &memory, nullptr);
+}
+
+bool NVxx_renderer::make_depth_image(depth_target &depth, VkCommandBuffer into) {
     depth.sixths = render_sixths;
     VmaAllocationCreateInfo allocation{};
     allocation.usage = VMA_MEMORY_USAGE_AUTO;
@@ -90,7 +141,7 @@ bool NVxx_renderer::make_depth_image(depth_target &depth) {
                   VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                   VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     VmaAllocation made{};
-    if (vmaCreateImage(allocator, &image, &allocation, &depth.image, &made, nullptr) != VK_SUCCESS) {
+    if (create_target_image(image, allocation, depth.image, made) != VK_SUCCESS) {
         depth.image = VK_NULL_HANDLE;
         return false;
     }
@@ -105,7 +156,7 @@ bool NVxx_renderer::make_depth_image(depth_target &depth) {
     if (stereo)
         depth.eyes_view = make_view(depth.image, image.format, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
                                     VK_IMAGE_VIEW_TYPE_2D_ARRAY, 2);
-    VkCommandBuffer initialize = begin_command();
+    VkCommandBuffer initialize = into ? into : begin_command();
     image_barrier(initialize, depth.image, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, depth.layout,
                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     const VkClearDepthStencilValue far_depth{1.f, 0};
@@ -113,7 +164,7 @@ bool NVxx_renderer::make_depth_image(depth_target &depth) {
         VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
     vkCmdClearDepthStencilImage(initialize, depth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                 &far_depth, 1, &depth_range);
-    submit_and_wait(initialize);
+    if (!into) submit_and_wait(initialize);
     return true;
 }
 
@@ -206,7 +257,7 @@ bool NVxx_renderer::make_color_image(gpu_surface &surface, u32 width, u32 height
                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (shader_blends()) image.usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
     VmaAllocation ca{};
-    if (vmaCreateImage(allocator, &image, &allocation, &surface.color, &ca, nullptr) != VK_SUCCESS) return false;
+    if (create_target_image(image, allocation, surface.color, ca) != VK_SUCCESS) return false;
     surface.color_allocation = ca;
     surface.color_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     surface.width = width;
@@ -432,9 +483,120 @@ NVxx_renderer::gpu_surface *NVxx_renderer::latest_drawn(u32 offset) {
     return latest;
 }
 
+// A cube map (SET_TEXTURE_FORMAT bit 2) holds six faces one after another in memory, each a target of its own when a
+// game draws them: the target at the texture's offset is the first face only, so a cube map reads its faces' images
+// together (current_cube) or memory. World Championship Snooker 2004's balls read the first face of the room six times
+// (issue 83).
 NVxx_renderer::gpu_surface *NVxx_renderer::sampled_surface(const NVxx::graphics::tex_stage_t &stage) {
+    if (stage.format & (1u << 2)) return nullptr;
     gpu_surface *latest = latest_drawn(stage.offset);
     return latest && NVxx::texture_reads_target((stage.format >> 8) & 0xff, latest->format) ? latest : nullptr;
+}
+
+u32 NVxx_renderer::chain_levels(const NVxx::graphics::tex_stage_t &stage, u32 color,
+                                std::array<gpu_surface *, 13> &levels) {
+    const NVxx::texture_layout layout = NVxx::layout_of(stage);
+    // Signed channels read a copy of the target (sample_copy_view), of its first level only.
+    if (layout.levels < 2 || layout.linear || layout.cube || layout.volume || (stage.filter >> 28)) return 0;
+    gpu_surface *base = sampled_surface(stage);
+    if (!base || !base->color || base->width != layout.width || base->height != layout.height ||
+        surface_sample_view(*base, color) != base->color_sample_view)
+        return 0;
+    const u32 bytes = NVxx::texel_bytes(color);
+    levels[0] = base;
+    u32 count = 1, offset = stage.offset;
+    for (; count < layout.levels && count < levels.size(); ++count) {
+        offset += std::max(layout.width >> (count - 1), 1u) * std::max(layout.height >> (count - 1), 1u) * bytes;
+        // The format word's high half is a swizzled target's log2 size: the levels share the rest.
+        gpu_surface *level = latest_drawn(offset);
+        if (!level || !level->color || (level->format & 0xffff) != (base->format & 0xffff) || level->sixths != base->sixths ||
+            level->width != std::max(layout.width >> count, 1u) || level->height != std::max(layout.height >> count, 1u))
+            break;
+        levels[count] = level;
+    }
+    return count > 1 ? count : 0;
+}
+
+NVxx_renderer::mip_chain *NVxx_renderer::current_mip_chain(const NVxx::graphics::tex_stage_t &stage, u32 color) {
+    const auto found = mip_chains.find(stage.offset);
+    if (found == mip_chains.end()) return nullptr;
+    std::array<gpu_surface *, 13> levels{};
+    const u32 count = chain_levels(stage, color, levels);
+    mip_chain &chain = found->second;
+    if (!count || chain.levels != count || chain.width != levels[0]->width || chain.height != levels[0]->height ||
+        chain.sixths != levels[0]->sixths)
+        return nullptr;
+    for (u32 k = 0; k < count; ++k)
+        if (chain.sources[k] != levels[k]->color || chain.drawn[k] != levels[k]->drawn) return nullptr;
+    return &chain;
+}
+
+void NVxx_renderer::make_mip_chain(VkCommandBuffer command, const NVxx::graphics::tex_stage_t &stage, u32 color) {
+    std::array<gpu_surface *, 13> levels{};
+    const u32 count = chain_levels(stage, color, levels);
+    if (!count) return;
+    gpu_surface &base = *levels[0];
+    mip_chain &chain = mip_chains[stage.offset];
+    const u32 image_w = scaled(base.width, base.sixths), image_h = scaled(base.height, base.sixths);
+    if (chain.image && (chain.levels != count || chain.width != base.width || chain.height != base.height ||
+                        chain.sixths != base.sixths)) {
+        defer_destroy([this, image = chain.image, allocation = chain.allocation, view = chain.view] {
+            vkDestroyImageView(ctx->device, view, nullptr);
+            vmaDestroyImage(allocator, image, static_cast<VmaAllocation>(allocation));
+        });
+        chain = {};
+    }
+    if (!chain.image) {
+        VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        image.imageType = VK_IMAGE_TYPE_2D;
+        image.format = VK_FORMAT_R8G8B8A8_UNORM;
+        image.extent = {image_w, image_h, 1};
+        image.mipLevels = count;
+        image.arrayLayers = eye_layers();
+        image.samples = VK_SAMPLE_COUNT_1_BIT;
+        image.tiling = VK_IMAGE_TILING_OPTIMAL;
+        image.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        VmaAllocationCreateInfo allocation{};
+        allocation.usage = VMA_MEMORY_USAGE_AUTO;
+        VmaAllocation made{};
+        if (vmaCreateImage(allocator, &image, &allocation, &chain.image, &made, nullptr) != VK_SUCCESS) {
+            mip_chains.erase(stage.offset);
+            return;
+        }
+        chain.allocation = made;
+        chain.view = make_view(chain.image, image.format, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                               eye_layers(), count);
+        chain.levels = count;
+        chain.width = base.width;
+        chain.height = base.height;
+        chain.sixths = base.sixths;
+    }
+    image_barrier(command, chain.image, VK_IMAGE_ASPECT_COLOR_BIT, chain.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    for (u32 k = 0; k < count; ++k) {
+        gpu_surface &level = *levels[k];
+        image_barrier(command, level.color, VK_IMAGE_ASPECT_COLOR_BIT, level.color_layout,
+                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        // The level's own image and the chain's level can differ by a pixel at a fractional scale: a blit fits it.
+        VkImageBlit region{};
+        region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, eye_layers()};
+        region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, k, 0, eye_layers()};
+        region.srcOffsets[1] = {static_cast<i32>(scaled(level.width, level.sixths)),
+                                static_cast<i32>(scaled(level.height, level.sixths)), 1};
+        region.dstOffsets[1] = {static_cast<i32>(std::max(image_w >> k, 1u)), static_cast<i32>(std::max(image_h >> k, 1u)), 1};
+        vkCmdBlitImage(command, level.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, chain.image,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_NEAREST);
+        chain.sources[k] = level.color;
+        chain.drawn[k] = level.drawn;
+    }
+    image_barrier(command, chain.image, VK_IMAGE_ASPECT_COLOR_BIT, chain.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
+void NVxx_renderer::destroy_mip_chains() {
+    for (auto &[offset, chain] : mip_chains) {
+        if (chain.view) vkDestroyImageView(ctx->device, chain.view, nullptr);
+        if (chain.image) vmaDestroyImage(allocator, chain.image, static_cast<VmaAllocation>(chain.allocation));
+    }
+    mip_chains.clear();
 }
 
 // Memory holds the pixels drawn there last in the rows that drawing laid them out in: a texture at
@@ -544,44 +706,151 @@ VkImageView NVxx_renderer::zeta_colour_view(depth_target &depth, u32 color) {
     return view;
 }
 
-// A 32-bit target's pixels are A8R8G8B8 words in memory: blue in byte 0, green, red, then alpha.
-VkImageView NVxx_renderer::surface_sample_view(gpu_surface &surface, u32 color) {
+// A 32-bit target's pixels are A8R8G8B8 words in memory: blue in byte 0, green, red, then alpha. The view of a target's
+// image a texture format reads it through: 0 the image as it is, else the view's slot, with mapping its channels.
+static u32 sample_mapping(u32 surface_format, u32 color, VkComponentMapping &mapping) {
     u8 byte_of[4];
-    switch (surface.format & 0xf) {
+    switch (surface_format & 0xf) {
         case 1: case 2: case 3: {
             // A 16-bit target stores no alpha, its image the draw's: R5G6B5 and X1R5G5B5 read 1, A1R5G5B5 the bit the
             // target writes in its place, 0 for X1R5G5B5_Z1R5G5B5 (1) and 1 for X1R5G5B5_O1R5G5B5 (2).
-            const bool zero = (color == 0x02 || color == 0x10) && (surface.format & 0xf) == 1;
-            VkImageView &view = surface.color_order_views[zero ? 2 : 1];
-            if (!view)
-                view = make_swizzled_view(surface.color, VK_FORMAT_R8G8B8A8_UNORM,
-                                          {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B,
-                                           zero ? VK_COMPONENT_SWIZZLE_ZERO : VK_COMPONENT_SWIZZLE_ONE},
-                                          eye_layers());
-            return view;
+            const bool zero = (color == 0x02 || color == 0x10) && (surface_format & 0xf) == 1;
+            mapping = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B,
+                       zero ? VK_COMPONENT_SWIZZLE_ZERO : VK_COMPONENT_SWIZZLE_ONE};
+            return zero ? 2 : 1;
         }
         case 9: case 10: {
             // A B8 or G8B8 target's bytes are its image's blue and green: Y8 over B8 reads (B, B, B, 1).
-            const u32 slot = NVxx::narrow_target_view(color, surface.format, byte_of);
-            if (!slot) return surface.color_sample_view;
-            VkImageView &view = surface.color_order_views[slot];
-            if (!view)
-                view = make_swizzled_view(surface.color, VK_FORMAT_R8G8B8A8_UNORM,
-                                          byte_order_mapping(byte_of, image_channels), eye_layers());
-            return view;
+            const u32 slot = NVxx::narrow_target_view(color, surface_format, byte_of);
+            if (slot) mapping = byte_order_mapping(byte_of, image_channels);
+            return slot;
         }
         default: break;
     }
-    if (NVxx::surface_bytes(surface.format) != 4 || !NVxx::texel_byte_order(color, byte_of)) return surface.color_sample_view;
+    if (NVxx::surface_bytes(surface_format) != 4 || !NVxx::texel_byte_order(color, byte_of)) return 0;
     const u32 order = NVxx::texel_order_index(byte_of);
-    if (order == 0) return surface.color_sample_view;
-    VkImageView &view = surface.color_order_views[order];
-    if (view) return view;
     static constexpr VkComponentSwizzle argb_bytes[4]{VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R,
                                                       VK_COMPONENT_SWIZZLE_A};
-    view = make_swizzled_view(surface.color, VK_FORMAT_R8G8B8A8_UNORM, byte_order_mapping(byte_of, argb_bytes),
-                              eye_layers());
+    if (order) mapping = byte_order_mapping(byte_of, argb_bytes);
+    return order;
+}
+
+VkImageView NVxx_renderer::surface_sample_view(gpu_surface &surface, u32 color) {
+    VkComponentMapping mapping{};
+    const u32 slot = sample_mapping(surface.format, color, mapping);
+    if (!slot) return surface.color_sample_view;
+    VkImageView &view = surface.color_order_views[slot];
+    if (!view) view = make_swizzled_view(surface.color, VK_FORMAT_R8G8B8A8_UNORM, mapping, eye_layers());
     return view;
+}
+
+// The six faces of a cube map read from targets (current_cube): each the target drawn last where the texture's layout
+// puts that face, swizzled as a face is, of the face's size and in a format the texture reads. A cube map of more than
+// one level reads memory.
+bool NVxx_renderer::cube_faces(const NVxx::graphics::tex_stage_t &stage, u32 color, std::array<gpu_surface *, 6> &faces) {
+    const NVxx::texture_layout layout = NVxx::layout_of(stage);
+    if (!layout.cube || layout.levels != 1) return false;
+    for (u32 k = 0; k < 6; ++k) {
+        gpu_surface *face = latest_drawn(stage.offset + static_cast<u32>(k * layout.face_bytes));
+        if (!face || !face->color || face->type != 2 || face->width != layout.width || face->height != layout.height ||
+            !NVxx::texture_reads_target(color, face->format) ||
+            (k && (face->sixths != faces[0]->sixths || (face->format & 0xf) != (faces[0]->format & 0xf))))
+            return false;
+        faces[k] = face;
+    }
+    return true;
+}
+
+NVxx_renderer::cube_image *NVxx_renderer::current_cube(const NVxx::graphics::tex_stage_t &stage, u32 color) {
+    const auto found = cube_images.find(stage.offset);
+    if (found == cube_images.end()) return nullptr;
+    std::array<gpu_surface *, 6> faces{};
+    if (!cube_faces(stage, color, faces)) return nullptr;
+    cube_image &cube = found->second;
+    if (cube.width != faces[0]->width || cube.height != faces[0]->height || cube.sixths != faces[0]->sixths ||
+        cube.format != (faces[0]->format & 0xf))
+        return nullptr;
+    for (u32 k = 0; k < 6; ++k)
+        if (cube.sources[k] != faces[k]->color || cube.drawn[k] != faces[k]->drawn) return nullptr;
+    return &cube;
+}
+
+void NVxx_renderer::make_cube(VkCommandBuffer command, const NVxx::graphics::tex_stage_t &stage, u32 color) {
+    std::array<gpu_surface *, 6> faces{};
+    if (!cube_faces(stage, color, faces)) return;
+    const gpu_surface &first = *faces[0];
+    cube_image &cube = cube_images[stage.offset];
+    const u32 image_w = scaled(first.width, first.sixths), image_h = scaled(first.height, first.sixths);
+    if (cube.image && (cube.width != first.width || cube.height != first.height || cube.sixths != first.sixths ||
+                       cube.format != (first.format & 0xf))) {
+        defer_destroy([this, image = cube.image, allocation = cube.allocation, views = cube.views] {
+            for (VkImageView view : views)
+                if (view) vkDestroyImageView(ctx->device, view, nullptr);
+            vmaDestroyImage(allocator, image, static_cast<VmaAllocation>(allocation));
+        });
+        cube = {};
+    }
+    if (!cube.image) {
+        VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        image.imageType = VK_IMAGE_TYPE_2D;
+        image.format = VK_FORMAT_R8G8B8A8_UNORM;
+        image.extent = {image_w, image_h, 1};
+        image.mipLevels = 1;
+        image.arrayLayers = 6;
+        image.samples = VK_SAMPLE_COUNT_1_BIT;
+        image.tiling = VK_IMAGE_TILING_OPTIMAL;
+        image.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        VmaAllocationCreateInfo allocation{};
+        allocation.usage = VMA_MEMORY_USAGE_AUTO;
+        VmaAllocation made{};
+        if (vmaCreateImage(allocator, &image, &allocation, &cube.image, &made, nullptr) != VK_SUCCESS) {
+            cube_images.erase(stage.offset);
+            return;
+        }
+        cube.allocation = made;
+        cube.width = first.width;
+        cube.height = first.height;
+        cube.sixths = first.sixths;
+        cube.format = first.format & 0xf;
+    }
+    image_barrier(command, cube.image, VK_IMAGE_ASPECT_COLOR_BIT, cube.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    for (u32 k = 0; k < 6; ++k) {
+        gpu_surface &face = *faces[k];
+        const VkImageLayout was = face.color_layout;
+        image_barrier(command, face.color, VK_IMAGE_ASPECT_COLOR_BIT, face.color_layout,
+                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        // A stereo target's first eye: the faces of a reflection are the same for both.
+        VkImageCopy copy{};
+        copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, k, 1};
+        copy.extent = {image_w, image_h, 1};
+        vkCmdCopyImage(command, face.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, cube.image,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        // Another stage of the same draw may read the face as a 2D texture.
+        if (was == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            image_barrier(command, face.color, VK_IMAGE_ASPECT_COLOR_BIT, face.color_layout, was);
+        cube.sources[k] = face.color;
+        cube.drawn[k] = face.drawn;
+    }
+    image_barrier(command, cube.image, VK_IMAGE_ASPECT_COLOR_BIT, cube.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
+// The cube image read through the channels surface_sample_view reads its faces through.
+VkImageView NVxx_renderer::cube_view(cube_image &cube, u32 color) {
+    VkComponentMapping mapping{};
+    const u32 slot = sample_mapping(cube.format, color, mapping);
+    VkImageView &view = cube.views[slot];
+    if (!view) view = make_swizzled_view(cube.image, VK_FORMAT_R8G8B8A8_UNORM, mapping, 6);
+    return view;
+}
+
+void NVxx_renderer::destroy_cube_images() {
+    for (auto &[offset, cube] : cube_images) {
+        for (VkImageView view : cube.views)
+            if (view) vkDestroyImageView(ctx->device, view, nullptr);
+        if (cube.image) vmaDestroyImage(allocator, cube.image, static_cast<VmaAllocation>(cube.allocation));
+    }
+    cube_images.clear();
 }
 
 // A stage reading channels as signed, read by BUMPENVMAP, takes the bytes as two's complement;
@@ -897,6 +1166,11 @@ VkImageView NVxx_renderer::region_copy_view(VkCommandBuffer command, gpu_surface
     const u32 sixths = surface.sixths;
     const u32 x0 = scaled(x, sixths), y0 = scaled(y, sixths);
     const u32 region_w = scaled(x + width, sixths) - x0, region_h = scaled(y + height, sixths) - y0;
+    // The part the surface's image holds: a swizzled texture over a target with a smaller clip reaches past it (draw),
+    // and there the region stays clear.
+    const u32 copy_w = std::min(region_w, scaled(surface.width, sixths) - std::min(x0, scaled(surface.width, sixths)));
+    const u32 copy_h = std::min(region_h, scaled(surface.height, sixths) - std::min(y0, scaled(surface.height, sixths)));
+    if (!copy_w || !copy_h) return VK_NULL_HANDLE;
     if (!found) {
         gpu_surface::region made{x, y, width, height};
         VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -921,11 +1195,21 @@ VkImageView NVxx_renderer::region_copy_view(VkCommandBuffer command, gpu_surface
         const VkImageLayout was = surface.color_layout;
         image_barrier(command, surface.color, VK_IMAGE_ASPECT_COLOR_BIT, surface.color_layout,
                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        const bool made = found->layout == VK_IMAGE_LAYOUT_UNDEFINED;
         image_barrier(command, found->image, VK_IMAGE_ASPECT_COLOR_BIT, found->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        if (made && (copy_w < region_w || copy_h < region_h)) {
+            const VkClearColorValue clear{};
+            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdClearColorImage(command, found->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear, 1, &range);
+            const VkMemoryBarrier cleared{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                          VK_ACCESS_TRANSFER_WRITE_BIT};
+            vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &cleared,
+                                 0, nullptr, 0, nullptr);
+        }
         VkImageCopy copy{};
         copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         copy.srcOffset = {static_cast<i32>(x0), static_cast<i32>(y0), 0};
-        copy.extent = {region_w, region_h, 1};
+        copy.extent = {copy_w, copy_h, 1};
         vkCmdCopyImage(command, surface.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, found->image,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
         image_barrier(command, found->image, VK_IMAGE_ASPECT_COLOR_BIT, found->layout,
@@ -1293,6 +1577,14 @@ void NVxx_renderer::render_scale_now() {
     if (!initialized) return;
     const u32 sixths = std::min(requested_sixths, fit_sixths);
     if (sixths == render_sixths) return;
+    struct census_time {
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ~census_time() {
+            jsm::render_census.scale_change_ns.store(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t0).count()), std::memory_order_relaxed);
+            jsm::render_census.scale_changes.fetch_add(1, std::memory_order_release);
+        }
+    } census;
     finish_render();
     render_sixths = sixths;
     std::vector<gpu_surface> old;
@@ -1330,10 +1622,12 @@ void NVxx_renderer::render_scale_now() {
         old.push_back(was);
     }
     submit_and_wait(command);
+    hold_target_pools();
     for (gpu_surface &was : old) destroy_surface(was);
     // Depth targets keep their depths and stencil too: a game may draw a buffer once and only read it after (Links
     // 2004 draws its shadow map at a hole's start and samples it all through the hole).
     std::vector<std::pair<depth_target, depth_target *>> carried;
+    VkCommandBuffer carry = begin_command();
     for (auto &[key, depth] : depth_targets) {
         if (!depth.image) continue;
         const depth_target was = depth;
@@ -1346,19 +1640,27 @@ void NVxx_renderer::render_scale_now() {
         depth.width = was.width;
         depth.height = was.height;
         depth.written = was.written;
-        if (!make_depth_image(depth)) {
+        if (!make_depth_image(depth, carry)) {
             depth = was;
             continue;
         }
         carried.emplace_back(was, &depth);
     }
-    if (carried.empty()) return;
+    // The clears land before the carries write the same images.
+    VkMemoryBarrier cleared{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    cleared.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    cleared.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    vkCmdPipelineBarrier(carry, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &cleared,
+                         0, nullptr, 0, nullptr);
+    if (carried.empty()) {
+        submit_and_wait(carry);
+        return;
+    }
     VkFormatProperties properties{};
     vkGetPhysicalDeviceFormatProperties(ctx->phys, VK_FORMAT_D32_SFLOAT_S8_UINT, &properties);
     constexpr VkFormatFeatureFlags blit_both = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
     const bool blits = (properties.optimalTilingFeatures & blit_both) == blit_both;
     std::vector<gpu_surface> words;
-    VkCommandBuffer carry = begin_command();
     for (auto &[was, depth] : carried) {
         const VkImageAspectFlags both = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
         const VkOffset3D from{static_cast<i32>(scaled(was.width, was.sixths)), static_cast<i32>(scaled(was.height, was.sixths)), 1};
@@ -1400,6 +1702,7 @@ void NVxx_renderer::render_scale_now() {
         new_words.drawn = was.written;
         colour_as_zeta(carry, *depth, new_words);
     }
+    hold_target_pools();
     submit_and_wait(carry);
     for (auto &[was, depth] : carried) {
         depth_target gone = was;
@@ -1550,6 +1853,8 @@ void NVxx_renderer::forget_images() {
     textures.clear();
     for (auto &[key, surface] : surfaces) destroy_surface(surface);
     surfaces.clear();
+    destroy_mip_chains();
+    destroy_cube_images();
     for (auto &[key, depth] : depth_targets) destroy_depth(depth);
     depth_targets.clear();
     surface_extents.clear();

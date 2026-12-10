@@ -147,6 +147,8 @@ struct core_option_description {
     catalog_id required_capability_id{};
     bool has_legacy_value{false};
     i64 legacy_integer{};
+    // What a settings screen tells the user who moves the option off its default.
+    std::string_view leave_warning{};
 };
 inline i64 core_option_unrecorded_value(const core_option_description &option) {
     return option.has_legacy_value ? option.legacy_integer : option.default_integer;
@@ -375,6 +377,15 @@ struct core_family_description {
 
 inline std::string_view core_family_maker(const core_family_description &family) {
     return family.maker.empty() ? family.label : family.maker;
+}
+
+// The label without its maker's name in front ("Microsoft Xbox" -> "Xbox"): for titles, which keep makers'
+// names out.
+inline std::string_view core_family_short_label(const core_family_description &family) {
+    const std::string_view label = family.label, maker = family.maker;
+    if (!maker.empty() && label.size() > maker.size() + 1 && label.starts_with(maker) && label[maker.size()] == ' ')
+        return label.substr(maker.size() + 1);
+    return label;
 }
 
 struct attachment_compatibility {

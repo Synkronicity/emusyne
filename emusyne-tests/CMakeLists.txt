@@ -113,7 +113,17 @@ set(SOURCE_LIST
 if(APPLE)
     list(REMOVE_ITEM SOURCE_LIST "src/cpu-tests/x86_native_tests.cpp")
 endif()
+# The x86 suites run every x86 CPU: a build without them all (no PC) leaves them out.
+if(NOT _tests_x86_every)
+    list(REMOVE_ITEM SOURCE_LIST "src/cpu-tests/x86_tests.cpp" "src/cpu-tests/x86_486_tests.cpp"
+         "src/cpu-tests/x86_fastmem_tests.cpp" "src/cpu-tests/x86_native_tests.cpp")
+endif()
 add_executable(emusyne-tests ${SOURCE_LIST})
+if(_tests_x86_every)
+    target_compile_definitions(emusyne-tests PRIVATE EMUSYNE_TESTS_X86=1)
+else()
+    target_compile_definitions(emusyne-tests PRIVATE EMUSYNE_TESTS_X86=0)
+endif()
 
 # The native-tier suite has its own runner, apart from the monolithic test binary.
 # macOS runs this suite under EL1 as el1-x86-native-tests (emusyne-headless).
@@ -632,7 +642,8 @@ if(MINGW)
 endif()
 add_executable(usb-tests src/system-tests/usb_tests.cpp)
 target_link_libraries(usb-tests PRIVATE emusyne-lib)
-target_include_directories(usb-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+target_include_directories(usb-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src
+        ${CMAKE_SOURCE_DIR}/emusyne-frontend/src)  # host_usb_steel_battalion.h's report checks
 set_property(TARGET usb-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
 if(BUILD_TESTING)
     add_test(NAME piix4-smbus COMMAND piix4-smbus-tests)
@@ -693,6 +704,7 @@ add_executable(qcow2-tests
     ${CMAKE_SOURCE_DIR}/emusyne-lib/src/helpers/simplebuf.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/qcow2_host.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/raw_disc_source.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/disc_image.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/host_memory.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-gui/vendor/miniz/miniz_tinfl.c)
 target_include_directories(qcow2-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src
@@ -863,4 +875,21 @@ if(BUILD_TESTING)
     set_tests_properties(scheduler-identity PROPERTIES LABELS "scheduler;offline" TIMEOUT 10)
     add_test(NAME scheduler-cancellation COMMAND scheduler-cancellation-tests)
     set_tests_properties(scheduler-cancellation PROPERTIES LABELS "scheduler;offline" TIMEOUT 60)
+endif()
+
+# The GUI's input bindings as the settings keep them (no window, no devices).
+if(BUILD_TESTING AND TARGET emusyne-gui AND NOT ANDROID)
+    set(_gui_dir ${CMAKE_SOURCE_DIR}/emusyne-gui)
+    add_executable(keybinding-ini-tests src/gui-tests/keybinding_ini_tests.cpp
+            ${_gui_dir}/src/keybinding.cpp ${_gui_dir}/src/gamepad_input.cpp
+            ${_gui_dir}/vendor/myimgui/imgui.cpp ${_gui_dir}/vendor/myimgui/imgui_draw.cpp
+            ${_gui_dir}/vendor/myimgui/imgui_tables.cpp ${_gui_dir}/vendor/myimgui/imgui_widgets.cpp)
+    target_include_directories(keybinding-ini-tests PRIVATE ${_gui_dir}/src ${_gui_dir}/vendor/myimgui
+            ${CMAKE_SOURCE_DIR}/emusyne-lib/src "${EMUSYNE_LOCAL_LIBS_DIR}/include")
+    # SDL3 by its bare name, where the GUI and headless builds find it.
+    target_link_directories(keybinding-ini-tests PRIVATE
+            "${EMUSYNE_LOCAL_LIBS_DIR}/lib" "${EMUSYNE_LOCAL_LIBS_DIR}/bin" /opt/homebrew/lib)
+    target_link_libraries(keybinding-ini-tests PRIVATE ${EMUSYNE_SDL3_LIBRARY})
+    add_test(NAME keybinding-ini COMMAND keybinding-ini-tests)
+    set_tests_properties(keybinding-ini PROPERTIES LABELS "gui;offline" TIMEOUT 10)
 endif()

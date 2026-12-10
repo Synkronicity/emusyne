@@ -39,6 +39,15 @@ struct page_set {
         return grew;
     }
 
+    // The pages from..to leave the set; begin and end stay as its bounds, and spans as its ranges, which overlaps
+    // and touches reach only through the pages.
+    void remove(u64 from, u64 to) {
+        if (from >= end || to <= begin || from >= to) return;
+        const u64 last = (std::min(to, end) - 1) >> 12;
+        for (u64 page = std::max(from, begin) >> 12; page <= last; ++page)
+            bits[page >> 6] &= ~(static_cast<u64>(1) << (page & 63));
+    }
+
     [[nodiscard]] bool overlaps(u64 from, u64 to) const {
         if (from >= end || to <= begin || from >= to) return false;
         const u64 last = (std::min(to, end) - 1) >> 12;

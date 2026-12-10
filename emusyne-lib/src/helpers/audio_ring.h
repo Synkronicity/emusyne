@@ -77,7 +77,13 @@ struct audio_output_ring {
 
     struct rate_marker { u32 pos; u32 rate; };
     static constexpr u32 RM_CAP = 64;
-    rate_marker rmark[RM_CAP]{};
+    // A marker packed pos | rate << 32. Atomic so a third thread (the GUI's audio dump) can read markers the
+    // callback has already popped (rate_marker_at); stored only when the rate changes.
+    std::atomic<u64> rmark[RM_CAP]{};
+    static constexpr rate_marker unpack_marker(u64 bits) noexcept
+    {
+        return {static_cast<u32>(bits), static_cast<u32>(bits >> 32)};
+    }
     alignas(64) std::atomic<u32> rm_write{0};
     alignas(64) std::atomic<u32> rm_read{0};
     u32 rm_last_rate{0};
@@ -286,7 +292,9 @@ struct audio_output_ring {
         rm_last_rate = hz;
         u32 w = rm_write.load(std::memory_order_relaxed);
         if (w - rm_read.load(std::memory_order_acquire) >= RM_CAP) return;
-        rmark[w & (RM_CAP - 1)] = {write_pos.load(std::memory_order_relaxed), hz};
+        // Release: a reader that loads this slot and then fences can tell (by rm_write) it was overwritten.
+        const u64 marker = static_cast<u64>(write_pos.load(std::memory_order_relaxed)) | static_cast<u64>(hz) << 32;
+        rmark[w & (RM_CAP - 1)].store(marker, std::memory_order_release);
         rm_write.store(w + 1, std::memory_order_release);
     }
 
@@ -341,7 +349,7 @@ struct audio_output_ring {
     {
         u32 r = rm_read.load(std::memory_order_relaxed);
         if (r == rm_write.load(std::memory_order_acquire)) return false;
-        out = rmark[r & (RM_CAP - 1)];
+        out = unpack_marker(rmark[r & (RM_CAP - 1)].load(std::memory_order_relaxed));
         return true;
     }
     inline void pop_rate_marker() noexcept
@@ -349,6 +357,17 @@ struct audio_output_ring {
         rm_read.store(rm_read.load(std::memory_order_relaxed) + 1, std::memory_order_release);
     }
     inline u32 read_index() const noexcept { return read_pos.load(std::memory_order_relaxed); }
+
+    // ── Observer API (a thread that neither writes nor plays: the GUI's audio dump) ──
+
+    // Marker `index` (below rm_write), without consuming it. False if the writer may have reused its slot: the
+    // callback popped it and RM_CAP newer markers followed.
+    inline bool rate_marker_at(u32 index, rate_marker &out) const noexcept
+    {
+        out = unpack_marker(rmark[index & (RM_CAP - 1)].load(std::memory_order_relaxed));
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return rm_write.load(std::memory_order_relaxed) - index < RM_CAP;
+    }
 
     inline u32 available() const noexcept
     {

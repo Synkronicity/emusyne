@@ -67,6 +67,7 @@ struct NVxx_host_renderer {
 #endif
     std::atomic<bool> full_precision{true};
     std::atomic<u32> render_sixths{NVxx_renderer::scale_one};
+    std::atomic<bool> pool_targets{}; // render scale Auto follows the GPU's load: scale changes are expected
     std::atomic<bool> time_gpu{false};
     std::atomic<u64> vblanks{}, vblanks_behind{};
     bool precise_math{};
@@ -209,6 +210,7 @@ private:
     void settle_shared_memory(NVxx::core &gpu);
     bool settle_first_shared(NVxx::core &gpu, bool overlays);
     bool memory_texture(const NVxx::graphics::tex_stage_t &stage, const NVxx::texture_layout &layout);
+    bool cube_face(const target_key &key, const NVxx::texture_layout &layout);
     std::unordered_set<target_key, target_key_hash> overlay_targets;
     std::unordered_set<NVxx::texture_key, NVxx::texture_key_hash> overlay_textures;
     std::vector<std::pair<u64, u64>> overlay_spans;
@@ -222,6 +224,7 @@ private:
     std::unordered_map<target_key, std::pair<u64, u32>, target_key_hash> overlay_sources;
     static constexpr u32 overlay_source_runs = 32;
     std::vector<NVxx::render_batch::overlay_source> overlays_over(u64 begin, u64 end) const;
+    std::vector<NVxx::render_batch::vertex_overlay> compose_vertex_reads(NVxx::core &gpu);
     static bool clears_whole(const NVxx::graphics::render_command &command, std::pair<u32, u32> size);
     bool cleared_before_use(NVxx::core &gpu, const std::vector<NVxx::graphics::render_command> &commands,
                             const target_key &key, std::pair<u32, u32> size);

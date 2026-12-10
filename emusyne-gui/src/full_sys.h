@@ -313,7 +313,11 @@ public:
     multi_file_set ROMs;
     multi_file_set BIOSes;
     std::string launch_path{};
+    // The running game's settings id: a hash of its port_layout_key (the Xbox disc's title id, else the game
+    // file's name), so moving the library keeps a game's settings. Empty with no game.
     [[nodiscard]] std::string game_settings_id() const;
+    // The id before 12-09 (a hash of the game file's full path), to carry its settings over.
+    [[nodiscard]] std::string legacy_game_settings_id() const;
     [[nodiscard]] std::string xbox_disc() const;
     std::vector<WVIEW> waveform_views;
     std::vector<W2VIEW> waveform2_views;
@@ -366,7 +370,8 @@ public:
 
     struct fsio {
         pio_ref touchscreen{};
-        pio_ref lightgun{};
+        pio_ref lightgun{};       // the light gun the host mouse aims: one of lightguns, or none
+        pio_ref lightguns[4]{};   // by port, as the controllers (port N's gun is player N's)
         pio_ref controller1{};
         pio_ref controller2{};
         pio_ref controller3{};
@@ -485,10 +490,17 @@ public:
     void on_media_inserted(physical_io_device &pio, const char *path, bool is_folder);
     void update_touch(i32 x, i32 y, i32 button_down);
     void update_lightgun(i32 x, i32 y, i32 trigger, i32 start, i32 b);
-    struct {
+    // The port whose light gun the host mouse aims (io.lightgun): 1..4, 0 none, -1 the first gun plugged in.
+    // Kept across refresh_live_hardware.
+    int mouse_gun_port{-1};
+    void set_mouse_gun_port(int port);
+    // The port of a light gun's pio (io.lightguns), 0 if none.
+    int lightgun_port(const physical_io_device *pio) const;
+    // Each port's on-screen gun buttons (its virtual gun window), by port - 1.
+    struct gun_virtual_state {
         u32 trigger{}, reload{}, start{}, b{};
         u32 up{}, down{}, left{}, right{};
-    } gun_virtual{};
+    } gun_virtual[4]{};
     void update_mouse(i32 x, i32 y, i32 button_down, bool valid);
     void blank_display();
 
@@ -604,6 +616,35 @@ public:
     const resource_reference_description *launch_resource_for_media(const physical_io_device &pio) const;
     const resource_reference_description *launch_resource_for_path(std::string_view path) const;
     std::string peripheral_profile_game_id() const;
+    // The game whose port layout this is (AppSettings::get_game_port_layout), set when the layout is applied
+    // (apply_core_options): an Xbox disc's title id ("xbox.title:4d530004"), else the game's media identity
+    // (its file's name, a multi-file image's folder); empty with no game (a BIOS). Never the machine bundle's id.
+    std::string port_layout_key;
+    [[nodiscard]] std::string compute_port_layout_key() const;
+    // The machine's own layout before a saved machine's peripherals were restored: a game with no layout and no
+    // system profile starts from it, not from what the bundle last held.
+    peripheral_profile construction_layout;
+    bool has_construction_layout{};
+    bool from_machine_bundle{}; // started from a saved machine: its ports are the bundle's while no game is in
+    // A device plugged in only because an input (the keyboard, a pad, the mouse) is assigned to its port: it follows
+    // the input (reconcile_follow_plugs unplugs it when nothing is assigned there any more) and a saved layout holds
+    // the port as it was before (empty). By port path.
+    struct follow_plug {
+        std::string type;
+        int port{};
+        bool for_title{}; // the microphone the running title is played with (microphone_notice.h), not an input's
+    };
+    std::map<std::string, follow_plug> auto_plugged;
+    bool capture_layout(peripheral_profile &profile) const;
+    // Notes the ports an input's plug on port `port` filled between two captures.
+    void note_auto_plug(const peripheral_profile &before, const peripheral_profile &after, int port);
+    // A layout that is not one the user chose for this game: its light guns become the port's standard controller,
+    // or nothing where the port may be empty (a gun is only ever the user's choice for a game).
+    void strip_light_guns(peripheral_profile &profile) const;
+    // A user's change between two captures: those ports are the user's now.
+    void note_user_change(const peripheral_profile &before, const peripheral_profile &after);
+    // The layout to save: `captured` with the pads' plugs taken back out.
+    [[nodiscard]] peripheral_profile layout_to_save(const peripheral_profile &captured) const;
 
     // Eject / remove the medium in the given IO device
     // (calls unload_cart / remove_disc / remove_tape as appropriate).

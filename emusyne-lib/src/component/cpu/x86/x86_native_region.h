@@ -22,6 +22,7 @@ struct native_region_layout {
         uint32_t first{}, count{}, raw_cycles{};
         region::flow terminal{};
         std::vector<edge> successors;
+        uint32_t wait_cost{}, wait_mark{}; // a call that closes a wait around it (x86_region.h)
         bool operator==(const block &) const = default;
     };
     std::vector<site> sites;
@@ -83,6 +84,8 @@ bool snapshot_native_region(const Owner &owner, std::vector<Cell> &cells,
         if (cycles != source.raw_cycles) return false;
         block.raw_cycles = cycles;
         block.terminal = data->graph.nodes[source.nodes.back()].insn.kind;
+        block.wait_cost = source.wait_cost;
+        block.wait_mark = source.wait_mark;
         for (const auto &edge : source.successors) {
             if (edge.block != region::no_index &&
                 (edge.block >= data->graph.blocks.size() ||

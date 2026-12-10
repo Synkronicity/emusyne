@@ -19,6 +19,23 @@
 #include "render/vk_context.h"
 #include "vma/vk_mem_alloc.h"
 
+// Small textures' images come out of shared blocks. Without them a driver may give each image a device memory of its
+// own (VMA does once a heap is full), and Vulkan promises a process only 4096 of those (maxMemoryAllocationCount).
+VmaPool NVxx_renderer::texture_pool(const VkImageCreateInfo &image) {
+    VmaAllocationCreateInfo want{};
+    want.usage = VMA_MEMORY_USAGE_AUTO;
+    u32 type = 0;
+    if (vmaFindMemoryTypeIndexForImageInfo(allocator, &image, &want, &type) != VK_SUCCESS) return VK_NULL_HANDLE;
+    if (const auto it = texture_pools.find(type); it != texture_pools.end()) return it->second;
+    VmaPoolCreateInfo info{};
+    info.memoryTypeIndex = type;
+    info.blockSize = pooled_texture_block;
+    VmaPool pool{};
+    if (vmaCreatePool(allocator, &info, &pool) != VK_SUCCESS) pool = VK_NULL_HANDLE;
+    texture_pools[type] = pool;
+    return pool;
+}
+
 NVxx_renderer::gpu_texture NVxx_renderer::make_texture_image(u32 width, u32 height, u32 layers, u32 levels, u32 depth,
                                                              VkFormat format) {
     for (auto it = spare_images.rbegin(); it != spare_images.rend(); ++it)
@@ -45,9 +62,22 @@ NVxx_renderer::gpu_texture NVxx_renderer::make_texture_image(u32 width, u32 heig
     const bool rgba = format == VK_FORMAT_R8G8B8A8_UNORM, words = format == VK_FORMAT_R16_UNORM;
     if (rgba || words) image.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     VmaAllocation ia{};
-    if (vmaCreateImage(allocator, &image, &allocation, &texture.image, &ia,
-                       nullptr) != VK_SUCCESS)
-        return {};
+    const VkDeviceSize bytes = static_cast<VkDeviceSize>(width) * height * std::max(layers, 1u) * (levels > 1 ? 2 : 1) *
+                               (format == VK_FORMAT_R16_UNORM ? 2 : 4);
+    const auto create = [&] {
+        if (VmaPool pool = !volume && bytes <= pooled_texture_most ? texture_pool(image) : VK_NULL_HANDLE) {
+            VmaAllocationCreateInfo in_pool = allocation;
+            in_pool.pool = pool;
+            if (vmaCreateImage(allocator, &image, &in_pool, &texture.image, &ia, nullptr) == VK_SUCCESS) return VK_SUCCESS;
+        }
+        return vmaCreateImage(allocator, &image, &allocation, &texture.image, &ia, nullptr);
+    };
+    VkResult made = create();
+    if (made != VK_SUCCESS && !spare_images.empty()) { // the spares' memory back, then once more
+        destroy_spare_images();
+        made = create();
+    }
+    if (made != VK_SUCCESS) return {};
     texture.allocation = ia;
     texture.width = width;
     texture.height = height;
@@ -654,10 +684,12 @@ void NVxx_renderer::apply_textures(NVxx::render_batch &batch) {
         if (auto found = textures.find(key); found != textures.end()) {
             retire_texture(found->second);
             textures.erase(found);
+            switched_content.erase(key);
         }
     for (auto &image : batch.textures) {
         gpu_texture &texture = textures[image.key];
         retire_texture(texture);
+        if (!switched_content.empty()) switched_content.erase(image.key);
         const auto made = std::find_if(composing.textures.begin(), composing.textures.end(),
                                        [&](const auto &composed) { return composed.first == image.key; });
         if (made != composing.textures.end()) {
@@ -668,6 +700,56 @@ void NVxx_renderer::apply_textures(NVxx::render_batch &batch) {
         texture.source = std::move(image.bytes);
         texture.uncomposed = std::find(composing.unread.begin(), composing.unread.end(), image.key) != composing.unread.end();
     }
+}
+
+const NVxx::graphics::render_command *NVxx_renderer::switch_textures(NVxx::render_batch &batch, size_t &next) {
+    auto &switches = batch.texture_switches;
+    const u32 command = switches[next].command;
+    for (; next < switches.size() && switches[next].command == command; ++next) {
+        auto &image = switches[next].image;
+        const NVxx::texture_content content = switches[next].content;
+        gpu_texture &texture = textures[image.key];
+        // The draws recorded before still sample the old image.
+        const auto [was, added] = switched_content.try_emplace(image.key, content);
+        if (!added && texture.view && !texture.undecodable) keep_version({image.key, was->second}, std::move(texture));
+        else if (texture.image || texture.view) defer_destroy([this, old = texture]() mutable { destroy_texture(old); });
+        texture = {};
+        switched_textures.add(1);
+        was->second = content;
+        if (const auto kept = kept_versions.find({image.key, content}); kept != kept_versions.end()) {
+            texture = std::move(kept->second.texture);
+            kept_version_bytes -= texture_image_bytes(texture);
+            kept_versions.erase(kept);
+            reused_versions.add(1);
+        } else {
+            texture.source = std::move(image.bytes);
+        }
+    }
+    if (kept_version_bytes > version_budget || kept_versions.size() > version_count_budget) {
+        std::vector<std::pair<u64, version_key>> by_use;
+        by_use.reserve(kept_versions.size());
+        for (const auto &[key, version] : kept_versions) by_use.emplace_back(version.used, key);
+        std::sort(by_use.begin(), by_use.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+        for (const auto &[used, key] : by_use) {
+            if (kept_version_bytes <= version_budget / 4 * 3 && kept_versions.size() <= version_count_budget / 4 * 3) break;
+            const auto found = kept_versions.find(key);
+            kept_version_bytes -= texture_image_bytes(found->second.texture);
+            defer_destroy([this, old = found->second.texture]() mutable { destroy_texture(old); });
+            kept_versions.erase(found);
+        }
+    }
+    return next < switches.size() ? batch.commands.data() + switches[next].command : nullptr;
+}
+
+void NVxx_renderer::keep_version(const version_key &version, gpu_texture &&texture) {
+    auto [at, added] = kept_versions.try_emplace(version);
+    if (!added) {
+        kept_version_bytes -= texture_image_bytes(at->second.texture);
+        defer_destroy([this, old = at->second.texture]() mutable { destroy_texture(old); });
+    }
+    kept_version_bytes += texture_image_bytes(texture);
+    at->second.texture = std::move(texture);
+    at->second.used = ++version_serial;
 }
 
 NVxx_renderer::gpu_texture *NVxx_renderer::get_texture(const NVxx::graphics::tex_stage_t &stage,
@@ -726,8 +808,23 @@ NVxx_renderer::gpu_texture *NVxx_renderer::get_texture(const NVxx::graphics::tex
             return &rendered;
         }
     }
+    if (cube_image *cube = sampled && layout.cube ? current_cube(stage, color) : nullptr) {
+        static gpu_texture rendered;
+        rendered = {cube->image, cube_view(*cube, color), nullptr, cube->width, cube->height, 1, cube->layout};
+        state.tex_info[slot][0] = cube->width;
+        state.tex_info[slot][1] = cube->height;
+        return &rendered;
+    }
     if (gpu_surface *surface = sampled ? sampled_surface(stage) : nullptr) {
         static gpu_texture rendered;
+        if (layout.levels > 1)
+            if (const mip_chain *chain = current_mip_chain(stage, color)) {
+                rendered = {chain->image, chain->view, nullptr, surface->width, surface->height, 1, chain->layout};
+                state.tex_info[slot][0] = surface->width;
+                state.tex_info[slot][1] = surface->height;
+                if (stereo) state.tex_info[slot][2] |= stage_eye_layer;
+                return &rendered;
+            }
         rendered = {surface->color, surface_sample_view(*surface, color), nullptr,
                     surface->width, surface->height, 1, surface->color_layout};
         state.tex_info[slot][0] = surface->width;
@@ -807,7 +904,12 @@ NVxx_renderer::gpu_texture *NVxx_renderer::get_texture(const NVxx::graphics::tex
         }
         made = make_texture(width, height, layers, pixels, levels, 0, format);
     }
-    if (!made.view) return fail();
+    if (!made.view) {
+        static bool said = false;
+        if (!said) std::fprintf(stderr, "[nvxx] a texture's image could not be made (its allocation failed): it samples white\n");
+        said = true;
+        return fail();
+    }
     texture = std::move(made);
     return &texture;
 }
@@ -847,7 +949,13 @@ NVxx_renderer::gpu_texture *NVxx_renderer::decode_volume(gpu_texture &texture, c
     return &texture;
 }
 
-VkSampler NVxx_renderer::get_sampler(const NVxx::graphics::tex_stage_t &stage) {
+// FILTER's LOD bias with the render scale's (add_scale_lod_biases), in 1/256 level, the sum kept to FILTER's range.
+VkSampler NVxx_renderer::get_sampler(const NVxx::graphics::tex_stage_t &stage, i32 scale_bias) {
+    return get_sampler_biased(stage, static_cast<u32>(std::clamp(NVxx::lod_bias_of(stage) + scale_bias, -0x1000, 0xfff)) & 0x1fff);
+}
+
+// bias_bits: the LOD bias as FILTER bits 12:0 hold it, FILTER's own (get_sampler) or with the render scale's.
+VkSampler NVxx_renderer::get_sampler_biased(const NVxx::graphics::tex_stage_t &stage, u32 bias_bits) {
     // WRAP (S bits 3:0, T 11:8, R 19:16: 1 repeat, 2 mirror, 3 clamp to edge, 4 border, 5 clamp),
     // FILTER (minify 21:16: nearest, linear, then the four mipmap modes; magnify 27:24; LOD bias
     // 12:0, signed 5.8), CONTROL0's LOD clamps (maximum 17:6, minimum 29:18, 4.8) and, for the
@@ -860,7 +968,7 @@ VkSampler NVxx_renderer::get_sampler(const NVxx::graphics::tex_stage_t &stage) {
                                        : border == 0xff000000u                                             ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
                                                                : VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
     const u64 key = static_cast<u64>(stage.address & 0xf) | static_cast<u64>(stage.address >> 4 & 0xf0) | static_cast<u64>(stage.address >> 8 & 0xf00) |
-                    static_cast<u64>(stage.filter & 0x1fff) << 12 | static_cast<u64>(stage.filter >> 16 & 0x3f) << 25 |
+                    static_cast<u64>(bias_bits) << 12 | static_cast<u64>(stage.filter >> 16 & 0x3f) << 25 |
                     static_cast<u64>(stage.filter >> 24 & 0xf) << 31 | static_cast<u64>(stage.control0 >> 6 & 0xffffff) << 35 |
                     static_cast<u64>(border_color) << 59 | static_cast<u64>(stage.control0 >> 4 & 3) << 62;
     if (auto found = samplers.find(key); found != samplers.end()) return found->second;
@@ -883,10 +991,11 @@ VkSampler NVxx_renderer::get_sampler(const NVxx::graphics::tex_stage_t &stage) {
     info.addressModeW = address(stage.address >> 16 & 0xf);
     // Metal's samplers have an LOD bias on its newest GPUs only: nvxx.frag adds it on the others.
     if (ctx->sampler_lod_bias) {
-        const f32 bias = static_cast<f32>(NVxx::lod_bias_of(stage)) / 256.0f, limit = ctx->props.limits.maxSamplerLodBias;
+        const f32 bias = static_cast<f32>(static_cast<i32>(bias_bits ^ 0x1000) - 0x1000) / 256.0f,
+                  limit = ctx->props.limits.maxSamplerLodBias;
         info.mipLodBias = std::clamp(bias, -limit, limit);
         if (info.mipLodBias != bias)
-            report_unmodelled("NVxx renderer", "texture LOD bias past the device's limit (FILTER bits 12:0)", stage.filter & 0x1fff);
+            report_unmodelled("NVxx renderer", "texture LOD bias past the device's limit (FILTER bits 12:0)", bias_bits);
     }
     info.minLod = mipmapped ? static_cast<f32>(stage.control0 >> 18 & 0xfff) / 256.0f : 0.0f;
     // Without mipmaps the texture's first level, still with a level of detail over 0 for the host to take MIN's

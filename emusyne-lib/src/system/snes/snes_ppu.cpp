@@ -734,7 +734,7 @@ void core::new_scanline(u64 cur_clock)
 void dram_refresh(void *ptr, u64 key, u64 clock, u32 jitter)
 {
     auto *snes = static_cast<SNES::core *>(ptr);
-    snes->scheduler.from_event_adjust_master_clock(40);
+    snes->r5a22.sch.dram_refresh_pending = 1;
 }
 
 struct slice {

@@ -2,6 +2,7 @@
 #include "helpers/report_unmodelled.h"
 #include "device.h"
 #include <algorithm>
+#include <cstdio>
 
 namespace USB::OHCI {
 namespace {
@@ -173,8 +174,20 @@ device *core::find(u8 address) const {
 // A bus-master access host memory refuses: the controller reports an unrecoverable error and
 // stops (USBSUSPEND) until software resets it.
 void core::fault() {
+    std::fprintf(stderr, "[usb-ohci] unrecoverable error: host memory refused a list or buffer access; the controller "
+                         "stops until its driver resets it (and finds every device again)\n");
     interrupt_status |= unrecoverable_error;
     control = (control & ~0xc0u) | 0xc0u;
+}
+
+// A data endpoint's STALL or a device that does not answer: a driver retries a few times, then resets the device or
+// the hub it is behind, and a game sees the device removed. The first few since the controller's reset are said.
+void core::say_failure(u8 function, u8 endpoint, u32 code, bool isochronous) {
+    if (failures_said >= 16) return;
+    ++failures_said;
+    std::fprintf(stderr, "[usb-ohci] device %u endpoint %u: %s %s at frame %u%s\n", function, endpoint,
+                 isochronous ? "an isochronous packet" : "a transfer", code == stall ? "stalled" : "got no answer",
+                 frame_number, failures_said == 16 ? " (no more said)" : "");
 }
 
 void core::write_done_queue(const memory &m) {
@@ -332,6 +345,7 @@ core::outcome core::service_td(const memory &m, u32 ed_address, u32 (&ed)[4]) {
         return outcome::nak;
     }
     const bool error = code != no_error;
+    if (error && endpoint && (code == stall || code == device_not_responding)) say_failure(function, endpoint, code, false);
     td[0] = (td[0] & ~((15u << 28) | (3u << 26) | (3u << 24))) | (code << 28) | toggle_bits;
     td[1] = done == length ? 0 : at(done);
     const u32 next = td[2] & ~15u;
@@ -347,10 +361,12 @@ core::outcome core::service_td(const memory &m, u32 ed_address, u32 (&ed)[4]) {
 }
 // An isochronous TD (32 bytes): StartingFrame and FrameCount (packets - 1) in its first dword, the buffer's first
 // page (BP0) and its last byte (BE), and eight 16-bit offsets, one a packet, which become the packets' status words
-// (PSW: condition code and, IN, the size received) as the packets go. A packet's address is its offset's low 12
-// bits in BP0's page or, with offset bit 12, in BE's; it runs to the byte before the next packet's offset, the last
-// to BE. Each frame the TD at the ED's head moves the packet for this frame, frame - StartingFrame; a TD whose
-// frames are past retires with DataOverrun, one whose first frame has not come waits. The last packet retires it.
+// (PSW: condition code and, IN, the size received) as the packets go. Offsets are 13 bits: the low 12 a byte in
+// BP0's page or, with bit 12, in BE's, so a buffer spans two pages that need not be adjacent. A packet runs from its
+// offset to the byte before the next packet's, the last to BE; one that crosses from BP0's page into BE's goes on
+// at the start of BE's page (the 4K crossing). Each frame the TD at the ED's head moves the packet for this frame,
+// frame - StartingFrame; a TD whose frames are past retires with DataOverrun, one whose first frame has not come
+// waits. The last packet retires it.
 bool core::service_isochronous_td(const memory &m, u32 ed_address, u32 (&ed)[4]) {
     const u32 td_address = ed[2] & ~31u;
     u32 td[8];
@@ -366,14 +382,29 @@ bool core::service_isochronous_td(const memory &m, u32 ed_address, u32 (&ed)[4])
         const u32 shift = 16 * (n & 1);
         td[4 + n / 2] = (td[4 + n / 2] & ~(0xffffu << shift)) | ((code << 12 | (size & 0x7ff)) << shift);
     };
-    const auto address_of = [&](u16 o) { return ((o & 0x1000) ? (td[3] & ~0xfffu) : (td[1] & ~0xfffu)) | (o & 0xfff); };
+    // The buffer's bytes as offsets: BP0's page from 0, BE's from 1000h (BE in BP0's page: all below 1000h).
+    const u32 first_page = td[1] & ~0xfffu, last_page = td[3] & ~0xfffu;
+    const u32 buffer_end = (td[3] & 0xfff) | (last_page != first_page ? 0x1000u : 0u);
+    // `size` bytes from offset `at`, split where the buffer crosses into BE's page.
+    const auto move = [&](u32 at, u8 *bytes, u32 size, bool to_memory) {
+        while (size) {
+            const u32 piece = at < 0x1000 ? std::min(size, 0x1000 - at) : size;
+            const u32 address = (at < 0x1000 ? first_page : last_page) | (at & 0xfff);
+            if (!(to_memory ? m.write(m.context, address, bytes, piece) : m.read(m.context, address, bytes, piece)))
+                return false;
+            at += piece;
+            bytes += piece;
+            size -= piece;
+        }
+        return true;
+    };
     u32 code = no_error;
     const u32 packet = static_cast<u32>(relative);
     if (packet >= frames) {
         code = data_overrun;
     } else {
-        const u32 start = address_of(offset(packet));
-        const u32 end = packet + 1 < frames ? address_of(offset(packet + 1)) : td[3] + 1;
+        const u32 start = offset(packet) & 0x1fffu;
+        const u32 end = packet + 1 < frames ? offset(packet + 1) & 0x1fffu : buffer_end + 1;
         u32 size = end > start ? std::min(end - start, packet_limit) : 0;
         std::array<u8, 1023> data{};
         device *target = find(function);
@@ -383,13 +414,14 @@ bool core::service_isochronous_td(const memory &m, u32 ed_address, u32 (&ed)[4])
         } else if (in) {
             const auto answer = target->transaction(token::in, endpoint, std::span<u8>(data.data(), size), count);
             if (answer == handshake::stall) status = stall;
-            else if (count && !m.write(m.context, start, data.data(), count)) { fault(); return false; }
+            else if (count && !move(start, data.data(), count, true)) { fault(); return false; }
             if (status == no_error && count < size) status = data_underrun;
         } else {
-            if (size && !m.read(m.context, start, data.data(), size)) { fault(); return false; }
+            if (size && !move(start, data.data(), size, false)) { fault(); return false; }
             const auto answer = target->transaction(token::out, endpoint, std::span<u8>(data.data(), size), count);
             if (answer == handshake::stall) status = stall;
         }
+        if (status == stall || status == device_not_responding) say_failure(function, endpoint, status, true);
         set_status(packet, status, in ? count : 0);
         if (packet + 1 < frames) {
             if (!m.write(m.context, td_address + 16, &td[4], 16)) { fault(); return false; }

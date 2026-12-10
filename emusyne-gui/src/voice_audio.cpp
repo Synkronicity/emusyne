@@ -450,6 +450,13 @@ struct voice_audio::impl {
 voice_audio::voice_audio() : p(std::make_unique<impl>()) {}
 voice_audio::~voice_audio() = default;
 
+// Closes a voice device's microphone, saying why in the log (a capture that keeps closing and opening drops audio).
+static void close_mic(std::unique_ptr<capture> &mic, const std::string &label, const char *why) {
+    if (!mic) return;
+    std::printf("\nVoice audio: %s's microphone closed: %s", label.c_str(), why);
+    close(mic);
+}
+
 void voice_audio::update(AppSettings &settings, std::span<physical_io_device *const> voices, bool push_to_talk_held) {
     impl &d = *p;
     const steady::time_point now = steady::now();
@@ -461,7 +468,7 @@ void voice_audio::update(AppSettings &settings, std::span<physical_io_device *co
     std::erase_if(d.links, [&](voice_link &l) {
         const bool keep = std::find(voices.begin(), voices.end(), l.pio) != voices.end() && live(l.pio);
         if (!keep) {
-            close(l.mic);
+            close_mic(l.mic, l.label, "the voice device is unplugged or off");
             close(l.ear);
         }
         return !keep;
@@ -492,7 +499,7 @@ void voice_audio::update(AppSettings &settings, std::span<physical_io_device *co
         // Another choice: the host device opens again for it. Another voice rate (the game chose one) only
         // retunes the resamplers, in their callbacks.
         if (label != l.label || input != l.input_choice) {
-            close(l.mic);
+            close_mic(l.mic, l.label, "another input chosen");
             l.mic_retry = {};
         }
         if (label != l.label || output != l.output_choice) {
@@ -506,7 +513,7 @@ void voice_audio::update(AppSettings &settings, std::span<physical_io_device *co
         if (writes != l.writes_seen) { l.writes_seen = writes; l.written_at = now; }
         const bool mic_used = l.read_at != steady::time_point{} && now - l.read_at < in_use_for;
         const bool ear_used = pio->voice.headset && l.written_at != steady::time_point{} && now - l.written_at < in_use_for;
-        if (!mic_used) close(l.mic);
+        if (!mic_used) close_mic(l.mic, label, "the game read no microphone audio for 2 s");
         if (!ear_used) close(l.ear);
         if (l.mic) l.mic->voice_rate.store(rate, std::memory_order_relaxed);
         if (l.ear) l.ear->voice_rate.store(rate, std::memory_order_relaxed);
@@ -517,11 +524,11 @@ void voice_audio::update(AppSettings &settings, std::span<physical_io_device *co
         // A device that went away (unplugged) closes, to open again after a while, the system default standing
         // in for one asked for by name; a stand-in gives way as soon as the one asked for is back.
         if (l.mic && l.mic->lost.load()) {
-            close(l.mic);
+            close_mic(l.mic, label, "the host device stopped (lost)");
             l.mic_retry = now + retry_after;
             d.listed = false;
         } else if (l.mic && d.wanted_back(*l.mic)) {
-            close(l.mic);
+            close_mic(l.mic, label, "the input asked for by name is back");
         }
         if (l.ear && l.ear->lost.load()) {
             close(l.ear);
@@ -531,15 +538,19 @@ void voice_audio::update(AppSettings &settings, std::span<physical_io_device *co
         // A system default the system replaced with a device at another rate (a Bluetooth headset's 16 or 24 kHz
         // for a built-in 48 kHz) opens again at that rate: miniaudio would convert to the old one, and only the
         // resampler should.
-        if (l.mic && l.mic->rerouted.load() && l.mic->device.capture.internalSampleRate != l.mic->device_rate)
-            close(l.mic);
+        if (l.mic && l.mic->rerouted.load() && l.mic->device.capture.internalSampleRate != l.mic->device_rate) {
+            char why[96];
+            std::snprintf(why, sizeof why, "the system rerouted it to a device at %u Hz (opened at %u Hz)",
+                          l.mic->device.capture.internalSampleRate, l.mic->device_rate);
+            close_mic(l.mic, label, why);
+        }
         if (l.ear && l.ear->rerouted.exchange(false) &&
             l.ear->device.playback.internalSampleRate != l.ear->device_rate)
             close(l.ear);
 
         // The microphone off: no input open, nothing pushed.
         if (!enabled) {
-            close(l.mic);
+            close_mic(l.mic, label, "the microphone is off in Settings");
         } else if (mic_used && !l.mic && now >= l.mic_retry) {
             l.mic = d.open_capture(settings, input, rate, pio->voice.mic, &d.gate);
             if (l.mic)

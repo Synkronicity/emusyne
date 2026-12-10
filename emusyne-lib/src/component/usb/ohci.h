@@ -39,6 +39,8 @@ struct core {
     const char *unsourced_descriptors{};
     // Frames before the done queue's interrupt; 7 when no retired TD asks for one.
     u8 done_delay{7};
+    // Failed data transfers said in the log since the reset (a few: drivers retry, then take the device for removed).
+    u8 failures_said{};
     u32 frame_left{};
     u64 next_frame{}, frame_ticks{};
 
@@ -66,5 +68,6 @@ private:
     void write_done_queue(const memory &m);
     void port_write(port &p, u32 value);
     void fault();
+    void say_failure(u8 function, u8 endpoint, u32 code, bool isochronous);
 };
 }

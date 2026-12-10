@@ -26,14 +26,14 @@ void core::advance_gpu(u64 now) {
     }
     gpu.ptimer.advance(now, gpu.timer_clock_hz(), timing_hz);
     // Masking does not stop the vblank latch.
-    if (!gpu_vblank_at) gpu_vblank_at = timing_hz / 60;
+    if (!gpu_vblank_at) gpu_vblank_at = frame_cycles;
     const bool sealed = dynamic.enabled && gpu.renderer_displays();
     bool vblanked = false;
     while (gpu_vblank_at <= now) {
         if (gpu.title_paces_flips) keep_title_flip_interval();
         gpu.vblank(!sealed);
         vblanked = true;
-        gpu_vblank_at += timing_hz / 60;
+        gpu_vblank_at += frame_cycles;
     }
     if (vblanked && pull_job.on) pull_job_judge();
     if (gpu_pull_due && gpu_pull_due <= now) { // TEMP
@@ -84,7 +84,7 @@ void core::advance_gpu(u64 now) {
 
 u64 core::gpu_deadline() const {
     const u64 ptimer = gpu.ptimer.deadline(gpu.timer_clock_hz(), timing_hz);
-    u64 due = std::min(ptimer, gpu_vblank_at ? gpu_vblank_at : timing_hz / 60);
+    u64 due = std::min(ptimer, gpu_vblank_at ? gpu_vblank_at : frame_cycles);
     if (gpu_pull_due) due = std::min(due, gpu_pull_due); // TEMP
     if (gpu_present_at) due = std::min(due, gpu_present_at);
     // A job the CPU's access stopped goes back at once. Left to the next device event, a CPU spinning on a fence in
