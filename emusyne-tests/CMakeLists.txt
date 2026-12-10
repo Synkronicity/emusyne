@@ -645,6 +645,7 @@ add_executable(qcow2-tests
     ${CMAKE_SOURCE_DIR}/emusyne-lib/src/helpers/simplebuf.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/qcow2_host.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/raw_disc_source.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/disc_image.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/host_memory.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-gui/vendor/miniz/miniz_tinfl.c)
 target_include_directories(qcow2-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src

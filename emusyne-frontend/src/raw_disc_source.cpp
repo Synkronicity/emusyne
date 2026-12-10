@@ -197,6 +197,7 @@ private:
 
 constexpr u64 chunk = static_cast<u64>(8) << 20;
 constexpr u64 block = static_cast<u64>(64) << 10;
+constexpr u64 copy_check_every = static_cast<u64>(16) << 20;
 constexpr u64 none = ~static_cast<u64>(0);
 constexpr auto watch_every = std::chrono::seconds(1);
 enum : u8 { in_file = 0, in_memory = 1, empty = 2 };
@@ -529,7 +530,7 @@ struct qcow2_disk {
     std::thread pusher;
     u8 *copy{};
     std::vector<u8> state;
-    u64 copy_held{}, copy_limit{};
+    u64 copy_held{}, copy_limit{}, copy_since_check{};
     u64 loading_first{}, loading_end{}; // blocks
     bool loading_crossed{};
     bool copy_stop{};
@@ -720,7 +721,16 @@ struct qcow2_disk {
     }
     bool take_copy(u64 b) {
         const u64 n = block_bytes(b);
-        if (copy_held + n > copy_limit || !commit(copy + b * block, n)) return false;
+        if (copy_held + n > copy_limit) return false;
+        copy_since_check += n;
+        if (copy_since_check >= copy_check_every) {
+            copy_since_check = 0;
+            if (spare_memory() < host_memory_margin()) {
+                copy_limit = copy_held;
+                return false;
+            }
+        }
+        if (!commit(copy + b * block, n)) return false;
         copy_held += n;
         resident.fetch_add(n, std::memory_order_relaxed);
         return true;
