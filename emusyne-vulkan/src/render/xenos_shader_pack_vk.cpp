@@ -425,7 +425,11 @@ VkPipeline xenos_renderer::pack_take(u64 key) {
     if (p.pending.erase(key)) return VK_NULL_HANDLE; // not begun: the draw builds it
     if (p.building.count(key)) {
         const auto start = clock_type::now();
-        p.changed.wait(held, [&] { return !p.building.count(key); });
+        // Said every 5 s the draw waits (a compile thread stuck would stop the machine: once, a GUI run's
+        // first after a build stood still ~11 minutes at a level load, not seen again).
+        for (u32 seconds = 5; !p.changed.wait_for(held, std::chrono::seconds(5), [&] { return !p.building.count(key); }); seconds += 5)
+            std::fprintf(stderr, "[xenos] a draw has waited %u s for pipeline %016llx, which a compile thread is building (%zu building, %zu queued)\n",
+                         seconds, static_cast<unsigned long long>(key), p.building.size(), p.pending.size());
         ++pack_waits;
         pack_wait_ns += nanoseconds(clock_type::now() - start);
     }
