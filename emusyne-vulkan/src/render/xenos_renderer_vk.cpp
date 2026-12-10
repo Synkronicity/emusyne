@@ -3407,6 +3407,22 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 decode_surface(bytes.data() + std::min(from, bytes.size()), bytes.size() > from ? bytes.size() - from : 0, pitch, width,
                                height, static_cast<u8 *>(staging.mapped) + size_t{face} * width * height * texel_bytes);
             }
+            // XBOX360_TEXTURE_DUMP=address[,address...] (a debugging aid): that texture's decoded base
+            // (its faces or slices stacked), its host texels as they are, written to
+            // texture_<address>_<width>x<rows>_<bytes a texel>.raw in the current folder; `cubes`
+            // among them: every cube map, each time it is decoded.
+            if (static const char *dump = std::getenv("XBOX360_TEXTURE_DUMP"); dump) {
+                char name[96];
+                std::snprintf(name, sizeof name, "%08x", f[1] & ~0xfffu);
+                if (std::strstr(dump, name) || (cube && std::strstr(dump, "cubes"))) {
+                    std::snprintf(name, sizeof name, "texture_%08x_%ux%u_%zu.raw", f[1] & ~0xfffu, width, rows, texel_bytes);
+                    if (FILE *file = std::fopen(name, "wb")) {
+                        std::fwrite(staging.mapped, 1, size_t{width} * rows * texel_bytes, file);
+                        std::fclose(file);
+                        std::fprintf(stderr, "[xenos renderer] XBOX360_TEXTURE_DUMP: %s\n", name);
+                    }
+                }
+            }
             // Its mip levels (stored on their own: xenos_texture.h mip_levels), each after the last in the
             // staging buffer, from the mip bytes the CP copied.
             for (u32 level = 0; level < mip_count; ++level) {
