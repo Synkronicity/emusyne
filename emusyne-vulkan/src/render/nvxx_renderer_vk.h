@@ -237,6 +237,10 @@ private:
     std::unordered_map<u32, VmaPool> target_pools;
     bool pool_targets{};
     VmaPool target_pool(const VkImageCreateInfo &image);
+    // Textures' images up to pooled_texture_most bytes, by memory type (make_texture_image).
+    std::unordered_map<u32, VmaPool> texture_pools;
+    static constexpr VkDeviceSize pooled_texture_most = VkDeviceSize{4} << 20, pooled_texture_block = VkDeviceSize{32} << 20;
+    VmaPool texture_pool(const VkImageCreateInfo &image);
     // The pools keep the blocks they hold now, so the next scale change finds them (returns their bytes).
     u64 hold_target_pools();
     VkResult create_target_image(const VkImageCreateInfo &image, const VmaAllocationCreateInfo &allocation, VkImage &made,
