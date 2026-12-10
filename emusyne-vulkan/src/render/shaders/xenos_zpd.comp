@@ -1,0 +1,88 @@
+#version 450
+// Occlusion query blocks written by the GPU, as the Xenos's EVENT_WRITE_ZPD writes them: the batch's
+// counted draws (their host occlusion queries) and its query blocks in the order the CP gave them,
+// one invocation walking them, the running Z pass count kept here across batches, each block's
+// eight words written into guest RAM in the GPU's own order (xenos_renderer_vk.cpp,
+// write_counts_on_gpu). The CPU path (settle_samples) does the same at retirement.
+//
+// A step: (kind, a, endian, extra).
+//   kind 0: a draw's samples, query a's result, added.
+//   kind 1: extra samples (a) added: a draw past the batch's pool, counted as visible.
+//   kind 2: a query block at byte a (in the bound window), its extra samples added first.
+// After any addition by kind 1 or 2: a count whose word, as the CPU reads it, would be Direct3D's
+// "not yet written" marker (0xFFFFFEED) goes one higher.
+layout(local_size_x = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Steps { uvec4 steps[]; } plan;
+// The counted draws' results, then (from pc.counts_at) each block's count as written (XBOX360_ZPD_VERIFY).
+layout(std430, set = 0, binding = 1) buffer Results { uvec2 samples[]; } results;
+layout(std430, set = 0, binding = 2) buffer Running { uvec2 count; } running;
+layout(std430, set = 0, binding = 3) buffer Ram { uint words[]; } ram;
+layout(std430, set = 0, binding = 3) buffer Ram4 { uvec4 quads[]; } ram4;
+
+layout(push_constant) uniform Push {
+    uint steps;     // how many
+    uint window;    // the window's first byte in guest RAM (the binding's offset)
+    uint words;     // the window's length in words
+    uint counts_at; // where in Results the blocks' counts go
+} pc;
+
+uvec2 add64(uvec2 a, uint lo, uint hi) {
+    uint carry;
+    const uint sum = uaddCarry(a.x, lo, carry);
+    return uvec2(sum, a.y + hi + carry);
+}
+
+uint byteswap32(uint v) {
+    return (v >> 24) | ((v >> 8) & 0xff00u) | ((v << 8) & 0xff0000u) | (v << 24);
+}
+
+// The GPU's endian swap of a word (the CP's gpu_swap; settle_samples's swapped).
+uint swapped(uint v, uint mode) {
+    switch (mode & 3u) {
+        case 1u: return ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
+        case 2u: return byteswap32(v);
+        case 3u: return (v << 16) | (v >> 16);
+        default: return v;
+    }
+}
+
+void main() {
+    uvec2 count = running.count;
+    uint written = 0u;
+    for (uint i = 0u; i < pc.steps; ++i) {
+        const uvec4 s = plan.steps[i];
+        if (s.x == 0u) {
+            count = add64(count, results.samples[s.y].x, results.samples[s.y].y);
+            continue;
+        }
+        count = add64(count, s.x == 1u ? s.y : s.w, 0u);
+        if (byteswap32(swapped(count.x, s.z)) == 0xfffffeedu) count = add64(count, 1u, 0u);
+        if (s.x != 2u) continue;
+        results.samples[pc.counts_at + written++] = count;
+        const uint w = (s.y - pc.window) >> 2;
+        if (s.y < pc.window || w + 8u > pc.words) continue;
+        // Total and Z pass the count (the A words); B, Z fail and stencil fail 0. As the GPU's one
+        // burst: aligned, two 16-byte stores, the words no reader waits on first, then the pass
+        // counts with word 7 (Dishonored waits on words 4 and 7); else word by word, the pass
+        // counts and word 7 last (as write_count_block).
+        const uint v = swapped(count.x, s.z);
+        if ((w & 3u) == 0u) {
+            ram4.quads[w >> 2] = uvec4(v, 0u, 0u, 0u);
+            memoryBarrierBuffer();
+            ram4.quads[(w >> 2) + 1u] = uvec4(v, 0u, 0u, 0u);
+            continue;
+        }
+        ram.words[w + 0u] = v;
+        ram.words[w + 1u] = 0u;
+        ram.words[w + 2u] = 0u;
+        ram.words[w + 3u] = 0u;
+        ram.words[w + 6u] = 0u;
+        memoryBarrierBuffer();
+        ram.words[w + 4u] = v;
+        ram.words[w + 5u] = 0u;
+        memoryBarrierBuffer();
+        ram.words[w + 7u] = 0u;
+    }
+    running.count = count;
+}

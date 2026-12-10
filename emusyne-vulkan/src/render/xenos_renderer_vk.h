@@ -314,6 +314,23 @@ private:
     VkDescriptorSetLayout resolve_set_layout{}, untile_set_layout{};
     VkPipelineLayout resolve_layout{}, untile_layout{};
     VkPipeline resolve_pipeline{}, untile_pipeline{};
+    // Occlusion query blocks written by the GPU (shaders/xenos_zpd.comp, at a batch's end): guest
+    // RAM imported as a buffer (VK_EXT_external_memory_host), the running Z pass count kept in a
+    // buffer of its own. Without the import (or with XBOX360_ZPD_ON_CPU=1), settle_samples writes
+    // them at retirement.
+    VkDescriptorSetLayout zpd_set_layout{};
+    VkPipelineLayout zpd_layout{};
+    VkPipeline zpd_pipeline{};
+    struct imported_ram {
+        VkBuffer buffer{};
+        VkDeviceMemory memory{};
+        const u8 *base{};
+        u64 size{};
+        bool failed{};
+    } ram_import;
+    bool import_ram();
+    void release_ram_import();
+    bool counts_on_gpu{};
     // Memory exports (render_command::kind::memory_export): the vertex shader translated into the
     // export skeleton (shaders/xenos_export.comp) by its hash; its set: the vertex words, constants,
     // indices, the destination's copy.
@@ -421,15 +438,26 @@ private:
         u32 samples_capacity{};
         struct zpd_step {
             bool write{}; // a query block written (else a draw's samples added)
-            u32 query{}, at{}, endian{}, extra{};
+            u32 query{}, at{}, endian{}, extra{}, frame{};
         };
         std::vector<zpd_step> zpd;
+        // Its blocks written by the GPU at the batch's end (draw's count pass): nothing left for
+        // settle_samples but, with XBOX360_ZPD_VERIFY=1, the CPU's sums compared with the GPU's
+        // (zpd_results: the draws' results, then from zpd_queries each block's count).
+        bool zpd_on_gpu{};
+        buffer zpd_results{};
+        u32 zpd_queries{};
     };
     // A batch's occlusion queries into the running count, and its query blocks written with it, in
     // the order the CP gave them, as the GPU's counter and its EVENT_WRITE_ZPD (at retirement).
     void settle_samples(in_flight &slot);
     // The samples counted in every batch so far (the GPU's running Z pass count).
     u64 zpass_count{};
+    // The GPU's (counts_on_gpu): the running count, eight bytes. XBOX360_ZPD_VERIFY=1: the CPU's
+    // own sums alongside (zpass_count), each block's compared.
+    buffer zpd_running;
+    bool zpd_verify{};
+    u64 zpd_checked{}, zpd_mismatched{};
     template <typename F>
     void dump_targets(VkCommandBuffer cb, in_flight &slot, u32 draw, target *colour, target *zt, F &&end_pass);
     void write_dumps(in_flight &slot);

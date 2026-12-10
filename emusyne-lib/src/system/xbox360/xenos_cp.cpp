@@ -1002,7 +1002,9 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 }
                 if (counted) {
                     // Total and Z pass the samples the renderer counted (none fail, the stencil's
-                    // nor Z's: not counted), written at the draws' retirement (render_command::zpd_at).
+                    // nor Z's: not counted), written by the host GPU after the draws before it, as
+                    // the Xenos writes them (the renderer's count pass, guest RAM imported), else at
+                    // the draws' retirement (render_command::zpd_at).
                     u32 at = 0;
                     if (!physical(block, at, why, why_size)) return false;
                     render_command z;
@@ -1010,6 +1012,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                     z.zpd_at = at;
                     z.zpd_endian = block & 3;
                     z.zpd_extra = zpd_missed ? SAMPLES : 0;
+                    z.zpd_frame = static_cast<u32>(frame.load(std::memory_order_relaxed));
                     commands.push_back(std::move(z));
                     zpd_open = zpd_unhanded = jobs_unsettled = true;
                     zpd_missed = false;

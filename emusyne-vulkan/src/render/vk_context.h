@@ -72,6 +72,10 @@ struct vk_context {
     // device of the same GPU and driver, its device and driver UUIDs, through a handle for their
     // memory: a file descriptor, an NT handle.
     bool external_memory_fd{};
+    // VK_EXT_external_memory_host: a host allocation (a guest's RAM) imported as device memory, its
+    // pointer and size multiples of host_pointer_alignment.
+    bool external_memory_host{};
+    VkDeviceSize host_pointer_alignment{};
     std::array<u8, 32> device_uuid{};
     PFN_vkCmdBeginRenderingKHR CmdBeginRendering{};
     PFN_vkCmdEndRenderingKHR CmdEndRendering{};

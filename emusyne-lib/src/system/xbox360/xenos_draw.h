@@ -168,8 +168,9 @@ struct render_command {
     bool count{};
     // A query write (kind::zpd): its block's RAM offset, the GPU's endian swap for it (the block
     // address's low bits), and samples added to the running count before it, for draws since the
-    // last write that the renderer did not count (every query they are in ends visible).
-    u32 zpd_at{}, zpd_endian{}, zpd_extra{};
+    // last write that the renderer did not count (every query they are in ends visible); the
+    // frame the CP met it in (XBOX360_ZPD_COUNTS's lines).
+    u32 zpd_at{}, zpd_endian{}, zpd_extra{}, zpd_frame{};
 };
 
 // A resolve handed to the renderer and not waited for (real time): the bytes its store will write,

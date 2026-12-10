@@ -354,6 +354,18 @@ bool vk_context::create_logical_device() {
         std::memcpy(device_uuid.data() + 16, ids.driverUUID, 16);
     }
 
+    if (device_ext_available(phys, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
+        exts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+        if (!external_memory_fd && device_ext_available(phys, VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME))
+            exts.push_back(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME);
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        properties.pNext = &hp;
+        vkGetPhysicalDeviceProperties2(phys, &properties);
+        host_pointer_alignment = hp.minImportedHostPointerAlignment;
+        external_memory_host = host_pointer_alignment != 0;
+    }
+
     if (device_ext_available(phys, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME)) {
         VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT fsi = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT};
         VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2}; f2.pNext = &fsi;

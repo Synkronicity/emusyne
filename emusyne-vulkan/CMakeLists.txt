@@ -284,6 +284,14 @@ add_custom_command(OUTPUT "${_out}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_vertex_fetch.glsl"
         COMMENT "glslc xenos_export.comp (skeleton) -> SPIR-V" VERBATIM)
 list(APPEND DC_SHADER_OUTS "${_out}")
+# Occlusion query blocks written by the GPU (EVENT_WRITE_ZPD's, at a batch's end).
+set(_out "${DC_SHADER_GEN_DIR}/xenos_zpd.comp.spv.inc")
+add_custom_command(OUTPUT "${_out}"
+        COMMAND ${GLSLC_EXECUTABLE} -O --target-env=vulkan1.2 -mfmt=num
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_zpd.comp" -o "${_out}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_zpd.comp"
+        COMMENT "glslc xenos_zpd.comp -> SPIR-V" VERBATIM)
+list(APPEND DC_SHADER_OUTS "${_out}")
 # The pixel skeleton for shaders that export their depth (gl_FragDepth).
 set(_out "${DC_SHADER_GEN_DIR}/xenos_depth.frag.spv.inc")
 add_custom_command(OUTPUT "${_out}"

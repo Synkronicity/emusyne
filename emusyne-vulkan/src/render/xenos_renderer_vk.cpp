@@ -43,6 +43,9 @@ const u32 xenos_resolve_spv[] = {
 const u32 xenos_export_spv[] = {
 #include "xenos_export.comp.spv.inc"
 };
+const u32 xenos_zpd_spv[] = {
+#include "xenos_zpd.comp.spv.inc"
+};
 const u32 xenos_untile_spv[] = {
 #include "xenos_untile.comp.spv.inc"
 };
@@ -116,6 +119,10 @@ constexpr u32 COPY_SETS = 4 * MAX_COMMANDS;
 struct depth_sample_push {
     u32 rect_x, rect_y, rect_w, rect_h;
     u32 sample_index, host_float;
+};
+// xenos_zpd.comp's push constants.
+struct zpd_push {
+    u32 steps, window, words, counts_at;
 };
 // xenos_export.comp's push constants.
 struct export_push {
@@ -632,6 +639,14 @@ bool xenos_renderer::setup(vk_context *context) {
             return false;
         }
     }
+    // Occlusion query blocks written by the GPU where guest RAM can be imported (import_ram, at the
+    // first batch that writes one). XBOX360_ZPD_ON_CPU=1: at retirement, by settle_samples.
+    if (!compute(xenos_zpd_spv, sizeof xenos_zpd_spv, 4, sizeof(zpd_push), zpd_set_layout, zpd_layout, zpd_pipeline)) {
+        std::fprintf(stderr, "xenos renderer: the query blocks' compute pipeline could not be made\n");
+        return false;
+    }
+    counts_on_gpu = vk->external_memory_host && std::getenv("XBOX360_ZPD_ON_CPU") == nullptr;
+    zpd_verify = std::getenv("XBOX360_ZPD_VERIFY") != nullptr;
     {
         // A multisampled depth target's resolve: its depth and stencil (sampled), the readback buffers.
         VkDescriptorSetLayoutBinding b[4]{};
@@ -941,6 +956,11 @@ void xenos_renderer::teardown() {
     if (texture_set_layout) vkDestroyDescriptorSetLayout(device, texture_set_layout, nullptr);
     layout = {};
     set_layout = texture_set_layout = {};
+    release_ram_import();
+    if (zpd_running.handle) free_buffer(zpd_running);
+    if (zpd_pipeline) vkDestroyPipeline(device, zpd_pipeline, nullptr), zpd_pipeline = {};
+    if (zpd_layout) vkDestroyPipelineLayout(device, zpd_layout, nullptr), zpd_layout = {};
+    if (zpd_set_layout) vkDestroyDescriptorSetLayout(device, zpd_set_layout, nullptr), zpd_set_layout = {};
     for (auto &[hash, p] : export_pipelines)
         if (p) vkDestroyPipeline(device, p, nullptr);
     export_pipelines.clear();
@@ -2984,7 +3004,101 @@ void xenos_renderer::write_now(u32 at, u32 stored) {
     jsm::g_ram_write_log.note(memory->ram + at, 4);
 }
 
+// Guest RAM as one storage buffer (VK_EXT_external_memory_host), for the query blocks the GPU writes.
+// Made once (again where the machine's RAM moved, the batches in flight finished first); where it
+// cannot be, the CPU's path from the start (never both: the running count is one or the other's).
+bool xenos_renderer::import_ram() {
+    if (!memory || !memory->ram || !memory->ram_size) return false;
+    if (ram_import.buffer && ram_import.base == memory->ram && ram_import.size == memory->ram_size) return true;
+    const auto give_up = [&](const char *why) {
+        report_unmodelled("xenos renderer", why);
+        std::fprintf(stderr, "[xenos renderer] occlusion query blocks: %s; written by the CPU at retirement\n", why);
+        ram_import.failed = true;
+        counts_on_gpu = false;
+        if (zpd_running.handle) {
+            // Counted on the GPU till now (every batch done: the re-import's wait): the CPU's
+            // from here.
+            complete(true);
+            vmaInvalidateAllocation(vk->allocator, zpd_running.allocation, 0, VK_WHOLE_SIZE);
+            std::memcpy(&zpass_count, zpd_running.mapped, 8);
+        }
+        return false;
+    };
+    if (ram_import.failed) return false;
+    if (ram_import.buffer) {
+        complete(true);
+        release_ram_import();
+    }
+    const VkDeviceSize align = vk->host_pointer_alignment;
+    const auto at = reinterpret_cast<uintptr_t>(memory->ram);
+    if (!align || at % align || memory->ram_size % align) return give_up("guest RAM not aligned for a host pointer import");
+    if (vk->props.limits.maxStorageBufferRange < memory->ram_size) return give_up("guest RAM larger than one storage buffer may be");
+    const auto host_pointer_properties =
+        reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(vkGetDeviceProcAddr(device, "vkGetMemoryHostPointerPropertiesEXT"));
+    if (!host_pointer_properties) return give_up("vkGetMemoryHostPointerPropertiesEXT missing");
+    VkMemoryHostPointerPropertiesEXT hp{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+    if (host_pointer_properties(device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, memory->ram, &hp) != VK_SUCCESS ||
+        !hp.memoryTypeBits)
+        return give_up("guest RAM's host pointer refused by the device");
+    VkExternalMemoryBufferCreateInfo eb{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+    eb.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.pNext = &eb;
+    bi.size = memory->ram_size;
+    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(device, &bi, nullptr, &ram_import.buffer) != VK_SUCCESS) return give_up("guest RAM's buffer could not be made");
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(device, ram_import.buffer, &req);
+    const u32 types = hp.memoryTypeBits & req.memoryTypeBits;
+    if (!types) {
+        release_ram_import();
+        return give_up("no memory type for guest RAM's import");
+    }
+    VkImportMemoryHostPointerInfoEXT imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+    imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    imp.pHostPointer = memory->ram;
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.pNext = &imp;
+    ai.allocationSize = memory->ram_size;
+    ai.memoryTypeIndex = static_cast<u32>(std::countr_zero(types));
+    if (vkAllocateMemory(device, &ai, nullptr, &ram_import.memory) != VK_SUCCESS ||
+        vkBindBufferMemory(device, ram_import.buffer, ram_import.memory, 0) != VK_SUCCESS) {
+        release_ram_import();
+        return give_up("guest RAM could not be imported");
+    }
+    if (!zpd_running.handle) {
+        if (!make_buffer(8, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, zpd_running)) {
+            release_ram_import();
+            return give_up("the running count's buffer could not be made");
+        }
+        std::memset(zpd_running.mapped, 0, 8);
+        vmaFlushAllocation(vk->allocator, zpd_running.allocation, 0, VK_WHOLE_SIZE);
+    }
+    ram_import.base = memory->ram;
+    ram_import.size = memory->ram_size;
+    std::fprintf(stderr, "[xenos renderer] occlusion query blocks written by the GPU: guest RAM imported (%llu MB)\n",
+                 static_cast<unsigned long long>(memory->ram_size >> 20));
+    return true;
+}
+
+void xenos_renderer::release_ram_import() {
+    if (ram_import.buffer) vkDestroyBuffer(device, ram_import.buffer, nullptr);
+    if (ram_import.memory) vkFreeMemory(device, ram_import.memory, nullptr);
+    ram_import.buffer = {};
+    ram_import.memory = {};
+    ram_import.base = nullptr;
+    ram_import.size = 0;
+}
+
 void xenos_renderer::settle_samples(in_flight &slot) {
+    const bool gpu = slot.zpd_on_gpu;
+    slot.zpd_on_gpu = false;
+    if (gpu && !zpd_verify) {
+        // Written by the GPU at the batch's end (draw: its count pass).
+        slot.zpd.clear();
+        return;
+    }
     u32 queries = 0;
     for (const auto &s : slot.zpd)
         if (!s.write) queries = std::max(queries, s.query + 1);
@@ -3003,9 +3117,22 @@ void xenos_renderer::settle_samples(in_flight &slot) {
             default: return v;
         }
     };
-    // XBOX360_ZPD_COUNTS=n: the first n blocks written (-1 all), with the samples since the one before.
+    // XBOX360_ZPD_COUNTS=n[,frame]: the first n blocks written (-1 all; from that frame on), with the
+    // samples since the one before (CPU path: XBOX360_ZPD_ON_CPU=1 where the GPU writes them).
     static long shown = std::getenv("XBOX360_ZPD_COUNTS") ? std::atol(std::getenv("XBOX360_ZPD_COUNTS")) : 0;
+    static const u32 shown_from = [] {
+        const char *e = std::getenv("XBOX360_ZPD_COUNTS");
+        const char *comma = e ? std::strchr(e, ',') : nullptr;
+        return comma ? static_cast<u32>(std::strtoul(comma + 1, nullptr, 0)) : 0u;
+    }();
     static u64 last_written = 0;
+    // XBOX360_ZPD_VERIFY=1 (with the GPU's blocks): the GPU's count for each block, as it wrote it.
+    const u64 *gpu_counts = nullptr;
+    u32 gpu_block = 0;
+    if (gpu) {
+        vmaInvalidateAllocation(vk->allocator, slot.zpd_results.allocation, 0, VK_WHOLE_SIZE);
+        gpu_counts = static_cast<const u64 *>(slot.zpd_results.mapped) + std::max<u32>(slot.zpd_queries, 1);
+    }
     for (const auto &s : slot.zpd) {
         if (!s.write) {
             zpass_count += samples[s.query];
@@ -3015,10 +3142,21 @@ void xenos_renderer::settle_samples(in_flight &slot) {
         constexpr u32 MARKER = 0xfffffeedu; // Direct3D's "not yet written", as the CPU reads it
         if (std::byteswap(swapped(static_cast<u32>(zpass_count), s.endian)) == MARKER) ++zpass_count;
         if (s.query == ~0u) continue; // a draw past the pool's queries (its 1,000 added)
+        if (gpu) {
+            const u64 g = gpu_counts[gpu_block++];
+            ++zpd_checked;
+            if (g != zpass_count && ++zpd_mismatched <= 20)
+                std::fprintf(stderr, "[xenos zpd] verify: block %08x the GPU wrote %llu, the CPU counts %llu\n", s.at,
+                             static_cast<unsigned long long>(g), static_cast<unsigned long long>(zpass_count));
+            if ((zpd_checked & (zpd_checked - 1)) == 0 && zpd_checked >= 1024)
+                std::fprintf(stderr, "[xenos zpd] verify: %llu blocks compared, %llu differ\n", static_cast<unsigned long long>(zpd_checked),
+                             static_cast<unsigned long long>(zpd_mismatched));
+            continue;
+        }
         const u32 v = static_cast<u32>(zpass_count);
-        if (shown) {
+        if (shown && s.frame >= shown_from) {
             if (shown > 0) --shown;
-            std::fprintf(stderr, "[xenos zpd] block %08x: %llu samples since the last block (running %u)%s\n", s.at,
+            std::fprintf(stderr, "[xenos zpd] frame %u block %08x: %llu samples since the last block (running %u)%s\n", s.frame, s.at,
                          static_cast<unsigned long long>(zpass_count - last_written), v, s.extra ? ", some draws not counted" : "");
         }
         last_written = zpass_count;
@@ -3157,7 +3295,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
     // before it; the draws counted (render_command::count).
     struct zpd_write {
         size_t before{};
-        u32 at{}, endian{}, extra{};
+        u32 at{}, endian{}, extra{}, frame{};
     };
     std::vector<zpd_write> zpd_writes;
     u32 counted = 0;
@@ -3166,7 +3304,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         for (size_t n = 0; n < commands.size(); ++n) {
             auto &c = commands[n];
             if (c.what == X::render_command::kind::zpd) {
-                zpd_writes.push_back({kept, c.zpd_at, c.zpd_endian, c.zpd_extra});
+                zpd_writes.push_back({kept, c.zpd_at, c.zpd_endian, c.zpd_extra, c.zpd_frame});
                 continue;
             }
             if (c.count) ++counted;
@@ -3265,7 +3403,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
     const auto writes_before = [&](size_t n) {
         for (; next_write < zpd_writes.size() && zpd_writes[next_write].before <= n; ++next_write) {
             const zpd_write &w = zpd_writes[next_write];
-            slot.zpd.push_back({true, 0, w.at, w.endian, w.extra});
+            slot.zpd.push_back({true, 0, w.at, w.endian, w.extra, w.frame});
         }
     };
     if (times.on && !slot.queries) {
@@ -4947,6 +5085,74 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
         for (const auto &copy : readback_copies) vkCmdCopyBuffer(cb, copy.from, copy.to, 1, &copy.region);
         phase(PHASE_OTHER);
+    }
+    // The batch's occlusion query blocks, written by the GPU after its draws, as the Xenos writes
+    // them (shaders/xenos_zpd.comp): the counted draws' results copied out, then one invocation
+    // walking the batch's steps in the CP's order into guest RAM, the running count carried in
+    // zpd_running from batch to batch. The guest sees them as the batch completes, with no readback
+    // and no retirement between (settle_samples has nothing left).
+    slot.zpd_on_gpu = false;
+    // (Once on, every batch with steps: the running count is the GPU's alone.)
+    if (counts_on_gpu && !slot.zpd.empty() && import_ram()) {
+        u32 queries = 0, blocks = 0;
+        for (const auto &s : slot.zpd) {
+            if (!s.write) queries = std::max(queries, s.query + 1);
+            else if (s.query != ~0u) ++blocks;
+        }
+        {
+            buffer steps, results;
+            if (!make_buffer(VkDeviceSize{16} * slot.zpd.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, steps))
+                return fail("xenos renderer: the query blocks' steps could not be made");
+            made.buffers.push_back(steps);
+            auto *st = static_cast<u32 *>(steps.mapped);
+            for (const auto &s : slot.zpd) {
+                const u32 kind = !s.write ? 0u : s.query == ~0u ? 1u : 2u;
+                st[0] = kind;
+                st[1] = kind == 0 ? s.query : kind == 1 ? s.extra : s.at;
+                st[2] = s.endian;
+                st[3] = s.extra;
+                st += 4;
+            }
+            vmaFlushAllocation(vk->allocator, steps.allocation, 0, VK_WHOLE_SIZE);
+            if (!make_buffer(VkDeviceSize{8} * (std::max<u32>(queries, 1) + std::max<u32>(blocks, 1)),
+                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, results))
+                return fail("xenos renderer: the query results' buffer could not be made");
+            made.buffers.push_back(results);
+            slot.zpd_results = results;
+            slot.zpd_queries = queries;
+            if (queries && !slot.samples) {
+                // No pool (settle_samples's unreadable results): 1,000 samples each, visible.
+                report_unmodelled("xenos renderer", "a batch's occlusion queries had no pool: its draws counted 1,000 samples each (visible)");
+                auto *r = static_cast<u64 *>(results.mapped);
+                for (u32 q = 0; q < queries; ++q) r[q] = 1000;
+                vmaFlushAllocation(vk->allocator, results.allocation, 0, VK_WHOLE_SIZE);
+            }
+            if (queries && slot.samples) {
+                vkCmdCopyQueryPoolResults(cb, slot.samples, 0, queries, results.handle, 0, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+                memory_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+            }
+            VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            dai.descriptorPool = slot.pool;
+            dai.descriptorSetCount = 1;
+            dai.pSetLayouts = &zpd_set_layout;
+            VkDescriptorSet set{};
+            if (vkAllocateDescriptorSets(device, &dai, &set) != VK_SUCCESS) return fail("xenos renderer: the query blocks' descriptor set");
+            const VkDescriptorBufferInfo infos[4] = {{steps.handle, 0, VK_WHOLE_SIZE},
+                                                     {results.handle, 0, VK_WHOLE_SIZE},
+                                                     {zpd_running.handle, 0, VK_WHOLE_SIZE},
+                                                     {ram_import.buffer, 0, ram_import.size}};
+            VkWriteDescriptorSet writes_of[4]{};
+            for (u32 i = 0; i < 4; ++i)
+                writes_of[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, i, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &infos[i], nullptr};
+            vkUpdateDescriptorSets(device, 4, writes_of, 0, nullptr);
+            const zpd_push push{static_cast<u32>(slot.zpd.size()), 0, static_cast<u32>(ram_import.size / 4), std::max<u32>(queries, 1)};
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, zpd_pipeline);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, zpd_layout, 0, 1, &set, 0, nullptr);
+            vkCmdPushConstants(cb, zpd_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+            vkCmdDispatch(cb, 1, 1, 1);
+            memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+            slot.zpd_on_gpu = true;
+        }
     }
     if (phase_pool) {
         // The last interval's, then the batch's end at the stamp after the phases'.
