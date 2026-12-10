@@ -919,7 +919,13 @@ NVxx_renderer::gpu_texture *NVxx_renderer::decode_volume(gpu_texture &texture, c
     return &texture;
 }
 
-VkSampler NVxx_renderer::get_sampler(const NVxx::graphics::tex_stage_t &stage) {
+// FILTER's LOD bias with the render scale's (add_scale_lod_biases), in 1/256 level, the sum kept to FILTER's range.
+VkSampler NVxx_renderer::get_sampler(const NVxx::graphics::tex_stage_t &stage, i32 scale_bias) {
+    return get_sampler_biased(stage, static_cast<u32>(std::clamp(NVxx::lod_bias_of(stage) + scale_bias, -0x1000, 0xfff)) & 0x1fff);
+}
+
+// bias_bits: the LOD bias as FILTER bits 12:0 hold it, FILTER's own (get_sampler) or with the render scale's.
+VkSampler NVxx_renderer::get_sampler_biased(const NVxx::graphics::tex_stage_t &stage, u32 bias_bits) {
     // WRAP (S bits 3:0, T 11:8, R 19:16: 1 repeat, 2 mirror, 3 clamp to edge, 4 border, 5 clamp),
     // FILTER (minify 21:16: nearest, linear, then the four mipmap modes; magnify 27:24; LOD bias
     // 12:0, signed 5.8), CONTROL0's LOD clamps (maximum 17:6, minimum 29:18, 4.8) and, for the
@@ -932,7 +938,7 @@ VkSampler NVxx_renderer::get_sampler(const NVxx::graphics::tex_stage_t &stage) {
                                        : border == 0xff000000u                                             ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
                                                                : VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
     const u64 key = static_cast<u64>(stage.address & 0xf) | static_cast<u64>(stage.address >> 4 & 0xf0) | static_cast<u64>(stage.address >> 8 & 0xf00) |
-                    static_cast<u64>(stage.filter & 0x1fff) << 12 | static_cast<u64>(stage.filter >> 16 & 0x3f) << 25 |
+                    static_cast<u64>(bias_bits) << 12 | static_cast<u64>(stage.filter >> 16 & 0x3f) << 25 |
                     static_cast<u64>(stage.filter >> 24 & 0xf) << 31 | static_cast<u64>(stage.control0 >> 6 & 0xffffff) << 35 |
                     static_cast<u64>(border_color) << 59 | static_cast<u64>(stage.control0 >> 4 & 3) << 62;
     if (auto found = samplers.find(key); found != samplers.end()) return found->second;
@@ -955,10 +961,11 @@ VkSampler NVxx_renderer::get_sampler(const NVxx::graphics::tex_stage_t &stage) {
     info.addressModeW = address(stage.address >> 16 & 0xf);
     // Metal's samplers have an LOD bias on its newest GPUs only: nvxx.frag adds it on the others.
     if (ctx->sampler_lod_bias) {
-        const f32 bias = static_cast<f32>(NVxx::lod_bias_of(stage)) / 256.0f, limit = ctx->props.limits.maxSamplerLodBias;
+        const f32 bias = static_cast<f32>(static_cast<i32>(bias_bits ^ 0x1000) - 0x1000) / 256.0f,
+                  limit = ctx->props.limits.maxSamplerLodBias;
         info.mipLodBias = std::clamp(bias, -limit, limit);
         if (info.mipLodBias != bias)
-            report_unmodelled("NVxx renderer", "texture LOD bias past the device's limit (FILTER bits 12:0)", stage.filter & 0x1fff);
+            report_unmodelled("NVxx renderer", "texture LOD bias past the device's limit (FILTER bits 12:0)", bias_bits);
     }
     info.minLod = mipmapped ? static_cast<f32>(stage.control0 >> 18 & 0xfff) / 256.0f : 0.0f;
     // Without mipmaps the texture's first level, still with a level of detail over 0 for the host to take MIN's

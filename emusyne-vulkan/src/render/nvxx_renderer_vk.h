@@ -265,6 +265,7 @@ private:
         u32 first_part{}, part_count{};
         topology assembly{};
         bool alone{}; // not for one draw with the next: back faces' vertices
+        u8 scaled_stages{}; // stages whose sampler adds the render scale's LOD bias (add_scale_lod_biases)
         u32 back_records{}; // that many after the front ones'
     };
     using finish_step = void (NVxx_renderer::*)(NVxx::render_batch &batch, VkCommandBuffer command);
@@ -277,8 +278,8 @@ private:
     };
     static fragment_words fragment_words_of(const draw_state_gpu &state);
     static void add_lod_biases(draw_state_gpu &state, const NVxx::graphics::draw_capture_t &draw);
-    void add_scale_lod_bias(draw_state_gpu &state, const NVxx::graphics::draw_capture_t &draw, u8 sampled,
-                            i32 scale_bias) const;
+    void add_scale_lod_biases(const NVxx::render_batch &work, std::vector<draw_state_gpu> &states,
+                              std::vector<prepared_draw> &draws, i32 scale_bias);
     VkPipeline get_generic_pipeline(const NVxx::graphics::render_state_t &state, topology assembly, NVxx::target_blend blend,
                                     u32 features);
     VkPipeline get_pipeline(const NVxx::graphics::render_state_t &state, topology assembly,
@@ -1053,7 +1054,9 @@ private:
     // S3TC decoded to R8G8B8A8 where the device samples BC images too (test_env NVXX_DECODE_BLOCKS).
     bool decode_blocks{};
     // The sampler a texture stage's WRAP, FILTER and CONTROL0 LOD clamps describe.
-    VkSampler get_sampler(const NVxx::graphics::tex_stage_t &stage);
+    VkSampler get_sampler(const NVxx::graphics::tex_stage_t &stage) { return get_sampler_biased(stage, stage.filter & 0x1fff); }
+    VkSampler get_sampler(const NVxx::graphics::tex_stage_t &stage, i32 scale_bias);
+    VkSampler get_sampler_biased(const NVxx::graphics::tex_stage_t &stage, u32 bias_bits);
     // A border colour the device's samplers cannot give: all but transparent black, opaque black
     // and white.
     static bool custom_border(u32 color) { return color != 0 && color != 0xff000000u && color != 0xffffffffu; }

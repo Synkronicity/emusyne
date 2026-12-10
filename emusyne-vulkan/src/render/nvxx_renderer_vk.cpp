@@ -1348,25 +1348,43 @@ void NVxx_renderer::add_lod_biases(draw_state_gpu &state, const NVxx::graphics::
 // mipmapped stage reading memory, whose texels are the console's, takes the level the console does (Yager draws its
 // water's height map level by level from a mipmapped memory texture, each level from the one of its size; above 1x
 // each read a larger one, and the normal map made from them changed strength from level to level, a seam across the
-// water at each change: issue 85). A stage reading a target's image needs none, the image is at the scale too. The
-// shader adds the bias on every device (add_lod_biases): FILTER's own is in the sampler where the device has it.
-void NVxx_renderer::add_scale_lod_bias(draw_state_gpu &state, const NVxx::graphics::draw_capture_t &draw, u8 sampled,
-                                       i32 scale_bias) const {
-    if (draw.surface_state.type != 2) return;
-    bool any = false;
-    for (u32 stage = 0; stage < 4; ++stage) {
-        const auto &read = draw.stages[stage];
-        const u32 minify = read.filter >> 16 & 0x3f;
-        if (!(read.control0 & (1u << 30)) || ((sampled >> stage) & 1) || minify < 3 || minify > 6 ||
-            NVxx::depth_texture_bits((read.format >> 8) & 0xff) || NVxx::layout_of(read).levels < 2)
-            continue;
-        const i32 own = ctx->sampler_lod_bias ? 0 : NVxx::lod_bias_of(read);
-        u32 &word = state.window[18 + stage / 2];
-        const u32 shift = stage % 2 * 16;
-        word = (word & ~(0xffffu << shift)) | (static_cast<u32>(own + scale_bias) & 0xffff) << shift;
-        any = true;
+// water at each change: issue 85). A stage reading a target's image needs none, the image is at the scale too.
+// A pass over the draws of a batch that draws into a swizzled target, so no other draw pays for it. Where the device's
+// samplers have an LOD bias the stage's sampler carries it with FILTER's (draw), and the draw keeps the pipeline it
+// has at 1x; else the shader adds it with FILTER's (add_lod_biases), in the biased pipelines built at the start.
+void NVxx_renderer::add_scale_lod_biases(const NVxx::render_batch &work, std::vector<draw_state_gpu> &states,
+                                         std::vector<prepared_draw> &draws, i32 scale_bias) {
+    static bool said = false;
+    size_t next = 0;
+    for (size_t i = 0; i < work.commands.size() && next < draws.size(); ++i) {
+        const auto *draw = std::get_if<NVxx::graphics::draw_capture_t>(&work.commands[i]);
+        if (!draw || draws[next].command != draw) continue;
+        prepared_draw &prepared = draws[next++];
+        if (draw->surface_state.type != 2) continue;
+        const u8 sampled = work.sampled_targets.empty() ? 0xff : work.sampled_targets[i];
+        u8 stages = 0;
+        for (u32 stage = 0; stage < 4; ++stage) {
+            const auto &read = draw->stages[stage];
+            const u32 minify = read.filter >> 16 & 0x3f;
+            if (!(read.control0 & (1u << 30)) || ((sampled >> stage) & 1) || minify < 3 || minify > 6 ||
+                NVxx::depth_texture_bits((read.format >> 8) & 0xff) || NVxx::layout_of(read).levels < 2)
+                continue;
+            stages |= static_cast<u8>(1u << stage);
+            if (ctx->sampler_lod_bias) continue;
+            draw_state_gpu &state = states[prepared.state_index];
+            u32 &word = state.window[18 + stage / 2];
+            const u32 shift = stage % 2 * 16;
+            word = (word & ~(0xffffu << shift)) | (static_cast<u32>(NVxx::lod_bias_of(read) + scale_bias) & 0xffff) << shift;
+            state.params[15] |= biased_bit;
+        }
+        if (!stages) continue;
+        if (ctx->sampler_lod_bias) prepared.scaled_stages = stages;
+        if (!said) {
+            said = true;
+            std::fprintf(stderr, "\nNVxx_renderer: above 1x, memory textures drawn into swizzled targets take the console's "
+                                 "level of detail, in %s", ctx->sampler_lod_bias ? "their samplers" : "the shader");
+        }
     }
-    if (any) state.params[15] |= biased_bit;
 }
 
 void NVxx_renderer::set_depth(draw_push &push, const NVxx::graphics::draw_capture_t &draw,
@@ -2937,8 +2955,6 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     std::vector<prepared_draw> &draws = prepared_draws;
     draws.clear();
     states.reserve(commands.size()); draws.reserve(commands.size());
-    // A level of detail as the console's in draws into swizzled targets above 1x (add_scale_lod_bias), in 1/256.
-    const i32 scale_bias = render_sixths > 6 ? static_cast<i32>(std::lround(256.0 * std::log2(render_sixths / 6.0))) : 0;
     const auto prepare_all = [&]<bool debug, bool check, bool lod_bias>() {
         for (const auto &command : commands) {
             const auto *draw_command = std::get_if<NVxx::graphics::draw_capture_t>(&command);
@@ -2948,11 +2964,6 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
             prepared.state_index = static_cast<u32>(states.size());
             states.push_back(make_state(*draw_command));
             if constexpr (lod_bias) add_lod_biases(states.back(), *draw_command);
-            if (scale_bias)
-                add_scale_lod_bias(states.back(), *draw_command,
-                                   work.sampled_targets.empty() ? 0xff
-                                                                : work.sampled_targets[static_cast<size_t>(&command - commands.data())],
-                                   scale_bias);
             draws.push_back(prepared);
         }
     };
@@ -2967,6 +2978,11 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         if (index_check) prepare.template operator()<false, true>();
         else prepare.template operator()<false, false>();
     }
+    // Above 1x, a level of detail as the console's for memory textures drawn into swizzled targets, in 1/256.
+    const i32 scale_bias = render_sixths > 6 && std::any_of(work.targets.begin(), work.targets.end(), [](const auto &t) {
+        return t.state.type == 2;
+    }) ? static_cast<i32>(std::lround(256.0 * std::log2(render_sixths / 6.0))) : 0;
+    if (scale_bias) add_scale_lod_biases(work, states, draws, scale_bias);
     find_fog_writer();
     ensure_state_buffer(std::max<size_t>(states.size(), 1) * state_stride);
     const VkDescriptorSet vertex_set = upload_vertices();
@@ -3452,6 +3468,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                 }
             }
         }
+        // Above 1x, FILTER's LOD bias with the render scale's (add_scale_lod_biases).
+        if (draw.scaled_stages) [[unlikely]]
+            for (u32 stage = 0; stage < 4; ++stage)
+                if ((draw.scaled_stages >> stage) & 1) samplers[stage] = get_sampler(command.stages[stage], scale_bias);
         std::memcpy(static_cast<u8 *>(state_map) + draw.state_index * state_stride,
                     &states[draw.state_index], sizeof(draw_state_gpu));
         vmaFlushAllocation(allocator, static_cast<VmaAllocation>(state_allocation),
