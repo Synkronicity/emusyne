@@ -270,11 +270,12 @@ private:
         topology assembly{};
         bool alone{}; // not for one draw with the next: back faces' vertices
         u8 scaled_stages{}; // stages whose sampler adds the render scale's LOD bias (add_scale_lod_biases)
+        u16 wrap{}; // the cylinder-wrapped coordinates (make_state), 4 bits a stage: s, t, r, q
         u32 back_records{}; // that many after the front ones'
     };
     using finish_step = void (NVxx_renderer::*)(NVxx::render_batch &batch, VkCommandBuffer command);
     void draw(NVxx::render_batch &work, finish_step finish);
-    draw_state_gpu make_state(const NVxx::graphics::draw_capture_t &draw);
+    draw_state_gpu make_state(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared);
     void ensure_state_buffer(size_t bytes);
     struct fragment_words {
         std::array<u32, 43> words{};
@@ -405,6 +406,8 @@ private:
     // and 1/w, and the fragment variants taking w from them.
     VkShaderModule plane_vertex_shader{}, depth_plane_fragment_shader{}, blend_depth_plane_fragment_shader{},
                    reads_depth_plane_fragment_shader{};
+    // The vertex stage for the triangle draws with cylinder-wrapped texture coordinates (make_state), and with the plane.
+    VkShaderModule wrap_vertex_shader{}, plane_wrap_vertex_shader{};
     [[nodiscard]] bool shader_blends() const { return reads_fragment_shader && reads_depth_fragment_shader; }
     bool precise_math{};
     bool exact_edges{};
@@ -432,7 +435,8 @@ private:
     [[nodiscard]] colour_write writing_of(const NVxx::graphics::render_state_t &state, NVxx::target_blend target,
                                           bool blender = false) const;
     struct fixed_set {
-        static constexpr u32 count = 4 * 2 * 2 * 2 * 2;
+        // The second half for the triangle draws with cylinder-wrapped coordinates (fixed_index).
+        static constexpr u32 count = 4 * 2 * 2 * 2 * 2 * 2;
         enum : u8 { waiting, building, built };
         std::array<std::atomic<u8>, count> progress{};
         std::array<VkPipeline, count> pipelines{};
@@ -446,7 +450,8 @@ private:
         std::atomic<u32> finished{};
     };
     std::unique_ptr<fixed_set> fixed{};
-    u32 fixed_index(const NVxx::graphics::render_state_t &state, topology assembly, colour_write writing, bool biased) const;
+    u32 fixed_index(const NVxx::graphics::render_state_t &state, topology assembly, colour_write writing, bool biased,
+                    bool wrap) const;
     VkPipeline fixed_pipeline(u32 index);
     void build_fixed(u32 index);
     void start_fixed();
@@ -507,13 +512,16 @@ private:
         f32 eye_shift, convergence;
         f32 depth_rcp; // 1 / depth_scale, rounded once, for the vertex stage's exact depth quotient
         f32 viewport[2];
-        f32 unused[2]; // edges is a vec4 in nvxx.frag, 16-byte aligned
+        // A triangle draw's cylinder-wrapped coordinates, 4 bits a stage, and its first index, for nvxx.vert's variant
+        // (NVXX_CYLINDER_WRAP); edges is a vec4 in nvxx.frag, 16-byte aligned.
+        u32 wrap, wrap_first;
         // Above 1x, the clip's edges in the image's pixels and half a sample at 1x (nvxx_stage.glsl texture_stage).
         f32 edges[4];
         f32 edge_half;
     };
     // nvxx.vert's and nvxx.frag's explicit offsets.
-    static_assert(offsetof(draw_push, depth_rcp) == 60 && offsetof(draw_push, viewport) == 64 && offsetof(draw_push, edges) == 80);
+    static_assert(offsetof(draw_push, depth_rcp) == 60 && offsetof(draw_push, viewport) == 64 && offsetof(draw_push, wrap) == 72 &&
+                  offsetof(draw_push, edges) == 80);
     void set_depth(draw_push &push, const NVxx::graphics::draw_capture_t &draw,
                    const NVxx::graphics::render_state_t &state, VkCommandBuffer command);
     VkDescriptorSetLayout descriptor_layout{};
@@ -645,6 +653,7 @@ private:
         std::vector<u32> raw_states;
         u32 raw_inputs{};
         u32 index_end{}, gpu_triangles{};
+        bool wraps{}; // a draw whose coordinates wrap around a cylinder, its vertex stage reading the indices (make_state)
         struct index_run { u32 at, from, count; };
         std::vector<index_run> index_runs;
         std::vector<std::array<u32, 8>> index_records;

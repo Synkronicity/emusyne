@@ -41,6 +41,18 @@ const u32 nvxx_plane_vertex_spv[] = {
 const u32 nvxx_stereo_plane_vertex_spv[] = {
 #include "nvxx_stereo_plane.vert.spv.inc"
 };
+const u32 nvxx_wrap_vertex_spv[] = {
+#include "nvxx_wrap.vert.spv.inc"
+};
+const u32 nvxx_stereo_wrap_vertex_spv[] = {
+#include "nvxx_stereo_wrap.vert.spv.inc"
+};
+const u32 nvxx_plane_wrap_vertex_spv[] = {
+#include "nvxx_plane_wrap.vert.spv.inc"
+};
+const u32 nvxx_stereo_plane_wrap_vertex_spv[] = {
+#include "nvxx_stereo_plane_wrap.vert.spv.inc"
+};
 const u32 nvxx_fragment_spv[] = {
 #include "nvxx.frag.spv.inc"
 };
@@ -506,6 +518,10 @@ u64 shader_hash() {
     add(nvxx_stereo_vertex_spv, sizeof nvxx_stereo_vertex_spv);
     add(nvxx_plane_vertex_spv, sizeof nvxx_plane_vertex_spv);
     add(nvxx_stereo_plane_vertex_spv, sizeof nvxx_stereo_plane_vertex_spv);
+    add(nvxx_wrap_vertex_spv, sizeof nvxx_wrap_vertex_spv);
+    add(nvxx_stereo_wrap_vertex_spv, sizeof nvxx_stereo_wrap_vertex_spv);
+    add(nvxx_plane_wrap_vertex_spv, sizeof nvxx_plane_wrap_vertex_spv);
+    add(nvxx_stereo_plane_wrap_vertex_spv, sizeof nvxx_stereo_plane_wrap_vertex_spv);
     add(nvxx_fragment_spv, sizeof nvxx_fragment_spv);
     add(nvxx_depth_fragment_spv, sizeof nvxx_depth_fragment_spv);
     add(nvxx_depth_plane_fragment_spv, sizeof nvxx_depth_plane_fragment_spv);
@@ -866,6 +882,11 @@ bool NVxx_renderer::setup(vk_context *context) {
     if (w_plane)
         plane_vertex_shader = stereo ? load_draw_shader(nvxx_stereo_plane_vertex_spv, sizeof nvxx_stereo_plane_vertex_spv)
                                      : load_draw_shader(nvxx_plane_vertex_spv, sizeof nvxx_plane_vertex_spv);
+    wrap_vertex_shader = stereo ? load_draw_shader(nvxx_stereo_wrap_vertex_spv, sizeof nvxx_stereo_wrap_vertex_spv)
+                                : load_draw_shader(nvxx_wrap_vertex_spv, sizeof nvxx_wrap_vertex_spv);
+    if (plane_vertex_shader)
+        plane_wrap_vertex_shader = stereo ? load_draw_shader(nvxx_stereo_plane_wrap_vertex_spv, sizeof nvxx_stereo_plane_wrap_vertex_spv)
+                                          : load_draw_shader(nvxx_plane_wrap_vertex_spv, sizeof nvxx_plane_wrap_vertex_spv);
     w_plane = plane_vertex_shader != VK_NULL_HANDLE;
     if (w_plane) std::fprintf(stderr, "\nNVxx_renderer: a w-buffer's depth from each triangle's own vertices");
     fragment_shader = load_draw_shader(nvxx_fragment_spv, sizeof nvxx_fragment_spv);
@@ -1255,12 +1276,14 @@ static void report_unmodelled_draw(const NVxx::graphics::draw_capture_t &draw) {
 namespace {
 // SPEC_ALPHA_TEST, in params[15]: the alpha test (bits 8:0), and whether a stage has a LOD bias the shader adds, the
 // blend equation is a signed one, CONTROL0's COLOR_SPACE_CONVERT turns the output into RGB, and a stage reads a linear
-// texture through the nearest filter (its coordinates snapped to the card's 1/256 texel).
-constexpr u32 biased_bit = 1u << 9, signed_bit = 1u << 10, color_space_bit = 1u << 11, snap_bit = 1u << 12;
+// texture through the nearest filter (its coordinates snapped to the card's 1/256 texel). And, for the vertex stage
+// alone, whether a triangle draw's texture coordinates wrap around a cylinder (nvxx.vert NVXX_CYLINDER_WRAP).
+constexpr u32 biased_bit = 1u << 9, signed_bit = 1u << 10, color_space_bit = 1u << 11, snap_bit = 1u << 12,
+              wrap_bit = 1u << 13;
 }
 
 NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
-    const NVxx::graphics::draw_capture_t &draw) {
+    const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared) {
     report_unmodelled_draw(draw);
     draw_state_gpu state{};
     state.color_icw = draw.color_icw; state.color_ocw = draw.color_ocw;
@@ -1322,6 +1345,19 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
         // CLAMP_TO_BORDER (address mode 4) to BORDER_COLOR (BORDER_SOURCE, format bit 3, set).
         const u32 axes = ((tex.address & 0xf) == 4 ? 1u : 0u) | ((tex.address >> 8 & 0xf) == 4 ? 2u : 0u) |
                          (((tex.format >> 4) & 0xf) == 3 && (tex.address >> 16 & 0xf) == 4 ? 8u : 0u);
+        // SET_TEXTURE_ADDRESS bits 4, 12, 20 and 24 wrap the stage's s, t, r and q coordinates around a cylinder: across
+        // a triangle each goes from vertex to vertex the short way round the texture, under a half, so 0.98 to 0.09
+        // passes 1.0, not the other 0.89 back (Yager's water: its program wraps the coordinates into 0..1 at each
+        // vertex, and each column of the grid where they did read the whole texture squeezed across it, a seam:
+        // issue 85). The draw goes alone and unindexed, through pipelines of its own whose vertex stage reads each
+        // triangle's first corner (nvxx.vert NVXX_CYLINDER_WRAP).
+        if ((tex.address & 0x01101010u) && prepared.assembly == topology::triangles) [[unlikely]] {
+            const u32 a = tex.address;
+            prepared.wrap |= static_cast<u16>(((a >> 4 & 1) | (a >> 11 & 2) | (a >> 18 & 4) | (a >> 21 & 8)) << (stage * 4));
+            prepared.alone = true;
+            state.params[15] |= wrap_bit;
+            batch.wraps = true;
+        }
         if (axes && !(tex.format & 8))
             report_unmodelled("NVxx renderer", "texture border from the texture's own texels (BORDER_SOURCE 0)");
         else if (axes && custom_border(tex.border_color)) {
@@ -1484,6 +1520,7 @@ struct NVxx_renderer::generic_prebuild {
         topology assembly;
         NVxx::target_blend blend;
         VkPipeline pipeline;
+        u32 features; // get_generic_pipeline's
     };
     NVxx_renderer *self{};
     std::vector<job> jobs;
@@ -1516,12 +1553,18 @@ void NVxx_renderer::prebuild_generic() {
             if (blending && (!blend_fragment_shader || !blend_depth_fragment_shader)) continue;
             NVxx::graphics::render_state_t state{};
             state.w_buffer = variant & 1;
-            work.jobs.push_back({state, assembly, blending ? NVxx::target_blend::one : NVxx::target_blend::none, {}});
-            // With the plane a w-buffer's pipelines are their own, apart from the other draws writing their depth.
-            if (w_plane && (variant & 1)) {
-                state.w_buffer = 0;
-                state.depth_replace = 1;
-                work.jobs.push_back({state, assembly, blending ? NVxx::target_blend::one : NVxx::target_blend::none, {}});
+            // The triangle draws with cylinder-wrapped coordinates have pipelines of their own (nvxx.vert
+            // NVXX_CYLINDER_WRAP).
+            for (u32 features : {0u, wrap_bit}) {
+                if (features && assembly != topology::triangles) continue;
+                work.jobs.push_back({state, assembly, blending ? NVxx::target_blend::one : NVxx::target_blend::none, {}, features});
+                // With the plane a w-buffer's pipelines are their own, apart from the other draws writing their depth.
+                if (w_plane && (variant & 1)) {
+                    NVxx::graphics::render_state_t depth = state;
+                    depth.w_buffer = 0;
+                    depth.depth_replace = 1;
+                    work.jobs.push_back({depth, assembly, blending ? NVxx::target_blend::one : NVxx::target_blend::none, {}, features});
+                }
             }
         }
     work.started = std::chrono::steady_clock::now();
@@ -1529,7 +1572,7 @@ void NVxx_renderer::prebuild_generic() {
         auto &w = *static_cast<generic_prebuild *>(opaque);
         for (size_t n; (n = w.next.fetch_add(1)) < w.jobs.size();) {
             auto &j = w.jobs[n];
-            j.pipeline = w.self->build_pipeline(j.state, j.assembly, nullptr, j.blend);
+            j.pipeline = w.self->build_pipeline(j.state, j.assembly, nullptr, j.blend, false, j.features);
             // The shader pack's pipelines once the machine can start.
             if (w.built.fetch_add(1, std::memory_order_release) + 1 == w.jobs.size()) w.self->queue_shader_pack();
         }
@@ -1568,7 +1611,7 @@ void NVxx_renderer::adopt_prebuild() {
     u32 built = 0;
     for (const auto &j : prebuild->jobs)
         if (j.pipeline) {
-            pipelines.emplace(generic_key(j.state, j.assembly, j.blend), j.pipeline);
+            pipelines.emplace(generic_key(j.state, j.assembly, j.blend) ^ static_cast<u64>(j.features) << 16, j.pipeline);
             ++built;
         }
     prebuild->adopted = true;
@@ -1598,7 +1641,7 @@ VkPipeline NVxx_renderer::get_pipeline(const NVxx::graphics::render_state_t &sta
         }
     }
     if (reads) *reads = blends_in_shader(blend);
-    return get_generic_pipeline(state, assembly, blend, fragment ? fragment->words[41] & (biased_bit | snap_bit) : 0);
+    return get_generic_pipeline(state, assembly, blend, fragment ? fragment->words[41] & (biased_bit | snap_bit | wrap_bit) : 0);
 }
 
 VkPipeline NVxx_renderer::get_generic_pipeline(const NVxx::graphics::render_state_t &state, topology assembly,
@@ -1607,7 +1650,8 @@ VkPipeline NVxx_renderer::get_generic_pipeline(const NVxx::graphics::render_stat
     adopt_prebuild();
     // The fixed set has no color space conversion or snapped coordinates: a draw with either (a movie, a nearest
     // linear texture) builds its generic pipeline.
-    if (fixed && !state.color_space_convert && !(features & snap_bit)) return fixed_pipeline(fixed_index(state, assembly, writing_of(state, blend), biased));
+    if (fixed && !state.color_space_convert && !(features & snap_bit))
+        return fixed_pipeline(fixed_index(state, assembly, writing_of(state, blend), biased, features & wrap_bit));
     const u64 key = generic_key(state, assembly, blend) ^
                     static_cast<u64>((state.blend_equation & signed_equation) | features |
                                      (state.color_space_convert ? color_space_bit : 0)) << 16;
@@ -1620,10 +1664,11 @@ VkPipeline NVxx_renderer::get_generic_pipeline(const NVxx::graphics::render_stat
 }
 
 u32 NVxx_renderer::fixed_index(const NVxx::graphics::render_state_t &state, topology assembly,
-                               colour_write writing, bool biased) const {
+                               colour_write writing, bool biased, bool wrap) const {
     if (assembly == topology::line_quads) assembly = topology::triangles;
     return (((static_cast<u32>(assembly) * 2 + static_cast<u32>(writing != colour_write::none)) * 2 + static_cast<u32>(writes_depth(state))) * 2 +
-            static_cast<u32>((state.blend_equation & signed_equation) != 0)) * 2 + static_cast<u32>(biased);
+            static_cast<u32>((state.blend_equation & signed_equation) != 0)) * 2 + static_cast<u32>(biased) +
+           (wrap ? fixed_set::count / 2 : 0);
 }
 
 VkPipeline NVxx_renderer::fixed_pipeline(u32 index) {
@@ -1647,8 +1692,9 @@ void NVxx_renderer::build_fixed(u32 index) {
     if (w_plane) state.w_buffer = (index >> 2) & 1;
     else state.depth_replace = (index >> 2) & 1;
     state.blend_equation = (index >> 1) & 1 ? 0xf005 : 0x8006;
-    const VkPipeline pipeline = build_pipeline(state, static_cast<topology>(index / 16), nullptr, NVxx::target_blend::none, false,
-                                               index & 1 ? biased_bit : 0);
+    const u32 wrap = index >= fixed_set::count / 2 ? wrap_bit : 0;
+    const VkPipeline pipeline = build_pipeline(state, static_cast<topology>(index % (fixed_set::count / 2) / 16), nullptr,
+                                               NVxx::target_blend::none, false, (index & 1 ? biased_bit : 0) | wrap);
     {
         std::lock_guard guard(set.lock);
         set.pipelines[index] = pipeline;
@@ -1678,6 +1724,10 @@ void NVxx_renderer::start_fixed() {
         for (u32 colour : {1u, 0u})
             for (u32 depth = 0; depth < 2; ++depth)
                 fixed->order.push_back(((static_cast<u32>(assembly) * 2 + colour) * 2 + depth) * 4);
+    // The triangle draws with cylinder-wrapped coordinates have pipelines of their own (nvxx.vert NVXX_CYLINDER_WRAP).
+    for (u32 colour : {1u, 0u})
+        for (u32 depth = 0; depth < 2; ++depth)
+            fixed->order.push_back(fixed_set::count / 2 + ((static_cast<u32>(topology::triangles) * 2 + colour) * 2 + depth) * 4);
     fixed->counted = static_cast<u32>(fixed->order.size());
     if (!ctx->sampler_lod_bias)
         for (u32 i = 0; i < fixed->counted; ++i) fixed->order.push_back(fixed->order[i] + 1);
@@ -1903,8 +1953,11 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
     VkPipelineShaderStageCreateInfo shaders[2]{};
     shaders[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     shaders[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    // The plane's vertex values only for the fragment variants that read them.
-    shaders[0].module = plane_depth(state) ? plane_vertex_shader : vertex_shader;
+    // The plane's vertex values only for the fragment variants that read them, and a triangle's other corners only for
+    // the draws whose coordinates wrap around a cylinder.
+    const bool wrap = (fragment ? fragment->words[41] : extra) & wrap_bit;
+    shaders[0].module = wrap ? plane_depth(state) ? plane_wrap_vertex_shader : wrap_vertex_shader
+                             : plane_depth(state) ? plane_vertex_shader : vertex_shader;
     shaders[0].pName = "main";
     shaders[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     shaders[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -1932,6 +1985,7 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
     if (fragment) {
         constants[0] = fold_key_modes ? 1u : 3u;
         std::copy(fragment->words.begin(), fragment->words.end(), constants.begin() + 1);
+        constants[42] &= ~wrap_bit; // the vertex stage's
         constants[44] = exact_edges;
         for (u32 i = 0; i < entries.size(); ++i) entries[i] = {i, static_cast<u32>(i * sizeof(u32)), sizeof(u32)};
         specialization.mapEntryCount = static_cast<u32>(entries.size());
@@ -1948,7 +2002,7 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
                     shaders[1].module = trimmed;
                     shaders[1].pSpecializationInfo = nullptr;
                 }
-    } else if (const u32 features = (state.blend_equation & signed_equation ? signed_bit : 0) | extra |
+    } else if (const u32 features = (state.blend_equation & signed_equation ? signed_bit : 0) | (extra & ~wrap_bit) |
                                     (state.color_space_convert ? color_space_bit : 0)) {
         // A pipeline for any draw stands in for a draw's own until that is built.
         constants[0] = features;
@@ -2962,7 +3016,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
             prepared_draw prepared{draw_command};
             if (!prepare_vertices<debug, check>(*draw_command, prepared)) continue;
             prepared.state_index = static_cast<u32>(states.size());
-            states.push_back(make_state(*draw_command));
+            states.push_back(make_state(*draw_command, prepared));
             if constexpr (lod_bias) add_lod_biases(states.back(), *draw_command);
             draws.push_back(prepared);
         }
@@ -3626,6 +3680,14 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     }
                     if (command.raster.shade_mode == 0x1d00) push.flags |= 16u;
                     if (strip_records) push.flags |= 131072u;
+                    // A draw with cylinder-wrapped coordinates goes unindexed through its own pipeline (make_state),
+                    // its vertex stage taking the records from the indices.
+                    if constexpr (odd)
+                        if (draw.wrap) {
+                            push.vertex_base = passes[pass].vertex_base;
+                            push.wrap = draw.wrap;
+                            push.wrap_first = first_index;
+                        }
                     if (blend != NVxx::target_blend::none) {
                         push.flags |= (blend == NVxx::target_blend::dst_alpha ? 1024u : 0u) |
                                       (blend == NVxx::target_blend::pixel ? 8192u : 0u) | blend_stage << 11;
@@ -3648,6 +3710,8 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                         vkCmdDraw(command_buffer, index_count, 1, first_index, 0);
                     else if (joins)
                         run = {&command, target, writing, first_index, index_count};
+                    else if (odd && draw.wrap)
+                        vkCmdDraw(command_buffer, index_count, 1, first_index, 0);
                     else
                         vkCmdDrawIndexed(command_buffer, index_count, 1, first_index, odd ? passes[pass].first_vertex : 0, 0);
                     drew(command, target, writing);
@@ -3835,9 +3899,10 @@ void NVxx_renderer::teardown() {
     pixel_layout = {};
     if (vertex_shader) vkDestroyShaderModule(ctx->device, vertex_shader, nullptr);
     for (VkShaderModule module : {plane_vertex_shader, depth_plane_fragment_shader, blend_depth_plane_fragment_shader,
-                                  reads_depth_plane_fragment_shader})
+                                  reads_depth_plane_fragment_shader, wrap_vertex_shader, plane_wrap_vertex_shader})
         if (module) vkDestroyShaderModule(ctx->device, module, nullptr);
     plane_vertex_shader = depth_plane_fragment_shader = blend_depth_plane_fragment_shader = reads_depth_plane_fragment_shader = {};
+    wrap_vertex_shader = plane_wrap_vertex_shader = {};
     if (fragment_shader) vkDestroyShaderModule(ctx->device, fragment_shader, nullptr);
     if (depth_fragment_shader) vkDestroyShaderModule(ctx->device, depth_fragment_shader, nullptr);
     if (blend_fragment_shader) vkDestroyShaderModule(ctx->device, blend_fragment_shader, nullptr);
