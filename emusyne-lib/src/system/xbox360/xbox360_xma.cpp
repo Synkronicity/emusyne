@@ -244,6 +244,15 @@ void xma_decoder::serve(u32 index, u32 w[16], u8 *ram, u64 ram_size) {
     if (field(w[9], 30, 2)) report_unmodelled("xbox360 XMA decoder", "a context to stop or interrupt when done: not modelled");
     if (field(w[1], 12, 8) || field(w[1], 24, 3))
         report_unmodelled("xbox360 XMA decoder", "loop or skip subframes set: whole frames decoded and written");
+    // A service that finds no input and nothing left to write: the output buffer let go (no longer
+    // valid), which tells the guest the stream has drained (as Xenia's notes have the decoder do at
+    // a pass's start, documentation only). The pass that uses the input up keeps it valid where the
+    // ring has room, so the guest reads the last samples first. Just Cause 2's voices wait for this
+    // at a stream's end: with the buffer kept valid, its first cutscene stopped at full speed.
+    if (field(w[1], 31, 1) && !c.pending && !field(w[0], 20, 1) && !field(w[0], 21, 1)) {
+        set_field(w[1], 31, 1, 0);
+        return;
+    }
     // At most a few frames a service: a ring holds at most 31 blocks, under four stereo frames.
     for (u32 guard = 0; guard < 64; ++guard) {
         if (!field(w[1], 31, 1)) return; // no output buffer

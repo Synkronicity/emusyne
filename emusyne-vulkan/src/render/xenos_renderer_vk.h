@@ -374,6 +374,9 @@ private:
         // RAM as they are at retirement, or (export_verify) compared with RAM's.
         bool exported{}, export_verify{};
         std::vector<u8> export_expected;
+        // The destination's bytes as captured (the copy's start): only the bytes the export changed
+        // go into RAM, so the CPU's writes there since the capture stand.
+        std::vector<u8> export_base;
         u64 export_vs{};
         // ... from a 2:10:10:10 unsigned normalised target: its pixels the host's 10:10:10:2 words, 4 bytes, not halves.
         bool packed10{};

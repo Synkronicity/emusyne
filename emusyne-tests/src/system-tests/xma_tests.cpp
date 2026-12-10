@@ -428,6 +428,15 @@ int main() {
         check(((get(0) >> 27) & 31) == 12, "contexts: twelve subframes written (12 blocks)");
         check(!((get(0) >> 20) & 1) && (get(4) >> 31) == 1, "contexts: buffer 0 used up, buffer 1 current");
         check((get(1) >> 31) == 1, "contexts: the output ring not full, still valid");
+        {
+            // The next service finds no input and nothing to write: the output buffer let go
+            // (the stream drained), the ring and the offsets as they were.
+            std::vector<u8> next(ram);
+            std::swap(next, ram);
+            x.service(ram.data(), ram.size(), ctx);
+            check((get(1) >> 31) == 0 && ((get(0) >> 27) & 31) == 12 && x.frames == 3, "contexts: drained, the output buffer let go");
+            std::swap(next, ram);
+        }
         // The ring's samples: the frames' own decoding, to 16 bits.
         XMA::stream s;
         s.reset(48000, 1);

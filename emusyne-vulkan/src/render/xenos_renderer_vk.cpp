@@ -2604,7 +2604,22 @@ void xenos_renderer::retire(in_flight &slot) {
                     }
                 }
             } else {
-                std::memcpy(memory->ram + r.address, copy, r.extent);
+                // The bytes it changed, eight at a time where none did.
+                u8 *ram = memory->ram + r.address;
+                const u8 *base = r.export_base.data();
+                const u32 known = static_cast<u32>(std::min<size_t>(r.export_base.size(), r.extent));
+                u32 i = 0;
+                for (; i + 8 <= known; i += 8) {
+                    u64 a, b;
+                    std::memcpy(&a, copy + i, 8);
+                    std::memcpy(&b, base + i, 8);
+                    if (a == b) continue;
+                    for (u32 k = 0; k < 8; ++k)
+                        if (copy[i + k] != base[i + k]) ram[i + k] = copy[i + k];
+                }
+                for (; i < known; ++i)
+                    if (copy[i] != base[i]) ram[i] = copy[i];
+                if (known < r.extent) std::memcpy(ram + known, copy + known, r.extent - known);
             }
             free_buffer(r.data);
             continue;
@@ -4170,6 +4185,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         rb.exported = true;
         rb.export_verify = c.export_verify;
         if (c.export_verify) rb.export_expected = c.export_expected;
+        else rb.export_base.assign(captured.begin(), captured.begin() + std::min<size_t>(captured.size(), c.export_bytes));
         rb.export_vs = c.vs->hash;
         slot.readbacks.push_back(std::move(rb));
         const VkDescriptorSet set = compute_set(export_set_layout, {vertices.handle, constants.handle, indices.handle, dest.handle});

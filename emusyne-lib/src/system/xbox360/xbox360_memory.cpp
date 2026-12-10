@@ -4,6 +4,8 @@
 #include <bit>
 #include <cstdio>
 #include <cstring>
+#include <set>
+#include <tuple>
 #include <cstdlib>
 #include <map>
 #include <mutex>
@@ -804,6 +806,16 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
         sfcx.ram_size = ram ? RAM_SIZE : 0;
         sfcx.settle_context = this;
         sfcx.settle_ram = [](void *m, u32 physical, u32 bytes) { static_cast<core *>(m)->settle_kept(physical, bytes); };
+    }
+    if (device == xma_bar && xmad.trace) {
+        // XBOX360_XMA_TRACE: each place in the guest's code that reaches a decoder register (its
+        // thread, pc and link register), the first time only.
+        static std::set<std::tuple<u32, bool, u32, u32>> seen;
+        const PPC::core &by = cpu();
+        const u32 pc = static_cast<u32>(by.regs.pc), lr = static_cast<u32>(by.regs.lr);
+        if (seen.size() < 4096 && seen.insert({offset, writing, pc, lr}).second)
+            std::fprintf(stderr, "[xma] %s +0x%03x by thread %u pc %08x lr %08x (value %08x)\n", writing ? "write" : "read", offset,
+                         static_cast<unsigned>(&by - threads.data()), pc, lr, writing ? static_cast<u32>(swap_lanes(value, 4)) : 0u);
     }
     if (writing && device == xma_bar && offset >= 0x140 && offset <= 0x164 && !(offset & 3)) {
         // A kick: the contexts named run (xbox360_xma.h), served from the next millisecond.
