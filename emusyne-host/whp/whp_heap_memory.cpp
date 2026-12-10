@@ -11,6 +11,7 @@
 extern "C" bool whp_visit_allocator_metadata(bool (*)(void *, size_t));
 extern "C" bool whp_manage_allocator_arena(void *, size_t);
 extern "C" size_t whp_release_allocator_arena(void);
+extern "C" size_t whp_purge_held_segments(void);
 namespace whp::heap_memory {
 namespace {
 void *arena{};
@@ -50,8 +51,11 @@ bool initialize(size_t capacity) {
 size_t release_free() {
     if (!arena || whp::initialized()) return 0;
     mi_collect(true);
+    const size_t purged = whp_purge_held_segments();
     const size_t released = whp_release_allocator_arena();
-    if (console_diagnostics) std::fprintf(stderr, "[whp-heap] %zu MiB decommitted\n", released >> 20);
+    if (console_diagnostics)
+        std::fprintf(stderr, "[whp-heap] %zu MiB decommitted, %zu MiB of it free spans in held segments\n",
+                     (released + purged) >> 20, purged >> 20);
     return released;
 }
 
