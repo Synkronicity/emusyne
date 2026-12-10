@@ -31,6 +31,12 @@ struct texture_key_hash {
     }
 };
 texture_key texture_key_of(const graphics::tex_stage_t &stage);
+// A texture's bytes by XXH3-128 over them, seeded with their count: what names a version of a texture.
+struct texture_content {
+    u64 low{}, high{};
+    bool operator==(const texture_content &) const = default;
+};
+texture_content texture_content_of(const std::vector<u8> &bytes);
 
 struct command_spares {
     static constexpr size_t kept = 3;
@@ -77,6 +83,7 @@ struct render_batch {
     struct texture_switch {
         u32 command{};
         texture_image image;
+        texture_content content;
     };
     std::vector<texture_switch> texture_switches;
     // The stages (bit n: stage n) of a command that sample a texture's snapshot: memory then held no target's

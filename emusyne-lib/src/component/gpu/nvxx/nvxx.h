@@ -285,6 +285,7 @@ struct core {
             texture_key key;
             u32 until{};
             std::vector<u8> bytes;
+            texture_content content;
         };
         std::vector<texture_snapshot> texture_snapshots;
         u64 snapshot_bytes{}, kept_textures{};

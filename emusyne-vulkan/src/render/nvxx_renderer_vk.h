@@ -985,34 +985,28 @@ private:
     const NVxx::graphics::render_command *switch_textures(NVxx::render_batch &batch, size_t &next);
     // The images switches replaced, by texture and bytes, for a later switch to the same bytes: a game that writes
     // each sprite into one texture before it draws it (SNK vs. Capcom: SVC Chaos) writes the same pixels there again
-    // and again. The least recently switched to go once they pass the budget. A kept image keeps the bytes it was
-    // made from: the hash finds it, the bytes decide (the hash of the same blocks in another order can be the same).
+    // and again. The least recently switched to go once they pass the budget.
     struct version_key {
         NVxx::texture_key key;
-        u64 content{};
+        NVxx::texture_content content;
         bool operator==(const version_key &) const = default;
     };
     struct version_key_hash {
         size_t operator()(const version_key &v) const {
-            return NVxx::texture_key_hash{}(v.key) ^ static_cast<size_t>(v.content * 0x9e3779b97f4a7c15ull);
+            return NVxx::texture_key_hash{}(v.key) ^ static_cast<size_t>(v.content.low);
         }
     };
     struct kept_version {
         gpu_texture texture;
-        std::vector<u8> bytes;
         u64 used{};
     };
     std::unordered_map<version_key, kept_version, version_key_hash> kept_versions;
-    // The bytes a switch gave a texture and their hash, while it holds them.
-    struct switched_bytes {
-        u64 content{};
-        std::vector<u8> bytes;
-    };
-    std::unordered_map<NVxx::texture_key, switched_bytes, NVxx::texture_key_hash> switched_content;
+    // The content a switch gave a texture, while it holds it.
+    std::unordered_map<NVxx::texture_key, NVxx::texture_content, NVxx::texture_key_hash> switched_content;
     size_t kept_version_bytes{};
     u64 version_serial{};
     static constexpr size_t version_budget = static_cast<size_t>(64) << 20;
-    void keep_version(const NVxx::texture_key &key, switched_bytes &&made_from, gpu_texture &&texture);
+    void keep_version(const version_key &version, gpu_texture &&texture);
     void stage_textures(const NVxx::render_batch &batch);
     gpu_texture make_texture(u32 width, u32 height, u32 layers,
                              const std::vector<u8> &rgba, u32 levels = 1, u32 depth = 0,

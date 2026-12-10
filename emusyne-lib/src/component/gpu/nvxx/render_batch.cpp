@@ -6,11 +6,18 @@
 #include <algorithm>
 #include <cstring>
 #include <cstdio>
+#define XXH_INLINE_ALL
+#include "vendor/xxhash/xxhash.h"
 
 namespace NVxx {
 texture_key texture_key_of(const graphics::tex_stage_t &stage) {
     const u32 color = (stage.format >> 8) & 0xff;
     return {stage.offset, stage.format, stage.control1, stage.image_rect, color == 0x0b ? stage.palette : 0};
+}
+
+texture_content texture_content_of(const std::vector<u8> &bytes) {
+    const XXH128_hash_t hash = XXH3_128bits_withSeed(bytes.data(), bytes.size(), bytes.size());
+    return {hash.low64, hash.high64};
 }
 
 namespace {
@@ -270,7 +277,7 @@ void render_source::add_snapshots(core &gpu, render_batch &batch) {
     for (auto &snapshot : gpu.host.texture_snapshots) {
         const auto [at, added] = kept_keys.try_emplace(snapshot.key);
         at->second.bytes = snapshot.bytes.size();
-        batch.texture_switches.push_back({added ? 0 : at->second.until, {snapshot.key, std::move(snapshot.bytes)}});
+        batch.texture_switches.push_back({added ? 0 : at->second.until, {snapshot.key, std::move(snapshot.bytes)}, snapshot.content});
         at->second.until = snapshot.until;
     }
     for (size_t n = 0; n < batch.commands.size(); ++n)
@@ -315,7 +322,8 @@ void render_source::add_snapshots(core &gpu, render_batch &batch) {
         image.bytes.resize(read.bytes + read.palette_bytes);
         std::memcpy(image.bytes.data(), memory + read.physical, read.bytes);
         if (read.palette_bytes) std::memcpy(image.bytes.data() + read.bytes, memory + read.palette, read.palette_bytes);
-        batch.texture_switches.push_back({state.until, std::move(image)});
+        const texture_content bytes_content = texture_content_of(image.bytes);
+        batch.texture_switches.push_back({state.until, std::move(image), bytes_content});
     }
     std::stable_sort(batch.texture_switches.begin(), batch.texture_switches.end(),
                      [](const auto &a, const auto &b) { return a.command < b.command; });

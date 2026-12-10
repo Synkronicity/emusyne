@@ -330,6 +330,7 @@ bool core::keep_texture_reads(u64 begin, u64 end) {
         std::memcpy(snapshot.bytes.data(), memory + range.base, texels);
         if (range.palette < range.palette_end)
             std::memcpy(snapshot.bytes.data() + texels, memory + range.palette, static_cast<size_t>(range.palette_end - range.palette));
+        snapshot.content = texture_content_of(snapshot.bytes);
         host.texture_reads.erase(read);
     }
     host.kept_textures += kept.size();

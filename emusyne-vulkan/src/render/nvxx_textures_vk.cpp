@@ -677,24 +677,21 @@ const NVxx::graphics::render_command *NVxx_renderer::switch_textures(NVxx::rende
     const u32 command = switches[next].command;
     for (; next < switches.size() && switches[next].command == command; ++next) {
         auto &image = switches[next].image;
-        const u64 content = NVxx::hash_memory(image.bytes.data(), image.bytes.size(), 0, image.bytes.size(), 0);
+        const NVxx::texture_content content = switches[next].content;
         gpu_texture &texture = textures[image.key];
         // The draws recorded before still sample the old image.
-        const auto [was, added] = switched_content.try_emplace(image.key);
-        if (!added && texture.view && !texture.undecodable) keep_version(image.key, std::move(was->second), std::move(texture));
+        const auto [was, added] = switched_content.try_emplace(image.key, content);
+        if (!added && texture.view && !texture.undecodable) keep_version({image.key, was->second}, std::move(texture));
         else if (texture.image || texture.view) defer_destroy([this, old = texture]() mutable { destroy_texture(old); });
         texture = {};
         switched_textures.add(1);
-        was->second.content = content;
-        if (const auto kept = kept_versions.find({image.key, content});
-            kept != kept_versions.end() && kept->second.bytes == image.bytes) {
+        was->second = content;
+        if (const auto kept = kept_versions.find({image.key, content}); kept != kept_versions.end()) {
             texture = std::move(kept->second.texture);
-            kept_version_bytes -= texture_image_bytes(texture) + kept->second.bytes.size();
-            was->second.bytes = std::move(kept->second.bytes);
+            kept_version_bytes -= texture_image_bytes(texture);
             kept_versions.erase(kept);
             reused_versions.add(1);
         } else {
-            was->second.bytes = image.bytes;
             texture.source = std::move(image.bytes);
         }
     }
@@ -706,7 +703,7 @@ const NVxx::graphics::render_command *NVxx_renderer::switch_textures(NVxx::rende
         for (const auto &[used, key] : by_use) {
             if (kept_version_bytes <= version_budget / 4 * 3) break;
             const auto found = kept_versions.find(key);
-            kept_version_bytes -= texture_image_bytes(found->second.texture) + found->second.bytes.size();
+            kept_version_bytes -= texture_image_bytes(found->second.texture);
             defer_destroy([this, old = found->second.texture]() mutable { destroy_texture(old); });
             kept_versions.erase(found);
         }
@@ -714,16 +711,14 @@ const NVxx::graphics::render_command *NVxx_renderer::switch_textures(NVxx::rende
     return next < switches.size() ? batch.commands.data() + switches[next].command : nullptr;
 }
 
-void NVxx_renderer::keep_version(const NVxx::texture_key &key, switched_bytes &&made_from, gpu_texture &&texture) {
-    auto [at, added] = kept_versions.try_emplace({key, made_from.content});
-    // Other bytes of the same hash: the newer image takes the place.
+void NVxx_renderer::keep_version(const version_key &version, gpu_texture &&texture) {
+    auto [at, added] = kept_versions.try_emplace(version);
     if (!added) {
-        kept_version_bytes -= texture_image_bytes(at->second.texture) + at->second.bytes.size();
+        kept_version_bytes -= texture_image_bytes(at->second.texture);
         defer_destroy([this, old = at->second.texture]() mutable { destroy_texture(old); });
     }
-    kept_version_bytes += texture_image_bytes(texture) + made_from.bytes.size();
+    kept_version_bytes += texture_image_bytes(texture);
     at->second.texture = std::move(texture);
-    at->second.bytes = std::move(made_from.bytes);
     at->second.used = ++version_serial;
 }
 
@@ -872,7 +867,12 @@ NVxx_renderer::gpu_texture *NVxx_renderer::get_texture(const NVxx::graphics::tex
         }
         made = make_texture(width, height, layers, pixels, levels, 0, format);
     }
-    if (!made.view) return fail();
+    if (!made.view) {
+        static bool said = false;
+        if (!said) std::fprintf(stderr, "[nvxx] a texture's image could not be made (its allocation failed): it samples white\n");
+        said = true;
+        return fail();
+    }
     texture = std::move(made);
     return &texture;
 }
