@@ -284,7 +284,10 @@ struct graphics {
     // (fetched_mask), so a draw costs their copy, not a decode.
     std::array<std::array<u8, 16>, 16> fetched_raw{};
     std::array<u32, 16> fetched_format{};
+    // Bit a: fetched_raw[a] holds the bytes. Bit 16 + a alone: a draw composed from targets (core::gather_composed)
+    // fetched them, from fetched_at[a], before the targets' pixels reached memory.
     u32 fetched_mask{};
+    std::array<u32, 16> fetched_at{};
     std::vector<std::array<std::array<f32, 4>, 16>> imm_vertices;
     std::array<u32, 0x4000> regs{};
     // Front-end interface status, the channel/fifo-hold handshake: the driver controls its
@@ -367,7 +370,7 @@ struct graphics {
     X(zpass_pixel_count_enable) X(blend_color) X(polygon_offset_factor) X(polygon_offset_bias) X(clip_min) \
     X(clip_max) X(zmin_max_control) X(raster) X(unk_09f8) X(unk_1d80) X(unk_1d84) X(shadow_zslope_threshold) \
     X(transform_program_cxt_write_enable) X(surface) X(imm_value) X(imm_given) X(imm_populated) \
-    X(fetched_raw) X(fetched_format) X(fetched_mask)
+    X(fetched_raw) X(fetched_format) X(fetched_mask) X(fetched_at)
 struct kelvin_context {
 #define NVXX_KELVIN_FIELD(name) decltype(graphics::name) name{};
     NVXX_KELVIN_CONTEXT(NVXX_KELVIN_FIELD)

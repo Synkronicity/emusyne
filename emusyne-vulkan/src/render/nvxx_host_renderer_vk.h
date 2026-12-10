@@ -223,6 +223,7 @@ private:
     std::unordered_map<target_key, std::pair<u64, u32>, target_key_hash> overlay_sources;
     static constexpr u32 overlay_source_runs = 32;
     std::vector<NVxx::render_batch::overlay_source> overlays_over(u64 begin, u64 end) const;
+    std::vector<NVxx::render_batch::vertex_overlay> compose_vertex_reads(NVxx::core &gpu);
     static bool clears_whole(const NVxx::graphics::render_command &command, std::pair<u32, u32> size);
     bool cleared_before_use(NVxx::core &gpu, const std::vector<NVxx::graphics::render_command> &commands,
                             const target_key &key, std::pair<u32, u32> size);

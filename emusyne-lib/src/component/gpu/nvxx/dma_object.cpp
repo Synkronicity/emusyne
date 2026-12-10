@@ -83,6 +83,20 @@ const u8 *core::dma_bytes(const dma_address &at, u32 size) {
     return port.memory(port.context) + local;
 }
 
+const u8 *core::vertex_dma_bytes(const dma_address &at, u32 size, pending_vertices pending, bool &composed) {
+    if (!local_target(at)) return dma_bytes(at, size);
+    const u32 local = port.backing_address ? port.backing_address(port.context, at.address) : at.address;
+    if (!port.memory || static_cast<u64>(local) + size > memory_size) return nullptr;
+    hand_over_for(local, static_cast<u64>(local) + size, false);
+    if (stores_waiting(local, local + size)) {
+        if (pending == pending_vertices::settle || !composable(local, local + size)) settle_now(local, local + size);
+        else if (pending == pending_vertices::refuse) return nullptr;
+        else composed = true;
+    }
+    settle_reports(local, static_cast<u64>(local) + size);
+    return port.memory(port.context) + local;
+}
+
 bool core::dma_store(const dma_address &at, const void *data, u32 size) {
     if (!local_target(at)) {
         system_access(at, size, true);

@@ -72,6 +72,14 @@ struct render_batch {
         std::vector<overlay_source> overlays;
     };
     std::vector<texture_image> textures;
+    // A draw's raw vertex bytes (commands[command]'s, from raw_at) that memory at base held, the overlays' pixels to
+    // compose over them before the draw is decoded (core::gather_composed).
+    struct vertex_overlay {
+        u32 command{}, raw_at{}, bytes{};
+        u64 base{};
+        std::vector<overlay_source> overlays;
+    };
+    std::vector<vertex_overlay> vertex_overlays;
     std::vector<texture_key> evictions;
     // PCRTC's start, the CRTC's geometry
     struct display_state {

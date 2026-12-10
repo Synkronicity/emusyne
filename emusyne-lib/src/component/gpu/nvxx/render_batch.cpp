@@ -171,6 +171,7 @@ render_batch render_source::take(core &gpu, bool display) {
     batch.spares = spares;
     batch.commands = std::move(gpu.host.render_commands);
     gpu.host.render_commands.clear();
+    gpu.host.composed_reads.clear();
 #if defined(NVXX_KEPT_VERTICES)
     batch.raw_table = std::move(gpu.host.raw_table);
     gpu.host.raw_table.clear();

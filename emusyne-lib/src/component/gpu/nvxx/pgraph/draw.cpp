@@ -58,20 +58,21 @@ void imm_finish(graphics &pgraph) {
 
 void imm_set(graphics &pgraph, u32 attribute) {
     pgraph.imm_given[attribute] = pgraph.imm_populated[attribute] = true;
-    pgraph.fetched_mask &= ~(1u << attribute);
+    pgraph.fetched_mask &= ~(0x10001u << attribute);
 }
 
 // The values a draw's last fetched vertex left, for the attributes this draw leaves out.
-void take_fetched(graphics &pgraph, const std::array<bool, 16> &supplied) {
+void take_fetched(core &gpu, graphics &pgraph, const std::array<bool, 16> &supplied) {
     for (u32 a = 0; a < 16; ++a) {
-        if (!((pgraph.fetched_mask >> a) & 1) || supplied[a]) continue;
+        if (!((pgraph.fetched_mask >> a) & 0x10001u) || supplied[a]) continue;
+        if (!((pgraph.fetched_mask >> a) & 1)) gpu.refetch_composed(a);
         const u32 format = pgraph.fetched_format[a], type = format & 0xf;
         std::array<f32, 4> value{0, 0, 0, 1};
         for (u32 c = 0; c < vertex_components(type, (format >> 4) & 0xf); ++c)
             value[c] = decode_component(pgraph.fetched_raw[a].data(), type, c);
         pgraph.imm_value[a] = value;
         pgraph.imm_given[a] = true;
-        pgraph.fetched_mask &= ~(1u << a);
+        pgraph.fetched_mask &= ~(0x10001u << a);
     }
 }
 
@@ -81,7 +82,7 @@ void keep_last_decoded(graphics &pgraph, const graphics::draw_capture_t &capture
         if (capture.slot[a] < 0) continue;
         pgraph.imm_value[a] = capture.vertices[static_cast<size_t>(last_record) * capture.stride + static_cast<u32>(capture.slot[a])];
         pgraph.imm_given[a] = true;
-        pgraph.fetched_mask &= ~(1u << a);
+        pgraph.fetched_mask &= ~(0x10001u << a);
     }
 }
 
@@ -135,8 +136,9 @@ bool legacy_attribute_method(graphics &pgraph, u32 method, u32 parameter) {
 // source leaves out. The rest take one value for every vertex: the attribute's current value, if
 // one was ever given, else (0, 0, 0, 1); it outlasts BEGIN: the OpenGL driver sets the current
 // colour once for the draws after it.
-void lay_out_vertices(graphics &pgraph, graphics::draw_capture_t &capture, u32 records, const std::array<bool, 16> &supplied) {
-    if (pgraph.fetched_mask) take_fetched(pgraph, supplied);
+void lay_out_vertices(core &gpu, graphics::draw_capture_t &capture, u32 records, const std::array<bool, 16> &supplied) {
+    graphics &pgraph = gpu.pgraph;
+    if (pgraph.fetched_mask) take_fetched(gpu, pgraph, supplied);
     capture.stride = 0;
     for (u32 a = 0; a < 16; ++a) {
         capture.constant[a] = {0, 0, 0, 1};
@@ -289,7 +291,7 @@ core::method_outcome core::draw_method(u32 method, u32 parameter) {
         u32 vertex_count = 0;
         if (have_imm) {
             vertex_count = static_cast<u32>(pgraph.imm_vertices.size());
-            lay_out_vertices(pgraph, capture, vertex_count, pgraph.imm_populated);
+            lay_out_vertices(*this, capture, vertex_count, pgraph.imm_populated);
             for (u32 a = 0; a < 16; ++a) capture.vfmt[a] = pgraph.imm_given[a] ? ((4u << 4) | 2u) : 0u;
             for (u32 i = 0; i < vertex_count; ++i) for (u32 a = 0; a < 16; ++a)
                 if (capture.slot[a] >= 0) capture.vertices[static_cast<size_t>(i) * capture.stride + static_cast<u32>(capture.slot[a])] = pgraph.imm_vertices[i][a];
@@ -313,7 +315,7 @@ core::method_outcome core::draw_method(u32 method, u32 parameter) {
             vertex_count = vertex_bytes ? static_cast<u32>(pgraph.inline_array.size() * 4 / vertex_bytes) : 0;
             std::array<bool, 16> supplied{};
             for (u32 a = 0; a < 16; ++a) supplied[a] = attribute_count[a] != 0;
-            lay_out_vertices(pgraph, capture, vertex_count, supplied);
+            lay_out_vertices(*this, capture, vertex_count, supplied);
             for (u32 a = 0; a < 16; ++a) {
                 if (!attribute_count[a]) continue;
                 const u32 type = pgraph.vertex_arrays[a].format & 0xf, slot = static_cast<u32>(capture.slot[a]);
@@ -419,7 +421,9 @@ bool core::find_vertex_source(u32 count, u32 first, const u32 *elements, vertex_
         const u32 element = vertex_element_bytes(type, size);
         // Offset bit 31 picks the DMA object.
         const u64 start = static_cast<u64>(vertex_array.offset & 0x7fffffffu) + static_cast<u64>(low) * stride, span = static_cast<u64>(high - low) * stride + element;
-        const u8 *base = start + span <= 0x80000000ull ? vertex_bytes(objects, vertex_array.offset + low * stride, static_cast<u32>(span)) : nullptr;
+        // Memory colour targets will cover once their stores land: the draw is composed (gather_composed).
+        const u8 *base = start + span <= 0x80000000ull ? vertex_bytes(objects, vertex_array.offset + low * stride, static_cast<u32>(span),
+                                                                      pending_vertices::refuse) : nullptr;
         if (!base) return false;
         spans[nspans++] = {base, span, a};
     }
@@ -502,7 +506,7 @@ void core::gather_array_attributes(graphics::draw_capture_t &capture, u32 count,
     for (u32 a = 0; a < 16; ++a) supplied[a] = ((pgraph.vertex_arrays[a].format >> 4) & 0xf) != 0;
     if (!count || !source) {
         if (count) gather_array_attributes_now(capture, count, first, elements);
-        else lay_out_vertices(pgraph, capture, 0, supplied);
+        else lay_out_vertices(*this, capture, 0, supplied);
         return;
     }
     const auto reuse = [](auto &storage, auto &spares) {
@@ -524,7 +528,7 @@ void core::gather_array_attributes(graphics::draw_capture_t &capture, u32 count,
         capture.raw_indices.assign(elements, elements + count);
     }
     capture.raw_pending = true;
-    lay_out_vertices(pgraph, capture, 0, supplied);
+    lay_out_vertices(*this, capture, 0, supplied);
 }
 
 template<class Make> void append_each(std::vector<u32> &to, u32 count, Make &&make) {
@@ -626,7 +630,7 @@ void core::gather_array_attributes_now(graphics::draw_capture_t &capture, u32 co
     std::array<bool, 16> supplied{};
     for (u32 a = 0; a < 16; ++a) supplied[a] = ((pgraph.vertex_arrays[a].format >> 4) & 0xf) != 0;
     if (!count) {
-        lay_out_vertices(pgraph, capture, 0, supplied);
+        lay_out_vertices(*this, capture, 0, supplied);
         return;
     }
     u32 low = first, high = first + (count - 1);
@@ -660,7 +664,7 @@ void core::gather_array_attributes_now(graphics::draw_capture_t &capture, u32 co
         }
     }
     const u32 records = elements ? static_cast<u32>(distinct.size()) : count;
-    lay_out_vertices(pgraph, capture, records, supplied);
+    lay_out_vertices(*this, capture, records, supplied);
     draw_objects objects(*this);
     for (u32 a = 0; a < 16; ++a) {
         if (!supplied[a]) continue;
@@ -669,7 +673,13 @@ void core::gather_array_attributes_now(graphics::draw_capture_t &capture, u32 co
         const u32 element = vertex_element_bytes(type, size), slot = static_cast<u32>(capture.slot[a]);
         // Offset bit 31 picks the DMA object.
         const u64 start = static_cast<u64>(vertex_array.offset & 0x7fffffffu) + static_cast<u64>(low) * stride, span = static_cast<u64>(high - low) * stride + element;
-        const u8 *base = start + span <= 0x80000000ull ? vertex_bytes(objects, vertex_array.offset + low * stride, static_cast<u32>(span)) : nullptr;
+        bool composed = false;
+        const u8 *base = start + span <= 0x80000000ull ? vertex_bytes(objects, vertex_array.offset + low * stride, static_cast<u32>(span),
+                                                                      pending_vertices::compose, &composed) : nullptr;
+        if (composed) {
+            if (gather_composed(capture, count, first, elements, supplied)) return;
+            base = vertex_bytes(objects, vertex_array.offset + low * stride, static_cast<u32>(span));
+        }
         decode_attribute(type, size, records, capture.vertices.data() + slot, capture.stride, [&](u32 r) -> const u8 * {
             const u32 index = elements ? distinct[r] : first + r;
             return base ? base + static_cast<size_t>(index - low) * stride : vertex_bytes(objects, vertex_array.offset + index * stride, element);
@@ -723,7 +733,10 @@ void core::submit_draw(graphics::draw_capture_t &&s) {
     if (!host.render_commands.empty())
         if (const auto *last = std::get_if<graphics::draw_capture_t>(&host.render_commands.back()))
             s.alike_last = scan_alike(s, *last);
-    if (!s.raw_pending) host.same_state_serial = 0;
+    if (!s.raw_pending) {
+        host.same_state_serial = 0;
+        if (host.raw_owed) take_owed_reads(s);
+    }
     host.same_state_samples_own = 0;
 #if defined(NVXX_KEPT_VERTICES)
     if (nruns) {
@@ -737,12 +750,114 @@ void core::submit_draw(graphics::draw_capture_t &&s) {
     host.same_state_at = host.render_commands.size();
 }
 
-const u8 *core::vertex_bytes(draw_objects &objects, u32 offset, u32 size) {
+const u8 *core::vertex_bytes(draw_objects &objects, u32 offset, u32 size, pending_vertices pending, bool *composed) {
     // Offset bit 31 selects VERTEX_B.
     const u32 dma = pgraph.context_dma[offset >> 31 ? dma_vertex_b : dma_vertex_a];
     dma_address at;
     if (!dma || !objects.translate(dma, offset & 0x7fffffffu, size, at)) return nullptr;
-    return dma_bytes(at, size);
+    if (pending == pending_vertices::settle) return dma_bytes(at, size);
+    bool dropped = false;
+    return vertex_dma_bytes(at, size, pending, composed ? *composed : dropped);
+}
+
+// A draw whose vertices lie in memory pending colour targets cover, a target drawn and then read as vertices
+// (The Godfather's): its bytes are kept raw, and the batch's renderer composes the targets' pixels into them before
+// it decodes them (host.composed_reads), so the draw waits for no target. Each attribute's bytes are kept apart.
+// False, nothing kept, when an attribute's bytes cannot be had or are more than composed_vertex_bytes: the draw then
+// reads them as any other.
+bool core::gather_composed(graphics::draw_capture_t &capture, u32 count, u32 first, const u32 *elements,
+                           const std::array<bool, 16> &supplied) {
+    static constexpr u64 composed_vertex_bytes = 1u << 20;
+    u32 low = first, high = first + (count - 1);
+    if (elements) {
+        low = high = elements[0];
+        for (u32 i = 1; i < count; ++i) {
+            low = std::min(low, elements[i]);
+            high = std::max(high, elements[i]);
+        }
+    }
+    vertex_source source;
+    source.low = low;
+    source.high = high;
+    std::array<u32, 16> composed_at{};
+    u32 composed_mask = 0;
+    const u8 *const memory = port.memory(port.context);
+    draw_objects objects(*this);
+    host.owed_reads.clear();
+    for (u32 a = 0; a < 16; ++a) {
+        if (!supplied[a]) continue;
+        const auto &vertex_array = pgraph.vertex_arrays[a];
+        const u32 type = vertex_array.format & 0xf, size = (vertex_array.format >> 4) & 0xf, stride = (vertex_array.format >> 8) & 0xffffff;
+        const u64 start = static_cast<u64>(vertex_array.offset & 0x7fffffffu) + static_cast<u64>(low) * stride,
+                  span = static_cast<u64>(high - low) * stride + vertex_element_bytes(type, size);
+        bool composed = false;
+        const u8 *base = start + span <= 0x80000000ull && span <= composed_vertex_bytes
+                             ? vertex_bytes(objects, vertex_array.offset + low * stride, static_cast<u32>(span), pending_vertices::compose, &composed)
+                             : nullptr;
+        if (!base) {
+            host.owed_reads.clear();
+            return false;
+        }
+        source.raw_at[a] = static_cast<u32>(source.bytes);
+        source.runs[source.nruns++] = {base, static_cast<size_t>(span)};
+        if (composed) {
+            composed_mask |= 1u << a;
+            composed_at[a] = static_cast<u32>(base - memory);
+            host.owed_reads.push_back({0, static_cast<u32>(source.bytes), static_cast<u32>(span), composed_at[a]});
+        }
+        source.bytes += span;
+    }
+    auto &spares = host.raw_spares;
+    if (!capture.raw.capacity() && !spares.empty()) {
+        capture.raw.swap(spares.back());
+        spares.pop_back();
+    }
+    capture.raw.clear();
+    source.append(capture.raw);
+    capture.raw_at = source.raw_at;
+    for (u32 a = 0; a < 16; ++a) capture.raw_format[a] = pgraph.vertex_arrays[a].format;
+    capture.raw_low = low;
+    capture.raw_high = high;
+    capture.raw_first = first;
+    capture.raw_indices.clear();
+    if (elements) capture.raw_indices.assign(elements, elements + count);
+    capture.elements.clear();
+    lay_out_vertices(*this, capture, 0, supplied);
+    const u32 last = elements ? elements[count - 1] : first + count - 1;
+    keep_fetched(source, last);
+    for (u32 a = 0; a < 16; ++a) {
+        if (!((composed_mask >> a) & 1)) continue;
+        pgraph.fetched_mask = (pgraph.fetched_mask & ~(1u << a)) | (0x10000u << a);
+        pgraph.fetched_at[a] = composed_at[a] + (last - low) * ((pgraph.vertex_arrays[a].format >> 8) & 0xffffff);
+    }
+    // Its own command: submit_draw merges it with no other, then takes the owed reads (take_owed_reads).
+    capture.raw_pending = false;
+    host.raw_owed = true;
+    return true;
+}
+
+void core::take_owed_reads(graphics::draw_capture_t &draw) {
+    draw.raw_pending = true;
+    host.raw_owed = false;
+    const u32 command = static_cast<u32>(host.render_commands.size());
+    bool grew = false;
+    for (auto read : host.owed_reads) {
+        read.command = command;
+        host.composed_reads.push_back(read);
+        // A write to them before the batch is handed over waits for it: the renderer reads them then.
+        grew |= host.recorded_reads.add(read.base, static_cast<u64>(read.base) + read.bytes, memory_size);
+    }
+    host.owed_reads.clear();
+    if (grew) publish_pending();
+}
+
+void core::refetch_composed(u32 attribute) {
+    const u32 at = pgraph.fetched_at[attribute], format = pgraph.fetched_format[attribute];
+    const u32 bytes = std::min(vertex_element_bytes(format & 0xf, (format >> 4) & 0xf), 16u);
+    if (!port.memory || static_cast<u64>(at) + bytes > memory_size) return;
+    hand_over_for(at, static_cast<u64>(at) + bytes, false);
+    settle_memory(at, at + bytes);
+    std::memcpy(pgraph.fetched_raw[attribute].data(), port.memory(port.context) + at, bytes);
 }
 
 u32 core::local_address(u32 dma, u32 offset) {

@@ -276,7 +276,10 @@ void NVxx_host_renderer::flush(NVxx::core &gpu) {
     inspect_follow();
     const u32 flipped_at = gpu.host.flipped_at;
     for (const NVxx::texture_key &key : overlay_textures) source.resend_texture(key);
+    std::vector<NVxx::render_batch::vertex_overlay> vertex_overlays;
+    if (!gpu.host.composed_reads.empty()) vertex_overlays = compose_vertex_reads(gpu);
     NVxx::render_batch batch = source.take(gpu, false);
+    batch.vertex_overlays = std::move(vertex_overlays);
     if (batch.commands.empty()) {
         // A flip with nothing drawn since the last batch: the frame ends here, its targets read before the next batch.
         if (inspect_on && flipped_at != ~0u) inspect_close(gpu);
@@ -783,7 +786,7 @@ void NVxx_host_renderer::settle_shared_memory(NVxx::core &gpu) {
     }
     overlay_pool.clear();
     overlay_dead.clear();
-    if (overlay_targets.empty() && overlay_textures.empty()) return;
+    if (overlay_targets.empty() && overlay_textures.empty() && gpu.host.composed_reads.empty()) return;
     std::unordered_set<target_key, target_key_hash> seen;
     for (const auto &batch : targets.pending)
         for (const target_key &key : batch.keys) {
@@ -823,6 +826,29 @@ void NVxx_host_renderer::settle_shared_memory(NVxx::core &gpu) {
                 break;
             }
     }
+}
+
+// The vertex bytes the batch's draws read from memory pending colour targets covered (NVxx::core::gather_composed):
+// memory as it is now, a target stored since the read included, with the targets still pending to compose over it
+// (apply_overlays). Without overlays (eager stores, the Render Inspector's capture) the targets are stored first.
+std::vector<NVxx::render_batch::vertex_overlay> NVxx_host_renderer::compose_vertex_reads(NVxx::core &gpu) {
+    const bool overlays = lazy_stores && !inspect_on;
+    const u8 *const memory = gpu.port.memory(gpu.port.context);
+    std::vector<NVxx::render_batch::vertex_overlay> composed;
+    for (const auto &read : gpu.host.composed_reads) {
+        auto *draw = read.command < gpu.host.render_commands.size()
+                         ? std::get_if<NVxx::graphics::draw_capture_t>(&gpu.host.render_commands[read.command])
+                         : nullptr;
+        const u64 end = static_cast<u64>(read.base) + read.bytes;
+        if (!draw || static_cast<u64>(read.raw_at) + read.bytes > draw->raw.size() || end > gpu.memory_size) continue;
+        if (!overlays) settle(gpu, read.base, static_cast<u32>(end));
+        std::memcpy(draw->raw.data() + read.raw_at, memory + read.base, read.bytes);
+        if (!overlays) continue;
+        auto over = overlays_over(read.base, end);
+        if (!over.empty()) composed.push_back({read.command, read.raw_at, read.bytes, read.base, std::move(over)});
+    }
+    gpu.host.composed_reads.clear();
+    return composed;
 }
 
 std::vector<NVxx::render_batch::overlay_source> NVxx_host_renderer::overlays_over(u64 begin, u64 end) const {
@@ -1603,6 +1629,11 @@ void NVxx_host_renderer::publish_pending(NVxx::core &gpu) {
     ++gpu.host.pending_generation;
     targets.pending_memory(gpu.memory_size, gpu.host.store_pages, gpu.host.store_ranges, gpu.host.store_begin,
                            gpu.host.store_end);
+    // A batch's memory the pending colour targets cover takes their pixels composed in (apply_overlays), as its
+    // textures' does: the draws that read it as vertices wait for nothing (compose_vertex_reads).
+    gpu.host.compose_reads = lazy_stores && !inspect_on;
+    gpu.host.zeta_ranges.clear();
+    for (const auto &[offset, zeta] : pending_zetas) gpu.host.zeta_ranges.emplace_back(zeta.base, zeta.base + zeta.length);
     if (!pending_zetas.empty()) {
         auto &ranges = gpu.host.store_ranges;
         auto &pages = gpu.host.store_pages;

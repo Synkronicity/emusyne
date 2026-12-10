@@ -239,6 +239,7 @@ void NVxx_renderer::apply_overlays(NVxx::render_batch &batch) {
     }
     for (auto &image : batch.textures)
         if (!image.overlays.empty()) uncovered(image.overlays, image.base, image.bytes.size());
+    for (auto &read : batch.vertex_overlays) uncovered(read.overlays, read.base, read.bytes);
     // The textures no draw reads from memory keep memory as it is (with overlay_check, composed only to be compared).
     std::vector<u8> unread(batch.textures.size()), signed_reads(batch.textures.size());
     find_unread_textures(batch, unread, signed_reads);
@@ -280,6 +281,20 @@ void NVxx_renderer::apply_overlays(NVxx::render_batch &batch) {
         } else if (overlay_check) {
             on_cpu.push_back({&(cpu_textures[i] = image.bytes), image.base, &image.overlays});
         }
+    }
+    // Vertex bytes take the targets' pixels as a texture composed on the CPU does, before the draws are decoded.
+    std::vector<std::vector<u8>> vertex_memory(batch.vertex_overlays.size());
+    const auto raw_of = [&](const NVxx::render_batch::vertex_overlay &read) -> NVxx::graphics::draw_capture_t * {
+        auto *draw = read.command < batch.commands.size() ? std::get_if<NVxx::graphics::draw_capture_t>(&batch.commands[read.command])
+                                                          : nullptr;
+        return draw && static_cast<u64>(read.raw_at) + read.bytes <= draw->raw.size() ? draw : nullptr;
+    };
+    for (size_t i = 0; i < batch.vertex_overlays.size(); ++i) {
+        const auto &read = batch.vertex_overlays[i];
+        const auto *draw = raw_of(read);
+        if (!draw || read.overlays.empty()) continue;
+        vertex_memory[i].assign(draw->raw.begin() + read.raw_at, draw->raw.begin() + read.raw_at + read.bytes);
+        on_cpu.push_back({&vertex_memory[i], read.base, &read.overlays});
     }
     NVxx::render_batch read{};
     for (const auto &memory : on_cpu)
@@ -330,6 +345,10 @@ void NVxx_renderer::apply_overlays(NVxx::render_batch &batch) {
         }
     };
     for (const auto &memory : on_cpu) store_over(*memory.bytes, memory.at, *memory.overlays);
+    for (size_t i = 0; i < batch.vertex_overlays.size(); ++i)
+        if (auto *draw = raw_of(batch.vertex_overlays[i]); draw && !vertex_memory[i].empty())
+            std::memcpy(draw->raw.data() + batch.vertex_overlays[i].raw_at, vertex_memory[i].data(), vertex_memory[i].size());
+    batch.vertex_overlays.clear();
     if (overlay_check && composing.made.buffer) check_composed(batch, cpu_targets, cpu_textures);
     // Checked, an unread texture's image goes: the batch takes its memory as it is.
     for (size_t i = 0; i < batch.textures.size() && overlay_check; ++i) {
