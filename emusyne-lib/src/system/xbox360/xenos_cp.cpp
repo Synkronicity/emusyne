@@ -1449,10 +1449,24 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                     }
                 }
             } else {
-            std::fprintf(stderr, "[xenos probe] vs %016llx, %u indices: %s; viewport x %g %g y %g %g z %g %g, vte %08x\n",
-                         static_cast<unsigned long long>(probe_hash), initiator >> 16, ok ? "ran" : failed, f(CTX::PA_CL_VPORT_XSCALE),
+            // Its vertex fetches' streams: each slot once, its address and size (the fetch constant's
+            // dwords 0 and 1: address bits 2-31, words 2-25).
+            std::string streams;
+            if (loaded[0] && loaded[0]->parsed) {
+                u64 done_slots = 0;
+                for (const auto &st : loaded[0]->program.steps) {
+                    if (st.what != UCODE::step::kind::vertex_fetch || (done_slots >> st.vfetch.slot & 1)) continue;
+                    done_slots |= 1ull << st.vfetch.slot;
+                    char part[64];
+                    std::snprintf(part, sizeof part, " slot %u at %08x (%u words)", st.vfetch.slot, file[0x4800 + 2 * st.vfetch.slot] & ~3u,
+                                  (file[0x4800 + 2 * st.vfetch.slot + 1] >> 2) & 0xffffff);
+                    streams += part;
+                }
+            }
+            std::fprintf(stderr, "[xenos probe] frame %llu vs %016llx, %u indices: %s; viewport x %g %g y %g %g z %g %g, vte %08x; streams%s\n",
+                         static_cast<unsigned long long>(frame_now), static_cast<unsigned long long>(probe_hash), initiator >> 16, ok ? "ran" : failed, f(CTX::PA_CL_VPORT_XSCALE),
                          f(CTX::PA_CL_VPORT_XSCALE + 1), f(CTX::PA_CL_VPORT_XSCALE + 2), f(CTX::PA_CL_VPORT_XSCALE + 3),
-                         f(CTX::PA_CL_VPORT_XSCALE + 4), f(CTX::PA_CL_VPORT_XSCALE + 5), file[CTX::PA_CL_VTE_CNTL]);
+                         f(CTX::PA_CL_VPORT_XSCALE + 4), f(CTX::PA_CL_VPORT_XSCALE + 5), file[CTX::PA_CL_VTE_CNTL], streams.c_str());
             // XBOX360_VS_PROBE_CONSTANTS=n: its first n vertex shader constants too.
             static const long probe_constants = test_env("XBOX360_VS_PROBE_CONSTANTS") ? std::atol(test_env("XBOX360_VS_PROBE_CONSTANTS")) : 0;
             for (long k = 0; k < std::min<long>(probe_constants, 256); ++k)
