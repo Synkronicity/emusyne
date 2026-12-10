@@ -298,6 +298,13 @@ struct core {
         };
         std::unordered_map<texture_key, texture_read, texture_key_hash> texture_reads;
         size_t texture_reads_scanned{};
+        // Small textures kept as each draw that reads them is recorded (keep_texture_at_record): their pages stay
+        // out of recorded_reads, so the CPU writes them without a fault. Each key's last snapshot, and the keys the
+        // last recorded command kept, whose bytes a draw that joins it must still hold.
+        std::unordered_map<texture_key, size_t, texture_key_hash> recorded_snapshots;
+        std::unordered_set<texture_key, texture_key_hash> recorded_from_memory; // read as recorded_reads hands them over
+        std::vector<texture_key> last_command_kept;
+        std::vector<u8> record_scratch;
         page_set report_pages;
         u64 pending_generation{};
         // The folder of the game's shader pack, which the frontend names and the host renderer reads and
@@ -321,10 +328,19 @@ struct core {
         host.texture_reads_scanned = 0;
         host.snapshot_bytes = 0;
         host.snapshot_until = 0;
+        host.recorded_snapshots.clear();
+        host.recorded_from_memory.clear();
+        host.last_command_kept.clear();
     }
     // The most bytes of texture snapshots a recording holds before a write over its textures hands it over.
     static constexpr u64 snapshot_budget = static_cast<u64>(32) << 20;
+    // The most bytes of a texture and its palette kept as a draw is recorded (keep_texture_at_record).
+    static constexpr u64 record_snapshot_most = static_cast<u64>(64) << 10;
     bool keep_texture_reads(u64 begin, u64 end);
+    enum at_record : u8 { at_record_memory, at_record_kept, at_record_hand_over };
+    at_record keep_texture_at_record(const graphics::tex_stage_t &stage, const texture_layout &layout, u64 base, u64 palette,
+                                     u64 palette_bytes);
+    [[nodiscard]] bool kept_at_record_unchanged();
     std::vector<texture_key> kept_scratch;
     void flush_render_commands() {
         pull_job_tripwire("flush_render_commands");

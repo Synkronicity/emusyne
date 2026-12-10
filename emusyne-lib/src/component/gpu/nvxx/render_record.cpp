@@ -61,16 +61,31 @@ void core::note_recorded(const graphics::surface_t &surface, bool writes_colour,
             ++host.pending_generation;
         }
     }
-    for (u32 n = 0; n < stage_count; ++n) {
-        const auto &stage = stages[n];
-        if (!(stage.control0 & (1u << 30))) continue;
-        const texture_layout layout = layout_of(stage);
-        if (!layout.width || !layout.height) continue;
-        const u64 base = backing(stage.offset);
-        grew |= host.recorded_reads.add(base, base + static_cast<u64>(layout.face_bytes) * layout.faces, memory_size);
-        if (layout.color == 0x0b) {
-            const u64 palette = backing(stage.palette & ~0x3fu);
-            grew |= host.recorded_reads.add(palette, palette + (256u >> ((stage.palette >> 2) & 3)) * 4, memory_size);
+    const bool keep_at_record = keep_texture_versions.load(std::memory_order_relaxed);
+    for (bool again = true; again;) {
+        again = false;
+        host.last_command_kept.clear();
+        for (u32 n = 0; n < stage_count && !again; ++n) {
+            const auto &stage = stages[n];
+            if (!(stage.control0 & (1u << 30))) continue;
+            const texture_layout layout = layout_of(stage);
+            if (!layout.width || !layout.height) continue;
+            const u64 base = backing(stage.offset);
+            const bool indexed = layout.color == 0x0b;
+            const u64 palette = indexed ? backing(stage.palette & ~0x3fu) : 0;
+            const u64 palette_bytes = indexed ? (256u >> ((stage.palette >> 2) & 3)) * 4 : 0;
+            if (keep_at_record) {
+                const at_record kept = keep_texture_at_record(stage, layout, base, palette, palette_bytes);
+                if (kept == at_record_kept) continue;
+                if (kept == at_record_hand_over) {
+                    // The draw's stages begin again in a recording of their own.
+                    flush_render_commands();
+                    grew = again = true;
+                    continue;
+                }
+            }
+            grew |= host.recorded_reads.add(base, base + static_cast<u64>(layout.face_bytes) * layout.faces, memory_size);
+            if (indexed) grew |= host.recorded_reads.add(palette, palette + palette_bytes, memory_size);
         }
     }
     if (grew) publish_pending();
@@ -203,7 +218,7 @@ bool core::merge_draw(graphics::draw_capture_t &s, const graphics::raw_run *runs
 bool core::merge_draw(graphics::draw_capture_t &s) {
 #endif
     if (!s.raw_pending || !s.count || host.render_commands.empty() || host.flipped_at == host.render_commands.size() ||
-        host.snapshot_until == host.render_commands.size())
+        host.snapshot_until == host.render_commands.size() || !kept_at_record_unchanged())
         return false;
     auto *last = std::get_if<graphics::draw_capture_t>(&host.render_commands.back());
     const bool indexed = !s.raw_indices.empty();
@@ -227,7 +242,7 @@ bool core::merge_draw(graphics::draw_capture_t &s) {
 
 bool core::join_same_state(const vertex_source &source, u32 count, u32 first, const u32 *elements) {
     if (!count || host.same_state_serial != draw_state_serial || host.render_commands.size() != host.same_state_at ||
-        host.flipped_at == host.render_commands.size())
+        host.flipped_at == host.render_commands.size() || !kept_at_record_unchanged())
         return false;
     auto *last = std::get_if<graphics::draw_capture_t>(&host.render_commands.back());
     if (!last || !last->raw_pending ||
@@ -274,7 +289,9 @@ bool core::keep_texture_reads(u64 begin, u64 end) {
         if (!draw) continue;
         for (const auto &stage : draw->stages) {
             if (!(stage.control0 & (1u << 30))) continue;
-            const auto [read, added] = host.texture_reads.try_emplace(texture_key_of(stage));
+            const texture_key key = texture_key_of(stage);
+            if (host.recorded_snapshots.count(key)) continue; // kept at each draw (keep_texture_at_record)
+            const auto [read, added] = host.texture_reads.try_emplace(key);
             if (!added) continue;
             // The ranges note_recorded adds to recorded_reads.
             const texture_layout layout = layout_of(stage);
@@ -342,6 +359,90 @@ bool core::keep_texture_reads(u64 begin, u64 end) {
     // Every recorded read on these pages was a texture's, now kept.
     host.recorded_reads.remove(from, to);
     publish_pending();
+    return true;
+}
+
+// A small texture the recorded draw reads, kept now as its bytes are: the CPU's writes before the draw are in them, its
+// writes after it come after the GPU read it. A key is kept this way for the whole recording, from its first draw on:
+// its pages never enter recorded_reads, so the CPU writes the next sprite there without a fault, and the next draw that
+// reads the same bytes extends its snapshot. A key the recording read from memory first goes on so.
+// at_record_kept: kept; at_record_memory: the draw reads memory, as recorded_reads hands it over; at_record_hand_over:
+// a kept key that cannot be kept for this draw, so the recording goes to the renderer first.
+core::at_record core::keep_texture_at_record(const graphics::tex_stage_t &stage, const texture_layout &layout, u64 base,
+                                             u64 palette, u64 palette_bytes) {
+    const texture_key key = texture_key_of(stage);
+    const auto kept = host.recorded_snapshots.find(key);
+    const bool known = kept != host.recorded_snapshots.end();
+    if (!known && host.recorded_from_memory.count(key)) return at_record_memory;
+    const auto refuse = [&] {
+        if (known) return at_record_hand_over;
+        host.recorded_from_memory.insert(key);
+        return at_record_memory;
+    };
+    const u64 texels = static_cast<u64>(layout.face_bytes) * layout.faces;
+    const auto settled = [&](u64 a, u64 b) {
+        return a >= b || (b <= memory_size && !host.recorded_writes.overlaps(a, b) &&
+                          !stores_waiting(static_cast<u32>(a), static_cast<u32>(b)));
+    };
+    if (texels + palette_bytes > record_snapshot_most || host.flushes_at_flip() || !port.memory ||
+        layout.width > 4096 || layout.height > 4096 || depth_texture_bits(layout.color) || !settled(base, base + texels) ||
+        !settled(palette, palette + palette_bytes))
+        return refuse();
+    if (!known)
+        for (const auto &command : host.render_commands)
+            if (const auto *draw = std::get_if<graphics::draw_capture_t>(&command))
+                for (const auto &other : draw->stages)
+                    if ((other.control0 & (1u << 30)) && texture_key_of(other) == key) return refuse();
+    const u8 *const memory = port.memory(port.context);
+    auto &bytes = host.record_scratch;
+    bytes.resize(static_cast<size_t>(texels + palette_bytes));
+    std::memcpy(bytes.data(), memory + base, static_cast<size_t>(texels));
+    if (palette_bytes) std::memcpy(bytes.data() + texels, memory + palette, static_cast<size_t>(palette_bytes));
+    const texture_content content = texture_content_of(bytes);
+    const u32 until = static_cast<u32>(host.render_commands.size()) + 1;
+    if (known && host.texture_snapshots[kept->second].content == content) {
+        host.texture_snapshots[kept->second].until = until;
+        host.last_command_kept.push_back(key);
+        return at_record_kept;
+    }
+    if (host.snapshot_bytes + bytes.size() > snapshot_budget) return refuse();
+    auto &snapshot = host.texture_snapshots.emplace_back();
+    snapshot.key = key;
+    snapshot.until = until;
+    snapshot.bytes = bytes;
+    snapshot.content = content;
+    host.recorded_snapshots[key] = host.texture_snapshots.size() - 1;
+    host.snapshot_bytes += bytes.size();
+    ++host.kept_textures;
+    host.last_command_kept.push_back(key);
+    return at_record_kept;
+}
+
+// A draw that joins the last recorded command reads its textures as they were kept for it.
+bool core::kept_at_record_unchanged() {
+    if (host.last_command_kept.empty() || !port.memory) return true;
+    const u8 *const memory = port.memory(port.context);
+    for (const texture_key &key : host.last_command_kept) {
+        const auto kept = host.recorded_snapshots.find(key);
+        if (kept == host.recorded_snapshots.end()) return false;
+        const auto &snapshot = host.texture_snapshots[kept->second];
+        graphics::tex_stage_t stage{};
+        stage.offset = key.offset;
+        stage.format = key.format;
+        stage.control1 = key.control1;
+        stage.image_rect = key.image_rect;
+        stage.palette = key.palette;
+        const texture_layout layout = layout_of(stage);
+        const auto backing = [&](u32 local) -> u64 {
+            return port.backing_address ? port.backing_address(port.context, local) : local;
+        };
+        const u64 base = backing(stage.offset), texels = static_cast<u64>(layout.face_bytes) * layout.faces;
+        if (texels > snapshot.bytes.size() || std::memcmp(memory + base, snapshot.bytes.data(), static_cast<size_t>(texels)) != 0)
+            return false;
+        if (snapshot.bytes.size() > texels &&
+            std::memcmp(memory + backing(stage.palette & ~0x3fu), snapshot.bytes.data() + texels, snapshot.bytes.size() - texels) != 0)
+            return false;
+    }
     return true;
 }
 }
