@@ -137,6 +137,8 @@ std::string save_file_dialog(const char *title, const std::string &start, const 
 
 } // namespace
 
+std::vector<std::string> xbox_saves_page::game_places(imgui_emusyne_app &app) { return disc_places(app); }
+
 std::vector<std::string> xbox_saves_page::xemu_folders() {
     std::vector<std::string> folders;
 #if defined(_WIN32)

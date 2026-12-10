@@ -88,6 +88,8 @@ struct xbox_saves_page {
     my_texture *title_icon(imgui_emusyne_app &app, const xbox_saves::title_info &title);
     my_texture *save_icon(imgui_emusyne_app &app, const xbox_saves::title_info &title, const xbox_saves::save_info &save);
     static std::vector<std::string> xemu_folders();
+    // Where the Xbox games are (their discs give title keys): the recent games and their folders, the games folder.
+    static std::vector<std::string> game_places(imgui_emusyne_app &app);
 
 private:
     // The disk opened for the saves code, or null with blocked or message set.

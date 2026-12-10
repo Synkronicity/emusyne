@@ -115,6 +115,8 @@ extern char **environ;
 #include "helpers/serialize/serialize.h"
 #include "helpers/build_info.h"
 #include "helpers/work_pool.h"
+#include "xbox_saves_page.h"
+#include "xbox_save_files.h"
 #include "helpers/host_info.h"
 #include "perf_log.h"
 #include "console_log.h"
@@ -16489,17 +16491,65 @@ void imgui_emusyne_app::answer_xbox_disk_choice(xbox_disk_answer answer)
         choice.error = "That file is not an Xbox hard disk (a .qcow2, or a raw image xemu keeps as .bin or .img).";
         return;
     }
-    // Asked in the GUI itself (show_app_notice): on OK the game plays on it; Cancel goes back to the choice.
-    show_app_notice("Use an xemu hard disk",
+    // The console its saves were signed on (a game's non-roamable saves load with that console's EEPROM alone): this
+    // machine's EEPROM is the disk's NVRAM file's, else the BIOS folder's eeprom.bin its first start takes.
+    xbox_save_files::console_eeprom ours;
+    {
+        std::string why;
+        if (xbox_save_files::read_eeprom(source + ".nvram", ours, why)) {
+            ours.where = xbox_save_files::EW_nvram;
+        } else {
+            std::string bios = settings.get_bios_dir("xbox");
+            if (bios.empty()) bios = bios_default_dir("xbox");
+            if (xbox_save_files::read_eeprom(bios + "/eeprom.bin", ours, why))
+                ours.where = xbox_save_files::EW_chosen;
+            else
+                ours = {};
+        }
+    }
+    xbox_save_files::save_key_check keys;
+    {
+        jsm::waiting w("checking the disk's saves");
+        std::string why;
+        if (!xbox_save_files::check_save_keys(source, ours, xbox_save_files::indexed_title_keys(xbox_saves_page::game_places(*this)),
+                                              xbox_saves_page::xemu_folders(), keys, why))
+            std::fprintf(stderr, "[xbox] the disk's saves were not checked: %s\n", why.c_str());
+        else
+            std::fprintf(stderr, "[xbox] the disk's saves: %u verify with this console's EEPROM, %u with xemu's (%s), "
+                         "%u with no key here; %u games not in the library\n",
+                         keys.ours, keys.xemu, keys.xemu_eeprom.path.empty() ? "not found" : keys.xemu_eeprom.path.c_str(),
+                         keys.unverified, keys.titles_without_game);
+    }
+    std::string text =
         "Emusyne plays on this hard disk and writes to it, as xemu does. To keep the disk as it is now, "
         "choose Cancel, make a copy of it, and use the copy.\n\n"
         "Close xemu first: a disk cannot be open in both.\n\n"
-        "The save states xemu keeps in the disk stay as they are.\n\n"
-        "Saves that cannot be copied to another console are signed with the key in the console EEPROM. "
-        "For them, put the eeprom.bin from xemu in your Xbox BIOS folder before you start.",
-        {"OK", "Cancel"}, [this, source](int answer) {
+        "The save states xemu keeps in the disk stay as they are.";
+    std::vector<std::string> answers{"OK", "Cancel"};
+    const bool offer_xemu = keys.xemu > 0;
+    if (offer_xemu) {
+        text += "\n\n" + std::to_string(keys.xemu) +
+                (keys.xemu == 1 ? " save on it was signed by xemu's console. It loads"
+                                : " saves on it were signed by xemu's console. They load") +
+                " only with that console's EEPROM (" + keys.xemu_eeprom.path + "). Use that EEPROM for this disk?";
+        answers = {"Use xemu's EEPROM", "Keep this console's", "Cancel"};
+    } else if (keys.unverified > 0 && keys.ours == 0) {
+        text += "\n\nThis disk's saves were signed by another console, and no EEPROM here verifies them. Put the "
+                "eeprom.bin from xemu in your Xbox BIOS folder before the disk's first start, or its saves won't load.";
+    }
+    // Asked in the GUI itself (show_app_notice): on OK the game plays on it; Cancel goes back to the choice.
+    show_app_notice("Use an xemu hard disk", std::move(text), std::move(answers),
+        [this, source, offer_xemu, xemu = keys.xemu_eeprom.bytes](int answer) {
             auto &choice = xbox_disk_choice;
-            if (answer != 0 || !choice.open || !fsys) return;
+            if (answer == (offer_xemu ? 2 : 1) || !choice.open || !fsys) return;
+            if (offer_xemu && answer == 0) {
+                std::string why;
+                if (!xbox_save_files::nvram_with_eeprom(source, xemu, why)) {
+                    show_app_notice("Use an xemu hard disk", "xemu's EEPROM could not be given to the disk: " + why + ".");
+                    return;
+                }
+                std::fprintf(stderr, "[xbox] the disk's NVRAM file now holds xemu's EEPROM: %s.nvram\n", source.c_str());
+            }
             std::fprintf(stderr, "[xbox] playing on xemu's hard disk in place: %s\n", source.c_str());
             settings.note_xbox_disk_from_xemu(source);
             choice.open = false;
@@ -16626,9 +16676,13 @@ void imgui_emusyne_app::render_app_notice()
     ImGui::TextUnformatted(notice.text.c_str());
     ImGui::PopTextWrapPos();
     ImGui::Spacing();
+    // The buttons are alike, as wide as the widest answer.
+    float width = ImGui::GetFontSize() * 7.0f;
+    for (const std::string &answer : notice.answers)
+        width = std::max(width, ImGui::CalcTextSize(answer.c_str()).x + ImGui::GetStyle().FramePadding.x * 2.0f);
     for (int i = 0; i <= last; ++i) {
         if (i) ImGui::SameLine();
-        if (ImGui::Button(notice.answers[static_cast<size_t>(i)].c_str(), ImVec2(ImGui::GetFontSize() * 7.0f, 0)))
+        if (ImGui::Button(notice.answers[static_cast<size_t>(i)].c_str(), ImVec2(width, 0)))
             chosen = i;
         if (i == 0) ImGui::SetItemDefaultFocus();
     }

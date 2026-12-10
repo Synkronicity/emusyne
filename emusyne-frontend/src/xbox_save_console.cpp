@@ -305,6 +305,12 @@ console_eeprom find_eeprom(const std::string &disk_path, const std::vector<std::
         out.where = EW_nvram;
         return out;
     }
+    return find_xemu_eeprom(disk_path, xemu_folders);
+}
+
+console_eeprom find_xemu_eeprom(const std::string &disk_path, const std::vector<std::string> &xemu_folders) {
+    console_eeprom out;
+    std::string error;
     const std::filesystem::path folder = native_path(disk_path).parent_path();
     if (read_eeprom(utf8_path(folder / "eeprom.bin"), out, error)) {
         out.where = EW_beside_disk;
@@ -640,6 +646,141 @@ bool give_console_identity([[maybe_unused]] fatx::volume &e, [[maybe_unused]] co
     }
     out.serial = serial_of(new_eeprom);
     return true;
+#else
+    error = "this build has no Xbox";
+    return false;
+#endif
+}
+
+std::function<bool(const std::string &, xbox_saves::key16 &, std::string &)> indexed_title_keys(
+    [[maybe_unused]] std::vector<std::string> places) {
+    struct found {
+        xbox_saves::key16 key{};
+        std::string disc;
+        bool alternate{};
+    };
+    auto index = std::make_shared<std::map<u32, found>>();
+#if EMUSYNE_HAS_CORE(xbox)
+    std::vector<std::string> discs;
+    for (const std::string &place : places) {
+        if (place.empty()) continue;
+        std::error_code fs_error;
+        const std::filesystem::path path = native_path(place);
+        if (!std::filesystem::is_directory(path, fs_error)) {
+            if (std::find(discs.begin(), discs.end(), place) == discs.end()) discs.push_back(place);
+            continue;
+        }
+        for (std::filesystem::directory_iterator it(path, fs_error), end; !fs_error && it != end;
+             it.increment(fs_error)) {
+            std::string extension = utf8_path(it->path().extension());
+            for (char &ch : extension) ch = static_cast<char>(ch >= 'A' && ch <= 'Z' ? ch + 32 : ch);
+            const std::string name = utf8_path(it->path());
+            // A split CCI's later parts (NAME.2.cci, ...) are read with its first.
+            const bool later_part = extension == ".cci" && name.size() > 6 && name[name.size() - 6] == '.' &&
+                                    name[name.size() - 5] >= '2' && name[name.size() - 5] <= '9';
+            if ((extension == ".iso" || extension == ".xiso" || ((extension == ".cci" || extension == ".cso" ||
+                 extension == ".zso") && !later_part)) && it->is_regular_file(fs_error) &&
+                std::find(discs.begin(), discs.end(), name) == discs.end())
+                discs.push_back(name);
+        }
+    }
+    for (const std::string &path : discs) {
+        u64 offset = 0, length = 0;
+        const std::string native = utf8_path(native_path(path));
+        if (!xiso_game_partition(native.c_str(), offset, length)) continue;
+        std::string open_error;
+        const std::unique_ptr<disc_image> image = open_disc_image(native.c_str(), open_error);
+        if (!image) continue;
+        const XBOX::title_info title = XBOX::read_disc_title(
+            [&](u64 at, void *bytes_out, u64 bytes) {
+                if (at > length || bytes > length - at) return false;
+                return image->read(offset + at, bytes_out, bytes);
+            },
+            length);
+        if (!title.id) continue;
+        // A game's own title ID wins over another's alternate one.
+        auto &own = (*index)[title.id];
+        if (own.disc.empty() || own.alternate) own = {xbox_saves::title_key(title.signature_key), path, false};
+        for (size_t n = 0; n < title.alternate_ids.size(); ++n) {
+            auto &other = (*index)[title.alternate_ids[n]];
+            if (other.disc.empty()) other = {xbox_saves::title_key(title.alternate_signature_keys[n]), path, true};
+        }
+    }
+#endif
+    return [index](const std::string &title_id, xbox_saves::key16 &key, std::string &disc) {
+        u32 id = 0;
+        if (!parse_title_id(title_id, id)) return false;
+        const auto at = index->find(id);
+        if (at == index->end()) return false;
+        key = at->second.key;
+        disc = at->second.disc;
+        return true;
+    };
+}
+
+bool check_save_keys(const std::string &disk_path, const console_eeprom &ours,
+                     const std::function<bool(const std::string &, xbox_saves::key16 &, std::string &)> &title_key,
+                     const std::vector<std::string> &xemu_folders, save_key_check &out, std::string &error) {
+    out = {};
+    std::unique_ptr<opened_disk> disk = open_disk(disk_path, false, error);
+    if (!disk) return false;
+    std::vector<xbox_saves::title_info> titles;
+    if (!xbox_saves::list_titles(disk->e, titles, error)) return false;
+    out.xemu_eeprom = find_xemu_eeprom(disk_path, xemu_folders);
+    const signing mine = signing_for(ours, {}), xemus = signing_for(out.xemu_eeprom, {});
+    const bool xemu_differs = xemus.console && (!mine.console || xemus.hdd_key != mine.hdd_key);
+    for (const xbox_saves::title_info &title : titles) {
+        if (title.saves.empty()) continue;
+        xbox_saves::key16 key{};
+        std::string disc;
+        if (!title_key || !title_key(title.id, key, disc)) {
+            ++out.titles_without_game;
+            continue;
+        }
+        for (const xbox_saves::save_info &save : title.saves) {
+            xbox_saves::gather_request request;
+            request.title_id = title.id;
+            request.save_ids = {save.id};
+            bool by_ours = false, by_xemu = false, any_signed = false;
+            xbox_saves::save_set set;
+            const bool read = xbox_saves::gather(disk->e, request, set,
+                [&](const xbox_saves::set_entry &entry, std::span<const u8> bytes) {
+                    if (entry.directory || xbox_saves::dashboard_file(entry.path)) return true;
+                    const auto kinds = [&](const xbox_saves::key16 *hdd_key) {
+                        bool console = false, roamable = false;
+                        for (const auto &found : xbox_saves::find_signatures(bytes, key, hdd_key))
+                            (found.kind == xbox_saves::SK_console ? console : roamable) = true;
+                        return std::pair{console, roamable};
+                    };
+                    const auto [console_ours, roamable] = kinds(mine.console ? &mine.hdd_key : nullptr);
+                    by_ours |= console_ours;
+                    any_signed |= console_ours || roamable || xbox_saves::hashes_itself(bytes);
+                    if (!console_ours && xemu_differs && kinds(&xemus.hdd_key).first) by_xemu = any_signed = true;
+                    return true;
+                },
+                error);
+            if (!read) return false;
+            if (by_ours) ++out.ours;
+            else if (by_xemu) ++out.xemu;
+            else if (!any_signed) ++out.unverified;
+        }
+    }
+    return true;
+}
+
+bool nvram_with_eeprom([[maybe_unused]] const std::string &disk_path, [[maybe_unused]] const std::array<u8, 256> &eeprom,
+                       std::string &error) {
+    error.clear();
+#if EMUSYNE_HAS_CORE(xbox)
+    const std::string path = disk_path + ".nvram";
+    std::array<u8, machine_nvram::file_bytes> record{};
+    {
+        std::ifstream in(native_path(path), std::ios::binary);
+        if (in && !in.read(reinterpret_cast<char *>(record.data()), static_cast<std::streamsize>(record.size()))) record = {};
+    }
+    if (machine_nvram::stored(record.data()) >= eeprom.size()) std::copy(eeprom.begin(), eeprom.end(), machine_nvram::bytes(record.data()));
+    else machine_nvram::store(record.data(), eeprom);
+    return qcow2_host::save_file(path, record, error);
 #else
     error = "this build has no Xbox";
     return false;

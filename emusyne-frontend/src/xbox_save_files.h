@@ -74,8 +74,28 @@ bool read_eeprom(const std::string &path, console_eeprom &out, std::string &erro
 // xemu keeps its settings in xemu.toml, in its data folder or beside the program. Their [sys.files] eeprom_path
 // names its EEPROM (when empty, eeprom.bin in that folder) and hdd_path its hard disk.
 console_eeprom find_eeprom(const std::string &disk_path, const std::vector<std::string> &xemu_folders);
+// xemu's EEPROM for a disk, as find_eeprom looks for it past the disk's own NVRAM file: eeprom.bin beside the disk,
+// else the one xemu.toml names (beside the disk or in xemu's data folders) when it plays this disk or names none.
+console_eeprom find_xemu_eeprom(const std::string &disk_path, const std::vector<std::string> &xemu_folders);
 std::string console_of(const console_eeprom &eeprom);
 signing signing_for(const console_eeprom &eeprom, std::vector<std::string> places);
+// The title keys of the games in places, each disc read once (find_title_key reads them all for each title).
+std::function<bool(const std::string &, xbox_saves::key16 &, std::string &)> indexed_title_keys(std::vector<std::string> places);
+
+// A disk's saves by the console that signed them: a save a game keeps on its console (non-roamable) verifies with
+// one console's key alone. Counted by save, for the games title_key knows (indexed_title_keys).
+struct save_key_check {
+    u32 ours{};        // verify with this machine's EEPROM
+    u32 xemu{};        // verify with xemu's alone
+    u32 unverified{};  // no file of the save verifies with any key here: another console's, or unsigned
+    u32 titles_without_game{};
+    console_eeprom xemu_eeprom; // where: EW_none when xemu's EEPROM was not found
+};
+bool check_save_keys(const std::string &disk_path, const console_eeprom &ours,
+                     const std::function<bool(const std::string &, xbox_saves::key16 &, std::string &)> &title_key,
+                     const std::vector<std::string> &xemu_folders, save_key_check &out, std::string &error);
+// The disk's NVRAM file with this EEPROM: its other bytes (the CMOS) kept when there is one.
+bool nvram_with_eeprom(const std::string &disk_path, const std::array<u8, 256> &eeprom, std::string &error);
 
 // A new machine's NVRAM file beside its disk, its EEPROM with a console identity of its own
 // (XBOX::new_console_eeprom). One already there is kept.
