@@ -1377,8 +1377,11 @@ void console_ui::render_surround_question(imgui_emusyne_app &app) {
 int console_ui::notice_panel_frame(imgui_emusyne_app &app, notice_panel &panel, bool open, const char *title,
                                    const std::string &body, const std::vector<std::string> &answers) {
     if (!open) {
-        // Closed, or the full GUI's window has it: the game plays again as it was.
+        // Closed, or the full GUI's window has it: the game plays again as it was. One that kept running
+        // (online) waits all the same for the buttons that answered to come up before it sees the pads again.
         if (panel.paused && panel.paused == app.fsys && app.fsys && app.fsys->run_state == FSS_pause)
+            resume_pending = true;
+        else if (panel.shown && app.fsys && app.fsys->run_state == FSS_play && app.online())
             resume_pending = true;
         panel.paused = nullptr;
         panel.shown = false;
@@ -1389,7 +1392,8 @@ int console_ui::notice_panel_frame(imgui_emusyne_app &app, notice_panel &panel, 
     const bool first = !panel.shown;
     if (first) {
         panel.focus = 0;
-        if (app.fsys && app.fsys->run_state == FSS_play) {
+        // Online the panel opens over the running game: a pause would drop it from its match.
+        if (app.fsys && app.fsys->run_state == FSS_play && !app.online()) {
             app.do_pause();
             panel.paused = app.fsys;
         }
@@ -5445,6 +5449,7 @@ bool console_ui::menu_strip(imgui_emusyne_app &app, ImDrawList *dl, float s, dou
 void console_ui::render_paused_notice(imgui_emusyne_app &app) {
     full_system *fsys = app.fsys;
     if (!fsys || fsys->run_state != FSS_pause || menu_open || resume_pending || app.benchmark_mode) return;
+    if (app.online()) return; // nothing pauses a game online, and a notice over it would cover the match
     if (app.show_bios_warning || app.show_load_error || app.start_question_open() || app.notice_panel_open() ||
         fsys->is_loading())
         return;
@@ -5505,7 +5510,8 @@ void console_ui::render_in_game(imgui_emusyne_app &app) {
 
     if (resume_pending && !any_button_held()) {
         resume_pending = false;
-        app.do_play();
+        // A game that kept running (online) has nothing to play again: a play would only restart its sound.
+        if (!app.fsys || app.fsys->run_state != FSS_play) app.do_play();
     }
     update_marks(app, dl, s, now);
     update_capture(app, dl, s, now);
@@ -5545,9 +5551,11 @@ void console_ui::render_in_game(imgui_emusyne_app &app) {
             menu_open = true;
             menu_page = 0;
             menu_focus = 0;
-            resume_on_close = app.fsys->run_state == FSS_play || resume_pending;
+            // Online the menu opens over the running game: a pause would drop it from its match.
+            const bool pause = app.fsys->run_state == FSS_play && !app.online();
+            resume_on_close = pause || resume_pending;
             resume_pending = false;
-            if (app.fsys->run_state == FSS_play) app.do_pause();
+            if (pause) app.do_pause();
             nav = {}; // the press that opened it is not the menu's (Esc is its back)
         }
         if (!menu_open && now < hint_until) {
