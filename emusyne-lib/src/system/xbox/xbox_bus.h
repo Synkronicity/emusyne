@@ -601,8 +601,9 @@ struct core final : jsm_system {
         // on the CPU's thread. Judged every judge_vblanks (pull_job_judge); a rest ends in a trial. A job that runs
         // little is judged too when it is posted rest_runs times a vblank or more: then its hand-offs are the cost
         // (SVC Chaos hands a 2D method back after nearly every sprite, ~370 posts a vblank: 20 fps, 58 resting).
-        static constexpr u32 judge_vblanks = 64, rest_first = 8, rest_most = 64, rest_after = 2, rest_runs = 64;
-        bool resting{}, trial{};
+        static constexpr u32 judge_vblanks = 64, rest_first = 8, rest_most = 64, rest_after = 2, rest_runs = 64,
+                                   posts_trial_vblanks = 8;
+        bool resting{}, trial{}, rest_by_posts{};
         u32 vblanks{}, rest_left{}, rest_span{rest_first}, rest_share{70}, rest_ran{25}, over{};
         u64 judged_at{}, parked_ticks{}, judged_run{}, judged_parked{}, judged_wait{}, judged_runs{};
         u64 windows_on{}, windows_resting{}, rests{}, trials{};

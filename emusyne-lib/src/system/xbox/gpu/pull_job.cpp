@@ -305,11 +305,12 @@ void core::pull_job_wait(u32 offset) {
 // rest_most.
 void core::pull_job_judge() {
     auto &j = pull_job;
-    if (++j.vblanks < j.judge_vblanks || j.state.load(std::memory_order_acquire) != 0 || !dynamic.host.counter) return;
+    const u32 vblanks = j.trial && j.rest_by_posts ? j.posts_trial_vblanks : j.judge_vblanks;
+    if (++j.vblanks < vblanks || j.state.load(std::memory_order_acquire) != 0 || !dynamic.host.counter) return;
     j.vblanks = 0;
     const u64 now = dynamic.host.counter(), window = now - j.judged_at;
     const u64 ran = j.run_ticks - j.judged_run, waited = j.parked_ticks - j.judged_parked + j.wait_ticks - j.judged_wait;
-    const bool posted_often = j.runs - j.judged_runs >= u64{j.judge_vblanks} * j.rest_runs;
+    const bool posted_often = j.runs - j.judged_runs >= u64{vblanks} * j.rest_runs;
     j.judged_at = now;
     j.judged_run = j.run_ticks;
     j.judged_parked = j.parked_ticks;
@@ -342,6 +343,8 @@ void core::pull_job_judge() {
     if (!trial && ++j.over < j.rest_after) return;
     j.over = 0;
     if (trial) j.rest_span = std::min(j.rest_span * 2, j.rest_most);
+    // Posted often, a trial is short: each of its vblanks pays the hand-offs.
+    j.rest_by_posts = posted_often && ran * 100 < window * j.rest_ran;
     j.rest_left = j.rest_span;
     j.resting = true;
     j.rests++;
