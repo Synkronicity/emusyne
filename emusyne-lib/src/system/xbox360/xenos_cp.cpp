@@ -354,6 +354,13 @@ bool core::write_register(u32 index, u32 value, char *why, size_t why_size) {
         return false;
     }
     if (port.board_register) {
+        // XBOX360_DISPLAY_TRACE=1: a display register written from the ring (a swap's flip, the
+        // display's lookup table), with what the CP held.
+        static const bool display_trace = test_env("XBOX360_DISPLAY_TRACE") != nullptr;
+        if (display_trace && index >= REG::DISPLAY_FIRST && index < REG::DISPLAY_END)
+            std::fprintf(stderr, "[xenos cp] display register +0x%04x = %08x from the ring (frame %llu), %zu commands held, %u resolves\n",
+                         index * 4, value, static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)), commands.size(),
+                         resolves_held);
         bool handled = false;
         if (!port.board_register(port.context, index, true, value, handled, why, why_size)) return false;
         if (handled) return true;
@@ -924,6 +931,12 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             // only widens what Direct3D resolves. Neither freedreno's Adreno 2xx packet list nor any
             // other source gives what the hardware writes or when it resets its extents: a capture
             // of a real console's values after a known draw would settle it.
+            // Written at once: the values owe nothing to the renderer's work. Made after it (as other
+            // CPU-visible writes are in real time), they landed late: Direct3D's predicated tiling
+            // sets each draw's bin mask from them, and in runs of frames every draw of the lower
+            // tiles kept the first tile's mask, so those tiles resolved their clear: partly drawn
+            // frames, the top 240 rows of 720 alone (the dashboard's boot animation: 8 to 11 of 41
+            // stills before, none after; the GUI, which composes without waiting, showed more).
             u32 initiator = 0, address = 0;
             if (count != 2 || !word(initiator) || !word(address)) {
                 if (count != 2) std::snprintf(why, why_size, "Xenos CP: EVENT_WRITE_EXT of %u words, not 2", count);
@@ -933,7 +946,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             const u32 mode = address & 3, at = address & ~3u;
             static constexpr u16 EXTENTS[6] = {0, 8192 >> 3, 0, 8192 >> 3, 0, 1};
             for (u32 n = 0; n < 3; ++n)
-                if (!ram_write((at + 4 * n) | mode, u32{EXTENTS[2 * n]} | u32{EXTENTS[2 * n + 1]} << 16, why, why_size)) return false;
+                if (!ram_write((at + 4 * n) | mode, u32{EXTENTS[2 * n]} | u32{EXTENTS[2 * n + 1]} << 16, why, why_size, true)) return false;
             return write_register(REG::VGT_EVENT_INITIATOR, initiator & 0x3f, why, why_size);
         }
         case EVENT_WRITE_ZPD: {
