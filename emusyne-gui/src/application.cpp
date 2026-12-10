@@ -5169,9 +5169,11 @@ struct player_binding_cache {
     std::vector<button_entry> buttons; // by the control's place in the interface's controls
     struct axis_entry {
         bool is_trig{};
-        Binding pos_key, neg_key; // the player's keys for the axis's ends (the full GUI's)
+        Binding key[2];           // keys that push it to its low ([0]) and high ([1]) ends (input_layers::resolve_axis)
+        Binding pad[2];           // device inputs that push it to its ends
         Binding trigger_key;      // a trigger's key, through the layers
-        Binding pad;              // the pad axis it follows, or a trigger's pad button; none: the auto-map
+        Binding trigger_pad;      // a trigger's pad button or other device input, through the layers: pulls it all the way
+        Binding proportional;     // the device axis it follows; none: the auto-map
         bool auto_map{};          // the pad's own stick or trigger drives it with no binding
         int auto_axis{-1};
     };
@@ -5219,13 +5221,18 @@ static void build_binding_cache(player_binding_cache &cache, AppSettings &settin
             for (const resolved_device_control &c : interface->controls)
                 if (c.description && c.description->kind == HCK_analog_axis && c.object == &aa) { control = c.description; break; }
         const JKEYS semantic = control ? jkey_for_hid_semantic(control->semantic_id.value) : JK_NONE;
-        entry.pos_key = settings.get_input_axis(core_key, player, (int)aa.id, true, false);
-        entry.neg_key = settings.get_input_axis(core_key, player, (int)aa.id, false, false);
-        // The player's pad axis for it (the full GUI's) comes first.
-        const Binding axis_pad = settings.get_input_axis(core_key, player, (int)aa.id, true, /*pad=*/true);
-        if (axis_pad.source == BindingSource::GamepadAxis) entry.pad = axis_pad;
+        // Its keys, device inputs and proportional axis: the player's (the full GUI's) come first, then the
+        // controller type's.
+        const input_layers::resolved_axis ra = input_layers::resolve_axis(
+            settings, core_key, player, static_cast<int>(aa.id), device_type,
+            control ? control->id.value : std::string_view{});
+        for (int end = 0; end < 2; ++end) {
+            entry.key[end] = ra.key[end];
+            entry.pad[end] = ra.pad[end];
+        }
+        entry.proportional = ra.proportional;
         // The auto-map follows a pad's own sticks and triggers, by name; another device's axes (a Steel
-        // Battalion controller's aiming lever and sight stick) take only the pad axes bound to them.
+        // Battalion controller's aiming lever and sight stick) take only the axes bound to them.
         entry.auto_map = !control || control->semantic_id.value.starts_with("controller.");
         entry.auto_axis = gp_auto_axis(aa.name);
         if (control && input_layers::mappable(*control)) {
@@ -5234,9 +5241,11 @@ static void build_binding_cache(player_binding_cache &cache, AppSettings &settin
             const input_layers::resolved r = input_layers::resolve(settings, core_key, system, player, device_type, *control);
             entry.trigger_key = r.key;
             // A pad binding through the layers, or a swap's, is the trigger's whole binding: its own axis, which
-            // another place may now take, no longer pulls it.
-            if (entry.pad.is_none() && (r.pad_from != input_layers::source::built_in || r.pad_swapped)) {
-                entry.pad = r.pad;
+            // another place may now take, no longer pulls it. An axis follows in proportion; a button pulls it
+            // all the way.
+            if (entry.proportional.is_none() && (r.pad_from != input_layers::source::built_in || r.pad_swapped)) {
+                if (r.pad.is_axis()) entry.proportional = r.pad;
+                else entry.trigger_pad = r.pad;
                 entry.auto_map = false;
             }
         } else if (entry.is_trig && semantic != JK_NONE) {
@@ -5249,16 +5258,20 @@ static void build_binding_cache(player_binding_cache &cache, AppSettings &settin
     }
 }
 
+// A device binding held: a gamepad's on the port's pad `padix` unless it names its device, a raw joystick's on the
+// device it names. Back and Start wait out the menu chord.
+static bool device_binding_held(const Binding &b, int padix) {
+    if (b.is_none()) return false;
+    if (b.source == BindingSource::GamepadButton) return gp::button_for_game(b.pad_index(padix), b.gamepad_btn);
+    return (b.named() || padix >= 0) && b.is_held(padix);
+}
+
 // A button's binding held: its key while the keyboard drives the player, its pad button or trigger while pad `padix`
-// does.
-static bool button_binding_held(const player_binding_cache::button_entry &entry, bool kbd, int padix) {
+// does, and a device input that names its device whenever host input reaches the machine (`devices`).
+static bool button_binding_held(const player_binding_cache::button_entry &entry, bool kbd, int padix, bool devices) {
     if (kbd && !entry.key.is_none() && entry.key.is_held()) return true;
-    if (padix < 0) return false;
-    if (!entry.pad.is_none() && (entry.pad.source == BindingSource::GamepadButton
-                                     ? gp::button_for_game(padix, entry.pad.gamepad_btn)
-                                     : entry.pad.is_held(padix)))
-        return true;
-    return entry.trigger_axis >= 0 && gp::axis_idx(padix, entry.trigger_axis) >= 0.20f;
+    if (devices && device_binding_held(entry.pad, padix)) return true;
+    return padix >= 0 && entry.trigger_axis >= 0 && gp::axis_idx(padix, entry.trigger_axis) >= 0.20f;
 }
 
 // Each port's light gun buttons through that port's keyboard and pad bindings (the controller's layers: its d-pad
@@ -5330,7 +5343,7 @@ static void update_gun_bindings(full_system *fsys, AppSettings &settings, const 
         gun_bound_state &bound = g_gun_bound[player - 1];
         for (size_t c = 0; c < description.controls.size(); ++c) {
             const player_binding_cache::button_entry &entry = cache.buttons[c];
-            if (!entry.button || !button_binding_held(entry, kbd, padix)) continue;
+            if (!entry.button || !button_binding_held(entry, kbd, padix, true)) continue;
             const std::string_view semantic = description.controls[c].semantic_id.value;
             if (semantic == "lightgun.up") bound.up = true;
             else if (semantic == "lightgun.down") bound.down = true;
@@ -5525,7 +5538,7 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
                 const player_binding_cache::button_entry &entry = cache.buttons[c];
                 if (!entry.button || !control.object) continue;
                 auto *button = static_cast<HID_digital_button *>(control.object);
-                if (button_binding_held(entry, kbd_this, padix)) button->physical_state = 1;
+                if (button_binding_held(entry, kbd_this, padix, !camera_has_input)) button->physical_state = 1;
                 if (entry.semantic == DBCID_co_up) {
                     button->physical_state |= sd_up;
                     dpad_up = button;
@@ -5548,11 +5561,11 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
             if (dpad_left && dpad_right && dpad_left->state && dpad_right->state)
                 dpad_left->state = dpad_right->state = 0;
         }
-        // Analog axes: 16-bit value (get_condition uses the high byte). Sticks rest centred (0x8000),
-        // triggers rest at 0; high end 0xFFFF, low end 0x0000. Sources, in increasing priority:
-        // 1) keyboard +/- bindings (digital -> full deflection)
-        // 2) real gamepad axis (proportional) -- explicit pad binding, else the SDL standard auto-map
-        // for P1. Merged by MAX DEFLECTION so whichever of kbd/pad is pushed further from rest wins.
+        // Analog axes, each from its min to its max (a stick's 16-bit value: get_condition uses the high byte).
+        // Sticks rest centred (0x8000), triggers and pedals at their low end. Sources, in increasing priority:
+        // 1) keys and device inputs bound to its ends (digital -> full deflection)
+        // 2) a device axis (proportional) -- a bound gamepad or joystick axis, else the SDL standard auto-map
+        // for the port's pad. Merged by MAX DEFLECTION so whichever is pushed further from rest wins.
         // 3) virtual controller (drag pad / thermometer trigger / "D-pad keys -> stick") -- final override.
         // Dead-zone elimination (per game): a pad stick's push past its rest band lands outside the
         // game's own dead zone, radially with the stick's other axis, so the smallest push moves (Thief:
@@ -5560,7 +5573,7 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
         const float skip_dead_zone[2] = {
             settings.get_game_input_dead_zone(core_key, game_input_id.c_str(), pnum + 1, false) / 100.0f,
             settings.get_game_input_dead_zone(core_key, game_input_id.c_str(), pnum + 1, true) / 100.0f};
-        const auto eliminate_dead_zone = [&](float v, int axis) {
+        const auto eliminate_dead_zone = [&](float v, int pad, int axis) {
             const int other = axis == SDL_GAMEPAD_AXIS_LEFTX ? SDL_GAMEPAD_AXIS_LEFTY
                             : axis == SDL_GAMEPAD_AXIS_LEFTY ? SDL_GAMEPAD_AXIS_LEFTX
                             : axis == SDL_GAMEPAD_AXIS_RIGHTX ? SDL_GAMEPAD_AXIS_RIGHTY
@@ -5568,13 +5581,15 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
             if (other < 0) return v;
             const float skip = skip_dead_zone[axis == SDL_GAMEPAD_AXIS_RIGHTX || axis == SDL_GAMEPAD_AXIS_RIGHTY];
             if (skip <= 0.0f) return v;
-            const float w = gp::axis_idx(padix, other), length = std::sqrt(v * v + w * w);
+            const float w = gp::axis_idx(pad, other), length = std::sqrt(v * v + w * w);
             const float reach = AppSettings::dead_zone_reach(length, skip);
             return reach > 0.0f ? v * reach / length : 0.0f;
         };
         const float skip_trigger_dead_zone[2] = {
             settings.get_game_input_trigger_dead_zone(core_key, game_input_id.c_str(), pnum + 1, false) / 100.0f,
             settings.get_game_input_trigger_dead_zone(core_key, game_input_id.c_str(), pnum + 1, true) / 100.0f};
+        // Named devices reach the machine unless the free camera has the host's input.
+        const bool devices_on = !camera_has_input;
         for (size_t axis_place = 0; axis_place < ctr->analog_axes.size(); ++axis_place) {
             auto &aa = ctr->analog_axes[axis_place];
             if (!aa.enabled) {
@@ -5585,37 +5600,58 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
             }
             const player_binding_cache::axis_entry &entry = cache.axes[axis_place];
             const bool is_trig = entry.is_trig;
-            // An axis that rests at its low end (a trigger, a pedal): a pad axis presses it from there.
+            // An axis that rests at its low end (a trigger, a pedal): a device axis presses it from there.
             const bool one_sided = is_trig || aa.neutral == aa.min;
-            const u32 rest = aa.neutral;
+            const u32 rest = aa.neutral, low = aa.min, high = aa.max ? aa.max : 0xFFFFu;
+            const float span = static_cast<float>(high - low);
             u32 value = rest;
-            if (kbd_this) {
-                bool ph = !entry.pos_key.is_none() && entry.pos_key.is_held();
-                bool nh = !entry.neg_key.is_none() && entry.neg_key.is_held();
-                if (ph != nh) value = ph ? 0xFFFFu : 0x0000u;
-                if (is_trig && !entry.trigger_key.is_none() && entry.trigger_key.is_held()) value = 0xffff;
+            // Digital: keys while the keyboard drives the port, device inputs while their pad or device does.
+            bool held[2]{};
+            for (int end = 0; end < 2; ++end) {
+                held[end] = (kbd_this && !entry.key[end].is_none() && entry.key[end].is_held()) ||
+                            (devices_on && device_binding_held(entry.pad[end], padix));
             }
-            // real gamepad axis (proportional), from the pad assigned to this player
-            int gpax = -1; bool gpinv = false;
-            if (entry.pad.source == BindingSource::GamepadAxis) { gpax = entry.pad.gamepad_axis; gpinv = !entry.pad.axis_positive; }
-            else if (padix >= 0 && entry.auto_map) gpax = entry.auto_axis;
+            if (held[0] != held[1]) value = held[1] ? high : low;
+            if (kbd_this && is_trig && !entry.trigger_key.is_none() && entry.trigger_key.is_held()) value = high;
             // A trigger bound to a pad's button is pulled all the way while the button is held.
-            if (padix >= 0 && one_sided && entry.pad.source != BindingSource::GamepadAxis && !entry.pad.is_none() &&
-                (entry.pad.source == BindingSource::GamepadButton ? gp::button_for_game(padix, entry.pad.gamepad_btn)
-                                                                  : entry.pad.is_held(padix)))
-                value = 0xffff;
-            if (gpax >= 0 && padix >= 0) {
-                float v = gp::axis_idx(padix, gpax);
-                if (!one_sided) v = eliminate_dead_zone(v, gpax);
-                if (gpinv) v = -v;
+            if (devices_on && one_sided && device_binding_held(entry.trigger_pad, padix)) value = high;
+            // A device axis (proportional): a bound one, from its own device or the port's pad, else the port pad's
+            // own stick or trigger. A gamepad's sticks take the dead-zone elimination.
+            float v = 0.0f;
+            bool moved = false, inverted = false, full = false;
+            int stick_pad = -1, stick_axis = -1;
+            if (devices_on && entry.proportional.is_axis()) {
+                const Binding &b = entry.proportional;
+                const bool reachable = b.source == BindingSource::GamepadAxis ? b.pad_index(padix) >= 0 : b.device_index() >= 0;
+                if (reachable) {
+                    v = b.axis_value(padix);
+                    moved = true;
+                    inverted = !b.axis_positive;
+                    full = b.axis_full;
+                    if (b.source == BindingSource::GamepadAxis) {
+                        stick_pad = b.pad_index(padix);
+                        stick_axis = b.gamepad_axis;
+                    }
+                }
+            } else if (padix >= 0 && entry.auto_map && entry.auto_axis >= 0) {
+                v = gp::axis_idx(padix, entry.auto_axis);
+                moved = true;
+                stick_pad = padix;
+                stick_axis = entry.auto_axis;
+            }
+            if (moved) {
+                if (!one_sided && stick_pad >= 0) v = eliminate_dead_zone(v, stick_pad, stick_axis);
+                if (inverted) v = -v;
                 u32 gval;
                 if (one_sided) {
+                    // An axis that rests at one end (a pedal) presses it over its whole travel.
+                    if (full) v = (v + 1.0f) * 0.5f;
                     v = v < 0 ? 0 : v > 1 ? 1 : v;
                     const float skip = is_trig ? skip_trigger_dead_zone[strstr(aa.name, "right") != nullptr] : 0.0f;
                     if (skip > 0.0f) v = AppSettings::dead_zone_reach(v, skip);
-                    gval = static_cast<u32>(v * 0xFFFF);
+                    gval = low + static_cast<u32>(v * span);
                 }
-                else         { v = v < -1 ? -1 : v > 1 ? 1 : v; gval = static_cast<u32>((v * 0.5f + 0.5f) * 0xFFFF); }
+                else { v = v < -1 ? -1 : v > 1 ? 1 : v; gval = low + static_cast<u32>((v * 0.5f + 0.5f) * span); }
                 if (abs(static_cast<int>(gval) - static_cast<int>(rest)) >
                     abs(static_cast<int>(value) - static_cast<int>(rest)))
                     value = gval;
@@ -9263,7 +9299,7 @@ void imgui_emusyne_app::render_settings_page_input()
         int  dbcid  = -1;
         bool is_pad = false;
         int axis_id = -1; // >=0 while capturing an analog axis (dbcid then -1)
-        bool axis_pos = false;
+        int axis_end = -1; // the axis's slot: -1 its proportional axis, 0 its low end, 1 its high end
     };
     static InputCapture ic;
     static int selected_core = 0;
@@ -9408,6 +9444,24 @@ void imgui_emusyne_app::render_settings_page_input()
                         ImGui::PopID();
                     }
                 }
+                // Joysticks with no gamepad layout (flight sticks, pedals, wheels) take no port: their inputs are
+                // bound to controls below, each naming its device. Hovered: where their axes are now.
+                for (int d = 0; d < gp::device_count(); ++d) {
+                    const gp::device_info &info = gp::device(d);
+                    if (info.pad >= 0) continue;
+                    ImGui::BulletText("%s%s: %d axes, %d buttons, %d hats", info.name.c_str(),
+                                      info.ordinal ? (" (" + std::to_string(info.ordinal + 1) + ")").c_str() : "",
+                                      info.axes, info.buttons, info.hats);
+                    if (ImGui::IsItemHovered()) {
+                        std::string axes;
+                        for (int a = 0; a < info.axes; ++a) {
+                            char value[32];
+                            snprintf(value, sizeof(value), "%sAxis %d: %+.2f", a ? "\n" : "", a + 1, gp::joy_axis(d, a));
+                            axes += value;
+                        }
+                        ImGui::SetTooltip("%s", axes.empty() ? "No axes" : axes.c_str());
+                    }
+                }
                 ImGui::Spacing();
             }
 
@@ -9486,13 +9540,21 @@ void imgui_emusyne_app::render_settings_page_input()
                         const int nrows = static_cast<int>(rows.size());
                         ImGui::TextDisabled("For every system and port with this controller; grey: from All systems "
                                             "or the default.");
+                        // The pad this port has: a gamepad input bound here names its pad only when it is another
+                        // (a second pad, kept to one port's controls), and a joystick's always names its device.
+                        int port_pad = -1;
+                        {
+                            const std::vector<int> assigned = pad_ports(dck);
+                            for (size_t pi = 0; pi < assigned.size() && port_pad < 0; ++pi)
+                                if (assigned[pi] == p) port_pad = static_cast<int>(pi);
+                        }
 
                         if (ImGui::BeginTable("##btntbl", 5,
                                 ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchProp)) {
                             ImGui::TableSetupColumn("Button",   ImGuiTableColumnFlags_WidthStretch, 1.0f);
                             ImGui::TableSetupColumn("Keyboard", ImGuiTableColumnFlags_WidthStretch, 2.0f);
                             ImGui::TableSetupColumn("##clrkbd", ImGuiTableColumnFlags_WidthFixed, 22.0f);
-                            ImGui::TableSetupColumn("Gamepad",  ImGuiTableColumnFlags_WidthStretch, 2.0f);
+                            ImGui::TableSetupColumn("Controller", ImGuiTableColumnFlags_WidthStretch, 2.0f);
                             ImGui::TableSetupColumn("##clrpad", ImGuiTableColumnFlags_WidthFixed, 22.0f);
                             ImGui::TableHeadersRow();
 
@@ -9516,11 +9578,10 @@ void imgui_emusyne_app::render_settings_page_input()
                                     ImGui::TableSetColumnIndex(col_binding);
                                     if (capturing) {
                                         ImGui::Button(is_pad ? "Press a button..." : "Press a key...", ImVec2(-1, 0));
-                                        // A controller's slot takes a pad's input, a keyboard's a key or a mouse
-                                        // button; Esc keeps the binding.
-                                        const Binding captured = Binding::capture_any();
-                                        const bool pad_input = captured.source == BindingSource::GamepadButton ||
-                                                               captured.source == BindingSource::GamepadAxis;
+                                        // A controller's slot takes a pad's or joystick's input, a keyboard's a key
+                                        // or a mouse button; Esc keeps the binding.
+                                        const Binding captured = Binding::capture_any(port_pad);
+                                        const bool pad_input = captured.is_device_input();
                                         if (captured.source == BindingSource::Keyboard && captured.key == ImGuiKey_Escape) {
                                             ic.player = -1;
                                         } else if (!captured.is_none() && pad_input == is_pad) {
@@ -9571,126 +9632,178 @@ void imgui_emusyne_app::render_settings_page_input()
                             ImGui::EndTable();
                         }
 
-                        // Analog axes: keyboard -/+ (and proportional pad-axis) binding. From the LIVE controller
-                        // when a game is running, else the static per-core descriptor -- so axes stay bindable and
-                        // clearable WITHOUT a game loaded, like the digital buttons above.
-                        {
-                            // auto_map: P1's pad drives the axis with no binding (a pad's own sticks and triggers).
-                            struct AxRow { int id; const char* name; bool auto_map; };
-                            AxRow axlist[16]; int naxl = 0;
-                            if (live && cptrs[p-1]->vec) {
-                                physical_io_device &controller = cptrs[p-1]->get();
-                                const device_interface_instance *interface = fsys->machine && fsys->machine->devices
-                                    ? fsys->machine->devices->find_interface(HID_CONTROLLER, &controller) : nullptr;
-                                // An axis that counts positions (the Steel Battalion's tuner and gear lever) is
-                                // set from its panel; its step buttons are what bind.
-                                for (auto& aa : controller.controller.analog_axes) {
-                                    if (naxl >= 16 || (aa.max && aa.max < 0x100)) continue;
-                                    bool auto_map = true;
-                                    if (interface && interface->description)
-                                        for (const hid_control_description &control : interface->description->controls)
-                                            if (control.kind == HCK_analog_axis &&
-                                                interface->resolved_control(control.id.value) == &aa)
-                                                auto_map = control.semantic_id.value.starts_with("controller.");
-                                    axlist[naxl++] = { (int)aa.id, aa.name, auto_map };
+                        // Analog controls: the controller type's axes (input_layers::resolve_axis), bindable without
+                        // a game running. Each takes a device axis in proportion, and keys or device inputs that push
+                        // it to either end; the player's own from the full GUI's earlier pages still come first.
+                        if (controls && controls->kind != HID_LIGHTGUN) {
+                            const device_interface_instance *live_interface = nullptr;
+                            if (live && cptrs[p-1]->vec && fsys->machine && fsys->machine->devices)
+                                live_interface = fsys->machine->devices->find_interface(HID_CONTROLLER, &cptrs[p-1]->get());
+                            struct axis_row {
+                                const hid_control_description *control;
+                                int axis_id;
+                                const HID_analog_axis *live;
+                            };
+                            std::vector<axis_row> axis_rows;
+                            int next_axis = 0;
+                            for (const hid_control_description &control : controls->controls) {
+                                if (control.kind != HCK_analog_axis) continue;
+                                axis_row row{&control, next_axis++, nullptr};
+                                if (live_interface && live_interface->description == controls) {
+                                    row.live = static_cast<const HID_analog_axis *>(live_interface->resolved_control(control.id.value));
+                                    if (row.live) row.axis_id = static_cast<int>(row.live->id);
                                 }
-                            } else if (!controls || controls->kind != HID_LIGHTGUN) { // a light gun has no axes
-                                for (const core_axis_def &axis : catalog_input.axes)
-                                    if (naxl < 16)
-                                        axlist[naxl++] = {
-                                            axis.id,
-                                            axis.name,
-                                            true,
-                                        };
+                                axis_rows.push_back(row);
                             }
-                            const char* ckey = settings_cores[i].key;
-                            if (naxl > 0) {
+                            if (!axis_rows.empty()) {
                                 ImGui::Spacing();
-                                ImGui::TextDisabled("Analog axes: keyboard \xC2\xB1 (digital), or bind a real pad axis/trigger (proportional).");
-                                if (ImGui::BeginTable("##axtbl", 7,
-                                        ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchProp)) {
-                                    ImGui::TableSetupColumn("Axis", ImGuiTableColumnFlags_WidthStretch, 1.0f);
-                                    ImGui::TableSetupColumn("Key -", ImGuiTableColumnFlags_WidthStretch, 2.0f);
-                                    ImGui::TableSetupColumn("##cn", ImGuiTableColumnFlags_WidthFixed, 22.0f);
-                                    ImGui::TableSetupColumn("Key +", ImGuiTableColumnFlags_WidthStretch, 2.0f);
-                                    ImGui::TableSetupColumn("##cp", ImGuiTableColumnFlags_WidthFixed, 22.0f);
-                                    ImGui::TableSetupColumn("Pad", ImGuiTableColumnFlags_WidthStretch, 2.0f);
-                                    ImGui::TableSetupColumn("##cpad",ImGuiTableColumnFlags_WidthFixed, 22.0f);
+                                ImGui::SeparatorText("Analog controls");
+                                ImGui::TextDisabled("Axis: a stick, pedal or lever from any controller, in proportion. Ends: "
+                                                    "a key, button, hat or axis push that moves it all the way.");
+                                if (ImGui::BeginTable("##axtbl", 4, ImGuiTableFlags_BordersInnerV |
+                                                      ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp)) {
+                                    ImGui::TableSetupColumn("Control", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+                                    ImGui::TableSetupColumn("Axis", ImGuiTableColumnFlags_WidthStretch, 1.6f);
+                                    ImGui::TableSetupColumn("Low end", ImGuiTableColumnFlags_WidthStretch, 1.6f);
+                                    ImGui::TableSetupColumn("High end", ImGuiTableColumnFlags_WidthStretch, 1.6f);
                                     ImGui::TableHeadersRow();
-                                    for (int axrow = 0; axrow < naxl; axrow++) {
-                                        int axid = axlist[axrow].id;
-                                        ImGui::PushID(5000 + axrow + p * 100);
+                                    const float clear_w = ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.x;
+                                    for (size_t ri = 0; ri < axis_rows.size(); ++ri) {
+                                        const axis_row &row = axis_rows[ri];
+                                        const hid_control_description &control = *row.control;
+                                        const int axid = row.axis_id;
+                                        const input_layers::resolved_axis ra =
+                                            input_layers::resolve_axis(settings, dck, p, axid, device_type, control.id.value);
+                                        // A trigger's pull is its button row's; it rests at its low end, as an axis
+                                        // that rests at its minimum does.
+                                        const bool trigger = input_layers::mappable(control);
+                                        const bool one_sided = trigger || (row.live && row.live->neutral == row.live->min);
+                                        ImGui::PushID(7000 + static_cast<int>(ri) + p * 100);
                                         ImGui::TableNextRow();
                                         ImGui::TableSetColumnIndex(0);
                                         ImGui::AlignTextToFramePadding();
-                                        ImGui::TextUnformatted(axlist[axrow].name);
-                                        auto axslot = [&](bool positive, int colb, int colc) {
-                                            ImGui::PushID(positive ? 1 : 0); // unique IDs for the two "(none)" slots
-                                            bool capturing = (ic.player == p && ic.axis_id == axid && !ic.is_pad &&
-                                                              ic.axis_pos == positive && strcmp(ic.core_key, ckey) == 0);
-                                            ImGui::TableSetColumnIndex(colb);
-                                            if (capturing) {
-                                                ImGui::Button("Press a key...", ImVec2(-1, 0));
-                                                Binding cap = Binding::capture_any();
-                                                if (!cap.is_none()) { settings.set_input_axis(ckey, p, axid, positive, false, cap); ic.player = -1; ic.axis_id = -1; }
-                                                if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ic.player = -1;
+                                        ImGui::TextUnformatted(std::string(control.label).c_str());
+
+                                        const auto capturing = [&](int end, bool pad) {
+                                            return ic.player == p && ic.axis_id == axid && ic.axis_end == end &&
+                                                   ic.is_pad == pad && strcmp(ic.core_key, dck) == 0;
+                                        };
+                                        const auto start_capture = [&](int end, bool pad) {
+                                            snprintf(ic.core_key, sizeof(ic.core_key), "%s", dck);
+                                            ic.player = p; ic.dbcid = -1; ic.axis_id = axid; ic.axis_end = end; ic.is_pad = pad;
+                                        };
+                                        const auto stop_capture = [&] { ic.player = -1; ic.axis_id = -1; ic.axis_end = -1; ic.is_pad = false; };
+                                        const auto from_tooltip = [&](input_layers::source from) {
+                                            if (from == input_layers::source::none || !ImGui::IsItemHovered()) return;
+                                            ImGui::SetTooltip("From: %s", from == input_layers::source::player
+                                                                  ? (port_name(p) + " on this system").c_str()
+                                                                  : input_layers::source_label(from));
+                                        };
+                                        // One binding slot: its button (grey unless set on this page or the port's own),
+                                        // and x to clear it.
+                                        const auto slot = [&](int end, bool pad, input_layers::source from,
+                                                              const std::string &shown, const char *prompt) {
+                                            ImGui::PushID(end * 2 + (pad ? 1 : 0) + 2);
+                                            const bool own = from == input_layers::source::player ||
+                                                             from == input_layers::source::controller;
+                                            const float w = own ? ImGui::GetContentRegionAvail().x - clear_w : -1.0f;
+                                            if (capturing(end, pad)) {
+                                                ImGui::Button(prompt, ImVec2(w, 0));
+                                                const Binding got = Binding::capture_any(port_pad);
+                                                const bool accepted = end < 0 ? got.is_axis()
+                                                                    : pad ? got.is_device_input()
+                                                                          : got.source == BindingSource::Keyboard ||
+                                                                            got.source == BindingSource::MouseButton;
+                                                if (got.source == BindingSource::Keyboard && got.key == ImGuiKey_Escape) {
+                                                    stop_capture();
+                                                } else if (accepted) {
+                                                    settings.set_type_binding(device_type, input_layers::axis_type_control(control.id.value, end),
+                                                                              end < 0 || pad, got);
+                                                    input_layers::clear_player_axis_bindings(settings, dck, axid, end, end < 0 || pad);
+                                                    stop_capture();
+                                                }
                                             } else {
-                                                Binding b = settings.get_input_axis(ckey, p, axid, positive, false);
-                                                std::string nm = b.is_none() ? "(none)" : b.display_name();
-                                                if (b.is_none()) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-                                                if (ImGui::Button(nm.c_str(), ImVec2(-1, 0))) {
-                                                    snprintf(ic.core_key, sizeof(ic.core_key), "%s", ckey);
-                                                    ic.player = p; ic.dbcid = -1; ic.axis_id = axid; ic.axis_pos = positive; ic.is_pad = false;
-                                                }
-                                                if (b.is_none()) ImGui::PopStyleColor();
+                                                if (!own) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                                                if (ImGui::Button(shown.c_str(), ImVec2(w, 0))) start_capture(end, pad);
+                                                if (!own) ImGui::PopStyleColor();
+                                                from_tooltip(from);
                                             }
-                                            ImGui::TableSetColumnIndex(colc);
-                                            if (!settings.get_input_axis(ckey, p, axid, positive, false).is_none())
-                                                if (ImGui::SmallButton(positive ? "x##axp" : "x##axn")) {
-                                                    settings.clear_input_axis(ckey, p, axid, positive, false);
-                                                    if (ic.player == p && ic.axis_id == axid && ic.axis_pos == positive) ic.player = -1;
+                                            if (own) {
+                                                ImGui::SameLine();
+                                                if (ImGui::Button("x", ImVec2(ImGui::GetFrameHeight(), 0))) {
+                                                    if (from == input_layers::source::player)
+                                                        input_layers::clear_player_axis_bindings(settings, dck, axid, end, end < 0 || pad, p);
+                                                    else
+                                                        settings.clear_type_binding(device_type, input_layers::axis_type_control(control.id.value, end),
+                                                                                    end < 0 || pad);
+                                                    if (capturing(end, pad)) stop_capture();
                                                 }
+                                            }
                                             ImGui::PopID();
                                         };
-                                        // Proportional gamepad-axis slot (sticks + triggers). Stored once at positive=true,pad=true;
-                                        // axis_positive encodes "not inverted". Capture accepts ONLY a real pad axis deflection.
-                                        auto pad_axslot = [&](int colb, int colc) {
-                                            ImGui::PushID(2); // distinct from the two keyboard slots (0/1)
-                                            bool capturing = (ic.player == p && ic.axis_id == axid && ic.is_pad &&
-                                                              strcmp(ic.core_key, ckey) == 0);
-                                            ImGui::TableSetColumnIndex(colb);
-                                            if (capturing) {
-                                                ImGui::Button("Move an axis...", ImVec2(-1, 0));
-                                                Binding cap = Binding::capture_any();
-                                                if (cap.source == BindingSource::GamepadAxis) {
-                                                    settings.set_input_axis(ckey, p, axid, true, /*pad=*/true, cap);
-                                                    ic.player = -1; ic.axis_id = -1; ic.is_pad = false;
+
+                                        // The axis that follows in proportion.
+                                        ImGui::TableSetColumnIndex(1);
+                                        {
+                                            input_layers::source from = ra.proportional_from;
+                                            std::string shown = input_layers::binding_name(ra.proportional);
+                                            if (ra.proportional.is_none()) {
+                                                shown = "(none)";
+                                                // Unbound, a pad's own stick or trigger drives it from the port's pad,
+                                                // unless the trigger's button row bound its pull.
+                                                bool pulled_elsewhere = false;
+                                                if (trigger) {
+                                                    const input_layers::resolved r =
+                                                        input_layers::resolve(settings, dck, row_system, p, device_type, control);
+                                                    if (r.pad_from != input_layers::source::built_in || r.pad_swapped) {
+                                                        pulled_elsewhere = true;
+                                                        if (r.pad.is_axis()) shown = input_layers::binding_name(r.pad) + " (pull)";
+                                                    }
                                                 }
-                                                if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) { ic.player = -1; ic.is_pad = false; }
-                                            } else {
-                                                Binding b = settings.get_input_axis(ckey, p, axid, true, /*pad=*/true);
-                                                bool none = b.is_none();
-                                                std::string nm = none ? (p == 1 && axlist[axrow].auto_map ? "(auto)" : "(none)")
-                                                                      : b.display_name();
-                                                if (none) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-                                                if (ImGui::Button(nm.c_str(), ImVec2(-1, 0))) {
-                                                    snprintf(ic.core_key, sizeof(ic.core_key), "%s", ckey);
-                                                    ic.player = p; ic.dbcid = -1; ic.axis_id = axid; ic.axis_pos = true; ic.is_pad = true;
+                                                const int auto_axis = gp_auto_axis(row.live ? row.live->name : std::string(control.id.value).c_str());
+                                                if (!pulled_elsewhere && auto_axis >= 0 && control.semantic_id.value.starts_with("controller.")) {
+                                                    const char *n = SDL_GetGamepadStringForAxis(static_cast<SDL_GamepadAxis>(auto_axis));
+                                                    shown = std::string("Pad ") + (n ? n : "?");
+                                                    from = input_layers::source::built_in;
                                                 }
-                                                if (none) ImGui::PopStyleColor();
                                             }
-                                            ImGui::TableSetColumnIndex(colc);
-                                            if (!settings.get_input_axis(ckey, p, axid, true, /*pad=*/true).is_none())
-                                                if (ImGui::SmallButton("x##axpad")) {
-                                                    settings.clear_input_axis(ckey, p, axid, true, /*pad=*/true);
-                                                    if (ic.player == p && ic.axis_id == axid && ic.is_pad) ic.player = -1;
+                                            slot(-1, true, from, shown,
+                                                 one_sided ? "Press it..." : "Move to the high end...");
+                                            if (!ra.proportional.is_none()) {
+                                                bool inverted = !ra.proportional.axis_positive;
+                                                if (ImGui::Checkbox("Invert", &inverted)) {
+                                                    Binding flipped = ra.proportional;
+                                                    flipped.axis_positive = !inverted;
+                                                    if (ra.proportional_from == input_layers::source::player)
+                                                        settings.set_input_axis(dck, p, axid, true, true, flipped);
+                                                    else
+                                                        settings.set_type_binding(device_type, input_layers::axis_type_control(control.id.value, -1),
+                                                                                  true, flipped);
                                                 }
-                                            ImGui::PopID();
-                                        };
-                                        bool is_trig = strstr(axlist[axrow].name, "trig") != nullptr;
-                                        if (!is_trig) axslot(false, 1, 2); // sticks: Key - (low). Triggers rest at 0 -> no Key -.
-                                        axslot(true, 3, 4); // Key + (high / trigger press = full 0xFF)
-                                        pad_axslot(5, 6); // real gamepad axis (proportional)
+                                                if (ImGui::IsItemHovered())
+                                                    ImGui::SetTooltip("Turn the axis over: its other end is the control's high end.");
+                                            }
+                                        }
+                                        // The ends: a key on the first line, a controller's input on the second.
+                                        for (int end = 0; end < 2; ++end) {
+                                            ImGui::TableSetColumnIndex(2 + end);
+                                            if (trigger) {
+                                                ImGui::AlignTextToFramePadding();
+                                                ImGui::TextDisabled(end ? "Pull: the button rows above" : "Rests here");
+                                                continue;
+                                            }
+                                            if (one_sided && end == 0) {
+                                                ImGui::AlignTextToFramePadding();
+                                                ImGui::TextDisabled("Rests here");
+                                                continue;
+                                            }
+                                            slot(end, false, ra.key_from[end],
+                                                 ra.key[end].is_none() ? std::string("Key: (none)") : "Key: " + input_layers::binding_name(ra.key[end]),
+                                                 "Press a key...");
+                                            slot(end, true, ra.pad_from[end],
+                                                 ra.pad[end].is_none() ? std::string("Controller: (none)") : input_layers::binding_name(ra.pad[end]),
+                                                 "Press a button...");
+                                        }
                                         ImGui::PopID();
                                     }
                                     ImGui::EndTable();

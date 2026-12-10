@@ -811,3 +811,20 @@ if(BUILD_TESTING)
     add_test(NAME scheduler-cancellation COMMAND scheduler-cancellation-tests)
     set_tests_properties(scheduler-cancellation PROPERTIES LABELS "scheduler;offline" TIMEOUT 60)
 endif()
+
+# The GUI's input bindings as the settings keep them (no window, no devices).
+if(BUILD_TESTING AND TARGET emusyne-gui AND NOT ANDROID)
+    set(_gui_dir ${CMAKE_SOURCE_DIR}/emusyne-gui)
+    add_executable(keybinding-ini-tests src/gui-tests/keybinding_ini_tests.cpp
+            ${_gui_dir}/src/keybinding.cpp ${_gui_dir}/src/gamepad_input.cpp
+            ${_gui_dir}/vendor/myimgui/imgui.cpp ${_gui_dir}/vendor/myimgui/imgui_draw.cpp
+            ${_gui_dir}/vendor/myimgui/imgui_tables.cpp ${_gui_dir}/vendor/myimgui/imgui_widgets.cpp)
+    target_include_directories(keybinding-ini-tests PRIVATE ${_gui_dir}/src ${_gui_dir}/vendor/myimgui
+            ${CMAKE_SOURCE_DIR}/emusyne-lib/src "${EMUSYNE_LOCAL_LIBS_DIR}/include")
+    # SDL3 by its bare name, where the GUI and headless builds find it.
+    target_link_directories(keybinding-ini-tests PRIVATE
+            "${EMUSYNE_LOCAL_LIBS_DIR}/lib" "${EMUSYNE_LOCAL_LIBS_DIR}/bin" /opt/homebrew/lib)
+    target_link_libraries(keybinding-ini-tests PRIVATE ${EMUSYNE_SDL3_LIBRARY})
+    add_test(NAME keybinding-ini COMMAND keybinding-ini-tests)
+    set_tests_properties(keybinding-ini PROPERTIES LABELS "gui;offline" TIMEOUT 10)
+endif()

@@ -3180,7 +3180,10 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
         // row, the next key. Esc, a left click, the other kind of input or five seconds keep the one it has.
         const Binding got = Binding::capture_any();
         const bool pad_row = binding_row.kind == settings_row::map_generic_pad || binding_row.kind == settings_row::map_type_pad;
-        const bool pad_input = got.source == BindingSource::GamepadButton || got.source == BindingSource::GamepadAxis;
+        // All systems' places are a standard pad's; a controller's row also takes a joystick's input.
+        const bool pad_input = binding_row.kind == settings_row::map_type_pad
+            ? got.is_device_input()
+            : got.source == BindingSource::GamepadButton || got.source == BindingSource::GamepadAxis;
         const bool escape = got.source == BindingSource::Keyboard && got.key == ImGuiKey_Escape;
         if (!escape && (pad_row ? pad_input : got.source == BindingSource::Keyboard)) {
             set_mapping(app, binding_row, core_key, got);
@@ -3194,7 +3197,7 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
         }
     } else if (binding) {
         const Binding got = Binding::capture_any();
-        if (!got.is_none() && got.source != BindingSource::GamepadAxis) {
+        if (!got.is_none() && !got.is_axis()) {
             app.settings.set_hotkey(binding_key.c_str(), got);
             show_toast(binding_label + ": " + hotkey_name(got));
             binding_key.clear();

@@ -70,11 +70,12 @@ int key_place_for(ImGuiKey key) {
 }
 
 std::string pad_name(const Binding &b) {
+    // A pad that names its device shows it in front.
     if (b.source == BindingSource::GamepadButton)
-        if (const int place = pad_place_for_button(b.gamepad_btn); place >= 0) return pad_places[place].label;
+        if (const int place = pad_place_for_button(b.gamepad_btn); place >= 0) return b.device_label(pad_places[place].label);
     // A trigger pulled is its place; a stick's direction keeps its own name.
     if (b.source == BindingSource::GamepadAxis && b.axis_positive)
-        if (const int place = pad_place_for_axis(b.gamepad_axis); place >= 0) return pad_places[place].label;
+        if (const int place = pad_place_for_axis(b.gamepad_axis); place >= 0) return b.device_label(pad_places[place].label);
     return b.display_name();
 }
 
@@ -114,15 +115,7 @@ static int trigger_axis_for(const hid_control_description &control) {
 }
 
 // Whether two bindings are the same host input.
-static bool same_input(const Binding &a, const Binding &b) {
-    if (a.source != b.source || a.is_none()) return false;
-    switch (a.source) {
-    case BindingSource::Keyboard: return a.key == b.key;
-    case BindingSource::GamepadButton: return a.gamepad_btn == b.gamepad_btn;
-    case BindingSource::GamepadAxis: return a.gamepad_axis == b.gamepad_axis && a.axis_positive == b.axis_positive;
-    default: return a.to_ini() == b.to_ini();
-    }
-}
+static bool same_input(const Binding &a, const Binding &b) { return a.same_input(b); }
 
 // A binding the user set comes before a default. Each of n items has the user's binding (none: not set) and its
 // default; an item whose default input another item's user binding took gets, in order, an input one of the set
@@ -411,6 +404,57 @@ void clear_player_bindings(AppSettings &settings, const char *core_key, std::str
         } else if (!settings.get_input_kbd(core_key, player, semantic).is_none()) {
             settings.clear_input_kbd(core_key, player, semantic);
         }
+    }
+}
+
+std::string axis_type_control(std::string_view control, int end) {
+    return std::string(control) + (end < 0 ? "_axis" : end ? "_high" : "_low");
+}
+
+resolved_axis resolve_axis(const AppSettings &settings, const char *core_key, int player, int axis_id,
+                           std::string_view device_type, std::string_view control) {
+    resolved_axis r;
+    // 1. The player's own, on this system.
+    if (player >= 1 && player <= 4 && axis_id >= 0) {
+        const Binding proportional = settings.get_input_axis(core_key, player, axis_id, true, true);
+        if (proportional.is_axis()) {
+            r.proportional = proportional;
+            r.proportional_from = source::player;
+        }
+        for (int end = 0; end < 2; ++end) {
+            r.key[end] = settings.get_input_axis(core_key, player, axis_id, end == 1, false);
+            if (!r.key[end].is_none()) r.key_from[end] = source::player;
+        }
+    }
+    // 2. The controller type's.
+    if (device_type.empty() || control.empty()) return r;
+    if (r.proportional_from == source::none) {
+        const Binding proportional = settings.get_type_binding(device_type, axis_type_control(control, -1), true);
+        if (proportional.is_axis()) {
+            r.proportional = proportional;
+            r.proportional_from = source::controller;
+        }
+    }
+    for (int end = 0; end < 2; ++end) {
+        const std::string name = axis_type_control(control, end);
+        if (r.key_from[end] == source::none) {
+            r.key[end] = settings.get_type_binding(device_type, name, false);
+            if (!r.key[end].is_none()) r.key_from[end] = source::controller;
+        }
+        r.pad[end] = settings.get_type_binding(device_type, name, true);
+        if (!r.pad[end].is_none()) r.pad_from[end] = source::controller;
+    }
+    return r;
+}
+
+void clear_player_axis_bindings(AppSettings &settings, const char *core_key, int axis_id, int end, bool pad,
+                                int only_player) {
+    if (pad && end >= 0) return;
+    for (int player = 1; player <= 4; ++player) {
+        if (only_player && player != only_player) continue;
+        const bool positive = end != 0;
+        if (!settings.get_input_axis(core_key, player, axis_id, positive, pad).is_none())
+            settings.clear_input_axis(core_key, player, axis_id, positive, pad);
     }
 }
 

@@ -87,8 +87,8 @@ void set_generic(AppSettings &settings, bool pad, int place, const Binding &b);
 resolved resolve(const AppSettings &settings, const char *core_key, jsm::systems system, int player,
                  std::string_view device_type, const hid_control_description &control);
 
-// Whether the pages list the control: a button, or a trigger with a common meaning (the Xbox's). Sticks and the
-// other analog controls keep the full GUI's per-player axis bindings.
+// Whether the pages list the control with the buttons: a button, or a trigger with a common meaning (the Xbox's),
+// pulled. Sticks and the other analog controls are bound as axes (resolve_axis).
 bool mappable(const hid_control_description &control);
 
 // The controller types a system's ports take (each device with a controller or light gun interface, in catalog
@@ -101,5 +101,29 @@ const device_interface_description *controller_interface(const device_type_descr
 // player's, or `only_player`'s (1..4).
 void clear_player_bindings(AppSettings &settings, const char *core_key, std::string_view device_type,
                            const hid_control_description &control, bool pad, int only_player = 0);
+
+// An analog control's bindings: a device axis it follows in proportion, and inputs that push it to its low end
+// ([0]) or its high end ([1]) while held. Through two layers, the more specific first:
+//   1. the player's on this system, by the axis's number ("ax{id}_{pos|neg}_{kbd|pad}", the full GUI's): its keys,
+//      and its pad slot, which is the proportional axis;
+//   2. the controller type's: "{control}_axis_pad" the proportional axis, "{control}_{low|high}_{kbd|pad}" the ends.
+// A key reads while the keyboard drives the port. A device binding reads the port's pad, or the device it names (a
+// raw joystick's always does), whatever drives the port. A proportional axis that is turned over has axis_positive
+// false.
+struct resolved_axis {
+    Binding proportional;
+    source proportional_from{source::none};
+    Binding key[2], pad[2];
+    source key_from[2]{source::none, source::none}, pad_from[2]{source::none, source::none};
+};
+resolved_axis resolve_axis(const AppSettings &settings, const char *core_key, int player, int axis_id,
+                           std::string_view device_type, std::string_view control);
+// The controller type's setting name for an analog control's binding, as get_type_binding takes it: `end` 0 the low
+// end, 1 the high end, -1 the proportional axis (a pad slot).
+std::string axis_type_control(std::string_view control, int end);
+// A binding a page makes on layer 2 replaces the player bindings (layer 1) of that slot on that system: every
+// player's, or `only_player`'s (1..4). `end` as axis_type_control; the ends' pad slots have no player binding.
+void clear_player_axis_bindings(AppSettings &settings, const char *core_key, int axis_id, int end, bool pad,
+                                int only_player = 0);
 
 } // namespace input_layers
