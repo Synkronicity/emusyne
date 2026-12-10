@@ -174,11 +174,11 @@ struct parser {
             if (static_cast<i32>(v.offset) < 0) return refuse("a vertex fetch's negative offset", at, d[2]);
             for (u8 c : v.dst_swizzle)
                 if (c == 6) return refuse("a vertex fetch's destination selector 6", at, d[1]);
-        } else if (opcode == FETCH_TEXTURE || opcode == 17 || opcode == 18 || opcode == 19) {
+        } else if (opcode == FETCH_TEXTURE || opcode == 17 || opcode == 18 || opcode == 19 || opcode == 25 || opcode == 26) {
             auto &t = s.tfetch;
             // getCompTexLOD (17), getGradients (18) and getWeights (19): a texture fetch's own fields,
             // the result its query's (texture_fetch::query); 2D textures alone here.
-            t.query = opcode == 17 ? 1 : opcode == 19 ? 2 : opcode == 18 ? 3 : 0;
+            t.query = opcode == 17 ? 1 : opcode == 19 ? 2 : opcode == 18 ? 3 : opcode == 25 ? 4 : opcode == 26 ? 5 : 0;
             if ((t.query == 1 || t.query == 3) && !pixel) return refuse("a vertex shader's getCompTexLOD or getGradients", at, d[0]);
             s.what = step::kind::texture_fetch;
             t.src_reg = (d[0] >> 5) & 0x3f;
@@ -189,6 +189,12 @@ struct parser {
             t.src_swizzle = {static_cast<u8>(src & 3), static_cast<u8>((src >> 2) & 3), static_cast<u8>((src >> 4) & 3)};
             t.dst_swizzle = fetch_swizzle(d[1] & 0xfff);
             t.dimension = (d[2] >> 14) & 3;
+            // setGradientH and setGradientV write no register (Dead Space 2's).
+            if (t.query == 4 || t.query == 5) {
+                t.dst_swizzle = {KEEP, KEEP, KEEP, KEEP};
+                out.steps.push_back(s);
+                return true;
+            }
             // getGradients reads no texture: none of a fetch's texture fields apply.
             if (t.query == 3) {
                 for (u8 c : t.dst_swizzle)
@@ -223,12 +229,17 @@ struct parser {
                 report_unmodelled("xenos shader", "a texture fetch at the LOD set_tex_lod gave: its first level (the textures have it alone)");
             else if (!((d[1] >> 28) & 1))
                 report_unmodelled("xenos shader", "a texture fetch at LOD 0: as a computed one (the textures have their first level alone)");
-            if ((d[2] & 1) || ((d[2] >> 2) & 0x7f)) return refuse("a texture fetch's gradients or LOD bias", at, d[2]);
+            // Its gradients from setGradientH and setGradientV (bit 0; Dead Space 2's): 2D and 1D fetches.
+            t.register_gradients = d[2] & 1;
+            if (t.register_gradients && (t.query || t.dimension > 1)) return refuse("a texture fetch's register gradients other than a 2D or 1D fetch's", at, d[2]);
+            if ((d[2] >> 2) & 0x7f) return refuse("a texture fetch's LOD bias", at, d[2]);
             // Its offsets (bits 16-30, three signed 5-bit halves of a texel; Xenia's notes): not a
             // cube map's, which would move its face coordinates.
             for (u32 i = 0; i < 3; ++i) t.offset[i] = static_cast<i8>(sign_extend((d[2] >> (16 + 5 * i)) & 0x1f, 5));
             if (t.dimension == 3 && (t.offset[0] || t.offset[1] || t.offset[2])) return refuse("a cube map fetch's offsets", at, d[2]);
-            if (t.dimension == 0) return refuse("a 1D texture fetch", at, d[2]);
+            // A 1D fetch: x alone, sampled at the middle of a 2D texture's one row (the capture makes
+            // a 1D texture's constant that; xenos_shader_spirv's coordinate (x, 0.5)).
+            if (t.dimension == 0) t.offset[1] = t.offset[2] = 0;
             for (u8 c : t.dst_swizzle)
                 if (c == 6) return refuse("a texture fetch's destination selector 6", at, d[1]);
             if ((t.query == 1 || t.query == 2) && t.dimension != 1) return refuse("getCompTexLOD or getWeights on a texture other than 2D", at, d[0]);

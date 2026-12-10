@@ -12,8 +12,9 @@
 namespace XBOX360::XENOS {
 
 // Texture formats (Xenia's TextureFormat numbering).
+constexpr u32 TF_10_11_11 = 16, TF_11_11_10 = 17, TF_10_11_11_AS_16_16_16_16 = 55, TF_11_11_10_AS_16_16_16_16 = 56;
 constexpr u32 TF_8 = 2, TF_1_5_5_5 = 3, TF_5_6_5 = 4, TF_6_5_5 = 5, TF_4_4_4_4 = 15, TF_8_8_8_8 = 6, TF_8_8 = 10, TF_2_10_10_10 = 7, TF_DXT1 = 0x12, TF_DXT2_3 = 0x13, TF_DXT4_5 = 0x14, TF_24_8 = 22, TF_24_8_FLOAT = 23,
-              TF_16_16 = 25, TF_16_16_16_16 = 26, TF_16_EXPAND = 27, TF_16_16_EXPAND = 28, TF_16_16_16_16_EXPAND = 29, TF_16_FLOAT = 30, TF_16_16_FLOAT = 31, TF_16_16_16_16_FLOAT = 32, TF_32_FLOAT = 36, TF_32_32_FLOAT = 37, TF_32_32_32_32_FLOAT = 38,
+              TF_16 = 24, TF_16_16 = 25, TF_16_16_16_16 = 26, TF_16_EXPAND = 27, TF_16_16_EXPAND = 28, TF_16_16_16_16_EXPAND = 29, TF_16_FLOAT = 30, TF_16_16_FLOAT = 31, TF_16_16_16_16_FLOAT = 32, TF_32_FLOAT = 36, TF_32_32_FLOAT = 37, TF_32_32_32_32_FLOAT = 38,
               TF_DXN = 0x31, TF_2_10_10_10_AS_16_16_16_16 = 0x36, TF_DXT3A = 0x3a, TF_DXT5A = 0x3b, TF_CTX1 = 0x3c;
 
 // The float formats uploaded as their own bits (each 32-bit word after the constant's swap) in the
@@ -32,13 +33,26 @@ constexpr u32 TF_8 = 2, TF_1_5_5_5 = 3, TF_5_6_5 = 4, TF_6_5_5 = 5, TF_4_4_4_4 =
 // 16:16 and 16:16:16:16, normalised: decoded to 32-bit floats by each component's sign (the fetch
 // constant's dword 0 bits 2-9: unsigned, signed, biased, gamma) and its exponent adjust (dword 3
 // bits 13-18, signed: times 2^n).
-[[nodiscard]] constexpr bool texture_normalised16(u32 format) { return format == TF_16_16 || format == TF_16_16_16_16; }
+[[nodiscard]] constexpr bool texture_normalised16(u32 format) { return format == TF_16 || format == TF_16_16 || format == TF_16_16_16_16; }
 // 2:10:10:10 (x in bits 0-9, y 10-19, z 20-29, w 30-31), and the same texels sampled as
 // 16:16:16:16 (format 54: the filtering's precision, not the layout, differs): decoded to 32-bit
 // floats by sign and exponent adjust as the 16-bit normalised formats.
 [[nodiscard]] constexpr bool texture_packed_2_10_10_10(u32 format) { return format == TF_2_10_10_10 || format == TF_2_10_10_10_AS_16_16_16_16; }
-// The formats decoded to floats by their components' signs and the exponent adjust.
-[[nodiscard]] constexpr bool texture_normalised(u32 format) { return texture_normalised16(format) || texture_packed_2_10_10_10(format); }
+// 10:11:11 (x 11 bits from bit 0, y 11, z 10; Xenia's R11G11B10) and 11:11:10 (x 10, y 11, z 11),
+// and each sampled as 16:16:16:16 (55, 56; BioShock 2's): w 1.
+[[nodiscard]] constexpr bool texture_packed_11(u32 format) {
+    return format == TF_10_11_11 || format == TF_11_11_10 || format == TF_10_11_11_AS_16_16_16_16 || format == TF_11_11_10_AS_16_16_16_16;
+}
+// The 32-bit packed formats decoded by component (x from bit 0 up), and component k's bits (0: w 1).
+[[nodiscard]] constexpr bool texture_packed_word(u32 format) { return texture_packed_2_10_10_10(format) || texture_packed_11(format); }
+[[nodiscard]] constexpr u32 packed_word_bits(u32 format, u32 k) {
+    if (texture_packed_2_10_10_10(format)) return k == 3 ? 2 : 10;
+    if (format == TF_10_11_11 || format == TF_10_11_11_AS_16_16_16_16) return k == 3 ? 0 : k == 2 ? 10 : 11;
+    return k == 3 ? 0 : k == 0 ? 10 : 11;
+}
+// The formats decoded to floats by their components' signs, the exponent adjust and the number
+// format (dword 3 bit 0: integer, the stored values unscaled).
+[[nodiscard]] constexpr bool texture_normalised(u32 format) { return texture_normalised16(format) || texture_packed_word(format); }
 // The 16-bit packed formats, each component unsigned normalised from bit 0 up (Xenia's notes on
 // the layouts: 1:5:5:5 is R5 G5 B5 A1, 5:6:5 R5 G6 B5, 6:5:5 R5 G5 B6, 4:4:4:4 R4 G4 B4 A4); the
 // renderer widens them to 8:8:8:8 (the two without alpha reading blue there, as Xenia's swizzles).
@@ -48,7 +62,7 @@ constexpr u32 TF_8 = 2, TF_1_5_5_5 = 3, TF_5_6_5 = 4, TF_6_5_5 = 5, TF_4_4_4_4 =
 // An uncompressed texel's size, log2 bytes.
 [[nodiscard]] constexpr u32 texel_bytes_log2(u32 format) {
     return format == TF_8                                                                          ? 0
-           : format == TF_8_8 || format == TF_16_FLOAT || format == TF_16_EXPAND || texture_packed16(format) ? 1
+           : format == TF_8_8 || format == TF_16 || format == TF_16_FLOAT || format == TF_16_EXPAND || texture_packed16(format) ? 1
            : format == TF_16_16_16_16_FLOAT || format == TF_16_16_16_16_EXPAND || format == TF_32_32_FLOAT || format == TF_16_16_16_16 ? 3
            : format == TF_32_32_32_32_FLOAT                                                        ? 4
                                                                                                    : 2;
@@ -56,7 +70,7 @@ constexpr u32 TF_8 = 2, TF_1_5_5_5 = 3, TF_5_6_5 = 4, TF_6_5_5 = 5, TF_4_4_4_4 =
 // What a texture's decode reads from its fetch constant beyond the layout: a normalised
 // format's signs and exponent adjust (part of its cache key: the same bytes decode differently).
 [[nodiscard]] constexpr u64 texture_decode_bits(const u32 *fetch) {
-    return texture_normalised(fetch[1] & 0x3f) ? u64{(fetch[0] >> 2) & 0xff} | u64{(fetch[3] >> 13) & 0x3f} << 8 : 0;
+    return texture_normalised(fetch[1] & 0x3f) ? u64{(fetch[0] >> 2) & 0xff} | u64{(fetch[3] >> 13) & 0x3f} << 8 | u64{fetch[3] & 1} << 14 : 0;
 }
 
 // A depth target's words read as a texture (24:8: depth in bits 8-31, stencil 0-7): the depth, 24-bit
@@ -76,6 +90,8 @@ constexpr u32 TF_8 = 2, TF_1_5_5_5 = 3, TF_5_6_5 = 4, TF_6_5_5 = 5, TF_4_4_4_4 =
            : texture_normalised16(format)                 ? 3
            : texture_float_vector(format)                 ? 4
            : texture_packed_2_10_10_10(format)            ? 5
+           : format == TF_10_11_11 || format == TF_10_11_11_AS_16_16_16_16 ? 6
+           : texture_packed_11(format)                    ? 7
                                                           : -1;
 }
 

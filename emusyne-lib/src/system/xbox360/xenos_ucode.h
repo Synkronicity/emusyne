@@ -49,8 +49,12 @@ struct texture_fetch {
     // What it fetches (Xenia's FetchOpcode): 0 the texture (tfetch); 1 the LOD the texture unit
     // computes at the coordinates, in x (getCompTexLOD, 17: pixel shaders); 2 a bilinear fetch's
     // weights there, x and y (getWeights, 19); 3 the source's screen derivatives (getGradients, 18:
-    // x and z its x's and y's along x, y and w along y; no texture read).
+    // x and z its x's and y's along x, y and w along y; no texture read); 4 and 5 the source set as the
+    // horizontal and vertical gradients later fetches with register_gradients use (setGradientH and
+    // setGradientV, 25 and 26: nothing written, no texture read).
     u8 query{};
+    // Sampled with the gradients setGradientH and setGradientV last set (2D and 1D textures).
+    bool register_gradients{};
 };
 
 struct alu {

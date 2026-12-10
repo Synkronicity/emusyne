@@ -359,10 +359,10 @@ bool screen_extent(const shader &s, u64 met, const render_command &out, u32 &x1,
 // The textures a shader's fetches read: 2D, 8, 8:8:8:8, DXT or 32-bit float, unsigned and normalised so far.
 bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render_command &out, char *why, size_t why_size) {
     for (const auto &st : s.program.steps) {
-        if (st.what != UCODE::step::kind::texture_fetch || !UCODE::runs(st, met) || st.tfetch.query == 3) continue;
+        if (st.what != UCODE::step::kind::texture_fetch || !UCODE::runs(st, met) || st.tfetch.query >= 3) continue;
         const u32 slot = st.tfetch.slot;
         if (out.textures[slot] >= 0 || out.texture_links[slot] || out.texture_keys[slot] || out.texture_pending[slot]) continue;
-        const u32 *c = &out.fetch[6 * slot];
+        u32 *const c = &out.fetch[6 * slot];
         if ((c[0] & 3) != 2) {
             // A fetch from a slot whose constant is not a texture's (BioShock Infinite's first draws
             // after its logos: a vertex buffer's constant in the slot): the blank texture bound,
@@ -393,7 +393,9 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
         if (texture_half_expand(format))
             report_unmodelled("xenos draw", "a 16-bit _EXPAND texture: its texels as halves, as 16:16 or 16:16:16:16 float (Xenia's host formats; "
                                             "what the expansion changes in filtering has no source)", format);
-        if ((c[3] & 1) && texture_normalised(format)) return fail(why, why_size, "a 16-bit or 2:10:10:10 texture's integer number format", c[3]);
+        // A normalised format's integer number format (Far Cry 3's): its stored values unscaled, by sign.
+        if ((c[3] & 1) && texture_normalised(format))
+            report_unmodelled("xenos draw", "a 16-bit or packed texture's integer number format: its stored values as floats, filtered as those", c[3]);
         if (texture_normalised(format) && ((c[0] >> 2) & 0xff) && (((c[0] >> 2) & 0xaa) & (((c[0] >> 2) & 0x55) << 1)))
             report_unmodelled("xenos draw", "a 16-bit or 2:10:10:10 texture's gamma components: read as unsigned", c[0]);
         if ((c[3] & 1) && !texture_float_texels(format) && !texture_float_vector(format))
@@ -407,8 +409,15 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
         // 5 one; Xenia's TextureSwizzle) maps Direct3D's formats (A8, L8, the ARGB orders) onto the
         // texels: applied by the renderer's views (xenos_renderer::swizzled_view).
         // 2D, or a cube map (its six faces one after another: face_stride).
+        // A 1D texture (its width dword 2 bits 0-23; Fable II's): rewritten in the captured constant as
+        // a 2D one a row tall, the renderer's alike (the shader's 1D fetches sample its row's middle).
+        if (((c[5] >> 9) & 3) == 0) {
+            const u32 width = (c[2] & 0xffffff) + 1;
+            if (width > 8192) return fail(why, why_size, "a 1D texture wider than 8,192 texels", c[2]);
+            c[2] = (c[2] & ~0x3ffffffu) | (width - 1);
+            c[5] = (c[5] & ~(3u << 9)) | (1u << 9);
+        }
         const u32 dimension = (c[5] >> 9) & 3;
-        if (dimension == 0) return fail(why, why_size, "a 1D texture", c[5]);
         // A stacked texture (a 2D array, dword 1 bit 10): its layers 2D surfaces one after another from
         // 4 KB boundaries, as a cube's faces; fetched as a 3D texture (tfetch3D), its W the layer,
         // normalised as a 3D texture's, filtered between layers by the volume filters (Xenia's
@@ -920,9 +929,12 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
                 return fail(why, why_size, "a raw resolve of a 16:16 target into another format", info);
             report_unmodelled("xenos draw", "a 16:16 target's resolve: from the renderer's half floats, converted on the GPU or CPU", info);
         } else if (wide_source) {
-            if (!((dest_format == 26 && number <= 1) || (dest_format == 32 && number == 7) || (dest_format == 7 && number == 0)))
+            // Also into 8:8:8:8 (6, Fable II's), 10:11:11 and 11:11:10 (16, 17, unsigned normalised:
+            // BioShock 2's), and 16:16:16:16 as integers (number 2 unsigned, 3 signed: Far Cry 3's).
+            if (!((dest_format == 26 && number <= 3) || (dest_format == 32 && number == 7) ||
+                  ((dest_format == 7 || dest_format == 6 || dest_format == 16 || dest_format == 17) && number == 0)))
                 return fail(why, why_size, "a 16:16:16:16 or 2:10:10:10 float target resolved into a format other than 16:16:16:16 "
-                                           "(normalised) or its float, or 2:10:10:10 unsigned", info);
+                                           "(normalised, integer or float), 2:10:10:10, 8:8:8:8, 10:11:11 or 11:11:10 unsigned", info);
             // Red and blue swapped (bit 24, Halo 3's 2:10:10:10 into 2:10:10:10): as the renderer converts.
             if ((info >> 24) & 1)
                 report_unmodelled("xenos draw", "a 16:16:16:16 or 2:10:10:10 resolve swapping red and blue: red and blue exchanged before "
@@ -977,8 +989,7 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // base down by whole bands for each tile: the 17559 kernel resolves a 1280x720 front
         // buffer as three 240-row tiles at bases 224 and 480 rows on, the last at 1fc9d000 with
         // 720 rows from there running past 512 MB. Past the pitch, to its last macro tile.
-        const u32 dest_log2 = half_dest || (wide_source && dest_format == 30) ? 1
-                              : wide_source && dest_format != 7 && dest_format != 25 && dest_format != 31 ? 3 : 2;
+        const u32 dest_log2 = half_dest || (wide_source && dest_format == 30) ? 1 : wide_source && (dest_format == 26 || dest_format == 32) ? 3 : 2;
         u32 dest_bytes = tiled_bytes_2d(pitch, std::min(height, out.rect_y + out.rect_h), dest_log2);
         if (out.rect_x + out.rect_w > aligned_pitch) {
             report_unmodelled("xenos draw", "a resolve rectangle past its destination's pitch: its texels where the tiled layout puts them, "

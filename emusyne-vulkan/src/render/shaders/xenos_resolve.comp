@@ -22,7 +22,9 @@ layout(push_constant) uniform Push {
     uint rect_x, rect_y, rect_w, rect_h;
     // kind: 0 the pixel's word as it is (8:8:8:8, 32-bit float), 1 16:16:16:16 unsigned normalised,
     // 2 signed normalised, 3 16:16:16:16 float, 4 2:10:10:10 unsigned normalised, 5 depth and stencil,
-    // 6 a 32-bit float pixel into 16-bit float (two bytes a texel, written into its word atomically).
+    // 6 a 32-bit float pixel into 16-bit float (two bytes a texel, written into its word atomically),
+    // 7 8:8:8:8, 8 10:11:11, 9 11:11:10 (unsigned normalised), 10 and 11 16:16:16:16 as unsigned or
+    // signed integers.
     // mode: the endian swap (RB_COPY_DEST_INFO bits 0-1). flags: 1 red and blue swapped, 2 the
     // host's depth 32-bit float (else 24-bit normalised in the low bits), 4 the guest's depth 20e4,
     // 8 (kinds 1-4) the pixels 10:10:10:2 words (red bits 0-9 ... alpha 30-31), not halves; 16
@@ -97,10 +99,13 @@ uint float_to_20e4(float f) {
 
 float half_value(uint word, uint which) { return (which == 0u ? unpackHalf2x16(word).x : unpackHalf2x16(word).y) * p.scale; }
 
-// One half-float component into 16:16:16:16 (unsigned or signed normalised, or float).
+// One half-float component into 16:16:16:16 (unsigned or signed normalised, float, or as an
+// unsigned (10) or signed (11) integer, rounded and clamped).
 uint component16(float v) {
     if (p.kind == 3u) return float_to_half(v);
     const float c = is_nan(v) ? 0.0 : v;
+    if (p.kind == 10u) return uint(roundEven(clamp(c, 0.0, 65535.0)));
+    if (p.kind == 11u) return uint(int(roundEven(clamp(c, -32768.0, 32767.0)))) & 0xffffu;
     if (p.kind == 2u) return uint(int(roundEven(clamp(c, -1.0, 1.0) * 32767.0))) & 0xffffu;
     return uint(roundEven(clamp(c, 0.0, 1.0) * 65535.0));
 }
@@ -153,6 +158,15 @@ void main() {
         const uint w = (p.dest_offset + at) >> 2;
         atomicAnd(memory[w], ~swap_word(0xffffu << shift, p.mode));
         atomicOr(memory[w], swap_word(h16 << shift, p.mode));
+        return;
+    }
+    if (p.kind >= 7u && p.kind <= 9u) {
+        // 8:8:8:8 (7), 10:11:11 (8) or 11:11:10 (9) unsigned normalised: one word a texel, x from bit 0 up.
+        const uint word = p.kind == 7u ? unorm(v.x, 255.0) | unorm(v.y, 255.0) << 8 | unorm(v.z, 255.0) << 16 | unorm(v.w, 255.0) << 24
+                        : p.kind == 8u ? unorm(v.x, 2047.0) | unorm(v.y, 2047.0) << 11 | unorm(v.z, 1023.0) << 22
+                                       : unorm(v.x, 1023.0) | unorm(v.y, 2047.0) << 10 | unorm(v.z, 2047.0) << 21;
+        const uint at = 4u * tiled_offset_2d(gx, gy, p.pitch, 2u);
+        if (at + 4u <= p.memory_bytes) memory[(p.dest_offset + at) >> 2] = swap_word(word, p.mode);
         return;
     }
     if (p.kind == 4u) {

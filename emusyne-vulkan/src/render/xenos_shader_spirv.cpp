@@ -18,7 +18,7 @@ constexpr std::string_view base_names[] = {
     "xenos_constant", "xenos_abs", "xenos_saturate", "xenos_vertex_fetch", "xenos_texture_2d", "xenos_interpolator",
     "xenos_generated", "xenos_splat", "xenos_saturate_scalar", "xenos_pick", "xenos_pick_scalar", "xenos_texture_cube", "xenos_texture_3d",
     "xenos_guard", "xenos_constant_relative", "xenos_a0_round", "xenos_a0_floor", "xenos_param_gen",
-    "xenos_loop_runs", "xenos_loop_address", "xenos_loop_next", "xenos_texture_lod", "xenos_texture_weights", "xenos_gradients",
+    "xenos_loop_runs", "xenos_loop_address", "xenos_loop_next", "xenos_texture_lod", "xenos_texture_weights", "xenos_gradients", "xenos_texture_2d_grad",
 };
 // The vector operations by their opcode (UCODE::V_*); empty where not translated.
 constexpr std::string_view vector_names[UCODE::V_COUNT] = {
@@ -116,7 +116,7 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
         at += count;
     }
     bool functions_found = ids[constant] && ids[absolute] && ids[saturate] && ids[texture_2d] && ids[texture_cube] && ids[texture_3d] && ids[generated] &&
-                           ids[splat] && ids[saturate_scalar] && ids[pick] && ids[pick_scalar] && ids[guard] && ids[constant_relative] && ids[a0_round] && ids[a0_floor] && ids[loop_runs] && ids[loop_address] && ids[loop_next] && ids[texture_lod] && ids[texture_weights] && ids[gradients] && (pixel ? ids[interpolator] != 0 && ids[param_gen_fn] != 0 : ids[vertex_fetch] != 0);
+                           ids[splat] && ids[saturate_scalar] && ids[pick] && ids[pick_scalar] && ids[guard] && ids[constant_relative] && ids[a0_round] && ids[a0_floor] && ids[loop_runs] && ids[loop_address] && ids[loop_next] && ids[texture_lod] && ids[texture_weights] && ids[gradients] && ids[texture_2d_grad] && (pixel ? ids[interpolator] != 0 && ids[param_gen_fn] != 0 : ids[vertex_fetch] != 0);
     for (u32 n = 0; n < UCODE::V_COUNT; ++n)
         if (!vector_names[n].empty() && !ids[vector_first + n]) functions_found = false;
     for (u32 n = 0; n < UCODE::S_COUNT; ++n)
@@ -217,6 +217,8 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
     // The previous scalar result (ps), the predicate p0 (0 or 1), the address register a0, and the
     // loop's aL (0 outside any).
     u32 ps = zero_float, p0 = zero_float, a0 = zero_float, aL = zero_float;
+    // The gradients setGradientH and setGradientV last set (0 before).
+    u32 grad_h = zero, grad_v = zero;
     std::array<u32, outputs> out{};
     // An export's output, and its value before the program writes it.
     // A vertex shader's 62 the position, 0-15 the interpolators, 63 x_psize (point size, edge flag, kill).
@@ -310,7 +312,7 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                 u64 regs = 0;
                 u32 outs = 0;
                 u8 saves = 0;
-                bool writes_ps = false, writes_p0 = false, writes_a0 = false;
+                bool writes_ps = false, writes_p0 = false, writes_a0 = false, writes_grads = false;
                 for (size_t k = n + 1, depth = 0; k < program.steps.size(); ++k) {
                     const auto &b = program.steps[k];
                     if (b.what == UCODE::step::kind::loop_start) ++depth;
@@ -319,7 +321,10 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                         --depth;
                     }
                     if (b.what == UCODE::step::kind::vertex_fetch) regs |= u64{1} << b.vfetch.dst_reg;
-                    if (b.what == UCODE::step::kind::texture_fetch) regs |= u64{1} << b.tfetch.dst_reg;
+                    if (b.what == UCODE::step::kind::texture_fetch) {
+                        if (b.tfetch.query == 4 || b.tfetch.query == 5) writes_grads = true;
+                        else regs |= u64{1} << b.tfetch.dst_reg;
+                    }
                     if (b.what == UCODE::step::kind::save_predicate) saves |= static_cast<u8>(1u << (b.save & 7));
                     if (b.what != UCODE::step::kind::alu) continue;
                     const auto &a = b.op;
@@ -356,6 +361,10 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                 if (writes_ps) add_phi(ps, type_float);
                 if (writes_p0) add_phi(p0, type_float);
                 if (writes_a0) add_phi(a0, type_float);
+                if (writes_grads) {
+                    add_phi(grad_h, type_vec4);
+                    add_phi(grad_v, type_vec4);
+                }
                 for (u32 k = 0; k < 8; ++k)
                     if ((saves >> k) & 1) add_phi(saved_p0[k], type_float);
                 l.counter = bound++;
@@ -407,7 +416,22 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
             } break;
             case UCODE::step::kind::texture_fetch: {
                 const auto &f = st.tfetch;
-                const u32 coord = shuffle(r[f.src_reg], r[f.src_reg], {f.src_swizzle[0], f.src_swizzle[1], f.src_swizzle[2], f.src_swizzle[2]});
+                u32 coord;
+                if (f.dimension == 0 && f.query == 0) {
+                    // A 1D fetch: (x, 0.5) into the 2D texture a row tall (the middle of its row,
+                    // normalised or not).
+                    const u32 half = bound++;
+                    put(constants, OpConstantComposite, {type_vec4, half, zero_float, float_constant(0.5f), zero_float, zero_float});
+                    coord = shuffle(r[f.src_reg], half, {f.src_swizzle[0], 5u, 4u, 4u});
+                } else {
+                    coord = shuffle(r[f.src_reg], r[f.src_reg], {f.src_swizzle[0], f.src_swizzle[1], f.src_swizzle[2], f.src_swizzle[2]});
+                }
+                if (f.query == 4 || f.query == 5) {
+                    // setGradientH or setGradientV: the source (x y z) kept for later fetches.
+                    u32 &g = f.query == 4 ? grad_h : grad_v;
+                    g = keep(g, shuffle(r[f.src_reg], r[f.src_reg], {f.src_swizzle[0], f.src_swizzle[1], f.src_swizzle[2], f.src_swizzle[2]}));
+                    break;
+                }
                 // Its offsets, in texels (each in half texels).
                 u32 offset = zero;
                 if (f.offset != std::array<i8, 3>{}) {
@@ -415,9 +439,11 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                     put(constants, OpConstantComposite, {type_vec4, offset, float_constant(f.offset[0] * 0.5f), float_constant(f.offset[1] * 0.5f),
                                                          float_constant(f.offset[2] * 0.5f), zero_float});
                 }
-                const u32 v = call(f.query == 1 ? texture_lod : f.query == 2 ? texture_weights : f.query == 3 ? gradients
-                                   : f.dimension == 3 ? texture_cube : f.dimension == 2 ? texture_3d : texture_2d,
-                                   {uint_constant(f.slot), coord, uint_constant(f.denormalized ? 1u : 0u), offset});
+                const u32 v = f.register_gradients
+                                  ? call(texture_2d_grad, {uint_constant(f.slot), coord, uint_constant(f.denormalized ? 1u : 0u), offset, grad_h, grad_v})
+                                  : call(f.query == 1 ? texture_lod : f.query == 2 ? texture_weights : f.query == 3 ? gradients
+                                         : f.dimension == 3 ? texture_cube : f.dimension == 2 ? texture_3d : texture_2d,
+                                         {uint_constant(f.slot), coord, uint_constant(f.denormalized ? 1u : 0u), offset});
                 r[f.dst_reg] = keep(r[f.dst_reg], fetched(r[f.dst_reg], v, f.dst_swizzle));
             } break;
             case UCODE::step::kind::alu: {

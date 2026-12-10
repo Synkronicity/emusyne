@@ -52,6 +52,8 @@ float from_20e4(uint v) {
 // A component by its sign (the fetch constant's dword 0 bits 2-9): unsigned, signed or biased.
 float by_sign(uint v, uint bits, uint k) {
     const uint s = (p.signs >> (2u + 2u * k)) & 3u, max_value = (1u << bits) - 1u;
+    // The integer number format (p.signs bit 0, the fetch constant's dword 3 bit 0): unscaled.
+    if ((p.signs & 1u) != 0u) return s == 1u ? float(int(v << (32u - bits)) >> (32u - bits)) : float(v);
     if (s == 1u) {
         const int as_signed = int(v << (32u - bits)) >> (32u - bits);
         return max(-1.0, float(as_signed) / float(max_value >> 1));
@@ -74,6 +76,11 @@ void main() {
                                          : floatBitsToUint(from_20e4(w >> 8));
         return;
     }
+    if (p.kind == 3u && p.texel_log2 == 1u) {
+        // 16-bit normalised, one component: its two bytes within the swapped word, by its sign.
+        texels[out_index] = floatBitsToUint(by_sign((word_at(at & ~3u) >> (8u * (at & 2u))) & 0xffffu, 16u, 0u) * p.scale);
+        return;
+    }
     if (p.kind == 4u && p.texel_log2 == 1u) {
         // 16-bit float: the half at the texel's byte offset within its swapped word, as one float.
         texels[out_index] = floatBitsToUint(unpackHalf2x16(word_at(at & ~3u) >> (8u * (at & 2u))).x);
@@ -84,11 +91,18 @@ void main() {
         for (uint k = 0u; k < words; ++k) texels[out_index * words + k] = word_at(at + 4u * k);
         return;
     }
-    if (p.kind == 5u) {
+    if (p.kind >= 5u && p.kind <= 7u) {
+        // 2:10:10:10 (5), 10:11:11 (6: x 11, y 11, z 10) or 11:11:10 (7: x 10, y 11, z 11; w 1 for both).
         const uint w = word_at(at);
+        uint shift = 0u;
         for (uint k = 0u; k < 4u; ++k) {
-            const uint bits = k == 3u ? 2u : 10u;
-            texels[out_index * 4u + k] = floatBitsToUint(by_sign((w >> (10u * k)) & ((1u << bits) - 1u), bits, k) * p.scale);
+            const uint bits = p.kind == 5u ? (k == 3u ? 2u : 10u) : k == 3u ? 0u : p.kind == 6u ? (k == 2u ? 10u : 11u) : (k == 0u ? 10u : 11u);
+            if (bits == 0u) {
+                texels[out_index * 4u + k] = floatBitsToUint(1.0);
+                continue;
+            }
+            texels[out_index * 4u + k] = floatBitsToUint(by_sign((w >> shift) & ((1u << bits) - 1u), bits, k) * p.scale);
+            shift += bits;
         }
         return;
     }

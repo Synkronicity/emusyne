@@ -242,7 +242,7 @@ float xenos_gamma_to_linear(const float t) {
 
 vec4 xenos_texel_signs(const uint slot, const vec4 t) {
     const uint format = xenos_constants.fetch[6u * slot + 1u] & 0x3fu;
-    if (format == 25u || format == 26u || format == 7u || format == 54u) return t;
+    if (format == 24u || format == 25u || format == 26u || format == 7u || format == 54u || format == 16u || format == 17u || format == 55u || format == 56u) return t;
     const int adjust = int(xenos_constants.fetch[6u * slot + 3u] << 13) >> 26;
     const float scale = adjust != 0 ? exp2(float(adjust)) : 1.0;
     const uint signs = (xenos_constants.fetch[6u * slot] >> 2) & 0xffu;
@@ -280,6 +280,24 @@ vec4 xenos_texture_2d(const uint slot, const vec4 coord, const uint denormalized
 #else
     const vec4 t = xenos_texel_signs(slot, texture(xenos_textures[xenos_constants.texture_binding[slot]], uv));
 #endif
+    const uint swizzle = xenos_constants.fetch[6u * slot + 3u] >> 1;
+    return vec4(xenos_select(t, swizzle & 7u), xenos_select(t, (swizzle >> 3) & 7u), xenos_select(t, (swizzle >> 6) & 7u),
+                xenos_select(t, (swizzle >> 9) & 7u));
+}
+
+// A 2D fetch with the gradients setGradientH (along x) and setGradientV (along y) set, in the
+// coordinates' units (texels where denormalised).
+vec4 xenos_texture_2d_grad(const uint slot, const vec4 coord, const uint denormalized, const vec4 offset, const vec4 gh, const vec4 gv) {
+    const uint b = xenos_constants.texture_binding[slot];
+    const vec2 size = vec2(textureSize(xenos_textures[b], 0));
+    vec2 uv = coord.xy, dx = gh.xy, dy = gv.xy;
+    if (denormalized != 0u) {
+        uv /= size;
+        dx /= size;
+        dy /= size;
+    }
+    uv += offset.xy / size;
+    const vec4 t = xenos_texel_signs(slot, textureGrad(xenos_textures[b], uv, dx, dy));
     const uint swizzle = xenos_constants.fetch[6u * slot + 3u] >> 1;
     return vec4(xenos_select(t, swizzle & 7u), xenos_select(t, (swizzle >> 3) & 7u), xenos_select(t, (swizzle >> 6) & 7u),
                 xenos_select(t, (swizzle >> 9) & 7u));
@@ -380,7 +398,7 @@ vec4 xenos_every_op(const vec4 v) {
            xenos_v_mad(v, v, v) + xenos_v_cnd_eq(v, v, v) + xenos_v_cnd_ge(v, v, v) + xenos_v_cnd_gt(v, v, v) +
            xenos_v_dp4(v, v, v) + xenos_v_dp3(v, v, v) + xenos_v_dp2add(v, v, v) + xenos_v_max4(v, v, v) + xenos_v_cube(v, v, v) +
            xenos_texture_2d(0u, v, 0u, v) + xenos_texture_cube(0u, v, 0u, v) + xenos_texture_3d(0u, v, 0u, v) +
-           xenos_texture_lod(0u, v, 0u, v) + xenos_texture_weights(0u, v, 0u, v) + xenos_gradients(0u, v, 0u, v) + xenos_splat(xenos_every_scalar(v.x) + xenos_every_predicate(v)) +
+           xenos_texture_lod(0u, v, 0u, v) + xenos_texture_weights(0u, v, 0u, v) + xenos_gradients(0u, v, 0u, v) + xenos_texture_2d_grad(0u, v, 0u, v, v, v) + xenos_splat(xenos_every_scalar(v.x) + xenos_every_predicate(v)) +
            xenos_v_kill_eq(v, v, vec4(0.0)) + xenos_v_kill_gt(v, v, vec4(0.0)) + xenos_v_kill_ge(v, v, vec4(0.0)) +
            xenos_v_kill_ne(v, v, vec4(0.0)) +
            xenos_splat(xenos_s_kills_eq(v.x, 0.0, v.x) + xenos_s_kills_gt(v.x, 0.0, v.x) + xenos_s_kills_ge(v.x, 0.0, v.x) +

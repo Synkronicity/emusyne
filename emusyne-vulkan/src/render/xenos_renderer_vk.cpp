@@ -2042,7 +2042,7 @@ u32 xenos_renderer::store_encoded(const readback &r, u8 *out, const u8 *check) {
     const auto *enc = static_cast<const u8 *>(r.encoded.mapped);
     vmaInvalidateAllocation(vk->allocator, r.encoded.allocation, 0, VK_WHOLE_SIZE);
     const u32 format = (r.info >> 7) & 0x3f;
-    const u32 log2b = format == 30 ? 1 : r.wide && format != 7 && format != 25 && format != 31 ? 3 : 2, texel = 1u << log2b, tile = 1024u << log2b;
+    const u32 log2b = format == 30 ? 1 : r.wide && (format == 26 || format == 32) ? 3 : 2, texel = 1u << log2b, tile = 1024u << log2b;
     const u32 per_row = ((r.pitch + 31) & ~31u) >> 5;
     const size_t limit = size_t{r.extent}, from = r.encoded_from, end = from + r.encoded.size;
     const u32 x_end = r.rect_x + r.rect_w, y_end = r.rect_y + r.rect_h;
@@ -2526,7 +2526,10 @@ void xenos_renderer::retire(in_flight &slot) {
                 }
             }
             const auto component = [&](float v) -> u32 {
-                if (format == 32 || format == 31) return float_to_half(v);
+                if (format == 32 || format == 31 || format == 30) return float_to_half(v);
+                // As integers (number 2 unsigned, 3 signed): each value rounded and clamped.
+                if (number == 2) return static_cast<u32>(std::nearbyint(std::clamp(std::isnan(v) ? 0.0f : v, 0.0f, 65535.0f)));
+                if (number == 3) return static_cast<u16>(static_cast<i16>(std::nearbyint(std::clamp(std::isnan(v) ? 0.0f : v, -32768.0f, 32767.0f))));
                 if (number == 1) return static_cast<u16>(static_cast<i16>(std::nearbyint(std::clamp(std::isnan(v) ? 0.0f : v, -1.0f, 1.0f) * 32767.0f)));
                 return static_cast<u32>(std::nearbyint(std::clamp(std::isnan(v) ? 0.0f : v, 0.0f, 1.0f) * 65535.0f));
             };
@@ -2539,7 +2542,25 @@ void xenos_renderer::retire(in_flight &slot) {
                 }
             };
             u8 *const base = out;
-            if (format == 30) {
+            if (format == 6 || format == 16 || format == 17) {
+                // 8:8:8:8, 10:11:11 or 11:11:10 unsigned normalised: one word a texel, x from bit 0 up
+                // (10:11:11 x and y 11 bits, z 10; 11:11:10 x 10, y and z 11).
+                const auto unorm = [&](float v, float steps) {
+                    return static_cast<u32>(std::nearbyint(std::clamp(std::isnan(v) ? 0.0f : v, 0.0f, 1.0f) * steps));
+                };
+                for (u32 y = 0; y < r.rect_h; ++y)
+                    for (u32 x = 0; x < r.rect_w; ++x) {
+                        const size_t i = size_t{y} * r.rect_w + x;
+                        const size_t at = 4 * size_t{X::tiled_offset_2d(r.rect_x + x, r.rect_y + y, r.pitch, 2)};
+                        if (at + 4 > size_t{r.extent}) continue;
+                        const u32 word = format == 6 ? unorm(value(i, 0), 255.0f) | unorm(value(i, 1), 255.0f) << 8 |
+                                                           unorm(value(i, 2), 255.0f) << 16 | unorm(value(i, 3), 255.0f) << 24
+                                       : format == 16 ? unorm(value(i, 0), 2047.0f) | unorm(value(i, 1), 2047.0f) << 11 | unorm(value(i, 2), 1023.0f) << 22
+                                                      : unorm(value(i, 0), 1023.0f) | unorm(value(i, 1), 2047.0f) << 10 | unorm(value(i, 2), 2047.0f) << 21;
+                        const u32 out_word = swapped(word);
+                        std::memcpy(base + at, &out_word, 4);
+                    }
+            } else if (format == 30) {
                 // 16-bit float, red alone: its half at the texel's two bytes within its swapped word
                 // (as a 32-bit float target's, below).
                 for (u32 y = 0; y < r.rect_h; ++y)
@@ -3160,8 +3181,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 const u32 tf = f[1] & 0x3f, texel_log2 = X::texel_bytes_log2(tf);
                 const int kind = X::texture_gpu_kind(tf);
                 const bool float_vector = X::texture_float_vector(tf), normalised16 = X::texture_normalised16(tf),
-                           packed10 = X::texture_packed_2_10_10_10(tf);
-                const VkFormat host = tf == X::TF_16_16                ? VK_FORMAT_R32G32_SFLOAT
+                           packed10 = X::texture_packed_word(tf);
+                const VkFormat host = tf == X::TF_16 ? VK_FORMAT_R32_SFLOAT : tf == X::TF_16_16 ? VK_FORMAT_R32G32_SFLOAT
                                       : tf == X::TF_16_16_16_16 || packed10 ? VK_FORMAT_R32G32B32A32_SFLOAT
                                       : X::texture_half_single(tf)     ? VK_FORMAT_R32_SFLOAT
                                       : tf == X::TF_16_16_FLOAT || tf == X::TF_16_16_EXPAND ? VK_FORMAT_R16G16_SFLOAT
@@ -3223,7 +3244,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                     d.base = home_base;
                     d.written = home->written;
                     d.rows = rows;
-                    d.push = {0u, width, height, pitch, faces, stride, tiled ? 1u : 0u, (f[1] >> 6) & 3, static_cast<u32>(kind), texel_log2, f[0],
+                    d.push = {0u, width, height, pitch, faces, stride, tiled ? 1u : 0u, (f[1] >> 6) & 3, static_cast<u32>(kind), texel_log2, (f[0] & ~3u) | (f[3] & 1),
                               home->size, std::ldexp(1.0f, static_cast<i32>(f[3] << 13) >> 26), 0, 0, 0};
                     bound.images[used] = {sampler(f, !filterable(host)), d.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                     bound.binding[slot] = used++;
@@ -3234,7 +3255,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 d.written = home->written;
                 d.rows = rows;
                 d.push = {overlay ? 0u : address - home_base, width, height, pitch, faces, stride, tiled ? 1u : 0u, (f[1] >> 6) & 3,
-                          static_cast<u32>(kind), texel_log2, f[0], home->size, std::ldexp(1.0f, static_cast<i32>(f[3] << 13) >> 26), 0, 0, 0};
+                          static_cast<u32>(kind), texel_log2, (f[0] & ~3u) | (f[3] & 1), home->size, std::ldexp(1.0f, static_cast<i32>(f[3] << 13) >> 26), 0, 0, 0};
                 if (!overlay) decoded[key] = {d.img.view, host};
                 bound.images[used] = {sampler(f, !filterable(host)), d.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                 bound.binding[slot] = used++;
@@ -3299,8 +3320,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             // layout; the rest as RGBA8.
             const u32 tf = f[1] & 0x3f, texel_log2 = X::texel_bytes_log2(tf);
             const bool float_vector = X::texture_float_vector(tf), normalised16 = X::texture_normalised16(tf),
-                       packed10 = X::texture_packed_2_10_10_10(tf);
-            const VkFormat host = tf == X::TF_16_16                ? VK_FORMAT_R32G32_SFLOAT
+                       packed10 = X::texture_packed_word(tf);
+            const VkFormat host = tf == X::TF_16 ? VK_FORMAT_R32_SFLOAT : tf == X::TF_16_16 ? VK_FORMAT_R32G32_SFLOAT
                                   : tf == X::TF_16_16_16_16 || packed10 ? VK_FORMAT_R32G32B32A32_SFLOAT
                                   : X::texture_half_single(tf)     ? VK_FORMAT_R32_SFLOAT
                                   : tf == X::TF_16_16_FLOAT || tf == X::TF_16_16_EXPAND ? VK_FORMAT_R16G16_SFLOAT
@@ -3370,6 +3391,25 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             if (X::texture_compressed(f[1] & 0x3f)) {
                 // DXT: its blocks decoded to RGBA8 here (xenos_texture.h).
                 X::decode_compressed(f[1] & 0x3f, data, size, pitch, width, height, endian, tiled, out);
+            } else if (tf == X::TF_16) {
+                // One 16-bit component (its two bytes within the swapped word, as 16-bit float's) by its
+                // sign, times 2^(the exponent adjust), as one 32-bit float.
+                const float scale = std::ldexp(1.0f, static_cast<i32>(f[3] << 13) >> 26);
+                const u32 s = (f[0] >> 2) & 3;
+                const bool integer = f[3] & 1;
+                auto *texels = reinterpret_cast<float *>(dst);
+                for (u32 y = 0; y < height; ++y)
+                    for (u32 x = 0; x < width; ++x) {
+                        const size_t at = 2 * (tiled ? X::tiled_offset_2d(x, y, pitch, 1) : size_t{y} * pitch + x);
+                        u32 word = 0;
+                        if ((at & ~size_t{3}) + 4 <= size) std::memcpy(&word, data + (at & ~size_t{3}), 4);
+                        const u32 v = (gpu_swap(word, endian) >> (8 * (at & 2))) & 0xffff;
+                        const float n = integer ? (s == 1 ? static_cast<float>(static_cast<i16>(v)) : static_cast<float>(v))
+                                        : s == 1 ? std::max(-1.0f, static_cast<float>(static_cast<i16>(v)) / 32767.0f)
+                                        : s == 2 ? static_cast<float>(v) / 65535.0f * 2.0f - 1.0f
+                                                 : static_cast<float>(v) / 65535.0f;
+                        texels[size_t{y} * width + x] = n * scale;
+                    }
             } else if (normalised16) {
                 // Each 16-bit component (x the low half of the first word after the swap) by its sign
                 // (unsigned, signed, biased; gamma read as unsigned), times 2^(the exponent adjust).
@@ -3377,6 +3417,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 const float scale = std::ldexp(1.0f, static_cast<i32>(f[3] << 13) >> 26);
                 u32 sign[4];
                 for (u32 k = 0; k < 4; ++k) sign[k] = (f[0] >> (2 + 2 * k)) & 3;
+                const bool integer = f[3] & 1;
                 auto *texels = reinterpret_cast<float *>(dst);
                 for (u32 y = 0; y < height; ++y)
                     for (u32 x = 0; x < width; ++x) {
@@ -3388,7 +3429,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                             word = gpu_swap(word, endian);
                             for (u32 h = 0; h < 2; ++h) {
                                 const u32 v = (word >> (16 * h)) & 0xffff, s = sign[2 * k + h];
-                                const float n = s == 1 ? std::max(-1.0f, static_cast<float>(static_cast<i16>(v)) / 32767.0f)
+                                const float n = integer ? (s == 1 ? static_cast<float>(static_cast<i16>(v)) : static_cast<float>(v))
+                                                : s == 1 ? std::max(-1.0f, static_cast<float>(static_cast<i16>(v)) / 32767.0f)
                                                 : s == 2 ? static_cast<float>(v) / 65535.0f * 2.0f - 1.0f
                                                          : static_cast<float>(v) / 65535.0f;
                                 texel[2 * k + h] = n * scale;
@@ -3396,9 +3438,10 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                         }
                     }
             } else if (packed10) {
-                // 2:10:10:10: x in bits 0-9, y 10-19, z 20-29, w 30-31 of the word after the swap,
-                // each by its sign as the 16-bit formats', times 2^(the exponent adjust).
+                // 2:10:10:10 (x in bits 0-9, y 10-19, z 20-29, w 30-31 of the word after the swap), 10:11:11
+                // or 11:11:10 (w 1): each by its sign as the 16-bit formats', times 2^(the exponent adjust).
                 const float scale = std::ldexp(1.0f, static_cast<i32>(f[3] << 13) >> 26);
+                const bool integer = f[3] & 1;
                 auto *texels = reinterpret_cast<float *>(dst);
                 for (u32 y = 0; y < height; ++y)
                     for (u32 x = 0; x < width; ++x) {
@@ -3407,10 +3450,17 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                         if (at + 4 <= size) std::memcpy(&word, data + at, 4);
                         word = gpu_swap(word, endian);
                         float *texel = texels + (size_t{y} * width + x) * 4;
-                        for (u32 k = 0; k < 4; ++k) {
-                            const u32 bits = k == 3 ? 2 : 10, max = (1u << bits) - 1, v = (word >> (10 * k)) & max, s = (f[0] >> (2 + 2 * k)) & 3;
+                        for (u32 k = 0, shift = 0; k < 4; ++k) {
+                            const u32 bits = X::packed_word_bits(tf, k);
+                            if (!bits) {
+                                texel[k] = 1.0f;
+                                continue;
+                            }
+                            const u32 max = (1u << bits) - 1, v = (word >> shift) & max, s = (f[0] >> (2 + 2 * k)) & 3;
+                            shift += bits;
                             const i32 as_signed = static_cast<i32>(v << (32 - bits)) >> (32 - bits);
-                            const float n = s == 1 ? std::max(-1.0f, static_cast<float>(as_signed) / static_cast<float>(max >> 1))
+                            const float n = integer ? (s == 1 ? static_cast<float>(as_signed) : static_cast<float>(v))
+                                            : s == 1 ? std::max(-1.0f, static_cast<float>(as_signed) / static_cast<float>(max >> 1))
                                             : s == 2 ? static_cast<float>(v) / static_cast<float>(max) * 2.0f - 1.0f
                                                      : static_cast<float>(v) / static_cast<float>(max);
                             texel[k] = n * scale;
@@ -3680,7 +3730,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             push.kind = 6;
         } else if (sf == 2 || sf == 3 || sf == 4 || sf == 5 || sf == 6 || sf == 7 || sf == 0xc) {
             const u32 format = (info >> 7) & 0x3f, number = (info >> 13) & 7;
-            push.kind = format == 7 ? 4 : format == 32 || format == 31 || format == 30 ? 3 : number == 1 ? 2 : 1;
+            push.kind = format == 7 ? 4 : format == 6 ? 7 : format == 16 ? 8 : format == 17 ? 9 : format == 32 || format == 31 || format == 30 ? 3
+                      : number == 3 ? 11 : number == 2 ? 10 : number == 1 ? 2 : 1;
             if (format == 25 || format == 31) push.flags |= 16u; // two components, 32 bits a texel
             if (format == 30) push.flags |= 32u;                 // red alone, 16 bits a texel
             if (sf == 2) push.flags |= 8u; // its pixels 10:10:10:2 words, not halves
