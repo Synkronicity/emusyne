@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <filesystem>
@@ -479,6 +480,166 @@ void imports_for_chosen_eeprom(const fs::path &work, const char *name, const std
           prefix + "no EEPROM, not re-signed, said so: " + note);
 }
 
+// default_eeprom() as every machine without an NVRAM file or eeprom.bin starts from it.
+constexpr const char *default_eeprom_sha256 = "268c162dff7bb8b959374395bb306bc3b0fca40fc491bec743742f5551a4aff9";
+
+u32 le32_at(const std::array<u8, 256> &eeprom, u32 at) {
+    return u32{eeprom[at]} | u32{eeprom[at + 1]} << 8 | u32{eeprom[at + 2]} << 16 | u32{eeprom[at + 3]} << 24;
+}
+
+// A section's checksum: its words summed to 64 bits, the carry folded in, inverted.
+u32 section_sum(const std::array<u8, 256> &eeprom, u32 from, u32 to) {
+    u64 sum = 0;
+    for (u32 at = from; at < to; at += 4) sum += le32_at(eeprom, at);
+    return ~static_cast<u32>((sum >> 32) + sum);
+}
+
+// A new machine's console identity: valid seal and checksums, twelve digits, Microsoft's OUI, a new one each time;
+// the fixed default stays as it was, so runs on a disk without an NVRAM file start alike.
+void new_identities(const fs::path &work) {
+    const std::array<u8, 256> fixed = XBOX::default_eeprom();
+    check(xbox_saves::sha256_hex(fixed) == default_eeprom_sha256, "identity: the default EEPROM is the same as before: " +
+                                                                      xbox_saves::sha256_hex(fixed));
+    check(XBOX::eeprom_identity_shared(fixed), "identity: the default EEPROM's is shared");
+    std::vector<std::array<u8, 256>> made;
+    for (u32 n = 0; n < 16; ++n) {
+        const std::array<u8, 256> e = XBOX::new_console_eeprom();
+        const std::string at = "identity " + std::to_string(n) + ": ";
+        xbox_saves::key16 key{};
+        u32 region = 0;
+        check(XBOX::eeprom_hdd_key(e, key) && XBOX::eeprom_region(e, region) && region == 1,
+              at + "the protected section opens, region North America");
+        check(std::any_of(key.begin(), key.end(), [](u8 b) { return b != 0; }), at + "a nonzero HDD key");
+        check(xbox_saves::console_key(key, e) == key, at + "saves are signed with the HDD key itself");
+        check(le32_at(e, 0x30) == section_sum(e, 0x34, 0x60) && le32_at(e, 0x60) == section_sum(e, 0x64, 0xc0),
+              at + "the factory and user checksums");
+        bool digits = true, zeros = true;
+        for (u32 i = 0x34; i < 0x40; ++i) {
+            digits = digits && e[i] >= '0' && e[i] <= '9';
+            zeros = zeros && e[i] == '0';
+        }
+        check(digits && !zeros, at + "a serial number of twelve digits");
+        check(e[0x40] == 0x00 && e[0x41] == 0x50 && e[0x42] == 0xf2 &&
+                  !std::equal(e.begin() + 0x40, e.begin() + 0x46, fixed.begin() + 0x40),
+              at + "a MAC address under 00:50:F2, not the default's");
+        check(std::any_of(e.begin() + 0x48, e.begin() + 0x58, [](u8 b) { return b != 0; }), at + "an online key");
+        check(le32_at(e, 0x58) == le32_at(fixed, 0x58) && std::equal(e.begin() + 0x5c, e.end(), fixed.begin() + 0x5c),
+              at + "video standard and user section as the default's");
+        check(!XBOX::eeprom_identity_shared(e), at + "not shared");
+        for (const std::array<u8, 256> &other : made)
+            check(!std::equal(e.begin(), e.begin() + 0x30, other.begin()) &&
+                      !std::equal(e.begin() + 0x34, e.begin() + 0x40, other.begin() + 0x34) &&
+                      !std::equal(e.begin() + 0x40, e.begin() + 0x46, other.begin() + 0x40) &&
+                      !std::equal(e.begin() + 0x48, e.begin() + 0x58, other.begin() + 0x48),
+                  at + "unlike the ones before it");
+        made.push_back(e);
+    }
+    // A 1.6 console keeps its key: resealed under 1.6's.
+    std::array<u8, 256> later = later_eeprom(sealed_1_6_key_7, '7');
+    const XBOX::console_identity id = XBOX::random_console_identity();
+    xbox_saves::key16 key{};
+    xbox_save_files::console_eeprom read;
+    std::string error;
+    const fs::path folder = fresh(work, "identity");
+    check(XBOX::set_console_identity(later, id) && XBOX::eeprom_hdd_key(later, key) && key == id.hdd_key &&
+              write_bytes(folder / "one-six.bin", later) &&
+              xbox_save_files::read_eeprom(text_of(folder / "one-six.bin"), read, error) &&
+              std::equal(later.begin() + 0x34, later.begin() + 0x40, id.serial.begin()),
+          "identity: a 1.6 EEPROM resealed with a new identity: " + error);
+    std::array<u8, 256> damaged = XBOX::default_eeprom();
+    damaged[0x20] ^= 1;
+    check(!XBOX::set_console_identity(damaged, id), "identity: a damaged EEPROM is refused");
+
+    // A new machine's NVRAM file; one already there is kept.
+    const std::string disk = text_of(folder / "new.qcow2");
+    check(xbox_save_files::new_machine_nvram(disk, error) &&
+              xbox_save_files::read_eeprom(disk + ".nvram", read, error) &&
+              !xbox_save_files::identity_shared(read.bytes) && !xbox_save_files::identity_shared_of_disk(disk),
+          "identity: a new machine's NVRAM file: " + error);
+    const std::array<u8, 256> first = read.bytes;
+    check(xbox_save_files::new_machine_nvram(disk, error) &&
+              xbox_save_files::read_eeprom(disk + ".nvram", read, error) && read.bytes == first,
+          "identity: a machine's NVRAM file is kept: " + error);
+    check(write_nvram(folder / "old.qcow2.nvram", fixed) &&
+              xbox_save_files::identity_shared_of_disk(text_of(folder / "old.qcow2")),
+          "identity: an old machine's is shared");
+}
+
+// A machine with the shared identity given its own: its saves signed for the old console are signed again for the
+// new one; a game whose disc is not found stops it, unless told to go on, and its saves stay as they were.
+void gives_identity(const fs::path &work) {
+    const fs::path folder = fresh(work, "give");
+    const fs::path disk = folder / "Xbox.qcow2";
+    const std::string nvram = text_of(disk) + ".nvram";
+    const std::array<u8, 256> old_eeprom = XBOX::default_eeprom();
+    if (!make_disk(disk) || !check(write_nvram(nvram, old_eeprom), "give: the shared identity's NVRAM file")) return;
+    const xbox_saves::key16 old_key = xbox_saves::console_key({}, old_eeprom);
+    std::string error;
+    const fatx::times t{fatx::encode_time({2026, 12, 10, 10, 0, 0}), fatx::encode_time({2026, 12, 10, 10, 0, 2}),
+                        fatx::encode_time({2026, 12, 10, 10, 0, 4})};
+    const std::string other_save = "UDATA/4e4e0002/111111111111";
+    std::vector<u8> game = noise(6144, 31);
+    const std::vector<u8> other = noise(6144, 32);
+    const xbox_saves::file_signature layout{xbox_saves::SK_console, 6124, 0, 6124};
+    xbox_save_files::disk_holder holder = xbox_save_files::DH_none;
+    {
+        const auto opened = xbox_save_files::open_unheld_disk(text_of(disk), {}, true, holder, error);
+        if (!check(opened != nullptr, "give: the disk opens: " + error)) return;
+        fatx::volume &e = opened->e;
+        check(xbox_saves::sign_again(game, {&layout, 1}, title_key(), old_key) && e.make_directories(game_save, t) &&
+                  e.write_file("UDATA/4e4e0001/TitleMeta.xbx", utf16("TitleName=Test Game\r\n"), t) &&
+                  e.write_file(std::string(game_save) + "/SaveMeta.xbx", utf16("Name=Slot 1\r\n"), t) &&
+                  e.write_file(std::string(game_save) + "/game.sav", game, t) && e.make_directories(other_save, t) &&
+                  e.write_file("UDATA/4e4e0002/TitleMeta.xbx", utf16("TitleName=Other Game\r\n"), t) &&
+                  e.write_file(other_save + "/SaveMeta.xbx", utf16("Name=Slot\r\n"), t) &&
+                  e.write_file(other_save + "/other.sav", other, t),
+              "give: the saves written");
+        check(signed_for(e, old_key), "give: signed for the shared console");
+        check(xbox_save_files::close_disk(*opened, nullptr, error), "give: flushed: " + error);
+    }
+    const std::string archive = text_of(folder / "archive");
+    xbox_save_files::identity_change change;
+    {
+        const auto opened = xbox_save_files::open_unheld_disk(text_of(disk), {}, true, holder, error);
+        if (!check(opened != nullptr, "give: the disk opens again: " + error)) return;
+        check(!xbox_save_files::give_console_identity(opened->e, text_of(disk), the_disc(), archive, 1796000000, false,
+                                                      change, error) &&
+                  error.empty() && change.no_disc == std::vector<std::string>{"Other Game"},
+              "give: stops for the game with no disc: " + error);
+        xbox_save_files::console_eeprom still;
+        check(xbox_save_files::read_eeprom(nvram, still, error) && still.bytes == old_eeprom &&
+                  signed_for(opened->e, old_key) && !fs::exists(nvram + ".old"),
+              "give: nothing changed");
+        check(xbox_save_files::give_console_identity(opened->e, text_of(disk), the_disc(), archive, 1796000000, true,
+                                                     change, error),
+              "give: given: " + error);
+        check(xbox_save_files::close_disk(*opened, nullptr, error), "give: flushed after: " + error);
+    }
+    xbox_save_files::console_eeprom now, kept;
+    xbox_saves::key16 new_hdd_key{};
+    check(xbox_save_files::read_eeprom(nvram, now, error) && !xbox_save_files::identity_shared(now.bytes) &&
+              XBOX::eeprom_hdd_key(now.bytes, new_hdd_key) && change.serial == xbox_save_files::serial_of(now.bytes) &&
+              std::equal(now.bytes.begin() + 0x58, now.bytes.end(), old_eeprom.begin() + 0x58),
+          "give: the NVRAM file's new identity, the rest as it was: " + error);
+    check(change.old_nvram == nvram + ".old" && xbox_save_files::read_eeprom(change.old_nvram, kept, error) &&
+              kept.bytes == old_eeprom,
+          "give: the old NVRAM file kept: " + error);
+    check(change.games == 1 && change.files == 1 && change.no_disc == std::vector<std::string>{"Other Game"} &&
+              change.backup.versions >= 2,
+          "give: one game's file signed again, both backed up");
+    const xbox_saves::key16 new_key = xbox_saves::console_key(new_hdd_key, now.bytes);
+    const auto opened = xbox_save_files::open_unheld_disk(text_of(disk), {}, false, holder, error);
+    std::vector<u8> other_now;
+    std::vector<xbox_saves::title_info> titles;
+    check(opened && signed_for(opened->e, new_key) && !signed_for(opened->e, old_key) &&
+              opened->e.read(other_save + "/other.sav", other_now) && other_now == other &&
+              xbox_saves::list_titles(opened->e, titles, error) && titles.size() == 2 && opened->e.check().clean(),
+          "give: the save verifies under the new key, the other game's is as it was: " + error);
+    std::vector<xbox_save_files::archived_version> versions;
+    check(xbox_save_files::archive_list(archive, versions, error) && versions.size() >= 2,
+          "give: the archive holds the saves as they were: " + error);
+}
+
 // Several games' saves in one .zip, each game's in its own folder with its manifest, come back whole.
 void exports_many_games(const fs::path &work) {
     const fs::path folder = fresh(work, "many");
@@ -593,6 +754,8 @@ int main(int argc, char **argv) {
     imports_for_chosen_eeprom(work, "import", eeprom_with(key_of(5), '5'), key_of(5));
     imports_for_chosen_eeprom(work, "import-1.6", later_eeprom(sealed_1_6_key_7, '7'), key_of(7));
     exports_many_games(work);
+    new_identities(work);
+    gives_identity(work);
     std::printf("fatx manager: %llu checks, %llu failures\n", static_cast<unsigned long long>(checks),
                 static_cast<unsigned long long>(failures));
     return failures ? 1 : 0;

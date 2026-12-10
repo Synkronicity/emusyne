@@ -16143,6 +16143,14 @@ static bool make_xbox_disk(AppSettings &settings, const std::string &path, std::
     }
     std::fprintf(stderr, "[xbox] a new hard disk: %s\n", path.c_str());
     settings.note_xbox_disk_made(path);
+    // A console of its own, unless the BIOS folder's eeprom.bin is to be every machine's.
+    bool console_supplied = false;
+    for (const BIOSCheckResult &r : bios_check(jsm::systems::XBOX, bios_get_sources(jsm::systems::XBOX, settings)))
+        if (r.file && r.file->filename == "eeprom.bin") console_supplied = r.status != bios_status::missing;
+    std::string why;
+    if (!console_supplied && !xbox_save_files::new_machine_nvram(path, why))
+        std::fprintf(stderr, "[xbox] the new machine's EEPROM was not written (%s): it starts from the shared one\n",
+                     why.c_str());
     return true;
 }
 
@@ -16255,6 +16263,9 @@ void imgui_emusyne_app::render_xbox_disk_settings()
                                                                         : "Emusyne's own hard disk, made when a game first starts.");
     else if (!settings.xbox_disk_made_here(current))
         ImGui::TextDisabled("Another emulator's hard disk (xemu's), played in place.");
+#if EMUSYNE_HAS_CORE(xbox)
+    render_xbox_identity_settings(current);
+#endif
     std::string &error = xbox_disk_settings_error;
     if (ImGui::Button("Choose a hard disk...")) choose_xbox_disk(error);
     ImGui::SameLine();
@@ -18514,6 +18525,7 @@ void imgui_emusyne_app::end_frame_ui()
     render_surround_question();
     render_microphone_notice();
     render_steel_battalion_notice();
+    render_insignia_notice();
     render_load_error();
     render_machine_stopped();
 

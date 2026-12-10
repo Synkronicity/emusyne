@@ -13,6 +13,7 @@
 #include "sparse_container.h"
 #if EMUSYNE_HAS_CORE(xbox)
 #include "system/xbox/xbox_new_machine.h"
+#include "xbox_save_files.h"
 #endif
 
 namespace headless {
@@ -96,19 +97,27 @@ int main(int argc, char **argv)
                      argv[0]);
         return 2;
     }
-    if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--new-machine")) {
+    // --own-identity: its NVRAM file with a console identity of its own, as the GUI makes a machine; without it the
+    // machine starts from the fixed default EEPROM, the same every run.
+    const bool own_identity = argc >= 3 && !strcmp(argv[argc - 1], "--own-identity");
+    const i32 machine_args = own_identity ? argc - 1 : argc;
+    if ((machine_args == 3 || machine_args == 4) && !strcmp(argv[1], "--new-machine")) {
         const std::string destination = argv[2];
         if (std::filesystem::path(destination).extension() != ".qcow2") {
             std::fprintf(stderr, "new machine failed: an Xbox hard disk is a .qcow2 file\n");
             return 1;
         }
-        const std::time_t made_at = argc == 4 ? static_cast<std::time_t>(std::strtoll(argv[3], nullptr, 10))
-                                              : std::time(nullptr);
+        const std::time_t made_at = machine_args == 4 ? static_cast<std::time_t>(std::strtoll(argv[3], nullptr, 10))
+                                                      : std::time(nullptr);
         std::vector<disk_piece> pieces;
         std::string error;
         if (!XBOX::new_disk(XBOX::stamps_at(made_at), pieces, error) ||
             !qcow2_host::create_disk(destination, XBOX::new_disk_bytes, pieces, error)) {
             std::fprintf(stderr, "new machine failed: %s\n", error.c_str());
+            return 1;
+        }
+        if (own_identity && !xbox_save_files::new_machine_nvram(destination, error)) {
+            std::fprintf(stderr, "new machine failed: its NVRAM file: %s\n", error.c_str());
             return 1;
         }
         std::printf("new machine %s\n", destination.c_str());
