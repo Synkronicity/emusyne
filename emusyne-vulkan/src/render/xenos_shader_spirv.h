@@ -13,7 +13,10 @@
 // translate; each loop is a structured loop, the registers its body writes phis at its header.
 class xenos_shader_generator {
 public:
-    xenos_shader_generator(std::span<const u32> skeleton, bool pixel);
+    // `exporter`: a vertex shader's memory exports, as a compute shader (shaders/xenos_export.comp):
+    // eA and eM0-eM4 kept as values, each export's end a call to xenos_export_end; no outputs. Its
+    // module() refuses a program with loops or texture fetches (the CPU's path does too).
+    xenos_shader_generator(std::span<const u32> skeleton, bool pixel, bool exporter = false);
     [[nodiscard]] bool usable() const { return good; }
     [[nodiscard]] bool depth_output() const { return exports_depth; }
     // interpolators: the pixel shader's registers loaded from them (r0 up); param_gen: the register
@@ -28,13 +31,14 @@ private:
     enum function : u32 {
         constant, absolute, saturate, vertex_fetch, texture_2d, interpolator, generated, splat, saturate_scalar, pick,
         pick_scalar, texture_cube, texture_3d, guard, constant_relative, a0_round, a0_floor, param_gen_fn,
-        loop_runs, loop_address, loop_next, texture_lod, texture_weights, gradients, texture_2d_grad, vector_first, scalar_first = vector_first + XBOX360::XENOS::UCODE::V_COUNT,
+        loop_runs, loop_address, loop_next, texture_lod, texture_weights, gradients, texture_2d_grad, export_end_fn, vector_first,
+        scalar_first = vector_first + XBOX360::XENOS::UCODE::V_COUNT,
         // p0 after each predicate-setting operation, by its opcode.
         vector_predicate_first = scalar_first + XBOX360::XENOS::UCODE::S_COUNT,
         scalar_predicate_first = vector_predicate_first + XBOX360::XENOS::UCODE::V_COUNT,
         functions = scalar_predicate_first + XBOX360::XENOS::UCODE::S_COUNT
     };
-    bool pixel{};
+    bool pixel{}, exporter{};
     std::span<const u32> skeleton;
     std::vector<u32> declarations;
     size_t names_at{}; // where the skeleton's names were (dropped), in `declarations`

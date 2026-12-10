@@ -7,6 +7,7 @@
 #include <deque>
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -228,6 +229,15 @@ private:
     std::deque<std::pair<u64, u32>> late_interrupts;
     bool raise_late(char *why, size_t why_size);
     bool flush_batch();
+    // A vertex shader's memory exports run on the GPU (render_command::kind::memory_export): where the
+    // program has no loops or texture fetches and a trial of its first and last vertex finds one
+    // stream (one descriptor for every element), the range it can write (its base; its count times
+    // its element size) is captured with the draw's streams and handed over as an asynchronous
+    // resolve's destination is, pending until the batch retires. `done` false: the CPU makes them.
+    // `verify` (XBOX360_EXPORT_VERIFY): handed over to be compared, the CPU making them too.
+    bool gpu_export(u32 initiator, u32 dma_base, u32 dma_size, bool verify, bool &done, char *why, size_t why_size);
+    // A verified export's command, held until the CPU has made its exports (their bytes its expected).
+    std::optional<render_command> export_to_verify;
     u32 draws_since{}, skipped_since{};
     bool waiting{};
     // A posted CP_RB_WPTR (post_wptr): its value, whether one waits, and, once taken in under the

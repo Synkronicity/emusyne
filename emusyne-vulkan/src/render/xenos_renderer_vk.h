@@ -314,6 +314,15 @@ private:
     VkDescriptorSetLayout resolve_set_layout{}, untile_set_layout{};
     VkPipelineLayout resolve_layout{}, untile_layout{};
     VkPipeline resolve_pipeline{}, untile_pipeline{};
+    // Memory exports (render_command::kind::memory_export): the vertex shader translated into the
+    // export skeleton (shaders/xenos_export.comp) by its hash; its set: the vertex words, constants,
+    // indices, the destination's copy.
+    VkDescriptorSetLayout export_set_layout{};
+    VkPipelineLayout export_layout{};
+    std::unordered_map<u64, VkPipeline> export_pipelines;
+    VkPipeline export_pipeline(const XBOX360::XENOS::shader &vs, std::string &error);
+    // XBOX360_EXPORT_VERIFY: exports compared with the CPU's (in RAM) at retirement; bytes that differed.
+    u64 export_checks[3]{};
     // A multisampled depth target's resolve: one sample's depth and stencil read out
     // (xenos_depth_sample.comp): the target's depth and stencil views, the two readback buffers.
     VkDescriptorSetLayout depth_sample_set_layout{};
@@ -361,6 +370,11 @@ private:
         bool wide{};
         // Kept on the GPU (render_command::keep): nothing for RAM at retirement.
         bool kept{};
+        // A memory export's destination copy (render_command::kind::memory_export): its bytes into
+        // RAM as they are at retirement, or (export_verify) compared with RAM's.
+        bool exported{}, export_verify{};
+        std::vector<u8> export_expected;
+        u64 export_vs{};
         // ... from a 2:10:10:10 unsigned normalised target: its pixels the host's 10:10:10:2 words, 4 bytes, not halves.
         bool packed10{};
         // The GPU's encoding of the destination over the rectangle's macro tiles (from byte
@@ -513,7 +527,7 @@ private:
     bool submit(VkCommandBuffer cb, VkFence fence, std::string &error);
     void retire(in_flight &s);
     // The pixel shaders that export their depth from a skeleton of their own (gl_FragDepth).
-    std::optional<xenos_shader_generator> vertex_generator, pixel_generator, depth_pixel_generator;
+    std::optional<xenos_shader_generator> vertex_generator, pixel_generator, depth_pixel_generator, export_generator;
     std::unordered_map<u64, VkShaderModule> modules;
     std::unordered_map<u64, VkPipeline> pipelines;
     std::unordered_map<u32, VkSampler> samplers;

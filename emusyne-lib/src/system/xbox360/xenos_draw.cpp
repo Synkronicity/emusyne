@@ -1096,6 +1096,41 @@ std::shared_ptr<shader> load_shader(bool pixel, std::vector<u32> words) {
     return s;
 }
 
+bool capture_export(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr<const shader> &vs, u32 initiator, u32 begin,
+                    u32 bytes, std::vector<u32> indices, render_command &out, char *why, size_t why_size,
+                    std::span<const pending_surface> pending) {
+    out = {};
+    unsettled = pending;
+    held_textures = nullptr;
+    out.what = render_command::kind::memory_export;
+    out.initiator = initiator;
+    out.context.assign(file + render_command::CONTEXT_BASE, file + render_command::CONTEXT_BASE + render_command::CONTEXT_COUNT);
+    out.alu.assign(file + render_command::ALU_BASE, file + render_command::ALU_BASE + render_command::ALU_COUNT);
+    std::copy_n(file + render_command::FETCH_BASE, render_command::FETCH_COUNT, out.fetch.begin());
+    std::copy_n(file + UCODE::LOOP_BASE, UCODE::LOOP_COUNT, out.loops.begin());
+    out.vertices.fill(-1);
+    out.textures.fill(-1);
+    out.texture_mips.fill(-1);
+    if (!shader_usable(vs, "vertex", why, why_size)) return false;
+    out.vs = vs;
+    out.vs_met = UCODE::guards_met(vs->program, std::span<const u32, UCODE::BOOL_COUNT>(file + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
+    if (!copy_vertices(*vs, out.vs_met, ram, ram_size, out, why, why_size)) return false;
+    if (out.needs_settle) return true;
+    if (overlaps_pending(begin, bytes)) {
+        out.needs_settle = true;
+        out.needs_settle_why = "a memory export's destination in a pending resolve";
+        out.needs_settle_begin = begin, out.needs_settle_end = begin + bytes;
+        return true;
+    }
+    i32 index = 0;
+    if (!copy_memory(ram, ram_size, begin, bytes, out, index, "a memory export's destination", why, why_size)) return false;
+    out.export_memory = index;
+    out.export_begin = begin;
+    out.export_bytes = bytes;
+    out.export_indices = std::move(indices);
+    return true;
+}
+
 bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr<const shader> &vs,
              const std::shared_ptr<const shader> &ps, u32 initiator, u32 dma_base, u32 dma_size, render_command &out,
              bool &recorded, char *why, size_t why_size, std::span<const pending_surface> pending, texture_index *textures) {

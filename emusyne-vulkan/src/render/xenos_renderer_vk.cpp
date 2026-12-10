@@ -39,6 +39,9 @@ const u32 xenos_fs_depth_spv[] = {
 const u32 xenos_resolve_spv[] = {
 #include "xenos_resolve.comp.spv.inc"
 };
+const u32 xenos_export_spv[] = {
+#include "xenos_export.comp.spv.inc"
+};
 const u32 xenos_untile_spv[] = {
 #include "xenos_untile.comp.spv.inc"
 };
@@ -112,6 +115,10 @@ constexpr u32 COPY_SETS = 4 * MAX_COMMANDS;
 struct depth_sample_push {
     u32 rect_x, rect_y, rect_w, rect_h;
     u32 sample_index, host_float;
+};
+// xenos_export.comp's push constants.
+struct export_push {
+    u32 count, dest_begin, dest_bytes, unused;
 };
 struct resolve_push {
     u32 rect_x, rect_y, rect_w, rect_h;
@@ -542,6 +549,11 @@ bool xenos_renderer::setup(vk_context *context) {
     vertex_generator.emplace(std::span<const u32>(xenos_vs_spv), false);
     pixel_generator.emplace(std::span<const u32>(xenos_fs_spv), true);
     depth_pixel_generator.emplace(std::span<const u32>(xenos_fs_depth_spv), true);
+    export_generator.emplace(std::span<const u32>(xenos_export_spv), false, true);
+    if (!export_generator->usable()) {
+        std::fprintf(stderr, "xenos renderer: the memory export skeleton is not usable\n");
+        return false;
+    }
     if (!vertex_generator->usable() || !pixel_generator->usable() || !depth_pixel_generator->usable() ||
         !depth_pixel_generator->depth_output()) {
         std::fprintf(stderr, "xenos renderer: the shader skeletons lack what the translator needs\n");
@@ -570,7 +582,7 @@ bool xenos_renderer::setup(vk_context *context) {
     // The compute passes over resolve destinations' GPU copies: storage buffers only.
     const auto compute = [&](const u32 *code, size_t code_bytes, u32 buffers, u32 push_bytes, VkDescriptorSetLayout &set_out,
                              VkPipelineLayout &layout_out, VkPipeline &pipeline_out) {
-        VkDescriptorSetLayoutBinding b[3]{};
+        VkDescriptorSetLayoutBinding b[4]{};
         for (u32 i = 0; i < buffers; ++i) b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         VkDescriptorSetLayoutCreateInfo sli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         sli.bindingCount = buffers;
@@ -599,6 +611,25 @@ bool xenos_renderer::setup(vk_context *context) {
         !compute(xenos_untile_spv, sizeof xenos_untile_spv, 2, sizeof(untile_push), untile_set_layout, untile_layout, untile_pipeline)) {
         std::fprintf(stderr, "xenos renderer: the resolve copies' compute pipelines could not be made\n");
         return false;
+    }
+    {
+        // Memory exports' layout (their pipelines made per shader: export_pipeline).
+        VkDescriptorSetLayoutBinding b[4]{};
+        for (u32 i = 0; i < 4; ++i) b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo sli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        sli.bindingCount = 4;
+        sli.pBindings = b;
+        const VkPushConstantRange r{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(export_push)};
+        VkPipelineLayoutCreateInfo cli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        cli.setLayoutCount = 1;
+        cli.pSetLayouts = &export_set_layout;
+        cli.pushConstantRangeCount = 1;
+        cli.pPushConstantRanges = &r;
+        if (vkCreateDescriptorSetLayout(device, &sli, nullptr, &export_set_layout) != VK_SUCCESS ||
+            vkCreatePipelineLayout(device, &cli, nullptr, &export_layout) != VK_SUCCESS) {
+            std::fprintf(stderr, "xenos renderer: the memory exports' pipeline layout could not be made\n");
+            return false;
+        }
     }
     {
         // A multisampled depth target's resolve: its depth and stencil (sampled), the readback buffers.
@@ -678,7 +709,8 @@ bool xenos_renderer::setup(vk_context *context) {
     for (u32 msaa = 0; msaa < 3; ++msaa)
         if (!pass_for(TARGET_FORMAT, msaa)) return false;
 
-    VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * MAX_COMMANDS + 3 * COMPUTE_SETS + COPY_SETS},
+    // (A memory export's set holds four buffers, a draw's two.)
+    VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 * MAX_COMMANDS + 3 * COMPUTE_SETS + COPY_SETS},
                                      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, TEXTURE_BINDINGS * MAX_COMMANDS + 2 * COPY_SETS}};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpi.maxSets = 2 * MAX_COMMANDS + COMPUTE_SETS + COPY_SETS;
@@ -908,13 +940,49 @@ void xenos_renderer::teardown() {
     if (texture_set_layout) vkDestroyDescriptorSetLayout(device, texture_set_layout, nullptr);
     layout = {};
     set_layout = texture_set_layout = {};
+    for (auto &[hash, p] : export_pipelines)
+        if (p) vkDestroyPipeline(device, p, nullptr);
+    export_pipelines.clear();
+    if (export_checks[0])
+        std::fprintf(stderr, "[xenos renderer] XBOX360_EXPORT_VERIFY: %llu memory exports compared with the CPU's, %llu differed (%llu bytes)\n",
+                     static_cast<unsigned long long>(export_checks[0]), static_cast<unsigned long long>(export_checks[1]),
+                     static_cast<unsigned long long>(export_checks[2]));
     for (VkPipeline *p : {&resolve_pipeline, &untile_pipeline, &depth_sample_pipeline})
         if (*p) vkDestroyPipeline(device, *p, nullptr), *p = {};
-    for (VkPipelineLayout *l : {&resolve_layout, &untile_layout, &depth_sample_layout})
+    for (VkPipelineLayout *l : {&resolve_layout, &untile_layout, &depth_sample_layout, &export_layout})
         if (*l) vkDestroyPipelineLayout(device, *l, nullptr), *l = {};
-    for (VkDescriptorSetLayout *l : {&resolve_set_layout, &untile_set_layout, &depth_sample_set_layout})
+    for (VkDescriptorSetLayout *l : {&resolve_set_layout, &untile_set_layout, &depth_sample_set_layout, &export_set_layout})
         if (*l) vkDestroyDescriptorSetLayout(device, *l, nullptr), *l = {};
     device = {};
+}
+
+VkPipeline xenos_renderer::export_pipeline(const X::shader &vs, std::string &error) {
+    if (const auto found = export_pipelines.find(vs.hash); found != export_pipelines.end()) return found->second;
+    const std::vector<u32> code = export_generator->module(vs.program, 0);
+    if (code.empty()) {
+        error = "xenos renderer: a memory export's vertex shader the GPU's path cannot translate";
+        return VK_NULL_HANDLE;
+    }
+    VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    mi.codeSize = code.size() * 4;
+    mi.pCode = code.data();
+    VkShaderModule module{};
+    if (vkCreateShaderModule(device, &mi, nullptr, &module) != VK_SUCCESS) {
+        error = "xenos renderer: a memory export's shader module could not be made";
+        return VK_NULL_HANDLE;
+    }
+    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main", nullptr};
+    ci.layout = export_layout;
+    VkPipeline pipeline{};
+    const bool ok = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline) == VK_SUCCESS;
+    vkDestroyShaderModule(device, module, nullptr);
+    if (!ok) {
+        error = "xenos renderer: a memory export's compute pipeline could not be made";
+        return VK_NULL_HANDLE;
+    }
+    export_pipelines[vs.hash] = pipeline;
+    return pipeline;
 }
 
 VkRenderPass xenos_renderer::pass_for(const formats &color, u32 msaa) {
@@ -2503,6 +2571,44 @@ void xenos_renderer::retire(in_flight &slot) {
             free_buffer(r.encoded);
             continue;
         }
+        if (r.exported) {
+            // A memory export's destination: its copy into RAM as it is, or compared with RAM's
+            // bytes (the CPU's exports, XBOX360_EXPORT_VERIFY).
+            vmaInvalidateAllocation(vk->allocator, r.data.allocation, 0, VK_WHOLE_SIZE);
+            const auto *copy = static_cast<const u8 *>(r.data.mapped);
+            if (!memory || !memory->ram || u64{r.address} + r.extent > memory->ram_size) {
+                if (deferred_error.empty()) deferred_error = "xenos renderer: a memory export's store is outside RAM";
+            } else if (r.export_verify) {
+                u64 differ = 0;
+                u32 first = ~0u;
+                const u8 *expected = r.export_expected.size() >= r.extent ? r.export_expected.data() : memory->ram + r.address;
+                for (u32 i = 0; i < r.extent; ++i)
+                    if (copy[i] != expected[i]) {
+                        if (first == ~0u) first = i;
+                        ++differ;
+                    }
+                ++export_checks[0];
+                if (differ) {
+                    ++export_checks[1];
+                    export_checks[2] += differ;
+                    // Each shader's first few (a count of each at the end).
+                    static std::unordered_map<u64, u32> told;
+                    if (++told[r.export_vs] <= 3) {
+                        const u32 at = first & ~15u;
+                        std::fprintf(stderr, "[xenos renderer] XBOX360_EXPORT_VERIFY: export %llu (vs %016llx) into %08x (%u bytes): %llu bytes differ, the first at +%u; "
+                                             "the GPU's / the CPU's from +%u:",
+                                     static_cast<unsigned long long>(r.serial), static_cast<unsigned long long>(r.export_vs), r.address, r.extent,
+                                     static_cast<unsigned long long>(differ), first, at);
+                        for (u32 i = at; i < std::min(at + 16, r.extent); ++i) std::fprintf(stderr, " %02x/%02x", copy[i], expected[i]);
+                        std::fprintf(stderr, "\n");
+                    }
+                }
+            } else {
+                std::memcpy(memory->ram + r.address, copy, r.extent);
+            }
+            free_buffer(r.data);
+            continue;
+        }
         const bool encoded = r.encoded.handle != VK_NULL_HANDLE;
         const bool in_ram = memory && memory->ram && u64{r.address} + size_t{r.extent} <= memory->ram_size;
         if (encoded && !verify_encode) {
@@ -3840,8 +3946,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         dai.pSetLayouts = &set_layout_of;
         VkDescriptorSet set{};
         if (vkAllocateDescriptorSets(device, &dai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
-        VkDescriptorBufferInfo infos[3]{};
-        VkWriteDescriptorSet writes[3]{};
+        VkDescriptorBufferInfo infos[4]{};
+        VkWriteDescriptorSet writes[4]{};
         u32 i = 0;
         for (VkBuffer b : buffers) {
             infos[i] = {b, 0, VK_WHOLE_SIZE};
@@ -4006,6 +4112,76 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         }
         return true;
     };
+    // A vertex shader's memory exports (kind::memory_export): its compute pipeline (the program in
+    // xenos_export.comp), the vertex streams and constants as a draw has them, the vertices' indices,
+    // and a copy of the destination from the captured bytes, put into RAM when the batch retires.
+    std::string export_error;
+    const auto run_export = [&](const X::render_command &c) -> bool {
+        const VkPipeline pipeline_of = export_pipeline(*c.vs, export_error);
+        if (!pipeline_of || c.export_memory < 0 || c.export_indices.empty()) return false;
+        std::array<u32, 96> vertex_base{};
+        std::vector<i32> placed(c.memory.size(), -1);
+        u32 words = 0;
+        for (u32 slot_index = 0; slot_index < 96; ++slot_index) {
+            const i32 m = c.vertices[slot_index];
+            if (m < 0) continue;
+            if (placed[static_cast<size_t>(m)] < 0) {
+                placed[static_cast<size_t>(m)] = static_cast<i32>(words);
+                words += static_cast<u32>(c.memory[static_cast<size_t>(m)].bytes.size() / 4);
+            }
+            vertex_base[slot_index] = static_cast<u32>(placed[static_cast<size_t>(m)]) - c.vertex_skip[slot_index];
+        }
+        buffer vertices = dummy_vertices, constants, indices, dest;
+        if (words) {
+            if (!make_buffer(VkDeviceSize{words} * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, vertices)) return false;
+            made.buffers.push_back(vertices);
+            for (size_t m = 0; m < placed.size(); ++m)
+                if (placed[m] >= 0)
+                    std::memcpy(static_cast<u8 *>(vertices.mapped) + 4 * static_cast<size_t>(placed[m]), c.memory[m].bytes.data(),
+                                c.memory[m].bytes.size() & ~size_t{3});
+            vmaFlushAllocation(vk->allocator, vertices.allocation, 0, VK_WHOLE_SIZE);
+        }
+        if (!make_buffer(CONSTANT_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, constants)) return false;
+        made.buffers.push_back(constants);
+        auto *k = static_cast<u8 *>(constants.mapped);
+        std::memset(k, 0, CONSTANT_BYTES);
+        std::memcpy(k, c.alu.data(), ALU_BYTES);
+        std::memcpy(k + FETCH_AT, c.fetch.data(), 192 * 4);
+        std::memcpy(k + VERTEX_BASE_AT, vertex_base.data(), 96 * 4);
+        const u32 met[2] = {static_cast<u32>(c.vs_met), 0}, met_hi[2] = {static_cast<u32>(c.vs_met >> 32), 0};
+        std::memcpy(k + GUARDS_AT, met, sizeof met);
+        std::memcpy(k + GUARDS_HI_AT, met_hi, sizeof met_hi);
+        std::memcpy(k + LOOPS_AT, c.loops.data(), sizeof c.loops);
+        vmaFlushAllocation(vk->allocator, constants.allocation, 0, VK_WHOLE_SIZE);
+        if (!make_buffer(VkDeviceSize{c.export_indices.size()} * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, indices)) return false;
+        made.buffers.push_back(indices);
+        std::memcpy(indices.mapped, c.export_indices.data(), c.export_indices.size() * 4);
+        vmaFlushAllocation(vk->allocator, indices.allocation, 0, VK_WHOLE_SIZE);
+        // The destination's copy: the readback's, freed when the batch retires.
+        const auto &captured = c.memory[static_cast<size_t>(c.export_memory)].bytes;
+        if (!make_buffer((VkDeviceSize{c.export_bytes} + 3) & ~VkDeviceSize{3}, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, dest)) return false;
+        std::memcpy(dest.mapped, captured.data(), std::min<size_t>(captured.size(), c.export_bytes));
+        vmaFlushAllocation(vk->allocator, dest.allocation, 0, VK_WHOLE_SIZE);
+        readback rb;
+        rb.data = dest;
+        rb.address = c.export_begin;
+        rb.extent = c.export_bytes;
+        rb.serial = c.serial;
+        rb.exported = true;
+        rb.export_verify = c.export_verify;
+        if (c.export_verify) rb.export_expected = c.export_expected;
+        rb.export_vs = c.vs->hash;
+        slot.readbacks.push_back(std::move(rb));
+        const VkDescriptorSet set = compute_set(export_set_layout, {vertices.handle, constants.handle, indices.handle, dest.handle});
+        if (!set) return false;
+        const export_push push{static_cast<u32>(c.export_indices.size()), c.export_begin, c.export_bytes, 0};
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_of);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, export_layout, 0, 1, &set, 0, nullptr);
+        vkCmdPushConstants(cb, export_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+        vkCmdDispatch(cb, (push.count + 63) / 64, 1, 1);
+        memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+        return true;
+    };
     for (size_t n = 0; n < commands.size(); ++n) {
         struct stamp_after {
             VkCommandBuffer cb;
@@ -4029,6 +4205,16 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             phase(PHASE_DECODE);
             if (!decode_textures(decodes[n])) return fail("xenos renderer: a pending texture's decode");
             phase(PHASE_OTHER);
+        }
+        if (c.what == X::render_command::kind::memory_export) {
+            if (current) {
+                vkCmdEndRenderPass(cb);
+                current = VK_NULL_HANDLE;
+                phase(PHASE_OTHER);
+                ++times.pass_ends[0];
+            }
+            if (!run_export(c)) return fail(export_error.empty() ? "xenos renderer: a memory export" : export_error.c_str());
+            continue;
         }
         colors ts{};
         target *zt = nullptr;

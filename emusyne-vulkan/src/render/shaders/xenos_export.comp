@@ -1,0 +1,151 @@
+#version 450
+// Xenos's memory export skeleton: a vertex shader that writes memory (eA, eM0-eM4) run as a compute
+// shader, one invocation a vertex of the draw (its indices as the CP lists them, each once), by the
+// rules of the CPU's path (emusyne-lib's xenos_export.cpp, export_element: Xenia's notes on the
+// sequencer). xenos_shader_spirv.cpp puts the translated program in place of xenos_generated()'s
+// body; each export's end calls xenos_export_end with eA, the five elements and which components of
+// each the program wrote since the last end, which packs and stores them into the destination's
+// copy: the RAM range the CP found from the stream's descriptor (base, count and element size).
+#define XENOS_VERTEX 1
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer xenos_vertex_block { uint words[]; } xenos_vertex_memory;
+
+#include "xenos_ops.glsl"
+#include "xenos_vertex_fetch.glsl"
+
+layout(std430, set = 0, binding = 2) readonly buffer xenos_index_block { uint indices[]; } xenos_indices;
+layout(std430, set = 0, binding = 3) buffer xenos_export_block { uint words[]; } xenos_export_memory;
+
+layout(push_constant) uniform xenos_export_push {
+    uint count;      // the vertices, one an invocation
+    uint dest_begin; // the destination's first byte in RAM (on a 4-byte boundary)
+    uint dest_bytes; // its size: what lies outside it is not written
+    uint unused;
+} xenos_export;
+
+// A component into a fixed-point field of `bits` (under 32) by the stream's number format: 0
+// unsigned normalised, 1 signed normalised, 2 unsigned integer, 3 signed integer; NaN as 0; rounded
+// to nearest even (the CPU's path's).
+uint xenos_export_fixed(const float value, const uint bits, const uint number) {
+    const float m = float((1u << bits) - 1u), ms = float((1u << (bits - 1u)) - 1u);
+    const float x = isnan(value) ? 0.0 : value;
+    const uint mask = (1u << bits) - 1u;
+    if (number == 0u) return uint(roundEven(clamp(x, 0.0, 1.0) * m));
+    if (number == 1u) return uint(int(roundEven(clamp(x, -1.0, 1.0) * ms))) & mask;
+    if (number == 2u) return uint(roundEven(clamp(x, 0.0, m)));
+    return uint(int(roundEven(clamp(x, -ms - 1.0, ms)))) & mask;
+}
+
+uint xenos_export_half(const float value) { return packHalf2x16(vec2(value, 0.0)) & 0xffffu; }
+
+// Element e of the export eA describes: eA.x its stream's base (dwords), eA.y the index (2^23 plus
+// it, as a float: dropped where its exponent is not 23), eA.z the endian swap (bits 0-2), format
+// (8-13), number format (16-18) and red-blue swap (19), eA.w the stream's count (bits 0-22: an index
+// at or past it is dropped).
+void xenos_export_element(const vec4 ea, const uint e, vec4 v) {
+    const uint x = floatBitsToUint(ea.x), y = floatBitsToUint(ea.y), z = floatBitsToUint(ea.z), w = floatBitsToUint(ea.w);
+    if ((y >> 23) != 150u) return;
+    const uint index = (y & 0x7fffffu) + e, count = w & 0x7fffffu;
+    if (index >= count) return;
+    const uint endian = z & 7u, format = (z >> 8) & 0x3fu, number = (z >> 16) & 7u;
+    if (((z >> 19) & 1u) != 0u) v = v.zyxw;
+    uvec4 d = uvec4(0u);
+    uint size = 0u;
+    if (format == 2u) { // 8
+        d.x = xenos_export_fixed(v.x, 8u, number);
+        size = 1u;
+    } else if (format == 6u) { // 8:8:8:8, x the low byte
+        d.x = xenos_export_fixed(v.x, 8u, number) | xenos_export_fixed(v.y, 8u, number) << 8 |
+              xenos_export_fixed(v.z, 8u, number) << 16 | xenos_export_fixed(v.w, 8u, number) << 24;
+        size = 4u;
+    } else if (format == 7u) { // 2:10:10:10, x the low ten bits
+        d.x = xenos_export_fixed(v.x, 10u, number) | xenos_export_fixed(v.y, 10u, number) << 10 |
+              xenos_export_fixed(v.z, 10u, number) << 20 | xenos_export_fixed(v.w, 2u, number) << 30;
+        size = 4u;
+    } else if (format == 24u) { // 16
+        d.x = xenos_export_fixed(v.x, 16u, number);
+        size = 2u;
+    } else if (format == 25u) { // 16:16, x the low half
+        d.x = xenos_export_fixed(v.x, 16u, number) | xenos_export_fixed(v.y, 16u, number) << 16;
+        size = 4u;
+    } else if (format == 26u) { // 16:16:16:16
+        d.x = xenos_export_fixed(v.x, 16u, number) | xenos_export_fixed(v.y, 16u, number) << 16;
+        d.y = xenos_export_fixed(v.z, 16u, number) | xenos_export_fixed(v.w, 16u, number) << 16;
+        size = 8u;
+    } else if (format == 30u) {
+        d.x = xenos_export_half(v.x);
+        size = 2u;
+    } else if (format == 31u) {
+        d.x = xenos_export_half(v.x) | xenos_export_half(v.y) << 16;
+        size = 4u;
+    } else if (format == 32u) {
+        d.x = xenos_export_half(v.x) | xenos_export_half(v.y) << 16;
+        d.y = xenos_export_half(v.z) | xenos_export_half(v.w) << 16;
+        size = 8u;
+    } else if (format == 36u) {
+        d.x = floatBitsToUint(v.x);
+        size = 4u;
+    } else if (format == 37u) {
+        d.xy = floatBitsToUint(v.xy);
+        size = 8u;
+    } else if (format == 38u) {
+        d = floatBitsToUint(v);
+        size = 16u;
+    } else {
+        return; // the CP's trial run refuses other formats (the CPU's path)
+    }
+    const uint at = (4u * (x & 0x3fffffffu) + index * size) & 0x1fffffffu;
+    if (at < xenos_export.dest_begin || at + size > xenos_export.dest_begin + xenos_export.dest_bytes) return;
+    const uint rel = at - xenos_export.dest_begin;
+    if (size < 4u) {
+        // Within its word (its place is a multiple of its size), the other bits left as they are.
+        if (endian > 1u || (endian == 1u && size == 1u)) return;
+        uint v0 = d.x;
+        if (endian == 1u) v0 = ((v0 & 0xffu) << 8) | ((v0 >> 8) & 0xffu);
+        const uint shift = 8u * (rel & 3u), mask = (size == 1u ? 0xffu : 0xffffu) << shift;
+        atomicAnd(xenos_export_memory.words[rel >> 2], ~mask);
+        atomicOr(xenos_export_memory.words[rel >> 2], (v0 << shift) & mask);
+        return;
+    }
+    // The endian swap: within each word (modes 0-3), or 8 in 64 and 8 in 128 (each word's bytes and
+    // the words' order: modes 4 and 5).
+    const uint n = size / 4u;
+    uvec4 s = uvec4(0u);
+    if (endian <= 3u) {
+        for (uint i = 0u; i < n; ++i) s[i] = xenos_swap(d[i], endian);
+    } else if (endian == 4u || endian == 5u) {
+        const uint group = endian == 4u ? 2u : 4u;
+        if (n % group != 0u) return;
+        for (uint i = 0u; i < n; ++i) s[i] = xenos_swap(d[(i / group) * group + (group - 1u - i % group)], 2u);
+    } else {
+        return;
+    }
+    for (uint i = 0u; i < n; ++i) xenos_export_memory.words[(rel >> 2) + i] = s[i];
+}
+
+// An export's end where it runs (runs non-zero): each element the program wrote a component of since
+// the last end, where it wrote eA since then (else dropped, as the CPU's path does). Returns 0.
+float xenos_export_end(const float runs, const vec4 ea, const float ea_written, const vec4 m0, const vec4 m1, const vec4 m2,
+                       const vec4 m3, const vec4 m4, const vec4 w0, const vec4 w1, const vec4 w2, const vec4 w3, const vec4 w4) {
+    if (runs == 0.0 || ea_written == 0.0) return 0.0;
+    if (any(notEqual(w0, vec4(0.0)))) xenos_export_element(ea, 0u, m0);
+    if (any(notEqual(w1, vec4(0.0)))) xenos_export_element(ea, 1u, m1);
+    if (any(notEqual(w2, vec4(0.0)))) xenos_export_element(ea, 2u, m2);
+    if (any(notEqual(w3, vec4(0.0)))) xenos_export_element(ea, 3u, m3);
+    if (any(notEqual(w4, vec4(0.0)))) xenos_export_element(ea, 4u, m4);
+    return 0.0;
+}
+
+// Replaced by the translated program; this body keeps the operations and the export's end (glslang
+// drops what nothing calls).
+void xenos_generated(const float vertex_index) {
+    const vec4 v = xenos_every_op(xenos_vertex_fetch(vertex_index, 0u, 0u, 0u, 0u, 0u));
+    xenos_export_end(v.x, v, v.y, v, v, v, v, v, v, v, v, v, v);
+}
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= xenos_export.count) return;
+    xenos_generated(float(xenos_indices.indices[i]));
+}

@@ -391,6 +391,10 @@ struct machine {
         }
         const u64 at = (4ull * (x & 0x3fffffff) + u64{index} * size) & RAM_MASK;
         if (at + size > r.ram_size) return fail(why, why_size, "a memory export outside RAM", static_cast<u32>(at));
+        if (r.trial) {
+            r.trial->push_back({x, z, w, size});
+            return true;
+        }
         if (r.touch && ((at >> 12) != clean_page || ((at + size - 1) >> 12) != clean_page)) {
             if (!r.touch(r.touch_context, static_cast<u32>(at), size, why, why_size)) return false;
             if ((at >> 12) == ((at + size - 1) >> 12)) clean_page = static_cast<u32>(at >> 12);
@@ -551,7 +555,7 @@ bool run_memory_exports(const export_run &r, std::vector<std::pair<u32, u32>> &w
         const u32 reset = r.file[CTX::VGT_MULTI_PRIM_IB_RESET_INDX] & 0xffffff;
         std::unordered_set<u32> seen;
         note_read(address, index_32 ? 4ull * count : 4ull * ((count + 1) / 2));
-        if (r.touch && !r.touch(r.touch_context, address, static_cast<u32>(index_32 ? 4ull * count : 4ull * ((count + 1) / 2)), why, why_size))
+        if (r.touch && !r.trial && !r.touch(r.touch_context, address, static_cast<u32>(index_32 ? 4ull * count : 4ull * ((count + 1) / 2)), why, why_size))
             return false;
         for (u32 i = 0; i < count; ++i) {
             const u64 at = index_32 ? address + 4ull * i : address + 4ull * (i / 2);
@@ -569,7 +573,7 @@ bool run_memory_exports(const export_run &r, std::vector<std::pair<u32, u32>> &w
     }
     // A dump's copy of the streams its vertex fetches read, whole; what the GPU holds newer there
     // put into RAM first.
-    if (g_reads || r.touch)
+    if ((g_reads || r.touch) && !r.trial)
         for (const auto &st : r.vs->steps)
             if (st.what == UCODE::step::kind::vertex_fetch) {
                 const u32 d0 = r.file[0x4800 + 2 * st.vfetch.slot], d1 = r.file[0x4800 + 2 * st.vfetch.slot + 1];
@@ -577,6 +581,16 @@ bool run_memory_exports(const export_run &r, std::vector<std::pair<u32, u32>> &w
                 if (g_reads) note_read(at, bytes);
                 if (r.touch && !r.touch(r.touch_context, at, bytes, why, why_size)) return false;
             }
+    if (r.indices) *r.indices = indices;
+    if (r.trial) {
+        // The first and last vertex only, nothing read through the touch (what RAM holds is enough
+        // for where the exports go: the stream constant's).
+        machine m{r, written, why, why_size};
+        for (size_t k = 0; k < indices.size(); k += std::max<size_t>(1, indices.size() - 1))
+            if (!m.vertex(indices[k])) return false;
+        vertices = std::min<u64>(indices.size(), 2);
+        return true;
+    }
     machine m{r, written, why, why_size};
     for (const u32 i : indices) {
         if (r.probe && vertices >= r.probe_most) break;

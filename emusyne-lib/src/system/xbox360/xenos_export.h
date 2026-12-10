@@ -39,6 +39,12 @@ struct export_run {
     // And its first interpolator (export 0), where set.
     std::vector<std::array<float, 4>> *probe_interp{};
     u32 probe_most{};
+    // A trial for the GPU's path (xenos_cp.cpp gpu_export): the shader run for the draw's first and
+    // last vertex only, nothing touched or written; each element it would export appended here as
+    // its stream's descriptor (eA.x, eA.z, eA.w) and element size in bytes, and the draw's vertex
+    // indices (each once, in order) put into `indices`.
+    std::vector<std::array<u32, 4>> *trial{};
+    std::vector<u32> *indices{};
 };
 
 // Runs the shader for each of the draw's vertices and makes its memory exports: false with `why`

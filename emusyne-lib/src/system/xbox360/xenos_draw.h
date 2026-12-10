@@ -56,7 +56,7 @@ struct memory_copy {
 struct render_command {
     // zpd: an occlusion query's write (EVENT_WRITE_ZPD), where the renderer counts samples
     // (renderer_port::counts_samples); it draws nothing.
-    enum class kind : u8 { draw, resolve, zpd } what{};
+    enum class kind : u8 { draw, resolve, zpd, memory_export } what{};
     std::shared_ptr<const shader> vs, ps;
     // The registers at the command: the context (0x2000-0x23FF), the float constants
     // (0x4000-0x47FF: the vertex shader's 0-255, the pixel shader's 256-511) and the fetch
@@ -152,6 +152,17 @@ struct render_command {
     // is read back for RAM until the CP asks (renderer_port::release_kept).
     bool keep{};
     u64 serial{}, retired_seen{};
+    // A vertex shader's memory exports run on the GPU (kind::memory_export, xenos_cp.cpp gpu_export):
+    // the shader over these vertices (each once, in order), its exports into the copy of RAM from
+    // export_begin (export_bytes long, its bytes as captured in memory[export_memory]), which the
+    // renderer puts into RAM when the batch retires. export_verify (XBOX360_EXPORT_VERIFY): the CPU
+    // made them too; the renderer compares its copy with theirs (export_expected: the destination as
+    // the CPU left it) and writes nothing.
+    std::vector<u8> export_expected;
+    std::vector<u32> export_indices;
+    u32 export_begin{}, export_bytes{};
+    i32 export_memory{-1};
+    bool export_verify{};
     // A draw inside an occlusion query (core::zpd_open): the renderer counts the samples that pass
     // its depth and stencil tests into the running count the next query write writes.
     bool count{};
@@ -298,5 +309,11 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
              const std::shared_ptr<const shader> &ps, u32 initiator, u32 dma_base, u32 dma_size, render_command &out,
              bool &recorded, char *why, size_t why_size, std::span<const pending_surface> pending = {},
              texture_index *textures = nullptr);
+// A memory export for the GPU (render_command::kind::memory_export): the vertex shader's state and
+// vertex streams as a draw's, the destination's bytes from `begin` (`bytes` long), the vertices
+// `indices`. needs_settle where a stream or the destination is in a pending resolve.
+bool capture_export(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr<const shader> &vs, u32 initiator, u32 begin,
+                    u32 bytes, std::vector<u32> indices, render_command &out, char *why, size_t why_size,
+                    std::span<const pending_surface> pending = {});
 
 } // namespace XBOX360::XENOS

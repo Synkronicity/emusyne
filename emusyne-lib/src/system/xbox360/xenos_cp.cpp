@@ -2,6 +2,7 @@
 #include <bit>
 #include <cctype>
 #include <chrono>
+#include <thread>
 #include <cmath>
 #include <cstring>
 #include <cstdio>
@@ -1253,12 +1254,111 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
     return ran;
 }
 
+bool core::gpu_export(u32 initiator, u32 dma_base, u32 dma_size, bool verify, bool &done, char *why, size_t why_size) {
+    done = false;
+    const auto &program = loaded[0]->program;
+    for (const auto &st : program.steps)
+        if (st.what == UCODE::step::kind::loop_start || st.what == UCODE::step::kind::texture_fetch) return true;
+    export_run er;
+    er.vs = &program;
+    er.met = UCODE::guards_met(program, std::span<const u32, UCODE::BOOL_COUNT>(file.data() + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
+    er.file = file.data();
+    er.ram = port.ram;
+    er.ram_size = port.ram_size;
+    er.initiator = initiator;
+    er.dma_base = dma_base;
+    er.dma_size = dma_size;
+    std::vector<std::array<u32, 4>> trial;
+    std::vector<u32> indices;
+    er.trial = &trial;
+    er.indices = &indices;
+    std::vector<std::pair<u32, u32>> written;
+    u64 vertices = 0;
+    char trial_why[240]{};
+    // What the trial cannot run, the CPU's path meets (and says) itself.
+    if (!run_memory_exports(er, written, vertices, trial_why, sizeof trial_why) || trial.empty() || indices.empty()) return true;
+    for (const auto &t : trial)
+        if (t != trial[0]) return true;
+    const u32 x = trial[0][0], count = trial[0][2] & 0x7fffff, size = trial[0][3];
+    const u64 begin = (4ull * (x & 0x3fffffff)) & 0x1fffffffull, bytes = u64{count} * size;
+    if (!bytes || begin + bytes > port.ram_size || bytes > (64u << 20) || (begin & 3)) return true;
+    // Indices from memory a pending resolve covers: the CPU's path (which puts them into RAM first).
+    if (((initiator >> 6) & 3) == 0) {
+        const u32 index_bytes = ((initiator >> 11) & 1) ? 4 * (initiator >> 16) : 2 * ((initiator >> 16) + 1);
+        const u32 at = dma_base & 0x1ffffffcu;
+        for (const auto &p : pending)
+            if (p.begin < at + index_bytes && p.end > at) return true;
+    }
+    render_command ec;
+    for (u32 round = 0;; ++round) {
+        if (!capture_export(file.data(), port.ram, port.ram_size, loaded[0], initiator, static_cast<u32>(begin), static_cast<u32>(bytes), indices, ec,
+                            why, why_size, pending))
+            return false;
+        if (!ec.needs_settle) break;
+        // A stream or the destination in a pending resolve: put into RAM (kept ones released, others
+        // waited for), then captured again; past a few rounds, the CPU's path.
+        if (round >= 4) return true;
+        const u32 b = ec.needs_settle_begin, e = ec.needs_settle_end;
+        if (keep_resolves && !release_kept(b & ~0xfffu, e > ~0xfffu ? ~0u : (e + 0xfff) & ~0xfffu, why, why_size, 2)) return false;
+        bool unkept = false;
+        for (const auto &p : pending) unkept |= !p.kept && p.begin < e && p.end > b;
+        if (unkept && !settle_pending(ec.needs_settle_why, why, why_size)) return false;
+    }
+    report_unmodelled("xenos CP", "a vertex shader's memory export run on the GPU: its stream's whole range (base, count times element size) "
+                                  "pending until the batch retires");
+    ec.export_verify = verify;
+    ec.retired_seen = retired_seen;
+    ec.serial = ++resolve_serial;
+    if (!verify) {
+        pending_surface p;
+        p.serial = ec.serial;
+        p.begin = static_cast<u32>(begin);
+        p.end = static_cast<u32>(begin + bytes);
+        p.region = ++region_count;
+        pending.push_back(p);
+        jsm::g_ram_write_log.note(port.ram + begin, static_cast<size_t>(bytes));
+        if (!jsm::g_ram_write_log.active()) textures.run.clear();
+    }
+    done = true;
+    if (verify) {
+        export_to_verify = std::move(ec);
+        return true;
+    }
+    commands.push_back(std::move(ec));
+    batch_resolves = true;
+    jobs_unsettled = true;
+    static const u32 per_batch = [] {
+        const char *n = test_env("XBOX360_RESOLVE_BATCH");
+        return n ? std::max<u32>(1, static_cast<u32>(std::strtoul(n, nullptr, 10))) : 8u;
+    }();
+    // Waited for at once (in RAM before the next packet, as the CPU's path makes them): a game may
+    // read what it exports with no fence between (Just Cause 2 stopped in its first cutscene with
+    // them left pending in a batch nothing handed over). XBOX360_EXPORT_ASYNC=1: left pending, as an
+    // asynchronous resolve's destination (CPU reads of it not trapped).
+    static const bool async = test_env("XBOX360_EXPORT_ASYNC") != nullptr;
+    // XBOX360_EXPORT_DELAY_MS=n (a test's): each GPU export n ms slower, as the CPU's path took (does
+    // a game's behaviour follow its pace).
+    static const long delay_ms = test_env("XBOX360_EXPORT_DELAY_MS") ? std::atol(test_env("XBOX360_EXPORT_DELAY_MS")) : 0;
+    if (delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+    if (!async) return settle_pending("a memory export on the GPU", why, why_size);
+    if (++resolves_held >= per_batch || commands.size() >= 256) flush_batch();
+    return true;
+}
+
 // A draw packet's draw or resolve: a memory export first where its vertex shader makes one, then
 // recorded (capture) and handed to the renderer as batches fill or a resolve needs.
 bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why_size) {
     // A vertex shader that exports to memory: its exports made here, in the ring's order, after
     // the resolves and writes before them (xenos_export.h).
-    if (loaded[0] && loaded[0]->parsed && loaded[0]->program.memory_export) {
+    // XBOX360_EXPORT_ON_CPU=1: every memory export made by the CPU, as before 2026-12-10;
+    // XBOX360_EXPORT_VERIFY=1: by both, the GPU's compared with the CPU's when its batch retires.
+    static const bool exports_on_cpu = test_env("XBOX360_EXPORT_ON_CPU") != nullptr;
+    static const bool exports_verify = test_env("XBOX360_EXPORT_VERIFY") != nullptr;
+    bool exported_on_gpu = false;
+    if (loaded[0] && loaded[0]->parsed && loaded[0]->program.memory_export && !exports_on_cpu && async_resolves.load(std::memory_order_relaxed) &&
+        !gpu_export(initiator, dma_base, dma_size, exports_verify, exported_on_gpu, why, why_size))
+        return false;
+    if (loaded[0] && loaded[0]->parsed && loaded[0]->program.memory_export && (!exported_on_gpu || exports_verify)) {
         if (jobs_unsettled && !settle_pending("a memory export", why, why_size)) return false;
         export_run er;
         er.vs = &loaded[0]->program;
@@ -1284,7 +1384,57 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         }
         std::vector<std::pair<u32, u32>> written;
         u64 vertices = 0;
+        // XBOX360_EXPORT_LOG=1 (a debugging aid): each memory export draw, its frame, what it wrote,
+        // and the kept resolves it put into RAM (their bytes), the first 3,000.
+        static const bool export_log = test_env("XBOX360_EXPORT_LOG") != nullptr;
+        static u32 export_logged = 0;
+        const u64 released_before = kept_release_bytes.load(std::memory_order_relaxed);
+        const bool waited = jobs_unsettled;
+        static thread_local double touch_ms = 0;
+        touch_ms = 0;
+        if (export_log && er.touch) {
+            // The releases' own time, measured around the touch.
+            static auto inner = er.touch;
+            inner = er.touch;
+            er.touch = [](void *c, u32 at, u32 bytes, char *why, size_t why_size) {
+                const auto t0 = std::chrono::steady_clock::now();
+                const bool ok = inner(c, at, bytes, why, why_size);
+                touch_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                return ok;
+            };
+        }
+        const auto export_from = std::chrono::steady_clock::now();
         if (!run_memory_exports(er, written, vertices, why, why_size)) return false;
+        if (export_to_verify) {
+            // The destination as the CPU left it, for the renderer to compare with its own.
+            render_command &v = *export_to_verify;
+            v.export_expected.assign(port.ram + v.export_begin, port.ram + v.export_begin + v.export_bytes);
+            commands.push_back(std::move(v));
+            export_to_verify.reset();
+            batch_resolves = true;
+            jobs_unsettled = true;
+            if (++resolves_held >= 8 || commands.size() >= 256) flush_batch();
+        }
+        const double export_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - export_from).count();
+        if (export_log && export_logged < 3000) {
+            ++export_logged;
+            u64 bytes = 0;
+            for (const auto &w : written) bytes += w.second;
+            std::fprintf(stderr, "[xenos export] frame %llu vs %016llx: %llu vertices, %llu bytes in %zu ranges from %08x; released %.2f MB of kept "
+                                 "resolves; settled pending jobs first: %s; %.2f ms in all, %.2f ms of it releasing; streams",
+                         static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)), static_cast<unsigned long long>(loaded[0]->hash),
+                         static_cast<unsigned long long>(vertices), static_cast<unsigned long long>(bytes), written.size(),
+                         written.empty() ? 0u : written[0].first, (kept_release_bytes.load(std::memory_order_relaxed) - released_before) / 1048576.0,
+                         waited ? "yes" : "no", export_ms, touch_ms);
+            u64 done_slots = 0;
+            for (const auto &st : loaded[0]->program.steps) {
+                if (st.what != UCODE::step::kind::vertex_fetch || (done_slots >> st.vfetch.slot & 1)) continue;
+                done_slots |= 1ull << st.vfetch.slot;
+                std::fprintf(stderr, " %u at %08x (%u words)", st.vfetch.slot, file[0x4800 + 2 * st.vfetch.slot] & ~3u,
+                             (file[0x4800 + 2 * st.vfetch.slot + 1] >> 2) & 0xffffff);
+            }
+            std::fprintf(stderr, "\n");
+        }
         for (const auto &[at, bytes] : written) jsm::g_ram_write_log.note(port.ram + at, bytes);
         if (!jsm::g_ram_write_log.active() && !written.empty()) textures.run.clear();
         report_unmodelled("xenos CP", "a vertex shader's memory export: run on the CPU as its draw is taken from the ring, after the resolves before it (xenos_export.h)");

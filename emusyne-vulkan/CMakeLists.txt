@@ -266,9 +266,20 @@ foreach(_stage vert frag)
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos.${_stage}" -o "${_out}"
             DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos.${_stage}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_ops.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_vertex_fetch.glsl"
             COMMENT "glslc xenos.${_stage} (skeleton) -> SPIR-V" VERBATIM)
     list(APPEND DC_SHADER_OUTS "${_out}")
 endforeach()
+# The memory export skeleton (a vertex shader's exports to memory, run as a compute shader).
+set(_out "${DC_SHADER_GEN_DIR}/xenos_export.comp.spv.inc")
+add_custom_command(OUTPUT "${_out}"
+        COMMAND ${GLSLC_EXECUTABLE} -O0 --target-env=vulkan1.2 -mfmt=num
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_export.comp" -o "${_out}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_export.comp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_ops.glsl"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_vertex_fetch.glsl"
+        COMMENT "glslc xenos_export.comp (skeleton) -> SPIR-V" VERBATIM)
+list(APPEND DC_SHADER_OUTS "${_out}")
 # The pixel skeleton for shaders that export their depth (gl_FragDepth).
 set(_out "${DC_SHADER_GEN_DIR}/xenos_depth.frag.spv.inc")
 add_custom_command(OUTPUT "${_out}"

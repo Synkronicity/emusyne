@@ -20,6 +20,7 @@ constexpr std::string_view base_names[] = {
     "xenos_generated", "xenos_splat", "xenos_saturate_scalar", "xenos_pick", "xenos_pick_scalar", "xenos_texture_cube", "xenos_texture_3d",
     "xenos_guard", "xenos_constant_relative", "xenos_a0_round", "xenos_a0_floor", "xenos_param_gen",
     "xenos_loop_runs", "xenos_loop_address", "xenos_loop_next", "xenos_texture_lod", "xenos_texture_weights", "xenos_gradients", "xenos_texture_2d_grad",
+    "xenos_export_end",
 };
 // The vector operations by their opcode (UCODE::V_*); empty where not translated.
 constexpr std::string_view vector_names[UCODE::V_COUNT] = {
@@ -59,10 +60,12 @@ constexpr std::string_view pixel_outputs[] = {"x_c0", "x_c1", "x_c2", "x_c3", "x
 constexpr u32 PIXEL_DEPTH_OUTPUT = 4;
 } // namespace
 
-xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool is_pixel) : pixel(is_pixel), skeleton(code) {
+xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool is_pixel, bool is_exporter)
+    : pixel(is_pixel), exporter(is_exporter && !is_pixel), skeleton(code) {
     if (code.size() < 5 || code[0] != 0x07230203) return;
-    const std::span<const std::string_view> output_names = pixel ? std::span<const std::string_view>(pixel_outputs)
-                                                                 : std::span<const std::string_view>(vertex_outputs);
+    const std::span<const std::string_view> output_names = pixel      ? std::span<const std::string_view>(pixel_outputs)
+                                                           : exporter ? std::span<const std::string_view>()
+                                                                      : std::span<const std::string_view>(vertex_outputs);
     u32 in_function = 0, parameters = 0;
     declarations.assign(code.begin(), code.begin() + 5);
     for (size_t at = 5; at < code.size();) {
@@ -129,7 +132,8 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
         declarations.insert(declarations.begin() + static_cast<std::ptrdiff_t>(names_at), op.begin(), op.end());
     }
     bool functions_found = ids[constant] && ids[absolute] && ids[saturate] && ids[texture_2d] && ids[texture_cube] && ids[texture_3d] && ids[generated] &&
-                           ids[splat] && ids[saturate_scalar] && ids[pick] && ids[pick_scalar] && ids[guard] && ids[constant_relative] && ids[a0_round] && ids[a0_floor] && ids[loop_runs] && ids[loop_address] && ids[loop_next] && ids[texture_lod] && ids[texture_weights] && ids[gradients] && ids[texture_2d_grad] && (pixel ? ids[interpolator] != 0 && ids[param_gen_fn] != 0 : ids[vertex_fetch] != 0);
+                           ids[splat] && ids[saturate_scalar] && ids[pick] && ids[pick_scalar] && ids[guard] && ids[constant_relative] && ids[a0_round] && ids[a0_floor] && ids[loop_runs] && ids[loop_address] && ids[loop_next] && ids[texture_lod] && ids[texture_weights] && ids[gradients] && ids[texture_2d_grad] && (pixel ? ids[interpolator] != 0 && ids[param_gen_fn] != 0 : ids[vertex_fetch] != 0) &&
+                           (!exporter || ids[export_end_fn] != 0);
     for (u32 n = 0; n < UCODE::V_COUNT; ++n)
         if (!vector_names[n].empty() && !ids[vector_first + n]) functions_found = false;
     for (u32 n = 0; n < UCODE::S_COUNT; ++n)
@@ -146,6 +150,9 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
 }
 
 std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u32 interpolators, u32 param_gen) const {
+    if (exporter)
+        for (const auto &st : program.steps)
+            if (st.what == UCODE::step::kind::loop_start || st.what == UCODE::step::kind::texture_fetch) return {};
     u32 bound = skeleton[3];
     std::vector<u32> constants, code;
     const auto put = [](std::vector<u32> &to, u32 op, std::initializer_list<u32> operands) {
@@ -242,6 +249,12 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
         return id;
     };
     std::array<u32, outputs> out{};
+    // The memory export's registers (exporter): eA and eM0-eM4, and what the program wrote of them since
+    // the last export's end (eA's: 1; each element's: its components, 1 a component).
+    u32 ea = zero, ea_written = zero_float;
+    std::array<u32, 5> em, em_written;
+    em.fill(zero);
+    em_written.fill(zero);
     // An export's output, and its value before the program writes it.
     // A vertex shader's 62 the position, 0-15 the interpolators, 63 x_psize (point size, edge flag, kill).
     const auto output_of = [&](u32 dest) { return pixel ? (dest == 61 ? PIXEL_DEPTH_OUTPUT : dest) : dest == 62 ? 0u : dest == 63 ? 17u : 1u + dest; };
@@ -323,7 +336,18 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
             return met ? call_typed(type_float, pick_scalar, {v, old, met, one_float}) : v;
         };
         switch (st.what) {
-            case UCODE::step::kind::export_end: break;
+            case UCODE::step::kind::export_end:
+                // The export's end, where this step runs (xenos_export.comp); what was written cleared
+                // there.
+                if (exporter) {
+                    const u32 runs = keep_scalar(zero_float, one_float);
+                    call_typed(type_float, export_end_fn,
+                               {runs, ea, ea_written, em[0], em[1], em[2], em[3], em[4], em_written[0], em_written[1], em_written[2], em_written[3],
+                                em_written[4]});
+                    for (u32 &w : em_written) w = keep(w, zero);
+                    ea_written = keep_scalar(ea_written, zero_float);
+                }
+                break;
             case UCODE::step::kind::save_predicate: {
                 // Inside other jumps' ranges: p0 where their steps run, else its range's neutral value.
                 const u32 neutral = st.neutral ? one_float : zero_float;
@@ -536,7 +560,24 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                 u32 sv = 0;
                 if (scalar_mask) sv = call(splat, {a.scalar_clamp ? call_typed(type_float, saturate_scalar, {scalar}) : scalar});
                 if (a.exporting && !pixel && a.vector_dest >= 32 && a.vector_dest < 62) {
-                    // eA and eM0-eM4: the memory export, which the CPU makes (xenos_export.h).
+                    // eA (32) and eM0-eM4 (33-37): the memory export, which the CPU makes
+                    // (xenos_export.h), or the exporter's compute shader.
+                    if (exporter && a.vector_dest <= 37) {
+                        u32 &slot = a.vector_dest == 32 ? ea : em[a.vector_dest - 33];
+                        u32 e = slot;
+                        if (vector_mask) e = masked(e, v, vector_mask);
+                        if (scalar_mask) e = masked(e, sv, scalar_mask);
+                        if (one_mask) e = masked(e, ones, one_mask);
+                        if (zero_mask) e = masked(e, zero, zero_mask);
+                        if (const u32 all = vector_mask | scalar_mask | one_mask | zero_mask) {
+                            slot = keep(slot, e);
+                            if (a.vector_dest == 32) ea_written = keep_scalar(ea_written, one_float);
+                            else {
+                                u32 &w = em_written[a.vector_dest - 33];
+                                w = keep(w, masked(w, ones, all));
+                            }
+                        }
+                    }
                 } else if (a.exporting) {
                     const u32 o = output_of(a.vector_dest);
                     const u32 initial = initial_of(o);
