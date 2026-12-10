@@ -397,12 +397,19 @@ bool xenos_host_renderer::settle_hook(void *context, u64 job, u8 *ram, u64 ram_s
         q.self->wait_ns.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                       std::chrono::steady_clock::now() - from).count()), std::memory_order_relaxed);
         job_result result;
+        bool found = false;
+        u64 first_held = 0, last_held = 0, settled_before = 0;
+        size_t held = 0;
         {
             std::lock_guard guard(q.self->results_lock);
+            held = q.self->results.size();
+            if (held) first_held = q.self->results.begin()->first, last_held = q.self->results.rbegin()->first;
+            settled_before = q.self->last_settled;
             // This job's result; earlier jobs' (hand-overs nobody settled) are dropped with it,
             // their first failure kept.
             for (auto it = q.self->results.begin(); it != q.self->results.end() && it->first <= q.job;) {
                 if (it->first == q.job) {
+                    found = true;
                     std::string earlier = std::move(result.error);
                     result = std::move(it->second);
                     if (!earlier.empty()) {
@@ -414,9 +421,21 @@ bool xenos_host_renderer::settle_hook(void *context, u64 job, u8 *ram, u64 ram_s
                 }
                 it = q.self->results.erase(it);
             }
+            if (found) q.self->last_settled = std::max(q.self->last_settled, q.job);
+            // A job a later one's settle already passed (its result went with that one's, as the
+            // loop above drops earlier jobs'): done, nothing of its own left. The CP settles an
+            // older job after a newer one where something kept the older one's number (Far Cry 3
+            // at fixed timing: job 27019 after 27031, ~frame 2,500); this had stopped the machine.
+            else if (q.job <= settled_before && result.error.empty()) result.ok = true;
         }
         if (!result.ok) {
-            std::snprintf(q.error, sizeof q.error, "%s", result.error.empty() ? "xenos renderer: a job's result is missing" : result.error.c_str());
+            if (result.error.empty())
+                std::snprintf(q.error, sizeof q.error,
+                              "xenos renderer: job %llu's result is missing (%zu held, jobs %llu to %llu; the last settled %llu; %llu queued)",
+                              static_cast<unsigned long long>(q.job), held, static_cast<unsigned long long>(first_held),
+                              static_cast<unsigned long long>(last_held), static_cast<unsigned long long>(settled_before),
+                              static_cast<unsigned long long>(q.self->queued));
+            else std::snprintf(q.error, sizeof q.error, "%s", result.error.c_str());
             return 0;
         }
         for (const auto &st : result.stores) {

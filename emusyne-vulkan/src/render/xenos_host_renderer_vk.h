@@ -91,6 +91,8 @@ private:
     std::unique_ptr<xenos_render_worker> worker;
     std::mutex results_lock;
     std::map<u64, job_result> results;
+    // The last job a settle took the result of (its "missing" report says it).
+    u64 last_settled{};
     u64 queued{};
     // Held while a job is numbered and queued: the CP's hand-overs and the scan-out's pictures come
     // from different threads, and the worker numbers jobs in the order they are queued.
