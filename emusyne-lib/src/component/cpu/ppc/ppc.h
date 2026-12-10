@@ -338,8 +338,11 @@ struct core_shared {
     // the TLB, not the hardware's (a larger TLB, which Book III leaves to the implementation; the
     // hypervisor's reloads were mostly of entries the class had lost moments before: 91% at
     // Dishonored's boat, which ran four times faster with it). The TLB's own ways, LRU and reads are
-    // as before. On by default; XBOX360_TLB_VICTIMS=0 turns it off.
-    static constexpr u32 TLB_VICTIMS = 8;
+    // as before. On by default; XBOX360_TLB_VICTIMS=0 turns it off. 64 a class (16,384 entries,
+    // 1 GB of 64 KB pages: past the 360's RAM) where 8 had been: at Dishonored's boat, TLB entry
+    // changes 41,000 a second to 27,600, the memory layer's faults 52,000 to 32,500, the main
+    // thread's speed 9-13% of the Xenon's to 27-29% (2026-12-09, the game at its 30 a second).
+    static constexpr u32 TLB_VICTIMS = 64;
     tlb_entry tlb_victim[TLB_CLASSES][TLB_VICTIMS]{};
     u8 tlb_victim_next[TLB_CLASSES]{};
 
