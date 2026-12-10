@@ -21,6 +21,7 @@
 #include "dma_object.h"
 #include "component/gpu/coherence/board.h"
 #include "component/gpu/coherence/page_set.h"
+#include "render_batch.h"
 
 namespace NVxx {
 struct pusher_fault {
@@ -274,6 +275,28 @@ struct core {
             size_t last;
         };
         std::vector<recorded_target> recorded_targets;
+        // Recorded reads of memory other than draws' textures and palettes: blits' sources and the vertex bytes
+        // composed_reads name. recorded_reads holds them too.
+        page_set recorded_other_reads;
+        // A recorded draw's texture (its bytes, then its palette's) as it was when the CPU wrote over its memory
+        // (core::keep_texture_reads): the draws before command `until` that read it, and since its last snapshot,
+        // sample these bytes; the draws after the last sample memory as the batch takes it.
+        struct texture_snapshot {
+            texture_key key;
+            u32 until{};
+            std::vector<u8> bytes;
+        };
+        std::vector<texture_snapshot> texture_snapshots;
+        u64 snapshot_bytes{}, kept_textures{};
+        // No draw joins the command before this one: commands before it sample the snapshots taken there.
+        u32 snapshot_until{};
+        // The textures and palettes the draws read since their texture's last snapshot, from commands before
+        // texture_reads_scanned.
+        struct texture_read {
+            u64 base{}, end{}, palette{}, palette_end{};
+        };
+        std::unordered_map<texture_key, texture_read, texture_key_hash> texture_reads;
+        size_t texture_reads_scanned{};
         page_set report_pages;
         u64 pending_generation{};
         // The folder of the game's shader pack, which the frontend names and the host renderer reads and
@@ -288,7 +311,20 @@ struct core {
 #if defined(NVXX_KEPT_VERTICES)
         host.raw_table.clear();
 #endif
+        forget_texture_reads();
     }
+    void forget_texture_reads() {
+        host.recorded_other_reads.clear();
+        host.texture_snapshots.clear();
+        host.texture_reads.clear();
+        host.texture_reads_scanned = 0;
+        host.snapshot_bytes = 0;
+        host.snapshot_until = 0;
+    }
+    // The most bytes of texture snapshots a recording holds before a write over its textures hands it over.
+    static constexpr u64 snapshot_budget = static_cast<u64>(32) << 20;
+    bool keep_texture_reads(u64 begin, u64 end);
+    std::vector<texture_key> kept_scratch;
     void flush_render_commands() {
         pull_job_tripwire("flush_render_commands");
         if (host.renderer.flush && !host.render_commands.empty()) {
@@ -338,7 +374,10 @@ struct core {
         const auto recorded = [&](const auto &set) {
             return whole_page ? set.overlaps(begin, end) : set.touches(begin, end);
         };
-        if (recorded(host.recorded_writes) || (write && recorded(host.recorded_reads))) flush_render_commands();
+        // A page fault's write over memory the recorded draws read as textures alone keeps their bytes for them.
+        if (recorded(host.recorded_writes) ||
+            (write && recorded(host.recorded_reads) && !(whole_page && keep_texture_reads(begin, end))))
+            flush_render_commands();
     }
     void advance_renderer();
     [[nodiscard]] bool renderer_waiting() const;

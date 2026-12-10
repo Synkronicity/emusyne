@@ -202,7 +202,8 @@ bool core::merge_draw(graphics::draw_capture_t &s, const graphics::raw_run *runs
 #else
 bool core::merge_draw(graphics::draw_capture_t &s) {
 #endif
-    if (!s.raw_pending || !s.count || host.render_commands.empty() || host.flipped_at == host.render_commands.size())
+    if (!s.raw_pending || !s.count || host.render_commands.empty() || host.flipped_at == host.render_commands.size() ||
+        host.snapshot_until == host.render_commands.size())
         return false;
     auto *last = std::get_if<graphics::draw_capture_t>(&host.render_commands.back());
     const bool indexed = !s.raw_indices.empty();
@@ -252,6 +253,94 @@ bool core::join_same_state(const vertex_source &source, u32 count, u32 first, co
 #endif
     ++host.draws;
     ++host.same_state_joins;
+    return true;
+}
+
+// The CPU's write fault on pages recorded draws read as textures or palettes and nothing recorded reads otherwise or
+// writes (hand_over_for): each texture read there is kept as its bytes are now for the draws recorded since its last
+// snapshot, and the pages leave recorded_reads, so the CPU writes them with the batch still recorded. The GPU reads a
+// draw's texture as it draws, after the writes before the draw and before the ones after it. False: nothing kept, the
+// batch goes to the renderer first.
+bool core::keep_texture_reads(u64 begin, u64 end) {
+    const u64 from = begin & ~static_cast<u64>(0xfff), to = (end + 0xfff) & ~static_cast<u64>(0xfff);
+    // The Render Inspector keeps each batch's textures as the batch takes them.
+    if (host.flushes_at_flip() || !port.memory || host.recorded_other_reads.overlaps(from, to)) return false;
+    const auto backing = [&](u32 local) -> u64 {
+        return port.backing_address ? port.backing_address(port.context, local) : local;
+    };
+    const auto &commands = host.render_commands;
+    for (; host.texture_reads_scanned < commands.size(); ++host.texture_reads_scanned) {
+        const auto *draw = std::get_if<graphics::draw_capture_t>(&commands[host.texture_reads_scanned]);
+        if (!draw) continue;
+        for (const auto &stage : draw->stages) {
+            if (!(stage.control0 & (1u << 30))) continue;
+            const auto [read, added] = host.texture_reads.try_emplace(texture_key_of(stage));
+            if (!added) continue;
+            // The ranges note_recorded adds to recorded_reads.
+            const texture_layout layout = layout_of(stage);
+            if (!layout.width || !layout.height) {
+                host.texture_reads.erase(read);
+                continue;
+            }
+            auto &range = read->second;
+            range.base = backing(stage.offset);
+            range.end = range.base + static_cast<u64>(layout.face_bytes) * layout.faces;
+            if (layout.color == 0x0b) {
+                range.palette = backing(stage.palette & ~0x3fu);
+                range.palette_end = range.palette + (256u >> ((stage.palette >> 2) & 3)) * 4;
+            }
+        }
+    }
+    const auto within = [&](u64 a, u64 b) { return a < b && a < to && from < b; };
+    // A texture the renderer takes from memory as note_texture does, and memory that holds its bytes now: no
+    // recorded draw writes it, no batch handed over stores to it.
+    const auto keepable = [&](const texture_key &key, const host_interface::texture_read &range) {
+        graphics::tex_stage_t stage{};
+        stage.format = key.format;
+        stage.control1 = key.control1;
+        stage.image_rect = key.image_rect;
+        stage.palette = key.palette;
+        const texture_layout layout = layout_of(stage);
+        const auto settled = [&](u64 a, u64 b) {
+            return a >= b || (b <= memory_size && !host.recorded_writes.overlaps(a, b) &&
+                              !stores_waiting(static_cast<u32>(a), static_cast<u32>(b)));
+        };
+        return layout.width <= 4096 && layout.height <= 4096 && !depth_texture_bits(layout.color) &&
+               range.end <= memory_size && settled(range.base, range.end) && settled(range.palette, range.palette_end);
+    };
+    std::vector<texture_key> &kept = kept_scratch;
+    kept.clear();
+    u64 bytes = host.snapshot_bytes;
+    for (const auto &[key, range] : host.texture_reads) {
+        if (!within(range.base, range.end) && !within(range.palette, range.palette_end)) continue;
+        bytes += (range.end - range.base) + (range.palette_end - range.palette);
+        if (bytes > snapshot_budget || !keepable(key, range)) return false;
+        kept.push_back(key);
+    }
+    const u8 *const memory = port.memory(port.context);
+    const u32 until = static_cast<u32>(commands.size());
+    for (const texture_key &key : kept) {
+        const auto read = host.texture_reads.find(key);
+        const auto &range = read->second;
+        auto &snapshot = host.texture_snapshots.emplace_back();
+        snapshot.key = key;
+        snapshot.until = until;
+        const size_t texels = static_cast<size_t>(range.end - range.base);
+        snapshot.bytes.resize(texels + static_cast<size_t>(range.palette_end - range.palette));
+        std::memcpy(snapshot.bytes.data(), memory + range.base, texels);
+        if (range.palette < range.palette_end)
+            std::memcpy(snapshot.bytes.data() + texels, memory + range.palette, static_cast<size_t>(range.palette_end - range.palette));
+        host.texture_reads.erase(read);
+    }
+    host.kept_textures += kept.size();
+    host.snapshot_bytes = bytes;
+    if (!kept.empty()) {
+        host.snapshot_until = until;
+        host.same_state_serial = 0;
+    }
+    // Every recorded read on these pages was a texture's, now kept.
+    host.recorded_reads.remove(from, to);
+    publish_pending();
     return true;
 }
 }

@@ -72,6 +72,13 @@ struct render_batch {
         std::vector<overlay_source> overlays;
     };
     std::vector<texture_image> textures;
+    // A texture's bytes from command `command` on, by command (render_source::add_snapshots): the draws before it
+    // read the bytes the CPU then wrote over.
+    struct texture_switch {
+        u32 command{};
+        texture_image image;
+    };
+    std::vector<texture_switch> texture_switches;
     // A draw's raw vertex bytes (commands[command]'s, from raw_at) that memory at base held, the overlays' pixels to
     // compose over them before the draw is decoded (core::gather_composed).
     struct vertex_overlay {
@@ -269,7 +276,7 @@ struct render_source {
         for (auto &[key, record] : textures) record.resend = true;
     }
     u64 log_unhashed{};
-    u64 draws{}, same_state_joins{}, compared_joins{};
+    u64 draws{}, same_state_joins{}, compared_joins{}, kept_textures{};
     void resend_texture(const texture_key &key) {
         if (auto found = textures.find(key); found != textures.end()) found->second.resend = true;
     }
@@ -298,6 +305,8 @@ private:
     u64 display_content{};
     scanout_geometry display_geometry{};
     void note_texture(core &gpu, const graphics::tex_stage_t &stage);
+    bool locate_texture(core &gpu, const graphics::tex_stage_t &stage, texture_read &read) const;
+    void add_snapshots(core &gpu, render_batch &batch);
     void read_textures(core &gpu, render_batch &batch);
     void add_display(core &gpu, render_batch &batch);
 };

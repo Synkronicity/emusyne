@@ -885,6 +885,79 @@ void render_flush(const NVxx::chip &model) {
             "an AGP target aliasing the card's memory hands recorded 3D over as a local one does");
 }
 
+// The CPU's write fault on a texture recorded draws sample keeps the texture's bytes for them, the commands still
+// recorded; the draws after it sample the bytes written. A write by bus access, one over a recorded target and one
+// while the Render Inspector captures hand the commands over first.
+void texture_snapshots(const NVxx::chip &model) {
+    board b(model, 0x800000);
+    static u32 flushes;
+    flushes = 0;
+    static std::atomic<bool> inspecting{false};
+    b.gpu.host.flush_at_flip = &inspecting;
+    b.gpu.host.renderer.context = &b.gpu;
+    b.gpu.host.renderer.flush = [](void *context) {
+        ++flushes;
+        static_cast<NVxx::core *>(context)->drop_render_commands();
+    };
+    // Draws into a 64x64 A8R8G8B8 target at 100000h sampling a swizzled 64x64 A8R8G8B8 texture at 200000h (16 KiB).
+    NVxx::graphics::surface_t target{};
+    target.color_offset = 0x100000;
+    target.type = 1;
+    target.pitch = 256;
+    target.format = 8;
+    target.clip_w = target.clip_h = 64;
+    NVxx::graphics::tex_stage_t stage{};
+    stage.offset = 0x200000;
+    stage.format = 0x06610600;
+    stage.control0 = 1u << 30;
+    const auto record = [&] {
+        b.gpu.note_recorded(target, true, &stage, 1);
+        NVxx::graphics::draw_capture_t draw{};
+        draw.stages[0] = stage;
+        b.gpu.host.render_commands.emplace_back(std::move(draw));
+    };
+    const auto &host = b.gpu.host;
+    std::memset(b.memory.data() + 0x200000, 0x11, 0x4000);
+    record();
+    b.gpu.hand_over_for(0x201010, 0x201014, true, true);
+    require(flushes == 0 && host.render_commands.size() == 1 && host.texture_snapshots.size() == 1 &&
+            host.texture_snapshots[0].until == 1 && host.texture_snapshots[0].bytes.size() == 0x4000 &&
+            host.texture_snapshots[0].bytes[0x1010] == 0x11, model.name, "a write fault over a sampled texture keeps its bytes");
+    require(!host.recorded_reads.overlaps(0x201000, 0x202000) && host.recorded_reads.overlaps(0x200000, 0x201000), model.name,
+            "the page written leaves the recorded reads, the texture's others stay");
+    b.memory[0x201010] = 0x22;
+    record();
+    require(host.render_commands.size() == 2 && host.recorded_reads.overlaps(0x201000, 0x202000), model.name,
+            "a draw after it reads the page again");
+    b.gpu.hand_over_for(0x201010, 0x201014, true, true);
+    require(flushes == 0 && host.texture_snapshots.size() == 2 && host.texture_snapshots[1].until == 2 &&
+            host.texture_snapshots[1].bytes[0x1010] == 0x22, model.name, "a second write keeps the second draw's bytes");
+    b.gpu.hand_over_for(0x200000, 0x200004, true, true);
+    require(flushes == 0 && host.texture_snapshots.size() == 2 && !host.recorded_reads.overlaps(0x200000, 0x201000),
+            model.name, "a page whose recorded reads are all kept leaves with nothing more kept");
+    b.memory[0x201010] = 0x33;
+    record();
+    NVxx::render_source source;
+    NVxx::render_batch batch = source.take(b.gpu, false);
+    const auto &switches = batch.texture_switches;
+    require(batch.commands.size() == 3 && batch.textures.empty() && switches.size() == 3 && switches[0].command == 0 &&
+                switches[1].command == 1 && switches[2].command == 2 && switches[0].image.bytes[0x1010] == 0x11 &&
+                switches[1].image.bytes[0x1010] == 0x22 && switches[2].image.bytes[0x1010] == 0x33 &&
+                host.texture_snapshots.empty() && host.texture_reads.empty(),
+            model.name, "the batch switches each draw to its bytes, the last draw to memory's");
+    record();
+    b.gpu.hand_over_for(0x201010, 0x201014, true, false);
+    require(flushes == 1 && host.render_commands.empty(), model.name, "a write by bus access hands over first");
+    record();
+    b.gpu.hand_over_for(0x100000, 0x100004, true, true);
+    require(flushes == 2 && host.render_commands.empty(), model.name, "a write fault over the target hands over first");
+    record();
+    inspecting = true;
+    b.gpu.hand_over_for(0x201010, 0x201014, true, true);
+    inspecting = false;
+    require(flushes == 3 && host.render_commands.empty(), model.name, "a write fault while the inspector captures hands over");
+}
+
 // The immediate attribute methods set the values draws take for attributes their arrays leave out
 // (the Direct3D driver's white diffuse); a position's last word completes an immediate vertex.
 void legacy_attributes(const NVxx::chip &model) {
@@ -2315,6 +2388,7 @@ int main() {
     clamped_reciprocal();
     render_flush(NVxx::nv2a);
     render_flush(NVxx::nv20(0x00016183));
+    texture_snapshots(NVxx::nv2a);
     identity_and_clocks();
     set_object(NVxx::nv2a, 0x201);
     set_object(NVxx::nv20(0x00016183), 0x011);

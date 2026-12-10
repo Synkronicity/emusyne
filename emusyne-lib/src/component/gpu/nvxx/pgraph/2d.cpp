@@ -932,6 +932,7 @@ bool blit_on_renderer(core &gpu, const target &t, const object_2d &surface, cons
     if (t.spare.mask) blit.alpha = t.spare.value ? blit.ones : blit.zeros;
     gpu.note_recorded(surface_state, true, nullptr, 0);
     if (gpu.host.recorded_reads.add(from.begin, from.end, gpu.memory_size)) gpu.publish_pending();
+    gpu.host.recorded_other_reads.add(from.begin, from.end, gpu.memory_size);
     gpu.host.render_commands.emplace_back(blit);
     return true;
 }

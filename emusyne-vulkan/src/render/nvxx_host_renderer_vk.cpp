@@ -1716,12 +1716,18 @@ NVxx_host_renderer::~NVxx_host_renderer() {
                 std::fprintf(stderr, "[nvxx-host] draws=%llu joined: same state=%llu, compared=%llu\n",
                     static_cast<unsigned long long>(source.draws), static_cast<unsigned long long>(source.same_state_joins),
                     static_cast<unsigned long long>(source.compared_joins));
+            if (source.kept_textures)
+                std::fprintf(stderr, "[nvxx-host] textures kept as drawn for CPU writes over them=%llu\n",
+                    static_cast<unsigned long long>(source.kept_textures));
             if (worker.running()) {
                 const auto &r = worker.settled_renderer();
                 std::fprintf(stderr, "[nvxx-host] render thread: gpu-fence-waits=%.1fms pipelines=%llu/%.1fms "
                                      "(generic, built while drawing: %llu/%.1fms)\n",
                     r.gpu_wait_ns.load() / 1e6, static_cast<unsigned long long>(r.pipeline_count.load()), r.pipeline_ns.load() / 1e6,
                     static_cast<unsigned long long>(r.generic_pipeline_count.load()), r.generic_pipeline_ns.load() / 1e6);
+                if (const u64 switched = r.switched_textures.load())
+                    std::fprintf(stderr, "[nvxx-host] render thread: texture switches=%llu, to images kept=%llu\n",
+                        static_cast<unsigned long long>(switched), static_cast<unsigned long long>(r.reused_versions.load()));
             }
         }
     }

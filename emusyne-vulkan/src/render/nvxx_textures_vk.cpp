@@ -654,10 +654,12 @@ void NVxx_renderer::apply_textures(NVxx::render_batch &batch) {
         if (auto found = textures.find(key); found != textures.end()) {
             retire_texture(found->second);
             textures.erase(found);
+            switched_content.erase(key);
         }
     for (auto &image : batch.textures) {
         gpu_texture &texture = textures[image.key];
         retire_texture(texture);
+        if (!switched_content.empty()) switched_content.erase(image.key);
         const auto made = std::find_if(composing.textures.begin(), composing.textures.end(),
                                        [&](const auto &composed) { return composed.first == image.key; });
         if (made != composing.textures.end()) {
@@ -668,6 +670,57 @@ void NVxx_renderer::apply_textures(NVxx::render_batch &batch) {
         texture.source = std::move(image.bytes);
         texture.uncomposed = std::find(composing.unread.begin(), composing.unread.end(), image.key) != composing.unread.end();
     }
+}
+
+const NVxx::graphics::render_command *NVxx_renderer::switch_textures(NVxx::render_batch &batch, size_t &next) {
+    auto &switches = batch.texture_switches;
+    const u32 command = switches[next].command;
+    for (; next < switches.size() && switches[next].command == command; ++next) {
+        auto &image = switches[next].image;
+        const u64 content = NVxx::hash_memory(image.bytes.data(), image.bytes.size(), 0, image.bytes.size(), 0);
+        gpu_texture &texture = textures[image.key];
+        // The draws recorded before still sample the old image.
+        const auto [was, added] = switched_content.try_emplace(image.key, content);
+        if (!added && texture.view && !texture.undecodable) keep_version(image.key, was->second, std::move(texture));
+        else if (texture.image || texture.view) defer_destroy([this, old = texture]() mutable { destroy_texture(old); });
+        was->second = content;
+        texture = {};
+        switched_textures.add(1);
+        if (const auto kept = kept_versions.find({image.key, content}); kept != kept_versions.end()) {
+            texture = std::move(kept->second.texture);
+            kept_version_bytes -= texture_image_bytes(texture);
+            kept_versions.erase(kept);
+            reused_versions.add(1);
+        } else {
+            texture.source = std::move(image.bytes);
+        }
+    }
+    if (kept_version_bytes > version_budget) {
+        std::vector<std::pair<u64, version_key>> by_use;
+        by_use.reserve(kept_versions.size());
+        for (const auto &[key, version] : kept_versions) by_use.emplace_back(version.used, key);
+        std::sort(by_use.begin(), by_use.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+        for (const auto &[used, key] : by_use) {
+            if (kept_version_bytes <= version_budget / 4 * 3) break;
+            const auto found = kept_versions.find(key);
+            kept_version_bytes -= texture_image_bytes(found->second.texture);
+            defer_destroy([this, old = found->second.texture]() mutable { destroy_texture(old); });
+            kept_versions.erase(found);
+        }
+    }
+    return next < switches.size() ? batch.commands.data() + switches[next].command : nullptr;
+}
+
+void NVxx_renderer::keep_version(const NVxx::texture_key &key, u64 content, gpu_texture &&texture) {
+    auto [at, added] = kept_versions.try_emplace({key, content});
+    if (!added) {
+        defer_destroy([this, old = texture]() mutable { destroy_texture(old); });
+        at->second.used = ++version_serial;
+        return;
+    }
+    kept_version_bytes += texture_image_bytes(texture);
+    at->second.texture = std::move(texture);
+    at->second.used = ++version_serial;
 }
 
 NVxx_renderer::gpu_texture *NVxx_renderer::get_texture(const NVxx::graphics::tex_stage_t &stage,

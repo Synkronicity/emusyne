@@ -3082,7 +3082,14 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     NVxx::reads_target_pixel(*command, stage))
                     if (gpu_surface *source = sampled_surface(command->stages[stage])) source->pixel_read = true;
         }
+    size_t next_switch = 0;
+    const NVxx::graphics::render_command *switch_at =
+        work.texture_switches.empty() ? nullptr : commands.data() + work.texture_switches.front().command;
     for (const auto &recorded : commands) {
+        if (&recorded == switch_at) [[unlikely]] {
+            end_run();
+            switch_at = switch_textures(work, next_switch);
+        }
         if (run.command) {
             const auto *next = std::get_if<NVxx::graphics::draw_capture_t>(&recorded);
             const size_t index = static_cast<size_t>(&recorded - commands.data());
@@ -3646,6 +3653,10 @@ void NVxx_renderer::teardown() {
     if (zeta_y16_fragment) vkDestroyShaderModule(ctx->device, zeta_y16_fragment, nullptr);
     for (auto &[key, texture] : textures) destroy_texture(texture);
     textures.clear();
+    for (auto &[key, version] : kept_versions) destroy_texture(version.texture);
+    kept_versions.clear();
+    kept_version_bytes = 0;
+    switched_content.clear();
     for (auto &[key, sampler] : samplers) vkDestroySampler(ctx->device, sampler, nullptr);
     samplers.clear();
     destroy_texture(white_texture);

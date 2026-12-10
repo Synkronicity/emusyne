@@ -201,13 +201,18 @@ render_batch render_source::take(core &gpu, bool display) {
     draws = gpu.host.draws;
     same_state_joins = gpu.host.same_state_joins;
     compared_joins = gpu.host.compared_joins;
+    kept_textures = gpu.host.kept_textures;
     gpu.host.recorded_writes.clear();
     gpu.host.recorded_reads.clear();
     ++generation;
     seen.clear();
-    for (const auto &command : batch.commands)
-        if (const auto *draw = std::get_if<graphics::draw_capture_t>(&command); draw && !draw->alike_last)
-            for (const auto &stage : draw->stages) note_texture(gpu, stage);
+    if (!gpu.host.texture_snapshots.empty())
+        add_snapshots(gpu, batch);
+    else
+        for (const auto &command : batch.commands)
+            if (const auto *draw = std::get_if<graphics::draw_capture_t>(&command); draw && !draw->alike_last)
+                for (const auto &stage : draw->stages) note_texture(gpu, stage);
+    gpu.forget_texture_reads();
     read_textures(gpu, batch);
     if (kept_bytes > texture_budget) drop_longest_unused(batch);
     if (display) add_display(gpu, batch);
@@ -233,15 +238,82 @@ void render_source::note_texture(core &gpu, const graphics::tex_stage_t &stage) 
     if (!(stage.control0 & (1u << 30))) return;
     const texture_key key = texture_key_of(stage);
     if (!seen.insert(key).second) return;
+    texture_read read;
+    if (locate_texture(gpu, stage, read)) reads.push_back(read);
+}
+
+// Where memory holds a texture's bytes and its palette's; false for one the renderer does not take from memory.
+bool render_source::locate_texture(core &gpu, const graphics::tex_stage_t &stage, texture_read &read) const {
     const texture_layout layout = layout_of(stage);
-    if (!layout.width || !layout.height || layout.width > 4096 || layout.height > 4096 || depth_texture_bits(layout.color)) return;
+    if (!layout.width || !layout.height || layout.width > 4096 || layout.height > 4096 || depth_texture_bits(layout.color)) return false;
     const u64 physical = gpu.port.backing_address(gpu.port.context, stage.offset);
     const u64 bytes = layout.face_bytes * layout.faces;
     const bool indexed = layout.color == 0x0b;
     const u32 palette_bytes = indexed ? (256u >> ((stage.palette >> 2) & 3)) * 4 : 0;
     const u64 palette = indexed ? gpu.port.backing_address(gpu.port.context, stage.palette & ~0x3fu) : 0;
-    if (physical + bytes > gpu.memory_size || (indexed && palette + palette_bytes > gpu.memory_size)) return;
-    reads.push_back({key, physical, bytes, palette, palette_bytes});
+    if (physical + bytes > gpu.memory_size || (indexed && palette + palette_bytes > gpu.memory_size)) return false;
+    read = {texture_key_of(stage), physical, bytes, palette, palette_bytes};
+    return true;
+}
+
+// The textures the CPU wrote over while draws that read them were recorded (core::keep_texture_reads): each snapshot
+// switches in at the command its draws start from, the first at the batch's start, and memory as it is now switches in
+// after the last for the draws after it. The renderer's copy ends as the last bytes
+// sent: memory's, or, when no draw read the texture after its last snapshot, that snapshot's, to be sent again.
+void render_source::add_snapshots(core &gpu, render_batch &batch) {
+    struct kept {
+        u32 until{};
+        u64 bytes{};
+        bool read_after{};
+    };
+    std::unordered_map<texture_key, kept, texture_key_hash> kept_keys;
+    for (auto &snapshot : gpu.host.texture_snapshots) {
+        const auto [at, added] = kept_keys.try_emplace(snapshot.key);
+        at->second.bytes = snapshot.bytes.size();
+        batch.texture_switches.push_back({added ? 0 : at->second.until, {snapshot.key, std::move(snapshot.bytes)}});
+        at->second.until = snapshot.until;
+    }
+    for (size_t n = 0; n < batch.commands.size(); ++n)
+        if (const auto *draw = std::get_if<graphics::draw_capture_t>(&batch.commands[n]))
+            for (const auto &stage : draw->stages) {
+                if (!(stage.control0 & (1u << 30))) continue;
+                if (const auto found = kept_keys.find(texture_key_of(stage)); found != kept_keys.end())
+                    found->second.read_after |= n >= found->second.until;
+                else if (!draw->alike_last)
+                    note_texture(gpu, stage);
+            }
+    const u8 *const memory = gpu.port.memory(gpu.port.context);
+    for (const auto &[key, state] : kept_keys) {
+        auto [record, added] = textures.try_emplace(key);
+        record->second.used = generation;
+        record->second.stamp = 0;
+        if (added) {
+            record->second.bytes = state.bytes;
+            kept_bytes += state.bytes;
+        }
+        graphics::tex_stage_t stage{};
+        stage.offset = key.offset;
+        stage.format = key.format;
+        stage.control1 = key.control1;
+        stage.image_rect = key.image_rect;
+        stage.palette = key.palette;
+        texture_read read;
+        if (!state.read_after || !locate_texture(gpu, stage, read)) {
+            record->second.resend = true;
+            continue;
+        }
+        u64 content = hash_memory(memory, gpu.memory_size, read.physical, read.bytes, 0);
+        if (read.palette_bytes) content = hash_memory(memory, gpu.memory_size, read.palette, read.palette_bytes, content);
+        record->second.content = content;
+        record->second.resend = false;
+        render_batch::texture_image image{key, {}};
+        image.bytes.resize(read.bytes + read.palette_bytes);
+        std::memcpy(image.bytes.data(), memory + read.physical, read.bytes);
+        if (read.palette_bytes) std::memcpy(image.bytes.data() + read.bytes, memory + read.palette, read.palette_bytes);
+        batch.texture_switches.push_back({state.until, std::move(image)});
+    }
+    std::stable_sort(batch.texture_switches.begin(), batch.texture_switches.end(),
+                     [](const auto &a, const auto &b) { return a.command < b.command; });
 }
 
 void render_source::read_textures(core &gpu, render_batch &batch) {
