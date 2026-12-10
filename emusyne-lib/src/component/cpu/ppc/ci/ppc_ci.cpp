@@ -564,6 +564,14 @@ PPC_CI_CC void h_mfhsprg(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->regs.hsprg[c->p.r
 PPC_CI_CC void h_mthsprg(CI_ARGS) { cpu->regs.hsprg[c->p.r.imm] = gpr(cpu, c->p.r.rd); CI_NEXT; }
 PPC_CI_CC void h_mftlba(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->regs.tlb_access[c->p.r.imm]; CI_NEXT; }
 PPC_CI_CC void h_mttlba(CI_ARGS) { cpu->regs.tlb_access[c->p.r.imm] = gpr(cpu, c->p.r.rd); CI_NEXT; }
+// TLB_Index (947): kept, then the entry it names read into TLB_VPN and TLB_RPN (core::tlb_select, a
+// read of the shared TLB), as the interpreter's write_spr. The hypervisor's software TLB reload
+// writes it on every miss: 11% of the interpreter's exits at Dishonored's boat.
+PPC_CI_CC void h_mttlb_index(CI_ARGS) {
+    cpu->regs.tlb_access[1] = gpr(cpu, c->p.r.rd);
+    cpu->tlb_select();
+    CI_NEXT;
+}
 PPC_CI_CC void h_mfhid(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->shared->hid[c->p.r.imm]; CI_NEXT; }
 template<u64 core_shared::*F> PPC_CI_CC void h_mfspr_shared(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->shared->*F; CI_NEXT; }
 // sync (lwsync, ptesync), eieio: a host fence, as the interpreter's op_sync.
@@ -997,8 +1005,9 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keye
         return true;
     }
     if (id == op_id::mfspr || id == op_id::mtspr) {
-        // Storage SPRs (core::read_spr, write_spr). Not: those whose writes have effects (TLB_Index
-        // 947 selects, TLB_VPN 948 commits) or are reported (946, 950, 951, HIDs, LPCR...), DEC, XER.
+        // Storage SPRs (core::read_spr, write_spr), and TLB_Index (947), whose write selects an entry
+        // to read (h_mttlb_index). Not: TLB_VPN (948), whose write commits the entry (mappings may
+        // change under the block), those reported (946, 950, 951, HIDs, LPCR...), DEC, XER.
         const bool write = id == op_id::mtspr;
         handler h = nullptr;
         i32 index = 0;
@@ -1013,7 +1022,7 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keye
             case 304: case 305: index = static_cast<i32>(spr - 304), h = write ? &h_mthsprg : &h_mfhsprg; break;
             case 946: case 947: case 948: case 949: case 950: case 951:
                 index = static_cast<i32>(spr - 946);
-                h = !write ? &h_mftlba : spr == 949 ? &h_mttlba : nullptr;
+                h = !write ? &h_mftlba : spr == 949 ? &h_mttlba : spr == 947 ? &h_mttlb_index : nullptr;
                 break;
             case 1008: case 1009: case 1012: case 1017:
                 index = spr == 1008 ? 0 : spr == 1009 ? 1 : spr == 1012 ? 4 : 6;
