@@ -824,6 +824,18 @@ bool NVxx_renderer::setup(vk_context *context) {
     allocator_info.physicalDevice = ctx->phys;
     allocator_info.device = ctx->device;
     allocator_info.vulkanApiVersion = VK_API_VERSION_1_2;
+    // An integrated GPU's device-local heap is a small slice of system memory (256 MB on a Ryzen 4650U's Vega).
+    // Past it, VMA would give each new image its own device memory, and AMD's Windows driver allows 4096 of
+    // those: held to the heap's size, VMA takes the next memory type, in shared blocks, from the same RAM.
+    VkDeviceSize heap_limits[VK_MAX_MEMORY_HEAPS];
+    std::fill(std::begin(heap_limits), std::end(heap_limits), VK_WHOLE_SIZE);
+    if (ctx->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+        VkPhysicalDeviceMemoryProperties memory{};
+        vkGetPhysicalDeviceMemoryProperties(ctx->phys, &memory);
+        for (u32 h = 0; h < memory.memoryHeapCount; ++h)
+            if (memory.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) heap_limits[h] = memory.memoryHeaps[h].size;
+        allocator_info.pHeapSizeLimit = heap_limits;
+    }
     if (vmaCreateAllocator(&allocator_info, &allocator) != VK_SUCCESS) return false;
     open_pipeline_cache();
     make_ring(staging_ring, staging_ring_bytes, true);
