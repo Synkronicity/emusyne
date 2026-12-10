@@ -282,6 +282,7 @@ constexpr title_entry titles[] = {
     {0x4541038b, {.widescreen = true}}, // Sims 2, The
     {0x45410043, {.widescreen = true}}, // Sims, The: Bustin' Out
     {0x4d49000d, {.widescreen = true}}, // Sniper Elite
+    {0x534e0001, {.drive_timing = 2, .gpu_time = gpu_timing::instant}}, // SNK vs. Capcom: SVC Chaos
     {0x4e4d0003, {.widescreen = true}}, // Soul Calibur II
     {0x4143000b, {.widescreen = true}}, // Speed Kings
     {0x54510023, {.widescreen = true}}, // Sphinx and the Cursed Mummy
