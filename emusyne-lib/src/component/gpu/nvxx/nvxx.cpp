@@ -60,7 +60,18 @@ i32 core::retained_index(u32 offset) const {
 
 namespace {
 bool pfifo_block(u32 offset) { return (offset & regs::block_mask) == regs::PFIFO || (offset & regs::block_mask) == regs::PFIFO + 0x1000; }
-bool user_space(u32 offset) { return offset >= regs::NV_USER && offset < regs::NV_USER + regs::user_bytes; }
+bool user_space(u32 offset) { return offset >= regs::NV_USER; }
+
+// USER fills the aperture's upper 8 MiB: 128 64 KiB strides for 32 channels. A stride above 31 is taken as channel
+// (stride & 31). Inferred, not measured: envytools documents 32 strides from NV10 on and nothing above them, NV1-NV3
+// decoded all 128 (7-bit channel ids), and a channel id narrowed to 5 bits in a decoder that still takes the whole
+// window aliases so. Under xemu, WTA Tour Tennis (pausing, issue 14) and Unreal Championship 2 read up there.
+u32 user_offset(const char *chip, u32 offset) {
+    const u32 at = offset - regs::NV_USER;
+    if (at < regs::user_bytes) return at;
+    report_unmodelled(chip, "a USER access above channel 31 (the channel's low 5 bits assumed; offset)", offset);
+    return at & (regs::user_bytes - 1);
+}
 }
 
 // The pusher runs by itself on hardware.
@@ -106,8 +117,7 @@ bool core::write(u32 offset, u8 width, u32 value) {
 }
 
 bool core::read_modelled(u32 offset, u8 width, u32 &value) {
-    if (offset >= regs::NV_USER && static_cast<u64>(offset) + width <= static_cast<u64>(regs::NV_USER) + regs::user_bytes)
-        return user_read(offset - regs::NV_USER, width, value);
+    if (offset >= regs::NV_USER) return user_read(user_offset(model.name, offset), width, value); // read/write bound the aperture
     if (offset >= regs::PGRAPH && offset < regs::PGRAPH + regs::pgraph_bytes)
         return pgraph.read(offset - regs::PGRAPH, width, value);
     switch (offset & regs::block_mask) {
@@ -141,8 +151,7 @@ bool core::read_modelled(u32 offset, u8 width, u32 &value) {
 }
 
 bool core::write_modelled(u32 offset, u8 width, u32 value) {
-    if (offset >= regs::NV_USER && static_cast<u64>(offset) + width <= static_cast<u64>(regs::NV_USER) + regs::user_bytes)
-        return user_write(offset - regs::NV_USER, width, value);
+    if (offset >= regs::NV_USER) return user_write(user_offset(model.name, offset), width, value); // read/write bound the aperture
     if (offset >= regs::PGRAPH && offset < regs::PGRAPH + regs::pgraph_bytes) {
         const u32 at = offset - regs::PGRAPH;
         if (model.driver_switches_contexts && at == 0x788) return width == 4 && graphics_context_transfer(value);

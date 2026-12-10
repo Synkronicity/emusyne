@@ -169,6 +169,11 @@ void reference_counter(const NVxx::chip &model) {
     submit(b, {{0x0050, 0x00c0ffee}});
     require(b.gpu.pgraph.evidence.methods == methods, model.name, "REF_CNT stays in PFIFO");
     require(b.reg(NVxx::regs::NV_USER + NVxx::regs::USER_REF) == 0x00c0ffee, model.name, "USER reference readback");
+    // Strides 32-127 fill the rest of the aperture and answer as channel (stride & 31) (inferred; issue 14).
+    const u32 get = b.reg(NVxx::regs::NV_USER + NVxx::regs::USER_DMA_GET);
+    require(b.reg(NVxx::regs::NV_USER + 32 * 0x10000 + NVxx::regs::USER_REF) == 0x00c0ffee &&
+            b.reg(NVxx::regs::NV_USER + 96 * 0x10000 + NVxx::regs::USER_DMA_GET) == get && get != 0xdeadbeef,
+            model.name, "USER above channel 31 aliases channels 0-31");
 }
 
 // PFIFO gives CACHE1 to another channel only once it is empty. A PUT for channel 1 while channel 0's
