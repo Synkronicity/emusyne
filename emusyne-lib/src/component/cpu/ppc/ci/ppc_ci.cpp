@@ -572,6 +572,21 @@ PPC_CI_CC void h_mttlb_index(CI_ARGS) {
     cpu->tlb_select();
     CI_NEXT;
 }
+// TLB_VPN (948): kept, then the entry TLB_Index names committed (core::tlb_commit), as the
+// interpreter's write_spr; the hypervisor's software TLB reload writes it on every miss (12% of the
+// interpreter's exits at Dishonored's boat). The commit's notices reach the machine (its pages
+// revoked, or a new generation) and the engine (device specializations). The block ends here and
+// the chain leaves for the run loop (exit_kind::mode: nothing interpreted), the PC at the next
+// instruction, so that the loop takes up what the commit changed: the context's key, the epoch, the
+// specializations, and the layer's window, which can move between views (a chain that went on
+// dispatching kept the old one: Dishonored's kernel took an access violation, 2026-12-10).
+PPC_CI_CC void h_mttlb_vpn(CI_ARGS) {
+    cpu->regs.tlb_access[2] = gpr(cpu, c->p.r.rd);
+    cpu->tlb_commit();
+    cpu->regs.pc = c[1].p.exit.next | key_of(cpu);
+    rs->at = c;
+    rs->exit = exit_kind::mode;
+}
 PPC_CI_CC void h_mfhid(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->shared->hid[c->p.r.imm]; CI_NEXT; }
 template<u64 core_shared::*F> PPC_CI_CC void h_mfspr_shared(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->shared->*F; CI_NEXT; }
 // sync (lwsync, ptesync), eieio: a host fence, as the interpreter's op_sync.
@@ -1005,9 +1020,10 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keye
         return true;
     }
     if (id == op_id::mfspr || id == op_id::mtspr) {
-        // Storage SPRs (core::read_spr, write_spr), and TLB_Index (947), whose write selects an entry
-        // to read (h_mttlb_index). Not: TLB_VPN (948), whose write commits the entry (mappings may
-        // change under the block), those reported (946, 950, 951, HIDs, LPCR...), DEC, XER.
+        // Storage SPRs (core::read_spr, write_spr), TLB_Index (947), whose write selects an entry to
+        // read (h_mttlb_index), and TLB_VPN (948), whose write commits it (h_mttlb_vpn, the block's
+        // end: mappings may change under it). Not: those reported (946, 950, 951, HIDs, LPCR...),
+        // DEC, XER.
         const bool write = id == op_id::mtspr;
         handler h = nullptr;
         i32 index = 0;
@@ -1023,6 +1039,14 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keye
             case 946: case 947: case 948: case 949: case 950: case 951:
                 index = static_cast<i32>(spr - 946);
                 h = !write ? &h_mftlba : spr == 949 ? &h_mttlba : spr == 947 ? &h_mttlb_index : nullptr;
+                if (write && spr == 948) {
+                    r3(f_rd(op), 0, 0);
+                    c.fn = &h_mttlb_vpn;
+                    out.extension.p.exit.next = static_cast<u32>(next_address(cia + 4));
+                    out.uses_extension = true;
+                    out.terminator = true;
+                    return true;
+                }
                 break;
             case 1008: case 1009: case 1012: case 1017:
                 index = spr == 1008 ? 0 : spr == 1009 ? 1 : spr == 1012 ? 4 : 6;
