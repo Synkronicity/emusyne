@@ -64,6 +64,7 @@ extern char **environ;
 #include "native_pc_sample.h"
 #include "helpers/debugger/dbglog.h" // trace-log-to-file sink
 #include "helpers/hardware_catalog.h"
+#include "helpers/host_call.h"
 #include "helpers/input_record.h" // .einp deterministic input recording
 #include "helpers/machine_container.h"
 #include "helpers/media_creation.h"
@@ -4389,6 +4390,14 @@ void imgui_emusyne_app::gui_mt_start()
                                 return call.fn(call.context);
                             }});
         }
+        // The machine's own host calls (helpers/host_call.h: its hard disk's QCOW2 reader, its
+        // profiler's thread) out of the VM through that service, as headless runs do; any other
+        // machine calls them in place. Without it a QCOW2 disk's first read ran inside the VM and
+        // stopped the machine (the image's file mapping is host memory the VM does not have).
+        g_host_call = x360_el1 && installed ? +[](int (*fn)(void *), void *context) {
+            el1::host_call_request request{fn, context};
+            el1::call_host_service(el1::host_service::host_call, &request);
+        } : nullptr;
 #endif
 #if EMUSYNE_HAS_CORE(pc)
         if (pc_el1) {
@@ -18321,6 +18330,11 @@ static int vulkan_main(imgui_emusyne_app &app) {
     if (scripted && ui.load(ui_script_path)) {
         vk.swapchain_readable = true;
         audiowrap::mute_all(); // a scripted run plays its sound unheard
+        ui.guest_frame = [&app]() -> u64 {
+            framevars fv{};
+            if (app.fsys && app.fsys->sys) app.fsys->sys->get_framevars(fv);
+            return fv.master_frame;
+        };
     }
 #if defined(VK_NO_PROTOTYPES) && defined(__ANDROID__)
 #if EMUSYNE_TURNIP
