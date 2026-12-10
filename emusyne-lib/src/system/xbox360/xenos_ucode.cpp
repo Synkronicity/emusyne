@@ -387,6 +387,21 @@ struct parser {
         return std::any_of(skips.begin(), skips.end(), [&](const skip &k) { return k.from < at; });
     }
 
+    // The program's end at `at` inside one jump on p0's range (Halo 3's vertex shaders): where that
+    // range runs, the program ends; where its jump was taken, it goes on from the range's end. So the
+    // steps from there to the program's end run only where the jump was taken (an else to the end).
+    // Inside more than one range the steps after them would need any of the jumps taken: refused.
+    bool end_inside_skip(u32 at, u32 word, u32 limit) {
+        const skip *open = nullptr;
+        for (const skip &k : skips)
+            if (k.from < at) {
+                if (open) return refuse("a program end inside two jumps on the predicate", at, word);
+                open = &k;
+            }
+        if (open) skips.push_back({open->to - 1, limit, !open->condition, open->slot});
+        return true;
+    }
+
     // The steps from `first` on, made by instruction `at` inside the skips: run only where each
     // skip's saved predicate is not its jump's condition, or dropped where they ask one both ways.
     bool skipped(size_t first, u32 at, u32 word) {
@@ -468,11 +483,12 @@ struct parser {
                 case CF_COND_PRED_EXEC: {
                     if ((hi >> 11) & 1) return refuse("an exec's absolute addressing mode", i, hi);
                     if (op == CF_EXEC_END && !loops.empty()) return refuse("a loop's body ending the program", i, lo);
-                    if (op == CF_EXEC_END && skipping(i)) return refuse("a jump on the predicate over the program's end", i, lo);
+                    const bool end_skipped = op == CF_EXEC_END && skipping(i);
                     if (!guard_of(here, i, lo)) return false;
                     // cond_pred_exec: its instructions run where p0 is its condition (bit 10).
                     const size_t first = out.steps.size();
                     if (!exec(lo, op == CF_COND_PRED_EXEC, (hi >> 10) & 1) || !skipped(first, i, lo)) return false;
+                    if (end_skipped && !end_inside_skip(i, lo, limit)) return false;
                     if (op != CF_EXEC_END) next = std::move(here);
                 } break;
                 case CF_COND_EXEC:
@@ -485,8 +501,10 @@ struct parser {
                     if ((hi >> 11) & 1) return refuse("an exec's absolute addressing mode", i, hi);
                     if ((op == CF_COND_EXEC_END || op == CF_COND_EXEC_PRED_CLEAN_END) && !loops.empty())
                         return refuse("a loop's body ending the program", i, lo);
+                    // (Where the boolean ends it only for some draws, an else to the end would need the
+                    // guard too: refused.)
                     if ((op == CF_COND_EXEC_END || op == CF_COND_EXEC_PRED_CLEAN_END) && skipping(i))
-                        return refuse("a jump on the predicate over the program's end", i, lo);
+                        return refuse("a jump on the predicate over a conditional program end", i, lo);
                     const size_t first = out.steps.size();
                     if (!guard_of(both(here, literal), i, lo) || !exec(lo, false, false) || !skipped(first, i, lo)) return false;
                     next = op == CF_COND_EXEC_END || op == CF_COND_EXEC_PRED_CLEAN_END ? both(std::move(here), static_cast<u16>(literal ^ 1u)) : std::move(here);
@@ -569,11 +587,22 @@ struct parser {
                     if (loops.size() == 4) return refuse("a fifth nested loop", i, lo);
                     if (skip <= i + 1 || skip >= limit) return refuse("a loop's skip address", i, lo);
                     if (!loops.empty() && skip >= loops.back().skip) return refuse("a loop running past its enclosing loop's end", i, lo);
-                    if (skipping(i)) return refuse("a jump on the predicate over a loop", i, lo);
+                    // Inside jumps on p0's ranges (Halo 3's vertex shaders): each must hold the whole loop;
+                    // the loop runs where their saved predicates let its steps run (else none of its
+                    // iterations), its body's steps carrying the same conditions.
+                    for (const struct skip &k : skips)
+                        if (k.from < i && k.to < skip) return refuse("a jump on the predicate into a loop's middle", i, lo);
                     for (const auto &[at, r] : jumps)
                         if (at > i && at < skip) return refuse("a jump into a loop", i, lo);
                     if (!guard_of(here, i, lo)) return false;
                     step s;
+                    for (const struct skip &k : skips) {
+                        if (k.from >= i) continue;
+                        const u8 bit = static_cast<u8>(1u << k.slot), want = k.condition ? 0 : bit;
+                        if ((s.saved & bit) && (s.saved_want & bit) != want) return refuse("a loop no path reaches", i, lo);
+                        s.saved |= bit;
+                        s.saved_want = static_cast<u8>((s.saved_want & ~bit) | want);
+                    }
                     s.what = step::kind::loop_start;
                     s.guard = block_guard;
                     s.loop = static_cast<u8>((lo >> 16) & 0x1f);
@@ -594,7 +623,10 @@ struct parser {
                     if ((lo & 0x1fff) != l.start + 1) return refuse("a loop_end back to other than its loop's first instruction", i, lo);
                     if (((lo >> 16) & 0x1f) != l.id) return refuse("a loop_end on another loop constant than its loop_start's", i, lo);
                     if (i + 1 != l.skip) return refuse("a loop whose skip address is not just after its loop_end", i, lo);
-                    if (skipping(i)) return refuse("a jump on the predicate over a loop's end", i, lo);
+                    // A jump on p0 begun inside the loop may not run past its end (one begun before
+                    // it holds the whole loop: loop_start).
+                    for (const skip &k : skips)
+                        if (k.from < i && k.from > l.start) return refuse("a jump on the predicate over a loop's end", i, lo);
                     step s;
                     s.what = step::kind::loop_end;
                     s.loop = l.id;

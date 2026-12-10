@@ -705,8 +705,7 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
         if (!((out.color_targets() >> i) & 1)) continue;
         const u32 blend = out.reg(CTX::blend_control(i));
         for (u32 factor : {blend & 0x1f, (blend >> 8) & 0x1f, (blend >> 16) & 0x1f, (blend >> 24) & 0x1f})
-            if ((factor >= 12 && factor <= 15) || factor == 2 || factor == 3 || factor > 16)
-                return fail(why, why_size, "a blend factor (constant colours or unknown)", blend);
+            if (factor == 2 || factor == 3 || factor > 16) return fail(why, why_size, "a blend factor (unknown)", blend);
         if (((blend >> 5) & 7) > 4 || ((blend >> 21) & 7) > 4) return fail(why, why_size, "a blend function", blend);
     }
     const u32 prim = out.initiator & 0x3f;

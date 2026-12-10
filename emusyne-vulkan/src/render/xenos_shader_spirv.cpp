@@ -363,7 +363,9 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                 // aL for this iteration, and whether it runs: below the count, where the loop's guard is met.
                 l.outer_al = aL;
                 aL = call_typed(type_float, loop_address, {uint_constant(st.loop), l.counter, l.outer_al, st.repeat ? one_float : zero_float});
-                const u32 go = call_typed(type_bool, loop_runs, {uint_constant(st.loop), l.counter, met ? met : one_float});
+                // Inside jumps on p0's ranges: none of its iterations where their saved predicates skip it.
+                const u32 runs = st.saved ? saved_picks(met ? met : one_float, zero_float, true) : met ? met : one_float;
+                const u32 go = call_typed(type_bool, loop_runs, {uint_constant(st.loop), l.counter, runs});
                 put(code, OpLoopMerge, {l.merge, l.cont, 0});
                 put(code, OpBranchConditional, {go, body_label, l.merge});
                 put(code, OpLabel, {body_label});

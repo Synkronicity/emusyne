@@ -304,6 +304,11 @@ VkBlendFactor blend_factor(u32 f) {
         case 9: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
         case 10: return VK_BLEND_FACTOR_DST_ALPHA;
         case 11: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+        // The constant colour (RB_BLEND_RED-ALPHA, set per draw as the blend constants; Halo 3's).
+        case 12: return VK_BLEND_FACTOR_CONSTANT_COLOR;
+        case 13: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
+        case 14: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
+        case 15: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
         default: return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
     }
 }
@@ -1797,7 +1802,8 @@ VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkS
     blending.attachmentCount = attachment_count;
     blending.pAttachments = attachments.data();
     const VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
-                                             VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK};
+                                             VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
+                                             VK_DYNAMIC_STATE_BLEND_CONSTANTS};
     VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dynamic.dynamicStateCount = 5;
     dynamic.pDynamicStates = dynamic_states;
@@ -4210,6 +4216,12 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         const u32 stencil = c.reg(CTX::RB_STENCILREFMASK);
         const u32 back = (c.reg(CTX::RB_DEPTHCONTROL) & 0x80) ? c.reg(CTX::RB_STENCILREFMASK_BF) : stencil;
         vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_BIT, stencil & 0xff);
+        {
+            // The constant blend colour, RB_BLEND_RED-ALPHA (0x2105-0x2108, floats), for the constant factors.
+            float constants[4];
+            for (u32 i = 0; i < 4; ++i) constants[i] = std::bit_cast<float>(c.reg(0x2105 + i));
+            vkCmdSetBlendConstants(cb, constants);
+        }
         vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_BIT, (stencil >> 8) & 0xff);
         vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_BIT, (stencil >> 16) & 0xff);
         vkCmdSetStencilReference(cb, VK_STENCIL_FACE_BACK_BIT, back & 0xff);
