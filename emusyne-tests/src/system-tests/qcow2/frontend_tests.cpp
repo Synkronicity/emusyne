@@ -1177,7 +1177,7 @@ void disc_in_memory(const std::string &work, bool long_run) {
 std::atomic<u32> margin_steps{};
 void copy_keeps_margin(const std::string &work) {
     synth_spec spec;
-    spec.size = 96ull << 20;
+    spec.size = 64ull << 20; // the most whose expected bytes the image keeps
     for (u64 c = 0; c < spec.size / cluster; ++c) spec.clusters.push_back({c, SK_data, static_cast<u8>(c * 3 + 1)});
     const synth_image source = build_image(spec);
     const std::string path = work + "/margin.qcow2";
@@ -1199,7 +1199,7 @@ void copy_keeps_margin(const std::string &work) {
         }
         // 16 MB of 256 KB steps past the drop, and the step that finds it.
         check(margin_steps.load() <= 20 + 64 + 2, "margin: the load stops once memory is short (" +
-                                                       std::to_string(margin_steps.load()) + " of 384 steps)");
+                                                       std::to_string(margin_steps.load()) + " of 256 steps)");
         std::vector<u8> got(cluster);
         check(disk.read(300 * cluster, got) && std::equal(got.begin(), got.end(), source.expected.begin() + 300 * static_cast<std::ptrdiff_t>(cluster)),
               "margin: the rest reads from the file");
