@@ -284,18 +284,30 @@ vec4 xenos_texel_signs(const uint slot, const vec4 texel) {
     return r * scale;
 }
 
+// A sample at the fetch's level of detail (Xenia's notes): the fetch constant's bias (dword 4 bits
+// 12-21, signed, 1/32nds), the fetch's own (lod.x), and set_tex_lod's register LOD where the fetch asks
+// (lod.z; reg.x); explicit where the fetch does not use the computed LOD (lod.y, and always in a vertex
+// shader), else a bias on the computed one. The constant's mip range (dword 4 bits 2-9) is the sampler's.
+float xenos_lod(const uint slot, const vec4 lod, const vec4 reg) {
+    return float(int(xenos_constants.fetch[6u * slot + 4u] << 10) >> 22) / 32.0 + lod.x + (lod.z != 0.0 ? reg.x : 0.0);
+}
+vec4 xenos_sample(const uint b, const uint slot, const vec2 uv, const vec4 lod, const vec4 reg) {
+    const float l = xenos_lod(slot, lod, reg);
+#ifdef XENOS_VERTEX
+    return textureLod(xenos_textures[b], uv, l);
+#else
+    return lod.y != 0.0 ? textureLod(xenos_textures[b], uv, l) : texture(xenos_textures[b], uv, l);
+#endif
+}
+
 // A 2D texture fetch: the constant's swizzle (dword 3, bits 1-12) applied to what the image holds.
 // `offset`: the fetch's, in texels, added to the texel address before sampling (3D: z in slices).
-vec4 xenos_texture_2d(const uint slot, const vec4 coord, const uint denormalized, const vec4 offset) {
+vec4 xenos_texture_2d(const uint slot, const vec4 coord, const uint denormalized, const vec4 offset, const vec4 lod, const vec4 reg) {
     const vec2 size = vec2(textureSize(xenos_textures[xenos_constants.texture_binding[slot]], 0));
     vec2 uv = coord.xy;
     if (denormalized != 0u) uv /= size;
     uv += offset.xy / size;
-#ifdef XENOS_VERTEX
-    const vec4 t = xenos_texel_signs(slot, textureLod(xenos_textures[xenos_constants.texture_binding[slot]], uv, 0.0));
-#else
-    const vec4 t = xenos_texel_signs(slot, texture(xenos_textures[xenos_constants.texture_binding[slot]], uv));
-#endif
+    const vec4 t = xenos_texel_signs(slot, xenos_sample(xenos_constants.texture_binding[slot], slot, uv, lod, reg));
     const uint swizzle = xenos_constants.fetch[6u * slot + 3u] >> 1;
     return vec4(xenos_select(t, swizzle & 7u), xenos_select(t, (swizzle >> 3) & 7u), xenos_select(t, (swizzle >> 6) & 7u),
                 xenos_select(t, (swizzle >> 9) & 7u));
@@ -359,17 +371,13 @@ vec4 xenos_texture_weights(const uint slot, const vec4 coord, const uint denorma
 // bias of the cube operation's results: s - 1 is the face's u). The renderer stacks the six faces
 // in one image, face n in its rows n h to (n + 1) h - 1; v is kept within the face's own rows'
 // centres, so filtering takes nothing from the next face (seams are not filtered across faces).
-vec4 xenos_texture_cube(const uint slot, const vec4 coord, const uint denormalized, const vec4 offset) {
+vec4 xenos_texture_cube(const uint slot, const vec4 coord, const uint denormalized, const vec4 offset, const vec4 lod, const vec4 reg) {
     const uint b = xenos_constants.texture_binding[slot];
     const float rows = float(textureSize(xenos_textures[b], 0).y) / 6.0;
     const float face = clamp(floor(coord.z + 0.5), 0.0, 5.0);
     const vec2 st = vec2(coord.x - 1.0, clamp(coord.y - 1.0, 0.5 / rows, 1.0 - 0.5 / rows));
     const vec2 uv = vec2(st.x, (face + st.y) / 6.0);
-#ifdef XENOS_VERTEX
-    const vec4 t = xenos_texel_signs(slot, textureLod(xenos_textures[b], uv, 0.0));
-#else
-    const vec4 t = xenos_texel_signs(slot, texture(xenos_textures[b], uv));
-#endif
+    const vec4 t = xenos_texel_signs(slot, xenos_sample(b, slot, uv, lod, reg));
     const uint swizzle = xenos_constants.fetch[6u * slot + 3u] >> 1;
     return vec4(xenos_select(t, swizzle & 7u), xenos_select(t, (swizzle >> 3) & 7u), xenos_select(t, (swizzle >> 6) & 7u),
                 xenos_select(t, (swizzle >> 9) & 7u));
@@ -380,7 +388,7 @@ vec4 xenos_texture_cube(const uint slot, const vec4 coord, const uint denormaliz
 // texture's (dword 1 bit 10) bits 26-31); filtered across slices by blending the two nearest
 // (clamped at the ends) where the volume filters (dword 4 bits 0-1, the minifying one) are linear,
 // else the nearest; v kept within each slice's own rows.
-vec4 xenos_texture_3d(const uint slot, const vec4 coord, const uint denormalized, const vec4 offset) {
+vec4 xenos_texture_3d(const uint slot, const vec4 coord, const uint denormalized, const vec4 offset, const vec4 lod, const vec4 reg) {
     const uint b = xenos_constants.texture_binding[slot];
     const uint d2 = xenos_constants.fetch[6u * slot + 2u];
     const bool stacked = ((xenos_constants.fetch[6u * slot + 1u] >> 10) & 1u) != 0u && ((xenos_constants.fetch[6u * slot + 5u] >> 9) & 3u) == 1u;
@@ -394,11 +402,7 @@ vec4 xenos_texture_3d(const uint slot, const vec4 coord, const uint denormalized
     const float w = clamp(c.z * depth - 0.5, 0.0, depth - 1.0), s0 = between ? floor(w) : floor(w + 0.5), s1 = min(s0 + 1.0, depth - 1.0);
     const float v = clamp(c.y, 0.5 / rows, 1.0 - 0.5 / rows);
     const vec2 uv0 = vec2(c.x, (s0 + v) / depth), uv1 = vec2(c.x, (s1 + v) / depth);
-#ifdef XENOS_VERTEX
-    const vec4 t = xenos_texel_signs(slot, mix(textureLod(xenos_textures[b], uv0, 0.0), textureLod(xenos_textures[b], uv1, 0.0), between ? w - s0 : 0.0));
-#else
-    const vec4 t = xenos_texel_signs(slot, mix(texture(xenos_textures[b], uv0), texture(xenos_textures[b], uv1), between ? w - s0 : 0.0));
-#endif
+    const vec4 t = xenos_texel_signs(slot, mix(xenos_sample(b, slot, uv0, lod, reg), xenos_sample(b, slot, uv1, lod, reg), between ? w - s0 : 0.0));
     const uint swizzle = xenos_constants.fetch[6u * slot + 3u] >> 1;
     return vec4(xenos_select(t, swizzle & 7u), xenos_select(t, (swizzle >> 3) & 7u), xenos_select(t, (swizzle >> 6) & 7u),
                 xenos_select(t, (swizzle >> 9) & 7u));
@@ -413,7 +417,7 @@ vec4 xenos_every_op(const vec4 v) {
            xenos_v_sne(v, v, v) + xenos_v_frc(v, v, v) + xenos_v_trunc(v, v, v) + xenos_v_floor(v, v, v) +
            xenos_v_mad(v, v, v) + xenos_v_cnd_eq(v, v, v) + xenos_v_cnd_ge(v, v, v) + xenos_v_cnd_gt(v, v, v) +
            xenos_v_dp4(v, v, v) + xenos_v_dp3(v, v, v) + xenos_v_dp2add(v, v, v) + xenos_v_max4(v, v, v) + xenos_v_cube(v, v, v) +
-           xenos_texture_2d(0u, v, 0u, v) + xenos_texture_cube(0u, v, 0u, v) + xenos_texture_3d(0u, v, 0u, v) +
+           xenos_texture_2d(0u, v, 0u, v, v, v) + xenos_texture_cube(0u, v, 0u, v, v, v) + xenos_texture_3d(0u, v, 0u, v, v, v) +
            xenos_texture_lod(0u, v, 0u, v) + xenos_texture_weights(0u, v, 0u, v) + xenos_gradients(0u, v, 0u, v) + xenos_texture_2d_grad(0u, v, 0u, v, v, v) + xenos_splat(xenos_every_scalar(v.x) + xenos_every_predicate(v)) +
            xenos_v_kill_eq(v, v, vec4(0.0)) + xenos_v_kill_gt(v, v, vec4(0.0)) + xenos_v_kill_ge(v, v, vec4(0.0)) +
            xenos_v_kill_ne(v, v, vec4(0.0)) +

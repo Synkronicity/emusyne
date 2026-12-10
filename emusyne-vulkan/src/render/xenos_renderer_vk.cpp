@@ -1948,6 +1948,9 @@ VkSampler xenos_renderer::sampler(const u32 *fetch, bool nearest_only) {
     // black), keyed only where a border is sampled.
     const bool border = ((fetch[0] >> 10) & 7) >= 6 || ((fetch[0] >> 13) & 7) >= 6;
     if (border) key |= ((fetch[5] & 3) == 1 ? 1u : 0u) << 14 | 1u << 15;
+    // The constant's mip range (dword 4: the finest level allowed bits 2-5, the coarsest 6-9): the LOD
+    // clamped to it.
+    key |= ((fetch[4] >> 2) & 0xffu) << 16;
     if (nearest_only && ((key >> 6) & 0x1f)) {
         report_unmodelled("xenos renderer", "a 32-bit float texture filtered linearly where the device cannot: sampled nearest");
         key &= ~(0x1fu << 6);
@@ -1961,7 +1964,8 @@ VkSampler xenos_renderer::sampler(const u32 *fetch, bool nearest_only) {
     si.addressModeV = address_mode((fetch[0] >> 13) & 7);
     si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     si.borderColor = (key >> 14) & 1 ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
-    si.maxLod = VK_LOD_CLAMP_NONE;
+    si.minLod = static_cast<float>((key >> 16) & 0xf);
+    si.maxLod = static_cast<float>(std::max((key >> 16) & 0xf, (key >> 20) & 0xf));
     if (const u32 aniso = (key >> 11) & 7; aniso > 1 && vk->sampler_anisotropy && si.minFilter == VK_FILTER_LINEAR) {
         si.anisotropyEnable = VK_TRUE;
         si.maxAnisotropy = std::min(static_cast<float>(1u << (aniso - 1)), vk->props.limits.maxSamplerAnisotropy);

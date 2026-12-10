@@ -51,8 +51,15 @@ struct texture_fetch {
     // weights there, x and y (getWeights, 19); 3 the source's screen derivatives (getGradients, 18:
     // x and z its x's and y's along x, y and w along y; no texture read); 4 and 5 the source set as the
     // horizontal and vertical gradients later fetches with register_gradients use (setGradientH and
-    // setGradientV, 25 and 26: nothing written, no texture read).
+    // setGradientV, 25 and 26: nothing written, no texture read); 6 the source's x set as the register
+    // LOD later fetches with register_lod use (setTexLOD, 24: nothing written).
     u8 query{};
+    // Its level of detail (Xenia's notes): explicit where it does not use the computed one (bit 28
+    // clear, or a vertex shader's), set_tex_lod's register LOD added where it asks (bit 29), and its
+    // own bias (word 2 bits 2-8, signed, in 1/16ths) added either way; the fetch constant's bias too
+    // (xenos_ops.glsl xenos_sample).
+    bool explicit_lod{}, register_lod{};
+    i8 lod_bias{};
     // Sampled with the gradients setGradientH and setGradientV last set (2D and 1D textures).
     bool register_gradients{};
 };
