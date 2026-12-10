@@ -661,7 +661,7 @@ bool target_known(const render_command &c, char *why, size_t why_size) {
         // 4 (k_16_16, fixed point -32 to 32) and 6 (k_16_16_FLOAT): 32 bits a pixel in EDRAM, held as
         // the 16:16:16:16 targets are (half floats, four of them), blue and alpha unused.
         if (f == 4 || f == 6)
-            report_unmodelled("xenos draw", "a 16:16 target: held as four half floats (its EDRAM bits not the guest's where another "
+            report_unmodelled("xenos draw", "a 16:16 target: held as four floats (fixed point as 32-bit floats where the device can, float as halves; its EDRAM bits not the guest's where another "
                                             "format reads them)", info);
         // 1 (k_8_8_8_8_GAMMA): 8:8:8:8 in EDRAM, the pixel shader's red, green and blue gamma-encoded
         // as they are written (Xenos's piecewise-linear curve, xenos.frag's xenos_linear_to_gamma).
@@ -927,7 +927,7 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
             if ((info >> 24) & 1) return fail(why, why_size, "a 16:16 resolve swapping red and blue", info);
             if (command == 0 && !(source_format == 6 && dest_format == 31 && !((info >> 16) & 0x3f)))
                 return fail(why, why_size, "a raw resolve of a 16:16 target into another format", info);
-            report_unmodelled("xenos draw", "a 16:16 target's resolve: from the renderer's half floats, converted on the GPU or CPU", info);
+            report_unmodelled("xenos draw", "a 16:16 target's resolve: from the renderer's floats, converted on the GPU or CPU", info);
         } else if (wide_source) {
             // Also into 8:8:8:8 (6, Fable II's), 10:11:11 and 11:11:10 (16, 17, unsigned normalised:
             // BioShock 2's), and 16:16:16:16 as integers (number 2 unsigned, 3 signed: Far Cry 3's).
@@ -941,7 +941,7 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
                                                 "the conversion", info);
             if (command == 0 && !(source_format == 7 && dest_format == 32 && !((info >> 16) & 0x3f)))
                 return fail(why, why_size, "a raw resolve of a 16:16:16:16 target into another format", info);
-            report_unmodelled("xenos draw", "a 16:16:16:16 or 2:10:10:10 float target's resolve: from the renderer's half floats, converted on the CPU", info);
+            report_unmodelled("xenos draw", "a 16:16:16:16 or 2:10:10:10 float target's resolve: from the renderer's floats (32-bit for fixed point where the device can, else halves), converted on the GPU or CPU", info);
         }
         const bool float_target = source_format == 0xe;
         // A 32-bit float target into 16-bit float (k_16_FLOAT, 30): each value rounded to a half, two

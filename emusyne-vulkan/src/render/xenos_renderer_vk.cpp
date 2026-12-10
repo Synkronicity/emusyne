@@ -684,6 +684,20 @@ bool xenos_renderer::setup(vk_context *context) {
     dpi.maxSets = 2 * MAX_COMMANDS + COMPUTE_SETS + COPY_SETS;
     dpi.poolSizeCount = 2;
     dpi.pPoolSizes = sizes;
+    {
+        // The fixed-point targets' host format (color_format): 32-bit floats where they blend and take
+        // 2x and 4x multisampling.
+        VkImageFormatProperties ip{};
+        const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        fixed_as_float32 = blendable(VK_FORMAT_R32G32B32A32_SFLOAT) &&
+                           vkGetPhysicalDeviceImageFormatProperties(vk->phys, VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                                                                    usage, 0, &ip) == VK_SUCCESS &&
+                           (ip.sampleCounts & (VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT)) == (VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT);
+        if (!fixed_as_float32)
+            report_unmodelled("xenos renderer", "16:16 and 16:16:16:16 fixed-point targets as half floats (steps of 1/32 near 32): the device "
+                                                "cannot blend or multisample 32-bit float targets");
+    }
     for (auto &slot : slots) {
         if (vkCreateDescriptorPool(device, &dpi, nullptr, &slot.pool) != VK_SUCCESS) return false;
         VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -730,7 +744,8 @@ void xenos_renderer::census_pass(u32 kind, VkExtent2D extent, const target *cons
     for (u32 i = 0; i < count; ++i) {
         const target *t = attachments[i];
         if (!t) continue;
-        const u64 bpp = t->depth ? (depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT ? 5 : 4) : t->img.format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4;
+        const u64 bpp = t->depth ? (depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT ? 5 : 4)
+                        : t->img.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16 : t->img.format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4;
         b += u64{extent.width} * extent.height * bpp * static_cast<u64>(t->samples);
     }
     ++passes[kind];
@@ -974,9 +989,12 @@ u32 xenos_renderer::colour_recode(const target &from, const target &to) {
 VkFormat xenos_renderer::color_format(u32 format) {
     // Xenia's ColorRenderTargetFormat numbering: 0 k_8_8_8_8, 0xE k_32_FLOAT; 2 k_2_10_10_10 (unsigned
     // normalised) as the host's 10:10:10:2; 3 k_2_10_10_10_FLOAT and 0xC (as 16:16:16:16) (7e3, which no
-    // host has), 5 k_16_16_16_16 (fixed point, -32 to 32) and 7 k_16_16_16_16_FLOAT as half floats.
+    // host has), 6 k_16_16_FLOAT and 7 k_16_16_16_16_FLOAT as half floats; 4 k_16_16 and 5
+    // k_16_16_16_16 (fixed point, -32 to 32 in 16 bits) as 32-bit floats where the device can
+    // (fixed_as_float32), else half floats. Each four components.
     return format == 0xe                             ? VK_FORMAT_R32_SFLOAT
            : format == 2                             ? PACKED10_FORMAT
+           : (format == 4 || format == 5) && fixed_as_float32 ? VK_FORMAT_R32G32B32A32_SFLOAT
            : format == 3 || format == 4 || format == 5 || format == 6 || format == 7 || format == 0xc ? VK_FORMAT_R16G16B16A16_SFLOAT
                                                        : TARGET_FORMAT;
 }
@@ -2200,7 +2218,7 @@ void xenos_renderer::write_dumps(in_flight &slot) {
 
 namespace {
 // A colour target's host bytes a pixel (its image's format); a depth target's depth aspect is 4.
-u32 host_bytes(VkFormat format) { return format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4; }
+u32 host_bytes(VkFormat format) { return format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16 : format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4; }
 }
 
 // A dump's seeds (edram_seeds): every target holding EDRAM's latest contents somewhere, read back
@@ -2526,6 +2544,7 @@ void xenos_renderer::retire(in_flight &slot) {
             // texels; or into 2:10:10:10.
             const auto *halves = static_cast<const u16 *>(r.data.mapped);
             const auto *words = static_cast<const u32 *>(r.data.mapped);
+            const auto *floats = static_cast<const float *>(r.data.mapped);
             const u32 format = (r.info >> 7) & 0x3f, number = (r.info >> 13) & 7, mode = r.info & 3;
             const float scale = std::ldexp(1.0f, static_cast<i32>(r.info << 10) >> 26);
             // Component k of pixel i, times 2^bias.
@@ -2533,12 +2552,13 @@ void xenos_renderer::retire(in_flight &slot) {
             const bool swap_rb = (r.info >> 24) & 1;
             const auto value = [&](size_t i, u32 k) -> float {
                 if (swap_rb && k != 1 && k != 3) k ^= 2;
+                if (r.float32) return floats[4 * i + k] * scale;
                 if (!r.packed10) return half_to_float(halves[4 * i + k]) * scale;
                 const u32 w = words[i];
                 return (k == 3 ? static_cast<float>(w >> 30) / 3.0f : static_cast<float>((w >> (10 * k)) & 0x3ff) / 1023.0f) * scale;
             };
             if (r.traced) {
-                if (!r.packed10) dump_wide_resolve(r, halves, scale);
+                if (!r.packed10 && !r.float32) dump_wide_resolve(r, halves, scale);
                 else {
                     std::vector<u16> as_halves(size_t{r.rect_w} * r.rect_h * 4);
                     for (size_t i = 0; i < as_halves.size() / 4; ++i)
@@ -3660,6 +3680,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
     struct pending_resolve {
         size_t command{};
         buffer readback;
+        bool float32{}; // the target's pixels four 32-bit floats
         buffer stencil; // a depth resolve's
         // The destination's bytes over the rectangle's macro tiles as the GPU encoded them (from
         // byte encoded_from of the destination): retire copies the rectangle's own into RAM.
@@ -3786,6 +3807,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             if (format == 25 || format == 31) push.flags |= 16u; // two components, 32 bits a texel
             if (format == 30) push.flags |= 32u;                 // red alone, 16 bits a texel
             if (sf == 2) push.flags |= 8u; // its pixels 10:10:10:2 words, not halves
+            if (r.float32) push.flags |= 64u; // its pixels four 32-bit floats
         }
         const VkDescriptorSet set = compute_set(resolve_set_layout, {r.readback.handle, r.stencil.handle ? r.stencil.handle : dummy_vertices.handle, memories[base].bytes.handle});
         if (!set) return false;
@@ -4004,7 +4026,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             }
             {
             pending_resolve r{n, {}};
-            const VkDeviceSize pixel_bytes = t->img.format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4;
+            const VkDeviceSize pixel_bytes = host_bytes(t->img.format);
+            r.float32 = t->img.format == VK_FORMAT_R32G32B32A32_SFLOAT;
             if (!make_buffer(VkDeviceSize{c.rect_w} * c.rect_h * pixel_bytes,
                              VK_BUFFER_USAGE_TRANSFER_DST_BIT | (c.gpu_memory ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0), r.readback))
                 return fail("xenos renderer: a resolve's readback buffer could not be made");
@@ -4121,7 +4144,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                         }
                         clears[count].clearValue.color.float32[2] = clears[count].clearValue.color.float32[3] = 0.0f;
                         report_unmodelled("xenos renderer", "a 16:16 target's clear: red bits 0-15, green 16-31 of RB_COLOR_CLEAR (inferred)");
-                    } else if (t->img.format == VK_FORMAT_R16G16B16A16_SFLOAT) {
+                    } else if (t->img.format == VK_FORMAT_R16G16B16A16_SFLOAT || t->img.format == VK_FORMAT_R32G32B32A32_SFLOAT) {
                         // 64 bits: RB_COLOR_CLEAR_LO red (bits 0-15) and green, RB_COLOR_CLEAR blue and
                         // alpha; half floats, or fixed point over -32 to 32.
                         const u64 v64 = u64{v} << 32 | c.reg(CTX::RB_COLOR_CLEAR_LO);
@@ -4619,6 +4642,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         b.encoded_from = r.encoded_from;
         b.serial = c.serial;
         b.kept = c.keep;
+        b.float32 = r.float32;
         if (const u32 sf = (c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf; !b.depth && (sf == 2 || sf == 3 || sf == 4 || sf == 5 || sf == 6 || sf == 7 || sf == 0xc)) {
             b.wide = true;
             b.packed10 = sf == 2;

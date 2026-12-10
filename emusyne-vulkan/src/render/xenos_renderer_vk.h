@@ -224,6 +224,10 @@ private:
     }
     // A colour target format's image format (the capture refused the rest).
     static VkFormat color_format(u32 format);
+    // 16:16 and 16:16:16:16 fixed-point targets (-32 to 32 in 16 bits) as 32-bit floats, which hold
+    // each of their values exactly, where the device blends and multisamples those (setup); else as
+    // half floats (reported), whose steps near 32 are 1/32.
+    static inline bool fixed_as_float32 = false;
     // edram_sync: a colour target's bits into another of the other 2:10:10:10 encoding (xenos_edram_copy.frag's code; 0 none).
     static u32 colour_recode(const target &from, const target &to);
     // XBOX360_RESOLVE_DUMP: a traced resolve's picture written to that folder (the count numbers them).
@@ -348,6 +352,7 @@ private:
         u32 extent{}; // the destination's extent from address (render_command::dest_extent)
         u32 address{}, info{}, pitch{}, rect_x{}, rect_y{}, rect_w{}, rect_h{};
         bool traced{}, is_float{};
+        bool float32{}; // a wide target's pixels four 32-bit floats, not halves
         // A depth resolve: `data` the depth aspect (the host's depth format), `stencil` a byte a
         // pixel; made into the guest's words (depth bits 8-31, 20e4 where float_depth) at retirement.
         bool depth{}, float_depth{};
