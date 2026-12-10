@@ -165,18 +165,18 @@ bool archive_restore(fatx::volume &e, const std::string &folder, const std::stri
 bool archive_delete(const std::string &folder, const std::string &manifest, std::string &error);
 
 struct identity_change {
-    std::vector<std::string> no_disc; // games with saves whose disc was not found
-    u32 games{}; // games whose saves were signed again
-    u32 files{}; // files signed again
+    std::vector<std::string> no_disc; // games with saves or title data whose disc was not found
+    u32 games{}; // games whose saves or title data were signed again
+    u32 files{}; // files signed again, of saves (UDATA) and title data (TDATA)
     std::string serial; // the new serial number
     std::string old_nvram; // where the old NVRAM file is kept
     backup_result backup;
 };
 // The disk's console (the EEPROM in its NVRAM file) given an identity of its own (XBOX::random_console_identity),
-// and the saves on E: signed for the old console signed again for the new one, as an import re-signs them. The saves
-// go to the archive first, and the old NVRAM file is kept beside the disk (X.qcow2.nvram.old). Saves of a game
-// whose disc title_key does not find cannot be checked for the console's signatures: unless missing_discs_ok,
-// nothing changes and those games are named in out.no_disc (error left empty).
+// and the files on E: signed for the old console, saves and title data, signed again for the new one, as an import
+// re-signs them. They go to the archive first, and the old NVRAM file is kept beside the disk (X.qcow2.nvram.old).
+// The files of a game whose disc title_key does not find cannot be checked for the console's signatures: unless
+// missing_discs_ok, nothing changes and those games are named in out.no_disc (error left empty).
 bool give_console_identity(fatx::volume &e, const std::string &disk_path,
                            const std::function<bool(const std::string &, xbox_saves::key16 &, std::string &)> &title_key,
                            const std::string &archive, std::time_t now, bool missing_discs_ok, identity_change &out,

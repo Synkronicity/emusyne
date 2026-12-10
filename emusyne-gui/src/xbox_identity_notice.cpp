@@ -1,6 +1,7 @@
 // An Xbox console's identity (its serial number, MAC address, HDD key and online key): Settings > Options > Xbox's
 // view of it, the Save Manager asked to give a console its own, and the notice when Insignia is chosen for a console
-// that has the identity every Emusyne Xbox once shared (the full GUI's window, or the console interface's toast).
+// that has the identity every Emusyne Xbox once shared, once each start of the machine (the full GUI's window, or the
+// console interface's toast).
 #include "emusyne_build_config.h"
 #include "application.h"
 
@@ -35,7 +36,9 @@ void imgui_emusyne_app::render_xbox_identity_settings(const std::string &disk) {
         ImGui::TextDisabled("Its console's serial number: %s", view.serial.c_str());
         return;
     }
+    ImGui::PushTextWrapPos(0.0f);
     ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "%s", xbox_identity_shared_text);
+    ImGui::PopTextWrapPos();
     if (ImGui::Button(xbox_identity_action)) offer_xbox_identity(disk);
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("In the Xbox HDD Save Manager, which signs this hard disk's saves again for the new key.");
@@ -66,8 +69,8 @@ void imgui_emusyne_app::update_insignia_notice() {
     std::fprintf(stderr, "[xbox] Insignia: this console has the shared serial number and HDD key (%s.nvram)\n",
                  n.disk.c_str());
     if (console.active)
-        console.notify("Insignia needs this Xbox to have its own serial number and HDD key. Give it them in the "
-                       "Xbox HDD Save Manager (desktop mode) with this game closed.");
+        console.notify("Insignia needs this Xbox to have its own serial number and HDD key: give it one in the Full "
+                       "GUI's Xbox HDD Save Manager (File menu), with the game closed.");
     else
         n.open = true;
 #else
@@ -86,9 +89,9 @@ void imgui_emusyne_app::render_insignia_notice() {
         ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30.0f);
         ImGui::TextUnformatted("Insignia will not let this Xbox online: it has the serial number and HDD key that "
                                "every new Emusyne Xbox had until now.");
-        ImGui::TextUnformatted("Give it its own in the Xbox HDD Save Manager, which signs its saves again for the new "
-                               "key. Close this game first (System > Close): the hard disk is changed only while no "
-                               "machine plays on it.");
+        ImGui::TextUnformatted("Give it its own in the Xbox HDD Save Manager (File menu), which signs its saves again "
+                               "for the new key. Close this game first (System > Close): the hard disk is changed only "
+                               "while no machine plays on it.");
         ImGui::PopTextWrapPos();
         ImGui::Spacing();
         if (ImGui::Button("Open the Save Manager")) {

@@ -541,18 +541,24 @@ bool give_console_identity([[maybe_unused]] fatx::volume &e, [[maybe_unused]] co
     std::vector<SIGNED_SET> sets;
     std::map<std::string, std::vector<u8>> held;
     for (const xbox_saves::title_info &title : titles) {
-        if (title.saves.empty()) continue;
+        // A game's saves (UDATA) and the data it keeps for itself (TDATA) are both signed by the game.
+        if (title.saves.empty() && !title.title_data) continue;
         xbox_saves::signing_keys found;
         found.console = true;
         found.hdd_key = old_keys.hdd_key;
         std::string disc;
         found.title = old_keys.title_key(title.id, found.title_key, disc);
         if (!found.title) {
-            out.no_disc.push_back(title.name.empty() ? title.id : title.name);
+            // Microsoft's own applications (title IDs FFFExxxx, the dashboard's among them) come on no game disc.
+            const bool system_title = title.id.size() == 8 && (title.id.compare(0, 4, "fffe") == 0 ||
+                                                               title.id.compare(0, 4, "FFFE") == 0);
+            if (!title.saves.empty() || !system_title) out.no_disc.push_back(title.name.empty() ? title.id : title.name);
             continue;
         }
         xbox_saves::gather_request request;
         request.title_id = title.id;
+        request.saves = !title.saves.empty();
+        request.title_data = title.title_data;
         xbox_saves::save_set set, signed_files;
         if (!xbox_saves::gather(e, request, set,
                                 [&](const xbox_saves::set_entry &entry, std::span<const u8> bytes) {

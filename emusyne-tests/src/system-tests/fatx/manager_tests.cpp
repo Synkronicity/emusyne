@@ -565,8 +565,9 @@ void new_identities(const fs::path &work) {
           "identity: an old machine's is shared");
 }
 
-// A machine with the shared identity given its own: its saves signed for the old console are signed again for the
-// new one; a game whose disc is not found stops it, unless told to go on, and its saves stay as they were.
+// A machine with the shared identity given its own: its saves and title data signed for the old console are signed
+// again for the new one; a game whose disc is not found stops it, unless told to go on, and its saves stay as they
+// were. The dashboard's title data (FFFE0000), which no disc carries, does not stop it.
 void gives_identity(const fs::path &work) {
     const fs::path folder = fresh(work, "give");
     const fs::path disk = folder / "Xbox.qcow2";
@@ -581,6 +582,21 @@ void gives_identity(const fs::path &work) {
     std::vector<u8> game = noise(6144, 31);
     const std::vector<u8> other = noise(6144, 32);
     const xbox_saves::file_signature layout{xbox_saves::SK_console, 6124, 0, 6124};
+    // Title data signed as Conker's TDATA preferences.bin: over 0-12 at 12, and over 0-1004 at 1004.
+    const std::string preferences = "TDATA/4e4e0001/preferences.bin";
+    std::vector<u8> prefs = noise(1024, 33);
+    const std::array<xbox_saves::file_signature, 2> prefs_layout{
+        xbox_saves::file_signature{xbox_saves::SK_console, 12, 0, 12},
+        xbox_saves::file_signature{xbox_saves::SK_console, 1004, 0, 1004}};
+    const std::vector<u8> dashboard_data = noise(512, 34);
+    const auto prefs_signed_for = [&](fatx::volume &e, const xbox_saves::key16 &key) {
+        std::vector<u8> bytes;
+        if (!e.read(preferences, bytes)) return false;
+        const auto found = xbox_saves::find_signatures(bytes, title_key(), &key);
+        return std::count_if(found.begin(), found.end(), [](const xbox_saves::file_signature &f) {
+                   return f.kind == xbox_saves::SK_console && (f.at == 12 || f.at == 1004);
+               }) == 2;
+    };
     xbox_save_files::disk_holder holder = xbox_save_files::DH_none;
     {
         const auto opened = xbox_save_files::open_unheld_disk(text_of(disk), {}, true, holder, error);
@@ -594,7 +610,12 @@ void gives_identity(const fs::path &work) {
                   e.write_file(other_save + "/SaveMeta.xbx", utf16("Name=Slot\r\n"), t) &&
                   e.write_file(other_save + "/other.sav", other, t),
               "give: the saves written");
-        check(signed_for(e, old_key), "give: signed for the shared console");
+        check(xbox_saves::sign_again(prefs, prefs_layout, title_key(), old_key) &&
+                  e.make_directories("TDATA/4e4e0001", t) && e.write_file(preferences, prefs, t) &&
+                  e.make_directories("TDATA/fffe0000", t) &&
+                  e.write_file("TDATA/fffe0000/music.db", dashboard_data, t),
+              "give: the title data written");
+        check(signed_for(e, old_key) && prefs_signed_for(e, old_key), "give: signed for the shared console");
         check(xbox_save_files::close_disk(*opened, nullptr, error), "give: flushed: " + error);
     }
     const std::string archive = text_of(folder / "archive");
@@ -608,7 +629,8 @@ void gives_identity(const fs::path &work) {
               "give: stops for the game with no disc: " + error);
         xbox_save_files::console_eeprom still;
         check(xbox_save_files::read_eeprom(nvram, still, error) && still.bytes == old_eeprom &&
-                  signed_for(opened->e, old_key) && !fs::exists(nvram + ".old"),
+                  signed_for(opened->e, old_key) && prefs_signed_for(opened->e, old_key) &&
+                  !fs::exists(nvram + ".old"),
               "give: nothing changed");
         check(xbox_save_files::give_console_identity(opened->e, text_of(disk), the_disc(), archive, 1796000000, true,
                                                      change, error),
@@ -624,17 +646,21 @@ void gives_identity(const fs::path &work) {
     check(change.old_nvram == nvram + ".old" && xbox_save_files::read_eeprom(change.old_nvram, kept, error) &&
               kept.bytes == old_eeprom,
           "give: the old NVRAM file kept: " + error);
-    check(change.games == 1 && change.files == 1 && change.no_disc == std::vector<std::string>{"Other Game"} &&
-              change.backup.versions >= 2,
-          "give: one game's file signed again, both backed up");
+    check(change.games == 1 && change.files == 2 && change.no_disc == std::vector<std::string>{"Other Game"} &&
+              change.backup.versions >= 4,
+          "give: one game's save and title data signed again, all backed up (" + std::to_string(change.files) +
+              " files, " + std::to_string(change.backup.versions) + " versions)");
     const xbox_saves::key16 new_key = xbox_saves::console_key(new_hdd_key, now.bytes);
     const auto opened = xbox_save_files::open_unheld_disk(text_of(disk), {}, false, holder, error);
-    std::vector<u8> other_now;
+    std::vector<u8> other_now, dashboard_now;
     std::vector<xbox_saves::title_info> titles;
     check(opened && signed_for(opened->e, new_key) && !signed_for(opened->e, old_key) &&
               opened->e.read(other_save + "/other.sav", other_now) && other_now == other &&
-              xbox_saves::list_titles(opened->e, titles, error) && titles.size() == 2 && opened->e.check().clean(),
+              xbox_saves::list_titles(opened->e, titles, error) && titles.size() == 3 && opened->e.check().clean(),
           "give: the save verifies under the new key, the other game's is as it was: " + error);
+    check(opened && prefs_signed_for(opened->e, new_key) && !prefs_signed_for(opened->e, old_key) &&
+              opened->e.read("TDATA/fffe0000/music.db", dashboard_now) && dashboard_now == dashboard_data,
+          "give: the title data verifies under the new key, the dashboard's is as it was");
     std::vector<xbox_save_files::archived_version> versions;
     check(xbox_save_files::archive_list(archive, versions, error) && versions.size() >= 2,
           "give: the archive holds the saves as they were: " + error);

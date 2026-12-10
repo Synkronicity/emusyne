@@ -730,19 +730,20 @@ void xbox_saves_page::give_identity(imgui_emusyne_app &app, bool missing_discs_o
         } else if (flushed) {
             std::string text = "This Xbox has its own serial number now, " + change.serial + ", and its own HDD key.";
             if (change.files)
-                text += " " + std::to_string(change.files) + (change.files == 1 ? " file" : " files") + " of " +
-                        std::to_string(change.games) + (change.games == 1 ? " game's" : " games'") +
-                        " saves were signed again for the new key.";
+                text += " " + std::to_string(change.files) + (change.files == 1 ? " file" : " files") +
+                        " of saves and title data of " + std::to_string(change.games) +
+                        (change.games == 1 ? " game" : " games") + " were signed again for the new key.";
             else
-                text += " None of its saves were signed for the old key.";
+                text += " None of its saves or title data were signed for the old key.";
             if (!change.no_disc.empty()) {
                 std::string list;
                 for (size_t n = 0; n < change.no_disc.size() && n < 4; ++n) list += (n ? ", " : "") + change.no_disc[n];
                 if (change.no_disc.size() > 4) list += " and " + std::to_string(change.no_disc.size() - 4) + " more";
-                text += " The saves of " + list + " were left as they were (no disc found): if a game calls them "
-                        "damaged, that is why.";
+                text += " The saves and title data of " + list + " were left as they were (no disc found): if a "
+                        "game calls them damaged, that is why.";
             }
-            if (change.backup.versions) text += " The saves were backed up to " + archive_folder(app) + " first.";
+            if (change.backup.versions)
+                text += " The saves and title data were backed up to " + archive_folder(app) + " first.";
             text += " The old EEPROM is kept in " + change.old_nvram + ". Insignia's Setup Assistant can register "
                     "this Xbox now.";
             say(text, false);
@@ -1132,11 +1133,12 @@ void imgui_emusyne_app::render_xbox_saves_page(xbox_saves_page &page) {
         ImGui::PushTextWrapPos(ImGui::GetFontSize() * 32.0f);
         ImGui::TextUnformatted(xbox_identity_change_text);
         ImGui::Spacing();
-        ImGui::TextDisabled("Every save is backed up to the save archive first (%s), and the old EEPROM is kept as "
-                            "%s.nvram.old.", page.archive_folder(*this).c_str(), file_name(page.disk).c_str());
+        ImGui::TextDisabled("Every save and the games' title data are backed up to the save archive first (%s), and "
+                            "the old EEPROM is kept as %s.nvram.old.", page.archive_folder(*this).c_str(),
+                            file_name(page.disk).c_str());
         ImGui::PopTextWrapPos();
         bool asked = false;
-        if (ImGui::Button("Give it its own")) {
+        if (ImGui::Button("Give it its own identity")) {
             page.give_identity(*this, false);
             asked = !page.identity_no_disc.empty();
             ImGui::CloseCurrentPopup();
@@ -1149,7 +1151,7 @@ void imgui_emusyne_app::render_xbox_saves_page(xbox_saves_page &page) {
     if (ImGui::BeginPopupModal("Some games' discs were not found", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::PushTextWrapPos(ImGui::GetFontSize() * 32.0f);
         ImGui::TextUnformatted("No disc of these games was found among your Xbox games, so Emusyne cannot tell "
-                               "whether their saves are signed for this console:");
+                               "whether their saves and title data are signed for this console:");
         for (size_t n = 0; n < page.identity_no_disc.size() && n < 10; ++n)
             ImGui::BulletText("%s", page.identity_no_disc[n].c_str());
         if (page.identity_no_disc.size() > 10) ImGui::TextDisabled("and %zu more", page.identity_no_disc.size() - 10);

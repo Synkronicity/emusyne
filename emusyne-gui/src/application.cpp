@@ -16261,7 +16261,7 @@ void imgui_emusyne_app::render_xbox_disk_settings()
     if (own_disk)
         ImGui::TextDisabled(std::filesystem::exists(own, exists_error) ? "Emusyne's own hard disk."
                                                                         : "Emusyne's own hard disk, made when a game first starts.");
-    else if (!settings.xbox_disk_made_here(current))
+    else if (settings.xbox_disk_from_xemu(current))
         ImGui::TextDisabled("Another emulator's hard disk (xemu's), played in place.");
 #if EMUSYNE_HAS_CORE(xbox)
     render_xbox_identity_settings(current);
@@ -16449,6 +16449,7 @@ void imgui_emusyne_app::answer_xbox_disk_choice(xbox_disk_answer answer)
             "okcancel", "warning", 0))
         return;
     std::fprintf(stderr, "[xbox] playing on xemu's hard disk in place: %s\n", source.c_str());
+    settings.note_xbox_disk_from_xemu(source);
     choice.open = false;
     xbox_disk_override = source;
     if (choice.change) {

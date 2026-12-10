@@ -233,11 +233,11 @@ struct imgui_emusyne_app {
     void answer_steel_battalion_notice(steel_battalion_answer answer);
     [[nodiscard]] bool steel_battalion_notice_panel_open() const;
     // Insignia (Xbox Live) chosen for an Xbox whose console has the identity every Emusyne Xbox once shared, which
-    // Insignia refuses: the way to give it its own, once a machine (xbox_identity_notice.cpp).
+    // Insignia refuses: the way to give it its own, shown once each start of the machine (xbox_identity_notice.cpp).
     struct insignia_notice_state {
         bool open{};
-        const void *for_machine{}; // the machine last looked at: a new one is checked again
-        bool checked{};
+        const void *for_machine{}; // the machine last looked at: each start is a new one, checked again
+        bool checked{}; // this start was checked (a notice or not)
         std::string disk;
     } insignia_notice;
     void update_insignia_notice();

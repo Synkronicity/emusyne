@@ -242,6 +242,9 @@ public:
     // Whether the Xbox hard disk at path is one Emusyne made (Make a new hard disk), and noting one.
     bool xbox_disk_made_here(const std::string &path) const;
     void note_xbox_disk_made(const std::string &path);
+    // Whether it was chosen as xemu's (Use an xemu hard disk), and noting one.
+    bool xbox_disk_from_xemu(const std::string &path) const;
+    void note_xbox_disk_from_xemu(const std::string &path);
 
     // Global UI state
     bool get_fullscreen() const;
@@ -501,4 +504,6 @@ public:
 
 private:
     static std::string section_for(jsm::systems sys);
+    bool disk_listed(const char *section, const std::string &path) const;
+    void note_disk(const char *section_name, const std::string &path);
 };
