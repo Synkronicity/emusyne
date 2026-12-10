@@ -412,6 +412,19 @@ template<u32 SIZE, bool REV, form F, bool SF> PPC_CI_CC void h_store(CI_ARGS) {
     CI_NEXT;
 }
 
+// dcbz (dcbz128 with bit 21): 32 (128) zero bytes at the address aligned down to them, as the
+// interpreter's (op_dcbz), a doubleword at a time through the window. The block lies in one page, so
+// only the first store can fault, before any byte is written: a slow access leaves for the
+// interpreter at the instruction (it is not io_capable, so never demoted). The hypervisor's page
+// zeroing loop (dcbzl at 0x3D0, real mode, so the CI's) was 57% of the exits to the interpreter on
+// Dishonored's boat ride.
+template<u32 BYTES, form F, bool SF> PPC_CI_CC void h_dcbz(CI_ARGS) {
+    const u64 ea = effective<F>(cpu, c) & ~static_cast<u64>(BYTES - 1);
+    u8 *const at = rs->window + window_offset<SF>(cpu, rs, ea);
+    for (u32 i = 0; i < BYTES; i += 8) fault_map::store<8>(cpu, c, at + i, 0);
+    CI_NEXT;
+}
+
 // A device's access in the chain (an instruction seen to take the slow path): the machine's own
 // path, called. Where the translation faults, or the access stopped the machine, the chain leaves
 // at the instruction (the extension cell: its address, and the instructions from it on, refunded),
@@ -973,6 +986,14 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keye
     }
     if (id == op_id::sync || id == op_id::eieio) {
         c.fn = &h_sync;
+        return true;
+    }
+    if (id == op_id::dcbz && fault_map::available) {
+        const bool zero = f_ra(op) == 0, line = (op >> 21) & 1;
+        r3(0, f_ra(op), f_rb(op));
+        c.p.r.imm = 0;
+        c.fn = line ? (zero ? (sf ? &h_dcbz<128, F_X0, true> : &h_dcbz<128, F_X0, false>) : (sf ? &h_dcbz<128, F_X, true> : &h_dcbz<128, F_X, false>))
+                    : (zero ? (sf ? &h_dcbz<32, F_X0, true> : &h_dcbz<32, F_X0, false>) : (sf ? &h_dcbz<32, F_X, true> : &h_dcbz<32, F_X, false>));
         return true;
     }
     if (id == op_id::mfspr || id == op_id::mtspr) {
