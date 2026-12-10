@@ -3834,6 +3834,9 @@ void NVxx_renderer::teardown() {
     for (auto &[type, pool] : target_pools)
         if (pool) vmaDestroyPool(allocator, pool);
     target_pools.clear();
+    for (auto &[type, pool] : texture_pools)
+        if (pool) vmaDestroyPool(allocator, pool);
+    texture_pools.clear();
     if (allocator) vmaDestroyAllocator(allocator);
     *this = {};
 }

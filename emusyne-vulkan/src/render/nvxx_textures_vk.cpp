@@ -19,6 +19,23 @@
 #include "render/vk_context.h"
 #include "vma/vk_mem_alloc.h"
 
+// Small textures' images come out of shared blocks. Without them a driver may give each image a device memory of its
+// own (VMA does once a heap is full), and Vulkan promises a process only 4096 of those (maxMemoryAllocationCount).
+VmaPool NVxx_renderer::texture_pool(const VkImageCreateInfo &image) {
+    VmaAllocationCreateInfo want{};
+    want.usage = VMA_MEMORY_USAGE_AUTO;
+    u32 type = 0;
+    if (vmaFindMemoryTypeIndexForImageInfo(allocator, &image, &want, &type) != VK_SUCCESS) return VK_NULL_HANDLE;
+    if (const auto it = texture_pools.find(type); it != texture_pools.end()) return it->second;
+    VmaPoolCreateInfo info{};
+    info.memoryTypeIndex = type;
+    info.blockSize = pooled_texture_block;
+    VmaPool pool{};
+    if (vmaCreatePool(allocator, &info, &pool) != VK_SUCCESS) pool = VK_NULL_HANDLE;
+    texture_pools[type] = pool;
+    return pool;
+}
+
 NVxx_renderer::gpu_texture NVxx_renderer::make_texture_image(u32 width, u32 height, u32 layers, u32 levels, u32 depth,
                                                              VkFormat format) {
     for (auto it = spare_images.rbegin(); it != spare_images.rend(); ++it)
@@ -45,9 +62,22 @@ NVxx_renderer::gpu_texture NVxx_renderer::make_texture_image(u32 width, u32 heig
     const bool rgba = format == VK_FORMAT_R8G8B8A8_UNORM, words = format == VK_FORMAT_R16_UNORM;
     if (rgba || words) image.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     VmaAllocation ia{};
-    if (vmaCreateImage(allocator, &image, &allocation, &texture.image, &ia,
-                       nullptr) != VK_SUCCESS)
-        return {};
+    const VkDeviceSize bytes = static_cast<VkDeviceSize>(width) * height * std::max(layers, 1u) * (levels > 1 ? 2 : 1) *
+                               (format == VK_FORMAT_R16_UNORM ? 2 : 4);
+    const auto create = [&] {
+        if (VmaPool pool = !volume && bytes <= pooled_texture_most ? texture_pool(image) : VK_NULL_HANDLE) {
+            VmaAllocationCreateInfo in_pool = allocation;
+            in_pool.pool = pool;
+            if (vmaCreateImage(allocator, &image, &in_pool, &texture.image, &ia, nullptr) == VK_SUCCESS) return VK_SUCCESS;
+        }
+        return vmaCreateImage(allocator, &image, &allocation, &texture.image, &ia, nullptr);
+    };
+    VkResult made = create();
+    if (made != VK_SUCCESS && !spare_images.empty()) { // the spares' memory back, then once more
+        destroy_spare_images();
+        made = create();
+    }
+    if (made != VK_SUCCESS) return {};
     texture.allocation = ia;
     texture.width = width;
     texture.height = height;
