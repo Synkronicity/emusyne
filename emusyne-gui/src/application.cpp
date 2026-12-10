@@ -17609,7 +17609,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         if (!has_live_keyboard) g_keyboard_captured = false;
 
         // Online, a menu, popup or notice opens over the running game: the game sees the host's input released.
-        // The log says as it changes, so a tester's log shows when menus stopped pausing the game.
+        // The log says as it changes, so a bug report's log shows when menus stopped pausing the game.
         const bool is_online = online();
         if (static bool was_online = false; is_online != was_online) {
             was_online = is_online;
