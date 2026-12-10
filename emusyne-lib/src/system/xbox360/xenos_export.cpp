@@ -489,7 +489,11 @@ struct machine {
         for (const auto &st : r.vs->steps) {
             if (!U::runs(st, r.met)) continue;
             if (st.what == U::step::kind::save_predicate) {
-                saved[st.save & 7] = p0;
+                // Where the jumps over it were taken (or none reaches it), its range's neutral value.
+                bool off = st.never;
+                for (u32 k = 0; k < 8; ++k)
+                    if (((st.saved >> k) & 1) && saved[k] != (((st.saved_want >> k) & 1) ? 1.0f : 0.0f)) off = true;
+                saved[st.save & 7] = off ? static_cast<float>(st.neutral) : p0;
                 continue;
             }
             bool skipped = false;

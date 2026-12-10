@@ -163,7 +163,7 @@ bool vertex_format_known(u32 f) {
 // Whether every vertex fetch's index is the vertex's own: r0.x as the vertex shader starts
 // (xenos_shader_spirv.cpp), nothing written to it before the fetch, and no fetch in a loop (a later
 // iteration's may follow a write). Then a draw's fetches reach only its index range of each buffer.
-bool fetches_by_vertex_index(const UCODE::program &p, u32 met) {
+bool fetches_by_vertex_index(const UCODE::program &p, u64 met) {
     bool intact = true;
     u32 depth = 0;
     for (const auto &st : p.steps) {
@@ -221,7 +221,7 @@ bool index_range(const render_command &out, u32 &lo, u32 &hi) {
 // The vertex buffers a shader's fetches read: where every fetch is by the vertex's own index, only
 // the words the draw's index range reaches (from the least index's fetch to the greatest's, four
 // words past each fetch's offset), the rest left out (vertex_skip); else the whole buffer.
-bool copy_vertices(const shader &s, u32 met, const u8 *ram, u64 ram_size, render_command &out, char *why, size_t why_size) {
+bool copy_vertices(const shader &s, u64 met, const u8 *ram, u64 ram_size, render_command &out, char *why, size_t why_size) {
     u32 lo = 0, hi = 0;
     const bool ranged = fetches_by_vertex_index(s.program, met) && index_range(out, lo, hi);
     std::array<u64, 96> first, end;
@@ -264,7 +264,7 @@ bool copy_vertices(const shader &s, u32 met, const u8 *ram, u64 ram_size, render
 // scissor alone had made BioShock Infinite's 128x128 targets 8192 rows tall, over every EDRAM tile.
 // (Xenia estimates the same extent by running the vertex shader on the CPU.) False where it cannot
 // say: the scissor bounds the draw then.
-bool screen_extent(const shader &s, u32 met, const render_command &out, u32 &x1, u32 &y1) {
+bool screen_extent(const shader &s, u64 met, const render_command &out, u32 &x1, u32 &y1) {
     const u32 vte = out.reg(CTX::PA_CL_VTE_CNTL), br = out.reg(CTX::PA_SC_WINDOW_SCISSOR_BR);
     if ((vte & 0x3f) || !(vte & 0x100) || ((br >> 16) & 0x7fff) < 8192) return false;
     const u32 prim = out.initiator & 0x3f;
@@ -356,7 +356,7 @@ bool screen_extent(const shader &s, u32 met, const render_command &out, u32 &x1,
 }
 
 // The textures a shader's fetches read: 2D, 8, 8:8:8:8, DXT or 32-bit float, unsigned and normalised so far.
-bool copy_textures(const shader &s, u32 met, const u8 *ram, u64 ram_size, render_command &out, char *why, size_t why_size) {
+bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render_command &out, char *why, size_t why_size) {
     for (const auto &st : s.program.steps) {
         if (st.what != UCODE::step::kind::texture_fetch || !UCODE::runs(st, met)) continue;
         const u32 slot = st.tfetch.slot;
@@ -626,8 +626,18 @@ bool target_known(const render_command &c, char *why, size_t why_size) {
         const u32 f = (info >> 16) & 0xf;
         // 0xC (k_2_10_10_10_FLOAT_AS_16_16_16_16): 2:10:10:10 float as its base format, 32 bits a
         // pixel in EDRAM (Xenia's notes: not among the 64-bit formats).
-        if (f != 0 && f != 2 && f != 3 && f != 5 && f != 7 && f != 0xc && f != 0xe)
-            return fail(why, why_size, "a render target format other than 8:8:8:8, 2:10:10:10 (unorm or float), 16:16:16:16 (fixed or float) and 32-bit float", info);
+        if (f != 0 && f != 1 && f != 2 && f != 3 && f != 4 && f != 5 && f != 6 && f != 7 && f != 0xc && f != 0xe)
+            return fail(why, why_size, "a render target format other than 8:8:8:8 (or gamma), 2:10:10:10 (unorm or float), 16:16 and 16:16:16:16 (fixed or float) and 32-bit float", info);
+        // 4 (k_16_16, fixed point -32 to 32) and 6 (k_16_16_FLOAT): 32 bits a pixel in EDRAM, held as
+        // the 16:16:16:16 targets are (half floats, four of them), blue and alpha unused.
+        if (f == 4 || f == 6)
+            report_unmodelled("xenos draw", "a 16:16 target: held as four half floats (its EDRAM bits not the guest's where another "
+                                            "format reads them)", info);
+        // 1 (k_8_8_8_8_GAMMA): 8:8:8:8 in EDRAM, the pixel shader's red, green and blue gamma-encoded
+        // as they are written (Xenos's piecewise-linear curve, xenos.frag's xenos_linear_to_gamma).
+        if (f == 1)
+            report_unmodelled("xenos draw", "an 8:8:8:8 gamma target: its colour gamma-encoded on the way in and blended so, "
+                                            "where the chip may blend in linear (no source)", info);
         // 2 (k_2_10_10_10): unsigned normalised, 10 bits red, green and blue and 2 alpha, 32 bits a
         // pixel in EDRAM.
         if (f == 2)
@@ -858,9 +868,19 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // A target the renderer keeps as half floats (16:16:16:16, fixed point or float; 2:10:10:10
         // float): into 16:16:16:16 (26), unsigned or signed normalised, 16:16:16:16 float (32), or
         // 2:10:10:10 (7) unsigned normalised, each value times 2^(the exponent bias, bits 16-21,
-        // signed) first: the renderer converts them at retirement.
-        const bool wide_source = source_format == 2 || source_format == 3 || source_format == 5 || source_format == 7 || source_format == 0xc;
-        if (wide_source) {
+        // signed) first: the renderer converts them at retirement. A 16:16 target (fixed point or
+        // float) into 16:16 (25), normalised, or 16:16 float (31).
+        const bool wide_source = source_format == 2 || source_format == 3 || source_format == 4 || source_format == 5 ||
+                                 source_format == 6 || source_format == 7 || source_format == 0xc;
+        const bool two_source = source_format == 4 || source_format == 6;
+        if (two_source) {
+            if (!((dest_format == 25 && number <= 1) || (dest_format == 31 && number == 7)))
+                return fail(why, why_size, "a 16:16 target resolved into a format other than 16:16 (normalised) or its float", info);
+            if ((info >> 24) & 1) return fail(why, why_size, "a 16:16 resolve swapping red and blue", info);
+            if (command == 0 && !(source_format == 6 && dest_format == 31 && !((info >> 16) & 0x3f)))
+                return fail(why, why_size, "a raw resolve of a 16:16 target into another format", info);
+            report_unmodelled("xenos draw", "a 16:16 target's resolve: from the renderer's half floats, converted on the GPU or CPU", info);
+        } else if (wide_source) {
             if (!((dest_format == 26 && number <= 1) || (dest_format == 32 && number == 7) || (dest_format == 7 && number == 0)))
                 return fail(why, why_size, "a 16:16:16:16 or 2:10:10:10 float target resolved into a format other than 16:16:16:16 "
                                            "(normalised) or its float, or 2:10:10:10 unsigned", info);
@@ -870,7 +890,14 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
             report_unmodelled("xenos draw", "a 16:16:16:16 or 2:10:10:10 float target's resolve: from the renderer's half floats, converted on the CPU", info);
         }
         const bool float_target = source_format == 0xe;
-        if (!depth_source && !wide_source && dest_format != (float_target ? 36u : 6u))
+        // A 32-bit float target into 16-bit float (k_16_FLOAT, 30): each value rounded to a half, two
+        // bytes a texel (the renderer converts them).
+        const bool half_dest = float_target && dest_format == 30;
+        if (half_dest) {
+            if (command == 0) return fail(why, why_size, "a raw resolve of a 32-bit float target into 16-bit float", info);
+            report_unmodelled("xenos draw", "a 32-bit float target resolved into 16-bit float: rounded to nearest even", info);
+        }
+        if (!depth_source && !wide_source && !half_dest && dest_format != (float_target ? 36u : 6u))
             return fail(why, why_size, float_target ? "a 32-bit float target resolved into a format other than 32-bit float"
                                                     : "a resolve's format other than 8:8:8:8", info);
         if (float_target && ((info >> 24) & 1)) return fail(why, why_size, "a 32-bit float resolve swapping red and blue", info);
@@ -908,7 +935,7 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // base down by whole bands for each tile: the 17559 kernel resolves a 1280x720 front
         // buffer as three 240-row tiles at bases 224 and 480 rows on, the last at 1fc9d000 with
         // 720 rows from there running past 512 MB. Past the pitch, to its last macro tile.
-        const u32 dest_log2 = wide_source && dest_format != 7 ? 3 : 2;
+        const u32 dest_log2 = half_dest ? 1 : wide_source && dest_format != 7 && dest_format != 25 && dest_format != 31 ? 3 : 2;
         u32 dest_bytes = tiled_bytes_2d(pitch, std::min(height, out.rect_y + out.rect_h), dest_log2);
         if (out.rect_x + out.rect_w > aligned_pitch) {
             report_unmodelled("xenos draw", "a resolve rectangle past its destination's pitch: its texels where the tiled layout puts them, "
@@ -963,7 +990,7 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // the resolve swaps them, by the view the renderer binds) or a 32-bit float one's. Not a
         // depth resolve's: a draw reading it waits for it in RAM.
         // Nor a 64-bit target's (converted on the CPU).
-        out.keep_picture = !depth_source && !wide_source;
+        out.keep_picture = !depth_source && !wide_source && !half_dest;
     }
     out.what = render_command::kind::resolve;
     recorded = true;
@@ -1055,6 +1082,16 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
             if ((c[0] & 3) == 2 && std::find(one_textures.begin(), one_textures.end(), c[1] & ~0xfffu) != one_textures.end())
                 c[3] = (c[3] & ~(0xfffu << 1)) | (0xb6du << 1);
         }
+    // The "as 16:16:16:16" formats (Xenia's TextureFormat 0x32-0x35: 8:8:8:8, DXT1, DXT2/3, DXT4/5
+    // laid out as those, filtered at 16 bits a component): taken as their base formats, filtered
+    // at 8 bits. (2:10:10:10's, 0x36, the decoders take as it is.)
+    for (u32 slot = 0; slot < 32; ++slot) {
+        u32 *c = &out.fetch[6 * slot];
+        const u32 f = c[1] & 0x3fu;
+        if ((c[0] & 3) != 2 || f < 0x32 || f > 0x35) continue;
+        report_unmodelled("xenos draw", "an \"as 16:16:16:16\" texture format: read as its base format, filtered at 8 bits a component", f);
+        c[1] = (c[1] & ~0x3fu) | (f == 0x32 ? TF_8_8_8_8 : TF_DXT1 + (f - 0x33));
+    }
     std::copy_n(file + UCODE::LOOP_BASE, UCODE::LOOP_COUNT, out.loops.begin());
     out.vertices.fill(-1);
     out.textures.fill(-1);
@@ -1085,6 +1122,13 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
         out.ps = ps;
         out.vs_met = UCODE::guards_met(vs->program, std::span<const u32, UCODE::BOOL_COUNT>(file + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
         out.ps_met = UCODE::guards_met(ps->program, std::span<const u32, UCODE::BOOL_COUNT>(file + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
+        // The shaders' own texture filters (UCODE::program::slot_filters) in place of their fetch
+        // constants' (the pixel shader's where both fetch a slot).
+        for (u32 slot = 0; slot < 32; ++slot) {
+            const u16 f = ps->program.slot_filters[slot] ? ps->program.slot_filters[slot] : vs->program.slot_filters[slot];
+            u32 *c = &out.fetch[6 * slot];
+            if (f && (c[0] & 3) == 2) c[3] = UCODE::with_fetch_filters(c[3], f);
+        }
         // A render target counts only where the pixel shader writes its colour (Xenia's
         // GetNormalizedColorMask): Direct3D leaves RB_COLOR_MASK at 0xFFFF with one target bound.
         // The command keeps the normalised mask in RB_COLOR_MASK's place.

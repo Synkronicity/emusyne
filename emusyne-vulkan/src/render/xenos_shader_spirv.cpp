@@ -275,7 +275,7 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
         u32 met = 0;
         if (st.guard >= 0) {
             u32 &held = guard_values[st.guard];
-            if (!held) held = call_typed(type_float, guard, {uint_constant(static_cast<u32>(st.guard) + (pixel ? 32u : 0u))});
+            if (!held) held = call_typed(type_float, guard, {uint_constant(static_cast<u32>(st.guard) + (pixel ? 64u : 0u))});
             met = held;
         }
         // The new value kept only where each saved predicate it asks for is that value (the jumps on
@@ -299,7 +299,11 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
         };
         switch (st.what) {
             case UCODE::step::kind::export_end: break;
-            case UCODE::step::kind::save_predicate: saved_p0[st.save & 7] = p0; break;
+            case UCODE::step::kind::save_predicate: {
+                // Inside other jumps' ranges: p0 where their steps run, else its range's neutral value.
+                const u32 neutral = st.neutral ? one_float : zero_float;
+                saved_p0[st.save & 7] = st.never ? neutral : st.saved ? saved_picks(p0, neutral, true) : p0;
+            } break;
             case UCODE::step::kind::loop_start: {
                 // What the body writes, up to its loop_end (nested loops' bodies too).
                 u64 regs = 0;

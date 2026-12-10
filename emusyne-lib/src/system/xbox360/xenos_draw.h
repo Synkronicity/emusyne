@@ -66,7 +66,7 @@ struct render_command {
     std::vector<u32> context, alu;
     std::array<u32, FETCH_COUNT> fetch{};
     // Which of each shader's guards the boolean constants meet at the command (UCODE::guards_met).
-    u32 vs_met{}, ps_met{};
+    u64 vs_met{}, ps_met{};
     // The loop constants (UCODE::LOOP_BASE), which both shaders' loops read.
     std::array<u32, 32> loops{};
     [[nodiscard]] u32 reg(u32 index) const { return context[index - CONTEXT_BASE]; }

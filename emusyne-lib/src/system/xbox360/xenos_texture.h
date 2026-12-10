@@ -13,17 +13,21 @@ namespace XBOX360::XENOS {
 
 // Texture formats (Xenia's TextureFormat numbering).
 constexpr u32 TF_8 = 2, TF_8_8_8_8 = 6, TF_8_8 = 10, TF_2_10_10_10 = 7, TF_DXT1 = 0x12, TF_DXT2_3 = 0x13, TF_DXT4_5 = 0x14, TF_24_8 = 22, TF_24_8_FLOAT = 23,
-              TF_16_16 = 25, TF_16_16_16_16 = 26, TF_16_16_EXPAND = 28, TF_16_16_16_16_EXPAND = 29, TF_16_16_FLOAT = 31, TF_16_16_16_16_FLOAT = 32, TF_32_FLOAT = 36, TF_32_32_FLOAT = 37, TF_32_32_32_32_FLOAT = 38,
-              TF_DXN = 0x31, TF_2_10_10_10_AS_16_16_16_16 = 0x36, TF_DXT3A = 0x3a, TF_DXT5A = 0x3b;
+              TF_16_16 = 25, TF_16_16_16_16 = 26, TF_16_EXPAND = 27, TF_16_16_EXPAND = 28, TF_16_16_16_16_EXPAND = 29, TF_16_FLOAT = 30, TF_16_16_FLOAT = 31, TF_16_16_16_16_FLOAT = 32, TF_32_FLOAT = 36, TF_32_32_FLOAT = 37, TF_32_32_32_32_FLOAT = 38,
+              TF_DXN = 0x31, TF_2_10_10_10_AS_16_16_16_16 = 0x36, TF_DXT3A = 0x3a, TF_DXT5A = 0x3b, TF_CTX1 = 0x3c;
 
 // The float formats uploaded as their own bits (each 32-bit word after the constant's swap) in the
 // host's format of the same layout: 16:16 and 16:16:16:16 halves, 32:32 and 32:32:32:32 floats.
 // The _EXPAND formats' texels are halves too (the texture unit widens them to 32-bit floats; Xenia
 // gives them the half-float host formats): as 16:16 and 16:16:16:16 float.
-[[nodiscard]] constexpr bool texture_half_expand(u32 format) { return format == TF_16_16_EXPAND || format == TF_16_16_16_16_EXPAND; }
+[[nodiscard]] constexpr bool texture_half_expand(u32 format) {
+    return format == TF_16_EXPAND || format == TF_16_16_EXPAND || format == TF_16_16_16_16_EXPAND;
+}
+// One half a texel (16-bit float and 16 _EXPAND): widened to one 32-bit float on the host.
+[[nodiscard]] constexpr bool texture_half_single(u32 format) { return format == TF_16_FLOAT || format == TF_16_EXPAND; }
 [[nodiscard]] constexpr bool texture_float_vector(u32 format) {
-    return format == TF_16_16_FLOAT || format == TF_16_16_16_16_FLOAT || format == TF_32_32_FLOAT || format == TF_32_32_32_32_FLOAT ||
-           texture_half_expand(format);
+    return format == TF_16_FLOAT || format == TF_16_16_FLOAT || format == TF_16_16_16_16_FLOAT || format == TF_32_32_FLOAT ||
+           format == TF_32_32_32_32_FLOAT || texture_half_expand(format);
 }
 // 16:16 and 16:16:16:16, normalised: decoded to 32-bit floats by each component's sign (the fetch
 // constant's dword 0 bits 2-9: unsigned, signed, biased, gamma) and its exponent adjust (dword 3
@@ -38,7 +42,7 @@ constexpr u32 TF_8 = 2, TF_8_8_8_8 = 6, TF_8_8 = 10, TF_2_10_10_10 = 7, TF_DXT1 
 // An uncompressed texel's size, log2 bytes.
 [[nodiscard]] constexpr u32 texel_bytes_log2(u32 format) {
     return format == TF_8                                                                          ? 0
-           : format == TF_8_8                                                                      ? 1
+           : format == TF_8_8 || format == TF_16_FLOAT || format == TF_16_EXPAND                   ? 1
            : format == TF_16_16_16_16_FLOAT || format == TF_16_16_16_16_EXPAND || format == TF_32_32_FLOAT || format == TF_16_16_16_16 ? 3
            : format == TF_32_32_32_32_FLOAT                                                        ? 4
                                                                                                    : 2;
@@ -72,10 +76,12 @@ constexpr u32 TF_8 = 2, TF_8_8_8_8 = 6, TF_8_8 = 10, TF_2_10_10_10 = 7, TF_DXT1 
 // The block-compressed formats: DXT1, DXT2/3, DXT4/5; DXN (two DXT5 alpha blocks: red, then green,
 // as BC5); DXT3A (4-bit values) and DXT5A (a DXT5 alpha block, as BC4), one channel each.
 [[nodiscard]] constexpr bool texture_compressed(u32 format) {
-    return (format >= TF_DXT1 && format <= TF_DXT4_5) || format == TF_DXN || format == TF_DXT3A || format == TF_DXT5A;
+    return (format >= TF_DXT1 && format <= TF_DXT4_5) || format == TF_DXN || format == TF_DXT3A || format == TF_DXT5A || format == TF_CTX1;
 }
 // A compressed format's block size, log2 bytes.
-[[nodiscard]] constexpr u32 block_bytes_log2(u32 format) { return format == TF_DXT1 || format == TF_DXT3A || format == TF_DXT5A ? 3 : 4; }
+[[nodiscard]] constexpr u32 block_bytes_log2(u32 format) {
+    return format == TF_DXT1 || format == TF_DXT3A || format == TF_DXT5A || format == TF_CTX1 ? 3 : 4;
+}
 
 // The bytes a compressed texture's base level spans from its address: `pitch` and `height` in texels.
 u32 compressed_bytes(u32 format, u32 pitch, u32 height, bool tiled);

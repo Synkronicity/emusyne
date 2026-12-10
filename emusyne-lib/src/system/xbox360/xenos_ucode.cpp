@@ -128,7 +128,7 @@ struct parser {
             block_guard = static_cast<i32>(found - out.guards.begin());
             return true;
         }
-        if (out.guards.size() == 32) return refuse("a 33rd condition on the boolean constants", at, word);
+        if (out.guards.size() == 64) return refuse("a 65th condition on the boolean constants", at, word);
         out.guards.push_back(g);
         block_guard = static_cast<i32>(out.guards.size() - 1);
         return true;
@@ -185,10 +185,23 @@ struct parser {
             t.src_swizzle = {static_cast<u8>(src & 3), static_cast<u8>((src >> 2) & 3), static_cast<u8>((src >> 4) & 3)};
             t.dst_swizzle = fetch_swizzle(d[1] & 0xfff);
             t.dimension = (d[2] >> 14) & 3;
-            // Filters other than the constant's (3 each, 7 anisotropy), an LOD other than the
-            // computed one, its bias, gradients and offsets: not parsed.
-            if (((d[1] >> 12) & 0x3f) != 0x3f || ((d[1] >> 18) & 7) != 7)
-                return refuse("a texture fetch's own filters", at, d[1]);
+            // Its own filters (3 each, 7 anisotropy: the fetch constant's): the slot's for the program
+            // where its fetches agree (program::slot_filters), else the constant's. A minification
+            // or magnification of 2 (no source for what it is): refused. The basemap mip filter (2)
+            // as point between levels (reported).
+            if (((d[1] >> 12) & 0x3f) != 0x3f || ((d[1] >> 18) & 7) != 7) {
+                const u32 mag = (d[1] >> 12) & 3, min = (d[1] >> 14) & 3, mip = (d[1] >> 16) & 3, aniso = (d[1] >> 18) & 7;
+                if (mag == 2 || min == 2) return refuse("a texture fetch's own filter of 2", at, d[1]);
+                if (aniso == 6) return refuse("a texture fetch's own anisotropy of 6", at, d[1]);
+                if (mip == 2) report_unmodelled("xenos shader", "a texture fetch's basemap mip filter: taken as point between levels, not the base level alone");
+                const u16 mine = static_cast<u16>(0x8000u | mag | min << 2 | (mip == 2 ? 0u : mip) << 4 | aniso << 6);
+                u16 &slot = out.slot_filters[t.slot];
+                if (!slot) slot = mine;
+                else if (slot != mine && slot != 0xffffu) {
+                    report_unmodelled("xenos shader", "a texture slot fetched with different filters in one shader: the fetch constant's for all");
+                    slot = 0xffffu;
+                }
+            }
             // The LOD: computed (bit 28), or neither it nor a register's (bit 29), level 0 (plus the
             // bias, refused below): every texture here has its first level alone, so both sample it.
             if ((d[1] >> 29) & 1)
@@ -491,8 +504,13 @@ struct parser {
                     // is this one reached, so jumping always it skips the range's end to here for
                     // them: the steps there run where p0 is the condition (if, else, end on p0).
                     std::vector<skip> elses;
+                    const bool on_p0 = !always && ((lo >> 14) & 1);
                     for (const skip &k : skips) {
                         if (k.from >= i || to <= k.to) continue;
+                        // A jump on p0 out of another's range (Tomb Raider's pixel shaders): a range of
+                        // its own past that one's end, its saved p0 neutral where that range's steps
+                        // do not run (below), so that what follows its end runs there.
+                        if (on_p0) continue;
                         if (!always || ((lo >> 14) & 1) || !elses.empty())
                             return refuse("a jump out of a jump on the predicate's range", i, lo);
                         for (const auto &[at, r] : jumps)
@@ -502,18 +520,37 @@ struct parser {
                     skips.insert(skips.end(), elses.begin(), elses.end());
                     if (!always && ((lo >> 14) & 1)) {
                         // Both ways may be taken: the reach goes on to both; the steps between run
-                        // only where p0 is not the condition.
+                        // only where p0 is not the condition. A jump landing between: refused, but
+                        // for the end of a jump on p0 whose range holds this one (its path skips
+                        // this one's save, which keeps the neutral value there).
                         for (const auto &[at, r] : jumps)
-                            if (at > i && at < to) return refuse("a jump into a jump on the predicate's range", i, lo);
+                            if (at > i && at < to &&
+                                std::none_of(skips.begin(), skips.end(), [&, at = at](const skip &k) { return k.from < i && k.to == at; }))
+                                return refuse("a jump into a jump on the predicate's range", i, lo);
                         // p0 kept here: the steps jumped over may set it.
-                        if (saved_slots == 8) return refuse("a ninth jump on the predicate", i, lo);
+                        // A slot no open range uses (an else shares its jump's while open): a range
+                        // passed is done with its slot (all its steps made).
+                        u32 slot = 0;
+                        while (slot < 8 && std::any_of(skips.begin(), skips.end(), [&](const skip &k) { return k.slot == slot; })) ++slot;
+                        if (slot == 8) return refuse("a ninth jump on the predicate open at once", i, lo);
+                        saved_slots = std::max(saved_slots, slot + 1);
                         step save;
                         save.what = step::kind::save_predicate;
-                        save.save = static_cast<u8>(saved_slots);
+                        save.save = static_cast<u8>(slot);
+                        // Inside other jumps' ranges: p0 kept only where their steps run, else the
+                        // value at which this one's range runs.
+                        save.neutral = ((hi >> 10) & 1) ? 0 : 1;
+                        for (const skip &k : skips) {
+                            if (k.from >= i) continue;
+                            const u8 bit = static_cast<u8>(1u << k.slot), want = k.condition ? 0 : bit;
+                            if ((save.saved & bit) && (save.saved_want & bit) != want) save.never = true;
+                            save.saved |= bit;
+                            save.saved_want = static_cast<u8>((save.saved_want & ~bit) | want);
+                        }
                         // Kept everywhere, inside another's range too: the steps that read it carry
                         // that range's conditions as well.
                         out.steps.push_back(save);
-                        skips.push_back({i, to, ((hi >> 10) & 1) != 0, static_cast<u8>(saved_slots++)});
+                        skips.push_back({i, to, ((hi >> 10) & 1) != 0, static_cast<u8>(slot)});
                         reach &landing = jumps[to];
                         landing = either(std::move(landing), here);
                         next = std::move(here);
@@ -608,14 +645,14 @@ int scalar_operands(u32 op) {
     return op < S_COUNT ? operands[op] : -1;
 }
 
-u32 guards_met(const program &p, std::span<const u32, BOOL_COUNT> bools) {
-    u32 met = 0;
+u64 guards_met(const program &p, std::span<const u32, BOOL_COUNT> bools) {
+    u64 met = 0;
     for (size_t n = 0; n < p.guards.size(); ++n)
         for (const auto &t : p.guards[n].terms) {
             bool all = true;
             for (const u16 l : t) all = all && ((bools[(l >> 1) / 32] >> ((l >> 1) % 32)) & 1) == (l & 1u);
             if (all) {
-                met |= 1u << n;
+                met |= u64{1} << n;
                 break;
             }
         }

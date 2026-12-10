@@ -21,10 +21,12 @@ layout(set = 0, binding = 2) buffer Memory { uint memory[]; };
 layout(push_constant) uniform Push {
     uint rect_x, rect_y, rect_w, rect_h;
     // kind: 0 the pixel's word as it is (8:8:8:8, 32-bit float), 1 16:16:16:16 unsigned normalised,
-    // 2 signed normalised, 3 16:16:16:16 float, 4 2:10:10:10 unsigned normalised, 5 depth and stencil.
+    // 2 signed normalised, 3 16:16:16:16 float, 4 2:10:10:10 unsigned normalised, 5 depth and stencil,
+    // 6 a 32-bit float pixel into 16-bit float (two bytes a texel, written into its word atomically).
     // mode: the endian swap (RB_COPY_DEST_INFO bits 0-1). flags: 1 red and blue swapped, 2 the
     // host's depth 32-bit float (else 24-bit normalised in the low bits), 4 the guest's depth 20e4,
-    // 8 (kinds 1-4) the pixels 10:10:10:2 words (red bits 0-9 ... alpha 30-31), not halves.
+    // 8 (kinds 1-4) the pixels 10:10:10:2 words (red bits 0-9 ... alpha 30-31), not halves; 16
+    // (kinds 1-3) 16:16: red and green only, one 32-bit word a texel.
     uint pitch, kind, mode, flags;
     uint memory_bytes; // the destination's extent
     float scale; // 2^(the exponent bias), the half-float kinds'
@@ -107,6 +109,15 @@ void main() {
     const uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
     if (x >= p.rect_w || y >= p.rect_h) return;
     const uint gx = p.rect_x + x, gy = p.rect_y + y, i = y * p.rect_w + x;
+    if (p.kind == 6u) {
+        const uint at = 2u * tiled_offset_2d(gx, gy, p.pitch, 1u);
+        if ((at & ~3u) + 4u > p.memory_bytes) return;
+        const uint shift = 8u * ((p.dest_offset + at) & 2u), h16 = packHalf2x16(vec2(uintBitsToFloat(pixels[i]), 0.0)) & 0xffffu;
+        const uint w = (p.dest_offset + at) >> 2;
+        atomicAnd(memory[w], ~swap_word(0xffffu << shift, p.mode));
+        atomicOr(memory[w], swap_word(h16 << shift, p.mode));
+        return;
+    }
     if (p.kind == 0u || p.kind == 5u) {
         uint v = pixels[i];
         if (p.kind == 5u) {
@@ -138,6 +149,11 @@ void main() {
                                                    : unorm(v.x, 1023.0) | unorm(v.y, 1023.0) << 10 | unorm(v.z, 1023.0) << 20 | unorm(v.w, 3.0) << 30;
         const uint at = 4u * tiled_offset_2d(gx, gy, p.pitch, 2u);
         if (at + 4u <= p.memory_bytes) memory[(p.dest_offset + at) >> 2] = swap_word(word, p.mode);
+        return;
+    }
+    if ((p.flags & 16u) != 0u) {
+        const uint at = 4u * tiled_offset_2d(gx, gy, p.pitch, 2u);
+        if (at + 4u <= p.memory_bytes) memory[(p.dest_offset + at) >> 2] = swap_word(component16(v.x) | component16(v.y) << 16, p.mode);
         return;
     }
     const uint at = 8u * tiled_offset_2d(gx, gy, p.pitch, 3u);

@@ -21,7 +21,7 @@ namespace XBOX360::XENOS {
 struct export_run {
     // The vertex shader and the guards the draw's boolean constants meet.
     const UCODE::program *vs{};
-    u32 met{};
+    u64 met{};
     // The register file (by register number): float constants, fetch constants, the context.
     const u32 *file{};
     u8 *ram{};

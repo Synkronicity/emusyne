@@ -114,6 +114,11 @@ struct step {
     // jumps on p0 that jump over this step taken nowhere it runs. Saved, not p0 now: the steps
     // jumped over may set p0.
     u8 saved{}, saved_want{}, save{};
+    // save_predicate inside other jumps' ranges (its `saved`): where their steps do not run, its slot
+    // takes `neutral` instead of p0 (1 where its jump is on p0 false): the value its own range's
+    // steps run at. `never`: no path reaches it (neutral always).
+    u8 neutral{};
+    bool never{};
     // Run only where the program's guard of this index holds (-1: always).
     i32 guard{-1};
     u8 loop{};
@@ -139,18 +144,35 @@ struct program {
     // A pixel shader that exports the fragment's depth (export 61, in x).
     bool exports_depth{};
     std::vector<step> steps;
-    // The steps' guards (at most 32, a draw's guards_met one bit each).
+    // The steps' guards (at most 64, a draw's guards_met one bit each).
     std::vector<guard> guards;
+    // The texture fetches' own filters, a texture slot's where its fetches agree (Xenia's notes: the
+    // fetch's dword 1 bits 12-13 magnification, 14-15 minification, 16-17 mip, 18-20 anisotropy; 3, 3,
+    // 3 and 7 the fetch constant's): bit 15 set where any is its own, then the four fields as the
+    // fetch constant's dword 3 holds them from bit 19 (mag 0-1, min 2-3, mip 4-5, aniso 6-8), a field
+    // the fetch constant's where all ones. Their fetch constants' filters replaced at each draw
+    // (xenos_draw.cpp apply_fetch_filters). 0: none.
+    std::array<u16, 32> slot_filters{};
 };
+// The fetch constant's dword 3 with a program's own filters for `slot` in place of its own.
+[[nodiscard]] constexpr u32 with_fetch_filters(u32 dword3, u16 filters) {
+    if (!(filters & 0x8000u)) return dword3;
+    const u32 mag = filters & 3, min = (filters >> 2) & 3, mip = (filters >> 4) & 3, aniso = (filters >> 6) & 7;
+    if (mag != 3) dword3 = (dword3 & ~(3u << 19)) | (mag << 19);
+    if (min != 3) dword3 = (dword3 & ~(3u << 21)) | (min << 21);
+    if (mip != 3) dword3 = (dword3 & ~(3u << 23)) | (mip << 23);
+    if (aniso != 7) dword3 = (dword3 & ~(7u << 25)) | (aniso << 25);
+    return dword3;
+}
 
 constexpr u32 BOOL_BASE = 0x4900, BOOL_COUNT = 8;
 // The loop constants (SHADER_CONSTANT_LOOP_00-31): count in bits 0-7, aL's start in 8-15, its step
 // (signed) in 16-23; aL at iteration i is start + i * step.
 constexpr u32 LOOP_BASE = 0x4908, LOOP_COUNT = 32;
 // Which of the program's guards the boolean constants meet: bit n for guards[n].
-u32 guards_met(const program &p, std::span<const u32, BOOL_COUNT> bools);
+u64 guards_met(const program &p, std::span<const u32, BOOL_COUNT> bools);
 // Whether a step runs at a draw whose guards_met is `met`.
-constexpr bool runs(const step &s, u32 met) { return s.guard < 0 || ((met >> s.guard) & 1); }
+constexpr bool runs(const step &s, u64 met) { return s.guard < 0 || ((met >> s.guard) & 1); }
 
 // Parses a shader's words: false with `why` where it uses what is not parsed.
 bool parse(std::span<const u32> words, bool pixel, program &out, char *why, size_t why_size);

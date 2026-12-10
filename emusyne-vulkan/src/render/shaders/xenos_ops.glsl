@@ -14,7 +14,8 @@ layout(std430, set = 0, binding = 1) readonly buffer xenos_constants_block {
     uint primitive;           // 1 points, 2 lines, 0 the rest (the generated parameters' signs)
     float color_scale[4];     // each colour target's 2^(RB_COLORn_INFO's exponent bias): its output times it
     uint loops[32];           // the loop constants (0x4908-0x4927): count bits 0-7, aL's start 8-15, its step 16-23
-    uint color_clamp;         // target i held as half floats, its colour as its own format holds it: bit i 2:10:10:10 unsigned normalised, 4 + i 7e3, 8 + i 16:16:16:16 fixed
+    uint color_clamp;         // target i held as half floats, its colour as its own format holds it: bit i 2:10:10:10 unsigned normalised, 4 + i 7e3, 8 + i 16:16:16:16 fixed; 12 + i an 8:8:8:8 gamma target's (its colour gamma-encoded)
+    uint guards_met_hi[2];    // each stage's guards 32-63 met (guards_met: 0-31)
 } xenos_constants;
 
 layout(set = 1, binding = 0) uniform sampler2D xenos_textures[16];
@@ -31,7 +32,13 @@ float xenos_a0_round(const float a) { return clamp(floor(a + 0.5), -256.0, 255.0
 float xenos_a0_floor(const float a) { return clamp(floor(a), -256.0, 255.0); }
 // 1 where guard `bit % 32` of the shader's (bit / 32: 0 the vertex shader's, 1 the pixel shader's)
 // is met at the draw, else 0.
-float xenos_guard(const uint bit) { return float((xenos_constants.guards_met[bit >> 5] >> (bit & 31u)) & 1u); }
+// Guard n of a stage (0 vertex, 1 pixel) at bit 64 stage + n: its first 32 in guards_met, the next in
+// guards_met_hi.
+float xenos_guard(const uint bit) {
+    const uint stage = bit >> 6u, n = bit & 63u;
+    const uint word = n < 32u ? xenos_constants.guards_met[stage] : xenos_constants.guards_met_hi[stage];
+    return float((word >> (n & 31u)) & 1u);
+}
 // Loops (the translator makes each a structured loop, its counter i a float from 0): iteration i of
 // loop constant `id` runs where i is below the constant's count and `live` (its guard) is not 0.
 bool xenos_loop_runs(const uint id, const float i, const float live) {
@@ -240,7 +247,7 @@ vec4 xenos_texel_signs(const uint slot, const vec4 t) {
     const float scale = adjust != 0 ? exp2(float(adjust)) : 1.0;
     const uint signs = (xenos_constants.fetch[6u * slot] >> 2) & 0xffu;
     const bool integer = (xenos_constants.fetch[6u * slot + 3u] & 1u) != 0u;
-    const bool float_format = format == 22u || format == 23u || format == 28u || format == 29u || format == 31u || format == 32u ||
+    const bool float_format = format == 22u || format == 23u || format == 27u || format == 28u || format == 29u || format == 30u || format == 31u || format == 32u ||
                               format == 36u || format == 37u || format == 38u;
     if ((signs == 0u && !integer) || float_format) return t * scale;
     vec4 r = t;

@@ -23,7 +23,17 @@ vec4 xenos_interpolator(const uint i) { return i_interpolators[i]; }
 // A colour as its target's format holds it (color_clamp's bits for the target, shifted to bit 0:
 // bit 0 unsigned normalised, bit 4 7e3, bit 8 16:16:16:16 fixed): clamped, a NaN as 0 (the
 // hardware's conversions; tested by its bits, which a fast-math compiler cannot fold away).
+// Xenos's gamma from linear, as an 8:8:8:8 gamma target stores red, green and blue: the inverse of
+// xenos_gamma_to_linear's piecewise-linear curve (each segment's code = linear * its slope + its start).
+float xenos_linear_to_gamma(const float l) {
+    const float x = clamp(l, 0.0, 1.0);
+    const float g = x < 0.0625 ? x * 1024.0 : x < 0.125 ? x * 512.0 + 32.0 : x < 0.5 ? x * 256.0 + 64.0 : x * 128.0 + 128.0;
+    return min(g, 255.0) / 255.0;
+}
+
 vec4 xenos_held(const vec4 v, const uint bits) {
+    if ((bits & 0x1000u) != 0u)
+        return vec4(xenos_linear_to_gamma(v.r), xenos_linear_to_gamma(v.g), xenos_linear_to_gamma(v.b), clamp(v.a, 0.0, 1.0));
     if ((bits & 0x111u) == 0u) return v;
     const vec2 range = (bits & 1u) != 0u ? vec2(0.0, 1.0) : (bits & 0x10u) != 0u ? vec2(0.0, 31.875) : vec2(-32.0, 32.0);
     const bvec4 nan = greaterThan(floatBitsToUint(v) & 0x7fffffffu, uvec4(0x7f800000u));

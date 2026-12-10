@@ -74,6 +74,11 @@ void main() {
                                          : floatBitsToUint(from_20e4(w >> 8));
         return;
     }
+    if (p.kind == 4u && p.texel_log2 == 1u) {
+        // 16-bit float: the half at the texel's byte offset within its swapped word, as one float.
+        texels[out_index] = floatBitsToUint(unpackHalf2x16(word_at(at & ~3u) >> (8u * (at & 2u))).x);
+        return;
+    }
     if (p.kind == 4u) {
         const uint words = 1u << (p.texel_log2 - 2u);
         for (uint k = 0u; k < words; ++k) texels[out_index * words + k] = word_at(at + 4u * k);
