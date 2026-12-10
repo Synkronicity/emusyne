@@ -138,8 +138,13 @@ uint key_modes(){return SPECIALIZED==1u?SPEC_KEY_MODES:sw(112u+(17));}
 #define biased() ((SPEC_ALPHA_TEST&0x200u)!=0u)
 #define signed_blend() ((SPEC_ALPHA_TEST&0x400u)!=0u)
 #define color_space_convert() ((SPEC_ALPHA_TEST&0x800u)!=0u)
-// A linear texture read through the nearest filter: its texel coordinates snapped to the card's 1/256 texel first.
+// A stage read through the nearest filter (tex_info bit 24; snapped() says the draw has one): the card picks the texel
+// whose coordinate, on its 1/256 grid, it floors to. An interpolation can leave a hair either side of a texel edge the
+// grid lands on, and host samplers break a tie at an edge their own ways (NVIDIA's unlike the card's), so the texel is
+// chosen here, as the card does, and sampled at its centre, where no sampler meets an edge.
 #define snapped() ((SPEC_ALPHA_TEST&0x1000u)!=0u)
+#define nearest_stage(ti) (snapped()&&((ti).z&0x1000000u)!=0u)
+vec2 nearest_texel(vec2 t){return floor(round(t*256.0)/256.0)+0.5;}
 vec4 ptex(uint s) {
     if(s==0u)return v_tex0;if(s==1u)return v_tex1;
     if(s==2u)return v_tex2;
