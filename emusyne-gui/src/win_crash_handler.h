@@ -10,6 +10,7 @@
 #pragma pop_macro("FLOAT128")
 #include <cstdio>
 #include <cstring>
+#include "console_log.h"
 #include <cstdint>
 
 namespace emusyne_crash {
@@ -32,9 +33,7 @@ inline void classify(FILE *f, uint64_t addr) {
     }
 }
 
-inline LONG WINAPI handler(EXCEPTION_POINTERS *ep) {
-    FILE *f = fopen("emusyne_crash.txt", "w");
-    if (!f) f = stderr;
+inline void write_crash(FILE *f, EXCEPTION_POINTERS *ep) {
     EXCEPTION_RECORD *er = ep->ExceptionRecord;
     CONTEXT *c = ep->ContextRecord;
 
@@ -95,7 +94,16 @@ inline LONG WINAPI handler(EXCEPTION_POINTERS *ep) {
         shown++;
     }
     fprintf(f, "=== END ===\n");
-    if (f != stderr) fclose(f);
+}
+
+// A crash's report goes into the log as well as emusyne_crash.txt, and the log reaches its file before the process ends.
+inline LONG WINAPI handler(EXCEPTION_POINTERS *ep) {
+    if (FILE *f = fopen("emusyne_crash.txt", "w")) {
+        write_crash(f, ep);
+        fclose(f);
+    }
+    write_crash(stderr, ep);
+    console_log::flush_before_end();
     return EXCEPTION_EXECUTE_HANDLER; // let the process terminate
 }
 

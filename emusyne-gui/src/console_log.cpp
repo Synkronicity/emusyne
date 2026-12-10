@@ -279,6 +279,9 @@ void stop() {
 
 void on_abort(i32) {
     log_state &s = state();
+    // What the streams hold in their buffers goes out first: on Windows that is up to the last 5 ms of the log.
+    std::fflush(stdout);
+    std::fflush(stderr);
     if (s.stopped.exchange(true)) return;
     restore_streams(s);
     wait_copied(s);
@@ -418,6 +421,8 @@ void console_log::open(const std::string &folder) {
     }
     std::fprintf(stderr, "%s\n", message.c_str());
 }
+
+void console_log::flush_before_end() { on_abort(0); }
 
 std::string console_log::path() {
     log_state &s = state();
