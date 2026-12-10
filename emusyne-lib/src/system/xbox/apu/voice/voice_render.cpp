@@ -458,7 +458,13 @@ bool prepare_stream(const voice_job &job, voice_frame &out, void *context, sampl
         std::memcpy(&segment.address, bytes, 4);
         std::memcpy(&length, bytes + 4, 4);
         segment.samples = length & 0xffff;
-        return ((length >> 16) & 3) == container && (((length >> 23) & 1) ? 2u : 1u) == channels && ((length >> 18) & 31) + 1 == stride;
+        // The voice's format decodes its segments: a segment whose own format bits differ (NBA Inside Drive 2002
+        // hands a mono ADPCM voice a stereo stream's packets as it switches streams, and leaves zeroed entries in
+        // a list it counts as 127 long) plays as the voice's.
+        if (segment.samples && (((length >> 16) & 3) != container || (((length >> 23) & 1) ? 2u : 1u) != channels ||
+                                ((length >> 18) & 31) + 1 != stride))
+            report_unmodelled("Xbox APU", "a stream segment whose format differs from its voice's (the voice's is used)");
+        return true;
     };
     struct cursor { u32 list, segment, index; };
     // A finished list is spent: its count goes to zero. DirectSound hands the list it was told is
