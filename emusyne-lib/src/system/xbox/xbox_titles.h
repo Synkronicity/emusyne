@@ -72,6 +72,10 @@ struct title_quirks {
     // Above 1x, a clip's edges sampled as at 1x, as under Accurate rendering: Blinx 2's movie, 640x480 of picture in
     // a 1024x512 buffer, otherwise bleeds a line in down the right and along the bottom from memory it never shows.
     bool exact_edges{};
+    // It streams its sprites through one texture it rewrites between draws (SNK's 2D engine: SVC Chaos, The King of
+    // Fighters): a CPU write over a texture recorded draws read keeps its bytes for them (NVxx
+    // core::keep_texture_versions) instead of handing the draws over. Only its titles take that path.
+    bool keep_texture_versions{};
     // It is played by singing or speaking into a microphone: the frontend offers to turn the host's on and plug one in.
     microphone_need microphone{microphone_need::none};
 };

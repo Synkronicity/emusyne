@@ -846,7 +846,7 @@ void core::take_owed_reads(graphics::draw_capture_t &draw) {
         host.composed_reads.push_back(read);
         // A write to them before the batch is handed over waits for it: the renderer reads them then.
         grew |= host.recorded_reads.add(read.base, static_cast<u64>(read.base) + read.bytes, memory_size);
-        host.recorded_other_reads.add(read.base, static_cast<u64>(read.base) + read.bytes, memory_size);
+        if (keep_texture_versions.load(std::memory_order_relaxed)) host.recorded_other_reads.add(read.base, static_cast<u64>(read.base) + read.bytes, memory_size);
     }
     host.owed_reads.clear();
     if (grew) publish_pending();

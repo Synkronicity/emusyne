@@ -282,7 +282,7 @@ constexpr title_entry titles[] = {
     {0x4541038b, {.widescreen = true}}, // Sims 2, The
     {0x45410043, {.widescreen = true}}, // Sims, The: Bustin' Out
     {0x4d49000d, {.widescreen = true}}, // Sniper Elite
-    {0x534e0001, {.drive_timing = 2, .gpu_time = gpu_timing::instant}}, // SNK vs. Capcom: SVC Chaos
+    {0x534e0001, {.drive_timing = 2, .gpu_time = gpu_timing::instant, .keep_texture_versions = true}}, // SNK vs. Capcom: SVC Chaos
     {0x4e4d0003, {.widescreen = true}}, // Soul Calibur II
     {0x4143000b, {.widescreen = true}}, // Speed Kings
     {0x54510023, {.widescreen = true}}, // Sphinx and the Cursed Mummy
@@ -456,7 +456,7 @@ title_quirks quirks_of(u32 title_id) {
     // SNK's titles (publisher SN) load big images while the boot animation still holds its memory, and a drive that
     // answers sooner than the console's leaves the animation's last effect none (Samurai Shodown V, The King of
     // Fighters 2002 and 2003): they all get the drives' real timing.
-    if (title_id >> 16 == 0x534e) return {.drive_timing = 2};
+    if (title_id >> 16 == 0x534e) return {.drive_timing = 2, .keep_texture_versions = true};
     return {};
 }
 
@@ -476,13 +476,14 @@ void core::set_disc_title(const title_info &title) {
     title_gpu_timing.store(quirks_of(title.id).gpu_time, std::memory_order_relaxed);
     gpu_timing_changed.store(true, std::memory_order_release);
     gpu.zeta_stores.store(quirks_of(title.id).zeta_stores, std::memory_order_relaxed);
+    gpu.keep_texture_versions.store(quirks_of(title.id).keep_texture_versions, std::memory_order_relaxed);
     drive_timing_mode = title_drive_timing >= 0 ? static_cast<drive_timing>(title_drive_timing) : drive_timing_option;
     static const char *const timing_names[3] = {"Instant", "Fast", "Realistic"};
     std::string regions;
     for (const auto &[bit, place] : {std::pair{1u, "North America"}, {2u, "Japan"}, {4u, "Europe/rest of the world"}})
         if (title.regions & bit) regions += (regions.empty() ? ", for " : " and ") + std::string(place);
     if (title.id)
-        std::fprintf(stderr, "[xbox] disc: %s (title %08x)%s%s%s%s%s%s%s%s%s%s\n", title.name.c_str(), title.id, regions.c_str(),
+        std::fprintf(stderr, "[xbox] disc: %s (title %08x)%s%s%s%s%s%s%s%s%s%s%s\n", title.name.c_str(), title.id, regions.c_str(),
                      title.widescreen ? ", draws widescreen" : "",
                      follows ? ", x87 at the control word's precision" : "",
                      quirks_of(title.id).fixes.empty() ? "" : ", fixes to its code",
@@ -491,7 +492,8 @@ void core::set_disc_title(const title_info &title) {
                      title_drive_timing >= 0 ? timing_names[title_drive_timing] : "",
                      quirks_of(title.id).gpu_time == gpu_timing::slow ? ", simulated GPU (slow)" : "",
                      quirks_of(title.id).zeta_stores ? ", depth buffers stored when read" : "",
-                     quirks_of(title.id).exact_edges ? ", edges sampled as at 1x" : "");
+                     quirks_of(title.id).exact_edges ? ", edges sampled as at 1x" : "",
+                     quirks_of(title.id).keep_texture_versions ? ", textures kept as drawn for CPU writes over them" : "");
     if (before_first_frame()) apply_console_options();
 }
 

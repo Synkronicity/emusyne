@@ -893,6 +893,7 @@ void texture_snapshots(const NVxx::chip &model) {
     static u32 flushes;
     flushes = 0;
     static std::atomic<bool> inspecting{false};
+    b.gpu.keep_texture_versions = true; // a title's quirk: off for every other title
     b.gpu.host.flush_at_flip = &inspecting;
     b.gpu.host.renderer.context = &b.gpu;
     b.gpu.host.renderer.flush = [](void *context) {

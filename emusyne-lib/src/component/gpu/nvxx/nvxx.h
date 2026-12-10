@@ -377,7 +377,8 @@ struct core {
         };
         // A page fault's write over memory the recorded draws read as textures alone keeps their bytes for them.
         if (recorded(host.recorded_writes) ||
-            (write && recorded(host.recorded_reads) && !(whole_page && keep_texture_reads(begin, end))))
+            (write && recorded(host.recorded_reads) &&
+             !(whole_page && keep_texture_versions.load(std::memory_order_relaxed) && keep_texture_reads(begin, end))))
             flush_render_commands();
     }
     void advance_renderer();
@@ -562,6 +563,9 @@ struct core {
     // Zeta memory outside compressed tiles gets the depths and stencils the draws wrote when something reads it
     // (note_recorded, the host renderer's zeta stores): a title's quirk, for what a CPU read of one costs.
     std::atomic<bool> zeta_stores{};
+    // A CPU write over a texture recorded draws read keeps its bytes for them instead of handing the draws over
+    // (keep_texture_reads): a title's quirk, the titles that stream sprites through one texture.
+    std::atomic<bool> keep_texture_versions{};
     // The flat-panel timing a mode set programs, the Xbox's encoder takes its output: each count
     // less one.
     struct { u32 vdisplay_end{}, vtotal{}, vcrtc{}, vsync_start{}, vsync_end{}, vvalid_start{}, vvalid_end{},
