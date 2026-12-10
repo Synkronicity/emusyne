@@ -55,6 +55,12 @@ u32 surface_bytes(u32 format, u32 pitch, u32 height, bool tiled) {
     return tiled ? tiled_bytes_2d(pitch, height, log2) : (pitch * height) << log2;
 }
 
+u32 slice_stride(u32 format, u32 pitch, u32 height, bool tiled) {
+    const u32 block = texture_compressed(format) ? 4 : 1;
+    const u32 rows = ((height + block - 1) / block + 31) & ~31u;
+    return face_stride(surface_bytes(format, pitch, rows * block, tiled));
+}
+
 u32 mip_levels(u32 format, u32 width, u32 height, bool tiled, bool packed, u32 max_level, mip_level *out) {
     if (!width || !height) return 0;
     const bool compressed = texture_compressed(format);

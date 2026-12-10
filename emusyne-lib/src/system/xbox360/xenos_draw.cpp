@@ -437,7 +437,10 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             report_unmodelled("xenos draw", "a 3D texture: each slice read as a 2D tiled surface, one after another from 4 KB "
                                             "boundaries (the XDK's 3D tiling, XGAddress3DTiledOffset, not modelled)", depth);
         const u32 slices = dimension == 3 ? 6 : dimension == 2 ? ((depth + 3) & ~3u) : depth;
-        const u32 bytes = (slices - 1) * face_stride(face) + face;
+        // A cube's faces and a stacked texture's layers a slice stride apart (rows rounded to 32
+        // blocks); a 3D texture's slices from 4 KB boundaries (below).
+        const u32 slice_gap = dimension == 2 ? face_stride(face) : slice_stride(format, pitch, height, tiled);
+        const u32 bytes = (slices - 1) * slice_gap + face;
         if (overlaps_pending(address, bytes)) {
             // A resolve's whole surface, read as it was written (8:8:8:8, 2D, tiled, the same pitch,
             // size and byte order, from its origin): the renderer's picture of it. Else the bytes,
@@ -535,17 +538,18 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             static std::set<std::tuple<u32, u32, u32, u32>> seen;
             if (seen.emplace(address, format, width, height).second)
                 std::fprintf(stderr, "[xenos draw] texture %08x format %02x %ux%u pitch %u%s dimension %u%s endian %u signs %02x swizzle %03x "
-                                     "exp %d filters %02x aniso %u mips %08x..%u (%u levels) in the %s shader's slot %u\n",
+                                     "exp %d filters %02x aniso %u mips %08x..%u (%u levels)%s; dwords %08x %08x %08x %08x %08x %08x; in the %s shader's slot %u\n",
                              address, format, width, height, pitch, tiled ? " tiled" : "", dimension, stacked ? " stacked" : "", c[1] & 3,
                              (c[0] >> 2) & 0xff, (c[3] >> 1) & 0xfff, static_cast<i32>(c[3] << 13) >> 26, (c[3] >> 19) & 0x3f,
-                             (c[3] >> 25) & 7, mip_address, (c[4] >> 6) & 0xf, mip_count, s.pixel ? "pixel" : "vertex", slot);
+                             (c[3] >> 25) & 7, mip_address, (c[4] >> 6) & 0xf, mip_count, ((c[5] >> 11) & 1) ? " packed" : "", c[0], c[1],
+                             c[2], c[3], c[4], c[5], s.pixel ? "pixel" : "vertex", slot);
         }
         if (texture_index *idx = held_textures) {
             // Its key, as the renderer's cache keys it (xenos_renderer::draw): its layout (format and
             // endian, pitch, tiling, size, faces and their stride, its mip levels) and its bytes (its
             // mips' too), hashed where they lie.
             if (u64{address} + bytes > ram_size) return fail(why, why_size, "a texture outside RAM", address);
-            const u32 faces = slices, stride = faces > 1 ? face_stride(face) : 0;
+            const u32 faces = slices, stride = faces > 1 ? slice_gap : 0;
             const u64 layout_words[3] = {u64{c[1] & 0xff} | u64{pitch} << 8 | u64{tiled} << 40 | u64{faces} << 41 | u64{mip_count} << 52,
                                          u64{width} << 32 | height, stride | texture_decode_bits(c) << 32};
             const u64 seed = XXH3_64bits(layout_words, sizeof layout_words);

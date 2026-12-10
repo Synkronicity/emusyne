@@ -119,5 +119,11 @@ u32 mip_levels(u32 format, u32 width, u32 height, bool tiled, bool packed, u32 m
 // A cube map's faces follow each other, each from a 4 KB boundary (Xenia's subresource alignment,
 // documentation only): face n at n times this from the texture's address.
 [[nodiscard]] constexpr u32 face_stride(u32 surface) { return (surface + 0xfffu) & ~0xfffu; }
+// The distance between a cube's faces or a stacked texture's layers: the surface with its rows of
+// blocks rounded up to 32 (the tiles' height), a linear one's too, from a 4 KB boundary (Xenia's
+// notes: strides count every padding; documentation only). Tomb Raider's 16x16 linear 8:8:8:8
+// ambient cubes are 4 KB apart, their faces 8 KB apart (256-byte rows, 32 of them): two cubes'
+// faces interleaved, which a 4 KB stride read half from the other cube.
+u32 slice_stride(u32 format, u32 pitch, u32 height, bool tiled);
 
 } // namespace XBOX360::XENOS
