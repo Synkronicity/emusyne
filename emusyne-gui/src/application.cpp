@@ -4005,9 +4005,10 @@ void imgui_emusyne_app::emu_thread_produce()
         const u64 consumed = mt_cons.load(std::memory_order_acquire);
         if (produced == consumed) {
             // The PC handoff slot is free.
-        } else if ((pc_mt || xbox_mt) && real_time() &&
+        } else if ((pc_mt || xbox_mt) && (real_time() || (!benchmark_mode && mt_ff.load(std::memory_order_relaxed))) &&
                    (!benchmark_mode || (xbox_mt && !bench_spec.render_off))) {
-            // An uncapped Xbox benchmark measures real time as it is played: likewise.
+            // An uncapped Xbox benchmark measures real time as it is played: likewise. Fast forward too: waiting
+            // for each present would hold it to the display's refresh rate.
             skip_output = true;
         } else {
             // A single outstanding token keeps the worker at a frame boundary until the GUI has consumed
