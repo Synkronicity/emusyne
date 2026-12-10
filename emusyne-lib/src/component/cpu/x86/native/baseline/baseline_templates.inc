@@ -2139,7 +2139,9 @@
                     word(0x0b0a0114u); // add w20,w8,w10
                 }
             }
-            const u32 wait_cost = edge ? edge->wait_cost : block.wait_cost;
+            const region::wait_costs &wait_costs = edge ? edge->wait_cost : block.wait_cost;
+            const u32 wait_cost = wait_costs[0];
+            const bool several = wait_costs[1] != 0; // the lap measured is one of them: x9 holds the one it is
             const u32 wait_mark = edge ? edge->wait_mark : block.wait_mark;
             if (wait_cost && wait_idles) {
                 // As emit_wait_call_edge; the host's flags may be the guest's and stay. EIP is in w20.
@@ -2157,10 +2159,23 @@
                 field(0xf9400000u, layout.wait_cycle_budget, 3, 10); // ldr x10,[budget]
                 field(0xf9000000u, layout.wait_cycle_budget, 3, budget); // str R,[budget]
                 field(0xb9400000u, layout.wait_cycle_from, 2, 11); // ldr w11,[from]
-                constant(9, wait_cost);
-                word(0xcb0a000au | (budget << 5)); // sub x10,R,x10
-                word(0xcb09014au); // sub x10,x10,x9
-                const size_t lap = branch(0xb500000au); // cbnz x10,first
+                size_t lap = SIZE_MAX;
+                if (several) {
+                    word(0xcb0a000au | (budget << 5)); // sub x10,R,x10
+                    std::vector<size_t> matched;
+                    for (size_t n = 0; n < wait_costs.size() && wait_costs[n]; ++n) {
+                        constant(9, wait_costs[n]);
+                        word(0xeb09015fu); // cmp x10,x9
+                        matched.push_back(branch(0x54000000u)); // b.eq matched
+                    }
+                    lap = branch(0x14000000u); // b first
+                    for (const size_t at : matched) land(at);
+                } else {
+                    constant(9, wait_cost);
+                    word(0xcb0a000au | (budget << 5)); // sub x10,R,x10
+                    word(0xcb09014au); // sub x10,x10,x9
+                    lap = branch(0xb500000au); // cbnz x10,first
+                }
                 constant(10, wait_mark);
                 word(0x4a0a016bu); // eor w11,w11,w10
                 const size_t again = branch(0x3400000bu); // cbz w11,second
@@ -2208,7 +2223,8 @@
                 constant(10, wait_call_second_mark(wait_mark));
                 field(0xb9000000u, layout.wait_cycle_from, 2, 10);
                 const size_t marked = branch(0x14000000u); // b done
-                land(lap);
+                if (several) words[lap] |= static_cast<u32>(words.size() - lap); // b
+                else land(lap);
                 land(other);
                 constant(10, wait_mark);
                 field(0xb9000000u, layout.wait_cycle_from, 2, 10);

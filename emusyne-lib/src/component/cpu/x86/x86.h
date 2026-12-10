@@ -4771,7 +4771,8 @@ private:
     [[nodiscard]] bool follow_wait_instruction(const decoded_cell_build &cell, wait_path &path, u32 &taken, bool &forks,
                                                wait_code &code);
     [[nodiscard]] const decoded_region_instruction *wait_instruction(u32 pc, wait_code &code);
-    [[nodiscard]] u32 wait_call_cost(const wait_shape &shape, wait_code &code, u32 &calls, const char *&reason);
+    [[nodiscard]] region::wait_costs wait_call_cost(const wait_shape &shape, wait_code &code, u32 &calls,
+                                                    const char *&reason);
     void note_wait_calls(decoded_region &region, bool para);
     [[nodiscard]] decoded_region discover_cached_region(
         u32 start_eip, const region::snapshot &source, region::limits budget,
