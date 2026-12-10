@@ -37,6 +37,7 @@ void core::start_pull_job() {
     pull_job.judged_run = pull_job.run_ticks;
     pull_job.judged_parked = pull_job.parked_ticks;
     pull_job.judged_wait = pull_job.wait_ticks;
+    pull_job.judged_runs = pull_job.runs;
     pull_job.over = 0;
     if (const char *share = test_env("XBOX_PULL_JOB_REST_SHARE")) pull_job.rest_share = static_cast<u32>(std::strtoul(share, nullptr, 10)); // 101 never rests
     if (const char *ran = test_env("XBOX_PULL_JOB_REST_RAN")) pull_job.rest_ran = static_cast<u32>(std::strtoul(ran, nullptr, 10));
@@ -308,10 +309,12 @@ void core::pull_job_judge() {
     j.vblanks = 0;
     const u64 now = dynamic.host.counter(), window = now - j.judged_at;
     const u64 ran = j.run_ticks - j.judged_run, waited = j.parked_ticks - j.judged_parked + j.wait_ticks - j.judged_wait;
+    const bool posted_often = j.runs - j.judged_runs >= u64{j.judge_vblanks} * j.rest_runs;
     j.judged_at = now;
     j.judged_run = j.run_ticks;
     j.judged_parked = j.parked_ticks;
     j.judged_wait = j.wait_ticks;
+    j.judged_runs = j.runs;
     if (j.resting) {
         j.windows_resting++;
         if (--j.rest_left) return;
@@ -323,15 +326,15 @@ void core::pull_job_judge() {
     j.windows_on++;
     const bool trial = j.trial;
     j.trial = false;
-    if (ran * 100 < window) {
+    if (ran * 100 < window && !posted_often) {
         j.shares[10]++;
         j.over = 0;
         if (trial) j.rest_span = j.rest_first;
         return;
     }
-    const u64 share = std::min<u64>(100, waited * 100 / ran);
+    const u64 share = ran ? std::min<u64>(100, waited * 100 / ran) : 100;
     j.shares[std::min<u64>(9, share / 10)]++;
-    if (ran * 100 < window * j.rest_ran || share <= j.rest_share) { // a job that runs little decides nothing
+    if ((ran * 100 < window * j.rest_ran && !posted_often) || share <= j.rest_share) { // a job that runs little decides nothing
         j.over = 0;
         if (trial) j.rest_span = j.rest_first;
         return;
