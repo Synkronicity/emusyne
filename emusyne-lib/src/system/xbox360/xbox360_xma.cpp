@@ -128,11 +128,34 @@ void xma_decoder::kick(u32 word, u32 bits) {
             if (bits >> i & 1) std::fprintf(stderr, "[xma] context %u kicked\n", word * 32 + i);
 }
 
-void xma_decoder::stop(u32 word, u32 bits, bool clear) {
+void xma_decoder::stop(u32 word, u32 bits, bool clear, u8 *ram, u64 ram_size, u32 context_array) {
     running[word] &= ~bits;
     for (u32 i = 0; i < 32; ++i) {
         if (!(bits >> i & 1)) continue;
-        if (tracing()) std::fprintf(stderr, "[xma] context %u %s\n", word * 32 + i, clear ? "cleared" : "locked");
+        const u32 index = word * 32 + i;
+        if (tracing()) std::fprintf(stderr, "[xma] context %u %s\n", index, clear ? "cleared" : "locked");
+        if (!clear || index >= CONTEXTS) continue;
+        if (contexts[index]) {
+            context &c = *contexts[index];
+            c.stream.clear();
+            c.state_id = ::XMA::CLEAR_STATE;
+            c.deferred.reset();
+            c.pending = 0;
+            c.left = false;
+        }
+        const u64 at = u64(context_array) + u64(index) * CONTEXT_BYTES;
+        if (!ram || !context_array || at + CONTEXT_BYTES > ram_size) continue;
+        settle(at, CONTEXT_BYTES);
+        u8 *p = ram + at;
+        u32 w0 = be32(p), w1 = be32(p + 4), w9 = be32(p + 36);
+        set_field(w0, 20, 2, 0);  // input buffers 0 and 1 not valid
+        set_field(w0, 27, 5, 0);  // the output ring's write offset
+        set_field(w1, 31, 1, 0);  // the output buffer not valid
+        set_field(w9, 0, 5, 0);   // its read offset
+        put_be32(p, w0);
+        put_be32(p + 4, w1);
+        put_be32(p + 36, w9);
+        jsm::g_ram_write_log.note(p, CONTEXT_BYTES); // the emulator's store: the log's protection misses it
     }
 }
 

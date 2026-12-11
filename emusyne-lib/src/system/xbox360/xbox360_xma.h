@@ -42,8 +42,14 @@ struct xma_decoder {
     // The contexts kicked and not stopped since, a bit each.
     std::array<u32, 10> running{};
     void kick(u32 word, u32 bits);
-    // A lock or a clear: the contexts stop (their decoding kept: xbox360_xma.cpp, serve).
-    void stop(u32 word, u32 bits, bool clear);
+    // A lock or a clear: the contexts stop (a lock keeps their decoding: xbox360_xma.cpp, serve). A
+    // clear (`ram` and the context array given) also lets go of their buffers in the context itself:
+    // input buffers 0 and 1 and the output buffer no longer valid, the output ring's write and read
+    // offsets 0 (Xenia's notes, documentation: XmaContext::Clear), and the decoder's own state for
+    // them dropped. It had kept them: a game reusing a cleared context with fresh buffers then met the
+    // old offsets (Tomb Raider's and Deus Ex's XMA playback hung, write 0 and read 30 with the output
+    // not valid, its reader waiting for samples for ever).
+    void stop(u32 word, u32 bits, bool clear, u8 *ram = nullptr, u64 ram_size = 0, u32 context_array = 0);
 
     // Every running context served: as many frames decoded and subframes written as its input and
     // its output ring's room allow. `ram` is physical memory (guest byte order). The contexts are

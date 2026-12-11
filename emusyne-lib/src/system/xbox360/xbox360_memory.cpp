@@ -844,8 +844,11 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
     } else if (writing) {
         const u32 reg = static_cast<u32>(swap_lanes(value, 4));
         // A lock (+0x240-0x264) or clear (+0x280-0x2A4) stops the contexts it names.
-        if (device == xma_bar && !(offset & 3) && ((offset >= 0x240 && offset <= 0x264) || (offset >= 0x280 && offset <= 0x2a4)))
-            xmad.stop((offset - (offset >= 0x280 ? 0x280 : 0x240)) / 4, reg, offset >= 0x280);
+        if (device == xma_bar && !(offset & 3) && ((offset >= 0x240 && offset <= 0x264) || (offset >= 0x280 && offset <= 0x2a4))) {
+            u32 array = 0;
+            if (!xma.peek(0x0, array)) array = 0;
+            xmad.stop((offset - (offset >= 0x280 ? 0x280 : 0x240)) / 4, reg, offset >= 0x280, ram, ram ? RAM_SIZE : 0, array);
+        }
         ok = device == pci_bridge_bar ? pci_bridge.write(offset, reg, why, sizeof why)
              : device == bridge ? xenos_bridge.write(offset, reg, why, sizeof why)
              : device == gpu  ? xenos_gpu.write(offset, reg, why, sizeof why)
