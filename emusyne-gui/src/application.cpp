@@ -19503,6 +19503,9 @@ static int vulkan_main(imgui_emusyne_app &app) {
     // Android's Back (a phone's gesture, some pads' button) otherwise ends the activity.
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
 #endif
+    // Controllers drive the game with the window in the background too (another app in front, the
+    // window on another screen): SDL otherwise drops their events while no window of ours has focus.
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     // A Flatpak's windows carry its app ID (Wayland's app_id, X11's class), so the desktop matches them to
     // its desktop entry and icon.
     if (const char *flatpak_id = std::getenv("FLATPAK_ID"); flatpak_id && *flatpak_id && host().flatpak)
