@@ -2496,8 +2496,9 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
     // where an element saturated: judged on the input against the bounds scaled down (a result
     // of -2^31 is not saturated), signed: x >= 2^(31-s) or x < -2^(31-s); unsigned: x >= 2^(32-s)
     // or x <= -2^-s. NaN compares false. A denormal input truncates to 0 either way.
-    if (!v128 && (id == op_id::vctsxs || id == op_id::vctuxs) && L.vscr) {
-        const bool sign = id == op_id::vctsxs;
+    // vcfpsxws128 and vcfpuxws128 are the same (ppc_vmx.cpp's ctx, UIMM in the same bits).
+    if (((!v128 && (id == op_id::vctsxs || id == op_id::vctuxs)) || id == op_id::vcfpsxws128 || id == op_id::vcfpuxws128) && L.vscr) {
+        const bool sign = id == op_id::vctsxs || id == op_id::vcfpsxws128;
         const u32 s = (op >> 16) & 31;
         uses_vec = true;
         vbase();
@@ -2594,6 +2595,84 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
             vst(0, d);
             return result::done;
         }
+    }
+    // vupkhsb128/vupklsb128: vA 0 the byte unpacks, 0x60 the halfword ones (ppc_vmx.cpp's
+    // unpack128); any other vA the machine's (it stops there). Thread 4's in Dishonored's cell, ~29
+    // million calls into C a run before.
+    if (v128 && (bid == op_id::vupkhsb || bid == op_id::vupklsb) && (va == 0 || va == 0x60)) {
+        uses_vec = true;
+        vbase();
+        vld(0, vb);
+        const bool low = bid == op_id::vupklsb;
+        if (va == 0) {
+            a.rev32_16b(0, 0);
+            if (low) a.sxtl2_8h(1, 0);
+            else a.sxtl_8h(1, 0);
+            a.rev32_8h(1, 1);
+        } else {
+            a.rev32_8h(0, 0);
+            if (low) a.sxtl2_4s(1, 0);
+            else a.sxtl_4s(1, 0);
+        }
+        vst(1, d);
+        return result::done;
+    }
+    // vpkshus (and vpkshus128): signed halfwords to unsigned bytes, saturating, vA's then vB's (as
+    // vpkuhum's element order). VSCR[SAT] where a halfword lay outside 0-255: its byte widened back
+    // differs.
+    if (bid == op_id::vpkshus && L.vscr) {
+        uses_vec = true;
+        vbase();
+        vld(0, va);
+        vld(1, vb);
+        a.rev32_8h(0, 0);
+        a.rev32_8h(1, 1);
+        a.sqxtun_8b(2, 0);
+        a.sqxtun2_16b(2, 1);
+        a.uxtl_8h(3, 2);
+        a.uxtl2_8h(4, 2);
+        a.cmeq_8h(3, 3, 0);
+        a.cmeq_8h(4, 4, 1);
+        a.and_16b(3, 3, 4);
+        a.uminv_16b(3, 3);
+        a.fmov_w_s(T0, 3);
+        a.cmp_imm(T0, 0xff, false);
+        a.cset(T0, NE, false);
+        a.ldr_off(T1, CPU, L.vscr, 4);
+        a.orr(T1, T1, T0, false);
+        a.str_off(T1, CPU, L.vscr, 4);
+        a.rev32_16b(2, 2);
+        vst(2, d);
+        return result::done;
+    }
+    // Byte and halfword shifts by each element of vB modulo the element's bits (its low three or
+    // four bits), negated for the right shifts: each lane against its own (the two registers'
+    // lanes in the same order, so the storage order does not matter).
+    if (!v128 && (id == op_id::vslb || id == op_id::vsrb || id == op_id::vsrab || id == op_id::vslh || id == op_id::vsrh ||
+                  id == op_id::vsrah)) {
+        const bool half = id == op_id::vslh || id == op_id::vsrh || id == op_id::vsrah;
+        const bool left = id == op_id::vslb || id == op_id::vslh, arithmetic = id == op_id::vsrab || id == op_id::vsrah;
+        uses_vec = true;
+        vbase();
+        vld(0, va);
+        vld(1, vb);
+        a.movz(T0, half ? 15 : 7, 0, false);
+        if (half) a.dup_8h_w(2, T0);
+        else a.dup_16b_w(2, T0);
+        a.and_16b(1, 1, 2);
+        if (!left) {
+            if (half) a.neg_8h(1, 1);
+            else a.neg_16b(1, 1);
+        }
+        if (half) {
+            if (arithmetic) a.sshl_8h(0, 0, 1);
+            else a.ushl_8h(0, 0, 1);
+        } else {
+            if (arithmetic) a.sshl_16b(0, 0, 1);
+            else a.ushl_16b(0, 0, 1);
+        }
+        vst(0, d);
+        return result::done;
     }
     if (bid == op_id::vspltisw) {
         uses_vec = true;

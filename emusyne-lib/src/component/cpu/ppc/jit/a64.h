@@ -271,6 +271,19 @@ struct buffer {
     void xtn_4h(u32 vd, u32 vn) { put(0x0E612800u | vn << 5 | vd); }
     void xtn2_8h(u32 vd, u32 vn) { put(0x4E612800u | vn << 5 | vd); }
     void xtn_8b(u32 vd, u32 vn) { put(0x0E212800u | vn << 5 | vd); }
+    // Saturating narrows (signed halfwords to unsigned bytes), the zero-extending widens, and the
+    // byte and halfword compares, shifts and negations the VMX element ops need.
+    void sqxtun_8b(u32 vd, u32 vn) { put(0x2E212800u | vn << 5 | vd); }
+    void sqxtun2_16b(u32 vd, u32 vn) { put(0x6E212800u | vn << 5 | vd); }
+    void uxtl_8h(u32 vd, u32 vn) { put(0x2F08A400u | vn << 5 | vd); }
+    void uxtl2_8h(u32 vd, u32 vn) { put(0x6F08A400u | vn << 5 | vd); }
+    void cmeq_8h(u32 vd, u32 vn, u32 vm) { put(0x6E608C00u | vm << 16 | vn << 5 | vd); }
+    void ushl_16b(u32 vd, u32 vn, u32 vm) { put(0x6E204400u | vm << 16 | vn << 5 | vd); }
+    void ushl_8h(u32 vd, u32 vn, u32 vm) { put(0x6E604400u | vm << 16 | vn << 5 | vd); }
+    void sshl_16b(u32 vd, u32 vn, u32 vm) { put(0x4E204400u | vm << 16 | vn << 5 | vd); }
+    void sshl_8h(u32 vd, u32 vn, u32 vm) { put(0x4E604400u | vm << 16 | vn << 5 | vd); }
+    void neg_16b(u32 vd, u32 vn) { put(0x6E20B800u | vn << 5 | vd); }
+    void neg_8h(u32 vd, u32 vn) { put(0x6E60B800u | vn << 5 | vd); }
     void xtn2_16b(u32 vd, u32 vn) { put(0x4E212800u | vn << 5 | vd); }
     // ext vd.16b, vn.16b, vm.16b, #bytes: (vm:vn) shifted right by `bytes`.
     void ext_16b(u32 vd, u32 vn, u32 vm, u32 bytes) { put(0x6E000000u | vm << 16 | (bytes & 15) << 11 | vn << 5 | vd); }
