@@ -838,6 +838,7 @@ struct core final : jsm_system {
     void profile_begin();
     void profile_end();
     u64 profile_capture_ticks{}, profile_capture_bytes{};
+    std::array<u64, 8> profile_tlb_events{};
     // GPU register writes from guest code: the counter's ticks waiting for the GPU's lock, and inside.
     std::atomic<u64> gpu_write_wait_ticks{}, gpu_write_ticks{};
     u64 profile_write_wait{}, profile_write{}, profile_renderer_wait{};

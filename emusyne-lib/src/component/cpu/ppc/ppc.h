@@ -182,6 +182,15 @@ struct bus {
 // entry is tagged with the LPID it was written under. CBE Registers v1.5 12.1.10-12.1.12; CBE
 // Programming Handbook v1.1 4.2.7.
 static constexpr u32 TLB_CLASSES = 256, TLB_WAYS = 4;
+// The TLB's events, all cores (a profiler's deltas, XBOX360_GUEST_PROFILE): commits (the hypervisor's
+// reloads) by page size (4 KB, 64 KB, 1 MB, 16 MB) and those of a page its class's victims still held,
+// invalidations (tlbie/tlbiel) and those of a whole class.
+struct tlb_event_counts {
+    std::atomic<u64> commits{}, commits_of_victims{}, invalidations{}, class_invalidations{};
+    std::array<std::atomic<u64>, 4> commits_by_size{};
+};
+extern tlb_event_counts tlb_counts;
+
 struct tlb_entry {
     u64 vpn{}, rpn{};  // the TLB_VPN and TLB_RPN words as committed; V is vpn's low bit
     u64 vsid{};        // VA[15:51]

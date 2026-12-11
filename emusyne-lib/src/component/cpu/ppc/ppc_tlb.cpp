@@ -85,6 +85,8 @@ u32 core::large_page_shift(bool lp) {
     }
 }
 
+tlb_event_counts tlb_counts;
+
 void core::tlb_drop(u32 slot) {
     tlb_entry &e = shared->tlb[slot];
     if (!e.valid()) return;
@@ -134,6 +136,7 @@ void core::tlb_commit() {
 }
 
 void core::tlb_commit_held() {
+    tlb_counts.commits.fetch_add(1, std::memory_order_relaxed);
     const u64 index = regs.tlb_access[1], vpn = regs.tlb_access[2], rpn = regs.tlb_access[3];
     const u32 ti = (index >> 4) & 0xff, ts = index & 0xf, lvpn = (index >> 45) & 7;
     if (!ts) {
@@ -222,9 +225,12 @@ void core::tlb_commit_held() {
     if (victims_on && e.valid()) {
         // The page coming back: its victim goes (the commit's notice covers the page).
         for (tlb_entry &v : shared->tlb_victim[ti])
-            if (v.valid() && v.vsid == e.vsid && v.lpid == e.lpid && v.shift == e.shift && v.offset_page == e.offset_page)
+            if (v.valid() && v.vsid == e.vsid && v.lpid == e.lpid && v.shift == e.shift && v.offset_page == e.offset_page) {
                 v.vpn &= ~1ull;
+                tlb_counts.commits_of_victims.fetch_add(1, std::memory_order_relaxed);
+            }
     }
+    if (e.valid()) tlb_counts.commits_by_size[e.shift == 12 ? 0 : e.shift == 16 ? 1 : e.shift == 20 ? 2 : 3].fetch_add(1, std::memory_order_relaxed);
     for (u32 way = 0; way < TLB_WAYS; ++way) {
         if (!(ts & (8u >> way))) continue;
         const u32 slot = ti * TLB_WAYS + way;
@@ -372,7 +378,9 @@ void core::tlb_invalidate(u64 rb, bool large, bool) {
 }
 
 void core::tlb_invalidate_held(u64 rb, bool large) {
+    tlb_counts.invalidations.fetch_add(1, std::memory_order_relaxed);
     if ((rb >> 11) & 1) {
+        tlb_counts.class_invalidations.fetch_add(1, std::memory_order_relaxed);
         const u32 cls = static_cast<u32>((rb >> 12) & 0xff), base = cls * TLB_WAYS;
         for (u32 way = 0; way < TLB_WAYS; ++way) tlb_drop(base + way);
         if (victims_on)

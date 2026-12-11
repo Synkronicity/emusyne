@@ -3151,6 +3151,10 @@ void core::profile_begin() {
         if (xenos_gpu.cp.renderer.times)
             xenos_gpu.cp.renderer.times(xenos_gpu.cp.renderer.context, profile_renderer[0], profile_renderer[1], profile_renderer[2]);
         profile_tlb_precise = precise_tlb_changes;
+        profile_tlb_events = {PPC::tlb_counts.commits.load(), PPC::tlb_counts.commits_of_victims.load(), PPC::tlb_counts.invalidations.load(),
+                              PPC::tlb_counts.class_invalidations.load(), PPC::tlb_counts.commits_by_size[0].load(),
+                              PPC::tlb_counts.commits_by_size[1].load(), PPC::tlb_counts.commits_by_size[2].load(),
+                              PPC::tlb_counts.commits_by_size[3].load()};
         profile_generations = mapping_changes;
         profile_generation_causes = generation_causes;
         for (u32 k = 0; k < 3; ++k) {
@@ -3254,6 +3258,16 @@ void core::profile_end() {
             }
             std::fprintf(stderr, "[xbox360 profile] translation changes a second: %.0f TLB entries page by page, %.0f new generations\n",
                          (precise_tlb_changes - profile_tlb_precise) / secs, (mapping_changes - profile_generations) / secs);
+            {
+                const std::array<u64, 8> now_tlb = {PPC::tlb_counts.commits.load(), PPC::tlb_counts.commits_of_victims.load(),
+                                                    PPC::tlb_counts.invalidations.load(), PPC::tlb_counts.class_invalidations.load(),
+                                                    PPC::tlb_counts.commits_by_size[0].load(), PPC::tlb_counts.commits_by_size[1].load(),
+                                                    PPC::tlb_counts.commits_by_size[2].load(), PPC::tlb_counts.commits_by_size[3].load()};
+                const auto t = [&](size_t i) { return static_cast<double>(now_tlb[i] - profile_tlb_events[i]) / secs; };
+                std::fprintf(stderr, "[xbox360 profile] the TLB a second: %.0f commits (4 KB %.0f, 64 KB %.0f, 1 MB %.0f, 16 MB %.0f; of a page its "
+                                     "victims still held %.0f), %.0f invalidations (%.0f of a whole class)\n",
+                             t(0), t(4), t(5), t(6), t(7), t(1), t(2), t(3));
+            }
             print_generation_causes(&profile_generation_causes, secs);
             std::fprintf(stderr, "[xbox360 profile] the memory layer a second: %.0f faults (%.0f read maps, %.0f write maps), %.0f contexts evicted, "
                                  "%.0f dispatch publishes, %.0f dispatch faults, %.0f code invalidations\n",
