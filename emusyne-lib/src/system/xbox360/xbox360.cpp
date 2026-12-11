@@ -1401,6 +1401,13 @@ void core::free_stop() {
             if (map) std::fclose(map);
             if (fd >= 0) ::close(fd);
         }
+        for (u32 n = 0; n < 2; ++n)
+            if (const sata_hold &h = sata_holds[n]; h.moves.load())
+                std::fprintf(stderr, "[xbox360] SATA %s transfers held their guest thread: %llu moves, %.1f ms in all, worst %.2f ms, "
+                                     "%llu over 1 ms, %llu over 5 ms\n",
+                             n ? sata_hdd.name : sata_dvd.name, static_cast<unsigned long long>(h.moves.load()), h.ns.load() / 1e6,
+                             h.worst_ns.load() / 1e6, static_cast<unsigned long long>(h.over_1ms.load()),
+                             static_cast<unsigned long long>(h.over_5ms.load()));
         for (const SATA::port *p : {&sata_dvd, &sata_hdd})
             std::fprintf(stderr, "[xbox360] SATA %s: status %02x error %02x command count %02x, interrupt %d (seen %d, nIEN %d); "
                                  "bus master command %02x status %02x\n",

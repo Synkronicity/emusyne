@@ -1,6 +1,7 @@
 #include <optional>
 #include "helpers/ram_write_log.h"
 #include <atomic>
+#include <ctime>
 #include <bit>
 #include <cstdio>
 #include <cstring>
@@ -445,7 +446,29 @@ void core::sata_move(SATA::port &port) {
             jsm::g_ram_write_log.note(m->ram + address, bytes);
             return true;
         }};
+    const auto started = std::chrono::steady_clock::now();
     port.run_dma(mem);
+    {
+        const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
+        sata_hold &h = sata_holds[&port == &sata_dvd ? 0 : 1];
+        h.moves.fetch_add(1, std::memory_order_relaxed);
+        h.ns.fetch_add(ns, std::memory_order_relaxed);
+        for (u64 worst = h.worst_ns.load(std::memory_order_relaxed); ns > worst && !h.worst_ns.compare_exchange_weak(worst, ns);) {}
+        if (ns > 1'000'000) h.over_1ms.fetch_add(1, std::memory_order_relaxed);
+        if (ns > 5'000'000) {
+            // Each long one (the first 500), to set beside a stutter in a recording: its port, how long,
+            // the guest thread it held, and the wall clock's time.
+            if (h.over_5ms.fetch_add(1, std::memory_order_relaxed) < 500) {
+                const auto wall = std::chrono::system_clock::now();
+                const std::time_t t = std::chrono::system_clock::to_time_t(wall);
+                std::tm local{};
+                localtime_r(&t, &local);
+                const int ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(wall.time_since_epoch()).count() % 1000);
+                std::fprintf(stderr, "[xbox360] %02d:%02d:%02d.%03d SATA %s transfer held guest thread %u for %.1f ms\n", local.tm_hour,
+                             local.tm_min, local.tm_sec, ms, port.name, static_cast<unsigned>(&cpu() - threads.data()), ns / 1e6);
+            }
+        }
+    }
     if (port.irq_rose()) {
         if (sata_trace) std::printf("[sata] %s interrupt (status %02x)\n", port.name, port.drive.status);
         pci_interrupt(&port == &sata_dvd ? 1 : 2);

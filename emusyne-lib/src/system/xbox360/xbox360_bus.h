@@ -962,6 +962,13 @@ private:
         bool released{};
     };
     std::array<sata_delay, 2> sata_delays{};
+    // How long each port's transfers held the guest thread that started them (sata_move runs the copy in
+    // place, the disc image's pages faulted in as it reads): moves, host nanoseconds in all and at most,
+    // and those over 1 ms and 5 ms. Printed at the end of a run (DVD, disk).
+    struct sata_hold {
+        std::atomic<u64> moves{}, ns{}, worst_ns{}, over_1ms{}, over_5ms{};
+    };
+    std::array<sata_hold, 2> sata_holds{};
     bool ehci_access(u32 which, u32 offset, u32 io, u32 size, bool writing, u64 &value);
     // An EHCI controller's interrupt line, raised through its routing slot (5, 7) on a rising edge.
     void ehci_interrupt(u32 which);
