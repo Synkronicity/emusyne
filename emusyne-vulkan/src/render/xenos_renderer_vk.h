@@ -196,7 +196,10 @@ private:
     void close_pack();
     // A pipeline the pack's compile threads built or are building: theirs, waited for; null where
     // the worker is to build it (they then will not).
-    VkPipeline pack_take(u64 key);
+    // `async` (a draw's own pipeline, async_pipelines): one not begun goes to the front of its
+    // thread's queue, one being built is waited for 2 ms at most, and `not_ready` says the draw
+    // is to go without it.
+    VkPipeline pack_take(u64 key, bool async, bool &not_ready);
     void pack_note(const recipe &r, const XBOX360::XENOS::shader &vs, const XBOX360::XENOS::shader &ps);
     // A batch's draws whose pipelines are new, before it is recorded: each to the front of the pack's
     // compile threads' queues, so a level's first pipelines build side by side rather than one at a
@@ -210,6 +213,16 @@ private:
     // built, and the waits for them (XBOX360_PIPELINE_REPORT=1 prints them at teardown).
     u64 draw_builds{}, draw_build_ns{}, draw_build_max_ns{}, pack_hits{}, pack_waits{}, pack_wait_ns{};
     u64 stall_lines{}; // draws' pipeline stalls logged, stamped (the first 2000)
+    // Draws never wait for their pipeline (XBOX360_ASYNC_PIPELINES=0: they do): one not built yet
+    // is queued for the pack's compile threads and the draw left out until it is (a moment's missing
+    // effect, where waiting had stood the game still: Deus Ex's walks, 0.8-1.3 s a pipeline on the
+    // efficiency cores, gaps of up to 5 s). pipeline() sets pipeline_not_ready for such a draw.
+    bool async_pipelines = [] {
+        const char *v = std::getenv("XBOX360_ASYNC_PIPELINES");
+        return !(v && v[0] == '0');
+    }();
+    bool pipeline_async{}, pipeline_not_ready{};
+    u64 draws_left_out{}, left_out_lines{};
     VkSampler sampler(const u32 *fetch, bool nearest_only = false);
     bool float_filterable();
     // The host format of the "as 16:16:16:16" textures: 16-bit unsigned normalised where the device

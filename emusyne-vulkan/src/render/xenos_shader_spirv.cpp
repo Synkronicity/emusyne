@@ -609,8 +609,14 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
     return made;
 }
 
+// The driver caches' stamp (xenos_renderer: the skeletons' words are mixed in after). It had been this
+// file's compile time, so every build that rebuilt it (any change to xenos_draw.h) dropped every
+// game's driver caches and the pack's threads built every pipeline again from nothing at the next
+// start (Deus Ex: 0.8-1.3 s each on the efficiency cores, draws waiting on them for seconds). A
+// driver's pipeline cache is keyed by the shaders' own code (MoltenVK by each SPIR-V module's size and
+// hash): a translator that writes other code misses it and builds, so a stale entry is never used.
+// Raise TRANSLATOR_CACHE_VERSION only to drop the caches on purpose (their size, a driver's fault).
 u64 xenos_shader_generator::build_stamp() {
-    u64 h = 0xcbf29ce484222325ull;
-    for (const char *c = __DATE__ " " __TIME__; *c; ++c) h = (h ^ static_cast<u8>(*c)) * 0x100000001b3ull;
-    return h;
+    constexpr u64 TRANSLATOR_CACHE_VERSION = 1;
+    return 0xcbf29ce484222325ull ^ (TRANSLATOR_CACHE_VERSION * 0x100000001b3ull);
 }

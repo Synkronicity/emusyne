@@ -1919,12 +1919,29 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
                                     const formats *in_pass) {
     const recipe r = recipe_of(c, interpolators, param_gen, in_pass);
     const u64 key = r.key();
+    pipeline_not_ready = false;
     if (const auto found = pipelines.find(key); found != pipelines.end()) return found->second;
     // Built ahead by the shader pack's threads (from an earlier run's pack, or this batch's lookahead,
     // whose recipe the pack keeps now).
-    if (const VkPipeline p = pack_take(key)) {
+    const bool async = pipeline_async && async_pipelines && pack && !r.wire;
+    bool not_ready = false;
+    if (const VkPipeline p = pack_take(key, async, not_ready)) {
         if (!r.wire) pack_note(r, *c.vs, *c.ps);
         return pipelines[key] = p;
+    }
+    if (async && !not_ready) {
+        // Unknown to the pack: queued for its threads (the batch's lookahead queues most first).
+        pack_ahead(c);
+        bool queued = false;
+        if (const VkPipeline p = pack_take(key, true, queued)) { // built in the meantime
+            pack_note(r, *c.vs, *c.ps);
+            return pipelines[key] = p;
+        }
+        not_ready = queued;
+    }
+    if (not_ready) {
+        pipeline_not_ready = true;
+        return VK_NULL_HANDLE;
     }
     // Built here, the draw waiting: a stall the pack spares the next run.
     const auto start = std::chrono::steady_clock::now();
@@ -4969,16 +4986,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         }
 
         // A draw.
-        // Its shaders, its pipeline.
-        u32 interpolators, param_gen;
-        draw_inputs(c, interpolators, param_gen);
-        const VkPipeline own_pipeline = pipeline(c, interpolators, param_gen, error);
-        if (!own_pipeline) return fail("xenos renderer: a draw's shaders or pipeline");
-
-        // Its vertex buffers. The kept buffers it brings the bytes of (vertex_keys with a copy), made
-        // once; where every stream it reads is in one kept buffer, that buffer bound as it is (the
-        // common case: no copy at all); else its streams one after another in a buffer of its own.
-        std::array<u32, 96> vertex_base{};
+        // The kept vertex buffers it brings the bytes of (vertex_keys with a copy): made once, first,
+        // whether or not it is drawn (a later command names them without their bytes).
         for (u32 slot = 0; slot < 96; ++slot) {
             const u64 key = c.vertex_keys[slot];
             const i32 m = c.vertices[slot];
@@ -4993,6 +5002,29 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             kept_buffers.emplace(key, k);
             ++kept_made;
         }
+        // Its shaders, its pipeline: one not built yet (async_pipelines) queued, the draw left out.
+        u32 interpolators, param_gen;
+        draw_inputs(c, interpolators, param_gen);
+        pipeline_async = true;
+        const VkPipeline own_pipeline = pipeline(c, interpolators, param_gen, error);
+        pipeline_async = false;
+        if (!own_pipeline && pipeline_not_ready) {
+            ++draws_left_out;
+            if (left_out_lines < 200) {
+                ++left_out_lines;
+                char stamp[16];
+                wall_stamp(stamp);
+                std::fprintf(stderr, "[xenos] %s a draw left out: its pipeline is being built (%llu left out so far)\n", stamp,
+                             static_cast<unsigned long long>(draws_left_out));
+            }
+            continue;
+        }
+        if (!own_pipeline) return fail("xenos renderer: a draw's shaders or pipeline");
+
+        // Its vertex buffers (the kept ones it brings were made above, before its pipeline); where every
+        // stream it reads is in one kept buffer, that buffer bound as it is (the common case: no copy at
+        // all); else its streams one after another in a buffer of its own.
+        std::array<u32, 96> vertex_base{};
         u64 one_key = 0;
         bool one_kept = true, any_stream = false;
         for (u32 slot = 0; slot < 96 && one_kept; ++slot) {

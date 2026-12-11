@@ -1,6 +1,7 @@
 #include "render/xenos_renderer_vk.h"
 
 #ifdef JSM_VULKAN
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -377,6 +378,12 @@ void xenos_renderer::open_pack() {
         for (u32 i = 0; i < MAX_CACHES; ++i) total += ch.bytes[i];
         cache_good = !std::memcmp(ch.magic, cache_header{}.magic, sizeof ch.magic) && ch.stamp == translator_stamp &&
                      ch.caches <= MAX_CACHES && total == cached.size() - sizeof ch;
+        // Kept across builds (build_stamp), entries no longer used add up as the translator changes,
+        // and MoltenVK reads them all at the start: past 128 MB, dropped and grown again.
+        if (cache_good && cached.size() > (size_t{128} << 20)) {
+            std::fprintf(stderr, "[xenos] the driver caches have grown to %.0f MB: dropped, grown again from this run\n", cached.size() / 1048576.0);
+            cache_good = false;
+        }
     }
     size_t at = sizeof ch;
     const auto make_cache = [&](u32 part) {
@@ -419,13 +426,36 @@ void xenos_renderer::open_pack() {
         p.threads.emplace_back([pack = pack, this, i] { pack->run(*this, i); });
 }
 
-VkPipeline xenos_renderer::pack_take(u64 key) {
+VkPipeline xenos_renderer::pack_take(u64 key, bool async, bool &not_ready) {
+    not_ready = false;
     if (!pack) return VK_NULL_HANDLE;
     shader_pack &p = *pack;
     std::unique_lock held(p.lock);
-    if (p.pending.erase(key)) return VK_NULL_HANDLE; // not begun: the draw builds it
+    if (p.pending.count(key)) {
+        if (!async) {
+            p.pending.erase(key);
+            return VK_NULL_HANDLE; // not begun: the draw builds it
+        }
+        // Not begun: to the front of its thread's queue, on the faster cores, the draw not waiting.
+        auto &queue = p.queues[key % p.queues.size()];
+        const auto it = std::find_if(queue.begin(), queue.end(), [&](const shader_pack::job &j) { return j.key == key; });
+        if (it != queue.end() && it != queue.begin()) {
+            shader_pack::job j = *it;
+            j.ahead = true;
+            queue.erase(it);
+            queue.push_front(j);
+            p.changed.notify_all();
+        }
+        not_ready = true;
+        return VK_NULL_HANDLE;
+    }
     if (p.building.count(key)) {
         const auto start = clock_type::now();
+        // Async: a moment's wait (one nearly done), then the draw goes without it.
+        if (async && !p.changed.wait_for(held, std::chrono::milliseconds(2), [&] { return !p.building.count(key); })) {
+            not_ready = true;
+            return VK_NULL_HANDLE;
+        }
         // Said every 5 s the draw waits (a compile thread stuck would stop the machine: once, a GUI run's
         // first after a build stood still ~11 minutes at a level load, not seen again).
         for (u32 seconds = 5; !p.changed.wait_for(held, std::chrono::seconds(5), [&] { return !p.building.count(key); }); seconds += 5)
