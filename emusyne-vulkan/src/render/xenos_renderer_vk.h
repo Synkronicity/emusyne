@@ -457,6 +457,9 @@ private:
         std::vector<target_dump> dumps;
         // For XBOX360_RENDER_TIMES: each command's kind (0 draw, 1 resolve with a copy, 2 clear).
         std::vector<u8> kinds;
+        // XBOX360_RENDER_TIMES=3: each draw's shaders (pixel, vertex) and its pixel shader's words.
+        struct draw_key { u64 ps{}, vs{}; u32 ps_words{}; };
+        std::vector<draw_key> draw_keys;
         bool traced{};
         // XBOX360_BATCH_LOG: what the batch's command buffer holds (draws, resolves, render passes
         // begun, EDRAM copy regions and copies, texture decodes, resolve encodes, texture uploads).

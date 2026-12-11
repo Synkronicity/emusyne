@@ -1259,6 +1259,9 @@ struct job_times {
     std::array<u64, 5> pass_ends{};
     // Passes by target (width, height, samples, formats) and draws a pass: time and count.
     std::map<std::tuple<u32, u32, u32, u32, u32>, std::pair<double, u64>> pass_ms;
+    // =3: draws' GPU time by their shaders (pixel, vertex), since the last print.
+    struct shader_time { double ms{}, longest{}; u64 n{}; u32 ps_words{}; };
+    std::map<std::pair<u64, u64>, shader_time> by_shader;
     double batches_gpu{}, batches_gpu_printed{};
     clock_point_holder last_print{};
     double targets{}, record{}, gpu{}, readback{}, empty_ms{}, waited{};
@@ -1271,6 +1274,19 @@ struct job_times {
     using clock = std::chrono::steady_clock;
     static double ms(clock::time_point a, clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
     void print() {
+        if (each && !by_shader.empty()) {
+            std::vector<std::pair<std::pair<u64, u64>, shader_time>> v(by_shader.begin(), by_shader.end());
+            std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second.ms > b.second.ms; });
+            double all = 0;
+            for (const auto &e : v) all += e.second.ms;
+            std::fprintf(stderr, "[xenos draw times] draws' GPU time %.0f ms since the last, by shaders (pixel, vertex):\n", all);
+            for (size_t i = 0; i < v.size() && i < 12; ++i)
+                std::fprintf(stderr, "[xenos draw times]   ps %016llx (%u words) vs %016llx: %.1f ms in %llu draws (%.3f ms each, the longest %.3f)\n",
+                             static_cast<unsigned long long>(v[i].first.first), v[i].second.ps_words,
+                             static_cast<unsigned long long>(v[i].first.second), v[i].second.ms,
+                             static_cast<unsigned long long>(v[i].second.n), v[i].second.ms / std::max<u64>(1, v[i].second.n), v[i].second.longest);
+            by_shader.clear();
+        }
         std::fprintf(stderr, "[xenos times] %llu jobs, %llu commands, %llu resolves: targets %.0f ms, record %.0f ms, submit %.0f ms, fence waits %.0f ms, readback %.0f ms, empty submits %.0f ms; "
                      "GPU: uploads %.0f ms, %llu draws %.0f ms, resolves %.0f ms, clears %.0f ms; EDRAM copy regions %llu\n",
                      (unsigned long long)jobs, (unsigned long long)commands, (unsigned long long)resolves, targets, record, gpu, waited, readback, empty_ms,
@@ -3158,6 +3174,13 @@ void xenos_renderer::retire(in_flight &slot) {
             if (slot.kinds[n] == 0) {
                 times.draws_gpu += t;
                 ++times.draws;
+                if (n < slot.draw_keys.size() && slot.draw_keys[n].ps) {
+                    auto &v = times.by_shader[{slot.draw_keys[n].ps, slot.draw_keys[n].vs}];
+                    v.ms += t;
+                    ++v.n;
+                    v.longest = std::max(v.longest, t);
+                    v.ps_words = slot.draw_keys[n].ps_words;
+                }
             } else if (slot.kinds[n] == 1) {
                 times.resolves_gpu += t;
             } else {
@@ -5615,10 +5638,15 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         slot.makeup[0] += c.what == X::render_command::kind::draw;
         slot.makeup[1] += c.what == X::render_command::kind::resolve && c.copy;
     }
+    slot.draw_keys.clear();
     if (queries)
         for (const auto &c : commands) {
             slot.kinds.push_back(c.what != X::render_command::kind::resolve ? 0 : c.copy ? 1 : 2);
             slot.traced |= c.traced;
+            if (times.each)
+                slot.draw_keys.push_back(c.what == X::render_command::kind::draw && c.ps && c.vs
+                                             ? decltype(slot.draw_keys)::value_type{c.ps->hash, c.vs->hash, static_cast<u32>(c.ps->words.size())}
+                                             : decltype(slot.draw_keys)::value_type{});
         }
     batch_done = true;
     // What the cache keeps is the command processor's choice (texture_index, drop_textures):
