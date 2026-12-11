@@ -249,8 +249,13 @@ void xma_decoder::serve(u32 index, u32 w[16], u8 *ram, u64 ram_size) {
     // The stream picks up where the decoder left it, or starts again: the guest moved the read
     // offset or the current buffer (a new sound, a seek), so the overlap and any subframes not
     // yet written are dropped. (The hardware keeps this state in the context's work buffer; a
-    // lock or clear does not lose it: the dashboard clears its context between frames.)
-    if (c.left && (field(w[2], 0, 26) != c.left_offset || field(w[4], 31, 1) != c.left_current)) {
+    // lock keeps it.) Only where there is input to start again from: at a stream's end an XMA
+    // library tidies its copy of the context (Deus Ex's, under its lock: the input addresses and
+    // the current buffer cleared once neither buffer is valid) and writes it back, and the last
+    // subframes, decoded and not yet written, had been dropped with it; its reader then waited for
+    // ever for the samples it was owed (Deus Ex at ~frame 6,650, and in the owner's GUI).
+    if (c.left && (field(w[0], 20, 1) || field(w[0], 21, 1)) &&
+        (field(w[2], 0, 26) != c.left_offset || field(w[4], 31, 1) != c.left_current)) {
         c.stream.clear();
         c.state_id = ::XMA::CLEAR_STATE;
         c.deferred.reset();
