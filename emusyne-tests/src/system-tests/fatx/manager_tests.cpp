@@ -460,6 +460,31 @@ void imports_for_chosen_eeprom(const fs::path &work, const char *name, const std
         check(opened && signed_for(opened->e, target_key) && !signed_for(opened->e, source_key),
               prefix + "the disk's save is signed for the chosen EEPROM's console: " + error);
     }
+    // The disk's saves by the console that signed them, as an xemu disk is checked before it is played in place: its
+    // save verifies with the target console's EEPROM (here as xemu's, beside the disk) and not with the source's.
+    if (check(write_bytes(folder / "eeprom.bin", target_eeprom), prefix + "xemu's eeprom.bin beside the disk")) {
+        xbox_save_files::save_key_check keys;
+        check(xbox_save_files::check_save_keys(text_of(disk), source_console, the_disc(), {}, keys, error) &&
+                  keys.xemu == 1 && keys.ours == 0 && keys.unverified == 0 && keys.titles_without_game == 0 &&
+                  keys.xemu_eeprom.where == xbox_save_files::EW_beside_disk && keys.xemu_eeprom.bytes == target_eeprom,
+              prefix + "a save only xemu's EEPROM verifies: " + error);
+        check(xbox_save_files::check_save_keys(text_of(disk), picked, the_disc(), {}, keys, error) && keys.ours == 1 &&
+                  keys.xemu == 0,
+              prefix + "a save this console's EEPROM verifies: " + error);
+        check(xbox_save_files::check_save_keys(text_of(disk), {}, the_disc(), {}, keys, error) && keys.xemu == 1 &&
+                  keys.ours == 0,
+              prefix + "with no EEPROM of its own, a save xemu's verifies: " + error);
+        check(xbox_save_files::check_save_keys(text_of(disk), source_console, {}, {}, keys, error) &&
+                  keys.titles_without_game == 1 && keys.xemu == 0,
+              prefix + "a game whose disc is not known is counted apart: " + error);
+        xbox_save_files::console_eeprom given;
+        check(xbox_save_files::nvram_with_eeprom(text_of(disk), target_eeprom, error) &&
+                  xbox_save_files::read_eeprom(text_of(disk) + ".nvram", given, error) && given.bytes == target_eeprom,
+              prefix + "xemu's EEPROM given to the disk's NVRAM file: " + error);
+        std::error_code removed;
+        fs::remove(folder / "eeprom.bin", removed);
+        fs::remove(fs::path(text_of(disk) + ".nvram"), removed);
+    }
 
     std::vector<u8> blank(u64(4) << 20);
     fatx::memory_io blank_io(blank);

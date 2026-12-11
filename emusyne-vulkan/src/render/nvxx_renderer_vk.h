@@ -249,6 +249,18 @@ private:
     bool initialized{};
 
     static constexpr u32 stage_eye_layer = 32u;
+    // tex_info[2]: the stage picks its texel as the card's nearest filter does, in the shader (nearest_texel).
+    static constexpr u32 stage_nearest = 1u << 24;
+    // A stage that reads one texel through the nearest filter: a linear texture whose MAG filter is nearest (it filters
+    // so at any footprint), or a 2D swizzled color texture of one level whose MAG and MIN filters are both nearest.
+    // Cubes, volumes, depth textures and mipmaps keep the host sampler's choice.
+    static bool nearest_reads(const NVxx::graphics::tex_stage_t &tex) {
+        if ((tex.filter >> 24 & 0xf) != 1) return false;
+        const u32 color = (tex.format >> 8) & 0xff, minify = tex.filter >> 16 & 0x3f;
+        if (NVxx::linear_format(color)) return true;
+        return !(tex.format & 4u) && ((tex.format >> 4) & 0xf) != 3 && ((tex.format >> 16) & 0xf) <= 1 &&
+               (minify == 1 || minify == 3 || minify == 5) && !NVxx::depth_texture_bits(color);
+    }
     struct alignas(16) draw_state_gpu {
         std::array<u32, 8> color_icw{}, color_ocw{}, alpha_icw{}, alpha_ocw{};
         std::array<u32, 8> factor0{}, factor1{};
@@ -435,8 +447,9 @@ private:
     [[nodiscard]] colour_write writing_of(const NVxx::graphics::render_state_t &state, NVxx::target_blend target,
                                           bool blender = false) const;
     struct fixed_set {
-        // The second half for the triangle draws with cylinder-wrapped coordinates (fixed_index).
-        static constexpr u32 count = 4 * 2 * 2 * 2 * 2 * 2;
+        // Four quarters (fixed_index): plain, cylinder-wrapped coordinates (triangles), nearest texels picked in the
+        // shader, and both.
+        static constexpr u32 count = 4 * 2 * 2 * 2 * 2 * 2 * 2, quarter = count / 4;
         enum : u8 { waiting, building, built };
         std::array<std::atomic<u8>, count> progress{};
         std::array<VkPipeline, count> pipelines{};
@@ -451,7 +464,7 @@ private:
     };
     std::unique_ptr<fixed_set> fixed{};
     u32 fixed_index(const NVxx::graphics::render_state_t &state, topology assembly, colour_write writing, bool biased,
-                    bool wrap) const;
+                    bool wrap, bool snap) const;
     VkPipeline fixed_pipeline(u32 index);
     void build_fixed(u32 index);
     void start_fixed();

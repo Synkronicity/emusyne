@@ -15,14 +15,16 @@ struct native_region_layout {
         region::stop reason{};
         bool checkpoint{};
         uint8_t park{}, lap{};
-        uint32_t wait_cost{}, wait_mark{};
+        region::wait_costs wait_cost{};
+        uint32_t wait_mark{};
         bool operator==(const edge &) const = default;
     };
     struct block {
         uint32_t first{}, count{}, raw_cycles{};
         region::flow terminal{};
         std::vector<edge> successors;
-        uint32_t wait_cost{}, wait_mark{}; // a call that closes a wait around it (x86_region.h)
+        region::wait_costs wait_cost{}; // a call that closes a wait around it (x86_region.h)
+        uint32_t wait_mark{};
         bool operator==(const block &) const = default;
     };
     std::vector<site> sites;

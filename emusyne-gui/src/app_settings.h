@@ -245,6 +245,9 @@ public:
     // Whether it was chosen as xemu's (Use an xemu hard disk), and noting one.
     bool xbox_disk_from_xemu(const std::string &path) const;
     void note_xbox_disk_from_xemu(const std::string &path);
+    // Whether the question about xemu's placeholder dashboard on the disk at path was answered, and noting it.
+    bool xemu_dashboard_answered(const std::string &path) const;
+    void note_xemu_dashboard_answered(const std::string &path);
 
     // Global UI state
     bool get_fullscreen() const;

@@ -1337,9 +1337,10 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
                 state.window[17] |= tests << (stage * 4);
         }
         const u32 color = (tex.format >> 8) & 0xff;
-        // A linear texture filters with its MAG filter at any footprint; nearest picks a texel from a coordinate an
-        // interpolation can leave a hair either side of a texel edge the card's 1/256 steps land on.
-        if (NVxx::linear_format(color) && (tex.filter >> 24 & 0xf) == 1) state.params[15] |= snap_bit;
+        // A stage read through the nearest filter picks its texel in the shader (nearest_texel): a coordinate an
+        // interpolation leaves a hair either side of a texel edge the card's 1/256 steps land on, and a host sampler's
+        // own tie at an edge, would pick another (issue 22: NVIDIA's text and UI). get_texture marks the stage.
+        if (nearest_reads(tex)) state.params[15] |= snap_bit;
         state.color_key[stage] = raster.color_key[stage];
         state.color_key[4 + stage] = color == 0x03 || color == 0x07 || color == 0x1c || color == 0x1e ? 0x00ffffffu : ~0u;
         // CLAMP_TO_BORDER (address mode 4) to BORDER_COLOR (BORDER_SOURCE, format bit 3, set).
@@ -1555,8 +1556,9 @@ void NVxx_renderer::prebuild_generic() {
             state.w_buffer = variant & 1;
             // The triangle draws with cylinder-wrapped coordinates have pipelines of their own (nvxx.vert
             // NVXX_CYLINDER_WRAP).
-            for (u32 features : {0u, wrap_bit}) {
-                if (features && assembly != topology::triangles) continue;
+            // So do the draws with a stage whose nearest texel the shader picks (nearest_reads).
+            for (u32 features : {0u, wrap_bit, snap_bit}) {
+                if (features == wrap_bit && assembly != topology::triangles) continue;
                 work.jobs.push_back({state, assembly, blending ? NVxx::target_blend::one : NVxx::target_blend::none, {}, features});
                 // With the plane a w-buffer's pipelines are their own, apart from the other draws writing their depth.
                 if (w_plane && (variant & 1)) {
@@ -1648,10 +1650,10 @@ VkPipeline NVxx_renderer::get_generic_pipeline(const NVxx::graphics::render_stat
                                                NVxx::target_blend blend, u32 features) {
     const bool biased = features & biased_bit;
     adopt_prebuild();
-    // The fixed set has no color space conversion or snapped coordinates: a draw with either (a movie, a nearest
-    // linear texture) builds its generic pipeline.
-    if (fixed && !state.color_space_convert && !(features & snap_bit))
-        return fixed_pipeline(fixed_index(state, assembly, writing_of(state, blend), biased, features & wrap_bit));
+    // The fixed set has no color space conversion: a draw with it (a movie) builds its generic pipeline.
+    if (fixed && !state.color_space_convert)
+        return fixed_pipeline(fixed_index(state, assembly, writing_of(state, blend), biased, features & wrap_bit,
+                                          features & snap_bit));
     const u64 key = generic_key(state, assembly, blend) ^
                     static_cast<u64>((state.blend_equation & signed_equation) | features |
                                      (state.color_space_convert ? color_space_bit : 0)) << 16;
@@ -1664,11 +1666,11 @@ VkPipeline NVxx_renderer::get_generic_pipeline(const NVxx::graphics::render_stat
 }
 
 u32 NVxx_renderer::fixed_index(const NVxx::graphics::render_state_t &state, topology assembly,
-                               colour_write writing, bool biased, bool wrap) const {
+                               colour_write writing, bool biased, bool wrap, bool snap) const {
     if (assembly == topology::line_quads) assembly = topology::triangles;
     return (((static_cast<u32>(assembly) * 2 + static_cast<u32>(writing != colour_write::none)) * 2 + static_cast<u32>(writes_depth(state))) * 2 +
             static_cast<u32>((state.blend_equation & signed_equation) != 0)) * 2 + static_cast<u32>(biased) +
-           (wrap ? fixed_set::count / 2 : 0);
+           (wrap ? fixed_set::quarter : 0) + (snap ? 2 * fixed_set::quarter : 0);
 }
 
 VkPipeline NVxx_renderer::fixed_pipeline(u32 index) {
@@ -1692,9 +1694,9 @@ void NVxx_renderer::build_fixed(u32 index) {
     if (w_plane) state.w_buffer = (index >> 2) & 1;
     else state.depth_replace = (index >> 2) & 1;
     state.blend_equation = (index >> 1) & 1 ? 0xf005 : 0x8006;
-    const u32 wrap = index >= fixed_set::count / 2 ? wrap_bit : 0;
-    const VkPipeline pipeline = build_pipeline(state, static_cast<topology>(index % (fixed_set::count / 2) / 16), nullptr,
-                                               NVxx::target_blend::none, false, (index & 1 ? biased_bit : 0) | wrap);
+    const u32 wrap = (index / fixed_set::quarter) & 1 ? wrap_bit : 0, snap = index >= 2 * fixed_set::quarter ? snap_bit : 0;
+    const VkPipeline pipeline = build_pipeline(state, static_cast<topology>(index % fixed_set::quarter / 16), nullptr,
+                                               NVxx::target_blend::none, false, (index & 1 ? biased_bit : 0) | wrap | snap);
     {
         std::lock_guard guard(set.lock);
         set.pipelines[index] = pipeline;
@@ -1727,7 +1729,12 @@ void NVxx_renderer::start_fixed() {
     // The triangle draws with cylinder-wrapped coordinates have pipelines of their own (nvxx.vert NVXX_CYLINDER_WRAP).
     for (u32 colour : {1u, 0u})
         for (u32 depth = 0; depth < 2; ++depth)
-            fixed->order.push_back(fixed_set::count / 2 + ((static_cast<u32>(topology::triangles) * 2 + colour) * 2 + depth) * 4);
+            fixed->order.push_back(fixed_set::quarter + ((static_cast<u32>(topology::triangles) * 2 + colour) * 2 + depth) * 4);
+    // So do the draws with a stage whose nearest texel the shader picks (nearest_reads: text and interfaces).
+    for (topology assembly : {topology::triangles, topology::lines, topology::points})
+        for (u32 colour : {1u, 0u})
+            for (u32 depth = 0; depth < 2; ++depth)
+                fixed->order.push_back(2 * fixed_set::quarter + ((static_cast<u32>(assembly) * 2 + colour) * 2 + depth) * 4);
     fixed->counted = static_cast<u32>(fixed->order.size());
     if (!ctx->sampler_lod_bias)
         for (u32 i = 0; i < fixed->counted; ++i) fixed->order.push_back(fixed->order[i] + 1);

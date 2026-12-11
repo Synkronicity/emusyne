@@ -2,6 +2,7 @@
 #include <vector>
 
 #include "helpers/fatx/fatx.h"
+#include "helpers/fatx/xbox_saves.h"
 
 #include "xbox_new_machine.h"
 
@@ -98,6 +99,47 @@ bool refresh_stand_in_dashboard(fatx::block_io &io, std::time_t now, std::string
                     c.write_file("XODASH/xonlinedash.xbe", stand_in, stamp) && c.flush();
     note = ok ? "a disk made before the Xbox Live dashboard: its stand-in dashboard is now both dashboards"
               : "a disk made before the Xbox Live dashboard could not take the new one: " + c.error();
+    return ok;
+}
+namespace {
+constexpr u64 xemu_placeholder_bytes = 172032;
+constexpr const char *xemu_placeholder_sha256 = "338e6e203d9f1db5f2c1d976b8969af42049c32e1a65ac0347fbc6efcf5bd7c6";
+
+bool placeholder(fatx::volume &c) {
+    fatx::entry file;
+    std::vector<u8> dashboard;
+    return c.stat("xboxdash.xbe", file) && file.size == xemu_placeholder_bytes && c.read("xboxdash.xbe", dashboard) &&
+           xbox_saves::sha256_hex(dashboard) == xemu_placeholder_sha256;
+}
+} // namespace
+
+bool xemu_placeholder_dashboard(fatx::block_io &io) {
+    fatx::volume c;
+    return c.open_partition(io, 'C') && placeholder(c);
+}
+
+bool replace_xemu_placeholder_dashboard(fatx::block_io &io, std::time_t now, std::string &error) {
+    error.clear();
+    fatx::volume c;
+    if (!io.writable() || !c.open_partition(io, 'C')) {
+        error = io.writable() ? "its C: drive cannot be read" : "the disk cannot be written";
+        return false;
+    }
+    if (!placeholder(c)) {
+        error = "its dashboard is not xemu's placeholder";
+        return false;
+    }
+    const disk_stamps stamps = stamps_at(now);
+    const fatx::times stamp{stamps.stamp, stamps.stamp, stamps.stamp};
+    const std::vector<u8> stand_in = stand_in_dashboard();
+    fatx::entry there;
+    bool ok = (!c.stat("xboxdash.xbe.xemu", there) || c.remove("xboxdash.xbe.xemu")) &&
+              c.rename("xboxdash.xbe", "xboxdash.xbe.xemu") && c.write_file("xboxdash.xbe", stand_in, stamp);
+    if (ok && !c.stat("XODASH/xonlinedash.xbe", there))
+        ok = (c.stat("XODASH", there) || c.make_directory("XODASH", stamp)) &&
+             c.write_file("XODASH/xonlinedash.xbe", stand_in, stamp);
+    ok = ok && c.flush();
+    if (!ok) error = c.error();
     return ok;
 }
 }

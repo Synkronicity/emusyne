@@ -123,6 +123,8 @@ extern char **environ;
 #include "helpers/serialize/serialize.h"
 #include "helpers/build_info.h"
 #include "helpers/work_pool.h"
+#include "xbox_saves_page.h"
+#include "xbox_save_files.h"
 #include "helpers/host_info.h"
 #include "perf_log.h"
 #include "console_log.h"
@@ -366,6 +368,68 @@ static bool refresh_later(u64 refresh) {
     const u64 period = g_host_vsync_period.load(std::memory_order_acquire), now = mach_absolute_time();
     return refresh && period && now > refresh + period / 2 && now < refresh + period + period / 2;
 }
+#elif defined(_WIN32)
+// Windows: the window's refresh from the desktop compositor (DwmGetCompositionTimingInfo: its last vblank and
+// period in QueryPerformanceCounter ticks), read as each window frame starts. The window's Xbox frames present
+// just before a refresh with it. It is the window's alone: the machine's vblanks keep their own clock
+// (host_counter_now stays 0, so nothing pairs the two).
+#include <dwmapi.h>
+#undef interface // COM's, which <dwmapi.h> brings: a name this file uses
+static std::atomic<u64> g_window_vsync{0}, g_window_vsync_period{0};
+static void start_host_vsync(SDL_Window *) {}
+static void stop_host_vsync() {}
+static u64 window_counter_now() {
+    LARGE_INTEGER counter;
+    QueryPerformanceCounter(&counter);
+    return u64(counter.QuadPart);
+}
+static double window_ns_per_tick() {
+    static const double ns_per_tick = [] {
+        LARGE_INTEGER frequency;
+        QueryPerformanceFrequency(&frequency);
+        return 1e9 / double(frequency.QuadPart);
+    }();
+    return ns_per_tick;
+}
+static void poll_window_vsync() {
+    using timing_fn = HRESULT(WINAPI *)(HWND, DWM_TIMING_INFO *);
+    static const timing_fn timing = [] {
+        HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+        return dwm ? reinterpret_cast<timing_fn>(reinterpret_cast<void *>(GetProcAddress(dwm, "DwmGetCompositionTimingInfo")))
+                   : nullptr;
+    }();
+    DWM_TIMING_INFO info{};
+    info.cbSize = sizeof(info);
+    const bool known = timing && SUCCEEDED(timing(nullptr, &info)) && info.qpcVBlank && info.qpcRefreshPeriod;
+    g_window_vsync_period.store(known ? info.qpcRefreshPeriod : 0, std::memory_order_relaxed);
+    g_window_vsync.store(known ? info.qpcVBlank : 0, std::memory_order_relaxed);
+}
+// As the Mac's, on the compositor's clock.
+static u64 refresh_after(u64 lead_ns) {
+    const u64 refresh = g_window_vsync.load(std::memory_order_relaxed), period = g_window_vsync_period.load(std::memory_order_relaxed);
+    if (!refresh || !period) return 0;
+    const u64 earliest = window_counter_now() + u64(double(lead_ns) / window_ns_per_tick());
+    const u64 past = (earliest >= refresh ? earliest - refresh : period - (refresh - earliest) % period) % period;
+    return earliest + (past ? period - past : 0);
+}
+static u64 refresh_period_ns() { return u64(double(g_window_vsync_period.load(std::memory_order_relaxed)) * window_ns_per_tick()); }
+static std::chrono::steady_clock::time_point before_refresh(u64 refresh, u64 lead_ns) {
+    const double from_now = (double(refresh) - double(window_counter_now())) * window_ns_per_tick() - double(lead_ns);
+    return std::chrono::steady_clock::now() + std::chrono::nanoseconds(i64(from_now));
+}
+static void sleep_before_refresh(u64 refresh, u64 lead_ns) {
+    const double from_now = (double(refresh) - double(window_counter_now())) * window_ns_per_tick() - double(lead_ns);
+    if (from_now > 0) SDL_DelayPrecise(u64(from_now));
+}
+static u64 late_for_refresh(u64 refresh, u64 lead_ns) {
+    const double past = (double(window_counter_now()) - double(refresh)) * window_ns_per_tick() + double(lead_ns);
+    return past > 0 ? u64(past) : 0;
+}
+static bool refresh_later(u64 refresh) {
+    const u64 period = g_window_vsync_period.load(std::memory_order_relaxed), now = window_counter_now();
+    return refresh && period && now > refresh + period / 2 && now < refresh + period + period / 2;
+}
+static u64 host_counter_now() { return 0; }
 #else
 static void start_host_vsync(SDL_Window *) {}
 static void stop_host_vsync() {}
@@ -376,6 +440,9 @@ static void sleep_before_refresh(u64, u64) {}
 static u64 late_for_refresh(u64, u64) { return 0; }
 static bool refresh_later(u64) { return false; }
 static u64 host_counter_now() { return 0; }
+#endif
+#if !defined(_WIN32) || defined(__APPLE__)
+static void poll_window_vsync() {}
 #endif
 static i32 g_record_mouse_dx = 0;
 static i32 g_record_mouse_dy = 0;
@@ -1764,7 +1831,10 @@ void imgui_emusyne_app::update_perf_line_others()
         guest_fps = cpu_ms = gpu_ms = wait_ms = held_ms = sim_speed = 0.0;
     } else if (current.ns >= last.ns + 500'000'000ull) {
         const xbox_perf_rates rates = xbox_perf_between(xbox, last, current);
-        guest_fps = rates.guest_fps;
+        // A half second holds a whole number of the game's frames: a steady 29.97 fps reads 15 or 16 of them, 29 or 31
+        // a second. Samples near the rate shown are averaged into it (~2 s); a change past a tenth shows at once.
+        const bool steady = guest_fps > 0.0 && std::abs(rates.guest_fps - guest_fps) < guest_fps * 0.1;
+        guest_fps = steady ? guest_fps * 0.75 + rates.guest_fps * 0.25 : rates.guest_fps;
         gpu_load = rates.gpu_load;
         if (rates.have_costs) {
             sim_speed = rates.sim_speed;
@@ -4322,6 +4392,7 @@ void imgui_emusyne_app::emu_thread_produce()
     if (benchmark_mode && bench_spec.switch_at && bench_mcyc.size() == bench_spec.switch_at)
         benchmark_switch_options();
     u64 adv_t0 = SDL_GetTicksNS();
+    const u64 waited_before = fsys->sys ? fsys->sys->host_wait_ns() : 0;
 #if EMUSYNE_HAS_CORE(xbox)
     if (xbox_mt) {
         auto &xbox = *static_cast<XBOX::core *>(fsys->sys);
@@ -4370,7 +4441,10 @@ void imgui_emusyne_app::emu_thread_produce()
     // Live play only; replay/benchmark drive input from the .einp themselves. Safe: the mainloop's no-op call
     // never touches the rec_* run state, and record_finish runs only after gui_mt_stop joins this thread.
     const u64 adv_done_ns = SDL_GetTicksNS();
-    mt_emu_ns.store(adv_done_ns - adv_t0, std::memory_order_relaxed); // "cpu(emu)" readout: the GUI can't time a frame it didn't run
+    // "cpu(emu)": the machine's work in the frame, not the time it waited for its clock (a machine under dynamic
+    // timing holds each frame to it; Auto vsync reads this as the frame's cost). The GUI can't time a frame it didn't run.
+    const u64 waited = fsys && fsys->sys ? fsys->sys->host_wait_ns() - waited_before : 0;
+    mt_emu_ns.store(adv_done_ns - adv_t0 - std::min(waited, adv_done_ns - adv_t0), std::memory_order_relaxed);
     mt_run_total_ns.fetch_add(adv_done_ns - adv_t0, std::memory_order_relaxed);
     if (rec_file && !replaying) record_frame_input(1);
     if (benchmark_mode) { // per-emu-frame arrays (worker-owned until the join in gui_mt_stop; GUI reads at finalize)
@@ -16638,16 +16712,16 @@ bool imgui_emusyne_app::choose_xbox_disk(std::string &error)
 {
     error.clear();
     const std::string start = existing_dialog_dir(xbox_default_disk(), true);
-    const char *patterns[]{"*.qcow2"};
+    const char *patterns[]{"*.qcow2", "*.bin", "*.img", "*.raw"};
     std::string chosen; // a UI script's answer (ui_script_answer), else the dialog's
     if (!ui_script_answer(chosen)) {
-        const char *picked = tinyfd_openFileDialog("Choose the Xbox hard disk", start.c_str(), 1, patterns,
-                                                   "Xbox hard disk (.qcow2)", 0);
+        const char *picked = tinyfd_openFileDialog("Choose the Xbox hard disk", start.c_str(), 4, patterns,
+                                                   "Xbox hard disk (.qcow2, or xemu's raw .bin, .img)", 0);
         chosen = picked ? picked : "";
     }
     if (chosen.empty()) return false;
-    if (!machine_container::is_qcow2(chosen)) {
-        error = "That file is not a .qcow2 hard disk.";
+    if (!qcow2_host::is_xbox_hard_disk(chosen)) {
+        error = "That file is not an Xbox hard disk (a .qcow2, or a raw image xemu keeps as .bin or .img).";
         return false;
     }
     if (!settings.xbox_disk_made_here(chosen)) {
@@ -16809,10 +16883,10 @@ const char *imgui_emusyne_app::xbox_disk_choice_text(bool change)
 {
     return change
         ? "This game plays on the hard disk Emusyne made. To play your xemu saves, use xemu's hard disk "
-          "(.qcow2) instead. The game starts again on that disk; this one is kept."
+          "(.qcow2 or .bin) instead. The game starts again on that disk; this one is kept."
         : "This Xbox has no hard disk yet. Emusyne can make one with a small dashboard that starts your "
           "games: that is all you need to play. It takes up little space on your drive.\n\nTo keep playing "
-          "your xemu saves, use xemu's hard disk (.qcow2) instead.";
+          "your xemu saves, use xemu's hard disk (.qcow2 or .bin) instead.";
 }
 
 const char *imgui_emusyne_app::xbox_disk_answer_label(xbox_disk_answer answer, bool change)
@@ -16820,7 +16894,7 @@ const char *imgui_emusyne_app::xbox_disk_answer_label(xbox_disk_answer answer, b
     switch (answer) {
     case xbox_disk_answer::new_or_keep:
         return change ? "Keep this hard disk" : "Make a new hard disk";
-    case xbox_disk_answer::use_xemu: return "Use an xemu hard disk (.qcow2)…";
+    case xbox_disk_answer::use_xemu: return "Use an xemu hard disk (.qcow2 or .bin)…";
     case xbox_disk_answer::cancel: return "Cancel";
     }
     return "";
@@ -16874,29 +16948,77 @@ void imgui_emusyne_app::answer_xbox_disk_choice(xbox_disk_answer answer)
     }
     if (disc.empty()) disc = settings.get_console_value("folder.xbox");
     const std::string start = existing_dialog_dir(disc, true);
-    const char *patterns[]{"*.qcow2"};
+    const char *patterns[]{"*.qcow2", "*.bin", "*.img", "*.raw"};
     std::string source; // a UI script's answer (ui_script_answer), else the dialog's
     if (!ui_script_answer(source)) {
-        const char *picked =
-            tinyfd_openFileDialog("Use an xemu hard disk", start.c_str(), 1, patterns, "xemu hard disk (.qcow2)", 0);
+        const char *picked = tinyfd_openFileDialog("Use an xemu hard disk", start.c_str(), 4, patterns,
+                                                   "xemu hard disk (.qcow2, .bin, .img)", 0);
         source = picked ? picked : "";
     }
     if (source.empty()) return;
-    if (!machine_container::is_qcow2(source)) {
-        choice.error = "That file is not a .qcow2 hard disk.";
+    if (!qcow2_host::is_xbox_hard_disk(source)) {
+        choice.error = "That file is not an Xbox hard disk (a .qcow2, or a raw image xemu keeps as .bin or .img).";
         return;
     }
-    // Asked in the GUI itself (show_app_notice): on OK the game plays on it; Cancel goes back to the choice.
-    show_app_notice("Use an xemu hard disk",
+    // The console its saves were signed on (a game's non-roamable saves load with that console's EEPROM alone): this
+    // machine's EEPROM is the disk's NVRAM file's, else the BIOS folder's eeprom.bin its first start takes.
+    xbox_save_files::console_eeprom ours;
+    {
+        std::string why;
+        if (xbox_save_files::read_eeprom(source + ".nvram", ours, why)) {
+            ours.where = xbox_save_files::EW_nvram;
+        } else {
+            std::string bios = settings.get_bios_dir("xbox");
+            if (bios.empty()) bios = bios_default_dir("xbox");
+            if (xbox_save_files::read_eeprom(bios + "/eeprom.bin", ours, why))
+                ours.where = xbox_save_files::EW_chosen;
+            else
+                ours = {};
+        }
+    }
+    xbox_save_files::save_key_check keys;
+    {
+        jsm::waiting w("checking the disk's saves");
+        std::string why;
+        if (!xbox_save_files::check_save_keys(source, ours, xbox_save_files::indexed_title_keys(xbox_saves_page::game_places(*this)),
+                                              xbox_saves_page::xemu_folders(), keys, why))
+            std::fprintf(stderr, "[xbox] the disk's saves were not checked: %s\n", why.c_str());
+        else
+            std::fprintf(stderr, "[xbox] the disk's saves: %u verify with this console's EEPROM, %u with xemu's (%s), "
+                         "%u with no key here; %u games not in the library\n",
+                         keys.ours, keys.xemu, keys.xemu_eeprom.path.empty() ? "not found" : keys.xemu_eeprom.path.c_str(),
+                         keys.unverified, keys.titles_without_game);
+    }
+    std::string text =
         "Emusyne plays on this hard disk and writes to it, as xemu does. To keep the disk as it is now, "
         "choose Cancel, make a copy of it, and use the copy.\n\n"
         "Close xemu first: a disk cannot be open in both.\n\n"
-        "The save states xemu keeps in the disk stay as they are.\n\n"
-        "Saves that cannot be copied to another console are signed with the key in the console EEPROM. "
-        "For them, put the eeprom.bin from xemu in your Xbox BIOS folder before you start.",
-        {"OK", "Cancel"}, [this, source](int answer) {
+        "The save states xemu keeps in the disk stay as they are.";
+    std::vector<std::string> answers{"OK", "Cancel"};
+    const bool offer_xemu = keys.xemu > 0;
+    if (offer_xemu) {
+        text += "\n\n" + std::to_string(keys.xemu) +
+                (keys.xemu == 1 ? " save on it was signed by xemu's console. It loads"
+                                : " saves on it were signed by xemu's console. They load") +
+                " only with that console's EEPROM (" + keys.xemu_eeprom.path + "). Use that EEPROM for this disk?";
+        answers = {"Use xemu's EEPROM", "Keep this console's", "Cancel"};
+    } else if (keys.unverified > 0 && keys.ours == 0) {
+        text += "\n\nThis disk's saves were signed by another console, and no EEPROM here verifies them. Put the "
+                "eeprom.bin from xemu in your Xbox BIOS folder before the disk's first start, or its saves won't load.";
+    }
+    // Asked in the GUI itself (show_app_notice): on OK the game plays on it; Cancel goes back to the choice.
+    show_app_notice("Use an xemu hard disk", std::move(text), std::move(answers),
+        [this, source, offer_xemu, xemu = keys.xemu_eeprom.bytes](int answer) {
             auto &choice = xbox_disk_choice;
-            if (answer != 0 || !choice.open || !fsys) return;
+            if (answer == (offer_xemu ? 2 : 1) || !choice.open || !fsys) return;
+            if (offer_xemu && answer == 0) {
+                std::string why;
+                if (!xbox_save_files::nvram_with_eeprom(source, xemu, why)) {
+                    show_app_notice("Use an xemu hard disk", "xemu's EEPROM could not be given to the disk: " + why + ".");
+                    return;
+                }
+                std::fprintf(stderr, "[xbox] the disk's NVRAM file now holds xemu's EEPROM: %s.nvram\n", source.c_str());
+            }
             std::fprintf(stderr, "[xbox] playing on xemu's hard disk in place: %s\n", source.c_str());
             settings.note_xbox_disk_from_xemu(source);
             choice.open = false;
@@ -17023,9 +17145,13 @@ void imgui_emusyne_app::render_app_notice()
     ImGui::TextUnformatted(notice.text.c_str());
     ImGui::PopTextWrapPos();
     ImGui::Spacing();
+    // The buttons are alike, as wide as the widest answer.
+    float width = ImGui::GetFontSize() * 7.0f;
+    for (const std::string &answer : notice.answers)
+        width = std::max(width, ImGui::CalcTextSize(answer.c_str()).x + ImGui::GetStyle().FramePadding.x * 2.0f);
     for (int i = 0; i <= last; ++i) {
         if (i) ImGui::SameLine();
-        if (ImGui::Button(notice.answers[static_cast<size_t>(i)].c_str(), ImVec2(ImGui::GetFontSize() * 7.0f, 0)))
+        if (ImGui::Button(notice.answers[static_cast<size_t>(i)].c_str(), ImVec2(width, 0)))
             chosen = i;
         if (i == 0) ImGui::SetItemDefaultFocus();
     }
@@ -17137,6 +17263,31 @@ void imgui_emusyne_app::do_play()
                         return;
 #endif
                     }
+                    // xemu's placeholder dashboard only says no dashboard is installed: asked once per disk whether
+                    // the stand-in that starts the disc's game (and is the Xbox Live dashboard) takes its place.
+                    if (!settings.xemu_dashboard_answered(path) && xbox_save_files::xemu_placeholder_on_disk(path)) {
+                        show_app_notice("xemu's placeholder dashboard",
+                            "This hard disk's dashboard is xemu's placeholder, which only says that no dashboard is "
+                            "installed. Emusyne can put its own small dashboard in its place: it starts the game in "
+                            "the drive, and Xbox Live games' online menus go back to the game instead of failing.\n\n"
+                            "The placeholder is kept on the disk as C:\\xboxdash.xbe.xemu.",
+                            {"Replace", "Keep"}, [this, path](int answer) {
+                                settings.note_xemu_dashboard_answered(path);
+                                if (answer == 0) {
+                                    std::string why;
+                                    if (xbox_save_files::replace_xemu_placeholder_on_disk(path, why))
+                                        std::fprintf(stderr, "[xbox] xemu's placeholder dashboard replaced (kept as "
+                                                             "C:\\xboxdash.xbe.xemu): %s\n", path.c_str());
+                                    else
+                                        show_app_notice("xemu's placeholder dashboard",
+                                                        "The dashboard could not be replaced: " + why + ".");
+                                }
+                                if (!fsys) return;
+                                xbox_disk_override = path;
+                                do_play();
+                            });
+                        return;
+                    }
                     if (!fsys->bind_launch_resource(reference.id.value, path.c_str(), CAP_power_on, false, false)) {
                         const std::string detail =
                             fsys->media_refusal.empty() ? path : path + "\n\n" + fsys->media_refusal + ".";
@@ -17153,7 +17304,7 @@ void imgui_emusyne_app::do_play()
                 // A container's disk and a QCOW2 (xemu's) are written in place; a raw disk is imported
                 // into a new machine, whose disk keeps what the machine writes. An Xbox's .qcow2 keeps
                 // no machine bundle: its games play on it from now on.
-                if (machine_container::is_qcow2(binding->backing_path)) {
+                if (qcow2_host::is_xbox_hard_disk(binding->backing_path)) {
                     if (which == jsm::systems::XBOX && !fsys->bench_isolate_saves)
                         settings.set_xbox_hard_disk(binding->backing_path);
                     break;
@@ -18599,6 +18750,11 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 bool measuring = (fsys->run_state == FSS_play) && !ff_held && !menu_open && work_ms > 0.0;
                 if (measuring && work_ms > interval_ms * 1.02) { below_secs += dt; above_secs = 0.0; } // actually missing the deadline
                 else if (measuring && work_ms < interval_ms * 0.80) { above_secs += dt; below_secs = 0.0; } // comfortable margin
+                // The window paces the Xbox's frames to the refresh: a present that waits for it. The machine's own
+                // frame time (it holds each frame to the clock) is not the window's work.
+#if defined(_WIN32)
+                if (paces_xbox_display()) { below_secs = 0.0; dyn_imm = false; }
+#endif
                 bool can_flip = (tnow - last_flip_t) > 3.0; // cooldown: at most one swapchain recreate / blink per 3s
                 if (can_flip && !dyn_imm && below_secs > 1.5) { dyn_imm = true; above_secs = 0.0; last_flip_t = tnow; } // sustained heavy -> IMMEDIATE (no cliff)
                 else if (can_flip &&  dyn_imm && above_secs > 4.0) { dyn_imm = false; below_secs = 0.0; last_flip_t = tnow; } // sustained light  -> FIFO (no tearing)
@@ -19690,7 +19846,13 @@ static int vulkan_main(imgui_emusyne_app &app) {
     // A paced frame presents this long before its refresh. On the M4's display a present ~2.2 ms
     // before a refresh made it (on screen a refresh later), one 1.2 ms before missed it, and one
     // earlier in the refresh (~8 ms before) showed a refresh later too.
+    // Windows (the compositor's clock, a 60 Hz display): 2.5 ms before a refresh, a fullscreen window's presents missed
+    // a refresh in 1-13 of 100; 5 ms before made them all, windowed alike.
+#if defined(_WIN32)
+    constexpr u64 present_lead_ns = 5'000'000;
+#else
     constexpr u64 present_lead_ns = 2'500'000;
+#endif
 #if defined(__ANDROID__)
     bool surface_stale = false;
 #endif
@@ -19764,6 +19926,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
         }
         // Xbox display: draw the newest machine frame composed by the frame's latest start, and
         // present just before the refresh. A machine frame composed later waits one refresh.
+        if (have_image && app.paces_xbox_display()) poll_window_vsync(); // Windows: the compositor's refresh
         paced_refresh = have_image && app.paces_xbox_display()
                             ? refresh_after(frame_work_ns + 500'000 + present_lead_ns) : 0;
         if (paced_refresh) {

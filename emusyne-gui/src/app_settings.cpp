@@ -1665,6 +1665,8 @@ bool AppSettings::xbox_disk_made_here(const std::string &path) const { return di
 void AppSettings::note_xbox_disk_made(const std::string &path) { note_disk("xbox_made_disks", path); }
 bool AppSettings::xbox_disk_from_xemu(const std::string &path) const { return disk_listed("xbox_xemu_disks", path); }
 void AppSettings::note_xbox_disk_from_xemu(const std::string &path) { note_disk("xbox_xemu_disks", path); }
+bool AppSettings::xemu_dashboard_answered(const std::string &path) const { return disk_listed("xbox_xemu_dashboard_answered", path); }
+void AppSettings::note_xemu_dashboard_answered(const std::string &path) { note_disk("xbox_xemu_dashboard_answered", path); }
 bool AppSettings::get_setting_bool(const char* key, bool def) const
 {
     if (!key || !m_ini.has("settings")) return def;

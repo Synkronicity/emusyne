@@ -352,6 +352,11 @@ struct core final : jsm_system {
     u64 serve_in_place();
     void schedule_dynamic_slice();
     void print_dynamic_census() const;
+    [[nodiscard]] u64 host_wait_ns() const override {
+        const u64 hz = dynamic.host.counter_hz;
+        return hz ? static_cast<u64>(static_cast<double>(dynamic.pacer.hold_ticks + dynamic.idle_wait_ticks) * 1e9 / static_cast<double>(hz))
+                  : 0;
+    }
     template<class Registers>
     u64 dynamic_timer_interrupt(u64 host_pc, u64 counter_now, bool generated_code, const Registers &registers,
                                 bool guest_code = false) {

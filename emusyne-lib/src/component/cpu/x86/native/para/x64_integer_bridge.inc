@@ -1924,15 +1924,24 @@ bool x86_native_jit<V>::compile_pinned_integer(MIR_context_t mc, state *st, nati
                 // As emit_wait_call_edge, the guest's RFLAGS kept: R less the budget at the last lap against the
                 // wait's cycles, and two marks before the laps to the deadline are passed over (a fixed clock) or the
                 // lap parks at the head, r11 + `head` (dynamic timing).
-                const auto wait_call = [&](u32 cost, u32 mark, i64 head) {
+                const auto wait_call = [&](const region::wait_costs &costs, u32 mark, i64 head) {
                     const u32 again = wait_call_second_mark(mark);
+                    const u32 cost = costs[0];
+                    const bool several = costs[1] != 0; // the lap measured is one of them: r9 holds it
                     body.byte(0x9c); // pushfq
                     body.mem(0x8b, 8, 15, l.wait_cycle_budget, true); // mov r8,[budget]
                     body.mem(0x89, 13, 15, l.wait_cycle_budget, true); // mov [budget],r13
                     body.bytes({0x4d, 0x89, 0xe9}); // mov r9,r13
                     body.bytes({0x4d, 0x29, 0xc1}); // sub r9,r8
-                    body.bytes({0x49, 0x81, 0xf9}); body.imm32(cost); // cmp r9,cost
-                    const auto lap = body.branch(0x5); // jne
+                    std::vector<size_t> matched;
+                    for (size_t n = 0; several && n < costs.size() && costs[n]; ++n) {
+                        body.bytes({0x49, 0x81, 0xf9}); body.imm32(costs[n]); // cmp r9,cost
+                        matched.push_back(body.branch(0x4)); // je
+                    }
+                    if (several) { body.byte(0xe9); matched.push_back(body.code.size()); body.imm32(0); } // jmp lap
+                    else { body.bytes({0x49, 0x81, 0xf9}); body.imm32(cost); } // cmp r9,cost
+                    const auto lap = several ? matched.back() : body.branch(0x5); // jne
+                    for (size_t n = 0; n + 1 < matched.size(); ++n) body.bind(matched[n]);
                     body.mem(0x8b, 8, 15, l.wait_cycle_from); // mov r8d,[from]
                     body.bytes({0x41, 0x81, 0xf8}); body.imm32(mark); // cmp r8d,mark
                     const auto second = body.branch(0x4); // je
@@ -1950,8 +1959,13 @@ bool x86_native_jit<V>::compile_pinned_integer(MIR_context_t mc, state *st, nati
                     const auto due = body.branch(0xd); // jge
                     body.bytes({0x50, 0x52}); // push rax; push rdx
                     body.bytes({0x4c, 0x89, 0xe8, 0x48, 0xf7, 0xd0}); // mov rax,r13; not rax
-                    if (cost > 1) body.udiv_rax(cost);
-                    body.mov64(2, cost);
+                    if (several) {
+                        body.bytes({0x31, 0xd2, 0x49, 0xf7, 0xf1}); // xor edx,edx; div r9
+                        body.bytes({0x4c, 0x89, 0xca}); // mov rdx,r9
+                    } else {
+                        if (cost > 1) body.udiv_rax(cost);
+                        body.mov64(2, cost);
+                    }
                     body.bytes({0xc4, 0x62, 0xbb, 0xf6, 0xc8}); // mulx r9,r8,rax
                     body.bytes({0x4f, 0x8d, 0x2c, 0x28}); // lea r13,[r8+r13]
                     body.mem(0x8b, 9, 15, l.wait_idle_ticks, true);

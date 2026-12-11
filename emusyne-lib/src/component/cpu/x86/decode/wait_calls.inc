@@ -721,19 +721,32 @@ const typename core<V>::decoded_region_instruction *core<V>::wait_instruction(u3
     return nullptr;
 }
 
-// The cycles of the lap that waits, from `shape.head` around to the closing instruction; 0 for none, and then why in
-// `reason`. `calls`: the calls on that lap. The first pass finds the cheapest lap that repeats itself; the second
-// follows every path of no more cycles, so that no other path round can take as many.
+// The cycles of the laps that wait, from `shape.head` around to the closing instruction, cheapest first; none, and then
+// why in `reason`. `calls`: the calls on the cheapest. The first pass finds the laps that repeat themselves, the four
+// cheapest (paths that differ on what the lap only reads, a flag, take different laps); the second follows every path
+// of no more cycles than the dearest, so that no path round that does not repeat takes as many as one of them: a lap
+// of one of their cycles is one of them.
 template<variants V>
-u32 core<V>::wait_call_cost(const wait_shape &shape, wait_code &code, u32 &calls, const char *&reason) {
+region::wait_costs core<V>::wait_call_cost(const wait_shape &shape, wait_code &code, u32 &calls, const char *&reason) {
     using kind = typename wait_path::kind;
-    u32 wait = 0, left = 4096;
+    region::wait_costs costs{};
+    u32 found = 0, left = 4096;
     calls = 0;
     reason = nullptr;
     const char *turned = nullptr; // why the laps the first pass found do not repeat
     const auto refuse = [&](const char *why) {
         reason = why;
-        return 0u;
+        return region::wait_costs{};
+    };
+    const auto dearest = [&] { return found ? costs[found - 1] : 0u; };
+    // A path round that does not repeat, or cannot be followed, of `cost` cycles (`at_least`: or more): no lap of it.
+    const auto drop = [&](u32 cost, bool at_least, const char *why) {
+        u32 kept = 0;
+        for (u32 n = 0; n < found; ++n)
+            if (at_least ? costs[n] < cost : costs[n] != cost) costs[kept++] = costs[n];
+        if (kept != found) turned = why;
+        for (u32 n = kept; n < found; ++n) costs[n] = 0;
+        found = kept;
     };
     for (u32 pass = 0; pass < 2; ++pass) {
         std::vector<wait_path> paths(1);
@@ -747,7 +760,7 @@ u32 core<V>::wait_call_cost(const wait_shape &shape, wait_code &code, u32 &calls
             paths.pop_back();
             for (;;) {
                 if (!pass && !p.pure && !turned) turned = p.why;
-                if (pass ? p.cost > wait : !p.pure || p.steps > 128) break;
+                if (pass ? p.cost > dearest() : !p.pure || p.steps > 128) break;
                 const u32 at = p.pc;
                 const decoded_region_instruction *i = left ? wait_instruction(at, code) : nullptr;
                 if (!i || paths.size() > 64) {
@@ -759,21 +772,27 @@ u32 core<V>::wait_call_cost(const wait_shape &shape, wait_code &code, u32 &calls
                 u32 taken = 0;
                 bool forks = false;
                 if (!follow_wait_instruction(i->cell, p, taken, forks, code)) {
-                    if (pass && p.cost <= wait) return refuse("unfollowable");
+                    if (pass && p.cost <= dearest()) drop(p.cost, true, "unfollowable");
                     break;
                 }
                 const u8 op = i->cell.opcode;
                 if (at == shape.closing && taken == shape.head) {
                     const char *why = p.loose ? "loose" : p.settles();
                     if (!pass) {
-                        if (!why && (!wait || p.cost < wait)) {
-                            wait = p.cost;
-                            calls = p.calls;
+                        if (!why && p.cost && std::find(costs.begin(), costs.begin() + found, p.cost) == costs.begin() + found) {
+                            // The four cheapest, in order.
+                            u32 n = found < costs.size() ? found++ : static_cast<u32>(costs.size());
+                            for (; n && costs[n - 1] > p.cost; --n)
+                                if (n < costs.size()) costs[n] = costs[n - 1];
+                            if (n < costs.size()) {
+                                costs[n] = p.cost;
+                                if (!n) calls = p.calls;
+                            }
                         }
                         if (why && !turned) turned = why;
                         break;
                     }
-                    if (p.cost <= wait && why && (p.loose || p.cost == wait)) return refuse(why);
+                    if (p.cost <= dearest() && why) drop(p.cost, p.loose, why);
                     if (!forks) break;
                     forks = false;
                     taken = at + i->cell.length; // the way out of the loop
@@ -797,9 +816,9 @@ u32 core<V>::wait_call_cost(const wait_shape &shape, wait_code &code, u32 &calls
                 p.pc = taken;
             }
         }
-        if (!wait) return refuse(turned ? turned : "no-lap");
+        if (!found) return refuse(turned ? turned : "no-lap");
     }
-    return wait;
+    return costs;
 }
 
 // The unit's edges that close such a loop, of either shape.
@@ -837,9 +856,9 @@ void core<V>::note_wait_calls(decoded_region &region, bool para) {
             if (pc != entry) continue;
             u32 calls = 0;
             const char *reason = nullptr;
-            const u32 cost = wait_call_cost({head, last.pc, entry, back, true}, code, calls, reason);
-            region::note_wait_site("call", head, last.pc, cost, calls, tier, cost ? nullptr : reason);
-            if (!cost) continue;
+            const region::wait_costs cost = wait_call_cost({head, last.pc, entry, back, true}, code, calls, reason);
+            region::note_wait_site("call", head, last.pc, cost[0], calls, tier, cost[0] ? nullptr : reason, &cost);
+            if (!cost[0]) continue;
             block.wait_cost = cost;
             block.wait_mark = last.pc + 1; // inside the call, which no block's start is
             keep(code);
@@ -865,9 +884,9 @@ void core<V>::note_wait_calls(decoded_region &region, bool para) {
         if (pc != entry || !called) continue;
         u32 calls = 0;
         const char *reason = nullptr;
-        const u32 cost = wait_call_cost({head, last.pc, entry, entry, false}, code, calls, reason);
-        region::note_wait_site("call", head, last.pc, cost, calls, tier, cost ? nullptr : reason);
-        if (!cost) continue;
+        const region::wait_costs cost = wait_call_cost({head, last.pc, entry, entry, false}, code, calls, reason);
+        region::note_wait_site("call", head, last.pc, cost[0], calls, tier, cost[0] ? nullptr : reason, &cost);
+        if (!cost[0]) continue;
         edge.wait_cost = cost;
         edge.wait_mark = last.pc + 1;
         keep(code);

@@ -22,8 +22,11 @@ namespace X86::region {
 // Every wait a compiler finds, and every loop around a call the follower turns down, once per site, at compile time, on
 // stderr; a script compares the sorted lines of two builds, so the wording stays. kind: loop (one block), cycle (two
 // blocks), chain, lap (a CFG unit's own), call (around a call, decode/wait_calls.inc). A reason marks one turned down.
+// The cycles of each lap a wait around a call may take (decode/wait_calls.inc), cheapest first, up to four; a lap of
+// any of them is one of its pure paths. None: all 0.
+using wait_costs = std::array<uint32_t, 4>;
 inline void note_wait_site(const char *kind, uint32_t head, uint32_t close, uint64_t cost, uint32_t calls,
-                           const char *tier, const char *reason = nullptr) {
+                           const char *tier, const char *reason = nullptr, const wait_costs *costs = nullptr) {
     static std::mutex lock;
     static std::set<std::tuple<std::string, uint32_t, uint32_t, std::string>> seen;
     const std::lock_guard held(lock);
@@ -31,7 +34,12 @@ inline void note_wait_site(const char *kind, uint32_t head, uint32_t close, uint
     if (reason)
         std::fprintf(stderr, "[x86-wait] %s-rejected head=%08x close=%08x reason=%s tier=%s\n", kind, head, close,
                      reason, tier);
-    else
+    else if (costs && (*costs)[1]) {
+        std::string all = std::to_string((*costs)[0]);
+        for (size_t n = 1; n < costs->size() && (*costs)[n]; ++n) all += "/" + std::to_string((*costs)[n]);
+        std::fprintf(stderr, "[x86-wait] %s head=%08x close=%08x laps-cost=%llu calls=%u tier=%s costs=%s\n", kind, head,
+                     close, static_cast<unsigned long long>(cost), calls, tier, all.c_str());
+    } else
         std::fprintf(stderr, "[x86-wait] %s head=%08x close=%08x laps-cost=%llu calls=%u tier=%s\n", kind, head, close,
                      static_cast<unsigned long long>(cost), calls, tier);
 }
@@ -94,16 +102,18 @@ struct block_edge {
     stop reason{stop::none};
     bool checkpoint{};
     uint8_t park{}, lap{};
-    // Closes a loop around a call that waits: the cycles of its lap, and the mark of the edge (decode/wait_calls.inc).
-    uint32_t wait_cost{}, wait_mark{};
+    // Closes a loop around a call that waits: the cycles of its laps, and the mark of the edge (decode/wait_calls.inc).
+    wait_costs wait_cost{};
+    uint32_t wait_mark{};
 };
 struct basic_block {
     uint32_t pc{};
     std::vector<uint32_t> nodes;
     std::vector<block_edge> successors;
     uint32_t raw_cycles{};
-    // Its last instruction is a call that closes such a loop, as an edge does: its lap's cycles and mark.
-    uint32_t wait_cost{}, wait_mark{};
+    // Its last instruction is a call that closes such a loop, as an edge does: its laps' cycles and mark.
+    wait_costs wait_cost{};
+    uint32_t wait_mark{};
 };
 struct source_span { uint32_t pc{}, length{}; };
 struct graph {
