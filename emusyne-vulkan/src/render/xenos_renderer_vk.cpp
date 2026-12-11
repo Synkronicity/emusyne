@@ -5033,6 +5033,11 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         pipeline_async = false;
         if (!own_pipeline && pipeline_not_ready) {
             ++draws_left_out;
+            // Inside an occlusion query, the draw left out is counted visible (1,000 samples, as one
+            // past the pool's queries): it had added none, so the game read its object hidden and
+            // left it undrawn (Unreal Engine 3's culling: Mass Effect's Normandy walk drawn as space
+            // and a floor panel or two while its pipelines were built).
+            if (c.count && slot.samples) slot.zpd.push_back({true, ~0u, 0, 0, 1000});
             if (left_out_lines < 200) {
                 ++left_out_lines;
                 char stamp[16];
