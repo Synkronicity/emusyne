@@ -1286,9 +1286,9 @@ void console_ui::render_xbox_disk_choice(imgui_emusyne_app &app) {
     const ImVec2 a{vp->Pos.x + (vp->Size.x - w) * 0.5f, vp->Pos.y + (vp->Size.y - h) * 0.5f}, b{a.x + w, a.y + h};
     dl->AddRectFilled(a, b, rgba(14, 16, 20, 250), 14 * s);
     const float x = a.x + 32 * s, wrap = w - 64 * s;
-    text(dl, 28 * s, {x, a.y + 28 * s}, COL_TEXT, "Xbox hard disk");
+    text(dl, 28 * s, {x, a.y + 28 * s}, COL_TEXT, app.xbox_disk_choice.x360 ? "Xbox 360 hard drive" : "Xbox hard disk");
     float y = a.y + 78 * s;
-    const char *body = imgui_emusyne_app::xbox_disk_choice_text(change);
+    const char *body = imgui_emusyne_app::xbox_disk_choice_text(change, app.xbox_disk_choice.x360);
     text(dl, 19 * s, {x, y}, COL_DIM, body, wrap);
     y += text_size(19 * s, body, wrap).y + 18 * s;
     const std::string &error = app.xbox_disk_choice.error;
@@ -1315,7 +1315,7 @@ void console_ui::render_xbox_disk_choice(imgui_emusyne_app &app) {
             dl->AddRectFilled(ra, {ra.x + 5 * s, rb.y}, accent, 8 * s, ImDrawFlags_RoundCornersLeft);
         }
         text(dl, 22 * s, {ra.x + 22 * s, ra.y + (rb.y - ra.y - 22 * s) * 0.5f}, focused ? COL_TEXT : COL_DIM,
-             imgui_emusyne_app::xbox_disk_answer_label(answers[i], change));
+             imgui_emusyne_app::xbox_disk_answer_label(answers[i], change, app.xbox_disk_choice.x360));
     }
     const int clicked = clickable_hints(dl, {x, b.y - 50 * s}, s,
         {{"A", "Choose"}, {"B", change ? "Keep this disk" : "Cancel"}}, !first);

@@ -1643,6 +1643,20 @@ void AppSettings::set_xbox_hard_disk(const std::string &path)
     else if (m_ini.has("xbox_hard_disk")) m_ini["xbox_hard_disk"].remove("path");
     save();
 }
+std::string AppSettings::get_xbox360_hard_disk() const
+{
+    if (!m_ini.has("xbox360_hard_disk")) return {};
+    auto section = m_ini.get("xbox360_hard_disk");
+    return section.has("path") ? section.get("path") : std::string();
+}
+void AppSettings::set_xbox360_hard_disk(const std::string &path)
+{
+    const std::string kept = usage_path(path.c_str());
+    if (kept.find_first_of("\r\n") != std::string::npos || kept == get_xbox360_hard_disk()) return;
+    if (!kept.empty()) m_ini["xbox360_hard_disk"]["path"] = kept;
+    else if (m_ini.has("xbox360_hard_disk")) m_ini["xbox360_hard_disk"].remove("path");
+    save();
+}
 bool AppSettings::disk_listed(const char *section, const std::string &path) const
 {
     if (path.empty() || !m_ini.has(section)) return false;

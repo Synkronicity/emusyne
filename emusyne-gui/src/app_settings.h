@@ -239,6 +239,9 @@ public:
     // chosen; empty for none.
     std::string get_xbox_hard_disk() const;
     void set_xbox_hard_disk(const std::string &path);
+    // The Xbox 360's hard drive its games play on (the one a game last played on).
+    std::string get_xbox360_hard_disk() const;
+    void set_xbox360_hard_disk(const std::string &path);
     // Whether the Xbox hard disk at path is one Emusyne made (Make a new hard disk), and noting one.
     bool xbox_disk_made_here(const std::string &path) const;
     void note_xbox_disk_made(const std::string &path);

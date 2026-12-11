@@ -5110,6 +5110,10 @@ void imgui_emusyne_app::gui_mt_stop()
             // A machine stopped before its thread ran leaves its workers waiting outside the VM.
             el1::stop_x360_workers();
             el1::remove_x360_memory();
+            // Its host calls went out of its VM (gui_mt_start): with the VM gone they are made in
+            // place again. Left set, the next machine's hard drive, attached on this thread before
+            // its own VM is made, called out of a VM it was not in (an hvc at EL0: SIGILL).
+            g_host_call = nullptr;
         }
 #endif
 #if EMUSYNE_HAS_CORE(pc) || EMUSYNE_HAS_CORE(xbox)
@@ -6623,12 +6627,11 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
     const ImVec2 work = ImGui::GetMainViewport()->WorkSize;
     if (native.x > 0 && native.y > 0) {
         float zoom = settings.get_play_window_zoom(fsys->sys->kind);
-        bool locked_1to1 = false;
-#ifdef _WIN32
-        locked_1to1 = jsm::pc_system(fsys->sys->kind) && core_key &&
-                      settings.get_core_option(core_key, "lock_1to1", 0);
+        // 1:1 locked: the window opens at the picture's own size, every system on every platform (it had
+        // been the PC's on Windows alone, so a Mac's Xbox 360 opened at its last zoom, 1:1 checked). The
+        // main window's work area still bounds it.
+        const bool locked_1to1 = core_key && settings.get_core_option(core_key, "lock_1to1", 0);
         if (locked_1to1) zoom = 1.0f;
-#endif
         const float fit = std::min((work.x - style.WindowPadding.x * 2.0f) / native.x, (work.y - deco_h) / native.y);
         if (!locked_1to1 && fit > 0.0f) zoom = std::min(zoom, fit);
         ImGui::SetNextWindowSize(
@@ -16628,6 +16631,14 @@ bool imgui_emusyne_app::tick_machine_import()
     return true;
 }
 
+// The Xbox 360's own hard drive: xbox360.lle/Xbox360.qcow2 in the saves folder (none in a build without it).
+std::string imgui_emusyne_app::own_x360_drive_path(const AppSettings &settings)
+{
+    const char *key = AppSettings::sys_to_core_key(jsm::systems::XBOX360);
+    if (!key) return {};
+    return (std::filesystem::path(settings.saves_dir_in_use()) / key / "Xbox360.qcow2").string();
+}
+
 std::string imgui_emusyne_app::own_xbox_machine_path(const AppSettings &settings)
 {
     // A build without the Xbox core has no Xbox (its key is null), so no disk of its own.
@@ -16661,6 +16672,10 @@ static bool make_xbox_disk(AppSettings &settings, const std::string &path, std::
                      why.c_str());
     return true;
 }
+
+#endif
+
+#if EMUSYNE_HAS_CORE(xbox) || EMUSYNE_HAS_CORE(xbox360)
 
 static std::string disk_size_text(u64 bytes)
 {
@@ -16879,8 +16894,12 @@ static std::string machine_game_disc(const imgui_emusyne_app &app)
     return {};
 }
 
-const char *imgui_emusyne_app::xbox_disk_choice_text(bool change)
+const char *imgui_emusyne_app::xbox_disk_choice_text(bool change, bool x360)
 {
+    if (x360)
+        return "This Xbox 360 has no hard drive yet. Emusyne can make one: a 20 GB drive that takes little space on "
+               "your computer until it fills; the console formats it at its first start. Gamer profiles and saves go "
+               "on it, so a game can't save without one.\n\nOr use an Xbox 360 hard drive you already have (.qcow2).";
     return change
         ? "This game plays on the hard disk Emusyne made. To play your xemu saves, use xemu's hard disk "
           "(.qcow2 or .bin) instead. The game starts again on that disk; this one is kept."
@@ -16889,8 +16908,15 @@ const char *imgui_emusyne_app::xbox_disk_choice_text(bool change)
           "your xemu saves, use xemu's hard disk (.qcow2 or .bin) instead.";
 }
 
-const char *imgui_emusyne_app::xbox_disk_answer_label(xbox_disk_answer answer, bool change)
+const char *imgui_emusyne_app::xbox_disk_answer_label(xbox_disk_answer answer, bool change, bool x360)
 {
+    if (x360) {
+        switch (answer) {
+        case xbox_disk_answer::new_or_keep: return "Make a new hard drive";
+        case xbox_disk_answer::use_xemu: return "Use another hard drive (.qcow2)…";
+        case xbox_disk_answer::cancel: return "Cancel";
+        }
+    }
     switch (answer) {
     case xbox_disk_answer::new_or_keep:
         return change ? "Keep this hard disk" : "Make a new hard disk";
@@ -16919,6 +16945,10 @@ void imgui_emusyne_app::answer_xbox_disk_choice(xbox_disk_answer answer)
 {
     auto &choice = xbox_disk_choice;
     choice.error.clear();
+    if (choice.x360) {
+        answer_x360_disk_choice(answer);
+        return;
+    }
 #if EMUSYNE_HAS_CORE(xbox)
     if (answer == xbox_disk_answer::cancel || (answer == xbox_disk_answer::new_or_keep && choice.change) || !fsys) {
         choice.open = false;
@@ -17037,6 +17067,60 @@ void imgui_emusyne_app::answer_xbox_disk_choice(xbox_disk_answer answer)
 #endif
 }
 
+// The Xbox 360's drive question answered: a new drive (a blank, sparse QCOW2 of the launch drive's 20 GB, which the
+// console formats at its first start), or one the player has; the game then starts on it, and its games play on it
+// from then on (do_play keeps it in the settings).
+void imgui_emusyne_app::answer_x360_disk_choice(xbox_disk_answer answer)
+{
+    auto &choice = xbox_disk_choice;
+#if EMUSYNE_HAS_CORE(xbox360)
+    if (answer == xbox_disk_answer::cancel || !fsys) {
+        choice.open = false;
+        return;
+    }
+    std::string path;
+    if (answer == xbox_disk_answer::new_or_keep) {
+        const std::string own = own_x360_drive_path(settings);
+        std::error_code exists_error;
+        std::filesystem::path suggested(own);
+        for (u32 n = 2; std::filesystem::exists(suggested, exists_error) && n < 1000; ++n)
+            suggested = std::filesystem::path(own).parent_path() / ("Xbox360 " + std::to_string(n) + ".qcow2");
+        // Sparse: a few MB on this computer until the console fills it.
+        path = pick_xbox_machine_path("Save the new Xbox 360 hard drive", suggested.string(), u64(64) << 20, choice.error);
+        if (path.empty()) return;
+        constexpr u64 launch_drive_bytes = 39070080ull * 512; // the catalog's blank (xbox360_catalog.cpp)
+        std::string why;
+        if (!qcow2_host::create_disk(path, launch_drive_bytes, {}, why)) {
+            choice.error = "The hard drive could not be made: " + why + ".";
+            return;
+        }
+        std::fprintf(stderr, "[xbox360] a new hard drive: %s\n", path.c_str());
+    } else {
+        const std::string last = settings.get_xbox360_hard_disk();
+        const std::string start = existing_dialog_dir(last.empty() ? own_x360_drive_path(settings) : last, true);
+        const char *patterns[]{"*.qcow2"};
+        std::string picked; // a UI script's answer (ui_script_answer), else the dialog's
+        if (!ui_script_answer(picked)) {
+            const char *chosen = tinyfd_openFileDialog("Choose the Xbox 360 hard drive", start.c_str(), 1, patterns,
+                                                       "Xbox 360 hard drive (.qcow2)", 0);
+            picked = chosen ? chosen : "";
+        }
+        if (picked.empty()) return;
+        if (std::filesystem::path(picked).extension() != ".qcow2") {
+            choice.error = "That file is not an Xbox 360 hard drive (a .qcow2).";
+            return;
+        }
+        path = picked;
+    }
+    choice.open = false;
+    x360_disk_override = path;
+    do_play();
+#else
+    (void)answer;
+    choice.open = false;
+#endif
+}
+
 void imgui_emusyne_app::render_xbox_disk_choice()
 {
     if (console.active) {
@@ -17045,12 +17129,14 @@ void imgui_emusyne_app::render_xbox_disk_choice()
     }
     // An app notice over it (Use an xemu hard disk's question) answers first: then this comes back as it was.
     if (!xbox_disk_choice.open || app_notice_open()) return;
-    ImGui::OpenPopup("Xbox hard disk");
-    if (!ImGui::BeginPopupModal("Xbox hard disk", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    const bool x360 = xbox_disk_choice.x360;
+    const char *title = x360 ? "Xbox 360 hard drive" : "Xbox hard disk";
+    ImGui::OpenPopup(title);
+    if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
     const bool change = xbox_disk_choice.change;
     const float width = ImGui::GetFontSize() * 30.0f;
     ImGui::PushTextWrapPos(width);
-    ImGui::TextUnformatted(xbox_disk_choice_text(change));
+    ImGui::TextUnformatted(xbox_disk_choice_text(change, x360));
     if (!xbox_disk_choice.error.empty()) {
         ImGui::Spacing();
         ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.3f, 1.0f), "%s", xbox_disk_choice.error.c_str());
@@ -17060,7 +17146,7 @@ void imgui_emusyne_app::render_xbox_disk_choice()
     for (const xbox_disk_answer answer : {xbox_disk_answer::new_or_keep, xbox_disk_answer::use_xemu,
                                           xbox_disk_answer::cancel}) {
         if (change && answer == xbox_disk_answer::cancel) continue;
-        if (ImGui::Button(xbox_disk_answer_label(answer, change), ImVec2(width, 0))) {
+        if (ImGui::Button(xbox_disk_answer_label(answer, change, x360), ImVec2(width, 0))) {
             answer_xbox_disk_choice(answer);
             break;
         }
@@ -17298,6 +17384,39 @@ void imgui_emusyne_app::do_play()
                     break;
                 }
 #endif
+#if EMUSYNE_HAS_CORE(xbox360)
+                if ((!binding || binding->backing_path.empty()) && which == jsm::systems::XBOX360) {
+                    // A game started with no hard drive (without one it can't save, and the sign-in screen's Create
+                    // Profile is greyed out): the drive just chosen, else the one the 360 last played on, else its
+                    // own (xbox360.lle/Xbox360.qcow2 in the saves folder); none there yet, the Xbox's question: a
+                    // new drive, or one the player has (answer_x360_disk_choice).
+                    std::string path = std::move(x360_disk_override);
+                    x360_disk_override.clear();
+                    std::error_code exists_error;
+                    if (path.empty()) {
+                        path = settings.get_xbox360_hard_disk();
+                        if (!path.empty() && !std::filesystem::exists(path, exists_error)) {
+                            std::fprintf(stderr, "[xbox360] the hard drive it last played on is gone: %s\n", path.c_str());
+                            path.clear();
+                        }
+                    }
+                    if (path.empty()) path = own_x360_drive_path(settings);
+                    if (!std::filesystem::exists(path, exists_error)) {
+                        xbox_disk_choice = {};
+                        xbox_disk_choice.x360 = true;
+                        xbox_disk_choice.open = true;
+                        return;
+                    }
+                    if (!fsys->bind_launch_resource(reference.id.value, path.c_str(), CAP_power_on, false, false)) {
+                        const std::string detail =
+                            fsys->media_refusal.empty() ? path : path + "\n\n" + fsys->media_refusal + ".";
+                        show_app_notice("Could not attach the Xbox 360 hard drive", detail);
+                        return;
+                    }
+                    if (!fsys->bench_isolate_saves) settings.set_xbox360_hard_disk(path);
+                    break;
+                }
+#endif
                 if (!binding || binding->backing_path.empty()) continue;
                 u64 disk_offset{};
                 u64 disk_size{};
@@ -17307,6 +17426,11 @@ void imgui_emusyne_app::do_play()
                 if (qcow2_host::is_xbox_hard_disk(binding->backing_path)) {
                     if (which == jsm::systems::XBOX && !fsys->bench_isolate_saves)
                         settings.set_xbox_hard_disk(binding->backing_path);
+#if EMUSYNE_HAS_CORE(xbox360)
+                    // The 360's drive chosen by hand: its games play on it from now on.
+                    if (which == jsm::systems::XBOX360 && !fsys->bench_isolate_saves)
+                        settings.set_xbox360_hard_disk(binding->backing_path);
+#endif
                     break;
                 }
                 if (machine_container_disk_region(binding->backing_path, disk_offset, disk_size)) break;

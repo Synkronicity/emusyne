@@ -190,8 +190,11 @@ struct imgui_emusyne_app {
     enum class xbox_disk_answer { new_or_keep, use_xemu, cancel };
     void render_xbox_disk_choice();
     void answer_xbox_disk_choice(xbox_disk_answer answer);
-    static const char *xbox_disk_choice_text(bool change);
-    static const char *xbox_disk_answer_label(xbox_disk_answer answer, bool change);
+    // x360: the Xbox 360's question (a hard drive for its profiles and saves), not the Xbox's.
+    static const char *xbox_disk_choice_text(bool change, bool x360 = false);
+    static const char *xbox_disk_answer_label(xbox_disk_answer answer, bool change, bool x360 = false);
+    void answer_x360_disk_choice(xbox_disk_answer answer);
+    static std::string own_x360_drive_path(const AppSettings &settings);
     // 5.1 surround sound, asked once at the first Xbox start (not after a skip): preselected to the platform's
     // default. answer: 1 yes, 0 no, -1 skipped (the default stays, unset).
     bool surround_question_open{};
@@ -895,10 +898,13 @@ struct imgui_emusyne_app {
     struct {
         bool open{};
         bool change{};
+        bool x360{}; // the Xbox 360's drive (answer_x360_disk_choice)
         std::string error;
         std::string media;
     } xbox_disk_choice;
     std::string xbox_disk_override;
+    // The Xbox 360's hard drive the question just chose, for the start it asked for.
+    std::string x360_disk_override;
     std::string pending_xbox_launch;
     // A machine is built only once the one before it is torn down (reap_fsys, at the top of the next
     // frame): its VM, memory, disc copies, renderer and files go first, then this starts the new one.
