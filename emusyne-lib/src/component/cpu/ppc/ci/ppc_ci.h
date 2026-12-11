@@ -201,6 +201,11 @@ struct counters {
 // run in progress.
 struct engine;
 struct engine_thread_state {
+    // The engine all of this is for (its serial). A host thread outlives its machine (the GUI's
+    // emulation thread runs the next game's): another engine's state is dropped whole when this
+    // thread first runs a new one, else the old machine's freed aperture was taken (an unowned
+    // fault at the second game's first chain, 2026-12-10).
+    u64 for_engine{};
     u64 key{~0ull}, epoch{};
     u8 *aperture{}, *window{};
     run_state *active{};
@@ -346,6 +351,13 @@ struct engine {
     std::recursive_mutex lock;
     static inline thread_local engine_thread_state tls{};
     std::atomic<u64> epoch{1};
+    // This engine's number among every engine made (never 0): a host thread's state for another
+    // engine (engine_thread_state::for_engine, the guard pages' VM) is dropped when it first runs this one.
+    const u64 engine_serial{engine_made()};
+    static u64 engine_made() {
+        static std::atomic<u64> made{0};
+        return made.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
     std::unordered_map<u64, std::unique_ptr<block>> blocks;
     std::unordered_map<u32, std::vector<block *>> by_page;
     std::vector<std::unique_ptr<block>> graveyard;

@@ -1472,9 +1472,15 @@ run_state *new_context() {
 // The slots ARMED marks (eleven) are guard pages of the thread's vCPU, write-protected once and
 // never again: a chain is entered with x22 the context the core's state wants, so protection never
 // changes as the threads a host thread runs change (the reference mode runs all six on one).
-run_state &context_run_state() {
-    if (!contexts[0]) {
+// The guard pages are attached to the VM of the engine they were attached for (guards_for, its
+// serial): a thread's first run of another engine (a new machine, a new VM) attaches them again.
+thread_local u64 guards_for{};
+run_state &context_run_state(u64 serial) {
+    if (!contexts[0])
         for (run_state *&ctx : contexts) ctx = new_context();
+    if (guards_for != serial) {
+        guards_for = serial;
+        guards_attached = false;
         if (g_jit_guards.attach && g_jit_guards.protect) {
             void *pages[20];
             unsigned count = 0;
@@ -2056,7 +2062,12 @@ jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool p
 }
 
 u64 engine::run(core &c, u64 budget) {
-    run_state &rs = context_run_state();
+    // This thread's state for another engine (the last machine's) dropped: started from scratch.
+    if (tls.for_engine != engine_serial) {
+        tls = engine_thread_state{};
+        tls.for_engine = engine_serial;
+    }
+    run_state &rs = context_run_state(engine_serial);
     rs = run_state{};
     rs.budget = static_cast<i64>(budget);
     // A kick that came since the last run looked (between chunks: the thread's turn, a sleep) is

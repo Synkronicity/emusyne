@@ -358,12 +358,12 @@ void teardown() {
 #endif
     close_backing(g_backing.ram_fd);
     g_backing.machine = nullptr;
-    g_backing.ram = g_backing.host_ram = g_backing.lfb = vcpu().read_window = vcpu().write_window = vcpu().window_pool = nullptr;
-    vcpu().physical_page = nullptr;
-    vcpu().mapped_linear_page = nullptr;
-    vcpu().mapping_flags = vcpu().listed_page = nullptr;
-    vcpu().current = nullptr;
-    vcpu().mapped_linear_pages = 0;
+    g_backing.ram = g_backing.host_ram = g_backing.lfb = nullptr;
+    // Every vCPU's record, not only the calling thread's (vcpu()): each points into the contexts
+    // freed above. Left set, a vCPU's next select_context for the same key (the next machine's
+    // first, at boot) found its freed `current` and handed out its dispatch aperture (the Xbox
+    // 360's second game in one GUI session: an unowned fault, 2026-12-10).
+    for (vcpu_state &state : g_vcpus) state = vcpu_state{};
     g_backing.ram_bytes = g_backing.lfb_bytes = g_backing.lfb_file_offset = 0;
     g_geometry.window_bytes = g_geometry.window_span = g_geometry.window_pool_bytes = 0;
     g_geometry.window_leading_guard = 0;
