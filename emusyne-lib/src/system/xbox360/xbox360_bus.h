@@ -765,7 +765,8 @@ struct core final : jsm_system {
     // Real-time timing, the default ("xbox360_timing"; XBOX360_TIMING=fixed for the fixed clock, which
     // is for reproducing and checking: it is the same every run). Machine time is the host's clock,
     // one for one: anchor + (host now - anchor) at 3.2 GHz, never slipping (audio plays at its rate:
-    // a host hitch is caught up, not dropped). Only the frontend's play after a pause (jsm_system::
+    // a host hitch is caught up, not dropped, however long: the display never slips, as a console's
+    // doesn't when its CPU is slow; the owner's rule, 2026-12-11). Only the frontend's play after a pause (jsm_system::
     // play: it runs the machine again, after a pause or a menu) starts the clock again from where the
     // machine stood, at the next frame; a gap between frames is not taken for one, however long (a
     // slow frame, a hitch). The instructions run do not move it: each round the threads take their turns
@@ -778,10 +779,6 @@ struct core final : jsm_system {
     u64 rt_anchor_counter{}, rt_anchor_machine{};
     u64 rt_suspend_counter{}, rt_waits{}, rt_wait_ticks{};
     bool rt_suspended{};
-    // The most the machine may fall behind the clock and catch up (a quarter second): past it, at a
-    // frame's start, the clock drops the rest (rt_dropped, machine cycles), as a pause's gap is.
-    static constexpr u64 RT_MAX_LAG = 800'000'000;
-    u64 rt_dropped{}, rt_stats_dropped{};
     // The frontend ran the machine again since its last frame (play(), from the frontend's thread):
     // the frames' gap before it was a pause.
     std::atomic<bool> rt_resumed{false};
@@ -794,7 +791,7 @@ struct core final : jsm_system {
     // XBOX360_HITCH_MS (real time; 100 by default, 0 off): each gap between the game's pictures (flips
     // and resolves into the front buffer) that long or longer, logged as the next picture comes with the
     // wall clock's time and what the machine did in it (the first 2000; rt_hitch).
-    u64 hitch_ns{100'000'000}, hitch_counter{}, hitch_pictures{}, hitch_machine{}, hitch_wait{}, hitch_dropped{}, hitch_lines{}, hitch_still{};
+    u64 hitch_ns{100'000'000}, hitch_counter{}, hitch_pictures{}, hitch_machine{}, hitch_wait{}, hitch_lines{}, hitch_still{};
     u64 hitch_render_busy{}, hitch_render_jobs{}, hitch_render_queue{}, hitch_holds{};
     std::array<u64, THREADS> hitch_run{}, hitch_cycles{};
     void rt_hitch(u64 now);
