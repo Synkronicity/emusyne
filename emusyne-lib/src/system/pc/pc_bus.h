@@ -602,6 +602,12 @@ struct core : jsm_system {
         return counter_now + clock.host.watchdog_ticks;
     }
     void print_dynamic_census() const;
+    [[nodiscard]] u64 host_wait_ns() const override {
+        const u64 hz = clock.host.counter_hz;
+        return hz ? static_cast<u64>(static_cast<double>(dynamic_service.pacer.hold_ticks + dynamic_service.idle_ticks) * 1e9 /
+                                     static_cast<double>(hz))
+                  : 0;
+    }
 #if defined(PC_IRQ_CENSUS)
     struct { u64 pit_edges, raises, edge_board; u64 ack_latency[7]; } irq0_census{};
     void print_irq_census() const;

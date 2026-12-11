@@ -4035,6 +4035,7 @@ void imgui_emusyne_app::emu_thread_produce()
     if (benchmark_mode && bench_spec.switch_at && bench_mcyc.size() == bench_spec.switch_at)
         benchmark_switch_options();
     u64 adv_t0 = SDL_GetTicksNS();
+    const u64 waited_before = fsys->sys ? fsys->sys->host_wait_ns() : 0;
 #if EMUSYNE_HAS_CORE(xbox)
     if (xbox_mt) {
         auto &xbox = *static_cast<XBOX::core *>(fsys->sys);
@@ -4083,7 +4084,10 @@ void imgui_emusyne_app::emu_thread_produce()
     // Live play only; replay/benchmark drive input from the .einp themselves. Safe: the mainloop's no-op call
     // never touches the rec_* run state, and record_finish runs only after gui_mt_stop joins this thread.
     const u64 adv_done_ns = SDL_GetTicksNS();
-    mt_emu_ns.store(adv_done_ns - adv_t0, std::memory_order_relaxed); // "cpu(emu)" readout: the GUI can't time a frame it didn't run
+    // "cpu(emu)": the machine's work in the frame, not the time it waited for its clock (a machine under dynamic
+    // timing holds each frame to it; Auto vsync reads this as the frame's cost). The GUI can't time a frame it didn't run.
+    const u64 waited = fsys && fsys->sys ? fsys->sys->host_wait_ns() - waited_before : 0;
+    mt_emu_ns.store(adv_done_ns - adv_t0 - std::min(waited, adv_done_ns - adv_t0), std::memory_order_relaxed);
     mt_run_total_ns.fetch_add(adv_done_ns - adv_t0, std::memory_order_relaxed);
     if (rec_file && !replaying) record_frame_input(1);
     if (benchmark_mode) { // per-emu-frame arrays (worker-owned until the join in gui_mt_stop; GUI reads at finalize)
