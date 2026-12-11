@@ -134,15 +134,9 @@ void xma_decoder::stop(u32 word, u32 bits, bool clear, u8 *ram, u64 ram_size, u3
         if (!(bits >> i & 1)) continue;
         const u32 index = word * 32 + i;
         if (tracing()) std::fprintf(stderr, "[xma] context %u %s\n", index, clear ? "cleared" : "locked");
+        // The decoder's own state (the overlap, subframes not yet written) is kept: the dashboard
+        // clears its context between frames and its sound carries on (xma_tests).
         if (!clear || index >= CONTEXTS) continue;
-        if (contexts[index]) {
-            context &c = *contexts[index];
-            c.stream.clear();
-            c.state_id = ::XMA::CLEAR_STATE;
-            c.deferred.reset();
-            c.pending = 0;
-            c.left = false;
-        }
         const u64 at = u64(context_array) + u64(index) * CONTEXT_BYTES;
         if (!ram || !context_array || at + CONTEXT_BYTES > ram_size) continue;
         settle(at, CONTEXT_BYTES);
@@ -279,8 +273,14 @@ void xma_decoder::serve(u32 index, u32 w[16], u8 *ram, u64 ram_size) {
     // a pass's start, documentation only). The pass that uses the input up keeps it valid where the
     // ring has room, so the guest reads the last samples first. Just Cause 2's voices wait for this
     // at a stream's end: with the buffer kept valid, its first cutscene stopped at full speed.
+    // Only once the guest has read the ring (write and read offsets equal): an XMA library reads a
+    // ring not valid as full, all its blocks, and Tomb Raider's (0x82246188) then took a drained
+    // stream's last block for 31, its count of samples went wrong and it waited for ever (its
+    // hardware context: write 0, read 30, not valid; its own copy: empty), at random, about one run in
+    // five, at the opening's logos or its storm.
     if (field(w[1], 31, 1) && !c.pending && !field(w[0], 20, 1) && !field(w[0], 21, 1)) {
-        set_field(w[1], 31, 1, 0);
+        const u32 blocks = field(w[0], 22, 5);
+        if (!blocks || field(w[0], 27, 5) % blocks == field(w[9], 0, 5) % blocks) set_field(w[1], 31, 1, 0);
         return;
     }
     // At most a few frames a service: a ring holds at most 31 blocks, under four stereo frames.

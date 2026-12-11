@@ -429,12 +429,18 @@ int main() {
         check(!((get(0) >> 20) & 1) && (get(4) >> 31) == 1, "contexts: buffer 0 used up, buffer 1 current");
         check((get(1) >> 31) == 1, "contexts: the output ring not full, still valid");
         {
-            // The next service finds no input and nothing to write: the output buffer let go
-            // (the stream drained), the ring and the offsets as they were.
+            // The next service finds no input and nothing to write, the guest not yet having read
+            // the ring: the output buffer kept (an XMA library reads one not valid as full).
             std::vector<u8> next(ram);
             std::swap(next, ram);
             x.service(ram.data(), ram.size(), ctx);
-            check((get(1) >> 31) == 0 && ((get(0) >> 27) & 31) == 12 && x.frames == 3, "contexts: drained, the output buffer let go");
+            check((get(1) >> 31) == 1 && ((get(0) >> 27) & 31) == 12 && x.frames == 3, "contexts: drained, unread: the output buffer kept");
+            // The guest read the ring (its read offset to the write offset): the next service lets
+            // the output buffer go (the stream drained), the offsets as they were.
+            put(9, (get(9) & ~31u) | 12u);
+            x.service(ram.data(), ram.size(), ctx);
+            check((get(1) >> 31) == 0 && ((get(0) >> 27) & 31) == 12 && (get(9) & 31) == 12 && x.frames == 3,
+                  "contexts: drained and read: the output buffer let go");
             std::swap(next, ram);
         }
         // The ring's samples: the frames' own decoding, to 16 bits.
