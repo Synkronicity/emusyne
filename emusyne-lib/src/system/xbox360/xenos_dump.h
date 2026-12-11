@@ -61,6 +61,12 @@ struct dump_writer {
     // first frame may be @file instead: the dump starts at the frame after that file appears (a watcher
     // makes it once the stills show the screen wanted, where a run's timing varies).
     bool open(const std::string &spec, u32 register_count, std::string &error);
+    // The same with its fields apart (a frontend's capture: no spec to parse); a trigger file in place of
+    // the first frame where `trigger_file` is given (first then ~0).
+    bool open(const std::string &file_path, u64 first_frame, u64 frames, const std::string &trigger_file, u32 register_count,
+              std::string &error);
+    // The bytes written so far (a frontend's capture is capped by them).
+    [[nodiscard]] u64 bytes() const { return file ? static_cast<u64>(ftello(file)) : 0; }
     [[nodiscard]] bool wanted(u64 frame) const {
         const u64 from = first.load(std::memory_order_relaxed);
         return file && frame >= from && (!count || frame < from + count);

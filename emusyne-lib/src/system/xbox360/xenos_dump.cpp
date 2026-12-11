@@ -43,19 +43,41 @@ dump_writer::~dump_writer() {
     if (file) std::fclose(file);
 }
 
+// The spec's fields from the right: a path may hold commas (a game's file name: "Mass Effect (USA,
+// Europe) (En,Es,Pl)"), the frame fields never do. Taken from the left, such a path was cut at its
+// first comma and the frames read from the rest of the name: a frontend's one-frame capture became a
+// dump until the machine stopped, gigabytes a minute under a cut-off name.
 bool dump_writer::open(const std::string &spec, u32 register_count, std::string &error) {
-    const size_t comma = spec.find(',');
-    path = spec.substr(0, comma);
-    if (comma != std::string::npos) {
-        const std::string rest = spec.substr(comma + 1);
-        if (rest.starts_with('@')) {
-            trigger = rest.substr(1, rest.find(',') - 1);
-            first = ~0ull;
-        } else {
-            first = std::strtoull(rest.c_str(), nullptr, 10);
+    const auto number = [](const std::string &t) { return !t.empty() && t.find_first_not_of("0123456789") == std::string::npos; };
+    std::string rest = spec, first_text, count_text;
+    if (const size_t last = rest.rfind(','); last != std::string::npos) {
+        const std::string tail = rest.substr(last + 1);
+        if (number(tail)) {
+            const size_t before = rest.rfind(',', last ? last - 1 : 0);
+            const std::string middle = before != std::string::npos && before < last ? rest.substr(before + 1, last - before - 1) : std::string{};
+            if (before != std::string::npos && before < last && (number(middle) || middle.starts_with('@'))) {
+                first_text = middle, count_text = tail, rest = rest.substr(0, before);
+            } else {
+                first_text = tail, rest = rest.substr(0, last);
+            }
+        } else if (tail.starts_with('@')) {
+            first_text = tail, rest = rest.substr(0, last);
         }
-        if (const size_t second = rest.find(','); second != std::string::npos) count = std::strtoull(rest.c_str() + second + 1, nullptr, 10);
     }
+    u64 from = 0, frames = 0;
+    std::string trigger_file;
+    if (first_text.starts_with('@')) trigger_file = first_text.substr(1), from = ~0ull;
+    else if (!first_text.empty()) from = std::strtoull(first_text.c_str(), nullptr, 10);
+    if (!count_text.empty()) frames = std::strtoull(count_text.c_str(), nullptr, 10);
+    return open(rest, from, frames, trigger_file, register_count, error);
+}
+
+bool dump_writer::open(const std::string &file_path, u64 first_frame, u64 frames, const std::string &trigger_file, u32 register_count,
+                       std::string &error) {
+    path = file_path;
+    first = first_frame;
+    count = frames;
+    trigger = trigger_file;
     file = std::fopen(path.c_str(), "wb");
     if (!file) {
         error = "xenos dump: " + path + " could not be opened for writing";

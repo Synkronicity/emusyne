@@ -1232,7 +1232,7 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
         dumper.reset();
         auto d = std::make_unique<dump_writer>();
         std::string error;
-        if (d->open(std::string(capture_path) + "," + std::to_string(now + 1) + "," + std::to_string(capture_frames), REG::REGISTER_COUNT, error)) {
+        if (d->open(std::string(capture_path), now + 1, capture_frames, std::string{}, REG::REGISTER_COUNT, error)) {
             std::fprintf(stderr, "[xenos dump] capturing frames %llu-%llu to %s\n", static_cast<unsigned long long>(now + 1),
                          static_cast<unsigned long long>(now + capture_frames), capture_path);
             dumper = std::move(d);
@@ -1240,6 +1240,13 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
         } else {
             finished(true, error.c_str());
         }
+    }
+    // A frontend's capture past 4 GB: stopped, whatever its frames (a capture never fills the disk).
+    if (dumper && dumper->frontend && dumper->bytes() > (4ull << 30)) {
+        std::fprintf(stderr, "[xenos dump] %s: over 4 GB, stopped (%llu events)\n", dumper->path.c_str(),
+                     static_cast<unsigned long long>(dumper->events));
+        dumper.reset();
+        finished(true, "the capture grew past 4 GB and was stopped");
     }
     if (dumper && dumper->over(now)) {
         // Its frames dumped: closed (a frontend's capture told it is done).
