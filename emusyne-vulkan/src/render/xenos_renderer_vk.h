@@ -331,6 +331,8 @@ private:
     bool import_ram();
     void release_ram_import();
     bool counts_on_gpu{};
+    // A draw marked for a target dump recorded (XBOX360_SYNC_AFTER_DUMP's start).
+    bool dump_recorded{};
     // Memory exports (render_command::kind::memory_export): the vertex shader translated into the
     // export skeleton (shaders/xenos_export.comp) by its hash; its set: the vertex words, constants,
     // indices, the destination's copy.

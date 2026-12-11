@@ -1541,8 +1541,13 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
         const u32 from_pitch = targets.find(copies.begin()->first)->second.pitch;
         // XBOX360_SYNC_LOG=n: the first n syncs of 64 regions or more, and the draws that made them.
         static long sync_log = std::getenv("XBOX360_SYNC_LOG") ? std::atol(std::getenv("XBOX360_SYNC_LOG")) : 0;
-        if (sync_log > 0 && regions >= 64) {
-            --sync_log;
+        // XBOX360_SYNC_AFTER_DUMP=n: every sync (of any size) once a draw marked for a target dump has
+        // been recorded (XBOX360_TARGET_DUMP, XBOX360_DUMP_VS, XBOX360_ZPD_DUMP), the next n of them.
+        static long after_dump = std::getenv("XBOX360_SYNC_AFTER_DUMP") ? std::atol(std::getenv("XBOX360_SYNC_AFTER_DUMP")) : 0;
+        const bool after = after_dump > 0 && dump_recorded;
+        if (after) --after_dump;
+        if ((sync_log > 0 && regions >= 64) || after) {
+            if (!after) --sync_log;
             std::fprintf(stderr, "[edram sync] into %s base %u pitch %u msaa %u rect %d,%d-%d,%d from pitch %u (base %u): %u regions, cause %u",
                          t.depth ? "depth" : "colour", t.base, t.pitch, t.msaa, x0, y0, x1, y1, from_pitch,
                          targets.find(copies.begin()->first)->second.base, regions, sync_cause);
@@ -1926,6 +1931,17 @@ VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkS
     VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     raster.polygonMode = r.wire ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
     raster.cullMode = ((mode & 1) ? VK_CULL_MODE_FRONT_BIT : 0) | ((mode & 2) ? VK_CULL_MODE_BACK_BIT : 0);
+    // A rectangle list is never culled (inferred; no source states it): Dishonored (17559) builds
+    // the half-size depth its occlusion queries test from a rectangle drawn with back faces culled
+    // and the face bit set (PA_SU_SC_MODE_CNTL 0x18006), its three corners (drawn in their own
+    // order, xenos.vert) back-facing by the rules that hold for this renderer's triangles; on the
+    // console it draws (Xenia's backends also leave non-polygon primitives unculled; whether its
+    // rectangles count as polygons there was not found). Culled here, the half-size depth kept
+    // the shadow maps' leftovers sharing its EDRAM (mostly the nearest depth), ~90% of the queries
+    // counted none, and what they stood for went undrawn: the boat ride's heads among them.
+    // XBOX360_RECT_CULL=1 (a bisecting aid): culled by the register, as before 2026-12-10.
+    static const bool rect_cull = std::getenv("XBOX360_RECT_CULL") != nullptr;
+    if (prim == 8 && !rect_cull) raster.cullMode = VK_CULL_MODE_NONE;
     raster.frontFace = (mode & 4) ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
     raster.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
@@ -4834,7 +4850,13 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             sync_command = &c;
             if (c.reg(CTX::RB_DEPTHCONTROL) & 3) edram_sync(cb, *zt, sx0, sy0, sx1, sy1, end_pass);
             sync_command = nullptr;
-            if (c.dump) dump_targets(cb, slot, c.dump - 1, ts[0], zt, end_pass);
+            if (c.dump) {
+                dump_targets(cb, slot, c.dump - 1, ts[0], zt, end_pass);
+                dump_recorded = true;
+                if (std::getenv("XBOX360_SYNC_AFTER_DUMP"))
+                    std::fprintf(stderr, "[edram sync] -- draw d%u recorded (depth base %u pitch %u msaa %u)\n", c.dump - 1, zt ? zt->base : 0,
+                                 zt ? zt->pitch : 0, zt ? zt->msaa : 0);
+            }
         }
         // A draw writing no colour to a target needs it not bound: it stays in the pass open where
         // its depth target and the colour targets it writes are that pass's, and the pass covers it

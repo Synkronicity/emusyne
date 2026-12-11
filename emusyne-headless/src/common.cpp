@@ -267,9 +267,32 @@ struct png_writer {
                 writing = true;
             }
             changed.notify_all();
-            if (!stbi_write_png(job.path.c_str(), static_cast<i32>(job.width), static_cast<i32>(job.height), 4, job.rgba.data(),
-                                static_cast<i32>(job.width * 4)))
-                fprintf(stderr, "[headless] could not write the still %s\n", job.path.c_str());
+            // EMUSYNE_SHOTS_PPM=1: binary PPM (RGB, no encoding) in place of PNG (the name's .png made
+            // .ppm): stills of every frame without the writer falling behind (a 720p PNG ~100 ms, run-
+            // length TGA ~40, this ~3).
+            static const bool ppm = std::getenv("EMUSYNE_SHOTS_PPM") != nullptr;
+            bool ok;
+            if (ppm) {
+                std::string path = job.path;
+                if (path.size() > 4 && path.compare(path.size() - 4, 4, ".png") == 0) path.replace(path.size() - 4, 4, ".ppm");
+                const size_t pixels = size_t{job.width} * job.height;
+                std::vector<u8> rgb(pixels * 3);
+                for (size_t i = 0; i < pixels; ++i) {
+                    rgb[3 * i] = job.rgba[4 * i];
+                    rgb[3 * i + 1] = job.rgba[4 * i + 1];
+                    rgb[3 * i + 2] = job.rgba[4 * i + 2];
+                }
+                ok = false;
+                if (FILE *f = std::fopen(path.c_str(), "wb")) {
+                    std::fprintf(f, "P6\n%u %u\n255\n", job.width, job.height);
+                    ok = std::fwrite(rgb.data(), 1, rgb.size(), f) == rgb.size();
+                    ok = std::fclose(f) == 0 && ok;
+                }
+            } else {
+                ok = stbi_write_png(job.path.c_str(), static_cast<i32>(job.width), static_cast<i32>(job.height), 4, job.rgba.data(),
+                                    static_cast<i32>(job.width * 4)) != 0;
+            }
+            if (!ok) fprintf(stderr, "[headless] could not write the still %s\n", job.path.c_str());
             {
                 const std::lock_guard held(lock);
                 writing = false;

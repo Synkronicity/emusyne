@@ -1729,12 +1729,51 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                 return stopping();
         }
     }
+    // XBOX360_DUMP_VS=hash,hash,... (with XBOX360_TARGET_DUMP=folder for the files, from frame
+    // XBOX360_DUMP_FROM on): the targets the first draw with each of those vertex shaders sees
+    // (the draw trace's "vs"), read back before it draws, as d<800000+k>.
+    if (recorded && c.what == render_command::kind::draw && c.vs) {
+        static std::vector<u64> dump_vs = [] {
+            std::vector<u64> v;
+            for (const char *e = test_env("XBOX360_DUMP_VS"); e && *e;) {
+                v.push_back(std::strtoull(e, nullptr, 16));
+                e = std::strchr(e, ',');
+                if (e) ++e;
+            }
+            return v;
+        }();
+        static const u64 dump_from = test_env("XBOX360_DUMP_FROM") ? std::strtoull(test_env("XBOX360_DUMP_FROM"), nullptr, 0) : 0;
+        static u32 dumped_vs = 0;
+        if (!dump_vs.empty() && frame.load(std::memory_order_relaxed) >= dump_from)
+            if (const auto hit = std::find(dump_vs.begin(), dump_vs.end(), c.vs->hash); hit != dump_vs.end()) {
+                dump_vs.erase(hit);
+                c.dump = 800000 + ++dumped_vs;
+                std::fprintf(stderr, "[xenos cp] frame %llu: the draw with vs %016llx dumped as d%u\n",
+                             static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)), static_cast<unsigned long long>(c.vs->hash), c.dump - 1);
+            }
+    }
     // Inside an occlusion query (zpd_open): a draw counted, up to ZPD_DRAWS since the query's write.
     // A draw that tests and writes nothing is not recorded: its samples (all pass) are not counted.
     if (renderer.counts_samples && !(recorded && c.what == render_command::kind::resolve) && ((file[CTX::RB_MODECONTROL] & 7) == 4 || (file[CTX::RB_MODECONTROL] & 7) == 5)) {
         if (recorded && zpd_open && zpd_draws < ZPD_DRAWS) {
             c.count = true;
             ++zpd_draws;
+            // XBOX360_ZPD_DUMP=frame[,n] (with XBOX360_TARGET_DUMP=folder for the files): the depth
+            // and stencil the first n counted draws from that frame on test against (1 if n is not
+            // given), as the renderer's d<900000+k> files.
+            static long zpd_dumps = [] {
+                const char *e = test_env("XBOX360_ZPD_DUMP");
+                const char *comma = e ? std::strchr(e, ',') : nullptr;
+                return e ? (comma ? std::atol(comma + 1) : 1L) : 0L;
+            }();
+            static const u64 zpd_dump_from = test_env("XBOX360_ZPD_DUMP") ? std::strtoull(test_env("XBOX360_ZPD_DUMP"), nullptr, 0) : 0;
+            static u32 zpd_dumped = 0;
+            if (zpd_dumps > 0 && frame.load(std::memory_order_relaxed) >= zpd_dump_from && c.what == render_command::kind::draw) {
+                --zpd_dumps;
+                c.dump = 900000 + ++zpd_dumped;
+                std::fprintf(stderr, "[xenos zpd] frame %llu: counted draw dumped as d%u\n", static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)),
+                             c.dump - 1);
+            }
         } else {
             if (zpd_open && !recorded)
                 report_unmodelled("xenos CP", "a draw that tests and writes nothing inside an occlusion query: not drawn, its samples not counted (the query ends visible)");
