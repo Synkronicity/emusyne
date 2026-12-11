@@ -939,6 +939,9 @@ void xenos_renderer::teardown() {
     if (kept_released)
         std::fprintf(stderr, "[xenos renderer] resolves kept on the GPU: %llu copies put into RAM when reached, %.1f MB\n",
                      static_cast<unsigned long long>(kept_released), kept_bytes_released / 1048576.0);
+    if (zpd_marks_early)
+        std::fprintf(stderr, "[xenos renderer] occlusion query blocks: %llu memory writes into them made before the GPU wrote them\n",
+                     static_cast<unsigned long long>(zpd_marks_early));
     if (kept_made || kept_gathered)
         std::fprintf(stderr, "[xenos renderer] kept vertex buffers: %llu made, %zu held at the end; draws bound to one as it is %llu, "
                              "gathered into their own %llu; a kept buffer missing %llu times\n",
@@ -5510,6 +5513,33 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         for (const auto &s : slot.zpd) {
             if (!s.write) queries = std::max(queries, s.query + 1);
             else if (s.query != ~0u) ++blocks;
+        }
+        // Words still waiting to be written into one of this batch's blocks (write_after: the CP's
+        // memory writes, made on the CPU as the batch before them retires) written now, before the
+        // GPU writes the block: else one could land after it. Direct3D marks a query's end block
+        // (its pass counts 0xFFFFFEED, by the GPU's own MEM_WRITE, then a WAIT_REG_MEM for the mark)
+        // just before its EVENT_WRITE_ZPD; the GPU here wrote the counts as this batch ran, and
+        // the retirement of the batch before, taken later, wrote the marks back over them: the
+        // query read unfinished for ever (Mirror's Edge after its opening film, block 0x122A68C0,
+        // thread 3 in Direct3D's GetData, 2026-12-11).
+        if (!later_writes.empty() && blocks) {
+            size_t kept = 0;
+            for (size_t i = 0; i < later_writes.size(); ++i) {
+                const later_write &w = later_writes[i];
+                bool in_block = false;
+                for (const auto &s : slot.zpd)
+                    if (s.write && s.query != ~0u && w.at >= s.at && w.at < s.at + 32) {
+                        in_block = true;
+                        break;
+                    }
+                if (in_block) {
+                    write_now(w.at, w.stored);
+                    ++zpd_marks_early;
+                } else {
+                    later_writes[kept++] = w;
+                }
+            }
+            later_writes.resize(kept);
         }
         {
             buffer steps, results;

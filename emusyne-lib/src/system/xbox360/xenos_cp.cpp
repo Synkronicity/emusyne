@@ -1009,7 +1009,10 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                     const char *comma = e ? std::strchr(e, ',') : nullptr;
                     return comma ? std::strtoull(comma + 1, nullptr, 0) : 0ull;
                 }();
-                if (zpd_log > 0 && frame.load(std::memory_order_relaxed) >= zpd_log_from) {
+                // XBOX360_ZPD_LOG_BLOCK=hex: only that block's (its address as the event gives it, less the
+                // endian bits).
+                static const u32 zpd_log_block = test_env("XBOX360_ZPD_LOG_BLOCK") ? static_cast<u32>(std::strtoul(test_env("XBOX360_ZPD_LOG_BLOCK"), nullptr, 16)) : 0;
+                if (zpd_log > 0 && frame.load(std::memory_order_relaxed) >= zpd_log_from && (!zpd_log_block || (block & ~3u) == zpd_log_block)) {
                     --zpd_log;
                     std::fprintf(stderr, "[xenos zpd] frame %llu initiator %08x block %08x:", static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)),
                                  initiator, block);

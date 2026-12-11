@@ -565,6 +565,8 @@ private:
         u32 at{}, stored{};
     };
     std::vector<later_write> later_writes;
+    // later_writes made early, into a query block the GPU was about to write (the count pass).
+    u64 zpd_marks_early{};
     void write_now(u32 at, u32 stored);
     // A query's eight-word count block, its pass counts last and whole (xenos_renderer_vk.cpp).
     void write_count_block(u32 at, const u32 (&w)[8]);
