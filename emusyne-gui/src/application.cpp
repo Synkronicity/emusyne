@@ -1712,7 +1712,10 @@ void imgui_emusyne_app::update_perf_line()
         guest_fps = cpu_ms = gpu_ms = wait_ms = held_ms = sim_speed = 0.0;
     } else if (current.ns >= last.ns + 500'000'000ull) {
         const xbox_perf_rates rates = xbox_perf_between(xbox, last, current);
-        guest_fps = rates.guest_fps;
+        // A half second holds a whole number of the game's frames: a steady 29.97 fps reads 15 or 16 of them, 29 or 31
+        // a second. Samples near the rate shown are averaged into it (~2 s); a change past a tenth shows at once.
+        const bool steady = guest_fps > 0.0 && std::abs(rates.guest_fps - guest_fps) < guest_fps * 0.1;
+        guest_fps = steady ? guest_fps * 0.75 + rates.guest_fps * 0.25 : rates.guest_fps;
         gpu_load = rates.gpu_load;
         if (rates.have_costs) {
             sim_speed = rates.sim_speed;
