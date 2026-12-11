@@ -385,6 +385,7 @@ private:
         u32 address{}, info{}, pitch{}, rect_x{}, rect_y{}, rect_w{}, rect_h{};
         bool traced{}, is_float{};
         bool float32{}; // a wide target's pixels four 32-bit floats, not halves
+        bool pair32{};  // a 32:32 float target's: two 32-bit floats a pixel
         // A depth resolve: `data` the depth aspect (the host's depth format), `stencil` a byte a
         // pixel; made into the guest's words (depth bits 8-31, 20e4 where float_depth) at retirement.
         bool depth{}, float_depth{};

@@ -13,7 +13,7 @@ layout(push_constant) uniform Push {
     uint rect_x, rect_y, rect_w, rect_h;
     uint sample_index; // the host's sample (the guest's numbering taken as the host's)
     // The host format: 0 8:8:8:8 unsigned normalised, 1 A2B10G10R10 unsigned normalised, 2 four
-    // halves, 3 four 32-bit floats, 4 one 32-bit float.
+    // halves, 3 four 32-bit floats, 4 one 32-bit float, 5 two.
     uint format;
 } p;
 
@@ -32,7 +32,10 @@ void main() {
         words[2u * i + 1u] = packHalf2x16(c.zw);
     } else if (p.format == 3u) {
         for (uint k = 0u; k < 4u; ++k) words[4u * i + k] = floatBitsToUint(c[k]);
-    } else {
+    } else if (p.format == 4u) {
         words[i] = floatBitsToUint(c.r);
+    } else {
+        words[2u * i] = floatBitsToUint(c.r);
+        words[2u * i + 1u] = floatBitsToUint(c.g);
     }
 }

@@ -1120,8 +1120,10 @@ VkFormat xenos_renderer::color_format(u32 format) {
     // normalised) as the host's 10:10:10:2; 3 k_2_10_10_10_FLOAT and 0xC (as 16:16:16:16) (7e3, which no
     // host has), 6 k_16_16_FLOAT and 7 k_16_16_16_16_FLOAT as half floats; 4 k_16_16 and 5
     // k_16_16_16_16 (fixed point, -32 to 32 in 16 bits) as 32-bit floats where the device can
-    // (fixed_as_float32), else half floats. Each four components.
+    // (fixed_as_float32), else half floats. Each four components but 0xE's one and 0xF's
+    // (k_32_32_FLOAT) two.
     return format == 0xe                             ? VK_FORMAT_R32_SFLOAT
+           : format == 0xf                           ? VK_FORMAT_R32G32_SFLOAT
            : format == 2                             ? PACKED10_FORMAT
            : (format == 4 || format == 5) && fixed_as_float32 ? VK_FORMAT_R32G32B32A32_SFLOAT
            : format == 3 || format == 4 || format == 5 || format == 6 || format == 7 || format == 0xc ? VK_FORMAT_R16G16B16A16_SFLOAT
@@ -1308,7 +1310,7 @@ namespace {
 // An EDRAM tile's size in a target's pixels: 80x16 samples of 32 bits; 2x MSAA's samples are two
 // rows of a pixel (80x8 pixels), 4x's two by two (40x8: Xenia's layout, as documentation). A 64-bit
 // target's (16:16:16:16, fixed or float) samples take two 32-bit places each: half as wide.
-bool wide_target(bool depth, u32 format) { return !depth && (format == 5 || format == 7); }
+bool wide_target(bool depth, u32 format) { return !depth && (format == 5 || format == 7 || format == 0xf); }
 u32 tile_width(u32 msaa, bool wide) { return (msaa == 2 ? 40 : 80) >> (wide ? 1 : 0); }
 u32 tile_height(u32 msaa) { return msaa ? 8 : 16; }
 } // namespace
@@ -1752,7 +1754,7 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
         return true;
     };
     // Copies from another MSAA mode can only be drawn: dropped (reported) where they cannot be.
-    const bool can_draw = recording_pool && (t.depth ? vk->stencil_export : t.img.format != VK_FORMAT_R32_SFLOAT) &&
+    const bool can_draw = recording_pool && (t.depth ? vk->stencil_export : t.img.format != VK_FORMAT_R32_SFLOAT && t.img.format != VK_FORMAT_R32G32_SFLOAT) &&
                           (vk->sample_rate_shading || (!t.msaa && reinterpreted.empty()));
     if ((!reinterpreted.empty() || !recoded.empty() || (!blits && total >= 8)) && can_draw && draw_copies()) {
         phase(PHASE_OTHER);
@@ -2230,12 +2232,46 @@ u32 xenos_renderer::store_encoded(const readback &r, u8 *out, const u8 *check) {
     const auto *enc = static_cast<const u8 *>(r.encoded.mapped);
     vmaInvalidateAllocation(vk->allocator, r.encoded.allocation, 0, VK_WHOLE_SIZE);
     const u32 format = (r.info >> 7) & 0x3f;
-    const u32 log2b = format == 30 ? 1 : r.wide && (format == 26 || format == 32) ? 3 : 2, texel = 1u << log2b, tile = 1024u << log2b;
+    // The destination format's texel (the 16-bit formats two bytes, 8 one, 16:16:16:16 and 32:32 eight).
+    const u32 log2b = X::texel_bytes_log2(format), texel = 1u << log2b, tile = 1024u << log2b;
     const u32 per_row = ((r.pitch + 31) & ~31u) >> 5;
     const size_t limit = size_t{r.extent}, from = r.encoded_from, end = from + r.encoded.size;
     const u32 x_end = r.rect_x + r.rect_w, y_end = r.rect_y + r.rect_h;
     u32 differ = 0;
     if (!r.rect_w || !r.rect_h) return 0;
+    if (log2b < 2) {
+        // One- and two-byte texels: a 32x32 tile's bytes interleave with its neighbours' (each spans
+        // 2.5 or 3 KB), and a texel shares its 32-bit word, so each texel's bytes are merged into
+        // RAM's word as the endian mode places them there (the CPU's conversion does the same).
+        const u32 mode = r.info & 3;
+        const auto swap = [&](u32 v) {
+            switch (mode) {
+                case 1: return ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
+                case 2: return std::byteswap(v);
+                case 3: return (v << 16) | (v >> 16);
+                default: return v;
+            }
+        };
+        const u32 ones = (1u << (8u << log2b)) - 1;
+        for (u32 y = r.rect_y; y < y_end; ++y)
+            for (u32 x = r.rect_x; x < x_end; ++x) {
+                const size_t t = size_t{X::tiled_offset_2d(x, y, r.pitch, log2b)} << log2b, w = t & ~size_t{3};
+                if (w + 4 > limit || w < from || w + 4 > end) continue;
+                const u32 mask = swap(ones << (8 * static_cast<u32>(t & 3)));
+                u32 e, o;
+                std::memcpy(&e, enc + (w - from), 4);
+                std::memcpy(&o, out + w, 4);
+                if (check) {
+                    u32 c;
+                    std::memcpy(&c, check + w, 4);
+                    differ += ((c ^ e) & mask) != 0;
+                }
+                o = (o & ~mask) | (e & mask);
+                std::memcpy(out + w, &o, 4);
+            }
+        jsm::g_ram_write_log.note(out, limit);
+        return differ;
+    }
     for (u32 my = r.rect_y >> 5; my <= (y_end - 1) >> 5; ++my) {
         const u32 y0 = std::max(r.rect_y, my << 5), y1 = std::min(y_end, (my + 1) << 5);
         for (u32 mx = r.rect_x >> 5; mx <= (x_end - 1) >> 5; ++mx) {
@@ -2367,7 +2403,9 @@ void xenos_renderer::write_dumps(in_flight &slot) {
 
 namespace {
 // A colour target's host bytes a pixel (its image's format); a depth target's depth aspect is 4.
-u32 host_bytes(VkFormat format) { return format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16 : format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4; }
+u32 host_bytes(VkFormat format) {
+    return format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16 : format == VK_FORMAT_R16G16B16A16_SFLOAT || format == VK_FORMAT_R32G32_SFLOAT ? 8 : 4;
+}
 }
 
 // A dump's seeds (edram_seeds): every target holding EDRAM's latest contents somewhere, read back
@@ -2399,7 +2437,7 @@ bool xenos_renderer::snapshot_edram(const std::string &path, std::string &error)
         std::vector<std::pair<u64, u64>> twins;
         for (const u64 key : multisampled) {
             const target &u = targets.find(key)->second;
-            if (!vk->sample_rate_shading || (u.depth ? !vk->stencil_export : u.img.format == VK_FORMAT_R32_SFLOAT)) {
+            if (!vk->sample_rate_shading || (u.depth ? !vk->stencil_export : u.img.format == VK_FORMAT_R32_SFLOAT || u.img.format == VK_FORMAT_R32G32_SFLOAT)) {
                 report_unmodelled("xenos renderer", "a dump's seeds: a multisampled target this host cannot copy sample by sample (left out: its tiles start as zeros in the replay)");
                 ++not_twinned;
                 continue;
@@ -2735,9 +2773,41 @@ void xenos_renderer::retire(in_flight &slot) {
             pixels = depth_words.data();
             free_buffer(r.stencil);
         }
-        if (r.traced && !r.wide) dump_resolve(r, pixels);
+        if (r.traced && !r.wide && !r.pair32) dump_resolve(r, pixels);
         if (!in_ram) {
             if (deferred_error.empty()) deferred_error = "xenos renderer: a resolve's store is outside RAM";
+        } else if (r.pair32) {
+            // A 32:32 float target's two floats a pixel into 32:32 float (two words, 8-byte texels),
+            // 32-bit float (red, 4-byte texels) or 16:16 float (red the low half of one word), each
+            // word swapped by the endian mode, at the pixel's tiled place.
+            const auto *words = static_cast<const u32 *>(r.data.mapped);
+            const u32 format = (r.info >> 7) & 0x3f, mode = r.info & 3;
+            const auto swapped = [&](u32 v) {
+                switch (mode) {
+                    case 1: return ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
+                    case 2: return std::byteswap(v);
+                    case 3: return (v << 16) | (v >> 16);
+                    default: return v;
+                }
+            };
+            const u32 log2b = format == 37 ? 3 : 2;
+            for (u32 y = 0; y < r.rect_h; ++y)
+                for (u32 x = 0; x < r.rect_w; ++x) {
+                    const size_t i = size_t{y} * r.rect_w + x;
+                    const size_t at = size_t{X::tiled_offset_2d(r.rect_x + x, r.rect_y + y, r.pitch, log2b)} << log2b;
+                    if (at + (size_t{1} << log2b) > size_t{r.extent}) continue;
+                    if (format == 37) {
+                        const u32 pair[2] = {swapped(words[2 * i]), swapped(words[2 * i + 1])};
+                        std::memcpy(out + at, pair, 8);
+                    } else {
+                        const u32 word = format == 36 ? words[2 * i]
+                                                      : float_to_half(std::bit_cast<float>(words[2 * i])) |
+                                                            float_to_half(std::bit_cast<float>(words[2 * i + 1])) << 16;
+                        const u32 w = swapped(word);
+                        std::memcpy(out + at, &w, 4);
+                    }
+                }
+            if (!encoded) jsm::g_ram_write_log.note(memory->ram + r.address, size_t{r.extent});
         } else if (r.wide) {
             // A half-float target's four halves a pixel (a 2:10:10:10 unsigned normalised target's
             // 10:10:10:2 word), each value times 2^bias, into 16:16:16:16 (unsigned or signed
@@ -4219,6 +4289,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         size_t command{};
         buffer readback;
         bool float32{}; // the target's pixels four 32-bit floats
+        bool pair32{};  // two (a 32:32 float target's)
         buffer stencil; // a depth resolve's
         // The destination's bytes over the rectangle's macro tiles as the GPU encoded them (from
         // byte encoded_from of the destination): retire copies the rectangle's own into RAM.
@@ -4338,6 +4409,9 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             push.flags |= (depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT ? 2u : 0u) | (((c.reg(CTX::RB_DEPTH_INFO) >> 16) & 1) ? 4u : 0u);
         } else if (sf == 0xe && ((info >> 7) & 0x3f) == 30) {
             push.kind = 6;
+        } else if (sf == 0xf) {
+            push.kind = 14; // 32:32 float into 32:32, 32 or 16:16 float (the format in flags bits 8-13)
+            push.flags |= ((info >> 7) & 0x3f) << 8;
         } else if ((sf == 0 || sf == 1) && (((info >> 7) & 0x3f) == 3 || ((info >> 7) & 0x3f) == 4 || ((info >> 7) & 0x3f) == 5 ||
                                             ((info >> 7) & 0x3f) == 10 || ((info >> 7) & 0x3f) == 15)) {
             push.kind = 12; // 8:8:8:8 into a 16-bit packed format (the format in flags bits 8-13)
@@ -4653,6 +4727,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             pending_resolve r{n, {}};
             const VkDeviceSize pixel_bytes = host_bytes(t->img.format);
             r.float32 = t->img.format == VK_FORMAT_R32G32B32A32_SFLOAT;
+            r.pair32 = t->img.format == VK_FORMAT_R32G32_SFLOAT;
             if (!make_buffer(VkDeviceSize{c.rect_w} * c.rect_h * pixel_bytes,
                              VK_BUFFER_USAGE_TRANSFER_DST_BIT | (c.gpu_memory ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0), r.readback))
                 return fail("xenos renderer: a resolve's readback buffer could not be made");
@@ -4687,7 +4762,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 } else {
                     const VkFormat f = t->img.format;
                     const u32 format = f == TARGET_FORMAT ? 0 : f == PACKED10_FORMAT ? 1 : f == VK_FORMAT_R16G16B16A16_SFLOAT ? 2
-                                     : f == VK_FORMAT_R32G32B32A32_SFLOAT ? 3 : f == VK_FORMAT_R32_SFLOAT ? 4 : ~0u;
+                                     : f == VK_FORMAT_R32G32B32A32_SFLOAT ? 3 : f == VK_FORMAT_R32_SFLOAT ? 4
+                                     : f == VK_FORMAT_R32G32_SFLOAT ? 5 : ~0u;
                     if (format == ~0u) return fail("xenos renderer: one sample of a multisampled target in a host format the sample pass does not write");
                     buffer samples;
                     if (!make_buffer(VkDeviceSize{c.rect_w} * c.rect_h * pixel_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, samples))
@@ -4797,6 +4873,13 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                     clears[count].colorAttachment = 0;
                     if (t->img.format == VK_FORMAT_R32_SFLOAT) {
                         clears[count].clearValue.color.float32[0] = std::bit_cast<float>(v); // the raw 32 bits
+                    } else if (t->img.format == VK_FORMAT_R32G32_SFLOAT) {
+                        // 32:32 float: red RB_COLOR_CLEAR_LO's 32 bits, green RB_COLOR_CLEAR's (the
+                        // 64-bit targets' order, inferred).
+                        clears[count].clearValue.color.float32[0] = std::bit_cast<float>(c.reg(CTX::RB_COLOR_CLEAR_LO));
+                        clears[count].clearValue.color.float32[1] = std::bit_cast<float>(v);
+                        report_unmodelled("xenos renderer", "a 32:32 float target's clear: red RB_COLOR_CLEAR_LO, green RB_COLOR_CLEAR "
+                                                            "(the order inferred; only equal words are sure)", v ^ c.reg(CTX::RB_COLOR_CLEAR_LO));
                     } else if (const u32 g = (c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf; g == 2 || g == 3 || g == 0xc) {
                         // 2:10:10:10: red, green and blue (bits 0-9, 10-19, 20-29) 7e3, or unsigned
                         // normalised (2); alpha 2 bits.
@@ -5386,6 +5469,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         b.serial = c.serial;
         b.kept = c.keep;
         b.float32 = r.float32;
+        b.pair32 = r.pair32;
         if (const u32 sf = (c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf; !b.depth && (sf == 2 || sf == 3 || sf == 4 || sf == 5 || sf == 6 || sf == 7 || sf == 0xc)) {
             b.wide = true;
             b.packed10 = sf == 2;

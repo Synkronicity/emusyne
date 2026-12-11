@@ -664,8 +664,9 @@ bool target_known(const render_command &c, char *why, size_t why_size) {
         const u32 f = (info >> 16) & 0xf;
         // 0xC (k_2_10_10_10_FLOAT_AS_16_16_16_16): 2:10:10:10 float as its base format, 32 bits a
         // pixel in EDRAM (Xenia's notes: not among the 64-bit formats).
-        if (f != 0 && f != 1 && f != 2 && f != 3 && f != 4 && f != 5 && f != 6 && f != 7 && f != 0xc && f != 0xe)
-            return fail(why, why_size, "a render target format other than 8:8:8:8 (or gamma), 2:10:10:10 (unorm or float), 16:16 and 16:16:16:16 (fixed or float) and 32-bit float", info);
+        // 0xF (k_32_32_FLOAT): two 32-bit floats, 64 bits a pixel in EDRAM (Red Dead Redemption's).
+        if (f != 0 && f != 1 && f != 2 && f != 3 && f != 4 && f != 5 && f != 6 && f != 7 && f != 0xc && f != 0xe && f != 0xf)
+            return fail(why, why_size, "a render target format other than 8:8:8:8 (or gamma), 2:10:10:10 (unorm or float), 16:16 and 16:16:16:16 (fixed or float), 32-bit float and 32:32 float", info);
         // 4 (k_16_16, fixed point -32 to 32) and 6 (k_16_16_FLOAT): 32 bits a pixel in EDRAM, held as
         // the 16:16:16:16 targets are (half floats, four of them), blue and alpha unused.
         if (f == 4 || f == 6)
@@ -934,6 +935,19 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         const bool wide_source = source_format == 2 || source_format == 3 || source_format == 4 || source_format == 5 ||
                                  source_format == 6 || source_format == 7 || source_format == 0xc;
         const bool two_source = source_format == 4 || source_format == 6;
+        // A 32:32 float target (0xF): into 32:32 float (37), 32-bit float (36, red alone) or 16:16
+        // float (31, each rounded to a half), the float number type (7), no bias or swap; the
+        // renderer converts them (its pixels two 32-bit floats).
+        const bool pair_source = source_format == 0xf;
+        if (pair_source) {
+            if (!((dest_format == 37 || dest_format == 36 || dest_format == 31) && number == 7))
+                return fail(why, why_size, "a 32:32 float target resolved into a format other than 32:32, 32 or 16:16 float", info);
+            if ((info >> 24) & 1) return fail(why, why_size, "a 32:32 float resolve swapping red and blue", info);
+            if ((info >> 16) & 0x3f) return fail(why, why_size, "a 32:32 float resolve's exponent bias", info);
+            if (command == 0 && dest_format != 37) return fail(why, why_size, "a raw resolve of a 32:32 float target into another format", info);
+            if (dest_format != 37)
+                report_unmodelled("xenos draw", "a 32:32 float target resolved into 32-bit float (red) or 16:16 float (rounded to nearest even), by format", dest_format);
+        }
         if (two_source) {
             // Or into 16-bit float (30): red alone, two bytes a texel (Skyrim's).
             if (!((dest_format == 25 && number <= 1) || ((dest_format == 31 || dest_format == 30) && number == 7)))
@@ -979,12 +993,12 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
             else
                 report_unmodelled("xenos draw", "an 8:8:8:8 target resolved into 8: its red byte (red after any red-blue swap; inferred)", info);
         }
-        if (!depth_source && !wide_source && !half_dest && !four_dest && !eight_dest && dest_format != (float_target ? 36u : 6u))
+        if (!depth_source && !wide_source && !pair_source && !half_dest && !four_dest && !eight_dest && dest_format != (float_target ? 36u : 6u))
             return fail(why, why_size, float_target ? "a 32-bit float target resolved into a format other than 32-bit float"
                                                     : "a resolve's format other than 8:8:8:8", info);
         if (float_target && ((info >> 24) & 1)) return fail(why, why_size, "a 32-bit float resolve swapping red and blue", info);
         // The number type (bits 13-15): unsigned normalised (0) for 8:8:8:8, float (7) for 32-bit float.
-        if (!depth_source && !wide_source && number != (float_target ? 7u : 0u)) return fail(why, why_size, "a resolve's number type", info);
+        if (!depth_source && !wide_source && !pair_source && number != (float_target ? 7u : 0u)) return fail(why, why_size, "a resolve's number type", info);
         if (!wide_source && ((info >> 16) & 0x3f)) return fail(why, why_size, "a resolve's exponent bias", info);
         if (((info >> 24) & 3) > 1) return fail(why, why_size, "a resolve's swap", info);
         if ((info & 7) > 3) return fail(why, why_size, "a resolve's 64- or 128-bit endian swap", info);
@@ -1003,8 +1017,14 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         if (past_height)
             report_unmodelled("xenos draw", "a resolve rectangle past its destination's height: its texels where the tiled layout puts them, "
                                             "bands on from the surface's (Xenia's notes)");
+        // A base off a 4 KB boundary (Just Cause's, 2 KB on): added to each texel's tiled offset, as
+        // the renderer and retirement write them (inferred: no source gives the chip's address
+        // arithmetic; a texture's base is 4 KB-aligned, so a fetch reads the rectangle shifted).
+        if (out.reg(CTX::RB_COPY_DEST_BASE) & 3)
+            return fail(why, why_size, "a resolve destination not on a 4-byte boundary", out.reg(CTX::RB_COPY_DEST_BASE));
         if (out.reg(CTX::RB_COPY_DEST_BASE) & 0xfff)
-            return fail(why, why_size, "a resolve destination not on a 4 KB boundary", out.reg(CTX::RB_COPY_DEST_BASE));
+            report_unmodelled("xenos draw", "a resolve destination off a 4 KB boundary: the base added to each texel's tiled offset (inferred), "
+                                            "by its offset in the page", out.reg(CTX::RB_COPY_DEST_BASE) & 0xfff);
         // The destination as it is: the rectangle is written into it, the rest kept. Where a
         // pending resolve's store covers it, only a rectangle over the whole surface may go on
         // without it (nothing of the old surface is kept). Its extent: from the base to the end
@@ -1013,7 +1033,9 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // base down by whole bands for each tile: the 17559 kernel resolves a 1280x720 front
         // buffer as three 240-row tiles at bases 224 and 480 rows on, the last at 1fc9d000 with
         // 720 rows from there running past 512 MB. Past the pitch, to its last macro tile.
-        const u32 dest_log2 = eight_dest ? 0 : half_dest || four_dest || (wide_source && dest_format == 30) ? 1 : wide_source && (dest_format == 26 || dest_format == 32) ? 3 : 2;
+        // Its texels' size: the destination format's (8 one byte, the 16-bit formats two, 16:16:16:16
+        // and 32:32 eight, the rest four).
+        const u32 dest_log2 = texel_bytes_log2(dest_format);
         u32 dest_bytes = tiled_bytes_2d(pitch, past_height ? out.rect_y + out.rect_h : std::min(height, out.rect_y + out.rect_h), dest_log2);
         if (out.rect_x + out.rect_w > aligned_pitch) {
             report_unmodelled("xenos draw", "a resolve rectangle past its destination's pitch: its texels where the tiled layout puts them, "
@@ -1068,7 +1090,7 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // the resolve swaps them, by the view the renderer binds) or a 32-bit float one's. Not a
         // depth resolve's: a draw reading it waits for it in RAM.
         // Nor a 64-bit target's (converted on the CPU).
-        out.keep_picture = !depth_source && !wide_source && !half_dest && !four_dest && !eight_dest;
+        out.keep_picture = !depth_source && !wide_source && !pair_source && !half_dest && !four_dest && !eight_dest;
     }
     out.what = render_command::kind::resolve;
     recorded = true;
