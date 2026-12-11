@@ -65,6 +65,9 @@ struct xma_decoder {
     // XBOX360_XMA_TRACE: kicks, stops, frames and their troubles; XBOX360_XMA_DUMP=dir: each input
     // buffer as first decoded from, as dir/ctxNNN_ADDRESS_RATE_CHANNELS.xma (raw packets).
     bool trace{};
+    // XBOX360_XMA_TRACE=seconds: traced from that much machine time on (1 or empty: from the start).
+    u64 trace_from{};
+    [[nodiscard]] bool tracing() const { return trace && now >= trace_from; }
     const char *dump_dir{};
     u64 frames{}, broken{}, subframes{}, hits{};
 

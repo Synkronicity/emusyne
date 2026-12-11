@@ -3,6 +3,7 @@
 #include <algorithm>
 #include "helpers/host_call.h"
 #include "helpers/ram_write_log.h"
+#include "helpers/wall_stamp.h"
 #include <chrono>
 #include <thread>
 #include <cmath>
@@ -389,6 +390,8 @@ void core::reset() {
     rt_waits = rt_wait_ticks = 0;
     rt_stats_every = test_env("XBOX360_RT_STATS") ? std::strtoull(test_env("XBOX360_RT_STATS"), nullptr, 0) : 0;
     rt_stats_counter = rt_stats_machine = rt_stats_wait = 0;
+    if (const char *hitch = test_env("XBOX360_HITCH_MS")) hitch_ns = std::strtoull(hitch, nullptr, 0) * 1'000'000ull;
+    hitch_counter = hitch_lines = 0;
     rt_suspended = false;
     if (real_time) real_time_start();
     quantum = test_env("XBOX360_QUANTUM") ? std::max<u64>(1024, std::strtoull(test_env("XBOX360_QUANTUM"), nullptr, 0)) : 65536;
@@ -1344,6 +1347,26 @@ void core::free_stop() {
                          e, a.list, a.control, a.index, a.last_valid, a.remaining, a.length, a.waiting ? " waiting" : "",
                          static_cast<unsigned long long>(a.at), a.holds);
         }
+        // The XMA decoder's running contexts and their first ten words (xbox360_xma.h), and its counts:
+        // a hang waiting on decoded audio shows its context here.
+        if (u32 array; xma.peek(0x0, array) && ram) {
+            u32 running = 0;
+            for (u32 word = 0; word < xmad.running.size(); ++word) running += static_cast<u32>(__builtin_popcount(xmad.running[word]));
+            std::fprintf(stderr, "[xbox360] XMA decoder: %u contexts running (array %08x); %llu frames, %llu broken, %llu subframes written\n",
+                         running, array, static_cast<unsigned long long>(xmad.frames), static_cast<unsigned long long>(xmad.broken),
+                         static_cast<unsigned long long>(xmad.subframes));
+            for (u32 index = 0; index < XBOX360::xma_decoder::CONTEXTS; ++index) {
+                if (!(xmad.running[index / 32] >> (index % 32) & 1)) continue;
+                const u64 at = u64(array) + u64(index) * XBOX360::xma_decoder::CONTEXT_BYTES;
+                if (at + 64 > RAM_SIZE) continue;
+                std::fprintf(stderr, "[xbox360]   context %3u:", index);
+                for (u32 i = 0; i < 10; ++i) {
+                    const u8 *p = ram + at + 4 * i;
+                    std::fprintf(stderr, " %08x", (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3]);
+                }
+                std::fprintf(stderr, "\n");
+            }
+        }
         // XBOX360_RAM_DUMP_AT_END=path: RAM as free running left it (a hang's code and data).
         if (const char *path = test_env("XBOX360_RAM_DUMP_AT_END"); path && ram)
             if (FILE *f = std::fopen(path, "wb")) {
@@ -1490,9 +1513,14 @@ void core::free_stop() {
                 }
                 std::fprintf(stderr, "[xbox360]   --\n");
             }
-            std::fprintf(stderr, "[xbox360]   r3 %llx r4 %llx r5 %llx r31 %llx; back chain:\n", static_cast<unsigned long long>(c.regs.gpr[3]),
-                         static_cast<unsigned long long>(c.regs.gpr[4]), static_cast<unsigned long long>(c.regs.gpr[5]),
-                         static_cast<unsigned long long>(c.regs.gpr[31]));
+            // Every GPR (a busy thread's loop reads its objects through them), then CTR, and the back chain.
+            for (u32 r = 0; r < 32; r += 8)
+                std::fprintf(stderr, "[xbox360]   r%-2u %08llx %08llx %08llx %08llx %08llx %08llx %08llx %08llx\n", r,
+                             static_cast<unsigned long long>(c.regs.gpr[r]), static_cast<unsigned long long>(c.regs.gpr[r + 1]),
+                             static_cast<unsigned long long>(c.regs.gpr[r + 2]), static_cast<unsigned long long>(c.regs.gpr[r + 3]),
+                             static_cast<unsigned long long>(c.regs.gpr[r + 4]), static_cast<unsigned long long>(c.regs.gpr[r + 5]),
+                             static_cast<unsigned long long>(c.regs.gpr[r + 6]), static_cast<unsigned long long>(c.regs.gpr[r + 7]));
+            std::fprintf(stderr, "[xbox360]   ctr %llx; back chain:\n", static_cast<unsigned long long>(c.regs.ctr));
             print_back_chain(c.regs.gpr[1]);
             print_stack_code_words(c.regs.gpr[1]);
             tls_cpu = was;
@@ -2370,6 +2398,12 @@ int core::device_loop() {
             if (!failed && !device_turn()) failed = true;
             free_where[DEVICE].store(3, std::memory_order_relaxed);
             if (!failed && xenos_gpu.cp.held()) until = until ? std::min(until, device_poll_at) : device_poll_at;
+            // A turn the GPU's lock put off (device_turn): tried again in 0.1 ms (or a poll's time, if longer).
+            if (device_retry_soon) {
+                device_retry_soon = false;
+                const u64 soon = host_clock.counter() + std::max<u64>(device_poll_ticks, host_clock.counter_hz / 10000);
+                until = until ? std::min(until, soon) : soon;
+            }
             free_wait(DEVICE, failed ? 0 : until);
         }
         if (el1 && timer_at[DEVICE]) {
@@ -2471,8 +2505,50 @@ bool core::device_turn() {
     if (!tick && !display && !poll && !xenos_gpu.cp.has_posted()) return true;
     char why[200];
     bool ok = true;
+    // A long turn (XBOX360_HITCH_MS on): the device thread's timeline stands still through it, so it is
+    // logged with what it did (taking the GPU's lock; the tick, display, ring run and poll) and its
+    // time in the renderer's hooks (settles, hand-overs, writes after).
+    const u64 turn_start = host_clock.counter();
+    u64 hooks_before[3];
+    for (u32 k = 0; k < 3; ++k) hooks_before[k] = xenos_gpu.cp.renderer_call_ticks[k].load(std::memory_order_relaxed);
+    u64 locked_at = 0, steps_at = 0, run_at = 0, run_end = 0;
+    struct turn_log {
+        core &m;
+        const u64 &start, &locked, &steps, &run, &run_end;
+        const u64 (&hooks)[3];
+        bool tick, display, poll;
+        ~turn_log() {
+            if (!m.hitch_ns || !m.real_time) return;
+            const u64 end = m.host_clock.counter();
+            const double hz = static_cast<double>(m.host_clock.counter_hz);
+            const double ms = static_cast<double>(end - start) / hz * 1e3;
+            if (ms < 20.0 || m.hitch_lines >= 2000) return;
+            ++m.hitch_lines;
+            const auto part = [&](u64 a, u64 b) { return a && b >= a ? static_cast<double>(b - a) / hz * 1e3 : 0.0; };
+            double hook[3];
+            for (u32 k = 0; k < 3; ++k)
+                hook[k] = static_cast<double>(m.xenos_gpu.cp.renderer_call_ticks[k].load(std::memory_order_relaxed) - hooks[k]) / hz * 1e3;
+            char stamp[16];
+            wall_stamp(stamp);
+            std::fprintf(stderr, "[xbox360 hitch] %s frame %llu: a device turn took %.0f ms (%s%s%s): the GPU's lock %.0f ms, tick and display "
+                                 "%.0f ms, ring run %.0f ms; in the renderer's hooks: settles %.0f ms, hand-overs %.0f ms, writes after %.0f ms\n",
+                         stamp, static_cast<unsigned long long>(m.frames), ms, tick ? "tick " : "", display ? "display " : "", poll ? "poll" : "",
+                         part(start, locked), part(locked, steps), part(run, run_end), hook[0], hook[1], hook[2]);
+        }
+    } log_turn{*this, turn_start, locked_at, steps_at, run_at, run_end, hooks_before, tick, display, poll};
     {
-        const gpu_guard held(*this);
+        // Taken only where it is free: another thread holding it (a guest thread putting a resolve
+        // kept on the GPU into RAM waits for the renderer under it, settle_kept_now) had stood the
+        // timeline still with it, the machine's clock, audio and interrupts (Tomb Raider's storm:
+        // 73-90 ms turns). The turn's GPU work is left owed and tried again within a poll's time.
+        const gpu_guard held(*this, gpu_guard::try_t{});
+        if (threaded && !held.locked) {
+            if (tick) gpu_tick_owed.store(true, std::memory_order_release);
+            device_lock_busy.fetch_add(1, std::memory_order_relaxed);
+            device_retry_soon = true;
+            return true;
+        }
+        locked_at = host_clock.counter();
         bool tried = false;
         if (tick || display) {
             free_where[DEVICE].store(13, std::memory_order_relaxed);
@@ -2484,11 +2560,14 @@ bool core::device_turn() {
             }
             if (ok && now >= xenos_gpu.display_due) ok = xenos_gpu.display_events(now, why, sizeof why);
         }
+        steps_at = host_clock.counter();
         if (ok && xenos_gpu.cp.has_posted()) {
             free_where[DEVICE].store(12, std::memory_order_relaxed);
             device_runs.fetch_add(1, std::memory_order_relaxed);
             xenos_gpu.clock = now;
+            run_at = host_clock.counter();
             ok = xenos_gpu.cp.run_posted(why, sizeof why);
+            run_end = host_clock.counter();
             tried = true;
         }
         if (ok && poll && !tried && xenos_gpu.cp.held()) {
@@ -3181,9 +3260,11 @@ void core::profile_end() {
                          e(0), e(1), e(2), e(3), e(4), e(5), e(6));
         }
         const auto &ti = xenos_gpu.cp.texture_counts();
-        std::fprintf(stderr, "[xbox360 profile] textures since the start: %llu hashed, %llu kept by the RAM write log, %llu it missed\n",
+        std::fprintf(stderr, "[xbox360 profile] textures since the start: %llu hashed, %llu kept by the RAM write log, %llu it missed; "
+                             "vertex buffers %llu hashed, %llu kept by the log, %zu held by the renderer (%.1f MB)\n",
                      static_cast<unsigned long long>(ti.hashed), static_cast<unsigned long long>(ti.log_kept),
-                     static_cast<unsigned long long>(ti.log_missed));
+                     static_cast<unsigned long long>(ti.log_missed), static_cast<unsigned long long>(ti.buffers_hashed),
+                     static_cast<unsigned long long>(ti.buffers_kept), ti.held_buffers.size(), ti.held_buffer_bytes / 1048576.0);
     }
     // free_where's values: thread 0's timeline is 4 (advancing the machine's events), 10 (the GPU's
     // owed steps), 11 (audio) and 5 (collecting, then waiting for the next event).
@@ -3263,6 +3344,64 @@ void core::profile_end() {
         }
 }
 
+// A gap between the game's pictures of XBOX360_HITCH_MS or more, logged as the next comes (the scan-out's
+// frame ends, so to a 60th of a second): its wall-clock time and length, the machine's time in it, each
+// thread's share of it running guest code and its speed (cycles emulated, asleep at 3.2 GHz), the time
+// waiting idle or dropped behind the clock, and the render worker's time drawing, jobs, and hand-overs'
+// waits for room in its queue.
+void core::rt_hitch(u64 now) {
+    const u64 pictures = perf_flips.load(std::memory_order_relaxed) + xenos_gpu.cp.front_resolves.load(std::memory_order_relaxed);
+    if (pictures == hitch_pictures && hitch_counter) {
+        // A stall that goes on: said every 5 s, so a hang shows before (or without) the next picture.
+        const u64 seconds = (now - hitch_counter) / host_clock.counter_hz;
+        if (seconds >= 5 && seconds / 5 > hitch_still && hitch_lines < 2000) {
+            hitch_still = seconds / 5;
+            ++hitch_lines;
+            char stamp[16];
+            wall_stamp(stamp);
+            std::fprintf(stderr, "[xbox360 hitch] %s frame %llu: still no picture after %llu s\n", stamp,
+                         static_cast<unsigned long long>(frames), static_cast<unsigned long long>(seconds));
+        }
+        return;
+    }
+    hitch_still = 0;
+    u64 busy = 0, jobs = 0, queue = 0;
+    if (xenos_gpu.cp.renderer.times) xenos_gpu.cp.renderer.times(xenos_gpu.cp.renderer.context, busy, jobs, queue);
+    const double hz = static_cast<double>(host_clock.counter_hz);
+    const u64 gap = hitch_counter ? static_cast<u64>(static_cast<double>(now - hitch_counter) / hz * 1e9) : 0;
+    if (hitch_counter && gap >= hitch_ns && hitch_lines < 2000) {
+        ++hitch_lines;
+        char stamp[16];
+        wall_stamp(stamp);
+        const double wall = static_cast<double>(now - hitch_counter) / hz;
+        std::fprintf(stderr, "[xbox360 hitch] %s frame %llu: no picture for %.0f ms; machine %.0f ms, idle %.0f ms, dropped %.0f ms; render %.0f ms "
+                             "busy, %llu jobs, %.0f ms queue waits, ring put off %llu times; threads busy/GHz",
+                     stamp, static_cast<unsigned long long>(frames), wall * 1e3, static_cast<double>(machine_cycles - hitch_machine) / 3.2e6,
+                     static_cast<double>(rt_wait_ticks - hitch_wait) / hz * 1e3, static_cast<double>(rt_dropped - hitch_dropped) / 3.2e6,
+                     static_cast<double>(busy - hitch_render_busy) / 1e6, static_cast<unsigned long long>(jobs - hitch_render_jobs),
+                     static_cast<double>(queue - hitch_render_queue) / 1e6,
+                     static_cast<unsigned long long>(xenos_gpu.cp.backlog_holds.load(std::memory_order_relaxed) - hitch_holds));
+        for (u32 t = 0; t < THREADS; ++t)
+            std::fprintf(stderr, " t%u %.0f%%/%.1f", t,
+                         100.0 * static_cast<double>(perf_run_ticks[t].load(std::memory_order_relaxed) - hitch_run[t]) / hz / std::max(wall, 1e-9),
+                         PPC::jit::cycle_tally ? static_cast<double>(rt_tally(t, now) - hitch_cycles[t]) / std::max(wall, 1e-9) / 1e9 : 0.0);
+        std::fprintf(stderr, "\n");
+    }
+    hitch_counter = now;
+    hitch_pictures = pictures;
+    hitch_machine = machine_cycles;
+    hitch_wait = rt_wait_ticks;
+    hitch_dropped = rt_dropped;
+    hitch_render_busy = busy;
+    hitch_render_jobs = jobs;
+    hitch_render_queue = queue;
+    hitch_holds = xenos_gpu.cp.backlog_holds.load(std::memory_order_relaxed);
+    for (u32 t = 0; t < THREADS; ++t) {
+        hitch_run[t] = perf_run_ticks[t].load(std::memory_order_relaxed);
+        if (PPC::jit::cycle_tally) hitch_cycles[t] = rt_tally(t, now);
+    }
+}
+
 u32 core::finish_frame() {
     run_cpu(CYCLES_PER_FRAME);
     ++frames;
@@ -3289,6 +3428,7 @@ u32 core::finish_frame() {
     // Resolves not waited for in real time; the fixed clock waits at each (its order exact).
     // XBOX360_SYNC_RESOLVES=1: waited for in real time too.
     xenos_gpu.cp.async_resolves.store(real_time && !sync_resolves, std::memory_order_relaxed);
+    if (real_time && hitch_ns) rt_hitch(host_clock.counter());
     if (real_time && rt_stats_every && frames % rt_stats_every == 0) {
         const u64 now = host_clock.counter();
         if (rt_stats_counter) {

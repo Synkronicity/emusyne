@@ -108,6 +108,8 @@ void xma_decoder::reset() {
     for (auto &c : contexts) c.reset();
     frames = broken = subframes = hits = 0;
     trace = std::getenv("XBOX360_XMA_TRACE") != nullptr;
+    trace_from = trace ? static_cast<u64>(std::strtod(std::getenv("XBOX360_XMA_TRACE"), nullptr) * 3.2e9) : 0;
+    if (trace_from <= 3'200'000'000ull) trace_from = 0;
     dump_dir = std::getenv("XBOX360_XMA_DUMP");
     cache_trace = std::getenv("XBOX360_XMA_CACHE_TRACE") != nullptr;
     // The decoded frames are kept across resets: they are keyed by content, not by place.
@@ -121,7 +123,7 @@ void xma_decoder::reset() {
 
 void xma_decoder::kick(u32 word, u32 bits) {
     running[word] |= bits;
-    if (trace)
+    if (tracing())
         for (u32 i = 0; i < 32; ++i)
             if (bits >> i & 1) std::fprintf(stderr, "[xma] context %u kicked\n", word * 32 + i);
 }
@@ -130,7 +132,7 @@ void xma_decoder::stop(u32 word, u32 bits, bool clear) {
     running[word] &= ~bits;
     for (u32 i = 0; i < 32; ++i) {
         if (!(bits >> i & 1)) continue;
-        if (trace) std::fprintf(stderr, "[xma] context %u %s\n", word * 32 + i, clear ? "cleared" : "locked");
+        if (tracing()) std::fprintf(stderr, "[xma] context %u %s\n", word * 32 + i, clear ? "cleared" : "locked");
     }
 }
 
@@ -163,7 +165,7 @@ void xma_decoder::service(u8 *ram, u64 ram_size, u32 context_array, u64 at_time)
     // Each served on its own, reading RAM as it was before any of them (their writes held), on
     // the workers where several run: the same bytes in any order. Traced or dumping: in order.
     auto serve_one = [&](job &j) { serve(j.index, j.w, ram, ram_size); };
-    if (run_jobs && jobs.size() > 1 && !trace && !dump_dir) {
+    if (run_jobs && jobs.size() > 1 && !tracing() && !dump_dir) {
         std::vector<std::function<void()>> work;
         const size_t groups = std::min<size_t>(jobs.size(), 12);
         for (size_t g = 0; g < groups; ++g)
@@ -231,7 +233,7 @@ void xma_decoder::serve(u32 index, u32 w[16], u8 *ram, u64 ram_size) {
         c.deferred.reset();
         c.pending = 0;
     }
-    if (trace) {
+    if (tracing()) {
         u64 h = 0;
         for (u32 i = 0; i < 10; ++i) h = h * 1000003 + w[i];
         if (h != c.traced) {
@@ -395,7 +397,7 @@ bool xma_decoder::next_frame(u32 index, context &c, u32 w[16], u8 *ram, u64 ram_
             } else {
                 ++c.broken;
                 report_unmodelled("xbox360 XMA decoder", "a broken frame: a frame of silence written");
-                if (trace) std::fprintf(stderr, "[xma] context %u: frame at bit %llu broken: %s\n", index,
+                if (tracing()) std::fprintf(stderr, "[xma] context %u: frame at bit %llu broken: %s\n", index,
                                         static_cast<unsigned long long>(start), why);
                 more = (bits[(length - 1) >> 3] >> (7 - ((length - 1) & 7))) & 1;
             }
@@ -421,7 +423,7 @@ bool xma_decoder::next_frame(u32 index, context &c, u32 w[16], u8 *ram, u64 ram_
         }
         c.pending = 4;
         c.next_subframe = 0;
-        if (trace)
+        if (tracing())
             std::fprintf(stderr, "[xma] %llu context %u: frame at bit %llu, %u bits, more %d\n", static_cast<unsigned long long>(now), index,
                          static_cast<unsigned long long>(start), length, more);
         // The next frame. One that ran on into a later packet is followed by that packet's first

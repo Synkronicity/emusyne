@@ -105,7 +105,7 @@ struct core {
     // A replay's: the shaders a draw packet uses, as the ring's loads would leave them; and the
     // texture hashes kept for this run of the ring forgotten (it rewrites RAM behind them).
     void set_shaders(std::shared_ptr<const shader> vs, std::shared_ptr<const shader> ps) { loaded = {std::move(vs), std::move(ps)}; }
-    void forget_texture_reads() { textures.run.clear(); }
+    void forget_texture_reads() { textures.forget_reads(); }
 
     void reset();
     // The CP's own registers through BAR0 (index = offset / 4): true where it took the access,
@@ -209,6 +209,12 @@ private:
     // The newest job handed to the renderer, of any kind. (XBOX360_EAGER_IDLE and _FLUSH, handing a
     // batch over early where the renderer was idle, went 2026-12-08: no gain measured.)
     u64 handed_job{};
+    // Posted rings put off while the renderer had BACKLOG_JOBS or more handed and not recorded
+    // (run_posted); its queue holds 256 (XBOX360_RENDER_QUEUE).
+    static constexpr u64 BACKLOG_JOBS = 32;
+public:
+    std::atomic<u64> backlog_holds{0};
+private:
     bool jobs_unsettled{};
     // Waits for every job handed over (their stores in RAM): false with `why` where one failed.
     bool settle_pending(const char *reason, char *why, size_t why_size);

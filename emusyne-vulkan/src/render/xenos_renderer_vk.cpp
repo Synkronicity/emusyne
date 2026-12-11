@@ -16,6 +16,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "helpers/wall_stamp.h"
 #include "helpers/ram_write_log.h"
 #include "helpers/report_unmodelled.h"
 #include "render/vk_context.h"
@@ -938,6 +939,11 @@ void xenos_renderer::teardown() {
     if (kept_released)
         std::fprintf(stderr, "[xenos renderer] resolves kept on the GPU: %llu copies put into RAM when reached, %.1f MB\n",
                      static_cast<unsigned long long>(kept_released), kept_bytes_released / 1048576.0);
+    if (kept_made || kept_gathered)
+        std::fprintf(stderr, "[xenos renderer] kept vertex buffers: %llu made, %zu held at the end; draws bound to one as it is %llu, "
+                             "gathered into their own %llu; a kept buffer missing %llu times\n",
+                     static_cast<unsigned long long>(kept_made), kept_buffers.size(), static_cast<unsigned long long>(kept_binds),
+                     static_cast<unsigned long long>(kept_gathered), static_cast<unsigned long long>(kept_missing));
     close_pack();
     destroy_displays();
     for (auto &[key, f] : framebuffers) vkDestroyFramebuffer(device, f, nullptr);
@@ -948,6 +954,8 @@ void xenos_renderer::teardown() {
     stencil_views.clear();
     for (auto &[key, t] : texture_cache) free_image(t.img);
     texture_cache.clear();
+    for (auto &[key, k] : kept_buffers) free_buffer(k.b);
+    kept_buffers.clear();
     for (auto &[key, p] : pictures) {
         if (p.swapped) vkDestroyImageView(device, p.swapped, nullptr);
         free_image(p.img);
@@ -1939,6 +1947,13 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
     ++draw_builds;
     draw_build_ns += ns;
     draw_build_max_ns = std::max(draw_build_max_ns, ns);
+    // Each long one, stamped to set beside a hitch (the core's [xbox360 hitch] lines, a recording).
+    if (ns >= 5'000'000 && stall_lines < 2000) {
+        ++stall_lines;
+        char stamp[16];
+        wall_stamp(stamp);
+        std::fprintf(stderr, "[xenos] %s a draw built its pipeline %016llx: %.1f ms\n", stamp, static_cast<unsigned long long>(key), ns / 1e6);
+    }
     if (!r.wire) pack_note(r, *c.vs, *c.ps);
     return pipelines[key] = p;
 }
@@ -2735,6 +2750,9 @@ void xenos_renderer::retire(in_flight &slot) {
                 for (; i < known; ++i)
                     if (copy[i] != base[i]) ram[i] = copy[i];
                 if (known < r.extent) std::memcpy(ram + known, copy + known, r.extent - known);
+                // The emulator's own stores: the RAM write log noted, as the CPU's export is (a texture
+                // or kept vertex buffer read from here after is hashed again).
+                jsm::g_ram_write_log.note(ram, r.extent);
             }
             free_buffer(r.data);
             continue;
@@ -4582,7 +4600,26 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
         return true;
     };
+    // The kept buffers the command processor dropped with a command, once that command is recorded
+    // (a later one naming the key again brought its bytes): freed when the batch retires.
+    const auto drop_kept = [&](const X::render_command &c) {
+        for (u64 key : c.drop_buffers)
+            if (const auto it = kept_buffers.find(key); it != kept_buffers.end()) {
+                made.buffers.push_back(it->second.b);
+                kept_buffers.erase(it);
+            }
+    };
+    struct drops_after {
+        const decltype(drop_kept) &drop;
+        const std::vector<X::render_command> &commands;
+        size_t n{};
+        ~drops_after() {
+            if (n) drop(commands[n - 1]);
+        }
+    } last_drops{drop_kept, commands};
     for (size_t n = 0; n < commands.size(); ++n) {
+        if (n) drop_kept(commands[n - 1]);
+        last_drops.n = n + 1;
         struct stamp_after {
             VkCommandBuffer cb;
             VkQueryPool queries;
@@ -4938,30 +4975,91 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         const VkPipeline own_pipeline = pipeline(c, interpolators, param_gen, error);
         if (!own_pipeline) return fail("xenos renderer: a draw's shaders or pipeline");
 
-        // Its vertex buffers, one after another in one buffer; its constants.
+        // Its vertex buffers. The kept buffers it brings the bytes of (vertex_keys with a copy), made
+        // once; where every stream it reads is in one kept buffer, that buffer bound as it is (the
+        // common case: no copy at all); else its streams one after another in a buffer of its own.
         std::array<u32, 96> vertex_base{};
-        std::vector<i32> placed(c.memory.size(), -1);
-        u32 words = 0;
         for (u32 slot = 0; slot < 96; ++slot) {
+            const u64 key = c.vertex_keys[slot];
             const i32 m = c.vertices[slot];
-            if (m < 0) continue;
-            if (placed[static_cast<size_t>(m)] < 0) {
-                placed[static_cast<size_t>(m)] = static_cast<i32>(words);
-                words += static_cast<u32>(c.memory[static_cast<size_t>(m)].bytes.size() / 4);
-            }
-            // Moved back by the words the capture left out: the shader's word addresses wrap.
-            vertex_base[slot] = static_cast<u32>(placed[static_cast<size_t>(m)]) - c.vertex_skip[slot];
+            if (!key || m < 0 || kept_buffers.count(key)) continue;
+            const auto &bytes = c.memory[static_cast<size_t>(m)].bytes;
+            kept_buffer k;
+            k.bytes = static_cast<u32>(bytes.size() & ~size_t{3});
+            if (!make_buffer(std::max<VkDeviceSize>(k.bytes, 4), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, k.b))
+                return fail("xenos renderer: a kept vertex buffer could not be made");
+            std::memcpy(k.b.mapped, bytes.data(), k.bytes);
+            vmaFlushAllocation(vk->allocator, k.b.allocation, 0, VK_WHOLE_SIZE);
+            kept_buffers.emplace(key, k);
+            ++kept_made;
+        }
+        u64 one_key = 0;
+        bool one_kept = true, any_stream = false;
+        for (u32 slot = 0; slot < 96 && one_kept; ++slot) {
+            if (c.vertices[slot] < 0 && !c.vertex_keys[slot]) continue;
+            any_stream = true;
+            const u64 key = c.vertex_keys[slot];
+            if (!key || (one_key && key != one_key)) one_kept = false;
+            else one_key = key;
         }
         buffer vertices = dummy_vertices, constants;
-        if (words) {
-            if (!make_buffer(VkDeviceSize{words} * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, vertices))
-                return fail("xenos renderer: a draw's vertex buffer could not be made");
-            made.buffers.push_back(vertices);
-            for (size_t m = 0; m < placed.size(); ++m)
-                if (placed[m] >= 0)
-                    std::memcpy(static_cast<u8 *>(vertices.mapped) + 4 * static_cast<size_t>(placed[m]), c.memory[m].bytes.data(),
-                                c.memory[m].bytes.size() & ~size_t{3});
-            vmaFlushAllocation(vk->allocator, vertices.allocation, 0, VK_WHOLE_SIZE);
+        const auto kept_one = one_kept && any_stream ? kept_buffers.find(one_key) : kept_buffers.end();
+        if (kept_one != kept_buffers.end()) {
+            vertices = kept_one->second.b;
+            for (u32 slot = 0; slot < 96; ++slot)
+                if (c.vertex_keys[slot]) vertex_base[slot] = 0u - c.vertex_skip[slot];
+            ++kept_binds;
+        } else if (any_stream) {
+            // Each stream's bytes: its copy, or a kept buffer's (which the batch's earlier commands made).
+            struct source {
+                const u8 *bytes;
+                size_t size;
+                u32 placed;
+            };
+            std::vector<std::pair<std::pair<i32, u64>, source>> sources;
+            u32 words = 0;
+            for (u32 slot = 0; slot < 96; ++slot) {
+                const i32 m = c.vertices[slot];
+                const u64 key = c.vertex_keys[slot];
+                if (m < 0 && !key) continue;
+                const std::pair<i32, u64> id{m >= 0 ? m : -1, m >= 0 ? 0 : key};
+                auto it = std::find_if(sources.begin(), sources.end(), [&](const auto &e) { return e.first == id; });
+                if (it == sources.end()) {
+                    source src{};
+                    if (m >= 0) {
+                        src.bytes = c.memory[static_cast<size_t>(m)].bytes.data();
+                        src.size = c.memory[static_cast<size_t>(m)].bytes.size() & ~size_t{3};
+                    } else if (const auto k = kept_buffers.find(key); k != kept_buffers.end()) {
+                        src.bytes = static_cast<const u8 *>(k->second.b.mapped);
+                        src.size = k->second.bytes;
+                    } else {
+                        // The command processor counts it held and this cache lacks it: never expected.
+                        if (kept_missing++ < 8)
+                            std::fprintf(stderr, "xenos renderer: a draw named kept vertex buffer %016llx, which the renderer lacks: drawn from zeros\n",
+                                         static_cast<unsigned long long>(key));
+                        src.bytes = nullptr;
+                        src.size = std::max<size_t>(4, size_t{c.vertex_bytes[slot]} & ~size_t{3});
+                    }
+                    src.placed = words;
+                    words += static_cast<u32>(src.size / 4);
+                    sources.push_back({id, src});
+                    it = sources.end() - 1;
+                }
+                // Moved back by the words the capture left out: the shader's word addresses wrap.
+                vertex_base[slot] = it->second.placed - c.vertex_skip[slot];
+            }
+            if (words) {
+                if (!make_buffer(VkDeviceSize{words} * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, vertices))
+                    return fail("xenos renderer: a draw's vertex buffer could not be made");
+                made.buffers.push_back(vertices);
+                for (const auto &[id, src] : sources) {
+                    u8 *to = static_cast<u8 *>(vertices.mapped) + 4 * size_t{src.placed};
+                    if (src.bytes) std::memcpy(to, src.bytes, src.size);
+                    else std::memset(to, 0, src.size);
+                }
+                vmaFlushAllocation(vk->allocator, vertices.allocation, 0, VK_WHOLE_SIZE);
+            }
+            ++kept_gathered;
         }
         if (!make_buffer(CONSTANT_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, constants))
             return fail("xenos renderer: a draw's constants buffer could not be made");

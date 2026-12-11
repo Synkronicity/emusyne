@@ -451,6 +451,15 @@ bool core::lock_free(u32 index, bool writing, u32 &value) {
 bool core::run_posted(char *why, size_t why_size) {
     take_posted();
     if (!run_owed) return true;
+    // The renderer far behind (BACKLOG_JOBS handed and not yet recorded: its queue near full): the
+    // ring left for a later turn, as the chip's CP stalls behind a busy GPU while the rest goes on.
+    // The device thread had waited at a hand-over instead, and its timeline with it: the machine's
+    // clock, audio and interrupts stood still until the worker caught up (Dishonored's "Sim speed
+    // 0%" stalls while walking, Tomb Raider's storm: 17 ms of machine time in 74 ms of wall).
+    if (renderer.recorded && handed_job > BACKLOG_JOBS && !renderer.recorded(renderer.context, handed_job - BACKLOG_JOBS)) {
+        backlog_holds.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
     run_owed = false;
     return run(why, why_size);
 }
@@ -621,7 +630,7 @@ bool core::run(char *why, size_t why_size) {
         }
     } session{textures};
 
-    if (!jsm::g_ram_write_log.active()) textures.run.clear();
+    if (!jsm::g_ram_write_log.active()) textures.forget_reads();
     if (!late_interrupts.empty() && !raise_late(why, why_size)) return false;
     if (halted()) {
         report_unmodelled("xenos CP", "the ring written while the micro-engine is halted (CP_ME_CNTL bit 28): held");
@@ -1332,7 +1341,7 @@ bool core::gpu_export(u32 initiator, u32 dma_base, u32 dma_size, bool verify, bo
         p.region = ++region_count;
         pending.push_back(p);
         jsm::g_ram_write_log.note(port.ram + begin, static_cast<size_t>(bytes));
-        if (!jsm::g_ram_write_log.active()) textures.run.clear();
+        if (!jsm::g_ram_write_log.active()) textures.forget_reads();
     }
     done = true;
     if (verify) {
@@ -1451,7 +1460,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
             std::fprintf(stderr, "\n");
         }
         for (const auto &[at, bytes] : written) jsm::g_ram_write_log.note(port.ram + at, bytes);
-        if (!jsm::g_ram_write_log.active() && !written.empty()) textures.run.clear();
+        if (!jsm::g_ram_write_log.active() && !written.empty()) textures.forget_reads();
         report_unmodelled("xenos CP", "a vertex shader's memory export: run on the CPU as its draw is taken from the ring, after the resolves before it (xenos_export.h)");
         if (draw_trace && tracing.load(std::memory_order_relaxed)) {
             u64 bytes = 0;
@@ -1704,7 +1713,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     }
     if (c.needs_settle) {
         // It reads a pending resolve's bytes: once they are in RAM, recorded again.
-        if (!jsm::g_ram_write_log.active()) textures.run.clear(); // what the resolves wrote is in RAM now (noted where logged)
+        if (!jsm::g_ram_write_log.active()) textures.forget_reads(); // what the resolves wrote is in RAM now (noted where logged)
         textures.take_back(); // this capture's copies are not sent
         if (keep_resolves) {
             // Kept resolves stay pending: the ones it reaches into RAM (with any not kept waited
@@ -1727,7 +1736,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                 bool unkept = false;
                 for (const auto &p : pending) unkept |= !p.kept && (round >= 8 || (p.begin < e && p.end > b));
                 if (unkept && !settle_pending(c.needs_settle_why, why, why_size)) return false;
-                if (!jsm::g_ram_write_log.active()) textures.run.clear();
+                if (!jsm::g_ram_write_log.active()) textures.forget_reads();
                 if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded,
                              why, why_size, round < 8 ? std::span<const pending_surface>(pending) : std::span<const pending_surface>{}, &textures))
                     return stopping();
@@ -1920,7 +1929,8 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     // Textures the index dropped ride with this command; a resolve may write what this run
     // hashed.
     if (!textures.dropped.empty()) c.drop_textures = std::move(textures.dropped), textures.dropped.clear();
-    if (resolve && !jsm::g_ram_write_log.active()) textures.run.clear();
+    if (!textures.buffers_dropped.empty()) c.drop_buffers = std::move(textures.buffers_dropped), textures.buffers_dropped.clear();
+    if (resolve && !jsm::g_ram_write_log.active()) textures.forget_reads();
     if (resolve && async_resolves.load(std::memory_order_relaxed)) {
         // Handed over, not waited for: its destination pending until it retires or the next wait.
         c.serial = ++resolve_serial;

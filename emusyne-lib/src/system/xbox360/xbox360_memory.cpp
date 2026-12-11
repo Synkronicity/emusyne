@@ -1,7 +1,7 @@
 #include <optional>
+#include "helpers/wall_stamp.h"
 #include "helpers/ram_write_log.h"
 #include <atomic>
-#include <ctime>
 #include <bit>
 #include <cstdio>
 #include <cstring>
@@ -459,13 +459,10 @@ void core::sata_move(SATA::port &port) {
             // Each long one (the first 500), to set beside a stutter in a recording: its port, how long,
             // the guest thread it held, and the wall clock's time.
             if (h.over_5ms.fetch_add(1, std::memory_order_relaxed) < 500) {
-                const auto wall = std::chrono::system_clock::now();
-                const std::time_t t = std::chrono::system_clock::to_time_t(wall);
-                std::tm local{};
-                localtime_r(&t, &local);
-                const int ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(wall.time_since_epoch()).count() % 1000);
-                std::fprintf(stderr, "[xbox360] %02d:%02d:%02d.%03d SATA %s transfer held guest thread %u for %.1f ms\n", local.tm_hour,
-                             local.tm_min, local.tm_sec, ms, port.name, static_cast<unsigned>(&cpu() - threads.data()), ns / 1e6);
+                char stamp[16];
+                wall_stamp(stamp);
+                std::fprintf(stderr, "[xbox360] %s SATA %s transfer held guest thread %u for %.1f ms\n", stamp, port.name,
+                             static_cast<unsigned>(&cpu() - threads.data()), ns / 1e6);
             }
         }
     }

@@ -209,6 +209,7 @@ private:
     // Pipelines the worker built at a draw (each a stall) and their time; those the pack's threads
     // built, and the waits for them (XBOX360_PIPELINE_REPORT=1 prints them at teardown).
     u64 draw_builds{}, draw_build_ns{}, draw_build_max_ns{}, pack_hits{}, pack_waits{}, pack_wait_ns{};
+    u64 stall_lines{}; // draws' pipeline stalls logged, stamped (the first 2000)
     VkSampler sampler(const u32 *fetch, bool nearest_only = false);
     bool float_filterable();
     // The host format of the "as 16:16:16:16" textures: 16-bit unsigned normalised where the device
@@ -251,6 +252,18 @@ private:
         size_t bytes{};
     };
     std::unordered_map<u64, cached_texture> texture_cache;
+    // Vertex buffers kept by their key (render_command::vertex_keys, the command processor's
+    // texture_index held_buffers): made once from the command that brings their bytes, bound as
+    // they are by draws whose streams are all in one, let go with the batch that drops them
+    // (drop_buffers). Never written once made.
+    struct kept_buffer {
+        buffer b;
+        u32 bytes{};
+    };
+    std::unordered_map<u64, kept_buffer> kept_buffers;
+    // Draws bound to a kept buffer as it is, and those whose streams were put in a buffer of their own
+    // (several buffers, or none kept); kept buffers made, and draws that named one it lacked.
+    u64 kept_binds{}, kept_gathered{}, kept_made{}, kept_missing{};
     size_t texture_cache_bytes{};
     u64 batch_number{};
     static constexpr u64 TEXTURE_IDLE = 4096;
@@ -611,13 +624,16 @@ private:
 };
 
 struct xenos_render_worker : render_worker<xenos_renderer> {
-    // 64 jobs queued before a hand-over waits (XBOX360_RENDER_QUEUE=n): every fence the command
+    // 256 jobs queued before a hand-over waits (XBOX360_RENDER_QUEUE=n): every fence the command
     // processor writes after the renderer is a job of its own, and with 4 a long batch with those
-    // behind it stalled the command processor (2026-12-07).
+    // behind it stalled the command processor (2026-12-07). The command processor puts a posted ring
+    // off once 32 are behind (xenos_cp.cpp run_posted), and one run of the ring may hand over many:
+    // with 64 a run still met a full queue, and the device thread's wait stopped the machine's clock.
+    // The guest stays a frame or two ahead at most (it waits on the fences the renderer writes).
     xenos_render_worker() : render_worker(queue_depth()) {}
     static size_t queue_depth() {
         const char *n = std::getenv("XBOX360_RENDER_QUEUE");
-        return n ? std::max<size_t>(1, std::strtoull(n, nullptr, 10)) : 64;
+        return n ? std::max<size_t>(1, std::strtoull(n, nullptr, 10)) : 256;
     }
     // `shader_pack`: the game's shader pack folder (none: no pack, no saved pipeline cache).
     bool start(vk_context *context, const std::string &shader_pack = {});

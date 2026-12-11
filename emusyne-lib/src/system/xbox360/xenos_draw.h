@@ -3,7 +3,9 @@
 #include <cstddef>
 #include <memory>
 #include <span>
+#include <list>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "helpers/int.h"
@@ -104,6 +106,14 @@ struct render_command {
     std::array<u64, 32> texture_keys{};
     // Textures the renderer drops once this command's batch is recorded (texture_index's choice).
     std::vector<u64> drop_textures;
+    // A vertex slot's kept buffer (texture_index's held_buffers; 0 none): an XXH3 hash of its bytes
+    // and length. With no copy (vertices -1) the renderer has those bytes already; with one, it keeps
+    // them under the key from this command on. Its copy's length in bytes, kept or not (screen_extent
+    // reads a kept one's from RAM at the capture).
+    std::array<u64, 96> vertex_keys{};
+    std::array<u32, 96> vertex_bytes{};
+    // Kept buffers the renderer lets go once this command is recorded (texture_index's choice).
+    std::vector<u64> drop_buffers;
     // Indices from memory (the initiator's source 0): their copy in `memory` (-1: generated), 32
     // bits each or 16, and their endian swap (VGT_DMA_SIZE bits 30-31).
     i32 indices{-1};
@@ -291,6 +301,37 @@ struct texture_index {
     // Counted as held by the capture in progress (its bytes in its copy): taken back where that
     // capture is made again (needs_settle), its copy gone.
     std::vector<u64> added;
+    // Vertex buffers kept the same way (copy_vertices): a draw copies a buffer's bytes only where the
+    // renderer lacks them. A game draws the same buffers frame after frame (Tomb Raider's storm:
+    // ~750 MB of vertex copies a gigabyte copied, ~30 MB of them distinct); every draw had copied
+    // its own, on the device thread and again on the render worker. Their keys, the bytes they
+    // hold, and those dropped and added as above.
+    // They are many (tens of thousands: a draw's copy is the part of a buffer its indices reach), so
+    // their least recently used order is a list (touched and dropped in constant time), and their
+    // keys by place a map of their own, cleared past a million.
+    struct buffer_entry {
+        u64 bytes{};
+        std::list<u64>::iterator at;
+    };
+    std::unordered_map<u64, buffer_entry> held_buffers;
+    std::list<u64> buffer_order; // least recently used first
+    u64 held_buffer_bytes{};
+    std::vector<u64> buffers_dropped, buffers_added;
+    std::unordered_map<u64, seen_key> buffer_run;
+    // Keys seen once and not kept: a buffer is kept from its second sight. Dynamic vertex data
+    // (rain, particles: new bytes every frame) is never drawn twice, and keeping each had made and
+    // dropped a GPU buffer for it (Tomb Raider's storm: 122,000 in 17 s, the cache at its limit).
+    std::unordered_set<u64> buffers_seen_once;
+    // Vertex buffers kept by the RAM write log, and hashed.
+    u64 buffers_kept{}, buffers_hashed{};
+    static constexpr u64 BUFFER_LIMIT = u64{256} << 20;
+    static constexpr size_t BUFFER_RUN_LIMIT = size_t{1} << 20;
+    void touch_buffer(buffer_entry &e) { buffer_order.splice(buffer_order.end(), buffer_order, e.at); }
+    // RAM may have changed where the log cannot say: every region's key made again at its next read.
+    void forget_reads() {
+        run.clear();
+        buffer_run.clear();
+    }
     void take_back() {
         for (u64 key : added)
             if (const auto it = held.find(key); it != held.end()) {
@@ -298,6 +339,13 @@ struct texture_index {
                 held.erase(it);
             }
         added.clear();
+        for (u64 key : buffers_added)
+            if (const auto it = held_buffers.find(key); it != held_buffers.end()) {
+                held_buffer_bytes -= it->second.bytes;
+                buffer_order.erase(it->second.at);
+                held_buffers.erase(it);
+            }
+        buffers_added.clear();
     }
     // The decoded bytes the renderer may hold before the least recently used go.
     static constexpr u64 LIMIT = u64{1} << 30;

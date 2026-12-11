@@ -566,6 +566,10 @@ struct core final : jsm_system {
     // The timeline's GPU steps owed (free running: done after its steps, the machine's lock let go;
     // left owed where another thread holds the GPU's lock, for the timeline's next turn).
     std::atomic<bool> gpu_tick_owed{}, gpu_poll_owed{};
+    // The device thread's turns put off because another thread held the GPU's lock (device_turn), and
+    // its own note to try again soon.
+    std::atomic<u64> device_lock_busy{};
+    bool device_retry_soon{};
     bool gpu_steps();
     u64 gpu_steps_deferred{};
     // Suspended threads an interrupt raised without the machine's lock would wake (the GPU's or
@@ -787,6 +791,13 @@ struct core final : jsm_system {
     // XBOX360_RT_STATS=N: every N frames, the wall time and machine time since the last line and the
     // share spent waiting idle.
     u64 rt_stats_every{}, rt_stats_counter{}, rt_stats_machine{}, rt_stats_wait{}, rt_stats_flips{}, rt_stats_fronts{};
+    // XBOX360_HITCH_MS (real time; 100 by default, 0 off): each gap between the game's pictures (flips
+    // and resolves into the front buffer) that long or longer, logged as the next picture comes with the
+    // wall clock's time and what the machine did in it (the first 2000; rt_hitch).
+    u64 hitch_ns{100'000'000}, hitch_counter{}, hitch_pictures{}, hitch_machine{}, hitch_wait{}, hitch_dropped{}, hitch_lines{}, hitch_still{};
+    u64 hitch_render_busy{}, hitch_render_jobs{}, hitch_render_queue{}, hitch_holds{};
+    std::array<u64, THREADS> hitch_run{}, hitch_cycles{};
+    void rt_hitch(u64 now);
     void real_time_start();
     // The machine time the host's clock gives at `counter`, and the host counter of machine time `m`.
     [[nodiscard]] u64 rt_machine_at(u64 counter) const;

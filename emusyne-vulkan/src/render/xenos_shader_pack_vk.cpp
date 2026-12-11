@@ -15,6 +15,7 @@
 #endif
 
 #include "helpers/test_env.h"
+#include "helpers/wall_stamp.h"
 #include "render/vk_context.h"
 
 // The Xbox 360 renderer's shader packs and saved pipeline caches.
@@ -431,7 +432,15 @@ VkPipeline xenos_renderer::pack_take(u64 key) {
             std::fprintf(stderr, "[xenos] a draw has waited %u s for pipeline %016llx, which a compile thread is building (%zu building, %zu queued)\n",
                          seconds, static_cast<unsigned long long>(key), p.building.size(), p.pending.size());
         ++pack_waits;
-        pack_wait_ns += nanoseconds(clock_type::now() - start);
+        const u64 waited = nanoseconds(clock_type::now() - start);
+        pack_wait_ns += waited;
+        if (waited >= 5'000'000 && stall_lines < 2000) {
+            ++stall_lines;
+            char stamp[16];
+            wall_stamp(stamp);
+            std::fprintf(stderr, "[xenos] %s a draw waited %.1f ms for pipeline %016llx, a compile thread building it\n", stamp, waited / 1e6,
+                         static_cast<unsigned long long>(key));
+        }
     }
     const auto found = p.built.find(key);
     if (found == p.built.end()) return VK_NULL_HANDLE;

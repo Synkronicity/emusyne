@@ -134,15 +134,25 @@ bool copy_memory(const u8 *ram, u64 ram_size, u32 address, u32 bytes, render_com
     static const bool census = test_env("XBOX360_COPY_CENSUS") != nullptr;
     if (census) {
         static std::map<std::string, std::pair<u64, u64>> by_what;
+        // The distinct places copied (address and length) and their bytes: what a cache of them would
+        // copy once in the window.
+        static std::map<std::string, std::map<std::pair<u32, u32>, u32>> places;
         static u64 total = 0;
         auto &[n, b] = by_what[what];
         ++n;
         b += bytes;
+        ++places[what][{address, bytes}];
         if ((total += bytes) >= (u64{1} << 30)) {
             std::fprintf(stderr, "[xenos copy] the last GB:");
-            for (const auto &[w, v] : by_what) std::fprintf(stderr, " %s %llu (%.0f MB);", w.c_str(), static_cast<unsigned long long>(v.first), v.second / 1048576.0);
+            for (const auto &[w, v] : by_what) {
+                u64 distinct_bytes = 0;
+                for (const auto &[at, times] : places[w]) distinct_bytes += at.second;
+                std::fprintf(stderr, " %s %llu (%.0f MB; %zu places, %.0f MB);", w.c_str(), static_cast<unsigned long long>(v.first),
+                             v.second / 1048576.0, places[w].size(), distinct_bytes / 1048576.0);
+            }
             std::fprintf(stderr, "\n");
             by_what.clear();
+            places.clear();
             total = 0;
         }
     }
@@ -219,6 +229,42 @@ bool index_range(const render_command &out, u32 &lo, u32 &hi) {
     return hi >= lo;
 }
 
+// A region's key in the index (`run`, cleared past `run_limit`: texture_index's run or buffer_run):
+// its bytes hashed with `seed`, or its last hash kept where the RAM write log saw no store to it since. `seed` must tell regions at one address
+// apart (a texture's layout, a buffer's length). The log's session for this run of the ring is
+// opened by the first. `kept` and `hashed` count which; `what` names the region where
+// XBOX360_VERIFY_WRITE_LOG=1 (every kept key hashed anyway) finds a write the log missed.
+u64 kept_region_key(texture_index &idx, std::unordered_map<u64, texture_index::seen_key> &run, size_t run_limit, const u8 *ram,
+                    u64 ram_size, u32 at, u32 n, u64 seed, const char *what, u64 &kept, u64 &hashed) {
+    note_read(at, n); // a dump's copy of it: the renderer may hold it, a replay's will not
+    auto &log = jsm::g_ram_write_log;
+    if (log.active() && !idx.session_open) {
+        log.begin_session();
+        idx.session_open = true;
+    }
+    const bool logged = log.in_session();
+    const u64 where = seed ^ (u64{at} * 0x9E3779B97F4A7C15ull);
+    const auto seen = run.find(where);
+    bool reuse = seen != run.end() && (!logged || log.unwritten(ram + at, n, seen->second.stamp));
+    static const bool verify = test_env("XBOX360_VERIFY_WRITE_LOG") != nullptr;
+    if (reuse && logged && verify && XXH3_64bits_withSeed(ram + at, n, seed) != seen->second.key) {
+        ++idx.log_missed;
+        std::fprintf(stderr, "[xenos draw] the RAM write log missed a write: %s at %08x (%u bytes)\n", what, at, n);
+        reuse = false;
+    }
+    if (reuse) {
+        ++kept;
+        return seen->second.key;
+    }
+    // Watched before it is read: a store while it is hashed makes the next read hash again.
+    const u64 stamp = logged ? coherence::source_check::log_watch(ram, ram_size, at, n) : 0;
+    const u64 k = XXH3_64bits_withSeed(ram + at, n, seed);
+    ++hashed;
+    if (run.size() > run_limit) run.clear();
+    run[where] = {k, stamp};
+    return k;
+}
+
 // The vertex buffers a shader's fetches read: where every fetch is by the vertex's own index, only
 // the words the draw's index range reaches (from the least index's fetch to the greatest's, four
 // words past each fetch's offset), the rest left out (vertex_skip); else the whole buffer.
@@ -252,6 +298,42 @@ bool copy_vertices(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             out.needs_settle_begin = address, out.needs_settle_end = address + bytes;
             return true;
         }
+        out.vertex_bytes[slot] = bytes;
+        // Kept by the renderer (texture_index's held_buffers): copied only where it lacks them.
+        if (texture_index *idx = held_textures; idx && bytes) {
+            if (u64{address} + bytes > ram_size) return fail(why, why_size, "a vertex buffer outside RAM", address);
+            const u64 length_seed = XXH3_64bits(&bytes, sizeof bytes) ^ 0x5645525445584255ull; // "VERTEXBU"
+            const u64 key = kept_region_key(*idx, idx->buffer_run, texture_index::BUFFER_RUN_LIMIT, ram, ram_size, address, bytes,
+                                            length_seed, "a vertex buffer", idx->buffers_kept, idx->buffers_hashed);
+            if (const auto have = idx->held_buffers.find(key); have != idx->held_buffers.end()) {
+                out.vertex_keys[slot] = key;
+                idx->touch_buffer(have->second);
+                continue;
+            }
+            if (!copy_memory(ram, ram_size, address, bytes, out, out.vertices[slot], "a vertex buffer", why, why_size)) return false;
+            // First seen: copied, not kept (most never come back).
+            if (idx->buffers_seen_once.size() > (size_t{1} << 20)) idx->buffers_seen_once.clear();
+            if (idx->buffers_seen_once.insert(key).second) continue;
+            idx->buffers_seen_once.erase(key);
+            out.vertex_keys[slot] = key;
+            // The renderer's from this draw on; the least recently used dropped past the limit.
+            idx->buffer_order.push_back(key);
+            idx->held_buffers[key] = {bytes, std::prev(idx->buffer_order.end())};
+            idx->held_buffer_bytes += bytes;
+            idx->buffers_added.push_back(key);
+            if (!idx->buffers_dropped.empty())
+                if (const auto again = std::find(idx->buffers_dropped.begin(), idx->buffers_dropped.end(), key); again != idx->buffers_dropped.end())
+                    idx->buffers_dropped.erase(again);
+            while (idx->held_buffer_bytes > texture_index::BUFFER_LIMIT && idx->buffer_order.size() > 1 && idx->buffer_order.front() != key) {
+                const u64 oldest = idx->buffer_order.front();
+                idx->buffer_order.pop_front();
+                const auto it = idx->held_buffers.find(oldest);
+                idx->held_buffer_bytes -= it->second.bytes;
+                idx->held_buffers.erase(it);
+                idx->buffers_dropped.push_back(oldest);
+            }
+            continue;
+        }
         if (!copy_memory(ram, ram_size, address, bytes, out, out.vertices[slot], "a vertex buffer", why, why_size))
             return false;
     }
@@ -265,7 +347,7 @@ bool copy_vertices(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
 // scissor alone had made BioShock Infinite's 128x128 targets 8192 rows tall, over every EDRAM tile.
 // (Xenia estimates the same extent by running the vertex shader on the CPU.) False where it cannot
 // say: the scissor bounds the draw then.
-bool screen_extent(const shader &s, u64 met, const render_command &out, u32 &x1, u32 &y1) {
+bool screen_extent(const shader &s, u64 met, const render_command &out, const u8 *ram, u64 ram_size, u32 &x1, u32 &y1) {
     const u32 vte = out.reg(CTX::PA_CL_VTE_CNTL), br = out.reg(CTX::PA_SC_WINDOW_SCISSOR_BR);
     if ((vte & 0x3f) || !(vte & 0x100) || ((br >> 16) & 0x7fff) < 8192) return false;
     const u32 prim = out.initiator & 0x3f;
@@ -308,11 +390,18 @@ bool screen_extent(const shader &s, u64 met, const render_command &out, u32 &x1,
     if (!f || (f->format != VF_32_32_FLOAT && f->format != VF_32_32_32_FLOAT && f->format != VF_32_32_32_32_FLOAT)) return false;
     const i32 m = out.vertices[f->slot];
     u32 lo = 0, hi = 0;
-    if (m < 0 || !index_range(out, lo, hi) || hi - lo > 65536) return false;
+    if ((m < 0 && !out.vertex_keys[f->slot]) || !index_range(out, lo, hi) || hi - lo > 65536) return false;
     // Rectangles (a list of three corners each) not generated in order: their fourth corner is not
     // among the vertices.
     if (prim == 8 && out.indices >= 0) return false;
-    const auto &bytes = out.memory[static_cast<size_t>(m)].bytes;
+    // Its copy's bytes, or a kept buffer's as RAM holds them now (the bytes its key was made from).
+    std::span<const u8> bytes;
+    if (m >= 0) bytes = out.memory[static_cast<size_t>(m)].bytes;
+    else {
+        const u32 at = (out.fetch[2 * f->slot] & ~3u) + 4 * out.vertex_skip[f->slot], n = out.vertex_bytes[f->slot];
+        if (u64{at} + n > ram_size) return false;
+        bytes = std::span<const u8>(ram + at, n);
+    }
     const u32 endian = out.fetch[2 * f->slot + 1] & 3, skip = out.vertex_skip[f->slot];
     std::vector<float> xs, ys;
     xs.reserve(hi - lo + 1);
@@ -574,36 +663,9 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             const u64 layout_words[3] = {u64{c[1] & 0xff} | u64{pitch} << 8 | u64{tiled} << 40 | u64{faces} << 41 | u64{mip_count} << 52,
                                          u64{width} << 32 | height, stride | texture_decode_bits(c) << 32};
             const u64 seed = XXH3_64bits(layout_words, sizeof layout_words);
-            auto &log = jsm::g_ram_write_log;
-            if (log.active() && !idx->session_open) {
-                log.begin_session();
-                idx->session_open = true;
-            }
-            const bool logged = log.in_session();
             // A region's bytes hashed, or its last hash kept where the RAM write log saw no store to it.
             const auto region_key = [&](u32 at, u32 n, u64 region_seed) {
-                note_read(at, n); // a dump's copy of it: the renderer may hold it, a replay's will not
-                const u64 where = region_seed ^ (u64{at} * 0x9E3779B97F4A7C15ull);
-                const auto seen = idx->run.find(where);
-                bool reuse = seen != idx->run.end() && (!logged || log.unwritten(ram + at, n, seen->second.stamp));
-                // XBOX360_VERIFY_WRITE_LOG=1: a key the log keeps is hashed anyway, and a write it missed said.
-                static const bool verify = test_env("XBOX360_VERIFY_WRITE_LOG") != nullptr;
-                if (reuse && logged && verify && XXH3_64bits_withSeed(ram + at, n, region_seed) != seen->second.key) {
-                    ++idx->log_missed;
-                    std::fprintf(stderr, "[xenos draw] the RAM write log missed a write: a texture at %08x (%u bytes)\n", at, n);
-                    reuse = false;
-                }
-                if (reuse) {
-                    ++idx->log_kept;
-                    return seen->second.key;
-                }
-                // Watched before it is read: a store while it is hashed makes the next read hash again.
-                const u64 stamp = logged ? coherence::source_check::log_watch(ram, ram_size, at, n) : 0;
-                const u64 k = XXH3_64bits_withSeed(ram + at, n, region_seed);
-                ++idx->hashed;
-                if (idx->run.size() > 65536) idx->run.clear();
-                idx->run[where] = {k, stamp};
-                return k;
+                return kept_region_key(*idx, idx->run, 65536, ram, ram_size, at, n, region_seed, "a texture", idx->log_kept, idx->hashed);
             };
             u64 key = region_key(address, bytes, seed);
             if (mip_count) key ^= region_key(mip_address, mip_bytes, seed + 1) * 0xC2B2AE3D27D4EB4Full + mip_count;
@@ -750,7 +812,7 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
     if (!out.needs_settle) {
         static const bool off = test_env("XBOX360_NO_SCREEN_EXTENT") != nullptr;
         u32 x1 = 0, y1 = 0;
-        if (!off && screen_extent(*out.vs, out.vs_met, out, x1, y1)) out.extent_x1 = x1, out.extent_y1 = y1;
+        if (!off && screen_extent(*out.vs, out.vs_met, out, ram, ram_size, x1, y1)) out.extent_x1 = x1, out.extent_y1 = y1;
         // XBOX360_EXTENT_LOG=n: the first n draws' extents (0 where none), by their order.
         static long extent_log = test_env("XBOX360_EXTENT_LOG") ? std::atol(test_env("XBOX360_EXTENT_LOG")) : 0;
         static long extent_draw = 0;
@@ -1178,7 +1240,7 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
     out = {};
     unsettled = pending;
     held_textures = textures;
-    if (textures) textures->added.clear();
+    if (textures) textures->added.clear(), textures->buffers_added.clear();
     out.initiator = initiator;
     out.context.assign(file + render_command::CONTEXT_BASE, file + render_command::CONTEXT_BASE + render_command::CONTEXT_COUNT);
     // A colour target in format 0xA (Xenia's k_2_10_10_10_AS_10_10_10_10: 2:10:10:10 unsigned
