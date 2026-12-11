@@ -360,6 +360,68 @@ static bool refresh_later(u64 refresh) {
     const u64 period = g_host_vsync_period.load(std::memory_order_acquire), now = mach_absolute_time();
     return refresh && period && now > refresh + period / 2 && now < refresh + period + period / 2;
 }
+#elif defined(_WIN32)
+// Windows: the window's refresh from the desktop compositor (DwmGetCompositionTimingInfo: its last vblank and
+// period in QueryPerformanceCounter ticks), read as each window frame starts. The window's Xbox frames present
+// just before a refresh with it. It is the window's alone: the machine's vblanks keep their own clock
+// (host_counter_now stays 0, so nothing pairs the two).
+#include <dwmapi.h>
+#undef interface // COM's, which <dwmapi.h> brings: a name this file uses
+static std::atomic<u64> g_window_vsync{0}, g_window_vsync_period{0};
+static void start_host_vsync(SDL_Window *) {}
+static void stop_host_vsync() {}
+static u64 window_counter_now() {
+    LARGE_INTEGER counter;
+    QueryPerformanceCounter(&counter);
+    return u64(counter.QuadPart);
+}
+static double window_ns_per_tick() {
+    static const double ns_per_tick = [] {
+        LARGE_INTEGER frequency;
+        QueryPerformanceFrequency(&frequency);
+        return 1e9 / double(frequency.QuadPart);
+    }();
+    return ns_per_tick;
+}
+static void poll_window_vsync() {
+    using timing_fn = HRESULT(WINAPI *)(HWND, DWM_TIMING_INFO *);
+    static const timing_fn timing = [] {
+        HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+        return dwm ? reinterpret_cast<timing_fn>(reinterpret_cast<void *>(GetProcAddress(dwm, "DwmGetCompositionTimingInfo")))
+                   : nullptr;
+    }();
+    DWM_TIMING_INFO info{};
+    info.cbSize = sizeof(info);
+    const bool known = timing && SUCCEEDED(timing(nullptr, &info)) && info.qpcVBlank && info.qpcRefreshPeriod;
+    g_window_vsync_period.store(known ? info.qpcRefreshPeriod : 0, std::memory_order_relaxed);
+    g_window_vsync.store(known ? info.qpcVBlank : 0, std::memory_order_relaxed);
+}
+// As the Mac's, on the compositor's clock.
+static u64 refresh_after(u64 lead_ns) {
+    const u64 refresh = g_window_vsync.load(std::memory_order_relaxed), period = g_window_vsync_period.load(std::memory_order_relaxed);
+    if (!refresh || !period) return 0;
+    const u64 earliest = window_counter_now() + u64(double(lead_ns) / window_ns_per_tick());
+    const u64 past = (earliest >= refresh ? earliest - refresh : period - (refresh - earliest) % period) % period;
+    return earliest + (past ? period - past : 0);
+}
+static u64 refresh_period_ns() { return u64(double(g_window_vsync_period.load(std::memory_order_relaxed)) * window_ns_per_tick()); }
+static std::chrono::steady_clock::time_point before_refresh(u64 refresh, u64 lead_ns) {
+    const double from_now = (double(refresh) - double(window_counter_now())) * window_ns_per_tick() - double(lead_ns);
+    return std::chrono::steady_clock::now() + std::chrono::nanoseconds(i64(from_now));
+}
+static void sleep_before_refresh(u64 refresh, u64 lead_ns) {
+    const double from_now = (double(refresh) - double(window_counter_now())) * window_ns_per_tick() - double(lead_ns);
+    if (from_now > 0) SDL_DelayPrecise(u64(from_now));
+}
+static u64 late_for_refresh(u64 refresh, u64 lead_ns) {
+    const double past = (double(window_counter_now()) - double(refresh)) * window_ns_per_tick() + double(lead_ns);
+    return past > 0 ? u64(past) : 0;
+}
+static bool refresh_later(u64 refresh) {
+    const u64 period = g_window_vsync_period.load(std::memory_order_relaxed), now = window_counter_now();
+    return refresh && period && now > refresh + period / 2 && now < refresh + period + period / 2;
+}
+static u64 host_counter_now() { return 0; }
 #else
 static void start_host_vsync(SDL_Window *) {}
 static void stop_host_vsync() {}
@@ -370,6 +432,9 @@ static void sleep_before_refresh(u64, u64) {}
 static u64 late_for_refresh(u64, u64) { return 0; }
 static bool refresh_later(u64) { return false; }
 static u64 host_counter_now() { return 0; }
+#endif
+#if !defined(_WIN32) || defined(__APPLE__)
+static void poll_window_vsync() {}
 #endif
 static i32 g_record_mouse_dx = 0;
 static i32 g_record_mouse_dy = 0;
@@ -18259,6 +18324,11 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 bool measuring = (fsys->run_state == FSS_play) && !ff_held && !menu_open && work_ms > 0.0;
                 if (measuring && work_ms > interval_ms * 1.02) { below_secs += dt; above_secs = 0.0; } // actually missing the deadline
                 else if (measuring && work_ms < interval_ms * 0.80) { above_secs += dt; below_secs = 0.0; } // comfortable margin
+                // The window paces the Xbox's frames to the refresh: a present that waits for it. The machine's own
+                // frame time (it holds each frame to the clock) is not the window's work.
+#if defined(_WIN32)
+                if (paces_xbox_display()) { below_secs = 0.0; dyn_imm = false; }
+#endif
                 bool can_flip = (tnow - last_flip_t) > 3.0; // cooldown: at most one swapchain recreate / blink per 3s
                 if (can_flip && !dyn_imm && below_secs > 1.5) { dyn_imm = true; above_secs = 0.0; last_flip_t = tnow; } // sustained heavy -> IMMEDIATE (no cliff)
                 else if (can_flip &&  dyn_imm && above_secs > 4.0) { dyn_imm = false; below_secs = 0.0; last_flip_t = tnow; } // sustained light  -> FIFO (no tearing)
@@ -19337,7 +19407,13 @@ static int vulkan_main(imgui_emusyne_app &app) {
     // A paced frame presents this long before its refresh. On the M4's display a present ~2.2 ms
     // before a refresh made it (on screen a refresh later), one 1.2 ms before missed it, and one
     // earlier in the refresh (~8 ms before) showed a refresh later too.
+    // Windows (the compositor's clock, a 60 Hz display): 2.5 ms before a refresh, a fullscreen window's presents missed
+    // a refresh in 1-13 of 100; 5 ms before made them all, windowed alike.
+#if defined(_WIN32)
+    constexpr u64 present_lead_ns = 5'000'000;
+#else
     constexpr u64 present_lead_ns = 2'500'000;
+#endif
 #if defined(__ANDROID__)
     bool surface_stale = false;
 #endif
@@ -19411,6 +19487,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
         }
         // Xbox display: draw the newest machine frame composed by the frame's latest start, and
         // present just before the refresh. A machine frame composed later waits one refresh.
+        if (have_image && app.paces_xbox_display()) poll_window_vsync(); // Windows: the compositor's refresh
         paced_refresh = have_image && app.paces_xbox_display()
                             ? refresh_after(frame_work_ns + 500'000 + present_lead_ns) : 0;
         if (paced_refresh) {
