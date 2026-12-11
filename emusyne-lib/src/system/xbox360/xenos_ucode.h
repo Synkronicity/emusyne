@@ -129,7 +129,8 @@ struct step {
     // Run only where each saved predicate in `saved` (a bit a slot) is its bit of `saved_want`: the
     // jumps on p0 that jump over this step taken nowhere it runs. Saved, not p0 now: the steps
     // jumped over may set p0.
-    u8 saved{}, saved_want{}, save{};
+    u16 saved{}, saved_want{};
+    u8 save{};
     // save_predicate inside other jumps' ranges (its `saved`): where their steps do not run, its slot
     // takes `neutral` instead of p0 (1 where its jump is on p0 false): the value its own range's
     // steps run at. `never`: no path reaches it (neutral always).

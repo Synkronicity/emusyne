@@ -889,8 +889,7 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
     out.memory.clear();
     if (out.copy) {
         // A multisampled target resolves its samples averaged: copy_sample_select 6 (Xenia's k0123),
-        // or 4 (k01) on a 2x target, where samples 0 and 1 are all of them. One sample, or a pair
-        // of a 4x target's, is not modelled yet.
+        // or 4 (k01) on a 2x target, where samples 0 and 1 are all of them. One sample below.
         const u32 msaa = (out.reg(CTX::RB_SURFACE_INFO) >> 16) & 3, select = (control >> 4) & 7;
         // A multisampled depth target: one sample of each pixel (select 0-3, below its count), read
         // by the renderer's compute pass (xenos_depth_sample.comp); Mirror's Edge, Mass Effect 2 and Halo
@@ -899,8 +898,13 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
             if (select >= (msaa == 1 ? 2u : 4u)) return fail(why, why_size, "resolving a multisampled depth target's samples averaged", control);
             report_unmodelled("xenos draw", "a multisampled depth target's resolve: one sample, the host's of that number", select);
         }
-        if (msaa && !depth_source && select != 6 && !(msaa == 1 && select == 4))
-            return fail(why, why_size, msaa == 1 ? "resolving one sample of a 2x target" : "resolving one or two samples of a 4x target", control);
+        // One sample of a multisampled colour target (select 0-3, below its count; Just Cause's 2x
+        // targets resolve sample 0): read by the renderer's compute pass (xenos_colour_sample.comp),
+        // the guest's sample numbering taken as the host's. A 4x target's pairs (4, 5) not modelled.
+        if (msaa && !depth_source && select != 6 && !(msaa == 1 && select == 4)) {
+            if (select >= (msaa == 1 ? 2u : 4u)) return fail(why, why_size, "resolving two samples of a 4x target averaged", control);
+            report_unmodelled("xenos draw", "a multisampled colour target's resolve of one sample: the host's of that number", select);
+        }
         // The copy command (bits 20-21): convert (1), or raw (0), the target's bits as they are: the
         // same bits for every source and destination allowed below (each the source's own 32-bit
         // layout), so long as a raw copy does not ask red and blue swapped.
@@ -961,7 +965,21 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
             if (command == 0) return fail(why, why_size, "a raw resolve of a 32-bit float target into 16-bit float", info);
             report_unmodelled("xenos draw", "a 32-bit float target resolved into 16-bit float: rounded to nearest even", info);
         }
-        if (!depth_source && !wide_source && !half_dest && dest_format != (float_target ? 36u : 6u))
+        // An 8:8:8:8 target (or its gamma one) into a 16-bit packed format, unsigned normalised:
+        // 1:5:5:5 (3), 5:6:5 (4), 6:5:5 (5), 8:8 (10) or 4:4:4:4 (15), each component rounded to its
+        // bits, two bytes a texel (Red Dead Redemption's 4:4:4:4 and 5:6:5, red and blue swapped);
+        // or into 8 (2): its red byte, one byte a texel (Red Dead Redemption's too).
+        const bool four_dest = !depth_source && !wide_source && (source_format == 0 || source_format == 1) &&
+                               (dest_format == 3 || dest_format == 4 || dest_format == 5 || dest_format == 10 || dest_format == 15);
+        const bool eight_dest = !depth_source && !wide_source && (source_format == 0 || source_format == 1) && dest_format == 2;
+        if (four_dest || eight_dest) {
+            if (command == 0) return fail(why, why_size, "a raw resolve of an 8:8:8:8 target into a 16-bit or 8-bit format", info);
+            if (four_dest)
+                report_unmodelled("xenos draw", "an 8:8:8:8 target resolved into a 16-bit packed format: each component rounded to nearest (no source gives the chip's rounding), by format", dest_format);
+            else
+                report_unmodelled("xenos draw", "an 8:8:8:8 target resolved into 8: its red byte (red after any red-blue swap; inferred)", info);
+        }
+        if (!depth_source && !wide_source && !half_dest && !four_dest && !eight_dest && dest_format != (float_target ? 36u : 6u))
             return fail(why, why_size, float_target ? "a 32-bit float target resolved into a format other than 32-bit float"
                                                     : "a resolve's format other than 8:8:8:8", info);
         if (float_target && ((info >> 24) & 1)) return fail(why, why_size, "a 32-bit float resolve swapping red and blue", info);
@@ -995,7 +1013,7 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // base down by whole bands for each tile: the 17559 kernel resolves a 1280x720 front
         // buffer as three 240-row tiles at bases 224 and 480 rows on, the last at 1fc9d000 with
         // 720 rows from there running past 512 MB. Past the pitch, to its last macro tile.
-        const u32 dest_log2 = half_dest || (wide_source && dest_format == 30) ? 1 : wide_source && (dest_format == 26 || dest_format == 32) ? 3 : 2;
+        const u32 dest_log2 = eight_dest ? 0 : half_dest || four_dest || (wide_source && dest_format == 30) ? 1 : wide_source && (dest_format == 26 || dest_format == 32) ? 3 : 2;
         u32 dest_bytes = tiled_bytes_2d(pitch, past_height ? out.rect_y + out.rect_h : std::min(height, out.rect_y + out.rect_h), dest_log2);
         if (out.rect_x + out.rect_w > aligned_pitch) {
             report_unmodelled("xenos draw", "a resolve rectangle past its destination's pitch: its texels where the tiled layout puts them, "
@@ -1050,7 +1068,7 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // the resolve swaps them, by the view the renderer binds) or a 32-bit float one's. Not a
         // depth resolve's: a draw reading it waits for it in RAM.
         // Nor a 64-bit target's (converted on the CPU).
-        out.keep_picture = !depth_source && !wide_source && !half_dest;
+        out.keep_picture = !depth_source && !wide_source && !half_dest && !four_dest && !eight_dest;
     }
     out.what = render_command::kind::resolve;
     recorded = true;

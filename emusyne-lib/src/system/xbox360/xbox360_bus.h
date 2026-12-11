@@ -743,6 +743,7 @@ struct core final : jsm_system {
     translation translate(u64 ea, access a);
     // The running thread's stack, caller by caller, from a frame (its r1).
     void print_back_chain(u64 frame);
+    void print_stack_code_words(u64 sp);
     u64 mapping_changes{};
     // HID6 as last spread to every core (mapping_changed).
     u64 hid6_seen{};

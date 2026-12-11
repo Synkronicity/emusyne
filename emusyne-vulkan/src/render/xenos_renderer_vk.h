@@ -347,6 +347,10 @@ private:
     VkDescriptorSetLayout depth_sample_set_layout{};
     VkPipelineLayout depth_sample_layout{};
     VkPipeline depth_sample_pipeline{};
+    // A multisampled colour target's one-sample resolve (shaders/xenos_colour_sample.comp).
+    VkDescriptorSetLayout colour_sample_set_layout{};
+    VkPipelineLayout colour_sample_layout{};
+    VkPipeline colour_sample_pipeline{};
 
     vk_context *vk{};
     VkDevice device{};

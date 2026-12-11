@@ -52,6 +52,9 @@ const u32 xenos_untile_spv[] = {
 const u32 xenos_depth_sample_spv[] = {
 #include "xenos_depth_sample.comp.spv.inc"
 };
+const u32 xenos_colour_sample_spv[] = {
+#include "xenos_colour_sample.comp.spv.inc"
+};
 const u32 xenos_edram_copy_vs_spv[] = {
 #include "xenos_edram_copy.vert.spv.inc"
 };
@@ -115,6 +118,10 @@ constexpr u32 COMPUTE_SETS = 8 * MAX_COMMANDS;
 constexpr u32 COPY_SETS = 4 * MAX_COMMANDS;
 
 // xenos_resolve.comp's and xenos_untile.comp's push constants.
+// xenos_colour_sample.comp's push constants.
+struct colour_sample_push {
+    u32 rect_x, rect_y, rect_w, rect_h, sample_index, format;
+};
 // xenos_depth_sample.comp's push constants.
 struct depth_sample_push {
     u32 rect_x, rect_y, rect_w, rect_h;
@@ -683,6 +690,39 @@ bool xenos_renderer::setup(vk_context *context) {
         }
     }
     {
+        // A multisampled colour target's one-sample resolve: the target (sampled), the buffer.
+        VkDescriptorSetLayoutBinding b[2]{};
+        b[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo sli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        sli.bindingCount = 2;
+        sli.pBindings = b;
+        const VkPushConstantRange r{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(colour_sample_push)};
+        VkPipelineLayoutCreateInfo cli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        cli.setLayoutCount = 1;
+        cli.pSetLayouts = &colour_sample_set_layout;
+        cli.pushConstantRangeCount = 1;
+        cli.pPushConstantRanges = &r;
+        VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        mi.codeSize = sizeof xenos_colour_sample_spv;
+        mi.pCode = xenos_colour_sample_spv;
+        VkShaderModule module{};
+        bool ok = vkCreateDescriptorSetLayout(device, &sli, nullptr, &colour_sample_set_layout) == VK_SUCCESS &&
+                  vkCreatePipelineLayout(device, &cli, nullptr, &colour_sample_layout) == VK_SUCCESS &&
+                  vkCreateShaderModule(device, &mi, nullptr, &module) == VK_SUCCESS;
+        if (ok) {
+            VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main", nullptr};
+            ci.layout = colour_sample_layout;
+            ok = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &colour_sample_pipeline) == VK_SUCCESS;
+        }
+        if (module) vkDestroyShaderModule(device, module, nullptr);
+        if (!ok) {
+            std::fprintf(stderr, "xenos renderer: the multisampled colour resolve's compute pipeline could not be made\n");
+            return false;
+        }
+    }
+    {
         // EDRAM copies by drawing: the source's image (its depth), its stencil, the regions.
         VkDescriptorSetLayoutBinding b[3]{};
         b[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -968,11 +1008,11 @@ void xenos_renderer::teardown() {
         std::fprintf(stderr, "[xenos renderer] XBOX360_EXPORT_VERIFY: %llu memory exports compared with the CPU's, %llu differed (%llu bytes)\n",
                      static_cast<unsigned long long>(export_checks[0]), static_cast<unsigned long long>(export_checks[1]),
                      static_cast<unsigned long long>(export_checks[2]));
-    for (VkPipeline *p : {&resolve_pipeline, &untile_pipeline, &depth_sample_pipeline})
+    for (VkPipeline *p : {&resolve_pipeline, &untile_pipeline, &depth_sample_pipeline, &colour_sample_pipeline})
         if (*p) vkDestroyPipeline(device, *p, nullptr), *p = {};
-    for (VkPipelineLayout *l : {&resolve_layout, &untile_layout, &depth_sample_layout, &export_layout})
+    for (VkPipelineLayout *l : {&resolve_layout, &untile_layout, &depth_sample_layout, &colour_sample_layout, &export_layout})
         if (*l) vkDestroyPipelineLayout(device, *l, nullptr), *l = {};
-    for (VkDescriptorSetLayout *l : {&resolve_set_layout, &untile_set_layout, &depth_sample_set_layout, &export_set_layout})
+    for (VkDescriptorSetLayout *l : {&resolve_set_layout, &untile_set_layout, &depth_sample_set_layout, &colour_sample_set_layout, &export_set_layout})
         if (*l) vkDestroyDescriptorSetLayout(device, *l, nullptr), *l = {};
     device = {};
 }
@@ -2815,6 +2855,65 @@ void xenos_renderer::retire(in_flight &slot) {
                     std::memcpy(base + at, pair, 8);
                 }
             if (!encoded) jsm::g_ram_write_log.note(memory->ram + r.address, size_t{r.extent});
+        } else if (((r.info >> 7) & 0x3f) == 2) {
+            // An 8:8:8:8 target into 8: its red byte (red after any red-blue swap) at the texel's
+            // tiled place within its word as the endian mode swaps that word (xenos_resolve.comp's
+            // kind 13).
+            const u32 mode = r.info & 3;
+            const auto swap = [&](u32 v) {
+                switch (mode) {
+                    case 1: return ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
+                    case 2: return std::byteswap(v);
+                    case 3: return (v << 16) | (v >> 16);
+                    default: return v;
+                }
+            };
+            for (u32 y = 0; y < r.rect_h; ++y)
+                for (u32 x = 0; x < r.rect_w; ++x) {
+                    const size_t at = size_t{X::tiled_offset_2d(r.rect_x + x, r.rect_y + y, r.pitch, 0)};
+                    if ((at & ~size_t{3}) + 4 > size_t{r.extent}) continue;
+                    const u32 v = pixels[size_t{y} * r.rect_w + x], red = swap_red_blue ? (v >> 16) & 0xff : v & 0xff;
+                    const u32 shift = 8 * static_cast<u32>(at & 3);
+                    u32 word;
+                    std::memcpy(&word, out + (at & ~size_t{3}), 4);
+                    word = (word & ~swap(0xffu << shift)) | swap(red << shift);
+                    std::memcpy(out + (at & ~size_t{3}), &word, 4);
+                }
+            if (!encoded) jsm::g_ram_write_log.note(memory->ram + r.address, size_t{r.extent});
+        } else if (const u32 df = (r.info >> 7) & 0x3f; df == 3 || df == 4 || df == 5 || df == 10 || df == 15) {
+            // An 8:8:8:8 target into a 16-bit packed format: each component rounded to its bits
+            // (c times its largest value / 255, to nearest), red and blue swapped first where the
+            // resolve asks, the 16 bits at the texel's tiled place within its word as the endian
+            // mode swaps that word (xenos_resolve.comp's kind 12; the layouts the decode reads).
+            const u32 mode = r.info & 3;
+            const auto swap = [&](u32 v) {
+                switch (mode) {
+                    case 1: return ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
+                    case 2: return std::byteswap(v);
+                    case 3: return (v << 16) | (v >> 16);
+                    default: return v;
+                }
+            };
+            const auto bits = [](u32 c, u32 n) { return (c * ((1u << n) - 1) + 127) / 255; };
+            for (u32 y = 0; y < r.rect_h; ++y)
+                for (u32 x = 0; x < r.rect_w; ++x) {
+                    const size_t at = 2 * size_t{X::tiled_offset_2d(r.rect_x + x, r.rect_y + y, r.pitch, 1)};
+                    if ((at & ~size_t{3}) + 4 > size_t{r.extent}) continue;
+                    u32 v = pixels[size_t{y} * r.rect_w + x];
+                    if (swap_red_blue) v = (v & 0xff00ff00u) | ((v & 0xffu) << 16) | ((v >> 16) & 0xffu);
+                    const u32 cr = v & 0xff, cg = (v >> 8) & 0xff, cb = (v >> 16) & 0xff, ca = v >> 24;
+                    const u32 h = df == 15 ? bits(cr, 4) | bits(cg, 4) << 4 | bits(cb, 4) << 8 | bits(ca, 4) << 12
+                                : df == 3  ? bits(cr, 5) | bits(cg, 5) << 5 | bits(cb, 5) << 10 | bits(ca, 1) << 15
+                                : df == 4  ? bits(cr, 5) | bits(cg, 6) << 5 | bits(cb, 5) << 11
+                                : df == 5  ? bits(cr, 5) | bits(cg, 5) << 5 | bits(cb, 6) << 10
+                                           : cr | cg << 8;
+                    const u32 shift = 8 * static_cast<u32>(at & 2);
+                    u32 word;
+                    std::memcpy(&word, out + (at & ~size_t{3}), 4);
+                    word = (word & ~swap(0xffffu << shift)) | swap(h << shift);
+                    std::memcpy(out + (at & ~size_t{3}), &word, 4);
+                }
+            if (!encoded) jsm::g_ram_write_log.note(memory->ram + r.address, size_t{r.extent});
         } else if (((r.info >> 7) & 0x3f) == 30) {
             // A 32-bit float target into 16-bit float: each pixel's half at its tiled place (two bytes),
             // within its 32-bit word as the endian mode swaps that word (the decode reads it back so:
@@ -4239,6 +4338,12 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             push.flags |= (depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT ? 2u : 0u) | (((c.reg(CTX::RB_DEPTH_INFO) >> 16) & 1) ? 4u : 0u);
         } else if (sf == 0xe && ((info >> 7) & 0x3f) == 30) {
             push.kind = 6;
+        } else if ((sf == 0 || sf == 1) && (((info >> 7) & 0x3f) == 3 || ((info >> 7) & 0x3f) == 4 || ((info >> 7) & 0x3f) == 5 ||
+                                            ((info >> 7) & 0x3f) == 10 || ((info >> 7) & 0x3f) == 15)) {
+            push.kind = 12; // 8:8:8:8 into a 16-bit packed format (the format in flags bits 8-13)
+            push.flags |= ((info >> 7) & 0x3f) << 8;
+        } else if ((sf == 0 || sf == 1) && ((info >> 7) & 0x3f) == 2) {
+            push.kind = 13; // 8:8:8:8 into 8 (its red byte)
         } else if (sf == 2 || sf == 3 || sf == 4 || sf == 5 || sf == 6 || sf == 7 || sf == 0xc) {
             const u32 format = (info >> 7) & 0x3f, number = (info >> 13) & 7;
             push.kind = format == 7 ? 4 : format == 6 ? 7 : format == 16 ? 8 : format == 17 ? 9 : format == 32 || format == 31 || format == 30 ? 3
@@ -4568,12 +4673,56 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 made.images.push_back(single);
                 image_barrier(cb, single.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
                               VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-                VkImageResolve region{};
-                region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                region.srcOffset = at;
-                region.extent = {c.rect_w, c.rect_h, 1};
-                vkCmdResolveImage(cb, t->img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, single.handle,
-                                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+                // copy_sample_select: 6 the samples averaged (4 on a 2x target, its two), else one
+                // sample (the capture refused a 4x target's pairs): read by a compute pass into a
+                // buffer, copied into the single-sampled image as the averaging would leave it.
+                const u32 select = (c.reg(CTX::RB_COPY_CONTROL) >> 4) & 7;
+                if (select == 6 || (t->samples == VK_SAMPLE_COUNT_2_BIT && select == 4)) {
+                    VkImageResolve region{};
+                    region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    region.srcOffset = at;
+                    region.extent = {c.rect_w, c.rect_h, 1};
+                    vkCmdResolveImage(cb, t->img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, single.handle,
+                                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+                } else {
+                    const VkFormat f = t->img.format;
+                    const u32 format = f == TARGET_FORMAT ? 0 : f == PACKED10_FORMAT ? 1 : f == VK_FORMAT_R16G16B16A16_SFLOAT ? 2
+                                     : f == VK_FORMAT_R32G32B32A32_SFLOAT ? 3 : f == VK_FORMAT_R32_SFLOAT ? 4 : ~0u;
+                    if (format == ~0u) return fail("xenos renderer: one sample of a multisampled target in a host format the sample pass does not write");
+                    buffer samples;
+                    if (!make_buffer(VkDeviceSize{c.rect_w} * c.rect_h * pixel_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, samples))
+                        return fail("xenos renderer: a one-sample resolve's buffer could not be made");
+                    made.buffers.push_back(samples);
+                    VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+                    dai.descriptorPool = recording_pool;
+                    dai.descriptorSetCount = 1;
+                    dai.pSetLayouts = &colour_sample_set_layout;
+                    VkDescriptorSet set{};
+                    if (vkAllocateDescriptorSets(device, &dai, &set) != VK_SUCCESS) return fail("xenos renderer: a one-sample resolve's descriptors");
+                    const VkDescriptorImageInfo image_info{vk->sampler_nearest, t->img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                    const VkDescriptorBufferInfo buffer_info{samples.handle, 0, VK_WHOLE_SIZE};
+                    VkWriteDescriptorSet writes[2]{};
+                    writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &image_info, nullptr, nullptr};
+                    writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &buffer_info, nullptr};
+                    vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
+                    image_barrier(cb, t->img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                  VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                    const colour_sample_push push{c.rect_x, c.rect_y, c.rect_w, c.rect_h, select, format};
+                    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, colour_sample_pipeline);
+                    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, colour_sample_layout, 0, 1, &set, 0, nullptr);
+                    vkCmdPushConstants(cb, colour_sample_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+                    vkCmdDispatch(cb, (c.rect_w + 7) / 8, (c.rect_h + 7) / 8, 1);
+                    image_barrier(cb, t->img.handle, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                  VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                  VK_PIPELINE_STAGE_TRANSFER_BIT);
+                    memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   VK_ACCESS_TRANSFER_READ_BIT);
+                    VkBufferImageCopy from{};
+                    from.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    from.imageExtent = {c.rect_w, c.rect_h, 1};
+                    vkCmdCopyBufferToImage(cb, samples.handle, single.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &from);
+                }
                 image_barrier(cb, single.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                               VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                               VK_PIPELINE_STAGE_TRANSFER_BIT);

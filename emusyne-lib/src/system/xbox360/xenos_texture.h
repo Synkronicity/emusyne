@@ -94,6 +94,12 @@ constexpr u32 TF_8 = 2, TF_1_5_5_5 = 3, TF_5_6_5 = 4, TF_6_5_5 = 5, TF_4_4_4_4 =
            : format == TF_10_11_11 || format == TF_10_11_11_AS_16_16_16_16 ? 6
            : texture_packed_11(format)                    ? 7
            : format == TF_8_8_8_8_AS_16_16_16_16          ? 8
+           : format == TF_4_4_4_4                         ? 10
+           : format == TF_1_5_5_5                         ? 11
+           : format == TF_5_6_5                           ? 12
+           : format == TF_6_5_5                           ? 13
+           : format == TF_8                               ? 14
+           : format == TF_8_8                             ? 15
                                                           : -1;
 }
 

@@ -285,7 +285,7 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
     // Each guard's value at the draw (xenos_guard: 1 met, 0 not), read once.
     std::unordered_map<i32, u32> guard_values;
     // p0 as each jump on it found it (step::save_predicate), for the steps it jumps over.
-    std::array<u32, 8> saved_p0;
+    std::array<u32, 16> saved_p0;
     saved_p0.fill(zero_float);
     // The block being written (its label), and the loops open, innermost last: each one's header,
     // continue and merge blocks, the phis at its header for what its body writes (each with where
@@ -319,7 +319,7 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
         // The new value kept only where each saved predicate it asks for is that value (the jumps on
         // p0 over it not taken there), then its own predicate, then its guard.
         const auto saved_picks = [&](u32 v, u32 old, bool scalar) {
-            for (u32 k = 0; k < 8; ++k)
+            for (u32 k = 0; k < 16; ++k)
                 if ((st.saved >> k) & 1)
                     v = scalar ? call_typed(type_float, pick_scalar, {v, old, saved_p0[k], ((st.saved_want >> k) & 1) ? one_float : zero_float})
                                : call(pick, {v, old, saved_p0[k], ((st.saved_want >> k) & 1) ? one_float : zero_float});
@@ -351,13 +351,13 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
             case UCODE::step::kind::save_predicate: {
                 // Inside other jumps' ranges: p0 where their steps run, else its range's neutral value.
                 const u32 neutral = st.neutral ? one_float : zero_float;
-                saved_p0[st.save & 7] = st.never ? neutral : st.saved ? saved_picks(p0, neutral, true) : p0;
+                saved_p0[st.save & 15] = st.never ? neutral : st.saved ? saved_picks(p0, neutral, true) : p0;
             } break;
             case UCODE::step::kind::loop_start: {
                 // What the body writes, up to its loop_end (nested loops' bodies too).
                 u64 regs = 0;
                 u32 outs = 0;
-                u8 saves = 0;
+                u16 saves = 0;
                 bool writes_ps = false, writes_p0 = false, writes_a0 = false, writes_grads = false;
                 for (size_t k = n + 1, depth = 0; k < program.steps.size(); ++k) {
                     const auto &b = program.steps[k];
@@ -371,7 +371,7 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                         if (b.tfetch.query >= 4 && b.tfetch.query <= 6) writes_grads = true;
                         else regs |= u64{1} << b.tfetch.dst_reg;
                     }
-                    if (b.what == UCODE::step::kind::save_predicate) saves |= static_cast<u8>(1u << (b.save & 7));
+                    if (b.what == UCODE::step::kind::save_predicate) saves |= static_cast<u16>(1u << (b.save & 15));
                     if (b.what != UCODE::step::kind::alu) continue;
                     const auto &a = b.op;
                     if (a.exporting) {
@@ -412,7 +412,7 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                     add_phi(grad_v, type_vec4);
                     add_phi(tex_lod, type_vec4);
                 }
-                for (u32 k = 0; k < 8; ++k)
+                for (u32 k = 0; k < 16; ++k)
                     if ((saves >> k) & 1) add_phi(saved_p0[k], type_float);
                 l.counter = bound++;
                 l.counter_back = code.size() + 5;

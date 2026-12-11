@@ -24,7 +24,9 @@ layout(push_constant) uniform Push {
     // 2 signed normalised, 3 16:16:16:16 float, 4 2:10:10:10 unsigned normalised, 5 depth and stencil,
     // 6 a 32-bit float pixel into 16-bit float (two bytes a texel, written into its word atomically),
     // 7 8:8:8:8, 8 10:11:11, 9 11:11:10 (unsigned normalised), 10 and 11 16:16:16:16 as unsigned or
-    // signed integers.
+    // signed integers, 12 8:8:8:8 into a 16-bit packed format (unsigned normalised, the format in
+    // flags bits 8-13, two bytes a texel, written into its word atomically), 13 8:8:8:8 into 8 (its
+    // red byte, one byte a texel, the same way).
     // mode: the endian swap (RB_COPY_DEST_INFO bits 0-1). flags: 1 red and blue swapped, 2 the
     // host's depth 32-bit float (else 24-bit normalised in the low bits), 4 the guest's depth 20e4,
     // 8 (kinds 1-4) the pixels 10:10:10:2 words (red bits 0-9 ... alpha 30-31), not halves; 16
@@ -54,6 +56,9 @@ uint swap_word(uint v, uint mode) {
     if (mode == 3u) return (v << 16) | (v >> 16);
     return v;
 }
+
+// An 8-bit component rounded to n bits (c times the largest n-bit value / 255, to nearest).
+uint bits(uint c, uint n) { return (c * ((1u << n) - 1u) + 127u) / 255u; }
 
 bool is_nan(float v) { return (floatBitsToUint(v) & 0x7fffffffu) > 0x7f800000u; }
 
@@ -124,6 +129,33 @@ void main() {
         const uint w = (p.dest_offset + at) >> 2;
         atomicAnd(memory[w], ~swap_word(0xffffu << shift, p.mode));
         atomicOr(memory[w], swap_word(h16 << shift, p.mode));
+        return;
+    }
+    if (p.kind == 13u) {
+        const uint v = pixels[i], red = (p.flags & 1u) != 0u ? (v >> 16) & 0xffu : v & 0xffu;
+        const uint at = tiled_offset_2d(gx, gy, p.pitch, 0u);
+        if ((at & ~3u) + 4u > p.memory_bytes) return;
+        const uint shift = 8u * ((p.dest_offset + at) & 3u), w = (p.dest_offset + at) >> 2;
+        atomicAnd(memory[w], ~swap_word(0xffu << shift, p.mode));
+        atomicOr(memory[w], swap_word(red << shift, p.mode));
+        return;
+    }
+    if (p.kind == 12u) {
+        // A 16-bit packed format (flags bits 8-13: 1:5:5:5 3, 5:6:5 4, 6:5:5 5, 8:8 10, 4:4:4:4 15),
+        // each component rounded to its bits, red and blue swapped first where asked.
+        uint v = pixels[i];
+        if ((p.flags & 1u) != 0u) v = (v & 0xff00ff00u) | ((v & 0xffu) << 16) | ((v >> 16) & 0xffu);
+        const uint f = (p.flags >> 8) & 63u, cr = v & 0xffu, cg = (v >> 8) & 0xffu, cb = (v >> 16) & 0xffu, ca = v >> 24;
+        const uint h = f == 15u ? bits(cr, 4u) | bits(cg, 4u) << 4 | bits(cb, 4u) << 8 | bits(ca, 4u) << 12
+                     : f == 3u  ? bits(cr, 5u) | bits(cg, 5u) << 5 | bits(cb, 5u) << 10 | bits(ca, 1u) << 15
+                     : f == 4u  ? bits(cr, 5u) | bits(cg, 6u) << 5 | bits(cb, 5u) << 11
+                     : f == 5u  ? bits(cr, 5u) | bits(cg, 5u) << 5 | bits(cb, 6u) << 10
+                                : cr | cg << 8;
+        const uint at = 2u * tiled_offset_2d(gx, gy, p.pitch, 1u);
+        if ((at & ~3u) + 4u > p.memory_bytes) return;
+        const uint shift = 8u * ((p.dest_offset + at) & 2u), w = (p.dest_offset + at) >> 2;
+        atomicAnd(memory[w], ~swap_word(0xffffu << shift, p.mode));
+        atomicOr(memory[w], swap_word(h << shift, p.mode));
         return;
     }
     if (p.kind == 0u || p.kind == 5u) {

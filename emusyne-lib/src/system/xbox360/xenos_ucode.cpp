@@ -443,10 +443,10 @@ struct parser {
             bool never = false;
             for (const skip &k : skips) {
                 if (k.from >= at) continue;
-                const u8 bit = static_cast<u8>(1u << k.slot), want = k.condition ? 0 : bit;
+                const u16 bit = static_cast<u16>(1u << k.slot), want = k.condition ? 0 : bit;
                 if ((st.saved & bit) && (st.saved_want & bit) != want) never = true;
                 st.saved |= bit;
-                st.saved_want = static_cast<u8>((st.saved_want & ~bit) | want);
+                st.saved_want = static_cast<u16>((st.saved_want & ~bit) | want);
             }
             if (!never) kept.push_back(st);
         }
@@ -599,8 +599,9 @@ struct parser {
                         // A slot no open range uses (an else shares its jump's while open): a range
                         // passed is done with its slot (all its steps made).
                         u32 slot = 0;
-                        while (slot < 8 && std::any_of(skips.begin(), skips.end(), [&](const skip &k) { return k.slot == slot; })) ++slot;
-                        if (slot == 8) return refuse("a ninth jump on the predicate open at once", i, lo);
+                        // Sixteen at once (Red Dead Redemption's pixel shaders open nine; eight to 2026-12-10).
+                        while (slot < 16 && std::any_of(skips.begin(), skips.end(), [&](const skip &k) { return k.slot == slot; })) ++slot;
+                        if (slot == 16) return refuse("a seventeenth jump on the predicate open at once", i, lo);
                         saved_slots = std::max(saved_slots, slot + 1);
                         step save;
                         save.what = step::kind::save_predicate;
@@ -610,10 +611,10 @@ struct parser {
                         save.neutral = ((hi >> 10) & 1) ? 0 : 1;
                         for (const skip &k : skips) {
                             if (k.from >= i) continue;
-                            const u8 bit = static_cast<u8>(1u << k.slot), want = k.condition ? 0 : bit;
+                            const u16 bit = static_cast<u16>(1u << k.slot), want = k.condition ? 0 : bit;
                             if ((save.saved & bit) && (save.saved_want & bit) != want) save.never = true;
                             save.saved |= bit;
-                            save.saved_want = static_cast<u8>((save.saved_want & ~bit) | want);
+                            save.saved_want = static_cast<u16>((save.saved_want & ~bit) | want);
                         }
                         // Kept everywhere, inside another's range too: the steps that read it carry
                         // that range's conditions as well.
@@ -648,10 +649,10 @@ struct parser {
                     step s;
                     for (const struct skip &k : skips) {
                         if (k.from >= i) continue;
-                        const u8 bit = static_cast<u8>(1u << k.slot), want = k.condition ? 0 : bit;
+                        const u16 bit = static_cast<u16>(1u << k.slot), want = k.condition ? 0 : bit;
                         if ((s.saved & bit) && (s.saved_want & bit) != want) return refuse("a loop no path reaches", i, lo);
                         s.saved |= bit;
-                        s.saved_want = static_cast<u8>((s.saved_want & ~bit) | want);
+                        s.saved_want = static_cast<u16>((s.saved_want & ~bit) | want);
                     }
                     s.what = step::kind::loop_start;
                     s.guard = block_guard;

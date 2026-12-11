@@ -489,19 +489,19 @@ struct machine {
         em.fill({});
         ea_written = false;
         em_mask.fill(0);
-        std::array<float, 8> saved{};
+        std::array<float, 16> saved{};
         for (const auto &st : r.vs->steps) {
             if (!U::runs(st, r.met)) continue;
             if (st.what == U::step::kind::save_predicate) {
                 // Where the jumps over it were taken (or none reaches it), its range's neutral value.
                 bool off = st.never;
-                for (u32 k = 0; k < 8; ++k)
+                for (u32 k = 0; k < 16; ++k)
                     if (((st.saved >> k) & 1) && saved[k] != (((st.saved_want >> k) & 1) ? 1.0f : 0.0f)) off = true;
-                saved[st.save & 7] = off ? static_cast<float>(st.neutral) : p0;
+                saved[st.save & 15] = off ? static_cast<float>(st.neutral) : p0;
                 continue;
             }
             bool skipped = false;
-            for (u32 k = 0; k < 8; ++k)
+            for (u32 k = 0; k < 16; ++k)
                 if (((st.saved >> k) & 1) && saved[k] != (((st.saved_want >> k) & 1) ? 1.0f : 0.0f)) skipped = true;
             if (skipped) continue;
             if (st.predicated && p0 != (st.condition ? 1.0f : 0.0f)) continue;

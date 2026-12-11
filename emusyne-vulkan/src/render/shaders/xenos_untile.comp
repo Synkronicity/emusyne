@@ -19,6 +19,8 @@ layout(push_constant) uniform Push {
     // kind: 0 the word as it is (8:8:8:8, 32-bit float), 1 24:8 (depth made a float), 2 24:8 float
     // (20e4), 3 16-bit normalised components, 4 words copied (16-bit and 32-bit float vectors),
     // 5 2:10:10:10.
+    // 10-13 the 16-bit packed formats (4:4:4:4, 1:5:5:5, 5:6:5, 6:5:5) widened into an 8:8:8:8 word,
+    // 14 8 (its byte as red, alpha 255, as the CPU decode), 15 8:8.
     uint kind, texel_log2, signs, memory_bytes;
     float scale; // 2^(the exponent adjust), kinds 3 and 5
     uint pad0, pad1, pad2;
@@ -43,6 +45,9 @@ uint swap_word(uint v, uint mode) {
 // The word at byte `at` of the texture's face, swapped; 0 past the memory (as the CPU's decode
 // reads past its copy).
 uint word_at(uint at) { return at + 4u <= p.memory_bytes ? swap_word(memory[at >> 2], p.endian) : 0u; }
+
+uint widen5(uint c) { return (c << 3) | (c >> 2); }
+uint widen6(uint c) { return (c << 2) | (c >> 4); }
 
 float from_20e4(uint v) {
     const uint e = (v >> 20) & 15u, m = v & 0xfffffu;
@@ -89,6 +94,28 @@ void main() {
         texels[out_index] = p.kind == 0u ? w
                           : p.kind == 1u ? floatBitsToUint(float(w >> 8) / 16777215.0)
                                          : floatBitsToUint(from_20e4(w >> 8));
+        return;
+    }
+    if (p.kind == 15u) {
+        // 8:8: red the low byte, green the high, blue 0, alpha 255 (as the CPU decode).
+        texels[out_index] = 0xff000000u | ((word_at(at & ~3u) >> (8u * (at & 2u))) & 0xffffu);
+        return;
+    }
+    if (p.kind == 14u) {
+        texels[out_index] = 0xff000000u | ((word_at(at & ~3u) >> (8u * (at & 3u))) & 0xffu);
+        return;
+    }
+    if (p.kind >= 10u && p.kind <= 13u) {
+        // 4:4:4:4 (10), 1:5:5:5 (11), 5:6:5 (12), 6:5:5 (13): the 16 bits at the texel's byte offset
+        // within its swapped word, each component widened to 8 bits by repeating its high bits, as
+        // one 8:8:8:8 word (the CPU decode's, alpha included: 5:6:5 and 6:5:5 take blue's).
+        const uint v = (word_at(at & ~3u) >> (8u * (at & 2u))) & 0xffffu;
+        uint r, g, b, a;
+        if (p.kind == 10u) r = (v & 15u) * 17u, g = ((v >> 4) & 15u) * 17u, b = ((v >> 8) & 15u) * 17u, a = (v >> 12) * 17u;
+        else if (p.kind == 11u) r = widen5(v & 31u), g = widen5((v >> 5) & 31u), b = widen5((v >> 10) & 31u), a = (v >> 15) * 255u;
+        else if (p.kind == 12u) r = widen5(v & 31u), g = widen6((v >> 5) & 63u), b = widen5(v >> 11), a = b;
+        else r = widen5(v & 31u), g = widen5((v >> 5) & 31u), b = widen6(v >> 10), a = b;
+        texels[out_index] = r | g << 8 | b << 16 | a << 24;
         return;
     }
     if (p.kind == 3u && p.texel_log2 == 1u) {

@@ -768,6 +768,18 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 if (!word(v)) return false;
             }
             return true;
+        case VIZ_QUERY: {
+            // A visibility query's start or end (its id and flags in the word; Red Dead Redemption's):
+            // the chip tests the draws between against depth and keeps whether any sample passed,
+            // for draws predicated on it to skip. Not modelled: taken with no effect, so every one
+            // counts as visible and nothing predicated on it is skipped (Xenia's default too, its
+            // occlusion_query_viz off): all drawn, correct but slower.
+            u32 v = 0;
+            for (u32 n = 0; n < count; ++n)
+                if (!word(v)) return false;
+            report_unmodelled("xenos CP", "VIZ_QUERY: visibility queries not modelled: each counts as visible, nothing predicated on one skipped (by its first word's low byte)", v & 0xff);
+            return true;
+        }
         case INDIRECT_BUFFER:
         case INDIRECT_BUFFER_PFD: {
             u32 address = 0, dwords = 0;

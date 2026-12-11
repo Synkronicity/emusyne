@@ -1487,6 +1487,7 @@ void core::free_stop() {
                          static_cast<unsigned long long>(c.regs.gpr[4]), static_cast<unsigned long long>(c.regs.gpr[5]),
                          static_cast<unsigned long long>(c.regs.gpr[31]));
             print_back_chain(c.regs.gpr[1]);
+            print_stack_code_words(c.regs.gpr[1]);
             tls_cpu = was;
         }
     }
@@ -2646,6 +2647,27 @@ void core::print_back_chain(u64 frame) {
     std::fprintf(stderr, "\n");
 }
 
+// The 4 KB above a stack pointer, each word that looks like code (the kernel's 0x80000000-0x801FFFFF,
+// a title's 0x82000000-0x8FFFFFFF) with its offset: the saved LRs and the saved context of an
+// exception (SRR0, LR, CTR) a back chain does not walk through. Dishonored's bug check 1Eh (an
+// instruction fetch at a garbage address, 1 run in 4 or so) is what it was added for.
+void core::print_stack_code_words(u64 sp) {
+    std::fprintf(stderr, "[xbox360]   code-like words above %08llx:", static_cast<unsigned long long>(sp));
+    u32 shown = 0;
+    for (u64 at = sp & ~3ull; at < (sp & ~3ull) + 0x1000 && shown < 96; at += 4) {
+        const translation t = translate(at, access::read);
+        if (t.what == translation::kind::fault) break;
+        const u8 *p = bytes_at(t, 4, false);
+        if (!p) break;
+        const u32 v = (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3];
+        if ((v >= 0x80000000u && v < 0x80200000u) || (v >= 0x82000000u && v < 0x90000000u)) {
+            std::fprintf(stderr, "%s+%llx:%08x", shown % 8 ? " " : "\n[xbox360]     ", static_cast<unsigned long long>(at - sp), v);
+            ++shown;
+        }
+    }
+    std::fprintf(stderr, "\n");
+}
+
 // New translation generations by cause (generation_causes): since `from` a second over `secs`, or
 // in all where `from` is null.
 void core::print_generation_causes(const std::array<u64, GEN_CAUSES> *from, double secs) {
@@ -3355,6 +3377,7 @@ u32 core::finish_frame() {
                     PPC::core *const was = tls_cpu;
                     tls_cpu = &c;
                     print_back_chain(c.regs.gpr[1]);
+            print_stack_code_words(c.regs.gpr[1]);
                     tls_cpu = was;
                 }
             }

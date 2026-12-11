@@ -53,6 +53,7 @@ set(DC_SHADER_SRCS
         src/render/shaders/xenos_resolve.comp
         src/render/shaders/xenos_untile.comp
         src/render/shaders/xenos_depth_sample.comp
+        src/render/shaders/xenos_colour_sample.comp
         src/render/shaders/xenos_edram_copy.vert
         src/render/shaders/xenos_display.vert
         src/render/shaders/xenos_display.frag
