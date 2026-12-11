@@ -341,7 +341,8 @@ void invalidate_matching(u32 linear, u32 pages, bool (*match)(u64 key, void *arg
 
 counter_values counters() {
     return {g_counters.faults, g_counters.read_maps, g_counters.write_maps, g_context_evictions.load(std::memory_order_relaxed),
-            g_counters.dispatch_publish_completions, g_counters.dispatch_fault_maps, g_counters.dispatch_invalidates};
+            g_counters.dispatch_publish_completions, g_counters.dispatch_fault_maps, g_counters.dispatch_invalidates,
+            g_counters.invlpgs, g_counters.write_log_protections, g_counters.write_log_stores};
 }
 
 } // namespace PPC::host_mmu

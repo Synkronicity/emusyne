@@ -171,6 +171,8 @@ struct counters {
         native_stale{}, native_published{}, guard_exits{}, event_exits{}, fp_off_entries{}, native_run{};
     // Native code's calls into C by kind (census): device, time base, interpreter, host call.
     u64 native_calls[4]{};
+    // The same by thread (PIR), with each thread's exits to the interpreter and context switches.
+    u64 calls_by_thread[8][4]{}, exits_by_thread[8]{}, switches_by_thread[8]{};
     u64 context_entries[4]{};
     // Guard exits by what made the context off: MSR[FP] clear, FPSCR[RN] not nearest, FPSCR[NI],
     // MSR[VEC] clear, VSCR[NJ] clear.

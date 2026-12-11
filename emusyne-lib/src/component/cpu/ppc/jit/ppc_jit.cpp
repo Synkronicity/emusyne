@@ -23,6 +23,9 @@
 // handlers' (ci/ppc_ci.cpp), instruction for instruction: the same names chosen the same way, the
 // same results in the same order, so a run with native blocks is the CI's run exactly.
 namespace PPC::jit {
+
+u64 call_site_counts[CALL_SITES];
+std::atomic<u32> call_site_next{0};
 // XBOX360_JIT_FCMP_CHECK=1: native fcmpu's result and operands against the registers in memory
 // (after its block's registers are written back), each difference printed (the first 64).
 // =2: also every FPR the cache holds clean, against memory (a stale copy is a difference): `held`
@@ -173,7 +176,7 @@ struct compiler {
     // the handler knows one), their registers' map a site.
     bool free{};
     bool went_round{};
-    std::vector<u32> calls;
+    std::vector<u32> calls, call_slots;
     // The device access being emitted's specialization (io_spec), and how many the block has.
     io_spec cur_spec{};
     u16 specialized{};
@@ -231,6 +234,15 @@ struct compiler {
             a.ldr_off(T4, RS, L.rs_calls + 8 * kind, 8);
             a.add_imm(T4, T4, 1);
             a.str_off(T4, RS, L.rs_calls + 8 * kind, 8);
+            // This call's own count (x12/x13: no argument's, the call clobbers them anyway).
+            const u32 slot = call_site_next.fetch_add(1, std::memory_order_relaxed);
+            if (slot < CALL_SITES) {
+                a.mov_imm(T3, reinterpret_cast<u64>(&call_site_counts[slot]));
+                a.ldr_off(T4, T3, 0, 8);
+                a.add_imm(T4, T4, 1);
+                a.str_off(T4, T3, 0, 8);
+            }
+            call_slots.push_back(slot < CALL_SITES ? slot : ~0u);
         }
         a.blr(D0);
     }
@@ -3862,6 +3874,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     b->sites = std::move(c.sites);
     b->links = std::move(c.links);
     b->calls = std::move(c.calls);
+    b->call_slots = std::move(c.call_slots);
     b->flag_branches = c.flag_branches, b->bit_branches = c.bit_branches, b->reg_branches = c.reg_branches;
     b->specialized = c.specialized;
     b->use_r = std::move(c.use_r);

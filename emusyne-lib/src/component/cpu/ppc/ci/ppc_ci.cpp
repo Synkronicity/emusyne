@@ -1541,13 +1541,17 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
     if (rn) set_host_fpcr(fpcr);
     stats.native_run += er->native;
     er->native = 0;
-    for (u32 k = 0; k < 4; ++k) stats.native_calls[k] += er->calls[k], er->calls[k] = 0;
+    const u32 thread_index = static_cast<u32>(c.regs.pir) & 7;
+    for (u32 k = 0; k < 4; ++k)
+        stats.native_calls[k] += er->calls[k], stats.calls_by_thread[thread_index][k] += er->calls[k], er->calls[k] = 0;
     // A kick moved the chain to the exit context: what native code counted there.
     if (tls.exited) {
         tls.exited = false;
         stats.native_run += contexts[EXIT_CONTEXT]->native;
         contexts[EXIT_CONTEXT]->native = 0;
-        for (u32 k = 0; k < 4; ++k) stats.native_calls[k] += contexts[EXIT_CONTEXT]->calls[k], contexts[EXIT_CONTEXT]->calls[k] = 0;
+        for (u32 k = 0; k < 4; ++k)
+            stats.native_calls[k] += contexts[EXIT_CONTEXT]->calls[k], stats.calls_by_thread[thread_index][k] += contexts[EXIT_CONTEXT]->calls[k],
+                contexts[EXIT_CONTEXT]->calls[k] = 0;
     }
     // Free running's count (native code's instructions, devices' accesses), wherever native code
     // added it (the chain's context, the exit context after a kick): into the thread's tally.
@@ -2121,6 +2125,7 @@ u64 engine::run(core &c, u64 budget) {
             if (!mine.window) mine.aperture = nullptr;
             mine.key = key;
             ++stats.contexts;
+            ++stats.switches_by_thread[c.regs.pir & 7];
         }
         // The window as the layer has it now: it can move between its views after the selection.
         if (mine.aperture && m.window) mine.window = m.window(m.opaque);
@@ -2237,6 +2242,7 @@ u64 engine::run(core &c, u64 budget) {
             // (else the next slice starts with it).
             case exit_kind::interp:
                 ++stats.interp_exits;
+                ++stats.exits_by_thread[c.regs.pir & 7];
                 if (exit_census) note_exit(c.regs.pc);
                 if (rs.budget > 0 && !step(c, rs)) return budget - static_cast<u64>(rs.budget);
                 break;
@@ -2738,6 +2744,22 @@ void engine::print_stats() const {
             const op_entry *e = decode(op);
             called[e ? e->name : "(unknown)"] += nb->executions;
         }
+    // The same as they ran (loop rounds included), each call's own count.
+    std::map<std::string, u64> ran;
+    for (const auto &[code, nb] : by_code)
+        for (size_t i = 0; i < nb->calls.size() && i < nb->call_slots.size(); ++i)
+            if (nb->call_slots[i] != ~0u) {
+                const op_entry *e = decode(nb->calls[i]);
+                ran[e ? e->name : "(unknown)"] += jit::call_site_counts[nb->call_slots[i]];
+            }
+    {
+        std::vector<std::pair<std::string, u64>> r(ran.begin(), ran.end());
+        std::sort(r.begin(), r.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+        std::fprintf(stderr, "[ppc-jit census] native code's calls to C as they ran:");
+        for (size_t i = 0; i < r.size() && i < 24 && r[i].second; ++i)
+            std::fprintf(stderr, " %s %llu", r[i].first.c_str(), static_cast<unsigned long long>(r[i].second));
+        std::fprintf(stderr, "\n");
+    }
     std::vector<std::pair<std::string, u64>> calls(called.begin(), called.end());
     std::sort(calls.begin(), calls.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
     // The device accesses native code does itself (io_spec), by its blocks' entries.

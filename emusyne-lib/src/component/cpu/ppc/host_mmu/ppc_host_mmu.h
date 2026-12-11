@@ -48,9 +48,11 @@ bool select_context(u64 key);
 // The calling host thread runs on vCPU record `index` (0-5) from now on: its own current context.
 void bind_thread(unsigned index);
 // The layer's counters now (for a profiler's deltas): faults, read and write maps, contexts evicted,
-// dispatch publishes, dispatch fault maps, code invalidations.
+// dispatch publishes, dispatch fault maps, code invalidations; pages revoked from contexts
+// (invalidate_matching), the RAM write log's protections and the stores it caught.
 struct counter_values {
     u64 faults, read_maps, write_maps, evictions, publishes, dispatch_faults, code_invalidates;
+    u64 revoked_pages{}, log_protections{}, log_stores{};
 };
 counter_values counters();
 u8 *window();

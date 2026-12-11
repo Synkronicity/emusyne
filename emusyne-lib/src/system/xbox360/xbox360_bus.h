@@ -839,13 +839,15 @@ struct core final : jsm_system {
     void profile_end();
     u64 profile_capture_ticks{}, profile_capture_bytes{};
     std::array<u64, 8> profile_tlb_events{};
+    std::array<u64, 48> profile_thread_calls{};
+    std::array<u64, 3> profile_fold_gate{};
     // GPU register writes from guest code: the counter's ticks waiting for the GPU's lock, and inside.
     std::atomic<u64> gpu_write_wait_ticks{}, gpu_write_ticks{};
     u64 profile_write_wait{}, profile_write{}, profile_renderer_wait{};
     std::array<u64, 3> profile_device{};
     // The CI's and JIT's counters and the memory layer's at the window's start, for its deltas.
     std::array<u64, 13> profile_ci{};
-    std::array<u64, 7> profile_layer{};
+    std::array<u64, 10> profile_layer{};
     std::array<u64, 3> profile_renderer{};
     u64 profile_tlb_precise{}, profile_generations{};
     std::array<u64, 3> profile_hook_calls{}, profile_hook_ticks{};

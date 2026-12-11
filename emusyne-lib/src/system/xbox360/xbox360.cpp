@@ -45,6 +45,9 @@ jsm_system *xbox360_new() {
 }
 
 namespace XBOX360 {
+// Real mode's chains asked whether keys fold (machine::fold_keys): folded, not for HRMOR's view, not
+// for a VSID-0 TLB entry (the profile's line).
+std::atomic<u64> fold_gate_counts[3]{};
 
 // The picture: 720p until the GPU sets its own mode.
 // The largest picture the output buffer holds (1080i/1080p's 1920x1080), and the picture before the
@@ -1946,7 +1949,9 @@ void core::setup_ci() {
     if (!test_env("XBOX360_NO_KEY_FOLD"))
         m.fold_keys = [](void *, const PPC::core &c) {
             const u64 view = (c.shared->hrmor >> 40) & 3;
-            return (view == 1 || view == 3) && c.shared->tlb_vsid0 == 0;
+            const bool in_view = view == 1 || view == 3, no_vsid0 = c.shared->tlb_vsid0 == 0;
+            fold_gate_counts[in_view && no_vsid0 ? 0 : !in_view ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
+            return in_view && no_vsid0;
         };
     // Plain RAM only, and a write only where it would not be reported (a read-only real-mode entry
     // is written with a report, which the interpreter's path makes).
@@ -3147,10 +3152,17 @@ void core::profile_begin() {
         profile_ci = {s.blocks_built, s.invalidated_blocks, s.contexts, s.misses, s.interp_exits, s.native_blocks,
                       s.native_queued, s.native_stale, s.native_window_maps, s.interpreted, s.io_specs_forgotten, s.io_specs_blocks, s.cover_pages};
         const auto l = PPC::host_mmu::counters();
-        profile_layer = {l.faults, l.read_maps, l.write_maps, l.evictions, l.publishes, l.dispatch_faults, l.code_invalidates};
+        profile_layer = {l.faults, l.read_maps, l.write_maps, l.evictions, l.publishes, l.dispatch_faults, l.code_invalidates,
+                         l.revoked_pages, l.log_protections, l.log_stores};
         if (xenos_gpu.cp.renderer.times)
             xenos_gpu.cp.renderer.times(xenos_gpu.cp.renderer.context, profile_renderer[0], profile_renderer[1], profile_renderer[2]);
         profile_tlb_precise = precise_tlb_changes;
+        for (u32 k = 0; k < 3; ++k) profile_fold_gate[k] = fold_gate_counts[k].load(std::memory_order_relaxed);
+        for (u32 t = 0; t < 8; ++t) {
+            for (u32 k = 0; k < 4; ++k) profile_thread_calls[t * 6 + k] = ci.stats.calls_by_thread[t][k];
+            profile_thread_calls[t * 6 + 4] = ci.stats.exits_by_thread[t];
+            profile_thread_calls[t * 6 + 5] = ci.stats.switches_by_thread[t];
+        }
         profile_tlb_events = {PPC::tlb_counts.commits.load(), PPC::tlb_counts.commits_of_victims.load(), PPC::tlb_counts.invalidations.load(),
                               PPC::tlb_counts.class_invalidations.load(), PPC::tlb_counts.commits_by_size[0].load(),
                               PPC::tlb_counts.commits_by_size[1].load(), PPC::tlb_counts.commits_by_size[2].load(),
@@ -3236,9 +3248,19 @@ void core::profile_end() {
                          d(0), d(1), d(11), d(10), d(12), d(2), d(3), d(4), d(9), ci.spec_ea_count.load(std::memory_order_relaxed));
             std::fprintf(stderr, "[xbox360 profile] the JIT a second: %.0f compiled, %.0f queued, %.0f stale, %.0f native faults mapping a page\n",
                          d(5), d(6), d(7), d(8));
+            // Each thread's transitions out of native code a second: its calls into C by kind (counted
+            // only with XBOX360_JIT_CENSUS), its exits to the interpreter, its context switches.
+            for (u32 t = 0; t < THREADS; ++t) {
+                const auto r = [&](u32 k, u64 v) { return static_cast<double>(v - profile_thread_calls[t * 6 + k]) / secs; };
+                std::fprintf(stderr, "[xbox360 profile]   thread %u a second: calls into C: device %.0f, time base %.0f, interpreter %.0f, "
+                                     "host call %.0f; exits to the interpreter %.0f; context switches %.0f\n",
+                             t, r(0, s.calls_by_thread[t][0]), r(1, s.calls_by_thread[t][1]), r(2, s.calls_by_thread[t][2]),
+                             r(3, s.calls_by_thread[t][3]), r(4, s.exits_by_thread[t]), r(5, s.switches_by_thread[t]));
+            }
             if (ci.exit_census) ci.print_exit_census();
             const auto l = PPC::host_mmu::counters();
-            const std::array<u64, 7> lnow = {l.faults, l.read_maps, l.write_maps, l.evictions, l.publishes, l.dispatch_faults, l.code_invalidates};
+            const std::array<u64, 10> lnow = {l.faults, l.read_maps, l.write_maps, l.evictions, l.publishes, l.dispatch_faults, l.code_invalidates,
+                                               l.revoked_pages, l.log_protections, l.log_stores};
             const auto e = [&](size_t i) { return static_cast<double>(lnow[i] - profile_layer[i]) / secs; };
             if (xenos_gpu.cp.renderer.times) {
                 u64 busy = 0, jobs = 0, queue_wait = 0;
@@ -3264,14 +3286,19 @@ void core::profile_end() {
                                                     PPC::tlb_counts.commits_by_size[0].load(), PPC::tlb_counts.commits_by_size[1].load(),
                                                     PPC::tlb_counts.commits_by_size[2].load(), PPC::tlb_counts.commits_by_size[3].load()};
                 const auto t = [&](size_t i) { return static_cast<double>(now_tlb[i] - profile_tlb_events[i]) / secs; };
+                std::fprintf(stderr, "[xbox360 profile] real mode's chains a second: %.0f with keys folded, %.0f not (HRMOR outside RAM's "
+                                     "hashed and encrypted views), %.0f not (a TLB entry of VSID 0 held)\n",
+                             (fold_gate_counts[0].load() - profile_fold_gate[0]) / secs, (fold_gate_counts[1].load() - profile_fold_gate[1]) / secs,
+                             (fold_gate_counts[2].load() - profile_fold_gate[2]) / secs);
                 std::fprintf(stderr, "[xbox360 profile] the TLB a second: %.0f commits (4 KB %.0f, 64 KB %.0f, 1 MB %.0f, 16 MB %.0f; of a page its "
                                      "victims still held %.0f), %.0f invalidations (%.0f of a whole class)\n",
                              t(0), t(4), t(5), t(6), t(7), t(1), t(2), t(3));
             }
             print_generation_causes(&profile_generation_causes, secs);
             std::fprintf(stderr, "[xbox360 profile] the memory layer a second: %.0f faults (%.0f read maps, %.0f write maps), %.0f contexts evicted, "
-                                 "%.0f dispatch publishes, %.0f dispatch faults, %.0f code invalidations\n",
-                         e(0), e(1), e(2), e(3), e(4), e(5), e(6));
+                                 "%.0f dispatch publishes, %.0f dispatch faults, %.0f code invalidations; %.0f context pages revoked; "
+                                 "the RAM write log's %.0f protections, %.0f stores caught\n",
+                         e(0), e(1), e(2), e(3), e(4), e(5), e(6), e(7), e(8), e(9));
         }
         const auto &ti = xenos_gpu.cp.texture_counts();
         std::fprintf(stderr, "[xbox360 profile] textures since the start: %llu hashed, %llu kept by the RAM write log, %llu it missed; "

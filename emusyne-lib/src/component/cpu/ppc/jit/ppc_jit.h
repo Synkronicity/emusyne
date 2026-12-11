@@ -4,6 +4,7 @@
 // a handler (clang's preserve_none: x20 the CPU, x21 the cell, x22 the run state), and every exit
 // to another block is the CI's own dispatch through the aperture. Native code covers the block's
 // instructions from its start to the first it has no emitter for, and leaves there.
+#include <atomic>
 #include <cstddef>
 #include <memory>
 #include <utility>
@@ -242,6 +243,8 @@ struct native_block {
     // The instructions it calls C for (a device's access, a VMX op without an inline form), for the
     // census: what keeps native code calling out.
     std::vector<u32> calls;
+    // Each call's counter (the census): the times it ran, in call_site_counts (~0u: none left).
+    std::vector<u32> call_slots;
     // Device accesses it does itself (io_spec), and how many.
     u16 specialized{};
     // Its conditional branches by how they decide (the census): on NZCV, on a CR bit, on a register.
@@ -322,6 +325,12 @@ u32 rounds_offset();
 
 // The census's keys for guest state (native_block::use_r, use_w): GPRs 0-31, VRs 32-159 (the NEON
 // cache's keys 0-127), FPRs 160-191 (its keys 128-159), CR fields 192-199, LR 200, CTR 201, XER 202.
+// The census's count of each of native code's calls into C as it runs (loop rounds included), a
+// slot a call site, handed out as blocks compile; past the last, calls go uncounted.
+constexpr u32 CALL_SITES = 1u << 17;
+extern u64 call_site_counts[CALL_SITES];
+extern std::atomic<u32> call_site_next;
+
 namespace use_key {
 constexpr u32 VR = 32, FPR = 160, CR = 192, LR = 200, CTR = 201, XER = 202, COUNT = 203;
 }
