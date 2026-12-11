@@ -1200,6 +1200,33 @@ static std::vector<std::string> g_launch_args;  // the activity's, for the heads
 // window is not focused (a mouse-button hotkey, or right after launch from another app), so
 // engaging capture brings the window forward first.
 static SDL_Window *g_main_window{};
+// Set when the main window grew for a 1:1 picture: the play window takes the room on a later frame.
+static bool g_main_window_grown{};
+// The Play window's size last frame (it sits under the display window): room 1:1 leaves for it.
+static float g_play_window_h{}, g_play_window_w{};
+// The main window made dx by dy points bigger, within the display's usable area, and kept on the display.
+// False where the display had no room for all of it (what room it had is taken).
+static bool grow_main_window_by(int dx, int dy) {
+    if (!g_main_window || (dx <= 0 && dy <= 0)) return false;
+    int w = 0, h = 0;
+    SDL_GetWindowSize(g_main_window, &w, &h);
+    int want_w = w + std::max(0, dx), want_h = h + std::max(0, dy);
+    SDL_Rect usable{};
+    if (SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(g_main_window), &usable)) {
+        want_w = std::min(want_w, usable.w);
+        want_h = std::min(want_h, usable.h);
+    }
+    if (want_w <= w && want_h <= h) return false;
+    SDL_SetWindowSize(g_main_window, want_w, want_h);
+    int x = 0, y = 0;
+    SDL_GetWindowPosition(g_main_window, &x, &y);
+    if (usable.w > 0 && usable.h > 0) {
+        const int nx = std::max(usable.x, std::min(x, usable.x + usable.w - want_w));
+        const int ny = std::max(usable.y, std::min(y, usable.y + usable.h - want_h));
+        if (nx != x || ny != y) SDL_SetWindowPosition(g_main_window, nx, ny);
+    }
+    return want_w >= w + std::max(0, dx) && want_h >= h + std::max(0, dy);
+}
 // The window's Vulkan context: the settings list its GPUs ("GPU to use").
 static const vk_context *g_vk{};
 static void focus_for_capture() {
@@ -6631,7 +6658,7 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
         // been the PC's on Windows alone, so a Mac's Xbox 360 opened at its last zoom, 1:1 checked). The
         // main window's work area still bounds it.
         const bool locked_1to1 = core_key && settings.get_core_option(core_key, "lock_1to1", 0);
-        if (locked_1to1) zoom = 1.0f;
+        if (locked_1to1) zoom = 1.0f; // the main window grows to hold it, after Begin (where it is known)
         const float fit = std::min((work.x - style.WindowPadding.x * 2.0f) / native.x, (work.y - deco_h) / native.y);
         if (!locked_1to1 && fit > 0.0f) zoom = std::min(zoom, fit);
         ImGui::SetNextWindowSize(
@@ -6670,10 +6697,33 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
 #endif
 
         // 1:1 lock: while enabled, a guest video-mode switch resizes the window to the new
-        // native size instead of scaling the new mode into the old window.
+        // native size instead of scaling the new mode into the old window. The main window grows to hold
+        // the picture at its own size where it is too small (within the display's usable area: the work
+        // area had bounded the window, so a Mac's Xbox 360 opened below 720p, 1:1 checked), once for each
+        // picture size; the window takes the room on a later frame, moved back where it would run past
+        // the main window's edge.
         if (core_key && settings.get_core_option(core_key, "lock_1to1", 0) &&
             native.x > 0.0f && native.y > 0.0f) {
             static float last_native_w = 0.0f, last_native_h = 0.0f;
+            static ImVec2 fitted_for{};
+            const ImVec2 whole(native.x + style.WindowPadding.x * 2.0f, native.y + deco_h);
+            const ImGuiViewport *main_vp = ImGui::GetMainViewport();
+            const ImVec2 lo = main_vp->WorkPos, hi(main_vp->WorkPos.x + main_vp->WorkSize.x, main_vp->WorkPos.y + main_vp->WorkSize.y);
+            if (fitted_for.x != native.x || fitted_for.y != native.y) {
+                fitted_for = native;
+                const float dx = win_pos.x + whole.x - hi.x, dy = win_pos.y + whole.y - hi.y;
+                if (dx > 0.0f || dy > 0.0f) {
+                    grow_main_window_by(dx > 0.0f ? static_cast<int>(std::ceil(dx)) + 2 : 0, dy > 0.0f ? static_cast<int>(std::ceil(dy)) + 2 : 0);
+                    g_main_window_grown = true;
+                }
+            }
+            if (g_main_window_grown && !window_appearing && (win_size.x < whole.x - 0.5f || win_size.y < whole.y - 0.5f) &&
+                whole.x <= hi.x - lo.x && whole.y <= hi.y - lo.y) {
+                ImGui::SetWindowSize(whole);
+                const ImVec2 at(std::max(lo.x, std::min(win_pos.x, hi.x - whole.x)), std::max(lo.y, std::min(win_pos.y, hi.y - whole.y)));
+                if (at.x != win_pos.x || at.y != win_pos.y) ImGui::SetWindowPos(at);
+                g_main_window_grown = false;
+            }
             if ((native.x != last_native_w || native.y != last_native_h) && !window_appearing) {
                 ImGui::SetWindowSize(ImVec2(native.x + style.WindowPadding.x * 2.0f, native.y + deco_h));
                 settings.set_play_window_zoom(fsys->sys->kind, 1.0f);
@@ -19157,12 +19207,35 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         if (!fsys->uses_composite_layout())
             render_emu_window2(fsys, io, nearest_sampler, settings, w1_pos, w1_size);
 
-        {
-            ImVec2 vp = ImGui::GetMainViewport()->Size;
-            ImGui::SetNextWindowPos(ImVec2(vp.x - 270.0f, 30.0f), ImGuiCond_FirstUseEver);
+        // The Play window sits under the display window, following it as it moves and resizes (the
+        // owner's layout, 2026-12-11; it had opened at the main window's top right). Where the main window
+        // is too short for both, it grows once for the Play window (each time the display window's size
+        // changes, so a main window made smaller by hand is not fought); where the display has no room for
+        // that, the Play window sits to the display window's right, else over its bottom edge.
+        if (w1_size.x > 0.0f && w1_size.y > 0.0f) {
+            const ImGuiViewport *main_vp = ImGui::GetMainViewport();
+            const float bottom = main_vp->WorkPos.y + main_vp->WorkSize.y, right_edge = main_vp->WorkPos.x + main_vp->WorkSize.x;
+            static ImVec4 grown_for{}; // the display window's size and the Play window's it last grew for
+            ImVec2 at(w1_pos.x, w1_pos.y + w1_size.y + 4.0f);
+            if (g_play_window_h > 0.0f && at.y + g_play_window_h > bottom) {
+                const ImVec4 sizes(w1_size.x, w1_size.y, g_play_window_w, g_play_window_h);
+                if (grown_for.x != sizes.x || grown_for.y != sizes.y || grown_for.z != sizes.z || grown_for.w != sizes.w) {
+                    grown_for = sizes;
+                    // Taller first; where the display has no room for that, wider for it beside the picture.
+                    if (!grow_main_window_by(0, static_cast<int>(std::ceil(at.y + g_play_window_h - bottom)) + 2)) {
+                        const float dx = w1_pos.x + w1_size.x + 4.0f + g_play_window_w - right_edge;
+                        if (dx > 0.0f) grow_main_window_by(static_cast<int>(std::ceil(dx)) + 24, 0); // room for its text to widen
+                    }
+                }
+                if (w1_pos.x + w1_size.x + 4.0f + g_play_window_w <= right_edge) at = ImVec2(w1_pos.x + w1_size.x + 4.0f, w1_pos.y);
+                else at.y = std::max(main_vp->WorkPos.y, bottom - g_play_window_h);
+            }
+            ImGui::SetNextWindowPos(at, ImGuiCond_Always);
         }
         u64 _pl0 = SDL_GetTicksNS();
         if (ImGui::Begin("Play", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            g_play_window_h = ImGui::GetWindowSize().y;
+            g_play_window_w = ImGui::GetWindowSize().x;
             static int steps[4] = { 100, 1, 1, 1 };
             bool play_pause = false;
             bool step_clocks = false, step_scanlines = false, step_frames = false, step_render = false;
