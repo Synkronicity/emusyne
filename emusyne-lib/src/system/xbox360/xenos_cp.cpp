@@ -1492,14 +1492,17 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     // steps (texture fetches, ALU ops by number with their operands, guards and predicates) and the
     // values of the constants they read, once.
     // XBOX360_VS_LIST=hash: the same for a vertex shader (its constants c0 on, not c256 on).
+    // ",all" after the hash: every draw with it, not the first alone (its draw number given).
     for (u32 which = 0; which < 2; ++which) {
         const char *list_env = test_env(which ? "XBOX360_PS_LIST" : "XBOX360_VS_LIST");
         if (!list_env || !loaded[which] || !loaded[which]->parsed) continue;
         const u64 want = std::strtoull(list_env, nullptr, 16);
         static bool listed_by[2] = {};
         bool &listed = listed_by[which];
-        if (!listed && loaded[which]->hash == want) {
+        const bool every = std::strstr(list_env, ",all") != nullptr;
+        if ((!listed || every) && loaded[which]->hash == want) {
             listed = true;
+            if (every) std::fprintf(stderr, "[xenos ps list] -- draw %llu\n", static_cast<unsigned long long>(draws_done.load(std::memory_order_relaxed)));
             const auto &prog = loaded[which]->program;
             const u64 met = UCODE::guards_met(prog, std::span<const u32, UCODE::BOOL_COUNT>(file.data() + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
             std::fprintf(stderr, "[xenos ps list] %s %016llx: %zu steps, guards met %08x\n", which ? "ps" : "vs", static_cast<unsigned long long>(want), prog.steps.size(), met);
@@ -1516,6 +1519,15 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                 char head[64];
                 std::snprintf(head, sizeof head, "  %3zu%s%s%s", i, st.guard >= 0 ? ((met >> st.guard) & 1 ? " [g+]" : " [g-]") : "",
                               st.predicated ? (st.condition ? " (p)" : " (!p)") : "", st.saved ? " (saved)" : "");
+                if (st.what == UCODE::step::kind::vertex_fetch) {
+                    const auto &v = st.vfetch;
+                    const u32 *k = file.data() + render_command::FETCH_BASE + 2 * v.slot;
+                    std::fprintf(stderr, "[xenos ps list] %s vfetch r%u.%c%c%c%c <- slot %u (r%u.%c) offset %u stride %u format %u%s%s exp %d; constant %08x %08x\n",
+                                 head, v.dst_reg, "xyzw01?_"[v.dst_swizzle[0] & 7], "xyzw01?_"[v.dst_swizzle[1] & 7], "xyzw01?_"[v.dst_swizzle[2] & 7],
+                                 "xyzw01?_"[v.dst_swizzle[3] & 7], v.slot, v.src_reg, "xyzw"[v.src_component & 3], v.offset, v.stride, v.format,
+                                 v.is_signed ? " signed" : "", v.integer ? " integer" : "", v.exp_adjust, k[0], k[1]);
+                    continue;
+                }
                 if (st.what == UCODE::step::kind::texture_fetch) {
                     std::fprintf(stderr, "[xenos ps list] %s tfetch r%u <- slot %u (r%u.%c%c%c) dim %u\n", head, st.tfetch.dst_reg, st.tfetch.slot,
                                  st.tfetch.src_reg, "xyzw"[st.tfetch.src_swizzle[0] & 3], "xyzw"[st.tfetch.src_swizzle[1] & 3],
@@ -1600,15 +1612,16 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                     x0 = std::min(x0, sx), x1 = std::max(x1, sx), y0 = std::min(y0, sy), y1 = std::max(y1, sy);
                 }
                 std::fprintf(stderr, "[xenos probe all] frame %llu draw %llu vs %016llx ps %016llx prim %u indices %u vte %08x colormask %08x depthcontrol %08x "
-                             "surface %08x color0 %08x blend0 %08x mode %08x program %08x: %s %zu sampled, "
-                             "%u inside, %u behind, %u not finite, %zu distinct; screen x %g..%g y %g..%g\n",
+                             "surface %08x color0 %08x depth %08x blend0 %08x mode %08x program %08x: %s %zu sampled, "
+                             "%u inside, %u behind, %u not finite, %zu distinct; screen x %g..%g y %g..%g%s\n",
                              static_cast<unsigned long long>(frame_now),
                              static_cast<unsigned long long>(draws_done.load(std::memory_order_relaxed)), static_cast<unsigned long long>(loaded[0]->hash),
                              static_cast<unsigned long long>(loaded[1] ? loaded[1]->hash : 0),
                              initiator & 0x3f, initiator >> 16, file[CTX::PA_CL_VTE_CNTL], file[CTX::RB_COLOR_MASK], file[CTX::RB_DEPTHCONTROL],
-                             file[CTX::RB_SURFACE_INFO], file[CTX::color_info(0)], file[CTX::RB_BLENDCONTROL0], file[CTX::RB_MODECONTROL],
+                             file[CTX::RB_SURFACE_INFO], file[CTX::color_info(0)], file[CTX::RB_DEPTH_INFO], file[CTX::RB_BLENDCONTROL0], file[CTX::RB_MODECONTROL],
                              file[CTX::SQ_PROGRAM_CNTL],
-                             ok ? "ran," : failed, positions.size(), inside, behind, odd, seen.size(), x0, x1, y0, y1);
+                             ok ? "ran," : failed, positions.size(), inside, behind, odd, seen.size(), x0, x1, y0, y1,
+                             loaded[1] && loaded[1]->parsed && loaded[1]->program.exports_depth ? "; the pixel shader exports depth" : "");
                 // The pixel shader's textures: each fetch constant once (Xenia's field notes:
                 // dword 0 signs 2-9, clamps 10-18; 1 format 0-5, address 12-31; 2 size; 3 exp_adjust
                 // 13-18, filters mag 19-20, min 21-22, mip 23-24, aniso 25-27; 4 mip levels 2-9,
