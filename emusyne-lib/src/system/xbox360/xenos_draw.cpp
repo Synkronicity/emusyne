@@ -1342,8 +1342,9 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
     if (source != SOURCE_AUTO_INDEX && source != SOURCE_DMA) return fail(why, why_size, "a draw's indices from the packet", initiator);
     if (mode == MODE_COLOR_DEPTH || mode == MODE_DEPTH) {
         // Depth only (a Z pass): no colour target written whatever RB_COLOR_MASK says (Xenia's
-        // GetNormalizedColorMask gives none outside colour-and-depth); the pixel shader still runs
-        // for its kills.
+        // GetNormalizedColorMask gives none outside colour-and-depth); the pixel shader runs only
+        // for a depth it exports, its kills not discarding (the renderer's recipe_of: Mass Effect's
+        // occlusion query boxes end in Direct3D's alpha test, which would kill them all).
         // Nor is its colour alpha-tested (RB_COLORCONTROL's bit 3 cleared in the command): Ridge
         // Racer 6 clears its scene's depth with a depth-only rectangle whose alpha test (greater)
         // its colour, -0.0 words, would fail everywhere (inferred: its scene draws test against

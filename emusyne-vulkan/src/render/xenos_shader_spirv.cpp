@@ -149,7 +149,7 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
            outputs_found && parameters == (pixel ? 0u : 1u);
 }
 
-std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u32 interpolators, u32 param_gen) const {
+std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u32 interpolators, u32 param_gen, bool kills) const {
     if (exporter)
         for (const auto &st : program.steps)
             if (st.what == UCODE::step::kind::loop_start || st.what == UCODE::step::kind::texture_fetch) return {};
@@ -515,6 +515,7 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                 // A kill's gate: 1 where the instruction runs (its predicate's condition met), else 0;
                 // the helper discards only through it (a predicated call still runs, its result kept or not).
                 const auto gate = [&] {
+                    if (!kills) return zero; // never discards: the instruction's result kept alone
                     const u32 one = call(splat, {one_float});
                     u32 g = saved_picks(one, zero, false);
                     g = st.predicated ? call(pick, {g, zero, p_before, want}) : g;

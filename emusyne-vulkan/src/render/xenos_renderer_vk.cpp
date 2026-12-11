@@ -1851,11 +1851,11 @@ VkFramebuffer xenos_renderer::framebuffer_for(const colors &color, const target 
     return framebuffers[key] = f;
 }
 
-VkShaderModule xenos_renderer::shader_module(const X::shader &s, u32 interpolators, u32 param_gen, bool depth_export, std::string &error) {
-    const u64 key = mix(s.hash, interpolators | param_gen << 8 | u32{depth_export} << 16);
+VkShaderModule xenos_renderer::shader_module(const X::shader &s, u32 interpolators, u32 param_gen, u32 depth_export, std::string &error) {
+    const u64 key = mix(s.hash, interpolators | param_gen << 8 | depth_export << 16);
     if (const auto found = modules.find(key); found != modules.end()) return found->second;
-    const auto &generator = !s.pixel ? *vertex_generator : s.program.exports_depth && depth_export ? *depth_pixel_generator : *pixel_generator;
-    const std::vector<u32> code = generator.module(s.program, interpolators, param_gen);
+    const auto &generator = !s.pixel ? *vertex_generator : s.program.exports_depth && (depth_export & 1) ? *depth_pixel_generator : *pixel_generator;
+    const std::vector<u32> code = generator.module(s.program, interpolators, param_gen, !(depth_export & 2));
     VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     mi.codeSize = code.size() * 4;
     mi.pCode = code.data();
@@ -1919,6 +1919,12 @@ xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32
     // (inferred: its modes 2, 4 and 6 come with shaders that export no depth, 3 with one that does).
     const u32 export_mode = (c.reg(CTX::SQ_PROGRAM_CNTL) >> 27) & 0xf;
     r.depth_export = c.ps->program.exports_depth && (export_mode & 1) ? 1u : 0u;
+    // A depth-only draw (RB_MODECONTROL 5) whose pixel shader writes no depth: its kills do not
+    // discard (Xenia's notes: no pixel shader runs in that mode unless it writes depth). Mass
+    // Effect's occlusion query boxes are drawn so, their pixel shader ending in Direct3D's alpha
+    // test (alpha 0 against 0.5): run for its kills, every box counted none and what it stood for
+    // went undrawn (the Normandy's cockpit, its crew).
+    if ((c.reg(CTX::RB_MODECONTROL) & 7) == 5 && !r.depth_export) r.depth_export = 2;
     if (c.ps->program.exports_depth && !(export_mode & 1))
         report_unmodelled("xenos renderer", "a pixel shader's depth export off (SQ_PROGRAM_CNTL PS_EXPORT_MODE bit 0 clear): the rasterised depth, by mode", export_mode);
     if ((export_mode & 1) && !c.ps->program.exports_depth)
@@ -1965,7 +1971,7 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
     // Built here, the draw waiting: a stall the pack spares the next run.
     const auto start = std::chrono::steady_clock::now();
     const VkShaderModule vs = shader_module(*c.vs, 0, xenos_shader_generator::NO_PARAM_GEN, false, error),
-                         ps = vs ? shader_module(*c.ps, interpolators, param_gen, r.depth_export != 0, error) : VK_NULL_HANDLE;
+                         ps = vs ? shader_module(*c.ps, interpolators, param_gen, r.depth_export, error) : VK_NULL_HANDLE;
     if (!ps) return VK_NULL_HANDLE;
     formats color{};
     for (u32 i = 0; i < 4; ++i) color[i] = static_cast<VkFormat>(r.color[i]);
@@ -2044,6 +2050,10 @@ VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkS
     // pass and depth-fail operations 11-13, 14-16, 17-19 (Xenos's numbering is Vulkan's for both).
     VkPipelineDepthStencilStateCreateInfo depth_stencil{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     depth_stencil.depthTestEnable = (depth & 2) != 0;
+    // XBOX360_DEBUG_UNTESTED_EMPTY=1 (a bisecting aid): draws that write neither colour nor depth (an
+    // occlusion query's box) drawn with no depth test, whether a query counts none for its test.
+    static const bool untested_empty = std::getenv("XBOX360_DEBUG_UNTESTED_EMPTY") != nullptr;
+    if (untested_empty && !(depth & 4) && !(mask & 0xffff)) depth_stencil.depthTestEnable = VK_FALSE;
     depth_stencil.depthWriteEnable = (depth & 2) && (depth & 4);
     depth_stencil.depthCompareOp = static_cast<VkCompareOp>((depth >> 4) & 7);
     depth_stencil.stencilTestEnable = (depth & 1) != 0;
@@ -3379,9 +3389,15 @@ void xenos_renderer::settle_samples(in_flight &slot) {
         vmaInvalidateAllocation(vk->allocator, slot.zpd_results.allocation, 0, VK_WHOLE_SIZE);
         gpu_counts = static_cast<const u64 *>(slot.zpd_results.mapped) + std::max<u32>(slot.zpd_queries, 1);
     }
+    // XBOX360_ZPD_EACH=n (a debugging aid): the first n counted draws' own samples (CPU path).
+    static long each = std::getenv("XBOX360_ZPD_EACH") ? std::atol(std::getenv("XBOX360_ZPD_EACH")) : 0;
     for (const auto &s : slot.zpd) {
         if (!s.write) {
             zpass_count += samples[s.query];
+            if (each > 0) {
+                --each;
+                std::fprintf(stderr, "[xenos zpd each] query %u: %llu samples\n", s.query, static_cast<unsigned long long>(samples[s.query]));
+            }
             continue;
         }
         zpass_count += s.extra;
@@ -5429,6 +5445,13 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             }
         } counting{cb, slot.samples, next_query, false};
         if (c.count && slot.samples) {
+            static long each_draw = std::getenv("XBOX360_ZPD_EACH") ? std::atol(std::getenv("XBOX360_ZPD_EACH")) : 0;
+            if (each_draw > 0) {
+                --each_draw;
+                std::fprintf(stderr, "[xenos zpd each] draw for query %u: prim %u count %u, scissor %d,%d %ux%u, pass %ux%u msaa %u, depth %08x\n", next_query,
+                             c.initiator & 0x3f, c.initiator >> 16, scissor.offset.x, scissor.offset.y, scissor.extent.width, scissor.extent.height,
+                             extent.width, extent.height, zt ? zt->msaa : 9, c.reg(CTX::RB_DEPTHCONTROL));
+            }
             if (next_query < slot.samples_capacity) {
                 vkCmdBeginQuery(cb, slot.samples, next_query, vk->occlusion_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
                 slot.zpd.push_back({false, next_query, 0, 0, 0});

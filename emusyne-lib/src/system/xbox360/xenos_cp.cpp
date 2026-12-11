@@ -1612,14 +1612,14 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                     x0 = std::min(x0, sx), x1 = std::max(x1, sx), y0 = std::min(y0, sy), y1 = std::max(y1, sy);
                 }
                 std::fprintf(stderr, "[xenos probe all] frame %llu draw %llu vs %016llx ps %016llx prim %u indices %u vte %08x colormask %08x depthcontrol %08x "
-                             "surface %08x color0 %08x depth %08x blend0 %08x mode %08x program %08x: %s %zu sampled, "
+                             "surface %08x color0 %08x depth %08x blend0 %08x mode %08x program %08x su %08x: %s %zu sampled, "
                              "%u inside, %u behind, %u not finite, %zu distinct; screen x %g..%g y %g..%g%s\n",
                              static_cast<unsigned long long>(frame_now),
                              static_cast<unsigned long long>(draws_done.load(std::memory_order_relaxed)), static_cast<unsigned long long>(loaded[0]->hash),
                              static_cast<unsigned long long>(loaded[1] ? loaded[1]->hash : 0),
                              initiator & 0x3f, initiator >> 16, file[CTX::PA_CL_VTE_CNTL], file[CTX::RB_COLOR_MASK], file[CTX::RB_DEPTHCONTROL],
                              file[CTX::RB_SURFACE_INFO], file[CTX::color_info(0)], file[CTX::RB_DEPTH_INFO], file[CTX::RB_BLENDCONTROL0], file[CTX::RB_MODECONTROL],
-                             file[CTX::SQ_PROGRAM_CNTL],
+                             file[CTX::SQ_PROGRAM_CNTL], file[CTX::PA_SU_SC_MODE_CNTL],
                              ok ? "ran," : failed, positions.size(), inside, behind, odd, seen.size(), x0, x1, y0, y1,
                              loaded[1] && loaded[1]->parsed && loaded[1]->program.exports_depth ? "; the pixel shader exports depth" : "");
                 // The pixel shader's textures: each fetch constant once (Xenia's field notes:

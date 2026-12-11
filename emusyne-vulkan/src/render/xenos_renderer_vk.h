@@ -153,9 +153,9 @@ private:
     VkFramebuffer framebuffer_for(const colors &color, const target &depth, VkExtent2D &extent, std::string &error);
     // A shader's module: interpolators and the generated parameters' register (a pixel shader's), and
     // whether its depth export is on (recipe::depth_export).
-    VkShaderModule shader_module(const XBOX360::XENOS::shader &s, u32 interpolators, u32 param_gen, bool depth_export, std::string &error);
-    static u64 module_key(u64 shader_hash, u32 interpolators, u32 param_gen, bool depth_export) {
-        return (shader_hash ^ (interpolators | param_gen << 8 | u32{depth_export} << 16)) * 0x100000001b3ull;
+    VkShaderModule shader_module(const XBOX360::XENOS::shader &s, u32 interpolators, u32 param_gen, u32 depth_export, std::string &error);
+    static u64 module_key(u64 shader_hash, u32 interpolators, u32 param_gen, u32 depth_export) {
+        return (shader_hash ^ (interpolators | param_gen << 8 | depth_export << 16)) * 0x100000001b3ull;
     }
     // What makes a draw's pipeline, on any device: its shaders by their hashes (load_shader's), the
     // pixel shader's module's parameters, and the state the pipeline bakes in. A shader pack keeps
@@ -166,7 +166,9 @@ private:
         u32 prim{}, mode{}, mask{}, depth{}, msaa{}, restart{}, wire{};
         // The pixel shader writes the depth it exports: it has a depth export and the draw's
         // SQ_PROGRAM_CNTL PS_EXPORT_MODE (bits 27-30) has bit 0 set (recipe_of). 0 in packs made before
-        // 2026-12-09 (the field was unused): their depth-exporting draws are made again.
+        // 2026-12-09 (the field was unused): their depth-exporting draws are made again. Bit 1: a
+        // depth-only draw (RB_MODECONTROL 5) without that export, its pixel shader's kills not
+        // discarding (recipe_of).
         u32 depth_export{};
         std::array<u32, 4> blend{}, color{}; // RB_BLENDCONTROL0-3; each colour attachment's VkFormat
         [[nodiscard]] u64 key() const;
