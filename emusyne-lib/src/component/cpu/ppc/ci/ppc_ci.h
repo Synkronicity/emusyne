@@ -174,6 +174,8 @@ struct counters {
     // The same by thread (PIR), with each thread's exits to the interpreter and context switches.
     u64 calls_by_thread[8][4]{}, exits_by_thread[8]{}, switches_by_thread[8]{};
     u64 context_entries[4]{};
+    // Chains entered with FPSCR[RN] other than nearest (the host's FPCR set to it).
+    u64 rn_entries{};
     // Guard exits by what made the context off: MSR[FP] clear, FPSCR[RN] not nearest, FPSCR[NI],
     // MSR[VEC] clear, VSCR[NJ] clear.
     u64 guard_why[5]{};

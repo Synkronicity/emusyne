@@ -131,6 +131,9 @@ struct site {
         u8 key{}, a{}, b{};
         bool is_signed{};
         u64 ka{}, kb{};
+        // The direct tier's lazy CR: instead of a and b, host register a holds the compare's NZCV
+        // (as mrs NZCV leaves it: N Z C V in bits 31-28), signed or not.
+        bool nzcv{};
     };
     std::vector<compare> compares;
     // The FPRs and VRs dirty in NEON registers there (the direct tier's cache, v16-v27): each one's

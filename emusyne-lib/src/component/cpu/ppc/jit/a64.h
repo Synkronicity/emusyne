@@ -369,6 +369,7 @@ struct buffer {
     void frintz_4s(u32 vd, u32 vn) { put(0x4EA19800u | vn << 5 | vd); }
     // mrs xt, fpcr; msr fpcr, xt.
     void mrs_fpcr(u32 xt) { put(0xD53B4400u | xt); }
+    void mrs_nzcv(u32 xt) { put(0xD53B4200u | xt); }
     void msr_fpcr(u32 xt) { put(0xD51B4400u | xt); }
     // umov xd, vn.d[1].
     void umov_d1(u32 xd, u32 vn) { put(0x4E183C00u | vn << 5 | xd); }

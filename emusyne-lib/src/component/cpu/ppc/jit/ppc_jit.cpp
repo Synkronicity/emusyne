@@ -67,6 +67,58 @@ constexpr u32 T0 = 9, T1 = 10, T2 = 11, T3 = 12, T4 = 13, D0 = 16, D1 = 17;
 // it (a link enters past that load, with it live), a charge is a subs on it, and every way out
 // (an exit, the dispatch, a helper call, a fault, a guard's) stores it back.
 constexpr u32 BUD = 15;
+// Lazy CR: a compare's field held as the host's NZCV here (mrs) until something needs its byte.
+constexpr u32 CRSNAP = 14;
+// XBOX360_JIT_LAZY_CR=0: each compare builds its CR byte at once, as before 2026-12-12.
+bool lazy_cr() {
+    static const bool on = [] {
+        const char *v = std::getenv("XBOX360_JIT_LAZY_CR");
+        return !v || *v != '0';
+    }();
+    return on;
+}
+// The CR nibble (LT GT EQ in bits 3-1) for each NZCV (N 8, Z 4, C 2, V 1), four bits each: a
+// signed compare's, an unsigned one's.
+constexpr u64 cr_nibbles(bool is_signed) {
+    u64 t = 0;
+    for (u32 f = 0; f < 16; ++f) {
+        const bool n = f & 8, z = f & 4, c = f & 2, v = f & 1;
+        const bool lt = is_signed ? n != v : !c, gt = is_signed ? !z && n == v : c && !z;
+        t |= static_cast<u64>((lt ? 8 : 0) | (gt ? 4 : 0) | (z ? 2 : 0)) << (4 * f);
+    }
+    return t;
+}
+// Instructions a pending CR field (compiler::cr_pending) stays pending over: emitted inline, with
+// no call into C, no read or write of the CR's bytes in memory (a bc's read: cr_ready; a record
+// form's write: cr_from_flags), and XER[SO] unchanged (no OE form). Anything else builds it first.
+bool keeps_cr(op_id id, u32 op) {
+    switch (id) {
+        case op_id::add: case op_id::addc: case op_id::adde: case op_id::addze: case op_id::addme: case op_id::subf:
+        case op_id::subfc: case op_id::subfe: case op_id::subfze: case op_id::subfme: case op_id::neg: case op_id::mullw:
+        case op_id::mulld: case op_id::divw: case op_id::divwu: case op_id::divd: case op_id::divdu:
+            return !((op >> 10) & 1); // OE: XER[SO]
+        case op_id::addi: case op_id::addis: case op_id::addic: case op_id::addic_rc: case op_id::subfic: case op_id::mulli:
+        case op_id::mulhw: case op_id::mulhwu: case op_id::mulhd: case op_id::mulhdu:
+        case op_id::and_: case op_id::andc: case op_id::andi_rc: case op_id::andis_rc: case op_id::or_: case op_id::orc:
+        case op_id::ori: case op_id::oris: case op_id::xor_: case op_id::xori: case op_id::xoris: case op_id::nand:
+        case op_id::nor: case op_id::eqv: case op_id::extsb: case op_id::extsh: case op_id::extsw: case op_id::cntlzw:
+        case op_id::cntlzd: case op_id::rlwinm: case op_id::rlwimi: case op_id::rlwnm: case op_id::rldicl: case op_id::rldicr:
+        case op_id::rldic: case op_id::rldimi: case op_id::rldcl: case op_id::rldcr: case op_id::slw: case op_id::srw:
+        case op_id::sraw: case op_id::srawi: case op_id::sld: case op_id::srd: case op_id::srad: case op_id::sradi:
+        case op_id::lbz: case op_id::lbzu: case op_id::lbzx: case op_id::lbzux: case op_id::lhz: case op_id::lhzu:
+        case op_id::lhzx: case op_id::lhzux: case op_id::lha: case op_id::lhau: case op_id::lhax: case op_id::lhaux:
+        case op_id::lwz: case op_id::lwzu: case op_id::lwzx: case op_id::lwzux: case op_id::lwa: case op_id::lwax:
+        case op_id::lwaux: case op_id::ld: case op_id::ldu: case op_id::ldx: case op_id::ldux: case op_id::lhbrx:
+        case op_id::lwbrx: case op_id::ldbrx: case op_id::stb: case op_id::stbu: case op_id::stbx: case op_id::stbux:
+        case op_id::sth: case op_id::sthu: case op_id::sthx: case op_id::sthux: case op_id::stw: case op_id::stwu:
+        case op_id::stwx: case op_id::stwux: case op_id::std: case op_id::stdu: case op_id::stdx: case op_id::stdux:
+        case op_id::sthbrx: case op_id::stwbrx: case op_id::stdbrx: case op_id::cmp: case op_id::cmpi: case op_id::cmpl:
+        case op_id::cmpli: case op_id::b: case op_id::bc: case op_id::bclr: case op_id::bcctr:
+            return true;
+        default:
+            return false;
+    }
+}
 // The guest GPRs' host registers, in order of assignment.
 constexpr u32 POOL[] = {19, 24, 25, 26, 27, 28, 0, 1, 2, 3, 4, 5, 6, 7, 8};
 constexpr u32 POOL_SIZE = sizeof POOL / sizeof POOL[0];
@@ -295,6 +347,7 @@ struct compiler {
         return h;
     }
     void write_back() {
+        cr_store();
         for (u32 r = 0; r < 32; ++r)
             if (dirty >> r & 1) a.str_off(host[r], CPU, L.gpr + 8 * r, 8);
         vflush();
@@ -341,6 +394,7 @@ struct compiler {
 
     // A CR field from the flags of the last compare: LT GT EQ from (lt, gt), EQ, then SO from XER.
     void cr_from_flags(u32 field, cond lt, cond gt) {
+        if (cr_pending == static_cast<i32>(field)) cr_pending = -1; // this byte supersedes it
         use(USE_CR + field, true);
         use(USE_XER, false);
         a.cset(T0, lt);
@@ -367,6 +421,35 @@ struct compiler {
     i32 flags_field{-1}, pending_flags{-1};
     cond flags_lt{LT}, flags_gt{GT};
     u32 flags_pos{};
+    // Lazy CR (2026-12-12): the field a compare set, held as its NZCV in CRSNAP rather than as the
+    // CR byte (ten instructions a compare, most never read: the next compare writes the field
+    // first), signed or not; -1 none. Its byte is built where something needs it: on every way out
+    // (write_back, back_edge: there only, the state left as it is), before any instruction keeps_cr
+    // does not list, before a bc reads its byte (cr_ready), and at a fault from the site's map.
+    i32 cr_pending{-1};
+    bool cr_pending_signed{};
+    // The pending field's byte to the register file (x16, x17 scratch: the dispatch's; no flags,
+    // CRSNAP kept). The state as it was: for code on one way out, or before cr_sync drops it.
+    void cr_store() {
+        if (cr_pending < 0) return;
+        a.lsr_imm(D0, CRSNAP, 26, false); // the NZCV nibble times 4
+        a.mov_imm(D1, cr_nibbles(cr_pending_signed));
+        a.lsrv(D1, D1, D0);
+        a.and_imm(D1, D1, 0xe, false);
+        a.ldr_off(D0, CPU, L.xer, 4);
+        a.orr(D1, D1, D0, false, 1, 31); // | XER[SO]
+        a.str_off(D1, CPU, L.crf + static_cast<u32>(cr_pending), 1);
+        d1_vbase = false;
+    }
+    // ... and no longer pending (on the one way on).
+    void cr_sync() {
+        cr_store();
+        cr_pending = -1;
+    }
+    // Before code reads field f's byte.
+    void cr_ready(u32 f) {
+        if (cr_pending == static_cast<i32>(f)) cr_sync();
+    }
     // Rc=1: CR0 from the result, in the mode's width.
     void record(u32 v) {
         a.cmp_imm(v, 0, sf);
@@ -481,6 +564,18 @@ struct compiler {
         site s{a.pos() * 4, static_cast<u16>(instruction), static_cast<u16>(seg), dirty, {}};
         std::memset(s.host, site::NONE, sizeof s.host);
         std::memcpy(s.host, host, sizeof host); // the GPRs' (this tier holds CR, LR, CTR and XER in memory)
+        if (cr_pending >= 0) {
+            // A lazy CR field: its byte from the fault context's CRSNAP (jit::site_cr).
+            const u32 key = site::KEY_CR + static_cast<u32>(cr_pending);
+            s.dirty |= 1ull << key;
+            s.host[key] = site::COMPARE;
+            site::compare k{};
+            k.key = static_cast<u8>(key);
+            k.a = static_cast<u8>(CRSNAP);
+            k.is_signed = cr_pending_signed;
+            k.nzcv = true;
+            s.compares.push_back(k);
+        }
         if (any_vdirty())
             for (u32 k = 0; k < VKEYS && s.vcount < VCOUNT; ++k)
                 if (vdirty(k) && vr_host[k] != 0xff) {
@@ -502,6 +597,8 @@ struct compiler {
     // A branch back to the trace's start: the registers to memory, the guard, the first segment's
     // charge (leaving at its start where the budget is spent), and on at the trace's entry.
     void back_edge() {
+        // A pending CR field's byte first (the loop's head is compiled with none pending).
+        cr_store();
         // Round in the head's state (its registers where it holds them, none dirty it does not
         // hold dirty): no stores or loads.
         bool keep = loop_keep && !(dirty & ~head_dirty);
@@ -566,6 +663,7 @@ struct compiler {
         const op_entry *e = PPC::decode(op);
         static const bool no_call = std::getenv("XBOX360_JIT_NO_IO_CALL") != nullptr;
         if (no_call || !L.io_access || !e || !access_of(e->id, k)) return result::end_before;
+        cr_sync(); // the device's call clobbers CRSNAP
         const u32 rd = f_rd(op), ra = f_ra(op);
         // Every guest register to memory; those in caller-saved host registers let go, and those the
         // helper writes there (rD of a load, an update form's rA) too.
@@ -931,6 +1029,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     const std::string_view name = e->name;
     const op_id id = e->id;
     if (skipped(name)) return result::end_before;
+    if (cr_pending >= 0 && !keeps_cr(id, op)) cr_sync();
     // Nothing is stored before an access: a fault's handler writes the dirty FPRs and VRs back
     // from the NEON registers the abort vector saved, by the site's map (note_site: vkey/vhost).
     const bool rc = f_rc(op);
@@ -1552,6 +1651,10 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         const bool l = (op >> 21) & 1;
         const bool imm = id == op_id::cmpi || id == op_id::cmpli, logical = id == op_id::cmpl || id == op_id::cmpli;
         if (imm ? !room({ra}) : !room({ra, rb})) return result::end_before;
+        // One snapshot register: another field pending has its byte built first (before this
+        // compare's flags).
+        const u32 bf = f_crf(op);
+        if (lazy_cr() && cr_pending >= 0 && cr_pending != static_cast<i32>(bf)) cr_sync();
         const u32 x = R(ra);
         if (imm) {
             const i64 v = logical ? static_cast<i64>(f_uimm(op)) : f_simm(op);
@@ -1564,7 +1667,17 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         } else {
             a.cmp(x, R(rb), l);
         }
-        cr_from_flags(f_crf(op), logical ? LO : LT, logical ? HI : GT);
+        if (!lazy_cr()) {
+            cr_from_flags(bf, logical ? LO : LT, logical ? HI : GT);
+            return result::done;
+        }
+        // Lazy: the flags kept in CRSNAP (an earlier pending value of this field is dead: this one
+        // overwrites it), and in NZCV for a bc right after (as cr_from_flags leaves them).
+        use(USE_CR + bf, true);
+        a.mrs_nzcv(CRSNAP);
+        cr_pending = static_cast<i32>(bf);
+        cr_pending_signed = !logical;
+        flags_field = static_cast<i32>(bf), flags_lt = logical ? LO : LT, flags_gt = logical ? HI : GT, flags_pos = a.pos();
         return result::done;
     }
     const u32 spr = ((op >> 16) & 31) | (((op >> 11) & 31) << 5);
@@ -1816,6 +1929,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         if (kind == 0 && fused) on_flags = true, ++flag_branches;
         else if (kind == 0 && !cond_always && !use_ctr) {
             on_bit = true, ++bit_branches;
+            cr_ready(bi >> 2);
             a.ldr_off(T2, CPU, L.crf + (bi >> 2), 1);
         } else if (!cond_always || use_ctr) ++reg_branches;
         // Where the branch goes when `taken` is as asked.
@@ -1838,6 +1952,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
             // The compare's flags, still in NZCV (cr_from_flags): one cset, no CR byte read.
             a.cset(T0, fcond);
         } else if (!cond_always) {
+            cr_ready(bi >> 2);
             a.ldr_off(T1, CPU, L.crf + (bi >> 2), 1);
             a.lsr_imm(T1, T1, 3 - (bi & 3), false);
             a.and_imm(T1, T1, 1, false);
@@ -3394,6 +3509,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
 
 compiler::result compiler::call_interpreter(u32 op, const op_entry *e) {
     {
+        cr_sync(); // the call clobbers CRSNAP
         write_back();
         dirty = 0;
         vr_dirty[0] = vr_dirty[1] = vr_dirty[2] = 0;
@@ -3624,6 +3740,12 @@ u8 site_cr(const site &s, u32 field, const u64 *gprs, u32 xer) {
     if (s.host[key] != site::COMPARE) return static_cast<u8>(site_value(s, key, gprs) & 0xf); // the tier's own byte
     for (const site::compare &c : s.compares) {
         if (c.key != key) continue;
+        if (c.nzcv) {
+            const u64 f = gprs[c.a] >> 28;
+            const bool n = f & 8, z = f & 4, carry = f & 2, v = f & 1;
+            const bool lt = c.is_signed ? n != v : !carry, gt = c.is_signed ? !z && n == v : carry && !z;
+            return static_cast<u8>((lt ? 8 : 0) | (gt ? 4 : 0) | (z ? 2 : 0) | so);
+        }
         const u64 a = site_place(s, key, c.a, c.ka, gprs), b = site_place(s, key, c.b, c.kb, gprs);
         const bool lt = c.is_signed ? static_cast<i64>(a) < static_cast<i64>(b) : a < b;
         const bool gt = c.is_signed ? static_cast<i64>(a) > static_cast<i64>(b) : a > b;
