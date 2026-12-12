@@ -391,6 +391,11 @@ void core::reset() {
         std::fprintf(stderr, "[xbox360] XBOX360_STATE_HASH: the fixed clock (state hashes compare only on it)\n");
         real_time = false;
     }
+    {
+        const char *y = test_env("XBOX360_YIELD_US");
+        yield_ticks = y && real_time ? host_clock.counter_hz * std::strtoull(y, nullptr, 10) / 1'000'000 : 0;
+        yield_last = yield_sleeps = yield_sleep_ticks = {};
+    }
     rt_waits = rt_wait_ticks = 0;
     rt_stats_every = test_env("XBOX360_RT_STATS") ? std::strtoull(test_env("XBOX360_RT_STATS"), nullptr, 0) : 0;
     rt_stats_counter = rt_stats_machine = rt_stats_wait = 0;
@@ -2948,6 +2953,9 @@ void core::apply_guest_patches() {
         const guest_patch &p = list[n];
         if (host_calls_off && std::any_of(p.write.begin(), p.write.end(), [](const auto &w) { return (w.second >> 26) == (PPC::HOST_CALL >> 26); }))
             continue;
+        // The yield sleep only where it can act: real time, XBOX360_YIELD_US set.
+        if (!yield_ticks && std::any_of(p.write.begin(), p.write.end(), [](const auto &w) { return w.second == native_call_word(native_call::delay_yield); }))
+            continue;
         bool holds = true;
         for (const auto &[at, value] : p.expect) holds = holds && word(at) == value;
         if (!holds) continue;
@@ -3013,6 +3021,31 @@ struct loaded_bytes final : sha_bytes {
 // r12 runs and the guest's own code goes on.
 bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
     const auto call = static_cast<native_call>(n);
+    if (call == native_call::delay_yield) {
+        // KeDelayExecutionThread(mode, alertable, interval at r5): a zero interval (Sleep(0)) this thread
+        // made within a millisecond of its last waits first, an interrupt (its bell) ending the wait.
+        if (yield_ticks && free_running.load(std::memory_order_relaxed) && &cpu() == &c && c.regs.pir < THREADS) {
+            const translation t = translate(c.regs.gpr[5], access::read);
+            if (t.what == translation::kind::ram && !(t.physical & 7) && t.physical + 8 <= RAM_SIZE) {
+                u64 interval;
+                std::memcpy(&interval, ram + t.physical, 8);
+                if (!interval) {
+                    const u32 th = c.regs.pir;
+                    const u64 now = host_clock.counter();
+                    const bool looping = yield_last[th] && now - yield_last[th] < host_clock.counter_hz / 1000;
+                    if (looping) {
+                        free_wait(th, now + yield_ticks);
+                        ++yield_sleeps[th];
+                        yield_sleep_ticks[th] += host_clock.counter() - now;
+                    }
+                    yield_last[th] = host_clock.counter();
+                }
+            }
+        }
+        PPC::decode(HOST_CALL_DISPLACED)->exec(c, HOST_CALL_DISPLACED);
+        cycles = 0;
+        return true;
+    }
     if (call != native_call::sha_update && call != native_call::sha_transform) return false;
     const u64 state_ea = c.regs.gpr[3], data_ea = c.regs.gpr[4];
     const bool update = call == native_call::sha_update;
@@ -3556,6 +3589,19 @@ u32 core::finish_frame() {
                     std::fprintf(stderr, " t%u %.0f%%", t, share);
                 }
                 std::fprintf(stderr, "\n");
+                // The yield sleep: each thread's share of wall time in it, and its sleeps.
+                if (yield_ticks) {
+                    static std::array<u64, THREADS> ticks_seen{}, sleeps_seen{};
+                    std::fprintf(stderr, "[xbox360 real time]   yield sleeps:");
+                    for (u32 t = 0; t < THREADS; ++t) {
+                        std::fprintf(stderr, " t%u %.0f%% (%llu)", t,
+                                     100.0 * static_cast<double>(yield_sleep_ticks[t] - ticks_seen[t]) / hz / std::max(wall, 1e-9),
+                                     static_cast<unsigned long long>(yield_sleeps[t] - sleeps_seen[t]));
+                        ticks_seen[t] = yield_sleep_ticks[t];
+                        sleeps_seen[t] = yield_sleeps[t];
+                    }
+                    std::fprintf(stderr, "\n");
+                }
             }
         }
         if (PPC::jit::cycle_tally) {

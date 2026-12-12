@@ -42,6 +42,12 @@ enum class native_call : u32 {
     // cached interpreter): ~10 s of a game's launch.
     sha_update,
     sha_transform,
+    // The kernel's KeDelayExecutionThread(mode, alertable, interval): a zero-length delay (Sleep(0), a
+    // yield) that the thread repeats within a millisecond, in real time, first waits XBOX360_YIELD_US
+    // on the host (an interrupt ends it); then the guest's own code runs, the displaced mflr first.
+    // A game that waits on another thread's work by yielding in a loop spun a host core at full
+    // speed through the kernel's dispatcher (Mirror's Edge's main thread, 2026-12-12).
+    delay_yield,
 };
 constexpr u32 HOST_CALL_DISPLACED = 0x7d8802a6; // mflr r12
 constexpr u32 native_call_word(native_call n) { return PPC::HOST_CALL | static_cast<u32>(n); }

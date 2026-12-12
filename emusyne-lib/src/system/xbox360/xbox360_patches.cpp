@@ -191,6 +191,18 @@ std::vector<guest_patch> make() {
                     {{0x10c028, NOP}},
                     true});
 
+    // A yield repeated in a loop sleeps the host thread a little first (native_call::delay_yield; the
+    // owner, 2026-12-12: look for idle loops to eliminate, the host is a fanless MacBook Air). The 17559
+    // kernel's KeDelayExecutionThread at 0x80072B58; applied in real time with XBOX360_YIELD_US set
+    // (core::apply_guest_patches), never on the fixed clock, so its state hashes are unchanged.
+    list.push_back({"yield sleep (17559)", "xbox360 kernel",
+                    "the kernel's KeDelayExecutionThread (17559: 0x80072B58): a zero-length delay repeated within a "
+                    "millisecond first waits on the host (XBOX360_YIELD_US), an interrupt ending the wait; the "
+                    "kernel's own code then runs",
+                    run(0x72b58, std::array<u32, 6>{HOST_CALL_DISPLACED, 0x4809a059, 0x9421ff50, 0x83ed0100, 0x7c7c1b78, 0x7c982378}),
+                    {{0x72b58, native_call_word(native_call::delay_yield)}},
+                    true});
+
     // The hypervisors' SHA-1 run natively (the owner's decision, 2026-12-07: a native hash, not the
     // checks skipped). The hypervisor hashes each image it loads and each page of it, an image's
     // header for its signature, and keys; it runs at keyed addresses (bits 32-39 set: 17559's at

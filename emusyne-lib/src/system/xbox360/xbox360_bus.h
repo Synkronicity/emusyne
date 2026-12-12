@@ -258,6 +258,10 @@ struct core final : jsm_system {
     std::atomic<u64> perf_flips{0}, perf_late_cycles{0};
     u32 perf_scan_address{};
     std::array<bool, THREADS> free_parked{};
+    // The yield sleep (native_call::delay_yield, XBOX360_YIELD_US): the host ticks a repeated zero-length
+    // delay waits (0: off, the patch not applied), each thread's last zero-length delay, and what slept.
+    u64 yield_ticks{};
+    std::array<u64, THREADS> yield_last{}, yield_sleeps{}, yield_sleep_ticks{};
     bool free_ready() const;
     u64 live_time_base(PPC::core &c);
     void run_free(u64 budget);
