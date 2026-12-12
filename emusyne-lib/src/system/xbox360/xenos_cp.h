@@ -47,6 +47,8 @@ struct cp_port {
     // than the renderer's copy (on), or no longer (off). The machine traps its CPUs' and devices'
     // accesses to them while on and asks for them (core::release_kept).
     void (*kept_pages)(void *, u32 begin, u32 end, bool on){};
+    // Whether the page at `physical` is trapped as kept (XBOX360_STORE_CHECK's release check).
+    bool (*kept_page)(void *, u32 physical){};
 };
 
 struct core {

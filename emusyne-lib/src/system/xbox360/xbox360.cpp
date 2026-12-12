@@ -512,6 +512,7 @@ void core::reset() {
         return static_cast<core *>(m)->gpu_interrupt(mask, why, why_size);
     };
     xenos_gpu.kept_pages = [](void *m, u32 begin, u32 end, bool on) { static_cast<core *>(m)->mark_kept(begin, end, on); };
+    xenos_gpu.kept_page = [](void *m, u32 physical) { return static_cast<core *>(m)->kept_page(physical); };
     boot_stand_in();
 }
 

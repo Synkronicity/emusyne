@@ -265,6 +265,10 @@ void core::reset() {
         auto &self = *static_cast<core *>(c);
         if (self.kept_pages) self.kept_pages(self.machine, begin, end, on);
     };
+    cp.port.kept_page = [](void *c, u32 physical) {
+        auto &self = *static_cast<core *>(c);
+        return self.kept_page ? self.kept_page(self.machine, physical) : false;
+    };
     regs.reset();
     const display_hold hold(*this);
     display = {};

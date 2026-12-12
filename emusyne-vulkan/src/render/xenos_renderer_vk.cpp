@@ -3726,6 +3726,28 @@ bool xenos_renderer::release_kept(u32 begin, u32 end, u32 &out_begin, u32 &out_e
         } else {
             vmaInvalidateAllocation(vk->allocator, m.bytes.allocation, 0, VK_WHOLE_SIZE);
             X::check_renderer_store(base, base + m.size, m.recorded, "a kept resolve's release");
+            // XBOX360_STORE_CHECK: the bytes it changes on pages not trapped as kept, where RAM's
+            // bytes may be newer than the copy's (the CPU's, since the copy captured or read them back).
+            static const bool store_check = std::getenv("XBOX360_STORE_CHECK") != nullptr;
+            if (store_check && memory->kept_page) {
+                const u8 *from = static_cast<const u8 *>(m.bytes.mapped);
+                u32 changed = 0, pages = 0, first = 0, trapped = 0;
+                for (u32 at = base & ~0xfffu; at < base + m.size; at += 0x1000) {
+                    const u32 b = std::max(at, base), e = std::min(at + 0x1000, base + m.size);
+                    if (memory->kept_page(memory->context, at)) {
+                        ++trapped;
+                        continue;
+                    }
+                    u32 here = 0;
+                    for (u32 i = b; i < e; ++i) here += memory->ram[i] != from[i - base];
+                    if (here && !changed) first = at;
+                    changed += here, pages += here != 0;
+                }
+                static std::atomic<u32> lines{0};
+                if (changed && lines.fetch_add(1) < 200)
+                    std::fprintf(stderr, "[xenos store check] a kept resolve's release into %08x-%08x changes %u bytes on %u untrapped pages "
+                                         "(first %08x; %u pages trapped)\n", base, base + m.size, changed, pages, first, trapped);
+            }
             std::memcpy(memory->ram + base, m.bytes.mapped, m.size);
             jsm::g_ram_write_log.note(memory->ram + base, m.size);
             ++kept_released;
