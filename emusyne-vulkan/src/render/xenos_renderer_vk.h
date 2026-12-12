@@ -183,7 +183,7 @@ private:
     // A recipe's pipeline from its modules and render pass, the targets in `unblended` (a bit each)
     // drawn unblended as the device cannot blend their formats. Any thread; into `cache`.
     VkPipeline make_pipeline(const recipe &r, VkShaderModule vs, VkShaderModule ps, VkRenderPass pass, u32 unblended,
-                             VkPipelineCache cache) const;
+                             VkPipelineCache cache, VkPipelineLayout with = VK_NULL_HANDLE) const;
     // The targets of a recipe the device cannot blend into while it asks to blend (reported).
     u32 unblended_of(const recipe &r);
     // The game's shader pack (shader_pack_folder, set before setup): the pipelines the game drew with
@@ -199,9 +199,10 @@ private:
     // A pipeline the pack's compile threads built or are building: theirs, waited for; null where
     // the worker is to build it (they then will not).
     // `async` (a draw's own pipeline, async_pipelines): one not begun goes to the front of its
-    // thread's queue, one being built is waited for 2 ms at most, and `not_ready` says the draw
-    // is to go without it.
-    VkPipeline pack_take(u64 key, bool async, bool &not_ready);
+    // thread's queue, one being built is waited for `wait_ms` at most, and `not_ready` says the draw
+    // is to go without it. `interp`: an interpreter's state (its own lane), one not begun waited for
+    // too.
+    VkPipeline pack_take(u64 key, bool async, bool &not_ready, bool interp = false, u32 wait_ms = 2);
     void pack_note(const recipe &r, const XBOX360::XENOS::shader &vs, const XBOX360::XENOS::shader &ps);
     // A batch's draws whose pipelines are new, before it is recorded: each to the front of the pack's
     // compile threads' queues, so a level's first pipelines build side by side rather than one at a
@@ -225,6 +226,54 @@ private:
     }();
     bool pipeline_async{}, pipeline_not_ready{};
     u64 draws_left_out{}, left_out_lines{};
+    // The shader interpreter (xenos_shader_interp.h, shaders/xenos_interp.glsl; the owner's idea,
+    // 2026-12-11): a draw whose own pipeline is not built yet drawn by the interpreter's instead of
+    // left out, its shaders run from their steps (interp_steps, each shader's written once), the
+    // interpreter's pipeline built once for the draw's state. XBOX360_SHADER_INTERP=0: off (left out,
+    // as before); =all: every draw through it (to compare with the translated shaders).
+    int interp_mode = [] {
+        const char *v = std::getenv("XBOX360_SHADER_INTERP");
+        return !v ? 1 : v[0] == '0' ? 0 : std::strcmp(v, "all") == 0 ? 2 : 1;
+    }();
+    VkShaderModule interp_vs{}, interp_fs{}, interp_fs_depth{};
+    VkDescriptorSetLayout interp_set_layout{};
+    VkPipelineLayout interp_layout{};
+    VkDescriptorPool interp_pool{};
+    VkDescriptorSet interp_set{};
+    static constexpr VkDeviceSize INTERP_STEP_BYTES = 16ull << 20;
+    buffer interp_steps;
+    u32 interp_used{}; // steps written
+    struct interp_entry {
+        u32 first{}, count{};
+        bool ok{};
+    };
+    std::unordered_map<u64, interp_entry> interp_programs; // by shader hash
+    std::unordered_map<u64, VkPipeline> interp_pipelines;  // by recipe, its shaders left out
+    u64 interp_draws{}, interp_builds{}, interp_build_ns{}, interp_refused{}, interp_lines{};
+    bool interp_setup();
+    void interp_teardown();
+    // A shader's steps in interp_steps: false where the interpreter cannot run it (reported).
+    bool interp_program(const XBOX360::XENOS::shader &s, u32 &first, u32 &count);
+    // The interpreter's pipeline for a draw's state (as pipeline()'s, `in_pass` alike); `kills`: its
+    // pixel shader's kills discard (the translator's). `not_ready` (given: a draw's own pass): one the
+    // pack's compile threads have not built yet is left to them (queued first where new), null
+    // returned and the draw left out, never waited for; without it (a pass of other targets, or
+    // XBOX360_SHADER_INTERP=all) built here.
+    VkPipeline interp_pipeline(const XBOX360::XENOS::render_command &c, bool &kills, std::string &error,
+                               const std::array<VkFormat, 4> *in_pass = nullptr, bool *not_ready = nullptr);
+    // A recipe as the interpreter's pipeline is keyed: its state alone (the shaders, their inputs and
+    // the kills left to the steps and push constants).
+    static recipe interp_recipe(recipe r) {
+        r.vs = r.ps = 0;
+        r.interpolators = r.param_gen = 0;
+        r.depth_export &= 1;
+        return r;
+    }
+    // The interpreter's pipeline for a recipe's state (interp_recipe's) queued on the pack's threads
+    // (`ahead`: at the front, a draw waiting on it soon); false where they have it already or it cannot
+    // be made. On the worker (it makes the state's render pass).
+    bool interp_queue(const recipe &state, bool ahead);
+    u64 interp_prebuilt{}, interp_left_out{};
     VkSampler sampler(const u32 *fetch, bool nearest_only = false);
     bool float_filterable();
     // The host format of the "as 16:16:16:16" textures: 16-bit unsigned normalised where the device

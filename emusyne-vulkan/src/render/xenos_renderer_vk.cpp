@@ -20,6 +20,7 @@
 #include "helpers/ram_write_log.h"
 #include "helpers/report_unmodelled.h"
 #include "render/vk_context.h"
+#include "render/xenos_shader_interp.h"
 #include "system/xbox360/xenos_cp.h"
 #include "system/xbox360/xenos_texture.h"
 #include "system/xbox360/xenos_tiling.h"
@@ -37,6 +38,16 @@ const u32 xenos_fs_spv[] = {
 };
 const u32 xenos_fs_depth_spv[] = {
 #include "xenos_depth.frag.spv.inc"
+};
+// The shader interpreter's skeletons (xenos_interp.vert, .frag; the depth-exporting one).
+const u32 xenos_interp_vs_spv[] = {
+#include "xenos_interp_vert.spv.inc"
+};
+const u32 xenos_interp_fs_spv[] = {
+#include "xenos_interp_frag.spv.inc"
+};
+const u32 xenos_interp_fs_depth_spv[] = {
+#include "xenos_interp_frag_depth.spv.inc"
 };
 const u32 xenos_resolve_spv[] = {
 #include "xenos_resolve.comp.spv.inc"
@@ -595,6 +606,11 @@ bool xenos_renderer::setup(vk_context *context) {
     pli.pushConstantRangeCount = 1;
     pli.pPushConstantRanges = &range;
     if (vkCreatePipelineLayout(device, &pli, nullptr, &layout) != VK_SUCCESS) return false;
+    if (interp_mode && !interp_setup()) {
+        report_unmodelled("xenos renderer", "the shader interpreter could not be set up: a draw whose pipeline is being built is left out");
+        interp_teardown();
+        interp_mode = 0;
+    }
     // The compute passes over resolve destinations' GPU copies: storage buffers only.
     const auto compute = [&](const u32 *code, size_t code_bytes, u32 buffers, u32 push_bytes, VkDescriptorSetLayout &set_out,
                              VkPipelineLayout &layout_out, VkPipeline &pipeline_out) {
@@ -1002,6 +1018,7 @@ void xenos_renderer::teardown() {
     if (copy_layout) vkDestroyPipelineLayout(device, std::exchange(copy_layout, VK_NULL_HANDLE), nullptr);
     if (copy_set_layout) vkDestroyDescriptorSetLayout(device, std::exchange(copy_set_layout, VK_NULL_HANDLE), nullptr);
     blend_support.clear();
+    interp_teardown();
     if (layout) vkDestroyPipelineLayout(device, layout, nullptr);
     if (set_layout) vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
     if (texture_set_layout) vkDestroyDescriptorSetLayout(device, texture_set_layout, nullptr);
@@ -2000,6 +2017,166 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
     return pipelines[key] = p;
 }
 
+// The interpreter's push constants: the vertex skeleton's (push_block), then each stage's program
+// in the steps buffer and the pixel shader's inputs (xenos_interp.vert, .frag).
+struct interp_push_block {
+    push_block draw;
+    u32 program[4]; // the vertex shader's first step and count, the pixel shader's
+    u32 inputs[4];  // the interpolators the pixel shader starts with, param_gen's register, kills discard
+};
+
+bool xenos_renderer::interp_setup() {
+    const auto module = [&](const u32 *code, size_t bytes, VkShaderModule &out) {
+        VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        mi.codeSize = bytes;
+        mi.pCode = code;
+        return vkCreateShaderModule(device, &mi, nullptr, &out) == VK_SUCCESS;
+    };
+    if (!module(xenos_interp_vs_spv, sizeof xenos_interp_vs_spv, interp_vs) || !module(xenos_interp_fs_spv, sizeof xenos_interp_fs_spv, interp_fs) ||
+        !module(xenos_interp_fs_depth_spv, sizeof xenos_interp_fs_depth_spv, interp_fs_depth))
+        return false;
+    // Set 2: the steps; sets 0 and 1 the draw's own (the same set layouts, so its sets bind here too).
+    const VkDescriptorSetLayoutBinding steps{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    li.bindingCount = 1;
+    li.pBindings = &steps;
+    if (vkCreateDescriptorSetLayout(device, &li, nullptr, &interp_set_layout) != VK_SUCCESS) return false;
+    const VkDescriptorSetLayout sets[3] = {set_layout, texture_set_layout, interp_set_layout};
+    const VkPushConstantRange range{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(interp_push_block)};
+    VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pli.setLayoutCount = 3;
+    pli.pSetLayouts = sets;
+    pli.pushConstantRangeCount = 1;
+    pli.pPushConstantRanges = &range;
+    if (vkCreatePipelineLayout(device, &pli, nullptr, &interp_layout) != VK_SUCCESS) return false;
+    const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+    VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pci.maxSets = 1;
+    pci.poolSizeCount = 1;
+    pci.pPoolSizes = &size;
+    if (vkCreateDescriptorPool(device, &pci, nullptr, &interp_pool) != VK_SUCCESS) return false;
+    VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    dai.descriptorPool = interp_pool;
+    dai.descriptorSetCount = 1;
+    dai.pSetLayouts = &interp_set_layout;
+    if (vkAllocateDescriptorSets(device, &dai, &interp_set) != VK_SUCCESS) return false;
+    if (!make_buffer(INTERP_STEP_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, interp_steps) || !interp_steps.mapped) return false;
+    const VkDescriptorBufferInfo info{interp_steps.handle, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = interp_set;
+    w.dstBinding = 0;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    w.pBufferInfo = &info;
+    vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
+    interp_used = 0;
+    return true;
+}
+
+void xenos_renderer::interp_teardown() {
+    if (interp_mode && (interp_draws || interp_refused || interp_left_out))
+        std::fprintf(stderr, "[xenos] the shader interpreter drew %llu draws (%llu pipelines built here, %.1f ms; %llu states pre-built from the "
+                     "pack, %zu in use; %llu draws left out while their state's was built; %llu shaders it could not run; %u steps)\n",
+                     static_cast<unsigned long long>(interp_draws), static_cast<unsigned long long>(interp_builds), interp_build_ns / 1e6,
+                     static_cast<unsigned long long>(interp_prebuilt), interp_pipelines.size(), static_cast<unsigned long long>(interp_left_out),
+                     static_cast<unsigned long long>(interp_refused), interp_used);
+    for (auto &[key, p] : interp_pipelines)
+        if (p) vkDestroyPipeline(device, p, nullptr);
+    interp_pipelines.clear();
+    interp_programs.clear();
+    interp_used = 0;
+    if (interp_steps.handle) free_buffer(interp_steps);
+    interp_steps = {};
+    if (interp_pool) vkDestroyDescriptorPool(device, std::exchange(interp_pool, VK_NULL_HANDLE), nullptr);
+    interp_set = VK_NULL_HANDLE;
+    if (interp_layout) vkDestroyPipelineLayout(device, std::exchange(interp_layout, VK_NULL_HANDLE), nullptr);
+    if (interp_set_layout) vkDestroyDescriptorSetLayout(device, std::exchange(interp_set_layout, VK_NULL_HANDLE), nullptr);
+    for (VkShaderModule *m : {&interp_vs, &interp_fs, &interp_fs_depth})
+        if (*m) vkDestroyShaderModule(device, std::exchange(*m, VK_NULL_HANDLE), nullptr);
+}
+
+bool xenos_renderer::interp_program(const X::shader &s, u32 &first, u32 &count) {
+    auto [found, added] = interp_programs.try_emplace(s.hash);
+    interp_entry &e = found->second;
+    if (added) {
+        std::vector<u32> words;
+        std::string why;
+        if (!xenos_interpreter::encode(s.program, words, why)) {
+            ++interp_refused;
+            report_unmodelled("xenos renderer", ("the shader interpreter cannot run a shader: " + why).c_str());
+        } else if ((interp_used + words.size() / xenos_interpreter::STEP_WORDS) * xenos_interpreter::STEP_WORDS * 4 > INTERP_STEP_BYTES) {
+            ++interp_refused;
+            report_unmodelled("xenos renderer", "the shader interpreter's steps buffer is full: further new shaders' draws left out while built");
+        } else {
+            // Appended: the steps already there may be in use by batches in flight.
+            const u32 steps = static_cast<u32>(words.size() / xenos_interpreter::STEP_WORDS);
+            std::memcpy(static_cast<u32 *>(interp_steps.mapped) + static_cast<size_t>(interp_used) * xenos_interpreter::STEP_WORDS, words.data(),
+                        words.size() * 4);
+            vmaFlushAllocation(vk->allocator, interp_steps.allocation, static_cast<VkDeviceSize>(interp_used) * xenos_interpreter::STEP_WORDS * 4,
+                               words.size() * 4);
+            e = {interp_used, steps, true};
+            interp_used += steps;
+        }
+    }
+    first = e.first;
+    count = e.count;
+    return e.ok;
+}
+
+VkPipeline xenos_renderer::interp_pipeline(const X::render_command &c, bool &kills, std::string &error, const formats *in_pass,
+                                           bool *not_ready) {
+    u32 interpolators, param_gen;
+    draw_inputs(c, interpolators, param_gen);
+    const recipe whole = recipe_of(c, interpolators, param_gen, in_pass);
+    // The shaders and their inputs are the push constants' and the steps': the state alone.
+    kills = !(whole.depth_export & 2);
+    const recipe r = interp_recipe(whole);
+    const u64 key = r.key();
+    if (not_ready) *not_ready = false;
+    if (const auto found = interp_pipelines.find(key); found != interp_pipelines.end()) return found->second;
+    if (not_ready && pack) {
+        // The compile threads': built (pre-built at the pack's opening, or a batch's lookahead), else
+        // queued first and the draw left out this time, as before the interpreter.
+        // A few ms waited where Metal has compiled the state before (~1 ms); a first compile (~110 ms)
+        // not.
+        constexpr u32 WAIT_MS = 4;
+        bool waiting = false;
+        if (const VkPipeline made = pack_take(key, true, waiting, true, WAIT_MS)) return interp_pipelines[key] = made;
+        if (!waiting && interp_queue(r, true))
+            if (const VkPipeline made = pack_take(key, true, waiting, true, WAIT_MS)) return interp_pipelines[key] = made;
+        *not_ready = true;
+        ++interp_left_out;
+        return VK_NULL_HANDLE;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    formats color{};
+    for (u32 i = 0; i < 4; ++i) color[i] = static_cast<VkFormat>(r.color[i]);
+    const VkRenderPass pass = pass_for(color, r.msaa);
+    if (!pass) {
+        error = "xenos renderer: a render pass could not be made";
+        return VK_NULL_HANDLE;
+    }
+    const VkPipeline p = make_pipeline(r, interp_vs, r.depth_export ? interp_fs_depth : interp_fs, pass, unblended_of(r), pipeline_cache, interp_layout);
+    if (!p) {
+        error = "xenos renderer: the shader interpreter's pipeline could not be made";
+        return VK_NULL_HANDLE;
+    }
+    const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+    ++interp_builds;
+    interp_build_ns += ns;
+    if (interp_lines < 200) {
+        ++interp_lines;
+        char stamp[16];
+        wall_stamp(stamp);
+        std::fprintf(stderr,
+                     "[xenos] %s the shader interpreter's pipeline for a new state: %.1f ms (%llu built; prim %x mode %x mask %x depth %x "
+                     "msaa %u restart %u wire %u depth export %u; colour %u %u %u %u; blend %08x %08x %08x %08x)\n",
+                     stamp, ns / 1e6, static_cast<unsigned long long>(interp_builds), r.prim, r.mode, r.mask, r.depth, r.msaa, r.restart,
+                     r.wire, r.depth_export, r.color[0], r.color[1], r.color[2], r.color[3], r.blend[0], r.blend[1], r.blend[2], r.blend[3]);
+    }
+    return interp_pipelines[key] = p;
+}
+
 u32 xenos_renderer::unblended_of(const recipe &r) {
     u32 unblended = 0;
     for (u32 i = 0; i < 4; ++i) {
@@ -2014,7 +2191,7 @@ u32 xenos_renderer::unblended_of(const recipe &r) {
 }
 
 VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkShaderModule ps, VkRenderPass pass, u32 unblended,
-                                         VkPipelineCache cache) const {
+                                         VkPipelineCache cache, VkPipelineLayout with) const {
     const u32 prim = r.prim, mode = r.mode, depth = r.depth, mask = r.mask;
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main", nullptr};
@@ -2108,7 +2285,7 @@ VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkS
     gi.pColorBlendState = &blending;
     gi.pDepthStencilState = &depth_stencil;
     gi.pDynamicState = &dynamic;
-    gi.layout = layout;
+    gi.layout = with ? with : layout;
     gi.renderPass = pass;
     VkPipeline p{};
     if (vkCreateGraphicsPipelines(device, cache, 1, &gi, nullptr, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
@@ -5048,8 +5225,23 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         u32 interpolators, param_gen;
         draw_inputs(c, interpolators, param_gen);
         pipeline_async = true;
-        const VkPipeline own_pipeline = pipeline(c, interpolators, param_gen, error);
+        VkPipeline own_pipeline = interp_mode == 2 ? VK_NULL_HANDLE : pipeline(c, interpolators, param_gen, error);
         pipeline_async = false;
+        // Not built yet (or XBOX360_SHADER_INTERP=all): drawn by the shader interpreter where it can
+        // run the draw's shaders, its own pipeline still being built for the next time.
+        bool interpreted = false, interp_kills = true;
+        u32 interp_steps_of[4]{};
+        if (!own_pipeline && (pipeline_not_ready || interp_mode == 2) && interp_mode &&
+            interp_program(*c.vs, interp_steps_of[0], interp_steps_of[1]) && interp_program(*c.ps, interp_steps_of[2], interp_steps_of[3])) {
+            // Its state's pipeline from the compile threads, the draw left out while they build it
+            // (with XBOX360_SHADER_INTERP=all, built here: every draw drawn by it).
+            bool interp_waiting = false;
+            own_pipeline = interp_pipeline(c, interp_kills, error, nullptr, interp_mode == 2 ? nullptr : &interp_waiting);
+            if (!own_pipeline && !interp_waiting) return fail(error.c_str());
+            interpreted = own_pipeline != VK_NULL_HANDLE;
+            if (interpreted) ++interp_draws;
+        }
+        if (!own_pipeline && interp_mode == 2 && !pipeline_not_ready) own_pipeline = pipeline(c, interpolators, param_gen, error);
         if (!own_pipeline && pipeline_not_ready) {
             ++draws_left_out;
             // Inside an occlusion query, the draw left out is counted visible (1,000 samples, as one
@@ -5374,10 +5566,19 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             current_extent = extent;
             current_formats = own_formats;
         }
-        const VkPipeline p = current_formats == own_formats ? own_pipeline : pipeline(c, interpolators, param_gen, error, &current_formats);
+        bool kills_here = interp_kills;
+        const VkPipeline p = current_formats == own_formats ? own_pipeline
+                             : interpreted                  ? interp_pipeline(c, kills_here, error, &current_formats)
+                                                            : pipeline(c, interpolators, param_gen, error, &current_formats);
         if (!p) return fail("xenos renderer: a draw's pipeline in a pass of other targets");
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, sets, 0, nullptr);
+        if (interpreted) {
+            // The interpreter's layout: the draw's two sets, the steps (set 2).
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, interp_layout, 0, 2, sets, 0, nullptr);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, interp_layout, 2, 1, &interp_set, 0, nullptr);
+        } else {
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, sets, 0, nullptr);
+        }
         if (phase_now.kind == PHASE_PASS) ++phase_now.count;
         // The window transform's inputs (xenos.vert's main).
         const u32 offset = c.reg(CTX::PA_SC_WINDOW_OFFSET);
@@ -5396,7 +5597,17 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         const bool rectangles = (c.initiator & 0x3f) == 8;
         push.control[2] = rectangles ? 1u : 0u;
         push.control[3] = c.reg(CTX::VGT_INDX_OFFSET);
-        vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof push, &push);
+        if (interpreted) {
+            interp_push_block ip{};
+            ip.draw = push;
+            for (u32 i = 0; i < 4; ++i) ip.program[i] = interp_steps_of[i];
+            ip.inputs[0] = interpolators;
+            ip.inputs[1] = param_gen;
+            ip.inputs[2] = kills_here ? 1u : 0u;
+            vkCmdPushConstants(cb, interp_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof ip, &ip);
+        } else {
+            vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof push, &push);
+        }
         // RB_STENCILREFMASK: the reference 0-7, the compare mask 8-15, the write mask 16-23; the back
         // faces' own (RB_STENCILREFMASK_BF) where RB_DEPTHCONTROL bit 7 gives them their own stencil.
         const u32 stencil = c.reg(CTX::RB_STENCILREFMASK);

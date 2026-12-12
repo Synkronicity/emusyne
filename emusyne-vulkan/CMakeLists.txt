@@ -272,6 +272,9 @@ foreach(_stage vert frag)
             DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos.${_stage}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_ops.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_vertex_fetch.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_vertex_main.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_pixel_head.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_pixel_main.glsl"
             COMMENT "glslc xenos.${_stage} (skeleton) -> SPIR-V" VERBATIM)
     list(APPEND DC_SHADER_OUTS "${_out}")
 endforeach()
@@ -300,8 +303,35 @@ add_custom_command(OUTPUT "${_out}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos.frag" -o "${_out}"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos.frag"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_ops.glsl"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_pixel_head.glsl"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_pixel_main.glsl"
         COMMENT "glslc xenos.frag (depth-exporting skeleton) -> SPIR-V" VERBATIM)
 list(APPEND DC_SHADER_OUTS "${_out}")
+# Xenos's shader interpreter (xenos_interp.glsl): a draw's shaders run from their steps while its own
+# pipeline is built. Unoptimised, as the skeletons: -O inlines the interpreter into each of a
+# rectangle's three vertex runs (1.1 MB of SPIR-V); the driver optimises it.
+foreach(_variant vert frag frag_depth)
+    if(_variant STREQUAL "frag_depth")
+        set(_src "xenos_interp.frag")
+        set(_def "-DXENOS_DEPTH")
+    else()
+        set(_src "xenos_interp.${_variant}")
+        set(_def "")
+    endif()
+    set(_out "${DC_SHADER_GEN_DIR}/xenos_interp_${_variant}.spv.inc")
+    add_custom_command(OUTPUT "${_out}"
+            COMMAND ${GLSLC_EXECUTABLE} -O0 --target-env=vulkan1.2 -mfmt=num ${_def}
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/${_src}" -o "${_out}"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/${_src}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_interp.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_ops.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_vertex_fetch.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_vertex_main.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_pixel_head.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_pixel_main.glsl"
+            COMMENT "glslc ${_src} (the shader interpreter, ${_variant}) -> SPIR-V" VERBATIM)
+    list(APPEND DC_SHADER_OUTS "${_out}")
+endforeach()
 add_custom_target(dc_vk_shaders DEPENDS ${DC_SHADER_OUTS})
 
 include_directories("${EMUSYNE_LOCAL_LIBS_DIR}/include")
@@ -362,6 +392,8 @@ if(_xenos_renderer)
     list(APPEND EMUSYNE_VULKAN_SOURCES
         src/render/xenos_shader_spirv.cpp
         src/render/xenos_shader_spirv.h
+        src/render/xenos_shader_interp.cpp
+        src/render/xenos_shader_interp.h
         src/render/xenos_renderer_vk.cpp
         src/render/xenos_renderer_vk.h
         src/render/xenos_host_renderer_vk.cpp
