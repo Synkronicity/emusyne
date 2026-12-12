@@ -87,6 +87,9 @@ bool add_resident_memory_window(void *address, size_t bytes);
 bool map_resident_memory(uint64_t address, const void *backing, size_t bytes, bool writable);
 bool protect_resident_memory(uint64_t address, size_t bytes, bool readable, bool writable);
 bool unmap_resident_memory(uint64_t address, size_t bytes);
+// HVF: from now on threads outside the VM edit the resident tables too (a host thread's setup), so every edit takes
+// the tables' lock, one vCPU or several.
+void allow_host_thread_edits();
 bool map_resident_linear_page(uint32_t linear_page, const void *backing_page,
                               bool writable);
 struct resident_memory_stats {
