@@ -3010,6 +3010,7 @@ void xenos_renderer::retire(in_flight &slot) {
         const bool encoded = r.encoded.handle != VK_NULL_HANDLE;
         const bool in_ram = memory && memory->ram && u64{r.address} + size_t{r.extent} <= memory->ram_size;
         if (encoded && !verify_encode) {
+            if (in_ram) X::check_renderer_store(r.address, r.address + r.extent, r.recorded, "a read-back resolve's store");
             if (in_ram) store_encoded(r, memory->ram + r.address, nullptr);
             else if (deferred_error.empty()) deferred_error = "xenos renderer: a resolve's store is outside RAM";
             free_buffer(r.data);
@@ -3724,6 +3725,7 @@ bool xenos_renderer::release_kept(u32 begin, u32 end, u32 &out_begin, u32 &out_e
             if (error.empty()) error = "xenos renderer: a kept resolve's range is outside RAM";
         } else {
             vmaInvalidateAllocation(vk->allocator, m.bytes.allocation, 0, VK_WHOLE_SIZE);
+            X::check_renderer_store(base, base + m.size, m.recorded, "a kept resolve's release");
             std::memcpy(memory->ram + base, m.bytes.mapped, m.size);
             jsm::g_ram_write_log.note(memory->ram + base, m.size);
             ++kept_released;
@@ -4651,7 +4653,9 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         std::vector<std::pair<u32, gpu_memory>> joined;
         const auto [lo, hi] = place_resolve(memories, dest, need, c.chain, joined);
         const u32 base = static_cast<u32>(lo), size = static_cast<u32>(hi - lo);
-        gpu_memory m{{}, size, ++memory_writes, c.serial, c.keep};
+        gpu_memory m{{}, size, ++memory_writes, c.serial, c.recorded_tick, c.keep};
+        for (const auto &[b, old] : joined)
+            if (old.recorded && (!m.recorded || old.recorded < m.recorded)) m.recorded = old.recorded;
         if (c.chain && joined.size() == 1 && joined[0].first == base && joined[0].second.size == size) {
             // Within the one copy it carries on: written in place.
             m.bytes = joined[0].second.bytes;
@@ -5920,6 +5924,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         readback b;
         b.data = r.readback;
         b.extent = c.dest_extent;
+        b.recorded = c.recorded_tick;
         b.address = c.memory[0].address;
         b.info = c.reg(CTX::RB_COPY_DEST_INFO);
         b.pitch = c.reg(CTX::RB_COPY_DEST_PITCH) & 0x3fff;

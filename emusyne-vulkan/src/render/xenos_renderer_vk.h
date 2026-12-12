@@ -361,6 +361,8 @@ private:
         buffer bytes;
         u32 size{};
         u64 written{}, serial{};
+        // XBOX360_STORE_CHECK: the earliest tick a resolve in it was recorded (render_command::recorded_tick).
+        u64 recorded{};
         // Holding a kept resolve's bytes (render_command::keep): let go only by release_kept.
         bool kept{};
     };
@@ -460,6 +462,7 @@ private:
     struct readback {
         buffer data;
         u32 extent{}; // the destination's extent from address (render_command::dest_extent)
+        u64 recorded{}; // XBOX360_STORE_CHECK's tick (render_command::recorded_tick)
         u32 address{}, info{}, pitch{}, rect_x{}, rect_y{}, rect_w{}, rect_h{};
         bool traced{}, is_float{};
         bool float32{}; // a wide target's pixels four 32-bit floats, not halves

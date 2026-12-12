@@ -21,6 +21,13 @@
 #include <atomic>
 namespace XBOX360::XENOS {
 extern std::atomic<bool> texture_census_now;
+// XBOX360_STORE_CHECK=1 (a debugging aid): every device transfer into RAM (the disk's DMA) noted with
+// a tick, and every store the renderer makes into RAM (a read-back resolve's retirement, a kept
+// resolve's release) checked against them: one landing on bytes a transfer wrote after its resolve
+// was recorded overwrites newer data. store_check_tick: the tick now (0 when off).
+u64 store_check_tick();
+void note_device_write(u32 begin, u32 end);
+void check_renderer_store(u32 begin, u32 end, u64 recorded, const char *what);
 extern u32 census_at;
 extern std::vector<std::string> census_tokens;
 extern std::set<u32> census_dests;
@@ -168,6 +175,8 @@ struct render_command {
     // is read back for RAM until the CP asks (renderer_port::release_kept).
     bool keep{};
     u64 serial{}, retired_seen{};
+    // XBOX360_STORE_CHECK: the tick when the command processor recorded it (store_check_tick).
+    u64 recorded_tick{};
     // A vertex shader's memory exports run on the GPU (kind::memory_export, xenos_cp.cpp gpu_export):
     // the shader over these vertices (each once, in order), its exports into the copy of RAM from
     // export_begin (export_bytes long, its bytes as captured in memory[export_memory]), which the

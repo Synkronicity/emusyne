@@ -2010,6 +2010,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     if (resolve && async_resolves.load(std::memory_order_relaxed)) {
         // Handed over, not waited for: its destination pending until it retires or the next wait.
         c.serial = ++resolve_serial;
+        c.recorded_tick = store_check_tick();
         c.keep = keep_resolves && !keep_paused && c.gpu_memory && c.copy && !c.memory.empty();
         pending_surface p;
         p.serial = c.serial;

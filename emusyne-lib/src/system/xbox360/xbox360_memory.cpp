@@ -445,6 +445,7 @@ void core::sata_move(SATA::port &port) {
             // A store from the emulator's own code, which the RAM write log's protection does not
             // see: noted (a texture streamed from disc is read by the GPU after it).
             jsm::g_ram_write_log.note(m->ram + address, bytes);
+            XENOS::note_device_write(static_cast<u32>(address), static_cast<u32>(address + bytes));
             return true;
         }};
     const auto started = std::chrono::steady_clock::now();
