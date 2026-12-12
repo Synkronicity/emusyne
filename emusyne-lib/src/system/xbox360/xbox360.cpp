@@ -1960,7 +1960,10 @@ void core::setup_ci() {
         m.fold_keys = [](void *, const PPC::core &c) {
             const u64 view = (c.shared->hrmor >> 40) & 3;
             const bool in_view = view == 1 || view == 3, no_vsid0 = c.shared->tlb_vsid0 == 0;
-            fold_gate_counts[in_view && no_vsid0 ? 0 : !in_view ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
+            // Counted for chains entered in real mode (the profile's "real mode's chains"); asked at
+            // every entry since 2026-12-12 (ppc_ci.cpp engine::run).
+            if (~c.regs.msr & (PPC::MSR_IR | PPC::MSR_DR))
+                fold_gate_counts[in_view && no_vsid0 ? 0 : !in_view ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
             return in_view && no_vsid0;
         };
     // Plain RAM only, and a write only where it would not be reported (a read-only real-mode entry

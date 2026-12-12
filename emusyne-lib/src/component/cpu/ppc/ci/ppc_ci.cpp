@@ -56,8 +56,17 @@ constexpr u64 KEY_BITS = 0xff'0000'0000ull;
 // Only where the machine says the key changes nothing (rs->fold, machine::fold_keys): on the 360 an
 // address below 256 MB can go through a TLB entry in real mode (CB and CD's), which a keyed one
 // never does, and HRMOR outside RAM's views makes a keyed address a device's.
+// Data also folds from an absolute real address (bit 63: HRMOR not applied) in RAM's hashed or
+// encrypted view (physical bits 40-41 01 or 11, xbox360_memory.cpp classify), its key in bits 32-39:
+// the same RAM as the low word under the gate (HRMOR in a RAM view, no VSID-0 entry). Seen among the
+// hypervisor's slow pages in Mirror's Edge (0x8000_017a_0300_f000, 2026-12-12); its page-zeroing
+// loop's (0x3D0) are keyed ones, which the gate's place in engine::run had kept from folding.
+constexpr u64 ABSOLUTE_VIEW_FREE = 0x7fff'fc00'8000'0000ull; // bits 42-62 and 31 clear
 inline bool folds(u64 address, u64 msr, u64 relocation, const run_state *rs) {
-    return rs->fold && !(address & ~(KEY_BITS | 0x7fffffffull)) && !(msr & relocation);
+    if (msr & relocation) return false;
+    if (relocation == MSR_IR) return rs->fold_pc && !(address & ~(KEY_BITS | 0x7fffffffull));
+    return rs->fold && (!(address & ~(KEY_BITS | 0x7fffffffull)) ||
+                        ((address >> 63) && !(address & ABSOLUTE_VIEW_FREE) && ((address >> 40) & 1)));
 }
 // The PC's upper word at a block's entry (the PC is not changed inside a block): the key, or 0 (a
 // block not entered through a fold).
@@ -1526,6 +1535,13 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
         er = contexts[k];
         er->budget = home.budget, er->aperture = home.aperture, er->window = home.window, er->ram = home.ram;
         er->m = home.m, er->exit = exit_kind::none, er->at = nullptr;
+        // Data keys folded as the loop found them. Left behind (to 2026-12-12), the hypervisor, which
+        // runs with FP and VEC off and so always here, never folded a keyed data address: every one
+        // took the slow path, its page-zeroing loop's dcbzl (0x3D0) among them, ~170,000 a second in
+        // Mirror's Edge, where the game maps and unmaps its pages that often. PCs not: folding them
+        // in these chains hung the boot at POST 69 (or 61), 2026-12-11.
+        er->fold = home.fold;
+        er->fold_pc = false;
         ++stats.fp_off_entries;
         ++stats.context_entries[k];
     }
@@ -2205,7 +2221,13 @@ u64 engine::run(core &c, u64 budget) {
         u8 *const aperture = mine.window ? mine.aperture : nullptr, *const window = mine.window;
         // A PC above 4 GB: a key folded (its low word dispatched, the PC kept), else the interpreter's.
         // Asked only in real mode, where it matters (machine::fold_keys).
-        rs.fold = m.fold_keys && (~c.regs.msr & (MSR_IR | MSR_DR)) && m.fold_keys(m.opaque, c);
+        // Data: the gate at every entry, whatever the mode now, as a chain entered in translated
+        // mode reaches real mode inside it (the kernel's call into the hypervisor, a TLB miss's
+        // interrupt) and folds() checks real mode at each access; asked only in real mode (to
+        // 2026-12-12), the hypervisor's keyed data so reached never folded (Mirror's Edge's page
+        // zeroing, 0x3D0). PCs: only where the chain is entered in real mode, as before.
+        rs.fold = m.fold_keys && m.fold_keys(m.opaque, c);
+        rs.fold_pc = rs.fold && (~c.regs.msr & (MSR_IR | MSR_DR));
         const bool folded = (pc >> 32) && folds(pc, c.regs.msr, MSR_IR, &rs);
         if (!aperture || ((pc >> 32) && !folded) || (pc & 3)) {
             if (!step(c, rs)) break;
@@ -2540,6 +2562,17 @@ bool engine::window_fault(u32 linear, bool write, bool outside, const u64 *gprs,
         const u64 ea = (op >> 26) == 31 ? base + c.regs.gpr[rb] : base + static_cast<u64>(static_cast<i64>(static_cast<i16>(op & 0xffff)));
         const u64 key = (static_cast<u64>(write) << 63) | ((ea & ~0xfffull) & ~(1ull << 63)) | ((ea >> 63) << 62);
         if (stats.slow_pages.size() < 512 || stats.slow_pages.count(key)) ++stats.slow_pages[key];
+        // XBOX360_FOLD_TRACE=n: the first n slow accesses above 4 GB, with the run state's fold flags.
+        static const long fold_trace = std::getenv("XBOX360_FOLD_TRACE") ? std::atol(std::getenv("XBOX360_FOLD_TRACE")) : 0;
+        static long fold_traced = 0;
+        // XBOX360_FOLD_TRACE_PC=pc: only that instruction's.
+        static const u64 fold_trace_pc = std::getenv("XBOX360_FOLD_TRACE_PC") ? std::strtoull(std::getenv("XBOX360_FOLD_TRACE_PC"), nullptr, 0) : ~0ull;
+        if (outside && fold_traced < fold_trace && (fold_trace_pc == ~0ull || fold_trace_pc == static_cast<u32>(b->ea + 4ull * instruction))) {
+            ++fold_traced;
+            std::fprintf(stderr, "[ci fold] pc %08llx op %08x ea %016llx msr %016llx fold %d fold_pc %d write %d\n",
+                         static_cast<unsigned long long>(b->ea + 4ull * instruction), op, static_cast<unsigned long long>(ea),
+                         static_cast<unsigned long long>(c.regs.msr), active->fold, active->fold_pc, write ? 1 : 0);
+        }
     }
     c.regs.pc = b->sf ? (b->keyed ? key_of(&c) : 0) | (b->ea + 4ull * instruction) : zext32(b->ea + 4ull * instruction);
     // A device's access (rule 3): its block is rebuilt, at the loop, with an I/O cell there, at

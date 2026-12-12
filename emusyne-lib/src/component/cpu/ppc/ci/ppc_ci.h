@@ -78,8 +78,9 @@ struct run_state {
     // sp and x30 at the chain's entry (jit::entry_stub's), restored where a guard fault resumes
     // (jit::unwind_stub): native code with a frame leaves cleanly.
     u64 entry_sp{}, entry_lr{};
-    // Key folding is exact in this chain (machine::fold_keys, asked at its entry in real mode).
-    bool fold{};
+    // Key folding is exact in this chain (machine::fold_keys, asked at its entry in real mode): for
+    // data addresses (fold), for PCs (fold_pc). The FP/VEC-off states take fold alone (engine::enter).
+    bool fold{}, fold_pc{};
     // Where a fault at a window access leaves the chain for (no signal mask is saved).
 #if defined(__APPLE__) || defined(_WIN32)
     jmp_buf jump{};
