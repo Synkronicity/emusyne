@@ -37,6 +37,10 @@ fi
 if [[ -n "${EMUSYNE_SDL3_LIBRARY:-}" ]]; then
     CMAKE_DEP_ARGS+=("-DEMUSYNE_SDL3_LIBRARY=${EMUSYNE_SDL3_LIBRARY}")
 fi
+# A release's version, from its tag (release.yml); without it, the newest v* tag of the checkout.
+if [[ -n "${EMUSYNE_VERSION:-}" ]]; then
+    CMAKE_DEP_ARGS+=("-DEMUSYNE_VERSION=${EMUSYNE_VERSION}")
+fi
 # libusb-1.0 in the image's sysroot (a real Steel Battalion controller).
 LIBUSB_SYSROOT=/opt/llvm-mingw/${LLVM_MINGW_TARGET}
 CMAKE_DEP_ARGS+=("-DEMUSYNE_LIBUSB_INCLUDE_DIR=${LIBUSB_SYSROOT}/include/libusb-1.0"
