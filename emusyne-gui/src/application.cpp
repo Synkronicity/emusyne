@@ -5191,6 +5191,13 @@ void imgui_emusyne_app::retire_x360_host_renderer()
 {
 #if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
     if (x360_host_renderer && fsys && fsys->sys == x360_host_renderer_core) fsys->host_display = false;
+    // The window's imports of its display slots go with it, as the Xbox's (retire_xbox_host_renderer):
+    // the next machine's renderer numbers its slots and their generations from the start again, so its
+    // frames matched the old imports and the window went on showing the last game's last picture.
+    if (x360_host_renderer) {
+        wait_gpu_idle();
+        destroy_host_display_imports();
+    }
     if (x360_host_renderer) x360_host_renderer->detach();
     delete x360_host_renderer;
 #endif
