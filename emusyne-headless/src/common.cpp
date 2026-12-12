@@ -345,6 +345,36 @@ bool write_png(const char *path, u32 width, u32 height, const void *rgba) {
 // Render the current frame to a PNG (+ optional CRC). Cores with multiple displays (NDS: Top +
 // Bottom) are composited stacked vertically into one image (they share a common width). out_w/out_h
 // receive the composited size.
+// FRAME_MEANS=1 (a debugging aid): every frame's picture, its mean red, green and blue and the share of
+// its pixels strongly red, green or blue (one channel over 120 and twice the others), from every 8th
+// pixel: brief full-screen flashes a still every so many frames misses.
+void frame_mean(jsm_system *sys, const std::vector<physical_io_device *> &disps, const run_config &cfg, u64 frame, void *rgba)
+{
+    u32 W = 0, y = 0;
+    for (auto *d : disps) {
+        u32 w = 0, h = 0;
+        present_dims(d, cfg.kind, w, h);
+        if (W == 0) W = w;
+        u32 outcols = 0, outrows = 0; bool updated_uv = false;
+        jsm_present(sys, cfg.kind, *d, static_cast<u8 *>(rgba) + static_cast<size_t>(y) * W * 4, 0, 0, W, h, nullptr, outcols, outrows, updated_uv);
+        y += h;
+    }
+    const u8 *px = static_cast<const u8 *>(rgba);
+    u64 sum[3]{}, strong[3]{}, n = 0;
+    for (u64 i = 0; i < static_cast<u64>(W) * y; i += 8, ++n) {
+        const u8 c[3] = {px[4 * i], px[4 * i + 1], px[4 * i + 2]};
+        for (u32 k = 0; k < 3; ++k) {
+            sum[k] += c[k];
+            if (c[k] > 120 && c[k] > 2 * c[(k + 1) % 3] && c[k] > 2 * c[(k + 2) % 3]) ++strong[k];
+        }
+    }
+    if (!n) return;
+    printf("[frame-mean] f%05llu rgb %3llu %3llu %3llu strong %3llu%% %3llu%% %3llu%%\n", static_cast<unsigned long long>(frame),
+           static_cast<unsigned long long>(sum[0] / n), static_cast<unsigned long long>(sum[1] / n), static_cast<unsigned long long>(sum[2] / n),
+           static_cast<unsigned long long>(100 * strong[0] / n), static_cast<unsigned long long>(100 * strong[1] / n),
+           static_cast<unsigned long long>(100 * strong[2] / n));
+}
+
 void save_shot(jsm_system *sys, const std::vector<physical_io_device *> &disps, const run_config &cfg,
                u64 frame, void *rgba, u32 &out_w, u32 &out_h)
 {

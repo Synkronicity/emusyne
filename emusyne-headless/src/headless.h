@@ -305,6 +305,7 @@ bool write_png(const char *path, u32 width, u32 height, const void *rgba);
 // write_png_later queues it (false: not queued); flush_png_writes waits for every queued one.
 bool write_png_later(const char *path, u32 width, u32 height, const void *rgba);
 void flush_png_writes();
+void frame_mean(jsm_system *sys, const std::vector<physical_io_device *> &disps, const run_config &cfg, u64 frame, void *rgba);
 void save_shot(jsm_system *sys, const std::vector<physical_io_device *> &disps, const run_config &cfg,
                u64 frame, void *rgba, u32 &out_w, u32 &out_h);
 bool build_rom_mfs(multi_file_set *mfs, const std::string &path, chd_async_owner *owner = nullptr);

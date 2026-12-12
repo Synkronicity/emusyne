@@ -1399,6 +1399,8 @@ i32 run_game(const run_config &input_config)
             save_shot(sys, disps, cfg, f, rgba.data(), w, h);
             if (!cfg.views.empty()) save_debug_views(dbgr, cfg, f);
         }
+        static const bool frame_means = test_env("FRAME_MEANS") != nullptr;
+        if (frame_means && !want) frame_mean(sys, disps, cfg, f, rgba.data());
 
         if (stuck == 1) { // report the first time the frame counter fails to move
             printf("  [frame %llu] master_frame stuck at %llu (scanline=%u, cycle=%llu)\n",
