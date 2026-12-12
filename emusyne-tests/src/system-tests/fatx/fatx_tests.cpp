@@ -59,6 +59,7 @@ bool read_tree(fatx::volume &v, const std::string &dir, std::vector<tree_item> &
 //                 the fixture's saves exported and imported into a new E:
 //   signing DIR [IMAGE] save signatures: SHA-1 and HMAC, the keys, layouts found, signed again for another
 //                 console on import and restore (in DIR); the fixture's saves verified
+//   soundtracks   ST.DB written and read, WMA headers, soundtracks added, exported and removed
 int main(int argc, char **argv) {
     const std::string mode = argc > 1 ? argv[1] : "";
     if (mode == "unit") return fatx_test::run_unit();
@@ -69,7 +70,8 @@ int main(int argc, char **argv) {
     if (mode == "fixture") return fatx_test::run_fixture(argc > 2 ? argv[2] : "");
     if (mode == "saves" && argc > 2) return fatx_test::run_saves(argv[2], argc > 3 ? argv[3] : "");
     if (mode == "signing" && argc > 2) return fatx_test::run_signing(argv[2], argc > 3 ? argv[3] : "");
+    if (mode == "soundtracks") return fatx_test::run_soundtracks();
     std::fprintf(stderr, "usage: %s unit | model[-long] | hostile[-long] | fixture IMAGE | saves DIR [IMAGE] | "
-                         "signing DIR [IMAGE]\n", argv[0]);
+                         "signing DIR [IMAGE] | soundtracks\n", argv[0]);
     return 2;
 }

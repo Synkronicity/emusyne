@@ -52,6 +52,7 @@ struct tree_item {
 bool read_tree(fatx::volume &v, const std::string &dir, std::vector<tree_item> &out, u32 depth = 0);
 
 int run_unit();
+int run_soundtracks();
 int run_model(bool long_run);
 int run_hostile(bool long_run);
 int run_fixture(const std::string &path);
