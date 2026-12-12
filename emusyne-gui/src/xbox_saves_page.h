@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "helpers/fatx/xbox_saves.h"
+#include "helpers/fatx/xbox_soundtracks.h"
 #include "my_texture.h"
 #include "xbox_save_files.h"
 
@@ -77,6 +78,15 @@ struct xbox_saves_page {
     // Every save on the disk, or none.
     void select_all(bool on);
     void back_up(imgui_emusyne_app &app);
+    // The disk's custom soundtracks (E:\TDATA\FFFE0000\MUSIC, as the dashboard's Music lists them), read with the saves.
+    xbox_soundtracks::database soundtracks;
+    std::string pending_soundtrack_name;
+    // A soundtrack made of WMA files (WMA 1 or 2, as the games play), named name; WMA files only, so other music
+    // goes through the dashboard's own Copy from an audio CD.
+    bool import_soundtrack(imgui_emusyne_app &app, const std::string &name, const std::vector<std::string> &files);
+    // A soundtrack's songs to a folder, as "01 Name.wma".
+    bool export_soundtrack(imgui_emusyne_app &app, u32 id, const std::string &folder);
+    bool remove_soundtrack(imgui_emusyne_app &app, u32 id);
     // The console given its own serial number and HDD key, its saves signed again for it
     // (xbox_save_files::give_console_identity). Stops to ask, filling identity_no_disc, unless missing_discs_ok.
     void give_identity(imgui_emusyne_app &app, bool missing_discs_ok);

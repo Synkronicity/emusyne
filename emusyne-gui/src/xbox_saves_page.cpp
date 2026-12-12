@@ -285,6 +285,7 @@ void xbox_saves_page::refresh(imgui_emusyne_app &app) {
         blocked = "The disk's saves could not be read: " + error + ".";
         return;
     }
+    if (!xbox_soundtracks::read(opened->e, soundtracks, error)) soundtracks = {};
     if (!manager) {
         console = xbox_save_files::console_of_disk(disk);
     } else {
@@ -573,6 +574,127 @@ bool xbox_saves_page::remove(imgui_emusyne_app &app, const std::vector<std::pair
         return false;
     }
     say(saves.size() == 1 ? "The save was deleted." : count + " deleted.", false);
+    return true;
+}
+
+bool xbox_saves_page::import_soundtrack(imgui_emusyne_app &app, const std::string &name, const std::vector<std::string> &files) {
+    if (files.empty()) return false;
+    std::vector<xbox_soundtracks::new_song> songs;
+    for (const std::string &file : files) {
+        xbox_soundtracks::new_song song;
+        const std::filesystem::path path(std::u8string(file.begin(), file.end()));
+        std::FILE *f = nullptr;
+#if defined(_WIN32)
+        f = _wfopen(path.c_str(), L"rb");
+#else
+        f = std::fopen(path.c_str(), "rb");
+#endif
+        if (f) {
+            u8 chunk[65536];
+            for (size_t got; (got = std::fread(chunk, 1, sizeof chunk, f)) > 0;) song.bytes.insert(song.bytes.end(), chunk, chunk + got);
+            std::fclose(f);
+        }
+        const std::u8string stem = path.stem().u8string();
+        song.name = std::string(stem.begin(), stem.end());
+        const xbox_soundtracks::wma_info info = xbox_soundtracks::read_wma(song.bytes);
+        if (info.ok && !info.title.empty()) song.name = info.title;
+        if (const std::string why = xbox_soundtracks::unplayable(info); !why.empty()) {
+            say(file_name(file) + " was not taken: " + why, true);
+            return false;
+        }
+        songs.push_back(std::move(song));
+    }
+    std::string error;
+    u32 id = 0;
+    {
+        std::shared_ptr<void> owner;
+        disc_reader reader;
+        std::optional<EmuThread::Guard> guard;
+        if (!manager) guard.emplace(app.emu_thread);
+        std::unique_ptr<xbox_save_files::opened_disk> opened = open(app, true, owner, reader);
+        if (!opened) {
+            if (!blocked.empty()) say(blocked, true);
+            return false;
+        }
+        const std::time_t now = std::time(nullptr);
+        const std::tm local = *std::localtime(&now);
+        const u32 stamp = fatx::encode_time({static_cast<u32>(local.tm_year + 1900), static_cast<u32>(local.tm_mon + 1),
+                                             static_cast<u32>(local.tm_mday), static_cast<u32>(local.tm_hour),
+                                             static_cast<u32>(local.tm_min), static_cast<u32>(local.tm_sec)});
+        const bool added = xbox_soundtracks::add(opened->e, name, songs, {stamp, stamp, stamp}, id, error);
+        if (!finish(*opened, reader)) return false;
+        if (!added) {
+            say("The soundtrack was not added: " + error, true);
+            refresh(app);
+            return false;
+        }
+    }
+    refresh(app);
+    say("The soundtrack \"" + name + "\" was added with " + std::to_string(songs.size()) +
+            (songs.size() == 1 ? " song" : " songs") + ". The dashboard's Music and the games that offer custom "
+            "soundtracks list it.",
+        false);
+    return true;
+}
+
+bool xbox_saves_page::export_soundtrack(imgui_emusyne_app &app, u32 id, const std::string &folder) {
+    std::string error;
+    u32 files = 0;
+    std::shared_ptr<void> owner;
+    disc_reader reader;
+    std::optional<EmuThread::Guard> guard;
+    if (!manager) guard.emplace(app.emu_thread);
+    std::unique_ptr<xbox_save_files::opened_disk> opened = open(app, false, owner, reader);
+    if (!opened) {
+        if (!blocked.empty()) say(blocked, true);
+        return false;
+    }
+    const std::filesystem::path to(std::u8string(folder.begin(), folder.end()));
+    std::error_code ec;
+    std::filesystem::create_directories(to, ec);
+    const bool ok = xbox_soundtracks::export_songs(opened->e, id, [&](const std::string &name, std::span<const u8> bytes) {
+        const std::filesystem::path out = to / std::filesystem::path(std::u8string(name.begin(), name.end()));
+        std::FILE *f = nullptr;
+#if defined(_WIN32)
+        f = _wfopen(out.c_str(), L"wb");
+#else
+        f = std::fopen(out.c_str(), "wb");
+#endif
+        const bool wrote = f && std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+        if (f) std::fclose(f);
+        files += wrote;
+        return wrote;
+    }, error);
+    static_cast<void>(finish(*opened, reader));
+    if (!ok) {
+        say("The soundtrack was not exported: " + error, true);
+        return false;
+    }
+    say(std::to_string(files) + (files == 1 ? " song" : " songs") + " exported to " + folder + ".", false);
+    return true;
+}
+
+bool xbox_saves_page::remove_soundtrack(imgui_emusyne_app &app, u32 id) {
+    std::string error;
+    {
+        std::shared_ptr<void> owner;
+        disc_reader reader;
+        std::optional<EmuThread::Guard> guard;
+        if (!manager) guard.emplace(app.emu_thread);
+        std::unique_ptr<xbox_save_files::opened_disk> opened = open(app, true, owner, reader);
+        if (!opened) {
+            if (!blocked.empty()) say(blocked, true);
+            return false;
+        }
+        const bool removed = xbox_soundtracks::remove(opened->e, id, error);
+        if (!finish(*opened, reader)) return false;
+        if (!removed) {
+            say("The soundtrack was not deleted: " + error, true);
+            return false;
+        }
+    }
+    refresh(app);
+    say("The soundtrack was deleted.", false);
     return true;
 }
 
@@ -1062,7 +1184,55 @@ void imgui_emusyne_app::render_xbox_saves_page(xbox_saves_page &page) {
             ImGui::PopID();
         }
     }
+    // The custom soundtracks (the dashboard's Music): WMA files in, a soundtrack's songs out, one deleted.
+    i64 soundtrack_export = -1, soundtrack_delete = -1;
+    bool soundtrack_add = false;
+    if (usable) {
+        const std::string header = "Custom soundtracks  (" + std::to_string(page.soundtracks.soundtracks.size()) + ")###soundtracks";
+        if (ImGui::CollapsingHeader(header.c_str())) {
+            ImGui::TextDisabled("The dashboard's Music, and the games that let you choose your own music, play these.");
+            if (!page.soundtracks.soundtracks.empty() && ImGui::BeginTable("soundtracks", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit)) {
+                ImGui::TableSetupColumn("Soundtrack", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("Songs");
+                ImGui::TableSetupColumn("Length");
+                ImGui::TableSetupColumn("");
+                ImGui::TableHeadersRow();
+                for (const xbox_soundtracks::soundtrack &st : page.soundtracks.soundtracks) {
+                    ImGui::PushID(static_cast<int>(st.id));
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(st.name.c_str());
+                    ImGui::TableNextColumn();
+                    ImGui::Text("%zu", st.songs.size());
+                    ImGui::TableNextColumn();
+                    ImGui::Text("%u:%02u", st.milliseconds / 60000, st.milliseconds / 1000 % 60);
+                    ImGui::TableNextColumn();
+                    if (ImGui::SmallButton("Export...")) soundtrack_export = st.id;
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Delete")) soundtrack_delete = st.id;
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+            }
+            static char name[64] = "My soundtrack";
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
+            ImGui::InputText("##soundtrack_name", name, sizeof name);
+            ImGui::SameLine();
+            if (ImGui::Button("Add WMA files as this soundtrack...")) soundtrack_add = true;
+            if (soundtrack_add) page.pending_soundtrack_name = name;
+            ImGui::TextDisabled("WMA 1 or 2 files, as the Xbox's games play. Other music: copy an audio CD in the dashboard.");
+        }
+    }
     if (usable) ImGui::EndChild();
+    if (soundtrack_add) {
+        const std::vector<std::string> files = open_files_dialog("WMA songs for the soundtrack", "", {"*.wma"}, "WMA songs");
+        if (!files.empty()) page.import_soundtrack(*this, page.pending_soundtrack_name, files);
+    }
+    if (soundtrack_export >= 0) {
+        const std::string folder = folder_dialog("Export the soundtrack's songs to a folder", "");
+        if (!folder.empty()) page.export_soundtrack(*this, static_cast<u32>(soundtrack_export), folder);
+    }
+    if (soundtrack_delete >= 0) page.remove_soundtrack(*this, static_cast<u32>(soundtrack_delete));
 
     if (!export_title.empty()) {
         const std::string suggested = page.export_path(*this, export_title, export_save);
