@@ -579,6 +579,17 @@ bool core::display_write(u32 offset, u32 value, char *why, size_t why_size) {
             if (mask != 7) report_unmodelled("xbox360 Xenos GPU", "DC_LUT_WRITE_EN_MASK other than 7: the entry written whole", mask);
             lut[lut_index] = v & 0x3fffffffu;
             lut_index = (lut_index + 1) & (LUT_ENTRIES - 1);
+            // XBOX360_LUT_TRACE=1 (a debugging aid): each whole table written (its last entry), where it
+            // differs from the one printed before: its green at nine points of 255.
+            if (static const bool lut_trace = test_env("XBOX360_LUT_TRACE") != nullptr; lut_trace && lut_index == 0) {
+                static std::array<u32, LUT_ENTRIES> printed{};
+                if (printed != lut) {
+                    printed = lut;
+                    std::fprintf(stderr, "[xbox360 lut] table written: green at 0,32,...,224,255 of 1023:");
+                    for (u32 n : {0u, 32u, 64u, 96u, 128u, 160u, 192u, 224u, 255u}) std::fprintf(stderr, " %u", (lut[n] >> 10) & 1023);
+                    std::fprintf(stderr, " (red at 128 %u, blue %u)\n", (lut[128] >> 20) & 1023, lut[128] & 1023);
+                }
+            }
             break;
         }
         case 0x64a0: // DC_LUT_AUTOFILL: bit 0 fills the table as a straight line; libxenon and the

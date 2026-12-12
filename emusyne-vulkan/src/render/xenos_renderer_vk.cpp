@@ -2654,6 +2654,10 @@ void xenos_renderer::write_dumps(in_flight &slot) {
                     for (u32 k = 0; k < 3; ++k) rgb[3 * i + k] = static_cast<u8>((w[i] >> (10 * k + 2)) & 0xff);
             } else {
                 for (size_t i = 0; i < n; ++i) rgb[3 * i] = p[4 * i], rgb[3 * i + 1] = p[4 * i + 1], rgb[3 * i + 2] = p[4 * i + 2];
+                // Its fourth byte too (d<draw>_colour_4th.pgm).
+                std::vector<u8> fourth(n);
+                for (size_t i = 0; i < n; ++i) fourth[i] = p[4 * i + 3];
+                write("d" + std::to_string(d.draw) + "_colour_4th.pgm", "P5", d.colour_width, d.colour_height, fourth);
             }
             write("d" + std::to_string(d.draw) + "_colour.ppm", "P6", d.colour_width, d.colour_height, rgb);
             free_buffer(d.colour);
