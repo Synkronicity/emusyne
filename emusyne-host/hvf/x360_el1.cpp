@@ -207,6 +207,7 @@ bool ensure_common() {
                  symbol_info.dli_sname ? symbol_info.dli_sname : "?",
                  static_cast<unsigned long long>(saved.pc - reinterpret_cast<uint64_t>(symbol_info.dli_saddr)),
                  file);
+    if (PPC::host_mmu::active()) PPC::host_mmu::describe_unowned(fault.address);
     std::abort();
 }
 
@@ -602,6 +603,18 @@ void x360_kick(void *, uint64_t pc, const timer_registers &registers) {
 
 bool install_x360_memory(jsm_system &machine) {
     state.machine = &machine;
+    // This machine's own mappings: what the last machine in this process registered went with its VM
+    // (a game switch in the GUI). Its RAM file's spans were kept, and the next machine's RAM file
+    // opens on the same descriptor: the lookup (x86_resident.h mappings::map) took the old span,
+    // whose host memory the new VM does not hold, so the first dispatch fault in the aperture mapped
+    // nothing and aborted as unowned (2026-12-11, every second game). Its slot pages' pool freed too.
+    mapping.files.clear();
+    mapping.slot_pages.clear();
+    mapping.aliases_used = 0;
+    if (mapping.slot_pool) {
+        ::munmap(mapping.slot_pool, slot_page_bytes * slot_page_capacity);
+        mapping.slot_pool = nullptr;
+    }
     if (PPC::host_mmu::active()) {
         void *pool = ::mmap(nullptr, slot_page_bytes * slot_page_capacity, PROT_READ | PROT_WRITE,
                             MAP_ANON | MAP_PRIVATE, -1, 0);

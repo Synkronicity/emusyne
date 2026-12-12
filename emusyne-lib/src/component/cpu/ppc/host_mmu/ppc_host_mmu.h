@@ -100,5 +100,8 @@ bool write_log_reprotect(const u64 *bits, size_t pages);
 bool write_log_take_foreign();
 u8 *host_view();
 void print_counters();
+// An unowned fault's diagnosis (a fault the layer did not claim): the faulting thread's vCPU record,
+// its current context and aperture, every record's, and the context whose aperture holds `address`.
+void describe_unowned(u64 address);
 
 } // namespace PPC::host_mmu

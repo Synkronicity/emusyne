@@ -19926,6 +19926,14 @@ static int vulkan_main(imgui_emusyne_app &app) {
             if (app.fsys && app.fsys->sys) app.fsys->sys->get_framevars(fv);
             return fv.master_frame;
         };
+        ui.load_game = [&app](const std::string &spec) {
+            jsm::systems system;
+            char path[sizeof(app.startup_load_path)];
+            if (!parse_load_spec(spec.c_str(), system, path, sizeof(path))) return false;
+            std::fprintf(stderr, "[ui-script] loading %s\n", path);
+            app.load_path_for_system(system, path, false);
+            return true;
+        };
     }
 #if defined(VK_NO_PROTOTYPES) && defined(__ANDROID__)
 #if EMUSYNE_TURNIP

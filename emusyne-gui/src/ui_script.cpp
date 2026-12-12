@@ -176,6 +176,11 @@ void ui_script::step(ImGuiIO &io, console_ui &console, bool &quit) {
         std::getline(words, rest);
         if (!rest.empty() && rest.front() == ' ') rest.erase(0, 1);
         dialog_answers.push_back(rest);
+    } else if (verb == "load") {
+        std::string rest;
+        std::getline(words, rest);
+        if (!rest.empty() && rest.front() == ' ') rest.erase(0, 1);
+        if (rest.empty() || !load_game || !load_game(rest)) bad();
     } else if (verb == "shot") {
         words >> shot_path;
         if (shot_path.empty()) bad();

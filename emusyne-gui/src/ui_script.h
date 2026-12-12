@@ -18,6 +18,8 @@ struct ui_script {
     void taken() { shot_path.clear(); }
     // The running machine's frame (its framevars' master_frame), for `until`: 0 with none.
     std::function<u64()> guest_frame;
+    // `load SYSTEM:PATH`: starts that game as the --load switch would (a game switch, scripted).
+    std::function<bool(const std::string &)> load_game;
 
 private:
     struct held_key {

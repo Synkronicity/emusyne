@@ -324,6 +324,50 @@ void print_counters() {
     std::fprintf(stderr, "\n");
 }
 
+void describe_unowned(u64 address) {
+    const auto range = [](const window_context *c, u64 &from, u64 &to) {
+        from = c && c->dispatch ? reinterpret_cast<u64>(c->dispatch) : 0;
+        to = from ? from + HOST_DISPATCH_TOTAL_BYTES : 0;
+    };
+    u64 from, to;
+    const vcpu_state &mine = vcpu();
+    range(mine.current, from, to);
+    std::fprintf(stderr, "[ppc-hostmmu] unowned %llx: this thread's vCPU record %td, its context %p (key %llx) aperture %llx-%llx; "
+                         "dispatch %s, machine %p\n",
+                 static_cast<unsigned long long>(address), &mine - g_vcpus, static_cast<const void *>(mine.current),
+                 static_cast<unsigned long long>(mine.current ? mine.current->key : ~0ull), static_cast<unsigned long long>(from),
+                 static_cast<unsigned long long>(to), g_dispatch.enabled ? "on" : "off", static_cast<const void *>(g_backing.machine));
+    for (u32 i = 0; i < VCPUS; ++i) {
+        range(g_vcpus[i].current, from, to);
+        std::fprintf(stderr, "[ppc-hostmmu]   record %u: context %p (key %llx) aperture %llx-%llx\n", i, static_cast<const void *>(g_vcpus[i].current),
+                     static_cast<unsigned long long>(g_vcpus[i].current ? g_vcpus[i].current->key : ~0ull), static_cast<unsigned long long>(from),
+                     static_cast<unsigned long long>(to));
+    }
+    size_t holders = 0;
+    for (const window_context *c : g_context_set.all) {
+        range(c, from, to);
+        if (address >= from && address < to) {
+            ++holders;
+            std::fprintf(stderr, "[ppc-hostmmu]   the context holding it: %p (key %llx)\n", static_cast<const void *>(c),
+                         static_cast<unsigned long long>(c->key));
+        }
+    }
+    std::fprintf(stderr, "[ppc-hostmmu]   %zu contexts, %zu holding the address\n", g_context_set.all.size(), holders);
+    // The dispatch fault's steps again (handle_host_dispatch_fault), to say which refused.
+    range(mine.current, from, to);
+    if (g_dispatch.enabled && address >= from && address < to) {
+        const u8 bank = static_cast<u8>((address - from) / HOST_DISPATCH_APERTURE_BYTES);
+        void *fallback = policy_dispatch_fallback(bank);
+        const bool refreshed = refresh_dispatch_fallback(bank, fallback);
+        errno = 0;
+        void *mapped = refreshed ? map_memory(reinterpret_cast<void *>(address & ~u64{4095}), 4096, PROT_READ, MAP_FIXED | MAP_SHARED,
+                                              g_backing.ram_fd, static_cast<u64>(g_dispatch.fallback_file_offset))
+                                 : nullptr;
+        std::fprintf(stderr, "[ppc-hostmmu]   bank %u: fallback %p, refreshed %d; mapped %p (errno %d); ram fd %d, fallback at file offset %llx\n",
+                     bank, fallback, refreshed, mapped, errno, g_backing.ram_fd, static_cast<unsigned long long>(g_dispatch.fallback_file_offset));
+    }
+}
+
 void bind_thread(unsigned index) {
     if (index < VCPUS) bind_vcpu(index);
 }
