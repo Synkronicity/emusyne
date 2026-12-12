@@ -823,6 +823,8 @@ struct core final : jsm_system {
     // states and hottest blocks; XBOX360_GUEST_PROFILE_CODE=folder also gets the code round the
     // hottest (a .bin each, named by its first address, for a disassembler).
     u64 profile_from{}, profile_to{}, profile_us{100};
+    // XBOX360_TLB_CENSUS=from,to: the TLB's census (PPC::tlb_census_start) over those frames.
+    u64 tlb_census_from{}, tlb_census_to{};
     // XBOX360_GUEST_PROFILE=@file,frames[,us]: the window starts at the frame after that file appears.
     std::string profile_trigger;
     u64 profile_count{};

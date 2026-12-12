@@ -410,6 +410,12 @@ void core::reset() {
     profile_stop();
     profile_from = profile_to = 0;
     profile_trigger.clear();
+    tlb_census_from = tlb_census_to = 0;
+    if (const char *e = test_env("XBOX360_TLB_CENSUS")) {
+        char *end{};
+        tlb_census_from = std::strtoull(e, &end, 0);
+        tlb_census_to = end && *end == ',' ? std::strtoull(end + 1, nullptr, 0) : tlb_census_from + 600;
+    }
     if (const char *e = test_env("XBOX360_GUEST_PROFILE")) {
         char *end{};
         if (e[0] == '@') {
@@ -3462,6 +3468,10 @@ u32 core::finish_frame() {
     if (profile_to) {
         if (frames == profile_from) profile_start();
         if (frames == profile_to) profile_stop();
+    }
+    if (tlb_census_to) {
+        if (frames == tlb_census_from) PPC::tlb_census_start();
+        if (frames == tlb_census_to) PPC::tlb_census_report();
     }
     // Resolves not waited for in real time; the fixed clock waits at each (its order exact).
     // XBOX360_SYNC_RESOLVES=1: waited for in real time too.

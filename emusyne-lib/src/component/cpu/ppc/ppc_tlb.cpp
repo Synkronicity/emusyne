@@ -1,8 +1,13 @@
 #include "helpers/report_unmodelled.h"
 #include "ppc.h"
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
 // The Cell-family PPE's software-loaded TLB, as the Xenon's boot code uses it. Register layouts are
 // from CBE Registers v1.5 12.1.10-12.1.12 (IBM numbering: bit 0 is the most significant, so IBM bit
@@ -87,9 +92,198 @@ u32 core::large_page_shift(bool lp) {
 
 tlb_event_counts tlb_counts;
 
+// XBOX360_TLB_CENSUS: every commit and drop in the window, by page (a test switch). A commit is the
+// hypervisor's reload serving a miss: SRR0 and DAR then are the miss's code and address. What each
+// brought: the page the TLB held already (a store's C bit), one back after its eviction from the
+// victims, one back after a tlbie, or one not dropped in the window (new, or dropped before it).
+std::atomic<bool> tlb_census_on{false};
+namespace {
+enum : u8 { DROP_NONE, DROP_EVICTED, DROP_TLBIE, DROP_OTHER };
+thread_local u8 census_why = DROP_OTHER;
+struct census_page {
+    u32 commits{}, held{}, after_eviction{}, after_tlbie{};
+    u8 last_drop{};
+    u64 drop_ns{}, ea{};
+};
+struct census_code {
+    u64 commits{}, dar_lo{~0ull}, dar_hi{};
+    u32 threads{};
+};
+struct census_state {
+    std::mutex lock;
+    u64 start_ns{};
+    std::unordered_map<u64, census_page> pages;
+    std::unordered_map<u64, census_code> by_pc, tlbie_by_pc;
+    u64 commits{}, by_size[4]{}, by_thread[6]{}, data{}, fetch{}, neither{};
+    u64 held{}, after_eviction{}, after_tlbie{}, after_other{}, fresh{};
+    u64 drops[4]{}, tlbies{}, class_tlbies{};
+    std::vector<u32> eviction_gap_us, tlbie_gap_us;
+};
+census_state tlb_census;
+u64 census_now() {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+u64 census_key(const tlb_entry &e) {
+    const u64 size = e.shift == 12 ? 0 : e.shift == 16 ? 1 : e.shift == 20 ? 2 : 3;
+    return static_cast<u64>(e.lpid) << 55 | size << 53 | (e.vsid & ((1ull << 37) - 1)) << 16 | (e.offset_page & 0xffff);
+}
+void census_drop(const tlb_entry &e) {
+    if (!tlb_census_on.load(std::memory_order_relaxed) || !e.valid()) return;
+    const std::lock_guard held(tlb_census.lock);
+    const u8 why = census_why ? census_why : DROP_OTHER;
+    ++tlb_census.drops[why];
+    census_page &p = tlb_census.pages[census_key(e)];
+    p.last_drop = why;
+    p.drop_ns = census_now();
+}
+} // namespace
+
+void tlb_census_start() {
+    const std::lock_guard held(tlb_census.lock);
+    tlb_census.pages.clear();
+    tlb_census.by_pc.clear();
+    tlb_census.tlbie_by_pc.clear();
+    tlb_census.eviction_gap_us.clear();
+    tlb_census.tlbie_gap_us.clear();
+    tlb_census.commits = tlb_census.data = tlb_census.fetch = tlb_census.neither = 0;
+    tlb_census.held = tlb_census.after_eviction = tlb_census.after_tlbie = tlb_census.after_other = tlb_census.fresh = 0;
+    tlb_census.tlbies = tlb_census.class_tlbies = 0;
+    for (u64 &n : tlb_census.by_size) n = 0;
+    for (u64 &n : tlb_census.by_thread) n = 0;
+    for (u64 &n : tlb_census.drops) n = 0;
+    tlb_census.start_ns = census_now();
+    tlb_census_on.store(true, std::memory_order_release);
+    std::fprintf(stderr, "[tlb census] started\n");
+}
+
+void tlb_census_report() {
+    if (!tlb_census_on.exchange(false, std::memory_order_acq_rel)) return;
+    const std::lock_guard held(tlb_census.lock);
+    census_state &c = tlb_census;
+    const double seconds = static_cast<double>(census_now() - c.start_ns) / 1e9;
+    const auto per_s = [&](u64 n) { return static_cast<double>(n) / std::max(seconds, 1e-9); };
+    const auto median_ms = [](std::vector<u32> &v) {
+        if (v.empty()) return 0.0;
+        std::nth_element(v.begin(), v.begin() + static_cast<long>(v.size() / 2), v.end());
+        return v[v.size() / 2] / 1000.0;
+    };
+    const auto within = [](const std::vector<u32> &v, u32 us) {
+        return static_cast<u64>(std::count_if(v.begin(), v.end(), [&](u32 g) { return g <= us; }));
+    };
+    u64 once = 0, hist[5]{}, most = 0, most_ea = 0;
+    for (const auto &[key, p] : c.pages) {
+        if (!p.commits) continue;
+        once += p.commits == 1;
+        ++hist[p.commits == 1 ? 0 : p.commits == 2 ? 1 : p.commits <= 5 ? 2 : p.commits <= 20 ? 3 : 4];
+        if (p.commits > most) most = p.commits, most_ea = p.ea;
+    }
+    const u64 pages = hist[0] + hist[1] + hist[2] + hist[3] + hist[4];
+    std::fprintf(stderr, "[tlb census] %.1f s: %llu commits (%.0f a second; 4 KB %llu, 64 KB %llu, 1 MB %llu, 16 MB %llu) of %llu pages\n",
+                 seconds, (unsigned long long)c.commits, per_s(c.commits), (unsigned long long)c.by_size[0], (unsigned long long)c.by_size[1],
+                 (unsigned long long)c.by_size[2], (unsigned long long)c.by_size[3], (unsigned long long)pages);
+    std::fprintf(stderr, "[tlb census]   by thread: %llu %llu %llu %llu %llu %llu\n", (unsigned long long)c.by_thread[0],
+                 (unsigned long long)c.by_thread[1], (unsigned long long)c.by_thread[2], (unsigned long long)c.by_thread[3],
+                 (unsigned long long)c.by_thread[4], (unsigned long long)c.by_thread[5]);
+    std::fprintf(stderr, "[tlb census]   what a commit brought: the page held already (C bit) %llu; back after its eviction from the victims %llu "
+                         "(median %.1f ms after; within 10 ms %llu, 100 ms %llu, 1 s %llu); back after a tlbie %llu (median %.1f ms after); "
+                         "back after another drop %llu; not dropped in the window %llu\n",
+                 (unsigned long long)c.held, (unsigned long long)c.after_eviction, median_ms(c.eviction_gap_us),
+                 (unsigned long long)within(c.eviction_gap_us, 10000), (unsigned long long)within(c.eviction_gap_us, 100000),
+                 (unsigned long long)within(c.eviction_gap_us, 1000000), (unsigned long long)c.after_tlbie, median_ms(c.tlbie_gap_us),
+                 (unsigned long long)c.after_other, (unsigned long long)c.fresh);
+    std::fprintf(stderr, "[tlb census]   commits a page: 1: %llu pages, 2: %llu, 3-5: %llu, 6-20: %llu, more: %llu (most %llu, at %08llx)\n",
+                 (unsigned long long)hist[0], (unsigned long long)hist[1], (unsigned long long)hist[2], (unsigned long long)hist[3],
+                 (unsigned long long)hist[4], (unsigned long long)most, (unsigned long long)most_ea);
+    std::fprintf(stderr, "[tlb census]   drops: evicted from the victims %llu, by tlbie %llu (%llu tlbies, %llu of a whole class), other %llu; "
+                         "misses: data %llu, fetch %llu, neither %llu\n",
+                 (unsigned long long)c.drops[DROP_EVICTED], (unsigned long long)c.drops[DROP_TLBIE], (unsigned long long)c.tlbies,
+                 (unsigned long long)c.class_tlbies, (unsigned long long)c.drops[DROP_OTHER], (unsigned long long)c.data,
+                 (unsigned long long)c.fetch, (unsigned long long)c.neither);
+    std::unordered_map<u64, std::pair<u64, u64>> regions; // 16 MB: commits, pages
+    for (const auto &[key, p] : c.pages)
+        if (p.commits) {
+            auto &r = regions[p.ea >> 24];
+            r.first += p.commits;
+            ++r.second;
+        }
+    std::vector<std::pair<u64, std::pair<u64, u64>>> rr(regions.begin(), regions.end());
+    std::sort(rr.begin(), rr.end(), [](const auto &a, const auto &b) { return a.second.first > b.second.first; });
+    std::fprintf(stderr, "[tlb census]   by address (16 MB):\n");
+    for (size_t i = 0; i < rr.size() && i < 14; ++i)
+        std::fprintf(stderr, "[tlb census]     %08llx-%08llx: %llu commits, %llu pages\n", (unsigned long long)(rr[i].first << 24),
+                     (unsigned long long)((rr[i].first << 24) | 0xffffff), (unsigned long long)rr[i].second.first,
+                     (unsigned long long)rr[i].second.second);
+    const auto top = [](const std::unordered_map<u64, census_code> &m, const char *title, size_t most_rows) {
+        std::vector<std::pair<u64, census_code>> v(m.begin(), m.end());
+        std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second.commits > b.second.commits; });
+        std::fprintf(stderr, "[tlb census]   %s\n", title);
+        for (size_t i = 0; i < v.size() && i < most_rows; ++i)
+            std::fprintf(stderr, "[tlb census]     %08llx: %llu (threads %02x; addresses %08llx-%08llx)\n", (unsigned long long)v[i].first,
+                         (unsigned long long)v[i].second.commits, v[i].second.threads, (unsigned long long)v[i].second.dar_lo,
+                         (unsigned long long)v[i].second.dar_hi);
+    };
+    top(c.by_pc, "by the missing code (SRR0):", 30);
+    top(c.tlbie_by_pc, "tlbie's callers (SRR0, the call into the hypervisor):", 12);
+}
+
+void core::census_commit(const tlb_entry &e, u32 ti) {
+    if (!tlb_census_on.load(std::memory_order_relaxed) || !e.valid()) return;
+    bool already = false;
+    for (u32 way = 0; way < TLB_WAYS; ++way) {
+        const tlb_entry &o = shared->tlb[ti * TLB_WAYS + way];
+        if (o.valid() && o.vsid == e.vsid && o.lpid == e.lpid && o.shift == e.shift && o.offset_page == e.offset_page) already = true;
+    }
+    const u64 off = static_cast<u64>(e.offset_page);
+    u64 ea;
+    u8 kind;
+    if (((regs.dar & 0x0fffffffull) >> e.shift) == off) ea = regs.dar, kind = 0;
+    else if (((regs.srr0 & 0x0fffffffull) >> e.shift) == off) ea = regs.srr0, kind = 1;
+    else {
+        u64 esid[1]{};
+        ea = (esids_for_vsid(e.vsid, esid, 1) ? esid[0] << 28 : 0) | off << e.shift;
+        kind = 2;
+    }
+    const u64 now = census_now();
+    const std::lock_guard held(tlb_census.lock);
+    census_state &c = tlb_census;
+    ++c.commits;
+    ++c.by_size[e.shift == 12 ? 0 : e.shift == 16 ? 1 : e.shift == 20 ? 2 : 3];
+    if (regs.pir < 6) ++c.by_thread[regs.pir];
+    ++(kind == 0 ? c.data : kind == 1 ? c.fetch : c.neither);
+    census_page &p = c.pages[census_key(e)];
+    if (!p.ea) p.ea = ea;
+    ++p.commits;
+    if (already) ++c.held;
+    else if (p.last_drop == DROP_EVICTED) {
+        ++c.after_eviction;
+        c.eviction_gap_us.push_back(static_cast<u32>(std::min<u64>((now - p.drop_ns) / 1000, 0xffffffffu)));
+    } else if (p.last_drop == DROP_TLBIE) {
+        ++c.after_tlbie;
+        c.tlbie_gap_us.push_back(static_cast<u32>(std::min<u64>((now - p.drop_ns) / 1000, 0xffffffffu)));
+    } else if (p.last_drop == DROP_OTHER) ++c.after_other;
+    else ++c.fresh;
+    p.last_drop = DROP_NONE;
+    census_code &code = c.by_pc[regs.srr0];
+    ++code.commits;
+    code.threads |= 1u << (regs.pir & 31);
+    code.dar_lo = std::min(code.dar_lo, ea);
+    code.dar_hi = std::max(code.dar_hi, ea);
+}
+
+void core::census_tlbie(bool whole_class) {
+    if (!tlb_census_on.load(std::memory_order_relaxed)) return;
+    const std::lock_guard held(tlb_census.lock);
+    ++tlb_census.tlbies;
+    tlb_census.class_tlbies += whole_class;
+    census_code &code = tlb_census.tlbie_by_pc[regs.srr0];
+    ++code.commits;
+    code.threads |= 1u << (regs.pir & 31);
+}
+
 void core::tlb_drop(u32 slot) {
     tlb_entry &e = shared->tlb[slot];
     if (!e.valid()) return;
+    census_drop(e);
     e.vpn &= ~1ull;
     const bool edge = e.vsid == 0 && shared->tlb_vsid0 == 1;
     shared->tlb_vsid0 -= e.vsid == 0;
@@ -107,6 +301,7 @@ void core::tlb_drop(u32 slot) {
 void core::tlb_victim_drop(u32 cls, u32 i) {
     tlb_entry &e = shared->tlb_victim[cls][i];
     if (!e.valid()) return;
+    census_drop(e);
     e.vpn &= ~1ull;
     const u64 begin = static_cast<u64>(e.offset_page) << e.shift;
     tlb_changed({mapping_change::tlb_entry, e.vsid, begin, begin + (1ull << e.shift), false});
@@ -178,6 +373,7 @@ void core::tlb_commit_held() {
              static_cast<unsigned long long>(rpn), (1u << e.shift) >> 10);
         return;
     }
+    census_commit(e, ti);
     // XBOX360_TLB_RETURNS=1: how many commits bring back an entry this class lost to an earlier
     // commit, among the last 32 it lost (what a larger TLB would have kept), now and then.
     static const bool victim_stats = std::getenv("XBOX360_TLB_RETURNS") != nullptr;
@@ -238,7 +434,9 @@ void core::tlb_commit_held() {
             // Pushed out by another entry: on into the class's victims, no notice, it still
             // translates. (An entry written invalid over it is an invalidation: it goes.)
             const u32 at = shared->tlb_victim_next[ti]++ % core_shared::TLB_VICTIMS;
+            census_why = DROP_EVICTED;
             tlb_victim_drop(ti, at);
+            census_why = DROP_OTHER;
             shared->tlb_victim[ti][at] = old;
             old.vpn &= ~1ull;
             for (u32 i = 0; i < shared->tlb_valid_count; ++i)
@@ -378,6 +576,11 @@ void core::tlb_invalidate(u64 rb, bool large, bool) {
 }
 
 void core::tlb_invalidate_held(u64 rb, bool large) {
+    census_why = DROP_TLBIE;
+    struct reset_why {
+        ~reset_why() { census_why = DROP_OTHER; }
+    } reset;
+    census_tlbie((rb >> 11) & 1);
     tlb_counts.invalidations.fetch_add(1, std::memory_order_relaxed);
     if ((rb >> 11) & 1) {
         tlb_counts.class_invalidations.fetch_add(1, std::memory_order_relaxed);

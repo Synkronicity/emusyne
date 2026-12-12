@@ -197,6 +197,11 @@ struct tlb_event_counts {
     std::array<std::atomic<u64>, 4> commits_by_size{};
 };
 extern tlb_event_counts tlb_counts;
+// XBOX360_TLB_CENSUS=from,to (frames; the Xbox 360 machine starts it and prints it, ppc_tlb.cpp): every
+// commit and drop of a TLB entry in the window, by page, thread, address and code. A test switch.
+extern std::atomic<bool> tlb_census_on;
+void tlb_census_start();
+void tlb_census_report();
 
 struct tlb_entry {
     u64 vpn{}, rpn{};  // the TLB_VPN and TLB_RPN words as committed; V is vpn's low bit
@@ -550,6 +555,9 @@ private:
     // it) only note what they change; the notices go out once the write is over. Sent inside it,
     // they take the machine's lock while a reader holding that lock waits on the write.
     void tlb_commit_held();
+    // XBOX360_TLB_CENSUS's records (ppc_tlb.cpp): a commit about to be made at class `ti`, a tlbie.
+    void census_commit(const tlb_entry &e, u32 ti);
+    void census_tlbie(bool whole_class);
     void tlb_invalidate_held(u64 rb, bool large);
     void tlb_changed(const mapping_change &change) { tlb_notices.push_back(change); }
     void send_tlb_notices();
