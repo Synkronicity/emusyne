@@ -75,7 +75,8 @@ u32 device::audio_track_of(u32 lba) const {
     return n;
 }
 
-// The 12 bytes of a sector's Q sub-channel (mode 1: its track, index and times).
+// The 12 bytes of a sector's Q sub-channel (mode 1: its track, index and times). Index 1 and a time counting up from
+// the track's start: attach_audio's tracks have no pregaps.
 void device::audio_q(u32 lba, u8 *q) const {
     const u32 track = audio_track_of(lba);
     const u32 relative = lba - std::min(lba, audio_tracks[track].start);

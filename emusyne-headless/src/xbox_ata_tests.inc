@@ -172,7 +172,7 @@ int ata_test() {
         auto cd_board=std::make_unique<XBOX::core>(system_config{});auto &c=*cd_board;c.describe_io();
         multi_file_set cd;
         read_file_buf &folder=cd.files.emplace_back();std::snprintf(folder.name,sizeof folder.name,"music");folder.reference_only=true;
-        for(int t=0;t<2;++t){cd_track_desc d{};d.track_no=t+1;d.mode=0;d.stored_sector_size=2352;d.disc_fad=150u+(t?3u:0u);d.data_frames=t?2u:3u;cd.disc_toc.push_back(d);}
+        for(int t=0;t<2;++t){cd_track_desc d{};d.track_no=t+1;d.mode=0;d.stored_sector_size=2352;d.disc_fad=150u+(t?3u:0u);d.idx0_file_lba=d.idx1_file_lba=t?3u:0u;d.data_frames=t?2u:3u;cd.disc_toc.push_back(d);}
         cd.disc_rd.ctx=&cd;cd.disc_rd.bytes=5*2352;
         cd.disc_rd.read_bytes=[](void*,u64 offset,u8 *out,u64 bytes){if(offset+bytes>5*2352)return false;for(u64 n=0;n<bytes;++n)out[n]=u8((offset+n)*7);return true;};
         auto &drive=c.pios.optical_drive;drive.disc_drive.insert_disc(&c,drive,cd);
@@ -207,6 +207,9 @@ int ata_test() {
         check(o.command(position,12,in,out)==0 && in.size()==16 && in[4]==1 && in[6]==2 && in[11]==4 && in[15]==1,"READ SUB-CHANNEL: the last sector read, its track and place in it");
         drive.disc_drive.remove_disc(&c);
         check(!drive.disc_drive.media_present && o.audio_tracks.empty() && !o.present(),"the audio CD comes out");
+        cd.disc_toc[1].idx0_file_lba=3;cd.disc_toc[1].idx1_file_lba=5; // a stored pregap before track 2
+        drive.disc_drive.insert_disc(&c,drive,cd);
+        check(!drive.disc_drive.media_present && o.audio_tracks.empty(),"an audio CD image with a pregap is not taken");
     }
     {
         // A folder of WAV files as a CD (frontend audio_cd_folder): their order, a rate a CD cannot take, mono.

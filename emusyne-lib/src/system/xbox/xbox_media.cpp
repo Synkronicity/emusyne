@@ -170,9 +170,18 @@ void core::setup_media() {
             return t.mode == 0 && t.stored_sector_size == 2352;
         });
         if (audio && files.disc_rd.read_bytes) {
-            // An audio CD: its tracks from LBA 0 (FAD 150), back to back.
+            // An audio CD: its tracks from LBA 0 (FAD 150), back to back, each stored where it plays (the reader's
+            // offset is LBA * 2352). An image with pregaps or gaps between its tracks is not taken.
             std::vector<SCSI::device::audio_track> tracks;
-            for (const cd_track_desc &t : files.disc_toc) tracks.push_back({t.disc_fad - 150, t.data_frames});
+            u32 at = 0;
+            for (const cd_track_desc &t : files.disc_toc) {
+                if (t.disc_fad != at + 150 || t.idx0_file_lba != at || t.idx1_file_lba != at) {
+                    std::fprintf(stderr, "Xbox DVD: an audio CD image with pregaps or gaps between its tracks is not read; a folder of songs is\n");
+                    return;
+                }
+                tracks.push_back({at, t.data_frames});
+                at += t.data_frames;
+            }
             if (!board.ata.attach_audio_cd(std::move(tracks), files.disc_rd, files.disc_source, &read_disc_image, &board, error)) {
                 std::fprintf(stderr, "Xbox DVD: %s\n", error.c_str());
                 return;

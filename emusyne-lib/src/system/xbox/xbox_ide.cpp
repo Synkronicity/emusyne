@@ -186,13 +186,19 @@ u64 core::ide_service_ticks(const ATA::core &drive, size_t first, size_t bytes) 
             at += hdd_timing.phase_delay_ns(at, static_cast<u64>(drive.xfer_lba) + index, index, total, !drive.dma_to_host, drive.transfer_mode);
         return std::max<u64>(1, at - start);
     }
-    // The DVD: a READ(10), READ(12) or READ CD packet names its first block.
+    // The DVD: a READ(10), READ(12) or READ CD packet names its first block, READ CD MSF its first frame; an audio
+    // CD's sectors are 2352 bytes.
     const u8 *cdb = drive.cdb;
     const auto &disc = ata.optical;
     const u64 blocks = (disc.resident ? disc.resident->size() : disc.size_bytes) / 2048;
     if (blocks != dvd_timing.blocks()) dvd_timing.reset(blocks);
     u64 block = 0;
     if (cdb[0] == 0x28 || cdb[0] == 0xa8 || cdb[0] == 0xbe) block = (static_cast<u32>(cdb[2]) << 24) | (static_cast<u32>(cdb[3]) << 16) | (static_cast<u32>(cdb[4]) << 8) | cdb[5];
-    return std::max<u64>(1, dvd_timing.read_ns(start, block + first / 2048, (bytes + 2047) / 2048));
+    if (cdb[0] == 0xb9) {
+        const u64 frame = (cdb[3] * 60ull + cdb[4]) * 75ull + cdb[5];
+        block = frame >= 150 ? frame - 150 : 0;
+    }
+    const u64 sector = disc.audio_tracks.empty() ? 2048 : 2352;
+    return std::max<u64>(1, dvd_timing.read_ns(start, block + first / sector, (bytes + sector - 1) / sector));
 }
 }
