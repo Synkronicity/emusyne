@@ -169,6 +169,9 @@ struct imgui_emusyne_app {
     // Live-swap a medium into a specific IO slot of the RUNNING system (no reset), then remember
     // it. Used by the "Swap media" menu and the Media window's Insert buttons.
     void load_media_into_slot(physical_io_device &pio, const char *path);
+    // The Xbox's tray: a folder of songs goes in as an audio CD, which the dashboard plays and copies into a
+    // soundtrack. The tray opens, a disc in it comes out, and it closes. message: what happened, for the window.
+    bool insert_music_folder(const std::string &folder, std::string &message);
     void boot_bios_for_system(jsm::systems system);
     // `configuration`: the machine actually starting (a machine bundle's own); otherwise the
     // machine configured in Settings.
@@ -872,6 +875,13 @@ struct imgui_emusyne_app {
     // A saved machine to open (with this media) at the next frame, not inside a window's drawing.
     struct { std::string machine, media; } pending_machine_open;
     std::string load_error_title{};
+    std::string audio_cd_message{}; // what the last music folder put in the Xbox's drive came to
+    // A tray left open for the machine to see before it closes (insert_music_folder): the drive, its machine, and
+    // the machine's frame from which it closes.
+    physical_io_device *tray_close_drive{};
+    const void *tray_close_machine{};
+    u64 tray_close_frame{};
+    void close_tray_when_seen();
     std::string load_error_message{};
     // A system off on this host's platform (core_mode_off_here) that a startup load names: says how to
     // turn it on in the load-error window, where the GUI would otherwise exit. False for any other system.

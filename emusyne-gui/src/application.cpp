@@ -66,6 +66,7 @@ extern char **environ;
 #include "gamepad_input.h"
 #include "fps_camera_controls.h"
 #include "ui_script.h"
+#include "audio_cd_songs.h"
 #include "xr_quest.h"
 #include "head_tracking.h"
 #include "spatial_audio_mac.h"
@@ -11989,11 +11990,27 @@ void imgui_emusyne_app::render_media_window()
                                     pio.disc_drive.door_open = false;
                                 }
                             }
+                            // The Xbox's dashboard plays an audio CD and copies it into a soundtrack: a folder of
+                            // songs goes in as one.
+                            if (!media_present && pio.disc_drive.insert_disc && fsys->sys->kind == jsm::systems::XBOX &&
+                                ImGui::Button("Insert a Music Folder...")) {
+                                std::string folder;
+                                if (!ui_script_answer(folder)) {
+                                    const char *picked = tinyfd_selectFolderDialog("A folder of songs (WAV, FLAC, MP3) as an audio CD", start_path(loaded).c_str());
+                                    folder = picked ? picked : "";
+                                }
+                                std::string message;
+                                if (!folder.empty() && !insert_music_folder(folder, message)) show_app_notice("Audio CD", message.c_str());
+                                else if (!folder.empty()) audio_cd_message = message;
+                            }
                         } else if (pio.disc_drive.open_drive && ImGui::Button("Open Drive")) {
                             EmuThread::Guard guard(emu_thread);
                             pio.disc_drive.open_drive(fsys->sys);
                             pio.disc_drive.door_open = true;
+                            audio_cd_message.clear();
                         }
+                        if (!audio_cd_message.empty() && fsys->sys->kind == jsm::systems::XBOX)
+                            ImGui::TextWrapped("%s", audio_cd_message.c_str());
                         break;
                     case DDM_generic_attach:
                         if (media_present) {
@@ -14413,6 +14430,53 @@ bool imgui_emusyne_app::xbox_game_media(const char *path) const
     const resource_reference_description *slot = catalog.find_launch_resource_for_file_extension(
         *mode, std::filesystem::path(path).extension().string());
     return slot && !machine_anchor_resource(catalog.find_resource(slot->device_type_id, slot->resource_id));
+}
+
+bool imgui_emusyne_app::insert_music_folder(const std::string &folder, std::string &message)
+{
+    if (!fsys || !fsys->sys || fsys->sys->kind != jsm::systems::XBOX || folder.empty()) return false;
+    physical_io_device *drive = nullptr;
+    for (physical_io_device *pio : fsys->live_pios())
+        if (pio->kind == HID_DISC_DRIVE && pio->disc_drive.mechanism == DDM_tray) drive = pio;
+    if (!drive || !fsys->media_change_allowed(*drive)) {
+        message = "This machine's drive cannot change its disc now.";
+        return false;
+    }
+    // A step at a time, as by hand: each holds the machine only while it moves the tray or the disc.
+    if (!drive->disc_drive.door_open && drive->disc_drive.open_drive) {
+        EmuThread::Guard guard(emu_thread);
+        drive->disc_drive.open_drive(fsys->sys);
+        drive->disc_drive.door_open = true;
+    }
+    if (drive->disc_drive.media_present && drive->disc_drive.remove_disc) eject_media_with_recording(*drive);
+    audio_cd_last_note().clear();
+    load_media_into_slot(*drive, folder.c_str());
+    const bool in = drive->disc_drive.media_present;
+    // The tray closes once the machine has run a second with it open: a kernel that never saw it open would keep
+    // the last disc's contents.
+    tray_close_drive = drive;
+    tray_close_machine = fsys;
+    tray_close_frame = fsys->int_time.frames == ~u64(0) ? 0 : fsys->int_time.frames + 60;
+    message = in ? "The music folder is in the drive as an audio CD: the dashboard's Music plays it, and copies it into a soundtrack."
+                 : "The folder did not go in as an audio CD.";
+    if (!audio_cd_last_note().empty()) message += " " + audio_cd_last_note() + ".";
+    return in;
+}
+
+void imgui_emusyne_app::close_tray_when_seen()
+{
+    if (!tray_close_drive) return;
+    if (!fsys || fsys != tray_close_machine) {
+        tray_close_drive = nullptr;
+        return;
+    }
+    if (fsys->int_time.frames != ~u64(0) && fsys->int_time.frames < tray_close_frame) return;
+    physical_io_device &drive = *tray_close_drive;
+    tray_close_drive = nullptr;
+    if (!drive.disc_drive.door_open || !drive.disc_drive.close_drive) return;
+    EmuThread::Guard guard(emu_thread);
+    drive.disc_drive.close_drive(fsys->sys);
+    drive.disc_drive.door_open = false;
 }
 
 void imgui_emusyne_app::load_media_into_slot(physical_io_device &pio, const char *path)
@@ -18179,6 +18243,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // Live MT: mirror the pause conditions onto the emu thread (it only checks run_state itself), and
         // publish the fast-forward speed so the emu thread's pacer can skip its sleep while FF is held.
         // The core told first: a play() before the emu thread runs its next frame.
+        close_tray_when_seen();
         tell_core_running(fsys->run_state == FSS_play && !menu_open && !host_sleeping);
         if (gui_mt && emu_thread.running())
             emu_thread.set_paused(fsys->run_state != FSS_play || (menu_open && !benchmark_mode) || host_sleeping);

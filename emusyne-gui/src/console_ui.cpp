@@ -19,6 +19,7 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "tinyfiledialogs.h"
+#include "ui_script.h"
 #include "folder_dialog.h"
 
 #include "application.h"
@@ -5190,7 +5191,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     }
 
     // header: a section's title (empty: a divider), which the focus passes over.
-    enum menu_action { resume, save_state, load_state, view_slots, header, quick_option, present_option, rumble, fullscreen, full_gui, keep_running, game_scale, frame_limit, render_scale, scaling, stats, hard_disk, audio, controllers, settings, save_report, quit };
+    enum menu_action { resume, save_state, load_state, view_slots, header, quick_option, present_option, rumble, fullscreen, full_gui, keep_running, game_scale, frame_limit, render_scale, scaling, stats, hard_disk, music_folder, audio, controllers, settings, save_report, quit };
     const std::string game_id = app.fsys ? app.fsys->game_settings_id() : std::string();
     // The render scale, this game's own (Default: every game's) or every game's: Auto (Performance, Quality), or a
     // fixed multiple of the resolution, here up to 4x (xbox_catalog.cpp's values; 99 Auto (Quality), 109 1.5x and
@@ -5298,6 +5299,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         items.push_back({render_scale, "Resolution"});
         items.push_back({scaling, "Scaling"});
         if (app.can_change_xbox_disk()) items.push_back({hard_disk, "Change hard disk…"});
+        if (active) items.push_back({music_folder, "Put in a music folder as an audio CD…"});
     }
     items.push_back({header, ""});
     items.push_back({audio, get_audio_ui_strings().page_title});
@@ -5443,6 +5445,20 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     case quick_option: case present_option: case rumble: case fullscreen: case keep_running: step_item(item, 1); break;
     case full_gui: active ? full_gui_on(app) : set_full_gui(app, false); break;
     case hard_disk: app.open_xbox_disk_change(); break;
+    case music_folder: {
+        // The dashboard plays the CD, and copies it into a soundtrack.
+        std::string folder;
+        if (!ui_script_answer(folder)) {
+            const char *picked = tinyfd_selectFolderDialog("A folder of songs (WAV, FLAC, MP3) as an audio CD", nullptr);
+            folder = picked ? picked : "";
+        }
+        std::string message;
+        if (!folder.empty()) {
+            app.insert_music_folder(folder, message);
+            show_toast(message);
+        }
+        break;
+    }
     case audio:
         audio_back = 0;
         menu_page = 7;
