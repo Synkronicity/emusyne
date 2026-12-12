@@ -102,6 +102,19 @@ void index_bounds(const u8 *p, size_t size, bool index_32, u32 count, u32 reset,
 // The resolves not in RAM yet that this capture sees, and the renderer's textures as counted
 // (capture sets them).
 std::span<const pending_surface> unsettled;
+} // namespace
+// The resolve census's frames (XBOX360_RESOLVE_CENSUS): set by the command processor a draw at a time.
+std::atomic<bool> texture_census_now{false};
+// XBOX360_RESOLVE_CENSUS_AT=address: only that address's resolves and reads, a line a frame
+// (census_tokens, gathered here and by the command processor, printed by it).
+// "all": every address a resolve wrote (census_dests), each read as address:path.
+u32 census_at = [] {
+    const char *e = test_env("XBOX360_RESOLVE_CENSUS_AT");
+    return !e ? 0u : std::strcmp(e, "all") == 0 ? ~0u : static_cast<u32>(std::strtoul(e, nullptr, 16));
+}();
+std::vector<std::string> census_tokens;
+std::set<u32> census_dests;
+namespace {
 texture_index *held_textures{};
 
 // The renderer's GPU copies of pending resolves' destinations (render_command::gpu_memory,
@@ -550,6 +563,34 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
         // blocks); a 3D texture's slices from 4 KB boundaries (below).
         const u32 slice_gap = dimension == 2 ? face_stride(face) : slice_stride(format, pitch, height, tiled);
         const u32 bytes = (slices - 1) * slice_gap + face;
+        // XBOX360_RESOLVE_CENSUS: each texture its frames' draws read, and how (link: the resolve's
+        // picture; pending: decoded from its GPU copy; overlay: RAM's bytes with the copy's over them;
+        // settle: waited for; ram: no pending resolve overlaps it).
+        const auto census = [&](const char *path) {
+            if (!texture_census_now.load(std::memory_order_relaxed)) return;
+            if (census_at == ~0u) {
+                if (!census_dests.contains(address)) return;
+                char token[64];
+                std::snprintf(token, sizeof token, "%x:%c", address >> 12, path[0]);
+                census_tokens.emplace_back(token);
+                return;
+            }
+            if (census_at) {
+                if (address != census_at) return;
+                char token[64];
+                std::snprintf(token, sizeof token, "%c%s%ux%u", path[0], width == 640 && height == 360 ? "" : "@", width, height);
+                census_tokens.emplace_back(width == 640 && height == 360 ? std::string(1, path[0]) : std::string(token));
+                return;
+            }
+            u32 serials = 0;
+            u64 newest = 0;
+            for (const auto &p : unsettled)
+                if (u64{address} < p.end && u64{address} + bytes > p.begin) ++serials, newest = std::max(newest, p.serial);
+            std::fprintf(stderr, "[xenos texture census] slot %u at %08x format %u %ux%u pitch %u%s endian %u bytes %08x: %s (%u pending over it, newest %llu)\n",
+                         slot, address, format, width, height, pitch, tiled ? " tiled" : "", (c[1] >> 6) & 3, bytes, path, serials,
+                         static_cast<unsigned long long>(newest));
+        };
+        if (!overlaps_pending(address, bytes)) census("ram");
         if (overlaps_pending(address, bytes)) {
             // A resolve's whole surface, read as it was written (8:8:8:8, 2D, tiled, the same pitch,
             // size and byte order, from its origin): the renderer's picture of it. Else the bytes,
@@ -595,7 +636,11 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                         if (p.region == region) lo = std::min<u64>(lo, p.begin), hi = std::max<u64>(hi, p.end);
                 if (one && region && texture_gpu_kind(format) >= 0) {
                     out.texture_pending[slot] = address + 1;
-                    if (lo <= address && u64{address} + bytes <= hi) continue;
+                    if (lo <= address && u64{address} + bytes <= hi) {
+                        census("pending");
+                        continue;
+                    }
+                    census("overlay");
                     // Running past that range (rows past the resolves' extent, or earlier resolves'
                     // strips retired since): the rest is in RAM. Its bytes as they are, the range's
                     // laid over them from the copy.
@@ -606,6 +651,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                 }
             }
             if (!link) {
+                census("settle");
                 out.needs_settle = true;
                 out.needs_settle_begin = address, out.needs_settle_end = static_cast<u32>(std::min<u64>(u64{address} + bytes, 0xffffffffu));
                 static char detail[256];
@@ -621,6 +667,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                 out.needs_settle_why = detail;
                 return true;
             }
+            census("link");
             out.texture_links[slot] = address + 1;
             continue;
         }

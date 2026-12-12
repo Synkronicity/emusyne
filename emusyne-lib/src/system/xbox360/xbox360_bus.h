@@ -817,6 +817,7 @@ struct core final : jsm_system {
     u64 gpu_trace_count{};
     // XBOX360_SYNC_RESOLVES=1: the CP waits at every resolve in real time too (XENOS::core::async_resolves).
     bool sync_resolves{};
+    u64 sync_resolves_from{};
     // XBOX360_GUEST_PROFILE=from,to[,microseconds]: from frame `from` to `to`, a thread samples every
     // guest thread each interval (100 us): where its worker is (free_where), and, where it runs guest
     // code, the block it entered last (PPC::core::profile_pc). At `to` it prints each thread's

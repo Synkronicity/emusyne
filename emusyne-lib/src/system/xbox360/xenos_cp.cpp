@@ -257,6 +257,22 @@ bool core::release_kept(u32 begin, u32 end, char *why, size_t why_size, u32 caus
     return true;
 }
 
+// XBOX360_RESOLVE_CENSUS=from,to[,every]: each resolve in those frames (every `every`th of them),
+// as the resolve trace prints it, its path left alone (a traced resolve is converted on the CPU),
+// and each texture their draws read and how (xenos_draw.cpp texture_census_now).
+bool census_on(u64 f) {
+    static const std::array<u64, 3> census_frames = [] {
+        const char *e = test_env("XBOX360_RESOLVE_CENSUS");
+        if (!e) return std::array<u64, 3>{~0ull, 0, 1};
+        char *end{};
+        const u64 from = std::strtoull(e, &end, 0);
+        const u64 to = *end == ',' ? std::strtoull(end + 1, &end, 0) : from;
+        const u64 every = *end == ',' ? std::max<u64>(1, std::strtoull(end + 1, nullptr, 0)) : 1;
+        return std::array<u64, 3>{from, to, every};
+    }();
+    return f >= census_frames[0] && f <= census_frames[1] && f % census_frames[2] == 0;
+}
+
 bool core::settle_pending(const char *reason, char *why, size_t why_size) {
     if (!jobs_unsettled) return true;
     deferred_writes.clear();
@@ -1723,6 +1739,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         keep_over_budget = false;
         if (!release_kept(0, ~0u, why, why_size, 3)) return stopping();
     }
+    texture_census_now.store(census_on(frame.load(std::memory_order_relaxed)), std::memory_order_relaxed);
     if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded, why,
                  why_size, pending, &textures))
         return stopping();
@@ -1931,6 +1948,42 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     }
     if (!recorded) return true;
     const bool resolve = c.what == render_command::kind::resolve;
+    const u64 census_frame = frame.load(std::memory_order_relaxed);
+    const bool census_now = census_on(census_frame);
+    if (census_at && census_now) {
+        static u64 line_frame = 0;
+        if (census_frame != line_frame && !census_tokens.empty()) {
+            // Runs of a token as token*n.
+            std::string line;
+            for (size_t i = 0; i < census_tokens.size();) {
+                size_t j = i;
+                while (j < census_tokens.size() && census_tokens[j] == census_tokens[i]) ++j;
+                line += " " + census_tokens[i] + (j - i > 1 ? "*" + std::to_string(j - i) : "");
+                i = j;
+            }
+            std::fprintf(stderr, "[xenos resolve census] frame %llu:%s\n", static_cast<unsigned long long>(line_frame), line.c_str());
+            census_tokens.clear();
+        }
+        line_frame = census_frame;
+        if (resolve && census_at == ~0u && c.copy) {
+            census_dests.insert(c.reg(CTX::RB_COPY_DEST_BASE));
+            char token[64];
+            std::snprintf(token, sizeof token, "R%x(%ux%u)", c.reg(CTX::RB_COPY_DEST_BASE) >> 12, c.rect_w, c.rect_h);
+            census_tokens.emplace_back(token);
+        } else if (resolve && c.reg(CTX::RB_COPY_DEST_BASE) == census_at)
+            census_tokens.emplace_back(c.rect_w == 640 && c.rect_h == 360 ? (c.clear_color ? "Qc" : "Q") : "F" + std::to_string(c.rect_w));
+    }
+    if (resolve && census_now && !census_at) {
+        const u32 offset = c.reg(CTX::PA_SC_WINDOW_OFFSET), info = c.reg(CTX::RB_COPY_DEST_INFO);
+        std::fprintf(stderr,
+                     "[xenos resolve census] frame %llu: rect (%u,%u) %ux%u window (%d,%d) dest %08x pitch %08x format %u number %u endian %u "
+                     "bias %d copy %d clear %d%d; surface %08x color %08x (format %u) depth %08x control %08x\n",
+                     static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)), c.rect_x, c.rect_y, c.rect_w, c.rect_h,
+                     static_cast<i32>(offset << 17) >> 17, static_cast<i32>(offset << 1) >> 17, c.reg(CTX::RB_COPY_DEST_BASE),
+                     c.reg(CTX::RB_COPY_DEST_PITCH), (info >> 7) & 0x3f, (info >> 13) & 7, info & 7, static_cast<i32>(info << 10) >> 26,
+                     c.copy, c.clear_color, c.clear_depth, c.reg(CTX::RB_SURFACE_INFO), c.reg(CTX::color_info(c.resolve_source())),
+                     (c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf, c.reg(CTX::RB_DEPTH_INFO), c.reg(CTX::RB_COPY_CONTROL));
+    }
     if (resolve_trace && trace_now) {
         if (resolve) {
             const u32 offset = c.reg(CTX::PA_SC_WINDOW_OFFSET);

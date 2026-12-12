@@ -6,6 +6,7 @@
 #include <list>
 #include <unordered_map>
 #include <unordered_set>
+#include <set>
 #include <vector>
 
 #include "helpers/int.h"
@@ -17,7 +18,12 @@
 // function-pointer slots. emusyne-lib knows nothing of Vulkan.
 //
 // What the capture does not model yet stops the machine at the draw that uses it (capture's `why`).
+#include <atomic>
 namespace XBOX360::XENOS {
+extern std::atomic<bool> texture_census_now;
+extern u32 census_at;
+extern std::vector<std::string> census_tokens;
+extern std::set<u32> census_dests;
 
 // A shader as IM_LOAD left it: its words, and its parse (or why it cannot be).
 struct shader {

@@ -2483,6 +2483,19 @@ u32 xenos_renderer::store_encoded(const readback &r, u8 *out, const u8 *check) {
     const u32 x_end = r.rect_x + r.rect_w, y_end = r.rect_y + r.rect_h;
     u32 differ = 0;
     if (!r.rect_w || !r.rect_h) return 0;
+    // XBOX360_ENCODE_SKIPS=1: each resolve whose rectangle's texels were not all stored (outside the
+    // range read back, or past its extent), its first 300.
+    static const bool count_skips = std::getenv("XBOX360_ENCODE_SKIPS") != nullptr;
+    u64 skipped_range = 0, skipped_limit = 0;
+    const auto report_skips = [&] {
+        static u32 reported = 0;
+        if (!count_skips || (!skipped_range && !skipped_limit) || reported >= 300) return;
+        ++reported;
+        std::fprintf(stderr, "[xenos renderer] encode skips: resolve into %08x format %u pitch %u rect (%u,%u) %ux%u extent %08x read %08zx+%08zx: "
+                             "%llu texels outside the range read, %llu past the extent\n",
+                     r.address, format, r.pitch, r.rect_x, r.rect_y, r.rect_w, r.rect_h, r.extent, from, static_cast<size_t>(r.encoded.size),
+                     static_cast<unsigned long long>(skipped_range), static_cast<unsigned long long>(skipped_limit));
+    };
     if (log2b < 2) {
         // One- and two-byte texels: a 32x32 tile's bytes interleave with its neighbours' (each spans
         // 2.5 or 3 KB), and a texel shares its 32-bit word, so each texel's bytes are merged into
@@ -2500,7 +2513,8 @@ u32 xenos_renderer::store_encoded(const readback &r, u8 *out, const u8 *check) {
         for (u32 y = r.rect_y; y < y_end; ++y)
             for (u32 x = r.rect_x; x < x_end; ++x) {
                 const size_t t = size_t{X::tiled_offset_2d(x, y, r.pitch, log2b)} << log2b, w = t & ~size_t{3};
-                if (w + 4 > limit || w < from || w + 4 > end) continue;
+                if (w + 4 > limit) { ++skipped_limit; continue; }
+                if (w < from || w + 4 > end) { ++skipped_range; continue; }
                 const u32 mask = swap(ones << (8 * static_cast<u32>(t & 3)));
                 u32 e, o;
                 std::memcpy(&e, enc + (w - from), 4);
@@ -2514,6 +2528,7 @@ u32 xenos_renderer::store_encoded(const readback &r, u8 *out, const u8 *check) {
                 std::memcpy(out + w, &o, 4);
             }
         jsm::g_ram_write_log.note(out, limit);
+        report_skips();
         return differ;
     }
     for (u32 my = r.rect_y >> 5; my <= (y_end - 1) >> 5; ++my) {
@@ -2530,7 +2545,8 @@ u32 xenos_renderer::store_encoded(const readback &r, u8 *out, const u8 *check) {
             for (u32 y = y0; y < y1; ++y)
                 for (u32 x = x0; x < x1; ++x) {
                     const size_t t = size_t{X::tiled_offset_2d(x, y, r.pitch, log2b)} << log2b;
-                    if (t + texel > limit || t < from || t + texel > end) continue;
+                    if (t + texel > limit) { ++skipped_limit; continue; }
+                    if (t < from || t + texel > end) { ++skipped_range; continue; }
                     if (check) differ += std::memcmp(check + t, enc + (t - from), texel) != 0;
                     std::memcpy(out + t, enc + (t - from), texel);
                 }
@@ -2538,6 +2554,7 @@ u32 xenos_renderer::store_encoded(const readback &r, u8 *out, const u8 *check) {
     }
     // A store from this host thread, which the layer's protection does not see: noted.
     jsm::g_ram_write_log.note(out, limit);
+    report_skips();
     return differ;
 }
 
@@ -3891,16 +3908,18 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 texture_cache.erase(it);
             }
     };
-    // The pictures this batch's resolves keep, made before any draw of it binds one (a draw after a
-    // resolve in the same batch may read its picture).
-    for (const auto &c : commands)
-        if (c.what == X::render_command::kind::resolve && c.copy && c.keep_picture &&
-            !picture_for(c.reg(CTX::RB_COPY_DEST_BASE), c.rect_w, c.rect_h, color_format((c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf), made)) {
-            error = "xenos renderer: a resolve's picture could not be made";
-            release();
-            vkEndCommandBuffer(cb);
-            return false;
-        }
+    // The pictures this batch's resolves keep, made in command order as the draws are bound below
+    // (a draw after a resolve in the same batch may read its picture, one before it the picture
+    // before). Each resolve's own (resolve_pictures, by command): two resolves at one address of
+    // different sizes in one batch each write their own, and a draw between them reads the first's.
+    // (They had all been made first, the last one's replacing the others: a draw between them bound
+    // the last's picture, before any copy into it, and the command loop made the pictures anew, so
+    // nothing ever wrote the one it bound: Deus Ex's full-screen colour flashes, 2026-12-12.)
+    struct resolve_picture {
+        VkImage img{};
+        bool fresh{};
+    };
+    std::vector<resolve_picture> resolve_pictures(commands.size());
     // The textures read from a resolve destination's GPU copy (texture_pending): each decoded there
     // from the copy as this batch's resolves before the first draw that binds it leave it. Found by
     // walking the copies through the batch as the command loop will change them (encode_resolve):
@@ -3943,6 +3962,19 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         if (c.what == X::render_command::kind::resolve && c.copy && c.gpu_memory && !c.memory.empty()) {
             const auto [lo, hi] = place_resolve(walked, c.memory[0].address, c.dest_extent, c.chain, walked_joined);
             walked[static_cast<u32>(lo)] = {static_cast<u32>(hi - lo), ++walked_writes, n};
+        }
+        if (c.what == X::render_command::kind::resolve && c.copy && c.keep_picture) {
+            const u32 dest = c.reg(CTX::RB_COPY_DEST_BASE);
+            if (!picture_for(dest, c.rect_w, c.rect_h, color_format((c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf), made)) {
+                error = "xenos renderer: a resolve's picture could not be made";
+                release();
+                vkEndCommandBuffer(cb);
+                return false;
+            }
+            picture &kept = pictures[dest];
+            resolve_pictures[n] = {kept.img.handle, !kept.written};
+            kept.written = true;
+            kept.swap = (c.reg(CTX::RB_COPY_DEST_INFO) >> 24) & 1;
         }
         if (c.what != X::render_command::kind::draw) {
             drop(c);
@@ -4700,7 +4732,13 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         // row-major order: xenos_tiling.h), read back for retire, which then converts nothing (a
         // traced resolve's pictures come from its pixels: the CPU's path).
         if (!c.traced && encoded_readback && !c.keep) {
-            const u32 log2b = push.kind >= 1 && push.kind <= 3 ? 3 : 2, tile = 1024u << log2b;
+            // The destination format's texel, as store_encoded writes them (two bytes the 16-bit
+            // formats, one the 8-bit, eight 16:16:16:16 and 32:32). It had been taken from the
+            // encoding's kind (eight for kinds 1-3, else four), which is not the destination's for
+            // 16:16 and 16 float (kind 3), the packed 16-bit formats (12), 8 (13), 32:32 (14) or
+            // 16:16 (1, 2): the range read back missed macro tiles of the rectangle, which kept
+            // their old bytes in RAM (Deus Ex's full-screen colour flashes, 2026-12-12).
+            const u32 log2b = X::texel_bytes_log2((info >> 7) & 0x3f), tile = 1024u << log2b;
             const u32 per_row = ((push.pitch + 31) & ~31u) >> 5;
             const u32 lo = ((c.rect_x >> 5) + (c.rect_y >> 5) * per_row) * tile;
             const u32 hi = std::min(need, (((c.rect_x + c.rect_w - 1) >> 5) + ((c.rect_y + c.rect_h - 1) >> 5) * per_row + 1) * tile);
@@ -5089,15 +5127,13 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             copy.imageOffset = at;
             copy.imageExtent = {c.rect_w, c.rect_h, 1};
             vkCmdCopyImageToBuffer(cb, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, r.readback.handle, 1, &copy);
-            if (c.keep_picture) {
-                // Its picture kept for draws that read the destination before it is in RAM.
-                if (!picture_for(c.reg(CTX::RB_COPY_DEST_BASE), c.rect_w, c.rect_h, t->img.format, made))
-                    return fail("xenos renderer: a resolve's picture could not be made");
-                picture &kept = pictures[c.reg(CTX::RB_COPY_DEST_BASE)];
-                image &pic = kept.img;
-                const bool fresh = !kept.written;
-                kept.written = true;
-                kept.swap = (c.reg(CTX::RB_COPY_DEST_INFO) >> 24) & 1;
+            if (c.keep_picture && resolve_pictures[n].img) {
+                // Its picture kept for draws that read the destination before it is in RAM (made as
+                // the batch's draws were bound: resolve_pictures).
+                struct {
+                    VkImage handle;
+                } pic{resolve_pictures[n].img};
+                const bool fresh = resolve_pictures[n].fresh;
                 image_barrier(cb, pic.handle, fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, fresh ? 0 : VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                               fresh ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
