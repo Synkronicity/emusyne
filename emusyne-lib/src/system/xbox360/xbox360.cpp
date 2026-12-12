@@ -181,7 +181,7 @@ void core::describe_io() {
     auto &display = pios.display.display;
     display.kind = jsm::CRT;
     display.enabled = true;
-    display.fps = 60;
+    display.fps = 3.2e9 * GPU::core::NTSC_FRAME_DEN / GPU::core::NTSC_FRAME_NUM; // the mode's, from finish_frame on
     display.cur_output_width = display.pixelometry.cols.visible = FIRST_WIDTH;
     display.cur_output_height = display.pixelometry.rows.visible = FIRST_HEIGHT;
     display.pixelometry.cols.max_visible = MAX_PICTURE_WIDTH;
@@ -252,6 +252,7 @@ void core::reset() {
         const gpu_guard held(*this);
         xenos_gpu.reset();
     }
+    apply_refresh();
     gpu_io.store(0, std::memory_order_relaxed);
     smc.reset();
     sfcx.reset(nand.size());
@@ -502,7 +503,6 @@ void core::reset() {
         return static_cast<core *>(m)->gpu_interrupt(mask, why, why_size);
     };
     xenos_gpu.kept_pages = [](void *m, u32 begin, u32 end, bool on) { static_cast<core *>(m)->mark_kept(begin, end, on); };
-    xenos_gpu.frame_cycles = CYCLES_PER_FRAME;
     boot_stand_in();
 }
 
@@ -3430,7 +3430,18 @@ void core::rt_hitch(u64 now) {
 }
 
 u32 core::finish_frame() {
-    run_cpu(CYCLES_PER_FRAME);
+    // One frame of the display's: the machine runs to the start of the display's next frame
+    // (xenos_gpu.frame_end_after), the schedule its vertical blanks fall on, at the programmed mode's
+    // rate or the one set (NTSC's 60000/1001 Hz: 160,160,000 cycles every three frames). The
+    // frontend's frame work and its pause happen here, at the frame's end; the frontend is told
+    // the rate.
+    const u64 period = xenos_gpu.frame_period.load(std::memory_order_acquire);
+    if (period != frame_period_ran) {
+        frame_period_ran = period;
+        pios.display.display.set_fps(3.2e9 * static_cast<double>(period & 0xffff) / static_cast<double>(period >> 16));
+    }
+    const u64 at = std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire);
+    run_cpu(xenos_gpu.frame_end_after(at) - at);
     ++frames;
     xenos_gpu.cp.frame.store(frames, std::memory_order_relaxed);
     if (xenos_gpu.cp.dumper) xenos_gpu.cp.dumper->frame_ended(frames);
@@ -3891,6 +3902,11 @@ void core::option_changed(const char *key, i32 value) {
         }
         return;
     }
+    if (!std::strcmp(key, "xbox360_refresh")) {
+        refresh_choice = value;
+        apply_refresh();
+        return;
+    }
     static constexpr struct { const char *key; i32 console_settings::*field; i32 last; } settings[] = {
         {"xbox360_settings", &console_settings::apply, 1},
         {"xbox360_language", &console_settings::language, 10},
@@ -3901,6 +3917,41 @@ void core::option_changed(const char *key, i32 value) {
             console_options.*setting.field = value;
             if (!frames && firmware_ready) apply_console_options();
         }
+}
+
+// The display's rate ("xbox360_refresh"): 0 the programmed mode's (NTSC's 60000/1001 Hz, PAL's 50),
+// 1 59.94 Hz (60000/1001), 2 60 Hz, 3 50 Hz, in frame lengths of 3.2 GHz cycles; set at once, the
+// display's frames restarted there. XBOX360_REFRESH (Hz, a decimal or a fraction such as 60000/1001)
+// sets any rate in its place.
+void core::apply_refresh() {
+    u64 num = 0, den = 0;
+    switch (refresh_choice) {
+    case 1: num = GPU::core::NTSC_FRAME_NUM, den = GPU::core::NTSC_FRAME_DEN; break;
+    case 2: num = 160'000'000, den = 3; break;
+    case 3: num = GPU::core::PAL_FRAME_NUM, den = GPU::core::PAL_FRAME_DEN; break;
+    default: break;
+    }
+    if (const char *env = test_env("XBOX360_REFRESH")) {
+        // Hz as a fraction a/b (b 1 for a decimal, its digits after the point as a power of ten):
+        // a frame of 3.2e9 * b / a cycles, reduced.
+        char *end{};
+        u64 a = std::strtoull(env, &end, 10), b = 1;
+        if (*end == '/') b = std::strtoull(end + 1, &end, 10);
+        else if (*end == '.')
+            for (const char *d = end + 1; *d >= '0' && *d <= '9' && b < 1'000'000; ++d) a = a * 10 + static_cast<u64>(*d - '0'), b *= 10;
+        if (a && b && a <= 1000 * b) {
+            num = 3'200'000'000ull * b;
+            den = a;
+            const u64 g = std::gcd(num, den);
+            num /= g, den /= g;
+            while (den >= 65536) num = (num + 1) / 2, den /= 2; // too fine a fraction: near enough
+            std::fprintf(stderr, "[xbox360] XBOX360_REFRESH=%s: a frame of %llu/%llu cycles, %.6f Hz\n", env,
+                         static_cast<unsigned long long>(num), static_cast<unsigned long long>(den), 3.2e9 * den / num);
+        } else {
+            std::fprintf(stderr, "[xbox360] XBOX360_REFRESH=%s: not a rate in Hz (a number up to 1000, or a fraction a/b): ignored\n", env);
+        }
+    }
+    xenos_gpu.set_rate(num, den);
 }
 
 // The options' settings written into the flash's MobileB.dat (xbox360_settings.cpp), where the

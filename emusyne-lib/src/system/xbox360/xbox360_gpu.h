@@ -87,10 +87,30 @@ struct core {
     // The display controller (D1, AMD's AVIVO layout as the 1888 kernel uses it, 0x80093F28 and
     // 0x80094068): the scan-out draws its primary surface (scanout); its timing, scaler and the rest are
     // not modelled. Its line counter (+0x6530, read as the kernel's vertical
-    // blank wait, 0x80093F00, reads it) is derived from where the machine's time falls in its frame:
-    // frame_cycles long, lines from the programmed vertical total (+0x6010, the line count less one;
-    // NTSC's 525 in the kernel's boot mode 0).
-    u64 frame_cycles{};
+    // blank wait, 0x80093F00, reads it) is derived from where the machine's time falls in its frame,
+    // lines from the programmed vertical total (+0x6010, the line count less one; NTSC's 525 in the
+    // kernel's boot mode 0).
+    // The frame: frame_num / frame_den machine cycles (3.2 GHz) long, frames from frame_origin on.
+    // Not a whole number of cycles at every rate: NTSC's 1001/60000 s is 160,160,000/3. Its rate
+    // from the programmed mode (frame_rate_from_mode), NTSC's before one is set, unless the rate is
+    // set (set_rate: rate_num / rate_den cycles, 0 for the mode's; kept across a reset). One
+    // schedule: the vertical blank and the line compare fall in these frames, and the board's frame
+    // ends at their starts (frame_end_after). Under the display's lock; frame_period is the period
+    // for readers without it (the frontend's pacing): frame_num << 16 | frame_den.
+    static constexpr u64 NTSC_FRAME_NUM = 160'160'000, NTSC_FRAME_DEN = 3, PAL_FRAME_NUM = 64'000'000, PAL_FRAME_DEN = 1;
+    u64 frame_num{NTSC_FRAME_NUM}, frame_den{NTSC_FRAME_DEN}, frame_origin{};
+    u64 rate_num{}, rate_den{};
+    std::atomic<u64> frame_period{NTSC_FRAME_NUM << 16 | NTSC_FRAME_DEN};
+    // A machine time as a time into the frames, in 1/frame_den cycles (0 before frame_origin), and
+    // such a time back to the first machine cycle at or after it.
+    [[nodiscard]] u64 frame_time(u64 t) const { return (t > frame_origin ? t - frame_origin : 0) * frame_den; }
+    [[nodiscard]] u64 machine_time(u64 ft) const { return frame_origin + (ft + frame_den - 1) / frame_den; }
+    void frame_rate_from_mode();
+    void set_frame_period(u64 num, u64 den);
+    // The rate set (num / den cycles a frame, den below 65,536; 0, 0 for the mode's), at once.
+    void set_rate(u64 num, u64 den);
+    // The machine time the frame after the one `now` falls in starts.
+    [[nodiscard]] u64 frame_end_after(u64 now) const;
     // The display controller's block, +0x6000-0x65FF: kept as written, and every register reads 0
     // until written (the owner's decision, 2026-12-02: no source gives their power-on values; where
     // the code wants another, adjust that register). Each first such read is reported.

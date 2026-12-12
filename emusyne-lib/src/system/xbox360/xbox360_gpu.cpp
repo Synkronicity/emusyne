@@ -28,7 +28,7 @@ constexpr u64 RANK_BIT = 1ull << 28;
 // counter at +0x6530, Xenia's D1MODE_V_COUNTER; the vertical total at +0x6010, which the 1888
 // kernel's mode set writes with the mode's line count less one, inferred from that).
 // +0x6014, the active lines (the 1888 kernel's mode set writes the vertical timing at +0x6010-0x601C).
-constexpr u32 V_TOTAL = 0x6010, V_BLANK = 0x6014, V_COUNTER = 0x6530, VLINE_START_END = 0x6538, VIEWPORT_START = 0x6580, VIEWPORT_SIZE = 0x6584;
+constexpr u32 H_TOTAL = 0x6000, V_TOTAL = 0x6010, V_BLANK = 0x6014, V_COUNTER = 0x6530, VLINE_START_END = 0x6538, VIEWPORT_START = 0x6580, VIEWPORT_SIZE = 0x6584;
 
 int channel_of(const u32 (&offsets)[2], u32 offset) {
     return offset == offsets[0] ? 0 : offset == offsets[1] ? 1 : -1;
@@ -120,7 +120,7 @@ u64 next_after(u64 now, u64 offset, u64 period) { return offset + (now + period 
 // end) and its end in bits 16-28 (the first active line).
 bool core::crtc_lines(u64 &lines, u64 &first_active, u64 &blank_start) const {
     const u32 total_at = (V_TOTAL - DISPLAY_BASE) / 4, blank_at = (V_BLANK - DISPLAY_BASE) / 4;
-    if (!frame_cycles || !display_written[total_at]) return false;
+    if (!frame_num || !display_written[total_at]) return false;
     lines = (std::byteswap(display[total_at]) & 0x3fff) + 1ull;
     first_active = 0;
     blank_start = 0;
@@ -152,25 +152,27 @@ bool core::display_events(u64 now, char *why, size_t why_size) {
         const display_hold hold(*this);
         u64 lines = 0, first = 0, blank_start = 0;
         const bool mode = crtc_lines(lines, first, blank_start);
-        if (!frame_cycles) return true;
-        const u64 vblank_offset = mode ? blank_start * frame_cycles / lines : 0;
+        if (!frame_num) return true;
+        // In time into the frames (frame_time's units), the frame frame_num long.
+        const u64 at = frame_time(now);
+        const u64 vblank_offset = mode ? blank_start * frame_num / lines : 0;
         const u32 mask_at = (INT_MASK - DISPLAY_BASE) / 4;
         const u32 mask = display_written[mask_at] ? std::byteswap(display[mask_at]) : 0;
-        if (crossed(vblank_checked, now, vblank_offset, frame_cycles)) {
+        if (crossed(frame_time(vblank_checked), at, vblank_offset, frame_num)) {
             vblank_occurred = true;
             vblank_raise = mask & 1;
         }
         vblank_checked = now;
-        u64 due = next_after(now, vblank_offset, frame_cycles);
+        u64 due = next_after(at, vblank_offset, frame_num);
         u64 vline_offset = 0;
         if (mode && vline_frame_offset(lines, first, blank_start, vline_offset)) {
-            if (crossed(vline_checked, now, vline_offset, frame_cycles)) {
+            if (crossed(frame_time(vline_checked), at, vline_offset, frame_num)) {
                 vline_occurred = true;
                 vline_raise = mask & 0x10;
             }
-            due = std::min(due, next_after(now, vline_offset, frame_cycles));
+            due = std::min(due, next_after(at, vline_offset, frame_num));
         }
-        display_due.store(due);
+        display_due.store(machine_time(due));
         vline_checked = now;
     }
     const auto raise = [&](const char *what) {
@@ -204,7 +206,7 @@ bool core::vline_frame_offset(u64 lines, u64 first, u64 blank_start, u64 &offset
     } else if (line >= lines) {
         return false;
     }
-    offset = line * frame_cycles / lines;
+    offset = line * frame_num / lines; // in frame_time's units
     return true;
 }
 
@@ -224,7 +226,7 @@ u64 core::line_counter(u64 now, u64 &lines) const {
     // In the numbers the kernel writes and reads (the CPU's view: these registers' lanes swapped,
     // as with every register here).
     lines = (std::byteswap(display[(V_TOTAL - DISPLAY_BASE) / 4]) & 0x3fff) + 1ull;
-    u64 line = (now % frame_cycles) * lines / frame_cycles;
+    u64 line = frame_time(now) % frame_num * lines / frame_num;
     const u32 blank_at = (V_BLANK - DISPLAY_BASE) / 4, view_at = (VIEWPORT_SIZE - DISPLAY_BASE) / 4;
     if (display_written[blank_at] && display_written[view_at]) {
         const u32 blank = std::byteswap(display[blank_at]);
@@ -256,7 +258,7 @@ void core::reset() {
         }
         return self.interrupt(self.machine, mask, why, why_size);
     };
-    // The machine's time (3.2 GHz cycles, CYCLES_PER_FRAME's) at the latest access or tick, in the
+    // The machine's time (3.2 GHz cycles, the frame's units) at the latest access or tick, in the
     // GPU's 500 MHz clocks.
     cp.port.gpu_clocks = [](void *c) { return static_cast<core *>(c)->clock.load(std::memory_order_relaxed) * 5 / 32; };
     cp.port.kept_pages = [](void *c, u32 begin, u32 end, bool on) {
@@ -280,6 +282,12 @@ void core::reset() {
     vblank_checked = vline_checked = 0;
     display_due = 0;
     vline_occurred = false;
+    // NTSC's frame from 0, or the rate set (kept across a reset).
+    frame_num = NTSC_FRAME_NUM;
+    frame_den = NTSC_FRAME_DEN;
+    frame_origin = 0;
+    frame_period.store(NTSC_FRAME_NUM << 16 | NTSC_FRAME_DEN, std::memory_order_release);
+    if (rate_num) set_frame_period(rate_num, rate_den);
     xdvo_done = false;
     xdvo_index = 0;
     std::fill(pfp_ucode.begin(), pfp_ucode.end(), 0);
@@ -431,7 +439,7 @@ bool core::display_read(u32 offset, u32 &value, u64 now, char *why, size_t why_s
             std::snprintf(why, why_size, "Xenos GPU +0x%x (the display's line counter) read with no vertical total (+0x%x) programmed", offset, V_TOTAL);
             return false;
         }
-        if (!frame_cycles) {
+        if (!frame_num) {
             std::snprintf(why, why_size, "Xenos GPU +0x%x (the display's line counter) read with no frame length set", offset);
             return false;
         }
@@ -445,12 +453,12 @@ bool core::display_read(u32 offset, u32 &value, u64 now, char *why, size_t why_s
         u64 lines = 0, first = 0, blank_start = 0;
         bool now_in = false;
         if (crtc_lines(lines, first, blank_start)) {
-            const u64 line = now % frame_cycles * lines / frame_cycles;
+            const u64 line = frame_time(now) % frame_num * lines / frame_num;
             if (offset == VBLANK_STATUS) {
                 now_in = blank_start > first ? line >= blank_start || line < first : false;
             } else {
                 u64 offset_in_frame = 0;
-                if (vline_frame_offset(lines, first, blank_start, offset_in_frame)) now_in = line == offset_in_frame * lines / frame_cycles;
+                if (vline_frame_offset(lines, first, blank_start, offset_in_frame)) now_in = line == offset_in_frame * lines / frame_num;
             }
         }
         value = std::byteswap(((offset == VBLANK_STATUS ? vblank_occurred : vline_occurred) ? 1u : 0u) | (now_in ? 0x1000u : 0u));
@@ -475,6 +483,61 @@ bool core::display_read(u32 offset, u32 &value, u64 now, char *why, size_t why_s
     return true;
 }
 
+// The frame's rate from the programmed mode, under the display's lock. The rate is the pixel
+// clock over the frame's pixels, the horizontal and vertical totals (+0x6000, +0x6010, each the
+// count less one); the clock is the ANA's (or HANA's), whose registers are kept but not decoded.
+// So the rate is the one of the television standard the totals belong to:
+// - 625 lines (PAL's 576-line modes), or CEA-861's 50 Hz HD frames (750 lines of 1980, 1125 of
+//   2640): 50 Hz.
+// - Every other: NTSC's 60000/1001 Hz. The 17559 kernel's own video mode for 1280x720 (its 1650 x
+//   750 frame) reports 59.940060, float 426FC29F (read from RAM after a boot, 2026-12-11), and its
+//   boot mode's 780 x 525 is NTSC's square-pixel line. On the modelled console (a Xenon, its ANA
+//   without HDMI); a HANA console's HDMI modes may run otherwise (no source).
+// Interlaced modes (a vertical blank each field) are not told apart: no source gives their bit.
+// A rate set (set_rate) stands in place of the mode's. A change of rate restarts the frames at the
+// write (the CRTC restarted with the mode); the same rate keeps them where they fall.
+void core::frame_rate_from_mode() {
+    if (rate_num) {
+        set_frame_period(rate_num, rate_den);
+        return;
+    }
+    const u32 h_at = (H_TOTAL - DISPLAY_BASE) / 4, v_at = (V_TOTAL - DISPLAY_BASE) / 4;
+    if (!display_written[v_at]) {
+        set_frame_period(NTSC_FRAME_NUM, NTSC_FRAME_DEN);
+        return;
+    }
+    const u64 lines = (std::byteswap(display[v_at]) & 0x3fff) + 1ull;
+    const u64 width = display_written[h_at] ? (std::byteswap(display[h_at]) & 0x3fff) + 1ull : 0;
+    const bool pal = lines == 625 || (lines == 750 && width == 1980) || (lines == 1125 && width == 2640);
+    report_unmodelled("xbox360 Xenos GPU", pal ? "the frame's rate from the mode's totals (the ANA's pixel clock not decoded): 50 Hz, PAL's (lines)"
+                                               : "the frame's rate from the mode's totals (the ANA's pixel clock not decoded): 60000/1001 Hz, NTSC's (lines)",
+                      static_cast<u32>(lines));
+    set_frame_period(pal ? PAL_FRAME_NUM : NTSC_FRAME_NUM, pal ? PAL_FRAME_DEN : NTSC_FRAME_DEN);
+}
+
+void core::set_frame_period(u64 num, u64 den) {
+    if (num == frame_num && den == frame_den) return;
+    const u64 now = clock.load(std::memory_order_relaxed);
+    frame_num = num;
+    frame_den = den;
+    frame_origin = now;
+    vblank_checked = vline_checked = now;
+    frame_period.store(num << 16 | den, std::memory_order_release);
+    display_due.store(now);
+}
+
+void core::set_rate(u64 num, u64 den) {
+    const display_hold hold(*this);
+    rate_num = num && den ? num : 0;
+    rate_den = num && den ? den : 0;
+    frame_rate_from_mode();
+}
+
+u64 core::frame_end_after(u64 now) const {
+    const display_hold hold(*this);
+    return machine_time((frame_time(now) / frame_num + 1) * frame_num);
+}
+
 bool core::display_write(u32 offset, u32 value, char *why, size_t why_size) {
     const display_hold hold(*this);
     if (offset & 3) {
@@ -491,6 +554,7 @@ bool core::display_write(u32 offset, u32 value, char *why, size_t why_size) {
     // The line compare compared from here on; a change of the timing or the line looked at
     // again at once.
     if (offset == VLINE_START_END) vline_checked = clock;
+    if (offset == H_TOTAL || offset == V_TOTAL) frame_rate_from_mode();
     display_due.store(clock.load());
     if (offset < 0x6480 || offset > 0x64a0)
         report_unmodelled("xbox360 Xenos GPU: a display register written, kept (only the scan-out surface and lookup table registers act), by offset",

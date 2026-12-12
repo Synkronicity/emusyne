@@ -76,8 +76,6 @@ static constexpr u64 NAND_WINDOW = 64ull << 20;
 // entry point).
 static constexpr u64 BOOT_PAGE_EA = 0x2000000;
 
-// 3.2 GHz at 60 frames a second, one instruction a cycle until there is a timing model.
-static constexpr u64 CYCLES_PER_FRAME = 3'200'000'000ull / 60;
 // The SMC's clock interrupt: 1 ms (the kernel's handler counts 10000 x 100 ns a tick), in the
 // reference mode's machine cycles at 3.2 GHz.
 static constexpr u64 CLOCK_PERIOD = 3'200'000;
@@ -703,6 +701,12 @@ struct core final : jsm_system {
     // base image in RAM (the hypervisor and kernel as CD left them) before it applies an update.
     bool chain_done{};
     u64 frames{};
+    // The frontend's frame is the display's (finish_frame): the period the frontend was last told
+    // (GPU::core::frame_period; 0 before the first frame). The display's rate option
+    // ("xbox360_refresh", apply_refresh).
+    u64 frame_period_ran{};
+    i32 refresh_choice{};
+    void apply_refresh();
     bool stop_reported{};
     bool io_described{};
 
