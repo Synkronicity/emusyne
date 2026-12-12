@@ -30,6 +30,7 @@
 #include "emu_thread.h" // GUI multithread: run advance_time on a worker; GUI thread keeps all Vulkan
 #include "console_ui.h"
 #include "xbox_saves_page.h"
+#include "xbox_patches.h"
 #include "bug_report.h"
 #include "voice_audio.h"
 
@@ -957,6 +958,26 @@ struct imgui_emusyne_app {
     bool xbox_save_manager_was_showing{};
     i32 xbox_save_manager_power{-1};
     bool xbox_saves_title_data{}; // exports include the title's TDATA
+    // The patches of the game in the drive (xbox_patches_page.cpp): the full GUI's window and the console's page.
+    struct xbox_patch_view {
+        bool ok{};
+        std::string why; // when not: why there is nothing to show
+        u32 title{};
+        std::string sha1, title_name;
+        std::vector<xbox_patches::entry> entries;
+        struct state {
+            std::string name, result;
+            bool ok{};
+        };
+        std::vector<state> statuses;
+    };
+    enum class xbox_patch_change_kind { add, on, widescreen, remove };
+    xbox_patch_view xbox_patch_view_now();
+    bool xbox_patch_change(xbox_patch_change_kind kind, const std::string &file, bool value, std::string &message);
+    static std::string xbox_patch_status_text(const xbox_patch_view &view, const xbox_patches::entry &entry);
+    void render_xbox_patches_window();
+    bool show_xbox_patches{};
+    std::string xbox_patch_message;
     struct {
         std::string title, save, name;
         std::vector<std::pair<std::string, std::string>> saves; // or the selected saves, as (title, save) IDs

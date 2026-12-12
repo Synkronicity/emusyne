@@ -539,6 +539,23 @@ struct core final : jsm_system {
     std::atomic<u32> user_fixes_generation{};
     u32 user_fixes_seen{};
     void prepare_user_patches(const partition_reader &read, u64 size, title_info &title);
+    // The disc's default.xbe, kept while the frontend offers patches, so a patch page can plan them again.
+    std::vector<u8> disc_xbe;
+    std::string disc_xbe_sha1;
+    u32 disc_xbe_title{};
+    bool disc_title_widescreen{};
+    // Each patch offered for the disc in the drive: applied (how much and where) or left out (why).
+    struct user_patch_status {
+        std::string name, result;
+        bool ok{}, widescreen{}, wants_128mb{};
+        size_t sites{};
+    };
+    std::vector<user_patch_status> user_patch_statuses;
+    bool plan_user_patches(bool inserting);
+    // The frontend's patches for the disc in the drive planned again (a page added one or turned one on or off):
+    // they go into the game as it next starts.
+    void replan_user_patches();
+    std::vector<user_patch_status> patch_statuses(u32 &title_id, std::string &xbe_sha1);
     // A patched game never reaches other people: the cable is out from its patch's start to the next power-on.
     bool network_held_by_patch{};
     i32 network_wanted{-1};

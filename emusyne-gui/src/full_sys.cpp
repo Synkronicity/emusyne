@@ -59,6 +59,7 @@
 #include "emusyne_build_config.h"
 #if EMUSYNE_HAS_CORE(xbox)
 #include "system/xbox/xbox_bus.h"
+#include "xbox_patches.h"
 #endif
 
 static std::string xbox_disc_path(const jsm_system *sys, const machine_instance *machine,
@@ -1952,6 +1953,11 @@ void full_system::finalize_system_load(AppSettings *settings)
     if (sys && settings)
         sys->dump_path = [this, root = (std::filesystem::path(settings->ini_folder_path()) / "inspector").string()](
                              const char *extension) { return numbered_dump_base(root, {extension}) + extension; };
+#if EMUSYNE_HAS_CORE(xbox)
+    // The patches the user keeps for the game, asked for as its disc goes in (xbox_patches.h).
+    if (sys && settings && sys->kind == jsm::systems::XBOX)
+        static_cast<XBOX::core *>(sys)->user_patches_for = xbox_patches::store(settings->saves_dir_in_use()).provider();
+#endif
     load_current_ROMs();
 #if EMUSYNE_HAS_CORE(xbox)
     // The Xbox renderer's shader pack, in the game's folder as the inspector's captures are: the renderer

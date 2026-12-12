@@ -417,43 +417,88 @@ std::vector<u8> read_disc_xbe(const partition_reader &read, u64 size) {
 }
 
 void core::prepare_user_patches(const partition_reader &read, u64 size, title_info &title) {
-    std::vector<title_fix_state> fixes;
+    std::vector<u8> xbe;
+    std::string hash;
     if (user_patches_for && title.id) {
-        const std::vector<u8> xbe = read_disc_xbe(read, size);
-        if (!xbe.empty()) {
-            const sha1::digest digest = sha1::hash(xbe);
-            std::string hash;
-            for (u8 b : digest) {
+        xbe = read_disc_xbe(read, size);
+        if (!xbe.empty())
+            for (u8 b : sha1::hash(xbe)) {
                 char two[3];
                 std::snprintf(two, sizeof two, "%02x", b);
                 hash += two;
             }
-            for (const user_patch &patch : user_patches_for(title.id, hash)) {
-                const xbe_patch::plan plan = xbe_patch::plan_patch(xbe, patch.bytes);
-                if (!plan.ok) {
-                    std::fprintf(stderr, "[xbox] patch left out: %s: %s\n", patch.name.c_str(), plan.error.c_str());
-                    continue;
-                }
-                title_fix_state &fix = fixes.emplace_back();
-                fix.what = "patch " + patch.name;
-                fix.user = true;
-                fix.widescreen = patch.widescreen;
-                fix.title = title.id;
-                for (const xbe_patch::site &site : plan.sites) fix.sites.push_back({site.address, site.was, site.now});
-                std::string sections;
-                for (const std::string &name : plan.sections) sections += (sections.empty() ? "" : ", ") + name;
-                std::fprintf(stderr, "[xbox] patch ready: %s (%zu sites, %u bytes in %s%s)%s\n", patch.name.c_str(),
-                             plan.sites.size(), plan.changed_bytes, sections.empty() ? "the header" : sections.c_str(),
-                             plan.header_bytes && !sections.empty() ? " and the header" : "",
-                             patch.widescreen ? ", draws 16:9" : "");
-                if (patch.widescreen) title.widescreen = true;
-            }
-        }
     }
+    {
+        std::lock_guard hold(user_fixes_lock);
+        disc_xbe_title = xbe.empty() ? 0 : title.id;
+        disc_xbe = std::move(xbe);
+        disc_xbe_sha1 = std::move(hash);
+        disc_title_widescreen = title.widescreen;
+    }
+    if (plan_user_patches(true)) title.widescreen = true;
+}
+
+bool core::plan_user_patches(bool inserting) {
+    u32 id;
+    std::string hash;
+    {
+        std::lock_guard hold(user_fixes_lock);
+        id = disc_xbe_title;
+        hash = disc_xbe_sha1;
+    }
+    // The frontend reads its files outside the lock.
+    const std::vector<user_patch> patches = id && user_patches_for ? user_patches_for(id, hash) : std::vector<user_patch>{};
     std::lock_guard hold(user_fixes_lock);
-    if (fixes.empty() && user_fixes.empty()) return;
-    user_fixes = std::move(fixes);
-    user_fixes_generation.fetch_add(1, std::memory_order_release);
+    std::vector<title_fix_state> fixes;
+    std::vector<user_patch_status> statuses;
+    bool wide = false;
+    for (const user_patch &patch : patches) {
+        const xbe_patch::plan plan = xbe_patch::plan_patch(disc_xbe, patch.bytes);
+        user_patch_status &status = statuses.emplace_back();
+        status.name = patch.name;
+        status.ok = plan.ok;
+        status.widescreen = patch.widescreen;
+        status.wants_128mb = plan.wants_128mb;
+        status.sites = plan.sites.size();
+        if (!plan.ok) {
+            status.result = plan.error;
+            std::fprintf(stderr, "[xbox] patch left out: %s: %s\n", patch.name.c_str(), plan.error.c_str());
+            continue;
+        }
+        title_fix_state &fix = fixes.emplace_back();
+        fix.what = "patch " + patch.name;
+        fix.user = true;
+        fix.widescreen = patch.widescreen;
+        fix.title = id;
+        for (const xbe_patch::site &site : plan.sites) fix.sites.push_back({site.address, site.was, site.now});
+        std::string sections;
+        for (const std::string &name : plan.sections) sections += (sections.empty() ? "" : ", ") + name;
+        status.result = std::to_string(plan.changed_bytes) + (plan.changed_bytes == 1 ? " byte" : " bytes") + " in " +
+                        (sections.empty() ? "the header" : sections) + (plan.header_bytes && !sections.empty() ? " and the header" : "") +
+                        (plan.wants_128mb ? "; made for a 128 MB console, so the game may run short of memory" : "");
+        std::fprintf(stderr, "[xbox] patch ready: %s (%zu sites, %s)%s\n", patch.name.c_str(), plan.sites.size(), status.result.c_str(),
+                     patch.widescreen ? ", draws 16:9" : "");
+        wide |= patch.widescreen;
+    }
+    user_patch_statuses = std::move(statuses);
+    if (!inserting || !fixes.empty() || !user_fixes.empty()) {
+        user_fixes = std::move(fixes);
+        user_fixes_generation.fetch_add(1, std::memory_order_release);
+    }
+    return wide;
+}
+
+void core::replan_user_patches() {
+    const bool wide = plan_user_patches(false);
+    std::lock_guard hold(user_fixes_lock);
+    disc_widescreen.store(!disc_title || disc_title_widescreen || wide, std::memory_order_relaxed);
+}
+
+std::vector<core::user_patch_status> core::patch_statuses(u32 &title_id, std::string &xbe_sha1) {
+    std::lock_guard hold(user_fixes_lock);
+    title_id = disc_xbe_title;
+    xbe_sha1 = disc_xbe_sha1;
+    return user_patch_statuses;
 }
 
 title_info read_disc_title(const u8 *partition, u64 size) {

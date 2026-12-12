@@ -123,6 +123,7 @@ struct console_ui {
                       mic_enabled, mic_mode, mic_indicator, mic_input, mic_gain, mic_level, voice_input, voice_output,
                       mapping_all, mapping_type, map_type_choice, map_generic_pad, map_generic_key, map_type_pad,
                       map_type_key, map_reset,
+                      patch, patch_wide, patch_remove, patch_add,
                       quit } kind{heading};
         std::string label;
         std::string key;         // the option's key; hotkey: its action ([hotkeys]); system: its family's ID;
@@ -137,7 +138,16 @@ struct console_ui {
     };
     // The settings lists: a system's, Other settings, Controllers, Hotkeys, Systems, and Controllers' button
     // mappings: all systems', and a controller type's.
-    enum class settings_page { system, audio, other, controllers, hotkeys, systems, mapping_all, mapping_type };
+    enum class settings_page { system, audio, other, controllers, hotkeys, systems, mapping_all, mapping_type, xbox_patches };
+    // The Xbox game's Patches page (the game menu's page 9), read as it opens and after each change: its patches
+    // (patch rows: key the file, index 1 when on; patch_wide: index 1 when it makes the game 16:9).
+    struct patch_line {
+        std::string file, status;
+        bool on{}, widescreen{};
+    };
+    std::vector<patch_line> patch_lines;
+    std::string patch_title, patch_why;
+    void read_patches(imgui_emusyne_app &app);
     // The orders the home's systems and a games list are in: the most recently used first, then those never
     // used in alphabetical order; alphabetical; the favorites first, then the rest, each part as Last used.
     enum class sort_mode { last_used, alphabetical, favorites };
