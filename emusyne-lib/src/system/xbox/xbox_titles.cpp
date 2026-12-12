@@ -1,7 +1,9 @@
 #include "xbox_titles.h"
 #include "xbox_bus.h"
 #include "component/cpu/x86/host_mmu/ram_watch.h"
+#include "helpers/sha1.h"
 #include "helpers/test_env.h"
+#include "helpers/xbe_patch.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -402,6 +404,58 @@ std::optional<dir_entry> find_path(const partition_reader &read, u64 size, std::
 }
 }
 
+std::vector<u8> read_disc_xbe(const partition_reader &read, u64 size) {
+    char magic[20];
+    if (size < descriptor_offset + sector_bytes || !read(descriptor_offset, magic, sizeof magic) ||
+        std::memcmp(magic, "MICROSOFT*XBOX*MEDIA", 20))
+        return {};
+    const auto file = find_path(read, size, "default.xbe");
+    if (!file || !file->bytes || file->bytes > (64u << 20) || file->sector * sector_bytes + file->bytes > size) return {};
+    std::vector<u8> bytes(file->bytes);
+    if (!read(file->sector * sector_bytes, bytes.data(), bytes.size())) return {};
+    return bytes;
+}
+
+void core::prepare_user_patches(const partition_reader &read, u64 size, title_info &title) {
+    std::vector<title_fix_state> fixes;
+    if (user_patches_for && title.id) {
+        const std::vector<u8> xbe = read_disc_xbe(read, size);
+        if (!xbe.empty()) {
+            const sha1::digest digest = sha1::hash(xbe);
+            std::string hash;
+            for (u8 b : digest) {
+                char two[3];
+                std::snprintf(two, sizeof two, "%02x", b);
+                hash += two;
+            }
+            for (const user_patch &patch : user_patches_for(title.id, hash)) {
+                const xbe_patch::plan plan = xbe_patch::plan_patch(xbe, patch.bytes);
+                if (!plan.ok) {
+                    std::fprintf(stderr, "[xbox] patch left out: %s: %s\n", patch.name.c_str(), plan.error.c_str());
+                    continue;
+                }
+                title_fix_state &fix = fixes.emplace_back();
+                fix.what = "patch " + patch.name;
+                fix.user = true;
+                fix.widescreen = patch.widescreen;
+                fix.title = title.id;
+                for (const xbe_patch::site &site : plan.sites) fix.sites.push_back({site.address, site.was, site.now});
+                std::string sections;
+                for (const std::string &name : plan.sections) sections += (sections.empty() ? "" : ", ") + name;
+                std::fprintf(stderr, "[xbox] patch ready: %s (%zu sites, %u bytes in %s%s)%s\n", patch.name.c_str(),
+                             plan.sites.size(), plan.changed_bytes, sections.empty() ? "the header" : sections.c_str(),
+                             plan.header_bytes && !sections.empty() ? " and the header" : "",
+                             patch.widescreen ? ", draws 16:9" : "");
+                if (patch.widescreen) title.widescreen = true;
+            }
+        }
+    }
+    std::lock_guard hold(user_fixes_lock);
+    if (fixes.empty() && user_fixes.empty()) return;
+    user_fixes = std::move(fixes);
+    user_fixes_generation.fetch_add(1, std::memory_order_release);
+}
+
 title_info read_disc_title(const u8 *partition, u64 size) {
     if (!partition) return {};
     return read_disc_title([&](u64 offset, void *out, u64 bytes) {
@@ -561,8 +615,10 @@ void core::enter_title(bool watched) {
 
 void core::apply_title_fixes() {
     const u32 title = title_fixes_request.load(std::memory_order_acquire);
-    if (title != title_fixes_for) {
+    const u32 generation = user_fixes_generation.load(std::memory_order_acquire);
+    if (title != title_fixes_for || generation != user_fixes_seen) {
         title_fixes_for = title;
+        user_fixes_seen = generation;
         title_fixes.clear();
         title_entered = false;
         title_eip_watch = 0;
@@ -617,8 +673,16 @@ void core::apply_title_fixes() {
             if (ok) title_fixes.push_back(std::move(state));
             else std::fprintf(stderr, "[xbox] XBOX_TITLE_PATCH: expected <address>:<was>:<now>[;...] in hex\n");
         }
+        if (title) {
+            std::lock_guard hold(user_fixes_lock);
+            for (const title_fix_state &fix : user_fixes)
+                if (fix.title == title) title_fixes.push_back(fix);
+        }
     }
-    if (title_fixes.empty() || !title_runs(title, false)) return;
+    if (title_fixes.empty() || !title_runs(title, false)) {
+        patch_widescreen.store(false, std::memory_order_relaxed);
+        return;
+    }
     const bool entering = frames == title_entry_frame;
     const u32 eip = cpu.regs.EIP;
     for (title_fix_state &fix : title_fixes) {
@@ -652,6 +716,7 @@ void core::apply_title_fixes() {
         if (all_now) {
             if (!fix.applied) std::fprintf(stderr, "[xbox] title fix in place: %s\n", fix.what.c_str());
             fix.applied = true;
+            if (fix.user) network_held_by_patch = true;
             continue;
         }
         const bool unmapped = mismatch && !std::strcmp(mismatch, "is not mapped");
@@ -686,7 +751,11 @@ void core::apply_title_fixes() {
         std::fprintf(stderr, "[xbox] title fix applied as the title started: %s (%zu sites, frame %llu)%s\n", fix.what.c_str(), fix.sites.size(),
                      static_cast<unsigned long long>(frames), fix.applied ? ", again" : "");
         fix.applied = true;
+        if (fix.user) network_held_by_patch = true;
     }
+    bool wide = false;
+    for (const title_fix_state &fix : title_fixes) wide |= fix.user && fix.widescreen && fix.applied && !fix.refused;
+    patch_widescreen.store(wide, std::memory_order_relaxed);
 }
 
 // 0F FF 01, ahead of a HLT a title's fix put in a loop that polls with nothing to wait on: the HLT wakes after the next

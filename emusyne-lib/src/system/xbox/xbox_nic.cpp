@@ -37,7 +37,9 @@ void core::advance_nic() {
 
 // The PHY reports the change and the NIC interrupts as its driver asked.
 void core::apply_network_request() {
-    const i32 request = network_request.exchange(-1, std::memory_order_acq_rel);
+    i32 request = network_request.exchange(-1, std::memory_order_acq_rel);
+    if (request >= 0 && request <= 2) network_wanted = request;
+    if (network_held_by_patch) request = 0;
     if (request < 0 || request > 2 || request == network_mode) return;
     network_mode = static_cast<u8>(request);
     nic_link.dns_server.store(request == 2 ? insignia_dns : 0, std::memory_order_relaxed);
@@ -45,6 +47,8 @@ void core::apply_network_request() {
     net.connect(request != 0);
     lpc.set_device_irq(irq_source::nic, net.irq());
     static constexpr const char *modes[]{"no cable", "cable in", "cable in, Insignia's DNS"};
-    std::fprintf(stderr, "[xbox] network: %s (frame %llu)\n", modes[network_mode], static_cast<unsigned long long>(frames));
+    std::fprintf(stderr, "[xbox] network: %s%s (frame %llu)\n", modes[network_mode],
+                 network_held_by_patch ? ", while a patched game runs, until the next power-on" : "",
+                 static_cast<unsigned long long>(frames));
 }
 }

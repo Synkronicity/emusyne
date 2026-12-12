@@ -371,6 +371,10 @@ void core::reset() {
     }
     stopped = {};
     guest_power_off = false;
+    if (network_held_by_patch) { // the patched game is gone: the cable goes back as it was asked for
+        network_held_by_patch = false;
+        if (network_wanted >= 0) network_request.store(network_wanted, std::memory_order_release);
+    }
     chain_unavailable = false;
     mcpx_visible = true;
     sio_config = false;
@@ -551,7 +555,8 @@ void core::update_display_aspect() {
     auto &display = pios.display.display;
     // The HD modes (720p, 1080i: 1280 columns and more) are 16:9 whatever the setting; at 480 lines
     // it is EEPROM 94h bit 16, the dashboard's Widescreen.
-    const bool widescreen = display.pixelometry.cols.visible >= 1280 ||
+    // A patch that makes the game draw 16:9 does so whatever the EEPROM says.
+    const bool widescreen = display.pixelometry.cols.visible >= 1280 || patch_widescreen.load(std::memory_order_relaxed) ||
         (smbus.eeprom.loaded && (smbus.eeprom.bytes[0x96] & 1) && disc_widescreen.load(std::memory_order_relaxed));
     const u32 width = widescreen ? 16 : 4;
     if (display.geometry.physical_aspect_ratio.width == width) return;

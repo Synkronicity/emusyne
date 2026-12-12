@@ -455,6 +455,7 @@ std::optional<i32> parse_command_line(i32 argc, char **argv, bool use_el1, run_c
 #endif
         bool ss_test = false; u64 ss_window = 120; std::string ss_savefile, ss_loadfile;
         std::string record_file, replay_file;
+        std::vector<std::string> xbox_patches;
         bool input_real_time = false;
         std::vector<std::pair<std::string, i32>> options;
         std::vector<run_config::option_change> option_schedule;
@@ -673,6 +674,7 @@ std::optional<i32> parse_command_line(i32 argc, char **argv, bool use_el1, run_c
         else if (a == "--optrom") cli.opt_rom = next("--optrom"); // adapter ROM at 0xC8000
         else if (a == "--share") cli.share_dir = next("--share");
         else if (a == "--record") cli.record_file = next("--record");
+        else if (a == "--xbox-patch") cli.xbox_patches.push_back(next("--xbox-patch"));
         else if (a == "--replay") cli.replay_file = next("--replay");
         else if (a == "--input-clock") {
             const std::string clock = next("--input-clock");
@@ -793,6 +795,7 @@ std::optional<i32> parse_command_line(i32 argc, char **argv, bool use_el1, run_c
     cfg.ss_test = cli.ss_test; cfg.ss_window = cli.ss_window;
     cfg.ss_savefile = cli.ss_savefile; cfg.ss_loadfile = cli.ss_loadfile;
     cfg.record_file = cli.record_file; cfg.replay_file = cli.replay_file;
+    cfg.xbox_patches = cli.xbox_patches;
     cfg.input_real_time = cli.input_real_time;
     if (!cli.io_dir.empty()) cfg.io_dir = cli.io_dir;
     cfg.hdd_dir = cli.hdd_dir;
