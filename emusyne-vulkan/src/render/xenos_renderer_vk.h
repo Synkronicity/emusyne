@@ -250,6 +250,7 @@ private:
     std::unordered_map<u64, interp_entry> interp_programs; // by shader hash
     std::unordered_map<u64, VkPipeline> interp_pipelines;  // by recipe, its shaders left out
     u64 interp_draws{}, interp_builds{}, interp_build_ns{}, interp_refused{}, interp_lines{};
+    u64 interp_encodes{}, interp_encode_ns{}; // shaders turned into steps, and the time it took (on the worker)
     bool interp_setup();
     void interp_teardown();
     // A shader's steps in interp_steps: false where the interpreter cannot run it (reported).
