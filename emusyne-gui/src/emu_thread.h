@@ -19,19 +19,31 @@ public:
         service = std::move(pump);
         owner_idle = std::move(idle);
         quit.store(false, std::memory_order_relaxed);
+        ended = false;
         th = std::thread([this, finish = std::move(finish)] {
             app_trace::emu_thread_begin();
             run_loop();
             if (finish) finish();
             app_trace::emu_thread_end();
+            { std::lock_guard<std::mutex> lk(mtx); ended = true; }
+            cv.notify_all();
         });
     }
 
-    void stop() {
+    // The thread stops at its next frame boundary and ends. `stuck`, given: called once where it has not
+    // ended within `patience` (a machine whose frame cannot end: a worker it waits on gone), to make it
+    // end; then waited for again.
+    void stop(std::chrono::milliseconds patience = std::chrono::milliseconds(0), const produce_fn &stuck = {}) {
         if (!th.joinable()) return;
         quit.store(true, std::memory_order_relaxed);
         { std::lock_guard<std::mutex> lk(mtx); park_req = false; }
         cv.notify_all();
+        if (stuck && patience.count() > 0) {
+            std::unique_lock<std::mutex> lk(mtx);
+            const bool done = cv.wait_for(lk, patience, [this] { return ended; });
+            lk.unlock();
+            if (!done) stuck();
+        }
         th.join();
         produce = nullptr;
         service = nullptr;
@@ -117,5 +129,6 @@ private:
     std::condition_variable cv;
     bool park_req = false;
     bool parked = false;
+    bool ended = false; // the thread's function returned (stop's patience)
     bool gui_owns = true;
 };

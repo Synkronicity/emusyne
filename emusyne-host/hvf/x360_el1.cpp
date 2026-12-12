@@ -319,6 +319,7 @@ void prepare_workers() {
     g_cpu_workers.sleep = &sleep_worker;
     g_cpu_workers.wake = &wake_worker;
     g_cpu_workers.kick = &kick_worker;
+    g_guest_abandoned = &abandoned_reason;
     // The host CPU's watchpoints, for the machine's debugging switches (helpers/host_debug.h).
     g_host_debug.watchpoints = &watchpoint_count;
     g_host_debug.set_watchpoint = &set_watchpoint;

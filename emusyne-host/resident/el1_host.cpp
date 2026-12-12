@@ -107,6 +107,9 @@ int enter(int (*fn)(void *), void *arg) {
 
 void note_progress() { whp::note_progress(); }
 const char *abandoned_reason() { return whp::abandoned_reason(); }
+void abandon_guest(const char *reason) {
+    std::fprintf(stderr, "[el1] the guest left as it runs (%s): not supported by this runtime, its vCPUs run on\n", reason);
+}
 
 namespace {
 // The host interface's table, over WHP's own API.
@@ -224,6 +227,9 @@ bool restartable() { return !kvm::initialized(); }
 int enter(int (*fn)(void *), void *arg) { return kvm::enter(fn, arg); }
 void note_progress() {}
 const char *abandoned_reason() { return kvm::abandoned_reason(); }
+void abandon_guest(const char *reason) {
+    std::fprintf(stderr, "[el1] the guest left as it runs (%s): not supported by this runtime, its vCPUs run on\n", reason);
+}
 
 namespace {
 // The host interface's table, over KVM's own API.
@@ -254,6 +260,7 @@ const host_memory::host &host_table() { return table; }
 #include "el1_profile.h"
 #include "helpers/host_memory/process_capabilities.h"
 #include "helpers/host_memory/process_host.h"
+#include <cstdio>
 #include <cstdlib>
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -323,6 +330,9 @@ bool restartable() { return false; }
 int enter(int (*)(void *), void *) { return -1; }
 void note_progress() {}
 const char *abandoned_reason() { return nullptr; }
+void abandon_guest(const char *reason) {
+    std::fprintf(stderr, "[el1] the guest left as it runs (%s): not supported by this runtime, its vCPUs run on\n", reason);
+}
 } // namespace el1
 #endif
 

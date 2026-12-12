@@ -421,11 +421,22 @@ static std::atomic<uint64_t> adopted_pages{}, forgotten_bytes{};
 // A guest left mid-run: why, set once.
 static std::atomic<bool> guest_abandoned{};
 static char abandon_reason[384];
+// Every vCPU then leaves the VM at its next exit, those asleep woken, so the run that waits for the
+// one left (a frame that needs its worker) ends with the reason rather than running on for ever: a
+// 360 device worker's fault had left the emulation thread inside a frame that never ended, and the
+// GUI's close waiting on it (2026-12-12).
 static void note_abandoned(const char *reason) {
     static std::once_flag once;
     std::call_once(once, [&] {
         std::snprintf(abandon_reason, sizeof abandon_reason, "%s", reason);
         guest_abandoned.store(true, std::memory_order_release);
+        const unsigned n = vcpus_created.load(std::memory_order_acquire);
+        for (unsigned i = 0; i < n && i < max_vcpus; ++i) {
+            if (!vcpu_records[i].live) continue;
+            hv_vcpu_t v = vcpu_records[i].vcpu;
+            hv_vcpus_exit(&v, 1);
+            wake(i);
+        }
     });
 }
 static std::atomic<uint64_t> payload_returns{}, host_service_calls{};
@@ -1208,6 +1219,8 @@ const char *abandoned_reason() {
     return guest_abandoned.load(std::memory_order_acquire) ? abandon_reason : nullptr;
 }
 
+void abandon_guest(const char *reason) { note_abandoned(reason); }
+
 [[noreturn]] void leave(int status) {
     // A pipe a harness reads; its lock may be the abandoned guest's, on another thread.
     if (!ftrylockfile(stdout)) {
@@ -1622,7 +1635,25 @@ int enter(int (*fn)(void *), void *arg) {
             if (!returned) note_abandoned("its run in the VM stopped at an exception EL1 cannot follow");
         }
     } running;
+    // EL1_TEST_ABANDON_MS=n (a test's): vCPU 1 left as if it had faulted, n ms after its first run.
+    static const uint64_t test_abandon_ms = [] {
+        const char *v = getenv("EL1_TEST_ABANDON_MS");
+        return v ? strtoull(v, nullptr, 10) : 0ull;
+    }();
+    static std::atomic<uint64_t> test_abandon_due{0};
+    if (test_abandon_ms && vcpu_index == 1 && !test_abandon_due.load(std::memory_order_relaxed)) {
+        mach_timebase_info_data_t tb{};
+        mach_timebase_info(&tb);
+        test_abandon_due.store(mach_absolute_time() + test_abandon_ms * 1000000ull * tb.denom / tb.numer, std::memory_order_relaxed);
+    }
+    const uint64_t test_abandon_at = vcpu_index == 1 ? test_abandon_due.load(std::memory_order_relaxed) : 0;
     for (;;) {
+        // Another vCPU was left mid-run (note_abandoned): this one leaves too, the guest with it.
+        if (guest_abandoned.load(std::memory_order_acquire)) return -1;
+        if (test_abandon_at && mach_absolute_time() >= test_abandon_at) {
+            note_abandoned("a test's (EL1_TEST_ABANDON_MS): vCPU 1 left as if it had faulted");
+            return -1;
+        }
         if (first_vcpu) pc_profile::session.before_run(vcpu);
         if (!this_vcpu->watch_stepping && this_vcpu->watch_applied != watch_generation.load(std::memory_order_acquire))
             EL1_CHECK(apply_watchpoints(vcpu, vcpu_index, this_vcpu->watch_applied, true) ? HV_SUCCESS : HV_ERROR);

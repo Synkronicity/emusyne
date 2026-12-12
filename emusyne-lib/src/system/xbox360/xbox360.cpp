@@ -1298,10 +1298,24 @@ void core::free_stop() {
     if (device_thread) free_wake(DEVICE);
     // The audio's millisecond still queued: done here (its job, when a thread runs it, finds it done).
     audio_work();
+    // A guest the VM left mid-run (g_guest_abandoned): its threads inside never come back, and may hold
+    // the machine's locks, so it is not waited for, and what takes those locks below is skipped (its
+    // close had waited here for ever, 2026-12-12).
+    const auto abandoned = [] { return g_guest_abandoned && g_guest_abandoned(); };
     if (g_cpu_workers.start)
-        while (free_inside.load(std::memory_order_acquire)) g_cpu_workers.sleep(g_cpu_workers.host);
+        while (free_inside.load(std::memory_order_acquire) && !abandoned()) g_cpu_workers.sleep(g_cpu_workers.host);
+    else if (g_guest_abandoned)
+        while (free_inside.load(std::memory_order_acquire) && !abandoned()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     else
         for (u32 n; (n = free_inside.load(std::memory_order_acquire));) free_inside.wait(n, std::memory_order_acquire);
+    if (abandoned()) {
+        std::fprintf(stderr, "[xbox360] free running stopped with the guest left mid-run (%s): %u threads not waited for, the rest of "
+                             "the stop skipped\n", g_guest_abandoned(), free_inside.load(std::memory_order_relaxed));
+        threaded = false;
+        ci.shared = false;
+        ci.free_running = false;
+        return;
+    }
     // A write pointer posted after the device thread's last turn: its ring run here.
     if (device_thread && xenos_gpu.cp.has_posted()) {
         char why[200];

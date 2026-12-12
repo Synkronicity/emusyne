@@ -5126,7 +5126,14 @@ void imgui_emusyne_app::gui_mt_stop()
     mt_cons.store(mt_prod.load(std::memory_order_acquire),
                   std::memory_order_release);
     mt_cons.notify_all();
-    emu_thread.stop();
+    // The machine stops at its frame's end. One that does not get there in 5 s (a worker it waits on
+    // gone: a 360 device worker's EL1 fault, 2026-12-12, left the GUI's close waiting for ever) has its
+    // vCPUs forced out of the VM, its run ending as after a fault, and is torn down; said in the log.
+    emu_thread.stop(std::chrono::milliseconds(el1_installed ? 5000 : 0), [] {
+        std::fprintf(stderr, "[emusyne] the machine did not reach its frame's end within 5 s of being stopped: its vCPUs "
+                             "forced out of the VM\n");
+        el1::abandon_guest("stopped while its frame could not end (a vCPU the frame waits on did not come back)");
+    });
     detach_dc_host();
     if (el1_installed) {
 #if EMUSYNE_HAS_CORE(dreamcast)

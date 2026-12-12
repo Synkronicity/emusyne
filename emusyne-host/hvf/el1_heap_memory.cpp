@@ -49,8 +49,8 @@ bool initialize() {
 }
 
 bool register_current_allocations() {
-    // Worker heaps and their TLD are allocated directly from the OS, outside
-    // the allocator's segment/arena membership query.
+    // The current thread's heap and TLD: mimalloc's main ones are statics; a later thread's are in
+    // el1_allocator.c's pool (the executable's data), which the VM has from the start.
     for (mi_heap_t *heap : {mi_heap_get_default(), mi_heap_get_backing()}) {
         if (!heap || !heap->tld ||
             !identity_memory::add(heap, sizeof(*heap)) ||

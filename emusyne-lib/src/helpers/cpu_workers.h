@@ -24,3 +24,7 @@ struct cpu_workers {
     void *stop_arg{};
 };
 inline cpu_workers g_cpu_workers{};
+// The host's VM left its guest mid-run (a fault it cannot follow, or a stop whose frame could not end):
+// why, else null. The threads that were inside never return, so nothing waits for them. Set by the
+// host adapter once and never cleared (the hooks above are, as its VM ends).
+inline const char *(*g_guest_abandoned)() = nullptr;
