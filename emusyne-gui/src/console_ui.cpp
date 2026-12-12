@@ -19,6 +19,7 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "tinyfiledialogs.h"
+#include "ui_script.h"
 #include "folder_dialog.h"
 
 #include "application.h"
@@ -1518,7 +1519,7 @@ void console_ui::open_audio_advanced(imgui_emusyne_app &app) {
 namespace {
 
 struct SAVE_ROW {
-    enum kind_t { heading, note, save, import, file, import_all, select_all, export_selected, delete_selected } kind{heading};
+    enum kind_t { heading, note, save, import, file, import_all, select_all, export_selected, delete_selected, soundtrack, soundtrack_add } kind{heading};
     std::string label, value;
     size_t title{}, save_index{};
     std::string path;
@@ -1605,6 +1606,17 @@ void console_ui::render_xbox_saves(imgui_emusyne_app &app, ImDrawList *dl, float
         }
         rows.push_back({SAVE_ROW::heading, "Import", {}, page.titles.size()});
         rows.push_back({SAVE_ROW::import, "Import saves from a .zip…"});
+        // The custom soundtracks (the dashboard's Music): A exports one, X deletes it; WMA songs come in as one.
+        if (page.listed) {
+            rows.push_back({SAVE_ROW::heading, "Custom soundtracks", {}, page.titles.size()});
+            for (const xbox_soundtracks::soundtrack &st : page.soundtracks.soundtracks) {
+                char value[64];
+                std::snprintf(value, sizeof value, "%zu %s · %u:%02u", st.songs.size(), st.songs.size() == 1 ? "song" : "songs",
+                              st.milliseconds / 60000, st.milliseconds / 1000 % 60);
+                rows.push_back({SAVE_ROW::soundtrack, st.name, value, page.titles.size(), 0, std::to_string(st.id)});
+            }
+            rows.push_back({SAVE_ROW::soundtrack_add, "Add WMA songs as a soundtrack…"});
+        }
     }
     const auto focusable = [&](int i) {
         return i >= 0 && i < static_cast<int>(rows.size()) && rows[i].kind != SAVE_ROW::heading &&
@@ -1731,6 +1743,10 @@ void console_ui::render_xbox_saves(imgui_emusyne_app &app, ImDrawList *dl, float
         page.select(page.titles[focus->title].id, focus_save->id, !focus_selected);
         return;
     }
+    if (focus && focus->kind == SAVE_ROW::soundtrack && nav.alt) {
+        page.remove_soundtrack(app, static_cast<u32>(std::strtoul(focus->path.c_str(), nullptr, 10)));
+        return;
+    }
     // An export goes to the exports folder, named for the game and the save.
     const auto export_now = [&](const std::string &save_id) {
         const xbox_saves::title_info &title = page.titles[focus->title];
@@ -1782,6 +1798,32 @@ void console_ui::render_xbox_saves(imgui_emusyne_app &app, ImDrawList *dl, float
                 show_toast("Exported to " + std::filesystem::path(path).filename().string());
         }
         break;
+    case SAVE_ROW::soundtrack: {
+        const std::string folder = (std::filesystem::path(page.export_folder(app)) / "Soundtracks" / focus->label).string();
+        page.export_soundtrack(app, static_cast<u32>(std::strtoul(focus->path.c_str(), nullptr, 10)), folder);
+        break;
+    }
+    case SAVE_ROW::soundtrack_add: {
+        // WMA files, named for their folder (an album's folder, as music is kept).
+        std::string answer;
+        if (!ui_script_answer(answer)) {
+            const char *patterns[] = {"*.wma"};
+            const char *picked = tinyfd_openFileDialog("WMA songs for a new soundtrack", nullptr, 1, patterns, "WMA songs", 1);
+            answer = picked ? picked : "";
+        }
+        std::vector<std::string> files;
+        for (size_t at = 0; at < answer.size();) {
+            size_t end = answer.find('|', at);
+            if (end == std::string::npos) end = answer.size();
+            if (end > at) files.push_back(answer.substr(at, end - at));
+            at = end + 1;
+        }
+        if (files.empty()) break;
+        std::string name = std::filesystem::path(files[0]).parent_path().filename().string();
+        if (name.empty()) name = "My soundtrack";
+        page.import_soundtrack(app, name, files);
+        break;
+    }
     case SAVE_ROW::heading: case SAVE_ROW::note: break;
     }
 }
