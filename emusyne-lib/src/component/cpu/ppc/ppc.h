@@ -143,6 +143,9 @@ struct mapping_change {
     // tlb_entry: the change took the core's count of VSID-0 entries (core_shared::tlb_vsid0) to or from
     // zero (real mode below 256 MB starts or stops going through the TLB).
     bool vsid0_edge{};
+    // tlb_entry, VSID 0: only real mode's view of the page goes (the entry moved into the victims,
+    // which translated lookups still see and real mode's do not).
+    bool real_mode_only{};
 };
 
 // Big-endian accesses through the machine. The CPU hands over effective addresses; the machine
@@ -355,8 +358,10 @@ struct core_shared {
     // Each class's 3-bit pseudo-LRU tree (CBE Handbook 4.2.7.3, Figure 4-7): bit 0 picks the pair
     // (0 ways A/B, 1 ways C/D), bit 1 within A/B, bit 2 within C/D.
     u8 tlb_lru[TLB_CLASSES]{};
-    // Entries a commit pushes out of their class for another (VSID 0's excepted) go on translating
-    // from here until an invalidation reaches them or more push them out: a victim buffer beside
+    // Entries a commit pushes out of their class for another go on translating from here, for
+    // translated lookups only (a segment's: VSID 0's too, the 17559 kernel's segment 0, Dishonored's
+    // heap; real mode below 256 MB sees only the TLB's own VSID-0 entries, as the hardware's), until
+    // an invalidation reaches them or more push them out: a victim buffer beside
     // the TLB, not the hardware's (a larger TLB, which Book III leaves to the implementation; the
     // hypervisor's reloads were mostly of entries the class had lost moments before: 91% at
     // Dishonored's boat, which ran four times faster with it). The TLB's own ways, LRU and reads are

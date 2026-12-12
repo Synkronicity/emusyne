@@ -430,9 +430,11 @@ void core::tlb_commit_held() {
     for (u32 way = 0; way < TLB_WAYS; ++way) {
         if (!(ts & (8u >> way))) continue;
         const u32 slot = ti * TLB_WAYS + way;
-        if (tlb_entry &old = shared->tlb[slot]; victims_on && e.valid() && old.valid() && old.vsid != 0) {
+        if (tlb_entry &old = shared->tlb[slot]; victims_on && e.valid() && old.valid()) {
             // Pushed out by another entry: on into the class's victims, no notice, it still
-            // translates. (An entry written invalid over it is an invalidation: it goes.)
+            // translates. (An entry written invalid over it is an invalidation: it goes.) A VSID-0
+            // entry goes on translating for its segment only: real mode, which reads the TLB's own
+            // VSID-0 entries (translate), loses it now, as on the hardware.
             const u32 at = shared->tlb_victim_next[ti]++ % core_shared::TLB_VICTIMS;
             census_why = DROP_EVICTED;
             tlb_victim_drop(ti, at);
@@ -446,6 +448,12 @@ void core::tlb_commit_held() {
                 }
             for (u32 &last : tlb_last)
                 if (last == slot) last = ~0u;
+            if (old.vsid == 0) {
+                const bool edge = shared->tlb_vsid0 == 1;
+                --shared->tlb_vsid0;
+                const u64 begin = static_cast<u64>(old.offset_page) << old.shift;
+                tlb_changed({mapping_change::tlb_entry, 0, begin, begin + (1ull << old.shift), edge, true});
+            }
         }
         tlb_drop(slot);
         shared->tlb[slot] = e;
@@ -522,7 +530,9 @@ bool core::tlb_lookup(u64 vsid, u64 ea, u32 shift, bool fetch, tlb_hit &hit) {
             for (u32 way = 0; way < TLB_WAYS && slot == ~0u; ++way)
                 if (matches(base + way)) slot = last = base + way;
             if (slot != ~0u) break;
-            if (victims_on)
+            // The victims serve translated lookups only (a size given): real mode's (VSID 0, no
+            // size) sees the TLB's own entries.
+            if (victims_on && shift)
                 for (const tlb_entry &v : shared->tlb_victim[cls])
                     if (v.valid() && v.vsid == vsid && v.lpid == lpid && v.shift == s && (offset >> s) == v.offset_page) {
                         const u64 page = 1ull << v.shift;

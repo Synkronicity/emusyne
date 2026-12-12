@@ -276,7 +276,8 @@ bool core::precise_tlb_change(const PPC::mapping_change &c) {
     };
     for (u32 t = first_thread; t < first_thread + 2 && t < THREADS; ++t) {
         u64 esids[8];
-        const u32 n = threads[t].esids_for_vsid(c.vsid, esids, 8);
+        // A VSID-0 entry gone to the victims: its segments' translations stand, real mode's go.
+        const u32 n = c.real_mode_only ? 0 : threads[t].esids_for_vsid(c.vsid, esids, 8);
         if (n == 8) { // more than it lists: a new generation instead
             generation_cause_now = GEN_TLB_MANY_EAS;
             return false;
