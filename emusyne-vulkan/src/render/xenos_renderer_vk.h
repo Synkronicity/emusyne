@@ -274,7 +274,7 @@ private:
     // (`ahead`: at the front, a draw waiting on it soon); false where they have it already or it cannot
     // be made. On the worker (it makes the state's render pass).
     bool interp_queue(const recipe &state, bool ahead);
-    u64 interp_prebuilt{}, interp_left_out{};
+    u64 interp_prebuilt{}, interp_seeded{}, interp_left_out{};
     VkSampler sampler(const u32 *fetch, bool nearest_only = false);
     bool float_filterable();
     // The host format of the "as 16:16:16:16" textures: 16-bit unsigned normalised where the device

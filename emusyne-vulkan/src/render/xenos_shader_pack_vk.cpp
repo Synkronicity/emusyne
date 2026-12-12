@@ -429,6 +429,31 @@ void xenos_renderer::open_pack() {
     if (interp_mode)
         for (const recipe &r : p.recipes)
             if (!r.wire && interp_queue(interp_recipe(r), false)) ++interp_prebuilt;
+    // Then the states many games draw with (xenos_interp_seed.inc, from the packs of 19 games), so a
+    // game with no pack yet, or a new scene, finds its commonest states built: a new game shares about
+    // half its states with them. Behind the pack's own on the interpreter's lane, a draw's own
+    // lookahead in front of both. XBOX360_INTERP_SEED=1: on (off until measured: ~164 more compiles
+    // at a game's start, on a machine that throttles under load).
+    static const bool seed_on = [] {
+        const char *e = std::getenv("XBOX360_INTERP_SEED");
+        return e && std::strcmp(e, "1") == 0;
+    }();
+    if (interp_mode && seed_on) {
+        struct seed_state {
+            u32 prim, mode, mask, depth, msaa, restart, depth_export;
+            u32 blend[4], color[4];
+        };
+        static constexpr seed_state seeds[] = {
+#include "render/xenos_interp_seed.inc"
+        };
+        for (const seed_state &s : seeds) {
+            recipe r{};
+            r.prim = s.prim, r.mode = s.mode, r.mask = s.mask, r.depth = s.depth, r.msaa = s.msaa, r.restart = s.restart;
+            r.depth_export = s.depth_export;
+            for (u32 i = 0; i < 4; ++i) r.blend[i] = s.blend[i], r.color[i] = s.color[i];
+            if (interp_queue(r, false)) ++interp_seeded;
+        }
+    }
     for (const recipe &r : p.recipes) {
         if (r.wire || !p.shaders.count(r.vs) || !p.shaders.count(r.ps)) continue;
         formats color{};

@@ -2076,10 +2076,11 @@ bool xenos_renderer::interp_setup() {
 void xenos_renderer::interp_teardown() {
     if (interp_mode && (interp_draws || interp_refused || interp_left_out))
         std::fprintf(stderr, "[xenos] the shader interpreter drew %llu draws (%llu pipelines built here, %.1f ms; %llu states pre-built from the "
-                     "pack, %zu in use; %llu draws left out while their state's was built; %llu shaders it could not run; %u steps; "
+                     "pack, %llu more from the seed, %zu in use; %llu draws left out while their state's was built; %llu shaders it could not run; %u steps; "
                      "%llu shaders encoded in %.2f ms, %.1f us each)\n",
                      static_cast<unsigned long long>(interp_draws), static_cast<unsigned long long>(interp_builds), interp_build_ns / 1e6,
-                     static_cast<unsigned long long>(interp_prebuilt), interp_pipelines.size(), static_cast<unsigned long long>(interp_left_out),
+                     static_cast<unsigned long long>(interp_prebuilt), static_cast<unsigned long long>(interp_seeded), interp_pipelines.size(),
+                     static_cast<unsigned long long>(interp_left_out),
                      static_cast<unsigned long long>(interp_refused), interp_used, static_cast<unsigned long long>(interp_encodes),
                      interp_encode_ns / 1e6, interp_encodes ? interp_encode_ns / 1e3 / static_cast<double>(interp_encodes) : 0.0);
     for (auto &[key, p] : interp_pipelines)
