@@ -239,6 +239,10 @@ struct native_block {
     // charges, so a kick still stops any loop).
     bool guarded{};
     bool free_layout{};
+    // Free running: its entry has the guard store (4 bytes after the count's reset). A short block
+    // of integer instructions that leaves through bclr or bcctr has none (its way out enters a block
+    // with one; 2026-12-12): a link into it skips only the reset.
+    bool entry_guard{true};
     // Made by the MIR tier (ppc_mir.cpp): the same entry layout (a prologue before its code), its
     // exits linked through link words rather than `b` slots.
     bool mir{};
@@ -316,6 +320,13 @@ void *pool_keep(const void *code, size_t bytes);
 void *unwind_stub();
 // Native code can be patched in place (the pool writable as it is executable: EL1's).
 bool can_link();
+// Free running with the cycle tally, native code's lookups (the aperture's P) enter the entry 4
+// bytes in, the count live in x15 (a direct block: past its reset; 2026-12-12). Any other entry
+// a P holds is this stub of it: at +0 (the CI's own dispatch, the run loop) straight on to it; at
+// +4 x15 added to the run state's count (at rs_count) first. Made once a target, in the code pool.
+void *lookup_stub(void *target, u32 rs_count);
+// Whether native lookups enter 4 bytes in (free running's layout with the cycle tally).
+bool lookups_past_reset();
 // A link slot of b made a branch to the target's native code (false where out of a branch's reach).
 bool link(native_block &b, u32 offset, const native_block &target);
 // The native block whose code holds host address pc, from a header search (the caller keeps the

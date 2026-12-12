@@ -266,6 +266,8 @@ struct engine {
     void dump_native_map(const char *path);
     // What an empty aperture slot holds: the miss record's P.
     static void *miss_p();
+    // A P's entry for handler fn (ppc_ci.cpp).
+    void *entry_of(void *fn);
     // A fault in the data window, from the host memory layer: linear and the direction (outside:
     // an address above 4 GB). Maps a RAM page and returns true, so the access retries; leaves the
     // chain at the instruction (it then runs in the interpreter) where the access is anything else;

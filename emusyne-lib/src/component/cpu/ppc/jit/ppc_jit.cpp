@@ -512,6 +512,17 @@ struct compiler {
     // The aperture's slot for the pc in D0 (its low word: aperture + low word * 2, one add from the
     // pinned aperture), its P's [P-16] and [P-8] into x21 and x16, and on.
     void dispatch_tail() {
+        if (free && cycle_tally) {
+            // Free running: the count stays live in x15 into the target, entered 4 bytes in (a
+            // direct block past its reset; any other entry a stub that adds it to the run state).
+            a.add_uxtw(D1, AP, D0, 1);
+            a.ldr_off(D1, D1, 0, 8);
+            a.ldp(WIN, D0, D1, -16);
+            a.add_imm(D0, D0, 4);
+            a.br(D0);
+            d1_vbase = false;
+            return;
+        }
         budget_out();
         a.add_uxtw(D1, AP, D0, 1);
         a.ldr_off(D1, D1, 0, 8);
@@ -3589,6 +3600,46 @@ u8 *code_alloc(size_t bytes, MIR_code_alloc *alloc) {
 
 bool code_pool_ready() { return jsm::mir_code::allocator() != nullptr; }
 
+bool lookups_past_reset() { return cycle_tally; }
+
+void *lookup_stub(void *target, u32 rs_count) {
+    static std::mutex stubs_lock;
+    static std::unordered_map<void *, void *> stubs;
+    const std::lock_guard held(stubs_lock);
+    if (auto found = stubs.find(target); found != stubs.end()) return found->second;
+    MIR_code_alloc *alloc = jsm::mir_code::allocator();
+    if (!alloc || rs_count % 8 || rs_count >= 32768) return target;
+    // 0: b 16 (the CI's dispatch, the run loop: on); 4: the count (x15) added to the run state's;
+    // 16: ldr x16, the target (at 24); br x16. x16 and x17 are the dispatch's scratch.
+    buffer a;
+    const u32 on = a.b();
+    a.ldr_off(D1, RS, rs_count, 8);
+    a.add(D1, D1, BUD);
+    a.str_off(D1, RS, rs_count, 8);
+    a.bind(on, a.pos());
+    a.put(0x58000000u | (2u << 5) | D0); // ldr x16, #8: the literal two words on
+    a.br(D0);
+    const u64 address = reinterpret_cast<u64>(target);
+    a.put(static_cast<u32>(address));
+    a.put(static_cast<u32>(address >> 32));
+    const size_t bytes = 16 + a.w.size() * 4;
+    u8 *mem;
+    {
+        const std::lock_guard pool_held(pool_lock);
+        mem = code_alloc(bytes, alloc);
+    }
+    if (!mem) return target;
+    const u64 header[2] = {0, 0};
+    if (alloc->mem_protect) alloc->mem_protect(mem, bytes, PROT_WRITE_EXEC, alloc->user_data);
+    std::memcpy(mem, header, 16);
+    std::memcpy(mem + 16, a.w.data(), a.w.size() * 4);
+    if (alloc->mem_protect) alloc->mem_protect(mem, bytes, PROT_READ_EXEC, alloc->user_data);
+    else __builtin___clear_cache(reinterpret_cast<char *>(mem), reinterpret_cast<char *>(mem + bytes));
+    void *stub = mem + 16;
+    stubs[target] = stub;
+    return stub;
+}
+
 namespace {
 // A few words of fixed code into the pool (16 bytes at most).
 void *pool_stub(std::initializer_list<u32> words) {
@@ -3697,7 +3748,7 @@ bool link(native_block &b, u32 offset, const native_block &to) {
     const bool covered = (b.page & to.page) == to.page;
     u32 skip;
     if (!to.free_layout) skip = to.guarded && covered ? 8 : 4;
-    else skip = (to.ea > b.ea && covered ? 4 : 0) + (cycle_tally ? 4 : 0);
+    else skip = (to.entry_guard && to.ea > b.ea && covered ? 4 : 0) + (cycle_tally ? 4 : 0);
     const u8 *target = to.code + skip;
     // A MIR block's exit jumps to what its link word holds.
     if (b.mir) {
@@ -3887,9 +3938,30 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     // budget charge for the first segment. Free running: its count from 0 (a link enters one
     // instruction on, the count live), every block's guard, the first segment's count.
     u32 guard_at = ~0u, charge = ~0u, bail = ~0u;
+    // Free running: no guard for a short block of integer instructions that leaves through bclr or
+    // bcctr (a lone blr, an epilogue's few loads): its only way out is a lookup into a block with
+    // one, so a kick waits a block at most, and it needs no FP or VMX context. (A blr whose LR is its
+    // own address would spin with no guard: no compiler makes one.) XBOX360_JIT_ALL_GUARDS=1: every
+    // block has one, as before 2026-12-12.
+    bool no_guard = false;
+    if (free_layout && t.segments.size() == 1 && !t.segments[0].words.empty() && t.segments[0].words.size() <= 4) {
+        static const bool all_guards = std::getenv("XBOX360_JIT_ALL_GUARDS") != nullptr;
+        const std::vector<u32> &w = t.segments[0].words;
+        const op_entry *last = PPC::decode(w.back());
+        // Unconditional (BO's "branch always": no fall-through, so no static exit that a cycle of
+        // links could pass through), no LK.
+        no_guard = !all_guards && last && (last->id == op_id::bclr || last->id == op_id::bcctr) && !(w.back() & 1) &&
+                   ((w.back() >> 21) & 0x14) == 0x14;
+        for (size_t i = 0; no_guard && i < w.size(); ++i) {
+            const op_entry *e = PPC::decode(w[i]);
+            const bool branch = e && (e->id == op_id::b || e->id == op_id::bc || e->id == op_id::bclr || e->id == op_id::bcctr);
+            no_guard = e && keeps_cr(e->id, w[i]) && !(branch && i + 1 < w.size()) &&
+                       !(i < t.segments[0].io.size() && t.segments[0].io[i]);
+        }
+    }
     if (free_layout) {
         if (cycle_tally) a.movz(BUD, 0, 0);
-        guard_at = a.pos(), a.str_off(ZR, RS, 4096 * (1 + G_EVENT), 8);
+        if (!no_guard) guard_at = a.pos(), a.str_off(ZR, RS, 4096 * (1 + G_EVENT), 8);
         if (cycle_tally) charge = a.pos(), a.sub_imm(BUD, BUD, 0); // patched with the first segment's count
     } else {
         a.ldr_off(BUD, RS, L.rs_budget, 8);
@@ -4068,10 +4140,11 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     // The entry's one guard store, str xzr, [x22, #4096 * (1 + page)], and the back edges' (free
     // running's), 8 bytes on.
     const u32 guard = 0xF9000000u | ((4096 * (1 + b->page)) / 8) << 10 | RS << 5 | ZR;
-    if (guarded) a.patch(guard_at, guard);
+    if (guarded && guard_at != ~0u) a.patch(guard_at, guard);
     for (u32 at : c.back_guards) a.patch(at, guard + (1u << 10));
     b->guarded = guarded;
     b->free_layout = free_layout;
+    b->entry_guard = !free_layout || guard_at != ~0u;
     b->sites = std::move(c.sites);
     b->links = std::move(c.links);
     b->calls = std::move(c.calls);

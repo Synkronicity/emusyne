@@ -685,7 +685,8 @@ template<bool SF> PPC_CI_CC void h_hostcall(CI_ARGS) {
 // ---- The miss record: what an empty slot holds ----
 
 const cell miss_cell{&h_miss, {}};
-const block::p_record miss_record{&miss_cell, &h_miss, {0, 0}};
+// Its entry a lookup stub once the JIT's lookups enter 4 bytes in (engine::entry_of).
+block::p_record miss_record{&miss_cell, &h_miss, {0, 0}};
 
 // ---- Choosing a handler: the instruction's table entry names it; its fields fill the cell ----
 
@@ -1197,7 +1198,20 @@ struct compile_timer {
 
 } // namespace
 
-void *engine::miss_p() { return const_cast<u64 *>(&miss_record.p[0]); }
+void *engine::miss_p() { return &miss_record.p[0]; }
+
+// A P's entry for a handler: as it is, or, where native code's lookups enter 4 bytes in with the
+// cycle count live (jit::lookups_past_reset), its lookup stub (made once a handler).
+void *engine::entry_of(void *fn) {
+    if (!jit || !jit::lookups_past_reset()) return fn;
+    static const u32 count_at = [] {
+        static run_state probe;
+        return static_cast<u32>(reinterpret_cast<const u8 *>(&probe.count) - reinterpret_cast<const u8 *>(&probe));
+    }();
+    if (miss_record.entry == &h_miss)
+        miss_record.entry = reinterpret_cast<handler>(jit::lookup_stub(reinterpret_cast<void *>(&h_miss), count_at));
+    return jit::lookup_stub(fn, count_at);
+}
 
 block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
     const compile_timer timed{compile_ns};
@@ -1331,7 +1345,7 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
     stats.keyed_blocks += keyed;
     b->serial = next_serial++;
     b->rec.cells = b->cells.get();
-    b->rec.entry = b->cells[0].fn;
+    b->rec.entry = reinterpret_cast<handler>(entry_of(reinterpret_cast<void *>(b->cells[0].fn)));
     b->rec.p[0] = jit::code_tag(physical, sf);
     ++stats.blocks_built;
     stats.cells_built += cells.size();
