@@ -1262,7 +1262,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     // (stdcx. was the interpreter's until 2026-12-05: its width was taken from the name's second
     // letter, a 't', so it swapped a word; the 1888 boot diverged at 0x80053AE8.)
     if (id == op_id::lwarx || id == op_id::ldarx || id == op_id::stwcx_rc || id == op_id::stdcx_rc) {
-        if (!room({rd, ra, rb})) return result::end_before;
+        if (PPC::reserve_check() || !room({rd, ra, rb})) return result::end_before; // (the check: the interpreter's)
         const bool dword = id == op_id::ldarx || id == op_id::stdcx_rc;
         const u32 size = dword ? 8 : 4;
         access k{};

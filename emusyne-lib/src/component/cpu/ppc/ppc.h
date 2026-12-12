@@ -21,6 +21,13 @@ namespace PPC {
 struct core;
 using exec_fn = void (*)(core &cpu, u32 op);
 
+// XBOX360_RESERVE_CHECK (a test of the reservation's value compare, ppc_ops.cpp reserve_load): 1 counts
+// each store-conditional that succeeded although another thread's store-conditional to the same
+// doubleword came between it and its load-and-reserve (an ABA the hardware would have failed), 2 fails
+// those as the hardware does. Either sends lwarx and stwcx. to the interpreter (the JIT's tiers end
+// before them). 0: off (the default).
+int reserve_check();
+
 // The operand forms the disassembler prints.
 enum class form : u8 {
     none,           // sync, isync, rfid
@@ -289,6 +296,7 @@ struct regs_t {
     // lwarx/ldarx: the reserved address and the value read there, while a reservation is held.
     u64 reserve_ea{}, reserve_value{};
     bool reserved{};
+    u32 reserve_gen{}; // XBOX360_RESERVE_CHECK: the doubleword's store-conditional count at the load
     // The segment lookaside buffer as slbmte writes it: ESID word (with V) and VSID word (with Ks,
     // Kp, N, L and the PPE's LP). core::segment_lookup reads it.
     struct slb_entry { u64 esid{}, vsid{}; };

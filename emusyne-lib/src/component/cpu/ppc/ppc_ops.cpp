@@ -541,8 +541,21 @@ void op_stdbrx(core &c, u32 op) { store(c, base(c, ra(op)) + gpr(c, rb(op)), 8, 
 // 1.7.3); comparing the value catches every store that changed it, at a JIT's cost (one load and a
 // compare: Xenia does the same), where watching every store would not. A store that wrote the same
 // value back (ABA) is missed: the store-conditional succeeds as if it had not happened.
+namespace {
+// XBOX360_RESERVE_CHECK: each doubleword's successful store-conditionals, by a hash of its address.
+constexpr u32 RESERVE_GENS = 1u << 20;
+std::atomic<u32> *reserve_gens() {
+    static std::atomic<u32> *const gens = new std::atomic<u32>[RESERVE_GENS]{};
+    return gens;
+}
+std::atomic<u32> &reserve_gen_of(u64 ea) { return reserve_gens()[((ea >> 3) ^ (ea >> 23)) & (RESERVE_GENS - 1)]; }
+std::atomic<u64> reserve_abas{};
+} // namespace
+
 void reserve_load(core &c, u32 op, u32 size) {
     const u64 ea = ea_mode(c, base(c, ra(op)) + gpr(c, rb(op)));
+    // (The count before the value: a store-conditional between them is seen.)
+    if (reserve_check()) c.regs.reserve_gen = reserve_gen_of(ea).load(std::memory_order_acquire);
     const u64 v = c.read(ea, size);
     gpr(c, rd(op)) = v;
     c.regs.reserve_ea = ea;
@@ -554,9 +567,20 @@ void store_conditional(core &c, u32 op, u32 size) {
     bool ok = false;
     if (c.regs.reserved && c.regs.reserve_ea == ea) {
         const u64 value = size == 4 ? gpr(c, rd(op)) & 0xffffffffu : gpr(c, rd(op));
-        if (!c.mem.store_conditional || !c.mem.store_conditional(c.mem.ctx, c, ea, size, c.regs.reserve_value, value, ok)) {
+        const int check = reserve_check();
+        // XBOX360_RESERVE_CHECK=2: another thread's store-conditional to it since the load fails it.
+        const bool lost = check == 2 && reserve_gen_of(ea).load(std::memory_order_acquire) != c.regs.reserve_gen;
+        if (!lost && (!c.mem.store_conditional || !c.mem.store_conditional(c.mem.ctx, c, ea, size, c.regs.reserve_value, value, ok))) {
             ok = c.read(ea, size) == c.regs.reserve_value;
             if (ok) c.write(ea, size, gpr(c, rd(op)));
+        }
+        if (check && ok && reserve_gen_of(ea).fetch_add(1, std::memory_order_acq_rel) != c.regs.reserve_gen) {
+            const u64 n = reserve_abas.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 40 || n % 1000 == 0)
+                std::fprintf(stderr, "[ppc] reservation ABA %llu: stwcx. at %08llx to %08llx succeeded by its value after another "
+                                     "thread's store-conditional there\n",
+                             static_cast<unsigned long long>(n), static_cast<unsigned long long>(c.regs.pc),
+                             static_cast<unsigned long long>(ea));
         }
     }
     c.regs.reserved = false;
@@ -1006,6 +1030,14 @@ bool run_host_call(core &c, u32 op, u64 cia, u64 &cycles) {
     if (c.mem.host_call && c.mem.host_call(c.mem.ctx, c, op & 0x03ffffffu, cycles)) return true;
     c.regs.pc = cia;
     return false;
+}
+
+int reserve_check() {
+    static const int mode = [] {
+        const char *v = std::getenv("XBOX360_RESERVE_CHECK");
+        return v && *v >= '1' && *v <= '2' ? *v - '0' : 0;
+    }();
+    return mode;
 }
 
 const op_entry *decode(u32 op) {

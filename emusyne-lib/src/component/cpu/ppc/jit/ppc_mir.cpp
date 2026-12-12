@@ -766,6 +766,7 @@ front::result front::emit_io(u32 op, u32 index) {
 // memory still holds it (one casal on the window, a site of its own: a fault there leaves the
 // reservation as it was, for the interpreter's run of the instruction). CR0: EQ where stored, SO.
 front::result front::emit_reservation(u32 op, std::string_view name, u32 index) {
+    if (PPC::reserve_check()) return result::end_before; // XBOX360_RESERVE_CHECK: the interpreter's
     const u32 rd = f_rd(op), ra = f_ra(op), rb = f_rb(op);
     const bool dword = name == "ldarx" || name == "stdcx."; // (not the second letter: stdcx.'s is a 't')
     const MIR_type_t type = dword ? MIR_T_I64 : MIR_T_U32;
