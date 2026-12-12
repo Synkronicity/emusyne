@@ -675,6 +675,7 @@ void op_sc(core &c, u32 op) {
                      static_cast<unsigned long long>(c.regs.gpr[0]), static_cast<unsigned long long>(c.regs.gpr[3]),
                      static_cast<unsigned long long>(c.regs.gpr[4]), static_cast<unsigned long long>(c.regs.gpr[5]),
                      static_cast<unsigned long long>(c.cia));
+    if (tlb_census_on.load(std::memory_order_relaxed)) c.census_sc();
     c.interrupt(0xc00, c.regs.pc, 0);
     if (lev == 1) c.regs.msr = (c.regs.msr | MSR_HV) & ~MSR_LE;
 }

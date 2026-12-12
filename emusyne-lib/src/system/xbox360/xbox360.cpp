@@ -3470,7 +3470,21 @@ u32 core::finish_frame() {
         if (frames == profile_to) profile_stop();
     }
     if (tlb_census_to) {
-        if (frames == tlb_census_from) PPC::tlb_census_start();
+        if (frames == tlb_census_from) {
+            // The census's stack walks read through the calling thread's translation.
+            static core *census_machine;
+            census_machine = this;
+            PPC::tlb_census_peek = [](u64 ea, bool &ok) -> u32 {
+                ok = false;
+                core &m = *census_machine;
+                const translation t = m.translate(ea, access::read);
+                if (t.what != translation::kind::ram || t.physical + 4 > RAM_SIZE || !m.ram) return 0;
+                ok = true;
+                const u8 *p = m.ram + t.physical;
+                return u32{p[0]} << 24 | u32{p[1]} << 16 | u32{p[2]} << 8 | p[3];
+            };
+            PPC::tlb_census_start();
+        }
         if (frames == tlb_census_to) PPC::tlb_census_report();
     }
     // Resolves not waited for in real time; the fixed clock waits at each (its order exact).

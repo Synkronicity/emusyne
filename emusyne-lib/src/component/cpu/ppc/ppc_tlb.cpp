@@ -1,6 +1,7 @@
 #include "helpers/report_unmodelled.h"
 #include "ppc.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -97,6 +98,7 @@ tlb_event_counts tlb_counts;
 // brought: the page the TLB held already (a store's C bit), one back after its eviction from the
 // victims, one back after a tlbie, or one not dropped in the window (new, or dropped before it).
 std::atomic<bool> tlb_census_on{false};
+u32 (*tlb_census_peek)(u64 ea, bool &ok){};
 namespace {
 enum : u8 { DROP_NONE, DROP_EVICTED, DROP_TLBIE, DROP_OTHER };
 thread_local u8 census_why = DROP_OTHER;
@@ -109,8 +111,18 @@ struct census_code {
     u64 commits{}, dar_lo{~0ull}, dar_hi{};
     u32 threads{};
 };
+struct census_call {
+    u64 count{}, r0{}, r3_lo{~0ull}, r3_hi{};
+    u32 threads{};
+    std::unordered_map<u64, u64> r3_regions; // r3 >> 24
+};
 struct census_state {
     std::mutex lock;
+    std::unordered_map<u64, census_call> calls; // the sc's address << 32 | LR's low 32 bits
+    u64 sc_total{};
+    // The tlbie call's (r0 4) callers: up to 8 return addresses from the stack, by chain.
+    std::unordered_map<u64, std::pair<u64, std::array<u32, 8>>> tlbie_chains;
+    std::unordered_map<u64, u64> tlbie_pages_by_chain;
     u64 start_ns{};
     std::unordered_map<u64, census_page> pages;
     std::unordered_map<u64, census_code> by_pc, tlbie_by_pc;
@@ -143,6 +155,9 @@ void tlb_census_start() {
     tlb_census.pages.clear();
     tlb_census.by_pc.clear();
     tlb_census.tlbie_by_pc.clear();
+    tlb_census.calls.clear();
+    tlb_census.sc_total = 0;
+    tlb_census.tlbie_chains.clear();
     tlb_census.eviction_gap_us.clear();
     tlb_census.tlbie_gap_us.clear();
     tlb_census.commits = tlb_census.data = tlb_census.fetch = tlb_census.neither = 0;
@@ -224,6 +239,68 @@ void tlb_census_report() {
     };
     top(c.by_pc, "by the missing code (SRR0):", 30);
     top(c.tlbie_by_pc, "tlbie's callers (SRR0, the call into the hypervisor):", 12);
+    std::vector<std::pair<u64, const census_call *>> calls;
+    for (const auto &[key, call] : c.calls) calls.emplace_back(key, &call);
+    std::sort(calls.begin(), calls.end(), [](const auto &a, const auto &b) { return a.second->count > b.second->count; });
+    std::fprintf(stderr, "[tlb census]   system calls: %llu (%.0f a second); by site and LR:\n", (unsigned long long)c.sc_total, per_s(c.sc_total));
+    for (size_t i = 0; i < calls.size() && i < 24; ++i) {
+        const census_call &k = *calls[i].second;
+        std::vector<std::pair<u64, u64>> regions(k.r3_regions.begin(), k.r3_regions.end());
+        std::sort(regions.begin(), regions.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+        char rtext[160] = "";
+        size_t used = 0;
+        for (size_t j = 0; j < regions.size() && j < 4 && used < sizeof rtext - 32; ++j)
+            used += static_cast<size_t>(std::snprintf(rtext + used, sizeof rtext - used, " %08llx:%llu", (unsigned long long)(regions[j].first << 24),
+                                                      (unsigned long long)regions[j].second));
+        std::fprintf(stderr, "[tlb census]     sc at %08llx from LR %08llx: %llu (r0 %llx, threads %02x; r3 %llx-%llx; by 16 MB%s)\n",
+                     (unsigned long long)(calls[i].first >> 32), (unsigned long long)(calls[i].first & 0xffffffffu), (unsigned long long)k.count,
+                     (unsigned long long)k.r0, k.threads, (unsigned long long)k.r3_lo, (unsigned long long)k.r3_hi, rtext);
+    }
+    std::vector<std::pair<u64, std::array<u32, 8>>> chains;
+    for (const auto &[h, e] : c.tlbie_chains) chains.push_back(e);
+    std::sort(chains.begin(), chains.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+    std::fprintf(stderr, "[tlb census]   the tlbie call's (r0 4) callers, innermost first:\n");
+    for (size_t i = 0; i < chains.size() && i < 16; ++i) {
+        std::fprintf(stderr, "[tlb census]     %llu:", (unsigned long long)chains[i].first);
+        for (const u32 a : chains[i].second)
+            if (a) std::fprintf(stderr, " %08x", a);
+        std::fprintf(stderr, "\n");
+    }
+}
+
+void core::census_sc() {
+    std::array<u32, 8> chain{};
+    if (regs.gpr[0] == 4 && tlb_census_peek) {
+        // The 360 compiler's frames: the back chain at 0(r1), a function's saved LR 8 below its
+        // caller's frame (mflr r12; stw r12,-8(r1); stwu r1,-n(r1)). The sc's stub is a leaf: LR first.
+        chain[0] = static_cast<u32>(regs.lr);
+        u64 sp = regs.gpr[1] & 0xffffffffull;
+        for (u32 i = 1; i < chain.size(); ++i) {
+            bool ok = false;
+            const u64 back = tlb_census_peek(sp, ok);
+            if (!ok || back <= sp || back - sp > 0x100000) break;
+            const u32 lr = tlb_census_peek(back - 8, ok);
+            if (!ok) break;
+            chain[i] = lr;
+            sp = back;
+        }
+    }
+    const std::lock_guard held(tlb_census.lock);
+    ++tlb_census.sc_total;
+    if (chain[0]) {
+        u64 h = 1469598103934665603ull;
+        for (const u32 a : chain) h = (h ^ a) * 1099511628211ull;
+        auto &entry = tlb_census.tlbie_chains[h];
+        ++entry.first;
+        entry.second = chain;
+    }
+    census_call &k = tlb_census.calls[(cia & 0xffffffffull) << 32 | (regs.lr & 0xffffffffull)];
+    ++k.count;
+    k.r0 = regs.gpr[0];
+    k.threads |= 1u << (regs.pir & 31);
+    k.r3_lo = std::min(k.r3_lo, regs.gpr[3]);
+    k.r3_hi = std::max(k.r3_hi, regs.gpr[3]);
+    if (k.r3_regions.size() < 256 || k.r3_regions.count(regs.gpr[3] >> 24)) ++k.r3_regions[regs.gpr[3] >> 24];
 }
 
 void core::census_commit(const tlb_entry &e, u32 ti) {

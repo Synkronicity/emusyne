@@ -205,6 +205,9 @@ extern tlb_event_counts tlb_counts;
 extern std::atomic<bool> tlb_census_on;
 void tlb_census_start();
 void tlb_census_report();
+// The machine's guest read for the census's stack walks: a 32-bit word at a guest address through
+// the calling thread's translation, ok false where it does not map to RAM (no interrupt raised).
+extern u32 (*tlb_census_peek)(u64 ea, bool &ok);
 
 struct tlb_entry {
     u64 vpn{}, rpn{};  // the TLB_VPN and TLB_RPN words as committed; V is vpn's low bit
@@ -449,6 +452,8 @@ struct core {
     // the rest), the MSR as Figure 35 sets it, and the vector. raise() also throws interrupt_taken,
     // for an interrupt in the middle of an instruction.
     void interrupt(u32 vector, u64 srr0, u64 cause);
+    // XBOX360_TLB_CENSUS: a system call into the hypervisor (op_sc), by its site, LR, r0 and r3.
+    void census_sc();
     void deliver(u32 vector, u64 srr0, u64 cause, bool to_hypervisor);
     [[noreturn]] void raise(u32 vector, u64 srr0, u64 cause);
     u64 interrupts_taken{};
