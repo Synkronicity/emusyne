@@ -167,6 +167,74 @@ int ata_test() {
     check(b.read_io(0xff62,1)==0 && b.ide_done_at>b.now()+20'000'000,"realistic DVD read waits out its seek");
     done();check(b.read_io(0xff62,1)==4 && b.ram_data()[0x300000]==0x6a,"realistic DVD read completes when served");
     b.option_changed("xbox_drive_timing",1);
+    {
+        // An audio CD: two tracks, of 3 and 2 sectors, each byte from its place on the disc.
+        auto cd_board=std::make_unique<XBOX::core>(system_config{});auto &c=*cd_board;c.describe_io();
+        multi_file_set cd;
+        read_file_buf &folder=cd.files.emplace_back();std::snprintf(folder.name,sizeof folder.name,"music");folder.reference_only=true;
+        for(int t=0;t<2;++t){cd_track_desc d{};d.track_no=t+1;d.mode=0;d.stored_sector_size=2352;d.disc_fad=150u+(t?3u:0u);d.data_frames=t?2u:3u;cd.disc_toc.push_back(d);}
+        cd.disc_rd.ctx=&cd;cd.disc_rd.bytes=5*2352;
+        cd.disc_rd.read_bytes=[](void*,u64 offset,u8 *out,u64 bytes){if(offset+bytes>5*2352)return false;for(u64 n=0;n<bytes;++n)out[n]=u8((offset+n)*7);return true;};
+        auto &drive=c.pios.optical_drive;drive.disc_drive.insert_disc(&c,drive,cd);
+        auto &o=c.ata.optical;o.media_changed=false;
+        check(drive.disc_drive.media_present && o.audio_tracks.size()==2 && o.audio_leadout()==5,"a CD-DA TOC goes in as an audio CD");
+        std::vector<u8> in,out;
+        const u8 toc[12]{0x43,0,0,0,0,0,0,0,100,0};
+        check(o.command(toc,12,in,out)==0 && in.size()==28 && in[1]==26 && in[2]==1 && in[3]==2 && in[5]==0x10 && in[6]==1 && in[11]==0 &&
+              in[13]==0x10 && in[14]==2 && in[19]==3 && in[22]==0xAA && in[27]==5,"READ TOC: two audio tracks (ADR 1, control 0) and the lead-out");
+        const u8 toc_msf[12]{0x43,2,0,0,0,0,2,0,100,0};
+        check(o.command(toc_msf,12,in,out)==0 && in.size()==20 && in[6]==2 && in[9]==0 && in[10]==2 && in[11]==3 && in[14]==0xAA && in[17]==0 && in[18]==2 && in[19]==5,
+              "READ TOC in MSF from track 2: 00:02:03, the lead-out 00:02:05");
+        const u8 full[12]{0x43,0,2,0,0,0,0,0,200,0};
+        check(o.command(full,12,in,out)==0 && in.size()==4+5*11 && in[7]==0xA0 && in[12]==1 && in[18]==0xA1 && in[23]==2 &&
+              in[29]==0xA2 && in[34]==0 && in[35]==2 && in[36]==5 && in[40]==1 && in[46]==2 && in[47]==0 && in[51]==2 && in[58]==3,"READ TOC's full TOC: A0, A1, A2 and the tracks");
+        const u8 read_cd[12]{0xBE,0x04,0,0,0,1,0,0,2,0x10,0,0};
+        check(o.command(read_cd,12,in,out)==0 && in.size()==2*2352 && in[0]==u8(2352*7) && in[2352]==u8(2*2352*7),"READ CD: two CD-DA sectors from LBA 1");
+        const u8 read_q[12]{0xBE,0,0,0,0,2,0,0,2,0x10,2,0};
+        check(o.command(read_q,12,in,out)==0 && in.size()==2*(2352+16) && in[2352]==0x01 && in[2353]==0x01 && in[2354]==0x01 &&
+              in[2357]==0x02 && in[2360]==0x02 && in[2361]==0x02 && in[2*2352+16+1]==0x02 && in[2*2352+16+5]==0x00,
+              "READ CD's Q sub-channel: the track, index and relative and absolute times, the next track from its first sector");
+        const u8 read_raw[12]{0xBE,0,0,0,0,0,0,0,1,0,1,0};
+        check(o.command(read_raw,12,in,out)==0 && in.size()==96 && (in[7]&0x40) && !(in[6]&0x40) && !(in[0]&0x80),"READ CD's raw sub-channel: Q in bit 6, P clear");
+        const u8 read_msf[12]{0xB9,0,0,0,2,3,0,2,5,0x10,0,0};
+        check(o.command(read_msf,12,in,out)==0 && in.size()==2*2352 && in[0]==u8(3*2352*7),"READ CD MSF: 00:02:03 to 00:02:05");
+        const u8 too_far[12]{0xBE,0,0,0,0,4,0,0,2,0x10,0,0};
+        check(o.command(too_far,12,in,out)==2 && o.sense_key==5 && o.sense_asc==0x21,"READ CD past the lead-out: LBA out of range");
+        const u8 data_type[12]{0xBE,0x08,0,0,0,0,0,0,1,0x10,0,0};
+        check(o.command(data_type,12,in,out)==2 && o.sense_asc==0x64,"READ CD of a data sector type: illegal mode for this track");
+        check(o.command(cdb,12,in,out)==2 && o.sense_key==5 && o.sense_asc==0x64,"READ(10) on an audio CD: illegal mode for this track");
+        const u8 position[12]{0x42,0,0x40,1,0,0,0,0,16,0};
+        check(o.command(position,12,in,out)==0 && in.size()==16 && in[4]==1 && in[6]==2 && in[11]==4 && in[15]==1,"READ SUB-CHANNEL: the last sector read, its track and place in it");
+        drive.disc_drive.remove_disc(&c);
+        check(!drive.disc_drive.media_present && o.audio_tracks.empty() && !o.present(),"the audio CD comes out");
+    }
+    {
+        // A folder of WAV files as a CD (frontend audio_cd_folder): their order, a rate a CD cannot take, mono.
+        namespace fs=std::filesystem;std::error_code ec;
+        const fs::path dir=fs::temp_directory_path(ec)/"emusyne-audio-cd-test";fs::remove_all(dir,ec);fs::create_directories(dir,ec);
+        const auto wav=[&](const char *name,u32 rate,u16 channels,u32 frames,i16 first){
+            std::vector<u8> f;const auto u16_=[&](u16 v){f.push_back(u8(v));f.push_back(u8(v>>8));};
+            const auto u32_=[&](u32 v){u16_(u16(v));u16_(u16(v>>16));};
+            const u32 data=frames*channels*2;
+            f.insert(f.end(),{'R','I','F','F'});u32_(36+data);f.insert(f.end(),{'W','A','V','E','f','m','t',' '});u32_(16);
+            u16_(1);u16_(channels);u32_(rate);u32_(rate*channels*2);u16_(u16(channels*2));u16_(16);
+            f.insert(f.end(),{'d','a','t','a'});u32_(data);
+            for(u32 n=0;n<frames*channels;++n)u16_(u16(i16(first+i16(n))));
+            std::FILE *out=std::fopen((dir/name).string().c_str(),"wb");if(out){std::fwrite(f.data(),1,f.size(),out);std::fclose(out);}
+        };
+        wav("10 Last.wav",44100,2,600,100);wav("2 Second.wav",44100,1,10,-5);wav("1 First.wav",44100,2,588,0);wav("3 Wrong.wav",48000,2,10,0);
+        multi_file_set m;std::string error,note;
+        const bool made=audio_cd::from_folder(dir.string(),audio_cd::open_builtin,m,error,note);
+        check(made && m.disc_toc.size()==3 && m.disc_toc[0].data_frames==1 && m.disc_toc[1].disc_fad==151 && m.disc_toc[1].data_frames==1 &&
+              m.disc_toc[2].disc_fad==152 && m.disc_toc[2].data_frames==2 && m.disc_rd.bytes==4*2352,"a folder's songs in their names' order, a sector per 588 frames");
+        check(note.find("3 Wrong.wav")!=std::string::npos && note.find("48000")!=std::string::npos,"a 48 kHz song is left out, and said");
+        std::vector<u8> sector(2352*2);
+        check(m.disc_rd.read_bytes(m.disc_rd.ctx,0,sector.data(),sector.size()),"the CD reads");
+        const auto sample=[&](size_t at){return i16(sector[at]|sector[at+1]<<8);};
+        check(sample(0)==0 && sample(2)==1 && sample(2350)==1175 && sample(2352)==-5 && sample(2354)==-5 && sample(2356)==-4 && sample(2352+40)==0,
+              "the samples, little-endian; the mono song in both channels, then silence to its sector's end");
+        fs::remove_all(dir,ec);
+    }
 #if XBOX_BOOT_DIAG
     XBOX::boot_capture trace;
     for(unsigned n=0;n<trace.capacity+17;++n)trace.append({.address=n,.kind=XBOX::event_kind::io_write});

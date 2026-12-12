@@ -855,6 +855,7 @@ set(SOURCE_LIST
         "src/component/misc/z8530/z8530.cpp"
         "src/component/misc/z8530/z8530.h"
         "src/component/scsi/ncr53c96.cpp"
+        "src/component/scsi/scsi_audio_cd.cpp"
         "src/component/scsi/scsi_device.cpp"
         "src/component/misc/via6522/via6522.h"
         "src/system/commodore64/c64_keyboard.cpp"

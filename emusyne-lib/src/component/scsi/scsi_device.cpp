@@ -230,6 +230,10 @@ u8 device::command(const u8 *cdb, u32 cdb_len, std::vector<u8> &data_in, const s
             return STATUS_CHECK_CONDITION;
         default: break;
     }
+    if (!audio_tracks.empty()) {
+        u8 status = STATUS_GOOD;
+        if (audio_command(cdb, cdb_len, data_in, status)) return status;
+    }
     if (!present()) switch (cdb[0]) {
         case 0x08: case 0x28: case 0xA8: // READ(6/10/12)
         case 0x25: case 0x2B: // READ CAPACITY, SEEK

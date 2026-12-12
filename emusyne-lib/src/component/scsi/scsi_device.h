@@ -38,6 +38,7 @@ struct device {
         if (fp) { fclose(fp); fp = nullptr; }
         disc.valid = false; resident = nullptr; mapped = nullptr; read_at = nullptr; read_context = nullptr;
         start_at = nullptr; take_at = nullptr;
+        audio_tracks.clear();
         file_offset = 0;
         size_bytes = 0;
         media_changed = true;
@@ -81,8 +82,18 @@ struct device {
 
     // Sense data from the last failed command, returned by REQUEST SENSE.
     u8 sense_key{}, sense_asc{}, sense_ascq{};
+    // An audio CD: its tracks of CD-DA sectors (2352 bytes), each from its first (an LBA, from 0), back to back;
+    // read reads them (offset = LBA * 2352). A drive with none holds a data disc, or nothing.
+    struct audio_track { u32 start, sectors; };
+    std::vector<audio_track> audio_tracks;
+    u32 audio_head{}; // the last sector read, which READ SUB-CHANNEL reports
+    void attach_audio(std::vector<audio_track> tracks, bool (*read)(void *context, u64 offset, u8 *out, u64 bytes), void *context);
+    u32 audio_leadout() const;
 
 private:
+    bool audio_command(const u8 *cdb, u32 cdb_len, std::vector<u8> &data_in, u8 &status);
+    u32 audio_track_of(u32 lba) const;
+    void audio_q(u32 lba, u8 *q) const;
     bool read_blocks(u64 lba, u32 count, std::vector<u8> &out);
     u8 read_command(u64 lba, u32 count, std::vector<u8> &out);
     bool write_blocks(u64 lba, u32 count, const std::vector<u8> &in);

@@ -186,13 +186,13 @@ u64 core::ide_service_ticks(const ATA::core &drive, size_t first, size_t bytes) 
             at += hdd_timing.phase_delay_ns(at, static_cast<u64>(drive.xfer_lba) + index, index, total, !drive.dma_to_host, drive.transfer_mode);
         return std::max<u64>(1, at - start);
     }
-    // The DVD: a READ(10) or READ(12) packet names its first block.
+    // The DVD: a READ(10), READ(12) or READ CD packet names its first block.
     const u8 *cdb = drive.cdb;
     const auto &disc = ata.optical;
     const u64 blocks = (disc.resident ? disc.resident->size() : disc.size_bytes) / 2048;
     if (blocks != dvd_timing.blocks()) dvd_timing.reset(blocks);
     u64 block = 0;
-    if (cdb[0] == 0x28 || cdb[0] == 0xa8) block = (static_cast<u32>(cdb[2]) << 24) | (static_cast<u32>(cdb[3]) << 16) | (static_cast<u32>(cdb[4]) << 8) | cdb[5];
+    if (cdb[0] == 0x28 || cdb[0] == 0xa8 || cdb[0] == 0xbe) block = (static_cast<u32>(cdb[2]) << 24) | (static_cast<u32>(cdb[3]) << 16) | (static_cast<u32>(cdb[4]) << 8) | cdb[5];
     return std::max<u64>(1, dvd_timing.read_ns(start, block + first / 2048, (bytes + 2047) / 2048));
 }
 }

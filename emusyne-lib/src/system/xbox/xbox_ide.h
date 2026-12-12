@@ -135,6 +135,20 @@ struct channel {
         return true;
     }
 
+    // An audio CD: its tracks of 2352-byte sectors in reader (offset = LBA * 2352), which read reads through.
+    bool attach_audio_cd(std::vector<SCSI::device::audio_track> tracks, const disc_reader &reader, std::shared_ptr<void> owner,
+                         bool (*read)(void *context, u64 offset, u8 *out, u64 bytes), void *context, std::string &error) {
+        if (tracks.empty() || tracks.size() > 99 || !reader.read_bytes) {
+            error = "an audio CD holds 1 to 99 tracks";
+            return false;
+        }
+        unmount_disc();
+        disc_rd = reader;
+        disc_source = std::move(owner);
+        optical.attach_audio(std::move(tracks), read, context);
+        return true;
+    }
+
     void unmount_disc() {
         optical.close();
         disc = {};

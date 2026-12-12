@@ -2,6 +2,7 @@
 #include "stb_image_write.h"
 
 #include "headless.h"
+#include "audio_cd_folder.h"
 #include "disc_image.h"
 #include "qcow2_host.h"
 
@@ -570,6 +571,11 @@ bool bind_headless_resource(machine_instance &machine, const run_config &cfg, st
                 opened = backing->files.size() == 1 && backing->files.front().reference_only;
             }
         }
+    } else if (std::error_code folder_error; cfg.kind == jsm::systems::XBOX && std::filesystem::is_directory(path, folder_error)) {
+        // A folder in the Xbox's DVD drive: its songs as an audio CD.
+        std::string note;
+        opened = audio_cd::from_folder(path, audio_cd::open_builtin, *backing, refusal, note);
+        if (!note.empty()) printf("audio CD %s: %s\n", path.c_str(), note.c_str());
     } else {
         opened = build_rom_mfs(backing.get(), path, async_owner);
     }

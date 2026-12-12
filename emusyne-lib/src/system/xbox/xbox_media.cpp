@@ -5,6 +5,7 @@
 #include "helpers/stall_watch.h"
 #include "helpers/machine_nvram.h"
 #include "helpers/ram_write_log.h"
+#include <algorithm>
 #include <cstdio>
 #include <ctime>
 
@@ -165,7 +166,20 @@ void core::setup_media() {
         }
         const auto &file = files.files[0];
         std::string error;
-        if (files.disc_rd.read_bytes) {
+        const bool audio = !files.disc_toc.empty() && std::all_of(files.disc_toc.begin(), files.disc_toc.end(), [](const cd_track_desc &t) {
+            return t.mode == 0 && t.stored_sector_size == 2352;
+        });
+        if (audio && files.disc_rd.read_bytes) {
+            // An audio CD: its tracks from LBA 0 (FAD 150), back to back.
+            std::vector<SCSI::device::audio_track> tracks;
+            for (const cd_track_desc &t : files.disc_toc) tracks.push_back({t.disc_fad - 150, t.data_frames});
+            if (!board.ata.attach_audio_cd(std::move(tracks), files.disc_rd, files.disc_source, &read_disc_image, &board, error)) {
+                std::fprintf(stderr, "Xbox DVD: %s\n", error.c_str());
+                return;
+            }
+            board.set_disc_title({});
+            std::fprintf(stderr, "[xbox] an audio CD in the drive: %zu tracks\n", files.disc_toc.size());
+        } else if (files.disc_rd.read_bytes) {
             if (files.disc_toc.size() != 1 || files.disc_toc[0].stored_sector_size != 2048) {
                 std::fprintf(stderr, "Xbox DVD: expected one 2048-byte data track\n");
                 return;
