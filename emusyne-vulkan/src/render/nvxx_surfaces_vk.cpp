@@ -1661,6 +1661,9 @@ void NVxx_renderer::render_scale_now() {
     constexpr VkFormatFeatureFlags blit_both = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
     const bool blits = (properties.optimalTilingFeatures & blit_both) == blit_both;
     std::vector<gpu_surface> words;
+    // Room for each carried target's two word images first: old_words and new_words are references into words, and a
+    // reallocation between taking them would leave the first one pointing at freed memory.
+    words.reserve(2 * carried.size());
     for (auto &[was, depth] : carried) {
         const VkImageAspectFlags both = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
         const VkOffset3D from{static_cast<i32>(scaled(was.width, was.sixths)), static_cast<i32>(scaled(was.height, was.sixths)), 1};
