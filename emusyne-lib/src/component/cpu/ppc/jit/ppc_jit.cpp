@@ -352,6 +352,23 @@ struct compiler {
             if (dirty >> r & 1) a.str_off(host[r], CPU, L.gpr + 8 * r, 8);
         vflush();
     }
+    // Nothing cached, as at a block's entry (memory holds everything: after a write_back). A side
+    // tail starts so.
+    void forget_all() {
+        std::memset(host, 0xff, sizeof host);
+        loaded = dirty = pinned = 0;
+        free_count = POOL_SIZE;
+        for (u32 i = 0; i < POOL_SIZE; ++i) free_regs[i] = static_cast<u8>(POOL[POOL_SIZE - 1 - i]);
+        // (vforget keeps the dirty bits, for the caller's vclean: cleared here, memory holding all.)
+        vforget();
+        vr_dirty[0] = vr_dirty[1] = vr_dirty[2] = 0;
+        cr_pending = -1;
+        flags_field = pending_flags = -1;
+        carry_pos = ~0u;
+        pending_carry = false;
+        d1_vbase = false;
+        loop_keep = false;
+    }
 
     // A load at any offset: the scaled form where it reaches, else the address formed first.
     void load_far(u32 rt, u32 rn, u32 off, u32 size) {
@@ -427,6 +444,10 @@ struct compiler {
     // (write_back, back_edge: there only, the state left as it is), before any instruction keeps_cr
     // does not list, before a bc reads its byte (cr_ready), and at a fault from the site's map.
     i32 cr_pending{-1};
+    // The trace's side tails (jit::side_tail) a branch's static exit may go on into, and the exits
+    // that do: (the b's position, the tail). Off (nullptr) while the tails themselves are compiled.
+    const std::vector<side_tail> *tails{};
+    std::vector<std::pair<u32, u32>> tail_jumps;
     bool cr_pending_signed{};
     // The pending field's byte to the register file (x16, x17 scratch: the dispatch's; no flags,
     // CRSNAP kept). The state as it was: for code on one way out, or before cr_sync drops it.
@@ -533,7 +554,14 @@ struct compiler {
     // segment: the target is then the same code in every context, and goes with this block when
     // the page is invalidated), a link slot first (rule 6): a `b` to the dispatch right after it
     // until the engine links it to the target's native entry, which takes its own guard and charge.
-    void dispatch(u64 target) {
+    void dispatch(u64 target, bool may_tail = false) {
+        // A branch's static exit to a side tail: on into its copy (compiled after the trace).
+        if (may_tail && tails)
+            for (u32 k = 0; k < tails->size(); ++k)
+                if ((*tails)[k].ea == target) {
+                    tail_jumps.push_back({a.b(), k});
+                    return;
+                }
         a.mov_imm(D0, target);
         if (link_ok && (target >> 12) == seg_page) {
             a.str_off(D0, CPU, L.pc, 8);
@@ -1910,7 +1938,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
                 return result::end_after;
             }
             if (has_follow) return result::follow;
-            dispatch(target);
+            dispatch(target, true);
             return result::end_after;
         }
         const bool use_ctr = kind != 2 && !(bo & 4);
@@ -1949,7 +1977,11 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
             if (on_bit) return taken == cond_set ? a.tbnz(T2, bit) : a.tbz(T2, bit);
             return taken ? a.cbnz(T0) : a.cbz(T0);
         };
-        if (!on_flags && !on_bit) a.movz(T0, 1, 0, false);
+        // A branch always taken that ends the block (an unconditional blr or bctr, a bc "always"):
+        // straight out to its target, no condition formed and no fall-through (2026-12-12; it had
+        // been taken = 1, cbnz, and a dispatch to the next address no path reached).
+        const bool always_out = cond_always && !use_ctr && !has_follow && !back;
+        if (!on_flags && !on_bit && !always_out) a.movz(T0, 1, 0, false);
         if (use_ctr) {
             a.ldr_off(T1, CPU, L.ctr, 8);
             a.sub_imm(T1, T1, 1);
@@ -1999,7 +2031,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
             const bool taken = follow_ea == target;
             const u32 on = branch_if(taken);
             write_back();
-            dispatch(taken ? next : target);
+            dispatch(taken ? next : target, true);
             a.bind(on, a.pos());
             return result::follow;
         }
@@ -2008,13 +2040,21 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
             back_edge();
             a.bind(out, a.pos());
             write_back();
-            dispatch(next);
+            dispatch(next, true);
+            return result::end_after;
+        }
+        if (always_out) {
+            if (kind == 0) dispatch(target, true);
+            else {
+                a.mov(D0, T3);
+                dispatch_reg(sf);
+            }
             return result::end_after;
         }
         const u32 to_taken = branch_if(true);
-        dispatch(next);
+        dispatch(next, true);
         a.bind(to_taken, a.pos());
-        if (kind == 0) dispatch(target);
+        if (kind == 0) dispatch(target, true);
         else {
             a.mov(D0, T3);
             dispatch_reg(sf);
@@ -3840,6 +3880,21 @@ bool maybe_fp_or_vec(u32 op) {
     return e && fp_or_vec_named(e->id);
 }
 
+std::atomic<u64> side_tails_compiled{0};
+
+bool side_tail_body(u32 op) {
+    const op_entry *e = PPC::decode(op);
+    if (!e || fp_or_vec_named(e->id)) return false;
+    if (e->id == op_id::b || e->id == op_id::bc || e->id == op_id::bclr || e->id == op_id::bcctr) return false;
+    // mtlr and mflr, mtctr and mfctr (an epilogue's LR from the stack).
+    if (e->id == op_id::mtspr || e->id == op_id::mfspr) {
+        const u32 spr = ((op >> 16) & 0x1f) | (((op >> 11) & 0x1f) << 5);
+        return spr == 8 || spr == 9;
+    }
+    // Integer arithmetic and logic, compares, loads and stores (keeps_cr's list).
+    return keeps_cr(e->id, op);
+}
+
 std::unique_ptr<native_block> compile_trace_direct(const layout &L, const trace &t, bool sf, u32 *ends_at_op, bool free_layout);
 
 // The tiers (X360_PPC_MIR_TIER.md). XBOX360_JIT_MIR=1: both compiled, MIR's kept where it runs at
@@ -3992,6 +4047,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     a.ldr_off(WIN, RS, L.rs_window, 8);
     c.trace_start = t.segments[0].ea;
     c.loop_pre = c.loop_label = a.pos();
+    if (!t.tails.empty()) c.tails = &t.tails;
     if (keep) {
         // The loop's registers loaded, those it writes dirty from here (written back wherever it
         // leaves); its head past the loads.
@@ -4105,6 +4161,86 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
         // Native code stops before an instruction: on, through the aperture, to the block there.
         c.write_back();
         c.dispatch(cia);
+    }
+    // The side tails its exits go on into, out of line: each a segment of its own (its count, and
+    // the exact layout's budget check, as a later segment's), from nothing cached (every exit wrote
+    // its registers back), ending as its last instruction does. Their own exits dispatch.
+    if (!c.tail_jumps.empty()) {
+        c.tails = nullptr;
+        std::vector<u32> tail_at(t.tails.size(), ~0u);
+        for (const auto &[jump, k] : c.tail_jumps) {
+            if (tail_at[k] == ~0u) {
+                const side_tail &tl = t.tails[k];
+                tail_at[k] = a.pos();
+                c.forget_all();
+                const u32 s = static_cast<u32>(segs.size());
+                c.seg = s;
+                c.has_follow = c.loop_back = false;
+                c.follow_ea = 0;
+                c.link_ok = can_link() && !std::getenv("XBOX360_JIT_NO_LINKS");
+                c.seg_page = tl.ea >> 12;
+                c.seg_physical_page = tl.physical >> 12;
+                segs.push_back({tl.ea, tl.physical, 0});
+                if (!free_layout) {
+                    seg_charges.push_back({a.pos(), s});
+                    a.subs_imm(BUD, BUD, 0);
+                    const u32 ok = a.b_cond(PL);
+                    seg_charges.push_back({a.pos(), s}); // spent: the charge given back
+                    a.add_imm(BUD, BUD, 0);
+                    a.mov_imm(T0, tl.ea);
+                    a.str_off(T0, CPU, L.pc, 8);
+                    a.mov_imm(T0, L.exit_budget);
+                    a.str_off(T0, RS, L.rs_exit, 1);
+                    c.leave();
+                    a.bind(ok, a.pos());
+                } else if (cycle_tally) {
+                    seg_charges.push_back({a.pos(), s});
+                    a.sub_imm(BUD, BUD, 0);
+                }
+                if (L.census) {
+                    a.ldr_off(T0, RS, L.rs_native, 8);
+                    census_adds.push_back({a.pos(), s});
+                    a.add_imm(T0, T0, 0);
+                    a.str_off(T0, RS, L.rs_native, 8);
+                }
+                if (L.profile) {
+                    a.mov_imm(T0, tl.ea & 0xffffffffu);
+                    a.str_off(T0, CPU, L.profile_pc, 4);
+                }
+                u64 tcia = tl.ea;
+                bool tclosed = false;
+                for (u32 i = 0; i < tl.words.size(); ++i) {
+                    c.cur_spec = io_spec{};
+                    const compiler::result r = c.emit(tl.words[i], tcia, i);
+                    if (r == compiler::result::end_before) break;
+                    ++segs[s].n;
+                    if (r == compiler::result::end_after) {
+                        tclosed = true;
+                        break;
+                    }
+                    tcia = sf ? tcia + 4 : ((tcia + 4) & 0xffffffffull);
+                }
+                if (!tclosed) {
+                    c.write_back();
+                    c.dispatch(tcia);
+                }
+                ++side_tails_compiled;
+                // XBOX360_JIT_TAIL_LOG=1: each tail as compiled, its block and instructions.
+                static const bool tail_log = std::getenv("XBOX360_JIT_TAIL_LOG") != nullptr;
+                if (tail_log) {
+                    std::string line;
+                    for (u32 i = 0; i < tl.words.size(); ++i) {
+                        char text[96];
+                        PPC::disassemble(tl.words[i], tl.ea + 4 * i, text, sizeof text);
+                        line += std::string("; ") + text;
+                    }
+                    std::fprintf(stderr, "[jit tail] block %08llx (%s layout): tail %08llx, %u of %zu compiled%s\n",
+                                 static_cast<unsigned long long>(t.segments[0].ea), free_layout ? "free" : "exact",
+                                 static_cast<unsigned long long>(tl.ea), segs[s].n, tl.words.size(), line.c_str());
+                }
+            }
+            a.bind(jump, tail_at[k]);
+        }
     }
     // The charges (a segment's count), and the entry's bail: nothing has run, the CI's exit.
     const auto count = [](u32 v) { return (v & 0xfff) << 10; };

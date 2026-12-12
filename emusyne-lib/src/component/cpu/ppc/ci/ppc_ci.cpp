@@ -1928,6 +1928,65 @@ jit::trace engine::build_trace(core &c, const block &b) {
         if (!more || t.loops) break;
         ea = next_ea;
     }
+    // Side tails (jit::side_tail): each static exit's target not followed, where the code there is
+    // a few integer instructions ending in an unconditional b, bclr or bcctr, all in the first
+    // segment's page (whose code goes with the block), none the CI's or a device access.
+    // XBOX360_JIT_NO_TAILS=1: none, as before 2026-12-12.
+    static const bool no_tails = std::getenv("XBOX360_JIT_NO_TAILS") != nullptr;
+    if (!no_tails && !t.segments.empty()) {
+        const jit::trace_segment &first = t.segments.front();
+        std::vector<u64> exits;
+        for (size_t s = 0; s < t.segments.size(); ++s) {
+            const jit::trace_segment &ts = t.segments[s];
+            if (ts.words.empty()) continue;
+            const u32 word = ts.words.back();
+            const u64 cia = wrap(ts.ea + 4ull * (ts.words.size() - 1));
+            const u64 follow = s + 1 < t.segments.size() ? t.segments[s + 1].ea : ~0ull;
+            const u32 primary = word >> 26;
+            const bool aa = word & 2;
+            if (primary == 18) {
+                const u64 li = static_cast<u64>(static_cast<i64>(static_cast<i32>((word & 0x03fffffc) << 6) >> 6));
+                exits.push_back(wrap(aa ? li : cia + li));
+            } else if (primary == 16 && !(word & 1)) {
+                const u64 bd = static_cast<u64>(static_cast<i64>(static_cast<i16>(word & 0xfffc)));
+                exits.push_back(wrap(aa ? bd : cia + bd));
+                exits.push_back(wrap(cia + 4));
+            } else if (primary == 19 && !(word & 1) && (((word >> 1) & 0x3ff) == 16 || ((word >> 1) & 0x3ff) == 528) &&
+                       (((word >> 21) & 31) & 0x14) != 0x14) {
+                // A conditional bclr or bcctr (beqlr): its fall-through.
+                exits.push_back(wrap(cia + 4));
+            }
+            std::erase(exits, follow);
+        }
+        std::erase(exits, start);
+        std::sort(exits.begin(), exits.end());
+        exits.erase(std::unique(exits.begin(), exits.end()), exits.end());
+        for (const u64 target : exits) {
+            if ((target >> 12) != (first.ea >> 12)) continue;
+            u32 physical{};
+            if (!m.code_page(m.opaque, c, target, physical) || (physical >> 12) != (first.physical >> 12)) continue;
+            jit::side_tail tail{target, physical, {}};
+            bool ended = false;
+            for (u32 i = 0; i < jit::SIDE_TAIL_MAX && !ended; ++i) {
+                const u64 at_ea = wrap(target + 4ull * i);
+                const u32 at = physical + 4 * i;
+                if ((at_ea >> 12) != (target >> 12) || charged(at_ea) || io_instructions.count(at)) break;
+                const u32 word = (u32(ram[at]) << 24) | (u32(ram[at + 1]) << 16) | (u32(ram[at + 2]) << 8) | ram[at + 3];
+                const u32 primary = word >> 26, xo = (word >> 1) & 0x3ff, bo = (word >> 21) & 31;
+                const bool always = (bo & 0x14) == 0x14, lk = word & 1;
+                if ((primary == 18 && !lk) || (primary == 19 && (xo == 16 || xo == 528) && always && !lk)) {
+                    tail.words.push_back(word);
+                    ended = true;
+                } else if (jit::side_tail_body(word)) {
+                    tail.words.push_back(word);
+                } else {
+                    break;
+                }
+            }
+            if (ended) t.tails.push_back(std::move(tail));
+        }
+        stats.side_tails += t.tails.size();
+    }
     return t;
 }
 
@@ -2680,11 +2739,12 @@ void engine::print_stats() const {
                      static_cast<unsigned long long>(pages[i].second));
     if (!jit) return;
     std::fprintf(stderr, "[ppc-jit] native blocks %llu (instructions %llu), refused %llu; queued %llu, stale %llu, "
-                         "published at hot exits %llu; faults: maps %llu, left %llu\n",
+                         "published at hot exits %llu; faults: maps %llu, left %llu; side tails found %llu, compiled %llu\n",
                  static_cast<unsigned long long>(s.native_blocks), static_cast<unsigned long long>(s.native_instructions_compiled),
                  static_cast<unsigned long long>(s.native_refused), static_cast<unsigned long long>(s.native_queued),
                  static_cast<unsigned long long>(s.native_stale), static_cast<unsigned long long>(s.native_published),
-                 static_cast<unsigned long long>(s.native_window_maps), static_cast<unsigned long long>(s.native_slow));
+                 static_cast<unsigned long long>(s.native_window_maps), static_cast<unsigned long long>(s.native_slow),
+                 static_cast<unsigned long long>(s.side_tails), static_cast<unsigned long long>(jit::side_tails_compiled.load()));
     std::vector<std::pair<std::string, u64>> ends(s.native_ends.begin(), s.native_ends.end());
     std::sort(ends.begin(), ends.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
     std::fprintf(stderr, "[ppc-jit] guard exits %llu, event exits %llu (at back edges %llu); chains entered in the FP-off context %llu, VEC-off %llu, both %llu; with FPSCR[RN] not nearest %llu\n",

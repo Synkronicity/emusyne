@@ -197,11 +197,29 @@ struct trace_segment {
     std::vector<bool> io;
     std::vector<io_spec> specs; // beside io (empty: none)
 };
+// A short piece of code a static exit of the trace goes to (the side of a conditional branch it
+// does not follow, a branch past its last segment): a few instructions ending in an unconditional
+// b, bclr or bcctr, in the first segment's page. Copied onto that exit rather than left to a block
+// of its own (2026-12-12, the owner: "append a blr to the end of a block that jumps to it"): no
+// link, entry or guard on the way. Compiled after the trace, out of line.
+struct side_tail {
+    u64 ea{};
+    u32 physical{};
+    std::vector<u32> words;
+};
 struct trace {
     std::vector<trace_segment> segments;
     // The last segment's branch back to the first: a loop.
     bool loops{};
+    std::vector<side_tail> tails;
 };
+// The longest side tail (instructions, its branch included).
+constexpr u32 SIDE_TAIL_MAX = 8;
+// Whether `op` may sit in a side tail before its last instruction (integer work: no branch, FP,
+// VMX, system call or hostcall).
+bool side_tail_body(u32 op);
+// Side tails compiled onto exits (each block's distinct ones), for the report.
+extern std::atomic<u64> side_tails_compiled;
 
 struct native_block {
     native_block() = default;

@@ -185,6 +185,8 @@ struct counters {
     u64 back_edge_events{};
     // Device cells specialized (jit::io_spec), and the times a translation change forgot them all.
     u64 io_specs_made{}, io_specs_forgotten{};
+    // Side tails found by the trace builder (jit::side_tail).
+    u64 side_tails{};
     // The blocks those forgettings invalidated, and the pages invalidated because a trace ran
     // through a page that changed (invalidate_page's cover).
     u64 io_specs_blocks{}, cover_pages{};
