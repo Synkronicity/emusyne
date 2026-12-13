@@ -13,6 +13,8 @@
 #include <set>
 #include <thread>
 #include <tuple>
+#include <deque>
+#include <unordered_set>
 #include <type_traits>
 #include <utility>
 
@@ -1308,6 +1310,24 @@ struct job_times {
     std::array<u64, 8> phase_n{};
     // Why draw passes ended: a resolve, a texture's decode, an EDRAM sync, other targets, the batch's end.
     std::array<u64, 5> pass_ends{};
+    // Decodes of textures read from a resolve's GPU copy (=5): how many, and how many repeat a key (the
+    // copy, its write, the address, the layout) an earlier batch decoded: work a cache across batches
+    // would save. The keys of the last 65,536 decodes.
+    u64 decodes_n{}, decodes_repeat{};
+    // And by texture format, size and whether tiled (the format's number, width, height, tiled): count.
+    std::map<std::tuple<u32, u32, u32, u32>, u64> decode_shapes;
+    std::unordered_set<u64> decode_keys;
+    std::deque<u64> decode_order;
+    void note_decode(u64 key) {
+        ++decodes_n;
+        if (decode_keys.count(key)) {
+            ++decodes_repeat;
+            return;
+        }
+        decode_keys.insert(key);
+        decode_order.push_back(key);
+        if (decode_order.size() > 65536) decode_keys.erase(decode_order.front()), decode_order.pop_front();
+    }
     // Passes by target (width, height, samples, formats) and draws a pass: time and count.
     std::map<std::tuple<u32, u32, u32, u32, u32>, std::pair<double, u64>> pass_ms;
     // =3: draws' GPU time by their shaders (pixel, vertex), since the last print.
@@ -1359,6 +1379,20 @@ struct job_times {
                          (unsigned long long)pass_ends[0], (unsigned long long)pass_ends[1], (unsigned long long)pass_ends[2],
                          (unsigned long long)pass_ends[3], (unsigned long long)pass_ends[4]);
             pass_ends.fill(0);
+            std::fprintf(stderr, "[xenos phases]   decodes from a resolve's GPU copy: %llu, %llu of them a key an earlier batch decoded\n",
+                         (unsigned long long)decodes_n, (unsigned long long)decodes_repeat);
+            decodes_n = decodes_repeat = 0;
+            {
+                std::vector<std::pair<u64, std::tuple<u32, u32, u32, u32>>> by;
+                for (const auto &[k, n] : decode_shapes) by.emplace_back(n, k);
+                std::sort(by.rbegin(), by.rend());
+                std::fprintf(stderr, "[xenos phases]   their shapes (format width x height, tiled):");
+                for (size_t i = 0; i < by.size() && i < 10; ++i)
+                    std::fprintf(stderr, " %u %ux%u%s %llu;", std::get<0>(by[i].second), std::get<1>(by[i].second), std::get<2>(by[i].second),
+                                 std::get<3>(by[i].second) ? " t" : "", (unsigned long long)by[i].first);
+                std::fprintf(stderr, "\n");
+                decode_shapes.clear();
+            }
             std::vector<std::pair<double, std::tuple<u32, u32, u32, u32, u32>>> top;
             for (const auto &[key, v] : pass_ms) top.emplace_back(v.first, key);
             std::sort(top.rbegin(), top.rend());
@@ -4181,6 +4215,11 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 d.push = {overlay ? 0u : address - home_base, width, height, pitch, faces, stride, tiled ? 1u : 0u, (f[1] >> 6) & 3,
                           static_cast<u32>(kind == 8 && host != VK_FORMAT_R16G16B16A16_UNORM ? 9 : kind), texel_log2, (f[0] & ~3u) | (f[3] & 1), home->size, std::ldexp(1.0f, static_cast<i32>(f[3] << 13) >> 26), 0, 0, 0};
                 if (!overlay) decoded[key] = {d.img.view, host};
+                if (times.phases) {
+                    const u64 kw[4] = {home_base, home->written, address, std::get<3>(key)};
+                    times.note_decode(XXH3_64bits(kw, sizeof kw));
+                    ++times.decode_shapes[{tf, width, height, tiled ? 1u : 0u}];
+                }
                 bound.images[used] = {sampler(f, !filterable(host)), d.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                 bound.binding[slot] = used++;
                 decodes[home->made_at == SIZE_MAX ? 0 : home->made_at + 1].push_back(d);
