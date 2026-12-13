@@ -1076,7 +1076,22 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // layout), so long as a raw copy does not ask red and blue swapped.
         const u32 command = (control >> 20) & 3;
         if (command > 1) return fail(why, why_size, "a resolve's copy command other than convert or raw", control);
-        if (info & 0x78) return fail(why, why_size, "a resolve into an array or slice", info);
+        // Into a texture array's or 3D texture's slice (copy_dest_array, bit 3; the slice, bits 4-6:
+        // Dead Space 2's first gameplay, slice 0): the slice laid out as a 2D tiled surface at its
+        // stride from the destination's base, as the renderer reads an array's or 3D texture's slices
+        // (the XDK's 3D tiling not modelled: the same bytes to the GPU, not as a console's CPU would
+        // see them). The command's own registers moved to that slice, so every path after this one
+        // takes it as a 2D resolve there.
+        if (info & 0x78) {
+            if (!(info & 8)) return fail(why, why_size, "a resolve's slice set without copy_dest_array", info);
+            const u32 slice = (info >> 4) & 7, dest_pitch = out.reg(CTX::RB_COPY_DEST_PITCH);
+            const u32 offset = slice ? slice_stride((info >> 7) & 0x3f, dest_pitch & 0x3fff, (dest_pitch >> 16) & 0x3fff, true) * slice : 0;
+            out.context[CTX::RB_COPY_DEST_BASE - render_command::CONTEXT_BASE] = out.reg(CTX::RB_COPY_DEST_BASE) + offset;
+            out.context[CTX::RB_COPY_DEST_INFO - render_command::CONTEXT_BASE] = info & ~0x78u;
+            report_unmodelled("xenos draw",
+                              "a resolve into an array or 3D texture's slice: a 2D tiled surface at the slice's stride (the XDK's 3D tiling not modelled), by slice",
+                              slice);
+        }
         if (command == 0) {
             if ((info >> 24) & 1) return fail(why, why_size, "a raw resolve swapping red and blue", info);
             report_unmodelled("xenos draw", "a raw resolve: copied as a conversion (the same bits for the formats allowed)");
