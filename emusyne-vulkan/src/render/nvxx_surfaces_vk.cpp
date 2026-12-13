@@ -3,6 +3,7 @@
 
 #ifdef JSM_VULKAN
 #include <algorithm>
+#include <tuple>
 #include <chrono>
 #include <cstring>
 
@@ -1871,29 +1872,46 @@ void NVxx_renderer::take_textures(NVxx::render_batch &batch) {
     apply_textures(batch);
 }
 
+// Targets at one address and zeta come in the order they were last drawn, the latest last, so a listing that names them
+// by address alone (inspect-replay's files) ends with the pixels drawn last there; and in an order of their own
+// whatever the map's, which depends on what the process held before.
 std::vector<NVxx_renderer::target_info> NVxx_renderer::held_targets() const {
-    std::vector<target_info> held;
+    std::vector<std::pair<target_info, u64>> held;
     for (const auto &[key, surface] : surfaces)
         if (surface.color)
-            held.push_back({surface.color_offset, surface.zeta_offset, surface.pitch,
-                            surface.depth ? surface.depth->zeta_pitch : 0, surface.format, surface.type, surface.width,
-                            surface.height});
-    std::sort(held.begin(), held.end(), [](const target_info &a, const target_info &b) {
-        return a.color_offset != b.color_offset ? a.color_offset < b.color_offset : a.zeta_offset < b.zeta_offset;
+            held.push_back({{surface.color_offset, surface.zeta_offset, surface.pitch,
+                             surface.depth ? surface.depth->zeta_pitch : 0, surface.format, surface.type, surface.width,
+                             surface.height},
+                            surface.drawn});
+    std::sort(held.begin(), held.end(), [](const auto &a, const auto &b) {
+        const target_info &x = a.first, &y = b.first;
+        return std::tie(x.color_offset, x.zeta_offset, a.second, x.width, x.height, x.pitch, x.format, x.type, x.zeta_pitch) <
+               std::tie(y.color_offset, y.zeta_offset, b.second, y.width, y.height, y.pitch, y.format, y.type, y.zeta_pitch);
     });
-    return held;
+    std::vector<target_info> targets;
+    targets.reserve(held.size());
+    for (const auto &[target, drawn] : held) targets.push_back(target);
+    return targets;
 }
 
+// The target held_targets named: several of other sizes or kinds may share its address, zeta, pitch and format. One
+// no longer held as it was (resized since) reads the latest drawn of those that share them.
 bool NVxx_renderer::read_target_rgba(const target_info &target, std::vector<u32> &destination) {
     finish_render();
+    gpu_surface *same = nullptr, *latest = nullptr;
     for (auto &[key, surface] : surfaces) {
         if (!surface.color || surface.color_offset != target.color_offset || surface.zeta_offset != target.zeta_offset ||
             surface.pitch != target.pitch || surface.format != target.format)
             continue;
-        destination.resize(static_cast<size_t>(surface.width) * surface.height);
-        return read_surface_pixels(surface, destination.data());
+        if (surface.type == target.type && surface.width == target.width && surface.height == target.height &&
+            (surface.depth ? surface.depth->zeta_pitch : 0) == target.zeta_pitch)
+            same = &surface;
+        if (!latest || surface.drawn > latest->drawn) latest = &surface;
     }
-    return false;
+    gpu_surface *read = same ? same : latest;
+    if (!read) return false;
+    destination.resize(static_cast<size_t>(read->width) * read->height);
+    return read_surface_pixels(*read, destination.data());
 }
 
 bool NVxx_renderer::read_latest_target(u32 color_offset, target_info &target, std::vector<u32> &destination) {
