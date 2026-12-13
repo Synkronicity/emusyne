@@ -929,11 +929,12 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
         if (std::find(dumps.begin(), dumps.end(), extent_draw) != dumps.end()) out.dump = static_cast<u32>(extent_draw) + 1;
         if (extent_log > 0) {
             --extent_log;
-            std::fprintf(stderr, "[xenos extent] draw %ld: %u,%u prim %u count %u vte %08x br %08x mode %08x woff %08x color %08x depth %08x surface %08x zc %08x cm %08x st %08x bf %08x clip %08x vs %016llx\n",
+            std::fprintf(stderr, "[xenos extent] draw %ld: %u,%u prim %u count %u vte %08x br %08x mode %08x woff %08x color %08x depth %08x surface %08x zc %08x cm %08x st %08x bf %08x clip %08x blend %08x colorctl %08x vs %016llx ps %016llx\n",
                          extent_draw, out.extent_x1, out.extent_y1, out.initiator & 0x3f, out.initiator >> 16, out.reg(CTX::PA_CL_VTE_CNTL),
                          out.reg(CTX::PA_SC_WINDOW_SCISSOR_BR), out.reg(CTX::PA_SU_SC_MODE_CNTL), out.reg(CTX::PA_SC_WINDOW_OFFSET),
                          out.reg(CTX::RB_COLOR_INFO), out.reg(CTX::RB_DEPTH_INFO), out.reg(CTX::RB_SURFACE_INFO), out.reg(CTX::RB_DEPTHCONTROL), out.reg(CTX::RB_COLOR_MASK), out.reg(CTX::RB_STENCILREFMASK),
-                         out.reg(CTX::RB_STENCILREFMASK_BF), out.reg(CTX::PA_CL_CLIP_CNTL), static_cast<unsigned long long>(out.vs->hash));
+                         out.reg(CTX::RB_STENCILREFMASK_BF), out.reg(CTX::PA_CL_CLIP_CNTL), out.reg(CTX::RB_BLENDCONTROL0), out.reg(CTX::RB_COLORCONTROL),
+                         static_cast<unsigned long long>(out.vs->hash), static_cast<unsigned long long>(out.ps ? out.ps->hash : 0));
         }
         ++extent_draw;
     }
