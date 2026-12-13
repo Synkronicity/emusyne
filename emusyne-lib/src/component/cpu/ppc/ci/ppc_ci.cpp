@@ -1226,6 +1226,12 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
     const compile_timer timed{compile_ns};
     const u8 *ram = m.ram(m.opaque);
     if (!ram) return nullptr;
+    if (m.code_page_first) {
+        const u32 page = physical >> 12;
+        std::atomic<u64> &w = built_pages[page >> 6];
+        const u64 bit = 1ull << (page & 63);
+        if (!(w.load(std::memory_order_relaxed) & bit) && !(w.fetch_or(bit, std::memory_order_acq_rel) & bit)) m.code_page_first(m.opaque, page);
+    }
     // Real mode in 64-bit mode: a keyed block, built at the key-folded address (its low word: the
     // caller's PC folds, or is below 4 GB), its branches and exits carrying the entry PC's key.
     const bool keyed = sf && !(c.regs.msr & MSR_IR) && m.fold_keys;
@@ -1650,6 +1656,17 @@ u64 engine::kick_budget(u64 live, bool native, u64 x22) {
     }
     t.armed = true;
     return reinterpret_cast<u64>(t.active);
+}
+
+void engine::leave_soon() {
+    engine_thread_state &t = tls;
+    t.kicked = true;
+    if (!t.active || !t.in_chain) return;
+    if (t.active->budget > 0) t.forfeit += t.active->budget;
+    t.active->budget = 0;
+    if (!t.free || !g_jit_guards.protect) return;
+    for (unsigned i = 0; i < g_jit_guards.event_count; ++i) g_jit_guards.protect(g_jit_guards.event_first + i);
+    t.armed = true;
 }
 
 // The pages a kick armed (free running) writable again, the chain out.
@@ -2433,6 +2450,7 @@ u64 engine::run(core &c, u64 budget) {
 void engine::invalidate_page(u32 physical_page) {
     const std::lock_guard held(lock);
     ++page_generation[physical_page];
+    built_pages[(physical_page >> 6) & ((1u << 14) - 1)].fetch_and(~(1ull << (physical_page & 63)), std::memory_order_acq_rel);
     // Traces through this page from blocks on others: those blocks' pages go too (their aperture
     // slots with them), so that no native code runs this page's old instructions.
     if (auto cover = trace_cover.find(physical_page); cover != trace_cover.end()) {
@@ -2467,6 +2485,7 @@ void engine::invalidate_page(u32 physical_page) {
 
 void engine::invalidate_all() {
     const std::lock_guard held(lock);
+    for (u32 i = 0; i < (1u << 20) / 64; ++i) built_pages[i].store(0, std::memory_order_relaxed);
     pending_links.clear();
     for (auto &[key, b] : blocks) graveyard.push_back(std::move(b));
     blocks.clear();

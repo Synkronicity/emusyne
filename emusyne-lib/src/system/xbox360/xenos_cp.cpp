@@ -352,6 +352,7 @@ bool core::ram_write(u32 address, u32 value, char *why, size_t why_size, bool no
     const u32 v = gpu_swap(value, address);
     u8 *p = port.ram + at;
     for (u32 i = 0; i < 4; ++i) p[i] = static_cast<u8>(v >> (8 * i));
+    if (port.memory_written) port.memory_written(port.context);
     return true;
 }
 

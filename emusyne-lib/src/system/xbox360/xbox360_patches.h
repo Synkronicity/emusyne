@@ -48,7 +48,20 @@ enum class native_call : u32 {
     // A game that waits on another thread's work by yielding in a loop spun a host core at full
     // speed through the kernel's dispatcher (Mirror's Edge's main thread, 2026-12-12).
     delay_yield,
+    // D3D's wait for the GPU (statically linked into each title, found by pattern: d3d_gpu_wait_at),
+    // over the `or 2,2,2` (thread priority medium) that ends its polite spin: the thread parks until
+    // any event (core::park: an interrupt, an end of interrupt, a GPU write the CPU can see) or the
+    // park's limit, then runs the displaced hint and the wait's own checks.
+    gpu_wait_park,
 };
+// The `or 2,2,2` the GPU wait's park displaces.
+constexpr u32 GPU_WAIT_PARK_DISPLACED = 0x7c421378;
+// Whether the word at ram + at is the `or 2,2,2` ending the polite spin of D3D's wait for the GPU,
+// as two titles' D3D (Mirror's Edge 0x827FF614, Deus Ex: Human Revolution 0x821AE38C) have it: the
+// spin's backward branch before it; after it the device's lost flag (lbz, rlwinm. bit 30, bne), its
+// pointer to the GPU's read pointer writeback (lwz r11,d(r29)), the thread's time (r13 + 0x100, +0x58),
+// the read pointer against the last seen. `bytes`: the RAM's size.
+bool d3d_gpu_wait_at(const u8 *ram, u64 at, u64 bytes);
 constexpr u32 HOST_CALL_DISPLACED = 0x7d8802a6; // mflr r12
 constexpr u32 native_call_word(native_call n) { return PPC::HOST_CALL | static_cast<u32>(n); }
 

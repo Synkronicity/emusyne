@@ -395,6 +395,14 @@ void core::reset() {
         const char *y = test_env("XBOX360_YIELD_US");
         yield_ticks = y && real_time ? host_clock.counter_hz * std::strtoull(y, nullptr, 10) / 1'000'000 : 0;
         yield_last = yield_sleeps = yield_sleep_ticks = {};
+        // XBOX360_PARK_US=n: a park's limit (default 1000 us); 0, no parks. Real time only: the fixed
+        // clock's code is left as it is, so its state hashes are unchanged.
+        const char *p = test_env("XBOX360_PARK_US");
+        park_most = real_time ? host_clock.counter_hz * (p ? std::strtoull(p, nullptr, 10) : 1000) / 1'000'000 : 0;
+        park_events.store(0, std::memory_order_relaxed);
+        parked.store(0, std::memory_order_relaxed);
+        park_seen = park_sleeps = park_quick = park_timeouts = park_ticks = {};
+        park_sites.store(0, std::memory_order_relaxed);
     }
     rt_waits = rt_wait_ticks = 0;
     rt_stats_every = test_env("XBOX360_RT_STATS") ? std::strtoull(test_env("XBOX360_RT_STATS"), nullptr, 0) : 0;
@@ -518,6 +526,7 @@ void core::reset() {
     };
     xenos_gpu.kept_pages = [](void *m, u32 begin, u32 end, bool on) { static_cast<core *>(m)->mark_kept(begin, end, on); };
     xenos_gpu.kept_page = [](void *m, u32 physical) { return static_cast<core *>(m)->kept_page(physical); };
+    xenos_gpu.memory_written = [](void *m) { static_cast<core *>(m)->note_event(); };
     boot_stand_in();
 }
 
@@ -1987,6 +1996,7 @@ void core::setup_ci() {
         };
     // Plain RAM only, and a write only where it would not be reported (a read-only real-mode entry
     // is written with a report, which the interpreter's path makes).
+    m.code_page_first = [](void *opaque, u32 page) { static_cast<core *>(opaque)->scan_code_page(page); };
     m.data_page = [](void *opaque, PPC::core &, u64 ea, bool write, u32 &physical) {
         auto *self = static_cast<core *>(opaque);
         const translation t = self->translate(ea, write ? access::write : access::read);
@@ -3019,8 +3029,57 @@ struct loaded_bytes final : sha_bytes {
 // translation (its keyed and real-mode views), in place; the state copied out and back (it may lie
 // across two pages). Where any of it is not RAM, or the bytes overlap the state, the displaced mflr
 // r12 runs and the guest's own code goes on.
+void core::note_event() {
+    park_events.fetch_add(1, std::memory_order_seq_cst);
+    for (u32 m = parked.load(std::memory_order_seq_cst); m; m &= m - 1) free_wake(static_cast<u32>(std::countr_zero(m)));
+}
+
+void core::park(u32 t) {
+    // An event since this thread last looked: it looks again first (the wait's checks follow).
+    const u64 seen = park_events.load(std::memory_order_seq_cst);
+    if (seen != park_seen[t]) {
+        park_seen[t] = seen;
+        ++park_quick[t];
+        return;
+    }
+    const u64 from = host_clock.counter();
+    parked.fetch_or(1u << t, std::memory_order_seq_cst);
+    if (park_events.load(std::memory_order_seq_cst) == seen) free_wait(t, from + park_most);
+    parked.fetch_and(~(1u << t), std::memory_order_seq_cst);
+    park_seen[t] = park_events.load(std::memory_order_seq_cst);
+    ++park_sleeps[t];
+    park_ticks[t] += host_clock.counter() - from;
+    if (park_seen[t] == seen) ++park_timeouts[t];
+    // The sleep may have taken a ring meant for an interrupt, or ended for the thread's decrementer or a
+    // compile queued for it: the chain leaves at its next block entry, and the thread's turn looks.
+    ci.leave_soon();
+}
+
+void core::scan_code_page(u32 page) {
+    if (!park_most || !ram) return;
+    const u64 base = u64{page} << 12;
+    if (base + 0x1000 > RAM_SIZE) return;
+    for (u64 at = base; at < base + 0x1000; at += 4) {
+        if (ram[at] != 0x7c || ram[at + 1] != 0x42 || ram[at + 2] != 0x13 || ram[at + 3] != 0x78) continue;
+        if (!d3d_gpu_wait_at(ram, at, RAM_SIZE)) continue;
+        const u32 w = native_call_word(native_call::gpu_wait_park);
+        for (u32 i = 0; i < 4; ++i) ram[at + i] = static_cast<u8>(w >> (24 - 8 * i));
+        if (park_sites.fetch_add(1, std::memory_order_relaxed) < 8)
+            std::fprintf(stderr, "[xbox360] D3D's wait for the GPU at physical %08llx parks its thread until an event (XBOX360_PARK_US)\n",
+                         static_cast<unsigned long long>(at));
+        report_unmodelled("xbox360 D3D", "D3D's wait for the GPU parks its thread until an event (an interrupt, an end of interrupt, a GPU write the "
+                                         "CPU can see) or the park's limit, in place of its polite spin (found by pattern, d3d_gpu_wait_at)");
+    }
+}
+
 bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
     const auto call = static_cast<native_call>(n);
+    if (call == native_call::gpu_wait_park) {
+        if (park_most && free_running.load(std::memory_order_relaxed) && &cpu() == &c && c.regs.pir < THREADS) park(c.regs.pir);
+        PPC::decode(GPU_WAIT_PARK_DISPLACED)->exec(c, GPU_WAIT_PARK_DISPLACED);
+        cycles = 0;
+        return true;
+    }
     if (call == native_call::delay_yield) {
         // KeDelayExecutionThread(mode, alertable, interval at r5): a zero interval (Sleep(0)) this thread
         // made within a millisecond of its last waits first, an interrupt (its bell) ending the wait.
@@ -3601,6 +3660,25 @@ u32 core::finish_frame() {
                         sleeps_seen[t] = yield_sleeps[t];
                     }
                     std::fprintf(stderr, "\n");
+                }
+                // Parks (gpu_wait_park): each thread's share of wall time parked, its parks, those that
+                // returned at once (an event since it last looked), and those its limit ended.
+                if (park_most && park_sites.load(std::memory_order_relaxed)) {
+                    static std::array<u64, THREADS> ticks_seen{}, sleeps_seen{}, quick_seen{}, out_seen{};
+                    std::fprintf(stderr, "[xbox360 real time]   parked:");
+                    for (u32 t = 0; t < THREADS; ++t) {
+                        if (park_sleeps[t] == sleeps_seen[t] && park_quick[t] == quick_seen[t]) continue;
+                        std::fprintf(stderr, " t%u %.0f%% (%llu parks, %llu at once, %llu to the limit)", t,
+                                     100.0 * static_cast<double>(park_ticks[t] - ticks_seen[t]) / hz / std::max(wall, 1e-9),
+                                     static_cast<unsigned long long>(park_sleeps[t] - sleeps_seen[t]),
+                                     static_cast<unsigned long long>(park_quick[t] - quick_seen[t]),
+                                     static_cast<unsigned long long>(park_timeouts[t] - out_seen[t]));
+                        ticks_seen[t] = park_ticks[t];
+                        sleeps_seen[t] = park_sleeps[t];
+                        quick_seen[t] = park_quick[t];
+                        out_seen[t] = park_timeouts[t];
+                    }
+                    std::fprintf(stderr, " (%llu events)\n", static_cast<unsigned long long>(park_events.load(std::memory_order_relaxed)));
                 }
             }
         }

@@ -262,6 +262,23 @@ struct core final : jsm_system {
     // delay waits (0: off, the patch not applied), each thread's last zero-length delay, and what slept.
     u64 yield_ticks{};
     std::array<u64, THREADS> yield_last{}, yield_sleeps{}, yield_sleep_ticks{};
+    // Parked threads (native_call::gpu_wait_park): a thread waiting on an event parks until any event
+    // (note_event) or park_most host ticks (XBOX360_PARK_US; 0: no parks, the waits not patched).
+    // park_events counts the events; parked, the threads parked now (a bit each); park_seen, the
+    // count each thread last looked at: a park returns at once where an event came since.
+    u64 park_most{};
+    std::atomic<u64> park_events{0};
+    std::atomic<u32> parked{0};
+    std::array<u64, THREADS> park_seen{}, park_sleeps{}, park_quick{}, park_timeouts{}, park_ticks{};
+    std::atomic<u32> park_sites{0};
+    // Any event a parked thread may be waiting on: an interrupt raised, an end of interrupt, a GPU
+    // write the CPU can see. Rings every parked thread. From any thread.
+    void note_event();
+    // Thread t's park (gpu_wait_park).
+    void park(u32 t);
+    // The CI's first block from a physical page (PPC::CI::machine::code_page_first): the waits found by
+    // pattern there get their parks.
+    void scan_code_page(u32 page);
     bool free_ready() const;
     u64 live_time_base(PPC::core &c);
     void run_free(u64 budget);

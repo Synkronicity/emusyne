@@ -269,6 +269,10 @@ void core::reset() {
         auto &self = *static_cast<core *>(c);
         return self.kept_page ? self.kept_page(self.machine, physical) : false;
     };
+    cp.port.memory_written = [](void *c) {
+        auto &self = *static_cast<core *>(c);
+        if (self.memory_written) self.memory_written(self.machine);
+    };
     regs.reset();
     const display_hold hold(*this);
     display = {};

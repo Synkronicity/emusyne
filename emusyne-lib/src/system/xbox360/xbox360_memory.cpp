@@ -917,6 +917,8 @@ bool core::iic_access(u64 physical, u32 size, bool writing, u64 &value) {
                    offset, offset / IIC::BLOCK, why);
         return false;
     }
+    // An end of interrupt: its handler's work is done, which a parked thread may be waiting on.
+    if (writing && offset < IIC::BLOCK * THREADS && (offset % IIC::BLOCK == 0x60 || offset % IIC::BLOCK == 0x68)) note_event();
     interrupt_wakes(targets);
     return true;
 }
@@ -941,6 +943,7 @@ void core::cpu_power_settle() {
 }
 
 void core::interrupt_wakes(u32 targets) {
+    if (targets) note_event();
     for (u32 t = 0; t < THREADS; ++t) {
         if (!((targets >> t) & 1)) continue;
         if (irq_latency) {

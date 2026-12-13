@@ -370,6 +370,7 @@ u64 xenos_host_renderer::write_later_hook(void *context, u32 at, u32 stored) {
             }
             renderer.memory = &core->port;
             for (const auto &[at, stored] : writes) renderer.write_after(at, stored);
+            if (core->port.memory_written) core->port.memory_written(core->port.context);
             std::lock_guard guard(s->results_lock);
             s->results[number] = job_result{true, {}, {}};
         });

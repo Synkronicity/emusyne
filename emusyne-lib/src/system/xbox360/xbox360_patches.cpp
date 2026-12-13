@@ -306,6 +306,27 @@ void xecrypt_sha_update(u8 *state, const sha_bytes &data, u32 bytes, u64 data_ea
     if (tail) copy_out(data, hashed, tail, buffer);
 }
 
+bool d3d_gpu_wait_at(const u8 *ram, u64 at, u64 bytes) {
+    if (at < 4 || at + 40 > bytes) return false;
+    const auto word = [&](u64 a) { return u32{ram[a]} << 24 | u32{ram[a + 1]} << 16 | u32{ram[a + 2]} << 8 | ram[a + 3]; };
+    // (word, mask) from the hint on.
+    static constexpr std::array<std::pair<u32, u32>, 10> after{{{GPU_WAIT_PARK_DISPLACED, ~0u}, // or 2,2,2
+                                                                 {0x897d0000, 0xffff0000},         // lbz r11,d(r29)
+                                                                 {0x556b07bd, ~0u},                // rlwinm. r11,r11,0,30,30
+                                                                 {0x40820000, 0xffff0003},         // bne d
+                                                                 {0x817d0000, 0xffff0000},         // lwz r11,d(r29)
+                                                                 {0x814d0100, ~0u},                // lwz r10,0x100(r13)
+                                                                 {0x813f0008, ~0u},                // lwz r9,8(r31)
+                                                                 {0x810b0000, ~0u},                // lwz r8,0(r11)
+                                                                 {0x83ca0058, ~0u},                // lwz r30,0x58(r10)
+                                                                 {0x7f094040, ~0u}}};              // cmplw cr6,r9,r8
+    for (size_t i = 0; i < after.size(); ++i)
+        if ((word(at + 4 * i) & after[i].second) != after[i].first) return false;
+    // The spin's loop: a conditional branch back (bdnz, or bne after a count).
+    const u32 before = word(at - 4);
+    return (before >> 26) == 16 && (before & 0x8000) && !(before & 3);
+}
+
 void xecrypt_sha_update(u8 *state, const u8 *data, u32 bytes, u64 data_ea) { xecrypt_sha_update(state, flat_bytes{data}, bytes, data_ea); }
 
 void xecrypt_sha_transform(u8 *h, const u8 *block) {

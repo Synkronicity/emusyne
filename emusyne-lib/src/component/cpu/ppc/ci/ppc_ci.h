@@ -127,6 +127,10 @@ struct machine {
     // the address its low word's memory as the thread translates now (ppc_ci.cpp folds). Asked at a
     // chain's entry; an mtspr or a TLB write ends a chain. Null: never.
     bool (*fold_keys)(void *opaque, const core &c){};
+    // The first block built from a physical page since its code last changed (engine::invalidate_page):
+    // the machine may rewrite the page's code first (its patches found by pattern), before any block
+    // of it reads a word. Null: none.
+    void (*code_page_first)(void *opaque, u32 physical_page){};
 };
 
 struct block {
@@ -254,9 +258,17 @@ struct engine {
     // direct tier and MIR). A JIT is judged by a span's time less its compiles (the bench lines
     // beside XBOX360_STATE_HASH's hashes).
     std::atomic<u64> compile_ns{0};
+    // The physical pages a block has been built from since their last invalidation (a bit each, 4 GB of
+    // physical addresses): machine::code_page_first is asked at a page's first.
+    std::unique_ptr<std::atomic<u64>[]> built_pages{new std::atomic<u64>[(1u << 20) / 64]{}};
 
     // Runs c for up to budget instructions, as core::run(budget) would; returns those run.
     u64 run(core &c, u64 budget);
+    // The calling thread's chain leaves soon, as a kick makes it (its budget taken; free running,
+    // every event page of the thread armed, so its next block entry or back edge leaves): for the
+    // thread's turn to look at its state. From a host call in that chain (the machine's park, whose
+    // sleep may have taken a ring meant for an interrupt).
+    void leave_soon();
     // The blocks built from a physical page are gone (icbi, or RAM rewritten).
     void invalidate_page(u32 physical_page);
     void invalidate_all();

@@ -49,6 +49,10 @@ struct cp_port {
     void (*kept_pages)(void *, u32 begin, u32 end, bool on){};
     // Whether the page at `physical` is trapped as kept (XBOX360_STORE_CHECK's release check).
     bool (*kept_page)(void *, u32 physical){};
+    // A write the CPU can see is in RAM (the read pointer's writeback, a fence, a scratch register's,
+    // a packet's memory write), made now or later by the renderer (renderer_port::write_later): a
+    // thread parked waiting on the GPU looks again. From any thread.
+    void (*memory_written)(void *){};
 };
 
 struct core {
