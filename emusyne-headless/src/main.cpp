@@ -149,6 +149,7 @@ int main(int argc, char **argv)
     }
 #if EMUSYNE_HAS_CORE(xbox)
     if (argc > 2 && (!strncmp(argv[1], "--fatx-", 7) || !strncmp(argv[1], "--saves-", 8) ||
+                     !strncmp(argv[1], "--soundtrack-", 13) ||
                      !strcmp(argv[1], "--nvram-hdd-key"))) {
         const i32 status = run_save_tool(argc, argv);
         if (status >= 0) return status;

@@ -644,6 +644,8 @@ set(SOURCE_LIST
         "src/helpers/fatx/fatx_io.cpp"
         "src/helpers/fatx/fatx_volume.cpp"
         "src/helpers/fatx/xbox_saves.cpp"
+        "src/helpers/fatx/xbox_soundtracks.cpp"
+        "src/helpers/fatx/xbox_soundtracks.h"
         "src/helpers/fatx/xbox_saves.h"
         "src/helpers/fatx/xbox_save_signing.cpp"
         "src/helpers/fatx/xbox_save_signing.h"
