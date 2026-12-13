@@ -2178,9 +2178,10 @@ static float draw_console_perf_lines(int level, float top) {
     return top + height;
 }
 
-// The frame-time graph (Settings: Frame-time graph): the game's frames and the window's, the newest last. The game's:
-// an Xbox's flips, by the board time between them (a vblank's worth each, as its display shows them), or what a core
-// notes (note_game_frame_time). The window's: the host time between its presents of a new frame, for any system.
+// The frame-time graph (Settings: Frame-time graph), the newest last. Displayed frames: the time between the moments
+// the display showed a new frame of the machine's, as the display reports them (VK_GOOGLE_display_timing), else as
+// each present returned. Produced frames: the time between the moments a new frame came to the window from the
+// machine, or what a core notes itself (note_game_frame_time).
 struct frame_times {
     std::array<float, 600> ms{};
     u32 count = 0, next = 0;
@@ -2195,54 +2196,79 @@ struct frame_times {
     void clear() { count = next = 0; last_at = 0.0; }
 };
 static frame_times g_game_frames, g_shown_frames;
+static double g_core_noted_at = 0.0;   // when a core last noted a frame itself: its own times, not the window's
+static bool g_graph_wants_presents{};  // the graph shows this window frame: the present loop times its presents
+static bool g_window_frame_new{};      // this window frame carries a new frame of the machine's
 
 void note_game_frame_time(float ms) {
-    if (ms > 0.0f) g_game_frames.push(ms, ImGui::GetTime());
+    if (ms <= 0.0f) return;
+    g_core_noted_at = ImGui::GetTime();
+    g_game_frames.push(ms, g_core_noted_at);
 }
 
-// Each window frame while the graph shows: the frames since the last.
-static void note_frame_times(full_system *fsys, jsm::systems which, double now, bool shown_new) {
-    static double last_shown = 0.0, last_noted = 0.0;
+// After each present (the window's loop): the displayed frames. With display timing, each present carries its number
+// and whether it holds a new frame; the display's report of when each reached the screen comes a frame or two later.
+static void note_presents(vk_context &vk, VkPresentTimeGOOGLE *time, u32 &id, bool attach, u64 returned_ns) {
+    static std::array<bool, 256> holds_new{};
+    static u64 last_shown_ns = 0;
+    static bool was_on = false;
+    if (!g_graph_wants_presents) {
+        was_on = false;
+        return;
+    }
+    if (!was_on) last_shown_ns = 0; // just turned on: no interval from before
+    was_on = true;
+    const double now = ImGui::GetTime();
+    if (!vk.display_timing) {
+        if (!attach && g_window_frame_new) { // as the present returned
+            if (last_shown_ns && returned_ns > last_shown_ns)
+                g_shown_frames.push(static_cast<float>((returned_ns - last_shown_ns) / 1e6), now);
+            last_shown_ns = returned_ns;
+        }
+        return;
+    }
+    if (attach) {
+        time->presentID = ++id;
+        holds_new[id % holds_new.size()] = g_window_frame_new;
+        return;
+    }
+    u32 count = 0;
+    if (vk.GetPastPresentationTiming(vk.device, vk.swapchain, &count, nullptr) != VK_SUCCESS || !count) return;
+    std::array<VkPastPresentationTimingGOOGLE, 32> past;
+    count = std::min<u32>(count, past.size());
+    if (vk.GetPastPresentationTiming(vk.device, vk.swapchain, &count, past.data()) < 0) return;
+    for (u32 i = 0; i < count; ++i) {
+        if (!holds_new[past[i].presentID % holds_new.size()] || !past[i].actualPresentTime) continue;
+        if (last_shown_ns && past[i].actualPresentTime > last_shown_ns)
+            g_shown_frames.push(static_cast<float>((past[i].actualPresentTime - last_shown_ns) / 1e6), now);
+        last_shown_ns = past[i].actualPresentTime;
+    }
+}
+
+// Each window frame while the graph shows: whether it carries a new frame of the machine's, and the produced frames.
+static void note_frame_times(full_system *fsys, double now, bool new_frame) {
+    static double last_new = 0.0, last_noted = 0.0;
     static const void *for_sys = nullptr;
-    static u64 seen = 0, board_ns = 0;
     const void *sys = fsys ? fsys->sys : nullptr;
     if (sys != for_sys) {
         for_sys = sys;
         g_game_frames.clear();
         g_shown_frames.clear();
-        last_shown = 0.0;
-        seen = board_ns = 0;
+        last_new = 0.0;
     }
     // Hidden a while (the menu over it, the overlay off): its gap is not a frame.
     if (now - last_noted > 0.25) {
-        last_shown = 0.0;
+        last_new = 0.0;
         g_game_frames.last_at = g_shown_frames.last_at = 0.0;
     }
     last_noted = now;
-    if (shown_new) {
-        if (last_shown > 0.0 && now > last_shown) g_shown_frames.push(static_cast<float>((now - last_shown) * 1e3), now);
-        last_shown = now;
+    g_graph_wants_presents = true;
+    g_window_frame_new = new_frame;
+    // A core that notes its own frames (note_game_frame_time) keeps the produced series to itself.
+    if (new_frame && now - g_core_noted_at > 1.0) {
+        if (last_new > 0.0 && now > last_new) g_game_frames.push(static_cast<float>((now - last_new) * 1e3), now);
+        last_new = now;
     }
-#if EMUSYNE_HAS_CORE(xbox)
-    if (!sys || which != jsm::systems::XBOX) return;
-    const auto &stats = static_cast<XBOX::core *>(fsys->sys)->frame_stats;
-    const u64 recorded = stats.recorded.load(std::memory_order_acquire);
-    // Far behind (a pause, a reset rewound it): from near now, as the worker may be writing the ring's oldest.
-    if (recorded < seen || recorded - seen > XBOX::FRAME_STATS::ring_size / 2) {
-        seen = recorded > 8 ? recorded - 8 : 0;
-        board_ns = 0;
-    }
-    for (; seen < recorded; ++seen) {
-        const XBOX::frame_record &r = stats.ring[seen % XBOX::FRAME_STATS::ring_size];
-        board_ns += r.board_ns;
-        if (!r.flips) continue;
-        const float each = static_cast<float>(static_cast<double>(board_ns) / 1e6 / static_cast<double>(r.flips));
-        for (u64 f = 0; f < r.flips && f < 8; ++f) g_game_frames.push(each, now);
-        board_ns = 0;
-    }
-#else
-    (void)which;
-#endif
 }
 
 // A series' average frame rate, its 1% and 0.1% lows (the frame rates of its 99th and 99.9th percentile frame times)
@@ -2260,12 +2286,12 @@ static frame_lows lows_of(const frame_times &t) {
 
 // The graph `top` below the window's top, as Digital Foundry draws one: frame time against time, the last 4 seconds,
 // each frame a step as wide as it lasted and as high as its time, over lines at the machine's full and half speed (a
-// frame of its display, and two: 16.7 and 33.4 ms at 59.94 Hz, 20 and 40 at 50). Levels 1 and 2: the frames the window
-// presented, in blue, which keep to the display's refresh (or follow each frame on a VRR display); level 3: when each
-// of the game's frames finished, in green. Levels 2 and 3 add the series' average, 1% and 0.1% lows and worst frame.
+// frame of its display, and two: 16.7 and 33.4 ms at 59.94 Hz, 20 and 40 at 50). Levels 1 and 2: the frames the display
+// showed, in blue, which keep to its refresh (or follow each frame on a VRR display); level 3: the frames as the
+// machine produced them, in green. Levels 2 and 3 add the series' average, 1% and 0.1% lows and worst frame.
 //
-// The time axis is the last 4 seconds up to now, not the last frames: while no new frame comes, the line runs on from
-// the newest one at the time waited so far, red once that is past half speed, to the top of the graph and along it.
+// The time axis is the last 4 seconds up to now, not the last frames: once no new frame has come for three frames of
+// the display, the line runs on from the newest, red, at the time waited so far, to the top of the graph and along it.
 static void draw_frame_graph(int level, float top, double machine_fps, double now) {
     const bool game = level >= 3 && g_game_frames.count > 1;
     const frame_times &main = game ? g_game_frames : g_shown_frames;
@@ -2308,13 +2334,10 @@ static void draw_frame_graph(int level, float top, double machine_fps, double no
         float x = right;
         if (waiting > 0.0f) {
             const float y = y_of(waiting), from = std::max(left, right - waiting * per_ms);
-            if (waiting > 2.0f * full) {
+            // Shorter waits are the frame on its way (the display reports a present a frame or two late).
+            if (waiting > 3.0f * full) {
                 dl->AddLine({right, y}, {from, y}, IM_COL32(255, 70, 60, 240), 2.0f);
                 x = from;
-            } else {
-                path[points++] = {x, y};
-                x = from;
-                path[points++] = {x, y};
             }
             if (x <= left) return;
         }
@@ -2337,7 +2360,7 @@ static void draw_frame_graph(int level, float top, double machine_fps, double no
         const float size = wide > room ? small * room / wide : small;
         dl->AddText(font, size, {left, bottom + pad * 0.5f + row * small * 1.3f}, ink, text);
     };
-    write(0, game ? "Game (finished)" : "Presented", main, game ? IM_COL32(110, 230, 120, 240) : IM_COL32(100, 200, 255, 240));
+    write(0, game ? "Produced" : "Displayed", main, game ? IM_COL32(110, 230, 120, 240) : IM_COL32(100, 200, 255, 240));
 }
 
 #if EMUSYNE_HAS_CORE(xbox)
@@ -8834,13 +8857,13 @@ void imgui_emusyne_app::render_settings_page_general()
         ImGui::Text("Frame-time graph");
         ImGui::SameLine(180);
         ImGui::SetNextItemWidth(330);
-        if (ImGui::Combo("##perf_graph", &graph, "Off\0Presented frames\0Presented frames, lows\0Game frames (finished), lows\0"))
+        if (ImGui::Combo("##perf_graph", &graph, "Off\0Displayed frames\0Displayed frames, lows\0Produced frames, lows\0"))
             settings.set_setting_int("perf_graph", graph);
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
             ImGui::SetTooltip("Frame times over the last 4 seconds, with lines at the machine's full and half speed "
-                              "(16.7 and 33.4 ms at 59.94 Hz). Presented frames: when the window showed each new frame, "
-                              "so it keeps to the display's refresh, or follows each frame on a VRR display. Game frames: "
-                              "when each of the game's frames finished. With lows: the average, 1%% and 0.1%% lows and "
+                              "(16.7 and 33.4 ms at 59.94 Hz). Displayed frames: when the display showed each new frame, so "
+                              "it keeps to the display's refresh, or follows each frame on a VRR display. Produced frames: "
+                              "when each new frame came from the machine. With lows: the average, 1%% and 0.1%% lows and "
                               "the worst frame.");
     }
 
@@ -19017,7 +19040,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                     update_perf_line();
                     stats_at = now;
                 }
-                if (graph) note_frame_times(fsys, which, now, host_display_new_frame());
+                if (graph) note_frame_times(fsys, now, host_display_new_frame());
                 const float below = draw_console_perf_lines(stats, top);
                 if (graph)
                     draw_frame_graph(graph, below, fsys && fsys->output.display ? fsys->output.display->fps : 0.0, now);
@@ -20247,8 +20270,9 @@ static int vulkan_main(imgui_emusyne_app &app) {
         }
         VkPresentTimeGOOGLE present_time{};
         VkPresentTimesInfoGOOGLE present_times = { VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE };
-        if (present_log && vk.display_timing) {
-            present_time.presentID = ++present_id;
+        if (vk.display_timing && (present_log || g_graph_wants_presents)) {
+            if (g_graph_wants_presents) note_presents(vk, &present_time, present_id, true, 0);
+            else present_time.presentID = ++present_id;
             present_times.swapchainCount = 1; present_times.pTimes = &present_time;
             pi.pNext = &present_times;
         }
@@ -20259,13 +20283,18 @@ static int vulkan_main(imgui_emusyne_app &app) {
         }
         const u64 presented = SDL_GetTicksNS();
         g_display_cycle_ns.store(vk.display_cycle_ns(), std::memory_order_relaxed);
+        // The graph reads the display's reports itself (each is reported once): the log's T lines wait while it shows.
+        const bool graph_timed = g_graph_wants_presents;
+        note_presents(vk, nullptr, present_id, false, presented);
+        g_graph_wants_presents = false;
         if (present_log) {
             const auto steady_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
             std::fprintf(present_log, "P,%u,%lld,%llu,%llu\n", present_id, (long long)steady_ns,
                          (unsigned long long)app.host_display_copy.sequence,
                          (unsigned long long)g_display_cycle_ns.load(std::memory_order_relaxed));
             u32 count = 0;
-            if (vk.display_timing && vk.GetPastPresentationTiming(vk.device, vk.swapchain, &count, nullptr) == VK_SUCCESS && count) {
+            if (!graph_timed && vk.display_timing &&
+                vk.GetPastPresentationTiming(vk.device, vk.swapchain, &count, nullptr) == VK_SUCCESS && count) {
                 std::vector<VkPastPresentationTimingGOOGLE> past(count);
                 vk.GetPastPresentationTiming(vk.device, vk.swapchain, &count, past.data());
                 for (u32 i = 0; i < count; ++i)

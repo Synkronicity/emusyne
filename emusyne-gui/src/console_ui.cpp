@@ -5418,8 +5418,8 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
             static constexpr const char *levels[]{"Off", "FPS", "FPS and CPU", "Everything"};
             value = levels[perf_numbers(app)];
         } else if (action == stats_graph) {
-            static constexpr const char *levels[]{"Off", "Presented frames", "Presented frames, lows",
-                                                  "Game frames (finished), lows"};
+            static constexpr const char *levels[]{"Off", "Displayed frames", "Displayed frames, lows",
+                                                  "Produced frames, lows"};
             value = levels[perf_graph(app)];
         }
         else if (action == scaling) {
