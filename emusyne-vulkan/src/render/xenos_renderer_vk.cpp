@@ -5666,7 +5666,9 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             push.offset[i] = std::bit_cast<float>(c.reg(CTX::PA_CL_VPORT_XSCALE + 2 * i + 1));
         }
         push.control[0] = c.reg(CTX::PA_CL_VTE_CNTL);
-        push.control[1] = ((c.reg(CTX::PA_SU_VTX_CNTL) & 1) ? 0u : 1u) | ((c.reg(CTX::PA_SU_SC_MODE_CNTL) >> 16 & 1) ? 2u : 0u);
+        // Bit 2: PA_CL_CLIP_CNTL's CLIP_DISABLE (bit 16), the vertex's depth then clamped, not clipped.
+        push.control[1] = ((c.reg(CTX::PA_SU_VTX_CNTL) & 1) ? 0u : 1u) | ((c.reg(CTX::PA_SU_SC_MODE_CNTL) >> 16 & 1) ? 2u : 0u) |
+                          ((c.reg(CTX::PA_CL_CLIP_CNTL) >> 16 & 1) ? 4u : 0u);
         const bool rectangles = (c.initiator & 0x3f) == 8;
         push.control[2] = rectangles ? 1u : 0u;
         push.control[3] = c.reg(CTX::VGT_INDX_OFFSET);

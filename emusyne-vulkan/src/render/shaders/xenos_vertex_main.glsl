@@ -43,6 +43,14 @@ vec4 xenos_window(const vec4 pos) {
     if ((xenos_draw.control.y & 2u) != 0u) p.xy += xenos_draw.target.zw;
     // Direct3D's pixel centres sit at whole coordinates, Vulkan's half a pixel in.
     if ((xenos_draw.control.y & 1u) != 0u) p.xy += 0.5;
+    // Clipping off (PA_CL_CLIP_CNTL CLIP_DISABLE, control.y bit 2): nothing is clipped, a depth outside
+    // 0-1 is clamped where the chip writes it; Vulkan would clip the primitive away. Direct3D's fast
+    // clears draw so, their depth a hair below 0 (Deus Ex's light buffer cleared to black by a 4x-MSAA
+    // depth and stencil rectangle at -3.7e-9: clipped here, the buffer kept older targets' bits, a
+    // grey that lit every surface at full strength). Clamped per vertex: exact for the flat
+    // rectangles such draws are (every clip-disabled draw of Deus Ex's lab frame); a sloped primitive
+    // crossing 0 or 1 would need the host's depth clamp (per fragment) instead.
+    if ((xenos_draw.control.y & 4u) != 0u) p.z = clamp(p.z, 0.0, 1.0);
     return vec4(p, w);
 }
 
