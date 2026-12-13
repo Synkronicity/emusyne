@@ -33,5 +33,7 @@ struct LPC {
     struct { u8 value{}; bool written{}; } control81;
     // AT-compatible NMI source controls.
     struct { u8 disable{}, status{}; } legacy_nmi;
+    // Timer edges owed to the CPU (title_quirks::clock_edges_owed): each taken after the previous one's EOI.
+    u32 clock_edges_owed{};
 };
 }

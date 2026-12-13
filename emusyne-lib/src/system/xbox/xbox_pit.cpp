@@ -27,6 +27,11 @@ void PIT::advance(u64 now) {
         observed[n] = clocks;
         if (!n) {
             if (edges) {
+                auto &master = bus->lpc.pic[0];
+                if (bus->title_clock_edges_owed && bus->cpu.regs.F.IF && !(master.imr & 1) && !(master.service_blockers() & 1)) {
+                    const u64 owed = (master.irr & 1) ? edges : edges - 1;
+                    bus->lpc.clock_edges_owed = static_cast<u32>(std::min<u64>(bus->lpc.clock_edges_owed + owed, 1024));
+                }
                 bus->lpc.set_irq(0, false);
                 bus->lpc.set_irq(0, true);
             }
@@ -60,6 +65,7 @@ bool PIT::write(u16 port, u8 width, u8 value) {
         }
     }
     advance(bus->now());
+    bus->lpc.clock_edges_owed = 0;
     chip.write(selected, value);
     bus->lpc.set_irq(0, chip.ch[0].out && chip.ch[0].configured);
     schedule();
