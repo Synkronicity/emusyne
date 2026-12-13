@@ -210,6 +210,19 @@ int ata_test() {
         cd.disc_toc[1].idx0_file_lba=3;cd.disc_toc[1].idx1_file_lba=5; // a stored pregap before track 2
         drive.disc_drive.insert_disc(&c,drive,cd);
         check(!drive.disc_drive.media_present && o.audio_tracks.empty(),"an audio CD image with a pregap is not taken");
+        // A 20000-sector disc (about 4.5 minutes): a READ CD asking for more than 16 MB at once is refused before
+        // anything is held for it; one of 100 sectors still reads.
+        cd.disc_toc.clear();
+        {cd_track_desc d{};d.track_no=1;d.mode=0;d.stored_sector_size=2352;d.disc_fad=150u;d.idx0_file_lba=d.idx1_file_lba=0;d.data_frames=20000u;cd.disc_toc.push_back(d);}
+        cd.disc_rd.bytes=20000ull*2352;
+        cd.disc_rd.read_bytes=[](void*,u64 offset,u8 *out,u64 bytes){if(offset+bytes>20000ull*2352)return false;for(u64 n=0;n<bytes;++n)out[n]=u8((offset+n)*7);return true;};
+        drive.disc_drive.insert_disc(&c,drive,cd);o.media_changed=false;
+        check(drive.disc_drive.media_present && o.audio_leadout()==20000,"a long audio CD goes in");
+        const u8 huge[12]{0xBE,0,0,0,0,0,0,0x4e,0x20,0x10,0,0}; // all 20000 sectors, 47 MB
+        check(o.command(huge,12,in,out)==2 && o.sense_key==5 && o.sense_asc==0x24,"READ CD of more than 16 MB at once: refused");
+        const u8 some[12]{0xBE,0,0,0,0,0,0,0,100,0x10,0,0};
+        check(o.command(some,12,in,out)==0 && in.size()==100*2352 && in[2352]==u8(2352*7),"READ CD of 100 sectors from the long CD");
+        drive.disc_drive.remove_disc(&c);
     }
     {
         // A folder of WAV files as a CD (frontend audio_cd_folder): their order, a rate a CD cannot take, mono.

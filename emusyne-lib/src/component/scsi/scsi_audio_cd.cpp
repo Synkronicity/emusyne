@@ -171,6 +171,11 @@ bool device::audio_command(const u8 *cdb, u32 cdb_len, std::vector<u8> &data_in,
         const u32 c2 = ((flags >> 1) & 3) == 1 ? 294 : ((flags >> 1) & 3) == 2 ? 296 : 0;
         if (sub != 0 && sub != 1 && sub != 2 && sub != 4) return refuse(sense_illegal_request, 0x24);
         const u32 sub_bytes = sub == 2 ? 16 : sub ? 96 : 0;
+        const u32 per = main + c2 + sub_bytes;
+        // A drive streams a READ CD of any length as the host takes it; this one holds a command's whole transfer, so
+        // one of more than 16 MB (about 95 seconds of audio, far past what a player asks for at once) is refused
+        // rather than held: a single READ CD can name the whole disc, about 1 GB.
+        if (static_cast<u64>(count) * per > (u64{16} << 20)) return refuse(sense_illegal_request, 0x24);
         status = status_good;
         if (!count) return true;
         std::vector<u8> audio;
@@ -179,7 +184,6 @@ bool device::audio_command(const u8 *cdb, u32 cdb_len, std::vector<u8> &data_in,
             if (!read_at(read_context, static_cast<u64>(lba) * 2352, audio.data(), audio.size()))
                 return refuse(sense_medium_error, 0x11); // UNRECOVERED READ ERROR
         }
-        const u32 per = main + c2 + sub_bytes;
         data_in.assign(static_cast<size_t>(count) * per, 0);
         for (u32 n = 0; n < count; ++n) {
             u8 *out = data_in.data() + static_cast<size_t>(n) * per;
