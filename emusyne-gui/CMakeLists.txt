@@ -76,6 +76,7 @@ target_sources(
         src/fps_camera_controls.cpp
         src/fps_camera_controls.h
         src/audiowrap.cpp
+        src/audio_cd_songs.cpp
         src/audio_dump.cpp
         src/audio_dump.h
         src/spatial_audio_mac.cpp

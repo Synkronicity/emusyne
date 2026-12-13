@@ -28,6 +28,7 @@
 #include "build.h"
 #include "my_texture.h"
 #include "application.h"
+#include "audio_cd_songs.h"
 #include "el1_execution_mode.h"
 #include "tinyfiledialogs.h"
 #include "helpers/sys_interface.h"
@@ -430,6 +431,15 @@ static u32 mfs_add_path(multi_file_set *ROMs, const char *path, bool is_folder, 
     namespace fs = std::filesystem;
 
     ROMs->clear();
+
+    // A folder in the Xbox's DVD drive: its songs as an audio CD.
+    if (std::error_code ec; which == jsm::systems::XBOX && fs::is_directory(path, ec)) {
+        std::string error, note;
+        const bool made = audio_cd::from_folder(path, open_song_miniaudio, *ROMs, error, note);
+        audio_cd_last_note() = made ? note : error;
+        if (!audio_cd_last_note().empty()) std::fprintf(stderr, "[xbox] audio CD %s: %s\n", path, audio_cd_last_note().c_str());
+        return made;
+    }
 
     if (is_folder || fs::is_directory(path))
         return mfs_add_folder(ROMs, path);
@@ -1445,6 +1455,9 @@ void full_system::load_current_ROMs()
     if (!selected && construction_request.mode->launch_resources.size() == 1) {
         selected = &construction_request.mode->launch_resources.front();
     }
+    // A folder for an Xbox is a music folder, an audio CD in its DVD drive.
+    if (std::error_code ec; !selected && sys->kind == jsm::systems::XBOX && std::filesystem::is_directory(launch_path, ec))
+        selected = catalog.find_launch_resource(*construction_request.mode, {"disc"});
     const resource_description *selected_resource = selected
         ? catalog.find_resource(selected->device_type_id, selected->resource_id)
         : nullptr;
