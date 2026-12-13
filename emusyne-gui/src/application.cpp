@@ -9227,7 +9227,7 @@ void imgui_emusyne_app::render_settings_page_bios()
         switch (s) {
             case bios_status::ok:           return "OK";
             case bios_status::unknown_hash: return "Present";
-            case bios_status::bad_hash:     return "Bad hash";
+            case bios_status::bad_hash:     return "Unsupported version";
             case bios_status::missing:      return "Missing";
             default:                        return "?";
         }
@@ -10886,7 +10886,7 @@ void imgui_emusyne_app::render_bios_warning()
                     switch (r.status) {
                     case bios_status::ok: ImGui::TextColored(found, "Found"); break;
                     case bios_status::unknown_hash: ImGui::TextColored(odd, "Unknown version (may work)"); break;
-                    case bios_status::bad_hash: ImGui::TextColored(bad, "Wrong file"); break;
+                    case bios_status::bad_hash: ImGui::TextColored(odd, "Not a supported version (you can try it)"); break;
                     case bios_status::missing:
                         if (r.file->optional) ImGui::TextColored(quiet, "Not there (optional)");
                         else ImGui::TextColored(bad, "Missing");

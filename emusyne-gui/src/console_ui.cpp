@@ -1081,7 +1081,7 @@ std::string console_ui::bios_row_value(imgui_emusyne_app &app, const settings_ro
     switch (r.status) {
     case bios_status::ok: color = rgba(110, 200, 110); return "Found";
     case bios_status::unknown_hash: color = rgba(220, 190, 80); return "Unknown version";
-    case bios_status::bad_hash: color = rgba(230, 110, 80); return "Wrong file";
+    case bios_status::bad_hash: color = rgba(220, 190, 80); return "Not supported (can try)";
     case bios_status::missing:
         if (r.file->optional) return "Not there (optional)";
         color = rgba(230, 110, 80);
@@ -3615,7 +3615,7 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
                 switch (r.status) {
                 case bios_status::ok: help += " The right file."; break;
                 case bios_status::missing: help += r.file->optional ? " Optional." : " The system cannot start without it."; break;
-                case bios_status::bad_hash: help += " Not the file this system needs (another one, or damaged)."; break;
+                case bios_status::bad_hash: help += " Not a version this system supports (another one, or damaged), but the machine can try to start with it."; break;
                 case bios_status::unknown_hash: help += " A version this emulator does not know: it may work."; break;
                 case bios_status::unchecked: break;
                 }
