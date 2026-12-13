@@ -1379,7 +1379,7 @@ struct job_times {
             batches_gpu_printed = batches_gpu;
         }
         if (phases) {
-            static const char *names[] = {"other", "passes", "clears", "EDRAM copies", "readbacks", "encodes", "decodes"};
+            static const char *names[] = {"other", "passes", "clears", "EDRAM copies", "readbacks", "encodes", "decodes", "uploads"};
             std::fprintf(stderr, "[xenos phases] GPU by kind since the last:");
             for (u32 k = 0; k < 7; ++k) std::fprintf(stderr, " %s %.0f ms (%llu)", names[k], phase_ms[k], (unsigned long long)phase_n[k]);
             std::fprintf(stderr, "; passes ended by a resolve %llu, a decode %llu, an EDRAM sync %llu, other targets %llu, the batch's end %llu\n",
@@ -4728,6 +4728,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 }
             }
             vmaFlushAllocation(vk->allocator, staging.allocation, 0, VK_WHOLE_SIZE);
+            if (times.phases) phase(PHASE_UPLOAD); // a texture from RAM uploaded (XBOX360_RENDER_TIMES=5's uploads)
             image_barrier(cb, img.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
                           VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
             std::array<VkBufferImageCopy, 1 + X::MAX_MIP_LEVELS> copies{};
@@ -4744,6 +4745,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             image_barrier(cb, img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                           VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                           VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            if (times.phases) phase(PHASE_OTHER);
             bound.images[used] = {sampler(f, !filterable(host)), img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             bound.binding[slot] = used++;
         }

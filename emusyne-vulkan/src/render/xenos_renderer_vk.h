@@ -383,7 +383,7 @@ private:
     // XBOX360_RENDER_TIMES=5: a timestamp wherever the batch's work changes kind with no render pass
     // open (one inside a pass splits it on a tiling GPU): what each interval did, and its note (a
     // pass's target and draws, an EDRAM copy's regions).
-    enum phase_kind : u8 { PHASE_OTHER, PHASE_PASS, PHASE_CLEAR, PHASE_EDRAM, PHASE_READBACK, PHASE_ENCODE, PHASE_DECODE, PHASE_KINDS };
+    enum phase_kind : u8 { PHASE_OTHER, PHASE_PASS, PHASE_CLEAR, PHASE_EDRAM, PHASE_READBACK, PHASE_ENCODE, PHASE_DECODE, PHASE_UPLOAD, PHASE_KINDS };
     struct phase_note {
         u8 kind{};
         u8 samples{};
