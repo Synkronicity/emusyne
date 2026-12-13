@@ -541,6 +541,7 @@ bool vk_context::create_logical_device() {
         printf("vk: dynamic rasteriser state = %s, dynamic blend = %s\n", dynamic_raster ? "yes" : "no",
                dynamic_blend ? "yes" : "no");
         printf("vk: dynamic rendering local read = %s\n", local_read ? "yes" : "no");
+        printf("vk: depth clamp = %s\n", depth_clamp ? "yes" : "no");
     }
     return true;
 }

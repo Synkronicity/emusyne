@@ -1902,8 +1902,11 @@ xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32
     r.param_gen = param_gen;
     r.prim = c.initiator & 0x3f;
     // PA_SU_SC_MODE_CNTL's culling and winding (bits 0-2); bit 3 alpha to mask (RB_COLORCONTROL bit 4:
-    // the multisample state's alpha to coverage; packs made before had it 0, their meaning kept).
-    r.mode = (c.reg(CTX::PA_SU_SC_MODE_CNTL) & 7) | ((c.reg(CTX::RB_COLORCONTROL) & 0x10) ? 8u : 0u);
+    // the multisample state's alpha to coverage; packs made before had it 0, their meaning kept); bit 4
+    // clipping off (PA_CL_CLIP_CNTL CLIP_DISABLE, bit 16): the host's depth clamp, where it has one
+    // (make_pipeline; packs made before had it 0: those draws' pipelines are made again).
+    r.mode = (c.reg(CTX::PA_SU_SC_MODE_CNTL) & 7) | ((c.reg(CTX::RB_COLORCONTROL) & 0x10) ? 8u : 0u) |
+             ((c.reg(CTX::PA_CL_CLIP_CNTL) >> 16 & 1) && vk->depth_clamp ? 0x10u : 0u);
     r.depth = c.reg(CTX::RB_DEPTHCONTROL);
     r.msaa = (c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3;
     r.mask = c.reg(CTX::RB_COLOR_MASK) & 0xffff;
@@ -2226,6 +2229,9 @@ VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkS
     static const bool rect_cull = std::getenv("XBOX360_RECT_CULL") != nullptr;
     if (prim == 8 && !rect_cull) raster.cullMode = VK_CULL_MODE_NONE;
     raster.frontFace = (mode & 4) ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    // Clipping off (mode bit 4, recipe_of): depth clamped per fragment and nothing clipped at the near
+    // and far planes, as the chip draws such primitives (Direct3D's fast clears, below 0).
+    raster.depthClampEnable = (mode & 0x10) ? VK_TRUE : VK_FALSE;
     raster.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     multisample.rasterizationSamples = samples_of(r.msaa);
@@ -5666,9 +5672,10 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             push.offset[i] = std::bit_cast<float>(c.reg(CTX::PA_CL_VPORT_XSCALE + 2 * i + 1));
         }
         push.control[0] = c.reg(CTX::PA_CL_VTE_CNTL);
-        // Bit 2: PA_CL_CLIP_CNTL's CLIP_DISABLE (bit 16), the vertex's depth then clamped, not clipped.
+        // Bit 2: PA_CL_CLIP_CNTL's CLIP_DISABLE (bit 16) on a device without depth clamp: the vertex's
+        // depth clamped in the shader instead (exact for flat primitives; the pipeline's clamp else).
         push.control[1] = ((c.reg(CTX::PA_SU_VTX_CNTL) & 1) ? 0u : 1u) | ((c.reg(CTX::PA_SU_SC_MODE_CNTL) >> 16 & 1) ? 2u : 0u) |
-                          ((c.reg(CTX::PA_CL_CLIP_CNTL) >> 16 & 1) ? 4u : 0u);
+                          ((c.reg(CTX::PA_CL_CLIP_CNTL) >> 16 & 1) && !vk->depth_clamp ? 4u : 0u);
         const bool rectangles = (c.initiator & 0x3f) == 8;
         push.control[2] = rectangles ? 1u : 0u;
         push.control[3] = c.reg(CTX::VGT_INDX_OFFSET);
