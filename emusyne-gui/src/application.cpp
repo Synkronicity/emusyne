@@ -2184,18 +2184,20 @@ static float draw_console_perf_lines(int level, float top) {
 struct frame_times {
     std::array<float, 600> ms{};
     u32 count = 0, next = 0;
-    void push(float v) {
+    double last_at = 0.0; // when the newest came (ImGui::GetTime), 0 for none since the graph last showed
+    void push(float v, double at) {
         ms[next] = v;
         next = (next + 1) % static_cast<u32>(ms.size());
         if (count < ms.size()) ++count;
+        last_at = at;
     }
     float back(u32 i) const { return ms[(next + ms.size() - 1 - i) % ms.size()]; } // i frames before the newest
-    void clear() { count = next = 0; }
+    void clear() { count = next = 0; last_at = 0.0; }
 };
 static frame_times g_game_frames, g_shown_frames;
 
 void note_game_frame_time(float ms) {
-    if (ms > 0.0f) g_game_frames.push(ms);
+    if (ms > 0.0f) g_game_frames.push(ms, ImGui::GetTime());
 }
 
 // Each window frame while the graph shows: the frames since the last.
@@ -2212,10 +2214,13 @@ static void note_frame_times(full_system *fsys, jsm::systems which, double now, 
         seen = board_ns = 0;
     }
     // Hidden a while (the menu over it, the overlay off): its gap is not a frame.
-    if (now - last_noted > 0.25) last_shown = 0.0;
+    if (now - last_noted > 0.25) {
+        last_shown = 0.0;
+        g_game_frames.last_at = g_shown_frames.last_at = 0.0;
+    }
     last_noted = now;
     if (shown_new) {
-        if (last_shown > 0.0 && now > last_shown) g_shown_frames.push(static_cast<float>((now - last_shown) * 1e3));
+        if (last_shown > 0.0 && now > last_shown) g_shown_frames.push(static_cast<float>((now - last_shown) * 1e3), now);
         last_shown = now;
     }
 #if EMUSYNE_HAS_CORE(xbox)
@@ -2232,7 +2237,7 @@ static void note_frame_times(full_system *fsys, jsm::systems which, double now, 
         board_ns += r.board_ns;
         if (!r.flips) continue;
         const float each = static_cast<float>(static_cast<double>(board_ns) / 1e6 / static_cast<double>(r.flips));
-        for (u64 f = 0; f < r.flips && f < 8; ++f) g_game_frames.push(each);
+        for (u64 f = 0; f < r.flips && f < 8; ++f) g_game_frames.push(each, now);
         board_ns = 0;
     }
 #else
@@ -2258,7 +2263,10 @@ static frame_lows lows_of(const frame_times &t) {
 // frame of its display, and two: 16.7 and 33.4 ms at 59.94 Hz, 20 and 40 at 50). Levels 1 and 2: the frames the window
 // presented, in blue, which keep to the display's refresh (or follow each frame on a VRR display); level 3: when each
 // of the game's frames finished, in green. Levels 2 and 3 add the series' average, 1% and 0.1% lows and worst frame.
-static void draw_frame_graph(int level, float top, double machine_fps) {
+//
+// The time axis is the last 4 seconds up to now, not the last frames: while no new frame comes, the line runs on from
+// the newest one at the time waited so far, red once that is past half speed, to the top of the graph and along it.
+static void draw_frame_graph(int level, float top, double machine_fps, double now) {
     const bool game = level >= 3 && g_game_frames.count > 1;
     const frame_times &main = game ? g_game_frames : g_shown_frames;
     if (main.count < 2) return;
@@ -2273,10 +2281,13 @@ static void draw_frame_graph(int level, float top, double machine_fps) {
     const float left = a.x + pad, right = a.x + w - pad, bottom = a.y + pad + h;
     constexpr float span_ms = 4000.0f;
     const float per_ms = (right - left) / span_ms;
-    // 50 ms tall, or 100 when a frame in the span is past 50.
-    float range = 50.0f;
+    const float full = static_cast<float>(1000.0 / (machine_fps > 0.0 ? machine_fps : 60000.0 / 1001.0));
+    // The wait since the newest frame, as the frame still to come.
+    const float waiting = main.last_at > 0.0 && now > main.last_at ? static_cast<float>((now - main.last_at) * 1e3) : 0.0f;
+    // 50 ms tall, or 100 when a frame in the span (or the wait) is past 50.
+    float range = waiting > 50.0f ? 100.0f : 50.0f;
     {
-        float t = 0.0f;
+        float t = waiting;
         for (u32 i = 0; i < main.count && t < span_ms; ++i) {
             const float ms = main.back(i);
             if (ms > 50.0f) range = 100.0f;
@@ -2284,7 +2295,6 @@ static void draw_frame_graph(int level, float top, double machine_fps) {
         }
     }
     const auto y_of = [&](float ms) { return bottom - std::min(ms, range) / range * h; };
-    const float full = static_cast<float>(1000.0 / (machine_fps > 0.0 ? machine_fps : 60000.0 / 1001.0));
     for (const float guide : {full, 2.0f * full}) {
         dl->AddLine({left, y_of(guide)}, {right, y_of(guide)}, IM_COL32(255, 255, 255, 90), 1.0f);
         char mark[16];
@@ -2296,6 +2306,18 @@ static void draw_frame_graph(int level, float top, double machine_fps) {
         static std::array<ImVec2, 1202> path;
         int points = 0;
         float x = right;
+        if (waiting > 0.0f) {
+            const float y = y_of(waiting), from = std::max(left, right - waiting * per_ms);
+            if (waiting > 2.0f * full) {
+                dl->AddLine({right, y}, {from, y}, IM_COL32(255, 70, 60, 240), 2.0f);
+                x = from;
+            } else {
+                path[points++] = {x, y};
+                x = from;
+                path[points++] = {x, y};
+            }
+            if (x <= left) return;
+        }
         for (u32 i = 0; i < t.count && x > left && points + 2 <= static_cast<int>(path.size()); ++i) {
             const float ms = t.back(i), y = y_of(ms);
             path[points++] = {x, y};
@@ -18998,7 +19020,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 if (graph) note_frame_times(fsys, which, now, host_display_new_frame());
                 const float below = draw_console_perf_lines(stats, top);
                 if (graph)
-                    draw_frame_graph(graph, below, fsys && fsys->output.display ? fsys->output.display->fps : 0.0);
+                    draw_frame_graph(graph, below, fsys && fsys->output.display ? fsys->output.display->fps : 0.0, now);
             };
             if (console.active) {
                 // The pointer is the game's (a light gun's, a touch screen's) while no menu or panel is over it and
