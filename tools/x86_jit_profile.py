@@ -20,6 +20,7 @@ import datetime
 import io
 import pathlib
 import re
+import sys
 import struct
 import subprocess
 import sys
@@ -166,6 +167,9 @@ def matches_code_hash(code: bytes, expected: int) -> bool:
 def load_manifest(path: pathlib.Path) -> list[Record]:
     records: dict[int, Record] = {}
     code_hash_algorithm = "fnv64"
+    # A block that compiles a callee in hashes and snapshots the callee's bytes too, past its own cells.
+    longer_snapshots = 0
+    mismatched_snapshots: list[int] = []
     with path.open(encoding="utf-8") as source:
         for line_number, raw in enumerate(source, 1):
             if raw.startswith("# code-hash="):
@@ -247,13 +251,24 @@ def load_manifest(path: pathlib.Path) -> list[Record]:
                         hash_ok = xxhash.xxh3_64_intdigest(code) == record.code_hash
                     else:
                         hash_ok = matches_code_hash(code, record.code_hash)
-                    if len(code) != expected or not hash_ok:
-                        raise ValueError("guest snapshot length/hash mismatch")
+                    if not hash_ok or len(code) < expected:
+                        mismatched_snapshots.append(record.sequence)
+                        continue
+                    if len(code) > expected:
+                        longer_snapshots += 1
                     record.guest_code = code
                 else:
                     raise ValueError(f"unknown record {fields[0]!r}")
             except (KeyError, ValueError, IndexError) as error:
                 raise SystemExit(f"{path}:{line_number}: {error}") from error
+    if longer_snapshots:
+        print(f"{path}: {longer_snapshots} guest snapshots run past their cells (a compiled-in callee's bytes); "
+              "kept", file=sys.stderr)
+    if mismatched_snapshots:
+        shown = ", ".join(str(sequence) for sequence in mismatched_snapshots[:20])
+        more = f" and {len(mismatched_snapshots) - 20} more" if len(mismatched_snapshots) > 20 else ""
+        print(f"{path}: {len(mismatched_snapshots)} guest snapshots do not match their record's length or hash; "
+              f"left out: {shown}{more}", file=sys.stderr)
     result = list(records.values())
     for record in result:
         record.markers.sort(key=marker_sort_key)
