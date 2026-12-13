@@ -1323,8 +1323,14 @@ bool shutdown() {
     if (state.vcpu >= 0) close(state.vcpu);
     if (state.vm >= 0) close(state.vm);
     if (state.kvm >= 0) close(state.kvm);
-    auto keep = [](uint8_t *mapping) { return mapping == MAP_FAILED ? nullptr : mapping; };
-    kept_pool = keep(state.pool); kept_arena = keep(state.arena); kept_stack = keep(state.stack);
+    // The next VM reuses the mappings. A second shutdown (the GUI's, after the emulation thread's own) finds none and
+    // leaves the kept ones as they are: forgetting them would leave them mapped and make the next VM map its own.
+    auto keep = [](uint8_t *&kept, uint8_t *mapping) {
+        if (mapping && mapping != MAP_FAILED) kept = mapping;
+    };
+    keep(kept_pool, state.pool);
+    keep(kept_arena, state.arena);
+    keep(kept_stack, state.stack);
     dynamic.fired = 0;
     const uint64_t host_marks = wlog.host_marks, host_all_marks = wlog.host_all_marks;
     wlog = {};
