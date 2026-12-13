@@ -8,6 +8,7 @@
 #include <cstring>
 
 #include "helpers/report_unmodelled.h"
+#include "helpers/test_env.h"
 
 namespace XBOX360 {
 namespace {
@@ -137,14 +138,31 @@ void xma_decoder::stop(u32 word, u32 bits, bool clear, u8 *ram, u64 ram_size, u3
         // The decoder's own state (the overlap, subframes not yet written) is kept: the dashboard
         // clears its context between frames and its sound carries on (xma_tests).
         if (!clear || index >= CONTEXTS) continue;
+        // A clear zeroes the output ring's write and read offsets in the context's words and leaves
+        // every valid bit as the guest wrote it. The kernel's own enable (17559: 0x80132400) clears a
+        // context (+0x280) and kicks it (+0x140) in one call, after the guest has written its
+        // buffers into it: Dead Space 2's audio thread writes the context with input buffer 1 valid
+        // and calls it; a clear that marked the inputs not valid (6ab1a9de3, as Xenia's notes) left
+        // the decoder no input, and the thread locked, wrote, cleared and kicked its two contexts
+        // 1.3 million times while the picture stopped at its title. The offsets go, as before: Just
+        // Cause 2's voices wait for a drained ring (its offsets equal), which its clear gives. Tomb
+        // Raider's level-load hang that 6ab1a9de3 answered had its own cause (71c77817f, the drain
+        // rule), and does not come back without it.
+        // XBOX360_XMA_CLEAR (a bisecting aid): "offsets" (the default), "output" (the output buffer
+        // not valid as well), "all" (the inputs too, 6ab1a9de3's), "none" (the words untouched).
+        static const int clear_words = [] {
+            const char *v = test_env("XBOX360_XMA_CLEAR");
+            return !v || !std::strcmp(v, "offsets") ? 3 : !std::strcmp(v, "all") ? 2 : !std::strcmp(v, "output") ? 1 : 0;
+        }();
+        if (!clear_words) continue;
         const u64 at = u64(context_array) + u64(index) * CONTEXT_BYTES;
         if (!ram || !context_array || at + CONTEXT_BYTES > ram_size) continue;
         settle(at, CONTEXT_BYTES);
         u8 *p = ram + at;
         u32 w0 = be32(p), w1 = be32(p + 4), w9 = be32(p + 36);
-        set_field(w0, 20, 2, 0);  // input buffers 0 and 1 not valid
+        if (clear_words == 2) set_field(w0, 20, 2, 0); // input buffers 0 and 1 not valid
         set_field(w0, 27, 5, 0);  // the output ring's write offset
-        set_field(w1, 31, 1, 0);  // the output buffer not valid
+        if (clear_words != 3) set_field(w1, 31, 1, 0); // the output buffer not valid
         set_field(w9, 0, 5, 0);   // its read offset
         put_be32(p, w0);
         put_be32(p + 4, w1);
