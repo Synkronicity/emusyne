@@ -4339,6 +4339,11 @@ void core::option_changed(const char *key, i32 value) {
         apply_refresh();
         return;
     }
+    if (!std::strcmp(key, "xbox360_drive_timing")) {
+        if (value >= 0 && value <= 2) drive_timing_option = value;
+        apply_drive_timing();
+        return;
+    }
     static constexpr struct { const char *key; i32 console_settings::*field; i32 last; } settings[] = {
         {"xbox360_settings", &console_settings::apply, 1},
         {"xbox360_language", &console_settings::language, 10},
@@ -4349,6 +4354,14 @@ void core::option_changed(const char *key, i32 value) {
             console_options.*setting.field = value;
             if (!frames && firmware_ready) apply_console_options();
         }
+}
+
+void core::apply_drive_timing() {
+    const i32 was = drive_timing_mode;
+    drive_timing_mode = title_drive_timing >= 0 ? title_drive_timing : drive_timing_option;
+    static const char *const names[3] = {"instant", "fast", "realistic"};
+    if (drive_timing_mode != was)
+        std::fprintf(stderr, "[xbox360] DVD timing %s%s\n", names[drive_timing_mode], title_drive_timing >= 0 ? " (the title's)" : "");
 }
 
 // The display's rate ("xbox360_refresh"): 0 the programmed mode's (NTSC's 60000/1001 Hz, PAL's 50),

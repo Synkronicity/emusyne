@@ -413,13 +413,17 @@ bool core::sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, 
     // XBOX360_SATA_DELAY_US=n (a test of timing; none by default): a transfer the driver starts moves,
     // and its interrupt comes, n microseconds of machine time later (advance_machine), not at once.
     static const u64 delay = test_env("XBOX360_SATA_DELAY_US") ? std::strtoull(test_env("XBOX360_SATA_DELAY_US"), nullptr, 0) * 3200 : 0;
-    // XBOX360_DVD_MBPS=n (12 by default, a console drive's order; 0 moves it at once): a DVD transfer is held for
-    // its staged bytes at n MB a second of machine time, as a drive reads, not at once. Deus Ex streams
-    // its files through a 1 MB buffer the game thread drains each frame; with every read at once the
+    // The DVD's timing (drive_timing_mode: the option's or the title's). Realistic: a transfer held for
+    // its staged bytes at the drive's ~12 MB a second of machine time, as a drive reads (Deus Ex streams
+    // its files through a 1 MB buffer its game thread drains each frame; with every read at once the
     // buffer filled to its last byte between two drains, and a file starting there got a first chunk
-    // of one byte, which its loader reads four bytes of ("Wrong DRM version data 81316b").
-    static const u64 dvd_mbps = test_env("XBOX360_DVD_MBPS") ? std::strtoull(test_env("XBOX360_DVD_MBPS"), nullptr, 0) : 12;
-    const bool dvd_paced = dvd_mbps && &port == &sata_dvd;
+    // of one byte, which its loader reads four bytes of: "Wrong DRM version data 81316b"). Fast: held
+    // to just after the request (the next pass of the machine's loop). Instant: moved inside it.
+    // XBOX360_DVD_MBPS=n: realistic at n MB a second (0 instant), whatever the option says.
+    static const char *const forced_mbps = test_env("XBOX360_DVD_MBPS");
+    const u64 dvd_mbps = forced_mbps ? std::strtoull(forced_mbps, nullptr, 0) : drive_timing_mode == 2 ? 12 : 0;
+    const bool dvd_fast = !forced_mbps && drive_timing_mode == 1 && &port == &sata_dvd;
+    const bool dvd_paced = (dvd_mbps && &port == &sata_dvd) || dvd_fast;
     if (delay || dvd_paced) {
         sata_delay &d = sata_delays[&port == &sata_dvd ? 0 : 1];
         if (!(port.dma.command & 1)) {
@@ -428,7 +432,7 @@ bool core::sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, 
         } else {
             if (!d.due) {
                 u64 hold = delay;
-                if (dvd_paced) {
+                if (dvd_paced && dvd_mbps) {
                     const ATA::core &drive = port.drive;
                     const u64 staged = drive.dma_data.size() > drive.dma_position ? drive.dma_data.size() - drive.dma_position : 0;
                     hold += staged * 3200 / dvd_mbps;

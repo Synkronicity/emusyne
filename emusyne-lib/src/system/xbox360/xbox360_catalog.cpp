@@ -97,6 +97,8 @@ CT_OPTION_CHOICES(language_choices,
     CT_CHOICE("ko", "Korean", 8), CT_CHOICE("zh", "Chinese (traditional)", 9), CT_CHOICE("pt", "Portuguese", 10));
 CT_OPTION_CHOICES(time_zone_choices, CT_CHOICE("console", "The console's", 0), CT_CHOICE("host", "This computer's", 1));
 CT_OPTION_CHOICES(timing_choices, CT_CHOICE("fixed", "Fixed", 0), CT_CHOICE("real_time", "Real time", 1));
+CT_OPTION_CHOICES(drive_timing_choices,
+    CT_CHOICE("instant", "Instant", 0), CT_CHOICE("fast", "Fast", 1), CT_CHOICE("realistic", "Realistic", 2));
 CT_OPTION_CHOICES(refresh_choices,
     CT_CHOICE("mode", "The video mode's (59.94 Hz; 50 Hz PAL)", 0), CT_CHOICE("59.94", "59.94 Hz", 1),
     CT_CHOICE("60", "60 Hz", 2), CT_CHOICE("50", "50 Hz", 3));
@@ -135,7 +137,12 @@ CT_OPTIONS(options,
         CT_OPTION_HELP("How often the console's display starts a frame (its vertical blank), from Play on. "
                        "The video mode's: what the console's video chip runs the programmed mode at, 59.94 Hz "
                        "(60000/1001) for the NTSC modes, as the kernel reports it, and 50 Hz for PAL's. The "
-                       "others hold the display at that rate whatever the mode. Switches at once.")));
+                       "others hold the display at that rate whatever the mode. Switches at once.")),
+    CT_CORE_OPTION_CHOICE("xbox360_drive_timing", "Drive timing", 1, drive_timing_choices,
+        CT_OPTION_CATEGORY("Timing"),
+        CT_OPTION_HELP("When DVD reads finish. Fast: right after the request. Realistic: as slow as the "
+                       "console's drive, about 12 MB a second (some games' loading depends on it; those are "
+                       "set to it whatever this says). Instant: inside the request. Switches at once.")));
 CT_LAUNCH_RESOURCES(launch_resources,
     CT_LAUNCH_RESOURCE("disc", "DVD image", "xbox360.console", "optical_disc"),
     CT_LAUNCH_RESOURCE("hard_disk", "Hard drive", "xbox360.console", "hard_disk"));

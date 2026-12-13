@@ -771,6 +771,15 @@ struct core final : jsm_system {
     u64 frame_period_ran{};
     i32 refresh_choice{};
     void apply_refresh();
+    // The DVD's timing ("xbox360_drive_timing"; xbox360_memory.cpp sata_move's hold): 0 instant (moved
+    // inside the request), 1 fast (just after it), 2 realistic (its bytes at the drive's rate). A
+    // title's own where it needs one (disc_drive_timing, from its default.xex's title ID: insert_disc),
+    // else the option's. XBOX360_DVD_MBPS=n: realistic at n MB a second (0 instant), whatever these say.
+    i32 drive_timing_option{1};
+    i32 title_drive_timing{-1};
+    i32 drive_timing_mode{1};
+    u32 disc_title_id{};
+    void apply_drive_timing();
     bool stop_reported{};
     bool io_described{};
 
