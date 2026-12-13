@@ -96,14 +96,18 @@ struct console_ui {
     // The strip across the top of a running game that a click opens the menu from (the mouse went to the top
     // edge): its height while it shows, else 0.
     [[nodiscard]] float menu_strip_height() const;
-    // The performance overlay across the top of a running game, as the menu's Performance overlay has it
-    // ([settings] perf_overlay): 0 totally disabled (its hotkey and L5 do nothing), 1 hidden until they show it,
-    // 2 the guest's frame rate, 3 with the CPU's speed and lateness, 4 everything.
-    [[nodiscard]] int perf_overlay(imgui_emusyne_app &app) const;
-    // What the overlay shows: 0 nothing, 1 the frame rate, 2 with the CPU's speed and lateness, 3 everything.
-    [[nodiscard]] int stats_level(imgui_emusyne_app &app) const { return std::max(0, perf_overlay(app) - 1); }
-    // The overlay's hotkey (F10) or L5: its next view, from hidden to everything and round; nothing while it is
-    // totally disabled.
+    // The performance overlay across the top of a running game: three settings, the menu's and Settings' alike.
+    // Performance overlay ([settings] perf_overlay_shown): on or off, its hotkey (F10) and L5 too. Performance numbers
+    // (perf_numbers): 0 none, 1 the frame rate, 2 with the CPU's speed and lateness, 3 everything. Frame-time graph
+    // (perf_graph): 0 none, 1 the game's frame times, 2 with the window's and the lows. A profile from before them
+    // reads its old perf_overlay (0 totally disabled, 1 hidden, 2 to 4 the numbers' levels) until one is set.
+    [[nodiscard]] static bool perf_overlay_shown(const imgui_emusyne_app &app);
+    [[nodiscard]] static int perf_numbers(const imgui_emusyne_app &app);
+    [[nodiscard]] static int perf_graph(const imgui_emusyne_app &app);
+    // What the overlay shows now: the numbers' level (0 none), and the graph's.
+    [[nodiscard]] int stats_level(imgui_emusyne_app &app) const { return perf_overlay_shown(app) ? perf_numbers(app) : 0; }
+    [[nodiscard]] int graph_level(imgui_emusyne_app &app) const { return perf_overlay_shown(app) ? perf_graph(app) : 0; }
+    // The overlay's hotkey (F10) or L5: shown or not.
     void step_perf_overlay(imgui_emusyne_app &app);
     // A UI script's controller button (ui_script.h: a b x y l1 r1 lt rt view menu r3 up down left right), read
     // as a controller's at the next frame. False for a name that is none of them.

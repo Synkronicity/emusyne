@@ -89,6 +89,10 @@ void set_xbox_frame_limit_setting(AppSettings &settings, const std::string &game
 int xbox_display_frame_limit(double machine_fps);
 // The vblanks a frame a game is held to under its setting (XBOX::core::frame_limit; 0 not held).
 int xbox_frame_limit_vblanks(AppSettings &settings, const std::string &game_id, double machine_fps);
+// The frame-time graph's game frames (application.cpp): a system's GUI glue notes each of its game's frames, by its
+// own time between them, where the window can't see them (an Xbox's come from its frame stats).
+void note_game_frame_time(float ms);
+
 struct imgui_emusyne_app;
 // Plugs and unplugs what follows the inputs: the keyboard's and each connected pad's port gets the system's standard
 // controller, the mouse's port its light gun, where empty; a device plugged in only for an input goes when nothing

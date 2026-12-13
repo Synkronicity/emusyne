@@ -342,8 +342,7 @@ constexpr hotkey_action hotkey_actions[] = {
     {"toggle_input_capture", "Keyboard and mouse capture", "Gives the keyboard and the mouse to the game, or takes both back."},
     {"recenter_head_tracking", "Recenter head tracking", "Spatial audio's head tracking: the way you face is ahead."},
     {"perf_overlay", "Performance overlay",
-     "Steps the performance overlay through its views, hidden to everything; nothing while the menu's Performance "
-     "overlay is Totally disabled."},
+     "Turns the performance overlay on or off. What it shows is the menu's Performance numbers and Frame-time graph."},
     {"inspector_capture_1", "Render Inspector: 1 frame",
      "An Xbox game: saves the next frame it draws for the Render Inspector, in the inspector folder. For reports of "
      "what looks wrong."},
@@ -5232,7 +5231,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     }
 
     // header: a section's title (empty: a divider), which the focus passes over.
-    enum menu_action { resume, save_state, load_state, view_slots, header, quick_option, present_option, rumble, fullscreen, full_gui, keep_running, game_scale, frame_limit, render_scale, scaling, stats, hard_disk, audio, controllers, settings, save_report, quit };
+    enum menu_action { resume, save_state, load_state, view_slots, header, quick_option, present_option, rumble, fullscreen, full_gui, keep_running, game_scale, frame_limit, render_scale, scaling, stats, stats_numbers, stats_graph, hard_disk, audio, controllers, settings, save_report, quit };
     const std::string game_id = app.fsys ? app.fsys->game_settings_id() : std::string();
     // The render scale, this game's own (Default: every game's) or every game's: Auto (Performance, Quality), or a
     // fixed multiple of the resolution, here up to 4x (xbox_catalog.cpp's values; 99 Auto (Quality), 109 1.5x and
@@ -5264,6 +5263,8 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     items.push_back({fullscreen, "Fullscreen"});
     items.push_back({full_gui, "Full GUI"});
     items.push_back({stats, "Performance overlay"});
+    items.push_back({stats_numbers, "Performance numbers"});
+    items.push_back({stats_graph, "Frame-time graph"});
     items.push_back({keep_running, "Keep running with menus open"});
     std::vector<jsm_core_option> *live_options = app.fsys->sys ? &app.fsys->sys->options : nullptr;
     for (const std::string &key : quick_options(app)) {
@@ -5357,7 +5358,9 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         const menu_action action = item.action;
         if ((action == save_state || action == load_state) && core_key)
             app.settings.set_state_slot(core_key, (slot + (step > 0 ? 1 : 9)) % 10);
-        else if (action == stats) app.settings.set_setting_int("perf_overlay", (perf_overlay(app) + 5 + step) % 5);
+        else if (action == stats) app.settings.set_setting_bool("perf_overlay_shown", !perf_overlay_shown(app));
+        else if (action == stats_numbers) app.settings.set_setting_int("perf_numbers", (perf_numbers(app) + 4 + step) % 4);
+        else if (action == stats_graph) app.settings.set_setting_int("perf_graph", (perf_graph(app) + 3 + step) % 3);
         else if (action == game_scale || action == render_scale) step_scale(action == game_scale, step);
         else if (action == scaling) set_xbox_scaling_setting(app.settings, (xbox_scaling_setting(app.settings) + 3 + step) % 3);
         else if (action == frame_limit) set_xbox_frame_limit_setting(app.settings, game_id, (xbox_frame_limit_setting(app.settings, game_id) + 4 + step) % 4);
@@ -5407,12 +5410,16 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         std::string value;
         const menu_action action = items[i].action;
         if (action == stats) {
-            static constexpr const char *modes[]{"Totally disabled", "Hidden", "FPS", "FPS and CPU", "Everything"};
-            const int mode = perf_overlay(app);
-            value = modes[mode];
-            // Hidden: the hotkey that shows it.
-            if (const Binding key = app.settings.get_hotkey("perf_overlay"); mode == 1 && !key.is_none())
+            value = perf_overlay_shown(app) ? "On" : "Off";
+            // The hotkey that turns it on or off.
+            if (const Binding key = app.settings.get_hotkey("perf_overlay"); !key.is_none())
                 value += " (" + key.display_name() + ")";
+        } else if (action == stats_numbers) {
+            static constexpr const char *levels[]{"Off", "FPS", "FPS and CPU", "Everything"};
+            value = levels[perf_numbers(app)];
+        } else if (action == stats_graph) {
+            static constexpr const char *levels[]{"Off", "Game frames", "Game and shown frames, lows"};
+            value = levels[perf_graph(app)];
         }
         else if (action == scaling) {
             static constexpr const char *names[]{"Sharp bilinear", "Bilinear", "Nearest neighbour"};
@@ -5478,7 +5485,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         menu_page = 8;
         slots_focus = slot;
         break;
-    case stats: step_item(item, 1); break;
+    case stats: case stats_numbers: case stats_graph: step_item(item, 1); break;
     case game_scale: case render_scale: step_scale(action == game_scale, 1); break;
     case frame_limit: set_xbox_frame_limit_setting(app.settings, game_id, (xbox_frame_limit_setting(app.settings, game_id) + 1) % 4); break;
     case scaling: set_xbox_scaling_setting(app.settings, (xbox_scaling_setting(app.settings) + 1) % 3); break;
@@ -5508,7 +5515,10 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     }
 }
 
-int console_ui::perf_overlay(imgui_emusyne_app &app) const {
+namespace {
+// The overlay's one setting before it had three ([settings] perf_overlay): 0 totally disabled, 1 hidden, 2 the frame
+// rate, 3 with the CPU's, 4 everything.
+int old_perf_overlay(const imgui_emusyne_app &app) {
 #if defined(__ANDROID__)
     constexpr int shown_first = 2; // the frame rate, on a phone with no keyboard to show it
 #else
@@ -5516,9 +5526,23 @@ int console_ui::perf_overlay(imgui_emusyne_app &app) const {
 #endif
     return std::clamp(app.settings.get_setting_int("perf_overlay", shown_first), 0, 4);
 }
+} // namespace
+
+bool console_ui::perf_overlay_shown(const imgui_emusyne_app &app) {
+    return app.settings.get_setting_bool("perf_overlay_shown", old_perf_overlay(app) >= 2);
+}
+
+int console_ui::perf_numbers(const imgui_emusyne_app &app) {
+    const int old = old_perf_overlay(app);
+    return std::clamp(app.settings.get_setting_int("perf_numbers", old >= 2 ? old - 1 : 1), 0, 3);
+}
+
+int console_ui::perf_graph(const imgui_emusyne_app &app) {
+    return std::clamp(app.settings.get_setting_int("perf_graph", 0), 0, 2);
+}
 
 void console_ui::step_perf_overlay(imgui_emusyne_app &app) {
-    if (const int mode = perf_overlay(app)) app.settings.set_setting_int("perf_overlay", mode == 4 ? 1 : mode + 1);
+    app.settings.set_setting_bool("perf_overlay_shown", !perf_overlay_shown(app));
 }
 
 void console_ui::update_marks(imgui_emusyne_app &app, ImDrawList *dl, float s, double now) {
@@ -5683,7 +5707,7 @@ void console_ui::render_in_game(imgui_emusyne_app &app) {
     }
     update_marks(app, dl, s, now);
     update_capture(app, dl, s, now);
-    // L5 steps the performance overlay, as its hotkey does (application.cpp).
+    // L5 turns the performance overlay on or off, as its hotkey does (application.cpp).
     const bool stats_held = gp::stats_button_held();
     if (stats_held && !stats_button_was) step_perf_overlay(app);
     stats_button_was = stats_held;

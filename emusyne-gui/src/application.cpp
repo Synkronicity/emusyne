@@ -2142,8 +2142,8 @@ void imgui_emusyne_app::tick_perf_log(const ImGuiIO &io)
 // The performance overlay across the top, `top` below the window's: the guest's frame rate big, on the left;
 // from level 2 the CPU's speed and how late it runs beside it; at level 3 the rest small, cut down to fit. A
 // machine without the lines, its frame rate alone.
-static void draw_console_perf_lines(int level, float top) {
-    if (!g_perf_lines[0][0] && !g_perf_fps_only) return;
+static float draw_console_perf_lines(int level, float top) {
+    if (!level || (!g_perf_lines[0][0] && !g_perf_fps_only)) return top;
     if (!g_perf_lines[0][0]) level = 1;
     const ImGuiViewport *vp = ImGui::GetMainViewport();
     const ImVec2 at{vp->Pos.x, vp->Pos.y + top};
@@ -2166,15 +2166,151 @@ static void draw_console_perf_lines(int level, float top) {
     dl->AddRectFilled(at, {strip, at.y + height}, IM_COL32(0, 0, 0, 170));
     float x = at.x + pad;
     dl->AddText(font, big, {x, at.y + pad}, ink, fps);
-    if (level < 2) return;
+    if (level < 2) return top + height;
     x += width(big, fps);
     dl->AddText(font, middle, {x, at.y + pad + (big - middle) * 0.7f}, ink, line);
-    if (level < 3) return;
+    if (level < 3) return top + height;
     x += width(middle, line);
     const float room = right - pad - x, widest = std::max(width(small, g_perf_small), width(small, g_perf_lines[1]));
     const float fit = widest > room && widest > 0.0f ? small * room / widest : small;
     dl->AddText(font, fit, {x, at.y + pad}, ink, g_perf_small);
     dl->AddText(font, fit, {x, at.y + pad + fit * 1.25f}, ink, g_perf_lines[1]);
+    return top + height;
+}
+
+// The frame-time graph (Settings: Frame-time graph): the game's frames and the window's, the newest last. The game's:
+// an Xbox's flips, by the board time between them (a vblank's worth each, as its display shows them), or what a core
+// notes (note_game_frame_time). The window's: the host time between its presents of a new frame, for any system.
+struct frame_times {
+    std::array<float, 600> ms{};
+    u32 count = 0, next = 0;
+    void push(float v) {
+        ms[next] = v;
+        next = (next + 1) % static_cast<u32>(ms.size());
+        if (count < ms.size()) ++count;
+    }
+    float back(u32 i) const { return ms[(next + ms.size() - 1 - i) % ms.size()]; } // i frames before the newest
+    void clear() { count = next = 0; }
+};
+static frame_times g_game_frames, g_shown_frames;
+
+void note_game_frame_time(float ms) {
+    if (ms > 0.0f) g_game_frames.push(ms);
+}
+
+// Each window frame while the graph shows: the frames since the last.
+static void note_frame_times(full_system *fsys, jsm::systems which, double now, bool shown_new) {
+    static double last_shown = 0.0, last_noted = 0.0;
+    static const void *for_sys = nullptr;
+    static u64 seen = 0, board_ns = 0;
+    const void *sys = fsys ? fsys->sys : nullptr;
+    if (sys != for_sys) {
+        for_sys = sys;
+        g_game_frames.clear();
+        g_shown_frames.clear();
+        last_shown = 0.0;
+        seen = board_ns = 0;
+    }
+    // Hidden a while (the menu over it, the overlay off): its gap is not a frame.
+    if (now - last_noted > 0.25) last_shown = 0.0;
+    last_noted = now;
+    if (shown_new) {
+        if (last_shown > 0.0 && now > last_shown) g_shown_frames.push(static_cast<float>((now - last_shown) * 1e3));
+        last_shown = now;
+    }
+#if EMUSYNE_HAS_CORE(xbox)
+    if (!sys || which != jsm::systems::XBOX) return;
+    const auto &stats = static_cast<XBOX::core *>(fsys->sys)->frame_stats;
+    const u64 recorded = stats.recorded.load(std::memory_order_acquire);
+    // Far behind (a pause, a reset rewound it): from near now, as the worker may be writing the ring's oldest.
+    if (recorded < seen || recorded - seen > XBOX::FRAME_STATS::ring_size / 2) {
+        seen = recorded > 8 ? recorded - 8 : 0;
+        board_ns = 0;
+    }
+    for (; seen < recorded; ++seen) {
+        const XBOX::frame_record &r = stats.ring[seen % XBOX::FRAME_STATS::ring_size];
+        board_ns += r.board_ns;
+        if (!r.flips) continue;
+        const float each = static_cast<float>(static_cast<double>(board_ns) / 1e6 / static_cast<double>(r.flips));
+        for (u64 f = 0; f < r.flips && f < 8; ++f) g_game_frames.push(each);
+        board_ns = 0;
+    }
+#else
+    (void)which;
+#endif
+}
+
+// A series' average frame rate, its 1% and 0.1% lows (the frame rates of its 99th and 99.9th percentile frame times)
+// and its worst frame time.
+struct frame_lows { float average_fps, low1_fps, low01_fps, worst_ms; };
+static frame_lows lows_of(const frame_times &t) {
+    std::array<float, 600> sorted;
+    double sum = 0.0;
+    for (u32 i = 0; i < t.count; ++i) sum += (sorted[i] = t.back(i));
+    std::sort(sorted.begin(), sorted.begin() + t.count);
+    const auto at = [&](double share) { return sorted[std::min<u32>(t.count - 1, static_cast<u32>(share * t.count))]; };
+    const auto fps = [](float ms) { return ms > 0.0f ? 1000.0f / ms : 0.0f; };
+    return {sum > 0.0 ? static_cast<float>(1000.0 * t.count / sum) : 0.0f, fps(at(0.99)), fps(at(0.999)), sorted[t.count - 1]};
+}
+
+// The graph `top` below the window's top, as Digital Foundry draws one: frame time against time, the last 4 seconds,
+// each frame a step as wide as it lasted and as high as its time, over lines at 16.7 and 33.3 ms (60 and 30 fps): the
+// game's frames in green, and at level 2 the frames the window showed in blue, with each one's lows under it.
+static void draw_frame_graph(int level, float top) {
+    const bool game = g_game_frames.count > 0;
+    const frame_times &main = game ? g_game_frames : g_shown_frames;
+    if (main.count < 2) return;
+    const bool both = level >= 2 && game && g_shown_frames.count > 1;
+    const ImGuiViewport *vp = ImGui::GetMainViewport();
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    ImFont *font = ImGui::GetFont();
+    const float scale = vp->Size.y / 800.0f, pad = 6.0f * scale, small = std::max(10.0f, 13.0f * scale);
+    const float w = std::min(vp->Size.x, std::max(240.0f, 360.0f * scale)), h = std::max(54.0f, 80.0f * scale);
+    const int text_lines = level >= 2 ? (both ? 2 : 1) : 0;
+    const ImVec2 a{vp->Pos.x, vp->Pos.y + top};
+    dl->AddRectFilled(a, {a.x + w, a.y + h + 2.0f * pad + text_lines * small * 1.3f}, IM_COL32(0, 0, 0, 170));
+    const float left = a.x + pad, right = a.x + w - pad, bottom = a.y + pad + h;
+    constexpr float span_ms = 4000.0f;
+    const float per_ms = (right - left) / span_ms;
+    // 50 ms tall, or 100 when a frame in the span is past 50.
+    float range = 50.0f;
+    {
+        float t = 0.0f;
+        for (u32 i = 0; i < main.count && t < span_ms; ++i) {
+            const float ms = main.back(i);
+            if (ms > 50.0f) range = 100.0f;
+            t += ms;
+        }
+    }
+    const auto y_of = [&](float ms) { return bottom - std::min(ms, range) / range * h; };
+    for (const float guide : {1000.0f / 60.0f, 1000.0f / 30.0f})
+        dl->AddLine({left, y_of(guide)}, {right, y_of(guide)}, IM_COL32(255, 255, 255, 70), 1.0f);
+    const auto plot = [&](const frame_times &t, ImU32 color) {
+        static std::array<ImVec2, 1202> path;
+        int points = 0;
+        float x = right;
+        for (u32 i = 0; i < t.count && x > left && points + 2 <= static_cast<int>(path.size()); ++i) {
+            const float ms = t.back(i), y = y_of(ms);
+            path[points++] = {x, y};
+            x = std::max(left, x - ms * per_ms);
+            path[points++] = {x, y};
+        }
+        dl->AddPolyline(path.data(), points, color, ImDrawFlags_None, 2.0f);
+    };
+    if (both) plot(g_shown_frames, IM_COL32(100, 200, 255, 200));
+    plot(main, game ? IM_COL32(110, 230, 120, 240) : IM_COL32(100, 200, 255, 240));
+    if (!text_lines) return;
+    const auto write = [&](int row, const char *name, const frame_times &t, ImU32 ink) {
+        const frame_lows l = lows_of(t);
+        char text[160];
+        snprintf(text, sizeof text, "%s  %.1f fps  |  1%% low %.1f  |  0.1%% low %.1f  |  worst %.1f ms", name,
+                 l.average_fps, l.low1_fps, l.low01_fps, l.worst_ms);
+        const float room = w - 2.0f * pad, wide = font->CalcTextSizeA(small, FLT_MAX, 0.0f, text).x;
+        const float size = wide > room ? small * room / wide : small;
+        dl->AddText(font, size, {left, bottom + pad * 0.5f + row * small * 1.3f}, ink, text);
+    };
+    write(0, game ? "Game" : "Shown", main, game ? IM_COL32(110, 230, 120, 240) : IM_COL32(100, 200, 255, 240));
+    if (both) write(1, "Shown", g_shown_frames, IM_COL32(100, 200, 255, 240));
 }
 
 #if EMUSYNE_HAS_CORE(xbox)
@@ -8651,6 +8787,35 @@ void imgui_emusyne_app::render_settings_page_general()
 #endif
 
     ImGui::Spacing();
+    ImGui::SeparatorText("Performance overlay");
+    {
+        // console_ui.h: perf_overlay_shown, perf_numbers, perf_graph; the overlay's hotkey turns it on or off.
+        bool shown = console_ui::perf_overlay_shown(*this);
+        if (ImGui::Checkbox("Show the performance overlay", &shown)) settings.set_setting_bool("perf_overlay_shown", shown);
+        if (const Binding key = settings.get_hotkey("perf_overlay"); !key.is_none()) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("(%s)", key.display_name().c_str());
+        }
+        int numbers = console_ui::perf_numbers(*this), graph = console_ui::perf_graph(*this);
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("Performance numbers");
+        ImGui::SameLine(180);
+        ImGui::SetNextItemWidth(330);
+        if (ImGui::Combo("##perf_numbers", &numbers, "Off\0FPS\0FPS and CPU\0Everything\0"))
+            settings.set_setting_int("perf_numbers", numbers);
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("Frame-time graph");
+        ImGui::SameLine(180);
+        ImGui::SetNextItemWidth(330);
+        if (ImGui::Combo("##perf_graph", &graph, "Off\0Game frames\0Game and shown frames, lows\0"))
+            settings.set_setting_int("perf_graph", graph);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+            ImGui::SetTooltip("The game's frame times over the last 4 seconds as a green line, with marks at 16.7 ms "
+                              "(60 fps) and 33.3 ms (30 fps). With lows: the frames the window showed as a blue line, "
+                              "and each one's average, 1%% and 0.1%% lows and worst frame.");
+    }
+
+    ImGui::Spacing();
     ImGui::SeparatorText("Display");
     {
         int vs = settings.get_setting_int("vsync", 0);
@@ -9158,8 +9323,8 @@ void imgui_emusyne_app::render_settings_page_hotkeys()
         {"Toggle Input Capture (KB+Mouse)", "toggle_input_capture"},
         {"Recenter Head Tracking", "recenter_head_tracking"},
         {"Performance Overlay", "perf_overlay",
-         "Steps the performance overlay (the console menu's Performance overlay) through its views; nothing "
-         "while that is Totally disabled."},
+         "Turns the performance overlay on or off. What it shows is Settings > General's Performance numbers and "
+         "Frame-time graph."},
         {"Render Inspector: 1 Frame", "inspector_capture_1",
          "An Xbox game: saves the next frame it draws for the Render Inspector, as its Save frame does, with no "
          "window open (the .nvxf and .txt in the inspector folder). For reports of what looks wrong."},
@@ -18814,16 +18979,18 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 fs_tex = g_xr_eye_textures[0];
             // The performance overlay (the console menu's), `top` below the window's top.
             const auto perf_overlay = [&](float top) {
-                const int stats = console.stats_level(*this);
+                const int stats = console.stats_level(*this), graph = console.graph_level(*this);
                 // Not over the console's menu: it pauses the game, and its title shares the top left.
-                if (!stats || console.in_menu()) return;
+                if ((!stats && !graph) || console.in_menu()) return;
                 // With the guest's frames: a change of text alone must not present a window between them.
                 static double stats_at = 0.0;
-                if (host_display_new_frame() || now - stats_at >= 0.5) {
+                if (stats && (host_display_new_frame() || now - stats_at >= 0.5)) {
                     update_perf_line();
                     stats_at = now;
                 }
-                draw_console_perf_lines(stats, top);
+                if (graph) note_frame_times(fsys, which, now, host_display_new_frame());
+                const float below = draw_console_perf_lines(stats, top);
+                if (graph) draw_frame_graph(graph, below);
             };
             if (console.active) {
                 // The pointer is the game's (a light gun's, a touch screen's) while no menu or panel is over it and
