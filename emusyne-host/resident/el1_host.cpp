@@ -219,10 +219,11 @@ void release_address_space(void *at, size_t bytes) { munmap(at, bytes); }
 // The run loop's word for a fault nothing claimed, on the saved context's stack (pc_kvm.cpp's
 // fault_fatal): its reason names the address.
 [[noreturn]] void unclaimed(rt::fault_context &saved) {
-    asm volatile("mov %0, %%rsp; out %%al, $0xEB; ud2" ::"r"(&saved) : "memory");
+    asm volatile("mov %0, %%rsp; out %%al, $0xEB; ud2" ::"r"(static_cast<host_memory::x86_64_fault_context *>(&saved))
+                 : "memory");
     __builtin_unreachable();
 }
-[[noreturn]] void resume(rt::fault_context &saved) { rt::kvm_resume_fault_context(&saved); }
+[[noreturn]] void resume(rt::fault_context &saved) { rt::resume_fault_context(&saved); }
 #include "x86_host_table.inc"
 } // namespace
 
