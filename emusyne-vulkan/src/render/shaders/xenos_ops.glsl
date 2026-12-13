@@ -445,6 +445,39 @@ vec4 xenos_texture_3d(const uint slot, const vec4 coord, const uint denormalized
                 xenos_select(t, (swizzle >> 9) & 7u));
 }
 
+// A 3D or cube fetch with the gradients setGradientH and setGradientV set (Just Cause's 3D): the level from them, over
+// the texture's own extent (a 3D texture's slices, a cube's face), sampled at it as an explicit level. As the 2D
+// gradient fetch, no bias (the constant's taken back out of the explicit level's).
+float xenos_grad_level(const vec3 extent, const uint denormalized, const vec4 gh, const vec4 gv, const uint n) {
+    vec3 dx = gh.xyz, dy = gv.xyz;
+    if (denormalized == 0u) {
+        dx *= extent;
+        dy *= extent;
+    }
+    if (n == 2u) {
+        dx.z = 0.0;
+        dy.z = 0.0;
+    }
+    return log2(max(max(length(dx), length(dy)), 1e-8));
+}
+vec4 xenos_texture_3d_grad(const uint slot, const vec4 coord, const uint denormalized, const vec4 offset, const vec4 gh, const vec4 gv) {
+    const uint b = xenos_constants.texture_binding[slot];
+    const uint d2 = xenos_constants.fetch[6u * slot + 2u];
+    const bool stacked = ((xenos_constants.fetch[6u * slot + 1u] >> 10) & 1u) != 0u && ((xenos_constants.fetch[6u * slot + 5u] >> 9) & 3u) == 1u;
+    const float depth = float(stacked ? ((d2 >> 26) & 0x3fu) + 1u : ((d2 >> 22) & 0x3ffu) + 1u);
+    const vec2 size = vec2(textureSize(xenos_textures[b], 0));
+    const float l = xenos_grad_level(vec3(size.x, size.y / depth, depth), denormalized, gh, gv, 3u);
+    const float bias = float(int(xenos_constants.fetch[6u * slot + 4u] << 10) >> 22) / 32.0;
+    return xenos_texture_3d(slot, coord, denormalized, offset, vec4(l - bias, 1.0, 0.0, 0.0), vec4(0.0));
+}
+vec4 xenos_texture_cube_grad(const uint slot, const vec4 coord, const uint denormalized, const vec4 offset, const vec4 gh, const vec4 gv) {
+    const uint b = xenos_constants.texture_binding[slot];
+    const vec2 size = vec2(textureSize(xenos_textures[b], 0));
+    const float l = xenos_grad_level(vec3(size.x, size.y / 6.0, 1.0), denormalized, gh, gv, 2u);
+    const float bias = float(int(xenos_constants.fetch[6u * slot + 4u] << 10) >> 22) / 32.0;
+    return xenos_texture_cube(slot, coord, denormalized, offset, vec4(l - bias, 1.0, 0.0, 0.0), vec4(0.0));
+}
+
 // Calls every operation, so that glslang keeps them for the translator.
 vec4 xenos_every_op(const vec4 v) {
     return xenos_constant(0u) + xenos_constant_relative(0u, v.x) + xenos_v_dst(v, v, v) + xenos_v_maxa(v, v, v) +
@@ -455,7 +488,7 @@ vec4 xenos_every_op(const vec4 v) {
            xenos_v_mad(v, v, v) + xenos_v_cnd_eq(v, v, v) + xenos_v_cnd_ge(v, v, v) + xenos_v_cnd_gt(v, v, v) +
            xenos_v_dp4(v, v, v) + xenos_v_dp3(v, v, v) + xenos_v_dp2add(v, v, v) + xenos_v_max4(v, v, v) + xenos_v_cube(v, v, v) +
            xenos_texture_2d(0u, v, 0u, v, v, v) + xenos_texture_cube(0u, v, 0u, v, v, v) + xenos_texture_3d(0u, v, 0u, v, v, v) +
-           xenos_texture_lod(0u, v, 0u, v) + xenos_texture_weights(0u, v, 0u, v) + xenos_gradients(0u, v, 0u, v) + xenos_texture_2d_grad(0u, v, 0u, v, v, v) + xenos_splat(xenos_every_scalar(v.x) + xenos_every_predicate(v)) +
+           xenos_texture_lod(0u, v, 0u, v) + xenos_texture_weights(0u, v, 0u, v) + xenos_gradients(0u, v, 0u, v) + xenos_texture_2d_grad(0u, v, 0u, v, v, v) + xenos_texture_3d_grad(0u, v, 0u, v, v, v) + xenos_texture_cube_grad(0u, v, 0u, v, v, v) + xenos_splat(xenos_every_scalar(v.x) + xenos_every_predicate(v)) +
            xenos_v_kill_eq(v, v, vec4(0.0)) + xenos_v_kill_gt(v, v, vec4(0.0)) + xenos_v_kill_ge(v, v, vec4(0.0)) +
            xenos_v_kill_ne(v, v, vec4(0.0)) +
            xenos_splat(xenos_s_kills_eq(v.x, 0.0, v.x) + xenos_s_kills_gt(v.x, 0.0, v.x) + xenos_s_kills_ge(v.x, 0.0, v.x) +

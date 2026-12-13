@@ -283,7 +283,9 @@ void xi_run(const uint first, const uint count, const bool kills) {
                 const uint slot = w3 & 31u, denormalized = (w3 >> 5) & 1u;
                 vec4 v;
                 if ((w3 & (1u << 11)) != 0u) {
-                    v = xenos_texture_2d_grad(slot, coord, denormalized, offset, xi_grad_h, xi_grad_v);
+                    v = dimension == 3u   ? xenos_texture_cube_grad(slot, coord, denormalized, offset, xi_grad_h, xi_grad_v)
+                        : dimension == 2u ? xenos_texture_3d_grad(slot, coord, denormalized, offset, xi_grad_h, xi_grad_v)
+                                          : xenos_texture_2d_grad(slot, coord, denormalized, offset, xi_grad_h, xi_grad_v);
                 } else if (query == 1u) {
                     v = xenos_texture_lod(slot, coord, denormalized, offset);
                 } else if (query == 2u) {

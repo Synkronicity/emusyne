@@ -20,7 +20,7 @@ constexpr std::string_view base_names[] = {
     "xenos_generated", "xenos_splat", "xenos_saturate_scalar", "xenos_pick", "xenos_pick_scalar", "xenos_texture_cube", "xenos_texture_3d",
     "xenos_guard", "xenos_constant_relative", "xenos_a0_round", "xenos_a0_floor", "xenos_param_gen",
     "xenos_loop_runs", "xenos_loop_address", "xenos_loop_next", "xenos_texture_lod", "xenos_texture_weights", "xenos_gradients", "xenos_texture_2d_grad",
-    "xenos_export_end",
+    "xenos_export_end", "xenos_texture_3d_grad", "xenos_texture_cube_grad",
 };
 // The vector operations by their opcode (UCODE::V_*); empty where not translated.
 constexpr std::string_view vector_names[UCODE::V_COUNT] = {
@@ -132,7 +132,7 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
         declarations.insert(declarations.begin() + static_cast<std::ptrdiff_t>(names_at), op.begin(), op.end());
     }
     bool functions_found = ids[constant] && ids[absolute] && ids[saturate] && ids[texture_2d] && ids[texture_cube] && ids[texture_3d] && ids[generated] &&
-                           ids[splat] && ids[saturate_scalar] && ids[pick] && ids[pick_scalar] && ids[guard] && ids[constant_relative] && ids[a0_round] && ids[a0_floor] && ids[loop_runs] && ids[loop_address] && ids[loop_next] && ids[texture_lod] && ids[texture_weights] && ids[gradients] && ids[texture_2d_grad] && (pixel ? ids[interpolator] != 0 && ids[param_gen_fn] != 0 : ids[vertex_fetch] != 0) &&
+                           ids[splat] && ids[saturate_scalar] && ids[pick] && ids[pick_scalar] && ids[guard] && ids[constant_relative] && ids[a0_round] && ids[a0_floor] && ids[loop_runs] && ids[loop_address] && ids[loop_next] && ids[texture_lod] && ids[texture_weights] && ids[gradients] && ids[texture_2d_grad] && ids[texture_3d_grad] && ids[texture_cube_grad] && (pixel ? ids[interpolator] != 0 && ids[param_gen_fn] != 0 : ids[vertex_fetch] != 0) &&
                            (!exporter || ids[export_end_fn] != 0);
     for (u32 n = 0; n < UCODE::V_COUNT; ++n)
         if (!vector_names[n].empty() && !ids[vector_first + n]) functions_found = false;
@@ -493,7 +493,8 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                                                          float_constant(f.offset[2] * 0.5f), zero_float});
                 }
                 const u32 v = f.register_gradients
-                                  ? call(texture_2d_grad, {uint_constant(f.slot), coord, uint_constant(f.denormalized ? 1u : 0u), offset, grad_h, grad_v})
+                                  ? call(f.dimension == 3 ? texture_cube_grad : f.dimension == 2 ? texture_3d_grad : texture_2d_grad,
+                                         {uint_constant(f.slot), coord, uint_constant(f.denormalized ? 1u : 0u), offset, grad_h, grad_v})
                                   : f.query ? call(f.query == 1 ? texture_lod : f.query == 2 ? texture_weights : gradients,
                                                    {uint_constant(f.slot), coord, uint_constant(f.denormalized ? 1u : 0u), offset})
                                             : call(f.dimension == 3 ? texture_cube : f.dimension == 2 ? texture_3d : texture_2d,

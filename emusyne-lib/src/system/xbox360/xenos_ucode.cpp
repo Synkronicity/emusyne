@@ -224,9 +224,10 @@ struct parser {
                     slot = 0xffffu;
                 }
             }
-            // Its gradients from setGradientH and setGradientV (bit 0; Dead Space 2's): 2D and 1D fetches.
+            // Its gradients from setGradientH and setGradientV (bit 0; Dead Space 2's 2D, Just Cause's 3D): 1D, 2D, 3D and
+            // cube fetches (a 3D or cube one's level from them, then sampled at it: xenos_ops.glsl).
             t.register_gradients = d[2] & 1;
-            if (t.register_gradients && (t.query || t.dimension > 1)) return refuse("a texture fetch's register gradients other than a 2D or 1D fetch's", at, d[2]);
+            if (t.register_gradients && t.query) return refuse("a texture query's register gradients", at, d[2]);
             // The LOD (Xenia's notes): computed where bit 28 asks and the shader can (a pixel shader's, or
             // with register gradients), else explicit; set_tex_lod's register LOD added where bit 29
             // asks; its own bias (bits 2-8 of word 2, signed 1/16ths) either way. With register
