@@ -413,13 +413,29 @@ bool core::sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, 
     // XBOX360_SATA_DELAY_US=n (a test of timing; none by default): a transfer the driver starts moves,
     // and its interrupt comes, n microseconds of machine time later (advance_machine), not at once.
     static const u64 delay = test_env("XBOX360_SATA_DELAY_US") ? std::strtoull(test_env("XBOX360_SATA_DELAY_US"), nullptr, 0) * 3200 : 0;
-    if (delay) {
+    // XBOX360_DVD_MBPS=n (a test of the drive's throughput; none by default): a DVD transfer is held for
+    // its staged bytes at n MB a second of machine time, as a drive reads, not at once. Deus Ex streams
+    // its files through a 1 MB buffer the game thread drains each frame; with every read at once the
+    // buffer filled to its last byte between two drains, and a file starting there got a first chunk
+    // of one byte, which its loader reads four bytes of ("Wrong DRM version data 81316b").
+    static const u64 dvd_mbps = test_env("XBOX360_DVD_MBPS") ? std::strtoull(test_env("XBOX360_DVD_MBPS"), nullptr, 0) : 0;
+    const bool dvd_paced = dvd_mbps && &port == &sata_dvd;
+    if (delay || dvd_paced) {
         sata_delay &d = sata_delays[&port == &sata_dvd ? 0 : 1];
         if (!(port.dma.command & 1)) {
             d.due = 0;
             d.released = false;
         } else {
-            if (!d.due) d.due = machine_cycles + delay, d.released = false;
+            if (!d.due) {
+                u64 hold = delay;
+                if (dvd_paced) {
+                    const ATA::core &drive = port.drive;
+                    const u64 staged = drive.dma_data.size() > drive.dma_position ? drive.dma_data.size() - drive.dma_position : 0;
+                    hold += staged * 3200 / dvd_mbps;
+                }
+                d.due = machine_cycles + std::max<u64>(hold, 1);
+                d.released = false;
+            }
             if (!d.released) return true;
         }
     }
