@@ -1,3 +1,4 @@
+#include <set>
 #include <dlfcn.h>
 #include <optional>
 #include <algorithm>
@@ -992,14 +993,31 @@ void core::hw_watch_hit(void *opaque, unsigned vcpu, u64 pc, u64 address, bool w
             std::fprintf(stderr, "[hw watch]   %s%08llx %08x %s\n", ea == guest ? ">" : " ", static_cast<unsigned long long>(ea), op, text);
         }
     }
-    // Each pc's first 8 hits.
-    if (counts[0] + counts[1] <= 8)
+    // Each pc's first 8 hits; XBOX360_HW_WATCH_ALL=1: every hit, with the guest's software thread (the
+    // KTHREAD its processor control region names at PCR+0x100, r13 the PCR) and its LR (as last
+    // stored: native code may hold a newer one in a host register).
+    static const bool every = test_env("XBOX360_HW_WATCH_ALL") != nullptr;
+    u32 kthread = 0;
+    if (every && c) {
+        const translation tr = m.translate(static_cast<u32>(c->regs.gpr[13]) + 0x100u, access::read);
+        if (tr.what == translation::kind::ram && tr.physical + 4 <= RAM_SIZE) {
+            const u8 *b = m.ram + tr.physical;
+            kthread = u32{b[0]} << 24 | u32{b[1]} << 16 | u32{b[2]} << 8 | b[3];
+        }
+    }
+    // With every hit: each guest thread's first hit from each caller (its LR), its back chain (from r1
+    // as last stored: native code's frames above it hold).
+    static std::set<std::pair<u32, u32>> chained;
+    const bool chain = every && c && kthread && chained.emplace(kthread, static_cast<u32>(c->regs.lr)).second && chained.size() <= 64;
+    if (counts[0] + counts[1] <= 8 || every)
         std::fprintf(stderr,
                      "[hw watch] vcpu %u thread %d %s at guest pc %08llx (%s, host pc %#llx): physical %08llx, its doubleword before "
-                     "%02x%02x%02x%02x %02x%02x%02x%02x\n",
+                     "%02x%02x%02x%02x %02x%02x%02x%02x; kthread %08x lr %08llx\n",
                      vcpu, c ? static_cast<int>(c->regs.pir) : -1, write ? "write" : "read", static_cast<unsigned long long>(guest),
                      native ? "native code" : "interpreter", static_cast<unsigned long long>(pc), static_cast<unsigned long long>(physical),
-                     before[0], before[1], before[2], before[3], before[4], before[5], before[6], before[7]);
+                     before[0], before[1], before[2], before[3], before[4], before[5], before[6], before[7], kthread,
+                     c ? static_cast<unsigned long long>(c->regs.lr) : 0ull);
+    if (chain) m.print_back_chain(c->regs.gpr[1]);
     if (w.hits >= w.budget) {
         w.off = true;
         PPC::host_mmu::unwatch();
