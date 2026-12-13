@@ -153,7 +153,10 @@ struct guard_state {
     checkpoint_handler handler{};
     void *opaque{};
     volatile bool armed{};
-    uint64_t arms{}, hits{};
+    // Wanted protected. Armed and not wanted: its next store opens it (a late open). Wanted and
+    // not armed: armed once its page is mapped (a fill).
+    bool wanted{};
+    uint64_t arms{}, hits{}, late_opens{};
 };
 guard_state guards[guard_pages];
 int tables_busy = 0;
@@ -426,6 +429,9 @@ int host_fill(void *, void *request) noexcept {
     bool found{};
     if (!scan_maps(address, found) || !found) return -1;
     ++state.exits.fills;
+    // A guard page wanted before it was mapped.
+    for (unsigned i = 0; i != guard_pages; ++i)
+        if (guards[i].page && guards[i].wanted && !guards[i].armed) protect_guard(i);
     return 0;
 }
 
@@ -750,24 +756,47 @@ static bool lay_out_extended_state() {
     return at <= kvm_extended_holder::area_bytes;
 }
 
+namespace {
+bool deliver_fault(fault_context &context) {
+    if (state.in_fault) return false;
+    state.in_fault = true;
+    const bool handled = state.fault && state.fault(state.fault_opaque, context);
+    state.in_fault = false;
+    return handled;
+}
+
+// The FPU guard's store: the fault handler's, as #NM.
+bool fpu_guard_fault(void *, uint64_t, fault_context &context) {
+    context.error = fault_context::fpu_guard;
+    return deliver_fault(context);
+}
+} // namespace
+
 // The entry's frame is a kvm_fault_context's context part, its AVX-512 area below it (kvm_entry.S).
 extern "C" bool kvm_resident_page_fault(host_memory::x86_64_fault_context *frame) {
     fault_context *context = static_cast<fault_context *>(frame);
     if (context->error == fault_context::timer_interrupt) return resident_timer_interrupt(*context);
     if (context->error == fault_context::wake_interrupt) return resident_wake_interrupt(*context);
-    state.faults++;
     // A #PF write to an armed guard page.
+    guard_state *hit = nullptr;
     if (context->error < 0x10000 && (context->error & 2))
         for (guard_state &g : guards)
-            if (g.armed && g.handler && context->address - g.page < page) {
-                ++g.hits;
-                return g.handler(g.opaque, context->address, *context);
-            }
-    if (state.in_fault) return false;
-    state.in_fault = true;
-    const bool handled = state.fault && state.fault(state.fault_opaque, *context);
-    state.in_fault = false;
-    return handled;
+            if (g.armed && g.handler && context->address - g.page < page) { hit = &g; break; }
+    // Released while armed: it opens, and the store runs again (a late open, not a fault).
+    if (hit && !hit->wanted) {
+        tables_guard busy;
+        if (uint64_t *leaf = leaf_for(hit->page, false)) *leaf |= pte_writable;
+        hit->armed = false;
+        ++hit->late_opens;
+        invlpg(hit->page);
+        return true;
+    }
+    state.faults++;
+    if (hit) {
+        ++hit->hits;
+        return hit->handler(hit->opaque, context->address, *context);
+    }
+    return deliver_fault(*context);
 }
 
 bool available() {
@@ -1340,8 +1369,10 @@ bool shutdown() {
     const auto syscalls = state.syscalls;
     const uint64_t faults = state.faults, mappings = state.mappings, flushes = state.service_flushes;
     const resident_timer_stats timer = apic.stats;
-    uint64_t arms[guard_pages], hits[guard_pages];
-    for (unsigned i = 0; i != guard_pages; ++i) { arms[i] = guards[i].arms; hits[i] = guards[i].hits; }
+    uint64_t arms[guard_pages], hits[guard_pages], late_opens[guard_pages];
+    for (unsigned i = 0; i != guard_pages; ++i) {
+        arms[i] = guards[i].arms; hits[i] = guards[i].hits; late_opens[i] = guards[i].late_opens;
+    }
     state.~runtime();
     new (&state) runtime{};
     state.exits = exits;
@@ -1349,7 +1380,10 @@ bool shutdown() {
     state.faults = faults; state.mappings = mappings; state.service_flushes = flushes;
     apic = {};
     apic.stats = timer;
-    for (unsigned i = 0; i != guard_pages; ++i) { guards[i] = {}; guards[i].arms = arms[i]; guards[i].hits = hits[i]; }
+    for (unsigned i = 0; i != guard_pages; ++i) {
+        guards[i] = {};
+        guards[i].arms = arms[i]; guards[i].hits = hits[i]; guards[i].late_opens = late_opens[i];
+    }
     return true;
 }
 
@@ -1463,7 +1497,7 @@ void timer_registers::set(unsigned n, uint64_t value) const {
 bool timer_registers::protect_guard(unsigned index) const {
     if (index >= guard_pages || !guards[index].page || !guards[index].handler) return false;
     guard_state &g = guards[index];
-    if (g.armed) return true;
+    if (g.armed) { g.wanted = true; return true; }
     if (!context) {
         // The vCPU stopped: it goes on through the flush stub, which invalidates the list's pages.
         auto &r = state.run->s.regs.regs;
@@ -1476,7 +1510,7 @@ bool timer_registers::protect_guard(unsigned index) const {
         uint64_t *leaf = leaf_for(g.page, false);
         if (!leaf) return false;
         *leaf &= ~pte_writable;
-        g.armed = true;
+        g.armed = g.wanted = true;
         if (queued) {
             for (uint64_t &slot : kvm_guard_flush)
                 if (!slot) { slot = g.page; break; }
@@ -1495,7 +1529,7 @@ bool timer_registers::protect_guard(unsigned index) const {
     if (!leaf) { ++apic.stats.refused_checkpoints; return false; }
     *leaf &= ~pte_writable;
     invlpg(g.page);
-    g.armed = true;
+    g.armed = g.wanted = true;
     ++g.arms;
     return true;
 }
@@ -1608,10 +1642,12 @@ bool set_checkpoint_page(void *page, checkpoint_handler handler, void *opaque) {
 bool protect_guard(unsigned index) {
     if (index >= guard_pages || !guards[index].page || !guards[index].handler) return false;
     guard_state &g = guards[index];
+    g.wanted = true;
     if (g.armed) return true;
     tables_guard busy;
     uint64_t *leaf = leaf_for(g.page, false);
-    if (!leaf) return false;
+    // Not mapped yet: armed at its fill.
+    if (!leaf || !(*leaf & pte_present)) return true;
     *leaf &= ~pte_writable;
     g.armed = true;
     ++g.arms;
@@ -1622,8 +1658,10 @@ bool protect_guard(unsigned index) {
 bool protect_checkpoint() { return protect_guard(0); }
 
 void unprotect_guard(unsigned index) {
-    if (index >= guard_pages || !guards[index].armed) return;
+    if (index >= guard_pages) return;
     guard_state &g = guards[index];
+    g.wanted = false;
+    if (!g.armed) return;
     tables_guard busy;
     if (uint64_t *leaf = leaf_for(g.page, false)) *leaf |= pte_writable;
     g.armed = false;
@@ -1633,6 +1671,20 @@ void unprotect_guard(unsigned index) {
 void unprotect_checkpoint() { unprotect_guard(0); }
 
 unsigned current_vcpu() { return 0; }
+
+bool set_fpu_guard_page(void *page) {
+    return set_guard_page(0, fpu_guard_index, page, page ? &fpu_guard_fault : nullptr, nullptr);
+}
+
+void protect_fpu_guard(bool protect) {
+    if (protect) protect_guard(fpu_guard_index);
+    else guards[fpu_guard_index].wanted = false;
+}
+
+fpu_guard_stats get_fpu_guard_stats() {
+    const guard_state &g = guards[fpu_guard_index];
+    return {g.arms, g.hits, g.late_opens};
+}
 
 uint64_t guest_counter() { return __rdtsc(); }
 uint64_t guest_counter_frequency() { return state.tsc_hz; }
