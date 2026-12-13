@@ -5365,10 +5365,17 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         u32 interp_steps_of[4]{};
         if (!own_pipeline && (pipeline_not_ready || interp_mode == 2) && interp_mode &&
             interp_program(*c.vs, interp_steps_of[0], interp_steps_of[1]) && interp_program(*c.ps, interp_steps_of[2], interp_steps_of[3])) {
-            // Its state's pipeline from the compile threads, the draw left out while they build it
-            // (with XBOX360_SHADER_INTERP=all, built here: every draw drawn by it).
+            // Its state's pipeline built here when the compile threads do not have it yet, the draw
+            // drawn by it, not left out (XBOX360_INTERP_LEAVE_OUT=1: left out while they build it, as
+            // before). A boot with an empty pack (a game's first) left the boot animation's first
+            // draws out, both their own pipelines and the interpreter's still compiling, and half a
+            // second later it declared the GPU hung and halted every processor (Deus Ex, about one
+            // boot in 8-16 of fresh packs). The interpreter's states are few (by colour format,
+            // blend, write mask and sample count): ~110 ms each the first time, ~1 ms after (Metal's
+            // own cache).
+            static const bool leave_out = std::getenv("XBOX360_INTERP_LEAVE_OUT") != nullptr;
             bool interp_waiting = false;
-            own_pipeline = interp_pipeline(c, interp_kills, error, nullptr, interp_mode == 2 ? nullptr : &interp_waiting);
+            own_pipeline = interp_pipeline(c, interp_kills, error, nullptr, (interp_mode == 2 || !leave_out) ? nullptr : &interp_waiting);
             if (!own_pipeline && !interp_waiting) return fail(error.c_str());
             interpreted = own_pipeline != VK_NULL_HANDLE;
             if (interpreted) ++interp_draws;
