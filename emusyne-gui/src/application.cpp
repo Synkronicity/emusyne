@@ -1688,6 +1688,18 @@ struct perf_generic_state {
 };
 perf_generic_state g_perf_generic;
 
+// The core's frame times (perf_report::frame_ms: the Xbox 360's, each new picture's machine time) into the
+// frame-time graph, those since the last look (at most the ring's worth: a long gap loses its oldest). Called
+// from the overlay's numbers and from the graph's own frames, each frame taken once.
+static void feed_core_frames(const jsm_system *sys, const perf_report &now) {
+    static const jsm_system *frames_of = nullptr;
+    static u64 frames_seen = 0;
+    if (frames_of != sys || now.frame_seq < frames_seen) frames_of = sys, frames_seen = now.frame_seq;
+    const u64 from = std::max<u64>(frames_seen, now.frame_seq > perf_report::FRAME_RING ? now.frame_seq - perf_report::FRAME_RING : 0);
+    for (u64 f = from; f < now.frame_seq; ++f) note_game_frame_time(now.frame_ms[f % perf_report::FRAME_RING]);
+    frames_seen = now.frame_seq;
+}
+
 const perf_generic &perf_generic_update(jsm_system *sys) {
     perf_generic_state &st = g_perf_generic;
     perf_report now{};
@@ -1697,6 +1709,7 @@ const perf_generic &perf_generic_update(jsm_system *sys) {
     }
     now.picture_counts = std::min(now.picture_counts, perf_report::MAX_PICTURE_COUNTS);
     now.threads = std::min(now.threads, perf_report::MAX_THREADS);
+    feed_core_frames(sys, now);
     const u64 ns = SDL_GetTicksNS();
     // A new machine, a reset or a change of what it counts (free running starting) starts again.
     bool again = st.sys != sys || !st.ns || now.picture_counts != st.last.picture_counts || now.threads != st.last.threads;
@@ -2506,6 +2519,11 @@ static void note_frame_times(full_system *fsys, jsm::systems which, double now, 
     if (shown_new) {
         if (last_shown > 0.0 && now > last_shown) g_shown_frames.push(static_cast<float>((now - last_shown) * 1e3));
         last_shown = now;
+    }
+    // A core with a frame-time ring of its own (the Xbox 360's): its frames, the overlay's numbers on or not.
+    if (fsys && fsys->sys && which != jsm::systems::XBOX) {
+        perf_report report{};
+        if (fsys->sys->get_perf(report) && report.frame_seq) feed_core_frames(fsys->sys, report);
     }
 #if EMUSYNE_HAS_CORE(xbox)
     if (!sys || which != jsm::systems::XBOX) return;
