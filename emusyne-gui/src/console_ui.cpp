@@ -5360,7 +5360,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
             app.settings.set_state_slot(core_key, (slot + (step > 0 ? 1 : 9)) % 10);
         else if (action == stats) app.settings.set_setting_bool("perf_overlay_shown", !perf_overlay_shown(app));
         else if (action == stats_numbers) app.settings.set_setting_int("perf_numbers", (perf_numbers(app) + 4 + step) % 4);
-        else if (action == stats_graph) app.settings.set_setting_int("perf_graph", (perf_graph(app) + 3 + step) % 3);
+        else if (action == stats_graph) app.settings.set_setting_int("perf_graph", (perf_graph(app) + 4 + step) % 4);
         else if (action == game_scale || action == render_scale) step_scale(action == game_scale, step);
         else if (action == scaling) set_xbox_scaling_setting(app.settings, (xbox_scaling_setting(app.settings) + 3 + step) % 3);
         else if (action == frame_limit) set_xbox_frame_limit_setting(app.settings, game_id, (xbox_frame_limit_setting(app.settings, game_id) + 4 + step) % 4);
@@ -5418,7 +5418,8 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
             static constexpr const char *levels[]{"Off", "FPS", "FPS and CPU", "Everything"};
             value = levels[perf_numbers(app)];
         } else if (action == stats_graph) {
-            static constexpr const char *levels[]{"Off", "Game frames", "Game and shown frames, lows"};
+            static constexpr const char *levels[]{"Off", "Presented frames", "Presented frames, lows",
+                                                  "Game frames (finished), lows"};
             value = levels[perf_graph(app)];
         }
         else if (action == scaling) {
@@ -5538,7 +5539,7 @@ int console_ui::perf_numbers(const imgui_emusyne_app &app) {
 }
 
 int console_ui::perf_graph(const imgui_emusyne_app &app) {
-    return std::clamp(app.settings.get_setting_int("perf_graph", 0), 0, 2);
+    return std::clamp(app.settings.get_setting_int("perf_graph", 0), 0, 3);
 }
 
 void console_ui::step_perf_overlay(imgui_emusyne_app &app) {

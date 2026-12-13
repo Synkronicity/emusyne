@@ -2254,19 +2254,20 @@ static frame_lows lows_of(const frame_times &t) {
 }
 
 // The graph `top` below the window's top, as Digital Foundry draws one: frame time against time, the last 4 seconds,
-// each frame a step as wide as it lasted and as high as its time, over lines at 16.7 and 33.3 ms (60 and 30 fps): the
-// game's frames in green, and at level 2 the frames the window showed in blue, with each one's lows under it.
-static void draw_frame_graph(int level, float top) {
-    const bool game = g_game_frames.count > 0;
+// each frame a step as wide as it lasted and as high as its time, over lines at the machine's full and half speed (a
+// frame of its display, and two: 16.7 and 33.4 ms at 59.94 Hz, 20 and 40 at 50). Levels 1 and 2: the frames the window
+// presented, in blue, which keep to the display's refresh (or follow each frame on a VRR display); level 3: when each
+// of the game's frames finished, in green. Levels 2 and 3 add the series' average, 1% and 0.1% lows and worst frame.
+static void draw_frame_graph(int level, float top, double machine_fps) {
+    const bool game = level >= 3 && g_game_frames.count > 1;
     const frame_times &main = game ? g_game_frames : g_shown_frames;
     if (main.count < 2) return;
-    const bool both = level >= 2 && game && g_shown_frames.count > 1;
     const ImGuiViewport *vp = ImGui::GetMainViewport();
     ImDrawList *dl = ImGui::GetForegroundDrawList();
     ImFont *font = ImGui::GetFont();
     const float scale = vp->Size.y / 800.0f, pad = 6.0f * scale, small = std::max(10.0f, 13.0f * scale);
     const float w = std::min(vp->Size.x, std::max(240.0f, 360.0f * scale)), h = std::max(54.0f, 80.0f * scale);
-    const int text_lines = level >= 2 ? (both ? 2 : 1) : 0;
+    const int text_lines = level >= 2 ? 1 : 0;
     const ImVec2 a{vp->Pos.x, vp->Pos.y + top};
     dl->AddRectFilled(a, {a.x + w, a.y + h + 2.0f * pad + text_lines * small * 1.3f}, IM_COL32(0, 0, 0, 170));
     const float left = a.x + pad, right = a.x + w - pad, bottom = a.y + pad + h;
@@ -2283,8 +2284,14 @@ static void draw_frame_graph(int level, float top) {
         }
     }
     const auto y_of = [&](float ms) { return bottom - std::min(ms, range) / range * h; };
-    for (const float guide : {1000.0f / 60.0f, 1000.0f / 30.0f})
-        dl->AddLine({left, y_of(guide)}, {right, y_of(guide)}, IM_COL32(255, 255, 255, 70), 1.0f);
+    const float full = static_cast<float>(1000.0 / (machine_fps > 0.0 ? machine_fps : 60000.0 / 1001.0));
+    for (const float guide : {full, 2.0f * full}) {
+        dl->AddLine({left, y_of(guide)}, {right, y_of(guide)}, IM_COL32(255, 255, 255, 90), 1.0f);
+        char mark[16];
+        snprintf(mark, sizeof mark, "%.1f", guide);
+        const float size = small * 0.8f, wide = font->CalcTextSizeA(size, FLT_MAX, 0.0f, mark).x;
+        dl->AddText(font, size, {right - wide, y_of(guide) - size - 1.0f}, IM_COL32(255, 255, 255, 140), mark);
+    }
     const auto plot = [&](const frame_times &t, ImU32 color) {
         static std::array<ImVec2, 1202> path;
         int points = 0;
@@ -2297,7 +2304,6 @@ static void draw_frame_graph(int level, float top) {
         }
         dl->AddPolyline(path.data(), points, color, ImDrawFlags_None, 2.0f);
     };
-    if (both) plot(g_shown_frames, IM_COL32(100, 200, 255, 200));
     plot(main, game ? IM_COL32(110, 230, 120, 240) : IM_COL32(100, 200, 255, 240));
     if (!text_lines) return;
     const auto write = [&](int row, const char *name, const frame_times &t, ImU32 ink) {
@@ -2309,8 +2315,7 @@ static void draw_frame_graph(int level, float top) {
         const float size = wide > room ? small * room / wide : small;
         dl->AddText(font, size, {left, bottom + pad * 0.5f + row * small * 1.3f}, ink, text);
     };
-    write(0, game ? "Game" : "Shown", main, game ? IM_COL32(110, 230, 120, 240) : IM_COL32(100, 200, 255, 240));
-    if (both) write(1, "Shown", g_shown_frames, IM_COL32(100, 200, 255, 240));
+    write(0, game ? "Game (finished)" : "Presented", main, game ? IM_COL32(110, 230, 120, 240) : IM_COL32(100, 200, 255, 240));
 }
 
 #if EMUSYNE_HAS_CORE(xbox)
@@ -8807,12 +8812,14 @@ void imgui_emusyne_app::render_settings_page_general()
         ImGui::Text("Frame-time graph");
         ImGui::SameLine(180);
         ImGui::SetNextItemWidth(330);
-        if (ImGui::Combo("##perf_graph", &graph, "Off\0Game frames\0Game and shown frames, lows\0"))
+        if (ImGui::Combo("##perf_graph", &graph, "Off\0Presented frames\0Presented frames, lows\0Game frames (finished), lows\0"))
             settings.set_setting_int("perf_graph", graph);
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
-            ImGui::SetTooltip("The game's frame times over the last 4 seconds as a green line, with marks at 16.7 ms "
-                              "(60 fps) and 33.3 ms (30 fps). With lows: the frames the window showed as a blue line, "
-                              "and each one's average, 1%% and 0.1%% lows and worst frame.");
+            ImGui::SetTooltip("Frame times over the last 4 seconds, with lines at the machine's full and half speed "
+                              "(16.7 and 33.4 ms at 59.94 Hz). Presented frames: when the window showed each new frame, "
+                              "so it keeps to the display's refresh, or follows each frame on a VRR display. Game frames: "
+                              "when each of the game's frames finished. With lows: the average, 1%% and 0.1%% lows and "
+                              "the worst frame.");
     }
 
     ImGui::Spacing();
@@ -18990,7 +18997,8 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 }
                 if (graph) note_frame_times(fsys, which, now, host_display_new_frame());
                 const float below = draw_console_perf_lines(stats, top);
-                if (graph) draw_frame_graph(graph, below);
+                if (graph)
+                    draw_frame_graph(graph, below, fsys && fsys->output.display ? fsys->output.display->fps : 0.0);
             };
             if (console.active) {
                 // The pointer is the game's (a light gun's, a touch screen's) while no menu or panel is over it and
