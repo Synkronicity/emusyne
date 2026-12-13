@@ -62,11 +62,18 @@ constexpr u64 KEY_BITS = 0xff'0000'0000ull;
 // hypervisor's slow pages in Mirror's Edge (0x8000_017a_0300_f000, 2026-12-12); its page-zeroing
 // loop's (0x3D0) are keyed ones, which the gate's place in engine::run had kept from folding.
 constexpr u64 ABSOLUTE_VIEW_FREE = 0x7fff'fc00'8000'0000ull; // bits 42-62 and 31 clear
+// And from an absolute real address in RAM's plain view (bit 63, bits 29-62 clear: RAM's first 512 MB
+// at the low word), which the low word under the gate reaches through HRMOR's view of the same RAM.
+// Most of the hypervisor's slow accesses in a game were these (Mirror's Edge, 2026-12-13: its page
+// zeroing loop's dcbzl at 0x3D0 through 0x8000_0000_05xx_xxxx, ~145,000 exits to the interpreter a
+// second over the machine).
+constexpr u64 ABSOLUTE_PLAIN_FREE = 0x7fff'ffff'e000'0000ull; // bits 29-62 clear
 inline bool folds(u64 address, u64 msr, u64 relocation, const run_state *rs) {
     if (msr & relocation) return false;
     if (relocation == MSR_IR) return rs->fold_pc && !(address & ~(KEY_BITS | 0x7fffffffull));
     return rs->fold && (!(address & ~(KEY_BITS | 0x7fffffffull)) ||
-                        ((address >> 63) && !(address & ABSOLUTE_VIEW_FREE) && ((address >> 40) & 1)));
+                        ((address >> 63) && !(address & ABSOLUTE_VIEW_FREE) && ((address >> 40) & 1)) ||
+                        ((address >> 63) && !(address & ABSOLUTE_PLAIN_FREE)));
 }
 // The PC's upper word at a block's entry (the PC is not changed inside a block): the key, or 0 (a
 // block not entered through a fold).
@@ -2586,7 +2593,11 @@ bool engine::window_fault(u32 linear, bool write, bool outside, const u64 *gprs,
         static long fold_traced = 0;
         // XBOX360_FOLD_TRACE_PC=pc: only that instruction's.
         static const u64 fold_trace_pc = std::getenv("XBOX360_FOLD_TRACE_PC") ? std::strtoull(std::getenv("XBOX360_FOLD_TRACE_PC"), nullptr, 0) : ~0ull;
-        if (outside && fold_traced < fold_trace && (fold_trace_pc == ~0ull || fold_trace_pc == static_cast<u32>(b->ea + 4ull * instruction))) {
+        // XBOX360_FOLD_TRACE_EVERY=n: every nth of them instead of the first (n traced at most still).
+        static const u64 fold_every = std::getenv("XBOX360_FOLD_TRACE_EVERY") ? std::strtoull(std::getenv("XBOX360_FOLD_TRACE_EVERY"), nullptr, 0) : 0;
+        static u64 fold_seen = 0;
+        if (outside && fold_traced < fold_trace && (fold_trace_pc == ~0ull || fold_trace_pc == static_cast<u32>(b->ea + 4ull * instruction)) &&
+            (!fold_every || ++fold_seen % fold_every == 0)) {
             ++fold_traced;
             std::fprintf(stderr, "[ci fold] pc %08llx op %08x ea %016llx msr %016llx fold %d fold_pc %d write %d\n",
                          static_cast<unsigned long long>(b->ea + 4ull * instruction), op, static_cast<unsigned long long>(ea),
