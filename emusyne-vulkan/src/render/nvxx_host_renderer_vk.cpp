@@ -827,16 +827,31 @@ void NVxx_host_renderer::settle_shared_memory(NVxx::core &gpu) {
             spans.push_back({image.source.base, image.end});
         }
     }
+    // Whether two targets' pixels share memory. Linear targets at one pitch side by side share none although their
+    // spans interleave: NASCAR Heat 2002 draws its cars' light maps, 32 and 64 pixels wide, beside each other in rows of
+    // 512 bytes, and samples each as a texture after its neighbours are drawn.
+    const auto share_pixels = [&](const target_key &a, u64 a_base, u64 a_end, const target_key &b, u64 b_base, u64 b_end) {
+        if (a_base >= b_end || b_base >= a_end) return false;
+        const target_record &first = targets[a], &second = targets[b];
+        const u64 pitch = first.state.pitch;
+        if (first.state.type != 1 || second.state.type != 1 || !pitch || second.state.pitch != pitch) return true;
+        const u64 a_row = static_cast<u64>(first.width) * NVxx::surface_bytes(first.state.format),
+                  b_row = static_cast<u64>(second.width) * NVxx::surface_bytes(second.state.format);
+        if (!a_row || !b_row || a_row > pitch || b_row > pitch) return true;
+        // Each one's bytes of a row, from its start's place in the row, wrapping past the row's end.
+        const u64 a_column = a_base % pitch, b_column = b_base % pitch;
+        return (b_column + pitch - a_column) % pitch < a_row || (a_column + pitch - b_column) % pitch < b_row;
+    };
     for (size_t i = 0; i < overlay_pool.size(); ++i)
         for (size_t j = i + 1; stored[i] && j < overlay_pool.size(); ++j)
-            if (stored[j] && overlay_pool[j].source.base < overlay_pool[i].end &&
-                overlay_pool[i].source.base < overlay_pool[j].end)
+            if (stored[j] && share_pixels(overlay_pool[i].key, overlay_pool[i].source.base, overlay_pool[i].end,
+                                          overlay_pool[j].key, overlay_pool[j].source.base, overlay_pool[j].end))
                 overlay_dead.insert(overlay_pool[i].key);
     for (const auto &[key, record] : targets) {
         if (record.pending || !record.stored || !record.stored_length) continue;
         for (size_t j = 0; j < overlay_pool.size(); ++j)
-            if (stored[j] && overlay_pool[j].source.base < record.stored_base + record.stored_length &&
-                record.stored_base < overlay_pool[j].end) {
+            if (stored[j] && share_pixels(key, record.stored_base, record.stored_base + record.stored_length,
+                                          overlay_pool[j].key, overlay_pool[j].source.base, overlay_pool[j].end)) {
                 overlay_dead.insert(key);
                 break;
             }
