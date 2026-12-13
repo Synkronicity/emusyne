@@ -142,6 +142,9 @@ private:
     std::condition_variable display_published;
     std::array<display_record, NVxx_renderer::display_slots> displays{};
     i32 newest_display{-1};
+    // The CRTC shows no picture (VGA Screen Off, a mode not yet set): the window shows black, not the last frame,
+    // until a frame with a picture is published.
+    bool display_blank{};
     u64 sealed_frames{};
     bool shown_late{};
     bool displaying{};

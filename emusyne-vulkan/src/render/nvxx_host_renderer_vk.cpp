@@ -1404,8 +1404,12 @@ bool NVxx_host_renderer::seal_frame(NVxx::core &gpu, const NVxx::scanout_geometr
     frame->sequence = sealed_frames + 1;
     frame->geometry = scanned;
     const u32 bytes = scanned.bpp / 8;
-    if (!scanned.width || !scanned.height || (bytes != 2 && bytes != 4) || scanned.pitch < scanned.width * bytes)
+    if (!scanned.width || !scanned.height || (bytes != 2 && bytes != 4) || scanned.pitch < scanned.width * bytes) {
+        // No picture: black (NASCAR Heat 2002 turns the screen off while it loads, over the last program's frame).
+        std::lock_guard guard(display_lock);
+        display_blank = true;
         return true;
+    }
     const u8 *const memory = gpu.port.memory(gpu.port.context);
     // The CRTC scans out 16- and 32-bit colors: memory a B8 or G8B8 target drew into shows as those.
     const target_key *shown = nullptr;
@@ -1574,6 +1578,7 @@ void NVxx_host_renderer::publish_display(u32 slot, u64 sequence, const NVxx_rend
         d.image = image;
         d.published = std::chrono::steady_clock::now();
         if (newest_display < 0 || sequence > displays[newest_display].sequence) newest_display = static_cast<i32>(slot);
+        display_blank = false;
     }
     display_published.notify_all();
 }
@@ -1585,7 +1590,7 @@ void NVxx_host_renderer::abandon_display(u32 slot) {
 
 bool NVxx_host_renderer::acquire_display(shown_display &shown) {
     std::lock_guard guard(display_lock);
-    if (newest_display < 0) return false;
+    if (newest_display < 0 || display_blank) return false; // the window shows the machine's own (black) picture
     display_record &d = displays[newest_display];
     ++d.held;
     shown = {static_cast<u32>(newest_display), d.sequence, d.image.generation, d.image.texture, d.image.memory_fd, d.image.memory_size,
@@ -1608,7 +1613,7 @@ void NVxx_host_renderer::release_display(u32 slot) {
 
 bool NVxx_host_renderer::take_display(u32 *out, u32 out_stride, u32 width, u32 height, u64 sequence) {
     std::lock_guard guard(display_lock);
-    if (newest_display < 0 || !out || displays[newest_display].sequence < sequence) return false;
+    if (newest_display < 0 || display_blank || !out || displays[newest_display].sequence < sequence) return false;
     const auto &image = displays[newest_display].image;
     if (!image.pixels) return false;
     const u32 *const pixels = show_right_eye && image.right_pixels ? image.right_pixels : image.pixels;
