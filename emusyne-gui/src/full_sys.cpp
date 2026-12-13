@@ -426,7 +426,8 @@ static u32 mfs_add_folder(multi_file_set *ROMs, const char *path)
     return ROMs->files.size() > 0;
 }
 
-static u32 mfs_add_path(multi_file_set *ROMs, const char *path, bool is_folder, jsm::systems which)
+static u32 mfs_add_path(multi_file_set *ROMs, const char *path, bool is_folder, jsm::systems which,
+                        std::string *refusal = nullptr)
 {
     namespace fs = std::filesystem;
 
@@ -455,8 +456,18 @@ static u32 mfs_add_path(multi_file_set *ROMs, const char *path, bool is_folder, 
         return mfs_add_gdi_path(ROMs, path);
     if (str_ends_with_ci(path, ".cue"))
         return mfs_add_cue_path(ROMs, path);
-    if (str_ends_with_ci(path, ".chd"))
-        return mfs_add_chd_path(ROMs, path);
+    // A .chd is a CD's or a DVD's by its metadata; the Xbox's drive reads DVDs, the other systems' drives CDs.
+    if (str_ends_with_ci(path, ".chd")) {
+        const bool xbox = which == jsm::systems::XBOX;
+        std::string why = xbox ? xiso_refusal(path)
+                               : chd_contents(path) == chd_holds::dvd ? "it is a DVD's CHD, not a CD's" : "";
+        if (!why.empty()) {
+            std::fprintf(stderr, "[disc] %s: %s\n", path, why.c_str());
+            if (refusal) *refusal = std::move(why);
+            return 0;
+        }
+        return xbox ? mfs_add_xiso_path(ROMs, path) : mfs_add_chd_path(ROMs, path);
+    }
     if (str_ends_with_ci(path, ".ccd"))
         return mfs_add_ccd_path(ROMs, path);
     // An Xbox game disc shares .iso with every other disc: its XDVDFS descriptor tells them apart.
@@ -1934,7 +1945,8 @@ u32 full_system::setup_system_from_path(
     ROMs.prefer_mmap = mode && catalog.find_core_option(*mode, {"chd_mode"}) &&
                        ROMs.chd_mode != CHD_TO_RAM;
 
-    if (!is_folder && str_ends_with_ci(path, ".chd")) {
+    if (!is_folder && str_ends_with_ci(path, ".chd") && which != jsm::systems::XBOX &&
+        chd_contents(path) != chd_holds::dvd) {
         chd_load = std::make_unique<chd_load_job>();
         if (chd_load_begin(&ROMs, path, *chd_load, &disc_async)) {
             chd_load_settings = settings;
@@ -1955,8 +1967,10 @@ u32 full_system::setup_system_from_path(
         media_refusal.clear();
         worked = add_resource_backing(ROMs, path, is_folder, which, *mapped, media_refusal, note);
         if (!note.empty()) media_notes.push_back(std::string(path) + ": " + note);
-    } else
-        worked = mfs_add_path(&ROMs, path, is_folder, which);
+    } else {
+        media_refusal.clear();
+        worked = mfs_add_path(&ROMs, path, is_folder, which, &media_refusal);
+    }
     finalize_system_load(settings);
     return worked;
 }
@@ -4049,7 +4063,7 @@ static bool bind_media_interface(jsm_system &system, physical_io_device &pio, mu
 
 static bool add_resource_backing(multi_file_set &mfs, const char *path, bool is_folder, jsm::systems system,
     const resource_description &resource, std::string &refusal, std::string &note) {
-    if (!resource.map_host_file) return mfs_add_path(&mfs, path, is_folder, system);
+    if (!resource.map_host_file) return mfs_add_path(&mfs, path, is_folder, system, &refusal);
     if (is_folder) return false;
     std::filesystem::path file_path(path);
     std::error_code error;
@@ -4352,7 +4366,8 @@ bool full_system::insert_media(physical_io_device &pio, const char *path, bool i
     }
 
     multi_file_set mfs;
-    if (!mfs_add_path(&mfs, path, is_folder, sys->kind)) return false;
+    media_refusal.clear();
+    if (!mfs_add_path(&mfs, path, is_folder, sys->kind, &media_refusal)) return false;
 
     switch (pio.kind) {
         case HID_CART_PORT:

@@ -43,6 +43,23 @@ bool xiso_game_partition(const char *path, u64 &offset, u64 &length) {
     return false;
 }
 
+std::string xiso_refusal(const char *path) {
+    std::string error;
+    const std::unique_ptr<disc_image> image = open_disc_image(path, error);
+    if (!image) {
+        const bool what = !error.rfind("a ", 0) || !error.rfind("not ", 0) || !error.rfind("too ", 0);
+        return (what ? "it is " : "") + error;
+    }
+    for (const u64 partition : partition_offsets)
+        if (has_descriptor(*image, partition)) return {};
+    return "it holds no Xbox game partition (an XDVDFS volume at its start, or after a full image's video partition)";
+}
+
+bool xiso_chd(const char *path) {
+    u64 offset{}, length{};
+    return chd_contents(path) == chd_holds::dvd && xiso_game_partition(path, offset, length);
+}
+
 bool mfs_add_xiso_path(multi_file_set *ROMs, const char *path) {
     u64 offset{}, length{};
     if (!xiso_game_partition(path, offset, length)) {
@@ -60,7 +77,9 @@ bool mfs_add_xiso_path(multi_file_set *ROMs, const char *path) {
     track.stored_sector_size = static_cast<u32>(sector_bytes);
     track.data_frames = static_cast<u32>(length / sector_bytes);
     ROMs->disc_toc.push_back(track);
-    if (compressed_disc_name(path)) ROMs->add_image_reference(file.filename().string().c_str(), dir.c_str(), offset, length);
+    const std::string name = file.filename().string();
+    if (compressed_disc_name(path) || file.extension() == ".chd" || file.extension() == ".CHD")
+        ROMs->add_image_reference(name.c_str(), dir.c_str(), offset, length);
     else ROMs->add_reference(file.filename().string().c_str(), dir.c_str(), offset, length);
     if (ROMs->files.size() != 1 || !ROMs->files[0].reference_only ||
         !raw_disc_attach(ROMs, path, offset, length, "Xbox DVD")) {

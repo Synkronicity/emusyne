@@ -1225,6 +1225,7 @@ int run_frontend(const std::string &work, bool long_run) {
     late_drive();
     queued(work, long_run);
     copy_keeps_margin(work);
+    chd_discs(work);
 #if !defined(_WIN32)
     disc_in_memory(work, long_run);
 #endif

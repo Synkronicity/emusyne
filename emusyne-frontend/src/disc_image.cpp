@@ -1,11 +1,18 @@
 #include "disc_image.h"
 #include "miniz_tinfl.h"
+#include <libchdr/chd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <list>
+#include <mutex>
 #include <string_view>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -220,6 +227,285 @@ public:
     [[nodiscard]] const char *kind() const override { return name; }
 };
 
+// libchdr reads a hunk's compressed bytes on their own, a few KB at a time: on a hard drive, handles reading at once
+// would seek between them for each.
+struct chd_cursor {
+    static constexpr u64 run_bytes = 256 * 1024;
+    const raw_file *file{};
+    u64 at{};
+    std::vector<u8> run;
+    u64 run_at{};
+    bool read(void *out, u64 bytes) {
+        if (bytes >= run_bytes) return file->read(at, out, bytes);
+        if (at < run_at || at + bytes > run_at + run.size()) {
+            run.resize(static_cast<size_t>(std::min<u64>(run_bytes, file->size() - at)));
+            run_at = at;
+            if (!file->read(run_at, run.data(), run.size())) {
+                run.clear();
+                return false;
+            }
+        }
+        std::memcpy(out, run.data() + (at - run_at), static_cast<size_t>(bytes));
+        return true;
+    }
+};
+uint64_t chd_file_size(void *argp) { return static_cast<chd_cursor *>(argp)->file->size(); }
+size_t chd_file_read(void *out, size_t size, size_t count, void *argp) {
+    auto *cursor = static_cast<chd_cursor *>(argp);
+    const u64 total = cursor->file->size();
+    if (!size || cursor->at >= total) return 0;
+    const u64 items = std::min<u64>(count, (total - cursor->at) / size);
+    if (!items || !cursor->read(out, items * size)) return 0;
+    cursor->at += items * size;
+    return static_cast<size_t>(items);
+}
+int chd_file_close(void *argp) {
+    delete static_cast<chd_cursor *>(argp);
+    return 0;
+}
+int chd_file_seek(void *argp, int64_t offset, int whence) {
+    auto *cursor = static_cast<chd_cursor *>(argp);
+    const i64 from = whence == SEEK_SET ? 0 : whence == SEEK_CUR ? static_cast<i64>(cursor->at) : static_cast<i64>(cursor->file->size());
+    if (from + offset < 0) return -1;
+    cursor->at = static_cast<u64>(from + offset);
+    return 0;
+}
+const core_file_callbacks chd_callbacks{chd_file_size, chd_file_read, chd_file_close, chd_file_seek};
+
+// libchdr closes the cursor with the handle, and when the open fails.
+chd_file *open_chd_handle(const raw_file &file, chd_error &error) {
+    chd_file *chd = nullptr;
+    auto *cursor = new chd_cursor;
+    cursor->file = &file;
+    error = chd_open_core_file_callbacks(&chd_callbacks, cursor, CHD_OPEN_READ, nullptr, &chd);
+    return error == CHDERR_NONE ? chd : nullptr;
+}
+
+bool chd_has(chd_file *chd, u32 tag) {
+    char data[16];
+    u32 bytes = 0, found = 0;
+    u8 flags = 0;
+    return chd_get_metadata(chd, tag, 0, data, sizeof data, &bytes, &found, &flags) == CHDERR_NONE;
+}
+
+chd_holds chd_kind(chd_file *chd) {
+    if (chd_has(chd, DVD_METADATA_TAG)) return chd_holds::dvd;
+    for (const u32 tag : {CDROM_TRACK_METADATA2_TAG, CDROM_TRACK_METADATA_TAG, CDROM_OLD_METADATA_TAG,
+                          GDROM_TRACK_METADATA_TAG, GDROM_OLD_METADATA_TAG})
+        if (chd_has(chd, tag)) return chd_holds::cd;
+    return chd_holds::other;
+}
+
+// chd_read is not reentrant on one handle.
+class chd_image final : public disc_image {
+public:
+    raw_file file;
+    u64 total{};
+    u32 hunk_bytes{}, hunks{};
+
+    ~chd_image() override {
+        {
+            const std::lock_guard<std::mutex> hold(lock);
+            stopping = true;
+        }
+        ahead_wake.notify_all();
+        if (ahead.joinable()) ahead.join();
+        for (chd_file *chd : idle) chd_close(chd);
+    }
+    [[nodiscard]] u64 size() const override { return total; }
+    [[nodiscard]] const char *kind() const override { return "CHD"; }
+    void low_priority() const override {
+        file.low_priority();
+        background.store(true, std::memory_order_relaxed);
+    }
+
+    bool open(const char *path, std::string &error) {
+        if (!file.open(path)) { error = "cannot open it"; return false; }
+        chd_error failed{};
+        chd_file *chd = open_chd_handle(file, failed);
+        if (!chd) { error = std::string("not a CHD that opens (") + chd_error_string(failed) + ")"; return false; }
+        const chd_header &header = *chd_get_header(chd);
+        const chd_holds holds = chd_kind(chd);
+        if (holds != chd_holds::dvd) error = holds == chd_holds::cd ? "a CD's CHD (its tracks), not a DVD's"
+                                                                    : "a CHD with no DVD in it (chdman createdvd makes one)";
+        else if (header.flags & CHDFLAGS_HAS_PARENT) error = "a CHD that needs its parent CHD, which is not read";
+        else if (header.unitbytes != sector || !header.hunkbytes || header.hunkbytes % sector || !header.logicalbytes ||
+                 header.logicalbytes % sector)
+            error = "its header makes no sense for a DVD";
+        if (!error.empty()) {
+            chd_close(chd);
+            return false;
+        }
+        hunk_bytes = header.hunkbytes;
+        hunks = header.totalhunks;
+        total = header.logicalbytes;
+        if (static_cast<u64>(hunks) * hunk_bytes < total) {
+            chd_close(chd);
+            error = "its hunks hold less than its size";
+            return false;
+        }
+        idle.push_back(chd);
+        opened = 1;
+        keep = std::max<u64>(stream_bytes / hunk_bytes, 8);
+        return true;
+    }
+
+    bool read(u64 offset, void *out, u64 bytes) const override {
+        if (offset > total || bytes > total - offset) return false;
+        auto *into = static_cast<u8 *>(out);
+        // A large read the machine waits for (a load before the start) is split between threads, a run of hunks each.
+        const u32 threads = std::min<u32>(most_handles, std::max(1u, std::thread::hardware_concurrency()));
+        bool good = true;
+        if (threads > 1 && bytes >= split_least && !background.load(std::memory_order_relaxed)) {
+            const u64 share = (bytes / threads + hunk_bytes - 1) / hunk_bytes * hunk_bytes;
+            std::vector<std::thread> helpers;
+            std::atomic<bool> all{true};
+            for (u64 from = share; from < bytes; from += share) {
+                const u64 n = std::min(share, bytes - from);
+                helpers.emplace_back([&, from, n] {
+                    if (!read_run(offset + from, into + from, n)) all = false;
+                });
+            }
+            good = read_run(offset, into, std::min(share, bytes));
+            for (std::thread &helper : helpers) helper.join();
+            good = good && all.load();
+        } else good = read_run(offset, into, bytes);
+        if (good && ahead_on.load(std::memory_order_acquire)) {
+            next_read.store((offset + bytes) / hunk_bytes, std::memory_order_relaxed);
+            ahead_wake.notify_one();
+        }
+        return good;
+    }
+
+    bool read_ahead(u64 most_bytes) const override {
+        const std::lock_guard<std::mutex> hold(lock);
+        if (ahead.joinable()) return true;
+        window = std::max<u64>(most_bytes / hunk_bytes, 1);
+        keep += window;
+        ahead = std::thread([this] { run_ahead(); });
+        ahead_on.store(true, std::memory_order_release);
+        return true;
+    }
+
+private:
+    static constexpr u64 sector = 2048;
+    static constexpr u64 stream_bytes = static_cast<u64>(16) << 20;
+    static constexpr u64 split_least = static_cast<u64>(1) << 20;
+    // libchdr decodes the map into each handle: some 20 MB for a DVD in 4 KB hunks.
+    static constexpr u32 most_handles = 3;
+
+    mutable std::mutex lock;
+    mutable std::condition_variable handle_free, ahead_wake;
+    mutable std::vector<chd_file *> idle;
+    mutable u32 opened{};
+    mutable std::list<std::pair<u32, std::vector<u8>>> kept;
+    mutable std::unordered_map<u32, decltype(kept)::iterator> where;
+    mutable u64 keep{};
+    mutable u64 window{};
+    mutable std::atomic<u64> next_read{};
+    mutable std::thread ahead;
+    mutable std::atomic<bool> ahead_on{};
+    mutable bool stopping{};
+    mutable std::atomic<bool> said{};
+    mutable std::atomic<bool> background{};
+
+    bool read_run(u64 offset, u8 *into, u64 bytes) const {
+        while (bytes) {
+            const u64 hunk = offset / hunk_bytes, inside = offset % hunk_bytes;
+            const u64 take = std::min<u64>(hunk_bytes - inside, bytes);
+            if (!fetch(static_cast<u32>(hunk), inside, into, take)) return false;
+            into += take; offset += take; bytes -= take;
+        }
+        return true;
+    }
+
+    chd_file *take_handle() const {
+        std::unique_lock<std::mutex> hold(lock);
+        while (idle.empty()) {
+            if (opened < most_handles) {
+                ++opened;
+                hold.unlock();
+                chd_error failed{};
+                if (chd_file *chd = open_chd_handle(file, failed)) return chd;
+                hold.lock();
+                --opened;
+                if (!opened) return nullptr;
+            }
+            handle_free.wait(hold);
+        }
+        chd_file *chd = idle.back();
+        idle.pop_back();
+        return chd;
+    }
+    void give_handle(chd_file *chd) const {
+        {
+            const std::lock_guard<std::mutex> hold(lock);
+            idle.push_back(chd);
+        }
+        handle_free.notify_one();
+    }
+    bool decode(u32 hunk, u8 *out) const {
+        chd_file *chd = take_handle();
+        if (!chd) return false;
+        const chd_error failed = chd_read(chd, hunk, out);
+        give_handle(chd);
+        if (failed == CHDERR_NONE) return true;
+        if (!said.exchange(true))
+            std::fprintf(stderr, "[disc] CHD: hunk %u does not decompress (%s)\n", hunk, chd_error_string(failed));
+        return false;
+    }
+    bool copy_kept(u32 hunk, u64 inside, u8 *out, u64 bytes) const {
+        const auto found = where.find(hunk);
+        if (found == where.end()) return false;
+        kept.splice(kept.begin(), kept, found->second);
+        std::memcpy(out, found->second->second.data() + inside, static_cast<size_t>(bytes));
+        return true;
+    }
+    void keep_hunk(u32 hunk, std::vector<u8> &&bytes) const {
+        if (where.count(hunk)) return;
+        if (kept.size() >= keep) {
+            where.erase(kept.back().first);
+            kept.pop_back();
+        }
+        kept.emplace_front(hunk, std::move(bytes));
+        where[hunk] = kept.begin();
+    }
+    bool fetch(u32 hunk, u64 inside, u8 *out, u64 bytes) const {
+        {
+            const std::lock_guard<std::mutex> hold(lock);
+            if (copy_kept(hunk, inside, out, bytes)) return true;
+        }
+        if (bytes == hunk_bytes) return decode(hunk, out);
+        std::vector<u8> plain(hunk_bytes);
+        if (!decode(hunk, plain.data())) return false;
+        std::memcpy(out, plain.data() + inside, static_cast<size_t>(bytes));
+        const std::lock_guard<std::mutex> hold(lock);
+        keep_hunk(hunk, std::move(plain));
+        return true;
+    }
+    void run_ahead() const {
+        u64 from = ~0ull, next = 0;
+        std::vector<u8> plain;
+        std::unique_lock<std::mutex> hold(lock);
+        while (!stopping) {
+            const u64 asked = next_read.load(std::memory_order_relaxed);
+            if (asked != from && (asked < from || asked >= next)) next = asked;
+            from = asked;
+            if (next >= hunks || next >= from + window) {
+                ahead_wake.wait_for(hold, std::chrono::milliseconds(50));
+                continue;
+            }
+            const u32 hunk = static_cast<u32>(next++);
+            if (where.count(hunk)) continue;
+            hold.unlock();
+            plain.resize(hunk_bytes);
+            const bool good = decode(hunk, plain.data());
+            hold.lock();
+            if (good) keep_hunk(hunk, std::move(plain));
+        }
+    }
+};
+
 bool ends_with_ci(std::string_view text, std::string_view tail) {
     if (tail.size() > text.size()) return false;
     for (size_t i = 0; i < tail.size(); ++i) {
@@ -287,7 +573,46 @@ bool compressed_disc_name(const char *path) {
     return ends_with_ci(path, ".cci") || ends_with_ci(path, ".cso") || ends_with_ci(path, ".zso");
 }
 
+// A version 5 header names its first metadata entry at 30h; each entry is its tag, its flags and length, and the next
+// one's place, all big-endian. libchdr's open decodes the whole map first. DVD metadata came with version 5.
+chd_holds chd_contents(const char *path) {
+    raw_file file;
+    if (!file.open(path)) return chd_holds::unreadable;
+    const auto be32 = [](const u8 *p) { return static_cast<u32>(p[0]) << 24 | static_cast<u32>(p[1]) << 16 | static_cast<u32>(p[2]) << 8 | p[3]; };
+    const auto be64 = [&](const u8 *p) { return static_cast<u64>(be32(p)) << 32 | be32(p + 4); };
+    u8 header[0x38]{};
+    if (file.size() < sizeof header || !file.read(0, header, sizeof header) || std::memcmp(header, "MComprHD", 8))
+        return chd_holds::unreadable;
+    if (be32(header + 12) != 5) {
+        chd_error failed{};
+        chd_file *chd = open_chd_handle(file, failed);
+        if (!chd) return chd_holds::unreadable;
+        const chd_holds holds = chd_kind(chd);
+        chd_close(chd);
+        return holds;
+    }
+    chd_holds holds = chd_holds::other;
+    u64 at = be64(header + 0x30);
+    for (u32 n = 0; at && n < 4096; ++n) {
+        u8 entry[16];
+        if (at > file.size() || file.size() - at < sizeof entry || !file.read(at, entry, sizeof entry)) break;
+        switch (be32(entry)) {
+        case DVD_METADATA_TAG: return chd_holds::dvd;
+        case CDROM_TRACK_METADATA2_TAG: case CDROM_TRACK_METADATA_TAG: case CDROM_OLD_METADATA_TAG:
+        case GDROM_TRACK_METADATA_TAG: case GDROM_OLD_METADATA_TAG: holds = chd_holds::cd; break;
+        default: break;
+        }
+        at = be64(entry + 8);
+    }
+    return holds;
+}
+
 std::unique_ptr<disc_image> open_disc_image(const char *path, std::string &error) {
+    if (ends_with_ci(path, ".chd")) {
+        auto image = std::make_unique<chd_image>();
+        if (!image->open(path, error)) return nullptr;
+        return image;
+    }
     if (!compressed_disc_name(path)) {
         auto image = std::make_unique<plain_image>();
         if (!image->file.open(path)) { error = "cannot open it"; return nullptr; }
