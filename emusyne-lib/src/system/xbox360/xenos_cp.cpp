@@ -326,7 +326,10 @@ bool core::ram_write(u32 address, u32 value, char *why, size_t why_size, bool no
             }
     // A write the CPU can see comes after the resolves before it, as the GPU's fences do: in real
     // time handed to the renderer to make once they are done, else made once they are.
-    if (address != rb_rptr_addr && jobs_unsettled && !now) {
+    // XBOX360_RPTR_LATE=1 (a bisecting aid): the read pointer's writeback too, as fences are (else at
+    // once: the CP's progress, not the GPU's work).
+    static const bool rptr_late = test_env("XBOX360_RPTR_LATE") != nullptr;
+    if ((address != rb_rptr_addr || rptr_late) && jobs_unsettled && !now) {
         if (async_resolves.load(std::memory_order_relaxed) && renderer.write_later) {
             if (draw_trace && tracing.load(std::memory_order_relaxed))
                 std::fprintf(stderr, "[xenos cp] memory write %08x = %08x (after the renderer)\n", address, value);
