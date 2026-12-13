@@ -606,6 +606,17 @@ int core::worker_loop(unsigned index) {
             if (ram_in_layer) PPC::host_mmu::bind_thread(index);
             bound = true;
         }
+        // Three cores: workers past the cores' only compile (the loop above, until the next start).
+        if (free_running.load(std::memory_order_acquire) && core_mode && index >= CORES) continue;
+        if (free_running.load(std::memory_order_acquire) && core_mode) {
+            free_inside.fetch_add(1, std::memory_order_acq_rel);
+            core_loop(index, 0);
+            if (free_inside.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                if (el1) g_cpu_workers.wake(g_cpu_workers.host, 0);
+                else free_inside.notify_all();
+            }
+            continue;
+        }
         if (free_running.load(std::memory_order_acquire)) {
             // Free running: this worker's own thread, chunk after chunk, asleep while it has
             // nothing to run, until free_stop.
@@ -1021,6 +1032,27 @@ bool core::free_turn(PPC::core &c) {
     free_where[c.regs.pir].store(1, std::memory_order_relaxed);
     if (dec_local) c.check_live_dec();
     const u32 t = c.regs.pir;
+    // Three cores: a thread parked (park) is passed by until an event or its limit, unless its
+    // decrementer or an interrupt is pending for it.
+    if (park_until[t]) {
+        const u64 now = host_clock.counter();
+        const bool event = park_events.load(std::memory_order_seq_cst) != park_seen[t];
+        const bool pending = std::atomic_ref<bool>(c.dec_pending).load(std::memory_order_acquire) ||
+                             ((c.regs.msr & PPC::MSR_EE) && iic.version[t].load(std::memory_order_acquire) != iic_seen[t]);
+        if (!event && !pending && now < park_until[t]) {
+            if (PPC::jit::cycle_tally && !tally_idle_since[t]) {
+                std::atomic_ref<u64>(tally_idle_since[t]).store(now, std::memory_order_release);
+                if (smt_running[t]) smt_mark(t, false, now);
+            }
+            return false;
+        }
+        this->parked.fetch_and(~(1u << t), std::memory_order_seq_cst);
+        ++park_sleeps[t];
+        park_ticks[t] += now - park_began[t];
+        if (!event && !pending) ++park_timeouts[t];
+        park_until[t] = 0;
+        park_seen[t] = park_events.load(std::memory_order_seq_cst);
+    }
     // Rule 5, a thread's own interrupts its own: nothing new at the controller for it since it
     // found nothing deliverable there (or EE clear), no decrementer pending, and away from the idle
     // loop: the turn needs no machine lock. A change it misses here rings its bell and comes at the
@@ -1063,7 +1095,8 @@ bool core::free_turn(PPC::core &c) {
     if (dec_local && arm_running) {
         // A timer that has fired is armed again where its deadline still stands (it came a little
         // before the decrementer or the timeline counted it): chunks end only at timers and kicks.
-        arm_dec(c, timer_at[t] && host_clock.counter() >= timer_at[t]);
+        const u64 armed_at = core_mode ? core_timer_at[t / 2] : timer_at[t];
+        arm_dec(c, armed_at && host_clock.counter() >= armed_at);
     }
     if (jitter_permille) jitter(t);
     const u64 run_from = host_clock.counter();
@@ -1188,6 +1221,10 @@ u64 core::dec_counter(PPC::core &c) {
 // The calling thread's own vCPU timer, for its decrementer (free running at EL1): its handler
 // arms the event pages, so native code leaves at its next block entry and the chunk loop takes it.
 void core::arm_dec(PPC::core &c, bool fired) {
+    if (core_mode) {
+        core_arm(c.regs.pir / 2, fired);
+        return;
+    }
     // Thread 0's one timer is for its decrementer or the timeline's next event, whichever comes
     // first: a decrementer written mid-chunk (mtdec, often its longest count, 43 s) must not put
     // the timeline's off, or thread 0's chunk, which only a timer or a kick ends, runs on that long.
@@ -1233,6 +1270,22 @@ void core::free_wake(u32 t) {
     b.rung.store(1, std::memory_order_seq_cst);
     const bool asleep = b.sleeping.load(std::memory_order_seq_cst);
     if (t < THREADS) late_wake[t].store(host_clock.counter() << 1 | (asleep ? 1 : 0), std::memory_order_relaxed);
+    if (core_mode && t < THREADS) {
+        const u32 w = worker_of(t);
+        if (asleep) {
+            g_cpu_workers.wake(g_cpu_workers.host, w);
+            return;
+        }
+        // Its core's host thread is the caller's: the other thread's chain (if it is in one) leaves
+        // soon, for this one's turn. Another host thread's: kicked, whichever of the two it runs.
+        if (tls_core == static_cast<int>(w)) {
+            if (tls_cpu && tls_cpu != &threads[t]) ci.leave_soon();
+        } else if (g_cpu_workers.kick && !kicks_off) {
+            g_cpu_workers.kick(g_cpu_workers.host, w);
+            ++free_kicks;
+        }
+        return;
+    }
     if (!asleep) {
         // Running: stopped at its next native block entry (its kick handler arms its event pages),
         // unless the caller is that thread (it looks between its chunks). Without kicks it takes
@@ -1343,9 +1396,10 @@ void core::free_stop() {
             cpu().stop("%s", why);
         }
     }
-    if (g_cpu_workers.start && timer_at[0]) {
+    if (g_cpu_workers.start && (timer_at[0] || core_timer_at[0])) {
         host_clock.disarm();
         timer_at[0] = 0;
+        core_timer_at[0] = 0;
     }
     if (dec_local) {
         g_jit_guards.timer_events = false;
@@ -1762,6 +1816,22 @@ void core::run_free(u64 budget) {
                 if (g_host_debug.set_watch_vcpus) g_host_debug.set_watch_vcpus(0);
             }
         }
+        {
+            // XBOX360_HOST_CORES=3: a Xenon core's two threads on one host thread (core_loop).
+            const char *cores = test_env("XBOX360_HOST_CORES");
+            core_mode = false;
+            if (cores && std::strtoul(cores, nullptr, 10) == 3) {
+                if (dec_local && arm_running && device_timeline && g_cpu_workers.start) core_mode = true;
+                else
+                    std::fprintf(stderr, "[xbox360] XBOX360_HOST_CORES=3 needs each vCPU's own timer (EL1, XBOX360_LOCAL_DEC and "
+                                         "XBOX360_DEC_ARM_RUNNING on) and the device thread's timeline: six host threads as before\n");
+            }
+            const char *slice = test_env("XBOX360_CORE_SLICE_US");
+            core_slice_ticks = host_clock.counter_hz * (slice ? std::strtoull(slice, nullptr, 10) : 100) / 1'000'000;
+            core_timer_at = core_slice_end = {};
+            core_runnable = {};
+            park_until = park_began = {};
+        }
         for (u32 t = 0; t < THREADS; ++t) free_cycles_from[t] = threads[t].cycles;
         free_counter_from = host_clock.counter();
         free_running.store(true, std::memory_order_release);
@@ -1770,8 +1840,9 @@ void core::run_free(u64 budget) {
         if (g_cpu_workers.start)
             for (unsigned k = 1; k < (device_thread ? HOST_THREADS : THREADS); ++k) g_cpu_workers.wake(g_cpu_workers.host, k);
         else pool.kick.notify_all();
-        std::fprintf(stderr, "[xbox360] free running from %llu machine cycles: six threads on host threads of their own%s\n",
+        std::fprintf(stderr, "[xbox360] free running from %llu machine cycles: six threads on %s%s\n",
                      static_cast<unsigned long long>(machine_cycles),
+                     core_mode ? "three host threads, a core's two on each (XBOX360_HOST_CORES=3)" : "host threads of their own",
                      device_timeline ? ", the timeline and the GPU on a device thread" : device_thread ? ", the GPU on a device thread" : "");
     }
     PPC::core &c0 = threads[0];
@@ -1784,7 +1855,11 @@ void core::run_free(u64 budget) {
         // until then this host thread runs thread 0, asleep while it has nothing to run.
         free_end.store(end, std::memory_order_release);
         free_wake(DEVICE);
-        while (std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire) < end && !stopped_thread()) {
+        if (core_mode) {
+            core_loop(0, end);
+            tls_cpu = &c0;
+        }
+        while (!core_mode && std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire) < end && !stopped_thread()) {
             free_steps.fetch_add(1, std::memory_order_relaxed);
             if (free_turn(c0)) continue;
             const u64 now = host_clock.counter();
@@ -3033,9 +3108,85 @@ struct loaded_bytes final : sha_bytes {
 // translation (its keyed and real-mode views), in place; the state copied out and back (it may lie
 // across two pages). Where any of it is not RAM, or the bytes overlap the state, the displaced mflr
 // r12 runs and the guest's own code goes on.
+void core::core_loop(u32 w, u64 end) {
+    const u32 a = 2 * w, b = a + 1;
+    tls_core = static_cast<int>(w);
+    while (free_running.load(std::memory_order_acquire) && !pool.quit) {
+        if (end && (std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire) >= end || stopped_thread())) break;
+        if (end) free_steps.fetch_add(1, std::memory_order_relaxed);
+        bool ran = false;
+        for (const u32 t : {a, b}) {
+            // The other thread runnable at its last turn: this one's chunk ends at the slice.
+            core_slice_end[w] = core_runnable[t ^ 1] ? host_clock.counter() + core_slice_ticks : 0;
+            tls_cpu = &threads[t];
+            core_runnable[t] = free_turn(threads[t]);
+            ran = ran || core_runnable[t];
+        }
+        core_slice_end[w] = 0;
+        if (ran) continue;
+        free_where[a].store(6, std::memory_order_relaxed);
+        if ((!helper_thread && work_one()) || ci.work_one()) continue;
+        free_where[a].store(3, std::memory_order_relaxed);
+        const u64 now = host_clock.counter();
+        core_wait(w, idle_poll_ticks && (free_parked[a] || free_parked[b]) ? now + idle_poll_ticks : 0);
+        if (end) {
+            ++rt_waits;
+            rt_wait_ticks += host_clock.counter() - now;
+        }
+    }
+    tls_cpu = nullptr;
+    tls_core = -1;
+    // Workers' timers disarmed as they leave; the machine's thread keeps its own armed across frames.
+    if (!end && core_timer_at[w]) {
+        host_clock.disarm();
+        core_timer_at[w] = 0;
+    }
+}
+
+void core::core_wait(u32 w, u64 until) {
+    const u32 a = 2 * w, b = a + 1;
+    free_bell &ba = free_bells[a], &bb = free_bells[b];
+    // A ring of either since they were last looked at: they look again first.
+    const bool rung_a = ba.rung.exchange(0, std::memory_order_acq_rel), rung_b = bb.rung.exchange(0, std::memory_order_acq_rel);
+    if (rung_a || rung_b) return;
+    for (const u32 t : {a, b}) {
+        if (const u64 d = dec_counter(threads[t]); d != ~0ull && (!until || d < until)) until = d;
+        if (park_until[t] && (!until || park_until[t] < until)) until = park_until[t];
+    }
+    const auto done = [&] {
+        return ba.rung.load(std::memory_order_seq_cst) || bb.rung.load(std::memory_order_seq_cst) || !free_running.load(std::memory_order_acquire) ||
+               pool.quit || (until && host_clock.counter() >= until) || ci.work_waiting() ||
+               (!helper_thread && work.waiting.load(std::memory_order_acquire));
+    };
+    if (until && until != core_timer_at[w]) {
+        host_clock.arm(until);
+        core_timer_at[w] = until;
+    }
+    ba.sleeping.store(1, std::memory_order_seq_cst);
+    bb.sleeping.store(1, std::memory_order_seq_cst);
+    late_slept[a].store(host_clock.counter(), std::memory_order_relaxed);
+    late_slept[b].store(host_clock.counter(), std::memory_order_relaxed);
+    while (!done()) g_cpu_workers.sleep(g_cpu_workers.host);
+    ba.sleeping.store(0, std::memory_order_relaxed);
+    bb.sleeping.store(0, std::memory_order_relaxed);
+}
+
+void core::core_arm(u32 w, bool fired) {
+    const u32 a = 2 * w, b = a + 1;
+    u64 at = std::min(dec_counter(threads[a]), dec_counter(threads[b]));
+    if (core_slice_end[w]) at = std::min(at, core_slice_end[w]);
+    for (const u32 t : {a, b})
+        if (park_until[t]) at = std::min(at, park_until[t]);
+    if (at == ~0ull || (at == core_timer_at[w] && !fired)) return;
+    host_clock.arm(at);
+    core_timer_at[w] = at;
+}
+
 void core::note_event() {
     park_events.fetch_add(1, std::memory_order_seq_cst);
-    for (u32 m = parked.load(std::memory_order_seq_cst); m; m &= m - 1) free_wake(static_cast<u32>(std::countr_zero(m)));
+    // Each parked thread rung once: the first event ends its park.
+    if (parked.load(std::memory_order_seq_cst))
+        for (u32 m = parked.exchange(0, std::memory_order_seq_cst); m; m &= m - 1) free_wake(static_cast<u32>(std::countr_zero(m)));
 }
 
 u64 core::slept(u32 t, u64 ticks) {
@@ -3052,6 +3203,16 @@ u64 core::park(u32 t) {
         return 0;
     }
     const u64 from = host_clock.counter();
+    if (core_mode) {
+        // Three cores: the chain leaves at its next block entry and the thread's turns pass it by
+        // (free_turn) until an event or the limit, its core's host thread running the other thread
+        // meanwhile; the time is credited as idle (the cycle tally), not here.
+        park_began[t] = from;
+        park_until[t] = from + park_most;
+        parked.fetch_or(1u << t, std::memory_order_seq_cst);
+        ci.leave_soon();
+        return 0;
+    }
     if (PPC::jit::cycle_tally) smt_mark(t, false, from);
     parked.fetch_or(1u << t, std::memory_order_seq_cst);
     if (park_events.load(std::memory_order_seq_cst) == seen) free_wait(t, from + park_most);
@@ -3098,7 +3259,7 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
         // KeDelayExecutionThread(mode, alertable, interval at r5): a zero interval (Sleep(0)) this thread
         // made within a millisecond of its last waits first, an interrupt (its bell) ending the wait.
         u64 yield_credit = 0;
-        if (yield_ticks && free_running.load(std::memory_order_relaxed) && &cpu() == &c && c.regs.pir < THREADS) {
+        if (yield_ticks && !core_mode && free_running.load(std::memory_order_relaxed) && &cpu() == &c && c.regs.pir < THREADS) {
             const translation t = translate(c.regs.gpr[5], access::read);
             if (t.what == translation::kind::ram && !(t.physical & 7) && t.physical + 8 <= RAM_SIZE) {
                 u64 interval;

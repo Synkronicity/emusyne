@@ -195,6 +195,32 @@ struct core final : jsm_system {
     // where its deadline differs, and leaves it armed when woken before it (a later expiry while the
     // thread runs only wakes it); disarmed when free running stops.
     std::array<u64, HOST_THREADS> timer_at{};
+    // XBOX360_HOST_CORES=3: the six guest threads on three host threads, a Xenon core's two on each (the
+    // machine's thread: 0 and 1; worker 1: 2 and 3; worker 2: 4 and 5; workers 3-5 only compile), in
+    // place of a host thread each (6, the default). A core's host thread gives each of its threads a
+    // turn in turn; the one runnable alone runs until something ends its chunk (a kick, its timer, a
+    // park), both runnable each chunk ends at the slice (XBOX360_CORE_SLICE_US); a park, the kernel's
+    // idle or a stop hands the core to the other at once; neither runnable, it sleeps until either's
+    // bell, decrementer or park's end. One vCPU timer for the core: the earliest of its threads'
+    // decrementers, a slice's end and a park's limit (core_arm). Real time at EL1, with the device
+    // thread's timeline; else six as before.
+    bool core_mode{};
+    static constexpr u32 CORES = THREADS / 2;
+    u64 core_slice_ticks{};
+    std::array<u64, CORES> core_timer_at{}, core_slice_end{};
+    // Whether each thread ran at its last turn (its sibling's chunks end at the slice while it does).
+    std::array<bool, THREADS> core_runnable{};
+    // The host thread a guest thread's bell wakes and kicks.
+    u32 worker_of(u32 t) const { return core_mode && t < THREADS ? t / 2 : t; }
+    // The calling host thread's core (-1: none), while it runs a core's loop.
+    static inline thread_local int tls_core = -1;
+    // Core w's threads until free running stops or, on the machine's thread (w 0), the frame's end.
+    void core_loop(u32 w, u64 end);
+    // Core w's host thread asleep until either thread's bell, decrementer or park's limit, or until.
+    void core_wait(u32 w, u64 until);
+    // Core w's timer: its threads' decrementers, the slice's end, the parks' limits; the calling
+    // host thread must be core w's.
+    void core_arm(u32 w, bool fired);
     // Rule 5, a thread's own interrupts its own: the interrupt controller's version for the thread
     // when it last looked under the machine's lock, and whether nothing was deliverable to it then.
     // Written only by that thread; while its version stands, it looks again without the lock.
@@ -270,6 +296,10 @@ struct core final : jsm_system {
     std::atomic<u64> park_events{0};
     std::atomic<u32> parked{0};
     std::array<u64, THREADS> park_seen{}, park_sleeps{}, park_quick{}, park_timeouts{}, park_ticks{};
+    // Three cores (core_mode): a park leaves the chain and the thread's turns pass it by until an
+    // event or this host counter (0: not parked), from park_began, its core's host thread running the
+    // other thread meanwhile.
+    std::array<u64, THREADS> park_until{}, park_began{};
     // Host ticks a thread slept inside its current run (parks, yield sleeps): not counted as running
     // (perf_run_ticks), and credited as cycles at the wall clock's rate, as a turn's idle park is.
     std::array<u64, THREADS> slept_in_run{};
