@@ -405,6 +405,32 @@ VkSampleCountFlagBits samples_of(u32 msaa) {
     return msaa == 2 ? VK_SAMPLE_COUNT_4_BIT : msaa == 1 ? VK_SAMPLE_COUNT_2_BIT : VK_SAMPLE_COUNT_1_BIT;
 }
 
+// Xenos's 2x sample positions, where the host can place them (vk_context sample_locations_2x): sample
+// 0 left and below the pixel's centre, 1 right and above (0.25, 0.75) and (0.75, 0.25); the host's
+// standard 2x pattern is the other diagonal, (0.75, 0.75) and (0.25, 0.25). Found from Mirror's Edge
+// (2026-12-13): its depth pre-pass, 2x, is drawn shifted (-0.25, +0.25) (viewport offset 639.75,
+// 360.25) so that sample 0 sits on the pixel's centre, and its resolve of sample 0, written back into
+// a 1x target less 1e-6, is what its 1x passes test GEQUAL against. With the host's sample 0 there the
+// depth came half a pixel off: its first-person arm, near and steep, failed the test at 83% of its
+// pixels and was drawn see-through mid-motion. Sample 1's place inferred (the other corner).
+struct xenos_2x_sample_positions {
+    VkSampleLocationEXT locations[2]{{0.25f, 0.75f}, {0.75f, 0.25f}};
+    VkPipelineSampleLocationsStateCreateInfoEXT state{VK_STRUCTURE_TYPE_PIPELINE_SAMPLE_LOCATIONS_STATE_CREATE_INFO_EXT};
+    // Chained into `multisample` for a 2x pipeline on a host that can (no-op otherwise). The struct
+    // must outlive the pipeline's creation.
+    void apply(const vk_context *vk, VkPipelineMultisampleStateCreateInfo &multisample) {
+        if (!vk->sample_locations_2x || multisample.rasterizationSamples != VK_SAMPLE_COUNT_2_BIT) return;
+        state.sampleLocationsEnable = VK_TRUE;
+        state.sampleLocationsInfo = {VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT};
+        state.sampleLocationsInfo.sampleLocationsPerPixel = VK_SAMPLE_COUNT_2_BIT;
+        state.sampleLocationsInfo.sampleLocationGridSize = {1, 1};
+        state.sampleLocationsInfo.sampleLocationsCount = 2;
+        state.sampleLocationsInfo.pSampleLocations = locations;
+        state.pNext = multisample.pNext;
+        multisample.pNext = &state;
+    }
+};
+
 void depth_barrier(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImageLayout to, VkAccessFlags src_access,
                    VkAccessFlags dst_access, VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage) {
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -524,6 +550,11 @@ bool xenos_renderer::make_image(u32 width, u32 height, VkFormat format, VkSample
     ii.tiling = VK_IMAGE_TILING_OPTIMAL;
     ii.usage = usage;
     ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    // A 2x depth target drawn with Xenos's sample positions (xenos_2x_sample_positions). (Its layout
+    // changes do not pass the positions along, as the extension asks for depth that keeps its
+    // contents through them; MoltenVK keeps no compressed depth that would need them.)
+    if (vk->sample_locations_2x && samples == VK_SAMPLE_COUNT_2_BIT && (usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+        ii.flags |= VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT;
     VmaAllocationCreateInfo aci{};
     aci.usage = VMA_MEMORY_USAGE_AUTO;
     if (vmaCreateImage(vk->allocator, &ii, &aci, &out.handle, &out.allocation, nullptr) != VK_SUCCESS) return false;
@@ -1416,6 +1447,8 @@ VkPipeline xenos_renderer::copy_pipeline(bool depth, u32 msaa, VkFormat format, 
     multisample.rasterizationSamples = samples_of(msaa);
     multisample.sampleShadingEnable = ms ? VK_TRUE : VK_FALSE;
     multisample.minSampleShading = 1.0f;
+    xenos_2x_sample_positions positions;
+    positions.apply(vk, multisample);
     // Depth and stencil written as they come (the stencil exported), whatever is there.
     VkPipelineDepthStencilStateCreateInfo depth_stencil{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     if (depth) {
@@ -2236,6 +2269,8 @@ VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkS
     VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     multisample.rasterizationSamples = samples_of(r.msaa);
     multisample.alphaToCoverageEnable = (r.mode & 8) != 0;
+    xenos_2x_sample_positions positions;
+    positions.apply(vk, multisample);
     // RB_DEPTHCONTROL: stencil 0, z 1, z write 2, z function 4-6, stencil function 8-10, its fail,
     // pass and depth-fail operations 11-13, 14-16, 17-19 (Xenos's numbering is Vulkan's for both).
     VkPipelineDepthStencilStateCreateInfo depth_stencil{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
@@ -2246,6 +2281,19 @@ VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkS
     if (untested_empty && !(depth & 4) && !(mask & 0xffff)) depth_stencil.depthTestEnable = VK_FALSE;
     depth_stencil.depthWriteEnable = (depth & 2) && (depth & 4);
     depth_stencil.depthCompareOp = static_cast<VkCompareOp>((depth >> 4) & 7);
+    // XBOX360_DEBUG_ZFUNC=control:function (a bisecting aid, hex control): draws whose RB_DEPTHCONTROL is
+    // exactly `control` given z function `function` (0-7) instead.
+    static const auto zfunc_override = [] {
+        std::pair<u32, int> o{0, -1};
+        if (const char *v = std::getenv("XBOX360_DEBUG_ZFUNC")) {
+            unsigned control = 0;
+            int function = -1;
+            if (std::sscanf(v, "%x:%d", &control, &function) == 2) o = {control, function & 7};
+        }
+        return o;
+    }();
+    if (zfunc_override.second >= 0 && depth == zfunc_override.first)
+        depth_stencil.depthCompareOp = static_cast<VkCompareOp>(zfunc_override.second);
     depth_stencil.stencilTestEnable = (depth & 1) != 0;
     depth_stencil.front.compareOp = static_cast<VkCompareOp>((depth >> 8) & 7);
     depth_stencil.front.failOp = static_cast<VkStencilOp>((depth >> 11) & 7);
@@ -2608,7 +2656,7 @@ void xenos_renderer::dump_targets(VkCommandBuffer cb, in_flight &slot, u32 draw,
 }
 
 // The dumps' files: d<draw>_depth.pgm (the depth from its least to its greatest value present, the
-// range printed), d<draw>_stencil.pgm (as stored), d<draw>_colour.ppm.
+// range printed; d<draw>_depth.f32 its values), d<draw>_stencil.pgm (as stored), d<draw>_colour.ppm.
 void xenos_renderer::write_dumps(in_flight &slot) {
     const char *e = std::getenv("XBOX360_TARGET_DUMP");
     const std::string folder = e ? std::string(e, std::strcspn(e, ",")) : std::string(".");
@@ -2633,6 +2681,11 @@ void xenos_renderer::write_dumps(in_flight &slot) {
             for (size_t i = 0; i < n; ++i) zp[i] = hi > lo ? static_cast<u8>((z[i] - lo) / (hi - lo) * 255.0f + 0.5f) : 0;
             write("d" + std::to_string(d.draw) + "_depth.pgm", "P5", d.width, d.height, zp);
             write("d" + std::to_string(d.draw) + "_stencil.pgm", "P5", d.width, d.height, sp);
+            // The depth's values themselves: d<draw>_depth.f32, 32-bit floats row by row (host order).
+            if (FILE *f = std::fopen((folder + "/d" + std::to_string(d.draw) + "_depth.f32").c_str(), "wb")) {
+                std::fwrite(z, sizeof(float), n, f);
+                std::fclose(f);
+            }
             std::fprintf(stderr, "[xenos dump] draw %u depth %ux%u from %g to %g; stencil", d.draw, d.width, d.height, lo, hi);
             for (u32 v = 0, shown = 0; v < 256 && shown < 6; ++v)
                 if (counts[v]) std::fprintf(stderr, " %u:%u", v, counts[v]), ++shown;

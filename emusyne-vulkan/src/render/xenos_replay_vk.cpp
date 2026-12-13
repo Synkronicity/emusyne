@@ -151,9 +151,10 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
         if (static_cast<long>(n) >= o.show && static_cast<long>(n) <= o.show_last) {
             {
                 const auto fr = [&](u32 r) { return std::bit_cast<float>(cp->file[r]); };
-                std::fprintf(stderr, "[replay show] event %zu: VTE %08x clip %08x mode %08x depth info %08x depthcontrol %08x; viewport scale %g %g %g offset %g %g %g\n", n,
+                std::fprintf(stderr, "[replay show] event %zu: VTE %08x clip %08x mode %08x depth info %08x depthcontrol %08x vtx %08x woff %08x; viewport scale %g %g %g offset %g %g %g\n", n,
                              cp->file[X::CTX::PA_CL_VTE_CNTL], cp->file[X::CTX::PA_CL_CLIP_CNTL], cp->file[X::CTX::PA_SU_SC_MODE_CNTL],
-                             cp->file[X::CTX::RB_DEPTH_INFO], cp->file[X::CTX::RB_DEPTHCONTROL], fr(X::CTX::PA_CL_VPORT_XSCALE),
+                             cp->file[X::CTX::RB_DEPTH_INFO], cp->file[X::CTX::RB_DEPTHCONTROL], cp->file[X::CTX::PA_SU_VTX_CNTL],
+                             cp->file[X::CTX::PA_SC_WINDOW_OFFSET], fr(X::CTX::PA_CL_VPORT_XSCALE),
                              fr(X::CTX::PA_CL_VPORT_XSCALE + 2), fr(X::CTX::PA_CL_VPORT_XSCALE + 4), fr(X::CTX::PA_CL_VPORT_XSCALE + 1),
                              fr(X::CTX::PA_CL_VPORT_XSCALE + 3), fr(X::CTX::PA_CL_VPORT_XSCALE + 5));
             }

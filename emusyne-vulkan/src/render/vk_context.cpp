@@ -2,6 +2,7 @@
 #ifndef VK_ENABLE_BETA_EXTENSIONS
 #define VK_ENABLE_BETA_EXTENSIONS
 #endif
+#include <cmath>
 #include <type_traits>
 #include "render/vk_context.h"
 #if defined(VK_NO_PROTOTYPES) && defined(__ANDROID__)
@@ -336,6 +337,22 @@ bool vk_context::create_logical_device() {
     if (device_ext_available(phys, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)) { exts.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME); dynamic_rendering = true; }
     if (surface && device_ext_available(phys, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)) { exts.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME); display_timing = true; }
     if (device_ext_available(phys, "VK_EXT_metal_objects")) { exts.push_back("VK_EXT_metal_objects"); metal_objects = true; }
+    // Programmable sample positions: a 2x pixel's two where the guest's chip has them (0.25 and 0.75
+    // within its range, its one-pixel grid).
+    if (device_ext_available(phys, VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME)) {
+        VkPhysicalDeviceSampleLocationsPropertiesEXT sl{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        properties.pNext = &sl;
+        vkGetPhysicalDeviceProperties2(phys, &properties);
+        const float step = sl.sampleLocationSubPixelBits ? 1.0f / static_cast<float>(1u << sl.sampleLocationSubPixelBits) : 1.0f;
+        const auto exact = [&](float v) { return std::fmod(v, step) == 0.0f; };
+        if ((sl.sampleLocationSampleCounts & VK_SAMPLE_COUNT_2_BIT) && sl.maxSampleLocationGridSize.width >= 1 &&
+            sl.maxSampleLocationGridSize.height >= 1 && sl.sampleLocationCoordinateRange[0] <= 0.25f &&
+            sl.sampleLocationCoordinateRange[1] >= 0.75f && exact(0.25f) && exact(0.75f)) {
+            exts.push_back(VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME);
+            sample_locations_2x = true;
+        }
+    }
     if (device_ext_available(phys, VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME)) {
         exts.push_back(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
         stencil_export = true;
@@ -542,6 +559,7 @@ bool vk_context::create_logical_device() {
                dynamic_blend ? "yes" : "no");
         printf("vk: dynamic rendering local read = %s\n", local_read ? "yes" : "no");
         printf("vk: depth clamp = %s\n", depth_clamp ? "yes" : "no");
+        printf("vk: Xenos 2x sample positions = %s\n", sample_locations_2x ? "yes" : "no");
     }
     return true;
 }

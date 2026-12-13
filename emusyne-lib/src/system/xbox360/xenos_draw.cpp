@@ -927,6 +927,17 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
             return v;
         }();
         if (std::find(dumps.begin(), dumps.end(), extent_draw) != dumps.end()) out.dump = static_cast<u32>(extent_draw) + 1;
+        // XBOX360_DEBUG_ZFUNC_DRAWS=a-b:f (a bisecting aid): draws a to b (by the same order) that test
+        // depth given z function f (0-7) instead of their own.
+        static long zf_a = -1, zf_b = -1, zf_f = -1;
+        static const bool zf = [] {
+            const char *e = test_env("XBOX360_DEBUG_ZFUNC_DRAWS");
+            return e && std::sscanf(e, "%ld-%ld:%ld", &zf_a, &zf_b, &zf_f) == 3;
+        }();
+        if (zf && extent_draw >= zf_a && extent_draw <= zf_b && (out.reg(CTX::RB_DEPTHCONTROL) & 2)) {
+            u32 &dc = out.context[CTX::RB_DEPTHCONTROL - render_command::CONTEXT_BASE];
+            dc = (dc & ~0x70u) | (static_cast<u32>(zf_f & 7) << 4);
+        }
         if (extent_log > 0) {
             --extent_log;
             std::fprintf(stderr, "[xenos extent] draw %ld: %u,%u prim %u count %u vte %08x br %08x mode %08x woff %08x color %08x depth %08x surface %08x zc %08x cm %08x st %08x bf %08x clip %08x blend %08x colorctl %08x vs %016llx ps %016llx\n",

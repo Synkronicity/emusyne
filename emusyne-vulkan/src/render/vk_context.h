@@ -38,6 +38,9 @@ struct vk_context {
     bool occlusion_precise{};
     // Depth clamping instead of clipping (VkPipelineRasterizationStateCreateInfo::depthClampEnable).
     bool depth_clamp{};
+    // VK_EXT_sample_locations, able to place a 2x pixel's samples at (0.25, 0.75) and (0.75, 0.25)
+    // (Xenos's 2x pattern; the host's standard one is the other diagonal).
+    bool sample_locations_2x{};
     bool dual_source_blend{};
     // Anisotropic filtering (VkSamplerCreateInfo::anisotropyEnable), up to props.limits.maxSamplerAnisotropy.
     bool sampler_anisotropy{};
