@@ -99,6 +99,7 @@ CT_OPTION_CHOICES(time_zone_choices, CT_CHOICE("console", "The console's", 0), C
 CT_OPTION_CHOICES(timing_choices, CT_CHOICE("fixed", "Fixed", 0), CT_CHOICE("real_time", "Real time", 1));
 CT_OPTION_CHOICES(drive_timing_choices,
     CT_CHOICE("instant", "Instant", 0), CT_CHOICE("fast", "Fast", 1), CT_CHOICE("realistic", "Realistic", 2));
+CT_OPTION_CHOICES(poll_park_choices, CT_CHOICE("off", "Off", 0), CT_CHOICE("on", "On", 1));
 CT_OPTION_CHOICES(refresh_choices,
     CT_CHOICE("mode", "The video mode's (59.94 Hz; 50 Hz PAL)", 0), CT_CHOICE("59.94", "59.94 Hz", 1),
     CT_CHOICE("60", "60 Hz", 2), CT_CHOICE("50", "50 Hz", 3));
@@ -142,7 +143,14 @@ CT_OPTIONS(options,
         CT_OPTION_CATEGORY("Timing"),
         CT_OPTION_HELP("When DVD reads finish. Fast: right after the request. Realistic: as slow as the "
                        "console's drive, about 12 MB a second (some games' loading depends on it; those are "
-                       "set to it whatever this says). Instant: inside the request. Switches at once.")));
+                       "set to it whatever this says). Instant: inside the request. Switches at once.")),
+    CT_CORE_OPTION_CHOICE("xbox360_poll_park", "Park polling loops", 1, poll_park_choices,
+        CT_OPTION_CATEGORY("Timing"),
+        CT_OPTION_HELP("A game thread that waits by yielding in a loop until a value changes (Mirror's Edge's "
+                       "main thread waiting on its workers) sleeps until the value changes, an interrupt "
+                       "comes or 2 ms pass, instead of spinning a host core: less CPU and heat. Off to test "
+                       "a game without it. Switches at once; turned on mid-game, its wakes are fully wired "
+                       "from the game's next start.")));
 CT_LAUNCH_RESOURCES(launch_resources,
     CT_LAUNCH_RESOURCE("disc", "DVD image", "xbox360.console", "optical_disc"),
     CT_LAUNCH_RESOURCE("hard_disk", "Hard drive", "xbox360.console", "hard_disk"));

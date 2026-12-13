@@ -18,6 +18,15 @@
 // same functions.
 namespace PPC {
 
+// A wake on store-conditionals (the machine's poll park): where set (once, before any code is built),
+// every successful store-conditional, the interpreter's and native code's, calls
+// store_wake(store_wake_ctx, ea) while *store_wake_mask is not zero (threads parked until a store to a
+// word they poll). ea: the reservation's address as reserve_ea holds it (the mode's width). Null:
+// nothing built for it, nothing called.
+inline std::atomic<u32> *store_wake_mask{};
+inline void (*store_wake)(void *, u64 ea){};
+inline void *store_wake_ctx{};
+
 struct core;
 using exec_fn = void (*)(core &cpu, u32 op);
 

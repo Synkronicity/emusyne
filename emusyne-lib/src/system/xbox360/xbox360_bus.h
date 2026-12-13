@@ -294,6 +294,43 @@ struct core final : jsm_system {
     // The yield sleep (native_call::delay_yield, XBOX360_YIELD_US): the host ticks a repeated zero-length
     // delay waits (0: off, the patch not applied), each thread's last zero-length delay, and what slept.
     u64 yield_ticks{};
+    // The poll park (XBOX360_POLL_PARK, on unless 0; real time, six host threads): a loop that yields (a
+    // zero-length KeDelayExecutionThread), then loads a word, compares it and branches back (Mirror's
+    // Edge's main thread waiting on its workers' job count) is found by its yield, the back chain's return
+    // addresses (poll_find), and gets a host call over its load (poll_call). There, straight after this
+    // thread's yield, a loop that would go round again parks its thread until a store-conditional to that
+    // word (PPC::store_wake: poll_store_wake), any event (note_event), a change of the word (looked at every
+    // poll_check host ticks: a plain store) or poll_most ticks; its time credited as a park's is. Only
+    // the word's own stores end it: not a park on every yield (that was tried, and the yields of loops
+    // waiting on other things slowed Mirror's Edge to a picture a second).
+    struct poll_site {
+        u64 ea{};
+        u32 displaced{}, compare{}, branch{};
+        bool pure{}; // nothing called in the loop but the yield's call
+        // Its parks: their count, host ticks, and how they ended (a store-conditional to the word, the word
+        // changed, an event, the limit). From its threads' own host threads (counts, not exact).
+        std::atomic<u64> parks{0}, ticks{0}, by_store{0}, by_change{0}, by_event{0}, by_limit{0}, longest{0};
+    };
+    bool poll_park{};
+    // The option ("xbox360_poll_park": 1 on, the default; 0 off) and whether this machine may park at all
+    // (real time, six host threads, XBOX360_POLL_PARK not 0): poll_park is both. apply_poll_park sets it
+    // and wires the store-conditional wake (PPC::store_wake) where it is on.
+    i32 poll_park_option{1};
+    bool poll_park_allowed{};
+    void apply_poll_park();
+    u64 poll_check{}, poll_most{}, poll_recent{};
+    std::array<poll_site, 256> poll_sites{};
+    std::atomic<u32> poll_count{0};
+    std::mutex poll_lock;
+    std::vector<u64> poll_looked; // return addresses already looked at (under poll_lock)
+    std::atomic<u32> poll_parked{0};
+    std::array<std::atomic<u64>, THREADS> poll_watch{};
+    std::array<u64, THREADS> poll_yield_at{}, poll_yield_sp{}, poll_parks{}, poll_park_ticks{}, poll_changed{}, poll_timeouts{};
+    std::array<u64, THREADS> poll_parks_seen{}, poll_park_ticks_seen{};
+    std::atomic<u64> poll_store_wakes{0};
+    void poll_store_wake(u64 ea);
+    void poll_find(PPC::core &c);
+    bool poll_call(PPC::core &c, u32 site, u64 &cycles);
     bool halt_report{}; // the halt report patch (native_call::halt_all): real time only
     std::array<u64, THREADS> yield_last{}, yield_sleeps{}, yield_sleep_ticks{};
     // Parked threads (native_call::gpu_wait_park): a thread waiting on an event parks until any event
@@ -873,6 +910,11 @@ struct core final : jsm_system {
     std::array<u64, THREADS> hitch_run{}, hitch_cycles{};
     void rt_hitch(u64 now);
     void real_time_start();
+    // The waits' limits in host ticks (yield_ticks, park_most, poll_check, poll_most, poll_recent) from
+    // their microsecond settings, at the host counter's rate: at reset, and again when the real-time host
+    // clock is installed (the VM's counter, 24 MHz, after reset: the ticks had been the process clock's
+    // nanoseconds, every limit 41.7 times too long).
+    void set_wait_ticks();
     // The machine time the host's clock gives at `counter`, and the host counter of machine time `m`.
     [[nodiscard]] u64 rt_machine_at(u64 counter) const;
     [[nodiscard]] u64 rt_counter_at(u64 m) const;

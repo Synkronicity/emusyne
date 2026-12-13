@@ -393,14 +393,27 @@ void core::reset() {
         real_time = false;
     }
     {
-        const char *y = test_env("XBOX360_YIELD_US");
-        yield_ticks = y && real_time ? host_clock.counter_hz * std::strtoull(y, nullptr, 10) / 1'000'000 : 0;
+        set_wait_ticks();
+        // XBOX360_POLL_PARK=0: no poll park; XBOX360_POLL_CHECK_US (100) how often a parked thread looks at
+        // its word, XBOX360_POLL_MOST_US (2000) its longest park. Set before any code is built (native code's
+        // store-conditionals carry the wake's call only with it).
+        {
+            const char *pp = test_env("XBOX360_POLL_PARK");
+            poll_park_allowed = real_time && !core_mode && !(pp && *pp == '0');
+            poll_parked.store(0, std::memory_order_relaxed);
+            apply_poll_park();
+            for (auto &w : poll_watch) w.store(~0ull, std::memory_order_relaxed);
+            poll_yield_at = poll_yield_sp = poll_parks = poll_park_ticks = poll_changed = poll_timeouts = {};
+            poll_parks_seen = poll_park_ticks_seen = {};
+            poll_store_wakes.store(0, std::memory_order_relaxed);
+            poll_count.store(0, std::memory_order_relaxed);
+            const std::lock_guard held(poll_lock);
+            poll_looked.clear();
+        }
         halt_report = real_time;
         yield_last = yield_sleeps = yield_sleep_ticks = {};
-        // XBOX360_PARK_US=n: a park's limit (default 1000 us); 0, no parks. Real time only: the fixed
-        // clock's code is left as it is, so its state hashes are unchanged.
-        const char *p = test_env("XBOX360_PARK_US");
-        park_most = real_time ? host_clock.counter_hz * (p ? std::strtoull(p, nullptr, 10) : 1000) / 1'000'000 : 0;
+        // XBOX360_PARK_US=n: a park's limit (default 1000 us); 0, no parks (set_wait_ticks). Real time only:
+        // the fixed clock's code is left as it is, so its state hashes are unchanged.
         park_events.store(0, std::memory_order_relaxed);
         parked.store(0, std::memory_order_relaxed);
         park_seen = park_sleeps = park_quick = park_timeouts = park_ticks = {};
@@ -533,6 +546,10 @@ void core::reset() {
 }
 
 core::~core() {
+    if (PPC::store_wake_ctx == this) {
+        PPC::store_wake_mask = nullptr;
+        PPC::store_wake_ctx = nullptr;
+    }
     // A sampler still running (the run ended inside its window): stopped here, on the host.
     if (profile_thread.joinable()) {
         profile_running.store(false, std::memory_order_release);
@@ -2239,6 +2256,23 @@ void core::real_time_start() {
     }
     rt_unanchored = true;
     rt_suspended = false;
+    set_wait_ticks();
+}
+
+void core::set_wait_ticks() {
+    const u64 hz = host_clock.counter_hz;
+    const auto us = [&](const char *name, u64 fallback) {
+        const char *v = test_env(name);
+        return v ? std::strtoull(v, nullptr, 10) : fallback;
+    };
+    // XBOX360_YIELD_US: the yield sleep (0, none); XBOX360_PARK_US: the GPU wait's park's limit (1000; 0,
+    // no parks); XBOX360_POLL_CHECK_US (100) how often a poll-parked thread looks at its word,
+    // XBOX360_POLL_MOST_US (2000) its longest park; a yield's return to its loop within 200 us.
+    yield_ticks = real_time && test_env("XBOX360_YIELD_US") ? hz * us("XBOX360_YIELD_US", 0) / 1'000'000 : 0;
+    park_most = real_time ? hz * us("XBOX360_PARK_US", 1000) / 1'000'000 : 0;
+    poll_check = hz * std::max<u64>(1, us("XBOX360_POLL_CHECK_US", 100)) / 1'000'000;
+    poll_most = hz * std::max<u64>(1, us("XBOX360_POLL_MOST_US", 2000)) / 1'000'000;
+    poll_recent = hz / 5000;
 }
 
 u64 core::rt_machine_at(u64 counter) const {
@@ -3063,8 +3097,9 @@ void core::apply_guest_patches() {
         const guest_patch &p = list[n];
         if (host_calls_off && std::any_of(p.write.begin(), p.write.end(), [](const auto &w) { return (w.second >> 26) == (PPC::HOST_CALL >> 26); }))
             continue;
-        // The yield sleep only where it can act: real time, XBOX360_YIELD_US set.
-        if (!yield_ticks && std::any_of(p.write.begin(), p.write.end(), [](const auto &w) { return w.second == native_call_word(native_call::delay_yield); }))
+        // The yield's patch only where it can act: real time, XBOX360_YIELD_US set or the poll park on.
+        if (!yield_ticks && !poll_park &&
+            std::any_of(p.write.begin(), p.write.end(), [](const auto &w) { return w.second == native_call_word(native_call::delay_yield); }))
             continue;
         // The halt report in real time only (the fixed clock's code and state hashes unchanged).
         if (!halt_report && std::any_of(p.write.begin(), p.write.end(), [](const auto &w) { return w.second == native_call_word(native_call::halt_all); }))
@@ -3270,7 +3305,269 @@ void core::scan_code_page(u32 page) {
     }
 }
 
+// A word another thread polls had a store-conditional: its parked threads wake (the address as the
+// reservation holds it; the word's doubleword).
+void core::poll_store_wake(u64 ea) {
+    const u64 key = ea & ~7ull;
+    for (u32 m = poll_parked.load(std::memory_order_acquire); m; m &= m - 1) {
+        const u32 t = static_cast<u32>(std::countr_zero(m));
+        if (t < THREADS && poll_watch[t].load(std::memory_order_acquire) == key) {
+            poll_store_wakes.fetch_add(1, std::memory_order_relaxed);
+            free_wake(t);
+        }
+    }
+}
+
+namespace {
+// Whether the words round a return address are a polling loop's: the call (bl) before it; at it a load
+// (lwz, lbz, lhz, ld) from a base register; then a compare of the loaded register (cmpw/cmplw, cmpd/cmpld,
+// cmpwi/cmplwi) and a conditional branch on that compare's field, no CTR, back to before the call, within
+// 256 instructions: `while (*p > n) { ...; Sleep(0); }`.
+bool poll_loop_words(u32 call, u32 load, u32 compare, u32 branch, u64 ra) {
+    if ((call >> 26) != 18 || (call & 3) != 1) return false;
+    const u32 lop = load >> 26;
+    if (!(lop == 32 || lop == 34 || lop == 40 || (lop == 58 && (load & 3) == 0))) return false;
+    const u32 rt = (load >> 21) & 31, rb = (load >> 16) & 31;
+    if (!rb || rb == rt) return false;
+    const u32 cop = compare >> 26;
+    if (cop == 31) {
+        const u32 xo = (compare >> 1) & 0x3ff;
+        if ((xo != 0 && xo != 32) || (compare & 1)) return false;
+    } else if (cop != 10 && cop != 11) {
+        return false;
+    }
+    if (((compare >> 16) & 31) != rt || ((compare >> 22) & 1)) return false;
+    const u32 crf = (compare >> 23) & 7;
+    if ((branch >> 26) != 16 || (branch & 3) != 0) return false;
+    const u32 bo = (branch >> 21) & 31, bi = (branch >> 16) & 31;
+    if (!(bo & 4) || (bo & 16) || (bi >> 2) != crf) return false;
+    const i64 bd = static_cast<i16>(branch & 0xfffc);
+    const u64 target = ra + 8 + static_cast<u64>(bd);
+    return bd < 0 && target < ra - 4 && ra + 8 - target <= 1024;
+}
+
+// Whether the loop goes round again with the registers as they are: the compare's field as the compare
+// sets it, the branch's condition on it.
+bool poll_goes_round(const PPC::core &c, u32 compare, u32 branch) {
+    const u32 op = compare >> 26, ra = (compare >> 16) & 31;
+    const bool wide = (compare >> 21) & 1;
+    u64 a = c.regs.gpr[ra], b;
+    bool sign;
+    if (op == 31) {
+        b = c.regs.gpr[(compare >> 11) & 31];
+        sign = ((compare >> 1) & 0x3ff) == 0;
+    } else if (op == 11) {
+        b = static_cast<u64>(static_cast<i64>(static_cast<i16>(compare & 0xffff)));
+        sign = true;
+    } else {
+        b = compare & 0xffff;
+        sign = false;
+    }
+    if (!wide) {
+        a = sign ? static_cast<u64>(static_cast<i64>(static_cast<i32>(a))) : static_cast<u32>(a);
+        b = sign ? static_cast<u64>(static_cast<i64>(static_cast<i32>(b))) : static_cast<u32>(b);
+    }
+    const bool lt = sign ? static_cast<i64>(a) < static_cast<i64>(b) : a < b;
+    const bool gt = sign ? static_cast<i64>(a) > static_cast<i64>(b) : a > b;
+    const u32 field = (lt ? 8u : 0u) | (gt ? 4u : 0u) | (a == b ? 2u : 0u) | ((c.regs.xer >> 31) & 1u);
+    const u32 bo = (branch >> 21) & 31, bi = (branch >> 16) & 31;
+    return ((field >> (3 - (bi & 3))) & 1) == ((bo >> 3) & 1);
+}
+
+u32 poll_load_bytes(u32 load) {
+    switch (load >> 26) {
+    case 34: return 1;
+    case 40: return 2;
+    case 58: return 8;
+    default: return 4;
+    }
+}
+} // namespace
+
+// At a zero-length yield (KeDelayExecutionThread's host call): the return addresses on the back chain
+// (the yield's caller, and five frames above), each in the title's image looked at once; one that is a
+// polling loop's (poll_loop_words) gets the poll park's host call over its load.
+void core::poll_find(PPC::core &c) {
+    if (!ram) return;
+    const auto word = [&](u64 ea, u32 &value) {
+        const translation t = translate(ea, access::read);
+        if (t.what == translation::kind::fault) return false;
+        const u8 *p = bytes_at(t, 4, false);
+        if (!p) return false;
+        value = (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3];
+        return true;
+    };
+    std::array<u64, 6> returns{};
+    u32 count = 0;
+    returns[count++] = static_cast<u32>(c.regs.lr);
+    u64 frame = static_cast<u32>(c.regs.gpr[1]);
+    while (count < returns.size()) {
+        u32 caller = 0, saved = 0;
+        if (!word(frame, caller) || !caller || caller <= frame || caller - frame > 0x10000 || !word(caller - 8, saved)) break;
+        returns[count++] = saved;
+        frame = caller;
+    }
+    for (u32 i = 0; i < count; ++i) {
+        const u64 ra = returns[i];
+        if (ra < 0x82000000ull || ra >= 0xa0000000ull || (ra & 3)) continue; // the title's image only
+        {
+            const std::lock_guard held(poll_lock);
+            if (std::find(poll_looked.begin(), poll_looked.end(), ra) != poll_looked.end()) continue;
+            if (poll_looked.size() >= 4096) return;
+            poll_looked.push_back(ra);
+        }
+        u32 w[4];
+        bool read = true;
+        for (u32 k = 0; k < 4 && read; ++k) read = word(ra - 4 + 4 * k, w[k]);
+        if (!read || !poll_loop_words(w[0], w[1], w[2], w[3], ra)) continue;
+        const translation t = translate(ra, access::read);
+        if (t.what != translation::kind::ram || t.physical + 4 > RAM_SIZE) continue;
+        const u32 n = poll_count.load(std::memory_order_relaxed);
+        if (n >= POLL_SITES) return;
+        // Pure: no call (bl, bcl, bclrl, bcctrl) from the loop's head to the yield's call.
+        const i64 bd = static_cast<i16>(w[3] & 0xfffc);
+        const u64 head = ra + 8 + static_cast<u64>(bd);
+        bool pure = true;
+        for (u64 at = head; at < ra - 4 && pure; at += 4) {
+            u32 x = 0;
+            if (!word(at, x)) { pure = false; break; }
+            const u32 op = x >> 26;
+            if ((op == 18 || op == 16) && (x & 1)) pure = false;
+            if (op == 19 && (x & 1) && (((x >> 1) & 0x3ff) == 16 || ((x >> 1) & 0x3ff) == 528)) pure = false;
+        }
+        poll_site &site = poll_sites[n];
+        site.ea = ra;
+        site.displaced = w[1];
+        site.compare = w[2];
+        site.branch = w[3];
+        site.pure = pure;
+        poll_count.store(n + 1, std::memory_order_release);
+        const u32 call = PPC::HOST_CALL | (POLL_CALL_BASE + n);
+        __atomic_store_n(reinterpret_cast<u32 *>(ram + t.physical), __builtin_bswap32(call), __ATOMIC_RELEASE);
+        ci.invalidate_page(static_cast<u32>(t.physical >> 12));
+        if (ram_in_layer) PPC::host_mmu::invalidate_code(static_cast<u32>(t.physical >> 12));
+        char load[64], compare[64], branch[64];
+        PPC::disassemble(w[1], ra, load, sizeof load);
+        PPC::disassemble(w[2], ra + 4, compare, sizeof compare);
+        PPC::disassemble(w[3], ra + 8, branch, sizeof branch);
+        std::fprintf(stderr, "[xbox360] poll park %u: the loop at %08llx (%s; %s; %s), %s, after a yield %u frames up, parks until its word changes\n",
+                     n, static_cast<unsigned long long>(ra), load, compare, branch, pure ? "nothing else called in it" : "other calls in it", i);
+        report_unmodelled("xbox360 poll park", "a polling loop after a yield parks its thread until a store to its word, an event or a change "
+                                               "of the word (found by its yield, a host call over its load: XBOX360_POLL_PARK)");
+    }
+}
+
+// The poll park's host call over site `n`'s load: the load as the loop's own; then, straight after this
+// thread's zero-length yield on the same stack, where the loop would go round again, the thread parks
+// until the word has a store-conditional, an event comes, the word changes or the limit; the load again.
+bool core::poll_call(PPC::core &c, u32 n, u64 &cycles) {
+    cycles = 0;
+    if (n >= poll_count.load(std::memory_order_acquire)) return false;
+    const poll_site &s = poll_sites[n];
+    PPC::decode(s.displaced)->exec(c, s.displaced);
+    const u32 th = c.regs.pir;
+    if (!poll_park || core_mode || !free_running.load(std::memory_order_relaxed) || &cpu() != &c || th >= THREADS || c.regs.pc != s.ea + 4)
+        return true;
+    const u64 now = host_clock.counter();
+    const u64 sp = c.regs.gpr[1];
+    const bool after_yield = poll_yield_at[th] && now - poll_yield_at[th] < poll_recent && sp > poll_yield_sp[th] &&
+                             sp - poll_yield_sp[th] < 0x4000;
+    poll_yield_at[th] = 0;
+    if (!after_yield || !poll_goes_round(c, s.compare, s.branch)) return true;
+    const u32 bytes = poll_load_bytes(s.displaced);
+    const u32 rb = (s.displaced >> 16) & 31;
+    const i64 d = (s.displaced >> 26) == 58 ? static_cast<i16>(s.displaced & 0xfffc) : static_cast<i16>(s.displaced & 0xffff);
+    const u64 ea = c.next_address(c.regs.gpr[rb] + static_cast<u64>(d));
+    const translation t = translate(ea, access::read);
+    if (t.what != translation::kind::ram || t.physical + bytes > RAM_SIZE || (t.physical & (bytes - 1))) return true;
+    const u8 *p = ram + t.physical;
+    const auto value = [&] {
+        u64 v = 0;
+        for (u32 k = 0; k < bytes; ++k) v = v << 8 | __atomic_load_n(p + k, __ATOMIC_ACQUIRE);
+        return v;
+    };
+    const u64 seen = park_events.load(std::memory_order_seq_cst);
+    const u32 bit = 1u << th;
+    poll_watch[th].store(ea & ~7ull, std::memory_order_seq_cst);
+    if (PPC::jit::cycle_tally) smt_mark(th, false, now);
+    parked.fetch_or(bit, std::memory_order_seq_cst);
+    poll_parked.fetch_or(bit, std::memory_order_seq_cst);
+    const u64 initial = value(), end = now + poll_most;
+    const u64 stores_before = poll_store_wakes.load(std::memory_order_relaxed);
+    const u64 looping_from = host_clock.counter();
+    u64 waits = 0, longest_wait = 0;
+    bool changed = false;
+    poll_site &site = poll_sites[n];
+    for (;;) {
+        if (park_events.load(std::memory_order_seq_cst) != seen) {
+            site.by_event.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+        if (value() != initial) {
+            changed = true;
+            (poll_store_wakes.load(std::memory_order_relaxed) != stores_before ? site.by_store : site.by_change).fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+        const u64 at = host_clock.counter();
+        if (at >= end) {
+            ++poll_timeouts[th];
+            site.by_limit.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+        // Its own decrementer due: the interrupt is the thread's to take (inside this call it cannot, and
+        // the sleep would end at once, again and again, until the limit).
+        if (dec_local && dec_counter(threads[th]) <= at) {
+            site.by_event.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+        const u64 want = std::min(end, at + poll_check);
+        const u64 asleep_from = host_clock.counter();
+        free_wait(th, want);
+        ++waits;
+        longest_wait = std::max(longest_wait, host_clock.counter() - asleep_from);
+        // A sleep far past its deadline (XBOX360_POLL_LATE=1 reports each, a few): what its timer was.
+        if (const u64 woke = host_clock.counter(); woke > want + host_clock.counter_hz / 200) {
+            static std::atomic<u32> told{0};
+            static const bool tell = test_env("XBOX360_POLL_LATE") != nullptr;
+            if (tell && told.fetch_add(1, std::memory_order_relaxed) < 12)
+                std::fprintf(stderr, "[xbox360] poll park: thread %u slept %.1f ms past its deadline (asked %.0f us; timer_at %+.1f ms, "
+                                     "dec %+.1f ms from the deadline; bell %u, frame %llu)\n",
+                             th, static_cast<double>(woke - want) * 1e3 / host_clock.counter_hz,
+                             static_cast<double>(want - at) * 1e6 / host_clock.counter_hz,
+                             timer_at[th] ? (static_cast<double>(timer_at[th]) - static_cast<double>(want)) * 1e3 / host_clock.counter_hz : 0.0,
+                             dec_local ? (static_cast<double>(dec_counter(threads[th])) - static_cast<double>(want)) * 1e3 / host_clock.counter_hz : 0.0,
+                             free_bells[th].rung.load(std::memory_order_relaxed), static_cast<unsigned long long>(frames));
+        }
+    }
+    poll_parked.fetch_and(~bit, std::memory_order_seq_cst);
+    parked.fetch_and(~bit, std::memory_order_seq_cst);
+    poll_watch[th].store(~0ull, std::memory_order_relaxed);
+    const u64 to = host_clock.counter();
+    if (to - now > host_clock.counter_hz / 200 && test_env("XBOX360_POLL_LATE")) {
+        static std::atomic<u32> told{0};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 12)
+            std::fprintf(stderr, "[xbox360] poll park: thread %u parked %.1f ms (%.1f ms before its loop; %llu waits, the longest %.1f ms; frame %llu)\n",
+                         th, static_cast<double>(to - now) * 1e3 / host_clock.counter_hz,
+                         static_cast<double>(looping_from - now) * 1e3 / host_clock.counter_hz, static_cast<unsigned long long>(waits),
+                         static_cast<double>(longest_wait) * 1e3 / host_clock.counter_hz, static_cast<unsigned long long>(frames));
+    }
+    if (PPC::jit::cycle_tally) smt_mark(th, true, to);
+    ++poll_parks[th];
+    poll_park_ticks[th] += to - now;
+    if (changed) ++poll_changed[th];
+    site.parks.fetch_add(1, std::memory_order_relaxed);
+    site.ticks.fetch_add(to - now, std::memory_order_relaxed);
+    if (to - now > site.longest.load(std::memory_order_relaxed)) site.longest.store(to - now, std::memory_order_relaxed);
+    // The sleep may have taken a ring meant for an interrupt or the thread's decrementer: the chain
+    // leaves at its next block entry, and the thread's turn looks.
+    ci.leave_soon();
+    PPC::decode(s.displaced)->exec(c, s.displaced); // the word as it is now, for the loop's compare
+    cycles = slept(th, to - now);
+    return true;
+}
+
 bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
+    if (n >= POLL_CALL_BASE && n < POLL_CALL_BASE + POLL_SITES) return poll_call(c, n - POLL_CALL_BASE, cycles);
     const auto call = static_cast<native_call>(n);
     if (call == native_call::gpu_wait_park) {
         // Its time asleep credited at the wall clock's rate, as a turn's idle park is (the host call's
@@ -3297,7 +3594,7 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
         // KeDelayExecutionThread(mode, alertable, interval at r5): a zero interval (Sleep(0)) this thread
         // made within a millisecond of its last waits first, an interrupt (its bell) ending the wait.
         u64 yield_credit = 0;
-        if (yield_ticks && !core_mode && free_running.load(std::memory_order_relaxed) && &cpu() == &c && c.regs.pir < THREADS) {
+        if ((yield_ticks || poll_park) && !core_mode && free_running.load(std::memory_order_relaxed) && &cpu() == &c && c.regs.pir < THREADS) {
             const translation t = translate(c.regs.gpr[5], access::read);
             if (t.what == translation::kind::ram && !(t.physical & 7) && t.physical + 8 <= RAM_SIZE) {
                 u64 interval;
@@ -3305,7 +3602,13 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
                 if (!interval) {
                     const u32 th = c.regs.pir;
                     const u64 now = host_clock.counter();
-                    const bool looping = yield_last[th] && now - yield_last[th] < host_clock.counter_hz / 1000;
+                    // The poll park: the loop this yield came from, its site found (or made) on the back chain.
+                    if (poll_park) {
+                        poll_yield_at[th] = now;
+                        poll_yield_sp[th] = c.regs.gpr[1];
+                        poll_find(c);
+                    }
+                    const bool looping = yield_ticks && yield_last[th] && now - yield_last[th] < host_clock.counter_hz / 1000;
                     if (looping) {
                         free_wait(th, now + yield_ticks);
                         ++yield_sleeps[th];
@@ -3902,6 +4205,32 @@ u32 core::finish_frame() {
                     }
                     std::fprintf(stderr, "\n");
                 }
+                // Poll parks: each thread's share of wall time in them, and their count.
+                if (poll_park && poll_count.load(std::memory_order_relaxed)) {
+                    std::fprintf(stderr, "[xbox360 real time]   poll parks:");
+                    for (u32 t = 0; t < THREADS; ++t) {
+                        std::fprintf(stderr, " t%u %.0f%% (%llu)", t,
+                                     100.0 * static_cast<double>(poll_park_ticks[t] - poll_park_ticks_seen[t]) / hz / std::max(wall, 1e-9),
+                                     static_cast<unsigned long long>(poll_parks[t] - poll_parks_seen[t]));
+                        poll_park_ticks_seen[t] = poll_park_ticks[t];
+                        poll_parks_seen[t] = poll_parks[t];
+                    }
+                    u64 changed = 0, timeouts = 0;
+                    for (u32 t = 0; t < THREADS; ++t) changed += poll_changed[t], timeouts += poll_timeouts[t];
+                    std::fprintf(stderr, "; %u sites; since the start %llu woken by a store-conditional, %llu by a change, %llu at the limit\n",
+                                 poll_count.load(std::memory_order_relaxed),
+                                 static_cast<unsigned long long>(poll_store_wakes.load(std::memory_order_relaxed)),
+                                 static_cast<unsigned long long>(changed), static_cast<unsigned long long>(timeouts));
+                    for (u32 i = 0; i < poll_count.load(std::memory_order_relaxed); ++i) {
+                        poll_site &p = poll_sites[i];
+                        if (!p.parks.load(std::memory_order_relaxed)) continue;
+                        std::fprintf(stderr, "[xbox360 real time]     site %u %08llx%s: %llu parks, %.1f s, ended by store %llu change %llu event %llu limit %llu, longest %.0f us\n",
+                                     i, static_cast<unsigned long long>(p.ea), p.pure ? " (pure)" : "", static_cast<unsigned long long>(p.parks.load()),
+                                     static_cast<double>(p.ticks.load()) / hz, static_cast<unsigned long long>(p.by_store.load()),
+                                     static_cast<unsigned long long>(p.by_change.load()), static_cast<unsigned long long>(p.by_event.load()),
+                                     static_cast<unsigned long long>(p.by_limit.load()), static_cast<double>(p.longest.load()) * 1e6 / hz);
+                    }
+                }
                 // Parks (gpu_wait_park): each thread's share of wall time parked, its parks, those that
                 // returned at once (an event since it last looked), and those its limit ended.
                 if (park_most && park_sites.load(std::memory_order_relaxed)) {
@@ -4344,6 +4673,11 @@ void core::option_changed(const char *key, i32 value) {
         apply_drive_timing();
         return;
     }
+    if (!std::strcmp(key, "xbox360_poll_park")) {
+        if (value >= 0 && value <= 1) poll_park_option = value;
+        apply_poll_park();
+        return;
+    }
     static constexpr struct { const char *key; i32 console_settings::*field; i32 last; } settings[] = {
         {"xbox360_settings", &console_settings::apply, 1},
         {"xbox360_language", &console_settings::language, 10},
@@ -4354,6 +4688,25 @@ void core::option_changed(const char *key, i32 value) {
             console_options.*setting.field = value;
             if (!frames && firmware_ready) apply_console_options();
         }
+}
+
+// The poll park on or off (its option, and what this machine allows). On: the store-conditional wake
+// wired, before any code is built where it is on from the start (code built while it was off has no wake
+// call: its parks end at their word's look, every poll_check, until the machine starts again). Off: no
+// thread parks from then on; native code's wake calls stay, inert (nothing parked).
+void core::apply_poll_park() {
+    const bool was = poll_park;
+    poll_park = poll_park_allowed && poll_park_option;
+    if (poll_park && PPC::store_wake_ctx != this) {
+        PPC::store_wake_ctx = this;
+        PPC::store_wake = [](void *self, u64 ea) { static_cast<core *>(self)->poll_store_wake(ea); };
+        PPC::store_wake_mask = &poll_parked;
+    } else if (!poll_park && !frames && PPC::store_wake_ctx == this) {
+        // Off before the machine runs: no wake calls built at all (a test of the machine without them).
+        PPC::store_wake_mask = nullptr;
+        PPC::store_wake_ctx = nullptr;
+    }
+    if (was != poll_park && frames) std::fprintf(stderr, "[xbox360] poll park %s\n", poll_park ? "on" : "off");
 }
 
 void core::apply_drive_timing() {

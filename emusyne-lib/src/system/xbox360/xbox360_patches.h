@@ -58,6 +58,10 @@ enum class native_call : u32 {
     // then the displaced lis. Real time only. Seen ending Deus Ex runs, at boot and at a level load.
     halt_all,
 };
+// The poll park's host calls (core::poll_call): hostcall POLL_CALL_BASE + n over site n's load, found at
+// run time by the yield that precedes it (core::poll_find), each site's displaced word kept with it.
+constexpr u32 POLL_CALL_BASE = 0x100000;
+constexpr u32 POLL_SITES = 256;
 // The `or 2,2,2` the GPU wait's park displaces.
 constexpr u32 GPU_WAIT_PARK_DISPLACED = 0x7c421378;
 // The halt report's displaced first word: lis r11,-0x7ff9 (17559 0x8006A8B0).

@@ -585,6 +585,7 @@ void store_conditional(core &c, u32 op, u32 size) {
     }
     c.regs.reserved = false;
     set_cr_field(c, 0, (ok ? 2 : 0) | so_bit(c));
+    if (ok && store_wake_mask && store_wake_mask->load(std::memory_order_relaxed)) store_wake(store_wake_ctx, ea);
 }
 void op_lwarx(core &c, u32 op) { reserve_load(c, op, 4); }
 void op_ldarx(core &c, u32 op) { reserve_load(c, op, 8); }

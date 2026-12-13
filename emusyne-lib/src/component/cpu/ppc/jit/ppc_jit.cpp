@@ -1440,6 +1440,46 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         a.bind(other, a.pos());
         a.movz(T2, 0, 0, false);
         a.bind(done, a.pos());
+        // The wake on store-conditionals (PPC::store_wake_mask, set before any block is built): a
+        // successful one calls into C while a thread is parked on a polled word, with the address as the
+        // reservation holds it. Everything the call may clobber that this code holds (the GPR cache's
+        // x0-x8, T0-T4 with the store's result and address, the lazy CR in x14, the budget in x15, D1,
+        // x30, v8-v31) is kept on the stack over it.
+        if (PPC::store_wake_mask) {
+            const u32 failed = a.cbz(T2);
+            a.mov_imm(T3, reinterpret_cast<u64>(PPC::store_wake_mask));
+            a.ldr_off(T3, T3, 0, 4);
+            const u32 none_parked = a.cbz(T3);
+            constexpr u32 FRAME = 528; // x0-x13, x14, x15, x17, x30 (144 bytes), q8-q31 (384)
+            a.sub_imm(SP, SP, FRAME);
+            a.stp(0, 1, SP, 0);
+            a.stp(2, 3, SP, 16);
+            a.stp(4, 5, SP, 32);
+            a.stp(6, 7, SP, 48);
+            a.stp(8, T0, SP, 64);
+            a.stp(T1, T2, SP, 80);
+            a.stp(T3, T4, SP, 96);
+            a.stp(CRSNAP, BUD, SP, 112);
+            a.stp(D1, 30, SP, 128);
+            for (u32 q = 8; q < 32; ++q) a.str_q(q, SP, 144 + 16 * (q - 8));
+            a.mov(1, key);
+            a.mov_imm(0, reinterpret_cast<u64>(PPC::store_wake_ctx));
+            a.mov_imm(D0, reinterpret_cast<u64>(PPC::store_wake));
+            call_c(3);
+            for (u32 q = 8; q < 32; ++q) a.ldr_q(q, SP, 144 + 16 * (q - 8));
+            a.ldp(D1, 30, SP, 128);
+            a.ldp(CRSNAP, BUD, SP, 112);
+            a.ldp(T3, T4, SP, 96);
+            a.ldp(T1, T2, SP, 80);
+            a.ldp(8, T0, SP, 64);
+            a.ldp(6, 7, SP, 48);
+            a.ldp(4, 5, SP, 32);
+            a.ldp(2, 3, SP, 16);
+            a.ldp(0, 1, SP, 0);
+            a.add_imm(SP, SP, FRAME);
+            a.bind(none_parked, a.pos());
+            a.bind(failed, a.pos());
+        }
         a.str_off(ZR, CPU, L.reserved, 1);
         // CR0: EQ where stored, and SO.
         a.lsl_imm(T2, T2, 1, false);
