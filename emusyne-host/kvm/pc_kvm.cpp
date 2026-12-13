@@ -100,10 +100,11 @@ int host_reserve(void *, void *request) noexcept {
 }
 
 bool board_diagnostics() { return true; }
-[[noreturn, gnu::always_inline]] inline void resume_fault(const fault_context *context) { kvm_resume_fault_context(context); }
-// Stops the VM on the saved context's stack: the run loop reports a fault no one claimed.
+[[noreturn, gnu::always_inline]] inline void resume_fault(const fault_context *context) { resume_fault_context(context); }
+// Stops the VM on the saved context's stack (its context part): the run loop reports a fault no one claimed.
 [[noreturn]] inline void fault_fatal(fault_context &saved) {
-    asm volatile("mov %0, %%rsp; out %%al, $0xEB; ud2" ::"r"(&saved) : "memory");
+    asm volatile("mov %0, %%rsp; out %%al, $0xEB; ud2" ::"r"(static_cast<host_memory::x86_64_fault_context *>(&saved))
+                 : "memory");
     __builtin_unreachable();
 }
 constexpr bool fpu_guard_faults = false;

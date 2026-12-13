@@ -52,6 +52,112 @@ kvm_unhandled_context:
     out 0xEB, al
     ud2
 
+/* The context at RSP, host_memory::x86_64_fault_context: the general registers, the hardware's frame, CR2,
+   FXSAVE's state (CR0.TS as found in its software bytes) and the YMM upper halves. */
+.macro SAVE_CONTEXT
+    sub rsp, 928
+    mov [rsp+0], rax
+    mov [rsp+8], rcx
+    mov [rsp+16], rdx
+    mov [rsp+24], rbx
+    mov [rsp+40], rbp
+    mov [rsp+48], rsi
+    mov [rsp+56], rdi
+    mov [rsp+64], r8
+    mov [rsp+72], r9
+    mov [rsp+80], r10
+    mov [rsp+88], r11
+    mov [rsp+96], r12
+    mov [rsp+104], r13
+    mov [rsp+112], r14
+    mov [rsp+120], r15
+    mov rax, [rsp+960]
+    mov [rsp+32], rax
+    mov rax, [rsp+936]
+    mov [rsp+128], rax
+    mov rax, [rsp+952]
+    mov [rsp+136], rax
+    mov rax, [rsp+928]
+    mov [rsp+144], rax
+    mov rax, cr2
+    mov [rsp+152], rax
+    /* CR0.TS as found goes in FXSAVE's software bytes. */
+    mov rax, cr0
+    mov [rsp+624], al
+    clts
+    fxsave64 [rsp+160]
+    vextractf128 [rsp+672], ymm0, 1
+    vextractf128 [rsp+688], ymm1, 1
+    vextractf128 [rsp+704], ymm2, 1
+    vextractf128 [rsp+720], ymm3, 1
+    vextractf128 [rsp+736], ymm4, 1
+    vextractf128 [rsp+752], ymm5, 1
+    vextractf128 [rsp+768], ymm6, 1
+    vextractf128 [rsp+784], ymm7, 1
+    vextractf128 [rsp+800], ymm8, 1
+    vextractf128 [rsp+816], ymm9, 1
+    vextractf128 [rsp+832], ymm10, 1
+    vextractf128 [rsp+848], ymm11, 1
+    vextractf128 [rsp+864], ymm12, 1
+    vextractf128 [rsp+880], ymm13, 1
+    vextractf128 [rsp+896], ymm14, 1
+    vextractf128 [rsp+912], ymm15, 1
+.endm
+
+/* C's floating point and direction flag. */
+.macro C_STATE
+    fninit
+    ldmxcsr [rip + kvm_c_mxcsr]
+    vzeroupper
+    cld
+.endm
+
+/* A context's FXSAVE state and YMM upper halves back, from the context at \base. */
+.macro RESTORE_VECTORS base
+    fxrstor64 [\base+160]
+    vinsertf128 ymm0, ymm0, [\base+672], 1
+    vinsertf128 ymm1, ymm1, [\base+688], 1
+    vinsertf128 ymm2, ymm2, [\base+704], 1
+    vinsertf128 ymm3, ymm3, [\base+720], 1
+    vinsertf128 ymm4, ymm4, [\base+736], 1
+    vinsertf128 ymm5, ymm5, [\base+752], 1
+    vinsertf128 ymm6, ymm6, [\base+768], 1
+    vinsertf128 ymm7, ymm7, [\base+784], 1
+    vinsertf128 ymm8, ymm8, [\base+800], 1
+    vinsertf128 ymm9, ymm9, [\base+816], 1
+    vinsertf128 ymm10, ymm10, [\base+832], 1
+    vinsertf128 ymm11, ymm11, [\base+848], 1
+    vinsertf128 ymm12, ymm12, [\base+864], 1
+    vinsertf128 ymm13, ymm13, [\base+880], 1
+    vinsertf128 ymm14, ymm14, [\base+896], 1
+    vinsertf128 ymm15, ymm15, [\base+912], 1
+.endm
+
+/* On a host with AVX-512's state (kvm_extended_state): components 5-7, XSAVEC's compacted form, in the 64-byte
+   aligned area 2240 bytes under the context at \base (kvm_fault_context). XSAVEC writes the header's first 16
+   bytes; the rest is zeroed for XRSTOR. RAX, RCX and RDX are the context's, saved already or restored later.
+   The restore comes after the VEX inserts, which clear bits 511:256 of ZMM0-15. */
+.macro SAVE_EXTENDED base
+    lea rcx, [\base-2240]
+    xor eax, eax
+    mov [rcx+528], rax
+    mov [rcx+536], rax
+    mov [rcx+544], rax
+    mov [rcx+552], rax
+    mov [rcx+560], rax
+    mov [rcx+568], rax
+    mov eax, 0xE0
+    xor edx, edx
+    xsavec64 [rcx]
+.endm
+
+.macro RESTORE_EXTENDED base
+    lea rcx, [\base-2240]
+    mov eax, 0xE0
+    xor edx, edx
+    xrstor64 [rcx]
+.endm
+
 .global kvm_timer_interrupt
 kvm_timer_interrupt:
     push -4
@@ -117,6 +223,42 @@ kvm_simd_error:
     push -7
     jmp kvm_page_fault
 
+/* The same entries for a host with AVX-512's state: kvm_runtime.cpp gates these instead. */
+.global kvm_timer_interrupt_extended
+kvm_timer_interrupt_extended:
+    push -4
+    jmp kvm_page_fault_extended
+.global kvm_wake_interrupt_extended
+kvm_wake_interrupt_extended:
+    push -5
+    jmp kvm_page_fault_extended
+.global kvm_divide_error_extended
+kvm_divide_error_extended:
+    push -1
+    jmp kvm_page_fault_extended
+.global kvm_debug_trap_extended
+kvm_debug_trap_extended:
+    push -3
+    jmp kvm_page_fault_extended
+.global kvm_x87_error_extended
+kvm_x87_error_extended:
+    push -6
+    jmp kvm_page_fault_extended
+.global kvm_device_not_available_extended
+kvm_device_not_available_extended:
+    push -8
+    jmp kvm_page_fault_extended
+.global kvm_simd_error_extended
+kvm_simd_error_extended:
+    push -7
+    jmp kvm_page_fault_extended
+.global kvm_general_protection_extended
+kvm_general_protection_extended:
+    cmp qword ptr [rsp], 0
+    jne kvm_unhandled
+    mov qword ptr [rsp], -2
+    jmp kvm_page_fault_extended
+
 .global kvm_page_fault
 .global kvm_general_protection
 kvm_general_protection:
@@ -128,57 +270,8 @@ kvm_general_protection:
 
 kvm_page_fault:
     /* IST stack is 16-byte aligned before its six-qword hardware frame. */
-    sub rsp, 928
-    mov [rsp+0], rax
-    mov [rsp+8], rcx
-    mov [rsp+16], rdx
-    mov [rsp+24], rbx
-    mov [rsp+40], rbp
-    mov [rsp+48], rsi
-    mov [rsp+56], rdi
-    mov [rsp+64], r8
-    mov [rsp+72], r9
-    mov [rsp+80], r10
-    mov [rsp+88], r11
-    mov [rsp+96], r12
-    mov [rsp+104], r13
-    mov [rsp+112], r14
-    mov [rsp+120], r15
-    mov rax, [rsp+960]
-    mov [rsp+32], rax
-    mov rax, [rsp+936]
-    mov [rsp+128], rax
-    mov rax, [rsp+952]
-    mov [rsp+136], rax
-    mov rax, [rsp+928]
-    mov [rsp+144], rax
-    mov rax, cr2
-    mov [rsp+152], rax
-    /* CR0.TS as found goes in FXSAVE's software bytes. */
-    mov rax, cr0
-    mov [rsp+624], al
-    clts
-    fxsave64 [rsp+160]
-    vextractf128 [rsp+672], ymm0, 1
-    vextractf128 [rsp+688], ymm1, 1
-    vextractf128 [rsp+704], ymm2, 1
-    vextractf128 [rsp+720], ymm3, 1
-    vextractf128 [rsp+736], ymm4, 1
-    vextractf128 [rsp+752], ymm5, 1
-    vextractf128 [rsp+768], ymm6, 1
-    vextractf128 [rsp+784], ymm7, 1
-    vextractf128 [rsp+800], ymm8, 1
-    vextractf128 [rsp+816], ymm9, 1
-    vextractf128 [rsp+832], ymm10, 1
-    vextractf128 [rsp+848], ymm11, 1
-    vextractf128 [rsp+864], ymm12, 1
-    vextractf128 [rsp+880], ymm13, 1
-    vextractf128 [rsp+896], ymm14, 1
-    vextractf128 [rsp+912], ymm15, 1
-    fninit
-    ldmxcsr [rip + kvm_c_mxcsr]
-    vzeroupper
-    cld
+    SAVE_CONTEXT
+    C_STATE
     mov rdi, rsp
     call kvm_resident_page_fault
     test al, al
@@ -190,6 +283,26 @@ kvm_page_fault:
     mov rdi, rsp
     jmp kvm_resume_fault_context
 
+.global kvm_page_fault_extended
+kvm_page_fault_extended:
+    /* IST stack is 16-byte aligned before its six-qword hardware frame. */
+    /* The IST tops are lifted 48 bytes for these entries: the context starts on 64 bytes, its area under it. */
+    SAVE_CONTEXT
+    SAVE_EXTENDED rsp
+    C_STATE
+    mov rdi, rsp
+    sub rsp, 2240
+    call kvm_resident_page_fault
+    add rsp, 2240
+    test al, al
+    jz kvm_unhandled_context
+    cmp qword ptr [rsp+928], -4
+    je kvm_resume_in_place_extended
+    cmp qword ptr [rsp+928], -5
+    je kvm_resume_in_place_extended
+    mov rdi, rsp
+    jmp kvm_resume_fault_context_extended
+
 kvm_resume_in_place:
     mov rax, [rsp+128]
     mov [rsp+936], rax
@@ -197,23 +310,42 @@ kvm_resume_in_place:
     mov [rsp+952], rax
     mov rax, [rsp+32]
     mov [rsp+960], rax
-    fxrstor64 [rsp+160]
-    vinsertf128 ymm0, ymm0, [rsp+672], 1
-    vinsertf128 ymm1, ymm1, [rsp+688], 1
-    vinsertf128 ymm2, ymm2, [rsp+704], 1
-    vinsertf128 ymm3, ymm3, [rsp+720], 1
-    vinsertf128 ymm4, ymm4, [rsp+736], 1
-    vinsertf128 ymm5, ymm5, [rsp+752], 1
-    vinsertf128 ymm6, ymm6, [rsp+768], 1
-    vinsertf128 ymm7, ymm7, [rsp+784], 1
-    vinsertf128 ymm8, ymm8, [rsp+800], 1
-    vinsertf128 ymm9, ymm9, [rsp+816], 1
-    vinsertf128 ymm10, ymm10, [rsp+832], 1
-    vinsertf128 ymm11, ymm11, [rsp+848], 1
-    vinsertf128 ymm12, ymm12, [rsp+864], 1
-    vinsertf128 ymm13, ymm13, [rsp+880], 1
-    vinsertf128 ymm14, ymm14, [rsp+896], 1
-    vinsertf128 ymm15, ymm15, [rsp+912], 1
+    RESTORE_VECTORS rsp
+    test byte ptr [rsp+624], 8
+    jz 1f
+    cmp byte ptr [rip + x86_guest_ts], 0
+    je 1f
+    mov rax, cr0
+    or rax, 8
+    mov cr0, rax
+1:
+    mov rax, [rsp+0]
+    mov rcx, [rsp+8]
+    mov rdx, [rsp+16]
+    mov rbx, [rsp+24]
+    mov rbp, [rsp+40]
+    mov rsi, [rsp+48]
+    mov rdi, [rsp+56]
+    mov r8, [rsp+64]
+    mov r9, [rsp+72]
+    mov r10, [rsp+80]
+    mov r11, [rsp+88]
+    mov r12, [rsp+96]
+    mov r13, [rsp+104]
+    mov r14, [rsp+112]
+    mov r15, [rsp+120]
+    add rsp, 936
+    iretq
+
+kvm_resume_in_place_extended:
+    mov rax, [rsp+128]
+    mov [rsp+936], rax
+    mov rax, [rsp+136]
+    mov [rsp+952], rax
+    mov rax, [rsp+32]
+    mov [rsp+960], rax
+    RESTORE_VECTORS rsp
+    RESTORE_EXTENDED rsp
     test byte ptr [rsp+624], 8
     jz 1f
     cmp byte ptr [rip + x86_guest_ts], 0
@@ -245,23 +377,49 @@ kvm_resume_fault_context:
     /* The resumed code may keep live data in its red zone. IRETQ restores the context's IF. */
     cli
     mov r11, rdi
-    fxrstor64 [r11+160]
-    vinsertf128 ymm0, ymm0, [r11+672], 1
-    vinsertf128 ymm1, ymm1, [r11+688], 1
-    vinsertf128 ymm2, ymm2, [r11+704], 1
-    vinsertf128 ymm3, ymm3, [r11+720], 1
-    vinsertf128 ymm4, ymm4, [r11+736], 1
-    vinsertf128 ymm5, ymm5, [r11+752], 1
-    vinsertf128 ymm6, ymm6, [r11+768], 1
-    vinsertf128 ymm7, ymm7, [r11+784], 1
-    vinsertf128 ymm8, ymm8, [r11+800], 1
-    vinsertf128 ymm9, ymm9, [r11+816], 1
-    vinsertf128 ymm10, ymm10, [r11+832], 1
-    vinsertf128 ymm11, ymm11, [r11+848], 1
-    vinsertf128 ymm12, ymm12, [r11+864], 1
-    vinsertf128 ymm13, ymm13, [r11+880], 1
-    vinsertf128 ymm14, ymm14, [r11+896], 1
-    vinsertf128 ymm15, ymm15, [r11+912], 1
+    RESTORE_VECTORS r11
+    test byte ptr [r11+624], 8
+    jz 2f
+    cmp byte ptr [rip + x86_guest_ts], 0
+    je 2f
+    mov rax, cr0
+    or rax, 8
+    mov cr0, rax
+2:
+    lea r10, [rip + kvm_iret_frame]
+    mov rax, [r11+128]
+    mov [r10+0], rax            /* RIP */
+    mov qword ptr [r10+8], 8    /* CS */
+    mov rax, [r11+136]
+    mov [r10+16], rax           /* RFLAGS */
+    mov rax, [r11+32]
+    mov [r10+24], rax           /* RSP */
+    mov qword ptr [r10+32], 0x10 /* SS */
+    mov rsp, r10
+    mov rax, [r11+0]
+    mov rcx, [r11+8]
+    mov rdx, [r11+16]
+    mov rbx, [r11+24]
+    mov rbp, [r11+40]
+    mov rsi, [r11+48]
+    mov rdi, [r11+56]
+    mov r8, [r11+64]
+    mov r9, [r11+72]
+    mov r10, [r11+80]
+    mov r12, [r11+96]
+    mov r13, [r11+104]
+    mov r14, [r11+112]
+    mov r15, [r11+120]
+    mov r11, [r11+88]
+    iretq
+
+.global kvm_resume_fault_context_extended
+kvm_resume_fault_context_extended:
+    /* The resumed code may keep live data in its red zone. IRETQ restores the context's IF. */
+    cli
+    mov r11, rdi
+    RESTORE_VECTORS r11
+    RESTORE_EXTENDED r11
     test byte ptr [r11+624], 8
     jz 2f
     cmp byte ptr [rip + x86_guest_ts], 0

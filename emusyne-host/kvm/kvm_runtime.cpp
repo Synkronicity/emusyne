@@ -51,7 +51,19 @@ extern "C" void kvm_simd_error();
 extern "C" void kvm_device_not_available();
 extern "C" void kvm_page_fault();
 extern "C" void kvm_general_protection();
+// The same entries for a host with AVX-512's state (kvm_extended_state): they save it as well.
+extern "C" void kvm_timer_interrupt_extended();
+extern "C" void kvm_wake_interrupt_extended();
+extern "C" void kvm_divide_error_extended();
+extern "C" void kvm_debug_trap_extended();
+extern "C" void kvm_x87_error_extended();
+extern "C" void kvm_simd_error_extended();
+extern "C" void kvm_device_not_available_extended();
+extern "C" void kvm_page_fault_extended();
+extern "C" void kvm_general_protection_extended();
 extern "C" {
+bool kvm_extended_state = false;
+uint32_t kvm_extended_parts[3][2] = {};
 extern const uint32_t kvm_c_mxcsr = 0x1F80;
 // The flush stub's list: the guard pages a stopped VP invalidates before it goes on (0: none).
 uint64_t kvm_guard_flush[kvm::guard_pages] = {};
@@ -688,7 +700,7 @@ void segment(kvm_segment &s, uint16_t selector, bool code, uint64_t base) {
     if (code) { s.type = 0xb; s.l = 1; } else { s.type = 0x3; s.db = 1; }
 }
 
-void report_context(const fault_context &c) {
+void report_context(const host_memory::x86_64_fault_context &c) {
     Dl_info info{};
     const bool named = dladdr(reinterpret_cast<void *>(c.pc), &info) && info.dli_sname;
     std::fprintf(stderr, "[kvm] unhandled resident fault: pc=%llx (%s+%#llx) error=%llx address=%llx flags=%llx\n",
@@ -710,7 +722,26 @@ void dump_vcpu(const char *why) {
 }
 } // namespace
 
-extern "C" bool kvm_resident_page_fault(fault_context *context) {
+// XSAVEC's compacted layout of components 5-7 (CPUID 0Dh: subleaf 1 for XSAVEC, 5-7 for each one's size and
+// whether it starts on 64 bytes), in kvm_extended_parts.
+static bool lay_out_extended_state() {
+    unsigned a, b, c, d;
+    __cpuid_count(0xd, 1, a, b, c, d);
+    if (!(a & 2)) return false;
+    uint32_t at = 576;
+    for (unsigned n = 0; n < 3; ++n) {
+        __cpuid_count(0xd, 5 + n, a, b, c, d);
+        if (c & 2) at = (at + 63) & ~63u;
+        kvm_extended_parts[n][0] = at;
+        kvm_extended_parts[n][1] = a;
+        at += a;
+    }
+    return at <= kvm_extended_holder::area_bytes;
+}
+
+// The entry's frame is a kvm_fault_context's context part, its AVX-512 area below it (kvm_entry.S).
+extern "C" bool kvm_resident_page_fault(host_memory::x86_64_fault_context *frame) {
+    fault_context *context = static_cast<fault_context *>(frame);
     if (context->error == fault_context::timer_interrupt) return resident_timer_interrupt(*context);
     if (context->error == fault_context::wake_interrupt) return resident_wake_interrupt(*context);
     state.faults++;
@@ -938,26 +969,54 @@ bool initialize() {
     if (!give_range(reinterpret_cast<uintptr_t>(state.arena), arena_bytes, true, false) ||
         !give_range(reinterpret_cast<uintptr_t>(state.stack), stack_bytes, true, false)) return false;
 
+    uint32_t lo, hi;
+    asm volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    const uint64_t host_xcr0 = (uint64_t(hi) << 32) | lo;
+    // The fault entry saves FXSAVE's state and the YMM upper halves, and on a host whose XCR0 enables AVX-512's
+    // (opmask, ZMM_Hi256, Hi16_ZMM) that too (kvm_extended_state). AMX's tile state and APX's registers it does
+    // not save: refused, rather than corrupted silently in a function a fault interrupts.
+    constexpr uint64_t avx512_state = 7ull << 5, unsaved_state = 7ull << 17;
+    if (host_xcr0 & unsaved_state) {
+        std::fprintf(stderr, "[kvm] this host's XCR0 (%llx) enables AMX/APX state the resident fault path does not save "
+                             "yet: the KVM runtime is not available here\n",
+                     (unsigned long long)host_xcr0);
+        return false;
+    }
+    kvm_extended_state = false;
+    if (host_xcr0 & avx512_state) {
+        if ((host_xcr0 & avx512_state) != avx512_state || !lay_out_extended_state()) {
+            std::fprintf(stderr, "[kvm] this host's XCR0 (%llx) enables AVX-512 state without XSAVEC or all of its "
+                                 "parts: the KVM runtime is not available here\n",
+                         (unsigned long long)host_xcr0);
+            return false;
+        }
+        kvm_extended_state = true;
+    }
+    const bool extended = kvm_extended_state;
+    // The extended entries put the context at a 64-byte boundary, the AVX-512 area under it: each IST stack's top
+    // sits 48 bytes (the hardware's frame and the error word) and the context's 928 above one.
+    const uintptr_t ist_lift = extended ? 48 : 0;
+
     // GDT: null, 64-bit code 0x08, data 0x10, TSS 0x18.
     auto put = [](size_t offset, uint64_t value) { std::memcpy(state.arena + offset, &value, sizeof value); };
     put(8, 0x00af9b000000ffffull); put(16, 0x00cf93000000ffffull);
     const auto tss = reinterpret_cast<uintptr_t>(state.arena + 0x2000);
     put(24, 103 | ((tss & 0xffffff) << 16) | (0x89ull << 40) | ((tss & 0xff000000ull) << 32));
     put(32, tss >> 32);
-    put(0x2000 + 36, reinterpret_cast<uintptr_t>(state.arena + 0x40000)); // IST1
-    put(0x2000 + 44, reinterpret_cast<uintptr_t>(state.arena + 0x140000)); // IST2
+    put(0x2000 + 36, reinterpret_cast<uintptr_t>(state.arena + 0x40000) - ist_lift); // IST1
+    put(0x2000 + 44, reinterpret_cast<uintptr_t>(state.arena + 0x140000) - ist_lift); // IST2
     const uint16_t no_io_bitmap = 104;
     std::memcpy(state.arena + 0x2000 + 102, &no_io_bitmap, sizeof no_io_bitmap);
     for (unsigned v = 0; v < 256; ++v) gate(v, &kvm_unhandled, 1);
-    gate(0, &kvm_divide_error, 1);
-    gate(1, &kvm_debug_trap, 1);
-    gate(13, &kvm_general_protection, 1);
-    gate(14, &kvm_page_fault, 1);
-    gate(16, &kvm_x87_error, 1);
-    gate(19, &kvm_simd_error, 1);
-    gate(7, &kvm_device_not_available, 1);
-    gate(apic_timer_vector, &kvm_timer_interrupt, 2);
-    gate(apic_wake_vector, &kvm_wake_interrupt, 2);
+    gate(0, extended ? &kvm_divide_error_extended : &kvm_divide_error, 1);
+    gate(1, extended ? &kvm_debug_trap_extended : &kvm_debug_trap, 1);
+    gate(13, extended ? &kvm_general_protection_extended : &kvm_general_protection, 1);
+    gate(14, extended ? &kvm_page_fault_extended : &kvm_page_fault, 1);
+    gate(16, extended ? &kvm_x87_error_extended : &kvm_x87_error, 1);
+    gate(19, extended ? &kvm_simd_error_extended : &kvm_simd_error, 1);
+    gate(7, extended ? &kvm_device_not_available_extended : &kvm_device_not_available, 1);
+    gate(apic_timer_vector, extended ? &kvm_timer_interrupt_extended : &kvm_timer_interrupt, 2);
+    gate(apic_wake_vector, extended ? &kvm_wake_interrupt_extended : &kvm_wake_interrupt, 2);
     gate(apic_spurious_vector, &kvm_spurious_interrupt, 2);
 
     state.vcpu = ioctl(state.vm, KVM_CREATE_VCPU, 0);
@@ -998,22 +1057,8 @@ bool initialize() {
     sregs.cr0 = 0x80050033; // PG WP NE ET MP PE
     sregs.efer = 0x1 | 0x100 | 0x400 | 0x800; // SCE LME LMA NXE
     if (ioctl(state.vcpu, KVM_SET_SREGS, &sregs) < 0) return fail("KVM_SET_SREGS");
-    uint32_t lo, hi;
-    asm volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
-    // The fault path saves FXSAVE and the YMM upper halves (kvm_entry.S). A host whose XCR0 enables
-    // AVX-512 (opmask, ZMM_Hi256, Hi16_ZMM) or AMX/APX state has ifuncs that use it, which a handler's
-    // C code would clobber in an interrupted function: refused, rather than corrupted silently.
-    // TODO(linux-kvm): XSAVE/XRSTOR under the XCR0 mask in kvm_entry.S for those hosts.
-    const uint64_t host_xcr0 = (uint64_t(hi) << 32) | lo;
-    constexpr uint64_t unsaved_state = (7ull << 5) | (7ull << 17); // AVX-512; AMX tile cfg/data; APX
-    if (host_xcr0 & unsaved_state) {
-        std::fprintf(stderr, "[kvm] this host's XCR0 (%llx) enables AVX-512/AMX/APX state the resident fault "
-                             "path does not save yet: the KVM runtime is not available here\n",
-                     (unsigned long long)host_xcr0);
-        return false;
-    }
     kvm_xcrs xcrs{};
-    xcrs.nr_xcrs = 1; xcrs.xcrs[0].xcr = 0; xcrs.xcrs[0].value = (uint64_t(hi) << 32) | lo;
+    xcrs.nr_xcrs = 1; xcrs.xcrs[0].xcr = 0; xcrs.xcrs[0].value = host_xcr0;
     if (ioctl(state.vcpu, KVM_SET_XCRS, &xcrs) < 0) return fail("KVM_SET_XCRS");
     struct { kvm_msrs header; kvm_msr_entry entries[4]; } msrs{};
     msrs.header.nmsrs = 4;
@@ -1205,7 +1250,8 @@ int enter(int (*fn)(void *), void *arg) {
                     return -1;
                 }
                 case 0xEB: {
-                    const auto &unclaimed = *reinterpret_cast<const fault_context *>(r.rsp);
+                    // RSP: the context part (kvm_entry.S, pc_kvm.cpp's fault_fatal).
+                    const auto &unclaimed = *reinterpret_cast<const host_memory::x86_64_fault_context *>(r.rsp);
                     report_context(unclaimed);
                     char reason[160];
                     std::snprintf(reason, sizeof reason, "a fault nothing claimed, error %#llx at %#llx, pc %#llx",

@@ -7,7 +7,46 @@
 
 namespace kvm {
 using enum host_memory::x86_64_gpr;
-using fault_context = host_memory::x86_64_fault_context;
+// A host whose XCR0 enables AVX-512's state (opmask, ZMM_Hi256, Hi16_ZMM: components 5-7) has glibc string
+// functions that keep values in zmm16-31 and the k registers, and resident code calls them: a fault inside one,
+// handled in C that calls them too, would come back to clobbered registers. There the fault entry saves those
+// components (XSAVEC's compacted form) just below the context it fills, and every resume restores them; a
+// context keeps its area with it wherever it is copied. Set once, before the VM first runs; elsewhere the area
+// is never touched and the entry and exits are the plain ones.
+extern "C" bool kvm_extended_state;
+// Each component's offset and size in the compacted area, 5 to 7, from CPUID leaf 0Dh.
+extern "C" uint32_t kvm_extended_parts[3][2];
+struct kvm_extended_holder {
+    // 576 bytes of legacy region and header, then 64 + 512 + 1024 for the components; 64-byte aligned, as
+    // XSAVEC needs. Only the header and the components in use are ever read or written.
+    static constexpr size_t area_bytes = 2240;
+    alignas(64) unsigned char area[area_bytes];
+    kvm_extended_holder() {
+        if (kvm_extended_state) std::memset(area + 512, 0, 64); // the header: nothing saved, XRSTOR gives init state
+    }
+    kvm_extended_holder(const kvm_extended_holder &other) {
+        if (kvm_extended_state) take(other);
+    }
+    kvm_extended_holder &operator=(const kvm_extended_holder &other) {
+        if (kvm_extended_state && this != &other) take(other);
+        return *this;
+    }
+    // The header (XSTATE_BV, XCOMP_BV and its reserved bytes) and the components it marks as saved.
+    void take(const kvm_extended_holder &other) {
+        std::memcpy(area + 512, other.area + 512, 64);
+        uint64_t saved;
+        std::memcpy(&saved, other.area + 512, sizeof saved);
+        for (unsigned n = 0; n < 3; ++n)
+            if (saved & (uint64_t{32} << n))
+                std::memcpy(area + kvm_extended_parts[n][0], other.area + kvm_extended_parts[n][0], kvm_extended_parts[n][1]);
+    }
+};
+// The context the fault entry fills, with the AVX-512 area just below it (kvm_entry.S: the entry puts the
+// context part at RSP, under the hardware's frame, and the area at RSP - area_bytes).
+struct alignas(64) kvm_fault_context : kvm_extended_holder, host_memory::x86_64_fault_context {};
+static_assert(sizeof(kvm_extended_holder) == kvm_extended_holder::area_bytes);
+static_assert(sizeof(kvm_fault_context) == 3200); // 2240 + 928, to a multiple of 64
+using fault_context = kvm_fault_context;
 // SysV keeps 128 bytes below RSP: the red zone.
 constexpr uint64_t red_zone_bytes = 128;
 // The faulting code continues in fn(argument) on its own stack, with C's floating point and
@@ -58,7 +97,14 @@ bool initialized();
 struct memory_stats { uint64_t faults{}, mappings{}, table_bytes{}, service_flushes{}; };
 memory_stats get_memory_stats();
 bool add_runtime_modules();
-extern "C" [[noreturn]] void kvm_resume_fault_context(const fault_context *);
+// The exits take the context part; kvm_resume_fault_context_extended restores the AVX-512 area below it too.
+// Resume through resume_fault_context, which picks the one the host needs.
+extern "C" [[noreturn]] void kvm_resume_fault_context(const host_memory::x86_64_fault_context *);
+extern "C" [[noreturn]] void kvm_resume_fault_context_extended(const host_memory::x86_64_fault_context *);
+[[noreturn]] inline void resume_fault_context(const fault_context *context) {
+    if (kvm_extended_state) kvm_resume_fault_context_extended(context);
+    kvm_resume_fault_context(context);
+}
 
 // KVM's dirty logging: pages are write-protected, so the VM's first write costs an in-kernel
 // fault and the rest run as before.

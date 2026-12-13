@@ -74,7 +74,71 @@ struct suite {
     int service_result{-1}, service_value{};
     uint64_t timer_start{}, timer_wait{};
     bool not_ours_case{};
+    // AVX-512's registers across a fault (avx512_case).
+    bool avx512_ran{};
+    unsigned avx512_faults{};
 } s;
+
+#if defined(__x86_64__) && !defined(_WIN32)
+#define CONFORMANCE_AVX512 1
+#include <cpuid.h>
+// zmm0-31 and k0-k7, as stored and loaded below.
+struct alignas(64) avx512_registers {
+    uint64_t k[8];
+    uint64_t z[32][8];
+};
+avx512_registers avx512_set, avx512_seen;
+
+// Whether code here may use AVX-512's registers: the CPU has them and XCR0, as this code sees it, enables their
+// state (inside a VM, the VM's).
+bool avx512_here() {
+    unsigned a, b, c, d;
+    if (!__get_cpuid_count(7, 0, &a, &b, &c, &d) || !(b & (1u << 16)) || !(b & (1u << 30))) return false; // F, BW
+    if (!__get_cpuid(1, &a, &b, &c, &d) || !(c & (1u << 27))) return false; // OSXSAVE
+    uint32_t lo, hi;
+    asm volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    return (lo & 0xe6) == 0xe6;
+}
+
+// The fault handler's own C, standing in for glibc's EVEX string functions: every one of the registers changed.
+__attribute__((target("avx512f,avx512bw"))) void avx512_clobber() {
+    asm volatile("kxnorq %%k0, %%k0, %%k1\n kxnorq %%k0, %%k0, %%k2\n kxnorq %%k0, %%k0, %%k3\n kxnorq %%k0, %%k0, %%k4\n"
+                 "kxnorq %%k0, %%k0, %%k5\n kxnorq %%k0, %%k0, %%k6\n kxnorq %%k0, %%k0, %%k7\n"
+#define Z(n) "vpternlogd $0xff, %%zmm" #n ", %%zmm" #n ", %%zmm" #n "\n"
+                 Z(0) Z(1) Z(2) Z(3) Z(4) Z(5) Z(6) Z(7) Z(8) Z(9) Z(10) Z(11) Z(12) Z(13) Z(14) Z(15)
+                 Z(16) Z(17) Z(18) Z(19) Z(20) Z(21) Z(22) Z(23) Z(24) Z(25) Z(26) Z(27) Z(28) Z(29) Z(30) Z(31)
+#undef Z
+                 ::: "k1", "k2", "k3", "k4", "k5", "k6", "k7", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6",
+                 "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "xmm16", "xmm17", "xmm18",
+                 "xmm19", "xmm20", "xmm21", "xmm22", "xmm23", "xmm24", "xmm25", "xmm26", "xmm27", "xmm28", "xmm29",
+                 "xmm30", "xmm31");
+}
+
+// avx512_set into the registers, a store into the read-only page between, the registers into avx512_seen.
+__attribute__((target("avx512f,avx512bw"))) void avx512_across_a_fault(volatile uint32_t *read_only) {
+    asm volatile(
+#define K(n) "kmovq " #n "*8(%[set]), %%k" #n "\n"
+        K(1) K(2) K(3) K(4) K(5) K(6) K(7)
+#undef K
+#define Z(n) "vmovdqu64 64+" #n "*64(%[set]), %%zmm" #n "\n"
+        Z(0) Z(1) Z(2) Z(3) Z(4) Z(5) Z(6) Z(7) Z(8) Z(9) Z(10) Z(11) Z(12) Z(13) Z(14) Z(15)
+        Z(16) Z(17) Z(18) Z(19) Z(20) Z(21) Z(22) Z(23) Z(24) Z(25) Z(26) Z(27) Z(28) Z(29) Z(30) Z(31)
+#undef Z
+        "movl $0x5eed0005, (%[page])\n"
+#define K(n) "kmovq %%k" #n ", " #n "*8(%[seen])\n"
+        K(1) K(2) K(3) K(4) K(5) K(6) K(7)
+#undef K
+#define Z(n) "vmovdqu64 %%zmm" #n ", 64+" #n "*64(%[seen])\n"
+        Z(0) Z(1) Z(2) Z(3) Z(4) Z(5) Z(6) Z(7) Z(8) Z(9) Z(10) Z(11) Z(12) Z(13) Z(14) Z(15)
+        Z(16) Z(17) Z(18) Z(19) Z(20) Z(21) Z(22) Z(23) Z(24) Z(25) Z(26) Z(27) Z(28) Z(29) Z(30) Z(31)
+#undef Z
+        ::[set] "r"(&avx512_set), [seen] "r"(&avx512_seen), [page] "r"(read_only)
+        : "memory", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5",
+          "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "xmm16", "xmm17",
+          "xmm18", "xmm19", "xmm20", "xmm21", "xmm22", "xmm23", "xmm24", "xmm25", "xmm26", "xmm27", "xmm28",
+          "xmm29", "xmm30", "xmm31");
+}
+#endif
 
 uint8_t *page_at(unsigned n) { return s.window + n * s.page; }
 
@@ -86,6 +150,14 @@ fault_result on_fault(void *, uint64_t address, fault_access access, context &c)
         if (s.mapping.protect(page_at(0), s.page, PROT_READ | PROT_WRITE)) return fault_result::not_ours;
         return fault_result::retry;
     }
+#if CONFORMANCE_AVX512
+    if (at >= page_at(2) && at < page_at(3)) { // the AVX-512 case's page: C that changes the registers, then open it
+        s.avx512_faults++;
+        avx512_clobber();
+        if (s.mapping.protect(page_at(2), s.page, PROT_READ | PROT_WRITE)) return fault_result::not_ours;
+        return fault_result::retry;
+    }
+#endif
     if (at >= page_at(32) && at < page_at(33)) {
         if (s.not_ours_case) {
             s.unowned_faults++;
@@ -159,6 +231,18 @@ int body(void *) {
         s.service_result = s.host->call_service(3, &request);
         s.service_value = request.value;
     }
+#if CONFORMANCE_AVX512
+    // AVX-512's registers across a fault, where this code may use them: the backing's second page read-only at
+    // window page 2, a store into it between setting every register and reading it back.
+    if (avx512_here() &&
+        s.mapping.map(page_at(2), s.page, PROT_READ, MAP_FIXED | MAP_SHARED, s.fd, uint64_t(s.page)) != MAP_FAILED) {
+        for (unsigned n = 0; n < 8; ++n) avx512_set.k[n] = 0x0101010101010101ull * n;
+        for (unsigned r = 0; r < 32; ++r)
+            for (unsigned q = 0; q < 8; ++q) avx512_set.z[r][q] = (uint64_t(r) << 56) | (uint64_t(q) << 48) | 0x5eed;
+        avx512_across_a_fault(reinterpret_cast<volatile uint32_t *>(page_at(2)));
+        s.avx512_ran = true;
+    }
+#endif
     // The timer, 10 ms ahead; given a second.
     if (s.host->set_timer) {
         const uint64_t hz = s.host->counter_frequency();
@@ -270,6 +354,17 @@ int main(int argc, char **argv) {
         std::printf("service: rc %d, 41 -> %d\n", s.service_result, s.service_value);
         CHECK(s.service_result == 0 && s.service_value == 42);
     } else std::printf("service: not offered\n");
+#if CONFORMANCE_AVX512
+    if (s.avx512_ran) {
+        unsigned wrong = 0;
+        for (unsigned n = 1; n < 8; ++n) wrong += avx512_seen.k[n] != avx512_set.k[n];
+        for (unsigned r = 0; r < 32; ++r) wrong += std::memcmp(avx512_seen.z[r], avx512_set.z[r], 64) != 0;
+        std::printf("avx-512: %u faults, %u of k1-k7 and zmm0-31 changed across them\n", s.avx512_faults, wrong);
+        CHECK(s.avx512_faults == 1 && wrong == 0);
+    } else std::printf("avx-512: not usable here\n");
+#else
+    std::printf("avx-512: not tested on this host\n");
+#endif
     if (host->set_timer) {
         const uint64_t hz = host->counter_frequency();
         const double ms = hz ? 1000.0 * static_cast<double>(s.fired_at - s.timer_start) / static_cast<double>(hz) : -1;
