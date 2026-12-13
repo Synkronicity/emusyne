@@ -2075,13 +2075,22 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                     if (std::find(joined.begin(), joined.end(), q.region) != joined.end()) q.region = p.region;
             }
             // One entry a destination where carried on: the resolve into one pending already stands
-            // for both until it retires, and the copy holds more than one resolve (no picture of
-            // it). Else its own entry (a whole surface over a pending one not GPU-kept).
+            // for both until it retires. Else its own entry (a whole surface over a pending one not
+            // GPU-kept). The copy holds more than one resolve, but a texture links to the picture
+            // only where it is exactly the newest resolve's rectangle (its size, pitch and origin:
+            // the same texels), and the renderer makes each resolve's picture in command order, so
+            // the newest's picture stands for such a read (XBOX360_CHAIN_PICTURES=0: none, as before:
+            // Tomb Raider's bloom chain, resolving into the same few destinations again and again,
+            // decoded each read from the GPU copy, ~1,100 a second in its storm).
+            static const bool chain_pictures = [] {
+                const char *v = test_env("XBOX360_CHAIN_PICTURES");
+                return !v || v[0] != '0';
+            }();
             const auto same = std::find_if(pending.begin(), pending.end(), [&](const pending_surface &q) { return q.begin == p.begin; });
             if (same == pending.end() || !chained) pending.push_back(p);
             else {
                 p.end = std::max(p.end, same->end);
-                p.picture = false;
+                if (!chain_pictures) p.picture = false;
                 *same = p;
             }
             if (p.kept && port.kept_pages) port.kept_pages(port.context, p.begin, static_cast<u32>(std::min<u64>(p.end, 0xffffffffu)), true);
