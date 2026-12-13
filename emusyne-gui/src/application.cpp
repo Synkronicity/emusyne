@@ -14740,7 +14740,9 @@ void imgui_emusyne_app::load_media_into_slot(physical_io_device &pio, const char
     jsm::systems system = fsys->sys->kind;
     EmuThread::Guard mtg(emu_thread); // MT: tray cycle + store rebind must not race the emu worker
     if (!insert_media_with_recording(pio, path, false)) {
-        show_app_notice("Could not attach media", "The selected file could not be attached to this device.");
+        show_app_notice("Could not attach media", fsys->media_refusal.empty()
+                                                      ? "The selected file could not be attached to this device."
+                                                      : std::string(path) + "\n\n" + fsys->media_refusal + ".");
         return;
     }
     const resource_description *resource = fsys->machine && fsys->machine->devices
@@ -15011,10 +15013,14 @@ bool imgui_emusyne_app::preparing_xbox_shaders()
 
 void imgui_emusyne_app::finish_load_post_steps(jsm::systems system, const char *path, bool is_folder)
 {
-    // A hard disk another program has open (xemu) is not opened, and the machine does not start.
+    // A hard disk another program has open (xemu), or a disc the drive does not read (a CD's CHD in the Xbox's), is
+    // not opened, and the machine does not start.
     if (!fsys->worked && !fsys->media_refusal.empty()) {
         const std::string detail = std::string(path) + "\n\n" + fsys->media_refusal + ".";
-        show_app_notice("Could not open the hard disk", detail);
+        std::string extension = std::filesystem::path(path).extension().string();
+        for (char &c : extension) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        const bool disc = extension == ".chd";
+        show_app_notice(disc ? "Could not open the disc" : "Could not open the hard disk", detail);
         return;
     }
     // Apply saved runtime core options.

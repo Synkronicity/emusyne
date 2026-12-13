@@ -363,8 +363,9 @@ bool find_title_key([[maybe_unused]] const std::vector<std::string> &places,
             // A split CCI's later parts (NAME.2.cci, ...) are read with its first.
             const bool later_part = extension == ".cci" && name.size() > 6 && name[name.size() - 6] == '.' &&
                                     name[name.size() - 5] >= '2' && name[name.size() - 5] <= '9';
-            if ((extension == ".iso" || extension == ".xiso" || ((extension == ".cci" || extension == ".cso" ||
-                 extension == ".zso") && !later_part)) && it->is_regular_file(fs_error))
+            if ((extension == ".iso" || extension == ".xiso" || extension == ".chd" ||
+                 ((extension == ".cci" || extension == ".cso" || extension == ".zso") && !later_part)) &&
+                it->is_regular_file(fs_error))
                 discs.push_back(name);
         }
     }
@@ -679,8 +680,9 @@ std::function<bool(const std::string &, xbox_saves::key16 &, std::string &)> ind
             // A split CCI's later parts (NAME.2.cci, ...) are read with its first.
             const bool later_part = extension == ".cci" && name.size() > 6 && name[name.size() - 6] == '.' &&
                                     name[name.size() - 5] >= '2' && name[name.size() - 5] <= '9';
-            if ((extension == ".iso" || extension == ".xiso" || ((extension == ".cci" || extension == ".cso" ||
-                 extension == ".zso") && !later_part)) && it->is_regular_file(fs_error) &&
+            if ((extension == ".iso" || extension == ".xiso" || extension == ".chd" ||
+                 ((extension == ".cci" || extension == ".cso" || extension == ".zso") && !later_part)) &&
+                it->is_regular_file(fs_error) &&
                 std::find(discs.begin(), discs.end(), name) == discs.end())
                 discs.push_back(name);
         }

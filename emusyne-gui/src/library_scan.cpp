@@ -29,6 +29,8 @@
 #include "full_sys.h"
 #include "helpers/hardware_catalog.h"
 #include "qcow2_host.h"
+#include "disc_image.h"
+#include "xiso_loader.h"
 
 namespace fs = std::filesystem;
 
@@ -126,7 +128,8 @@ std::vector<std::string> split_fields(const std::string &line) {
     return fields;
 }
 
-constexpr const char *cache_magic = "emusyne-library 1";
+// 2: a DVD's .chd is an Xbox disc.
+constexpr const char *cache_magic = "emusyne-library 2";
 
 void lower_priority() {
 #if defined(_WIN32)
@@ -361,6 +364,11 @@ bool library_scanner::scan(const library_request &request, cached &out) {
             continue;
         }
         if (is_track(ext) && sheet_dirs.count(path.parent_path())) continue;
+        // A .chd is a CD's or a DVD's by its metadata.
+        if (ext_is(ext, ".chd") &&
+            (in_family(request, jsm::systems::XBOX) ? !xiso_chd(path.string().c_str())
+                                                     : chd_contents(path.string().c_str()) == chd_holds::dvd))
+            continue;
         // The chosen model when it takes the file, else the first of the family's that does: a .32x file is the
         // 32X's whatever the model.
         const core_mode_description *runs = chosen && accepts(*chosen, ext) ? chosen : nullptr;

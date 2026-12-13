@@ -628,6 +628,7 @@ add_executable(qcow2-tests
     src/system-tests/qcow2/write_oracle_tests.cpp
     src/system-tests/qcow2/bench.cpp
     src/system-tests/qcow2/frontend_tests.cpp
+    src/system-tests/qcow2/chd_disc_tests.cpp
     ${_qcow2_dir}/qcow2_cache.cpp
     ${_qcow2_dir}/qcow2_check.cpp
     ${_qcow2_dir}/qcow2_create.cpp
@@ -637,6 +638,7 @@ add_executable(qcow2-tests
     ${_qcow2_dir}/qcow2_write.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-lib/src/component/misc/ata/ata.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-lib/src/component/scsi/scsi_device.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-lib/src/component/scsi/scsi_audio_cd.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-lib/src/helpers/cdrom_formats.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-lib/src/helpers/resident_disk.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-lib/src/helpers/buf.cpp
@@ -646,10 +648,13 @@ add_executable(qcow2-tests
     ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/qcow2_host.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/raw_disc_source.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/disc_image.cpp
-    ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/host_memory.cpp
-    ${CMAKE_SOURCE_DIR}/emusyne-gui/vendor/miniz/miniz_tinfl.c)
+    ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/xiso_loader.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/host_memory.cpp)
 target_include_directories(qcow2-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src
-    ${CMAKE_SOURCE_DIR}/emusyne-frontend/src ${CMAKE_SOURCE_DIR}/emusyne-gui/vendor/miniz)
+    ${CMAKE_SOURCE_DIR}/emusyne-frontend/src ${CMAKE_SOURCE_DIR}/emusyne-gui/vendor/miniz
+    ${CMAKE_SOURCE_DIR}/emusyne-gui/vendor/libchdr/include)
+# miniz (its inflater for the qcow2 library, its deflater for the CHDs the tests make) and libchdr (disc_image's CHDs).
+target_link_libraries(qcow2-tests PRIVATE miniz chdr-static)
 set_property(TARGET qcow2-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
 if(BUILD_TESTING)
     add_test(NAME qcow2-fault-io COMMAND qcow2-tests fault-io)
@@ -659,6 +664,7 @@ if(BUILD_TESTING)
     add_test(NAME qcow2-write COMMAND qcow2-tests write)
     add_test(NAME qcow2-write-oracle COMMAND qcow2-tests write-oracle ${CMAKE_CURRENT_BINARY_DIR}/qcow2-write-oracle)
     add_test(NAME qcow2-frontend COMMAND qcow2-tests frontend ${CMAKE_CURRENT_BINARY_DIR}/qcow2-frontend)
+    add_test(NAME qcow2-chd COMMAND qcow2-tests chd ${CMAKE_CURRENT_BINARY_DIR}/qcow2-chd)
     set_tests_properties(qcow2-fault-io qcow2-unit qcow2-oracle qcow2-hostile qcow2-write qcow2-write-oracle
         qcow2-frontend PROPERTIES
         LABELS "storage;offline;qcow2" TIMEOUT 120 SKIP_RETURN_CODE 77)
