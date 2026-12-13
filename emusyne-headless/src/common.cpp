@@ -569,6 +569,15 @@ bool bind_headless_resource(machine_instance &machine, const run_config &cfg, st
                     backing->add_reference(file_path.filename().string().c_str(), parent.string().c_str());
                 opened = backing->files.size() == 1 && backing->files.front().reference_only;
             }
+        } else if (path_error || !std::filesystem::exists(file_path, path_error)) {
+            refusal = "there is no such file";
+        } else if (!std::filesystem::is_regular_file(file_path, path_error)) {
+            refusal = "it is not a file";
+        } else {
+            refusal = "this slot does not take " +
+                      (file_path.extension().empty() ? std::string("files without an extension")
+                                                     : file_path.extension().string() + " files") +
+                      (target.resource->frontend_disk ? " (a raw Xbox hard disk is taken whatever its extension)" : "");
         }
     } else {
         opened = build_rom_mfs(backing.get(), path, async_owner);
