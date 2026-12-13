@@ -747,4 +747,156 @@ bool parse(std::span<const u32> words, bool pixel, program &out, char *why, size
     return p.run();
 }
 
+namespace {
+// Operation names (Xenia's AluVectorOpcode and AluScalarOpcode numbering).
+constexpr const char *VECTOR_NAMES[32] = {"add", "mul", "max", "min", "seq", "sgt", "sge", "sne", "frc", "trunc", "floor",
+                                          "mad", "cndeq", "cndge", "cndgt", "dp4", "dp3", "dp2add", "cube", "max4",
+                                          "setp_eq_push", "setp_ne_push", "setp_gt_push", "setp_ge_push", "kill_eq", "kill_gt",
+                                          "kill_ge", "kill_ne", "dst", "maxa", "v30", "v31"};
+constexpr const char *SCALAR_NAMES[64] = {
+    "adds", "adds_prev", "muls", "muls_prev", "muls_prev2", "maxs", "mins", "seqs", "sgts", "sges", "snes", "frcs", "truncs",
+    "floors", "exp", "logc", "log", "rcpc", "rcpf", "rcp", "rsqc", "rsqf", "rsq", "maxas", "maxasf", "subs", "subs_prev",
+    "setp_eq", "setp_ne", "setp_gt", "setp_ge", "setp_inv", "setp_pop", "setp_clr", "setp_rstr", "kills_eq", "kills_gt",
+    "kills_ge", "kills_ne", "kills_one", "sqrt", "s41", "mulsc0", "mulsc1", "addsc0", "addsc1", "subsc0", "subsc1", "sin", "cos",
+    "retain_prev", "s51", "s52", "s53", "s54", "s55", "s56", "s57", "s58", "s59", "s60", "s61", "s62", "s63"};
+constexpr char LANE[] = "xyzw01?_";
+
+std::string mask_text(u32 mask) {
+    std::string s;
+    for (u32 i = 0; i < 4; ++i)
+        if ((mask >> i) & 1) s += LANE[i];
+    return s.empty() ? "_" : s;
+}
+std::string dest_text(u32 reg, bool exporting, bool pixel) {
+    char t[16];
+    if (!exporting) std::snprintf(t, sizeof t, "r%u", reg);
+    else if (pixel) {
+        if (reg < 4) std::snprintf(t, sizeof t, "oC%u", reg);
+        else if (reg == 61) std::snprintf(t, sizeof t, "oDepth");
+        else std::snprintf(t, sizeof t, "export%u", reg);
+    } else if (reg == 62) std::snprintf(t, sizeof t, "oPos");
+    else if (reg == 63) std::snprintf(t, sizeof t, "oPts");
+    else if (reg < 16) std::snprintf(t, sizeof t, "o%u", reg);
+    else if (reg == 32) std::snprintf(t, sizeof t, "eA");
+    else if (reg >= 33 && reg < 38) std::snprintf(t, sizeof t, "eM%u", reg - 33);
+    else std::snprintf(t, sizeof t, "export%u", reg);
+    return t;
+}
+std::string source_text(const alu::source &s, int lanes, std::vector<u32> *constants) {
+    std::string t;
+    if (s.negate) t += '-';
+    if (s.absolute) t += '|';
+    char r[32];
+    if (s.temporary) std::snprintf(r, sizeof r, "r%u", s.index);
+    else {
+        if (constants) constants->push_back(s.index);
+        if (s.relative) std::snprintf(r, sizeof r, "c[%u+%s]", s.index, s.loop_relative ? "aL" : "a0");
+        else std::snprintf(r, sizeof r, "c%u", s.index);
+    }
+    t += r;
+    if (lanes == 1) {
+        t += '.';
+        t += LANE[s.component & 3];
+    } else if (s.swizzle != std::array<u8, 4>{0, 1, 2, 3}) {
+        t += '.';
+        for (u32 i = 0; i < 4; ++i) t += LANE[s.swizzle[i] & 3];
+    }
+    if (s.absolute) t += '|';
+    return t;
+}
+std::string fetch_swizzle(const std::array<u8, 4> &d) {
+    std::string s;
+    for (u8 v : d) s += v < 4 ? LANE[v] : v == ZERO ? '0' : v == ONE ? '1' : v == KEEP ? '_' : '?';
+    return s;
+}
+} // namespace
+
+std::string listing(const program &p, u64 met, std::vector<u32> *constants) {
+    std::string out;
+    char line[512];
+    int depth = 0;
+    for (size_t n = 0; n < p.steps.size(); ++n) {
+        const step &s = p.steps[n];
+        std::string pre;
+        if (s.guard >= 0) {
+            std::snprintf(line, sizeof line, "[g%d%s] ", s.guard, runs(s, met) ? "" : " not met");
+            pre += line;
+        }
+        if (s.predicated) pre += s.condition ? "(p0) " : "(!p0) ";
+        if (s.saved) {
+            std::snprintf(line, sizeof line, "(saved %x=%x) ", s.saved, s.saved_want);
+            pre += line;
+        }
+        const std::string indent(static_cast<size_t>(2 * depth), ' ');
+        switch (s.what) {
+            case step::kind::vertex_fetch: {
+                const auto &f = s.vfetch;
+                std::snprintf(line, sizeof line, "%3zu  %s%svfetch r%u.%s, r%u.%c, vf%u (format %u, +%u dwords, stride %u%s%s%s, exp %d)\n", n,
+                              indent.c_str(), pre.c_str(), f.dst_reg, fetch_swizzle(f.dst_swizzle).c_str(), f.src_reg, LANE[f.src_component & 3],
+                              f.slot, f.format, f.offset, f.stride, f.is_signed ? ", signed" : "", f.integer ? ", integer" : "",
+                              f.index_rounded ? ", rounded" : "", f.exp_adjust);
+                break;
+            }
+            case step::kind::texture_fetch: {
+                const auto &f = s.tfetch;
+                static constexpr const char *DIM[] = {"1D", "2D", "3D", "Cube"};
+                static constexpr const char *QUERY[] = {"tfetch", "getCompTexLOD", "getWeights", "getGradients", "setGradientH", "setGradientV", "setTexLOD"};
+                std::string src;
+                for (u32 i = 0; i < 3; ++i) src += LANE[f.src_swizzle[i] & 3];
+                std::snprintf(line, sizeof line, "%3zu  %s%s%s%s r%u.%s, r%u.%s, tf%u%s%s%s%s offset (%d,%d,%d)\n", n, indent.c_str(), pre.c_str(),
+                              f.query < 7 ? QUERY[f.query] : "fetch?", DIM[f.dimension & 3], f.dst_reg, fetch_swizzle(f.dst_swizzle).c_str(),
+                              f.src_reg, src.c_str(), f.slot, f.denormalized ? " unnormalized" : "", f.explicit_lod ? " explicit LOD" : "",
+                              f.register_lod ? " register LOD" : "", f.register_gradients ? " register gradients" : "", f.offset[0], f.offset[1],
+                              f.offset[2]);
+                if (f.lod_bias) {
+                    out += line;
+                    out.pop_back();
+                    std::snprintf(line, sizeof line, ", LOD bias %d/16\n", f.lod_bias);
+                }
+                break;
+            }
+            case step::kind::alu: {
+                const alu &a = s.op;
+                const u32 vsrc = vector_sources(a.vector_op);
+                std::string v, sc;
+                // The vector half: written where its mask is (or a kill or a predicate set), else nothing.
+                if (a.vector_mask || vector_kills(a.vector_op) || vector_sets_predicate(a.vector_op) || a.vector_op == V_MAXA) {
+                    v = std::string(VECTOR_NAMES[a.vector_op & 31]) + (a.vector_clamp ? "_sat " : " ") +
+                        dest_text(a.vector_dest, a.exporting, p.pixel) + "." + mask_text(a.vector_mask);
+                    for (u32 i = 0; i < vsrc; ++i) v += ", " + source_text(a.src[i], 4, constants);
+                }
+                if (a.scalar_op != S_RETAIN_PREV || a.scalar_mask) {
+                    sc = std::string(SCALAR_NAMES[a.scalar_op & 63]) + (a.scalar_clamp ? "_sat " : " ") +
+                         dest_text(a.scalar_dest, a.exporting, p.pixel) + "." + mask_text(a.scalar_mask);
+                    if (a.scalar_operands >= 1) sc += ", " + source_text(a.scalar_a, 1, constants);
+                    if (a.scalar_operands >= 2) sc += ", " + source_text(a.scalar_b, 1, constants);
+                }
+                if (v.empty() && sc.empty()) v = "nop";
+                std::snprintf(line, sizeof line, "%3zu  %s%s%s%s%s%s\n", n, indent.c_str(), pre.c_str(), v.c_str(), (!v.empty() && !sc.empty()) ? "  +  " : "",
+                              sc.c_str(), a.export_zero ? "  (export: other lanes 0)" : "");
+                break;
+            }
+            case step::kind::export_end: std::snprintf(line, sizeof line, "%3zu  %s%smemory export\n", n, indent.c_str(), pre.c_str()); break;
+            case step::kind::save_predicate:
+                std::snprintf(line, sizeof line, "%3zu  %s%ssave p0 -> slot %u%s\n", n, indent.c_str(), pre.c_str(), s.save, s.never ? " (never reached)" : "");
+                break;
+            case step::kind::loop_start:
+                std::snprintf(line, sizeof line, "%3zu  %s%sloop i%u%s {\n", n, indent.c_str(), pre.c_str(), s.loop, s.repeat ? " (repeat)" : "");
+                ++depth;
+                break;
+            case step::kind::loop_end:
+                depth = std::max(0, depth - 1);
+                std::snprintf(line, sizeof line, "%3zu  %s%s} %s\n", n, std::string(static_cast<size_t>(2 * depth), ' ').c_str(), pre.c_str(),
+                              s.loop_break ? (s.condition ? "break if p0" : "break if !p0") : "");
+                break;
+        }
+        out += line;
+    }
+    if (constants) {
+        std::sort(constants->begin(), constants->end());
+        constants->erase(std::unique(constants->begin(), constants->end()), constants->end());
+    }
+    return out;
+}
+
 } // namespace XBOX360::XENOS::UCODE

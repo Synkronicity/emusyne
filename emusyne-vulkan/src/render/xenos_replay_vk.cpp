@@ -155,6 +155,16 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
                 std::fprintf(stderr, "[replay show] event %zu %s shader, %zu words:", n, k ? "pixel" : "vertex", sh->words.size());
                 for (size_t i = 0; i < sh->words.size(); ++i) std::fprintf(stderr, "%s%08x", i % 12 ? " " : "\n", sh->words[i]);
                 std::fprintf(stderr, "\n");
+                // Its listing (UCODE::listing) and the float constants it reads, with their values now.
+                const std::span<const u32, X::UCODE::BOOL_COUNT> bools(&cp->file[X::UCODE::BOOL_BASE], X::UCODE::BOOL_COUNT);
+                std::vector<u32> used;
+                const std::string text = X::UCODE::listing(sh->program, X::UCODE::guards_met(sh->program, bools), &used);
+                std::fprintf(stderr, "[replay show] %s shader listing:\n%s", k ? "pixel" : "vertex", text.c_str());
+                for (const u32 c : used) {
+                    const u32 *v = &cp->file[X::render_command::ALU_BASE + 4 * ((k ? 256 : 0) + c)];
+                    std::fprintf(stderr, "[replay show] %s c%u: %g %g %g %g\n", k ? "pixel" : "vertex", c, std::bit_cast<float>(v[0]),
+                                 std::bit_cast<float>(v[1]), std::bit_cast<float>(v[2]), std::bit_cast<float>(v[3]));
+                }
                 for (const auto &st : sh->program.steps) {
                     if (st.what != X::UCODE::step::kind::texture_fetch) continue;
                     const u32 *f = &cp->file[X::render_command::FETCH_BASE + 6 * st.tfetch.slot];

@@ -2,6 +2,7 @@
 #include <array>
 #include <cstddef>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "helpers/int.h"
@@ -196,5 +197,12 @@ constexpr bool runs(const step &s, u64 met) { return s.guard < 0 || ((met >> s.g
 
 // Parses a shader's words: false with `why` where it uses what is not parsed.
 bool parse(std::span<const u32> words, bool pixel, program &out, char *why, size_t why_size);
+
+// A parsed program as text, a step a line (a disassembly, for reading a game's shaders): fetches,
+// each ALU instruction's vector and scalar halves with their operands (r temporaries, c constants,
+// a0/aL addressing, -negate, |absolute|, swizzles), exports by name (oC0-oC3, oDepth, oPos, oPts,
+// o0-o15, eA, eM0-eM4), predicates, guards and loops. `met`: the draw's guards_met, steps it leaves
+// out marked. The constants it reads, `constants` (their indexes, ascending).
+std::string listing(const program &p, u64 met, std::vector<u32> *constants = nullptr);
 
 } // namespace XBOX360::XENOS::UCODE
