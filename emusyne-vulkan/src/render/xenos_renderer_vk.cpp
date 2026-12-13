@@ -808,6 +808,7 @@ bool xenos_renderer::setup(vk_context *context) {
     VkFormatProperties fp{};
     vkGetPhysicalDeviceFormatProperties(vk->phys, VK_FORMAT_D32_SFLOAT_S8_UINT, &fp);
     encoded_readback = !std::getenv("XBOX360_RESOLVE_ON_CPU");
+    if (const char *mb = std::getenv("XBOX360_DECODE_CACHE_MB")) decode_cache_budget = std::strtoull(mb, nullptr, 10) << 20;
     verify_encode = std::getenv("XBOX360_VERIFY_ENCODE") != nullptr;
     pool_log = std::getenv("XBOX360_POOL_LOG") != nullptr;
     depth_format = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) ? VK_FORMAT_D32_SFLOAT_S8_UINT
@@ -1006,6 +1007,12 @@ void xenos_renderer::teardown() {
     stencil_views.clear();
     for (auto &[key, t] : texture_cache) free_image(t.img);
     texture_cache.clear();
+    if (decode_cache_made)
+        std::fprintf(stderr, "[xenos renderer] decodes from resolves' GPU copies kept across batches: %llu made, %llu used again\n",
+                     static_cast<unsigned long long>(decode_cache_made), static_cast<unsigned long long>(decode_cache_hits));
+    for (auto &[key, d] : decode_cache) free_image(d.img);
+    decode_cache.clear();
+    decode_cache_bytes = 0;
     for (auto &[key, k] : kept_buffers) free_buffer(k.b);
     kept_buffers.clear();
     for (auto &[key, p] : pictures) {
@@ -4077,6 +4084,28 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
     std::vector<std::pair<u32, walked_memory>> walked_joined;
     // Decoded already this batch: by the copy, its write, the address and the layout.
     std::map<std::tuple<u32, u64, u32, u64>, std::pair<VkImageView, VkFormat>> decoded;
+    // The decodes kept from earlier batches: those whose copy has been written again (or is gone) dropped, then the
+    // least recently used past the budget, freed with this batch.
+    if (!decode_cache.empty()) {
+        for (auto it = decode_cache.begin(); it != decode_cache.end();) {
+            const auto m = memories.find(std::get<0>(it->first));
+            if (m == memories.end() || m->second.written != std::get<1>(it->first)) {
+                made.images.push_back(it->second.img);
+                decode_cache_bytes -= it->second.bytes;
+                it = decode_cache.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        while (decode_cache_bytes > decode_cache_budget && !decode_cache.empty()) {
+            auto oldest = decode_cache.begin();
+            for (auto it = decode_cache.begin(); it != decode_cache.end(); ++it)
+                if (it->second.used < oldest->second.used) oldest = it;
+            made.images.push_back(oldest->second.img);
+            decode_cache_bytes -= oldest->second.bytes;
+            decode_cache.erase(oldest);
+        }
+    }
     for (size_t n = 0; n < commands.size(); ++n) {
         auto &bound = textures[n];
         bound.images.fill({dummy_sampler, dummy_texture.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
@@ -4162,6 +4191,15 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                     bound.binding[slot] = used++;
                     continue;
                 }
+                // Decoded by an earlier batch from the copy as it still is (its write serial the same): that image.
+                if (const auto kept = decode_cache.find(key); !overlay && kept != decode_cache.end()) {
+                    kept->second.used = batch_number;
+                    ++decode_cache_hits;
+                    decoded[key] = {kept->second.img.view, kept->second.host};
+                    bound.images[used] = {sampler(f, !filterable(kept->second.host)), kept->second.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                    bound.binding[slot] = used++;
+                    continue;
+                }
                 pending_decode d;
                 if (!make_image(width, rows, host, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, d.img) ||
                     !make_buffer(VkDeviceSize{width} * rows * texel_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, d.texels)) {
@@ -4172,7 +4210,9 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                     vkEndCommandBuffer(cb);
                     return false;
                 }
-                made.images.push_back(d.img);
+                // Kept across batches where it can be (a whole texture from one copy), else freed with this batch.
+                const bool keep_decode = !overlay && decode_cache_budget;
+                if (!keep_decode) made.images.push_back(d.img);
                 made.buffers.push_back(d.texels);
                 if (overlay) {
                     const auto &bytes = c.memory[static_cast<size_t>(c.textures[slot])].bytes;
@@ -4215,6 +4255,12 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 d.push = {overlay ? 0u : address - home_base, width, height, pitch, faces, stride, tiled ? 1u : 0u, (f[1] >> 6) & 3,
                           static_cast<u32>(kind == 8 && host != VK_FORMAT_R16G16B16A16_UNORM ? 9 : kind), texel_log2, (f[0] & ~3u) | (f[3] & 1), home->size, std::ldexp(1.0f, static_cast<i32>(f[3] << 13) >> 26), 0, 0, 0};
                 if (!overlay) decoded[key] = {d.img.view, host};
+                if (keep_decode) {
+                    const u64 bytes = u64{width} * rows * host_bytes(host);
+                    decode_cache[key] = {d.img, host, bytes, batch_number};
+                    decode_cache_bytes += bytes;
+                    ++decode_cache_made;
+                }
                 if (times.phases) {
                     const u64 kw[4] = {home_base, home->written, address, std::get<3>(key)};
                     times.note_decode(XXH3_64bits(kw, sizeof kw));

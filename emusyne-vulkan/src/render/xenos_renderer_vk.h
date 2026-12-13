@@ -317,6 +317,18 @@ private:
         size_t bytes{};
     };
     std::unordered_map<u64, cached_texture> texture_cache;
+    // Textures decoded from a resolve's GPU copy, kept across batches (Red Dead's town decodes the same textures again
+    // batch after batch: 62% of its decodes, ~15 ms of a picture's 95): by the copy's base and write serial, the
+    // texture's address and its layout, as a batch's own (decoded). Dropped once the copy is written again or gone,
+    // and past the budget the least recently used, each freed with the batch then recording (after every batch that
+    // read it). XBOX360_DECODE_CACHE_MB (256; 0 none).
+    struct cached_decode {
+        image img;
+        VkFormat host{};
+        u64 bytes{}, used{};
+    };
+    std::map<std::tuple<u32, u64, u32, u64>, cached_decode> decode_cache;
+    u64 decode_cache_bytes{}, decode_cache_budget{256ull << 20}, decode_cache_hits{}, decode_cache_made{};
     // Vertex buffers kept by their key (render_command::vertex_keys, the command processor's
     // texture_index held_buffers): made once from the command that brings their bytes, bound as
     // they are by draws whose streams are all in one, let go with the batch that drops them
