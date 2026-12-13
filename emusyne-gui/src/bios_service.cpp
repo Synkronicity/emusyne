@@ -59,7 +59,7 @@ static std::string sha256_file(const std::string &path)
 static bios_status check_status(const firmware_file_description &spec, const std::string &sha) {
     if (sha.empty()) return bios_status::missing;
     if (spec.sha256.empty()) return bios_status::unknown_hash;
-    return sha == spec.sha256 ? bios_status::ok : bios_status::bad_hash;
+    return firmware_hash_accepted(spec, sha) ? bios_status::ok : bios_status::bad_hash;
 }
 
 static std::string working_name(std::string_view filename) {
@@ -182,10 +182,8 @@ static std::vector<ZipEntry> gather_zip_entries(const std::string &source, bool 
 }
 
 static const ZipEntry *find_zip_match(const std::vector<ZipEntry> &entries, const firmware_file_description &file) {
-    if (!file.sha256.empty()) {
-        std::string want = to_lower(std::string(file.sha256));
-        for (const ZipEntry &e : entries) if (e.sha256 == want) return &e;
-    }
+    if (!file.sha256.empty())
+        for (const ZipEntry &e : entries) if (firmware_hash_accepted(file, e.sha256)) return &e;
     for (const ZipEntry &entry : entries)
         if (entry.name == file.filename) return &entry;
     return nullptr;
@@ -219,8 +217,7 @@ static std::vector<LooseEntry> gather_loose_entries(const std::string &dir)
 static const LooseEntry *find_loose_hash_match(const std::vector<LooseEntry> &entries,
     const firmware_file_description &file) {
     if (file.sha256.empty()) return nullptr;
-    std::string want = to_lower(std::string(file.sha256));
-    for (const LooseEntry &e : entries) if (e.sha256 == want) return &e;
+    for (const LooseEntry &e : entries) if (firmware_hash_accepted(file, e.sha256)) return &e;
     return nullptr;
 }
 
@@ -457,7 +454,7 @@ bool bios_load(jsm::systems sys, const bios_sources &sources, multi_file_set &mf
             if (z.data.empty() || added_names.count(z.name)) continue;
             bool canon = false;
             for (const firmware_file_description &file : mode->firmware->files) {
-                if (!file.sha256.empty() && to_lower(std::string(file.sha256)) == z.sha256 &&
+                if (!file.sha256.empty() && firmware_hash_accepted(file, z.sha256) &&
                     added_names.count(std::string(file.filename))) {
                     canon = true;
                     break;
@@ -528,14 +525,18 @@ void BiosScan::run(std::string root)
             if (!mode.firmware) continue;
             for (const firmware_file_description &file : mode.firmware->files) {
                 if (file.sha256.empty()) continue;
-                std::string hash = to_lower(std::string(file.sha256));
-                if (!listed.insert({hash, mode.firmware->directory_id, file.filename}).second) continue;
-                by_hash[std::move(hash)].push_back({
-                    mode.system,
-                    mode.firmware->directory_id,
-                    &file,
-                    mode.label,
-                });
+                std::vector<std::string_view> accepted{file.sha256};
+                accepted.insert(accepted.end(), file.alternate_sha256.begin(), file.alternate_sha256.end());
+                for (const std::string_view known : accepted) {
+                    std::string hash = to_lower(std::string(known));
+                    if (!listed.insert({hash, mode.firmware->directory_id, file.filename}).second) continue;
+                    by_hash[std::move(hash)].push_back({
+                        mode.system,
+                        mode.firmware->directory_id,
+                        &file,
+                        mode.label,
+                    });
+                }
             }
         }
     }

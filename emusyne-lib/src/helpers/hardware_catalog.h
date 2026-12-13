@@ -309,7 +309,27 @@ struct firmware_file_description {
     bool optional{};
     bool writable{};
     std::span<const config_dependency_description> dependencies{};
+    // Other dumps the file may be (another build of the same chip's contents), taken as it.
+    std::span<const std::string_view> alternate_sha256{};
 };
+
+// Whether a file of this sha256 (hex, either case) is the catalog's file: its own hash or one of its alternates.
+inline bool firmware_hash_accepted(const firmware_file_description &file, std::string_view sha256) {
+    const auto same = [&](std::string_view known) {
+        if (known.size() != sha256.size() || known.empty()) return false;
+        for (size_t n = 0; n < known.size(); ++n) {
+            char a = known[n], b = sha256[n];
+            if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+            if (a != b) return false;
+        }
+        return true;
+    };
+    if (same(file.sha256)) return true;
+    for (const std::string_view alternate : file.alternate_sha256)
+        if (same(alternate)) return true;
+    return false;
+}
 
 struct firmware_description {
     std::string_view directory_id{};

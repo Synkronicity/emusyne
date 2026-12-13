@@ -705,7 +705,10 @@ bool hardware_catalog::validate(catalog_error &error) const
                 for (size_t index = 0; index < mode.firmware->files.size(); ++index) {
                     const firmware_file_description &file = mode.firmware->files[index];
                     if (file.filename.empty() || file.label.empty() ||
-                        (!file.sha256.empty() && file.sha256.size() != 64))
+                        (!file.sha256.empty() && file.sha256.size() != 64) ||
+                        (!file.alternate_sha256.empty() && file.sha256.empty()) ||
+                        std::any_of(file.alternate_sha256.begin(), file.alternate_sha256.end(),
+                                    [](std::string_view alternate) { return alternate.size() != 64; }))
                         return fail(error, CEK_invalid_value, mode.id, {}, "core mode firmware file is invalid");
                     for (size_t prior = 0; prior < index; ++prior)
                         if (mode.firmware->files[prior].filename == file.filename)
