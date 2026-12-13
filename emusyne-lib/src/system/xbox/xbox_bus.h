@@ -405,6 +405,7 @@ struct core final : jsm_system {
     drive_timing drive_timing_option{drive_timing::fast};
     i8 title_drive_timing{-1};
     u32 title_flip_interval{};
+    bool title_clock_edges_owed{}; // title_quirks::clock_edges_owed
     void keep_title_flip_interval();
     static constexpr u64 ide_done_ticks = timing_hz / 100'000;
     u64 ide_done_at{};
