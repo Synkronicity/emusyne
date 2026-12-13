@@ -1656,6 +1656,7 @@ void NVxx_host_renderer::store(NVxx::core &gpu, pending_batch &batch) {
         }
         target_record &record = targets[key_of(state)];
         record.stored = true;
+        record.differs_stamp = 0;
         jsm::g_ram_write_log.note(memory + base, length);
         record.stored_stamp = log_watch(memory, gpu.memory_size, base, length);
         record.stored_hash = NVxx::hash_memory(memory, gpu.memory_size, base, length, 0);
