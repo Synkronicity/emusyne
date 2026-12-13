@@ -2691,7 +2691,8 @@ NVxx::target_blend NVxx_renderer::target_blend_for(const NVxx::graphics::draw_ca
 void NVxx_renderer::note_far_reads() {
     vmaInvalidateAllocation(allocator, static_cast<VmaAllocation>(far_reads.allocation), 0, VK_WHOLE_SIZE);
     const volatile u32 *bits = static_cast<const volatile u32 *>(far_reads.map);
-    for (u32 word = 0; word < target_kind_limit / 32 && word < far_kinds.size() / 32; ++word)
+    const size_t used = std::min<size_t>((target_kinds.size() + 31) / 32, far_kinds.size() / 32);
+    for (u32 word = 0; word < used; ++word)
         for (u32 set = bits[word]; set; set &= set - 1) {
             const u32 kind = word * 32 + static_cast<u32>(std::countr_zero(set));
             if (far_kinds[kind]) continue;
