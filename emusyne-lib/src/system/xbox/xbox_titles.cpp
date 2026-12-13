@@ -276,6 +276,7 @@ constexpr title_entry titles[] = {
     {0x4947002c, {.widescreen = true}}, // Sega GT 2002
     {0x53450003, {.widescreen = true}}, // Sega GT 2002
     {0x53450021, {.widescreen = true}}, // Sega GT Online
+    {0x54540004, {.clock_edges_owed = true}}, // Serious Sam
     {0x4d500002, {.widescreen = true}}, // Shikigami no Shiro
     {0x4143001d, {.widescreen = true}}, // Showdown: Legends of Wrestling
     {0x5454008f, {.widescreen = true}}, // Sid Meier's Pirates!
@@ -474,6 +475,8 @@ void core::set_disc_title(const title_info &title) {
     title_fixes_request.store(title.id, std::memory_order_release);
     title_drive_timing = quirks_of(title.id).drive_timing;
     title_flip_interval = quirks_of(title.id).flip_interval;
+    title_clock_edges_owed = quirks_of(title.id).clock_edges_owed;
+    lpc.clock_edges_owed = 0;
     title_gpu_timing.store(quirks_of(title.id).gpu_time, std::memory_order_relaxed);
     gpu_timing_changed.store(true, std::memory_order_release);
     gpu.zeta_stores.store(quirks_of(title.id).zeta_stores, std::memory_order_relaxed);
@@ -484,7 +487,7 @@ void core::set_disc_title(const title_info &title) {
     for (const auto &[bit, place] : {std::pair{1u, "North America"}, {2u, "Japan"}, {4u, "Europe/rest of the world"}})
         if (title.regions & bit) regions += (regions.empty() ? ", for " : " and ") + std::string(place);
     if (title.id)
-        std::fprintf(stderr, "[xbox] disc: %s (title %08x)%s%s%s%s%s%s%s%s%s%s%s\n", title.name.c_str(), title.id, regions.c_str(),
+        std::fprintf(stderr, "[xbox] disc: %s (title %08x)%s%s%s%s%s%s%s%s%s%s%s%s\n", title.name.c_str(), title.id, regions.c_str(),
                      title.widescreen ? ", draws widescreen" : "",
                      follows ? ", x87 at the control word's precision" : "",
                      quirks_of(title.id).fixes.empty() ? "" : ", fixes to its code",
@@ -494,7 +497,8 @@ void core::set_disc_title(const title_info &title) {
                      quirks_of(title.id).gpu_time == gpu_timing::slow ? ", simulated GPU (slow)" : "",
                      quirks_of(title.id).zeta_stores ? ", depth buffers stored when read" : "",
                      quirks_of(title.id).exact_edges ? ", edges sampled as at 1x" : "",
-                     quirks_of(title.id).keep_texture_versions ? ", textures kept as drawn for CPU writes over them" : "");
+                     quirks_of(title.id).keep_texture_versions ? ", textures kept as drawn for CPU writes over them" : "",
+                     title_clock_edges_owed ? ", timer edges merged in a host's hold delivered after it" : "");
     if (before_first_frame()) apply_console_options();
 }
 

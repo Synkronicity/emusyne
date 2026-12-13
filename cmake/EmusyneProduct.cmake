@@ -3,12 +3,30 @@
 # product also reports the engine it was built from: emusyne-lib's version and the commit (stamped at
 # build time by EmusyneCommit.cmake), so two products of the same engine say so.
 
-set(EMUSYNE_ENGINE_VERSION 0.1.2) # emusyne-lib and its cores
+# The version of emusyne-lib and its cores, and of the product built from them. A release build is given its tag's
+# (release.yml passes -DEMUSYNE_VERSION=0.1.7 for the tag v0.1.7); any other build takes the newest v* tag its commit
+# has, and a checkout without git the version written here.
+set(EMUSYNE_VERSION "" CACHE STRING "Version (default: the newest v* tag of the commit)")
+if(NOT EMUSYNE_VERSION STREQUAL "")
+    set(EMUSYNE_ENGINE_VERSION "${EMUSYNE_VERSION}")
+else()
+    execute_process(
+        COMMAND git -C "${CMAKE_SOURCE_DIR}" describe --tags --match "v[0-9]*" --abbrev=0
+        OUTPUT_VARIABLE _emusyne_tag OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET RESULT_VARIABLE _emusyne_tag_failed)
+    if(NOT _emusyne_tag_failed AND _emusyne_tag MATCHES "^v([0-9]+\\.[0-9]+\\.[0-9]+)$")
+        set(EMUSYNE_ENGINE_VERSION "${CMAKE_MATCH_1}")
+    else()
+        set(EMUSYNE_ENGINE_VERSION 0.1.7)
+    endif()
+endif()
 
 set(EMUSYNE_PRODUCT_NAME "Emusyne" CACHE STRING "Product name: title bar, About and --version")
 set(EMUSYNE_PRODUCT_ID "emusyne-emu" CACHE STRING
     "Product id: executable name and settings directory and ini (letters, digits, '.', '_' and '-')")
-set(EMUSYNE_PRODUCT_VERSION "${EMUSYNE_ENGINE_VERSION}" CACHE STRING "Product version")
+# The product's version is the engine's. (It was a cached setting once: a build directory kept the version it was
+# first configured with.)
+unset(EMUSYNE_PRODUCT_VERSION CACHE)
+set(EMUSYNE_PRODUCT_VERSION "${EMUSYNE_ENGINE_VERSION}")
 
 if(NOT EMUSYNE_PRODUCT_ID MATCHES "^[A-Za-z0-9._-]+$")
     message(FATAL_ERROR "EMUSYNE_PRODUCT_ID '${EMUSYNE_PRODUCT_ID}' is not a valid file name")

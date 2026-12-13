@@ -528,6 +528,8 @@ public:
     bool rtc_booted{false};             // initial seed done this session
     i64 pinned_rtc_epoch{-1};
     bool bench_isolate_saves{false};
+    // apply_configured_resource_bindings is putting the remembered media back: what it binds is not a new choice.
+    bool restoring_resource_bindings{false};
     std::string record_scratch_dir;
     u64 record_scratch_sequence{};
     std::string scratch_card_path(const physical_io_device &pio);
@@ -633,6 +635,7 @@ public:
         std::string type;
         int port{};
         bool for_title{}; // the microphone the running title is played with (microphone_notice.h), not an input's
+        bool card{};      // a memory unit for the card its slot had last
     };
     std::map<std::string, follow_plug> auto_plugged;
     bool capture_layout(peripheral_profile &profile) const;
@@ -656,6 +659,8 @@ public:
     std::string removable_storage_dir() const;
     std::string removable_storage_scope_label(const physical_io_device &pio) const;
     std::string removable_storage_default_path(const physical_io_device &pio, bool per_game) const;
+    // The card an Xbox controller slot ("1B") had last (removable_storage_last_<slot>), if its file is there; empty: none.
+    std::string xbox_last_card(const char *slot_id);
     std::string removable_storage_game() const;
 
     bool can_hide_overscan() const;

@@ -1072,8 +1072,9 @@ bool full_system::mount_removable_storage(physical_io_device &pio, const char *p
 
     if (remember && app_settings && !cur_core_key.empty() && pio.removable_storage.slot_id[0]) {
         std::string key = std::string("removable_storage_last_") + pio.removable_storage.slot_id;
-        if (app_settings->get_core_option_str(cur_core_key.c_str(), key.c_str(), "") != path)
-            app_settings->set_core_option_str(cur_core_key.c_str(), key.c_str(), path);
+        const std::string kept = app_settings->stored_path(path);
+        if (app_settings->get_core_option_str(cur_core_key.c_str(), key.c_str(), "") != kept)
+            app_settings->set_core_option_str(cur_core_key.c_str(), key.c_str(), kept.c_str());
     }
     return true;
 }
@@ -1092,6 +1093,24 @@ void full_system::eject_removable_storage(physical_io_device &pio) {
     }
 }
 
+std::string full_system::xbox_last_card(const char *slot) {
+    if (!app_settings || cur_core_key.empty() || !slot || !slot[0] || bench_isolate_saves) return {};
+    const std::string key = std::string("removable_storage_last_") + slot;
+    std::error_code ec;
+    if (!app_settings->core_option_set(cur_core_key.c_str(), key.c_str())) {
+        // Before cards were chosen by hand a slot's card was made for it in the saves folder: that one, once, so a
+        // card in use stays in.
+        const std::string made = removable_storage_dir() + "/" + jsm_memcard::basename(sys->kind, slot, "System");
+        app_settings->set_core_option_str(cur_core_key.c_str(), key.c_str(),
+            std::filesystem::exists(made, ec) ? app_settings->stored_path(made).c_str() : "");
+    }
+    std::string path = app_settings->resolved_path(app_settings->get_core_option_str(cur_core_key.c_str(), key.c_str(), ""));
+    if (path.empty() || std::filesystem::exists(path, ec)) return path;
+    // Named in full inside a portable install since moved: the same file in the saves folder now.
+    const std::string moved = removable_storage_dir() + "/" + std::filesystem::path(path).filename().string();
+    return std::filesystem::exists(moved, ec) ? moved : std::string();
+}
+
 void full_system::mount_unready_removable_storage() {
     if (!sys || !app_settings || cur_core_key.empty()) return;
     const bool bios_only = removable_storage_game().empty();
@@ -1108,9 +1127,17 @@ void full_system::mount_unready_removable_storage() {
 
         std::string path;
         const char *slot = pio.removable_storage.slot_id;
+        if (sys->kind == jsm::systems::XBOX) {
+            // An Xbox memory unit holds only the card the user put in its slot last, else stays empty.
+            if (slot[0] && !bench_isolate_saves) {
+                path = xbox_last_card(slot);
+                if (!path.empty()) mount_removable_storage(pio, path.c_str());
+            }
+            continue;
+        }
         if (bios_only && slot[0] && !bench_isolate_saves) {
-            path = app_settings->get_core_option_str(cur_core_key.c_str(),
-                (std::string("removable_storage_last_") + slot).c_str(), "");
+            path = app_settings->resolved_path(app_settings->get_core_option_str(cur_core_key.c_str(),
+                (std::string("removable_storage_last_") + slot).c_str(), ""));
             if (!path.empty() && !std::filesystem::exists(path)) path.clear();
         }
         if (path.empty()) {
@@ -1120,10 +1147,7 @@ void full_system::mount_unready_removable_storage() {
                     per_game = app_settings->get_core_option(cur_core_key.c_str(), "vmu_a1_per_game", core_option_default(sys->kind, "vmu_a1_per_game")) != 0;
                 else if (sys->kind == jsm::systems::PS1 || sys->kind == jsm::systems::PS1_PAL)
                     per_game = app_settings->get_core_option(cur_core_key.c_str(), "ps1_memcard_per_game", core_option_default(sys->kind, "ps1_memcard_per_game")) != 0;
-                else if (sys->kind == jsm::systems::XBOX)
-                    per_game = true;
             }
-            if (per_game && sys->kind == jsm::systems::XBOX && removable_storage_game().empty()) continue;
             path = removable_storage_default_path(pio, per_game);
             if (sys->kind == jsm::systems::DREAMCAST && std::string_view(slot) == "A1") {
                 std::string scope = per_game ? removable_storage_game() : std::string();
@@ -4065,6 +4089,11 @@ bool full_system::bind_launch_resource(std::string_view slot_id, const char *pat
     media_refusal.clear();
     const bool backed = add_resource_backing(mfs, path, is_folder, sys->kind, *target.resource, media_refusal, note);
     if (backed && !note.empty()) media_notes.push_back(std::string(path) + ": " + note);
+    // A frontend disk bound over one the drive still holds: the drive gives the old back first, so the machine lets go
+    // of what it kept of it (an Xbox disk's EEPROM and CMOS) while its files are still open.
+    if (backed && target.resource->frontend_disk && pio->kind == HID_DISC_DRIVE && pio->disc_drive.media_present &&
+        pio->disc_drive.remove_disc)
+        pio->disc_drive.remove_disc(sys);
     if (backed && target.resource->frontend_disk) {
         machine_disk_reader = mfs.disc_rd;
         machine_disk_owner = mfs.disc_source;
@@ -4086,6 +4115,12 @@ bool full_system::bind_launch_resource(std::string_view slot_id, const char *pat
         const std::string stable_slot_id(slot_id);
         if (machine_bundle_id.empty())
             app_settings->set_resource_binding_path(sys->kind, stable_slot_id.c_str(), path);
+        // An Xbox hard disk put in the slot by hand is the one its games play on from now on (Settings > Xbox).
+        const resource_description &r = *target.resource;
+        if (sys->kind == jsm::systems::XBOX && !bench_isolate_saves && !restoring_resource_bindings &&
+            r.kind == RK_block_storage && r.bind_phase == CAP_power_on && r.writable && r.map_host_file &&
+            qcow2_host::is_xbox_hard_disk(path))
+            app_settings->set_xbox_hard_disk(path);
     }
     if (remember && !machine_bundle_id.empty()) persist_machine_bundle();
     return true;
@@ -4108,6 +4143,7 @@ bool full_system::apply_configured_resource_bindings(AppSettings *settings, std:
     bool success = true;
     missing_resources.clear();
     const bool applying_overrides = use_resource_binding_overrides;
+    restoring_resource_bindings = true;
     for (const resource_reference_description &reference : construction_request.mode->launch_resources) {
         const std::string slot_id(reference.id.value);
         if (slot_id == launch_slot) continue;
@@ -4148,6 +4184,7 @@ bool full_system::apply_configured_resource_bindings(AppSettings *settings, std:
     }
     use_resource_binding_overrides = false;
     resource_binding_overrides.clear();
+    restoring_resource_bindings = false;
     return success;
 }
 

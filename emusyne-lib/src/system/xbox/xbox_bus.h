@@ -294,6 +294,11 @@ struct core final : jsm_system {
         bool timer_stop{};
         u64 lateness_sum{}, lateness_max{}, served{}, served_then_stopped{};
         u64 charge_pending{}, charged_cycles{};
+        // Frames whose end had passed as their run began (run_frame): they returned at once, catching up.
+        u64 frames_caught_up{}, frames_let_go{};
+        // Vblanks by how late they were raised against their due time on the wall clock: under 0.25 ms, then each
+        // bucket to twice the last (0.5, 1, 2, ... 32 ms), the last over 32 ms; and the latest.
+        u64 vblank_late[9]{}, vblank_late_max{};
         u64 parks{}, park_voids{}, park_wait_ticks{}, park_board{}, slice_served{};
         u64 park_waited{};
         u32 last_park_eip{};
@@ -321,11 +326,6 @@ struct core final : jsm_system {
     bool skip_frame_output{};
     bool exact_frame_output{true};
     std::atomic<bool> frontend_shows_renderer_display{false};
-    // mach_absolute_time on an Apple host ticks as the guest's counter does, an offset apart.
-    const std::atomic<u64> *host_vsync{}, *host_vsync_period{};
-    u64 frontend_host_counter{};
-    i64 host_counter_offset{};
-    bool host_counter_paired{};
     [[nodiscard]] u64 board_at(u64 counter) const { return dynamic.clock.board_at(counter); }
     [[nodiscard]] u64 counter_at(u64 board) const { return dynamic.clock.counter_at(board); }
     [[nodiscard]] u64 now() const {
@@ -405,6 +405,7 @@ struct core final : jsm_system {
     drive_timing drive_timing_option{drive_timing::fast};
     i8 title_drive_timing{-1};
     u32 title_flip_interval{};
+    bool title_clock_edges_owed{}; // title_quirks::clock_edges_owed
     void keep_title_flip_interval();
     static constexpr u64 ide_done_ticks = timing_hz / 100'000;
     u64 ide_done_at{};
@@ -438,10 +439,25 @@ struct core final : jsm_system {
         return true;
     }
     u64 frame_event_at{};
-    // A frame is one field of the TV encoder's mode: 50 Hz for 625-line PAL, 60 for every other mode (NTSC's
-    // 59.94 taken as 60). The encoder's lines-a-field registers (84h, 86h bit 7) say which (encoder_written).
+    // The end of a dynamic frame as a device event at frame_event_at: armed for a frame's run, it ends the run.
+    bool frame_end_armed{}, frame_ended{};
+    // A frame is one field of the TV encoder's mode: 50 Hz for 625-line PAL, and for every other mode NTSC's field
+    // rate, 60000/1001 Hz (the rate the encoder's 525-line modes imply; not measured on a console). The encoder's
+    // lines-a-field registers (84h, 86h bit 7) say which (encoder_written).
     u32 frame_hz{60};
-    u64 frame_cycles{timing_hz / 60};
+    u64 frame_cycles{timing_hz * 1001 / 60000}; // a frame's whole board ticks; frame_steps carry the rest
+    // Successive frames' lengths in board ticks, exact over time: whole ticks, and a remainder of part/parts a
+    // frame carried until it makes a tick (NTSC: 16683333, 16683333, 16683334).
+    struct frame_steps {
+        u64 whole{timing_hz * 1001 / 60000}, part{timing_hz * 1001 % 60000}, parts{60000}, carried{};
+        u64 next() {
+            carried += part;
+            if (carried < parts) return whole;
+            carried -= parts;
+            return whole + 1;
+        }
+    };
+    frame_steps vblank_steps{}, loop_steps{};
     void set_frame_rate(u32 hz);
     void encoder_written(u8 reg);
     stop_record stopped{};
@@ -583,6 +599,7 @@ struct core final : jsm_system {
         std::atomic<u32> state{};
         std::atomic<bool> quit{};
         std::atomic<bool> asleep{};
+        std::atomic<bool> ready{}; // the job's thread has set itself up (the host's thread setup) and runs
         std::thread worker;
         std::mutex lock;
         std::condition_variable wake;

@@ -17,7 +17,7 @@ repo=${0:A:h:h}
 cache=$build/CMakeCache.txt
 [[ -r $cache ]] || { echo "no CMakeCache.txt in $build"; exit 1 }
 cached() { sed -n "s/^$1:[A-Z]*=//p" $cache }
-name=$(cached EMUSYNE_PRODUCT_NAME); id=$(cached EMUSYNE_PRODUCT_ID); version=$(cached EMUSYNE_PRODUCT_VERSION)
+name=$(cached EMUSYNE_PRODUCT_NAME); id=$(cached EMUSYNE_PRODUCT_ID)
 icd=$(cached EMUSYNE_MOLTENVK_ICD)
 # The default product keeps the historic executable name (cmake/EmusyneProduct.cmake).
 exe_name=$id; [[ $id == emusyne-emu ]] && exe_name=emusyne-gui
@@ -25,6 +25,9 @@ exe=$build/emusyne-gui/$exe_name
 [[ -x $exe ]] || { echo "no GUI at $exe"; exit 1 }
 [[ -n $icd && -r $icd ]] || { echo "no MoltenVK manifest (EMUSYNE_MOLTENVK_ICD) in $cache"; exit 1 }
 stamp=$($exe --version | head -1 | sed -n 's/.*engine [^,]*, \([^;]*\);.*/\1/p')
+# The version the build reports (the product's is the engine's; cmake/EmusyneProduct.cmake).
+version=$($exe --version | head -1 | sed -n 's/.* engine \([^,]*\), .*/\1/p')
+[[ -n $version ]] || { echo "the build reports no version"; exit 1 }
 if [[ -z $stamp || $stamp == unknown || $stamp == *-dirty ]] && [[ ${ALLOW_DIRTY:-0} != 1 ]]; then
     echo "the build reports commit '${stamp:-?}': package a build of a clean checkout (or ALLOW_DIRTY=1)"; exit 1
 fi

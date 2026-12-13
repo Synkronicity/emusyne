@@ -98,14 +98,18 @@ struct console_ui {
     // The strip across the top of a running game that a click opens the menu from (the mouse went to the top
     // edge): its height while it shows, else 0.
     [[nodiscard]] float menu_strip_height() const;
-    // The performance overlay across the top of a running game, as the menu's Performance overlay has it
-    // ([settings] perf_overlay): 0 totally disabled (its hotkey and L5 do nothing), 1 hidden until they show it,
-    // 2 the guest's frame rate, 3 with the CPU's speed and lateness, 4 everything.
-    [[nodiscard]] int perf_overlay(imgui_emusyne_app &app) const;
-    // What the overlay shows: 0 nothing, 1 the frame rate, 2 with the CPU's speed and lateness, 3 everything.
-    [[nodiscard]] int stats_level(imgui_emusyne_app &app) const { return std::max(0, perf_overlay(app) - 1); }
-    // The overlay's hotkey (F10) or L5: its next view, from hidden to everything and round; nothing while it is
-    // totally disabled.
+    // The performance overlay across the top of a running game: three settings, the menu's and Settings' alike.
+    // Performance overlay ([settings] perf_overlay_shown): on or off, its hotkey (F10) and L5 too. Performance numbers
+    // (perf_numbers): 0 none, 1 the frame rate, 2 with the CPU's speed and lateness, 3 everything. Frame-time graph
+    // (perf_graph): 0 none, 1 the game's frame times, 2 with the window's and the lows. A profile from before them
+    // reads its old perf_overlay (0 totally disabled, 1 hidden, 2 to 4 the numbers' levels) until one is set.
+    [[nodiscard]] static bool perf_overlay_shown(const imgui_emusyne_app &app);
+    [[nodiscard]] static int perf_numbers(const imgui_emusyne_app &app);
+    [[nodiscard]] static int perf_graph(const imgui_emusyne_app &app);
+    // What the overlay shows now: the numbers' level (0 none), and the graph's.
+    [[nodiscard]] int stats_level(imgui_emusyne_app &app) const { return perf_overlay_shown(app) ? perf_numbers(app) : 0; }
+    [[nodiscard]] int graph_level(imgui_emusyne_app &app) const { return perf_overlay_shown(app) ? perf_graph(app) : 0; }
+    // The overlay's hotkey (F10) or L5: shown or not.
     void step_perf_overlay(imgui_emusyne_app &app);
     // A UI script's controller button (ui_script.h: a b x y l1 r1 lt rt view menu r3 up down left right), read
     // as a controller's at the next frame. False for a name that is none of them.
@@ -118,7 +122,8 @@ struct console_ui {
     struct settings_row {
         enum kind_t { heading, note, model, option, advanced_toggle, fast_forward, on_boot, stick_dpad, audio, audio_preset, audio_reset, audio_rate, audio_ramp, other_settings, controllers,
                       pad_player, keyboard_player, mouse_port, mouse_gun_replace, port_device, port_layout_reset, deck_rumble, invert_y, stick_dead_zone, trigger_dead_zone,
-                      bios_folder, bios_file, bios_find, games_folder, games_folder_add, window_mode, full_gui, perf_log, inspector_memory, save_report, hotkeys, hotkey,
+                      game_input_flag, game_input_percent, memory_card, memory_card_new, memory_card_eject,
+                      bios_folder, bios_file, bios_find, games_folder, games_folder_add, window_mode, vrr_display, full_gui, notify_updates, perf_log, inspector_memory, save_report, hotkeys, hotkey,
                       xbox_saves, xbox_disk, xbox_disk_new, xbox_disk_own, xbox_hardware, systems, system, systems_all, systems_none,
                       lightgun_border,
                       mic_enabled, mic_mode, mic_indicator, mic_input, mic_gain, mic_level, voice_input, voice_output,
@@ -133,6 +138,8 @@ struct console_ui {
                                  // bios_file: the file's place in the model's BIOS check; games_folder: its place;
                                  // map_generic_pad and map_generic_key: the standard place (input_layers.h)
         u64 device{};            // port_device: the device whose port it is (key: the port's id)
+        int port{1};             // invert_y, the dead zones, game_input_flag and _percent (key: the setting's): the
+                                 // controller's port
     };
     // The settings lists: a system's, Other settings, Controllers, Hotkeys, Systems, and Controllers' button
     // mappings: all systems', and a controller type's.
@@ -453,7 +460,7 @@ private:
     void draw_footer(ImDrawList *dl, float s, const std::vector<std::pair<const char *, const char *>> &hints);
     void render_home(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav);
     void render_games(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav);
-    void render_quit_question(const nav_input &nav);
+    void render_quit_question(imgui_emusyne_app &app, const nav_input &nav);
     void render_computer_question(imgui_emusyne_app &app, const nav_input &nav);
     // `no` null: A's answer alone, which B gives too.
     int question_panel(const nav_input &nav, const std::string &title, const std::string &message, const char *yes,

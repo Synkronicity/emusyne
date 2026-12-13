@@ -15,6 +15,7 @@ core::device_dues core::find_device_dues() const {
     if (smbus.smc.boot == SMC::core::boot_state::challenge) due.first = std::min(due.first, static_cast<u64>(smbus.smc.challenge_due));
     for (const u64 device_due : {due.rtc, due.pit, due.acpi, gpu_deadline(), apu_deadline(), aci_deadline(), usb_deadline()})
         due.first = std::min(due.first, device_due);
+    if (frame_end_armed && !frame_ended) due.first = std::min(due.first, frame_event_at);
     return due;
 }
 
@@ -105,7 +106,12 @@ void core::advance_devices_to(u64 now, const device_dues &due) {
         advance_smc(due);
     }
     advance_smc(now);
-    failed();
+    if (failed()) return;
+    // The frame's end comes after the devices' events of its time (the vblank among them).
+    if (frame_end_armed && !frame_ended && now >= frame_event_at) {
+        frame_ended = true;
+        frame_event_at += loop_steps.next();
+    }
 }
 
 void core::hold_ide_for_cpu() {
@@ -484,7 +490,7 @@ void core::dynamic_refresh_tsc() {
     cpu.dynamic_counter = dynamic.host.counter;
     cpu.dynamic_host_work = [](void *opaque, u64 began) { static_cast<core *>(opaque)->dynamic_host_work(began); };
     cpu.dynamic_host_work_opaque = this;
-    cpu.dynamic_host_work_min = dynamic.clock.compile_allowance;
+    cpu.dynamic_host_work_min = dynamic.clock.host_work_min;
     static const u32 floor_shift = [] { // TEMP A/B
         const char *v = test_env("XBOX_TSC_FLOOR");
         return v ? static_cast<u32>(std::atoi(v)) : 0u;
@@ -494,12 +500,12 @@ void core::dynamic_refresh_tsc() {
                                  cpu.dynamic_tsc_base, cpu.dynamic_tsc_per_tick);
 }
 
-static constexpr i64 host_vsync_offset_us = 1000;
-
 void core::set_frame_rate(u32 hz) {
     frame_hz = hz;
-    frame_cycles = timing_hz / hz;
-    pios.display.display.fps = hz; // the frontend paces by it
+    const u64 num = hz == 50 ? 50 : 60000, den = hz == 50 ? 1 : 1001;
+    frame_cycles = timing_hz * den / num;
+    vblank_steps = loop_steps = {frame_cycles, timing_hz * den % num, num, 0};
+    pios.display.display.fps = static_cast<double>(num) / static_cast<double>(den); // the frontend paces by it
 }
 
 void core::encoder_written(u8 reg) {
@@ -517,27 +523,18 @@ void core::dynamic_resume() {
         std::abort();
     }
     const u64 counter = dynamic.host.counter();
-    if (frontend_host_counter) {
-        const i64 offset = static_cast<i64>(counter - frontend_host_counter);
-        if (!host_counter_paired || offset < host_counter_offset) host_counter_offset = offset;
-        host_counter_paired = true;
-        frontend_host_counter = 0;
-    }
     auto &clock = dynamic.clock;
-    clock.display_refresh = host_counter_paired ? host_vsync : nullptr;
-    clock.display_period = host_counter_paired ? host_vsync_period : nullptr;
-    clock.display_offset = host_counter_offset + host_vsync_offset_us * static_cast<i64>(dynamic.host.counter_hz) / 1'000'000;
     const bool resumed = play_signaled.exchange(false, std::memory_order_acq_rel);
     // The encoder's frame rate changed (set_frame_rate): the clock's frames follow from here.
     const bool reframed = clock.anchored && clock.board_frame != frame_cycles;
     if (!clock.anchored) {
-        clock.configure(dynamic.host.counter_hz, timing_hz, frame_cycles, frame_hz, 1);
+        clock.configure(dynamic.host.counter_hz, timing_hz, frame_cycles, timing_hz, frame_cycles);
         dynamic.pacer.nominal_hz = cpu_tick_hz;
         clock.anchor(counter, master_cycles);
         dynamic_refresh_tsc();
     } else if (resumed || reframed) {
         const u64 board = std::max(master_cycles, board_at(resumed ? dynamic.suspend_counter : counter));
-        if (reframed) clock.configure(dynamic.host.counter_hz, timing_hz, frame_cycles, frame_hz, 1);
+        if (reframed) clock.configure(dynamic.host.counter_hz, timing_hz, frame_cycles, timing_hz, frame_cycles);
         clock.anchor(counter, board);
         dynamic_refresh_tsc();
         if (resumed) dynamic.slips++;
@@ -608,17 +605,25 @@ void core::print_dynamic_census() const {
                      dynamic.park_wait_ticks * 1e3 / dynamic.host.counter_hz, cpu.wait_idle_ticks / 100 / 1e6,
                      static_cast<unsigned long long>(dynamic.park_wakes), static_cast<unsigned long long>(dynamic.park_voids), dynamic.last_park_eip);
     const auto &c = dynamic.clock;
-    std::fprintf(stderr, "[xbox-dynamic] grid: boundaries=%llu stall slips=%llu (%.1f ms) compile slips=%llu (%.1f ms) "
-                 "short frames=%llu (%.1f ms dropped) GPU fence work charged=%llu (%.1f ms between slices, %.1f ms in all)\n",
-                 static_cast<unsigned long long>(c.boundaries), static_cast<unsigned long long>(c.slips),
-                 c.slipped_board * 1e3 / timing_hz, static_cast<unsigned long long>(c.compile_slips),
-                 c.compile_slipped_board * 1e3 / timing_hz, static_cast<unsigned long long>(c.short_frames),
-                 c.dropped_board * 1e3 / timing_hz, static_cast<unsigned long long>(c.charges), c.charged_counter * 1e3 / dynamic.host.counter_hz,
+    std::fprintf(stderr, "[xbox-dynamic] grid: boundaries=%llu, frames caught up=%llu (let go %llu), suspensions=%llu "
+                 "(%.1f s), GPU fence work between slices charged=%llu (%.1f ms; %.1f ms of CPU in all)\n",
+                 static_cast<unsigned long long>(c.boundaries), static_cast<unsigned long long>(dynamic.frames_caught_up),
+                 static_cast<unsigned long long>(dynamic.frames_let_go), static_cast<unsigned long long>(c.suspensions),
+                 static_cast<f64>(c.suspended_counter) / static_cast<f64>(c.counter_hz),
+                 static_cast<unsigned long long>(c.charges), c.charged_counter * 1e3 / dynamic.host.counter_hz,
                  dynamic.charged_cycles * 1e3 / cpu_tick_hz);
-    if (c.wait_slips || gpu_speed.load(std::memory_order_relaxed) > 1)
-        std::fprintf(stderr, "[xbox-dynamic] GPU at %ux the host's: fence waits slipped in slices=%llu (%.1f ms)\n",
-                     gpu_speed.load(std::memory_order_relaxed), static_cast<unsigned long long>(c.wait_slips),
-                     c.wait_slipped_board * 1e3 / timing_hz);
+    {
+        const auto &l = dynamic.vblank_late;
+        std::fprintf(stderr, "[xbox-dynamic] vblanks raised late by: <0.25 ms %llu, <0.5 %llu, <1 %llu, <2 %llu, <4 %llu, "
+                     "<8 %llu, <16 %llu, <32 %llu, more %llu; latest %.2f ms\n", static_cast<unsigned long long>(l[0]),
+                     static_cast<unsigned long long>(l[1]), static_cast<unsigned long long>(l[2]),
+                     static_cast<unsigned long long>(l[3]), static_cast<unsigned long long>(l[4]),
+                     static_cast<unsigned long long>(l[5]), static_cast<unsigned long long>(l[6]),
+                     static_cast<unsigned long long>(l[7]), static_cast<unsigned long long>(l[8]),
+                     dynamic.vblank_late_max * 1e3 / dynamic.host.counter_hz);
+    }
+    if (gpu_speed.load(std::memory_order_relaxed) > 1)
+        std::fprintf(stderr, "[xbox-dynamic] GPU at %ux the host's\n", gpu_speed.load(std::memory_order_relaxed));
     if (dynamic.paced)
         std::fprintf(stderr, "[xbox-dynamic] paced: holds=%llu (%.1f ms, %llu to the event, %llu spun) frames=%llu "
                      "unused budget=%.1f ms interrupt-service runs=%llu waits forgiven=%llu (%.1f ms)\n",

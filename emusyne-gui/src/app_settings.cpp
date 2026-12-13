@@ -262,10 +262,10 @@ bool AppSettings::move_profile(ProfileMode to, bool copy_saves, std::string &err
                 return false;
             }
         }
-        if (to == ProfileMode::Portable) m_ini["settings"]["saves_dir"] = to_saves;
+        if (to == ProfileMode::Portable) m_ini["settings"]["saves_dir"] = stored_path(to_saves);
         else if (m_ini.has("settings")) m_ini["settings"].remove("saves_dir");
     } else {
-        m_ini["settings"]["saves_dir"] = from_saves;
+        m_ini["settings"]["saves_dir"] = stored_path(from_saves);
     }
     save();
     if (!fs::exists(to_ini, ec)) {
@@ -884,6 +884,39 @@ std::string AppSettings::usage_path(const char *path)
     }
 }
 
+std::string AppSettings::stored_path(const std::string &path) const
+{
+    if (path.empty() || m_mode != ProfileMode::Portable) return path;
+    std::error_code ec;
+    const std::filesystem::path folder = std::filesystem::absolute(ini_folder_path(), ec).lexically_normal();
+    const std::filesystem::path full = std::filesystem::absolute(path, ec).lexically_normal();
+    if (ec) return path;
+    const std::filesystem::path relative = full.lexically_relative(folder);
+    if (relative.empty() || *relative.begin() == "..") return path;
+    return relative.generic_string();
+}
+
+std::string AppSettings::resolved_path(const std::string &stored) const
+{
+    if (stored.empty()) return stored;
+    const std::filesystem::path path(stored);
+    const std::filesystem::path folder(ini_folder_path());
+    if (path.is_relative()) return (folder / path).lexically_normal().string();
+    std::error_code ec;
+    if (m_mode != ProfileMode::Portable || std::filesystem::exists(path, ec)) return stored;
+    // Named in full by a portable install since moved or renamed: the same file in the install's folder now, found
+    // by the path's last parts (the longest that is there).
+    const std::filesystem::path inside = path.relative_path();
+    const std::vector<std::filesystem::path> parts(inside.begin(), inside.end());
+    for (size_t first = 1; first < parts.size(); ++first) {
+        std::filesystem::path tail;
+        for (size_t at = first; at < parts.size(); ++at) tail /= parts[at];
+        const std::filesystem::path moved = (folder / tail).lexically_normal();
+        if (std::filesystem::exists(moved, ec)) return moved.string();
+    }
+    return stored;
+}
+
 void AppSettings::note_used(jsm::systems sys, const char *path)
 {
     const hardware_catalog &catalog = get_hardware_catalog();
@@ -1484,12 +1517,17 @@ std::string AppSettings::get_saves_dir() const
     if (!m_ini.has("settings")) return {};
     auto s = m_ini.get("settings");
     if (!s.has("saves_dir")) return {};
-    return s.get("saves_dir");
+    return resolved_path(s.get("saves_dir"));
 }
 
 std::string AppSettings::saves_dir_in_use() const
 {
     std::string dir = get_saves_dir();
+    // A portable install moved or renamed since its ini named its saves folder in full: the folder beside it now.
+    std::error_code ec;
+    if (!dir.empty() && m_mode == ProfileMode::Portable && std::filesystem::path(dir).filename() == "saves" &&
+        !std::filesystem::exists(dir, ec) && std::filesystem::path(dir) != std::filesystem::path(portable_saves_dir()))
+        return portable_saves_dir();
     if (!dir.empty()) return dir;
     return m_mode == ProfileMode::Portable ? portable_saves_dir() : default_saves_dir();
 }
@@ -1497,14 +1535,14 @@ std::string AppSettings::saves_dir_in_use() const
 void AppSettings::set_saves_dir(const char* dir)
 {
     m_transient_shadow.erase({"settings", "saves_dir"});
-    m_ini["settings"]["saves_dir"] = dir ? dir : "";
+    m_ini["settings"]["saves_dir"] = stored_path(dir ? dir : "");
     save();
 }
 
 void AppSettings::set_saves_dir_transient(const char* dir)
 {
     shadow_transient("settings", "saves_dir");
-    m_ini["settings"]["saves_dir"] = dir ? dir : "";
+    m_ini["settings"]["saves_dir"] = stored_path(dir ? dir : "");
 }
 
 void AppSettings::shadow_transient(const std::string &section, const std::string &key)
@@ -1633,13 +1671,13 @@ std::string AppSettings::get_xbox_hard_disk() const
 {
     if (!m_ini.has("xbox_hard_disk")) return {};
     auto section = m_ini.get("xbox_hard_disk");
-    return section.has("path") ? section.get("path") : std::string();
+    return section.has("path") ? resolved_path(section.get("path")) : std::string();
 }
 void AppSettings::set_xbox_hard_disk(const std::string &path)
 {
     const std::string kept = usage_path(path.c_str());
     if (kept.find_first_of("\r\n") != std::string::npos || kept == get_xbox_hard_disk()) return;
-    if (!kept.empty()) m_ini["xbox_hard_disk"]["path"] = kept;
+    if (!kept.empty()) m_ini["xbox_hard_disk"]["path"] = stored_path(kept);
     else if (m_ini.has("xbox_hard_disk")) m_ini["xbox_hard_disk"].remove("path");
     save();
 }
@@ -1662,7 +1700,7 @@ bool AppSettings::disk_listed(const char *section, const std::string &path) cons
     if (path.empty() || !m_ini.has(section)) return false;
     const std::string wanted = usage_path(path.c_str());
     for (const auto &entry : m_ini.get(section))
-        if (entry.second == wanted) return true;
+        if (entry.second == wanted || resolved_path(entry.second) == wanted) return true;
     return false;
 }
 void AppSettings::note_disk(const char *section_name, const std::string &path)
@@ -1672,7 +1710,7 @@ void AppSettings::note_disk(const char *section_name, const std::string &path)
     auto &section = m_ini[section_name];
     size_t index = 0;
     while (section.has(std::to_string(index))) ++index;
-    section[std::to_string(index)] = kept;
+    section[std::to_string(index)] = stored_path(kept);
     save();
 }
 bool AppSettings::xbox_disk_made_here(const std::string &path) const { return disk_listed("xbox_made_disks", path); }
@@ -2284,6 +2322,36 @@ void AppSettings::move_game_settings(const char *core_key, const char *from, con
     if (moved) save();
 }
 
+bool AppSettings::get_game_input_flag(const char* core_key, const char* game_id, int player, const std::string &key) const
+{
+    const std::string sec = game_input_section(core_key, game_id, player);
+    if (sec.empty() || !m_ini.has(sec) || !m_ini.get(sec).has(key)) return false;
+    try { return std::stoi(m_ini.get(sec).get(key)) != 0; } catch (...) { return false; }
+}
+
+void AppSettings::set_game_input_flag(const char* core_key, const char* game_id, int player, const std::string &key, bool on)
+{
+    const std::string sec = game_input_section(core_key, game_id, player);
+    if (sec.empty() || key.empty()) return;
+    m_ini[sec][key] = on ? "1" : "0";
+    save();
+}
+
+int AppSettings::get_game_input_percent(const char* core_key, const char* game_id, int player, const std::string &key) const
+{
+    const std::string sec = game_input_section(core_key, game_id, player);
+    if (sec.empty() || !m_ini.has(sec) || !m_ini.get(sec).has(key)) return 0;
+    try { return std::clamp(std::stoi(m_ini.get(sec).get(key)), 0, 95); } catch (...) { return 0; }
+}
+
+void AppSettings::set_game_input_percent(const char* core_key, const char* game_id, int player, const std::string &key, int percent)
+{
+    const std::string sec = game_input_section(core_key, game_id, player);
+    if (sec.empty() || key.empty()) return;
+    m_ini[sec][key] = std::to_string(std::clamp(percent, 0, 95));
+    save();
+}
+
 bool AppSettings::get_game_input_invert_y(const char* core_key, const char* game_id, int player) const
 {
     std::string sec = game_input_section(core_key, game_id, player);
@@ -2696,6 +2764,13 @@ std::string AppSettings::get_core_option_str(const char* core_key, const char* o
     return s.get(opt_key);
 }
 
+bool AppSettings::core_option_set(const char* core_key, const char* opt_key) const
+{
+    if (!core_key || !core_key[0] || !opt_key || !opt_key[0]) return false;
+    const std::string sec = std::string("core_opts.") + core_key;
+    return m_ini.has(sec) && m_ini.get(sec).has(opt_key);
+}
+
 void AppSettings::set_core_option_str(const char* core_key, const char* opt_key, const char* value)
 {
     if (!core_key || !core_key[0] || !opt_key || !opt_key[0]) return;
@@ -2769,7 +2844,7 @@ std::string AppSettings::get_resource_binding_path(jsm::systems system, const ch
     if (!mode || !get_hardware_catalog().find_launch_resource(*mode, {slot_id})) return {};
     const std::string section = resource_section(mode->id.value);
     if (!m_ini.has(section) || !m_ini.get(section).has(slot_id)) return {};
-    return m_ini.get(section).get(slot_id);
+    return resolved_path(m_ini.get(section).get(slot_id));
 }
 
 bool AppSettings::set_resource_binding_path(jsm::systems system, const char *slot_id, const char *path) {
@@ -2780,7 +2855,7 @@ bool AppSettings::set_resource_binding_path(jsm::systems system, const char *slo
     if (!path || !path[0]) {
         if (m_ini.has(section)) m_ini[section].remove(slot_id);
     } else {
-        m_ini[section][slot_id] = path;
+        m_ini[section][slot_id] = stored_path(path);
     }
     save();
     return true;

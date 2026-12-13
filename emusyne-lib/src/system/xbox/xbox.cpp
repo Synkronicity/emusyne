@@ -388,7 +388,7 @@ void core::reset() {
     gpu_vblank_at = 0;
     gpu_renderer_poll_at = 0;
     set_frame_rate(60); // the encoder's registers clear below
-    frame_event_at = frame_cycles;
+    frame_event_at = loop_steps.next();
     host_boot = {};
     lpc_boot = {};
     dram_pci = {};
@@ -423,6 +423,7 @@ void core::reset() {
     smbus.io = {};
     gpu.reset();
     smbus.encoder = {};
+    smbus.thermal = {};
     {
         const bool tray_open = smbus.smc.tray_open; // mechanical: a reset leaves the tray where it is
         smbus.smc = {};
@@ -481,7 +482,7 @@ void core::run_cycles(u64 count) {
         u64 due = advanced ? device_deadline() : 0;
         if (due <= master_cycles) {
             advance_devices(master_cycles);
-            if (stopped.valid) break;
+            if (stopped.valid || frame_ended) break;
             due = device_deadline();
         }
         if (title_eip_watch && cpu.regs.EIP - 0x10000u < title_eip_watch && title_runs(title_fixes_for, true))
@@ -522,6 +523,7 @@ void core::run_cycles(u64 count) {
         }
         advance_devices(master_cycles);
         advanced = !dynamic.enabled;
+        if (frame_ended) break;
     }
 }
 
@@ -603,7 +605,22 @@ u32 core::finish_frame() {
     dynamic_resume();
     auto &display = pios.display.display;
     if (dynamic.enabled) {
-        run_cycles(frame_cycles);
+        // The machine runs on its devices' events; the end of a frame is one of them, frame n at n frames of board
+        // time (the wall clock's), and the run returns when it comes. Every frame's end is kept: a run already past
+        // it returns at once, and the runs after catch up one end at a time.
+        if (frame_event_at <= master_cycles) {
+            dynamic.frames_caught_up++;
+            // Never more owed than half a second's frames (the clock's suspension limit): the rest are let go.
+            while (master_cycles >= frame_event_at + 30 * frame_cycles) {
+                frame_event_at += loop_steps.next();
+                dynamic.frames_let_go++;
+            }
+        }
+        frame_end_armed = true;
+        frame_ended = false;
+        run_cycles(frame_event_at - std::min(frame_event_at, master_cycles) + 30 * frame_cycles);
+        frame_end_armed = false;
+        if (!frame_ended && !stopped.valid) frame_event_at += loop_steps.next();
         if (!stopped.valid) ++frames;
         diagnostics.start_eip_census();
         if (!skip_frame_output && frontend_shows_renderer_display.load(std::memory_order_relaxed)) {
@@ -619,7 +636,7 @@ u32 core::finish_frame() {
     if (frame_event_at <= master_cycles) frame_event_at = master_cycles + frame_cycles;
     run_cycles(frame_event_at - master_cycles);
     dsp_join();
-    frame_event_at += frame_cycles;
+    frame_event_at += loop_steps.next();
     if (!stopped.valid) ++frames;
     diagnostics.start_eip_census();
     if (!skip_frame_output) {

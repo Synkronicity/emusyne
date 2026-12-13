@@ -78,6 +78,12 @@ struct title_quirks {
     bool keep_texture_versions{};
     // It is played by singing or speaking into a microphone: the frontend offers to turn the host's on and plug one in.
     microphone_need microphone{microphone_need::none};
+    // A workaround, not the hardware: the renderer's hand-overs on the CPU's thread hold it a millisecond or more at
+    // times, and the PIC merges the timer's edges that pass meanwhile, so the kernel's tick count falls behind the
+    // TSC. Serious Engine moves its world by a kernel timer and draws between its moves by the TSC, and holds its world
+    // still for a frame when the two disagree. With this, each edge a CPU taking interrupts would have taken is
+    // delivered after the hold (PIT::advance). It comes out once those hand-overs stay under a millisecond.
+    bool clock_edges_owed{};
 };
 title_quirks quirks_of(u32 title_id);
 }

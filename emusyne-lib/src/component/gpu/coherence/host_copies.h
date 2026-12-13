@@ -17,9 +17,24 @@ struct host_copy {
     u32 pending{};
     u64 serial{};
     u64 last_job{};
+    // Memory found not to hold the stored image: the write log's stamp from before that look, and the image it was
+    // looked for. Nothing written there since, it still does not, and is not hashed again.
+    u64 differs_stamp{}, differs_hash{}, differs_base{}, differs_length{};
     bool holds(const u8 *memory, u64 memory_size, const char *what) {
-        return stored && stored_length &&
-               source_check::unchanged(memory, memory_size, stored_base, stored_length, stored_stamp, stored_hash, what);
+        if (!stored || !stored_length) return false;
+        if (differs_stamp && differs_hash == stored_hash && differs_base == stored_base && differs_length == stored_length &&
+            source_check::logged_still_differs(memory, memory_size, stored_base, stored_length, differs_stamp, stored_hash, what))
+            return false;
+        u64 differs = 0;
+        if (source_check::unchanged(memory, memory_size, stored_base, stored_length, stored_stamp, stored_hash, what, &differs)) {
+            differs_stamp = 0;
+            return true;
+        }
+        differs_stamp = differs;
+        differs_hash = stored_hash;
+        differs_base = stored_base;
+        differs_length = stored_length;
+        return false;
     }
 };
 

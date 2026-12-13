@@ -276,9 +276,8 @@ static void push_timed_mouse(const timed_mouse_event &event) {
     if (g_timed_mouse_queue.size() >= 8192) g_timed_mouse_queue.pop_front(); // nobody draining
     g_timed_mouse_queue.push_back(event);
 }
-// The host display's refresh, for a machine whose vblanks follow it (the Xbox in dynamic timing): a
-// display link stamps each refresh in the host's counter (mach_absolute_time), with the period in
-// its ticks; 0 while unknown.
+// The host display's refresh, for the window's paced presents: a display link stamps each refresh in the host's
+// counter (mach_absolute_time), with the period in its ticks; 0 while unknown.
 static std::atomic<u64> g_host_vsync{0}, g_host_vsync_period{0};
 #ifdef __APPLE__
 #pragma clang diagnostic push
@@ -328,7 +327,6 @@ static void stop_host_vsync() {
     g_host_vsync_period.store(0, std::memory_order_release);
 }
 #pragma clang diagnostic pop
-static u64 host_counter_now() { return mach_absolute_time(); }
 static double host_ns_per_tick() {
     static const double ns_per_tick = [] {
         mach_timebase_info_data_t timebase{};
@@ -371,8 +369,7 @@ static bool refresh_later(u64 refresh) {
 #elif defined(_WIN32)
 // Windows: the window's refresh from the desktop compositor (DwmGetCompositionTimingInfo: its last vblank and
 // period in QueryPerformanceCounter ticks), read as each window frame starts. The window's Xbox frames present
-// just before a refresh with it. It is the window's alone: the machine's vblanks keep their own clock
-// (host_counter_now stays 0, so nothing pairs the two).
+// just before a refresh with it.
 #include <dwmapi.h>
 #undef interface // COM's, which <dwmapi.h> brings: a name this file uses
 static std::atomic<u64> g_window_vsync{0}, g_window_vsync_period{0};
@@ -429,7 +426,6 @@ static bool refresh_later(u64 refresh) {
     const u64 period = g_window_vsync_period.load(std::memory_order_relaxed), now = window_counter_now();
     return refresh && period && now > refresh + period / 2 && now < refresh + period + period / 2;
 }
-static u64 host_counter_now() { return 0; }
 #else
 static void start_host_vsync(SDL_Window *) {}
 static void stop_host_vsync() {}
@@ -439,7 +435,6 @@ static std::chrono::steady_clock::time_point before_refresh(u64, u64) { return {
 static void sleep_before_refresh(u64, u64) {}
 static u64 late_for_refresh(u64, u64) { return 0; }
 static bool refresh_later(u64) { return false; }
-static u64 host_counter_now() { return 0; }
 #endif
 #if !defined(_WIN32) || defined(__APPLE__)
 static void poll_window_vsync() {}
@@ -938,7 +933,7 @@ void reconcile_follow_plugs(full_system &fsys, const AppSettings &settings, cons
     // A plug nothing wants any more goes, if it is still what was plugged. The title's microphone stays.
     std::vector<full_system::follow_plug> leaving;
     std::erase_if(fsys.auto_plugged, [&](const auto &entry) {
-        if (entry.second.for_title) return false;
+        if (entry.second.for_title || entry.second.card) return false;
         const int port = entry.second.port;
         if (port >= 1 && port <= 4 && (want_controller[port] || want_gun[port])) return false;
         leaving.push_back(entry.second);
@@ -966,6 +961,14 @@ void reconcile_follow_plugs(full_system &fsys, const AppSettings &settings, cons
         std::printf("\n[peripherals] port %d: %s plugged in for the %s that uses the port\n", number,
                     std::string(type->id.value).c_str(), want_gun[number] ? "mouse" : "keyboard or pad");
         if (fsys.capture_layout(after)) fsys.note_auto_plug(before, after, number);
+    }
+    // An empty Xbox controller slot whose card is remembered gets a memory unit holding it, in every game and at the
+    // dashboard: a card stays in its slot until it is ejected.
+    for (const imgui_emusyne_app::memory_unit_slot &slot : xbox_memory_unit_slots(fsys)) {
+        if (slot.unit || slot.other || fsys.xbox_last_card(slot.slot_id.c_str()).empty()) continue;
+        if (!set_port(slot.controller, slot.port_id, "xbox.memory_unit")) continue;
+        fsys.auto_plugged[slot.path] = {"xbox.memory_unit", 0, false, true};
+        std::printf("\n[peripherals] %s: a memory unit plugged in for the card the slot had last\n", slot.path.c_str());
     }
     // A title played with a microphone gets its device in a free expansion slot where no microphone is, unless the
     // user took it out for this game. Never in place of what a slot holds.
@@ -1754,7 +1757,7 @@ void perf_generic_show(full_system *fsys) {
 #if EMUSYNE_HAS_CORE(xbox)
 namespace {
 struct xbox_perf_counts {
-    u64 ns{}, frames{}, flips{}, run{}, busy{}, wait{}, held{}, slept{}, starts{}, overlay{}, gpu{}, timed{};
+    u64 ns{}, frames{}, board{}, flips{}, run{}, busy{}, wait{}, held{}, slept{}, starts{}, overlay{}, gpu{}, timed{};
 };
 struct xbox_perf_rates {
     double guest_fps{}, gpu_load{-1.0};
@@ -1763,7 +1766,7 @@ struct xbox_perf_rates {
 };
 xbox_perf_counts xbox_perf_read(const XBOX::core &xbox, u64 now_ns, u64 run_ns, NVxx_host_renderer *renderer)
 {
-    return {now_ns, xbox.frames, xbox.gpu.guest_frames(), run_ns,
+    return {now_ns, xbox.frames, xbox.master_cycles, xbox.gpu.guest_frames(), run_ns,
             renderer ? renderer->render_busy_ns() : 0, renderer ? renderer->render_wait_ns() : 0,
             xbox.dynamic.pace_wait_ticks, xbox.dynamic.idle_wait_ticks,
             xbox.gpu.scanout_starts, xbox.gpu.pvideo.frames_shown,
@@ -1771,8 +1774,8 @@ xbox_perf_counts xbox_perf_read(const XBOX::core &xbox, u64 now_ns, u64 run_ns, 
 }
 bool xbox_perf_rewound(const xbox_perf_counts &last, const xbox_perf_counts &now)
 {
-    return now.frames < last.frames || now.flips < last.flips || now.run < last.run || now.held < last.held ||
-           now.slept < last.slept || now.starts < last.starts || now.overlay < last.overlay;
+    return now.frames < last.frames || now.board < last.board || now.flips < last.flips || now.run < last.run ||
+           now.held < last.held || now.slept < last.slept || now.starts < last.starts || now.overlay < last.overlay;
 }
 xbox_perf_rates xbox_perf_between(const XBOX::core &xbox, const xbox_perf_counts &last, const xbox_perf_counts &now)
 {
@@ -1787,7 +1790,7 @@ xbox_perf_rates xbox_perf_between(const XBOX::core &xbox, const xbox_perf_counts
                      : -1.0;
     if (now.frames > last.frames) {
         const double frames = static_cast<double>(now.frames - last.frames);
-        r.sim_speed = frames * static_cast<double>(xbox.frame_cycles) / static_cast<double>(XBOX::core::timing_hz) / seconds * 100.0;
+        r.sim_speed = static_cast<double>(now.board - last.board) / static_cast<double>(XBOX::core::timing_hz) / seconds * 100.0;
         const double run = static_cast<double>(now.run - last.run) / 1e6;
         const double waited = static_cast<double>(now.wait - last.wait) / 1e6;
         const double tick_ms = xbox.dynamic.host.counter_hz ? 1e3 / static_cast<double>(xbox.dynamic.host.counter_hz) : 0.0;
@@ -2348,7 +2351,7 @@ void imgui_emusyne_app::tick_perf_log(const ImGuiIO &io)
     perf_log_second second;
     const SDL_WindowFlags window = device && device->window ? SDL_GetWindowFlags(device->window) : 0;
     const bool minimized = window & SDL_WINDOW_MINIMIZED;
-    second.counted = f->run_state == FSS_play && !console.in_menu() && !minimized;
+    second.counted = f->run_state == FSS_play && (!console.in_menu() || menus_keep_running()) && !minimized;
     second.emu_fps = f->actual_fps;
     second.present_fps = io.Framerate;
     if (f->guest_mhz_available) {
@@ -2416,9 +2419,10 @@ void imgui_emusyne_app::tick_perf_log(const ImGuiIO &io)
 // The performance overlay across the top, `top` below the window's: the guest's frame rate big, on the left;
 // from level 2 the CPU's speed (with its best and worst thread's where it has several) and how late it
 // runs beside it; at level 3 the rest small, cut down to fit. A machine with neither, its frame rate alone.
-static void draw_console_perf_lines(int level, float top) {
+// Returns where it stopped drawing (the frame-time graph goes below it).
+static float draw_console_perf_lines(int level, float top) {
     const bool middle_figures = g_perf_cpu_speed >= 0.0 || g_perf_late_ms >= 0.0;
-    if (!g_perf_lines[0][0] && !g_perf_fps_only && !middle_figures) return;
+    if (!level || (!g_perf_lines[0][0] && !g_perf_fps_only && !middle_figures)) return top;
     if (!middle_figures) level = 1;
     else if (!g_perf_lines[0][0] && !g_perf_small[0]) level = std::min(level, 2);
     const ImGuiViewport *vp = ImGui::GetMainViewport();
@@ -2451,15 +2455,151 @@ static void draw_console_perf_lines(int level, float top) {
     dl->AddRectFilled(at, {strip, at.y + height}, IM_COL32(0, 0, 0, 170));
     float x = at.x + pad;
     dl->AddText(font, big, {x, at.y + pad}, ink, fps);
-    if (level < 2) return;
+    if (level < 2) return top + height;
     x += width(big, fps);
     dl->AddText(font, middle, {x, at.y + pad + (big - middle) * 0.7f}, ink, line);
-    if (level < 3) return;
+    if (level < 3) return top + height;
     x += width(middle, line);
     const float room = right - pad - x, widest = std::max(width(small, g_perf_small), width(small, g_perf_lines[1]));
     const float fit = widest > room && widest > 0.0f ? small * room / widest : small;
     dl->AddText(font, fit, {x, at.y + pad}, ink, g_perf_small);
     dl->AddText(font, fit, {x, at.y + pad + fit * 1.25f}, ink, g_perf_lines[1]);
+    return top + height;
+}
+
+// The frame-time graph (Settings: Frame-time graph): the game's frames and the window's, the newest last. The game's:
+// an Xbox's flips, by the board time between them (a vblank's worth each, as its display shows them), or what a core
+// notes (note_game_frame_time). The window's: the host time between its presents of a new frame, for any system.
+struct frame_times {
+    std::array<float, 600> ms{};
+    u32 count = 0, next = 0;
+    void push(float v) {
+        ms[next] = v;
+        next = (next + 1) % static_cast<u32>(ms.size());
+        if (count < ms.size()) ++count;
+    }
+    float back(u32 i) const { return ms[(next + ms.size() - 1 - i) % ms.size()]; } // i frames before the newest
+    void clear() { count = next = 0; }
+};
+static frame_times g_game_frames, g_shown_frames;
+
+void note_game_frame_time(float ms) {
+    if (ms > 0.0f) g_game_frames.push(ms);
+}
+
+// Each window frame while the graph shows: the frames since the last.
+static void note_frame_times(full_system *fsys, jsm::systems which, double now, bool shown_new) {
+    static double last_shown = 0.0, last_noted = 0.0;
+    static const void *for_sys = nullptr;
+    static u64 seen = 0, board_ns = 0;
+    const void *sys = fsys ? fsys->sys : nullptr;
+    if (sys != for_sys) {
+        for_sys = sys;
+        g_game_frames.clear();
+        g_shown_frames.clear();
+        last_shown = 0.0;
+        seen = board_ns = 0;
+    }
+    // Hidden a while (the menu over it, the overlay off): its gap is not a frame.
+    if (now - last_noted > 0.25) last_shown = 0.0;
+    last_noted = now;
+    if (shown_new) {
+        if (last_shown > 0.0 && now > last_shown) g_shown_frames.push(static_cast<float>((now - last_shown) * 1e3));
+        last_shown = now;
+    }
+#if EMUSYNE_HAS_CORE(xbox)
+    if (!sys || which != jsm::systems::XBOX) return;
+    const auto &stats = static_cast<XBOX::core *>(fsys->sys)->frame_stats;
+    const u64 recorded = stats.recorded.load(std::memory_order_acquire);
+    // Far behind (a pause, a reset rewound it): from near now, as the worker may be writing the ring's oldest.
+    if (recorded < seen || recorded - seen > XBOX::FRAME_STATS::ring_size / 2) {
+        seen = recorded > 8 ? recorded - 8 : 0;
+        board_ns = 0;
+    }
+    for (; seen < recorded; ++seen) {
+        const XBOX::frame_record &r = stats.ring[seen % XBOX::FRAME_STATS::ring_size];
+        board_ns += r.board_ns;
+        if (!r.flips) continue;
+        const float each = static_cast<float>(static_cast<double>(board_ns) / 1e6 / static_cast<double>(r.flips));
+        for (u64 f = 0; f < r.flips && f < 8; ++f) g_game_frames.push(each);
+        board_ns = 0;
+    }
+#else
+    (void)which;
+#endif
+}
+
+// A series' average frame rate, its 1% and 0.1% lows (the frame rates of its 99th and 99.9th percentile frame times)
+// and its worst frame time.
+struct frame_lows { float average_fps, low1_fps, low01_fps, worst_ms; };
+static frame_lows lows_of(const frame_times &t) {
+    std::array<float, 600> sorted;
+    double sum = 0.0;
+    for (u32 i = 0; i < t.count; ++i) sum += (sorted[i] = t.back(i));
+    std::sort(sorted.begin(), sorted.begin() + t.count);
+    const auto at = [&](double share) { return sorted[std::min<u32>(t.count - 1, static_cast<u32>(share * t.count))]; };
+    const auto fps = [](float ms) { return ms > 0.0f ? 1000.0f / ms : 0.0f; };
+    return {sum > 0.0 ? static_cast<float>(1000.0 * t.count / sum) : 0.0f, fps(at(0.99)), fps(at(0.999)), sorted[t.count - 1]};
+}
+
+// The graph `top` below the window's top, as Digital Foundry draws one: frame time against time, the last 4 seconds,
+// each frame a step as wide as it lasted and as high as its time, over lines at 16.7 and 33.3 ms (60 and 30 fps): the
+// game's frames in green, and at level 2 the frames the window showed in blue, with each one's lows under it.
+static void draw_frame_graph(int level, float top) {
+    const bool game = g_game_frames.count > 0;
+    const frame_times &main = game ? g_game_frames : g_shown_frames;
+    if (main.count < 2) return;
+    const bool both = level >= 2 && game && g_shown_frames.count > 1;
+    const ImGuiViewport *vp = ImGui::GetMainViewport();
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    ImFont *font = ImGui::GetFont();
+    const float scale = vp->Size.y / 800.0f, pad = 6.0f * scale, small = std::max(10.0f, 13.0f * scale);
+    const float w = std::min(vp->Size.x, std::max(240.0f, 360.0f * scale)), h = std::max(54.0f, 80.0f * scale);
+    const int text_lines = level >= 2 ? (both ? 2 : 1) : 0;
+    const ImVec2 a{vp->Pos.x, vp->Pos.y + top};
+    dl->AddRectFilled(a, {a.x + w, a.y + h + 2.0f * pad + text_lines * small * 1.3f}, IM_COL32(0, 0, 0, 170));
+    const float left = a.x + pad, right = a.x + w - pad, bottom = a.y + pad + h;
+    constexpr float span_ms = 4000.0f;
+    const float per_ms = (right - left) / span_ms;
+    // 50 ms tall, or 100 when a frame in the span is past 50.
+    float range = 50.0f;
+    {
+        float t = 0.0f;
+        for (u32 i = 0; i < main.count && t < span_ms; ++i) {
+            const float ms = main.back(i);
+            if (ms > 50.0f) range = 100.0f;
+            t += ms;
+        }
+    }
+    const auto y_of = [&](float ms) { return bottom - std::min(ms, range) / range * h; };
+    for (const float guide : {1000.0f / 60.0f, 1000.0f / 30.0f})
+        dl->AddLine({left, y_of(guide)}, {right, y_of(guide)}, IM_COL32(255, 255, 255, 70), 1.0f);
+    const auto plot = [&](const frame_times &t, ImU32 color) {
+        static std::array<ImVec2, 1202> path;
+        int points = 0;
+        float x = right;
+        for (u32 i = 0; i < t.count && x > left && points + 2 <= static_cast<int>(path.size()); ++i) {
+            const float ms = t.back(i), y = y_of(ms);
+            path[points++] = {x, y};
+            x = std::max(left, x - ms * per_ms);
+            path[points++] = {x, y};
+        }
+        dl->AddPolyline(path.data(), points, color, ImDrawFlags_None, 2.0f);
+    };
+    if (both) plot(g_shown_frames, IM_COL32(100, 200, 255, 200));
+    plot(main, game ? IM_COL32(110, 230, 120, 240) : IM_COL32(100, 200, 255, 240));
+    if (!text_lines) return;
+    const auto write = [&](int row, const char *name, const frame_times &t, ImU32 ink) {
+        const frame_lows l = lows_of(t);
+        char text[160];
+        snprintf(text, sizeof text, "%s  %.1f fps  |  1%% low %.1f  |  0.1%% low %.1f  |  worst %.1f ms", name,
+                 l.average_fps, l.low1_fps, l.low01_fps, l.worst_ms);
+        const float room = w - 2.0f * pad, wide = font->CalcTextSizeA(small, FLT_MAX, 0.0f, text).x;
+        const float size = wide > room ? small * room / wide : small;
+        dl->AddText(font, size, {left, bottom + pad * 0.5f + row * small * 1.3f}, ink, text);
+    };
+    write(0, game ? "Game" : "Shown", main, game ? IM_COL32(110, 230, 120, 240) : IM_COL32(100, 200, 255, 240));
+    if (both) write(1, "Shown", g_shown_frames, IM_COL32(100, 200, 255, 240));
 }
 
 #if EMUSYNE_HAS_CORE(xbox)
@@ -2938,10 +3078,9 @@ bool imgui_emusyne_app::paces_xbox_display() const
 bool imgui_emusyne_app::follows_xbox_frames() const
 {
 #ifdef __APPLE__
-    return false; // paced to the display link instead (the main loop's paced_refresh)
-#else
-    return paces_xbox_display() && !benchmark_mode;
+    if (!vrr_display) return false; // paced to the display link instead (the main loop's paced_refresh)
 #endif
+    return paces_xbox_display() && !benchmark_mode;
 }
 
 void imgui_emusyne_app::wait_xbox_display(std::chrono::steady_clock::time_point since,
@@ -4424,7 +4563,6 @@ void imgui_emusyne_app::emu_thread_produce()
     if (xbox_mt) {
         auto &xbox = *static_cast<XBOX::core *>(fsys->sys);
         xbox.skip_frame_output = skip_output;
-        xbox.frontend_host_counter = host_counter_now(); // pairs the host's counter with the guest's
     }
 #endif
 #if EMUSYNE_HAS_CORE(pc)
@@ -5026,11 +5164,7 @@ void imgui_emusyne_app::gui_mt_start()
         // On a fixed clock the window shows each frame as the renderer composes it: the machine
         // never waits for one (XBOX::core::exact_frame_output).
         xbox.exact_frame_output = false;
-        // The Xbox's vblanks follow the host display's refresh under dynamic timing, which the
-        // machine may switch to at any frame.
         start_host_vsync(device ? device->window : nullptr);
-        xbox.host_vsync = &g_host_vsync;
-        xbox.host_vsync_period = &g_host_vsync_period;
         // The machine runs once the renderer's generic pipelines are built (preparing_xbox_shaders
         // shows their progress): no draw waits for one, and under dynamic timing no such wait
         // becomes guest time (an SMC boot challenge expiring).
@@ -6087,6 +6221,11 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
             settings.get_game_input_trigger_dead_zone(core_key, game_input_id.c_str(), pnum + 1, true) / 100.0f};
         // Named devices reach the machine unless the free camera has the host's input.
         const bool devices_on = !input_withheld;
+        // A Steel Battalion controller's analog controls take their own switch and dead zone each (sb.<axis>.*); a
+        // pad's sticks the pad's.
+        const device_instance *port_device = controller_interface && fsys->machine && fsys->machine->devices
+            ? fsys->machine->devices->find_device(controller_interface->owner_id) : nullptr;
+        const bool steel_battalion = port_device && port_device->type && port_device->type->id.value == "xbox.steel_battalion";
         for (size_t axis_place = 0; axis_place < ctr->analog_axes.size(); ++axis_place) {
             auto &aa = ctr->analog_axes[axis_place];
             if (!aa.enabled) {
@@ -6136,15 +6275,26 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
                 stick_pad = padix;
                 stick_axis = entry.auto_axis;
             }
+            const bool steel_axis = steel_battalion && aa.max == 65535;
+            const std::string steel_key = steel_axis ? std::string("sb.") + aa.name : std::string();
             if (moved) {
-                if (!one_sided && stick_pad >= 0) v = eliminate_dead_zone(v, stick_pad, stick_axis);
+                if (!one_sided && stick_pad >= 0 && !steel_axis) v = eliminate_dead_zone(v, stick_pad, stick_axis);
                 if (inverted) v = -v;
+                if (steel_axis) {
+                    // A lever or the stick: its dead zone around the centre. A pedal: at its rest end (below).
+                    const float skip = settings.get_game_input_percent(core_key, game_input_id.c_str(), pnum + 1, steel_key + ".dead_zone") / 100.0f;
+                    if (!one_sided && skip > 0.0f) v = v < 0 ? -AppSettings::dead_zone_reach(-v, skip) : AppSettings::dead_zone_reach(v, skip);
+                }
                 u32 gval;
                 if (one_sided) {
                     // An axis that rests at one end (a pedal) presses it over its whole travel.
                     if (full) v = (v + 1.0f) * 0.5f;
                     v = v < 0 ? 0 : v > 1 ? 1 : v;
-                    const float skip = is_trig ? skip_trigger_dead_zone[strstr(aa.name, "right") != nullptr] : 0.0f;
+                    if (steel_axis && settings.get_game_input_flag(core_key, game_input_id.c_str(), pnum + 1, steel_key + ".invert"))
+                        v = 1.0f - v;
+                    const float skip = steel_axis
+                        ? settings.get_game_input_percent(core_key, game_input_id.c_str(), pnum + 1, steel_key + ".dead_zone") / 100.0f
+                        : is_trig ? skip_trigger_dead_zone[strstr(aa.name, "right") != nullptr] : 0.0f;
                     if (skip > 0.0f) v = AppSettings::dead_zone_reach(v, skip);
                     gval = low + static_cast<u32>(v * span);
                 }
@@ -6155,12 +6305,24 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
             }
             aa.physical_value = value;
             aa.resolve_input();
+            if (steel_axis) {
+                if (!one_sided && settings.get_game_input_flag(core_key, game_input_id.c_str(), pnum + 1, steel_key + ".invert"))
+                    aa.value = aa.value == 0x8000u ? 0x8000u : 0xFFFFu - aa.value;
+                continue;
+            }
+            if (steel_battalion) continue;
             const bool is_y_stick = !is_trig && (strstr(aa.name, "_y") || strstr(aa.name, "vert"));
-            // A right stick's Y has its own switch (a two-stick pad's look axis); the other Y axes share one.
-            const bool right_y = is_y_stick && strstr(aa.name, "right");
-            if (is_y_stick && (right_y ? settings.get_game_input_invert_right_y(core_key, game_input_id.c_str(), pnum + 1)
-                                       : settings.get_game_input_invert_y(core_key, game_input_id.c_str(), pnum + 1)))
-                aa.value = aa.value == 0x8000u ? 0x8000u : 0xFFFFu - aa.value;
+            const bool is_x_stick = !is_trig && (strstr(aa.name, "_x") || strstr(aa.name, "horiz"));
+            // Each stick's X and Y have their own switch (the right stick is a two-stick pad's look axis; some early
+            // games turn the camera the other way); a one-stick pad's are the left's.
+            const bool right_stick = strstr(aa.name, "right") != nullptr;
+            bool invert = false;
+            if (is_y_stick)
+                invert = right_stick ? settings.get_game_input_invert_right_y(core_key, game_input_id.c_str(), pnum + 1)
+                                     : settings.get_game_input_invert_y(core_key, game_input_id.c_str(), pnum + 1);
+            else if (is_x_stick)
+                invert = settings.get_game_input_flag(core_key, game_input_id.c_str(), pnum + 1, right_stick ? "invert_right_x" : "invert_x");
+            if (invert) aa.value = aa.value == 0x8000u ? 0x8000u : 0xFFFFu - aa.value;
         }
     }
 
@@ -9054,6 +9216,49 @@ void imgui_emusyne_app::render_settings_page_general()
         if (ImGui::Combo("##ui_theme", &theme, "Day (slate background)\0Night (dark background, muted accents)\0"))
             settings.set_setting_int("ui_theme", theme);
     }
+#if !defined(__ANDROID__)
+    {
+        // update_notice.cpp: once a day a question to GitHub, its answer told at quit.
+        bool notify = settings.get_setting_bool("notify_updates", true);
+        if (ImGui::Checkbox("Notify me of updates to Emusyne", &notify)) {
+            settings.set_setting_bool("notify_updates", notify);
+            settings.set_setting_bool("notify_updates_asked", true);
+        }
+    }
+#endif
+#if defined(_WIN32) || defined(__APPLE__)
+    if (ImGui::Checkbox("Variable refresh rate display", &vrr_display)) settings.set_setting_bool("vrr_display", vrr_display);
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s", vrr_display_help);
+#endif
+
+    ImGui::Spacing();
+    ImGui::SeparatorText("Performance overlay");
+    {
+        // console_ui.h: perf_overlay_shown, perf_numbers, perf_graph; the overlay's hotkey turns it on or off.
+        bool shown = console_ui::perf_overlay_shown(*this);
+        if (ImGui::Checkbox("Show the performance overlay", &shown)) settings.set_setting_bool("perf_overlay_shown", shown);
+        if (const Binding key = settings.get_hotkey("perf_overlay"); !key.is_none()) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("(%s)", key.display_name().c_str());
+        }
+        int numbers = console_ui::perf_numbers(*this), graph = console_ui::perf_graph(*this);
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("Performance numbers");
+        ImGui::SameLine(180);
+        ImGui::SetNextItemWidth(330);
+        if (ImGui::Combo("##perf_numbers", &numbers, "Off\0FPS\0FPS and CPU\0Everything\0"))
+            settings.set_setting_int("perf_numbers", numbers);
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("Frame-time graph");
+        ImGui::SameLine(180);
+        ImGui::SetNextItemWidth(330);
+        if (ImGui::Combo("##perf_graph", &graph, "Off\0Game frames\0Game and shown frames, lows\0"))
+            settings.set_setting_int("perf_graph", graph);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+            ImGui::SetTooltip("The game's frame times over the last 4 seconds as a green line, with marks at 16.7 ms "
+                              "(60 fps) and 33.3 ms (30 fps). With lows: the frames the window showed as a blue line, "
+                              "and each one's average, 1%% and 0.1%% lows and worst frame.");
+    }
 
     ImGui::Spacing();
     ImGui::SeparatorText("Display");
@@ -9563,8 +9768,8 @@ void imgui_emusyne_app::render_settings_page_hotkeys()
         {"Toggle Input Capture (KB+Mouse)", "toggle_input_capture"},
         {"Recenter Head Tracking", "recenter_head_tracking"},
         {"Performance Overlay", "perf_overlay",
-         "Steps the performance overlay (the console menu's Performance overlay) through its views; nothing "
-         "while that is Totally disabled."},
+         "Turns the performance overlay on or off. What it shows is Settings > General's Performance numbers and "
+         "Frame-time graph."},
         {"Render Inspector: 1 Frame", "inspector_capture_1",
          "An Xbox game: saves the next frame it draws for the Render Inspector, as its Save frame does, with no "
          "window open (the .nvxf and .txt in the inspector folder). For reports of what looks wrong."},
@@ -11958,6 +12163,12 @@ void imgui_emusyne_app::render_main_menu_bar()
             if (is_playing) pause_unless_online();
             else            do_play();
         }
+        bool keep_running = settings.get_setting_bool("keep_running_with_menus", false);
+        if (ImGui::MenuItem("Keep running with menus open", nullptr, &keep_running))
+            settings.set_setting_bool("keep_running_with_menus", keep_running);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Menus open over the running game instead of pausing it; the game sees the controls let go.\n"
+                              "Pause still pauses.");
         const bool powered_on = has_sys && fsys->machine && fsys->machine->devices &&
             fsys->machine->devices->power_state() == SPS_on;
         if (ImGui::MenuItem("Power Off", nullptr, false, powered_on)) do_power_off();
@@ -12264,9 +12475,10 @@ void imgui_emusyne_app::render_media_window()
                     if (ImGui::MenuItem("Choose File...")) {
                         dialog_filter_list filters = slot_filters(pio);
                         std::string spath = start_path(cur);
-                        const char *p = tinyfd_openFileDialog(dlg, spath.c_str(), filters.count(), filters.data(),
-                            nullptr, 0);
-                        if (p) { load_slot = &pio; load_choice = p; }
+                        std::string answer;
+                        const char *p = ui_script_answer(answer) ? answer.c_str()
+                            : tinyfd_openFileDialog(dlg, spath.c_str(), filters.count(), filters.data(), nullptr, 0);
+                        if (p && p[0]) { load_slot = &pio; load_choice = p; }
                     }
                     if (ImGui::BeginMenu("Recent")) {
                         bool any = false;
@@ -12300,7 +12512,7 @@ void imgui_emusyne_app::render_media_window()
         if (pio.kind == HID_CART_PORT) idx = ++cur_cart;
         else if (pio.kind == HID_DISC_DRIVE) idx = ++cur_disc;
         else if (pio.kind == HID_AUDIO_CASSETTE) idx = ++cur_cass;
-        else if (pio.kind == HID_REMOVABLE_STORAGE)
+        else if (pio.kind == HID_REMOVABLE_STORAGE && fsys->sys->kind != jsm::systems::XBOX)
             idx = ++cur_mem;
         else continue;
 
@@ -12365,8 +12577,12 @@ void imgui_emusyne_app::render_media_window()
                     dialog_filter_list filters = slot_filters(pio);
                     const std::string path = start_path(loaded);
                     const std::string title = std::string(label) + " " + slot_label(pio, idx);
-                    const char *choice = tinyfd_openFileDialog(title.c_str(), path.c_str(), filters.count(), filters.data(), nullptr, 0);
-                    if (choice) load_media_into_slot(pio, choice);
+                    std::string choice; // a UI script's answer (ui_script_answer), else the dialog's
+                    if (!ui_script_answer(choice)) {
+                        const char *picked = tinyfd_openFileDialog(title.c_str(), path.c_str(), filters.count(), filters.data(), nullptr, 0);
+                        choice = picked ? picked : "";
+                    }
+                    if (!choice.empty()) load_media_into_slot(pio, choice.c_str());
                 }
             };
 
@@ -12539,6 +12755,45 @@ void imgui_emusyne_app::render_media_window()
         }
 
         ImGui::PopID();
+    }
+
+    // ── Xbox memory units: each controller slot's card, in and out by hand ──
+    for (const memory_unit_slot &slot : memory_unit_slots()) {
+        if (!first_section) ImGui::Spacing();
+        first_section = false;
+        ImGui::SeparatorText(("Memory unit: " + slot.label).c_str());
+        ImGui::PushID(slot.label.c_str());
+        const std::string card = memory_card_path(slot);
+        if (slot.other) {
+            ImGui::TextDisabled("%.*s plugged in", static_cast<int>(slot.other->label.size()), slot.other->label.data());
+        } else {
+            if (card.empty()) ImGui::TextDisabled("(empty)");
+            else {
+                const std::string name = display_filename_from_path(card);
+                ImGui::TextUnformatted(name.c_str(), name.c_str() + name.size());
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", card.c_str());
+            }
+            std::string error;
+            if (ImGui::Button("Insert...")) {
+                const std::string path = choose_memory_card(slot, false);
+                if (!path.empty() && !insert_memory_card(slot, path, false, error)) memory_card_error = error;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("New...")) {
+                const std::string path = choose_memory_card(slot, true);
+                if (!path.empty() && !insert_memory_card(slot, path, true, error)) memory_card_error = error;
+            }
+            if (!card.empty()) {
+                ImGui::SameLine();
+                if (ImGui::Button("Eject")) eject_memory_card(slot);
+            }
+        }
+        ImGui::PopID();
+    }
+    if (!memory_card_error.empty()) {
+        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.4f, 1.0f), "%s", memory_card_error.c_str());
+        ImGui::SameLine();
+        if (ImGui::SmallButton("OK##memory_card_error")) memory_card_error.clear();
     }
 
     // ── Shared folder ───────────────────────────────────────────────────────
@@ -12968,6 +13223,128 @@ void imgui_emusyne_app::render_machine_configuration_window()
         ImGui::EndTable();
     }
     ImGui::End();
+}
+
+std::vector<imgui_emusyne_app::memory_unit_slot> imgui_emusyne_app::memory_unit_slots() const {
+    return fsys ? xbox_memory_unit_slots(*fsys) : std::vector<memory_unit_slot>{};
+}
+
+std::vector<imgui_emusyne_app::memory_unit_slot> xbox_memory_unit_slots(const full_system &machine_owner) {
+    using memory_unit_slot = imgui_emusyne_app::memory_unit_slot;
+    const full_system *fsys = &machine_owner;
+    std::vector<memory_unit_slot> out;
+    if (!fsys->sys || fsys->sys->kind != jsm::systems::XBOX || !fsys->machine || !fsys->machine->devices)
+        return out;
+    const emulation_session &session = *fsys->machine->devices;
+    const auto child_on = [&](device_instance_id parent, std::string_view port) -> const device_instance * {
+        for (const device_relationship &relationship : session.relationships())
+            if (relationship.relation != DR_contained && relationship.parent_id == parent && relationship.port_id == port)
+                return session.find_device(relationship.child_id);
+        return nullptr;
+    };
+    const std::vector<physical_io_device *> pios = fsys->live_pios();
+    for (int n = 1; n <= 4; ++n) {
+        const device_instance *pad = child_on(fsys->machine->root_device_id, "controller." + std::to_string(n));
+        if (!pad || !pad->type) continue;
+        for (const device_port_description &port : pad->type->ports) {
+            if (!port.id.value.starts_with("slot.")) continue;
+            memory_unit_slot slot;
+            slot.controller = pad->id;
+            slot.port_id = std::string(port.id.value);
+            slot.label = "Controller " + std::to_string(n) + ", slot " + (port.id.value == "slot.2" ? "B" : "A");
+            slot.slot_id = std::to_string(n) + (port.id.value == "slot.2" ? "B" : "A");
+            slot.path = "controller." + std::to_string(n) + "/" + slot.port_id;
+            if (const device_instance *in = child_on(pad->id, port.id.value)) {
+                for (physical_io_device *pio : pios) {
+                    if (pio->kind != HID_REMOVABLE_STORAGE) continue;
+                    const device_interface_instance *interface = session.find_interface(HID_REMOVABLE_STORAGE, pio);
+                    if (interface && interface->owner_id == in->id) slot.unit = pio;
+                }
+                if (!slot.unit) slot.other = in->type;
+            }
+            out.push_back(std::move(slot));
+        }
+    }
+    return out;
+}
+
+std::string imgui_emusyne_app::memory_card_path(const memory_unit_slot &slot) const {
+    if (!slot.unit || !fsys->removable_storage_mounted(*slot.unit)) return {};
+    return fsys->media_display_path(*slot.unit);
+}
+
+bool imgui_emusyne_app::insert_memory_card(const memory_unit_slot &slot, const std::string &path, bool create,
+                                           std::string &error) {
+    std::error_code ec;
+    if (path.empty()) return false;
+    if (create && std::filesystem::exists(path, ec)) {
+        error = "A new card never replaces a file: choose a new name.";
+        return false;
+    }
+    if (!create && !std::filesystem::is_regular_file(path, ec)) {
+        error = "No card file at " + path + ".";
+        return false;
+    }
+    if (slot.other) {
+        error = "The slot holds a " + std::string(slot.other->label) + ": unplug it first.";
+        return false;
+    }
+    memory_unit_slot target = slot;
+    if (!target.unit) {
+        // Not kept in the game's port layout: the card's slot brings its unit in every game (reconcile_follow_plugs).
+        bool plugged = false;
+        {
+            EmuThread::Guard guard(emu_thread);
+            plugged = apply_port_device_type(slot.controller, slot.port_id, "xbox.memory_unit");
+        }
+        if (!plugged) {
+            error = "A memory unit could not be plugged into " + slot.label + ".";
+            return false;
+        }
+        fsys->auto_plugged[slot.path] = {"xbox.memory_unit", 0, false, true};
+        for (const memory_unit_slot &now : memory_unit_slots())
+            if (now.controller == slot.controller && now.port_id == slot.port_id) target = now;
+        if (!target.unit) {
+            error = "The memory unit in " + slot.label + " was not found.";
+            return false;
+        }
+    }
+    EmuThread::Guard guard(emu_thread);
+    if (!fsys->mount_removable_storage(*target.unit, path.c_str())) {
+        error = "The card " + path + " could not be opened.";
+        return false;
+    }
+    return true;
+}
+
+void imgui_emusyne_app::eject_memory_card(const memory_unit_slot &slot) {
+    if (!slot.unit) return;
+    EmuThread::Guard guard(emu_thread);
+    fsys->eject_removable_storage(*slot.unit);
+}
+
+std::string imgui_emusyne_app::choose_memory_card(const memory_unit_slot &slot, bool create) {
+    std::string answer;
+    if (ui_script_answer(answer)) return answer;
+    dialog_filter_list filters;
+    filters.add("*.bin");
+    filters.finish(false);
+    const std::string current = memory_card_path(slot);
+    const std::string dir = fsys->removable_storage_dir();
+    const char *picked = nullptr;
+    if (create) {
+        const std::string start = (std::filesystem::path(dir) / "Memory Unit.bin").string();
+        picked = tinyfd_saveFileDialog(("New memory unit card for " + slot.label).c_str(), start.c_str(),
+                                       filters.count(), filters.data(), nullptr);
+    } else {
+        const std::string start = current.empty() ? dir + "/" : current;
+        picked = tinyfd_openFileDialog(("Memory unit card for " + slot.label).c_str(), start.c_str(), filters.count(),
+                                       filters.data(), nullptr, 0);
+    }
+    if (!picked || !picked[0]) return {};
+    std::string path(picked);
+    if (create && std::filesystem::path(path).extension().empty()) path += ".bin";
+    return path;
 }
 
 // The Xbox's ports and what is plugged into them: a controller or a light gun in each, a Communicator or memory unit
@@ -16044,6 +16421,7 @@ void imgui_emusyne_app::do_setup_onstart()
     // would break per-worker state like the SH4 JIT's async_ctxs). -1 auto / 0 off / N explicit.
     g_work_pool.configure(settings.get_setting_int("async_workers", -1));
     fullscreen_mode = settings.get_fullscreen();
+    vrr_display = settings.get_setting_bool("vrr_display", false);
     show_save_manager = settings.get_show_save_manager();
     show_media = settings.get_show_media();
 
@@ -17387,7 +17765,21 @@ void imgui_emusyne_app::do_play()
                 const resource_binding_instance *binding =
                     fsys->machine->devices->find_resource_binding(reference.id);
 #if EMUSYNE_HAS_CORE(xbox)
-                if ((!binding || binding->backing_path.empty()) && which == jsm::systems::XBOX) {
+                // The Xbox powers on with the disk Settings > Xbox names (or one chosen just now), whatever its slot
+                // kept from the last power-on: a running machine keeps its disk.
+                bool other_disk = false;
+                if (binding && !binding->backing_path.empty() && which == jsm::systems::XBOX && !fsys->bench_isolate_saves) {
+                    const std::string wanted = xbox_disk_override.empty() ? settings.get_xbox_hard_disk() : xbox_disk_override;
+                    std::error_code same_error;
+                    other_disk = !wanted.empty() && std::filesystem::exists(wanted, same_error) &&
+                                 !std::filesystem::equivalent(wanted, binding->backing_path, same_error);
+                }
+                // The old disk leaves first, as from the slot by hand: its NVRAM (EEPROM, CMOS) goes back with it.
+                if (other_disk) {
+                    fsys->eject_launch_resource(reference.id.value, CAP_power_on, false);
+                    binding = nullptr;
+                }
+                if ((!binding || binding->backing_path.empty() || other_disk) && which == jsm::systems::XBOX) {
                     // The disk chosen just now, else the one the Xbox last played on, else its own.
                     std::string path = std::move(xbox_disk_override);
                     xbox_disk_override.clear();
@@ -17438,7 +17830,7 @@ void imgui_emusyne_app::do_play()
                             });
                         return;
                     }
-                    if (!fsys->bind_launch_resource(reference.id.value, path.c_str(), CAP_power_on, false, false)) {
+                    if (!fsys->bind_launch_resource(reference.id.value, path.c_str(), CAP_power_on, false, !fsys->bench_isolate_saves)) {
                         const std::string detail =
                             fsys->media_refusal.empty() ? path : path + "\n\n" + fsys->media_refusal + ".";
                         show_app_notice("Could not attach the Xbox hard disk", detail);
@@ -17744,6 +18136,43 @@ bool imgui_emusyne_app::online() const
     return at != 0 && now - at < 10'000'000'000;
 }
 
+bool imgui_emusyne_app::xbox_presents_on_vblanks() const
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    if (!gui_mt || benchmark_mode || !fsys || !fsys->sys || which != jsm::systems::XBOX) return false;
+    return static_cast<const XBOX::core *>(fsys->sys)->dynamic.enabled;
+#else
+    return false;
+#endif
+}
+
+void imgui_emusyne_app::wait_for_present_vblank()
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    const double rate = static_cast<const XBOX::core *>(fsys->sys)->pios.display.display.fps;
+    const double fps = rate > 1.0 ? rate : 60000.0 / 1001.0;
+    const u64 now = SDL_GetTicksNS();
+    const auto due_of = [&](u64 n) { return vblank_present_epoch_ns + static_cast<u64>(static_cast<double>(n) * 1e9 / fps); };
+    if (!vblank_present_epoch_ns || fps != vblank_present_fps) { // the first frame, or a new rate: the cadence starts
+        vblank_present_epoch_ns = now;
+        vblank_present_n = 0;
+        vblank_present_fps = fps;
+        return;
+    }
+    ++vblank_present_n;
+    // Vblanks the window could not present at (it was held up) are passed: the next is on the same cadence.
+    if (due_of(vblank_present_n) < now)
+        vblank_present_n = static_cast<u64>(static_cast<double>(now - vblank_present_epoch_ns) * fps / 1e9) + 1;
+    const u64 due = due_of(vblank_present_n);
+    if (due > now) SDL_DelayPrecise(due - now);
+#endif
+}
+
+bool imgui_emusyne_app::menus_keep_running() const
+{
+    return online() || settings.get_setting_bool("keep_running_with_menus", false);
+}
+
 bool imgui_emusyne_app::pause_unless_online()
 {
     if (!online()) {
@@ -17870,6 +18299,8 @@ void imgui_emusyne_app::render_first_run_screen()
         if (m == AppSettings::ProfileMode::Portable && settings.get_saves_dir().empty())
             settings.set_saves_dir(settings.portable_saves_dir().c_str());
         if (choosing_systems) settings.set_systems_enabled(choice_systems(first_run_system_choice));
+        settings.set_setting_bool("notify_updates", first_run_notify_updates);
+        settings.set_setting_bool("notify_updates_asked", true);
         apply_compatibility_settings(settings);
         needs_first_run = false;
         console_log::open(settings.ini_folder_path());
@@ -17952,6 +18383,8 @@ void imgui_emusyne_app::render_first_run_screen()
     place("Portable", settings.portable_ini_path(), true);
     ImGui::Spacing();
     place("Installed", settings.installed_ini_path(), false);
+    ImGui::Spacing();
+    ImGui::Checkbox("Notify me of updates to Emusyne", &first_run_notify_updates);
     ImGui::Dummy(ImVec2(0.0f, 10.0f));
     ImGui::Separator();
     ImGui::Dummy(ImVec2(0.0f, 10.0f));
@@ -18218,7 +18651,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 // forever against a worker still parked by the previous pause once the token
                 // pipeline has drained (pause -> drain -> play deadlock).
                 const bool menu_open_now = ImGui::IsPopupOpen(
-                    "", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) && !online();
+                    "", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) && !menus_keep_running();
                 const bool worker_paused =
                     fsys->run_state != FSS_play || (menu_open_now && !benchmark_mode) || host_sleeping;
                 tell_core_running(!worker_paused);
@@ -18226,7 +18659,11 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 // A completed PC token is also the ownership barrier for VGA/core reads in this GUI
                 // iteration. Wait for it while continuing to service synchronous guest LFB requests.
                 // A stopped worker (an EL1 failure) produces no more frames: never wait on it.
-                while (!worker_paused &&
+                // On a dynamic clock the Xbox's window keeps the machine's refresh by the wall clock whatever the
+                // machine's thread is doing: it presents what is newest at each of its vblanks.
+                const bool on_vblanks = !worker_paused && xbox_presents_on_vblanks();
+                if (on_vblanks) wait_for_present_vblank();
+                while (!on_vblanks && !worker_paused &&
                        mt_prod.load(std::memory_order_acquire) <=
                            mt_cons.load(std::memory_order_acquire) &&
                        !mt_replay_done.load(std::memory_order_acquire) &&
@@ -18369,7 +18806,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             // Online a break the guest hits (a breakpoint) does not stop the machine: dbg_break logs it instead.
             ::dbg.suppress_break = is_online;
         }
-        menu_over_running_game = !benchmark_mode && is_online &&
+        menu_over_running_game = !benchmark_mode && menus_keep_running() &&
             (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) || console.holds_input() ||
              notice_panel_open());
         { u64 _in0=SDL_GetTicksNS();
@@ -18531,7 +18968,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
 
         // Pause emulation while any menu is open (avoids missed inputs / desyncs). Online it keeps running: a pause
         // would drop the game from its match, so the menu opens over it (menu_over_running_game).
-        bool menu_open = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) && !online();
+        bool menu_open = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) && !menus_keep_running();
         if (benchmark_mode && fsys) { fsys->run_state = FSS_play; menu_open = false; } // bench: force play, ignore focus/menu
         // Live MT: mirror the pause conditions onto the emu thread (it only checks run_state itself), and
         // publish the fast-forward speed so the emu thread's pacer can skip its sleep while FF is held.
@@ -19155,16 +19592,18 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 fs_tex = g_xr_eye_textures[0];
             // The performance overlay (the console menu's), `top` below the window's top.
             const auto perf_overlay = [&](float top) {
-                const int stats = console.stats_level(*this);
+                const int stats = console.stats_level(*this), graph = console.graph_level(*this);
                 // Not over the console's menu: it pauses the game, and its title shares the top left.
-                if (!stats || console.in_menu()) return;
+                if ((!stats && !graph) || console.in_menu()) return;
                 // With the guest's frames: a change of text alone must not present a window between them.
                 static double stats_at = 0.0;
-                if (host_display_new_frame() || now - stats_at >= 0.5) {
+                if (stats && (host_display_new_frame() || now - stats_at >= 0.5)) {
                     update_perf_line();
                     stats_at = now;
                 }
-                draw_console_perf_lines(stats, top);
+                if (graph) note_frame_times(fsys, which, now, host_display_new_frame());
+                const float below = draw_console_perf_lines(stats, top);
+                if (graph) draw_frame_graph(graph, below);
             };
             if (console.active) {
                 // The pointer is the game's (a light gun's, a touch screen's) while no menu or panel is over it and
@@ -19482,6 +19921,8 @@ void imgui_emusyne_app::end_frame_ui()
     render_surround_question();
     render_microphone_notice();
     render_steel_battalion_notice();
+    poll_update_check();
+    render_update_ask();
     render_insignia_notice();
     render_load_error();
     render_machine_stopped();
@@ -19949,6 +20390,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
             return true;
         };
     }
+    app.update_checks_allowed = !scripted; // a scripted run neither asks GitHub nor stops at quit to tell
 #if defined(VK_NO_PROTOTYPES) && defined(__ANDROID__)
 #if EMUSYNE_TURNIP
     // [settings] gpu_driver: 0 automatic, 1 the system's, 2 Turnip (which the APK carries). Automatic: Turnip where
@@ -20145,9 +20587,10 @@ static int vulkan_main(imgui_emusyne_app &app) {
         }
         // Xbox display: draw the newest machine frame composed by the frame's latest start, and
         // present just before the refresh. A machine frame composed later waits one refresh.
-        if (have_image && app.paces_xbox_display()) poll_window_vsync(); // Windows: the compositor's refresh
-        paced_refresh = have_image && app.paces_xbox_display()
-                            ? refresh_after(frame_work_ns + 500'000 + present_lead_ns) : 0;
+        // A variable refresh rate display has no refresh to pace to: it follows the presents (follows_xbox_frames).
+        const bool paces_to_refresh = have_image && app.paces_xbox_display() && !app.vrr_display;
+        if (paces_to_refresh) poll_window_vsync(); // Windows: the compositor's refresh
+        paced_refresh = paces_to_refresh ? refresh_after(frame_work_ns + 500'000 + present_lead_ns) : 0;
         if (paced_refresh) {
             const u64 start_lead_ns = frame_work_ns + gpu_margin_ns + present_lead_ns;
             jsm::waiting w("the Xbox's next display frame (paced)");
@@ -20282,6 +20725,8 @@ static int vulkan_main(imgui_emusyne_app &app) {
         // same events and dragging windows / nav. This is the mouse analogue of gating the pad while captured.
         if (mouse_captured) io.ConfigFlags |= ImGuiConfigFlags_NoMouse;
         else io.ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
+        // The console interface tells an update before it quits, however the quit was asked (update_notice.cpp).
+        if (quit && app.console.active && app.update_before_quit()) quit = false;
         gp::new_frame(); // snapshot pad 0 button/axis edges for this frame's input read
 
         if (ui.active()) ui.step(io, app.console, quit);
@@ -20481,6 +20926,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
     g_work_pool.stop();
     vkDeviceWaitIdle(vk.device);
     app.at_end(); // destroy fsys (its my_texture) + the DC renderer while the device is still alive
+    app.tell_update_at_quit(window); // a newer release, or a week without an answer: the machine is stopped by now
     for (auto s : render_done) vkDestroySemaphore(vk.device, s, nullptr);
     for (int i = 0; i < FIF; i++) { vkDestroySemaphore(vk.device, img_avail[i], nullptr); vkDestroyFence(vk.device, in_flight[i], nullptr); }
     ImGui_ImplVulkan_Shutdown();

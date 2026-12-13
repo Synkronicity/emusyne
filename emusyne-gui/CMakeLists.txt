@@ -89,6 +89,9 @@ target_sources(
         src/voice_audio.cpp
         src/voice_audio.h
         src/microphone_notice.cpp
+        src/update_check.cpp
+        src/update_check.h
+        src/update_notice.cpp
         src/virtual_input.cpp
         src/steel_battalion_panel.cpp
         src/steel_battalion_panel.h
@@ -228,6 +231,8 @@ set(EMUSYNE_ICON_DIR ${CMAKE_CURRENT_SOURCE_DIR}/res/icon)
 if(WIN32)
     # The default output's form factor and spatial sound (spatial_sound_win), Windows' Sound settings.
     target_link_libraries(emusyne-gui PRIVATE ole32 shell32)
+    # The update notice's question to GitHub (update_check.cpp).
+    target_link_libraries(emusyne-gui PRIVATE winhttp)
     file(WRITE ${EMUSYNE_GENERATED_DIR}/emusyne_icon.rc "1 ICON \"${EMUSYNE_ICON_DIR}/emusyne.ico\"\n")
     target_sources(emusyne-gui PRIVATE ${EMUSYNE_GENERATED_DIR}/emusyne_icon.rc)
 elseif(NOT ANDROID)

@@ -91,6 +91,10 @@ void set_xbox_frame_limit_setting(AppSettings &settings, const std::string &game
 int xbox_display_frame_limit(double machine_fps);
 // The vblanks a frame a game is held to under its setting (XBOX::core::frame_limit; 0 not held).
 int xbox_frame_limit_vblanks(AppSettings &settings, const std::string &game_id, double machine_fps);
+// The frame-time graph's game frames (application.cpp): a system's GUI glue notes each of its game's frames, by its
+// own time between them, where the window can't see them (an Xbox's come from its frame stats).
+void note_game_frame_time(float ms);
+
 struct imgui_emusyne_app;
 // Plugs and unplugs what follows the inputs: the keyboard's and each connected pad's port gets the system's standard
 // controller, the mouse's port its light gun, where empty; a device plugged in only for an input goes when nothing
@@ -218,6 +222,31 @@ struct imgui_emusyne_app {
         std::string game;
         bool mic_off{}, unplugged{}, can_plug{};
     } microphone_notice;
+    // "Notify me of updates to Emusyne" (update_notice.cpp): asked once of a profile made before it (the first
+    // launch's screen asks a new one), a question to GitHub at most once a day, its answer told at quit.
+    std::shared_ptr<struct update_answer> update_question; // in flight, else null
+    u64 update_looked_ms = 0;          // when the day's question was last considered (SDL_GetTicks)
+    bool update_checks_allowed = true; // not in a scripted run or a benchmark
+    bool update_ask_notify = true;     // the ask's checkbox
+    bool update_ask_queued = false;    // the console interface's ask, an app notice, is up
+    bool update_launch_looked = false; // the console interface looked once this launch for news a quit didn't tell
+    void poll_update_check();          // each frame: start the day's question, take its answer
+    void render_update_ask();
+    void tell_update_at_quit(struct SDL_Window *window);
+    // What a quit tells now: a newer release (as important when its notes say "Urgent:"), or seven days without an
+    // answer; its words and its answers, the first opening the release's page, and for a newer one the second
+    // skipping it. Answered (answer_update_news) it is told for that release.
+    struct update_news {
+        enum kind_t { none, newer, urgent, unreachable } kind = none;
+        std::string title, text, url, latest;
+        std::vector<std::string> answers;
+    };
+    update_news update_news_now() const;
+    void answer_update_news(const update_news &news, int chosen);
+    // The console interface, a quit asked (the window closed, Cmd-Q, Steam's Exit game): the update as an app notice a
+    // controller answers, each answer quitting; true when it is up and the quit waits for it. Once a launch.
+    bool update_before_quit();
+    bool update_quit_told = false;     // told this launch at a quit (that notice, or the "Quit?" panel)
     enum class microphone_answer { turn_on, plug_in, guide, not_now };
     // Each frame: a lookup when the machine or its disc's title changes, else a compare.
     void update_microphone_notice();
@@ -316,6 +345,9 @@ struct imgui_emusyne_app {
     // game from its match (Insignia), so while online nothing pauses it: menus and notices open over the running
     // game, which sees the host's input released meanwhile.
     [[nodiscard]] bool online() const;
+    // Menus open over the running game instead of pausing it: online, or by the "Keep running with menus open"
+    // setting. An explicit pause still pauses (pause_unless_online).
+    [[nodiscard]] bool menus_keep_running() const;
     // A pause asked for (the Pause hotkey, menu item or button): paused, or online a notice instead. False when online.
     bool pause_unless_online();
     // What online refuses, said where the user asked for it: the status line, and the console UI's toast.
@@ -323,6 +355,12 @@ struct imgui_emusyne_app {
     // A menu, popup or notice is open over a game that keeps running online: the machine sees the host's
     // input released (update_input), so the presses that work the menu do not reach the game.
     bool menu_over_running_game{};
+    // The Xbox on a dynamic clock: the window presents at the machine's refresh rate by the wall clock (frame n at
+    // the epoch plus n frames), the newest image or the last again, never waiting for the machine's frame.
+    u64 vblank_present_epoch_ns{}, vblank_present_n{};
+    double vblank_present_fps{};
+    [[nodiscard]] bool xbox_presents_on_vblanks() const;
+    void wait_for_present_vblank();
     // The notices of what online refuses (online_notice): a pause, fast-forward (on any clock), the Play window's steps.
     static constexpr const char *online_no_pause = "No pause while online";
     static constexpr const char *online_no_fast_forward = "No fast-forward while online";
@@ -535,6 +573,7 @@ struct imgui_emusyne_app {
     bool done = false;
     bool needs_first_run = false; // no profile found at startup -> show the Installed/Portable picker
     bool first_run_full_gui = false; // the picker's Full GUI: the desktop's menus and windows over the console
+    bool first_run_notify_updates = true; // the picker's "Notify me of updates to Emusyne"
     std::vector<std::pair<std::string, bool>> first_run_systems; // the picker's systems (family ID, on), kept at the pick
     int first_run_system_focus = -1; // the system a controller's D-pad is on; -1: the choice above the list
     int first_run_system_choice = 1; // 0 every system but the experimental ones, 1 the Xbox alone, 2 those chosen
@@ -586,6 +625,27 @@ struct imgui_emusyne_app {
     // Plugs `device_type_id` (empty: nothing) into a port of the running machine, and the peripheral profile in use
     // keeps it, as the Peripherals page does.
     bool change_port_device(device_instance_id parent_id, std::string_view port_id, std::string_view device_type_id);
+    // An Xbox controller's expansion slot and the memory unit card in it, for the Media window and the console's
+    // controller rows. A card goes in and out by hand only: a slot keeps the card the user put there last.
+    struct memory_unit_slot {
+        device_instance_id controller{};
+        std::string port_id;                         // the controller's slot.1 or slot.2
+        std::string label;                           // "Controller 1, slot A"
+        std::string slot_id;                         // "1A", as the slot's card is remembered
+        std::string path;                            // its port path in a peripheral profile
+        physical_io_device *unit{};                  // the memory unit plugged in, holding a card or not
+        const device_type_description *other{};     // something else plugged in instead (a Communicator)
+    };
+    std::vector<memory_unit_slot> memory_unit_slots() const;
+    // The card's file, for display; empty: the slot is empty to the game.
+    std::string memory_card_path(const memory_unit_slot &slot) const;
+    // A card file into the slot (a memory unit plugged in first where the slot has none). `create`: a new blank
+    // card there, never an existing file.
+    bool insert_memory_card(const memory_unit_slot &slot, const std::string &path, bool create, std::string &error);
+    void eject_memory_card(const memory_unit_slot &slot);
+    // A card file chosen in the host's dialog (a UI script's answer in its place); empty: none.
+    std::string choose_memory_card(const memory_unit_slot &slot, bool create);
+    std::string memory_card_error; // the Media window's last card that would not go in
     // The running machine's ports saved as the user left them (a connected pad's plug left out): into the game's
     // named profile where it chose one, else the game's own layout, else (no game) the system's selected profile.
     void save_port_layout();
@@ -830,6 +890,13 @@ struct imgui_emusyne_app {
     bool show_save_manager = false;
     bool show_window_manager = false;
     bool fullscreen_mode = false;
+    // The display follows the machine's frames (G-SYNC, FreeSync, ProMotion): each Xbox frame presents as it is
+    // composed, with no refresh to pace to (Settings, "Variable refresh rate display").
+    bool vrr_display = false;
+    static constexpr const char *vrr_display_help =
+        "On for a G-SYNC, FreeSync or ProMotion display with its variable refresh rate on: each Xbox frame is shown "
+        "as soon as it is drawn, and the display follows the game. Off for a display with a fixed refresh rate, "
+        "which the Xbox's frames are timed to.";
     console_ui console; // the controller interface: alone, or under the full GUI
     voice_audio voice; // voice devices' host microphones and earpieces (the Audio settings' Microphone)
     bool push_to_talk_held{}; // this frame's Push to talk hotkey, for every microphone
@@ -973,3 +1040,6 @@ struct imgui_emusyne_app {
     constexpr static size_t debugger_col_sizes[3] = { 10 * 1024, 100 * 1024, 500 * 1024 };
 
 };
+
+// The running Xbox's controller expansion slots and the memory units in them (imgui_emusyne_app::memory_unit_slots).
+std::vector<imgui_emusyne_app::memory_unit_slot> xbox_memory_unit_slots(const full_system &fsys);

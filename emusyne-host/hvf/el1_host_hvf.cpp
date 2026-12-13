@@ -229,9 +229,11 @@ static struct {
     std::atomic<uintptr_t> owner{};
     unsigned depth{};
 } runtime_lock;
+// Threads outside the VM edit the tables too (the GPU's pull job, the DSP worker: allow_host_thread_edits).
+static std::atomic<bool> host_thread_edits{};
 struct runtime_guard {
     const bool held;
-    runtime_guard() : held(vcpu_count > 1) {
+    runtime_guard() : held(vcpu_count > 1 || host_thread_edits.load(std::memory_order_relaxed)) {
         if (!held) return;
         const auto self = reinterpret_cast<uintptr_t>(pthread_self());
         if (runtime_lock.owner.load(std::memory_order_relaxed) == self) {
@@ -291,6 +293,9 @@ struct vcpu_signals {
     std::atomic<bool> kicked{}, rekick_queued{};
     // A wake not yet taken by a WFI; the queue's user event only rings it.
     std::atomic<bool> woken{};
+    // A table edit made outside the VM, its invalidation still to run in the vCPU (request_flush), and that
+    // invalidation's retry, queued while the vCPU stood in an asm stub.
+    std::atomic<bool> flush{}, reflush_queued{};
     // Its WFI sleeps here: the user event (a wake) or a critical timer (its deadline).
     int queue{-1};
 };
@@ -553,6 +558,14 @@ bool set_host_service(host_service service, host_service_handler handler) {
 }
 
 int call_host_service(host_service service, void *request) {
+    // A host thread outside the VM (the Xbox pull job's) is already on the host: it runs the handler itself, where
+    // HVC would be an undefined instruction at EL0.
+    if (!this_vcpu) {
+        const auto index = static_cast<size_t>(service);
+        if (index >= host_services.size() || !host_services[index].invoke) return -1;
+        ++host_service_calls;
+        return host_services[index].invoke(host_services[index].opaque, request);
+    }
     register uint64_t operation asm("x0") = static_cast<uint64_t>(service);
     register void *payload asm("x1") = request;
     asm volatile("hvc #6" : "+r"(operation), "+r"(payload)::"cc", "memory");
@@ -613,17 +626,24 @@ bool add_resident_memory_window(void *pointer, size_t bytes) {
     return true;
 }
 
+static void request_flush();
+
+// TLB invalidation is an EL1 instruction: only a thread inside the VM edits a table and invalidates at once. Any
+// other (the GPU's pull job, the DSP worker; a vCPU's own thread between its exits) edits it and has every vCPU
+// invalidate all of EL1 before it next runs guest code (request_flush).
 bool map_resident_memory(uint64_t address, const void *backing_page, size_t bytes,
                          bool writable) {
     const uintptr_t backing = reinterpret_cast<uintptr_t>(backing_page);
     if (!tables_ready || ((address | backing | bytes) & 4095) || !bytes) return false;
+    const bool inside = running_guest_code();
     const runtime_guard held;
     for (const auto &span : resident_backings) {
         if (backing < span.host || backing - span.host >= span.bytes ||
             bytes > span.bytes - (backing - span.host)) continue;
-        if (!resident_tables.map(address, span.ipa + backing - span.host, bytes, writable, true))
+        if (!resident_tables.map(address, span.ipa + backing - span.host, bytes, writable, inside))
             return false;
         resident_stats.mappings += bytes / 4096;
+        if (!inside) request_flush();
         return true;
     }
     return false;
@@ -634,14 +654,22 @@ bool map_resident_linear_page(uint32_t linear, const void *backing, bool writabl
 }
 
 bool protect_resident_memory(uint64_t address, size_t bytes, bool readable, bool writable) {
+    const bool inside = running_guest_code();
     const runtime_guard held;
-    return tables_ready && resident_tables.protect(address, bytes, readable, writable, true);
+    if (!tables_ready || !resident_tables.protect(address, bytes, readable, writable, inside)) return false;
+    if (!inside) request_flush();
+    return true;
 }
 
 bool unmap_resident_memory(uint64_t address, size_t bytes) {
+    const bool inside = running_guest_code();
     const runtime_guard held;
-    return tables_ready && resident_tables.unmap(address, bytes, true);
+    if (!tables_ready || !resident_tables.unmap(address, bytes, inside)) return false;
+    if (!inside) request_flush();
+    return true;
 }
+
+void allow_host_thread_edits() { host_thread_edits.store(true, std::memory_order_seq_cst); }
 
 static bool in_exception_stub(uint64_t pc);
 extern "C" void el1_in_place_entry();
@@ -879,6 +907,47 @@ static void kick_again(void *context) {
         hv_vcpu_t target = vcpu_records[index].vcpu;
         hv_vcpus_exit(&target, 1);
     }
+}
+
+// A table edited outside the VM: every vCPU invalidates all of EL1 before it next runs guest code. hv_vcpus_exit
+// stops one in the VM, and on one out of hv_vcpu_run it is kept (kick), so the run loop always sees the flag first.
+static void request_flush() {
+    const unsigned created = vcpus_created.load(std::memory_order_acquire);
+    for (unsigned index = 0; index < created && index < max_vcpus; ++index) {
+        signals[index].flush.store(true, std::memory_order_release);
+        hv_vcpu_t target = vcpu_records[index].vcpu;
+        hv_vcpus_exit(&target, 1);
+    }
+}
+
+static void flush_again(void *context) {
+    const auto index = static_cast<unsigned>(reinterpret_cast<uintptr_t>(context));
+    signals[index].reflush_queued.store(false);
+    if (vm_live && signals[index].flush.load()) {
+        hv_vcpu_t target = vcpu_records[index].vcpu;
+        hv_vcpus_exit(&target, 1);
+    }
+}
+
+// Before the vCPU runs guest code: the invalidation a table edit outside the VM asked for, through the checkpoint's
+// TLBI stub with all of EL1, or widened to it where the vCPU is already on its way there. Not while the vCPU stands
+// inside one of the runtime's asm stubs (ELR/SPSR live there): then it comes again shortly, as a kick does.
+static void take_flush(hv_vcpu_t &cpu, unsigned index) {
+    vcpu_signals &s = signals[index];
+    uint64_t pc{};
+    hv_vcpu_get_reg(cpu, HV_REG_PC, &pc);
+    const bool redirected = pc == reinterpret_cast<uint64_t>(&el1_checkpoint_tlbi) ||
+                            pc == reinterpret_cast<uint64_t>(&el1_checkpoint_tlbi_is);
+    if (!redirected && in_exception_stub(pc)) {
+        if (!s.reflush_queued.exchange(true))
+            dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_USEC),
+                             dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
+                             reinterpret_cast<void *>(static_cast<uintptr_t>(index)), &flush_again);
+        return;
+    }
+    if (!s.flush.exchange(false, std::memory_order_acquire)) return;
+    guards[index].tlbi_count = 0; // the whole TLB (none listed)
+    if (!redirected) redirect_to_checkpoint_tlbi(cpu, pc);
 }
 
 // Before the vCPU runs guest code: a kick's handler, unless the vCPU stopped inside one of the
@@ -1658,6 +1727,7 @@ int enter(int (*fn)(void *), void *arg) {
         if (!this_vcpu->watch_stepping && this_vcpu->watch_applied != watch_generation.load(std::memory_order_acquire))
             EL1_CHECK(apply_watchpoints(vcpu, vcpu_index, this_vcpu->watch_applied, true) ? HV_SUCCESS : HV_ERROR);
         if (several && signal.kicked.load(std::memory_order_relaxed)) take_kick(vcpu, vcpu_index);
+        if (signal.flush.load(std::memory_order_acquire)) take_flush(vcpu, vcpu_index);
         vcpu_sampler &sampler = vcpu_samplers[vcpu_index];
         const bool sampling_now = vcpu_sampling_on.load(std::memory_order_relaxed);
         if (sampling_now) sampler.in_vm.store(true, std::memory_order_release);

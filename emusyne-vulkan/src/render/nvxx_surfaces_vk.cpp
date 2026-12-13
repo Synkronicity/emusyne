@@ -1661,6 +1661,9 @@ void NVxx_renderer::render_scale_now() {
     constexpr VkFormatFeatureFlags blit_both = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
     const bool blits = (properties.optimalTilingFeatures & blit_both) == blit_both;
     std::vector<gpu_surface> words;
+    // Room for each carried target's two word images first: old_words and new_words are references into words, and a
+    // reallocation between taking them would leave the first one pointing at freed memory.
+    words.reserve(2 * carried.size());
     for (auto &[was, depth] : carried) {
         const VkImageAspectFlags both = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
         const VkOffset3D from{static_cast<i32>(scaled(was.width, was.sixths)), static_cast<i32>(scaled(was.height, was.sixths)), 1};
@@ -1860,6 +1863,14 @@ void NVxx_renderer::forget_images() {
     surface_extents.clear();
     display_candidate = display_surface = nullptr;
     display_view = VK_NULL_HANDLE;
+    // Nor what the frames before learned of the draws that read their target away from the pixel (target_blend_for):
+    // a replay draws them as a first frame would.
+    target_kinds.clear();
+    far_kinds.clear();
+    if (far_reads.map) {
+        std::memset(far_reads.map, 0, far_reads.capacity);
+        vmaFlushAllocation(allocator, static_cast<VmaAllocation>(far_reads.allocation), 0, VK_WHOLE_SIZE);
+    }
 }
 
 void NVxx_renderer::take_textures(NVxx::render_batch &batch) {

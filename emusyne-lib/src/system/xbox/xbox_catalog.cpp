@@ -190,10 +190,13 @@ CT_INTERFACES(interfaces,
         CT_BIND(XBOX::core, pios.chassis), catalog_hid::power_reset_controls),
     CT_INTERFACE("display", "TV output (NV2A pending)", HID_DISPLAY, CT_BIND(XBOX::core, pios.display)));
 DEVICE_WITH_PORTS("xbox.console", "Xbox");
+// Complex 4627's version 1.03.
+static constexpr std::string_view complex_4627_alternates[]{
+    "1de4c87effe40d44f95581d204f9fa0600fbd5fe2171692316dcf97af0f4113f"};
 CT_FIRMWARE_FILES(firmware_files,
     // The Complex 4627 flash image (1 MiB).
-    CT_FIRMWARE_FILE("Complex_4627.bin", "34f1c8ded59116436065783f8ad2ef0939df3cbfc76277ec9e5c41bf9ccb93cd",
-        "Xbox flash BIOS"),
+    CT_FIRMWARE_FILE_OR("Complex_4627.bin", "34f1c8ded59116436065783f8ad2ef0939df3cbfc76277ec9e5c41bf9ccb93cd",
+        complex_4627_alternates, "Xbox flash BIOS"),
     CT_FIRMWARE_FILE("mcpx_1.0.bin", "e99e3a772bf5f5d262786aee895664eb96136196e37732fe66e14ae062f20335", "MCPX 1.0 boot ROM"),
     // Saves that cannot be copied to another console are signed with its HDD key.
     CT_OPTIONAL_FIRMWARE_FILE("eeprom.bin", "", "Console EEPROM image (new machines generate one without it)"));

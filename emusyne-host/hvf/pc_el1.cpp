@@ -124,6 +124,7 @@ void dsp_wake(const volatile u64 *word) { __ulock_wake(ulock_compare_and_wait64,
 void apu_thread_setup() {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     jsm::mir_code::host_thread = true;
+    allow_host_thread_edits();
     if (!heap_memory::register_current_allocations())
         std::fprintf(stderr, "[el1] the APU thread's heap could not be registered with the VM\n");
 }

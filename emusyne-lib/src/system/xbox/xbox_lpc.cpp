@@ -91,6 +91,10 @@ u8 LPC::acknowledge_irq() {
     bus->diagnostics.count_irq(line);
     if (line != 0xff) bus->dynamic.interrupt_taken(bus->dynamic.cpu_cycles, core::cpu_tick_hz);
     u8 vector = pic[0].ack();
+    if (line == 0 && clock_edges_owed && !(pic[0].imr & 1)) {
+        --clock_edges_owed;
+        pic[0].irr |= 1;
+    }
     if (line == 2) {
         vector = pic[1].ack();
         // Slave INT drops during acknowledge, then may reassert for a higher request or AEOI.
@@ -153,5 +157,6 @@ void LPC::reset() {
     for (auto &pin : irq_pins) pin.mux.reset();
     control81 = {};
     legacy_nmi = {};
+    clock_edges_owed = 0;
 }
 }

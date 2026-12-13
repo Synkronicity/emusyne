@@ -342,8 +342,7 @@ constexpr hotkey_action hotkey_actions[] = {
     {"toggle_input_capture", "Keyboard and mouse capture", "Gives the keyboard and the mouse to the game, or takes both back."},
     {"recenter_head_tracking", "Recenter head tracking", "Spatial audio's head tracking: the way you face is ahead."},
     {"perf_overlay", "Performance overlay",
-     "Steps the performance overlay through its views, hidden to everything; nothing while the menu's Performance "
-     "overlay is Totally disabled."},
+     "Turns the performance overlay on or off. What it shows is the menu's Performance numbers and Frame-time graph."},
     {"inspector_capture_1", "Render Inspector: 1 frame",
      "An Xbox game: saves the next frame it draws for the Render Inspector, in the inspector folder. For reports of "
      "what looks wrong."},
@@ -1390,7 +1389,7 @@ int console_ui::notice_panel_frame(imgui_emusyne_app &app, notice_panel &panel, 
         // (online) waits all the same for the buttons that answered to come up before it sees the pads again.
         if (panel.paused && panel.paused == app.fsys && app.fsys && app.fsys->run_state == FSS_pause)
             resume_pending = true;
-        else if (panel.shown && app.fsys && app.fsys->run_state == FSS_play && app.online())
+        else if (panel.shown && app.fsys && app.fsys->run_state == FSS_play && app.menus_keep_running())
             resume_pending = true;
         panel.paused = nullptr;
         panel.shown = false;
@@ -1402,7 +1401,7 @@ int console_ui::notice_panel_frame(imgui_emusyne_app &app, notice_panel &panel, 
     if (first) {
         panel.focus = 0;
         // Online the panel opens over the running game: a pause would drop it from its match.
-        if (app.fsys && app.fsys->run_state == FSS_play && !app.online()) {
+        if (app.fsys && app.fsys->run_state == FSS_play && !app.menus_keep_running()) {
             app.do_pause();
             panel.paused = app.fsys;
         }
@@ -2281,7 +2280,13 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
         add_options(true);
         rows.push_back({settings_row::heading, "Interface"});
         rows.push_back({settings_row::window_mode, "Window"});
+#if defined(_WIN32) || defined(__APPLE__)
+        rows.push_back({settings_row::vrr_display, "Variable refresh rate display"});
+#endif
         rows.push_back({settings_row::full_gui, "Full GUI"});
+#if !defined(__ANDROID__)
+        rows.push_back({settings_row::notify_updates, "Notify me of updates to Emusyne"});
+#endif
         rows.push_back({settings_row::hotkeys, "Hotkeys"});
         rows.push_back({settings_row::quit, "Quit"});
     } else if (page == settings_page::hotkeys) {
@@ -2374,8 +2379,22 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
         if (settings_live) {
             const std::vector<port_choice> ports = live_ports(app);
             if (!ports.empty()) rows.push_back({settings_row::heading, "What is plugged in"});
-            for (const port_choice &port : ports)
+            const std::vector<imgui_emusyne_app::memory_unit_slot> card_slots = app.memory_unit_slots();
+            for (const port_choice &port : ports) {
                 rows.push_back({settings_row::port_device, port.label, port.port_id, 0, port.parent});
+                // An Xbox controller slot's memory unit card: A puts a card file in, and a new one or out beside it.
+                for (const imgui_emusyne_app::memory_unit_slot &slot : card_slots) {
+                    if (slot.controller != port.parent || slot.port_id != port.port_id || slot.other) continue;
+                    // The slot's own name ("Expansion slot B"): the row above names its controller port.
+                    const size_t comma = port.label.rfind(", ");
+                    const std::string name = comma == std::string::npos ? port.label : port.label.substr(comma + 2);
+                    rows.push_back({settings_row::memory_card, name + " card", port.port_id, 0, port.parent});
+                    if (app.memory_card_path(slot).empty())
+                        rows.push_back({settings_row::memory_card_new, name + ": new card", port.port_id, 0, port.parent});
+                    else
+                        rows.push_back({settings_row::memory_card_eject, name + ": eject card", port.port_id, 0, port.parent});
+                }
+            }
             // Where a change is kept: the game's own layout, made by its first change.
             const full_system *running = app.fsys;
             if (!ports.empty() && running && running->sys && !running->port_layout_key.empty() &&
@@ -2401,7 +2420,35 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
         rows.push_back({settings_row::stick_dpad, "Left stick as D-pad"});
         // A Steam Deck's own controller: its rumble as Steam plays it, or as two simulated motors (gp::set_deck_rumble).
         if (gp::deck_rumble_available()) rows.push_back({settings_row::deck_rumble, "Rumble"});
-        if (const int sticks = settings_live ? game_sticks(app, core_key) : 0) {
+        if (settings_live && game_sticks(app, core_key) == 2) {
+            // Each controller's own, by port: a pad's sticks and triggers, a Steel Battalion controller's levers,
+            // sight stick and pedals.
+            for (const controller_port &port : assignable_ports(app, core_key)) {
+                if (!port.occupant || light_gun_type(*port.occupant)) continue;
+                const int n = port.number;
+                rows.push_back({settings_row::heading, "This game: controller " + std::to_string(n)});
+                if (port.occupant->id.value == "xbox.steel_battalion") {
+                    static constexpr std::pair<const char *, const char *> controls[]{
+                        {"aim_x", "Aiming lever X"}, {"aim_y", "Aiming lever Y"}, {"rotation", "Rotation lever"},
+                        {"sight_x", "Sight change X"}, {"sight_y", "Sight change Y"}, {"pedal_left", "Left pedal"},
+                        {"pedal_middle", "Middle pedal"}, {"pedal_right", "Right pedal"}};
+                    for (const auto &[name, label] : controls) {
+                        const std::string key = std::string("sb.") + name;
+                        rows.push_back({settings_row::game_input_flag, std::string(label) + " invert", key + ".invert", 0, 0, n});
+                        rows.push_back({settings_row::game_input_percent, std::string(label) + " dead zone", key + ".dead_zone", 0, 0, n});
+                    }
+                    continue;
+                }
+                rows.push_back({settings_row::game_input_flag, "Left stick invert X", "invert_x", 0, 0, n});
+                rows.push_back({settings_row::invert_y, "Left stick invert Y", "", 0, 0, n});
+                rows.push_back({settings_row::game_input_flag, "Right stick invert X", "invert_right_x", 0, 0, n});
+                rows.push_back({settings_row::invert_y, "Right stick invert Y", "", 1, 0, n});
+                rows.push_back({settings_row::stick_dead_zone, "Left stick anti-dead zone", "", 0, 0, n});
+                rows.push_back({settings_row::stick_dead_zone, "Right stick anti-dead zone", "", 1, 0, n});
+                rows.push_back({settings_row::trigger_dead_zone, "Left trigger anti-dead zone", "", 0, 0, n});
+                rows.push_back({settings_row::trigger_dead_zone, "Right trigger anti-dead zone", "", 1, 0, n});
+            }
+        } else if (const int sticks = settings_live ? game_sticks(app, core_key) : 0) {
             const bool two = sticks == 2;
             rows.push_back({settings_row::heading, "This game"});
             rows.push_back({settings_row::invert_y, two ? "Left stick invert Y" : "Stick invert Y", "", 0});
@@ -2570,8 +2617,8 @@ static int game_dead_zone(imgui_emusyne_app &app, const console_ui::settings_row
                           const std::string &game_id) {
     const bool right = row.index != 0;
     return row.kind == console_ui::settings_row::stick_dead_zone
-        ? app.settings.get_game_input_dead_zone(core_key, game_id.c_str(), 1, right)
-        : app.settings.get_game_input_trigger_dead_zone(core_key, game_id.c_str(), 1, right);
+        ? app.settings.get_game_input_dead_zone(core_key, game_id.c_str(), row.port, right)
+        : app.settings.get_game_input_trigger_dead_zone(core_key, game_id.c_str(), row.port, right);
 }
 static void set_game_dead_zone(imgui_emusyne_app &app, const console_ui::settings_row &row, const char *core_key,
                                const std::string &game_id, int percent) {
@@ -2579,13 +2626,13 @@ static void set_game_dead_zone(imgui_emusyne_app &app, const console_ui::setting
     percent = std::clamp(percent / dead_zone_step * dead_zone_step, 0, 95);
     const bool right = row.index != 0;
     if (row.kind == console_ui::settings_row::stick_dead_zone)
-        app.settings.set_game_input_dead_zone(core_key, game_id.c_str(), 1, right, percent);
-    else app.settings.set_game_input_trigger_dead_zone(core_key, game_id.c_str(), 1, right, percent);
+        app.settings.set_game_input_dead_zone(core_key, game_id.c_str(), row.port, right, percent);
+    else app.settings.set_game_input_trigger_dead_zone(core_key, game_id.c_str(), row.port, right, percent);
 }
 static bool game_inverted(imgui_emusyne_app &app, const console_ui::settings_row &row, const char *core_key,
                           const std::string &game_id) {
-    return row.index ? app.settings.get_game_input_invert_right_y(core_key, game_id.c_str(), 1)
-                     : app.settings.get_game_input_invert_y(core_key, game_id.c_str(), 1);
+    return row.index ? app.settings.get_game_input_invert_right_y(core_key, game_id.c_str(), row.port)
+                     : app.settings.get_game_input_invert_y(core_key, game_id.c_str(), row.port);
 }
 
 // An Xbox hardware row's field and its value, as Settings keeps the machine its games start with.
@@ -2844,14 +2891,47 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         const std::string game_id = app.fsys ? app.fsys->game_settings_id() : std::string();
         if (!core_key || game_id.empty()) return;
         const bool now = game_inverted(app, row, core_key, game_id);
-        if (row.index) app.settings.set_game_input_invert_right_y(core_key, game_id.c_str(), 1, !now);
-        else app.settings.set_game_input_invert_y(core_key, game_id.c_str(), 1, !now);
+        if (row.index) app.settings.set_game_input_invert_right_y(core_key, game_id.c_str(), row.port, !now);
+        else app.settings.set_game_input_invert_y(core_key, game_id.c_str(), row.port, !now);
+        break;
+    }
+    case settings_row::game_input_flag: case settings_row::game_input_percent: {
+        const std::string game_id = app.fsys ? app.fsys->game_settings_id() : std::string();
+        if (!core_key || game_id.empty()) return;
+        if (row.kind == settings_row::game_input_flag)
+            app.settings.set_game_input_flag(core_key, game_id.c_str(), row.port, row.key,
+                                             !app.settings.get_game_input_flag(core_key, game_id.c_str(), row.port, row.key));
+        else {
+            const int now = app.settings.get_game_input_percent(core_key, game_id.c_str(), row.port, row.key);
+            app.settings.set_game_input_percent(core_key, game_id.c_str(), row.port, row.key,
+                std::clamp((now / dead_zone_step + (step ? step : 1)) * dead_zone_step, 0, 95));
+        }
         break;
     }
     case settings_row::stick_dead_zone: case settings_row::trigger_dead_zone: {
         const std::string game_id = app.fsys ? app.fsys->game_settings_id() : std::string();
         if (!core_key || game_id.empty()) return;
         set_game_dead_zone(app, row, core_key, game_id, game_dead_zone(app, row, core_key, game_id) + (step ? step : 1) * dead_zone_step);
+        break;
+    }
+    case settings_row::memory_card: case settings_row::memory_card_new: case settings_row::memory_card_eject: {
+        if (step) return;
+        for (const imgui_emusyne_app::memory_unit_slot &slot : app.memory_unit_slots()) {
+            if (slot.controller != row.device || slot.port_id != row.key) continue;
+            if (row.kind == settings_row::memory_card_eject) {
+                app.eject_memory_card(slot);
+                show_toast(slot.label + ": the card is out");
+                break;
+            }
+            const bool create = row.kind == settings_row::memory_card_new;
+            const std::string path = app.choose_memory_card(slot, create);
+            std::string error;
+            if (path.empty()) break;
+            if (app.insert_memory_card(slot, path, create, error))
+                show_toast(slot.label + ": " + std::filesystem::path(path).filename().string() + " is in");
+            else show_toast(error);
+            break;
+        }
         break;
     }
     case settings_row::bios_folder: case settings_row::bios_find: {
@@ -2891,6 +2971,14 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         break;
     case settings_row::perf_log:
         app.settings.set_setting_int("perf_log", app.settings.get_setting_int("perf_log", 1) ? 0 : 1);
+        break;
+    case settings_row::vrr_display:
+        app.vrr_display = !app.vrr_display;
+        app.settings.set_setting_bool("vrr_display", app.vrr_display);
+        break;
+    case settings_row::notify_updates:
+        app.settings.set_setting_bool("notify_updates", !app.settings.get_setting_bool("notify_updates", true));
+        app.settings.set_setting_bool("notify_updates_asked", true);
         break;
     case settings_row::inspector_memory: {
         const int quarters = std::clamp(app.settings.get_setting_int("inspector_memory", 1), 1, 3);
@@ -3092,9 +3180,26 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
         const int percent = game_dead_zone(app, row, core_key, game_id);
         return percent ? std::to_string(percent) + "%" : "Off";
     }
+    case console_ui::settings_row::game_input_flag: case console_ui::settings_row::game_input_percent: {
+        const std::string game_id = app.fsys ? app.fsys->game_settings_id() : std::string();
+        if (!core_key || game_id.empty()) return "";
+        if (row.kind == console_ui::settings_row::game_input_flag)
+            return app.settings.get_game_input_flag(core_key, game_id.c_str(), row.port, row.key) ? "On" : "Off";
+        const int percent = app.settings.get_game_input_percent(core_key, game_id.c_str(), row.port, row.key);
+        return percent ? std::to_string(percent) + "%" : "Off";
+    }
+    case console_ui::settings_row::memory_card:
+        for (const imgui_emusyne_app::memory_unit_slot &slot : app.memory_unit_slots())
+            if (slot.controller == row.device && slot.port_id == row.key) {
+                const std::string card = app.memory_card_path(slot);
+                return card.empty() ? std::string("Empty") : std::filesystem::path(card).filename().string();
+            }
+        return "";
     case console_ui::settings_row::window_mode: return app.console.windowed ? "In a window" : "Fullscreen";
     case console_ui::settings_row::full_gui: return app.console.active ? "Off" : "On";
     case console_ui::settings_row::perf_log: return app.settings.get_setting_int("perf_log", 1) ? "On" : "Off";
+    case console_ui::settings_row::vrr_display: return app.vrr_display ? "On" : "Off";
+    case console_ui::settings_row::notify_updates: return app.settings.get_setting_bool("notify_updates", true) ? "On" : "Off";
     case console_ui::settings_row::inspector_memory: {
         static const char *const shares[3] = {"A quarter", "Half", "Three quarters"};
         const u32 quarters = static_cast<u32>(std::clamp(app.settings.get_setting_int("inspector_memory", 1), 1, 3));
@@ -3162,6 +3267,7 @@ static bool cycles(const console_ui::settings_row &row, std::vector<jsm_core_opt
     case row_t::model: case row_t::advanced_toggle: case row_t::audio_preset: case row_t::audio_rate: case row_t::audio_ramp:
     case row_t::fast_forward: case row_t::on_boot: case row_t::stick_dpad: case row_t::pad_player:
     case row_t::keyboard_player: case row_t::mouse_port: case row_t::port_device: case row_t::deck_rumble: case row_t::invert_y: case row_t::stick_dead_zone:
+    case row_t::game_input_flag: case row_t::game_input_percent:
     case row_t::trigger_dead_zone: case row_t::window_mode: case row_t::full_gui: case row_t::perf_log:
     case row_t::inspector_memory: case row_t::system: case row_t::xbox_hardware: case row_t::mic_enabled:
     case row_t::mic_mode: case row_t::mic_indicator: case row_t::mic_input: case row_t::mic_gain:
@@ -3413,6 +3519,10 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
         } else if (row.kind == settings_row::inspector_memory) {
             help = "The share of this computer's memory the Render Inspector may keep an Xbox game's frames in, for its "
                    "window and its capture hotkeys. More keeps more frames of a heavy game.";
+        } else if (row.kind == settings_row::vrr_display) {
+            help = imgui_emusyne_app::vrr_display_help;
+        } else if (row.kind == settings_row::notify_updates) {
+            help = "Once a day, ask GitHub whether a newer version of Emusyne is out, and tell you when you quit.";
         } else if (row.kind == settings_row::perf_log) {
             help = "How each game runs, with this computer's CPU, GPU and system, written to " + app.perf_log_file() +
                    ". Send that file with a report.";
@@ -3491,15 +3601,31 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
                    "get their controllers again.";
         } else if (row.kind == settings_row::mouse_gun_replace) {
             help = "Unplugs what is on the mouse's port and plugs in a light gun there.";
+        } else if (row.kind == settings_row::memory_card) {
+            help = "The card in this slot, a file of its own: A puts another card file in. The slot keeps it until "
+                   "it is ejected; with none in, the game finds the slot empty.";
+        } else if (row.kind == settings_row::memory_card_new) {
+            help = "A new blank memory unit card, a file where you choose, goes into this slot.";
+        } else if (row.kind == settings_row::memory_card_eject) {
+            help = "Takes the card out of this slot: the game sees it removed. Its file stays.";
         } else if (row.kind == settings_row::port_device) {
             help = "What is plugged in here (a controller, a light gun, a memory unit...), at once. The game's "
                    "peripheral profile keeps it. A light gun aims with the mouse: left click fires, right click "
                    "reloads (a shot off the screen).";
-        } else if (row.kind == settings_row::invert_y) {
-            help = "This game's, for the first controller.";
+        } else if (row.kind == settings_row::invert_y || (row.kind == settings_row::game_input_flag &&
+                                                          !row.key.starts_with("sb.pedal"))) {
+            help = "This game's, for this controller.";
+        } else if (row.kind == settings_row::game_input_flag) {
+            help = "Reverses this pedal's travel: this game's, for this controller.";
+        } else if (row.kind == settings_row::game_input_percent) {
+            help = row.key.starts_with("sb.pedal")
+                ? "The game's own dead zone at the pedal's rest end, which its lightest press skips: this game's, "
+                  "for this controller."
+                : "The game's own dead zone around the centre, which the smallest move skips: this game's, for this "
+                  "controller.";
         } else if (row.kind == settings_row::stick_dead_zone || row.kind == settings_row::trigger_dead_zone) {
             help = "The game's own dead zone, which the stick or trigger skips (anti-dead zone): this game's, for "
-                   "the first controller.";
+                   "this controller.";
         } else if (row.kind == settings_row::mic_enabled) {
             help = "Every microphone a voice device uses (the Xbox Communicator's). Off: none is open. The Microphone "
                    "on/off hotkey switches it too.";
@@ -4800,7 +4926,7 @@ void console_ui::render(imgui_emusyne_app &app) {
         break;
     }
     if (current != screen::games && search_typing) stop_search();
-    if (asking_quit) render_quit_question(quit_nav);
+    if (asking_quit) render_quit_question(app, quit_nav);
     else if (asking_computer) render_computer_question(app, quit_nav);
     else if (asking_full_gui) render_full_gui_notice(app, quit_nav);
     else if (showing_report) render_bug_report_panel(app, quit_nav);
@@ -4809,22 +4935,44 @@ void console_ui::render(imgui_emusyne_app &app) {
     ImGui::PopStyleColor();
 }
 
-void console_ui::render_quit_question(const nav_input &nav) {
+void console_ui::render_quit_question(imgui_emusyne_app &app, const nav_input &nav) {
     const ImGuiViewport *vp = ImGui::GetMainViewport();
     const float s = std::max(0.5f, vp->Size.y / DESIGN_HEIGHT);
     ImDrawList *dl = ImGui::GetForegroundDrawList();
     dl->AddRectFilled(vp->Pos, {vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y}, rgba(0, 0, 0, 170));
-    const float w = std::min(520 * s, vp->Size.x - 32 * s), h = 170 * s;
+    // An update to tell (update_notice.cpp): its words under the question, and X for its page (Y skips a newer
+    // release that isn't urgent). Each answer quits but B's.
+    const imgui_emusyne_app::update_news news = app.update_news_now();
+    const bool told = news.kind != imgui_emusyne_app::update_news::none;
+    if (told) app.update_quit_told = true; // the quit this panel asks tells it here, not again
+    const bool skippable = news.kind == imgui_emusyne_app::update_news::newer;
+    const float w = std::min(told ? 720 * s : 520 * s, vp->Size.x - 32 * s);
+    const float wrap = w - 64 * s;
+    const float body_h = told ? text_size(22 * s, news.text.c_str(), wrap).y + 70 * s : 0.0f;
+    const float h = 170 * s + body_h;
     const ImVec2 a{vp->Pos.x + (vp->Size.x - w) * 0.5f, vp->Pos.y + (vp->Size.y - h) * 0.5f}, b{a.x + w, a.y + h};
     dl->AddRectFilled(a, b, rgba(14, 16, 20, 250), 14 * s);
     text(dl, 28 * s, {a.x + 32 * s, a.y + 28 * s}, COL_TEXT, "Quit " EMUSYNE_PRODUCT_NAME "?");
-    const int clicked = clickable_hints(dl, {a.x + 32 * s, b.y - 50 * s}, s, {{"A", "Quit"}, {"B", "Stay"}}, true);
-    if (nav.accept || clicked == 0) {
-        quit_asked = false;
-        request_quit();
-    } else if (nav.back || clicked == 1) {
-        quit_asked = false;
+    if (told) {
+        text(dl, 24 * s, {a.x + 32 * s, a.y + 82 * s}, news.kind == imgui_emusyne_app::update_news::urgent ? rgba(255, 196, 64) : COL_TEXT,
+             news.title.c_str());
+        text(dl, 22 * s, {a.x + 32 * s, a.y + 118 * s}, COL_DIM, news.text.c_str(), wrap);
     }
+    const auto quit_answering = [&](int chosen) {
+        quit_asked = false;
+        app.answer_update_news(news, chosen);
+        request_quit();
+    };
+    const ImVec2 hints_at{a.x + 32 * s, b.y - 50 * s};
+    const char *page = told ? news.answers.front().c_str() : "";
+    const int clicked = !told       ? clickable_hints(dl, hints_at, s, {{"A", "Quit"}, {"B", "Stay"}}, true)
+                        : skippable ? clickable_hints(dl, hints_at, s, {{"A", "Quit"}, {"X", page}, {"Y", "Skip this version"}, {"B", "Stay"}}, true)
+                                    : clickable_hints(dl, hints_at, s, {{"A", "Quit"}, {"X", page}, {"B", "Stay"}}, true);
+    const int stay = !told ? 1 : skippable ? 3 : 2;
+    if (nav.accept || clicked == 0) quit_answering(static_cast<int>(news.answers.size()) - 1); // Later / OK
+    else if (told && (nav.alt || clicked == 1)) quit_answering(0);
+    else if (skippable && (nav.alt2 || clicked == 2)) quit_answering(1);
+    else if (nav.back || clicked == stay) quit_asked = false;
 }
 
 // A question over the whole window: its title, its words, and two answers, A's and B's (each a key when the
@@ -5090,7 +5238,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     }
 
     // header: a section's title (empty: a divider), which the focus passes over.
-    enum menu_action { resume, save_state, load_state, view_slots, header, quick_option, present_option, rumble, fullscreen, full_gui, game_scale, frame_limit, render_scale, scaling, stats, hard_disk, audio, controllers, settings, save_report, quit };
+    enum menu_action { resume, save_state, load_state, view_slots, header, quick_option, present_option, rumble, fullscreen, full_gui, keep_running, game_scale, frame_limit, render_scale, scaling, stats, stats_numbers, stats_graph, hard_disk, audio, controllers, settings, save_report, quit };
     const std::string game_id = app.fsys ? app.fsys->game_settings_id() : std::string();
     // The render scale, this game's own (Default: every game's) or every game's: Auto (Performance, Quality), or a
     // fixed multiple of the resolution, here up to 4x (xbox_catalog.cpp's values; 99 Auto (Quality), 109 1.5x and
@@ -5122,6 +5270,9 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     items.push_back({fullscreen, "Fullscreen"});
     items.push_back({full_gui, "Full GUI"});
     items.push_back({stats, "Performance overlay"});
+    items.push_back({stats_numbers, "Performance numbers"});
+    items.push_back({stats_graph, "Frame-time graph"});
+    items.push_back({keep_running, "Keep running with menus open"});
     std::vector<jsm_core_option> *live_options = app.fsys->sys ? &app.fsys->sys->options : nullptr;
     for (const std::string &key : quick_options(app)) {
         const jsm_core_option *opt = find_option(live_options, key);
@@ -5214,7 +5365,9 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         const menu_action action = item.action;
         if ((action == save_state || action == load_state) && core_key)
             app.settings.set_state_slot(core_key, (slot + (step > 0 ? 1 : 9)) % 10);
-        else if (action == stats) app.settings.set_setting_int("perf_overlay", (perf_overlay(app) + 5 + step) % 5);
+        else if (action == stats) app.settings.set_setting_bool("perf_overlay_shown", !perf_overlay_shown(app));
+        else if (action == stats_numbers) app.settings.set_setting_int("perf_numbers", (perf_numbers(app) + 4 + step) % 4);
+        else if (action == stats_graph) app.settings.set_setting_int("perf_graph", (perf_graph(app) + 3 + step) % 3);
         else if (action == game_scale || action == render_scale) step_scale(action == game_scale, step);
         else if (action == scaling) set_xbox_scaling_setting(app.settings, (xbox_scaling_setting(app.settings) + 3 + step) % 3);
         else if (action == frame_limit) set_xbox_frame_limit_setting(app.settings, game_id, (xbox_frame_limit_setting(app.settings, game_id) + 4 + step) % 4);
@@ -5222,6 +5375,8 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         else if (action == present_option) step_present(item.key, step);
         else if (action == rumble) app.settings.set_setting_int("deck_rumble", app.settings.get_setting_int("deck_rumble", 1) == 1 ? 0 : 1);
         else if (action == fullscreen) toggle_fullscreen(app);
+        else if (action == keep_running)
+            app.settings.set_setting_bool("keep_running_with_menus", !app.settings.get_setting_bool("keep_running_with_menus", false));
     };
     if (nav.left || nav.right) {
         if (items[menu_focus].action == full_gui) active ? full_gui_on(app) : set_full_gui(app, false);
@@ -5262,12 +5417,16 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         std::string value;
         const menu_action action = items[i].action;
         if (action == stats) {
-            static constexpr const char *modes[]{"Totally disabled", "Hidden", "FPS", "FPS and CPU", "Everything"};
-            const int mode = perf_overlay(app);
-            value = modes[mode];
-            // Hidden: the hotkey that shows it.
-            if (const Binding key = app.settings.get_hotkey("perf_overlay"); mode == 1 && !key.is_none())
+            value = perf_overlay_shown(app) ? "On" : "Off";
+            // The hotkey that turns it on or off.
+            if (const Binding key = app.settings.get_hotkey("perf_overlay"); !key.is_none())
                 value += " (" + key.display_name() + ")";
+        } else if (action == stats_numbers) {
+            static constexpr const char *levels[]{"Off", "FPS", "FPS and CPU", "Everything"};
+            value = levels[perf_numbers(app)];
+        } else if (action == stats_graph) {
+            static constexpr const char *levels[]{"Off", "Game frames", "Game and shown frames, lows"};
+            value = levels[perf_graph(app)];
         }
         else if (action == scaling) {
             static constexpr const char *names[]{"Sharp bilinear", "Bilinear", "Nearest neighbour"};
@@ -5289,6 +5448,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         else if (action == rumble) value = app.settings.get_setting_int("deck_rumble", 1) == 1 ? "Simulated motors" : "Standard";
         else if (action == full_gui) value = active ? "Off" : "On";
         else if (action == fullscreen) value = app.fullscreen_mode ? "On" : "Off";
+        else if (action == keep_running) value = app.settings.get_setting_bool("keep_running_with_menus", false) ? "On" : "Off";
         // The label at the left and the value at the right, smaller when the two do not fit the row, and cut
         // short beyond that: never over each other.
         if (!value.empty() && focused) value = "‹ " + value + " ›";
@@ -5332,11 +5492,11 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         menu_page = 8;
         slots_focus = slot;
         break;
-    case stats: step_item(item, 1); break;
+    case stats: case stats_numbers: case stats_graph: step_item(item, 1); break;
     case game_scale: case render_scale: step_scale(action == game_scale, 1); break;
     case frame_limit: set_xbox_frame_limit_setting(app.settings, game_id, (xbox_frame_limit_setting(app.settings, game_id) + 1) % 4); break;
     case scaling: set_xbox_scaling_setting(app.settings, (xbox_scaling_setting(app.settings) + 1) % 3); break;
-    case quick_option: case present_option: case rumble: case fullscreen: step_item(item, 1); break;
+    case quick_option: case present_option: case rumble: case fullscreen: case keep_running: step_item(item, 1); break;
     case full_gui: active ? full_gui_on(app) : set_full_gui(app, false); break;
     case hard_disk: app.open_xbox_disk_change(); break;
     case audio:
@@ -5362,7 +5522,10 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     }
 }
 
-int console_ui::perf_overlay(imgui_emusyne_app &app) const {
+namespace {
+// The overlay's one setting before it had three ([settings] perf_overlay): 0 totally disabled, 1 hidden, 2 the frame
+// rate, 3 with the CPU's, 4 everything.
+int old_perf_overlay(const imgui_emusyne_app &app) {
 #if defined(__ANDROID__)
     constexpr int shown_first = 2; // the frame rate, on a phone with no keyboard to show it
 #else
@@ -5370,9 +5533,23 @@ int console_ui::perf_overlay(imgui_emusyne_app &app) const {
 #endif
     return std::clamp(app.settings.get_setting_int("perf_overlay", shown_first), 0, 4);
 }
+} // namespace
+
+bool console_ui::perf_overlay_shown(const imgui_emusyne_app &app) {
+    return app.settings.get_setting_bool("perf_overlay_shown", old_perf_overlay(app) >= 2);
+}
+
+int console_ui::perf_numbers(const imgui_emusyne_app &app) {
+    const int old = old_perf_overlay(app);
+    return std::clamp(app.settings.get_setting_int("perf_numbers", old >= 2 ? old - 1 : 1), 0, 3);
+}
+
+int console_ui::perf_graph(const imgui_emusyne_app &app) {
+    return std::clamp(app.settings.get_setting_int("perf_graph", 0), 0, 2);
+}
 
 void console_ui::step_perf_overlay(imgui_emusyne_app &app) {
-    if (const int mode = perf_overlay(app)) app.settings.set_setting_int("perf_overlay", mode == 4 ? 1 : mode + 1);
+    app.settings.set_setting_bool("perf_overlay_shown", !perf_overlay_shown(app));
 }
 
 void console_ui::update_marks(imgui_emusyne_app &app, ImDrawList *dl, float s, double now) {
@@ -5537,7 +5714,7 @@ void console_ui::render_in_game(imgui_emusyne_app &app) {
     }
     update_marks(app, dl, s, now);
     update_capture(app, dl, s, now);
-    // L5 steps the performance overlay, as its hotkey does (application.cpp).
+    // L5 turns the performance overlay on or off, as its hotkey does (application.cpp).
     const bool stats_held = gp::stats_button_held();
     if (stats_held && !stats_button_was) step_perf_overlay(app);
     stats_button_was = stats_held;
@@ -5574,7 +5751,7 @@ void console_ui::render_in_game(imgui_emusyne_app &app) {
             menu_page = 0;
             menu_focus = 0;
             // Online the menu opens over the running game: a pause would drop it from its match.
-            const bool pause = app.fsys->run_state == FSS_play && !app.online();
+            const bool pause = app.fsys->run_state == FSS_play && !app.menus_keep_running();
             resume_on_close = pause || resume_pending;
             resume_pending = false;
             if (pause) app.do_pause();

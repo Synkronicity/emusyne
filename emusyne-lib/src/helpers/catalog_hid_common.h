@@ -376,6 +376,9 @@
 #define CT_FIRMWARE_FILE(file_name, file_hash, file_label) \
     {.filename = file_name, .sha256 = file_hash, .label = file_label}
 
+#define CT_FIRMWARE_FILE_OR(file_name, file_hash, alternate_hashes, file_label) \
+    {.filename = file_name, .sha256 = file_hash, .label = file_label, .alternate_sha256 = alternate_hashes}
+
 #define CT_UNVERIFIED_FIRMWARE_FILE(file_name, file_label) \
     {.filename = file_name, .label = file_label}
 

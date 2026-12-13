@@ -109,6 +109,12 @@ void core::settle_reports(u64 begin, u64 end, report_access access) {
     if (!count) return;
     const u64 first = (std::max(begin, report) - report) / 4, last = (std::min(end, report + 16) - 1 - report) / 4;
     const u8 dwords = static_cast<u8>((2u << last) - (1u << first));
+    bool passed = false;
+    for (size_t n = 0; n < count && !passed; ++n) passed = completions[n].passed;
+    if (passed) {
+        complete_through(count);
+        return;
+    }
     if (access != report_access::write && hand_over_by_progress) {
         const u64 number = completions_retired + count - 1;
         if (number != looked_report || !(looked_dwords & dwords)) {
@@ -178,10 +184,20 @@ void core::complete_through(size_t count) {
 
 void core::complete_reports_at_vblank() {
     size_t count = 0;
+    // On the dynamic clock the vblank waits for nothing: the reports the renderer has drawn are written, a batch
+    // still not handed over is handed over, and the rest stay pending and watched (a read of one waits for its count).
+    const std::atomic<u64> *drawn = host.renderer.drawn;
+    const u64 done = hand_over_by_progress && drawn ? drawn->load(std::memory_order_acquire) : ~static_cast<u64>(0);
     for (size_t n = 0; n < completions.size(); ++n)
         if (completions[n].fenced) {
             // One looked at early stays for the title to come back to, at 30 frames a second or fewer.
             if (completions[n].frame + (completions[n].looked ? 8 : 2) > vblanks) break;
+            if (!completions[n].job && done != ~static_cast<u64>(0)) {
+                fence_work work(*this);
+                flush_render_commands();
+                break;
+            }
+            if (completions[n].job > done) break;
             count = n + 1;
         }
     complete_through(count);
