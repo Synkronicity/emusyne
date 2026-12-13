@@ -98,7 +98,8 @@ bool parse(std::span<const u8> b, database &out, std::string &error) {
     }
     out.next_soundtrack_id = le32(b, 8);
     out.next_song_id = le32(b, 0x19c);
-    // The song groups by ID, from their blocks.
+    // The song groups by ID, from their blocks: each group's block sits at its ID, so a group naming another ID is
+    // damage (and writing the file back would make room for every group up to it).
     struct group_info {
         u32 soundtrack, ids[6], ms[6];
         std::string names[6];
@@ -106,6 +107,10 @@ bool parse(std::span<const u8> b, database &out, std::string &error) {
     std::vector<std::pair<u32, group_info>> groups;
     for (u64 at = groups_at; at + block <= b.size(); at += block) {
         if (le32(b, at) != group_magic) continue;
+        if (le32(b, at + 8) != (at - groups_at) / block) {
+            error = "ST.DB is damaged: a song group's block does not carry its own number.";
+            return false;
+        }
         group_info g{};
         g.soundtrack = le32(b, at + 4);
         for (int n = 0; n < 6; ++n) {

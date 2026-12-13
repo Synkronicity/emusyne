@@ -137,6 +137,13 @@ void database_round_trip() {
     bytes[0] = 1;
     bytes[0x200 + 0x0c] = 99; // a group the file does not hold
     check(!xbox_soundtracks::parse(bytes, back, error), "a missing song group is refused: " + error);
+    bytes = xbox_soundtracks::build(db);
+    bytes[0xca00 + 8] = 0xff; // the first group's block claiming ID 0x7fffffff, not 0
+    bytes[0xca00 + 9] = 0xff;
+    bytes[0xca00 + 10] = 0xff;
+    bytes[0xca00 + 11] = 0x7f;
+    check(!xbox_soundtracks::parse(bytes, back, error) && error.find("own number") != std::string::npos,
+          "a group whose ID is not its block's is refused: " + error);
 }
 
 void on_a_volume() {
