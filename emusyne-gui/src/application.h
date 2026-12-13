@@ -213,6 +213,15 @@ struct imgui_emusyne_app {
         std::string game;
         bool mic_off{}, unplugged{}, can_plug{};
     } microphone_notice;
+    // "Notify me of updates to Emusyne" (update_notice.cpp): asked once of a profile made before it (the first
+    // launch's screen asks a new one), a question to GitHub at most once a day, its answer told at quit.
+    std::shared_ptr<struct update_answer> update_question; // in flight, else null
+    u64 update_looked_ms = 0;          // when the day's question was last considered (SDL_GetTicks)
+    bool update_checks_allowed = true; // not in a scripted run or a benchmark
+    bool update_ask_notify = true;     // the ask's checkbox
+    void poll_update_check();          // each frame: start the day's question, take its answer
+    void render_update_ask();
+    void tell_update_at_quit(struct SDL_Window *window);
     enum class microphone_answer { turn_on, plug_in, guide, not_now };
     // Each frame: a lookup when the machine or its disc's title changes, else a compare.
     void update_microphone_notice();
@@ -527,6 +536,7 @@ struct imgui_emusyne_app {
     bool done = false;
     bool needs_first_run = false; // no profile found at startup -> show the Installed/Portable picker
     bool first_run_full_gui = false; // the picker's Full GUI: the desktop's menus and windows over the console
+    bool first_run_notify_updates = true; // the picker's "Notify me of updates to Emusyne"
     std::vector<std::pair<std::string, bool>> first_run_systems; // the picker's systems (family ID, on), kept at the pick
     int first_run_system_focus = -1; // the system a controller's D-pad is on; -1: the choice above the list
     int first_run_system_choice = 1; // 0 every system but the experimental ones, 1 the Xbox alone, 2 those chosen

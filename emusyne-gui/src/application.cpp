@@ -8636,6 +8636,16 @@ void imgui_emusyne_app::render_settings_page_general()
         if (ImGui::Combo("##ui_theme", &theme, "Day (slate background)\0Night (dark background, muted accents)\0"))
             settings.set_setting_int("ui_theme", theme);
     }
+#if !defined(__ANDROID__)
+    {
+        // update_notice.cpp: once a day a question to GitHub, its answer told at quit.
+        bool notify = settings.get_setting_bool("notify_updates", true);
+        if (ImGui::Checkbox("Notify me of updates to Emusyne", &notify)) {
+            settings.set_setting_bool("notify_updates", notify);
+            settings.set_setting_bool("notify_updates_asked", true);
+        }
+    }
+#endif
 
     ImGui::Spacing();
     ImGui::SeparatorText("Display");
@@ -17524,6 +17534,8 @@ void imgui_emusyne_app::render_first_run_screen()
         if (m == AppSettings::ProfileMode::Portable && settings.get_saves_dir().empty())
             settings.set_saves_dir(settings.portable_saves_dir().c_str());
         if (choosing_systems) settings.set_systems_enabled(choice_systems(first_run_system_choice));
+        settings.set_setting_bool("notify_updates", first_run_notify_updates);
+        settings.set_setting_bool("notify_updates_asked", true);
         apply_compatibility_settings(settings);
         needs_first_run = false;
         console_log::open(settings.ini_folder_path());
@@ -17606,6 +17618,8 @@ void imgui_emusyne_app::render_first_run_screen()
     place("Portable", settings.portable_ini_path(), true);
     ImGui::Spacing();
     place("Installed", settings.installed_ini_path(), false);
+    ImGui::Spacing();
+    ImGui::Checkbox("Notify me of updates to Emusyne", &first_run_notify_updates);
     ImGui::Dummy(ImVec2(0.0f, 10.0f));
     ImGui::Separator();
     ImGui::Dummy(ImVec2(0.0f, 10.0f));
@@ -19098,6 +19112,8 @@ void imgui_emusyne_app::end_frame_ui()
     render_surround_question();
     render_microphone_notice();
     render_steel_battalion_notice();
+    poll_update_check();
+    render_update_ask();
     render_insignia_notice();
     render_load_error();
     render_machine_stopped();
@@ -19547,6 +19563,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
         vk.swapchain_readable = true;
         audiowrap::mute_all(); // a scripted run plays its sound unheard
     }
+    app.update_checks_allowed = !scripted; // a scripted run neither asks GitHub nor stops at quit to tell
 #if defined(VK_NO_PROTOTYPES) && defined(__ANDROID__)
 #if EMUSYNE_TURNIP
     // [settings] gpu_driver: 0 automatic, 1 the system's, 2 Turnip (which the APK carries). Automatic: Turnip where
@@ -20079,6 +20096,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
     g_work_pool.stop();
     vkDeviceWaitIdle(vk.device);
     app.at_end(); // destroy fsys (its my_texture) + the DC renderer while the device is still alive
+    app.tell_update_at_quit(window); // a newer release, or a week without an answer: the machine is stopped by now
     for (auto s : render_done) vkDestroySemaphore(vk.device, s, nullptr);
     for (int i = 0; i < FIF; i++) { vkDestroySemaphore(vk.device, img_avail[i], nullptr); vkDestroyFence(vk.device, in_flight[i], nullptr); }
     ImGui_ImplVulkan_Shutdown();
