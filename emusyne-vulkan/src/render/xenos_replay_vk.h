@@ -27,6 +27,7 @@ struct xenos_replay_options {
     // That event's shaders (their words), each texture fetch's constant, and the pixel shader's
     // float constants c0-c31 printed; and how its reads differ from what the replay left there.
     long show{-1};
+    long show_last{-1}; // XBOX360_REPLAY_SHOW=a-b: every event from show to show_last
     // A read inside a destination this replay resolved keeps the replay's bytes (what its own
     // resolves made), not the dumped run's.
     bool own_resolves{};

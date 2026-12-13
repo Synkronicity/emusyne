@@ -1375,6 +1375,23 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
             u32 *c = &out.fetch[6 * slot];
             if ((c[0] & 3) == 2 && (c[1] & 0x3fu) == 6 && (c[1] & ~0xfffu) == swizzle_override.first) c[3] = (c[3] & ~(0xfffu << 1)) | (swizzle_override.second << 1);
         }
+    // XBOX360_DEBUG_SIGNS=address:signs (a debugging aid): that texture's component signs (dword 0
+    // bits 2-9, two bits a component from x: 0 unsigned, 1 signed, 2 unsigned biased, 3 gamma)
+    // replaced, hex: 55 all signed.
+    static const std::pair<u32, u32> signs_override = [] {
+        std::pair<u32, u32> r{0, 0};
+        if (const char *e = test_env("XBOX360_DEBUG_SIGNS")) {
+            char *colon{};
+            r.first = static_cast<u32>(std::strtoul(e, &colon, 16)) & ~0xfffu;
+            if (colon && *colon == ':') r.second = static_cast<u32>(std::strtoul(colon + 1, nullptr, 16)) & 0xff;
+        }
+        return r;
+    }();
+    if (signs_override.first)
+        for (u32 slot = 0; slot < 32; ++slot) {
+            u32 *c = &out.fetch[6 * slot];
+            if ((c[0] & 3) == 2 && (c[1] & ~0xfffu) == signs_override.first) c[0] = (c[0] & ~(0xffu << 2)) | (signs_override.second << 2);
+        }
     // XBOX360_DEBUG_ZERO=f3c,d3,... (a debugging aid): textures of a format (fNN, hex) or dimension
     // (dN) read as zeros (unsigned, the swizzle all zero): a normal map flat, a reflection gone.
     static const std::vector<u32> zero_kinds = [] {

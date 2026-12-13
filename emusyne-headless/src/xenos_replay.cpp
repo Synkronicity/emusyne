@@ -42,6 +42,8 @@ i32 xenos_replay(i32 argc, char **argv) {
     o.resolve_trace = std::getenv("XBOX360_RESOLVE_TRACE") != nullptr;
     o.draw_trace = o.resolve_trace && std::getenv("XBOX360_RESOLVE_TRACE")[0] == '2';
     o.show = std::getenv("XBOX360_REPLAY_SHOW") ? std::atol(std::getenv("XBOX360_REPLAY_SHOW")) : -1;
+    o.show_last = o.show;
+    if (const char *e = std::getenv("XBOX360_REPLAY_SHOW"); e && std::strchr(e, '-')) o.show_last = std::atol(std::strchr(e, '-') + 1);
     o.own_resolves = std::getenv("XBOX360_REPLAY_OWN_RESOLVES") != nullptr;
     // XBOX360_REPLAY_SKIP=a-b,c,...: the draws among those events not run.
     if (const char *e = std::getenv("XBOX360_REPLAY_SKIP")) {

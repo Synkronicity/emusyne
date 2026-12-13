@@ -122,7 +122,7 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
         for (const auto &r : e.reads) {
             const auto found = dump.blobs.find(r.blob);
             if (found == dump.blobs.end() || found->second.size() != r.bytes || u64{r.address} + r.bytes > RAM_BYTES) continue;
-            if (static_cast<long>(n) == o.show) {
+            if (static_cast<long>(n) >= o.show && static_cast<long>(n) <= o.show_last) {
                 // How the dumped run's bytes differ from what this replay's own work left there.
                 size_t differ = 0, first = ~size_t{0};
                 for (size_t i = 0; i < r.bytes; ++i)
@@ -148,7 +148,15 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
         cp->last_resolve = {};
         why[0] = 0;
         const u32 mode = cp->file[X::CTX::RB_MODECONTROL] & 7;
-        if (static_cast<long>(n) == o.show) {
+        if (static_cast<long>(n) >= o.show && static_cast<long>(n) <= o.show_last) {
+            {
+                const auto fr = [&](u32 r) { return std::bit_cast<float>(cp->file[r]); };
+                std::fprintf(stderr, "[replay show] event %zu: VTE %08x clip %08x mode %08x depth info %08x depthcontrol %08x; viewport scale %g %g %g offset %g %g %g\n", n,
+                             cp->file[X::CTX::PA_CL_VTE_CNTL], cp->file[X::CTX::PA_CL_CLIP_CNTL], cp->file[X::CTX::PA_SU_SC_MODE_CNTL],
+                             cp->file[X::CTX::RB_DEPTH_INFO], cp->file[X::CTX::RB_DEPTHCONTROL], fr(X::CTX::PA_CL_VPORT_XSCALE),
+                             fr(X::CTX::PA_CL_VPORT_XSCALE + 2), fr(X::CTX::PA_CL_VPORT_XSCALE + 4), fr(X::CTX::PA_CL_VPORT_XSCALE + 1),
+                             fr(X::CTX::PA_CL_VPORT_XSCALE + 3), fr(X::CTX::PA_CL_VPORT_XSCALE + 5));
+            }
             for (u32 k = 0; k < 2; ++k) {
                 const auto sh = shader(k ? e.ps : e.vs, k);
                 if (!sh) continue;
@@ -164,6 +172,27 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
                     const u32 *v = &cp->file[X::render_command::ALU_BASE + 4 * ((k ? 256 : 0) + c)];
                     std::fprintf(stderr, "[replay show] %s c%u: %g %g %g %g\n", k ? "pixel" : "vertex", c, std::bit_cast<float>(v[0]),
                                  std::bit_cast<float>(v[1]), std::bit_cast<float>(v[2]), std::bit_cast<float>(v[3]));
+                }
+                // Its vertex fetches: the constant and the first four vertices' dwords there (after the
+                // endian swap), as floats and as words.
+                for (const auto &st : sh->program.steps) {
+                    if (st.what != X::UCODE::step::kind::vertex_fetch) continue;
+                    const u32 *f = &cp->file[X::render_command::FETCH_BASE + 2 * st.vfetch.slot];
+                    const u32 base = f[0] & ~3u, endian = f[1] & 3;
+                    std::fprintf(stderr, "[replay show] vertex fetch slot %u: %08x %08x (address %08x, %u dwords), +%u stride %u format %u:", st.vfetch.slot,
+                                 f[0], f[1], base, (f[1] >> 2) & 0xffffff, st.vfetch.offset, st.vfetch.stride, st.vfetch.format);
+                    for (u32 v = 0; v < 4; ++v) {
+                        std::fprintf(stderr, "\n[replay show]   vertex %u:", v);
+                        for (u32 k = 0; k < 4; ++k) {
+                            const u64 at = u64{base} + 4ull * (u64{v} * st.vfetch.stride + st.vfetch.offset + k);
+                            if (at + 4 > RAM_BYTES) break;
+                            u32 w;
+                            std::memcpy(&w, ram + at, 4);
+                            w = endian == 2 ? std::byteswap(w) : endian == 1 ? ((w & 0x00ff00ffu) << 8 | (w >> 8 & 0x00ff00ffu)) : endian == 3 ? (w << 16 | w >> 16) : w;
+                            std::fprintf(stderr, " %08x (%g)", w, std::bit_cast<float>(w));
+                        }
+                    }
+                    std::fprintf(stderr, "\n");
                 }
                 for (const auto &st : sh->program.steps) {
                     if (st.what != X::UCODE::step::kind::texture_fetch) continue;
@@ -181,6 +210,30 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
         if (mode != 6 && skipped(n)) {
             if (o.results) std::fprintf(o.results, "%zu frame %llu draw (skipped)\n", n, static_cast<unsigned long long>(e.frame));
             continue;
+        }
+        // XBOX360_REPLAY_PSCONST=i:x,y,z,w;... (a debugging aid): pixel shader float constants set so
+        // before every draw, to weigh a shader's terms (a light's colour zeroed, an ambient).
+        {
+            static const std::vector<std::pair<u32, std::array<float, 4>>> overrides = [] {
+                std::vector<std::pair<u32, std::array<float, 4>>> v;
+                const char *e = std::getenv("XBOX360_REPLAY_PSCONST");
+                for (const char *c = e; c && *c;) {
+                    char *end{};
+                    const u32 i = static_cast<u32>(std::strtoul(c, &end, 10));
+                    if (*end != ':') break;
+                    std::array<float, 4> f{};
+                    c = end + 1;
+                    for (u32 k = 0; k < 4; ++k) {
+                        f[k] = std::strtof(c, &end);
+                        c = *end == ',' ? end + 1 : end;
+                    }
+                    v.push_back({i, f});
+                    if (*c == ';') ++c;
+                }
+                return v;
+            }();
+            for (const auto &[i, f] : overrides)
+                for (u32 k = 0; k < 4; ++k) cp->file[X::render_command::ALU_BASE + 4 * (256 + i) + k] = std::bit_cast<u32>(f[k]);
         }
         const bool ran = cp->draw(e.initiator, e.dma_base, e.dma_size, why, sizeof why);
         if (!ran) {
