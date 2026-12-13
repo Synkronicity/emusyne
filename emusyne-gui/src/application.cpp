@@ -1209,6 +1209,30 @@ static bool g_main_window_grown{};
 static float g_play_window_h{}, g_play_window_w{};
 // The main window made dx by dy points bigger, within the display's usable area, and kept on the display.
 // False where the display had no room for all of it (what room it had is taken).
+// The largest work area the main window can have on its display: the display's usable area (less the menu bar
+// and the Dock) less the window's frame and its menu row. A 1:1 play window bigger than this cannot be shown whole
+// (a 720p picture on a screen that looks like 1280x828 points, 707 of them usable): it is fitted to this instead.
+static ImVec2 main_work_most(ImVec2 work) {
+    if (!g_main_window) return work;
+    SDL_Rect usable{};
+    if (!SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(g_main_window), &usable) || usable.w <= 0 || usable.h <= 0) return work;
+    int w = 0, h = 0, top = 0, left = 0, bottom = 0, right = 0;
+    SDL_GetWindowSize(g_main_window, &w, &h);
+    SDL_GetWindowBordersSize(g_main_window, &top, &left, &bottom, &right);
+    const float chrome_x = static_cast<float>(w) - work.x + static_cast<float>(left + right);
+    const float chrome_y = static_cast<float>(h) - work.y + static_cast<float>(top + bottom);
+    return ImVec2(std::max(work.x, static_cast<float>(usable.w) - chrome_x), std::max(work.y, static_cast<float>(usable.h) - chrome_y));
+}
+
+// 1:1's size in a window's points, per picture pixel: a point each (on a Retina screen two real pixels each way,
+// sharp at a whole scale), or with Device pixels (the core option lock_1to1_pixels) one of the screen's real pixels
+// each, so the picture window's image is the game's own resolution (a recording of it, 720p for a 720p game).
+static float one_to_one_scale(const AppSettings &settings, const char *core_key, SDL_Window *window) {
+    if (!core_key || !window || !settings.get_core_option(core_key, "lock_1to1_pixels", 0)) return 1.0f;
+    const float density = SDL_GetWindowPixelDensity(window);
+    return density > 0.0f ? 1.0f / density : 1.0f;
+}
+
 static bool grow_main_window_by(int dx, int dy) {
     if (!g_main_window || (dx <= 0 && dy <= 0)) return false;
     int w = 0, h = 0;
@@ -6852,7 +6876,14 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
         // been the PC's on Windows alone, so a Mac's Xbox 360 opened at its last zoom, 1:1 checked). The
         // main window's work area still bounds it.
         const bool locked_1to1 = core_key && settings.get_core_option(core_key, "lock_1to1", 0);
-        if (locked_1to1) zoom = 1.0f; // the main window grows to hold it, after Begin (where it is known)
+        if (locked_1to1) {
+            // The main window grows to hold it, after Begin (where it is known), within its display: where the
+            // picture cannot be shown whole at 1:1 there, the most the screen can hold.
+            const ImVec2 reach = main_work_most(work);
+            const float most = std::min((reach.x - style.WindowPadding.x * 2.0f) / native.x, (reach.y - deco_h) / native.y);
+            const float px = one_to_one_scale(settings, core_key, g_main_window);
+            zoom = most > 0.0f ? std::min(px, most) : px;
+        }
         const float fit = std::min((work.x - style.WindowPadding.x * 2.0f) / native.x, (work.y - deco_h) / native.y);
         if (!locked_1to1 && fit > 0.0f) zoom = std::min(zoom, fit);
         ImGui::SetNextWindowSize(
@@ -6863,8 +6894,19 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
     // grows to hold it on its first frame, so it opens at 1:1 rather than shrunk for a frame and grown after).
     if (work.x > 0.0f && work.y > 0.0f) {
         ImVec2 most = work;
-        if (core_key && settings.get_core_option(core_key, "lock_1to1", 0) && native.x > 0.0f && native.y > 0.0f)
-            most = ImVec2(std::max(work.x, native.x + style.WindowPadding.x * 2.0f), std::max(work.y, native.y + deco_h));
+        if (core_key && settings.get_core_option(core_key, "lock_1to1", 0) && native.x > 0.0f && native.y > 0.0f) {
+            // Never past what the main window can reach on its display (it was let grow past the screen).
+            const ImVec2 reach = main_work_most(work);
+            const float px = one_to_one_scale(settings, core_key, g_main_window);
+            const ImVec2 whole(native.x * px + style.WindowPadding.x * 2.0f, native.y * px + deco_h);
+            most = ImVec2(std::max(work.x, std::min(whole.x, reach.x)), std::max(work.y, std::min(whole.y, reach.y)));
+            static ImVec2 said_for{};
+            if ((whole.x > reach.x || whole.y > reach.y) && (said_for.x != whole.x || said_for.y != whole.y)) {
+                said_for = whole;
+                std::fprintf(stderr, "[play window] 1:1 needs %.0fx%.0f points; the screen holds at most %.0fx%.0f: fitted, the picture below 1:1\n",
+                             whole.x, whole.y, reach.x, reach.y);
+            }
+        }
         ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, 0.0f), most);
     }
 
@@ -6907,7 +6949,8 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
             native.x > 0.0f && native.y > 0.0f) {
             static float last_native_w = 0.0f, last_native_h = 0.0f;
             static ImVec2 fitted_for{}, last_whole{};
-            const ImVec2 whole(native.x + style.WindowPadding.x * 2.0f, native.y + deco_h);
+            const float px = one_to_one_scale(settings, core_key, g_main_window);
+            const ImVec2 whole(native.x * px + style.WindowPadding.x * 2.0f, native.y * px + deco_h);
             const ImGuiViewport *main_vp = ImGui::GetMainViewport();
             const ImVec2 lo = main_vp->WorkPos, hi(main_vp->WorkPos.x + main_vp->WorkSize.x, main_vp->WorkPos.y + main_vp->WorkSize.y);
             // Keyed on the whole window, not the picture alone: the rows round the picture change too (the
@@ -7082,17 +7125,34 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
             ImGui::SameLine();
             {
                 bool lock11 = core_key && settings.get_core_option(core_key, "lock_1to1", 0) != 0;
+                const auto fit_1to1 = [&] {
+                    const float px = one_to_one_scale(settings, core_key, g_main_window);
+                    settings.set_play_window_zoom(fsys->sys->kind, 1.0f);
+                    ImGui::SetWindowSize(ImVec2(native.x * px + style.WindowPadding.x * 2.0f, native.y * px + deco_h));
+                    reset_zoom_clicked = true;
+                };
                 if (ImGui::Checkbox("1:1", &lock11)) {
                     if (core_key) settings.set_core_option(core_key, "lock_1to1", lock11 ? 1 : 0);
-                    if (lock11 && native.x > 0 && native.y > 0) {
-                        settings.set_play_window_zoom(fsys->sys->kind, 1.0f);
-                        ImGui::SetWindowSize(ImVec2(native.x + style.WindowPadding.x * 2.0f, native.y + deco_h));
-                        reset_zoom_clicked = true;
-                    }
+                    if (lock11 && native.x > 0 && native.y > 0) fit_1to1();
                 }
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("Pin the window to the guest's native size:\n"
                                       "video mode changes resize the window to match.");
+                // On a screen with more than one real pixel to a point (a Retina screen): 1:1 in those pixels.
+                if (core_key && g_main_window && SDL_GetWindowPixelDensity(g_main_window) > 1.0f) {
+                    ImGui::SameLine();
+                    bool pixels = settings.get_core_option(core_key, "lock_1to1_pixels", 0) != 0;
+                    if (ImGui::Checkbox("Device pixels", &pixels)) {
+                        settings.set_core_option(core_key, "lock_1to1_pixels", pixels ? 1 : 0);
+                        if (lock11 && native.x > 0 && native.y > 0) fit_1to1();
+                    }
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("1:1 in the screen's real pixels: a game pixel to each (on this screen %.0f of them to a point\n"
+                                          "each way, so the picture is 1/%.0f the size each way). The picture in its own window is then\n"
+                                          "the game's own resolution: a recording of it (OBS) is 720p for a 720p game.\n"
+                                          "Off: a game pixel to each point (sharp blocks of real pixels).",
+                                          SDL_GetWindowPixelDensity(g_main_window), SDL_GetWindowPixelDensity(g_main_window));
+                }
             }
             ImGui::SameLine();
             if (fsys->sys->kind == jsm::systems::XBOX && core_key) {
@@ -7267,6 +7327,43 @@ static void render_emu_window2(full_system *fsys, ImGuiIO& io, void *nearest_sam
 
 // menu_visible: the menu bar's strip is kept clear above the picture. pointer_live false: a console menu or panel is
 // over the game, and the pointer aims or presses nothing in it.
+// The picture's size on screen, said for 2 s at its bottom right (over everything: the paused notice takes the
+// middle) whenever it changes (the window resized, full screen
+// entered or left, the game's resolution changed) and when the view opens: the game's resolution, the window's real
+// pixels it fills (what a recording of the window gets), and the scale between (the owner: "a notification ... says
+// what resolution you're at"; in this view the picture fills the window, so 1:1 has no say).
+static void draw_picture_size_notice(ImDrawList *dl, ImVec2 at, ImVec2 size, ImVec2 game, ImVec2 fb_scale) {
+    static int shown_w = 0, shown_h = 0, game_w = 0, game_h = 0;
+    static double since = -10.0;
+    if (game.x <= 0.0f || game.y <= 0.0f || size.x <= 0.0f || size.y <= 0.0f) return;
+    const int w = static_cast<int>(std::lround(size.x * fb_scale.x)), h = static_cast<int>(std::lround(size.y * fb_scale.y));
+    const int gw = static_cast<int>(game.x), gh = static_cast<int>(game.y);
+    const double now = ImGui::GetTime();
+    if (w != shown_w || h != shown_h || gw != game_w || gh != game_h) {
+        shown_w = w;
+        shown_h = h;
+        game_w = gw;
+        game_h = gh;
+        since = now;
+    }
+    const double age = now - since;
+    if (age >= 2.5) return;
+    const float alpha = age > 2.0 ? static_cast<float>(1.0 - (age - 2.0) * 2.0) : 1.0f;
+    const float scale = static_cast<float>(h) / static_cast<float>(gh);
+    char text[128];
+    if (std::fabs(scale - std::round(scale)) < 0.005f)
+        std::snprintf(text, sizeof text, "%dx%d shown at %dx%d pixels (%.0fx)", gw, gh, w, h, std::round(scale));
+    else std::snprintf(text, sizeof text, "%dx%d shown at %dx%d pixels (%.2fx)", gw, gh, w, h, scale);
+    ImFont *font = ImGui::GetFont();
+    const float font_size = ImGui::GetFontSize() * 1.4f;
+    const ImVec2 t = font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, text);
+    const float pad = font_size * 0.6f, margin = font_size;
+    const ImVec2 hi(std::floor(at.x + size.x - margin), std::floor(at.y + size.y - margin));
+    const ImVec2 lo(hi.x - t.x - pad * 2.0f, hi.y - t.y - pad * 2.0f);
+    dl->AddRectFilled(lo, hi, ImGui::GetColorU32(ImVec4(0.0f, 0.0f, 0.0f, 0.7f * alpha)), pad * 0.5f);
+    dl->AddText(font, font_size, ImVec2(lo.x + pad, lo.y + pad), ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, alpha)), text);
+}
+
 static void render_emu_fullscreen(full_system *fsys, ImGuiIO& io, void *nearest_sampler,
     AppSettings &settings, bool menu_visible, ImTextureID hw_tex = 0, bool pointer_live = true)
 {
@@ -7370,6 +7467,8 @@ static void render_emu_fullscreen(full_system *fsys, ImGuiIO& io, void *nearest_
         update_display_pointer_devices(fsys, settings, pointer, ImGui::IsItemHovered(), btn_down, true, pointer_live);
         draw_microphone_indicator(fsys, settings, picture_min, picture_size);
         draw_lightgun_border(ImGui::GetWindowDrawList(), picture_min, picture_size, border);
+        draw_picture_size_notice(ImGui::GetForegroundDrawList(), picture_min, picture_size, ImVec2(v.x_size, v.y_size),
+                                 io.DisplayFramebufferScale);
 
         // Status message overlay (bottom-left of the image)
         if (fsys->status_msg[0]) {
@@ -19711,12 +19810,25 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         if (!fsys->uses_composite_layout())
             render_emu_window2(fsys, io, nearest_sampler, settings, w1_pos, w1_size);
 
-        // The Play window sits under the display window, following it as it moves and resizes (the
-        // owner's layout, 2026-12-11; it had opened at the main window's top right). Where the main window
+        // The Play window placed under the display window as a game's window appears, so it does not cover the
+        // picture (the owner, 2026-12-11: it had opened at the main window's top right, over the picture, and had
+        // to be moved each time); placed for its first 2 s (the display window's size settles: 1:1 grows the main
+        // window), or until dragged, then left where it is put. Where the main window
         // is too short for both, it grows once for the Play window (each time the display window's size
         // changes, so a main window made smaller by hand is not fought); where the display has no room for
         // that, the Play window sits to the display window's right, else over its bottom edge.
-        if (w1_size.x > 0.0f && w1_size.y > 0.0f) {
+        static const void *placed_for{};
+        static double placing_since{};
+        static bool placing{};
+        if (w1_size.x > 0.0f && w1_size.y > 0.0f && placed_for != fsys->sys) {
+            placed_for = fsys->sys;
+            placing_since = ImGui::GetTime();
+            placing = true;
+        }
+        if (const ImGuiWindow *moving = ImGui::GetCurrentContext()->MovingWindow; moving && !std::strcmp(moving->Name, "Play"))
+            placing = false;
+        if (placing && ImGui::GetTime() - placing_since > 2.0) placing = false;
+        if (w1_size.x > 0.0f && w1_size.y > 0.0f && placing) {
             const ImGuiViewport *main_vp = ImGui::GetMainViewport();
             const float bottom = main_vp->WorkPos.y + main_vp->WorkSize.y, right_edge = main_vp->WorkPos.x + main_vp->WorkSize.x;
             static ImVec4 grown_for{}; // the display window's size and the Play window's it last grew for
@@ -20412,10 +20524,26 @@ struct picture_window {
     }
 
     // The window at the picture's own size (a 1:1-locked machine), once for each picture size.
-    void follow_size(ImVec2 native, bool locked_1to1) {
+    // `sized_for`: the size 1:1 asked for last (in points: the picture's, or with device pixels its size over this
+    // window's pixel density).
+    void follow_size(ImVec2 native, bool locked_1to1, bool device_pixels) {
         if (!window || native.x <= 0.0f || native.y <= 0.0f) return;
+        if (device_pixels) {
+            const float density = SDL_GetWindowPixelDensity(window);
+            if (density > 0.0f) native = ImVec2(native.x / density, native.y / density);
+        }
         if (locked_1to1 && (native.x != sized_for.x || native.y != sized_for.y)) {
-            SDL_SetWindowSize(window, int(native.x), int(native.y));
+            // 1:1, within the display's usable area (less this window's title bar): where the picture is bigger
+            // than that, the most it can hold, the picture's shape kept.
+            float scale = 1.0f;
+            SDL_Rect usable{};
+            if (SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(window), &usable) && usable.w > 0 && usable.h > 0) {
+                int top = 0, left = 0, bottom = 0, right = 0;
+                SDL_GetWindowBordersSize(window, &top, &left, &bottom, &right);
+                scale = std::min({1.0f, static_cast<float>(usable.w - left - right) / native.x,
+                                  static_cast<float>(usable.h - top - bottom) / native.y});
+            }
+            SDL_SetWindowSize(window, std::max(64, static_cast<int>(native.x * scale)), std::max(64, static_cast<int>(native.y * scale)));
             stale = true;
         }
         sized_for = native;
@@ -21278,20 +21406,23 @@ static int vulkan_main(imgui_emusyne_app &app) {
                 const ImVec2 native = app.fsys->output_size();
                 const char *key = AppSettings::sys_to_core_key(app.fsys->sys->kind);
                 const bool locked = key && app.settings.get_core_option(key, "lock_1to1", 0);
+                const bool pixels = key && app.settings.get_core_option(key, "lock_1to1_pixels", 0);
                 if (!g_picture_window.window) {
                     std::string name = app.fsys->display_name();
                     name += name.empty() ? "" : " \u2014 ";
                     name += app.fsys->sys->label;
-                    const float zoom = locked ? 1.0f : std::clamp(app.settings.get_play_window_zoom(app.fsys->sys->kind), 0.25f, 4.0f);
+                    const float zoom = locked ? one_to_one_scale(app.settings, key, g_main_window)
+                                              : std::clamp(app.settings.get_play_window_zoom(app.fsys->sys->kind), 0.25f, 4.0f);
                     const int w = native.x > 0.0f ? int(native.x * zoom) : 1280, h = native.y > 0.0f ? int(native.y * zoom) : 720;
                     if (!g_picture_window.open(vk, name, w, h, ui_script_path && *ui_script_path)) {
                         app.settings.set_setting_bool("picture_window", false);  // said why above; not tried each frame
                     } else {
-                        g_picture_window.sized_for = native;
+                        // Locked, 1:1 is applied on the first frame (follow_size: within the screen's usable area).
+                        g_picture_window.sized_for = locked ? ImVec2{} : ImVec2(native.x * zoom, native.y * zoom);
                     }
                 }
                 if (g_picture_window.window) {
-                    g_picture_window.follow_size(native, locked);
+                    g_picture_window.follow_size(native, locked, pixels);
                     g_picture_window.draw(vk, static_cast<VkImage>(copy.image), copy.width, copy.height, native, copy.nearest,
                                           picture_shot);
                 }
