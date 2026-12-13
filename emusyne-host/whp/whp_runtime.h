@@ -63,7 +63,15 @@ bool initialized();
 struct memory_stats { uint64_t faults{}, mappings{}, table_bytes{}, service_flushes{}; };
 memory_stats get_memory_stats();
 bool add_runtime_modules();
+// Whether the CPU has AVX: its fault entries and exits keep the YMM upper halves, else _sse ones do without. Set once,
+// before the VP first runs. Resume through resume_fault_context, which picks the exit.
+extern "C" bool whp_avx;
 extern "C" [[noreturn]] void whp_resume_fault_context(const fault_context *);
+extern "C" [[noreturn]] void whp_resume_fault_context_sse(const fault_context *);
+[[noreturn]] inline void resume_fault_context(const fault_context *context) {
+    if (!whp_avx) whp_resume_fault_context_sse(context);
+    whp_resume_fault_context(context);
+}
 
 // RDTSC does not exit; WHvCancelRunVirtualProcessor stops the VP.
 struct timer_registers {

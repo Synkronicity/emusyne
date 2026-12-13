@@ -36,6 +36,16 @@ bool install_lifetime_service();
 extern "C" void whp_guest_entry();
 extern "C" void whp_payload_return();
 extern "C" void whp_page_fault();
+// The entries for a CPU without AVX (whp_avx false): no YMM state to keep, none of its instructions.
+extern "C" void whp_page_fault_sse();
+extern "C" void whp_general_protection_sse();
+extern "C" void whp_timer_interrupt_sse();
+extern "C" void whp_wake_interrupt_sse();
+extern "C" void whp_divide_error_sse();
+extern "C" void whp_debug_trap_sse();
+extern "C" void whp_x87_error_sse();
+extern "C" void whp_device_not_available_sse();
+extern "C" void whp_simd_error_sse();
 extern "C" void whp_divide_error();
 extern "C" void whp_general_protection();
 extern "C" void whp_debug_trap();
@@ -414,6 +424,7 @@ void whp_checkpoint_flush();
 void whp_checkpoint_flush_end();
 extern const uint32_t whp_c_mxcsr;
 const uint32_t whp_c_mxcsr = 0x1F80;
+bool whp_avx = true;
 }
 
 static bool vp_fsgsbase{};
@@ -1207,11 +1218,9 @@ bool initialize() {
                             sizeof(supported_exceptions), nullptr), "query exception intercepts") ||
         !ok(WHvGetCapability(WHvCapabilityCodeProcessorXsaveFeatures, &host_xsave, sizeof(host_xsave), nullptr),
             "query AVX state support")) return false;
-    if (!host_xsave.XsaveSupport || !host_xsave.AvxSupport || !host_xsave.Avx2Support) {
-        std::fprintf(stderr, "[whp] the hypervisor offers no AVX2 state (xsave=%llx)\n",
-                     (unsigned long long)host_xsave.AsUINT64);
-        return false;
-    }
+    // Nothing here needs AVX2, nor AVX: the fault entries keep the YMM upper halves only where the CPU has them, and
+    // the one AVX2 hash (source_check.cpp) asks the CPU first.
+    whp_avx = host_xsave.XsaveSupport && host_xsave.AvxSupport;
     WHV_PROCESSOR_FEATURES_BANKS host_banks{};
     host_banks.BanksCount = WHV_PROCESSOR_FEATURES_BANKS_COUNT;
     const bool have_banks = SUCCEEDED(WHvGetCapability(WHvCapabilityCodeProcessorFeaturesBanks,
@@ -1293,26 +1302,29 @@ bool initialize() {
     put(32, tss >> 32);
     put(0x2000 + 36, reinterpret_cast<uintptr_t>(state.arena + 0x40000));
     for (unsigned i = 0; i != 256; ++i) gate(i, reinterpret_cast<void *>(&whp_unhandled));
-    gate(14, reinterpret_cast<void *>(&whp_page_fault));
-    gate(0, reinterpret_cast<void *>(&whp_divide_error));
-    gate(13, reinterpret_cast<void *>(&whp_general_protection));
-    gate(1, reinterpret_cast<void *>(&whp_debug_trap));
-    gate(16, reinterpret_cast<void *>(&whp_x87_error));
-    gate(19, reinterpret_cast<void *>(&whp_simd_error));
-    gate(7, reinterpret_cast<void *>(&whp_device_not_available));
+    const bool avx = whp_avx;
+    gate(14, avx ? reinterpret_cast<void *>(&whp_page_fault) : reinterpret_cast<void *>(&whp_page_fault_sse));
+    gate(0, avx ? reinterpret_cast<void *>(&whp_divide_error) : reinterpret_cast<void *>(&whp_divide_error_sse));
+    gate(13, avx ? reinterpret_cast<void *>(&whp_general_protection) : reinterpret_cast<void *>(&whp_general_protection_sse));
+    gate(1, avx ? reinterpret_cast<void *>(&whp_debug_trap) : reinterpret_cast<void *>(&whp_debug_trap_sse));
+    gate(16, avx ? reinterpret_cast<void *>(&whp_x87_error) : reinterpret_cast<void *>(&whp_x87_error_sse));
+    gate(19, avx ? reinterpret_cast<void *>(&whp_simd_error) : reinterpret_cast<void *>(&whp_simd_error_sse));
+    gate(7, avx ? reinterpret_cast<void *>(&whp_device_not_available) : reinterpret_cast<void *>(&whp_device_not_available_sse));
     // IST2; spurious interrupts need no EOI.
     put(0x2000 + 44, reinterpret_cast<uintptr_t>(state.arena + 0x140000));
-    gate(apic_timer_vector, reinterpret_cast<void *>(&whp_timer_interrupt), 2);
-    gate(apic_wake_vector, reinterpret_cast<void *>(&whp_wake_interrupt), 2);
+    gate(apic_timer_vector, avx ? reinterpret_cast<void *>(&whp_timer_interrupt) : reinterpret_cast<void *>(&whp_timer_interrupt_sse), 2);
+    gate(apic_wake_vector, avx ? reinterpret_cast<void *>(&whp_wake_interrupt) : reinterpret_cast<void *>(&whp_wake_interrupt_sse), 2);
     gate(apic_spurious_vector, reinterpret_cast<void *>(&whp_spurious_interrupt), 2);
-    // CR4.FSGSBASE where the CPU has it, CPUID.(7,0):EBX[0].
+    // CR4: PAE, OSFXSR, OSXMMEXCPT, and OSXSAVE only where the CPU has XSAVE; XCR0 x87 and SSE, and AVX's state
+    // where it has AVX. CR4.FSGSBASE where the CPU has it, CPUID.(7,0):EBX[0].
+    const uint64_t cr4 = 0x620 | (host_xsave.XsaveSupport ? 0x40000 : 0);
     unsigned eax7{}, ebx7{}, ecx7{}, edx7{};
     vp_fsgsbase = __get_cpuid_count(7, 0, &eax7, &ebx7, &ecx7, &edx7) && (ebx7 & 1) &&
-                  set_scalar(WHvX64RegisterCr4, 0x40620 | 0x10000);
+                  set_scalar(WHvX64RegisterCr4, cr4 | 0x10000);
     bool good = set_scalar(WHvX64RegisterCr0, 0x80010033) &&
                 set_scalar(WHvX64RegisterCr3, state.tables.root_physical()) &&
-                set_scalar(WHvX64RegisterCr4, vp_fsgsbase ? 0x50620 : 0x40620) &&
-                set_scalar(WHvX64RegisterXCr0, 7) &&
+                set_scalar(WHvX64RegisterCr4, vp_fsgsbase ? cr4 | 0x10000 : cr4) &&
+                (!host_xsave.XsaveSupport || set_scalar(WHvX64RegisterXCr0, whp_avx ? 7 : 3)) &&
                 set_scalar(WHvX64RegisterEfer, 0xd00) &&
                 set_segment(WHvX64RegisterCs, 0, 0xffffffff, 8, 0xa09b);
     for (auto name : {WHvX64RegisterDs, WHvX64RegisterEs, WHvX64RegisterSs, WHvX64RegisterFs, WHvX64RegisterGs})

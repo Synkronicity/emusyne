@@ -92,7 +92,7 @@ int host_reserve(void *, void *request) noexcept {
 }
 
 bool board_diagnostics() { return console_diagnostics; }
-[[noreturn, gnu::always_inline]] inline void resume_fault(const fault_context *context) { whp_resume_fault_context(context); }
+[[noreturn, gnu::always_inline]] inline void resume_fault(const fault_context *context) { resume_fault_context(context); }
 // Stops the VM: the run loop reports a fault no one claimed.
 [[noreturn]] inline void fault_fatal(fault_context &) {
     asm volatile("outb %%al, $0xEA; ud2" ::: "memory");
@@ -164,12 +164,12 @@ struct cpu_continuation {
     if (saved.error == fault_context::device_not_available) {
         if (!x86_guest_ts || !code_memory::contains(saved.pc, 4)) {
             saved.resume_ts(false);
-            whp_resume_fault_context(&saved);
+            resume_fault_context(&saved);
         }
         (void)s->handler(s->opaque, 0, saved);
         saved.flags |= 0x100;
         saved.resume_ts(false);
-        whp_resume_fault_context(&saved);
+        resume_fault_context(&saved);
     }
     if (saved.error == fault_context::fpu_guard) {
         saved.error = fault_context::device_not_available;
@@ -184,16 +184,16 @@ struct cpu_continuation {
     if (saved.error == fault_context::debug_trap && (saved.flags & 0x100)) {
         saved.flags &= ~uint64_t{0x100};
         saved.resume_ts(true);
-        whp_resume_fault_context(&saved);
+        resume_fault_context(&saved);
     }
     const bool handled = s->handler(s->opaque, saved.address, saved);
     if (!handled && saved.error < 0x10000 && !(saved.error & 1) && fill_memory(saved.address))
-        whp_resume_fault_context(&saved);
+        resume_fault_context(&saved);
     if (!handled) {
         asm volatile("outb %%al, $0xEA; ud2" ::: "memory");
         __builtin_unreachable();
     }
-    whp_resume_fault_context(&saved);
+    resume_fault_context(&saved);
 }
 
 bool cpu_fault(void *opaque, fault_context &context) {
