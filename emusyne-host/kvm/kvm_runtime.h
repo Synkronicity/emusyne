@@ -152,6 +152,14 @@ void unprotect_guard(unsigned index);
 void unprotect_checkpoint();
 // One VP: 0.
 unsigned current_vcpu();
+// The FPU guard: guard index 1, its store the fault handler's, tagged fault_context::fpu_guard.
+// protect_fpu_guard(false) leaves the page protected: its next store opens it (a late open). A
+// protect asked before the page is mapped applies once it is.
+constexpr unsigned fpu_guard_index = 1;
+bool set_fpu_guard_page(void *page);
+void protect_fpu_guard(bool protect);
+struct fpu_guard_stats { uint64_t protects{}, hits{}, late_opens{}; };
+fpu_guard_stats get_fpu_guard_stats();
 uint64_t guest_counter();
 uint64_t guest_counter_frequency();
 void host_wait_for_change(const volatile uint64_t *word, uint64_t seen, uint32_t us);
