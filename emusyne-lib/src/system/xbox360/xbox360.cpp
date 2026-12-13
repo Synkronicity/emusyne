@@ -3804,6 +3804,16 @@ u32 core::finish_frame() {
     if (real_time && hitch_ns) rt_hitch(host_clock.counter());
     if (real_time && rt_stats_every && frames % rt_stats_every == 0) {
         const u64 now = host_clock.counter();
+        // The yield sleeps' and parks' counts at the last stretch's end: taken at the first (which
+        // prints nothing), so the first printed stretch counts its own, not those since power-on.
+        static std::array<u64, THREADS> yield_ticks_seen{}, yield_sleeps_seen{}, park_ticks_seen{}, park_sleeps_seen{}, park_quick_seen{},
+            park_out_seen{};
+        if (!rt_stats_counter)
+            for (u32 t = 0; t < THREADS; ++t) {
+                yield_ticks_seen[t] = yield_sleep_ticks[t], yield_sleeps_seen[t] = yield_sleeps[t];
+                park_ticks_seen[t] = park_ticks[t], park_sleeps_seen[t] = park_sleeps[t], park_quick_seen[t] = park_quick[t];
+                park_out_seen[t] = park_timeouts[t];
+            }
         if (rt_stats_counter) {
             const double wall = static_cast<double>(now - rt_stats_counter) / static_cast<double>(host_clock.counter_hz);
             const double machine = static_cast<double>(machine_cycles - rt_stats_machine) / 3.2e9;
@@ -3863,7 +3873,7 @@ u32 core::finish_frame() {
                 std::fprintf(stderr, "\n");
                 // The yield sleep: each thread's share of wall time in it, and its sleeps.
                 if (yield_ticks) {
-                    static std::array<u64, THREADS> ticks_seen{}, sleeps_seen{};
+                    auto &ticks_seen = yield_ticks_seen, &sleeps_seen = yield_sleeps_seen;
                     std::fprintf(stderr, "[xbox360 real time]   yield sleeps:");
                     for (u32 t = 0; t < THREADS; ++t) {
                         std::fprintf(stderr, " t%u %.0f%% (%llu)", t,
@@ -3877,7 +3887,7 @@ u32 core::finish_frame() {
                 // Parks (gpu_wait_park): each thread's share of wall time parked, its parks, those that
                 // returned at once (an event since it last looked), and those its limit ended.
                 if (park_most && park_sites.load(std::memory_order_relaxed)) {
-                    static std::array<u64, THREADS> ticks_seen{}, sleeps_seen{}, quick_seen{}, out_seen{};
+                    auto &ticks_seen = park_ticks_seen, &sleeps_seen = park_sleeps_seen, &quick_seen = park_quick_seen, &out_seen = park_out_seen;
                     std::fprintf(stderr, "[xbox360 real time]   parked:");
                     for (u32 t = 0; t < THREADS; ++t) {
                         if (park_sleeps[t] == sleeps_seen[t] && park_quick[t] == quick_seen[t]) continue;
