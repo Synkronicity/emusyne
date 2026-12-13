@@ -138,21 +138,21 @@ void xma_decoder::stop(u32 word, u32 bits, bool clear, u8 *ram, u64 ram_size, u3
         // The decoder's own state (the overlap, subframes not yet written) is kept: the dashboard
         // clears its context between frames and its sound carries on (xma_tests).
         if (!clear || index >= CONTEXTS) continue;
-        // A clear zeroes the output ring's write and read offsets in the context's words and leaves
-        // every valid bit as the guest wrote it. The kernel's own enable (17559: 0x80132400) clears a
-        // context (+0x280) and kicks it (+0x140) in one call, after the guest has written its
-        // buffers into it: Dead Space 2's audio thread writes the context with input buffer 1 valid
-        // and calls it; a clear that marked the inputs not valid (6ab1a9de3, as Xenia's notes) left
-        // the decoder no input, and the thread locked, wrote, cleared and kicked its two contexts
-        // 1.3 million times while the picture stopped at its title. The offsets go, as before: Just
-        // Cause 2's voices wait for a drained ring (its offsets equal), which its clear gives. Tomb
-        // Raider's level-load hang that 6ab1a9de3 answered had its own cause (71c77817f, the drain
-        // rule), and does not come back without it.
-        // XBOX360_XMA_CLEAR (a bisecting aid): "offsets" (the default), "output" (the output buffer
-        // not valid as well), "all" (the inputs too, 6ab1a9de3's), "none" (the words untouched).
+        // A clear leaves the context's words as the guest wrote them (the decoder's own state kept, as
+        // above). The kernel's own enable (17559: 0x80132400) clears a context (+0x280) and kicks it
+        // (+0x140) in one call, after the guest has written its buffers and offsets into it: Dead Space
+        // 2's audio thread writes the context with input buffer 1 valid and calls it. A clear that
+        // marked the inputs not valid (6ab1a9de3, as Xenia's notes) left the decoder no input, and the
+        // thread locked, wrote, cleared and kicked its two contexts 1.3 million times while the picture
+        // stopped at its title; one that zeroed the output ring's offsets (2fbb81be2) chopped its menu's
+        // sound into 100 ms pieces with 50 ms of silence between (127 of 400 50 ms windows silent;
+        // none with the words left). Tomb Raider's level-load hang that 6ab1a9de3 answered had its own
+        // cause (71c77817f, the drain rule); Just Cause 2's cutscene dialogue moves on with the words left.
+        // XBOX360_XMA_CLEAR (a bisecting aid): "none" (the default), "offsets" (the output ring's
+        // offsets zeroed), "output" (and the output buffer not valid), "all" (the inputs too).
         static const int clear_words = [] {
             const char *v = test_env("XBOX360_XMA_CLEAR");
-            return !v || !std::strcmp(v, "offsets") ? 3 : !std::strcmp(v, "all") ? 2 : !std::strcmp(v, "output") ? 1 : 0;
+            return !v || !std::strcmp(v, "none") ? 0 : !std::strcmp(v, "all") ? 2 : !std::strcmp(v, "output") ? 1 : !std::strcmp(v, "offsets") ? 3 : 0;
         }();
         if (!clear_words) continue;
         const u64 at = u64(context_array) + u64(index) * CONTEXT_BYTES;
