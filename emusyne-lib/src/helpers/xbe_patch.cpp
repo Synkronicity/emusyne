@@ -40,6 +40,17 @@ std::string hex(u64 v) {
     return text;
 }
 
+// Only bytes changed in place can be written in the game's memory: a patch changing the file's size is refused, as
+// soon as that is known, before any memory is set aside for a file of another size.
+std::string size_change(u64 from, u64 to) {
+    return "The patch changes default.xbe's size (" + std::to_string(from) + " to " + std::to_string(to) +
+           " bytes). Only a patch that changes bytes in place can be put in the game's memory.";
+}
+
+std::string grows(u64 from) {
+    return "The patch makes default.xbe longer than its " + std::to_string(from) +
+           " bytes. Only a patch that changes bytes in place can be put in the game's memory.";
+}
 } // namespace
 
 kind kind_of(std::span<const u8> patch) {
@@ -86,7 +97,7 @@ applied apply_ips(std::span<const u8> source, std::span<const u8> patch) {
         at += 2;
         if (size) {
             if (!need(size)) return failed("The IPS patch is cut short in a record's bytes.");
-            if (out.bytes.size() < offset + size) out.bytes.resize(offset + size);
+            if (offset + size > out.bytes.size()) return failed(grows(source.size()));
             std::memcpy(out.bytes.data() + offset, patch.data() + at, size);
             at += size;
         } else {
@@ -94,7 +105,7 @@ applied apply_ips(std::span<const u8> source, std::span<const u8> patch) {
             const u64 count = u64(patch[at]) << 8 | patch[at + 1];
             const u8 value = patch[at + 2];
             at += 3;
-            if (out.bytes.size() < offset + count) out.bytes.resize(offset + count);
+            if (offset + count > out.bytes.size()) return failed(grows(source.size()));
             std::memset(out.bytes.data() + offset, value, count);
         }
     }
@@ -129,6 +140,7 @@ applied apply_bps(std::span<const u8> source, std::span<const u8> patch) {
                       std::to_string(source.size()) + ": it is for another release or region.");
     if (crc32(source) != h.source_crc)
         return failed("The patch was made for another release or region of this game: default.xbe's checksum differs.");
+    if (h.target_size != source.size()) return failed(size_change(source.size(), h.target_size));
     u64 at = 4, skip = 0;
     (void)read_number(patch, at, end, skip);
     (void)read_number(patch, at, end, skip);
@@ -232,9 +244,7 @@ layout read_layout(std::span<const u8> xbe) {
 plan plan_sites(std::span<const u8> xbe, std::span<const u8> patched) {
     plan p;
     if (patched.size() != xbe.size()) {
-        p.error = "The patch changes default.xbe's size (" + std::to_string(xbe.size()) + " to " +
-                  std::to_string(patched.size()) + " bytes). Only a patch that changes bytes in place can be put in "
-                  "the game's memory.";
+        p.error = size_change(xbe.size(), patched.size());
         return p;
     }
     const layout l = read_layout(xbe);

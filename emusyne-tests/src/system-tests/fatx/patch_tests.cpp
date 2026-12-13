@@ -155,7 +155,9 @@ void ips_and_bps() {
     const auto a = xbe_patch::apply(xbe, ips);
     check(a.ok && a.bytes == target, "IPS: records and a run make the target: " + a.error);
     const auto grown = xbe_patch::apply(xbe, make_ips({{0x5000, {1, 2, 3}}}));
-    check(grown.ok && grown.bytes.size() == 0x5003 && grown.bytes[0x5002] == 3, "IPS: a record past the end makes the file longer");
+    check(!grown.ok && grown.error.find("longer") != std::string::npos, "IPS: a record past the end is refused: " + grown.error);
+    const auto far = xbe_patch::apply(xbe, make_ips({{0xfffff0, std::vector<u8>(0xffff, 1)}}));
+    check(!far.ok && far.error.find("longer") != std::string::npos, "IPS: a record 16 MB on is refused, not grown to: " + far.error);
     const auto cut = xbe_patch::apply(xbe, make_ips({}, 0x4000));
     check(cut.ok && cut.bytes.size() == 0x4000, "IPS: the length after EOF cuts the file");
     auto short_ips = ips;
@@ -182,6 +184,18 @@ void ips_and_bps() {
     const auto d = xbe_patch::apply(xbe, damaged);
     check(!d.ok && d.error.find("damaged") != std::string::npos, "BPS: a damaged patch is refused: " + d.error);
     check(!xbe_patch::apply(xbe, std::vector<u8>{'B', 'P', 'S', '1', 0x80}).ok, "BPS: a cut-short patch is refused");
+    // A header declaring a target of about 2^62 bytes, for this very source, refused before anything is allocated.
+    std::vector<u8> huge{'B', 'P', 'S', '1'};
+    put_number(huge, xbe.size());
+    put_number(huge, u64{1} << 62);
+    put_number(huge, 0);
+    for (u32 crc : {xbe_patch::crc32(xbe), 0u})
+        for (int n = 0; n < 4; ++n) huge.push_back(static_cast<u8>(crc >> (8 * n)));
+    const u32 own = xbe_patch::crc32(huge);
+    for (int n = 0; n < 4; ++n) huge.push_back(static_cast<u8>(own >> (8 * n)));
+    const auto big = xbe_patch::apply(xbe, huge);
+    check(!big.ok && big.error.find("changes default.xbe's size") != std::string::npos,
+          "BPS: a target size other than the source's is refused before allocating: " + big.error);
     check(xbe_patch::kind_of(std::vector<u8>{'n', 'o', 'p', 'e', 0, 0, 0, 0}) == xbe_patch::kind::unknown, "other files");
 }
 
