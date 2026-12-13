@@ -2275,6 +2275,9 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
         rows.push_back({settings_row::heading, "Interface"});
         rows.push_back({settings_row::window_mode, "Window"});
         rows.push_back({settings_row::full_gui, "Full GUI"});
+#if !defined(__ANDROID__)
+        rows.push_back({settings_row::notify_updates, "Notify me of updates to Emusyne"});
+#endif
         rows.push_back({settings_row::hotkeys, "Hotkeys"});
         rows.push_back({settings_row::quit, "Quit"});
     } else if (page == settings_page::hotkeys) {
@@ -2960,6 +2963,10 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
     case settings_row::perf_log:
         app.settings.set_setting_int("perf_log", app.settings.get_setting_int("perf_log", 1) ? 0 : 1);
         break;
+    case settings_row::notify_updates:
+        app.settings.set_setting_bool("notify_updates", !app.settings.get_setting_bool("notify_updates", true));
+        app.settings.set_setting_bool("notify_updates_asked", true);
+        break;
     case settings_row::inspector_memory: {
         const int quarters = std::clamp(app.settings.get_setting_int("inspector_memory", 1), 1, 3);
         app.settings.set_setting_int("inspector_memory", ((quarters - 1 + (step ? step : 1)) % 3 + 3) % 3 + 1);
@@ -3178,6 +3185,7 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
     case console_ui::settings_row::window_mode: return app.console.windowed ? "In a window" : "Fullscreen";
     case console_ui::settings_row::full_gui: return app.console.active ? "Off" : "On";
     case console_ui::settings_row::perf_log: return app.settings.get_setting_int("perf_log", 1) ? "On" : "Off";
+    case console_ui::settings_row::notify_updates: return app.settings.get_setting_bool("notify_updates", true) ? "On" : "Off";
     case console_ui::settings_row::inspector_memory: {
         static const char *const shares[3] = {"A quarter", "Half", "Three quarters"};
         const u32 quarters = static_cast<u32>(std::clamp(app.settings.get_setting_int("inspector_memory", 1), 1, 3));
@@ -3497,6 +3505,8 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
         } else if (row.kind == settings_row::inspector_memory) {
             help = "The share of this computer's memory the Render Inspector may keep an Xbox game's frames in, for its "
                    "window and its capture hotkeys. More keeps more frames of a heavy game.";
+        } else if (row.kind == settings_row::notify_updates) {
+            help = "Once a day, ask GitHub whether a newer version of Emusyne is out, and tell you when you quit.";
         } else if (row.kind == settings_row::perf_log) {
             help = "How each game runs, with this computer's CPU, GPU and system, written to " + app.perf_log_file() +
                    ". Send that file with a report.";
@@ -4900,7 +4910,7 @@ void console_ui::render(imgui_emusyne_app &app) {
         break;
     }
     if (current != screen::games && search_typing) stop_search();
-    if (asking_quit) render_quit_question(quit_nav);
+    if (asking_quit) render_quit_question(app, quit_nav);
     else if (asking_computer) render_computer_question(app, quit_nav);
     else if (asking_full_gui) render_full_gui_notice(app, quit_nav);
     else if (showing_report) render_bug_report_panel(app, quit_nav);
@@ -4909,22 +4919,43 @@ void console_ui::render(imgui_emusyne_app &app) {
     ImGui::PopStyleColor();
 }
 
-void console_ui::render_quit_question(const nav_input &nav) {
+void console_ui::render_quit_question(imgui_emusyne_app &app, const nav_input &nav) {
     const ImGuiViewport *vp = ImGui::GetMainViewport();
     const float s = std::max(0.5f, vp->Size.y / DESIGN_HEIGHT);
     ImDrawList *dl = ImGui::GetForegroundDrawList();
     dl->AddRectFilled(vp->Pos, {vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y}, rgba(0, 0, 0, 170));
-    const float w = std::min(520 * s, vp->Size.x - 32 * s), h = 170 * s;
+    // An update to tell (update_notice.cpp): its words under the question, and X for its page (Y skips a newer
+    // release that isn't urgent). Each answer quits but B's.
+    const imgui_emusyne_app::update_news news = app.update_news_now();
+    const bool told = news.kind != imgui_emusyne_app::update_news::none;
+    const bool skippable = news.kind == imgui_emusyne_app::update_news::newer;
+    const float w = std::min(told ? 720 * s : 520 * s, vp->Size.x - 32 * s);
+    const float wrap = w - 64 * s;
+    const float body_h = told ? text_size(22 * s, news.text.c_str(), wrap).y + 70 * s : 0.0f;
+    const float h = 170 * s + body_h;
     const ImVec2 a{vp->Pos.x + (vp->Size.x - w) * 0.5f, vp->Pos.y + (vp->Size.y - h) * 0.5f}, b{a.x + w, a.y + h};
     dl->AddRectFilled(a, b, rgba(14, 16, 20, 250), 14 * s);
     text(dl, 28 * s, {a.x + 32 * s, a.y + 28 * s}, COL_TEXT, "Quit " EMUSYNE_PRODUCT_NAME "?");
-    const int clicked = clickable_hints(dl, {a.x + 32 * s, b.y - 50 * s}, s, {{"A", "Quit"}, {"B", "Stay"}}, true);
-    if (nav.accept || clicked == 0) {
-        quit_asked = false;
-        request_quit();
-    } else if (nav.back || clicked == 1) {
-        quit_asked = false;
+    if (told) {
+        text(dl, 24 * s, {a.x + 32 * s, a.y + 82 * s}, news.kind == imgui_emusyne_app::update_news::urgent ? rgba(255, 196, 64) : COL_TEXT,
+             news.title.c_str());
+        text(dl, 22 * s, {a.x + 32 * s, a.y + 118 * s}, COL_DIM, news.text.c_str(), wrap);
     }
+    const auto quit_answering = [&](int chosen) {
+        quit_asked = false;
+        app.answer_update_news(news, chosen);
+        request_quit();
+    };
+    const ImVec2 hints_at{a.x + 32 * s, b.y - 50 * s};
+    const char *page = told ? news.answers.front().c_str() : "";
+    const int clicked = !told       ? clickable_hints(dl, hints_at, s, {{"A", "Quit"}, {"B", "Stay"}}, true)
+                        : skippable ? clickable_hints(dl, hints_at, s, {{"A", "Quit"}, {"X", page}, {"Y", "Skip this version"}, {"B", "Stay"}}, true)
+                                    : clickable_hints(dl, hints_at, s, {{"A", "Quit"}, {"X", page}, {"B", "Stay"}}, true);
+    const int stay = !told ? 1 : skippable ? 3 : 2;
+    if (nav.accept || clicked == 0) quit_answering(static_cast<int>(news.answers.size()) - 1); // Later / OK
+    else if (told && (nav.alt || clicked == 1)) quit_answering(0);
+    else if (skippable && (nav.alt2 || clicked == 2)) quit_answering(1);
+    else if (nav.back || clicked == stay) quit_asked = false;
 }
 
 // A question over the whole window: its title, its words, and two answers, A's and B's (each a key when the

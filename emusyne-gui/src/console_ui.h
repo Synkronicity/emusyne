@@ -117,7 +117,7 @@ struct console_ui {
         enum kind_t { heading, note, model, option, advanced_toggle, fast_forward, on_boot, stick_dpad, audio, audio_preset, audio_reset, audio_rate, audio_ramp, other_settings, controllers,
                       pad_player, keyboard_player, mouse_port, mouse_gun_replace, port_device, port_layout_reset, deck_rumble, invert_y, stick_dead_zone, trigger_dead_zone,
                       game_input_flag, game_input_percent, memory_card, memory_card_new, memory_card_eject,
-                      bios_folder, bios_file, bios_find, games_folder, games_folder_add, window_mode, full_gui, perf_log, inspector_memory, save_report, hotkeys, hotkey,
+                      bios_folder, bios_file, bios_find, games_folder, games_folder_add, window_mode, full_gui, notify_updates, perf_log, inspector_memory, save_report, hotkeys, hotkey,
                       xbox_saves, xbox_disk, xbox_disk_new, xbox_disk_own, xbox_hardware, systems, system, systems_all, systems_none,
                       lightgun_border,
                       mic_enabled, mic_mode, mic_indicator, mic_input, mic_gain, mic_level, voice_input, voice_output,
@@ -454,7 +454,7 @@ private:
     void draw_footer(ImDrawList *dl, float s, const std::vector<std::pair<const char *, const char *>> &hints);
     void render_home(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav);
     void render_games(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav);
-    void render_quit_question(const nav_input &nav);
+    void render_quit_question(imgui_emusyne_app &app, const nav_input &nav);
     void render_computer_question(imgui_emusyne_app &app, const nav_input &nav);
     // `no` null: A's answer alone, which B gives too.
     int question_panel(const nav_input &nav, const std::string &title, const std::string &message, const char *yes,

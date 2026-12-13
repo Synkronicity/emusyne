@@ -219,9 +219,21 @@ struct imgui_emusyne_app {
     u64 update_looked_ms = 0;          // when the day's question was last considered (SDL_GetTicks)
     bool update_checks_allowed = true; // not in a scripted run or a benchmark
     bool update_ask_notify = true;     // the ask's checkbox
+    bool update_ask_queued = false;    // the console interface's ask, an app notice, is up
+    bool update_launch_looked = false; // the console interface looked once this launch for news a quit didn't tell
     void poll_update_check();          // each frame: start the day's question, take its answer
     void render_update_ask();
     void tell_update_at_quit(struct SDL_Window *window);
+    // What a quit tells now: a newer release (as important when its notes say "Urgent:"), or seven days without an
+    // answer; its words and its answers, the first opening the release's page, and for a newer one the second
+    // skipping it. Answered (answer_update_news) it is told for that release.
+    struct update_news {
+        enum kind_t { none, newer, urgent, unreachable } kind = none;
+        std::string title, text, url, latest;
+        std::vector<std::string> answers;
+    };
+    update_news update_news_now() const;
+    void answer_update_news(const update_news &news, int chosen);
     enum class microphone_answer { turn_on, plug_in, guide, not_now };
     // Each frame: a lookup when the machine or its disc's title changes, else a compare.
     void update_microphone_notice();
