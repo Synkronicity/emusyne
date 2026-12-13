@@ -95,6 +95,13 @@ struct perf_report {
     struct cpu_thread {
         u64 cycles{}, capacity{};
     } thread[MAX_THREADS]{};
+    // Each new picture the player sees (one a frame, however the guest showed it): the machine's time
+    // since the one before, in ms (a steady 30 fps game on a 59.94 Hz display: 33.37), into a ring;
+    // frame_seq counts every one written since power-on, the newest at (frame_seq - 1) % FRAME_RING.
+    // The frontend takes those newer than the last it saw (a frame-time graph). 0: the core keeps none.
+    static constexpr u32 FRAME_RING = 128;
+    u64 frame_seq{};
+    float frame_ms[FRAME_RING]{};
 };
 
 struct deserialize_ret {

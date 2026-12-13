@@ -283,10 +283,18 @@ struct core final : jsm_system {
     bool probe_page(const PPC::core &with, u64 ea, u64 &real, u32 &shift);
     std::atomic<u64> perf_flips{0}, perf_late_cycles{0};
     u32 perf_scan_address{};
+    // The frame-time ring perf_report carries (scan_out writes it, get_perf reads it from the
+    // frontend's thread): each new picture's machine time since the last, as float bits; the frame
+    // count and front-buffer resolves at the last one.
+    std::array<std::atomic<u32>, perf_report::FRAME_RING> shown_ms{};
+    std::atomic<u64> shown_seq{0};
+    u64 shown_at_frame{}, shown_front_resolves{};
+    bool shown_started{};
     std::array<bool, THREADS> free_parked{};
     // The yield sleep (native_call::delay_yield, XBOX360_YIELD_US): the host ticks a repeated zero-length
     // delay waits (0: off, the patch not applied), each thread's last zero-length delay, and what slept.
     u64 yield_ticks{};
+    bool halt_report{}; // the halt report patch (native_call::halt_all): real time only
     std::array<u64, THREADS> yield_last{}, yield_sleeps{}, yield_sleep_ticks{};
     // Parked threads (native_call::gpu_wait_park): a thread waiting on an event parks until any event
     // (note_event) or park_most host ticks (XBOX360_PARK_US; 0: no parks, the waits not patched).
@@ -847,7 +855,7 @@ struct core final : jsm_system {
     bool rt_unanchored{true};
     // XBOX360_RT_STATS=N: every N frames, the wall time and machine time since the last line and the
     // share spent waiting idle.
-    u64 rt_stats_every{}, rt_stats_counter{}, rt_stats_machine{}, rt_stats_wait{}, rt_stats_flips{}, rt_stats_fronts{};
+    u64 rt_stats_every{}, rt_stats_counter{}, rt_stats_machine{}, rt_stats_wait{}, rt_stats_flips{}, rt_stats_fronts{}, rt_stats_shown{};
     // XBOX360_HITCH_MS (real time; 100 by default, 0 off): each gap between the game's pictures (flips
     // and resolves into the front buffer) that long or longer, logged as the next picture comes with the
     // wall clock's time and what the machine did in it (the first 2000; rt_hitch).

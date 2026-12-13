@@ -203,6 +203,15 @@ std::vector<guest_patch> make() {
                     {{0x72b58, native_call_word(native_call::delay_yield)}},
                     true});
 
+    // Who halts the machine (native_call::halt_all): the 17559 kernel's halt of every processor at
+    // 0x8006A8B0, called from six places (power commands to the SMC and others), reported as it starts.
+    list.push_back({"halt report (17559)", "xbox360 kernel",
+                    "the kernel's halt of every processor (17559: 0x8006A8B0): the thread asking for it reported, "
+                    "with its registers and back chain; the kernel's own code then runs",
+                    run(0x6a8b0, std::array<u32, 4>{HALT_ALL_DISPLACED, 0x38800000, 0x386ba890, 0x4800a26c}),
+                    {{0x6a8b0, native_call_word(native_call::halt_all)}},
+                    true});
+
     // The hypervisors' SHA-1 run natively (the owner's decision, 2026-12-07: a native hash, not the
     // checks skipped). The hypervisor hashes each image it loads and each page of it, an image's
     // header for its signature, and keys; it runs at keyed addresses (bits 32-39 set: 17559's at

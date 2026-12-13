@@ -53,9 +53,15 @@ enum class native_call : u32 {
     // any event (core::park: an interrupt, an end of interrupt, a GPU write the CPU can see) or the
     // park's limit, then runs the displaced hint and the wait's own checks.
     gpu_wait_park,
+    // The 17559 kernel's halt of every processor (0x8006A8B0: each raises itself to 7Ch and spins for
+    // ever, HalHaltSystem-like): the thread that asks and why reported (its registers and back chain),
+    // then the displaced lis. Real time only. Seen ending Deus Ex runs, at boot and at a level load.
+    halt_all,
 };
 // The `or 2,2,2` the GPU wait's park displaces.
 constexpr u32 GPU_WAIT_PARK_DISPLACED = 0x7c421378;
+// The halt report's displaced first word: lis r11,-0x7ff9 (17559 0x8006A8B0).
+constexpr u32 HALT_ALL_DISPLACED = 0x3d608007;
 // Whether the word at ram + at is the `or 2,2,2` ending the polite spin of D3D's wait for the GPU,
 // as two titles' D3D (Mirror's Edge 0x827FF614, Deus Ex: Human Revolution 0x821AE38C) have it: the
 // spin's backward branch before it; after it the device's lost flag (lbz, rlwinm. bit 30, bne), its

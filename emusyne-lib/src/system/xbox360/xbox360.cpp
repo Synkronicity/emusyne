@@ -394,6 +394,7 @@ void core::reset() {
     {
         const char *y = test_env("XBOX360_YIELD_US");
         yield_ticks = y && real_time ? host_clock.counter_hz * std::strtoull(y, nullptr, 10) / 1'000'000 : 0;
+        halt_report = real_time;
         yield_last = yield_sleeps = yield_sleep_ticks = {};
         // XBOX360_PARK_US=n: a park's limit (default 1000 us); 0, no parks. Real time only: the fixed
         // clock's code is left as it is, so its state hashes are unchanged.
@@ -933,6 +934,8 @@ bool core::get_perf(perf_report &out) {
     out.picture_counts = 2;
     out.pictures[0] = perf_flips.load(std::memory_order_relaxed);
     out.pictures[1] = xenos_gpu.cp.front_resolves.load(std::memory_order_relaxed);
+    out.frame_seq = shown_seq.load(std::memory_order_acquire);
+    for (u32 i = 0; i < perf_report::FRAME_RING; ++i) out.frame_ms[i] = std::bit_cast<float>(shown_ms[i].load(std::memory_order_relaxed));
     if (!PPC::jit::cycle_tally || !free_running.load(std::memory_order_acquire) || !host_clock.counter_hz) return true;
     const u64 now = host_clock.counter(), hz = host_clock.counter_hz;
     const auto cycles_in = [&](u64 ticks, u64 rate) {
@@ -3045,6 +3048,9 @@ void core::apply_guest_patches() {
         // The yield sleep only where it can act: real time, XBOX360_YIELD_US set.
         if (!yield_ticks && std::any_of(p.write.begin(), p.write.end(), [](const auto &w) { return w.second == native_call_word(native_call::delay_yield); }))
             continue;
+        // The halt report in real time only (the fixed clock's code and state hashes unchanged).
+        if (!halt_report && std::any_of(p.write.begin(), p.write.end(), [](const auto &w) { return w.second == native_call_word(native_call::halt_all); }))
+            continue;
         bool holds = true;
         for (const auto &[at, value] : p.expect) holds = holds && word(at) == value;
         if (!holds) continue;
@@ -3253,6 +3259,20 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
         // cycles come off the chain's budget, which the run loop counts as run).
         cycles = park_most && free_running.load(std::memory_order_relaxed) && &cpu() == &c && c.regs.pir < THREADS ? park(c.regs.pir) : 0;
         PPC::decode(GPU_WAIT_PARK_DISPLACED)->exec(c, GPU_WAIT_PARK_DISPLACED);
+        return true;
+    }
+    if (call == native_call::halt_all) {
+        std::fprintf(stderr, "[xbox360] the guest halts every processor (the kernel's 0x8006A8B0): asked by thread %u, from %08llx (msr %016llx)\n",
+                     static_cast<unsigned>(c.regs.pir), static_cast<unsigned long long>(c.regs.lr), static_cast<unsigned long long>(c.regs.msr));
+        for (u32 r = 0; r < 32; r += 8)
+            std::fprintf(stderr, "[xbox360]   r%-2u %08llx %08llx %08llx %08llx %08llx %08llx %08llx %08llx\n", r,
+                         static_cast<unsigned long long>(c.regs.gpr[r]), static_cast<unsigned long long>(c.regs.gpr[r + 1]),
+                         static_cast<unsigned long long>(c.regs.gpr[r + 2]), static_cast<unsigned long long>(c.regs.gpr[r + 3]),
+                         static_cast<unsigned long long>(c.regs.gpr[r + 4]), static_cast<unsigned long long>(c.regs.gpr[r + 5]),
+                         static_cast<unsigned long long>(c.regs.gpr[r + 6]), static_cast<unsigned long long>(c.regs.gpr[r + 7]));
+        print_back_chain(c.regs.gpr[1]);
+        print_stack_code_words(c.regs.gpr[1]);
+        PPC::decode(HALT_ALL_DISPLACED)->exec(c, HALT_ALL_DISPLACED);
         return true;
     }
     if (call == native_call::delay_yield) {
@@ -3797,6 +3817,21 @@ u32 core::finish_frame() {
                          "%.1f resolves into the front buffer\n",
                          static_cast<unsigned long long>(frames), wall, machine, 100.0 * machine / std::max(wall, 1e-9), waited,
                          flips / std::max(wall, 1e-9), fronts / std::max(wall, 1e-9));
+            // The frame-time ring's pictures over the stretch (perf_report's, as the overlay's graph
+            // takes them): how many, their mean and longest machine time.
+            {
+                const u64 seq = shown_seq.load(std::memory_order_acquire);
+                const u64 n = std::min<u64>(seq - std::min(rt_stats_shown, seq), perf_report::FRAME_RING);
+                double sum = 0, worst = 0;
+                for (u64 i = seq - n; i < seq; ++i) {
+                    const double ms = std::bit_cast<float>(shown_ms[i % perf_report::FRAME_RING].load(std::memory_order_relaxed));
+                    sum += ms;
+                    worst = std::max(worst, ms);
+                }
+                if (n)
+                    std::fprintf(stderr, "[xbox360 real time]   shown frames: %llu, mean %.1f ms, longest %.1f ms\n", static_cast<unsigned long long>(n), sum / static_cast<double>(n), worst);
+                rt_stats_shown = seq;
+            }
             // The cycle tally: each thread's cycles emulated over the stretch (its instructions, each
             // device access at its cost, time asleep at the wall clock's rate), GHz of wall against
             // the Xenon's 3.2.
@@ -4031,9 +4066,31 @@ void core::scan_out() {
     const u32 out_w = display.cur_output_width, out_h = display.cur_output_height;
     if (shown) {
         xenos_gpu.cp.front_address.store(s.address & 0x1ffff000u, std::memory_order_relaxed);
+        // A new picture: a flip, or a resolve into the buffer on screen (a game that does not flip);
+        // one a scan-out however it came. Its machine time since the last: the scan-outs between, each
+        // the display's period (cycles at 3.2 GHz).
+        bool fresh = false;
         if (s.address != perf_scan_address) {
             perf_scan_address = s.address;
             perf_flips.fetch_add(1, std::memory_order_relaxed);
+            fresh = true;
+        }
+        if (const u64 r = xenos_gpu.cp.front_resolves.load(std::memory_order_relaxed); r != shown_front_resolves) {
+            shown_front_resolves = r;
+            fresh = true;
+        }
+        if (fresh) {
+            const u64 period = xenos_gpu.frame_period.load(std::memory_order_relaxed);
+            const double cycles = static_cast<double>(period >> 16) / static_cast<double>(std::max<u64>(period & 0xffff, 1));
+            // The first picture only starts the count (no time before it).
+            if (shown_started) {
+                const u64 seq = shown_seq.load(std::memory_order_relaxed);
+                const float ms = static_cast<float>(static_cast<double>(frames - shown_at_frame) * cycles / 3.2e6);
+                shown_ms[seq % perf_report::FRAME_RING].store(std::bit_cast<u32>(ms), std::memory_order_relaxed);
+                shown_seq.store(seq + 1, std::memory_order_release);
+            }
+            shown_started = true;
+            shown_at_frame = frames;
         }
     }
     // A test: no picture drawn (the frame counts above kept).
