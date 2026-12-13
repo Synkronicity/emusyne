@@ -113,7 +113,7 @@ void release_address_space(void *at, size_t) { VirtualFree(at, 0, MEM_RELEASE); 
     asm volatile("outb %%al, $0xEA; ud2" ::: "memory");
     __builtin_unreachable();
 }
-[[noreturn]] void resume(rt::fault_context &saved) { rt::whp_resume_fault_context(&saved); }
+[[noreturn]] void resume(rt::fault_context &saved) { rt::resume_fault_context(&saved); }
 #include "x86_host_table.inc"
 } // namespace
 
