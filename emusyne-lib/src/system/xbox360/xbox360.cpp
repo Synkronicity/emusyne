@@ -402,6 +402,8 @@ void core::reset() {
             poll_park_allowed = real_time && !core_mode && !(pp && *pp == '0');
             poll_parked.store(0, std::memory_order_relaxed);
             apply_poll_park();
+            free_hold.store(false, std::memory_order_relaxed);
+            held_threads.store(0, std::memory_order_relaxed);
             for (auto &w : poll_watch) w.store(~0ull, std::memory_order_relaxed);
             poll_yield_at = poll_yield_sp = poll_parks = poll_park_ticks = poll_changed = poll_timeouts = {};
             poll_parks_seen = poll_park_ticks_seen = {};
@@ -642,12 +644,18 @@ int core::worker_loop(unsigned index) {
             free_inside.fetch_add(1, std::memory_order_acq_rel);
             PPC::core &c = threads[index];
             tls_cpu = &c;
+            bool was_held = false;
             while (free_running.load(std::memory_order_acquire) && !pool.quit) {
-                if (free_turn(c)) continue;
+                // The frontend's pause: nothing run (begin_hold); its timer armed again after.
+                const bool held = free_hold.load(std::memory_order_acquire);
+                if (held) hold_here(index);
+                else if (was_held && dec_local && arm_running) arm_dec(c);
+                was_held = held;
+                if (!held && free_turn(c)) continue;
                 free_where[index].store(6, std::memory_order_relaxed);
                 if ((!helper_thread && work_one()) || ci.work_one()) continue;
                 free_where[index].store(3, std::memory_order_relaxed);
-                free_wait(index, free_parked[index] && idle_poll_ticks ? host_clock.counter() + idle_poll_ticks : 0);
+                free_wait(index, !held && free_parked[index] && idle_poll_ticks ? host_clock.counter() + idle_poll_ticks : 0);
             }
             tls_cpu = nullptr;
             if (el1 && timer_at[index]) {
@@ -1353,7 +1361,7 @@ void core::free_wait(u32 t, u64 until) {
     static const bool watch = test_env("XBOX360_FREE_DEBUG") != nullptr;
     if (watch && !until && t && t < THREADS) until = host_clock.counter() + host_clock.counter_hz;
     // Its own decrementer's expiry ends the sleep too (rule 5).
-    if (dec_local && t < THREADS) {
+    if (dec_local && t < THREADS && !free_hold.load(std::memory_order_relaxed)) {
         if (const u64 d = dec_counter(threads[t]); d != ~0ull && (!until || d < until)) until = d;
     }
     if (!t) {
@@ -1954,6 +1962,7 @@ void core::run_free(u64 budget) {
         perf_late_cycles.store(clock - machine_cycles, std::memory_order_relaxed);
     else perf_late_cycles.store(0, std::memory_order_relaxed);
     if (stopped_thread()) free_stop();
+    else if (pause_asked.load(std::memory_order_acquire)) begin_hold();
 }
 
 // The host memory layer takes RAM when it can: on EL1, where the adapter prepared its windows
@@ -2313,7 +2322,80 @@ void core::reboot() {
 // the GUI sends pause() just before it stops its emulation thread, which may still start one more
 // frame (it would take the mark, and the real pause after it would count); play() comes while the
 // thread is stopped, so its mark is for the gap just ended. Only a flag here (the frontend's thread).
-void core::play() { rt_resumed.store(true, std::memory_order_release); }
+void core::play() {
+    pause_asked.store(false, std::memory_order_release);
+    rt_resumed.store(true, std::memory_order_release);
+}
+
+// From the frontend's thread: the machine held now (threads 1-5; thread 0 and the device thread stop at the
+// frame's end), and again at a frame's end while the pause lasts (run_free).
+void core::pause() {
+    pause_asked.store(true, std::memory_order_release);
+    begin_hold();
+}
+
+void core::begin_hold() {
+    const std::lock_guard guard(hold_lock);
+    if (core_mode || !free_running.load(std::memory_order_acquire) || free_hold.load(std::memory_order_relaxed)) return;
+    held_threads.store(0, std::memory_order_relaxed);
+    hold_began = std::chrono::steady_clock::now();
+    hold_frame = std::atomic_ref<u64>(frames).load(std::memory_order_relaxed);
+    free_hold.store(true, std::memory_order_seq_cst);
+    // A running thread kicked out of its chain (it looks at the hold between chunks), a sleeping one rung.
+    for (u32 t = 1; t < THREADS; ++t) free_wake(t);
+    std::fprintf(stderr, "[xbox360] paused at frame %llu (%llu machine cycles): the six threads held\n",
+                 static_cast<unsigned long long>(hold_frame),
+                 static_cast<unsigned long long>(std::atomic_ref<u64>(machine_cycles).load(std::memory_order_relaxed)));
+}
+
+// Each thread's time base against the machine's (the shared one, at the timeline's time): ahead by what it read past the
+// machine's time (a live read between the timeline's steps: well under a millisecond). At a pause's end, before any
+// thread runs: a thread far ahead had read the time on through the pause.
+void core::log_time_bases(const char *when) {
+    char line[256];
+    int used = std::snprintf(line, sizeof line, "[xbox360] %s: the threads' time bases ahead of the machine's:", when);
+    for (u32 t = 0; t < THREADS && used > 0 && used < static_cast<int>(sizeof line); ++t) {
+        const u64 shared = std::atomic_ref<u64>(threads[t].shared->tb).load(std::memory_order_relaxed);
+        const double ahead_ms = static_cast<double>(static_cast<i64>(threads[t].tb_seen - shared)) * 64.0 / 3.2e6;
+        used += std::snprintf(line + used, sizeof line - used, " t%u %.2f ms", t, ahead_ms);
+    }
+    std::fprintf(stderr, "%s\n", line);
+}
+
+void core::end_hold() {
+    const std::lock_guard guard(hold_lock);
+    if (!free_hold.load(std::memory_order_relaxed)) return;
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - hold_began).count();
+    const u32 held = held_threads.load(std::memory_order_acquire);
+    log_time_bases("play");
+    free_hold.store(false, std::memory_order_seq_cst);
+    for (u32 t = 1; t < THREADS; ++t) free_wake(t);
+    // The pause is not a gap between pictures.
+    if (hitch_counter) hitch_counter += static_cast<u64>(seconds * static_cast<double>(host_clock.counter_hz));
+    hitch_still = 0;
+    std::fprintf(stderr, "[xbox360] play after %.1f s paused at frame %llu\n", seconds, static_cast<unsigned long long>(hold_frame));
+    for (u32 t = 1; t < THREADS; ++t) {
+        if (held >> t & 1) continue;
+        PPC::core &c = threads[t];
+        std::fprintf(stderr, "[xbox360] paused: thread %u was never held (where %u, pc %08llx, suspended %d, asleep %d)\n", t,
+                     free_where[t].load(std::memory_order_relaxed), static_cast<unsigned long long>(c.regs.pc & 0xffffffff),
+                     std::atomic_ref<bool>(c.suspended).load(std::memory_order_relaxed) ? 1 : 0,
+                     free_bells[t].sleeping.load(std::memory_order_relaxed) ? 1 : 0);
+    }
+}
+
+// A thread that sees the hold: noted once, its timer disarmed (its decrementer counts time base ticks, which stand
+// still with the machine); armed again when the hold ends (the worker loop, on this thread's own vCPU).
+void core::hold_here(u32 t) {
+    if (held_threads.load(std::memory_order_relaxed) >> t & 1) return;
+    held_threads.fetch_or(1u << t, std::memory_order_acq_rel);
+    free_where[t].store(12, std::memory_order_relaxed);
+    if (g_cpu_workers.start && timer_at[t]) {
+        host_clock.disarm();
+        timer_at[t] = 0;
+    }
+    dec_armed[t] = ~0ull;
+}
 
 void core::run_cpu(u64 budget) {
     if (smc.reboot_asked.load(std::memory_order_acquire)) reboot();
@@ -2330,9 +2412,17 @@ void core::run_cpu(u64 budget) {
         if (rt_resumed.exchange(false, std::memory_order_acq_rel)) {
             rt_anchor_machine = std::max(machine_cycles, rt_machine_at(rt_suspend_counter));
             rt_anchor_counter = host_clock.counter();
+            std::fprintf(stderr, "[xbox360] play: the clock started again at %llu machine cycles (the machine at %llu: %.2f ms ahead)\n",
+                         static_cast<unsigned long long>(rt_anchor_machine), static_cast<unsigned long long>(machine_cycles),
+                         static_cast<double>(rt_anchor_machine - machine_cycles) / 3.2e6);
         }
         rt_suspended = false;
     }
+    // Held for the frontend's pause: ended by the first frame after its play (one before it runs held), the clock started
+    // again first. A thread woken before that read the time base on the old anchor, the pause's length ahead, and each
+    // thread's is never let go back (tb_seen): its time stood still for as long as the pause had been (a boot animation
+    // paused 16 s then took the GPU for hung, its time not moving).
+    if (free_hold.load(std::memory_order_acquire) && !pause_asked.load(std::memory_order_acquire)) end_hold();
     if (real_time && !stopped_thread() && (free_running.load(std::memory_order_acquire) || free_ready())) {
         run_free(budget);
         rt_suspend_counter = host_clock.counter();

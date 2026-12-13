@@ -844,6 +844,7 @@ struct core final : jsm_system {
     void describe_io() override;
     void get_framevars(framevars &out) override;
     void play() override;
+    void pause() override;
 
     // xbox360_memory.cpp
     u64 read(u64 ea, u32 size);
@@ -896,6 +897,24 @@ struct core final : jsm_system {
     // The frontend ran the machine again since its last frame (play(), from the frontend's thread):
     // the frames' gap before it was a pause.
     std::atomic<bool> rt_resumed{false};
+    // The frontend's pause (pause(), from its thread) holds the whole machine from the frame's end: thread 0
+    // and the device thread stop there anyway; threads 1-5, which free running had let run on, run nothing
+    // either (their timers disarmed), so none reads the time base on through the pause (it is the host clock's
+    // time: read ahead, each thread's held at the most it saw once play put the clock back, the game's time
+    // standing still for as long as the pause had been). Begun at pause() itself where the machine is between
+    // frames (else at the frame's end); a frame run before play() (the frontend may run one more) runs threads 0
+    // and the devices only; the first frame after play() ends it. Not in three-core mode (XBOX360_HOST_CORES=3).
+    std::atomic<bool> pause_asked{false}, free_hold{false};
+    std::mutex hold_lock;
+    std::atomic<u32> held_threads{0};
+    // When it began: the process's clock (pause() comes from the frontend's thread, outside the VM, where the
+    // host counter reads without the VM's offset).
+    std::chrono::steady_clock::time_point hold_began{};
+    u64 hold_frame{};
+    void begin_hold();
+    void end_hold();
+    void hold_here(u32 t);
+    void log_time_bases(const char *when);
     // The clock is anchored by the machine's own thread at its first round: the counter read
     // outside the VM (where the board hands the timer over) runs without the VM's offset.
     bool rt_unanchored{true};
