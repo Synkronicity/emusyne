@@ -564,6 +564,7 @@ set(SOURCE_LIST
         "src/component/audio/ym2612/ym2612.h"
         "src/helpers/int.h"
         "src/helpers/work_pool.cpp"
+        "src/helpers/xbe_patch.cpp"
         "src/helpers/work_pool.h"
         "src/helpers/ram_write_log.cpp"
         "src/helpers/ram_write_log.h"

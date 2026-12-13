@@ -99,6 +99,7 @@ target_sources(
         src/xbox_identity_notice.cpp
         src/xbox_render_inspector.cpp
         src/xbox_saves_page.cpp
+        src/xbox_patches_page.cpp
         src/xbox_saves_page.h
         src/virtual_input.h
         src/build.h

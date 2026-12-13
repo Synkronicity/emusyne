@@ -11563,6 +11563,9 @@ void imgui_emusyne_app::render_main_menu_bar()
         if (gui_core_mode_enabled(jsm::systems::XBOX, settings) &&
             ImGui::MenuItem("Xbox HDD Save Manager...", nullptr, show_xbox_save_manager))
             show_xbox_save_manager = !show_xbox_save_manager;
+        if (gui_core_mode_enabled(jsm::systems::XBOX, settings) &&
+            ImGui::MenuItem("Patches for this game...", nullptr, show_xbox_patches, fsys && fsys->sys && fsys->sys->kind == jsm::systems::XBOX))
+            show_xbox_patches = !show_xbox_patches;
 #endif
         ImGui::Separator();
         if (ImGui::MenuItem("Open Saves Folder")) {
@@ -19068,6 +19071,9 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             render_emu_fullscreen(fsys, io, nearest_sampler, settings, show_ui && !gun, fs_tex, !console.in_menu());
             perf_overlay(show_ui ? ImGui::GetFrameHeight() : 0.0f); // under the menu bar while it shows
             render_settings_window();
+#if EMUSYNE_HAS_CORE(xbox)
+            render_xbox_patches_window(); // over the game, which it acts on (the disc in the drive)
+#endif
             if (show_ui) { SDL_ShowCursor(); render_main_menu_bar(); }
             else if (g_gun_over_picture && get_gun_cursor()) SDL_ShowCursor(); // the light gun's crosshair
             else hide_cursor();
@@ -19301,6 +19307,9 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         render_save_manager();
         render_xbox_saves_window();
         render_xbox_save_manager();
+#if EMUSYNE_HAS_CORE(xbox)
+        render_xbox_patches_window();
+#endif
         render_machine_configuration_window();
         render_xbox_peripherals_window();
         render_settings_window();

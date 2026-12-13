@@ -24,6 +24,7 @@ add_library(emusyne-frontend STATIC
         src/qcow2_host.cpp  # the qcow2 library's files and inflater
         src/qcow2_host.h
         src/xbox_save_files.cpp  # Xbox game saves: export, import and the archive
+        src/xbox_patches.cpp  # Xbox games' IPS/BPS patches, kept per title and default.xbe beside the saves
         src/xbox_save_files.h
         src/xbox_save_console.cpp  # the console a disk's saves are signed on and the titles' keys (the Xbox core's EEPROM and certificate code)
         src/xbox_auto_scale.h

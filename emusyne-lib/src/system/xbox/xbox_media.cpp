@@ -6,6 +6,7 @@
 #include "helpers/machine_nvram.h"
 #include "helpers/ram_write_log.h"
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 
 namespace XBOX {
@@ -176,9 +177,12 @@ void core::setup_media() {
                 std::fprintf(stderr, "Xbox DVD: %s\n", error.c_str());
                 return;
             }
-            board.set_disc_title(read_disc_title([&](u64 at, void *out, u64 bytes) {
+            const partition_reader read = [&](u64 at, void *out, u64 bytes) {
                 return reader.read_bytes(reader.ctx, at, static_cast<u8 *>(out), bytes);
-            }, reader.bytes));
+            };
+            title_info title = read_disc_title(read, reader.bytes);
+            board.prepare_user_patches(read, reader.bytes, title);
+            board.set_disc_title(title);
         } else if (file.reference_only) {
             std::fprintf(stderr, "Xbox DVD: the frontend gave no reader for the disc image\n");
             return;
@@ -188,7 +192,13 @@ void core::setup_media() {
                 return;
             }
             const auto *begin = static_cast<const u8 *>(file.buf.ptr);
-            const title_info title = read_disc_title(begin, file.buf.size);
+            title_info title = read_disc_title(begin, file.buf.size);
+            const u64 size = file.buf.size;
+            board.prepare_user_patches([&](u64 at, void *out, u64 bytes) {
+                if (at > size || bytes > size - at) return false;
+                std::memcpy(out, begin + at, bytes);
+                return true;
+            }, size, title);
             if (!board.ata.mount_disc(std::vector<u8>(begin, begin + file.buf.size), error)) {
                 std::fprintf(stderr, "Xbox DVD: %s\n", error.c_str());
                 return;
@@ -202,7 +212,9 @@ void core::setup_media() {
         auto &board = *static_cast<core *>(system);
         board.ata.unmount_disc();
         board.pios.optical_drive.disc_drive.media_present = false;
-        board.set_disc_title({});
+        title_info none;
+        board.prepare_user_patches([](u64, void *, u64) { return false; }, 0, none);
+        board.set_disc_title(none);
     };
     auto &disk = pios.hard_disk;
     disk.init(HID_DISC_DRIVE, true, true, true, false);

@@ -2288,6 +2288,22 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
         rows.push_back({settings_row::heading, "Light gun"});
         for (const lightgun_button &b : lightgun_buttons) rows.push_back({settings_row::hotkey, b.label, b.key});
         rows.push_back({settings_row::lightgun_border, "White border"});
+    } else if (page == settings_page::xbox_patches) {
+        if (!patch_why.empty()) {
+            rows.push_back({settings_row::note, patch_why});
+        } else {
+            rows.push_back({settings_row::heading, patch_title});
+            if (patch_lines.empty()) rows.push_back({settings_row::note, "No patches for this game yet"});
+            for (const patch_line &line : patch_lines) {
+                rows.push_back({settings_row::patch, line.file, line.file, line.on ? 1 : 0});
+                rows.push_back({settings_row::note, "    " + line.status});
+                rows.push_back({settings_row::patch_wide, "    Makes the game widescreen", line.file, line.widescreen ? 1 : 0});
+                rows.push_back({settings_row::patch_remove, "    Remove", line.file});
+            }
+            rows.push_back({settings_row::heading, ""});
+            rows.push_back({settings_row::patch_add, "Add a patch…"});
+            rows.push_back({settings_row::note, "While a patch is on, the Xbox's network is off"});
+        }
     } else if (page == settings_page::systems) {
         rows.push_back({settings_row::heading, "Every system"});
         rows.push_back({settings_row::systems_all, "All"});
@@ -3049,6 +3065,19 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         app.xbox_saves.message.clear();
         app.xbox_saves.refresh(app);
         break;
+    case settings_row::patch: case settings_row::patch_wide: case settings_row::patch_remove: case settings_row::patch_add: {
+        if ((row.kind == settings_row::patch_remove || row.kind == settings_row::patch_add) && step) return;
+        using change = imgui_emusyne_app::xbox_patch_change_kind;
+        const change kind = row.kind == settings_row::patch ? change::on
+                          : row.kind == settings_row::patch_wide ? change::widescreen
+                          : row.kind == settings_row::patch_remove ? change::remove : change::add;
+        std::string message;
+        const bool ok = app.xbox_patch_change(kind, row.key, !row.index, message);
+        if (!message.empty()) show_toast(message);
+        else if (ok) show_toast(xbox_patches::restart_notice);
+        read_patches(app);
+        break;
+    }
     case settings_row::systems:
         if (step) return;
         current = screen::systems;
@@ -3222,6 +3251,7 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
         const core_family_description *f = get_hardware_catalog().find_core_family({row.key});
         return f && gui_family_chosen(app.settings, *f) ? "On" : "Off";
     }
+    case console_ui::settings_row::patch: case console_ui::settings_row::patch_wide: return row.index ? "On" : "Off";
     case console_ui::settings_row::systems: {
         const size_t on = app.offered_families().size(), all = app.available_families().size();
         return on == all ? "All" : std::to_string(on) + " of " + std::to_string(all);
@@ -3265,6 +3295,7 @@ static bool cycles(const console_ui::settings_row &row, std::vector<jsm_core_opt
     case row_t::inspector_memory: case row_t::system: case row_t::xbox_hardware: case row_t::mic_enabled:
     case row_t::mic_mode: case row_t::mic_indicator: case row_t::mic_input: case row_t::mic_gain:
     case row_t::voice_input: case row_t::voice_output: case row_t::map_type_choice: case row_t::lightgun_border:
+    case row_t::patch: case row_t::patch_wide:
         return true;
     default: return false;
     }
@@ -3568,6 +3599,16 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
                    "each one is.";
         } else if (row.kind == settings_row::window_mode) {
             help = "This interface fullscreen, or in a window.";
+        } else if (row.kind == settings_row::patch) {
+            help = "This patch to the game's default.xbe, on or off. " + std::string(xbox_patches::restart_notice) + " " +
+                   xbox_patches::network_notice;
+        } else if (row.kind == settings_row::patch_wide) {
+            help = "The patch makes the game draw 16:9, so the picture is 16:9 while it is on, whatever the console's "
+                   "video setting. Guessed from the patch's name; change it if the guess is wrong.";
+        } else if (row.kind == settings_row::patch_remove) {
+            help = "Removes Emusyne's copy of this patch; the file you added it from stays where it is.";
+        } else if (row.kind == settings_row::patch_add) {
+            help = std::string("An IPS or BPS file for this game's default.xbe. ") + xbox_patches::release_notice;
         } else if (row.kind == settings_row::systems || row.kind == settings_row::system) {
             help = "The systems this interface and the desktop's menus offer. With only one on, this is that "
                    "system's emulator: it opens on its games.";
@@ -5169,7 +5210,8 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     if (const device_type_description *type = menu_page == 6 ? get_hardware_catalog().find_device_type({mapping_type_id}) : nullptr)
         system = std::string(type->label);
     text_fit(dl, 28 * s, {a.x + 32 * s, a.y + 28 * s}, COL_TEXT,
-             menu_page == 8 ? "Save slots"
+             menu_page == 9 ? "Patches"
+             : menu_page == 8 ? "Save slots"
              : menu_page == 7 ? get_audio_ui_strings().page_title
              : menu_page >= 5 ? "Button mapping" : menu_page == 4 ? "Hotkeys" : menu_page == 3 ? "Controllers"
              : menu_page == 2 ? "Other settings" : game,
@@ -5204,12 +5246,13 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     }
     if (menu_page) {
         if (nav.back) {
-            menu_page = menu_page == 7 ? audio_back : menu_page >= 5 ? 3 : menu_page == 4 ? 2 : menu_page == 3 ? controllers_back : menu_page == 2 ? 1 : 0;
+            menu_page = menu_page == 9 ? 0 : menu_page == 7 ? audio_back : menu_page >= 5 ? 3 : menu_page == 4 ? 2 : menu_page == 3 ? controllers_back : menu_page == 2 ? 1 : 0;
             settings_focus = 0;
             list_scroll = 0;
             return;
         }
-        const settings_page page = menu_page == 7 ? settings_page::audio
+        const settings_page page = menu_page == 9 ? settings_page::xbox_patches
+                                 : menu_page == 7 ? settings_page::audio
                                  : menu_page == 6 ? settings_page::mapping_type
                                  : menu_page == 5 ? settings_page::mapping_all
                                  : menu_page == 4 ? settings_page::hotkeys
@@ -5223,7 +5266,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
             hint("X", "None");
         } else if (page == settings_page::mapping_all || page == settings_page::mapping_type) {
             hint("Y", "Clear");
-        } else if (page != settings_page::controllers) {
+        } else if (page != settings_page::controllers && page != settings_page::xbox_patches) {
             hint("Y", "Quick menu");
         }
         hint("B", "Back");
@@ -5231,7 +5274,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     }
 
     // header: a section's title (empty: a divider), which the focus passes over.
-    enum menu_action { resume, save_state, load_state, view_slots, header, quick_option, present_option, rumble, fullscreen, full_gui, keep_running, game_scale, frame_limit, render_scale, scaling, stats, stats_numbers, stats_graph, hard_disk, audio, controllers, settings, save_report, quit };
+    enum menu_action { resume, save_state, load_state, view_slots, header, quick_option, present_option, rumble, fullscreen, full_gui, keep_running, game_scale, frame_limit, render_scale, scaling, stats, stats_numbers, stats_graph, hard_disk, audio, controllers, settings, save_report, patches, quit };
     const std::string game_id = app.fsys ? app.fsys->game_settings_id() : std::string();
     // The render scale, this game's own (Default: every game's) or every game's: Auto (Performance, Quality), or a
     // fixed multiple of the resolution, here up to 4x (xbox_catalog.cpp's values; 99 Auto (Quality), 109 1.5x and
@@ -5335,6 +5378,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         items.push_back({header, "This game"});
         items.push_back({game_scale, "Resolution"});
         items.push_back({frame_limit, "Frame limit"});
+        items.push_back({patches, "Patches…"});
     }
     if (xbox) {
         items.push_back({header, "All games"});
@@ -5502,6 +5546,12 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     case controllers:
         controllers_back = 0;
         menu_page = 3;
+        settings_focus = 0;
+        list_scroll = 0;
+        break;
+    case patches:
+        read_patches(app);
+        menu_page = 9;
         settings_focus = 0;
         list_scroll = 0;
         break;
@@ -5793,4 +5843,23 @@ void console_ui::render_in_game(imgui_emusyne_app &app) {
         const ImVec2 size = text_size(20 * s, toast.c_str());
         text(dl, 20 * s, {vp->Pos.x + vp->Size.x - size.x - 40 * s, vp->Pos.y + 32 * s}, COL_TEXT, toast.c_str());
     }
+}
+
+void console_ui::read_patches(imgui_emusyne_app &app) {
+    patch_lines.clear();
+    patch_title.clear();
+    patch_why.clear();
+#if EMUSYNE_HAS_CORE(xbox)
+    const imgui_emusyne_app::xbox_patch_view view = app.xbox_patch_view_now();
+    if (!view.ok) {
+        patch_why = view.why;
+        return;
+    }
+    patch_title = view.title_name;
+    for (const xbox_patches::entry &entry : view.entries)
+        patch_lines.push_back({entry.file, imgui_emusyne_app::xbox_patch_status_text(view, entry), entry.on, entry.widescreen});
+#else
+    (void)app;
+    patch_why = "This build has no Xbox.";
+#endif
 }
