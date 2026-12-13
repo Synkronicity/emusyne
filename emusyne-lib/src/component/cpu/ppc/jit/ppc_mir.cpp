@@ -1033,7 +1033,9 @@ u64 host_call_from_mir(core *c, u64 op, u64 cia, i64 *budget) {
     if (fpcr & (3ull << 22)) asm volatile("msr fpcr, %0" ::"r"(fpcr & ~(3ull << 22)));
 #endif
     u64 cycles = 0;
+    native_host_call = true;
     const bool ran = run_host_call(*c, static_cast<u32>(op), cia, cycles);
+    native_host_call = false;
     if (ran) *budget -= static_cast<i64>(cycles);
 #if defined(__aarch64__)
     if (fpcr & (3ull << 22)) asm volatile("msr fpcr, %0" ::"r"(fpcr));

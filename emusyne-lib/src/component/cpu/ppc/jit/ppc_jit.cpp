@@ -182,7 +182,10 @@ bool access_of(op_id id, access &k) {
 // CI's h_hostcall. 1 where it ran (the PC is where it goes on), 0 where the machine has none.
 static u64 host_call_from_native(core *c, u64 op, u64 cia, i64 *budget) {
     u64 cycles;
-    if (!run_host_call(*c, static_cast<u32>(op), cia, cycles)) return 0;
+    native_host_call = true;
+    const bool ran = run_host_call(*c, static_cast<u32>(op), cia, cycles);
+    native_host_call = false;
+    if (!ran) return 0;
     *budget -= static_cast<i64>(cycles);
     return 1;
 }

@@ -140,6 +140,10 @@ void disassemble(u32 op, u64 pc, char *out, size_t out_size);
 // call: the PC is cia again, for the interpreter, which stops there. `cycles`: the call's charge
 // beyond its own instruction (bus::host_call), for the tier to take off its budget.
 bool run_host_call(struct core &c, u32 op, u64 cia, u64 &cycles);
+// Set while native code's host call runs (the JIT's and MIR's): a guest exception cannot be thrown through native code,
+// so a host call that would raise one declines instead (returns false: native code leaves to the interpreter at the
+// call, which runs it again, where the exception is taken).
+inline thread_local bool native_host_call{};
 
 // What made translations stop holding, for whoever caches them (the shared host memory layer, in
 // time): a TLB entry replaced or invalidated (its VSID and its range of segment offsets), a

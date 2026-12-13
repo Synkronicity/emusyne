@@ -3554,6 +3554,15 @@ bool core::poll_call(PPC::core &c, u32 n, u64 &cycles) {
     cycles = 0;
     if (n >= poll_count.load(std::memory_order_acquire)) return false;
     const poll_site &s = poll_sites[n];
+    if (PPC::native_host_call) {
+        // From native code: where the displaced load would raise a storage exception (a page not mapped yet), it is
+        // not run here (the throw cannot pass native code: Mass Effect 2's abort at frame ~5,300); the interpreter
+        // runs the call again and takes the exception.
+        const u32 base = (s.displaced >> 16) & 31;
+        const i64 disp = (s.displaced >> 26) == 58 ? static_cast<i16>(s.displaced & 0xfffc) : static_cast<i16>(s.displaced & 0xffff);
+        if (translate(c.next_address((base ? c.regs.gpr[base] : 0) + static_cast<u64>(disp)), access::read).what == translation::kind::fault)
+            return false;
+    }
     PPC::decode(s.displaced)->exec(c, s.displaced);
     const u32 th = c.regs.pir;
     if (!poll_park || core_mode || !free_running.load(std::memory_order_relaxed) || &cpu() != &c || th >= THREADS || c.regs.pc != s.ea + 4)
