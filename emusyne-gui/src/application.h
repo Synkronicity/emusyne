@@ -234,6 +234,10 @@ struct imgui_emusyne_app {
     };
     update_news update_news_now() const;
     void answer_update_news(const update_news &news, int chosen);
+    // The console interface, a quit asked (the window closed, Cmd-Q, Steam's Exit game): the update as an app notice a
+    // controller answers, each answer quitting; true when it is up and the quit waits for it. Once a launch.
+    bool update_before_quit();
+    bool update_quit_told = false;     // told this launch at a quit (that notice, or the "Quit?" panel)
     enum class microphone_answer { turn_on, plug_in, guide, not_now };
     // Each frame: a lookup when the machine or its disc's title changes, else a compare.
     void update_microphone_notice();

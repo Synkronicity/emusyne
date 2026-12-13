@@ -19897,6 +19897,8 @@ static int vulkan_main(imgui_emusyne_app &app) {
         // same events and dragging windows / nav. This is the mouse analogue of gating the pad while captured.
         if (mouse_captured) io.ConfigFlags |= ImGuiConfigFlags_NoMouse;
         else io.ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
+        // The console interface tells an update before it quits, however the quit was asked (update_notice.cpp).
+        if (quit && app.console.active && app.update_before_quit()) quit = false;
         gp::new_frame(); // snapshot pad 0 button/axis edges for this frame's input read
 
         if (ui.active()) ui.step(io, app.console, quit);

@@ -4,9 +4,10 @@
 // build is told, as important when its notes have an "Urgent:" line. A question that fails is silent: only seven
 // days without an answer are told, and then not again for seven more.
 //
-// The desktop tells at quit in the system's own message box. The console interface tells in its "Quit?" panel,
-// with a controller's buttons; a quit it doesn't see (Steam's Exit game) leaves the news for the next launch's
-// first screen, as an app notice.
+// The desktop tells at quit in the system's own message box. The console interface tells with a controller's
+// buttons: in its "Quit?" panel (B on its first screen), else, for a quit asked another way (the window closed,
+// Cmd-Q, Steam's Exit game), as an app notice before it quits. A quit that never waits for it (Steam's force-quit)
+// leaves the news for the next launch's first screen.
 #include "emusyne_build_config.h"
 #include "application.h"
 #include "update_check.h"
@@ -14,6 +15,7 @@
 #include <chrono>
 #include <string>
 
+#include <SDL3/SDL_events.h>
 #include <SDL3/SDL_messagebox.h>
 #include <SDL3/SDL_misc.h>
 #include <SDL3/SDL_timer.h>
@@ -48,6 +50,7 @@ void imgui_emusyne_app::render_update_ask() {}
 void imgui_emusyne_app::tell_update_at_quit(SDL_Window *) {}
 imgui_emusyne_app::update_news imgui_emusyne_app::update_news_now() const { return {}; }
 void imgui_emusyne_app::answer_update_news(const update_news &, int) {}
+bool imgui_emusyne_app::update_before_quit() { return false; }
 #else
 imgui_emusyne_app::update_news imgui_emusyne_app::update_news_now() const {
     update_news news;
@@ -91,6 +94,20 @@ void imgui_emusyne_app::answer_update_news(const update_news &news, int chosen) 
     if (news.kind == update_news::newer && chosen == 1) settings.set_setting_string("update_skipped", news.latest);
     if (news.kind == update_news::unreachable) store_time(settings, "update_failing_since", unix_now()); // 7 more days
     else settings.set_setting_string("update_told", news.latest);
+}
+
+bool imgui_emusyne_app::update_before_quit() {
+    if (update_quit_told) return false;
+    const update_news news = update_news_now();
+    if (news.kind == update_news::none) return false;
+    update_quit_told = true;
+    show_app_notice(news.title, news.text, news.answers, [this, news](int chosen) {
+        answer_update_news(news, chosen);
+        SDL_Event quit{};
+        quit.type = SDL_EVENT_QUIT;
+        SDL_PushEvent(&quit);
+    });
+    return true;
 }
 
 void imgui_emusyne_app::poll_update_check() {

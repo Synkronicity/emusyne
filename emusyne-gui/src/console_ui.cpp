@@ -4928,6 +4928,7 @@ void console_ui::render_quit_question(imgui_emusyne_app &app, const nav_input &n
     // release that isn't urgent). Each answer quits but B's.
     const imgui_emusyne_app::update_news news = app.update_news_now();
     const bool told = news.kind != imgui_emusyne_app::update_news::none;
+    if (told) app.update_quit_told = true; // the quit this panel asks tells it here, not again
     const bool skippable = news.kind == imgui_emusyne_app::update_news::newer;
     const float w = std::min(told ? 720 * s : 520 * s, vp->Size.x - 32 * s);
     const float wrap = w - 64 * s;
