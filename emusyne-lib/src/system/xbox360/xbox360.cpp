@@ -1095,7 +1095,11 @@ bool core::free_turn(PPC::core &c) {
     }
     if (ci_enabled) ci.run(c, FREE_CHUNK);
     else c.run(FREE_CHUNK);
-    perf_run_ticks[t].fetch_add(host_clock.counter() - run_from, std::memory_order_relaxed);
+    {
+        // Its sleeps inside the run (parks) are not running time: credited as cycles instead.
+        const u64 ran = host_clock.counter() - run_from, asleep = std::min(std::exchange(slept_in_run[t], 0), ran);
+        perf_run_ticks[t].fetch_add(ran - asleep, std::memory_order_relaxed);
+    }
     perf_cycles[t].store(c.cycles, std::memory_order_relaxed);
     free_seq[t].fetch_add(1, std::memory_order_release);
     // A stop is the machine thread's to report: at once, not at its next event.
@@ -3034,25 +3038,34 @@ void core::note_event() {
     for (u32 m = parked.load(std::memory_order_seq_cst); m; m &= m - 1) free_wake(static_cast<u32>(std::countr_zero(m)));
 }
 
-void core::park(u32 t) {
+u64 core::slept(u32 t, u64 ticks) {
+    slept_in_run[t] += ticks;
+    return PPC::jit::cycle_tally ? static_cast<u64>(static_cast<unsigned __int128>(ticks) * 3'200'000'000ull / host_clock.counter_hz) : 0;
+}
+
+u64 core::park(u32 t) {
     // An event since this thread last looked: it looks again first (the wait's checks follow).
     const u64 seen = park_events.load(std::memory_order_seq_cst);
     if (seen != park_seen[t]) {
         park_seen[t] = seen;
         ++park_quick[t];
-        return;
+        return 0;
     }
     const u64 from = host_clock.counter();
+    if (PPC::jit::cycle_tally) smt_mark(t, false, from);
     parked.fetch_or(1u << t, std::memory_order_seq_cst);
     if (park_events.load(std::memory_order_seq_cst) == seen) free_wait(t, from + park_most);
     parked.fetch_and(~(1u << t), std::memory_order_seq_cst);
+    const u64 to = host_clock.counter();
+    if (PPC::jit::cycle_tally) smt_mark(t, true, to);
     park_seen[t] = park_events.load(std::memory_order_seq_cst);
     ++park_sleeps[t];
-    park_ticks[t] += host_clock.counter() - from;
+    park_ticks[t] += to - from;
     if (park_seen[t] == seen) ++park_timeouts[t];
     // The sleep may have taken a ring meant for an interrupt, or ended for the thread's decrementer or a
     // compile queued for it: the chain leaves at its next block entry, and the thread's turn looks.
     ci.leave_soon();
+    return slept(t, to - from);
 }
 
 void core::scan_code_page(u32 page) {
@@ -3075,14 +3088,16 @@ void core::scan_code_page(u32 page) {
 bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
     const auto call = static_cast<native_call>(n);
     if (call == native_call::gpu_wait_park) {
-        if (park_most && free_running.load(std::memory_order_relaxed) && &cpu() == &c && c.regs.pir < THREADS) park(c.regs.pir);
+        // Its time asleep credited at the wall clock's rate, as a turn's idle park is (the host call's
+        // cycles come off the chain's budget, which the run loop counts as run).
+        cycles = park_most && free_running.load(std::memory_order_relaxed) && &cpu() == &c && c.regs.pir < THREADS ? park(c.regs.pir) : 0;
         PPC::decode(GPU_WAIT_PARK_DISPLACED)->exec(c, GPU_WAIT_PARK_DISPLACED);
-        cycles = 0;
         return true;
     }
     if (call == native_call::delay_yield) {
         // KeDelayExecutionThread(mode, alertable, interval at r5): a zero interval (Sleep(0)) this thread
         // made within a millisecond of its last waits first, an interrupt (its bell) ending the wait.
+        u64 yield_credit = 0;
         if (yield_ticks && free_running.load(std::memory_order_relaxed) && &cpu() == &c && c.regs.pir < THREADS) {
             const translation t = translate(c.regs.gpr[5], access::read);
             if (t.what == translation::kind::ram && !(t.physical & 7) && t.physical + 8 <= RAM_SIZE) {
@@ -3095,14 +3110,16 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
                     if (looping) {
                         free_wait(th, now + yield_ticks);
                         ++yield_sleeps[th];
-                        yield_sleep_ticks[th] += host_clock.counter() - now;
+                        const u64 took = host_clock.counter() - now;
+                        yield_sleep_ticks[th] += took;
+                        yield_credit = slept(th, took);
                     }
                     yield_last[th] = host_clock.counter();
                 }
             }
         }
         PPC::decode(HOST_CALL_DISPLACED)->exec(c, HOST_CALL_DISPLACED);
-        cycles = 0;
+        cycles = yield_credit;
         return true;
     }
     if (call != native_call::sha_update && call != native_call::sha_transform) return false;

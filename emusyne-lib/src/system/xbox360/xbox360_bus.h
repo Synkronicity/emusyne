@@ -270,12 +270,17 @@ struct core final : jsm_system {
     std::atomic<u64> park_events{0};
     std::atomic<u32> parked{0};
     std::array<u64, THREADS> park_seen{}, park_sleeps{}, park_quick{}, park_timeouts{}, park_ticks{};
+    // Host ticks a thread slept inside its current run (parks, yield sleeps): not counted as running
+    // (perf_run_ticks), and credited as cycles at the wall clock's rate, as a turn's idle park is.
+    std::array<u64, THREADS> slept_in_run{};
     std::atomic<u32> park_sites{0};
     // Any event a parked thread may be waiting on: an interrupt raised, an end of interrupt, a GPU
     // write the CPU can see. Rings every parked thread. From any thread.
     void note_event();
-    // Thread t's park (gpu_wait_park).
-    void park(u32 t);
+    // Thread t's park (gpu_wait_park): the cycles its sleep is credited (3.2 GHz of the wall clock's).
+    u64 park(u32 t);
+    // A sleep inside a run, `ticks` long: kept out of the run's busy time; its cycles at 3.2 GHz.
+    u64 slept(u32 t, u64 ticks);
     // The CI's first block from a physical page (PPC::CI::machine::code_page_first): the waits found by
     // pattern there get their parks.
     void scan_code_page(u32 page);
