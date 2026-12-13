@@ -3514,9 +3514,7 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
             help = "The share of this computer's memory the Render Inspector may keep an Xbox game's frames in, for its "
                    "window and its capture hotkeys. More keeps more frames of a heavy game.";
         } else if (row.kind == settings_row::vrr_display) {
-            help = "On for a G-SYNC, FreeSync or ProMotion display with its variable refresh rate on: each Xbox frame "
-                   "is shown as soon as it is drawn, and the display follows the game. Off for a display with a fixed "
-                   "refresh rate, which the Xbox's frames are timed to.";
+            help = imgui_emusyne_app::vrr_display_help;
         } else if (row.kind == settings_row::notify_updates) {
             help = "Once a day, ask GitHub whether a newer version of Emusyne is out, and tell you when you quit.";
         } else if (row.kind == settings_row::perf_log) {

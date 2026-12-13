@@ -8645,6 +8645,10 @@ void imgui_emusyne_app::render_settings_page_general()
         }
     }
 #endif
+#if defined(_WIN32) || defined(__APPLE__)
+    if (ImGui::Checkbox("Variable refresh rate display", &vrr_display)) settings.set_setting_bool("vrr_display", vrr_display);
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s", vrr_display_help);
+#endif
 
     ImGui::Spacing();
     ImGui::SeparatorText("Display");

@@ -872,6 +872,10 @@ struct imgui_emusyne_app {
     // The display follows the machine's frames (G-SYNC, FreeSync, ProMotion): each Xbox frame presents as it is
     // composed, with no refresh to pace to (Settings, "Variable refresh rate display").
     bool vrr_display = false;
+    static constexpr const char *vrr_display_help =
+        "On for a G-SYNC, FreeSync or ProMotion display with its variable refresh rate on: each Xbox frame is shown "
+        "as soon as it is drawn, and the display follows the game. Off for a display with a fixed refresh rate, "
+        "which the Xbox's frames are timed to.";
     console_ui console; // the controller interface: alone, or under the full GUI
     voice_audio voice; // voice devices' host microphones and earpieces (the Audio settings' Microphone)
     bool push_to_talk_held{}; // this frame's Push to talk hotkey, for every microphone
