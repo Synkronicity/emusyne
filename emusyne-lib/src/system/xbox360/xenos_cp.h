@@ -238,7 +238,14 @@ private:
     u64 polls_assumed{};
     // INTERRUPT packets raised once the renderer has done the work before them (renderer.finished):
     // each with that job's number. raise_late raises those whose job has finished, in order.
-    std::deque<std::pair<u64, u32>> late_interrupts;
+    // Each: the renderer's job it waits for, its CPU mask, and the GPU clock by which it is raised
+    // whether that job is done or not (~0: none; XBOX360_INTERRUPT_HOLD_US's cap).
+    struct late_interrupt {
+        u64 job{};
+        u32 mask{};
+        u64 deadline{~0ull};
+    };
+    std::deque<late_interrupt> late_interrupts;
     bool raise_late(char *why, size_t why_size);
     bool flush_batch();
     // A vertex shader's memory exports run on the GPU (render_command::kind::memory_export): where the

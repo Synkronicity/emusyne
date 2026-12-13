@@ -605,9 +605,11 @@ bool holding = false;
 } // namespace
 
 bool core::raise_late(char *why, size_t why_size) {
-    while (!late_interrupts.empty() && (!renderer.finished || renderer.finished(renderer.context, late_interrupts.front().first))) {
+    while (!late_interrupts.empty() &&
+           (!renderer.finished || renderer.finished(renderer.context, late_interrupts.front().job) ||
+            (late_interrupts.front().deadline != ~0ull && port.gpu_clocks && port.gpu_clocks(port.context) >= late_interrupts.front().deadline))) {
         interrupt_raised = std::chrono::steady_clock::now();
-        const u32 mask = late_interrupts.front().second;
+        const u32 mask = late_interrupts.front().mask;
         late_interrupts.pop_front();
         cpu_int_status.fetch_or(mask, std::memory_order_acq_rel);
         if (!port.interrupt || !port.interrupt(port.context, mask, why, why_size)) return false;
@@ -1198,6 +1200,19 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             // (its callback sees what came before it done either way). Waiting for the renderer here
             // held the ring ~20 ms at a time, 13 times a second at BioShock Infinite's menu.
             // XBOX360_INTERRUPT_SETTLE=1: waited for, as before.
+            // XBOX360_INTERRUPT_HOLD_US=n (16000 by default; 0 raises it at once): in real time an
+            // INTERRUPT waits for the renderer to finish the work before it, as the chip's comes once
+            // its GPU reaches it, but n microseconds of machine time at most (a renderer compiling
+            // pipelines must not hold a game's watchdog off). Deus Ex frees last frame's GPU buffers
+            // once its swap callback (an INTERRUPT's) and its render job's start have both come; with
+            // the INTERRUPT at once the frees met the job's allocations (a corrupted list, bug check
+            // 1Eh at its load, now and then).
+            static const u64 hold_us = test_env("XBOX360_INTERRUPT_HOLD_US") ? std::strtoull(test_env("XBOX360_INTERRUPT_HOLD_US"), nullptr, 0) : 16000;
+            if (prompt_interrupts() && hold_us && port.gpu_clocks && renderer.finished) {
+                if (jobs_unsettled && !flush_batch()) return false;
+                late_interrupts.push_back({pending_job, mask, port.gpu_clocks(port.context) + hold_us * 500});
+                return raise_late(why, why_size) && skip_rest();
+            }
             if (prompt_interrupts() && late_interrupts.empty()) {
                 interrupt_raised = std::chrono::steady_clock::now();
                 cpu_int_status.fetch_or(mask, std::memory_order_acq_rel);
@@ -1206,7 +1221,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             static const bool settle_first = test_env("XBOX360_INTERRUPT_SETTLE") != nullptr;
             if (!settle_first && jobs_unsettled && async_resolves.load(std::memory_order_relaxed) && renderer.finished) {
                 if (!flush_batch()) return false;
-                late_interrupts.emplace_back(pending_job, mask);
+                late_interrupts.push_back({pending_job, mask});
                 return raise_late(why, why_size) && skip_rest();
             }
             if (!settle_pending("an interrupt", why, why_size) || !raise_late(why, why_size)) return false;
