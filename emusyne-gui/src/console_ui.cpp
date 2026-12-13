@@ -2274,6 +2274,9 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
         add_options(true);
         rows.push_back({settings_row::heading, "Interface"});
         rows.push_back({settings_row::window_mode, "Window"});
+#if defined(_WIN32) || defined(__APPLE__)
+        rows.push_back({settings_row::vrr_display, "Variable refresh rate display"});
+#endif
         rows.push_back({settings_row::full_gui, "Full GUI"});
 #if !defined(__ANDROID__)
         rows.push_back({settings_row::notify_updates, "Notify me of updates to Emusyne"});
@@ -2963,6 +2966,10 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
     case settings_row::perf_log:
         app.settings.set_setting_int("perf_log", app.settings.get_setting_int("perf_log", 1) ? 0 : 1);
         break;
+    case settings_row::vrr_display:
+        app.vrr_display = !app.vrr_display;
+        app.settings.set_setting_bool("vrr_display", app.vrr_display);
+        break;
     case settings_row::notify_updates:
         app.settings.set_setting_bool("notify_updates", !app.settings.get_setting_bool("notify_updates", true));
         app.settings.set_setting_bool("notify_updates_asked", true);
@@ -3185,6 +3192,7 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
     case console_ui::settings_row::window_mode: return app.console.windowed ? "In a window" : "Fullscreen";
     case console_ui::settings_row::full_gui: return app.console.active ? "Off" : "On";
     case console_ui::settings_row::perf_log: return app.settings.get_setting_int("perf_log", 1) ? "On" : "Off";
+    case console_ui::settings_row::vrr_display: return app.vrr_display ? "On" : "Off";
     case console_ui::settings_row::notify_updates: return app.settings.get_setting_bool("notify_updates", true) ? "On" : "Off";
     case console_ui::settings_row::inspector_memory: {
         static const char *const shares[3] = {"A quarter", "Half", "Three quarters"};
@@ -3505,6 +3513,10 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
         } else if (row.kind == settings_row::inspector_memory) {
             help = "The share of this computer's memory the Render Inspector may keep an Xbox game's frames in, for its "
                    "window and its capture hotkeys. More keeps more frames of a heavy game.";
+        } else if (row.kind == settings_row::vrr_display) {
+            help = "On for a G-SYNC, FreeSync or ProMotion display with its variable refresh rate on: each Xbox frame "
+                   "is shown as soon as it is drawn, and the display follows the game. Off for a display with a fixed "
+                   "refresh rate, which the Xbox's frames are timed to.";
         } else if (row.kind == settings_row::notify_updates) {
             help = "Once a day, ask GitHub whether a newer version of Emusyne is out, and tell you when you quit.";
         } else if (row.kind == settings_row::perf_log) {

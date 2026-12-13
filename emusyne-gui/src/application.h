@@ -869,6 +869,9 @@ struct imgui_emusyne_app {
     bool show_save_manager = false;
     bool show_window_manager = false;
     bool fullscreen_mode = false;
+    // The display follows the machine's frames (G-SYNC, FreeSync, ProMotion): each Xbox frame presents as it is
+    // composed, with no refresh to pace to (Settings, "Variable refresh rate display").
+    bool vrr_display = false;
     console_ui console; // the controller interface: alone, or under the full GUI
     voice_audio voice; // voice devices' host microphones and earpieces (the Audio settings' Microphone)
     bool push_to_talk_held{}; // this frame's Push to talk hotkey, for every microphone

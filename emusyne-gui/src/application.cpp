@@ -2633,10 +2633,9 @@ bool imgui_emusyne_app::paces_xbox_display() const
 bool imgui_emusyne_app::follows_xbox_frames() const
 {
 #ifdef __APPLE__
-    return false; // paced to the display link instead (the main loop's paced_refresh)
-#else
-    return paces_xbox_display() && !benchmark_mode;
+    if (!vrr_display) return false; // paced to the display link instead (the main loop's paced_refresh)
 #endif
+    return paces_xbox_display() && !benchmark_mode;
 }
 
 void imgui_emusyne_app::wait_xbox_display(std::chrono::steady_clock::time_point since,
@@ -15800,6 +15799,7 @@ void imgui_emusyne_app::do_setup_onstart()
     // would break per-worker state like the SH4 JIT's async_ctxs). -1 auto / 0 off / N explicit.
     g_work_pool.configure(settings.get_setting_int("async_workers", -1));
     fullscreen_mode = settings.get_fullscreen();
+    vrr_display = settings.get_setting_bool("vrr_display", false);
     show_save_manager = settings.get_show_save_manager();
     show_media = settings.get_show_media();
 
@@ -19760,9 +19760,10 @@ static int vulkan_main(imgui_emusyne_app &app) {
         }
         // Xbox display: draw the newest machine frame composed by the frame's latest start, and
         // present just before the refresh. A machine frame composed later waits one refresh.
-        if (have_image && app.paces_xbox_display()) poll_window_vsync(); // Windows: the compositor's refresh
-        paced_refresh = have_image && app.paces_xbox_display()
-                            ? refresh_after(frame_work_ns + 500'000 + present_lead_ns) : 0;
+        // A variable refresh rate display has no refresh to pace to: it follows the presents (follows_xbox_frames).
+        const bool paces_to_refresh = have_image && app.paces_xbox_display() && !app.vrr_display;
+        if (paces_to_refresh) poll_window_vsync(); // Windows: the compositor's refresh
+        paced_refresh = paces_to_refresh ? refresh_after(frame_work_ns + 500'000 + present_lead_ns) : 0;
         if (paced_refresh) {
             const u64 start_lead_ns = frame_work_ns + gpu_margin_ns + present_lead_ns;
             jsm::waiting w("the Xbox's next display frame (paced)");
