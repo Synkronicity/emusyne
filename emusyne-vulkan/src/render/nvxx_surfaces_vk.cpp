@@ -1863,6 +1863,14 @@ void NVxx_renderer::forget_images() {
     surface_extents.clear();
     display_candidate = display_surface = nullptr;
     display_view = VK_NULL_HANDLE;
+    // Nor what the frames before learned of the draws that read their target away from the pixel (target_blend_for):
+    // a replay draws them as a first frame would.
+    target_kinds.clear();
+    far_kinds.clear();
+    if (far_reads.map) {
+        std::memset(far_reads.map, 0, far_reads.capacity);
+        vmaFlushAllocation(allocator, static_cast<VmaAllocation>(far_reads.allocation), 0, VK_WHOLE_SIZE);
+    }
 }
 
 void NVxx_renderer::take_textures(NVxx::render_batch &batch) {
