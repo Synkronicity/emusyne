@@ -6859,7 +6859,14 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
             ImVec2(native.x * zoom + style.WindowPadding.x * 2.0f, native.y * zoom + deco_h),
             ImGuiCond_Appearing);
     }
-    if (work.x > 0.0f && work.y > 0.0f) ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, 0.0f), work);
+    // Held within the main window's work area; a 1:1 window not below its picture's size (the main window
+    // grows to hold it on its first frame, so it opens at 1:1 rather than shrunk for a frame and grown after).
+    if (work.x > 0.0f && work.y > 0.0f) {
+        ImVec2 most = work;
+        if (core_key && settings.get_core_option(core_key, "lock_1to1", 0) && native.x > 0.0f && native.y > 0.0f)
+            most = ImVec2(std::max(work.x, native.x + style.WindowPadding.x * 2.0f), std::max(work.y, native.y + deco_h));
+        ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, 0.0f), most);
+    }
 
     if (ImGui::Begin(window_title, nullptr,
                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
@@ -6899,12 +6906,14 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
         if (core_key && settings.get_core_option(core_key, "lock_1to1", 0) &&
             native.x > 0.0f && native.y > 0.0f) {
             static float last_native_w = 0.0f, last_native_h = 0.0f;
-            static ImVec2 fitted_for{};
+            static ImVec2 fitted_for{}, last_whole{};
             const ImVec2 whole(native.x + style.WindowPadding.x * 2.0f, native.y + deco_h);
             const ImGuiViewport *main_vp = ImGui::GetMainViewport();
             const ImVec2 lo = main_vp->WorkPos, hi(main_vp->WorkPos.x + main_vp->WorkSize.x, main_vp->WorkPos.y + main_vp->WorkSize.y);
-            if (fitted_for.x != native.x || fitted_for.y != native.y) {
-                fitted_for = native;
+            // Keyed on the whole window, not the picture alone: the rows round the picture change too (the
+            // performance lines come half a second after the window opens), and the picture stays 1:1.
+            if (fitted_for.x != whole.x || fitted_for.y != whole.y) {
+                fitted_for = whole;
                 const float dx = win_pos.x + whole.x - hi.x, dy = win_pos.y + whole.y - hi.y;
                 if (dx > 0.0f || dy > 0.0f) {
                     grow_main_window_by(dx > 0.0f ? static_cast<int>(std::ceil(dx)) + 2 : 0, dy > 0.0f ? static_cast<int>(std::ceil(dy)) + 2 : 0);
@@ -6919,12 +6928,19 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
                 g_main_window_grown = false;
             }
             if ((native.x != last_native_w || native.y != last_native_h) && !window_appearing) {
-                ImGui::SetWindowSize(ImVec2(native.x + style.WindowPadding.x * 2.0f, native.y + deco_h));
+                ImGui::SetWindowSize(whole);
                 settings.set_play_window_zoom(fsys->sys->kind, 1.0f);
                 reset_zoom_clicked = true;
+            } else if ((whole.x != last_whole.x || whole.y != last_whole.y) && !window_appearing && last_whole.x > 0.0f) {
+                // The same picture, rows round it added or gone: the window follows, the picture kept at 1:1.
+                ImGui::SetWindowSize(whole);
             }
+            if (std::getenv("EMUSYNE_LOG_PLAY_WINDOW") && (whole.x != last_whole.x || whole.y != last_whole.y))
+                std::fprintf(stderr, "[play window] 1:1: picture %.0fx%.0f, window %.0fx%.0f (was %.0fx%.0f), at %.0f,%.0f\n",
+                             native.x, native.y, whole.x, whole.y, win_size.x, win_size.y, win_pos.x, win_pos.y);
             last_native_w = native.x;
             last_native_h = native.y;
+            last_whole = whole;
         }
 
         // Layout controls — shown whenever a second display exists
@@ -6997,6 +7013,14 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
                                ImVec2(native.x * picture_scale, native.y * picture_scale), g_uv0, g_uv1);
             g_play_pixels_per_frame_pixel = picture_scale * io.DisplayFramebufferScale.y;
             g_play_frame_height = native.y;
+            if (std::getenv("EMUSYNE_LOG_PLAY_WINDOW")) {
+                static float logged_scale = -1.0f;
+                if (std::fabs(picture_scale - logged_scale) > 1e-4f) {
+                    std::fprintf(stderr, "[play window] picture %.0fx%.0f shown at %.4f (window %.0fx%.0f)\n", native.x, native.y,
+                                 picture_scale, win_size.x, win_size.y);
+                    logged_scale = picture_scale;
+                }
+            }
             end_perceptual_color(perceptual_color);
             if (fsys->output.nearest_neighbor) pop_sampler();
             ImGui::PopStyleVar();
@@ -12253,6 +12277,15 @@ void imgui_emusyne_app::render_main_menu_bar()
                             fullscreen_mode, fsys != nullptr)) {
             fullscreen_mode = !fullscreen_mode;
             settings.set_fullscreen(fullscreen_mode);
+        }
+        {
+            // The picture in an OS window of its own (picture_window): what a recorder's window capture picks.
+            const bool picture_window = settings.get_setting_bool("picture_window", false);
+            if (ImGui::MenuItem("Picture in its own window", nullptr, picture_window))
+                settings.set_setting_bool("picture_window", !picture_window);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("The game's picture in a window of its own, nothing else in it: a recorder (OBS's window\n"
+                                  "capture) can pick it. The Xbox's, the Xbox 360's and the Dreamcast's pictures.");
         }
         ImGui::Separator();
         {
@@ -20125,6 +20158,35 @@ struct window_shot {
     u32 width{}, height{};
     bool bgr{};
 };
+// `image` (TRANSFER_SRC_OPTIMAL already) to memory the host reads.
+static bool record_image_shot(vk_context &vk, VkCommandBuffer cb, VkImage image, VkFormat format, VkExtent2D extent, window_shot &shot) {
+    const bool bgr = format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
+    if (!bgr && format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_R8G8B8A8_SRGB) {
+        std::fprintf(stderr, "[ui-script] a window's images cannot be copied (format %d)\n", int(format));
+        return false;
+    }
+    shot.width = extent.width;
+    shot.height = extent.height;
+    shot.bgr = bgr;
+    VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    bci.size = VkDeviceSize(shot.width) * shot.height * 4;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_AUTO;
+    aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VmaAllocationInfo info{};
+    if (vmaCreateBuffer(vk.allocator, &bci, &aci, &shot.buffer, &shot.memory, &info) != VK_SUCCESS) return false;
+    shot.pixels = info.pMappedData;
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    copy.imageExtent = { shot.width, shot.height, 1 };
+    vkCmdCopyImageToBuffer(cb, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, shot.buffer, 1, &copy);
+    VkMemoryBarrier host = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr, 0, nullptr);
+    return true;
+}
 static bool record_window_shot(vk_context &vk, VkCommandBuffer cb, VkImage image, window_shot &shot) {
     const VkFormat format = vk.swapchain_format;
     const bool bgr = format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
@@ -20175,6 +20237,278 @@ static void write_window_shot(vk_context &vk, window_shot &shot, const std::stri
     vmaDestroyBuffer(vk.allocator, shot.buffer, shot.memory);
     shot = {};
 }
+
+// The picture in its own window (View: Picture in its own window): an OS window of its own, so a recorder
+// (OBS's window capture) can pick it, holding the machine's newest frame and nothing else. Its swapchain is its
+// own; each window frame the host display's image (the one the play window samples) is blitted into it, fitted
+// with black bars, after the main window's frame on the same queue. A frame whose image is not free is skipped:
+// the main window's pacing is never held. A 1:1-locked machine's picture window is sized to the picture's own
+// size (in points, as the play window's 1:1). Only a host renderer's display (the Xbox's, the Xbox 360's, the
+// Dreamcast's); its title stays the game's name (a recorder finds its window by title).
+struct picture_window {
+    static constexpr u32 FRAMES = 2;
+    SDL_Window *window{};
+    SDL_WindowID id{};
+    VkSurfaceKHR surface{};
+    VkSwapchainKHR swapchain{};
+    VkFormat format{VK_FORMAT_UNDEFINED};
+    VkExtent2D extent{};
+    bool readable{}, stale{}, hidden{};
+    std::vector<VkImage> images;
+    std::vector<VkSemaphore> done;  // per image
+    VkCommandPool pool{};
+    VkCommandBuffer cmds[FRAMES]{};
+    VkSemaphore acquired[FRAMES]{};
+    VkFence fences[FRAMES]{};
+    u32 frame{};
+    std::string title;
+    ImVec2 sized_for{};
+
+    bool make_swapchain(vk_context &vk) {
+        i32 w = 0, h = 0;
+        SDL_GetWindowSizeInPixels(window, &w, &h);
+        if (w <= 0 || h <= 0) return false;
+        vkWaitForFences(vk.device, FRAMES, fences, VK_TRUE, UINT64_MAX);
+        VkSurfaceCapabilitiesKHR caps{};
+        vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk.phys, surface, &caps);
+        u32 count = 0;
+        vkGetPhysicalDeviceSurfaceFormatsKHR(vk.phys, surface, &count, nullptr);
+        if (!count) return false;
+        std::vector<VkSurfaceFormatKHR> formats(count);
+        vkGetPhysicalDeviceSurfaceFormatsKHR(vk.phys, surface, &count, formats.data());
+        VkSurfaceFormatKHR chosen = formats[0];
+        for (const auto &f : formats)
+            if (f.format == vk.swapchain_format && f.colorSpace == vk.swapchain_colorspace) { chosen = f; break; }
+        format = chosen.format;
+        extent = caps.currentExtent;
+        if (extent.width == 0xFFFFFFFFu) extent = {u32(w), u32(h)};
+        if (!extent.width || !extent.height) return false;
+        readable = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+        u32 want = std::max(caps.minImageCount, 3u);
+        if (caps.maxImageCount && want > caps.maxImageCount) want = caps.maxImageCount;
+        VkSwapchainCreateInfoKHR sci = {VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+        sci.surface = surface;
+        sci.minImageCount = want;
+        sci.imageFormat = chosen.format;
+        sci.imageColorSpace = chosen.colorSpace;
+        sci.imageExtent = extent;
+        sci.imageArrayLayers = 1;
+        sci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | (readable ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
+        sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        sci.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+                                                                                              : caps.currentTransform;
+        sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+        sci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        sci.clipped = VK_TRUE;
+        sci.oldSwapchain = swapchain;
+        VkSwapchainKHR made{};
+        if (vkCreateSwapchainKHR(vk.device, &sci, nullptr, &made) != VK_SUCCESS) {
+            std::fprintf(stderr, "[picture window] its swapchain could not be made (%ux%u)\n", extent.width, extent.height);
+            return false;
+        }
+        vkQueueWaitIdle(vk.queue);  // the old images' presents and semaphores done with
+        for (VkSemaphore semaphore : done) vkDestroySemaphore(vk.device, semaphore, nullptr);
+        done.clear();
+        if (swapchain) vkDestroySwapchainKHR(vk.device, swapchain, nullptr);
+        swapchain = made;
+        vkGetSwapchainImagesKHR(vk.device, swapchain, &count, nullptr);
+        images.resize(count);
+        vkGetSwapchainImagesKHR(vk.device, swapchain, &count, images.data());
+        done.resize(count);
+        VkSemaphoreCreateInfo sem = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        for (VkSemaphore &semaphore : done) vkCreateSemaphore(vk.device, &sem, nullptr, &semaphore);
+        stale = false;
+        return true;
+    }
+
+    bool open(vk_context &vk, const std::string &name, int w, int h, bool scripted) {
+        title = name;
+        hidden = scripted;
+        SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_VULKAN;
+        if (scripted) flags |= SDL_WINDOW_HIDDEN | SDL_WINDOW_NOT_FOCUSABLE;  // a test never shows a window
+        window = SDL_CreateWindow(title.c_str(), std::max(64, w), std::max(64, h), flags);
+        if (!window) {
+            std::fprintf(stderr, "[picture window] SDL_CreateWindow: %s\n", SDL_GetError());
+            return false;
+        }
+        id = SDL_GetWindowID(window);
+        if (!SDL_Vulkan_CreateSurface(window, vk.instance, nullptr, &surface)) {
+            std::fprintf(stderr, "[picture window] its surface: %s\n", SDL_GetError());
+            close(vk);
+            return false;
+        }
+        VkBool32 can_present = VK_FALSE;
+        vkGetPhysicalDeviceSurfaceSupportKHR(vk.phys, vk.queue_family, surface, &can_present);
+        if (!can_present) {
+            std::fprintf(stderr, "[picture window] the device's queue cannot present to it\n");
+            close(vk);
+            return false;
+        }
+        VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        pci.queueFamilyIndex = vk.queue_family;
+        vkCreateCommandPool(vk.device, &pci, nullptr, &pool);
+        VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = FRAMES;
+        vkAllocateCommandBuffers(vk.device, &ai, cmds);
+        VkSemaphoreCreateInfo sem = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        for (u32 i = 0; i < FRAMES; ++i) {
+            vkCreateSemaphore(vk.device, &sem, nullptr, &acquired[i]);
+            vkCreateFence(vk.device, &fci, nullptr, &fences[i]);
+        }
+        if (!make_swapchain(vk)) {
+            close(vk);
+            return false;
+        }
+        if (!scripted) {
+            // Shown without taking the focus: the keys stay where they were (the game reads the keyboard either way).
+            const char *was = SDL_GetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN);
+            const std::string before = was ? was : "";
+            SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
+            SDL_ShowWindow(window);
+            SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, was ? before.c_str() : nullptr);
+        }
+        std::fprintf(stderr, "[picture window] open: \"%s\", %ux%u pixels\n", title.c_str(), extent.width, extent.height);
+        return true;
+    }
+
+    void close(vk_context &vk) {
+        if (!window) return;
+        vkQueueWaitIdle(vk.queue);
+        for (u32 i = 0; i < FRAMES; ++i) {
+            if (acquired[i]) vkDestroySemaphore(vk.device, acquired[i], nullptr);
+            if (fences[i]) vkDestroyFence(vk.device, fences[i], nullptr);
+            acquired[i] = VK_NULL_HANDLE;
+            fences[i] = VK_NULL_HANDLE;
+        }
+        for (VkSemaphore semaphore : done) vkDestroySemaphore(vk.device, semaphore, nullptr);
+        done.clear();
+        images.clear();
+        if (pool) vkDestroyCommandPool(vk.device, pool, nullptr);  // its command buffers with it
+        pool = VK_NULL_HANDLE;
+        if (swapchain) vkDestroySwapchainKHR(vk.device, swapchain, nullptr);
+        swapchain = VK_NULL_HANDLE;
+        if (surface) vkDestroySurfaceKHR(vk.instance, surface, nullptr);
+        surface = VK_NULL_HANDLE;
+        SDL_DestroyWindow(window);
+        window = nullptr;
+        id = 0;
+        sized_for = {};
+        std::fprintf(stderr, "[picture window] closed\n");
+    }
+
+    // Its own window's events; true when it asked to close (the setting goes off).
+    bool handle_event(const SDL_Event &event) {
+        if (!window) return false;
+        if (event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST && event.window.windowID == id) {
+            if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return true;
+            if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || event.type == SDL_EVENT_WINDOW_RESIZED) stale = true;
+        }
+        return false;
+    }
+
+    // The window at the picture's own size (a 1:1-locked machine), once for each picture size.
+    void follow_size(ImVec2 native, bool locked_1to1) {
+        if (!window || native.x <= 0.0f || native.y <= 0.0f) return;
+        if (locked_1to1 && (native.x != sized_for.x || native.y != sized_for.y)) {
+            SDL_SetWindowSize(window, int(native.x), int(native.y));
+            stale = true;
+        }
+        sized_for = native;
+    }
+
+    // The frame: `source` (the host display's image, SHADER_READ_ONLY_OPTIMAL, its usage TRANSFER_SRC) fitted to
+    // the picture's shape (`native`'s) with black bars. `shot`: a script's still of this window too (its path).
+    void draw(vk_context &vk, VkImage source, u32 source_w, u32 source_h, ImVec2 native, bool nearest, const std::string &shot) {
+        if (!window || !source || !source_w || !source_h) return;
+        if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) return;
+        if (stale && !make_swapchain(vk)) return;
+        if (vkGetFenceStatus(vk.device, fences[frame]) != VK_SUCCESS) return;  // its last use of this slot not done
+        u32 image = 0;
+        const VkResult got = vkAcquireNextImageKHR(vk.device, swapchain, 0, acquired[frame], VK_NULL_HANDLE, &image);
+        if (got == VK_ERROR_OUT_OF_DATE_KHR) { stale = true; return; }
+        if (got != VK_SUCCESS && got != VK_SUBOPTIMAL_KHR) return;  // no image free: skipped, nothing held
+        VkCommandBuffer cb = cmds[frame];
+        vkResetFences(vk.device, 1, &fences[frame]);
+        vkResetCommandBuffer(cb, 0);
+        VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(cb, &bi);
+        const VkImage target = images[image];
+        // The display image read here after the main window's frame drew from it (and the next frame's copy into it
+        // waits on this read: its barrier's first scope, the fragment shader, chains with this one's second).
+        vk_swap_barrier(cb, source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        0, VK_ACCESS_TRANSFER_READ_BIT);
+        vk_swap_barrier(cb, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+        const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
+        const VkImageSubresourceRange whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cb, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &whole);
+        vk_swap_barrier(cb, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_ACCESS_TRANSFER_WRITE_BIT);
+        // Fitted: the picture's shape (native's), as large as the window holds, centred.
+        const double shape = native.x > 0.0f && native.y > 0.0f ? double(native.x) / native.y : double(source_w) / source_h;
+        double dw = extent.width, dh = dw / shape;
+        if (dh > extent.height) { dh = extent.height; dw = dh * shape; }
+        const i32 x0 = i32((extent.width - dw) / 2.0), y0 = i32((extent.height - dh) / 2.0);
+        VkImageBlit blit{};
+        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.srcOffsets[1] = {i32(source_w), i32(source_h), 1};
+        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.dstOffsets[0] = {x0, y0, 0};
+        blit.dstOffsets[1] = {x0 + std::max(1, i32(dw)), y0 + std::max(1, i32(dh)), 1};
+        vkCmdBlitImage(cb, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+                       nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+        vk_swap_barrier(cb, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, VK_ACCESS_SHADER_READ_BIT);
+        // A script's still of this window: its image copied out as the main window's are.
+        window_shot still;
+        bool shooting = false;
+        if (!shot.empty() && readable) {
+            vk_swap_barrier(cb, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                            VK_ACCESS_TRANSFER_READ_BIT);
+            shooting = record_image_shot(vk, cb, target, format, extent, still);
+            vk_swap_barrier(cb, target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_ACCESS_TRANSFER_READ_BIT, 0);
+        } else {
+            vk_swap_barrier(cb, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, 0);
+        }
+        vkEndCommandBuffer(cb);
+        const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.waitSemaphoreCount = 1;
+        si.pWaitSemaphores = &acquired[frame];
+        si.pWaitDstStageMask = &wait_stage;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cb;
+        si.signalSemaphoreCount = 1;
+        si.pSignalSemaphores = &done[image];
+        vkQueueSubmit(vk.queue, 1, &si, fences[frame]);
+        if (shooting) {
+            vkWaitForFences(vk.device, 1, &fences[frame], VK_TRUE, UINT64_MAX);
+            write_window_shot(vk, still, shot.substr(0, shot.size() >= 4 && shot.compare(shot.size() - 4, 4, ".png") == 0
+                                                             ? shot.size() - 4 : shot.size()) + "_picture.png");
+        }
+        VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+        pi.waitSemaphoreCount = 1;
+        pi.pWaitSemaphores = &done[image];
+        pi.swapchainCount = 1;
+        pi.pSwapchains = &swapchain;
+        pi.pImageIndices = &image;
+        const VkResult presented = vkQueuePresentKHR(vk.queue, &pi);
+        if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR || got == VK_SUBOPTIMAL_KHR) stale = true;
+        frame = (frame + 1) % FRAMES;
+    }
+};
+static picture_window g_picture_window;
 
 // A library that ends the process itself while the machine runs (Xlib's exit when its display's connection is
 // lost: the compositor ended under the app) would run the exit handlers and the allocator's teardown under the
@@ -20659,6 +20993,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
             gp::handle_event(event); // open/close gamepads on hotplug
             if (event.type == SDL_EVENT_QUIT) quit = true;
             if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == SDL_GetWindowID(window)) quit = true;
+            if (g_picture_window.handle_event(event)) app.settings.set_setting_bool("picture_window", false); // its own close
 
             if (fps_camera::mouse_captured()) fps_camera::handle_event(event);
             // While input is captured for the DC, feed the host mouse into the accumulator the guest drains.
@@ -20840,6 +21175,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
             vk.CmdEndRendering(cb);
         }
 
+        const std::string picture_shot = ui.shot();  // the picture window's still too, after this frame
         window_shot shot;
         const bool shooting = !ui.shot().empty() && record_window_shot(vk, cb, vk.swapchain_images[img], shot);
         if (!ui.shot().empty() && !shooting) ui.taken();
@@ -20932,6 +21268,35 @@ static int vulkan_main(imgui_emusyne_app &app) {
 #if defined(__ANDROID__)
         if (pres == VK_ERROR_SURFACE_LOST_KHR) surface_stale = true;
 #endif
+        // The picture in its own window: opened and closed with its setting and the host display's frames.
+        {
+            const auto &copy = app.host_display_copy;
+            const bool want = app.settings.get_setting_bool("picture_window", false) && app.fsys && app.fsys->sys &&
+                              copy.written && copy.image && app.host_display_ds;
+            if (!want && g_picture_window.window) g_picture_window.close(vk);
+            if (want) {
+                const ImVec2 native = app.fsys->output_size();
+                const char *key = AppSettings::sys_to_core_key(app.fsys->sys->kind);
+                const bool locked = key && app.settings.get_core_option(key, "lock_1to1", 0);
+                if (!g_picture_window.window) {
+                    std::string name = app.fsys->display_name();
+                    name += name.empty() ? "" : " \u2014 ";
+                    name += app.fsys->sys->label;
+                    const float zoom = locked ? 1.0f : std::clamp(app.settings.get_play_window_zoom(app.fsys->sys->kind), 0.25f, 4.0f);
+                    const int w = native.x > 0.0f ? int(native.x * zoom) : 1280, h = native.y > 0.0f ? int(native.y * zoom) : 720;
+                    if (!g_picture_window.open(vk, name, w, h, ui_script_path && *ui_script_path)) {
+                        app.settings.set_setting_bool("picture_window", false);  // said why above; not tried each frame
+                    } else {
+                        g_picture_window.sized_for = native;
+                    }
+                }
+                if (g_picture_window.window) {
+                    g_picture_window.follow_size(native, locked);
+                    g_picture_window.draw(vk, static_cast<VkImage>(copy.image), copy.width, copy.height, native, copy.nearest,
+                                          picture_shot);
+                }
+            }
+        }
 
         frame = (frame + 1) % FIF;
     }
@@ -20947,6 +21312,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
     app.tell_update_at_quit(window); // a newer release, or a week without an answer: the machine is stopped by now
     for (auto s : render_done) vkDestroySemaphore(vk.device, s, nullptr);
     for (int i = 0; i < FIF; i++) { vkDestroySemaphore(vk.device, img_avail[i], nullptr); vkDestroyFence(vk.device, in_flight[i], nullptr); }
+    g_picture_window.close(vk);
     ImGui_ImplVulkan_Shutdown();
     menus.destroy(vk);
     ImGui_ImplSDL3_Shutdown();
