@@ -474,7 +474,10 @@ private:
     std::vector<VkDescriptorPool> pixel_pools{};
     NVxx::target_blend target_blend_for(const NVxx::graphics::draw_capture_t &draw, u32 stage,
                                         const fragment_words &fragment, u32 &kind);
-    static constexpr u32 target_kind_limit = 1024;
+    // Kinds of draw reading their own target (target_blend_for), each a bit the GPU sets when one reads away from its
+    // pixel. Past the limit a kind would be drawn as no target read at all, changing pictures with a session's
+    // length: room for far more kinds than a game makes (Riddick, a hundred in its first minutes).
+    static constexpr u32 target_kind_limit = 65536;
     host_buffer far_reads{};
     std::unordered_map<u64, u32> target_kinds{};
     std::vector<bool> far_kinds{};
