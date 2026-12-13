@@ -47,6 +47,6 @@ inline constexpr const char *release_notice =
     "A patch is checked against this game's exact release (its default.xbe) and goes into the game's memory as the "
     "game starts; the disc is never changed, so it works with any BIOS. BPS patches carry their release's checksum. "
     "IPS patches carry none: one made for another release can break the game, so turn it off if the game misbehaves.";
-inline constexpr const char *restart_notice = "A change takes effect the next time the game starts.";
+inline constexpr const char *restart_notice = "A change takes effect when the machine next restarts or the disc goes in again, never in the running game.";
 
 } // namespace xbox_patches

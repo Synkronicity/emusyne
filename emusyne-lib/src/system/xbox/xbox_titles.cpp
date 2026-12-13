@@ -482,7 +482,16 @@ bool core::plan_user_patches(bool inserting) {
         wide |= patch.widescreen;
     }
     user_patch_statuses = std::move(statuses);
-    if (!inserting || !fixes.empty() || !user_fixes.empty()) {
+    if (!inserting) {
+        // Never into the running game: its code is already in memory, and bytes changed under it can stop it.
+        pending_user_fixes = std::move(fixes);
+        pending_user_widescreen = wide;
+        user_fixes_pending = true;
+        return wide;
+    }
+    pending_user_fixes.clear();
+    user_fixes_pending = false;
+    if (!fixes.empty() || !user_fixes.empty()) {
         user_fixes = std::move(fixes);
         user_fixes_generation.fetch_add(1, std::memory_order_release);
     }
@@ -490,9 +499,17 @@ bool core::plan_user_patches(bool inserting) {
 }
 
 void core::replan_user_patches() {
-    const bool wide = plan_user_patches(false);
+    plan_user_patches(false);
+}
+
+void core::adopt_pending_user_patches() {
     std::lock_guard hold(user_fixes_lock);
-    disc_widescreen.store(!disc_title || disc_title_widescreen || wide, std::memory_order_relaxed);
+    if (!user_fixes_pending) return;
+    user_fixes = std::move(pending_user_fixes);
+    pending_user_fixes.clear();
+    user_fixes_pending = false;
+    user_fixes_generation.fetch_add(1, std::memory_order_release);
+    disc_widescreen.store(!disc_title || disc_title_widescreen || pending_user_widescreen, std::memory_order_relaxed);
 }
 
 std::vector<core::user_patch_status> core::patch_statuses(u32 &title_id, std::string &xbe_sha1) {

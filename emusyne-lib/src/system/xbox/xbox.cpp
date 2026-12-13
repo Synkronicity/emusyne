@@ -371,6 +371,7 @@ void core::reset() {
     }
     stopped = {};
     guest_power_off = false;
+    adopt_pending_user_patches();
     if (network_held_by_patch) { // the patched game is gone: the cable goes back as it was asked for
         network_held_by_patch = false;
         if (network_wanted >= 0) network_request.store(network_wanted, std::memory_order_release);

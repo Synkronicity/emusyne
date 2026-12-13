@@ -537,6 +537,9 @@ struct core final : jsm_system {
     std::function<std::vector<user_patch>(u32 title_id, const std::string &xbe_sha1)> user_patches_for;
     std::mutex user_fixes_lock;
     std::vector<title_fix_state> user_fixes;
+    // A page's change while the game runs: planned now, shown on the page, written only as the machine next starts.
+    std::vector<title_fix_state> pending_user_fixes;
+    bool user_fixes_pending{}, pending_user_widescreen{};
     std::atomic<u32> user_fixes_generation{};
     u32 user_fixes_seen{};
     void prepare_user_patches(const partition_reader &read, u64 size, title_info &title);
@@ -556,6 +559,8 @@ struct core final : jsm_system {
     // The frontend's patches for the disc in the drive planned again (a page added one or turned one on or off):
     // they go into the game as it next starts.
     void replan_user_patches();
+    // At a reset: the patches a page changed since the game started take their place.
+    void adopt_pending_user_patches();
     std::vector<user_patch_status> patch_statuses(u32 &title_id, std::string &xbe_sha1);
     // A patched game never reaches other people: the cable is out from its patch's start to the next power-on.
     bool network_held_by_patch{};
