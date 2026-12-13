@@ -61,8 +61,19 @@ extern "C" void kvm_simd_error_extended();
 extern "C" void kvm_device_not_available_extended();
 extern "C" void kvm_page_fault_extended();
 extern "C" void kvm_general_protection_extended();
+// And for a CPU without AVX (kvm_avx false): no YMM state to keep, none of its instructions.
+extern "C" void kvm_timer_interrupt_sse();
+extern "C" void kvm_wake_interrupt_sse();
+extern "C" void kvm_divide_error_sse();
+extern "C" void kvm_debug_trap_sse();
+extern "C" void kvm_x87_error_sse();
+extern "C" void kvm_simd_error_sse();
+extern "C" void kvm_device_not_available_sse();
+extern "C" void kvm_page_fault_sse();
+extern "C" void kvm_general_protection_sse();
 extern "C" {
 bool kvm_extended_state = false;
+bool kvm_avx = true;
 uint32_t kvm_extended_parts[3][2] = {};
 extern const uint32_t kvm_c_mxcsr = 0x1F80;
 // The flush stub's list: the guard pages a stopped VP invalidates before it goes on (0: none).
@@ -969,9 +980,18 @@ bool initialize() {
     if (!give_range(reinterpret_cast<uintptr_t>(state.arena), arena_bytes, true, false) ||
         !give_range(reinterpret_cast<uintptr_t>(state.stack), stack_bytes, true, false)) return false;
 
-    uint32_t lo, hi;
-    asm volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
-    const uint64_t host_xcr0 = (uint64_t(hi) << 32) | lo;
+    // XCR0 only where the CPU and kernel have XSAVE (CPUID.1:ECX.OSXSAVE): XGETBV faults without it. A CPU without
+    // AVX's state takes the _sse entries; without XSAVE the VM gets neither CR4.OSXSAVE nor an XCR0.
+    unsigned c1a, c1b, c1c, c1d;
+    __cpuid(1, c1a, c1b, c1c, c1d);
+    const bool host_xsave = (c1c >> 27) & 1;
+    uint64_t host_xcr0 = 0;
+    if (host_xsave) {
+        uint32_t lo, hi;
+        asm volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+        host_xcr0 = (uint64_t(hi) << 32) | lo;
+    }
+    kvm_avx = (host_xcr0 & 6) == 6; // SSE and AVX state
     // The fault entry saves FXSAVE's state and the YMM upper halves, and on a host whose XCR0 enables AVX-512's
     // (opmask, ZMM_Hi256, Hi16_ZMM) that too (kvm_extended_state). AMX's tile state and APX's registers it does
     // not save: refused, rather than corrupted silently in a function a fault interrupts.
@@ -992,7 +1012,7 @@ bool initialize() {
         }
         kvm_extended_state = true;
     }
-    const bool extended = kvm_extended_state;
+    const bool extended = kvm_extended_state, avx = kvm_avx;
     // The extended entries put the context at a 64-byte boundary, the AVX-512 area under it: each IST stack's top
     // sits 48 bytes (the hardware's frame and the error word) and the context's 928 above one.
     const uintptr_t ist_lift = extended ? 48 : 0;
@@ -1008,15 +1028,19 @@ bool initialize() {
     const uint16_t no_io_bitmap = 104;
     std::memcpy(state.arena + 0x2000 + 102, &no_io_bitmap, sizeof no_io_bitmap);
     for (unsigned v = 0; v < 256; ++v) gate(v, &kvm_unhandled, 1);
-    gate(0, extended ? &kvm_divide_error_extended : &kvm_divide_error, 1);
-    gate(1, extended ? &kvm_debug_trap_extended : &kvm_debug_trap, 1);
-    gate(13, extended ? &kvm_general_protection_extended : &kvm_general_protection, 1);
-    gate(14, extended ? &kvm_page_fault_extended : &kvm_page_fault, 1);
-    gate(16, extended ? &kvm_x87_error_extended : &kvm_x87_error, 1);
-    gate(19, extended ? &kvm_simd_error_extended : &kvm_simd_error, 1);
-    gate(7, extended ? &kvm_device_not_available_extended : &kvm_device_not_available, 1);
-    gate(apic_timer_vector, extended ? &kvm_timer_interrupt_extended : &kvm_timer_interrupt, 2);
-    gate(apic_wake_vector, extended ? &kvm_wake_interrupt_extended : &kvm_wake_interrupt, 2);
+    // The entries for the host's state: AVX-512's too (extended), the YMM upper halves (plain), or no AVX (_sse).
+    const auto pick = [&](void (*with_avx512)(), void (*plain)(), void (*sse)()) {
+        return extended ? with_avx512 : avx ? plain : sse;
+    };
+    gate(0, pick(&kvm_divide_error_extended, &kvm_divide_error, &kvm_divide_error_sse), 1);
+    gate(1, pick(&kvm_debug_trap_extended, &kvm_debug_trap, &kvm_debug_trap_sse), 1);
+    gate(13, pick(&kvm_general_protection_extended, &kvm_general_protection, &kvm_general_protection_sse), 1);
+    gate(14, pick(&kvm_page_fault_extended, &kvm_page_fault, &kvm_page_fault_sse), 1);
+    gate(16, pick(&kvm_x87_error_extended, &kvm_x87_error, &kvm_x87_error_sse), 1);
+    gate(19, pick(&kvm_simd_error_extended, &kvm_simd_error, &kvm_simd_error_sse), 1);
+    gate(7, pick(&kvm_device_not_available_extended, &kvm_device_not_available, &kvm_device_not_available_sse), 1);
+    gate(apic_timer_vector, pick(&kvm_timer_interrupt_extended, &kvm_timer_interrupt, &kvm_timer_interrupt_sse), 2);
+    gate(apic_wake_vector, pick(&kvm_wake_interrupt_extended, &kvm_wake_interrupt, &kvm_wake_interrupt_sse), 2);
     gate(apic_spurious_vector, &kvm_spurious_interrupt, 2);
 
     state.vcpu = ioctl(state.vm, KVM_CREATE_VCPU, 0);
@@ -1053,13 +1077,15 @@ bool initialize() {
     sregs.gdt.base = reinterpret_cast<uintptr_t>(state.arena); sregs.gdt.limit = 39;
     sregs.idt.base = reinterpret_cast<uintptr_t>(state.arena + 0x1000); sregs.idt.limit = 4095;
     sregs.cr3 = root_physical;
-    sregs.cr4 = 0x20 | 0x200 | 0x400 | 0x10000 | 0x40000; // PAE OSFXSR OSXMMEXCPT FSGSBASE OSXSAVE
+    sregs.cr4 = 0x20 | 0x200 | 0x400 | 0x10000 | (host_xsave ? 0x40000 : 0); // PAE OSFXSR OSXMMEXCPT FSGSBASE OSXSAVE
     sregs.cr0 = 0x80050033; // PG WP NE ET MP PE
     sregs.efer = 0x1 | 0x100 | 0x400 | 0x800; // SCE LME LMA NXE
     if (ioctl(state.vcpu, KVM_SET_SREGS, &sregs) < 0) return fail("KVM_SET_SREGS");
-    kvm_xcrs xcrs{};
-    xcrs.nr_xcrs = 1; xcrs.xcrs[0].xcr = 0; xcrs.xcrs[0].value = host_xcr0;
-    if (ioctl(state.vcpu, KVM_SET_XCRS, &xcrs) < 0) return fail("KVM_SET_XCRS");
+    if (host_xsave) {
+        kvm_xcrs xcrs{};
+        xcrs.nr_xcrs = 1; xcrs.xcrs[0].xcr = 0; xcrs.xcrs[0].value = host_xcr0;
+        if (ioctl(state.vcpu, KVM_SET_XCRS, &xcrs) < 0) return fail("KVM_SET_XCRS");
+    }
     struct { kvm_msrs header; kvm_msr_entry entries[4]; } msrs{};
     msrs.header.nmsrs = 4;
     msrs.entries[0] = {0xC0000082, 0, reinterpret_cast<uint64_t>(&kvm_syscall)}; // LSTAR

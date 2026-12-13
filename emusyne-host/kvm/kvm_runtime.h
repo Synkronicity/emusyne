@@ -14,6 +14,8 @@ using enum host_memory::x86_64_gpr;
 // context keeps its area with it wherever it is copied. Set once, before the VM first runs; elsewhere the area
 // is never touched and the entry and exits are the plain ones.
 extern "C" bool kvm_extended_state;
+// Whether the CPU has AVX's state: the fault entries and exits keep the YMM upper halves, else _sse ones do without.
+extern "C" bool kvm_avx;
 // Each component's offset and size in the compacted area, 5 to 7, from CPUID leaf 0Dh.
 extern "C" uint32_t kvm_extended_parts[3][2];
 struct kvm_extended_holder {
@@ -101,8 +103,10 @@ bool add_runtime_modules();
 // Resume through resume_fault_context, which picks the one the host needs.
 extern "C" [[noreturn]] void kvm_resume_fault_context(const host_memory::x86_64_fault_context *);
 extern "C" [[noreturn]] void kvm_resume_fault_context_extended(const host_memory::x86_64_fault_context *);
+extern "C" [[noreturn]] void kvm_resume_fault_context_sse(const host_memory::x86_64_fault_context *);
 [[noreturn]] inline void resume_fault_context(const fault_context *context) {
     if (kvm_extended_state) kvm_resume_fault_context_extended(context);
+    if (!kvm_avx) kvm_resume_fault_context_sse(context);
     kvm_resume_fault_context(context);
 }
 
