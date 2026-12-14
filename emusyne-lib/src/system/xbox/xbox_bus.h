@@ -656,18 +656,6 @@ struct core final : jsm_system {
         u64 runs{}, run_ticks{}, waits{}, wait_ticks{}, finish_ticks{}, stores{}, free_accesses{};
         struct finish_pull_row { u64 count{}, ticks{}, longest{}, over2ms{}, over2ms_ticks{}; };
         std::array<finish_pull_row, 2> finish_pulls{}; // the CPU's own pull after a job that moved nothing, or words
-        // The job rests while the guest waits on it: then the CPU has nothing to run beside it, and pays for its
-        // slower pull and its hand-offs (Tomb Raider Legend, -11%). Resting, what would be posted is pulled at once
-        // on the CPU's thread. Judged every judge_vblanks (pull_job_judge); a rest ends in a trial. A job that runs
-        // little is judged too when it is posted rest_runs times a vblank or more: then its hand-offs are the cost
-        // (SVC Chaos hands a 2D method back after nearly every sprite, ~370 posts a vblank: 20 fps, 58 resting).
-        static constexpr u32 judge_vblanks = 64, rest_first = 8, rest_most = 64, rest_after = 2, rest_runs = 64,
-                                   posts_trial_vblanks = 8;
-        bool resting{}, trial{}, rest_by_posts{};
-        u32 vblanks{}, rest_left{}, rest_span{rest_first}, rest_share{70}, rest_ran{25}, over{};
-        u64 judged_at{}, parked_ticks{}, judged_run{}, judged_parked{}, judged_wait{}, judged_runs{};
-        u64 windows_on{}, windows_resting{}, rests{}, trials{};
-        std::array<u64, 11> shares{}; // tenths of a run the guest waited through, then "job barely ran"
     } pull_job;
     [[nodiscard]] bool pull_job_busy() const { return pull_job.on && pull_job.state.load(std::memory_order_acquire) != 0; }
     void start_pull_job();
@@ -676,7 +664,6 @@ struct core final : jsm_system {
     void pull_job_post();
     void pull_job_serve();
     void pull_job_finish(bool go_on = true);
-    void pull_job_judge();
     [[nodiscard]] bool pull_job_needs_quiet(u32 offset, bool write) const;
 #if defined(XBOX_DIAG)
     struct { u64 last{}, from{}, ticks[13]{}; bool read{}; } pull_stall;
