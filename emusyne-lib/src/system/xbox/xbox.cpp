@@ -649,6 +649,9 @@ u32 core::finish_frame() {
         const jsm::stall::scope timed("scan out");
         scan_out();
         display.active_draw_buffer ^= 1;
+    } else if (frontend_shows_renderer_display.load(std::memory_order_relaxed) && gpu.renderer_displays()) {
+        const jsm::stall::scope timed("display seal");
+        gpu.seal_display(scanned_geometry());
     }
     end_frame();
     return display.active_draw_buffer;

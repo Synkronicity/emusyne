@@ -531,6 +531,11 @@ struct imgui_emusyne_app {
     // Waits for the Xbox's newest frame to be one composed since `since`, until `until` at the
     // latest (the window's frame shows it).
     void wait_xbox_display(std::chrono::steady_clock::time_point since, std::chrono::steady_clock::time_point until);
+    bool xbox_frames_due() const;
+    u64 xbox_display_due_lag() const;
+    void wait_xbox_display_due(u64 due_by, std::chrono::steady_clock::time_point until);
+    u64 host_display_due_by{}; // steady-clock ns; 0: the newest frame
+    std::atomic<u64> xbox_due_boundary{0}; // steady-clock ns
     void follow_xbox_timing();
     void follow_xbox_render_scale();
     u32 xbox_scale_pending{}, xbox_scale_held{};  // the scale the window asks for, and for how many frames
@@ -891,8 +896,9 @@ struct imgui_emusyne_app {
     static constexpr const char *snap_refresh_help =
         "On: a game whose refresh rate is within 3% of the display's runs at the display's rate instead (59.94 or "
         "59.73 Hz on a 60 Hz display runs at 60), so each of its frames is shown once and no frame is repeated where "
-        "the two rates drift apart. The game runs that much faster (0.1% for 59.94 on 60). An Xbox or a PC with "
-        "Uncapped or Paced timing keeps its own clock.";
+        "the two rates drift apart. The game runs that much faster (0.1% for 59.94 on 60). The display's rate is "
+        "measured on Windows and macOS; elsewhere it is the rate its mode reports, which can be rounded. An Xbox or a "
+        "PC with Uncapped or Paced timing keeps its own clock.";
     console_ui console; // the controller interface: alone, or under the full GUI
     voice_audio voice; // voice devices' host microphones and earpieces (the Audio settings' Microphone)
     bool push_to_talk_held{}; // this frame's Push to talk hotkey, for every microphone

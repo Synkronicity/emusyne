@@ -110,9 +110,12 @@ struct NVxx_host_renderer {
 
     std::atomic<bool> share_display{false};
     using shown_display = host_shown_display;
-    bool acquire_display(shown_display &shown);
+    bool acquire_display(shown_display &shown, u64 due_by = 0);
     void release_display(u32 slot);
     bool wait_display_since(std::chrono::steady_clock::time_point since, std::chrono::steady_clock::time_point until);
+    std::atomic<u64> frame_due{0}; // steady-clock ns; 0: none
+    bool wait_display_due(u64 due_by, std::chrono::steady_clock::time_point until);
+    [[nodiscard]] u64 display_due_lag() const { return due_lag.load(std::memory_order_relaxed); }
     u32 pipeline_progress(u32 &total) const;
     void wait_pipelines() const;
     ~NVxx_host_renderer();
@@ -132,7 +135,7 @@ private:
     std::atomic<u32> batches_waiting{};
     void store_drawn(NVxx::core &gpu);
     struct display_record {
-        u64 sequence{};
+        u64 sequence{}, due{};
         bool composing{};
         u32 held{};
         NVxx_renderer::display_image image{};
@@ -142,6 +145,12 @@ private:
     std::condition_variable display_published;
     std::array<display_record, NVxx_renderer::display_slots> displays{};
     i32 newest_display{-1};
+    std::array<std::pair<u64, u64>, 8> sealed_dues{}; // (sequence, due)
+    u32 sealed_due_next{};
+    u64 seen_due{};
+    std::atomic<u64> due_lag{};
+    std::array<u64, 256> due_lags{};
+    u32 due_lags_next{};
     // The CRTC shows no picture (VGA Screen Off, a mode not yet set): the window shows black, not the last frame,
     // until a frame with a picture is published.
     bool display_blank{};
@@ -152,7 +161,7 @@ private:
     struct sealed_frame { u64 sequence{}, job{}; };
     bool seal_frame(NVxx::core &gpu, const NVxx::scanout_geometry &scanned, bool store, sealed_frame &sealed);
     i32 claim_display();
-    void publish_display(u32 slot, u64 sequence, const NVxx_renderer::display_image &image);
+    void publish_display(u32 slot, u64 sequence, u64 due, const NVxx_renderer::display_image &image);
     void abandon_display(u32 slot);
 
     struct target_key {

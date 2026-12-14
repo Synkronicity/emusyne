@@ -1275,12 +1275,11 @@ static void replay_mouse_poll(void *, i32 &dx, i32 &dy, i32 &dw, u32 &buttons) {
 static double snapped_pace_fps(double guest_fps, AppSettings &settings, SDL_Window *window) {
     if (guest_fps <= 0.0) guest_fps = 60.0;
     if (!settings.get_setting_bool("snap_refresh", false) || !window) return guest_fps;
-    const SDL_DisplayMode *m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
-    if (m && m->refresh_rate > 0.0f) {
-        double hz = static_cast<double>(m->refresh_rate);
-        double d = guest_fps - hz; if (d < 0) d = -d;
-        if (d / hz < 0.03) return hz;
-    }
+    double hz = 0.0;
+    if (const u64 period = refresh_period_ns()) hz = 1e9 / double(period);
+    else if (const SDL_DisplayMode *m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)); m && m->refresh_rate > 0.0f)
+        hz = static_cast<double>(m->refresh_rate); // the mode's nominal rate (Windows reports whole hertz)
+    if (hz > 0.0 && std::abs(guest_fps - hz) / hz < 0.03) return hz;
     return guest_fps;
 }
 
@@ -2617,7 +2616,7 @@ bool imgui_emusyne_app::host_display_sharing() const
 bool imgui_emusyne_app::acquire_host_display([[maybe_unused]] host_shown_display &shown)
 {
 #if EMUSYNE_HAS_CORE(xbox)
-    if (which == jsm::systems::XBOX && xbox_host_renderer && xbox_host_renderer->acquire_display(shown)) {
+    if (which == jsm::systems::XBOX && xbox_host_renderer && xbox_host_renderer->acquire_display(shown, host_display_due_by)) {
         host_display_owner = jsm::systems::XBOX;
         return true;
     }
@@ -2837,10 +2836,28 @@ void imgui_emusyne_app::wait_xbox_display(std::chrono::steady_clock::time_point 
 {
     if (xbox_host_renderer) xbox_host_renderer->wait_display_since(since, until);
 }
+
+bool imgui_emusyne_app::xbox_frames_due() const
+{
+    return xbox_host_renderer && xbox_host_renderer->frame_due.load(std::memory_order_relaxed) != 0;
+}
+
+u64 imgui_emusyne_app::xbox_display_due_lag() const
+{
+    return xbox_host_renderer ? xbox_host_renderer->display_due_lag() : 0;
+}
+
+void imgui_emusyne_app::wait_xbox_display_due(u64 due_by, std::chrono::steady_clock::time_point until)
+{
+    if (xbox_host_renderer) xbox_host_renderer->wait_display_due(due_by, until);
+}
 #else
 bool imgui_emusyne_app::paces_xbox_display() const { return false; }
 bool imgui_emusyne_app::follows_xbox_frames() const { return false; }
 void imgui_emusyne_app::wait_xbox_display(std::chrono::steady_clock::time_point, std::chrono::steady_clock::time_point) {}
+bool imgui_emusyne_app::xbox_frames_due() const { return false; }
+u64 imgui_emusyne_app::xbox_display_due_lag() const { return 0; }
+void imgui_emusyne_app::wait_xbox_display_due(u64, std::chrono::steady_clock::time_point) {}
 #endif
 
 // The window's image for the display at a frame's size, sampled as the frame shows, with levels
@@ -2988,6 +3005,9 @@ void imgui_emusyne_app::show_host_display() {}
 bool imgui_emusyne_app::paces_xbox_display() const { return false; }
 bool imgui_emusyne_app::follows_xbox_frames() const { return false; }
 void imgui_emusyne_app::wait_xbox_display(std::chrono::steady_clock::time_point, std::chrono::steady_clock::time_point) {}
+bool imgui_emusyne_app::xbox_frames_due() const { return false; }
+u64 imgui_emusyne_app::xbox_display_due_lag() const { return 0; }
+void imgui_emusyne_app::wait_xbox_display_due(u64, std::chrono::steady_clock::time_point) {}
 bool imgui_emusyne_app::make_host_display_image(u32, u32, u32, bool) { return false; }
 void imgui_emusyne_app::record_host_display_copy(void *) {}
 #endif
@@ -4317,6 +4337,14 @@ void imgui_emusyne_app::emu_thread_produce()
         pc.frontend_host_ns = steady_now_ns(); // pairs host time with board time at the run's start
     }
 #endif
+#if EMUSYNE_HAS_CORE(xbox)
+    if (xbox_host_renderer) {
+        u64 due = 0;
+        if (xbox_mt && !real_time() && mt_pace_ns && !mt_ff.load(std::memory_order_relaxed))
+            due = u64(i64(steady_now_ns()) + (i64(mt_pace_ns) - i64(SDL_GetTicksNS())));
+        xbox_host_renderer->frame_due.store(due, std::memory_order_relaxed);
+    }
+#endif
     mt_in_advance.store(true, std::memory_order_release);
     if (el1_requested) {
         // Only core execution resides in EL1. Replay bookkeeping, pacing,
@@ -4435,6 +4463,14 @@ void imgui_emusyne_app::emu_thread_produce()
         u64 period = static_cast<u64>(1e9 / fps), now = SDL_GetTicksNS();
         if (mt_pace_ns == 0) mt_pace_ns = now;
         mt_pace_ns += period;
+        if (const u64 boundary = xbox_due_boundary.load(std::memory_order_relaxed);
+            xbox_mt && boundary && fsys->output.display && fps != fsys->output.display->fps) {
+            const i64 p = i64(period), due = i64(mt_pace_ns) - (i64(now) - i64(steady_now_ns()));
+            i64 off = (due - (i64(boundary) - p / 2)) % p;
+            if (off > p / 2) off -= p;
+            if (off < -p / 2) off += p;
+            mt_pace_ns -= std::clamp<i64>(off, -250'000, 250'000);
+        }
         if (xbox_mt || pc_mt) {
             // Each frame due one machine period after the last on the host's clock, slept to precisely. A few frames
             // behind, the next runs at once and the rate holds; further behind, the schedule starts again from now.
@@ -20146,12 +20182,30 @@ static int vulkan_main(imgui_emusyne_app &app) {
         const bool paces_to_refresh = have_image && app.paces_xbox_display() && !app.vrr_display;
         if (paces_to_refresh) poll_window_vsync(); // Windows: the compositor's refresh
         paced_refresh = paces_to_refresh ? refresh_after(frame_work_ns + 500'000 + present_lead_ns) : 0;
+        app.host_display_due_by = 0;
+        u64 due_boundary = 0;
         if (paced_refresh) {
             const u64 start_lead_ns = frame_work_ns + gpu_margin_ns + present_lead_ns;
             jsm::waiting w("the Xbox's next display frame (paced)");
-            app.wait_xbox_display(before_refresh(paced_refresh, start_lead_ns + refresh_period_ns()),
-                                  before_refresh(paced_refresh, start_lead_ns));
+            const auto start = before_refresh(paced_refresh, start_lead_ns);
+            if (app.xbox_frames_due()) {
+                const u64 period = refresh_period_ns();
+                const u64 margin = std::clamp<u64>(app.xbox_display_due_lag() + 1'000'000, 2'000'000, period ? period : 16'000'000);
+                const auto as_ns = [](std::chrono::steady_clock::time_point t) {
+                    return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
+                };
+                const u64 refresh_ns = as_ns(before_refresh(paced_refresh, 0)), start_ns = as_ns(start);
+                const u64 offset = refresh_ns > start_ns ? refresh_ns - start_ns + margin : margin;
+                static u64 due_offset = 0;
+                if (!due_offset || offset > due_offset + 1'000'000 || offset + 1'000'000 < due_offset) due_offset = offset;
+                app.host_display_due_by = refresh_ns > due_offset ? refresh_ns - due_offset : 0;
+                due_boundary = app.host_display_due_by;
+                app.wait_xbox_display_due(app.host_display_due_by, start);
+            } else {
+                app.wait_xbox_display(before_refresh(paced_refresh, start_lead_ns + refresh_period_ns()), start);
+            }
         }
+        app.xbox_due_boundary.store(due_boundary, std::memory_order_relaxed);
         // Without a display link to pace to, the window's frame waits for the machine's: a new frame
         // draws and presents at once, and a refresh with none presents nothing (below), so a game at 30
         // fps shows the display 30 frames a second, each as soon as it can, instead of 60 of which half
