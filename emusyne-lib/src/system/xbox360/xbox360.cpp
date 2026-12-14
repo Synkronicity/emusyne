@@ -3660,6 +3660,10 @@ bool core::poll_call(PPC::core &c, u32 n, u64 &cycles) {
     // The sleep may have taken a ring meant for an interrupt or the thread's decrementer: the chain
     // leaves at its next block entry, and the thread's turn looks.
     ci.leave_soon();
+    // From native code, a page that went while the thread slept (its TLB entry reloaded by another): declined as
+    // before the park, the interpreter running the call again to take the exception (Mass Effect 2 at frame ~5,100,
+    // 71f4f082e's check having passed before the park).
+    if (PPC::native_host_call && translate(ea, access::read).what == translation::kind::fault) return false;
     PPC::decode(s.displaced)->exec(c, s.displaced); // the word as it is now, for the loop's compare
     cycles = slept(th, to - now);
     return true;
