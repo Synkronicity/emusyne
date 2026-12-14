@@ -91,7 +91,7 @@ void FRAME_STATS::note_frame() {
         r.behind_gaps = bus->dynamic.behind_gaps - last_behind_gaps;
         r.behind_at_idle = bus->dynamic.behind_at_idle;
         const u64 n = recorded.load(std::memory_order_relaxed);
-        if (csv && n - written >= ring_size * 3 / 4) write_csv();
+        if (csv && n - written >= 64) write_csv();
         ring[n % ring_size] = r;
         recorded.store(n + 1, std::memory_order_release);
         auto &census = run[mode];
