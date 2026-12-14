@@ -13,10 +13,10 @@ else()
     execute_process(
         COMMAND git -C "${CMAKE_SOURCE_DIR}" describe --tags --match "v[0-9]*" --abbrev=0
         OUTPUT_VARIABLE _emusyne_tag OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET RESULT_VARIABLE _emusyne_tag_failed)
-    if(NOT _emusyne_tag_failed AND _emusyne_tag MATCHES "^v([0-9]+\\.[0-9]+\\.[0-9]+)$")
+    if(NOT _emusyne_tag_failed AND _emusyne_tag MATCHES "^v([0-9]+\\.[0-9]+\\.[0-9]+(\\.[0-9]+)?)$")
         set(EMUSYNE_ENGINE_VERSION "${CMAKE_MATCH_1}")
     else()
-        set(EMUSYNE_ENGINE_VERSION 0.1.7)
+        set(EMUSYNE_ENGINE_VERSION 0.1.10.1)
     endif()
 endif()
 
