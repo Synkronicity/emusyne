@@ -147,7 +147,9 @@ bool x86_native_jit<V>::compile_pinned_integer(MIR_context_t mc, state *st, nati
         const auto emit_note = [&](auto &e, const x87_note_state &s) {
             if (s.c1) {
                 e.bytes({0x45, 0x0f, 0xb7, 0x8f}); e.imm32(static_cast<u32>(l.fsw)); // movzx r9d,word fsw
-                e.bytes({0xc4, 0x43, 0x7b, 0xf0, 0xc9, 10, 0x47, 0x8d, 0x0c, 0x09, 0xc4, 0x43, 0x7b, 0xf0, 0xc9, 23});
+                // C1 cleared: rorx r9d,r9d,10; lea r9d,[r9+r9]; rorx r9d,r9d,23. Without BMI2, AND inside PUSHFQ/POPFQ.
+                if (x64::host_bmi2()) e.bytes({0xc4, 0x43, 0x7b, 0xf0, 0xc9, 10, 0x47, 0x8d, 0x0c, 0x09, 0xc4, 0x43, 0x7b, 0xf0, 0xc9, 23});
+                else e.bytes({0x9c, 0x41, 0x81, 0xe1, 0xff, 0xfd, 0xff, 0xff, 0x9d}); // pushfq; and r9d,~0x200; popfq
                 e.byte(0x66); e.mem(0x89, 9, 15, l.fsw);
             }
             if (s.live) {
@@ -387,7 +389,7 @@ bool x86_native_jit<V>::compile_pinned_integer(MIR_context_t mc, state *st, nati
             return c.opcode == 0x89 && c.osize32 && c.asize32 && !c.has_lock && !c.rep &&
                 c.has_modrm && !c.ea.is_reg && c.ea.index == 0xFF;
         };
-        static const bool bmi2 = __builtin_cpu_supports("bmi2"); // P6 MUL/IMUL keep the undefined SZAP. AMD Zen does too; a host which computes them from
+        const bool bmi2 = x64::host_bmi2(); // P6 MUL/IMUL keep the undefined SZAP. AMD Zen does too; a host which computes them from
                                                                // the product: Intel P4 and later.
         static const bool host_multiply_keeps_szap = [] {
             const auto run = [](u64 flags_in, u32 a, u32 b) {
@@ -1966,7 +1968,7 @@ bool x86_native_jit<V>::compile_pinned_integer(MIR_context_t mc, state *st, nati
                         if (cost > 1) body.udiv_rax(cost);
                         body.mov64(2, cost);
                     }
-                    body.bytes({0xc4, 0x62, 0xbb, 0xf6, 0xc8}); // mulx r9,r8,rax
+                    body.mul_rdx_rax();
                     body.bytes({0x4f, 0x8d, 0x2c, 0x28}); // lea r13,[r8+r13]
                     body.mem(0x8b, 9, 15, l.wait_idle_ticks, true);
                     body.bytes({0x4f, 0x8d, 0x0c, 0x08}); // lea r9,[r8+r9]
@@ -2201,14 +2203,14 @@ bool x86_native_jit<V>::compile_pinned_integer(MIR_context_t mc, state *st, nati
                 }
                 if (wait_loop_idles(st, *nb)) {
                     note_block_wait(*nb, "loop", "para");
-                    // Guest RFLAGS stay: LEA, MULX, SHRX.
+                    // Guest RFLAGS stay: LEA, and MULX and SHRX or their PUSHFQ/POPFQ forms.
                     const u64 cost = nb->modeled_sum;
                     a.bytes({0x50, 0x52}); // push rax; push rdx
                     a.bytes({0x4c, 0x89, 0xe8, 0x48, 0xf7, 0xd0}); // mov rax,r13; not rax
                     a.mem(0x8d, 0, 0, static_cast<i64>(cost), true); // lea rax,[rax+cost]
                     if (cost > 1) a.udiv_rax(cost);
                     a.mov64(2, cost);
-                    a.bytes({0xc4, 0x62, 0xbb, 0xf6, 0xc8}); // mulx r9,r8,rax
+                    a.mul_rdx_rax();
                     a.bytes({0x4f, 0x8d, 0x2c, 0x28}); // lea r13,[r8+r13]
                     a.mem(0x8b, 9, 15, l.wait_idle_ticks, true);
                     a.bytes({0x4f, 0x8d, 0x0c, 0x08}); // lea r9,[r8+r9]
@@ -2316,7 +2318,7 @@ bool x86_native_jit<V>::compile_pinned_integer(MIR_context_t mc, state *st, nati
                         a.bytes({0x4c, 0x89, 0xe8, 0x48, 0xf7, 0xd0}); // mov rax,r13; not rax
                         if (cycle > 1) a.udiv_rax(cycle);
                         a.mov64(2, cycle);
-                        a.bytes({0xc4, 0x62, 0xbb, 0xf6, 0xc8}); // mulx r9,r8,rax
+                        a.mul_rdx_rax();
                         a.bytes({0x4f, 0x8d, 0x2c, 0x28}); // lea r13,[r8+r13]
                         a.mem(0x8b, 9, 15, l.wait_idle_ticks, true);
                         a.bytes({0x4f, 0x8d, 0x0c, 0x08}); // lea r9,[r8+r9]
