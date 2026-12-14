@@ -806,6 +806,7 @@ private:
         bool over_zeta{}; // a depth_target has its offset and pitch
         bool smaller_alias{}; // a larger target lays out its offset, pitch and format alike (layout_aliases)
         bool format_alias{}; // a linear target of another format has its offset and pitch
+        bool row_inner{}; // it starts inside a larger linear target's rows, of its pitch and format (row_holder)
         bool pixel_read{};
         VkImage resolve{};
         void *resolve_allocation{};
@@ -866,6 +867,12 @@ private:
     static bool layout_aliases(const gpu_surface &a, const gpu_surface &b);
     void note_alias_sizes(u32 offset);
     void give_larger_aliases(VkCommandBuffer command, gpu_surface &drawn);
+    gpu_surface *row_holder(const gpu_surface &inner, u32 &x, u32 &y);
+    void note_row_aliases();
+    void copy_rows(VkCommandBuffer command, gpu_surface &from, u32 from_x, u32 from_y, gpu_surface &to, u32 to_x,
+                   u32 to_y, u32 width, u32 height);
+    void take_row_holder(VkCommandBuffer command, gpu_surface &inner);
+    void give_row_holder(VkCommandBuffer command, gpu_surface &inner);
     void copy_blit(VkCommandBuffer command, gpu_surface &target, const NVxx::graphics::blit_capture_t &blit);
     bool draw_blit(VkCommandBuffer command, gpu_surface &source, gpu_surface &target, const VkRect2D &from,
                    const VkRect2D &to, u32 beta, u32 alpha);
