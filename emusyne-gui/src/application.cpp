@@ -2207,6 +2207,9 @@ void note_game_frame_time(float ms) {
     g_game_frames.push(ms, g_core_noted_at);
 }
 
+// Whether the graph's displayed frames are the display's own reports, or the times the presents returned.
+static bool g_graph_display_timed = false;
+
 // After each present (the window's loop): the displayed frames. With display timing, each present carries its number
 // and whether it holds a new frame; the display's report of when each reached the screen comes a frame or two later.
 static void note_presents(vk_context &vk, VkPresentTimeGOOGLE *time, u32 &id, bool attach, u64 returned_ns) {
@@ -2217,29 +2220,10 @@ static void note_presents(vk_context &vk, VkPresentTimeGOOGLE *time, u32 &id, bo
         was_on = false;
         return;
     }
-#if defined(_WIN32)
-    static u64 last_shown_vblank = 0;
-    if (!was_on) last_shown_vblank = 0;
-#endif
     if (!was_on) last_shown_ns = 0; // just turned on: no interval from before
     was_on = true;
+    g_graph_display_timed = vk.display_timing;
     const double now = ImGui::GetTime();
-#if defined(_WIN32)
-    // No display reports: in whole refreshes of the compositor's grid, where each frame shows, whatever moment
-    // within its refresh the present was made.
-    if (!vk.display_timing && !attach && g_window_frame_new) {
-        poll_window_vsync();
-        const u64 vblank = g_window_vsync.load(std::memory_order_relaxed);
-        const u64 period = g_window_vsync_period.load(std::memory_order_relaxed);
-        if (vblank && period) {
-            if (last_shown_vblank && vblank > last_shown_vblank)
-                g_shown_frames.push(static_cast<float>(std::round(double(vblank - last_shown_vblank) / double(period)) *
-                                                       double(period) * window_ns_per_tick() / 1e6), now);
-            last_shown_vblank = vblank;
-            return;
-        }
-    }
-#endif
     if (!vk.display_timing) {
         if (!attach && g_window_frame_new) { // as the present returned
             if (last_shown_ns && returned_ns > last_shown_ns)
@@ -2325,6 +2309,9 @@ static void draw_frame_graph(int level, float top, double machine_fps, double no
     const int text_lines = level >= 2 ? 1 : 0;
     const ImVec2 a{vp->Pos.x, vp->Pos.y + top};
     dl->AddRectFilled(a, {a.x + w, a.y + h + 2.0f * pad + text_lines * small * 1.3f}, IM_COL32(0, 0, 0, 170));
+    // Without the display's reports, the displayed frames are the presents' return times, not what the screen showed.
+    if (!game && !g_graph_display_timed)
+        dl->AddText(font, small, {a.x + pad, a.y + pad * 0.5f}, IM_COL32(255, 255, 255, 120), "present times");
     const float left = a.x + pad, right = a.x + w - pad, bottom = a.y + pad + h;
     constexpr float span_ms = 4000.0f;
     const float per_ms = (right - left) / span_ms;
