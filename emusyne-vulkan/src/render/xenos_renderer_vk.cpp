@@ -1321,6 +1321,9 @@ struct job_times {
     // copy, its write, the address, the layout) an earlier batch decoded: work a cache across batches
     // would save. The keys of the last 65,536 decodes.
     u64 decodes_n{}, decodes_repeat{};
+    // The renderer's encode census (XBOX360_ENCODE_CENSUS) since the last print, handed in before each.
+    std::array<u64, 6> census_counts{};
+    bool census_on{};
     // And by texture format, size and whether tiled (the format's number, width, height, tiled): count.
     std::map<std::tuple<u32, u32, u32, u32>, u64> decode_shapes;
     std::unordered_set<u64> decode_keys;
@@ -1381,13 +1384,19 @@ struct job_times {
         if (phases) {
             static const char *names[] = {"other", "passes", "clears", "EDRAM copies", "readbacks", "encodes", "decodes", "uploads"};
             std::fprintf(stderr, "[xenos phases] GPU by kind since the last:");
-            for (u32 k = 0; k < 7; ++k) std::fprintf(stderr, " %s %.0f ms (%llu)", names[k], phase_ms[k], (unsigned long long)phase_n[k]);
+            for (u32 k = 0; k < 8; ++k) std::fprintf(stderr, " %s %.0f ms (%llu)", names[k], phase_ms[k], (unsigned long long)phase_n[k]);
             std::fprintf(stderr, "; passes ended by a resolve %llu, a decode %llu, an EDRAM sync %llu, other targets %llu, the batch's end %llu\n",
                          (unsigned long long)pass_ends[0], (unsigned long long)pass_ends[1], (unsigned long long)pass_ends[2],
                          (unsigned long long)pass_ends[3], (unsigned long long)pass_ends[4]);
             pass_ends.fill(0);
             std::fprintf(stderr, "[xenos phases]   decodes from a resolve's GPU copy: %llu, %llu of them a key an earlier batch decoded\n",
                          (unsigned long long)decodes_n, (unsigned long long)decodes_repeat);
+            if (census_on) {
+                const auto &k = census_counts;
+                std::fprintf(stderr, "[xenos encode census] encodes %llu, kept %llu, kept and replaced unread %llu; reads: decodes %llu, display %llu, releases %llu\n",
+                             (unsigned long long)k[0], (unsigned long long)k[1], (unsigned long long)k[2], (unsigned long long)k[3],
+                             (unsigned long long)k[4], (unsigned long long)k[5]);
+            }
             decodes_n = decodes_repeat = 0;
             {
                 std::vector<std::pair<u64, std::tuple<u32, u32, u32, u32>>> by;
@@ -3855,6 +3864,7 @@ bool xenos_renderer::release_kept(u32 begin, u32 end, u32 &out_begin, u32 &out_e
             kept_bytes_released += m.size;
         }
         lo = std::min<u64>(lo, base), hi = std::max<u64>(hi, u64{base} + m.size);
+        census_read(base, base + m.size, census_reads_release);
         free_buffer(m.bytes);
         it = memories.erase(it);
     }
@@ -4905,6 +4915,21 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         vkCmdPushConstants(cb, resolve_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
         vkCmdDispatch(cb, (c.rect_w + 7) / 8, (c.rect_h + 7) / 8, 1);
         ++recording_makeup[6];
+        if (encode_census) {
+            ++census_encodes;
+            if (c.keep) {
+                ++census_kept;
+                const encode_mark mark{dest + need, push.pitch, info, c.rect_x, c.rect_y, c.rect_w, c.rect_h, false};
+                const auto old = encode_marks.find(dest);
+                if (old != encode_marks.end() && !old->second.read && old->second.end == mark.end && old->second.pitch == mark.pitch &&
+                    old->second.info == mark.info && old->second.rx == mark.rx && old->second.ry == mark.ry && old->second.rw == mark.rw &&
+                    old->second.rh == mark.rh)
+                    ++census_dead;
+                encode_marks[dest] = mark;
+            } else {
+                encode_marks.erase(dest);
+            }
+        }
         // The bytes of the macro tiles the rectangle reaches (each 32x32 texels, contiguous, in
         // row-major order: xenos_tiling.h), read back for retire, which then converts nothing (a
         // traced resolve's pictures come from its pixels: the CPU's path).
@@ -4963,6 +4988,14 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             if (m == memories.end() || m->second.written != d.written) {
                 report_unmodelled("xenos renderer", "a pending texture's GPU copy changed from the one its decode was planned for (decoded from it as it is)", d.base);
                 if (m == memories.end()) return false;
+            }
+            if (encode_census) {
+                if (d.seed.handle) {
+                    for (const auto &l : d.lays) census_read(l.base + l.from, l.base + l.from + l.bytes, census_reads_decode);
+                } else {
+                    const u64 bytes = (u64{(d.push.pitch + 31) & ~31u} * ((d.rows + 31) & ~31u) * std::max(d.push.faces, 1u)) << d.push.texel_log2;
+                    census_read(d.base + d.push.offset, static_cast<u32>(std::min<u64>(u64{d.base} + d.push.offset + bytes, 0xffffffffu)), census_reads_decode);
+                }
             }
             const VkDescriptorSet set = compute_set(untile_set_layout, {d.seed.handle ? d.seed.handle : m->second.bytes.handle, d.texels.handle});
             if (!set) return false;
@@ -6156,7 +6189,14 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         times.gpu += job_times::ms(t2, t3);
         times.commands += commands.size();
         times.resolves += resolves.size();
-        if (++times.jobs % 500 == 0) times.print();
+        if (++times.jobs % 500 == 0) {
+            if (encode_census) {
+                times.census_on = true;
+                times.census_counts = {census_encodes, census_kept, census_dead, census_reads_decode, census_reads_display, census_reads_release};
+                census_encodes = census_kept = census_dead = census_reads_decode = census_reads_display = census_reads_release = 0;
+            }
+            times.print();
+        }
     }
     return true;
 }

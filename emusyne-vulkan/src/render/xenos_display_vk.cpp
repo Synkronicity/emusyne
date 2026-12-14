@@ -299,6 +299,7 @@ bool xenos_renderer::present(const X::present_request &r, u32 slot_index, bool s
         }
     if (source) {
         ++presents_from_gpu;
+        census_read(r.address, static_cast<u32>(std::min<u64>(u64{r.address} + need, 0xffffffffu)), census_reads_display);
     } else {
         // RAM's bytes (a picture the CPU wrote, or one whose resolve has reached RAM).
         buffer staged;

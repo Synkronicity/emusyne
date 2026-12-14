@@ -595,6 +595,22 @@ public:
     [[nodiscard]] display_image display_info(u32 slot) const;
     // Composed pictures, and those whose source was the GPU's copy (not RAM).
     u64 presents{}, presents_from_gpu{};
+    // XBOX360_ENCODE_CENSUS: of the resolves kept on the GPU, how many encodes into their copies are read (by a
+    // texture's decode, the display, a release into RAM) before the next resolve into the same destination with the
+    // same rectangle replaces them: those not read are work a lazy encode would skip. By destination address.
+    struct encode_mark {
+        u32 end{}, pitch{}, info{}, rx{}, ry{}, rw{}, rh{};
+        bool read{};
+    };
+    bool encode_census = std::getenv("XBOX360_ENCODE_CENSUS") != nullptr;
+    std::map<u32, encode_mark> encode_marks;
+    u64 census_encodes{}, census_kept{}, census_dead{}, census_reads_decode{}, census_reads_display{}, census_reads_release{};
+    void census_read(u32 begin, u32 end, u64 &counter) {
+        if (!encode_census || end <= begin) return;
+        ++counter;
+        for (auto it = encode_marks.begin(); it != encode_marks.end() && it->first < end; ++it)
+            if (it->second.end > begin) it->second.read = true;
+    }
 
 private:
     static constexpr u32 IN_FLIGHT = 8;
