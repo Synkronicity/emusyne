@@ -72,7 +72,8 @@ void vk_dispatch_reset() {
     vkCreateInstance = nullptr;
 }
 
-unsigned vk_dispatch_system_qualcomm_compiler() {
+unsigned vk_dispatch_system_qualcomm_compiler(bool *qualcomm) {
+    if (qualcomm) *qualcomm = false;
     const PFN_vkGetInstanceProcAddr loader = vk_dispatch_system_loader();
     if (!loader) return 0;
     auto create = reinterpret_cast<PFN_vkCreateInstance>(loader(VK_NULL_HANDLE, "vkCreateInstance"));
@@ -94,7 +95,10 @@ unsigned vk_dispatch_system_qualcomm_compiler() {
         VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
         VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
         properties2(phys, &properties);
-        if (properties.properties.vendorID == 0x5143) compiler = qualcomm_compiler_version(driver.driverInfo);
+        if (properties.properties.vendorID == 0x5143) {
+            if (qualcomm) *qualcomm = true;
+            compiler = qualcomm_compiler_version(driver.driverInfo);
+        }
     }
     if (destroy) destroy(instance, nullptr);
     return compiler;

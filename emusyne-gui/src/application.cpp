@@ -19894,15 +19894,14 @@ static int vulkan_main(imgui_emusyne_app &app) {
     app.update_checks_allowed = !scripted; // a scripted run neither asks GitHub nor stops at quit to tell
 #if defined(VK_NO_PROTOTYPES) && defined(__ANDROID__)
 #if EMUSYNE_TURNIP
-    // [settings] gpu_driver: 0 automatic, 1 the system's, 2 Turnip (which the APK carries). Automatic: Turnip where
-    // the system's Qualcomm compiler builds only the generic pipelines (render/vk_driver_info.h); on a newer one,
-    // the system's driver draws faster.
+    // [settings] gpu_driver: 0 automatic, 1 the system's, 2 Turnip (which the APK carries). Automatic: Turnip on
+    // every Adreno; the system's where Turnip does not start (a GPU it does not know) and on other GPUs.
     if (!vk_dispatch_driver_chosen()) {
         const int choice = app.settings.get_setting_int("gpu_driver", 0);
-        const unsigned compiler = choice == 0 ? vk_dispatch_system_qualcomm_compiler() : 0;
+        bool adreno = false;
+        const unsigned compiler = choice == 0 ? vk_dispatch_system_qualcomm_compiler(&adreno) : 0;
         if (compiler) printf("vk: Qualcomm shader compiler E%03u.%02u\n", compiler / 100, compiler % 100);
-        if (choice == 2 || (compiler && compiler < qualcomm_compiler_specializes))
-            vk_dispatch_choose_driver("libvulkan_freedreno_app.so");
+        if (choice == 2 || (choice == 0 && adreno)) vk_dispatch_choose_driver("libvulkan_freedreno_app.so");
     }
 #endif
 #endif
