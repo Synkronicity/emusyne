@@ -18,6 +18,12 @@ endif()
 project(emusyne-emu C CXX ASM)
 include(CTest)
 
+# The project has no C++ modules. Left to scan for them, CMake 4.5 also sets up `import std` from the standard
+# library's modules manifest, and apt.llvm.org's libc++ (the Linux Docker image's) lists module sources it does not
+# install (/lib/share/libc++/v1/std.cppm): the generate step fails ("No SOURCES given to target:
+# @cmake_cxx_std@synth_0", issue #111).
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+
 # Explicit opt-out for the hard compiler guard below. Default OFF = refuse anything but upstream clang>=21.
 # Set -DEMUSYNE_ALLOW_SLOW_COMPILER=ON to CONFIGURE / CLEAN / BUILD with Apple clang or older clang anyway
 # (e.g. to clean an old IDE build dir, let an IDE index, or make a one-off debug build). The cached
