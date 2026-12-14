@@ -1,6 +1,7 @@
 #version 450
-// Variants by define: DEPTH (1 depth and stencil; 2 a depth source's bits into an 8:8:8:8 colour
-// target; 3 an 8:8:8:8 colour source's bits into a depth target, depth and stencil; 0 colour, 2:10:10:10's bits into the other encoding where offset.w says), MS (the destination multisampled: each sample its own invocation) and SOURCE_MS
+// Variants by define: DEPTH (1 depth and stencil; 2 a depth source's bits into a colour target; 3 a
+// colour source's bits into a depth target, depth and stencil; 0 colour, a colour of another kind's
+// bits where offset.w says), MS (the destination multisampled: each sample its own invocation) and SOURCE_MS
 // (the source multisampled).
 #if DEPTH == 1 || DEPTH == 3
 #extension GL_ARB_shader_stencil_export : require
@@ -65,12 +66,15 @@ float from_20e4(uint v) {
 }
 #endif
 
-#if DEPTH == 0
-// A 2:10:10:10 colour's red, green and blue as EDRAM holds them: 10 bits each, unsigned normalised
-// (encoding 1) or 7e3 (2: a 3-bit exponent biased by 3 over a 7-bit mantissa, [0, 32), 0 the
-// denormals, the mantissa times 2^-9). Both kinds of target keep half floats here, so a tile going
-// from one to the other is carried as its bits (offset.w: the source's encoding, the destination's
-// in bits 4-7); alpha's 2 bits are the same in both.
+#if DEPTH != 1
+// A 32-bit colour's word as EDRAM holds it, by its kind (red in the low bits): 1 2:10:10:10 unsigned
+// normalised, 2 the 7e3 2:10:10:10 (a 3-bit exponent biased by 3 over a 7-bit mantissa, [0, 32), 0
+// the denormals, the mantissa times 2^-9), both with alpha's 2 bits on top; 3 8:8:8:8; 4 16:16 float;
+// 5 32-bit float. A tile one target of a kind wrote and another of another kind (or a depth target)
+// reads is carried as its bits: each host format here holds its kind's values exactly, so the word
+// comes back as it was. (Far Cry 3 clears its 7e3 light buffer by writing depth over its EDRAM, as
+// a 4x surface of half the width; carried as values, or not at all, the buffer kept earlier frames'
+// light, tile by tile, and lit everything.)
 uint to_7e3(float f) {
     f = clamp(f, 0.0, 31.875);
     const uint bits = floatBitsToUint(f);
@@ -84,10 +88,21 @@ float from_7e3(uint v) {
     const uint e = (v >> 7) & 7u, m = v & 0x7fu;
     return e != 0u ? ldexp(1.0 + float(m) / 128.0, int(e) - 3) : float(m) / 512.0;
 }
-uint field_of(float c, int encoding) { return encoding == 1 ? uint(roundEven(clamp(c, 0.0, 1.0) * 1023.0)) : to_7e3(c); }
-float value_of(uint v, int encoding) { return encoding == 1 ? float(v) / 1023.0 : from_7e3(v); }
-vec4 recode(vec4 c, int from, int to) {
-    return vec4(value_of(field_of(c.r, from), to), value_of(field_of(c.g, from), to), value_of(field_of(c.b, from), to), c.a);
+uint unorm10(float c) { return uint(roundEven(clamp(c, 0.0, 1.0) * 1023.0)); }
+uint word_of(vec4 c, int kind) {
+    const uint alpha = uint(roundEven(clamp(c.a, 0.0, 1.0) * 3.0)) << 30;
+    if (kind == 1) return unorm10(c.r) | unorm10(c.g) << 10 | unorm10(c.b) << 20 | alpha;
+    if (kind == 2) return to_7e3(c.r) | to_7e3(c.g) << 10 | to_7e3(c.b) << 20 | alpha;
+    if (kind == 4) return packHalf2x16(c.rg);
+    if (kind == 5) return floatBitsToUint(c.r);
+    return packUnorm4x8(c);
+}
+vec4 colour_of(uint w, int kind) {
+    if (kind == 1) return vec4(vec3(uvec3(w, w >> 10, w >> 20) & 0x3ffu) / 1023.0, float(w >> 30) / 3.0);
+    if (kind == 2) return vec4(from_7e3(w & 0x3ffu), from_7e3((w >> 10) & 0x3ffu), from_7e3((w >> 20) & 0x3ffu), float(w >> 30) / 3.0);
+    if (kind == 4) return vec4(unpackHalf2x16(w), 0.0, 1.0);
+    if (kind == 5) return vec4(uintBitsToFloat(w), 0.0, 0.0, 1.0);
+    return unpackUnorm4x8(w);
 }
 #endif
 
@@ -124,20 +139,25 @@ void main() {
     // a 32-bit float rounds to 16777216, 2^24, and shifted over the stencil it was gone: every
     // white clear came out as red alone (to 2026-12-11; Dishonored's had read as "depth 0", Mass
     // Effect's character creator lit Shepard red).
-    const uint d24 = offset.w == 1 ? float24(FETCH(source).r) : uint(roundEven(clamp(FETCH(source).r, 0.0, 1.0) * 16777215.0));
+    // offset.w: the depth's format (bit 0: 20e4), the destination's kind of word above it (0: 8:8:8:8).
+    const uint d24 = (offset.w & 15) == 1 ? float24(FETCH(source).r) : uint(roundEven(clamp(FETCH(source).r, 0.0, 1.0) * 16777215.0));
     const uint word = d24 << 8 | (FETCH(source_stencil).r & 0xffu);
-    colour = vec4(uvec4(word, word >> 8, word >> 16, word >> 24) & 0xffu) / 255.0;
+    const int kind = (offset.w >> 4) & 15;
+    colour = colour_of(word, kind == 0 ? 3 : kind);
 #elif DEPTH == 3
     // The other way (DEPTH 2's inverse): an 8:8:8:8 colour's word read as a depth sample's, the stencil
     // its red byte, the depth's 24 bits green, blue and alpha (24-bit normalised, or 20e4 where
     // offset.w is 1, the destination's format). Far Cry 3 puts its depth and stencil back into EDRAM so,
     // by drawing them as colour over the depth target's tiles; its lighting then tests that stencil.
-    const uvec4 b = uvec4(roundEven(clamp(FETCH(source), 0.0, 1.0) * 255.0));
-    const uint d24 = b.g | b.b << 8 | b.a << 16;
-    gl_FragDepth = offset.w == 1 ? min(from_20e4(d24), 1.0) : float(d24) / 16777215.0;
-    gl_FragStencilRefARB = int(b.r);
+    // offset.w: the destination's depth format (bit 0: 20e4), the source's kind of word above it (0: 8:8:8:8).
+    const int kind = (offset.w >> 4) & 15;
+    const uint word = word_of(FETCH(source), kind == 0 ? 3 : kind);
+    const uint d24 = word >> 8;
+    gl_FragDepth = (offset.w & 15) == 1 ? min(from_20e4(d24), 1.0) : float(d24) / 16777215.0;
+    gl_FragStencilRefARB = int(word & 0xffu);
 #else
     colour = FETCH(source);
-    if (offset.w != 0) colour = recode(colour, offset.w & 15, (offset.w >> 4) & 15);
+    // offset.w: the source's kind of word, the destination's above it (0: the same format, as it is).
+    if (offset.w != 0) colour = colour_of(word_of(colour, offset.w & 15), (offset.w >> 4) & 15);
 #endif
 }

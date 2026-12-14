@@ -295,7 +295,12 @@ private:
     // half floats (reported), whose steps near 32 are 1/32.
     static inline bool fixed_as_float32 = false;
     // edram_sync: a colour target's bits into another of the other 2:10:10:10 encoding (xenos_edram_copy.frag's code; 0 none).
-    static u32 colour_recode(const target &from, const target &to);
+    // A colour target's kind of EDRAM word, where its host format holds that word's values exactly
+    // (xenos_edram_copy.frag word_of): 1 2:10:10:10, 2 7e3, 3 8:8:8:8, 4 16:16 float, 5 32-bit float;
+    // 0 none modelled (a depth target, a 64-bit one, 8:8:8:8 gamma, 16:16 fixed).
+    u32 word_kind(const target &t);
+    // Two colour targets of other kinds of word: the source's kind, the destination's above it (0: none).
+    u32 colour_recode(const target &from, const target &to);
     // XBOX360_RESOLVE_DUMP: a traced resolve's picture written to that folder (the count numbers them).
     struct readback;
     void dump_resolve(const readback &r, const u32 *pixels);
@@ -570,6 +575,7 @@ private:
             u32 width{}, height{}, colour_width{}, colour_height{}, draw{};
             bool colour_half{}; // 16:16:16:16 float (else 8:8:8:8)
             bool colour_packed10{}; // 10:10:10:2 words
+            bool colour_f32{};      // four 32-bit floats (16:16 and 16:16:16:16 fixed point held so)
         };
         std::vector<target_dump> dumps;
         // For XBOX360_RENDER_TIMES: each command's kind (0 draw, 1 resolve with a copy, 2 clear).

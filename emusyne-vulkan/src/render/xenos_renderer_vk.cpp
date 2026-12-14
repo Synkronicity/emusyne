@@ -1201,11 +1201,16 @@ bool xenos_renderer::blendable(VkFormat color) {
 // unsigned normalised (format 2, the host's 10:10:10:2) and 7e3 (3, 0xC, half floats here). The code
 // the copy's draw takes (xenos_edram_copy.frag): the source's encoding in bits 0-3, the
 // destination's in 4-7 (1 unsigned normalised, 2 7e3); 0 where none is needed.
+u32 xenos_renderer::word_kind(const target &t) {
+    if (t.depth) return 0;
+    const u32 k = t.format == 2 ? 1 : t.format == 3 || t.format == 0xc ? 2 : t.format == 0 ? 3 : t.format == 6 ? 4 : t.format == 0xe ? 5 : 0;
+    return k && t.img.format == color_format(t.format) ? k : 0;
+}
+
 u32 xenos_renderer::colour_recode(const target &from, const target &to) {
-    if (from.depth || to.depth || from.samples != to.samples) return 0;
-    const auto encoding = [](u32 format) -> u32 { return format == 2 ? 1 : format == 3 || format == 0xc ? 2 : 0; };
-    const u32 a = encoding(from.format), b = encoding(to.format);
-    return a && b && a != b ? a | b << 4 : 0;
+    const u32 a = word_kind(from), b = word_kind(to);
+    if (!a || !b || a == b || (from.samples != to.samples && !vk->sample_rate_shading)) return 0;
+    return a | b << 4;
 }
 
 VkFormat xenos_renderer::color_format(u32 format) {
@@ -1623,22 +1628,32 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
             // A depth target's samples into an 8:8:8:8 colour target: their bits, by drawing (Direct3D
             // clears a colour target by writing depth and stencil over its EDRAM: BioShock Infinite's
             // light masks, each light's).
-            const bool depth_bits = u.depth && !t.depth && t.format == 0 && t.img.format == TARGET_FORMAT &&
-                                    (u.samples == t.samples || vk->sample_rate_shading);
+            const bool depth_bits = u.depth && word_kind(t) && (u.samples == t.samples || vk->sample_rate_shading);
             // An 8:8:8:8 colour target's samples into a depth target: their bits as depth and stencil,
             // by drawing (the stencil exported). Far Cry 3 puts its depth and stencil back into EDRAM
             // so, drawing them as colour over the depth target's tiles, and its lighting draws only
             // where that stencil is 1; not carried over, the lighting drew nowhere and the cleared
             // EDRAM under it showed white from the cage scene on.
-            const bool colour_bits = !u.depth && t.depth && u.format == 0 && u.img.format == TARGET_FORMAT && vk->stencil_export &&
-                                     (u.samples == t.samples || vk->sample_rate_shading);
+            const bool colour_bits = word_kind(u) && t.depth && vk->stencil_export && (u.samples == t.samples || vk->sample_rate_shading);
             // (A 64-bit target's tiles hold half the samples a 32-bit one's do: between those the
             // bits would have to be reinterpreted, which is not modelled.)
-            // The other 2:10:10:10 encoding's tiles: carried over as bits, by drawing (colour_recode).
+            // Tiles of a colour target of another kind of word (another format, or MSAA mode too): carried
+            // over as bits, by drawing (colour_recode).
             const u32 recode = colour_recode(u, t);
             if (!depth_bits && !colour_bits && !recode && (u.depth != t.depth || u.img.format != t.img.format || wide_target(u.depth, u.format) != wide_target(t.depth, t.format) ||
                                 (u.samples != t.samples && !vk->sample_rate_shading))) {
-                report_unmodelled("xenos renderer", "EDRAM tiles a target of another kind, host format or bit width wrote last: not carried over (no reinterpretation of the bits modelled)");
+                // Each kind of pair said once, always: the source's depth bit, format and MSAA mode, the
+                // destination's the same from bit 8; with the first pair's places.
+                const u64 pair_kind = u64{u.depth} | u64{u.format & 15} << 1 | u64{u.msaa & 3} << 5 | u64{t.depth} << 8 |
+                                      u64{t.format & 15} << 9 | u64{t.msaa & 3} << 13;
+                report_unmodelled("xenos renderer", "EDRAM tiles a target of another kind, format, bit width or MSAA mode wrote last: not carried "
+                                                    "over (no reinterpretation of its bits modelled; the value: the source's depth bit, format << 1, "
+                                                    "MSAA << 5, the destination's the same from bit 8)", pair_kind);
+                static std::set<u64> told;
+                if (told.insert(pair_kind).second)
+                    std::fprintf(stderr, "[xenos sync] not carried over: %s base %u pitch %u msaa %u format %u %ux%u -> %s base %u pitch %u msaa %u format %u %ux%u\n",
+                                 u.depth ? "depth" : "colour", u.base, u.pitch, u.msaa, u.format, u.width, u.height, t.depth ? "depth" : "colour",
+                                 t.base, t.pitch, t.msaa, t.format, t.width, t.height);
                 if (tiles_log) ++tile_counts[from].second;
                 // XBOX360_SYNC_LOG: each pair of targets once, with the cause.
                 static const bool log = std::getenv("XBOX360_SYNC_LOG") != nullptr;
@@ -1688,7 +1703,7 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
             auto &list = copies[from];
             if (!list.empty()) {
                 VkImageCopy &p = list.back();
-                const bool same_offset = u.samples == t.samples && !depth_bits ? p.srcOffset.x - p.dstOffset.x == r.srcOffset.x - r.dstOffset.x &&
+                const bool same_offset = u.samples == t.samples && !depth_bits && !colour_bits ? p.srcOffset.x - p.dstOffset.x == r.srcOffset.x - r.dstOffset.x &&
                                                                      p.srcOffset.y - p.dstOffset.y == r.srcOffset.y - r.dstOffset.y
                                                                : p.srcOffset.x == r.srcOffset.x && p.srcOffset.y == r.srcOffset.y;
                 if (same_offset && p.dstOffset.y == r.dstOffset.y && p.extent.height == r.extent.height &&
@@ -1870,7 +1885,9 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
                 const auto code = recoded.find(from);
                 // The depth's format: a depth source's (its bits into colour), or the destination's (a
                 // colour source's bits into depth).
-                w[7] = static_cast<i32>(u.depth ? u.depth_format : t.depth ? t.depth_format : code != recoded.end() ? code->second : 0);
+                // Above it, the colour side's kind of word (word_kind).
+                w[7] = static_cast<i32>(u.depth ? u.depth_format | word_kind(t) << 4
+                                                : t.depth ? t.depth_format | word_kind(u) << 4 : code != recoded.end() ? code->second : 0);
                 bx0 = std::min(bx0, r.dstOffset.x);
                 by0 = std::min(by0, r.dstOffset.y);
                 bx1 = std::max(bx1, r.dstOffset.x + static_cast<i32>(r.extent.width));
@@ -1923,8 +1940,8 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
     }
     // The other encoding's tiles are another host format: they can only be drawn.
     for (const auto &[from, code] : recoded) {
-        report_unmodelled("xenos renderer", "EDRAM tiles a 2:10:10:10 target of the other encoding wrote last: not carried over "
-                                            "(it can only be drawn here, and that could not be done)");
+        report_unmodelled("xenos renderer", "EDRAM tiles a colour target of another kind of word wrote last: not carried over "
+                                            "(it can only be drawn here, and that could not be done)", code);
         copies.erase(from);
     }
     if (copies.empty()) {
@@ -2725,9 +2742,10 @@ void xenos_renderer::dump_targets(VkCommandBuffer cb, in_flight &slot, u32 draw,
                       VK_ACCESS_TRANSFER_READ_BIT, ds, VK_PIPELINE_STAGE_TRANSFER_BIT, tests);
     }
     const bool half = colour && colour->img.format == VK_FORMAT_R16G16B16A16_SFLOAT;
-    if (colour && colour->samples == VK_SAMPLE_COUNT_1_BIT && (colour->img.format == TARGET_FORMAT || colour->img.format == PACKED10_FORMAT || half) &&
-        make_buffer(VkDeviceSize{half ? 8u : 4u} * colour->width * colour->height, VK_BUFFER_USAGE_TRANSFER_DST_BIT, d.colour)) {
-        d.colour_width = colour->width, d.colour_height = colour->height, d.colour_half = half;
+    const bool f32 = colour && colour->img.format == VK_FORMAT_R32G32B32A32_SFLOAT;
+    if (colour && colour->samples == VK_SAMPLE_COUNT_1_BIT && (colour->img.format == TARGET_FORMAT || colour->img.format == PACKED10_FORMAT || half || f32) &&
+        make_buffer(VkDeviceSize{f32 ? 16u : half ? 8u : 4u} * colour->width * colour->height, VK_BUFFER_USAGE_TRANSFER_DST_BIT, d.colour)) {
+        d.colour_width = colour->width, d.colour_height = colour->height, d.colour_half = half, d.colour_f32 = f32;
         d.colour_packed10 = colour->img.format == PACKED10_FORMAT;
         const VkAccessFlags ca = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         image_barrier(cb, colour->img.handle, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ca,
@@ -2744,14 +2762,43 @@ void xenos_renderer::dump_targets(VkCommandBuffer cb, in_flight &slot, u32 draw,
 
 // The dumps' files: d<draw>_depth.pgm (the depth from its least to its greatest value present, the
 // range printed; d<draw>_depth.f32 its values), d<draw>_stencil.pgm (as stored), d<draw>_colour.ppm.
+// XBOX360_TARGET_DUMP_RECT=x0,y0,x1,y1: every file cropped to that rectangle (to dump each of many draws).
 void xenos_renderer::write_dumps(in_flight &slot) {
     const char *e = std::getenv("XBOX360_TARGET_DUMP");
     const std::string folder = e ? std::string(e, std::strcspn(e, ",")) : std::string(".");
+    static const std::array<u32, 4> rect = [] {
+        std::array<u32, 4> r{0, 0, ~0u, ~0u};
+        if (const char *c = std::getenv("XBOX360_TARGET_DUMP_RECT"))
+            for (u32 i = 0; i < 4 && *c; ++i) {
+                char *end{};
+                r[i] = static_cast<u32>(std::strtoul(c, &end, 10));
+                c = *end == ',' ? end + 1 : end;
+            }
+        return r;
+    }();
+    // Rows [y0, y1) and columns [x0, x1) of a w x h image of `bpp` bytes a pixel; its size in cw, ch.
+    const auto crop = [&](const u8 *px, u32 w, u32 h, size_t bpp, u32 &cw, u32 &ch) {
+        const u32 x0 = std::min(rect[0], w), y0 = std::min(rect[1], h), x1 = std::clamp(rect[2], x0, w), y1 = std::clamp(rect[3], y0, h);
+        cw = x1 - x0, ch = y1 - y0;
+        std::vector<u8> out(size_t{cw} * ch * bpp);
+        for (u32 y = 0; y < ch; ++y) std::memcpy(out.data() + size_t{y} * cw * bpp, px + (size_t{y0 + y} * w + x0) * bpp, size_t{cw} * bpp);
+        return out;
+    };
+    const auto write_raw = [&](const std::string &name, const void *px, u32 w, u32 h, size_t bpp) {
+        u32 cw, ch;
+        const std::vector<u8> out = crop(static_cast<const u8 *>(px), w, h, bpp, cw, ch);
+        if (FILE *f = std::fopen((folder + "/" + name).c_str(), "wb")) {
+            std::fwrite(out.data(), 1, out.size(), f);
+            std::fclose(f);
+        }
+    };
     for (auto &d : slot.dumps) {
         const auto write = [&](const std::string &name, const char *magic, u32 w, u32 h, const std::vector<u8> &px) {
+            u32 cw, ch;
+            const std::vector<u8> out = crop(px.data(), w, h, px.size() / (size_t{w} * h), cw, ch);
             if (FILE *f = std::fopen((folder + "/" + name).c_str(), "wb")) {
-                std::fprintf(f, "%s\n%u %u\n255\n", magic, w, h);
-                std::fwrite(px.data(), 1, px.size(), f);
+                std::fprintf(f, "%s\n%u %u\n255\n", magic, cw, ch);
+                std::fwrite(out.data(), 1, out.size(), f);
                 std::fclose(f);
             }
         };
@@ -2769,10 +2816,7 @@ void xenos_renderer::write_dumps(in_flight &slot) {
             write("d" + std::to_string(d.draw) + "_depth.pgm", "P5", d.width, d.height, zp);
             write("d" + std::to_string(d.draw) + "_stencil.pgm", "P5", d.width, d.height, sp);
             // The depth's values themselves: d<draw>_depth.f32, 32-bit floats row by row (host order).
-            if (FILE *f = std::fopen((folder + "/d" + std::to_string(d.draw) + "_depth.f32").c_str(), "wb")) {
-                std::fwrite(z, sizeof(float), n, f);
-                std::fclose(f);
-            }
+            write_raw("d" + std::to_string(d.draw) + "_depth.f32", z, d.width, d.height, sizeof(float));
             std::fprintf(stderr, "[xenos dump] draw %u depth %ux%u from %g to %g; stencil", d.draw, d.width, d.height, lo, hi);
             for (u32 v = 0, shown = 0; v < 256 && shown < 6; ++v)
                 if (counts[v]) std::fprintf(stderr, " %u:%u", v, counts[v]), ++shown;
@@ -2785,7 +2829,13 @@ void xenos_renderer::write_dumps(in_flight &slot) {
             const size_t n = size_t{d.colour_width} * d.colour_height;
             const u8 *p = static_cast<const u8 *>(d.colour.mapped);
             std::vector<u8> rgb(3 * n);
-            if (d.colour_half) {
+            if (d.colour_f32) {
+                // Floats as 0-1 to 0-255 (clamped), and the values themselves: d<draw>_colour.f32, four
+                // floats a pixel row by row.
+                const float *v = static_cast<const float *>(d.colour.mapped);
+                for (size_t i = 0; i < 3 * n; ++i) rgb[i] = static_cast<u8>(std::clamp(v[4 * (i / 3) + i % 3], 0.0f, 1.0f) * 255.0f + 0.5f);
+                write_raw("d" + std::to_string(d.draw) + "_colour.f32", v, d.colour_width, d.colour_height, 16);
+            } else if (d.colour_half) {
                 // Halves as 0-1 to 0-255 (clamped; the HDR's brighter values white).
                 const u16 *h = static_cast<const u16 *>(d.colour.mapped);
                 const auto to_float = [](u16 v) {
@@ -2796,10 +2846,7 @@ void xenos_renderer::write_dumps(in_flight &slot) {
                 for (size_t i = 0; i < 3 * n; ++i) rgb[i] = static_cast<u8>(std::clamp(to_float(h[4 * (i / 3) + i % 3]), 0.0f, 1.0f) * 255.0f + 0.5f);
                 // The values themselves, the brighter ones too: d<draw>_colour.f16, four halves a pixel row by
                 // row (host order; 7e3 and 16:16(:16:16) float targets are held so).
-                if (FILE *f = std::fopen((folder + "/d" + std::to_string(d.draw) + "_colour.f16").c_str(), "wb")) {
-                    std::fwrite(h, 8, n, f);
-                    std::fclose(f);
-                }
+                write_raw("d" + std::to_string(d.draw) + "_colour.f16", h, d.colour_width, d.colour_height, 8);
             } else if (d.colour_packed10) {
                 // 10:10:10:2 words: each 10-bit value's top 8 bits.
                 const u32 *w = static_cast<const u32 *>(d.colour.mapped);
