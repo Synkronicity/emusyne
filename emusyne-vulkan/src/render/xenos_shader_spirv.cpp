@@ -149,7 +149,34 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
            outputs_found && parameters == (pixel ? 0u : 1u);
 }
 
-std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u32 interpolators, u32 param_gen, bool kills) const {
+namespace {
+// XBOX360_PS_PROBE=hash:step:register[:scale[:bias]] (a debugging aid): the pixel shader of that hash (the
+// extent log's ps) ends after that step (UCODE::listing's number, outside any loop), its colour 0 that temporary
+// times scale plus bias (1 and 0 by default) and its other exports as the program left them: a target dump of
+// the draw shows the register at every pixel. One replay a step bisects where a value goes wrong.
+struct ps_probe {
+    u64 hash{};
+    u32 step{}, reg{};
+    float scale{1}, bias{};
+};
+const ps_probe &probe_named() {
+    static const ps_probe p = [] {
+        ps_probe q;
+        const char *e = std::getenv("XBOX360_PS_PROBE");
+        if (!e) return q;
+        char *end{};
+        q.hash = std::strtoull(e, &end, 16);
+        if (*end == ':') q.step = static_cast<u32>(std::strtoul(end + 1, &end, 0));
+        if (*end == ':') q.reg = static_cast<u32>(std::strtoul(end + 1, &end, 0));
+        if (*end == ':') q.scale = std::strtof(end + 1, &end);
+        if (*end == ':') q.bias = std::strtof(end + 1, &end);
+        return q;
+    }();
+    return p;
+}
+} // namespace
+
+std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u32 interpolators, u32 param_gen, bool kills, u64 hash) const {
     if (exporter)
         for (const auto &st : program.steps)
             if (st.what == UCODE::step::kind::loop_start || st.what == UCODE::step::kind::texture_fetch) return {};
@@ -305,7 +332,17 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
         std::unordered_map<i32, u32> guard_values;
     };
     std::vector<open_loop> loops;
+    const ps_probe &probe = probe_named();
+    const bool probing = pixel && probe.hash && hash == probe.hash && probe.reg < 64;
     for (size_t n = 0; n < program.steps.size(); ++n) {
+        if (probing && n == size_t{probe.step} + 1 && loops.empty()) {
+            const u32 scale = bound++, bias = bound++;
+            const u32 sf = float_constant(probe.scale), bf = float_constant(probe.bias);
+            put(constants, OpConstantComposite, {type_vec4, scale, sf, sf, sf, sf});
+            put(constants, OpConstantComposite, {type_vec4, bias, bf, bf, bf, bf});
+            out[0] = call(vector_first + UCODE::V_MAD, {r[probe.reg], scale, bias});
+            break;
+        }
         const auto &st = program.steps[n];
         // A predicated step's writes: the new value where p0 is its condition, the old elsewhere;
         // a guarded one's, the new value where its guard is met.

@@ -81,6 +81,9 @@ struct core {
     // XBOX360_WAIT_REASONS=1: the waits' reasons (hex numbers blanked) counted with their time;
     // printed and cleared by print_wait_reasons (the profile's end).
     static void print_wait_reasons(double seconds);
+    // The INTERRUPTs a second by what their callbacks waited for (ram_job_kind; 0 none: raised at once) and
+    // how long, printed and cleared with the profile (seconds 0: cleared only, as it begins).
+    static void print_interrupt_waits(double seconds);
     static void clear_wait_reasons();
     // By hook: 0 settle (a wait), 1 flush (a resolve's batch handed over), 2 write_later.
     std::array<std::atomic<u64>, 3> renderer_calls{}, renderer_call_ticks{};
@@ -90,6 +93,15 @@ struct core {
     std::atomic<u64> frame{0};
     // XBOX360_DUMP: the draw packets dumped as they run (xenos_dump.h).
     std::unique_ptr<dump_writer> dumper;
+    // The destinations of the dump's resolves, each with the RAM write log's stamp as it was made: while the CPU
+    // has written none of it since, its bytes are the replay's to make (its own resolves), not dumped.
+    struct dump_resolved {
+        u32 begin{}, bytes{};
+        u64 stamp{};
+        // Stamped (in RAM, pending no more); a stamp of 0 then: the log could not watch it (dumped).
+        bool stamped{};
+    };
+    std::vector<dump_resolved> dump_written;
     // A frontend's capture (the 360 Render Inspector): a dump of `frames` frames from the next frame
     // begun, to `path`, with EDRAM's seeds beside it. Asked from the frontend's thread while no
     // capture runs: the command processor's next draw opens it (on its own thread, which owns the
@@ -241,6 +253,28 @@ private:
     // query's write, a write after the renderer (write_later). What a CPU can see of the GPU's work:
     // an INTERRUPT's callback waits for it alone (not for draws into EDRAM after it).
     u64 ram_job{};
+    // What made it: 1 a resolve into RAM, 2 a memory export, 3 a query's write, 4 a write after the renderer.
+    u8 ram_job_kind{};
+    // The newest job handed over whose commands write RAM themselves (ram_job's kinds 1-3), and its kind.
+    u64 data_job{};
+    u8 data_job_kind{};
+    // The newest whose writes a callback could meet in memory it reuses: a resolve into RAM, a memory export or a
+    // write after the renderer (not a query's result alone), and its kind. What an INTERRUPT waits for
+    // (XBOX360_INTERRUPT_QUERIES=1: ram_job, its queries' results too).
+    u64 sync_job{};
+    u8 sync_job_kind{};
+    [[nodiscard]] bool batch_has_sync() const;
+    // The CP's memory writes waiting for the GPU's writes into RAM before them (a fence's word written
+    // after the resolves, exports and query results before it): each its job (data_job then), its
+    // physical address and word (swapped as RAM holds it). Made in order once their jobs are done
+    // (apply_late_writes, from raise_late and settle_pending); a write with none pending is made at once.
+    struct late_write {
+        u64 job{};
+        u32 at{}, word{};
+    };
+    std::deque<late_write> late_writes;
+    // `all`: every one (the renderer settled), else those whose jobs are done.
+    void apply_late_writes(bool all);
     // The batch being recorded holds a command that writes RAM (as ram_job's).
     [[nodiscard]] bool batch_writes_ram() const;
     // The newest job handed to the renderer, of any kind. (XBOX360_EAGER_IDLE and _FLUSH, handing a
@@ -275,6 +309,9 @@ private:
         u64 job{};
         u32 mask{};
         u64 deadline{~0ull};
+        // For print_interrupt_waits: what it waits for, and when (the host counter).
+        u8 kind{};
+        u64 pushed{};
     };
     std::deque<late_interrupt> late_interrupts;
     bool raise_late(char *why, size_t why_size);

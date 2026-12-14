@@ -11,6 +11,7 @@
 #include <string>
 
 #include "helpers/ram_write_log.h"
+#include "component/gpu/coherence/source_check.h"
 #include "helpers/report_unmodelled.h"
 #include "helpers/test_env.h"
 #include "xenos_cp.h"
@@ -70,7 +71,8 @@ void core::reset() {
     if (port.kept_pages) port.kept_pages(port.context, 0, static_cast<u32>(std::min<u64>(port.ram_size, 0xffffffffu)), false);
     pending.clear();
     late_interrupts.clear();
-    pending_job = handed_job = ram_job = 0;
+    late_writes.clear();
+    pending_job = handed_job = ram_job = data_job = sync_job = 0;
     jobs_unsettled = false;
     textures = {};
     batch_resolves = false;
@@ -130,6 +132,12 @@ double trace_ms() {
 }
 } // namespace
 
+bool core::batch_has_sync() const {
+    return std::any_of(commands.begin(), commands.end(), [](const render_command &c) {
+        return (c.what == render_command::kind::resolve && !c.keep) || c.what == render_command::kind::memory_export;
+    });
+}
+
 bool core::batch_writes_ram() const {
     return std::any_of(commands.begin(), commands.end(), [](const render_command &c) {
         return (c.what == render_command::kind::resolve && !c.keep) || c.what == render_command::kind::memory_export ||
@@ -160,9 +168,18 @@ bool core::flush_batch(u32 why) {
     u64 f0, f1;
     asm volatile("mrs %0, cntvct_el0" : "=r"(f0));
     const bool writes_ram = batch_writes_ram();
+    u8 sync_kind = 0;
+    for (auto c = commands.rbegin(); c != commands.rend() && !sync_kind; ++c)
+        sync_kind = c->what == render_command::kind::resolve && !c->keep ? 1 : c->what == render_command::kind::memory_export ? 2 : 0;
+    u8 kind = 0;
+    if (writes_ram)
+        for (auto c = commands.rbegin(); c != commands.rend() && !kind; ++c)
+            kind = c->what == render_command::kind::resolve && !c->keep ? 1 : c->what == render_command::kind::memory_export ? 2
+                 : c->what == render_command::kind::zpd ? 3 : 0;
     pending_job = renderer.flush(renderer.context, commands);
     handed_job = std::max(handed_job, pending_job);
-    if (writes_ram) ram_job = pending_job;
+    if (writes_ram) ram_job = data_job = pending_job, ram_job_kind = data_job_kind = kind;
+    if (sync_kind) sync_job = pending_job, sync_job_kind = sync_kind;
     asm volatile("mrs %0, cntvct_el0" : "=r"(f1));
     renderer_ticks.fetch_add(f1 - f0, std::memory_order_relaxed);
     renderer_calls[1].fetch_add(1, std::memory_order_relaxed);
@@ -325,7 +342,8 @@ bool core::settle_pending(const char *reason, char *why, size_t why_size) {
         ++r.count;
         r.ticks += t1 - t0;
     }
-    // Everything handed over is done: the interrupts that waited for it raised.
+    // Everything handed over is done: the writes and interrupts that waited for it made and raised.
+    if (ok) apply_late_writes(true);
     return ok && (late_interrupts.empty() || raise_late(why, why_size));
 }
 
@@ -357,7 +375,27 @@ bool core::ram_write(u32 address, u32 value, char *why, size_t why_size, bool no
     // once: the CP's progress, not the GPU's work).
     static const bool rptr_late = test_env("XBOX360_RPTR_LATE") != nullptr;
     if ((address != rb_rptr_addr || rptr_late) && jobs_unsettled && !now) {
-        if (async_resolves.load(std::memory_order_relaxed) && renderer.write_later) {
+        // XBOX360_FENCES_AFTER_ALL=1: after every job handed over (as before 2026-12-14), else only after the
+        // jobs that write RAM themselves (data_job): what a CPU can see of the GPU's work before it. Draws
+        // into EDRAM it cannot see, and their inputs were copied as they were recorded. Far Cry 3 writes
+        // ~2,100 such words a second and calls back after them ~170 times; each waited for every draw
+        // before it, 3.5 ms.
+        static const bool after_all = test_env("XBOX360_FENCES_AFTER_ALL") && test_env("XBOX360_FENCES_AFTER_ALL")[0] == '1';
+        if (!after_all && async_resolves.load(std::memory_order_relaxed) && renderer.finished) {
+            if (batch_resolves || zpd_unhanded || batch_writes_ram()) flush_batch(3);
+            const u32 word = gpu_swap(value, address);
+            if (late_writes.empty() && (!data_job || renderer.finished(renderer.context, data_job))) {
+                // None pending: made now (below).
+            } else {
+                if (draw_trace && tracing.load(std::memory_order_relaxed))
+                    std::fprintf(stderr, "[xenos cp] memory write %08x = %08x (after the GPU's writes into RAM)\n", address, value);
+                late_writes.push_back({data_job, at, word});
+                ram_job = std::max(ram_job, data_job), ram_job_kind = data_job_kind;
+                if (deferred_writes.size() < DEFERRED_LIMIT || deferred_writes.contains(at & ~3u)) deferred_writes[at & ~3u] = word;
+                else deferred_overflow = true;
+                return true;
+            }
+        } else if (async_resolves.load(std::memory_order_relaxed) && renderer.write_later) {
             if (draw_trace && tracing.load(std::memory_order_relaxed))
                 std::fprintf(stderr, "[xenos cp] memory write %08x = %08x (after the renderer)\n", address, value);
             // After the batch being recorded, whose resolves and query writes come before it.
@@ -366,7 +404,7 @@ bool core::ram_write(u32 address, u32 value, char *why, size_t why_size, bool no
             asm volatile("mrs %0, cntvct_el0" : "=r"(w0));
             pending_job = renderer.write_later(renderer.context, at, gpu_swap(value, address));
             handed_job = std::max(handed_job, pending_job);
-            ram_job = pending_job;
+            ram_job = sync_job = pending_job, ram_job_kind = sync_job_kind = 4;
             if (deferred_writes.size() < DEFERRED_LIMIT || deferred_writes.contains(at & ~3u)) deferred_writes[at & ~3u] = gpu_swap(value, address);
             else deferred_overflow = true; // too many to list: any poll waits
             asm volatile("mrs %0, cntvct_el0" : "=r"(w1));
@@ -374,8 +412,7 @@ bool core::ram_write(u32 address, u32 value, char *why, size_t why_size, bool no
             renderer_calls[2].fetch_add(1, std::memory_order_relaxed);
             renderer_call_ticks[2].fetch_add(w1 - w0, std::memory_order_relaxed);
             return true;
-        }
-        if (!settle_pending("a CPU-visible write", why, why_size)) return false;
+        } else if (!settle_pending("a CPU-visible write", why, why_size)) return false;
     }
     // XBOX360_RESOLVE_TRACE=2: the CPU-visible writes packets make (not the read pointer's).
     if (draw_trace && address != rb_rptr_addr && tracing.load(std::memory_order_relaxed))
@@ -637,12 +674,51 @@ u32 hold_poll = 0;
 bool holding = false;
 } // namespace
 
+namespace {
+std::array<std::atomic<u64>, 5> interrupt_waits{}, interrupt_wait_ticks{};
+u64 counter_now() {
+    u64 t;
+    asm volatile("mrs %0, cntvct_el0" : "=r"(t));
+    return t;
+}
+} // namespace
+
+void core::print_interrupt_waits(double seconds) {
+    u64 hz;
+    asm volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    static const char *const KIND[5] = {"nothing (raised at once)", "a resolve into RAM", "a memory export", "a query's write", "a write after the renderer"};
+    for (u32 k = 0; k < 5; ++k) {
+        const u64 n = interrupt_waits[k].exchange(0), t = interrupt_wait_ticks[k].exchange(0);
+        if (n && seconds > 0) std::fprintf(stderr, "[xbox360 profile]   INTERRUPTs waiting for %s: %.1f a second, %.2f ms each\n", KIND[k], n / seconds, 1e3 * t / hz / n);
+    }
+}
+
+void core::apply_late_writes(bool all) {
+    bool any = false;
+    while (!late_writes.empty() && (all || !renderer.finished || renderer.finished(renderer.context, late_writes.front().job))) {
+        const late_write &w = late_writes.front();
+        u8 *p = port.ram + w.at;
+        for (u32 i = 0; i < 4; ++i) p[i] = static_cast<u8>(w.word >> (8 * i));
+        late_writes.pop_front();
+        any = true;
+    }
+    if (any && port.memory_written) port.memory_written(port.context);
+}
+
 bool core::raise_late(char *why, size_t why_size) {
+    // The writes before them first (an INTERRUPT's callback sees them).
+    if (!late_writes.empty()) apply_late_writes(false);
     while (!late_interrupts.empty() &&
            (!renderer.finished || renderer.finished(renderer.context, late_interrupts.front().job) ||
             (late_interrupts.front().deadline != ~0ull && port.gpu_clocks && port.gpu_clocks(port.context) >= late_interrupts.front().deadline))) {
         interrupt_raised = std::chrono::steady_clock::now();
         const u32 mask = late_interrupts.front().mask;
+        {
+            const auto &li = late_interrupts.front();
+            const u32 k = std::min<u32>(li.kind, 4);
+            interrupt_waits[k].fetch_add(1, std::memory_order_relaxed);
+            if (li.pushed) interrupt_wait_ticks[k].fetch_add(counter_now() - li.pushed, std::memory_order_relaxed);
+        }
         late_interrupts.pop_front();
         cpu_int_status.fetch_or(mask, std::memory_order_acq_rel);
         note_int('R', mask);
@@ -652,7 +728,7 @@ bool core::raise_late(char *why, size_t why_size) {
 }
 
 bool core::retry(char *why, size_t why_size) {
-    if (!late_interrupts.empty() && !raise_late(why, why_size)) return false;
+    if ((!late_interrupts.empty() || !late_writes.empty()) && !raise_late(why, why_size)) return false;
     if (!waiting) return true;
     waiting = false;
     return run(why, why_size);
@@ -687,7 +763,7 @@ bool core::run(char *why, size_t why_size) {
     } session{textures};
 
     if (!jsm::g_ram_write_log.active()) textures.forget_reads();
-    if (!late_interrupts.empty() && !raise_late(why, why_size)) return false;
+    if ((!late_interrupts.empty() || !late_writes.empty()) && !raise_late(why, why_size)) return false;
     if (halted()) {
         report_unmodelled("xenos CP", "the ring written while the micro-engine is halted (CP_ME_CNTL bit 28): held");
         return true;
@@ -1247,9 +1323,16 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             // XBOX360_INTERRUPT_WAIT_ALL=1: for every job before it, as before 2026-12-14.
             static const u64 hold_us = test_env("XBOX360_INTERRUPT_HOLD_US") ? std::strtoull(test_env("XBOX360_INTERRUPT_HOLD_US"), nullptr, 0) : 16000;
             static const bool wait_all = test_env("XBOX360_INTERRUPT_WAIT_ALL") && test_env("XBOX360_INTERRUPT_WAIT_ALL")[0] == '1';
+            // Not for a query's result alone (XBOX360_INTERRUPT_QUERIES=1: for those too): a game reads them by
+            // GetData, behind a fence, which waits for them (late_writes). Far Cry 3 calls back ~50 times a second
+            // after occlusion queries; each waited ~10 ms for the GPU to reach them, its ring held half the time.
+            static const bool queries = test_env("XBOX360_INTERRUPT_QUERIES") && test_env("XBOX360_INTERRUPT_QUERIES")[0] == '1';
             if (prompt_interrupts() && hold_us && port.gpu_clocks && renderer.finished) {
-                if (jobs_unsettled && (wait_all || batch_writes_ram()) && !flush_batch(6)) return false;
-                late_interrupts.push_back({wait_all ? pending_job : ram_job, mask, port.gpu_clocks(port.context) + hold_us * 500});
+                if (jobs_unsettled && (wait_all || (queries ? batch_writes_ram() : batch_has_sync())) && !flush_batch(6)) return false;
+                const u64 job = wait_all ? pending_job : queries ? ram_job : sync_job;
+                late_interrupts.push_back({job, mask, port.gpu_clocks(port.context) + hold_us * 500,
+                                           static_cast<u8>(renderer.finished(renderer.context, job) ? 0 : wait_all ? 4 : queries ? ram_job_kind : sync_job_kind),
+                                           counter_now()});
                 return raise_late(why, why_size) && skip_rest();
             }
             if (prompt_interrupts() && late_interrupts.empty()) {
@@ -1344,8 +1427,14 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
         // EDRAM as the dump begins, for its replay (edram_seeds): all before it drawn and its
         // resolves in RAM, then the renderer's targets written beside the dump.
         dumper->seeded = true;
+        dump_written.clear();
         if (renderer.snapshot) {
             if (!finish_commands(why, why_size)) return false;
+            // XBOX360_DUMP_RAM=1: RAM as it begins too (DUMP_RAM), everything before it drawn and resolved into it (a few
+            // hundred MB). Without it a replay starts from zeros and the bytes each event read: what it reads besides
+            // those it reports (xenos-replay's protected RAM), each a read the capture should note.
+            static const bool dump_ram = test_env("XBOX360_DUMP_RAM") && test_env("XBOX360_DUMP_RAM")[0] == '1';
+            if (dump_ram) dumper->seed_ram(port.ram, port.ram_size);
             char failed[256] = {};
             const std::string seeds = dumper->path + ".seeds";
             if (renderer.snapshot(renderer.context, seeds.c_str(), failed, sizeof failed))
@@ -1359,8 +1448,37 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
     // Dumped (xenos_dump.h): its inputs, then what it read once it has run.
     const auto words = [&](u32 n) { return loaded[n] ? std::span<const u32>(loaded[n]->words) : std::span<const u32>(); };
     dumper->begin(now, file.data(), words(0), words(1), initiator, dma_base, dma_size, front_address.load(std::memory_order_relaxed));
+    // The destinations still pending as it begins (their bytes not RAM's yet): not dumped as RAM holds them.
+    // XBOX360_DUMP_OWNED=0: dumped (as before 2026-12-14).
+    static const bool leave_owned = [] {
+        const char *v = test_env("XBOX360_DUMP_OWNED");
+        return !v || v[0] != '0';
+    }();
+    std::vector<std::pair<u32, u32>> owned;
+    auto &log = jsm::g_ram_write_log;
+    if (leave_owned) {
+        for (const auto &p : pending)
+            if (p.end > p.begin) owned.emplace_back(p.begin, static_cast<u32>(std::min<u64>(p.end - p.begin, 0xffffffffu)));
+        // And those the dump's resolves wrote that the CPU has not written since (the RAM write log's word): the
+        // replay's resolves make them. Without the log, dumped as RAM holds them.
+        // Each stamped once it is pending no more (its bytes put into RAM by the renderer, which the log counts as a
+        // write): from then on, the CPU's writes alone.
+        if (log.active() && !textures.session_open) log.begin_session(), textures.session_open = true;
+        for (auto &d : dump_written)
+            if (!d.stamp && std::none_of(pending.begin(), pending.end(), [&](const pending_surface &p) {
+                    return u64{p.begin} < u64{d.begin} + d.bytes && u64{d.begin} < p.end;
+                }))
+                d.stamp = coherence::source_check::log_watch(port.ram, port.ram_size, d.begin, d.bytes), d.stamped = true;
+        std::erase_if(dump_written, [&](const dump_resolved &d) {
+            return !log.in_session() || (d.stamped && (!d.stamp || !log.unwritten(port.ram + d.begin, d.bytes, d.stamp)));
+        });
+        for (const auto &d : dump_written) owned.emplace_back(d.begin, d.bytes);
+    }
+    last_resolve = {};
     const bool ran = draw_packet(initiator, dma_base, dma_size, why, why_size);
-    dumper->finish(port.ram, port.ram_size, ran, why);
+    dumper->finish(port.ram, port.ram_size, ran, why, owned);
+    if (leave_owned && last_resolve.second && u64{last_resolve.first} + last_resolve.second <= port.ram_size && log.active())
+        dump_written.push_back({last_resolve.first, last_resolve.second, 0, false});
     return ran;
 }
 

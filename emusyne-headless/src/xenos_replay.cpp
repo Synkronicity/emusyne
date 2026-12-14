@@ -52,6 +52,13 @@ i32 xenos_replay(i32 argc, char **argv) {
         if (!*end) break;
     }
     o.own_resolves = std::getenv("XBOX360_REPLAY_OWN_RESOLVES") != nullptr;
+    o.sync = std::getenv("XBOX360_REPLAY_SYNC") && std::getenv("XBOX360_REPLAY_SYNC")[0] == '1';
+    if (const char *e = std::getenv("XBOX360_REPLAY_PICTURE")) {
+        char *end{};
+        o.picture_address = static_cast<u32>(std::strtoul(e, &end, 16));
+        if (*end == ',') o.picture_pitch = static_cast<u32>(std::strtoul(end + 1, &end, 0));
+        if (*end == ',') o.picture_height = static_cast<u32>(std::strtoul(end + 1, &end, 0));
+    }
     // XBOX360_REPLAY_SKIP=a-b,c,...: the draws among those events not run.
     if (const char *e = std::getenv("XBOX360_REPLAY_SKIP")) {
         for (const char *p = e; *p;) {

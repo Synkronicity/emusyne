@@ -110,6 +110,32 @@ void dump_writer::record(u32 tag, const std::vector<u8> &payload) {
     std::fwrite(payload.data(), 1, payload.size(), file);
 }
 
+void dump_writer::seed_ram(const u8 *ram, u64 ram_size) {
+    if (!file || !ram) return;
+    std::vector<u8> payload;
+    put32(payload, DUMP_RAM_PAGE);
+    const size_t count_at = payload.size();
+    put32(payload, 0);
+    u32 pages = 0;
+    for (u64 at = 0; at + DUMP_RAM_PAGE <= ram_size; at += DUMP_RAM_PAGE) {
+        const u8 *p = ram + at;
+        bool zero = true;
+        for (u32 i = 0; i < DUMP_RAM_PAGE && zero; i += 8) {
+            u64 w;
+            std::memcpy(&w, p + i, 8);
+            zero = w == 0;
+        }
+        if (zero) continue;
+        put32(payload, static_cast<u32>(at));
+        put64(payload, blob(p, DUMP_RAM_PAGE));
+        ++pages;
+    }
+    for (u32 i = 0; i < 4; ++i) payload[count_at + i] = static_cast<u8>(pages >> (8 * i));
+    record(DUMP_RAM, payload);
+    std::fprintf(stderr, "[xenos dump] RAM as the dump begins: %u pages of 64 KB not all zeros (%llu MB of blobs so far)\n", pages,
+                 static_cast<unsigned long long>(blob_bytes >> 20));
+}
+
 u64 dump_writer::blob(const void *data, size_t size) {
     const u64 hash = XXH3_64bits(data, size) | 1; // never 0 (none)
     if (written.insert(hash).second) {
@@ -143,13 +169,24 @@ void dump_writer::begin(u64 frame, const u32 *registers, std::span<const u32> vs
     g_reads = &reads;
 }
 
-void dump_writer::finish(const u8 *ram, u64 ram_size, bool ran, const char *why) {
+void dump_writer::finish(const u8 *ram, u64 ram_size, bool ran, const char *why, const std::vector<std::pair<u32, u32>> &owned) {
     g_reads = nullptr;
     pending.ran = ran;
     if (!ran && why) pending.why = why;
+    const auto owned_joined = joined(std::vector<std::pair<u32, u32>>(owned));
     for (const auto &[at, bytes] : joined(std::move(reads.ranges))) {
         if (u64{at} + bytes > ram_size) continue;
-        pending.reads.push_back({at, bytes, blob(ram + at, bytes)});
+        // Its parts outside the pending resolves' destinations.
+        u64 from = at;
+        const u64 to = u64{at} + bytes;
+        for (const auto &[ob, on] : owned_joined) {
+            const u64 oe = u64{ob} + on;
+            if (oe <= from || ob >= to) continue;
+            if (ob > from) pending.reads.push_back({static_cast<u32>(from), static_cast<u32>(ob - from), blob(ram + from, ob - from)});
+            from = std::max(from, oe);
+            if (from >= to) break;
+        }
+        if (from < to) pending.reads.push_back({static_cast<u32>(from), static_cast<u32>(to - from), blob(ram + from, to - from)});
     }
     std::vector<u8> payload;
     put64(payload, pending.frame);
@@ -227,6 +264,13 @@ bool dump_file::load(const std::string &path, std::string &error) {
             const u32 why_size = get32();
             e.why.assign(reinterpret_cast<const char *>(all.data() + at), why_size);
             events.push_back(std::move(e));
+        } else if (tag == DUMP_RAM && size >= 8) {
+            ram_page_bytes = get32();
+            const u32 count = get32();
+            for (u32 n = 0; n < count && have(12); ++n) {
+                const u32 address = get32();
+                ram_pages.emplace_back(address, get64());
+            }
         }
         at = end;
     }

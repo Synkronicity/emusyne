@@ -194,7 +194,7 @@ VkShaderModule xenos_renderer::shader_pack::module_for(const xenos_renderer &ren
     const auto &generator = !s->pixel                     ? *renderer.vertex_generator
                             : s->program.exports_depth && (depth_export & 1) ? *renderer.depth_pixel_generator
                                                        : *renderer.pixel_generator;
-    const std::vector<u32> code = generator.module(s->program, interpolators, param_gen, !(depth_export & 2));
+    const std::vector<u32> code = generator.module(s->program, interpolators, param_gen, !(depth_export & 2), s->hash);
     VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     mi.codeSize = code.size() * 4;
     mi.pCode = code.data();

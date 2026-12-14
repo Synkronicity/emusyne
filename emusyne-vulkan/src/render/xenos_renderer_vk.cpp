@@ -1376,6 +1376,8 @@ struct job_times {
     double batches_gpu{}, batches_gpu_printed{};
     clock_point_holder last_print{};
     double targets{}, record{}, gpu{}, readback{}, empty_ms{}, waited{};
+    // Of record: binding the draws' textures (decodes, uploads, sets) and the loop recording the passes and draws.
+    double rec_textures{}, rec_draws{};
     // GPU timestamps (each slot's query pool): 0 at the start, 1 after the texture uploads, 2 + n
     // after command n.
     double period{};
@@ -1398,9 +1400,9 @@ struct job_times {
                              static_cast<unsigned long long>(v[i].second.n), v[i].second.ms / std::max<u64>(1, v[i].second.n), v[i].second.longest);
             by_shader.clear();
         }
-        std::fprintf(stderr, "[xenos times] %llu jobs, %llu commands, %llu resolves: targets %.0f ms, record %.0f ms, submit %.0f ms, fence waits %.0f ms, readback %.0f ms, empty submits %.0f ms; "
+        std::fprintf(stderr, "[xenos times] %llu jobs, %llu commands, %llu resolves: targets %.0f ms, record %.0f ms (textures %.0f, passes and draws %.0f), submit %.0f ms, fence waits %.0f ms, readback %.0f ms, empty submits %.0f ms; "
                      "GPU: uploads %.0f ms, %llu draws %.0f ms, resolves %.0f ms, clears %.0f ms; EDRAM copy regions %llu\n",
-                     (unsigned long long)jobs, (unsigned long long)commands, (unsigned long long)resolves, targets, record, gpu, waited, readback, empty_ms,
+                     (unsigned long long)jobs, (unsigned long long)commands, (unsigned long long)resolves, targets, record, rec_textures, rec_draws, gpu, waited, readback, empty_ms,
                      uploads_gpu, (unsigned long long)draws, draws_gpu, resolves_gpu, clears_gpu, (unsigned long long)edram_copies);
         if (whole) {
             const auto now = clock::now();
@@ -2006,7 +2008,7 @@ VkShaderModule xenos_renderer::shader_module(const X::shader &s, u32 interpolato
     const u64 key = mix(s.hash, interpolators | param_gen << 8 | depth_export << 16);
     if (const auto found = modules.find(key); found != modules.end()) return found->second;
     const auto &generator = !s.pixel ? *vertex_generator : s.program.exports_depth && (depth_export & 1) ? *depth_pixel_generator : *pixel_generator;
-    const std::vector<u32> code = generator.module(s.program, interpolators, param_gen, !(depth_export & 2));
+    const std::vector<u32> code = generator.module(s.program, interpolators, param_gen, !(depth_export & 2), s.hash);
     VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     mi.codeSize = code.size() * 4;
     mi.pCode = code.data();
@@ -4322,6 +4324,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             decode_cache.erase(oldest);
         }
     }
+    const auto tr0 = job_times::clock::now();
     for (size_t n = 0; n < commands.size(); ++n) {
         auto &bound = textures[n];
         bound.images.fill({dummy_sampler, dummy_texture.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
@@ -4412,6 +4415,21 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 // Keyed by the newest write over its own bytes (range_version), not its copy's.
                 const u32 texture_end = static_cast<u32>(std::min<u64>(
                     u64{address} + (faces > 1 ? u64{stride} * faces : X::surface_bytes(tf, pitch, height, tiled)), 0xffffffffu));
+                // The whole texture in that copy: a texture whose bytes run past the copy holding its first one would read
+                // past its end (another copy's bytes, or none).
+                if (u64{overlay ? c.texture_overlay_end[slot] : texture_end} > u64{home_base} + home->size) {
+                    static u32 said = 0;
+                    if (said < 40) {
+                        ++said;
+                        u32 others = 0;
+                        for (const auto &[b, m] : walked)
+                            if (u64{b} < texture_end && u64{b} + m.size > u64{home_base} + home->size) ++others;
+                        std::fprintf(stderr, "[xenos renderer] a texture at %08x-%08x (format %u %ux%u) decoded from a GPU copy at %08x-%08llx that "
+                                             "ends before it; %u other copies hold its rest\n",
+                                     address, texture_end, tf, width, height, home_base, static_cast<unsigned long long>(u64{home_base} + home->size), others);
+                    }
+                    report_unmodelled("xenos renderer", "a texture read from a resolve's GPU copy that ends before the texture does", address);
+                }
                 // XBOX360_RANGE_KEYS=0: by the copy's write serial, as before.
                 static const bool range_keys = [] {
                     const char *v = std::getenv("XBOX360_RANGE_KEYS");
@@ -4443,9 +4461,22 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                     vkEndCommandBuffer(cb);
                     return false;
                 }
-                // Kept across batches where it can be (a whole texture from one copy), else freed with this batch.
+                // Kept across batches where it can be (a whole texture from one copy), else freed with this batch. An
+                // overlay the command processor keyed (its bytes, the resolves over it): kept under that key as a
+                // texture is (texture_cache), bound by it from then on, freed when the command processor drops it.
                 const bool keep_decode = !overlay && decode_cache_budget;
-                if (!keep_decode) made.images.push_back(d.img);
+                const bool keyed_overlay = overlay && c.texture_keys[slot];
+                if (keyed_overlay) {
+                    const size_t bytes = size_t{width} * rows * host_bytes(host);
+                    if (const auto old = texture_cache.find(c.texture_keys[slot]); old != texture_cache.end()) {
+                        texture_cache_bytes -= old->second.bytes;
+                        made.images.push_back(old->second.img);
+                    }
+                    texture_cache[c.texture_keys[slot]] = {d.img, batch_number, bytes};
+                    texture_cache_bytes += bytes;
+                } else if (!keep_decode) {
+                    made.images.push_back(d.img);
+                }
                 made.buffers.push_back(d.texels);
                 if (overlay) {
                     const auto &bytes = c.memory[static_cast<size_t>(c.textures[slot])].bytes;
@@ -5048,6 +5079,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         }
         drop(c);
     }
+    const auto tr1 = job_times::clock::now();
 
     struct pending_resolve {
         size_t command{};
@@ -5119,6 +5151,14 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         std::vector<std::pair<u32, gpu_memory>> joined;
         const auto [lo, hi] = place_resolve(memories, dest, need, c.chain, joined);
         const u32 base = static_cast<u32>(lo), size = static_cast<u32>(hi - lo);
+        // XBOX360_ENCODE_LOG=address (a debugging aid): each resolve into that destination, how its GPU copy is placed.
+        if (static const char *log_at = std::getenv("XBOX360_ENCODE_LOG"); log_at && std::strtoul(log_at, nullptr, 16) == dest) {
+            std::fprintf(stderr, "[xenos encode log] resolve into %08x (%u bytes, captured %zu): chain %d keep %d; copy %08x+%x; joined:", dest, need,
+                         c.memory.empty() ? size_t{0} : c.memory[0].bytes.size(), int(c.chain), int(c.keep), base, size);
+            for (const auto &[b, old] : joined)
+                std::fprintf(stderr, " %08x+%x (kept %d, put off %zu)", b, old.size, int(old.kept), old.pending.size());
+            std::fprintf(stderr, "\n");
+        }
         gpu_memory m{{}, size, ++memory_writes, c.serial, c.recorded_tick, c.keep};
         for (const auto &[b, old] : joined)
             if (old.recorded && (!m.recorded || old.recorded < m.recorded)) m.recorded = old.recorded;
@@ -5465,6 +5505,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             if (n) drop(commands[n - 1]);
         }
     } last_drops{drop_kept, commands};
+    const auto tr2 = job_times::clock::now();
     for (size_t n = 0; n < commands.size(); ++n) {
         if (n) drop_kept(commands[n - 1]);
         last_drops.n = n + 1;
@@ -6365,6 +6406,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             vkCmdDraw(cb, rectangles ? count / 3 * 6 : count, 1, 0, 0);
         }
     }
+    const auto tr3 = job_times::clock::now();
     if (current) {
         vkCmdEndRenderPass(cb);
         phase(PHASE_OTHER);
@@ -6573,6 +6615,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
     if (times.on) {
         times.targets += job_times::ms(t0, t1);
         times.record += job_times::ms(t1, t2);
+        times.rec_textures += job_times::ms(tr0, tr1);
+        times.rec_draws += job_times::ms(tr2, tr3);
         times.gpu += job_times::ms(t2, t3);
         times.commands += commands.size();
         times.resolves += resolves.size();

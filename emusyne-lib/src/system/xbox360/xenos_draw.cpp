@@ -209,6 +209,17 @@ bool copy_memory(const u8 *ram, u64 ram_size, u32 address, u32 bytes, render_com
                              v.second / 1048576.0, places[w].size(), distinct_bytes / 1048576.0);
             }
             std::fprintf(stderr, "\n");
+            // The places that copied the most bytes, of each kind.
+            for (const auto &[w, m] : places) {
+                std::vector<std::pair<u64, std::pair<u32, u32>>> top;
+                for (const auto &[at, times] : m) top.push_back({u64{times} * at.second, at});
+                std::sort(top.rbegin(), top.rend());
+                std::fprintf(stderr, "[xenos copy]   %s, the most:", w.c_str());
+                for (size_t i = 0; i < top.size() && i < 6; ++i)
+                    std::fprintf(stderr, " %08x+%x x%llu (%.0f MB);", top[i].second.first, top[i].second.second,
+                                 static_cast<unsigned long long>(top[i].first / top[i].second.second), top[i].first / 1048576.0);
+                std::fprintf(stderr, "\n");
+            }
             by_what.clear();
             places.clear();
             total = 0;
@@ -741,7 +752,10 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                 const u64 n = ++seen[key];
                 if (n == 1 || n == 100 || n == 10000) std::fprintf(stderr, "[xenos link] %llu: %s\n", static_cast<unsigned long long>(n), key);
             }
-            if (!link && gpu_memory_on()) {
+            // XBOX360_NO_PENDING_AT=address (a debugging aid): a texture there never decoded from a GPU copy (settled
+            // and read from RAM instead), to tell that path's decode from the rest.
+            static const u32 no_pending_at = test_env("XBOX360_NO_PENDING_AT") ? static_cast<u32>(std::strtoul(test_env("XBOX360_NO_PENDING_AT"), nullptr, 16)) : 0;
+            if (!link && gpu_memory_on() && !(no_pending_at && no_pending_at == address)) {
                 // Every pending resolve it overlaps kept in one of the renderer's GPU copies (one
                 // region), its bytes within the range that region's pending resolves span: decoded
                 // there from what the resolves wrote.
@@ -768,7 +782,60 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                     // laid over them from the copy.
                     out.texture_overlay_begin[slot] = static_cast<u32>(std::max<u64>(lo, address));
                     out.texture_overlay_end[slot] = static_cast<u32>(std::min<u64>(hi, u64{address} + bytes));
-                    if (!copy_memory(ram, ram_size, address, bytes, out, out.textures[slot], "a texture", why, why_size)) return false;
+                    // Keyed as a texture is (XBOX360_OVERLAY_KEYS=0: not, copied for each draw as before
+                    // 2026-12-14): by its bytes in RAM (the write log's key), the pending resolves over it
+                    // (each a serial: what the copy's range holds) and the range. The renderer keeps its
+                    // decode under the key (texture_cache): a draw naming a key the index holds binds that,
+                    // copied and decoded only when one of those changes. Far Cry 3 renders one 64x64 cell of a
+                    // 1024x1024 atlas a frame; each of ~50 draws a frame reading the atlas had copied its 4 MB,
+                    // the renderer uploading and decoding it again (2.6 GB a second).
+                    static const bool overlay_keys = [] {
+                        const char *v = test_env("XBOX360_OVERLAY_KEYS");
+                        return !v || v[0] != '0';
+                    }();
+                    if (texture_index *idx = held_textures; idx && overlay_keys) {
+                        const u32 faces = slices, stride = faces > 1 ? slice_gap : 0;
+                        const u64 layout_words[3] = {u64{c[1] & 0xff} | u64{pitch} << 8 | u64{tiled} << 40 | u64{faces} << 41,
+                                                     u64{width} << 32 | height, stride | texture_decode_bits(c) << 32};
+                        const u64 seed = XXH3_64bits(layout_words, sizeof layout_words) ^ 0x6f7665726c6179ull;
+                        u64 key = kept_region_key(*idx, idx->run, 65536, ram, ram_size, address, bytes, seed, "an overlaid texture", idx->log_kept,
+                                                  idx->hashed);
+                        for (const auto &p : unsettled)
+                            if (u64{address} < p.end && u64{address} + bytes > p.begin) {
+                                const u64 w[3] = {key, p.serial, u64{p.begin} << 32 | p.end};
+                                key = XXH3_64bits(w, sizeof w);
+                            }
+                        {
+                            const u64 w[2] = {key, u64{out.texture_overlay_begin[slot]} << 32 | out.texture_overlay_end[slot]};
+                            key = XXH3_64bits(w, sizeof w) | 1;
+                        }
+                        out.texture_keys[slot] = key;
+                        if (const auto have = idx->held.find(key); have != idx->held.end()) {
+                            // Held: bound by its key alone.
+                            have->second.used = ++idx->use;
+                            out.texture_pending[slot] = 0;
+                            out.texture_overlay_begin[slot] = out.texture_overlay_end[slot] = 0;
+                            continue;
+                        }
+                        if (!copy_memory(ram, ram_size, address, bytes, out, out.textures[slot], "an overlaid texture", why, why_size)) return false;
+                        const u64 decoded = u64{width} * height * faces * 4;
+                        idx->held[key] = {decoded, ++idx->use};
+                        idx->held_bytes += decoded;
+                        idx->added.push_back(key);
+                        if (const auto again = std::find(idx->dropped.begin(), idx->dropped.end(), key); again != idx->dropped.end())
+                            idx->dropped.erase(again);
+                        while (idx->held_bytes > texture_index::LIMIT && idx->held.size() > 1) {
+                            auto oldest = idx->held.begin();
+                            for (auto it = idx->held.begin(); it != idx->held.end(); ++it)
+                                if (it->second.used < oldest->second.used) oldest = it;
+                            if (oldest->first == key) break;
+                            idx->held_bytes -= oldest->second.bytes;
+                            idx->dropped.push_back(oldest->first);
+                            idx->held.erase(oldest);
+                        }
+                        continue;
+                    }
+                    if (!copy_memory(ram, ram_size, address, bytes, out, out.textures[slot], "an overlaid texture", why, why_size)) return false;
                     continue;
                 }
             }
@@ -844,7 +911,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                 have->second.used = ++idx->use;
                 continue;
             }
-            if (!copy_memory(ram, ram_size, address, bytes, out, out.textures[slot], "a texture", why, why_size)) return false;
+            if (!copy_memory(ram, ram_size, address, bytes, out, out.textures[slot], "a texture (new key)", why, why_size)) return false;
             if (mip_count && !copy_memory(ram, ram_size, mip_address, mip_bytes, out, out.texture_mips[slot], "a texture's mips", why, why_size))
                 return false;
             // The renderer's from this draw on; the least recently used dropped past the limit.

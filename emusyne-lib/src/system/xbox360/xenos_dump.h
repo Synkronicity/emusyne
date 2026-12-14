@@ -14,7 +14,11 @@
 //   2 an event: the frame (u64); the initiator, VGT_DMA_BASE, VGT_DMA_SIZE and the front buffer's
 //     base (u32 each); the vertex and pixel shaders' blobs (u64 each, 0 none); the registers it
 //     changed (a count, then index and value); the ranges read (a count, then address, size and
-//     blob); whether it ran (u32 1) or stopped the machine (0), and why (a count, then its bytes).
+//     blob); whether it ran (u32 1) or stopped the machine (0), and why (a count, then its bytes);
+//   3 RAM as the dump began (before its first event): the page size (u32), a count, then each page that is not
+//     all zeros, its address (u32) and blob (u64). A replay starts from it, as from the EDRAM seeds: the GPU's
+//     reads the capture did not note (and those of memory the dump's resolves own) find the guest's bytes, not
+//     zeros. (Dumps from before 2026-12-14 have none: their replays start from zeros.)
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -39,7 +43,7 @@ inline void note_read(u32 address, u64 bytes) {
     if (g_reads && bytes) g_reads->ranges.emplace_back(address, static_cast<u32>(bytes));
 }
 
-constexpr u32 DUMP_VERSION = 1, DUMP_BLOB = 1, DUMP_EVENT = 2;
+constexpr u32 DUMP_VERSION = 1, DUMP_BLOB = 1, DUMP_EVENT = 2, DUMP_RAM = 3, DUMP_RAM_PAGE = 65536;
 
 struct dump_event {
     u64 frame{};
@@ -81,8 +85,14 @@ struct dump_writer {
     // A draw packet's inputs before it runs; its reads are noted while it runs (g_reads).
     void begin(u64 frame, const u32 *registers, std::span<const u32> vs_words, std::span<const u32> ps_words, u32 initiator,
                u32 dma_base, u32 dma_size, u32 front);
-    // After it: the ranges' bytes as RAM holds them now, and the record written.
-    void finish(const u8 *ram, u64 ram_size, bool ran, const char *why);
+    // RAM as the dump begins (DUMP_RAM): once, before the first event.
+    void seed_ram(const u8 *ram, u64 ram_size);
+    // After it: the ranges' bytes as RAM holds them now, and the record written. Not those in `owned`: the
+    // destinations of resolves still pending as the packet began, whose bytes are the renderer's (its GPU copies)
+    // and not yet RAM's. A replay runs those resolves itself and keeps what they wrote there; RAM's stale bytes
+    // restored over it had undone them (Far Cry 3's G-buffer: the left half's floor wiped by the right half's
+    // resolve, its destination captured as RAM held it, in every replay).
+    void finish(const u8 *ram, u64 ram_size, bool ran, const char *why, const std::vector<std::pair<u32, u32>> &owned = {});
     std::string path;
     u64 events{}, blob_bytes{};
     // EDRAM as the dump began has been written beside it (edram_seeds), or tried; a frontend's
@@ -108,6 +118,9 @@ struct dump_file {
     u32 register_count{};
     std::unordered_map<u64, std::vector<u8>> blobs;
     std::vector<dump_event> events;
+    // RAM as the dump began (DUMP_RAM): each page not all zeros, by address; empty in older dumps.
+    std::vector<std::pair<u32, u64>> ram_pages;
+    u32 ram_page_bytes{};
     bool load(const std::string &path, std::string &error);
 };
 

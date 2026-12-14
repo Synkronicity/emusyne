@@ -3878,6 +3878,7 @@ void core::profile_begin() {
     profile_write = gpu_write_ticks.load(std::memory_order_relaxed);
     profile_renderer_wait = xenos_gpu.cp.renderer_ticks.load(std::memory_order_relaxed);
     xenos_gpu.cp.clear_wait_reasons();
+    xenos_gpu.cp.print_interrupt_waits(0);
     profile_device = {device_runs.load(std::memory_order_relaxed), device_polls.load(std::memory_order_relaxed),
                       device_steps.load(std::memory_order_relaxed)};
     {
@@ -3956,6 +3957,7 @@ void core::profile_end() {
                      1000.0 * (gpu_write_ticks.load(std::memory_order_relaxed) - profile_write) / hz / secs,
                      1000.0 * (xenos_gpu.cp.renderer_ticks.load(std::memory_order_relaxed) - profile_renderer_wait) / hz / secs);
         xenos_gpu.cp.print_wait_reasons(secs);
+        xenos_gpu.cp.print_interrupt_waits(secs);
         for (u32 k = 0; k < 3; ++k) {
             static const char *const HOOK[3] = {"waits", "hand-overs", "writes after"};
             const u64 n = xenos_gpu.cp.renderer_calls[k].load(std::memory_order_relaxed);
@@ -4206,6 +4208,24 @@ u32 core::finish_frame() {
     ++frames;
     xenos_gpu.cp.frame.store(frames, std::memory_order_relaxed);
     if (xenos_gpu.cp.dumper) xenos_gpu.cp.dumper->frame_ended(frames);
+    // XBOX360_RAM_DUMP_AT=trigger,path (a debugging aid): once the trigger file appears, RAM as this frame's end
+    // leaves it written to path (once): a frame a watcher picks from the stills, the guest's and resolves' bytes.
+    if (static const char *dump_at = test_env("XBOX360_RAM_DUMP_AT"); dump_at && ram) {
+        static bool done = false;
+        static const std::string trigger = std::string(dump_at).substr(0, std::string(dump_at).find(','));
+        static const std::string out = std::string(dump_at).find(',') == std::string::npos ? std::string()
+                                                                                         : std::string(dump_at).substr(std::string(dump_at).find(',') + 1);
+        if (!done && !out.empty())
+            if (FILE *t = std::fopen(trigger.c_str(), "rb")) {
+                std::fclose(t);
+                done = true;
+                if (FILE *f = std::fopen(out.c_str(), "wb")) {
+                    const size_t written = std::fwrite(ram, 1, RAM_SIZE, f);
+                    std::fclose(f);
+                    std::fprintf(stderr, "[xbox360] frame %llu: RAM written to %s (%zu bytes)\n", static_cast<unsigned long long>(frames), out.c_str(), written);
+                }
+            }
+    }
     if (!profile_trigger.empty() && profile_from == ~0ull - 1)
         if (FILE *f = std::fopen(profile_trigger.c_str(), "rb")) {
             std::fclose(f);

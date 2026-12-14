@@ -24,8 +24,9 @@ public:
     static constexpr u32 NO_PARAM_GEN = 0xff;
     // kills: a pixel shader's kill instructions discard (else they set their results alone: a
     // depth-only draw's, whose pixel shader the chip does not run for colour or kills).
+    // hash: the shader's (XENOS::shader::hash), for XBOX360_PS_PROBE (0: none named).
     [[nodiscard]] std::vector<u32> module(const XBOX360::XENOS::UCODE::program &program, u32 interpolators, u32 param_gen = NO_PARAM_GEN,
-                                          bool kills = true) const;
+                                          bool kills = true, u64 hash = 0) const;
     // When the translator was built: a driver's pipeline cache made before is dropped (its pipelines
     // hold another build's code, and MoltenVK would compile them all at every start).
     static u64 build_stamp();

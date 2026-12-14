@@ -36,6 +36,15 @@ struct xenos_replay_options {
     // A read inside a destination this replay resolved keeps the replay's bytes (what its own
     // resolves made), not the dumped run's.
     bool own_resolves{};
+    // The command processor as the machine runs it in real time (async_resolves): resolves handed over and not
+    // waited for, textures read from them decoded from the renderer's GPU copies, resolves kept on the GPU,
+    // encodes put off; the live paths a game's draws take. sync (XBOX360_REPLAY_SYNC=1): every resolve waited
+    // for and in RAM before the next command, textures read from RAM (as replays ran before 2026-12-14).
+    bool sync{};
+    // XBOX360_REPLAY_PICTURE=address,pitch,height: the surface each frame's picture is read from (an 8:8:8:8 one,
+    // tiled), where the dump's front buffer is not the game's picture (0: the front buffer, else the last large
+    // 8:8:8:8 resolve).
+    u32 picture_address{}, picture_pitch{}, picture_height{};
     // The command processor's resolve and draw traces (XBOX360_RESOLVE_TRACE's).
     bool resolve_trace{}, draw_trace{};
     // An event a line, where given: its frame, what it was, and for a resolve its destination's
@@ -64,6 +73,8 @@ struct xenos_replay_summary {
     // resolve in the dump): their bytes, and those where the dumped run's differ from the replay's
     // (how far the replay strays from the console's run; 0 where it draws exactly what it drew).
     u64 own_reads{}, own_bytes{}, own_differ{};
+    // Reads of RAM the dump did not give (XBOX360_REPLAY_PROTECT): each one the capture should have noted.
+    u64 missed_reads{};
     // Why an event stopped the replay, where one did.
     std::string stopped;
 };

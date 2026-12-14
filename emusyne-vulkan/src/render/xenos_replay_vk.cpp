@@ -2,12 +2,20 @@
 
 #ifdef JSM_VULKAN
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <unordered_map>
+#include <csignal>
+#include <sys/mman.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/ucontext.h>
+#endif
 
 #include "render/vk_context.h"
 #include "render/xenos_host_renderer_vk.h"
@@ -35,6 +43,48 @@ bool front_picture(const u8 *ram, u32 address, u32 pitch, u32 height, std::vecto
         }
     return true;
 }
+// Protected RAM (XBOX360_REPLAY_PROTECT, on by default): every page the replay has not been given (an event's
+// reads, the dump's RAM, its own resolves' writes) unreadable; a read of one is one the capture did not note,
+// recorded here (the page then opened: the replay goes on with zeros there) and reported at the end.
+struct protected_ram {
+    u8 *base{};
+    size_t page{};
+    std::vector<u8> known; // a page given (written or restored)
+    struct miss {
+        u32 address{};
+        long event{};
+    };
+    static constexpr size_t MISS_LIMIT = 4096;
+    miss misses[MISS_LIMIT];
+    std::atomic<size_t> missed{0};
+    std::atomic<long> event{-1};
+    struct sigaction old_segv{}, old_bus{};
+};
+protected_ram *g_protected{};
+
+void protected_fault(int sig, siginfo_t *info, void *context) {
+    protected_ram *p = g_protected;
+    const auto *addr = static_cast<const u8 *>(info->si_addr);
+    if (p && addr >= p->base && addr < p->base + RAM_BYTES) {
+        const size_t index = static_cast<size_t>(addr - p->base) / p->page;
+        bool write = false;
+#if defined(__APPLE__) && defined(__aarch64__)
+        const auto *uc = static_cast<const ucontext_t *>(context);
+        write = (uc->uc_mcontext->__es.__esr >> 6) & 1; // a data abort's WnR
+#endif
+        mprotect(p->base + index * p->page, p->page, PROT_READ | PROT_WRITE);
+        if (!write && !p->known[index]) {
+            const size_t n = p->missed.fetch_add(1, std::memory_order_relaxed);
+            if (n < protected_ram::MISS_LIMIT) p->misses[n] = {static_cast<u32>(addr - p->base), p->event.load(std::memory_order_relaxed)};
+        }
+        p->known[index] = 1;
+        return;
+    }
+    // Not the replay's RAM: as it would have been.
+    struct sigaction &old = sig == SIGBUS ? p->old_bus : p->old_segv;
+    sigaction(sig, &old, nullptr);
+}
+
 } // namespace
 
 int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summary, std::string &error) {
@@ -48,14 +98,14 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
     }
     std::fprintf(stderr, "xenos-replay: %zu events, %zu blobs\n", dump.events.size(), dump.blobs.size());
     // RAM as the console's: zeros (pages made as written), each event's reads put back.
-    u8 *ram = static_cast<u8 *>(std::calloc(RAM_BYTES, 1));
-    if (!ram) {
+    u8 *ram = static_cast<u8 *>(mmap(nullptr, RAM_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0));
+    if (ram == MAP_FAILED) {
         error = "no memory for RAM";
         return 1;
     }
     struct ram_owner {
         u8 *p;
-        ~ram_owner() { std::free(p); }
+        ~ram_owner() { munmap(p, RAM_BYTES); }
     } owner{ram};
     auto cp = std::make_unique<X::core>();
     cp->port.ram = ram;
@@ -68,6 +118,10 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
         return 1;
     }
     if (o.wireframe) renderer.set_wireframe(true);
+    cp->async_resolves.store(!o.sync, std::memory_order_relaxed);
+    // None kept on the GPU, as none were while the dump was made (core::keep_paused).
+    cp->keep_resolves = false;
+    std::fprintf(stderr, "xenos-replay: resolves %s\n", o.sync ? "waited for (XBOX360_REPLAY_SYNC=1)" : "handed over as the machine's are (real time)");
     // EDRAM as the dump began (edram_seeds), where it was written.
     const std::string seeds_path = o.dump + ".seeds";
     if (o.seeds && std::filesystem::exists(seeds_path)) {
@@ -76,6 +130,49 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
         if (!seeds->load(seeds_path, why) || !renderer.seed(seeds, why)) std::fprintf(stderr, "xenos-replay: not seeded: %s\n", why.c_str());
         else summary.seeded = true;
     }
+    // RAM as the dump began (DUMP_RAM), where it has it: the guest's bytes before the first event.
+    // XBOX360_REPLAY_RAM_SEED=0: from zeros (each event's reads alone, as before 2026-12-14).
+    if (const char *v = std::getenv("XBOX360_REPLAY_RAM_SEED"); !v || v[0] != '0') {
+        size_t seeded_pages = 0;
+        for (const auto &[address, blob] : dump.ram_pages) {
+            const auto found = dump.blobs.find(blob);
+            if (found == dump.blobs.end() || u64{address} + found->second.size() > RAM_BYTES) continue;
+            std::memcpy(ram + address, found->second.data(), found->second.size());
+            ++seeded_pages;
+        }
+        std::fprintf(stderr, "xenos-replay: RAM as the dump began: %zu pages%s\n", seeded_pages,
+                     dump.ram_pages.empty() ? " (the dump has none: from zeros)" : "");
+    }
+    // Every page it has not been given made unreadable (XBOX360_REPLAY_PROTECT=0: not).
+    std::unique_ptr<protected_ram> guard;
+    if (const char *v = std::getenv("XBOX360_REPLAY_PROTECT"); !v || v[0] != '0') {
+        guard = std::make_unique<protected_ram>();
+        guard->base = ram;
+        guard->page = static_cast<size_t>(getpagesize());
+        guard->known.assign(RAM_BYTES / guard->page, 0);
+        for (const auto &[address, blob] : dump.ram_pages)
+            if (const auto found = dump.blobs.find(blob); found != dump.blobs.end())
+                for (size_t a = address; a < address + found->second.size() && a < RAM_BYTES; a += guard->page) guard->known[a / guard->page] = 1;
+        for (size_t i = 0; i < guard->known.size(); ++i)
+            if (!guard->known[i]) mprotect(ram + i * guard->page, guard->page, PROT_NONE);
+        g_protected = guard.get();
+        struct sigaction sa{};
+        sa.sa_sigaction = protected_fault;
+        sa.sa_flags = SA_SIGINFO;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGSEGV, &sa, &guard->old_segv);
+        sigaction(SIGBUS, &sa, &guard->old_bus);
+    }
+    // A range about to be written by the replay itself (an event's reads put back): given.
+    const auto give = [&](u32 address, u32 bytes) {
+        if (!guard || !bytes) return;
+        const size_t first = address / guard->page, last = (u64{address} + bytes - 1) / guard->page;
+        for (size_t i = first; i <= last && i < guard->known.size(); ++i)
+            if (!guard->known[i]) {
+                mprotect(ram + i * guard->page, guard->page, PROT_READ | PROT_WRITE);
+                guard->known[i] = 1;
+            }
+    };
     std::unordered_map<u64, std::shared_ptr<const X::shader>> shaders;
     const auto shader = [&](u64 blob, bool pixel) -> std::shared_ptr<const X::shader> {
         if (!blob) return nullptr;
@@ -94,8 +191,16 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
     u64 frame = dump.events.empty() ? 0 : dump.events[0].frame;
     std::vector<u32> rgba;
     const auto frame_done = [&] {
-        const front_surface &shown = front.pitch ? front : last_big;
+        const front_surface named{o.picture_address, o.picture_pitch, o.picture_height};
+        const front_surface &shown = named.pitch ? named : front.pitch ? front : last_big;
         ++summary.frames;
+        // (Under protected RAM, a picture over pages the replay was never given is not read: the tool's own
+        // read is not the GPU's, and would open them.)
+        if (guard && shown.pitch) {
+            const u64 bytes = u64{(shown.pitch + 31) & ~31u} * ((shown.height + 31) & ~31u) * 4;
+            for (u64 a = shown.address; a < u64{shown.address} + bytes && a < RAM_BYTES; a += guard->page)
+                if (!guard->known[a / guard->page]) return;
+        }
         if (o.frame_done && shown.pitch && front_picture(ram, shown.address, shown.pitch, shown.height, rgba))
             o.frame_done(frame, shown.pitch, shown.height, rgba);
     };
@@ -107,6 +212,7 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
     int status = 0;
     for (size_t n = 0; n < dump.events.size(); ++n) {
         if (o.cancel && o.cancel->load(std::memory_order_relaxed)) break;
+        if (guard) guard->event.store(static_cast<long>(n), std::memory_order_relaxed);
         const X::dump_event &e = dump.events[n];
         ++summary.events;
         if (e.frame != frame) {
@@ -142,6 +248,7 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
                 for (size_t i = 0; i < r.bytes; ++i) summary.own_differ += ram[r.address + i] != found->second[i];
             }
             if (own && o.own_resolves) continue;
+            give(r.address, r.bytes);
             std::memcpy(ram + r.address, found->second.data(), r.bytes);
         }
         cp->forget_texture_reads();
@@ -251,16 +358,23 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
             break;
         }
         if (cp->last_resolve.second) {
-            // Its destination as it is now: waited for, its bytes in RAM (the replay's resolves are
-            // not left pending).
+            // Its destination as it is now. As the machine runs, its bytes are the renderer's until it is
+            // waited for: hashed (results) and written (resolve_bytes) only once waited for, which
+            // XBOX360_REPLAY_RESOLVES does here (that replay waits at every resolve, as a synchronous one).
             const auto [at, bytes] = cp->last_resolve;
             resolved.emplace_back(at, bytes);
-            const u64 hash = u64{at} + bytes <= RAM_BYTES ? XXH3_64bits(ram + at, bytes) : 0;
+            bool settled = o.sync;
+            if (!settled && o.resolve_bytes) {
+                char settle_why[512] = {};
+                settled = cp->finish_commands(settle_why, sizeof settle_why);
+                if (!settled) std::fprintf(stderr, "xenos-replay: %s\n", settle_why);
+            }
+            const u64 hash = settled && u64{at} + bytes <= RAM_BYTES ? XXH3_64bits(ram + at, bytes) : 0;
             if (o.results)
                 std::fprintf(o.results, "%zu frame %llu resolve %08x %u bytes %016llx\n", n, static_cast<unsigned long long>(e.frame), at, bytes,
                              static_cast<unsigned long long>(hash));
             ++summary.resolves;
-            if (o.resolve_bytes && u64{at} + bytes <= RAM_BYTES) o.resolve_bytes(n, at, ram + at, bytes);
+            if (o.resolve_bytes && settled && u64{at} + bytes <= RAM_BYTES) o.resolve_bytes(n, at, ram + at, bytes);
             const u32 base = cp->file[X::CTX::RB_COPY_DEST_BASE] & 0x1ffff000u, pitch = cp->file[X::CTX::RB_COPY_DEST_PITCH] & 0x3fff,
                       height = (cp->file[X::CTX::RB_COPY_DEST_PITCH] >> 16) & 0x3fff;
             const u32 info = cp->file[X::CTX::RB_COPY_DEST_INFO];
@@ -291,6 +405,29 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
     }
     frame_done();
     renderer.detach();
+    if (guard) {
+        sigaction(SIGSEGV, &guard->old_segv, nullptr);
+        sigaction(SIGBUS, &guard->old_bus, nullptr);
+        g_protected = nullptr;
+        const size_t n = std::min(guard->missed.load(), protected_ram::MISS_LIMIT);
+        summary.missed_reads = guard->missed.load();
+        if (n) {
+            // By page: the first event that read it, how many reads.
+            std::map<u32, std::pair<long, u32>> pages;
+            for (size_t i = 0; i < n; ++i) {
+                auto &[first, count] = pages.try_emplace(guard->misses[i].address & ~u32(guard->page - 1), guard->misses[i].event, 0).first->second;
+                ++count;
+            }
+            std::fprintf(stderr, "xenos-replay: %zu reads of RAM the dump did not give (the capture missed them), %zu pages:\n", guard->missed.load(), pages.size());
+            size_t shown = 0;
+            for (const auto &[page, v] : pages) {
+                if (++shown > 40) break;
+                std::fprintf(stderr, "xenos-replay:   %08x (first at event %ld)\n", page, v.first);
+            }
+        } else {
+            std::fprintf(stderr, "xenos-replay: no reads of RAM the dump did not give\n");
+        }
+    }
     return status;
 }
 #endif
