@@ -41,9 +41,16 @@ i32 xenos_replay(i32 argc, char **argv) {
     // resolve's image).
     o.resolve_trace = std::getenv("XBOX360_RESOLVE_TRACE") != nullptr;
     o.draw_trace = o.resolve_trace && std::getenv("XBOX360_RESOLVE_TRACE")[0] == '2';
-    o.show = std::getenv("XBOX360_REPLAY_SHOW") ? std::atol(std::getenv("XBOX360_REPLAY_SHOW")) : -1;
-    o.show_last = o.show;
-    if (const char *e = std::getenv("XBOX360_REPLAY_SHOW"); e && std::strchr(e, '-')) o.show_last = std::atol(std::strchr(e, '-') + 1);
+    // XBOX360_REPLAY_SHOW=a,b-c,...: those events shown (results.txt gives each draw event its draw number).
+    for (const char *p = std::getenv("XBOX360_REPLAY_SHOW"); p && *p;) {
+        char *end{};
+        const long a = std::strtol(p, &end, 10);
+        if (end == p) break;
+        const long b = *end == '-' ? std::strtol(end + 1, &end, 10) : a;
+        o.show.push_back({a, b});
+        p = *end == ',' ? end + 1 : end;
+        if (!*end) break;
+    }
     o.own_resolves = std::getenv("XBOX360_REPLAY_OWN_RESOLVES") != nullptr;
     // XBOX360_REPLAY_SKIP=a-b,c,...: the draws among those events not run.
     if (const char *e = std::getenv("XBOX360_REPLAY_SKIP")) {
@@ -71,7 +78,17 @@ i32 xenos_replay(i32 argc, char **argv) {
                            static_cast<int>(width * 4)))
             ++pngs;
     };
-    // XBOX360_REPLAY_RESOLVES=1: each 8:8:8:8 resolve's destination too, as r<event>_<address>.png.
+    // XBOX360_REPLAY_RESOLVES=1: each 8:8:8:8 resolve's destination too, as r<event>_<address>.png, and
+    // every resolve's destination bytes as RAM holds them, any format, as r<event>_<address>.bin.
+    if (std::getenv("XBOX360_REPLAY_RESOLVES"))
+        o.resolve_bytes = [&](size_t event, u32 address, const u8 *bytes, u32 size) {
+            char name[64];
+            std::snprintf(name, sizeof name, "/r%05zu_%08x.bin", event, address);
+            if (FILE *f = std::fopen((out_dir + name).c_str(), "wb")) {
+                std::fwrite(bytes, 1, size, f);
+                std::fclose(f);
+            }
+        };
     if (std::getenv("XBOX360_REPLAY_RESOLVES"))
         o.resolve_done = [&](size_t event, u64, u32 address, u32 width, u32 height, bool, const std::vector<u32> &rgba) {
             char name[64];

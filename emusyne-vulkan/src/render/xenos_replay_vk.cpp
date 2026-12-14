@@ -122,7 +122,7 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
         for (const auto &r : e.reads) {
             const auto found = dump.blobs.find(r.blob);
             if (found == dump.blobs.end() || found->second.size() != r.bytes || u64{r.address} + r.bytes > RAM_BYTES) continue;
-            if (static_cast<long>(n) >= o.show && static_cast<long>(n) <= o.show_last) {
+            if (o.showing(n)) {
                 // How the dumped run's bytes differ from what this replay's own work left there.
                 size_t differ = 0, first = ~size_t{0};
                 for (size_t i = 0; i < r.bytes; ++i)
@@ -148,7 +148,7 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
         cp->last_resolve = {};
         why[0] = 0;
         const u32 mode = cp->file[X::CTX::RB_MODECONTROL] & 7;
-        if (static_cast<long>(n) >= o.show && static_cast<long>(n) <= o.show_last) {
+        if (o.showing(n)) {
             {
                 const auto fr = [&](u32 r) { return std::bit_cast<float>(cp->file[r]); };
                 std::fprintf(stderr, "[replay show] event %zu: VTE %08x clip %08x mode %08x depth info %08x depthcontrol %08x vtx %08x woff %08x; viewport scale %g %g %g offset %g %g %g\n", n,
@@ -236,6 +236,7 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
             for (const auto &[i, f] : overrides)
                 for (u32 k = 0; k < 4; ++k) cp->file[X::render_command::ALU_BASE + 4 * (256 + i) + k] = std::bit_cast<u32>(f[k]);
         }
+        const long draws_before = X::captured_draws();
         const bool ran = cp->draw(e.initiator, e.dma_base, e.dma_size, why, sizeof why);
         if (!ran) {
             const bool same = !e.ran && e.why == why;
@@ -259,6 +260,7 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
                 std::fprintf(o.results, "%zu frame %llu resolve %08x %u bytes %016llx\n", n, static_cast<unsigned long long>(e.frame), at, bytes,
                              static_cast<unsigned long long>(hash));
             ++summary.resolves;
+            if (o.resolve_bytes && u64{at} + bytes <= RAM_BYTES) o.resolve_bytes(n, at, ram + at, bytes);
             const u32 base = cp->file[X::CTX::RB_COPY_DEST_BASE] & 0x1ffff000u, pitch = cp->file[X::CTX::RB_COPY_DEST_PITCH] & 0x3fff,
                       height = (cp->file[X::CTX::RB_COPY_DEST_PITCH] >> 16) & 0x3fff;
             const u32 info = cp->file[X::CTX::RB_COPY_DEST_INFO];
@@ -270,8 +272,12 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
                 o.resolve_done(n, e.frame, base, pitch, height, e.front && base == e.front, rgba);
             }
         } else {
-            if (o.results)
-                std::fprintf(o.results, "%zu frame %llu %s\n", n, static_cast<unsigned long long>(e.frame), mode == 6 ? "resolve (no copy)" : "draw");
+            // A draw's number as the extent log and the target dumps count it (none where it was not captured).
+            if (o.results) {
+                if (mode != 6 && X::captured_draws() > draws_before)
+                    std::fprintf(o.results, "%zu frame %llu draw %ld\n", n, static_cast<unsigned long long>(e.frame), draws_before);
+                else std::fprintf(o.results, "%zu frame %llu %s\n", n, static_cast<unsigned long long>(e.frame), mode == 6 ? "resolve (no copy)" : "draw");
+            }
             ++summary.draws;
         }
         if (!e.ran) {

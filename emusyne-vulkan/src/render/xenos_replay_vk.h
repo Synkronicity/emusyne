@@ -26,8 +26,13 @@ struct xenos_replay_options {
     std::vector<std::pair<size_t, size_t>> skip;
     // That event's shaders (their words), each texture fetch's constant, and the pixel shader's
     // float constants c0-c31 printed; and how its reads differ from what the replay left there.
-    long show{-1};
-    long show_last{-1}; // XBOX360_REPLAY_SHOW=a-b: every event from show to show_last
+    // XBOX360_REPLAY_SHOW=a,b-c,...: those events, each range's every one.
+    std::vector<std::pair<long, long>> show;
+    [[nodiscard]] bool showing(size_t n) const {
+        for (const auto &[a, b] : show)
+            if (static_cast<long>(n) >= a && static_cast<long>(n) <= b) return true;
+        return false;
+    }
     // A read inside a destination this replay resolved keeps the replay's bytes (what its own
     // resolves made), not the dumped run's.
     bool own_resolves{};
@@ -44,6 +49,9 @@ struct xenos_replay_options {
     // byte, its red and blue swap applied): its event, frame, address, size, and whether it is the
     // buffer the scan-out showed at that event.
     std::function<void(size_t event, u64 frame, u32 address, u32 width, u32 height, bool front, const std::vector<u32> &rgba)> resolve_done;
+    // Every resolve's destination bytes as RAM holds them once it is done (any format): what a CPU
+    // reading them sees.
+    std::function<void(size_t event, u32 address, const u8 *bytes, u32 size)> resolve_bytes;
     // Set (from another thread) to stop between events.
     const std::atomic<bool> *cancel{};
 };

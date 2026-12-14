@@ -502,6 +502,7 @@ bool screen_extent(const shader &s, u64 met, const render_command &out, const u8
     return true;
 }
 
+long extent_draw = 0;
 // The textures a shader's fetches read: 2D, 8, 8:8:8:8, DXT or 32-bit float, unsigned and normalised so far.
 bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render_command &out, char *why, size_t why_size) {
     for (const auto &st : s.program.steps) {
@@ -977,7 +978,6 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
         if (!off && screen_extent(*out.vs, out.vs_met, out, ram, ram_size, x1, y1)) out.extent_x1 = x1, out.extent_y1 = y1;
         // XBOX360_EXTENT_LOG=n: the first n draws' extents (0 where none), by their order.
         static long extent_log = test_env("XBOX360_EXTENT_LOG") ? std::atol(test_env("XBOX360_EXTENT_LOG")) : 0;
-        static long extent_draw = 0;
         // XBOX360_EXTENT_ONLY=a,b (a bisecting aid): extents for draws a to b-1 only.
         static long only_a = -1, only_b = -1;
         static const bool only = [] {
@@ -989,15 +989,21 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
             return true;
         }();
         if (only && (extent_draw < only_a || extent_draw >= only_b)) out.extent_x1 = out.extent_y1 = 0;
-        // XBOX360_TARGET_DUMP=folder,n,n...: the depth, stencil and first colour target the nth
-        // draws (by the same order) see, read back before they draw (the renderer's files).
-        static const std::vector<long> dumps = [] {
-            std::vector<long> v;
+        // XBOX360_TARGET_DUMP=folder,n,a-b,...: the depth, stencil and first colour target the nth
+        // draws (by the same order; a to b each) see, read back before they draw (the renderer's
+        // files; XBOX360_TARGET_DUMP_RECT=x0,y0,x1,y1 crops them).
+        static const std::vector<std::pair<long, long>> dumps = [] {
+            std::vector<std::pair<long, long>> v;
             const char *e = test_env("XBOX360_TARGET_DUMP");
-            for (const char *c = e ? std::strchr(e, ',') : nullptr; c; c = std::strchr(c + 1, ',')) v.push_back(std::atol(c + 1));
+            for (const char *c = e ? std::strchr(e, ',') : nullptr; c; c = std::strchr(c + 1, ',')) {
+                char *end{};
+                const long a = std::strtol(c + 1, &end, 10);
+                v.push_back({a, *end == '-' ? std::strtol(end + 1, nullptr, 10) : a});
+            }
             return v;
         }();
-        if (std::find(dumps.begin(), dumps.end(), extent_draw) != dumps.end()) out.dump = static_cast<u32>(extent_draw) + 1;
+        for (const auto &[a, b] : dumps)
+            if (extent_draw >= a && extent_draw <= b) out.dump = static_cast<u32>(extent_draw) + 1;
         // XBOX360_DEBUG_ZFUNC_DRAWS=a-b:f (a bisecting aid): draws a to b (by the same order) that test
         // depth given z function f (0-7) instead of their own.
         static long zf_a = -1, zf_b = -1, zf_f = -1;
@@ -1011,11 +1017,12 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
         }
         if (extent_log > 0) {
             --extent_log;
-            std::fprintf(stderr, "[xenos extent] draw %ld: %u,%u prim %u count %u vte %08x br %08x mode %08x woff %08x color %08x depth %08x surface %08x zc %08x cm %08x st %08x bf %08x clip %08x blend %08x colorctl %08x vs %016llx ps %016llx\n",
+            std::fprintf(stderr, "[xenos extent] draw %ld: %u,%u prim %u count %u vte %08x br %08x mode %08x woff %08x color %08x depth %08x surface %08x zc %08x cm %08x st %08x bf %08x clip %08x blend %08x colorctl %08x edram %08x vs %016llx ps %016llx\n",
                          extent_draw, out.extent_x1, out.extent_y1, out.initiator & 0x3f, out.initiator >> 16, out.reg(CTX::PA_CL_VTE_CNTL),
                          out.reg(CTX::PA_SC_WINDOW_SCISSOR_BR), out.reg(CTX::PA_SU_SC_MODE_CNTL), out.reg(CTX::PA_SC_WINDOW_OFFSET),
                          out.reg(CTX::RB_COLOR_INFO), out.reg(CTX::RB_DEPTH_INFO), out.reg(CTX::RB_SURFACE_INFO), out.reg(CTX::RB_DEPTHCONTROL), out.reg(CTX::RB_COLOR_MASK), out.reg(CTX::RB_STENCILREFMASK),
                          out.reg(CTX::RB_STENCILREFMASK_BF), out.reg(CTX::PA_CL_CLIP_CNTL), out.reg(CTX::RB_BLENDCONTROL0), out.reg(CTX::RB_COLORCONTROL),
+                         out.reg(CTX::RB_MODECONTROL),
                          static_cast<unsigned long long>(out.vs->hash), static_cast<unsigned long long>(out.ps ? out.ps->hash : 0));
         }
         ++extent_draw;
@@ -1611,5 +1618,7 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
     }
     return fail(why, why_size, "a draw in an EDRAM mode other than colour-and-depth, depth and copy", out.reg(CTX::RB_MODECONTROL));
 }
+
+long captured_draws() { return extent_draw; }
 
 } // namespace XBOX360::XENOS

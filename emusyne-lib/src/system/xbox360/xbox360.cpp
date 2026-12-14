@@ -2042,6 +2042,7 @@ void core::take_external(PPC::core &c, bool slice_start) {
         // EE it waits for the next slice start.
         if (slice_start && std::atomic_ref<bool>(c.dec_pending).load(std::memory_order_acquire)) {
             report_unmodelled("xbox360 threads", "the decrementer interrupt: taken at the next slice's start after DEC passes zero (up to a slice late)");
+            if (c.regs.pir < THREADS) irq_taken[c.regs.pir][32].fetch_add(1, std::memory_order_relaxed);
             c.take_decrementer_interrupt();
         }
         return;
@@ -2050,6 +2051,8 @@ void core::take_external(PPC::core &c, bool slice_start) {
         std::fprintf(stderr, "[xbox360 mmu] thread %u: external interrupt (vector %02x) at %016llx, MSR %016llx, r1 %016llx\n",
                      c.regs.pir, iic.deliverable(c.regs.pir), static_cast<unsigned long long>(c.regs.pc),
                      static_cast<unsigned long long>(c.regs.msr), static_cast<unsigned long long>(c.regs.gpr[1]));
+    if (c.regs.pir < THREADS)
+        if (const u8 v = iic.deliverable(c.regs.pir); v != IIC::VECTOR_NONE) irq_taken[c.regs.pir][(v >> 2) & 31].fetch_add(1, std::memory_order_relaxed);
     if (irq_latency && c.regs.pir < THREADS)
         if (const u64 raised = irq_raised[c.regs.pir].exchange(0, std::memory_order_relaxed)) {
             const double us = 1e6 * static_cast<double>(host_clock.counter() - std::min(host_clock.counter(), raised >> 1)) /
@@ -3985,6 +3988,21 @@ void core::profile_end() {
                                      "host call %.0f; exits to the interpreter %.0f; context switches %.0f\n",
                              t, r(0, s.calls_by_thread[t][0]), r(1, s.calls_by_thread[t][1]), r(2, s.calls_by_thread[t][2]),
                              r(3, s.calls_by_thread[t][3]), r(4, s.exits_by_thread[t]), r(5, s.switches_by_thread[t]));
+            }
+            // Each thread's interrupts a second: the decrementer (the kernel's time slices), then each
+            // external vector it took.
+            for (u32 t = 0; t < THREADS; ++t) {
+                char line[400];
+                int at = std::snprintf(line, sizeof line, "[xbox360 profile]   thread %u interrupts a second: decrementer %.0f;", t,
+                                       static_cast<double>(irq_taken[t][32].load(std::memory_order_relaxed) - irq_taken_printed[t][32]) / secs);
+                irq_taken_printed[t][32] = irq_taken[t][32].load(std::memory_order_relaxed);
+                for (u32 v = 0; v < 32; ++v) {
+                    const u64 now_v = irq_taken[t][v].load(std::memory_order_relaxed), n = now_v - irq_taken_printed[t][v];
+                    irq_taken_printed[t][v] = now_v;
+                    if (n && at > 0 && at < static_cast<int>(sizeof line) - 24)
+                        at += std::snprintf(line + at, sizeof line - static_cast<size_t>(at), " %02x %.0f", v << 2, static_cast<double>(n) / secs);
+                }
+                std::fprintf(stderr, "%s\n", line);
             }
             if (ci.exit_census) ci.print_exit_census();
             const auto l = PPC::host_mmu::counters();

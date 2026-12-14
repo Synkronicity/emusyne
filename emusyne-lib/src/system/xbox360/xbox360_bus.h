@@ -378,6 +378,10 @@ struct core final : jsm_system {
     std::array<std::atomic<u64>, THREADS> irq_raised{};
     std::array<std::atomic<u64>, 16> irq_hist{};
     std::array<u64, 16> irq_hist_printed{};
+    // Interrupts each thread took, by kind: the external vectors (vector / 4, 0-31) and the decrementer
+    // (32); a second of each printed with the profile.
+    std::array<std::array<std::atomic<u64>, 33>, THREADS> irq_taken{};
+    std::array<std::array<u64, 33>, THREADS> irq_taken_printed{};
     void free_wake(u32 t);
     void free_stop();
     void free_collect();
