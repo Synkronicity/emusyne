@@ -1,8 +1,8 @@
 #version 450
 // Variants by define: DEPTH (1 depth and stencil; 2 a depth source's bits into an 8:8:8:8 colour
-// target; 0 colour, 2:10:10:10's bits into the other encoding where offset.w says), MS (the destination multisampled: each sample its own invocation) and SOURCE_MS
+// target; 3 an 8:8:8:8 colour source's bits into a depth target, depth and stencil; 0 colour, 2:10:10:10's bits into the other encoding where offset.w says), MS (the destination multisampled: each sample its own invocation) and SOURCE_MS
 // (the source multisampled).
-#if DEPTH == 1
+#if DEPTH == 1 || DEPTH == 3
 #extension GL_ARB_shader_stencil_export : require
 #endif
 
@@ -21,10 +21,10 @@
 #endif
 
 layout(set = 0, binding = 0) uniform SOURCE source;
-#if DEPTH
+#if DEPTH == 1 || DEPTH == 2
 layout(set = 0, binding = 1) uniform USOURCE source_stencil;
 #endif
-#if DEPTH != 1
+#if DEPTH == 0 || DEPTH == 2
 layout(location = 0) out vec4 colour;
 #endif
 layout(location = 0) flat in ivec4 offset;
@@ -53,6 +53,15 @@ uint float24(float f) {
         e = 0;
     }
     return min((uint(e) << 20) + ((m + 3u + ((m >> 3) & 1u)) >> 3), 0xffffffu);
+}
+#endif
+
+#if DEPTH == 3
+// The 20e4 depth format's 24 bits as a float (xenos_untile.comp's from_20e4): a 4-bit exponent biased
+// by 15 over a 20-bit mantissa, 0 the denormals (the mantissa times 2^-34).
+float from_20e4(uint v) {
+    const uint e = (v >> 20) & 15u, m = v & 0xfffffu;
+    return e != 0u ? ldexp(1.0 + float(m) / 1048576.0, int(e) - 15) : ldexp(float(m), -34);
 }
 #endif
 
@@ -118,6 +127,15 @@ void main() {
     const uint d24 = offset.w == 1 ? float24(FETCH(source).r) : uint(roundEven(clamp(FETCH(source).r, 0.0, 1.0) * 16777215.0));
     const uint word = d24 << 8 | (FETCH(source_stencil).r & 0xffu);
     colour = vec4(uvec4(word, word >> 8, word >> 16, word >> 24) & 0xffu) / 255.0;
+#elif DEPTH == 3
+    // The other way (DEPTH 2's inverse): an 8:8:8:8 colour's word read as a depth sample's, the stencil
+    // its red byte, the depth's 24 bits green, blue and alpha (24-bit normalised, or 20e4 where
+    // offset.w is 1, the destination's format). Far Cry 3 puts its depth and stencil back into EDRAM so,
+    // by drawing them as colour over the depth target's tiles; its lighting then tests that stencil.
+    const uvec4 b = uvec4(roundEven(clamp(FETCH(source), 0.0, 1.0) * 255.0));
+    const uint d24 = b.g | b.b << 8 | b.a << 16;
+    gl_FragDepth = offset.w == 1 ? min(from_20e4(d24), 1.0) : float(d24) / 16777215.0;
+    gl_FragStencilRefARB = int(b.r);
 #else
     colour = FETCH(source);
     if (offset.w != 0) colour = recode(colour, offset.w & 15, (offset.w >> 4) & 15);

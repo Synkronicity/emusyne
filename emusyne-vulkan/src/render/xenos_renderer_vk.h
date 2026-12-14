@@ -750,13 +750,14 @@ private:
     // region (Metal's ~5 us a region, ~45 us a multisampled depth target's).
     VkDescriptorSetLayout copy_set_layout{};
     VkPipelineLayout copy_layout{};
-    std::array<VkShaderModule, 13> copy_modules{}; // the vertex stage, then fragment by kind * 4 + MSAA * 2 + source MSAA (kind: colour, depth, depth into colour)
+    std::array<VkShaderModule, 17> copy_modules{}; // the vertex stage, then fragment by kind * 4 + MSAA * 2 + source MSAA (kind: colour, depth, depth into colour, colour into depth)
     std::map<std::tuple<bool, u32, VkFormat, bool, bool>, VkPipeline> copy_pipelines;
     std::map<std::pair<VkFormat, u32>, VkRenderPass> colour_passes;
     std::unordered_map<VkImage, VkImageView> stencil_views;
     // The pipeline drawing a copy into a depth target, or a colour target of `format`.
-    // from_depth: a depth source's bits into a colour target.
-    VkPipeline copy_pipeline(bool depth, u32 msaa, VkFormat format, bool source_ms, bool from_depth = false);
+    // other_kind: the source's bits, it the other kind: a depth source's into a colour target, or an
+    // 8:8:8:8 colour source's into a depth target (its depth and stencil).
+    VkPipeline copy_pipeline(bool depth, u32 msaa, VkFormat format, bool source_ms, bool other_kind = false);
     // A render pass of one colour target alone (an EDRAM copy into it).
     VkRenderPass colour_pass(VkFormat format, u32 msaa);
     // A depth target's stencil, for sampling.

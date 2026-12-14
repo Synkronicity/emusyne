@@ -108,6 +108,18 @@ const u32 xenos_edram_copy_d2m1s0_spv[] = {
 const u32 xenos_edram_copy_d2m1s1_spv[] = {
 #include "xenos_edram_copy_d2m1s1.frag.spv.inc"
 };
+const u32 xenos_edram_copy_d3m0s0_spv[] = {
+#include "xenos_edram_copy_d3m0s0.frag.spv.inc"
+};
+const u32 xenos_edram_copy_d3m0s1_spv[] = {
+#include "xenos_edram_copy_d3m0s1.frag.spv.inc"
+};
+const u32 xenos_edram_copy_d3m1s0_spv[] = {
+#include "xenos_edram_copy_d3m1s0.frag.spv.inc"
+};
+const u32 xenos_edram_copy_d3m1s1_spv[] = {
+#include "xenos_edram_copy_d3m1s1.frag.spv.inc"
+};
 
 namespace X = XBOX360::XENOS;
 namespace CTX = XBOX360::XENOS::CTX;
@@ -788,7 +800,7 @@ bool xenos_renderer::setup(vk_context *context) {
         cli.pushConstantRangeCount = 1;
         cli.pPushConstantRanges = &r;
         // The vertex stage, then the fragment stage's variants by kind * 4 + MSAA * 2 + source MSAA.
-        const std::array<std::span<const u32>, 13> code{std::span<const u32>(xenos_edram_copy_vs_spv), std::span<const u32>(xenos_edram_copy_d0m0s0_spv), std::span<const u32>(xenos_edram_copy_d0m0s1_spv), std::span<const u32>(xenos_edram_copy_d0m1s0_spv), std::span<const u32>(xenos_edram_copy_d0m1s1_spv), std::span<const u32>(xenos_edram_copy_d1m0s0_spv), std::span<const u32>(xenos_edram_copy_d1m0s1_spv), std::span<const u32>(xenos_edram_copy_d1m1s0_spv), std::span<const u32>(xenos_edram_copy_d1m1s1_spv), std::span<const u32>(xenos_edram_copy_d2m0s0_spv), std::span<const u32>(xenos_edram_copy_d2m0s1_spv), std::span<const u32>(xenos_edram_copy_d2m1s0_spv), std::span<const u32>(xenos_edram_copy_d2m1s1_spv)};
+        const std::array<std::span<const u32>, 17> code{std::span<const u32>(xenos_edram_copy_vs_spv), std::span<const u32>(xenos_edram_copy_d0m0s0_spv), std::span<const u32>(xenos_edram_copy_d0m0s1_spv), std::span<const u32>(xenos_edram_copy_d0m1s0_spv), std::span<const u32>(xenos_edram_copy_d0m1s1_spv), std::span<const u32>(xenos_edram_copy_d1m0s0_spv), std::span<const u32>(xenos_edram_copy_d1m0s1_spv), std::span<const u32>(xenos_edram_copy_d1m1s0_spv), std::span<const u32>(xenos_edram_copy_d1m1s1_spv), std::span<const u32>(xenos_edram_copy_d2m0s0_spv), std::span<const u32>(xenos_edram_copy_d2m0s1_spv), std::span<const u32>(xenos_edram_copy_d2m1s0_spv), std::span<const u32>(xenos_edram_copy_d2m1s1_spv), std::span<const u32>(xenos_edram_copy_d3m0s0_spv), std::span<const u32>(xenos_edram_copy_d3m0s1_spv), std::span<const u32>(xenos_edram_copy_d3m1s0_spv), std::span<const u32>(xenos_edram_copy_d3m1s1_spv)};
         bool ok = vkCreateDescriptorSetLayout(device, &sli, nullptr, &copy_set_layout) == VK_SUCCESS &&
                   vkCreatePipelineLayout(device, &cli, nullptr, &copy_layout) == VK_SUCCESS;
         for (size_t i = 0; i < code.size() && ok; ++i) {
@@ -1486,8 +1498,8 @@ VkRenderPass xenos_renderer::colour_pass(VkFormat format, u32 msaa) {
     return colour_passes[{format, msaa}] = pass;
 }
 
-VkPipeline xenos_renderer::copy_pipeline(bool depth, u32 msaa, VkFormat format, bool source_ms, bool from_depth) {
-    const auto key = std::make_tuple(depth, msaa, depth ? VK_FORMAT_UNDEFINED : format, source_ms, from_depth && !depth);
+VkPipeline xenos_renderer::copy_pipeline(bool depth, u32 msaa, VkFormat format, bool source_ms, bool other_kind) {
+    const auto key = std::make_tuple(depth, msaa, depth ? VK_FORMAT_UNDEFINED : format, source_ms, other_kind);
     if (const auto found = copy_pipelines.find(key); found != copy_pipelines.end()) return found->second;
     const VkRenderPass pass = depth ? pass_for(formats{}, msaa) : colour_pass(format, msaa);
     if (!pass) return VK_NULL_HANDLE;
@@ -1495,7 +1507,7 @@ VkPipeline xenos_renderer::copy_pipeline(bool depth, u32 msaa, VkFormat format, 
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, copy_modules[0], "main", nullptr};
     stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT,
-                 copy_modules[1 + (depth ? 4 : from_depth ? 8 : 0) + (ms ? 2 : 0) + (source_ms ? 1 : 0)], "main", nullptr};
+                 copy_modules[1 + (depth ? (other_kind ? 12 : 4) : other_kind ? 8 : 0) + (ms ? 2 : 0) + (source_ms ? 1 : 0)], "main", nullptr};
     VkPipelineVertexInputStateCreateInfo vertex{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
@@ -1613,11 +1625,18 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
             // light masks, each light's).
             const bool depth_bits = u.depth && !t.depth && t.format == 0 && t.img.format == TARGET_FORMAT &&
                                     (u.samples == t.samples || vk->sample_rate_shading);
+            // An 8:8:8:8 colour target's samples into a depth target: their bits as depth and stencil,
+            // by drawing (the stencil exported). Far Cry 3 puts its depth and stencil back into EDRAM
+            // so, drawing them as colour over the depth target's tiles, and its lighting draws only
+            // where that stencil is 1; not carried over, the lighting drew nowhere and the cleared
+            // EDRAM under it showed white from the cage scene on.
+            const bool colour_bits = !u.depth && t.depth && u.format == 0 && u.img.format == TARGET_FORMAT && vk->stencil_export &&
+                                     (u.samples == t.samples || vk->sample_rate_shading);
             // (A 64-bit target's tiles hold half the samples a 32-bit one's do: between those the
-            // bits would have to be reinterpreted, which is not modelled; nor colour into depth.)
+            // bits would have to be reinterpreted, which is not modelled.)
             // The other 2:10:10:10 encoding's tiles: carried over as bits, by drawing (colour_recode).
             const u32 recode = colour_recode(u, t);
-            if (!depth_bits && !recode && (u.depth != t.depth || u.img.format != t.img.format || wide_target(u.depth, u.format) != wide_target(t.depth, t.format) ||
+            if (!depth_bits && !colour_bits && !recode && (u.depth != t.depth || u.img.format != t.img.format || wide_target(u.depth, u.format) != wide_target(t.depth, t.format) ||
                                 (u.samples != t.samples && !vk->sample_rate_shading))) {
                 report_unmodelled("xenos renderer", "EDRAM tiles a target of another kind, host format or bit width wrote last: not carried over (no reinterpretation of the bits modelled)");
                 if (tiles_log) ++tile_counts[from].second;
@@ -1641,7 +1660,7 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
             VkImageCopy r{};
             r.srcSubresource = r.dstSubresource = {aspect, 0, 0, 1};
             r.dstOffset = {static_cast<i32>(dx), static_cast<i32>(dy), 0};
-            if (u.samples == t.samples && !depth_bits) {
+            if (u.samples == t.samples && !depth_bits && !colour_bits) {
                 r.srcOffset = {static_cast<i32>(ux), static_cast<i32>(uy), 0};
                 r.extent = {std::min({tw, u.width - ux, t.width - dx}), std::min({th, u.height - uy, t.height - dy}), 1};
             } else {
@@ -1650,12 +1669,12 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
                 // copy's draws: xenos_edram_copy.frag). srcOffset holds the sample-space offset, the
                 // extent the destination's pixels. A depth source's bits into colour the same way.
                 reinterpreted.insert(from);
-                if (depth_bits) from_depth.insert(from);
+                if (depth_bits || colour_bits) from_depth.insert(from);
                 static const bool log = std::getenv("XBOX360_SYNC_LOG") != nullptr;
                 static std::set<std::pair<u64, u64>> logged;
                 if (log && logged.emplace(from, t.key).second)
                     std::fprintf(stderr, "[xenos sync] %s carried over (cause %u): %s base %u pitch %u msaa %u format %u %ux%u -> base %u pitch %u msaa %u format %u %ux%u\n",
-                                 depth_bits ? "depth's bits into colour" : "another MSAA mode", sync_cause, u.depth ? "depth" : "colour", u.base, u.pitch, u.msaa, u.format, u.width, u.height, t.base, t.pitch,
+                                 depth_bits ? "depth's bits into colour" : colour_bits ? "colour's bits into depth" : "another MSAA mode", sync_cause, u.depth ? "depth" : "colour", u.base, u.pitch, u.msaa, u.format, u.width, u.height, t.base, t.pitch,
                                  t.msaa, t.format, t.width, t.height);
                 const i32 usx = u.msaa == 2 ? 2 : 1, usy = u.msaa ? 2 : 1, dsx = t.msaa == 2 ? 2 : 1, dsy = t.msaa ? 2 : 1;
                 r.srcOffset = {static_cast<i32>(ux) * usx - static_cast<i32>(dx) * dsx, static_cast<i32>(uy) * usy - static_cast<i32>(dy) * dsy, 0};
@@ -1849,7 +1868,9 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
                 w[5] = other_mode ? r.srcOffset.y : (r.srcOffset.y - r.dstOffset.y) * dsy;
                 w[6] = usx | usy << 4 | dsx << 8 | dsy << 12;
                 const auto code = recoded.find(from);
-                w[7] = static_cast<i32>(u.depth ? u.depth_format : code != recoded.end() ? code->second : 0);
+                // The depth's format: a depth source's (its bits into colour), or the destination's (a
+                // colour source's bits into depth).
+                w[7] = static_cast<i32>(u.depth ? u.depth_format : t.depth ? t.depth_format : code != recoded.end() ? code->second : 0);
                 bx0 = std::min(bx0, r.dstOffset.x);
                 by0 = std::min(by0, r.dstOffset.y);
                 bx1 = std::max(bx1, r.dstOffset.x + static_cast<i32>(r.extent.width));
@@ -1885,7 +1906,7 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
         const float size[2] = {static_cast<float>(extent.width), static_cast<float>(extent.height)};
         vkCmdPushConstants(cb, copy_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof size, size);
         for (const source_draw &d : sources) {
-            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[d.u->depth && !t.depth][d.u->msaa != 0]);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[d.u->depth != t.depth][d.u->msaa != 0]);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, copy_layout, 0, 1, &d.set, 0, nullptr);
             vkCmdDraw(cb, 4, d.count, 0, d.first);
         }
