@@ -369,6 +369,16 @@ private:
     // union. `written` numbers each resolve into it (the newest copy holding an address is the
     // pending one); `serial` is its newest resolve's (render_command::serial): the copy goes once
     // the command processor counts that one retired (render_command::retired_seen).
+    // A kept resolve's encode into its copy, put off until something reads the copy's bytes (XBOX360_LAZY_ENCODE;
+    // =0 each at once, as before): the resolve's pixels (its readback buffer, a depth resolve's stencil), owned here
+    // until the encode is recorded or dropped; the encode's push constants and workgroups; and its destination and
+    // rectangle, by which a later resolve that writes every texel it wrote drops it unrun.
+    struct deferred_encode {
+        buffer pixels, stencil;
+        std::array<u8, 48> push{};
+        u32 groups_x{}, groups_y{};
+        u32 dest{}, pitch{}, info{}, rect_x{}, rect_y{}, rect_w{}, rect_h{};
+    };
     struct gpu_memory {
         buffer bytes;
         u32 size{};
@@ -377,7 +387,17 @@ private:
         u64 recorded{};
         // Holding a kept resolve's bytes (render_command::keep): let go only by release_kept.
         bool kept{};
+        // Its encodes put off, oldest first: its bytes are these applied over `bytes` in order.
+        std::vector<deferred_encode> pending;
     };
+    bool lazy_encodes = true;
+    u64 encodes_deferred{}, encodes_dropped{}, encodes_flushed{};
+    // A copy's put-off encodes recorded into `cb` (outside a render pass; descriptor sets from `pool`, their pixels freed
+    // with `made`), its bytes then readable by compute, transfers and shaders. `timed`: inside XBOX360_RENDER_TIMES=5's
+    // timed batch (marked as encodes).
+    bool flush_encodes(VkCommandBuffer cb, VkDescriptorPool pool, batch_resources &made, gpu_memory &m, bool timed);
+    // A copy's put-off encodes dropped unrun (the copy itself let go, or its bytes replaced without being read).
+    void drop_encodes(batch_resources &made, gpu_memory &m);
     std::map<u32, gpu_memory> memories;
     u64 memory_writes{};
     // XBOX360_RENDER_TIMES=5: a timestamp wherever the batch's work changes kind with no render pass

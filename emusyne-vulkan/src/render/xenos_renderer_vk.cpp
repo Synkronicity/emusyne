@@ -809,6 +809,7 @@ bool xenos_renderer::setup(vk_context *context) {
     vkGetPhysicalDeviceFormatProperties(vk->phys, VK_FORMAT_D32_SFLOAT_S8_UINT, &fp);
     encoded_readback = !std::getenv("XBOX360_RESOLVE_ON_CPU");
     if (const char *mb = std::getenv("XBOX360_DECODE_CACHE_MB")) decode_cache_budget = std::strtoull(mb, nullptr, 10) << 20;
+    if (const char *lazy = std::getenv("XBOX360_LAZY_ENCODE")) lazy_encodes = lazy[0] != '0';
     verify_encode = std::getenv("XBOX360_VERIFY_ENCODE") != nullptr;
     pool_log = std::getenv("XBOX360_POOL_LOG") != nullptr;
     depth_format = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) ? VK_FORMAT_D32_SFLOAT_S8_UINT
@@ -1031,7 +1032,14 @@ void xenos_renderer::teardown() {
     samplers.clear();
     free_image(dummy_texture);
     free_buffer(dummy_vertices);
-    for (auto &[base, m] : memories) free_buffer(m.bytes);
+    if (encodes_deferred)
+        std::fprintf(stderr, "[xenos renderer] kept resolves' encodes put off %llu: run when read %llu, dropped unread %llu\n",
+                     static_cast<unsigned long long>(encodes_deferred), static_cast<unsigned long long>(encodes_flushed),
+                     static_cast<unsigned long long>(encodes_dropped));
+    for (auto &[base, m] : memories) {
+        for (auto &e : m.pending) free_buffer(e.pixels), free_buffer(e.stencil);
+        free_buffer(m.bytes);
+    }
     memories.clear();
     drain_pools();
     for (auto &slot : slots) {
@@ -3802,6 +3810,73 @@ void xenos_renderer::write_after(u32 at, u32 stored) {
     later_writes.push_back({submissions, at, stored});
 }
 
+bool xenos_renderer::flush_encodes(VkCommandBuffer cb, VkDescriptorPool pool, batch_resources &made, gpu_memory &m, bool timed) {
+    if (m.pending.empty()) return true;
+    const phase_note was = phase_now;
+    if (timed && times.phases) phase(PHASE_ENCODE);
+    // The pixels' copies and earlier writes into the copy before the encodes; each encode after the last (they may
+    // overlap: the newest last).
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
+                         nullptr, 0, nullptr);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, resolve_pipeline);
+    bool ok = true, first = true;
+    for (auto &e : m.pending) {
+        if (ok) {
+            VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            dai.descriptorPool = pool;
+            dai.descriptorSetCount = 1;
+            dai.pSetLayouts = &resolve_set_layout;
+            VkDescriptorSet set{};
+            if (vkAllocateDescriptorSets(device, &dai, &set) != VK_SUCCESS) {
+                ok = false;
+            } else {
+                const VkDescriptorBufferInfo infos[3] = {{e.pixels.handle, 0, VK_WHOLE_SIZE},
+                                                         {e.stencil.handle ? e.stencil.handle : dummy_vertices.handle, 0, VK_WHOLE_SIZE},
+                                                         {m.bytes.handle, 0, VK_WHOLE_SIZE}};
+                VkWriteDescriptorSet writes[3]{};
+                for (u32 i = 0; i < 3; ++i)
+                    writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, i, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &infos[i], nullptr};
+                vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
+                if (!first) {
+                    VkMemoryBarrier between{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                    between.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                    between.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &between, 0, nullptr, 0, nullptr);
+                }
+                first = false;
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, resolve_layout, 0, 1, &set, 0, nullptr);
+                vkCmdPushConstants(cb, resolve_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, static_cast<u32>(e.push.size()), e.push.data());
+                vkCmdDispatch(cb, e.groups_x, e.groups_y, 1);
+                ++recording_makeup[6];
+                ++encodes_flushed;
+            }
+        }
+        made.buffers.push_back(e.pixels);
+        if (e.stencil.handle) made.buffers.push_back(e.stencil);
+    }
+    m.pending.clear();
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         0, 1, &mb, 0, nullptr, 0, nullptr);
+    if (timed && times.phases) phase(was);
+    return ok;
+}
+
+void xenos_renderer::drop_encodes(batch_resources &made, gpu_memory &m) {
+    for (auto &e : m.pending) {
+        made.buffers.push_back(e.pixels);
+        if (e.stencil.handle) made.buffers.push_back(e.stencil);
+        ++encodes_dropped;
+    }
+    m.pending.clear();
+}
+
 void xenos_renderer::complete(bool wait) {
     // Oldest first: the slots after the next one to be used, round the ring.
     for (u32 i = 0; i < IN_FLIGHT; ++i) {
@@ -3823,6 +3898,28 @@ bool xenos_renderer::release_kept(u32 begin, u32 end, u32 &out_begin, u32 &out_e
     // reads them), then each copy there into RAM as it is (its bytes are the range's as RAM holds
     // them) and let go.
     complete(true);
+    // Their put-off encodes first, in a submission of their own (every batch has retired: the next slot is free).
+    bool put_off = false;
+    for (const auto &[base, m] : memories)
+        if (m.kept && base < end && u64{base} + m.size > begin && !m.pending.empty()) put_off = true;
+    if (put_off) {
+        submit_drain();
+        in_flight &slot = slots[next_slot];
+        vkResetDescriptorPool(device, slot.pool, 0);
+        VkCommandBuffer cb = vk->begin_oneshot();
+        bool flushed = true;
+        for (auto &[base, m] : memories)
+            if (m.kept && base < end && u64{base} + m.size > begin) flushed &= flush_encodes(cb, slot.pool, slot.made, m, false);
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        vk->end_oneshot(cb);
+        for (auto &b : slot.made.buffers) free_buffer(b);
+        slot.made.buffers.clear();
+        vkResetDescriptorPool(device, slot.pool, 0);
+        if (!flushed && error.empty()) error = "xenos renderer: a kept resolve's put-off encode could not be recorded";
+    }
     u64 lo = ~0ull, hi = 0;
     for (auto it = memories.begin(); it != memories.end();) {
         const u32 base = it->first;
@@ -4840,6 +4937,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             m.bytes = joined[0].second.bytes;
             m.serial = std::max(m.serial, joined[0].second.serial);
             m.kept |= joined[0].second.kept;
+            m.pending = std::move(joined[0].second.pending);
         } else {
             // A new copy: the captured bytes, the joined copies' own over them (the newest last);
             // those it replaces freed once this batch (and so every one before) retires.
@@ -4852,6 +4950,11 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             if (c.memory[0].bytes.size() == need) {
                 std::memcpy(static_cast<u8 *>(m.bytes.mapped) + (dest - base), c.memory[0].bytes.data(), need);
                 vmaFlushAllocation(vk->allocator, m.bytes.allocation, 0, VK_WHOLE_SIZE);
+            }
+            // Carried on: the joined copies' put-off encodes run first (their bytes are copied below); replaced: dropped.
+            for (auto &[b, old] : joined) {
+                if (!c.chain) drop_encodes(made, old);
+                else if (!flush_encodes(cb, slot.pool, made, old, false)) return false;
             }
             if (c.chain && !joined.empty())
                 memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -4906,6 +5009,40 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             if (sf == 2) push.flags |= 8u; // its pixels 10:10:10:2 words, not halves
             if (r.float32) push.flags |= 64u; // its pixels four 32-bit floats
         }
+        gpu_memory &mem = memories[base];
+        if (lazy_encodes && c.keep && !c.traced && !verify_encode) {
+            // Kept: put off until something reads the copy. One a later resolve writes every texel of is dropped (the
+            // same destination, layout and format, its rectangle within this one's), and past 8 put off on one copy
+            // they run (their pixels held meanwhile).
+            std::erase_if(mem.pending, [&](deferred_encode &e) {
+                const bool covered = e.dest == dest && e.pitch == push.pitch && e.info == info && e.rect_x >= c.rect_x && e.rect_y >= c.rect_y &&
+                                     e.rect_x + e.rect_w <= c.rect_x + c.rect_w && e.rect_y + e.rect_h <= c.rect_y + c.rect_h;
+                if (covered) {
+                    made.buffers.push_back(e.pixels);
+                    if (e.stencil.handle) made.buffers.push_back(e.stencil);
+                    ++encodes_dropped;
+                }
+                return covered;
+            });
+            if (mem.pending.size() >= 8 && !flush_encodes(cb, slot.pool, made, mem, false)) return false;
+            deferred_encode e;
+            e.pixels = r.readback;
+            e.stencil = r.stencil;
+            r.readback = {};
+            r.stencil = {};
+            std::memcpy(e.push.data(), &push, sizeof push);
+            e.groups_x = (c.rect_w + 7) / 8;
+            e.groups_y = (c.rect_h + 7) / 8;
+            e.dest = dest;
+            e.pitch = push.pitch;
+            e.info = info;
+            e.rect_x = c.rect_x, e.rect_y = c.rect_y, e.rect_w = c.rect_w, e.rect_h = c.rect_h;
+            mem.pending.push_back(std::move(e));
+            ++encodes_deferred;
+            return true;
+        }
+        // Encoded now: after the copy's put-off ones.
+        if (!flush_encodes(cb, slot.pool, made, mem, false)) return false;
         const VkDescriptorSet set = compute_set(resolve_set_layout, {r.readback.handle, r.stencil.handle ? r.stencil.handle : dummy_vertices.handle, memories[base].bytes.handle});
         if (!set) return false;
         memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -4960,6 +5097,12 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
     };
     // A draw's pending textures decoded from their GPU copies into their images (outside a pass).
     const auto decode_textures = [&](std::vector<pending_decode> &list) -> bool {
+        // The copies read: their put-off encodes first.
+        for (auto &d : list) {
+            if (const auto m = memories.find(d.base); m != memories.end() && !flush_encodes(cb, slot.pool, made, m->second, true)) return false;
+            for (const auto &l : d.lays)
+                if (const auto m = memories.find(l.base); m != memories.end() && !flush_encodes(cb, slot.pool, made, m->second, true)) return false;
+        }
         memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
         // The copies' bytes over the captured ones first, where a texture runs past them or over
@@ -5990,6 +6133,11 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         ++times.pass_ends[4];
     }
     writes_before(~size_t{0});
+    // A readback's copy reads its copy's bytes: put-off encodes into it (a kept resolve after it in the batch) first.
+    for (auto &[base, m] : memories)
+        if (!m.pending.empty() && std::any_of(readback_copies.begin(), readback_copies.end(), [&](const readback_copy &rc) { return rc.from == m.bytes.handle; }) &&
+            !flush_encodes(cb, slot.pool, made, m, true))
+            return fail("xenos renderer: a put-off encode before a readback");
     if (!readback_copies.empty()) {
         phase(PHASE_READBACK);
         memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -6107,6 +6255,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         // (Kept on the GPU, a copy goes only at release_kept.)
         std::erase_if(memories, [&](auto &entry) {
             if (entry.second.kept || !entry.second.serial || entry.second.serial > seen) return false;
+            drop_encodes(made, entry.second);
             made.buffers.push_back(entry.second.bytes);
             return true;
         });

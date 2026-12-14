@@ -130,8 +130,26 @@ double trace_ms() {
 }
 } // namespace
 
-bool core::flush_batch() {
+bool core::flush_batch(u32 why) {
     if (commands.empty()) return true;
+    // XBOX360_FLUSH_CENSUS: batches handed over by why, and those ending on a draw (the renderer's pass open at its
+    // end, broken there): a line each 3,000.
+    static const bool flush_census = test_env("XBOX360_FLUSH_CENSUS") != nullptr;
+    if (flush_census) {
+        static std::array<u64, 8> count{}, open{};
+        static u64 total = 0;
+        ++count[why & 7];
+        if (commands.back().what == render_command::kind::draw) ++open[why & 7];
+        if (++total % 3000 == 0) {
+            static const char *names[8] = {"other", "a release of kept resolves", "a settle", "a memory write after the renderer",
+                                           "query writes at the ring's end", "resolves or exports held", "an interrupt", "a hand-over"};
+            std::fprintf(stderr, "[xenos flush census] last 3000 batches by why (ending on a draw):");
+            for (u32 k = 0; k < 8; ++k)
+                if (count[k]) std::fprintf(stderr, " %s %llu (%llu)", names[k], (unsigned long long)count[k], (unsigned long long)open[k]);
+            std::fprintf(stderr, "\n");
+            count.fill(0), open.fill(0);
+        }
+    }
     u64 f0, f1;
     asm volatile("mrs %0, cntvct_el0" : "=r"(f0));
     pending_job = renderer.flush(renderer.context, commands);
@@ -193,7 +211,7 @@ bool core::release_kept(u32 begin, u32 end, char *why, size_t why_size, u32 caus
     if (!keep_resolves || end <= begin) return true;
     const bool all = begin == 0 && end == ~0u;
     // The batch being recorded handed over: its resolves come before the release.
-    if (batch_resolves) flush_batch();
+    if (batch_resolves) flush_batch(1);
     // The kept resolves it touches, and every one their copies are joined with (a region).
     std::vector<u32> regions;
     const auto take = [&](u64 b, u64 e) {
@@ -278,7 +296,7 @@ bool core::settle_pending(const char *reason, char *why, size_t why_size) {
     deferred_writes.clear();
     deferred_overflow = false;
     // The resolves and query writes still being recorded go first.
-    if (batch_resolves || zpd_unhanded) flush_batch();
+    if (batch_resolves || zpd_unhanded) flush_batch(2);
     if (draw_trace && tracing.load(std::memory_order_relaxed)) std::fprintf(stderr, "[xenos cp] waits for the renderer: %s\n", reason);
     jobs_unsettled = false;
     // (Resolves kept on the GPU stay pending: their bytes go into RAM only when something else
@@ -334,7 +352,7 @@ bool core::ram_write(u32 address, u32 value, char *why, size_t why_size, bool no
             if (draw_trace && tracing.load(std::memory_order_relaxed))
                 std::fprintf(stderr, "[xenos cp] memory write %08x = %08x (after the renderer)\n", address, value);
             // After the batch being recorded, whose resolves and query writes come before it.
-            if (batch_resolves || zpd_unhanded) flush_batch();
+            if (batch_resolves || zpd_unhanded) flush_batch(3);
             u64 w0, w1;
             asm volatile("mrs %0, cntvct_el0" : "=r"(w0));
             pending_job = renderer.write_later(renderer.context, at, gpu_swap(value, address));
@@ -691,7 +709,7 @@ bool core::run(char *why, size_t why_size) {
     }
     // Query writes go to the renderer now, not with the next full batch: the CPU may be waiting
     // for them with nothing more on the ring.
-    if (zpd_unhanded) flush_batch();
+    if (zpd_unhanded) flush_batch(4);
     write_back_rptr();
     return true;
 }
@@ -1209,7 +1227,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             // 1Eh at its load, now and then).
             static const u64 hold_us = test_env("XBOX360_INTERRUPT_HOLD_US") ? std::strtoull(test_env("XBOX360_INTERRUPT_HOLD_US"), nullptr, 0) : 16000;
             if (prompt_interrupts() && hold_us && port.gpu_clocks && renderer.finished) {
-                if (jobs_unsettled && !flush_batch()) return false;
+                if (jobs_unsettled && !flush_batch(6)) return false;
                 late_interrupts.push_back({pending_job, mask, port.gpu_clocks(port.context) + hold_us * 500});
                 return raise_late(why, why_size) && skip_rest();
             }
@@ -1220,7 +1238,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             }
             static const bool settle_first = test_env("XBOX360_INTERRUPT_SETTLE") != nullptr;
             if (!settle_first && jobs_unsettled && async_resolves.load(std::memory_order_relaxed) && renderer.finished) {
-                if (!flush_batch()) return false;
+                if (!flush_batch(6)) return false;
                 late_interrupts.push_back({pending_job, mask});
                 return raise_late(why, why_size) && skip_rest();
             }
@@ -1410,7 +1428,7 @@ bool core::gpu_export(u32 initiator, u32 dma_base, u32 dma_size, bool verify, bo
     static const long delay_ms = test_env("XBOX360_EXPORT_DELAY_MS") ? std::atol(test_env("XBOX360_EXPORT_DELAY_MS")) : 0;
     if (delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
     if (!async) return settle_pending("a memory export on the GPU", why, why_size);
-    if (++resolves_held >= per_batch || commands.size() >= 256) flush_batch();
+    if (++resolves_held >= per_batch || commands.size() >= 256) flush_batch(5);
     return true;
 }
 
@@ -1482,7 +1500,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
             export_to_verify.reset();
             batch_resolves = true;
             jobs_unsettled = true;
-            if (++resolves_held >= 8 || commands.size() >= 256) flush_batch();
+            if (++resolves_held >= 8 || commands.size() >= 256) flush_batch(5);
         }
         const double export_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - export_from).count();
         if (export_log && export_logged < 3000) {
@@ -2061,7 +2079,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         }();
         commands.push_back(std::move(c));
         batch_resolves = true;
-        if (++resolves_held >= per_batch || commands.size() >= 256) flush_batch();
+        if (++resolves_held >= per_batch || commands.size() >= 256) flush_batch(5);
         jobs_unsettled = true;
         if (p.end > p.begin) {
             // Its region: a new one, or, carried on (chain), the one every pending resolve it
@@ -2115,7 +2133,7 @@ bool core::hand_over(bool settle, char *why, size_t why_size) {
     // the one the next wait waits for.
     u64 job;
     if (batch_resolves || zpd_unhanded) {
-        flush_batch();
+        flush_batch(7);
         job = pending_job;
     } else {
         job = renderer.flush(renderer.context, commands);

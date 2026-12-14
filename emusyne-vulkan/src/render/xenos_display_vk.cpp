@@ -290,8 +290,14 @@ bool xenos_renderer::present(const X::present_request &r, u32 slot_index, bool s
     const u64 need = aligned * rows * 4;
     VkBuffer source = VK_NULL_HANDLE;
     u64 offset = 0, limit = 0;
-    for (const auto &[base, m] : memories)
+    for (auto &[base, m] : memories)
         if (base <= r.address && u64{r.address} + need <= base + m.size) {
+            // Its put-off encodes first (the front buffer's resolve among them).
+            if (!flush_encodes(cb, slot.pool, made, m, false)) {
+                vkEndCommandBuffer(cb);
+                error = "xenos display: a put-off encode of the front buffer could not be recorded";
+                return false;
+            }
             source = m.bytes.handle;
             offset = r.address - base;
             limit = m.size;

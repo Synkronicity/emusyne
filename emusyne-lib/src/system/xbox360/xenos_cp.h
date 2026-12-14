@@ -247,7 +247,9 @@ private:
     };
     std::deque<late_interrupt> late_interrupts;
     bool raise_late(char *why, size_t why_size);
-    bool flush_batch();
+    // `why` for XBOX360_FLUSH_CENSUS: 1 a release of kept resolves, 2 a settle, 3 a memory write after the renderer, 4
+    // query writes at the ring's end, 5 resolves or exports held, 6 an interrupt, 7 a hand-over.
+    bool flush_batch(u32 why = 0);
     // A vertex shader's memory exports run on the GPU (render_command::kind::memory_export): where the
     // program has no loops or texture fetches and a trial of its first and last vertex finds one
     // stream (one descriptor for every element), the range it can write (its base; its count times
