@@ -10568,7 +10568,20 @@ bool imgui_emusyne_app::check_required_bios_or_warn(jsm::systems system,
     }
 
     const bios_sources sources = bios_get_sources(system, settings);
-    if (bios_ok_to_launch(system, sources, configuration)) return true;
+    bios_unsupported_notice.clear();
+    std::vector<std::string> unsupported;
+    for (const BIOSCheckResult &r : bios_check(system, sources, configuration))
+        if (r.status == bios_status::bad_hash) unsupported.push_back(std::string(r.file->filename));
+    if (!unsupported.empty()) {
+        std::string files;
+        for (const std::string &file : unsupported) files += (files.empty() ? "" : ", ") + file;
+        bios_unsupported_notice = files + (unsupported.size() == 1 ? " isn't a supported version" : " aren't supported versions") +
+                                  " of the " + AppSettings::sys_to_label(system) + " BIOS; trying it anyway.";
+    }
+    if (bios_ok_to_launch(system, sources, configuration)) {
+        if (!bios_unsupported_notice.empty()) std::fprintf(stderr, "[bios] %s\n", bios_unsupported_notice.c_str());
+        return true;
+    }
 
     std::string missing;
     for (const BIOSCheckResult &r : bios_check(system, sources, configuration))
@@ -15028,6 +15041,7 @@ void imgui_emusyne_app::finish_load_post_steps(jsm::systems system, const char *
         fsys->apply_core_options(settings, ck);
     fsys->load_layout_settings(settings);
     invalidate_save_manager_cache();
+    show_bios_notice();
     fsys->has_played_once = false;
     last_frame_was_whole = false;
 
@@ -16255,6 +16269,7 @@ int imgui_emusyne_app::do_setup_before_mainloop()
         // (get_last_dir), same as loading through the UI -- otherwise it never contributes to either, and a
         // later --benchmark can't resolve the game by name.
         remember_media(which, startup_load_path, startup_load_folder);
+        show_bios_notice();
 
         if (startup_record_path[0] && !record_begin(startup_load_path))
             return -1;
@@ -17710,6 +17725,15 @@ bool imgui_emusyne_app::pause_unless_online()
     }
     online_notice(online_no_pause);
     return false;
+}
+
+void imgui_emusyne_app::show_bios_notice()
+{
+    if (bios_unsupported_notice.empty() || !fsys || !fsys->worked) return;
+    snprintf(fsys->status_msg, sizeof(fsys->status_msg), "%s", bios_unsupported_notice.c_str());
+    fsys->status_msg_time = ImGui::GetTime();
+    if (console.active) console.notify(bios_unsupported_notice);
+    bios_unsupported_notice.clear();
 }
 
 void imgui_emusyne_app::online_notice(const char *text)

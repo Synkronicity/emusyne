@@ -182,6 +182,10 @@ struct imgui_emusyne_app {
     // machine configured in Settings.
     bool check_required_bios_or_warn(jsm::systems system,
                                      const resolved_machine_configuration *configuration = nullptr);
+    // The firmware files the machine starts with that are not a supported version: said once, as it starts, never
+    // stopping it (show_bios_notice).
+    std::string bios_unsupported_notice;
+    void show_bios_notice();
     void render_bios_warning();
     // Surfaces a failed machine load.
     void render_load_error();
