@@ -1,9 +1,30 @@
 #pragma once
 #include <cstdint>
+#include <cstdio>
 #include <initializer_list>
 #include <vector>
 
+#include "helpers/test_env.h"
+
 namespace X86::x64 {
+// BMI2's MULX, SHRX and RORX leave RFLAGS alone. Without BMI2 (Ivy Bridge and before) MUL and the plain shifts run
+// between PUSHFQ and POPFQ.
+inline bool host_bmi2() {
+#if defined(__x86_64__)
+    static const bool bmi2 = [] {
+        const bool has = (__builtin_cpu_init(), __builtin_cpu_supports("bmi2"));
+        const bool off = has && test_env("EMUSYNE_TEST_NO_BMI2");
+        if (!has || off)
+            std::fprintf(stderr, "[x86-para] %s: MUL and shifts between PUSHFQ and POPFQ in place of MULX, SHRX and RORX\n",
+                         off ? "BMI2 set aside (EMUSYNE_TEST_NO_BMI2)" : "this CPU has no BMI2");
+        return has && !off;
+    }();
+    return bmi2;
+#else
+    return false;
+#endif
+}
+
 struct integer_body {
     std::vector<uint8_t> code;
     bool flags_written{}, df_written{};
@@ -318,9 +339,36 @@ struct pinned_integer_artifact : integer_body {
         return {q2 + 1, add, p - 64};
     }
 
-    // BMI2 MULX/SHRX and LEA, without touching guest RFLAGS.
+    // R9:R8 = RDX * RAX, guest RFLAGS kept.
+    void mul_rdx_rax() {
+        if (host_bmi2()) {
+            bytes({0xc4, 0x62, 0xbb, 0xf6, 0xc8}); // mulx r9,r8,rax
+            return;
+        }
+        bytes({0x9c, 0x50, 0x52}); // pushfq; push rax; push rdx
+        bytes({0x48, 0xf7, 0xe2}); // mul rdx
+        bytes({0x49, 0x89, 0xc0, 0x49, 0x89, 0xd1}); // mov r8,rax; mov r9,rdx
+        bytes({0x5a, 0x58, 0x9d}); // pop rdx; pop rax; popfq
+    }
+
+    // RAX /= d, guest RFLAGS kept. Clobbers RDX and R8 to R10.
     void udiv_rax(uint64_t d) {
         const auto m = magic_unsigned(d);
+        if (!host_bmi2()) {
+            bytes({0x9c, 0x49, 0x89, 0xc0}); // pushfq; mov r8,rax
+            mov64(2, m.multiplier);
+            bytes({0x48, 0xf7, 0xe2}); // mul rdx
+            if (!m.add) {
+                bytes({0x48, 0x89, 0xd0}); // mov rax,rdx
+                if (m.shift) bytes({0x48, 0xc1, 0xe8, static_cast<uint8_t>(m.shift)}); // shr rax,shift
+            } else {
+                bytes({0x4c, 0x89, 0xc0, 0x48, 0x29, 0xd0}); // mov rax,r8; sub rax,rdx
+                bytes({0x48, 0xd1, 0xe8, 0x48, 0x01, 0xd0}); // shr rax,1; add rax,rdx
+                if (m.shift > 1) bytes({0x48, 0xc1, 0xe8, static_cast<uint8_t>(m.shift - 1)}); // shr rax,shift-1
+            }
+            byte(0x9d); // popfq
+            return;
+        }
         mov64(2, m.multiplier);
         bytes({0xc4, 0x62, 0xbb, 0xf6, 0xc8}); // mulx r9,r8,rax
         if (!m.add) {
@@ -357,12 +405,7 @@ struct pinned_integer_artifact : integer_body {
     size_t deadline_neutral() {
         bytes({0x49, 0x89, 0xca}); // mov r10,rcx
         bytes({0x4d, 0x89, 0xe8, 0x49, 0xf7, 0xd0}); // mov r8,r13; not r8
-#if defined(__x86_64__)
-        static const bool bmi2 = __builtin_cpu_supports("bmi2");
-#else
-        constexpr bool bmi2 = false;
-#endif
-        if (bmi2) {
+        if (host_bmi2()) {
             bytes({0xb9, 63, 0, 0, 0, 0xc4, 0xc2, 0xf3, 0xf7, 0xc8}); // mov ecx,63; shrx rcx,r8,rcx
         } else {
             bytes({0x66, 0x4d, 0x0f, 0x6e, 0xe8}); // movq XMM13,r8
