@@ -725,6 +725,8 @@ public:
         u32 history_head{};
         u32 history_count{};
         bool initialized{};
+        double run_from{}; // the sample before the first frame ran since the meter began (0: none has run yet)
+        u64 run_from_frame{}; // its frame, which had not run: its finishing time is not a frame's
     } fps_meter = {};
     framevars get_framevars() const;
     void present();
