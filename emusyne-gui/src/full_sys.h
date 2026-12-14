@@ -695,6 +695,9 @@ public:
     }
 
     void check_new_frame();
+    // When the machine last finished a frame (check_new_frame, on the thread that runs it): the frame rate counts
+    // whole frames between these, not between the moments the window samples the count.
+    std::atomic<u64> frame_done_ns{0}, frame_done_frame{~0ull};
     void update_fps_meter(double now);
     void reset_fps_meter();
     double actual_fps{};
@@ -714,10 +717,11 @@ public:
     struct {
         u64 frame{};
         double time{};
-        u64 history_frames[240]{};
-        u64 history_cpu_cycles[240]{};
-        u64 history_idle_cycles[240]{};
-        double history_times[240]{};
+        u64 history_frames[720]{};
+        u64 history_cpu_cycles[720]{};
+        u64 history_idle_cycles[720]{};
+        double history_times[720]{};
+        double history_done[720]{}; // when its newest frame was finished, the frame rate's clock (0: not known)
         u32 history_head{};
         u32 history_count{};
         bool initialized{};

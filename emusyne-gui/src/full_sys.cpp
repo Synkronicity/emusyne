@@ -5959,6 +5959,12 @@ void full_system::update_fps_meter(f64 now)
     fps_meter.history_cpu_cycles[fps_meter.history_head] = fv.cpu_cycle;
     fps_meter.history_idle_cycles[fps_meter.history_head] = fv.cpu_idle_cycle;
     fps_meter.history_times[fps_meter.history_head] = now;
+    {
+        const u64 frame = frame_done_frame.load(std::memory_order_acquire);
+        const u64 ns = frame_done_ns.load(std::memory_order_acquire);
+        fps_meter.history_done[fps_meter.history_head] =
+            frame == fv.master_frame && frame_done_frame.load(std::memory_order_acquire) == frame ? static_cast<f64>(ns) * 1e-9 : 0.0;
+    }
     if (fps_meter.history_count < history_len)
         fps_meter.history_count++;
 
@@ -5985,7 +5991,9 @@ void full_system::update_fps_meter(f64 now)
         actual_guest_mhz = 0.0;
     }
 
-    constexpr f64 window = 2.5;
+    // Long enough for several beats of a machine against the display (59.73 Hz on 60.05: one frame
+    // fewer every 3 s), which a shorter count of whole frames reads as either side of the rate.
+    constexpr f64 window = 10.0;
     u32 oldest = fps_meter.history_head;
     for (u32 i = 1; i < fps_meter.history_count; i++) {
         u32 idx = (fps_meter.history_head + history_len - i) % history_len;
@@ -5999,6 +6007,9 @@ void full_system::update_fps_meter(f64 now)
         return;
 
     u64 frames = fv.master_frame - fps_meter.history_frames[oldest];
+    // Between the two frames' own finishing times where both are known: whole frames over their own span.
+    const f64 newest_done = fps_meter.history_done[fps_meter.history_head], oldest_done = fps_meter.history_done[oldest];
+    if (newest_done > 0.0 && oldest_done > 0.0 && newest_done - oldest_done >= 0.5) elapsed = newest_done - oldest_done;
     actual_fps = static_cast<f64>(frames) / elapsed;
 }
 
@@ -6006,6 +6017,9 @@ void full_system::check_new_frame() {
     framevars fv;
     sys->get_framevars(fv);
     if (fv.master_frame != int_time.frames) {
+        frame_done_frame.store(~0ull, std::memory_order_release);
+        frame_done_ns.store(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()), std::memory_order_release);
+        frame_done_frame.store(fv.master_frame, std::memory_order_release);
         debugger_pre_frame();
         sync_display_configuration();
     }
