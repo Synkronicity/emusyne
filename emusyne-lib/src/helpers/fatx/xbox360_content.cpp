@@ -328,8 +328,16 @@ bool describe_content(const package &p, u64 size, std::string_view file_name, co
     if (!out.title_update())
         return fail(error, "content type " + hex8(p.header.content_type) +
                                ", neither a title update (000B0000) nor downloadable content (00000002)");
+    // A multi-disc game's update holds a patch a disc, in folders disc001, disc002, ... (Dead Space 2's and
+    // Mass Effect 2's: disc001/default.xexp and disc002/default.xexp, the system taking the running
+    // disc's); the versions are read from the first.
     const package_file *xexp = p.find("default.xexp");
-    if (!xexp) return fail(error, "the title update has no default.xexp");
+    if (!xexp)
+        for (const package_file &f : p.files)
+            if (f.path.size() == 20 && lower_equal(f.path.substr(0, 4), "disc") && lower_equal(f.path.substr(7), "/default.xexp") &&
+                (!xexp || f.path < xexp->path))
+                xexp = &f;
+    if (!xexp) return fail(error, "the title update has no default.xexp (nor discNNN/default.xexp)");
     std::vector<u8> head;
     if (!p.read_file(*xexp, head, error, XEX_HEADER_READ)) return false;
     return read_patch_versions(head, out.target_version, out.source_version, error);
