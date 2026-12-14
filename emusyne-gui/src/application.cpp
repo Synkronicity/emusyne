@@ -8862,6 +8862,11 @@ void imgui_emusyne_app::render_settings_page_general()
     if (ImGui::Checkbox("Variable refresh rate display", &vrr_display)) settings.set_setting_bool("vrr_display", vrr_display);
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s", vrr_display_help);
 #endif
+    {
+        bool snap = settings.get_setting_bool("snap_refresh", false);
+        if (ImGui::Checkbox("Sync to the display's refresh rate", &snap)) settings.set_setting_bool("snap_refresh", snap);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s", snap_refresh_help);
+    }
 
     ImGui::Spacing();
     ImGui::SeparatorText("Performance overlay");
@@ -8910,16 +8915,6 @@ void imgui_emusyne_app::render_settings_page_general()
                 "Off (no vsync; lowest latency, may tear)\0"))
             settings.set_setting_int("vsync", vs);
 
-        bool snap = settings.get_setting_bool("snap_refresh", false);
-        ImGui::AlignTextToFramePadding();
-        ImGui::Text("Snap to host refresh");
-        ImGui::SameLine(180);
-        if (ImGui::Checkbox("##snap_refresh", &snap))
-            settings.set_setting_bool("snap_refresh", snap);
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("When the emulated refresh is within 3%% of the monitor's refresh rate, pace to the\n"
-                              "monitor's rate instead (e.g. 59.94 -> 60). Removes the periodic judder from the\n"
-                              "refresh mismatch under VSync. The game then runs ~0.1%% off-speed.");
     }
     // GPU to use: Automatic (a discrete GPU before an integrated one) or one of the GPUs found by name. It takes
     // effect at the next start: the window's renderer keeps the device it started on.
