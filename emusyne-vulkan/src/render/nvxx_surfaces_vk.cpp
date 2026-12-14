@@ -17,12 +17,21 @@ NVxx_renderer::gpu_surface *NVxx_renderer::get_surface(
     const surface_key key{state.color_offset, state.zeta_offset, 0, 0,
                           state.pitch, state.zeta_pitch, NVxx::target_format(state.format), 0};
     u32 width = NVxx::surface_width(state), height = NVxx::surface_height(state);
+    if (last_surface && key == last_surface_key && width == last_surface_width && height == last_surface_height)
+        return last_surface;
+    const u32 asked_width = width, asked_height = height;
     if (auto extent = surface_extents.find(key); extent != surface_extents.end()) {
         width = std::max(width, extent->second.first);
         height = std::max(height, extent->second.second);
     }
     if (auto found = surfaces.find(key); found != surfaces.end()) {
-        if (found->second.width >= width && found->second.height >= height) return &found->second;
+        if (found->second.width >= width && found->second.height >= height) {
+            last_surface_key = key;
+            last_surface_width = asked_width;
+            last_surface_height = asked_height;
+            return last_surface = &found->second;
+        }
+        last_surface = nullptr;
         if (display_surface == &found->second) { display_surface = nullptr; display_view = VK_NULL_HANDLE; }
         width = std::max(width, found->second.width);
         height = std::max(height, found->second.height);
@@ -52,6 +61,7 @@ NVxx_renderer::gpu_surface *NVxx_renderer::get_surface(
     vkCmdClearColorImage(initialize, surface.color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                          &black, 1, &color_range);
     submit_and_wait(initialize);
+    last_surface = nullptr;
     auto [it, inserted] = surfaces.emplace(key, surface);
     find_zeta_pairs();
     note_alias_sizes(state.color_offset);
@@ -1648,6 +1658,7 @@ void NVxx_renderer::fit_commands(const std::vector<NVxx::graphics::render_comman
 }
 
 void NVxx_renderer::render_scale_now() {
+    last_surface = nullptr;
     if (!initialized) return;
     const u32 sixths = std::min(requested_sixths, fit_sixths);
     if (sixths == render_sixths) return;
@@ -1862,6 +1873,7 @@ bool NVxx_renderer::read_surface_pixels(gpu_surface &surface, u32 *destination) 
 
 void NVxx_renderer::measure_surfaces(const std::vector<NVxx::graphics::render_command> &commands) {
     surface_extents.clear();
+    last_surface = nullptr;
     for (const auto &command : commands) {
         if (std::holds_alternative<NVxx::graphics::report_capture_t>(command)) continue;
         const auto &state = NVxx::command_surface(command);
@@ -1930,6 +1942,7 @@ void NVxx_renderer::forget_images() {
     textures.clear();
     for (auto &[key, surface] : surfaces) destroy_surface(surface);
     surfaces.clear();
+    last_surface = nullptr;
     destroy_mip_chains();
     destroy_cube_images();
     for (auto &[key, depth] : depth_targets) destroy_depth(depth);

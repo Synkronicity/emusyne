@@ -548,16 +548,22 @@ private:
         std::array<VkSampler, 4> samplers{};
         bool operator==(const texture_binding &) const = default;
     };
+    // The handles' own bits, mixed: libc++'s std::hash of a pointer runs CityHash over its bytes, 16 of them a draw.
     struct texture_binding_hash {
         size_t operator()(const texture_binding &b) const {
-            size_t h = 0;
-            for (VkImageView view : b.views) h = h * 0x9e3779b97f4a7c15ull ^ std::hash<VkImageView>{}(view);
-            for (VkImageView view : b.volumes) h = h * 0x9e3779b97f4a7c15ull ^ std::hash<VkImageView>{}(view);
-            for (VkImageView view : b.signed_views) h = h * 0x9e3779b97f4a7c15ull ^ std::hash<VkImageView>{}(view);
-            for (VkSampler sampler : b.samplers) h = h * 0x9e3779b97f4a7c15ull ^ std::hash<VkSampler>{}(sampler);
-            return h;
+            u64 h = 0;
+            const auto mix = [&h](const void *handle) { h = (h ^ reinterpret_cast<uintptr_t>(handle)) * 0x9e3779b97f4a7c15ull; };
+            for (VkImageView view : b.views) mix(view);
+            for (VkImageView view : b.volumes) mix(view);
+            for (VkImageView view : b.signed_views) mix(view);
+            for (VkSampler sampler : b.samplers) mix(sampler);
+            return static_cast<size_t>(h ^ (h >> 32));
         }
     };
+    // The last binding make_descriptor answered, and its set: consecutive draws with the same textures (a batch's
+    // descriptor sets go at its start, the last one with them).
+    texture_binding last_binding{};
+    VkDescriptorSet last_binding_set{};
     std::unordered_map<texture_binding, VkDescriptorSet, texture_binding_hash> descriptor_sets{};
     VkPipelineLayout pipeline_layout{};
     std::unordered_map<u64, VkPipeline> pipelines{};
@@ -862,6 +868,11 @@ private:
         }
     };
     gpu_surface *get_surface(const NVxx::graphics::surface_t &state);
+    // The last surface get_surface found for a key and the state's size: each command asks for its target twice,
+    // nearly always the one before's. Forgotten whenever surfaces or surface_extents change.
+    surface_key last_surface_key{};
+    u32 last_surface_width{}, last_surface_height{};
+    gpu_surface *last_surface{};
     gpu_surface *latest_alias(gpu_surface *surface);
     void take_alias_colour(VkCommandBuffer command, gpu_surface *target);
     static bool layout_aliases(const gpu_surface &a, const gpu_surface &b);

@@ -2460,7 +2460,11 @@ VkDescriptorSet NVxx_renderer::make_descriptor(
     const std::array<VkImageView, 4> &views, const std::array<VkImageView, 4> &volumes,
     const std::array<VkImageView, 4> &signed_views, const std::array<VkSampler, 4> &samplers) {
     const texture_binding binding{views, volumes, signed_views, samplers};
-    if (const auto found = descriptor_sets.find(binding); found != descriptor_sets.end()) return found->second;
+    if (last_binding_set && binding == last_binding) return last_binding_set;
+    if (const auto found = descriptor_sets.find(binding); found != descriptor_sets.end()) {
+        last_binding = binding;
+        return last_binding_set = found->second;
+    }
     VkDescriptorSetAllocateInfo allocation{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     allocation.descriptorSetCount = 1;
     allocation.pSetLayouts = &descriptor_layout;
@@ -2499,7 +2503,8 @@ VkDescriptorSet NVxx_renderer::make_descriptor(
     writes[13].pBufferInfo = &far;
     vkUpdateDescriptorSets(ctx->device, static_cast<u32>(writes.size()) - (far_reads.buffer ? 0 : 1), writes.data(), 0, nullptr);
     descriptor_sets.emplace(binding, set);
-    return set;
+    last_binding = binding;
+    return last_binding_set = set;
 }
 
 void NVxx_renderer::submit_transfer(VkCommandBuffer command, VkBuffer staging, void *allocation) {
@@ -2890,6 +2895,7 @@ void NVxx_renderer::destroy_frame_resources() {
     descriptor_pools.clear();
     descriptor_pool_in_use = 0;
     descriptor_sets.clear();
+    last_binding_set = VK_NULL_HANDLE;
     if (occlusion_pool) vkDestroyQueryPool(ctx->device, occlusion_pool, nullptr);
     occlusion_pool = VK_NULL_HANDLE;
     occlusion_capacity = 0;
@@ -2988,6 +2994,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         vkResetDescriptorPool(ctx->device, descriptor_pools[pool], 0);
     descriptor_pool_in_use = 0;
     descriptor_sets.clear();
+    last_binding_set = VK_NULL_HANDLE;
     ++render_generation;
     apply_textures(work);
     stage_textures(work);
@@ -3839,6 +3846,7 @@ void NVxx_renderer::teardown() {
     for (auto &[key, surface] : surfaces) destroy_surface(surface);
     destroy_surface(scanout);
     surfaces.clear();
+    last_surface = nullptr;
     destroy_mip_chains();
     destroy_cube_images();
     for (auto &[key, depth] : depth_targets) destroy_depth(depth);
