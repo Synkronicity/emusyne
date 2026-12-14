@@ -26,6 +26,9 @@ struct ImDrawList;
 struct Binding;
 union SDL_Event;
 
+// A family's other names, as the search finds it ("gba", "md", "dc"...): whether `name` is one, case aside.
+bool family_called(std::string_view family_id, std::string_view name);
+
 struct console_ui {
     bool active{};        // this interface alone; false: the full GUI over it
     bool available{true}; // under the full GUI too: false on Android, and for a benchmark, a replay or a recording

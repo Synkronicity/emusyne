@@ -2217,9 +2217,29 @@ static void note_presents(vk_context &vk, VkPresentTimeGOOGLE *time, u32 &id, bo
         was_on = false;
         return;
     }
+#if defined(_WIN32)
+    static u64 last_shown_vblank = 0;
+    if (!was_on) last_shown_vblank = 0;
+#endif
     if (!was_on) last_shown_ns = 0; // just turned on: no interval from before
     was_on = true;
     const double now = ImGui::GetTime();
+#if defined(_WIN32)
+    // No display reports: in whole refreshes of the compositor's grid, where each frame shows, whatever moment
+    // within its refresh the present was made.
+    if (!vk.display_timing && !attach && g_window_frame_new) {
+        poll_window_vsync();
+        const u64 vblank = g_window_vsync.load(std::memory_order_relaxed);
+        const u64 period = g_window_vsync_period.load(std::memory_order_relaxed);
+        if (vblank && period) {
+            if (last_shown_vblank && vblank > last_shown_vblank)
+                g_shown_frames.push(static_cast<float>(std::round(double(vblank - last_shown_vblank) / double(period)) *
+                                                       double(period) * window_ns_per_tick() / 1e6), now);
+            last_shown_vblank = vblank;
+            return;
+        }
+    }
+#endif
     if (!vk.display_timing) {
         if (!attach && g_window_frame_new) { // as the present returned
             if (last_shown_ns && returned_ns > last_shown_ns)
@@ -4269,6 +4289,10 @@ void imgui_emusyne_app::emu_thread_produce()
             // An uncapped Xbox benchmark measures real time as it is played: likewise. Fast forward too: waiting
             // for each present would hold it to the display's refresh rate.
             skip_output = true;
+        } else if ((pc_mt || xbox_mt) && !benchmark_mode && !replaying) {
+            // A fixed clock in live play keeps the machine's own rate (the deadline below), not the display's: the
+            // window shows the newest frame it has taken, and a frame it has not taken yet is not waited for.
+            skip_output = true;
         } else {
             // A single outstanding token keeps the worker at a frame boundary until the GUI has consumed
             // VGA state and acquired the zero-copy Glide slot. Return through EmuThread's loop instead of
@@ -4424,6 +4448,13 @@ void imgui_emusyne_app::emu_thread_produce()
         u64 period = static_cast<u64>(1e9 / fps), now = SDL_GetTicksNS();
         if (mt_pace_ns == 0) mt_pace_ns = now;
         mt_pace_ns += period;
+        if (xbox_mt || pc_mt) {
+            // Each frame due one machine period after the last on the host's clock, slept to precisely. A few frames
+            // behind, the next runs at once and the rate holds; further behind, the schedule starts again from now.
+            if (now < mt_pace_ns) SDL_DelayPrecise(mt_pace_ns - now);
+            else if (now - mt_pace_ns > 4 * period) mt_pace_ns = now;
+            return;
+        }
         if (now < mt_pace_ns) SDL_DelayNS(mt_pace_ns - now);
         else mt_pace_ns = now; // behind: reset the deadline, don't accumulate debt
     } else if (bench_spec.fps_cap > 0) {
@@ -5046,6 +5077,14 @@ static bool find_load_system(const char *name, jsm::systems &out)
                 out = mode.system;
                 return true;
             }
+        }
+    }
+    // A family's own name or one of its other names (gba, md, dc...): its first mode.
+    for (const core_family_description *family : catalog.core_families()) {
+        if (family->modes.empty()) continue;
+        if (load_name_equal(name, std::string(family->id.value).c_str()) || family_called(family->id.value, name)) {
+            out = family->modes.front().system;
+            return true;
         }
     }
 
@@ -18482,6 +18521,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
 
         static u32  key_was_down = 0;
         static u64  wc_last_ns   = 0;   // wall-clock fallback state
+        static u64  wc_last_vblank = 0; // the compositor's vblank the frames last came due at (Windows)
         static double wc_accum   = 0.0;
         static u64 wc_slot_ns = 0; // slot-based pacing: wall-clock deadline for the next emulated frame
 
@@ -18696,9 +18736,23 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 u64 now_ns = SDL_GetTicksNS();
                 const bool dc2 = fsys->sys && which == jsm::systems::DREAMCAST;
                 int frameskip = core_key ? (int)settings.get_core_option(core_key, "frameskip", 0) : 0;
-                if (wc_last_ns == 0) wc_last_ns = now_ns;
-                wc_accum += static_cast<double>(now_ns - wc_last_ns);
+                // A window that presents on each refresh: the frames come due at the compositor's vblanks, in whole
+                // refreshes, not at the moment this loop gets here (which moves with the image's release and the
+                // frames run before it), so a core slower than the display repeats one frame a beat, not a burst.
+                double elapsed_ns = wc_last_ns ? static_cast<double>(now_ns - wc_last_ns) : 0.0;
+#if defined(_WIN32)
+                if (device && device->present_mode == VK_PRESENT_MODE_FIFO_KHR && !vrr_display) {
+                    poll_window_vsync();
+                    const u64 vblank = g_window_vsync.load(std::memory_order_relaxed);
+                    const u64 period = g_window_vsync_period.load(std::memory_order_relaxed);
+                    if (vblank && period && wc_last_vblank && wc_last_ns && vblank >= wc_last_vblank)
+                        elapsed_ns = std::round(double(vblank - wc_last_vblank) / double(period)) * double(period) *
+                                     window_ns_per_tick();
+                    wc_last_vblank = vblank && period ? vblank : 0;
+                }
+#endif
                 wc_last_ns = now_ns;
+                wc_accum += elapsed_ns;
                 int avail = (int)(wc_accum / interval_ns);
                 int maxrun = 2 + (frameskip > 0 ? frameskip : 0);
                 int to_run = avail < 0 ? 0 : (avail > maxrun ? maxrun : avail);
@@ -18747,6 +18801,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             // Paused — keep wall-clock baseline fresh so we don't
             // accumulate a huge debt while paused
             wc_last_ns = SDL_GetTicksNS();
+            wc_last_vblank = 0;
             wc_accum   = 0.0;
             wc_slot_ns = 0; // re-pin the pacing slot on the next frame
         }
@@ -19138,7 +19193,18 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                     update_perf_line();
                     stats_at = now;
                 }
-                if (graph) note_frame_times(fsys, now, host_display_new_frame());
+                if (graph) {
+                    // A machine drawn in software (no host display) shows a new frame when its count of frames
+                    // moved since the window's last frame.
+                    static u64 graph_frames = 0;
+                    bool new_frame = host_display_new_frame();
+                    if (!new_frame && fsys && fsys->sys) {
+                        const u64 frames = fsys->get_framevars().master_frame;
+                        new_frame = frames != graph_frames;
+                        graph_frames = frames;
+                    }
+                    note_frame_times(fsys, now, new_frame);
+                }
                 const float below = draw_console_perf_lines(stats, top);
                 if (graph)
                     draw_frame_graph(graph, below, fsys && fsys->output.display ? fsys->output.display->fps : 0.0, now);

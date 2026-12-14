@@ -386,6 +386,21 @@ void request_quit() {
 
 } // namespace
 
+bool family_called(std::string_view family_id, std::string_view name) {
+    const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
+    std::string_view rest = family_synonyms(family_id);
+    while (!rest.empty()) {
+        const size_t bar = rest.find('|');
+        const std::string_view one = rest.substr(0, bar);
+        if (one.size() == name.size() && std::equal(one.begin(), one.end(), name.begin(),
+                                                     [&](char a, char b) { return lower(a) == lower(b); }))
+            return true;
+        if (bar == std::string_view::npos) break;
+        rest.remove_prefix(bar + 1);
+    }
+    return false;
+}
+
 bool console_ui::opens_full_gui(imgui_emusyne_app &app) { return app.settings.get_console_value("interface") == "desktop"; }
 // Fullscreen on or off: this interface's Window setting (Other settings'), or under the full GUI the
 // desktop's own. The menu's Fullscreen and the Fullscreen hotkey both come here.
