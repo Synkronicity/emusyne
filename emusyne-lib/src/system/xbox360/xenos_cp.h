@@ -237,6 +237,12 @@ private:
     // The renderer's textures as counted here (texture_index): what a draw need not copy.
     texture_index textures;
     u64 pending_job{};
+    // The newest job handed over that writes RAM: a resolve not kept on the GPU, a memory export, a
+    // query's write, a write after the renderer (write_later). What a CPU can see of the GPU's work:
+    // an INTERRUPT's callback waits for it alone (not for draws into EDRAM after it).
+    u64 ram_job{};
+    // The batch being recorded holds a command that writes RAM (as ram_job's).
+    [[nodiscard]] bool batch_writes_ram() const;
     // The newest job handed to the renderer, of any kind. (XBOX360_EAGER_IDLE and _FLUSH, handing a
     // batch over early where the renderer was idle, went 2026-12-08: no gain measured.)
     u64 handed_job{};

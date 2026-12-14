@@ -70,7 +70,7 @@ void core::reset() {
     if (port.kept_pages) port.kept_pages(port.context, 0, static_cast<u32>(std::min<u64>(port.ram_size, 0xffffffffu)), false);
     pending.clear();
     late_interrupts.clear();
-    pending_job = handed_job = 0;
+    pending_job = handed_job = ram_job = 0;
     jobs_unsettled = false;
     textures = {};
     batch_resolves = false;
@@ -130,6 +130,13 @@ double trace_ms() {
 }
 } // namespace
 
+bool core::batch_writes_ram() const {
+    return std::any_of(commands.begin(), commands.end(), [](const render_command &c) {
+        return (c.what == render_command::kind::resolve && !c.keep) || c.what == render_command::kind::memory_export ||
+               c.what == render_command::kind::zpd;
+    });
+}
+
 bool core::flush_batch(u32 why) {
     if (commands.empty()) return true;
     // XBOX360_FLUSH_CENSUS: batches handed over by why, and those ending on a draw (the renderer's pass open at its
@@ -152,8 +159,10 @@ bool core::flush_batch(u32 why) {
     }
     u64 f0, f1;
     asm volatile("mrs %0, cntvct_el0" : "=r"(f0));
+    const bool writes_ram = batch_writes_ram();
     pending_job = renderer.flush(renderer.context, commands);
     handed_job = std::max(handed_job, pending_job);
+    if (writes_ram) ram_job = pending_job;
     asm volatile("mrs %0, cntvct_el0" : "=r"(f1));
     renderer_ticks.fetch_add(f1 - f0, std::memory_order_relaxed);
     renderer_calls[1].fetch_add(1, std::memory_order_relaxed);
@@ -357,6 +366,7 @@ bool core::ram_write(u32 address, u32 value, char *why, size_t why_size, bool no
             asm volatile("mrs %0, cntvct_el0" : "=r"(w0));
             pending_job = renderer.write_later(renderer.context, at, gpu_swap(value, address));
             handed_job = std::max(handed_job, pending_job);
+            ram_job = pending_job;
             if (deferred_writes.size() < DEFERRED_LIMIT || deferred_writes.contains(at & ~3u)) deferred_writes[at & ~3u] = gpu_swap(value, address);
             else deferred_overflow = true; // too many to list: any poll waits
             asm volatile("mrs %0, cntvct_el0" : "=r"(w1));
@@ -1231,10 +1241,15 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             // once its swap callback (an INTERRUPT's) and its render job's start have both come; with
             // the INTERRUPT at once the frees met the job's allocations (a corrupted list, bug check
             // 1Eh at its load, now and then).
+            // It waits for the work before it that a CPU can see: the jobs that write RAM (ram_job), not
+            // draws into EDRAM (Far Cry 3 calls back ~35 times a frame between draws; each waiting for
+            // every draw before it held its ring ~2.5 ms, two-thirds of its time, 7.5 pictures a second).
+            // XBOX360_INTERRUPT_WAIT_ALL=1: for every job before it, as before 2026-12-14.
             static const u64 hold_us = test_env("XBOX360_INTERRUPT_HOLD_US") ? std::strtoull(test_env("XBOX360_INTERRUPT_HOLD_US"), nullptr, 0) : 16000;
+            static const bool wait_all = test_env("XBOX360_INTERRUPT_WAIT_ALL") && test_env("XBOX360_INTERRUPT_WAIT_ALL")[0] == '1';
             if (prompt_interrupts() && hold_us && port.gpu_clocks && renderer.finished) {
-                if (jobs_unsettled && !flush_batch(6)) return false;
-                late_interrupts.push_back({pending_job, mask, port.gpu_clocks(port.context) + hold_us * 500});
+                if (jobs_unsettled && (wait_all || batch_writes_ram()) && !flush_batch(6)) return false;
+                late_interrupts.push_back({wait_all ? pending_job : ram_job, mask, port.gpu_clocks(port.context) + hold_us * 500});
                 return raise_late(why, why_size) && skip_rest();
             }
             if (prompt_interrupts() && late_interrupts.empty()) {
