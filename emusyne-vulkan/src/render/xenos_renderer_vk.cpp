@@ -2773,6 +2773,12 @@ void xenos_renderer::write_dumps(in_flight &slot) {
                     return sign ? -f : f;
                 };
                 for (size_t i = 0; i < 3 * n; ++i) rgb[i] = static_cast<u8>(std::clamp(to_float(h[4 * (i / 3) + i % 3]), 0.0f, 1.0f) * 255.0f + 0.5f);
+                // The values themselves, the brighter ones too: d<draw>_colour.f16, four halves a pixel row by
+                // row (host order; 7e3 and 16:16(:16:16) float targets are held so).
+                if (FILE *f = std::fopen((folder + "/d" + std::to_string(d.draw) + "_colour.f16").c_str(), "wb")) {
+                    std::fwrite(h, 8, n, f);
+                    std::fclose(f);
+                }
             } else if (d.colour_packed10) {
                 // 10:10:10:2 words: each 10-bit value's top 8 bits.
                 const u32 *w = static_cast<const u32 *>(d.colour.mapped);
