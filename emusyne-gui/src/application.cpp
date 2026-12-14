@@ -20155,12 +20155,14 @@ static int vulkan_main(imgui_emusyne_app &app) {
         // Without a display link to pace to, the window's frame waits for the machine's: a new frame
         // draws and presents at once, and a refresh with none presents nothing (below), so a game at 30
         // fps shows the display 30 frames a second, each as soon as it can, instead of 60 of which half
-        // repeat and the other half wait up to a refresh behind the newest. The wait ends after a
-        // refresh's time regardless: the window still takes input and shows its own UI.
+        // repeat and the other half wait up to a refresh behind the newest. The wait ends a quarter
+        // past the machine's frame time regardless: the window still takes input and shows its own UI.
         if (!paced_refresh && have_image && app.follows_xbox_frames()) {
             const auto now = std::chrono::steady_clock::now();
             jsm::waiting w("the Xbox's next display frame");
-            app.wait_xbox_display(frames_seen_at, now + std::chrono::milliseconds(16));
+            const double fps = app.fsys && app.fsys->output.display ? app.fsys->output.display->fps : 0.0;
+            const auto limit = std::chrono::microseconds(fps > 0.0 ? std::max<i64>(16000, i64(1.25e6 / fps)) : 16000);
+            app.wait_xbox_display(frames_seen_at, now + limit);
         }
         frames_seen_at = std::chrono::steady_clock::now();
         const u64 frame_began = SDL_GetTicksNS();
