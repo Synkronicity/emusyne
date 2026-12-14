@@ -71,6 +71,8 @@ void core::stop_pull_job() {
         const auto &row = j.finish_pulls[n];
         std::fprintf(stderr, "[pull-job] pulls on the CPU's thread after a job that %s: %llu, %.1f ms, longest %.2f ms; over 2 ms %llu, %.1f ms\n", n ? "moved words" : "moved nothing", static_cast<unsigned long long>(row.count), static_cast<f64>(row.ticks) * ms, static_cast<f64>(row.longest) * ms, static_cast<unsigned long long>(row.over2ms), static_cast<f64>(row.over2ms_ticks) * ms);
     }
+    std::fprintf(stderr, "[pull-job] taken over while the guest waited: %llu, %.1f ms; small kicks pulled on the CPU's thread: %llu\n", static_cast<unsigned long long>(j.take_overs),
+                 static_cast<f64>(j.take_over_ticks) * ms, static_cast<unsigned long long>(j.kicks_inline));
     std::fprintf(stderr, "[pull-job] fence in reach: GET %llu, PUT %llu\n", static_cast<unsigned long long>(j.get_near_fence), static_cast<unsigned long long>(j.put_near_fence));
 #if defined(XBOX_DIAG)
     std::fprintf(stderr, "[pull-job] hand-overs: CPU's thread %llu, %.1f ms; job %llu, %.1f ms\n", static_cast<unsigned long long>(gpu.flush_calls[0]), static_cast<f64>(gpu.flush_ticks[0]) * ms, static_cast<unsigned long long>(gpu.flush_calls[1]), static_cast<f64>(gpu.flush_ticks[1]) * ms);
@@ -277,6 +279,37 @@ void core::pull_job_wait(u32 offset) {
         if (began) j.wait_ticks += dynamic.host.counter() - began;
     }
     pull_job_finish(false);
+}
+
+// The guest waits (park_wait_loop) with the job posted, running or done, and little left to pull: the CPU's thread,
+// else idle until the job's wake, takes the pull over to the end of the pushbuffer, nothing handed back. A big pull
+// goes on on the job: on the CPU's thread it would hold the vblank's work.
+bool core::pull_job_take_over() {
+    auto &j = pull_job;
+    if (!j.on || j.state.load(std::memory_order_acquire) == 0) return false;
+    const auto &f = gpu.pfifo.cache;
+    const u32 left = ((__atomic_load_n(&f.dma_put, __ATOMIC_ACQUIRE) - __atomic_load_n(&f.dma_get, __ATOMIC_RELAXED)) & 0x1ffffffcu) / 4;
+    if (left > j.small_kick_words) return false;
+    const u64 began = dynamic.host.counter ? dynamic.host.counter() : 0;
+    pull_job_wait(~4u);
+    j.resume = false;
+    gpu.pfifo_pull();
+    schedule_deadline(gpu_deadline());
+    cpu.refresh_scheduler_deadline();
+    j.inline_left = j.inline_kicks;
+    j.take_overs++;
+    if (began) j.take_over_ticks += dynamic.host.counter() - began;
+    return true;
+}
+
+// A PUT the CPU writes after the guest waited on a small pull: its pull, if small too, runs on the CPU's thread.
+bool core::pull_job_kick_inline(u32 put) {
+    auto &j = pull_job;
+    if (!j.inline_left || j.state.load(std::memory_order_acquire) != 0) return false;
+    if (((put - gpu.pfifo.cache.dma_get) & 0x1ffffffcu) / 4 > j.small_kick_words) return false;
+    j.inline_left--;
+    j.kicks_inline++;
+    return true;
 }
 
 bool core::pull_job_needs_quiet(u32 offset, bool write) const {
