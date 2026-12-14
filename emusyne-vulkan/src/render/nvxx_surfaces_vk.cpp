@@ -55,6 +55,7 @@ NVxx_renderer::gpu_surface *NVxx_renderer::get_surface(
     auto [it, inserted] = surfaces.emplace(key, surface);
     find_zeta_pairs();
     note_alias_sizes(state.color_offset);
+    note_row_aliases();
     return inserted ? &it->second : nullptr;
 }
 
@@ -347,6 +348,78 @@ void NVxx_renderer::give_larger_aliases(VkCommandBuffer command, gpu_surface &dr
         if (&other != &drawn && layout_aliases(drawn, other) && other.color &&
             (other.width > drawn.width || other.height > drawn.height))
             take_alias_colour(command, &other);
+}
+
+// A linear target can start inside a larger one's rows, at its pitch and format, and so hold the same pixels there: Need for
+// Speed: Most Wanted draws the second player's half of the screen into the frame buffer, then gives it its colour
+// treatment as a 640x240 target at the frame buffer's 240th row (issue 107). The holder drawn last, and where in it.
+NVxx_renderer::gpu_surface *NVxx_renderer::row_holder(const gpu_surface &inner, u32 &x, u32 &y) {
+    gpu_surface *found = nullptr;
+    const u32 bytes = NVxx::surface_bytes(inner.format);
+    if (inner.type != 1 || !bytes || !inner.pitch) return nullptr;
+    for (auto &[key, outer] : surfaces) {
+        if (&outer == &inner || !outer.color || outer.type != 1 || outer.pitch != inner.pitch ||
+            outer.sixths != inner.sixths || inner.color_offset <= outer.color_offset ||
+            NVxx::target_format(outer.format) != NVxx::target_format(inner.format) || (found && outer.drawn <= found->drawn))
+            continue;
+        const u32 within = inner.color_offset - outer.color_offset, row = within / outer.pitch;
+        const u32 column = (within % outer.pitch) / bytes;
+        if ((within % outer.pitch) % bytes || column + inner.width > outer.width || row + inner.height > outer.height)
+            continue;
+        found = &outer;
+        x = column;
+        y = row;
+    }
+    return found;
+}
+
+void NVxx_renderer::note_row_aliases() {
+    for (auto &[key, surface] : surfaces) {
+        u32 x = 0, y = 0;
+        surface.row_inner = row_holder(surface, x, y) != nullptr;
+    }
+}
+
+void NVxx_renderer::copy_rows(VkCommandBuffer command, gpu_surface &from, u32 from_x, u32 from_y, gpu_surface &to,
+                              u32 to_x, u32 to_y, u32 width, u32 height) {
+    const u32 sixths = to.sixths;
+    const u32 w = std::min(scaled(from_x + width, sixths) - scaled(from_x, sixths), scaled(to_x + width, sixths) - scaled(to_x, sixths));
+    const u32 h = std::min(scaled(from_y + height, sixths) - scaled(from_y, sixths), scaled(to_y + height, sixths) - scaled(to_y, sixths));
+    if (!w || !h) return;
+    const VkImageLayout was = from.color_layout;
+    image_barrier(command, from.color, VK_IMAGE_ASPECT_COLOR_BIT, from.color_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    image_barrier(command, to.color, VK_IMAGE_ASPECT_COLOR_BIT, to.color_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageCopy region{};
+    region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, eye_layers()};
+    region.srcOffset = {static_cast<i32>(scaled(from_x, sixths)), static_cast<i32>(scaled(from_y, sixths)), 0};
+    region.dstOffset = {static_cast<i32>(scaled(to_x, sixths)), static_cast<i32>(scaled(to_y, sixths)), 0};
+    region.extent = {w, h, 1};
+    vkCmdCopyImage(command, from.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to.color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   1, &region);
+    // The draw this pass begins with may read it as a texture.
+    if (was == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        image_barrier(command, from.color, VK_IMAGE_ASPECT_COLOR_BIT, from.color_layout, was);
+}
+
+// The holder drew those rows since: the inner target begins with them.
+void NVxx_renderer::take_row_holder(VkCommandBuffer command, gpu_surface &inner) {
+    u32 x = 0, y = 0;
+    gpu_surface *holder = row_holder(inner, x, y);
+    if (!holder || holder->drawn <= inner.drawn) return;
+    copy_rows(command, *holder, x, y, inner, 0, 0, inner.width, inner.height);
+    inner.drawn = holder->drawn;
+    ++inner.other_writes;
+}
+
+// What the inner target drew is the holder's rows too, which it scans out or reads whole.
+void NVxx_renderer::give_row_holder(VkCommandBuffer command, gpu_surface &inner) {
+    u32 x = 0, y = 0;
+    gpu_surface *holder = row_holder(inner, x, y);
+    if (!holder) return;
+    copy_rows(command, inner, 0, 0, *holder, x, y, inner.width, inner.height);
+    holder->drawn = inner.drawn;
+    ++holder->other_writes;
+    holder->channels |= inner.channels;
 }
 
 // Splinter Cell draws its scene with its zeta buffer bound and composites its bloom

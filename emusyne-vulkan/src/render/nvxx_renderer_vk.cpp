@@ -3128,12 +3128,14 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         pass_channels = 0;
         ctx->CmdEndRendering(command_buffer);
         if (open_target->smaller_alias) [[unlikely]] give_larger_aliases(command_buffer, *open_target);
+        if (open_target->row_inner) [[unlikely]] give_row_holder(command_buffer, *open_target);
         open_target = nullptr;
     };
     const auto begin_pass = [&](gpu_surface *target) {
         if (open_target == target) return;
         end_pass();
         take_alias_colour(command_buffer, target);
+        if (target->row_inner) [[unlikely]] take_row_holder(command_buffer, *target);
         if (target->depth->under_colour)
             if (gpu_surface *over = colour_over_zeta(*target->depth); over && over != target)
                 colour_as_zeta(command_buffer, *target->depth, *over);
@@ -3237,7 +3239,8 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         // Another target ends the open pass (begin_pass); ending it before this command's textures are chosen hands
         // a smaller target's pixels to the larger ones at its address first, which the textures may read (X-Men:
         // The Official Game composites its 256x256 shadow mask right after blurring into its first 128x128 pixels).
-        if (open_target && open_target != target && open_target->smaller_alias) [[unlikely]] end_pass();
+        if (open_target && open_target != target && (open_target->smaller_alias || open_target->row_inner)) [[unlikely]]
+            end_pass();
         const size_t index = static_cast<size_t>(&recorded - commands.data());
         const u8 sampled = work.sampled_targets.empty() ? 0xff : work.sampled_targets[index];
         const u32 sixths = target->sixths;
@@ -3471,7 +3474,12 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
             if (((sampled >> stage) & 1) && texture && !texture->volume) {
                 const NVxx::graphics::tex_stage_t &read = command.stages[stage];
                 u32 x = 0, y = 0;
-                if (gpu_surface *source = sampled_surface(read)) {
+                gpu_surface *source = sampled_surface(read);
+                // The larger target it lies in drew its rows since (row_holder): they are the newer pixels.
+                if (source && source->row_inner) [[unlikely]]
+                    if (gpu_surface *holder = region_surface(read, x, y); holder && holder->drawn > source->drawn)
+                        source = nullptr;
+                if (source) {
                     // A swizzled texture's coordinates span its 2^u by 2^v texels, of which a target drawn with a
                     // smaller clip covers the top-left corner: the texture reads a copy of the target's image in that
                     // corner of an image of the texture's size. Volvo: Drive for Life draws its 640x480 scene into the
