@@ -131,6 +131,18 @@ u32 core::puller_burst(u32 subchannel, u32 method, bool increments, const u8 *by
         taken = word_count;
     } else if (!increments && method == 0x100) {
         while (taken < word_count && !word(taken)) ++taken;
+    } else if (increments && method >= 0x0b00 && method <= 0x0b7c) {
+        // SET_TRANSFORM_PROGRAM: as the constants, four words a row (SVC Chaos loads its program before each sprite).
+        const u32 first = (method - 0x0b00) / 4;
+        taken = std::min(word_count, 32 - first);
+        auto &program = pgraph.transform_program;
+        for (u32 i = 0; i < taken; ++i) {
+            const u32 slot = first + i, at = pgraph.transform_program_load * 4 + (slot % 4);
+            if (at < program.size()) program[at] = word(i);
+            if (slot % 4 == 3) ++pgraph.transform_program_load;
+        }
+        pgraph.program_blocks.written = true;
+        ++draw_state_serial; // as each word's method does
     } else if (increments && method >= 0x0b80 && method <= 0x0bfc) {
         // SET_TRANSFORM_CONSTANT: four words a row, the load row advancing after each fourth.
         const u32 first = (method - 0x0b80) / 4;
