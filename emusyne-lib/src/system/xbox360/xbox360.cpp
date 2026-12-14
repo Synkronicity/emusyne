@@ -2006,7 +2006,8 @@ bool core::take_ram_into_layer() {
                  *all = false;
                  return PPC::host_mmu::write_log_fetch(bits, pages);
              },
-             [](void *, const uint64_t *bits, size_t pages) { return PPC::host_mmu::write_log_reprotect(bits, pages); }});
+             [](void *, const uint64_t *bits, size_t pages) { return PPC::host_mmu::write_log_reprotect(bits, pages); },
+             true}); // armed marks: a page trusted only while armed (in effect on every vCPU) and unwritten
     }
     return true;
 }

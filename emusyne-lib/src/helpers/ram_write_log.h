@@ -15,6 +15,11 @@ public:
         void *context{};
         bool (*fetch)(void *context, uint64_t *bits, size_t pages, bool *all){};
         bool (*rearm)(void *context, const uint64_t *bits, size_t pages){};
+        // Armed marks (the 360's): a page is trusted only while it is armed and unwritten. Watched, its mark is
+        // "unarmed" until end_session has armed it (rearm returning with the arming in effect on every CPU); a
+        // store the host's protection catches marks it "written" at once (stored), not at the next session.
+        // Without them a store between a read and the page's arming, or within a session, kept a stale hash.
+        bool armed_marks{};
     };
     void attach(const uint8_t *base, size_t bytes, host_log log);
     void detach();
@@ -39,6 +44,11 @@ public:
 #endif
     }
     void note(const uint8_t *p, size_t bytes);
+    // The host's protection caught a store to page `page` (armed marks): untrusted until armed again.
+    void stored(size_t page) {
+        if (host.armed_marks && page < pages) marks[page].store(WRITTEN, std::memory_order_release);
+    }
+    static constexpr uint64_t UNARMED = ~uint64_t{0} - 1, WRITTEN = ~uint64_t{0};
     struct stats_t { uint64_t sessions, folded, cooled, watched_pages; };
     [[nodiscard]] stats_t stats() const;
 

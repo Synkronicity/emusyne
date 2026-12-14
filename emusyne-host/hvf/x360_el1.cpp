@@ -627,7 +627,8 @@ bool install_x360_memory(jsm_system &machine) {
         mapping.free_slot_pages.clear();
         for (size_t n = slot_page_capacity; n-- > 0;) mapping.free_slot_pages.push_back(static_cast<uint16_t>(n));
         const host_memory::mapping_backend verbs{&mapping, &mapper::backing, &mapper::window, &map_verb,
-                                                 &mapper::protect, &unmap_verb, nullptr};
+                                                 &mapper::protect, &unmap_verb, nullptr,
+                                                 [](void *) { settle_resident_edits(); }};
         if (!PPC::host_mmu::install_mapping_backend(verbs)) {
             std::fprintf(stderr, "[el1-x360] the host memory layer refused the mapping verbs\n");
             return false;

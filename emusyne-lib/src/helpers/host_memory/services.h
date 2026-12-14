@@ -44,6 +44,10 @@ struct mapping_backend {
     int32_t (*protect)(void *, void *address, size_t bytes, int32_t protection){};
     int32_t (*unmap)(void *, void *address, size_t bytes){};
     int32_t (*commit)(void *, void *address, size_t bytes){};
+    // Optional: every edit made so far from outside the guest (unmap, protect) in effect before it returns, where
+    // the guest's CPUs take such edits lazily (HVF's vCPUs invalidate their TLBs when they next enter). The RAM
+    // write log arms pages with it: a store through a translation the guest still caches would escape the log.
+    void (*settle)(void *){};
 };
 
 // A fault in memory a guest owns, as every host hands it over: the host address that faulted, which

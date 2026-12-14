@@ -1,3 +1,4 @@
+#include "component/cpu/ppc/host_mmu/ppc_host_mmu.h"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -307,6 +308,12 @@ u64 kept_region_key(texture_index &idx, std::unordered_map<u64, texture_index::s
     if (reuse && logged && verify && XXH3_64bits_withSeed(ram + at, n, seed) != seen->second.key) {
         ++idx.log_missed;
         std::fprintf(stderr, "[xenos draw] the RAM write log missed a write: %s at %08x (%u bytes)\n", what, at, n);
+        // The layer's view of each of its pages.
+        for (u32 p = at & ~4095u; p < at + n; p += 4096) {
+            char audit[256];
+            PPC::host_mmu::write_log_audit(p, audit, sizeof audit);
+            std::fprintf(stderr, "[xenos draw]   %s\n", audit);
+        }
         reuse = false;
     }
     if (reuse) {

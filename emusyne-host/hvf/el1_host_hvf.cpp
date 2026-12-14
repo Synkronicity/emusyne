@@ -296,6 +296,9 @@ struct vcpu_signals {
     // A table edit made outside the VM, its invalidation still to run in the vCPU (request_flush), and that
     // invalidation's retry, queued while the vCPU stood in an asm stub.
     std::atomic<bool> flush{}, reflush_queued{};
+    // In guest code, or about to enter it without looking at `flush` again (settle_resident_edits waits on those).
+    // Set before `flush` is looked at, cleared as hv_vcpu_run returns: with request_flush's store, each sees the other.
+    std::atomic<bool> in_guest{};
     // Its WFI sleeps here: the user event (a wake) or a critical timer (its deadline).
     int queue{-1};
 };
@@ -914,9 +917,29 @@ static void kick_again(void *context) {
 static void request_flush() {
     const unsigned created = vcpus_created.load(std::memory_order_acquire);
     for (unsigned index = 0; index < created && index < max_vcpus; ++index) {
-        signals[index].flush.store(true, std::memory_order_release);
+        signals[index].flush.store(true, std::memory_order_seq_cst);
         hv_vcpu_t target = vcpu_records[index].vcpu;
         hv_vcpus_exit(&target, 1);
+    }
+}
+
+void settle_resident_edits() {
+    const unsigned created = vcpus_created.load(std::memory_order_acquire);
+    uint64_t start = 0;
+    for (unsigned index = 0; index < created && index < max_vcpus; ++index) {
+        if (this_vcpu == &vcpu_records[index]) continue; // its own: it is outside guest code, here
+        vcpu_signals &s = signals[index];
+        while (s.flush.load(std::memory_order_seq_cst) && s.in_guest.load(std::memory_order_seq_cst)) {
+            if (!start) start = mach_absolute_time();
+            else if (mach_absolute_time() - start > 2400000) { // ~100 ms at 24 MHz
+                static std::atomic<bool> said{};
+                if (!said.exchange(true))
+                    std::fprintf(stderr, "[el1-host] a table edit outside the VM: vCPU %u had not taken its invalidation after 100 ms; "
+                                         "not waited for further\n", index);
+                break;
+            }
+            __builtin_arm_yield();
+        }
     }
 }
 
@@ -1727,11 +1750,13 @@ int enter(int (*fn)(void *), void *arg) {
         if (!this_vcpu->watch_stepping && this_vcpu->watch_applied != watch_generation.load(std::memory_order_acquire))
             EL1_CHECK(apply_watchpoints(vcpu, vcpu_index, this_vcpu->watch_applied, true) ? HV_SUCCESS : HV_ERROR);
         if (several && signal.kicked.load(std::memory_order_relaxed)) take_kick(vcpu, vcpu_index);
-        if (signal.flush.load(std::memory_order_acquire)) take_flush(vcpu, vcpu_index);
+        signal.in_guest.store(true, std::memory_order_seq_cst);
+        if (signal.flush.load(std::memory_order_seq_cst)) take_flush(vcpu, vcpu_index);
         vcpu_sampler &sampler = vcpu_samplers[vcpu_index];
         const bool sampling_now = vcpu_sampling_on.load(std::memory_order_relaxed);
         if (sampling_now) sampler.in_vm.store(true, std::memory_order_release);
         EL1_CHECK(hv_vcpu_run(vcpu));
+        signal.in_guest.store(false, std::memory_order_release);
         if (sampling_now) {
             sampler.in_vm.store(false, std::memory_order_release);
             sampler.outside.store(4, std::memory_order_relaxed);

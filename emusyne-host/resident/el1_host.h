@@ -101,6 +101,9 @@ struct resident_memory_stats {
 };
 resident_memory_stats get_resident_memory_stats();
 void flush_linear_memory();
+// Every table edit made outside the VM in effect on every vCPU before it returns (HVF: each vCPU in guest code has
+// taken its pending invalidation; one outside it takes it before it runs guest code again). Elsewhere a no-op.
+void settle_resident_edits();
 void invalidate_linear_memory(uint32_t linear);
 bool available();
 

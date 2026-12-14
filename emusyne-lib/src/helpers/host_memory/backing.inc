@@ -104,6 +104,7 @@ static bool foreign_protected_store(u32 page) {
 #endif
 static void write_log_store(u32 page, bool open_primary) {
     g_write_log.protected_page[page] = 0;
+    jsm::g_ram_write_log.stored(page); // armed marks: untrusted from now, not from the next session
     const bool last = g_backing.protection.release(page, host_memory::ram_protection::write_log);
     g_write_log.written[page >> 6] |= u64{1} << (page & 63);
     g_counters.write_log_stores++;
@@ -171,7 +172,13 @@ bool write_log_reprotect(const u64 *bits, size_t pages) {
             }
             g_write_log.written[page >> 6] &= ~(u64{1} << (page & 63));
         }
-    return protect_run();
+    const u64 before = g_counters.write_log_protections;
+    if (!protect_run()) return false;
+    // Armed in every CPU before it returns: where the guest's CPUs take table edits lazily, a store through a
+    // translation one still caches would reach an armed page unlogged.
+    if (g_counters.write_log_protections != before || before == 0)
+        if (g_backing.backend.settle) g_backing.backend.settle(g_backing.backend.opaque);
+    return true;
 }
 
 bool write_log_fetch(u64 *bits, size_t pages) {
@@ -194,6 +201,7 @@ bool write_log_take_foreign() {
             const u32 page = static_cast<u32>(w * 64 + static_cast<size_t>(__builtin_ctzll(left)));
             g_write_log.protected_page[page] = 0;
             g_backing.protection.drop(page, host_memory::ram_protection::write_log);
+            jsm::g_ram_write_log.stored(page);
             g_write_log.written[w] |= u64{1} << (page & 63);
         }
     return true;

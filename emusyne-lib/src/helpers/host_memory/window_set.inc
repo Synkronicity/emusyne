@@ -324,6 +324,35 @@ static void revoke_write_aliases(u32 page) {
     write_aliases_revoked(page);
 }
 
+// A debugging aid (XBOX360_VERIFY_WRITE_LOG's misses): the page's write-log state and every context's mappings of it.
+void write_log_audit(u32 physical, char *out, size_t size) {
+    [[maybe_unused]] const layer_guard held_layer;
+    const u32 page = physical >> 12;
+    u32 writable = 0, readable = 0, contexts = 0;
+    for (window_context *context : g_context_set.all) {
+        ++contexts;
+        const bool listed = context->alias_head != nullptr;
+        u32 next = listed ? context->alias_head[page] : 0;
+        for (u32 n = 0; listed ? next != 0 : n < context->mapped_linear_pages; n++) {
+            u32 linear_page;
+            if (listed) {
+                linear_page = next - 1;
+                next = context->alias_next[linear_page];
+            } else {
+                linear_page = context->mapped_linear_page[n];
+            }
+            if (__atomic_load_n(&context->physical_page[linear_page], __ATOMIC_ACQUIRE) != page + 1) continue;
+            if (context->mapping_flags[linear_page] & (WRITE_VIEWS | write_probe_alias)) ++writable;
+            else ++readable;
+        }
+    }
+    std::snprintf(out, size, "page %05x: armed %d, reasons %02x, written %d, write-alias-possible %d; mappings in %u contexts: %u writable, %u read-only",
+                  page, write_log_protected_page(page) ? 1 : 0,
+                  page < g_backing.protection.reasons.size() ? static_cast<unsigned>(g_backing.protection.reasons[page]) : 0u,
+                  page < g_write_log.protected_page.size() ? static_cast<int>((g_write_log.written[page >> 6] >> (page & 63)) & 1) : -1,
+                  write_alias_possible(page) ? 1 : 0, contexts, writable, readable);
+}
+
 static void publish_mapped_page(u32 linear_page, u32 mapped_physical_page, u8 alias,
                                 u8 replaced = 0) {
     if (g_dispatch.enabled && vcpu().current && vcpu().current->dispatch) {

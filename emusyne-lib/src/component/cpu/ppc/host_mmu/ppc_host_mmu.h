@@ -98,6 +98,8 @@ bool handle_resident_fault(u64 address, const u64 *gprs, u64 pc, u64 *resume_pc,
 bool write_log_fetch(u64 *bits, size_t pages);
 bool write_log_reprotect(const u64 *bits, size_t pages);
 bool write_log_take_foreign();
+// A debugging aid: the page's write-log state and its mappings in every context, as text.
+void write_log_audit(u32 physical, char *out, size_t size);
 u8 *host_view();
 void print_counters();
 // An unowned fault's diagnosis (a fault the layer did not claim): the faulting thread's vCPU record,

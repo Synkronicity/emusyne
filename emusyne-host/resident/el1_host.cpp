@@ -90,6 +90,7 @@ resident_memory_stats get_resident_memory_stats() {
 }
 
 void flush_linear_memory() {}
+void settle_resident_edits() {}
 void invalidate_linear_memory(uint32_t) {}
 bool available() { return whp::available(); }
 bool shutdown() { return whp::shutdown(); }
@@ -219,6 +220,7 @@ resident_memory_stats get_resident_memory_stats() {
 }
 
 void flush_linear_memory() {}
+void settle_resident_edits() {}
 void invalidate_linear_memory(uint32_t) {}
 bool available() { return kvm::available(); }
 bool shutdown() { return kvm::shutdown(); }
@@ -322,6 +324,7 @@ bool unmap_resident_memory(uint64_t, size_t) { return false; }
 bool map_resident_linear_page(uint32_t, const void *, bool) { return false; }
 resident_memory_stats get_resident_memory_stats() { return {}; }
 void flush_linear_memory() {}
+void settle_resident_edits() {}
 void invalidate_linear_memory(uint32_t) {}
 bool available() { return false; }
 bool shutdown() { return true; }

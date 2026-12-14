@@ -92,6 +92,16 @@ void ram_write_log::end_session() {
     for (uint64_t w : to_rearm) any |= w != 0;
     if (any && !host.rearm(host.context, to_rearm.data(), pages)) {
         for (size_t w = 0; w < words; ++w) watched[w] &= ~to_rearm[w];
+    } else if (any && host.armed_marks) {
+        // Armed now (and in effect: rearm settles): what was read of these pages was read unarmed, and is not
+        // trusted (the next read hashes again, after this stamp). A store caught since rearm armed it left
+        // "written": kept.
+        const uint64_t now = stamp();
+        for (size_t w = 0; w < words; ++w)
+            for (uint64_t left = to_rearm[w]; left; left &= left - 1) {
+                uint64_t was = UNARMED;
+                marks[w * 64 + static_cast<size_t>(__builtin_ctzll(left))].compare_exchange_strong(was, now, std::memory_order_acq_rel);
+            }
     }
     std::fill(to_rearm.begin(), to_rearm.end(), 0);
     open = false;
@@ -108,7 +118,14 @@ void ram_write_log::watch(const uint8_t *p, size_t bytes) {
         if (!now) now = stamp();
         watched[page >> 6] |= bit;
         to_rearm[page >> 6] |= bit;
-        raise(page, now);
+        if (host.armed_marks) {
+            // Not trusted until end_session arms it (a store caught meanwhile stays "written").
+            uint64_t was = marks[page].load(std::memory_order_acquire);
+            while (was != WRITTEN && was != UNARMED &&
+                   !marks[page].compare_exchange_weak(was, UNARMED, std::memory_order_acq_rel)) {}
+        } else {
+            raise(page, now);
+        }
     }
 }
 

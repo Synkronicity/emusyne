@@ -1,6 +1,7 @@
 // The PowerPC binding of the host memory layer: the types, constants and policy hooks the layer's
 // fragments need (STEP2-DESIGN.md, "The binding a guest supplies"), then the fragments, in this
 // namespace. See ppc_host_mmu.h.
+#include "helpers/ram_write_log.h"
 #include "ppc_host_mmu.h"
 
 #include <map>
@@ -423,6 +424,7 @@ counter_values counters() { return {}; }
 bool write_log_fetch(u64 *, size_t) { return false; }
 bool write_log_reprotect(const u64 *, size_t) { return false; }
 bool write_log_take_foreign() { return false; }
+void write_log_audit(u32, char *out, size_t size) { if (size) out[0] = 0; }
 u8 *host_view() { return nullptr; }
 }
 

@@ -1,3 +1,4 @@
+#include "helpers/ram_write_log.h"
 #include "host_mmu.h"
 #include "helpers/console_diagnostics.h"
 
