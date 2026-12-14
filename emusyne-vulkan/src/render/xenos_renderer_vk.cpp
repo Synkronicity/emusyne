@@ -4811,9 +4811,26 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             // A small texture with a packed tail: its base at its place there (the capture's).
             u32 base_x = 0, base_y = 0;
             if (!volume && ((f[5] >> 11) & 1)) X::packed_place(width, height, 0, X::texture_compressed(f[1] & 0x3f) ? 4 : 1, base_x, base_y);
+            // A tiled 3D texture of 32-bit texels in 32x32 slices: its texels moved from the 3D layout
+            // (xenos_tiling.h tiled_offset_3d_32) to each slice's place as a 2D tiled surface, which the
+            // decode reads. Far Cry 3's colour-grading LUT.
+            std::vector<u8> retiled;
+            const std::vector<u8> *source = &bytes;
+            size_t face_stride_used = stride;
+            if (volume && tiled && texel_log2 == 2 && !X::texture_compressed(tf) && pitch == 32 && width <= 32 && height <= 32) {
+                retiled.assign(size_t{faces} * 4096, 0);
+                for (u32 z = 0; z < faces; ++z)
+                    for (u32 y = 0; y < 32; ++y)
+                        for (u32 x = 0; x < 32; ++x) {
+                            const size_t from = size_t{X::tiled_offset_3d_32(x, y, z)} * 4, to = size_t{z} * 4096 + size_t{X::tiled_offset_2d(x, y, 32, 2)} * 4;
+                            if (from + 4 <= bytes.size()) std::memcpy(retiled.data() + to, bytes.data() + from, 4);
+                        }
+                source = &retiled;
+                face_stride_used = 4096;
+            }
             for (u32 face = 0; face < faces; ++face) {
-                const size_t from = size_t{face} * stride;
-                decode_at(bytes.data() + std::min(from, bytes.size()), bytes.size() > from ? bytes.size() - from : 0, pitch, base_x, base_y,
+                const size_t from = size_t{face} * face_stride_used;
+                decode_at(source->data() + std::min(from, source->size()), source->size() > from ? source->size() - from : 0, pitch, base_x, base_y,
                           width, height, static_cast<u8 *>(staging.mapped) + size_t{face} * width * height * texel_bytes);
             }
             // XBOX360_TEXTURE_DUMP=address[,address...] (a debugging aid): that texture's decoded base

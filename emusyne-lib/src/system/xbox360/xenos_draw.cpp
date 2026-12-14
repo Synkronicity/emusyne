@@ -599,9 +599,11 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
         // A 3D texture: copied as its slices rounded up to four, each a 2D surface (the XDK's 3D tiling
         // groups slices by four), so the copy spans it whatever its true layout; the renderer reads
         // each slice as a 2D surface, which the 3D tiling is not.
-        if (dimension == 2)
-            report_unmodelled("xenos draw", "a 3D texture: each slice read as a 2D tiled surface, one after another from 4 KB "
-                                            "boundaries (the XDK's 3D tiling, XGAddress3DTiledOffset, not modelled)", depth);
+        // A tiled 3D texture of 32-bit texels and slices up to 32x32: the renderer reads it by the 3D layout
+        // (xenos_tiling.h tiled_offset_3d_32); its copy, slices rounded up to four at 4 KB each, spans it.
+        if (dimension == 2 && !(tiled && texel_bytes_log2(format) == 2 && !texture_compressed(format) && pitch == 32 && width <= 32 && height <= 32))
+            report_unmodelled("xenos draw", "a 3D texture of another shape than 32-bit texels in 32x32 slices (tiled): each slice read as a "
+                                            "2D surface, one after another from 4 KB boundaries (its 3D tiling not known)", depth);
         const u32 slices = dimension == 3 ? 6 : dimension == 2 ? ((depth + 3) & ~3u) : depth;
         // A cube's faces and a stacked texture's layers a slice stride apart (rows rounded to 32
         // blocks); a 3D texture's slices from 4 KB boundaries (below).
