@@ -5965,6 +5965,13 @@ void full_system::update_fps_meter(f64 now)
         fps_meter.history_done[fps_meter.history_head] =
             frame == fv.master_frame && frame_done_frame.load(std::memory_order_acquire) == frame ? static_cast<f64>(ns) * 1e-9 : 0.0;
     }
+    if (fps_meter.run_from == 0.0) {
+        const u32 previous = (fps_meter.history_head + history_len - 1) % history_len;
+        if (fv.master_frame != fps_meter.history_frames[previous]) {
+            fps_meter.run_from = fps_meter.history_times[previous];
+            fps_meter.run_from_frame = fps_meter.history_frames[previous];
+        }
+    }
     if (fps_meter.history_count < history_len)
         fps_meter.history_count++;
 
@@ -5993,24 +6000,35 @@ void full_system::update_fps_meter(f64 now)
 
     // Long enough for several beats of a machine against the display (59.73 Hz on 60.05: one frame
     // fewer every 3 s), which a shorter count of whole frames reads as either side of the rate.
+    // The window starts no earlier than the sample before the first frame ran (not while the game was starting).
     constexpr f64 window = 10.0;
-    u32 oldest = fps_meter.history_head;
-    for (u32 i = 1; i < fps_meter.history_count; i++) {
-        u32 idx = (fps_meter.history_head + history_len - i) % history_len;
+    if (fps_meter.run_from == 0.0)
+        return;
+    u32 oldest = fps_meter.history_head, oldest_done = history_len, newest_done = history_len;
+    for (u32 i = 0; i < fps_meter.history_count; i++) {
+        const u32 idx = (fps_meter.history_head + history_len - i) % history_len;
+        if (fps_meter.history_times[idx] < fps_meter.run_from)
+            break;
         oldest = idx;
         if ((now - fps_meter.history_times[idx]) > window)
             break;
+        if (fps_meter.history_done[idx] > 0.0 && fps_meter.history_frames[idx] != fps_meter.run_from_frame) {
+            if (newest_done == history_len) newest_done = idx;
+            oldest_done = idx;
+        }
     }
 
-    f64 elapsed = now - fps_meter.history_times[oldest];
+    // Between the frames' own finishing times where they are known: whole frames over their own span.
+    if (newest_done != history_len && oldest_done != newest_done &&
+        fps_meter.history_done[newest_done] - fps_meter.history_done[oldest_done] >= 0.5) {
+        actual_fps = static_cast<f64>(fps_meter.history_frames[newest_done] - fps_meter.history_frames[oldest_done]) /
+                     (fps_meter.history_done[newest_done] - fps_meter.history_done[oldest_done]);
+        return;
+    }
+    const f64 elapsed = now - fps_meter.history_times[oldest];
     if (elapsed < 0.5)
         return;
-
-    u64 frames = fv.master_frame - fps_meter.history_frames[oldest];
-    // Between the two frames' own finishing times where both are known: whole frames over their own span.
-    const f64 newest_done = fps_meter.history_done[fps_meter.history_head], oldest_done = fps_meter.history_done[oldest];
-    if (newest_done > 0.0 && oldest_done > 0.0 && newest_done - oldest_done >= 0.5) elapsed = newest_done - oldest_done;
-    actual_fps = static_cast<f64>(frames) / elapsed;
+    actual_fps = static_cast<f64>(fv.master_frame - fps_meter.history_frames[oldest]) / elapsed;
 }
 
 void full_system::check_new_frame() {

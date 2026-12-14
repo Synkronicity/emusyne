@@ -8862,6 +8862,11 @@ void imgui_emusyne_app::render_settings_page_general()
     if (ImGui::Checkbox("Variable refresh rate display", &vrr_display)) settings.set_setting_bool("vrr_display", vrr_display);
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s", vrr_display_help);
 #endif
+    {
+        bool snap = settings.get_setting_bool("snap_refresh", false);
+        if (ImGui::Checkbox("Sync to the display's refresh rate", &snap)) settings.set_setting_bool("snap_refresh", snap);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s", snap_refresh_help);
+    }
 
     ImGui::Spacing();
     ImGui::SeparatorText("Performance overlay");
@@ -8910,16 +8915,6 @@ void imgui_emusyne_app::render_settings_page_general()
                 "Off (no vsync; lowest latency, may tear)\0"))
             settings.set_setting_int("vsync", vs);
 
-        bool snap = settings.get_setting_bool("snap_refresh", false);
-        ImGui::AlignTextToFramePadding();
-        ImGui::Text("Snap to host refresh");
-        ImGui::SameLine(180);
-        if (ImGui::Checkbox("##snap_refresh", &snap))
-            settings.set_setting_bool("snap_refresh", snap);
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("When the emulated refresh is within 3%% of the monitor's refresh rate, pace to the\n"
-                              "monitor's rate instead (e.g. 59.94 -> 60). Removes the periodic judder from the\n"
-                              "refresh mismatch under VSync. The game then runs ~0.1%% off-speed.");
     }
     // GPU to use: Automatic (a discrete GPU before an integrated one) or one of the GPUs found by name. It takes
     // effect at the next start: the window's renderer keeps the device it started on.
@@ -18726,16 +18721,23 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 // A window that presents on each refresh: the frames come due at the compositor's vblanks, in whole
                 // refreshes, not at the moment this loop gets here (which moves with the image's release and the
                 // frames run before it), so a core slower than the display repeats one frame a beat, not a burst.
+                // The compositor moves its vblank only when it composes (a minimized or hidden window's stays put for
+                // up to half a second): the refreshes are its last vblank carried forward in whole periods.
                 double elapsed_ns = wc_last_ns ? static_cast<double>(now_ns - wc_last_ns) : 0.0;
 #if defined(_WIN32)
                 if (device && device->present_mode == VK_PRESENT_MODE_FIFO_KHR && !vrr_display) {
                     poll_window_vsync();
                     const u64 vblank = g_window_vsync.load(std::memory_order_relaxed);
                     const u64 period = g_window_vsync_period.load(std::memory_order_relaxed);
-                    if (vblank && period && wc_last_vblank && wc_last_ns && vblank >= wc_last_vblank)
-                        elapsed_ns = std::round(double(vblank - wc_last_vblank) / double(period)) * double(period) *
-                                     window_ns_per_tick();
-                    wc_last_vblank = vblank && period ? vblank : 0;
+                    if (vblank && period) {
+                        const i64 since = i64(window_counter_now()) - i64(vblank), p = i64(period);
+                        const u64 refresh = u64(i64(vblank) + (since >= 0 ? since / p : -((p - 1 - since) / p)) * p);
+                        if (wc_last_vblank && wc_last_ns)
+                            elapsed_ns = refresh > wc_last_vblank ? double(refresh - wc_last_vblank) * window_ns_per_tick() : 0.0;
+                        if (refresh > wc_last_vblank) wc_last_vblank = refresh;
+                    } else {
+                        wc_last_vblank = 0;
+                    }
                 }
 #endif
                 wc_last_ns = now_ns;

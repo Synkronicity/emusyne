@@ -888,6 +888,11 @@ struct imgui_emusyne_app {
         "On for a G-SYNC, FreeSync or ProMotion display with its variable refresh rate on: each Xbox frame is shown "
         "as soon as it is drawn, and the display follows the game. Off for a display with a fixed refresh rate, "
         "which the Xbox's frames are timed to.";
+    static constexpr const char *snap_refresh_help =
+        "On: a game whose refresh rate is within 3% of the display's runs at the display's rate instead (59.94 or "
+        "59.73 Hz on a 60 Hz display runs at 60), so each of its frames is shown once and no frame is repeated where "
+        "the two rates drift apart. The game runs that much faster (0.1% for 59.94 on 60). An Xbox or a PC with "
+        "Uncapped or Paced timing keeps its own clock.";
     console_ui console; // the controller interface: alone, or under the full GUI
     voice_audio voice; // voice devices' host microphones and earpieces (the Audio settings' Microphone)
     bool push_to_talk_held{}; // this frame's Push to talk hotkey, for every microphone
