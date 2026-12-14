@@ -10,8 +10,11 @@
 #include <unordered_set>
 
 #include "helpers/report_unmodelled.h"
+#include "helpers/test_env.h"
 #include "xenos_draw.h"
 #include "xenos_dump.h"
+#include "xenos_texture.h"
+#include "xenos_tiling.h"
 
 namespace XBOX360::XENOS {
 
@@ -296,6 +299,144 @@ struct machine {
         }
     }
 
+    // A 2D texture fetch, as the renderer's (xenos_ops.glsl xenos_texture_2d, xenos_texel_signs): the base level
+    // only, point or bilinear by the constant's filters, its clamp modes, signs, exponent adjust and swizzle.
+    // Fable II's grass or particle exports fetch an 18x18 8-bit (alpha) texture so, unnormalised.
+    struct texture_layout {
+        u32 address, pitch, width, height, format, endian, log2;
+        bool tiled;
+    };
+    static bool texture_supported(u32 format) {
+        return format == TF_8 || format == TF_8_8 || format == TF_8_8_8_8 || format == TF_32_FLOAT || format == TF_32_32_FLOAT ||
+               format == TF_32_32_32_32_FLOAT || format == TF_16_FLOAT || format == TF_16_16_FLOAT || format == TF_16_16_16_16_FLOAT;
+    }
+    bool texture_of(u32 slot, texture_layout &t) const {
+        const u32 *c = r.file + 0x4800 + 6 * slot;
+        if ((c[0] & 3) != 2) return fail(why, why_size, "a memory export shader's texture fetch constant not of the texture type", c[0]);
+        if (((c[5] >> 9) & 3) != 1 || ((c[1] >> 10) & 1))
+            return fail(why, why_size, "a memory export shader's texture fetch of other than a 2D texture", c[5]);
+        t.format = c[1] & 0x3f;
+        if (!texture_supported(t.format)) return fail(why, why_size, "a memory export shader's texture fetch format", t.format);
+        t.address = c[1] & ~0xfffu;
+        t.endian = (c[1] >> 6) & 3;
+        t.pitch = ((c[0] >> 22) & 0x1ff) * 32;
+        t.width = (c[2] & 0x1fff) + 1;
+        t.height = ((c[2] >> 13) & 0x1fff) + 1;
+        t.tiled = c[0] >> 31;
+        t.log2 = texel_bytes_log2(t.format);
+        if (!t.pitch || t.width > t.pitch) return fail(why, why_size, "a memory export shader's texture wider than its pitch", c[0]);
+        u32 bx = 0, by = 0;
+        if (((c[5] >> 11) & 1) && packed_place(t.width, t.height, 0, 1, bx, by))
+            return fail(why, why_size, "a memory export shader's texture in a packed mip tail", c[5]);
+        return true;
+    }
+    // The texel at (x, y) inside the texture, its components as the host image holds them (0-1 or floats).
+    vec texel(const texture_layout &t, u32 x, u32 y) const {
+        const u32 element = t.tiled ? tiled_offset_2d(x, y, t.pitch, t.log2) : y * t.pitch + x;
+        const u64 at = (u64{t.address} + (u64{element} << t.log2)) & RAM_MASK;
+        const auto word = [&](u64 a) {
+            a &= RAM_MASK & ~3ull;
+            u32 w = 0;
+            if (a + 4 <= r.ram_size) std::memcpy(&w, r.ram + a, 4);
+            return swap(w, t.endian);
+        };
+        const u32 w0 = word(at), shift = 8 * static_cast<u32>(at & 3);
+        switch (t.format) {
+            case TF_8: return {((w0 >> shift) & 0xff) / 255.0f, 0.0f, 0.0f, 1.0f};
+            case TF_8_8: return {((w0 >> shift) & 0xff) / 255.0f, ((w0 >> (shift + 8)) & 0xff) / 255.0f, 0.0f, 1.0f};
+            case TF_8_8_8_8: return {(w0 & 0xff) / 255.0f, ((w0 >> 8) & 0xff) / 255.0f, ((w0 >> 16) & 0xff) / 255.0f, (w0 >> 24) / 255.0f};
+            case TF_16_FLOAT: return {half_to_float((w0 >> shift) & 0xffff), 0.0f, 0.0f, 1.0f};
+            case TF_16_16_FLOAT: return {half_to_float(w0 & 0xffff), half_to_float(w0 >> 16), 0.0f, 1.0f};
+            case TF_16_16_16_16_FLOAT: {
+                const u32 w1 = word(at + 4);
+                return {half_to_float(w0 & 0xffff), half_to_float(w0 >> 16), half_to_float(w1 & 0xffff), half_to_float(w1 >> 16)};
+            }
+            case TF_32_FLOAT: return {as_float(w0), 0.0f, 0.0f, 1.0f};
+            case TF_32_32_FLOAT: return {as_float(w0), as_float(word(at + 4)), 0.0f, 1.0f};
+            default: return {as_float(w0), as_float(word(at + 4)), as_float(word(at + 8)), as_float(word(at + 12))};
+        }
+    }
+    // A texel coordinate by a clamp mode (Xenia's ClampMode; the renderer's host modes: mirror clamp as
+    // mirrored repeat, half way as to the edge); false where it falls on the border.
+    static bool address(i32 &v, u32 size, u32 mode) {
+        const i32 n = static_cast<i32>(size);
+        switch (mode) {
+            case 0: v = ((v % n) + n) % n; return true;
+            case 1: case 3: case 5: {
+                const i32 m = ((v % (2 * n)) + 2 * n) % (2 * n);
+                v = m < n ? m : 2 * n - 1 - m;
+                return true;
+            }
+            case 6: case 7: return v >= 0 && v < n;
+            default: v = std::clamp(v, 0, n - 1); return true;
+        }
+    }
+    bool texture_fetch(const U::texture_fetch &f, vec &out) {
+        if (f.query != 0) return fail(why, why_size, "a memory export shader's texture fetch query (LOD, weights, gradients)", f.query);
+        if (f.dimension != 1) return fail(why, why_size, "a memory export shader's texture fetch of other than a 2D texture", f.dimension);
+        texture_layout t;
+        if (!texture_of(f.slot, t)) return false;
+        const u32 *c = r.file + 0x4800 + 6 * f.slot;
+        const vec &src = reg[f.src_reg];
+        float u = src[f.src_swizzle[0] & 3], v = src[f.src_swizzle[1] & 3];
+        if (!f.denormalized) u *= static_cast<float>(t.width), v *= static_cast<float>(t.height);
+        u += 0.5f * f.offset[0];
+        v += 0.5f * f.offset[1];
+        // The level: the constant's bias and the fetch's (a vertex shader's LOD is explicit); the base level
+        // whatever it is (the mip chain is not read here), magnifying at or below 0.
+        const float lod = static_cast<float>(static_cast<i32>(c[4] << 10) >> 22) / 32.0f + f.lod_bias / 16.0f;
+        if (lod > 0.0f && ((c[4] >> 6) & 0xf) > 0)
+            report_unmodelled("xenos memory export", "a texture fetch above its base level: the base level read", static_cast<u32>(lod * 16));
+        const u32 filter = lod > 0.0f ? (c[3] >> 21) & 3 : (c[3] >> 19) & 3;
+        if (filter > 1) return fail(why, why_size, "a memory export shader's texture filter other than point and linear", c[3]);
+        const u32 clamp_x = (c[0] >> 10) & 7, clamp_y = (c[0] >> 13) & 7, border = c[5] & 3;
+        const vec border_colour = border == 1 ? vec{0, 0, 0, 1} : border == 2 ? vec{1, 1, 1, 1} : vec{0, 0, 0, 0};
+        const auto at = [&](i32 x, i32 y) {
+            return address(x, t.width, clamp_x) && address(y, t.height, clamp_y) ? texel(t, static_cast<u32>(x), static_cast<u32>(y)) : border_colour;
+        };
+        vec s;
+        if (filter == 0) {
+            s = at(static_cast<i32>(std::floor(u)), static_cast<i32>(std::floor(v)));
+        } else {
+            const float x = u - 0.5f, y = v - 0.5f, x0 = std::floor(x), y0 = std::floor(y), fx = x - x0, fy = y - y0;
+            const i32 ix = static_cast<i32>(x0), iy = static_cast<i32>(y0);
+            const vec a = at(ix, iy), b = at(ix + 1, iy), cc = at(ix, iy + 1), d = at(ix + 1, iy + 1);
+            for (u32 i = 0; i < 4; ++i) s[i] = (a[i] * (1 - fx) + b[i] * fx) * (1 - fy) + (cc[i] * (1 - fx) + d[i] * fx) * fy;
+        }
+        // The format's missing components (xenos_format_channels), then its signs and exponent adjust.
+        if (t.format == TF_8 || t.format == TF_16_FLOAT || t.format == TF_32_FLOAT) s = {s[0], s[0], s[0], s[0]};
+        else if (t.format == TF_8_8 || t.format == TF_16_16_FLOAT || t.format == TF_32_32_FLOAT) s = {s[0], s[1], s[1], s[1]};
+        const i32 adjust = static_cast<i32>(c[3] << 13) >> 26;
+        const float scale = std::ldexp(1.0f, adjust);
+        const u32 signs = (c[0] >> 2) & 0xff;
+        const bool integer = c[3] & 1;
+        if (t.format == TF_8 || t.format == TF_8_8 || t.format == TF_8_8_8_8) {
+            for (u32 i = 0; i < 4; ++i) {
+                const u32 m = (signs >> (2 * i)) & 3;
+                const float byte = std::floor(s[i] * 255.0f + 0.5f);
+                if (m == 0 && integer) {
+                    s[i] = byte;
+                } else if (m == 1) {
+                    const float sv = byte >= 128.0f ? byte - 256.0f : byte;
+                    s[i] = integer ? sv : std::max(sv / 127.0f, -1.0f);
+                } else if (m == 2) {
+                    s[i] = s[i] * 2.0f - 1.0f;
+                } else if (m == 3) {
+                    const float g = std::clamp(s[i], 0.0f, 1.0f) * 255.0f;
+                    s[i] = g < 64.0f ? g / 1024.0f : g < 96.0f ? (g - 32.0f) / 512.0f : g < 192.0f ? (g - 64.0f) / 256.0f : (g - 128.0f) / 128.0f;
+                }
+            }
+        }
+        for (float &x : s) x *= scale;
+        // The constant's swizzle (dword 3 bits 1-12).
+        const u32 swizzle = c[3] >> 1;
+        for (u32 i = 0; i < 4; ++i) {
+            const u32 k = (swizzle >> (3 * i)) & 7;
+            out[i] = k < 4 ? s[k] : k == 5 ? 1.0f : 0.0f;
+        }
+        return true;
+    }
+
     // A component to a fixed-point field of `bits`, by the stream's number format.
     bool fixed(float v, u32 bits, u32 number, u32 &out) {
         const double m = static_cast<double>((1ull << bits) - 1), ms = static_cast<double>((1ull << (bits - 1)) - 1);
@@ -516,8 +657,16 @@ struct machine {
                         d[i] = s < 4 ? fetched[s] : s == U::ZERO ? 0.0f : s == U::ONE ? 1.0f : old[i];
                     }
                 } break;
-                case U::step::kind::texture_fetch:
-                    return fail(why, why_size, "a memory export shader's texture fetch", st.tfetch.slot);
+                case U::step::kind::texture_fetch: {
+                    vec fetched;
+                    if (!texture_fetch(st.tfetch, fetched)) return false;
+                    vec &d = reg[st.tfetch.dst_reg];
+                    const vec old = d;
+                    for (u32 i = 0; i < 4; ++i) {
+                        const u8 sel = st.tfetch.dst_swizzle[i];
+                        d[i] = sel < 4 ? fetched[sel] : sel == U::ZERO ? 0.0f : sel == U::ONE ? 1.0f : old[i];
+                    }
+                } break;
                 case U::step::kind::alu:
                     if (!alu(st.op)) return false;
                     break;
@@ -541,6 +690,28 @@ bool run_memory_exports(const export_run &r, std::vector<std::pair<u32, u32>> &w
                         size_t why_size) {
     written.clear();
     vertices = 0;
+    // XBOX360_EXPORT_LIST=1 (a debugging aid): each memory export shader's listing the first time it runs (the
+    // first 40), the float constants it reads and its texture fetches' constants, as they are then.
+    static const bool list = test_env("XBOX360_EXPORT_LIST") != nullptr;
+    static std::unordered_set<const UCODE::program *> listed;
+    if (list && !r.trial && listed.size() < 40 && listed.insert(r.vs).second) {
+        std::vector<u32> used;
+        const std::string text = UCODE::listing(*r.vs, r.met, &used);
+        std::fprintf(stderr, "[xenos export list] shader %zu (draw initiator %08x):\n%s", listed.size(), r.initiator, text.c_str());
+        for (const u32 c : used) {
+            const u32 *v = r.file + 0x4000 + 4 * c;
+            std::fprintf(stderr, "[xenos export list]   c%u: %g %g %g %g\n", c, as_float(v[0]), as_float(v[1]), as_float(v[2]), as_float(v[3]));
+        }
+        for (const auto &st : r.vs->steps)
+            if (st.what == UCODE::step::kind::texture_fetch) {
+                const u32 *c = r.file + 0x4800 + 6 * st.tfetch.slot;
+                std::fprintf(stderr, "[xenos export list]   texture fetch slot %u: %08x %08x %08x %08x %08x %08x; first texels:", st.tfetch.slot, c[0], c[1],
+                             c[2], c[3], c[4], c[5]);
+                const u64 at = (c[1] & ~0xfffu) & RAM_MASK;
+                for (u32 k = 0; k < 24 && at + k < r.ram_size; ++k) std::fprintf(stderr, " %02x", r.ram[at + k]);
+                std::fprintf(stderr, "\n");
+            }
+    }
     const u32 count = r.initiator >> 16, source = (r.initiator >> 6) & 3, base = r.file[CTX::VGT_INDX_OFFSET];
     std::vector<u32> indices;
     indices.reserve(count);
@@ -573,14 +744,25 @@ bool run_memory_exports(const export_run &r, std::vector<std::pair<u32, u32>> &w
     }
     // A dump's copy of the streams its vertex fetches read, whole; what the GPU holds newer there
     // put into RAM first.
-    if ((g_reads || r.touch) && !r.trial)
-        for (const auto &st : r.vs->steps)
+    if ((g_reads || r.touch) && !r.trial) {
+        for (const auto &st : r.vs->steps) {
             if (st.what == UCODE::step::kind::vertex_fetch) {
                 const u32 d0 = r.file[0x4800 + 2 * st.vfetch.slot], d1 = r.file[0x4800 + 2 * st.vfetch.slot + 1];
                 const u32 at = (d0 & ~3u) & RAM_MASK, bytes = static_cast<u32>(std::min<u64>(4ull * ((d1 >> 2) & 0xffffff), RAM_MASK + 1ull - at));
                 if (g_reads) note_read(at, bytes);
                 if (r.touch && !r.touch(r.touch_context, at, bytes, why, why_size)) return false;
+            } else if (st.what == UCODE::step::kind::texture_fetch && st.tfetch.query == 0) {
+                const u32 *c = r.file + 0x4800 + 6 * st.tfetch.slot;
+                if ((c[0] & 3) != 2) continue;
+                const u32 format = c[1] & 0x3f, pitch = ((c[0] >> 22) & 0x1ff) * 32, height = ((c[2] >> 13) & 0x1fff) + 1;
+                if (!pitch) continue;
+                const u32 at = (c[1] & ~0xfffu) & RAM_MASK,
+                          bytes = static_cast<u32>(std::min<u64>(surface_bytes(format, pitch, height, c[0] >> 31), RAM_MASK + 1ull - at));
+                if (g_reads) note_read(at, bytes);
+                if (r.touch && !r.touch(r.touch_context, at, bytes, why, why_size)) return false;
             }
+        }
+    }
     if (r.indices) *r.indices = indices;
     if (r.trial) {
         // The first and last vertex only, nothing read through the touch (what RAM holds is enough
