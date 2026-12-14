@@ -4289,6 +4289,10 @@ void imgui_emusyne_app::emu_thread_produce()
             // An uncapped Xbox benchmark measures real time as it is played: likewise. Fast forward too: waiting
             // for each present would hold it to the display's refresh rate.
             skip_output = true;
+        } else if ((pc_mt || xbox_mt) && !benchmark_mode && !replaying) {
+            // A fixed clock in live play keeps the machine's own rate (the deadline below), not the display's: the
+            // window shows the newest frame it has taken, and a frame it has not taken yet is not waited for.
+            skip_output = true;
         } else {
             // A single outstanding token keeps the worker at a frame boundary until the GUI has consumed
             // VGA state and acquired the zero-copy Glide slot. Return through EmuThread's loop instead of
@@ -4444,6 +4448,13 @@ void imgui_emusyne_app::emu_thread_produce()
         u64 period = static_cast<u64>(1e9 / fps), now = SDL_GetTicksNS();
         if (mt_pace_ns == 0) mt_pace_ns = now;
         mt_pace_ns += period;
+        if (xbox_mt || pc_mt) {
+            // Each frame due one machine period after the last on the host's clock, slept to precisely. A few frames
+            // behind, the next runs at once and the rate holds; further behind, the schedule starts again from now.
+            if (now < mt_pace_ns) SDL_DelayPrecise(mt_pace_ns - now);
+            else if (now - mt_pace_ns > 4 * period) mt_pace_ns = now;
+            return;
+        }
         if (now < mt_pace_ns) SDL_DelayNS(mt_pace_ns - now);
         else mt_pace_ns = now; // behind: reset the deadline, don't accumulate debt
     } else if (bench_spec.fps_cap > 0) {
