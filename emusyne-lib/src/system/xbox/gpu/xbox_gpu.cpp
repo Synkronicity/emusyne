@@ -209,8 +209,11 @@ bool core::gpu_mmio_write(u32 offset, u8 width, u32 value) {
             diagnostics.gpu_writes[diagnostics.gpu_write_count++] = {offset, value, gpu.pfifo.cache.dma_get, gpu.pfifo.cache.dma_put, gpu.pfifo.cache.dma_state};
 #endif
         const u32 protection = gpu.pfb.protection;
-        pull_job_set_stop();
+        const bool kick_inline = offset == 0x800040 && width == 4 && pull_job.on && pull_job_kick_inline(value);
+        if (!kick_inline) pull_job_set_stop();
+        gpu.pull_inline = kick_inline;
         const bool wrote = gpu.write(offset, width, value);
+        gpu.pull_inline = false;
         pull_job_clear_stop();
         if (!wrote) return false;
         if (pull_job.on && gpu.pull_deferred && pull_job.state.load(std::memory_order_relaxed) == 0) pull_job_post();

@@ -225,6 +225,10 @@ bool core::park_wait_loop() {
         dynamic.park_voids++;
         return false;
     }
+    if (pull_job_take_over()) { // the guest waits on what the job pulls: the CPU's thread pulls it, then it looks again
+        dynamic.park_voids++;
+        return false;
+    }
     dynamic.park_board = board;
     dynamic.last_park_eip = cpu.regs.EIP;
     if (gpu.pull_deferred && !pull_job.on) take_deferred_pull_idle(); // TEMP: credited with the wait, the CPU idle through it

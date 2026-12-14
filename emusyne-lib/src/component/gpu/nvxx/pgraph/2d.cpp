@@ -1142,6 +1142,21 @@ bool core::waits_for_renderer_2d(u32 subchannel, u32, u32 method) const {
            (it != g2d.objects.end() && it->second.notify_pending && method != NOTIFY);
 }
 
+// The 2D methods a pull job off the CPU's thread takes (pull_job_takes): a pattern's and a 2D surface's state,
+// which only the 2D engine's own operations read, on an object the CPU's thread has set up and with no notify
+// pending. The pattern's first colour is Direct3D's pushbuffer progress: under honest fences a completion the job
+// queues as it does reports, otherwise PATT_COLOR0 at once, as on the CPU's thread; the CPU reads PGRAPH only with
+// the job finished.
+bool core::pull_job_takes_2d(u32 subchannel, u32 cls, u32 method) const {
+    const auto it = g2d.objects.find(pgraph.context_cache[subchannel & 7][4]);
+    if (it == g2d.objects.end() || it->second.cls != cls || it->second.notify_pending) return false;
+    switch (cls) {
+        case PATTERN: return (method >= 0x300 && method <= 0x31c) || (method >= 0x400 && method < 0x800);
+        case SURF2D_NV4: case SURF2D: return method >= 0x300 && method <= 0x30c;
+        default: return false;
+    }
+}
+
 bool core::pgraph_2d_method(u32 subchannel, u32 cls, u32 method, u32 parameter) {
     const u32 instance = pgraph.context_cache[subchannel & 7][4];
     object_2d &object = g2d.objects[instance];

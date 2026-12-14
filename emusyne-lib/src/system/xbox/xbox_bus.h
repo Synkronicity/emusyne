@@ -654,6 +654,14 @@ struct core final : jsm_system {
         std::vector<u8> request_bytes;
         std::atomic<bool> request{};
         u64 runs{}, run_ticks{}, waits{}, wait_ticks{}, finish_ticks{}, stores{}, free_accesses{};
+        // A guest that kicks a little work and waits for it at once (SVC Chaos: a sprite, 153 words, then polls its
+        // semaphore): handed to the job, each kick's state crosses cores twice and the guest parks until the job's
+        // wake. A small pull the guest waits on is taken over (pull_job_take_over), and the next small kicks are
+        // pulled on the CPU's thread as their PUT is written, the 64th still handed to the job to see whether the
+        // guest waits on it.
+        static constexpr u32 small_kick_words = 512, inline_kicks = 63;
+        u32 inline_left{};
+        u64 take_overs{}, take_over_ticks{}, kicks_inline{};
         struct finish_pull_row { u64 count{}, ticks{}, longest{}, over2ms{}, over2ms_ticks{}; };
         std::array<finish_pull_row, 2> finish_pulls{}; // the CPU's own pull after a job that moved nothing, or words
     } pull_job;
@@ -673,6 +681,8 @@ struct core final : jsm_system {
     void pull_job_clear_stop();
     void pull_for_cpu_then_job(bool job_moved = true);
     void pull_job_wait(u32 offset);
+    bool pull_job_take_over();
+    [[nodiscard]] bool pull_job_kick_inline(u32 put);
     [[nodiscard]] bool pull_job_free_get(u32 &value);
     [[nodiscard]] bool pull_job_free_put(u32 value);
     u32 deferred_missed{}, deferred_skipped{};

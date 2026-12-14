@@ -181,7 +181,8 @@ bool core::pull_job_takes(u32 subchannel, u32 method, u32 word, bool counted) {
     if ((cache.push1 & 0x1f) != context_channel) why = 1;
     else if ((software_bound & (1u << subchannel)) && !((cache.engine >> shift) & 0xf)) why = 2;
     else if (pgraph.notify_pending || g2d.pending) why = 3;
-    else if (!cls || is_2d_class(cls)) why = 4;
+    else if (!cls || (is_2d_class(cls) && !pull_job_takes_2d(subchannel, cls, method))) why = 4;
+    else if (is_2d_class(cls)) {} // its state, or its progress as a completion
     else switch (method) {
         case 0: why = 5; break; // SET_OBJECT
         case 0x50: why = 6; break; // REF

@@ -121,6 +121,7 @@ struct core {
     std::array<u64, 16> pull_job_stops{};
     [[nodiscard]] bool pull_job_takes(u32 subchannel, u32 method, u32 word, bool counted = true);
     u32 pull_job_mode{};
+    bool pull_inline{}; // this write's pull runs here, not on the job: a small kick the guest waits on
     bool pull_stop_for_job{};
     bool pull_wants_job{};
     // A GET read or a PUT needs the lap guard (guard_ring_lap) only with a fence within the writer's reach.
@@ -632,6 +633,7 @@ private:
     bool flip_stall_holds(u32 subchannel); // FLIP_STALL on a 3D object with READ == WRITE
     bool renderer_holds(u32 subchannel, u32 method);
     bool waits_for_renderer_2d(u32 subchannel, u32 cls, u32 method) const;
+    [[nodiscard]] bool pull_job_takes_2d(u32 subchannel, u32 cls, u32 method) const;
     bool holding_for_renderer{};
     struct deferred_completion {
         // pattern_colour: PATT_COLOR0, through which Xbox Direct3D reports its pushbuffer progress.
