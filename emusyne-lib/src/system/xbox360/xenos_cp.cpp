@@ -419,6 +419,7 @@ bool core::write_register(u32 index, u32 value, char *why, size_t why_size) {
             // Direct3D's stream acknowledges its own INTERRUPT right after it, the XPS line
             // already raised.
             cpu_int_status &= ~value;
+            note_int('A', value);
             return true;
         case REG::COHER_STATUS_HOST:
             // A coherency request (Direct3D waits on bit 31 after it). No GPU caches are modelled:
@@ -473,10 +474,12 @@ bool core::lock_free(u32 index, bool writing, u32 &value) {
     if (writing) {
         if (index != REG::CP_CPU_INT_ACK) return false;
         cpu_int_status.fetch_and(~value, std::memory_order_acq_rel);
+        note_int('A', value);
         return true;
     }
     if (index == REG::CP_CPU_INT_STATUS) {
         value = cpu_int_status.load(std::memory_order_acquire);
+        note_int('S', value);
         return true;
     }
     if (index >= REG::SCRATCH_REG0 && index <= REG::SCRATCH_REG7) {
@@ -529,6 +532,7 @@ bool core::mmio(u32 index, bool writing, u32 &value, bool &handled, char *why, s
                 return false;
             }
             value = cpu_int_status;
+            note_int('S', value);
             return true;
         case REG::CP_CPU_INT_ACK:
             // Bits written 1 clear those in CP_CPU_INT_STATUS: the CP's interrupt registers come in
@@ -543,6 +547,7 @@ bool core::mmio(u32 index, bool writing, u32 &value, bool &handled, char *why, s
                 return true;
             }
             cpu_int_status &= ~value;
+            note_int('A', value);
             return true;
         case REG::CP_CPU_INT_CNTL: reg = &cpu_int_cntl; break;
         case REG::CP_RB_BASE:
@@ -630,6 +635,7 @@ bool core::raise_late(char *why, size_t why_size) {
         const u32 mask = late_interrupts.front().mask;
         late_interrupts.pop_front();
         cpu_int_status.fetch_or(mask, std::memory_order_acq_rel);
+        note_int('R', mask);
         if (!port.interrupt || !port.interrupt(port.context, mask, why, why_size)) return false;
     }
     return true;
@@ -1234,6 +1240,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             if (prompt_interrupts() && late_interrupts.empty()) {
                 interrupt_raised = std::chrono::steady_clock::now();
                 cpu_int_status.fetch_or(mask, std::memory_order_acq_rel);
+                note_int('R', mask);
                 return port.interrupt(port.context, mask, why, why_size) && skip_rest();
             }
             static const bool settle_first = test_env("XBOX360_INTERRUPT_SETTLE") != nullptr;
@@ -1244,6 +1251,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             }
             if (!settle_pending("an interrupt", why, why_size) || !raise_late(why, why_size)) return false;
             cpu_int_status.fetch_or(mask, std::memory_order_acq_rel);
+            note_int('R', mask);
             return port.interrupt(port.context, mask, why, why_size) && skip_rest();
         }
         case DRAW_INDX:
@@ -2066,6 +2074,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
             p.endian = c.reg(CTX::RB_COPY_DEST_INFO) & 7;
             p.picture = c.keep_picture;
             p.is_float = !c.depth_resolve() && ((c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf) == 0xe;
+            p.swap = (c.reg(CTX::RB_COPY_DEST_INFO) >> 24) & 1;
         }
         // Up to 8 resolves a batch (XBOX360_RESOLVE_BATCH=n), handed over earlier where a
         // CPU-visible write, a wait or a full batch needs it (flush_batch's callers): each
@@ -2104,6 +2113,29 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                 const char *v = test_env("XBOX360_CHAIN_PICTURES");
                 return !v || v[0] != '0';
             }();
+            // Its picture's rectangles: those of the newest resolve into this address its picture goes on from (the same
+            // surface, byte order, format and swap) and its own. Every other pending resolve over its range stands for
+            // its picture no more (its bytes written over).
+            {
+                const auto one_picture = [&](const pending_surface &q) {
+                    return p.picture && q.picture && q.begin == p.begin && q.pitch == p.pitch && q.height == p.height && q.endian == p.endian &&
+                           q.is_float == p.is_float && q.swap == p.swap;
+                };
+                const pending_surface *prior = nullptr;
+                for (auto &q : pending) {
+                    if (q.begin == p.begin) prior = &q;
+                    if (q.begin < p.end && q.end > p.begin && !one_picture(q)) q.rects_n = 0;
+                }
+                p.rects_n = 0;
+                if (prior && one_picture(*prior)) p.rects = prior->rects, p.rects_n = prior->rects_n;
+                if (p.picture) {
+                    if (p.rects_n == p.rects.size()) {
+                        std::copy(p.rects.begin() + 1, p.rects.end(), p.rects.begin());
+                        --p.rects_n;
+                    }
+                    p.rects[p.rects_n++] = {static_cast<u16>(p.rect_x), static_cast<u16>(p.rect_y), static_cast<u16>(p.rect_w), static_cast<u16>(p.rect_h)};
+                }
+            }
             const auto same = std::find_if(pending.begin(), pending.end(), [&](const pending_surface &q) { return q.begin == p.begin; });
             if (same == pending.end() || !chained) pending.push_back(p);
             else {

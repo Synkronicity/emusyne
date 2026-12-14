@@ -208,7 +208,7 @@ private:
     // compile threads' queues, so a level's first pipelines build side by side rather than one at a
     // time at their draws (Deus Ex: Human Revolution's first load, 70 s). Its draws' pipelines are
     // taken from the threads as the pack's (pack_take).
-    void pack_ahead(const XBOX360::XENOS::render_command &c);
+    void pack_ahead(const XBOX360::XENOS::render_command &c, const std::array<VkFormat, 4> *in_pass = nullptr);
     u64 ahead_queued{};
     // A draw's interpolator count and generated-parameter register (its pipeline's inputs).
     static void draw_inputs(const XBOX360::XENOS::render_command &c, u32 &interpolators, u32 &param_gen);
@@ -326,7 +326,28 @@ private:
         image img;
         VkFormat host{};
         u64 bytes{}, used{};
+        u32 begin{}, end{}; // the texture's bytes
     };
+    // The GPU copies' writes as the batches' walks meet them (a resolve's destination range, or a whole copy made or
+    // joined), newest last, with their write serials: a texture's bytes are as they were while no write since overlaps
+    // them, so a decode is keyed by the newest write over its own bytes (range_version), not the copy's (a joined
+    // copy's serial changes with every resolve into any part of it: Far Cry 3's depth, read five times a frame, was
+    // decoded each time). The oldest go past 4,096, raising the floor every version is at least.
+    struct range_write {
+        u32 begin{}, end{};
+        u64 serial{};
+    };
+    std::deque<range_write> range_writes;
+    u64 range_floor{};
+    u64 range_version(u32 begin, u32 end) const {
+        for (auto it = range_writes.rbegin(); it != range_writes.rend(); ++it)
+            if (it->begin < end && it->end > begin) return std::max(it->serial, range_floor);
+        return range_floor;
+    }
+    void note_range_write(u32 begin, u32 end, u64 serial) {
+        range_writes.push_back({begin, end, serial});
+        if (range_writes.size() > 4096) range_floor = std::max(range_floor, range_writes.front().serial), range_writes.pop_front();
+    }
     std::map<std::tuple<u32, u64, u32, u64>, cached_decode> decode_cache;
     u64 decode_cache_bytes{}, decode_cache_budget{256ull << 20}, decode_cache_hits{}, decode_cache_made{};
     // Vertex buffers kept by their key (render_command::vertex_keys, the command processor's
@@ -353,13 +374,22 @@ private:
     struct picture {
         image img;
         VkImageView swapped{};
+        // Views with the components reversed (a texture reading its bytes in the other order of 32), unswapped and
+        // swapped, made when first bound.
+        std::array<VkImageView, 2> reversed{};
         bool swap{};
         // Written by a resolve yet (its layout shader-readable); a new one is undefined.
         bool written{};
     };
     // A picture for `dest` of this size and format, made (or remade) where it has none such; false
     // where it could not be made. What it replaces goes with the batch (`made`).
-    bool picture_for(u32 dest, u32 width, u32 height, VkFormat format, batch_resources &made);
+    // The picture is the destination surface's whole size (each resolve's rectangle copied to its place: composed
+    // links), remade where its size, format or red and blue swap change.
+    bool picture_for(u32 dest, u32 width, u32 height, VkFormat format, bool swap, batch_resources &made);
+    // A view of `img` with its components as a linked texture reads them: red and blue swapped (`swap`), then reversed
+    // (`reverse`); null where it could not be made.
+    VkImageView picture_view(VkImage img, VkFormat format, bool swap, bool reverse);
+    u64 links_cropped{}, links_reversed{};
     std::unordered_map<u32, picture> pictures;
     // The renderer's copies of GPU-kept resolve destinations' memory (render_command::gpu_memory),
     // by base: the captured bytes, each resolve's rectangle encoded into them as retire writes it

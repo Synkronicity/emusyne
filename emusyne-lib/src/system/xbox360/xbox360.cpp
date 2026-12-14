@@ -1484,6 +1484,7 @@ void core::free_stop() {
         char cp_state[400];
         xenos_gpu.cp.describe(cp_state, sizeof cp_state);
         std::fprintf(stderr, "[xbox360] the GPU's command processor: %s\n", cp_state);
+        xenos_gpu.cp.print_int_events();
         for (u32 e = 0; e < 2; ++e) {
             const AUDIO::engine &a = audio.engines[e];
             std::fprintf(stderr,

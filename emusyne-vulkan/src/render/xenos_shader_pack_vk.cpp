@@ -544,12 +544,12 @@ void xenos_renderer::pack_note(const recipe &r, const X::shader &vs, const X::sh
     p.dirty = true;
 }
 
-void xenos_renderer::pack_ahead(const X::render_command &c) {
+void xenos_renderer::pack_ahead(const X::render_command &c, const formats *in_pass) {
     if (!pack || !c.vs || !c.ps) return;
     shader_pack &p = *pack;
     u32 interpolators, param_gen;
     draw_inputs(c, interpolators, param_gen);
-    const recipe r = recipe_of(c, interpolators, param_gen, nullptr);
+    const recipe r = recipe_of(c, interpolators, param_gen, in_pass);
     const u64 key = r.key();
     if (r.wire || pipelines.count(key)) return;
     // Its state's interpreter pipeline in front of it (queued after it, both to the front): what draws

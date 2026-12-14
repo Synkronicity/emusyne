@@ -148,6 +148,10 @@ struct render_command {
     // A texture read from a resolve not yet in RAM (pending_surface): its destination's address +
     // 1 (0 none). The renderer binds the picture it keeps of that resolve.
     std::array<u32, 32> texture_links{};
+    // With a link: the texels the texture reads from the picture's origin (bits 0-13 its width, 14-27 its height; the
+    // picture is the destination surface's whole size, so a smaller texture is cut from it) and bit 31 its bytes
+    // read in the other order of 32 (8in32 against the resolve's none, or the reverse: the components reversed).
+    std::array<u32, 32> texture_link_view{};
     // Memory the command reads overlaps a pending resolve it cannot read from the renderer's
     // picture: the CP waits for the resolves and records it again.
     bool needs_settle{};
@@ -204,6 +208,13 @@ struct pending_surface {
     u32 begin{}, end{};
     u32 pitch{}, height{}, rect_x{}, rect_y{}, rect_w{}, rect_h{}, endian{};
     bool picture{}, is_float{};
+    // Its picture's red and blue swap (RB_COPY_DEST_INFO bit 24), and the rectangles of the resolves into this
+    // destination the picture holds while it stands for their bytes (the same surface, byte order, format and swap,
+    // nothing else written over them since: a resolve over the range that is not one of them empties the list). A
+    // texture within their union reads the picture (composed links); the oldest dropped past 8.
+    bool swap{};
+    u8 rects_n{};
+    std::array<std::array<u16, 4>, 8> rects{};
     // The renderer keeps the destination in GPU memory (render_command::gpu_memory); the resolve's
     // serial (the entry goes once it has retired). `region`: the renderer's copy it is in, shared by
     // pending resolves whose destinations overlapped (render_command::chain), which span one range.

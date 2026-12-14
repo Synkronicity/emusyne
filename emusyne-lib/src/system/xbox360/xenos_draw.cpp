@@ -644,6 +644,74 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                 if (p.begin == address && p.picture && format == (p.is_float ? TF_32_FLOAT : TF_8_8_8_8) && dimension == 1 && !stacked && tiled &&
                     pitch == p.pitch && !p.rect_x && !p.rect_y && width == p.rect_w && height == p.rect_h && ((c[1] >> 6) & 3) == p.endian)
                     link = &p;
+            // Composed (XBOX360_COMPOSED_LINKS=0: none): the newest resolve into this address holds a picture of the whole
+            // surface, and the rectangles it stands for cover the texture's texels from the origin (the same pitch, tiled,
+            // 2D); its bytes in the same order of 32, or an 8:8:8:8 texture's in the other (8in32 against none).
+            bool reversed = false;
+            static const bool composed_links = [] {
+                const char *v = test_env("XBOX360_COMPOSED_LINKS");
+                return !v || v[0] != '0';
+            }();
+            if (!link && composed_links && dimension == 1 && !stacked && tiled) {
+                const pending_surface *q = nullptr;
+                for (const auto &p : unsettled)
+                    if (p.begin == address) q = &p;
+                const u32 texture_endian = (c[1] >> 6) & 3;
+                // XBOX360_REVERSED_LINKS=1: also an 8:8:8:8 texture reading the bytes in the other order of 32 (its view's
+                // components reversed). Off: no game seen needing it, the reversal not checked against a decode.
+                static const bool reversed_links = test_env("XBOX360_REVERSED_LINKS") && test_env("XBOX360_REVERSED_LINKS")[0] == '1';
+                const bool order = q && (texture_endian == q->endian ||
+                                         (reversed_links && !q->is_float && ((texture_endian == 2 && q->endian == 0) || (texture_endian == 0 && q->endian == 2))));
+                if (q && q->picture && q->rects_n && order && format == (q->is_float ? TF_32_FLOAT : TF_8_8_8_8) && pitch == q->pitch &&
+                    width <= q->pitch && height <= q->height) {
+                    // The rectangles' union over [0, width) x [0, height): each cell between their edges covered.
+                    std::array<u32, 18> xs{}, ys{};
+                    u32 nx = 0, ny = 0;
+                    xs[nx++] = 0, xs[nx++] = width, ys[ny++] = 0, ys[ny++] = height;
+                    for (u32 i = 0; i < q->rects_n; ++i) {
+                        const auto &r = q->rects[i];
+                        xs[nx++] = std::min<u32>(r[0], width), xs[nx++] = std::min<u32>(r[0] + r[2], width);
+                        ys[ny++] = std::min<u32>(r[1], height), ys[ny++] = std::min<u32>(r[1] + r[3], height);
+                    }
+                    std::sort(xs.begin(), xs.begin() + nx);
+                    std::sort(ys.begin(), ys.begin() + ny);
+                    bool covered = true;
+                    for (u32 i = 0; i + 1 < nx && covered; ++i) {
+                        if (xs[i] == xs[i + 1]) continue;
+                        for (u32 j = 0; j + 1 < ny && covered; ++j) {
+                            if (ys[j] == ys[j + 1]) continue;
+                            const u32 cx = xs[i], cy = ys[j];
+                            bool in = false;
+                            for (u32 k = 0; k < q->rects_n && !in; ++k) {
+                                const auto &r = q->rects[k];
+                                in = cx >= r[0] && cx < u32{r[0]} + r[2] && cy >= r[1] && cy < u32{r[1]} + r[3];
+                            }
+                            covered = in;
+                        }
+                    }
+                    if (covered) {
+                        link = q;
+                        reversed = texture_endian != q->endian;
+                    }
+                }
+                // XBOX360_LINK_WHY=address: each texture there not linked, with the newest resolve into it (its first 200).
+                static const u32 why_at = test_env("XBOX360_LINK_WHY") ? static_cast<u32>(std::strtoul(test_env("XBOX360_LINK_WHY"), nullptr, 16)) : 0;
+                static u32 why_lines = 0;
+                if (!link && why_at == address && why_lines < 200) {
+                    ++why_lines;
+                    std::fprintf(stderr, "[xenos link why] %08x format %u %ux%u pitch %u endian %u: ", address, format, width, height, pitch, texture_endian);
+                    if (!q) std::fprintf(stderr, "no pending resolve begins there\n");
+                    else {
+                        std::fprintf(stderr, "newest picture %d float %d pitch %u height %u endian %u swap %d rects %u:", int(q->picture), int(q->is_float), q->pitch,
+                                     q->height, q->endian, int(q->swap), q->rects_n);
+                        for (u32 i = 0; i < q->rects_n; ++i) std::fprintf(stderr, " (%u,%u %ux%u)", q->rects[i][0], q->rects[i][1], q->rects[i][2], q->rects[i][3]);
+                        u32 others = 0;
+                        for (const auto &p : unsettled)
+                            if (u64{address} < p.end && u64{address} + bytes > p.begin) ++others;
+                        std::fprintf(stderr, "; %u pending over it\n", others);
+                    }
+                }
+            }
             // XBOX360_LINK_CENSUS=1: each kind of texture read from a pending resolve that its
             // picture does not stand for (decoded from the GPU copy, or settled), at its 1st, 100th
             // and 10,000th time: its layout and the resolve's it overlaps.
@@ -711,8 +779,9 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                 out.needs_settle_why = detail;
                 return true;
             }
-            census("link");
+            census(reversed ? "link reversed" : "link");
             out.texture_links[slot] = address + 1;
+            out.texture_link_view[slot] = (width & 0x3fff) | (height & 0x3fff) << 14 | (reversed ? 1u << 31 : 0u);
             continue;
         }
         // Its mip levels (a 2D, cube or stacked texture's, those stored on their own and a packed tail's;
@@ -1270,7 +1339,10 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // the resolve swaps them, by the view the renderer binds) or a 32-bit float one's. Not a
         // depth resolve's: a draw reading it waits for it in RAM.
         // Nor a 64-bit target's (converted on the CPU).
-        out.keep_picture = !depth_source && !wide_source && !pair_source && !half_dest && !four_dest && !eight_dest;
+        // The picture is the destination surface's whole size, each resolve's rectangle at its place (composed links):
+        // only where the rectangle lies within it and the surface is no larger than 2560x2560.
+        out.keep_picture = !depth_source && !wide_source && !pair_source && !half_dest && !four_dest && !eight_dest && height &&
+                           out.rect_x + out.rect_w <= pitch && out.rect_y + out.rect_h <= height && u64{pitch} * height <= 2560ull * 2560ull;
     }
     out.what = render_command::kind::resolve;
     recorded = true;

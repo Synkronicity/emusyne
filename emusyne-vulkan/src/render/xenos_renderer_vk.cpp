@@ -1016,8 +1016,13 @@ void xenos_renderer::teardown() {
     decode_cache_bytes = 0;
     for (auto &[key, k] : kept_buffers) free_buffer(k.b);
     kept_buffers.clear();
+    if (links_cropped || links_reversed)
+        std::fprintf(stderr, "[xenos renderer] linked textures cut from their pictures %llu, their components reversed %llu\n",
+                     static_cast<unsigned long long>(links_cropped), static_cast<unsigned long long>(links_reversed));
     for (auto &[key, p] : pictures) {
         if (p.swapped) vkDestroyImageView(device, p.swapped, nullptr);
+        for (VkImageView v : p.reversed)
+            if (v) vkDestroyImageView(device, v, nullptr);
         free_image(p.img);
     }
     pictures.clear();
@@ -2067,7 +2072,7 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
     }
     if (async && !not_ready) {
         // Unknown to the pack: queued for its threads (the batch's lookahead queues most first).
-        pack_ahead(c);
+        pack_ahead(c, in_pass);
         bool queued = false;
         if (const VkPipeline p = pack_take(key, true, queued)) { // built in the meantime
             pack_note(r, *c.vs, *c.ps);
@@ -2105,7 +2110,10 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
         ++stall_lines;
         char stamp[16];
         wall_stamp(stamp);
-        std::fprintf(stderr, "[xenos] %s a draw built its pipeline %016llx: %.1f ms\n", stamp, static_cast<unsigned long long>(key), ns / 1e6);
+        std::fprintf(stderr, "[xenos] %s a draw built its pipeline %016llx: %.1f ms (%s; vs %zu, ps %zu words)\n", stamp,
+                     static_cast<unsigned long long>(key), ns / 1e6,
+                     in_pass ? "for a pass of other targets" : !async ? "no background build asked" : "not queued for the pack's threads",
+                     c.vs->words.size(), c.ps->words.size());
     }
     if (!r.wire) pack_note(r, *c.vs, *c.ps);
     return pipelines[key] = p;
@@ -3552,12 +3560,28 @@ void xenos_renderer::retire(in_flight &slot) {
     }
 }
 
-bool xenos_renderer::picture_for(u32 dest, u32 width, u32 height, VkFormat format, batch_resources &made) {
+VkImageView xenos_renderer::picture_view(VkImage img, VkFormat format, bool swap, bool reverse) {
+    std::array<VkComponentSwizzle, 4> c = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
+    if (swap) std::swap(c[0], c[2]);
+    if (reverse) std::reverse(c.begin(), c.end());
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = img;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = format;
+    vi.components = {c[0], c[1], c[2], c[3]};
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageView v{};
+    return vkCreateImageView(device, &vi, nullptr, &v) == VK_SUCCESS ? v : VK_NULL_HANDLE;
+}
+
+bool xenos_renderer::picture_for(u32 dest, u32 width, u32 height, VkFormat format, bool swap, batch_resources &made) {
     picture &kept = pictures[dest];
     image &pic = kept.img;
-    if (pic.handle && pic.width == width && pic.height == height && pic.format == format) return true;
+    if (pic.handle && pic.width == width && pic.height == height && pic.format == format && kept.swap == swap) return true;
     // The one it replaces may be bound earlier in this batch: freed with the batch.
     if (kept.swapped) made.views.push_back(kept.swapped);
+    for (VkImageView v : kept.reversed)
+        if (v) made.views.push_back(v);
     if (pic.handle) made.images.push_back(pic);
     kept = {};
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -3565,7 +3589,7 @@ bool xenos_renderer::picture_for(u32 dest, u32 width, u32 height, VkFormat forma
     vi.format = format;
     vi.components = {VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_A};
     vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (!make_image(width, height, format, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, pic) ||
+    if (!make_image(width, height, format, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, pic) ||
         (vi.image = pic.handle, vkCreateImageView(device, &vi, nullptr, &kept.swapped) != VK_SUCCESS)) {
         made.images.push_back(pic);
         pictures.erase(dest);
@@ -4164,6 +4188,9 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
     // command): where no render pass is open, so none is broken for it.
     struct pending_decode {
         image img;
+        // A linked texture cut from its picture (crop_from), crop_w x crop_h from the origin, into img: no decode.
+        VkImage crop_from{};
+        u32 crop_w{}, crop_h{};
         buffer texels;
         u32 base{};
         u64 written{};
@@ -4191,12 +4218,20 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
     std::vector<std::pair<u32, walked_memory>> walked_joined;
     // Decoded already this batch: by the copy, its write, the address and the layout.
     std::map<std::tuple<u32, u64, u32, u64>, std::pair<VkImageView, VkFormat>> decoded;
+    // The last resolve of this batch into each picture so far (a linked texture cut from it after that), and the cuts
+    // made: by the picture's address, the texture's view word and the resolve it follows.
+    std::unordered_map<u32, size_t> picture_at;
+    std::map<std::tuple<u32, u32, size_t>, VkImageView> crops;
     // The decodes kept from earlier batches: those whose copy has been written again (or is gone) dropped, then the
     // least recently used past the budget, freed with this batch.
     if (!decode_cache.empty()) {
         for (auto it = decode_cache.begin(); it != decode_cache.end();) {
             const auto m = memories.find(std::get<0>(it->first));
-            if (m == memories.end() || m->second.written != std::get<1>(it->first)) {
+            static const bool range_keys = [] {
+                const char *v = std::getenv("XBOX360_RANGE_KEYS");
+                return !v || v[0] != '0';
+            }();
+            if (m == memories.end() || (range_keys ? range_version(it->second.begin, it->second.end) : m->second.written) != std::get<1>(it->first)) {
                 made.images.push_back(it->second.img);
                 decode_cache_bytes -= it->second.bytes;
                 it = decode_cache.erase(it);
@@ -4220,16 +4255,24 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         if (c.what == X::render_command::kind::resolve && c.copy && c.gpu_memory && !c.memory.empty()) {
             const auto [lo, hi] = place_resolve(walked, c.memory[0].address, c.dest_extent, c.chain, walked_joined);
             walked[static_cast<u32>(lo)] = {static_cast<u32>(hi - lo), ++walked_writes, n};
+            // Its write over the copy: its own range where it goes on in place, else the whole copy (made from the
+            // captured bytes and the joined copies').
+            const bool in_place = c.chain && walked_joined.size() == 1 && walked_joined[0].first == lo && walked_joined[0].second.size == hi - lo;
+            if (in_place) note_range_write(c.memory[0].address, c.memory[0].address + c.dest_extent, walked_writes);
+            else note_range_write(static_cast<u32>(lo), static_cast<u32>(std::min<u64>(hi, 0xffffffffu)), walked_writes);
         }
         if (c.what == X::render_command::kind::resolve && c.copy && c.keep_picture) {
             const u32 dest = c.reg(CTX::RB_COPY_DEST_BASE);
-            if (!picture_for(dest, c.rect_w, c.rect_h, color_format((c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf), made)) {
+            const u32 surface = c.reg(CTX::RB_COPY_DEST_PITCH);
+            if (!picture_for(dest, surface & 0x3fff, (surface >> 16) & 0x3fff, color_format((c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf),
+                             (c.reg(CTX::RB_COPY_DEST_INFO) >> 24) & 1, made)) {
                 error = "xenos renderer: a resolve's picture could not be made";
                 release();
                 vkEndCommandBuffer(cb);
                 return false;
             }
             picture &kept = pictures[dest];
+            picture_at[dest] = n;
             resolve_pictures[n] = {kept.img.handle, !kept.written};
             kept.written = true;
             kept.swap = (c.reg(CTX::RB_COPY_DEST_INFO) >> 24) & 1;
@@ -4292,7 +4335,16 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 }
                 const u64 layout_words[3] = {u64{f[1] & 0xff} | u64{pitch} << 8 | u64{tiled} << 40 | u64{faces} << 41,
                                              u64{width} << 32 | height, stride | X::texture_decode_bits(f) << 32};
-                const auto key = std::make_tuple(home_base, home->written, address, XXH3_64bits(layout_words, sizeof layout_words) ^ f[0]);
+                // Keyed by the newest write over its own bytes (range_version), not its copy's.
+                const u32 texture_end = static_cast<u32>(std::min<u64>(
+                    u64{address} + (faces > 1 ? u64{stride} * faces : X::surface_bytes(tf, pitch, height, tiled)), 0xffffffffu));
+                // XBOX360_RANGE_KEYS=0: by the copy's write serial, as before.
+                static const bool range_keys = [] {
+                    const char *v = std::getenv("XBOX360_RANGE_KEYS");
+                    return !v || v[0] != '0';
+                }();
+                const auto key = std::make_tuple(home_base, range_keys ? range_version(address, texture_end) : home->written, address,
+                                                 XXH3_64bits(layout_words, sizeof layout_words) ^ f[0]);
                 if (const auto hit = decoded.find(key); !overlay && hit != decoded.end()) {
                     bound.images[used] = {sampler(f, !filterable(hit->second.second)), hit->second.first, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                     bound.binding[slot] = used++;
@@ -4364,7 +4416,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 if (!overlay) decoded[key] = {d.img.view, host};
                 if (keep_decode) {
                     const u64 bytes = u64{width} * rows * host_bytes(host);
-                    decode_cache[key] = {d.img, host, bytes, batch_number};
+                    decode_cache[key] = {d.img, host, bytes, batch_number, address, texture_end};
                     decode_cache_bytes += bytes;
                     ++decode_cache_made;
                 }
@@ -4385,10 +4437,57 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                     report_unmodelled("xenos renderer", "a texture linked to a resolve with no picture kept: black");
                     continue;
                 }
-                const picture &pic = found->second;
+                picture &pic = found->second;
                 const bool float_picture = pic.img.format == VK_FORMAT_R32_SFLOAT;
-                bound.images[used] = {sampler(&c.fetch[6 * slot], float_picture && !float_filterable()),
-                                      pic.swap ? pic.swapped : pic.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                // The texels it reads: the picture whole, or cut from its origin where the texture is smaller (copied after
+                // the batch's last resolve into it before this draw); its components reversed where it reads the bytes in
+                // the other order of 32.
+                const u32 lv = c.texture_link_view[slot], lw = lv & 0x3fff, lh = (lv >> 14) & 0x3fff;
+                const bool reverse = (lv >> 31) != 0;
+                VkImageView view = pic.swap ? pic.swapped : pic.img.view;
+                if (lw && lh && (lw != pic.img.width || lh != pic.img.height)) {
+                    const u32 dest = c.texture_links[slot] - 1;
+                    const auto at = picture_at.find(dest);
+                    const size_t after = at == picture_at.end() ? 0 : at->second + 1;
+                    const auto key = std::make_tuple(dest, lv, after);
+                    if (const auto hit = crops.find(key); hit != crops.end()) {
+                        view = hit->second;
+                    } else {
+                        pending_decode d;
+                        if (lw > pic.img.width || lh > pic.img.height ||
+                            !make_image(lw, lh, pic.img.format, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, d.img)) {
+                            made.images.push_back(d.img);
+                            report_unmodelled("xenos renderer", "a linked texture larger than its picture, or its cut not made: black");
+                            continue;
+                        }
+                        made.images.push_back(d.img);
+                        view = d.img.view;
+                        if (pic.swap || reverse) {
+                            view = picture_view(d.img.handle, d.img.format, pic.swap, reverse);
+                            if (!view) {
+                                report_unmodelled("xenos renderer", "a linked texture's view not made: black");
+                                continue;
+                            }
+                            made.views.push_back(view);
+                        }
+                        d.crop_from = pic.img.handle;
+                        d.crop_w = lw, d.crop_h = lh;
+                        decodes[after].push_back(std::move(d));
+                        crops[key] = view;
+                        ++links_cropped;
+                        if (reverse) ++links_reversed;
+                    }
+                } else if (reverse) {
+                    VkImageView &r = pic.reversed[pic.swap ? 1 : 0];
+                    if (!r) r = picture_view(pic.img.handle, pic.img.format, pic.swap, true);
+                    if (!r) {
+                        report_unmodelled("xenos renderer", "a linked texture's view not made: black");
+                        continue;
+                    }
+                    view = r;
+                    ++links_reversed;
+                }
+                bound.images[used] = {sampler(&c.fetch[6 * slot], float_picture && !float_filterable()), view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                 bound.binding[slot] = used++;
                 continue;
             }
@@ -5097,8 +5196,31 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
     };
     // A draw's pending textures decoded from their GPU copies into their images (outside a pass).
     const auto decode_textures = [&](std::vector<pending_decode> &list) -> bool {
+        // Linked textures cut from their pictures: copied (no decode).
+        bool any_decode = false;
+        for (auto &d : list) {
+            if (!d.crop_from) {
+                any_decode = true;
+                continue;
+            }
+            image_barrier(cb, d.crop_from, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                          VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT);
+            image_barrier(cb, d.img.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                          VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkImageCopy region{};
+            region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.extent = {d.crop_w, d.crop_h, 1};
+            vkCmdCopyImage(cb, d.crop_from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+            image_barrier(cb, d.crop_from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+                          VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            image_barrier(cb, d.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                          VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        }
+        if (!any_decode) return true;
         // The copies read: their put-off encodes first.
         for (auto &d : list) {
+            if (d.crop_from) continue;
             if (const auto m = memories.find(d.base); m != memories.end() && !flush_encodes(cb, slot.pool, made, m->second, true)) return false;
             for (const auto &l : d.lays)
                 if (const auto m = memories.find(l.base); m != memories.end() && !flush_encodes(cb, slot.pool, made, m->second, true)) return false;
@@ -5109,7 +5231,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         // several (one after another where they may overlap: the newest last).
         bool laid = false;
         for (auto &d : list) {
-            if (!d.seed.handle) continue;
+            if (d.crop_from || !d.seed.handle) continue;
             for (size_t k = 0; k < d.lays.size(); ++k) {
                 const auto &l = d.lays[k];
                 const auto m = memories.find(l.base);
@@ -5127,6 +5249,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         if (laid) memory_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, untile_pipeline);
         for (auto &d : list) {
+            if (d.crop_from) continue;
             const auto m = memories.find(d.base);
             if (m == memories.end() || m->second.written != d.written) {
                 report_unmodelled("xenos renderer", "a pending texture's GPU copy changed from the one its decode was planned for (decoded from it as it is)", d.base);
@@ -5150,6 +5273,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         }
         memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
         for (auto &d : list) {
+            if (d.crop_from) continue;
             image_barrier(cb, d.img.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
                           VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
             VkBufferImageCopy copy{};
@@ -5495,6 +5619,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 VkImageCopy region{};
                 region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                 region.srcOffset = at;
+                region.dstOffset = {static_cast<i32>(c.rect_x), static_cast<i32>(c.rect_y), 0}; // at its place in the surface
                 region.extent = {c.rect_w, c.rect_h, 1};
                 vkCmdCopyImage(cb, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, pic.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
                                &region);
@@ -5969,9 +6094,31 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             current_formats = own_formats;
         }
         bool kills_here = interp_kills;
-        const VkPipeline p = current_formats == own_formats ? own_pipeline
-                             : interpreted                  ? interp_pipeline(c, kills_here, error, &current_formats)
-                                                            : pipeline(c, interpolators, param_gen, error, &current_formats);
+        VkPipeline p = own_pipeline;
+        if (current_formats != own_formats) {
+            if (interpreted) {
+                p = interp_pipeline(c, kills_here, error, &current_formats);
+            } else {
+                // For the pass's formats: built by the pack's threads as the draw's own is, the draw left out till
+                // then. Built here, the draw waiting, the original Deus Ex's lab once stood 8.5 s on one, and the
+                // game, its GPU still, wrote to a register of the GPU's not modelled (+0x3200) and stopped.
+                pipeline_async = true;
+                p = pipeline(c, interpolators, param_gen, error, &current_formats);
+                pipeline_async = false;
+                if (!p && pipeline_not_ready) {
+                    ++draws_left_out;
+                    if (c.count && slot.samples) slot.zpd.push_back({true, ~0u, 0, 0, 1000});
+                    if (left_out_lines < 200) {
+                        ++left_out_lines;
+                        char stamp[16];
+                        wall_stamp(stamp);
+                        std::fprintf(stderr, "[xenos] %s a draw left out: its pipeline for a pass of other targets is being built (%llu left out so far)\n",
+                                     stamp, static_cast<unsigned long long>(draws_left_out));
+                    }
+                    continue;
+                }
+            }
+        }
         if (!p) return fail("xenos renderer: a draw's pipeline in a pass of other targets");
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
         if (interpreted) {

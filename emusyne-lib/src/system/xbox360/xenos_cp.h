@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include "helpers/test_env.h"
 #include <atomic>
 #include <bitset>
 #include <cstddef>
@@ -156,6 +157,30 @@ private:
     // The status an atomic: the CPUs read and acknowledge it without the GPU's lock (lock_free).
     std::atomic<u32> cpu_int_status{0};
     u32 cpu_int_cntl{};
+public:
+    // XBOX360_GPU_INT_EVENTS (a debugging aid): the last 64 changes and reads of CP_CPU_INT_STATUS, each with the
+    // status after it (kind R raised by an INTERRUPT, S read, A acknowledged), printed by print_int_events.
+    struct int_event {
+        u64 at;
+        char kind;
+        u32 value, status;
+    };
+    std::array<int_event, 64> int_events{};
+    std::atomic<u64> int_event_count{0};
+    void note_int(char kind, u32 value) {
+        static const bool on = test_env("XBOX360_GPU_INT_EVENTS") != nullptr;
+        if (!on) return;
+        const u64 n = int_event_count.fetch_add(1, std::memory_order_relaxed);
+        int_events[n % int_events.size()] = {n, kind, value, cpu_int_status.load(std::memory_order_relaxed)};
+    }
+    void print_int_events() const {
+        const u64 n = int_event_count.load(), from = n > int_events.size() ? n - int_events.size() : 0;
+        for (u64 i = from; i < n; ++i) {
+            const int_event &e = int_events[i % int_events.size()];
+            std::fprintf(stderr, "[xenos interrupt event] %llu %c %08x, status after %08x\n", static_cast<unsigned long long>(e.at), e.kind, e.value, e.status);
+        }
+    }
+private:
     u32 scratch_umsk{}, scratch_addr{};
     u64 bin_mask{~0ull}, bin_select{~0ull};
     // XBOX360_RESOLVE_TRACE set: each resolve printed (its rectangle, window offset, destination,
