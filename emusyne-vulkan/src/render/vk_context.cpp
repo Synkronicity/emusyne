@@ -170,11 +170,18 @@ bool vk_context::init(SDL_Window *in_window, bool enable_validation) {
     // A Metal compile takes a few seconds at the most, but one whose compiler service died may never answer,
     // and MoltenVK waits for it without end: then whoever wants its pipeline, or to close, waits too.
     const u64 compile_limit_ns = 30ull * 1000 * 1000 * 1000;
-    const VkLayerSettingEXT compile_limit{"MoltenVK", "MVK_CONFIG_METAL_COMPILE_TIMEOUT", VK_LAYER_SETTING_TYPE_UINT64_EXT, 1,
-                                          &compile_limit_ns};
+    // Resources bound directly, not through Metal argument buffers (MoltenVK's default): a compute shader's read of
+    // a multisampled texture through one returned zeros (no error), so every one-sample resolve of a multisampled
+    // target (xenos_colour_sample.comp, xenos_depth_sample.comp) came out blank: Rise of the Tomb Raider's
+    // exposure measured a black scene every other frame and washed its climb out. Fragment shaders read them
+    // either way. Draws also took ~8% less GPU time without them (Far Cry 3's cage, replayed).
+    const u32 argument_buffers = 0;
+    const VkLayerSettingEXT moltenvk[2] = {
+        {"MoltenVK", "MVK_CONFIG_METAL_COMPILE_TIMEOUT", VK_LAYER_SETTING_TYPE_UINT64_EXT, 1, &compile_limit_ns},
+        {"MoltenVK", "MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", VK_LAYER_SETTING_TYPE_UINT32_EXT, 1, &argument_buffers}};
     VkLayerSettingsCreateInfoEXT settings{VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT};
-    settings.settingCount = 1;
-    settings.pSettings = &compile_limit;
+    settings.settingCount = 2;
+    settings.pSettings = moltenvk;
     if (instance_ext_available(VK_EXT_LAYER_SETTINGS_EXTENSION_NAME)) ici.pNext = &settings;
 #endif
     const VkResult instance_made = made_by ? made_by->create_instance(made_by->user, ici, instance)
