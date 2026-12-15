@@ -612,6 +612,10 @@ struct imgui_emusyne_app {
     std::vector<std::pair<std::string, std::string>> startup_firmware, startup_options;
     std::string startup_argument_errors;
     std::string startup_load_problem; // a --load that names no system this build has, or is no SYSTEM:PATH
+    bool launch_with_arg_errors = false; // --launch-with-arg-errors: the mistakes said, the rest of the line runs
+    void argument_error(const char *format, ...) __attribute__((format(printf, 2, 3)));
+    void skip_option_value(int argc, char **argv, int &i);
+    int other_argument(int argc, char **argv, int i);
     const full_system *launch_values_owner = nullptr;
     bool launch_values_watched = false; // the first frame's machine is the launch's
     bool apply_launch_values(std::string &errors);
