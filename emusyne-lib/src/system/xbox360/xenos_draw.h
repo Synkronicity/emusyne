@@ -383,6 +383,8 @@ struct texture_index {
 // Draws captured so far, by the order XBOX360_EXTENT_LOG and XBOX360_TARGET_DUMP number them (a
 // replay's results.txt gives each draw event its number so).
 [[nodiscard]] long captured_draws();
+// XBOX360_TARGET_DUMP's draws numbered from this captured draw on (as a dump's replay numbers them from its first).
+void dump_draws_from(long draw);
 bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr<const shader> &vs,
              const std::shared_ptr<const shader> &ps, u32 initiator, u32 dma_base, u32 dma_size, render_command &out,
              bool &recorded, char *why, size_t why_size, std::span<const pending_surface> pending = {},

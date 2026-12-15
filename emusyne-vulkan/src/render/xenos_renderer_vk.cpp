@@ -1259,6 +1259,10 @@ static u32 extent_use() {
 
 xenos_renderer::target *xenos_renderer::target_for(bool depth, u32 base, u32 pitch, u32 msaa, u32 format, u32 rows, std::string &error) {
     rows = std::clamp((rows + 15) & ~15u, 16u, 16384u);
+    // XBOX360_DEBUG_MIN_TARGET_ROWS=n (a test of live's history in a replay): every target at least n rows tall, as
+    // a live run's are where an earlier, taller frame made them (Far Cry 3's 720-row menus before its 704-row scenes).
+    static const u32 min_rows = std::getenv("XBOX360_DEBUG_MIN_TARGET_ROWS") ? static_cast<u32>(std::atoi(std::getenv("XBOX360_DEBUG_MIN_TARGET_ROWS"))) : 0;
+    rows = std::max(rows, std::min((min_rows + 15) & ~15u, 16384u));
     if (depth) format = 0;
     const u64 key = target_key(depth, base, pitch, msaa, format);
     auto found = targets.find(key);
@@ -6414,8 +6418,23 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         const u32 offset = c.reg(CTX::PA_SC_WINDOW_OFFSET);
         const float wx = static_cast<float>(signed15(offset)), wy = static_cast<float>(signed15(offset >> 16));
         push_block push{};
-        push.target[0] = static_cast<float>(extent.width);
-        push.target[1] = static_cast<float>(extent.height);
+        // The window transform's frame (xenos_vertex_main.glsl: a window position over it to clip space, the viewport
+        // back): one size for every draw, not the framebuffer's extent. The extent is the least of the pass's targets,
+        // and a target is as tall as the tallest draw it has had: a depth-only pass over a target made taller by an
+        // earlier scene and the pass that draws again over it with its 704-row colour targets had different frames,
+        // and the same vertex came out a hair apart in each, its depth too: Far Cry 3's terrain, drawn in its depth
+        // pre-pass and again with GEQUAL, lost half its pixels in hatching and whole patches, which the deferred
+        // pass lit as white (its cage scene, live only: a replay's targets were all one height). A power of two (the
+        // division exact) at least as large as any target (16,384 rows at most), as large as the device allows.
+        static const float frame = [&] {
+            const u32 most = std::min(vk->props.limits.maxViewportDimensions[0], vk->props.limits.maxViewportDimensions[1]);
+            u32 f = 1;
+            while (f * 2 <= most && f < 16384) f *= 2;
+            return static_cast<float>(f);
+        }();
+        const float frame_w = std::max(frame, static_cast<float>(extent.width)), frame_h = std::max(frame, static_cast<float>(extent.height));
+        push.target[0] = frame_w;
+        push.target[1] = frame_h;
         push.target[2] = wx;
         push.target[3] = wy;
         for (u32 i = 0; i < 3; ++i) {
@@ -6457,7 +6476,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         vkCmdSetStencilReference(cb, VK_STENCIL_FACE_BACK_BIT, back & 0xff);
         vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_BACK_BIT, (back >> 8) & 0xff);
         vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_BACK_BIT, (back >> 16) & 0xff);
-        const VkViewport viewport{0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f};
+        // Over the window transform's frame (push.target), as the vertex shader maps positions over it.
+        const VkViewport viewport{0.0f, 0.0f, frame_w, frame_h, 0.0f, 1.0f};
         vkCmdSetViewport(cb, 0, 1, &viewport);
         // The window scissor, moved by the window offset unless its bit 31 says not.
         const u32 tl = c.reg(CTX::PA_SC_WINDOW_SCISSOR_TL), br = c.reg(CTX::PA_SC_WINDOW_SCISSOR_BR);

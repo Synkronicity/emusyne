@@ -521,6 +521,8 @@ bool screen_extent(const shader &s, u64 met, const render_command &out, const u8
 }
 
 long extent_draw = 0;
+// XBOX360_TARGET_DUMP's draws counted from here (dump_draws_from: a dump's first draw, as its replay counts them).
+long target_dump_base = 0;
 // The textures a shader's fetches read: 2D, 8, 8:8:8:8, DXT or 32-bit float, unsigned and normalised so far.
 bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render_command &out, char *why, size_t why_size) {
     for (const auto &st : s.program.steps) {
@@ -1076,8 +1078,11 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
             }
             return v;
         }();
-        for (const auto &[a, b] : dumps)
-            if (extent_draw >= a && extent_draw <= b) out.dump = static_cast<u32>(extent_draw) + 1;
+        // (XBOX360_TARGET_DUMP_AT_DUMP=1: none before the dump begins, numbered from its first draw.)
+        static const bool at_dump = test_env("XBOX360_TARGET_DUMP_AT_DUMP") != nullptr;
+        if (!at_dump || target_dump_base)
+            for (const auto &[a, b] : dumps)
+                if (extent_draw - target_dump_base >= a && extent_draw - target_dump_base <= b) out.dump = static_cast<u32>(extent_draw - target_dump_base) + 1;
         // XBOX360_DEBUG_ZFUNC_DRAWS=a-b:f (a bisecting aid): draws a to b (by the same order) that test
         // depth given z function f (0-7) instead of their own.
         static long zf_a = -1, zf_b = -1, zf_f = -1;
@@ -1694,5 +1699,6 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
 }
 
 long captured_draws() { return extent_draw; }
+void dump_draws_from(long draw) { target_dump_base = draw; }
 
 } // namespace XBOX360::XENOS

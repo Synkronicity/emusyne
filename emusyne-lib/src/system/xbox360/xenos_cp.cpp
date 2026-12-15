@@ -1430,6 +1430,12 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
         // resolves in RAM, then the renderer's targets written beside the dump.
         dumper->seeded = true;
         dump_written.clear();
+        // XBOX360_TARGET_DUMP_AT_DUMP=1: the target dumps' draws counted from the dump's first, as its replay counts
+        // them: the live run's targets and the replay's at the same draws, to compare.
+        if (test_env("XBOX360_TARGET_DUMP_AT_DUMP")) {
+            dump_draws_from(captured_draws());
+            std::fprintf(stderr, "[xenos dump] target dumps' draws counted from live draw %ld\n", captured_draws());
+        }
         dumper->base_serial = resolve_serial;
         if (renderer.snapshot) {
             if (!finish_commands(why, why_size)) return false;
