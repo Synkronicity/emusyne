@@ -1767,7 +1767,8 @@ front::result front::emit_vmx(u32 op, std::string_view name, u32 index) {
     };
 
     // Loads (lvebx, lvehx and lvewx load the whole aligned quadword: Xenia's choice, as ppc_vmx.cpp).
-    if (bid == op_id::lvx || bid == op_id::lvxl || (!v128 && (id == op_id::lvewx || id == op_id::lvebx || id == op_id::lvehx))) {
+    // lvewx128 too (the interpreter's lvx_ into a VMX128 register, as lvx128).
+    if (bid == op_id::lvx || bid == op_id::lvxl || bid == op_id::lvewx || (!v128 && (id == op_id::lvebx || id == op_id::lvehx))) {
         uses_vec = true;
         vset(d, rev32(load_quad(quad_offset(ea_of()))));
         return result::done;
