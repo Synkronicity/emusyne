@@ -16167,8 +16167,7 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
             }
             else {
                 printf("\nCould not parse load spec '%s'. Use --load system:/path/to/file", spec);
-                startup_argument_errors += load_spec_problem(spec) + "\n";
-                startup_load_failed = true;
+                startup_load_problem = load_spec_problem(spec);
             }
         }
     }
@@ -16239,15 +16238,53 @@ bool launch_option_value(const core_option_description &option, const std::strin
 }
 }
 
+// The command line's launch, checked in main before any window shows: the arguments' form, the game, folder or
+// machine file they name, and the launch's machine files and options (set for the launch when all is well).
+// Each problem is printed on a line of its own, "emusyne-gui: ...", and main exits with status 2. A replay's or a
+// benchmark's game and machine are checked as before, where they load. What goes wrong later, as a valid game
+// loads, still says so in the window.
+bool imgui_emusyne_app::check_command_line()
+{
+    namespace fs = std::filesystem;
+    std::string errors = startup_argument_errors;
+    const bool tooling = startup_benchmark_zip[0] || startup_replay_path[0];
+    if (!tooling) {
+        std::error_code error;
+        if (!startup_load_problem.empty()) errors += startup_load_problem + "\n";
+        if (startup_has_load && !startup_load_folder && !fs::exists(startup_load_path, error))
+            errors += std::string("--load: ") + startup_load_path + " does not exist.\n";
+        if (startup_has_load && startup_load_folder && !fs::is_directory(startup_load_path, error))
+            errors += std::string("--load-folder: ") + startup_load_path +
+                      (fs::exists(startup_load_path, error) ? " is not a folder.\n" : " does not exist.\n");
+        if (startup_machine_path[0]) {
+            machine_bundle_manifest manifest;
+            if (!fs::exists(startup_machine_path, error))
+                errors += std::string("--machine: ") + startup_machine_path + " does not exist.\n";
+            else if (!read_machine_bundle(startup_machine_path, manifest))
+                errors += std::string("--machine: ") + startup_machine_path + " is not a machine file Emusyne can read.\n";
+        }
+    }
+    apply_launch_values(errors);
+    if (errors.empty()) return true;
+    for (size_t at = 0; at < errors.size();) {
+        size_t end = errors.find('\n', at);
+        if (end == std::string::npos) end = errors.size();
+        if (end > at) std::fprintf(stderr, "emusyne-gui: %.*s\n", static_cast<int>(end - at), errors.c_str() + at);
+        at = end + 1;
+    }
+    std::fprintf(stderr, "emusyne-gui: see emusyne-gui --help\n");
+    return false;
+}
+
 // The command line's machine files and options (--bios, --firmware, --eeprom, --hdd, --option) for the game or
-// machine it starts: checked, then set for that launch only (AppSettings::set_launch_value). Anything wrong is
-// said in one message, and nothing starts.
-bool imgui_emusyne_app::apply_launch_values()
+// machine it starts: checked, then set for that launch only (AppSettings::set_launch_value). False: what was
+// wrong added to errors, a line each, and nothing set.
+bool imgui_emusyne_app::apply_launch_values(std::string &errors)
 {
     const bool given = !startup_bios.empty() || !startup_eeprom.empty() || !startup_hdd.empty() ||
                        !startup_firmware.empty() || !startup_options.empty();
-    if (!given && startup_argument_errors.empty()) return true;
-    std::string errors = startup_argument_errors;
+    if (!given) return true;
+    const size_t errors_before = errors.size();
     namespace fs = std::filesystem;
     const auto readable_file = [&](const std::string &option, const std::string &path) {
         std::error_code error;
@@ -16265,11 +16302,9 @@ bool imgui_emusyne_app::apply_launch_values()
         known = read_machine_bundle(startup_machine_path, manifest);
         system = manifest.system;
     }
-    if (given && !known && !startup_load_failed)
-        errors += startup_machine_path[0]
-            ? std::string("The machine file could not be read: ") + startup_machine_path + "\n"
-            : "--bios, --firmware, --eeprom, --hdd and --option are for the game or machine the command line starts: "
-              "add --load SYSTEM:PATH or --machine PATH.\n";
+    if (!known && startup_load_problem.empty() && !startup_machine_path[0]) // (check_command_line names those)
+        errors += "--bios, --firmware, --eeprom, --hdd and --option are for the game or machine the command line "
+                  "starts: add --load SYSTEM:PATH or --machine PATH.\n";
     const hardware_catalog &catalog = get_hardware_catalog();
     const core_mode_description *mode = known ? catalog.find_core_mode(system) : nullptr;
     const firmware_description *firmware = mode ? mode->firmware : nullptr;
@@ -16360,15 +16395,7 @@ bool imgui_emusyne_app::apply_launch_values()
         }
         options.emplace_back(key, value);
     }
-    if (!errors.empty()) {
-        load_error_title = "The command line could not start the game.";
-        load_error_message = errors;
-        show_load_error = true;
-        std::fprintf(stderr, "%s", errors.c_str());
-        startup_has_load = false;
-        startup_machine_path[0] = 0;
-        return false;
-    }
+    if (errors.size() != errors_before) return false;
     if (folder) {
         settings.set_bios_dir_for_launch(slug.c_str(), startup_bios);
         for (const firmware_file_description &file : firmware->files) settings.clear_bios_file_for_launch(slug.c_str(), file.filename);
@@ -16499,7 +16526,6 @@ int imgui_emusyne_app::do_setup_before_mainloop()
         }
         return benchmark_mode ? 0 : -1; // armed -> run the main loop; failed/aborted -> exit
     }
-    if (!apply_launch_values()) return 0; // the GUI stays up to say what was wrong
     if (startup_machine_path[0]) {
         if (startup_record_path[0] && startup_rtc_epoch < 0)
             startup_rtc_epoch = static_cast<i64>(std::time(nullptr));
@@ -21433,6 +21459,14 @@ int main(int argc, char** argv)
     app.do_setup_onstart();
     if (!app.needs_first_run) console_log::open(app.settings.ini_folder_path());
     app.parse_command_line(argc, argv);
+    // A launch the command line got wrong ends here, before any window: its mistakes in the log too, on a new
+    // profile as well (its folder made for the log alone).
+    if (!app.check_command_line()) {
+        if (app.needs_first_run) console_log::open(app.settings.ini_folder_path());
+        std::fflush(stderr);
+        console_log::flush_before_end();
+        return 2;
+    }
 #if defined(EMUSYNE_XR)
     if (xr) return xr_vulkan_main(app, xr_hz);
 #elif defined(__ANDROID__)

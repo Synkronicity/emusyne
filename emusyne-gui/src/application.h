@@ -611,10 +611,12 @@ struct imgui_emusyne_app {
     std::string startup_bios, startup_eeprom, startup_hdd;
     std::vector<std::pair<std::string, std::string>> startup_firmware, startup_options;
     std::string startup_argument_errors;
-    bool startup_load_failed = false; // a --load that names no system this build has (in startup_argument_errors)
+    std::string startup_load_problem; // a --load that names no system this build has, or is no SYSTEM:PATH
     const full_system *launch_values_owner = nullptr;
     bool launch_values_watched = false; // the first frame's machine is the launch's
-    bool apply_launch_values();
+    bool apply_launch_values(std::string &errors);
+    // The command line's launch checked before any window (main): false, its mistakes printed, and the app exits.
+    bool check_command_line();
     void watch_launch_values();
     void *rec_file = nullptr;          // FILE* (kept void* to avoid <cstdio> in the header)
     std::string rec_cur_spec;          // input spec of the currently-open run
