@@ -15026,14 +15026,13 @@ std::string imgui_emusyne_app::whp_text() const
     using whp_setup::job_state;
     switch (whp_job.state()) {
     case job_state::running:
-        return "Waiting for Windows: answer its permission prompt, then Windows turns the feature on. This can take a "
-               "few minutes.";
+        return "Waiting for Windows (answer its permission prompt). This can take a few minutes.";
     case job_state::failed: return whp_setup::failure_text(whp_job.exit_code());
     default: break;
     }
     std::string text = whp_setup::explanation(whp_reason, whp_known);
     if (whp_job.state() == job_state::declined)
-        text += "\n\nWindows did not get an administrator's permission, so nothing was changed.";
+        text += "\n\nNothing was changed: Windows did not get permission.";
     if (!whp_restart_error.empty()) text += "\n\n" + whp_restart_error;
     return text;
 }
@@ -18559,7 +18558,7 @@ void imgui_emusyne_app::render_first_run_screen()
         const bool running = whp_job.state() == whp_setup::job_state::running;
         whp_restart_offer = !running && whp_reason == whp_setup::reason::restart_pending;
         whp_enable_offer = !running && !whp_restart_offer && whp_setup::offers_enable(whp_reason, whp_known);
-        ImGui::SeparatorText("Xbox and PC");
+        ImGui::SeparatorText(whp_setup::heading().c_str());
         ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "%s", whp_setup::title(whp_reason).c_str());
         ImGui::PushTextWrapPos(0.0f);
         ImGui::TextDisabled("%s", whp_text().c_str());

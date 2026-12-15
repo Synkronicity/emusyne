@@ -27,6 +27,8 @@ bool test_unavailable();
 facts read_facts(long long restart_asked_at);
 reason why(const facts &f);
 std::string title(reason r);
+// What needs the platform, by the cores this build has: "Xbox", "PC emulation", or both.
+std::string heading();
 std::string explanation(reason r, const facts &f);
 // The button that turns the feature on; offered when the feature is off.
 inline constexpr const char *enable_label = "Enable it for me (requires admin permissions)";

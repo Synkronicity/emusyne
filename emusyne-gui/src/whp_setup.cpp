@@ -7,6 +7,7 @@
 #include <string_view>
 #include <thread>
 
+#include "emusyne_build_config.h"
 #include "helpers/test_env.h"
 
 #if defined(_WIN32) && defined(EMUSYNE_HAS_WHP)
@@ -73,12 +74,41 @@ facts read_facts(long long restart_asked_at) {
     return f;
 }
 
+// A running hypervisor means virtualization is on, whatever PF_VIRT_FIRMWARE_ENABLED reads under it.
 reason why(const facts &f) {
     if (f.restart_pending) return reason::restart_pending;
-    if (!f.firmware) return reason::firmware_off;
+    if (!f.hypervisor && !f.firmware) return reason::firmware_off;
     if (!f.dll) return reason::feature_off;
     if (!f.hypervisor) return reason::hypervisor_off;
     return reason::unknown;
+}
+
+namespace {
+bool has_xbox() {
+#if EMUSYNE_HAS_CORE(xbox)
+    return true;
+#else
+    return false;
+#endif
+}
+bool has_pc() {
+#if EMUSYNE_HAS_CORE(pc)
+    return true;
+#else
+    return false;
+#endif
+}
+// The subject of "needs": "The Xbox", "PC emulation", or "The Xbox and PC emulation".
+std::string needing() {
+    if (has_xbox() && has_pc()) return "The Xbox and PC emulation";
+    return has_pc() ? "PC emulation" : "The Xbox";
+}
+const char *needs() { return has_xbox() && has_pc() ? "need" : "needs"; }
+} // namespace
+
+std::string heading() {
+    if (has_xbox() && has_pc()) return "Xbox and PC emulation";
+    return has_pc() ? "PC emulation" : "Xbox";
 }
 
 bool offers_enable(reason r, const facts &f) {
@@ -88,8 +118,8 @@ bool offers_enable(reason r, const facts &f) {
 std::string title(reason r) {
     switch (r) {
     case reason::feature_off: return "Windows Hypervisor Platform is off";
-    case reason::restart_pending: return "Restart Windows to finish turning on Windows Hypervisor Platform";
-    case reason::firmware_off: return "Virtualization is off in this PC's firmware";
+    case reason::restart_pending: return "Restart Windows to finish";
+    case reason::firmware_off: return "Virtualization is off in the firmware";
     case reason::hypervisor_off: return "Windows started without its hypervisor";
     case reason::unknown: break;
     }
@@ -97,48 +127,36 @@ std::string title(reason r) {
 }
 
 std::string explanation(reason r, const facts &f) {
-    const std::string feature_steps =
-        "To turn it on yourself: open Turn Windows features on or off, tick Windows Hypervisor Platform, then "
-        "restart Windows.";
-    const std::string slower = "Some other virtual machine programs can run slower while it is on.";
+    const std::string yourself = "Or turn it on yourself in \"Turn Windows features on or off\".";
     switch (r) {
     case reason::feature_off:
-        return "The Xbox and the PC run on Windows' own hypervisor, which needs the Windows feature Windows "
-               "Hypervisor Platform. It is off on this PC.\n\n"
-               "Emusyne can turn it on for you: Windows asks for an administrator's permission, and the PC then "
-               "needs a restart. " + slower + "\n\n" + feature_steps;
+        return needing() + " " + needs() + " Windows Hypervisor Platform, a Windows feature that is off on this PC.\n\n"
+               "Emusyne can turn it on. Windows asks for permission, then needs a restart. Some other virtual machine "
+               "programs can run slower with it on.\n\n" + yourself;
     case reason::restart_pending:
-        return "Windows Hypervisor Platform is turned on. Windows needs a restart before the Xbox and the PC can "
-               "use it.";
+        return "Windows Hypervisor Platform is on. Restart Windows to use it.";
     case reason::firmware_off: {
-        std::string text =
-            "The Xbox and the PC need the processor's virtualization, which is turned off in this PC's firmware "
-            "(BIOS or UEFI) settings.\n\n"
-            "Restart into the firmware settings and turn on Intel Virtualization Technology (VT-x) or AMD-V (often "
-            "called SVM Mode), then start Windows again.";
-        if (!f.dll) text += "\n\nThe Windows feature Windows Hypervisor Platform is off too. " + slower + "\n\n" +
-                            feature_steps;
+        std::string text = "Virtualization is off in this PC's firmware. Turn on Intel VT-x or AMD-V (SVM) in the BIOS or "
+                           "UEFI settings, then restart.";
+        if (!f.dll) text += "\n\nWindows Hypervisor Platform is off too. Emusyne can turn it on; Windows asks for "
+                            "permission. " + yourself;
         return text;
     }
     case reason::hypervisor_off:
-        return "Windows Hypervisor Platform is on and virtualization is on in the firmware, but Windows started "
-               "without its hypervisor (its boot setting hypervisorlaunchtype is off, for example).\n\n"
-               "To start it again: open a Command Prompt as administrator, run\n"
+        return "Windows started without its hypervisor. To turn it back on, run\n"
                "    bcdedit /set hypervisorlaunchtype auto\n"
-               "then restart Windows.";
+               "in a Command Prompt opened as administrator, then restart.";
     case reason::unknown: break;
     }
-    return "The Windows Hypervisor Platform is not running. Turn on Windows Hypervisor Platform in Windows "
-           "Features (Turn Windows features on or off), make sure virtualization (Intel VT-x or AMD-V/SVM) is "
-           "enabled in the PC's firmware settings, then restart Windows.";
+    return "Windows Hypervisor Platform is not running. Turn it on in \"Turn Windows features on or off\", make sure "
+           "virtualization is on in the BIOS or UEFI settings, then restart.";
 }
 
 std::string failure_text(int exit_code) {
     char code[32];
     std::snprintf(code, sizeof code, "%d", exit_code);
-    return std::string("Windows could not turn on Windows Hypervisor Platform (DISM ended with code ") + code +
-           ").\n\nTo turn it on yourself: open Turn Windows features on or off, tick Windows Hypervisor Platform, "
-           "then restart Windows.";
+    return std::string("Windows could not turn on Windows Hypervisor Platform (code ") + code +
+           "). Turn it on yourself in \"Turn Windows features on or off\".";
 }
 
 #if defined(_WIN32) && defined(EMUSYNE_HAS_WHP)
