@@ -629,6 +629,17 @@ private:
     // False: the method stays where it is (PGRAPH raised CONTEXT_SWITCH for it).
     template<bool observed> bool puller_method(u32 subchannel, u32 method, u32 parameter);
     u32 puller_burst(u32 subchannel, u32 method, bool increments, const u8 *bytes, u32 word_count);
+    u32 puller_burst_state(u32 subchannel, u32 object_class, u32 method, const u8 *bytes, u32 word_count);
+    // A method a run of state words may take on its own handler (puller_burst_state): none that holds the
+    // puller, traps, binds, notifies, reports, releases a semaphore, flips or ends a draw, and none the burst takes
+    // otherwise (index lists, inline vertices).
+    static bool burst_state_method(u32 method) {
+        if (method < 0x200) return false; // the channel's: objects, NOP, NOTIFY, WAIT_FOR_IDLE, flips, DMA objects
+        switch (method) {
+            case 0x17c8: case 0x17d0: case 0x17fc: case 0x1d6c: case 0x1d70: return false;
+            default: return method < 0x1800 || method >= 0x1820;
+        }
+    }
     void software_method(u32 subchannel, u32 method, u32 parameter);
     bool flip_stall_holds(u32 subchannel); // FLIP_STALL on a 3D object with READ == WRITE
     bool renderer_holds(u32 subchannel, u32 method);

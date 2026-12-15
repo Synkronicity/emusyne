@@ -154,10 +154,57 @@ u32 core::puller_burst(u32 subchannel, u32 method, bool increments, const u8 *by
             if (slot % 4 == 3) ++pgraph.transform_constant_load;
         }
         pgraph.constant_blocks.written = true;
+    } else if (increments) {
+        taken = puller_burst_state(subchannel, object_class, method, bytes, word_count);
     }
     if (taken) {
         pgraph.evidence.methods += taken;
         pgraph.load_object(subchannel);
+    }
+    return taken;
+}
+
+// A run of state methods (Direct3D's matrices, lights, vertex array formats, texture stages, render states, the
+// per-draw words DOA2's and other fixed-function games send in passages): each word goes to the handler its
+// method has had (method_owner), as pgraph_method_as would send it, without the per-word dispatch. The run ends
+// before a method it may not take (burst_state_method) or one not run yet (no owner), and after a word that left
+// what the puller checks between methods changed: an interrupt or a context request, a NOTIFY or a 2D upload
+// pending, or a recorded write (the pushbuffer page's cleanliness).
+u32 core::puller_burst_state(u32 subchannel, u32 object_class, u32 method, const u8 *bytes, u32 word_count) {
+    const u64 generation = host.pending_generation;
+    pgraph.load_object(subchannel);
+    u32 taken = 0;
+    while (taken < word_count) {
+        const u32 at = (method + taken * 4) & 0x1ffc;
+        if (!burst_state_method(at)) break;
+        const u8 owner = method_owner[(at >> 2) & 0x7ff];
+        if (owner != 1 && owner != 2 && owner != 3 && owner != 5) break;
+        u32 parameter;
+        std::memcpy(&parameter, bytes + static_cast<size_t>(taken) * 4, 4);
+        bool implemented;
+        if (owner == 5) {
+            implemented = apply_fixed_function(pgraph.fixed_function, at, parameter,
+                                               {pgraph.transform_constants, pgraph.constant_blocks.written});
+            if (implemented) pgraph.fixed_blocks.written = true;
+            else {
+                pgraph.evidence.last_method = at;
+                pgraph.evidence.last_subchannel = subchannel;
+            }
+        } else {
+            const method_outcome outcome = owner == 1 ? draw_method(at, parameter)
+                                         : owner == 2 ? transform_method(at, parameter)
+                                                      : raster_method(at, parameter);
+            if (outcome == method_outcome::not_mine) break; // no longer its owner's: pgraph_apply finds the new one
+            implemented = outcome == method_outcome::applied;
+        }
+        ++taken;
+        if (!vertex_method(at)) ++draw_state_serial;
+        if (!implemented)
+            report_unmodelled(model.name, "PGRAPH method or its parameter not modelled (class << 16 | method)",
+                              static_cast<u64>(object_class) << 16 | at);
+        if (!pgraph.accepting() || pfifo.requested || pgraph.notify_pending || g2d.pending ||
+            host.pending_generation != generation)
+            break;
     }
     return taken;
 }
