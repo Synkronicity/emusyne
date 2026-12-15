@@ -404,8 +404,11 @@ struct core final : jsm_system {
         cpu.dynamic_checkpoint(page_offset, host_pc, gprs);
     }
     i64 next_deadline{};
-    // Free-running scanout; PCRTC delivers the vblank interrupt.
+    // Free-running scanout; PCRTC delivers the vblank interrupt. Active scanout starts a vertical blank after it.
     u64 gpu_vblank_at{};
+    u64 gpu_scanout_at{};
+    [[nodiscard]] u64 vertical_blank_cycles() const;
+    double test_capture_fraction{}; // test builds: the capture this far into active scanout
     // The hard disk a 5400 rpm IDE disk, the DVD a 5x CAV drive that spins up before it reads a disc.
     enum class drive_timing : u8 { instant, fast, realistic };
     drive_timing drive_timing_mode{drive_timing::fast};

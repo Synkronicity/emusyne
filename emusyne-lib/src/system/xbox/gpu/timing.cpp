@@ -1,6 +1,7 @@
 #include "../xbox_bus.h"
 #include "helpers/stall_watch.h"
 #include <algorithm>
+#include <chrono>
 
 namespace XBOX {
 void core::advance_gpu(u64 now) {
@@ -32,6 +33,11 @@ void core::advance_gpu(u64 now) {
     const u64 counter_now = dynamic.enabled && gpu_vblank_at <= now ? dynamic.host.counter() : 0;
     u64 vblank_due = 0;
     while (gpu_vblank_at <= now) {
+        if (sealed) {
+            const u64 blank = vertical_blank_cycles();
+            gpu_scanout_at = gpu_vblank_at + blank +
+                             static_cast<u64>(static_cast<double>(frame_length() - blank) * test_capture_fraction);
+        }
         if (counter_now) {
             const u64 due = dynamic.clock.counter_at(gpu_vblank_at), late = counter_now > due ? counter_now - due : 0;
             vblank_due = due;
@@ -65,7 +71,21 @@ void core::advance_gpu(u64 now) {
             pull_for_cpu_then_job();
         }
     }
-    if (sealed && (vblanked || gpu.display_due())) {
+    // Real time takes the picture as scanout starts: the front buffer as the vblank's handler left it.
+    bool scanning = false;
+    if (gpu_scanout_at && gpu_scanout_at <= now) {
+        scanning = sealed;
+        if (scanning && gpu.host.renderer.seal_due) {
+            const u64 counter = dynamic.host.counter(), due = dynamic.clock.counter_at(gpu_scanout_at);
+            const i64 now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            const i64 behind = static_cast<i64>(static_cast<__int128>(static_cast<i64>(counter) - static_cast<i64>(due)) *
+                                                1'000'000'000 / static_cast<i64>(dynamic.host.counter_hz));
+            gpu.host.renderer.seal_due->store(static_cast<u64>(std::max<i64>(now_ns - behind, 1)), std::memory_order_relaxed);
+        }
+        gpu_scanout_at = 0;
+    }
+    if (sealed && (scanning || gpu.display_due())) {
         const jsm::stall::scope timed("display seal");
         gpu.seal_display(scanned_geometry());
     }
@@ -93,9 +113,18 @@ void core::advance_gpu(u64 now) {
     lpc.set_device_irq(irq_source::gpu, gpu.irq());
 }
 
+// The lines past the last shown: 45 of 525 for the SD modes and 480p, 30 of 750 for 720p.
+u64 core::vertical_blank_cycles() const {
+    const auto &fp = gpu.fp;
+    const bool programmed = fp.vdisplay_end && fp.vtotal > fp.vdisplay_end && fp.vtotal < 0x1000;
+    const u32 lines = programmed ? fp.vtotal + 1 : 525, visible = programmed ? fp.vdisplay_end + 1 : 480;
+    return static_cast<u64>(static_cast<unsigned __int128>(frame_length()) * (lines - visible) / lines);
+}
+
 u64 core::gpu_deadline() const {
     const u64 ptimer = gpu.ptimer.deadline(gpu.timer_clock_hz(), timing_hz);
     u64 due = std::min(ptimer, gpu_vblank_at ? gpu_vblank_at : frame_cycles);
+    if (gpu_scanout_at) due = std::min(due, gpu_scanout_at);
     if (gpu_pull_due) due = std::min(due, gpu_pull_due); // TEMP
     if (gpu_present_at) due = std::min(due, gpu_present_at);
     // A job the CPU's access stopped goes back at once. Left to the next device event, a CPU spinning on a fence in

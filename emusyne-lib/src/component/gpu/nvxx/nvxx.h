@@ -235,6 +235,7 @@ struct core {
             void (*settle)(void *, u32 begin, u32 end){};
             bool (*present)(void *, u32 offset, u32 pitch, u32 width, u32 height, u32 *out, u32 out_stride){};
             bool (*display)(void *, const scanout_geometry &){};
+            std::atomic<u64> *seal_due{}; // steady-clock ns when the picture a seal takes is due on screen; 0: none
             const std::atomic<u32> *batches_waiting{};
             bool (*take_display)(void *, u32 *out, u32 out_stride, u32 width, u32 height){};
             bool (*show_frame)(void *, const scanout_geometry &, bool exact, u32 *out, u32 out_stride, u32 width,

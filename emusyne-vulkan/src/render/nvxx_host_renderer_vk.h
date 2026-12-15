@@ -114,6 +114,11 @@ struct NVxx_host_renderer {
     void release_display(u32 slot);
     bool wait_display_since(std::chrono::steady_clock::time_point since, std::chrono::steady_clock::time_point until);
     std::atomic<u64> frame_due{0}; // steady-clock ns; 0: none
+    std::atomic<u64> seal_due{0};  // real time: active scanout's start, set by the machine as it seals (steady-clock ns)
+    [[nodiscard]] u64 due_now() const {
+        const u64 due = frame_due.load(std::memory_order_relaxed);
+        return due ? due : seal_due.load(std::memory_order_relaxed);
+    }
     bool wait_display_due(u64 due_by, std::chrono::steady_clock::time_point until);
     [[nodiscard]] u64 display_due_lag() const { return due_lag.load(std::memory_order_relaxed); }
     u32 pipeline_progress(u32 &total) const;

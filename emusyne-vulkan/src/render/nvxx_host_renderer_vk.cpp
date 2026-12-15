@@ -89,6 +89,7 @@ void NVxx_host_renderer::attach(NVxx::core &gpu, void (*call_service)(void *requ
         self.service(&self.request_slot());
         self.after_service(*r->gpu);
     };
+    gpu.host.renderer.seal_due = &seal_due;
     gpu.host.renderer.display = [](void *context, const NVxx::scanout_geometry &scanned) {
         auto *r = static_cast<service_request *>(context);
         NVxx_host_renderer &self = *r->self;
@@ -1518,7 +1519,7 @@ bool NVxx_host_renderer::seal_frame(NVxx::core &gpu, const NVxx::scanout_geometr
         frame->ramp_on == last_sealed->ramp_on && (!frame->ramp_on || frame->ramp == last_sealed->ramp) &&
         (frame->from_target ? frame->target.format == last_sealed->target.format : frame->memory == last_sealed->memory)) {
         shown_late = false;
-        if (const u64 due = frame_due.load(std::memory_order_relaxed)) {
+        if (const u64 due = due_now()) {
             std::lock_guard guard(display_lock);
             seen_due = due;
         }
@@ -1529,7 +1530,7 @@ bool NVxx_host_renderer::seal_frame(NVxx::core &gpu, const NVxx::scanout_geometr
     last_sealed = frame;
     last_composed = key;
     ++sealed_frames;
-    const u64 due = frame_due.load(std::memory_order_relaxed);
+    const u64 due = due_now();
     if (due) {
         std::lock_guard guard(display_lock);
         sealed_dues[sealed_due_next++ % sealed_dues.size()] = {frame->sequence, due};

@@ -20721,8 +20721,17 @@ static int vulkan_main(imgui_emusyne_app &app) {
         // Xbox display: draw the newest machine frame composed by the frame's latest start, and
         // present just before the refresh. A machine frame composed later waits one refresh.
         // A variable refresh rate display has no refresh to pace to: it follows the presents (follows_xbox_frames).
-        const bool paces_to_refresh = have_image && app.paces_xbox_display() && !app.vrr_display;
-        if (paces_to_refresh) poll_window_vsync(); // Windows: the compositor's refresh
+        // Test builds: EMUSYNE_TEST_FOLLOW presents each machine picture as it comes (the path without a refresh to
+        // pace to); EMUSYNE_TEST_CAPTURE_AT takes the picture that far into active scanout (0: its start).
+        static const bool test_follow = test_env("EMUSYNE_TEST_FOLLOW") != nullptr;
+        const bool paces_to_refresh = have_image && app.paces_xbox_display() && !app.vrr_display && !test_follow;
+        if (paces_to_refresh || test_follow) poll_window_vsync(); // Windows: the compositor's refresh
+#if EMUSYNE_HAS_CORE(xbox)
+        if (app.fsys && app.fsys->sys && app.which == jsm::systems::XBOX) {
+            static const char *capture_at = test_env("EMUSYNE_TEST_CAPTURE_AT");
+            static_cast<XBOX::core *>(app.fsys->sys)->test_capture_fraction = capture_at ? std::clamp(std::atof(capture_at), 0.0, 0.99) : 0.0;
+        }
+#endif
         paced_refresh = paces_to_refresh ? refresh_after(frame_work_ns + 500'000 + present_lead_ns) : 0;
         app.host_display_due_by = 0;
         u64 due_boundary = 0;
