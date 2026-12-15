@@ -42,11 +42,13 @@ float xenos_guard(const uint bit) {
 // Loops (the translator makes each a structured loop, its counter i a float from 0): iteration i of
 // loop constant `id` runs where i is below the constant's count and `live` (its guard) is not 0.
 bool xenos_loop_runs(const uint id, const float i, const float live) {
-    return live != 0.0 && i < float(xenos_constants.loops[id] & 255u);
+    // id 32: a do-while (UCODE::DO_WHILE), up to 256 iterations, ended by its predicated break.
+    return live != 0.0 && i < (id >= 32u ? 256.0 : float(xenos_constants.loops[id] & 255u));
 }
 // aL at iteration i: the constant's start, or `outer` (the enclosing loop's aL) where the loop
 // repeats it, plus i times its step (signed).
 float xenos_loop_address(const uint id, const float i, const float outer, const float repeat) {
+    if (id >= 32u) return outer; // a do-while: the enclosing loop's aL
     const uint c = xenos_constants.loops[id];
     return (repeat != 0.0 ? outer : float((c >> 8) & 255u)) + i * float(int(c << 8) >> 24);
 }

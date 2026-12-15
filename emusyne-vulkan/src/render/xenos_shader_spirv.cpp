@@ -132,7 +132,7 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
         declarations.insert(declarations.begin() + static_cast<std::ptrdiff_t>(names_at), op.begin(), op.end());
     }
     bool functions_found = ids[constant] && ids[absolute] && ids[saturate] && ids[texture_2d] && ids[texture_cube] && ids[texture_3d] && ids[generated] &&
-                           ids[splat] && ids[saturate_scalar] && ids[pick] && ids[pick_scalar] && ids[guard] && ids[constant_relative] && ids[a0_round] && ids[a0_floor] && ids[loop_runs] && ids[loop_address] && ids[loop_next] && ids[texture_lod] && ids[texture_weights] && ids[gradients] && ids[texture_2d_grad] && ids[texture_3d_grad] && ids[texture_cube_grad] && (pixel ? ids[interpolator] != 0 && ids[param_gen_fn] != 0 : ids[vertex_fetch] != 0) &&
+                           ids[splat] && ids[saturate_scalar] && ids[pick] && ids[pick_scalar] && ids[guard] && ids[constant_relative] && ids[a0_round] && ids[a0_floor] && ids[loop_runs] && ids[loop_address] && ids[loop_next] && ids[texture_lod] && ids[texture_weights] && ids[gradients] && ids[texture_2d_grad] && ids[texture_3d_grad] && ids[texture_cube_grad] && (pixel ? ids[interpolator] != 0 && ids[param_gen_fn] != 0 : true) && ids[vertex_fetch] != 0 &&
                            (!exporter || ids[export_end_fn] != 0);
     for (u32 n = 0; n < UCODE::V_COUNT; ++n)
         if (!vector_names[n].empty() && !ids[vector_first + n]) functions_found = false;

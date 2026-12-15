@@ -146,7 +146,8 @@ struct parser {
         step s;
         if (!predicate(s, d[1] >> 31, d[2] >> 31, at, d[1])) return false;
         if (opcode == FETCH_VERTEX) {
-            if (pixel) return refuse("a vertex fetch in a pixel shader", at, d[0]);
+            // In a pixel shader too (Rise of the Tomb Raider's): a buffer read by an index the shader
+            // computes, from the draw's vertex memory as a vertex shader's (xenos.frag includes the fetch).
             auto &v = s.vfetch;
             s.what = step::kind::vertex_fetch;
             v.src_reg = (d[0] >> 5) & 0x3f;
@@ -465,6 +466,28 @@ struct parser {
         skips.clear();
         saved_slots = 0;
         loops.clear();
+        const auto word_of = [&](u32 i, u32 &lo, u32 &hi) {
+            const u32 p = (i / 2) * 3;
+            if (i & 1) {
+                lo = (w[p + 1] >> 16) | (w[p + 2] << 16);
+                hi = w[p + 2] >> 16;
+            } else {
+                lo = w[p];
+                hi = w[p + 1] & 0xffff;
+            }
+        };
+        // Jumps back on p0 (Rise of the Tomb Raider's pixel shaders): do-while loops, their body from
+        // the jump's target to the jump. By target: the jump's index (one a target; nested ones refused).
+        std::map<u32, u32> back_jumps;
+        // (Up to the first exec_end: the words past it are no program; any other jump back is refused
+        // where the parse reaches it.)
+        for (u32 i = 0; i < limit; ++i) {
+            u32 lo, hi;
+            word_of(i, lo, hi);
+            if (((hi >> 12) & 0xf) == CF_EXEC_END) break;
+            if (((hi >> 12) & 0xf) != CF_COND_JMP || (lo & 0x1fff) > i || (lo >> 13) & 1 || !((lo >> 14) & 1)) continue;
+            if (!back_jumps.emplace(lo & 0x1fff, i).second) return refuse("two jumps back to one instruction", i, lo);
+        }
         for (u32 i = 0; i < limit; ++i) {
             std::erase_if(skips, [&](const skip &k) { return k.to <= i; });
             if (!loops.empty() && i >= loops.back().skip) return refuse("a loop whose loop_end is not reached", loops.back().start, 0);
@@ -479,15 +502,34 @@ struct parser {
                 if (jumps.empty()) return true;
                 continue;
             }
-            const u32 p = (i / 2) * 3;
-            u32 lo, hi;
-            if (i & 1) {
-                lo = (w[p + 1] >> 16) | (w[p + 2] << 16);
-                hi = w[p + 2] >> 16;
-            } else {
-                lo = w[p];
-                hi = w[p + 1] & 0xffff;
+            if (const auto b = back_jumps.find(i); b != back_jumps.end()) {
+                // A do-while's start: loop DO_WHILE (no constant: up to 256 iterations, aL its enclosing
+                // loop's), its body this instruction to the jump back, which ends it where p0 is not
+                // the jump's condition (CF_COND_JMP below).
+                if (loops.size() == 4) return refuse("a fifth nested loop", i, 0);
+                if (!loops.empty() && b->second >= loops.back().skip) return refuse("a do-while running past its enclosing loop's end", i, 0);
+                for (const struct skip &k : skips)
+                    if (k.from < i && k.to <= b->second) return refuse("a jump on the predicate into a do-while's middle", i, 0);
+                for (const auto &[at, r] : jumps)
+                    if (at > i && at <= b->second) return refuse("a jump into a do-while", i, 0);
+                if (!guard_of(here, i, 0)) return false;
+                step s;
+                for (const struct skip &k : skips) {
+                    if (k.from >= i) continue;
+                    const u16 bit = static_cast<u16>(1u << k.slot), want = k.condition ? 0 : bit;
+                    s.saved |= bit;
+                    s.saved_want = static_cast<u16>((s.saved_want & ~bit) | want);
+                }
+                s.what = step::kind::loop_start;
+                s.guard = block_guard;
+                s.loop = DO_WHILE;
+                s.repeat = true;
+                out.steps.push_back(s);
+                loops.push_back({i - 1, b->second + 1, DO_WHILE, s.guard});
+                report_unmodelled("xenos shader", "a jump back on the predicate: a do-while of at most 256 iterations, its end per pixel");
             }
+            u32 lo, hi;
+            word_of(i, lo, hi);
             const u32 op = (hi >> 12) & 0xf;
             // A boolean's literal: its index (bits 2-9) and the value wanted (bit 10).
             const u16 literal = static_cast<u16>((((hi >> 2) & 0xff) << 1) | ((hi >> 10) & 1));
@@ -546,7 +588,24 @@ struct parser {
                     // the condition, bit 10), else where the boolean is the value wanted.
                     const u32 to = lo & 0x1fff;
                     const bool always = (lo >> 13) & 1;
-                    if (to <= i) return refuse("a jump backwards", i, lo);
+                    if (to <= i) {
+                        // A do-while's end (its start pushed it): out where p0 is not the jump's condition.
+                        if (loops.empty() || loops.back().id != DO_WHILE || loops.back().start + 1 != to || loops.back().skip != i + 1)
+                            return refuse("a jump backwards to other than its do-while's start", i, lo);
+                        const open_loop l = loops.back();
+                        for (const skip &k : skips)
+                            if (k.from < i && k.from > l.start) return refuse("a jump on the predicate over a do-while's end", i, lo);
+                        step s;
+                        s.what = step::kind::loop_end;
+                        s.loop = DO_WHILE;
+                        s.guard = l.guard;
+                        s.loop_break = true;
+                        s.condition = !((hi >> 10) & 1);
+                        out.steps.push_back(s);
+                        loops.pop_back();
+                        next = std::move(here);
+                        break;
+                    }
                     if (to >= limit) return refuse("a jump past the shader's end", i, lo);
                     // Within a loop: to its loop_end at most (a continue), not out of it.
                     if (!loops.empty() && to >= loops.back().skip) return refuse("a jump out of a loop", i, lo);

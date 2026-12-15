@@ -190,6 +190,9 @@ constexpr u32 BOOL_BASE = 0x4900, BOOL_COUNT = 8;
 // The loop constants (SHADER_CONSTANT_LOOP_00-31): count in bits 0-7, aL's start in 8-15, its step
 // (signed) in 16-23; aL at iteration i is start + i * step.
 constexpr u32 LOOP_BASE = 0x4908, LOOP_COUNT = 32;
+// A loop_start's or loop_end's `loop` for a do-while (a jump back on p0): no loop constant; up to 256
+// iterations, ended by its loop_end's predicated break; aL its enclosing loop's.
+constexpr u8 DO_WHILE = LOOP_COUNT;
 // Which of the program's guards the boolean constants meet: bit n for guards[n].
 u64 guards_met(const program &p, std::span<const u32, BOOL_COUNT> bools);
 // Whether a step runs at a draw whose guards_met is `met`.

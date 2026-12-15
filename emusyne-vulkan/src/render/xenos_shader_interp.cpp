@@ -78,6 +78,10 @@ bool encode(const UCODE::program &program, std::vector<u32> &out, std::string &w
                (st.neutral ? 1u : 0u) << 6 | (st.repeat ? 1u : 0u) << 7 | (st.loop_break ? 1u : 0u) << 8 | (st.save & 15u) << 9 |
                (st.loop & 31u) << 13 | guard << 18;
         w[1] = st.saved | static_cast<u32>(st.saved_want) << 16;
+        if ((st.what == UCODE::step::kind::loop_start || st.what == UCODE::step::kind::loop_end) && st.loop == UCODE::DO_WHILE) {
+            why = "a do-while (a jump back on the predicate)";
+            return false;
+        }
         switch (st.what) {
             case UCODE::step::kind::loop_start: w[2] = loop_end[n]; break;
             case UCODE::step::kind::vertex_fetch: {

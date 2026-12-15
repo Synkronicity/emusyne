@@ -342,14 +342,16 @@ u64 kept_region_key(texture_index &idx, std::unordered_map<u64, texture_index::s
 
 // The vertex buffers a shader's fetches read: where every fetch is by the vertex's own index, only
 // the words the draw's index range reaches (from the least index's fetch to the greatest's, four
-// words past each fetch's offset), the rest left out (vertex_skip); else the whole buffer.
-bool copy_vertices(const shader &s, u64 met, const u8 *ram, u64 ram_size, render_command &out, char *why, size_t why_size) {
+// words past each fetch's offset), the rest left out (vertex_skip); else the whole buffer. A pixel
+// shader's fetches (`ps`, by indices it computes) take their buffers whole.
+bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const u8 *ram, u64 ram_size, render_command &out, char *why,
+                   size_t why_size) {
     u32 lo = 0, hi = 0;
     const bool ranged = fetches_by_vertex_index(s.program, met) && index_range(out, lo, hi);
     std::array<u64, 96> first, end;
     first.fill(~0ull);
     end.fill(0);
-    std::array<bool, 96> used{};
+    std::array<bool, 96> used{}, whole{};
     for (const auto &st : s.program.steps) {
         if (st.what != UCODE::step::kind::vertex_fetch || !UCODE::runs(st, met)) continue;
         const auto &f = st.vfetch;
@@ -359,12 +361,22 @@ bool copy_vertices(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
         first[f.slot] = std::min(first[f.slot], u64{lo} * f.stride + f.offset);
         end[f.slot] = std::max(end[f.slot], u64{hi} * f.stride + f.offset + 4);
     }
+    if (ps)
+        for (const auto &st : ps->program.steps) {
+            if (st.what != UCODE::step::kind::vertex_fetch || !UCODE::runs(st, ps_met)) continue;
+            const auto &f = st.vfetch;
+            if (!vertex_format_known(f.format)) return fail(why, why_size, "a pixel shader's vertex fetch's format", f.format);
+            if (f.exp_adjust) return fail(why, why_size, "a pixel shader's vertex fetch's exponent adjust", static_cast<u32>(f.exp_adjust));
+            used[f.slot] = whole[f.slot] = true;
+            report_unmodelled("xenos draw", "a vertex fetch in a pixel shader: its buffer whole, from the draw's vertex memory, by slot", f.slot);
+        }
     for (u32 slot = 0; slot < used.size(); ++slot) {
         if (!used[slot]) continue;
         const u32 d0 = out.fetch[2 * slot], d1 = out.fetch[2 * slot + 1];
         if ((d0 & 3) != 3) return fail(why, why_size, "a vertex fetch constant not of the vertex type", d0);
         const u64 words = (d1 >> 2) & 0xffffff;
-        const u64 a = ranged ? std::min(first[slot], words) : 0, b = ranged ? std::min(end[slot], words) : words;
+        const bool part = ranged && !whole[slot];
+        const u64 a = part ? std::min(first[slot], words) : 0, b = part ? std::min(end[slot], words) : words;
         const u32 address = (d0 & ~3u) + static_cast<u32>(4 * a), bytes = static_cast<u32>(4 * (b > a ? b - a : 0));
         out.vertex_skip[slot] = static_cast<u32>(a);
         if (overlaps_pending(address, bytes)) {
@@ -1047,7 +1059,7 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
     if (prim == 13 && (out.initiator >> 16) % 4) return fail(why, why_size, "a quad list of a partial quad", out.initiator);
     if (prim == 8 && (out.initiator >> 16) % 3) return fail(why, why_size, "a rectangle list of a partial rectangle", out.initiator);
     if (!target_known(out, why, why_size)) return false;
-    if (!copy_vertices(*out.vs, out.vs_met, ram, ram_size, out, why, why_size)) return false;
+    if (!copy_vertices(*out.vs, out.vs_met, out.ps.get(), out.ps_met, ram, ram_size, out, why, why_size)) return false;
     if (!out.needs_settle) {
         static const bool off = test_env("XBOX360_NO_SCREEN_EXTENT") != nullptr;
         u32 x1 = 0, y1 = 0;
@@ -1323,6 +1335,13 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         const bool four_dest = !depth_source && !wide_source && (source_format == 0 || source_format == 1) &&
                                (dest_format == 3 || dest_format == 4 || dest_format == 5 || dest_format == 10 || dest_format == 15);
         const bool eight_dest = !depth_source && !wide_source && (source_format == 0 || source_format == 1) && dest_format == 2;
+        // Or into 2:10:10:10 (7), unsigned normalised: red, green and blue widened to 10 bits, alpha
+        // narrowed to 2, one word a texel (Dragon's Dogma's, red and blue swapped).
+        const bool ten_dest = !depth_source && !wide_source && (source_format == 0 || source_format == 1) && dest_format == 7 && number == 0;
+        if (ten_dest) {
+            if (command == 0) return fail(why, why_size, "a raw resolve of an 8:8:8:8 target into 2:10:10:10", info);
+            report_unmodelled("xenos draw", "an 8:8:8:8 target resolved into 2:10:10:10: each component rounded to its bits (inferred)", info);
+        }
         if (four_dest || eight_dest) {
             if (command == 0) return fail(why, why_size, "a raw resolve of an 8:8:8:8 target into a 16-bit or 8-bit format", info);
             if (four_dest)
@@ -1330,7 +1349,7 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
             else
                 report_unmodelled("xenos draw", "an 8:8:8:8 target resolved into 8: its red byte (red after any red-blue swap; inferred)", info);
         }
-        if (!depth_source && !wide_source && !pair_source && !half_dest && !four_dest && !eight_dest && dest_format != (float_target ? 36u : 6u))
+        if (!depth_source && !wide_source && !pair_source && !half_dest && !four_dest && !eight_dest && !ten_dest && dest_format != (float_target ? 36u : 6u))
             return fail(why, why_size, float_target ? "a 32-bit float target resolved into a format other than 32-bit float"
                                                     : "a resolve's format other than 8:8:8:8", info);
         if (float_target && ((info >> 24) & 1)) return fail(why, why_size, "a 32-bit float resolve swapping red and blue", info);
@@ -1494,7 +1513,7 @@ bool capture_export(const u32 *file, const u8 *ram, u64 ram_size, const std::sha
     if (!shader_usable(vs, "vertex", why, why_size)) return false;
     out.vs = vs;
     out.vs_met = UCODE::guards_met(vs->program, std::span<const u32, UCODE::BOOL_COUNT>(file + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
-    if (!copy_vertices(*vs, out.vs_met, ram, ram_size, out, why, why_size)) return false;
+    if (!copy_vertices(*vs, out.vs_met, nullptr, 0, ram, ram_size, out, why, why_size)) return false;
     if (out.needs_settle) return true;
     if (overlaps_pending(begin, bytes)) {
         out.needs_settle = true;

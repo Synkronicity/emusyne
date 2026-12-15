@@ -654,7 +654,8 @@ bool xenos_renderer::setup(vk_context *context) {
         return false;
     }
     VkDescriptorSetLayoutBinding bindings[2]{};
-    bindings[0] = {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
+    // The vertex memory: a pixel shader's vertex fetches read it too.
+    bindings[0] = {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     bindings[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     li.bindingCount = 2;
@@ -3454,6 +3455,31 @@ void xenos_renderer::retire(in_flight &slot) {
                     std::memcpy(out + (at & ~size_t{3}), &word, 4);
                 }
             if (!encoded) jsm::g_ram_write_log.note(memory->ram + r.address, size_t{r.extent});
+        } else if (((r.info >> 7) & 0x3f) == 7) {
+            // An 8:8:8:8 target into 2:10:10:10, unsigned normalised: red, green and blue widened to 10
+            // bits and alpha narrowed to 2 (c times its largest value / 255, to nearest), red and blue
+            // swapped first where the resolve asks; one word a texel at its tiled place, swapped by the
+            // endian mode (xenos_resolve.comp's kind 12, format 7).
+            const u32 mode = r.info & 3;
+            const auto swap = [&](u32 v) {
+                switch (mode) {
+                    case 1: return ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
+                    case 2: return std::byteswap(v);
+                    case 3: return (v << 16) | (v >> 16);
+                    default: return v;
+                }
+            };
+            const auto bits = [](u32 c, u32 n) { return (c * ((1u << n) - 1) + 127) / 255; };
+            for (u32 y = 0; y < r.rect_h; ++y)
+                for (u32 x = 0; x < r.rect_w; ++x) {
+                    const size_t at = 4 * size_t{X::tiled_offset_2d(r.rect_x + x, r.rect_y + y, r.pitch, 2)};
+                    if (at + 4 > size_t{r.extent}) continue;
+                    u32 v = pixels[size_t{y} * r.rect_w + x];
+                    if (swap_red_blue) v = (v & 0xff00ff00u) | ((v & 0xffu) << 16) | ((v >> 16) & 0xffu);
+                    const u32 word = swap(bits(v & 0xff, 10) | bits((v >> 8) & 0xff, 10) << 10 | bits((v >> 16) & 0xff, 10) << 20 | bits(v >> 24, 2) << 30);
+                    std::memcpy(out + at, &word, 4);
+                }
+            if (!encoded) jsm::g_ram_write_log.note(memory->ram + r.address, size_t{r.extent});
         } else if (const u32 df = (r.info >> 7) & 0x3f; df == 3 || df == 4 || df == 5 || df == 10 || df == 15) {
             // An 8:8:8:8 target into a 16-bit packed format: each component rounded to its bits
             // (c times its largest value / 255, to nearest), red and blue swapped first where the
@@ -5297,8 +5323,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             push.kind = 14; // 32:32 float into 32:32, 32 or 16:16 float (the format in flags bits 8-13)
             push.flags |= ((info >> 7) & 0x3f) << 8;
         } else if ((sf == 0 || sf == 1) && (((info >> 7) & 0x3f) == 3 || ((info >> 7) & 0x3f) == 4 || ((info >> 7) & 0x3f) == 5 ||
-                                            ((info >> 7) & 0x3f) == 10 || ((info >> 7) & 0x3f) == 15)) {
-            push.kind = 12; // 8:8:8:8 into a 16-bit packed format (the format in flags bits 8-13)
+                                            ((info >> 7) & 0x3f) == 10 || ((info >> 7) & 0x3f) == 15 || ((info >> 7) & 0x3f) == 7)) {
+            push.kind = 12; // 8:8:8:8 into a 16-bit packed format or 2:10:10:10 (the format in flags bits 8-13)
             push.flags |= ((info >> 7) & 0x3f) << 8;
         } else if ((sf == 0 || sf == 1) && ((info >> 7) & 0x3f) == 2) {
             push.kind = 13; // 8:8:8:8 into 8 (its red byte)
