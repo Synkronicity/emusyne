@@ -180,8 +180,8 @@ static_assert(sizeof(resolve_push) == 48 && sizeof(untile_push) == 64);
 // Where a resolve's destination [base, base + need) goes among the renderer's copies (the copies
 // themselves, or draw()'s walk of them through a batch): carried on (chain), every copy it overlaps
 // is taken out (into `joined`, oldest write first) and the region is their union with it; else a
-// copy of its own from its base (one there before taken out too, its bytes not kept). The region's
-// [first, second).
+// copy of its own from its base (one there before taken out too: the region reaches to its end, its
+// bytes past the resolve's own extent carried over by encode_resolve). The region's [first, second).
 template <typename V>
 std::pair<u64, u64> place_resolve(std::map<u32, V> &copies, u32 base, u32 need, bool chain, std::vector<std::pair<u32, V>> &joined) {
     joined.clear();
@@ -192,7 +192,11 @@ std::pair<u64, u64> place_resolve(std::map<u32, V> &copies, u32 base, u32 need, 
         const u64 end = u64{it->first} + it->second.size;
         const bool overlaps = (it->first < hi && end > base) || (chain && (it->first == u64{base} + need || end == base));
         if ((chain && overlaps) || it->first == base) {
-            if (chain) lo = std::min<u64>(lo, it->first), hi = std::max<u64>(hi, u64{it->first} + it->second.size);
+            // (Not carried on, a copy from the same base larger than the resolve: the region to its end too. Its tail is
+            // carried over into the new copy, which had been only the resolve's size: the carry wrote past the buffer's
+            // end and Metal lost the device, now and then, from Far Cry 3's menus on: 1280x704 depth over a 1280x720
+            // picture, 160 KB beyond, 2026-12-14.)
+            lo = std::min<u64>(lo, it->first), hi = std::max<u64>(hi, u64{it->first} + it->second.size);
             joined.emplace_back(it->first, std::move(it->second));
             it = copies.erase(it);
         } else ++it;
@@ -399,8 +403,25 @@ VkSamplerAddressMode address_mode(u32 clamp) {
     }
 }
 
+// XBOX360_DEBUG_FULL_BARRIERS=1 (a debugging aid): every barrier the renderer records between its own commands made
+// all-commands and all-memory (a hazard a barrier's narrower scope leaves is gone), and one at each batch's start.
+bool full_barriers() {
+    static const bool on = [] {
+        const char *v = std::getenv("XBOX360_DEBUG_FULL_BARRIERS");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+void widen(VkPipelineStageFlags &src_stage, VkPipelineStageFlags &dst_stage, VkAccessFlags &src_access, VkAccessFlags &dst_access) {
+    if (!full_barriers()) return;
+    src_stage = dst_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    src_access |= VK_ACCESS_MEMORY_WRITE_BIT;
+    dst_access |= VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+}
+
 void image_barrier(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImageLayout to, VkAccessFlags src_access,
                    VkAccessFlags dst_access, VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage) {
+    widen(src_stage, dst_stage, src_access, dst_access);
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     b.oldLayout = from;
     b.newLayout = to;
@@ -447,6 +468,7 @@ struct xenos_2x_sample_positions {
 
 void depth_barrier(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImageLayout to, VkAccessFlags src_access,
                    VkAccessFlags dst_access, VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage) {
+    widen(src_stage, dst_stage, src_access, dst_access);
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     b.oldLayout = from;
     b.newLayout = to;
@@ -1687,6 +1709,13 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
                 // extent the destination's pixels. A depth source's bits into colour the same way.
                 reinterpreted.insert(from);
                 if (depth_bits || colour_bits) from_depth.insert(from);
+                // Between depth and colour each tile's halves are exchanged (xenos_edram_copy.frag): where the source's
+                // width ends inside this tile, the other half of it lies beyond the source's host image, whose EDRAM
+                // samples the image does not hold (read clamped to its edge).
+                if ((depth_bits || colour_bits) && ux + utw > u.width)
+                    report_unmodelled("xenos renderer", "EDRAM depth and colour bits carried over from a tile the source's width ends inside: the "
+                                                        "tile's other half (exchanged between depth and colour) lies beyond the source's image, its "
+                                                        "samples not held (read clamped to the image's edge; the value: the source's width)", u.width);
                 static const bool log = std::getenv("XBOX360_SYNC_LOG") != nullptr;
                 static std::set<std::pair<u64, u64>> logged;
                 if (log && logged.emplace(from, t.key).second)
@@ -3919,8 +3948,11 @@ bool xenos_renderer::flush_encodes(VkCommandBuffer cb, VkDescriptorPool pool, ba
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
-                         nullptr, 0, nullptr);
+    {
+        VkPipelineStageFlags a = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, b = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        widen(a, b, mb.srcAccessMask, mb.dstAccessMask);
+        vkCmdPipelineBarrier(cb, a, b, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, resolve_pipeline);
     bool ok = true, first = true;
     for (auto &e : m.pending) {
@@ -4182,6 +4214,10 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(slot.cb, &bi);
     VkCommandBuffer cb = slot.cb;
+    if (full_barriers()) {
+        VkMemoryBarrier all{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &all, 0, nullptr, 0, nullptr);
+    }
     recording_makeup.fill(0);
     // The batch's occlusion queries: a pool as large as it needs (the slot's batch before it retired).
     slot.zpd.clear();
@@ -4533,6 +4569,12 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 bound.images[used] = {sampler(f, !filterable(host)), d.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                 bound.binding[slot] = used++;
                 decodes[home->made_at == SIZE_MAX ? 0 : home->made_at + 1].push_back(d);
+                // XBOX360_DECODE_LOG=address (a debugging aid): each decode of the texture there from a GPU copy, as planned.
+                if (static const char *log_at = std::getenv("XBOX360_DECODE_LOG"); log_at && std::strtoul(log_at, nullptr, 16) == address)
+                    std::fprintf(stderr, "[xenos decode log] batch %llu: command %zu reads %08x (format %u %ux%u endian %u) from the copy at %08x+%x "
+                                         "written %llu, decoded before command %zu\n",
+                                 static_cast<unsigned long long>(batch_number), n, address, tf, width, height, (f[1] >> 6) & 3, home_base, home->size,
+                                 static_cast<unsigned long long>(home->written), home->made_at == SIZE_MAX ? size_t{0} : home->made_at + 1);
                 continue;
             }
             if (c.texture_links[slot] && used < TEXTURE_BINDINGS) {
@@ -5119,6 +5161,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
     };
     // A memory dependency over every buffer: the earlier stages' writes before the later's accesses.
     const auto memory_barrier = [&](VkPipelineStageFlags from, VkAccessFlags from_access, VkPipelineStageFlags to, VkAccessFlags to_access) {
+        widen(from, to, from_access, to_access);
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mb.srcAccessMask = from_access;
         mb.dstAccessMask = to_access;
@@ -5153,8 +5196,9 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         const u32 base = static_cast<u32>(lo), size = static_cast<u32>(hi - lo);
         // XBOX360_ENCODE_LOG=address (a debugging aid): each resolve into that destination, how its GPU copy is placed.
         if (static const char *log_at = std::getenv("XBOX360_ENCODE_LOG"); log_at && std::strtoul(log_at, nullptr, 16) == dest) {
-            std::fprintf(stderr, "[xenos encode log] resolve into %08x (%u bytes, captured %zu): chain %d keep %d; copy %08x+%x; joined:", dest, need,
-                         c.memory.empty() ? size_t{0} : c.memory[0].bytes.size(), int(c.chain), int(c.keep), base, size);
+            std::fprintf(stderr, "[xenos encode log] batch %llu: resolve into %08x (%u bytes, captured %zu, depth %d, info %08x): chain %d keep %d; copy %08x+%x written %llu; joined:",
+                         static_cast<unsigned long long>(batch_number), dest, need, c.memory.empty() ? size_t{0} : c.memory[0].bytes.size(), int(depth),
+                         c.reg(CTX::RB_COPY_DEST_INFO), int(c.chain), int(c.keep), base, size, static_cast<unsigned long long>(memory_writes + 1));
             for (const auto &[b, old] : joined)
                 std::fprintf(stderr, " %08x+%x (kept %d, put off %zu)", b, old.size, int(old.kept), old.pending.size());
             std::fprintf(stderr, "\n");
@@ -5181,24 +5225,48 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 std::memcpy(static_cast<u8 *>(m.bytes.mapped) + (dest - base), c.memory[0].bytes.data(), need);
                 vmaFlushAllocation(vk->allocator, m.bytes.allocation, 0, VK_WHOLE_SIZE);
             }
-            // Carried on: the joined copies' put-off encodes run first (their bytes are copied below); replaced: dropped.
-            for (auto &[b, old] : joined) {
-                if (!c.chain) drop_encodes(made, old);
-                else if (!flush_encodes(cb, slot.pool, made, old, false)) return false;
-            }
-            if (c.chain && !joined.empty())
+            // The joined copies' put-off encodes run first (their bytes are copied below). Carried on (chain): all their
+            // bytes over the captured ones. Not carried on: its own extent is the capture's (or, where none was captured,
+            // the rectangle's alone), but the union reaches past it where a joined copy was larger, and those bytes are the
+            // joined copies' still: carried over outside its extent, their encodes run, not dropped. (Far Cry 3: its
+            // two 1280x720 surfaces at 147c0000 and 14b58000 had been joined end to end into one copy; the depth resolved
+            // into the first, 704 rows, no longer reaches the second, so a resolve into the second went on unchained and
+            // dropped the copy, the depth's put-off encodes with it: the post passes read zeros for depth.)
+            for (auto &[b, old] : joined)
+                if (!flush_encodes(cb, slot.pool, made, old, false)) return false;
+            if (!joined.empty())
                 memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+            const u64 own_lo = dest, own_hi = u64{dest} + need;
             for (size_t k = 0; k < joined.size(); ++k) {
                 auto &[b, old] = joined[k];
+                // Later copies over earlier ones where they overlap: one copy a time, ordered.
+                if (k) memory_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
                 if (c.chain) {
-                    // Later copies over earlier ones where they overlap: one copy a time, ordered.
-                    if (k) memory_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
                     const VkBufferCopy region{0, b - base, old.size};
                     vkCmdCopyBuffer(cb, old.bytes.handle, m.bytes.handle, 1, &region);
-                    m.serial = std::max(m.serial, old.serial);
-                    m.kept |= old.kept;
+                } else {
+                    // Its parts before and after the resolve's own extent.
+                    VkBufferCopy parts[2];
+                    u32 count = 0;
+                    const u64 ob = b, oe = u64{b} + old.size;
+                    if (ob < own_lo) parts[count++] = {0, ob - base, std::min(oe, own_lo) - ob};
+                    if (oe > own_hi) {
+                        const u64 from = std::max(ob, own_hi);
+                        parts[count++] = {from - ob, from - base, oe - from};
+                    }
+                    // Each within the new copy (place_resolve's region holds every joined copy): checked, as a copy past a
+                    // buffer's end faults the GPU on Metal.
+                    for (u32 i = 0; i < count; ++i)
+                        if (parts[i].dstOffset + parts[i].size > size || parts[i].srcOffset + parts[i].size > old.size) {
+                            std::fprintf(stderr, "xenos renderer: a resolve's carried-over bytes (%08x+%x of a copy at %08x+%x) lie outside its new copy %08x+%x\n",
+                                         static_cast<u32>(base + parts[i].dstOffset), static_cast<u32>(parts[i].size), b, old.size, base, size);
+                            return false;
+                        }
+                    if (count) vkCmdCopyBuffer(cb, old.bytes.handle, m.bytes.handle, count, parts);
                 }
+                m.serial = std::max(m.serial, old.serial);
+                m.kept |= old.kept;
                 made.buffers.push_back(old.bytes);
             }
         }
@@ -5238,6 +5306,34 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             if (format == 30) push.flags |= 32u;                 // red alone, 16 bits a texel
             if (sf == 2) push.flags |= 8u; // its pixels 10:10:10:2 words, not halves
             if (r.float32) push.flags |= 64u; // its pixels four 32-bit floats
+        }
+        // XBOX360_DECODE_DUMP's address: a depth resolve into it, its read-out depth (as floats or words) dumped too
+        // (numbered from 901000000), with the destination copy's bytes there before the encode (902000000+).
+        if (static const char *dd = std::getenv("XBOX360_DECODE_DUMP"); dd && depth && std::strtoul(dd, nullptr, 16) == dest) {
+            static u32 depth_dumps = 0;
+            const std::string trigger = [&] {
+                const std::string a(dd);
+                const size_t one = a.find(','), two = one == std::string::npos ? one : a.find(',', one + 1);
+                return one == std::string::npos ? std::string() : a.substr(one + 1, two == std::string::npos ? std::string::npos : two - one - 1);
+            }();
+            bool armed = trigger.empty();
+            if (!armed) if (FILE *t = std::fopen(trigger.c_str(), "rb")) std::fclose(t), armed = true;
+            if (armed && depth_dumps < 6 && r.readback.handle && r.readback.size >= VkDeviceSize{4} * c.rect_w * c.rect_h) {
+                in_flight::target_dump t;
+                t.draw = 901000000 + depth_dumps;
+                if (make_buffer(VkDeviceSize{4} * c.rect_w * c.rect_h, VK_BUFFER_USAGE_TRANSFER_DST_BIT, t.colour)) {
+                    t.colour_width = c.rect_w, t.colour_height = c.rect_h, t.colour_f32 = false;
+                    memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+                    const VkBufferCopy all{0, 0, VkDeviceSize{4} * c.rect_w * c.rect_h};
+                    vkCmdCopyBuffer(cb, r.readback.handle, t.colour.handle, 1, &all);
+                    std::fprintf(stderr, "[xenos renderer] depth resolve dump %u: into %08x, rect %u,%u %ux%u, host float %d, batch %llu, command serial %llu\n",
+                                 t.draw, dest, c.rect_x, c.rect_y, c.rect_w, c.rect_h, int(depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT),
+                                 static_cast<unsigned long long>(batch_number), static_cast<unsigned long long>(c.serial));
+                    slot.dumps.push_back(std::move(t));
+                    ++depth_dumps;
+                }
+            }
         }
         gpu_memory &mem = memories[base];
         if (lazy_encodes && c.keep && !c.traced && !verify_encode) {
@@ -5403,6 +5499,57 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             ++recording_makeup[5];
         }
         memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        // XBOX360_DECODE_DUMP=address,trigger,count (a debugging aid): once the trigger file appears, the next `count`
+        // decodes from a GPU copy of the texture at that address (4-byte texels) written as the target dumps' colour
+        // files (XBOX360_TARGET_DUMP's folder), numbered from 900000000, each logged with its batch.
+        static struct decode_dump_config {
+            u32 address{}, count{};
+            std::string trigger;
+            bool armed{};
+        } decode_dump = [] {
+            decode_dump_config c;
+            if (const char *v = std::getenv("XBOX360_DECODE_DUMP")) {
+                const std::string a(v);
+                const size_t one = a.find(','), two = one == std::string::npos ? one : a.find(',', one + 1);
+                c.address = static_cast<u32>(std::strtoul(a.c_str(), nullptr, 16));
+                if (one != std::string::npos) c.trigger = a.substr(one + 1, two == std::string::npos ? std::string::npos : two - one - 1);
+                c.count = two == std::string::npos ? 20 : static_cast<u32>(std::strtoul(a.c_str() + two + 1, nullptr, 10));
+            }
+            return c;
+        }();
+        static u32 decode_dumps_made = 0;
+        if (decode_dump.address && decode_dumps_made < decode_dump.count) {
+            if (!decode_dump.armed && !decode_dump.trigger.empty())
+                if (FILE *t = std::fopen(decode_dump.trigger.c_str(), "rb")) std::fclose(t), decode_dump.armed = true;
+            for (auto &d : list) {
+                if (d.crop_from || !decode_dump.armed || decode_dumps_made >= decode_dump.count) continue;
+                if ((decode_dump.address != 1 && d.base + d.push.offset != decode_dump.address) || d.texels.size < VkDeviceSize{4} * d.push.width * d.rows)
+                    continue; // (address 1: every texture's)
+                in_flight::target_dump t;
+                t.draw = 900000000 + decode_dumps_made;
+                if (!make_buffer(VkDeviceSize{4} * d.push.width * d.rows, VK_BUFFER_USAGE_TRANSFER_DST_BIT, t.colour)) continue;
+                t.colour_width = d.push.width, t.colour_height = d.rows;
+                const VkBufferCopy region{0, 0, VkDeviceSize{4} * d.push.width * d.rows};
+                vkCmdCopyBuffer(cb, d.texels.handle, t.colour.handle, 1, &region);
+                std::fprintf(stderr, "[xenos renderer] decode dump %u: %08x %ux%u kind %u endian %u from the copy at %08x+%x (written %llu), batch %llu\n",
+                             t.draw, d.base + d.push.offset, d.push.width, d.rows, d.push.kind, d.push.endian, d.base, d.push.memory_bytes,
+                             static_cast<unsigned long long>(d.written), static_cast<unsigned long long>(batch_number));
+                ++decode_dumps_made;
+                slot.dumps.push_back(std::move(t));
+                // And the copy's raw bytes it decoded from (as the dump numbered +500000: 4 bytes a "pixel", as many rows).
+                if (const auto mem = memories.find(d.base); mem != memories.end() && !d.seed.handle) {
+                    in_flight::target_dump raw;
+                    raw.draw = 900500000 + decode_dumps_made - 1;
+                    const VkDeviceSize take = std::min<VkDeviceSize>(VkDeviceSize{4} * d.push.width * d.rows, mem->second.size - d.push.offset);
+                    if (take >= 4 * VkDeviceSize{d.push.width} && make_buffer(take, VK_BUFFER_USAGE_TRANSFER_DST_BIT, raw.colour)) {
+                        raw.colour_width = d.push.width, raw.colour_height = static_cast<u32>(take / (4 * VkDeviceSize{d.push.width}));
+                        const VkBufferCopy from_copy{d.push.offset, 0, VkDeviceSize{4} * raw.colour_width * raw.colour_height};
+                        vkCmdCopyBuffer(cb, mem->second.bytes.handle, raw.colour.handle, 1, &from_copy);
+                        slot.dumps.push_back(std::move(raw));
+                    }
+                }
+            }
+        }
         for (auto &d : list) {
             if (d.crop_from) continue;
             image_barrier(cb, d.img.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
@@ -6111,7 +6258,9 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             if (c.reg(CTX::RB_DEPTHCONTROL) & 3) edram_sync(cb, *zt, sx0, sy0, sx1, sy1, end_pass);
             sync_command = nullptr;
             if (c.dump) {
-                dump_targets(cb, slot, c.dump - 1, ts[0], zt, end_pass);
+                // XBOX360_TARGET_DUMP_MRT=k: its k-th colour target instead of the first (a G-buffer's others).
+                static const u32 dump_mrt = std::getenv("XBOX360_TARGET_DUMP_MRT") ? std::atoi(std::getenv("XBOX360_TARGET_DUMP_MRT")) & 3 : 0;
+                dump_targets(cb, slot, c.dump - 1, ts[dump_mrt], zt, end_pass);
                 dump_recorded = true;
                 if (std::getenv("XBOX360_SYNC_AFTER_DUMP"))
                     std::fprintf(stderr, "[edram sync] -- draw d%u recorded (depth base %u pitch %u msaa %u)\n", c.dump - 1, zt ? zt->base : 0,

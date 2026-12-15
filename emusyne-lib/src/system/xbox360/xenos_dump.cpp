@@ -174,19 +174,52 @@ void dump_writer::finish(const u8 *ram, u64 ram_size, bool ran, const char *why,
     pending.ran = ran;
     if (!ran && why) pending.why = why;
     const auto owned_joined = joined(std::vector<std::pair<u32, u32>>(owned));
-    for (const auto &[at, bytes] : joined(std::move(reads.ranges))) {
+    // The bytes as the capture read them: each range's first read wins (later reads, after a guest write, saw
+    // newer bytes; the first is what the packet's first use of them drew with). Laid over RAM's bytes now.
+    std::vector<std::pair<u32, u32>> noted = reads.ranges;
+    std::vector<std::pair<u32, u32>> spans = joined(std::move(reads.ranges));
+    std::vector<std::vector<u8>> as_read(spans.size());
+    for (size_t i = 0; i < spans.size(); ++i)
+        if (u64{spans[i].first} + spans[i].second <= ram_size) as_read[i].assign(ram + spans[i].first, ram + spans[i].first + spans[i].second);
+    if (reads.ram && reads.copies.size()) {
+        size_t off = reads.copies.size();
+        for (size_t k = noted.size(); k-- > 0;) {
+            const auto [a, n] = noted[k];
+            if (u64{a} + n > ram_size) continue;
+            off -= n;
+            const auto it = std::upper_bound(spans.begin(), spans.end(), std::pair<u32, u32>{a, ~0u}) - 1;
+            const size_t i = static_cast<size_t>(it - spans.begin());
+            std::memcpy(as_read[i].data() + (a - spans[i].first), reads.copies.data() + off, n);
+        }
+        for (size_t i = 0; i < spans.size(); ++i) {
+            ++reads_total;
+            if (!as_read[i].empty() && std::memcmp(as_read[i].data(), ram + spans[i].first, as_read[i].size()) != 0) {
+                ++reads_changed;
+                static u32 said = 0;
+                if (said < 40) {
+                    ++said;
+                    std::fprintf(stderr, "[xenos dump] frame %llu: %08x+%x changed between the capture's read and the packet's end: dumped as read\n",
+                                 static_cast<unsigned long long>(pending.frame), spans[i].first, spans[i].second);
+                }
+            }
+        }
+    }
+    reads.copies.clear();
+    for (size_t i = 0; i < spans.size(); ++i) {
+        const auto [at, bytes] = spans[i];
         if (u64{at} + bytes > ram_size) continue;
+        const auto src = [&](u64 a) { return as_read[i].data() + (a - at); }; // its bytes as read, by address
         // Its parts outside the pending resolves' destinations.
         u64 from = at;
         const u64 to = u64{at} + bytes;
         for (const auto &[ob, on] : owned_joined) {
             const u64 oe = u64{ob} + on;
             if (oe <= from || ob >= to) continue;
-            if (ob > from) pending.reads.push_back({static_cast<u32>(from), static_cast<u32>(ob - from), blob(ram + from, ob - from)});
+            if (ob > from) pending.reads.push_back({static_cast<u32>(from), static_cast<u32>(ob - from), blob(src(from), ob - from)});
             from = std::max(from, oe);
             if (from >= to) break;
         }
-        if (from < to) pending.reads.push_back({static_cast<u32>(from), static_cast<u32>(to - from), blob(ram + from, to - from)});
+        if (from < to) pending.reads.push_back({static_cast<u32>(from), static_cast<u32>(to - from), blob(src(from), to - from)});
     }
     std::vector<u8> payload;
     put64(payload, pending.frame);
@@ -200,6 +233,8 @@ void dump_writer::finish(const u8 *ram, u64 ram_size, bool ran, const char *why,
     put32(payload, pending.ran ? 1u : 0u);
     put32(payload, static_cast<u32>(pending.why.size()));
     payload.insert(payload.end(), pending.why.begin(), pending.why.end());
+    put64(payload, pending.retired);
+    put32(payload, pending.pending);
     record(DUMP_EVENT, payload);
     std::fflush(file);
     ++events;
@@ -263,6 +298,9 @@ bool dump_file::load(const std::string &path, std::string &error) {
             e.ran = get32() != 0;
             const u32 why_size = get32();
             e.why.assign(reinterpret_cast<const char *>(all.data() + at), why_size);
+            at += why_size;
+            if (at + 8 <= end) e.retired = get64();
+            if (at + 4 <= end) e.pending = get32();
             events.push_back(std::move(e));
         } else if (tag == DUMP_RAM && size >= 8) {
             ram_page_bytes = get32();

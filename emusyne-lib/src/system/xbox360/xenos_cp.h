@@ -242,6 +242,16 @@ private:
     std::vector<pending_surface> pending;
     // Resolves counted (render_command::serial).
     u64 resolve_serial{};
+public:
+    // The resolves pending (a replay compares its count with the live run's, dump_event::pending).
+    // The serial the last resolve or memory export was given (a replay holds those of a frame pending).
+    [[nodiscard]] u64 serial_now() const { return resolve_serial; }
+    [[nodiscard]] size_t pending_count(u64 retired) const {
+        size_t n = 0;
+        for (const auto &p : pending) n += !(p.serial && p.serial <= retired && !p.kept);
+        return n;
+    }
+private:
     // The renderer's count of retired resolves as last read (render_command::retired_seen), and the
     // regions of GPU-kept destinations counted (pending_surface::region).
     u64 retired_seen{};

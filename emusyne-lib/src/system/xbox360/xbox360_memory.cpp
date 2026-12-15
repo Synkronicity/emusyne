@@ -345,6 +345,15 @@ void core::mark_kept(u32 begin, u32 end, bool on) {
 
 void core::settle_kept_now(u32 physical, u32 bytes) {
     kept_traps.fetch_add(1, std::memory_order_relaxed);
+    // XBOX360_KEPT_LOG=from_frame (a debugging aid): each CPU or device access that reaches a resolve kept on the
+    // GPU, from that frame on: what reads the GPU's output, and from where (the first 4000).
+    static const u64 kept_log_from = test_env("XBOX360_KEPT_LOG") ? std::strtoull(test_env("XBOX360_KEPT_LOG"), nullptr, 0) : 0;
+    static std::atomic<u32> kept_logged{0};
+    if (kept_log_from && frames >= kept_log_from && kept_logged.fetch_add(1, std::memory_order_relaxed) < 4000) {
+        const PPC::core &c = cpu();
+        std::fprintf(stderr, "[kept access] frame %llu thread %u pc %08llx lr %08llx: %u bytes at %08x\n", static_cast<unsigned long long>(frames),
+                     static_cast<unsigned>(&c - threads.data()), static_cast<unsigned long long>(c.cia), static_cast<unsigned long long>(c.regs.lr), bytes, physical);
+    }
     const u32 begin = physical & ~0xfffu;
     const u32 end = static_cast<u32>(std::min<u64>((u64{physical} + bytes + 0xfff) & ~u64{0xfff}, RAM_SIZE));
     char why[240];

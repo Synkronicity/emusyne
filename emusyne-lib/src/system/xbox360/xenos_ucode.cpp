@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <algorithm>
 #include <cstdio>
 #include <map>
@@ -867,14 +868,18 @@ std::string listing(const program &p, u64 met, std::vector<u32> *constants) {
                     for (u32 i = 0; i < vsrc; ++i) v += ", " + source_text(a.src[i], 4, constants);
                 }
                 if (a.scalar_op != S_RETAIN_PREV || a.scalar_mask) {
+                    // Exporting, both halves go to the vector's destination (the scalar's own field unused).
                     sc = std::string(SCALAR_NAMES[a.scalar_op & 63]) + (a.scalar_clamp ? "_sat " : " ") +
-                         dest_text(a.scalar_dest, a.exporting, p.pixel) + "." + mask_text(a.scalar_mask);
+                         dest_text(a.exporting ? a.vector_dest : a.scalar_dest, a.exporting, p.pixel) + "." + mask_text(a.scalar_mask);
                     if (a.scalar_operands >= 1) sc += ", " + source_text(a.scalar_a, 1, constants);
                     if (a.scalar_operands >= 2) sc += ", " + source_text(a.scalar_b, 1, constants);
                 }
                 if (v.empty() && sc.empty()) v = "nop";
-                std::snprintf(line, sizeof line, "%3zu  %s%s%s%s%s%s\n", n, indent.c_str(), pre.c_str(), v.c_str(), (!v.empty() && !sc.empty()) ? "  +  " : "",
-                              sc.c_str(), a.export_zero ? "  (export: other lanes 0)" : "");
+                char fields[48] = "";
+                if (a.exporting && std::getenv("XBOX360_LISTING_EXPORT_FIELDS"))
+                    std::snprintf(fields, sizeof fields, "  {vector dest %u mask %x, scalar dest %u mask %x}", a.vector_dest, a.vector_mask, a.scalar_dest, a.scalar_mask);
+                std::snprintf(line, sizeof line, "%3zu  %s%s%s%s%s%s%s\n", n, indent.c_str(), pre.c_str(), v.c_str(), (!v.empty() && !sc.empty()) ? "  +  " : "",
+                              sc.c_str(), a.export_zero ? "  (export: other lanes 0)" : "", fields);
                 break;
             }
             case step::kind::export_end: std::snprintf(line, sizeof line, "%3zu  %s%smemory export\n", n, indent.c_str(), pre.c_str()); break;

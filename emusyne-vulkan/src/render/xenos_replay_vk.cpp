@@ -11,6 +11,8 @@
 #include <memory>
 #include <unordered_map>
 #include <csignal>
+#include <dlfcn.h>
+#include <string>
 #include <sys/mman.h>
 #include <unistd.h>
 #if defined(__APPLE__)
@@ -53,6 +55,7 @@ struct protected_ram {
     struct miss {
         u32 address{};
         long event{};
+        u64 pc{};
     };
     static constexpr size_t MISS_LIMIT = 4096;
     miss misses[MISS_LIMIT];
@@ -68,14 +71,16 @@ void protected_fault(int sig, siginfo_t *info, void *context) {
     if (p && addr >= p->base && addr < p->base + RAM_BYTES) {
         const size_t index = static_cast<size_t>(addr - p->base) / p->page;
         bool write = false;
+        u64 pc = 0;
 #if defined(__APPLE__) && defined(__aarch64__)
         const auto *uc = static_cast<const ucontext_t *>(context);
         write = (uc->uc_mcontext->__es.__esr >> 6) & 1; // a data abort's WnR
+        pc = uc->uc_mcontext->__ss.__pc;
 #endif
         mprotect(p->base + index * p->page, p->page, PROT_READ | PROT_WRITE);
         if (!write && !p->known[index]) {
             const size_t n = p->missed.fetch_add(1, std::memory_order_relaxed);
-            if (n < protected_ram::MISS_LIMIT) p->misses[n] = {static_cast<u32>(addr - p->base), p->event.load(std::memory_order_relaxed)};
+            if (n < protected_ram::MISS_LIMIT) p->misses[n] = {static_cast<u32>(addr - p->base), p->event.load(std::memory_order_relaxed), pc};
         }
         p->known[index] = 1;
         return;
@@ -83,6 +88,20 @@ void protected_fault(int sig, siginfo_t *info, void *context) {
     // Not the replay's RAM: as it would have been.
     struct sigaction &old = sig == SIGBUS ? p->old_bus : p->old_segv;
     sigaction(sig, &old, nullptr);
+}
+
+// The live run's retirements (dump_event::retired): the replay's command processor asks its renderer which
+// resolves have retired; answered with as many of the replay's own as the live run's renderer had retired as the
+// event began (from the replay's first resolve's serial), so the same ones are pending and textures over them are
+// read as live read them (from the GPU copy). Where the dump has none recorded, the renderer's own answer.
+struct live_retired {
+    u64 (*renderer)(void *context){};
+    u64 base{}, count{~0ull};
+};
+live_retired g_live_retired;
+u64 replay_retired(void *context) {
+    const u64 own = g_live_retired.renderer ? g_live_retired.renderer(context) : 0;
+    return g_live_retired.count == ~0ull ? own : g_live_retired.base + g_live_retired.count;
 }
 
 } // namespace
@@ -122,6 +141,27 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
     // None kept on the GPU, as none were while the dump was made (core::keep_paused).
     cp->keep_resolves = false;
     std::fprintf(stderr, "xenos-replay: resolves %s\n", o.sync ? "waited for (XBOX360_REPLAY_SYNC=1)" : "handed over as the machine's are (real time)");
+    // The live run's pending resolves (dump_event::retired), where the dump records them and resolves are handed
+    // over (XBOX360_REPLAY_LIVE_PENDING=0: the replay's renderer's own).
+    // XBOX360_REPLAY_HOLD_PENDING=k (a test of the GPU-copy path): the last k resolves (and memory exports) never
+    // retired as the command processor sees it, as a renderer k behind, so the textures read of them are decoded
+    // from the GPU copy; the renderer retires them as ever (RAM written). Its pictures against a plain replay's: where
+    // they differ, that path.
+    const u64 hold_pending = o.sync ? 0 : std::getenv("XBOX360_REPLAY_HOLD_PENDING") ? std::strtoull(std::getenv("XBOX360_REPLAY_HOLD_PENDING"), nullptr, 10) : 0;
+    if (hold_pending) std::fprintf(stderr, "xenos-replay: the last %llu resolves held pending (XBOX360_REPLAY_HOLD_PENDING)\n", static_cast<unsigned long long>(hold_pending));
+    const bool live_pending = !hold_pending && !o.sync && [&] {
+        const char *v = std::getenv("XBOX360_REPLAY_LIVE_PENDING");
+        return (!v || v[0] != '0') && std::any_of(dump.events.begin(), dump.events.end(), [](const X::dump_event &e) { return e.retired != ~0ull; });
+    }();
+    if (hold_pending) {
+        g_live_retired = {cp->renderer.retired_serial, 0, 0};
+        cp->renderer.retired_serial = &replay_retired;
+    }
+    if (live_pending) {
+        g_live_retired = {cp->renderer.retired_serial, 0, ~0ull}; // (a fresh command processor: its first resolve is serial 1)
+        cp->renderer.retired_serial = &replay_retired;
+        std::fprintf(stderr, "xenos-replay: resolves pending as the live run's were (its retirements recorded)\n");
+    }
     // EDRAM as the dump began (edram_seeds), where it was written.
     const std::string seeds_path = o.dump + ".seeds";
     if (o.seeds && std::filesystem::exists(seeds_path)) {
@@ -210,9 +250,27 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
     std::vector<std::pair<u32, u32>> resolved;
     char why[1024];
     int status = 0;
-    for (size_t n = 0; n < dump.events.size(); ++n) {
+    // XBOX360_REPLAY_EVENTS=n: the first n events only (a quick look at a long dump's start).
+    static const size_t event_limit = std::getenv("XBOX360_REPLAY_EVENTS") ? std::strtoull(std::getenv("XBOX360_REPLAY_EVENTS"), nullptr, 10) : 0;
+    for (size_t n = 0; n < dump.events.size() && (!event_limit || n < event_limit); ++n) {
         if (o.cancel && o.cancel->load(std::memory_order_relaxed)) break;
         if (guard) guard->event.store(static_cast<long>(n), std::memory_order_relaxed);
+        if (hold_pending) g_live_retired.count = cp->serial_now() > hold_pending ? cp->serial_now() - hold_pending : 0;
+        if (live_pending) {
+            g_live_retired.count = dump.events[n].retired;
+            // Its pending resolves as live's were (the first 30 events where they differ said).
+            static u32 told = 0;
+            const X::dump_event &le = dump.events[n];
+            if (le.pending != ~0u && told < 30) {
+                const size_t mine = cp->pending_count(replay_retired(cp->renderer.context));
+                if (mine != le.pending) {
+                    ++told;
+                    std::fprintf(stderr, "xenos-replay: event %zu (frame %llu): %zu resolves pending, the live run %u\n", n,
+                                 static_cast<unsigned long long>(le.frame), mine, le.pending);
+                }
+            }
+        }
+        cp->frame.store(dump.events[n].frame, std::memory_order_relaxed); // the census's frame ranges, as live's
         const X::dump_event &e = dump.events[n];
         ++summary.events;
         if (e.frame != frame) {
@@ -231,6 +289,7 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
             if (o.showing(n)) {
                 // How the dumped run's bytes differ from what this replay's own work left there.
                 size_t differ = 0, first = ~size_t{0};
+                give(r.address, r.bytes); // the replay's own read (XBOX360_REPLAY_SHOW), not the GPU's
                 for (size_t i = 0; i < r.bytes; ++i)
                     if (ram[r.address + i] != found->second[i]) {
                         ++differ;
@@ -243,6 +302,7 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
                 return u64{r.address} < u64{d.first} + d.second && u64{d.first} < u64{r.address} + r.bytes;
             });
             if (own) {
+                give(r.address, r.bytes); // the comparison below is the replay's own read, not the GPU's
                 ++summary.own_reads;
                 summary.own_bytes += r.bytes;
                 for (size_t i = 0; i < r.bytes; ++i) summary.own_differ += ram[r.address + i] != found->second[i];
@@ -363,6 +423,8 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
             // XBOX360_REPLAY_RESOLVES does here (that replay waits at every resolve, as a synchronous one).
             const auto [at, bytes] = cp->last_resolve;
             resolved.emplace_back(at, bytes);
+            // Its destination is the replay's own from here (the dump leaves out what its resolves own): given.
+            give(at, bytes);
             bool settled = o.sync;
             if (!settled && o.resolve_bytes) {
                 char settle_why[512] = {};
@@ -412,12 +474,18 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
         const size_t n = std::min(guard->missed.load(), protected_ram::MISS_LIMIT);
         summary.missed_reads = guard->missed.load();
         if (n) {
-            // By page: the first event that read it, how many reads.
+            // By page: the first event that read it, how many reads. By reader: the function that read (its symbol).
             std::map<u32, std::pair<long, u32>> pages;
+            std::map<std::string, u32> readers;
             for (size_t i = 0; i < n; ++i) {
                 auto &[first, count] = pages.try_emplace(guard->misses[i].address & ~u32(guard->page - 1), guard->misses[i].event, 0).first->second;
                 ++count;
+                Dl_info info{};
+                const char *name = dladdr(reinterpret_cast<const void *>(guard->misses[i].pc), &info) && info.dli_sname ? info.dli_sname : "?";
+                ++readers[name];
             }
+            for (const auto &[name, count] : readers)
+                std::fprintf(stderr, "xenos-replay:   read by %s: %u\n", name.c_str(), count);
             std::fprintf(stderr, "xenos-replay: %zu reads of RAM the dump did not give (the capture missed them), %zu pages:\n", guard->missed.load(), pages.size());
             size_t shown = 0;
             for (const auto &[page, v] : pages) {

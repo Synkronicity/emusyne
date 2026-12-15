@@ -1412,7 +1412,9 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
     }
     if (dumper && dumper->over(now)) {
         // Its frames dumped: closed (a frontend's capture told it is done).
-        std::fprintf(stderr, "[xenos dump] %s: %llu events\n", dumper->path.c_str(), static_cast<unsigned long long>(dumper->events));
+        std::fprintf(stderr, "[xenos dump] %s: %llu events; %llu of %llu reads changed between the capture's read and the packet's end (dumped as read)\n",
+                     dumper->path.c_str(), static_cast<unsigned long long>(dumper->events), static_cast<unsigned long long>(dumper->reads_changed),
+                     static_cast<unsigned long long>(dumper->reads_total));
         if (dumper->frontend) finished(false, dumper->path.c_str());
         dumper.reset();
     }
@@ -1428,6 +1430,7 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
         // resolves in RAM, then the renderer's targets written beside the dump.
         dumper->seeded = true;
         dump_written.clear();
+        dumper->base_serial = resolve_serial;
         if (renderer.snapshot) {
             if (!finish_commands(why, why_size)) return false;
             // XBOX360_DUMP_RAM=1: RAM as it begins too (DUMP_RAM), everything before it drawn and resolved into it (a few
@@ -1447,6 +1450,7 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
     }
     // Dumped (xenos_dump.h): its inputs, then what it read once it has run.
     const auto words = [&](u32 n) { return loaded[n] ? std::span<const u32>(loaded[n]->words) : std::span<const u32>(); };
+    dumper->set_ram(port.ram, port.ram_size);
     dumper->begin(now, file.data(), words(0), words(1), initiator, dma_base, dma_size, front_address.load(std::memory_order_relaxed));
     // The destinations still pending as it begins (their bytes not RAM's yet): not dumped as RAM holds them.
     // XBOX360_DUMP_OWNED=0: dumped (as before 2026-12-14).
@@ -1456,7 +1460,21 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
     }();
     std::vector<std::pair<u32, u32>> owned;
     auto &log = jsm::g_ram_write_log;
+    if (renderer.retired_serial) {
+        const u64 retired = renderer.retired_serial(renderer.context);
+        // (Those it finds retired, dropped first as draw_packet would: the count the packet's capture sees.)
+        u32 live = 0;
+        for (const auto &p : pending) live += !(p.serial && p.serial <= retired && !p.kept);
+        dumper->note_retired(retired > dumper->base_serial ? retired - dumper->base_serial : 0, live);
+    }
     if (leave_owned) {
+        // Those the renderer has put in RAM since are pending no more (as draw_packet finds next, here first): their
+        // bytes are RAM's, dumped. Without this a dump's first packet left out all that finish_commands had just settled.
+        if (!pending.empty() && renderer.retired_serial) {
+            const u64 retired = renderer.retired_serial(renderer.context);
+            std::erase_if(pending, [&](const pending_surface &p) { return p.serial && p.serial <= retired && !p.kept; });
+            retired_seen = std::max(retired_seen, retired);
+        }
         for (const auto &p : pending)
             if (p.end > p.begin) owned.emplace_back(p.begin, static_cast<u32>(std::min<u64>(p.end - p.begin, 0xffffffffu)));
         // And those the dump's resolves wrote that the CPU has not written since (the RAM write log's word): the

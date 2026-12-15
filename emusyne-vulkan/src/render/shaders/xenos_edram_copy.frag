@@ -127,7 +127,16 @@ void main() {
     // (The regions are whole tiles, the source's tile width 80 samples: its place in the tile is here.x mod 80.)
     here.x += (here.x % 80) < 40 ? 40 : -40;
 #endif
-    const ivec2 pixel = here / source_scale;
+    // Within the source's image: a source whose width ends inside a tile has the other half of its last tile
+    // beyond its host image (EDRAM holds those samples; the image does not: edram_sync reports it), and an
+    // unchecked read past an image's end faults the GPU on Metal (the device lost, the game left waiting on its
+    // GPU till Direct3D's watchdog: Far Cry 3 in its menus, 2026-12-14).
+#if SOURCE_MS
+    const ivec2 size = textureSize(source);
+#else
+    const ivec2 size = textureSize(source, 0);
+#endif
+    const ivec2 pixel = clamp(here / source_scale, ivec2(0), size - 1);
     const int sample_index = index_of(here - pixel * source_scale, source_scale);
 #if SOURCE_MS
 #define FETCH(t) texelFetch(t, pixel, sample_index)

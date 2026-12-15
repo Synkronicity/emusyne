@@ -14,7 +14,8 @@
 //   2 an event: the frame (u64); the initiator, VGT_DMA_BASE, VGT_DMA_SIZE and the front buffer's
 //     base (u32 each); the vertex and pixel shaders' blobs (u64 each, 0 none); the registers it
 //     changed (a count, then index and value); the ranges read (a count, then address, size and
-//     blob); whether it ran (u32 1) or stopped the machine (0), and why (a count, then its bytes);
+//     blob); whether it ran (u32 1) or stopped the machine (0), and why (a count, then its bytes); then (from
+//     2026-12-14; older readers skip it) the live renderer's retired resolves of the dump's own as it began (u64);
 //   3 RAM as the dump began (before its first event): the page size (u32), a count, then each page that is not
 //     all zeros, its address (u32) and blob (u64). A replay starts from it, as from the EDRAM seeds: the GPU's
 //     reads the capture did not note (and those of memory the dump's resolves own) find the guest's bytes, not
@@ -35,12 +36,20 @@ namespace XBOX360::XENOS {
 
 // The RAM ranges the capture and the memory export read, where a dump is being written: noted on
 // the command processor's thread as they read them.
+// Each range's bytes as they were read (copies, in the order read): the dump records what the command processor
+// used, not what RAM holds by the packet's end (the guest's threads run meanwhile).
 struct read_log {
     std::vector<std::pair<u32, u32>> ranges;
+    const u8 *ram{};
+    u64 ram_size{};
+    std::vector<u8> copies;
 };
 extern thread_local read_log *g_reads;
 inline void note_read(u32 address, u64 bytes) {
-    if (g_reads && bytes) g_reads->ranges.emplace_back(address, static_cast<u32>(bytes));
+    if (!g_reads || !bytes) return;
+    g_reads->ranges.emplace_back(address, static_cast<u32>(bytes));
+    if (g_reads->ram && u64{address} + bytes <= g_reads->ram_size)
+        g_reads->copies.insert(g_reads->copies.end(), g_reads->ram + address, g_reads->ram + address + bytes);
 }
 
 constexpr u32 DUMP_VERSION = 1, DUMP_BLOB = 1, DUMP_EVENT = 2, DUMP_RAM = 3, DUMP_RAM_PAGE = 65536;
@@ -57,6 +66,13 @@ struct dump_event {
     std::vector<read> reads;
     bool ran{true};
     std::string why;
+    // How many of the dump's own resolves the live run's renderer had retired as it began (~0: not recorded, dumps
+    // before 2026-12-14): a replay's command processor finds the same ones pending, and its texture reads take the
+    // same paths (a texture over a pending resolve decoded from the GPU copy, else read from RAM).
+    u64 retired{~0ull};
+    // The live command processor's pending resolves as it began (~0u: not recorded): a replay reports where its own
+    // differ (the first such events), the paths its textures take then differing from live's.
+    u32 pending{~0u};
 };
 
 struct dump_writer {
@@ -85,6 +101,14 @@ struct dump_writer {
     // A draw packet's inputs before it runs; its reads are noted while it runs (g_reads).
     void begin(u64 frame, const u32 *registers, std::span<const u32> vs_words, std::span<const u32> ps_words, u32 initiator,
                u32 dma_base, u32 dma_size, u32 front);
+    // The live run's resolves retired as the packet begins, counted from the dump's first (see dump_event::retired).
+    void note_retired(u64 count, u32 pending_count) { pending.retired = count, pending.pending = pending_count; }
+    // RAM, for the read copies (set before begin).
+    void set_ram(const u8 *ram, u64 ram_size) { reads.ram = ram, reads.ram_size = ram_size; }
+    // Reads whose bytes the guest changed between the capture's read and the packet's end (dumped as read).
+    u64 reads_changed{}, reads_total{};
+    // The command processor's resolve serial as the dump began (its resolves after it are the dump's own).
+    u64 base_serial{};
     // RAM as the dump begins (DUMP_RAM): once, before the first event.
     void seed_ram(const u8 *ram, u64 ram_size);
     // After it: the ranges' bytes as RAM holds them now, and the record written. Not those in `owned`: the
