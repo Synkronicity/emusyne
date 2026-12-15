@@ -2885,12 +2885,13 @@ static void jsst_append_machine_construction_meta(
     snprintf(hash, sizeof(hash), "%016llx",
              static_cast<unsigned long long>(request.hash));
     meta += "machine_construction_hash=" + std::string(hash) + "\n";
+    const std::vector<resolved_configuration_entry> entries = configuration_entries_to_save(*request.mode, request.configuration);
     meta += "machine_config_count="
-            + std::to_string(request.configuration.entries.size())
+            + std::to_string(entries.size())
             + "\n";
 
-    for (size_t i = 0; i < request.configuration.entries.size(); i++) {
-        const resolved_configuration_entry &entry = request.configuration.entries[i];
+    for (size_t i = 0; i < entries.size(); i++) {
+        const resolved_configuration_entry &entry = entries[i];
         std::string prefix =
                 "machine_config_" + std::to_string(i);
         meta += prefix + "_field=" + entry.field_id + "\n";
@@ -2969,6 +2970,22 @@ static bool jsst_machine_construction_from_meta(
         return true;
 
     if (config_count < mode->configuration.size()) return true;
+    // A file an older build wrote with every field, the added ones at their historical choice among them, under the
+    // hash that leaves those out: read without them.
+    {
+        std::vector<configuration_assignment> older;
+        for (size_t i = 0; i < saved.size(); ++i)
+            if (!at_historical_choice(*mode, {saved[i].field_id, assignments[i].value})) older.push_back(assignments[i]);
+        machine_construction_request repaired;
+        configuration_error repair_error;
+        if (older.size() < assignments.size() &&
+            make_machine_construction_request(catalog, {family_id}, mode->id, older, repaired, repair_error) &&
+            config_hash == repaired.configuration.hash &&
+            saved_construction_hash_matches(repaired, mode_id, construction_hash)) {
+            request = std::move(repaired);
+            return true;
+        }
+    }
     std::fprintf(stderr, "machine bundle: configuration hash mismatch (stored %016llx, resolved %016llx)\n",
                  static_cast<unsigned long long>(config_hash),
                  static_cast<unsigned long long>(request.configuration.hash));

@@ -291,6 +291,23 @@ static u64 configuration_hash(const resolved_machine_configuration &configuratio
     return hash;
 }
 
+bool at_historical_choice(const core_mode_description &mode, const resolved_configuration_entry &entry)
+{
+    const config_field_description *field = find_config_field(mode, {entry.field_id});
+    return field && !field->historical_choice_id.value.empty() &&
+           entry.value == make_choice_value(field->historical_choice_id.value);
+}
+
+std::vector<resolved_configuration_entry> configuration_entries_to_save(const core_mode_description &mode,
+                                                                        const resolved_machine_configuration &configuration)
+{
+    if (configuration_hash(configuration) == configuration.hash) return configuration.entries;
+    std::vector<resolved_configuration_entry> kept;
+    for (const resolved_configuration_entry &entry : configuration.entries)
+        if (!at_historical_choice(mode, entry)) kept.push_back(entry);
+    return kept;
+}
+
 bool resolve_machine_configuration(const core_mode_description &mode,
                                    std::span<const configuration_assignment> assignments,
                                    resolved_machine_configuration &configuration,

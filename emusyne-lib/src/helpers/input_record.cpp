@@ -883,8 +883,9 @@ void input_record_set_machine_construction(input_record_header &header,
     header.config_schema_version = request.configuration.schema_version;
     header.config_hash = request.configuration.hash;
     header.construction_hash = request.hash;
-    header.machine_configuration =
-            configuration_assignments_from_resolved(request.configuration);
+    resolved_machine_configuration saved = request.configuration;
+    if (request.mode) saved.entries = configuration_entries_to_save(*request.mode, request.configuration);
+    header.machine_configuration = configuration_assignments_from_resolved(saved);
 }
 
 bool input_record_has_machine_construction(const input_record_header &header)
