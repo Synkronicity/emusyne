@@ -258,6 +258,15 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
         if (hold_pending) g_live_retired.count = cp->serial_now() > hold_pending ? cp->serial_now() - hold_pending : 0;
         if (live_pending) {
             g_live_retired.count = dump.events[n].retired;
+            // The resolves live had retired, retired here too before the event: their bytes in RAM, as live's were. The
+            // command processor reads RAM for a texture over a retired resolve; told live's count while the replay's
+            // renderer was behind it, it read RAM those resolves had not yet written (Far Cry 3's cage: the day's ground,
+            // decoded long before, ghosted over the night; 2026-12-14). Those live still had pending stay so.
+            if (g_live_retired.count != ~0ull && g_live_retired.renderer &&
+                g_live_retired.renderer(cp->renderer.context) < g_live_retired.base + g_live_retired.count) {
+                char settle_why[512] = {};
+                if (!cp->finish_commands(settle_why, sizeof settle_why)) std::fprintf(stderr, "xenos-replay: %s\n", settle_why);
+            }
             // Its pending resolves as live's were (the first 30 events where they differ said).
             static u32 told = 0;
             const X::dump_event &le = dump.events[n];
