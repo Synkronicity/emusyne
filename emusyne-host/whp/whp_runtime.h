@@ -56,7 +56,6 @@ int enter(int (*fn)(void *), void *arg);
 // A guest left mid-run (enter failed inside its run): why; null while none was. el1::abandoned_reason.
 const char *abandoned_reason();
 void note_progress();
-uint64_t entry_count();
 bool shutdown();
 uint64_t generation();
 bool initialized();
