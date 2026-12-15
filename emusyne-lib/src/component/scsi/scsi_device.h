@@ -40,6 +40,8 @@ struct device {
         start_at = nullptr; take_at = nullptr;
         audio_tracks.clear();
         dvd_video = false;
+        dvd_video_scrambled = false;
+        dvd_video_regions = 0;
         file_offset = 0;
         size_bytes = 0;
         media_changed = true;
@@ -76,7 +78,12 @@ struct device {
     // An Xbox drive's disc without an Xbox game partition (a DVD-Video disc, decrypted): READ DVD STRUCTURE and
     // REPORT KEY answer for it.
     bool dvd_video{};
+    // A DVD-Video disc whose VOB sectors are CSS-scrambled (their PES scrambling control is set), read once as the
+    // disc goes in; and the regions its VIDEO_TS.IFO excludes (its region mask, a bit set per excluded region).
+    bool dvd_video_scrambled{};
+    u8 dvd_video_regions{};
     void classify_xbox_disc();
+    void classify_dvd_video();
 
     // A unit attention is how a driver learns its cached capacity and directory are stale.
     bool media_changed{};

@@ -1,6 +1,8 @@
 #include <vector>
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <string>
 
 #include "helpers/report_unmodelled.h"
 #include "scsi_device.h"
@@ -116,6 +118,108 @@ void device::classify_xbox_disc() {
     std::vector<u8> sector;
     static constexpr char xdvdfs[] = "MICROSOFT*XBOX*MEDIA";
     dvd_video = read_blocks(32, 1, sector) && std::memcmp(sector.data(), xdvdfs, sizeof xdvdfs - 1) != 0;
+    if (dvd_video) classify_dvd_video();
+}
+
+namespace {
+
+u32 le32(const u8 *p) { return p[0] | p[1] << 8 | p[2] << 16 | static_cast<u32>(p[3]) << 24; }
+
+struct iso_entry {
+    std::string name;
+    u32 lba{}, size{};
+    bool directory{};
+};
+
+// An ISO 9660 directory's records (ECMA-119 9.1): a record's length, its extent at 2 and data length at 10 (both
+// little-endian halves of both-byte-order fields), its flags at 25 (bit 1: a directory), its name's length at 32 and
+// the name at 33. A record never crosses a sector: a zero length ends the sector's records.
+std::vector<iso_entry> iso_directory(const std::vector<u8> &data) {
+    std::vector<iso_entry> entries;
+    for (size_t sector = 0; sector + 2048 <= data.size(); sector += 2048) {
+        for (size_t at = sector; at < sector + 2048;) {
+            const u8 length = data[at];
+            if (length < 34 || at + length > sector + 2048) break;
+            const u8 name_length = data[at + 32];
+            if (33u + name_length <= length) {
+                iso_entry e;
+                e.lba = le32(&data[at + 2]);
+                e.size = le32(&data[at + 10]);
+                e.directory = (data[at + 25] & 2) != 0;
+                e.name.assign(reinterpret_cast<const char *>(&data[at + 33]), name_length);
+                if (const size_t version = e.name.find(';'); version != std::string::npos) e.name.resize(version);
+                entries.push_back(std::move(e));
+            }
+            at += length;
+        }
+    }
+    return entries;
+}
+
+bool ends_with(const std::string &text, const char *suffix) {
+    const size_t n = std::strlen(suffix);
+    return text.size() >= n && text.compare(text.size() - n, n, suffix) == 0;
+}
+
+// A DVD-Video sector is an MPEG-2 program stream pack: 00 00 01 BA, the MPEG-2 marker '01' in its byte 4's top bits,
+// and pack stuffing by byte 13's low 3 bits. The PES packet after it carries the CSS scrambling control in its byte 6
+// (bits 5-4, nonzero when scrambled) for video (E0-EF), audio (C0-DF) and private stream 1 (BD); navigation packs
+// (private stream 2, BF) are never scrambled. 1: a scrambled pack, 0: an unscrambled one, -1: no such pack.
+int pack_scrambled(const u8 *s) {
+    if (s[0] || s[1] || s[2] != 1 || s[3] != 0xBA || (s[4] & 0xC0) != 0x40) return -1;
+    const size_t pes = 14 + (s[13] & 7);
+    if (pes + 7 > 2048 || s[pes] || s[pes + 1] || s[pes + 2] != 1) return -1;
+    const u8 stream = s[pes + 3];
+    if (stream != 0xBD && (stream < 0xC0 || stream > 0xEF)) return -1;
+    return (s[pes + 6] & 0x30) != 0 ? 1 : 0;
+}
+
+} // namespace
+
+void device::classify_dvd_video() {
+    dvd_video_scrambled = false;
+    dvd_video_regions = 0;
+    const u64 sectors = size_bytes / 2048;
+    std::vector<u8> data;
+    // The VOB files of the ISO 9660 side's VIDEO_TS directory (a DVD-Video disc is a UDF bridge disc), or, without
+    // one, sectors across the whole disc: only VOB sectors are packs.
+    std::vector<std::pair<u64, u64>> ranges; // first sector, sectors
+    const char *where = "the whole disc";
+    if (read_blocks(16, 1, data) && data[0] == 1 && !std::memcmp(&data[1], "CD001", 5)) {
+        const u32 root_lba = le32(&data[156 + 2]), root_size = le32(&data[156 + 10]);
+        std::vector<u8> root;
+        if (root_size && root_size <= 64 * 2048 && read_blocks(root_lba, (root_size + 2047) / 2048, root)) {
+            for (const iso_entry &dir : iso_directory(root)) {
+                if (!dir.directory || dir.name != "VIDEO_TS" || !dir.size || dir.size > 64 * 2048) continue;
+                std::vector<u8> listing;
+                if (!read_blocks(dir.lba, (dir.size + 2047) / 2048, listing)) break;
+                for (const iso_entry &file : iso_directory(listing)) {
+                    if (file.directory || !file.size) continue;
+                    if (ends_with(file.name, ".VOB")) ranges.push_back({file.lba, (file.size + 2047) / 2048});
+                    // VMGI_MAT (DVD-Video, VIDEO_TS.IFO): the region mask at byte 23h, a bit set per excluded region.
+                    if (file.name == "VIDEO_TS.IFO" && read_blocks(file.lba, 1, data)) dvd_video_regions = data[0x23];
+                }
+                where = "VIDEO_TS's VOB files";
+                break;
+            }
+        }
+    }
+    if (ranges.empty() && sectors > 1024) ranges.push_back({1024, sectors - 1024});
+    u32 packs = 0, scrambled = 0;
+    for (const auto &[first, count] : ranges) {
+        const u64 samples = std::min<u64>(count, 32);
+        for (u64 i = 0; i < samples; ++i) {
+            const u64 lba = first + count * i / samples;
+            if (lba >= sectors || !read_blocks(lba, 1, data)) continue;
+            const int kind = pack_scrambled(data.data());
+            if (kind < 0) continue;
+            ++packs;
+            scrambled += kind;
+        }
+    }
+    dvd_video_scrambled = scrambled != 0;
+    std::fprintf(stderr, "[dvd] DVD-Video disc: %s (%u of %u packs sampled from %s scrambled), region mask %02x\n",
+                 dvd_video_scrambled ? "CSS-scrambled" : "not scrambled", scrambled, packs, where, dvd_video_regions);
 }
 
 void device::attach_mapped(const u8 *bytes, u64 size, bool cdrom) {
@@ -606,7 +710,8 @@ u8 device::command(const u8 *cdb, u32 cdb_len, std::vector<u8> &data_in, const s
             }
             // MMC (Mt. Fuji) format 00h, physical format information, and 01h, copyright information; from the
             // specification, not read from the Xbox's drive. A single-layer DVD-ROM whose data area starts at
-            // physical sector 30000h, and a disc without copy protection, playable in every region.
+            // physical sector 30000h; its copy protection CSS when its VOB sectors are scrambled, none when not, and
+            // its regions as its VIDEO_TS.IFO gives them.
             const u8 format = cdb[7];
             const u32 want = (static_cast<u32>(cdb[8]) << 8) | cdb[9];
             if (format == 0x00) {
@@ -626,8 +731,8 @@ u8 device::command(const u8 *cdb, u32 cdb_len, std::vector<u8> &data_in, const s
             } else if (format == 0x01) {
                 data_in.assign(8, 0);
                 data_in[1] = 0x06;                      // 6 bytes follow the length
-                data_in[4] = 0x00;                      // copy protection system: none
-                data_in[5] = 0x00;                      // region management: no region excluded
+                data_in[4] = dvd_video_scrambled ? 0x01 : 0x00; // copy protection system: CSS/CPPM, or none
+                data_in[5] = dvd_video_regions;         // region management: a bit set per excluded region
             } else {
                 set_sense(SENSE_ILLEGAL_REQUEST, 0x24, 0x00); // invalid field in CDB
                 return STATUS_CHECK_CONDITION;
@@ -644,9 +749,16 @@ u8 device::command(const u8 *cdb, u32 cdb_len, std::vector<u8> &data_in, const s
             }
             // MMC (Mt. Fuji) key format 08h, the RPC state; from the specification, not read from the Xbox's drive: a
             // drive with no region set and its changes left, that does not enforce region playback control.
+            // Format 3Fh invalidates an authentication grant ID: there is none to keep, so it always succeeds. The CSS
+            // key exchange's formats (AGID, challenge, KEY1, title key, ASF) fail on a scrambled disc with
+            // COPY PROTECTION KEY EXCHANGE FAILURE - AUTHENTICATION FAILURE (6F/00), as a drive whose authentication
+            // cannot complete reports, and with INVALID FIELD IN CDB on a disc without CSS.
             const u32 want = (static_cast<u32>(cdb[8]) << 8) | cdb[9];
-            if ((cdb[10] & 0x3F) != 0x08) {
-                set_sense(SENSE_ILLEGAL_REQUEST, 0x24, 0x00); // invalid field in CDB: no CSS key exchange
+            const u8 key_format = cdb[10] & 0x3F;
+            if (key_format == 0x3F) return STATUS_GOOD;
+            if (key_format != 0x08) {
+                if (dvd_video_scrambled) set_sense(SENSE_ILLEGAL_REQUEST, 0x6F, 0x00);
+                else set_sense(SENSE_ILLEGAL_REQUEST, 0x24, 0x00);
                 return STATUS_CHECK_CONDITION;
             }
             data_in.assign(8, 0);
@@ -656,6 +768,19 @@ u8 device::command(const u8 *cdb, u32 cdb_len, std::vector<u8> &data_in, const s
             data_in[6] = 0x00;                          // RPC scheme: the drive does not enforce region playback
             if (want && data_in.size() > want) data_in.resize(want);
             return STATUS_GOOD;
+        }
+
+        case 0xA3: { // SEND KEY
+            if (!dvd_video || cdb_len < 12) {
+                report_unmodelled("SCSI device", "a command no drive model here answers: ILLEGAL REQUEST, invalid operation code (by opcode)", cdb[0]);
+                set_sense(SENSE_ILLEGAL_REQUEST, 0x20, 0x00); // invalid command operation code
+                return STATUS_CHECK_CONDITION;
+            }
+            // MMC (Mt. Fuji): the host's challenge and KEY2 of the CSS key exchange, and a region setting; as REPORT KEY's
+            // exchange, they fail with 6F/00 on a scrambled disc and INVALID FIELD IN CDB on a disc without CSS.
+            if (dvd_video_scrambled) set_sense(SENSE_ILLEGAL_REQUEST, 0x6F, 0x00);
+            else set_sense(SENSE_ILLEGAL_REQUEST, 0x24, 0x00);
+            return STATUS_CHECK_CONDITION;
         }
 
         case 0x1B: // START/STOP UNIT
