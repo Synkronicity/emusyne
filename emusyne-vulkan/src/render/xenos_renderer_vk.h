@@ -295,10 +295,18 @@ private:
     // each of their values exactly, where the device blends and multisamples those (setup); else as
     // half floats (reported), whose steps near 32 are 1/32.
     static inline bool fixed_as_float32 = false;
+    // 8:8:8:8 gamma targets (format 1) as 16-bit normalised linear values where the device blends and
+    // multisamples those (setup; XBOX360_GAMMA_AS_BYTES=1 keeps EDRAM's bytes): the chip blends such a
+    // target in linear space (Xenia's notes: gamma_render_target_as_unorm16), the piecewise-linear
+    // encoding applied on the way into EDRAM's bytes (xenos_edram_copy.frag, kind 6). Held as the
+    // encoded bytes, blending added encoded values: Rise of the Tomb Raider adds its bloom so (ONE,
+    // ONE) and its frames came out a stop too bright and washed white (to 2026-12-15).
+    static inline bool gamma_as_linear = false;
     // edram_sync: a colour target's bits into another of the other 2:10:10:10 encoding (xenos_edram_copy.frag's code; 0 none).
     // A colour target's kind of EDRAM word, where its host format holds that word's values exactly
-    // (xenos_edram_copy.frag word_of): 1 2:10:10:10, 2 7e3, 3 8:8:8:8, 4 16:16 float, 5 32-bit float;
-    // 0 none modelled (a depth target, a 64-bit one, 8:8:8:8 gamma, 16:16 fixed).
+    // (xenos_edram_copy.frag word_of): 1 2:10:10:10, 2 7e3, 3 8:8:8:8 (and 8:8:8:8 gamma held as its
+    // bytes), 4 16:16 float, 5 32-bit float, 6 8:8:8:8 gamma held linear (gamma_as_linear); 0 none
+    // modelled (a depth target, a 64-bit one, 16:16 fixed).
     u32 word_kind(const target &t);
     // Two colour targets of other kinds of word: the source's kind, the destination's above it (0: none).
     u32 colour_recode(const target &from, const target &to);
@@ -577,6 +585,7 @@ private:
             bool colour_half{}; // 16:16:16:16 float (else 8:8:8:8)
             bool colour_packed10{}; // 10:10:10:2 words
             bool colour_f32{};      // four 32-bit floats (16:16 and 16:16:16:16 fixed point held so)
+            bool colour_gamma16{};  // four 16-bit normalised linear values (8:8:8:8 gamma, gamma_as_linear)
         };
         std::vector<target_dump> dumps;
         // For XBOX360_RENDER_TIMES: each command's kind (0 draw, 1 resolve with a copy, 2 clear).

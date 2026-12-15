@@ -909,6 +909,13 @@ bool xenos_renderer::setup(vk_context *context) {
                            vkGetPhysicalDeviceImageFormatProperties(vk->phys, VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
                                                                     usage, 0, &ip) == VK_SUCCESS &&
                            (ip.sampleCounts & (VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT)) == (VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT);
+        // 8:8:8:8 gamma targets' (gamma_as_linear): 16-bit normalised where those blend and take 2x and 4x.
+        gamma_as_linear = !std::getenv("XBOX360_GAMMA_AS_BYTES") && blendable(VK_FORMAT_R16G16B16A16_UNORM) &&
+                          vkGetPhysicalDeviceImageFormatProperties(vk->phys, VK_FORMAT_R16G16B16A16_UNORM, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                                                                   usage, 0, &ip) == VK_SUCCESS &&
+                          (ip.sampleCounts & (VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT)) == (VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT);
+        if (!gamma_as_linear)
+            report_unmodelled("xenos renderer", "8:8:8:8 gamma targets held as their encoded bytes: blended as encoded, not in linear space");
         if (!fixed_as_float32)
             report_unmodelled("xenos renderer", "16:16 and 16:16:16:16 fixed-point targets as half floats (steps of 1/32 near 32): the device "
                                                 "cannot blend or multisample 32-bit float targets");
@@ -1270,7 +1277,8 @@ bool xenos_renderer::blendable(VkFormat color) {
 // the room behind its menus burned out within seconds.
 u32 xenos_renderer::word_kind(const target &t) {
     if (t.depth) return 0;
-    const u32 k = t.format == 2 ? 1 : t.format == 3 || t.format == 0xc ? 2 : t.format == 0 || t.format == 1 ? 3 : t.format == 6 ? 4 : t.format == 0xe ? 5 : 0;
+    const u32 k = t.format == 2 ? 1 : t.format == 3 || t.format == 0xc ? 2 : t.format == 0 ? 3 : t.format == 1 ? (gamma_as_linear ? 6 : 3)
+                : t.format == 6 ? 4 : t.format == 0xe ? 5 : 0;
     return k && t.img.format == color_format(t.format) ? k : 0;
 }
 
@@ -1290,6 +1298,7 @@ VkFormat xenos_renderer::color_format(u32 format) {
     return format == 0xe                             ? VK_FORMAT_R32_SFLOAT
            : format == 0xf                           ? VK_FORMAT_R32G32_SFLOAT
            : format == 2                             ? PACKED10_FORMAT
+           : format == 1 && gamma_as_linear          ? VK_FORMAT_R16G16B16A16_UNORM
            : (format == 4 || format == 5) && fixed_as_float32 ? VK_FORMAT_R32G32B32A32_SFLOAT
            : format == 3 || format == 4 || format == 5 || format == 6 || format == 7 || format == 0xc ? VK_FORMAT_R16G16B16A16_SFLOAT
                                                        : TARGET_FORMAT;
@@ -2877,9 +2886,11 @@ void xenos_renderer::dump_targets(VkCommandBuffer cb, in_flight &slot, u32 draw,
     }
     const bool half = colour && colour->img.format == VK_FORMAT_R16G16B16A16_SFLOAT;
     const bool f32 = colour && colour->img.format == VK_FORMAT_R32G32B32A32_SFLOAT;
-    if (colour && colour->samples == VK_SAMPLE_COUNT_1_BIT && (colour->img.format == TARGET_FORMAT || colour->img.format == PACKED10_FORMAT || half || f32) &&
-        make_buffer(VkDeviceSize{f32 ? 16u : half ? 8u : 4u} * colour->width * colour->height, VK_BUFFER_USAGE_TRANSFER_DST_BIT, d.colour)) {
+    const bool unorm16 = colour && colour->img.format == VK_FORMAT_R16G16B16A16_UNORM;
+    if (colour && colour->samples == VK_SAMPLE_COUNT_1_BIT && (colour->img.format == TARGET_FORMAT || colour->img.format == PACKED10_FORMAT || half || f32 || unorm16) &&
+        make_buffer(VkDeviceSize{f32 ? 16u : half || unorm16 ? 8u : 4u} * colour->width * colour->height, VK_BUFFER_USAGE_TRANSFER_DST_BIT, d.colour)) {
         d.colour_width = colour->width, d.colour_height = colour->height, d.colour_half = half, d.colour_f32 = f32;
+        d.colour_gamma16 = unorm16;
         d.colour_packed10 = colour->img.format == PACKED10_FORMAT;
         const VkAccessFlags ca = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         image_barrier(cb, colour->img.handle, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ca,
@@ -2981,6 +2992,16 @@ void xenos_renderer::write_dumps(in_flight &slot) {
                 // The values themselves, the brighter ones too: d<draw>_colour.f16, four halves a pixel row by
                 // row (host order; 7e3 and 16:16(:16:16) float targets are held so).
                 write_raw("d" + std::to_string(d.draw) + "_colour.f16", h, d.colour_width, d.colour_height, 8);
+            } else if (d.colour_gamma16) {
+                // An 8:8:8:8 gamma target held linear (gamma_as_linear): its values as EDRAM's bytes would hold
+                // them, the piecewise-linear encoding (xenos_pixel_head.glsl xenos_linear_to_gamma).
+                const u16 *h = static_cast<const u16 *>(d.colour.mapped);
+                const auto encode = [](u16 v) {
+                    const float x = v / 65535.0f;
+                    const float g = x < 0.0625f ? x * 1024.0f : x < 0.125f ? x * 512.0f + 32.0f : x < 0.5f ? x * 256.0f + 64.0f : x * 128.0f + 128.0f;
+                    return static_cast<u8>(std::min(g, 255.0f) + 0.5f);
+                };
+                for (size_t i = 0; i < 3 * n; ++i) rgb[i] = encode(h[4 * (i / 3) + i % 3]);
             } else if (d.colour_packed10) {
                 // 10:10:10:2 words: each 10-bit value's top 8 bits.
                 const u32 *w = static_cast<const u32 *>(d.colour.mapped);
@@ -3003,7 +3024,8 @@ void xenos_renderer::write_dumps(in_flight &slot) {
 namespace {
 // A colour target's host bytes a pixel (its image's format); a depth target's depth aspect is 4.
 u32 host_bytes(VkFormat format) {
-    return format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16 : format == VK_FORMAT_R16G16B16A16_SFLOAT || format == VK_FORMAT_R32G32_SFLOAT ? 8 : 4;
+    return format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16
+           : format == VK_FORMAT_R16G16B16A16_SFLOAT || format == VK_FORMAT_R16G16B16A16_UNORM || format == VK_FORMAT_R32G32_SFLOAT ? 8 : 4;
 }
 }
 
@@ -3178,17 +3200,20 @@ bool xenos_renderer::seed_edram(const X::edram_seeds &seeds, std::string &error)
     for (size_t n = 0; n < seeds.targets.size(); ++n) {
         const X::edram_seeds::target &s = seeds.targets[n];
         const size_t count = size_t{s.width} * s.rows;
+        // An 8:8:8:8 gamma target's seed as its bytes (a dump from before gamma_as_linear, or from a host
+        // without it) into its 8:8:8:8 alias: the gamma target takes them from there, decoded (edram_sync).
+        const u32 format = !s.depth && s.format == 1 && s.bytes_per_pixel == 4 ? 0 : s.format;
         // (A 2:10:10:10 unsigned normalised target's seeds from before its host format was 10:10:10:2:
         // half floats, packed as they are put in.)
         const bool fits = s.rows && s.width == s.pitch && s.pixels.size() == count * s.bytes_per_pixel &&
                           (s.depth ? seeds.host_depth_format == static_cast<u32>(depth_format) && s.stencil.size() == count
-                                   : host_bytes(color_format(s.format)) == s.bytes_per_pixel || (s.format == 2 && s.bytes_per_pixel == 8));
+                                   : host_bytes(color_format(format)) == s.bytes_per_pixel || (format == 2 && s.bytes_per_pixel == 8));
         if (!fits) {
             report_unmodelled("xenos renderer", "a dump's seed target this host cannot take (another depth format or pixel size): left out, its tiles zeros");
             ++left_out;
             continue;
         }
-        target *t = target_for(s.depth, s.base, s.pitch, 0, s.format, s.rows, error);
+        target *t = target_for(s.depth, s.base, s.pitch, 0, format, s.rows, error);
         if (!t) return false;
         t->depth_format = s.depth_format;
         keys[n] = t->key;
@@ -4294,7 +4319,13 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         for (u32 i = 0; i < 4; ++i) {
             if (!((c.color_targets() >> i) & 1)) continue;
             const u32 info = c.reg(CTX::color_info(i));
-            color[i] = target_for(false, info & 0xfff, pitch, msaa, (info >> 16) & 0xf, rows, error);
+            // A resolve of an 8:8:8:8 gamma target reads its 8:8:8:8 alias: EDRAM's bytes, the linear values
+            // a gamma target holds (gamma_as_linear) encoded on their way there (edram_sync), as a resolve
+            // copies them (the 8:8:8:8 paths). (Xenia's notes have the chip's resolve of a gamma source decode
+            // it to linear instead; the games seen so far re-alias their gamma targets as 8:8:8:8 to resolve.)
+            const u32 format = (info >> 16) & 0xf;
+            const bool alias = c.what == X::render_command::kind::resolve && format == 1 && i == c.resolve_source();
+            color[i] = target_for(false, info & 0xfff, pitch, msaa, alias ? 0 : format, rows, error);
             if (!color[i]) return false;
             height = std::min(height, color[i]->height);
         }
@@ -4509,7 +4540,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         if (c.what == X::render_command::kind::resolve && c.copy && c.keep_picture) {
             const u32 dest = c.reg(CTX::RB_COPY_DEST_BASE);
             const u32 surface = c.reg(CTX::RB_COPY_DEST_PITCH);
-            if (!picture_for(dest, surface & 0x3fff, (surface >> 16) & 0x3fff, color_format((c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf),
+            const u32 sf = (c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf;
+            if (!picture_for(dest, surface & 0x3fff, (surface >> 16) & 0x3fff, color_format(sf == 1 ? 0 : sf),
                              (c.reg(CTX::RB_COPY_DEST_INFO) >> 24) & 1, made)) {
                 error = "xenos renderer: a resolve's picture could not be made";
                 release();
@@ -6317,7 +6349,9 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             u32 clamped = 0;
             for (u32 i = 0; i < 4; ++i) {
                 const u32 g = (c.reg(CTX::color_info(i)) >> 16) & 0xf;
-                clamped |= (g == 2 ? 1u : g == 3 || g == 0xc ? 0x10u : g == 4 || g == 5 ? 0x100u : g == 1 ? 0x1000u : 0u) << i;
+                // (An 8:8:8:8 gamma target held linear, gamma_as_linear: clamped as unsigned normalised, encoded
+                // on its way into EDRAM's bytes.)
+                clamped |= (g == 2 || (g == 1 && gamma_as_linear) ? 1u : g == 3 || g == 0xc ? 0x10u : g == 4 || g == 5 ? 0x100u : g == 1 ? 0x1000u : 0u) << i;
             }
             std::memcpy(k + CLAMP_AT, &clamped, 4);
         }

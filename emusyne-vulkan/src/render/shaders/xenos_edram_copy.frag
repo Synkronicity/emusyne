@@ -70,7 +70,9 @@ float from_20e4(uint v) {
 // A 32-bit colour's word as EDRAM holds it, by its kind (red in the low bits): 1 2:10:10:10 unsigned
 // normalised, 2 the 7e3 2:10:10:10 (a 3-bit exponent biased by 3 over a 7-bit mantissa, [0, 32), 0
 // the denormals, the mantissa times 2^-9), both with alpha's 2 bits on top; 3 8:8:8:8; 4 16:16 float;
-// 5 32-bit float. A tile one target of a kind wrote and another of another kind (or a depth target)
+// 5 32-bit float; 6 8:8:8:8 gamma, its target holding linear values (xenos_renderer gamma_as_linear), the
+// word its bytes: red, green and blue in the piecewise-linear encoding (xenos_pixel_head.glsl's
+// xenos_linear_to_gamma, xenos_ops.glsl's xenos_gamma_to_linear), alpha linear. A tile one target of a kind wrote and another of another kind (or a depth target)
 // reads is carried as its bits: each host format here holds its kind's values exactly, so the word
 // comes back as it was. (Far Cry 3 clears its 7e3 light buffer by writing depth over its EDRAM, as
 // a 4x surface of half the width; carried as values, or not at all, the buffer kept earlier frames'
@@ -89,12 +91,22 @@ float from_7e3(uint v) {
     return e != 0u ? ldexp(1.0 + float(m) / 128.0, int(e) - 3) : float(m) / 512.0;
 }
 uint unorm10(float c) { return uint(roundEven(clamp(c, 0.0, 1.0) * 1023.0)); }
+uint gamma_code(float l) {
+    const float x = clamp(l, 0.0, 1.0);
+    const float g = x < 0.0625 ? x * 1024.0 : x < 0.125 ? x * 512.0 + 32.0 : x < 0.5 ? x * 256.0 + 64.0 : x * 128.0 + 128.0;
+    return uint(roundEven(min(g, 255.0)));
+}
+float gamma_linear(uint code) {
+    const float g = float(code & 0xffu);
+    return g < 64.0 ? g / 1024.0 : g < 96.0 ? (g - 32.0) / 512.0 : g < 192.0 ? (g - 64.0) / 256.0 : (g - 128.0) / 128.0;
+}
 uint word_of(vec4 c, int kind) {
     const uint alpha = uint(roundEven(clamp(c.a, 0.0, 1.0) * 3.0)) << 30;
     if (kind == 1) return unorm10(c.r) | unorm10(c.g) << 10 | unorm10(c.b) << 20 | alpha;
     if (kind == 2) return to_7e3(c.r) | to_7e3(c.g) << 10 | to_7e3(c.b) << 20 | alpha;
     if (kind == 4) return packHalf2x16(c.rg);
     if (kind == 5) return floatBitsToUint(c.r);
+    if (kind == 6) return gamma_code(c.r) | gamma_code(c.g) << 8 | gamma_code(c.b) << 16 | uint(roundEven(clamp(c.a, 0.0, 1.0) * 255.0)) << 24;
     return packUnorm4x8(c);
 }
 vec4 colour_of(uint w, int kind) {
@@ -102,6 +114,7 @@ vec4 colour_of(uint w, int kind) {
     if (kind == 2) return vec4(from_7e3(w & 0x3ffu), from_7e3((w >> 10) & 0x3ffu), from_7e3((w >> 20) & 0x3ffu), float(w >> 30) / 3.0);
     if (kind == 4) return vec4(unpackHalf2x16(w), 0.0, 1.0);
     if (kind == 5) return vec4(uintBitsToFloat(w), 0.0, 0.0, 1.0);
+    if (kind == 6) return vec4(gamma_linear(w), gamma_linear(w >> 8), gamma_linear(w >> 16), float(w >> 24) / 255.0);
     return unpackUnorm4x8(w);
 }
 #endif
