@@ -195,6 +195,19 @@ VkShaderModule xenos_renderer::shader_pack::module_for(const xenos_renderer &ren
                             : s->program.exports_depth && (depth_export & 1) ? *renderer.depth_pixel_generator
                                                        : *renderer.pixel_generator;
     const std::vector<u32> code = generator.module(s->program, interpolators, param_gen, !(depth_export & 2), s->hash);
+    // XBOX360_SPIRV_DUMP=folder[,hash]: as the renderer's own (xenos_renderer::shader_module).
+    if (static const char *dump = std::getenv("XBOX360_SPIRV_DUMP"); dump && !code.empty()) {
+        const char *comma = std::strchr(dump, ',');
+        const std::string folder(dump, comma ? static_cast<size_t>(comma - dump) : std::strlen(dump));
+        if (!comma || std::strtoull(comma + 1, nullptr, 16) == s->hash) {
+            char path[512];
+            std::snprintf(path, sizeof path, "%s/%016llx.spv", folder.c_str(), static_cast<unsigned long long>(s->hash));
+            if (FILE *f = std::fopen(path, "wb")) {
+                std::fwrite(code.data(), 4, code.size(), f);
+                std::fclose(f);
+            }
+        }
+    }
     VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     mi.codeSize = code.size() * 4;
     mi.pCode = code.data();

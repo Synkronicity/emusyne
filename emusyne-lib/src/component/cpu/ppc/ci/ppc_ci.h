@@ -275,7 +275,7 @@ struct engine {
     void print_stats() const;
     // XBOX360_EXIT_CENSUS: where native code and the CI's chains leave for the interpreter.
     bool exit_census{};
-    static void note_exit(u64 pc);
+    static void note_exit(u64 pc, u32 word);
     void print_exit_census() const;
     // Each native block's code, its bytes and guest address, a line each.
     void dump_native_map(const char *path);

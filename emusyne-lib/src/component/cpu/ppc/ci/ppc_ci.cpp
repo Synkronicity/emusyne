@@ -2362,7 +2362,14 @@ u64 engine::run(core &c, u64 budget) {
             case exit_kind::interp:
                 ++stats.interp_exits;
                 ++stats.exits_by_thread[c.regs.pir & 7];
-                if (exit_census) note_exit(c.regs.pc);
+                if (exit_census) {
+                    // The word too, read through a data translation (which raises nothing) from RAM as it is.
+                    u32 word = 0, physical = 0;
+                    if (const u8 *ram = m.ram ? m.ram(m.opaque) : nullptr;
+                        ram && m.data_page && m.data_page(m.opaque, c, c.regs.pc, false, physical))
+                        word = load_be32(ram + physical);
+                    note_exit(c.regs.pc, word);
+                }
                 if (rs.budget > 0 && !step(c, rs)) return budget - static_cast<u64>(rs.budget);
                 break;
             case exit_kind::pc64:
@@ -2723,10 +2730,13 @@ std::array<std::atomic<u64>, EXIT_RING> exit_ring{};
 std::atomic<u64> exit_count{};
 } // namespace
 
-void engine::note_exit(u64 pc) {
+// The instruction word at each address sampled (the census's), last seen; 0 where it did not translate as RAM.
+std::array<std::atomic<u64>, EXIT_RING> exit_words{};
+void engine::note_exit(u64 pc, u32 word) {
     const u64 n = exit_count.fetch_add(1, std::memory_order_relaxed);
     if (n & 15) return;
     exit_ring[(n >> 4) & (EXIT_RING - 1)].store(pc | 1, std::memory_order_relaxed);
+    exit_words[(n >> 4) & (EXIT_RING - 1)].store(u64{word} | u64{static_cast<u32>(pc)} << 32, std::memory_order_relaxed);
 }
 
 void engine::dump_native_map(const char *path) {
@@ -2767,6 +2777,17 @@ void engine::print_exit_census() const {
                  static_cast<unsigned long long>(total));
     for (size_t i = 0; i < top.size() && i < 40; ++i)
         std::fprintf(stderr, "%s %08llx %.1f%%", i % 8 ? "" : "\n  ", static_cast<unsigned long long>(top[i].first), 100.0 * top[i].second / std::max<u64>(1, total));
+    std::fprintf(stderr, "\n");
+    // The top ones' instructions (their words, and the decoder's names).
+    std::fprintf(stderr, "[ppc ci]   their instructions:");
+    for (size_t i = 0; i < top.size() && i < 16; ++i)
+        for (const auto &w : exit_words)
+            if (const u64 v = w.load(std::memory_order_relaxed); (v >> 32) == static_cast<u32>(top[i].first)) {
+                const u32 word = static_cast<u32>(v);
+                const op_entry *e = word ? decode(word) : nullptr;
+                std::fprintf(stderr, "%s %08llx %08x %s", i % 4 ? ";" : "\n  ", static_cast<unsigned long long>(top[i].first), word, e ? e->name : "?");
+                break;
+            }
     std::fprintf(stderr, "\n");
 }
 

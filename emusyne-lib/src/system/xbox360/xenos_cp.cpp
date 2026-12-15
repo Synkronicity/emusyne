@@ -1293,7 +1293,20 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 }
             }
             if (opcode == IM_LOAD) report_unmodelled("xenos CP", "IM_LOAD from memory: its words read as 8-in-32 (inferred)");
+            std::array<u32, 6> head{};
+            for (size_t i = 0; i < head.size() && i < words.size(); ++i) head[i] = words[i];
+            const size_t length = words.size();
             loaded[type] = load_shader(type == 1, std::move(words));
+            // A shader that does not parse: where it came from, said at its load (the draw that meets it stops the
+            // machine later). Far Cry 3 now and then loads one of zeros or garbage words.
+            if (loaded[type] && !loaded[type]->parsed) {
+                static std::atomic<u32> told{0};
+                if (told.fetch_add(1, std::memory_order_relaxed) < 16)
+                    std::fprintf(stderr, "[xenos cp] frame %llu: a %s shader that does not parse, %s %zu words%s%08x; its first words %08x %08x %08x %08x %08x %08x: %s\n",
+                                 static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)), type ? "pixel" : "vertex",
+                                 opcode == IM_LOAD ? "IM_LOAD of" : "IM_LOAD_IMMEDIATE of", length, opcode == IM_LOAD ? " from " : " in the packet; type word ",
+                                 opcode == IM_LOAD ? first & ~3u : first, head[0], head[1], head[2], head[3], head[4], head[5], loaded[type]->refused);
+            }
             return skip_rest();
         }
         case SET_BIN_MASK_LO: case SET_BIN_MASK_HI: case SET_BIN_SELECT_LO: case SET_BIN_SELECT_HI: {
