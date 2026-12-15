@@ -18941,10 +18941,12 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         }
 
         // The frame rate's average starts over when its pace changes: fast-forward on or off, the timing, the
-        // frame limit. A new system or game resets it elsewhere.
+        // frame limit, and a pause (a menu's too) ending, so the time stopped is no part of it. A new system or game
+        // resets it elsewhere.
         {
             static i64 pace_seen = -1;
             i64 pace = gui_mt ? mt_ff.load(std::memory_order_relaxed) : (ff_held ? 1 : 0);
+            if (fsys->run_state == FSS_play && !menu_open) pace |= i64(1) << 40;
             if (fsys->sys) {
                 for (const auto &opt : fsys->sys->options)
                     if (!std::strcmp(opt.key, "xbox_timing") || !std::strcmp(opt.key, "pc_timing")) pace |= i64(opt.value + 1) << 1;
