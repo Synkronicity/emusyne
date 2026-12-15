@@ -16400,29 +16400,34 @@ bool imgui_emusyne_app::check_command_line()
     std::string errors = startup_argument_errors;
     const bool tooling = startup_benchmark_zip[0] || startup_replay_path[0];
     bool bad_load = false, bad_machine = false;
-    if (!tooling) {
-        std::error_code error;
-        if (!startup_load_problem.empty()) errors += startup_load_problem + "\n";
-        if (startup_has_load && !startup_load_folder && !fs::exists(startup_load_path, error)) {
-            errors += std::string("--load: ") + startup_load_path + " does not exist.\n";
-            bad_load = true;
+    // std::filesystem throws for a path it cannot convert (on Windows, a letter the ANSI code page lacks).
+    try {
+        if (!tooling) {
+            std::error_code error;
+            if (!startup_load_problem.empty()) errors += startup_load_problem + "\n";
+            if (startup_has_load && !startup_load_folder && !fs::exists(startup_load_path, error)) {
+                errors += std::string("--load: ") + startup_load_path + " does not exist.\n";
+                bad_load = true;
+            }
+            if (startup_has_load && startup_load_folder && !fs::is_directory(startup_load_path, error)) {
+                errors += std::string("--load-folder: ") + startup_load_path +
+                          (fs::exists(startup_load_path, error) ? " is not a folder.\n" : " does not exist.\n");
+                bad_load = true;
+            }
+            if (startup_machine_path[0]) {
+                machine_bundle_manifest manifest;
+                bad_machine = true;
+                if (!fs::exists(startup_machine_path, error))
+                    errors += std::string("--machine: ") + startup_machine_path + " does not exist.\n";
+                else if (!read_machine_bundle(startup_machine_path, manifest))
+                    errors += std::string("--machine: ") + startup_machine_path + " is not a machine file Emusyne can read.\n";
+                else bad_machine = false;
+            }
         }
-        if (startup_has_load && startup_load_folder && !fs::is_directory(startup_load_path, error)) {
-            errors += std::string("--load-folder: ") + startup_load_path +
-                      (fs::exists(startup_load_path, error) ? " is not a folder.\n" : " does not exist.\n");
-            bad_load = true;
-        }
-        if (startup_machine_path[0]) {
-            machine_bundle_manifest manifest;
-            bad_machine = true;
-            if (!fs::exists(startup_machine_path, error))
-                errors += std::string("--machine: ") + startup_machine_path + " does not exist.\n";
-            else if (!read_machine_bundle(startup_machine_path, manifest))
-                errors += std::string("--machine: ") + startup_machine_path + " is not a machine file Emusyne can read.\n";
-            else bad_machine = false;
-        }
+        apply_launch_values(errors);
+    } catch (const std::exception &e) {
+        errors += std::string("a file the command line names could not be checked: ") + e.what() + "\n";
     }
-    apply_launch_values(errors);
     if (errors.empty()) return true;
     // --launch-with-arg-errors: the GUI starts without the arguments in error; with no game, if the game was one.
     if (launch_with_arg_errors) {
@@ -16531,6 +16536,12 @@ bool imgui_emusyne_app::apply_launch_values(std::string &errors)
         else if (startup_machine_path[0] && !startup_has_load)
             errors += "--hdd: a saved machine keeps its own hard disk. Start the game with --load and --hdd instead "
                       "of --machine.\n";
+#if defined(_WIN32)
+        // Windows gives main its arguments in the ANSI code page; the hard disk is opened by a UTF-8 name.
+        else if (std::any_of(startup_hdd.begin(), startup_hdd.end(), [](char c) { return static_cast<unsigned char>(c) >= 0x80; }))
+            errors += "--hdd: " + startup_hdd + ": a hard disk whose path has letters outside ASCII cannot be opened from "
+                      "the command line on Windows yet. Rename it, or the folder it is in.\n";
+#endif
         else if (readable_file("--hdd", startup_hdd) && system == jsm::systems::XBOX &&
                  !qcow2_host::is_xbox_hard_disk(startup_hdd) && !qcow2_host::is_raw_xbox_disk(startup_hdd))
             errors += "--hdd: " + startup_hdd + " is not an Xbox hard disk (a .qcow2, or a raw image).\n";
