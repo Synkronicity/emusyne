@@ -264,6 +264,25 @@ bios_sources bios_get_sources(jsm::systems sys, const AppSettings &s)
     return out;
 }
 
+std::vector<std::pair<std::string, firmware_file_location>> bios_files_in(jsm::systems sys, const std::string &path)
+{
+    std::vector<std::pair<std::string, firmware_file_location>> out;
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(sys);
+    if (!mode || !mode->firmware) return out;
+    if (ends_with_zip(path)) {
+        const std::vector<ZipEntry> entries = read_zip_entries(path, false);
+        for (const firmware_file_description &file : mode->firmware->files)
+            if (const ZipEntry *z = find_zip_match(entries, file)) out.push_back({std::string(file.filename), {path, z->name}});
+        return out;
+    }
+    const std::string sha = sha256_file(path);
+    for (const firmware_file_description &file : mode->firmware->files)
+        if (!file.sha256.empty() && firmware_hash_accepted(file, sha)) out.push_back({std::string(file.filename), {path, {}}});
+    if (out.empty() && mode->firmware->files.size() == 1)
+        out.push_back({std::string(mode->firmware->files[0].filename), {path, {}}});
+    return out;
+}
+
 firmware_file_location bios_file_location(const firmware_file_description &file, const std::string &picked)
 {
     firmware_file_location where{picked, {}};
