@@ -56,6 +56,8 @@ struct board_port : coherence::board {
     bool (*system_alias)(void *, const dma_address &, u32 size, u32 &offset){};
     // PCRTC's raster status: the beam's scanline and whether it is in vertical blank.
     bool (*beam)(void *, u32 &line, bool &vblank){};
+    // PCRTC_START took a new address (the register holds it).
+    void (*flipped)(void *){};
     void (*renderer_wait)(void *){};
     // WAIT_FOR_IDLE: PGRAPH stalls there on hardware, but the pusher fetches on into CACHE1:
     // software sees the stall only through what follows it or by reading the pusher's state. The
@@ -229,6 +231,7 @@ struct core {
         // targets read for the next frame's start hold what the flip showed, not draws made after it.
         const std::atomic<bool> *flush_at_flip{};
         bool flushes_at_flip() const { return flush_at_flip && flush_at_flip->load(std::memory_order_relaxed); }
+        bool scanout_catcher{}; // front-buffer changes are taken as they happen (PCRTC_START written by the CPU)
         struct {
             void *context{};
             void (*flush)(void *){};

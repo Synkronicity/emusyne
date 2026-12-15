@@ -71,6 +71,7 @@ void GPU_PORT::bind() {
     };
     // Raster status: 525 lines and 480 shown for the SD modes and 480p, 750 and 720 for 720p. The
     // vblank latches as the beam leaves the last line shown; the lines after it are the blank.
+    p.flipped = [](void *b) { static_cast<core *>(b)->catch_flip(); };
     p.beam = [](void *b, u32 &line, bool &vblank) {
         const auto &board = *static_cast<const core *>(b);
         const u64 period = board.frame_length();

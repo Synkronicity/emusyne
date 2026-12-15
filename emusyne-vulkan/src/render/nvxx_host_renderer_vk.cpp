@@ -1577,7 +1577,10 @@ i32 NVxx_host_renderer::claim_display() {
         if (d.composing || d.held || slot == newest_display) continue;
         if (best < 0 || d.sequence < displays[best].sequence) best = slot;
     }
-    if (best >= 0) displays[best].composing = true;
+    if (best >= 0) {
+        if (displays[best].sequence && !displays[best].shown) unshown.fetch_add(1, std::memory_order_relaxed);
+        displays[best].composing = true;
+    }
     return best;
 }
 
@@ -1586,6 +1589,7 @@ void NVxx_host_renderer::publish_display(u32 slot, u64 sequence, u64 due, const 
         std::lock_guard guard(display_lock);
         display_record &d = displays[slot];
         d.composing = false;
+        d.shown = false;
         d.sequence = sequence;
         d.due = due;
         d.image = image;
@@ -1599,6 +1603,11 @@ void NVxx_host_renderer::publish_display(u32 slot, u64 sequence, u64 due, const 
                 const u32 at = n * 98 / 100;
                 std::nth_element(sorted.begin(), sorted.begin() + at, sorted.begin() + n);
                 due_lag.store(sorted[at], std::memory_order_relaxed);
+                const u32 at90 = n * 90 / 100, at50 = n / 2;
+                std::nth_element(sorted.begin(), sorted.begin() + at90, sorted.begin() + at);
+                due_lag_p90.store(sorted[at90], std::memory_order_relaxed);
+                std::nth_element(sorted.begin(), sorted.begin() + at50, sorted.begin() + at90);
+                due_lag_p50.store(sorted[at50], std::memory_order_relaxed);
             }
         }
         if (newest_display < 0 || sequence > displays[newest_display].sequence) newest_display = static_cast<i32>(slot);
@@ -1626,6 +1635,7 @@ bool NVxx_host_renderer::acquire_display(shown_display &shown, u64 due_by) {
         if (best >= 0) chosen = best;
     }
     display_record &d = displays[chosen];
+    d.shown = true;
     ++d.held;
     shown = {static_cast<u32>(chosen), d.sequence, d.image.generation, d.image.texture, d.image.memory_fd, d.image.memory_size,
              d.image.memory_type, d.image.device_uuid, d.image.width, d.image.height, d.image.sixths};
