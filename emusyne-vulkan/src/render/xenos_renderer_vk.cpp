@@ -2054,6 +2054,13 @@ VkShaderModule xenos_renderer::shader_module(const X::shader &s, u32 interpolato
     return modules[key] = m;
 }
 
+// XBOX360_DEBUG_NO_ZCLIP=1 (a debugging aid): every draw's depth clamped rather than clipped, as with
+// PA_CL_CLIP_CNTL's CLIP_DISABLE.
+static bool debug_no_zclip() {
+    static const bool on = std::getenv("XBOX360_DEBUG_NO_ZCLIP") != nullptr;
+    return on;
+}
+
 u64 xenos_renderer::recipe::key() const {
     static_assert(sizeof(recipe) == 88 && std::is_trivially_copyable_v<recipe>);
     u32 words[sizeof(recipe) / 4];
@@ -2076,7 +2083,7 @@ xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32
     // clipping off (PA_CL_CLIP_CNTL CLIP_DISABLE, bit 16): the host's depth clamp, where it has one
     // (make_pipeline; packs made before had it 0: those draws' pipelines are made again).
     r.mode = (c.reg(CTX::PA_SU_SC_MODE_CNTL) & 7) | ((c.reg(CTX::RB_COLORCONTROL) & 0x10) ? 8u : 0u) |
-             ((c.reg(CTX::PA_CL_CLIP_CNTL) >> 16 & 1) && vk->depth_clamp ? 0x10u : 0u);
+             (((c.reg(CTX::PA_CL_CLIP_CNTL) >> 16 & 1) || debug_no_zclip()) && vk->depth_clamp ? 0x10u : 0u);
     r.depth = c.reg(CTX::RB_DEPTHCONTROL);
     r.msaa = (c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3;
     r.mask = c.reg(CTX::RB_COLOR_MASK) & 0xffff;
