@@ -2078,12 +2078,18 @@ xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32
     r.interpolators = interpolators;
     r.param_gen = param_gen;
     r.prim = c.initiator & 0x3f;
+    // A rectangle list (VGT_DI_PRIM_TYPE 8), the chip's screen-space rectangle: not clipped against the
+    // near and far planes, its depth clamped (the host's depth clamp, as with CLIP_DISABLE). Rise of the
+    // Tomb Raider builds its colour-grading LUT with rectangles whose z/w comes out -9 (a full-screen
+    // quad at z 0.5 through its camera's projection): clipped here, the LUT left as stale EDRAM and its
+    // menus washed out; drawn, the LUT a smooth grading table.
+    constexpr u32 RECTANGLE_LIST_PRIM = 8;
     // PA_SU_SC_MODE_CNTL's culling and winding (bits 0-2); bit 3 alpha to mask (RB_COLORCONTROL bit 4:
     // the multisample state's alpha to coverage; packs made before had it 0, their meaning kept); bit 4
     // clipping off (PA_CL_CLIP_CNTL CLIP_DISABLE, bit 16): the host's depth clamp, where it has one
     // (make_pipeline; packs made before had it 0: those draws' pipelines are made again).
     r.mode = (c.reg(CTX::PA_SU_SC_MODE_CNTL) & 7) | ((c.reg(CTX::RB_COLORCONTROL) & 0x10) ? 8u : 0u) |
-             (((c.reg(CTX::PA_CL_CLIP_CNTL) >> 16 & 1) || debug_no_zclip()) && vk->depth_clamp ? 0x10u : 0u);
+             (((c.reg(CTX::PA_CL_CLIP_CNTL) >> 16 & 1) || r.prim == RECTANGLE_LIST_PRIM || debug_no_zclip()) && vk->depth_clamp ? 0x10u : 0u);
     r.depth = c.reg(CTX::RB_DEPTHCONTROL);
     r.msaa = (c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3;
     r.mask = c.reg(CTX::RB_COLOR_MASK) & 0xffff;
