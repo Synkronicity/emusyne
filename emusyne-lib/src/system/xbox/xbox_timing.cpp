@@ -510,7 +510,6 @@ void core::set_frame_rate(u32 hz) {
     vblank_steps = loop_steps = {frame_cycles, timing_hz * den % num, num, 0};
     synced_frame_cycles = 0;
     display_synced = false;
-    frame_event_trim = 0;
     pios.display.display.fps = static_cast<double>(num) / static_cast<double>(den); // the frontend paces by it
 }
 
@@ -519,12 +518,15 @@ void core::take_display_sync() {
     u64 length = static_cast<u64>(static_cast<unsigned __int128>(display_sync_period_ns.load(std::memory_order_relaxed)) *
                                   timing_hz / 1'000'000'000u);
     if ((length > frame_cycles ? length - frame_cycles : frame_cycles - length) * 100 > frame_cycles) length = 0;
+    // Windows' compositor reports its refresh period a counter tick (0.1 us) apart from read to read.
+    if (length && synced_frame_cycles &&
+        (length > synced_frame_cycles ? length - synced_frame_cycles : synced_frame_cycles - length) < timing_hz / 1'000'000)
+        return;
     if (length == synced_frame_cycles) return;
     synced_frame_cycles = length;
     display_synced = length != 0;
     if (length) vblank_steps = loop_steps = {length, 0, 1, 0};
     else vblank_steps = loop_steps = {frame_cycles, timing_hz * den % num, num, 0};
-    frame_event_trim = 0;
     pios.display.display.fps = length ? static_cast<double>(timing_hz) / static_cast<double>(length)
                                       : static_cast<double>(num) / static_cast<double>(den);
 }
