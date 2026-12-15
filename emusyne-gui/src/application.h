@@ -605,6 +605,16 @@ struct imgui_emusyne_app {
     i64 startup_rtc_epoch = -1;
     char startup_record_path[1024]{};
     std::vector<std::pair<std::string, std::string>> startup_resource_bindings;
+    // The command line's machine files and options for the game or machine it starts (--bios, --firmware,
+    // --eeprom, --hdd, --option): that launch's only (AppSettings::set_launch_value), until it closes. Mistakes
+    // in them are shown once the window is up.
+    std::string startup_bios, startup_eeprom, startup_hdd;
+    std::vector<std::pair<std::string, std::string>> startup_firmware, startup_options;
+    std::string startup_argument_errors;
+    const full_system *launch_values_owner = nullptr;
+    bool launch_values_watched = false; // the first frame's machine is the launch's
+    bool apply_launch_values();
+    void watch_launch_values();
     void *rec_file = nullptr;          // FILE* (kept void* to avoid <cstdio> in the header)
     std::string rec_cur_spec;          // input spec of the currently-open run
     unsigned long long rec_run_frames = 0;

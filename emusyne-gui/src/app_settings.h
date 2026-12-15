@@ -78,6 +78,21 @@ public:
     std::string get_slot_rom_path(jsm::systems sys, int slot) const;
     void        set_slot_rom_path(jsm::systems sys, int slot, const char* path);
 
+    // Values for one launch only, the command line's machine files and options (--bios, --firmware, --eeprom,
+    // --hdd, --option): in memory as transient values, so the ini keeps what they replace however often it is
+    // saved meanwhile, and a load() keeps them. drop_launch_values() puts the saved values back, except where a
+    // setting was changed by hand since (a persistent set ends a transient value). nullopt: unset for the launch.
+    void set_launch_value(const std::string &section, const std::string &key, std::optional<std::string> value);
+    void drop_launch_values();
+    [[nodiscard]] bool has_launch_values() const { return !m_launch_values.empty(); }
+    void set_bios_dir_for_launch(const char *slug, const std::string &dir);
+    void set_bios_file_for_launch(const char *slug, std::string_view filename, const std::string &path,
+                                  const std::string &member);
+    void clear_bios_file_for_launch(const char *slug, std::string_view filename);
+    void set_xbox_hard_disk_for_launch(const std::string &path);
+    bool set_resource_binding_path_for_launch(jsm::systems system, const char *slot_id, const std::string &path);
+    void set_core_option_for_launch(const char *core_key, const char *opt_key, const std::string &value);
+
     const std::vector<RecentEntry>& get_recent() const { return recent_entries; }
     void push_recent(jsm::systems sys, const char* path);
     const std::vector<RecentMachineEntry>& get_recent_machines() const { return recent_machine_entries; }
@@ -506,6 +521,8 @@ private:
     std::map<std::pair<std::string, std::string>, std::optional<std::string>> m_transient_shadow;
     bool m_transient_session{};
     void shadow_transient(const std::string &section, const std::string &key);
+    std::map<std::pair<std::string, std::string>, std::optional<std::string>> m_launch_values;
+    void put_launch_value(const std::pair<std::string, std::string> &id, const std::optional<std::string> &value);
     std::vector<RecentEntry> recent_entries;
     std::vector<RecentMachineEntry> recent_machine_entries;
     std::vector<std::string> used_systems, used_games, favorite_systems, favorite_games;

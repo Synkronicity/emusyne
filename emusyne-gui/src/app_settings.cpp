@@ -411,6 +411,8 @@ void AppSettings::load()
 
     recent_entries.clear();
     recent_machine_entries.clear();
+    // A launch's values shadow what this file holds, not what the last one did.
+    for (const auto &[id, value] : m_launch_values) m_transient_shadow.erase(id);
     m_ini.clear();
 
     mINI::INIFile file(path);
@@ -457,6 +459,7 @@ void AppSettings::load()
     ++m_usage_stamp;
 
     ensure_defaults();
+    for (const auto &[id, value] : m_launch_values) put_launch_value(id, value);
 }
 
 // A machine section saved under a mode may name a choice the mode has handed to another of its family
@@ -695,7 +698,10 @@ void AppSettings::save()
     // A transient value lives in memory only: the ini keeps what it replaced.
     for (const auto &[id, persisted] : m_transient_shadow) {
         if (persisted) on_disk[id.first][id.second] = *persisted;
-        else if (on_disk.has(id.first)) on_disk[id.first].remove(id.second);
+        else if (on_disk.has(id.first)) {
+            on_disk[id.first].remove(id.second);
+            if (!on_disk[id.first].size()) on_disk.remove(id.first); // a section only the transient value made
+        }
     }
 
     // Sync recent entries
@@ -1543,6 +1549,71 @@ void AppSettings::set_saves_dir_transient(const char* dir)
 {
     shadow_transient("settings", "saves_dir");
     m_ini["settings"]["saves_dir"] = stored_path(dir ? dir : "");
+}
+
+void AppSettings::put_launch_value(const std::pair<std::string, std::string> &id, const std::optional<std::string> &value)
+{
+    shadow_transient(id.first, id.second);
+    if (value) m_ini[id.first][id.second] = *value;
+    else if (m_ini.has(id.first)) m_ini[id.first].remove(id.second);
+}
+
+void AppSettings::set_launch_value(const std::string &section, const std::string &key, std::optional<std::string> value)
+{
+    const auto id = std::make_pair(section, key);
+    put_launch_value(id, value);
+    m_launch_values[id] = std::move(value);
+}
+
+void AppSettings::drop_launch_values()
+{
+    for (const auto &[id, value] : m_launch_values) {
+        const auto shadow = m_transient_shadow.find(id);
+        if (shadow == m_transient_shadow.end()) continue; // changed by hand since: that stays
+        if (shadow->second) m_ini[id.first][id.second] = *shadow->second;
+        else if (m_ini.has(id.first)) m_ini[id.first].remove(id.second);
+        m_transient_shadow.erase(shadow);
+    }
+    m_launch_values.clear();
+}
+
+void AppSettings::set_bios_dir_for_launch(const char *slug, const std::string &dir)
+{
+    set_launch_value(std::string("bios.") + slug, "dir", dir);
+}
+
+void AppSettings::set_bios_file_for_launch(const char *slug, std::string_view filename, const std::string &path,
+                                           const std::string &member)
+{
+    const std::string section = std::string("bios_files.") + slug, key(filename);
+    set_launch_value(section, key, path);
+    set_launch_value(section, key + "|member", member.empty() ? std::nullopt : std::optional<std::string>(member));
+}
+
+void AppSettings::clear_bios_file_for_launch(const char *slug, std::string_view filename)
+{
+    const std::string section = std::string("bios_files.") + slug, key(filename);
+    set_launch_value(section, key, std::nullopt);
+    set_launch_value(section, key + "|member", std::nullopt);
+}
+
+void AppSettings::set_xbox_hard_disk_for_launch(const std::string &path)
+{
+    set_launch_value("xbox_hard_disk", "path", stored_path(usage_path(path.c_str())));
+}
+
+bool AppSettings::set_resource_binding_path_for_launch(jsm::systems system, const char *slot_id, const std::string &path)
+{
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+    if (!slot_id || !slot_id[0] || !mode || !get_hardware_catalog().find_launch_resource(*mode, {slot_id})) return false;
+    set_launch_value(resource_section(mode->id.value), slot_id, stored_path(path));
+    return true;
+}
+
+void AppSettings::set_core_option_for_launch(const char *core_key, const char *opt_key, const std::string &value)
+{
+    if (!core_key || !core_key[0] || !opt_key || !opt_key[0]) return;
+    set_launch_value(std::string("core_opts.") + core_key, opt_key, value);
 }
 
 void AppSettings::shadow_transient(const std::string &section, const std::string &key)

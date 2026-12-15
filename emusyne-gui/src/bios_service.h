@@ -47,6 +47,9 @@ std::string bios_get_dir(jsm::systems sys, const AppSettings &s);
 void bios_set_dir(jsm::systems sys, const char *dir, AppSettings &s);
 bios_sources bios_get_sources(jsm::systems sys, const AppSettings &s);
 firmware_file_location bios_file_location(const firmware_file_description &file, const std::string &picked);
+// The system's firmware files one file holds, by catalog file name: a zip's members by their hashes (or names), a
+// loose file by its hash, else the system's only firmware file.
+std::vector<std::pair<std::string, firmware_file_location>> bios_files_in(jsm::systems sys, const std::string &path);
 
 std::vector<BIOSCheckResult> bios_check(jsm::systems sys, const bios_sources &sources,
     const resolved_machine_configuration *configuration = nullptr);

@@ -16090,6 +16090,27 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
             snprintf(startup_machine_path, sizeof(startup_machine_path), "%s", argv[++i]);
             continue;
         }
+        if (!strcmp(argv[i], "--bios") || !strcmp(argv[i], "--eeprom") || !strcmp(argv[i], "--hdd")) {
+            const std::string option(argv[i]);
+            if (i + 1 == argc || !argv[i + 1][0]) {
+                startup_argument_errors += option + " needs a path.\n";
+                continue;
+            }
+            (option == "--bios" ? startup_bios : option == "--eeprom" ? startup_eeprom : startup_hdd) = argv[++i];
+            continue;
+        }
+        if (!strcmp(argv[i], "--firmware") || !strcmp(argv[i], "--option")) {
+            const std::string option(argv[i]);
+            const std::string pair = i + 1 < argc ? argv[++i] : "";
+            const size_t equals = pair.find('=');
+            if (equals == std::string::npos || equals == 0 || equals + 1 == pair.size()) {
+                startup_argument_errors += option + (option == "--option" ? " needs KEY=VALUE" : " needs FILE=PATH") +
+                                           (pair.empty() ? std::string(".") : ", not \"" + pair + "\".") + "\n";
+                continue;
+            }
+            (option == "--option" ? startup_options : startup_firmware).emplace_back(pair.substr(0, equals), pair.substr(equals + 1));
+            continue;
+        }
         if (!strcmp(argv[i], "--console")) { console.active = console.interface_given = true; continue; }
         if (!strcmp(argv[i], "--desktop")) { console.active = false; console.interface_given = true; continue; }
         if (!strcmp(argv[i], "--windowed")) { console.windowed = true; continue; }
@@ -16160,6 +16181,196 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
         }
         fullscreen_mode = !console.windowed;
     }
+}
+
+namespace {
+// A core option's value from the command line: a number, a choice's id or label, or for a switch on/off.
+bool launch_option_value(const core_option_description &option, const std::string &text, i32 &value)
+{
+    std::string lower(text);
+    for (char &c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    char *end = nullptr;
+    const long number = std::strtol(text.c_str(), &end, 10);
+    const bool numeric = !text.empty() && end && !*end;
+    if (option.kind == COK_boolean) {
+        if (numeric && (number == 0 || number == 1)) value = static_cast<i32>(number);
+        else if (lower == "on" || lower == "true" || lower == "yes") value = 1;
+        else if (lower == "off" || lower == "false" || lower == "no") value = 0;
+        else return false;
+        return true;
+    }
+    for (const config_choice_description &choice : option.choices) {
+        std::string label(choice.label);
+        for (char &c : label) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if ((numeric && choice.value == number) || choice.id.value == text || label == lower) {
+            value = static_cast<i32>(choice.value);
+            return true;
+        }
+    }
+    if (numeric && option.choices.empty()) {
+        value = static_cast<i32>(number);
+        return true;
+    }
+    return false;
+}
+}
+
+// The command line's machine files and options (--bios, --firmware, --eeprom, --hdd, --option) for the game or
+// machine it starts: checked, then set for that launch only (AppSettings::set_launch_value). Anything wrong is
+// said in one message, and nothing starts.
+bool imgui_emusyne_app::apply_launch_values()
+{
+    const bool given = !startup_bios.empty() || !startup_eeprom.empty() || !startup_hdd.empty() ||
+                       !startup_firmware.empty() || !startup_options.empty();
+    if (!given && startup_argument_errors.empty()) return true;
+    std::string errors = startup_argument_errors;
+    namespace fs = std::filesystem;
+    const auto readable_file = [&](const std::string &option, const std::string &path) {
+        std::error_code error;
+        if (fs::is_regular_file(path, error) && !error) return true;
+        errors += option + ": " + path + (fs::exists(path, error) ? " is not a file.\n" : " does not exist.\n");
+        return false;
+    };
+    jsm::systems system{};
+    bool known = false;
+    if (startup_has_load) {
+        system = startup_load_system;
+        known = true;
+    } else if (startup_machine_path[0]) {
+        machine_bundle_manifest manifest;
+        known = read_machine_bundle(startup_machine_path, manifest);
+        system = manifest.system;
+    }
+    if (given && !known)
+        errors += startup_machine_path[0]
+            ? std::string("The machine file could not be read: ") + startup_machine_path + "\n"
+            : "--bios, --firmware, --eeprom, --hdd and --option are for the game or machine the command line starts: "
+              "add --load SYSTEM:PATH or --machine PATH.\n";
+    const hardware_catalog &catalog = get_hardware_catalog();
+    const core_mode_description *mode = known ? catalog.find_core_mode(system) : nullptr;
+    const firmware_description *firmware = mode ? mode->firmware : nullptr;
+    const std::string label = known ? AppSettings::sys_to_label(system) : "";
+    const std::string slug = firmware ? std::string(firmware->directory_id) : std::string();
+    const auto firmware_file = [&](std::string_view name) -> const firmware_file_description * {
+        if (firmware)
+            for (const firmware_file_description &file : firmware->files)
+                if (file.filename == name) return &file;
+        return nullptr;
+    };
+    const auto firmware_names = [&] {
+        std::string names;
+        if (firmware)
+            for (const firmware_file_description &file : firmware->files)
+                names += (names.empty() ? "" : ", ") + std::string(file.filename);
+        return names;
+    };
+    std::vector<std::pair<std::string, firmware_file_location>> files; // set for the launch, by catalog name
+    bool folder = false;
+    if (known && !startup_bios.empty()) {
+        std::error_code error;
+        if (!firmware) errors += label + " has no BIOS or firmware files for --bios.\n";
+        else if (fs::is_directory(startup_bios, error) && !error) folder = true;
+        else if (readable_file("--bios", startup_bios)) {
+            files = bios_files_in(system, startup_bios);
+            if (files.empty())
+                errors += "--bios: " + startup_bios + " is none of the " + label + "'s firmware files (" +
+                          firmware_names() + "). Give its BIOS folder, or name one file with --firmware FILE=PATH.\n";
+        }
+    }
+    for (const auto &[name, path] : startup_firmware) {
+        if (!known) break;
+        const firmware_file_description *file = firmware_file(name);
+        if (!file) {
+            errors += "--firmware: " + label + " has no firmware file named " + name +
+                      (firmware ? " (its files: " + firmware_names() + ").\n" : ".\n");
+            continue;
+        }
+        if (readable_file("--firmware " + name, path)) files.push_back({name, bios_file_location(*file, path)});
+    }
+    if (known && !startup_eeprom.empty()) {
+        const firmware_file_description *file = firmware_file("eeprom.bin");
+        std::error_code error;
+        if (!file) errors += label + " has no EEPROM file for --eeprom.\n";
+        else if (readable_file("--eeprom", startup_eeprom)) {
+            if (system == jsm::systems::XBOX && fs::file_size(startup_eeprom, error) != 256)
+                errors += "--eeprom: " + startup_eeprom + " is not an Xbox EEPROM image (256 bytes).\n";
+            else files.push_back({"eeprom.bin", {startup_eeprom, {}}});
+        }
+    }
+    if (known && !startup_hdd.empty()) {
+        if (!mode || !catalog.find_launch_resource(*mode, {"hard_disk"}))
+            errors += label + " has no hard disk for --hdd.\n";
+        else if (startup_machine_path[0] && !startup_has_load)
+            errors += "--hdd: a saved machine keeps its own hard disk. Start the game with --load and --hdd instead "
+                      "of --machine.\n";
+        else if (readable_file("--hdd", startup_hdd) && system == jsm::systems::XBOX &&
+                 !qcow2_host::is_xbox_hard_disk(startup_hdd) && !qcow2_host::is_raw_xbox_disk(startup_hdd))
+            errors += "--hdd: " + startup_hdd + " is not an Xbox hard disk (a .qcow2, or a raw image).\n";
+    }
+    const char *core_key = known ? AppSettings::sys_to_core_key(system) : nullptr;
+    std::vector<std::pair<std::string, i32>> options;
+    for (const auto &[given_key, text] : startup_options) {
+        if (!known) break;
+        const std::string_view replacement = deprecated_core_option_replacement(given_key);
+        std::string key = replacement.empty() ? given_key : std::string(replacement);
+        i32 value{};
+        const core_option_description *option = mode ? catalog.find_core_option(*mode, {key}) : nullptr;
+        if (!option || !core_key || option->kind == COK_action) {
+            errors += "--option: " + label + " has no option " + given_key + ".\n";
+            continue;
+        }
+        if (!launch_option_value(*option, text, value)) {
+            std::string choices;
+            for (const config_choice_description &choice : option->choices)
+                if (!choice.retired) choices += (choices.empty() ? "" : ", ") + std::string(choice.id.value);
+            if (option->kind == COK_boolean) choices = "on, off";
+            errors += "--option " + given_key + ": " + text + " is not one of its values" +
+                      (choices.empty() ? std::string(".\n") : " (" + choices + ").\n");
+            continue;
+        }
+        if (!replacement.empty()) { // its old numbers, as headless reads them
+            char *end = nullptr;
+            std::strtol(text.c_str(), &end, 10);
+            std::string old_key = given_key;
+            core_option_replace_deprecated(old_key, value, !text.empty() && end && !*end, "--option");
+        }
+        options.emplace_back(key, value);
+    }
+    if (!errors.empty()) {
+        load_error_title = "The command line could not start the game.";
+        load_error_message = errors;
+        show_load_error = true;
+        std::fprintf(stderr, "%s", errors.c_str());
+        startup_has_load = false;
+        startup_machine_path[0] = 0;
+        return false;
+    }
+    if (folder) {
+        settings.set_bios_dir_for_launch(slug.c_str(), startup_bios);
+        for (const firmware_file_description &file : firmware->files) settings.clear_bios_file_for_launch(slug.c_str(), file.filename);
+    }
+    for (const auto &[name, where] : files) settings.set_bios_file_for_launch(slug.c_str(), name, where.path, where.member);
+    if (!startup_hdd.empty()) {
+        const std::string path = fs::absolute(startup_hdd).lexically_normal().string();
+        settings.set_resource_binding_path_for_launch(system, "hard_disk", path);
+        if (system == jsm::systems::XBOX) settings.set_xbox_hard_disk_for_launch(path);
+    }
+    for (const auto &[key, value] : options) settings.set_core_option_for_launch(core_key, key.c_str(), std::to_string(value));
+    return true;
+}
+
+// The launch's values last while the game or machine it started does: they go when it closes, or when the
+// startup made none.
+void imgui_emusyne_app::watch_launch_values()
+{
+    if (!settings.has_launch_values()) return;
+    if (!launch_values_watched) {
+        launch_values_watched = true;
+        launch_values_owner = fsys;
+    }
+    if (fsys && fsys == launch_values_owner) return;
+    settings.drop_launch_values();
+    launch_values_owner = nullptr;
 }
 
 void imgui_emusyne_app::do_setup_onstart()
@@ -16264,6 +16475,7 @@ int imgui_emusyne_app::do_setup_before_mainloop()
         }
         return benchmark_mode ? 0 : -1; // armed -> run the main loop; failed/aborted -> exit
     }
+    if (!apply_launch_values()) return 0; // the GUI stays up to say what was wrong
     if (startup_machine_path[0]) {
         if (startup_record_path[0] && startup_rtc_epoch < 0)
             startup_rtc_epoch = static_cast<i64>(std::time(nullptr));
@@ -16288,7 +16500,7 @@ int imgui_emusyne_app::do_setup_before_mainloop()
         // As File → Load: an Xbox game disc opens in the most recently used Xbox machine, unless a
         // hard disk (--resource hard_disk=...) or a replay says otherwise; with none, Play asks
         // which disk (do_play).
-        if (which == jsm::systems::XBOX && !startup_replay_path[0] && !startup_load_folder &&
+        if (which == jsm::systems::XBOX && !startup_replay_path[0] && !startup_load_folder && startup_hdd.empty() &&
             std::none_of(startup_resource_bindings.begin(), startup_resource_bindings.end(),
                          [](const auto &binding) { return binding.first == "hard_disk"; }) &&
             xbox_game_media(startup_load_path)) {
@@ -18204,6 +18416,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
     if (el1_stop_ends_app()) return;
     if (needs_first_run) { render_first_run_screen(); return; } // full-window mode until a profile is chosen
     { u64 _rp0=SDL_GetTicksNS(); reap_fsys(); g_ml_reap_ns += SDL_GetTicksNS()-_rp0; } // free cores deferred from last frame's switch (GPU now idle) before any drawing
+    watch_launch_values();
     tick_perf_log(io);
     bug_reports.poll();
     std::string window_title = fsys && !fsys->display_name().empty()
@@ -21021,6 +21234,15 @@ int main(int argc, char** argv)
             "  --machine PATH             load an emachine file\n"
             "  --load SYSTEM:PATH         load media for a system\n"
             "  --load-folder SYSTEM:PATH  load a media folder\n"
+            "  The game or machine the command line starts can take its files and options; they apply\n"
+            "  to that launch only and are never saved:\n"
+            "  --bios PATH                the system's BIOS/firmware folder, or one firmware file or .zip\n"
+            "  --firmware FILE=PATH       one firmware file, by its file name (as mcpx_1.0.bin)\n"
+            "  --eeprom PATH              the Xbox's EEPROM (eeprom.bin, 256 bytes); a hard disk takes it\n"
+            "                             on its first start and keeps its own after\n"
+            "  --hdd PATH                 the hard disk (an Xbox's .qcow2 or raw image)\n"
+            "  --option KEY=VALUE         a core option, by key and a number or choice (repeatable),\n"
+            "                             as xbox_pal60=off\n"
             "  --replay PATH              replay an .einp input recording\n"
             "  --record PATH              record input to an .einp file\n"
             "  --benchmark PATH           run a benchmark bundle\n"
