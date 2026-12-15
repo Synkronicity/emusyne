@@ -1323,11 +1323,13 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
             // colour-grading LUT so, a slice a resolve, the base moved on by eight slices' 32 KB every
             // eight): its texels where the 3D layout puts them (xenos_tiling.h tiled_offset_3d_32, as
             // the renderer reads such a texture), from the base of the slice's group of four (16 KB);
-            // the renderer told by copy_dest_array kept set with the slice in the group in bits 4-5.
+            // the renderer told by copy_dest_array kept set with the slice in bits 4-6 (z bit 2, the
+            // group's parity, turns the layout's crossed bit: a slice of an odd group written as if even
+            // put Rise of the Tomb Raider's LUT slices 4-7 of each eight out of place, its menus green).
             const u32 df = (info >> 7) & 0x3f, sfmt = (out.reg(CTX::color_info(out.resolve_source())) >> 16) & 0xf;
             if (!depth_source && (sfmt == 0 || sfmt == 1 || sfmt == 0xe) && (df == 6 || df == 36) && (dest_pitch & 0x3fff) == 32 && ((dest_pitch >> 16) & 0x3fff) <= 32) {
                 out.context[CTX::RB_COPY_DEST_BASE - render_command::CONTEXT_BASE] = out.reg(CTX::RB_COPY_DEST_BASE) + (slice >> 2) * 16384;
-                out.context[CTX::RB_COPY_DEST_INFO - render_command::CONTEXT_BASE] = (info & ~0x78u) | 8u | (slice & 3) << 4;
+                out.context[CTX::RB_COPY_DEST_INFO - render_command::CONTEXT_BASE] = (info & ~0x78u) | 8u | slice << 4;
                 report_unmodelled("xenos draw", "a resolve into a 3D texture's slice (32-bit texels, 32x32 slices): by the 3D layout, by slice", slice);
             } else {
             const u32 offset = slice ? slice_stride((info >> 7) & 0x3f, dest_pitch & 0x3fff, (dest_pitch >> 16) & 0x3fff, true) * slice : 0;

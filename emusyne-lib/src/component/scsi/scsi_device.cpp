@@ -1,3 +1,4 @@
+#include <cstdio>
 #include <vector>
 #include <algorithm>
 #include <cstring>
@@ -121,6 +122,16 @@ u8 device::read_command(u64 lba, u32 count, std::vector<u8> &out)
         if (answer == DA_done) return STATUS_GOOD;
         if (answer == DA_started) return status_late;
     } else if (read_blocks(lba, count, out)) return STATUS_GOOD;
+    // A read the medium cannot answer: LOGICAL BLOCK ADDRESS OUT OF RANGE, and said so (each of the first 64).
+    static int told = 0;
+    if (told < 64) {
+        ++told;
+        std::fprintf(stderr, "[scsi] a read past the medium: LBA %llu, %u blocks of %u bytes, the medium %llu bytes (%llu blocks): "
+                             "LOGICAL BLOCK ADDRESS OUT OF RANGE\n",
+                     static_cast<unsigned long long>(lba), count, block_size, static_cast<unsigned long long>(size_bytes),
+                     static_cast<unsigned long long>(block_size ? size_bytes / block_size : 0));
+    }
+    report_unmodelled("SCSI device", "a read past the medium's end: LOGICAL BLOCK ADDRESS OUT OF RANGE (each logged as [scsi])");
     set_sense(SENSE_ILLEGAL_REQUEST, 0x21, 0x00); // LBA out of range
     return STATUS_CHECK_CONDITION;
 }
@@ -130,6 +141,7 @@ u8 device::take_read(std::vector<u8> &data_in)
     const disc_answers answer = take_at(read_context, data_in.data(), data_in.size());
     if (answer == DA_started) return status_late;
     if (answer == DA_done) return STATUS_GOOD;
+    report_unmodelled("SCSI device", "a started read the disc could not finish: LOGICAL BLOCK ADDRESS OUT OF RANGE");
     set_sense(SENSE_ILLEGAL_REQUEST, 0x21, 0x00);
     return STATUS_CHECK_CONDITION;
 }

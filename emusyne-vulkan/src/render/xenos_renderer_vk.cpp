@@ -1625,7 +1625,9 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
     // one: a target that takes a tile marks the one it took it from): nothing to copy. Walking the
     // tiles each draw had been ~9% of the render thread at BioShock Infinite's title screen (its
     // shadow targets 8192 rows tall, 7,000 tiles a draw).
-    if (t.synced_at == edram_generation && x0 >= t.synced_x0 && y0 >= t.synced_y0 && x1 <= t.synced_x1 && y1 <= t.synced_y1) return;
+    // XBOX360_DEBUG_FULL_SYNC=1 (a debugging aid): every sync walks its tiles.
+    static const bool full_sync = std::getenv("XBOX360_DEBUG_FULL_SYNC") != nullptr;
+    if (!full_sync && t.synced_at == edram_generation && x0 >= t.synced_x0 && y0 >= t.synced_y0 && x1 <= t.synced_x1 && y1 <= t.synced_y1) return;
     u64 marked = 0;
     // The copies, by the target they come from; those from targets of another MSAA mode.
     std::map<u64, std::vector<VkImageCopy>> copies;
@@ -3562,7 +3564,7 @@ void xenos_renderer::retire(in_flight &slot) {
             // Into a 3D texture's slice (RB_COPY_DEST_INFO bit 3, the slice in its group of four in
             // bits 4-5: xenos_draw.cpp): the 3D layout from the group's base.
             const bool slice3d = (r.info & 8) != 0;
-            const u32 z3 = (r.info >> 4) & 3;
+            const u32 z3 = (r.info >> 4) & 7; // the slice in its eight; its group's 16 KB before the base
             const auto store = [&](auto convert) {
                 for (u32 y = 0; y < r.rect_h; ++y) {
                     const u32 gy = r.rect_y + y;
@@ -3570,7 +3572,7 @@ void xenos_renderer::retire(in_flight &slot) {
                     for (u32 x = 0; x < r.rect_w;) {
                         const u32 gx = r.rect_x + x;
                         const u32 run = std::min<u32>(4 - (gx & 3), r.rect_w - x);
-                        const size_t at = 4 * size_t{slice3d ? X::tiled_offset_3d_32(gx, gy, z3) : X::tiled_offset_2d(gx, gy, r.pitch, 2)};
+                        const size_t at = 4 * size_t{slice3d ? X::tiled_offset_3d_32(gx, gy, z3) - (z3 >> 2) * 4096 : X::tiled_offset_2d(gx, gy, r.pitch, 2)};
                         if (at + 4 * size_t{run} <= limit) {
                             u32 words[4];
                             for (u32 k = 0; k < run; ++k) words[k] = convert(row[x + k]);
@@ -4477,6 +4479,11 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                                                            : X::slice_stride(f[1] & 0x3f, pitch, height, tiled);
                 const u32 tf = f[1] & 0x3f, texel_log2 = X::texel_bytes_log2(tf);
                 const int kind = X::texture_gpu_kind(tf);
+                // A tiled 3D texture of 32-bit texels in 32x32 slices: its texels by the 3D layout (xenos_untile.comp
+                // tiled 2; xenos_tiling.h tiled_offset_3d_32), as the bytes path retiles it. Rise of the Tomb Raider's
+                // colour-grading LUT, decoded from its resolves' GPU copy: read slice by slice as 2D, it came out
+                // scrambled and the menus green.
+                const bool volume3d = volume && tiled && texel_log2 == 2 && !X::texture_compressed(tf) && pitch == 32 && width <= 32 && height <= 32;
                 const bool float_vector = X::texture_float_vector(tf), normalised16 = X::texture_normalised16(tf),
                            packed10 = X::texture_packed_word(tf);
                 const VkFormat host = X::texture_as16(tf) ? as16_format() : tf == X::TF_16 ? VK_FORMAT_R32_SFLOAT : tf == X::TF_16_16 ? VK_FORMAT_R32G32_SFLOAT
@@ -4589,7 +4596,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                     d.base = home_base;
                     d.written = home->written;
                     d.rows = rows;
-                    d.push = {0u, width, height, pitch, faces, stride, tiled ? 1u : 0u, (f[1] >> 6) & 3, static_cast<u32>(kind == 8 && host != VK_FORMAT_R16G16B16A16_UNORM ? 9 : kind), texel_log2, (f[0] & ~3u) | (f[3] & 1),
+                    d.push = {0u, width, height, pitch, faces, stride, tiled ? (volume3d ? 2u : 1u) : 0u, (f[1] >> 6) & 3, static_cast<u32>(kind == 8 && host != VK_FORMAT_R16G16B16A16_UNORM ? 9 : kind), texel_log2, (f[0] & ~3u) | (f[3] & 1),
                               home->size, std::ldexp(1.0f, static_cast<i32>(f[3] << 13) >> 26), 0, 0, 0};
                     bound.images[used] = {sampler(f, !filterable(host)), d.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                     bound.binding[slot] = used++;
@@ -4599,7 +4606,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 d.base = home_base;
                 d.written = home->written;
                 d.rows = rows;
-                d.push = {overlay ? 0u : address - home_base, width, height, pitch, faces, stride, tiled ? 1u : 0u, (f[1] >> 6) & 3,
+                d.push = {overlay ? 0u : address - home_base, width, height, pitch, faces, stride, tiled ? (volume3d ? 2u : 1u) : 0u, (f[1] >> 6) & 3,
                           static_cast<u32>(kind == 8 && host != VK_FORMAT_R16G16B16A16_UNORM ? 9 : kind), texel_log2, (f[0] & ~3u) | (f[3] & 1), home->size, std::ldexp(1.0f, static_cast<i32>(f[3] << 13) >> 26), 0, 0, 0};
                 if (!overlay) decoded[key] = {d.img.view, host};
                 if (keep_decode) {
@@ -5348,7 +5355,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         } else if ((info & 8) && (sf == 0 || sf == 1 || sf == 0xe)) {
             // Into a 3D texture's slice (xenos_draw.cpp): the word as it is, by the 3D layout from the
             // group's base, the slice in the group in flags bits 14-15.
-            push.flags |= 0x10000u | ((info >> 4) & 3u) << 14;
+            push.flags |= 0x10000u | ((info >> 4) & 3u) << 14 | ((info >> 6) & 1u) << 17;
         } else if (sf == 2 || sf == 3 || sf == 4 || sf == 5 || sf == 6 || sf == 7 || sf == 0xc) {
             const u32 format = (info >> 7) & 0x3f, number = (info >> 13) & 7;
             push.kind = format == 7 ? 4 : format == 6 ? 7 : format == 16 ? 8 : format == 17 ? 9 : format == 32 || format == 31 || format == 30 ? 3

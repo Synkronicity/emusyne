@@ -35,6 +35,13 @@ uint tiled_offset_2d(uint x, uint y, uint pitch, uint log2b) {
             (((((y & 8u) >> 2) + (x >> 3)) & 3u) << 6)) >> log2b;
 }
 
+// xenos_tiling.h tiled_offset_3d_32: a 3D texture's texel (x, y, z), 32-bit texels in 32x32 slices.
+uint tiled_offset_3d_32(uint x, uint y, uint z) {
+    const uint crossed = ((y >> 3) ^ (z >> 2)) & 1u;
+    const uint run = ((y >> 4) & 1u) * 32u + ((z >> 1) & 1u) * 16u + crossed * 8u + (z & 1u) * 4u + ((y >> 1) & 3u);
+    const uint block = (((x >> 4) ^ crossed) & 1u) * 4u + ((x >> 2) & 3u);
+    return (z >> 2) * 4096u + run * 64u + block * 8u + (y & 1u) * 4u + (x & 3u);
+}
 uint swap_word(uint v, uint mode) {
     if (mode == 1u) return ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
     if (mode == 2u) return (v >> 24) | ((v >> 8) & 0xff00u) | ((v << 8) & 0xff0000u) | (v << 24);
@@ -70,9 +77,11 @@ float by_sign(uint v, uint bits, uint k) {
 void main() {
     const uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y, face = gl_GlobalInvocationID.z;
     if (x >= p.width || y >= p.height || face >= p.faces) return;
-    const uint texel = (tiled_offset_2d(x, y, p.pitch, p.texel_log2) * uint(p.tiled != 0u) + (y * p.pitch + x) * uint(p.tiled == 0u))
+    // tiled 2: a 3D texture of 32-bit texels in 32x32 slices, by the 3D layout (each face a slice; no stride).
+    const uint texel = (p.tiled == 2u ? tiled_offset_3d_32(x, y, face)
+                                      : tiled_offset_2d(x, y, p.pitch, p.texel_log2) * uint(p.tiled != 0u) + (y * p.pitch + x) * uint(p.tiled == 0u))
                        << p.texel_log2;
-    const uint at = p.offset + face * p.stride + texel;
+    const uint at = p.offset + (p.tiled == 2u ? 0u : face * p.stride) + texel;
     const uint out_index = (face * p.height + y) * p.width + x;
     if (p.kind == 8u || p.kind == 9u) {
         // "8:8:8:8 as 16:16:16:16": each byte widened to 16 bits, unsigned normalised (8, times 257) or
