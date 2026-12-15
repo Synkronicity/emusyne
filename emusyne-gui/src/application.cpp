@@ -358,6 +358,7 @@ static u64 late_for_refresh(u64 refresh, u64 lead_ns) {
 // Whether it is now a refresh after the given one (and not yet two): the window's image came then.
 static std::atomic<bool> g_vsync_virtual{false};
 static void set_virtual_vsync(u64, u64) {}
+static void clear_virtual_vsync() {}
 static bool refresh_later(u64 refresh) {
     const u64 period = g_host_vsync_period.load(std::memory_order_acquire), now = mach_absolute_time();
     return refresh && period && now > refresh + period / 2 && now < refresh + period + period / 2;
@@ -393,6 +394,11 @@ static void set_virtual_vsync(u64 phase_steady_ns, u64 period_ns) {
     g_window_vsync_period.store(u64(double(period_ns) / window_ns_per_tick()), std::memory_order_relaxed);
     g_window_vsync.store(u64(i64(window_counter_now()) + i64(double(from_now) / window_ns_per_tick())), std::memory_order_relaxed);
     g_vsync_virtual.store(true, std::memory_order_relaxed);
+}
+static void clear_virtual_vsync() {
+    if (!g_vsync_virtual.exchange(false, std::memory_order_relaxed)) return;
+    g_window_vsync.store(0, std::memory_order_relaxed);
+    g_window_vsync_period.store(0, std::memory_order_relaxed);
 }
 static void poll_window_vsync() {
     g_vsync_virtual.store(false, std::memory_order_relaxed);
@@ -445,6 +451,11 @@ static void set_virtual_vsync(u64 phase_steady_ns, u64 period_ns) {
     g_virtual_period.store(period_ns, std::memory_order_relaxed);
     g_virtual_vsync.store(phase_steady_ns, std::memory_order_relaxed);
     g_vsync_virtual.store(true, std::memory_order_relaxed);
+}
+static void clear_virtual_vsync() {
+    g_virtual_vsync.store(0, std::memory_order_relaxed);
+    g_virtual_period.store(0, std::memory_order_relaxed);
+    g_vsync_virtual.store(false, std::memory_order_relaxed);
 }
 static void start_host_vsync(SDL_Window *) {}
 static void stop_host_vsync() {}
@@ -20863,14 +20874,20 @@ static int vulkan_main(imgui_emusyne_app &app) {
         if ((paces_to_refresh || test_follow) && !no_refresh) poll_window_vsync(); // Windows: the compositor's refresh
         // No refresh known (not variable refresh): the window ticks once a console field, a fixed offset after each
         // picture's scheduled time, and presents the newest picture whose time has come.
+        bool ticks_virtually = false;
 #if !defined(__ANDROID__) // Android and the Quest follow the pictures as before: untried there
         if (paces_to_refresh && (no_refresh || !refresh_period_ns() || g_vsync_virtual.load(std::memory_order_relaxed)) &&
             app.real_time() && !test_env("EMUSYNE_TEST_NO_LATCH")) {
             const u64 stamp = app.xbox_stamp(), period = app.xbox_frame_period_ns();
             const u64 lag = app.xbox_host_renderer ? app.xbox_host_renderer->display_due_lag_p50() : 0;
-            if (stamp && period) set_virtual_vsync(stamp + latch_work_ns + gpu_margin_ns + present_lead_ns + lag + 3'000'000, period);
+            if (stamp && period) {
+                set_virtual_vsync(stamp + latch_work_ns + gpu_margin_ns + present_lead_ns + lag + 3'000'000, period);
+                ticks_virtually = true;
+            }
         }
 #endif
+        // Out of real time (LLE, another system, a pause), there is no virtual tick: the window behaves as before.
+        if (!ticks_virtually) clear_virtual_vsync();
 #if EMUSYNE_HAS_CORE(xbox)
         if (app.fsys && app.fsys->sys && app.which == jsm::systems::XBOX) {
             static const char *capture_at = test_env("EMUSYNE_TEST_CAPTURE_AT");

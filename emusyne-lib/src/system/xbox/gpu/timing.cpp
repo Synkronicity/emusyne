@@ -83,7 +83,10 @@ void core::advance_gpu(u64 now) {
             pull_for_cpu_then_job();
         }
     }
-    if (sealed && gpu.host.scanout_catcher) {
+    if (!sealed || !gpu.host.scanout_catcher) {
+        // The catcher off (the fixed clock, its renderer gone): nothing of it stays due.
+        catcher_disarm();
+    } else {
         // Scanout starts: no flip this field, but the front buffer changed since the last picture (while disarmed).
         if (catcher_start_due && catcher_start_due <= now) {
             catcher_start_due = 0;
@@ -176,6 +179,11 @@ void core::catcher_take(u64 at) {
     catcher_taken_start = gpu.pcrtc.start;
     const jsm::stall::scope timed("display seal");
     gpu.seal_display(scanned_geometry());
+}
+
+void core::catcher_disarm() {
+    catcher_start_due = catcher_half_at = 0;
+    catcher_armed = catcher_caught = catcher_pending = false;
 }
 
 void core::catcher_status() {

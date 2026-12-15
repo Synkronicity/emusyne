@@ -421,6 +421,7 @@ struct core final : jsm_system {
     bool catcher_announced{};
     u64 catcher_logged_at{}, catcher_logged[7]{}, catcher_logged_buffer{};
     void catcher_status();
+    void catcher_disarm();
     u64 catcher_scanout_at{}, catcher_start_due{}, catcher_half_at{};
     u32 catcher_taken_start{~0u};
     u64 catcher_counts[7]{}; // at the flip, at the scheduled time (a change while disarmed), at halfway (changed), after the
