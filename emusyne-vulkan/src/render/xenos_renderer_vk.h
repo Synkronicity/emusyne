@@ -168,7 +168,8 @@ private:
         // SQ_PROGRAM_CNTL PS_EXPORT_MODE (bits 27-30) has bit 0 set (recipe_of). 0 in packs made before
         // 2026-12-09 (the field was unused): their depth-exporting draws are made again. Bit 1: a
         // depth-only draw (RB_MODECONTROL 5) without that export, its pixel shader's kills not
-        // discarding (recipe_of).
+        // discarding (recipe_of). Bit 2: every texture slot the pixel shader samples needs no more than
+        // a scale (fetch_plain), its fetches compiled without the other cases.
         u32 depth_export{};
         std::array<u32, 4> blend{}, color{}; // RB_BLENDCONTROL0-3; each colour attachment's VkFormat
         [[nodiscard]] u64 key() const;

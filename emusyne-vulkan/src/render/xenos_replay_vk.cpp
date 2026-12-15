@@ -252,8 +252,22 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
     int status = 0;
     // XBOX360_REPLAY_EVENTS=n: the first n events only (a quick look at a long dump's start).
     static const size_t event_limit = std::getenv("XBOX360_REPLAY_EVENTS") ? std::strtoull(std::getenv("XBOX360_REPLAY_EVENTS"), nullptr, 10) : 0;
+    // XBOX360_REPLAY_REPEAT=n (a benchmark): the dump replayed n times over, the GPU kept warm, with
+    // XBOX360_RENDER_TIMES's report once a pass (a single replay is a couple of seconds, its GPU clocks
+    // still rising: its draws' times varied 4x run to run). Each event restores what it read as ever.
+    static const u32 repeat = std::max<u32>(1, std::getenv("XBOX360_REPLAY_REPEAT") ? static_cast<u32>(std::strtoul(std::getenv("XBOX360_REPLAY_REPEAT"), nullptr, 10)) : 1);
+    if (repeat > 1) xenos_render_times_quiet();
+    for (u32 pass = 0; pass < repeat; ++pass)
     for (size_t n = 0; n < dump.events.size() && (!event_limit || n < event_limit); ++n) {
         if (o.cancel && o.cancel->load(std::memory_order_relaxed)) break;
+        if (n == 0 && pass > 0) {
+            if (!cp->finish_commands(why, sizeof why)) {
+                error = why;
+                status = 1;
+                break;
+            }
+            xenos_render_times_pass(pass - 1);
+        }
         if (guard) guard->event.store(static_cast<long>(n), std::memory_order_relaxed);
         if (hold_pending) g_live_retired.count = cp->serial_now() > hold_pending ? cp->serial_now() - hold_pending : 0;
         if (live_pending) {

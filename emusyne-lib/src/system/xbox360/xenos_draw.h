@@ -39,6 +39,8 @@ struct shader {
     UCODE::program program;
     bool parsed{};
     char refused[240]{};
+    // The texture slots its fetches sample (query 0, a result from the image): a bit each.
+    u32 fetch_slots{};
     u64 hash{};
 };
 // The machine's: parsed once, kept and shared (xenos_draw.cpp). parse_shader: a parse of one's own,

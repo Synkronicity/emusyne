@@ -283,9 +283,9 @@ void xi_run(const uint first, const uint count, const bool kills) {
                 const uint slot = w3 & 31u, denormalized = (w3 >> 5) & 1u;
                 vec4 v;
                 if ((w3 & (1u << 11)) != 0u) {
-                    v = dimension == 3u   ? xenos_texture_cube_grad(slot, coord, denormalized, offset, xi_grad_h, xi_grad_v)
-                        : dimension == 2u ? xenos_texture_3d_grad(slot, coord, denormalized, offset, xi_grad_h, xi_grad_v)
-                                          : xenos_texture_2d_grad(slot, coord, denormalized, offset, xi_grad_h, xi_grad_v);
+                    v = dimension == 3u   ? xenos_texture_cube_grad(slot, coord, denormalized, offset, xi_grad_h, xi_grad_v, 0u)
+                        : dimension == 2u ? xenos_texture_3d_grad(slot, coord, denormalized, offset, xi_grad_h, xi_grad_v, 0u)
+                                          : xenos_texture_2d_grad(slot, coord, denormalized, offset, xi_grad_h, xi_grad_v, 0u);
                 } else if (query == 1u) {
                     v = xenos_texture_lod(slot, coord, denormalized, offset);
                 } else if (query == 2u) {
@@ -294,9 +294,9 @@ void xi_run(const uint first, const uint count, const bool kills) {
                     v = xenos_gradients(slot, coord, denormalized, offset);
                 } else {
                     const vec4 lod = vec4(float(int(w3 << 12) >> 24) / 16.0, float((w3 >> 9) & 1u), float((w3 >> 10) & 1u), 0.0);
-                    v = dimension == 3u   ? xenos_texture_cube(slot, coord, denormalized, offset, lod, xi_tex_lod)
-                        : dimension == 2u ? xenos_texture_3d(slot, coord, denormalized, offset, lod, xi_tex_lod)
-                                          : xenos_texture_2d(slot, coord, denormalized, offset, lod, xi_tex_lod);
+                    v = dimension == 3u   ? xenos_texture_cube(slot, coord, denormalized, offset, lod, xi_tex_lod, 0u)
+                        : dimension == 2u ? xenos_texture_3d(slot, coord, denormalized, offset, lod, xi_tex_lod, 0u)
+                                          : xenos_texture_2d(slot, coord, denormalized, offset, lod, xi_tex_lod, 0u);
                 }
                 const uint dst = (w2 >> 12) & 63u;
                 if (runs_here) xi_r[dst] = xi_fetched(xi_r[dst], v, (w2 >> 18) & 0xfffu);

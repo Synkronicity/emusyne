@@ -149,20 +149,27 @@ constexpr u32 COPY_SETS = 4 * MAX_COMMANDS;
 // bits 1-12 then the constant's swizzle over the image's own components (xenos_format_channels's
 // missing components folded in); y that scale; z the LOD bias (dword 4 bits 12-21, signed, 1/32nds).
 // The same rules as xenos_texel_signs, xenos_format_channels and xenos_lod, which keep the rest.
+bool format_in(u32 format, std::initializer_list<u32> list) { return std::find(list.begin(), list.end(), format) != list.end(); }
+// Whether xenos_texel_signs only scales what a slot's fetch constant `w` samples (fetch_fast's x bit 0).
+bool fetch_plain(const u32 *w) {
+    const u32 format = w[1] & 0x3f;
+    const bool decoded = format_in(format, {24, 25, 26, 7, 54, 16, 17, 55, 56});
+    const u32 signs = (w[0] >> 2) & 0xff;
+    const bool integer = w[3] & 1, float_format = format_in(format, {22, 23, 27, 28, 29, 30, 31, 32, 36, 37, 38});
+    return decoded || (signs == 0 && !integer) || float_format;
+}
 void fetch_fast_of(const u32 *fetch, u8 *to) {
     for (u32 slot = 0; slot < 32; ++slot) {
         const u32 *w = fetch + 6 * slot;
         const u32 format = w[1] & 0x3f;
-        const auto in = [format](std::initializer_list<u32> list) { return std::find(list.begin(), list.end(), format) != list.end(); };
+        const auto in = [format](std::initializer_list<u32> list) { return format_in(format, list); };
         std::array<u32, 4> channel{0, 1, 2, 3};
         if (format <= 2 || in({8, 9, 22, 23, 24, 27, 30, 33, 36, 58, 59})) channel = {0, 0, 0, 0};
         else if (in({10, 25, 28, 31, 34, 37, 49, 60})) channel = {0, 1, 1, 1};
         else if (in({4, 5, 16, 17, 55, 56, 57})) channel = {0, 1, 2, 2};
         const bool decoded = in({24, 25, 26, 7, 54, 16, 17, 55, 56});
         const i32 adjust = static_cast<i32>(w[3] << 13) >> 26;
-        const u32 signs = (w[0] >> 2) & 0xff;
-        const bool integer = w[3] & 1, float_format = in({22, 23, 27, 28, 29, 30, 31, 32, 36, 37, 38});
-        const bool plain = decoded || (signs == 0 && !integer) || float_format;
+        const bool plain = fetch_plain(w);
         const float scale = decoded || !adjust ? 1.0f : std::ldexp(1.0f, adjust);
         const u32 swizzle = w[3] >> 1;
         u32 composed = 0;
@@ -1407,6 +1414,8 @@ struct job_times {
     // kind (passes by their targets, EDRAM copies, readbacks, encodes, decodes).
     bool phases = on && std::getenv("XBOX360_RENDER_TIMES")[0] == '5';
     bool whole = on && (std::getenv("XBOX360_RENDER_TIMES")[0] == '4' || phases);
+    // A replay repeating its dump (XBOX360_REPLAY_REPEAT): reported once a pass, not every 500 jobs.
+    bool quiet{};
     std::array<double, 8> phase_ms{};
     std::array<u64, 8> phase_n{};
     // Why draw passes ended: a resolve, a texture's decode, an EDRAM sync, other targets, the batch's end.
@@ -1522,10 +1531,20 @@ struct job_times {
         }
     }
 } times;
+// At teardown: the jobs since the last report (every 500), so a replay's few are reported too (a benchmark).
 void print_phase_times() {
-    if (times.phases) times.print();
+    if (times.phases || (times.on && (times.jobs % 500 || times.quiet))) times.print();
 }
 } // namespace
+
+// A replay's passes over its dump (XBOX360_REPLAY_REPEAT, a benchmark with the GPU warm): the timing report
+// once a pass, begun again after each (the last at teardown).
+void xenos_render_times_quiet() { times.quiet = true; }
+void xenos_render_times_pass(unsigned pass) {
+    if (!times.on) return;
+    std::fprintf(stderr, "[xenos times] replay pass %u:\n", pass);
+    times.print();
+}
 
 namespace {
 // An EDRAM tile's size in a target's pixels: 80x16 samples of 32 bits; 2x MSAA's samples are two
@@ -2081,7 +2100,7 @@ VkShaderModule xenos_renderer::shader_module(const X::shader &s, u32 interpolato
     const u64 key = mix(s.hash, interpolators | param_gen << 8 | depth_export << 16);
     if (const auto found = modules.find(key); found != modules.end()) return found->second;
     const auto &generator = !s.pixel ? *vertex_generator : s.program.exports_depth && (depth_export & 1) ? *depth_pixel_generator : *pixel_generator;
-    const std::vector<u32> code = generator.module(s.program, interpolators, param_gen, !(depth_export & 2), s.hash);
+    const std::vector<u32> code = generator.module(s.program, interpolators, param_gen, !(depth_export & 2), s.hash, s.pixel && (depth_export & 4));
     // XBOX360_SPIRV_DUMP=folder[,hash] (a debugging aid): each translated shader (or the one of that hash) written as
     // folder/<hash>.spv, to read with spirv-dis or spirv-cross.
     if (static const char *dump = std::getenv("XBOX360_SPIRV_DUMP"); dump && !code.empty()) {
@@ -2181,6 +2200,13 @@ xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32
     // test (alpha 0 against 0.5): run for its kills, every box counted none and what it stood for
     // went undrawn (the Normandy's cockpit, its crew).
     if ((c.reg(CTX::RB_MODECONTROL) & 7) == 5 && !r.depth_export) r.depth_export = 2;
+    // Bit 2: every slot the pixel shader samples needs no more than a scale (fetch_plain): its module's fetches
+    // without the other cases (xenos_fetch_result's `plain`).
+    if (c.ps->fetch_slots) {
+        bool plain = true;
+        for (u32 m = c.ps->fetch_slots; m && plain; m &= m - 1) plain = fetch_plain(&c.fetch[6 * static_cast<u32>(std::countr_zero(m))]);
+        if (plain) r.depth_export |= 4;
+    }
     if (c.ps->program.exports_depth && !(export_mode & 1))
         report_unmodelled("xenos renderer", "a pixel shader's depth export off (SQ_PROGRAM_CNTL PS_EXPORT_MODE bit 0 clear): the rasterised depth, by mode", export_mode);
     if ((export_mode & 1) && !c.ps->program.exports_depth)
@@ -6896,7 +6922,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         times.gpu += job_times::ms(t2, t3);
         times.commands += commands.size();
         times.resolves += resolves.size();
-        if (++times.jobs % 500 == 0) {
+        if (++times.jobs % 500 == 0 && !times.quiet) {
             if (encode_census) {
                 times.census_on = true;
                 times.census_counts = {census_encodes, census_kept, census_dead, census_reads_decode, census_reads_display, census_reads_release};

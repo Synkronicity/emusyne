@@ -194,7 +194,7 @@ VkShaderModule xenos_renderer::shader_pack::module_for(const xenos_renderer &ren
     const auto &generator = !s->pixel                     ? *renderer.vertex_generator
                             : s->program.exports_depth && (depth_export & 1) ? *renderer.depth_pixel_generator
                                                        : *renderer.pixel_generator;
-    const std::vector<u32> code = generator.module(s->program, interpolators, param_gen, !(depth_export & 2), s->hash);
+    const std::vector<u32> code = generator.module(s->program, interpolators, param_gen, !(depth_export & 2), s->hash, s->pixel && (depth_export & 4));
     // XBOX360_SPIRV_DUMP=folder[,hash]: as the renderer's own (xenos_renderer::shader_module).
     if (static const char *dump = std::getenv("XBOX360_SPIRV_DUMP"); dump && !code.empty()) {
         const char *comma = std::strchr(dump, ',');

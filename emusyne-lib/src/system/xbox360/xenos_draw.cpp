@@ -1625,6 +1625,9 @@ std::shared_ptr<shader> parse_shader(bool pixel, std::vector<u32> words) {
     s->words = std::move(words);
     s->hash = shader_hash(pixel, s->words);
     s->parsed = UCODE::parse(s->words, pixel, s->program, s->refused, sizeof s->refused);
+    if (s->parsed)
+        for (const auto &st : s->program.steps)
+            if (st.what == UCODE::step::kind::texture_fetch && st.tfetch.query == 0 && st.tfetch.slot < 32) s->fetch_slots |= 1u << st.tfetch.slot;
     return s;
 }
 std::shared_ptr<shader> load_shader(bool pixel, std::vector<u32> words) {

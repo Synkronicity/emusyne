@@ -81,4 +81,8 @@ struct xenos_replay_summary {
 
 // 0 done; 1 failed (`error`); 3 an event the dump ran stopped the replay (summary.stopped).
 int xenos_replay_run(const xenos_replay_options &options, xenos_replay_summary &summary, std::string &error);
+// The renderer's timing report (XBOX360_RENDER_TIMES) for a replay's passes (XBOX360_REPLAY_REPEAT): kept to
+// once a pass, and printed and begun again at a pass's end (xenos_renderer_vk.cpp).
+void xenos_render_times_quiet();
+void xenos_render_times_pass(unsigned pass);
 #endif
