@@ -611,6 +611,7 @@ struct imgui_emusyne_app {
     std::string startup_bios, startup_eeprom, startup_hdd;
     std::vector<std::pair<std::string, std::string>> startup_firmware, startup_options;
     std::string startup_argument_errors;
+    bool startup_load_failed = false; // a --load that names no system this build has (in startup_argument_errors)
     const full_system *launch_values_owner = nullptr;
     bool launch_values_watched = false; // the first frame's machine is the launch's
     bool apply_launch_values();

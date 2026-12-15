@@ -5253,6 +5253,18 @@ static bool parse_load_spec(const char *spec, jsm::systems &system, char *path, 
     return path[0] != 0;
 }
 
+// Why a --load spec names nothing to start: it is no SYSTEM:PATH, or its system is not one this build has.
+static std::string load_spec_problem(const char *spec)
+{
+    const char *delim = strchr(spec, ':');
+    if (!delim || delim == spec || !delim[1]) return std::string("--load ") + spec + ": not SYSTEM:PATH.";
+    std::string systems;
+    for (const core_family_description *family : get_hardware_catalog().core_families())
+        for (const core_mode_description &mode : family->modes)
+            systems += (systems.empty() ? "" : ", ") + std::string(mode.id.value);
+    return "--load: this build has no system called " + std::string(spec, delim) + " (its systems: " + systems + ").";
+}
+
 static std::string display_filename_from_path(const std::string& path)
 {
     size_t slash = path.find_last_of("/\\");
@@ -16155,6 +16167,8 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
             }
             else {
                 printf("\nCould not parse load spec '%s'. Use --load system:/path/to/file", spec);
+                startup_argument_errors += load_spec_problem(spec) + "\n";
+                startup_load_failed = true;
             }
         }
     }
@@ -16251,7 +16265,7 @@ bool imgui_emusyne_app::apply_launch_values()
         known = read_machine_bundle(startup_machine_path, manifest);
         system = manifest.system;
     }
-    if (given && !known)
+    if (given && !known && !startup_load_failed)
         errors += startup_machine_path[0]
             ? std::string("The machine file could not be read: ") + startup_machine_path + "\n"
             : "--bios, --firmware, --eeprom, --hdd and --option are for the game or machine the command line starts: "
