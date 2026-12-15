@@ -20198,6 +20198,11 @@ void imgui_emusyne_app::at_end()
     delete gf3_renderer;
     gf3_renderer = nullptr;
 #endif
+    // The 360's host renderer too: its render worker stopped (the shader pack's compile threads joined
+    // with it) and its device let go, after its machine. Left, the pack's threads ran on into the
+    // process's exit, still building the pipelines a new translator had them rebuild, under MoltenVK's
+    // statics (a segfault in SPIRV-Cross on quitting 15 s after a game started, 2026-12-15).
+    retire_x360_host_renderer();
 #if EMUSYNE_HAS_CORE(dreamcast)
     // The Dreamcast's host renderer stops its thread and lets its device go, after its machine.
     delete dc_host;
