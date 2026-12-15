@@ -341,6 +341,9 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
         if (o.showing(n)) {
             {
                 const auto fr = [&](u32 r) { return std::bit_cast<float>(cp->file[r]); };
+                // SQ_VS_CONST and SQ_PS_CONST (0x2307, 0x2308: each stage's ALU constant base, bits 0-8, and size,
+                // bits 12-20; not modelled: the renderer reads 0-255 and 256-511) shown with them.
+                std::fprintf(stderr, "[replay show] event %zu: SQ_VS_CONST %08x SQ_PS_CONST %08x\n", n, cp->file[0x2307], cp->file[0x2308]);
                 std::fprintf(stderr, "[replay show] event %zu: VTE %08x clip %08x mode %08x depth info %08x depthcontrol %08x vtx %08x woff %08x; viewport scale %g %g %g offset %g %g %g\n", n,
                              cp->file[X::CTX::PA_CL_VTE_CNTL], cp->file[X::CTX::PA_CL_CLIP_CNTL], cp->file[X::CTX::PA_SU_SC_MODE_CNTL],
                              cp->file[X::CTX::RB_DEPTH_INFO], cp->file[X::CTX::RB_DEPTHCONTROL], cp->file[X::CTX::PA_SU_VTX_CNTL],
