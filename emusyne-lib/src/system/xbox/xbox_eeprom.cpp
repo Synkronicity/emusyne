@@ -207,6 +207,7 @@ bool apply_console_settings(std::array<u8, 256> &eeprom, const console_settings 
     if (settings.audio_mode >= 1 && settings.audio_mode <= 3) audio = (audio & ~0xffu) | static_cast<u32>(settings.audio_mode == 2 ? 1 : settings.audio_mode == 3 ? 2 : 0);
     if (settings.digital_audio >= 1 && settings.digital_audio <= 3)
         audio = (audio & ~0x00030000u) | (settings.digital_audio == 2 ? 0x00010000u : settings.digital_audio == 3 ? 0x00030000u : 0u);
+    if (settings.language >= 1 && settings.language <= 9) put32(&eeprom[0x90], static_cast<u32>(settings.language));
     put32(&eeprom[0x94], video);
     put32(&eeprom[0x98], audio);
     if (settings.time_zone == 1 && zone) {
