@@ -10955,7 +10955,14 @@ void imgui_emusyne_app::render_settings_page_systems()
 
 void imgui_emusyne_app::render_load_error()
 {
-    if (!show_load_error) load_error_enable_mode.clear();
+    if (!show_load_error) {
+        load_error_enable_mode.clear();
+        load_error_whp = false;
+    }
+    if (load_error_whp) {
+        whp_poll();
+        load_error_message = whp_text();
+    }
     // The console interface draws its own: a controller cannot work this modal.
     if (console.active) { console.render_load_error(*this); return; }
     if (show_load_error) ImGui::OpenPopup("Cannot open machine");
@@ -10963,10 +10970,34 @@ void imgui_emusyne_app::render_load_error()
                                ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.2f, 1.0f), "%s", load_error_title.c_str());
         ImGui::Spacing();
+        if (load_error_whp) {
+            ImGui::TextUnformatted(whp_setup::title(whp_reason).c_str());
+            ImGui::Spacing();
+        }
         ImGui::PushTextWrapPos(520.0f);
         ImGui::TextWrapped("%s", load_error_message.c_str());
         ImGui::PopTextWrapPos();
         ImGui::Spacing();
+        if (load_error_whp) {
+            using whp_setup::job_state;
+            const job_state job = whp_job.state();
+            if (whp_reason == whp_setup::reason::restart_pending && job != job_state::running) {
+                if (ImGui::Button("Restart now", ImVec2(120, 0))) whp_restart();
+                ImGui::SameLine();
+                if (ImGui::Button("Later", ImVec2(100, 0))) {
+                    show_load_error = false;
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::EndPopup();
+                return;
+            }
+            if (whp_setup::offers_enable(whp_reason, whp_known)) {
+                ImGui::BeginDisabled(job == job_state::running);
+                if (ImGui::Button(whp_setup::enable_label)) whp_setup::start_enable(whp_job);
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+            }
+        }
         if (!load_error_enable_mode.empty()) {
             if (ImGui::Button("Turn it on", ImVec2(110, 0))) {
                 settings.set_development_mode_enabled(load_error_enable_mode.c_str(), true);
@@ -14965,6 +14996,56 @@ static bool gui_system_chosen(jsm::systems system, const AppSettings &settings)
 
 // The PC and the Xbox run in the resident VM, as do the Dreamcast and the Xbox 360 on Apple Silicon. Without it
 // Emusyne still starts (its saves, settings and library need none); such a machine says why as it is loaded.
+void imgui_emusyne_app::whp_refresh()
+{
+    long long asked = 0;
+    try { asked = std::stoll(settings.get_setting_string("whp_restart_asked_at", "0")); } catch (...) {}
+    whp_known = whp_setup::read_facts(asked);
+    whp_reason = whp_setup::why(whp_known);
+    whp_known_read = true;
+}
+
+// The enable's outcome, once: a restart it asks for is kept, so the next start knows until Windows restarts.
+void imgui_emusyne_app::whp_poll()
+{
+    if (!whp_known_read) whp_refresh();
+    const whp_setup::job_state now = whp_job.state();
+    if (now == whp_seen) return;
+    whp_seen = now;
+    if (now == whp_setup::job_state::restart_needed) {
+        const long long seconds = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        if (!whp_setup::test_unavailable()) settings.set_setting_string("whp_restart_asked_at", std::to_string(seconds));
+        whp_known.restart_pending = true;
+        whp_reason = whp_setup::reason::restart_pending;
+    }
+}
+
+std::string imgui_emusyne_app::whp_text() const
+{
+    using whp_setup::job_state;
+    switch (whp_job.state()) {
+    case job_state::running:
+        return "Waiting for Windows: answer its permission prompt, then Windows turns the feature on. This can take a "
+               "few minutes.";
+    case job_state::failed: return whp_setup::failure_text(whp_job.exit_code());
+    default: break;
+    }
+    std::string text = whp_setup::explanation(whp_reason, whp_known);
+    if (whp_job.state() == job_state::declined)
+        text += "\n\nWindows did not get an administrator's permission, so nothing was changed.";
+    if (!whp_restart_error.empty()) text += "\n\n" + whp_restart_error;
+    return text;
+}
+
+void imgui_emusyne_app::whp_restart()
+{
+    settings.save();
+    whp_restart_error.clear();
+    if (whp_setup::restart_windows(whp_restart_error) && whp_setup::test_unavailable())
+        whp_restart_error = "(Test env: Windows was not restarted.)";
+}
+
 bool imgui_emusyne_app::machine_can_run(jsm::systems system)
 {
     // A build whose host runs these machines in a VM (WHP, KVM, HVF) needs the VM for them, with no fallback.
@@ -14977,6 +15058,14 @@ bool imgui_emusyne_app::machine_can_run(jsm::systems system)
     std::fprintf(stderr, "[emusyne] %s cannot run: %s\n", AppSettings::sys_to_label(system), el1::unavailable_reason);
     load_error_title = std::string(AppSettings::sys_to_label(system)) + " cannot run on this PC yet.";
     load_error_message = el1::unavailable_reason;
+    load_error_whp = whp_setup::supported() && x86;
+    if (load_error_whp) {
+        whp_refresh();
+        whp_job.reset();
+        whp_seen = whp_job.state();
+        load_error_message = whp_text();
+        std::fprintf(stderr, "[whp] shown: %s\n", whp_setup::title(whp_reason).c_str());
+    }
     show_load_error = true;
     return false;
 }
@@ -18461,6 +18550,24 @@ void imgui_emusyne_app::render_first_run_screen()
     ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.5f); // larger heading
     ImGui::TextUnformatted("No existing profile found");
     ImGui::PopFont();
+    // The Xbox and the PC need the Windows Hypervisor Platform: when it is not there, why, and its feature turned on
+    // or Windows restarted from here (the controller's Start does the same).
+    const bool whp_missing = whp_setup::supported() && !resident_ready && !legacy_requested;
+    bool whp_restart_offer = false, whp_enable_offer = false;
+    if (whp_missing) {
+        whp_poll();
+        const bool running = whp_job.state() == whp_setup::job_state::running;
+        whp_restart_offer = !running && whp_reason == whp_setup::reason::restart_pending;
+        whp_enable_offer = !running && !whp_restart_offer && whp_setup::offers_enable(whp_reason, whp_known);
+        ImGui::SeparatorText("Xbox and PC");
+        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "%s", whp_setup::title(whp_reason).c_str());
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextDisabled("%s", whp_text().c_str());
+        ImGui::PopTextWrapPos();
+        if (whp_restart_offer && ImGui::Button("Restart now")) whp_restart();
+        if (whp_enable_offer && ImGui::Button(whp_setup::enable_label)) whp_setup::start_enable(whp_job);
+        ImGui::Spacing();
+    }
     if (console.available) {
         ImGui::Spacing();
         ImGui::Checkbox("Full GUI", &first_run_full_gui);
@@ -18524,6 +18631,8 @@ void imgui_emusyne_app::render_first_run_screen()
     if (gp::any()) {
         ImGui::TextDisabled(console.available ? "Controller: A Next, X Portable/Installed, Y Full GUI, B Quit"
                                               : "Controller: A Next, X Portable/Installed, B Quit");
+        if (whp_restart_offer) ImGui::TextDisabled("Controller: Start restarts Windows");
+        if (whp_enable_offer) ImGui::TextDisabled("Controller: Start turns on Windows Hypervisor Platform");
         if (choosing_systems)
             ImGui::TextDisabled(first_run_system_choice == 2
                                     ? "Systems: the D-pad moves and picks, RB turns one on or off, LB all or none"
@@ -18578,6 +18687,10 @@ void imgui_emusyne_app::render_first_run_screen()
             any_system = any_system_on();
         }
         if (console.available && gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_NORTH)) first_run_full_gui = !first_run_full_gui;
+        if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_START)) {
+            if (whp_restart_offer) whp_restart();
+            else if (whp_enable_offer) whp_setup::start_enable(whp_job);
+        }
         if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_WEST)) first_run_portable = !first_run_portable;
         if (any_system && gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_SOUTH)) choose(chosen_mode());
         else if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_EAST)) done = true;
@@ -21655,11 +21768,12 @@ int main(int argc, char** argv)
     bool request_el1 = !authoring && (explicit_el1 || (el1::default_resident() && !request_legacy));
     // Without the hypervisor, Emusyne still starts: saves, settings and the library need none, and a machine that
     // needs it says why as it is loaded (machine_can_run). Asked for by name (--el1, --whp), it must be there.
-    if (request_el1 && !explicit_el1 && !el1::available()) {
+    if (request_el1 && !explicit_el1 && (!el1::available() || whp_setup::test_unavailable())) {
         std::fprintf(stderr, "[emusyne] no resident VM; the machines that need one cannot run: %s\n",
                      el1::unavailable_reason);
         request_el1 = false;
     }
+    if (!authoring) whp_setup::log_startup(request_el1);
     if (!authoring && !el1::allow_execution_mode(!request_el1)) {
         // Started from Explorer, its console closes with the process: say it in a window too.
         tinyfd_messageBox("Emusyne cannot start", el1::unavailable_reason, "ok", "error", 1);
