@@ -135,13 +135,46 @@ constexpr VkFormat PACKED10_FORMAT = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
 // each colour target's scale (std430: a float array straight after the primitive's word).
 constexpr u32 ALU_BYTES = 512 * 16, FETCH_AT = ALU_BYTES, VERTEX_BASE_AT = FETCH_AT + 192 * 4,
               TEXTURE_BINDING_AT = VERTEX_BASE_AT + 96 * 4, ALPHA_AT = TEXTURE_BINDING_AT + 32 * 4, GUARDS_AT = ALPHA_AT + 8,
-              WINDOW_AT = ALPHA_AT + 16, PRIMITIVE_AT = ALPHA_AT + 24, COLOR_SCALE_AT = ALPHA_AT + 28, LOOPS_AT = ALPHA_AT + 44, CLAMP_AT = LOOPS_AT + 32 * 4, GUARDS_HI_AT = CLAMP_AT + 4, CONSTANT_BYTES = GUARDS_HI_AT + 8;
+              WINDOW_AT = ALPHA_AT + 16, PRIMITIVE_AT = ALPHA_AT + 24, COLOR_SCALE_AT = ALPHA_AT + 28, LOOPS_AT = ALPHA_AT + 44, CLAMP_AT = LOOPS_AT + 32 * 4, GUARDS_HI_AT = CLAMP_AT + 4, FETCH_FAST_AT = (GUARDS_HI_AT + 8 + 15) & ~15u,
+              CONSTANT_BYTES = FETCH_FAST_AT + 32 * 16;
 constexpr u32 TEXTURE_BINDINGS = 16, MAX_COMMANDS = 256;
 // The compute passes' descriptor sets a batch may take besides its draws': a resolve's encode into
 // its destination's GPU copy, a pending texture's decode (xenos_resolve.comp, xenos_untile.comp).
 constexpr u32 COMPUTE_SETS = 8 * MAX_COMMANDS;
 // EDRAM copies by drawing: a set each source of each copy (two images and the regions).
 constexpr u32 COPY_SETS = 4 * MAX_COMMANDS;
+
+// xenos_ops.glsl's fetch_fast: each texture slot's fetch constant worked out once a draw rather than at
+// each fetch (xenos_fetch_result, xenos_lod): x bit 0 where xenos_texel_signs only scales the texel,
+// bits 1-12 then the constant's swizzle over the image's own components (xenos_format_channels's
+// missing components folded in); y that scale; z the LOD bias (dword 4 bits 12-21, signed, 1/32nds).
+// The same rules as xenos_texel_signs, xenos_format_channels and xenos_lod, which keep the rest.
+void fetch_fast_of(const u32 *fetch, u8 *to) {
+    for (u32 slot = 0; slot < 32; ++slot) {
+        const u32 *w = fetch + 6 * slot;
+        const u32 format = w[1] & 0x3f;
+        const auto in = [format](std::initializer_list<u32> list) { return std::find(list.begin(), list.end(), format) != list.end(); };
+        std::array<u32, 4> channel{0, 1, 2, 3};
+        if (format <= 2 || in({8, 9, 22, 23, 24, 27, 30, 33, 36, 58, 59})) channel = {0, 0, 0, 0};
+        else if (in({10, 25, 28, 31, 34, 37, 49, 60})) channel = {0, 1, 1, 1};
+        else if (in({4, 5, 16, 17, 55, 56, 57})) channel = {0, 1, 2, 2};
+        const bool decoded = in({24, 25, 26, 7, 54, 16, 17, 55, 56});
+        const i32 adjust = static_cast<i32>(w[3] << 13) >> 26;
+        const u32 signs = (w[0] >> 2) & 0xff;
+        const bool integer = w[3] & 1, float_format = in({22, 23, 27, 28, 29, 30, 31, 32, 36, 37, 38});
+        const bool plain = decoded || (signs == 0 && !integer) || float_format;
+        const float scale = decoded || !adjust ? 1.0f : std::ldexp(1.0f, adjust);
+        const u32 swizzle = w[3] >> 1;
+        u32 composed = 0;
+        for (u32 i = 0; i < 4; ++i) {
+            const u32 sel = (swizzle >> (3 * i)) & 7;
+            composed |= (sel < 4 ? channel[sel] : sel == 5 ? 5u : 4u) << (3 * i);
+        }
+        const float bias = static_cast<float>(static_cast<i32>(w[4] << 10) >> 22) / 32.0f;
+        const u32 v[4] = {(plain ? 1u : 0u) | composed << 1, std::bit_cast<u32>(scale), std::bit_cast<u32>(bias), 0};
+        std::memcpy(to + 16 * slot, v, sizeof v);
+    }
+}
 
 // xenos_resolve.comp's and xenos_untile.comp's push constants.
 // xenos_colour_sample.comp's push constants.
@@ -5675,6 +5708,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         std::memset(k, 0, CONSTANT_BYTES);
         std::memcpy(k, c.alu.data(), ALU_BYTES);
         std::memcpy(k + FETCH_AT, c.fetch.data(), 192 * 4);
+        fetch_fast_of(c.fetch.data(), k + FETCH_FAST_AT);
         std::memcpy(k + VERTEX_BASE_AT, vertex_base.data(), 96 * 4);
         const u32 met[2] = {static_cast<u32>(c.vs_met), 0}, met_hi[2] = {static_cast<u32>(c.vs_met >> 32), 0};
         std::memcpy(k + GUARDS_AT, met, sizeof met);
@@ -6220,6 +6254,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         auto *k = static_cast<u8 *>(constants.mapped);
         std::memcpy(k, c.alu.data(), ALU_BYTES);
         std::memcpy(k + FETCH_AT, c.fetch.data(), 192 * 4);
+        fetch_fast_of(c.fetch.data(), k + FETCH_FAST_AT);
         std::memcpy(k + VERTEX_BASE_AT, vertex_base.data(), 96 * 4);
         std::memcpy(k + TEXTURE_BINDING_AT, textures[n].binding.data(), 32 * 4);
         const u32 alpha[2] = {c.reg(CTX::RB_COLORCONTROL) & 0xf, c.reg(CTX::RB_ALPHA_REF)};

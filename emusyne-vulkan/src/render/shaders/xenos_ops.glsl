@@ -16,6 +16,7 @@ layout(std430, set = 0, binding = 1) readonly buffer xenos_constants_block {
     uint loops[32];           // the loop constants (0x4908-0x4927): count bits 0-7, aL's start 8-15, its step 16-23
     uint color_clamp;         // target i held as half floats, its colour as its own format holds it: bit i 2:10:10:10 unsigned normalised, 4 + i 7e3, 8 + i 16:16:16:16 fixed; 12 + i an 8:8:8:8 gamma target's (its colour gamma-encoded)
     uint guards_met_hi[2];    // each stage's guards 32-63 met (guards_met: 0-31)
+    uvec4 fetch_fast[32];     // each texture slot's fetch worked out once a draw (xenos_fetch_result, xenos_lod)
 } xenos_constants;
 
 layout(set = 1, binding = 0) uniform sampler2D xenos_textures[16];
@@ -286,12 +287,34 @@ vec4 xenos_texel_signs(const uint slot, const vec4 texel) {
     return r * scale;
 }
 
+// A texture fetch's result from what was sampled: the constant's component signs and exponent adjust
+// (xenos_texel_signs), then its swizzle (dword 3, bits 1-12). The renderer works each slot out once a
+// draw (fetch_fast; xenos_renderer_vk.cpp fetch_fast_of): x bit 0 where the signs only scale (no
+// signs and not integer, a float format, or one decoded with its signs already), bits 1-12 then the
+// swizzle over the image's own components (the format's missing ones folded in); y that scale. That
+// case is one multiply here, the rest as before. Far Cry 3's lighting shader (~126 fetches a pixel)
+// spent more than half its time on them.
+vec4 xenos_fetch_result(const uint slot, const vec4 sampled) {
+    const uvec4 f = xenos_constants.fetch_fast[slot];
+    vec4 t;
+    uint swizzle;
+    if ((f.x & 1u) != 0u) {
+        t = sampled * uintBitsToFloat(f.y);
+        swizzle = f.x >> 1;
+    } else {
+        t = xenos_texel_signs(slot, sampled);
+        swizzle = xenos_constants.fetch[6u * slot + 3u] >> 1;
+    }
+    return vec4(xenos_select(t, swizzle & 7u), xenos_select(t, (swizzle >> 3) & 7u), xenos_select(t, (swizzle >> 6) & 7u),
+                xenos_select(t, (swizzle >> 9) & 7u));
+}
+
 // A sample at the fetch's level of detail (Xenia's notes): the fetch constant's bias (dword 4 bits
-// 12-21, signed, 1/32nds), the fetch's own (lod.x), and set_tex_lod's register LOD where the fetch asks
+// 12-21, signed, 1/32nds: fetch_fast's z), the fetch's own (lod.x), and set_tex_lod's register LOD where the fetch asks
 // (lod.z; reg.x); explicit where the fetch does not use the computed LOD (lod.y, and always in a vertex
 // shader), else a bias on the computed one. The constant's mip range (dword 4 bits 2-9) is the sampler's.
 float xenos_lod(const uint slot, const vec4 lod, const vec4 reg) {
-    return float(int(xenos_constants.fetch[6u * slot + 4u] << 10) >> 22) / 32.0 + lod.x + (lod.z != 0.0 ? reg.x : 0.0);
+    return uintBitsToFloat(xenos_constants.fetch_fast[slot].z) + lod.x + (lod.z != 0.0 ? reg.x : 0.0);
 }
 vec4 xenos_sample(const uint b, const uint slot, const vec2 uv, const vec4 lod, const vec4 reg) {
     const float l = xenos_lod(slot, lod, reg);
@@ -309,10 +332,7 @@ vec4 xenos_texture_2d(const uint slot, const vec4 coord, const uint denormalized
     vec2 uv = coord.xy;
     if (denormalized != 0u) uv /= size;
     uv += offset.xy / size;
-    const vec4 t = xenos_texel_signs(slot, xenos_sample(xenos_constants.texture_binding[slot], slot, uv, lod, reg));
-    const uint swizzle = xenos_constants.fetch[6u * slot + 3u] >> 1;
-    return vec4(xenos_select(t, swizzle & 7u), xenos_select(t, (swizzle >> 3) & 7u), xenos_select(t, (swizzle >> 6) & 7u),
-                xenos_select(t, (swizzle >> 9) & 7u));
+    return xenos_fetch_result(slot, xenos_sample(xenos_constants.texture_binding[slot], slot, uv, lod, reg));
 }
 
 // A 2D fetch with the gradients setGradientH (along x) and setGradientV (along y) set, in the
@@ -327,10 +347,7 @@ vec4 xenos_texture_2d_grad(const uint slot, const vec4 coord, const uint denorma
         dy /= size;
     }
     uv += offset.xy / size;
-    const vec4 t = xenos_texel_signs(slot, textureGrad(xenos_textures[b], uv, dx, dy));
-    const uint swizzle = xenos_constants.fetch[6u * slot + 3u] >> 1;
-    return vec4(xenos_select(t, swizzle & 7u), xenos_select(t, (swizzle >> 3) & 7u), xenos_select(t, (swizzle >> 6) & 7u),
-                xenos_select(t, (swizzle >> 9) & 7u));
+    return xenos_fetch_result(slot, textureGrad(xenos_textures[b], uv, dx, dy));
 }
 
 // getCompTexLOD (fetch opcode 17): the LOD the texture unit computes at the coordinates, in x
@@ -403,10 +420,7 @@ vec4 xenos_texture_cube(const uint slot, const vec4 coord, const uint denormaliz
 #else
     const vec4 sampled = lod.y != 0.0 ? textureLod(xenos_textures[b], uv, l) : textureGrad(xenos_textures[b], uv, dx * exp2(l), dy * exp2(l));
 #endif
-    const vec4 t = xenos_texel_signs(slot, sampled);
-    const uint swizzle = xenos_constants.fetch[6u * slot + 3u] >> 1;
-    return vec4(xenos_select(t, swizzle & 7u), xenos_select(t, (swizzle >> 3) & 7u), xenos_select(t, (swizzle >> 6) & 7u),
-                xenos_select(t, (swizzle >> 9) & 7u));
+    return xenos_fetch_result(slot, sampled);
 }
 
 // A 3D or stacked texture's fetch: the renderer stacks its slices as the cube's faces (slice n in
@@ -441,10 +455,7 @@ vec4 xenos_texture_3d(const uint slot, const vec4 coord, const uint denormalized
     const float margin = min(0.5 * exp2(ceil(level)) / rows, 0.5);
     const float v = clamp(c.y, margin, 1.0 - margin);
     const vec2 uv0 = vec2(c.x, (s0 + v) / depth), uv1 = vec2(c.x, (s1 + v) / depth);
-    const vec4 t = xenos_texel_signs(slot, mix(xenos_sample(b, slot, uv0, lod, reg), xenos_sample(b, slot, uv1, lod, reg), between ? w - s0 : 0.0));
-    const uint swizzle = xenos_constants.fetch[6u * slot + 3u] >> 1;
-    return vec4(xenos_select(t, swizzle & 7u), xenos_select(t, (swizzle >> 3) & 7u), xenos_select(t, (swizzle >> 6) & 7u),
-                xenos_select(t, (swizzle >> 9) & 7u));
+    return xenos_fetch_result(slot, mix(xenos_sample(b, slot, uv0, lod, reg), xenos_sample(b, slot, uv1, lod, reg), between ? w - s0 : 0.0));
 }
 
 // A 3D or cube fetch with the gradients setGradientH and setGradientV set (Just Cause's 3D): the level from them, over

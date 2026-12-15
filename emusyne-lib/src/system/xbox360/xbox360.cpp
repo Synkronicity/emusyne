@@ -4297,13 +4297,22 @@ u32 core::finish_frame() {
                 const u64 seq = shown_seq.load(std::memory_order_acquire);
                 const u64 n = std::min<u64>(seq - std::min(rt_stats_shown, seq), perf_report::FRAME_RING);
                 double sum = 0, worst = 0;
+                // And how many scan-outs each took (1, 2, 3, 4, 5 or more): a game presenting every nth vblank
+                // never shows one in fewer (Far Cry 3's cage: 3, so 20 a second at most).
+                u64 by[5]{};
+                const u64 period = xenos_gpu.frame_period.load(std::memory_order_relaxed);
+                const double scan_ms = static_cast<double>(period >> 16) / static_cast<double>(std::max<u64>(period & 0xffff, 1)) / 3.2e6;
                 for (u64 i = seq - n; i < seq; ++i) {
                     const double ms = std::bit_cast<float>(shown_ms[i % perf_report::FRAME_RING].load(std::memory_order_relaxed));
                     sum += ms;
                     worst = std::max(worst, ms);
+                    if (scan_ms > 0) ++by[std::min<u64>(4, static_cast<u64>(std::max(1.0, ms / scan_ms + 0.5)) - 1)];
                 }
                 if (n)
-                    std::fprintf(stderr, "[xbox360 real time]   shown frames: %llu, mean %.1f ms, longest %.1f ms\n", static_cast<unsigned long long>(n), sum / static_cast<double>(n), worst);
+                    std::fprintf(stderr, "[xbox360 real time]   shown frames: %llu, mean %.1f ms, longest %.1f ms; by scan-outs: 1 %llu, 2 %llu, 3 %llu, 4 %llu, 5+ %llu\n",
+                                 static_cast<unsigned long long>(n), sum / static_cast<double>(n), worst, static_cast<unsigned long long>(by[0]),
+                                 static_cast<unsigned long long>(by[1]), static_cast<unsigned long long>(by[2]), static_cast<unsigned long long>(by[3]),
+                                 static_cast<unsigned long long>(by[4]));
                 rt_stats_shown = seq;
             }
             // The cycle tally: each thread's cycles emulated over the stretch (its instructions, each
