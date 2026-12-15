@@ -114,7 +114,19 @@ void main() {
 #else
     const int s = 0;
 #endif
-    const ivec2 here = ivec2(floor(gl_FragCoord.xy)) * dest_scale + place(s, dest_scale) + offset.xy;
+    ivec2 here = ivec2(floor(gl_FragCoord.xy)) * dest_scale + place(s, dest_scale) + offset.xy;
+#if DEPTH == 2 || DEPTH == 3
+    // Between a depth target and a colour one, the halves of each tile exchanged: a depth target's samples sit in
+    // an EDRAM tile (80 samples across) with its left and right 40 samples the other way round from a 32-bit
+    // colour target's (Xenia's notes on the EDRAM layout). Far Cry 3 shows it: it puts its depth and stencil back
+    // by drawing them as colour over the depth target's tiles in 32 rectangles 40 pixels wide, each pair's texture
+    // columns exchanged, so that the depth target reads them the right way round. Carried over straight (to
+    // 2026-12-14) every other 40 columns of its depth and stencil were their neighbours': its lights tested the
+    // wrong stencil in stripes, its forward passes over the deferred ones (hair, leaves) failed their depth tests
+    // and the deferred pass's emissive reading of their material code showed, white, from the cage scene on.
+    // (The regions are whole tiles, the source's tile width 80 samples: its place in the tile is here.x mod 80.)
+    here.x += (here.x % 80) < 40 ? 40 : -40;
+#endif
     const ivec2 pixel = here / source_scale;
     const int sample_index = index_of(here - pixel * source_scale, source_scale);
 #if SOURCE_MS
