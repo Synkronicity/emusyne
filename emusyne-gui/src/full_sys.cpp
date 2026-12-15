@@ -1,6 +1,7 @@
 #include <cassert>
 #include <cstdio>
 #include "qcow2_host.h"
+#include "legacy_text.h"
 #include "helpers/console_diagnostics.h"
 #include <iostream>
 #include <filesystem>
@@ -2547,9 +2548,16 @@ void full_system::apply_core_options(AppSettings &settings, const char *core_key
     port_layout_key = compute_port_layout_key();
     if (!port_layout_key.empty())
         settings.move_game_settings(core_key, legacy_game_settings_id().c_str(), game_settings_id().c_str());
+    // An older Windows build keyed a game whose name has letters outside ASCII by those letters in the ANSI code page.
+    if (const std::string ansi_key = legacy_text::to_ansi(port_layout_key); !ansi_key.empty()) {
+        settings.move_game_settings(core_key, hash16(ansi_key).c_str(), game_settings_id().c_str());
+        settings.move_game_port_layout(sys->kind, ansi_key, port_layout_key);
+    }
     // A saved machine started with no game keeps its own last ports (its dashboard's); with a game in, the bundle's
     // ports never count. Only a layout the user chose for this game may hold a light gun.
     const std::string game_id = peripheral_profile_game_id();
+    if (const std::string ansi_id = legacy_text::to_ansi(game_id); !ansi_id.empty())
+        settings.move_game_peripheral_profile_selection(sys->kind, ansi_id, game_id);
     bool have_layout = false, users_layout = false;
     if (settings.has_game_peripheral_profile_selection(sys->kind, game_id))
         users_layout = have_layout = settings.get_peripheral_profile(sys->kind, game_id, profile);
@@ -2595,6 +2603,22 @@ void full_system::apply_core_options(AppSettings &settings, const char *core_key
 
     state_save_dir = core_saves_dir;
     sram_save_dir = core_saves_dir;
+    // An older Windows build wrote a game's saved states through miniz, which takes UTF-8 names, with the game's name
+    // in the ANSI code page: a letter outside ASCII became U+FFFD in the file's name. Such a file takes its game's
+    // name now, once.
+    for (i32 slot = 0; slot < 10; ++slot) {
+        char wanted[600];
+        get_slot_path(wanted, sizeof(wanted), slot);
+        const std::string old_name = legacy_text::as_zip_writer_named(wanted);
+        if (old_name.empty()) break;
+        std::error_code rename_error;
+        const std::filesystem::path from(old_name), to(std::string{wanted});
+        if (std::filesystem::exists(from, rename_error) && !std::filesystem::exists(to, rename_error)) {
+            std::filesystem::rename(from, to, rename_error);
+            std::fprintf(stderr, "[state] %s: %s\n", wanted,
+                         rename_error ? rename_error.message().c_str() : "renamed from the name an older build gave it");
+        }
+    }
 
     if (pending_sram.valid && pending_sram.ps && !pending_sram.ps->ready_to_use) {
         std::string stem = "bios";
@@ -2837,6 +2861,8 @@ static bool jsst_hex_decode(std::string_view encoded, std::string &value)
         if (high < 0 || low < 0) return false;
         value[i] = static_cast<char>((high << 4) | low);
     }
+    // A path an older Windows build saved in the ANSI code page.
+    value = legacy_text::to_utf8(value);
     return true;
 }
 

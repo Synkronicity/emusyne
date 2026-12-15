@@ -16536,12 +16536,6 @@ bool imgui_emusyne_app::apply_launch_values(std::string &errors)
         else if (startup_machine_path[0] && !startup_has_load)
             errors += "--hdd: a saved machine keeps its own hard disk. Start the game with --load and --hdd instead "
                       "of --machine.\n";
-#if defined(_WIN32)
-        // Windows gives main its arguments in the ANSI code page; the hard disk is opened by a UTF-8 name.
-        else if (std::any_of(startup_hdd.begin(), startup_hdd.end(), [](char c) { return static_cast<unsigned char>(c) >= 0x80; }))
-            errors += "--hdd: " + startup_hdd + ": a hard disk whose path has letters outside ASCII cannot be opened from "
-                      "the command line on Windows yet. Rename it, or the folder it is in.\n";
-#endif
         else if (readable_file("--hdd", startup_hdd) && system == jsm::systems::XBOX &&
                  !qcow2_host::is_xbox_hard_disk(startup_hdd) && !qcow2_host::is_raw_xbox_disk(startup_hdd))
             errors += "--hdd: " + startup_hdd + " is not an Xbox hard disk (a .qcow2, or a raw image).\n";
@@ -21434,8 +21428,24 @@ static std::string android_shared_storage()
 }
 #endif
 
+#if defined(_WIN32)
+#include <windows.h>
+// The console shows this process's text, UTF-8 under the manifest, in its output code page; the shell that started
+// the process shares that console and gets its own code page back at exit.
+static UINT g_shell_output_code_page = 0;
+static void restore_shell_output_code_page() {
+    if (g_shell_output_code_page) SetConsoleOutputCP(g_shell_output_code_page);
+}
+#endif
+
 int main(int argc, char** argv)
 {
+#if defined(_WIN32)
+    if (GetACP() == CP_UTF8 && (g_shell_output_code_page = GetConsoleOutputCP()) != 0 &&
+        g_shell_output_code_page != CP_UTF8 && SetConsoleOutputCP(CP_UTF8))
+        std::atexit(restore_shell_output_code_page);
+    else g_shell_output_code_page = 0;
+#endif
     install_sparse_containers();
 #if defined(__ANDROID__)
     // The headset's activity (EmusyneXrActivity) starts with --xr, its display's rate --xr-hz: a log of its

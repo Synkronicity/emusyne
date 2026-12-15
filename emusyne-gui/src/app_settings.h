@@ -468,6 +468,10 @@ public:
     void save_game_port_layout(jsm::systems system, std::string_view game_key, const peripheral_profile &profile);
     // Deletes the game's layout, its mouse port and its microphone's removal.
     void delete_game_port_layout(jsm::systems system, std::string_view game_key);
+    // A game's layout, mouse and microphone kept under another key (the name an older build keyed it by): moved to
+    // to, unless to has its own.
+    void move_game_port_layout(jsm::systems system, std::string_view from, std::string_view to);
+    void move_game_peripheral_profile_selection(jsm::systems system, std::string_view from, std::string_view to);
     // The port whose light gun the mouse aims in that game ([peripheral.<mode>.game_mouse]): 0..4, -1 not set.
     int get_game_mouse_port(jsm::systems system, std::string_view game_key) const;
     void set_game_mouse_port(jsm::systems system, std::string_view game_key, int port);

@@ -28,6 +28,7 @@
 #endif
 
 #include "app_settings.h"
+#include "legacy_text.h"
 #include "full_sys.h"
 #include "helpers/hardware_catalog.h"
 #include "qcow2_host.h"
@@ -432,6 +433,7 @@ void library_scanner::load_cache() {
     const hardware_catalog &catalog = get_hardware_catalog();
     cached *entry = nullptr;
     while (std::getline(in, line)) {
+        line = legacy_text::to_utf8(line); // a path an older Windows build kept in the ANSI code page
         const std::vector<std::string> f = split_fields(line);
         if (f[0] == "family" && f.size() == 3) {
             entry = &cache[f[1]];

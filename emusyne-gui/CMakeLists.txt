@@ -47,6 +47,8 @@ target_sources(
         src/cpu_profile_controls.cpp
         src/console_ui.cpp
         src/console_ui.h
+        src/legacy_text.cpp
+        src/legacy_text.h
         src/library_scan.cpp
         src/library_scan.h
         src/ui_script.cpp
@@ -230,7 +232,9 @@ if(WIN32)
     target_link_libraries(emusyne-gui PRIVATE ole32 shell32)
     # The update notice's question to GitHub (update_check.cpp).
     target_link_libraries(emusyne-gui PRIVATE winhttp)
-    file(WRITE ${EMUSYNE_GENERATED_DIR}/emusyne_icon.rc "1 ICON \"${EMUSYNE_ICON_DIR}/emusyne.ico\"\n")
+    # The manifest makes the process's ANSI code page UTF-8 (Windows 10 1903 and later): its arguments, environment
+    # and narrow file names carry every letter, as the file dialogs' answers do.
+    file(WRITE ${EMUSYNE_GENERATED_DIR}/emusyne_icon.rc "1 ICON \"${EMUSYNE_ICON_DIR}/emusyne.ico\"\n1 24 \"${CMAKE_CURRENT_SOURCE_DIR}/res/windows/emusyne.manifest\"\n")
     target_sources(emusyne-gui PRIVATE ${EMUSYNE_GENERATED_DIR}/emusyne_icon.rc)
 elseif(NOT ANDROID)
     if(APPLE)
