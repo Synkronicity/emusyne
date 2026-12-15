@@ -2514,6 +2514,11 @@ void imgui_emusyne_app::follow_xbox_render_scale()
     } else {
         if (auto_mode != chosen) xbox_auto_scale.reset();
         auto_mode = chosen;
+        static u32 limit_seen = 0;
+        if (frame_limit != limit_seen) {
+            limit_seen = frame_limit;
+            xbox_auto_scale.restart_look();
+        }
         XBOX::auto_scale::counts counts;
         counts.now_ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count());

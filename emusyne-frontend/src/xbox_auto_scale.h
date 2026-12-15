@@ -56,6 +56,13 @@ struct auto_scale {
     };
     u32 follow(const counts &c, u32 fits, u32 limit = 0);
     void reset() { *this = {}; }
+    void restart_look() {
+        if (trial) cap = trial_from;
+        trial = 0;
+        look = {};
+        last_fps = 0.0;
+        settling = false;
+    }
 
 private:
     u32 shown(u32 fits) const { return cap ? std::min(cap, fits) : fits; }
