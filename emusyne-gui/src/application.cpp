@@ -8968,6 +8968,16 @@ void imgui_emusyne_app::render_settings_page_general()
                               "it keeps to the display's refresh, or follows each frame on a VRR display. Produced frames: "
                               "when each new frame came from the machine. With lows: the average, 1%% and 0.1%% lows and "
                               "the worst frame.");
+        int average = console_ui::perf_average(*this);
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("Frame rate average");
+        ImGui::SameLine(180);
+        ImGui::SetNextItemWidth(330);
+        if (ImGui::Combo("##perf_average", &average, "1/15 second\0" "1/2 second\0" "1 second\0" "10 seconds\0"))
+            settings.set_setting_int("perf_average", average);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+            ImGui::SetTooltip("How long the frame rate is averaged over. Longer is steadier; shorter follows a change "
+                              "sooner. It starts over when fast-forward ends or the timing or frame limit changes.");
     }
 
     ImGui::Spacing();
@@ -18930,6 +18940,25 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             }
         }
 
+        // The frame rate's average starts over when its pace changes: fast-forward on or off, the timing, the
+        // frame limit. A new system or game resets it elsewhere.
+        {
+            static i64 pace_seen = -1;
+            i64 pace = gui_mt ? mt_ff.load(std::memory_order_relaxed) : (ff_held ? 1 : 0);
+            if (fsys->sys) {
+                for (const auto &opt : fsys->sys->options)
+                    if (!std::strcmp(opt.key, "xbox_timing") || !std::strcmp(opt.key, "pc_timing")) pace |= i64(opt.value + 1) << 1;
+#if EMUSYNE_HAS_CORE(xbox)
+                if (fsys->sys->kind == jsm::systems::XBOX)
+                    pace |= i64(static_cast<XBOX::core *>(fsys->sys)->frame_limit.load(std::memory_order_relaxed) + 1) << 16;
+#endif
+            }
+            if (pace != pace_seen) {
+                if (pace_seen >= 0) fsys->restart_fps_average();
+                pace_seen = pace;
+            }
+            fsys->fps_window = console_ui::perf_average_seconds(console_ui::perf_average(*this));
+        }
         fsys->update_fps_meter(ImGui::GetTime());
         // The PC Glide image lives in a Vulkan target, not in the emulated VGA
         // backbuffer. Route every screenshot request through the image that the

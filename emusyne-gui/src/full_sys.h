@@ -700,6 +700,9 @@ public:
     std::atomic<u64> frame_done_ns{0}, frame_done_frame{~0ull};
     void update_fps_meter(double now);
     void reset_fps_meter();
+    // The average starts over (fast-forward ended, the timing changed); the last reading shows until a new one.
+    void restart_fps_average();
+    double fps_window = 10.0; // the frame rate's averaging window in seconds (Settings: Frame rate average)
     double actual_fps{};
     f64 actual_guest_mhz{};
     bool guest_mhz_available{};
@@ -727,6 +730,7 @@ public:
         bool initialized{};
         double run_from{}; // the sample before the first frame ran since the meter began (0: none has run yet)
         u64 run_from_frame{}; // its frame, which had not run: its finishing time is not a frame's
+        bool keep_shown{}; // started over: the last reading stays until the new window has one
     } fps_meter = {};
     framevars get_framevars() const;
     void present();

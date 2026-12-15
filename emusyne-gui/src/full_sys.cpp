@@ -5900,6 +5900,12 @@ void full_system::reset_fps_meter()
     fps_meter = {};
 }
 
+void full_system::restart_fps_average()
+{
+    fps_meter = {};
+    fps_meter.keep_shown = true;
+}
+
 void full_system::update_fps_meter(f64 now)
 {
     if (!sys) {
@@ -5925,8 +5931,10 @@ void full_system::update_fps_meter(f64 now)
         fps_meter.history_times[0] = now;
         fps_meter.initialized = true;
         guest_mhz_available = fv.cpu_cycle_valid;
-        actual_fps = 0.0;
-        actual_guest_mhz = 0.0;
+        if (!fps_meter.keep_shown) {
+            actual_fps = 0.0;
+            actual_guest_mhz = 0.0;
+        }
         return;
     }
 
@@ -5998,10 +6006,12 @@ void full_system::update_fps_meter(f64 now)
         actual_guest_mhz = 0.0;
     }
 
-    // Long enough for several beats of a machine against the display (59.73 Hz on 60.05: one frame
-    // fewer every 3 s), which a shorter count of whole frames reads as either side of the rate.
-    // The window starts no earlier than the sample before the first frame ran (not while the game was starting).
-    constexpr f64 window = 10.0;
+    // The window is a setting. Its default, 10 s, is long enough for several beats of a machine against the display
+    // (59.73 Hz on 60.05: one frame fewer every 3 s), which a shorter count of whole frames reads as either side of the
+    // rate; a shorter one follows a change sooner. It starts no earlier than the sample before the first frame ran
+    // (not while the game was starting). A reading needs half a second of frames, or the whole window if shorter.
+    const f64 window = fps_window > 0.0 ? fps_window : 10.0;
+    const f64 least = std::min(0.5, window);
     if (fps_meter.run_from == 0.0)
         return;
     u32 oldest = fps_meter.history_head, oldest_done = history_len, newest_done = history_len;
@@ -6020,13 +6030,13 @@ void full_system::update_fps_meter(f64 now)
 
     // Between the frames' own finishing times where they are known: whole frames over their own span.
     if (newest_done != history_len && oldest_done != newest_done &&
-        fps_meter.history_done[newest_done] - fps_meter.history_done[oldest_done] >= 0.5) {
+        fps_meter.history_done[newest_done] - fps_meter.history_done[oldest_done] >= least) {
         actual_fps = static_cast<f64>(fps_meter.history_frames[newest_done] - fps_meter.history_frames[oldest_done]) /
                      (fps_meter.history_done[newest_done] - fps_meter.history_done[oldest_done]);
         return;
     }
     const f64 elapsed = now - fps_meter.history_times[oldest];
-    if (elapsed < 0.5)
+    if (elapsed < least)
         return;
     actual_fps = static_cast<f64>(fv.master_frame - fps_meter.history_frames[oldest]) / elapsed;
 }

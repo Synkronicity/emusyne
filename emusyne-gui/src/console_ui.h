@@ -107,6 +107,10 @@ struct console_ui {
     [[nodiscard]] static bool perf_overlay_shown(const imgui_emusyne_app &app);
     [[nodiscard]] static int perf_numbers(const imgui_emusyne_app &app);
     [[nodiscard]] static int perf_graph(const imgui_emusyne_app &app);
+    // The frame rate's averaging window: 0 1/15 s, 1 1/2 s, 2 1 s, 3 10 s (the default).
+    [[nodiscard]] static int perf_average(const imgui_emusyne_app &app);
+    [[nodiscard]] static double perf_average_seconds(int choice);
+    static constexpr const char *perf_average_names[]{"1/15 second", "1/2 second", "1 second", "10 seconds"};
     // What the overlay shows now: the numbers' level (0 none), and the graph's.
     [[nodiscard]] int stats_level(imgui_emusyne_app &app) const { return perf_overlay_shown(app) ? perf_numbers(app) : 0; }
     [[nodiscard]] int graph_level(imgui_emusyne_app &app) const { return perf_overlay_shown(app) ? perf_graph(app) : 0; }
