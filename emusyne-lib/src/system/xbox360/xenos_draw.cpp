@@ -313,14 +313,52 @@ u64 kept_one_key(texture_index &idx, std::unordered_map<u64, texture_index::seen
     const auto seen = run.find(where);
     bool reuse = seen != run.end() && (!logged || log.unwritten(ram + at, n, seen->second.stamp));
     static const bool verify = test_env("XBOX360_VERIFY_WRITE_LOG") != nullptr;
+    // With the check, each region's bytes as hashed kept beside its key: a miss shows what changed.
+    static std::unordered_map<u64, std::vector<u8>> verify_bytes;
+    // A mismatch whose pages show a store or note now (the log no longer vouches for them) is a store that came
+    // after the log was asked, landing while the check hashed: as the GPU reading before it, not a miss.
+    if (reuse && logged && verify && XXH3_64bits_withSeed(ram + at, n, seed) != seen->second.key &&
+        (std::atomic_thread_fence(std::memory_order_acquire), !log.unwritten(ram + at, n, seen->second.stamp))) {
+        static std::atomic<u64> raced{0};
+        const u64 k = raced.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((k & (k - 1)) == 0) std::fprintf(stderr, "[xenos draw] the write log's check raced a store (%llu so far): not a miss\n", static_cast<unsigned long long>(k));
+        reuse = false;
+    }
     if (reuse && logged && verify && XXH3_64bits_withSeed(ram + at, n, seed) != seen->second.key) {
         ++idx.log_missed;
-        std::fprintf(stderr, "[xenos draw] the RAM write log missed a write: %s at %08x (%u bytes)\n", what, at, n);
+        std::fprintf(stderr, "[xenos draw] the RAM write log missed a write: %s at %08x (%u bytes); hashed at stamp %llu, the log now at %llu\n",
+                     what, at, n, static_cast<unsigned long long>(seen->second.stamp), static_cast<unsigned long long>(log.stamp()));
+        if (const auto old = verify_bytes.find(where); old != verify_bytes.end() && old->second.size() == n) {
+            // The bytes that changed: how many, their 128-byte lines, the first few words before and after.
+            u32 changed = 0, lines = 0, first = n, last = 0, shown = 0;
+            for (u32 i = 0; i < n; i += 128) {
+                bool line = false;
+                for (u32 j = i; j < std::min(n, i + 128); ++j)
+                    if (old->second[j] != ram[at + j]) {
+                        ++changed, line = true, first = std::min(first, j), last = j;
+                    }
+                lines += line;
+            }
+            std::fprintf(stderr, "[xenos draw]   %u bytes changed in %u 128-byte lines, +%x to +%x;", changed, lines, first, last);
+            for (u32 j = first & ~3u; j + 4 <= n && shown < 8; j += 4) {
+                u32 a, b;
+                std::memcpy(&a, old->second.data() + j, 4);
+                std::memcpy(&b, ram + at + j, 4);
+                if (a != b) {
+                    std::fprintf(stderr, " +%x %08x->%08x", j, __builtin_bswap32(a), __builtin_bswap32(b));
+                    ++shown;
+                }
+            }
+            std::fprintf(stderr, "\n");
+        }
         // The layer's view of each of its pages.
         for (u32 p = at & ~4095u; p < at + n; p += 4096) {
             char audit[256];
             PPC::host_mmu::write_log_audit(p, audit, sizeof audit);
-            std::fprintf(stderr, "[xenos draw]   %s\n", audit);
+            const auto h = log.history(ram + p);
+            std::fprintf(stderr, "[xenos draw]   %s; mark %llu, noted %llu, folded %llu (session %u of %u), armed %llu, stored %llu\n", audit,
+                         static_cast<unsigned long long>(h.mark), static_cast<unsigned long long>(h.noted), static_cast<unsigned long long>(h.folded),
+                         h.fold_session, h.session, static_cast<unsigned long long>(h.armed), static_cast<unsigned long long>(h.stored));
         }
         reuse = false;
     }
@@ -343,8 +381,15 @@ u64 kept_one_key(texture_index &idx, std::unordered_map<u64, texture_index::seen
         static std::map<std::string, std::array<u64, 3>> by_what; // hashes, bytes, ticks
         static std::map<std::pair<u32, u32>, u64> places;
         static u64 total = 0;
-        // Why hashed: never seen here (or the run cleared), or the write log saw a store since.
-        auto &w = by_what[std::string(what) + (seen == run.end() ? " (new)" : " (written)")];
+        // Why hashed: never seen here (or the run cleared), or why the write log did not vouch for it.
+        static const char *const why_names[] = {" (trusted?)", " (no session)", " (cooling)", " (unwatched)", " (unarmed)", " (stored)", " (marked)"};
+        const int why = seen == run.end() ? -1 : log.untrusted_why(ram + at, n, seen->second.stamp);
+        auto &w = by_what[std::string(what) + (why < 0 ? " (new)" : why_names[why])];
+        // The pages a store was caught on, each counted once a hash.
+        static std::map<u32, u64> stored_pages;
+        if (why == 5)
+            for (u32 page = at & ~4095u; page < at + n; page += 4096)
+                if (log.untrusted_why(ram + page, 1, seen->second.stamp) == 5) ++stored_pages[page];
         ++w[0], w[1] += n, w[2] += h1 - h0;
         ++places[{at, n}];
         if ((total += n) >= (u64{4} << 30)) {
@@ -355,6 +400,17 @@ u64 kept_one_key(texture_index &idx, std::unordered_map<u64, texture_index::seen
             std::vector<std::pair<u64, std::pair<u32, u32>>> top;
             for (const auto &[place, times] : places) top.push_back({times * place.second, place});
             std::sort(top.rbegin(), top.rend());
+            const auto ls = log.stats();
+            std::fprintf(stderr, "\n[xenos hash]   the write log: %llu sessions, %llu pages folded, %llu cooled, %llu watched",
+                         static_cast<unsigned long long>(ls.sessions), static_cast<unsigned long long>(ls.folded),
+                         static_cast<unsigned long long>(ls.cooled), static_cast<unsigned long long>(ls.watched_pages));
+            std::vector<std::pair<u64, u32>> sp;
+            for (const auto &[page, times] : stored_pages) sp.push_back({times, page});
+            std::sort(sp.rbegin(), sp.rend());
+            std::fprintf(stderr, "\n[xenos hash]   %zu pages stored on; the most:", sp.size());
+            for (size_t i = 0; i < sp.size() && i < 12; ++i)
+                std::fprintf(stderr, " %08x x%llu;", sp[i].second, static_cast<unsigned long long>(sp[i].first));
+            stored_pages.clear();
             std::fprintf(stderr, "\n[xenos hash]   the most:");
             for (size_t i = 0; i < top.size() && i < 8; ++i)
                 std::fprintf(stderr, " %08x+%x x%llu;", top[i].second.first, top[i].second.second,
@@ -368,6 +424,7 @@ u64 kept_one_key(texture_index &idx, std::unordered_map<u64, texture_index::seen
     ++hashed;
     if (run.size() > run_limit) run.clear();
     run[where] = {k, stamp};
+    if (verify) verify_bytes[where].assign(ram + at, ram + at + n);
     return k;
 }
 } // namespace

@@ -34,6 +34,15 @@ public:
     void watch(const uint8_t *p, size_t bytes);
     [[nodiscard]] uint64_t stamp() { return clock.fetch_add(1, std::memory_order_acq_rel) + 1; }
     [[nodiscard]] bool unwritten(const uint8_t *p, size_t bytes, uint64_t since) const;
+    // Why unwritten() would say no (a census's): 0 it would say yes; 1 no session open or out of range; 2 a page
+    // cooling (dirty in too many sessions running: not watched for a while); 3 a page not watched (dirty as the
+    // session began, or never watched); 4 a page watched this session, not armed till its end; 5 a store caught
+    // on a page since it was armed; 6 a page marked since `since` (folded in, or noted).
+    [[nodiscard]] int untrusted_why(const uint8_t *p, size_t bytes, uint64_t since) const;
+    // A page's history (a missed write's report): the stamps of its last note, fold, arming and caught store
+    // (0 where none), its mark now, the session of its last fold and the session now.
+    struct page_history { uint64_t noted, folded, armed, stored, mark; uint32_t fold_session, session; };
+    [[nodiscard]] page_history history(const uint8_t *p) const;
     void prefetch(const uint8_t *p) const {
         size_t first, last;
         if (!range(p, 1, first, last)) return;
@@ -46,7 +55,13 @@ public:
     void note(const uint8_t *p, size_t bytes);
     // The host's protection caught a store to page `page` (armed marks): untrusted until armed again.
     void stored(size_t page) {
-        if (host.armed_marks && page < pages) marks[page].store(WRITTEN, std::memory_order_release);
+        if (host.armed_marks && page < pages) {
+            marks[page].store(WRITTEN, std::memory_order_release);
+            last_stored[page].store(clock.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            // Seen by every core before the store the caller lets through: a release orders only what came
+            // before it, and the guest's store, made after the fault returns, could show before the mark.
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
     }
     static constexpr uint64_t UNARMED = ~uint64_t{0} - 1, WRITTEN = ~uint64_t{0};
     struct stats_t { uint64_t sessions, folded, cooled, watched_pages; };
@@ -62,6 +77,8 @@ private:
     std::atomic<uint64_t> clock{1};
     uint32_t session_index{};
     std::unique_ptr<std::atomic<uint64_t>[]> marks;
+    // Each page's last note, fold, arming and caught store (page_history's).
+    std::unique_ptr<std::atomic<uint64_t>[]> last_noted, last_folded, last_armed, last_stored;
     std::vector<uint64_t> watched, fetched, to_rearm;
     std::vector<uint32_t> last_dirty, cool_until;
     std::vector<uint8_t> streak;

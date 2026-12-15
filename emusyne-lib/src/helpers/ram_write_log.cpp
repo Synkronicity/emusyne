@@ -15,6 +15,12 @@ constinit ram_write_log &g_ram_write_log = storage.log;
 namespace {
 constexpr uint8_t cool_streak = 4;
 constexpr uint32_t near_sessions = 2, cool_sessions = 512;
+// Armed marks (the 360's): a page caught written twice within 64 sessions is cooled. Its re-arming is where the
+// write log is weakest: Far Cry 3's checks saw a few stores to busy pages (lists of pointers, flags) go uncaught
+// just after a re-arm, followed at once by a caught one. Busy pages are left hashed each read; pages written once
+// (Civilization Revolution's textures, at load) are trusted again.
+constexpr uint8_t cool_streak_armed = 2;
+constexpr uint32_t near_sessions_armed = 64;
 }
 
 void ram_write_log::attach(const uint8_t *at, size_t bytes, host_log log) {
@@ -23,6 +29,10 @@ void ram_write_log::attach(const uint8_t *at, size_t bytes, host_log log) {
     words = (pages + 63) / 64;
     marks = std::make_unique<std::atomic<uint64_t>[]>(pages);
     for (size_t n = 0; n < pages; ++n) marks[n].store(0, std::memory_order_relaxed);
+    for (auto *h : {&last_noted, &last_folded, &last_armed, &last_stored}) {
+        *h = std::make_unique<std::atomic<uint64_t>[]>(pages);
+        for (size_t n = 0; n < pages; ++n) (*h)[n].store(0, std::memory_order_relaxed);
+    }
     watched.assign(words, 0);
     fetched.assign(words, 0);
     to_rearm.assign(words, 0);
@@ -73,11 +83,21 @@ void ram_write_log::begin_session() {
         watched[w] &= ~dirty;
         for (; dirty; dirty &= dirty - 1) {
             const size_t page = w * 64 + static_cast<size_t>(__builtin_ctzll(dirty));
-            raise(page, now);
+            // Armed marks: the store caught on it ("written", above every stamp) is folded in now, its page
+            // unwatched until a read watches and end_session arms it again. Raised, the mark stayed "written"
+            // for good: a page once stored to was never trusted again, and Civilization Revolution hashed
+            // its textures ~60,000 times a second (half the command processor's time).
+            if (host.armed_marks)
+                marks[page].store(now, std::memory_order_release);
+            else
+                raise(page, now);
+            last_folded[page].store(now, std::memory_order_relaxed);
             ++folded;
-            streak[page] = session_index - last_dirty[page] <= near_sessions ? static_cast<uint8_t>(streak[page] + 1) : static_cast<uint8_t>(1);
+            const uint32_t near = host.armed_marks ? near_sessions_armed : near_sessions;
+            const uint8_t needed = host.armed_marks ? cool_streak_armed : cool_streak;
+            streak[page] = (!host.armed_marks || last_dirty[page]) && session_index - last_dirty[page] <= near ? static_cast<uint8_t>(streak[page] + 1) : static_cast<uint8_t>(1);
             last_dirty[page] = session_index;
-            if (streak[page] >= cool_streak) {
+            if (streak[page] >= needed) {
                 cool_until[page] = session_index + cool_sessions;
                 streak[page] = 0;
                 ++cooled;
@@ -100,7 +120,9 @@ void ram_write_log::end_session() {
         for (size_t w = 0; w < words; ++w)
             for (uint64_t left = to_rearm[w]; left; left &= left - 1) {
                 uint64_t was = UNARMED;
-                marks[w * 64 + static_cast<size_t>(__builtin_ctzll(left))].compare_exchange_strong(was, now, std::memory_order_acq_rel);
+                const size_t page = w * 64 + static_cast<size_t>(__builtin_ctzll(left));
+                marks[page].compare_exchange_strong(was, now, std::memory_order_acq_rel);
+                last_armed[page].store(now, std::memory_order_relaxed);
             }
     }
     std::fill(to_rearm.begin(), to_rearm.end(), 0);
@@ -139,11 +161,41 @@ bool ram_write_log::unwritten(const uint8_t *p, size_t bytes, uint64_t since) co
     return true;
 }
 
+int ram_write_log::untrusted_why(const uint8_t *p, size_t bytes, uint64_t since) const {
+    size_t first, last;
+    if (!open || !since || !range(p, bytes, first, last)) return 1;
+    int why = 0;
+    for (size_t page = first; page <= last; ++page) {
+        int w = 0;
+        if (!((watched[page >> 6] >> (page & 63)) & 1))
+            w = static_cast<int32_t>(session_index - cool_until[page]) < 0 ? 2 : 3;
+        else if (const uint64_t m = marks[page].load(std::memory_order_acquire); m == UNARMED)
+            w = 4;
+        else if (m == WRITTEN)
+            w = 5;
+        else if (m > since)
+            w = 6;
+        if (w && (!why || w < why)) why = w;
+    }
+    return why;
+}
+
 void ram_write_log::note(const uint8_t *p, size_t bytes) {
     size_t first, last;
     if (!active() || !range(p, bytes, first, last)) return;
     const uint64_t now = stamp();
-    for (size_t page = first; page <= last; ++page) raise(page, now);
+    for (size_t page = first; page <= last; ++page) {
+        raise(page, now);
+        last_noted[page].store(now, std::memory_order_relaxed);
+    }
+}
+
+ram_write_log::page_history ram_write_log::history(const uint8_t *p) const {
+    size_t first, last;
+    if (!range(p, 1, first, last)) return {};
+    return {last_noted[first].load(std::memory_order_relaxed), last_folded[first].load(std::memory_order_relaxed),
+            last_armed[first].load(std::memory_order_relaxed), last_stored[first].load(std::memory_order_relaxed),
+            marks[first].load(std::memory_order_relaxed), last_dirty[first], session_index};
 }
 
 ram_write_log::stats_t ram_write_log::stats() const {
