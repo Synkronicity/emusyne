@@ -2537,6 +2537,9 @@ void imgui_emusyne_app::follow_xbox_render_scale()
         counts.flips = xbox.gpu.guest_frames();
         counts.starts = xbox.gpu.scanout_starts;
         counts.overlay = xbox.gpu.pvideo.frames_shown;
+        counts.presents = xbox_window_presents;
+        counts.unshown = xbox_pictures_unshown;
+        counts.refresh_ns = vrr_display ? 0 : g_display_cycle_ns.load(std::memory_order_relaxed);
         g_xbox_render_scale_shown = xbox_auto_scale.follow(counts, fits, frame_limit);
     }
     // Auto stepping with the GPU's load changes scale as the game plays: its targets come from kept, pooled memory.
@@ -20544,6 +20547,12 @@ static int vulkan_main(imgui_emusyne_app &app) {
         }
         const u64 presented = SDL_GetTicksNS();
         g_display_cycle_ns.store(vk.display_cycle_ns(), std::memory_order_relaxed);
+        if (const u64 picture = app.host_display_copy.sequence) {
+            ++app.xbox_window_presents;
+            if (app.xbox_picture_presented && picture > app.xbox_picture_presented + 1)
+                app.xbox_pictures_unshown += picture - app.xbox_picture_presented - 1;
+            app.xbox_picture_presented = picture;
+        }
         // The graph reads the display's reports itself (each is reported once): the log's T lines wait while it shows.
         const bool graph_timed = g_graph_wants_presents;
         note_presents(vk, nullptr, present_id, false, presented);
