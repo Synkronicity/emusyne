@@ -2866,10 +2866,12 @@ static bool jsst_hex_decode(std::string_view encoded, std::string &value)
     return true;
 }
 
-static void jsst_append_machine_construction_meta(
+static bool jsst_append_machine_construction_meta(
         std::string &meta, const machine_construction_request &request)
 {
-    if (!request.family || !request.mode) return;
+    if (!request.family || !request.mode) return true;
+    std::vector<resolved_configuration_entry> entries;
+    if (!configuration_entries_to_save(*request.mode, request.configuration, entries)) return false;
 
     meta += "machine_core_family="
             + std::string(request.family->id.value) + "\n";
@@ -2885,7 +2887,6 @@ static void jsst_append_machine_construction_meta(
     snprintf(hash, sizeof(hash), "%016llx",
              static_cast<unsigned long long>(request.hash));
     meta += "machine_construction_hash=" + std::string(hash) + "\n";
-    const std::vector<resolved_configuration_entry> entries = configuration_entries_to_save(*request.mode, request.configuration);
     meta += "machine_config_count="
             + std::to_string(entries.size())
             + "\n";
@@ -2902,6 +2903,7 @@ static void jsst_append_machine_construction_meta(
         std::string value_hex = jsst_hex_encode(configuration_value_text(entry.value));
         meta += prefix + "_value_hex=" + value_hex + "\n";
     }
+    return true;
 }
 
 static bool jsst_machine_construction_from_meta(
@@ -2971,19 +2973,26 @@ static bool jsst_machine_construction_from_meta(
 
     if (config_count < mode->configuration.size()) return true;
     // A file an older build wrote with every field, the added ones at their historical choice among them, under the
-    // hash that leaves those out: read without them.
+    // hash that leaves out the ones it was not given: read without the subset of those that gives its hash.
     {
-        std::vector<configuration_assignment> older;
+        std::vector<size_t> historical;
         for (size_t i = 0; i < saved.size(); ++i)
-            if (!at_historical_choice(*mode, {saved[i].field_id, assignments[i].value})) older.push_back(assignments[i]);
-        machine_construction_request repaired;
-        configuration_error repair_error;
-        if (older.size() < assignments.size() &&
-            make_machine_construction_request(catalog, {family_id}, mode->id, older, repaired, repair_error) &&
-            config_hash == repaired.configuration.hash &&
-            saved_construction_hash_matches(repaired, mode_id, construction_hash)) {
-            request = std::move(repaired);
-            return true;
+            if (at_historical_choice(*mode, {saved[i].field_id, assignments[i].value})) historical.push_back(i);
+        for (u32 left_out = 1; !historical.empty() && historical.size() <= 16 && left_out < (1u << historical.size());
+             ++left_out) {
+            std::vector<configuration_assignment> older;
+            for (size_t i = 0, h = 0; i < assignments.size(); ++i) {
+                const bool out = h < historical.size() && historical[h] == i && ((left_out >> h++) & 1);
+                if (!out) older.push_back(assignments[i]);
+            }
+            machine_construction_request repaired;
+            configuration_error repair_error;
+            if (make_machine_construction_request(catalog, {family_id}, mode->id, older, repaired, repair_error) &&
+                config_hash == repaired.configuration.hash &&
+                saved_construction_hash_matches(repaired, mode_id, construction_hash)) {
+                request = std::move(repaired);
+                return true;
+            }
         }
     }
     std::fprintf(stderr, "machine bundle: configuration hash mismatch (stored %016llx, resolved %016llx)\n",
@@ -3651,7 +3660,11 @@ bool full_system::persist_machine_bundle()
     meta += "machine_bundle_shared_folder_hex=" + jsst_hex_encode(shared_folder_path) + "\n";
     meta += "machine_bundle_shared_folder_read_only=" +
         std::to_string(!shared_folder || shared_folder->read_only ? 1 : 0) + "\n";
-    jsst_append_machine_construction_meta(meta, construction_request);
+    if (!jsst_append_machine_construction_meta(meta, construction_request)) {
+        std::fprintf(stderr, "[machine] %s was not saved: no set of its configuration's fields gives its hash, so the "
+                             "file kept its last contents\n", machine_bundle_path.c_str());
+        return false;
+    }
     jsst_append_hardware_topology_meta(meta, *machine->devices);
     const std::vector<jsst_persistent_store_entry> stores = jsst_live_persistent_stores(*machine->devices);
     jsst_append_persistent_store_meta(meta, stores);
@@ -4528,9 +4541,13 @@ void full_system::save_state_to_slot(i32 slot)
                  JSST_VERSION_MAJOR, JSST_VERSION_MINOR);
         meta_str = buf;
 
-        if (has_construction_request)
-            jsst_append_machine_construction_meta(
-                    meta_str, construction_request);
+        if (has_construction_request && !jsst_append_machine_construction_meta(meta_str, construction_request)) {
+            std::fprintf(stderr, "[state] slot %d was not saved: no set of the machine's configuration fields gives its "
+                                 "hash\n", slot);
+            snprintf(status_msg, sizeof(status_msg), "Save state failed (configuration)");
+            status_msg_time = ImGui::GetTime();
+            return;
+        }
         jsst_append_hardware_topology_meta(meta_str, *machine->devices);
         jsst_append_persistent_store_meta(meta_str, state_stores);
         jsst_append_chassis_switch_meta(meta_str, chassis_switches);

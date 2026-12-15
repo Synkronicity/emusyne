@@ -89,11 +89,13 @@ bool make_configuration_assignment(
         std::string_view text, configuration_assignment &assignment,
         configuration_error &error);
 
-// The entries to save so that reading them back resolves to this configuration's hash: all of them, except, for a
-// configuration that kept the hash of a time before some fields were added (those resolved to their historical
-// choice), the added fields still at that choice.
-std::vector<resolved_configuration_entry> configuration_entries_to_save(const core_mode_description &mode,
-                                                                        const resolved_machine_configuration &configuration);
+// The entries to save so that reading them back resolves to this configuration's hash. A configuration that kept
+// the hash of a time before some fields were added leaves out the added fields it was not given (resolved to their
+// historical choice): the entries are then all but those, the subset of the added fields at their historical choice
+// whose leaving out gives the hash. False when no subset does.
+bool configuration_entries_to_save(const core_mode_description &mode,
+                                   const resolved_machine_configuration &configuration,
+                                   std::vector<resolved_configuration_entry> &entries);
 // A field added later whose value is the one it had before it existed (its historical choice).
 bool at_historical_choice(const core_mode_description &mode, const resolved_configuration_entry &entry);
 
