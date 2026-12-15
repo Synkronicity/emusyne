@@ -60,10 +60,34 @@ bool xiso_chd(const char *path) {
     return chd_contents(path) == chd_holds::dvd && xiso_game_partition(path, offset, length);
 }
 
+bool dvd_video_image(const char *path) {
+    std::string error;
+    const std::unique_ptr<disc_image> image = open_disc_image(path, error);
+    if (!image || image->size() < 300 * sector_bytes) return false;
+    bool udf = false;
+    char sector[sector_bytes];
+    for (u64 at = 16; at < 32 && !udf; ++at) {
+        if (!image->read(at * sector_bytes, sector, sizeof sector)) return false;
+        udf = !std::memcmp(sector + 1, "NSR02", 5) || !std::memcmp(sector + 1, "NSR03", 5);
+    }
+    if (!udf) return false;
+    // The root directory's entries come within the volume's first sectors: VIDEO_TS's name among them.
+    std::vector<char> head(static_cast<size_t>(std::min<u64>(image->size(), 1024 * sector_bytes)));
+    if (!image->read(0, head.data(), head.size())) return false;
+    static constexpr char name[] = "VIDEO_TS";
+    return std::search(head.begin(), head.end(), name, name + sizeof name - 1) != head.end();
+}
+
 bool mfs_add_xiso_path(multi_file_set *ROMs, const char *path) {
     u64 offset{}, length{};
-    if (!xiso_game_partition(path, offset, length)) {
-        printf("[XISO] %s is not an Xbox game disc image\n", path);
+    if (!xiso_game_partition(path, offset, length) && dvd_video_image(path)) {
+        std::string error;
+        const std::unique_ptr<disc_image> image = open_disc_image(path, error);
+        offset = 0;
+        length = image ? image->size() / sector_bytes * sector_bytes : 0;
+    }
+    if (!length) {
+        printf("[XISO] %s is neither an Xbox game disc image nor a DVD-Video one\n", path);
         return false;
     }
     const std::filesystem::path file = path;

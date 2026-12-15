@@ -474,7 +474,8 @@ static u32 mfs_add_path(multi_file_set *ROMs, const char *path, bool is_folder, 
     // An Xbox game disc shares .iso with every other disc: its XDVDFS descriptor tells them apart.
     u64 partition{}, partition_bytes{};
     if (str_ends_with_ci(path, ".xiso") || compressed_disc_name(path) ||
-        (str_ends_with_ci(path, ".iso") && xiso_game_partition(path, partition, partition_bytes)))
+        (str_ends_with_ci(path, ".iso") && xiso_game_partition(path, partition, partition_bytes)) ||
+        (which == jsm::systems::XBOX && str_ends_with_ci(path, ".iso") && dvd_video_image(path)))
         return mfs_add_xiso_path(ROMs, path);
 
     fs::path fpath = path;

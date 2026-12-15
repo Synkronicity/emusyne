@@ -12,6 +12,8 @@ std::string xiso_refusal(const char *path);
 // A .chd an Xbox disc is in: a DVD's (chdman createdvd) holding the game partition.
 bool xiso_chd(const char *path);
 bool mfs_add_xiso_path(multi_file_set *ROMs, const char *path);
+// A DVD-Video disc's image: a UDF volume (its NSR descriptor among sectors 16 to 31) with a VIDEO_TS directory.
+bool dvd_video_image(const char *path);
 // default.xbe's certificate gives the title, forty UTF-16 characters at most.
 std::string xiso_title(const char *path);
 // The certificate's title id (the number the disc's saves and quirks go by); 0 if none is found.
