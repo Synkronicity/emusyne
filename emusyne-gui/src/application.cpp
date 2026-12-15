@@ -2919,6 +2919,18 @@ void imgui_emusyne_app::show_host_display()
 static std::chrono::steady_clock::time_point g_latch; // real time: the window's picture is chosen here
 static u64 g_window_backlog; // presents for a refresh another present was already for: one queued behind it
 
+// The fields' grid: the current field's scheduled time (the fixed clock: its frame's stamp).
+u64 imgui_emusyne_app::xbox_field_due() const
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    if (which != jsm::systems::XBOX || !xbox_host_renderer) return 0;
+    const u64 field = xbox_host_renderer->field_due.load(std::memory_order_relaxed);
+    return field ? field : xbox_host_renderer->due_now();
+#else
+    return 0;
+#endif
+}
+
 u64 imgui_emusyne_app::xbox_stamp() const
 {
 #if EMUSYNE_HAS_CORE(xbox)
@@ -2952,7 +2964,7 @@ u64 imgui_emusyne_app::xbox_held_theta(u64 latch_lead, u64 refresh_ns)
     const u64 want = latch_lead + lag;
     if (hold.called_at && now - hold.called_at > 250'000'000) hold = {};
     hold.called_at = now;
-    const u64 stamp = xbox_stamp(), grid = xbox_frame_period_ns();
+    const u64 stamp = xbox_field_due(), grid = xbox_frame_period_ns();
     if (!stamp || !grid) return want;
     const i64 pv = i64(grid), h = 1'000'000;
     // x: from the latest capture at or before the boundary to the boundary, plus h; the band [0, 2h] is within h
@@ -20876,7 +20888,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
 #if !defined(__ANDROID__) // Android and the Quest follow the pictures as before: untried there
         if (paces_to_refresh && (no_refresh || !refresh_period_ns() || g_vsync_virtual.load(std::memory_order_relaxed)) &&
             app.real_time() && !test_env("EMUSYNE_TEST_NO_LATCH")) {
-            const u64 stamp = app.xbox_stamp(), period = app.xbox_frame_period_ns();
+            const u64 stamp = app.xbox_field_due(), period = app.xbox_frame_period_ns();
             const u64 lag = app.xbox_host_renderer ? app.xbox_host_renderer->display_due_lag_p50() : 0;
             if (stamp && period) {
                 set_virtual_vsync(stamp + latch_work_ns + gpu_margin_ns + present_lead_ns + lag + 3'000'000, period);

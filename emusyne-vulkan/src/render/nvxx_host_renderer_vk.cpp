@@ -90,6 +90,7 @@ void NVxx_host_renderer::attach(NVxx::core &gpu, void (*call_service)(void *requ
         self.after_service(*r->gpu);
     };
     gpu.host.renderer.seal_due = &seal_due;
+    gpu.host.renderer.field_due = &field_due;
     gpu.host.renderer.display = [](void *context, const NVxx::scanout_geometry &scanned) {
         auto *r = static_cast<service_request *>(context);
         NVxx_host_renderer &self = *r->self;
