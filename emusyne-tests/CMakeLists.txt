@@ -566,6 +566,15 @@ if(_tests_xbox360)
         add_test(NAME ppc-tlb COMMAND ppc-tlb-tests)
         set_tests_properties(ppc-tlb PROPERTIES LABELS "cpu;offline" TIMEOUT 60)
     endif()
+    # The PowerPC binding of the host memory layer: a physical page revoked leaves every context's window.
+    add_executable(ppc-host-mmu-tests "src/cpu-tests/ppc_host_mmu_tests.cpp")
+    target_link_libraries(ppc-host-mmu-tests PRIVATE emusyne-lib)
+    target_include_directories(ppc-host-mmu-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+    set_property(TARGET ppc-host-mmu-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+    if(BUILD_TESTING)
+        add_test(NAME ppc-host-mmu COMMAND ppc-host-mmu-tests)
+        set_tests_properties(ppc-host-mmu PROPERTIES LABELS "cpu;offline" TIMEOUT 60)
+    endif()
 endif()
 
 # The shared ATA parts (bus master, SATA link) that the PC, Xbox and Xbox 360 controllers use.

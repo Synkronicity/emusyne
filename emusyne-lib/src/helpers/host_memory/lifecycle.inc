@@ -169,9 +169,20 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     auto *mapping_flags = static_cast<u8 *>(calloc(LINEAR_PAGES, sizeof(u8)));
     auto *listed_page = static_cast<u8 *>(calloc(LINEAR_PAGES, sizeof(u8)));
     auto *initial_context = new window_context();
+    // Its alias lists too, as every later context's (allocate_context): it is reused for other keys once the contexts run
+    // out, and a revoke by physical page finds its mappings only by them.
+    initial_context->alias_head = static_cast<u32 *>(calloc(ram_size >> 12, sizeof(u32)));
+    initial_context->alias_next = static_cast<u32 *>(calloc(LINEAR_PAGES, sizeof(u32)));
+    initial_context->alias_prev = static_cast<u32 *>(calloc(LINEAR_PAGES, sizeof(u32)));
+    initial_context->alias_listed = static_cast<u32 *>(calloc(LINEAR_PAGES, sizeof(u32)));
     const bool policy_arrays = policy_setup_arrays(*initial_context);
-    if (!physical_page || !mapped_linear_page || !mapping_flags || !listed_page || !policy_arrays) {
+    if (!physical_page || !mapped_linear_page || !mapping_flags || !listed_page || !policy_arrays || !initial_context->alias_head ||
+        !initial_context->alias_next || !initial_context->alias_prev || !initial_context->alias_listed) {
         policy_setup_failed(*initial_context);
+        free(initial_context->alias_head);
+        free(initial_context->alias_next);
+        free(initial_context->alias_prev);
+        free(initial_context->alias_listed);
         delete initial_context;
         free(listed_page);
         free(mapping_flags);
@@ -211,6 +222,10 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     vcpu().mapped_linear_page = mapped_linear_page;
     vcpu().mapping_flags = mapping_flags;
     vcpu().listed_page = listed_page;
+    vcpu().alias_head = initial_context->alias_head;
+    vcpu().alias_next = initial_context->alias_next;
+    vcpu().alias_prev = initial_context->alias_prev;
+    vcpu().alias_listed = initial_context->alias_listed;
     g_context_set.write_alias_possible.assign(ram_size >> 12, 0);
     g_write_log.protected_page.assign(ram_size >> 12, 0);
     g_backing.protection.reasons.assign(ram_size >> 12, 0);

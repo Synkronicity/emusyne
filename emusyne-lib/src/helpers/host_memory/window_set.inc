@@ -219,7 +219,6 @@ void revoke_pending_ram(u32 begin, u32 end, const std::vector<u64> &pages, const
         }
     };
     for (window_context *context : g_context_set.all) {
-        if (!context->alias_head) continue;
         each_page([&](u32 page) {
             u32 l = context->alias_head[page];
             if (!l) return;
