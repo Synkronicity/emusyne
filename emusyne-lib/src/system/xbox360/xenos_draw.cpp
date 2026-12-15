@@ -1254,12 +1254,24 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         if (info & 0x78) {
             if (!(info & 8)) return fail(why, why_size, "a resolve's slice set without copy_dest_array", info);
             const u32 slice = (info >> 4) & 7, dest_pitch = out.reg(CTX::RB_COPY_DEST_PITCH);
+            // Into a 3D texture of 32-bit texels in 32x32 slices (Rise of the Tomb Raider builds its
+            // colour-grading LUT so, a slice a resolve, the base moved on by eight slices' 32 KB every
+            // eight): its texels where the 3D layout puts them (xenos_tiling.h tiled_offset_3d_32, as
+            // the renderer reads such a texture), from the base of the slice's group of four (16 KB);
+            // the renderer told by copy_dest_array kept set with the slice in the group in bits 4-5.
+            const u32 df = (info >> 7) & 0x3f, sfmt = (out.reg(CTX::color_info(out.resolve_source())) >> 16) & 0xf;
+            if (!depth_source && (sfmt == 0 || sfmt == 1 || sfmt == 0xe) && (df == 6 || df == 36) && (dest_pitch & 0x3fff) == 32 && ((dest_pitch >> 16) & 0x3fff) <= 32) {
+                out.context[CTX::RB_COPY_DEST_BASE - render_command::CONTEXT_BASE] = out.reg(CTX::RB_COPY_DEST_BASE) + (slice >> 2) * 16384;
+                out.context[CTX::RB_COPY_DEST_INFO - render_command::CONTEXT_BASE] = (info & ~0x78u) | 8u | (slice & 3) << 4;
+                report_unmodelled("xenos draw", "a resolve into a 3D texture's slice (32-bit texels, 32x32 slices): by the 3D layout, by slice", slice);
+            } else {
             const u32 offset = slice ? slice_stride((info >> 7) & 0x3f, dest_pitch & 0x3fff, (dest_pitch >> 16) & 0x3fff, true) * slice : 0;
             out.context[CTX::RB_COPY_DEST_BASE - render_command::CONTEXT_BASE] = out.reg(CTX::RB_COPY_DEST_BASE) + offset;
             out.context[CTX::RB_COPY_DEST_INFO - render_command::CONTEXT_BASE] = info & ~0x78u;
             report_unmodelled("xenos draw",
                               "a resolve into an array or 3D texture's slice: a 2D tiled surface at the slice's stride (the XDK's 3D tiling not modelled), by slice",
                               slice);
+            }
         }
         if (command == 0) {
             if ((info >> 24) & 1) return fail(why, why_size, "a raw resolve swapping red and blue", info);
@@ -1431,8 +1443,12 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // surface's last row or a band's end): the old bytes are all overwritten, none captured
         // (these had been about half of all the CP copied at BioShock Infinite's title screen,
         // ~1 GB a second).
+        // Into a 3D texture's slice (RB_COPY_DEST_INFO bit 3, above): its group of four slices, a
+        // quarter of which it writes.
+        const bool slice3d = (out.reg(CTX::RB_COPY_DEST_INFO) & 8) != 0;
+        if (slice3d) dest_bytes = 16384;
         out.dest_extent = dest_bytes;
-        const bool covers = !out.rect_x && !out.rect_y && out.rect_w >= pitch && out.rect_w <= aligned_pitch &&
+        const bool covers = !slice3d && !out.rect_x && !out.rect_y && out.rect_w >= pitch && out.rect_w <= aligned_pitch &&
                             (out.rect_h >= height || !(out.rect_h & 31)) && u64{dest} + dest_bytes <= ram_size;
         if (covers) out.memory.push_back({dest, {}});
         else if (!copy_memory(ram, ram_size, out.reg(CTX::RB_COPY_DEST_BASE), dest_bytes, out, index, "a resolve's destination", why,

@@ -3546,6 +3546,10 @@ void xenos_renderer::retire(in_flight &slot) {
             // The swaps chosen once, outside the loop.
             u8 *const base = out;
             const size_t limit = size_t{r.extent};
+            // Into a 3D texture's slice (RB_COPY_DEST_INFO bit 3, the slice in its group of four in
+            // bits 4-5: xenos_draw.cpp): the 3D layout from the group's base.
+            const bool slice3d = (r.info & 8) != 0;
+            const u32 z3 = (r.info >> 4) & 3;
             const auto store = [&](auto convert) {
                 for (u32 y = 0; y < r.rect_h; ++y) {
                     const u32 gy = r.rect_y + y;
@@ -3553,7 +3557,7 @@ void xenos_renderer::retire(in_flight &slot) {
                     for (u32 x = 0; x < r.rect_w;) {
                         const u32 gx = r.rect_x + x;
                         const u32 run = std::min<u32>(4 - (gx & 3), r.rect_w - x);
-                        const size_t at = 4 * size_t{X::tiled_offset_2d(gx, gy, r.pitch, 2)};
+                        const size_t at = 4 * size_t{slice3d ? X::tiled_offset_3d_32(gx, gy, z3) : X::tiled_offset_2d(gx, gy, r.pitch, 2)};
                         if (at + 4 * size_t{run} <= limit) {
                             u32 words[4];
                             for (u32 k = 0; k < run; ++k) words[k] = convert(row[x + k]);
@@ -5328,6 +5332,10 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             push.flags |= ((info >> 7) & 0x3f) << 8;
         } else if ((sf == 0 || sf == 1) && ((info >> 7) & 0x3f) == 2) {
             push.kind = 13; // 8:8:8:8 into 8 (its red byte)
+        } else if ((info & 8) && (sf == 0 || sf == 1 || sf == 0xe)) {
+            // Into a 3D texture's slice (xenos_draw.cpp): the word as it is, by the 3D layout from the
+            // group's base, the slice in the group in flags bits 14-15.
+            push.flags |= 0x10000u | ((info >> 4) & 3u) << 14;
         } else if (sf == 2 || sf == 3 || sf == 4 || sf == 5 || sf == 6 || sf == 7 || sf == 0xc) {
             const u32 format = (info >> 7) & 0x3f, number = (info >> 13) & 7;
             push.kind = format == 7 ? 4 : format == 6 ? 7 : format == 16 ? 8 : format == 17 ? 9 : format == 32 || format == 31 || format == 30 ? 3
