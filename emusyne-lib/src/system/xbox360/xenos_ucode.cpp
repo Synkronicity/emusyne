@@ -318,7 +318,6 @@ struct parser {
                 if (addressed(i)) {
                     src.relative = true;
                     src.loop_relative = !((d[1] >> 29) & 1);
-                    loop_addressed |= src.loop_relative;
                 }
                 src.index = reg;
                 src.absolute = (d[0] >> 7) & 1;
@@ -345,7 +344,6 @@ struct parser {
             a.scalar_a.temporary = false;
             a.scalar_a.relative = addressed(2);
             a.scalar_a.loop_relative = addressed(2) && !((d[1] >> 29) & 1);
-            loop_addressed |= a.scalar_a.loop_relative;
             a.scalar_a.index = d[2] & 0xff;
             a.scalar_b.temporary = true;
             a.scalar_b.index = (a.scalar_op & 1) | (((d[2] >> 29) & 1) << 1) | (swizzle & 0x3c);
@@ -379,11 +377,7 @@ struct parser {
         out.guards.clear();
         out.pixel = pixel;
         out.memory_export = false;
-        loop_addressed = looped = false;
         if (!flow()) return false;
-        // The CPU runs a memory export's shader (xenos_export.h), which has no loops.
-        if (out.memory_export && (looped || loop_addressed))
-            return refuse(looped ? "a memory-exporting shader's loop" : "a memory-exporting shader's constant addressed by aL", 0, 0);
         // The program's end ends the memory export open.
         if (out.memory_export) {
             step s;
@@ -414,7 +408,6 @@ struct parser {
         i32 guard;
     };
     std::vector<open_loop> loops;
-    bool looped{}, loop_addressed{};
     // Whether a skip covers instruction `at` (one starts after its `from`).
     [[nodiscard]] bool skipping(u32 at) const {
         return std::any_of(skips.begin(), skips.end(), [&](const skip &k) { return k.from < at; });
@@ -721,7 +714,6 @@ struct parser {
                     s.repeat = (lo >> 13) & 1;
                     out.steps.push_back(s);
                     loops.push_back({i, skip, s.loop, s.guard});
-                    looped = true;
                     reach &landing = jumps[skip];
                     landing = either(std::move(landing), here);
                     next = std::move(here);

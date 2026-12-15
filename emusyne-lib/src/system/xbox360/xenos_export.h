@@ -8,7 +8,7 @@
 // CPU or later draws read: run where the draw is taken from the ring, in its order, so a later
 // fence or draw sees them. The draw itself still goes to the renderer, which ignores eA and eM.
 //
-// The operations are xenos_ops.glsl's (the renderer's), on the CPU; 2D texture fetches too (the base level).
+// The operations are xenos_ops.glsl's (the renderer's), on the CPU, and its loops; 2D texture fetches too (the base level).
 #include <span>
 #include <utility>
 #include <vector>

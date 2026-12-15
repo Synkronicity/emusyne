@@ -224,7 +224,7 @@ struct machine {
     char *why;
     size_t why_size;
     std::array<vec, 64> reg{};
-    float ps{}, p0{}, a0{};
+    float ps{}, p0{}, a0{}, aL{};
     vec ea{};
     std::array<vec, EXPORT_ELEMENTS> em{};
     bool ea_written{};
@@ -240,9 +240,10 @@ struct machine {
     }
 
     vec source(const U::alu::source &s) const {
-        // A constant addressed by a0 wraps within the 256 (as xenos_ops.glsl's).
+        // A constant addressed by a0, or by the loop's aL, wraps within the 256 (as xenos_ops.glsl's).
         vec v = s.temporary ? reg[s.index]
-                            : constant(s.relative ? static_cast<u32>(static_cast<i32>(s.index) + static_cast<i32>(a0)) & 255u : s.index);
+                            : constant(s.relative ? static_cast<u32>(static_cast<i32>(s.index) + static_cast<i32>(s.loop_relative ? aL : a0)) & 255u
+                                                  : s.index);
         if (s.absolute)
             for (float &f : v) f = std::fabs(f);
         const vec o = v;
@@ -622,17 +623,44 @@ struct machine {
         return true;
     }
 
+    // A loop open, innermost last: its loop_start's step, its iteration, the enclosing loop's aL. The rules
+    // are xenos_ops.glsl's (xenos_loop_runs, xenos_loop_address, xenos_loop_next).
+    struct open_loop {
+        size_t start;
+        float i, outer;
+    };
+    float loop_count(const U::step &st) const { return st.loop >= U::LOOP_COUNT ? 256.0f : static_cast<float>(r.file[U::LOOP_BASE + st.loop] & 255u); }
+    float loop_address(const U::step &st, const open_loop &l) const {
+        if (st.loop >= U::LOOP_COUNT) return l.outer; // a do-while: the enclosing loop's aL
+        const u32 c = r.file[U::LOOP_BASE + st.loop];
+        return (st.repeat ? l.outer : static_cast<float>((c >> 8) & 255u)) + l.i * static_cast<float>(static_cast<i32>(c << 8) >> 24);
+    }
+
     bool vertex(u32 index) {
         reg.fill({});
         reg[0] = {static_cast<float>(index), 0.0f, 0.0f, 0.0f};
-        ps = p0 = a0 = 0.0f;
+        ps = p0 = a0 = aL = 0.0f;
         ea = {};
         em.fill({});
         ea_written = false;
         em_mask.fill(0);
         std::array<float, 16> saved{};
-        for (const auto &st : r.vs->steps) {
-            if (!U::runs(st, r.met)) continue;
+        const auto &steps = r.vs->steps;
+        std::array<open_loop, 4> loops{}; // the parse nests no deeper
+        u32 depth = 0;
+        for (size_t n = 0; n < steps.size(); ++n) {
+            const auto &st = steps[n];
+            // A loop none of whose iterations run: on to its loop_end (the next step after it is next).
+            const auto past_loop = [&] {
+                for (u32 inner = 0; ++n < steps.size();) {
+                    if (steps[n].what == U::step::kind::loop_start) ++inner;
+                    else if (steps[n].what == U::step::kind::loop_end && !inner--) break;
+                }
+            };
+            if (!U::runs(st, r.met)) {
+                if (st.what == U::step::kind::loop_start) past_loop();
+                continue;
+            }
             if (st.what == U::step::kind::save_predicate) {
                 // Where the jumps over it were taken (or none reaches it), its range's neutral value.
                 bool off = st.never;
@@ -644,7 +672,10 @@ struct machine {
             bool skipped = false;
             for (u32 k = 0; k < 16; ++k)
                 if (((st.saved >> k) & 1) && saved[k] != (((st.saved_want >> k) & 1) ? 1.0f : 0.0f)) skipped = true;
-            if (skipped) continue;
+            if (skipped) {
+                if (st.what == U::step::kind::loop_start) past_loop();
+                continue;
+            }
             if (st.predicated && p0 != (st.condition ? 1.0f : 0.0f)) continue;
             switch (st.what) {
                 case U::step::kind::vertex_fetch: {
@@ -674,10 +705,29 @@ struct machine {
                     if (!export_end()) return false;
                     break;
                 case U::step::kind::save_predicate: break; // kept above
-                case U::step::kind::loop_start:
-                case U::step::kind::loop_end:
-                    // The parse refuses a memory export's loops.
-                    return fail(why, why_size, "a memory export shader's loop", st.loop);
+                case U::step::kind::loop_start: {
+                    if (loop_count(st) == 0.0f) {
+                        past_loop();
+                        break;
+                    }
+                    if (depth == loops.size()) return fail(why, why_size, "a memory export shader's fifth nested loop", st.loop);
+                    open_loop &l = loops[depth++];
+                    l = {n, 0.0f, aL};
+                    aL = loop_address(st, l);
+                } break;
+                case U::step::kind::loop_end: {
+                    if (!depth) return fail(why, why_size, "a memory export shader's loop_end outside a loop", st.loop);
+                    open_loop &l = loops[depth - 1];
+                    const U::step &start = steps[l.start];
+                    l.i = st.loop_break && p0 == (st.condition ? 1.0f : 0.0f) ? 256.0f : l.i + 1.0f;
+                    if (l.i < loop_count(start)) {
+                        aL = loop_address(start, l);
+                        n = l.start; // its body again
+                    } else {
+                        aL = l.outer;
+                        --depth;
+                    }
+                } break;
             }
         }
         return true;

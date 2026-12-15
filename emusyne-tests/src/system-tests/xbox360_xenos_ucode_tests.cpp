@@ -257,6 +257,80 @@ int main() {
         check(std::memcmp(ram.data() + SRC, ram.data() + DST, 64 * VERTICES) == 0, "the copy is byte for byte");
     }
 
+    // A memory export's loops (Rise of the Tomb Raider's ambient light, on 17559: a compute pass that blends
+    // its lights' harmonics in a loop): the nested loops above, then r2 exported at the vertex's index. Each
+    // vertex gets index * max(c[5 + aL].x), aL from loop 0's start by its step, loop 1 counting on from it.
+    {
+        U::program copy, nest;
+        check(U::parse(COPY_VS, false, copy, why, sizeof why) && U::parse(NESTED_PS, true, nest, why, sizeof why), "the loop test's two shaders parse");
+        U::program e;
+        e.memory_export = true;
+        e.steps.assign(nest.steps.begin(), nest.steps.begin() + 6);
+        for (const auto &st : copy.steps)
+            if (st.what == U::step::kind::alu && st.op.exporting && st.op.vector_dest == 32) {
+                e.steps.push_back(st); // eA = c5 + (0, r0.x, 0, 0)
+                break;
+            }
+        e.steps.push_back(nest.steps[6]);
+        e.steps.back().op.vector_dest = 33; // eM0 = r2
+        U::step end;
+        end.what = U::step::kind::export_end;
+        e.steps.push_back(end);
+        constexpr u32 DST = 0x8000, VERTICES = 3;
+        const auto run = [&](u32 loop0, u32 loop1, bool break_at_once, std::array<float, VERTICES> &got) {
+            e.steps[4].condition = !break_at_once; // p0 stays 0: a break where it is 0 ends loop 1 after its first
+            std::vector<u8> ram(0x10000);
+            std::vector<u32> file(0x5000);
+            for (u32 k = 15; k < 60; ++k) file[0x4000 + 4 * k] = std::bit_cast<u32>(static_cast<float>((k * 37) % 29 + 1));
+            file[0x4000 + 4 * 255 + 1] = std::bit_cast<u32>(1.0f);
+            file[0x4000 + 4 * 5 + 0] = 0x40000000u | (DST / 4);
+            file[0x4000 + 4 * 5 + 1] = 0x4b000000u;
+            file[0x4000 + 4 * 5 + 2] = 0x4b072602u; // 32:32:32:32 float, 8 in 32
+            file[0x4000 + 4 * 5 + 3] = 0x4b000000u | VERTICES;
+            file[U::LOOP_BASE + 0] = loop0;
+            file[U::LOOP_BASE + 1] = loop1;
+            XBOX360::XENOS::export_run r;
+            r.vs = &e;
+            r.file = file.data();
+            r.ram = ram.data();
+            r.ram_size = ram.size();
+            r.initiator = (VERTICES << 16) | (2u << 6) | 1u;
+            std::vector<std::pair<u32, u32>> written;
+            u64 vertices = 0;
+            if (!XBOX360::XENOS::run_memory_exports(r, written, vertices, why, sizeof why) || vertices != VERTICES) {
+                std::printf("  (%s)\n", why);
+                return false;
+            }
+            for (u32 v = 0; v < VERTICES; ++v) {
+                u32 w;
+                std::memcpy(&w, ram.data() + DST + 16 * v, 4);
+                got[v] = std::bit_cast<float>(std::byteswap(w));
+            }
+            return true;
+        };
+        const auto expected = [](u32 n0, u32 start, i32 step0, u32 n1, i32 step1, u32 v) {
+            float m = 0;
+            for (u32 i = 0; i < n0; ++i)
+                for (u32 j = 0; j < n1; ++j) {
+                    const u32 k = 5 + start + static_cast<u32>(static_cast<i32>(i) * step0 + static_cast<i32>(j) * step1);
+                    m = std::max(m, static_cast<float>((k * 37) % 29 + 1) * static_cast<float>(v));
+                }
+            return m;
+        };
+        const auto constant = [](u32 count, u32 start, i32 step) { return count | start << 8 | (static_cast<u32>(step) & 255u) << 16; };
+        const auto same = [&](const std::array<float, VERTICES> &got, u32 n0, u32 start, i32 step0, u32 n1, i32 step1) {
+            bool ok = true;
+            for (u32 v = 0; v < VERTICES; ++v) ok &= got[v] == expected(n0, start, step0, n1, step1, v);
+            return ok;
+        };
+        std::array<float, VERTICES> got{};
+        check(run(constant(3, 10, 4), constant(3, 99, 1), false, got) && same(got, 3, 10, 4, 3, 1), "a memory export's nested loops: 3 by 3, the inner repeating aL");
+        check(run(constant(4, 40, -5), constant(2, 0, 2), false, got) && same(got, 4, 40, -5, 2, 2), "a loop stepping down");
+        check(run(constant(3, 10, 4), constant(3, 0, 1), true, got) && same(got, 3, 10, 4, 1, 1), "the inner loop's predicated break: one iteration each");
+        check(run(constant(3, 10, 4), constant(0, 0, 1), false, got) && got == std::array<float, VERTICES>{}, "an inner loop of no iterations");
+        check(run(constant(0, 10, 4), constant(3, 0, 1), false, got) && got == std::array<float, VERTICES>{}, "an outer loop of no iterations, its inner loop passed over");
+    }
+
     // The tiled layout: a 32x32 macro tile of 4-byte texels covers 1024 texels once each, and a
     // 64-wide surface's second macro tile follows the first.
     std::set<u32> seen;
