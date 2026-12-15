@@ -52,7 +52,7 @@ struct auto_scale {
     // scanout's start changes, a game that flips by PCRTC_START: Riddick.
     struct counts {
         u64 now_ns{}, frames{}, vblanks{}, behind{}, gpu_wait_ns{}, machine_wait_ns{}, gpu_busy_ns{}, gpu_timed{},
-            cycles{}, idle{}, fence{}, board{}, flips{}, starts{}, overlay{};
+            cycles{}, idle{}, fence{}, board{}, flips{}, starts{}, overlay{}, presents{}, unshown{}, refresh_ns{};
     };
     u32 follow(const counts &c, u32 fits, u32 limit = 0);
     void reset() { *this = {}; }
@@ -111,7 +111,15 @@ inline u32 auto_scale::follow(const counts &c, u32 fits, u32 limit) {
                                          : std::max(c.starts >= was.starts ? c.starts - was.starts : 0,
                                                     c.overlay >= was.overlay ? c.overlay - was.overlay : 0);
     const u64 flipped = std::min(made, vblanks);
-    const f64 fps = flipped >= 10 ? static_cast<f64>(flipped) * 1e9 / span : 0.0;
+    const u64 presents = c.presents >= was.presents ? c.presents - was.presents : 0;
+    const u64 unshown = presents && c.unshown >= was.unshown ? c.unshown - was.unshown : 0;
+    const f64 refreshes = c.refresh_ns ? span / static_cast<f64>(c.refresh_ns) : 0.0;
+    const u64 room = !c.refresh_ns ? unshown
+                     : refreshes > static_cast<f64>(presents) ? static_cast<u64>(refreshes - static_cast<f64>(presents) + 0.5) : 0;
+    const u64 missed = std::min({unshown, room, flipped});
+    const bool window_behind = flipped >= 30 && missed * 20 > flipped;
+    const bool window_missing = flipped >= 30 && missed * 50 > flipped;
+    const f64 fps = flipped >= 10 ? static_cast<f64>(flipped - missed) * 1e9 / span : 0.0;
     const f64 vblank_rate = static_cast<f64>(vblanks) * 1e9 / span;
     const f64 fps2 = fps > 0.0 && last_fps > 0.0 ? (fps + last_fps) / 2.0 : 0.0;
     const f64 limit_rate = limit > 1 ? vblank_rate / static_cast<f64>(limit) : vblank_rate;
@@ -139,7 +147,7 @@ inline u32 auto_scale::follow(const counts &c, u32 fits, u32 limit) {
         return shown(fits);
     }
     last_fps = fps;
-    if (vblanks >= 30 && ((gpu_bound && behind) || fence_held || render_held)) {
+    if (vblanks >= 30 && ((gpu_bound && (behind || window_behind)) || fence_held || render_held)) {
         if (current > scale_steps[0]) {
             retry_s = raised_ns && c.now_ns - raised_ns < 30'000'000'000ull ? std::min(retry_s * 2.0, 120.0) : 15.0;
             cap = scale_step_below(current);
@@ -147,6 +155,10 @@ inline u32 auto_scale::follow(const counts &c, u32 fits, u32 limit) {
             if (gpu_bound && behind)
                 std::fprintf(stderr, "[xbox] render scale Auto: %.3gx, the renderer behind at %.0f%% of vblanks\n",
                              cap / 6.0, 100.0 * static_cast<f64>(late) / static_cast<f64>(seen));
+            else if (gpu_bound && window_behind)
+                std::fprintf(stderr, "[xbox] render scale Auto: %.3gx, the window missed %.0f%% of the game's frames, %s %.0f%% "
+                                     "of the time\n",
+                             cap / 6.0, 100.0 * static_cast<f64>(missed) / static_cast<f64>(flipped), load_said, 100.0 * gpu_load);
             else
                 std::fprintf(stderr, "[xbox] render scale Auto: %.3gx, %s %.0f%% of the time, the CPU at its fences "
                                      "%.0f%% (idle %.0f%%), the machine on the render thread %.0f%% (board time %.0f%% "
@@ -201,7 +213,7 @@ inline u32 auto_scale::follow(const counts &c, u32 fits, u32 limit) {
                                  "(at its fences %.0f%%), the game at %.0f%% of vblanks\n", cap / 6.0, 100.0 * gpu_load,
                          100.0 * static_cast<f64>(idled) / static_cast<f64>(ran), 100.0 * static_cast<f64>(fenced) / static_cast<f64>(ran),
                          100.0 * fps2 / vblank_rate);
-    } else if (vblanks >= 30 && ((seen >= 30 && late * 50 > seen) || !gpu_room)) {
+    } else if (vblanks >= 30 && ((seen >= 30 && late * 50 > seen) || window_missing || !gpu_room)) {
         quiet_ns = c.now_ns;
     } else if (cap && static_cast<f64>(c.now_ns - quiet_ns) >= retry_s * 1e9) {
         trial = 1;

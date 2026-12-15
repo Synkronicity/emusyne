@@ -543,6 +543,7 @@ struct imgui_emusyne_app {
     void follow_xbox_render_scale();
     u32 xbox_scale_pending{}, xbox_scale_held{};  // the scale the window asks for, and for how many frames
     XBOX::auto_scale xbox_auto_scale;  // Render scale Auto's state
+    u64 xbox_window_presents{}, xbox_pictures_unshown{}, xbox_picture_presented{};
     void follow_pc_timing();
     u32 pc_timing_generation{~0u}; // the PC's timing_generation the mouse feed follows
     u32 xbox_timing_generation{~0u}; // the machine's timing_generation the display follows
