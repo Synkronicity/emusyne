@@ -91,6 +91,7 @@ struct core {
     std::atomic<u32> front_address{0};
     // The machine's frame (set at each frame's end): which draws a dump takes.
     std::atomic<u64> frame{0};
+    u32 watching_opcode{0x100}; // the type-3 packet being run (XBOX360_REG_WATCH); 0x100 outside one
     // XBOX360_DUMP: the draw packets dumped as they run (xenos_dump.h).
     std::unique_ptr<dump_writer> dumper;
     // The destinations of the dump's resolves, each with the RAM write log's stamp as it was made: while the CPU

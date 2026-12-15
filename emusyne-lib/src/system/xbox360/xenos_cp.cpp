@@ -439,6 +439,21 @@ bool core::write_register(u32 index, u32 value, char *why, size_t why_size) {
         std::snprintf(why, why_size, "Xenos CP: a packet writes register %04x (%08x), past the register file", index, value);
         return false;
     }
+    // XBOX360_REG_WATCH=first,last[,from frame] (hex register indices): each write into that range, with
+    // the frame and the packet writing it (its opcode; 0x100 a type-0 register write), the first 4,000.
+    static u32 watch_first = 1, watch_last = 0;
+    static unsigned long long watch_from = 0;
+    static long watch_left = [] {
+        const char *e = test_env("XBOX360_REG_WATCH");
+        if (!e) return 0L;
+        if (std::sscanf(e, "%x,%x,%llu", &watch_first, &watch_last, &watch_from) < 2) watch_last = watch_first;
+        return 4000L;
+    }();
+    if (watch_left > 0 && index >= watch_first && index <= watch_last && frame.load(std::memory_order_relaxed) >= watch_from) {
+        --watch_left;
+        std::fprintf(stderr, "[xenos reg watch] frame %llu: %04x = %08x (%g) by packet %02x\n",
+                     static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)), index, value, std::bit_cast<float>(value), watching_opcode);
+    }
     if (port.board_register) {
         // XBOX360_DISPLAY_TRACE=1: a display register written from the ring (a swap's flip, the
         // display's lookup table), with what the CP held.
@@ -840,6 +855,7 @@ bool core::packet(stream &s, bool &held, char *why, size_t why_size) {
     if (!read(s, header, why, why_size)) return false;
     // A zero word: Xenia skips it as one word; Direct3D pads with them.
     if (header == 0) return true;
+    watching_opcode = 0x100; // (a type-3 packet's own opcode below)
     switch (header >> 30) {
         case 0: {
             const u32 count = ((header >> 16) & 0x3fff) + 1, base = header & 0x7fff;
@@ -866,6 +882,7 @@ bool core::packet(stream &s, bool &held, char *why, size_t why_size) {
 
 bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) {
     const u32 opcode = (header >> 8) & 0x7f, count = ((header >> 16) & 0x3fff) + 1;
+    watching_opcode = opcode;
     if (left(s) < count) {
         std::snprintf(why, why_size, "Xenos CP: a type-3 packet (opcode %02x, %u words) with %u left", opcode, count, left(s));
         return false;

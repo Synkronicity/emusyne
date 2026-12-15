@@ -303,14 +303,11 @@ bool index_range(const render_command &out, u32 &lo, u32 &hi) {
 // apart (a texture's layout, a buffer's length). The log's session for this run of the ring is
 // opened by the first. `kept` and `hashed` count which; `what` names the region where
 // XBOX360_VERIFY_WRITE_LOG=1 (every kept key hashed anyway) finds a write the log missed.
-u64 kept_region_key(texture_index &idx, std::unordered_map<u64, texture_index::seen_key> &run, size_t run_limit, const u8 *ram,
-                    u64 ram_size, u32 at, u32 n, u64 seed, const char *what, u64 &kept, u64 &hashed) {
-    note_read(at, n); // a dump's copy of it: the renderer may hold it, a replay's will not
+namespace {
+// One region's key (kept_region_key's), its session already open.
+u64 kept_one_key(texture_index &idx, std::unordered_map<u64, texture_index::seen_key> &run, size_t run_limit, const u8 *ram,
+                 u64 ram_size, u32 at, u32 n, u64 seed, const char *what, u64 &kept, u64 &hashed) {
     auto &log = jsm::g_ram_write_log;
-    if (log.active() && !idx.session_open) {
-        log.begin_session();
-        idx.session_open = true;
-    }
     const bool logged = log.in_session();
     const u64 where = seed ^ (u64{at} * 0x9E3779B97F4A7C15ull);
     const auto seen = run.find(where);
@@ -333,11 +330,79 @@ u64 kept_region_key(texture_index &idx, std::unordered_map<u64, texture_index::s
     }
     // Watched before it is read: a store while it is hashed makes the next read hash again.
     const u64 stamp = logged ? coherence::source_check::log_watch(ram, ram_size, at, n) : 0;
+    // XBOX360_HASH_CENSUS=1: the bytes hashed and the time, by what, and the regions hashed most,
+    // printed each 4 GB hashed.
+    static const bool hash_census = test_env("XBOX360_HASH_CENSUS") != nullptr;
+    u64 h0 = 0;
+    if (hash_census) asm volatile("mrs %0, cntvct_el0" : "=r"(h0));
     const u64 k = XXH3_64bits_withSeed(ram + at, n, seed);
+    if (hash_census) {
+        u64 h1, hz;
+        asm volatile("mrs %0, cntvct_el0" : "=r"(h1));
+        asm volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+        static std::map<std::string, std::array<u64, 3>> by_what; // hashes, bytes, ticks
+        static std::map<std::pair<u32, u32>, u64> places;
+        static u64 total = 0;
+        // Why hashed: never seen here (or the run cleared), or the write log saw a store since.
+        auto &w = by_what[std::string(what) + (seen == run.end() ? " (new)" : " (written)")];
+        ++w[0], w[1] += n, w[2] += h1 - h0;
+        ++places[{at, n}];
+        if ((total += n) >= (u64{4} << 30)) {
+            std::fprintf(stderr, "[xenos hash] the last 4 GB hashed:");
+            for (const auto &[name, v] : by_what)
+                std::fprintf(stderr, " %s %llu (%.0f MB, %.0f ms);", name.c_str(), static_cast<unsigned long long>(v[0]), v[1] / 1048576.0,
+                             1000.0 * v[2] / hz);
+            std::vector<std::pair<u64, std::pair<u32, u32>>> top;
+            for (const auto &[place, times] : places) top.push_back({times * place.second, place});
+            std::sort(top.rbegin(), top.rend());
+            std::fprintf(stderr, "\n[xenos hash]   the most:");
+            for (size_t i = 0; i < top.size() && i < 8; ++i)
+                std::fprintf(stderr, " %08x+%x x%llu;", top[i].second.first, top[i].second.second,
+                             static_cast<unsigned long long>(top[i].first / top[i].second.second));
+            std::fprintf(stderr, "\n");
+            by_what.clear();
+            places.clear();
+            total = 0;
+        }
+    }
     ++hashed;
     if (run.size() > run_limit) run.clear();
     run[where] = {k, stamp};
     return k;
+}
+} // namespace
+
+u64 kept_region_key(texture_index &idx, std::unordered_map<u64, texture_index::seen_key> &run, size_t run_limit, const u8 *ram,
+                    u64 ram_size, u32 at, u32 n, u64 seed, const char *what, u64 &kept, u64 &hashed) {
+    note_read(at, n); // a dump's copy of it: the renderer may hold it, a replay's will not
+    auto &log = jsm::g_ram_write_log;
+    if (log.active() && !idx.session_open) {
+        log.begin_session();
+        idx.session_open = true;
+    }
+    // A large region keyed by its 64 KB chunks, each kept or hashed on its own (the region's key the
+    // hash of theirs): a store to one page hashes that chunk again, not the region. Civilization
+    // Revolution's map textures (2-8 MB), a page of each written every run of the ring, had been
+    // hashed whole at each draw that read them: 30 GB a second, three quarters of the command
+    // processor's time, ~5 pictures a second.
+    constexpr u32 CHUNK = 64 * 1024;
+    if (n <= 2 * CHUNK) return kept_one_key(idx, run, run_limit, ram, ram_size, at, n, seed, what, kept, hashed);
+    const u32 count = (n + CHUNK - 1) / CHUNK;
+    u64 chunk_keys[256];
+    std::vector<u64> more;
+    u64 *keys = chunk_keys;
+    if (count > 256) {
+        more.resize(count);
+        keys = more.data();
+    }
+    u64 chunks_kept = 0, chunks_hashed = 0;
+    for (u32 i = 0; i < count; ++i) {
+        const u32 off = i * CHUNK;
+        keys[i] = kept_one_key(idx, run, run_limit, ram, ram_size, at + off, std::min(CHUNK, n - off), seed ^ (u64{n} << 32) ^ 0x43484E4Bull,
+                               what, chunks_kept, chunks_hashed);
+    }
+    ++(chunks_hashed ? hashed : kept);
+    return XXH3_64bits_withSeed(keys, sizeof(u64) * count, seed);
 }
 
 // The vertex buffers a shader's fetches read: where every fetch is by the vertex's own index, only
