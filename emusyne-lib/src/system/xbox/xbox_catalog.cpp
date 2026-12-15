@@ -333,6 +333,10 @@ CT_OPTION_CHOICES(digital_audio_choices,
     CT_CHOICE("dolby_digital", "Dolby Digital", 2),
     CT_CHOICE("dolby_digital_dts", "Dolby Digital and DTS", 3));
 CT_OPTION_CHOICES(time_zone_choices, CT_CHOICE("dashboard", "Dashboard", 0), CT_CHOICE("host", "This computer's", 1));
+CT_OPTION_CHOICES(pal60_choices,
+    CT_CHOICE("on", "On (50 or 60 Hz)", 0),
+    CT_CHOICE("off", "Off (50 Hz only)", 1),
+    CT_CHOICE("dashboard", "Dashboard", 2));
 CT_OPTION_CHOICES(region_choices,
     CT_CHOICE("automatic", "Automatic (the game's)", 4),
     CT_CHOICE("machine", "Machine's own", 0),
@@ -468,6 +472,12 @@ CT_OPTIONS(options,
         CT_OPTION_HELP("The dashboard's video setting. Widescreen: games that support it draw "
                        "16:9. Automatic: widescreen for the games known to support it. "
                        "Applies at the next restart."),
+        CT_OPTION_LEGACY_VALUE(0)),
+    CT_CORE_OPTION_CHOICE("xbox_pal60", "PAL60", 0, pal60_choices,
+        CT_OPTION_CATEGORY("Dashboard Overrides"),
+        CT_OPTION_HELP("A European (PAL) console's 60 Hz mode, the dashboard's PAL60 switch. On: games "
+                       "that offer 60 Hz run at it. Off: 50 Hz only, the games' PAL versions (some run "
+                       "slower). Dashboard: the console's own setting. Applies at the next restart."),
         CT_OPTION_LEGACY_VALUE(0)),
     CT_CORE_OPTION_CHOICE("xbox_hd_modes", "HDTV modes", 1, hd_mode_choices,
         CT_OPTION_CATEGORY("Dashboard Overrides"),

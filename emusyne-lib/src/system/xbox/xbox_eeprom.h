@@ -53,7 +53,8 @@ struct console_settings {
     i32 audio_mode{}; // 1 stereo, 2 mono, 3 Dolby Surround
     i32 digital_audio{}; // 1 off, 2 Dolby Digital, 3 Dolby Digital and DTS
     i32 time_zone{};
-    i32 region{}; // 1 North America (NTSC-M), 2 Japan (NTSC-J), 3 Europe (PAL-I, 60 Hz allowed)
+    i32 region{}; // 1 North America (NTSC-M), 2 Japan (NTSC-J), 3 Europe (PAL-I)
+    i32 pal60{}; // a PAL console's 60 Hz mode: 0 on, 1 off, 2 the dashboard's
 };
 bool apply_console_settings(std::array<u8, 256> &eeprom, const console_settings &settings, const host_time_zone *zone);
 // Each retail revision's protected section is sealed with its own key: 1.0's, 1.1 to 1.5's, or 1.6's.
