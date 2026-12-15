@@ -2917,7 +2917,7 @@ void imgui_emusyne_app::show_host_display()
 }
 
 static std::chrono::steady_clock::time_point g_latch; // real time: the window's picture is chosen here
-static u64 g_window_backlog; // image acquires that waited about a refresh: presents had queued
+static u64 g_window_backlog; // presents for a refresh another present was already for: one queued behind it
 
 u64 imgui_emusyne_app::xbox_stamp() const
 {
@@ -20808,9 +20808,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
         }
         {
             jsm::waiting w("the window's next image (vkAcquireNextImageKHR)");
-            const u64 acquire_began = SDL_GetTicksNS();
             acq = vkAcquireNextImageKHR(vk.device, vk.swapchain, UINT64_MAX, img_avail[frame], VK_NULL_HANDLE, &img);
-            if (refresh_period_ns() && SDL_GetTicksNS() - acquire_began > refresh_period_ns() * 3 / 4) ++g_window_backlog;
         }
         have_image = acq >= VK_SUCCESS;
         if (have_image) {
@@ -21254,6 +21252,12 @@ static int vulkan_main(imgui_emusyne_app &app) {
             // host's cores busy compiling) or its GPU work came late. The next frames start that
             // much earlier. The sleep's own overshoot is not counted: added every frame, it held
             // the margin a few milliseconds up, a frame's start before the machine's frame came.
+            // Two presents for one refresh: the second waits in the swapchain behind the first.
+            static std::chrono::steady_clock::time_point last_refresh{};
+            const auto this_refresh = before_refresh(paced_refresh, 0);
+            const auto apart = this_refresh > last_refresh ? this_refresh - last_refresh : last_refresh - this_refresh;
+            if (last_refresh.time_since_epoch().count() && apart < std::chrono::nanoseconds(refresh_period_ns() / 2)) ++g_window_backlog;
+            last_refresh = this_refresh;
             u64 late_ns = late_for_refresh(paced_refresh, present_lead_ns);
             const u64 slept = SDL_GetTicksNS();
             sleep_before_refresh(paced_refresh, present_lead_ns);
