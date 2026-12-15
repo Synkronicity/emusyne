@@ -27,6 +27,7 @@ extern char **environ;
 #endif
 #include "build.h"
 #include "emusyne_build_config.h"
+#include "legacy_text.h"
 #include "application.h"
 #include "el1_host.h"
 #include "el1_profile.h"
@@ -21491,6 +21492,10 @@ int main(int argc, char** argv)
         g_shell_output_code_page != CP_UTF8 && SetConsoleOutputCP(CP_UTF8))
         std::atexit(restore_shell_output_code_page);
     else g_shell_output_code_page = 0;
+    // A saved state from an older build holds its media's path in the ANSI code page.
+    saved_binding_path_matches = [](std::string_view saved, std::string_view live) {
+        return legacy_text::to_utf8(saved) == live;
+    };
 #endif
     install_sparse_containers();
 #if defined(__ANDROID__)
