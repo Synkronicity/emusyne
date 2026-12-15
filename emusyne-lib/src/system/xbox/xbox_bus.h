@@ -404,8 +404,33 @@ struct core final : jsm_system {
         cpu.dynamic_checkpoint(page_offset, host_pc, gprs);
     }
     i64 next_deadline{};
-    // Free-running scanout; PCRTC delivers the vblank interrupt.
+    // Free-running scanout; PCRTC delivers the vblank interrupt. Active scanout starts a vertical blank after it.
     u64 gpu_vblank_at{};
+    u64 gpu_scanout_at{};
+    u64 late_captures{}; // scanout captures served with their vblank, before the guest's handler could run
+    // The scanout catcher (real time): armed at each vblank. A front-buffer change while armed is taken at once,
+    // stamped with the field's scheduled time (active scanout's start + catcher_buffer); after that time, if the field
+    // had no picture, with its own. Unchanged by halfway through scanout, the picture there is taken and it disarms;
+    // a change while disarmed is the next field's picture, taken at its scheduled time.
+    bool catcher_armed{}, catcher_caught{}, catcher_pending{};
+    // The field's scheduled time is active scanout's start + catcher_buffer. A late flip of the game's vblank handler,
+    // twice within 60 fields, grows it 1 ms (to halfway at most, where flips are no longer caught); it never shrinks
+    // while a game runs (a reset or a video mode change sets it back to 0).
+    u64 catcher_buffer{}, catcher_late_handler_field{};
+    bool catcher_vrr{}; // a variable refresh display: a flip the handler did not make shows at once
+    bool catcher_announced{};
+    u64 catcher_logged_at{}, catcher_logged[7]{}, catcher_logged_buffer{};
+    void catcher_status();
+    void catcher_disarm();
+    u64 catcher_scanout_at{}, catcher_start_due{}, catcher_half_at{};
+    u32 catcher_taken_start{~0u};
+    u64 catcher_counts[7]{}; // at the flip, at the scheduled time (a change while disarmed), at halfway (changed), after the
+                             // scheduled time, later flips before it (composed there), the handler's late ones, variable refresh
+    void catcher_take(u64 at);
+    void catch_flip();
+    [[nodiscard]] u64 vertical_blank_cycles() const;
+    double test_capture_fraction{}; // test builds: the capture this far into active scanout
+    u64 test_capture_us{};          // test builds: and this many microseconds later
     // The hard disk a 5400 rpm IDE disk, the DVD a 5x CAV drive that spins up before it reads a disc.
     enum class drive_timing : u8 { instant, fast, realistic };
     drive_timing drive_timing_mode{drive_timing::fast};

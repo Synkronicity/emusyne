@@ -89,6 +89,10 @@ void core::leave_dynamic_timing() {
     cpu_clock.rebase(master_cycles, cpu_ticks);
     dynamic.enabled = dynamic.live = dynamic.slice_active = false;
     real_time_clock.store(false, std::memory_order_relaxed);
+    // The scanout catcher is real time's: none of its events stays due, and no picture keeps its stamp.
+    catcher_disarm();
+    gpu_scanout_at = 0;
+    if (gpu.host.renderer.seal_due) gpu.host.renderer.seal_due->store(0, std::memory_order_relaxed);
     frame_event_at = master_cycles + frame_cycles;
     // The dynamic frame's end, a device event; the fixed frame ends by its own count (run_frame), and an end left
     // standing stops each of its runs before it starts.

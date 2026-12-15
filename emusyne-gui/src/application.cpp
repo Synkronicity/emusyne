@@ -356,6 +356,9 @@ static u64 late_for_refresh(u64 refresh, u64 lead_ns) {
     return past > 0 ? u64(past) : 0;
 }
 // Whether it is now a refresh after the given one (and not yet two): the window's image came then.
+static std::atomic<bool> g_vsync_virtual{false};
+static void set_virtual_vsync(u64, u64) {}
+static void clear_virtual_vsync() {}
 static bool refresh_later(u64 refresh) {
     const u64 period = g_host_vsync_period.load(std::memory_order_acquire), now = mach_absolute_time();
     return refresh && period && now > refresh + period / 2 && now < refresh + period + period / 2;
@@ -382,7 +385,23 @@ static double window_ns_per_tick() {
     }();
     return ns_per_tick;
 }
+// Where the window's tick comes from when the display's refresh is unknown: the console's own picture schedule
+// (set_virtual_vsync), held in the same units as the measured refresh so the pacing code is the same.
+static std::atomic<bool> g_vsync_virtual{false};
+static void set_virtual_vsync(u64 phase_steady_ns, u64 period_ns) {
+    const i64 from_now = i64(phase_steady_ns) - i64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                    std::chrono::steady_clock::now().time_since_epoch()).count());
+    g_window_vsync_period.store(u64(double(period_ns) / window_ns_per_tick()), std::memory_order_relaxed);
+    g_window_vsync.store(u64(i64(window_counter_now()) + i64(double(from_now) / window_ns_per_tick())), std::memory_order_relaxed);
+    g_vsync_virtual.store(true, std::memory_order_relaxed);
+}
+static void clear_virtual_vsync() {
+    if (!g_vsync_virtual.exchange(false, std::memory_order_relaxed)) return;
+    g_window_vsync.store(0, std::memory_order_relaxed);
+    g_window_vsync_period.store(0, std::memory_order_relaxed);
+}
 static void poll_window_vsync() {
+    g_vsync_virtual.store(false, std::memory_order_relaxed);
     using timing_fn = HRESULT(WINAPI *)(HWND, DWM_TIMING_INFO *);
     static const timing_fn timing = [] {
         HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
@@ -421,13 +440,44 @@ static bool refresh_later(u64 refresh) {
     return refresh && period && now > refresh + period / 2 && now < refresh + period + period / 2;
 }
 #else
+// No refresh to read here: the window's tick is the console's own picture schedule when it has one
+// (set_virtual_vsync), on the steady clock.
+static std::atomic<u64> g_virtual_vsync{0}, g_virtual_period{0};
+static std::atomic<bool> g_vsync_virtual{false};
+static u64 steady_tick_now() {
+    return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+static void set_virtual_vsync(u64 phase_steady_ns, u64 period_ns) {
+    g_virtual_period.store(period_ns, std::memory_order_relaxed);
+    g_virtual_vsync.store(phase_steady_ns, std::memory_order_relaxed);
+    g_vsync_virtual.store(true, std::memory_order_relaxed);
+}
+static void clear_virtual_vsync() {
+    g_virtual_vsync.store(0, std::memory_order_relaxed);
+    g_virtual_period.store(0, std::memory_order_relaxed);
+    g_vsync_virtual.store(false, std::memory_order_relaxed);
+}
 static void start_host_vsync(SDL_Window *) {}
 static void stop_host_vsync() {}
-static u64 refresh_after(u64) { return 0; }
-static u64 refresh_period_ns() { return 0; }
-static std::chrono::steady_clock::time_point before_refresh(u64, u64) { return {}; }
-static void sleep_before_refresh(u64, u64) {}
-static u64 late_for_refresh(u64, u64) { return 0; }
+static u64 refresh_after(u64 lead_ns) {
+    const u64 refresh = g_virtual_vsync.load(std::memory_order_relaxed), period = g_virtual_period.load(std::memory_order_relaxed);
+    if (!refresh || !period) return 0;
+    const u64 earliest = steady_tick_now() + lead_ns;
+    const u64 past = (earliest >= refresh ? earliest - refresh : period - (refresh - earliest) % period) % period;
+    return earliest + (past ? period - past : 0);
+}
+static u64 refresh_period_ns() { return g_virtual_period.load(std::memory_order_relaxed); }
+static std::chrono::steady_clock::time_point before_refresh(u64 refresh, u64 lead_ns) {
+    return std::chrono::steady_clock::time_point(std::chrono::nanoseconds(i64(refresh) - i64(lead_ns)));
+}
+static void sleep_before_refresh(u64 refresh, u64 lead_ns) {
+    const i64 from_now = i64(refresh) - i64(lead_ns) - i64(steady_tick_now());
+    if (from_now > 0) SDL_DelayPrecise(u64(from_now));
+}
+static u64 late_for_refresh(u64 refresh, u64 lead_ns) {
+    const i64 past = i64(steady_tick_now()) + i64(lead_ns) - i64(refresh);
+    return past > 0 ? u64(past) : 0;
+}
 static bool refresh_later(u64) { return false; }
 #endif
 #if !defined(_WIN32) || defined(__APPLE__)
@@ -2866,6 +2916,97 @@ void imgui_emusyne_app::show_host_display()
     host_display_ds = copy.descriptor;
 }
 
+static std::chrono::steady_clock::time_point g_latch; // real time: the window's picture is chosen here
+static u64 g_window_backlog; // image acquires that waited about a refresh: presents had queued
+
+u64 imgui_emusyne_app::xbox_stamp() const
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    return which == jsm::systems::XBOX && xbox_host_renderer ? xbox_host_renderer->due_now() : 0;
+#else
+    return 0;
+#endif
+}
+
+u64 imgui_emusyne_app::xbox_frame_period_ns() const
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    if (!fsys || !fsys->sys || which != jsm::systems::XBOX) return 0;
+    const double fps = static_cast<const XBOX::core *>(fsys->sys)->pios.display.display.fps;
+    return fps > 1 ? u64(1e9 / fps) : 0;
+#else
+    return 0;
+#endif
+}
+
+// theta: how long before the refresh a picture's scheduled capture must be to show at it. The captures are on a
+// fixed grid, so theta moves a picture to the other refresh only as it passes one: it is held 1 ms clear of them.
+// It grows at once to what the latch and the typical publish lag need; it shrinks only after 2 s with room, so a
+// move costs one repeat (growing) or one skip (shrinking).
+u64 imgui_emusyne_app::xbox_held_theta(u64 latch_lead, u64 refresh_ns)
+{
+    static struct { u64 theta, waiting_since, called_at; } hold{};
+    const u64 now = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+    const u64 lag = xbox_host_renderer ? xbox_host_renderer->display_due_lag_p50() : 0;
+    const u64 want = latch_lead + lag;
+    if (hold.called_at && now - hold.called_at > 250'000'000) hold = {};
+    hold.called_at = now;
+    const u64 stamp = xbox_stamp(), grid = xbox_frame_period_ns();
+    if (!stamp || !grid) return want;
+    const i64 pv = i64(grid), h = 1'000'000;
+    // x: from the latest capture at or before the boundary to the boundary, plus h; the band [0, 2h] is within h
+    // of a capture.
+    const auto x_of = [&](u64 theta) { return ((i64(refresh_ns) - i64(theta) - i64(stamp) + h) % pv + pv) % pv; };
+    const auto in_band = [&](u64 theta) { return x_of(theta) <= 2 * h; };
+    if (!hold.theta || want >= hold.theta) {
+        hold.theta = want;
+        hold.waiting_since = 0;
+    } else if (hold.theta - want < 1'000'000) {
+        hold.waiting_since = 0;
+    } else {
+        const i64 to_band = (pv - x_of(hold.theta) + 2 * h) % pv; // shrinking raises x: this far to the band's top
+        if (i64(hold.theta - want) < to_band - 2 * h) {
+            hold.theta = want;
+            hold.waiting_since = 0;
+        } else {
+            if (!hold.waiting_since) hold.waiting_since = now;
+            if (now - hold.waiting_since >= 2'000'000'000) {
+                hold.theta = want;
+                hold.waiting_since = 0;
+            }
+        }
+    }
+    if (in_band(hold.theta)) hold.theta += u64(x_of(hold.theta)) + 100'000; // past the capture: x below 0
+    return hold.theta;
+}
+
+// At the latch: the picture chosen by the boundary, if it is newer than the one the window's UI was built with,
+// its slot is imported and it is the same size; otherwise the earlier one.
+void imgui_emusyne_app::retake_host_display()
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    auto &copy = host_display_copy;
+    if (which != jsm::systems::XBOX || !xbox_host_renderer || !copy.image || !copy.written) return;
+    int &held = host_display_held[(host_display_frames + host_display_held.size() - 1) % host_display_held.size()];
+    host_shown_display shown;
+    if (!xbox_host_renderer->acquire_display(shown, host_display_due_by)) return;
+    const u64 current = host_display_source ? host_display_source_sequence : copy.sequence;
+    const auto &imported = host_display_imports[shown.slot];
+    const u32 levels = copy.prescale == 1 && shown.sixths != host_shown_display::sixths_one
+        ? 1 + u32(std::floor(std::log2(double(std::max(shown.width, shown.height))))) : 1;
+    if (shown.sequence <= current || !imported.image || imported.generation != shown.generation ||
+        shown.width * copy.prescale != copy.width || shown.height * copy.prescale != copy.height || levels != copy.levels) {
+        release_host_display_slot(shown.slot);
+        return;
+    }
+    if (held >= 0) release_host_display_slot(u32(held));
+    held = int(shown.slot);
+    host_display_source = imported.image;
+    host_display_source_sequence = shown.sequence;
+#endif
+}
+
 // The window shows the Xbox's display, composed on another thread, as the machine runs: its frames
 // need little time of their own, and may present late in a refresh.
 #if EMUSYNE_HAS_CORE(xbox)
@@ -4563,7 +4704,7 @@ u64 imgui_emusyne_app::xbox_display_sync_period() const
 {
 #if EMUSYNE_HAS_CORE(xbox)
     if (!fsys || !fsys->sys || which != jsm::systems::XBOX || vrr_display || benchmark_mode || replaying || rec_file ||
-        !settings.get_setting_bool("snap_refresh", false))
+        !settings.get_setting_bool("snap_refresh", false) || g_vsync_virtual.load(std::memory_order_relaxed))
         return 0;
     const u64 period = refresh_period_ns();
     if (!period) return 0;
@@ -20747,6 +20888,8 @@ static int vulkan_main(imgui_emusyne_app &app) {
     u32 img = 0;
     VkResult acq = VK_SUCCESS;
     u64 frame_work_ns = 1'000'000;  // a frame's work to its submit, the longest of late (decaying)
+    u64 latch_work_ns = 1'500'000;  // from the latch to the submit, the longest of late (decaying)
+    u64 latch_began_ns = 0;
     u64 gpu_margin_ns = 1'000'000;  // a frame's time beyond its work: the GPU's, a late start's (fed back)
     u64 paced_refresh = 0;          // the refresh the last frame presented for, 0 when not paced
     // A paced frame presents this long before its refresh. On the M4's display a present ~2.2 ms
@@ -20777,7 +20920,9 @@ static int vulkan_main(imgui_emusyne_app &app) {
         }
         {
             jsm::waiting w("the window's next image (vkAcquireNextImageKHR)");
+            const u64 acquire_began = SDL_GetTicksNS();
             acq = vkAcquireNextImageKHR(vk.device, vk.swapchain, UINT64_MAX, img_avail[frame], VK_NULL_HANDLE, &img);
+            if (refresh_period_ns() && SDL_GetTicksNS() - acquire_began > refresh_period_ns() * 3 / 4) ++g_window_backlog;
         }
         have_image = acq >= VK_SUCCESS;
         if (have_image) {
@@ -20833,12 +20978,64 @@ static int vulkan_main(imgui_emusyne_app &app) {
         // Xbox display: draw the newest machine frame composed by the frame's latest start, and
         // present just before the refresh. A machine frame composed later waits one refresh.
         // A variable refresh rate display has no refresh to pace to: it follows the presents (follows_xbox_frames).
-        const bool paces_to_refresh = have_image && app.paces_xbox_display() && !app.vrr_display;
-        if (paces_to_refresh) poll_window_vsync(); // Windows: the compositor's refresh
+        // Test builds: EMUSYNE_TEST_FOLLOW presents each machine picture as it comes (the path without a refresh to
+        // pace to); EMUSYNE_TEST_CAPTURE_AT takes the picture that far into active scanout (0: its start).
+        static const bool test_follow = test_env("EMUSYNE_TEST_FOLLOW") != nullptr;
+        const bool paces_to_refresh = have_image && app.paces_xbox_display() && !app.vrr_display && !test_follow;
+        static const bool no_refresh = test_env("EMUSYNE_TEST_NO_REFRESH") != nullptr; // test builds: as without one
+        if ((paces_to_refresh || test_follow) && !no_refresh) poll_window_vsync(); // Windows: the compositor's refresh
+        // No refresh known (not variable refresh): the window ticks once a console field, a fixed offset after each
+        // picture's scheduled time, and presents the newest picture whose time has come.
+        bool ticks_virtually = false;
+#if !defined(__ANDROID__) // Android and the Quest follow the pictures as before: untried there
+        if (paces_to_refresh && (no_refresh || !refresh_period_ns() || g_vsync_virtual.load(std::memory_order_relaxed)) &&
+            app.real_time() && !test_env("EMUSYNE_TEST_NO_LATCH")) {
+            const u64 stamp = app.xbox_stamp(), period = app.xbox_frame_period_ns();
+            const u64 lag = app.xbox_host_renderer ? app.xbox_host_renderer->display_due_lag_p50() : 0;
+            if (stamp && period) {
+                set_virtual_vsync(stamp + latch_work_ns + gpu_margin_ns + present_lead_ns + lag + 3'000'000, period);
+                ticks_virtually = true;
+            }
+        }
+#endif
+        // Out of real time (LLE, another system, a pause), there is no virtual tick: the window behaves as before.
+        if (!ticks_virtually) clear_virtual_vsync();
+#if EMUSYNE_HAS_CORE(xbox)
+        if (app.fsys && app.fsys->sys && app.which == jsm::systems::XBOX) {
+            static const char *capture_at = test_env("EMUSYNE_TEST_CAPTURE_AT");
+            static_cast<XBOX::core *>(app.fsys->sys)->test_capture_fraction = capture_at ? std::clamp(std::atof(capture_at), 0.0, 0.99) : 0.0;
+            // Real time takes each picture as the game flips to it (the scanout catcher); test builds can take it as
+            // active scanout starts instead (EMUSYNE_TEST_NO_CATCHER). The fixed clock (LLE) is unchanged.
+            static const bool catcher = test_env("EMUSYNE_TEST_NO_CATCHER") == nullptr;
+            auto &xbox = *static_cast<XBOX::core *>(app.fsys->sys);
+            xbox.gpu.host.scanout_catcher = catcher && xbox.dynamic.enabled;
+            xbox.catcher_vrr = app.vrr_display;
+            static const char *capture_us = test_env("EMUSYNE_TEST_CAPTURE_US");
+            static_cast<XBOX::core *>(app.fsys->sys)->test_capture_us = capture_us ? u64(std::clamp(std::atoll(capture_us), 0LL, 8000LL)) : 0;
+        }
+#endif
         paced_refresh = paces_to_refresh ? refresh_after(frame_work_ns + 500'000 + present_lead_ns) : 0;
         app.host_display_due_by = 0;
         u64 due_boundary = 0;
-        if (paced_refresh) {
+        g_latch = {};
+        // Real time: the picture is chosen at the latch by its scheduled time (test builds: EMUSYNE_TEST_NO_LATCH picks
+        // the newest picture published by the frame's start, as before).
+        static const bool latch_mode = test_env("EMUSYNE_TEST_NO_LATCH") == nullptr;
+        if (paced_refresh && latch_mode && app.real_time() && app.xbox_stamp() && app.xbox_frame_period_ns()) {
+            // The picture is chosen at the latch, the last moment its copy can be recorded and submitted for the
+            // refresh: the newest whose scheduled capture is theta or more before the refresh, published by then.
+            const auto as_ns = [](std::chrono::steady_clock::time_point t) {
+                return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
+            };
+            const u64 refresh_ns = as_ns(before_refresh(paced_refresh, 0));
+            const u64 latch_lead = latch_work_ns + gpu_margin_ns + present_lead_ns;
+            const u64 theta = app.xbox_held_theta(latch_lead, refresh_ns);
+            app.host_display_due_by = refresh_ns > theta ? refresh_ns - theta : 0;
+            due_boundary = app.host_display_due_by;
+            g_latch = before_refresh(paced_refresh, latch_lead);
+            jsm::waiting w("the window's frame start before the latch (paced)");
+            app.wait_xbox_display(std::chrono::steady_clock::time_point::max(), before_refresh(paced_refresh, frame_work_ns + latch_lead));
+        } else if (paced_refresh) {
             const u64 start_lead_ns = frame_work_ns + gpu_margin_ns + present_lead_ns;
             jsm::waiting w("the Xbox's next display frame (paced)");
             const auto start = before_refresh(paced_refresh, start_lead_ns);
@@ -20886,6 +21083,13 @@ static int vulkan_main(imgui_emusyne_app &app) {
             const double fps = app.fsys && app.fsys->output.display ? app.fsys->output.display->fps : 0.0;
             const auto limit = std::chrono::microseconds(fps > 0.0 ? std::max<i64>(16000, i64(1.25e6 / fps)) : 16000);
             app.wait_xbox_display(frames_seen_at, now + limit);
+#if EMUSYNE_HAS_CORE(xbox)
+            if (app.real_time() && app.xbox_host_renderer) { // a picture shows from its scheduled time, never before
+                const u64 due = app.xbox_host_renderer->newest_due();
+                const u64 at = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+                if (due > at && due - at < 20'000'000) std::this_thread::sleep_for(std::chrono::nanoseconds(due - at));
+            }
+#endif
         }
         frames_seen_at = std::chrono::steady_clock::now();
         const u64 frame_began = SDL_GetTicksNS();
@@ -21077,7 +21281,26 @@ static int vulkan_main(imgui_emusyne_app &app) {
         VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vkBeginCommandBuffer(cb, &bi);
+        if (g_latch.time_since_epoch().count()) {
+            app.wait_xbox_display_due(app.host_display_due_by, g_latch);
+            app.retake_host_display();
+            latch_began_ns = SDL_GetTicksNS();
+        }
         app.record_host_display_copy(cb); // the Xbox display's newest frame into the window's image
+#if EMUSYNE_HAS_CORE(xbox)
+        if (app.xbox_host_renderer && app.real_time()) {
+            static u64 logged_at = 0, logged_backlog = 0, logged_unshown = 0;
+            const u64 now = SDL_GetTicksNS(), unshown = app.xbox_host_renderer->never_shown();
+            if (now - logged_at >= 10'000'000'000ull && (unshown != logged_unshown || g_window_backlog != logged_backlog)) {
+                std::fprintf(stderr, "[window] Xbox pictures never shown (a newer one's time came first) %llu; presents "
+                                     "that queued behind the display %llu\n",
+                             (unsigned long long)unshown, (unsigned long long)g_window_backlog);
+                logged_at = now;
+                logged_unshown = unshown;
+                logged_backlog = g_window_backlog;
+            }
+        }
+#endif
 
         // The image comes cleared, and ready to draw into (take_image).
         if (menus.pass) {
@@ -21130,6 +21353,11 @@ static int vulkan_main(imgui_emusyne_app &app) {
         }
         frame_work_ns = std::clamp<u64>(std::max<u64>(frame_work_ns - frame_work_ns / 32, SDL_GetTicksNS() - frame_began),
                                         500'000, 8'000'000);
+        if (latch_began_ns) {
+            latch_work_ns = std::clamp<u64>(std::max<u64>(latch_work_ns - latch_work_ns / 32, SDL_GetTicksNS() - latch_began_ns),
+                                            500'000, 6'000'000);
+            latch_began_ns = 0;
+        }
 
         VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
         pi.swapchainCount = 1; pi.pSwapchains = &vk.swapchain; pi.pImageIndices = &img;

@@ -533,6 +533,10 @@ struct imgui_emusyne_app {
     // latest (the window's frame shows it).
     void wait_xbox_display(std::chrono::steady_clock::time_point since, std::chrono::steady_clock::time_point until);
     bool xbox_frames_due() const;
+    u64 xbox_stamp() const;
+    u64 xbox_frame_period_ns() const;
+    u64 xbox_held_theta(u64 latch_lead, u64 refresh_ns);
+    void retake_host_display();
     u64 xbox_display_due_lag() const;
     void wait_xbox_display_due(u64 due_by, std::chrono::steady_clock::time_point until);
     u64 host_display_due_by{}; // steady-clock ns; 0: the newest frame
