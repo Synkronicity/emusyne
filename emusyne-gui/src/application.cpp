@@ -840,7 +840,23 @@ int imgui_emusyne_app::mouse_port(const char *core_key) const {
     return 0;
 }
 
-// Each connected pad's port (0: none): its saved one, else the lowest of the system's ports no other pad has, in pad
+// The pad the settings name as a player's controller ("{guid}#{ordinal}", the ordinal 0 when left out), -1 when they
+// name none or it is not connected.
+static int named_player_pad(const AppSettings &settings, const char *core_key, int player) {
+    std::string guid = settings.get_player_device(core_key, player);
+    if (guid.empty()) return -1;
+    int ordinal = 0;
+    if (const size_t hash = guid.find('#'); hash != std::string::npos) {
+        ordinal = std::atoi(guid.c_str() + hash + 1);
+        guid.resize(hash);
+    }
+    for (char &c : guid) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const i32 device = gp::find_device(guid, ordinal);
+    return device < 0 ? -1 : gp::device(device).pad;
+}
+
+// Each connected pad's port (0: none): the player it is named for, else its saved one unless another pad is named
+// for that, else the lowest of the system's ports no other pad has, in pad
 // order, so two new pads take two ports. The keyboard and mouse don't count; with every port taken a pad gets none.
 // The running machine's ports when it is the system `core_key` names, else the catalog's.
 static std::vector<int> resolve_pad_ports(const AppSettings &settings, const char *core_key, const full_system *fsys) {
@@ -848,11 +864,18 @@ static std::vector<int> resolve_pad_ports(const AppSettings &settings, const cha
     std::vector<int> result(static_cast<size_t>(std::max(pads, 0)), 0);
     if (!core_key || !core_key[0]) return result;
     std::vector<int> saved(result.size(), -1);
-    bool taken[5]{};
+    bool taken[5]{}, named[5]{};
+    for (int player = 1; player <= 4; ++player)
+        if (const int pad = named_player_pad(settings, core_key, player); pad >= 0 && pad < pads && saved[pad] < 0) {
+            saved[pad] = player;
+            taken[player] = named[player] = true;
+        }
     for (int i = 0; i < pads; ++i)
-        if (settings.has_pad_player(core_key, i)) {
-            saved[i] = settings.get_pad_player(core_key, i);
-            if (saved[i] >= 1 && saved[i] <= 4) taken[saved[i]] = true;
+        if (saved[i] < 0 && settings.has_pad_player(core_key, i)) {
+            const int player = settings.get_pad_player(core_key, i);
+            if (player >= 1 && player <= 4 && named[player]) continue;
+            saved[i] = player;
+            if (player >= 1 && player <= 4) taken[player] = true;
         }
     std::vector<controller_port> ports;
     bool resolved_ports = false;
@@ -988,6 +1011,7 @@ void reconcile_follow_plugs(full_system &fsys, const AppSettings &settings, cons
 void imgui_emusyne_app::follow_inputs() {
     static u32 revision = ~0u;
     static int pads = -1;
+    static u32 devices = ~0u;
     static const void *machine = nullptr;
     static std::string key;
     const void *now = fsys && fsys->machine ? fsys->machine.get() : nullptr;
@@ -996,10 +1020,12 @@ void imgui_emusyne_app::follow_inputs() {
         machine = nullptr;
         return;
     }
-    if (revision == settings.input_revision() && pads == gp::count() && machine == now && key == fsys->port_layout_key)
+    if (revision == settings.input_revision() && pads == gp::count() && devices == gp::devices_revision() &&
+        machine == now && key == fsys->port_layout_key)
         return;
     revision = settings.input_revision();
     pads = gp::count();
+    devices = gp::devices_revision();
     machine = now;
     key = fsys->port_layout_key;
     reconcile_follow_plugs(*fsys, settings, core_key, this);
@@ -1008,7 +1034,24 @@ void imgui_emusyne_app::follow_inputs() {
 void imgui_emusyne_app::assign_input_port(const char *core_key, int pad_index, int port) {
     if (!core_key || !core_key[0]) return;
     if (pad_index < 0) settings.set_kbd_player(core_key, port);
-    else settings.set_pad_player(core_key, pad_index, port);
+    else {
+        bool named = false;
+        for (int player = 1; player <= 4; ++player) named |= !settings.get_player_device(core_key, player).empty();
+        if (named) { // chosen here instead of by name: the named pads keep their players by place, then this one's
+            const std::vector<int> now = pad_ports(core_key);
+            for (size_t i = 0; i < now.size(); ++i) {
+                const int pad = static_cast<int>(i);
+                bool by_name = false;
+                for (int player = 1; player <= 4; ++player) by_name |= named_player_pad(settings, core_key, player) == pad;
+                // A pad whose saved player a name took keeps the one it has now; one with none saved still takes
+                // the lowest free player, as before (saving it would put two pads on one player).
+                if (by_name || (settings.has_pad_player(core_key, pad) && settings.get_pad_player(core_key, pad) != now[i]))
+                    settings.set_pad_player(core_key, pad, now[i]);
+            }
+            settings.clear_player_devices(core_key);
+        }
+        settings.set_pad_player(core_key, pad_index, port);
+    }
     if (fsys) reconcile_follow_plugs(*fsys, settings, core_key, this);
 }
 
@@ -5809,17 +5852,20 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
         u32 revision{~0u};
         const char *core{};
         int pads{-1};
+        u32 devices{~0u};
         int kbd_player{};
         int pad_for_player[5]{};
         int mouse_port{-1};
         std::string layout_key;
     } assignment;
     if (assignment.revision != settings.input_revision() || assignment.core != core_key || assignment.pads != gp::count() ||
+        assignment.devices != gp::devices_revision() ||
         assignment.layout_key != fsys->port_layout_key) {
         assignment.layout_key = fsys->port_layout_key;
         assignment.revision = settings.input_revision();
         assignment.core = core_key;
         assignment.pads = gp::count();
+        assignment.devices = gp::devices_revision();
         assignment.kbd_player = settings.get_kbd_player(core_key); // 1..4, or 0 = none
         // 1..4, 0 none, -1 the first gun: the game's own, else (no game) the system's.
         assignment.mouse_port = effective_mouse_port(fsys, settings, core_key);

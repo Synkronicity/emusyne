@@ -91,6 +91,11 @@ int eeprom_test() {
         check(XBOX::apply_console_settings(e,settings,nullptr) && get32(0x94)==0x00100000 && get32(0x98)==0x00030001 &&
               checksum_holds(),"letterbox replaces widescreen, no HD modes, mono, Dolby Digital and DTS");
         check(!XBOX::apply_console_settings(e,settings,nullptr),"settings already in place change nothing");
+        settings={};settings.language=4;
+        check(get32(0x90)==1 && XBOX::apply_console_settings(e,settings,nullptr) && get32(0x90)==4 && checksum_holds(),
+              "English made French");
+        settings.language=0;
+        check(!XBOX::apply_console_settings(e,settings,nullptr) && get32(0x90)==4,"the dashboard's language is kept");
         settings={};settings.time_zone=1;
         check(!XBOX::apply_console_settings(e,settings,nullptr),"a host that does not say leaves the zone as it is");
 #if !defined(_WIN32)
