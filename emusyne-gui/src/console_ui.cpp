@@ -5338,7 +5338,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     }
 
     // header: a section's title (empty: a divider), which the focus passes over.
-    enum menu_action { resume, save_state, load_state, view_slots, header, quick_option, present_option, rumble, fullscreen, full_gui, keep_running, game_scale, frame_limit, render_scale, scaling, stats, stats_numbers, stats_graph, hard_disk, music_folder, audio, controllers, settings, save_report, patches, quit };
+    enum menu_action { resume, save_state, load_state, view_slots, header, quick_option, present_option, rumble, fullscreen, full_gui, keep_running, game_scale, frame_limit, render_scale, scaling, stats, stats_numbers, stats_graph, stats_average, hard_disk, music_folder, audio, controllers, settings, save_report, patches, quit };
     const std::string game_id = app.fsys ? app.fsys->game_settings_id() : std::string();
     // The render scale, this game's own (Default: every game's) or every game's: Auto (Performance, Quality), or a
     // fixed multiple of the resolution, here up to 4x (xbox_catalog.cpp's values; 99 Auto (Quality), 109 1.5x and
@@ -5372,6 +5372,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     items.push_back({stats, "Performance overlay"});
     items.push_back({stats_numbers, "Performance numbers"});
     items.push_back({stats_graph, "Frame-time graph"});
+    items.push_back({stats_average, "Frame rate average"});
     items.push_back({keep_running, "Keep running with menus open"});
     std::vector<jsm_core_option> *live_options = app.fsys->sys ? &app.fsys->sys->options : nullptr;
     for (const std::string &key : quick_options(app)) {
@@ -5470,6 +5471,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         else if (action == stats) app.settings.set_setting_bool("perf_overlay_shown", !perf_overlay_shown(app));
         else if (action == stats_numbers) app.settings.set_setting_int("perf_numbers", (perf_numbers(app) + 4 + step) % 4);
         else if (action == stats_graph) app.settings.set_setting_int("perf_graph", (perf_graph(app) + 4 + step) % 4);
+        else if (action == stats_average) app.settings.set_setting_int("perf_average", (perf_average(app) + 4 + step) % 4);
         else if (action == game_scale || action == render_scale) step_scale(action == game_scale, step);
         else if (action == scaling) set_xbox_scaling_setting(app.settings, (xbox_scaling_setting(app.settings) + 3 + step) % 3);
         else if (action == frame_limit) set_xbox_frame_limit_setting(app.settings, game_id, (xbox_frame_limit_setting(app.settings, game_id) + 4 + step) % 4);
@@ -5530,6 +5532,8 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
             static constexpr const char *levels[]{"Off", "Displayed frames", "Displayed frames, lows",
                                                   "Produced frames, lows"};
             value = levels[perf_graph(app)];
+        } else if (action == stats_average) {
+            value = perf_average_names[perf_average(app)];
         }
         else if (action == scaling) {
             static constexpr const char *names[]{"Sharp bilinear", "Bilinear", "Nearest neighbour"};
@@ -5595,7 +5599,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         menu_page = 8;
         slots_focus = slot;
         break;
-    case stats: case stats_numbers: case stats_graph: step_item(item, 1); break;
+    case stats: case stats_numbers: case stats_graph: case stats_average: step_item(item, 1); break;
     case game_scale: case render_scale: step_scale(action == game_scale, 1); break;
     case frame_limit: set_xbox_frame_limit_setting(app.settings, game_id, (xbox_frame_limit_setting(app.settings, game_id) + 1) % 4); break;
     case scaling: set_xbox_scaling_setting(app.settings, (xbox_scaling_setting(app.settings) + 1) % 3); break;
@@ -5669,6 +5673,15 @@ int console_ui::perf_numbers(const imgui_emusyne_app &app) {
 
 int console_ui::perf_graph(const imgui_emusyne_app &app) {
     return std::clamp(app.settings.get_setting_int("perf_graph", 0), 0, 3);
+}
+
+int console_ui::perf_average(const imgui_emusyne_app &app) {
+    return std::clamp(app.settings.get_setting_int("perf_average", 3), 0, 3);
+}
+
+double console_ui::perf_average_seconds(int choice) {
+    static constexpr double seconds[]{1.0 / 15.0, 0.5, 1.0, 10.0};
+    return seconds[std::clamp(choice, 0, 3)];
 }
 
 void console_ui::step_perf_overlay(imgui_emusyne_app &app) {

@@ -543,6 +543,7 @@ struct imgui_emusyne_app {
     void follow_xbox_render_scale();
     u32 xbox_scale_pending{}, xbox_scale_held{};  // the scale the window asks for, and for how many frames
     XBOX::auto_scale xbox_auto_scale;  // Render scale Auto's state
+    u64 xbox_window_presents{}, xbox_pictures_unshown{}, xbox_picture_presented{};
     void follow_pc_timing();
     u32 pc_timing_generation{~0u}; // the PC's timing_generation the mouse feed follows
     u32 xbox_timing_generation{~0u}; // the machine's timing_generation the display follows
@@ -604,6 +605,23 @@ struct imgui_emusyne_app {
     i64 startup_rtc_epoch = -1;
     char startup_record_path[1024]{};
     std::vector<std::pair<std::string, std::string>> startup_resource_bindings;
+    // The command line's machine files and options for the game or machine it starts (--bios, --firmware,
+    // --eeprom, --hdd, --option): that launch's only (AppSettings::set_launch_value), until it closes. Mistakes
+    // in them are shown once the window is up.
+    std::string startup_bios, startup_eeprom, startup_hdd;
+    std::vector<std::pair<std::string, std::string>> startup_firmware, startup_options;
+    std::string startup_argument_errors;
+    std::string startup_load_problem; // a --load that names no system this build has, or is no SYSTEM:PATH
+    bool launch_with_arg_errors = false; // --launch-with-arg-errors: the mistakes said, the rest of the line runs
+    void argument_error(const char *format, ...) __attribute__((format(printf, 2, 3)));
+    void skip_option_value(int argc, char **argv, int &i);
+    int other_argument(int argc, char **argv, int i);
+    const full_system *launch_values_owner = nullptr;
+    bool launch_values_watched = false; // the first frame's machine is the launch's
+    bool apply_launch_values(std::string &errors);
+    // The command line's launch checked before any window (main): false, its mistakes printed, and the app exits.
+    bool check_command_line();
+    void watch_launch_values();
     void *rec_file = nullptr;          // FILE* (kept void* to avoid <cstdio> in the header)
     std::string rec_cur_spec;          // input spec of the currently-open run
     unsigned long long rec_run_frames = 0;

@@ -1,6 +1,7 @@
 #include <cassert>
 #include <cstdio>
 #include "qcow2_host.h"
+#include "legacy_text.h"
 #include "helpers/console_diagnostics.h"
 #include <iostream>
 #include <filesystem>
@@ -2548,9 +2549,16 @@ void full_system::apply_core_options(AppSettings &settings, const char *core_key
     port_layout_key = compute_port_layout_key();
     if (!port_layout_key.empty())
         settings.move_game_settings(core_key, legacy_game_settings_id().c_str(), game_settings_id().c_str());
+    // An older Windows build keyed a game whose name has letters outside ASCII by those letters in the ANSI code page.
+    if (const std::string ansi_key = legacy_text::to_ansi(port_layout_key); !ansi_key.empty()) {
+        settings.move_game_settings(core_key, hash16(ansi_key).c_str(), game_settings_id().c_str());
+        settings.move_game_port_layout(sys->kind, ansi_key, port_layout_key);
+    }
     // A saved machine started with no game keeps its own last ports (its dashboard's); with a game in, the bundle's
     // ports never count. Only a layout the user chose for this game may hold a light gun.
     const std::string game_id = peripheral_profile_game_id();
+    if (const std::string ansi_id = legacy_text::to_ansi(game_id); !ansi_id.empty())
+        settings.move_game_peripheral_profile_selection(sys->kind, ansi_id, game_id);
     bool have_layout = false, users_layout = false;
     if (settings.has_game_peripheral_profile_selection(sys->kind, game_id))
         users_layout = have_layout = settings.get_peripheral_profile(sys->kind, game_id, profile);
@@ -2596,6 +2604,22 @@ void full_system::apply_core_options(AppSettings &settings, const char *core_key
 
     state_save_dir = core_saves_dir;
     sram_save_dir = core_saves_dir;
+    // An older Windows build wrote a game's saved states through miniz, which takes UTF-8 names, with the game's name
+    // in the ANSI code page: a letter outside ASCII became U+FFFD in the file's name. Such a file takes its game's
+    // name now, once.
+    for (i32 slot = 0; slot < 10; ++slot) {
+        char wanted[600];
+        get_slot_path(wanted, sizeof(wanted), slot);
+        const std::string old_name = legacy_text::as_zip_writer_named(wanted);
+        if (old_name.empty()) break;
+        std::error_code rename_error;
+        const std::filesystem::path from(old_name), to(std::string{wanted});
+        if (std::filesystem::exists(from, rename_error) && !std::filesystem::exists(to, rename_error)) {
+            std::filesystem::rename(from, to, rename_error);
+            std::fprintf(stderr, "[state] %s: %s\n", wanted,
+                         rename_error ? rename_error.message().c_str() : "renamed from the name an older build gave it");
+        }
+    }
 
     if (pending_sram.valid && pending_sram.ps && !pending_sram.ps->ready_to_use) {
         std::string stem = "bios";
@@ -2838,6 +2862,8 @@ static bool jsst_hex_decode(std::string_view encoded, std::string &value)
         if (high < 0 || low < 0) return false;
         value[i] = static_cast<char>((high << 4) | low);
     }
+    // A path an older Windows build saved in the ANSI code page.
+    value = legacy_text::to_utf8(value);
     return true;
 }
 
@@ -5901,6 +5927,12 @@ void full_system::reset_fps_meter()
     fps_meter = {};
 }
 
+void full_system::restart_fps_average()
+{
+    fps_meter = {};
+    fps_meter.keep_shown = true;
+}
+
 void full_system::update_fps_meter(f64 now)
 {
     if (!sys) {
@@ -5926,8 +5958,10 @@ void full_system::update_fps_meter(f64 now)
         fps_meter.history_times[0] = now;
         fps_meter.initialized = true;
         guest_mhz_available = fv.cpu_cycle_valid;
-        actual_fps = 0.0;
-        actual_guest_mhz = 0.0;
+        if (!fps_meter.keep_shown) {
+            actual_fps = 0.0;
+            actual_guest_mhz = 0.0;
+        }
         return;
     }
 
@@ -5999,10 +6033,12 @@ void full_system::update_fps_meter(f64 now)
         actual_guest_mhz = 0.0;
     }
 
-    // Long enough for several beats of a machine against the display (59.73 Hz on 60.05: one frame
-    // fewer every 3 s), which a shorter count of whole frames reads as either side of the rate.
-    // The window starts no earlier than the sample before the first frame ran (not while the game was starting).
-    constexpr f64 window = 10.0;
+    // The window is a setting. Its default, 10 s, is long enough for several beats of a machine against the display
+    // (59.73 Hz on 60.05: one frame fewer every 3 s), which a shorter count of whole frames reads as either side of the
+    // rate; a shorter one follows a change sooner. It starts no earlier than the sample before the first frame ran
+    // (not while the game was starting). A reading needs half a second of frames, or the whole window if shorter.
+    const f64 window = fps_window > 0.0 ? fps_window : 10.0;
+    const f64 least = std::min(0.5, window);
     if (fps_meter.run_from == 0.0)
         return;
     u32 oldest = fps_meter.history_head, oldest_done = history_len, newest_done = history_len;
@@ -6021,13 +6057,13 @@ void full_system::update_fps_meter(f64 now)
 
     // Between the frames' own finishing times where they are known: whole frames over their own span.
     if (newest_done != history_len && oldest_done != newest_done &&
-        fps_meter.history_done[newest_done] - fps_meter.history_done[oldest_done] >= 0.5) {
+        fps_meter.history_done[newest_done] - fps_meter.history_done[oldest_done] >= least) {
         actual_fps = static_cast<f64>(fps_meter.history_frames[newest_done] - fps_meter.history_frames[oldest_done]) /
                      (fps_meter.history_done[newest_done] - fps_meter.history_done[oldest_done]);
         return;
     }
     const f64 elapsed = now - fps_meter.history_times[oldest];
-    if (elapsed < 0.5)
+    if (elapsed < least)
         return;
     actual_fps = static_cast<f64>(fv.master_frame - fps_meter.history_frames[oldest]) / elapsed;
 }

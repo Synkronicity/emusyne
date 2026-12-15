@@ -107,8 +107,6 @@ inline void note_nm_own(uint64_t) {}
 #include "x86_board.inc"
 
 namespace {
-uint64_t ram_write_log_entries{};
-
 void report_xbox_timing() {
     const auto t = get_resident_timer_stats();
     if (console_diagnostics)
@@ -240,15 +238,9 @@ bool register_xbox_media(XBOX::core &) {
     if (!ram_backing || ram_write_log_attached) return true;
     const char *setting = test_env("EMUSYNE_RAM_WRITE_LOG");
     if (setting && std::atoi(setting) == 0) return true;
-    ram_write_log_entries = 0;
     jsm::g_ram_write_log.attach(static_cast<const uint8_t *>(ram_backing), ram_backing_bytes,
         {nullptr,
-         [](void *, uint64_t *bits, size_t pages, bool *all) {
-             const uint64_t entries = entry_count();
-             *all = entries != ram_write_log_entries;
-             ram_write_log_entries = entries;
-             return X86::host_mmu::write_log_fetch(bits, pages);
-         },
+         [](void *, uint64_t *bits, size_t pages, bool *) { return X86::host_mmu::write_log_fetch(bits, pages); },
          [](void *, const uint64_t *bits, size_t pages) { return X86::host_mmu::write_log_reprotect(bits, pages); }});
     ram_write_log_attached = true;
     if (console_diagnostics) std::fprintf(stderr, "[whp] RAM write log on: %zu MB\n", ram_backing_bytes >> 20);

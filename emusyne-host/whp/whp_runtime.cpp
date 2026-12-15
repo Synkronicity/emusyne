@@ -92,7 +92,6 @@ struct runtime {
     uint64_t service_flushes{};
 } state;
 uint64_t vm_generation{};
-uint64_t entries_ever{};
 volatile uint64_t progress_marks{};
 void forget_vm();
 uint64_t backing_physical(uintptr_t address, size_t bytes) {
@@ -1617,7 +1616,6 @@ extern "C" bool whp_resident_page_fault(fault_context *context) {
     return deliver_fault(*context);
 }
 
-uint64_t entry_count() { return entries_ever; }
 void note_progress() { progress_marks = progress_marks + 1; }
 
 namespace {
@@ -1698,7 +1696,6 @@ int enter(int (*fn)(void *), void *arg) {
     }
     frame_measurement measurement;
     state.entries++;
-    entries_ever++;
     state.has_fault = false;
     // From here a failure leaves the guest mid-run, with whatever it held (el1::abandoned_reason).
     struct abandon_on_failure {

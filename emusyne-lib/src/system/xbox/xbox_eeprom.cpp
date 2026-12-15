@@ -181,7 +181,6 @@ bool apply_console_settings(std::array<u8, 256> &eeprom, const console_settings 
     const auto before = eeprom;
     const auto get32 = [&](u32 at) { return le32(&eeprom[at]); };
     u32 video = get32(0x94), audio = get32(0x98), other = get32(0xb8);
-    // Europe also allows 60 Hz: the dashboard's PAL60 switch.
     protected_section plain;
     const sha1::hmac_key *sealed_with = settings.region >= 1 && settings.region <= 3 ? open_protected(eeprom, plain) : nullptr;
     if (sealed_with) {
@@ -195,8 +194,10 @@ bool apply_console_settings(std::array<u8, 256> &eeprom, const console_settings 
             put32(&eeprom[0x58], standard);
             put32(&eeprom[0x30], eeprom_checksum(&eeprom[0x34], 0x60 - 0x34));
         }
-        if (settings.region == 3) video |= 0x00400000;
     }
+    // A PAL-I console allows 60 Hz too: the dashboard's PAL60 switch.
+    if (get32(0x58) == 0x00800300 && settings.pal60 != 2)
+        video = settings.pal60 == 1 ? video & ~0x00400000u : video | 0x00400000u;
     if (settings.video_mode >= 1 && settings.video_mode <= 3)
         video = (video & ~0x00110000u) | (settings.video_mode == 2 ? 0x00100000u : settings.video_mode == 3 ? 0x00010000u : 0u);
     if (settings.hd_modes >= 1 && settings.hd_modes <= 4) {
@@ -206,6 +207,7 @@ bool apply_console_settings(std::array<u8, 256> &eeprom, const console_settings 
     if (settings.audio_mode >= 1 && settings.audio_mode <= 3) audio = (audio & ~0xffu) | static_cast<u32>(settings.audio_mode == 2 ? 1 : settings.audio_mode == 3 ? 2 : 0);
     if (settings.digital_audio >= 1 && settings.digital_audio <= 3)
         audio = (audio & ~0x00030000u) | (settings.digital_audio == 2 ? 0x00010000u : settings.digital_audio == 3 ? 0x00030000u : 0u);
+    if (settings.language >= 1 && settings.language <= 9) put32(&eeprom[0x90], static_cast<u32>(settings.language));
     put32(&eeprom[0x94], video);
     put32(&eeprom[0x98], audio);
     if (settings.time_zone == 1 && zone) {

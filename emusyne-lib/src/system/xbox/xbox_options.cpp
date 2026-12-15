@@ -51,7 +51,9 @@ void core::option_changed(const char *key, i32 value) {
         {"xbox_audio_mode", &console_settings::audio_mode, 3},
         {"xbox_digital_audio", &console_settings::digital_audio, 3},
         {"xbox_time_zone", &console_settings::time_zone, 1},
-        {"xbox_region", &console_settings::region, 4}};
+        {"xbox_region", &console_settings::region, 4},
+        {"xbox_pal60", &console_settings::pal60, 2},
+        {"xbox_language", &console_settings::language, 9}};
     bool console_setting = false;
     for (const auto &setting : settings)
         if (!std::strcmp(key, setting.key) && value >= 0 && value <= setting.last) {

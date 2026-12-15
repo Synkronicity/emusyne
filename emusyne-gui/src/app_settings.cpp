@@ -2,6 +2,7 @@
 #include "emusyne_build_config.h"
 #include "bios_service.h"
 #include "host_profile.h"
+#include "legacy_text.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -9,6 +10,8 @@
 #include <cstring>
 #include <algorithm>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <system_error>
 #include <iterator>
 #if defined(_WIN32)
@@ -387,6 +390,69 @@ static void move_to_front(std::vector<std::string> &list, std::string value, siz
     if (list.size() > limit) list.resize(limit);
 }
 
+// An ini an older Windows build wrote holds paths in the ANSI code page (from its arguments and environment) beside
+// UTF-8 ones (from its file dialogs). Each line that is not UTF-8 is converted from the system's ANSI code page,
+// once; the file as it was stays beside it. A file of ASCII and UTF-8 lines is left as it is.
+static void convert_ansi_ini(const std::string &path)
+{
+    if (!legacy_text::process_is_utf8()) return;
+    namespace fs = std::filesystem;
+    try {
+        std::string text;
+        {
+            std::ifstream in(fs::path(path), std::ios::binary);
+            if (!in) return;
+            std::ostringstream all;
+            all << in.rdbuf();
+            text = all.str();
+        }
+        if (legacy_text::is_utf8(text)) return;
+        std::string converted;
+        converted.reserve(text.size() + text.size() / 8);
+        size_t lines = 0;
+        for (size_t at = 0; at < text.size();) {
+            size_t end = text.find('\n', at);
+            end = end == std::string::npos ? text.size() : end + 1;
+            const std::string_view line(text.data() + at, end - at);
+            if (legacy_text::is_utf8(line)) converted.append(line);
+            else {
+                converted += legacy_text::to_utf8(line);
+                ++lines;
+            }
+            at = end;
+        }
+        std::error_code ec;
+        fs::path backup = fs::path(path + ".ansi-backup");
+        for (int n = 2; fs::exists(backup, ec) && n < 100; ++n) backup = fs::path(path + ".ansi-backup" + std::to_string(n));
+        fs::copy_file(fs::path(path), backup, ec);
+        if (ec) {
+            std::fprintf(stderr, "[settings] %s holds text in the ANSI code page, left as it is: no copy could be kept (%s)\n",
+                         path.c_str(), ec.message().c_str());
+            return;
+        }
+        const fs::path temp = fs::path(path + ".utf8");
+        {
+            std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+            out.write(converted.data(), static_cast<std::streamsize>(converted.size()));
+            if (!out) {
+                std::fprintf(stderr, "[settings] %s could not be converted to UTF-8: writing %s failed\n", path.c_str(),
+                             temp.string().c_str());
+                return;
+            }
+        }
+        fs::rename(temp, fs::path(path), ec);
+        if (ec) {
+            std::fprintf(stderr, "[settings] %s could not be converted to UTF-8 (%s)\n", path.c_str(), ec.message().c_str());
+            fs::remove(temp, ec);
+            return;
+        }
+        std::fprintf(stderr, "[settings] %zu line(s) of %s converted from code page %u to UTF-8; the file as it was: %s\n",
+                     lines, path.c_str(), legacy_text::system_ansi_code_page(), backup.string().c_str());
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "[settings] %s was not checked for text in the ANSI code page: %s\n", path.c_str(), e.what());
+    }
+}
+
 void AppSettings::load()
 {
     ++m_input_revision;
@@ -411,8 +477,11 @@ void AppSettings::load()
 
     recent_entries.clear();
     recent_machine_entries.clear();
+    // A launch's values shadow what this file holds, not what the last one did.
+    for (const auto &[id, value] : m_launch_values) m_transient_shadow.erase(id);
     m_ini.clear();
 
+    convert_ansi_ini(path);
     mINI::INIFile file(path);
     file.read(m_ini);
 
@@ -457,6 +526,7 @@ void AppSettings::load()
     ++m_usage_stamp;
 
     ensure_defaults();
+    for (const auto &[id, value] : m_launch_values) put_launch_value(id, value);
 }
 
 // A machine section saved under a mode may name a choice the mode has handed to another of its family
@@ -695,7 +765,10 @@ void AppSettings::save()
     // A transient value lives in memory only: the ini keeps what it replaced.
     for (const auto &[id, persisted] : m_transient_shadow) {
         if (persisted) on_disk[id.first][id.second] = *persisted;
-        else if (on_disk.has(id.first)) on_disk[id.first].remove(id.second);
+        else if (on_disk.has(id.first)) {
+            on_disk[id.first].remove(id.second);
+            if (!on_disk[id.first].size()) on_disk.remove(id.first); // a section only the transient value made
+        }
     }
 
     // Sync recent entries
@@ -1543,6 +1616,71 @@ void AppSettings::set_saves_dir_transient(const char* dir)
 {
     shadow_transient("settings", "saves_dir");
     m_ini["settings"]["saves_dir"] = stored_path(dir ? dir : "");
+}
+
+void AppSettings::put_launch_value(const std::pair<std::string, std::string> &id, const std::optional<std::string> &value)
+{
+    shadow_transient(id.first, id.second);
+    if (value) m_ini[id.first][id.second] = *value;
+    else if (m_ini.has(id.first)) m_ini[id.first].remove(id.second);
+}
+
+void AppSettings::set_launch_value(const std::string &section, const std::string &key, std::optional<std::string> value)
+{
+    const auto id = std::make_pair(section, key);
+    put_launch_value(id, value);
+    m_launch_values[id] = std::move(value);
+}
+
+void AppSettings::drop_launch_values()
+{
+    for (const auto &[id, value] : m_launch_values) {
+        const auto shadow = m_transient_shadow.find(id);
+        if (shadow == m_transient_shadow.end()) continue; // changed by hand since: that stays
+        if (shadow->second) m_ini[id.first][id.second] = *shadow->second;
+        else if (m_ini.has(id.first)) m_ini[id.first].remove(id.second);
+        m_transient_shadow.erase(shadow);
+    }
+    m_launch_values.clear();
+}
+
+void AppSettings::set_bios_dir_for_launch(const char *slug, const std::string &dir)
+{
+    set_launch_value(std::string("bios.") + slug, "dir", dir);
+}
+
+void AppSettings::set_bios_file_for_launch(const char *slug, std::string_view filename, const std::string &path,
+                                           const std::string &member)
+{
+    const std::string section = std::string("bios_files.") + slug, key(filename);
+    set_launch_value(section, key, path);
+    set_launch_value(section, key + "|member", member.empty() ? std::nullopt : std::optional<std::string>(member));
+}
+
+void AppSettings::clear_bios_file_for_launch(const char *slug, std::string_view filename)
+{
+    const std::string section = std::string("bios_files.") + slug, key(filename);
+    set_launch_value(section, key, std::nullopt);
+    set_launch_value(section, key + "|member", std::nullopt);
+}
+
+void AppSettings::set_xbox_hard_disk_for_launch(const std::string &path)
+{
+    set_launch_value("xbox_hard_disk", "path", stored_path(usage_path(path.c_str())));
+}
+
+bool AppSettings::set_resource_binding_path_for_launch(jsm::systems system, const char *slot_id, const std::string &path)
+{
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+    if (!slot_id || !slot_id[0] || !mode || !get_hardware_catalog().find_launch_resource(*mode, {slot_id})) return false;
+    set_launch_value(resource_section(mode->id.value), slot_id, stored_path(path));
+    return true;
+}
+
+void AppSettings::set_core_option_for_launch(const char *core_key, const char *opt_key, const std::string &value)
+{
+    if (!core_key || !core_key[0] || !opt_key || !opt_key[0]) return;
+    set_launch_value(std::string("core_opts.") + core_key, opt_key, value);
 }
 
 void AppSettings::shadow_transient(const std::string &section, const std::string &key)
@@ -3042,6 +3180,43 @@ void AppSettings::save_game_port_layout(jsm::systems system, std::string_view ga
     save();
 }
 
+void AppSettings::move_game_port_layout(jsm::systems system, std::string_view from, std::string_view to) {
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+    if (!mode || from.empty() || to.empty() || from == to) return;
+    bool moved = false;
+    const std::string old_section = game_port_layout_section(mode->id.value, from);
+    const std::string new_section = game_port_layout_section(mode->id.value, to);
+    if (m_ini.has(old_section) && !m_ini.has(new_section)) {
+        m_ini[new_section] = m_ini.get(old_section);
+        m_ini.remove(old_section);
+        moved = true;
+    }
+    for (const char *kind : {".game_mouse", ".game_microphone"}) {
+        const std::string section = peripheral_section(mode->id.value) + kind;
+        const std::string old_key = peripheral_game_selection_key(from), new_key = peripheral_game_selection_key(to);
+        if (!m_ini.has(section) || !m_ini.get(section).has(old_key) || m_ini.get(section).has(new_key)) continue;
+        m_ini[section][new_key] = m_ini.get(section).get(old_key);
+        m_ini[section].remove(old_key);
+        moved = true;
+    }
+    if (moved) {
+        ++m_input_revision;
+        save();
+    }
+}
+
+void AppSettings::move_game_peripheral_profile_selection(jsm::systems system, std::string_view from, std::string_view to) {
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+    if (!mode || from.empty() || to.empty() || from == to) return;
+    const std::string section = peripheral_section(mode->id.value) + ".games";
+    const std::string old_key = peripheral_game_selection_key(from), new_key = peripheral_game_selection_key(to);
+    if (!m_ini.has(section) || !m_ini.get(section).has(old_key) || m_ini.get(section).has(new_key)) return;
+    m_ini[section][new_key] = m_ini.get(section).get(old_key);
+    m_ini[section].remove(old_key);
+    ++m_input_revision;
+    save();
+}
+
 void AppSettings::delete_game_port_layout(jsm::systems system, std::string_view game_key) {
     const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
     if (!mode || game_key.empty()) return;
@@ -3235,6 +3410,29 @@ bool AppSettings::has_pad_player(const char* core_key, int pad_index) const
     if (!core_key || !core_key[0] || pad_index < 0) return false;
     const std::string sec = std::string("input.") + core_key + ".devices";
     return m_ini.has(sec) && m_ini.get(sec).has(std::string("pad") + std::to_string(pad_index) + "_player");
+}
+
+std::string AppSettings::get_player_device(const char* core_key, int player) const
+{
+    if (!core_key || !core_key[0] || player < 1 || player > 4) return {};
+    const std::string sec = std::string("input.") + core_key + ".devices";
+    const std::string key = "p" + std::to_string(player) + "_device";
+    if (!m_ini.has(sec)) return {};
+    auto s = m_ini.get(sec);
+    return s.has(key) ? s.get(key) : std::string();
+}
+
+void AppSettings::clear_player_devices(const char* core_key)
+{
+    if (!core_key || !core_key[0]) return;
+    const std::string sec = std::string("input.") + core_key + ".devices";
+    if (!m_ini.has(sec)) return;
+    bool changed = false;
+    for (int player = 1; player <= 4; ++player)
+        changed |= m_ini[sec].remove("p" + std::to_string(player) + "_device");
+    if (!changed) return;
+    ++m_input_revision;
+    save();
 }
 
 void AppSettings::set_pad_player(const char* core_key, int pad_index, int player)
