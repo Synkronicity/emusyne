@@ -501,6 +501,10 @@ public:
     // A pad's port was chosen (padN_player saved); without one it takes the lowest free port (resolve_pad_ports).
     bool has_pad_player(const char* core_key, int pad_index) const;
     void set_pad_player(const char* core_key, int pad_index, int player);
+    // A player's controller by name, "{guid}#{ordinal}" as bindings name theirs ([input.<core>.devices] p1_device to
+    // p4_device): for a launcher that knows the controllers and not their order here. Ahead of padN_player.
+    std::string get_player_device(const char* core_key, int player) const;
+    void clear_player_devices(const char* core_key);
     // The port whose light gun the host mouse aims ("mouse_port"): 1..4, 0 none, -1 not set (the first light gun
     // plugged in).
     int get_mouse_port(const char* core_key) const;

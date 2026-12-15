@@ -3308,6 +3308,29 @@ bool AppSettings::has_pad_player(const char* core_key, int pad_index) const
     return m_ini.has(sec) && m_ini.get(sec).has(std::string("pad") + std::to_string(pad_index) + "_player");
 }
 
+std::string AppSettings::get_player_device(const char* core_key, int player) const
+{
+    if (!core_key || !core_key[0] || player < 1 || player > 4) return {};
+    const std::string sec = std::string("input.") + core_key + ".devices";
+    const std::string key = "p" + std::to_string(player) + "_device";
+    if (!m_ini.has(sec)) return {};
+    auto s = m_ini.get(sec);
+    return s.has(key) ? s.get(key) : std::string();
+}
+
+void AppSettings::clear_player_devices(const char* core_key)
+{
+    if (!core_key || !core_key[0]) return;
+    const std::string sec = std::string("input.") + core_key + ".devices";
+    if (!m_ini.has(sec)) return;
+    bool changed = false;
+    for (int player = 1; player <= 4; ++player)
+        changed |= m_ini[sec].remove("p" + std::to_string(player) + "_device");
+    if (!changed) return;
+    ++m_input_revision;
+    save();
+}
+
 void AppSettings::set_pad_player(const char* core_key, int pad_index, int player)
 {
     ++m_input_revision;
