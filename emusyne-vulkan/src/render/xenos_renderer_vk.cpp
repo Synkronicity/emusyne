@@ -2171,6 +2171,12 @@ xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32
             r.color[i] = color_format((c.reg(CTX::color_info(i)) >> 16) & 0xf);
             r.blend[i] = c.reg(CTX::blend_control(i));
         }
+    // XBOX360_PS_PROBE (a debugging aid, xenos_shader_spirv.cpp): the probed pixel shader's draws unblended, so a
+    // target dump shows the register itself, not it blended over what was there.
+    static const u64 probed = std::getenv("XBOX360_PS_PROBE") ? std::strtoull(std::getenv("XBOX360_PS_PROBE"), nullptr, 16) : 0;
+    if (probed && c.ps && c.ps->hash == probed)
+        for (u32 i = 0; i < 4; ++i)
+            if ((c.color_targets() >> i) & 1) r.blend[i] = 0x00010001;
     // In a pass of other targets: the pass's attachments where the draw writes no colour (or uses no
     // target), untouched.
     if (in_pass)
