@@ -35,6 +35,8 @@ bool eeprom_identity_shared(const std::array<u8, 256> &eeprom);
 // 64h-BFh), as the 4034 dashboard writes each switch:
 //   94h video flags: 00010000h widescreen (anamorphic), 00100000h letterbox, 00080000h 480p,
 //       00020000h 720p, 00040000h 1080i (the last three offered only with the HDTV AV pack).
+//   90h language: 1 English, 2 Japanese, 3 German, 4 French, 5 Spanish, 6 Italian, 7 Korean,
+//       8 Traditional Chinese, 9 Portuguese.
 //   98h audio flags: the low byte 0 stereo, 1 mono, 2 Dolby Surround; 00010000h Dolby Digital,
 //       00020000h DTS (offered only with an AV pack with digital out; enabling Dolby Digital also
 //       picks Dolby Surround).
@@ -55,6 +57,7 @@ struct console_settings {
     i32 time_zone{};
     i32 region{}; // 1 North America (NTSC-M), 2 Japan (NTSC-J), 3 Europe (PAL-I)
     i32 pal60{}; // a PAL console's 60 Hz mode: 0 on, 1 off, 2 the dashboard's
+    i32 language{}; // as at 90h; 0 the dashboard's
 };
 bool apply_console_settings(std::array<u8, 256> &eeprom, const console_settings &settings, const host_time_zone *zone);
 // Each retail revision's protected section is sealed with its own key: 1.0's, 1.1 to 1.5's, or 1.6's.
