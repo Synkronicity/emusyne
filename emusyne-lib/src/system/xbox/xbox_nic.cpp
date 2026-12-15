@@ -39,7 +39,9 @@ void core::advance_nic() {
 void core::apply_network_request() {
     i32 request = network_request.exchange(-1, std::memory_order_acq_rel);
     if (request >= 0 && request <= 2) network_wanted = request;
-    if (network_held_by_patch) request = 0;
+    const bool held = network_held_by_patch || display_synced;
+    if (held) request = 0;
+    else if (request < 0 && network_wanted >= 0) request = network_wanted;
     if (request < 0 || request > 2 || request == network_mode) return;
     network_mode = static_cast<u8>(request);
     nic_link.dns_server.store(request == 2 ? insignia_dns : 0, std::memory_order_relaxed);
@@ -48,7 +50,8 @@ void core::apply_network_request() {
     lpc.set_device_irq(irq_source::nic, net.irq());
     static constexpr const char *modes[]{"no cable", "cable in", "cable in, Insignia's DNS"};
     std::fprintf(stderr, "[xbox] network: %s%s (frame %llu)\n", modes[network_mode],
-                 network_held_by_patch ? ", while a patched game runs, until the next power-on" : "",
+                 network_held_by_patch ? ", while a patched game runs, until the next power-on"
+                 : display_synced ? ", while the console runs at the display's rate" : "",
                  static_cast<unsigned long long>(frames));
 }
 }

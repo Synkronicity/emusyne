@@ -73,7 +73,7 @@ void GPU_PORT::bind() {
     // vblank latches as the beam leaves the last line shown; the lines after it are the blank.
     p.beam = [](void *b, u32 &line, bool &vblank) {
         const auto &board = *static_cast<const core *>(b);
-        const u64 period = board.frame_cycles;
+        const u64 period = board.frame_length();
         const auto &fp = board.gpu.fp;
         const bool programmed = fp.vdisplay_end && fp.vtotal > fp.vdisplay_end && fp.vtotal < 0x1000;
         const u32 lines = programmed ? fp.vtotal + 1 : 525, visible = programmed ? fp.vdisplay_end + 1 : 480;

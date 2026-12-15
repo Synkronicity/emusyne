@@ -596,6 +596,7 @@ u32 core::finish_frame() {
     apply_sse_exact_request();
     apply_cpu_cycles_request();
     apply_gpu_timing_change();
+    take_display_sync();
     apply_network_request();
     apply_title_fixes();
     gpu.present_interval = title_loaded() ? static_cast<u32>(std::max(0, frame_limit.load(std::memory_order_relaxed))) : 0;
@@ -618,7 +619,7 @@ u32 core::finish_frame() {
             dynamic.frames_caught_up++;
             // Never more owed than half a second's frames (the clock's suspension limit): the rest are let go.
             while (master_cycles >= frame_event_at + 30 * frame_cycles) {
-                frame_event_at += loop_steps.next();
+                frame_event_at += next_frame_step();
                 dynamic.frames_let_go++;
             }
         }
@@ -626,7 +627,7 @@ u32 core::finish_frame() {
         frame_ended = false;
         run_cycles(frame_event_at - std::min(frame_event_at, master_cycles) + 30 * frame_cycles);
         frame_end_armed = false;
-        if (!frame_ended && !stopped.valid) frame_event_at += loop_steps.next();
+        if (!frame_ended && !stopped.valid) frame_event_at += next_frame_step();
         if (!stopped.valid) ++frames;
         diagnostics.start_eip_census();
         if (!skip_frame_output && frontend_shows_renderer_display.load(std::memory_order_relaxed)) {
@@ -642,7 +643,7 @@ u32 core::finish_frame() {
     if (frame_event_at <= master_cycles) frame_event_at = master_cycles + frame_cycles;
     run_cycles(frame_event_at - master_cycles);
     dsp_join();
-    frame_event_at += loop_steps.next();
+    frame_event_at += next_frame_step();
     if (!stopped.valid) ++frames;
     diagnostics.start_eip_census();
     if (!skip_frame_output) {

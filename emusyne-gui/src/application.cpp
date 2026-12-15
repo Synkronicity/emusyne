@@ -1279,7 +1279,7 @@ static double snapped_pace_fps(double guest_fps, AppSettings &settings, SDL_Wind
     if (const u64 period = refresh_period_ns()) hz = 1e9 / double(period);
     else if (const SDL_DisplayMode *m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)); m && m->refresh_rate > 0.0f)
         hz = static_cast<double>(m->refresh_rate); // the mode's nominal rate (Windows reports whole hertz)
-    if (hz > 0.0 && std::abs(guest_fps - hz) / hz < 0.03) return hz;
+    if (hz > 0.0 && std::abs(guest_fps - hz) / hz < 0.01) return hz;
     return guest_fps;
 }
 
@@ -4464,7 +4464,7 @@ void imgui_emusyne_app::emu_thread_produce()
         if (mt_pace_ns == 0) mt_pace_ns = now;
         mt_pace_ns += period;
         if (const u64 boundary = xbox_due_boundary.load(std::memory_order_relaxed);
-            xbox_mt && boundary && fsys->output.display && fps != fsys->output.display->fps) {
+            xbox_mt && boundary && xbox_sync_period_ns.load(std::memory_order_relaxed)) {
             const i64 p = i64(period), due = i64(mt_pace_ns) - (i64(now) - i64(steady_now_ns()));
             i64 off = (due - (i64(boundary) - p / 2)) % p;
             if (off > p / 2) off -= p;
@@ -4504,6 +4504,33 @@ bool imgui_emusyne_app::pc_real_time() const
            static_cast<const PC::core *>(fsys->sys)->clock.dynamic;
 #else
     return false;
+#endif
+}
+
+u64 imgui_emusyne_app::xbox_display_sync_period() const
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    if (!fsys || !fsys->sys || which != jsm::systems::XBOX || vrr_display || benchmark_mode || replaying || rec_file ||
+        !settings.get_setting_bool("snap_refresh", false))
+        return 0;
+    const u64 period = refresh_period_ns();
+    if (!period) return 0;
+    const double fps = static_cast<const XBOX::core *>(fsys->sys)->frame_hz == 50 ? 50.0 : 60000.0 / 1001.0;
+    const double hz = 1e9 / double(period);
+    return std::abs(fps - hz) / hz < 0.01 ? period : 0;
+#else
+    return 0;
+#endif
+}
+
+void imgui_emusyne_app::set_xbox_display_sync([[maybe_unused]] u64 period_ns, [[maybe_unused]] u64 phase_ns)
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    if (!fsys || !fsys->sys || which != jsm::systems::XBOX) return;
+    auto &xbox = *static_cast<XBOX::core *>(fsys->sys);
+    xbox.display_sync_phase_ns.store(period_ns ? phase_ns : 0, std::memory_order_relaxed);
+    xbox.display_sync_period_ns.store(period_ns, std::memory_order_relaxed);
+    xbox_sync_period_ns.store(period_ns, std::memory_order_relaxed);
 #endif
 }
 
@@ -20206,6 +20233,21 @@ static int vulkan_main(imgui_emusyne_app &app) {
             }
         }
         app.xbox_due_boundary.store(due_boundary, std::memory_order_relaxed);
+        {
+            const u64 period = app.xbox_display_sync_period();
+            u64 phase = 0;
+            if (period && paced_refresh) {
+                const auto as_ns = [](std::chrono::steady_clock::time_point t) {
+                    return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
+                };
+                const u64 refresh_ns = as_ns(before_refresh(paced_refresh, 0));
+                const u64 offset = frame_work_ns + gpu_margin_ns + present_lead_ns + period / 2 + 2'000'000;
+                static u64 sync_offset = 0;
+                if (!sync_offset || offset > sync_offset + 1'000'000 || offset + 1'000'000 < sync_offset) sync_offset = offset;
+                phase = refresh_ns > sync_offset ? refresh_ns - sync_offset : 0;
+            }
+            app.set_xbox_display_sync(period, phase);
+        }
         // Without a display link to pace to, the window's frame waits for the machine's: a new frame
         // draws and presents at once, and a refresh with none presents nothing (below), so a game at 30
         // fps shows the display 30 frames a second, each as soon as it can, instead of 60 of which half

@@ -326,6 +326,13 @@ struct core final : jsm_system {
     bool skip_frame_output{};
     bool exact_frame_output{true};
     std::atomic<bool> frontend_shows_renderer_display{false};
+    std::atomic<u64> display_sync_period_ns{0}, display_sync_phase_ns{0}; // steady-clock ns; 0: none
+    bool display_synced{};
+    u64 synced_frame_cycles{}; // 0: the encoder's frame
+    i64 frame_event_trim{};
+    void take_display_sync();
+    void hold_vblank_phase(u64 vblank_counter);
+    [[nodiscard]] u64 frame_length() const { return synced_frame_cycles ? synced_frame_cycles : frame_cycles; }
     [[nodiscard]] u64 board_at(u64 counter) const { return dynamic.clock.board_at(counter); }
     [[nodiscard]] u64 counter_at(u64 board) const { return dynamic.clock.counter_at(board); }
     [[nodiscard]] u64 now() const {
@@ -458,6 +465,11 @@ struct core final : jsm_system {
         }
     };
     frame_steps vblank_steps{}, loop_steps{};
+    u64 next_frame_step() {
+        const i64 step = static_cast<i64>(loop_steps.next()) + frame_event_trim;
+        frame_event_trim = 0;
+        return static_cast<u64>(step);
+    }
     void set_frame_rate(u32 hz);
     void encoder_written(u8 reg);
     stop_record stopped{};
