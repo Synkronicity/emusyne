@@ -1223,10 +1223,14 @@ bool xenos_renderer::blendable(VkFormat color) {
 // A colour target's tiles into another's where EDRAM's same bits mean other values: 2:10:10:10
 // unsigned normalised (format 2, the host's 10:10:10:2) and 7e3 (3, 0xC, half floats here). The code
 // the copy's draw takes (xenos_edram_copy.frag): the source's encoding in bits 0-3, the
-// destination's in 4-7 (1 unsigned normalised, 2 7e3); 0 where none is needed.
+// destination's in 4-7 (1 unsigned normalised, 2 7e3); 0 where none is needed. An 8:8:8:8 gamma target
+// (format 1) holds EDRAM's own bytes (encoded as the pixel shader writes them, xenos_linear_to_gamma):
+// 8:8:8:8's kind of word. Rise of the Tomb Raider clears its 8:8:8:8 gamma light buffer by writing depth
+// over its EDRAM (at 640x360, 4x MSAA); not carried over, each frame's lights went onto the last's and
+// the room behind its menus burned out within seconds.
 u32 xenos_renderer::word_kind(const target &t) {
     if (t.depth) return 0;
-    const u32 k = t.format == 2 ? 1 : t.format == 3 || t.format == 0xc ? 2 : t.format == 0 ? 3 : t.format == 6 ? 4 : t.format == 0xe ? 5 : 0;
+    const u32 k = t.format == 2 ? 1 : t.format == 3 || t.format == 0xc ? 2 : t.format == 0 || t.format == 1 ? 3 : t.format == 6 ? 4 : t.format == 0xe ? 5 : 0;
     return k && t.img.format == color_format(t.format) ? k : 0;
 }
 

@@ -831,10 +831,19 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                 const u64 n = ++seen[key];
                 if (n == 1 || n == 100 || n == 10000) std::fprintf(stderr, "[xenos link] %llu: %s\n", static_cast<unsigned long long>(n), key);
             }
-            // XBOX360_NO_PENDING_AT=address (a debugging aid): a texture there never decoded from a GPU copy (settled
-            // and read from RAM instead), to tell that path's decode from the rest.
-            static const u32 no_pending_at = test_env("XBOX360_NO_PENDING_AT") ? static_cast<u32>(std::strtoul(test_env("XBOX360_NO_PENDING_AT"), nullptr, 16)) : 0;
-            if (!link && gpu_memory_on() && !(no_pending_at && no_pending_at == address)) {
+            // XBOX360_NO_PENDING_AT=address[,address...] (a debugging aid): a texture there never decoded from a GPU
+            // copy (settled and read from RAM instead), to tell that path's decode from the rest.
+            static const std::vector<u32> no_pending_at = [] {
+                std::vector<u32> v;
+                for (const char *e = test_env("XBOX360_NO_PENDING_AT"); e && *e;) {
+                    char *end{};
+                    v.push_back(static_cast<u32>(std::strtoul(e, &end, 16)));
+                    e = *end == ',' ? end + 1 : end;
+                    if (end == e && *e != ',') break;
+                }
+                return v;
+            }();
+            if (!link && gpu_memory_on() && std::find(no_pending_at.begin(), no_pending_at.end(), address) == no_pending_at.end()) {
                 // Every pending resolve it overlaps kept in one of the renderer's GPU copies (one
                 // region), its bytes within the range that region's pending resolves span: decoded
                 // there from what the resolves wrote.
