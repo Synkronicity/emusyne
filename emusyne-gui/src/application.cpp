@@ -19250,7 +19250,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                     // moved since the window's last frame.
                     static u64 graph_frames = 0;
                     bool new_frame = host_display_new_frame();
-                    if (!new_frame && fsys && fsys->sys) {
+                    if (!new_frame && fsys && fsys->sys && !fsys->host_display) {
                         const u64 frames = fsys->get_framevars().master_frame;
                         new_frame = frames != graph_frames;
                         graph_frames = frames;
