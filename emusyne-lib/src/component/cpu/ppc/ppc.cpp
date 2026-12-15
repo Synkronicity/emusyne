@@ -2,6 +2,7 @@
 #include <bit>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 
 #include "helpers/report_unmodelled.h"
 #include "ppc.h"
@@ -76,6 +77,15 @@ void core::take_decrementer_interrupt() {
 }
 
 void core::deliver(u32 vector, u64 srr0, u64 cause, bool to_hypervisor) {
+    // XBOX360_EXC_LOG=1 (a debugging aid): each program or alignment exception (0x700, 0x600) taken,
+    // the first 200: traps, illegal instructions, a guest's crash.
+    static long exc_left = std::getenv("XBOX360_EXC_LOG") ? 200 : 0;
+    if (exc_left > 0 && (vector == 0x700 || vector == 0x600)) {
+        --exc_left;
+        std::fprintf(stderr, "[ppc exception] %03x at %016llx (thread %llu), cause %016llx, lr %016llx, msr %016llx\n", vector,
+                     static_cast<unsigned long long>(srr0), static_cast<unsigned long long>(regs.pir), static_cast<unsigned long long>(cause),
+                     static_cast<unsigned long long>(regs.lr), static_cast<unsigned long long>(regs.msr));
+    }
     // SRR1 0:32, 37:41 and 48:63 from the MSR; 33:36 and 42:47 the cause.
     constexpr u64 FROM_MSR = 0xffffffff80000000ull | 0x07c00000ull | 0xffffull;
     regs.srr0 = srr0;
