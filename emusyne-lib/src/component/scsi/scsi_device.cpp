@@ -100,11 +100,22 @@ bool device::open_disc(multi_file_set &mfs)
 void device::attach_resident(storage::resident_disk &image, bool cdrom) {
     close(); resident = &image; size_bytes = image.size(); block_size = cdrom ? 2048 : 512;
     is_cdrom = read_only = cdrom; media_changed = true;
+    classify_xbox_disc();
 }
 
 void device::attach_reader(bool (*read)(void *, u64, u8 *, u64), void *context, u64 size, bool cdrom) {
     close(); read_at = read; read_context = context; size_bytes = size; block_size = cdrom ? 2048 : 512;
     is_cdrom = read_only = cdrom; media_changed = true;
+    classify_xbox_disc();
+}
+
+// An Xbox game disc's partition has the XDVDFS volume descriptor at its sector 32.
+void device::classify_xbox_disc() {
+    dvd_video = false;
+    if (ident != personality::xbox || !is_cdrom || block_size != 2048) return;
+    std::vector<u8> sector;
+    static constexpr char xdvdfs[] = "MICROSOFT*XBOX*MEDIA";
+    dvd_video = read_blocks(32, 1, sector) && std::memcmp(sector.data(), xdvdfs, sizeof xdvdfs - 1) != 0;
 }
 
 void device::attach_mapped(const u8 *bytes, u64 size, bool cdrom) {
@@ -586,6 +597,66 @@ u8 device::command(const u8 *cdb, u32 cdb_len, std::vector<u8> &data_in, const s
                 return STATUS_CHECK_CONDITION;
             }
             return STATUS_GOOD;
+
+        case 0xAD: { // READ DVD STRUCTURE
+            if (!dvd_video || cdb_len < 12) {
+                report_unmodelled("SCSI device", "a command no drive model here answers: ILLEGAL REQUEST, invalid operation code (by opcode)", cdb[0]);
+                set_sense(SENSE_ILLEGAL_REQUEST, 0x20, 0x00); // invalid command operation code
+                return STATUS_CHECK_CONDITION;
+            }
+            // MMC (Mt. Fuji) format 00h, physical format information, and 01h, copyright information; from the
+            // specification, not read from the Xbox's drive. A single-layer DVD-ROM whose data area starts at
+            // physical sector 30000h, and a disc without copy protection, playable in every region.
+            const u8 format = cdb[7];
+            const u32 want = (static_cast<u32>(cdb[8]) << 8) | cdb[9];
+            if (format == 0x00) {
+                if (cdb[6] != 0) {
+                    set_sense(SENSE_ILLEGAL_REQUEST, 0x24, 0x00); // invalid field in CDB: no second layer
+                    return STATUS_CHECK_CONDITION;
+                }
+                data_in.assign(4 + 2048, 0);
+                data_in[0] = 0x08; data_in[1] = 0x02;   // 2050 bytes follow the length
+                data_in[4] = 0x01;                      // book type DVD-ROM, part version 1
+                data_in[5] = 0x02;                      // 120 mm, maximum rate 10.08 Mb/s
+                data_in[6] = 0x01;                      // one layer, parallel track path, embossed
+                data_in[7] = 0x00;                      // 0.267 um/bit, 0.74 um/track
+                const u32 first = 0x30000, last = first + static_cast<u32>(size_bytes / 2048) - 1;
+                data_in[9] = static_cast<u8>(first >> 16);
+                data_in[13] = static_cast<u8>(last >> 16); data_in[14] = static_cast<u8>(last >> 8); data_in[15] = static_cast<u8>(last);
+            } else if (format == 0x01) {
+                data_in.assign(8, 0);
+                data_in[1] = 0x06;                      // 6 bytes follow the length
+                data_in[4] = 0x00;                      // copy protection system: none
+                data_in[5] = 0x00;                      // region management: no region excluded
+            } else {
+                set_sense(SENSE_ILLEGAL_REQUEST, 0x24, 0x00); // invalid field in CDB
+                return STATUS_CHECK_CONDITION;
+            }
+            if (want && data_in.size() > want) data_in.resize(want);
+            return STATUS_GOOD;
+        }
+
+        case 0xA4: { // REPORT KEY
+            if (!dvd_video || cdb_len < 12) {
+                report_unmodelled("SCSI device", "a command no drive model here answers: ILLEGAL REQUEST, invalid operation code (by opcode)", cdb[0]);
+                set_sense(SENSE_ILLEGAL_REQUEST, 0x20, 0x00); // invalid command operation code
+                return STATUS_CHECK_CONDITION;
+            }
+            // MMC (Mt. Fuji) key format 08h, the RPC state; from the specification, not read from the Xbox's drive: a
+            // drive with no region set and its changes left, that does not enforce region playback control.
+            const u32 want = (static_cast<u32>(cdb[8]) << 8) | cdb[9];
+            if ((cdb[10] & 0x3F) != 0x08) {
+                set_sense(SENSE_ILLEGAL_REQUEST, 0x24, 0x00); // invalid field in CDB: no CSS key exchange
+                return STATUS_CHECK_CONDITION;
+            }
+            data_in.assign(8, 0);
+            data_in[1] = 0x06;                          // 6 bytes follow the length
+            data_in[4] = 0x00 << 6 | 4 << 3 | 5;        // no drive region setting, 4 vendor resets, 5 user changes
+            data_in[5] = 0xFF;                          // region mask
+            data_in[6] = 0x00;                          // RPC scheme: the drive does not enforce region playback
+            if (want && data_in.size() > want) data_in.resize(want);
+            return STATUS_GOOD;
+        }
 
         case 0x1B: // START/STOP UNIT
         case 0x1E: // PREVENT/ALLOW MEDIUM REMOVAL

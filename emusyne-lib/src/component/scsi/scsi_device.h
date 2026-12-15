@@ -39,6 +39,7 @@ struct device {
         disc.valid = false; resident = nullptr; mapped = nullptr; read_at = nullptr; read_context = nullptr;
         start_at = nullptr; take_at = nullptr;
         audio_tracks.clear();
+        dvd_video = false;
         file_offset = 0;
         size_bytes = 0;
         media_changed = true;
@@ -72,6 +73,10 @@ struct device {
     bool is_cdrom{};
     bool read_only{};
     personality ident{personality::generic};
+    // An Xbox drive's disc without an Xbox game partition (a DVD-Video disc, decrypted): READ DVD STRUCTURE and
+    // REPORT KEY answer for it.
+    bool dvd_video{};
+    void classify_xbox_disc();
 
     // A unit attention is how a driver learns its cached capacity and directory are stale.
     bool media_changed{};
