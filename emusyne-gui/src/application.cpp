@@ -1037,9 +1037,17 @@ void imgui_emusyne_app::assign_input_port(const char *core_key, int pad_index, i
     else {
         bool named = false;
         for (int player = 1; player <= 4; ++player) named |= !settings.get_player_device(core_key, player).empty();
-        if (named) { // chosen here instead: the ports as they are now, kept by pad, then this one's
+        if (named) { // chosen here instead of by name: the named pads keep their players by place, then this one's
             const std::vector<int> now = pad_ports(core_key);
-            for (size_t i = 0; i < now.size(); ++i) settings.set_pad_player(core_key, static_cast<int>(i), now[i]);
+            for (size_t i = 0; i < now.size(); ++i) {
+                const int pad = static_cast<int>(i);
+                bool by_name = false;
+                for (int player = 1; player <= 4; ++player) by_name |= named_player_pad(settings, core_key, player) == pad;
+                // A pad whose saved player a name took keeps the one it has now; one with none saved still takes
+                // the lowest free player, as before (saving it would put two pads on one player).
+                if (by_name || (settings.has_pad_player(core_key, pad) && settings.get_pad_player(core_key, pad) != now[i]))
+                    settings.set_pad_player(core_key, pad, now[i]);
+            }
             settings.clear_player_devices(core_key);
         }
         settings.set_pad_player(core_key, pad_index, port);
