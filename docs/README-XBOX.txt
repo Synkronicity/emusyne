@@ -7,6 +7,19 @@ Emusyne's XBox core is LLE, which means that unlike HLE emulators such as HakuX,
 
 One note, the HLE-hybrid timing model is default, because it's fastest and has great compatibility. It takes a powerful machine to run the LLE fully without any sound breaks. However, timing is the only aspect of it that runs in any way HLE. Picture it as an xbox which has a more modern CPU that can run faster (and sometimes slower) but is in every other way still an xbox. Why HLE-hybrid uncapped or paced modes? Well, this makes CPU emulation a bit easier (and thus faster), and ALSO, makes it so there's no sound hitches. Some games like Thief 3 or Riddick also benefit from increased FPS over what the console could provide.
 
+Acknowledgements
+----------------
+These open-source projects and their authors were a great help in making the XBox core:
+
+* xemu (https://github.com/xemu-project/xemu): years of work on how the XBox behaves, and a great reference
+* Cromwell and the Xbox Linux project (https://github.com/XboxDev/cromwell): how to bring up the hardware, and how the EEPROM works
+* nxdk and pbkit (https://github.com/XboxDev/nxdk): our dashboard and our hardware tests are built with it
+* nxdk_pgraph_tests (https://github.com/abaire/nxdk_pgraph_tests): GPU tests with results from real consoles
+* envytools (https://github.com/envytools/envytools) and nouveau (https://nouveau.freedesktop.org): documentation of NVidia's GPUs
+* XboxDevWiki (https://xboxdevwiki.net): documentation of nearly everything else
+* Symphony, by Synkronicity (https://github.com/Synkronicity): good XBox sound for lower-end users, and help with the audio DSPs
+* Freeverb, by Jezar at Dreampoint: the reverb design Symphony uses
+
 But why another XBox Emulator?
 ------------------------------
 Two reasons!
