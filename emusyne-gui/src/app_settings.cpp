@@ -930,6 +930,7 @@ std::string AppSettings::get_bios_dir(const char* slug) const
 void AppSettings::set_bios_dir(const char* slug, const char* dir)
 {
     std::string sec = std::string("bios.") + slug;
+    end_launch_value(sec, "dir");
     m_ini[sec]["dir"] = dir ? dir : "";
     save();
 }
@@ -948,6 +949,8 @@ std::string AppSettings::get_bios_file(const char *slug, std::string_view filena
 void AppSettings::set_bios_file(const char *slug, std::string_view filename, const char *path, const char *member)
 {
     const std::string sec = std::string("bios_files.") + slug, key(filename);
+    end_launch_value(sec, key);
+    end_launch_value(sec, key + "|member");
     if (!path || !path[0]) {
         if (m_ini.has(sec)) {
             m_ini[sec].remove(key);
@@ -1661,6 +1664,13 @@ void AppSettings::set_launch_value(const std::string &section, const std::string
     m_launch_values[id] = std::move(value);
 }
 
+bool AppSettings::end_launch_value(const std::string &section, const std::string &key)
+{
+    const auto id = std::make_pair(section, key);
+    m_transient_shadow.erase(id);
+    return m_launch_values.erase(id) != 0;
+}
+
 bool AppSettings::is_launch_value(const std::string &section, const std::string &key) const
 {
     const auto id = std::make_pair(section, key);
@@ -1832,6 +1842,13 @@ void AppSettings::set_xbox_hard_disk(const std::string &path)
     if (!kept.empty()) m_ini["xbox_hard_disk"]["path"] = stored_path(kept);
     else if (m_ini.has("xbox_hard_disk")) m_ini["xbox_hard_disk"].remove("path");
     save();
+}
+
+void AppSettings::choose_xbox_hard_disk(const std::string &path)
+{
+    if (path.find_first_of("\r\n") != std::string::npos) return;
+    if (end_launch_value("xbox_hard_disk", "path") && usage_path(path.c_str()) == get_xbox_hard_disk()) save();
+    else set_xbox_hard_disk(path);
 }
 bool AppSettings::disk_listed(const char *section, const std::string &path) const
 {
@@ -2990,6 +3007,12 @@ bool AppSettings::set_resource_binding_path(jsm::systems system, const char *slo
     }
     save();
     return true;
+}
+
+bool AppSettings::choose_resource_binding_path(jsm::systems system, const char *slot_id, const char *path) {
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+    if (slot_id && slot_id[0] && mode) end_launch_value(resource_section(mode->id.value), slot_id);
+    return set_resource_binding_path(system, slot_id, path);
 }
 
 bool AppSettings::reset_machine_configuration(jsm::systems system, configuration_error &error)

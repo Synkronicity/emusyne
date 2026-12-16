@@ -64,7 +64,7 @@ int main(int argc, char **argv) {
     if (mode == "off") {
         journal_enabled = false;
         unsetenv("EL1_MAPPING_JOURNAL");
-        check(!before_run() && map(nullptr, 0, 0, 0, "uninitialized") != HV_SUCCESS,
+        check(!before_run() && map(nullptr, 0, 0, 0, 0, "uninitialized") != HV_SUCCESS,
               "initialization required even without diagnostics");
         check(begin() && begin(), "journal-free initialization is repeatable");
         for (unsigned i = 0; i < 1000; ++i)
@@ -75,18 +75,18 @@ int main(int argc, char **argv) {
                           MAP_PRIVATE | MAP_ANON, -1, 0);
         check(host != MAP_FAILED, "ordinary host backing");
         bool rejected = true;
-        check(map(host, 0x100000, granule, HV_MEMORY_READ, "test-map", &rejected) == HV_SUCCESS &&
+        check(map(host, no_address, 0x1000000, granule, HV_MEMORY_READ, "test-map", &rejected) == HV_SUCCESS &&
               !rejected && map_calls == 1, "validated mapping works without journal");
-        check(map(host, 0x100000, granule, HV_MEMORY_READ, "duplicate") == HV_SUCCESS &&
+        check(map(host, no_address, 0x1000000, granule, HV_MEMORY_READ, "duplicate") == HV_SUCCESS &&
               map_calls == 1, "duplicate mapping remains cached");
-        check(map(host, 0x200001, granule, HV_MEMORY_READ, "misaligned", &rejected) != HV_SUCCESS &&
+        check(map(host, no_address, 0x2000001, granule, HV_MEMORY_READ, "misaligned", &rejected) != HV_SUCCESS &&
               rejected, "alignment policy remains enforced");
-        check(map(host, 0x200000, granule, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC,
+        check(map(host, no_address, 0x2000000, granule, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC,
                   "unowned-code") != HV_SUCCESS, "code ownership policy remains enforced");
-        check(map(host, 0x300000, granule, HV_MEMORY_WRITE, "unreadable") != HV_SUCCESS,
+        check(map(host, no_address, 0x3000000, granule, HV_MEMORY_WRITE, "unreadable") != HV_SUCCESS,
               "permission policy remains enforced");
         mprotect(host, granule, PROT_NONE);
-        check(map(host, 0x400000, granule, HV_MEMORY_READ, "missing-backing") != HV_SUCCESS,
+        check(map(host, no_address, 0x4000000, granule, HV_MEMORY_READ, "missing-backing") != HV_SUCCESS,
               "live backing policy remains enforced");
         check(before_run() && !sync_calls && map_calls == 1 && durable.empty(),
               "no journal creation, writes or syncs on normal paths");
@@ -139,7 +139,7 @@ int main(int argc, char **argv) {
                           MAP_PRIVATE | MAP_ANON, -1, 0);
         check(host != MAP_FAILED, "ordinary host backing");
         if (mode == "fail-map-result") fail_sync = sync_calls + 2;
-        const auto rc = map(host, 0x100000, granule, HV_MEMORY_READ, "test-map");
+        const auto rc = map(host, no_address, 0x1000000, granule, HV_MEMORY_READ, "test-map");
         check((rc == HV_SUCCESS) == (mode != "fail-map-result"), "mapping result persistence");
         check(map_calls == 1, "one mapping API call");
         if (mode == "normal") {
@@ -148,14 +148,14 @@ int main(int argc, char **argv) {
             const auto after_map = sync_calls;
             check(before_run() && sync_calls == after_map + 1,
                   "mapping change requires pre-run checkpoint");
-            check(map(host, 0x100000, granule, HV_MEMORY_READ, "duplicate") == HV_SUCCESS &&
+            check(map(host, no_address, 0x1000000, granule, HV_MEMORY_READ, "duplicate") == HV_SUCCESS &&
                   map_calls == 1 && before_run() && sync_calls == after_map + 1,
                   "duplicate mapping leaves durable state unchanged");
             check(checkpoint("explicit-checkpoint"), "explicit checkpoint persisted");
             const auto after_explicit = sync_calls;
             check(before_run() && sync_calls == after_explicit + 1,
                   "explicit checkpoint invalidates cached pre-run state");
-            check(map(host, 0x200001, granule, HV_MEMORY_READ, "reject-misaligned") != HV_SUCCESS,
+            check(map(host, no_address, 0x2000001, granule, HV_MEMORY_READ, "reject-misaligned") != HV_SUCCESS,
                   "unsafe mapping rejected");
             const auto after_reject = sync_calls;
             check(map_calls == 1 && before_run() && sync_calls == after_reject + 1,
@@ -167,7 +167,7 @@ int main(int argc, char **argv) {
         const auto count = sync_calls, maps = map_calls;
         check(!before_run() && !begin() && !checkpoint("after-failure") &&
               !record("after-failure", 0, 0, 0, 0), "durability failure stays fatal");
-        check(map(nullptr, 0, 0, 0, "after-failure") != HV_SUCCESS &&
+        check(map(nullptr, 0, 0, 0, 0, "after-failure") != HV_SUCCESS &&
               sync_calls == count && map_calls == maps,
               "failed audit cannot call Hypervisor or resume execution");
     }

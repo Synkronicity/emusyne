@@ -1138,6 +1138,12 @@ bool imgui_emusyne_app::insert_media_with_recording(physical_io_device &pio, con
         fsys->machine->devices->power_state() == SPS_on;
     if (rec_file && reference && runtime_change) record_flush_input_run();
     if (!fsys->insert_media(pio, path, is_folder)) return false;
+    if (reference && settings.has_launch_values() && fsys->machine_bundle_id.empty()) { // a choice made by hand
+        const bool xbox_disk = fsys->sys->kind == jsm::systems::XBOX && settings.is_launch_value("xbox_hard_disk", "path") &&
+                               qcow2_host::is_xbox_hard_disk(path);
+        settings.choose_resource_binding_path(fsys->sys->kind, std::string(reference->id.value).c_str(), path);
+        if (xbox_disk) settings.choose_xbox_hard_disk(path);
+    }
     if (!rec_file || !reference || !runtime_change) return true;
 
     input_record_line event;
@@ -1162,6 +1168,8 @@ void imgui_emusyne_app::eject_media_with_recording(physical_io_device &pio) {
         fsys->machine->devices->power_state() == SPS_on;
     if (rec_file && was_bound && runtime_change) record_flush_input_run();
     fsys->eject_media(pio);
+    if (was_bound && settings.has_launch_values() && fsys->machine_bundle_id.empty() && !fsys->machine->devices->find_resource_binding(reference->id))
+        settings.choose_resource_binding_path(fsys->sys->kind, std::string(reference->id.value).c_str(), nullptr);
     if (!rec_file || !was_bound || !reference || !runtime_change ||
         (fsys->machine && fsys->machine->devices && fsys->machine->devices->find_resource_binding(reference->id)))
         return;
@@ -11844,7 +11852,7 @@ void imgui_emusyne_app::render_main_menu_bar()
             }
             if (creates_machine)
                 for (const resource_reference_description &reference : mode->launch_resources)
-                    settings.set_resource_binding_path(choice.system,
+                    settings.choose_resource_binding_path(choice.system,
                         std::string(reference.id.value).c_str(), nullptr);
             boot_bios_for_system(choice.system);
             if (jsm::pc_system(choice.system)) show_machine_configuration = true;
@@ -12105,7 +12113,7 @@ void imgui_emusyne_app::render_main_menu_bar()
                         if (!output) continue;
 
                         const std::string slot_id(reference->id.value);
-                        settings.set_resource_binding_path(mode->system, slot_id.c_str(), output->c_str());
+                        settings.choose_resource_binding_path(mode->system, slot_id.c_str(), output->c_str());
                         remember_media_directory(settings, mode->system, output->c_str());
                         bool attached = false;
                         const bool machine_off = fsys && fsys->machine && fsys->machine->devices &&
@@ -17687,12 +17695,12 @@ bool imgui_emusyne_app::choose_xbox_disk(std::string &error)
             "Cancel, make a copy of it, and use the copy.\n\nClose xemu first: a disk cannot be open in both.",
             {"OK", "Cancel"}, [this, chosen](int answer) {
                 if (answer != 0) return;
-                settings.set_xbox_hard_disk(chosen);
+                settings.choose_xbox_hard_disk(chosen);
                 if (console.active && fsys) console.notify("The game playing now keeps its hard disk until it starts again");
             });
         return false;
     }
-    settings.set_xbox_hard_disk(chosen);
+    settings.choose_xbox_hard_disk(chosen);
     return true;
 }
 
@@ -17709,7 +17717,7 @@ bool imgui_emusyne_app::make_new_xbox_disk(std::string &error)
     // A new disk holds only its partitions' tables and the dashboard: a few MB.
     const std::string path = pick_xbox_machine_path("Save the new Xbox hard disk", suggested.string(), u64(64) << 20, error);
     if (path.empty() || !make_xbox_disk(settings, path, error)) return false;
-    settings.set_xbox_hard_disk(path);
+    settings.choose_xbox_hard_disk(path);
     return true;
 #else
     error = "This build has no Xbox.";
@@ -17720,7 +17728,7 @@ bool imgui_emusyne_app::make_new_xbox_disk(std::string &error)
 // Emusyne's own hard disk for the games again (made at a game's start when there is none).
 void imgui_emusyne_app::use_own_xbox_disk()
 {
-    settings.set_xbox_hard_disk(own_xbox_machine_path(settings));
+    settings.choose_xbox_hard_disk(own_xbox_machine_path(settings));
 }
 
 // Settings > Options > Xbox. A running game keeps its disk until it starts again.

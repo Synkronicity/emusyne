@@ -21,6 +21,8 @@ static uint32_t whp_commit_outside(void *pointer, size_t bytes);
 size_t whp_release_memory(void *pointer, size_t bytes);
 // While the arena is released between machines (whp_purge_held_segments), a decommit in it is real.
 static bool whp_releasing;
+// The last Windows error a commit in the arena failed with, for the out-of-memory report.
+static volatile LONG whp_last_commit_error;
 static LPVOID whp_virtual_alloc(LPVOID pointer, SIZE_T bytes, DWORD type, DWORD protect) {
     if (pointer && whp_arena_start) {
         if (type == MEM_RESET) return pointer;
@@ -28,6 +30,7 @@ static LPVOID whp_virtual_alloc(LPVOID pointer, SIZE_T bytes, DWORD type, DWORD 
             const uint32_t error = whp_in_arena(pointer, bytes) ? whp_commit_memory(pointer, bytes)
                                                                 : whp_commit_outside(pointer, bytes);
             if (!error) return pointer;
+            InterlockedExchange(&whp_last_commit_error, (LONG)error);
             SetLastError(error);
             return NULL;
         }
@@ -93,6 +96,22 @@ bool whp_manage_allocator_arena(void *start, size_t size) {
     whp_arena_start = (uintptr_t)start;
     whp_arena_end = (uintptr_t)start + size;
     return mi_manage_os_memory_ex2(start, size, false, -1, false, memid, NULL);
+}
+
+// The arena's blocks, those claimed (each holds one segment), the block size, segments their threads left behind, and
+// the last commit error in the arena.
+void whp_allocator_arena_use(size_t *blocks, size_t *claimed, size_t *block_bytes, size_t *abandoned, uint32_t *commit_error) {
+    *blocks = *claimed = 0;
+    *block_bytes = MI_ARENA_BLOCK_SIZE;
+    for (size_t i = 0; i < mi_arena_get_count(); ++i) {
+        mi_arena_t *arena = mi_arena_from_index(i);
+        if (!arena || !arena->blocks_inuse || !whp_in_arena(arena->start, MI_ARENA_BLOCK_SIZE)) continue;
+        *blocks += arena->block_count;
+        for (size_t block = 0; block < arena->block_count; ++block)
+            if (_mi_bitmap_is_claimed(arena->blocks_inuse, arena->field_count, 1, mi_bitmap_index_create_from_bit(block))) ++*claimed;
+    }
+    *abandoned = mi_atomic_load_relaxed(&_mi_subproc_from_id(mi_subproc_main())->abandoned_count);
+    *commit_error = (uint32_t)whp_last_commit_error;
 }
 
 size_t whp_release_memory(void *pointer, size_t bytes);

@@ -841,18 +841,22 @@ if(BUILD_TESTING AND TARGET emusyne-gui AND NOT ANDROID)
     add_test(NAME keybinding-ini COMMAND keybinding-ini-tests)
     set_tests_properties(keybinding-ini PROPERTIES LABELS "gui;offline" TIMEOUT 10)
 
-    # The settings' values against the ini's text, in a folder of the test's own.
-    add_executable(app-settings-tests src/gui-tests/app_settings_tests.cpp
-            ${_gui_dir}/src/app_settings.cpp ${_gui_dir}/src/bios_service.cpp ${_gui_dir}/src/host_profile.cpp
-            ${_gui_dir}/src/legacy_text.cpp ${_gui_dir}/src/input_layers.cpp ${_gui_dir}/src/keymap_translate.cpp
-            ${_gui_dir}/src/keybinding.cpp ${_gui_dir}/src/gamepad_input.cpp
-            ${_gui_dir}/vendor/myimgui/imgui.cpp ${_gui_dir}/vendor/myimgui/imgui_draw.cpp
-            ${_gui_dir}/vendor/myimgui/imgui_tables.cpp ${_gui_dir}/vendor/myimgui/imgui_widgets.cpp)
-    target_include_directories(app-settings-tests PRIVATE ${_gui_dir}/src ${_gui_dir}/vendor/myimgui
-            $<TARGET_PROPERTY:emusyne-gui,INCLUDE_DIRECTORIES>)
-    target_link_directories(app-settings-tests PRIVATE
-            "${EMUSYNE_LOCAL_LIBS_DIR}/lib" "${EMUSYNE_LOCAL_LIBS_DIR}/bin" /opt/homebrew/lib)
-    target_link_libraries(app-settings-tests PRIVATE emusyne-lib miniz ${EMUSYNE_SDL3_LIBRARY})
-    add_test(NAME app-settings COMMAND app-settings-tests)
-    set_tests_properties(app-settings PROPERTIES LABELS "gui;offline" TIMEOUT 30)
+    # The settings, each test in a folder of its own: the command line's machine files against a choice made by hand, and
+    # the values against the ini's text.
+    foreach(settings_test launch-values app-settings)
+        string(REPLACE "-" "_" _settings_test_file ${settings_test})
+        add_executable(${settings_test}-tests src/gui-tests/${_settings_test_file}_tests.cpp
+                ${_gui_dir}/src/app_settings.cpp ${_gui_dir}/src/bios_service.cpp ${_gui_dir}/src/host_profile.cpp
+                ${_gui_dir}/src/legacy_text.cpp ${_gui_dir}/src/input_layers.cpp ${_gui_dir}/src/keymap_translate.cpp
+                ${_gui_dir}/src/keybinding.cpp ${_gui_dir}/src/gamepad_input.cpp
+                ${_gui_dir}/vendor/myimgui/imgui.cpp ${_gui_dir}/vendor/myimgui/imgui_draw.cpp
+                ${_gui_dir}/vendor/myimgui/imgui_tables.cpp ${_gui_dir}/vendor/myimgui/imgui_widgets.cpp)
+        target_include_directories(${settings_test}-tests PRIVATE ${_gui_dir}/src ${_gui_dir}/vendor/myimgui
+                $<TARGET_PROPERTY:emusyne-gui,INCLUDE_DIRECTORIES>)
+        target_link_directories(${settings_test}-tests PRIVATE
+                "${EMUSYNE_LOCAL_LIBS_DIR}/lib" "${EMUSYNE_LOCAL_LIBS_DIR}/bin" /opt/homebrew/lib)
+        target_link_libraries(${settings_test}-tests PRIVATE emusyne-lib miniz ${EMUSYNE_SDL3_LIBRARY})
+        add_test(NAME ${settings_test} COMMAND ${settings_test}-tests)
+        set_tests_properties(${settings_test} PROPERTIES LABELS "gui;offline" TIMEOUT 30)
+    endforeach()
 endif()
