@@ -420,7 +420,8 @@ void imgui_emusyne_app::take_xbox_capture(bool window_open) {
     if (frames.size() < size_t(c.wanted) + 1 && ImGui::GetTime() - c.asked_at < 10.0) return;
     u32 saved = 0;
     std::string last;
-    for (size_t index = 1; index < frames.size() && saved < c.wanted; ++index, ++saved) {
+    // The newest: with the inspector's window open there are older ones, kept before they were asked for.
+    for (size_t index = std::max<size_t>(1, frames.size() - std::min<size_t>(frames.size(), c.wanted)); index < frames.size(); ++index, ++saved) {
         last = save_frame(*fsys, settings.ini_folder_path(), frames, index);
         std::fprintf(stderr, "[xbox-capture] %s\n", last.c_str());
     }
