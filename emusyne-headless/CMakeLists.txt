@@ -340,6 +340,7 @@ if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND BUILD_TESTIN
         # Pure host-side table walks and mapping API test double. Deliberately
         # no Hypervisor framework linkage, entitlement, or vCPU execution.
         add_executable(el1-preflight-tests src/el1_preflight_tests.cpp
+            ${CMAKE_SOURCE_DIR}/emusyne-host/hvf/el1_physical.cpp
             ${CMAKE_SOURCE_DIR}/emusyne-host/hvf/el1_stage1.cpp
             ${CMAKE_SOURCE_DIR}/emusyne-host/hvf/el1_mapping_audit.cpp
             ${CMAKE_SOURCE_DIR}/emusyne-host/hvf/el1_code_memory.cpp)

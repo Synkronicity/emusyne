@@ -1636,7 +1636,6 @@ bool NVxx_host_renderer::acquire_display(shown_display &shown, u64 due_by) {
         if (best >= 0) chosen = best;
     }
     display_record &d = displays[chosen];
-    d.shown = true;
     ++d.held;
     shown = {static_cast<u32>(chosen), d.sequence, d.image.generation, d.image.texture, d.image.memory_fd, d.image.memory_size,
              d.image.memory_type, d.image.device_uuid, d.image.width, d.image.height, d.image.sixths};
@@ -1660,6 +1659,11 @@ bool NVxx_host_renderer::wait_display_due(u64 due_by, std::chrono::steady_clock:
             if (due && due <= due_by) target = std::max(target, sequence);
         return !target || (newest_display >= 0 && displays[newest_display].sequence >= target);
     });
+}
+
+void NVxx_host_renderer::mark_shown(u32 slot, u64 sequence) {
+    std::lock_guard guard(display_lock);
+    if (slot < displays.size() && displays[slot].sequence == sequence) displays[slot].shown = true;
 }
 
 void NVxx_host_renderer::release_display(u32 slot) {

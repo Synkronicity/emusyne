@@ -1249,11 +1249,17 @@ void console_ui::render_load_error(imgui_emusyne_app &app) {
     const core_mode_description *off_here = app.load_error_enable_mode.empty() ? nullptr :
         get_hardware_catalog().find_core_mode(catalog_id{app.load_error_enable_mode});
 
+    const bool whp = app.load_error_whp;
+    if (whp) {
+        app.whp_poll();
+        app.load_error_message = app.whp_text();
+    }
+
     const ImGuiViewport *vp = ImGui::GetMainViewport();
     const float s = std::max(0.5f, vp->Size.y / DESIGN_HEIGHT);
     ImDrawList *dl = ImGui::GetForegroundDrawList();
     dl->AddRectFilled(vp->Pos, {vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y}, rgba(0, 0, 0, 170));
-    const float w = std::min(760 * s, vp->Size.x - 32 * s), h = std::min(320 * s, vp->Size.y - 32 * s);
+    const float w = std::min(760 * s, vp->Size.x - 32 * s), h = std::min((whp ? 520 : 320) * s, vp->Size.y - 32 * s);
     const ImVec2 a{vp->Pos.x + (vp->Size.x - w) * 0.5f, vp->Pos.y + (vp->Size.y - h) * 0.5f}, b{a.x + w, a.y + h};
     dl->AddRectFilled(a, b, rgba(14, 16, 20, 250), 14 * s);
     const float x = a.x + 32 * s, wrap = w - 64 * s;
@@ -1261,8 +1267,24 @@ void console_ui::render_load_error(imgui_emusyne_app &app) {
     const std::string message = off_here
         ? std::string(off_here->label) + " is off by default on this device. Turn it on to play it; "
           "the full GUI's Settings > Experimental Cores turns it off again."
-        : app.load_error_message;
+        : whp ? whp_setup::title(app.whp_reason) + "\n\n" + app.load_error_message
+              : app.load_error_message;
     text(dl, 20 * s, {x, a.y + 82 * s}, COL_DIM, message.c_str(), wrap);
+    if (whp) {
+        using whp_setup::job_state;
+        const job_state job = app.whp_job.state();
+        const bool restart = app.whp_reason == whp_setup::reason::restart_pending && job != job_state::running;
+        const bool enable = !restart && job != job_state::running && whp_setup::offers_enable(app.whp_reason, app.whp_known);
+        const int clicked = restart ? clickable_hints(dl, {x, b.y - 50 * s}, s, {{"A", "Restart now"}, {"B", "Later"}}, !first)
+                          : enable  ? clickable_hints(dl, {x, b.y - 50 * s}, s, {{"A", whp_setup::enable_label}, {"B", "Close"}}, !first)
+                                    : clickable_hints(dl, {x, b.y - 50 * s}, s, {{"B", "Close"}}, !first);
+        if (first) return;
+        if (restart && (nav.accept || clicked == 0)) app.whp_restart();
+        else if (enable && (nav.accept || clicked == 0)) whp_setup::start_enable(app.whp_job);
+        else if (nav.back || clicked == (restart || enable ? 1 : 0)) app.show_load_error = false;
+        if (!app.show_load_error) load_error_shown = false;
+        return;
+    }
     const int clicked = off_here
         ? clickable_hints(dl, {x, b.y - 50 * s}, s, {{"A", "Turn it on"}, {"B", "Close"}}, !first)
         : clickable_hints(dl, {x, b.y - 50 * s}, s, {{"B", "Close"}}, !first);
@@ -3055,7 +3077,7 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         app.settings.set_setting_bool("vrr_display", app.vrr_display);
         break;
     case settings_row::snap_refresh:
-        app.settings.set_setting_bool("snap_refresh", !app.settings.get_setting_bool("snap_refresh", false));
+        app.settings.set<setting::snap_refresh>(!app.settings.get<setting::snap_refresh>());
         break;
     case settings_row::notify_updates:
         app.settings.set_setting_bool("notify_updates", !app.settings.get_setting_bool("notify_updates", true));
@@ -3294,7 +3316,7 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
     case console_ui::settings_row::picture_window: return app.settings.get_setting_bool("picture_window", false) ? "On" : "Off";
     case console_ui::settings_row::perf_log: return app.settings.get_setting_int("perf_log", 1) ? "On" : "Off";
     case console_ui::settings_row::vrr_display: return app.vrr_display ? "On" : "Off";
-    case console_ui::settings_row::snap_refresh: return app.settings.get_setting_bool("snap_refresh", false) ? "On" : "Off";
+    case console_ui::settings_row::snap_refresh: return app.settings.get<setting::snap_refresh>() ? "On" : "Off";
     case console_ui::settings_row::notify_updates: return app.settings.get_setting_bool("notify_updates", true) ? "On" : "Off";
     case console_ui::settings_row::inspector_memory: {
         static const char *const shares[3] = {"A quarter", "Half", "Three quarters"};

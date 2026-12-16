@@ -1,4 +1,5 @@
 // No Hypervisor framework is linked and no VM can be created by this test.
+#include "el1_physical.h"
 #include "el1_stage1.h"
 #include "el1_mapping_audit.h"
 #include "el1_code_memory.h"
@@ -39,6 +40,26 @@ int main() {
         if (p == MAP_FAILED) std::abort();
         return p;
     };
+    // On a chunk's boundary: a table pool's chunks are its own (stage1_tables::initialize).
+    auto allocate_chunks = [&](size_t size) {
+        const auto at = reinterpret_cast<uintptr_t>(allocate(size + el1::physical_memory::chunk));
+        return reinterpret_cast<void *>((at + el1::physical_memory::chunk - 1) & ~(el1::physical_memory::chunk - 1));
+    };
+    {
+        using namespace el1::physical_memory;
+        constexpr uint64_t high = 0xe012345000ull;
+        check(of(high) == (high & (chunk - 1)) && of(1ull << 41) < chunk, "an address with no place is nowhere");
+        check(place(high, 3 * chunk) && of(high) >= chunk && of(high) % chunk == high % chunk, "a place keeps the offset");
+        check(run(high, 3 * chunk) == 3 * chunk, "chunks placed together are one run");
+        const uint64_t before = of(high);
+        const uint64_t taken = take(chunk + 1);
+        check(taken && !(taken & (chunk - 1)) && place(high - chunk, 8 * chunk) && of(high) == before, "a place is kept");
+        check(run(high - chunk, 8 * chunk) < 8 * chunk, "a run ends where the places part");
+        check(used_bytes() < limit && !take(limit) && !place(process_limit, chunk), "the VM's space has an end");
+        check(!place(0, process_limit), "more than the VM's space is refused");
+        reset();
+        check(of(high) < chunk && used_bytes() == chunk, "nothing placed after the VM is gone");
+    }
     el1::stage1_tables tables[2];
     auto *ownership = static_cast<unsigned char *>(allocate(4 * 16384));
     using namespace el1::identity_memory;
@@ -75,24 +96,27 @@ int main() {
           "complete environment value and terminator are owned");
     void *roots[2], *pools[2];
     constexpr size_t pool_bytes = 32u << 20;
-    constexpr uint64_t window = 192ull << 30, ipa_base = 0xf000000000ull;
+    constexpr uint64_t window = 192ull << 30, ipa_base = 32ull << 30;
+    constexpr uint64_t early = 0x11c988000ull, late = 0x8802000000ull;
+    check(el1::physical_memory::place(early, 16384), "place memory before the tables are made");
     for (unsigned n = 0; n < 2; ++n) {
-        roots[n] = allocate(16384); pools[n] = allocate(pool_bytes);
+        roots[n] = allocate(16384); pools[n] = allocate_chunks(pool_bytes);
         auto &t = tables[n];
         check(t.initialize(static_cast<uint64_t *>(roots[n]), pools[n], pool_bytes, n ? 48 : 39), "initialize");
-        for (uint64_t address : {0ull, 0x11c988000ull, (1ull << 39) - 1}) {
+        for (uint64_t address : {uint64_t{0}, early, (1ull << 39) - 1, reinterpret_cast<uint64_t>(pools[n]) + 5 * 4096}) {
             uint64_t ipa{}, pte{};
-            check(t.translate(address, ipa, pte) && ipa == address, "initial identity");
+            check(t.translate(address, ipa, pte) && ipa == el1::physical_memory::of(address), "initial places");
         }
-        for (uint64_t address : {1ull << 39, 0x8802000000ull, (1ull << 40) - 1}) {
+        check(t.root_physical() == el1::physical_memory::of(reinterpret_cast<uint64_t>(roots[n])), "the root's place");
+        for (uint64_t address : {1ull << 39, late, (1ull << 40) - 1}) {
             uint64_t ipa{}, pte{};
             const bool mapped = t.translate(address, ipa, pte);
-            check(mapped == (n == 1) && (!mapped || ipa == address),
-                  "48-bit identity covers complete 40-bit host IPA range");
+            check(mapped == (n == 1) && (!mapped || ipa == el1::physical_memory::of(address)),
+                  "48-bit tables cover every process address");
         }
         uint64_t outside_ipa{}, outside_pte{};
         check(!t.translate(1ull << 40, outside_ipa, outside_pte),
-              "identity never exceeds the host IPA range");
+              "no entries past the process addresses");
         check(t.unmap(window, 128ull << 30, false), "clear PC reservation");
         uint64_t ipa{}, pte{};
         check(!t.translate(window, ipa, pte), "window inaccessible");
@@ -111,10 +135,28 @@ int main() {
             check(t.map(window, ipa_base + 12288, 4096, false, false), "repeated refill");
         }
         check(t.used_bytes() == size, "stable table footprint");
-        check(!t.map(window, 1ull << 40, 4096, false, false), "reject IPA overflow");
+        check(!t.map(window, el1::physical_memory::limit, 4096, false, false), "reject IPA overflow");
         check(!t.map(window + 1, ipa_base, 4096, false, false), "reject misalignment");
     }
-    for (uint64_t address : {0x11c988000ull, window, window + 4096, window + 8192, (1ull << 39) - 1}) {
+    {
+        // A place given after the tables are made: as a block, as pages, and over a page made unreadable.
+        uint64_t ipa{}, pte{};
+        auto &t = tables[1];
+        constexpr uint64_t chunk = el1::physical_memory::chunk;
+        check(t.prepare_process_memory(late + chunk, 4096) && t.protect(late + chunk + 8192, 4096, false, false, false),
+              "split a chunk with no place");
+        check(t.translate(late + chunk, ipa, pte) && ipa < chunk, "its pages are nowhere");
+        check(el1::physical_memory::place(late, 2 * chunk), "place it");
+        t.placed(late, 2 * chunk);
+        for (uint64_t address : {late + 123, late + chunk + 4096 + 5})
+            check(t.translate(address, ipa, pte) && ipa == el1::physical_memory::of(address), "its entries follow");
+        check(!t.translate(late + chunk + 8192, ipa, pte) && t.protect(late + chunk + 8192, 4096, true, true, false) &&
+              t.translate(late + chunk + 8192, ipa, pte) && ipa == el1::physical_memory::of(late + chunk + 8192),
+              "an unreadable page comes back in its place");
+        t.placed(late, 2 * chunk);
+        check(t.translate(late + 123, ipa, pte) && ipa == el1::physical_memory::of(late + 123), "placed once");
+    }
+    for (uint64_t address : {early, window, window + 4096, window + 8192, (1ull << 39) - 1}) {
         uint64_t a{}, b{}, pa{}, pb{};
         const bool va = tables[0].translate(address, a, pa), vb = tables[1].translate(address, b, pb);
         check(va == vb && (!va || (a == b && pa == pb)), "39/48 same low-address output and permissions");
@@ -165,12 +207,13 @@ int main() {
     check(el1::mapping_audit::begin(), "initialize mapping validation");
     auto *host = static_cast<unsigned char *>(allocate(32768));
     using namespace el1::mapping_audit;
-    check(map(host, 0x100000, 16384, HV_MEMORY_READ, "test-good") == HV_SUCCESS && hv_calls == 1, "valid map calls test double");
-    check(map(host, 0x100000, 16384, HV_MEMORY_READ, "test-duplicate") == HV_SUCCESS && hv_calls == 1, "identical map no duplicate API call");
-    check(map(host + 4096, 0x200000, 4096, HV_MEMORY_READ, "test-4k") != HV_SUCCESS, "reject sub-host-page map");
-    check(map(host, 0x200000, 16384, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC, "test-WX") != HV_SUCCESS, "reject unverified WX");
-    check(map(host, 1ull << 40, 16384, HV_MEMORY_READ, "test-overflow") != HV_SUCCESS, "reject high IPA");
-    check(map(host + 16384, 0x100000, 16384, HV_MEMORY_READ, "test-overlap") != HV_SUCCESS, "reject rebind overlap");
+    check(map(host, no_address, 0x10000000, 16384, HV_MEMORY_READ, "test-good") == HV_SUCCESS && hv_calls == 1, "valid map calls test double");
+    check(map(host, no_address, 0x10000000, 16384, HV_MEMORY_READ, "test-duplicate") == HV_SUCCESS && hv_calls == 1, "identical map no duplicate API call");
+    check(map(host + 4096, no_address, 0x20000000, 4096, HV_MEMORY_READ, "test-4k") != HV_SUCCESS, "reject sub-host-page map");
+    check(map(host, no_address, 0x20000000, 16384, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC, "test-WX") != HV_SUCCESS, "reject unverified WX");
+    check(map(host, no_address, el1::physical_memory::limit, 16384, HV_MEMORY_READ, "test-overflow") != HV_SUCCESS, "reject high IPA");
+    check(map(host, no_address, 0, 16384, HV_MEMORY_READ, "test-nowhere") != HV_SUCCESS, "nothing is mapped nowhere");
+    check(map(host + 16384, no_address, 0x10000000, 16384, HV_MEMORY_READ, "test-overlap") != HV_SUCCESS, "reject rebind overlap");
     check(hv_calls == 1, "rejected mappings never called API");
     check(el1::code_memory::initialize(), "ordinary code pool initialized");
     auto *ca = el1::code_memory::allocator();
@@ -181,7 +224,7 @@ int main() {
         instructions[0] = 0xd2800540; // mov x0, #42; read/disassemble only on host
         instructions[1] = 0xd65f03c0; // ret
         check(ca->mem_protect(code, 32768, PROT_READ_EXEC, ca->user_data) == 0, "publish cache maintenance");
-        check(map(code, 0x300000, 32768, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC,
+        check(map(code, no_address, 0x30000000, 32768, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC,
                   "test-ordinary-code-pool") == HV_SUCCESS && hv_calls == 2,
               "explicit ordinary-RW code backing accepted by test double");
         check(el1::code_memory::allocated_bytes() == 32768, "pool accounting");
@@ -191,7 +234,7 @@ int main() {
         void *reused = ca->mem_map(32768, ca->user_data);
         check(reused == code, "reuse identical stable backing");
         check(instructions[0] == 0xd2800540, "release did not replace physical storage");
-        check(map(reused, 0x300000, 32768, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC,
+        check(map(reused, no_address, 0x30000000, 32768, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC,
                   "test-code-reuse") == HV_SUCCESS && hv_calls == 2, "code reuse needs no stage-2 remap");
         check(ca->mem_unmap(reused, 32768, ca->user_data) == 0, "reused pool release");
     }
@@ -204,7 +247,7 @@ int main() {
         // Deliberately request only READ: rejection must inspect the backing's
         // kernel JIT flag, not merely reject a stage-2 RWX request.
         bool policy_rejected{};
-        check(map(jit, 0x400000, 16384, HV_MEMORY_READ, "test-JIT-read-only", &policy_rejected) != HV_SUCCESS,
+        check(map(jit, no_address, 0x40000000, 16384, HV_MEMORY_READ, "test-JIT-read-only", &policy_rejected) != HV_SUCCESS,
               "reject MAP_JIT backing even for read-only VM access");
         check(policy_rejected, "unsafe backing cannot use anonymous-copy fallback");
         check(inventory() && !inventory_safe_for_vm(), "MAP_JIT inventory prevents VM creation");
@@ -212,10 +255,10 @@ int main() {
     }
     check(hv_calls == 2, "unsafe backing never reaches map API");
     const auto libc_page = reinterpret_cast<uintptr_t>(&puts) & ~uintptr_t{16383};
-    check(map(reinterpret_cast<void *>(libc_page), 0x500000, 16384, HV_MEMORY_READ,
+    check(map(reinterpret_cast<void *>(libc_page), no_address, 0x50000000, 16384, HV_MEMORY_READ,
               "test-shared-cache-submap-query") == HV_SUCCESS && hv_calls == 3,
           "query inside shared-cache submap retains requested address");
-    for (unsigned n = 0; n < 2; ++n) { munmap(roots[n], 16384); munmap(pools[n], pool_bytes); }
+    for (unsigned n = 0; n < 2; ++n) { munmap(roots[n], 16384); }
     munmap(host, 32768);
     std::printf("EL1 offline preflight: %u checks, %u failures; real Hypervisor calls=0\n", checks, failures);
     return failures ? 1 : 0;

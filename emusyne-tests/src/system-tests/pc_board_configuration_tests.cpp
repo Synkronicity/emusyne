@@ -179,6 +179,42 @@ int main() {
             "a 486 machine keeps its configuration hash; its construction hash names PC (Early)");
     }
 
+    // A configuration from before board, video and disk_model existed keeps a hash that leaves out those it was not
+    // given; saved, it reads back to that hash, also when it was given one of them at its historical choice (that one
+    // stays in the hash). A hash no set of its fields gives is not saved.
+    {
+        const auto *early_mode = catalog.find_core_mode({"pc.early"});
+        const auto round_trip = [&](std::span<const configuration_assignment> given, size_t expect_saved) {
+            const auto request = resolve(catalog, given, {"pc.early"});
+            std::vector<resolved_configuration_entry> entries;
+            require(configuration_entries_to_save(*early_mode, request.configuration, entries),
+                    "a set of an older configuration's fields gives its hash");
+            require(entries.size() == expect_saved, "an older configuration saves the fields its hash covers");
+            std::vector<configuration_assignment> saved;
+            for (const auto &entry : entries) saved.push_back({entry.field_id, entry.value});
+            const auto again = resolve(catalog, saved, {"pc.early"});
+            require(again.configuration.hash == request.configuration.hash && again.hash == request.hash &&
+                        again.configuration.entries == request.configuration.entries,
+                    "an older configuration reads back as it was saved");
+            return request;
+        };
+        std::vector<configuration_assignment> older{
+            {"cpu", make_choice_value("80386")}, {"cpu_mhz", make_choice_value("33_mhz")},
+            {"bios", make_choice_value("bochs")}, {"bios_rev", make_choice_value("legacy")},
+            {"sound_card", make_choice_value("sound_blaster_16")}, {"ram", make_choice_value("12_mb")},
+            {"boot", make_choice_value("hard_disk")}};
+        const auto plain = round_trip(older, 7);
+        older.push_back({"board", make_choice_value("compatible")});
+        const auto with_board = round_trip(older, 8);
+        require(with_board.configuration.hash != plain.configuration.hash,
+                "an added field given at its historical choice is in the hash");
+        resolved_machine_configuration stale = plain.configuration;
+        stale.hash ^= 1;
+        std::vector<resolved_configuration_entry> unused;
+        require(!configuration_entries_to_save(*early_mode, stale, unused),
+                "a hash no set of the configuration's fields gives is refused");
+    }
+
     // A configuration saved under pc.lle that names an 8086-486 is a PC (Early) machine, with the
     // configuration hash it was saved with; one naming a Pentium-class CPU stays PC (Pentium+).
     {

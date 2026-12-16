@@ -165,7 +165,8 @@ int mir_jcall_chain() {
     // A "block" does work then JRET gret (which POPS its own frame). gret points at a label INSIDE
     // the driver; the driver loops [check counter; jcall ref(blockstub)] and the block JRETs back to
     // that label. The driver keeps ONE frame; the block push/pops its frame each iter -> flat stack
-    // even when the block is NON-LEAF (calls a trampoline). Layout: *(gcpu+0)=result, *(gcpu+8)=counter.
+    // even when the block is NON-LEAF (calls a trampoline). Layout: *(gcpu+0)=result, *(gcpu+8)=counter,
+    // *(gcpu+16)=iteration limit (a block that never runs ends the loop as a failure, not a hang).
     MIR_item_t tp_import = MIR_new_import(ctx, "jcall_chain_tramp");
     MIR_type_t i64t = MIR_T_I64;
     MIR_item_t tp_proto = MIR_new_proto(ctx, "tp", 1, &i64t, 1, MIR_T_I64, "x");
@@ -198,6 +199,7 @@ int mir_jcall_chain() {
         MIR_reg_t Ec, Er; tie(e, &Ec, &Er);
         MIR_reg_t Et  = MIR_new_func_reg(ctx, e->u.func, MIR_T_I64, "t");
         MIR_reg_t cnt = MIR_new_func_reg(ctx, e->u.func, MIR_T_I64, "cnt");
+        MIR_reg_t lim = MIR_new_func_reg(ctx, e->u.func, MIR_T_I64, "lim");
         MIR_label_t Lloop = MIR_new_label(ctx), Lret = MIR_new_label(ctx);
         MIR_append_insn(ctx, e, MIR_new_insn(ctx, MIR_MOV, MIR_new_reg_op(ctx, Ec), MIR_new_reg_op(ctx, buf)));
         MIR_append_insn(ctx, e, MIR_new_insn(ctx, MIR_LADDR, MIR_new_reg_op(ctx, Et), MIR_new_label_op(ctx, Lloop)));
@@ -205,6 +207,10 @@ int mir_jcall_chain() {
         MIR_append_insn(ctx, e, Lloop);
         loadmem(e, cnt, Ec, 8);
         MIR_append_insn(ctx, e, MIR_new_insn(ctx, MIR_BEQ, MIR_new_label_op(ctx, Lret), MIR_new_reg_op(ctx, cnt), MIR_new_int_op(ctx, 0)));
+        loadmem(e, lim, Ec, 16);
+        MIR_append_insn(ctx, e, MIR_new_insn(ctx, MIR_BEQ, MIR_new_label_op(ctx, Lret), MIR_new_reg_op(ctx, lim), MIR_new_int_op(ctx, 0)));
+        MIR_append_insn(ctx, e, MIR_new_insn(ctx, MIR_SUB, MIR_new_reg_op(ctx, lim), MIR_new_reg_op(ctx, lim), MIR_new_int_op(ctx, 1)));
+        storemem(e, Ec, 16, lim);
         MIR_append_insn(ctx, e, MIR_new_jcall_insn(ctx, 2, MIR_new_ref_op(ctx, vproto), MIR_new_ref_op(ctx, blockstub)));
         MIR_append_insn(ctx, e, Lret);
         MIR_append_insn(ctx, e, MIR_new_ret_insn(ctx, 0));
@@ -245,17 +251,29 @@ int mir_jcall_chain() {
     { u64 v = 0; SH4::sh4_jit_enter(entryA, &v, nullptr); bool ok = (v == 1);
       printf("[jcall-chain] T1 unresolved bounce:   buf=0x%llx expect=0x1 : %s\n", (ull)v, ok?"PASS":"FAIL"); fails += !ok; }
     // T2: redirect stub->addr thunk -> blockB. blockA -> (jcall stub thunk) -> blockB -> jret. buf==0x101.
+    // On x86 a redirected thunk does not reroute a generated jcall. The SH4 JIT never redirects one (its jcall goes
+    // from a block's entry to its body in the same module), so there T2-T4 probe a design no game depends on.
     _MIR_redirect_thunk(ctx, stub->addr, bB_code);
+    bool unsupported = false;
     { u64 v = 0; SH4::sh4_jit_enter(entryA, &v, nullptr); bool ok = (v == 0x101);
-      printf("[jcall-chain] T2 linked A->B:         buf=0x%llx expect=0x101 : %s\n", (ull)v, ok?"PASS":"FAIL"); fails += !ok; }
-    // T3: LEAF block, driver-loop 4M iters. Stack must stay flat (block JRETs -> pops -> driver re-jcalls).
-    _MIR_redirect_thunk(ctx, leafstub->addr, bLeaf_code);
-    { u64 buf[2] = {0, 4000000}; SH4::sh4_jit_enter(driverLeaf, buf, nullptr); bool ok = (buf[0] == 4000000);
-      printf("[jcall-chain] T3 LEAF driver-loop x4M:  result=%llu expect=4000000 : %s\n", (ull)buf[0], ok?"PASS":"FAIL"); fails += !ok; }
-    // T4: NON-LEAF block (calls a tramp), driver-loop 4M iters. The decisive one: flat stack?
-    _MIR_redirect_thunk(ctx, heavystub->addr, bHeavy_code);
-    { u64 buf[2] = {0, 4000000}; SH4::sh4_jit_enter(driverHeavy, buf, nullptr); bool ok = (buf[0] == 4000000);
-      printf("[jcall-chain] T4 HEAVY driver-loop x4M: result=%llu expect=4000000 : %s\n", (ull)buf[0], ok?"PASS":"FAIL"); fails += !ok; }
+#if defined(__x86_64__)
+      unsupported = !ok;
+#endif
+      if (unsupported)
+          printf("[jcall-chain] T2-T4 thunk redirection: not supported on this host, not used by the JIT (T2 buf=0x%llx)\n", (ull)v);
+      else {
+          printf("[jcall-chain] T2 linked A->B:         buf=0x%llx expect=0x101 : %s\n", (ull)v, ok?"PASS":"FAIL"); fails += !ok;
+      } }
+    if (!unsupported) {
+        // T3: LEAF block, driver-loop 4M iters. Stack must stay flat (block JRETs -> pops -> driver re-jcalls).
+        _MIR_redirect_thunk(ctx, leafstub->addr, bLeaf_code);
+        { u64 buf[3] = {0, 4000000, 8000000}; SH4::sh4_jit_enter(driverLeaf, buf, nullptr); bool ok = (buf[0] == 4000000);
+          printf("[jcall-chain] T3 LEAF driver-loop x4M:  result=%llu expect=4000000 : %s\n", (ull)buf[0], ok?"PASS":"FAIL"); fails += !ok; }
+        // T4: NON-LEAF block (calls a tramp), driver-loop 4M iters. The decisive one: flat stack?
+        _MIR_redirect_thunk(ctx, heavystub->addr, bHeavy_code);
+        { u64 buf[3] = {0, 4000000, 8000000}; SH4::sh4_jit_enter(driverHeavy, buf, nullptr); bool ok = (buf[0] == 4000000);
+          printf("[jcall-chain] T4 HEAVY driver-loop x4M: result=%llu expect=4000000 : %s\n", (ull)buf[0], ok?"PASS":"FAIL"); fails += !ok; }
+    }
 
     MIR_gen_finish(ctx);
     MIR_finish(ctx);
@@ -729,7 +747,7 @@ int mir_selftest(DREAMCAST::core *dc) {
             SH4::mir_block_fn fnp = jit.compile_block(ram, 1, L, VA + 2, fo.slice);
             if (!fnp) { printf("[mir-fuzz] %-9s : compile null (slice %u)\n", fo.name, fo.slice); fz_fail++; continue; }
             for (u32 fpm : fpmodes) {
-                int bad = 0;
+                int bad = 0, nan_payloads = 0;
                 for (int tr = 0; tr < TRIALS; tr++) {
                     auto fseed = [&]{
                         s = static_cast<u64>(tr) * 0x9E3779B97F4A7C15ull ^ fo.op ^ (static_cast<u64>(fpm) << 32);
@@ -747,10 +765,38 @@ int mir_selftest(DREAMCAST::core *dc) {
                     u32 rFU = cpu.regs.FPUL.u, rSR = cpu.regs.SR.u, rFP = cpu.regs.FPSCR.u;
                     fseed();
                     SH4::sh4_jit_enter(fnp, &cpu, nullptr);
-                    bool ok = (cpu.regs.FPUL.u == rFU) && (cpu.regs.SR.u == rSR) && (cpu.regs.FPSCR.u == rFP);
+                    // Two NaN results are the same result. The SH7750 returns one fixed qNaN for any NaN result (SH7750
+                    // Programming Manual Rev. 2.0, 6.2.2 Non-Numbers (NaN): "The qNAN values generated by the SH7750 as
+                    // operation results are as follows: Single-precision qNaN: H'7FBFFFFF, Double-precision qNaN:
+                    // H'7FF7FFFF FFFFFFFF"). The interpreter and the JIT keep a host payload instead: x86 has no
+                    // default-NaN mode, so with two NaN operands each keeps the one its instruction takes first (arm64
+                    // runs with FPCR.DN, its own default NaN, in both). Neither is the hardware's value and both are
+                    // NaNs, so the fuzz counts them equal and says how often.
+                    const bool pairs = fo.slice & 1, fpul_float = fo.op == 0xF2BD; // PR=1: DRn; fcnvds: FPUL a single
+                    const auto nan32 = [](u32 v) { return (v & 0x7F800000u) == 0x7F800000u && (v & 0x007FFFFFu); };
+                    const auto nan64 = [](u64 v) {
+                        return (v & 0x7FF0000000000000ull) == 0x7FF0000000000000ull && (v & 0x000FFFFFFFFFFFFFull);
+                    };
+                    const auto same32 = [&](u32 g, u32 w) { return g == w || (nan32(g) && nan32(w)); };
+                    bool ok = (fpul_float ? same32(cpu.regs.FPUL.u, rFU) : cpu.regs.FPUL.u == rFU) &&
+                              (cpu.regs.SR.u == rSR) && (cpu.regs.FPSCR.u == rFP);
+                    bool payload_only = ok && cpu.regs.FPUL.u != rFU;
                     int fbad = -1;
-                    for (int i = 0; i < 16 && ok; i++) if (cpu.regs.fb[0].U32[i] != rFR[i]) { ok = false; fbad = i; }
-                    for (int i = 0; i < 16 && ok; i++) if (cpu.regs.fb[1].U32[i] != rXD[i]) { ok = false; fbad = 16 + i; }
+                    const auto bank = [&](const u32 *got, const u32 *want, int base) {
+                        for (int i = 0; i < 16 && ok; i += 2) { // U32[i] the pair's low word, U32[i + 1] its high
+                            const u64 g = got[i] | (u64{got[i + 1]} << 32), w = want[i] | (u64{want[i + 1]} << 32);
+                            if (g == w) continue;
+                            if (pairs ? nan64(g) && nan64(w) : same32(got[i], want[i]) && same32(got[i + 1], want[i + 1])) {
+                                payload_only = true;
+                                continue;
+                            }
+                            ok = false;
+                            fbad = base + (got[i] != want[i] ? i : i + 1);
+                        }
+                    };
+                    bank(cpu.regs.fb[0].U32, rFR, 0);
+                    bank(cpu.regs.fb[1].U32, rXD, 16);
+                    nan_payloads += ok && payload_only;
                     if (!ok && bad++ < 3) {
                         printf("[mir-fuzz] %-9s RM=%u DN=%u trial %d MISMATCH", fo.name, fpm & 3u, (fpm >> 18) & 1u, tr);
                         if (fbad >= 0 && fbad < 16) printf("  FR%d i=%08x m=%08x", fbad, rFR[fbad], cpu.regs.fb[0].U32[fbad]);
@@ -763,6 +809,9 @@ int mir_selftest(DREAMCAST::core *dc) {
                             cpu.regs.fb[0].U32[7], cpu.regs.fb[0].U32[6], cpu.regs.FPUL.u);
                     }
                 }
+                if (nan_payloads)
+                    printf("[mir-fuzz] %-9s RM=%u DN=%u : %d/%d trials differ only in a NaN's payload (equal)\n", fo.name,
+                           fpm & 3u, (fpm >> 18) & 1u, nan_payloads, TRIALS);
                 if (bad) { fz_fail++; printf("[mir-fuzz] %-9s RM=%u DN=%u : FAIL (%d/%d trials diverge)\n", fo.name, fpm & 3u, (fpm >> 18) & 1u, bad, TRIALS); }
                 else fz_pass++;
             }

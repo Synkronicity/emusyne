@@ -120,7 +120,7 @@ void core::configure_timing(const system_config &config) {
                          dynamic.paced ? "paced" : "uncapped");
     }
     forced_fences = config.xbox_honest_fences ? 1 : config.xbox_run_ahead_fences ? 2 : 0;
-    honest_fences = forced_fences == 1 || (forced_fences == 0 && config.xbox_dynamic && !config.xbox_dynamic_paced);
+    honest_fences = forced_fences ? forced_fences == 1 : dynamic.enabled;
     gpu.hand_over_by_progress = dynamic.enabled;
 }
 
@@ -394,6 +394,8 @@ void core::reset() {
     gpu_scanout_at = 0;
     catcher_buffer = 0;
     catcher_late_handler_field = 0;
+    catcher_handler_bits = 0;
+    catcher_handler_seen = 0;
     catcher_announced = false;
     catcher_disarm();
     catcher_taken_flips = ~0ull;

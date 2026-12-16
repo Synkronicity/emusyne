@@ -131,6 +131,9 @@ void imgui_emusyne_app::render_xbox_patches_window() {
     ImGui::End();
 }
 #else
-// Without the original Xbox: no patches to change (the console view's rows for them are never made).
-bool imgui_emusyne_app::xbox_patch_change(xbox_patch_change_kind, const std::string &, bool, std::string &) { return false; }
+// Without the Xbox core there are no patches to change (the console interface's Patches page never shows).
+bool imgui_emusyne_app::xbox_patch_change(xbox_patch_change_kind, const std::string &, bool, std::string &message) {
+    message.clear();
+    return false;
+}
 #endif

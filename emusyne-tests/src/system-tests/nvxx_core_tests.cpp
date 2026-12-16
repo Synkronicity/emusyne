@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <variant>
 #include <vector>
 
 #include "component/gpu/nvxx/nvxx.h"
@@ -17,6 +18,14 @@
 #include "component/gpu/nvxx/pgraph/target_blend.h"
 #include "component/gpu/nvxx/display/pvideo.h"
 #include "helpers/present/sys_present.h"
+#include "helpers/test_env.h"
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 // The shared Kelvin core on a minimal board: flat local memory and no
 // renderer. Every check runs against both chips unless it names one.
@@ -1290,7 +1299,7 @@ void visibility_reports(const NVxx::chip &model) {
     require(slot(0x90, 2) == 1234 && slot(0x90, 3) == 0, model.name,
             "written with the renderer's count once it has drawn the batch");
 
-    // Without honest fences (the GUI's renderer) a semaphore release is written at once, but a report
+    // Without honest fences (a fixed clock's) a semaphore release is written at once, but a report
     // still waits for the drawing, for its count.
     b.gpu.host.renderer.finished = nullptr;
     b.gpu.host.renderer.drawn = &finished;
@@ -2419,9 +2428,222 @@ void kept_ring_paths() {
     }
 }
 
+#if EMUSYNE_TEST_ENV
+// Unmodelled-method reports (once per method) while a test sends every method on purpose.
+struct quiet_stderr {
+    int saved;
+    quiet_stderr() {
+        std::fflush(stderr);
+#if defined(_WIN32)
+        saved = _dup(2);
+        const int none = _open("NUL", _O_WRONLY);
+        _dup2(none, 2);
+        _close(none);
+#else
+        saved = dup(2);
+        const int none = open("/dev/null", O_WRONLY);
+        dup2(none, 2);
+        close(none);
+#endif
+    }
+    ~quiet_stderr() {
+        std::fflush(stderr);
+#if defined(_WIN32)
+        _dup2(saved, 2);
+        _close(saved);
+#else
+        dup2(saved, 2);
+        close(saved);
+#endif
+    }
+};
+
+// Runs of state words: a passage's words after its first go to their handlers in a burst (puller_burst_state). The
+// burst verify mode, on in main, takes each run again word by word from the state it started on and aborts on a
+// difference; a second board, observing its methods, takes every word on the one-word path, and the two must end
+// alike. Every method a burst may take goes inside runs, with 0, all ones and 1.0f. The stops a burst's words can
+// reach land mid-run with words after them: a method the burst leaves, one with no owner yet, and CLEAR_SURFACE's
+// recorded write. No burst word raises the others: an interrupt (only the channel's methods, 2D objects and a
+// channel not loaded do), a context request (a USER write), NOTIFY (method 104h), a 2D upload (2D objects), the
+// renderer's hold (on the 3D object only with a NOTIFY pending), a handler declining (each takes or leaves a method
+// by the method alone).
+void burst_state_runs(const NVxx::chip &model) {
+    const char *chip = model.name;
+    const auto open_pair = [&](board &a, board &r, bool record) {
+        r.gpu.observe_methods([](void *, u32, u32, u32, bool) {});
+        for (board *b : {&a, &r}) {
+            open_channel(*b, 0);
+            b->instance32(push_object + 4, 0x000fffff); // 1 MiB of pushbuffer
+            submit(*b, {{0x0120, 0}});
+            b->gpu.pgraph.context_cache[0][0] = 0x97; // a 3D object on subchannel 0
+            b->gpu.host.capture_render_commands = record;
+        }
+    };
+    const auto push = [&](board &a, board &r, const std::vector<u32> &words) {
+        for (board *b : {&a, &r}) {
+            u32 put = b->gpu.pfifo.cache.dma_put;
+            for (u32 word : words) {
+                b->ram32(pushbuffer + put, word);
+                put += 4;
+            }
+            require(b->reg(PFIFO + 0x1240, put), chip, "DMA_PUT accepted");
+            b->gpu.pfifo_pull();
+            require(b->gpu.pfifo.cache.dma_get == put, chip, "pushbuffer drained");
+        }
+    };
+    // An incrementing passage on subchannel 0.
+    const auto passage = [](std::vector<u32> &out, u32 method, u32 count, auto &&value) {
+        out.push_back((count << 18) | method);
+        for (u32 i = 0; i < count; ++i) out.push_back(value(method + 4 * i));
+    };
+    const auto same = [&](board &a, board &r, const char *what) {
+        u64 detail = 0;
+        const char *where = NVxx::core::state_difference(a.gpu, r.gpu, detail);
+        if (where) std::fprintf(stderr, "nvxx core (%s): %s: %s (%llxh)\n", chip, what, where,
+                                static_cast<unsigned long long>(detail));
+        require(!where, chip, what);
+    };
+    const auto may_take = [](u32 method) { return NVxx::core::burst_may_take(method); };
+    {
+        board a(model, 16u << 20), r(model, 16u << 20);
+        open_pair(a, r, false);
+        // On the pull job a burst asks pull_job_takes for its first word only: every method a burst may take, the job
+        // must take, on the loaded channel's 3D object with nothing pending.
+        for (u32 method = 0; method < 0x2000; method += 4)
+            for (u32 value : {0u, ~0u})
+                if (may_take(method) && !a.gpu.pull_job_takes(0, method, value, false)) {
+                    std::fprintf(stderr, "nvxx core (%s): the pull job refuses %04xh (%08xh), which a burst takes\n", chip,
+                                 method, value);
+                    require(false, chip, "the pull job takes every method a burst may take");
+                }
+        // A method with no owner yet in mid-run: the burst takes 304h, stops before 308h, which the one-word path
+        // takes (and learns its owner), and a new burst takes 30Ch and 310h.
+        for (u32 method : {0x0304u, 0x030cu, 0x0310u}) {
+            std::vector<u32> words;
+            passage(words, method, 1, [](u32) { return 0u; });
+            push(a, r, words);
+        }
+        auto before = a.gpu.burst_verify_counts_now();
+        std::vector<u32> words;
+        passage(words, 0x0300, 5, [](u32) { return 1u; });
+        push(a, r, words);
+        auto after = a.gpu.burst_verify_counts_now();
+        require(after.stops[6] == before.stops[6] + 1 && after.words == before.words + 3 && after.runs == before.runs + 2,
+                chip, "a burst stops before a method with no owner yet, and the next takes the words after it");
+        same(a, r, "a method with no owner yet in mid-run");
+        // Every method a burst may take, owners learned one word at a time, then in runs of state words.
+        {
+            quiet_stderr quiet;
+            for (u32 method = 0x0200; method < 0x2000; method += 4) {
+                if (!may_take(method)) continue;
+                words.clear();
+                passage(words, method, 1, [](u32) { return 0u; });
+                push(a, r, words);
+            }
+        }
+        // A burst starts on a passage's second word with two or more left. 0200h follows 01FCh, 17D4h follows GET_REPORT
+        // (17D0h), 1820h follows 1818h and 181Ch, and 1D74h follows the semaphore's release (1D70h), all of which the
+        // burst leaves. The report (type 1) and the release go to no DMA object, so neither writes. 17CCh only begins a
+        // passage here; CLEAR_SURFACE (1D94h) is below.
+        const std::array<std::pair<u32, u32>, 5> spans{{{0x01fc, 0x17c4}, {0x17d0, 0x17f8}, {0x1818, 0x1d68},
+                                                        {0x1d70, 0x1d90}, {0x1d94, 0x1ffc}}};
+        before = a.gpu.burst_verify_counts_now();
+        for (u32 value : {0u, ~0u, 0x3f800000u}) {
+            words.clear();
+            for (auto [first, last] : spans)
+                passage(words, first, (last - first) / 4 + 1,
+                        [&](u32 method) { return method == 0x17d0 ? 0x01000000u : method == 0x1d70 ? 0u : value; });
+            push(a, r, words);
+            same(a, r, "every method a burst may take, in runs");
+        }
+        after = a.gpu.burst_verify_counts_now();
+        u32 missing = 0;
+        for (u32 method = 0x0200; method < 0x2000; method += 4) {
+            if (!may_take(method) || method == 0x17cc || method == 0x1d94) continue;
+            if (after.method_words[method >> 2] - before.method_words[method >> 2] < 3) {
+                std::fprintf(stderr, "nvxx core (%s): method %04xh was not verified in a run with each value\n", chip, method);
+                ++missing;
+            }
+        }
+        require(!missing, chip, "every method a burst may take is verified in runs");
+        // A method the burst leaves in mid-run: it takes 17F4h and 17F8h, stops before BEGIN_END, the one-word path
+        // takes BEGIN_END and the index, array and inline words to 181Ch, and a new burst takes 1820h to 1828h.
+        before = a.gpu.burst_verify_counts_now();
+        words.clear();
+        passage(words, 0x17f0, 15, [](u32) { return 0u; });
+        push(a, r, words);
+        after = a.gpu.burst_verify_counts_now();
+        require(after.stops[5] == before.stops[5] + 1 && after.words == before.words + 5 && after.runs == before.runs + 2,
+                chip, "a burst stops before a method it leaves, and the next takes the words after them");
+        same(a, r, "a method the burst leaves in mid-run");
+    }
+    {
+        // CLEAR_SURFACE in mid-run, recorded: the first clear of the surface adds its bytes to the recorded writes and
+        // ends the burst; the second, over the same bytes, does not. The recording is the result: both boards record
+        // the same clears.
+        board a(model, 16u << 20), r(model, 16u << 20);
+        open_pair(a, r, false);
+        std::vector<u32> words;
+        // Owners first, one word at a time and unrecorded; then an A8R8G8B8 surface 64 pixels square, colour and zeta
+        // through a DMA object over 1-9 MiB.
+        for (u32 method = 0x0200; method <= 0x0214; method += 4) {
+            words.clear();
+            passage(words, method, 1, [](u32) { return 0u; });
+            push(a, r, words);
+        }
+        for (u32 method = 0x1d8c; method <= 0x1d9c; method += 4) {
+            words.clear();
+            passage(words, method, 1, [](u32) { return 0u; });
+            push(a, r, words);
+        }
+        for (board *b : {&a, &r}) {
+            b->instance32(0x600, 0x0000303d);
+            b->instance32(0x604, 0x007fffff);
+            b->instance32(0x608, 0x00100003);
+            b->gpu.pgraph.context_dma[4] = b->gpu.pgraph.context_dma[5] = 0x600;
+            b->gpu.host.capture_render_commands = true;
+        }
+        const std::array<u32, 6> surface{64u << 16, 64u << 16, 0x128, (256u << 16) | 256, 0x400000, 0x500000};
+        words.clear();
+        passage(words, 0x0200, 6, [&](u32 method) { return surface[(method - 0x0200) / 4]; });
+        push(a, r, words);
+        const auto before = a.gpu.burst_verify_counts_now();
+        const u64 generation = a.gpu.host.pending_generation;
+        for (u32 colour : {0xff00ff00u, 0xff0000ffu}) {
+            const std::array<u32, 5> clear{0, colour, 0xf0, 0x003f0000, 0x003f0000};
+            words.clear();
+            passage(words, 0x1d8c, 5, [&](u32 method) { return clear[(method - 0x1d8c) / 4]; });
+            push(a, r, words);
+        }
+        const auto after = a.gpu.burst_verify_counts_now();
+        require(a.gpu.host.pending_generation > generation && a.gpu.host.pending_generation == r.gpu.host.pending_generation,
+                chip, "the first clear records the surface's bytes");
+        require(after.unreplayed == before.unreplayed + 2 && after.runs == before.runs + 1 && after.words == before.words + 2,
+                chip, "a burst ends after the clear that records, and the next takes the words after it");
+        same(a, r, "CLEAR_SURFACE in mid-run");
+        const auto &ac = a.gpu.host.render_commands, &rc = r.gpu.host.render_commands;
+        bool alike = ac.size() == rc.size() && ac.size() == 2;
+        for (size_t i = 0; alike && i < ac.size(); ++i) {
+            const auto *x = std::get_if<NVxx::graphics::clear_capture_t>(&ac[i]);
+            const auto *y = std::get_if<NVxx::graphics::clear_capture_t>(&rc[i]);
+            alike = x && y && !std::memcmp(&x->surface_state, &y->surface_state, sizeof x->surface_state);
+        }
+        require(alike, chip, "both boards record the same two clears");
+    }
+}
+#endif
+
 } // namespace
 
 int main() {
+#if EMUSYNE_TEST_ENV
+    // The burst verify mode judges every run of state words these checks send (burst_state_runs).
+#if defined(_WIN32)
+    _putenv("XBOX_TEST_BURST_VERIFY=1");
+#else
+    setenv("XBOX_TEST_BURST_VERIFY", "1", 1);
+#endif
+#endif
     kept_ring_paths();
     display_ramp();
     target_blends();
@@ -2487,6 +2709,10 @@ int main() {
     graphics_2d(NVxx::nv20(0x00016183));
     renderer_blits(NVxx::nv2a);
     renderer_blits(NVxx::nv20(0x00016183));
+#if EMUSYNE_TEST_ENV
+    burst_state_runs(NVxx::nv2a);
+    burst_state_runs(NVxx::nv20(0x00016183));
+#endif
     std::puts("nvxx core: all checks passed");
     return 0;
 }

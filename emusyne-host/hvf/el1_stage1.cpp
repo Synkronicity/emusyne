@@ -1,5 +1,6 @@
 #include "el1_stage1.h"
 #include "el1_mapping_profile.h"
+#include "el1_physical.h"
 #include <algorithm>
 #include <cstring>
 
@@ -17,41 +18,65 @@ bool stage1_tables::valid_range(uint64_t address, size_t bytes) const {
 bool stage1_tables::initialize(uint64_t *root, void *pool, size_t bytes, unsigned va_bits) {
     if (va_bits != 39 && va_bits != 48) return false;
     va_limit_ = 1ull << va_bits;
-    const uint64_t identity_limit = std::min(va_limit_, 1ull << 40);
-    if (!root || !pool || (reinterpret_cast<uintptr_t>(root) & 4095) ||
-        ((reinterpret_cast<uintptr_t>(pool) | bytes) & 4095) || !bytes ||
-        reinterpret_cast<uintptr_t>(root) >= identity_limit ||
-        reinterpret_cast<uintptr_t>(pool) >= identity_limit ||
-        bytes > identity_limit - reinterpret_cast<uintptr_t>(pool)) return false;
+    const uint64_t process_limit = std::min(va_limit_, physical_memory::process_limit);
+    const auto root_address = reinterpret_cast<uintptr_t>(root), pool_address = reinterpret_cast<uintptr_t>(pool);
+    if (!root || !pool || (root_address & 4095) || ((pool_address | bytes) & 4095) || !bytes ||
+        root_address >= process_limit || pool_address >= process_limit ||
+        bytes > process_limit - pool_address) return false;
+    // The pool is one run in the VM, so that a table's address there gives its address here.
+    if (!physical_memory::place(root_address, 4096) || !physical_memory::place(pool_address, bytes) ||
+        physical_memory::run(pool_address, bytes) != bytes) return false;
+    root_physical_ = physical_memory::of(root_address);
+    pool_physical_ = physical_memory::of(pool_address);
     root_ = root;
     pool_ = static_cast<uint64_t *>(pool);
     capacity_ = bytes / 4096;
     used_ = 0;
     std::memset(root_, 0, 4096);
     // In 48-bit mode a valid mmap can sit above the first 512 GiB.
-    for (uint64_t bank = 0; bank < identity_limit >> 39; ++bank) {
+    for (uint64_t bank = 0; bank < process_limit >> 39; ++bank) {
         auto *l1 = root_;
         if (va_bits == 48) {
             l1 = allocate();
             if (!l1) return false;
-            root_[bank] = reinterpret_cast<uint64_t>(l1) | 3;
+            root_[bank] = physical(l1) | 3;
         }
         for (uint64_t n = 0; n < 512; n++) {
             auto *l2 = allocate();
             if (!l2) return false;
             for (uint64_t k = 0; k < 512; k++)
-                l2[k] = (bank << 39) | (n << 30) | (k << 21) | 0x701;
-            l1[n] = reinterpret_cast<uint64_t>(l2) | 3;
+                l2[k] = physical_memory::of((bank << 39) | (n << 30) | (k << 21)) | 0x701;
+            l1[n] = physical(l2) | 3;
         }
     }
-    return prepare_identity(reinterpret_cast<uintptr_t>(root), 4096) &&
-           prepare_identity(reinterpret_cast<uintptr_t>(pool), bytes);
+    return prepare_process_memory(root_address, 4096) && prepare_process_memory(pool_address, bytes);
 }
 
-bool stage1_tables::prepare_identity(uint64_t address, size_t bytes) {
-    const uint64_t identity_limit = std::min(va_limit_, 1ull << 40);
-    if (!valid_range(address, bytes) || address >= identity_limit ||
-        bytes > identity_limit - address) return false;
+void stage1_tables::placed(uint64_t address, size_t bytes) {
+    constexpr uint64_t chunk = physical_memory::chunk;
+    const uint64_t end = std::min(address + bytes, std::min(va_limit_, physical_memory::process_limit));
+    for (address &= ~(chunk - 1); address < end; address += chunk) {
+        const uint64_t to = physical_memory::of(address);
+        auto *l1 = level1(address, false, false);
+        auto *l2 = l1 && (l1[(address >> 30) & 511] & 1) ? table(l1[(address >> 30) & 511]) : nullptr;
+        if (!l2 || to < chunk) continue;
+        uint64_t &entry = l2[(address >> 21) & 511];
+        const auto move = [to](uint64_t &e) {
+            if (e && (e & address_mask) < physical_memory::chunk) e += to; // a page made unreadable keeps its address
+        };
+        if ((entry & 3) != 3) move(entry);
+        else for (uint64_t n = 0; n < 512; ++n) move(table(entry)[n]);
+    }
+}
+
+uint64_t *stage1_tables::table(uint64_t entry) const {
+    return pool_ + ((entry & address_mask) - pool_physical_) / sizeof(uint64_t);
+}
+
+bool stage1_tables::prepare_process_memory(uint64_t address, size_t bytes) {
+    const uint64_t process_limit = std::min(va_limit_, physical_memory::process_limit);
+    if (!valid_range(address, bytes) || address >= process_limit ||
+        bytes > process_limit - address) return false;
     for (uint64_t next = address; next < address + bytes;) {
         if (!leaf(next, true, false)) return false;
         next = std::min(address + bytes, ((next >> 21) + 1) << 21);
@@ -134,29 +159,28 @@ void stage1_tables::replace(uint64_t *entry, uint64_t value, uint64_t address,
 uint64_t *stage1_tables::child(uint64_t *entry, uint64_t address, unsigned shift,
                              bool create, bool resident) {
     const uint64_t old = *entry;
-    if ((old & 3) == 3)
-        return reinterpret_cast<uint64_t *>(old & address_mask);
+    if ((old & 3) == 3) return table(old);
     if (!create) return nullptr;
-    auto *table = allocate();
-    if (!table) return nullptr;
+    auto *fresh = allocate();
+    if (!fresh) return nullptr;
     if (old & 1) {
         const uint64_t base = (old & address_mask) & ~((1ull << shift) - 1);
         const uint64_t attrs = old & ~address_mask & ~3ull;
         const unsigned child_shift = shift - 9;
         const uint64_t type = child_shift == 12 ? 3 : 1;
         for (uint64_t n = 0; n < 512; n++)
-            table[n] = (base + (n << child_shift)) | attrs | type;
+            fresh[n] = (base + (n << child_shift)) | attrs | type;
     }
     if (resident) asm volatile("dsb ishst" ::: "memory");
     // Above one vCPU a block becomes its equivalent table in place. A break first would fault
     // every vCPU using the block, the editing one too when its own code or stack lies inside.
     if (broadcast && (old & 1)) {
-        *entry = reinterpret_cast<uint64_t>(table) | 3;
+        *entry = physical(fresh) | 3;
         sync(address, true, resident);
-        return table;
+        return fresh;
     }
-    replace(entry, reinterpret_cast<uint64_t>(table) | 3, address, true, resident);
-    return table;
+    replace(entry, physical(fresh) | 3, address, true, resident);
+    return fresh;
 }
 
 uint64_t *stage1_tables::level1(uint64_t address, bool create, bool resident) {
@@ -177,9 +201,9 @@ uint64_t *stage1_tables::leaf(uint64_t address, bool create, bool resident) {
 
 bool stage1_tables::translate(uint64_t address, uint64_t &ipa, uint64_t &descriptor) const {
     if (!root_ || address >= va_limit_) return false;
-    const uint64_t *table = root_;
+    const uint64_t *level = root_;
     for (unsigned shift = va_limit_ == (1ull << 39) ? 30 : 39;; shift -= 9) {
-        const auto entry = table[(address >> shift) & 511];
+        const auto entry = level[(address >> shift) & 511];
         if (!(entry & 1)) return false;
         if (shift == 12 || ((entry & 3) == 1 && shift < 39)) {
             const auto mask = (1ull << shift) - 1;
@@ -189,17 +213,16 @@ bool stage1_tables::translate(uint64_t address, uint64_t &ipa, uint64_t &descrip
         }
         if ((entry & 3) != 3) return false;
         const auto pointer = entry & address_mask;
-        const auto pool = reinterpret_cast<uint64_t>(pool_);
-        if (pointer < pool || pointer - pool >= used_ * 4096) return false;
-        table = reinterpret_cast<const uint64_t *>(pointer);
+        if (pointer < pool_physical_ || pointer - pool_physical_ >= used_ * 4096) return false;
+        level = table(entry);
     }
 }
 
 bool stage1_tables::map(uint64_t address, uint64_t ipa, size_t bytes, bool writable,
                         bool resident) {
     mapping_profile::scope profile(mapping_profile::data.map, bytes, resident);
-    if (!valid_range(address, bytes) || (ipa & 4095) || ipa >= (1ull << 40) ||
-        bytes > (1ull << 40) - ipa) return false;
+    if (!valid_range(address, bytes) || (ipa & 4095) || ipa >= physical_memory::limit ||
+        bytes > physical_memory::limit - ipa) return false;
     for (size_t n = 0; n < bytes; n += 4096) {
         auto *pte = leaf(address + n, true, resident);
         if (!pte) return false;

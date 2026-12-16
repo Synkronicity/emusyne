@@ -883,8 +883,11 @@ void input_record_set_machine_construction(input_record_header &header,
     header.config_schema_version = request.configuration.schema_version;
     header.config_hash = request.configuration.hash;
     header.construction_hash = request.hash;
-    header.machine_configuration =
-            configuration_assignments_from_resolved(request.configuration);
+    resolved_machine_configuration saved = request.configuration;
+    if (request.mode && !configuration_entries_to_save(*request.mode, request.configuration, saved.entries))
+        std::fprintf(stderr, "input recording: no set of the machine's configuration fields gives its hash; the "
+                             "recording keeps them all and will not replay\n");
+    header.machine_configuration = configuration_assignments_from_resolved(saved);
 }
 
 bool input_record_has_machine_construction(const input_record_header &header)

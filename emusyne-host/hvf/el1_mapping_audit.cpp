@@ -1,6 +1,7 @@
 #include "el1_mapping_audit.h"
 #include "el1_code_memory.h"
 #include "el1_identity_memory.h"
+#include "el1_physical.h"
 #if defined(__APPLE__) && defined(__aarch64__)
 #include <cstdio>
 #include <cstdlib>
@@ -26,11 +27,11 @@ FILE *journal{};
 bool failed{};
 bool run_checkpoint_current{};
 #endif
-// identity: the binding is the identity view of host memory at its own address (ipa), the memory
-// itself or a copy of it (identity-copy); it goes when that memory leaves the process.
-struct binding { uintptr_t host; uint64_t ipa; size_t bytes; hv_memory_flags_t flags; bool identity; };
+// address: the process address the runtime has the memory at, the memory's own or the one it is a copy of, or
+// no_address. process: it goes when the memory at that address leaves the process.
+struct binding { uintptr_t host; uint64_t address, ipa; size_t bytes; hv_memory_flags_t flags; bool process; };
 std::vector<binding> bindings;
-// Bindings change from the vCPUs' threads and from any thread that unmaps memory (unmap_identity).
+// Bindings change from the vCPUs' threads and from any thread that unmaps memory (unmap_process_memory).
 std::recursive_mutex bindings_lock;
 const char *backing_rejection(uintptr_t host, size_t bytes, hv_memory_flags_t flags) {
     const uintptr_t end = host + bytes;
@@ -223,7 +224,7 @@ void reset() {
     bindings.clear();
 }
 
-size_t unmap_identity(uint64_t address, size_t bytes) {
+size_t unmap_process_memory(uint64_t address, size_t bytes) {
     if (!bytes || address + bytes < address) return 0;
     const uint64_t end = address + bytes;
     const std::lock_guard held(bindings_lock);
@@ -231,28 +232,31 @@ size_t unmap_identity(uint64_t address, size_t bytes) {
     std::vector<binding> kept;
     kept.reserve(bindings.size() + 2);
     for (const binding &b : bindings) {
-        const uint64_t b_end = b.ipa + b.bytes;
-        if (!b.identity || b_end <= address || b.ipa >= end) { kept.push_back(b); continue; }
-        const uint64_t lo = std::max<uint64_t>(address, b.ipa), hi = std::min<uint64_t>(end, b_end);
-        if (hv_vm_unmap(lo, hi - lo) != HV_SUCCESS) { kept.push_back(b); continue; }
+        const uint64_t b_end = b.address + b.bytes;
+        if (!b.process || b_end <= address || b.address >= end) { kept.push_back(b); continue; }
+        const uint64_t lo = std::max<uint64_t>(address, b.address), hi = std::min<uint64_t>(end, b_end);
+        if (hv_vm_unmap(b.ipa + (lo - b.address), hi - lo) != HV_SUCCESS) { kept.push_back(b); continue; }
         unmapped += hi - lo;
-        if (b.ipa < lo) kept.push_back({b.host, b.ipa, lo - b.ipa, b.flags, true});
-        if (hi < b_end) kept.push_back({b.host + (hi - b.ipa), hi, b_end - hi, b.flags, true});
+        if (b.address < lo) kept.push_back({b.host, b.address, b.ipa, lo - b.address, b.flags, true});
+        if (hi < b_end) {
+            const uint64_t past = hi - b.address;
+            kept.push_back({b.host + past, hi, b.ipa + past, b_end - hi, b.flags, true});
+        }
     }
     bindings = std::move(kept);
     return unmapped;
 }
 
-bool shared_identity_range(uint64_t address, size_t bytes, bool writable) {
+bool shared_process_range(uint64_t address, size_t bytes, bool writable) {
     if (!bytes || address + bytes < address) return false;
     const std::lock_guard held(bindings_lock);
     const uint64_t end = address + bytes;
     while (address < end) {
         bool found = false;
         for (const auto &b : bindings) {
-            if (b.host != b.ipa || address < b.ipa || address - b.ipa >= b.bytes ||
+            if (b.host != b.address || address < b.address || address - b.address >= b.bytes ||
                 !(b.flags & HV_MEMORY_READ) || (writable && !(b.flags & HV_MEMORY_WRITE))) continue;
-            address = std::min(end, b.ipa + b.bytes);
+            address = std::min(end, b.address + b.bytes);
             found = true;
             break;
         }
@@ -261,15 +265,16 @@ bool shared_identity_range(uint64_t address, size_t bytes, bool writable) {
     return true;
 }
 
-bool bound(uint64_t ipa, size_t bytes, hv_memory_flags_t needed) {
-    if (!bytes || ipa + bytes < ipa) return false;
+bool bound(uint64_t address, size_t bytes, hv_memory_flags_t needed) {
+    if (!bytes || address + bytes < address) return false;
     const std::lock_guard held(bindings_lock);
-    const uint64_t end = ipa + bytes;
-    while (ipa < end) {
+    const uint64_t end = address + bytes;
+    while (address < end) {
         bool found = false;
         for (const auto &b : bindings) {
-            if (ipa < b.ipa || ipa - b.ipa >= b.bytes || (b.flags & needed) != needed) continue;
-            ipa = std::min(end, b.ipa + b.bytes);
+            if (b.address == no_address || address < b.address || address - b.address >= b.bytes ||
+                (b.flags & needed) != needed) continue;
+            address = std::min(end, b.address + b.bytes);
             found = true;
             break;
         }
@@ -278,7 +283,7 @@ bool bound(uint64_t ipa, size_t bytes, hv_memory_flags_t needed) {
     return true;
 }
 
-hv_return_t map(void *pointer, uint64_t ipa, size_t bytes, hv_memory_flags_t flags,
+hv_return_t map(void *pointer, uint64_t address, uint64_t ipa, size_t bytes, hv_memory_flags_t flags,
                 const char *purpose, bool *policy_rejected) {
     const auto host = reinterpret_cast<uintptr_t>(pointer);
     const auto granule = static_cast<uint64_t>(getpagesize());
@@ -290,7 +295,8 @@ hv_return_t map(void *pointer, uint64_t ipa, size_t bytes, hv_memory_flags_t fla
 #endif
     if (!host || !bytes || granule < 4096 || (granule & (granule - 1)) ||
         ((host | ipa | bytes) & (granule - 1))) reason = "alignment";
-    else if (host + bytes < host || ipa >= (1ull << 40) || bytes > (1ull << 40) - ipa)
+    else if (host + bytes < host || ipa < physical_memory::chunk || ipa >= physical_memory::limit ||
+             bytes > physical_memory::limit - ipa)
         reason = "range";
     else if ((flags & (HV_MEMORY_WRITE | HV_MEMORY_EXEC)) == (HV_MEMORY_WRITE | HV_MEMORY_EXEC) &&
              !code_memory::contains(host, bytes))
@@ -302,7 +308,8 @@ hv_return_t map(void *pointer, uint64_t ipa, size_t bytes, hv_memory_flags_t fla
     for (const auto &b : bindings) {
         if (reason) break;
         if (ipa >= b.ipa && bytes <= b.bytes && ipa - b.ipa <= b.bytes - bytes &&
-            host == b.host + (ipa - b.ipa) && flags == b.flags) return HV_SUCCESS;
+            host == b.host + (ipa - b.ipa) && flags == b.flags &&
+            address == (b.address == no_address ? no_address : b.address + (ipa - b.ipa))) return HV_SUCCESS;
         if (ipa < b.ipa + b.bytes && b.ipa < ipa + bytes) reason = "overlapping-IPA";
     }
 #ifdef EL1_MAPPING_JOURNAL_DIAGNOSTICS
@@ -319,7 +326,7 @@ hv_return_t map(void *pointer, uint64_t ipa, size_t bytes, hv_memory_flags_t fla
 #endif
     if (policy_rejected) *policy_rejected = false;
     if (result == HV_SUCCESS)
-        bindings.push_back({host, ipa, bytes, flags, std::strncmp(purpose, "identity", 8) == 0});
+        bindings.push_back({host, address, ipa, bytes, flags, std::strncmp(purpose, "process", 7) == 0});
     return result;
 }
 }

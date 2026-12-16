@@ -35,6 +35,7 @@
 #include <optional>
 #include <pthread.h>
 #include "el1_pc_profile.h"
+#include "el1_physical.h"
 #include "helpers/simplebuf.h"
 #include "helpers/test_env.h"
 #include <sys/syscall.h>
@@ -42,16 +43,16 @@
 namespace el1 {
 
 static constexpr uint64_t EL1_COMMPAGE = 0x0000000FFFFFC000ull;
-static constexpr uint64_t EL1_X86_IPA_BASE = 0x000000F000000000ull;
 static void *commpage_copy;
 static linear_memory_backend linear_backend{};
 static resident_memory_backend resident_backend{};
 static resident_memory_stats resident_stats{};
-struct resident_backing { uintptr_t host; size_t bytes; uint64_t ipa; };
+struct resident_backing { uintptr_t host; size_t bytes; uint64_t ipa; }; // ipa: given as the VM is made
 static std::vector<resident_backing> resident_backings;
 struct resident_window { uint64_t address; size_t bytes; };
 static std::vector<resident_window> resident_windows;
 static uint64_t resident_backing_bytes{};
+static uint64_t linear_backing_ipa{}; // the linear backend's 4 GB of guest-physical memory
 static bool vm_ever_created{};
 static constexpr size_t stage1_root_bytes = 16384, stage1_pool_bytes = 32u << 20, guest_stack_bytes = 8 << 20;
 static void *stage1_root{}, *stage1_pool{};
@@ -712,7 +713,7 @@ bool add_resident_memory_backing(void *host, size_t bytes) {
     for (const auto &span : resident_backings)
         if (base < span.host + span.bytes && span.host < base + bytes) return false;
     if (!identity_memory::add(host, bytes)) return false;
-    resident_backings.push_back({base, bytes, EL1_X86_IPA_BASE + resident_backing_bytes});
+    resident_backings.push_back({base, bytes, 0});
     resident_backing_bytes += bytes;
     return true;
 }
@@ -1166,6 +1167,10 @@ static inline void commpage_refresh() {
     if (!freeze && commpage_copy) memcpy(commpage_copy, reinterpret_cast<const void *>(EL1_COMMPAGE), 4096);
 }
 
+// Each vCPU's translation, on before its first instruction: with it off an address is a guest-physical one, which is
+// not where the process's memory is.
+static struct { uint64_t ttbr0, tcr, mair; } translation;
+
 #define EL1_CHECK(call)                                                                  \
     do {                                                                                 \
         hv_return_t rc_ = (call);                                                        \
@@ -1177,7 +1182,6 @@ static inline void commpage_refresh() {
     } while (0)
 
 extern "C" {
-uint64_t el1_ttbr0, el1_tcr, el1_mair;
 void el1_guest_entry();
 void el1_guest_vectors();
 void el1_resident_abort_entry();
@@ -1191,27 +1195,6 @@ void el1_do_svc(el1_svc_frame *);
 asm(".globl _el1_guest_entry, _el1_guest_vectors, _el1_do_svc\n"
     ".p2align 2\n"
     "_el1_guest_entry:\n"
-    "  adrp x9, _el1_mair@PAGE\n"
-    "  ldr  x9, [x9, _el1_mair@PAGEOFF]\n"
-    "  msr  MAIR_EL1, x9\n"
-    "  adrp x9, _el1_tcr@PAGE\n"
-    "  ldr  x9, [x9, _el1_tcr@PAGEOFF]\n"
-    "  msr  TCR_EL1, x9\n"
-    "  adrp x9, _el1_ttbr0@PAGE\n"
-    "  ldr  x9, [x9, _el1_ttbr0@PAGEOFF]\n"
-    "  msr  TTBR0_EL1, x9\n"
-    "  adrp x9, _el1_guest_vectors@PAGE\n"
-    "  add  x9, x9, _el1_guest_vectors@PAGEOFF\n"
-    "  msr  VBAR_EL1, x9\n"
-    "  mov  x9, #(3 << 20)\n"
-    "  msr  CPACR_EL1, x9\n" // FP/SIMD on
-    "  isb\n"
-    "  mrs  x9, SCTLR_EL1\n"
-    "  orr  x9, x9, #1\n"
-    "  orr  x9, x9, #(1 << 2)\n"
-    "  orr  x9, x9, #(1 << 12)\n"
-    "  msr  SCTLR_EL1, x9\n"
-    "  isb\n"
     // The vCPU's own: x0 the argument, x1 the payload, x2 its stack's top.
     "  mov  sp, x2\n"
     "  blr  x1\n"
@@ -1333,32 +1316,60 @@ static bool host_range_file_backed(uint64_t addr, uint64_t size) {
     return false;
 }
 
-static bool map_region_identity(uint64_t addr, uint64_t size, int prot, uint64_t *copied,
-                                uint64_t *deferred = nullptr) {
+// Host memory into the VM for the process address `address`: the memory there, or a copy of it. Each stretch at
+// consecutive places is one mapping. A vCPU that still has the memory nowhere faults there and invalidates for itself
+// (enter): none is made to exit for it here, where this thread's guest code may be inside hv_vcpus_exit, with its lock.
+static hv_return_t map_for_process(void *host, uint64_t address, size_t bytes, hv_memory_flags_t flags,
+                                   const char *purpose, bool *policy_rejected = nullptr) {
+    const runtime_guard held;
+    const uint64_t used = physical_memory::used_bytes();
+    if (!physical_memory::place(address, bytes)) return HV_NO_RESOURCES;
+    if (tables_ready && physical_memory::used_bytes() != used) resident_tables.placed(address, bytes);
+    for (size_t done = 0; done < bytes;) {
+        const size_t length = physical_memory::run(address + done, bytes - done);
+        const hv_return_t rc = mapping_audit::map(static_cast<uint8_t *>(host) + done, address + done,
+                                                  physical_memory::of(address + done), length, flags, purpose,
+                                                  policy_rejected);
+        if (rc != HV_SUCCESS) {
+            if (done) mapping_audit::unmap_process_memory(address, done);
+            return rc;
+        }
+        done += length;
+    }
+    return HV_SUCCESS;
+}
+
+// Memory the VM gets at its first touch, a page at a time. Its place it has from the start, so that its entries never
+// change.
+static bool defer(uint64_t address, uint64_t bytes, uint64_t &deferred) {
+    if (!physical_memory::place(address, bytes)) return false;
+    deferred_identity_spans.push_back({address, bytes});
+    deferred += bytes;
+    return true;
+}
+
+static bool map_process_region(uint64_t addr, uint64_t size, int prot, uint64_t *copied,
+                               uint64_t *deferred = nullptr) {
     if (!identity_memory::contains(addr, size)) {
-        std::fprintf(stderr, "[el1] refusing unregistered identity range %#llx + %#llx\n",
+        std::fprintf(stderr, "[el1] refusing unregistered process memory %#llx + %#llx\n",
                      static_cast<unsigned long long>(addr), static_cast<unsigned long long>(size));
         return false;
     }
     const uint64_t end = addr + size;
     const uint64_t next = code_memory::boundary_after(addr, end);
     if (next < end)
-        return map_region_identity(addr, next - addr, prot, copied, deferred) &&
-               map_region_identity(next, end - next, prot, copied, deferred);
+        return map_process_region(addr, next - addr, prot, copied, deferred) &&
+               map_process_region(next, end - next, prot, copied, deferred);
     // File-backed executable pages must never reach hv_vm_map: SPTM panics with
     // VIOLATION_ILLEGAL_MAPPING_TYPE instead of returning an error.
     if ((prot & VM_PROT_EXECUTE) && host_range_file_backed(addr, size)) {
-        if (deferred) {
-            deferred_identity_spans.push_back({addr, size});
-            *deferred += size;
-            return true;
-        }
+        if (deferred) return defer(addr, size, *deferred);
         void *copy = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
         if (copy == MAP_FAILED) return false;
         memcpy(copy, reinterpret_cast<const void *>(addr), size);
         hv_memory_flags_t efl = HV_MEMORY_READ | HV_MEMORY_EXEC;
         if (prot & VM_PROT_WRITE) efl |= HV_MEMORY_WRITE;
-        const hv_return_t erc = mapping_audit::map(copy, addr, size, efl, "identity-exec-copy");
+        const hv_return_t erc = map_for_process(copy, addr, size, efl, "process-exec-copy");
         if (erc != HV_SUCCESS) munmap(copy, size);
         else {
             identity_copies.push_back({copy, size});
@@ -1371,19 +1382,15 @@ static bool map_region_identity(uint64_t addr, uint64_t size, int prot, uint64_t
     if (prot & VM_PROT_EXECUTE) fl |= HV_MEMORY_EXEC;
     if (code_memory::contains(addr, size)) fl |= HV_MEMORY_EXEC;
     bool policy_rejected{};
-    hv_return_t rc = mapping_audit::map(reinterpret_cast<void *>(addr), addr, size, fl,
-        code_memory::contains(addr, size) ? "identity-code-pool" : "identity", &policy_rejected);
+    hv_return_t rc = map_for_process(reinterpret_cast<void *>(addr), addr, size, fl,
+        code_memory::contains(addr, size) ? "process-code-pool" : "process", &policy_rejected);
     // A read-only file may need an ordinary anonymous copy for HVF.
     if (rc != HV_SUCCESS && !policy_rejected && !(prot & VM_PROT_WRITE)) {
-        if (deferred) {
-            deferred_identity_spans.push_back({addr, size});
-            *deferred += size;
-            return true;
-        }
+        if (deferred) return defer(addr, size, *deferred);
         void *copy = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
         if (copy != MAP_FAILED) {
             memcpy(copy, reinterpret_cast<const void *>(addr), size);
-            rc = mapping_audit::map(copy, addr, size, fl, "identity-copy");
+            rc = map_for_process(copy, addr, size, fl, "process-copy");
             if (rc != HV_SUCCESS) munmap(copy, size);
             else {
                 identity_copies.push_back({copy, size});
@@ -1420,7 +1427,7 @@ void forget_memory(void *pointer, size_t bytes) {
     const uint64_t address = reinterpret_cast<uint64_t>(pointer) & ~(granule - 1);
     const uint64_t end = (reinterpret_cast<uint64_t>(pointer) + bytes + granule - 1) & ~(granule - 1);
     if (identity_memory::forget(address, end - address) && vm_live)
-        forgotten_bytes += mapping_audit::unmap_identity(address, end - address);
+        forgotten_bytes += mapping_audit::unmap_process_memory(address, end - address);
     forgetting = false;
 }
 
@@ -1459,6 +1466,8 @@ static void release_session() {
     deferred_identity_spans.clear();
     linear_stage2_pages.clear();
     mapping_audit::reset();
+    physical_memory::reset();
+    linear_backing_ipa = 0;
     resident_windows.resize(std::min(resident_windows.size(), process_layout.windows));
     resident_backings.resize(std::min(resident_backings.size(), process_layout.backings));
     resident_backing_bytes = process_layout.backing_bytes;
@@ -1588,6 +1597,9 @@ int enter(int (*fn)(void *), void *arg) {
         const unsigned va_bits = stage1_va_bits();
         if (!va_bits) { std::fprintf(stderr, "[el1] no supported stage-1 VA layout is available\n"); return -1; }
         if (!mapping_audit::begin() || !mapping_audit::inventory()) return -1;
+        for (auto &span : resident_backings)
+            if (!(span.ipa = physical_memory::take(span.bytes))) return -1;
+        if (linear_backend.fault && !(linear_backing_ipa = physical_memory::take(1ull << 32))) return -1;
 #ifdef EL1_MAPPING_JOURNAL_DIAGNOSTICS
         for (const auto &span : resident_backings)
             if (!mapping_audit::record("registered-backing", span.host, span.ipa, span.bytes, 0)) return -1;
@@ -1610,7 +1622,7 @@ int enter(int (*fn)(void *), void *arg) {
         }
         if (!mapping_audit::inventory_safe_for_vm()) return -1;
 #ifdef EL1_MAPPING_JOURNAL_DIAGNOSTICS
-        if (!mapping_audit::record("VM-configuration-VA-bits-IPA-bits-granule", va_bits, 40,
+        if (!mapping_audit::record("VM-configuration-VA-bits-IPA-bits-granule", va_bits, physical_memory::address_bits,
                                    (linear_backend.fault || resident_backend.fault) ? 4096 : getpagesize(), 0))
             return -1;
         if (!mapping_audit::checkpoint("before-vm-create")) return -1;
@@ -1625,7 +1637,7 @@ int enter(int (*fn)(void *), void *arg) {
         // unmaps are seen as its system calls.
         simplebuf8::after_unmap = [](void *address, size_t bytes) { forget_memory(address, bytes); };
         hv_vm_config_t cfg = hv_vm_config_create();
-        EL1_CHECK(hv_vm_config_set_ipa_size(cfg, 40)); // identity of a real process needs 1 TB
+        EL1_CHECK(hv_vm_config_set_ipa_size(cfg, physical_memory::address_bits));
         if (memory_backend)
             EL1_CHECK(hv_vm_config_set_ipa_granule(cfg, HV_IPA_GRANULE_4KB));
         vm_ever_created = true;
@@ -1634,8 +1646,8 @@ int enter(int (*fn)(void *), void *arg) {
         os_release(cfg);
         read_watchpoint_count();
         for (const auto &span : resident_backings)
-            EL1_CHECK(mapping_audit::map(reinterpret_cast<void *>(span.host), span.ipa, span.bytes,
-                                HV_MEMORY_READ | HV_MEMORY_WRITE, "registered-backing"));
+            EL1_CHECK(mapping_audit::map(reinterpret_cast<void *>(span.host), mapping_audit::no_address, span.ipa,
+                                span.bytes, HV_MEMORY_READ | HV_MEMORY_WRITE, "registered-backing"));
         uint64_t mapped = 0, deferred = 0, regions = 0;
         uint64_t &copied = identity_copied_bytes;
         {
@@ -1656,8 +1668,8 @@ int enter(int (*fn)(void *), void *arg) {
                     const auto spans = identity_memory::intersections(addr, size);
                     for (const auto &span : spans) {
                     const uint64_t copied_before = copied, deferred_before = deferred;
-                    const bool ok = map_region_identity(span.address, span.bytes, info.protection,
-                                                        &copied, &deferred);
+                    const bool ok = map_process_region(span.address, span.bytes, info.protection,
+                                                       &copied, &deferred);
                     if (span.bytes >= (256ull << 20))
                         fprintf(stderr,
                                 "[el1] big region %#llx+%.2fGB prot=%c%c%c share=%u %s%s\n",
@@ -1680,7 +1692,7 @@ int enter(int (*fn)(void *), void *arg) {
                              -1, 0);
             if (cpc != MAP_FAILED) {
                 memcpy(cpc, reinterpret_cast<const void *>(EL1_COMMPAGE), 16384);
-                EL1_CHECK(mapping_audit::map(cpc, EL1_COMMPAGE, 16384, HV_MEMORY_READ, "commpage"));
+                EL1_CHECK(map_for_process(cpc, EL1_COMMPAGE, 16384, HV_MEMORY_READ, "commpage"));
                 commpage_copy = cpc;
             }
         }
@@ -1689,17 +1701,21 @@ int enter(int (*fn)(void *), void *arg) {
         if (l1 == MAP_FAILED) { perror("[el1] l1"); return -1; }
         stage1_root = l1;
         constexpr size_t TABLE_POOL_BYTES = stage1_pool_bytes;
-        void *table_pool = mmap(nullptr, TABLE_POOL_BYTES, PROT_READ | PROT_WRITE,
-                                MAP_ANON | MAP_PRIVATE, -1, 0);
-        if (table_pool != MAP_FAILED) stage1_pool = table_pool;
-        if (table_pool == MAP_FAILED || !resident_tables.initialize(l1, table_pool, TABLE_POOL_BYTES, va_bits)) {
+        // Its chunks are its own, no other memory's (stage1_tables::initialize).
+        mach_vm_address_t pool_address = 0;
+        void *table_pool = nullptr;
+        if (mach_vm_map(mach_task_self(), &pool_address, TABLE_POOL_BYTES, physical_memory::chunk - 1, VM_FLAGS_ANYWHERE,
+                        MEMORY_OBJECT_NULL, 0, false, VM_PROT_READ | VM_PROT_WRITE, VM_PROT_ALL,
+                        VM_INHERIT_COPY) == KERN_SUCCESS)
+            stage1_pool = table_pool = reinterpret_cast<void *>(pool_address);
+        if (!table_pool || !resident_tables.initialize(l1, table_pool, TABLE_POOL_BYTES, va_bits)) {
             fprintf(stderr, "[el1] cannot initialize the resident stage-1 table pool\n");
             return -1;
         }
         if (memory_backend && !resident_tables.unmap(0, 1ull << 32, false)) return -1;
         for (const auto &window : resident_windows)
             if (!resident_tables.unmap(window.address, window.bytes, false)) return -1;
-        EL1_CHECK(mapping_audit::map(table_pool, reinterpret_cast<uint64_t>(table_pool), TABLE_POOL_BYTES,
+        EL1_CHECK(map_for_process(table_pool, reinterpret_cast<uint64_t>(table_pool), TABLE_POOL_BYTES,
                             HV_MEMORY_READ | HV_MEMORY_WRITE, "stage1-table-pool"));
         tables_ready = true;
         // Above one vCPU each guard page gets its own leaf now: arming it is then one entry's
@@ -1710,15 +1726,17 @@ int enter(int (*fn)(void *), void *arg) {
                     if (guard.page && !resident_tables.prepare_leaf(guard.page, false)) return -1;
         fprintf(stderr, "[el1] 4K stage-1: %zu windows, %zu KiB tables used / 32 MiB reserved\n",
                 resident_windows.size(), resident_tables.used_bytes() / 1024);
-        EL1_CHECK(mapping_audit::map(l1, (uint64_t)l1, 16384, HV_MEMORY_READ | HV_MEMORY_WRITE, "stage1-root"));
-        el1_ttbr0 = reinterpret_cast<uint64_t>(l1);
-        el1_tcr = (64 - va_bits) | (1 << 8) | (1 << 10) | (3 << 12) | (25 << 16) | (1 << 23) |
-                  (2ull << 32);
-        el1_mair = 0xFF;
-        fprintf(stderr, "[el1] identity inventory: %llu regions, %.2f GB mapped "
-                        "(%.2f GB copies), %.2f GB deferred\n",
+        EL1_CHECK(map_for_process(l1, (uint64_t)l1, 16384, HV_MEMORY_READ | HV_MEMORY_WRITE, "stage1-root"));
+        translation.ttbr0 = resident_tables.root_physical();
+        static_assert(physical_memory::address_bits == 36, "TCR_EL1.IPS below: 1 is 36 bits");
+        translation.tcr = (64 - va_bits) | (1 << 8) | (1 << 10) | (3 << 12) | (25 << 16) | (1 << 23) |
+                          (1ull << 32);
+        translation.mair = 0xFF;
+        fprintf(stderr, "[el1] process memory: %llu regions, %.2f GB mapped (%.2f GB copies), %.2f GB deferred; "
+                        "%.2f of the VM's %llu GB used\n",
                 static_cast<unsigned long long>(regions), mapped / 1073741824.0,
-                copied / 1073741824.0, deferred / 1073741824.0);
+                copied / 1073741824.0, deferred / 1073741824.0, physical_memory::used_bytes() / 1073741824.0,
+                static_cast<unsigned long long>(physical_memory::limit >> 30));
         vm_ready = true;
         }
     }
@@ -1750,11 +1768,11 @@ int enter(int (*fn)(void *), void *arg) {
         if (gstack == MAP_FAILED) { perror("[el1] stack"); return -1; }
         self.stack = gstack;
         if (!identity_memory::add(gstack, 8 << 20)) return -1;
-        EL1_CHECK(mapping_audit::map(gstack, (uint64_t)gstack, 8 << 20,
+        EL1_CHECK(map_for_process(gstack, (uint64_t)gstack, 8 << 20,
                             HV_MEMORY_READ | HV_MEMORY_WRITE, "resident-stack"));
         {
             const runtime_guard held;
-            if (!resident_tables.prepare_identity(reinterpret_cast<uint64_t>(gstack), 8 << 20)) return -1;
+            if (!resident_tables.prepare_process_memory(reinterpret_cast<uint64_t>(gstack), 8 << 20)) return -1;
         }
         self.stack_top = (reinterpret_cast<uint64_t>(gstack) + (8 << 20)) & ~15ull;
         if (index == 0) pc_profile::session.set_stack(reinterpret_cast<uint64_t>(gstack), 8 << 20);
@@ -1769,6 +1787,14 @@ int enter(int (*fn)(void *), void *arg) {
         }
         EL1_CHECK(hv_vcpu_set_sys_reg(self.vcpu, HV_SYS_REG_TPIDR_EL1,
                                       reinterpret_cast<uint64_t>(&guards[index])));
+        uint64_t sctlr{};
+        EL1_CHECK(hv_vcpu_set_sys_reg(self.vcpu, HV_SYS_REG_MAIR_EL1, translation.mair));
+        EL1_CHECK(hv_vcpu_set_sys_reg(self.vcpu, HV_SYS_REG_TCR_EL1, translation.tcr));
+        EL1_CHECK(hv_vcpu_set_sys_reg(self.vcpu, HV_SYS_REG_TTBR0_EL1, translation.ttbr0));
+        EL1_CHECK(hv_vcpu_set_sys_reg(self.vcpu, HV_SYS_REG_VBAR_EL1, reinterpret_cast<uint64_t>(&el1_guest_vectors)));
+        EL1_CHECK(hv_vcpu_set_sys_reg(self.vcpu, HV_SYS_REG_CPACR_EL1, 3 << 20)); // FP and SIMD on
+        EL1_CHECK(hv_vcpu_get_sys_reg(self.vcpu, HV_SYS_REG_SCTLR_EL1, &sctlr));
+        EL1_CHECK(hv_vcpu_set_sys_reg(self.vcpu, HV_SYS_REG_SCTLR_EL1, sctlr | 1 | 1 << 2 | 1 << 12)); // the MMU and the caches
         if (signals[index].queue < 0 && (signals[index].queue = make_wake_queue()) < 0) return -1;
         self.owner = pthread_self();
         self.live = true;
@@ -2018,15 +2044,30 @@ int enter(int (*fn)(void *), void *arg) {
         if (exit_info->reason == HV_EXIT_REASON_EXCEPTION && (ec == 0x24 || ec == 0x20)) {
             const runtime_guard held;
             const uint64_t fva = exit_info->exception.virtual_address;
-            // Another vCPU mapped this page between this one's fault and here: run it again.
-            if (vcpu_count > 1) {
+            // The VM has this page: another vCPU mapped it between this one's fault and here, or this one went by an
+            // entry from before the page had its place, and invalidates it. Run it again.
+            {
                 const bool store = ec == 0x24 && (syn & (1u << 6));
                 const hv_memory_flags_t needed = HV_MEMORY_READ | (store ? HV_MEMORY_WRITE : 0) |
                                                  (ec == 0x20 ? HV_MEMORY_EXEC : 0);
                 const uint64_t granule = getpagesize();
                 if (mapping_audit::bound(fva & ~(granule - 1), granule, needed)) {
                     demand_races++;
-                    continue;
+                    if (exit_info->exception.physical_address < physical_memory::chunk) signal.flush.store(true);
+                    static thread_local uint64_t again_at{}, again{};
+                    again = again_at == fva ? again + 1 : 0;
+                    again_at = fva;
+                    if (again < 100000) continue;
+                    uint64_t at{}, entry{}, stuck_pc{};
+                    hv_vcpu_get_reg(vcpu, HV_REG_PC, &stuck_pc);
+                    const bool known = resident_tables.translate(fva, at, entry);
+                    std::fprintf(stderr, "[el1] the VM has %#llx and faults at it again and again: pc=%#llx ESR=%#llx, the "
+                                 "fault's place %#llx, its own %#llx, the tables' %#llx (%d, entry %#llx)\n",
+                                 static_cast<unsigned long long>(fva), static_cast<unsigned long long>(stuck_pc),
+                                 static_cast<unsigned long long>(syn),
+                                 static_cast<unsigned long long>(exit_info->exception.physical_address),
+                                 static_cast<unsigned long long>(physical_memory::of(fva)),
+                                 static_cast<unsigned long long>(at), known, static_cast<unsigned long long>(entry));
                 }
             }
             uint32_t dep = 0;
@@ -2058,7 +2099,7 @@ int enter(int (*fn)(void *), void *arg) {
                 (!execute || (info.protection & VM_PROT_EXECUTE) || code_memory::contains(page, page_bytes)) &&
                 (identity_memory::contains(page, page_bytes) ||
                  (identity_memory::adopt(page) && (adopted_pages++, true))) &&
-                map_region_identity(page, page_bytes, info.protection, &identity_copied_bytes)) {
+                map_process_region(page, page_bytes, info.protection, &identity_copied_bytes)) {
                 demand_maps++;
                 if (!(info.protection & VM_PROT_WRITE)) {
                     for (const auto &span : deferred_identity_spans) {
@@ -2217,7 +2258,7 @@ int enter(int (*fn)(void *), void *arg) {
             int result = -1;
             if (operation < host_services.size()) {
                 const auto &handler = host_services[operation];
-                if (handler.invoke && mapping_audit::shared_identity_range(request, handler.request_bytes, true)) {
+                if (handler.invoke && mapping_audit::shared_process_range(request, handler.request_bytes, true)) {
                     ++host_service_calls;
                     uint64_t host_fpcr, host_fpsr;
                     asm volatile("mrs %0, fpcr\n mrs %1, fpsr" : "=r"(host_fpcr), "=r"(host_fpsr));
@@ -2378,8 +2419,8 @@ int enter(int (*fn)(void *), void *arg) {
                     fill.physical_page & ~static_cast<uint32_t>(host_granule - 1);
                 auto *const host_page = static_cast<uint8_t *>(fill.host_page) -
                                         (fill.physical_page - host_phys);
-                const uint64_t host_ipa = EL1_X86_IPA_BASE + host_phys;
-                const uint64_t ipa = EL1_X86_IPA_BASE + fill.physical_page;
+                const uint64_t host_ipa = linear_backing_ipa + host_phys;
+                const uint64_t ipa = linear_backing_ipa + fill.physical_page;
                 if (host_granule < 4096 || (host_granule & (host_granule - 1)) ||
                     (reinterpret_cast<uintptr_t>(host_page) & (host_granule - 1)) ||
                     (host_ipa & (host_granule - 1))) {
@@ -2392,7 +2433,7 @@ int enter(int (*fn)(void *), void *arg) {
                 }
                 auto [it, inserted] = linear_stage2_pages.emplace(host_phys, host_page);
                 if (inserted) {
-                    EL1_CHECK(mapping_audit::map(host_page, host_ipa, host_granule,
+                    EL1_CHECK(mapping_audit::map(host_page, mapping_audit::no_address, host_ipa, host_granule,
                                         HV_MEMORY_READ | HV_MEMORY_WRITE, "legacy-read-backing"));
                 } else if (it->second != host_page) {
                     fprintf(stderr,

@@ -1,8 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <optional>
 #include <map>
 #include <utility>
@@ -12,8 +15,10 @@
 #include "helpers/physical_io.h"
 #include "helpers/hardware_configuration.h"
 #include "helpers/hardware_session.h"
+#include "emusyne_build_config.h"
 #include "mini/ini.h"
 #include "keybinding.h"
+#include "settings_table.h"
 
 struct RecentEntry {
     std::string cli_name;
@@ -40,8 +45,43 @@ inline constexpr lightgun_button lightgun_buttons[] = {
 inline constexpr const char *lightgun_border_names[] = {"Off", "Thin", "Medium", "Thick"};
 inline constexpr float lightgun_border_shares[] = {0.0f, 0.02f, 0.04f, 0.06f};
 
+// The values decoded from the ini's text (settings_table.h), and which of them it has. The thread that owns the
+// settings writes them; any thread reads them.
+struct setting_values {
+    std::array<std::atomic<u32>, setting_count> bits;
+    std::array<std::atomic<bool>, setting_count> kept;
+    setting_values()
+    {
+        for (size_t i = 0; i < setting_count; ++i) put(i, setting_rows[i].initial, false);
+    }
+    setting_values(const setting_values &other) { *this = other; }
+    setting_values &operator=(const setting_values &other)
+    {
+        for (size_t i = 0; i < setting_count; ++i)
+            put(i, other.bits[i].load(std::memory_order_relaxed), other.kept[i].load(std::memory_order_relaxed));
+        return *this;
+    }
+    void put(size_t i, u32 value, bool in_ini)
+    {
+        bits[i].store(value, std::memory_order_relaxed);
+        kept[i].store(in_ini, std::memory_order_relaxed);
+    }
+};
+
 class AppSettings {
 public:
+    // A setting's value (settings_table.h), on any thread.
+    template <setting id>
+    [[nodiscard]] setting_type<id> get() const
+    {
+        return setting_from_bits<setting_type<id>>(m_values.bits[static_cast<size_t>(id)].load(std::memory_order_relaxed));
+    }
+    // Whether the ini has it, or its row's value stands.
+    [[nodiscard]] bool is_set(setting id) const { return m_values.kept[static_cast<size_t>(id)].load(std::memory_order_relaxed); }
+    // Sets and saves it. The value the ini has already writes nothing; one over a transient value is the ini's from then on.
+    template <setting id>
+    void set(setting_type<id> value) { set_bits(id, setting_bits<setting_type<id>>(value)); }
+
     void load();
     void save();
     void ensure_defaults();
@@ -85,6 +125,8 @@ public:
     void set_launch_value(const std::string &section, const std::string &key, std::optional<std::string> value);
     void drop_launch_values();
     [[nodiscard]] bool has_launch_values() const { return !m_launch_values.empty(); }
+    // Whether a setting's value is still this launch's alone (not changed by hand since).
+    [[nodiscard]] bool is_launch_value(const std::string &section, const std::string &key) const;
     void set_bios_dir_for_launch(const char *slug, const std::string &dir);
     void set_bios_file_for_launch(const char *slug, std::string_view filename, const std::string &path,
                                   const std::string &member);
@@ -259,6 +301,9 @@ public:
     // chosen; empty for none.
     std::string get_xbox_hard_disk() const;
     void set_xbox_hard_disk(const std::string &path);
+    // The same, chosen by hand: it ends a disk the command line gave this launch, so it is saved, the launch's own too.
+    // set_xbox_hard_disk is for what the program notes of a machine it starts, where a launch's disk stays the launch's.
+    void choose_xbox_hard_disk(const std::string &path);
     // The Xbox 360's hard drive its games play on (the one a game last played on).
     std::string get_xbox360_hard_disk() const;
     void set_xbox360_hard_disk(const std::string &path);
@@ -442,6 +487,8 @@ public:
     // independent of both installed-hardware and peripheral profiles.
     std::string get_resource_binding_path(jsm::systems system, const char *slot_id) const;
     bool set_resource_binding_path(jsm::systems system, const char *slot_id, const char *path);
+    // The same, chosen by hand, as choose_xbox_hard_disk is.
+    bool choose_resource_binding_path(jsm::systems system, const char *slot_id, const char *path);
 
     // Named core profiles for any catalog mode with installed configuration.
     void save_machine_profile(jsm::systems system, const char *name);
@@ -526,6 +573,19 @@ public:
 
 private:
     mINI::INIStructure m_ini;
+    // A section in place (getters read it there; a reference stays good until the ini gains a section).
+    const mINI::INIMap<std::string> &ini_section(const std::string &name) const;
+    // The values, decoded from m_ini after each change of it: as it loads, as it is saved (each persistent setter
+    // saves), and as a transient or a launch's value goes in or out.
+    setting_values m_values;
+    void decode_values();
+    void set_bits(setting id, u32 bits);
+#if EMUSYNE_TEST_ENV
+    std::thread::id m_owner; // the thread that loaded the settings
+#endif
+    // Test builds: the text, and with it every getter by name and every setter, is the loading thread's alone. Another
+    // thread at it is reported, once for a section; it wants get<setting::x>().
+    void check_thread(const std::string &section) const;
     // What a transient setter replaced, by section and key (nullopt: nothing was set): save() writes
     // these values, so a run's overrides (a benchmark's saves folder and options) never reach the ini
     // through some other setting's save. A persistent set of the same key ends its shadow.
@@ -534,6 +594,8 @@ private:
     void shadow_transient(const std::string &section, const std::string &key);
     std::map<std::pair<std::string, std::string>, std::optional<std::string>> m_launch_values;
     void put_launch_value(const std::pair<std::string, std::string> &id, const std::optional<std::string> &value);
+    // The value is set by hand from here on: save() writes it, and it stays after the launch. Whether it was the launch's.
+    bool end_launch_value(const std::string &section, const std::string &key);
     std::vector<RecentEntry> recent_entries;
     std::vector<RecentMachineEntry> recent_machine_entries;
     std::vector<std::string> used_systems, used_games, favorite_systems, favorite_games;

@@ -127,6 +127,8 @@ struct NVxx_host_renderer {
     [[nodiscard]] u64 display_due_lag() const { return due_lag.load(std::memory_order_relaxed); }
     u64 newest_due() { std::lock_guard guard(display_lock); return newest_display >= 0 ? displays[newest_display].due : 0; }
     [[nodiscard]] u64 never_shown() const { return unshown.load(std::memory_order_relaxed); }
+    // A picture counts as shown once the window draws it: a take the window replaced before drawing does not.
+    void mark_shown(u32 slot, u64 sequence);
     [[nodiscard]] u64 display_due_lag_p50() const { return due_lag_p50.load(std::memory_order_relaxed); }
     [[nodiscard]] u64 display_due_lag_p90() const { return due_lag_p90.load(std::memory_order_relaxed); }
     u32 pipeline_progress(u32 &total) const;

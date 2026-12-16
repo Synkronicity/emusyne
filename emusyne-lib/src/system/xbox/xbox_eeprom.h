@@ -60,6 +60,8 @@ struct console_settings {
     i32 language{}; // as at 90h; 0 the dashboard's
 };
 bool apply_console_settings(std::array<u8, 256> &eeprom, const console_settings &settings, const host_time_zone *zone);
+// A section's checksum, as at 30h (over 34h-5Fh) and 60h (over 64h-BFh).
+u32 eeprom_section_checksum(const u8 *data, size_t size);
 // Each retail revision's protected section is sealed with its own key: 1.0's, 1.1 to 1.5's, or 1.6's.
 bool eeprom_region(const std::array<u8, 256> &eeprom, u32 &region);
 // The protected section's HDD key, which signs the saves that stay on this console.
@@ -70,6 +72,11 @@ bool set_eeprom_hdd_key(std::array<u8, 256> &eeprom, const std::array<u8, 16> &k
 // BR24C02: 256 bytes, eight-byte write pages.
 struct eeprom_device {
     std::array<u8, 256> bytes{};
+    std::array<bool, 256> written{}; // by the guest, since it was loaded or the console's settings were applied
+    // What console settings given for one launch alone changed (core::apply_console_options), as the bytes were
+    // without them (kept) and with them (launched). Loading other contents drops them with written.
+    std::array<bool, 256> launch_byte{};
+    std::array<u8, 256> kept{}, launched{};
     bool loaded{}, dirty{};
     u8 cursor{};
     struct { u8 offset{}, count{}; u16 data{}; u64 due{}; } program{};
@@ -79,12 +86,19 @@ struct eeprom_device {
     bool load(std::span<const u8> image) {
         if (image.size() != bytes.size()) return false;
         std::copy(image.begin(), image.end(), bytes.begin());
+        written.fill(false);
+        launch_byte.fill(false);
         loaded = true;
         dirty = false;
         cursor = 0;
         program = {};
         return true;
     }
+
+    // The launch's own bytes the guest has not written since put back as kept in e: the protected section (00h-2Fh)
+    // only as a whole, when the guest wrote none of it and all of it is still the launch's; each checksummed section
+    // where a byte went back resealed over what it then holds.
+    void without_launch(std::array<u8, 256> &e) const;
 
     void advance(u64 now) {
         if (!program.count || now < program.due) return;
@@ -93,6 +107,7 @@ struct eeprom_device {
             const u8 value = program.data >> (8 * n);
             dirty |= bytes[at] != value;
             bytes[at] = value;
+            written[at] = true;
         }
         program = {};
     }

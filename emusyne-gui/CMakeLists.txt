@@ -51,10 +51,13 @@ target_sources(
         src/legacy_text.h
         src/library_scan.cpp
         src/library_scan.h
+        src/whp_setup.cpp
+        src/whp_setup.h
         src/ui_script.cpp
         src/ui_script.h
         src/app_settings.cpp
         src/app_settings.h
+        src/settings_table.h
         src/bios_service.cpp
         src/bios_service.h
         src/emu_thread.h
@@ -237,6 +240,8 @@ if(WIN32)
     target_link_libraries(emusyne-gui PRIVATE ole32 shell32)
     # The update notice's question to GitHub (update_check.cpp).
     target_link_libraries(emusyne-gui PRIVATE winhttp)
+    # The Windows features' states for the log (whp_setup.cpp, WMI).
+    target_link_libraries(emusyne-gui PRIVATE wbemuuid oleaut32)
     # The manifest makes the process's ANSI code page UTF-8 (Windows 10 1903 and later): its arguments, environment
     # and narrow file names carry every letter, as the file dialogs' answers do.
     file(WRITE ${EMUSYNE_GENERATED_DIR}/emusyne_icon.rc "1 ICON \"${EMUSYNE_ICON_DIR}/emusyne.ico\"\n1 24 \"${CMAKE_CURRENT_SOURCE_DIR}/res/windows/emusyne.manifest\"\n")

@@ -113,7 +113,7 @@ void core::leave_dynamic_timing() {
 gpu_timing core::gpu_timing_now() const {
     gpu_timing timing = gpu_timing_option.load(std::memory_order_relaxed);
     if (timing == gpu_timing::automatic) timing = title_gpu_timing.load(std::memory_order_relaxed);
-    if (timing == gpu_timing::automatic) timing = dynamic.enabled && !dynamic.paced ? gpu_timing::host : gpu_timing::instant;
+    if (timing == gpu_timing::automatic) timing = dynamic.enabled ? gpu_timing::host : gpu_timing::instant;
     return timing == gpu_timing::host && !dynamic.enabled ? gpu_timing::instant : timing;
 }
 

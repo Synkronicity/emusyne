@@ -16,6 +16,7 @@ endif()
 add_library(emusyne-el1-runtime STATIC
     ${_el1_host}
     hvf/el1_exception.cpp
+    hvf/el1_physical.cpp
     hvf/el1_stage1.cpp
     hvf/el1_mapping_audit.cpp
     hvf/el1_heap_memory.cpp

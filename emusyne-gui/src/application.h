@@ -18,6 +18,7 @@
 #include <unordered_map>
 
 #include "full_sys.h"
+#include "whp_setup.h"
 #include "helpers/int.h"
 #include "component/cpu/x86/diagnostics/runtime_profile_config.h"
 #include "component/cpu/x86/diagnostics/state_trace.h"
@@ -555,6 +556,8 @@ struct imgui_emusyne_app {
     u64 xbox_held_theta(u64 latch_lead, u64 refresh_ns);
     void retake_host_display();
     u64 xbox_display_due_lag() const;
+    u64 xbox_display_due_lag_p50() const;
+    u64 xbox_display_due_lag_p90() const;
     void wait_xbox_display_due(u64 due_by, std::chrono::steady_clock::time_point until);
     u64 host_display_due_by{}; // steady-clock ns; 0: the newest frame
     std::atomic<u64> xbox_due_boundary{0}; // steady-clock ns
@@ -981,6 +984,19 @@ struct imgui_emusyne_app {
     bool refuse_off_on_host(jsm::systems system);
     // The mode id refuse_off_on_host refused, while its load error shows: the error can turn it on.
     std::string load_error_enable_mode{};
+    // The load error is the Windows Hypervisor Platform's (machine_can_run): why it is not there, and its feature
+    // turned on (whp_job) or Windows restarted from the error and from the first run's screen.
+    bool load_error_whp = false;
+    bool whp_known_read = false;
+    whp_setup::facts whp_known{};
+    whp_setup::reason whp_reason{whp_setup::reason::unknown};
+    whp_setup::job whp_job{};
+    whp_setup::job_state whp_seen{whp_setup::job_state::idle};
+    std::string whp_restart_error{};
+    void whp_refresh();
+    void whp_poll();
+    std::string whp_text() const;
+    void whp_restart();
     // The EL1 worker stopped on a failure while running: shown once, the machine paused.
     bool show_machine_stopped = false, machine_stopped_reported = false;
     std::string machine_stopped_message{};

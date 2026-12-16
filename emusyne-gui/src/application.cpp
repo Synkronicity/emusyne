@@ -1146,6 +1146,12 @@ bool imgui_emusyne_app::insert_media_with_recording(physical_io_device &pio, con
         fsys->machine->devices->power_state() == SPS_on;
     if (rec_file && reference && runtime_change) record_flush_input_run();
     if (!fsys->insert_media(pio, path, is_folder)) return false;
+    if (reference && settings.has_launch_values() && fsys->machine_bundle_id.empty()) { // a choice made by hand
+        const bool xbox_disk = fsys->sys->kind == jsm::systems::XBOX && settings.is_launch_value("xbox_hard_disk", "path") &&
+                               qcow2_host::is_xbox_hard_disk(path);
+        settings.choose_resource_binding_path(fsys->sys->kind, std::string(reference->id.value).c_str(), path);
+        if (xbox_disk) settings.choose_xbox_hard_disk(path);
+    }
     if (!rec_file || !reference || !runtime_change) return true;
 
     input_record_line event;
@@ -1170,6 +1176,8 @@ void imgui_emusyne_app::eject_media_with_recording(physical_io_device &pio) {
         fsys->machine->devices->power_state() == SPS_on;
     if (rec_file && was_bound && runtime_change) record_flush_input_run();
     fsys->eject_media(pio);
+    if (was_bound && settings.has_launch_values() && fsys->machine_bundle_id.empty() && !fsys->machine->devices->find_resource_binding(reference->id))
+        settings.choose_resource_binding_path(fsys->sys->kind, std::string(reference->id.value).c_str(), nullptr);
     if (!rec_file || !was_bound || !reference || !runtime_change ||
         (fsys->machine && fsys->machine->devices && fsys->machine->devices->find_resource_binding(reference->id)))
         return;
@@ -1425,9 +1433,9 @@ static void replay_mouse_poll(void *, i32 &dx, i32 &dy, i32 &dw, u32 &buttons) {
 // monitor's actual refresh rate, pace to the MONITOR's rate instead (e.g. 59.94 -> 60.00) so VSync presents
 // land 1:1 and the periodic refresh-mismatch judder disappears (the game then runs ~0.1% off-speed). Off by
 // default; falls back to the guest rate when off, no window, or the rates differ by more than 3%.
-static double snapped_pace_fps(double guest_fps, AppSettings &settings, SDL_Window *window) {
+static double snapped_pace_fps(double guest_fps, const AppSettings &settings, SDL_Window *window) {
     if (guest_fps <= 0.0) guest_fps = 60.0;
-    if (!settings.get_setting_bool("snap_refresh", false) || !window) return guest_fps;
+    if (!settings.get<setting::snap_refresh>() || !window) return guest_fps;
     double hz = 0.0;
     if (const u64 period = refresh_period_ns()) hz = 1e9 / double(period);
     else if (const SDL_DisplayMode *m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)); m && m->refresh_rate > 0.0f)
@@ -3323,11 +3331,7 @@ u64 imgui_emusyne_app::xbox_held_theta(u64 latch_lead, u64 refresh_ns)
     static struct { u64 theta, waiting_since, called_at; } hold{};
     const u64 now = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
-#if EMUSYNE_HAS_CORE(xbox)
-    const u64 lag = xbox_host_renderer ? xbox_host_renderer->display_due_lag_p50() : 0;
-#else
-    const u64 lag = 0;
-#endif
+    const u64 lag = xbox_display_due_lag_p50();
     const u64 want = latch_lead + lag;
     if (hold.called_at && now - hold.called_at > 250'000'000) hold = {};
     hold.called_at = now;
@@ -3419,6 +3423,16 @@ u64 imgui_emusyne_app::xbox_display_due_lag() const
     return xbox_host_renderer ? xbox_host_renderer->display_due_lag() : 0;
 }
 
+u64 imgui_emusyne_app::xbox_display_due_lag_p50() const
+{
+    return xbox_host_renderer ? xbox_host_renderer->display_due_lag_p50() : 0;
+}
+
+u64 imgui_emusyne_app::xbox_display_due_lag_p90() const
+{
+    return xbox_host_renderer ? xbox_host_renderer->display_due_lag_p90() : 0;
+}
+
 void imgui_emusyne_app::wait_xbox_display_due(u64 due_by, std::chrono::steady_clock::time_point until)
 {
     if (xbox_host_renderer) xbox_host_renderer->wait_display_due(due_by, until);
@@ -3429,6 +3443,8 @@ bool imgui_emusyne_app::follows_xbox_frames() const { return false; }
 void imgui_emusyne_app::wait_xbox_display(std::chrono::steady_clock::time_point, std::chrono::steady_clock::time_point) {}
 bool imgui_emusyne_app::xbox_frames_due() const { return false; }
 u64 imgui_emusyne_app::xbox_display_due_lag() const { return 0; }
+u64 imgui_emusyne_app::xbox_display_due_lag_p50() const { return 0; }
+u64 imgui_emusyne_app::xbox_display_due_lag_p90() const { return 0; }
 void imgui_emusyne_app::wait_xbox_display_due(u64, std::chrono::steady_clock::time_point) {}
 #endif
 
@@ -3489,6 +3505,12 @@ void imgui_emusyne_app::record_host_display_copy(void *command_buffer)
 {
     auto &copy = host_display_copy;
     if (!host_display_source || !copy.image) return;
+#if EMUSYNE_HAS_CORE(xbox)
+    if (host_display_owner == jsm::systems::XBOX && xbox_host_renderer) {
+        const int slot = host_display_held[(host_display_frames + host_display_held.size() - 1) % host_display_held.size()];
+        if (slot >= 0) xbox_host_renderer->mark_shown(u32(slot), host_display_source_sequence);
+    }
+#endif
     const auto command = static_cast<VkCommandBuffer>(command_buffer);
     VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -3579,6 +3601,8 @@ bool imgui_emusyne_app::follows_xbox_frames() const { return false; }
 void imgui_emusyne_app::wait_xbox_display(std::chrono::steady_clock::time_point, std::chrono::steady_clock::time_point) {}
 bool imgui_emusyne_app::xbox_frames_due() const { return false; }
 u64 imgui_emusyne_app::xbox_display_due_lag() const { return 0; }
+u64 imgui_emusyne_app::xbox_display_due_lag_p50() const { return 0; }
+u64 imgui_emusyne_app::xbox_display_due_lag_p90() const { return 0; }
 void imgui_emusyne_app::wait_xbox_display_due(u64, std::chrono::steady_clock::time_point) {}
 bool imgui_emusyne_app::make_host_display_image(u32, u32, u32, bool) { return false; }
 void imgui_emusyne_app::record_host_display_copy(void *) {}
@@ -5091,7 +5115,7 @@ u64 imgui_emusyne_app::xbox_display_sync_period() const
 {
 #if EMUSYNE_HAS_CORE(xbox)
     if (!fsys || !fsys->sys || which != jsm::systems::XBOX || vrr_display || benchmark_mode || replaying || rec_file ||
-        !settings.get_setting_bool("snap_refresh", false) || g_vsync_virtual.load(std::memory_order_relaxed))
+        !settings.get<setting::snap_refresh>() || g_vsync_virtual.load(std::memory_order_relaxed))
         return 0;
     const u64 period = refresh_period_ns();
     if (!period) return 0;
@@ -5502,10 +5526,11 @@ void imgui_emusyne_app::gui_mt_start()
 #if EMUSYNE_HAS_CORE(xbox)
     if (fsys && fsys->sys && which == jsm::systems::XBOX) {
         // The NV2A draws through the shared host renderer, as headless and the GF3 do: its frames land
-        // in guest RAM and the scanout shows them with the video overlay. On a fixed clock and paced
-        // the CPU runs ahead of the host GPU and the host MMU settles a render-target page it touches
-        // first (pending_ram); uncapped, the fences are honest. --xbox-honest-fences and
-        // --xbox-run-ahead-fences choose either in any mode (XBOX::core::honest_fences).
+        // in guest RAM and the scanout shows them with the video overlay. On a fixed clock the CPU runs
+        // ahead of the host GPU and the host MMU settles a render-target page it touches first
+        // (pending_ram); in HLE timing, uncapped and paced, the fences are honest unless the title's own
+        // GPU timing says otherwise. --xbox-honest-fences and --xbox-run-ahead-fences choose either in
+        // any mode (XBOX::core::honest_fences).
         // A renderer holds its machine's targets, textures and stores: another machine gets one of its own.
         // A render-off benchmark (the fixed clock's throughput) draws nothing: the machine runs without a
         // host renderer, as headless --no-render's does.
@@ -5558,7 +5583,7 @@ void imgui_emusyne_app::gui_mt_start()
         if (draws) {
             xbox_host_renderer->attach(xbox.gpu, !el1_requested ? nullptr : +[](void *request) {
                 el1::call_host_service(el1::host_service::nvxx_flush, request);
-            }, xbox.honest_fences); // uncapped or --xbox-honest-fences, unless --xbox-run-ahead-fences
+            }, xbox.honest_fences); // HLE timing or --xbox-honest-fences, unless --xbox-run-ahead-fences
             // The renderer composes the display, and the window samples it straight from the GPU where
             // the two Vulkan devices can share an image (show_host_display); a timing switch decides it
             // again (follow_xbox_timing).
@@ -9757,8 +9782,8 @@ void imgui_emusyne_app::render_settings_page_general()
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s", vrr_display_help);
 #endif
     {
-        bool snap = settings.get_setting_bool("snap_refresh", false);
-        if (ImGui::Checkbox("Sync to the display's refresh rate", &snap)) settings.set_setting_bool("snap_refresh", snap);
+        bool snap = settings.get<setting::snap_refresh>();
+        if (ImGui::Checkbox("Sync to the display's refresh rate", &snap)) settings.set<setting::snap_refresh>(snap);
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s", snap_refresh_help);
     }
 
@@ -11719,7 +11744,14 @@ void imgui_emusyne_app::render_settings_page_systems()
 
 void imgui_emusyne_app::render_load_error()
 {
-    if (!show_load_error) load_error_enable_mode.clear();
+    if (!show_load_error) {
+        load_error_enable_mode.clear();
+        load_error_whp = false;
+    }
+    if (load_error_whp) {
+        whp_poll();
+        load_error_message = whp_text();
+    }
     // The console interface draws its own: a controller cannot work this modal.
     if (console.active) { console.render_load_error(*this); return; }
     if (show_load_error) ImGui::OpenPopup("Cannot open machine");
@@ -11727,10 +11759,34 @@ void imgui_emusyne_app::render_load_error()
                                ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.2f, 1.0f), "%s", load_error_title.c_str());
         ImGui::Spacing();
+        if (load_error_whp) {
+            ImGui::TextUnformatted(whp_setup::title(whp_reason).c_str());
+            ImGui::Spacing();
+        }
         ImGui::PushTextWrapPos(520.0f);
         ImGui::TextWrapped("%s", load_error_message.c_str());
         ImGui::PopTextWrapPos();
         ImGui::Spacing();
+        if (load_error_whp) {
+            using whp_setup::job_state;
+            const job_state job = whp_job.state();
+            if (whp_reason == whp_setup::reason::restart_pending && job != job_state::running) {
+                if (ImGui::Button("Restart now", ImVec2(120, 0))) whp_restart();
+                ImGui::SameLine();
+                if (ImGui::Button("Later", ImVec2(100, 0))) {
+                    show_load_error = false;
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::EndPopup();
+                return;
+            }
+            if (whp_setup::offers_enable(whp_reason, whp_known)) {
+                ImGui::BeginDisabled(job == job_state::running);
+                if (ImGui::Button(whp_setup::enable_label)) whp_setup::start_enable(whp_job);
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+            }
+        }
         if (!load_error_enable_mode.empty()) {
             if (ImGui::Button("Turn it on", ImVec2(110, 0))) {
                 settings.set_development_mode_enabled(load_error_enable_mode.c_str(), true);
@@ -12406,7 +12462,7 @@ void imgui_emusyne_app::render_main_menu_bar()
             }
             if (creates_machine)
                 for (const resource_reference_description &reference : mode->launch_resources)
-                    settings.set_resource_binding_path(choice.system,
+                    settings.choose_resource_binding_path(choice.system,
                         std::string(reference.id.value).c_str(), nullptr);
             boot_bios_for_system(choice.system);
             if (jsm::pc_system(choice.system)) show_machine_configuration = true;
@@ -12667,7 +12723,7 @@ void imgui_emusyne_app::render_main_menu_bar()
                         if (!output) continue;
 
                         const std::string slot_id(reference->id.value);
-                        settings.set_resource_binding_path(mode->system, slot_id.c_str(), output->c_str());
+                        settings.choose_resource_binding_path(mode->system, slot_id.c_str(), output->c_str());
                         remember_media_directory(settings, mode->system, output->c_str());
                         bool attached = false;
                         const bool machine_off = fsys && fsys->machine && fsys->machine->devices &&
@@ -15746,6 +15802,55 @@ static bool gui_system_chosen(jsm::systems system, const AppSettings &settings)
 
 // The PC and the Xbox run in the resident VM, as do the Dreamcast and the Xbox 360 on Apple Silicon. Without it
 // Emusyne still starts (its saves, settings and library need none); such a machine says why as it is loaded.
+void imgui_emusyne_app::whp_refresh()
+{
+    long long asked = 0;
+    try { asked = std::stoll(settings.get_setting_string("whp_restart_asked_at", "0")); } catch (...) {}
+    whp_known = whp_setup::read_facts(asked);
+    whp_reason = whp_setup::why(whp_known);
+    whp_known_read = true;
+}
+
+// The enable's outcome, once: a restart it asks for is kept, so the next start knows until Windows restarts.
+void imgui_emusyne_app::whp_poll()
+{
+    if (!whp_known_read) whp_refresh();
+    const whp_setup::job_state now = whp_job.state();
+    if (now == whp_seen) return;
+    whp_seen = now;
+    if (now == whp_setup::job_state::restart_needed) {
+        const long long seconds = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        if (!whp_setup::test_unavailable()) settings.set_setting_string("whp_restart_asked_at", std::to_string(seconds));
+        whp_known.restart_pending = true;
+        whp_reason = whp_setup::reason::restart_pending;
+    }
+}
+
+std::string imgui_emusyne_app::whp_text() const
+{
+    using whp_setup::job_state;
+    switch (whp_job.state()) {
+    case job_state::running:
+        return "Waiting for Windows (answer its permission prompt). This can take a few minutes.";
+    case job_state::failed: return whp_setup::failure_text(whp_job.exit_code());
+    default: break;
+    }
+    std::string text = whp_setup::explanation(whp_reason, whp_known);
+    if (whp_job.state() == job_state::declined)
+        text += "\n\nNothing was changed: Windows did not get permission.";
+    if (!whp_restart_error.empty()) text += "\n\n" + whp_restart_error;
+    return text;
+}
+
+void imgui_emusyne_app::whp_restart()
+{
+    settings.save();
+    whp_restart_error.clear();
+    if (whp_setup::restart_windows(whp_restart_error) && whp_setup::test_unavailable())
+        whp_restart_error = "(Test env: Windows was not restarted.)";
+}
+
 bool imgui_emusyne_app::machine_can_run(jsm::systems system)
 {
     // A build whose host runs these machines in a VM (WHP, KVM, HVF) needs the VM for them, with no fallback.
@@ -15758,6 +15863,14 @@ bool imgui_emusyne_app::machine_can_run(jsm::systems system)
     std::fprintf(stderr, "[emusyne] %s cannot run: %s\n", AppSettings::sys_to_label(system), el1::unavailable_reason);
     load_error_title = std::string(AppSettings::sys_to_label(system)) + " cannot run on this PC yet.";
     load_error_message = el1::unavailable_reason;
+    load_error_whp = whp_setup::supported() && x86;
+    if (load_error_whp) {
+        whp_refresh();
+        whp_job.reset();
+        whp_seen = whp_job.state();
+        load_error_message = whp_text();
+        std::fprintf(stderr, "[whp] shown: %s\n", whp_setup::title(whp_reason).c_str());
+    }
     show_load_error = true;
     return false;
 }
@@ -17039,7 +17152,7 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
         if (!strcmp(argv[i], "--pc-x87-mode")) {
             static constexpr std::pair<const char *, u8> modes[]{
                 {"softfloat", 0}, {"host", 1}, {"double", 2},
-#if defined(EMUSYNE_X64_PARA)
+#if defined(EMUSYNE_X64_PARA) && EMUSYNE_HAS_CORE(pc)
                 {"direct_hardware", X87::core::DIRECT_HARDWARE},
 #endif
             };
@@ -17047,7 +17160,7 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
                 [&](const auto &mode) { return !strcmp(argv[i], mode.first); });
             if (found == std::end(modes)) {
                 argument_error("--pc-x87-mode requires softfloat, host, double"
-#if defined(EMUSYNE_X64_PARA)
+#if defined(EMUSYNE_X64_PARA) && EMUSYNE_HAS_CORE(pc)
                                      " or direct_hardware"
 #endif
                                      "");
@@ -18269,12 +18382,12 @@ bool imgui_emusyne_app::choose_xbox_disk(std::string &error)
             "Cancel, make a copy of it, and use the copy.\n\nClose xemu first: a disk cannot be open in both.",
             {"OK", "Cancel"}, [this, chosen](int answer) {
                 if (answer != 0) return;
-                settings.set_xbox_hard_disk(chosen);
+                settings.choose_xbox_hard_disk(chosen);
                 if (console.active && fsys) console.notify("The game playing now keeps its hard disk until it starts again");
             });
         return false;
     }
-    settings.set_xbox_hard_disk(chosen);
+    settings.choose_xbox_hard_disk(chosen);
     return true;
 }
 
@@ -18291,7 +18404,7 @@ bool imgui_emusyne_app::make_new_xbox_disk(std::string &error)
     // A new disk holds only its partitions' tables and the dashboard: a few MB.
     const std::string path = pick_xbox_machine_path("Save the new Xbox hard disk", suggested.string(), u64(64) << 20, error);
     if (path.empty() || !make_xbox_disk(settings, path, error)) return false;
-    settings.set_xbox_hard_disk(path);
+    settings.choose_xbox_hard_disk(path);
     return true;
 #else
     error = "This build has no Xbox.";
@@ -18302,7 +18415,7 @@ bool imgui_emusyne_app::make_new_xbox_disk(std::string &error)
 // Emusyne's own hard disk for the games again (made at a game's start when there is none).
 void imgui_emusyne_app::use_own_xbox_disk()
 {
-    settings.set_xbox_hard_disk(own_xbox_machine_path(settings));
+    settings.choose_xbox_hard_disk(own_xbox_machine_path(settings));
 }
 
 // Settings > Options > Xbox. A running game keeps its disk until it starts again.
@@ -19421,6 +19534,24 @@ void imgui_emusyne_app::render_first_run_screen()
     ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.5f); // larger heading
     ImGui::TextUnformatted("No existing profile found");
     ImGui::PopFont();
+    // The Xbox and the PC need the Windows Hypervisor Platform: when it is not there, why, and its feature turned on
+    // or Windows restarted from here (the controller's Start does the same).
+    const bool whp_missing = whp_setup::supported() && !resident_ready && !legacy_requested;
+    bool whp_restart_offer = false, whp_enable_offer = false;
+    if (whp_missing) {
+        whp_poll();
+        const bool running = whp_job.state() == whp_setup::job_state::running;
+        whp_restart_offer = !running && whp_reason == whp_setup::reason::restart_pending;
+        whp_enable_offer = !running && !whp_restart_offer && whp_setup::offers_enable(whp_reason, whp_known);
+        ImGui::SeparatorText(whp_setup::heading().c_str());
+        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "%s", whp_setup::title(whp_reason).c_str());
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextDisabled("%s", whp_text().c_str());
+        ImGui::PopTextWrapPos();
+        if (whp_restart_offer && ImGui::Button("Restart now")) whp_restart();
+        if (whp_enable_offer && ImGui::Button(whp_setup::enable_label)) whp_setup::start_enable(whp_job);
+        ImGui::Spacing();
+    }
     if (console.available) {
         ImGui::Spacing();
         ImGui::Checkbox("Full GUI", &first_run_full_gui);
@@ -19484,6 +19615,8 @@ void imgui_emusyne_app::render_first_run_screen()
     if (gp::any()) {
         ImGui::TextDisabled(console.available ? "Controller: A Next, X Portable/Installed, Y Full GUI, B Quit"
                                               : "Controller: A Next, X Portable/Installed, B Quit");
+        if (whp_restart_offer) ImGui::TextDisabled("Controller: Start restarts Windows");
+        if (whp_enable_offer) ImGui::TextDisabled("Controller: Start turns on Windows Hypervisor Platform");
         if (choosing_systems)
             ImGui::TextDisabled(first_run_system_choice == 2
                                     ? "Systems: the D-pad moves and picks, RB turns one on or off, LB all or none"
@@ -19538,6 +19671,10 @@ void imgui_emusyne_app::render_first_run_screen()
             any_system = any_system_on();
         }
         if (console.available && gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_NORTH)) first_run_full_gui = !first_run_full_gui;
+        if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_START)) {
+            if (whp_restart_offer) whp_restart();
+            else if (whp_enable_offer) whp_setup::start_enable(whp_job);
+        }
         if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_WEST)) first_run_portable = !first_run_portable;
         if (any_system && gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_SOUTH)) choose(chosen_mode());
         else if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_EAST)) done = true;
@@ -22095,11 +22232,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
             // The latch a field's typical picture is ready by: its scheduled time, the publish lag's p90 (at most
             // 4 ms), 1 ms more. Not the GPU margin: it keeps a present from missing a display's refresh, and this tick
             // is no refresh.
-#if EMUSYNE_HAS_CORE(xbox)
-            const u64 lag = std::min<u64>(app.xbox_host_renderer ? app.xbox_host_renderer->display_due_lag_p90() : 0, 4'000'000);
-#else
-            const u64 lag = 0;
-#endif
+            const u64 lag = std::min<u64>(app.xbox_display_due_lag_p90(), 4'000'000);
             if (stamp && period) {
                 set_virtual_vsync(stamp + lag + 1'000'000 + latch_work_ns + present_lead_ns, period);
                 ticks_virtually = true;
@@ -23091,8 +23224,8 @@ int main(int argc, char** argv)
             "  --pc-dynamic-paced         dynamic timing, paced near the configured CPU MHz\n"
             "  --xbox-dynamic             the Xbox's dynamic timing, uncapped: host-clocked devices, EL1 timer\n"
             "  --xbox-dynamic-paced       the Xbox's dynamic timing, paced near the console's 733 MHz\n"
-            "  --xbox-honest-fences       honest GPU fences in every mode (uncapped's default)\n"
-            "  --xbox-run-ahead-fences    the MMU-fenced run-ahead in every mode (LLE's and paced's default)\n"
+            "  --xbox-honest-fences       honest GPU fences in every mode (uncapped's and paced's default)\n"
+            "  --xbox-run-ahead-fences    the MMU-fenced run-ahead in every mode (LLE's default)\n"
             "  --pc-machine-cpu MODEL      CPU override when opening a PC emachine\n"
             "  --pc-board BOARD            compatible or bx6 motherboard override\n"
             "  --pc-bios BIOS              micronics, bochs, bochs3, or bx6 (seabios alias)\n"
@@ -23148,11 +23281,12 @@ int main(int argc, char** argv)
     bool request_el1 = !authoring && (explicit_el1 || (el1::default_resident() && !request_legacy));
     // Without the hypervisor, Emusyne still starts: saves, settings and the library need none, and a machine that
     // needs it says why as it is loaded (machine_can_run). Asked for by name (--el1, --whp), it must be there.
-    if (request_el1 && !explicit_el1 && !el1::available()) {
+    if (request_el1 && !explicit_el1 && (!el1::available() || whp_setup::test_unavailable())) {
         std::fprintf(stderr, "[emusyne] no resident VM; the machines that need one cannot run: %s\n",
                      el1::unavailable_reason);
         request_el1 = false;
     }
+    if (!authoring) whp_setup::log_startup(request_el1);
     if (!authoring && !el1::allow_execution_mode(!request_el1)) {
         // Started from Explorer, its console closes with the process: say it in a window too.
         tinyfd_messageBox("Emusyne cannot start", el1::unavailable_reason, "ok", "error", 1);
