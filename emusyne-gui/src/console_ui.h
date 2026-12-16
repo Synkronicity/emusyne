@@ -316,7 +316,7 @@ private:
     const core_family_description *computer_asked{};
     bool full_gui_asked{};                    // the full GUI's notice is up
     std::string full_gui_toast;               // what its OK says after
-    bool report_shown{};                      // Save bug report's panel is up
+    bool report_shown{};                      // Make a bug report's panel is up
     bool report_waiting{};                    // the report it asked for, not yet written (follow_bug_report)
     // The keyboard and mouse were used last, not a controller: the hints name keys.
     bool keys_last{};
@@ -480,8 +480,8 @@ private:
     // `no` null: A's answer alone, which B gives too.
     int question_panel(const nav_input &nav, const std::string &title, const std::string &message, const char *yes,
                        const char *no);
-    // Save bug report (the menu over a game, Other settings): the report, without a capture, and its panel,
-    // which says where it went.
+    // Make a bug report (the menu over a game, Other settings): the report, an Xbox game's with a Render Inspector
+    // capture, and its panel, which says where it went.
     void save_bug_report(imgui_emusyne_app &app);
     void render_bug_report_panel(imgui_emusyne_app &app, const nav_input &nav);
     // Its report written after its panel was closed: a toast says where it went.
