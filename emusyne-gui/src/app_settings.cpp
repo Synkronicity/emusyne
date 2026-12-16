@@ -295,6 +295,59 @@ const mINI::INIMap<std::string> &AppSettings::ini_section(const std::string &nam
     return const_cast<mINI::INIStructure &>(m_ini)[name];
 }
 
+// A row's value from its text; none for a text that is no value.
+static std::optional<u32> bits_from_text(setting_kind kind, const std::string &text)
+{
+    try {
+        switch (kind) {
+            case setting_kind::yes_no: return setting_bits(std::stoi(text) != 0);
+            case setting_kind::yes_if_1: return setting_bits(text == "1");
+            case setting_kind::whole: return setting_bits(static_cast<i32>(std::stoi(text)));
+            case setting_kind::size: return static_cast<u32>(std::stoul(text));
+            case setting_kind::real: return setting_bits(static_cast<f32>(std::stof(text)));
+        }
+    } catch (...) {}
+    return std::nullopt;
+}
+
+static std::string text_from_bits(setting_kind kind, u32 bits)
+{
+    switch (kind) {
+        case setting_kind::yes_no:
+        case setting_kind::yes_if_1: return bits ? "1" : "0";
+        case setting_kind::whole: return std::to_string(setting_from_bits<i32>(bits));
+        case setting_kind::size: return std::to_string(bits);
+        case setting_kind::real: break;
+    }
+    char text[32];
+    snprintf(text, sizeof(text), "%g", static_cast<f64>(setting_from_bits<f32>(bits)));
+    return text;
+}
+
+void AppSettings::decode_values()
+{
+    for (size_t i = 0; i < setting_count; ++i) {
+        const setting_row &row = setting_rows[i];
+        const auto &section = ini_section(std::string(row.section));
+        const std::string key(row.key);
+        const bool kept = section.has(key);
+        const std::optional<u32> bits = kept ? bits_from_text(row.kind, section.get(key)) : std::nullopt;
+        m_values.put(i, bits.value_or(row.initial), kept);
+    }
+}
+
+void AppSettings::set_bits(setting id, u32 bits)
+{
+    const setting_row &row = setting_rows[static_cast<size_t>(id)];
+    const std::string section(row.section), key(row.key), text = text_from_bits(row.kind, bits);
+    const bool was_transient = m_transient_shadow.erase({section, key}) != 0;
+    const auto &kept = ini_section(section);
+    if (!was_transient && kept.has(key) && kept.get(key) == text) return;
+    if (row.kind == setting_kind::whole) ++m_input_revision;
+    m_ini[section][key] = text;
+    save();
+}
+
 std::string AppSettings::section_for(jsm::systems sys)
 {
     const char* cli = sys_to_cli(sys);
@@ -537,6 +590,7 @@ void AppSettings::load()
 
     ensure_defaults();
     for (const auto &[id, value] : m_launch_values) put_launch_value(id, value);
+    decode_values();
 }
 
 // A machine section saved under a mode may name a choice the mode has handed to another of its family
@@ -762,6 +816,7 @@ void AppSettings::ensure_defaults()
 
 void AppSettings::save()
 {
+    decode_values();
     namespace fs = std::filesystem;
     const std::string path     = ini_path();
     const std::string tmp_path = path + ".tmp";
@@ -1311,6 +1366,7 @@ void AppSettings::set_mic_gain_db(std::string_view input, f32 db, bool save_now)
     snprintf(text, sizeof(text), "%.1f", static_cast<f64>(db));
     m_ini["audio_input.gain"][audio_input_key(input)] = text;
     if (save_now) save();
+    else decode_values();
 }
 
 std::string AppSettings::get_voice_device(std::string_view label, bool output) const
@@ -1629,6 +1685,7 @@ void AppSettings::set_saves_dir_transient(const char* dir)
 {
     shadow_transient("settings", "saves_dir");
     m_ini["settings"]["saves_dir"] = stored_path(dir ? dir : "");
+    decode_values();
 }
 
 void AppSettings::put_launch_value(const std::pair<std::string, std::string> &id, const std::optional<std::string> &value)
@@ -1636,6 +1693,7 @@ void AppSettings::put_launch_value(const std::pair<std::string, std::string> &id
     shadow_transient(id.first, id.second);
     if (value) m_ini[id.first][id.second] = *value;
     else if (m_ini.has(id.first)) m_ini[id.first].remove(id.second);
+    decode_values();
 }
 
 void AppSettings::set_launch_value(const std::string &section, const std::string &key, std::optional<std::string> value)
@@ -1661,6 +1719,7 @@ void AppSettings::drop_launch_values()
         m_transient_shadow.erase(shadow);
     }
     m_launch_values.clear();
+    decode_values();
 }
 
 void AppSettings::set_bios_dir_for_launch(const char *slug, const std::string &dir)
@@ -2886,6 +2945,7 @@ void AppSettings::set_core_option_transient(
     shadow_transient(std::string("core_opts.") + core_key, opt_key);
     m_ini[std::string("core_opts.") + core_key][opt_key]
             = std::to_string(static_cast<int>(value));
+    decode_values();
 }
 
 std::string AppSettings::get_core_option_str(const char* core_key, const char* opt_key, const char* default_val) const
@@ -2911,6 +2971,7 @@ void AppSettings::set_core_option_str(const char* core_key, const char* opt_key,
     if (m_transient_session) {
         shadow_transient(std::string("core_opts.") + core_key, opt_key);
         m_ini[std::string("core_opts.") + core_key][opt_key] = value ? value : "";
+        decode_values();
         return;
     }
     m_transient_shadow.erase({std::string("core_opts.") + core_key, opt_key});

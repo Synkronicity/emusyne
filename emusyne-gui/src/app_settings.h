@@ -1,6 +1,8 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <string>
 #include <string_view>
 #include <optional>
@@ -14,6 +16,7 @@
 #include "helpers/hardware_session.h"
 #include "mini/ini.h"
 #include "keybinding.h"
+#include "settings_table.h"
 
 struct RecentEntry {
     std::string cli_name;
@@ -40,8 +43,43 @@ inline constexpr lightgun_button lightgun_buttons[] = {
 inline constexpr const char *lightgun_border_names[] = {"Off", "Thin", "Medium", "Thick"};
 inline constexpr float lightgun_border_shares[] = {0.0f, 0.02f, 0.04f, 0.06f};
 
+// The values decoded from the ini's text (settings_table.h), and which of them it has. The thread that owns the
+// settings writes them; any thread reads them.
+struct setting_values {
+    std::array<std::atomic<u32>, setting_count> bits;
+    std::array<std::atomic<bool>, setting_count> kept;
+    setting_values()
+    {
+        for (size_t i = 0; i < setting_count; ++i) put(i, setting_rows[i].initial, false);
+    }
+    setting_values(const setting_values &other) { *this = other; }
+    setting_values &operator=(const setting_values &other)
+    {
+        for (size_t i = 0; i < setting_count; ++i)
+            put(i, other.bits[i].load(std::memory_order_relaxed), other.kept[i].load(std::memory_order_relaxed));
+        return *this;
+    }
+    void put(size_t i, u32 value, bool in_ini)
+    {
+        bits[i].store(value, std::memory_order_relaxed);
+        kept[i].store(in_ini, std::memory_order_relaxed);
+    }
+};
+
 class AppSettings {
 public:
+    // A setting's value (settings_table.h), on any thread.
+    template <setting id>
+    [[nodiscard]] setting_type<id> get() const
+    {
+        return setting_from_bits<setting_type<id>>(m_values.bits[static_cast<size_t>(id)].load(std::memory_order_relaxed));
+    }
+    // Whether the ini has it, or its row's value stands.
+    [[nodiscard]] bool is_set(setting id) const { return m_values.kept[static_cast<size_t>(id)].load(std::memory_order_relaxed); }
+    // Sets and saves it. The value the ini has already writes nothing; one over a transient value is the ini's from then on.
+    template <setting id>
+    void set(setting_type<id> value) { set_bits(id, setting_bits<setting_type<id>>(value)); }
+
     void load();
     void save();
     void ensure_defaults();
@@ -527,6 +565,11 @@ private:
     mINI::INIStructure m_ini;
     // A section in place (getters read it there; a reference stays good until the ini gains a section).
     const mINI::INIMap<std::string> &ini_section(const std::string &name) const;
+    // The values, decoded from m_ini after each change of it: as it loads, as it is saved (each persistent setter
+    // saves), and as a transient or a launch's value goes in or out.
+    setting_values m_values;
+    void decode_values();
+    void set_bits(setting id, u32 bits);
     // What a transient setter replaced, by section and key (nullopt: nothing was set): save() writes
     // these values, so a run's overrides (a benchmark's saves folder and options) never reach the ini
     // through some other setting's save. A persistent set of the same key ends its shadow.
