@@ -82,7 +82,7 @@ So to recap, the available timing modes are:
 
 * LLE - the most accurate mode, simulates everything as if on a 733 MHz CPU XBox. Works great on mid-to-high-end hardware.
 
-* hybrid/uncapped (the default) - the smoothest mode, allows CPU to run any speed you're capable of. Everything except for timing is still done through low-level emulation.
+* hybrid/uncapped (the default) - the smoothest mode, allows CPU to run any speed you're capable of. Everything is still done through low-level emulation (LLE), but the CPU is uncapped and things like interrupt timing are a little bit looser.
 
 * hybrid/paced - attempts to pace uncapped mode to about 733MHz. This needs more work and your mileage may vary. Honestly I've been focused on systems that can either run LLE fine, and systems that need uncapped. I haven't given this "middle-of-the-road" mode much elbow grease yet.
 
