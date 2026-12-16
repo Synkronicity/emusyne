@@ -471,8 +471,8 @@ static void note_abandoned(const char *reason) {
         const unsigned n = vcpus_created.load(std::memory_order_acquire);
         for (unsigned i = 0; i < n && i < max_vcpus; ++i) {
             if (!vcpu_records[i].live) continue;
-            hv_vcpu_t v = vcpu_records[i].vcpu;
-            hv_vcpus_exit(&v, 1);
+            signals[i].kicked.store(true, std::memory_order_release);
+            ask_exit(i, signals[i].rekick_queued, &kick_again);
             wake(i);
         }
     });
