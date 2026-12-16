@@ -443,11 +443,10 @@ struct imgui_emusyne_app {
     void open_perf_log_folder() const;
     // The Vulkan device as the performance log and a bug report name it; empty before there is one.
     [[nodiscard]] std::string gpu_description() const;
-    // File > Save Bug Report... (and the console's Save bug report): one report written at a time.
+    // File > Make a Bug Report... (and the console's Make a bug report): one at a time.
     bug_report bug_reports;
     bool show_bug_report{};
-    bool bug_report_with_capture{};
-    bug_report::capture bug_report_capture;  // the window's, found as it opens
+    bool bug_report_with_capture{true};
     void render_bug_report_window();
     struct pc_glide_renderer *pc_renderer{};
     // Second renderer instance backing the Render Inspector's debug view (triangle filter /
@@ -485,6 +484,8 @@ struct imgui_emusyne_app {
         double asked_at{};
         std::string message;
         u64 finished_count{};
+        // The last .nvxf the hotkeys or the inspector saved in this run, and the one a bug report took.
+        std::filesystem::path by_hand, for_report;
     } xbox_capture;
     void take_xbox_capture(bool window_open);
     void render_xbox_inspector();

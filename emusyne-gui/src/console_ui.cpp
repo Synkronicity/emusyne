@@ -2348,7 +2348,7 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
         rows.push_back({settings_row::on_boot, "When a game starts"});
         rows.push_back({settings_row::perf_log, "Performance log"});
         rows.push_back({settings_row::inspector_memory, "Render Inspector memory"});
-        rows.push_back({settings_row::save_report, "Save bug report"});
+        rows.push_back({settings_row::save_report, "Make a bug report"});
         add_options(true);
         rows.push_back({settings_row::heading, "Interface"});
         rows.push_back({settings_row::window_mode, "Window"});
@@ -3637,10 +3637,11 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
             help = "How each game runs, with this computer's CPU, GPU and system, written to " + app.perf_log_file() +
                    ". Send that file with a report.";
         } else if (row.kind == settings_row::save_report) {
-            const std::u8string folder = (std::filesystem::path(app.settings.ini_folder_path()) / "bug-reports").u8string();
+            const std::u8string folder = bug_report::folder(app).u8string();
             help = "One zip to add to a bug report, saved in " + std::string(folder.begin(), folder.end()) +
-                   ": this session's log and the one before, the performance log, the settings and the game's newest "
-                   "screenshot. Your home folder and user name are taken out of the text files in it.";
+                   ": this session's log and the one before, the performance log, the settings, the game's newest "
+                   "screenshot and, for an Xbox game, a Render Inspector capture of its picture. Your home folder and "
+                   "user name are taken out of the text files in it.";
         } else if (row.kind == settings_row::full_gui) {
             help = "The desktop version's menu bar and windows over this interface, which stays: its menu still opens "
                    "over a game, and turns them off again.";
@@ -5118,8 +5119,8 @@ int console_ui::question_panel(const nav_input &nav, const std::string &title, c
 }
 
 void console_ui::save_bug_report(imgui_emusyne_app &app) {
-    if (!app.bug_reports.start(app, false, false)) {
-        show_toast("A bug report is being saved");
+    if (!app.bug_reports.make(app, true, false)) {
+        show_toast("A bug report is being made");
         return;
     }
     report_shown = report_waiting = true;
@@ -5127,20 +5128,22 @@ void console_ui::save_bug_report(imgui_emusyne_app &app) {
 
 void console_ui::render_bug_report_panel(imgui_emusyne_app &app, const nav_input &nav) {
     int answer;
-    if (app.bug_reports.writing())
-        answer = question_panel(nav, "Saving a bug report…", "Its zip goes in the bug-reports folder beside the settings.",
+    if (app.bug_reports.capturing())
+        answer = question_panel(nav, "Making a bug report…", "Capturing the game's next frame for the Render Inspector.",
+                                "OK", nullptr);
+    else if (app.bug_reports.busy())
+        answer = question_panel(nav, "Making a bug report…", "Its zip goes in the bug-reports folder beside the settings.",
                                 "OK", nullptr);
     else if (app.bug_reports.failed())
         answer = question_panel(nav, "The bug report was not saved", app.bug_reports.result(), "OK", nullptr);
     else
-        answer = question_panel(nav, "Bug report saved",
-                                app.bug_reports.result() + "\n\nAdd this file to the bug report: drag it onto the issue's page.",
+        answer = question_panel(nav, "Bug report saved", app.bug_reports.result() + "\n\n" + app.bug_reports.advice(),
                                 "OK", nullptr);
     if (answer >= 0) report_shown = false;
 }
 
 void console_ui::follow_bug_report(imgui_emusyne_app &app) {
-    if (!report_waiting || app.bug_reports.writing()) return;
+    if (!report_waiting || app.bug_reports.busy()) return;
     report_waiting = false;
     if (report_shown) return;
     const std::string &result = app.bug_reports.result();
@@ -5478,7 +5481,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     items.push_back({audio, get_audio_ui_strings().page_title});
     items.push_back({controllers, "Controllers"});
     items.push_back({settings, "Settings"});
-    items.push_back({save_report, "Save bug report"});
+    items.push_back({save_report, "Make a bug report"});
     items.push_back({quit, "Quit game"});
     const int count = static_cast<int>(items.size());
     menu_focus = std::clamp(menu_focus, 0, count - 1);

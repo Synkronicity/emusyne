@@ -363,6 +363,12 @@ void show_stage_textures(xbox_inspector_state &s, vk_context *device) {
 }
 
 namespace {
+// The .nvxf of a frame save_frame saved, from its message; empty if it did not.
+std::filesystem::path saved_capture(const std::string &message) {
+    if (message.rfind("Saved ", 0) != 0) return {};
+    return message.substr(6, message.rfind(".txt") - 6) + ".nvxf";
+}
+
 // The draws (drawn, on the viewed target) whose faces cover sample (x, y), topmost first; again only for
 // another pixel than last time.
 void pick_draws(xbox_inspector_state &s, u32 x, u32 y) {
@@ -429,6 +435,7 @@ void imgui_emusyne_app::take_xbox_capture(bool window_open) {
     else if (last.rfind("Saved ", 0) != 0) c.message = last;
     else c.message = "Captured " + std::to_string(saved) + (saved == 1 ? " frame, " : " frames, through ") +
                      std::filesystem::path(last.substr(6, last.find(".txt") - 6)).filename().string();
+    (bug_reports.capturing() ? c.for_report : c.by_hand) = saved_capture(last);
     ++c.finished_count;
     c.wanted = 0;
     xbox_host_renderer->inspecting.store(window_open, std::memory_order_relaxed);
@@ -625,7 +632,10 @@ void imgui_emusyne_app::render_xbox_inspector() {
             if (ImGui::Button("Save frame")) {
                 size_t index = 0;
                 while (index < s.frames.size() && s.frames[index] != s.shown) ++index;
-                if (index < s.frames.size()) s.dump_message = save_frame(*fsys, settings.ini_folder_path(), s.frames, index);
+                if (index < s.frames.size()) {
+                    s.dump_message = save_frame(*fsys, settings.ini_folder_path(), s.frames, index);
+                    xbox_capture.by_hand = saved_capture(s.dump_message);
+                }
                 std::fprintf(stderr, "[xbox-inspector] %s\n", s.dump_message.c_str());
             }
             if (!s.dump_message.empty()) {

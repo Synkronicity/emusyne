@@ -11,6 +11,7 @@
 #include "application.h"
 #include "console_log.h"
 #include "helpers/build_info.h"
+#include "helpers/debug.h"
 #include "helpers/host_info.h"
 #include "helpers/user.h"
 #include "miniz.h"
@@ -38,9 +39,8 @@ struct report_plan {
     fs::path perf_logs[2];
     fs::path ini;
     fs::path screenshot;
-    bug_report::capture capture;
-    bool capture_asked{};
-    bool xbox{};
+    std::vector<std::pair<fs::path, std::string>> captures; // .nvxf files, and what each is
+    std::string no_capture;                                 // why an Xbox game's report has none
     std::vector<std::string> summary;
     user_spellings user;
 };
@@ -297,7 +297,7 @@ std::vector<std::string> summary_lines(imgui_emusyne_app &app, full_system *f) {
     return lines;
 }
 
-bool write_report(const report_plan &p, std::string &outcome) {
+bool write_report(const report_plan &p, std::string &outcome, u64 &bytes) {
     std::fprintf(stderr, "[bug-report] saving %s\n", utf8(p.zip).c_str());
     std::error_code error;
     fs::create_directories(p.zip.parent_path(), error);
@@ -348,14 +348,13 @@ bool write_report(const report_plan &p, std::string &outcome) {
                    "the game's newest screenshot (" + scrub(utf8(p.screenshot.filename()), p.user) + ")");
     else
         left_out.push_back("screenshot.png: no screenshot of this game");
-    if (p.capture_asked && !p.capture.nvxf.empty()) {
-        const std::string name = scrub(utf8(p.capture.nvxf.filename()), p.user);
-        add_binary("inspector-capture.nvxf", p.capture.nvxf, MZ_BEST_SPEED, "the newest Render Inspector capture (" + name + ")");
-        add_text("inspector-capture.txt", p.capture.text, "that capture's frame as text");
-    } else if (p.xbox) {
-        left_out.push_back(p.capture_asked ? "inspector-capture.nvxf: no capture of this game"
-                                           : "inspector-capture.nvxf: not asked for");
+    for (size_t n = 0; n < p.captures.size(); ++n) {
+        const auto &[nvxf, what] = p.captures[n];
+        const std::string entry = n ? "inspector-capture-" + std::to_string(n + 1) : "inspector-capture";
+        add_binary((entry + ".nvxf").c_str(), nvxf, MZ_BEST_SPEED, what + " (" + scrub(utf8(nvxf.filename()), p.user) + ")");
+        add_text((entry + ".txt").c_str(), fs::path(nvxf).replace_extension(".txt"), "that capture's frame as text");
     }
+    if (!p.no_capture.empty()) left_out.push_back("inspector-capture.nvxf: " + p.no_capture);
 
     std::string summary;
     for (const std::string &line : p.summary) summary += line + "\n";
@@ -374,6 +373,8 @@ bool write_report(const report_plan &p, std::string &outcome) {
         return false;
     }
     outcome = utf8(p.zip);
+    bytes = fs::file_size(p.zip, error);
+    if (error) bytes = 0;
     std::fprintf(stderr, "[bug-report] saved %s (%zu files)\n", outcome.c_str(), listed.size() + 1);
     return true;
 }
@@ -384,29 +385,46 @@ bug_report::~bug_report()
     if (worker.joinable()) worker.join();
 }
 
-bug_report::capture bug_report::newest_capture(imgui_emusyne_app &app)
+fs::path bug_report::folder(imgui_emusyne_app &app) { return fs::path(app.settings.ini_folder_path()) / "bug-reports"; }
+
+void bug_report::open_folder(imgui_emusyne_app &app) { SDL_OpenURL(("file://" + utf8(folder(app))).c_str()); }
+
+std::string bug_report::advice() const
 {
-    capture found;
-    full_system *const f = app.fsys;
-    if (!f || !f->sys || f->sys->kind != jsm::systems::XBOX) return found;
-    const fs::path nvxf = newest_file(f->game_folder(fs::path(app.settings.ini_folder_path()) / "inspector"), ".nvxf");
-    if (nvxf.empty()) return found;
-    std::error_code error;
-    found.nvxf = nvxf;
-    found.bytes = fs::file_size(nvxf, error);
-    if (error) found.bytes = 0;
-    const fs::path text = fs::path(nvxf).replace_extension(".txt");
-    if (fs::exists(text, error)) {
-        found.text = text;
-        const u64 bytes = fs::file_size(text, error);
-        if (!error) found.bytes += bytes;
-    }
-    return found;
+    if (last_failed || last.empty()) return {};
+    // What GitHub takes as an attachment.
+    if (last_bytes > 25'000'000)
+        return "It is " + size_text(last_bytes) + ", more than GitHub takes (25 MB): put it on a file sharing site, and "
+               "the link in the bug report.";
+    return "Add this file (" + size_text(last_bytes) + ") to the bug report: drag it onto the issue's page.";
 }
 
-bool bug_report::start(imgui_emusyne_app &app, bool with_capture, bool open_folder)
+bool bug_report::make(imgui_emusyne_app &app, bool with_capture, bool open_folder)
 {
-    if (writing()) return false;
+    if (busy()) return false;
+    open_when_done = open_folder;
+    full_system *const f = app.fsys;
+    const bool draws = f && f->sys && f->sys->kind == jsm::systems::XBOX && app.xbox_host_renderer && !::dbg.do_break &&
+                       f->machine && f->machine->devices && f->machine->devices->power_state() == SPS_on;
+    app.xbox_capture.for_report.clear();
+    app.xbox_capture.message.clear();
+    if (!with_capture || !draws) {
+        write(app, with_capture);
+        return true;
+    }
+    capture_of = f;
+    from_menu = app.console.in_menu();
+    pause_after = f->run_state != FSS_play;
+    if (!app.xbox_capture.wanted) { // else a hotkey's is under way, and serves
+        app.xbox_capture.wanted = 1;
+        app.xbox_capture.asked_at = ImGui::GetTime();
+    }
+    if (pause_after) app.do_play();
+    return true;
+}
+
+void bug_report::write(imgui_emusyne_app &app, bool with_capture)
+{
     report_plan plan;
     full_system *const f = app.fsys && app.fsys->sys ? app.fsys : nullptr;
     plan.user = user_now();
@@ -418,7 +436,7 @@ bool bug_report::start(imgui_emusyne_app &app, bool with_capture, bool open_fold
     }
     if (name.empty()) name = "emusyne";
     name += "-" + local_time("%Y%m%d-%H%M%S");
-    const fs::path folder_path = fs::path(app.settings.ini_folder_path()) / "bug-reports";
+    const fs::path folder_path = folder(app);
     plan.zip = folder_path / (name + ".zip");
     std::error_code error;
     for (i32 n = 2; fs::exists(plan.zip, error) && n < 100; ++n)
@@ -429,26 +447,43 @@ bool bug_report::start(imgui_emusyne_app &app, bool with_capture, bool open_fold
     plan.perf_logs[1] = perf_folder / "perf_log.old.txt";
     plan.ini = app.settings.ini_path();
     if (f) plan.screenshot = newest_file(f->screenshot_folder(), ".png");
-    plan.xbox = f && f->sys->kind == jsm::systems::XBOX;
-    plan.capture_asked = with_capture && plan.xbox;
-    if (plan.capture_asked) plan.capture = newest_capture(app);
+    if (f && f->sys->kind == jsm::systems::XBOX) {
+        const auto &c = app.xbox_capture;
+        const fs::path captures = f->game_folder(fs::path(app.settings.ini_folder_path()) / "inspector");
+        if (!with_capture) plan.no_capture = "not asked for";
+        else if (c.for_report.empty()) plan.no_capture = c.message.empty() ? "the game was not drawing" : c.message;
+        else plan.captures.push_back({c.for_report, "the game's frame as the report was made, for the Render Inspector"});
+        // The last one saved by hand in this run, of this game.
+        if (with_capture && !c.by_hand.empty() && c.by_hand.parent_path() == captures && fs::exists(c.by_hand, error))
+            plan.captures.push_back({c.by_hand, "the last Render Inspector capture made by hand"});
+    }
     plan.summary = summary_lines(app, f);
 
-    folder = utf8(folder_path);
-    open_when_done = open_folder;
     done.store(false);
     worker = std::thread([this, p = std::move(plan)] {
-        outcome_failed = !write_report(p, outcome);
+        outcome_bytes = 0;
+        outcome_failed = !write_report(p, outcome, outcome_bytes);
         done.store(true, std::memory_order_release);
     });
-    return true;
 }
 
-void bug_report::poll()
+void bug_report::poll(imgui_emusyne_app &app)
 {
+    if (capturing()) {
+        auto &c = app.xbox_capture;
+        const bool here = app.fsys == capture_of;
+        // take_xbox_capture gives up after ten seconds; this is for a game whose renderer went first.
+        if (here && c.wanted && ImGui::GetTime() - c.asked_at < 12.0) return;
+        c.wanted = 0;
+        // Still paused for its menu, if the menu is still open.
+        if (here && pause_after && app.fsys->run_state == FSS_play && (!from_menu || app.console.in_menu())) app.do_pause();
+        capture_of = nullptr;
+        write(app, true);
+    }
     if (!worker.joinable() || !done.load(std::memory_order_acquire)) return;
     worker.join();
     last = outcome;
+    last_bytes = outcome_bytes;
     last_failed = outcome_failed;
-    if (open_when_done && !last_failed) SDL_OpenURL(("file://" + folder).c_str());
+    if (open_when_done && !last_failed) open_folder(app);
 }
