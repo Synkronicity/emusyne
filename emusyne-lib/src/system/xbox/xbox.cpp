@@ -394,6 +394,8 @@ void core::reset() {
     gpu_scanout_at = 0;
     catcher_buffer = 0;
     catcher_late_handler_field = 0;
+    catcher_handler_bits = 0;
+    catcher_handler_seen = 0;
     catcher_announced = false;
     catcher_disarm();
     catcher_taken_flips = ~0ull;
