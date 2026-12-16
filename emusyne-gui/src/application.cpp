@@ -3134,6 +3134,12 @@ void imgui_emusyne_app::record_host_display_copy(void *command_buffer)
 {
     auto &copy = host_display_copy;
     if (!host_display_source || !copy.image) return;
+#if EMUSYNE_HAS_CORE(xbox)
+    if (host_display_owner == jsm::systems::XBOX && xbox_host_renderer) {
+        const int slot = host_display_held[(host_display_frames + host_display_held.size() - 1) % host_display_held.size()];
+        if (slot >= 0) xbox_host_renderer->mark_shown(u32(slot), host_display_source_sequence);
+    }
+#endif
     const auto command = static_cast<VkCommandBuffer>(command_buffer);
     VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
