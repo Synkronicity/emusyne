@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdio>
 #include <set>
+#include <tuple>
 #include <vector>
 
 #include <bit>
@@ -329,6 +330,148 @@ int main() {
         check(run(constant(3, 10, 4), constant(3, 0, 1), true, got) && same(got, 3, 10, 4, 1, 1), "the inner loop's predicated break: one iteration each");
         check(run(constant(3, 10, 4), constant(0, 0, 1), false, got) && got == std::array<float, VERTICES>{}, "an inner loop of no iterations");
         check(run(constant(0, 10, 4), constant(3, 0, 1), false, got) && got == std::array<float, VERTICES>{}, "an outer loop of no iterations, its inner loop passed over");
+    }
+
+    // A draw's vertices together (xenos_export.cpp's lanes) export what they do one at a time: 2,000 random programs of
+    // vector and scalar operations, predicates, saved predicates, constants addressed by a0 and aL, loops with
+    // predicated breaks one in the other, over 37 vertices (two whole groups and a part of one).
+    {
+        U::program copy;
+        check(U::parse(COPY_VS, false, copy, why, sizeof why), "the copy shader parses");
+        U::step address;
+        for (const auto &st : copy.steps)
+            if (st.what == U::step::kind::alu && st.op.exporting && st.op.vector_dest == 32) {
+                address = st;
+                break;
+            }
+        u64 state = 0x9e3779b97f4a7c15ull;
+        const auto random = [&](u32 below) {
+            state ^= state << 13, state ^= state >> 7, state ^= state << 17;
+            return static_cast<u32>((state >> 20) % below);
+        };
+        constexpr u32 DST = 0x8000, VERTICES = 37;
+        std::vector<u32> file(0x5000);
+        u32 differ = 0, refused = 0, distinct = 0;
+        for (u32 round = 0; round < 2000; ++round) {
+            for (u32 c = 6; c < 256; ++c)
+                for (u32 k = 0; k < 4; ++k) {
+                    static constexpr float SOME[8] = {0.0f, 1.0f, -1.0f, 0.5f, 3.0f, -2.25f, 1e-3f, 100.0f};
+                    file[0x4000 + 4 * c + k] = std::bit_cast<u32>(SOME[random(8)]);
+                }
+            file[0x4000 + 4 * 255 + 0] = 0, file[0x4000 + 4 * 255 + 1] = std::bit_cast<u32>(1.0f);
+            file[0x4000 + 4 * 5 + 0] = 0x40000000u | (DST / 4);
+            file[0x4000 + 4 * 5 + 1] = 0x4b000000u;
+            file[0x4000 + 4 * 5 + 2] = 0x4b072602u; // 32:32:32:32 float, 8 in 32
+            file[0x4000 + 4 * 5 + 3] = 0x4b000000u | VERTICES;
+            for (u32 k = 0; k < 2; ++k) file[U::LOOP_BASE + k] = random(5) | (6 + random(60)) << 8 | (random(7) - 3 & 255u) << 16;
+            U::program e;
+            e.memory_export = true;
+            u16 saved = 0, want = 0;
+            u32 open = 0;
+            std::array<std::pair<u16, u16>, 2> under{};
+            const auto source = [&] {
+                U::alu::source s;
+                s.temporary = random(3) != 0;
+                s.index = s.temporary ? random(8) : 6 + random(60);
+                s.relative = !s.temporary && random(2);
+                s.loop_relative = s.relative && random(2);
+                s.negate = random(4) == 0, s.absolute = random(6) == 0;
+                for (auto &k : s.swizzle) k = static_cast<u8>(random(4));
+                s.component = static_cast<u8>(random(4));
+                return s;
+            };
+            const auto alu = [&](bool exporting) {
+                U::step st;
+                st.what = U::step::kind::alu;
+                st.predicated = !exporting && random(4) == 0, st.condition = random(2);
+                st.saved = exporting ? 0 : saved, st.saved_want = exporting ? 0 : want;
+                do st.op.vector_op = random(24); while (!U::vector_sources(st.op.vector_op));
+                if (random(12) == 0) st.op.vector_op = U::V_MAXA;
+                st.op.scalar_op = random(3) ? U::S_RETAIN_PREV : random(35);
+                st.op.scalar_operands = st.op.scalar_op == U::S_RETAIN_PREV ? 0 : 2;
+                st.op.vector_dest = exporting ? 33 : 1 + random(7), st.op.scalar_dest = exporting ? 33 : 1 + random(7);
+                st.op.vector_mask = exporting ? 0xf : random(16), st.op.scalar_mask = exporting ? 0 : random(16);
+                st.op.exporting = exporting, st.op.vector_clamp = random(8) == 0, st.op.scalar_clamp = random(8) == 0;
+                for (auto &s : st.op.src) s = source();
+                st.op.scalar_a = source(), st.op.scalar_b = source();
+                e.steps.push_back(st);
+            };
+            // r1-r7 from the vertex's index, each vertex its own values.
+            for (u32 k = 1; k < 8; ++k) {
+                U::step st;
+                st.what = U::step::kind::alu;
+                st.op.vector_op = U::V_MAD, st.op.scalar_op = U::S_RETAIN_PREV, st.op.vector_dest = k, st.op.vector_mask = 0xf;
+                st.op.src[0].temporary = true; // r0.xxxx
+                for (u32 s = 1; s < 3; ++s) st.op.src[s].index = 6 + random(60), st.op.src[s].swizzle = {0, 1, 2, 3};
+                e.steps.push_back(st);
+            }
+            for (u32 n = 0; n < 40; ++n) {
+                const u32 pick = random(12);
+                if (pick == 0 && open < 2) {
+                    U::step st;
+                    st.what = U::step::kind::loop_start, st.loop = static_cast<u8>(open), st.repeat = open && random(2);
+                    st.saved = saved, st.saved_want = want;
+                    under[open++] = {saved, want};
+                    e.steps.push_back(st);
+                } else if (pick == 1 && open) {
+                    U::step st;
+                    st.what = U::step::kind::loop_end, st.loop = static_cast<u8>(--open), st.loop_break = random(2), st.condition = random(2);
+                    std::tie(saved, want) = under[open];
+                    st.saved = saved, st.saved_want = want;
+                    e.steps.push_back(st);
+                } else if (pick == 2 && n < 16) {
+                    // A slot of its own, then the steps after it under it or no longer.
+                    U::step st;
+                    st.what = U::step::kind::save_predicate, st.save = static_cast<u8>(n), st.saved = saved, st.saved_want = want;
+                    st.neutral = static_cast<u8>(random(2));
+                    e.steps.push_back(st);
+                    saved = static_cast<u16>(saved | 1u << n), want = static_cast<u16>(want | random(2) << n);
+                } else if (pick == 3 && !open) {
+                    saved = want = 0;
+                } else {
+                    alu(false);
+                }
+            }
+            while (open) {
+                U::step st;
+                st.what = U::step::kind::loop_end, st.loop = static_cast<u8>(--open);
+                std::tie(st.saved, st.saved_want) = under[open];
+                e.steps.push_back(st);
+            }
+            e.steps.push_back(address);
+            alu(true);
+            U::step end;
+            end.what = U::step::kind::export_end;
+            e.steps.push_back(end);
+            std::array<std::vector<u8>, 2> ram{std::vector<u8>(0x10000), std::vector<u8>(0x10000)};
+            std::array<std::vector<std::pair<u32, u32>>, 2> written;
+            bool ran = true;
+            for (u32 k = 0; k < 2; ++k) {
+                XBOX360::XENOS::export_run r;
+                r.vs = &e, r.file = file.data(), r.ram = ram[k].data(), r.ram_size = ram[k].size();
+                r.initiator = (VERTICES << 16) | (2u << 6) | 1u;
+                r.one_at_a_time = k == 1;
+                u64 vertices = 0;
+                ran &= XBOX360::XENOS::run_memory_exports(r, written[k], vertices, why, sizeof why) && vertices == VERTICES;
+            }
+            refused += !ran;
+            bool same = written[0] == written[1];
+            std::set<u32> values;
+            for (u32 at = DST; at < DST + 16 * VERTICES; at += 4) {
+                std::array<float, 2> f{};
+                for (u32 k = 0; k < 2; ++k) {
+                    u32 w;
+                    std::memcpy(&w, ram[k].data() + at, 4);
+                    f[k] = std::bit_cast<float>(std::byteswap(w));
+                }
+                values.insert(std::bit_cast<u32>(f[0]));
+                same &= std::bit_cast<u32>(f[0]) == std::bit_cast<u32>(f[1]) || (f[0] != f[0] && f[1] != f[1]);
+            }
+            distinct += values.size() > 4;
+            differ += !same;
+        }
+        if (differ || refused || distinct <= 400) std::printf("  (%u programs differ, %u refused: %s; %u gave their vertices different values)\n", differ, refused, why, distinct);
+        check(!differ && !refused && distinct > 400, "2,000 random programs: the same exports together and one at a time");
     }
 
     // The tiled layout: a 32x32 macro tile of 4-byte texels covers 1024 texels once each, and a

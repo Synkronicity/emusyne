@@ -3,11 +3,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <unordered_set>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include "helpers/report_unmodelled.h"
 #include "helpers/test_env.h"
@@ -231,6 +236,14 @@ struct machine {
     std::array<u32, EXPORT_ELEMENTS> em_mask{};
     // The last page an export's write found holding nothing kept on the GPU (export_run::touch).
     u32 clean_page{~0u};
+    // An export open (eA and eM0-eM4 as written): kept in `collect`, where set, not made (a check's).
+    struct made {
+        vec ea;
+        std::array<vec, EXPORT_ELEMENTS> em;
+        std::array<u32, EXPORT_ELEMENTS> mask;
+        bool ea_written;
+    };
+    std::vector<made> *collect{};
     // The position export and the first interpolator (a probe's).
     vec position{}, interp0{};
 
@@ -262,11 +275,10 @@ struct machine {
         return swap(w, endian);
     }
 
-    bool vertex_fetch(const U::vertex_fetch &f, vec &out) {
+    bool vertex_fetch(const U::vertex_fetch &f, float index, vec &out) const {
         const u32 d0 = r.file[0x4800 + 2 * f.slot], d1 = r.file[0x4800 + 2 * f.slot + 1];
         if ((d0 & 3) != 3) return fail(why, why_size, "a memory export shader's vertex fetch constant not of the vertex type", d0);
         const u32 words = (d1 >> 2) & 0xffffff, endian = d1 & 3;
-        const float index = reg[f.src_reg][f.src_component];
         const float fi = f.index_rounded ? std::floor(index + 0.5f) : std::floor(index);
         const u32 at = static_cast<u32>(static_cast<i32>(fi)) * f.stride + f.offset;
         const u32 flags = (f.is_signed ? 2u : 0u) | (f.integer ? 4u : 0u);
@@ -372,13 +384,12 @@ struct machine {
             default: v = std::clamp(v, 0, n - 1); return true;
         }
     }
-    bool texture_fetch(const U::texture_fetch &f, vec &out) {
+    bool texture_fetch(const U::texture_fetch &f, const vec &src, vec &out) const {
         if (f.query != 0) return fail(why, why_size, "a memory export shader's texture fetch query (LOD, weights, gradients)", f.query);
         if (f.dimension != 1) return fail(why, why_size, "a memory export shader's texture fetch of other than a 2D texture", f.dimension);
         texture_layout t;
         if (!texture_of(f.slot, t)) return false;
         const u32 *c = r.file + 0x4800 + 6 * f.slot;
-        const vec &src = reg[f.src_reg];
         float u = src[f.src_swizzle[0] & 3], v = src[f.src_swizzle[1] & 3];
         if (!f.denormalized) u *= static_cast<float>(t.width), v *= static_cast<float>(t.height);
         u += 0.5f * f.offset[0];
@@ -550,6 +561,12 @@ struct machine {
     bool export_end() {
         bool any = false;
         for (u32 e = 0; e < EXPORT_ELEMENTS; ++e) any |= em_mask[e] != 0;
+        if (collect) {
+            if (any) collect->push_back({ea, em, em_mask, ea_written});
+            em_mask.fill(0);
+            ea_written = false;
+            return true;
+        }
         if (any && !ea_written) {
             report_unmodelled("Xenos memory export", "eM written with no eA since the last export: dropped");
         } else if (any) {
@@ -670,8 +687,13 @@ struct machine {
                 continue;
             }
             bool skipped = false;
-            for (u32 k = 0; k < 16; ++k)
-                if (((st.saved >> k) & 1) && saved[k] != (((st.saved_want >> k) & 1) ? 1.0f : 0.0f)) skipped = true;
+            for (u32 left = st.saved & 0xffffu; left; left &= left - 1) {
+                const u32 k = static_cast<u32>(std::countr_zero(left));
+                if (saved[k] != (((st.saved_want >> k) & 1) ? 1.0f : 0.0f)) {
+                    skipped = true;
+                    break;
+                }
+            }
             if (skipped) {
                 if (st.what == U::step::kind::loop_start) past_loop();
                 continue;
@@ -680,7 +702,7 @@ struct machine {
             switch (st.what) {
                 case U::step::kind::vertex_fetch: {
                     vec fetched;
-                    if (!vertex_fetch(st.vfetch, fetched)) return false;
+                    if (!vertex_fetch(st.vfetch, reg[st.vfetch.src_reg][st.vfetch.src_component], fetched)) return false;
                     vec &d = reg[st.vfetch.dst_reg];
                     const vec old = d;
                     for (u32 i = 0; i < 4; ++i) {
@@ -690,7 +712,7 @@ struct machine {
                 } break;
                 case U::step::kind::texture_fetch: {
                     vec fetched;
-                    if (!texture_fetch(st.tfetch, fetched)) return false;
+                    if (!texture_fetch(st.tfetch, reg[st.tfetch.src_reg], fetched)) return false;
                     vec &d = reg[st.tfetch.dst_reg];
                     const vec old = d;
                     for (u32 i = 0; i < 4; ++i) {
@@ -733,6 +755,324 @@ struct machine {
         return true;
     }
 };
+
+// A draw's vertices run together, up to LANES at a time: each step decoded once, its operation done for every vertex it
+// runs for (`live`, less those its predicates leave out), one bit a vertex. As the Xenos runs them, whose vertices of one
+// batch cannot see each other's exports either: the exports are made at the end, vertex by vertex. The operations are the
+// machine's own above, so the results are the same bits. Halo 3 updates its particles by ~40 draws of 16 a picture through
+// a program of ~1,000 steps with a loop: one vertex at a time took 39 us each, two thirds of its picture.
+constexpr u32 LANES = 16;
+using lane_vec = std::array<vec, LANES>;
+using lane_float = std::array<float, LANES>;
+
+using vector_lanes = bool (*)(const lane_vec &, const lane_vec &, const lane_vec &, lane_vec &, u32);
+template<u32 OP> bool vector_lanes_of(const lane_vec &a, const lane_vec &b, const lane_vec &c, lane_vec &out, u32 count) {
+    bool ok = true;
+    for (u32 l = 0; l < count; ++l) ok &= vector_op(OP, a[l], b[l], c[l], out[l]);
+    return ok;
+}
+using scalar_lanes = bool (*)(const lane_float &, const lane_float &, const lane_float &, lane_float &, u32);
+template<u32 OP> bool scalar_lanes_of(const lane_float &a, const lane_float &b, const lane_float &ps, lane_float &out, u32 count) {
+    bool ok = true;
+    for (u32 l = 0; l < count; ++l) ok &= scalar_op(OP, a[l], b[l], ps[l], out[l]);
+    return ok;
+}
+template<size_t... OP> constexpr std::array<vector_lanes, sizeof...(OP)> vector_table(std::index_sequence<OP...>) { return {&vector_lanes_of<OP>...}; }
+template<size_t... OP> constexpr std::array<scalar_lanes, sizeof...(OP)> scalar_table(std::index_sequence<OP...>) { return {&scalar_lanes_of<OP>...}; }
+constexpr auto VECTOR_LANES = vector_table(std::make_index_sequence<U::V_COUNT>{});
+constexpr auto SCALAR_LANES = scalar_table(std::make_index_sequence<U::S_COUNT>{});
+
+struct lane_machine {
+    // Kept from draw to draw (its registers are 16 KB).
+    struct storage {
+        std::array<lane_vec, 64> reg;
+        lane_float ps, a0;
+        u32 p0; // a bit a vertex, as `saved`
+        std::array<u32, 16> saved;
+        lane_vec ea;
+        std::array<lane_vec, EXPORT_ELEMENTS> em;
+        u32 ea_written;
+        std::array<std::array<u32, EXPORT_ELEMENTS>, LANES> em_mask;
+        std::array<std::vector<machine::made>, LANES> made;
+    };
+    machine &m; // its fetches, constants and exports
+    storage &s;
+    u32 count{};
+    std::array<lane_vec, 64> &reg = s.reg;
+    lane_float &ps = s.ps, &a0 = s.a0;
+    u32 &p0 = s.p0;
+    std::array<u32, 16> &saved = s.saved;
+    lane_vec &ea = s.ea;
+    std::array<lane_vec, EXPORT_ELEMENTS> &em = s.em;
+    u32 &ea_written = s.ea_written;
+    std::array<std::array<u32, EXPORT_ELEMENTS>, LANES> &em_mask = s.em_mask;
+    std::array<std::vector<machine::made>, LANES> &made = s.made;
+
+    // Whether the program's loops are such that every vertex in one leaves it by its loop_end: a loop's start and end
+    // under the same conditions, which its body does not change. (Every program seen; another runs a vertex at a time.)
+    static bool runs_together(const U::program &p) {
+        std::vector<size_t> open;
+        for (size_t n = 0; n < p.steps.size(); ++n) {
+            const auto &st = p.steps[n];
+            if (st.what == U::step::kind::save_predicate)
+                for (const size_t s : open)
+                    if ((p.steps[s].saved >> (st.save & 15)) & 1) return false;
+            if (st.what == U::step::kind::loop_start) {
+                if (st.predicated || open.size() == 4) return false;
+                open.push_back(n);
+            } else if (st.what == U::step::kind::loop_end) {
+                if (st.predicated || open.empty()) return false;
+                const auto &start = p.steps[open.back()];
+                if (start.guard != st.guard || start.saved != st.saved || start.saved_want != st.saved_want) return false;
+                open.pop_back();
+            }
+        }
+        return open.empty();
+    }
+
+    // An operand for every vertex, its modifiers and swizzle applied.
+    void source(const U::alu::source &s, lane_vec &out) const {
+        if (!s.temporary && !(s.relative && !s.loop_relative)) {
+            const vec v = m.source(s); // the same for all (aL is the machine's)
+            for (u32 l = 0; l < count; ++l) out[l] = v;
+            return;
+        }
+        const auto from = [&](u32 l) {
+            return s.temporary ? reg[s.index][l] : m.constant(static_cast<u32>(static_cast<i32>(s.index) + static_cast<i32>(a0[l])) & 255u);
+        };
+#if defined(__ARM_NEON)
+        alignas(16) u8 order[16];
+        for (u32 i = 0; i < 4; ++i)
+            for (u32 k = 0; k < 4; ++k) order[4 * i + k] = static_cast<u8>(4 * (s.swizzle[i] & 3) + k);
+        const uint8x16_t table = vld1q_u8(order);
+        const uint32x4_t keep = vdupq_n_u32(s.absolute ? 0x7fffffffu : ~0u), flip = vdupq_n_u32(s.negate ? 0x80000000u : 0u);
+        for (u32 l = 0; l < count; ++l) {
+            const vec v = from(l);
+            const uint32x4_t w = vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_f32(vld1q_f32(v.data())), table));
+            vst1q_f32(out[l].data(), vreinterpretq_f32_u32(veorq_u32(vandq_u32(w, keep), flip)));
+        }
+#else
+        for (u32 l = 0; l < count; ++l) {
+            const vec v = from(l);
+            for (u32 i = 0; i < 4; ++i) {
+                float f = v[s.swizzle[i] & 3];
+                if (s.absolute) f = std::fabs(f);
+                out[l][i] = s.negate ? -f : f;
+            }
+        }
+#endif
+    }
+    void operand(const U::alu::source &s, lane_float &out) const {
+        if (!s.temporary && !(s.relative && !s.loop_relative)) {
+            out.fill(m.source(s)[s.component]);
+            return;
+        }
+        const u32 c = s.swizzle[s.component & 3] & 3;
+        for (u32 l = 0; l < count; ++l) {
+            float f = s.temporary ? reg[s.index][l][c] : m.constant(static_cast<u32>(static_cast<i32>(s.index) + static_cast<i32>(a0[l])) & 255u)[c];
+            if (s.absolute) f = std::fabs(f);
+            out[l] = s.negate ? -f : f;
+        }
+    }
+
+    static void masked(lane_vec &to, const lane_vec &value, u32 mask, u32 active) {
+        if (!mask) return;
+        for (u32 left = active; left; left &= left - 1) {
+            const u32 l = static_cast<u32>(std::countr_zero(left));
+            if (mask == 0xf) to[l] = value[l];
+            else
+                for (u32 i = 0; i < 4; ++i) to[l][i] = mask & (1u << i) ? value[l][i] : to[l][i];
+        }
+    }
+
+    bool alu(const U::alu &a, u32 active) {
+        const u32 vector_mask = a.exporting ? a.vector_mask & ~a.scalar_mask : a.vector_mask;
+        const u32 scalar_mask = a.exporting ? a.scalar_mask & ~a.vector_mask : a.scalar_mask;
+        const u32 one_mask = a.exporting ? a.vector_mask & a.scalar_mask : 0u;
+        const u32 zero_mask = a.exporting && a.export_zero ? 0xfu & ~(a.vector_mask | a.scalar_mask) : 0u;
+        const auto each = [&](auto f) {
+            for (u32 left = active; left; left &= left - 1) f(static_cast<u32>(std::countr_zero(left)));
+        };
+        const auto bit = [](float is_one, u32 l) { return is_one == 1.0f ? 1u << l : 0u; };
+        lane_vec v;
+        u32 p_next = p0;
+        lane_float a0_next = a0;
+        if (vector_mask || U::vector_sets_predicate(a.vector_op) || a.vector_op == U::V_MAXA) {
+            const u32 n = U::vector_sources(a.vector_op);
+            lane_vec s1{}, s2{}, s3{};
+            if (n >= 1) source(a.src[0], s1);
+            if (n >= 2) source(a.src[1], s2);
+            if (n >= 3) source(a.src[2], s3);
+            if (a.vector_op >= U::V_COUNT || !VECTOR_LANES[a.vector_op](s1, s2, s3, v, count))
+                return fail(m.why, m.why_size, "a memory export shader's vector operation", a.vector_op);
+            if (a.vector_clamp)
+                for (u32 l = 0; l < count; ++l)
+                    for (float &f : v[l]) f = saturate(f);
+            if (U::vector_sets_predicate(a.vector_op))
+                each([&](u32 l) { p_next = (p_next & ~(1u << l)) | bit(vector_predicate(a.vector_op, s1[l], s2[l]), l); });
+            if (a.vector_op == U::V_MAXA) each([&](u32 l) { a0_next[l] = std::clamp(std::floor(s1[l][3] + 0.5f), -256.0f, 255.0f); });
+        }
+        if (a.scalar_op != U::S_RETAIN_PREV) {
+            lane_float sa{}, sb{}, scalar;
+            if (a.scalar_operands >= 1) operand(a.scalar_a, sa);
+            if (a.scalar_operands >= 2) operand(a.scalar_b, sb);
+            if (a.scalar_op >= U::S_COUNT || !SCALAR_LANES[a.scalar_op](sa, sb, ps, scalar, count))
+                return fail(m.why, m.why_size, "a memory export shader's scalar operation", a.scalar_op);
+            if (U::scalar_sets_predicate(a.scalar_op))
+                each([&](u32 l) { p_next = (p_next & ~(1u << l)) | bit(scalar_predicate(a.scalar_op, sa[l]), l); });
+            if (a.scalar_op == U::S_MAXAS) each([&](u32 l) { a0_next[l] = std::clamp(std::floor(sa[l] + 0.5f), -256.0f, 255.0f); });
+            if (a.scalar_op == U::S_MAXASF) each([&](u32 l) { a0_next[l] = std::clamp(std::floor(sa[l]), -256.0f, 255.0f); });
+            each([&](u32 l) { ps[l] = scalar[l]; });
+        }
+        p0 = p_next;
+        a0 = a0_next;
+        lane_vec sv;
+        if (scalar_mask)
+            for (u32 l = 0; l < count; ++l) sv[l] = splat(a.scalar_clamp ? saturate(ps[l]) : ps[l]);
+        if (!a.exporting) {
+            masked(reg[a.vector_dest], v, vector_mask, active);
+            masked(reg[a.scalar_dest], sv, scalar_mask, active);
+            return true;
+        }
+        // The position and interpolators: the renderer's.
+        lane_vec *e = nullptr;
+        if (a.vector_dest == EXPORT_ADDRESS) {
+            e = &ea;
+            ea_written |= active;
+        } else if (a.vector_dest >= EXPORT_DATA && a.vector_dest < EXPORT_DATA + EXPORT_ELEMENTS) {
+            e = &em[a.vector_dest - EXPORT_DATA];
+            each([&](u32 l) { em_mask[l][a.vector_dest - EXPORT_DATA] |= vector_mask | scalar_mask | one_mask | zero_mask; });
+        }
+        if (!e) return true;
+        masked(*e, v, vector_mask, active);
+        masked(*e, sv, scalar_mask, active);
+        if (one_mask || zero_mask)
+            each([&](u32 l) {
+                for (u32 i = 0; i < 4; ++i)
+                    if ((one_mask | zero_mask) >> i & 1) (*e)[l][i] = one_mask >> i & 1 ? 1.0f : 0.0f;
+            });
+        return true;
+    }
+
+    void fetched(const std::array<u8, 4> &swizzle, vec &d, const vec &from) const {
+        for (u32 i = 0; i < 4; ++i) d[i] = swizzle[i] < 4 ? from[swizzle[i]] : swizzle[i] == U::ZERO ? 0.0f : swizzle[i] == U::ONE ? 1.0f : d[i];
+    }
+
+    // The steps for the vertices `indices`: their exports into `made`, none of them in RAM yet.
+    bool run(std::span<const u32> indices) {
+        count = static_cast<u32>(indices.size());
+        for (auto &r : reg) r.fill({});
+        for (u32 l = 0; l < count; ++l) reg[0][l] = {static_cast<float>(indices[l]), 0.0f, 0.0f, 0.0f};
+        ps.fill(0.0f), a0.fill(0.0f), ea.fill({});
+        for (auto &e : em) e.fill({});
+        for (auto &e : em_mask) e.fill(0);
+        for (auto &e : made) e.clear();
+        saved.fill(0);
+        p0 = ea_written = 0;
+        m.aL = 0.0f;
+        struct open {
+            machine::open_loop loop;
+            u32 entered; // live as it began: live again after it
+        };
+        std::array<open, 4> loops{};
+        u32 depth = 0, live = (1u << count) - 1;
+        const auto &steps = m.r.vs->steps;
+        for (size_t n = 0; n < steps.size(); ++n) {
+            const auto &st = steps[n];
+            const auto past_loop = [&] {
+                for (u32 inner = 0; ++n < steps.size();) {
+                    if (steps[n].what == U::step::kind::loop_start) ++inner;
+                    else if (steps[n].what == U::step::kind::loop_end && !inner--) break;
+                }
+            };
+            if (!U::runs(st, m.r.met)) {
+                if (st.what == U::step::kind::loop_start) past_loop();
+                continue;
+            }
+            u32 active = live;
+            for (u32 left = st.saved; left; left &= left - 1) {
+                const u32 k = static_cast<u32>(std::countr_zero(left));
+                active &= (st.saved_want >> k) & 1 ? saved[k] : ~saved[k];
+            }
+            if (st.what == U::step::kind::save_predicate) {
+                const u32 on = st.never ? 0u : active; // elsewhere its range's neutral value
+                u32 &to = saved[st.save & 15];
+                to = (to & ~live) | (p0 & on) | (st.neutral ? live & ~on : 0u);
+                continue;
+            }
+            if (st.what == U::step::kind::loop_start) {
+                const float iterations = m.loop_count(st);
+                if (!active || iterations == 0.0f) {
+                    past_loop();
+                    continue;
+                }
+                open &l = loops[depth++]; // no deeper than 4 (runs_together)
+                l = {{n, 0.0f, m.aL}, live};
+                live = active;
+                m.aL = m.loop_address(st, l.loop);
+                continue;
+            }
+            if (st.what == U::step::kind::loop_end) {
+                open &l = loops[depth - 1];
+                const auto &start = steps[l.loop.start];
+                if (st.loop_break) live &= st.condition ? ~p0 : p0;
+                l.loop.i += 1.0f;
+                if (live && l.loop.i < m.loop_count(start)) {
+                    m.aL = m.loop_address(start, l.loop);
+                    n = l.loop.start;
+                } else {
+                    m.aL = l.loop.outer;
+                    live = l.entered;
+                    --depth;
+                }
+                continue;
+            }
+            if (st.predicated) active &= st.condition ? p0 : ~p0;
+            if (!active) continue;
+            if (st.what == U::step::kind::alu) {
+                if (!alu(st.op, active)) return false;
+                continue;
+            }
+            for (u32 left = active; left; left &= left - 1) {
+                const u32 l = static_cast<u32>(std::countr_zero(left));
+                vec from;
+                if (st.what == U::step::kind::vertex_fetch) {
+                    if (!m.vertex_fetch(st.vfetch, reg[st.vfetch.src_reg][l][st.vfetch.src_component], from)) return false;
+                    fetched(st.vfetch.dst_swizzle, reg[st.vfetch.dst_reg][l], from);
+                } else if (st.what == U::step::kind::texture_fetch) {
+                    if (!m.texture_fetch(st.tfetch, reg[st.tfetch.src_reg][l], from)) return false;
+                    fetched(st.tfetch.dst_swizzle, reg[st.tfetch.dst_reg][l], from);
+                } else { // export_end
+                    machine::made e{ea[l], {}, em_mask[l], (ea_written >> l & 1) != 0};
+                    for (u32 k = 0; k < EXPORT_ELEMENTS; ++k) e.em[k] = em[k][l];
+                    if (std::any_of(e.mask.begin(), e.mask.end(), [](u32 k) { return k != 0; })) made[l].push_back(e);
+                    em_mask[l].fill(0);
+                    ea_written &= ~(1u << l);
+                }
+            }
+        }
+        return true;
+    }
+};
+
+void compare_exports(const std::vector<machine::made> &alone, const std::vector<machine::made> &together, u32 index) {
+    static std::atomic<u64> compared{}, differ{};
+    const auto same = [](const vec &a, const vec &b) {
+        for (u32 i = 0; i < 4; ++i)
+            if (bits_of(a[i]) != bits_of(b[i]) && !(std::isnan(a[i]) && std::isnan(b[i]))) return false;
+        return true;
+    };
+    bool equal = alone.size() == together.size();
+    for (size_t n = 0; equal && n < alone.size(); ++n) {
+        equal = alone[n].mask == together[n].mask && alone[n].ea_written == together[n].ea_written && same(alone[n].ea, together[n].ea);
+        for (u32 e = 0; equal && e < EXPORT_ELEMENTS; ++e) equal = !alone[n].mask[e] || same(alone[n].em[e], together[n].em[e]);
+    }
+    const u64 n = compared.fetch_add(1) + 1;
+    if (!equal && differ.fetch_add(1) < 20) std::fprintf(stderr, "[xenos export] check: vertex %u's exports differ together and alone\n", index);
+    if (n >= 1024 && !(n & (n - 1)))
+        std::fprintf(stderr, "[xenos export] check: %llu vertices compared, %llu differ\n", static_cast<unsigned long long>(n),
+                     static_cast<unsigned long long>(differ.load()));
+}
 
 } // namespace
 
@@ -824,6 +1164,34 @@ bool run_memory_exports(const export_run &r, std::vector<std::pair<u32, u32>> &w
         return true;
     }
     machine m{r, written, why, why_size};
+    // XBOX360_EXPORT_SCALAR=1: a vertex at a time; XBOX360_EXPORT_CHECK=1: both, the exports compared (the first 20 that
+    // differ told).
+    static const bool scalar = test_env("XBOX360_EXPORT_SCALAR") != nullptr, compare = test_env("XBOX360_EXPORT_CHECK") != nullptr;
+    if (!r.one_at_a_time && !scalar && !r.probe && !r.probe_interp && indices.size() > 1 && lane_machine::runs_together(*r.vs)) {
+        static thread_local std::unique_ptr<lane_machine::storage> kept;
+        if (!kept) kept = std::make_unique<lane_machine::storage>();
+        lane_machine together{m, *kept};
+        for (size_t at = 0; at < indices.size(); at += LANES) {
+            const std::span<const u32> some(indices.data() + at, std::min<size_t>(LANES, indices.size() - at));
+            if (!together.run(some)) return false;
+            if (compare)
+                for (u32 l = 0; l < some.size(); ++l) {
+                    std::vector<machine::made> alone;
+                    m.collect = &alone;
+                    const bool ran = m.vertex(some[l]);
+                    m.collect = nullptr;
+                    if (!ran) return false;
+                    compare_exports(alone, together.s.made[l], some[l]);
+                }
+            for (u32 l = 0; l < some.size(); ++l)
+                for (const auto &e : together.s.made[l]) {
+                    m.ea = e.ea, m.em = e.em, m.em_mask = e.mask, m.ea_written = e.ea_written;
+                    if (!m.export_end()) return false;
+                }
+            vertices += some.size();
+        }
+        return true;
+    }
     for (const u32 i : indices) {
         if (r.probe && vertices >= r.probe_most) break;
         m.position = {};

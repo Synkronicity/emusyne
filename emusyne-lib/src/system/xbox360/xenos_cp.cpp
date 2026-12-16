@@ -1045,9 +1045,16 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 if (resolve && keep_resolves) {
                     // A kept resolve's word: its range into RAM (the poll reads it there).
                     if (!release_kept(at & ~0xfffu, (at & ~0xfffu) + 0x1000, why, why_size, 5)) return false;
+                    // Its page now RAM's: nothing of a kept one's to wait for. (Halo 3 polls a word in memory an old picture had
+                    // covered and the CPU had taken back; by the surface's range alone each poll waited for every draw handed
+                    // over, ~10 ms a picture.)
                     resolve = false;
-                    for (const auto &p : pending) resolve |= at < p.end && at + 4 > p.begin;
+                    for (const auto &p : pending) resolve |= !p.kept && at < p.end && at + 4 > p.begin;
                 }
+                std::vector<pending_surface> polled;
+                if (test_env("XBOX360_POLL_LOG"))
+                    for (const auto &p : pending)
+                        if (at < p.end && at + 4 > p.begin) polled.push_back(p);
                 const auto later = deferred_writes.find(at & ~3u);
                 const bool theirs = every_poll || deferred_overflow || resolve || later != deferred_writes.end();
                 // A word only the renderer's later write sets, to a value that passes: on the
@@ -1077,6 +1084,9 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                     static long poll_log = test_env("XBOX360_POLL_LOG") ? std::atol(test_env("XBOX360_POLL_LOG")) : 0;
                     if (poll_log > 0 && theirs) {
                         --poll_log;
+                        for (const auto &p : polled)
+                            std::fprintf(stderr, "[xenos cp] poll %08x: a pending surface's, %08x to %08x, pitch %u, height %u, rectangle %u,%u %ux%u%s%s\n", poll, p.begin, p.end,
+                                         p.pitch, p.height, p.rect_x, p.rect_y, p.rect_w, p.rect_h, p.kept ? ", kept" : "", p.hollow ? ", hollow" : "");
                         std::fprintf(stderr, "[xenos cp] poll %08x (function %u, reference %08x, mask %08x)%s: %s; read %08x, %s\n", poll, info & 7, ref,
                                      mask, opcode == COND_WRITE ? " a COND_WRITE" : "", theirs ? reason : "not the renderer's", v & mask,
                                      passes(v) ? "passes" : "holds");
@@ -1650,6 +1660,10 @@ bool core::gpu_export(u32 initiator, u32 dma_base, u32 dma_size, bool verify, bo
         for (const auto &p : pending)
             if (p.begin < at + index_bytes && p.end > at) return true;
     }
+    // A small one by the CPU (its vertices together: ~1.5 ns a step each): the GPU's is waited for at once (below), with every
+    // draw before it, ~7 ms each in Halo 3, twice a picture. XBOX360_EXPORT_CPU_STEPS=n: up to n steps times vertices (0: none).
+    static const u64 cpu_steps = test_env("XBOX360_EXPORT_CPU_STEPS") ? std::strtoull(test_env("XBOX360_EXPORT_CPU_STEPS"), nullptr, 0) : 1000000;
+    if (!verify && u64{program.steps.size()} * indices.size() <= cpu_steps) return true;
     render_command ec;
     for (u32 round = 0;; ++round) {
         if (!capture_export(file.data(), port.ram, port.ram_size, loaded[0], initiator, static_cast<u32>(begin), static_cast<u32>(bytes), indices, ec,
@@ -1720,7 +1734,12 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         !gpu_export(initiator, dma_base, dma_size, exports_verify, exported_on_gpu, why, why_size))
         return false;
     if (loaded[0] && loaded[0]->parsed && loaded[0]->program.memory_export && (!exported_on_gpu || exports_verify)) {
-        if (jobs_unsettled && !settle_pending("a memory export", why, why_size)) return false;
+        // Only for the GPU's work whose results it reads or writes over (touch, below), not for every draw before it, whose
+        // inputs were copied as they were recorded: Halo 3 updates its particles by ~40 such draws a picture, the first of
+        // them waiting ~9 ms. XBOX360_EXPORT_SETTLE=1: for all of it, as before 2026-12-15.
+        static const bool settle_all = test_env("XBOX360_EXPORT_SETTLE") != nullptr;
+        const bool unsettled = jobs_unsettled;
+        if ((settle_all || exports_verify) && jobs_unsettled && !settle_pending("a memory export", why, why_size)) return false;
         export_run er;
         er.vs = &loaded[0]->program;
         er.met = UCODE::guards_met(loaded[0]->program, std::span<const u32, UCODE::BOOL_COUNT>(file.data() + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
@@ -1732,17 +1751,22 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         er.dma_size = dma_size;
         // Its reads and writes are RAM's: kept resolves where it reads (its indices and streams)
         // and where each export writes put there first (export_run::touch).
-        if (keep_resolves) {
-            er.touch_context = this;
-            er.touch = [](void *c, u32 at, u32 bytes, char *why, size_t why_size) {
-                auto &self = *static_cast<core *>(c);
+        // A resolve or export of the GPU's still to land there is waited for.
+        er.touch_context = this;
+        er.touch = [](void *c, u32 at, u32 bytes, char *why, size_t why_size) {
+            auto &self = *static_cast<core *>(c);
+            for (const auto &p : self.pending)
+                if (!p.kept && at < p.end && u64{at} + bytes > p.begin) {
+                    if (!self.settle_pending("a memory export (over a pending resolve's destination)", why, why_size)) return false;
+                    break;
+                }
+            if (self.keep_resolves)
                 for (const auto &p : self.pending)
                     if (p.kept && at < p.end && u64{at} + bytes > p.begin && any_page_kept(std::max<u64>(at, p.begin), std::min<u64>(u64{at} + bytes, p.end)))
                         return self.release_kept(at & ~0xfffu, static_cast<u32>(std::min<u64>((u64{at} + bytes + 0xfff) & ~u64{0xfff}, 0xffffffffu)),
                                                  why, why_size, 2);
-                return true;
-            };
-        }
+            return true;
+        };
         std::vector<std::pair<u32, u32>> written;
         u64 vertices = 0;
         // XBOX360_EXPORT_LOG=1 (a debugging aid): each memory export draw, its frame, what it wrote,
@@ -1750,7 +1774,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         static const bool export_log = test_env("XBOX360_EXPORT_LOG") != nullptr;
         static u32 export_logged = 0;
         const u64 released_before = kept_release_bytes.load(std::memory_order_relaxed);
-        const bool waited = jobs_unsettled;
+        const bool waited = unsettled && !jobs_unsettled;
         static thread_local double touch_ms = 0;
         touch_ms = 0;
         if (export_log && er.touch) {
