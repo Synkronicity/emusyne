@@ -539,6 +539,8 @@ struct imgui_emusyne_app {
     u64 xbox_held_theta(u64 latch_lead, u64 refresh_ns);
     void retake_host_display();
     u64 xbox_display_due_lag() const;
+    u64 xbox_display_due_lag_p50() const;
+    u64 xbox_display_due_lag_p90() const;
     void wait_xbox_display_due(u64 due_by, std::chrono::steady_clock::time_point until);
     u64 host_display_due_by{}; // steady-clock ns; 0: the newest frame
     std::atomic<u64> xbox_due_boundary{0}; // steady-clock ns

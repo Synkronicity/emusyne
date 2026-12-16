@@ -2960,7 +2960,7 @@ u64 imgui_emusyne_app::xbox_held_theta(u64 latch_lead, u64 refresh_ns)
     static struct { u64 theta, waiting_since, called_at; } hold{};
     const u64 now = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
-    const u64 lag = xbox_host_renderer ? xbox_host_renderer->display_due_lag_p50() : 0;
+    const u64 lag = xbox_display_due_lag_p50();
     const u64 want = latch_lead + lag;
     if (hold.called_at && now - hold.called_at > 250'000'000) hold = {};
     hold.called_at = now;
@@ -3052,6 +3052,16 @@ u64 imgui_emusyne_app::xbox_display_due_lag() const
     return xbox_host_renderer ? xbox_host_renderer->display_due_lag() : 0;
 }
 
+u64 imgui_emusyne_app::xbox_display_due_lag_p50() const
+{
+    return xbox_host_renderer ? xbox_host_renderer->display_due_lag_p50() : 0;
+}
+
+u64 imgui_emusyne_app::xbox_display_due_lag_p90() const
+{
+    return xbox_host_renderer ? xbox_host_renderer->display_due_lag_p90() : 0;
+}
+
 void imgui_emusyne_app::wait_xbox_display_due(u64 due_by, std::chrono::steady_clock::time_point until)
 {
     if (xbox_host_renderer) xbox_host_renderer->wait_display_due(due_by, until);
@@ -3062,6 +3072,8 @@ bool imgui_emusyne_app::follows_xbox_frames() const { return false; }
 void imgui_emusyne_app::wait_xbox_display(std::chrono::steady_clock::time_point, std::chrono::steady_clock::time_point) {}
 bool imgui_emusyne_app::xbox_frames_due() const { return false; }
 u64 imgui_emusyne_app::xbox_display_due_lag() const { return 0; }
+u64 imgui_emusyne_app::xbox_display_due_lag_p50() const { return 0; }
+u64 imgui_emusyne_app::xbox_display_due_lag_p90() const { return 0; }
 void imgui_emusyne_app::wait_xbox_display_due(u64, std::chrono::steady_clock::time_point) {}
 #endif
 
@@ -3212,6 +3224,8 @@ bool imgui_emusyne_app::follows_xbox_frames() const { return false; }
 void imgui_emusyne_app::wait_xbox_display(std::chrono::steady_clock::time_point, std::chrono::steady_clock::time_point) {}
 bool imgui_emusyne_app::xbox_frames_due() const { return false; }
 u64 imgui_emusyne_app::xbox_display_due_lag() const { return 0; }
+u64 imgui_emusyne_app::xbox_display_due_lag_p50() const { return 0; }
+u64 imgui_emusyne_app::xbox_display_due_lag_p90() const { return 0; }
 void imgui_emusyne_app::wait_xbox_display_due(u64, std::chrono::steady_clock::time_point) {}
 bool imgui_emusyne_app::make_host_display_image(u32, u32, u32, bool) { return false; }
 void imgui_emusyne_app::record_host_display_copy(void *) {}
@@ -16463,7 +16477,7 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
         if (!strcmp(argv[i], "--pc-x87-mode")) {
             static constexpr std::pair<const char *, u8> modes[]{
                 {"softfloat", 0}, {"host", 1}, {"double", 2},
-#if defined(EMUSYNE_X64_PARA)
+#if defined(EMUSYNE_X64_PARA) && EMUSYNE_HAS_CORE(pc)
                 {"direct_hardware", X87::core::DIRECT_HARDWARE},
 #endif
             };
@@ -16471,7 +16485,7 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
                 [&](const auto &mode) { return !strcmp(argv[i], mode.first); });
             if (found == std::end(modes)) {
                 argument_error("--pc-x87-mode requires softfloat, host, double"
-#if defined(EMUSYNE_X64_PARA)
+#if defined(EMUSYNE_X64_PARA) && EMUSYNE_HAS_CORE(pc)
                                      " or direct_hardware"
 #endif
                                      "");
@@ -21005,7 +21019,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
             // The latch a field's typical picture is ready by: its scheduled time, the publish lag's p90 (at most
             // 4 ms), 1 ms more. Not the GPU margin: it keeps a present from missing a display's refresh, and this tick
             // is no refresh.
-            const u64 lag = std::min<u64>(app.xbox_host_renderer ? app.xbox_host_renderer->display_due_lag_p90() : 0, 4'000'000);
+            const u64 lag = std::min<u64>(app.xbox_display_due_lag_p90(), 4'000'000);
             if (stamp && period) {
                 set_virtual_vsync(stamp + lag + 1'000'000 + latch_work_ns + present_lead_ns, period);
                 ticks_virtually = true;

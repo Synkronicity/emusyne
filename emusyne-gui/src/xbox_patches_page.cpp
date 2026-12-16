@@ -130,4 +130,10 @@ void imgui_emusyne_app::render_xbox_patches_window() {
     ImGui::TextWrapped("%s", xbox_patches::restart_notice);
     ImGui::End();
 }
+#else
+// Without the Xbox core there are no patches to change (the console interface's Patches page never shows).
+bool imgui_emusyne_app::xbox_patch_change(xbox_patch_change_kind, const std::string &, bool, std::string &message) {
+    message.clear();
+    return false;
+}
 #endif
