@@ -840,4 +840,19 @@ if(BUILD_TESTING AND TARGET emusyne-gui AND NOT ANDROID)
     target_link_libraries(keybinding-ini-tests PRIVATE ${EMUSYNE_SDL3_LIBRARY})
     add_test(NAME keybinding-ini COMMAND keybinding-ini-tests)
     set_tests_properties(keybinding-ini PROPERTIES LABELS "gui;offline" TIMEOUT 10)
+
+    # The command line's machine files against a choice made by hand, in a folder of the test's own.
+    add_executable(launch-values-tests src/gui-tests/launch_values_tests.cpp
+            ${_gui_dir}/src/app_settings.cpp ${_gui_dir}/src/bios_service.cpp ${_gui_dir}/src/host_profile.cpp
+            ${_gui_dir}/src/legacy_text.cpp ${_gui_dir}/src/input_layers.cpp ${_gui_dir}/src/keymap_translate.cpp
+            ${_gui_dir}/src/keybinding.cpp ${_gui_dir}/src/gamepad_input.cpp
+            ${_gui_dir}/vendor/myimgui/imgui.cpp ${_gui_dir}/vendor/myimgui/imgui_draw.cpp
+            ${_gui_dir}/vendor/myimgui/imgui_tables.cpp ${_gui_dir}/vendor/myimgui/imgui_widgets.cpp)
+    target_include_directories(launch-values-tests PRIVATE ${_gui_dir}/src ${_gui_dir}/vendor/myimgui
+            $<TARGET_PROPERTY:emusyne-gui,INCLUDE_DIRECTORIES>)
+    target_link_directories(launch-values-tests PRIVATE
+            "${EMUSYNE_LOCAL_LIBS_DIR}/lib" "${EMUSYNE_LOCAL_LIBS_DIR}/bin" /opt/homebrew/lib)
+    target_link_libraries(launch-values-tests PRIVATE emusyne-lib miniz ${EMUSYNE_SDL3_LIBRARY})
+    add_test(NAME launch-values COMMAND launch-values-tests)
+    set_tests_properties(launch-values PROPERTIES LABELS "gui;offline" TIMEOUT 30)
 endif()
