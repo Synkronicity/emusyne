@@ -16,6 +16,7 @@
 #include "helpers/enums.h"
 #include "helpers/int.h"
 #include "bios_service.h"
+#include "hotkey_table.h"
 #include "library_scan.h"
 
 struct imgui_emusyne_app;
@@ -137,7 +138,7 @@ struct console_ui {
                       patch, patch_wide, patch_remove, patch_add,
                       quit } kind{heading};
         std::string label;
-        std::string key;         // the option's key; hotkey: its action ([hotkeys]); system: its family's ID;
+        std::string key;         // the option's key; system: its family's ID;
                                  // xbox_hardware: its machine configuration field; voice_input and voice_output: the
                                  // voice device's label
         int index{};             // pad_player: the pad; mouse_gun_replace: the port; invert_y and the dead zones: 0 the left, 1 the right;
@@ -146,6 +147,7 @@ struct console_ui {
         u64 device{};            // port_device: the device whose port it is (key: the port's id)
         int port{1};             // invert_y, the dead zones, game_input_flag and _percent (key: the setting's): the
                                  // controller's port
+        ::hotkey action{::hotkey::count}; // hotkey: which
     };
     // The settings lists: a system's, Other settings, Controllers, Hotkeys, Systems, and Controllers' button
     // mappings: all systems', and a controller type's.
@@ -321,11 +323,13 @@ private:
     // The keyboard and mouse were used last, not a controller: the hints name keys.
     bool keys_last{};
     bool keys_ours{};                         // the keyboard is the screens' (no full GUI window has it)
-    // The Hotkeys page's wait for an input, which becomes the hotkey of the action named (none: no wait). The
-    // buttons and keys are the wait's: nothing else reads them.
-    std::string binding_key, binding_label;
+    // The Hotkeys page's wait for an input, which becomes binding_action's, or a button mapping row's. The buttons
+    // and keys are the wait's: nothing else reads them.
+    enum class wait_for { nothing, hotkey, mapping } waits{};
+    ::hotkey binding_action{::hotkey::count};
+    std::string binding_label;
     double binding_until{};                   // the wait ends with nothing chosen
-    // A button mapping row's wait (binding_key names it too): the row, whose kind says whether a controller's input
+    // A button mapping row's wait: the row, whose kind says whether a controller's input
     // or a key answers it.
     settings_row binding_row;
     // The controller type the "this controller" mapping page shows (a device type id).

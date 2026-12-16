@@ -325,50 +325,50 @@ const char *first_quick_options(std::string_view family) {
     return family == "xbox" ? "xbox_dsp_emulation,chd_mode" : "";
 }
 
-// The Hotkeys page's actions ([hotkeys] keys), in the full GUI's Hotkeys page's order, and what each does.
-struct hotkey_action { const char *key, *label, *help; };
+// The Hotkeys page's hotkeys, in the full GUI's Hotkeys page's order, and what each does.
+struct hotkey_action { hotkey id; const char *label, *help; };
 constexpr hotkey_action hotkey_actions[] = {
-    {"fast_forward", "Fast-forward", "Runs the game at the fast-forward speed (Other settings) while it is held."},
-    {"fullscreen", "Fullscreen", "Fullscreen, or in a window."},
-    {"console_menu", "Menu", "Opens this menu over a game. Under the full GUI it leaves fullscreen."},
-    {"pause", "Play / pause", "Pauses the game, or plays it again."},
-    {"save_state", "Save state", "Saves the game to the state slot the menu shows."},
-    {"load_state", "Load state", "Loads the game from the state slot the menu shows."},
-    {"prev_slot", "Previous slot", "The state slot before."},
-    {"next_slot", "Next slot", "The next state slot."},
-    {"screenshot", "Screenshot", "Saves the game's picture."},
-    {"release_mouse_capture", "Release mouse capture", "Gives a mouse the game captured back to this computer."},
-    {"begin_keyboard_capture", "Begin keyboard capture", "Gives the keyboard to a system that has one."},
-    {"toggle_mouse_capture", "Mouse capture", "Gives the mouse to the game, or takes it back."},
-    {"toggle_input_capture", "Keyboard and mouse capture", "Gives the keyboard and the mouse to the game, or takes both back."},
-    {"recenter_head_tracking", "Recenter head tracking", "Spatial audio's head tracking: the way you face is ahead."},
-    {"perf_overlay", "Performance overlay",
+    {hotkey::fast_forward, "Fast-forward", "Runs the game at the fast-forward speed (Other settings) while it is held."},
+    {hotkey::fullscreen, "Fullscreen", "Fullscreen, or in a window."},
+    {hotkey::console_menu, "Menu", "Opens this menu over a game. Under the full GUI it leaves fullscreen."},
+    {hotkey::pause, "Play / pause", "Pauses the game, or plays it again."},
+    {hotkey::save_state, "Save state", "Saves the game to the state slot the menu shows."},
+    {hotkey::load_state, "Load state", "Loads the game from the state slot the menu shows."},
+    {hotkey::prev_slot, "Previous slot", "The state slot before."},
+    {hotkey::next_slot, "Next slot", "The next state slot."},
+    {hotkey::screenshot, "Screenshot", "Saves the game's picture."},
+    {hotkey::release_mouse_capture, "Release mouse capture", "Gives a mouse the game captured back to this computer."},
+    {hotkey::begin_keyboard_capture, "Begin keyboard capture", "Gives the keyboard to a system that has one."},
+    {hotkey::toggle_mouse_capture, "Mouse capture", "Gives the mouse to the game, or takes it back."},
+    {hotkey::toggle_input_capture, "Keyboard and mouse capture", "Gives the keyboard and the mouse to the game, or takes both back."},
+    {hotkey::recenter_head_tracking, "Recenter head tracking", "Spatial audio's head tracking: the way you face is ahead."},
+    {hotkey::perf_overlay, "Performance overlay",
      "Turns the performance overlay on or off. What it shows is the menu's Performance numbers and Frame-time graph."},
-    {"inspector_capture_1", "Render Inspector: 1 frame",
+    {hotkey::inspector_capture_1, "Render Inspector: 1 frame",
      "An Xbox game: saves the next frame it draws for the Render Inspector, in the inspector folder. For reports of "
      "what looks wrong."},
-    {"inspector_capture_3", "Render Inspector: 3 frames", "The same, for the next 3 frames."},
-    {"mic_toggle", "Microphone on/off",
+    {hotkey::inspector_capture_3, "Render Inspector: 3 frames", "The same, for the next 3 frames."},
+    {hotkey::mic_toggle, "Microphone on/off",
      "Every microphone (a voice device's, such as the Xbox Communicator's) on or off."},
-    {"push_to_talk", "Push to talk",
+    {hotkey::push_to_talk, "Push to talk",
      "With the microphone in Push-to-talk mode, every microphone sends sound while this is held, silence otherwise."},
 };
-const hotkey_action *find_hotkey_action(std::string_view key) {
+const hotkey_action *find_hotkey_action(hotkey id) {
     for (const hotkey_action &h : hotkey_actions)
-        if (key == h.key) return &h;
+        if (id == h.id) return &h;
     return nullptr;
 }
 // A hotkey as a row shows it.
 std::string hotkey_name(const Binding &b) { return b.is_none() ? "None" : b.display_name(); }
-// A light gun's button ([hotkeys] lg_*), or null.
-const lightgun_button *find_lightgun_button(std::string_view key) {
+// A light gun's button (hotkey::lg_*), or null.
+const lightgun_button *find_lightgun_button(hotkey id) {
     for (const lightgun_button &b : lightgun_buttons)
-        if (key == b.key) return &b;
+        if (id == b.id) return &b;
     return nullptr;
 }
 // The binding a Hotkeys row shows: a light gun's button takes its default mouse button while unbound.
-Binding row_binding(const AppSettings &settings, const std::string &key) {
-    return find_lightgun_button(key) ? settings.get_lightgun_binding(key.c_str()) : settings.get_hotkey(key.c_str());
+Binding row_binding(const AppSettings &settings, hotkey id) {
+    return find_lightgun_button(id) ? settings.get_lightgun_binding(id) : settings.get(id);
 }
 
 // The rect the screens fill: the window, or below the menu bar under the full GUI.
@@ -564,8 +564,8 @@ console_ui::nav_input console_ui::read_nav(bool keyboard, bool letters_type) {
     if (pad_used) keys_last = false;
     else if (key_used) keys_last = true;
     // The Hotkeys page waits for an input: it is the hotkey's. The wait ends on its own, whatever page shows.
-    if (!binding_key.empty() && ImGui::GetTime() >= binding_until) binding_key.clear();
-    if (!binding_key.empty()) n = {};
+    if (waits != wait_for::nothing && ImGui::GetTime() >= binding_until) waits = wait_for::nothing;
+    if (waits != wait_for::nothing) n = {};
     return n;
 }
 
@@ -2364,9 +2364,9 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
         rows.push_back({settings_row::quit, "Quit"});
     } else if (page == settings_page::hotkeys) {
         rows.push_back({settings_row::heading, "Hotkeys"});
-        for (const hotkey_action &h : hotkey_actions) rows.push_back({settings_row::hotkey, h.label, h.key});
+        for (const hotkey_action &h : hotkey_actions) rows.push_back({.kind = settings_row::hotkey, .label = h.label, .action = h.id});
         rows.push_back({settings_row::heading, "Light gun"});
-        for (const lightgun_button &b : lightgun_buttons) rows.push_back({settings_row::hotkey, b.label, b.key});
+        for (const lightgun_button &b : lightgun_buttons) rows.push_back({.kind = settings_row::hotkey, .label = b.label, .action = b.id});
         rows.push_back({settings_row::lightgun_border, "White border"});
     } else if (page == settings_page::xbox_patches) {
         if (!patch_why.empty()) {
@@ -2898,7 +2898,7 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         // A waits for the input that becomes the binding (render_settings), from the next frame: this frame's press
         // is A's.
         if (step) return;
-        binding_key = "mapping";
+        waits = wait_for::mapping;
         binding_row = row;
         binding_label = row.label;
         binding_until = ImGui::GetTime() + 5.0;
@@ -3091,7 +3091,8 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         // A waits for the input that becomes the hotkey (render_settings), from the next frame: this frame's press
         // is A's. The hotkeys stand down from now (Binding::capturing).
         if (step) return;
-        binding_key = row.key;
+        waits = wait_for::hotkey;
+        binding_action = row.action;
         binding_label = row.label;
         binding_until = ImGui::GetTime() + 5.0;
         (void)Binding::capture_any();
@@ -3313,7 +3314,7 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
         std::snprintf(text, sizeof text, "%s (%.0f GB)", shares[quarters - 1], double(host_memory_quarters(quarters)) / 1073741824.0);
         return text;
     }
-    case console_ui::settings_row::hotkey: return hotkey_name(row_binding(app.settings, row.key));
+    case console_ui::settings_row::hotkey: return hotkey_name(row_binding(app.settings, row.action));
     case console_ui::settings_row::lightgun_border: return lightgun_border_names[app.settings.get_lightgun_border()];
     case console_ui::settings_row::xbox_saves: return app.fsys ? "After the game" : "";
     case console_ui::settings_row::xbox_disk: {
@@ -3415,8 +3416,8 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
     // The Hotkeys page's wait: the next key, mouse button (not the left) or controller button is the hotkey; a
     // left click or five seconds keep the one it has. A stick or trigger is never a hotkey (a hotkey is pressed,
     // which they are not).
-    const bool binding = !binding_key.empty();
-    const bool mapping_wait = binding && binding_key == "mapping";
+    const bool binding = waits != wait_for::nothing;
+    const bool mapping_wait = waits == wait_for::mapping;
     if (mapping_wait) {
         // A mapping's wait: on a controller's row, the next button, trigger or stick push is the binding; on a key's
         // row, the next key. Esc, a left click, the other kind of input or five seconds keep the one it has.
@@ -3430,21 +3431,21 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
         if (!escape && (pad_row ? pad_input : got.source == BindingSource::Keyboard)) {
             set_mapping(app, binding_row, core_key, got);
             show_toast(binding_label + ": " + input_layers::binding_name(got));
-            binding_key.clear();
+            waits = wait_for::nothing;
             binding_row = {};
         } else if (escape || (!pad_row && pad_input) || ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
                    ImGui::GetTime() >= binding_until) {
-            binding_key.clear();
+            waits = wait_for::nothing;
             binding_row = {};
         }
     } else if (binding) {
         const Binding got = Binding::capture_any();
         if (!got.is_none() && !got.is_axis()) {
-            app.settings.set_hotkey(binding_key.c_str(), got);
+            app.settings.set(binding_action, got);
             show_toast(binding_label + ": " + hotkey_name(got));
-            binding_key.clear();
+            waits = wait_for::nothing;
         } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) || ImGui::GetTime() >= binding_until) {
-            binding_key.clear();
+            waits = wait_for::nothing;
         }
     }
 
@@ -3541,7 +3542,7 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
         unsigned int value_color = focused ? COL_TEXT : COL_DIM;
         if (row.kind == settings_row::bios_folder || row.kind == settings_row::bios_file || row.kind == settings_row::bios_find)
             value = bios_row_value(app, row, mode, value_color);
-        if (binding && row.kind == settings_row::hotkey && row.key == binding_key) {
+        if (waits == wait_for::hotkey && row.kind == settings_row::hotkey && row.action == binding_action) {
             const int left = std::max(1, static_cast<int>(std::ceil(binding_until - ImGui::GetTime())));
             value = "Press a key or button…  " + std::to_string(left);
             value_color = scaled(accent, 1.0f);
@@ -3750,7 +3751,7 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
             help = "Every microphone a voice device uses (the Xbox Communicator's). Off: none is open. The Microphone "
                    "on/off hotkey switches it too.";
         } else if (row.kind == settings_row::mic_mode) {
-            const Binding ptt = app.settings.get_hotkey("push_to_talk");
+            const Binding &ptt = app.settings.get(hotkey::push_to_talk);
             help = "Hot mic: every sound goes to the game. Push-to-talk: only while the Push to talk hotkey is held (" +
                    (ptt.is_none() ? std::string("none yet: set one in Other settings, Hotkeys") : ptt.display_name()) +
                    "), silence otherwise.";
@@ -3780,7 +3781,7 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
                                  "keeps " + mapping_row_state(app, binding_row, core_key).value + ".";
         } else if (binding) {
             help = "Press the key, mouse button or controller button for " + binding_label + ". A left click, or "
-                   "waiting, keeps " + hotkey_name(row_binding(app.settings, binding_key)) + ".";
+                   "waiting, keeps " + hotkey_name(row_binding(app.settings, binding_action)) + ".";
         } else if (row.kind == settings_row::mapping_all) {
             help = "Your own controller and keys for every system: a button each system puts on South, say, goes "
                    "where you choose.";
@@ -3805,13 +3806,13 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
             help = "A white frame around the game's picture while a light gun is connected, for guns whose camera finds "
                    "the screen by it (Sinden). Thin, Medium, Thick: 2, 4, 6% of the picture's height; the picture "
                    "shrinks to fit inside it.";
-        } else if (const hotkey_action *h = row.kind == settings_row::hotkey ? find_hotkey_action(row.key) : nullptr) {
-            const Binding d = AppSettings::default_hotkey(h->key);
+        } else if (const hotkey_action *h = row.kind == settings_row::hotkey ? find_hotkey_action(row.action) : nullptr) {
+            const Binding d = AppSettings::default_hotkey(h->id);
             help = std::string(h->help) + (d.is_none() ? " None at first." : " At first " + d.display_name() + ".");
-        } else if (const lightgun_button *g = row.kind == settings_row::hotkey ? find_lightgun_button(row.key) : nullptr) {
+        } else if (const lightgun_button *g = row.kind == settings_row::hotkey ? find_lightgun_button(row.action) : nullptr) {
             help = std::string("The light gun's ") + g->label + " button; the mouse or a finger aims it at the picture. "
                    "Unbound: " + g->default_name + "." +
-                   (std::string_view(g->key) == "lg_reload" ? " IR guns send a right click for a shot off the screen." : "");
+                   (g->id == hotkey::lg_reload ? " IR guns send a right click for a shot off the screen." : "");
         }
         if (!help.empty()) text(dl, 17 * s, {x0 + 24 * s, list_y1 + 14 * s}, COL_DIM, help.c_str(), x1 - x0 - 48 * s);
     }
@@ -3832,10 +3833,10 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
             clear_mapping(app, row, core_key);
         // A hotkey: X none, Y its default.
         // A light gun's button has no None: unbound is its default mouse button.
-        if (row.kind == settings_row::hotkey && (nav.alt2 || (nav.alt && !find_lightgun_button(row.key)))) {
-            if (nav.alt) app.settings.set_hotkey(row.key.c_str(), Binding{});
-            else app.settings.clear_hotkey(row.key.c_str());
-            show_toast(row.label + ": " + hotkey_name(row_binding(app.settings, row.key)));
+        if (row.kind == settings_row::hotkey && (nav.alt2 || (nav.alt && !find_lightgun_button(row.action)))) {
+            if (nav.alt) app.settings.set(row.action, Binding{});
+            else app.settings.reset(row.action);
+            show_toast(row.label + ": " + hotkey_name(row_binding(app.settings, row.action)));
         }
     }
 }
@@ -5029,7 +5030,7 @@ void console_ui::render(imgui_emusyne_app &app) {
             ? get_hardware_catalog().find_device_type({mapping_type_id}) : nullptr;
         const std::string subtitle = current == screen::mapping_all ? "All systems" : type ? std::string(type->label) : "";
         draw_header(dl, s, "Button mapping", subtitle.c_str(), -1);
-        if (binding_key.empty()) draw_footer(dl, s, {{"B", "Back"}, {"Y", "Clear"}, {"A", "Change"}});
+        if (waits == wait_for::nothing) draw_footer(dl, s, {{"B", "Back"}, {"Y", "Clear"}, {"A", "Change"}});
         else draw_footer(dl, s, {});
         render_settings(app, dl, s, nav, current == screen::mapping_all ? settings_page::mapping_all : settings_page::mapping_type,
                         vp->Pos.x + 16 * s, vp->Pos.y + 100 * s, vp->Pos.x + vp->Size.x - 16 * s,
@@ -5039,7 +5040,7 @@ void console_ui::render(imgui_emusyne_app &app) {
     case screen::hotkeys:
         if (nav.back) { current = screen::other_settings; settings_focus = 0; list_scroll = 0; break; }
         draw_header(dl, s, "Hotkeys", std::string(family->label).c_str(), -1);
-        if (binding_key.empty()) draw_footer(dl, s, {{"B", "Back"}, {"X", "None"}, {"Y", "Default"}, {"A", "Change"}});
+        if (waits == wait_for::nothing) draw_footer(dl, s, {{"B", "Back"}, {"X", "None"}, {"Y", "Default"}, {"A", "Change"}});
         else draw_footer(dl, s, {});
         render_settings(app, dl, s, nav, settings_page::hotkeys, vp->Pos.x + 16 * s, vp->Pos.y + 100 * s,
                         vp->Pos.x + vp->Size.x - 16 * s, vp->Pos.y + vp->Size.y - 64 * s);
@@ -5188,7 +5189,7 @@ static std::string menu_keys(imgui_emusyne_app &app) {
     (void)app;
     return "Back";
 #endif
-    const Binding key = app.settings.get_hotkey("console_menu");
+    const Binding &key = app.settings.get(hotkey::console_menu);
     if (key.is_none() || (key.source == BindingSource::Keyboard && key.key == ImGuiKey_F1)) return "F1";
     return key.display_name() + " or F1";
 }
@@ -5345,7 +5346,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
                                  : menu_page == 3 ? settings_page::controllers
                                  : menu_page == 2 ? settings_page::other : settings_page::system;
         render_settings(app, dl, s, nav, page, a.x, a.y + 100 * s, b.x, hint_y - 16 * s);
-        if (!binding_key.empty()) return; // the wait's help says what answers it
+        if (waits != wait_for::nothing) return; // the wait's help says what answers it
         hint("A", "Change");
         if (page == settings_page::hotkeys) {
             hint("Y", "Default");
@@ -5545,7 +5546,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         if (action == stats) {
             value = perf_overlay_shown(app) ? "On" : "Off";
             // The hotkey that turns it on or off.
-            if (const Binding key = app.settings.get_hotkey("perf_overlay"); !key.is_none())
+            if (const Binding &key = app.settings.get(hotkey::perf_overlay); !key.is_none())
                 value += " (" + key.display_name() + ")";
         } else if (action == stats_numbers) {
             static constexpr const char *levels[]{"Off", "FPS", "FPS and CPU", "Everything"};
@@ -5813,10 +5814,10 @@ void console_ui::render_paused_notice(imgui_emusyne_app &app) {
     if (!fsys->machine || !fsys->machine->devices || fsys->machine->devices->power_state() == SPS_off) return;
     if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) return; // a dialog says why
     std::string how;
-    if (const Binding pause = app.settings.get_hotkey("pause"); !pause.is_none()) how = pause.display_name() + ": play";
+    if (const Binding &pause = app.settings.get(hotkey::pause); !pause.is_none()) how = pause.display_name() + ": play";
     if (!how.empty()) how += "      ";
     if (active) how += (gp::any() ? std::string("Hold View + Menu") : menu_keys(app)) + ": Emulator menu";
-    else if (const Binding full = app.settings.get_hotkey("fullscreen"); !full.is_none())
+    else if (const Binding &full = app.settings.get(hotkey::fullscreen); !full.is_none())
         how += full.display_name() + ": leave full screen";
     else how += "The menu bar, at the top: play or leave";
 

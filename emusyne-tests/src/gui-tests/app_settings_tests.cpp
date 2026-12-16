@@ -1,6 +1,6 @@
 // The settings' values (settings_table.h) against the text the ini keeps: each reads as the getters by name read it,
 // whatever the text; setting one writes what the setters by name write; and a transient or a launch's value stays out
-// of the file until it is set for good.
+// of the file until it is set for good. The hotkeys (hotkey_table.h) likewise.
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -220,6 +220,75 @@ static void what_is_kept_is_not_written() {
     }
 }
 
+// The [hotkeys] a new ini is given, as every version before wrote them.
+static const char *const first_hotkeys =
+    "[hotkeys]\nfast_forward=key:GraveAccent\nfullscreen=key:F11\nsave_state=key:F5\nload_state=key:F7\n"
+    "prev_slot=key:F6\nnext_slot=key:F8\nscreenshot=key:F12\nrelease_mouse_capture=key:ScrollLock\n"
+    "begin_keyboard_capture=key:Enter\ntoggle_input_capture=mouse:3\ntoggle_mouse_capture=none\npause=key:Space\n"
+    "layout_cycle=none\nlayout_fav1=none\nlayout_fav2=none\nrecenter_head_tracking=none\nconsole_menu=key:Escape\n"
+    "perf_overlay=key:F10\n[";
+
+static void hotkeys_follow_the_text() {
+    write_ini("");
+    AppSettings s;
+    s.load();
+    s.save();
+    std::string file = read_ini(), plain;
+    for (const char c : file)
+        if (c != '\r') plain += c;
+    expect(plain.find(first_hotkeys) != std::string::npos, "a new ini's hotkeys", plain);
+    for (size_t i = 0; i < hotkey_count; ++i) {
+        const hotkey id = static_cast<hotkey>(i);
+        expect(s.get(id).to_ini() == AppSettings::default_hotkey(id).to_ini(), "a hotkey at first", std::string(hotkey_rows[i].key));
+    }
+
+    // Every hotkey and every kind of input: what is set is read, saved, and read again from the file.
+    const char *const inputs[] = {"key:F2", "mouse:4", "pad:7", "axis:4:+:0.50", "pad:3@0300aa#1:Some pad", "jbutton:5@0300aa#0:Stick",
+                                  "jhat:1:Left@0300aa#0:Stick", "jaxis:2:-:0.00:full@0300aa#0:Stick", "none"};
+    for (size_t i = 0; i < hotkey_count; ++i) {
+        const hotkey id = static_cast<hotkey>(i);
+        const std::string key(hotkey_rows[i].key);
+        for (const char *const input : inputs) {
+            const std::string before = s.get(static_cast<hotkey>((i + 1) % hotkey_count)).to_ini();
+            s.set(id, Binding::from_ini(input));
+            expect(s.get(id).to_ini() == input, "a hotkey just set", key + " " + input);
+            expect(s.get(static_cast<hotkey>((i + 1) % hotkey_count)).to_ini() == before, "another is left alone", key);
+            AppSettings on_disk;
+            on_disk.load();
+            expect(on_disk.get(id).to_ini() == input, "a hotkey in the file", key + " " + input);
+        }
+        fs::remove(ini);
+        s.set(id, Binding{});
+        expect(!fs::exists(ini), "the input it has writes nothing", key);
+        s.reset(id);
+        expect(s.get(id).to_ini() == AppSettings::default_hotkey(id).to_ini(), "a hotkey put back", key);
+    }
+
+    // A text that is no input is none, and is left as it is; a key that is no hotkey stays. The mouse-only toggle an
+    // earlier version gave the Back button loses it to the combined one, once.
+    write_ini("[hotkeys]\nunknown_one=key:A\ntoggle_mouse_capture=mouse:3\npause=key:NotAKey\nsave_state=\nlg_b=mouse:4\n");
+    s.load();
+    s.save();
+    file = read_ini();
+    expect(s.get(hotkey::pause).is_none() && s.get(hotkey::save_state).is_none(), "a text that is no input is none");
+    for (const char *const kept : {"unknown_one=key:A", "pause=key:NotAKey", "save_state=", "toggle_mouse_capture=none", "toggle_input_capture=mouse:3"})
+        expect(file.find(kept) != std::string::npos, "in the file", kept);
+    s.set(hotkey::toggle_mouse_capture, Binding::make_mouse_button(3));
+    s.load();
+    expect(s.get(hotkey::toggle_mouse_capture).to_ini() == "mouse:3", "the mouse-only toggle loses its button only once");
+
+    // A light gun's button: its own, or its mouse button while it has none.
+    expect(s.get_lightgun_binding(hotkey::lg_b).to_ini() == "mouse:4", "a light gun's button that is set");
+    expect(s.get_lightgun_binding(hotkey::lg_reload).to_ini() == "mouse:1", "a light gun's button that is not");
+
+    // A copy has its own.
+    AppSettings copy = s;
+    s.set(hotkey::pause, Binding::make_keyboard(ImGuiKey_F9));
+    expect(copy.get(hotkey::pause).is_none(), "a copy keeps its hotkeys");
+    s = copy;
+    expect(s.get(hotkey::pause).is_none(), "the copy put back");
+}
+
 // Another thread reads while this one sets.
 static void any_thread_reads() {
     write_ini("[settings]\nsnap_refresh=0\n");
@@ -267,6 +336,7 @@ int main() {
     setting_writes_as_by_name();
     a_load_uses_its_own_limit();
     what_is_kept_is_not_written();
+    hotkeys_follow_the_text();
     any_thread_reads();
 
     fs::remove_all(folder);
