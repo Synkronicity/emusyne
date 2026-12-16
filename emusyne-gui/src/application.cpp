@@ -5273,8 +5273,79 @@ void imgui_emusyne_app::wait_gpu_idle()
 #endif
 }
 
+void imgui_emusyne_app::finish_screenshot()
+{
+    if (screenshot_writer.joinable()) screenshot_writer.join();
+}
+
+// The screenshot of a picture rendered above 1x, at the size it was rendered (width and height are the console's). This
+// thread only holds the picture and names the file: the copy from the GPU, the shape and the PNG are a thread's of
+// their own, as a large one takes seconds. False, with nothing begun, for a picture at 1x.
+bool imgui_emusyne_app::start_scaled_screenshot([[maybe_unused]] u32 width, [[maybe_unused]] u32 height)
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    host_shown_display shown;
+    if (!width || !height || xbox_host_renderer->show_right_eye || !xbox_host_renderer->acquire_display(shown)) return false;
+    full_system::screenshot_file file;
+    const bool scaled = shown.sixths != host_shown_display::sixths_one;
+    const bool room = screenshots_writing.load() < 3; // each holds its whole picture in memory
+    if (!scaled || !room || !fsys->place_screenshot(file)) {
+        xbox_host_renderer->release_display(shown.slot);
+        if (!scaled || room) return false;
+        snprintf(fsys->status_msg, sizeof(fsys->status_msg), "Still saving the last screenshots");
+        fsys->status_msg_time = ImGui::GetTime();
+        return true;
+    }
+    ++screenshots_writing;
+    screenshot_writer = std::thread([this, owner = fsys, renderer = xbox_host_renderer, shown, file, width, height,
+                                     before = std::move(screenshot_writer)]() mutable {
+        // The console's whole output: black where the picture does not reach.
+        const u32 wide = NVxx_renderer::scaled(width, shown.sixths), high = NVxx_renderer::scaled(height, shown.sixths);
+        std::vector<u32> pixels;
+        bool read = false, ok = false;
+        try {
+            pixels.assign(size_t(wide) * high, 0xff000000u);
+            read = renderer->read_display(shown.slot, [&](const u32 *from) {
+                const u32 columns = std::min(wide, shown.width), rows = std::min(high, shown.height);
+                for (u32 y = 0; y < rows; ++y)
+                    for (u32 x = 0; x < columns; ++x)
+                        pixels[size_t(y) * wide + x] = NVxx::scanout_rgba(from[size_t(y) * shown.width + x]);
+            });
+        } catch (const std::bad_alloc &) {
+        }
+        renderer->release_display(shown.slot);
+        if (before.joinable()) before.join();
+        try {
+            ok = read && full_system::write_screenshot(file, double(shown.sixths) / host_shown_display::sixths_one,
+                                                       pixels.data(), wide, high);
+        } catch (const std::bad_alloc &) {
+        }
+        if (!ok) {
+            std::fprintf(stderr, "[screenshot] the picture could not be %s at %ux%u: saved at 1x\n", read ? "written" : "read",
+                         wide, high);
+            pixels.resize(size_t(width) * height);
+            ok = renderer->take_display(pixels.data(), width, width, height);
+            for (u32 &pixel : pixels) pixel = NVxx::scanout_rgba(pixel);
+            ok = full_system::write_screenshot(file, 1.0, ok ? pixels.data() : nullptr, width, height);
+        }
+        --screenshots_writing;
+        struct written { imgui_emusyne_app *app; full_system *owner; std::string path; bool ok; };
+        auto *said = new written{this, owner, file.path, ok};
+        if (!SDL_RunOnMainThread([](void *opaque) {
+                const std::unique_ptr<written> w(static_cast<written *>(opaque));
+                if (w->app->fsys == w->owner) w->owner->screenshot_written(w->path, w->ok);
+            }, said, false))
+            delete said;
+    });
+    return true;
+#else
+    return false;
+#endif
+}
+
 void imgui_emusyne_app::retire_xbox_host_renderer()
 {
+    finish_screenshot(); // it reads from the renderer
 #if EMUSYNE_HAS_CORE(pc) || EMUSYNE_HAS_CORE(xbox)
     wait_gpu_idle();
     destroy_host_display_imports();
@@ -19742,14 +19813,16 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             }
         }
 #endif
-        // The Xbox's display from the renderer: the screenshot is its newest frame.
+        // The Xbox's display from the renderer: the screenshot is its newest frame, above 1x at the size it was
+        // rendered, whether the window shows that image (host_display_ds) or the 1x copy.
 #if EMUSYNE_HAS_CORE(xbox)
-        if (fsys->screenshot && host_display_ds && xbox_host_renderer && fsys->sys &&
-            which == jsm::systems::XBOX) {
+        if (fsys->screenshot && xbox_host_renderer && fsys->sys && which == jsm::systems::XBOX) {
             const auto &display = static_cast<XBOX::core *>(fsys->sys)->pios.display.display;
             const u32 width = display.cur_output_width, height = display.cur_output_height;
-            std::vector<u32> pixels(size_t(width) * height);
-            if (xbox_host_renderer->take_display(pixels.data(), width, width, height)) {
+            std::vector<u32> pixels;
+            if (start_scaled_screenshot(width, height)) fsys->screenshot = false;
+            else if (host_display_ds && (pixels.resize(size_t(width) * height),
+                                         xbox_host_renderer->take_display(pixels.data(), width, width, height))) {
                 // X8R8G8B8 words to the RGBA the screenshot writes.
                 for (u32 &pixel : pixels) pixel = NVxx::scanout_rgba(pixel);
                 fsys->screenshot = false;
@@ -20466,6 +20539,7 @@ void imgui_emusyne_app::at_end()
     // The NV2A's and the GeForce3's host renderers stop their threads here, after their machines.
     // Never deleted, the threads ran on into the process's exit, where the driver's own statics go
     // under a pipeline still compiling (Adreno's compiler takes 20 s over one of BMT's transforms).
+    finish_screenshot();
     delete xbox_host_renderer;
     xbox_host_renderer = nullptr;
     xbox_host_renderer_core = nullptr;
