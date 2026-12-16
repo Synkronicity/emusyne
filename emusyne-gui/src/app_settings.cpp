@@ -355,7 +355,7 @@ void AppSettings::decode_values()
         const std::string key(hotkey_rows[i].key);
         std::string text = hotkeys.has(key) ? hotkeys.get(key) : std::string();
         if (text == m_hotkeys[i].text) continue;
-        m_hotkeys[i].binding = Binding::from_ini(text);
+        m_hotkeys[i].inputs = key_combination::from_ini(text);
         m_hotkeys[i].text = std::move(text);
     }
 }
@@ -1518,9 +1518,9 @@ void AppSettings::set_display_layout_fav(jsm::systems sys, u32 fav_idx, u32 layo
 // hotkey bindings
 // ---------------------------------------------------------------------------
 
-void AppSettings::set(hotkey id, const Binding &b)
+void AppSettings::set(hotkey id, const key_combination &inputs)
 {
-    const std::string key(hotkey_rows[static_cast<size_t>(id)].key), text = b.to_ini();
+    const std::string key(hotkey_rows[static_cast<size_t>(id)].key), text = inputs.to_ini();
     const auto &kept = ini_section("hotkeys");
     if (kept.has(key) && kept.get(key) == text) return;
     m_ini["hotkeys"][key] = text;
@@ -1535,9 +1535,9 @@ Binding AppSettings::default_hotkey(hotkey id)
     return {};
 }
 
-Binding AppSettings::get_lightgun_binding(hotkey id) const
+key_combination AppSettings::get_lightgun_binding(hotkey id) const
 {
-    const Binding &b = get(id);
+    const key_combination &b = get(id);
     if (!b.is_none()) return b;
     for (const lightgun_button &button : lightgun_buttons)
         if (button.id == id && button.default_mouse >= 0) return Binding::make_mouse_button(button.default_mouse);

@@ -18,6 +18,7 @@
 #include "emusyne_build_config.h"
 #include "mini/ini.h"
 #include "hotkey_table.h"
+#include "key_combination.h"
 #include "keybinding.h"
 #include "settings_table.h"
 
@@ -343,19 +344,19 @@ public:
     void set_steel_battalion_panel_rect(int port, const f32 rect[4]);
 
     // Hotkey bindings
-    // A hotkey's input, on the thread that owns the settings. It stays good until the settings change.
-    [[nodiscard]] const Binding &get(hotkey id) const
+    // A hotkey's inputs, on the thread that owns the settings. They stay good until the settings change.
+    [[nodiscard]] const key_combination &get(hotkey id) const
     {
         check_thread("hotkeys");
-        return m_hotkeys[static_cast<size_t>(id)].binding;
+        return m_hotkeys[static_cast<size_t>(id)].inputs;
     }
-    // Sets and saves it. The input the ini has already writes nothing.
-    void set(hotkey id, const Binding &b);
+    // Sets and saves them. The inputs the ini has already write nothing.
+    void set(hotkey id, const key_combination &inputs);
     void reset(hotkey id) { set(id, default_hotkey(id)); }
     // The input it has until one is chosen, its row's.
     static Binding default_hotkey(hotkey id);
     // A light gun button's binding: the user's, or its default mouse button while none is saved (lightgun_buttons).
-    Binding get_lightgun_binding(hotkey id) const;
+    key_combination get_lightgun_binding(hotkey id) const;
     // The light gun's white border, an index into lightgun_border_names.
     int get_lightgun_border() const;
     void set_lightgun_border(int border);
@@ -585,7 +586,7 @@ private:
     // The hotkeys' inputs, with the text each came from: decoded as the values are, where the text is another.
     struct kept_hotkey {
         std::string text;
-        Binding binding;
+        key_combination inputs;
     };
     std::array<kept_hotkey, hotkey_count> m_hotkeys;
     void decode_values();

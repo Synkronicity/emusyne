@@ -26,6 +26,7 @@
 #include "system/pc/pc_diagnostics.h"
 #include "xbox_auto_scale.h"
 #include "app_settings.h"
+#include "hotkey_input.h"
 #include "benchmark.h"
 #include "bios_service.h"
 #include "emu_thread.h" // GUI multithread: run advance_time on a worker; GUI thread keeps all Vulkan
@@ -366,6 +367,9 @@ struct imgui_emusyne_app {
     // A menu, popup or notice is open over a game that keeps running online: the machine sees the host's
     // input released (update_input), so the presses that work the menu do not reach the game.
     bool menu_over_running_game{};
+    hotkey_input hotkey_state; // this frame's hotkeys
+    // The Exit hotkey: powers the game off, its saves written, and ends the app. False where it was not pressed.
+    bool exit_by_hotkey(const ImGuiIO &io);
     // The Xbox on a dynamic clock: the window presents at the machine's refresh rate by the wall clock (frame n at
     // the epoch plus n frames), the newest image or the last again, never waiting for the machine's frame.
     u64 vblank_present_epoch_ns{}, vblank_present_n{};

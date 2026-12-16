@@ -370,43 +370,51 @@ static void name_device(Binding &b, int device)
     b.device = {d.guid, d.ordinal, d.name};
 }
 
-Binding Binding::capture_any(int port_pad)
+// A wait for an input this frame. True as one begins: the devices' axes are where they rest from here.
+static bool wait_for_input()
 {
-    // A wait that began this frame: the devices' axes are where they rest from here.
     const bool fresh = g_capture_frame < ImGui::GetFrameCount() - 1;
     g_capture_frame = ImGui::GetFrameCount();
-    // Keyboard — scan all named keys, skip gamepad virtual keys
+    return fresh;
+}
+
+static bool modifier_key(ImGuiKey k)
+{
+    return k >= ImGuiKey_LeftCtrl && k <= ImGuiKey_RightSuper;
+}
+
+// The keyboard's and the mouse's inputs pressed this frame. Ctrl, Shift, Alt and Super, either side's, are one key each,
+// ImGui's "ModCtrl" and so on; left out where `modifiers` is false.
+// Mouse buttons live INSIDE the named-key range (ImGuiKey_MouseLeft..MouseWheelY) in modern ImGui.
+// Exclude them from the KEYBOARD scan: otherwise a click -- especially the left-click that armed the
+// bind slot, or any stray click while a slot is left armed -- gets captured as key:MouseLeft and
+// silently overwrites the real binding. Mouse buttons are captured by the dedicated loop below.
+// There LEFT (button 0) is skipped: it's the UI interaction button, so the very click that opens a
+// "bind" slot (or clears it, or any stray click) would otherwise be captured as the binding.
+// Right/middle/X1/X2 remain bindable.
+template <typename F>
+static void keys_and_mouse_pressed(bool modifiers, F &&take)
+{
     for (ImGuiKey k = ImGuiKey_NamedKey_BEGIN; k < ImGuiKey_NamedKey_END; k = (ImGuiKey)(k + 1)) {
         if (k >= ImGuiKey_GamepadStart && k <= ImGuiKey_GamepadRStickDown) continue;
-        // Mouse buttons live INSIDE the named-key range (ImGuiKey_MouseLeft..MouseWheelY) in modern ImGui.
-        // Exclude them from the KEYBOARD scan: otherwise a click -- especially the left-click that armed the
-        // bind slot, or any stray click while a slot is left armed -- gets captured as key:MouseLeft and
-        // silently overwrites the real binding. Mouse buttons are captured by the dedicated loop below.
         if (k >= ImGuiKey_MouseLeft && k <= ImGuiKey_MouseWheelY) continue;
-        // Skip bare modifier keys as sole binding (use them in combination later)
-        if (k == ImGuiKey_LeftCtrl  || k == ImGuiKey_RightCtrl  ||
-            k == ImGuiKey_LeftShift || k == ImGuiKey_RightShift ||
-            k == ImGuiKey_LeftAlt   || k == ImGuiKey_RightAlt   ||
-            k == ImGuiKey_LeftSuper || k == ImGuiKey_RightSuper) continue;
-        if (ImGui::IsKeyPressed(k, /*repeat=*/false))
-            return make_keyboard(k);
+        if (!modifiers && k >= ImGuiKey_ReservedForModCtrl && k <= ImGuiKey_ReservedForModSuper) continue;
+        if (!modifier_key(k) && ImGui::IsKeyPressed(k, /*repeat=*/false)) take(Binding::make_keyboard(k));
     }
-    // Mouse buttons. Skip LEFT (button 0): it's the UI interaction button, so the very click that opens a
-    // "bind" slot (or clears it, or any stray click) would otherwise be captured as the binding.
-    // Right/middle/X1/X2 remain bindable.
-    for (int m = 1; m < 5; m++) {
-        if (ImGui::IsMouseClicked(m, /*repeat=*/false))
-            return make_mouse_button(m);
-    }
-    // Controllers: a button just pressed, a hat pushed, or an axis moved well away from where it rested when the
-    // wait began. An axis bound as a button holds past halfway between that rest and the end it moved to.
-    const gp::captured_input in = gp::capture(fresh);
+    for (int m = 1; m < 5; m++)
+        if (ImGui::IsMouseClicked(m, /*repeat=*/false)) take(Binding::make_mouse_button(m));
+}
+
+// A controller's: a button just pressed, a hat pushed, or an axis moved well away from where it rested when the
+// wait began. An axis bound as a button holds past halfway between that rest and the end it moved to.
+static Binding from_captured(const gp::captured_input &in, int port_pad)
+{
     Binding b;
     switch (in.kind) {
         case gp::captured_input::none:
             return b;
         case gp::captured_input::pad_button:
-            b = make_gamepad_button(in.index);
+            b = Binding::make_gamepad_button(in.index);
             break;
         case gp::captured_input::joy_button:
             b.source = BindingSource::JoystickButton;
@@ -420,7 +428,7 @@ Binding Binding::capture_any(int port_pad)
         case gp::captured_input::pad_axis:
         case gp::captured_input::joy_axis: {
             const float threshold = in.positive ? (in.rest + 1.0f) * 0.5f : (1.0f - in.rest) * 0.5f;
-            b = make_gamepad_axis(in.index, in.positive, std::round(threshold * 100.0f) / 100.0f);
+            b = Binding::make_gamepad_axis(in.index, in.positive, std::round(threshold * 100.0f) / 100.0f);
             if (in.kind == gp::captured_input::joy_axis) b.source = BindingSource::JoystickAxis;
             b.axis_full = in.rest < -0.5f || in.rest > 0.5f;
             break;
@@ -429,4 +437,30 @@ Binding Binding::capture_any(int port_pad)
     const bool gamepad = in.kind == gp::captured_input::pad_button || in.kind == gp::captured_input::pad_axis;
     if (!gamepad || (port_pad >= 0 && in.pad != port_pad)) name_device(b, in.device);
     return b;
+}
+
+Binding Binding::capture_any(int port_pad)
+{
+    const bool fresh = wait_for_input();
+    Binding first;
+    keys_and_mouse_pressed(true, [&](const Binding &b) { if (first.is_none()) first = b; });
+    // The controllers are asked all the same on a fresh wait: their axes rest where it began.
+    if (!first.is_none() && !fresh) return first;
+    const gp::captured_input in = gp::capture(fresh);
+    return first.is_none() ? from_captured(in, port_pad) : first;
+}
+
+std::vector<std::pair<Binding, int>> Binding::capture_all()
+{
+    const bool fresh = wait_for_input();
+    std::vector<std::pair<Binding, int>> all;
+    static constexpr struct { ImGuiKey left, right, either; } sides[] = {
+        {ImGuiKey_LeftCtrl, ImGuiKey_RightCtrl, ImGuiMod_Ctrl}, {ImGuiKey_LeftShift, ImGuiKey_RightShift, ImGuiMod_Shift},
+        {ImGuiKey_LeftAlt, ImGuiKey_RightAlt, ImGuiMod_Alt}, {ImGuiKey_LeftSuper, ImGuiKey_RightSuper, ImGuiMod_Super}};
+    for (const auto &side : sides)
+        if (ImGui::IsKeyPressed(side.either, false) || ImGui::IsKeyPressed(side.left, false) || ImGui::IsKeyPressed(side.right, false))
+            all.emplace_back(make_keyboard(side.either), -1);
+    keys_and_mouse_pressed(false, [&](const Binding &b) { all.emplace_back(b, -1); });
+    for (const gp::captured_input &in : gp::capture_all(fresh)) all.emplace_back(from_captured(in, -1), in.pad);
+    return all;
 }
