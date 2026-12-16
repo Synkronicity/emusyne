@@ -424,6 +424,34 @@ void poll_profile() {
     if (first.live && pthread_equal(first.owner, pthread_self())) pc_profile::session.poll(first.vcpu);
 }
 
+// hv_vcpus_exit holds an unfair lock of the framework's, and macOS kills a process whose thread takes such a lock twice,
+// with no message. A vCPU's guest code calls it too (kick), and may leave the VM in the middle: a request its own thread
+// then makes in the run loop, or a handler's, goes by way of another thread.
+static thread_local volatile bool asking_exit{};
+// Requests on their way by another thread, each using its vCPU's handle: shutdown waits for them.
+static std::atomic<unsigned> requests_queued{};
+struct queued_request {
+    ~queued_request() { requests_queued.fetch_sub(1, std::memory_order_release); }
+};
+static void request_again(unsigned index, dispatch_function_t again, int64_t delay_ns) {
+    requests_queued.fetch_add(1, std::memory_order_relaxed);
+    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, delay_ns), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
+                     reinterpret_cast<void *>(static_cast<uintptr_t>(index)), again);
+}
+static bool ask_exit(unsigned index, std::atomic<bool> &queued, dispatch_function_t again) {
+    if (asking_exit) {
+        if (!queued.exchange(true)) request_again(index, again, 0);
+        return true;
+    }
+    hv_vcpu_t target = vcpu_records[index].vcpu;
+    asking_exit = true;
+    const bool asked = hv_vcpus_exit(&target, 1) == HV_SUCCESS;
+    asking_exit = false;
+    return asked;
+}
+static void kick_again(void *context);
+static void flush_again(void *context);
+
 static std::map<int64_t, uint64_t> svc_census;
 static std::map<uint64_t, uint64_t> sysreg_sites;
 static std::atomic<uint64_t> demand_maps{}, linear_fills{}, linear_reflects{}, sysreg_traps{}, forced_exits{};
@@ -1017,11 +1045,11 @@ void woke() {
 bool kick(unsigned vcpu) {
     if (vcpu_count < 2 || vcpu >= vcpus_created) return false;
     signals[vcpu].kicked.store(true, std::memory_order_release);
-    hv_vcpu_t target = vcpu_records[vcpu].vcpu;
-    return hv_vcpus_exit(&target, 1) == HV_SUCCESS;
+    return ask_exit(vcpu, signals[vcpu].rekick_queued, &kick_again);
 }
 
 static void kick_again(void *context) {
+    const queued_request request;
     const auto index = static_cast<unsigned>(reinterpret_cast<uintptr_t>(context));
     signals[index].rekick_queued.store(false);
     if (vm_live && signals[index].kicked.load()) {
@@ -1036,8 +1064,7 @@ static void request_flush() {
     const unsigned created = vcpus_created.load(std::memory_order_acquire);
     for (unsigned index = 0; index < created && index < max_vcpus; ++index) {
         signals[index].flush.store(true, std::memory_order_seq_cst);
-        hv_vcpu_t target = vcpu_records[index].vcpu;
-        hv_vcpus_exit(&target, 1);
+        ask_exit(index, signals[index].reflush_queued, &flush_again);
     }
 }
 
@@ -1062,6 +1089,7 @@ void settle_resident_edits() {
 }
 
 static void flush_again(void *context) {
+    const queued_request request;
     const auto index = static_cast<unsigned>(reinterpret_cast<uintptr_t>(context));
     signals[index].reflush_queued.store(false);
     if (vm_live && signals[index].flush.load()) {
@@ -1080,10 +1108,7 @@ static void take_flush(hv_vcpu_t &cpu, unsigned index) {
     const bool redirected = pc == reinterpret_cast<uint64_t>(&el1_checkpoint_tlbi) ||
                             pc == reinterpret_cast<uint64_t>(&el1_checkpoint_tlbi_is);
     if (!redirected && in_exception_stub(pc)) {
-        if (!s.reflush_queued.exchange(true))
-            dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_USEC),
-                             dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
-                             reinterpret_cast<void *>(static_cast<uintptr_t>(index)), &flush_again);
+        if (!s.reflush_queued.exchange(true)) request_again(index, &flush_again, 5 * NSEC_PER_USEC);
         return;
     }
     if (!s.flush.exchange(false, std::memory_order_acquire)) return;
@@ -1106,9 +1131,7 @@ static void take_kick(hv_vcpu_t &cpu, unsigned index) {
     if (in_runtime_lock || in_exception_stub(pc)) {
         if (!s.rekick_queued.exchange(true)) {
             ++kick_retries;
-            dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_USEC),
-                             dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
-                             reinterpret_cast<void *>(static_cast<uintptr_t>(index)), &kick_again);
+            request_again(index, &kick_again, 5 * NSEC_PER_USEC);
         }
         return;
     }
@@ -1514,6 +1537,13 @@ bool shutdown() {
             std::fprintf(stderr, "[el1] shutdown waits for every other vCPU's thread to end\n");
             return false;
         }
+    for (const uint64_t from = mach_absolute_time(); requests_queued.load(std::memory_order_acquire);) {
+        if (mach_absolute_time() - from > 24000000) { // a second at 24 MHz
+            std::fprintf(stderr, "[el1] shutdown: a request to a vCPU, sent by way of another thread, has not ended\n");
+            return false;
+        }
+        usleep(10);
+    }
     if (first.live) {
         pc_profile::session.stop(first.vcpu);
         const auto rc = hv_vcpu_destroy(first.vcpu);
