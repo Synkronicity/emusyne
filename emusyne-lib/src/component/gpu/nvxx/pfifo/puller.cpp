@@ -113,7 +113,8 @@ struct core::burst_verify_state {
     u64 may_hold{};
     std::vector<std::pair<size_t, size_t>> ranges; // byte ranges of graphics compared as bytes
     size_t padding{};
-    explicit burst_verify_state(u32 every_nth) : every(every_nth) {
+    const std::array<u8, 0x800> &owners; // the core's method_owner
+    burst_verify_state(u32 every_nth, const std::array<u8, 0x800> &method_owner) : every(every_nth), owners(method_owner) {
         alignas(graphics) static unsigned char zeros[sizeof(graphics)], ones[sizeof(graphics)];
         std::memset(zeros, 0, sizeof zeros);
         std::memset(ones, 0xff, sizeof ones);
@@ -158,10 +159,19 @@ struct core::burst_verify_state {
         std::fprintf(stderr, "[burst-verify] verified runs ended:");
         for (size_t i = 0; i < stops.size(); ++i)
             std::fprintf(stderr, "%s %s %llu", i ? "," : "", stop_names[i], static_cast<unsigned long long>(stops[i]));
-        std::fprintf(stderr, "; the renderer might hold before %llu words\n[burst-verify] words by method:",
+        std::fprintf(stderr, "; the renderer might hold before %llu words\n[burst-verify] words by method/owner:",
                      static_cast<unsigned long long>(may_hold));
         for (size_t i = 0; i < method_words.size(); ++i)
-            if (method_words[i]) std::fprintf(stderr, " %04zx:%llu", i * 4, static_cast<unsigned long long>(method_words[i]));
+            if (method_words[i])
+                std::fprintf(stderr, " %04zx/%u:%llu", i * 4, owners[i], static_cast<unsigned long long>(method_words[i]));
+        // Methods a burst may take that ran here (they have an owner) and were never verified in one.
+        std::fprintf(stderr, "\n[burst-verify] run but never verified in a burst, method/owner:");
+        for (size_t i = 0; i < method_words.size(); ++i) {
+            const u8 owner = owners[i];
+            if (!method_words[i] && burst_state_method(static_cast<u32>(i * 4)) &&
+                (owner == 1 || owner == 2 || owner == 3 || owner == 5))
+                std::fprintf(stderr, " %04zx/%u", i * 4, owner);
+        }
         std::fprintf(stderr, "\n");
     }
 };
@@ -236,7 +246,7 @@ u32 core::puller_burst(u32 subchannel, u32 method, bool increments, const u8 *by
             const char *every = test_env("XBOX_TEST_BURST_VERIFY");
             return every ? static_cast<u32>(std::max(1l, std::strtol(every, nullptr, 10))) : 0u;
         }();
-        if (verify_every && !burst_verify) burst_verify = std::make_shared<burst_verify_state>(verify_every);
+        if (verify_every && !burst_verify) burst_verify = std::make_shared<burst_verify_state>(verify_every, method_owner);
         taken = burst_verify ? puller_burst_state_verified(subchannel, object_class, method, bytes, word_count)
                              : puller_burst_state(subchannel, object_class, method, bytes, word_count);
 #else

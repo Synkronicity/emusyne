@@ -642,7 +642,6 @@ private:
     // (puller_method) from the state it started on, and the two results compared byte for byte (PGRAPH, the methods'
     // owners, the draw state serial) with the words taken; the first difference aborts.
     struct burst_verify_state;
-    std::shared_ptr<burst_verify_state> burst_verify;
     u32 puller_burst_state_verified(u32 subchannel, u32 object_class, u32 method, const u8 *bytes, u32 word_count);
 #endif
     // A method a run of state words may take on its own handler (puller_burst_state): none that holds the
@@ -818,6 +817,9 @@ private:
     bool pgraph_apply(u32 subchannel, u32 method, u32 parameter);
     std::array<u8, 0x800> method_owner{};
     u64 draw_state_serial{1};
+#if EMUSYNE_TEST_ENV
+    std::shared_ptr<burst_verify_state> burst_verify; // after method_owner, which it reads as it ends
+#endif
     // The Kelvin methods that carry vertices or begin and end a draw, and NOP: SET_BEGIN_END,
     // ARRAY_ELEMENT16/32, DRAW_ARRAYS, INLINE_ARRAY. The SET_VERTEX_DATA forms are not among them:
     // the current values they set are the constants of attributes the arrays leave out.
