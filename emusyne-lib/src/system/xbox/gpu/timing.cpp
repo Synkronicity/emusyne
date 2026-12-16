@@ -97,7 +97,7 @@ void core::advance_gpu(u64 now) {
             if (catcher_armed && catcher_pending) {
                 catcher_pending = false;
                 catcher_take(catcher_scanout_at);
-            } else if (catcher_armed && !catcher_caught && gpu.pcrtc.start != catcher_taken_start) {
+            } else if (catcher_armed && !catcher_caught && gpu.scanout_starts != catcher_taken_flips) {
                 ++catcher_counts[1];
                 catcher_caught = true;
                 catcher_take(catcher_scanout_at);
@@ -110,7 +110,7 @@ void core::advance_gpu(u64 now) {
             if (catcher_armed) {
                 catcher_armed = false;
                 if (!catcher_caught) {
-                    if (gpu.pcrtc.start != catcher_taken_start) ++catcher_counts[2];
+                    if (gpu.scanout_starts != catcher_taken_flips) ++catcher_counts[2];
                     catcher_take(at);
                 }
             }
@@ -182,7 +182,7 @@ u64 core::catcher_host_ns(u64 at) const {
 
 void core::catcher_take(u64 at) {
     if (gpu.host.renderer.seal_due) gpu.host.renderer.seal_due->store(catcher_host_ns(at), std::memory_order_relaxed);
-    catcher_taken_start = gpu.pcrtc.start;
+    catcher_taken_flips = gpu.scanout_starts;
     const jsm::stall::scope timed("display seal");
     gpu.seal_display(scanned_geometry());
 }

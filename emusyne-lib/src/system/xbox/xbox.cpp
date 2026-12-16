@@ -396,7 +396,7 @@ void core::reset() {
     catcher_late_handler_field = 0;
     catcher_announced = false;
     catcher_disarm();
-    catcher_taken_start = ~0u;
+    catcher_taken_flips = ~0ull;
     catcher_logged_at = 0;
     gpu_renderer_poll_at = 0;
     set_frame_rate(60); // the encoder's registers clear below
