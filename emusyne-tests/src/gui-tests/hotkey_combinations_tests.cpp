@@ -15,6 +15,12 @@
 #include "imgui.h"
 
 namespace fs = std::filesystem;
+// ImGui's own names for the Ctrl key: on a Mac it takes Ctrl for Super, and Cmd for Ctrl.
+#if defined(__APPLE__)
+static constexpr const char *right_ctrl_text = "key:RightSuper", *either_ctrl_text = "key:ModSuper";
+#else
+static constexpr const char *right_ctrl_text = "key:RightCtrl", *either_ctrl_text = "key:ModCtrl";
+#endif
 static int failures = 0;
 
 static void expect(bool ok, const std::string &what, const std::string &detail = {}) {
@@ -52,7 +58,7 @@ static void texts() {
     expect(key_combination::from_ini("key:Ctrl + key:Q").display_name() == "Ctrl + Q", "a name", key_combination::from_ini("key:Ctrl + key:Q").display_name());
     expect(key_combination::from_ini("key:Ctrl + key:Q").key() == ImGuiKey_Q, "the key that is no modifier");
     expect(key_combination{}.display_name() == "(none)" && key_combination{}.is_none(), "none");
-    expect(key_combination::from_ini("key:Ctrl + key:Q").contains(key_combination::from_ini("key:RightCtrl")), "Ctrl is either side's");
+    expect(key_combination::from_ini("key:Ctrl + key:Q").contains(key_combination::from_ini(right_ctrl_text)), "Ctrl is either side's");
     expect(!key_combination::from_ini("key:A + key:B").contains(key_combination::from_ini("key:B + key:A")), "a combination does not contain itself");
 }
 
@@ -218,7 +224,7 @@ static void choosing() {
     ImGui::EndFrame();
     key(ImGuiKey_LeftCtrl, true);
     begin_frame();
-    is(Binding::capture_any().to_ini(), "key:ModCtrl", "one input: Ctrl");
+    is(Binding::capture_any().to_ini(), either_ctrl_text, "one input: Ctrl");
     ImGui::EndFrame();
     key(ImGuiKey_LeftCtrl, false);
     button(SDL_GAMEPAD_BUTTON_START, true);
