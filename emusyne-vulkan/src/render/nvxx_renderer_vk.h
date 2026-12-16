@@ -545,6 +545,9 @@ private:
         // Above 1x, the clip's edges in the image's pixels and half a sample at 1x (nvxx_stage.glsl texture_stage).
         f32 edges[4];
         f32 edge_half;
+        // Above 1x, for a pass that reads render targets (nvxx.vert pass_coordinates): each stage's, width, height << 16 and
+        // bit 31 for coordinates in texels; 0 for a stage that reads none. Pushed for such a pass only.
+        u32 pass_sizes[4];
     };
     // nvxx.vert's and nvxx.frag's explicit offsets.
     static_assert(offsetof(draw_push, depth_rcp) == 60 && offsetof(draw_push, viewport) == 64 && offsetof(draw_push, wrap) == 72 &&

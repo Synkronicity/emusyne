@@ -50,6 +50,7 @@ layout(push_constant) uniform Push {
 #endif
     layout(offset = 60) float depth_rcp; // 1 / depth_scale, rounded once
     layout(offset = 96) float edge_half; // above 1x, half the image's pixels in one of the card's
+    uint pass_sizes[4]; // the pictures a pass reads (pass_coordinates)
 #ifdef NVXX_CYLINDER_WRAP
     // The draw's cylinder-wrapped coordinates, 4 bits a stage (s, t, r, q), and its first index.
     layout(offset = 72) uint wrap;
@@ -63,31 +64,63 @@ layout(set=1,binding=7) readonly buffer LineSegments { uvec2 segments[]; };
 layout(set=1,binding=12) readonly buffer Indices { uint indices[]; };
 #endif
 
-// A pass that draws one picture from another (a glow's, a scene's copy) above 1x. Every target has as many times the
-// pixels, so the pass is the one the title would draw at that size: its half pixel and the steps between its reads are the
-// image's own pixels and texels, not the card's. A shrink's reads, each a blend of 2x2 a texel from the next, tile 4x4 and
-// leave no gaps; and the picture does not move by half of the card's pixel with each pass.
-// (at: the vertex; xy: its place, moved to the edge or not; from: the place its coordinates go with. line_width has the
-// draw's first vertex.) Coordinates that do not run across the target from its corner, give or take a fifth of it (two or
-// three texels of the smallest pictures), are the title's, at the place the vertex has now.
-vec4 pass_coordinates(uint at, vec2 xy, vec2 from, uint stage) {
-    const uint first = uint(pc.line_width) * 9u, records = (pc.flags >> 18) & 7u;
+// A pass that draws one picture from another above 1x: a glow's, a scene's copy. Every target has as many times the pixels,
+// so the pass is the one the title would draw at that size. Its half pixel, where its rectangle begins at one (Direct3D's
+// 0.5, or -0.5), is the image's; and where it reads a whole picture a few texels aside, as a glow's taps do, so are those
+// steps. A shrink's reads, each a blend of 2x2 a texel from the next, then tile 4x4 as on the card and leave no gaps, and
+// the picture does not move by half of the card's pixel with each pass. A part of a picture read, a zoom, a shape that is
+// no rectangle: the title's own.
+struct screen_pass { bool is; vec2 corner, e1; uint other; float area; };
+vec4 pass_coordinates(screen_pass p, uint at, vec2 xy, vec2 from, uint stage) {
+    const uint first = uint(pc.line_width) * 9u;
     const vec4 here = transformed[at + 4u + stage];
-    const vec2 p0 = transformed[first].xy, e1 = transformed[first + 9u].xy - p0;
     const vec2 t0 = transformed[first + 4u + stage].xy, d1 = transformed[first + 9u + 4u + stage].xy - t0;
-    const float finer = 2.0 * pc.edge_half;
-    for (uint k = 2u; k < records; ++k) {
-        const vec2 e2 = transformed[first + k * 9u].xy - p0, d2 = transformed[first + k * 9u + 4u + stage].xy - t0;
-        const float area = e1.x * e2.y - e1.y * e2.x;
-        if (abs(area) < 1.0) continue;
-        const vec2 gx = (d1 * e2.y - d2 * e1.y) / area, gy = (d2 * e1.x - d1 * e2.x) / area;
-        const vec2 offset = here.xy + gx * (0.5 - from.x) + gy * (0.5 - from.y); // at the first pixel's centre
+    const vec2 e2 = transformed[first + p.other * 9u].xy - transformed[first].xy;
+    const vec2 d2 = transformed[first + p.other * 9u + 4u + stage].xy - t0;
+    const vec2 gx = (d1 * e2.y - d2 * p.e1.y) / p.area, gy = (d2 * p.e1.x - d1 * e2.x) / p.area;
+    // The rectangle's half pixel, as the image's.
+    const vec2 half_pixel = p.corner - trunc(p.corner);
+    const vec2 moved = mix(vec2(0.0), half_pixel, equal(abs(half_pixel), vec2(0.5))) * (1.0 - 0.5 / pc.edge_half);
+    const vec2 by = xy - from + moved;
+    vec2 t = here.xy + gx * by.x + gy * by.y;
+    // The step: the coordinate at the rectangle's corner, of a picture read whole (pass_sizes: width, height, its texels
+    // the coordinate's units or not; 0 for one that is no render target).
+    const uint size = pc.pass_sizes[stage];
+    if (size != 0u) {
+        const vec2 texels = vec2(size & 0x7fffu, (size >> 16) & 0x7fffu);
+        const vec2 unit = (size & 0x80000000u) != 0u ? vec2(1.0) : 1.0 / texels;
+        const vec2 to_corner = p.corner - trunc(transformed[first].xy * 16.0) / 16.0;
+        const vec2 step = t0 + gx * to_corner.x + gy * to_corner.y;
         const vec2 across = abs(gx) * pc.surface_size.x + abs(gy) * pc.surface_size.y;
-        if (any(greaterThan(abs(offset), 0.2 * across)))
-            return vec4(here.xy + gx * (xy.x - from.x) + gy * (xy.y - from.y), here.zw);
-        return vec4(gx * (xy.x - 0.5 / finer) + gy * (xy.y - 0.5 / finer) + offset / finer, here.zw);
+        const bvec2 whole = lessThan(abs(across / (unit * texels) - 1.0), vec2(0.005));
+        const bvec2 near = lessThanEqual(abs(step / unit), min(vec2(8.0), 0.25 * texels));
+        t -= mix(vec2(0.0), step * (1.0 - 0.5 / pc.edge_half), bvec2(whole.x && near.x, whole.y && near.y));
     }
-    return here;
+    return vec4(t, here.zw);
+}
+screen_pass find_pass() {
+    const uint first = uint(pc.line_width) * 9u, records = (pc.flags >> 18) & 7u;
+    screen_pass p = screen_pass(false, vec2(0.0), vec2(0.0), 0u, 0.0);
+    vec2 low = vec2(1e9), high = vec2(-1e9);
+    for (uint k = 0u; k < records; ++k) {
+        const vec2 xy = trunc(transformed[first + k * 9u].xy * 16.0) / 16.0;
+        low = min(low, xy);
+        high = max(high, xy);
+    }
+    for (uint k = 0u; k < records; ++k) {
+        const vec4 at = transformed[first + k * 9u];
+        const vec2 xy = trunc(at.xy * 16.0) / 16.0;
+        if (at.w != 1.0 || (xy.x != low.x && xy.x != high.x) || (xy.y != low.y && xy.y != high.y)) return p;
+    }
+    p.corner = low;
+    p.e1 = transformed[first + 9u].xy - transformed[first].xy;
+    for (uint k = 2u; k < records && !p.is; ++k) {
+        const vec2 e2 = transformed[first + k * 9u].xy - transformed[first].xy;
+        p.area = p.e1.x * e2.y - p.e1.y * e2.x;
+        p.other = k;
+        p.is = abs(p.area) >= 1.0;
+    }
+    return p;
 }
 
 void main() {
@@ -213,11 +246,14 @@ void main() {
     v_diffuse = transformed[at + 1u] * q;
     v_specular = transformed[at + 2u] * q;
     v_fog = transformed[at + 3u] * q;
-    if ((pc.flags & 0x1c0000u) != 0u && p.w == 1.0) {
-        v_tex0 = pass_coordinates(at, xy, xy - v_snap, 0u);
-        v_tex1 = pass_coordinates(at, xy, xy - v_snap, 1u);
-        v_tex2 = pass_coordinates(at, xy, xy - v_snap, 2u);
-        v_tex3 = pass_coordinates(at, xy, xy - v_snap, 3u);
+    const bool drawn_from_target = (pc.flags & 0x1c0000u) != 0u;
+    screen_pass pass;
+    if (drawn_from_target) pass = find_pass();
+    if (drawn_from_target && pass.is) {
+        v_tex0 = pass_coordinates(pass, at, xy, xy - v_snap, 0u);
+        v_tex1 = pass_coordinates(pass, at, xy, xy - v_snap, 1u);
+        v_tex2 = pass_coordinates(pass, at, xy, xy - v_snap, 2u);
+        v_tex3 = pass_coordinates(pass, at, xy, xy - v_snap, 3u);
     } else {
         v_tex0 = transformed[at + 4u] * q;
         v_tex1 = transformed[at + 5u] * q;
