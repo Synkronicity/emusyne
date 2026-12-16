@@ -16,6 +16,7 @@ enum class setting_kind : u8 {
     whole,    // i32
     size,     // u32
     real,     // f32
+    real_4,   // f32, written with four decimals
 };
 
 #define EMUSYNE_SETTINGS(row) \
@@ -47,6 +48,9 @@ enum class setting_kind : u8 {
     row(perf_average, "settings", "perf_average", whole, 3) \
     row(perf_graph, "settings", "perf_graph", whole, 0) \
     row(perf_log, "settings", "perf_log", whole, 1) \
+    row(perf_numbers, "settings", "perf_numbers", whole, 1) \
+    row(perf_overlay, "settings", "perf_overlay", whole, 0) \
+    row(perf_overlay_shown, "settings", "perf_overlay_shown", yes_no, false) \
     row(persistent_store_sync_interval_ms, "settings", "persistent_store_sync_interval_ms", whole, 10000) \
     row(persistent_store_sync_on_pause, "settings", "persistent_store_sync_on_pause", yes_no, true) \
     row(recent_limit, "settings", "recent_limit", whole, 20) \
@@ -64,7 +68,7 @@ enum class setting_kind : u8 {
     row(stick_as_dpad, "settings", "stick_as_dpad", yes_no, true) \
     row(trace_log, "settings", "trace_log", whole, 0) \
     row(ui_theme, "settings", "ui_theme", whole, 1) \
-    row(virtual_scale, "settings", "virtual_scale", real, 0.70f) \
+    row(virtual_scale, "settings", "virtual_scale", real_4, 0.70f) \
     row(xr_convergence, "settings", "xr_convergence", whole, 100) \
     row(xr_depth, "settings", "xr_depth", whole, 350) \
     row(xr_screen, "settings", "xr_screen", whole, 220)

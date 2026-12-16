@@ -13,7 +13,6 @@
 
 namespace {
 // Kept once the notice has shown (steel_battalion_guide_offered was kept as it was raised, also where nothing drew it).
-constexpr const char *shown_key = "steel_battalion_guide_shown";
 #if EMUSYNE_HAS_CORE(xbox)
 // Steel Battalion and Steel Battalion: Line of Contact (xbox_titles.cpp).
 constexpr std::array<u32, 2> steel_battalion_titles{0x43430002, 0x43430009};
@@ -34,7 +33,7 @@ void imgui_emusyne_app::update_steel_battalion_notice() {
         n = {};
         n.for_machine = machine;
         n.for_title = title;
-        n.checked = xbox && settings.get_setting_bool(shown_key, false);
+        n.checked = xbox && settings.get<setting::steel_battalion_guide_shown>();
     }
     if (n.checked || !xbox) return;
     if (!fsys->machine || !fsys->machine->devices) return;
@@ -66,8 +65,8 @@ void imgui_emusyne_app::answer_steel_battalion_notice(steel_battalion_answer ans
 
 void imgui_emusyne_app::render_steel_battalion_notice() {
     update_steel_battalion_notice();
-    if (steel_battalion_notice.open && !settings.get_setting_bool(shown_key, false))
-        settings.set_setting_bool(shown_key, true); // shown this frame: a window or the console's panel
+    if (steel_battalion_notice.open && !settings.get<setting::steel_battalion_guide_shown>())
+        settings.set<setting::steel_battalion_guide_shown>(true); // shown this frame: a window or the console's panel
     console.render_steel_battalion_notice(*this); // the console interface's panel, or its pause given back
     if (console.active || !steel_battalion_notice.open) return;
     const ImGuiViewport *viewport = ImGui::GetMainViewport();

@@ -39,8 +39,9 @@ static u32 by_name(const AppSettings &s) {
     if constexpr (row.kind == setting_kind::yes_no) return setting_bits(s.get_setting_bool(key.c_str(), row.initial != 0));
     else if constexpr (row.kind == setting_kind::yes_if_1) return setting_bits(s.get_setting_string(key.c_str(), "") == "1");
     else if constexpr (row.kind == setting_kind::whole) return setting_bits(s.get_setting_int(key.c_str(), setting_from_bits<i32>(row.initial)));
-    else if constexpr (row.kind == setting_kind::real) return setting_bits(s.get_setting_float(key.c_str(), setting_from_bits<f32>(row.initial)));
-    else return s.get_audio_output_rate();
+    else if constexpr (row.kind == setting_kind::real || row.kind == setting_kind::real_4)
+        return setting_bits(s.get_setting_float(key.c_str(), setting_from_bits<f32>(row.initial)));
+    else try { return static_cast<u32>(std::stoul(s.get_setting_string(key.c_str(), ""))); } catch (...) { return row.initial; }
 }
 
 template <typename F, size_t... i>
@@ -52,7 +53,14 @@ static void expect_as_by_name(const AppSettings &s, const std::string &when) {
     each_setting([&]<setting id>() {
         const std::string key(setting_rows[static_cast<size_t>(id)].key);
         expect(setting_bits(s.get<id>()) == by_name<id>(s), "a value is what its getter by name reads", key + " " + when);
-        expect(s.is_set(id) == (s.get_setting_string(key.c_str(), "\x01") != "\x01"), "is_set", key + " " + when);
+        // A text that is a value reads the same whatever the default.
+        constexpr setting_kind kind = setting_rows[static_cast<size_t>(id)].kind;
+        const bool value = kind == setting_kind::yes_if_1 ? s.get_setting_string(key.c_str(), "\x01") != "\x01"
+                         : kind == setting_kind::size ? by_name<id>(s) != 0
+                         : kind == setting_kind::real || kind == setting_kind::real_4
+                             ? setting_bits(s.get_setting_float(key.c_str(), 1.5f)) == setting_bits(s.get_setting_float(key.c_str(), 2.5f))
+                             : s.get_setting_int(key.c_str(), 1) == s.get_setting_int(key.c_str(), 2);
+        if (kind != setting_kind::size || value) expect(s.is_set(id) == value, "is_set", key + " " + when);
     });
 }
 
@@ -148,14 +156,33 @@ static void setting_writes_as_by_name() {
         expect(files[0].find("Kept As It Is") != std::string::npos, "a key we do not know stays", what);
     };
     both("yes_no", [](AppSettings &s) { s.set<setting::snap_refresh>(true); }, [](AppSettings &s) { s.set_setting_bool("snap_refresh", true); });
-    both("yes_if_1", [](AppSettings &s) { s.set<setting::sram_in_saves_dir>(true); }, [](AppSettings &s) { s.set_sram_in_saves_dir_global(true); });
+    both("yes_if_1", [](AppSettings &s) { s.set<setting::sram_in_saves_dir>(true); }, [](AppSettings &s) { s.set_setting_string("sram_in_saves_dir", "1"); });
     both("whole", [](AppSettings &s) { s.set<setting::perf_log>(-7); }, [](AppSettings &s) { s.set_setting_int("perf_log", -7); });
-    both("size", [](AppSettings &s) { s.set<setting::audio_output_rate>(48000); }, [](AppSettings &s) { s.set_audio_output_rate(48000); });
+    both("size", [](AppSettings &s) { s.set<setting::audio_output_rate>(48000); }, [](AppSettings &s) { s.set_setting_string("audio_output_rate", "48000"); });
+    both("real_4", [](AppSettings &s) { s.set<setting::virtual_scale>(0.9f); }, [](AppSettings &s) { s.set_setting_string("virtual_scale", "0.9000"); });
     for (const f32 value : {0.1f, 1.0f, 2.5f, 0.333333f, 1000.0f, -0.0f})
         both("real", [=](AppSettings &s) { s.set<setting::fps_camera_move_speed>(value); },
              [=](AppSettings &s) { s.set_setting_float("fps_camera_move_speed", value); });
     both("the default, not in the file yet", [](AppSettings &s) { s.set<setting::trace_log>(0); },
          [](AppSettings &s) { s.set_setting_int("trace_log", 0); });
+}
+
+// The recent lists are cut to the limit of the file that loads, not of the one before.
+static void a_load_uses_its_own_limit() {
+    std::string games;
+    for (int i = 0; i < 6; ++i) {
+        const fs::path game = folder / ("game" + std::to_string(i) + ".iso");
+        std::ofstream(game) << "x";
+        games += std::to_string(i) + "=xbox.lle:" + game.string() + "\n";
+    }
+    AppSettings s;
+    for (const int limit : {2, 5, 1}) {
+        write_ini("[settings]\nrecent_limit=" + std::to_string(limit) + "\n[recent]\n" + games);
+        s.load();
+        expect(static_cast<int>(s.get_recent().size()) == limit, "the recent list's length", std::to_string(s.get_recent().size()) + " of " + std::to_string(limit));
+    }
+    s.set_recent_limit(3);
+    expect(read_ini().find("recent_limit=3") != std::string::npos, "the limit is saved");
 }
 
 static void what_is_kept_is_not_written() {
@@ -238,6 +265,7 @@ int main() {
     values_follow_the_text();
     values_follow_changes();
     setting_writes_as_by_name();
+    a_load_uses_its_own_limit();
     what_is_kept_is_not_written();
     any_thread_reads();
 

@@ -2974,7 +2974,7 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         break;
     }
     case settings_row::deck_rumble:
-        app.settings.set_setting_int("deck_rumble", app.settings.get_setting_int("deck_rumble", 1) == 1 ? 0 : 1);
+        app.settings.set<setting::deck_rumble>(app.settings.get<setting::deck_rumble>() == 1 ? 0 : 1);
         break;
     case settings_row::invert_y: {
         const std::string game_id = app.fsys ? app.fsys->game_settings_id() : std::string();
@@ -3059,7 +3059,7 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         else set_full_gui(app, false);
         break;
     case settings_row::perf_log:
-        app.settings.set_setting_int("perf_log", app.settings.get_setting_int("perf_log", 1) ? 0 : 1);
+        app.settings.set<setting::perf_log>(app.settings.get<setting::perf_log>() ? 0 : 1);
         break;
     case settings_row::vrr_display:
         app.vrr_display = !app.vrr_display;
@@ -3069,12 +3069,12 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         app.settings.set<setting::snap_refresh>(!app.settings.get<setting::snap_refresh>());
         break;
     case settings_row::notify_updates:
-        app.settings.set_setting_bool("notify_updates", !app.settings.get_setting_bool("notify_updates", true));
-        app.settings.set_setting_bool("notify_updates_asked", true);
+        app.settings.set<setting::notify_updates>(!app.settings.get<setting::notify_updates>());
+        app.settings.set<setting::notify_updates_asked>(true);
         break;
     case settings_row::inspector_memory: {
-        const int quarters = std::clamp(app.settings.get_setting_int("inspector_memory", 1), 1, 3);
-        app.settings.set_setting_int("inspector_memory", ((quarters - 1 + (step ? step : 1)) % 3 + 3) % 3 + 1);
+        const int quarters = std::clamp(app.settings.get<setting::inspector_memory>(), 1, 3);
+        app.settings.set<setting::inspector_memory>(((quarters - 1 + (step ? step : 1)) % 3 + 3) % 3 + 1);
         break;
     }
     case settings_row::save_report:
@@ -3276,7 +3276,7 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
         return port && port->attached ? std::string(port->attached->label) : std::string("None");
     }
     case console_ui::settings_row::deck_rumble:
-        return app.settings.get_setting_int("deck_rumble", 1) == 1 ? "Simulated motors" : "Standard";
+        return app.settings.get<setting::deck_rumble>() == 1 ? "Simulated motors" : "Standard";
     case console_ui::settings_row::invert_y: case console_ui::settings_row::stick_dead_zone:
     case console_ui::settings_row::trigger_dead_zone: {
         const std::string game_id = app.fsys ? app.fsys->game_settings_id() : std::string();
@@ -3302,13 +3302,13 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
         return "";
     case console_ui::settings_row::window_mode: return app.console.windowed ? "In a window" : "Fullscreen";
     case console_ui::settings_row::full_gui: return app.console.active ? "Off" : "On";
-    case console_ui::settings_row::perf_log: return app.settings.get_setting_int("perf_log", 1) ? "On" : "Off";
+    case console_ui::settings_row::perf_log: return app.settings.get<setting::perf_log>() ? "On" : "Off";
     case console_ui::settings_row::vrr_display: return app.vrr_display ? "On" : "Off";
     case console_ui::settings_row::snap_refresh: return app.settings.get<setting::snap_refresh>() ? "On" : "Off";
-    case console_ui::settings_row::notify_updates: return app.settings.get_setting_bool("notify_updates", true) ? "On" : "Off";
+    case console_ui::settings_row::notify_updates: return app.settings.get<setting::notify_updates>() ? "On" : "Off";
     case console_ui::settings_row::inspector_memory: {
         static const char *const shares[3] = {"A quarter", "Half", "Three quarters"};
-        const u32 quarters = static_cast<u32>(std::clamp(app.settings.get_setting_int("inspector_memory", 1), 1, 3));
+        const u32 quarters = static_cast<u32>(std::clamp(app.settings.get<setting::inspector_memory>(), 1, 3));
         char text[48];
         std::snprintf(text, sizeof text, "%s (%.0f GB)", shares[quarters - 1], double(host_memory_quarters(quarters)) / 1073741824.0);
         return text;
@@ -5490,19 +5490,19 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         const menu_action action = item.action;
         if ((action == save_state || action == load_state) && core_key)
             app.settings.set_state_slot(core_key, (slot + (step > 0 ? 1 : 9)) % 10);
-        else if (action == stats) app.settings.set_setting_bool("perf_overlay_shown", !perf_overlay_shown(app));
-        else if (action == stats_numbers) app.settings.set_setting_int("perf_numbers", (perf_numbers(app) + 4 + step) % 4);
-        else if (action == stats_graph) app.settings.set_setting_int("perf_graph", (perf_graph(app) + 4 + step) % 4);
-        else if (action == stats_average) app.settings.set_setting_int("perf_average", (perf_average(app) + 4 + step) % 4);
+        else if (action == stats) app.settings.set<setting::perf_overlay_shown>(!perf_overlay_shown(app));
+        else if (action == stats_numbers) app.settings.set<setting::perf_numbers>((perf_numbers(app) + 4 + step) % 4);
+        else if (action == stats_graph) app.settings.set<setting::perf_graph>((perf_graph(app) + 4 + step) % 4);
+        else if (action == stats_average) app.settings.set<setting::perf_average>((perf_average(app) + 4 + step) % 4);
         else if (action == game_scale || action == render_scale) step_scale(action == game_scale, step);
         else if (action == scaling) set_xbox_scaling_setting(app.settings, (xbox_scaling_setting(app.settings) + 3 + step) % 3);
         else if (action == frame_limit) set_xbox_frame_limit_setting(app.settings, game_id, (xbox_frame_limit_setting(app.settings, game_id) + 4 + step) % 4);
         else if (action == quick_option) change_setting(app, quick_row(item), step, live_options, core_key);
         else if (action == present_option) step_present(item.key, step);
-        else if (action == rumble) app.settings.set_setting_int("deck_rumble", app.settings.get_setting_int("deck_rumble", 1) == 1 ? 0 : 1);
+        else if (action == rumble) app.settings.set<setting::deck_rumble>(app.settings.get<setting::deck_rumble>() == 1 ? 0 : 1);
         else if (action == fullscreen) toggle_fullscreen(app);
         else if (action == keep_running)
-            app.settings.set_setting_bool("keep_running_with_menus", !app.settings.get_setting_bool("keep_running_with_menus", false));
+            app.settings.set<setting::keep_running_with_menus>(!app.settings.get<setting::keep_running_with_menus>());
     };
     if (nav.left || nav.right) {
         if (items[menu_focus].action == full_gui) active ? full_gui_on(app) : set_full_gui(app, false);
@@ -5574,10 +5574,10 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         else if (action == render_scale) value = xbox_render_scale_name(app.settings, game_id, xbox_render_scale_setting(app.settings, every_game));
         else if (action == quick_option) value = setting_value(app, quick_row(items[i]), nullptr, live_options, core_key);
         else if (action == present_option) value = present_value(items[i].key);
-        else if (action == rumble) value = app.settings.get_setting_int("deck_rumble", 1) == 1 ? "Simulated motors" : "Standard";
+        else if (action == rumble) value = app.settings.get<setting::deck_rumble>() == 1 ? "Simulated motors" : "Standard";
         else if (action == full_gui) value = active ? "Off" : "On";
         else if (action == fullscreen) value = app.fullscreen_mode ? "On" : "Off";
-        else if (action == keep_running) value = app.settings.get_setting_bool("keep_running_with_menus", false) ? "On" : "Off";
+        else if (action == keep_running) value = app.settings.get<setting::keep_running_with_menus>() ? "On" : "Off";
         // The label at the left and the value at the right, smaller when the two do not fit the row, and cut
         // short beyond that: never over each other.
         if (!value.empty() && focused) value = "‹ " + value + " ›";
@@ -5680,25 +5680,25 @@ int old_perf_overlay(const imgui_emusyne_app &app) {
 #else
     constexpr int shown_first = 0;
 #endif
-    return std::clamp(app.settings.get_setting_int("perf_overlay", shown_first), 0, 4);
+    return std::clamp(app.settings.is_set(setting::perf_overlay) ? app.settings.get<setting::perf_overlay>() : shown_first, 0, 4);
 }
 } // namespace
 
 bool console_ui::perf_overlay_shown(const imgui_emusyne_app &app) {
-    return app.settings.get_setting_bool("perf_overlay_shown", old_perf_overlay(app) >= 2);
+    return app.settings.is_set(setting::perf_overlay_shown) ? app.settings.get<setting::perf_overlay_shown>() : old_perf_overlay(app) >= 2;
 }
 
 int console_ui::perf_numbers(const imgui_emusyne_app &app) {
     const int old = old_perf_overlay(app);
-    return std::clamp(app.settings.get_setting_int("perf_numbers", old >= 2 ? old - 1 : 1), 0, 3);
+    return std::clamp(app.settings.is_set(setting::perf_numbers) ? app.settings.get<setting::perf_numbers>() : old >= 2 ? old - 1 : 1, 0, 3);
 }
 
 int console_ui::perf_graph(const imgui_emusyne_app &app) {
-    return std::clamp(app.settings.get_setting_int("perf_graph", 0), 0, 3);
+    return std::clamp(app.settings.get<setting::perf_graph>(), 0, 3);
 }
 
 int console_ui::perf_average(const imgui_emusyne_app &app) {
-    return std::clamp(app.settings.get_setting_int("perf_average", 3), 0, 3);
+    return std::clamp(app.settings.get<setting::perf_average>(), 0, 3);
 }
 
 double console_ui::perf_average_seconds(int choice) {
@@ -5707,7 +5707,7 @@ double console_ui::perf_average_seconds(int choice) {
 }
 
 void console_ui::step_perf_overlay(imgui_emusyne_app &app) {
-    app.settings.set_setting_bool("perf_overlay_shown", !perf_overlay_shown(app));
+    app.settings.set<setting::perf_overlay_shown>(!perf_overlay_shown(app));
 }
 
 void console_ui::update_marks(imgui_emusyne_app &app, ImDrawList *dl, float s, double now) {
